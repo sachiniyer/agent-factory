@@ -150,6 +150,14 @@ restart` of its unit).
 Retry the request, and it reaches the successor. Classify the refusal by its
 code, never by `error.message`, whose wording may change.
 
+`error.code: "mail_refusal"` and `error.code: "mail_unhandled_cap"` (always
+with `daemon_rejected: true`) are the mail routes' refusal categories — the
+same classes `af mail`'s exit codes map: `mail_unhandled_cap` is the
+10,000-unhandled store cap (status `507`); every other `mailError` is
+`mail_refusal`. A sandbox credential's response scrub may replace
+`error.message`, so the code — not the text — is the contract a remote
+caller classifies by.
+
 ## Status codes
 
 | Status | Meaning |
