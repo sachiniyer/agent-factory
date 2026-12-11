@@ -1849,8 +1849,10 @@ host the daemon's `GH_HOST` names. An ssh origin keeps using the host's own ssh 
   else clears a taint: not killing the session, not archiving it, not
   restarting the daemon. `af hosts check` and `af doctor` show each taint, the
   session that made it, and an entry id; `af hosts reset-trust --entry <id>`
-  clears that one entry. A sandbox can't start a session on an opted-in host at
-  all, or on any listed host af can't show is a different machine. While any
+  clears that one entry. A session a sandbox credential starts on a listed host
+  is a session started from inside another session: it records the sandbox as
+  its creator, is never itself push-eligible, and taints the machine like any
+  other. While any
   host is opted in, af also refuses to place code you didn't place on a machine
   it can't identify, rather than guess. One placed while nothing was opted in is
   kept as an *unconfirmed* taint. Since af can't show it ran on another machine,
@@ -2120,10 +2122,18 @@ What the sandbox host needs, and what af does to it:
   daemon already gives sandboxes a working callback.
   When that is not the case the create is **not** refused: the session is created
   without a callback credential and the reason is reported (`callback_unavailable_reason`
-  in the backend picker). The credential admits a bounded `af` surface —
-  `Snapshot` returns the caller's project (the sandbox-safe projection
-  withholds the tmux name and the repository paths), and every other admitted
-  route is bounded by its handler to the caller's own project.
+  in the backend picker). The credential acts with **local-agent parity** on
+  the session, tab, and task surface: whatever `af` verbs an agent running in a
+  local session of the same project can call — create sessions on any backend
+  the project supports, send prompts, open and manage tabs, add and run tasks —
+  the sandbox's agent can call through its callback, bounded to the caller's
+  own project. `Snapshot` returns that project (the sandbox-safe projection
+  withholds the tmux name and the repository paths); every session and task
+  verb resolves inside it; and anything the credential creates records the
+  sandbox's session as its creator. What it cannot do is name a daemon-host
+  path: project path selectors are replaced by the caller's own project rather
+  than resolved, so a `--here` or `project_path` it sends is read as its own
+  project, never as another checkout.
 - **Daemon restart.** The agent-server is launched detached — under a
   `systemd-run --user` scope where the host runs a *persistent* systemd user
   manager (lingering on: logind otherwise stops `user@UID.service` ~10s after

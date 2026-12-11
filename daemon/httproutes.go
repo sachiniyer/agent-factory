@@ -45,70 +45,27 @@ type HTTPRoute struct {
 	// would grant every future route by default, which is the wrong direction for
 	// a credential handed to a machine af provisioned but does not trust.
 	//
-	// THE RULE FOR ADDING ONE, and it took two review rounds to state correctly
-	// (#3012). A route may be opted in only if an attacker who has taken the
-	// sandbox cannot use it to gain authority over the HOST, or to learn the
-	// operator's private layout. What remains is capability DISCOVERY: what this
-	// daemon could offer, never what the operator has or what it will go do.
+	// THE RULE, since the parity revision of #5571's W3.5: a sandbox is
+	// user-controlled compute, the same as the operator's own machine, so a route
+	// is admitted when it is one an agent in a LOCAL session of a project may
+	// call for that project — the session, tab and task families — and its
+	// handler binds the request to the caller's project and identity
+	// (sandbox_scope.go). What stays denied is what a route answers about the
+	// OPERATOR rather than the project: fleet-wide reads (ListProjects,
+	// QuotaReport, HandoffStatus, CheckHost), host-filesystem probes
+	// (ListDirectory, ExplainConfig, ListAccounts and the login verbs), operator
+	// config writes (GetConfig, SetConfigValue, UnsetConfigValue), host trust
+	// administration (ResetPushTrust), project registry mutations
+	// (RegisterProject, RebindProject, DeleteProject, SetProjectColor), the
+	// proposal surface, the mailbox (local only by contract), and the
+	// attach-coordination internals parked in internalHTTPRoutes.
 	//
-	// The rule was first written as "it cannot name another session", which is a
-	// SYMPTOM of the real predicate and let CreateSession through — it names no
-	// session and still starts an agent on the host with an attacker's repo_path,
-	// program, and prompt, which is the host-side instruction authority denying
-	// DeliverPrompt exists to withhold. Naming is one route to that authority, not
-	// the definition of it. Test the authority, not the shape of the request.
-	//
-	// Denied by this rule, with the reason each is tempting:
-	//
-	//   - DeliverPrompt (and every route not admitted below) — runs instructions
-	//     through any agent on the machine.
-	//
-	// W3.5 (#5571) ADMITS the verbs a local agent's af has, each bounded to the
-	// caller's own project by its handler (sandbox_scope.go): Snapshot,
-	// SendPrompt, ArchiveSession, CreateSession (listed host, no account choice),
-	// CreateTab/CloseTab/RenameTab/ReorderTab (own session), and ListTasks,
-	// AddTask, RemoveTask (cron tasks that deliver a prompt to an off-box session
-	// of the project). What stays denied from that group, and why: watch tasks
-	// (their script runs on the daemon host), UpdateTask/TriggerTask/RestartTask
-	// (a patch can turn a delivery task into one that spawns locally), and any
-	// session or task of another project.
-	//   - ListProjects, ListDirectory — read-only, and still hand a compromised
-	//     sandbox the operator's absolute host paths and an arbitrary directory
-	//     walk of the daemon's filesystem. Reconnaissance is authority's
-	//     precursor, and a sandbox has no use for the HOST's tree: the picker
-	//     that consumes ListDirectory (#2788) is the operator's own client,
-	//     holding the operator's own token.
-	//   - ListBackends, ListPrograms — the same oracle in a quieter form, and the
-	//     reason this list is shorter than it looks like it should be. Both take a
-	//     caller-supplied repo_path and answer through config.RepoFromPath, which
-	//     wraps git's own stderr: a caller learns "No such file or directory" vs
-	//     "Permission denied" vs "not a git repository" for any path it guesses,
-	//     and on success learns where the enclosing git root is. Confirming a
-	//     guessed path is weaker than enumerating one, but it is the same class,
-	//     and a rule that admits it is a rule with an exception carved for
-	//     convenience.
-	//
-	//   - SuggestSessionName — the last one standing under the old scheme, and it
-	//     fell too. It takes no arguments and returns a random unused name, which
-	//     looks like the one harmless thing on the surface. But it avoids every live
-	//     title ACROSS ALL REPOS (its handler says so), the wordlist is finite, and
-	//     the sandbox holds that wordlist in the `af` binary af itself put there —
-	//     so sampling until the free combinations run out reveals which ones are
-	//     persistently missing, i.e. the operator's live session titles and their
-	//     activity. An oracle can be a route that returns nothing about its own
-	//     answer.
-	//
-	// THAT EMPTIED THE TABLE, which is what #3056 changed. Both halves of the
-	// surface had failed for opposite reasons: parameterised routes need "the
-	// caller's OWN repo/session", which a flag cannot express, and parameterless
-	// routes answer from global state because it is the only state they have.
-	//
-	// THE CONTRACT NOW, and it is two conditions, not one:
+	// THE CONTRACT is two conditions, not one:
 	//
 	//  1. This flag admits a route to the SCOPE. It does not authorize a request.
-	//  2. The route's HANDLER must enforce its own owner constraint, reading
-	//     sandboxOwner(ctx) — the session the presented credential belongs to,
-	//     carried from the gate (see sandbox_owner.go).
+	//  2. The route's HANDLER must enforce the identity and project bindings,
+	//     reading sandboxOwner(ctx) — the session the presented credential
+	//     belongs to, carried from the gate (see sandbox_owner.go).
 	//
 	// A route admitted under (1) without (2) is a boundary that reads as enforced
 	// and is not. That is not left to a reader: sandboxConstrainedRoutes names every
@@ -161,11 +118,12 @@ var httpRoutes = []HTTPRoute{
 		handler:        func(cs *controlServer) http.HandlerFunc { return rpcHandlerCtx(cs.createSessionScoped) },
 	},
 	{
-		Method:      http.MethodPost,
-		Path:        "/v1/ListBackends",
-		Description: "List the runtimes a session in this repo can be created on, whether the repo's config supports each, and the backend an unspecified create defaults to.",
-		requestType: reflect.TypeOf(ListBackendsRequest{}),
-		handler:     func(cs *controlServer) http.HandlerFunc { return rpcHandler(cs.ListBackends) },
+		Method:         http.MethodPost,
+		sandboxAllowed: true,
+		Path:           "/v1/ListBackends",
+		Description:    "List the runtimes a session in this repo can be created on, whether the repo's config supports each, and the backend an unspecified create defaults to.",
+		requestType:    reflect.TypeOf(ListBackendsRequest{}),
+		handler:        func(cs *controlServer) http.HandlerFunc { return rpcHandlerCtx(cs.listBackendsScoped) },
 	},
 	{
 		Method:      http.MethodPost,
@@ -182,18 +140,20 @@ var httpRoutes = []HTTPRoute{
 		handler:     func(cs *controlServer) http.HandlerFunc { return rpcHandler(cs.ResetPushTrust) },
 	},
 	{
-		Method:      http.MethodPost,
-		Path:        "/v1/ListPrograms",
-		Description: "List the agent programs a session can be created with, and the program an unspecified create defaults to.",
-		requestType: reflect.TypeOf(ListProgramsRequest{}),
-		handler:     func(cs *controlServer) http.HandlerFunc { return rpcHandler(cs.ListPrograms) },
+		Method:         http.MethodPost,
+		sandboxAllowed: true,
+		Path:           "/v1/ListPrograms",
+		Description:    "List the agent programs a session can be created with, and the program an unspecified create defaults to.",
+		requestType:    reflect.TypeOf(ListProgramsRequest{}),
+		handler:        func(cs *controlServer) http.HandlerFunc { return rpcHandlerCtx(cs.listProgramsScoped) },
 	},
 	{
-		Method:      http.MethodPost,
-		Path:        "/v1/SuggestSessionName",
-		Description: "Suggest a random, readable session name (adjective-noun) not used by any live session, for the create form's autocreate placeholder.",
-		requestType: reflect.TypeOf(SuggestSessionNameRequest{}),
-		handler:     func(cs *controlServer) http.HandlerFunc { return rpcHandler(cs.SuggestSessionName) },
+		Method:         http.MethodPost,
+		sandboxAllowed: true,
+		Path:           "/v1/SuggestSessionName",
+		Description:    "Suggest a random, readable session name (adjective-noun) not used by any live session, for the create form's autocreate placeholder.",
+		requestType:    reflect.TypeOf(SuggestSessionNameRequest{}),
+		handler:        func(cs *controlServer) http.HandlerFunc { return rpcHandler(cs.SuggestSessionName) },
 	},
 	{
 		Method:         http.MethodPost,
@@ -205,21 +165,21 @@ var httpRoutes = []HTTPRoute{
 		// see whether the caller is a sandbox and narrow to its own session (#3056).
 		handler: func(cs *controlServer) http.HandlerFunc { return rpcHandlerCtx(cs.snapshot) },
 	},
-	// Not sandboxAllowed: it reads any session's agent tab by id, and a sandbox
-	// must not read another session's screen.
 	{
-		Method:      http.MethodPost,
-		Path:        "/v1/PreviewSession",
-		Description: "Read the last lines (1-40, default 40) of a session's agent tab, by stable id, as plain text with escapes and control characters removed; read only.",
-		requestType: reflect.TypeOf(PreviewSessionRequest{}),
-		handler:     func(cs *controlServer) http.HandlerFunc { return rpcHandler(cs.PreviewSession) },
+		Method:         http.MethodPost,
+		sandboxAllowed: true,
+		Path:           "/v1/PreviewSession",
+		Description:    "Read the last lines (1-40, default 40) of a session's agent tab, by stable id, as plain text with escapes and control characters removed; read only.",
+		requestType:    reflect.TypeOf(PreviewSessionRequest{}),
+		handler:        func(cs *controlServer) http.HandlerFunc { return rpcHandlerCtx(cs.previewSessionScoped) },
 	},
 	{
-		Method:      http.MethodPost,
-		Path:        "/v1/KillSession",
-		Description: "Tear down a session: kill its tmux/agent and remove its worktree and record.",
-		requestType: reflect.TypeOf(KillSessionRequest{}),
-		handler:     func(cs *controlServer) http.HandlerFunc { return rpcHandlerCtxPtr(cs.killSession) },
+		Method:         http.MethodPost,
+		sandboxAllowed: true,
+		Path:           "/v1/KillSession",
+		Description:    "Tear down a session: kill its tmux/agent and remove its worktree and record.",
+		requestType:    reflect.TypeOf(KillSessionRequest{}),
+		handler:        func(cs *controlServer) http.HandlerFunc { return rpcHandlerCtxPtr(cs.killSessionScoped) },
 	},
 	{
 		Method:         http.MethodPost,
@@ -233,25 +193,28 @@ var httpRoutes = []HTTPRoute{
 		handler: func(cs *controlServer) http.HandlerFunc { return rpcHandlerCtxPtr(cs.archiveSessionScoped) },
 	},
 	{
-		Method:      http.MethodPost,
-		Path:        "/v1/RestoreArchived",
-		Description: "Restore an archived session: move its worktree back next to the repo and re-spawn the agent.",
-		requestType: reflect.TypeOf(RestoreArchivedRequest{}),
-		handler:     func(cs *controlServer) http.HandlerFunc { return rpcHandler(cs.RestoreArchived) },
+		Method:         http.MethodPost,
+		sandboxAllowed: true,
+		Path:           "/v1/RestoreArchived",
+		Description:    "Restore an archived session: move its worktree back next to the repo and re-spawn the agent.",
+		requestType:    reflect.TypeOf(RestoreArchivedRequest{}),
+		handler:        func(cs *controlServer) http.HandlerFunc { return rpcHandlerCtx(cs.restoreArchivedScoped) },
 	},
 	{
-		Method:      http.MethodPost,
-		Path:        "/v1/PruneSessions",
-		Description: "`af sessions prune`: without apply, a strictly read-only listing of the old archived sessions a reclaim would remove and the allocated bytes each would free; with apply, deletes the worktrees that same verdict lists (optionally bound to a confirmed plan by session id), keeps each branch and leaves a pruned tombstone row.",
-		requestType: reflect.TypeOf(PruneSessionsRequest{}),
-		handler:     func(cs *controlServer) http.HandlerFunc { return rpcHandler(cs.PruneSessions) },
+		Method:         http.MethodPost,
+		sandboxAllowed: true,
+		Path:           "/v1/PruneSessions",
+		Description:    "`af sessions prune`: without apply, a strictly read-only listing of the old archived sessions a reclaim would remove and the allocated bytes each would free; with apply, deletes the worktrees that same verdict lists (optionally bound to a confirmed plan by session id), keeps each branch and leaves a pruned tombstone row.",
+		requestType:    reflect.TypeOf(PruneSessionsRequest{}),
+		handler:        func(cs *controlServer) http.HandlerFunc { return rpcHandlerCtx(cs.pruneSessionsScoped) },
 	},
 	{
-		Method:      http.MethodPost,
-		Path:        "/v1/RestoreSession",
-		Description: "Restore an archived, Lost, or Dead session; an optional expected daemon boot ID refuses before admission if the process changed.",
-		requestType: reflect.TypeOf(RestoreSessionRequest{}),
-		handler:     func(cs *controlServer) http.HandlerFunc { return rpcHandler(cs.RestoreSession) },
+		Method:         http.MethodPost,
+		sandboxAllowed: true,
+		Path:           "/v1/RestoreSession",
+		Description:    "Restore an archived, Lost, or Dead session; an optional expected daemon boot ID refuses before admission if the process changed.",
+		requestType:    reflect.TypeOf(RestoreSessionRequest{}),
+		handler:        func(cs *controlServer) http.HandlerFunc { return rpcHandlerCtx(cs.restoreSessionScoped) },
 	},
 	{
 		Method:         http.MethodPost,
@@ -268,11 +231,12 @@ var httpRoutes = []HTTPRoute{
 	// label and title prefix — and offered no way out. The STATE was deliberately
 	// surfaced on all three surfaces; the EXIT existed on one.
 	{
-		Method:      http.MethodPost,
-		Path:        "/v1/ResumeFromLimit",
-		Description: "Resume a usage-limit-blocked session, or explicitly retry an inspected handoff whose mission delivery was ambiguous.",
-		requestType: reflect.TypeOf(ResumeFromLimitRequest{}),
-		handler:     func(cs *controlServer) http.HandlerFunc { return rpcHandler(cs.ResumeFromLimit) },
+		Method:         http.MethodPost,
+		sandboxAllowed: true,
+		Path:           "/v1/ResumeFromLimit",
+		Description:    "Resume a usage-limit-blocked session, or explicitly retry an inspected handoff whose mission delivery was ambiguous.",
+		requestType:    reflect.TypeOf(ResumeFromLimitRequest{}),
+		handler:        func(cs *controlServer) http.HandlerFunc { return rpcHandlerCtx(cs.resumeFromLimitScoped) },
 	},
 	// The "it already landed" half of the ambiguous-delivery exit (#4429): the
 	// operator inspected the pane and attests the mission arrived, so the
@@ -280,37 +244,37 @@ var httpRoutes = []HTTPRoute{
 	// than a ResumeFromLimit flag so a pre-verb daemon refuses loudly instead
 	// of silently resending.
 	{
-		Method:      http.MethodPost,
-		Path:        "/v1/ConfirmHandoffDelivery",
-		Description: "Retire a pending handoff mission on the operator's attestation that it already landed — settles the replacement fence and startup-unknown flag without resending.",
-		requestType: reflect.TypeOf(ConfirmHandoffDeliveryRequest{}),
-		handler:     func(cs *controlServer) http.HandlerFunc { return rpcHandler(cs.ConfirmHandoffDelivery) },
+		Method:         http.MethodPost,
+		sandboxAllowed: true,
+		Path:           "/v1/ConfirmHandoffDelivery",
+		Description:    "Retire a pending handoff mission on the operator's attestation that it already landed — settles the replacement fence and startup-unknown flag without resending.",
+		requestType:    reflect.TypeOf(ConfirmHandoffDeliveryRequest{}),
+		handler:        func(cs *controlServer) http.HandlerFunc { return rpcHandlerCtx(cs.confirmHandoffDeliveryScoped) },
 	},
 	// The operator repair for a conversation af never recorded or recorded
 	// stale (#6769): validates the id against the session's own rollout store
 	// before writing it to the Agent tab — strict correlation only, never a
 	// guess. The running pane is untouched; the recorded id matters the next
-	// time af builds a resume command. Not sandboxAllowed: the validator reads
-	// the rollout store from the daemon host's filesystem, and every off-box
-	// backend the sandbox scope admits (ssh/sandbox/docker/remote) keeps its
-	// rollout store on the remote host, where the daemon cannot inspect it —
-	// so the authorized target set and the validatable target set have an empty
-	// intersection. Admitting the route to the scope would publish a verb no
-	// sandbox-credentialed request can complete (#6805 dead-end). The operator
-	// path (unix socket, operator token) remains fully functional.
+	// time af builds a resume command. Admitted to the sandbox scope under
+	// parity: the validator reads the rollout store from the daemon host's
+	// filesystem, so a project session on a local backend validates exactly as
+	// it does for a local agent's request; a target whose store lives off-box
+	// fails the same validation whoever asks.
 	{
-		Method:      http.MethodPost,
-		Path:        "/v1/SetConversation",
-		Description: "Record a provider conversation id on a session's Agent tab after proving it against the session's own conversation store — the repair for an unrecorded or stale recorded conversation.",
-		requestType: reflect.TypeOf(SetConversationRequest{}),
-		handler:     func(cs *controlServer) http.HandlerFunc { return rpcHandler(cs.SetConversation) },
+		Method:         http.MethodPost,
+		sandboxAllowed: true,
+		Path:           "/v1/SetConversation",
+		Description:    "Record a provider conversation id on a session's Agent tab after proving it against the session's own conversation store — the repair for an unrecorded or stale recorded conversation.",
+		requestType:    reflect.TypeOf(SetConversationRequest{}),
+		handler:        func(cs *controlServer) http.HandlerFunc { return rpcHandlerCtx(cs.setConversationScoped) },
 	},
 	{
-		Method:      http.MethodPost,
-		Path:        "/v1/HandoffSession",
-		Description: "Continue a session in place under a different agent (to), another account for the same agent (account), or both (to and account). Keep its worktree and branch, and deliver a mission brief with the goal and existing work to the replacement conversation. Omit to to keep the current agent.",
-		requestType: reflect.TypeOf(HandoffSessionRequest{}),
-		handler:     func(cs *controlServer) http.HandlerFunc { return rpcHandler(cs.HandoffSession) },
+		Method:         http.MethodPost,
+		sandboxAllowed: true,
+		Path:           "/v1/HandoffSession",
+		Description:    "Continue a session in place under a different agent (to), another account for the same agent (account), or both (to and account). Keep its worktree and branch, and deliver a mission brief with the goal and existing work to the replacement conversation. Omit to to keep the current agent.",
+		requestType:    reflect.TypeOf(HandoffSessionRequest{}),
+		handler:        func(cs *controlServer) http.HandlerFunc { return rpcHandlerCtx(cs.handoffSessionScoped) },
 	},
 	{
 		Method:      http.MethodPost,
@@ -380,11 +344,12 @@ var httpRoutes = []HTTPRoute{
 		handler:     func(cs *controlServer) http.HandlerFunc { return rpcHandler(cs.ListDirectory) },
 	},
 	{
-		Method:      http.MethodPost,
-		Path:        "/v1/DeliverPrompt",
-		Description: "Deliver a prompt to a session, auto-creating it if it does not exist yet.",
-		requestType: reflect.TypeOf(DeliverPromptRequest{}),
-		handler:     func(cs *controlServer) http.HandlerFunc { return rpcHandler(cs.DeliverPrompt) },
+		Method:         http.MethodPost,
+		sandboxAllowed: true,
+		Path:           "/v1/DeliverPrompt",
+		Description:    "Deliver a prompt to a session, auto-creating it if it does not exist yet.",
+		requestType:    reflect.TypeOf(DeliverPromptRequest{}),
+		handler:        func(cs *controlServer) http.HandlerFunc { return rpcHandlerCtx(cs.deliverPromptScoped) },
 	},
 	{
 		Method:         http.MethodPost,
@@ -657,11 +622,12 @@ var httpRoutes = []HTTPRoute{
 	},
 	// Tasks.
 	{
-		Method:      http.MethodPost,
-		Path:        "/v1/ListOnComplete",
-		Description: "List task spawned-session lifecycle choices and consequences, least destructive first.",
-		requestType: reflect.TypeOf(ListOnCompleteRequest{}),
-		handler:     func(cs *controlServer) http.HandlerFunc { return rpcHandler(cs.ListOnComplete) },
+		Method:         http.MethodPost,
+		sandboxAllowed: true,
+		Path:           "/v1/ListOnComplete",
+		Description:    "List task spawned-session lifecycle choices and consequences, least destructive first.",
+		requestType:    reflect.TypeOf(ListOnCompleteRequest{}),
+		handler:        func(cs *controlServer) http.HandlerFunc { return rpcHandler(cs.ListOnComplete) },
 	},
 	{
 		Method:         http.MethodPost,
@@ -680,11 +646,12 @@ var httpRoutes = []HTTPRoute{
 		handler:        func(cs *controlServer) http.HandlerFunc { return rpcHandlerCtx(cs.addTaskScoped) },
 	},
 	{
-		Method:      http.MethodPost,
-		Path:        "/v1/UpdateTask",
-		Description: "Apply a field-level patch to a task (only the fields in `update` are changed), preserving every unspecified field and the scheduler-owned fields; an enabled archived/archiving target_session is refused before commit.",
-		requestType: reflect.TypeOf(UpdateTaskRequest{}),
-		handler:     func(cs *controlServer) http.HandlerFunc { return rpcHandlerCtx(cs.updateTask) },
+		Method:         http.MethodPost,
+		sandboxAllowed: true,
+		Path:           "/v1/UpdateTask",
+		Description:    "Apply a field-level patch to a task (only the fields in `update` are changed), preserving every unspecified field and the scheduler-owned fields; an enabled archived/archiving target_session is refused before commit.",
+		requestType:    reflect.TypeOf(UpdateTaskRequest{}),
+		handler:        func(cs *controlServer) http.HandlerFunc { return rpcHandlerCtx(cs.updateTaskScoped) },
 	},
 	{
 		Method:         http.MethodPost,
@@ -695,18 +662,20 @@ var httpRoutes = []HTTPRoute{
 		handler:        func(cs *controlServer) http.HandlerFunc { return rpcHandlerCtx(cs.removeTaskScoped) },
 	},
 	{
-		Method:      http.MethodPost,
-		Path:        "/v1/RestartTask",
-		Description: "Stop and replace one enabled watch task without overlapping its process tree.",
-		requestType: reflect.TypeOf(RestartTaskRequest{}),
-		handler:     func(cs *controlServer) http.HandlerFunc { return rpcHandler(cs.RestartTask) },
+		Method:         http.MethodPost,
+		sandboxAllowed: true,
+		Path:           "/v1/RestartTask",
+		Description:    "Stop and replace one enabled watch task without overlapping its process tree.",
+		requestType:    reflect.TypeOf(RestartTaskRequest{}),
+		handler:        func(cs *controlServer) http.HandlerFunc { return rpcHandlerCtx(cs.restartTaskScoped) },
 	},
 	{
-		Method:      http.MethodPost,
-		Path:        "/v1/TriggerTask",
-		Description: "Fire a cron task now through the daemon's scheduler path (refuses disabled and watch tasks).",
-		requestType: reflect.TypeOf(TriggerTaskRequest{}),
-		handler:     func(cs *controlServer) http.HandlerFunc { return rpcHandlerCtx(cs.triggerTask) },
+		Method:         http.MethodPost,
+		sandboxAllowed: true,
+		Path:           "/v1/TriggerTask",
+		Description:    "Fire a cron task now through the daemon's scheduler path (refuses disabled and watch tasks).",
+		requestType:    reflect.TypeOf(TriggerTaskRequest{}),
+		handler:        func(cs *controlServer) http.HandlerFunc { return rpcHandlerCtx(cs.triggerTaskScoped) },
 	},
 }
 
@@ -743,11 +712,12 @@ var httpRoutes = []HTTPRoute{
 // unfinished. If a user could reasonably want it, it goes above.
 var internalHTTPRoutes = []HTTPRoute{
 	{
-		Method:      http.MethodPost,
-		Path:        "/v1/" + AccountAwareHandoffMethod,
-		Description: "Version-bound account-aware transport for HandoffSession.",
-		requestType: reflect.TypeOf(HandoffSessionRequest{}),
-		handler:     func(cs *controlServer) http.HandlerFunc { return rpcHandler(cs.HandoffSessionV2) },
+		Method:         http.MethodPost,
+		sandboxAllowed: true,
+		Path:           "/v1/" + AccountAwareHandoffMethod,
+		Description:    "Version-bound account-aware transport for HandoffSession.",
+		requestType:    reflect.TypeOf(HandoffSessionRequest{}),
+		handler:        func(cs *controlServer) http.HandlerFunc { return rpcHandlerCtx(cs.handoffSessionScoped) },
 	},
 	{
 		Method:      http.MethodPost,

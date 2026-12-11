@@ -320,7 +320,8 @@ not list. They fall into three groups:
 `lines` lines (default 40) of the session's agent tab as plain text. Escape sequences
 and control characters other than newline and tab are removed, and trailing blank
 rows are dropped. It is read only and sits behind the same authentication as every
-other route; it does not accept the scoped sandbox credential. `id` is the session's
+other route; a scoped sandbox credential may call it for sessions inside its own
+project, like the rest of its bounded surface. `id` is the session's
 stable id (`id` in a `Snapshot` row); a title does not resolve. An unknown id, an
 archived session, a session that is not running, and one being deleted are errors,
 never empty text. For other tabs, scrollback, or raw escapes, use
@@ -385,7 +386,7 @@ stored record — the daemon sets it before reloading schedules and, unlike
 fields (`arming`, `next_run_at`) that the next sentence attributes to every
 returned task; and a sandbox-credential `AddTask` receives a narrowed
 projection (`sandboxSafeTask`) that withholds persisted fields such as
-`project_path`, `repo_id`, `host`, and `program`. The request `task` field of
+`project_path`, `repo_id`, `sandbox_owner`, and the audit trail. The request `task` field of
 `AddTask` is a full task object — the CLI/TUI build and validate it, and the
 daemon re-validates and owns the write. `UpdateTask` instead takes a target `id`
 and a FIELD-LEVEL `update` patch carrying only the fields to change (e.g.

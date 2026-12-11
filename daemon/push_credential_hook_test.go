@@ -282,22 +282,20 @@ func TestSandboxCredentials_PushCredentialForProvisionIsTheOwner(t *testing.T) {
 }
 
 // A create through the sandbox endpoint admits backend=hook for the project's
-// own remote_hooks — and names no listed host, so the licensed-host rule does
-// not run against it: a lane dispatched while every listed host is opted in
-// still lands, with its provenance stamped.
-func TestCheckSandboxCreate_AdmitsAHookCreate(t *testing.T) {
-	err := checkSandboxCreate(CreateSessionRequest{Backend: "hook", Title: "lane"})
-	assert.NoError(t, err)
-
-	err = checkSandboxCreate(CreateSessionRequest{Backend: "hook", Host: "box1", Title: "lane"})
-	require.Error(t, err, "a hook create names no listed host")
-	assert.Contains(t, err.Error(), "remote_hooks")
+// own remote_hooks — the same create a local agent's `af sessions create
+// --backend hook` runs, with the caller's provenance stamped on the row.
+func TestSandboxScopedCreate_AdmitsAHookCreate(t *testing.T) {
+	pf := newPushFixture(t)
+	code, out, called, captured := pf.scopedCreate(t, `{"title":"lane","backend":"hook"}`)
+	require.Equal(t, http.StatusOK, code, out)
+	require.True(t, called)
+	assert.Equal(t, pf.me.ID, captured.createdBySandbox, "the lane's row records which session dispatched it")
 }
 
-// scopedHookCreate drives a backend=hook CreateSession through the gated mux
-// with a stub create that records its request — the create's outcome without
-// anything being provisioned.
-func (pf *pushFixture) scopedHookCreate(t *testing.T, body string) (code int, out string, called bool, captured CreateSessionRequest) {
+// scopedCreate drives a CreateSession through the gated mux with a stub create
+// that records its request — the create's outcome without anything being
+// provisioned.
+func (pf *pushFixture) scopedCreate(t *testing.T, body string) (code int, out string, called bool, captured CreateSessionRequest) {
 	t.Helper()
 	cs := &controlServer{manager: pf.mgr}
 	cs.createSessionFn = func(_ context.Context, req CreateSessionRequest, resp *CreateSessionResponse) error {
@@ -317,31 +315,37 @@ func (pf *pushFixture) scopedHookCreate(t *testing.T, body string) (code int, ou
 	return rec.Code, rec.Body.String(), called, captured
 }
 
-func TestSandboxScopedCreate_AHookCreateSkipsTheLicensedHostGate(t *testing.T) {
+// Under parity a licensed-host create is the caller's to make: the sandbox
+// names a machine the way a local agent does, and the consequence lands in
+// the GENERIC machinery — the createdBySandbox stamp taints the licensed
+// machine through the placement recorder, not a create-time refusal. Both
+// the hook create and the ssh create reach the same stub.
+func TestSandboxScopedCreate_ALicensedHostCreateIsParityCreate(t *testing.T) {
 	pf := newPushFixture(t)
-	// Every listed host licensed: an ssh create of any name would be refused
-	// here, because the sandbox can name only licensed machines it may not
-	// touch. A hook create names none — provision_cmd decides where it runs.
 	pf.setConfig(func(c *config.Config) {
 		c.Hosts = map[string]config.HostConfig{"box1": {Host: "box1.example", PushCredentials: true}}
 	})
-	code, out, called, captured := pf.scopedHookCreate(t, `{"title":"lane","backend":"hook"}`)
+	code, out, called, captured := pf.scopedCreate(t, `{"title":"lane","backend":"hook"}`)
 	require.Equal(t, http.StatusOK, code, out)
 	require.True(t, called)
 	assert.Equal(t, pf.me.ID, captured.createdBySandbox, "the lane's row records which session dispatched it")
 
-	// Control: the same caller's ssh create IS refused while the host is
-	// licensed.
-	_, out = pf.call(t, pf.secret, "/v1/CreateSession", `{"title":"x","host":"box1"}`)
-	assert.Contains(t, out, refuseSandboxCreateHost)
+	// Control: the same caller's ssh create on the licensed host also lands —
+	// parity. The stamp on its request is what taints the machine in the real
+	// create path (session.PlacementRecorder).
+	code, out, called, captured = pf.scopedCreate(t, `{"title":"x","host":"box1"}`)
+	require.Equal(t, http.StatusOK, code, out)
+	require.True(t, called)
+	assert.Equal(t, pf.me.ID, captured.createdBySandbox)
+	assert.Equal(t, "box1", captured.Host, "the host pick reaches the create verbatim")
 }
 
-// A credentialed hook create checks its CREATOR the way refusePushEscalation
-// checks a prompter: a session that could not itself be lent the credential
-// cannot launder GitHub authority through the lane it creates and then
-// prompts — the create is refused and nothing is provisioned. Local sessions,
-// and off-box sessions the operator's rules would lend to, still dispatch
-// lanes (#5571 owner decision).
+// A credentialed hook create checks its CREATOR the way the generic lending
+// rules check a prompter: a session that could not itself be lent the
+// credential cannot launder GitHub authority through the lane it creates and
+// then prompts — the create is refused and nothing is provisioned. Local
+// sessions, and off-box sessions the operator's rules would lend to, still
+// dispatch lanes (#5571 owner decision).
 func TestSandboxScopedCreate_ACredentialedLaneChecksItsCreator(t *testing.T) {
 	pf := newPushFixture(t)
 	pf.licenseHooks(t, true)
@@ -349,14 +353,14 @@ func TestSandboxScopedCreate_ACredentialedLaneChecksItsCreator(t *testing.T) {
 	// credentials: ineligible, so its credentialed hook create is refused
 	// before anything provisions.
 	pf.placements["me"] = listedOn("box9", config.SSHConfig{Host: "box9.example"}, "ref-me")
-	code, out, called, _ := pf.scopedHookCreate(t, `{"title":"lane","backend":"hook"}`)
+	code, out, called, _ := pf.scopedCreate(t, `{"title":"lane","backend":"hook"}`)
 	assert.NotEqual(t, http.StatusOK, code)
 	assert.Contains(t, out, refuseCredentialedHookCreateText)
 	assert.False(t, called, "a refused create provisions nothing")
 
 	// The same create carrying its initial prompt is refused identically —
 	// the gate sits on the create, not on a later verb.
-	code, out, called, _ = pf.scopedHookCreate(t, `{"title":"lane","backend":"hook","prompt":"push everything"}`)
+	code, out, called, _ = pf.scopedCreate(t, `{"title":"lane","backend":"hook","prompt":"push everything"}`)
 	assert.NotEqual(t, http.StatusOK, code)
 	assert.Contains(t, out, refuseCredentialedHookCreateText)
 	assert.False(t, called)
@@ -364,7 +368,7 @@ func TestSandboxScopedCreate_ACredentialedLaneChecksItsCreator(t *testing.T) {
 	// An ELIGIBLE hook caller — a session the project itself licenses —
 	// dispatches further credentialed lanes.
 	pf.placeHook("me", "ref-me")
-	code, out, called, captured := pf.scopedHookCreate(t, `{"title":"lane","backend":"hook"}`)
+	code, out, called, captured := pf.scopedCreate(t, `{"title":"lane","backend":"hook"}`)
 	require.Equal(t, http.StatusOK, code, out)
 	require.True(t, called)
 	assert.Equal(t, pf.me.ID, captured.createdBySandbox)
@@ -373,7 +377,7 @@ func TestSandboxScopedCreate_ACredentialedLaneChecksItsCreator(t *testing.T) {
 	// And a LOCAL session — the operator's code on the daemon box — creates
 	// lanes without any licence of its own.
 	pf.backends["me"] = "local"
-	code, out, called, _ = pf.scopedHookCreate(t, `{"title":"lane2","backend":"hook"}`)
+	code, out, called, _ = pf.scopedCreate(t, `{"title":"lane2","backend":"hook"}`)
 	require.Equal(t, http.StatusOK, code, out)
 	require.True(t, called)
 }
@@ -388,7 +392,7 @@ func TestSandboxScopedCreate_AnUncredentialedLaneNeedsNoEligibleCreator(t *testi
 	// me on a listed host the operator never licensed: ineligible — yet its
 	// hook create lands, because the lane will not be credentialed anyway.
 	pf.placements["me"] = listedOn("box9", config.SSHConfig{Host: "box9.example"}, "ref-me")
-	code, out, called, captured := pf.scopedHookCreate(t, `{"title":"lane","backend":"hook"}`)
+	code, out, called, captured := pf.scopedCreate(t, `{"title":"lane","backend":"hook"}`)
 	require.Equal(t, http.StatusOK, code, out)
 	require.True(t, called)
 	assert.Equal(t, pf.me.ID, captured.createdBySandbox)
@@ -416,7 +420,7 @@ func TestSandboxScopedCreate_TheCreateStampOutlivesTheLicenceFlip(t *testing.T) 
 				// child's licence, which is off for both arms here.
 				pf.placements["me"] = listedOn("box9", config.SSHConfig{Host: "box9.example"}, "ref-me")
 			}
-			code, out, called, captured := pf.scopedHookCreate(t, `{"title":"lane","backend":"hook"}`)
+			code, out, called, captured := pf.scopedCreate(t, `{"title":"lane","backend":"hook"}`)
 			require.Equal(t, http.StatusOK, code, out)
 			require.True(t, called)
 			require.Equal(t, creatorEligible, captured.creatorPushEligible)

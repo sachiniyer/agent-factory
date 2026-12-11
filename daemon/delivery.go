@@ -321,19 +321,6 @@ func (m *Manager) deliverPromptWithOutcome(req DeliverPromptRequest) (string, se
 	unlock := m.lockTarget(repo.ID, req.Title)
 	defer unlock()
 	testHookDeliverAfterTargetLock()
-	var sandboxTargetID string
-	if req.SandboxOwner != "" {
-		// Provenance of a sandbox-created task (#5571 W3.5): the target must STILL
-		// be an existing off-box, unarchived session in the owner's project. The
-		// check returns the authorized session's ID and the send below goes to
-		// exactly that ID (re-verified under the op lock by the guard), so a title
-		// that is re-pointed at another session after this check is never reached.
-		id, err := m.checkSandboxTaskDelivery(req.SandboxOwner, repo.ID, req.Title)
-		if err != nil {
-			return "", session.PromptCouldNotConfirm, false, session.InstanceData{}, notAttempted(fmt.Errorf("%w; %s", err, notDeliveredMarker))
-		}
-		sandboxTargetID = id
-	}
 
 	exists, deleting, err := m.targetSessionState(repo.ID, req.Title)
 	if err != nil {
@@ -367,12 +354,7 @@ func (m *Manager) deliverPromptWithOutcome(req DeliverPromptRequest) (string, se
 			Title: req.Title, RepoID: repo.ID, Prompt: req.Prompt, TaskOrigin: req.TaskOrigin,
 			TaskID: req.TaskID, SessionID: req.SessionID,
 		}
-		var guard func(*session.Instance, string) error
-		if req.SandboxOwner != "" {
-			send.ID = sandboxTargetID
-			guard = m.sandboxDeliveryGuard(req.SandboxOwner, sandboxTargetID, repo.ID)
-		}
-		deliveryStatus, err := m.sendPromptGuarded(send, guard)
+		deliveryStatus, err := m.sendPromptGuarded(send, nil)
 		if err != nil {
 			if errors.Is(err, errTargetLimitReached) {
 				return TaskStatusLimitParked, session.PromptNotDelivered, false, session.InstanceData{}, nil
@@ -380,13 +362,6 @@ func (m *Manager) deliverPromptWithOutcome(req DeliverPromptRequest) (string, se
 			return "", session.PromptCouldNotConfirm, false, session.InstanceData{}, err
 		}
 		return "sent", deliveryStatus, false, session.InstanceData{}, nil
-	}
-
-	if req.SandboxOwner != "" {
-		// Defense in depth: the check above proved the target exists, so reaching
-		// here means it vanished under us. A sandbox-created task never creates.
-		return "", session.PromptCouldNotConfirm, false, session.InstanceData{}, notAttempted(fmt.Errorf("%w; %s", sandboxRefusal(
-			"the target session no longer exists; a sandbox-created task never creates one"), notDeliveredMarker))
 	}
 
 	// The session is absent and, because deliveries to this target serialize on
@@ -522,6 +497,11 @@ func (m *Manager) createMissingPromptTarget(req DeliverPromptRequest) (_ session
 		// a task delivery carries no claim — its parent comes from the task's
 		// added_by inside the create's dispatch resolution.
 		SessionID: req.SessionID,
+		// Provenance parity with createSessionScoped: a sandbox's send-prompt
+		// --create and a sandbox-owned task's auto-created target record the
+		// sandbox session as their creator, so the row says who made it and the
+		// generic credential-lending rules apply to the placement.
+		createdBySandbox: req.SandboxOwner,
 	})
 }
 

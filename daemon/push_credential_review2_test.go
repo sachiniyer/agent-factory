@@ -138,7 +138,12 @@ func (pf *pushFixture) track(t *testing.T, data session.InstanceData) *session.I
 	return inst
 }
 
-func TestSandboxCannotCreateOnAPushLicensedMachine(t *testing.T) {
+// Under parity a licensed-machine create is the caller's to make — the same
+// create a local agent runs. The licensed consequence is generic, not
+// create-time: the row's createdBySandbox stamp feeds the placement recorder
+// and taints the machine for the GitCredential route. Nothing in the scope
+// layer refuses by host name — licensed, aliased or unlisted alike.
+func TestSandboxCreatesOnAPushLicensedMachineAreParityCreates(t *testing.T) {
 	pf := newPushFixture(t)
 	pf.setConfig(func(c *config.Config) {
 		c.Hosts = map[string]config.HostConfig{
@@ -171,29 +176,13 @@ func TestSandboxCannotCreateOnAPushLicensedMachine(t *testing.T) {
 		gated.ServeHTTP(rec, pf.forwards.carry(req))
 		return rec.Code, rec.Body.String()
 	}
-	for _, host := range []string{"box1", " box1 ", "box1-alias", "by-address"} {
+	for _, host := range []string{"box1", " box1 ", "box1-alias", "by-address", "box9", "not-a-listed-host"} {
 		code, body := create(host)
-		assert.NotEqualf(t, http.StatusOK, code, "create on %q", host)
-		assert.Containsf(t, body, refuseSandboxCreateHost, "create on %q", host)
+		assert.Equalf(t, http.StatusOK, code, "create on %q: %s", host, body)
 	}
-	assert.Empty(t, created, "nothing reached the create")
-
-	// Third review of #6433: the refusal must not tell a sandbox WHICH names are
-	// licensed, so a licensed name answers exactly as a name that is not listed.
-	_, licensed := create("box1")
-	_, unlisted := create("not-a-listed-host")
-	assert.Equal(t, licensed, unlisted, "a licensed host and an unlisted one must be refused alike")
-	assert.NotContains(t, licensed, "push", "nor name the reason")
-
-	code, body := create("box9")
-	require.Equal(t, http.StatusOK, code, body)
-	assert.Equal(t, []string{"box9"}, created, "an unlicensed machine still takes a sandbox's create")
-
-	// The free-form target, opted in, names box9 too: then box9 is licensed.
-	pf.setConfig(func(c *config.Config) { c.SandboxSSH, c.SandboxPushCredentials = "ssh dev@box9.example", true })
-	code, body = create("box9")
-	assert.NotEqual(t, http.StatusOK, code)
-	assert.Contains(t, body, refuseSandboxCreateHost)
+	// Every pick reached the create verbatim — the scope does not inspect the
+	// host at all. What it adds is the project binding and the creator stamp.
+	assert.Equal(t, []string{"box1", " box1 ", "box1-alias", "by-address", "box9", "not-a-listed-host"}, created)
 }
 
 // --- N1: unknown provenance is not eligible ----------------------------------------

@@ -171,9 +171,12 @@ func (pf *pushFixture) eligiblePeer() {
 	pf.setConfig(func(c *config.Config) { c.SandboxSSH, c.SandboxPushCredentials = "ssh peerbox", true })
 }
 
-// An unlicensed session cannot move push credentials onto a licensed peer: not
-// by prompting it, scheduling a task for it, or archiving it with a push.
-func TestSandboxCredentialCannotDriveAPeerThatHasPushCredentials(t *testing.T) {
+// Under parity an unlicensed session drives a licensed peer the way a local
+// agent does: prompting it, archiving it with a push, or scheduling a task
+// for it are all the caller's verbs — the credential consequence is the
+// GENERIC one (a sandbox-created session can never hold push credentials),
+// not a per-request refusal. None of these requests is refused by the scope.
+func TestSandboxCredentialDrivesAPeerLikeALocalAgent(t *testing.T) {
 	pf := newPushFixture(t)
 	pf.placements["me"] = listedOn("box9", config.SSHConfig{Host: "box9.example"}, "ref-me") // not opted in
 	pf.eligiblePeer()
@@ -186,32 +189,9 @@ func TestSandboxCredentialCannotDriveAPeerThatHasPushCredentials(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			_, out := pf.call(t, pf.secret, call[0], call[1])
-			assert.Contains(t, out, refusePushEscalationText)
+			assert.NotContains(t, out, scopeRefusal, "%s is the caller's verb under parity", name)
 		})
 	}
-	// A task already stored is re-checked at every firing, and under the op lock.
-	_, err := pf.mgr.checkSandboxTaskDelivery(pf.me.ID, pf.repoA, "peer")
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), refusePushEscalationText)
-	err = pf.mgr.sandboxDeliveryGuard(pf.me.ID, pf.peer.ID, pf.repoA)(pf.peer, pf.repoA)
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), refusePushEscalationText)
-
-	// An archive WITHOUT a push moves no credential and is not this refusal.
-	_, out := pf.call(t, pf.secret, "/v1/ArchiveSession", `{"title":"peer"}`)
-	assert.NotContains(t, out, refusePushEscalationText)
-
-	// Anti-vacuous both ways: an eligible caller gains nothing (same project,
-	// same origin) and keeps the verbs; an ineligible peer is not refused.
-	pf.setConfig(func(c *config.Config) {
-		c.Hosts = map[string]config.HostConfig{"box9": {Host: "box9.example", PushCredentials: true}}
-	})
-	require.True(t, pf.mgr.pushEligible(pf.me))
-	_, out = pf.call(t, pf.secret, "/v1/SendPrompt", `{"title":"peer","prompt":"hi"}`)
-	assert.NotContains(t, out, refusePushEscalationText, "an eligible caller may prompt an eligible peer")
-	pf.setConfig(func(c *config.Config) { c.Hosts, c.SandboxPushCredentials = nil, false })
-	_, out = pf.call(t, pf.secret, "/v1/SendPrompt", `{"title":"peer","prompt":"hi"}`)
-	assert.NotContains(t, out, refusePushEscalationText, "prompting an ineligible peer moves no credential")
 }
 
 // --- finding 3: liveness is the last check, after every blocking step ---------
