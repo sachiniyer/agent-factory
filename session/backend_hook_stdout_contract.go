@@ -20,6 +20,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+
+	"github.com/sachiniyer/agent-factory/internal/remoteenv"
 )
 
 // hookEndpointJSON is the object launch_cmd echoes: the authed `af agent-server`
@@ -47,8 +49,8 @@ type hookEndpointJSON struct {
 // the script printed nothing points the reader at their script's own error
 // handling rather than at af. (The timeout case is carried by the wrapped error
 // from runHookScript — "signal: killed" — so it is not re-derived here.)
-func hookOutputSuffix(out []byte) string {
-	trimmed := strings.TrimSpace(redactHookOutputTokens(string(out)))
+func hookOutputSuffix(out []byte, injected []remoteenv.Var) string {
+	trimmed := strings.TrimSpace(redactHookOutputTokens(string(out), injected))
 	if trimmed == "" {
 		return "; it printed nothing — a hook script must report its own errors, " +
 			"or the cause reaches nobody (see docs/remote-hooks.md)"
@@ -196,11 +198,11 @@ func parseHookEndpoint(stdout string) (*AgentServerEndpoint, bool, *hookStdoutVi
 // hookStdoutExcerpt renders a safe, bounded summary of non-endpoint stdout for
 // the error's first line. A complete JSON value is structurally sanitized; an
 // unparseable value collapses to the redaction marker before any line is chosen.
-func hookStdoutExcerpt(offending string) string {
+func hookStdoutExcerpt(offending string, injected []remoteenv.Var) string {
 	if len(offending) > hookStdoutExcerptScanBytes {
 		offending = offending[:hookStdoutExcerptScanBytes]
 	}
-	for rest := redactHookOutputTokens(offending); rest != ""; {
+	for rest := redactHookOutputTokens(offending, injected); rest != ""; {
 		line, remainder, _ := strings.Cut(rest, "\n")
 		rest = remainder
 		trimmed := strings.TrimSpace(line)

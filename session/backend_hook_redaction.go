@@ -18,7 +18,16 @@ const hookOutputRedaction = remoteenv.ScrubMarker
 // payload whole. The injected set is the opposite — af resolved these
 // values itself, so a hook diagnostic that echoes one verbatim
 // (`{"error":"provider rejected <value>"}`) is scrubbed literally, in either
-// stream, however it was shaped.
+// stream.
+//
+// This byte-level pass is the first of TWO injected-value boundaries: it
+// matches the value's literal bytes in the raw captured stream. A JSON
+// serializer escapes a value's non-ASCII, control, and special bytes
+// (\uXXXX, \", \t, …), so the escaped spelling survives this pass and lives
+// on in a well-formed JSON diagnostic. The second boundary is in
+// redactHookOutputTokens: the JSON traversal there scrubs the DECODED string
+// value — what the parser actually saw — so any spelling that decodes to the
+// secret is caught after parse, however it was shaped.
 func redactHookInjectedValues(stream []byte, injected []remoteenv.Var) []byte {
 	return remoteenv.ScrubInjectedValues(stream, injected)
 }
@@ -36,12 +45,20 @@ func redactHookInjectedValues(stream []byte, injected []remoteenv.Var) []byte {
 // guessing at the same open-ended JSON grammar that repeatedly leaked new input
 // shapes. Over-redacting an error payload is safer than persisting a guessed
 // partial redaction.
-func redactHookOutputTokens(output string) string {
+//
+// injected is the same closed set redactHookInjectedValues operates on, carried
+// here because the JSON parser DECODES a value's escape spellings (\uXXXX, \",
+// \t) back into the literal bytes the raw-stream scrub could not match. The
+// traversal scrubs each decoded string leaf, so a hook that emitted its
+// diagnostic through a JSON serializer — escaped however the serializer chose
+// — cannot persist the secret by spelling it differently than the byte scrub
+// looked for.
+func redactHookOutputTokens(output string, injected []remoteenv.Var) string {
 	if strings.TrimSpace(output) == "" {
 		return output
 	}
 
-	redacted, parsed := redactHookJSONDocument(output)
+	redacted, parsed := redactHookJSONDocument(output, injected)
 	if !parsed {
 		return hookOutputRedaction
 	}
@@ -52,13 +69,13 @@ func redactHookOutputTokens(output string) string {
 // intentionally the admission check: Decoder.Decode alone accepts a valid value
 // followed by trailing malformed bytes, which would put an unparseable payload
 // back into the supposedly precise branch.
-func redactHookJSONDocument(document string) (string, bool) {
+func redactHookJSONDocument(document string, injected []remoteenv.Var) (string, bool) {
 	value, parsed := decodeHookJSONDocument(document)
 	if !parsed {
 		return "", false
 	}
 
-	value, _ = redactHookJSONValue(value)
+	value, _ = redactHookJSONValue(value, injected)
 	// Always re-encode, even when traversal found no surviving token field. The
 	// decoder collapses duplicate object members; returning the original bytes
 	// would resurrect an overwritten earlier member that traversal could not see.
@@ -89,7 +106,7 @@ func decodeHookJSONDocument(document string) (any, bool) {
 	return value, true
 }
 
-func redactHookJSONValue(value any) (any, bool) {
+func redactHookJSONValue(value any, injected []remoteenv.Var) (any, bool) {
 	switch value := value.(type) {
 	case map[string]any:
 		changed := false
@@ -99,7 +116,7 @@ func redactHookJSONValue(value any) (any, bool) {
 				changed = true
 				continue
 			}
-			redacted, childChanged := redactHookJSONValue(child)
+			redacted, childChanged := redactHookJSONValue(child, injected)
 			if childChanged {
 				value[key] = redacted
 				changed = true
@@ -109,7 +126,7 @@ func redactHookJSONValue(value any) (any, bool) {
 	case []any:
 		changed := false
 		for index, child := range value {
-			redacted, childChanged := redactHookJSONValue(child)
+			redacted, childChanged := redactHookJSONValue(child, injected)
 			if childChanged {
 				value[index] = redacted
 				changed = true
@@ -117,18 +134,34 @@ func redactHookJSONValue(value any) (any, bool) {
 		}
 		return value, changed
 	case string:
+		// The raw-stream scrub (redactHookInjectedValues) matches literal
+		// bytes only, so a JSON serializer's escape spellings (\uXXXX, \",
+		// \t, …) survive it. The decoder just unwound exactly those escapes,
+		// so a decoded string this far carries the value's literal bytes —
+		// scrub the closed set against what the parser actually saw before
+		// deciding whether the string is itself a serialized object. This is
+		// the second injected-value boundary, and it is the robust one: it
+		// scrubs every spelling that decodes to the secret without having to
+		// enumerate the shapes a serializer might emit.
+		changed := false
+		if len(injected) > 0 {
+			if scrubbed := string(remoteenv.ScrubInjectedValues([]byte(value), injected)); scrubbed != value {
+				value = scrubbed
+				changed = true
+			}
+		}
 		// A string can itself be a serialized payload, so one that could carry an
 		// object gets the same closed-set rule the top level applies to the whole
 		// output: parse it, or replace it. One that could not is left alone entirely
 		// — not even re-encoded, so an unrelated diagnostic stays byte-exact.
 		if !hookStringMayCarrySerializedObject(value) {
-			return value, false
+			return value, changed
 		}
-		redacted, parsed := redactHookJSONDocument(value)
+		redacted, parsed := redactHookJSONDocument(value, injected)
 		if !parsed {
 			return hookOutputRedaction, true
 		}
-		return redacted, redacted != value
+		return redacted, changed || redacted != value
 	default:
 		return value, false
 	}

@@ -590,7 +590,7 @@ func (p *hookProvisioner) runProvisionCmd() (*hookProvisionRecord, error) {
 		p.launchPgid = cmd.Process.Pid
 	}
 	if err != nil {
-		return nil, fmt.Errorf("provision_cmd failed (%s): %w%s", p.hooks.ProvisionCmd, err, hookOutputSuffix(out.CombinedDiagnostic()))
+		return nil, fmt.Errorf("provision_cmd failed (%s): %w%s", p.hooks.ProvisionCmd, err, hookOutputSuffix(out.CombinedDiagnostic(), out.injected))
 	}
 	// provision_cmd has EXITED 0. The stdout contract is parsed next, and the
 	// spend of the group id is deferred to the success branch below for a reason
@@ -626,17 +626,17 @@ func (p *hookProvisioner) runProvisionCmd() (*hookProvisionRecord, error) {
 		return nil, fmt.Errorf("provision_cmd (%s) printed something other than its host record on stdout: %s\n"+
 			"stdout carries the {\"host\",\"host_key\"} JSON and nothing else. Redirect every other writer off it — "+
 			"send progress to stderr — see docs/remote-hooks.md%s",
-			p.hooks.ProvisionCmd, hookStdoutExcerpt(out.DiagnosticSlice(violation.offending)), hookOutputSuffix(out.CombinedDiagnostic()))
+			p.hooks.ProvisionCmd, hookStdoutExcerpt(out.DiagnosticSlice(violation.offending), out.injected), hookOutputSuffix(out.CombinedDiagnostic(), out.injected))
 	}
 	if !sawJSON {
 		return nil, fmt.Errorf("provision_cmd (%s) exited 0 but printed no host record on stdout "+
-			"(see docs/remote-hooks.md for the recipe)%s", p.hooks.ProvisionCmd, hookOutputSuffix(out.CombinedDiagnostic()))
+			"(see docs/remote-hooks.md for the recipe)%s", p.hooks.ProvisionCmd, hookOutputSuffix(out.CombinedDiagnostic(), out.injected))
 	}
 	return nil, fmt.Errorf("provision_cmd (%s) exited 0 and printed JSON on stdout, but it is not a host record; "+
 		"it must be {\"host\":\"…\",\"host_key\":\"ssh-… AAAA…\"} with both non-empty (optional \"user\", \"port\"). "+
 		"host_key is REQUIRED: af pins it for this session so a machine created seconds ago can be VERIFIED rather "+
 		"than trusted on sight — read it from your provider's console output or guest attributes, or inject one via "+
-		"cloud-init before first boot%s", p.hooks.ProvisionCmd, hookOutputSuffix(out.CombinedDiagnostic()))
+		"cloud-init before first boot%s", p.hooks.ProvisionCmd, hookOutputSuffix(out.CombinedDiagnostic(), out.injected))
 }
 
 // HookHostsRoot is the af-home subdirectory holding the per-session pinned

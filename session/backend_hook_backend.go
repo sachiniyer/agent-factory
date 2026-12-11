@@ -670,7 +670,7 @@ func (p *hookProvisioner) launch() (*AgentServerEndpoint, error) {
 		// it. The path is added AFTER, so #1946's diagnostic detail and #1955's
 		// contract both hold.
 		return nil, fmt.Errorf("launch_cmd failed (%s): %w%s", p.hooks.LaunchCmd, err,
-			hookOutputSuffix(out.CombinedDiagnostic()))
+			hookOutputSuffix(out.CombinedDiagnostic(), out.injected))
 	}
 
 	endpoint, sawJSON, violation := parseHookEndpoint(string(out.Stdout))
@@ -686,16 +686,16 @@ func (p *hookProvisioner) launch() (*AgentServerEndpoint, error) {
 			"stdout carries the {\"url\",\"token\"} endpoint JSON and nothing else. Redirect every other "+
 			"writer off it — start a tunnel as `mytunnel >/dev/null 2>&1 &`, or send it to a file — and "+
 			"write progress to stderr instead. See docs/remote-hooks.md%s",
-			p.hooks.LaunchCmd, hookStdoutExcerpt(out.DiagnosticSlice(violation.offending)), hookOutputSuffix(out.CombinedDiagnostic()))
+			p.hooks.LaunchCmd, hookStdoutExcerpt(out.DiagnosticSlice(violation.offending), out.injected), hookOutputSuffix(out.CombinedDiagnostic(), out.injected))
 	}
 	if !sawJSON {
 		return nil, fmt.Errorf("launch_cmd (%s) exited 0 but printed no {\"url\",\"token\"} JSON on stdout "+
-			"(see docs/remote-hooks.md for the recipe)%s", p.hooks.LaunchCmd, hookOutputSuffix(out.CombinedDiagnostic()))
+			"(see docs/remote-hooks.md for the recipe)%s", p.hooks.LaunchCmd, hookOutputSuffix(out.CombinedDiagnostic(), out.injected))
 	}
 	return nil, fmt.Errorf("launch_cmd (%s) exited 0 and printed JSON on stdout, but it is not the endpoint record; "+
 		"it must echo the af agent-server's {\"url\",\"token\"} with both non-empty "+
 		"(see docs/remote-hooks.md for the recipe)%s",
-		p.hooks.LaunchCmd, hookOutputSuffix(out.CombinedDiagnostic()))
+		p.hooks.LaunchCmd, hookOutputSuffix(out.CombinedDiagnostic(), out.injected))
 }
 
 // reap runs delete_cmd to tear down whatever launch_cmd provisioned, idempotently
@@ -743,7 +743,7 @@ func (p *hookProvisioner) reap() error {
 		return nil
 	}
 	reapErr := fmt.Errorf("backend=hook: delete_cmd failed for %q: %s: %w", p.slug,
-		strings.TrimSpace(redactHookOutputTokens(string(out.CombinedDiagnostic()))), err)
+		strings.TrimSpace(redactHookOutputTokens(string(out.CombinedDiagnostic()), out.injected)), err)
 	if errors.Is(err, context.DeadlineExceeded) {
 		// A timeout is proof of NOTHING: delete_cmd was SIGKILLed mid-reap, so the
 		// remote workspace may still be running. Mark it unknown-state so
