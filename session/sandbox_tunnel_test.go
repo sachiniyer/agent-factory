@@ -559,6 +559,69 @@ func TestSuperviseTunnelSuspendResumeRetiresTheIncumbent(t *testing.T) {
 	p.reapMu.Unlock()
 }
 
+// TestResumeTransportJoinsTheRetiredSupervisor covers the half the generation
+// token cannot (#8333): a retired supervisor already PAST its gates — here
+// inside the re-dial's readiness probe — is still running when a quick resume
+// arrives. resumeTransport must wait for it to return before lifting paused,
+// so its in-flight step never lands on the resumed host beside the
+// successor's supervisor.
+//
+// PRE-FIX BEHAVIOR THIS REPRODUCES: resumeTransport lifted paused at once
+// while the retired loop was still inside its probe.
+func TestResumeTransportJoinsTheRetiredSupervisor(t *testing.T) {
+	entered := make(chan struct{}, 1)
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseProbe := func() { releaseOnce.Do(func() { close(release) }) }
+	p := &sandboxProvisioner{sshCmd: tunnelTestSleep}
+	child, done := startSupervisedTestTunnel(t, p, func(*sandboxProvisioner, time.Duration, time.Duration) error {
+		select {
+		case entered <- struct{}{}:
+		default:
+		}
+		<-release
+		return nil
+	})
+	t.Cleanup(func() {
+		releaseProbe()
+		p.reapMu.Lock()
+		p.stopTunnel()
+		p.reapMu.Unlock()
+	})
+	killTunnelGeneration(t, child)
+	select {
+	case <-entered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the supervisor never reached the re-dial's readiness probe")
+	}
+
+	// Suspend while the loop is mid-probe, then resume at once.
+	p.suspendTransport()
+	resumed := make(chan struct{})
+	go func() { p.resumeTransport(); close(resumed) }()
+
+	select {
+	case <-resumed:
+		t.Fatal("resumeTransport lifted the pause latch while the retired supervisor was still running")
+	case <-time.After(200 * time.Millisecond):
+	}
+	p.reapMu.Lock()
+	assert.True(t, p.paused, "the latch stays up until the retired supervisor is joined")
+	p.reapMu.Unlock()
+
+	releaseProbe()
+	requireSupervisorExit(t, done, 5*time.Second)
+	select {
+	case <-resumed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("resumeTransport never returned after the retired supervisor exited")
+	}
+	p.reapMu.Lock()
+	assert.False(t, p.paused)
+	assert.Nil(t, p.tunnel, "the retired loop published nothing over the resume")
+	p.reapMu.Unlock()
+}
+
 // TestSuperviseTunnelNoRedialOnTeardown pins the other half of "any exit other
 // than teardown": a child killed BY the stop path is never re-established —
 // the supervisor sees the latch, not an outage.

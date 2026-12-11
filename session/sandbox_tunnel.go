@@ -748,12 +748,11 @@ func (m *tunnelMonitor) noteEvent(err error) {
 // superviseTunnel is the per-session transport supervisor (#5571 W1.2). It runs
 // until the provisioner's stopped latch closes stoppedCh — teardown always
 // wins — and re-dials any generation that exits for any other reason.
-func (p *sandboxProvisioner) superviseTunnel() {
-	p.reapMu.Lock()
-	stoppedCh := p.stoppedChanLocked()
-	pausedCh := p.pausedChanLocked()
-	p.reapMu.Unlock()
+func (p *sandboxProvisioner) superviseTunnel() { p.newSupervisor()() }
 
+// superviseTunnelLoop is superviseTunnel's body over the generation tokens
+// newSupervisor captured.
+func (p *sandboxProvisioner) superviseTunnelLoop(stoppedCh, pausedCh chan struct{}) {
 	m := &tunnelMonitor{p: p}
 	// A healthy-timer armed for the last generation must not fire into an
 	// exited monitor — it would read the still-published current as alive and
@@ -914,6 +913,7 @@ func (p *sandboxProvisioner) suspendTransport() {
 		close(p.pausedCh)
 		p.pausedCh = nil
 	}
+	p.retireSupervisorsLocked()
 	killTunnel(p.tunnel)
 	p.setTunnel(nil)
 	// The dead generation's socket is unlinked here exactly as stopTunnel does —
@@ -927,7 +927,11 @@ func (p *sandboxProvisioner) suspendTransport() {
 // re-registers the tunnel through the ordinary reattach path — suspend only
 // cut the transport; the provisioner's remote identity (addr, token ref,
 // forwards) is untouched.
+//
+// The retired supervisors are joined FIRST (#8333), with paused still set, so
+// the flag never reads false while one of them is still running.
 func (p *sandboxProvisioner) resumeTransport() {
+	p.joinRetiredSupervisors()
 	p.reapMu.Lock()
 	p.paused = false
 	p.reapMu.Unlock()
