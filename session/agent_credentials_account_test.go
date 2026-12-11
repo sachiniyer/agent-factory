@@ -14,7 +14,8 @@ import (
 //
 //	CLAUDE_CONFIG_DIR replaces ~/.claude · CODEX_HOME replaces ~/.codex ·
 //	GEMINI_CLI_HOME replaces ~ itself (it is a HOME-like root — gemini's bundle
-//	shadows homedir() and appends .gemini, #3387).
+//	shadows homedir() and appends .gemini, #3387) · devin's XDG_DATA_HOME
+//	replaces ~/.local/share (devin keeps devin/credentials.toml under it, #5571).
 //
 // So <home>/<root>/<x> and <account dir>/<x> are the same file for the same
 // agent, and neither table gets to name a credential the other does not.
@@ -22,6 +23,7 @@ var accountCredentialRoots = map[string]string{
 	"claude": ".claude",
 	"codex":  ".codex",
 	"gemini": "",
+	"devin":  ".local/share",
 }
 
 // accountCredentialArtifactExclusions are mounted credential paths that are

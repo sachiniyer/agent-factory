@@ -5,6 +5,7 @@
 package session
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"os"
@@ -12,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/sachiniyer/agent-factory/internal/remoteenv"
 	"github.com/sachiniyer/agent-factory/internal/sessionenv"
 	"github.com/sachiniyer/agent-factory/session/tmux"
 )
@@ -20,10 +22,46 @@ import (
 // output, under the provision's pinned DOCKER_CONTEXT when one was resolved —
 // absent on paths that never provisioned (reap, teardown), which re-resolve
 // the current context as they always did.
+//
+// On a FAILED call the output is scrubbed of this session's injected values
+// before it returns (#8236, Codex): output paired with a nonzero exit is
+// diagnostic-grade — every caller embeds it in an error or log — while a
+// successful call's output is protocol (inspect payloads, mount tables,
+// endpoint answers) and must stay byte-exact. A scrubbed clone stderr like
+// `fatal: cannot exec '<GIT_SSH value>'` can then never smuggle the injected
+// helper into the error cloneWorkspace returns.
 func (p *dockerProvisioner) docker(timeout time.Duration, args ...string) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
-	return dockerExec(ctx, p.dockerEnvironment(), args...)
+	out, err := dockerExec(ctx, p.dockerEnvironment(), args...)
+	if err != nil {
+		out = remoteenv.ScrubInjectedValues(out, p.spec.InjectedEnv)
+	}
+	return out, err
+}
+
+// dockerRun is docker for the `docker run` call alone — the only CLI
+// invocation whose env block may carry injected pairs and synthesized
+// twins (the bare `-e NAME` args resolve through it; see
+// dockerRunEnvironment). The same failed-call scrub applies: `docker run`'s
+// diagnostics can echo the engine's complaint about a container-bound name.
+func (p *dockerProvisioner) dockerRun(timeout time.Duration, args ...string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	out, err := dockerExec(ctx, p.dockerRunEnvironment(), args...)
+	if err != nil {
+		out = remoteenv.ScrubInjectedValues(out, p.spec.InjectedEnv)
+	}
+	return out, err
+}
+
+// diagOut renders subprocess output for an error or log line — trimmed and
+// scrubbed of the session's injected values (#8236). The failed-call half is
+// handled inside docker/dockerRun themselves; this is for the inverse: a
+// successful call whose answer was not understood, which embeds the raw
+// answer in the refusal.
+func (p *dockerProvisioner) diagOut(out []byte) string {
+	return string(remoteenv.ScrubInjectedValues(bytes.TrimSpace(out), p.spec.InjectedEnv))
 }
 
 func (p *dockerProvisioner) agentName() string {
@@ -54,15 +92,50 @@ func (p *dockerProvisioner) dockerEnvironment() []string {
 	if p.dockerContextPin != "" {
 		env = append(env, "DOCKER_CONTEXT="+p.dockerContextPin)
 	}
+	return env
+}
+
+// dockerRunEnvironment is the client env for the `docker run` call ALONE —
+// the block the bare `-e NAME` args resolve through. The transport env
+// (dockerEnvironment) must never carry injected pairs: they are
+// container-bound values, so an injected DOCKER_HOST or DOCKER_CONTEXT
+// meant for programs inside the container would otherwise steer the
+// host-side engine and context selection — resolveDockerEngineEndpoint
+// reads DOCKER_HOST out of this env, and ensureDockerEngineLocal would
+// refuse a session whose daemon-side Docker config was fine (#8236
+// review). The synthesized proxy/selector twins land here for the same
+// reason — they exist to give bare `-e` names a value at run time, which
+// is also the only place the injected pairs may live.
+func (p *dockerProvisioner) dockerRunEnvironment() []string {
+	// The operator's injected pairs (#8236) land in the client env last-wins:
+	// the bare `-e NAME` runContainer emits resolves HERE, so the value crosses
+	// into the container through docker's own name lookup — never as a
+	// `-e NAME=value` in argv. File-sourced names are absent from os.Environ()
+	// and env-sourced ones carry the same value the daemon already has, so the
+	// overlay either appends the pair or re-states it identically.
+	env := remoteenv.Overlay(p.dockerEnvironment(), p.spec.InjectedEnv)
+	// The resolved context pin must still win LAST inside the run env —
+	// injectRemoteEnv already refuses the docker client selectors for this
+	// backend, but `docker run` is the one call where the block is both the
+	// CLI's engine selection and the -e lookup: re-asserting the pin keeps
+	// container creation on the engine provision recorded even if a selector
+	// name ever reaches InjectedEnv by another path.
+	if p.dockerContextPin != "" {
+		env = append(env, "DOCKER_CONTEXT="+p.dockerContextPin)
+	}
+	if len(p.credentialMounts) == 0 {
+		return env
+	}
 	// The bare `-e NAME` emitted for a normalized proxy twin resolves here:
 	// synthesize NAME=<forwarded spelling's host value>. The twin is not in the
 	// client's allowlist unless the operator forwarded it, so the synthesized
 	// entry is the only one that name can resolve to. Same credential-mount
-	// scope as containerEnvironmentNames (#7529 R8).
-	if len(p.credentialMounts) == 0 {
-		return env
-	}
-	_, synth := credentialMountGroupForwarding(p.spec.SessionEnvPassthrough, os.Environ())
+	// scope as containerEnvironmentNames (#7529 R8). The twin synthesis must
+	// resolve the forwarded spelling from the SAME source the container name
+	// list uses — os.Environ plus the injected pairs — or a file-only
+	// injected proxy would ship HTTP_PROXY yet leave the image's own
+	// http_proxy ENV live beside it (#8236 P2).
+	_, synth := credentialMountGroupForwarding(p.spec.SessionEnvPassthrough, remoteenv.Overlay(os.Environ(), p.spec.InjectedEnv))
 	return append(env, synth...)
 }
 
@@ -88,7 +161,13 @@ func (p *dockerProvisioner) execSh(timeout time.Duration, script string) ([]byte
 // passthrough name the daemon env lacks emits nothing, and exempting the
 // claim would let the image's own ENV value through instead (#7891 R6).
 func (p *dockerProvisioner) forwardedEnvNames() []string {
-	source := os.Environ()
+	// The boundary's "carries a value" verdict must be computed from the same
+	// overlaid source containerEnvironmentNames uses — os.Environ plus the
+	// injected pairs. A file-sourced injected name IS delivered to the
+	// container (its bare -e resolves through the overlaid client env), so
+	// leaving it out here would drop it from the provisioning git env and
+	// the AF_GIT_FORWARDED marker while the value itself travels (#8236 P2).
+	source := remoteenv.Overlay(os.Environ(), p.spec.InjectedEnv)
 	names := sessionenv.DockerForwardNames(source, p.agentName(), p.spec.SessionEnvPassthrough)
 	if len(p.credentialMounts) > 0 {
 		twins, _ := credentialMountGroupForwarding(p.spec.SessionEnvPassthrough, source)
@@ -156,8 +235,13 @@ func (p *dockerProvisioner) containerEnvEmissions() []string {
 		if !slices.Contains(p.spec.SessionEnvPassthrough, "GIT_CONFIG_SYSTEM") {
 			entries = append(entries, "GIT_CONFIG_SYSTEM=/etc/gitconfig")
 		}
+		// Same overlaid source as containerEnvironmentNames — a file-sourced
+		// injected selector (EDITOR via remote_env.file) IS an operator claim,
+		// so its sibling's default re-assert (VISUAL=/bin/false) must not
+		// clobber the twin synthesized from the injected value (#8236 P2).
 		entries = append(entries,
-			credentialMountReassertEntries(p.agentName(), p.spec.SessionEnvPassthrough, os.Environ())...)
+			credentialMountReassertEntries(p.agentName(), p.spec.SessionEnvPassthrough,
+				remoteenv.Overlay(os.Environ(), p.spec.InjectedEnv))...)
 	}
 	if p.spec.Account.Dir != "" || len(p.credentialMounts) > 0 {
 		for _, arg := range p.afGitConfigMarkerArgs(forwardedNames) {
@@ -291,7 +375,7 @@ func (p *dockerProvisioner) agentGitConfigFile() (string, bool) {
 	// not a valued entry set the name (#7949 review R1). A name-only
 	// presence therefore resolves to unset; a defined-empty result names
 	// no global file git reads at all.
-	switch value, state := dockerRunArgsEnvValue(p.runArgs, "GIT_CONFIG_GLOBAL", p.dockerEnvironment()); state {
+	switch value, state := dockerRunArgsEnvValue(p.runArgs, "GIT_CONFIG_GLOBAL", p.dockerRunEnvironment()); state {
 	case dockerRunArgsEnvSet:
 		if value == "" {
 			return "", false
@@ -303,10 +387,15 @@ func (p *dockerProvisioner) agentGitConfigFile() (string, bool) {
 	// The bare -e forward af emits for a host-valued claim resolves in the
 	// same CLI environment, so a forwarded-but-host-empty claim pins the
 	// name defined-empty rather than falling to the image ENV — the same
-	// no-target collapse as a defined-empty run_args value.
+	// no-target collapse as a defined-empty run_args value. The lookup is
+	// the run env (dockerEnvironment plus the injected overlay): an
+	// injected GIT_CONFIG_GLOBAL resolves to the operator's file just as a
+	// daemon-env one would (#8236).
 	if slices.Contains(p.forwardedEnvNames(), "GIT_CONFIG_GLOBAL") {
-		if value := os.Getenv("GIT_CONFIG_GLOBAL"); value != "" {
-			return value, true
+		for _, entry := range p.dockerRunEnvironment() {
+			if value, ok := strings.CutPrefix(entry, "GIT_CONFIG_GLOBAL="); ok && value != "" {
+				return value, true
+			}
 		}
 		return "", false
 	}
@@ -488,6 +577,14 @@ var afProvisionKeepNames = []string{"PATH", "HOME"}
 // machinery, and every non-git name the linked libraries would read
 // (#8014 N6/N7).
 //
+// HOW the ambient-valued legs travel changed on review (#8236): `env -i`
+// can only re-add a name through its argv, and argv is inspectable, so a
+// value — forwarded or injected — must never ride it. Literal legs stay
+// in the argv; every `NAME=$NAME` expansion is written into a heredoc on
+// fd 3 (`exec 3<<` — a redirection on the special builtin, so no
+// command's argv sees the data), and a `sh -c` loader inside the wall
+// `export`s each staged pair before exec'ing the real script.
+//
 // The other container `sh -c` execs af issues bypass this preamble on
 // purpose — each is inert by CONTENT, an af-composed probe or bookkeeping
 // script that spawns no TLS-reading child (#7895):
@@ -542,25 +639,63 @@ func (p *dockerProvisioner) trustPathUnpinnedScript(script string) string {
 		}
 		clauses = append(clauses, "unset "+name)
 	}
-	keep := make([]string, 0, len(afProvisionKeepNames)+len(forwarded)+8)
-	// emitted records every name the re-exec argv already speaks for, so a
-	// later leg can never shadow it with a duplicate NAME= arg — duplicate
-	// entries resolve last-wins in `env`, so a blank GIT_CONFIG_NOSYSTEM=
-	// appended after the literal GIT_CONFIG_NOSYSTEM=1 would reopen the
-	// system gitconfig the literal exists to close.
+	// Every leg splits by VALUE ORIGIN, not by name class: `env -i` can
+	// re-add a name only through its own argv — and argv is inspectable
+	// (/proc/<pid>/cmdline inside the container, the host's exec-audit).
+	// Af-authored literals (pins, selector defaults, the af-owned
+	// GIT_CONFIG_GLOBAL path, defined-empty blanks) carry no operator or
+	// ambient value, so argv can hold them; anything that EXPANDS an
+	// ambient name — the keep pass, the forwarded names, the valued
+	// emissions, the trust-pin survivors, the XDG redirect — is staged
+	// through the heredoc on fd 3 instead (#8236 review: an injected
+	// secret must never reach any command line, in-container included).
+	//
+	// The staging frame is TWO lines per name — `NAME ${#NAME}` then the
+	// value's line(s) — never one `NAME=$NAME`: a value containing a
+	// newline would otherwise split into a fake second assignment, and
+	// multiline values are part of the contract (remoteEnvScriptBody
+	// shell-quotes them for the same reason). The loader reads the name
+	// and byte length, then accumulates lines until the staged value is
+	// whole; the leading `LC_ALL=C` clause and the env -i literal pin
+	// the same locale on both sides, so ${#} counts bytes identically
+	// where the frame is expanded and where it is read. emitted records
+	// every name a leg already spoke for so a later leg can never shadow
+	// it — within `env`'s argv duplicate NAME= args resolve last-wins,
+	// and across the fd frames the loader's exports apply in order; the
+	// first leg to claim a name stays its only writer.
 	emitted := make(map[string]bool)
-	for _, name := range afProvisionKeepNames {
-		keep = append(keep, fmt.Sprintf(`"%s=$%s"`, name, name))
+	var argvKeep, envLines []string
+	stage := func(name, lenExp, valExp string) {
+		envLines = append(envLines, name+" "+lenExp, valExp)
 		emitted[name] = true
+	}
+	// `NAME ${#NAME}` + `$NAME` — an unconditional ambient pass: an
+	// undefined name stages length 0 and exports NAME=, exactly as the
+	// old `NAME=$NAME` leg emitted `NAME=`.
+	stageAmbient := func(name string) { stage(name, "${#"+name+"}", "$"+name) }
+	// `NAME ${NAME+${#NAME}}` + `$NAME` — the trust-pin survivor's
+	// define-or-absent rule: an undefined name stages an EMPTY length
+	// the loader skips; defined-empty stages 0 and exports `NAME=` — the
+	// old `case ${NAME+x}` leg, verbatim.
+	stageSurvivor := func(name string) {
+		stage(name, "${"+name+"+${#"+name+"}}", "$"+name)
 	}
 	// The literals the keep list may carry — a name the operator
 	// forwarded must not also appear as an af literal (duplicate NAME=
 	// args resolve inconsistently across env implementations).
 	for _, pin := range [][2]string{{"LC_ALL", "C"}, {"GIT_TERMINAL_PROMPT", "0"}} {
 		if !slices.Contains(forwarded, pin[0]) {
-			keep = append(keep, pin[0]+"="+pin[1])
+			argvKeep = append(argvKeep, pin[0]+"="+pin[1])
 			emitted[pin[0]] = true
 		}
+	}
+	// A forwarded LC_ALL is the operator's locale claim — capture the
+	// ambient value into a scratch BEFORE the framing pin below overwrites
+	// it, so the staged value (at the tail) is theirs rather than the C
+	// the ${#} byte agreement needs (Codex round-6 #8236).
+	lcAllForwarded := slices.Contains(forwarded, "LC_ALL")
+	if lcAllForwarded {
+		clauses = append(clauses, "__af_lc=${LC_ALL-}")
 	}
 	for _, pair := range afProvisionSelectorPairs {
 		if slices.Contains(forwarded, pair[0]) || slices.Contains(forwarded, pair[1]) {
@@ -571,14 +706,14 @@ func (p *dockerProvisioner) trustPathUnpinnedScript(script string) string {
 		}
 		for _, name := range pair {
 			def, _ := sessionenv.GitSelectorDefault(name)
-			keep = append(keep, name+"="+shellQuote(def))
+			argvKeep = append(argvKeep, name+"="+shellQuote(def))
 			emitted[name] = true
 		}
 	}
 	claimed := p.afGitConfigClaims(forwarded)
 	if afGitConfigActive(claimed) {
 		if !claimed["GIT_CONFIG_NOSYSTEM"] && !claimed["GIT_CONFIG_SYSTEM"] {
-			keep = append(keep, "GIT_CONFIG_NOSYSTEM=1")
+			argvKeep = append(argvKeep, "GIT_CONFIG_NOSYSTEM=1")
 			emitted["GIT_CONFIG_NOSYSTEM"] = true
 		}
 		switch {
@@ -589,43 +724,56 @@ func (p *dockerProvisioner) trustPathUnpinnedScript(script string) string {
 			// XDG-only claim would deliver nothing under af's own file —
 			// point the redirect at the claimed file instead, which also
 			// keeps the image's ~/.gitconfig shadowed (Codex on #7891 N1).
-			keep = append(keep, `"GIT_CONFIG_GLOBAL=${XDG_CONFIG_HOME%/}/git/config"`)
-			emitted["GIT_CONFIG_GLOBAL"] = true
+			// The value is a synthesized expansion, not an ambient name —
+			// stage it through a preamble temp so its byte length rides
+			// the frame; env -i drops the temp inside.
+			clauses = append(clauses, `__af_g=${XDG_CONFIG_HOME%/}/git/config`)
+			stage("GIT_CONFIG_GLOBAL", "${#__af_g}", "$__af_g")
 		default:
-			keep = append(keep, "GIT_CONFIG_GLOBAL="+shellQuote(p.afGitConfigFile()))
+			argvKeep = append(argvKeep, "GIT_CONFIG_GLOBAL="+shellQuote(p.afGitConfigFile()))
 			emitted["GIT_CONFIG_GLOBAL"] = true
 		}
 	}
-	clauses = append(clauses, "set -- env -i "+strings.Join(keep, " "))
+	for _, name := range afProvisionKeepNames {
+		stageAmbient(name)
+	}
+	var deferredLocale []string
 	for _, name := range forwarded {
 		if emitted[name] {
 			continue
 		}
-		emitted[name] = true
-		clauses = append(clauses, fmt.Sprintf(`set -- "$@" "%s=$%s"`, name, name))
+		// Locale names stage LAST: an exported LC_ALL/LANG/LC_* inside the
+		// loader changes what ${#} counts for every frame after it, so the
+		// frame goes to the tail where nothing is left to miscount.
+		if name == "LC_ALL" || name == "LANG" || strings.HasPrefix(name, "LC_") {
+			deferredLocale = append(deferredLocale, name)
+			continue
+		}
+		stageAmbient(name)
 	}
 	// Every env assignment af itself emits -e for rides the wall — the
 	// container-env boundary af built is af's own, so an ambient pass or
 	// an empty literal carries af's value and nothing else can reach it.
-	// A defined-empty `NAME=` emission becomes a literal arg — provably
-	// af's empty whatever an image ENV or a shadowing spelling left
-	// ambient (the account loader's GIT_CONFIG_VALUE_0= blank a forwarded
-	// count needs, Codex round-3 on #8014). Any other af emission — the
-	// synthesized proxy twins, the valued re-asserts, the af markers —
-	// passes ambient, which IS af's value because docker -e dominates the
-	// image's ENV and every af-emitted name is refused to docker.run_args
-	// or appended after it last-wins (Codex round-4: the blank-only leg
-	// still dropped the loader's nonempty `http_proxy=<operator value>`,
-	// so HTTP clones bypassed the forwarded proxy). A name already
-	// emitted — a keep literal or a forwarded pass — is never re-argued,
-	// and neither is the trust-pin pair: its -e NAME= blanks must not
-	// ride in as literals either (a defined-empty SSL_CERT_FILE is a
-	// broken CA file to openssl) — the sibling-guarded unset above and
-	// the survivor clauses below are its only legs (#8017 N9 keeps
-	// the master's ambient semantics: an image's own pair is free power
-	// the image already had — it can rewrite its own CA store — and an
-	// operator forward wins over it).
+	// A defined-empty `NAME=` emission becomes a literal argv arg —
+	// provably af's empty whatever an image ENV or a shadowing spelling
+	// left ambient (the account loader's GIT_CONFIG_VALUE_0= blank a
+	// forwarded count needs, Codex round-3 on #8014). Any other af
+	// emission — the synthesized proxy twins, the valued re-asserts, the
+	// af markers — passes ambient, which IS af's value because docker -e
+	// dominates the image's ENV and every af-emitted name is refused to
+	// docker.run_args or appended after it last-wins (Codex round-4: the
+	// blank-only leg still dropped the loader's nonempty
+	// `http_proxy=<operator value>`, so HTTP clones bypassed the
+	// forwarded proxy). A name already emitted — an argv literal or an fd
+	// line — is never re-argued, and neither is the trust-pin pair: its
+	// -e NAME= blanks must not ride in as literals either (a
+	// defined-empty SSL_CERT_FILE is a broken CA file to openssl) — the
+	// sibling-guarded unset above and the survivor lines below are its
+	// only legs (#8017 N9 keeps the master's ambient semantics: an
+	// image's own pair is free power the image already had — it can
+	// rewrite its own CA store — and an operator forward wins over it).
 	trustPins := sessionenv.TrustPathPinNames()
+	var emptyPins []string
 	for _, entry := range p.containerEnvEmissions() {
 		name, value, hasEq := strings.Cut(entry, "=")
 		if !hasEq {
@@ -636,24 +784,81 @@ func (p *dockerProvisioner) trustPathUnpinnedScript(script string) string {
 		}
 		emitted[name] = true
 		if value == "" {
-			clauses = append(clauses, "set -- \"$@\" "+name+"=")
+			emptyPins = append(emptyPins, name+"=")
 		} else {
-			clauses = append(clauses, fmt.Sprintf(`set -- "$@" "%s=$%s"`, name, name))
+			stageAmbient(name)
 		}
 	}
-	// The survivors are `case` for the same N12 reason as the unsets:
-	// `${NAME+x}` expands to x only when NAME is defined, and the `x`
-	// pattern matches exactly that — no test builtin runs.
+	// The survivors' define-or-absent rule rides the frame's conditional
+	// length — `${NAME+${#NAME}}` yields the length only when NAME is
+	// defined (defined-empty still yields 0 and exports `NAME=`),
+	// matching the old `case ${NAME+x}` leg exactly. No test builtin
+	// runs in either spelling — the heredoc needs none at all (#8017
+	// N12).
 	for _, name := range sessionenv.TrustPathPinNames() {
 		if slices.Contains(forwarded, name) {
 			continue // the forwarded pass above already carried it
 		}
-		clauses = append(clauses,
-			fmt.Sprintf(`case ${%s+x} in x) set -- "$@" "%s=$%s";; esac`, name, name, name))
+		stageSurvivor(name)
 	}
-	clauses = append(clauses, `exec "$@" `+dockerContainerShell+" -c "+shellQuote(script))
-	return strings.Join(clauses, "; ")
+	// The deferred locale frames go last: the loader's byte counting stays
+	// under the C pin for every earlier frame, and the operator's locale
+	// still lands for the exec'd payload. LC_ALL's ambient value was
+	// captured into __af_lc before the framing pin overwrote it (Codex
+	// round-6 #8236).
+	for _, name := range deferredLocale {
+		if name == "LC_ALL" {
+			stage("LC_ALL", "${#__af_lc}", "$__af_lc")
+			continue
+		}
+		stageAmbient(name)
+	}
+	// `exec 3<<` is a bare redirection on the special builtin — it opens
+	// the heredoc as fd 3 of THIS shell with the expansions applied at
+	// read time, so no command's argv ever carries a value. The
+	// preceding `LC_ALL=C` makes ${#} count bytes on this side of the
+	// wall — the loader pins the same literal inside — so a staged
+	// length is a byte count both shells agree on. `env -i` inherits
+	// the fd untouched, and the loader inside the wall exports each
+	// staged value via `export` — a special builtin, so no
+	// image-exported BASH_FUNC_ can interpose (same N12 constraint as
+	// the unsets).
+	clauses = append(clauses, "LC_ALL=C", "export LC_ALL")
+	out := strings.Join(clauses, "; ")
+	out += "; exec 3<<__AF_PROV_ENV__\n" + strings.Join(envLines, "\n") + "\n__AF_PROV_ENV__\n"
+	argv := append(append([]string{"env", "-i"}, argvKeep...), emptyPins...)
+	out += "exec " + strings.Join(argv, " ") + " " +
+		dockerContainerShell + " -c " + shellQuote(afProvisionEnvLoader) + " _af " +
+		dockerContainerShell + " -c " + shellQuote(script)
+	return out
 }
+
+// afProvisionEnvLoader runs INSIDE the env -i wall as `sh -c <loader>
+// _af <cmd...>`: fd 3 carries one frame per staged ambient value — a
+// `NAME LEN` header line then the value's own line(s) — which argv
+// could not carry (#8236 review). The byte-length prefix makes the
+// staging lossless: a value containing newlines occupies more than one
+// line, so the loader accumulates until ${#_af_v} reaches the count
+// (LC_ALL=C on both sides of the wall makes ${#} count bytes). An empty
+// or non-numeric length skips the name — the trust-pin survivor's
+// define-or-absent rule — while the unconditional first `read` still
+// consumes the frame's single value line. `read`, `export`, `exec` and
+// `case` are builtins or reserved words, the loader's own $@ IS the
+// command, and the staged text is runtime data to `export` — never
+// re-parsed, so metacharacters stay inert. Every read pins its own IFS —
+// an injected IFS would otherwise persist through export and resplit the
+// space-separated headers: the header read fixes the ' ' split, the value
+// reads fix ” so whitespace survives verbatim.
+const afProvisionEnvLoader = `while IFS=' ' read -r _af_n _af_l; do
+	IFS= read -r _af_v || _af_v=
+	case $_af_l in ''|*[!0-9]*) continue;; esac
+	while [ "${#_af_v}" -lt "$_af_l" ]; do
+		IFS= read -r _af_p || break
+		_af_v="$_af_v
+$_af_p"
+	done
+	export "$_af_n=$_af_v"
+done <&3; exec 3<&-; exec "$@"`
 
 func (p *dockerProvisioner) shortID() string {
 	if len(p.containerID) > 12 {

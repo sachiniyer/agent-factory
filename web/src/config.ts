@@ -330,6 +330,7 @@ const COMMA_LIST_KEYS: ReadonlySet<string> = new Set([
   "limit_account_candidates",
   "network.allowed_hosts",
   "network.cors_allowed_origins",
+  "remote_env.names",
 ]);
 
 /** Mirrors config.commaJoinStringList's representable check: every element is

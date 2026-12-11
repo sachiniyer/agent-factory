@@ -445,6 +445,16 @@ func (r *redactor) redactInstanceData(d *session.InstanceData) {
 	if d.Host != "" {
 		d.Host = redactedHostPlaceholder(d.Host)
 	}
+	// RemoteEnv carries the operator-chosen variable NAMES injected into this
+	// session (#8236). A name is operator-picked text that can name an internal
+	// service, so it takes Account's trade — the marker keeps the count and the
+	// per-entry Source enum legible without publishing the names. The VALUE is
+	// never in the record: remoteenv.Var.Value is json:"-" and never marshals.
+	for i := range d.RemoteEnv {
+		if d.RemoteEnv[i].Name != "" {
+			d.RemoteEnv[i].Name = redactedMarker
+		}
+	}
 	// AccountAgent is the namespace Account was selected in (#4430 round 4).
 	// af only writes the credential-boundary agent enum there — the same value
 	// PendingAccountSwap.AccountAgent keeps — so it stays legible next to the

@@ -2552,6 +2552,9 @@
       },
       "SetConfigValueRequest": {
         "tui": {
+          "hosts_edit.host.remote_env": {
+            "ok": "The `,` config overlay's host add-form edits connectivity fields only — the remote_env leaf (#8236) is operator-owned and set through `af config set hosts.<name>.remote_env` or the config file, both of which ride the same daemon hosts_edit write path."
+          },
           "hosts_edit.host.push_credentials": {
             "ok": "The TUI host editor (ui/config_pane_hosts.go commitHostAdd) assigns every HostConfig field it exposes by name, and it deliberately has no push-credentials control: the opt-in is an operator trust statement written through `af hosts add --push-credentials` or a `hosts` table write, not a form toggle the TUI offers."
           }
@@ -3168,6 +3171,9 @@
         },
         "hosts_edit.host.use_ssh_config": {
           "ok": "The web DOES send this — inside the whole HostConfig object it passes under hosts_edit.host (the HostsEdit.host literal in web/src/index.ts doHostAdd, typed by web/src/types.ts HostEntry). The derivation reads one level of nesting, so the inner fields are declared rather than derived; every one the add form fills rides inside that object."
+        },
+        "hosts_edit.host.remote_env": {
+          "ok": "The web host add-form does not render a remote_env field — HostEntry in web/src/types.ts carries connectivity fields only. The leaf (#8236) is operator-owned and set through `af config set hosts.<name>.remote_env` or the config file, both riding the same hosts_edit write path."
         },
         "hosts_edit.host.push_credentials": {
           "ok": "The web's HostEntry type (web/src/types.ts) has no push_credentials member, so no object it builds can name the field — the add form has no opt-in control by design: the licence is an operator trust statement written through `af hosts add --push-credentials` or a `hosts` table write, not a form toggle. The same is true of the TUI host editor."

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/sachiniyer/agent-factory/internal/remoteenv"
 	"github.com/sachiniyer/agent-factory/internal/runtimetoken"
 	"github.com/sachiniyer/agent-factory/log"
 )
@@ -300,6 +301,7 @@ func (i *Instance) ReattachSandbox() error {
 	priorAgentConfigSkipped := append([]string(nil), i.agentConfigSkipped...)
 	priorSetupHookFailed := i.setupHookFailed
 	loaderTeardown := i.runtimeTeardown
+	priorRemoteEnv := append([]remoteenv.Entry(nil), i.remoteEnvEntries...)
 	i.mu.Unlock()
 	if !stillCurrent {
 		p.abandonUnadoptedTunnel()
@@ -314,7 +316,7 @@ func (i *Instance) ReattachSandbox() error {
 		// provisioned machine forever.
 		teardown = loaderTeardown
 	}
-	if err := i.bindProvisionResult(ProvisionResult{Backend: b, Endpoint: endpoint, Teardown: teardown, CallbackUnavailable: priorCallbackReason, AgentConfigSkipped: priorAgentConfigSkipped, SetupHookFailed: priorSetupHookFailed}); err != nil {
+	if err := i.bindProvisionResult(ProvisionResult{Backend: b, Endpoint: endpoint, Teardown: teardown, CallbackUnavailable: priorCallbackReason, AgentConfigSkipped: priorAgentConfigSkipped, SetupHookFailed: priorSetupHookFailed, RemoteEnv: priorRemoteEnv}); err != nil {
 		p.abandonUnadoptedTunnel()
 		return fmt.Errorf("reattach %q: %w", i.Title, err)
 	}

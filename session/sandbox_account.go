@@ -52,7 +52,14 @@ var accountCredentialRel = map[string][]string{
 		".gemini/gemini-credentials.json",
 		".gemini/google_accounts.json",
 	},
+	// devin's account dir is a DATA HOME (XDG_DATA_HOME), so its one login file
+	// sits a level down; its session history, logs and daemon socket beside it
+	// stay out of the sync (internal/sessionenv/account_devin.go).
+	tmux.ProgramDevin: {devinCredentialRel},
 }
+
+// devinCredentialRel is devin's login file inside an account data home.
+const devinCredentialRel = "devin/credentials.toml"
 
 const (
 	sshAccountSubdir = "account"
@@ -149,7 +156,7 @@ func (w *sandboxWorkspace) accountScrubEnv() string {
 	// `rm -f` first makes the report reflect THIS launch alone: it clears a
 	// stale file from the dir's previous life and a planted symlink alike
 	// (rm removes the link itself before `>` would follow it).
-	if discarded := sessionenv.AccountDiscardedEnvNames(w.spec.Account.Agent, w.spec.SessionEnvPassthrough); len(discarded) > 0 && w.spec.Account.Agent == discardedWarningAgent {
+	if discarded := sessionenv.AccountDiscardedEnvNames(w.spec.Account.Agent, w.spec.SessionEnvPassthrough); len(discarded) > 0 && discardedWarningAgents[w.spec.Account.Agent] {
 		report := shellQuote(w.DiscardedEnvReportPath())
 		b.WriteString("( rm -f " + report + "; _af_dropped=\n")
 		// The twin claim the scrub below performs: an unforwarded proxy
@@ -391,7 +398,8 @@ func accountScopeSeed(agent string) map[string][]byte {
 // rather than a later pass, so a declared sandbox_agent_config file landing
 // afterward can still win — the precedence the marker guard already gives a
 // user's own file. Only the discovery seams take one: claude's guidance rides
-// --plugin-dir outside the scope, and the remaining agents are not
+// --plugin-dir outside the scope, devin's skills live in its config home, which
+// its data-home scope does not move, and the remaining agents are not
 // account-scopable. The consent check is the same global_agent_skills gate
 // the launch's write honors — asked of the ONE answer this swap acts on, the
 // snapshot the in-sandbox relaunch installs (swapSkillConsent, #7644), never
@@ -414,8 +422,9 @@ func accountStageSeed(agent string, consent globalSkillConsent) map[string][]byt
 // scopeDiscoveredSkillRel is the account-scope-relative path of af's managed
 // skill for the agents that DISCOVER guidance under the account's config root
 // — codex under skills/, gemini under .gemini/skills — and false for the rest:
-// claude's guidance rides --plugin-dir outside the scope, and the remaining
-// agents are not account-scopable. The path derives from the same skills-base
+// claude's guidance rides --plugin-dir outside the scope, devin's skills stay in
+// its config home outside its data-home scope, and the remaining agents are not
+// account-scopable. The path derives from the same skills-base
 // functions the launch's own write resolves through, so a staged scope and a
 // scoped local launch cannot disagree on the shape.
 func scopeDiscoveredSkillRel(agent string) (string, bool) {

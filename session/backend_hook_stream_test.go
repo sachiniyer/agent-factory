@@ -60,7 +60,7 @@ echo 'to-stderr' >&2
 `)
 
 	out, _, err := runHookScriptWithResolvedEnvironment(
-		hookDeleteTimeout, script, "", nil, nil, "--name", "x",
+		hookDeleteTimeout, script, "", nil, nil, nil, "--name", "x",
 	)
 	require.NoError(t, err)
 	assert.Equal(t, "to-stdout", strings.TrimSpace(string(out.Stdout)))

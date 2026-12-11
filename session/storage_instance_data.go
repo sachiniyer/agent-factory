@@ -3,6 +3,7 @@ package session
 import (
 	"time"
 
+	"github.com/sachiniyer/agent-factory/internal/remoteenv"
 	"github.com/sachiniyer/agent-factory/session/git"
 )
 
@@ -721,6 +722,13 @@ type InstanceData struct {
 	// failure is still true after a restart, so the row keeps saying so until
 	// a later provision replaces the note. Additive + omitempty.
 	SetupHookFailed string `json:"setup_hook_failed,omitempty"`
+	// RemoteEnv is the name+source record of the operator env variables this
+	// session's provision injected (#8236) — `af sessions get` and `af doctor`
+	// show exactly this: a name and whether its value came from the daemon's
+	// environment or the env file. The Entry type has no value field at all,
+	// so persisting and serializing it can never leak a value. Refreshed by
+	// every reprovision like AgentConfigSkipped.
+	RemoteEnv []remoteenv.Entry `json:"remote_env,omitempty"`
 	// ArchiveReport makes a deliberately incomplete archive discoverable across
 	// daemon restarts and at restore time. It lives beside the session record,
 	// never inside the copied tree where a user path could collide with it. Live

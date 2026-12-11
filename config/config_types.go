@@ -237,6 +237,20 @@ type Config struct {
 	// .claude.json, config.toml, AGENTS.md). Global-only, like sandbox.ssh: a
 	// repository must never choose what af copies off the daemon box or where.
 	SandboxAgentConfig []string `json:"sandbox_agent_config,omitempty" toml:"sandbox_agent_config,omitempty"`
+	// RemoteEnv is the operator-owned injection set for off-box sessions
+	// (#8236): exact environment variable names the daemon resolves at
+	// provisioning time — from its own process environment first, then the
+	// operator env file — and delivers to the session's remote side through
+	// channels that never put a value in argv, logs, errors, or API rows
+	// (an ssh-fed 0600 file in the session dir, docker's bare `-e NAME`
+	// client-env lookup, or launch_cmd's environment).
+	//
+	// Global-only like SessionEnvPassthrough, and for the sharper reason:
+	// these names ARE credential requests. A repository must never name them —
+	// a checked-in [remote_env] table or [hosts.x] entry is a load error.
+	// Values are never written to config; the table holds names and a file
+	// path only.
+	RemoteEnv RemoteEnvConfig `json:"remote_env,omitempty" toml:"remote_env,omitempty"`
 	// DockerMountAgentCredentials, when true, lets a docker-backend session
 	// bind-mount the daemon user's on-disk credential file for THAT session's
 	// agent (only) read-only into the container, so a containerised agent can

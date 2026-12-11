@@ -128,6 +128,15 @@ credential-helper resources deliberately with `docker.run_args`, or set the
 global `docker.mount_agent_credentials` grant (below); host paths and native
 keyrings are not implicitly mounted into a container.
 
+The global-only `[remote_env]` table (#8236) injects operator-chosen variables
+into a docker session by the same name-only channel: each resolved name joins
+the forwarded set as a bare `-e NAME`, and docker resolves the value in the
+client's own environment — which the daemon overlays the injected pairs onto —
+so no value ever reaches the `docker run` command line. That includes names
+whose value lives only in the operator env file: they are absent from the
+daemon's process environment, yet still arrive. See
+[configuration.md → Session environment isolation](configuration.md#session-environment-isolation).
+
 ### Agent credentials in a container
 
 Most agents authenticate from a **file in the daemon user's home** (an OAuth
@@ -153,7 +162,7 @@ for **that session's own agent** — and only that agent. The mapping is:
 | amp | `~/.local/share/amp/secrets.json` *(amp's stored API key; if you enabled amp's native keyring storage there is no file, so name `AMP_API_KEY` in `session_env_passthrough` instead)* |
 | opencode | `~/.local/share/opencode/auth.json` |
 | aider | *(none — authenticates via API-key env vars; name it in `session_env_passthrough`)* |
-| devin | `~/.config/devin/config.json` *(no effect unless your image also carries the devin CLI)* |
+| devin | `~/.local/share/devin/credentials.toml` *(no effect unless your image also carries the devin CLI)* |
 
 **Exactly one row applies per session** — the one for the session's resolved
 agent. A codex session is never handed the Claude token, and vice versa (a docker
@@ -913,8 +922,12 @@ make session-image        # builds af-session:local from scripts/container/Docke
 It is based on `node:22-trixie-slim` (glibc 2.41; Node 22 for the codex CLI) and
 **includes `claude` and `codex`** — the two agents this repo's sessions use. The
 Dockerfile carries commented, one-uncomment install lines for the other agents
-(`gemini`, `amp`, `opencode`, `aider`); `devin` is not installed because af
-forwards it no per-agent credentials. Override the tag with
+(`gemini`, `amp`, `opencode`, `aider`). `devin` has no such line: it is not an
+npm package (its installer keeps a versioned binary tree under
+`~/.local/share/devin`), so there is no one-line install to uncomment. An image
+that adds devin gets its login like the others, through
+`docker.mount_agent_credentials` (`~/.local/share/devin/credentials.toml`) or an
+account. Override the tag with
 `make session-image SESSION_IMAGE=my-org/af-runtime:latest`, then set that in the
 repo's `docker.image`. There is no registry step (bring-your-own, built locally).
 
@@ -1282,6 +1295,19 @@ global `session_env_passthrough` list are sent to the remote as names only; if a
 matching variable exists in the remote account's environment, the agent may
 inherit it. A local token is never copied to the SSH host implicitly.
 
+The one deliberate exception is the operator's `[remote_env]` set (#8236): the
+resolved pairs stream over the ssh channel's stdin into a `0600` env file in
+the session's remote directory, and the agent-server's launch sources it — so
+an injected value can *override* the remote account's ambient value for the
+same name (that is the feature's property), while af's own identity and
+account pins still win their collisions. `hosts.<name>.remote_env` adds names
+for one listed host on top of the global `remote_env.names`. On adoption the
+set travels only when the workspace's recorded transport still resolves to the
+currently selected host entry — the global set is also refused outright when
+the session targets the repository's own `[ssh]` table rather than a listed
+host. See
+[configuration.md → Session environment isolation](configuration.md#session-environment-isolation).
+
 ### Requirements on the remote host
 
 - An SSH server you can log into with a key, permitting **TCP forwarding**
@@ -1441,6 +1467,12 @@ the host. The file carries `global_agent_skills`, `worktree_root`, `branch_prefi
 `post_worktree_commands` as the daemon sees them — uncommitted `.agent-factory`
 edits and hooks saved in the TUI included. It never carries `sandbox.ssh`, `hosts`,
 `move_cmd` or accounts.
+
+Operator-chosen `[remote_env]` values (#8236) travel by a separate channel —
+never through the policy file: the resolved pairs stream over the session's
+connection stdin into a `0600` env file in the session directory, which the
+agent-server's launch sources. The same mechanism delivers on `backend =
+"ssh"` and on a hook `provision_cmd` whose ssh host af provisions itself.
 
 
 ### Inspect a sandbox session's work
@@ -1608,17 +1640,24 @@ See `examples/hooks/session-setup.sh` for a documented example covering
 On a host in the global host list (`[hosts.<name>]`), af copies the session's
 selected account into **that session's own scope** — `<session dir>/account` on the
 host — and points the agent at it with the agent's own variable (`CLAUDE_CONFIG_DIR`,
-`CODEX_HOME` or `GEMINI_CLI_HOME`). It never writes the remote user's global agent
+`CODEX_HOME` or `GEMINI_CLI_HOME`, and `XDG_DATA_HOME` for devin, which has no
+variable of its own). It never writes the remote user's global agent
 config, so the host's own login is neither read nor replaced.
 
 - **Only credential files travel** (claude `.credentials.json`, codex `auth.json`,
-  gemini's OAuth files) — not history, settings or skills (af's own
+  gemini's OAuth files, devin's `devin/credentials.toml`) — not history, settings or skills (af's own
   `agent-factory` skill is the exception: it rides the swap archive for codex and
   gemini when the session's provisioned policy snapshot grants
   `global_agent_skills` — a later live grant or revocation is not what the swap
   acts on, since a swap does not refresh that snapshot). They are sent over the
   ssh session's stdin as an archive, so no secret appears in a command line, a
   script or a log.
+- **devin runs in-process under an account.** Its scope is its data home, and devin
+  keeps its background daemon's socket there; under a `<session dir>/account` path
+  that socket can pass the platform's unix-socket length limit, which devin refuses
+  to start with. So an account-scoped devin launch adds `--process-model
+  in-process` (devin 3000.13.4 or newer), and the session's devin process ends with
+  its pane. Commands devin runs inherit the scope as `XDG_DATA_HOME` too.
 - **Only to a listed host.** The licence to send credentials is the host-list
   entry, which only the operator writes. A target a repository named (its `[ssh]`
   section) or a free-form `sandbox.ssh` command is refused before anything is sent.
@@ -1662,7 +1701,10 @@ config, so the host's own login is neither read nor replaced.
   gated twice before it can land: the pulled file must look like a refresh of
   that account — it must parse as the agent's format and carry the same
   identity fields as the registry copy, so garbage or another account's token
-  is refused, logged, and never reaches a sibling session — and the host must
+  is refused, logged, and never reaches a sibling session (devin's file, in which
+  nothing rotates, must decode to the registry copy exactly: every optional key
+  its format defines redirects the key or devin's updater, so an added one is
+  refused too, and the same check guards its last write-back at teardown) — and the host must
   still hold the live send licence, so a host taken off the list keeps a
   reachable, removable scope but commits nothing and is sent nothing new. The
   push is

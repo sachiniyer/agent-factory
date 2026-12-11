@@ -2,8 +2,12 @@ package session
 
 import (
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"testing"
+	"time"
 
+	"github.com/sachiniyer/agent-factory/internal/remoteenv"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -295,4 +299,63 @@ func TestRedactHookOutputTokensRedactsSerializedObjectsInsideArrays(t *testing.T
 	assert.Equal(t,
 		`{"logs":["[INFO] starting","[REDACTED]"]}`,
 		redactHookOutputTokens(`{"logs":["[INFO] starting","error: {\"token\":\"array-prose-secret\"}"]}`))
+}
+
+// Codex on the #8236 credential review: the closed-set policy only knows
+// fields NAMED token — a hook diagnostic that echoes an injected credential
+// inside an ordinary string (`{"error":"provider rejected <value>"}`) kept it
+// verbatim, and the value rode the captured output into the returned error or
+// daemon log. Diagnostic copies now scrub the very values the run overlaid
+// into the hook's environment — while the raw streams stay protocol data:
+// Codex's follow-up showed an injected PORT=8080 scrubbed out of
+// Stdout corrupting a valid `http://127.0.0.1:8080` endpoint echo and
+// reaping the just-provisioned resource. Both halves are pinned here.
+func TestHookRunnerScrubsInjectedValuesFromCapturedOutput(t *testing.T) {
+	const secret = "prov-live-secret-9f4c2e"
+	script := filepath.Join(t.TempDir(), "hook.sh")
+	require.NoError(t, os.WriteFile(script, []byte("#!/bin/sh\n"+
+		`echo '{"error":"provider rejected `+secret+`"}'`+"\n"+
+		`echo 'quota trace `+secret+` again' >&2`+"\n"), 0o700))
+
+	out, _, err := runHookScriptWithResolvedEnvironment(time.Minute, script, "", nil, nil,
+		[]remoteenv.Var{{Entry: remoteenv.Entry{Name: "PROVIDER_TOKEN", Source: remoteenv.SourceFile}, Value: secret}})
+	require.NoError(t, err)
+
+	// Raw streams keep the value — they are protocol, not diagnostics.
+	assert.Contains(t, string(out.Stdout), secret)
+	assert.Contains(t, string(out.Stderr), secret)
+
+	// The diagnostic copy scrubs both streams, keeping their context.
+	diag := string(out.CombinedDiagnostic())
+	assert.NotContains(t, diag, secret,
+		"an injected value must not survive in a captured diagnostic")
+	assert.Contains(t, diag, "provider rejected")
+	assert.Contains(t, diag, "quota trace")
+
+	// An injected value inside the endpoint echo itself must not corrupt
+	// protocol parsing — Codex's exact case: the diagnostic copy redacts,
+	// the raw stdout still parses to the endpoint the launch needs.
+	const port = "127.0.0.1:8080"
+	epScript := filepath.Join(t.TempDir(), "endpoint.sh")
+	require.NoError(t, os.WriteFile(epScript, []byte("#!/bin/sh\n"+
+		`echo '{"url":"http://`+port+`","token":"t"}'`+"\n"), 0o700))
+	epOut, _, err := runHookScriptWithResolvedEnvironment(time.Minute, epScript, "", nil, nil,
+		[]remoteenv.Var{{Entry: remoteenv.Entry{Name: "PORT"}, Value: "8080"}})
+	require.NoError(t, err)
+	endpoint, sawJSON, violation := parseHookEndpoint(string(epOut.Stdout))
+	require.Nil(t, violation)
+	require.True(t, sawJSON)
+	require.NotNil(t, endpoint, "an injected value inside the endpoint echo must not break the parse")
+	assert.NotContains(t, string(epOut.CombinedDiagnostic()), "8080",
+		"the diagnostic copy still scrubs the injected value")
+
+	// And the direct helper honours the longest-first ordering so a value
+	// that is a suffix of another cannot leave its tail visible.
+	scrubbed := redactHookInjectedValues(
+		[]byte("x super-secret-value and secret-value y"),
+		[]remoteenv.Var{
+			{Entry: remoteenv.Entry{Name: "SHORT"}, Value: "secret-value"},
+			{Entry: remoteenv.Entry{Name: "LONG"}, Value: "super-secret-value"},
+		})
+	assert.Equal(t, "x "+hookOutputRedaction+" and "+hookOutputRedaction+" y", string(scrubbed))
 }
