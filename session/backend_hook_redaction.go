@@ -143,35 +143,53 @@ func redactHookJSONValue(value any, injected []remoteenv.Var) (any, bool) {
 		// scrubs every spelling that decodes to the secret without having to
 		// enumerate the shapes a serializer might emit.
 		//
-		// The serialized-object decision below is made on the ORIGINAL string,
-		// before that scrub runs: an injected value can itself carry an object
-		// opener (a secret whose spelling begins `{"url":""`), and scrubbing it
-		// first would replace the only `{` in a nested serialized string with
-		// [REDACTED] — after which neither an opener nor a backslash survives,
-		// the fail-closed branch is skipped, and a token field the previous
-		// implementation redacted would persist.
+		// When the string may itself carry a serialized object, sanitize the
+		// nested structure on the ORIGINAL bytes FIRST. The closed-set rule
+		// redacts a "token" member name only while that name survives; an
+		// injected value can spell itself like such a member (e.g. an
+		// injected value `token`), and scrubbing injected values before the
+		// closed-set traversal would rename that member to [REDACTED] — after
+		// which the document still parses cleanly, but the field the rule
+		// redacts is gone and the credential it pointed at persists
+		// (#8362 follow-up: the decoded inner `{"token":"endpoint-credential"}`
+		// survived as `{"[REDACTED]":"endpoint-credential"}`). Recursing into
+		// the original keeps the closed-set rule on the names the parser saw;
+		// the byte scrub afterward still catches an injected value that sat as
+		// a member name rather than a leaf value.
 		mayCarrySerializedObject := hookStringMayCarrySerializedObject(value)
-		changed := false
-		if len(injected) > 0 {
-			if scrubbed := string(remoteenv.ScrubInjectedValues([]byte(value), injected)); scrubbed != value {
-				value = scrubbed
-				changed = true
-			}
-		}
-		// A string can itself be a serialized payload, so one that could carry an
-		// object gets the same closed-set rule the top level applies to the whole
-		// output: parse it, or replace it. One that could not is left alone entirely
-		// — not even re-encoded, so an unrelated diagnostic stays byte-exact. The
-		// decision was made on the original string above, so a scrub that stripped
-		// the opener cannot downgrade the string into this safe return.
 		if !mayCarrySerializedObject {
+			// No object opener: cannot name a token field however often it is
+			// re-parsed, so keep it byte-exact — scrub injected values against
+			// this decoded leaf only, without re-encoding the unrelated bytes.
+			changed := false
+			if len(injected) > 0 {
+				if scrubbed := string(remoteenv.ScrubInjectedValues([]byte(value), injected)); scrubbed != value {
+					value = scrubbed
+					changed = true
+				}
+			}
 			return value, changed
 		}
 		redacted, parsed := redactHookJSONDocument(value, injected)
 		if !parsed {
+			// Held an opener but would not parse as a single JSON value: the
+			// open-ended JSON grammar hunt starts here, so over-redact rather
+			// than guess at a partial structure.
 			return hookOutputRedaction, true
 		}
-		return redacted, changed || redacted != value
+		// The recursive redact scrubbed injected values in the string leaves it
+		// parsed; member names are not leaves, so a name spelled like an
+		// injected secret (or an injected value appearing inside a member name)
+		// survives the recursive scrub. Catch it now against the re-encoded
+		// bytes, the same way the raw-stream scrub does for the outer document.
+		changed := redacted != value
+		if len(injected) > 0 {
+			if scrubbed := string(remoteenv.ScrubInjectedValues([]byte(redacted), injected)); scrubbed != redacted {
+				redacted = scrubbed
+				changed = true
+			}
+		}
+		return redacted, changed
 	default:
 		return value, false
 	}

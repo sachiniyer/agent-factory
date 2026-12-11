@@ -161,7 +161,7 @@ func TestRedactHookOutputTokensScrubsInjectedValueThatItselfOpensAnObject(t *tes
 	// value opens with the injected secret and then names a token. The raw
 	// stream escapes every `"` and `\`, so the byte scrub cannot match the
 	// secret; the JSON boundary must catch it after the outer decode.
-	inner := secret + `,"token":"` + token + `"}`
+	inner := secret + `,"token":"` + token + `}`
 	encoded, err := json.Marshal(inner)
 	require.NoError(t, err)
 	document := `{"endpoint":` + string(encoded) + `}`
@@ -171,6 +171,43 @@ func TestRedactHookOutputTokensScrubsInjectedValueThatItselfOpensAnObject(t *tes
 		"an opener-bearing injected secret must fail closed instead of exposing the token field it sits beside")
 	assert.NotContains(t, redacted, token)
 	assert.NotContains(t, redacted, secret)
+	assert.Contains(t, redacted, hookOutputRedaction)
+}
+
+// An injected value can itself spell a member NAME of the nested serialized
+// document a hook diagnostic carries (#8362 follow-up). With injected value
+// `token`, a serializer that emitted the inner object's `token` key through a
+// unicode escape (`to\u006b` + `en` -> `token`) defeats the raw-stream byte
+// scrub; the JSON parser at the boundary then decodes the member name back to
+// `token`, but if the byte scrub runs on that decoded string BEFORE the
+// closed-set traversal, it renames the member to [REDACTED] outright, so the
+// closed-set rule never sees a `token` field and the credential the member
+// pointed at (`endpoint-credential`) persists in the redacted output. Walk the
+// original structure first so the closed-set rule fires on the names the parser
+// saw, then scrub the re-encoded bytes for any injected value that survived as
+// a name rather than a leaf value.
+func TestRedactHookOutputTokensScrubsInjectedValueThatSpellsAMemberName(t *testing.T) {
+	const secret = "token"
+	const credential = "endpoint-credential-9f4c2e"
+	injected := []remoteenv.Var{
+		{Entry: remoteenv.Entry{Name: "PROV_SECRET", Source: remoteenv.SourceFile}, Value: secret},
+	}
+
+	// The inner object's `token` member name is written through a unicode
+	// escape (`\u006b` for the `k`), so the byte scrub cannot match `token`
+	// verbatim; only the JSON decode restores the member name. The byte scrub
+	// then runs over that decoded string, and would rename the member before
+	// the closed-set saw it unless the closed-set traversal runs first.
+	inner := `{"to\u006ben":"` + credential + `"}`
+	encoded, err := json.Marshal(inner)
+	require.NoError(t, err)
+	document := `{"message":` + string(encoded) + `}`
+
+	redacted := redactHookOutputTokens(document, injected)
+	assert.NotContains(t, redacted, credential,
+		"the credential under a token-named member whose spelling decodes from an injected value must not persist")
+	assert.NotContains(t, redacted, secret,
+		"the injected value seated as a member name must not survive either")
 	assert.Contains(t, redacted, hookOutputRedaction)
 }
 
