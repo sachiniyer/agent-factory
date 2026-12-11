@@ -87,9 +87,10 @@ type lockedTarget struct {
 	linkDirFD int
 }
 
-// confirm reports that link still resolves to the file the lock was taken on
-// AND that its directory is still the one the lock was taken in, naming both
-// ends of whichever moved.
+// confirm reports that link still resolves to the file the lock was taken on,
+// that the file's directory is still the one the lock was taken in, and — when
+// the link lives in its OWN directory (a symlinked personal config) — that the
+// link's directory is still the one pinned for it, naming whichever end moved.
 //
 // Pinning is what makes the write CORRECT — it lands on the locked file
 // whatever the link does afterwards — and this is what makes a moved link LOUD
@@ -116,7 +117,13 @@ func (t lockedTarget) confirm() error {
 			"may be rewriting that other file under its own lock; re-run the command",
 			t.link, current, t.file)
 	}
-	return t.confirmDir()
+	if err := t.confirmDir(); err != nil {
+		return err
+	}
+	// The link's directory too: a symlink's link lives apart from its target,
+	// and a home repointed A→B→A while linkDirFD was opened leaves that fd
+	// pinned to B while every check above reports A (#8247 review).
+	return t.confirmLinkDir()
 }
 
 // confirmDir is the same guard one level up: the directory the lock was taken
@@ -550,6 +557,9 @@ func pinFollowedTarget(path string) (lockedTarget, func(), error) {
 	// re-resolve the home link and could open another home's directory in the
 	// confirm-to-delete window (#8247). A regular file's link IS its file, so
 	// dirFD already covers it and no second open is made.
+	if pinLinkDirRaceHookForTest != nil {
+		pinLinkDirRaceHookForTest()
+	}
 	linkDirFD := 0
 	if target != path {
 		linkDirFD, err = openPinnedDir(filepath.Dir(path))

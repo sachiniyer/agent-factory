@@ -658,3 +658,53 @@ func assertRegularFileGone(t *testing.T, path, msg string) {
 	_, err := os.Lstat(path)
 	assert.True(t, os.IsNotExist(err), "%s: %v", msg, err)
 }
+
+// TestMigratePersonalConfigDeleteRefusesAMismatchedLinkDir is the #8247 review
+// finding: if the home link moves A→B in the window between pinning dirFD (the
+// target's directory) and pinning linkDirFD (the link's), and returns to A
+// before confirm runs, linkDirFD stays pinned to B while every other pin and
+// confirm reports A. The delete would then back A's bytes into B and unlink B's
+// config — silently combining directories from different homes. confirmLinkDir
+// extends the identity confirmation to the link directory so this acquisition is
+// refused loudly instead.
+func TestMigratePersonalConfigDeleteRefusesAMismatchedLinkDir(t *testing.T) {
+	t.Setenv("SHELL", "/bin/sh")
+	const projectID = "prj_ccccccccccccccccccccccccccccc"
+	const doomed = "[root_agent]\nenabled = true\n"
+	configLink, home, first, second, target := retargetablePersonalSymlink(t, projectID, doomed)
+
+	// Repoint the home A→B between the dirFD and linkDirFD opens, so linkDirFD
+	// pins B's registry while dirFD pins the dotfiles target.
+	pinLinkDirRaceHookForTest = func() { retargetHome(t, home, second) }
+	t.Cleanup(func() { pinLinkDirRaceHookForTest = nil })
+
+	locked, release, err := pinFollowedTarget(configLink)
+	require.NoError(t, err)
+	t.Cleanup(release)
+
+	// Return the home to A: every confirm that does not cover the link directory
+	// passes, which is exactly the trap confirmLinkDir exists to spring.
+	retargetHome(t, home, first)
+
+	_, err = migrateConfigFileWithPolicy(locked, migrateDocPersonal)
+	require.Error(t, err, "the link directory af pinned (B) differs from the one the home now names (A); the delete must be refused rather than combine two homes")
+	assert.Contains(t, err.Error(), "different directory",
+		"the refusal names the link-directory mismatch confirmLinkDir catches")
+
+	// B's active config survived: a delete that combined linkDirFD=B with
+	// dirFD=A would have unlinked it and backed A's bytes into it.
+	assert.FileExists(t, filepath.Join(second, ProjectRegistryDirName, projectID, TomlConfigFileName),
+		"another home's active personal config must survive a mismatched linkDirFD")
+	assert.Equal(t, "[other]\nx = 1\n",
+		readString(t, filepath.Join(second, ProjectRegistryDirName, projectID, TomlConfigFileName)),
+		"and byte-identical, not overwritten or emptied by the doomed config's backup")
+	// A's link survived: the unlink never ran once the link directory check failed.
+	assert.FileExists(t, filepath.Join(first, ProjectRegistryDirName, projectID, TomlConfigFileName),
+		"the locked home's config link must survive a refused delete")
+	// The symlink's target is untouched (migrate deletes the link, never it — and here neither ran).
+	assert.Equal(t, doomed, readString(t, target),
+		"the symlink's target is untouched")
+	// No backup reached B, and nothing was written there at all.
+	assert.NoFileExists(t, filepath.Join(second, ProjectRegistryDirName, projectID, TomlConfigFileName+".bak"),
+		"no backup reached the mismatched link directory")
+}
