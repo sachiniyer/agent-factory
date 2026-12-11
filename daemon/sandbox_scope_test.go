@@ -142,10 +142,13 @@ func newScopeFixture(t *testing.T) *scopeFixture {
 	f.secret = secret
 	f.forwards = installOwnForwards(t, &mgr.sandboxTokens)
 	// Listed hosts the tests create on or pick from (a sandbox create honors
-	// --host exactly as a local agent's does).
+	// --host exactly as a local agent's does). Persist them as well: the task
+	// store's host check (task.validateTaskHost) reads the global config file,
+	// not the live posture.
 	cfg := *mgr.Config()
 	cfg.Hosts = map[string]config.HostConfig{"h1": {Host: "h1.example"}, "box1": {Host: "box1.example"}}
 	mgr.storeLivePosture(&cfg)
+	require.NoError(t, config.SaveConfig(&cfg))
 	mux := newHTTPMux(&controlServer{manager: mgr})
 	f.gated = withAuth(mux, &authGate{
 		expectedToken: func() (string, error) { return "operator-token", nil },
@@ -525,7 +528,7 @@ func TestSandboxScope_TasksDeliverPromptsInsideTheProject(t *testing.T) {
 		"no target (spawns)":    `{"id":"t-spawn","prompt":"p","cron_expr":"* * * * *"}`,
 		"a daemon-host target":  `{"id":"t-local","prompt":"p","cron_expr":"* * * * *","target_session":"local-one"}`,
 		"a host pick":           `{"id":"t-host","prompt":"p","cron_expr":"* * * * *","host":"h1"}`,
-		"an on_complete policy": `{"id":"t-oc","prompt":"p","cron_expr":"* * * * *","target_session":"peer","on_complete":"kill"}`,
+		"an on_complete policy": `{"id":"t-oc","prompt":"p","cron_expr":"* * * * *","on_complete":"kill"}`,
 		// A target title is not validated at add time (a local agent's is not
 		// either): the stored record resolves it in the task's own project at
 		// delivery, so a name another project owns delivers nowhere foreign.
