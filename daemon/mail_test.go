@@ -805,3 +805,83 @@ func TestMailStoreError_DurabilityUnconfirmedIsCommitted(t *testing.T) {
 	assert.True(t, isMutationCommitted(err), "a bare durability leak must classify committed, not opaque-500")
 	assert.ErrorContains(t, err, "durability unconfirmed")
 }
+
+// The composition #8302's guard missed: the message lands and is indexed,
+// but a follow-up riding the same store call fails with a PLAIN error (a
+// dispatch record that failed to land — appendLine's not-landed path, not
+// ErrDurabilityUnconfirmed). The send must still answer the stored id plus
+// the committed-outcome marker, wake waiters, and let a retry dedupe against
+// the id — never a bare failure that drops the id and invites a duplicate.
+// The seam drives the real composition: the message and its dispatch record
+// really land, then a plain error stands in for the unlanded dispatch
+// record's "append mail record" class (errors.Join(nil, derr)).
+func TestMailSend_LandedMessageWithPlainFollowupErrorReportsStored(t *testing.T) {
+	f := newMailFixture(t)
+	// A worker reporting to me makes sendMail's briefRedisps produce a
+	// dispatch record that rides the message's store call — the exact
+	// composition whose plain follow-up error the old error.Is guard missed.
+	worker := f.mkReportSession(t, f.repoA, "worker", "me")
+
+	_, err := f.mgr.mailStoreFor(f.repoA)
+	require.NoError(t, err)
+	gen := f.mgr.mailGeneration(f.repoA)
+	require.NotNil(t, gen)
+
+	prev := mailAppendWithDispatches
+	t.Cleanup(func() { mailAppendWithDispatches = prev })
+	mailAppendWithDispatches = func(b *mailBox, m mail.Message, ds []mail.Dispatch) (mail.Message, error) {
+		stored, aerr := b.store.AppendWithDispatches(m, ds)
+		require.NoError(t, aerr)
+		require.NotEmpty(t, stored.ID)
+		require.Len(t, ds, 1, "the brief re-dispatch rides the message's store call")
+		// The message LANDED; the dispatch record riding the same call failed
+		// to land — a plain error, NOT the ErrDurabilityUnconfirmed class.
+		return stored, errors.New("append mail record: injected ENOSPC")
+	}
+
+	var resp SendMailResponse
+	require.NoError(t, f.cs.sendMail(SendMailRequest{SessionID: f.me.ID, To: "worker", Body: "landed"}, &resp))
+	require.NotEmpty(t, resp.ID, "a landed message must still answer the stored id even with a plain follow-up error")
+	committed, warning := resp.CommittedOutcome()
+	require.True(t, committed, "a landed message with a plain follow-up error must report committed-with-warning, not a bare failure")
+	assert.Contains(t, warning, "append mail record")
+	assert.Equal(t, "worker", resp.To)
+	assert.Equal(t, "me", resp.From)
+	assert.Equal(t, []string{"worker"}, resp.Recipients)
+
+	// The accepted message wakes long-pollers: the pre-send generation closed.
+	select {
+	case <-gen:
+	case <-time.After(3 * time.Second):
+		t.Fatal("a landed send with a plain follow-up error did not wake the repo's mail generation")
+	}
+
+	// And the record really is delivered — a retry that appended a second
+	// copy would deliver it twice.
+	var check CheckMailResponse
+	require.NoError(t, f.cs.checkMail(context.Background(), CheckMailRequest{SessionID: worker.ID}, &check))
+	require.Len(t, check.Messages, 1)
+	assert.Equal(t, resp.ID, check.Messages[0].ID)
+	assert.Equal(t, "landed", check.Messages[0].Body)
+}
+
+// A genuine failure — the message never landed (stored.ID empty) — is the
+// one case the new guard routes to mailStoreError as a bare failure keyed to
+// the store's typed error class, never committed. A plain unlanded send
+// error stays opaque so the client retries against an empty store.
+func TestMailSend_UnlandedMessageIsBareFailureNotCommitted(t *testing.T) {
+	f := newMailFixture(t)
+
+	prev := mailAppendWithDispatches
+	t.Cleanup(func() { mailAppendWithDispatches = prev })
+	mailAppendWithDispatches = func(b *mailBox, m mail.Message, ds []mail.Dispatch) (mail.Message, error) {
+		return mail.Message{}, errors.New("append mail record: disk gone")
+	}
+
+	var resp SendMailResponse
+	err := f.cs.sendMail(SendMailRequest{SessionID: f.me.ID, To: "peer", Body: "nope"}, &resp)
+	require.Error(t, err)
+	assert.Empty(t, resp.ID, "nothing landed, so no id is answered")
+	committed, _ := resp.CommittedOutcome()
+	assert.False(t, committed, "an unlanded message is a genuine failure, not committed")
+}

@@ -287,6 +287,87 @@ func TestAppendWithDispatches_LandedErrorStillRecords(t *testing.T) {
 	assert.False(t, ok, "a rejected message records no dispatch")
 }
 
+// The composition the daemon's guard used to miss (#8302 follow-up): the
+// message appends and fsyncs cleanly, but a dispatch record that rides the
+// same call fails to LAND — appendLine's not-landed path, a plain "append
+// mail record" error, NOT ErrDurabilityUnconfirmed. AppendWithDispatches
+// returns errors.Join(nil, derr): a stored.ID-bearing message paired with a
+// plain error class. The handler must key on stored.ID, not the error class,
+// or it drops the id and a retry duplicates the landed message.
+func TestAppendWithDispatches_LandedMessageUnlandedDispatchReturnsPlainError(t *testing.T) {
+	dir := t.TempDir()
+	s := openAt(t, dir, time.Date(2026, 12, 10, 10, 0, 0, 0, time.UTC))
+	old := openTestDispatch(t, s, "sid-w1", "w1", "coord", DispatchViaCreate)
+
+	// The message's own append performs the exact production append+fsync;
+	// every later write (the dispatch record) returns (0, err), so
+	// appendLine takes its not-landed path (n < len(rec), the plain class).
+	calls := 0
+	s.appendRec = func(path string, rec []byte) (int, error) {
+		calls++
+		if calls == 1 {
+			return appendRecordSynced(path, rec)
+		}
+		return 0, errors.New("injected ENOSPC")
+	}
+
+	stored, err := s.AppendWithDispatches(testMessage(), []Dispatch{
+		{SessionID: "sid-w1", Title: "w1", ReportTo: "coord", Via: DispatchViaBrief},
+	})
+	require.NotEmpty(t, stored.ID, "the message landed, fsynced, and was indexed")
+	assert.False(t, errors.Is(err, ErrDurabilityUnconfirmed),
+		"an unlanded dispatch record is NOT the durability class the old guard keyed on")
+	assert.ErrorContains(t, err, "append mail record",
+		"it is the plain class appendLine emits on a not-landed write")
+
+	// The message really is in the index — a polling worker can read it, so a
+	// retry that re-appended would deliver it twice.
+	got, gerr := s.Get(stored.ID)
+	require.NoError(t, gerr)
+	assert.Equal(t, "do the thing", got.Body)
+
+	// The old dispatch stayed open: the supersede close is part of the
+	// dispatch record that failed to land, so no reopen ran behind it.
+	open := s.OpenDispatches()
+	require.Len(t, open, 1)
+	assert.Equal(t, old.ID, open[0].ID)
+}
+
+// FinishWithReport's parallel composition: the report lands and fsyncs
+// cleanly, but the dispatch close riding the same call fails to land —
+// errors.Join(err=nil, cerr), a plain error with a non-empty stored.ID, not
+// the durability class. The handler must key on stored.ID here too.
+func TestFinishWithReport_LandedReportUnlandedCloseReturnsPlainError(t *testing.T) {
+	dir := t.TempDir()
+	s := openAt(t, dir, time.Date(2026, 12, 10, 10, 0, 0, 0, time.UTC))
+	openTestDispatch(t, s, "sid-w1", "w1", "coord", DispatchViaCreate)
+
+	calls := 0
+	s.appendRec = func(path string, rec []byte) (int, error) {
+		calls++
+		if calls == 1 {
+			return appendRecordSynced(path, rec)
+		}
+		return 0, errors.New("injected ENOSPC")
+	}
+
+	stored, closed, hasClosed, err := s.FinishWithReport("sid-w1", string(TypeDone), Message{
+		From: "w1", To: "coord", Recipients: []string{"coord"},
+		Type: TypeDone, Body: "shipped",
+	})
+	require.NotEmpty(t, stored.ID, "the report landed and was indexed")
+	assert.False(t, errors.Is(err, ErrDurabilityUnconfirmed),
+		"an unlanded close is NOT the durability class the old guard keyed on")
+	assert.ErrorContains(t, err, "append mail record")
+	assert.False(t, hasClosed, "the close did not land, so the dispatch stays open")
+	assert.True(t, closed.Open())
+
+	got, gerr := s.Get(stored.ID)
+	require.NoError(t, gerr)
+	assert.Equal(t, "shipped", got.Body)
+	require.Len(t, s.OpenDispatches(), 1)
+}
+
 func TestDispatchEventsSurviveCompaction(t *testing.T) {
 	dir := t.TempDir()
 	now := time.Date(2026, 12, 10, 10, 0, 0, 0, time.UTC)
