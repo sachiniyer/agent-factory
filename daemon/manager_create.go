@@ -142,7 +142,7 @@ func (m *Manager) createSession(ctx context.Context, req CreateSessionRequest) (
 	}
 
 	reservationBoundaryDelegated = true
-	repo, title, release, renamedArchived, err := m.reserveCreateForSessionSampled(req, deleteSeq)
+	repo, title, release, renamedArchived, namespace, err := m.reserveCreateForSessionSampled(req, deleteSeq)
 	if err != nil {
 		return session.InstanceData{}, err
 	}
@@ -248,9 +248,10 @@ func (m *Manager) createSession(ctx context.Context, req CreateSessionRequest) (
 		m.publishEvent(agentproto.EventSessionUpdated, retained)
 	}
 
-	repoStartLock := m.startLockForRepo(repo.ID)
-	repoStartLock.Lock()
-	defer repoStartLock.Unlock()
+	// The repo start lock: held across the whole create for a local worktree,
+	// and only around the local bookkeeping for an off-box one (#8342).
+	startLock := m.createStartLockFor(repo.ID, namespace)
+	defer startLock.release()
 	// branch_prefix is EffectNextDaemonStart. Pass the same frozen snapshot
 	// used by the collision check; letting worktree creation reload the saved
 	// value here makes the guard and mutation name different branches.
@@ -366,6 +367,7 @@ func (m *Manager) createSession(ctx context.Context, req CreateSessionRequest) (
 		// retrying it, so this row is on its way out and its credential goes with it.
 		var orphan *session.SandboxOrphanError
 		if errors.As(err, &orphan) {
+			startLock.hold()
 			if keepErr := m.keepFailedCreate(repo.ID, title, orphan.OrphanRecord()); keepErr != nil {
 				return session.InstanceData{}, fmt.Errorf("failed to create instance %q, and the sandbox provisioned for it could not be confirmed torn down or recorded — it may still be running and must be found and cleaned up by hand: %w",
 					title, errors.Join(err, keepErr))
@@ -392,6 +394,7 @@ func (m *Manager) createSession(ctx context.Context, req CreateSessionRequest) (
 		clearPendingCreate(pending.ID)
 		return session.InstanceData{}, err
 	}
+	startLock.holdIfLocalWorkspace(instance)
 	settleHookCreate := instance.HoldHookProgressUntilCreateSettled()
 	defer settleHookCreate()
 
@@ -400,6 +403,9 @@ func (m *Manager) createSession(ctx context.Context, req CreateSessionRequest) (
 	// marked external — not the flow itself. finishCreateStart marks the instance
 	// live, PARKS it at a usage-limit wall (#1146 PR4), or returns a fatal error.
 	conversationCapture, startErr := task.StartAndSendPromptWithConversationCapture(ctx, instance, req.Prompt)
+	// Off-box: the remote work is done; the bookkeeping below needs the lock,
+	// taken here, before the account-limit fence it must precede.
+	startLock.hold()
 	// A startup usage-limit result becomes candidate evidence in
 	// finishCreateStart. Take the publication fence BEFORE installing it and keep
 	// it until the row is both visible and durable, so final account-swap
@@ -477,7 +483,7 @@ func (m *Manager) createSession(ctx context.Context, req CreateSessionRequest) (
 		// manager retries cleanup for every backend. Preserve the setup refusal
 		// across that second boundary too: it proves the candidate created no
 		// workspace, not that the foreign occupant is now safe to kill.
-		killErr := instance.CleanupFailedCreate(serr)
+		killErr := startLock.outside(func() error { return instance.CleanupFailedCreate(serr) })
 		if killErr != nil && !session.TeardownStateUnknown(killErr) {
 			m.warn().Printf("create of session %q: cleanup reported an error that does not leave its workspace state unknown; discarding the session as normal: %v", title, killErr)
 		}
@@ -567,7 +573,7 @@ func (m *Manager) createSession(ctx context.Context, req CreateSessionRequest) (
 		// leftovers loudly instead of silently releasing the title over them (#1917).
 		// Kill could not answer, so a possibly-live session now has no committed
 		// row — the journal entry stays as the next startup's only proof of it.
-		if killErr := instance.Kill(); session.TeardownStateUnknown(killErr) {
+		if killErr := startLock.outside(instance.Kill); session.TeardownStateUnknown(killErr) {
 			return session.InstanceData{}, fmt.Errorf("failed to record session %q, and its cleanup could not complete safely — its workspace may still be on disk at %s and must be cleaned up by hand: %w",
 				title, instance.GetWorktreePath(), errors.Join(persistErr, killErr))
 		}
@@ -614,7 +620,13 @@ func (m *Manager) admitTaskRunFast(repoID, taskID string, limit int) error {
 // Production never reassigns it.
 var repoFromPathForCreate = config.RepoFromPath
 
-func (m *Manager) reserveCreateWithWorktreeAdmission(req CreateSessionRequest, holdWorktreeAdmission bool, preSampledDeleteSeq uint64) (_ *config.RepoContext, _ string, _ func(), _ *session.InstanceData, retErr error) {
+// reserveCreateWithWorktreeAdmission reserves a create's title, and — for a
+// local create when holdWorktreeAdmission — its repository worktree admission.
+// namespaceOut, when non-nil, receives the runtime namespace the reservation
+// resolved, on success only: createSession reads it to know, before
+// NewInstance provisions anything, whether this create builds a local worktree
+// and so needs the repo start lock across its launch (#8342).
+func (m *Manager) reserveCreateWithWorktreeAdmission(req CreateSessionRequest, holdWorktreeAdmission bool, preSampledDeleteSeq uint64, namespaceOut *runtimeNameNamespace) (_ *config.RepoContext, _ string, _ func(), _ *session.InstanceData, retErr error) {
 	reservationCommitted := false
 	defer func() {
 		if !reservationCommitted {
@@ -758,10 +770,12 @@ func (m *Manager) reserveCreateWithWorktreeAdmission(req CreateSessionRequest, h
 		// create in the repository and a timeout leaves no mutation to undo.
 		lock, waited, acquired := m.lockWorktreeAdmissionWithin(repo.ID)
 		if !acquired {
-			return nil, "", nil, nil, fmt.Errorf(
+			// Typed so a task fire can re-attempt it (#8342): nothing above
+			// this line reserved or mutated anything.
+			return nil, "", nil, nil, &worktreeAdmissionTimeoutError{err: fmt.Errorf(
 				"cannot create session: timed out after %s waiting for another worktree operation in this repository; retry after that operation finishes",
 				waited,
-			)
+			)}
 		}
 		releaseWorktreeAdmission = lock.Unlock
 		worktreeAdmissionHeld = true
@@ -955,6 +969,9 @@ func (m *Manager) reserveCreateWithWorktreeAdmission(req CreateSessionRequest, h
 	}
 
 	worktreeAdmissionHeld = false
+	if namespaceOut != nil {
+		*namespaceOut = nameNamespace
+	}
 	return repo, title, release, renamedArchived, nil
 }
 

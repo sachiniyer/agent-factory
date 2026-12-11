@@ -55,18 +55,21 @@ const reserveUnsampledDeleteSeq = ^uint64(0)
 // reservation. Production uses reserveCreateForSession and holds admission from
 // its final observation through live-row publication.
 func (m *Manager) reserveCreate(req CreateSessionRequest) (*config.RepoContext, string, func(), *session.InstanceData, error) {
-	return m.reserveCreateWithWorktreeAdmission(req, false, reserveUnsampledDeleteSeq)
+	return m.reserveCreateWithWorktreeAdmission(req, false, reserveUnsampledDeleteSeq, nil)
 }
 
 func (m *Manager) reserveCreateForSession(req CreateSessionRequest) (*config.RepoContext, string, func(), *session.InstanceData, error) {
-	return m.reserveCreateWithWorktreeAdmission(req, true, reserveUnsampledDeleteSeq)
+	return m.reserveCreateWithWorktreeAdmission(req, true, reserveUnsampledDeleteSeq, nil)
 }
 
 // reserveCreateForSessionSampled is reserveCreateForSession carrying a
 // fence-transition sample taken earlier, so an admission that ran repo-keyed
-// work ahead of it stays inside the delete fence's window (#8253 review).
-func (m *Manager) reserveCreateForSessionSampled(req CreateSessionRequest, deleteSeq uint64) (*config.RepoContext, string, func(), *session.InstanceData, error) {
-	return m.reserveCreateWithWorktreeAdmission(req, true, deleteSeq)
+// work ahead of it stays inside the delete fence's window (#8253 review). It
+// also reports the runtime namespace the reservation resolved (#8342).
+func (m *Manager) reserveCreateForSessionSampled(req CreateSessionRequest, deleteSeq uint64) (*config.RepoContext, string, func(), *session.InstanceData, runtimeNameNamespace, error) {
+	var namespace runtimeNameNamespace
+	repo, title, release, renamed, err := m.reserveCreateWithWorktreeAdmission(req, true, deleteSeq, &namespace)
+	return repo, title, release, renamed, namespace, err
 }
 
 // refuseHeldBranchReuseLocked refuses an explicit-title create BEFORE the

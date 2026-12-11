@@ -2835,6 +2835,12 @@
           "task.last_run_started_at": {
             "ok": "Scheduler-owned run identity, never a client input: the daemon records which run last_run_status describes (task.RecordRunStatus) so a stale writer cannot overwrite a newer run. A surface setting it would be lying about history."
           },
+          "task.last_failed_run_at": {
+            "ok": "Scheduler-owned run history, never a client input (#8342): the task store records the most recent run that failed — its time and its errored status — inside the same locked status write, and a later run does not overwrite it, so a lost fire stays visible after the next tick. task.AddTaskChecked clears any client-supplied value. A surface setting it would be lying about history."
+          },
+          "task.last_failed_run_status": {
+            "ok": "Scheduler-owned run history, never a client input (#8342): the task store records the most recent run that failed — its time and its errored status — inside the same locked status write, and a later run does not overwrite it, so a lost fire stays visible after the next tick. task.AddTaskChecked clears any client-supplied value. A surface setting it would be lying about history."
+          },
           "task.dropped_events": {
             "ok": "Daemon-owned watch-delivery history (#4357): the supervisor advances it only when the per-minute source cap discards an event, and task.AddTaskChecked clears any client-supplied value. A surface setting it would forge loss that did not occur."
           },
@@ -2905,6 +2911,12 @@
           },
           "task.last_run_started_at": {
             "ok": "Scheduler-owned run identity, never a client input: the daemon records which run last_run_status describes (task.RecordRunStatus) so a stale writer cannot overwrite a newer run. A surface setting it would be lying about history."
+          },
+          "task.last_failed_run_at": {
+            "ok": "Scheduler-owned run history, never a client input (#8342): the task store records the most recent run that failed — its time and its errored status — inside the same locked status write, and a later run does not overwrite it, so a lost fire stays visible after the next tick. task.AddTaskChecked clears any client-supplied value. A surface setting it would be lying about history."
+          },
+          "task.last_failed_run_status": {
+            "ok": "Scheduler-owned run history, never a client input (#8342): the task store records the most recent run that failed — its time and its errored status — inside the same locked status write, and a later run does not overwrite it, so a lost fire stays visible after the next tick. task.AddTaskChecked clears any client-supplied value. A surface setting it would be lying about history."
           },
           "task.dropped_events": {
             "ok": "Daemon-owned watch-delivery history (#4357): the supervisor advances it only when the per-minute source cap discards an event, and task.AddTaskChecked clears any client-supplied value. A surface setting it would forge loss that did not occur."
@@ -3290,6 +3302,12 @@
         },
         "task.last_run_started_at": {
           "ok": "Scheduler-owned run identity, never a client input: the daemon records which run last_run_status describes (task.RecordRunStatus) so a stale writer cannot overwrite a newer run. A surface setting it would be lying about history."
+        },
+        "task.last_failed_run_at": {
+          "ok": "Scheduler-owned run history, never a client input (#8342): the task store records the most recent run that failed — its time and its errored status — inside the same locked status write, and a later run does not overwrite it, so a lost fire stays visible after the next tick. task.AddTaskChecked clears any client-supplied value. A surface setting it would be lying about history."
+        },
+        "task.last_failed_run_status": {
+          "ok": "Scheduler-owned run history, never a client input (#8342): the task store records the most recent run that failed — its time and its errored status — inside the same locked status write, and a later run does not overwrite it, so a lost fire stays visible after the next tick. task.AddTaskChecked clears any client-supplied value. A surface setting it would be lying about history."
         },
         "task.dropped_events": {
           "ok": "Daemon-owned watch-delivery history (#4357): the supervisor advances it only when the per-minute source cap discards an event, and task.AddTaskChecked clears any client-supplied value. A surface setting it would forge loss that did not occur."

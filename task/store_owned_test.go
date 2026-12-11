@@ -23,8 +23,8 @@ var createDefinitionFields = []string{
 var storeOwnedTaskFields = []string{
 	// History and provenance, persisted.
 	"repo_id", "sandbox_owner", "added_by", "created_at", "last_run_at", "last_run_status",
-	"last_run_target", "last_run_id", "last_run_started_at", "dropped_events",
-	"target_lost_refusals", "audit",
+	"last_run_target", "last_run_id", "last_run_started_at", "last_failed_run_at",
+	"last_failed_run_status", "dropped_events", "target_lost_refusals", "audit",
 	// Derived at read time, never persisted (stripDerived).
 	"overdue", "missed_occurrences", "missed_occurrences_capped", "unschedulable",
 	"unschedulable_reason", "unassessable", "next_run_at", "next_run_far", "arming",
@@ -86,6 +86,7 @@ func TestAddTask_ResetsEveryStoreOwnedField(t *testing.T) {
 		RepoID: "forged-repo-id", SandboxOwner: "forged-session-id", AddedBy: "forged-session-id",
 		CreatedAt: future, LastRunAt: &future, LastRunStatus: "started",
 		LastRunTarget: "someone-elses-session", LastRunID: "forged-run-id", LastRunStartedAt: &future,
+		LastFailedRunAt: &future, LastFailedRunStatus: "errored: forged",
 		DroppedEvents: 99, TargetLostRefusals: 7,
 		Audit: []AuditEntry{{At: future, Actor: ActorCLI, Action: AuditEnabled}},
 
