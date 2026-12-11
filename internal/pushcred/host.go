@@ -34,12 +34,18 @@ const (
 // relays: what git wants a credential FOR.
 type CredentialRequest struct {
 	Protocol, Host, Path string
+	// Username is git's username= line — the account embedded in the remote
+	// URL (https://beta@github.com/…) or credential.<url>.username — empty
+	// when git did not send one. The host-helper fallback passes it through
+	// verbatim, because the host's helpers key stored credentials by it
+	// (#8301); the daemon request never sees it.
+	Username string
 }
 
 // ReadCredentialRequest parses git's credential-protocol input — key=value lines
 // up to a blank line or EOF — reading at most maxRequestBytes. Unknown keys
-// (capability[], wwwauth[], username) are ignored; a repeated known key or an
-// oversize input is refused.
+// (capability[], wwwauth[]) are ignored; a repeated known key or an oversize
+// input is refused.
 func ReadCredentialRequest(r io.Reader) (CredentialRequest, error) {
 	var req CredentialRequest
 	seen := map[string]bool{}
@@ -67,6 +73,8 @@ func ReadCredentialRequest(r io.Reader) (CredentialRequest, error) {
 			dst = &req.Host
 		case "path":
 			dst = &req.Path
+		case "username":
+			dst = &req.Username
 		default:
 			continue
 		}
