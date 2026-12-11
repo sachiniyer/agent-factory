@@ -663,15 +663,6 @@ func (m *Manager) pruneArchiveRoots(req PruneSessionsRequest) []string {
 	return dirs
 }
 
-func containsString(list []string, s string) bool {
-	for _, v := range list {
-		if v == s {
-			return true
-		}
-	}
-	return false
-}
-
 // pruneExists answers whether path exists. An empty path is absent. ENOENT is a
 // definite "no"; any other failure is returned, never read as absence.
 func pruneExists(path string) (bool, error) {

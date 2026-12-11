@@ -442,28 +442,13 @@ func dropExempted(procs []Process, exempt func(Process) bool) []Process {
 // and only one of them means the caller may stop looking.
 var ErrCPUUnknown = errors.New("proctree: cpu time is not readable for this process")
 
-// CPUTimeIncludingChildren returns the process's cumulative user+system CPU
-// time plus the CPU of children it already reaped — the kernel's
-// cutime+cstime, accumulated at wait() and therefore immune to the worker
-// vanishing between samples. The idle-pause probe wants it (#5571 W11): a
-// build that churns short-lived runners must not read quiet because each
-// runner died before the next sample — its CPU landed on the parent that
-// waited it, which is in the tree. On platforms with no children counters
-// the answer is the own-only value: the sum sees less there, never wrongly
-// more. ErrCPUUnknown marks the unmeasurable answer, same as CPUFraction.
-func CPUTimeIncludingChildren(p Process) (time.Duration, error) {
-	cpu, err := readCPUTimeWithChildren(p.PID)
-	if err != nil {
-		return 0, fmt.Errorf("%w: %v", ErrCPUUnknown, err)
-	}
-	return cpu, nil
-}
-
 // ProcClock is one read of a process's lifetime identity and cumulative
 // CPU: StartID is the stable half of the (pid, StartID) pair — a pid
 // recycled between samples cannot impersonate the process that was
-// measured — and CPU is the including-children counter
-// CPUTimeIncludingChildren serves. Kids is the reaped-children component
+// measured — and CPU is the cumulative user+system time plus the CPU of
+// children already reaped (the kernel's cutime+cstime, folded in at wait(),
+// and so immune to a worker vanishing between samples). Kids is the
+// reaped-children component
 // alone (Linux cutime+cstime): it jumps exactly at wait(), which is how a
 // departed member's contribution is PROVEN folded into a parent's counted
 // reading rather than assumed. Platforms with no children counters leave
