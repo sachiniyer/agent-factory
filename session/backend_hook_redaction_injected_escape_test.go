@@ -141,6 +141,39 @@ func TestRedactHookOutputTokensScrubsEscapedInjectedValueInNestedSerializedJSON(
 	assert.Contains(t, redacted, hookOutputRedaction)
 }
 
+// An injected value whose own spelling carries an object opener must not bypass
+// the fail-closed branch. The serialized-object decision is made on the original
+// decoded string, before the injected scrub: were it made after, scrubbing the
+// opener-bearing secret would replace the only `{` in a nested serialized string
+// with [REDACTED], after which neither an opener nor a backslash survives, the
+// string would be returned unchanged, and the token field inside it would
+// persist (8362 review: with `{"url":""` injected, a nested
+// `{"url":"","token":"endpoint-credential"}` became
+// `[REDACTED],"token":"endpoint-credential"}` and kept the endpoint credential).
+func TestRedactHookOutputTokensScrubsInjectedValueThatItselfOpensAnObject(t *testing.T) {
+	const secret = `{"url":""`
+	const token = "endpoint-credential-9f4c2e"
+	injected := []remoteenv.Var{
+		{Entry: remoteenv.Entry{Name: "PROV_SECRET", Source: remoteenv.SourceFile}, Value: secret},
+	}
+
+	// The outer JSON string field is itself a serialized object whose decoded
+	// value opens with the injected secret and then names a token. The raw
+	// stream escapes every `"` and `\`, so the byte scrub cannot match the
+	// secret; the JSON boundary must catch it after the outer decode.
+	inner := secret + `,"token":"` + token + `"}`
+	encoded, err := json.Marshal(inner)
+	require.NoError(t, err)
+	document := `{"endpoint":` + string(encoded) + `}`
+
+	redacted := redactHookOutputTokens(document, injected)
+	assert.Equal(t, `{"endpoint":"[REDACTED]"}`, redacted,
+		"an opener-bearing injected secret must fail closed instead of exposing the token field it sits beside")
+	assert.NotContains(t, redacted, token)
+	assert.NotContains(t, redacted, secret)
+	assert.Contains(t, redacted, hookOutputRedaction)
+}
+
 // The injected scrub applies to string leaves only. A secret appearing as a
 // JSON number, boolean, or null is not a string the parser decoded, so it is
 // out of scope — but a purely numeric secret is also never escaped by a JSON

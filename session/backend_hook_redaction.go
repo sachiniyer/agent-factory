@@ -138,11 +138,19 @@ func redactHookJSONValue(value any, injected []remoteenv.Var) (any, bool) {
 		// bytes only, so a JSON serializer's escape spellings (\uXXXX, \",
 		// \t, …) survive it. The decoder just unwound exactly those escapes,
 		// so a decoded string this far carries the value's literal bytes —
-		// scrub the closed set against what the parser actually saw before
-		// deciding whether the string is itself a serialized object. This is
+		// scrub the closed set against what the parser actually saw. This is
 		// the second injected-value boundary, and it is the robust one: it
 		// scrubs every spelling that decodes to the secret without having to
 		// enumerate the shapes a serializer might emit.
+		//
+		// The serialized-object decision below is made on the ORIGINAL string,
+		// before that scrub runs: an injected value can itself carry an object
+		// opener (a secret whose spelling begins `{"url":""`), and scrubbing it
+		// first would replace the only `{` in a nested serialized string with
+		// [REDACTED] — after which neither an opener nor a backslash survives,
+		// the fail-closed branch is skipped, and a token field the previous
+		// implementation redacted would persist.
+		mayCarrySerializedObject := hookStringMayCarrySerializedObject(value)
 		changed := false
 		if len(injected) > 0 {
 			if scrubbed := string(remoteenv.ScrubInjectedValues([]byte(value), injected)); scrubbed != value {
@@ -153,8 +161,10 @@ func redactHookJSONValue(value any, injected []remoteenv.Var) (any, bool) {
 		// A string can itself be a serialized payload, so one that could carry an
 		// object gets the same closed-set rule the top level applies to the whole
 		// output: parse it, or replace it. One that could not is left alone entirely
-		// — not even re-encoded, so an unrelated diagnostic stays byte-exact.
-		if !hookStringMayCarrySerializedObject(value) {
+		// — not even re-encoded, so an unrelated diagnostic stays byte-exact. The
+		// decision was made on the original string above, so a scrub that stripped
+		// the opener cannot downgrade the string into this safe return.
+		if !mayCarrySerializedObject {
 			return value, changed
 		}
 		redacted, parsed := redactHookJSONDocument(value, injected)
