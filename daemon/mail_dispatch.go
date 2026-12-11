@@ -45,6 +45,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/sachiniyer/agent-factory/apiproto"
 	"github.com/sachiniyer/agent-factory/config"
 	"github.com/sachiniyer/agent-factory/log"
 	"github.com/sachiniyer/agent-factory/mail"
@@ -95,7 +96,7 @@ func createDispatchOpens(req CreateSessionRequest, data session.InstanceData) bo
 	if req.Prompt == "" {
 		return false
 	}
-	if req.SessionID == "" && req.createdBySandbox == "" && req.TaskID == "" {
+	if req.SessionID == "" && req.CreatedBySandbox == "" && req.TaskID == "" {
 		return false
 	}
 	if data.ID == "" || data.ReportTo == "" {
@@ -331,7 +332,7 @@ func (s *controlServer) finishDispatch(req FinishDispatchRequest, resp *FinishDi
 	// dispatch open for the worker's corrected retry (Codex on #8254). A
 	// session holding none finishes with reply_to empty — the report still
 	// reaches report_to, just without a dispatch to reference.
-	stored, _, _, err := box.store.FinishWithReport(sessionID, string(msgType), mail.Message{
+	stored, _, _, err := mailFinishWithReport(box, sessionID, string(msgType), mail.Message{
 		From:       caller.addr,
 		To:         reportTo,
 		Type:       msgType,
@@ -340,7 +341,15 @@ func (s *controlServer) finishDispatch(req FinishDispatchRequest, resp *FinishDi
 		Payload:    req.Payload,
 	})
 	if err != nil {
-		return mailStoreError(err)
+		// The same landed-but-unsynced class sendMail handles: the report IS
+		// stored and indexed, so the finish answers the stored message plus
+		// the committed-outcome marker — never a bare failure that loses the
+		// id and invites a retry that duplicates the report (#8302).
+		if !errors.Is(err, mail.ErrDurabilityUnconfirmed) || stored.ID == "" {
+			return mailStoreError(err)
+		}
+		resp.Code = apiproto.ErrorCodeMutationCommitted
+		resp.Warning = err.Error()
 	}
 	s.manager.mailSignal(caller.repoID)
 	resp.ID = stored.ID
@@ -350,6 +359,13 @@ func (s *controlServer) finishDispatch(req FinishDispatchRequest, resp *FinishDi
 	resp.ReplyTo = stored.ReplyTo
 	resp.CreatedAt = stored.CreatedAt
 	return nil
+}
+
+// mailFinishWithReport is finishDispatch's store call as the same var seam
+// mailAppendWithDispatches gives sendMail: the test finishes for real — the
+// report lands and indexes — then reports the unconfirmed fsync (#8302).
+var mailFinishWithReport = func(b *mailBox, sessionID, finish string, m mail.Message) (mail.Message, mail.Dispatch, bool, error) {
+	return b.store.FinishWithReport(sessionID, finish, m)
 }
 
 // --- the notices sweep -------------------------------------------------------

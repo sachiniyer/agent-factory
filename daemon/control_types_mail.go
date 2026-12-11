@@ -51,6 +51,11 @@ type SendMailResponse struct {
 	// From reports the sender the daemon stamped, so a caller can see who it
 	// was recorded as.
 	From string `json:"from"`
+	// MutationOutcome carries the landed-but-unsynced send: the record is
+	// stored and indexed but its fsync was never confirmed (mail's
+	// ErrDurabilityUnconfirmed). The id rides above, so a caller dedupes
+	// against it instead of retrying into a duplicate (#8302).
+	MutationOutcome
 }
 
 type CheckMailRequest struct {
@@ -137,6 +142,10 @@ type FinishDispatchResponse struct {
 	// still reaches report_to, just without a dispatch to reference).
 	ReplyTo   string    `json:"reply_to,omitempty"`
 	CreatedAt time.Time `json:"created_at"`
+	// MutationOutcome carries the landed-but-unsynced finish, exactly as on
+	// SendMailResponse: the report is stored and indexed but its fsync was
+	// never confirmed (#8302).
+	MutationOutcome
 }
 
 func errUnknownMailMethod(method string) error {

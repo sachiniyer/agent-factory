@@ -533,6 +533,7 @@ af agent-server [flags]
 | `--program` | `string` | Agent program to run (default: the configured default_program) |
 | `--program-resolved` |  | Treat --program as an already-resolved runtime command |
 | `--repo` | `string` | Repository path the workspace runs against (default: current directory) |
+| `--seed-worktree` | `string` | Bind this pre-seeded checkout as the workspace instead of adding a worktree (set by the provisioning daemon when provision_cmd returned workspace_seed) |
 | `--session-env` | `stringSlice` | Additional exact environment variable name an agent may inherit (repeatable) |
 | `--session-env-empty` | `stringSlice` | Environment variable name the pane's exec shim re-asserts defined immediately before the agent execs — defined-and-empty, or a resolved platform trust path for SSL_CERT_FILE/SSL_CERT_DIR (#7889) (repeatable; set by the provisioning daemon's credential-mount env pins) |
 | `--title` | `string` | Session title for the workspace (required) |
@@ -1545,10 +1546,9 @@ exit code: 1 means unresolved actionable issues remain or a check did not finish
 looking. Advisory warnings alone do not fail the run.
 
 Rows can also carry INFO: a deliberate unknown — something visible but not
-comparable, like a root session the daemon adopted rather than launched, whose
-resolved runtime command therefore was never recorded. An INFO row is neither a
-problem nor an unfinished check; it appears in the report and in summary.info
-in --json output, and never contributes to the exit code.
+comparable. An INFO row is neither a problem nor an unfinished check; it
+appears in the report and in summary.info in --json output, and never
+contributes to the exit code.
 
 A check that stops early — for example, the temp-home sweep hits a candidate
 budget on a machine with a very large temp dir — now exits 1 even if it found

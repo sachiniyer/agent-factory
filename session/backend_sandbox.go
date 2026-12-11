@@ -236,6 +236,15 @@ type sandboxProvisioner struct {
 	// persistIdentity is the daemon-installed durable write of the row a W1.4
 	// restart fires before it spawns, before it adopts and when adoption ends.
 	// In memory only; the daemon reinstalls it per reattach attempt.
+	// seedLeaseHeld mirrors workspace.seedLeaseHeld: whether THIS provision
+	// attempt claimed the seed's adoption lease. The reap releases the lease
+	// only under this flag — a same-named sibling refused at the check or at
+	// the adopt's own claim must leave the live holder's file alone.
+	// seedLeaseBranch is the branch the lease names, restored from the
+	// cleanup record after a daemon restart (the spec's Branch fields are
+	// empty there) — live provisioners leave it empty and derive from spec.
+	seedLeaseHeld      bool
+	seedLeaseBranch    string
 	persistIdentity    func(*Instance) error
 	remoteAddr         string
 	agentServerVersion string
@@ -379,9 +388,9 @@ func (p *sandboxProvisioner) provision() (ProvisionResult, error) {
 		p.panePathDir = w.panePathDir
 	}
 	if p.spec.Adopt == nil {
-		// The identity is repo-local (#5571 W2.7), so it is written after the clone
-		// that creates the repository.
-		if err := w.cloneWorkspace(sshProvisionStepTimeout, sshShortStepTimeout); err != nil {
+		// The identity is repo-local (#5571 W2.7), so it is written after the
+		// clone — or the verified seed — creates the repository it lands in.
+		if err := p.provisionWorkspace(w); err != nil {
 			return ProvisionResult{}, p.sandboxWriteErr(err)
 		}
 		if err := w.configureGit(sshShortStepTimeout); err != nil {
@@ -390,8 +399,13 @@ func (p *sandboxProvisioner) provision() (ProvisionResult, error) {
 	}
 	// After the clone (or the adoption) and before anything can run in the
 	// workspace: the repo-local credential helper and the gh shim for push
-	// credentials (W7.8). Never fails the provision; see the function.
-	w.reconcilePushCredentials(sshShortStepTimeout, p.spec.Adopt != nil)
+	// credentials (W7.8). Never fails the provision; see the function. A
+	// seeded workspace counts as adopted too — it is a checkout af did not
+	// create, so a prior session's af credential wiring in it must be
+	// reconciled (unwired when unlicensed), not left pointing at a session
+	// dir that no longer exists. seedPath, not spec.WorkspaceSeed: a seed
+	// declined into the clone fallback produced an af-created checkout.
+	w.reconcilePushCredentials(sshShortStepTimeout, p.spec.Adopt != nil || w.seedPath != "")
 	// The binary stage is platform-aware (#5571 W2.2): probe the host's uname,
 	// pick the af build it can actually run (sandbox.binary override / the
 	// daemon's own binary / a sha256-verified release artifact), install it
@@ -546,6 +560,9 @@ func (p *sandboxProvisioner) provision() (ProvisionResult, error) {
 				CallbackReverse:    p.callbackReverse(),
 				AccountSyncHost:    p.accountSyncHost(),
 				PanePathDir:        p.panePathDir,
+				WorkspaceSeed:      p.spec.WorkspaceSeed,
+				SeedLeaseHeld:      p.seedLeaseHeld,
+				SeedLeaseBranch:    p.seedLeaseBranchOf(),
 			},
 		},
 		Endpoint: endpoint,
@@ -722,164 +739,26 @@ func (p *sandboxProvisioner) buildRunCommand(ctx context.Context, script string,
 	return cmd
 }
 
-func (p *sandboxProvisioner) reapProvisionFailure(provisionErr error) error {
-	// Probe BEFORE the reap: removing the partial workspace frees space and
-	// could mask the very condition being measured (#5382 item 1). Doing it here
-	// — the one failure path sandbox, ssh and hook provisioning all share —
-	// keeps the classification identical across them (#5686).
-	if evidence := p.remoteCapacityEvidence(provisionErr); evidence != nil {
-		provisionErr = errors.Join(provisionErr, evidence)
+func (p *sandboxProvisioner) stopTunnel() {
+	// Unregistered even when there was never a child: the entry exists from
+	// before the spawn, and StopAllSandboxTunnels must not revisit this
+	// provisioner while the kill below is still in flight. stopped latches
+	// with it — and stoppedCh closes — so a spawn still in flight kills its
+	// own newborn rather than publish to a provisioner the registry no longer
+	// names, and the transport supervisor parked on a backoff wakes and exits
+	// (#5571 W2 supervision). The latch is checked because a retried reap
+	// runs this again and a second close would panic.
+	unregisterSandboxTunnel(p)
+	if !p.stopped {
+		p.stopped = true
+		close(p.stoppedChanLocked())
 	}
-	reapErr := p.reap()
-	if reapErr == nil {
-		return provisionErr
-	}
-	return fmt.Errorf("backend=%s: provisioning failed and cleanup of its partial workspace (dir %q) did not complete; inspect it before retrying: %w",
-		p.label(), p.sessionDir, errors.Join(provisionErr, reapErr))
-}
-
-// reap stops the tunnel child, kills the remote agent-server, and removes the
-// session dir.
-//
-// TRAP 2 (#2476 handoff): ssh(1) exits 255 for its OWN failures, and a remote
-// command that exits 255 is indistinguishable from it. So 255 is reported as
-// UNDETERMINED (ErrWorkspaceStateUnknown) rather than as a completed reap — the
-// daemon then RETAINS the record and retries, instead of deleting a row whose
-// sandbox may still be running. Only a clean exit latches.
-//
-// Every PRE-FLIGHT failure reports the same way, for the same reason: it says
-// something about this host, not about the sandbox. A nonce that cannot be
-// generated (#3449) is one of them — the script is never built, so ssh never
-// runs and the sandbox is untouched.
-func (p *sandboxProvisioner) reap() error {
-	// Advertised before the lock: a daemon-exit StopAllSandboxTunnels reads
-	// this to leave the tunnel stop to us rather than wait out the remote
-	// teardown below, and our own stopTunnel is this body's first act under
-	// reapMu, so the claim is never empty.
-	p.reaping.Store(true)
-	p.reapMu.Lock()
-	defer p.reapMu.Unlock()
-	if p.reaped {
-		return p.reapErr
-	}
-	p.stopTunnel()
-	if p.sessionDir == "" {
-		p.reaped = true
-		return nil
-	}
-
-	if p.remotePID != "" && !positivePID(p.remotePID) {
-		reapErr := fmt.Errorf("%w: backend=%s: refusing to reap %q with invalid remote PID %q — the agent-server may still be running; inspect before retrying",
-			ErrWorkspaceStateUnknown, p.label(), p.sessionDir, p.remotePID)
-		log.ErrorLog.Printf("sandbox runtime: %v", reapErr)
-		return reapErr
-	}
-	// A launch that returned no PID at all is not the pre-launch empty-PID path
-	// (a clone or binary-copy failure, where no nohup'd server exists): the
-	// nohup ran, and a wrapper that suppressed `echo $!` left the agent-server
-	// detached with no PID to reap by. The empty-PID branch of reapScript would
-	// `rm -rf` the session dir without a kill and latch a clean reap, leaking the
-	// server. Refuse the same way an unverifiable non-empty PID does: no latch, no
-	// removal, the record is retained for retry/manual inspection.
-	if p.launchAttempted && p.remotePID == "" {
-		reapErr := fmt.Errorf("%w: backend=%s: refusing to reap %q after a launch returned no remote PID — the agent-server may still be running; inspect before retrying",
-			ErrWorkspaceStateUnknown, p.label(), p.sessionDir)
-		log.ErrorLog.Printf("sandbox runtime: %v", reapErr)
-		return reapErr
-	}
-
-	// W7.3: write the account back and remove it BEFORE the session dir goes, while
-	// the agent-server is still reachable. Best-effort — the session-dir removal
-	// below is the backstop — so a failure is logged, never a reason to leave the
-	// sandbox in place.
-	if p.account != nil {
-		if aerr := p.account.teardownAccount(sshShortStepTimeout); aerr != nil {
-			log.WarningLog.Printf("sandbox runtime: account teardown for %q: %v", p.sessionDir, aerr)
-		}
-	}
-
-	nonce, nonceErr := sandboxReapNonce()
-	if nonceErr != nil {
-		// PRE-FLIGHT, so nothing remote ran. Without a nonce there is no script to
-		// send, ssh is never invoked, and the sandbox is exactly as it was: the
-		// agent-server still running, the session dir still there, and this record
-		// their only handle. That is the same UNDETERMINED state as ssh's 255 and a
-		// missing sentinel below, and it must be reported the same way — a plain
-		// error here reads as a teardown that TOLD us something, and
-		// deleteSessionRecord retires the row over a sandbox that is still billing
-		// (#3449). It also must not latch, so the next poll re-runs the reap once
-		// the entropy source recovers.
-		reapErr := fmt.Errorf("%w: backend=%s: cannot generate a reap challenge for %q, so its sandbox was never contacted; retry the teardown, and remove the sandbox by hand if it keeps failing: %w",
-			ErrWorkspaceStateUnknown, p.label(), p.sessionDir, nonceErr)
-		log.ErrorLog.Printf("sandbox runtime: %v", reapErr)
-		return reapErr
-	}
-	script, expect := p.reapScript(nonce)
-	out, err := p.Run(sshReapTimeout, script, nil, true)
-	// Only the UPPERCASED response proves the far side executed: the script
-	// carries the lowercase challenge, so a wrapper logging its argv cannot forge
-	// this.
-	answered := strings.Contains(string(out), expect)
-	if err == nil && answered {
-		p.reaped = true
-		p.reapErr = nil
-		return nil
-	}
-
-	// err can be nil here: the command exited 0 but never returned the challenge,
-	// which means the far side did not run. Formatting a nil with %w renders
-	// "%!w(<nil>)", so say what actually happened instead.
-	reapErr := fmt.Errorf("backend=%s: reaping %q failed: %s: %w",
-		p.label(), p.sessionDir, strings.TrimSpace(string(out)), err)
-	if err == nil {
-		reapErr = fmt.Errorf("backend=%s: reaping %q did not complete — the sandbox never confirmed it ran: %s",
-			p.label(), p.sessionDir, strings.TrimSpace(string(out)))
-	}
-
-	// A reap may latch ONLY when the remote side demonstrably ran. Three ways it
-	// may not have, all of which must retain the record and retry:
-	//
-	//  1. ssh exit 255 — its own failure ("could not connect", "host key
-	//     changed"), indistinguishable from a remote command that exits 255.
-	//  2. NO SENTINEL — sandbox_ssh is a free-form shell command, so a wrapper or
-	//     a missing prerequisite can fail LOCALLY (127 command-not-found, 126 not
-	//     executable, or any status a wrapper picks) before ssh ever runs. Its
-	//     status is then a statement about the daemon host, not the sandbox, and
-	//     latching it would retire a record whose agent-server is still running.
-	//     The sentinel is echoed by the remote shell as the script's last act, so
-	//     seeing it is positive proof the far side executed.
-	//  3. The deadline expired mid-reap.
-	switch {
-	case errors.Is(err, context.DeadlineExceeded):
-	case isSandboxAmbiguousExit(err):
-	case !answered:
-	default:
-		// The remote side ran and reported a definite status: that is an ANSWER,
-		// so it latches and the record may be retired.
-		p.reaped = true
-		p.reapErr = reapErr
-		log.ErrorLog.Printf("sandbox runtime: %v", reapErr)
-		return reapErr
-	}
-	reapErr = fmt.Errorf("%w: %w", ErrWorkspaceStateUnknown, reapErr)
-	log.ErrorLog.Printf("sandbox runtime: %v", reapErr)
-	return reapErr
-}
-
-// unlatchReap drops the memoized delete answer: the latch records "the
-// sandbox was torn down as of that call", and a wake that just brought the
-// host back (resume_cmd for pause, or a failed pause's own recovery)
-// invalidates it — a teardown that runs now must reach the provider again,
-// not read the pre-revive answer. The pause/resume compensation paths call
-// this the moment the host is proven or attempted up, which is exactly when
-// the kill-during-wake path can face a resurrected runtime an earlier reap
-// already reported gone (#5571 W11). reapMu serializes the drop against a
-// reap in flight.
-func (p *sandboxProvisioner) unlatchReap() {
-	p.reapMu.Lock()
-	p.reaped = false
-	p.reapErr = nil
-	p.reapMu.Unlock()
+	killTunnel(p.tunnel)
+	p.setTunnel(nil)
+	// The dead generation's socket file is unlinked here — hygiene inside this
+	// daemon's own generation dir only (#7495): the dir itself is swept by the
+	// next daemon's startup pass once its lock proves the owner exited.
+	p.removeTunnelSocketLocked()
 }
 
 type sandboxBackend struct {

@@ -424,7 +424,10 @@ func (i *Instance) GetWorktreeCleanupImpact() (WorktreeCleanupImpact, bool) {
 	if gw == nil {
 		return WorktreeCleanupImpact{}, false
 	}
-	external := gw.IsExternalWorktree()
+	// A seeded workspace is af's session workspace but not af's to delete —
+	// the provisioner's snapshot owns the checkout and branch (#5571 W11) — so
+	// it reports "nothing removed" exactly like an external worktree.
+	external := gw.IsExternalWorktree() || gw.IsSeededWorkspace()
 	return WorktreeCleanupImpact{
 		Path:           gw.GetWorktreePath(),
 		Branch:         gw.GetBranchName(),

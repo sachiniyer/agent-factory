@@ -18,7 +18,7 @@ import (
 // "sessions hidden behind a file I could not open" — and an unreadable file
 // hides them exactly as a corrupted one does.
 func TestListSessions_DiskFallbackUnreadableLoud(t *testing.T) {
-	t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
+	useTempConfig(t)
 	_ = captureWarnings(t)
 	stubSnapshot(t, daemonUnavailable)
 
@@ -42,7 +42,7 @@ func TestListSessions_DiskFallbackUnreadableLoud(t *testing.T) {
 // caveat this path already appends. "No session for this tmux session" is an
 // absence claim, and the file that could not be read is what would refute it.
 func TestDiskWhoami_NamesUnreadableRepoOnNotFound(t *testing.T) {
-	t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
+	useTempConfig(t)
 	_ = captureWarnings(t)
 
 	seedRows(t, "blocked-repo", session.InstanceData{Title: "hidden", TmuxName: "af_x_hidden"})
@@ -66,7 +66,7 @@ func TestDiskWhoami_NamesUnreadableRepoOnNotFound(t *testing.T) {
 // name it prevents, so it resolves and says the check was incomplete. Same rule,
 // different consequence.
 func TestGetSessionByTitle_ReportsIncompleteWideningButStillResolves(t *testing.T) {
-	t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
+	useTempConfig(t)
 	_ = captureWarnings(t)
 	warn := captureWarnWriter(t)
 
@@ -105,7 +105,7 @@ func TestGetSessionByTitle_ReportsIncompleteWideningButStillResolves(t *testing.
 // is unaffected; TestGetSessionByTitle_ReportsIncompleteWideningButStillResolves
 // above pins that it still gets the same notice on stderr.
 func TestGetSessionByTitleInScope_JSONCarriesIncompleteWideningNotice(t *testing.T) {
-	t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
+	useTempConfig(t)
 	_ = captureWarnings(t)
 	warn := captureWarnWriter(t)
 	resetIncompleteNotices(t)
@@ -186,7 +186,7 @@ func resetIncompleteNotices(t *testing.T) {
 // default 30-minute timeout — and a caveat printed each pass buries whatever
 // else the command has to say.
 func TestIncompleteWideningNoticeIsSaidOnce(t *testing.T) {
-	t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
+	useTempConfig(t)
 	_ = captureWarnings(t)
 	warn := captureWarnWriter(t)
 	resetIncompleteNotices(t)
@@ -219,6 +219,7 @@ func TestIncompleteWideningNoticeIsSaidOnce(t *testing.T) {
 func TestGetSessionByTitle_ReportsEnumerationFailure(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("AGENT_FACTORY_HOME", home)
+	localTarget(t)
 	_ = captureWarnings(t)
 	warn := captureWarnWriter(t)
 	resetIncompleteNotices(t)
@@ -264,7 +265,7 @@ func TestGetSessionByTitle_ReportsEnumerationFailure(t *testing.T) {
 // line, no log — exactly the wrong-project resolution the widening exists to
 // prevent. Now it resolves AND caveats, naming the file so it can be repaired.
 func TestGetSessionByTitle_ReportsIncompleteWideningOnCorruptedRepo(t *testing.T) {
-	t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
+	useTempConfig(t)
 	warnLog := captureWarnings(t)
 	warn := captureWarnWriter(t)
 	resetIncompleteNotices(t)
@@ -323,7 +324,7 @@ func TestGetSessionByTitle_ReportsIncompleteWideningOnCorruptedRepo(t *testing.T
 // repoID order, so an operator gets a single actionable caveat rather than one
 // gap silently drowning the other.
 func TestGetSessionByTitle_CorruptedAndUnreadableWideningBothReported(t *testing.T) {
-	t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
+	useTempConfig(t)
 	_ = captureWarnings(t)
 	warn := captureWarnWriter(t)
 	resetIncompleteNotices(t)
@@ -375,7 +376,7 @@ func TestGetSessionByTitle_CorruptedAndUnreadableWideningBothReported(t *testing
 // (#3169). Before the fix a corrupted repo produced NO notice at all, so --json
 // resolved clean with no warnings array — the silent wrong-project resolution.
 func TestGetSessionByTitleInScope_JSONCarriesCorruptedWideningNotice(t *testing.T) {
-	t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
+	useTempConfig(t)
 	_ = captureWarnings(t)
 	warn := captureWarnWriter(t)
 	resetIncompleteNotices(t)

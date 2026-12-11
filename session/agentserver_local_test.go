@@ -13,6 +13,7 @@ type probeBackend struct {
 	*FakeBackend
 
 	trustChecked   bool
+	trustHeld      bool
 	provisionFirst *bool
 	launchFirst    *bool
 	sentPrompt     string
@@ -24,7 +25,7 @@ type probeBackend struct {
 
 func (b *probeBackend) CheckAndHandleTrustPrompt(*Instance) bool {
 	b.trustChecked = true
-	return false
+	return b.trustHeld
 }
 
 func (b *probeBackend) AgentModelChange(*Instance) *AgentModelChange {
@@ -130,6 +131,48 @@ func TestLocalAgentServerSendPrompt(t *testing.T) {
 	}
 	if status != PromptNotDelivered {
 		t.Errorf("delivery status = %q, want %q", status, PromptNotDelivered)
+	}
+}
+
+// A held first-run or trust screen must refuse the send before a single byte
+// is typed: the paste lands in the modal and its trailing Enter confirms
+// whatever is preselected — "No, exit" on the bypass screen (#8296). The
+// refusal names the hold so the operator knows where to answer.
+func TestLocalAgentServerSendPromptRefusesIntoHeldDialog(t *testing.T) {
+	inst, b := newProbeInstance(t)
+	b.trustHeld = true
+
+	// The in-sandbox wire endpoint reports the precise status…
+	status, err := inst.AgentServer().(PromptDeliveryReporter).SendPromptWithStatus("into a held dialog")
+	if err == nil {
+		t.Fatal("a held dialog must refuse the send")
+	}
+	if status != PromptNotDelivered {
+		t.Errorf("delivery status = %q, want %q", status, PromptNotDelivered)
+	}
+	// …while the package-level helper maps an errored send to
+	// could-not-confirm, the honest wire answer for a failed call.
+	status, err = SendPromptWithStatus(inst.AgentServer(), "into a held dialog")
+	if err == nil {
+		t.Fatal("a held dialog must refuse the send")
+	}
+	if status != PromptCouldNotConfirm {
+		t.Errorf("wire delivery status = %q, want %q", status, PromptCouldNotConfirm)
+	}
+	if b.sentPrompt != "" {
+		t.Errorf("nothing may be typed into a held pane; sent %q", b.sentPrompt)
+	}
+	if !strings.Contains(err.Error(), "holding") || !strings.Contains(err.Error(), "agent tab") {
+		t.Errorf("refusal must name the hold and where to answer it: %v", err)
+	}
+
+	// The gate clearing releases delivery on the same path.
+	b.trustHeld = false
+	if err := inst.AgentServer().SendPrompt("after the answer"); err != nil {
+		t.Fatalf("SendPrompt after the hold cleared: %v", err)
+	}
+	if b.sentPrompt != "after the answer" {
+		t.Errorf("send must reach the reliable path once the pane is clear; got %q", b.sentPrompt)
 	}
 }
 

@@ -231,6 +231,9 @@ func changedFields(before, after Task) []string {
 	add(before.Host != after.Host, "host")
 	add(before.Program != after.Program, "program")
 	add(before.Enabled != after.Enabled, "enabled")
+	// Not a wire field — the daemon's scoped update path re-stamps it when an
+	// executable edit rewrites what a run launches (TaskUpdate.SandboxOwner).
+	add(before.SandboxOwner != after.SandboxOwner, "sandbox_owner")
 	return fields
 }
 

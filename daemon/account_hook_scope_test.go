@@ -24,25 +24,40 @@ import (
 // to. These tests pin the shape rule, the caller-side eligibility, and that the
 // create path asks the question at the point the resolved account exists.
 
-// checkSandboxCreate admits the hook backend as a placement: the hook names no
-// listed host and accepts the ordinary per-shape refusals unchanged.
-func TestCheckSandboxCreateAdmitsHookCreates(t *testing.T) {
-	assert.NoError(t, checkSandboxCreate(CreateSessionRequest{Backend: "hook"}),
-		"a bare hook create is the admitted shape")
-
-	assert.ErrorContains(t, checkSandboxCreate(CreateSessionRequest{Backend: "hook", Host: "box1"}),
-		"a hook session names no listed host",
-		"--host cannot ride with a hook create: provision_cmd decides where it runs")
-	assert.ErrorContains(t, checkSandboxCreate(CreateSessionRequest{Backend: "hook", InPlace: true}),
-		"--here attaches the daemon host's own working tree")
-	assert.ErrorContains(t, checkSandboxCreate(CreateSessionRequest{Backend: "hook", Account: "work"}),
-		"a sandbox cannot select an account")
-
-	// The listed-host arm is unchanged: still required off the hook backend.
-	assert.ErrorContains(t, checkSandboxCreate(CreateSessionRequest{Backend: "ssh"}),
-		"a sandbox creates sessions on a listed host only")
-	assert.ErrorContains(t, checkSandboxCreate(CreateSessionRequest{Host: "box1", Backend: "docker"}),
-		"the ssh runtime")
+// A sandbox create on the hook backend carries no sandbox-only shape gate —
+// parity with a local agent's create (#5571): a host pick, --here, an account
+// selection and a bare remote backend all reach the generic create path, where
+// the hook lane's creator rules (gateAgentCredentialedHookCreate and the push
+// verdict in createSession) apply to every sandbox-provenance create.
+func TestScopedHookCreateHasNoSandboxShapeGate(t *testing.T) {
+	f := newScopeFixture(t)
+	var reached []CreateSessionRequest
+	cs := &controlServer{manager: f.mgr}
+	cs.createSessionFn = func(_ context.Context, req CreateSessionRequest, resp *CreateSessionResponse) error {
+		reached = append(reached, req)
+		resp.Instance = session.InstanceData{ID: "created-1", Title: req.Title}
+		return nil
+	}
+	csGate := withAuth(newHTTPMux(cs), &authGate{
+		expectedToken: func() (string, error) { return "operator-token", nil },
+		sandboxTokens: &f.mgr.sandboxTokens,
+	}, nil)
+	for name, body := range map[string]string{
+		"bare hook":        `{"title":"x","backend":"hook"}`,
+		"hook with host":   `{"title":"x","backend":"hook","host":"box1"}`,
+		"hook with here":   `{"title":"x","backend":"hook","in_place":true}`,
+		"hook with acct":   `{"title":"x","backend":"hook","account":"work"}`,
+		"ssh no host pick": `{"title":"x","backend":"ssh"}`,
+		"docker on a host": `{"title":"x","backend":"docker","host":"box1"}`,
+	} {
+		req, err := http.NewRequest(http.MethodPost, "/v1/CreateSession", strings.NewReader(body))
+		require.NoError(t, err)
+		req.Header.Set("Authorization", "Bearer "+f.secret)
+		rec := httptest.NewRecorder()
+		csGate.ServeHTTP(rec, f.forwards.carry(req))
+		require.Equalf(t, http.StatusOK, rec.Code, "%s must reach the create path a local agent's does: %s", name, rec.Body.String())
+	}
+	assert.Len(t, reached, 6, "every admitted shape was dispatched to the generic create")
 }
 
 // accountHoldable is the live-licence answer for the caller's OWN placement:
@@ -184,7 +199,7 @@ func TestCreateSessionAppliesTheHookCreatorGateAfterTheAccountResolves(t *testin
 
 	req := func() CreateSessionRequest {
 		return CreateSessionRequest{Title: "lane", RepoPath: f.me.Path, Program: "claude",
-			Backend: "hook", Account: "work", createdBySandbox: f.me.ID}
+			Backend: "hook", Account: "work", CreatedBySandbox: f.me.ID}
 	}
 
 	// An ineligible caller — its own placement could not carry an account — is
@@ -277,7 +292,7 @@ func TestHookCreatorVerdictIsStampedOnTheRowWhateverTheLicenceRead(t *testing.T)
 
 	req := func(title string) CreateSessionRequest {
 		return CreateSessionRequest{Title: title, RepoPath: f.me.Path, Program: "claude",
-			Backend: "hook", Account: "work", createdBySandbox: f.me.ID}
+			Backend: "hook", Account: "work", CreatedBySandbox: f.me.ID}
 	}
 
 	// The ineligible lane, made while the licence was off: the verdict stamps
@@ -327,7 +342,7 @@ func TestScopedHookCreateStampsTheCreatorForTheGate(t *testing.T) {
 	}, nil)
 	csGate.ServeHTTP(rec, f.forwards.carry(req))
 	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
-	assert.Equal(t, f.me.ID, captured.createdBySandbox,
+	assert.Equal(t, f.me.ID, captured.CreatedBySandbox,
 		"the row records which sandbox credential created it — the field the creator gate reads")
 	assert.Equal(t, "hook", captured.Backend)
 }

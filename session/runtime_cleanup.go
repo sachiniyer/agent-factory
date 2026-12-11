@@ -90,6 +90,17 @@ type SandboxRuntimeCleanupData struct {
 	// the field, which teardown handles by removing nothing — the same
 	// pre-field leak posture as the reattach fields above.
 	PanePathDir string `json:"pane_path_dir,omitempty"`
+	// WorkspaceSeed, SeedLeaseHeld and SeedLeaseBranch carry the adopted
+	// seed's lease across a daemon restart (#8262 delta P3.5): the seed path
+	// the lease file lives under (re-resolved at reap), whether THIS
+	// provision actually claimed it, and the branch the lease names. The
+	// reap's release is gated on all three — without them a restarted daemon
+	// could only re-derive the branch from the spec, which a restored
+	// provisioner no longer holds, so the stale lease would refuse every
+	// later adoption. All absent on non-seeded rows and rows predating them.
+	WorkspaceSeed   string `json:"workspace_seed,omitempty"`
+	SeedLeaseHeld   bool   `json:"seed_lease_held,omitempty"`
+	SeedLeaseBranch string `json:"seed_lease_branch,omitempty"`
 }
 
 type DockerRuntimeCleanupData struct {
@@ -271,6 +282,15 @@ type HookRuntimeCleanupData struct {
 	LaunchUnconfirmed  bool   `json:"launch_unconfirmed,omitempty"`
 	AdoptPending       bool   `json:"adopt_pending,omitempty"`
 	PanePathDir        string `json:"pane_path_dir,omitempty"`
+	// The seed-lease half of an adopted workspace (#8262 + #5571 W11), the
+	// same triple SandboxRuntimeCleanupData carries: a provision_cmd row that
+	// adopted a workspace seed and survives a daemon restart must still
+	// release the seed's lease on reap — it lives in the SEED's git dir, not
+	// the session dir — or the snapshot declines every later session
+	// forever. Rows that provisioned no seed write nothing.
+	WorkspaceSeed   string `json:"workspace_seed,omitempty"`
+	SeedLeaseHeld   bool   `json:"seed_lease_held,omitempty"`
+	SeedLeaseBranch string `json:"seed_lease_branch,omitempty"`
 	// Endpoint is the {url,token} a launch_cmd session's launch printed
 	// (W11): persisted so a resume after a suspend — or a daemon restart —
 	// can rebind the same transport. The token is operator-private like the
@@ -644,8 +664,11 @@ func restoreRuntimeCleanupWithAccount(title, backendType string, data *RuntimeCl
 				launchScript:       data.Hook.LaunchScript,
 				adoptPending:       data.Hook.AdoptPending,
 				panePathDir:        data.Hook.PanePathDir,
+				seedLeaseHeld:      data.Hook.SeedLeaseHeld,
+				seedLeaseBranch:    data.Hook.SeedLeaseBranch,
 				backendLabel:       string(BackendHook),
 			}
+			sp.spec.WorkspaceSeed = data.Hook.WorkspaceSeed
 			sp.restoreCallbackIdentity(data.Hook.CallbackRef, data.Hook.CallbackReverse)
 			sp.launchAttempted = data.Hook.LaunchUnconfirmed
 			if data.Hook.AccountSync {
@@ -713,7 +736,10 @@ func restoredSandboxProvisioner(title string, sd *SandboxRuntimeCleanupData, acc
 		launchScript:       sd.LaunchScript,
 		adoptPending:       sd.AdoptPending,
 		panePathDir:        sd.PanePathDir,
+		seedLeaseHeld:      sd.SeedLeaseHeld,
+		seedLeaseBranch:    sd.SeedLeaseBranch,
 	}
+	p.spec.WorkspaceSeed = sd.WorkspaceSeed
 	p.restoreCallbackIdentity(sd.CallbackRef, sd.CallbackReverse)
 	p.launchAttempted = sd.LaunchUnconfirmed
 	// A sandbox command names no listed entry's machine, so there is no target

@@ -57,6 +57,10 @@ func stubDaemon(t *testing.T) *daemonCalls {
 	t.Helper()
 	// See useTempConfig: an af-pane test run carries a resolvable caller.
 	t.Setenv("TMUX", "")
+	// The stubs intercept the LOCAL control-socket indirections only; a remote
+	// target bypasses them, so an ambient AF_DAEMON_URL would silently change
+	// the route under test.
+	localTarget(t)
 	calls := &daemonCalls{}
 
 	origAdd := daemonAddTask
@@ -133,6 +137,10 @@ func useTempConfig(t *testing.T) {
 	t.Helper()
 	t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
 	t.Setenv("TMUX", "")
+	// The temp home isolates the saved target; the flag/env spellings need an
+	// explicit pin or an ambient AF_DAEMON_URL turns the local-socket tests
+	// into remote dials.
+	localTarget(t)
 }
 
 // resetUpdateFlags clears the package-level update flag variables so

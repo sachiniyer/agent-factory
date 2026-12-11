@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"os"
 	"path/filepath"
 	"strings"
 	"time"
@@ -105,6 +104,18 @@ type sandboxWorkspace struct {
 
 	// adoptedWorktree is the linked worktree an adopting launch binds (W8.6).
 	adoptedWorktree string
+
+	// seedPath is the adopted pre-seeded checkout (#5571 W11), set by
+	// adoptWorkspaceSeed once verification and the branch checkout succeed.
+	// It lives OUTSIDE SessionDir — the provisioner's snapshot owns it — and
+	// takes over as WorkspacePath so the agent-server and every later step
+	// run against it instead of a SessionDir clone.
+	seedPath string
+
+	// seedLeaseHeld records whether THIS provision attempt claimed the
+	// seed's adoption lease — false when the claim was refused, so the reap
+	// never releases a lease another session holds.
+	seedLeaseHeld bool
 
 	// cloneCredential is the provision-time GitHub credential this workspace's
 	// remote git operations may use (#5571), filled once before the clone and
@@ -280,69 +291,6 @@ func (w *sandboxWorkspace) cloneWorkspace(cloneTimeout, shortTimeout time.Durati
 	return w.seedFromBundle(cloneTimeout)
 }
 
-// seedFromBundle streams spec.SeedBundlePath into the session dir and fetches
-// spec.SeedRefs from it as local refs of the cloned workspace (W7.9). A no-op
-// when no bundle was given, so every ordinary create is unchanged.
-func (w *sandboxWorkspace) seedFromBundle(timeout time.Duration) error {
-	if w.spec.SeedBundlePath == "" {
-		return nil
-	}
-	if len(w.spec.SeedRefs) == 0 {
-		return fmt.Errorf("seeding the remote workspace: a bundle was given with no refs to fetch")
-	}
-	f, err := os.Open(w.spec.SeedBundlePath)
-	if err != nil {
-		return fmt.Errorf("seeding the remote workspace: %w", err)
-	}
-	defer f.Close()
-	dst := w.SeedBundlePath()
-	if out, err := w.shell.Run(timeout, "cat > "+shellQuote(dst), f, true); err != nil {
-		return fmt.Errorf("streaming the seed bundle to the remote failed: %s: %w", strings.TrimSpace(string(out)), err)
-	}
-	args := make([]string, 0, len(w.spec.SeedRefs))
-	for _, ref := range w.spec.SeedRefs {
-		args = append(args, shellQuote(ref+":"+ref))
-	}
-	// git refuses to fetch into the branch a non-bare repo has checked out, and
-	// the clone has the origin's default branch checked out — the very branch a
-	// session working on it brings (#5685). When the clone's HEAD is born, detach
-	// HEAD first: the clone was made a moment ago and is clean, so this moves
-	// nothing on disk, and the session's worktree is created later by the
-	// agent-server on its own branch.
-	//
-	// An unborn HEAD (empty origin) needs the --update-head-ok spelling: git
-	// treats an unborn branch as occupied, so a plain fetch into it is refused
-	// outright. But that is NOT the "no checkout to protect" case an earlier
-	// comment claimed — if the seed brings the very branch HEAD is unborn on
-	// (the #5685 case), the fetch "borns" it: HEAD comes to point at the seeded
-	// commit while the index and worktree still reflect the empty pre-seed
-	// state, and the branch is left checked out in the clone's own tree. The
-	// downstream `git worktree add <branch>` (session/git/worktree_ops.go) is
-	// then refused with "'<branch>' is already used by worktree at
-	// '.../workspace'", and the staged deletions the stale index shows mean a
-	// later commit in the clone silently empties the branch. So after that
-	// fetch, apply the same detach + reset cleanup the born arm gets — but ONLY
-	// once HEAD is actually born: seeding a non-matching branch leaves HEAD
-	// unborn, where `checkout --detach` fails ("You are on a branch yet to be
-	// born") and the pre-seed state is already correct. `reset --hard` resyncs
-	// the index/worktree to the seeded commit, clearing the phantom staged
-	// deletions, and detaching frees the branch for the agent-server's later
-	// `worktree add`.
-	ws := shellQuote(w.WorkspacePath())
-	script := fmt.Sprintf(
-		"if git -C %[1]s rev-parse -q --verify HEAD >/dev/null; then git -C %[1]s checkout -q --detach && git -C %[1]s fetch %[2]s %[3]s; "+
-			"else git -C %[1]s fetch --update-head-ok %[2]s %[3]s && if git -C %[1]s rev-parse -q --verify HEAD >/dev/null; then git -C %[1]s checkout -q --detach && git -C %[1]s reset -q --hard; fi; "+
-			"fi && rm -f %[2]s",
-		ws, shellQuote(dst), strings.Join(args, " "))
-	if out, err := w.shell.Run(timeout, script, nil, true); err != nil {
-		return fmt.Errorf("seeding the remote workspace from the move bundle failed: %s: %w", strings.TrimSpace(string(out)), err)
-	}
-	return nil
-}
-
-// SeedBundlePath is where the seed bundle is staged inside the session dir.
-func (w *sandboxWorkspace) SeedBundlePath() string { return w.SessionDir + "/seed.bundle" }
-
 // fetchRestoreBranch materializes the archived session branch (pushed to origin
 // at archive time) as a LOCAL ref in the fresh clone, WITHOUT checking it out
 // in the workspace's main tree (#1592 Phase 4 PR6). The `<branch>:<branch>`
@@ -418,6 +366,10 @@ func (w *sandboxWorkspace) writeRuntimeIdentity(timeout time.Duration) error {
 		// Tells the in-sandbox agent-server it is account-scoped, so it proves
 		// executable attribution before starting (RequireAttributedAccountProgram).
 		envBody += AccountScopeAgentEnv + "=" + shellQuote(w.spec.Account.Agent) + "\n"
+		// The pane-facing name for the same scope dir: the agent pane's exec
+		// shim reads it to seed claude's first-run acceptance into the scope —
+		// the one place the remote worktree path exists (#8296).
+		envBody += sessionenv.AccountScopeDirEnv + "=" + shellQuote(value) + "\n"
 	}
 	envScript := "umask 077 && cat > " + shellQuote(w.IdentityEnvPath())
 	out, err = w.shell.Run(timeout, envScript, strings.NewReader(envBody), false)
@@ -779,6 +731,14 @@ func (w *sandboxWorkspace) agentServerCommand() (string, error) {
 	if w.adoptedWorktree != "" {
 		args = append(args, "--adopt-worktree", w.adoptedWorktree)
 	}
+	// An adopted seed binds the same path as the session's worktree — not only
+	// the repo the agent-server worktrees from — so the in-sandbox backend
+	// attaches to it instead of `git worktree add`-ing a second checkout that
+	// would sit empty of the build outputs the seed exists to keep
+	// (session/git.NewGitWorktreeSeeded).
+	if w.seedPath != "" {
+		args = append(args, "--seed-worktree", w.seedPath)
+	}
 	if len(w.spec.AgentPolicy) > 0 {
 		args = append(args, "--policy-file", w.PolicyPath())
 	}
@@ -818,6 +778,12 @@ func (w *sandboxWorkspace) agentServerCommand() (string, error) {
 		// To the agent-server's own environment only — not --session-env, so the
 		// pane never inherits it.
 		extras = append(extras, AccountScopeAgentEnv)
+		// The scope dir rides BOTH channels: --session-env admits it into the
+		// pane's environment (the pane's exec shim uses it to seed claude's
+		// first-run acceptance, #8296), and extras carries it through the
+		// agent-server's own re-exec filter so the name has a value to forward.
+		args = append(args, "--session-env", sessionenv.AccountScopeDirEnv)
+		extras = append(extras, sessionenv.AccountScopeDirEnv)
 	}
 	// The marker re-execs the staged binary it is already running, so a symlinked
 	// session directory changes no launch-side identity comparison: there is none
@@ -896,102 +862,3 @@ func (w *sandboxWorkspace) readBanner(pollTimeout, pollInterval, stepTimeout tim
 		time.Sleep(pollInterval)
 	}
 }
-
-func (w *sandboxWorkspace) WorkspacePath() string { return w.SessionDir + "/" + sshWorkspaceSubdir }
-func (w *sandboxWorkspace) AfPath() string        { return w.SessionDir + "/" + sshAfBinaryName }
-func (w *sandboxWorkspace) BannerPath() string    { return w.SessionDir + "/" + sshBannerName }
-
-// launchPIDPath is the scratch file the detached launch's systemd-scope child
-// publishes its own pid through (tmp+mv): systemd-run --scope forks the
-// command itself, so `$!` names systemd-run, never the agent-server (#5571
-// W1.4). It is launch scaffolding, read and removed by the launching script —
-// distinct from agentServerPIDName, the host's durable record of the newest
-// server pid a restart must be able to prove dead.
-func (w *sandboxWorkspace) launchPIDPath() string { return w.SessionDir + "/agent-server.launch-pid" }
-
-// systemdUnitPart renders the session-dir basename into something a systemd
-// unit name accepts (ASCII letters, digits and ./_-), so `systemctl --user
-// list-units` names which session a scope belongs to.
-func systemdUnitPart(sessionDir string) string {
-	base := strings.Trim(filepath.Base(sessionDir), ".-")
-	var b strings.Builder
-	for _, r := range base {
-		switch {
-		case r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '_' || r == '.' || r == '-':
-			b.WriteRune(r)
-		default:
-			b.WriteByte('-')
-		}
-	}
-	name := "af-agent-server-" + b.String()
-	if len(name) > 200 {
-		name = name[:200]
-	}
-	return name
-}
-
-// CallbackEnvPath is the 0600 file holding AF_DAEMON_URL/AF_DAEMON_TOKEN. It sits
-// under SessionDir so the existing one-`rm -rf` teardown reaps the credential
-// with the rest of the session.
-func (w *sandboxWorkspace) CallbackEnvPath() string { return w.SessionDir + "/" + sshCallbackEnvName }
-
-const sshCallbackEnvName = "af-callback.env"
-
-// PolicyPath is the 0600 file holding the daemon-resolved operator policy the
-// agent-server reads instead of this host's config (#5571 W2.5).
-func (w *sandboxWorkspace) PolicyPath() string { return w.SessionDir + "/" + sshPolicyName }
-
-const sshPolicyName = "af-policy.json"
-
-// IdentityEnvPath is the 0600 env file holding only AF_TOKEN_REF — the launch
-// sources it unconditionally so the token reference lands in the agent-server's
-// exec-time environment (#5571 W1.1).
-func (w *sandboxWorkspace) IdentityEnvPath() string { return w.SessionDir + "/" + sshIdentityEnvName }
-
-// warnDiscardedAccountEnvNames reads the names-only report the identity
-// file's detection block wrote from the remote login environment and names
-// each remotely-set name the account boundary discarded, once, with the
-// same remedy the credential-mount path prints (#7668). The report lives
-// where the sandbox can write, so the read-back is bounded (4 KB cap) and
-// only a name in the set af computed for THIS launch may reach the log —
-// a planted file can echo nothing else; the env file's `rm -f` already
-// made the report reflect this launch alone.
-func (w *sandboxWorkspace) warnDiscardedAccountEnvNames(timeout time.Duration) {
-	agent := w.spec.Account.Agent
-	discarded := discardSetForWarning(agent, w.spec.SessionEnvPassthrough)
-	if _, _, ok := w.accountEnv(); !ok || len(discarded) == 0 {
-		return
-	}
-	out, err := w.shell.Run(timeout,
-		"head -c 4096 "+shellQuote(w.DiscardedEnvReportPath())+" 2>/dev/null", nil, false)
-	if err != nil {
-		return
-	}
-	var names []string
-	for _, name := range strings.Fields(string(out)) {
-		if _, member := discarded[name]; member {
-			names = append(names, name)
-		}
-	}
-	logDiscardedAccountEnvNames("sandbox", agent, "the remote login environment", names)
-}
-
-// DiscardedEnvReportPath is the names-only report accountScrubEnv's
-// detection block writes from the remote shell — the once-per-session
-// record of remotely-set names the account boundary discarded (#7668).
-func (w *sandboxWorkspace) DiscardedEnvReportPath() string {
-	return w.SessionDir + "/" + discardedEnvReportName
-}
-
-const discardedEnvReportName = "af-discarded-env.names"
-
-const sshIdentityEnvName = "af-identity.env"
-
-// ServerTokenPath is the 0600 file `af agent-server` reads its expected bearer
-// token from: it sits beside the streamed binary because the remote process
-// locates it as <dirname(os.Executable)>/<TokenFileName> (#5571 W1.1).
-func (w *sandboxWorkspace) ServerTokenPath() string {
-	return w.SessionDir + "/" + runtimetoken.TokenFileName
-}
-
-func (w *sandboxWorkspace) LogPath() string { return w.SessionDir + "/" + sshLogName }

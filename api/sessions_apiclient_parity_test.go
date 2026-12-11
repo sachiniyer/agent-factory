@@ -81,6 +81,7 @@ func TestSessionsListJSON_ByteParity_APIClientVsNetRPC(t *testing.T) {
 	// this home, and t.TempDir's test-name-bearing path overruns sun_path on macOS
 	// (#1940).
 	t.Setenv("AGENT_FACTORY_HOME", testguard.SocketTempDir(t))
+	localTarget(t) // the comparison binds a LOCAL daemon socket; a remote target is meaningless here
 	canned := parityInstances()
 
 	// --- net/rpc side: SnapshotNoSpawn's success output is exactly its input. ---

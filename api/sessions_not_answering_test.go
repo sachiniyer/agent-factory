@@ -33,7 +33,7 @@ var notAnsweringKinds = map[string]string{
 // is ahead of.
 func seedLaggingDisk(t *testing.T) {
 	t.Helper()
-	t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
+	useTempConfig(t)
 	if err := config.SaveRepoInstances("repo-a", json.RawMessage(`[]`)); err != nil {
 		t.Fatalf("seed disk: %v", err)
 	}
@@ -77,7 +77,7 @@ func TestOutsideRepoLookupNeverReportsNotFoundWhenDaemonIsNotAnswering(t *testin
 // Inside a repo the fallback stays: that repo's own instances.json is the whole
 // record for that one scope.
 func TestRepoScopedReadKeepsItsDiskFallbackWhenDaemonIsNotAnswering(t *testing.T) {
-	t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
+	useTempConfig(t)
 	if err := config.SaveRepoInstances("repo-a", json.RawMessage(`[{"title":"alpha"}]`)); err != nil {
 		t.Fatalf("seed disk: %v", err)
 	}
@@ -91,7 +91,7 @@ func TestRepoScopedReadKeepsItsDiskFallbackWhenDaemonIsNotAnswering(t *testing.T
 // No daemon at all is not "not answering": the disk is the only truth there is,
 // so scripts and CI with no daemon keep their outside-repo list.
 func TestOutsideRepoListStillReadsDiskWhenNoDaemonExists(t *testing.T) {
-	t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
+	useTempConfig(t)
 	if err := config.SaveRepoInstances("repo-a", json.RawMessage(`[{"title":"alpha"}]`)); err != nil {
 		t.Fatalf("seed disk: %v", err)
 	}

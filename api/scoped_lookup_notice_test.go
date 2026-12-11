@@ -507,6 +507,7 @@ func TestDaemonRoutedTitleVerbs_CwdScopedMissNamesTheProject(t *testing.T) {
 // Text that only resembles the miss is left alone, and an unscoped lookup is
 // never renamed, because #6882 already explains it.
 func TestNameMiss_KeepsTheResolversClausesInPlace(t *testing.T) {
+	localTarget(t) // the local wording is under test; a remote target rewrites it
 	scope := lookupScope{RepoID: "repo-alpha", Project: "/repos/alpha", FromCwd: true}
 
 	got := scope.nameMiss("alpha", rpc.ServerError(`instance "alpha" not found; prompt not delivered`))

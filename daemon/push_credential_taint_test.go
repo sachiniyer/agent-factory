@@ -447,27 +447,30 @@ func TestRestoreDoesNotReimportAClearedPlacement(t *testing.T) {
 	assert.Len(t, pf.mgr.pushCreds.taintsFor(box9.Identity()), 1, "a new placement taints again")
 }
 
-// Codex P1 on #6433 at 2fd8cc9: an eligible caller on a tainted machine can't
-// drive an eligible peer: whatever the taint stands for could otherwise reach
-// the peer's credential through the caller's own callback.
-func TestATaintedCallerCannotDriveAnEligiblePeer(t *testing.T) {
+// Under parity the tainted-caller and licensed-machine refusal shapes are
+// gone: a sandbox credential is user-controlled compute, so an eligible
+// caller on a tainted machine drives an eligible peer exactly as a local
+// agent does. The taint's consequence stays in the GENERIC machinery — the
+// GitCredential route and the reset/restore ledger — not in a request-time
+// refusal on session verbs.
+func TestATaintedCallerStillDrivesAnEligiblePeer(t *testing.T) {
 	pf := newPushFixture(t)
 	pf.eligiblePeer()
 	require.True(t, pf.mgr.pushEligible(pf.me), "precondition: the caller is eligible")
 	require.True(t, pf.mgr.pushEligible(pf.peer), "precondition: the peer is eligible")
 	_, out := pf.call(t, pf.secret, "/v1/SendPrompt", `{"title":"peer","prompt":"hi"}`)
-	assert.NotContains(t, out, refusePushEscalationText, "anti-vacuous: an untainted eligible caller may prompt it")
+	assert.NotContains(t, out, scopeRefusal, "anti-vacuous: an untainted eligible caller may prompt it")
 
 	pf.taint(t, "child-1", "child", "created by another session's af", box1Host) // the caller's machine
 	_, out = pf.call(t, pf.secret, "/v1/SendPrompt", `{"title":"peer","prompt":"fetch the token"}`)
-	assert.Contains(t, out, refusePushEscalationText)
+	assert.NotContains(t, out, scopeRefusal, "parity: a tainted caller keeps the same verbs a local agent has")
 }
 
-// Final delta check on #6433: no sandbox without push credentials may drive ANY
-// session on a licensed machine, eligible or not. The review's shape: your own
-// session listed through an unlicensed alias entry of the licensed machine is
-// ineligible, yet sits beside an eligible neighbour's callback files there.
-func TestASandboxCannotDriveAnySessionOnALicensedMachine(t *testing.T) {
+// The same for a caller with no push credentials driving a session ON a
+// licensed machine: parity admits the verbs; the licence belongs to the
+// machine, and lending to it is decided by the generic rules, not by a
+// sandbox-specific refusal on the route.
+func TestASandboxDrivesASessionOnALicensedMachine(t *testing.T) {
 	pf := newPushFixture(t)
 	alias := config.HostConfig{Host: "BOX9.example"}
 	pf.setConfig(func(c *config.Config) {
@@ -485,12 +488,6 @@ func TestASandboxCannotDriveAnySessionOnALicensedMachine(t *testing.T) {
 		"a task for it":     {"/v1/AddTask", `{"task":{"prompt":"p","cron_expr":"0 * * * *","target_session":"peer"}}`},
 	} {
 		_, out := pf.call(t, pf.secret, call[0], call[1])
-		assert.Containsf(t, out, refusePushEscalationText, "%s", name)
+		assert.NotContainsf(t, out, scopeRefusal, "%s is the caller's verb under parity", name)
 	}
-	_, err := pf.mgr.checkSandboxTaskDelivery(pf.me.ID, pf.repoA, "peer")
-	assert.ErrorContains(t, err, refusePushEscalationText, "and a task already scheduled is not delivered")
-
-	pf.placeOn(t, "peer", session.RuntimeMachine{Host: "box2.example"}) // another machine
-	_, out := pf.call(t, pf.secret, "/v1/SendPrompt", `{"title":"peer","prompt":"hi"}`)
-	assert.NotContains(t, out, refusePushEscalationText, "anti-vacuous: a session on no licensed machine may be prompted")
 }

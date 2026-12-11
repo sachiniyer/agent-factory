@@ -157,6 +157,14 @@ type InstanceOptions struct {
 	// git worktree+branch. The worktree is marked external so kill/cleanup
 	// never removes the user's tree or branch. Local backend only.
 	InPlace bool
+	// SeedWorktree is the pre-seeded checkout the provisioning daemon adopted
+	// as this session's workspace (provision_cmd's "workspace_seed", #5571
+	// W11), delivered to the in-sandbox agent-server as --seed-worktree. The
+	// worktree handle binds it through NewGitWorktreeSeeded: af's workspace
+	// for content, the provisioner's for ownership. Local backend only, and
+	// only inside an agent-server the daemon provisioned — the flag never
+	// reaches a host-side instance.
+	SeedWorktree string
 	// BranchPrefix is the resolved snapshot used to name a fresh local
 	// worktree's branch. The daemon supplies its frozen startup value because
 	// branch_prefix is EffectNextDaemonStart; nil preserves the direct-constructor
@@ -895,6 +903,7 @@ func NewInstance(opts InstanceOptions) (*Instance, error) {
 		sessionEnvPassthrough: normalizedSessionEnv,
 		sessionEnvEmpty:       normalizedSessionEnvEmpty,
 		inPlace:               opts.InPlace,
+		seedWorktree:          opts.SeedWorktree,
 		branchPrefix:          branchPrefix,
 		branchPrefixResolved:  opts.BranchPrefix != nil,
 		branchName:            strings.TrimSpace(opts.BranchName),

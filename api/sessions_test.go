@@ -23,6 +23,7 @@ import (
 func TestRepoHasInstanceTitleScopedToRepo(t *testing.T) {
 	tmp := testguard.SocketTempDir(t)
 	t.Setenv("AGENT_FACTORY_HOME", tmp)
+	localTarget(t)
 
 	repoA := "repo-a"
 	repoB := "repo-b"
@@ -65,6 +66,7 @@ func TestRepoHasInstanceTitleScopedToRepo(t *testing.T) {
 func TestSessionsKill_UnknownTitle(t *testing.T) {
 	tmp := testguard.SocketTempDir(t)
 	t.Setenv("AGENT_FACTORY_HOME", tmp)
+	localTarget(t)
 	prevKill := killSessionViaDaemon
 	killSessionViaDaemon = withoutKept(func(req daemon.KillSessionRequest) error {
 		return errors.New("instance not found: " + req.Title)
@@ -98,6 +100,7 @@ func TestSessionsKill_UnknownTitle(t *testing.T) {
 func TestSessionsKill_HonorsRepoScoping(t *testing.T) {
 	tmp := testguard.SocketTempDir(t)
 	t.Setenv("AGENT_FACTORY_HOME", tmp)
+	localTarget(t)
 
 	// Repo A is a real git repo so resolveRepoID(--repo) can compute its ID
 	// the same way the running CLI would.
@@ -218,7 +221,7 @@ func TestSessionsKill_HonorsRepoScoping(t *testing.T) {
 // never forwards a force field to the daemon (KillSessionRequest no longer has
 // one), so no misleading "safer kill" knob reaches the API.
 func TestSessionsKill_ForceFlagAcceptedButNotForwarded(t *testing.T) {
-	t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
+	useTempConfig(t)
 
 	prevRepoFlag := repoFlag
 	repoFlag = ""
@@ -268,6 +271,7 @@ func TestSessionsKill_ForceFlagAcceptedButNotForwarded(t *testing.T) {
 func TestSessionsAttach_HonorsRepoScoping(t *testing.T) {
 	tmp := testguard.SocketTempDir(t)
 	t.Setenv("AGENT_FACTORY_HOME", tmp)
+	localTarget(t)
 
 	// Repo A is a real git repo so resolveRepoID(--repo) can compute its ID
 	// the same way the running CLI would.
@@ -367,6 +371,7 @@ func TestSessionsAttach_HonorsRepoScoping(t *testing.T) {
 func TestSessionsSendPrompt_HonorsRepoScoping(t *testing.T) {
 	tmp := testguard.SocketTempDir(t)
 	t.Setenv("AGENT_FACTORY_HOME", tmp)
+	localTarget(t)
 	// A send-prompt claims the calling pane's session (#8235 PR 4): run as a
 	// sessionless caller regardless of where the suite executes.
 	t.Setenv("TMUX", "")
@@ -467,6 +472,7 @@ func TestSessionsSendPrompt_CreateRoutesThroughDeliverPrompt(t *testing.T) {
 	// (#1940).
 	tmp := testguard.SocketTempDir(t)
 	t.Setenv("AGENT_FACTORY_HOME", tmp)
+	localTarget(t)
 
 	repoRoot := filepath.Join(tmp, "repo")
 	if err := os.MkdirAll(repoRoot, 0755); err != nil {
@@ -541,6 +547,7 @@ func TestSessionsSendPrompt_CreateRoutesThroughDeliverPrompt(t *testing.T) {
 func TestSessionsTabCreate_RequiresCommand(t *testing.T) {
 	tmp := testguard.SocketTempDir(t)
 	t.Setenv("AGENT_FACTORY_HOME", tmp)
+	localTarget(t)
 
 	prevRepoFlag, prevCmd := repoFlag, tabCreateCommandFlag
 	repoFlag = ""
@@ -580,6 +587,7 @@ func TestSessionsTabCreate_RequiresCommand(t *testing.T) {
 func TestSessionsTabCreate_HonorsRepoScopingAndReturnsName(t *testing.T) {
 	tmp := testguard.SocketTempDir(t)
 	t.Setenv("AGENT_FACTORY_HOME", tmp)
+	localTarget(t)
 
 	repoRoot := filepath.Join(tmp, "repo-a")
 	if err := os.MkdirAll(repoRoot, 0755); err != nil {
@@ -653,6 +661,7 @@ func TestSessionsTabCreate_HonorsRepoScopingAndReturnsName(t *testing.T) {
 func TestSessionsTabDelete_RequiresName(t *testing.T) {
 	tmp := testguard.SocketTempDir(t)
 	t.Setenv("AGENT_FACTORY_HOME", tmp)
+	localTarget(t)
 
 	prevRepoFlag, prevName := repoFlag, tabDeleteNameFlag
 	repoFlag = ""
@@ -693,6 +702,7 @@ func TestSessionsTabDelete_RequiresName(t *testing.T) {
 func TestSessionsTabDelete_HonorsRepoScopingAndReturnsName(t *testing.T) {
 	tmp := testguard.SocketTempDir(t)
 	t.Setenv("AGENT_FACTORY_HOME", tmp)
+	localTarget(t)
 
 	repoRoot := filepath.Join(tmp, "repo-a")
 	if err := os.MkdirAll(repoRoot, 0755); err != nil {
@@ -764,6 +774,7 @@ func TestSessionsTabDelete_HonorsRepoScopingAndReturnsName(t *testing.T) {
 func TestSessionsTabDelete_SurfacesDaemonError(t *testing.T) {
 	tmp := testguard.SocketTempDir(t)
 	t.Setenv("AGENT_FACTORY_HOME", tmp)
+	localTarget(t)
 
 	prevRepoFlag, prevName := repoFlag, tabDeleteNameFlag
 	repoFlag = ""
@@ -844,6 +855,7 @@ func runBroadcastCmd(t *testing.T, args []string) (broadcastResult, error) {
 func TestSessionsSendPrompt_BroadcastHonorsRepoScoping(t *testing.T) {
 	tmp := testguard.SocketTempDir(t)
 	t.Setenv("AGENT_FACTORY_HOME", tmp)
+	localTarget(t)
 	resetBroadcastFlags(t)
 
 	repoARoot := filepath.Join(tmp, "repo-a")
@@ -931,6 +943,7 @@ func TestSessionsSendPrompt_BroadcastHonorsRepoScoping(t *testing.T) {
 func TestSessionsSendPrompt_BroadcastIncludesARootTitledSession(t *testing.T) {
 	tmp := testguard.SocketTempDir(t)
 	t.Setenv("AGENT_FACTORY_HOME", tmp)
+	localTarget(t)
 
 	repoRoot := filepath.Join(tmp, "repo")
 	if err := os.MkdirAll(repoRoot, 0755); err != nil {
@@ -989,6 +1002,7 @@ func TestSessionsSendPrompt_BroadcastIncludesARootTitledSession(t *testing.T) {
 func TestSessionsSendPrompt_BroadcastToleratesLost(t *testing.T) {
 	tmp := testguard.SocketTempDir(t)
 	t.Setenv("AGENT_FACTORY_HOME", tmp)
+	localTarget(t)
 	resetBroadcastFlags(t)
 
 	repoRoot := filepath.Join(tmp, "repo")
@@ -1063,6 +1077,7 @@ func TestSessionsSendPrompt_BroadcastToleratesLost(t *testing.T) {
 func TestSessionsSendPrompt_BroadcastSkipsArchived(t *testing.T) {
 	tmp := testguard.SocketTempDir(t)
 	t.Setenv("AGENT_FACTORY_HOME", tmp)
+	localTarget(t)
 	resetBroadcastFlags(t)
 
 	repoRoot := filepath.Join(tmp, "repo")
@@ -1130,6 +1145,7 @@ func TestSessionsSendPrompt_BroadcastSkipsArchived(t *testing.T) {
 func TestSessionsSendPrompt_BroadcastRequiresScope(t *testing.T) {
 	tmp := testguard.SocketTempDir(t)
 	t.Setenv("AGENT_FACTORY_HOME", tmp)
+	localTarget(t)
 	resetBroadcastFlags(t)
 
 	// A non-repo cwd so config.CurrentRepo() fails and resolveRepoID() returns
@@ -1177,6 +1193,7 @@ func TestSessionsSendPrompt_BroadcastRequiresScope(t *testing.T) {
 func TestSessionsSendPrompt_BroadcastAllReposSpansRepos(t *testing.T) {
 	tmp := testguard.SocketTempDir(t)
 	t.Setenv("AGENT_FACTORY_HOME", tmp)
+	localTarget(t)
 	resetBroadcastFlags(t)
 
 	rawA, err := json.Marshal([]session.InstanceData{{Title: "a1", Status: session.Running}})
@@ -1289,6 +1306,10 @@ func setupRepoForCmd(t *testing.T) string {
 	t.Helper()
 	tmp := testguard.SocketTempDir(t)
 	t.Setenv("AGENT_FACTORY_HOME", tmp)
+	localTarget(t)
+	// Tests that want a remote target set it after this; the fixture itself
+	// must not inherit an ambient AF_DAEMON_URL from the run environment.
+	localTarget(t)
 	repoRoot := filepath.Join(tmp, "repo-a")
 	if err := os.MkdirAll(repoRoot, 0755); err != nil {
 		t.Fatalf("mkdir repo: %v", err)

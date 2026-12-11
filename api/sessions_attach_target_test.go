@@ -23,6 +23,9 @@ import (
 func clientWithoutTheSession(t *testing.T) string {
 	t.Helper()
 	t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
+	// Remote tests pin their own target after this; the fixture itself must not
+	// inherit an ambient AF_DAEMON_URL from the run environment.
+	localTarget(t)
 	repoRoot := t.TempDir()
 	if err := exec.Command("git", "init", repoRoot).Run(); err != nil {
 		t.Fatalf("git init: %v", err)

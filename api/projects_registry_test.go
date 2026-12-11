@@ -173,6 +173,9 @@ func TestProjectsRebindRoutesThroughDaemon(t *testing.T) {
 // the request is sent — the daemon resolves what it receives against ITS own
 // filesystem, so forwarding '.' raw would rebind to the daemon's cwd.
 func TestProjectsRebindResolvesPathAgainstClientCwd(t *testing.T) {
+	localTarget(t) // force a LOCAL target regardless of the ambient env
+	require.False(t, apiclient.IsRemoteTarget(), "precondition: the target must read as local")
+
 	var gotPath string
 	restore := rebindProjectViaDaemon
 	rebindProjectViaDaemon = func(req daemon.RebindProjectRequest) (config.Project, error) {
@@ -223,6 +226,7 @@ func findSubcommand(t *testing.T, name string) *cobra.Command {
 }
 
 func TestProjectsListMissingHomeIsReadOnly(t *testing.T) {
+	localTarget(t) // a remote target would take the daemon read path, not this disk check
 	home := filepath.Join(t.TempDir(), "missing-af-home")
 	t.Setenv("AGENT_FACTORY_HOME", home)
 

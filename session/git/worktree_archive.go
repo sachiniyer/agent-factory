@@ -527,6 +527,9 @@ func (g *GitWorktree) relocateWorktreeTo(dest, operation string, requiredClaim *
 	if g.externalWorktree {
 		return fmt.Errorf("cannot relocate an in-place/external worktree at %s (it is user-owned)", src)
 	}
+	if g.seededWorkspace {
+		return fmt.Errorf("cannot relocate a seeded worktree at %s: the checkout belongs to the provisioner's snapshot, not af's storage", src)
+	}
 	if src == "" {
 		return fmt.Errorf("cannot relocate worktree: source path is empty")
 	}

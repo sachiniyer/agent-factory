@@ -43,6 +43,12 @@ const (
 	DialogHoldMCPPartial    DialogHoldKind = "mcp-partial"
 	// DialogHoldRefused: a dialog af reads whole and still will not answer.
 	DialogHoldRefused DialogHoldKind = "refused"
+	// DialogHoldFirstRun: a first-run setup screen (theme picker, login
+	// method, security notes) — af never answers it, whole or mid-paint.
+	DialogHoldFirstRun DialogHoldKind = "first-run"
+	// DialogHoldBypass: the bypass-permissions acceptance — its preselected
+	// "No, exit" means an automated Enter must never confirm it.
+	DialogHoldBypass DialogHoldKind = "bypass"
 	// DialogHoldOther: any other hold, and any kind this build does not know.
 	DialogHoldOther DialogHoldKind = "other"
 )
@@ -54,6 +60,8 @@ var dialogHoldSubjects = map[DialogHoldKind]string{
 	DialogHoldMCPUnreadable:    "an MCP server dialog it can't read",
 	DialogHoldMCPPartial:       "an MCP server dialog it can't prove whole",
 	DialogHoldRefused:          "a Claude Code dialog it won't answer on its own",
+	DialogHoldFirstRun:         "a first-run setup screen it won't answer on its own",
+	DialogHoldBypass:           "a bypass-permissions acceptance it won't answer on its own",
 	DialogHoldOther:            "a Claude Code dialog it can't read",
 }
 
@@ -144,6 +152,10 @@ type dialogHoldRecorder struct {
 	// checked is when the pane's incarnation was last confirmed for a raised
 	// notice. See recheckDue.
 	checked time.Time
+	// lastKind is the gate-clause kind of the currently held capture, kept on
+	// every held poll — not only after settle — so a send that runs into the
+	// hold can name what refused it without re-reading the pane (#8296).
+	lastKind DialogHoldKind
 }
 
 // clear forgets the hold: the pane read clear, af sent a key, or a new pane
@@ -153,6 +165,15 @@ func (r *dialogHoldRecorder) clear() {
 	defer r.mu.Unlock()
 	r.sum, r.size, r.pane = [sha256.Size]byte{}, 0, ""
 	r.since, r.notice, r.checked = time.Time{}, nil, time.Time{}
+	r.lastKind = ""
+}
+
+// holdKind returns the kind of the currently held capture, "" when the pane
+// is not held (or the agent is not claude — see recordDialogHold).
+func (r *dialogHoldRecorder) holdKind() DialogHoldKind {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.lastKind
 }
 
 // observe notes one held capture taken at now. A capture that differs from the
@@ -243,6 +264,22 @@ func (t *TmuxSession) DialogHoldNotice() (DialogHoldNotice, bool) {
 	return t.dialogHold.current()
 }
 
+// HeldTrustSubject names what the trust gate is holding RIGHT NOW, from the
+// last held poll's own reading — a capture-free lookup for a send that just
+// refused into the hold and needs the reason without another tmux call
+// (#8296). Empty when the pane is not held or the hold is not a claude
+// dialog the readers named.
+func (t *TmuxSession) HeldTrustSubject() string {
+	if DetectAgentFromCommand(t.programCmd()) != ProgramClaude {
+		return ""
+	}
+	kind := t.dialogHold.holdKind()
+	if kind == "" {
+		return ""
+	}
+	return DialogHoldSubject(kind, 0, 0)
+}
+
 // recordDialogHold runs after CheckAndHandleTrustPrompt has decided, with the
 // capture it decided on. It never changes that decision and sends no key: it
 // only times a hold. held is the gate's answer; keysBefore is dialogKeysSent
@@ -261,6 +298,10 @@ func (t *TmuxSession) recordDialogHold(content string, keysBefore uint64, held b
 		return
 	}
 	now := claudeTrustNow()
+	kind := claudeDialogHoldKind(claudeScreenOf(content))
+	t.dialogHold.mu.Lock()
+	t.dialogHold.lastKind = kind
+	t.dialogHold.mu.Unlock()
 	since, _, raised := t.dialogHold.observe(now, sha256.Sum256([]byte(content)), len(content))
 	if raised {
 		if t.dialogHold.recheckDue(now) {
@@ -277,7 +318,6 @@ func (t *TmuxSession) recordDialogHold(content string, keysBefore uint64, held b
 	// incarnation unknown, and an unknown pane is never flagged: the next poll
 	// reads again.
 	pane, _ := t.readPaneIdentity()
-	kind := claudeDialogHoldKind(claudeScreenOf(content))
 	if !t.dialogHold.raise(now, since, pane, kind) {
 		return
 	}
@@ -294,6 +334,13 @@ func (t *TmuxSession) recordDialogHold(content string, keysBefore uint64, held b
 // Keep it in step with that branch: a clause added there belongs here, at the
 // same position. A screen no clause claims reads DialogHoldOther.
 func claudeDialogHoldKind(screen visibleText) DialogHoldKind {
+	// First-run screens hold before every answerable dialog (#8296).
+	switch claudeFirstRunScreenOf(screen) {
+	case claudeFirstRunBypass:
+		return DialogHoldBypass
+	case claudeFirstRunSetup:
+		return DialogHoldFirstRun
+	}
 	// A dialog af reads whole. It reached answerClaudeTrustPrompt and that
 	// still held: a draft's rule under it, a refusal, a key still pending.
 	if claudeTrustPromptPresent(screen) {

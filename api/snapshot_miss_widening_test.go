@@ -41,7 +41,7 @@ func stubSnapshotMiss(t *testing.T, title string) {
 // still caveat naming the corrupted file — on stderr AND in the returned notice
 // for --json callers — rather than reading as an exhaustive, confident answer.
 func TestGetSessionByTitle_SnapshotMissReportsIncompleteWideningOnCorruptedRepo(t *testing.T) {
-	t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
+	useTempConfig(t)
 	warnLog := captureWarnings(t)
 	warn := captureWarnWriter(t)
 	resetIncompleteNotices(t)
@@ -101,7 +101,7 @@ func TestGetSessionByTitle_SnapshotMissReportsIncompleteWideningOnUnreadableRepo
 	if os.Geteuid() == 0 {
 		t.Skip("chmod-based read-failure injection is bypassed when running as root")
 	}
-	t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
+	useTempConfig(t)
 	_ = captureWarnings(t)
 	warn := captureWarnWriter(t)
 	resetIncompleteNotices(t)
@@ -138,7 +138,7 @@ func TestGetSessionByTitle_SnapshotMissReportsIncompleteWideningOnUnreadableRepo
 // weakened by a file the scan could not read. The healthy repo's session must
 // still resolve — the caveat is reported, not refused.
 func TestGetSessionByTitle_SnapshotMissStillResolvesWithCorruptedSibling(t *testing.T) {
-	t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
+	useTempConfig(t)
 	_ = captureWarnings(t)
 	_ = captureWarnWriter(t)
 	resetIncompleteNotices(t)
@@ -165,7 +165,7 @@ func TestGetSessionByTitle_SnapshotMissStillResolvesWithCorruptedSibling(t *test
 // running daemon's snapshot could not confirm it (#6882 review). The caveat must
 // not interfere with the liveness projection.
 func TestGetSessionByTitle_SnapshotMissLivenessCoercedToLost(t *testing.T) {
-	t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
+	useTempConfig(t)
 	_ = captureWarnings(t)
 	_ = captureWarnWriter(t)
 	resetIncompleteNotices(t)
@@ -200,7 +200,7 @@ func TestGetSessionByTitle_SnapshotMissLivenessCoercedToLost(t *testing.T) {
 // (#3169). Before the fix the miss branch produced NO notice at all, so --json
 // resolved clean with no warnings array — the silent wrong-project resolution.
 func TestGetSessionByTitle_SnapshotMissJSONCarriesCorruptedWideningNotice(t *testing.T) {
-	t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
+	useTempConfig(t)
 	_ = captureWarnings(t)
 	warn := captureWarnWriter(t)
 	resetIncompleteNotices(t)
@@ -262,7 +262,7 @@ func TestGetSessionByTitle_SnapshotMissNoticeSaidOnce(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("chmod-based read-failure injection is bypassed when running as root")
 	}
-	t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
+	useTempConfig(t)
 	_ = captureWarnings(t)
 	warn := captureWarnWriter(t)
 	resetIncompleteNotices(t)
@@ -290,7 +290,7 @@ func TestGetSessionByTitle_SnapshotMissNoticeSaidOnce(t *testing.T) {
 // guard: when the disk scan is clean (no corrupted/unreadable siblings), the miss
 // branch's positive resolution must return an empty notice — no spurious caveat.
 func TestGetSessionByTitle_SnapshotMissCleanResolutionHasNoNotice(t *testing.T) {
-	t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
+	useTempConfig(t)
 	_ = captureWarnings(t)
 	warn := captureWarnWriter(t)
 	resetIncompleteNotices(t)
@@ -322,7 +322,7 @@ func TestGetSessionByTitle_SnapshotMissCorruptedAndUnreadableWideningBothReporte
 	if os.Geteuid() == 0 {
 		t.Skip("chmod-based read-failure injection is bypassed when running as root")
 	}
-	t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
+	useTempConfig(t)
 	_ = captureWarnings(t)
 	warn := captureWarnWriter(t)
 	resetIncompleteNotices(t)

@@ -55,6 +55,14 @@ type hookProvisionRecord struct {
 	// ("ssh-ed25519 AAAA…"). REQUIRED, and the heart of the contract — see
 	// hookProvisionKnownHosts.
 	HostKey string `json:"host_key"`
+	// WorkspaceSeed names an existing git checkout ON THE PROVISIONED HOST
+	// (#5571 W11): af adopts it as the session's workspace instead of
+	// cold-cloning origin — the point of a snapshot that already has the
+	// project and its build outputs. Optional; empty is the ordinary clone.
+	// Verification before it is used lives in session/sandbox_seed.go and
+	// refuses a path that is missing, relative, unwritable, not a work tree,
+	// on a different origin, or carrying uncommitted changes.
+	WorkspaceSeed string `json:"workspace_seed,omitempty"`
 }
 
 // parseHookProvisionRecord reads provision_cmd's stdout, which by contract holds
@@ -358,6 +366,7 @@ func (p *hookProvisioner) provisionHost() (ProvisionResult, error) {
 	// provisioning from transport.
 	sp := newHookSandboxProvisioner(p.spec, hookProvisionSSHCommand(knownHosts, &pinned), afBin, p.program)
 	sp.sandboxBinary = p.sandboxBinary
+	sp.spec.WorkspaceSeed = strings.TrimSpace(record.WorkspaceSeed)
 	res, err := sp.provision()
 	if err != nil {
 		// sp owns LOCAL state the hook cleanup cannot touch: a tunnel child whose
@@ -419,6 +428,13 @@ func (p *hookProvisioner) provisionHost() (ProvisionResult, error) {
 		hb.cleanup.LaunchUnconfirmed = sp.launchAttempted
 		hb.cleanup.AdoptPending = sp.adoptPending
 		hb.cleanup.PanePathDir = sp.panePathDir
+		// The adopted-seed lease triple (#8262 + W11): the release lives in
+		// the reap's remote script, so a restarted daemon must rebuild it —
+		// without these the restored provisioner reaps the workspace and
+		// leaves the SEED's lease declining every later session forever.
+		hb.cleanup.WorkspaceSeed = sp.spec.WorkspaceSeed
+		hb.cleanup.SeedLeaseHeld = sp.seedLeaseHeld
+		hb.cleanup.SeedLeaseBranch = sp.seedLeaseBranch
 		if sp.account != nil {
 			// The account workspace's half of the same record (#5571 hook
 			// lane): restore rebuilds the write-back channel and re-reads
