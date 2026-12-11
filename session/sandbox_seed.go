@@ -640,21 +640,36 @@ gitc config --local --replace-all core.hooksPath /dev/null
 # an ignored .env is image content too, and a session that later edits the
 # ignore rules must not resurrect it into the push as if it were new work.
 gitc ls-files --others -z > "$gd/%s"
-# Parallel content hashes, one LF line per baseline path IN ORDER: archive
-# unstages only baseline paths whose content is still exactly what the
-# image carried — a session edit to an image-shipped file is work to
-# archive, not a baked output to hide. One unhashable file (a dangling
-# symlink, an unreadable path) must not fail a 200-path batch into a
-# truncated manifest — a truncated manifest matches nothing and archive
-# then publishes every baked file. The per-path guard writes AF_UNHASHABLE
-# instead, which keeps the line count aligned and matches no real hash, so
-# the path stays staged — the archive-side bias toward keeping uncertain
-# work. xargs cannot call the gitc shell function, and hash-object is a
-# pure content read with no exec surface the pins exist for: plain git is
-# fine. The sh -c per batch keeps this POSIX (read has no -d in POSIX sh).
+# Parallel identity tokens, one LF line per baseline path IN ORDER: archive
+# unstages only baseline paths whose ENTRY is still exactly what the image
+# carried — a session edit to an image-shipped file, or a session retarget
+# of an image symlink, is work to archive, not a baked output to hide. The
+# token is the path's type-qualified identity, not a bare content hash:
+#   symlink      -> "link:" + hex of the literal target (hash-object would
+#                   FOLLOW the link, so a retargeted link to identical
+#                   content would falsely compare unchanged)
+#   regular file -> hash-object --no-filters (raw bytes; a session-added
+#                   .gitattributes eol= rule must not make identical bytes
+#                   hash differently and publish a baked secret)
+#   anything else -> AF_UNHASHABLE (fifo/socket/dir: unreadable, unhashable
+#                   without blocking — it stays staged, the archive-side
+#                   bias toward keeping uncertain work)
+# One LF line per baseline path, aligned — a per-path guard, never a bare
+# batch: one failed hash must not truncate the manifest (a truncated
+# manifest matches nothing and archive then publishes every baked file).
+# xargs cannot call the gitc shell function, and hash-object/readlink are
+# pure reads with no exec surface the pins exist for: plain git is fine.
+# The sh -c per batch keeps this POSIX (read has no -d in POSIX sh), and
+# the ./ prefix keeps -leading names off option positions on BSD readlink.
 if [ -s "$gd/%s" ]; then
-  xargs -0 sh -c 'sd=$1; shift; for p in "$@"; do
-    h=$(git -C "$sd" hash-object -- "$p" 2>/dev/null) || h=AF_UNHASHABLE
+  xargs -0 sh -c 'sd=$1; shift; cd "$sd" || exit 1; for p in "$@"; do
+    if [ -L "./$p" ]; then
+      t=$(readlink "./$p" 2>/dev/null) && h=link:$(printf %%s "$t" | od -An -v -tx1 | tr -d " \n") || h=AF_UNHASHABLE
+    elif [ -f "./$p" ]; then
+      h=$(git hash-object --no-filters -- "./$p" 2>/dev/null) || h=AF_UNHASHABLE
+    else
+      h=AF_UNHASHABLE
+    fi
     printf "%%s\n" "$h"
   done' sh "$d" < "$gd/%s" > "$gd/%s"
 else

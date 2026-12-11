@@ -2,6 +2,7 @@ package session
 
 import (
 	"context"
+	"encoding/hex"
 	"errors"
 	"io"
 	"os"
@@ -716,23 +717,27 @@ func TestAdoptWorkspaceSeedRecordsUntrackedBaseline(t *testing.T) {
 	paths := strings.Split(strings.TrimSuffix(string(raw), "\x00"), "\x00")
 	require.Len(t, hashes, len(paths), "one recorded hash per baseline path, same order")
 	for i, p := range paths {
-		assert.Equal(t, strings.TrimSpace(gitIn(t, seed, "hash-object", p)), hashes[i],
-			"the manifest records each path's at-adoption content hash")
+		assert.Equal(t, strings.TrimSpace(gitIn(t, seed, "hash-object", "--no-filters", p)), hashes[i],
+			"the manifest records each path's at-adoption raw-bytes hash")
 	}
 }
 
-// A baseline path whose content cannot be hashed — a dangling symlink — must
-// not truncate the manifest: one bad path used to fail the batch into an
-// EMPTY manifest, and archive then published every baked file to origin.
-// The manifest stays line-aligned with the baseline instead, the unhashable
-// path records the AF_UNHASHABLE sentinel, and every other path keeps its
-// real exclusion hash.
+// A baseline path whose content cannot be hashed must not truncate the
+// manifest: one bad path used to fail the batch into an EMPTY manifest, and
+// archive then published every baked file to origin. The manifest stays
+// line-aligned instead — each line is the path's type-qualified identity:
+// a symlink records "link:" + hex of its literal target (hash-object would
+// follow the link, so a retarget to identical content would falsely match);
+// a genuinely unhashable path records the AF_UNHASHABLE sentinel; every
+// other path keeps its raw-bytes (--no-filters) hash.
 func TestAdoptWorkspaceSeedUnhashableBaselinePathKeepsManifest(t *testing.T) {
 	origin, _, seed := newSeedRepo(t)
 	writeFile(t, seed, "baked-secret.env", "TOKEN=image\n")
 	writeFile(t, seed, "baked.js", "// image\n")
 	require.NoError(t, os.Symlink("/nonexistent/af-seed-dangling-target",
 		filepath.Join(seed, "dangling.link")))
+	writeFile(t, seed, "unreadable.bin", "\x00\x01")
+	require.NoError(t, os.Chmod(filepath.Join(seed, "unreadable.bin"), 0o000))
 
 	w := &sandboxWorkspace{
 		shell: localShell{},
@@ -743,26 +748,31 @@ func TestAdoptWorkspaceSeedUnhashableBaselinePathKeepsManifest(t *testing.T) {
 		},
 	}
 	require.NoError(t, w.adoptWorkspaceSeed(time.Minute, 10*time.Second),
-		"a dangling symlink in the image declines nothing — it is a hash sentinel, not a refusal")
+		"an unhashable path in the image declines nothing — it records a token, not a refusal")
 
 	gd := gitIn(t, seed, "rev-parse", "--absolute-git-dir")
 	raw, err := os.ReadFile(filepath.Join(gd, "af-seed-untracked"))
 	require.NoError(t, err)
 	paths := strings.Split(strings.TrimSuffix(string(raw), "\x00"), "\x00")
 	require.Contains(t, paths, "dangling.link")
+	require.Contains(t, paths, "unreadable.bin")
 	hashesRaw, err := os.ReadFile(filepath.Join(gd, "af-seed-untracked-hashes"))
 	require.NoError(t, err)
 	hashes := strings.Split(strings.TrimSpace(string(hashesRaw)), "\n")
 	require.Len(t, hashes, len(paths),
 		"the manifest stays line-aligned with the baseline even when a path cannot be hashed")
 	for i, p := range paths {
-		if p == "dangling.link" {
+		switch p {
+		case "dangling.link":
+			assert.Equal(t, "link:"+hex.EncodeToString([]byte("/nonexistent/af-seed-dangling-target")),
+				hashes[i], "a symlink's identity is its literal target, not the content it resolves to")
+		case "unreadable.bin":
 			assert.Equal(t, "AF_UNHASHABLE", hashes[i],
 				"an unhashable baseline path records the sentinel — it can never match, so it stays staged")
-			continue
+		default:
+			assert.Equal(t, strings.TrimSpace(gitIn(t, seed, "hash-object", "--no-filters", p)), hashes[i],
+				"the other baseline paths keep their real raw-bytes exclusion hash")
 		}
-		assert.Equal(t, strings.TrimSpace(gitIn(t, seed, "hash-object", p)), hashes[i],
-			"the other baseline paths keep their real exclusion hash")
 	}
 }
 

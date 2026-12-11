@@ -1,6 +1,7 @@
 package git
 
 import (
+	"encoding/hex"
 	"os"
 	"path/filepath"
 	"strings"
@@ -199,7 +200,7 @@ func TestSnapshotAndPushBranchSeededBaselineContentAware(t *testing.T) {
 		[]byte("untouched.js\x00edited.js\x00removed.js\x00"), 0o600))
 	hashes := ""
 	for _, p := range []string{"untouched.js", "edited.js", "removed.js"} {
-		hashes += strings.TrimSpace(runGitOut(t, repo, "hash-object", p)) + "\n"
+		hashes += strings.TrimSpace(runGitOut(t, repo, "hash-object", "--no-filters", p)) + "\n"
 	}
 	require.NoError(t, os.WriteFile(filepath.Join(gd, SeedUntrackedHashesName), []byte(hashes), 0o600))
 
@@ -225,6 +226,77 @@ func TestSnapshotAndPushBranchSeededBaselineContentAware(t *testing.T) {
 		"the pushed file carries the session's content, not the image's")
 	assert.Equal(t, archiveSnapshotMessage,
 		strings.TrimSpace(runGitOut(t, repo, "log", "-1", "--format=%s")))
+}
+
+// A symlink's baseline identity is its literal TARGET, not the content the
+// link resolves to (Codex #8262): hash-object follows the link, so a session
+// retarget to a different file with identical bytes would falsely compare
+// unchanged and the new link would be unstaged — silently dropping session
+// work. The retargeted link must stay staged and publish.
+func TestSnapshotAndPushBranchSeededBaselineSymlinkIdentity(t *testing.T) {
+	repo, gw := seededCheckoutForTest(t, "sess/linkid")
+	gd := seedGitDir(t, repo)
+
+	require.NoError(t, os.WriteFile(filepath.Join(repo, "one.cfg"), []byte("same\n"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(repo, "two.cfg"), []byte("same\n"), 0o644))
+	require.NoError(t, os.Symlink("one.cfg", filepath.Join(repo, "active")))
+	require.NoError(t, os.WriteFile(filepath.Join(gd, SeedUntrackedBaselineName),
+		[]byte("active\x00one.cfg\x00two.cfg\x00"), 0o600))
+	fileHash := func(p string) string {
+		return strings.TrimSpace(runGitOut(t, repo, "hash-object", "--no-filters", p))
+	}
+	require.NoError(t, os.WriteFile(filepath.Join(gd, SeedUntrackedHashesName),
+		[]byte("link:"+hex.EncodeToString([]byte("one.cfg"))+"\n"+fileHash("one.cfg")+"\n"+fileHash("two.cfg")+"\n"), 0o600))
+
+	// The session retargets the link — identical target bytes, different entry.
+	require.NoError(t, os.Remove(filepath.Join(repo, "active")))
+	require.NoError(t, os.Symlink("two.cfg", filepath.Join(repo, "active")))
+
+	bare := filepath.Join(t.TempDir(), "origin.git")
+	runGit(t, repo, "clone", "--bare", "--quiet", repo, bare)
+	runGit(t, repo, "remote", "add", "origin", bare)
+
+	got, err := gw.SnapshotAndPushBranch()
+	require.NoError(t, err)
+	pushed := strings.TrimSpace(runGitOut(t, bare, "rev-parse", "refs/heads/"+got))
+	tree := runGitOut(t, bare, "ls-tree", "-r", "--name-only", pushed)
+	assert.Contains(t, tree, "active",
+		"a retargeted symlink is session work — it must not unstage as unchanged")
+	assert.Equal(t, "two.cfg",
+		strings.TrimSpace(runGitOut(t, bare, "show", pushed+":active")),
+		"the pushed link carries the session's new target")
+	assert.NotContains(t, tree, "one.cfg")
+	assert.NotContains(t, tree, "two.cfg",
+		"content-identical baked files still unstage via their own entries")
+}
+
+// The comparison hashes raw bytes (--no-filters): a session that adds a
+// .gitattributes eol rule must not make identical bytes hash differently —
+// a filtered comparison would "change" the hash and publish the baked file.
+func TestSnapshotAndPushBranchSeededBaselineIgnoresAttributes(t *testing.T) {
+	repo, gw := seededCheckoutForTest(t, "sess/attrs")
+	gd := seedGitDir(t, repo)
+
+	require.NoError(t, os.WriteFile(filepath.Join(repo, "image.env"), []byte("TOKEN=baked\r\n"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(gd, SeedUntrackedBaselineName), []byte("image.env\x00"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(gd, SeedUntrackedHashesName),
+		[]byte(strings.TrimSpace(runGitOut(t, repo, "hash-object", "--no-filters", "image.env"))+"\n"), 0o600))
+
+	// The session adds an attribute rule that would change a FILTERED hash of
+	// the identical bytes.
+	require.NoError(t, os.WriteFile(filepath.Join(repo, ".gitattributes"), []byte("*.env text eol=lf\n"), 0o644))
+
+	bare := filepath.Join(t.TempDir(), "origin.git")
+	runGit(t, repo, "clone", "--bare", "--quiet", repo, bare)
+	runGit(t, repo, "remote", "add", "origin", bare)
+
+	got, err := gw.SnapshotAndPushBranch()
+	require.NoError(t, err)
+	pushed := strings.TrimSpace(runGitOut(t, bare, "rev-parse", "refs/heads/"+got))
+	tree := runGitOut(t, bare, "ls-tree", "-r", "--name-only", pushed)
+	assert.NotContains(t, tree, "image.env",
+		"identical bytes stay excluded — attributes must not change the comparison")
+	assert.Contains(t, tree, ".gitattributes", "the session's own change still publishes")
 }
 
 // A manifest shorter than its baseline (a truncated or partial write) must

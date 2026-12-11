@@ -2,6 +2,7 @@ package git
 
 import (
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
@@ -263,17 +264,30 @@ func (g *GitWorktree) seedUntrackedBaselinePath() string {
 }
 
 // seedBaselineUnchangedPaths reduces a recorded untracked baseline to the
-// paths whose current content is still exactly what the image carried. The
-// sibling hash manifest (`<baseline>` + "-hashes" — one `git hash-object`
-// line per baseline path, same order) is the comparison: a path whose bytes
-// now hash differently was edited by the session, and work like that must
-// stay staged for the snapshot commit rather than be unstaged as a baked
-// output. Missing hashes (a seed adopted before the manifest existed)
-// unstage everything — the pre-manifest behavior. A path that can no longer
-// be hashed — deleted by the session, unreadable — also stays staged, as
-// does one whose recorded line is the AF_UNHASHABLE sentinel the adopt
-// writes for content it could not hash: biasing toward archiving beats
-// losing work on an uncertain answer.
+// paths whose current ENTRY is still exactly what the image carried. The
+// sibling hash manifest (`<baseline>` + "-hashes" — one token per baseline
+// path, same order) is the comparison. Each line is the path's
+// type-qualified identity, matching what the adopt writes:
+//
+//   - symlink       -> "link:" + hex of the literal target. Content alone
+//     cannot be the identity: hash-object FOLLOWS a link, so a session
+//     retarget to a different file with identical bytes would falsely
+//     compare unchanged and the new link would be unstaged as baked
+//     (Codex #8262).
+//   - regular file  -> `git hash-object --no-filters` — raw bytes, so a
+//     session-added .gitattributes eol= rule cannot make identical bytes
+//     hash differently and publish a baked file (Codex #8262).
+//   - anything else -> unset: matches nothing, stays staged. The adopt
+//     writes AF_UNHASHABLE for it.
+//
+// A path whose entry now computes differently — edited file, retargeted
+// link — is session work and must stay staged for the snapshot commit
+// rather than be unstaged as a baked output. Missing hashes (a seed
+// adopted before the manifest existed) unstage everything — the
+// pre-manifest behavior. A path that can no longer be resolved — deleted
+// by the session, unreadable — also stays staged, as does one whose
+// recorded line is AF_UNHASHABLE: biasing toward archiving beats losing
+// work on an uncertain answer.
 func (g *GitWorktree) seedBaselineUnchangedPaths(baseline string) ([]string, error) {
 	raw, err := os.ReadFile(baseline)
 	if err != nil {
@@ -291,38 +305,58 @@ func (g *GitWorktree) seedBaselineUnchangedPaths(baseline string) ([]string, err
 	unchanged := make([]string, 0, len(paths))
 	const chunk = 200
 	for off := 0; off < len(paths); off += chunk {
-		end := off + chunk
-		if end > len(paths) {
-			end = len(paths)
-		}
+		end := min(off+chunk, len(paths))
 		if off >= len(recorded) {
 			break // paths beyond the manifest's count stay staged
 		}
-		args := append([]string{"hash-object", "--"}, paths[off:end]...)
-		out, err := g.runGitCommand(g.worktreePath, args...)
-		if err == nil {
-			got := strings.Split(strings.TrimSpace(out), "\n")
-			if len(got) == end-off {
-				for i, h := range got {
-					if off+i >= len(recorded) {
-						break // a truncated manifest answers for nothing beyond it
-					}
-					if strings.TrimSpace(h) == strings.TrimSpace(recorded[off+i]) {
-						unchanged = append(unchanged, paths[off+i])
-					}
+		// Resolve every path to its identity token in one pass: symlinks
+		// and non-regular files are answered in-process (a fifo's hash-object
+		// would BLOCK on read, so it must never reach the batch); regular
+		// files share one batched hash-object per chunk.
+		tokens := make([]string, end-off)
+		fileIdx := make([]int, 0, end-off)
+		for i, p := range paths[off:end] {
+			abs := filepath.Join(g.worktreePath, p)
+			info, lerr := os.Lstat(abs)
+			switch {
+			case lerr != nil:
+			case info.Mode()&os.ModeSymlink != 0:
+				if target, rerr := os.Readlink(abs); rerr == nil {
+					tokens[i] = "link:" + hex.EncodeToString([]byte(target))
 				}
-				continue
+			case info.Mode().IsRegular():
+				fileIdx = append(fileIdx, i)
 			}
 		}
-		// A batch can fail on one deleted file — isolate per path so the
-		// rest still unstage and the missing file's deletion stays staged.
-		for i, p := range paths[off:end] {
-			if off+i >= len(recorded) {
-				break
+		if len(fileIdx) > 0 {
+			filePaths := make([]string, 0, len(fileIdx))
+			for _, i := range fileIdx {
+				filePaths = append(filePaths, paths[off+i])
 			}
-			h, e := g.runGitCommand(g.worktreePath, "hash-object", "--", p)
-			if e == nil && strings.TrimSpace(h) == strings.TrimSpace(recorded[off+i]) {
-				unchanged = append(unchanged, p)
+			args := append([]string{"hash-object", "--no-filters", "--"}, filePaths...)
+			out, herr := g.runGitCommand(g.worktreePath, args...)
+			got := strings.Split(strings.TrimSpace(out), "\n")
+			if herr == nil && len(got) == len(fileIdx) {
+				for j, h := range got {
+					tokens[fileIdx[j]] = strings.TrimSpace(h)
+				}
+			} else {
+				// A batch can fail on one deleted file — isolate per path so
+				// the rest still unstage and the failure's path stays staged.
+				for _, i := range fileIdx {
+					h, e := g.runGitCommand(g.worktreePath, "hash-object", "--no-filters", "--", paths[off+i])
+					if e == nil {
+						tokens[i] = strings.TrimSpace(h)
+					}
+				}
+			}
+		}
+		for i := range tokens {
+			if off+i >= len(recorded) {
+				break // a truncated manifest answers for nothing beyond it
+			}
+			if tokens[i] != "" && tokens[i] == strings.TrimSpace(recorded[off+i]) {
+				unchanged = append(unchanged, paths[off+i])
 			}
 		}
 	}
