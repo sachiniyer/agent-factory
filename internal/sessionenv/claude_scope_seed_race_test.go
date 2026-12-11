@@ -13,6 +13,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sys/unix"
 )
 
 // captureClaudeSeedWarnings swaps the seed's warning sink for the test, so a
@@ -251,6 +252,26 @@ func TestMergeClaudeFirstRun_LeavesSymlinkedStateAlone(t *testing.T) {
 	data, err := os.ReadFile(target)
 	require.NoError(t, err)
 	assert.Equal(t, `{"mine":true}`, string(data))
+}
+
+// A FIFO planted at the state name must not stall the launch on open, and is
+// not a state file: the seed skips it.
+func TestMergeClaudeFirstRun_SkipsNonRegularStateWithoutBlocking(t *testing.T) {
+	captureClaudeSeedWarnings(t)
+	dir := t.TempDir()
+	path := filepath.Join(dir, claudeConfigFile)
+	require.NoError(t, unix.Mkfifo(path, 0o600))
+	done := make(chan bool, 1)
+	go func() { done <- mergeClaudeFirstRun(dir, "/work/x", false) }()
+	select {
+	case wrote := <-done:
+		assert.False(t, wrote)
+	case <-time.After(5 * time.Second):
+		t.Fatal("seeding blocked opening a FIFO")
+	}
+	info, err := os.Lstat(path)
+	require.NoError(t, err)
+	assert.Equal(t, os.ModeNamedPipe, info.Mode().Type())
 }
 
 // An existing file keeps the mode the operator gave it; a new one is 0600

@@ -96,30 +96,16 @@ func lockClaudeScope(dir string, wait time.Duration) (func(), error) {
 // when the file was written.
 func mergeClaudeStateFile(path string, mutate func(map[string]any) bool) bool {
 	doc := map[string]any{}
-	mode := os.FileMode(0o600)
-	info, err := os.Lstat(path)
-	exists := err == nil
-	switch {
-	case exists:
-		if !info.Mode().IsRegular() {
-			warnClaudeSeed("%s is not a regular file; leaving it untouched", path)
-			return false
-		}
-		mode = info.Mode().Perm()
-		data, err := os.ReadFile(path)
-		if err != nil {
-			warnClaudeSeed("read %s: %v", path, err)
-			return false
-		}
-		doc, err = decodeClaudeState(data)
-		if err != nil {
+	data, mode, exists, err := readClaudeState(path)
+	if err != nil {
+		warnClaudeSeed("%v", err)
+		return false
+	}
+	if exists {
+		if doc, err = decodeClaudeState(data); err != nil {
 			warnClaudeSeed("%s is not a JSON object (%v); leaving it untouched — fix or remove it so claude can read it", path, err)
 			return false
 		}
-	case errors.Is(err, fs.ErrNotExist):
-	default:
-		warnClaudeSeed("inspect %s: %v", path, err)
-		return false
 	}
 	before, err := encodeClaudeState(doc)
 	if err != nil {
@@ -141,6 +127,38 @@ func mergeClaudeStateFile(path string, mutate func(map[string]any) bool) bool {
 		return false
 	}
 	return true
+}
+
+// readClaudeState reads the state file through one descriptor: O_NOFOLLOW
+// refuses a symlink (renaming over it would replace someone's dotfile link with
+// a regular file), O_NONBLOCK keeps a FIFO planted at the name from stalling
+// the launch, and the mode and regular-file check come from fstat on that same
+// descriptor, so nothing swapped in after an lstat can be read instead. A
+// missing file reports exists=false with the 0600 a new file gets.
+func readClaudeState(path string) (data []byte, mode os.FileMode, exists bool, err error) {
+	file, err := os.OpenFile(path, os.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, 0o600, false, nil
+	}
+	if errors.Is(err, unix.ELOOP) {
+		return nil, 0, false, fmt.Errorf("%s is a symlink; leaving it untouched", path)
+	}
+	if err != nil {
+		return nil, 0, false, fmt.Errorf("open %s: %w", path, err)
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil {
+		return nil, 0, false, fmt.Errorf("inspect %s: %w", path, err)
+	}
+	if !info.Mode().IsRegular() {
+		return nil, 0, false, fmt.Errorf("%s is not a regular file; leaving it untouched", path)
+	}
+	data, err = io.ReadAll(file)
+	if err != nil {
+		return nil, 0, false, fmt.Errorf("read %s: %w", path, err)
+	}
+	return data, info.Mode().Perm(), true, nil
 }
 
 // decodeClaudeState parses exactly one JSON object, numbers kept as written.
