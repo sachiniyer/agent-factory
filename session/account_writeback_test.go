@@ -735,11 +735,56 @@ func TestValidatePulledCredential_GeminiKeychainIsASealedBlob(t *testing.T) {
 		`{"token":"cr-x","account":"a"}`, // the JSON the file does NOT hold
 		"not a credential file",
 		"deadbeef:cafebabe", // two fields, no ciphertext
-		"zz:beefbeefbeefbeefbeefbeefbeefbeefbeefbeefbeefbeefbeefbeefbeefbeefbeefbeef:aa",        // non-hex iv
+		"zz:beefbeefbeefbeefbeefbeefbeefbeefbeefbeefbeefbeefbeefbeefbeefbeefbeefbeefbeef:aa",    // non-hex iv
 		"beefbeefbeefbeefbeefbeefbeefbeefbeefbeef:beefbeefbeefbeefbeefbeefbeefbeefbeefbeef:",    // empty ciphertext
 		"beefbeefbeefbeefbeefbeefbeefbeefbeefbeef:beefbeefbeefbeefbeefbeefbeefbeefbeefbeef:abc", // odd-length ciphertext
 	} {
 		require.Error(t, validatePulledCredential(geminiKeychainRel, []byte(pulled), []byte(good)),
 			"pulled %q must be refused", pulled)
 	}
+}
+
+// A symlink at a credential rel is honest host state: the read-back's [ -f ] follows
+// it, so without the [ ! -L ] exclusion tar would archive it as a TypeSymlink member
+// and readAccountArchive would refuse the whole archive — killing every write-back
+// and reconcile pass (commit 2c9d53ca). The read-back must exclude the symlink so it
+// reads back as a per-file absence, while a regular file at the same rel is still read.
+func TestReadBackAccountFilesExcludesASymlinkedCredential(t *testing.T) {
+	if _, err := exec.LookPath("tar"); err != nil {
+		t.Skip("no tar on this machine")
+	}
+	acct := writeAccount(t, "claude", secretV1)
+	w := workspaceOn(t, acct, "box1")
+	require.NoError(t, w.syncAccountIn(time.Minute))
+
+	scopePath := filepath.Join(w.AccountDir(), ".credentials.json")
+	original, err := os.ReadFile(scopePath)
+	require.NoError(t, err)
+
+	// A symlink to a regular file holding the content it synced in.
+	target := filepath.Join(t.TempDir(), "real-credentials.json")
+	require.NoError(t, os.WriteFile(target, original, 0o600))
+	require.NoError(t, os.Remove(scopePath))
+	require.NoError(t, os.Symlink(target, scopePath))
+
+	// The symlinked rel reads back as absent — no symlink member reaches the
+	// archive parser, so no whole-archive refusal.
+	files, err := w.readBackAccountFiles(w.AccountDir(), time.Minute)
+	require.NoError(t, err, "a symlinked credential path is excluded, not refused")
+	assert.NotContains(t, files, ".credentials.json",
+		"the symlinked rel must not appear in the read-back map")
+
+	// Control: a regular file at the same rel is still read back, with its
+	// content, so the exclusion is a per-file skip — not a blanket refusal.
+	require.NoError(t, os.Remove(scopePath))
+	require.NoError(t, os.WriteFile(scopePath, []byte(secretV2), 0o600))
+	files, err = w.readBackAccountFiles(w.AccountDir(), time.Minute)
+	require.NoError(t, err)
+	assert.Equal(t, []byte(secretV2), files[".credentials.json"], "a regular file is read back as before")
+
+	// And a scope that is entirely gone still reads back as nothing, not an error.
+	require.NoError(t, os.RemoveAll(w.AccountDir()))
+	files, err = w.readBackAccountFiles(w.AccountDir(), time.Minute)
+	require.NoError(t, err)
+	assert.Nil(t, files, "a missing scope reads back as an empty map, not an error")
 }
