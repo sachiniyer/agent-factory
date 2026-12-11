@@ -16,8 +16,9 @@ import (
 //
 // From is NEVER honored on any request. The daemon stamps the sender from the
 // resolved caller identity; the field exists in the wire shape only so a
-// sandbox-scoped caller (a later PR) can be refused for naming a sender at
-// all. A request that supplies it has it overwritten, not trusted.
+// sandbox-scoped caller can be refused for naming a sender at all (PR 7: a
+// bound credential's sender is always its bound session). A request that
+// supplies it has it overwritten, not trusted.
 
 type SendMailRequest struct {
 	SessionID string `json:"session_id,omitempty"`

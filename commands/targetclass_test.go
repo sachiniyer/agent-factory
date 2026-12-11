@@ -83,16 +83,17 @@ var verbTargetClass = map[string]string{
 	"af proposal start":      classRouted,
 	"af proposal write":      classRouted,
 
-	// The mailbox is local-only in #8235 PR 2: the store lives on this
-	// machine's daemon and the sandbox callback wiring is a later milestone,
-	// so each verb refuses a remote target itself (api/mail.go mailVerbGuard).
-	"af mail send":    classRefusedInVerb,
-	"af mail check":   classRefusedInVerb,
-	"af mail list":    classRefusedInVerb,
-	"af mail show":    classRefusedInVerb,
-	"af mail done":    classRefusedInVerb,
-	"af mail failed":  classRefusedInVerb,
-	"af mail blocked": classRefusedInVerb,
+	// The mailbox routes are admitted to the sandbox callback scope
+	// (#8235 PR 7): every mail verb follows the target like the other
+	// routed verbs — a bound credential is its session, an operator
+	// credential the sessionless human.
+	"af mail send":    classRouted,
+	"af mail check":   classRouted,
+	"af mail list":    classRouted,
+	"af mail show":    classRouted,
+	"af mail done":    classRouted,
+	"af mail failed":  classRouted,
+	"af mail blocked": classRouted,
 
 	"af quota":             classRouted,
 	"af daemon status":     classRouted, // the target's health route

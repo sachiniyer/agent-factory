@@ -15,11 +15,8 @@ import (
 // runtime identity (#5571 W1.1) existed. Such rows keep today's inert path.
 var ErrReattachIneligible = errors.New("session has no reattachable runtime identity")
 
-// reattachProvisioner returns the provisioner of an ssh/sandbox backend that
-// persisted a complete runtime identity, or nil. A remote-hook backend
-// (#2847's provision_cmd) joins through the sandboxProvisioner provisionHost
-// retained — its identity is the nested transport the row's cleanup carries
-// (#5571 W11). launch_cmd rows hold no tunnel identity and stay ineligible.
+// reattachProvisioner returns the provisioner of an ssh/sandbox/hook backend
+// that persisted a complete runtime identity, or nil.
 func reattachProvisioner(b Backend) *sandboxProvisioner {
 	var p *sandboxProvisioner
 	switch be := b.(type) {
@@ -28,9 +25,10 @@ func reattachProvisioner(b Backend) *sandboxProvisioner {
 	case *sshBackend:
 		p = be.provisioner
 	case *HookBackend:
-		if be.provisioner != nil {
-			p = be.provisioner.transport
-		}
+		// The provision_cmd lane's workspace (#5571 hook lane): only a record
+		// that persisted the account-sync half carries this — a launch_cmd or
+		// accountless hook backend answers nil, exactly as before.
+		p = be.sandbox
 	}
 	if p == nil || p.tokenRef == "" || p.remoteAddr == "" || p.sessionDir == "" || p.sshCmd == "" {
 		return nil
@@ -322,20 +320,21 @@ func (i *Instance) reattachSandbox() error {
 	priorCallbackReason := i.callbackUnavailable
 	priorAgentConfigSkipped := append([]string(nil), i.agentConfigSkipped...)
 	priorSetupHookFailed := i.setupHookFailed
+	loaderTeardown := i.runtimeTeardown
 	priorRemoteEnv := append([]remoteenv.Entry(nil), i.remoteEnvEntries...)
-	// For a hook row the transport's provisioner is NESTED inside the hook's:
-	// p.reap here would reap the sandbox's remote dir but never run
-	// delete_cmd — the row's own runtimeTeardown is the composite that does
-	// both (and drops the pinned host-key dir on success). Sandbox/ssh rows
-	// carry no such split: p.reap IS their recorded teardown.
-	teardown := i.runtimeTeardown
-	if _, isHook := b.(*HookBackend); !isHook {
-		teardown = p.reap
-	}
 	i.mu.Unlock()
 	if !stillCurrent {
 		p.abandonUnadoptedTunnel()
 		return ErrReattachIneligible
+	}
+	teardown := p.reap
+	if _, isHook := b.(*HookBackend); isHook && loaderTeardown != nil {
+		// A hook row's teardown is the COMPOSITE the loader installed — the
+		// workspace reaper first, then delete_cmd and the known-hosts pin
+		// removal. Binding p.reap alone would drop the machine teardown: a
+		// reattached session killed later would reap its scope and leak the
+		// provisioned machine forever.
+		teardown = loaderTeardown
 	}
 	if err := i.bindProvisionResult(ProvisionResult{Backend: b, Endpoint: endpoint, Teardown: teardown, CallbackUnavailable: priorCallbackReason, AgentConfigSkipped: priorAgentConfigSkipped, SetupHookFailed: priorSetupHookFailed, RemoteEnv: priorRemoteEnv}); err != nil {
 		p.abandonUnadoptedTunnel()

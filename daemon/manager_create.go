@@ -84,6 +84,14 @@ func (m *Manager) createSession(ctx context.Context, req CreateSessionRequest) (
 	if err := applyDefaultAccount(cfg, &req); err != nil {
 		return session.InstanceData{}, err
 	}
+	// The hook lane's creator rule (#5571): eligibility is evaluated and
+	// stamped on EVERY sandbox hook create that names an account, whatever the
+	// licence reads; the same verdict refuses the create outright while the
+	// licence is on (#8272 credential review, P2-1). Before reserveCreate
+	// commits a worktree or a machine, so a refusal costs nothing.
+	if err := m.gateAgentCredentialedHookCreate(&req); err != nil {
+		return session.InstanceData{}, err
+	}
 	// The dispatch record (#8235 PR 3): the session's parent in the tree and
 	// the address its completion mail reports to. Resolved BEFORE
 	// reserveCreateForSession — a --parent/--report-to/claim refusal must
@@ -250,6 +258,7 @@ func (m *Manager) createSession(ctx context.Context, req CreateSessionRequest) (
 		Account:                        req.Account,
 		AccountSource:                  req.AccountSource,
 		CreatedBySandbox:               req.createdBySandbox,
+		CreatorAccountEligible:         req.creatorAccountEligible,
 		CreatorPushEligible:            req.creatorPushEligible,
 		BranchPrefix:                   &frozenBranchPrefix,
 		ProvisionSessionEnvPassthrough: append([]string(nil), cfg.SessionEnvPassthrough...),

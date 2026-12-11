@@ -281,14 +281,11 @@ func (i *Instance) retireLaunchScript() {
 			be.provisioner.launchScript = ""
 		}
 	case *HookBackend:
-		// A provision_cmd session's transport identity is the nested cleanup
-		// inside the hook's handle, and its provisioner is the inner one the
-		// row retained (#5571 W11).
-		if be.cleanup != nil && be.cleanup.Transport != nil {
-			be.cleanup.Transport.LaunchScript = ""
+		if be.cleanup != nil {
+			be.cleanup.LaunchScript = ""
 		}
-		if be.provisioner != nil && be.provisioner.transport != nil {
-			be.provisioner.transport.launchScript = ""
+		if be.sandbox != nil {
+			be.sandbox.launchScript = ""
 		}
 	}
 }
@@ -315,12 +312,10 @@ func refreshRuntimeIdentity(b Backend, p *sandboxProvisioner) {
 			be.cleanup.PanePathDir, be.cleanup.LaunchScript = p.panePathDir, p.launchScript
 		}
 	case *HookBackend:
-		// The transport identity lives on the nested cleanup (#5571 W11); p is
-		// the inner provisioner the reattach was handed by reattachProvisioner.
-		if be.cleanup != nil && be.cleanup.Transport != nil {
-			be.cleanup.Transport.RemotePID, be.cleanup.Transport.RemoteAddr, be.cleanup.Transport.AgentServerVersion = p.remotePID, p.remoteAddr, p.agentServerVersion
-			be.cleanup.Transport.AdoptPending = p.adoptPending
-			be.cleanup.Transport.PanePathDir, be.cleanup.Transport.LaunchScript = p.panePathDir, p.launchScript
+		if be.cleanup != nil {
+			be.cleanup.RemotePID, be.cleanup.RemoteAddr, be.cleanup.AgentServerVersion = p.remotePID, p.remoteAddr, p.agentServerVersion
+			be.cleanup.AdoptPending = p.adoptPending
+			be.cleanup.PanePathDir, be.cleanup.LaunchScript = p.panePathDir, p.launchScript
 		}
 	}
 }

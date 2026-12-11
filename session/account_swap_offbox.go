@@ -463,7 +463,11 @@ func (i *Instance) admitOffBoxAccountSwap(p *sandboxProvisioner, name string) (*
 		return nil, sessionenv.Account{}, nil, fmt.Errorf("cannot hand %q off to account %q: its program cannot be checked against the account: %w", i.Title, name, err)
 	}
 	spec := check.spec
-	if err := validateRemoteAccountProgram(rc, &spec); err != nil {
+	swapKind := BackendSSH
+	if spec.AccountSyncHook {
+		swapKind = BackendHook
+	}
+	if err := validateRemoteAccountProgram(rc, &spec, swapKind); err != nil {
 		return nil, sessionenv.Account{}, nil, fmt.Errorf("cannot hand %q off to account %q: %w", i.Title, name, err)
 	}
 	next.TrustedExecutable, next.GeneratedArgs = spec.Account.TrustedExecutable, spec.Account.GeneratedArgs
@@ -561,7 +565,11 @@ func (i *Instance) SwapOffBoxAccount(name string, automatic bool, notice string)
 	// freshly provisioned workspace's provision-time selection untouched — even
 	// an explicitly empty one, so enabling the global setting later never pushes
 	// new files onto an old host (Codex P2 on this PR).
-	if w.restored && len(w.spec.AgentConfigFiles) == 0 && strings.TrimSpace(w.spec.AccountSyncHost) != "" {
+	if w.restored && len(w.spec.AgentConfigFiles) == 0 &&
+		(strings.TrimSpace(w.spec.AccountSyncHost) != "" || w.spec.AccountSyncHook) {
+		// Either licence is the durable record that provision set the selection
+		// under — the listed name, or the hook opt-in — so the same re-derived
+		// files go with the incoming account's scope.
 		w.spec.AgentConfigFiles = append([]string(nil), agentConfigFiles...)
 	}
 	res := OffBoxAccountSwap{From: w.spec.Account.Name, To: next.Name}

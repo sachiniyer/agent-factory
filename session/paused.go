@@ -296,15 +296,15 @@ func (i *Instance) hookProvisioner() *hookProvisioner {
 // target. nil for launch_cmd (whose endpoint is a direct URL, rebound at
 // resume from the recorded value) and for non-hook backends.
 func (i *Instance) hookTransportProvisioner() *sandboxProvisioner {
-	if hp := i.hookProvisioner(); hp != nil {
-		return hp.transport
+	if be, ok := i.currentBackend().(*HookBackend); ok {
+		return be.sandbox
 	}
 	return nil
 }
 
 // unlatchHookReap drops the memoized "the host was deleted" answer on every
 // provisioner this session owns — the launch_cmd provisioner and, for
-// provision_cmd, the transport provisioner inside it. A wake that just
+// provision_cmd, the transport provisioner on the backend. A wake that just
 // brought the host back invalidates every such answer an earlier teardown
 // recorded: the next reap must reach the provider again, not replay it.
 func (i *Instance) unlatchHookReap() {

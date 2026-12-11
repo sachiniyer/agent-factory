@@ -57,6 +57,27 @@ func (c *Client) KillSessionKept(ctx context.Context, req daemon.KillSessionRequ
 	return resp.KeptBranch, err
 }
 
+// KillSessionForget is the `kill --forget-record` call (#8265): it returns the
+// response's left-in-place report — the workspace the record drop did not
+// touch, its occupant, and the note — which a refused or pre-flag daemon
+// leaves nil.
+//
+// It is a DISTINCT route, not a flag on KillSession: the route's existence is
+// the capability check. A daemon that predates it answers 404 —
+// RouteNotServedError — which proves the escape hatch is unsupported where a
+// silently-ignored request field never could: such a daemon would have run
+// the REAL kill, the exact opposite of "nothing on disk" (#8286 Codex; the
+// same argument as RebindProjectGuarded, #4822). The refusal names the
+// upgrade remedy.
+func (c *Client) KillSessionForget(ctx context.Context, req daemon.ForgetSessionRecordRequest) (*daemon.ForgetRecordInfo, error) {
+	var resp daemon.ForgetSessionRecordResponse
+	err := c.callCtx(ctx, "ForgetSessionRecord", req, &resp)
+	if IsRouteNotServed(err) {
+		return nil, fmt.Errorf("this daemon does not support kill --forget-record (upgrade the daemon), so the request was not sent — the record was kept and nothing on disk was touched")
+	}
+	return resp.ForgetRecord, err
+}
+
 // WorkspaceFacts asks the daemon to measure an off-box session's workspace for
 // its kill confirmation (#5571 W8.2). It takes a ctx because the measurement
 // crosses to another host and the kill dialog waits on it.
@@ -113,9 +134,25 @@ func (c *Client) DeleteProject(req daemon.DeleteProjectRequest) (daemon.DeletePr
 // `af sessions prune`: when --daemon-url/AF_DAEMON_URL names a remote, the
 // request must cross the wire — the local control socket would report the
 // WRONG host's archives.
+//
+// A request carrying ForgetRecord goes to a DISTINCT route: the route's
+// existence is the capability check (#8286 — the same argument as
+// KillSessionForget and RebindProjectGuarded). A pre-flag daemon answers 404
+// — RouteNotServedError — where it would otherwise have decoded the request
+// without forget_only: an apply bound only by forget_only would arrive with
+// only EMPTY and read as an UNRESTRICTED plan-and-apply. The refusal names
+// the upgrade remedy.
 func (c *Client) PruneSessions(req daemon.PruneSessionsRequest) (daemon.PruneSessionsResponse, error) {
 	var resp daemon.PruneSessionsResponse
-	if err := c.call("PruneSessions", req, &resp); err != nil {
+	route := "PruneSessions"
+	if req.ForgetRecord {
+		route = "PruneSessionsForgetRecord"
+	}
+	err := c.call(route, req, &resp)
+	if IsRouteNotServed(err) && req.ForgetRecord {
+		return daemon.PruneSessionsResponse{}, fmt.Errorf("this daemon does not support prune --forget-record (upgrade the daemon), so the request was not sent — nothing was deleted or forgotten")
+	}
+	if err != nil {
 		return daemon.PruneSessionsResponse{}, err
 	}
 	return resp, nil

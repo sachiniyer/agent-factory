@@ -192,6 +192,16 @@ type ProvisionSpec struct {
 	// Required with a non-empty Account on the ssh kind; empty otherwise (docker
 	// carries an account by mount and has no host).
 	AccountHost string
+	// AccountSyncHook is the OTHER account-sync licence (#5571 hook lane): a
+	// provision_cmd hook sandbox has no listed host, so its licence is the
+	// session's own project opting in — hook_credentials.agent, recorded on the
+	// spec when the runtime resolved it under the provision_cmd contract (the
+	// one path af provisions on the hook's behalf; launch_cmd is never
+	// licensed). Like AccountSyncHost it only records that the licence was
+	// seen: every send re-asks the live opt-in (accountSendLicence), while a
+	// revoked opt-in still leaves read-back and removal licensed, so the
+	// credentials it synced can leave the machine.
+	AccountSyncHook bool
 	// PushCredentials is the operator's opt-in to push credentials for this
 	// provision's target (#5571 W7.8): set only by a runtime, from config —
 	// the ssh runtime from the listed host's push_credentials, the sandbox runtime
@@ -212,6 +222,13 @@ type ProvisionSpec struct {
 	// own provision_cmd and dies with it, so a session another session created
 	// is licensed like the operator's own.
 	OperatorCreated bool
+	// CreatorAccountEligible is the create-time verdict on a sandbox creator's
+	// account eligibility (#8272 credential review, P2-1): stamped at every
+	// sandbox hook create, whatever the licence read then, and carried beside
+	// OperatorCreated through the workspace spec so hookAccountSendLicence can
+	// refuse an ineligible lane's sends even after the licence turns on — the
+	// hook lane's counterpart of the push credentials' OperatorCreated rule.
+	CreatorAccountEligible bool
 	// HookProvision marks a provision that runs the remote_hooks provision_cmd
 	// contract (#5571): the only hook form whose workspace af provisions
 	// (clone, staged binary, supervised tunnel — the shared provisioner), so

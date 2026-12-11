@@ -49,6 +49,22 @@ type PruneSessionsRequest struct {
 	// is never touched, and a planned row that no longer passes is reported as
 	// skipped. Empty means "plan and apply in one run".
 	Only []string `json:"only,omitempty"`
+	// ForgetOnly carries the confirmed plan's record-only IDs: the
+	// identity-skipped rows the operator approved "forget af's record only —
+	// its directory is left in place" for. They authorize the forget pass and
+	// NOTHING else — never a worktree deletion — so a row that drifts into a
+	// prunable verdict between confirmation and apply cannot ride a shared
+	// deletion set into losing its directory (#8286 Codex). Meaningful only on
+	// an --apply with ForgetRecord.
+	ForgetOnly []string `json:"forget_only,omitempty"`
+	// ForgetRecord is the prune counterpart of `kill --forget-record` (#8265):
+	// rows the verdict skips on IDENTITY grounds — the occupant at the recorded
+	// archive path is not provably this session's — have their af records dropped
+	// while their directories are left in place. On a dry run it only marks the
+	// forgettable skips in the listing; on --apply the forgets run after the
+	// prunes. A row's record drop is gated by the same eligibility verdict the
+	// kill flag runs, re-judged under the row's claim.
+	ForgetRecord bool `json:"forget_record,omitempty"`
 }
 
 // PruneCandidate is one session the run lists as reclaimable.
@@ -89,6 +105,12 @@ type PruneSkippedEntry struct {
 	Title       string `json:"title"`
 	RepoID      string `json:"repo_id"`
 	Reason      string `json:"reason"`
+	// Forgettable marks a skip taken on IDENTITY grounds: the occupant at the
+	// recorded archive path is not provably this session's, which is exactly
+	// the class `prune --forget-record` drops the record for (#8265). It is
+	// set only when the refusal carried the worktree-identity sentinel, not
+	// for probe failures af cannot classify.
+	Forgettable bool `json:"forgettable,omitempty"`
 }
 
 // PruneSessionsResponse is the dry run's full accounting.
@@ -126,6 +148,32 @@ type PruneSessionsResponse struct {
 	FreeBytesBefore uint64 `json:"free_bytes_before,omitempty"`
 	FreeBytesAfter  uint64 `json:"free_bytes_after,omitempty"`
 	FreeBytesKnown  bool   `json:"free_bytes_known,omitempty"`
+	// Forgotten holds the records --forget-record dropped: identity-skipped
+	// rows whose directories were left in place (#8265). Set only on --apply
+	// runs that pass the flag.
+	Forgotten []PruneForgottenEntry `json:"forgotten,omitempty"`
+}
+
+// PruneForgottenEntry is one session whose RECORD — and only the record — was
+// dropped by `prune --apply --forget-record`: the workspace is left in place,
+// unverified and untouched, for the operator to inspect and remove by hand.
+type PruneForgottenEntry struct {
+	ID            string `json:"id,omitempty"`
+	Title         string `json:"title"`
+	RepoID        string `json:"repo_id"`
+	WorkspacePath string `json:"workspace_path"`
+	// Host and Backend name the box and runtime an off-box row's workspace
+	// lives on — see ForgetRecordInfo (#8286 Codex). Both empty for a local
+	// worktree row, which is every row today's forget verdict admits.
+	Host     string `json:"host,omitempty"`
+	Backend  string `json:"backend,omitempty"`
+	Occupant string `json:"occupant"`
+	// TmuxSessions lists the recorded tmux handles probed not-live before the
+	// drop — see ForgetRecordInfo (#8286 review P2-2).
+	TmuxSessions []string `json:"tmux_sessions,omitempty"`
+	Note         string   `json:"note"`
+	// Detail carries the refusal that established the row's eligibility.
+	Detail string `json:"detail,omitempty"`
 }
 
 // PruneSessions evaluates archived sessions against req and lists the ones
@@ -153,10 +201,13 @@ func (m *Manager) PruneSessions(req PruneSessionsRequest) (PruneSessionsResponse
 		return resp, fmt.Errorf("a scope is required: pass repo_id for one project or all=true for every project")
 	}
 
+	if len(req.ForgetOnly) > 0 && !req.ForgetRecord {
+		return resp, fmt.Errorf("forget_only binds an apply's record removals; it requires forget_record on the same call")
+	}
 	if req.Apply {
 		return m.pruneApply(req, resp)
 	}
-	if len(req.Only) > 0 {
+	if len(req.Only) > 0 || len(req.ForgetOnly) > 0 {
 		return resp, fmt.Errorf("only binds an --apply to a confirmed plan; it has no meaning on a dry run")
 	}
 	candidates, skipped, warnings := m.pruneCandidates(req, resp.ArchivedBefore)
@@ -374,7 +425,11 @@ func (m *Manager) pruneGhostRows(req PruneSessionsRequest) ([]PruneSkippedEntry,
 // apply could not delete it while claiming the branch survives (#5136
 // review). Restore the repository first, or remove the directory by hand
 // once its contents are preserved elsewhere.
-func pruneFilesystemRefusal(data session.InstanceData) (head, reason string) {
+func pruneFilesystemRefusal(data session.InstanceData) (head, reason string, identity bool) {
+	// The identity return answers "is this refusal the worktree-identity
+	// class" — the sentinel the verify probes carry BEFORE its flattening into
+	// the reason string (#8265): `prune --forget-record` serves exactly the
+	// skips it marks, and nothing else.
 	repoPath := data.Worktree.RepoPath
 	if repoPath == "" {
 		repoPath = data.Path
@@ -391,9 +446,9 @@ func pruneFilesystemRefusal(data session.InstanceData) (head, reason string) {
 		if errors.Is(lerr, os.ErrNotExist) {
 			switch {
 			case errors.Is(probeErr, sessiongit.ErrRepoGone):
-				return "", fmt.Sprintf("origin repository %s is gone, so the branch prune promises to keep is gone with it — restore the repository first, or preserve the worktree contents and remove it manually", repoPath)
+				return "", fmt.Sprintf("origin repository %s is gone, so the branch prune promises to keep is gone with it — restore the repository first, or preserve the worktree contents and remove it manually", repoPath), false
 			case probeErr != nil:
-				return "", fmt.Sprintf("could not establish whether repo %s is present: %v", repoPath, probeErr)
+				return "", fmt.Sprintf("could not establish whether repo %s is present: %v", repoPath, probeErr), false
 			}
 			// Repo present but the tree is gone, so the recorded branch is
 			// the ONLY recovery handle the candidate still promises — it
@@ -403,13 +458,13 @@ func pruneFilesystemRefusal(data session.InstanceData) (head, reason string) {
 			branch := pruneBranchFor(data)
 			switch exists, berr := boundedLocalBranchExists(repoPath, branch); {
 			case berr != nil:
-				return "", fmt.Sprintf("could not verify recovery branch %s in %s: %v", branch, repoPath, berr)
+				return "", fmt.Sprintf("could not verify recovery branch %s in %s: %v", branch, repoPath, berr), false
 			case !exists:
-				return "", fmt.Sprintf("recovery branch %s no longer exists in %s — the record has no kept branch to promise", branch, repoPath)
+				return "", fmt.Sprintf("recovery branch %s no longer exists in %s — the record has no kept branch to promise", branch, repoPath), false
 			}
-			return "", ""
+			return "", "", false
 		}
-		return "", fmt.Sprintf("could not inspect %s before deletion: %v", wtPath, lerr)
+		return "", fmt.Sprintf("could not inspect %s before deletion: %v", wtPath, lerr), false
 	}
 	// A symlink at the recorded path is an alias the record never wrote —
 	// archive relocates the directory, it does not link it. Identity checks
@@ -418,7 +473,7 @@ func pruneFilesystemRefusal(data session.InstanceData) (head, reason string) {
 	// size walk measures the link rather than the tree it names (#5136
 	// Codex round 14). Refuse rather than resolve.
 	if info.Mode()&os.ModeSymlink != 0 {
-		return "", fmt.Sprintf("%s is a symlink — refusing to prove identity through an alias the record never wrote; restore the real archived directory or remove the link", wtPath)
+		return "", fmt.Sprintf("%s is a symlink — refusing to prove identity through an alias the record never wrote; restore the real archived directory or remove the link", wtPath), true
 	}
 
 	switch {
@@ -428,7 +483,7 @@ func pruneFilesystemRefusal(data session.InstanceData) (head, reason string) {
 		// proves only same-repo membership, and a different session's worktree
 		// parked at this recycled path would pass it (#5136 review).
 		if err := sessiongit.VerifyRegisteredWorktreeOccupantBranch(wtPath, repoPath, pruneBranchFor(data)); err != nil {
-			return "", fmt.Sprintf("%s could not be verified as this session's worktree: %v", wtPath, err)
+			return "", fmt.Sprintf("%s could not be verified as this session's worktree: %v", wtPath, err), sessiongit.IsWorktreeIdentityMismatch(err)
 		}
 		// Repo+branch+path are still REUSABLE spellings: after the original
 		// archive's removal, `git worktree add <path> <branch>` recreates all
@@ -436,7 +491,7 @@ func pruneFilesystemRefusal(data session.InstanceData) (head, reason string) {
 		// time is the evidence a re-create cannot fake; a row archived before the
 		// nonce existed is held to a stricter predate rule instead (#5189).
 		if err := sessiongit.VerifyArchiveOccupant(wtPath, data.ArchiveNonce, session.ArchiveTimeFor(data)); err != nil {
-			return "", fmt.Sprintf("%s could not be verified as this session's worktree: %v", wtPath, err)
+			return "", fmt.Sprintf("%s could not be verified as this session's worktree: %v", wtPath, err), sessiongit.IsWorktreeIdentityMismatch(err)
 		}
 		// `git worktree list` porcelain reports the worktree's branch
 		// ATTRIBUTE, not that the ref resolves — `update-ref -d` leaves the
@@ -447,14 +502,14 @@ func pruneFilesystemRefusal(data session.InstanceData) (head, reason string) {
 		branch := pruneBranchFor(data)
 		switch exists, berr := boundedLocalBranchExists(repoPath, branch); {
 		case berr != nil:
-			return "", fmt.Sprintf("could not verify recovery branch %s in %s: %v", branch, repoPath, berr)
+			return "", fmt.Sprintf("could not verify recovery branch %s in %s: %v", branch, repoPath, berr), false
 		case !exists:
-			return "", fmt.Sprintf("recovery branch %s no longer exists in %s — the record has no kept branch to promise", branch, repoPath)
+			return "", fmt.Sprintf("recovery branch %s no longer exists in %s — the record has no kept branch to promise", branch, repoPath), false
 		}
 	case errors.Is(probeErr, sessiongit.ErrRepoGone):
-		return "", fmt.Sprintf("origin repository %s is gone, so the branch prune promises to keep is gone with it — restore the repository first, or preserve the worktree contents and remove it manually", repoPath)
+		return "", fmt.Sprintf("origin repository %s is gone, so the branch prune promises to keep is gone with it — restore the repository first, or preserve the worktree contents and remove it manually", repoPath), false
 	default:
-		return "", fmt.Sprintf("could not establish whether repo %s is present: %v", repoPath, probeErr)
+		return "", fmt.Sprintf("could not establish whether repo %s is present: %v", repoPath, probeErr), false
 	}
 
 	// Uncommitted content in an archived worktree is the ONLY copy — archive
@@ -466,17 +521,17 @@ func pruneFilesystemRefusal(data session.InstanceData) (head, reason string) {
 	// recoverable. Restore it or clean it first.
 	reasons, err := sessiongit.WorktreeUnrecoverableContent(wtPath)
 	if err != nil {
-		return "", fmt.Sprintf("could not verify %s is clean before deletion: %v", wtPath, err)
+		return "", fmt.Sprintf("could not verify %s is clean before deletion: %v", wtPath, err), false
 	}
 	if len(reasons) > 0 {
-		return "", fmt.Sprintf("worktree holds content the kept branch does not contain: %s", strings.Join(reasons, "; "))
+		return "", fmt.Sprintf("worktree holds content the kept branch does not contain: %s", strings.Join(reasons, "; ")), false
 	}
 	// The worktree's current HEAD is the branch tip. A detached-HEAD commit
 	// returned to the tip is not on the branch and exists only in the leaf's
 	// reflog — the reflog guard below catches it.
 	head, err = sessiongit.WorktreeHeadMatchesBranch(wtPath, repoPath, pruneBranchFor(data))
 	if err != nil {
-		return "", fmt.Sprintf("%s holds work the kept branch does not: %v", wtPath, err)
+		return "", fmt.Sprintf("%s holds work the kept branch does not: %v", wtPath, err), false
 	}
 	// The leaf's per-worktree HEAD reflog (logs/HEAD) may be the only
 	// reachability root for commits made on a detached HEAD and then abandoned
@@ -484,9 +539,9 @@ func pruneFilesystemRefusal(data session.InstanceData) (head, reason string) {
 	// no surviving root reaches must be caught here, before the leaf is
 	// removed.
 	if err := sessiongit.VerifyWorktreeHeadReflogRecoverable(wtPath, repoPath, pruneBranchFor(data)); err != nil {
-		return "", fmt.Sprintf("%s holds work the kept branch does not: %v", wtPath, err)
+		return "", fmt.Sprintf("%s holds work the kept branch does not: %v", wtPath, err), false
 	}
-	return head, ""
+	return head, "", false
 }
 
 // pruneBranchFor resolves the branch reclaim promises to keep. Branch is the
@@ -543,6 +598,21 @@ func (s *controlServer) PruneSessions(req PruneSessionsRequest, resp *PruneSessi
 	result, err := s.manager.PruneSessions(req)
 	*resp = result
 	return err
+}
+
+// PruneSessionsForgetRecord is the forget-record twin of PruneSessions
+// (#8286): it exists only on daemons that honor ForgetRecord/ForgetOnly, so
+// a client sending forget-bound requests is refused method-not-found by a
+// pre-flag daemon — which would otherwise decode the request without
+// forget_only and read an apply holding ONLY record removals as
+// unrestricted — the same capability shape as RebindProjectGuarded and
+// ForgetSessionRecord, and deliberately not a Ping bit: a Ping answered by
+// one daemon can never vouch for the one a proxy routes the apply to.
+func (s *controlServer) PruneSessionsForgetRecord(req PruneSessionsRequest, resp *PruneSessionsResponse) error {
+	if !req.ForgetRecord {
+		return fmt.Errorf("PruneSessionsForgetRecord serves only forget_record requests — use PruneSessions")
+	}
+	return s.PruneSessions(req, resp)
 }
 
 // boundedRead runs a persisted-row read on its own goroutine and returns its

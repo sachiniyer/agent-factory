@@ -255,8 +255,7 @@ func TestSuspendForIdlePauseClosesTunnelBeforePauseCmd(t *testing.T) {
 	t.Cleanup(func() { killTunnel(child) })
 
 	inst := fx.launchStyleInstance(t, httpSrv)
-	hp := inst.backend.(*HookBackend).provisioner
-	hp.transport = sp
+	inst.backend.(*HookBackend).sandbox = sp
 
 	// pause_cmd asserts on the wire what it sees: the tunnel pid must already
 	// be dead when the script runs — quiesce BEFORE pause_cmd is the contract.

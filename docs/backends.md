@@ -1800,14 +1800,15 @@ skip is not silent: the session row carries one `agent:file: <reason>` entry per
 skipped file in `agent_config_skipped`, surfaced on `af sessions get`, the TUI row,
 and the web view until a later provision or account swap places every file.
 
-For `provision_cmd` (remote-hook) hosts — not `[hosts.<name>]` entries, so an
-account is never synced to one — the opt-in is a `[hook_credentials]` table
-holding exactly two booleans, settable only in the global config or a personal
-project config (a checked-in value is a load error): `push` lends push
-credentials to hook sandboxes — built; see
+For `provision_cmd` (remote-hook) hosts — not `[hosts.<name>]` entries, so a
+host row can never license one — the opt-in is a `[hook_credentials]` table
+holding two booleans, settable only in the global config or a personal project
+config (a checked-in value is a load error): `push` lends push credentials to
+hook sandboxes — see
 [Push credentials (provision_cmd hook sandboxes)](#push-credentials-provision_cmd-hook-sandboxes)
-below — and `agent` (not yet built) gates agent-credential sync to
-`provision_cmd` hosts for whichever agent the session runs.
+below — and `agent` lends the session's registered account — synced in at
+provision, refreshed back to the registry while the session lives, removed at
+teardown — for whichever agent the session runs.
 
 ## Push credentials (listed hosts)
 

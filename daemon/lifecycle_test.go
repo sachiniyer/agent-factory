@@ -260,6 +260,7 @@ var controlMethodPolicies = map[string]probationPolicy{
 	"CreateTab":            blockedDuringProbation,
 	"DeleteProject":        blockedDuringProbation,
 	"DeliverPrompt":        blockedDuringProbation,
+	"ForgetSessionRecord":  blockedDuringProbation,
 	"HandoffSession":       blockedDuringProbation,
 	"HandoffSessionV2":     blockedDuringProbation,
 	"KillSession":          blockedDuringProbation,
@@ -359,10 +360,14 @@ var controlMethodPolicies = map[string]probationPolicy{
 	// Slice 1 (#5136) is a strictly read-only listing — the same admission
 	// class as Snapshot and ListTasks; the mutating --apply lands in the
 	// follow-up and must move this back.
-	"PruneSessions":           allowedDuringProbation,
-	"ReleaseUpgradeProbation": allowedDuringProbation,
-	"Shutdown":                allowedDuringProbation,
-	"Snapshot":                allowedDuringProbation,
+	"PruneSessions": allowedDuringProbation,
+	// The forget-record twin (#8286) shares PruneSessions' handler, which
+	// keeps the same split: dry runs are reads and answer; applies re-enter
+	// the mutation gate through requireStateMutationAdmission.
+	"PruneSessionsForgetRecord": allowedDuringProbation,
+	"ReleaseUpgradeProbation":   allowedDuringProbation,
+	"Shutdown":                  allowedDuringProbation,
+	"Snapshot":                  allowedDuringProbation,
 	// A name suggestion is a best-effort read (no readiness gate), so it answers
 	// during probation like the other read-only lookups (#2470).
 	"SuggestSessionName": allowedDuringProbation,

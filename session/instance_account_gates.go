@@ -106,15 +106,20 @@ func offBoxAccountRefusal(kind BackendKind) string {
 			"reads, which af does not override"
 
 	case BackendHook:
-		// Same reason, but the WORKAROUND must not promise an identity here.
-		// runHookScriptWithResolvedEnvironment hands launch_cmd the DAEMON's filtered
-		// agent-authentication environment and the script decides what reaches the
-		// machine — so "omit --account to use that machine's own credentials" would be
-		// false, and false in the exact direction account scoping exists to prevent:
-		// the session could run as the daemon host's ambient identity while the
-		// operator believes it is the remote's (#3103 review).
+		// Reached only for a hook session NOT licensed to carry the account — the
+		// project did not opt its provision_cmd sandboxes in (#5571 hook lane).
+		// A licensed one syncs the account into the per-session scope af creates
+		// on the machine provision_cmd returns, exactly as a listed host does.
+		// The WORKAROUND must still not promise an identity for the unlicensed
+		// case: runHookScriptWithResolvedEnvironment hands launch_cmd the
+		// DAEMON's filtered agent-authentication environment and the script
+		// decides what reaches the machine — so "omit --account to use that
+		// machine's own credentials" would be false, and false in the exact
+		// direction account scoping exists to prevent (#3103 review).
 		return offBoxRoundTripReason +
-			" Use the docker or local backend for account-scoped sessions, or omit --account — though which " +
+			" Opt this project's provision_cmd hook sandboxes in with " +
+			"`af config set --project <path> hook_credentials.agent true` (or in the global config), " +
+			"use the docker or local backend for account-scoped sessions, or omit --account — though which " +
 			"identity the session then runs as is up to your hooks, since af passes the daemon's filtered " +
 			"agent credentials to them"
 	default:
