@@ -906,6 +906,24 @@ func TestSameGitRemoteURL(t *testing.T) {
 		// so does a trailing slash on the literal path.
 		{"https://GIT.internal/org/repo.git", "https://git.internal/org/repo.git", true},
 		{"git@GIT.internal:org/repo/", "git@git.internal:org/repo", true},
+		// On a GENERIC ssh host, scp's home-relative and the absolute
+		// spellings are DIFFERENT repositories server-side — upload-pack
+		// 'repo.git' vs '/repo.git' — so they must never compare equal
+		// (Codex #8262); on a hosted service the path is a slug and the
+		// equivalence stays.
+		{"git@git.internal:repo.git", "ssh://git@git.internal/repo.git", false},
+		{"git@git.internal:/repo.git", "ssh://git@git.internal/repo.git", true},
+		{"git@git.internal:repo.git", "git@git.internal:/repo.git", false},
+		{"git@git.internal:repo.git", "https://git.internal/repo.git", false},
+		{"git@github.com:acme/widgets.git", "ssh://git@github.com/acme/widgets.git", true},
+		// The home spellings DO fold with each other: "~/x", "./x" and
+		// scp's bare path all land in the caller's own home; "~u/x" is a
+		// different user's home and keeps its qualifier.
+		{"git@git.internal:~/repo.git", "git@git.internal:repo.git", true},
+		{"git@git.internal:./repo.git", "git@git.internal:repo.git", true},
+		{"git@git.internal:repo.git", "ssh://git@git.internal/~/repo.git", true},
+		{"git@git.internal:~ops/repo.git", "ssh://git@git.internal/~ops/repo.git", true},
+		{"git@git.internal:~ops/repo.git", "git@git.internal:repo.git", false},
 		{"git@github.com:acme/widgets.git", "git@gitlab.com:acme/widgets.git", false},
 		{"https://github.com/acme/widgets.git", "https://github.com/acme/other.git", false},
 		{"", "https://github.com/acme/widgets.git", false},

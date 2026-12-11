@@ -22,10 +22,14 @@ import (
 // on services known to name repositories case-insensitively — on a generic
 // HTTP or SSH remote the path is a literal filesystem path where
 // "/ORIGIN.git" and "/origin.git" are different repositories, and folding
-// them would authorize adopting the wrong checkout (Codex #8262). For a
-// filesystem path nothing folds either — /srv/repo and /srv/repo.git can
-// be two repositories. Two URLs that normalize to nothing never match: an
-// unclassifiable answer cannot authorize adopting a checkout.
+// them would authorize adopting the wrong checkout (Codex #8262). A generic
+// SSH remote also keeps home-relative and absolute paths distinct:
+// "git@host:repo.git" invokes upload-pack 'repo.git' (the user's home)
+// while "ssh://git@host/repo.git" invokes '/repo.git' — same normalized
+// host+path, different repositories. For a filesystem path nothing folds
+// either — /srv/repo and /srv/repo.git can be two repositories. Two URLs
+// that normalize to nothing never match: an unclassifiable answer cannot
+// authorize adopting a checkout.
 func sameGitRemoteURL(a, b string) bool {
 	na, nb := normalizeGitRemoteURL(a), normalizeGitRemoteURL(b)
 	return na != "" && na == nb
@@ -51,7 +55,7 @@ func normalizeGitRemoteURL(raw string) string {
 		if parsed.Host == "" {
 			return ""
 		}
-		return hostRepoIdentity(parsed.Host, strings.TrimPrefix(parsed.Path, "/"))
+		return hostRepoIdentity(parsed.Host, parsed.Path, sshHomeRelativePath(parsed.Scheme, parsed.Path))
 	}
 	// scp form [user@]host:path — no "/" may precede the ":", or it is a bare
 	// path like /repo.git or ./x:y that a colon test would misread as a host.
@@ -60,10 +64,25 @@ func normalizeGitRemoteURL(raw string) string {
 		if at := strings.LastIndex(host, "@"); at >= 0 {
 			host = host[at+1:]
 		}
-		return hostRepoIdentity(host, u[i+1:])
+		// scp paths without a leading "/" are relative to the remote user's
+		// home — a different repository than the same path spelled absolute.
+		return hostRepoIdentity(host, u[i+1:], !strings.HasPrefix(u[i+1:], "/"))
 	}
 	// A bare local path is the same identity class as file://.
 	return fileRemoteIdentity(u)
+}
+
+// sshHomeRelativePath reports whether an ssh-family URL's path lands in a
+// remote home directory — the "~/x" and "~user/x" spellings — rather than
+// naming an absolute server path. Only the ssh family has home-relative
+// spellings; https:// and git:// serve literal URL paths.
+func sshHomeRelativePath(scheme, path string) bool {
+	switch scheme {
+	case "ssh", "git+ssh", "ssh+git":
+	default:
+		return false
+	}
+	return strings.HasPrefix(strings.TrimPrefix(path, "/"), "~")
 }
 
 // caseInsensitiveRepoHosts are the hosted services whose repository
@@ -81,8 +100,13 @@ var caseInsensitiveRepoHosts = []string{
 // stripped of its ".git" suffix only on caseInsensitiveRepoHosts; a generic
 // HTTP or SSH remote serves literal filesystem paths, where case and ".git"
 // distinguish different repositories and folding them would authorize
-// adopting the wrong checkout.
-func hostRepoIdentity(host, path string) string {
+// adopting the wrong checkout. On a generic remote, `relative` splits
+// home-relative spellings (scp "host:repo", ssh "//host/~/repo") into their
+// own namespace — "host/~/repo" — from absolute paths — "host//repo" — so
+// the two spellings can never compare equal where they name different
+// server directories; the distinction does not exist on a hosted service
+// (the path is a slug there, not a filesystem path) and is ignored.
+func hostRepoIdentity(host, path string, relative bool) string {
 	h := strings.ToLower(host)
 	if h == "" {
 		return ""
@@ -93,7 +117,17 @@ func hostRepoIdentity(host, path string) string {
 			return h + "/" + strings.ToLower(trimRemoteSuffixes(p))
 		}
 	}
-	return h + "/" + strings.TrimRight(p, "/")
+	if relative {
+		// The spellings of "the caller's own home" fold: "~/x" and "./x"
+		// resolve to the same directory a bare relative path lands in.
+		// "~u/x" is a DIFFERENT user's home and keeps its ~u component.
+		p = strings.TrimPrefix(p, "./")
+		if strings.HasPrefix(p, "~/") {
+			p = strings.TrimPrefix(p, "~/")
+		}
+		return h + "/~/" + strings.TrimRight(p, "/")
+	}
+	return h + "//" + strings.TrimRight(p, "/")
 }
 
 // fileRemoteIdentity is the normalized identity of a filesystem remote path:
