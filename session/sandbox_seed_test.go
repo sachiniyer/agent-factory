@@ -844,6 +844,7 @@ func TestWorkspaceSeedCheckVerdictRefusals(t *testing.T) {
 		{"shallow", "SHALLOW a shallow clone\n", "shallow clone", true},
 		{"mid-operation", "MIDOP a mid-operation state\n", "mid-operation", true},
 		{"submodule", "SUBMODULE an initialized .git/modules tree\n", ".git/modules", true},
+		{"embedded", "EMBEDDED an embedded checkout in the workspace\n", "embedded checkout", true},
 		{"sparse", "SPARSE skip-worktree entries in the index\n", "skip-worktree", true},
 		{"symref", "SYMREF a symbolic ref in the snapshot\n", "symbolic ref", true},
 		{"garbled", "all your base\n", "was not understood", false},

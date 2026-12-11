@@ -3,7 +3,6 @@ package session
 import (
 	"errors"
 	"fmt"
-	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -34,6 +33,8 @@ import (
 //	NOORIGIN     — a work tree with no origin remote
 //	DIRTY        — tracked or staged changes; untracked files do not count
 //	SUBMODULE <r>— the seed carries submodule state <r>
+//	EMBEDDED <r> — an untracked embedded checkout (a second .git) in the
+//	              workspace <r>
 //	SPARSE <r>   — the index carries bits that lie about content <r>
 //	SYMREF <r>   — a snapshot-planted symbolic ref <r>
 //	LINKED <r>   — a linked worktree (a .git file/symlink or commondir
@@ -49,8 +50,9 @@ import (
 //	              symlinked /var must compare equal to its /private/var target)
 //
 // A verdict other than OK declines the ADOPTION in one of two ways. Most
-// non-OK verdicts — the whole decline probe (SUBMODULE/SPARSE/SYMREF/
-// LINKED/ALTERNATES/SHALLOW/MIDOP) plus the legitimate-but-unusable states
+// non-OK verdicts — the whole decline probe (SUBMODULE/EMBEDDED/SPARSE/
+// SYMREF/LINKED/ALTERNATES/SHALLOW/MIDOP) plus the legitimate-but-unusable
+// states
 // (MISSING, NOORIGIN, DIRTY, LEASED) — fall back to the cold clone: a seed
 // is only an optimisation, so the clone the record would have produced
 // anyway is always the right answer when adoption cannot proceed, and the
@@ -96,7 +98,10 @@ const workspaceSeedGitcDef = `gitc() { GIT_NO_REPLACE_OBJECTS=1 git -c core.hook
 // its sibling worktrees own); SUBMODULE state (an initialized .git/modules
 // tree, a .gitmodules file, a gitlink in the index or in HEAD's tree — a
 // second repository with its own config, hooks, replace refs and gitdir
-// indirection); SPARSE state (index bits that lie about content:
+// indirection); EMBEDDED state (an untracked embedded checkout — the same
+// second-repository state as SUBMODULE, minus the registration; archive
+// would publish it as a gitlink whose contents no clone can fetch);
+// SPARSE state (index bits that lie about content:
 // skip-worktree outlives the scrub's removal of sparse config so the
 // adopted checkout misses files a cold clone has, and assume-unchanged
 // makes status report a modified file clean forever); ALTERNATES state
@@ -124,6 +129,10 @@ elif [ -f "$d/.gitmodules" ]; then decline_kind=SUBMODULE; decline_why="a .gitmo
 elif gitc ls-files -s | grep -q '^160000 '; then decline_kind=SUBMODULE; decline_why="a gitlink recorded in the index";
 elif gitc cat-file -e "HEAD:.gitmodules" 2>/dev/null; then decline_kind=SUBMODULE; decline_why=".gitmodules in HEAD's tree";
 elif gitc ls-tree -r HEAD 2>/dev/null | grep -q '^160000 '; then decline_kind=SUBMODULE; decline_why="a gitlink in HEAD's tree";
+# An untracked embedded checkout is the same class — a second .git inside
+# the workspace with its own config, hooks and replace refs, none of which
+# the scrub reaches. ls-files --others lists it as a trailing-slash entry.
+elif gitc ls-files --others -z | tr '\0' '\n' | grep -q '/$'; then decline_kind=EMBEDDED; decline_why="an embedded checkout in the workspace — an untracked .git af cannot cheaply prove safe";
 elif gitc ls-files -t | grep -q '^S '; then decline_kind=SPARSE; decline_why="skip-worktree entries in the index (a sparse checkout)";
 # assume-unchanged is the same lie: status reports a modified file clean,
 # and the bit survives adoption, hiding that file from archive's gate
@@ -532,7 +541,7 @@ func (w *sandboxWorkspace) workspaceSeedCheckVerdict(seed, out string) error {
 	case "NOWRITE":
 		return fmt.Errorf("workspace_seed %q is not writable by the ssh user", seed)
 	}
-	for _, kind := range []string{"SUBMODULE", "SPARSE", "SYMREF", "LINKED", "ALTERNATES", "SHALLOW", "MIDOP"} {
+	for _, kind := range []string{"SUBMODULE", "SPARSE", "SYMREF", "LINKED", "ALTERNATES", "SHALLOW", "MIDOP", "EMBEDDED"} {
 		if verdict == kind || strings.HasPrefix(verdict, kind+" ") {
 			reason := strings.TrimSpace(strings.TrimPrefix(verdict, kind))
 			if reason == "" {
@@ -640,6 +649,13 @@ gitc config --local --replace-all core.hooksPath /dev/null
 # an ignored .env is image content too, and a session that later edits the
 # ignore rules must not resurrect it into the push as if it were new work.
 gitc ls-files --others -z > "$gd/%s"
+# A trailing-slash baseline entry is an embedded checkout — a second .git
+# that slipped in between the check's probe and now. The same class, the
+# same answer: decline into the clone fallback rather than publish a
+# gitlink whose contents no clone can fetch.
+if [ -s "$gd/%s" ] && tr '\0' '\n' < "$gd/%s" | grep -q '/$'; then
+  seed_decline "an embedded checkout in the workspace"
+fi
 # Parallel identity tokens, one LF line per baseline path IN ORDER: archive
 # unstages only baseline paths whose ENTRY is still exactly what the image
 # carried — a session edit to an image-shipped file, or a session retarget
@@ -682,6 +698,7 @@ if [ -s "$gd/%s" ]; then
 else
   : > "$gd/%s"
 fi`, git.SeedUntrackedBaselineName,
+		git.SeedUntrackedBaselineName, git.SeedUntrackedBaselineName,
 		git.SeedUntrackedBaselineName, git.SeedUntrackedBaselineName,
 		git.SeedUntrackedHashesName, git.SeedUntrackedHashesName)
 	if restoreBranch != "" {
@@ -873,119 +890,4 @@ func (w *sandboxWorkspace) adoptWorkspaceSeed(cloneTimeout, shortTimeout time.Du
 	w.seedLeaseHeld = true
 	w.seedPath = seed
 	return nil
-}
-
-// sameGitRemoteURL reports whether two remote URLs name the same repository
-// after normalization — scheme and user-info dropped (the ssh and https
-// spellings of one GitHub repo are the same repo), scp-style (host:path) and
-// bare local paths covered. For HOSTED spellings the host always folds
-// (DNS is case-insensitive); the PATH folds case and the ".git" suffix only
-// on services known to name repositories case-insensitively — on a generic
-// HTTP or SSH remote the path is a literal filesystem path where
-// "/ORIGIN.git" and "/origin.git" are different repositories, and folding
-// them would authorize adopting the wrong checkout (Codex #8262). For a
-// filesystem path nothing folds either — /srv/repo and /srv/repo.git can
-// be two repositories. Two URLs that normalize to nothing never match: an
-// unclassifiable answer cannot authorize adopting a checkout.
-func sameGitRemoteURL(a, b string) bool {
-	na, nb := normalizeGitRemoteURL(a), normalizeGitRemoteURL(b)
-	return na != "" && na == nb
-}
-
-// normalizeGitRemoteURL reduces a git remote URL to a comparable "host/path"
-// identity, or "" for an input it cannot classify.
-func normalizeGitRemoteURL(raw string) string {
-	u := strings.TrimSpace(raw)
-	if u == "" {
-		return ""
-	}
-	if strings.Contains(u, "://") {
-		parsed, err := url.Parse(u)
-		if err != nil {
-			return ""
-		}
-		if parsed.Scheme == "file" {
-			// file:///path/to/repo.git — the path IS the identity, ".git"
-			// included: it distinguishes one checkout from its neighbour.
-			return fileRemoteIdentity(parsed.Path)
-		}
-		if parsed.Host == "" {
-			return ""
-		}
-		return hostRepoIdentity(parsed.Host, strings.TrimPrefix(parsed.Path, "/"))
-	}
-	// scp form [user@]host:path — no "/" may precede the ":", or it is a bare
-	// path like /repo.git or ./x:y that a colon test would misread as a host.
-	if i := strings.Index(u, ":"); i > 0 && !strings.Contains(u[:i], "/") {
-		host := u[:i]
-		if at := strings.LastIndex(host, "@"); at >= 0 {
-			host = host[at+1:]
-		}
-		return hostRepoIdentity(host, u[i+1:])
-	}
-	// A bare local path is the same identity class as file://.
-	return fileRemoteIdentity(u)
-}
-
-// caseInsensitiveRepoHosts are the hosted services whose repository
-// identifiers are case-insensitive and where "repo" names "repo.git" — the
-// path is an identifier there, not a filesystem path. Every other remote's
-// path is literal: only its trailing slashes fold.
-var caseInsensitiveRepoHosts = []string{
-	"github.com", "www.github.com",
-	"gitlab.com", "www.gitlab.com",
-	"bitbucket.org", "www.bitbucket.org",
-}
-
-// hostRepoIdentity reduces a hosted remote to "host/path". Host case always
-// folds — DNS is case-insensitive. The path is folded case-insensitively and
-// stripped of its ".git" suffix only on caseInsensitiveRepoHosts; a generic
-// HTTP or SSH remote serves literal filesystem paths, where case and ".git"
-// distinguish different repositories and folding them would authorize
-// adopting the wrong checkout.
-func hostRepoIdentity(host, path string) string {
-	h := strings.ToLower(host)
-	if h == "" {
-		return ""
-	}
-	p := strings.TrimLeft(path, "/")
-	for _, known := range caseInsensitiveRepoHosts {
-		if h == known {
-			return h + "/" + strings.ToLower(trimRemoteSuffixes(p))
-		}
-	}
-	return h + "/" + strings.TrimRight(p, "/")
-}
-
-// fileRemoteIdentity is the normalized identity of a filesystem remote path:
-// trailing slashes fold, but ".git" stays — on a filesystem it is part of
-// which repository the path names, not a cosmetic suffix. A path that
-// resolves through symlinks takes its target's identity — /var and
-// /private/var spell the same directory, and a clone URL written through a
-// linked component names the same repository the seed recorded. Best effort:
-// a path that cannot be resolved keeps its raw identity, so a missing path
-// never matches a sibling it merely spells similarly.
-func fileRemoteIdentity(path string) string {
-	p := strings.TrimRight(path, "/")
-	if p == "" {
-		return ""
-	}
-	if resolved, err := filepath.EvalSymlinks(p); err == nil {
-		p = resolved
-	}
-	return "file:" + p
-}
-
-// trimRemoteSuffixes drops the spellings that do not change which repository
-// a HOSTED URL names: trailing slashes and a terminal ".git". Filesystem
-// paths go through fileRemoteIdentity instead — there the suffix means a
-// different directory.
-func trimRemoteSuffixes(path string) string {
-	for {
-		t := strings.TrimSuffix(strings.TrimSuffix(path, "/"), ".git")
-		if t == path {
-			return path
-		}
-		path = t
-	}
 }

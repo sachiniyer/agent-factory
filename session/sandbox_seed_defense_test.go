@@ -52,6 +52,7 @@ func TestAdoptScriptScrubsEveryExecSurface(t *testing.T) {
 	// all present, and no submodule command survives in either script.
 	for _, want := range []string{
 		"workspace_seed_fallback:", "seed_decline", "rev_submod_why",
+		"EMBEDDED", "embedded checkout",
 		"^160000 ", "ls-tree -r", "$cdir/modules", "ls-files -t",
 		"resolves to a directory", `find "$cdir/refs"`, `ref: `,
 		"SYMREF", "refs/remotes/origin/HEAD",
@@ -68,6 +69,7 @@ func TestAdoptScriptScrubsEveryExecSurface(t *testing.T) {
 	check := workspaceSeedCheckScript("/s", "https://github.com/acme/widgets.git")
 	for _, want := range []string{
 		"status --porcelain -uno", "$decline_kind $decline_why", "$cdir/modules",
+		"EMBEDDED", "ls-files --others -z",
 		"ls-files -s", "^160000 ", "HEAD:.gitmodules", "ls-files -t",
 		`find "$cdir/refs"`, `ref: `,
 		"$d/.git", "$gd/commondir", "objects/info/alternates", "$cdir/shallow",
@@ -416,6 +418,24 @@ func TestAdoptWorkspaceSeedDeclinesSubmoduleState(t *testing.T) {
 				writeFile(t, seed, ".gitmodules", "[submodule \"x\"]\n\tpath = x\n")
 			},
 			"a .gitmodules file",
+		},
+		{
+			// An untracked embedded checkout is a second .git the scrub
+			// never reaches — and archive would publish it as a gitlink
+			// whose contents no clone can fetch. ls-files --others lists
+			// it as the trailing-slash entry ls-files produces for a dir
+			// containing .git.
+			"embedded checkout",
+			func(t *testing.T, seed string) {
+				dep := filepath.Join(seed, "deps")
+				gitIn(t, seed, "init", "-q", "deps")
+				gitIn(t, dep, "config", "user.email", "t@t")
+				gitIn(t, dep, "config", "user.name", "t")
+				writeFile(t, dep, "file.txt", "x\n")
+				gitIn(t, dep, "add", "file.txt")
+				gitIn(t, dep, "commit", "-qm", "x")
+			},
+			"an embedded checkout",
 		},
 		{
 			// Skip-worktree bits outlive the scrub's removal of sparse
