@@ -106,10 +106,17 @@ type TreeLedger struct {
 // baseline horizon those claims were measured against: the residue check
 // and the spent amount must share one domain, so the window reaches back
 // to the oldest baseline any claim — earlier or current — used.
+//
+// Kids is the member's OWN reaped-children counter at its last live sample.
+// For a departed parent it is the only unambiguous evidence a descendant's
+// fold can have: if the parent reaped the child while both were sampled,
+// the parent's own counter grew by that CPU and the fold sits inside the
+// parent's own children-inclusive charge — no residue inference needed.
 type CarriedCPU struct {
 	CPU             time.Duration
 	Parent          TreeProcKey
 	ParentKids      time.Duration
+	Kids            time.Duration
 	Absorbed        bool
 	KidsClaimed     time.Duration
 	KidsClaimedBase time.Duration
@@ -276,6 +283,7 @@ func WorkspaceTreeCPU(snap map[int]Process, serverPID int, serverStartID uint64,
 				CPU:             m.CPU,
 				Parent:          parent,
 				ParentKids:      memberClock[parent].Kids,
+				Kids:            memberClock[key].Kids,
 				KidsClaimed:     ledger.Carried[key].KidsClaimed,
 				KidsClaimedBase: ledger.Carried[key].KidsClaimedBase,
 			}
@@ -297,14 +305,15 @@ func WorkspaceTreeCPU(snap map[int]Process, serverPID int, serverStartID uint64,
 		//     recycled pid answers differently), a reaped pid is gone. It
 		//     stays counted while it is only dead.
 		//   - A truly reaped member whose last-seen parent is itself a
-		//     departed member has no live counter to prove its fold against
-		//     — but the parent's own absorption transferred a
-		//     children-inclusive total that can hold the child (wait()
-		//     posts the parent's whole subtree total, not its last-seen
-		//     charge). Such a child claims against the parent's recorded
-		//     Residue — growth the parent's absorption proved beyond its
-		//     own charge — and is suppressed only while that residue still
-		//     has room.
+		//     departed member has no live counter to prove its fold against.
+		//     The departed parent's OWN reaped-children counter is the only
+		//     unambiguous evidence: if it grew by the child's CPU while both
+		//     were sampled, the child's fold sits inside the parent's own
+		//     children-inclusive charge — counted once wherever the parent
+		//     lands. A reap after the parent's last live sample has no
+		//     observable residue: unexplained growth in the live counter is
+		//     shared with children born and reaped inside the gap, so it is
+		//     UNKNOWN, not the descendant's transfer — the carry stands.
 		//   - A truly reaped member is suppressed only when its last-seen
 		//     parent is ALIVE and a FRESH reading of it proves the fold: the
 		//     member-loop parent clock can predate the wait() — a reap
@@ -328,7 +337,6 @@ func WorkspaceTreeCPU(snap map[int]Process, serverPID int, serverStartID uint64,
 		// entirely (a busy tree reading idle).
 		pending := map[TreeProcKey][]TreeProcKey{}
 		probeReads := map[TreeProcKey]ProcClock{}
-		var departed []TreeProcKey
 		for key, e := range ledger.Carried {
 			if _, live := memberIdx[key]; live || e.Absorbed {
 				continue
@@ -370,8 +378,27 @@ func WorkspaceTreeCPU(snap map[int]Process, serverPID int, serverStartID uint64,
 					continue
 				}
 			}
+			// The child's last-seen parent is DEPARTED: its fold is provably
+			// inside the parent's own carried charge only when the parent's
+			// own reaped-children counter grew by the child's CPU while both
+			// were still sampled — wait() posts into the parent's
+			// children-inclusive clock, which that entry already holds. A
+			// reap landing AFTER the parent's last live sample is
+			// unprovable postmortem: the live counter's residue is shared
+			// with children born and reaped inside the gap that were never
+			// sampled at all, and that ambiguity must read as UNKNOWN
+			// rather than as the descendant's transfer — a fold assumed
+			// transferred when init actually reaped the child silently
+			// authorizes idle suspension over real work. Unproven
+			// contributions stay carried: the sum errs upward, never below
+			// the work the tree still owns.
+			if pe, ok := ledger.Carried[e.Parent]; ok &&
+				pe.Kids-e.ParentKids >= e.CPU {
+				e.Absorbed = true
+				ledger.Carried[key] = e
+				continue
+			}
 			total += e.CPU
-			departed = append(departed, key)
 		}
 		// Settle each parent's fold budget. The member-loop reading holds
 		// memberClock Kids of reaped-child CPU; an absorbed child whose own
@@ -471,70 +498,24 @@ func WorkspaceTreeCPU(snap map[int]Process, serverPID int, serverStartID uint64,
 				ledger.Carried[parent] = pe
 			}
 		}
-		// Reconcile descendants of absorbed members against the same shared
-		// window: a child carried under a departed member whose fold was
-		// proven into a live counter may have ridden inside that
-		// transferred subtree total (a build waiting on its compiler before
-		// exiting posts the build's whole children-inclusive total into
-		// the reaper's charge — and each hop of a shell→make→submake chain
-		// carries the next). The only room such a fold could occupy is the
-		// counter's UNEXPLAINED growth — the window minus every claim
-		// already attributed to direct children, this sample or earlier —
-		// so the claim draws on the same KidsClaimed ledger: charging it
-		// against the parent's raw growth would let a SIBLING's fold stand
-		// in as the residue and silently lose a child that died under a
-		// different reaper. A pool that cannot cover the child leaves it
-		// carried — an unproven nested fold still counts once.
-		depSet := make(map[TreeProcKey]bool, len(departed))
-		for _, k := range departed {
-			depSet[k] = true
-		}
-		depDepth := func(key TreeProcKey) int {
-			// Parents ahead of their descendants: a child's chain-walk only
-			// climbs ABSORBED ancestors, so a hop settled inside this same
-			// pass must already be marked when the child reaches it.
-			n := 0
-			seen := map[TreeProcKey]bool{}
-			for cur := ledger.Carried[key].Parent; depSet[cur] && !seen[cur]; {
-				seen[cur] = true
-				n++
-				cur = ledger.Carried[cur].Parent
+		if len(remembered) > 0 {
+			// Expire remembered SIDs no snapshot process still carries: the
+			// retained-SID membership exists for orphans outliving their pane
+			// leader, so the moment the LAST carrier exits the number is dead
+			// — and Linux may hand it to an unrelated session whose CPU must
+			// never count as workspace work, pinning an idle sandbox awake
+			// indefinitely (#5571 W11). A carrier still in the snapshot —
+			// zombie included — keeps its SID: the session has not ended.
+			present := make(map[int]struct{}, len(snap))
+			for _, p := range snap {
+				if p.SID > 0 {
+					present[p.SID] = struct{}{}
+				}
 			}
-			return n
-		}
-		sort.SliceStable(departed, func(a, b int) bool {
-			return depDepth(departed[a]) < depDepth(departed[b])
-		})
-		for _, key := range departed {
-			e := ledger.Carried[key]
-			// Climb the chain of ABSORBED ancestors to the live counter
-			// their folds posted into — the transfer traverses as many
-			// ancestry edges as the exit chain is deep, so the proof is the
-			// TOP hop's pool, not the immediate grandparent's.
-			seen := map[TreeProcKey]bool{e.Parent: true}
-			for cur := e.Parent; ; {
-				pe, ok := ledger.Carried[cur]
-				if !ok || !pe.Absorbed {
-					break // the fold never traveled a counted counter
+			for sid := range remembered {
+				if _, ok := present[sid]; !ok {
+					delete(remembered, sid)
 				}
-				if _, live := memberClock[pe.Parent]; !live {
-					cur = pe.Parent
-					if !seen[cur] {
-						seen[cur] = true
-						continue
-					}
-					break
-				}
-				gc := memberClock[pe.Parent]
-				ge := ledger.Carried[pe.Parent]
-				if gc.Kids-ge.KidsClaimedBase-ge.KidsClaimed >= e.CPU {
-					ge.KidsClaimed += e.CPU
-					ledger.Carried[pe.Parent] = ge
-					e.Absorbed = true
-					ledger.Carried[key] = e
-					total -= e.CPU
-				}
-				break
 			}
 		}
 	}
