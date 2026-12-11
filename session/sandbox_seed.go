@@ -1,12 +1,15 @@
 package session
 
 import (
+	"errors"
 	"fmt"
 	"net/url"
+	"os"
 	"path/filepath"
 	"strings"
 	"time"
 
+	"github.com/sachiniyer/agent-factory/log"
 	"github.com/sachiniyer/agent-factory/session/git"
 )
 
@@ -325,6 +328,103 @@ func (e *seedFallbackError) Error() string {
 // hard failures.
 const workspaceSeedFallbackMarker = "workspace_seed_fallback:"
 
+// seedFromBundle streams spec.SeedBundlePath into the session dir and fetches
+// spec.SeedRefs from it as local refs of the cloned workspace (W7.9). A no-op
+// when no bundle was given, so every ordinary create is unchanged.
+func (w *sandboxWorkspace) seedFromBundle(timeout time.Duration) error {
+	if w.spec.SeedBundlePath == "" {
+		return nil
+	}
+	if len(w.spec.SeedRefs) == 0 {
+		return fmt.Errorf("seeding the remote workspace: a bundle was given with no refs to fetch")
+	}
+	f, err := os.Open(w.spec.SeedBundlePath)
+	if err != nil {
+		return fmt.Errorf("seeding the remote workspace: %w", err)
+	}
+	defer f.Close()
+	dst := w.SeedBundlePath()
+	if out, err := w.shell.Run(timeout, "cat > "+shellQuote(dst), f, true); err != nil {
+		return fmt.Errorf("streaming the seed bundle to the remote failed: %s: %w", strings.TrimSpace(string(out)), err)
+	}
+	args := make([]string, 0, len(w.spec.SeedRefs))
+	for _, ref := range w.spec.SeedRefs {
+		args = append(args, shellQuote(ref+":"+ref))
+	}
+	// git refuses to fetch into the branch a non-bare repo has checked out, and
+	// the clone has the origin's default branch checked out — the very branch a
+	// session working on it brings (#5685). When the clone's HEAD is born, detach
+	// HEAD first: the clone was made a moment ago and is clean, so this moves
+	// nothing on disk, and the session's worktree is created later by the
+	// agent-server on its own branch.
+	//
+	// An unborn HEAD (empty origin) needs the --update-head-ok spelling: git
+	// treats an unborn branch as occupied, so a plain fetch into it is refused
+	// outright. But that is NOT the "no checkout to protect" case an earlier
+	// comment claimed — if the seed brings the very branch HEAD is unborn on
+	// (the #5685 case), the fetch "borns" it: HEAD comes to point at the seeded
+	// commit while the index and worktree still reflect the empty pre-seed
+	// state, and the branch is left checked out in the clone's own tree. The
+	// downstream `git worktree add <branch>` (session/git/worktree_ops.go) is
+	// then refused with "'<branch>' is already used by worktree at
+	// '.../workspace'", and the staged deletions the stale index shows mean a
+	// later commit in the clone silently empties the branch. So after that
+	// fetch, apply the same detach + reset cleanup the born arm gets — but ONLY
+	// once HEAD is actually born: seeding a non-matching branch leaves HEAD
+	// unborn, where `checkout --detach` fails ("You are on a branch yet to be
+	// born") and the pre-seed state is already correct. `reset --hard` resyncs
+	// the index/worktree to the seeded commit, clearing the phantom staged
+	// deletions, and detaching frees the branch for the agent-server's later
+	// `worktree add`.
+	ws := shellQuote(w.WorkspacePath())
+	script := fmt.Sprintf(
+		"if git -C %[1]s rev-parse -q --verify HEAD >/dev/null; then git -C %[1]s checkout -q --detach && git -C %[1]s fetch %[2]s %[3]s; "+
+			"else git -C %[1]s fetch --update-head-ok %[2]s %[3]s && if git -C %[1]s rev-parse -q --verify HEAD >/dev/null; then git -C %[1]s checkout -q --detach && git -C %[1]s reset -q --hard; fi; "+
+			"fi && rm -f %[2]s",
+		ws, shellQuote(dst), strings.Join(args, " "))
+	if out, err := w.shell.Run(timeout, script, nil, true); err != nil {
+		return fmt.Errorf("seeding the remote workspace from the move bundle failed: %s: %w", strings.TrimSpace(string(out)), err)
+	}
+	return nil
+}
+
+// SeedBundlePath is where the seed bundle is staged inside the session dir.
+func (w *sandboxWorkspace) SeedBundlePath() string { return w.SessionDir + "/seed.bundle" }
+
+// provisionWorkspace gives the session its workspace: the adopted seed when
+// provision_cmd named one and it verifies, the cold clone otherwise — and
+// the cold clone TOO when the seed declines, since a seed is only an
+// optimisation: state af cannot cheaply prove safe never fails the provision
+// or gets sanitized piecemeal; it falls back with a one-line reason in the
+// log. The lease acquisition fact is carried either way, so the reap
+// releases only what this attempt actually claimed.
+func (p *sandboxProvisioner) provisionWorkspace(w *sandboxWorkspace) error {
+	if w.spec.WorkspaceSeed == "" {
+		return w.cloneWorkspace(sshProvisionStepTimeout, sshShortStepTimeout)
+	}
+	if err := w.adoptWorkspaceSeed(sshProvisionStepTimeout, sshShortStepTimeout); err != nil {
+		p.seedLeaseHeld = w.seedLeaseHeld
+		var fb *seedFallbackError
+		if !errors.As(err, &fb) {
+			return err
+		}
+		log.WarningLog.Printf("sandbox provision: %v", err)
+		return w.cloneWorkspace(sshProvisionStepTimeout, sshShortStepTimeout)
+	}
+	p.seedLeaseHeld = w.seedLeaseHeld
+	return nil
+}
+
+// WorkspacePath is the session workspace's location: the clone inside the
+// session directory, or the adopted seed's own path when provision_cmd named
+// one — the seed IS the workspace, not a staging area to copy out of.
+func (w *sandboxWorkspace) WorkspacePath() string {
+	if w.seedPath != "" {
+		return w.seedPath
+	}
+	return w.SessionDir + "/" + sshWorkspaceSubdir
+}
+
 // seedLeaseBranchOf is the branch this attempt's adoption lease names — the
 // session branch on a create, the archived one on a restore. Persisted in
 // the cleanup record so a restarted reap can still satisfy the lease's
@@ -337,6 +437,28 @@ func (p *sandboxProvisioner) seedLeaseBranchOf() string {
 		return p.spec.RestoreBranch
 	}
 	return p.spec.Branch
+}
+
+// seedLeaseReleaseScript is the reap's lease-release fragment, or "" when
+// nothing may be released. A seeded workspace's adoption lease survives the
+// session dir — it lives in the SEED's git dir — so a provision that failed
+// after the lease was claimed, or an agent-server that died before its own
+// cleanup ran, would leave the snapshot declining every later session. The
+// release is guarded by content — the file is removed only when it names
+// THIS session's branch — and by acquisition: only an attempt that actually
+// CLAIMED the lease may release it, or a same-named sibling refused at the
+// check or the adopt's noclobber could delete a live session's lease under
+// it mid-run. Best effort — the rm of the session dir remains the group's
+// answer.
+func (p *sandboxProvisioner) seedLeaseReleaseScript() string {
+	if p.spec.WorkspaceSeed == "" || !p.seedLeaseHeld {
+		return ""
+	}
+	lease := "\"$sgd\"/" + git.SeedLeaseFileName
+	return "; sgd=$(git -C " + shellQuote(p.spec.WorkspaceSeed) + " rev-parse --absolute-git-dir 2>/dev/null)" +
+		" && [ -f " + lease + " ]" +
+		" && [ \"$(cat " + lease + " 2>/dev/null)\" = " + shellQuote(p.seedLeaseBranchOf()) + " ]" +
+		" && rm -f " + lease + " || true"
 }
 
 // workspaceSeedFallbackReason extracts the marker's reason from an adopt

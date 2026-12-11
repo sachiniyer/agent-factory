@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"os"
 	"path/filepath"
 	"strings"
 	"time"
@@ -114,12 +113,8 @@ type sandboxWorkspace struct {
 	seedPath string
 
 	// seedLeaseHeld records whether THIS provision attempt claimed the
-	// seed's adoption lease — set when the adopt ran past its atomic claim
-	// (success, or a failure after the claim). A refused claim — the check's
-	// LEASED verdict, or the adopt's noclobber refusing — leaves it false,
-	// which is what keeps a same-named sibling's reap from deleting a live
-	// session's lease: the release guard must know acquisition, not just the
-	// branch name the file happens to print.
+	// seed's adoption lease — false when the claim was refused, so the reap
+	// never releases a lease another session holds.
 	seedLeaseHeld bool
 
 	// cloneCredential is the provision-time GitHub credential this workspace's
@@ -295,69 +290,6 @@ func (w *sandboxWorkspace) cloneWorkspace(cloneTimeout, shortTimeout time.Durati
 	}
 	return w.seedFromBundle(cloneTimeout)
 }
-
-// seedFromBundle streams spec.SeedBundlePath into the session dir and fetches
-// spec.SeedRefs from it as local refs of the cloned workspace (W7.9). A no-op
-// when no bundle was given, so every ordinary create is unchanged.
-func (w *sandboxWorkspace) seedFromBundle(timeout time.Duration) error {
-	if w.spec.SeedBundlePath == "" {
-		return nil
-	}
-	if len(w.spec.SeedRefs) == 0 {
-		return fmt.Errorf("seeding the remote workspace: a bundle was given with no refs to fetch")
-	}
-	f, err := os.Open(w.spec.SeedBundlePath)
-	if err != nil {
-		return fmt.Errorf("seeding the remote workspace: %w", err)
-	}
-	defer f.Close()
-	dst := w.SeedBundlePath()
-	if out, err := w.shell.Run(timeout, "cat > "+shellQuote(dst), f, true); err != nil {
-		return fmt.Errorf("streaming the seed bundle to the remote failed: %s: %w", strings.TrimSpace(string(out)), err)
-	}
-	args := make([]string, 0, len(w.spec.SeedRefs))
-	for _, ref := range w.spec.SeedRefs {
-		args = append(args, shellQuote(ref+":"+ref))
-	}
-	// git refuses to fetch into the branch a non-bare repo has checked out, and
-	// the clone has the origin's default branch checked out — the very branch a
-	// session working on it brings (#5685). When the clone's HEAD is born, detach
-	// HEAD first: the clone was made a moment ago and is clean, so this moves
-	// nothing on disk, and the session's worktree is created later by the
-	// agent-server on its own branch.
-	//
-	// An unborn HEAD (empty origin) needs the --update-head-ok spelling: git
-	// treats an unborn branch as occupied, so a plain fetch into it is refused
-	// outright. But that is NOT the "no checkout to protect" case an earlier
-	// comment claimed — if the seed brings the very branch HEAD is unborn on
-	// (the #5685 case), the fetch "borns" it: HEAD comes to point at the seeded
-	// commit while the index and worktree still reflect the empty pre-seed
-	// state, and the branch is left checked out in the clone's own tree. The
-	// downstream `git worktree add <branch>` (session/git/worktree_ops.go) is
-	// then refused with "'<branch>' is already used by worktree at
-	// '.../workspace'", and the staged deletions the stale index shows mean a
-	// later commit in the clone silently empties the branch. So after that
-	// fetch, apply the same detach + reset cleanup the born arm gets — but ONLY
-	// once HEAD is actually born: seeding a non-matching branch leaves HEAD
-	// unborn, where `checkout --detach` fails ("You are on a branch yet to be
-	// born") and the pre-seed state is already correct. `reset --hard` resyncs
-	// the index/worktree to the seeded commit, clearing the phantom staged
-	// deletions, and detaching frees the branch for the agent-server's later
-	// `worktree add`.
-	ws := shellQuote(w.WorkspacePath())
-	script := fmt.Sprintf(
-		"if git -C %[1]s rev-parse -q --verify HEAD >/dev/null; then git -C %[1]s checkout -q --detach && git -C %[1]s fetch %[2]s %[3]s; "+
-			"else git -C %[1]s fetch --update-head-ok %[2]s %[3]s && if git -C %[1]s rev-parse -q --verify HEAD >/dev/null; then git -C %[1]s checkout -q --detach && git -C %[1]s reset -q --hard; fi; "+
-			"fi && rm -f %[2]s",
-		ws, shellQuote(dst), strings.Join(args, " "))
-	if out, err := w.shell.Run(timeout, script, nil, true); err != nil {
-		return fmt.Errorf("seeding the remote workspace from the move bundle failed: %s: %w", strings.TrimSpace(string(out)), err)
-	}
-	return nil
-}
-
-// SeedBundlePath is where the seed bundle is staged inside the session dir.
-func (w *sandboxWorkspace) SeedBundlePath() string { return w.SessionDir + "/seed.bundle" }
 
 // fetchRestoreBranch materializes the archived session branch (pushed to origin
 // at archive time) as a LOCAL ref in the fresh clone, WITHOUT checking it out
@@ -921,15 +853,6 @@ func (w *sandboxWorkspace) readBanner(pollTimeout, pollInterval, stepTimeout tim
 	}
 }
 
-// WorkspacePath is the session workspace's location: the clone inside the
-// session directory, or the adopted seed's own path when provision_cmd named
-// one — the seed IS the workspace, not a staging area to copy out of.
-func (w *sandboxWorkspace) WorkspacePath() string {
-	if w.seedPath != "" {
-		return w.seedPath
-	}
-	return w.SessionDir + "/" + sshWorkspaceSubdir
-}
 func (w *sandboxWorkspace) AfPath() string     { return w.SessionDir + "/" + sshAfBinaryName }
 func (w *sandboxWorkspace) BannerPath() string { return w.SessionDir + "/" + sshBannerName }
 
