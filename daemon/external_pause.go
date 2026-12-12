@@ -149,6 +149,9 @@ func (m *Manager) settleHostWake(st *hostWakeState, err error) {
 	if errors.Is(err, session.ErrNoResumeCmd) {
 		return // nothing ran, so there is no edge to announce
 	}
+	// Here, with the pause gate released: the stamp's persist takes the repo start
+	// lock, which must never be waited for under the gate.
+	m.settleInterruptedRun(st.repoID, st.instance)
 	m.clearResumingAnnounce(st.repoID, st.instance)
 	m.publishSessionTransition(st.repoID, st.instance)
 }
@@ -194,6 +197,28 @@ func (m *Manager) startHostWake(repoID string, inst *session.Instance, kind host
 	}()
 }
 
+// exclusiveRebuild runs a woken host's transport rebuild under the session's
+// operation lock, so no kill, handoff or archive can commit during it. TryLock:
+// the wake holds the pause gate here, and the lock's owner may be waiting on that
+// gate. A busy session is left to its operation, and the next attempt retries.
+func (m *Manager) exclusiveRebuild(repoID string, inst *session.Instance) func(func() error) error {
+	key := daemonInstanceKey(repoID, inst.Title)
+	return func(rebuild func() error) error {
+		opLock := m.opLockFor(key)
+		if !opLock.TryLock() {
+			return errors.New("resume_cmd succeeded, but another operation is using the session, so its transport was not rebuilt")
+		}
+		defer opLock.Unlock()
+		m.mu.Lock()
+		current := m.instances[key] == inst
+		m.mu.Unlock()
+		if !current {
+			return fmt.Errorf("%w: the session was replaced first", session.ErrHostWakeNotRun)
+		}
+		return rebuild()
+	}
+}
+
 // wakeUnreachableHost answers a durable, unexplained outage of a hook session:
 // it tries resume_cmd in the background and reconnects if that woke the host.
 func (m *Manager) wakeUnreachableHost(repoID string, inst *session.Instance) {
@@ -201,7 +226,7 @@ func (m *Manager) wakeUnreachableHost(repoID string, inst *session.Instance) {
 		return
 	}
 	m.startHostWake(repoID, inst, hostWakeAutomatic, func(ctx context.Context) error {
-		return inst.WakeUnreachableHost(ctx, m.pauseMarkerPersist(repoID))
+		return inst.WakeUnreachableHost(ctx, m.pauseMarkerPersist(repoID), m.exclusiveRebuild(repoID, inst))
 	})
 }
 
@@ -236,7 +261,7 @@ func (m *Manager) startOwedReconnect(st *hostWakeState) {
 		if retry && m.reattachRow(st.rowKey, inst) == nil {
 			return nil
 		}
-		if err := inst.WakeUnreachableHost(ctx, m.pauseMarkerPersist(repoID)); err != nil {
+		if err := inst.WakeUnreachableHost(ctx, m.pauseMarkerPersist(repoID), m.exclusiveRebuild(repoID, inst)); err != nil {
 			return err
 		}
 		err := m.reattachRow(st.rowKey, inst)
@@ -344,7 +369,7 @@ func (m *Manager) manualRestoreLiveness(repoID, key string, inst *session.Instan
 	if !force && inst.HookRuntimeUnbound() {
 		err := m.runHostWake(context.Background(), repoID, inst, hostWakeOperator, func(ctx context.Context) error {
 			persist := m.pauseMarkerPersist(repoID)
-			if err := inst.WakeUnreachableHost(ctx, persist); err != nil {
+			if err := inst.WakeUnreachableHost(ctx, persist, nil); err != nil {
 				return err
 			}
 			m.installReattachPersists(repoID, key, inst)

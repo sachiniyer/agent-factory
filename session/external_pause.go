@@ -170,7 +170,12 @@ func (i *Instance) runHostResume(ctx context.Context, wake *hostWake, resumeCmd 
 // transport drops the client first, so the row carries the durable pause marker
 // until the rebuild succeeds. The marker is what keeps a half-rebuilt row from
 // reading as "never provisioned", and the next operation retries from it.
-func (i *Instance) WakeUnreachableHost(ctx context.Context, persist func(*Instance) error) error {
+//
+// exclusive, when set, runs that rebuild as the session's only operation, or
+// refuses to: a kill or a swap must not commit halfway through it. It is called
+// with the pause gate held, so it must not wait for an operation that may itself
+// be waiting on the gate.
+func (i *Instance) WakeUnreachableHost(ctx context.Context, persist func(*Instance) error, exclusive func(rebuild func() error) error) error {
 	resumeCmd, err := i.resumeCommand()
 	if err != nil {
 		return err
@@ -193,13 +198,13 @@ func (i *Instance) WakeUnreachableHost(ctx context.Context, persist func(*Instan
 	case !bound:
 		return nil
 	}
-	return i.reconnectWokenHost(wakeCtx, persist)
+	return i.reconnectWokenHost(wakeCtx, persist, exclusive)
 }
 
 // reconnectWokenHost proves a bound session's agent-server answers again after
 // resume_cmd, rebuilding the transport only when the host itself is reachable
 // and the agent-server on it is not.
-func (i *Instance) reconnectWokenHost(ctx context.Context, persist func(*Instance) error) error {
+func (i *Instance) reconnectWokenHost(ctx context.Context, persist func(*Instance) error, exclusive func(rebuild func() error) error) error {
 	if i.wokenHostAnswers(ctx) {
 		i.noteWokenHostReconnected()
 		return nil
@@ -215,6 +220,16 @@ func (i *Instance) reconnectWokenHost(ctx context.Context, persist func(*Instanc
 		// moment the path heals, so its transport must not be touched.
 		return fmt.Errorf("resume_cmd succeeded, but the host still does not answer over ssh: %w; af keeps re-dialing it", err)
 	}
+	rebuild := func() error { return i.rebuildWokenTransport(persist) }
+	if exclusive == nil {
+		return rebuild()
+	}
+	return exclusive(rebuild)
+}
+
+// rebuildWokenTransport replaces the transport of a host that answers ssh but
+// whose agent-server does not, behind the durable pause marker.
+func (i *Instance) rebuildWokenTransport(persist func(*Instance) error) error {
 	i.mu.Lock()
 	if i.userKilled {
 		i.mu.Unlock()

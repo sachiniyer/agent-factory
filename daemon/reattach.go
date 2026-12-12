@@ -95,14 +95,18 @@ func (m *Manager) reattachRow(key string, inst *session.Instance) error {
 	m.installReattachPersists(repoID, key, inst)
 	err = inst.ReattachSandbox()
 	inst.SettleAttentionAfterReattach()
-	// An adopted restart may have respawned the agent: the session already ended
-	// an in-flight task run (before observations resumed); the owning task's
-	// status is stamped here.
+	m.settleInterruptedRun(repoID, inst)
+	return err
+}
+
+// settleInterruptedRun stamps the owning task when a reattach adopted a restarted
+// agent-server. The restart may have respawned the agent, so the session already
+// ended its in-flight run, before observations resumed.
+func (m *Manager) settleInterruptedRun(repoID string, inst *session.Instance) {
 	if inst.ConsumeTaskRunInterrupted() {
 		stampTaskRunInterrupted(inst, m.taskRunPeerSnapshot())
 		m.persistInstance(repoID, inst)
 	}
-	return err
 }
 
 // installReattachPersists hands a reattach its two durable writers. The caller

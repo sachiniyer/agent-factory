@@ -1,12 +1,14 @@
 package daemon
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -292,4 +294,45 @@ func TestKillWithoutResumeCmdKeepsItsOwnError(t *testing.T) {
 	plain := errors.New("the agent-server did not answer")
 	assert.Equal(t, plain, m.retryKillAfterWake("repo", local, &killStage{}, plain))
 	assert.NoError(t, m.retryKillAfterWake("repo", local, &killStage{}, nil))
+}
+
+// A host that comes back without its agent-server gets a new one, which ends the
+// session's in-flight task run. The wake owes the task that news like any reattach.
+func TestHostWakeStampsTheTaskRunItInterrupted(t *testing.T) {
+	m, repoID, repoPath := newStatusTestManager(t)
+	seedCronTask(t, "task-wake", repoPath)
+	inst := registerTaskSpawnedSession(t, m, repoID, repoPath, "nightly", "task-wake")
+	stubTaskLifecycle(t, "task-wake", "")
+
+	err := m.runHostWake(t.Context(), repoID, inst, hostWakeOperator, func(context.Context) error {
+		require.NoError(t, inst.Transition(session.ObserveLiveness(session.LiveLost)))
+		require.NoError(t, inst.Transition(session.MarkRestoring()))
+		inst.MarkAgentRuntimeReplacedForTest(true)
+		return inst.Transition(session.ConfirmLive())
+	})
+	require.NoError(t, err)
+	require.False(t, inst.TaskRunActive())
+	assert.Equal(t, taskStatusAbortedRuntimeReplaced, lastRunStatus(t, "task-wake"))
+}
+
+func TestExclusiveRebuildHoldsTheSessionOrYields(t *testing.T) {
+	inst := &session.Instance{Title: "s"}
+	key := daemonInstanceKey("repo", "s")
+	m := &Manager{instances: map[string]*session.Instance{key: inst}, instanceOpLocks: map[string]*sync.Mutex{}}
+	lock := m.opLockFor(key)
+
+	ran := 0
+	require.NoError(t, m.exclusiveRebuild("repo", inst)(func() error {
+		ran++
+		assert.False(t, lock.TryLock(), "a kill cannot commit during the rebuild")
+		return nil
+	}))
+	require.True(t, lock.TryLock(), "the lock is released after it")
+	require.Error(t, m.exclusiveRebuild("repo", inst)(func() error { ran++; return nil }),
+		"it never waits: the holder may be waiting on the pause gate")
+	lock.Unlock()
+
+	m.instances[key] = &session.Instance{Title: "s"}
+	require.ErrorIs(t, m.exclusiveRebuild("repo", inst)(func() error { ran++; return nil }), session.ErrHostWakeNotRun)
+	assert.Equal(t, 1, ran)
 }

@@ -52,7 +52,7 @@ func TestWakeUnreachableHostRunsResumeCmdAndReconnects(t *testing.T) {
 	inst := fx.launchStyleInstance(t, srv)
 	inst.SetUnreachable(errors.New("dial: connection refused"))
 
-	require.NoError(t, inst.WakeUnreachableHost(t.Context(), nil))
+	require.NoError(t, inst.WakeUnreachableHost(t.Context(), nil, nil))
 
 	assert.Equal(t, 1, fx.runCount(t, "resume-ran.log"))
 	assert.False(t, inst.IsPaused(), "a host that answers again leaves no marker behind")
@@ -68,7 +68,7 @@ func TestWakeUnreachableHostFailureLeavesTheSessionAlone(t *testing.T) {
 	srv := sleepingServer(t, func() bool { return false })
 	inst := fx.launchStyleInstance(t, srv)
 
-	err := inst.WakeUnreachableHost(t.Context(), nil)
+	err := inst.WakeUnreachableHost(t.Context(), nil, nil)
 
 	var wakeErr *HostWakeError
 	require.ErrorAs(t, err, &wakeErr)
@@ -96,7 +96,7 @@ func TestWakeUnreachableHostStillSilentIsAnErrorNotALoss(t *testing.T) {
 	srv := sleepingServer(t, func() bool { return false })
 	inst := fx.launchStyleInstance(t, srv)
 
-	err := inst.WakeUnreachableHost(t.Context(), nil)
+	err := inst.WakeUnreachableHost(t.Context(), nil, nil)
 
 	require.Error(t, err)
 	assert.NotErrorIs(t, err, ErrHostWakeNotRun)
@@ -124,7 +124,7 @@ func TestWakeUnreachableHostLeavesTheTunnelWhenSSHIsSilent(t *testing.T) {
 	err := inst.WakeUnreachableHost(t.Context(), func(*Instance) error {
 		t.Error("nothing to persist: the transport was not touched")
 		return nil
-	})
+	}, nil)
 
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "still does not answer over ssh")
@@ -140,10 +140,10 @@ func TestHostWakeNeedsAHookSessionWithResumeCmd(t *testing.T) {
 	cfg := filepath.Join(fx.repo, ".agent-factory", "config.toml")
 	require.NoError(t, os.WriteFile(cfg, []byte(fmt.Sprintf(
 		"backend = \"hook\"\n\n[remote_hooks]\nlaunch_cmd = %q\ndelete_cmd = %q\n", fx.launch, fx.del)), 0o644))
-	require.ErrorIs(t, inst.WakeUnreachableHost(t.Context(), nil), ErrNoResumeCmd)
+	require.ErrorIs(t, inst.WakeUnreachableHost(t.Context(), nil, nil), ErrNoResumeCmd)
 
 	local := &Instance{Title: "local", backend: &LocalBackend{}}
-	require.ErrorIs(t, local.WakeUnreachableHost(t.Context(), nil), ErrNoResumeCmd)
+	require.ErrorIs(t, local.WakeUnreachableHost(t.Context(), nil, nil), ErrNoResumeCmd)
 }
 
 func TestHostWakeYieldsToAPauseInFlightAndToAPausedRow(t *testing.T) {
@@ -152,11 +152,11 @@ func TestHostWakeYieldsToAPauseInFlightAndToAPausedRow(t *testing.T) {
 	inst := fx.launchStyleInstance(t, srv)
 
 	inst.pauseGate = &pauseTransition{done: make(chan struct{})}
-	require.ErrorIs(t, inst.WakeUnreachableHost(t.Context(), nil), ErrHostWakeNotRun)
+	require.ErrorIs(t, inst.WakeUnreachableHost(t.Context(), nil, nil), ErrHostWakeNotRun)
 	inst.pauseGate = nil
 
 	inst.paused = &PausedData{Since: time.Now()}
-	require.ErrorIs(t, inst.WakeUnreachableHost(t.Context(), nil), ErrHostWakeNotRun,
+	require.ErrorIs(t, inst.WakeUnreachableHost(t.Context(), nil, nil), ErrHostWakeNotRun,
 		"a row af paused is EnsureRemoteAwake's")
 	assert.False(t, fx.ran(t, "resume-ran.log"))
 }
@@ -168,7 +168,7 @@ func TestTeardownStopsAnOutageWakeFirst(t *testing.T) {
 	_, srv := pauseWireServer(t)
 	inst := fx.launchStyleInstance(t, srv)
 	done := make(chan error, 1)
-	go func() { done <- inst.WakeUnreachableHost(context.Background(), nil) }()
+	go func() { done <- inst.WakeUnreachableHost(context.Background(), nil, nil) }()
 	require.Eventually(t, func() bool { return fx.ran(t, "resume-ran.log") }, 10*time.Second, 5*time.Millisecond)
 
 	start := time.Now()
@@ -234,7 +234,7 @@ func TestTunnelDiagnosticLeadsWithAFailedResume(t *testing.T) {
 	inst.backend.(*HookBackend).sandbox = sp
 	assert.Empty(t, sp.hostWakeFailureNote())
 
-	require.Error(t, inst.WakeUnreachableHost(t.Context(), nil))
+	require.Error(t, inst.WakeUnreachableHost(t.Context(), nil, nil))
 	assert.Contains(t, sp.hostWakeFailureNote(), "resume_cmd failed: exit status 1")
 
 	inst.agentObservationGeneration.Store(7)
@@ -274,8 +274,58 @@ func TestReloadedHookRowIsWokenAndReconnected(t *testing.T) {
 	require.Error(t, inst.ReconnectWokenRuntime(nil), "the host is asleep")
 	require.True(t, inst.HookRuntimeUnbound(), "a failed reconnect leaves the row as it was")
 
-	require.NoError(t, inst.WakeUnreachableHost(t.Context(), nil))
+	require.NoError(t, inst.WakeUnreachableHost(t.Context(), nil, nil))
 	require.NoError(t, inst.ReconnectWokenRuntime(nil))
 	assert.False(t, inst.HookRuntimeUnbound())
 	assert.False(t, fx.ran(t, "delete-ran.log"))
+}
+
+// wokenProvisionInstance is a provision_cmd-style session on a host that answers
+// ssh and, until the rebuild re-dials it, has no agent-server answering.
+func wokenProvisionInstance(t *testing.T, fx *pauseFixture) (*Instance, *sandboxProvisioner) {
+	t.Helper()
+	_, sp := reattachFixture(t, "")
+	inst := fx.launchStyleInstance(t, sleepingServer(t, func() bool { return false }))
+	inst.runtimeTeardown = func() error { return nil }
+	inst.backend.(*HookBackend).sandbox = sp
+	sp.runCommandFn = func(time.Duration, string, io.Reader, bool) ([]byte, error) { return nil, nil }
+	return inst, sp
+}
+
+func TestWokenHostRebuildIsExclusiveAndDurable(t *testing.T) {
+	shrinkHostWakeWait(t)
+	fx := newPauseFixture(t, "exit 0", "exit 0")
+	inst, _ := wokenProvisionInstance(t, fx)
+
+	var markers []bool
+	persist := func(i *Instance) error { markers = append(markers, i.ToInstanceData().Paused != nil); return nil }
+	entered := 0
+	require.NoError(t, inst.WakeUnreachableHost(t.Context(), persist, func(rebuild func() error) error {
+		entered++
+		assert.Empty(t, markers, "nothing is touched before the session is held")
+		return rebuild()
+	}))
+	assert.Equal(t, 1, entered)
+	require.NotEmpty(t, markers)
+	assert.True(t, markers[0], "the marker is durable before the client is dropped")
+	assert.False(t, markers[len(markers)-1])
+	assert.False(t, inst.IsPaused())
+	inst.mu.RLock()
+	defer inst.mu.RUnlock()
+	assert.NotNil(t, inst.remoteClient)
+}
+
+func TestWokenHostRebuildYieldsToAnotherOperation(t *testing.T) {
+	shrinkHostWakeWait(t)
+	fx := newPauseFixture(t, "exit 0", "exit 0")
+	inst, sp := wokenProvisionInstance(t, fx)
+	busy := errors.New("another operation is running")
+
+	err := inst.WakeUnreachableHost(t.Context(), nil, func(func() error) error { return busy })
+	require.ErrorIs(t, err, busy)
+	assert.False(t, inst.IsPaused())
+	assert.False(t, sp.paused, "the transport the operation is using was not cut")
+	inst.mu.RLock()
+	defer inst.mu.RUnlock()
+	assert.NotNil(t, inst.remoteClient)
 }

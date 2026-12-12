@@ -103,6 +103,11 @@ var backendReadersUnderLock = map[string]bool{
 	// binding): the ReattachSandbox shape, on the path that bypasses its
 	// paused-row refusal.
 	"reattachSandbox": true,
+	// HookRuntimeUnbound / setHostWakeFailureLocked (#8339) read i.backend under
+	// i.mu beside the fields they answer for: the unbound-runtime flags, and the
+	// wake failure mirrored onto that backend's transport.
+	"HookRuntimeUnbound":       true,
+	"setHostWakeFailureLocked": true,
 }
 
 // TestBackendFieldIsOnlyReadUnderLock is a source-level guard for #2096/#2165.

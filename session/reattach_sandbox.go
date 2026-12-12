@@ -470,6 +470,13 @@ func (i *Instance) restoreCallbackForReattach(p *sandboxProvisioner) string {
 		log.WarningLog.Printf("sandbox runtime: session %q: callback not restored on reattach: %v", i.Title, err)
 		return "the callback credential could not be restored after the restart: " + err.Error()
 	}
+	// A kill marks the row and then revokes. One that did both before the restore
+	// above would leave a killed session holding a live credential; one that marks
+	// the row after this check revokes after it too.
+	if i.UserKilled() {
+		creds.Revoke()
+		return "the session was killed while its callback credential was being restored"
+	}
 	return ""
 }
 
