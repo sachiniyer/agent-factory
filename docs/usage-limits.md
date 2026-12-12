@@ -591,8 +591,8 @@ credential read-only. Account selection must establish the selected identity
 or refuse the create; it never silently uses an ambient login.
 
 On an ssh session placed on a listed host (`--host <name>`), af syncs the account's
-credential files into that session's own directory on the host, writes refreshes
-back, and removes them at kill and archive; see
+credential files into that session's own directory on the host, keeps them in step
+with the registry, and removes them at kill and archive; see
 [Session-scoped account sync](backends.md#session-scoped-account-sync-listed-hosts).
 A `default_accounts` entry is applied the same way, and on a target that is not a
 listed host it is not applied (the session runs on the host's own credentials)
