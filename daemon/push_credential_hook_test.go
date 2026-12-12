@@ -275,6 +275,86 @@ func TestPushCredentialForProvision_RefusesTheGatesTheRouteApplies(t *testing.T)
 	}
 }
 
+// A refused callback mint (the daemon's sandbox callback endpoint is down —
+// the persistent startup bind failure) must NOT withhold the provision-time
+// clone token: the clone needs the GitHub credential regardless of the
+// callback's availability, and the degrade contract says a refused mint
+// produces a callback-less session, not a failed provision (#5571 W3.1,
+// #8267). The mint's refusal is tracked in mintRefused so the fetch can
+// distinguish it from a revocation, which still withholds the token.
+func TestPushCredentialForProvision_AnswersAfterARefusedMint(t *testing.T) {
+	pf := newPushFixture(t)
+	pf.licenseHooks(t, true)
+	const pendingID = "pending-hook-id"
+	pf.mgr.mu.Lock()
+	pf.mgr.pendingCreates[daemonInstanceKey(pf.repoA, "newbie")] = session.InstanceData{
+		ID: pendingID, Title: "newbie", Status: session.Loading, InFlightOp: session.OpCreating,
+		CreatedByOperator: true,
+		Worktree:          session.GitWorktreeData{RepoPath: pf.me.Path},
+	}
+	pf.mgr.mu.Unlock()
+
+	// The endpoint is down (startup bind failure). The mint refuses before
+	// touching the registry, recording the refusal.
+	_, err := pf.mgr.mintSandboxCallbackFenced(pf.mgr.sandboxTokens.invalidationCount(), pendingID)
+	require.Error(t, err)
+	assert.Empty(t, pf.mgr.sandboxTokens.refFor(pendingID), "a refused mint stores no ref")
+	assert.True(t, pf.mgr.sandboxTokens.mintWasRefused(pendingID),
+		"a refused mint must set the mintRefused record so the fetch can distinguish it from a revocation")
+
+	// The clone fetch still answers: the GitHub token is readable on the daemon
+	// box, independent of the callback's availability.
+	token, err := pf.fetch(t, pendingID, "https://github.com/owner/repo.git")
+	require.NoError(t, err)
+	assert.Equal(t, testPushToken, token)
+	assert.Equal(t, int32(1), pf.tokenReads.Load(), "the token was read once")
+}
+
+// The refused-mint allowance survives into the restore's re-provision path: a
+// tracked hook row whose mint refuses gets the clone token for its re-provision,
+// not a stalled refusal (#8267).
+func TestPushCredentialForProvision_AnswersAfterARefusedMintForARestore(t *testing.T) {
+	pf := newPushFixture(t)
+	pf.placeHook("me", "ref-me")
+	pf.licenseHooks(t, true)
+
+	// Clear the ref the fixture's mint set up, and mark the session as
+	// mint-refused — the state after a fresh mintSandboxCallbackFenced refuses.
+	pf.mgr.sandboxTokens.revoke(pf.me.ID)
+	_, err := pf.mgr.mintSandboxCallbackFenced(pf.mgr.sandboxTokens.invalidationCount(), pf.me.ID)
+	require.Error(t, err)
+	assert.True(t, pf.mgr.sandboxTokens.mintWasRefused(pf.me.ID))
+
+	// A restore's re-provision reaches the same clone while the row is still
+	// fenced: LiveLost + OpRestoring is the authorized in-flight reprovision.
+	pf.me.SetStatusForTest(session.Lost)
+	pf.me.SetInFlightOpForTest(session.OpRestoring)
+	token, err := pf.fetch(t, pf.me.ID, "https://github.com/owner/repo.git")
+	require.NoError(t, err, "an in-flight restore's re-provision must clone a private origin even when the mint refused")
+	assert.Equal(t, testPushToken, token)
+}
+
+// A REVOKED mint (not a refused one) still withholds the token: revoke clears
+// mintRefused, so the fetch distinguishes a teardown from an endpoint-down
+// refusal and refuses the revoked session (#8267).
+func TestPushCredentialForProvision_RefusesAfterARevokedMintNotARefusedOne(t *testing.T) {
+	pf := newPushFixture(t)
+	pf.placeHook("me", "ref-me")
+	pf.licenseHooks(t, true)
+
+	// The fixture minted a credential. Revoking it (a teardown) must NOT look
+	// like a refused mint: no mintRefused marker, so the fetch refuses.
+	pf.mgr.sandboxTokens.revoke(pf.me.ID)
+	assert.False(t, pf.mgr.sandboxTokens.mintWasRefused(pf.me.ID),
+		"a revocation must not leave the refused-mint marker")
+	token, err := pf.fetch(t, pf.me.ID, "https://github.com/owner/repo.git")
+	require.Error(t, err)
+	assert.Empty(t, token)
+	assert.Contains(t, err.Error(), refusePushNotLive,
+		"a revoked grant must still withhold — only a refused mint is allowed through")
+	assert.Zero(t, pf.tokenReads.Load(), "a revoked session must not read the token")
+}
+
 // A non-GitHub or non-https clone URL is refused the way the route refuses a
 // non-GitHub request.
 func TestPushCredentialForProvision_RefusesANonGitHubOrigin(t *testing.T) {

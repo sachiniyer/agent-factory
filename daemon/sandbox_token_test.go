@@ -181,6 +181,8 @@ func TestMintSandboxCallbackFenced_NeedsOnlyTheEndpoint(t *testing.T) {
 	assert.Contains(t, err.Error(), "sandbox callback endpoint is not running")
 	assert.Empty(t, m.sandboxTokens.bySession, "a refused mint must leave no credential behind")
 	assert.NotEmpty(t, m.callbackUnavailableReason(), "the picker must say what the create would")
+	assert.True(t, m.sandboxTokens.mintWasRefused("sess-a"),
+		"a refused mint must record the refusal so the provision-time clone fetch can distinguish it from a revocation")
 
 	m.setSandboxEndpointSocket("/tmp/af-home/sandbox-callback.sock")
 	assert.Empty(t, m.callbackUnavailableReason())
@@ -192,11 +194,43 @@ func TestMintSandboxCallbackFenced_NeedsOnlyTheEndpoint(t *testing.T) {
 	owner, ok := m.sandboxTokens.sessionFor(grant.Token)
 	require.True(t, ok)
 	assert.Equal(t, "sess-a", owner)
+	assert.False(t, m.sandboxTokens.mintWasRefused("sess-a"),
+		"a successful mint clears the refusal record")
+
+	// A revocation clears the refusal record too — a teardown is not a refusal:
+	// the fetch must not admit a revoked session.
+	m.sandboxTokens.revoke("sess-a")
+	assert.False(t, m.sandboxTokens.mintWasRefused("sess-a"),
+		"a revocation clears the refusal record, so the fetch withholds")
 
 	// Clearing the endpoint (daemon shutdown) refuses again.
 	m.setSandboxEndpointSocket("")
 	_, err = m.mintSandboxCallbackFenced(m.sandboxTokens.invalidationCount(), "sess-b")
 	require.Error(t, err)
+	assert.True(t, m.sandboxTokens.mintWasRefused("sess-b"),
+		"a refused mint records the refusal")
+}
+
+// A revocation clears the refusal marker even when the mint REFUSED and created
+// no bySession entry: revoke's !ok early return runs before the marker deletion
+// unless the deletion is hoisted above it. A teardown of a refused session must
+// not leave the marker set, or the fetch keeps treating the revoked session as
+// authorized (#8267).
+func TestRevoke_ClearsMintRefusedAfterARefusalNotASuccess(t *testing.T) {
+	m := &Manager{}
+
+	// Endpoint down: the mint refuses and records the refusal, leaving no
+	// bySession entry for revoke's lookup to find.
+	_, err := m.mintSandboxCallbackFenced(m.sandboxTokens.invalidationCount(), "sess-refused")
+	require.Error(t, err)
+	assert.True(t, m.sandboxTokens.mintWasRefused("sess-refused"))
+	assert.Empty(t, m.sandboxTokens.bySession, "a refused mint creates no credential")
+
+	// The teardown revoke must clear the refusal marker despite the !ok early
+	// return — a revoked session is a teardown, not a degrade.
+	m.sandboxTokens.revoke("sess-refused")
+	assert.False(t, m.sandboxTokens.mintWasRefused("sess-refused"),
+		"a revocation must clear a refused-mint marker even though no bySession entry exists for the early return to hit")
 }
 
 // admits reports only the gate's yes/no, for the tests that do not care which

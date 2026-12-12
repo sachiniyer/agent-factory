@@ -24,7 +24,11 @@ func (r *sandboxTokenRegistry) setRefForTest(sessionID, ref string) {
 	if r.refBySession == nil {
 		r.refBySession = map[string]string{}
 	}
+	if r.mintRefused == nil {
+		r.mintRefused = map[string]struct{}{}
+	}
 	r.refBySession[sessionID] = ref
+	delete(r.mintRefused, sessionID) // a fixture-set ref stands in for a successful mint
 }
 
 // ownForwards gives each session its own stand-in tunnel process group.

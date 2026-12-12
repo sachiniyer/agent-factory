@@ -70,6 +70,67 @@ func TestMintForProvision_AProvisionCmdHookMints(t *testing.T) {
 	assert.Nil(t, spec.PushCredentialSource)
 }
 
+// A refused mint must NOT drop the provision-time credential seam: the clone
+// needs the GitHub token regardless of the callback's availability, and the
+// degrade contract says a refused mint produces a callback-less session, not a
+// failed provision (#8267). Before the fix the seam was attached only on the
+// mint's success path, so a refused mint left it nil and the clone ran
+// unauthenticated — failing on a private HTTPS origin the feature exists to
+// serve.
+func TestMintForProvision_PreservesThePushSeamOnARefusedMint(t *testing.T) {
+	prev := hookUsesProvisionCmd
+	t.Cleanup(func() { hookUsesProvisionCmd = prev })
+	hookUsesProvisionCmd = func(string) bool { return true }
+
+	refusal := errors.New("refusing to give this sandbox a callback credential: the daemon's sandbox callback endpoint is not running")
+	src := &fakePushSource{fakeCreds: fakeCreds{mintErr: refusal}}
+
+	spec := ProvisionSpec{RepoRoot: "/repo"}
+	cred := mintForProvision(&spec, BackendHook, src)
+	assert.False(t, cred.Granted())
+	assert.Equal(t, refusal.Error(), cred.UnavailableReason,
+		"the degraded reason must be the refusal's own text — surfaces render it verbatim")
+	assert.Empty(t, spec.CallbackToken, "a refused mint leaves no callback")
+	assert.Empty(t, spec.CallbackURL)
+	assert.Same(t, src, spec.PushCredentialSource,
+		"the provision-time fetch seam must survive a refused mint so the clone can still authenticate a private origin")
+}
+
+// End-to-end through the session half: a refused mint leaves the spec with the
+// seam attached, so provisionCredential — which gates on the seam being non-nil —
+// still runs the fetch and fills the clone credential. This is the path that
+// was broken: the nil seam after a refusal meant the fetch never ran at all,
+// and the clone proceeded unauthenticated against a private origin.
+func TestProvisionCredential_FetchesAfterARefusedMint(t *testing.T) {
+	prev := hookUsesProvisionCmd
+	t.Cleanup(func() { hookUsesProvisionCmd = prev })
+	hookUsesProvisionCmd = func(string) bool { return true }
+
+	// The daemon's shape: the callback mint refuses (endpoint down), but the
+	// provision-time fetch still grants the GitHub token.
+	src := &fakePushSource{
+		fakeCreds: fakeCreds{mintErr: errors.New("endpoint down")},
+		pass:      stubCloneToken,
+	}
+	spec := ProvisionSpec{
+		RepoRoot:        "/repo",
+		CloneURL:        "https://github.com/owner/repo.git",
+		HookProvision:   true,
+		PushCredentials: true,
+	}
+	cred := mintForProvision(&spec, BackendHook, src)
+	require.False(t, cred.Granted(), "the mint refused")
+	require.NotNil(t, spec.PushCredentialSource, "the seam survives the refusal")
+
+	// The clone-time fetch runs despite the refused mint and fills its credential.
+	w := &sandboxWorkspace{spec: spec}
+	w.provisionCredential()
+	assert.Equal(t, stubCloneToken, w.cloneCredential,
+		"the clone credential must be fetched even when the callback mint refused so a private origin still clones")
+	assert.Equal(t, []string{"https://github.com/owner/repo.git"}, src.asked,
+		"the fetch is for the session's own origin, by construction")
+}
+
 // The fetch runs only for an opted-in hook provision, asks exactly once for the
 // session's own clone URL, and degrades to the unauthenticated clone on a
 // refusal.
