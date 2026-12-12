@@ -363,6 +363,14 @@ func TestAccountsAddJSONRegistrationOnlyAgreesWithList(t *testing.T) {
 		t.Fatalf("add and list disagree on registration_only for the same account: add=%v list=%v\nadd: %q\nlist: %q",
 			addEntry.RegistrationOnly, listEntries[0].RegistrationOnly, addOut, listOut)
 	}
+	// The refresh verdict must also agree: with no broker status set, both
+	// surfaces omit it (omitzero) via the shared builder. This guards the
+	// next field added to AccountEntry from escaping the way Refresh did
+	// (#8340).
+	if addEntry.Refresh != listEntries[0].Refresh {
+		t.Fatalf("add and list disagree on refresh for the same account: add=%+v list=%+v\nadd: %q\nlist: %q",
+			addEntry.Refresh, listEntries[0].Refresh, addOut, listOut)
+	}
 }
 
 // TestAccountsAddJSONReportsRegistrationOnlyForUnprovenAgent is the case that
