@@ -2064,8 +2064,9 @@ apply. What the opt-in grants instead:
 
 - **Anything in the live sandbox can use your GitHub authority for that
   session's own origin.** The credential arrives per use over the session's af
-  callback (or, for the provision-time clone, through the ssh channel af itself
-  is running). While the session is live, every process inside the sandbox —
+  callback (or, for the cold clone, or a `workspace_seed` adopt's
+  `git fetch origin`, through the ssh channel af itself is running). While the
+  session is live, every process inside the sandbox —
   the agent, its hooks, anything it spawned — can ask for the credential the
   same way the session does. Opt in only a project whose hook sandbox you trust
   with your GitHub login for its repository.
@@ -2090,7 +2091,8 @@ apply. What the opt-in grants instead:
   unchanged.)
 - **The clone is covered.** `af`'s own provision-time clone of a private https
   GitHub origin is lent the credential straight from the daemon — no callback,
-  no disk, no argv.
+  no disk, no argv. With `workspace_seed`, the adopt's `git fetch origin`
+  against the repointed `origin` is too (same credential path).
 - **`launch_cmd` hook sessions are not covered.** That contract hands the
   transport and workspace to the hook script, so af neither clones nor wires
   the callback into it.
