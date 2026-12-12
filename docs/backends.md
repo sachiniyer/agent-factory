@@ -1727,8 +1727,10 @@ config, so the host's own login is neither read nor replaced.
   is refused, logged, and never reaches a sibling session (devin's file, in which
   nothing rotates, must decode to the registry copy exactly: every optional key
   its format defines redirects the key or devin's updater, so an added one is
-  refused too, and the same check guards its last write-back at teardown) — and the host must
-  still hold the live send licence, so a host taken off the list keeps a
+  refused too); the same check guards every credential's last write-back at
+  teardown, and the write-back on handoff `--account`'s outgoing-account path
+  (#8287) — and the host must still hold the live send licence, so a host taken
+  off the list keeps a
   reachable, removable scope but commits nothing and is sent nothing new. The
   push is
   conditional and lossless: the host moves each destination aside, re-proves
