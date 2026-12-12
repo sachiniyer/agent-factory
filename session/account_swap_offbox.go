@@ -707,6 +707,9 @@ func (i *Instance) recordOffBoxAccount(name, agent string, automatic bool, progr
 	i.Account = name
 	i.accountAgent = agent
 	i.accountAutoSelected = automatic
+	// The broker's verdict is about the account the row just left (#8340); the
+	// next broker pass says what it knows about the incoming one.
+	i.setAccountRefreshLocked("")
 	// A usage-limit wall belongs to the account that hit it, and this is the
 	// moment the row stops being that account (#7799): the record-clear
 	// checkpoint that follows writes the incoming account durably, so nothing
