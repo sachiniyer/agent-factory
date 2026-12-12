@@ -298,6 +298,120 @@ func TestHookRunnerScrubsJSONEscapedInjectedValuesFromCapturedOutput(t *testing.
 	assert.Contains(t, suffix, hookOutputRedaction)
 }
 
+// The JSON traversal scrubs decoded string leaves, but a member name decoded
+// from an escape spelling (\u0031\u00323 -> 123) is not a leaf: it carries the
+// secret though no string value does, and SetEscapeHTML(false) re-emits it
+// verbatim as literal secret bytes. The post-encode scrub in
+// redactHookJSONDocument catches it after re-encode — so a hook that
+// serializes a map keyed by something containing the credential (a URL with
+// ?api_key=…, a cache/profile entry keyed by the token) cannot persist it
+// through an escape spelling, however the serializer shaped the escape.
+// Before the post-encode scrub, every row below leaked the decoded secret
+// as a member name in the outer document.
+func TestRedactHookOutputTokensScrubsJSONEscapedInjectedSecretAsMemberName(t *testing.T) {
+	tests := []struct {
+		name   string
+		secret string
+		output string
+	}{
+		{
+			name:   "digit escape as top-level member name",
+			secret: "sk-l1ve-abc123",
+			output: `{"sk-l1ve-abc\u0031\u00323":"rotated","error":"boom"}`,
+		},
+		{
+			name:   "digit escape as nested member name",
+			secret: "sk-l1ve-abc123",
+			output: `{"error":{"sk-l1ve-abc\u0031\u00323":"rotated"}}`,
+		},
+		{
+			name:   "Go json.Marshal HTML-escape of ampersand in a member name",
+			secret: "tok&en123",
+			output: `{"tok\u0026en123":"v"}`,
+		},
+		{
+			name:   "Python ensure_ascii non-ASCII escape in a member name",
+			secret: "sk-l1ve-übc123",
+			output: `{"sk-l1ve-\u00fcbc123":"v"}`,
+		},
+		{
+			name:   "digit escape as member name alongside a token field",
+			secret: "sk-l1ve-abc123",
+			output: `{"sk-l1ve-abc\u0031\u00323":"rotated","error":"boom","token":"endpoint-token-9f4c2e"}`,
+		},
+		{
+			name:   "escaped secret as a substring of a member name",
+			secret: "sk-l1ve-abc123",
+			output: `{"key=sk-l1ve-abc\u0031\u00323&extra":"v"}`,
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			injected := []remoteenv.Var{
+				{Entry: remoteenv.Entry{Name: "PROV_SECRET", Source: remoteenv.SourceFile}, Value: test.secret},
+			}
+
+			// Simulate the production pipeline: the byte scrub runs first over
+			// the raw stream (it misses every escaped spelling), then the JSON
+			// token policy + injected-value scrub runs on the byte-scrubbed
+			// output.
+			byteScrubbed := redactHookInjectedValues([]byte(test.output), injected)
+			redacted := redactHookOutputTokens(string(byteScrubbed), injected)
+
+			assert.NotContains(t, redacted, test.secret,
+				"the decoded secret must not survive as a member name in the persisted output")
+			assert.Contains(t, redacted, hookOutputRedaction,
+				"a scrubbed member name must leave the marker, not silence")
+		})
+	}
+}
+
+// The exact reproduction from the bug report: an escaped secret as a top-level
+// member name in the outer document. Before the post-encode scrub, the pipeline
+// produced `{"error":"boom","sk-l1ve-abc123":"rotated"}` — secret in plaintext.
+// After the fix, the decoded key is re-emitted and then scrubbed by the
+// post-encode pass, leaving the redaction marker in its place. The non-secret
+// sibling key and the value under the leaked key both stay readable, pinning
+// that the fix redacts precisely rather than failing closed wholesale.
+func TestRedactHookOutputTokensScrubsEscapedSecretAsTopLevelMemberName(t *testing.T) {
+	const secret = "sk-l1ve-abc123"
+	injected := []remoteenv.Var{
+		{Entry: remoteenv.Entry{Name: "PROV_SECRET", Source: remoteenv.SourceFile}, Value: secret},
+	}
+
+	// The serializer escaped `1` and `2` as \u0031 and \u0032, so the byte scrub
+	// shares no bytes with the decoded secret and passes through untouched.
+	byteScrubbed := redactHookInjectedValues([]byte(`{"sk-l1ve-abc\u0031\u00323":"rotated","error":"boom"}`), injected)
+	redacted := redactHookOutputTokens(string(byteScrubbed), injected)
+
+	assert.Equal(t, `{"error":"boom","[REDACTED]":"rotated"}`, redacted,
+		"an escaped member name that decodes to the secret must be redacted after re-encode")
+	assert.NotContains(t, redacted, secret)
+}
+
+// A literal (unescaped) secret as a member name is already caught by the raw
+// byte scrub (the first boundary). The post-encode scrub must not regress this
+// case: it should remain redacted, not double-replaced or corrupted.
+func TestRedactHookOutputTokensScrubsLiteralSecretAsMemberName(t *testing.T) {
+	const secret = "sk-l1ve-abc123"
+	injected := []remoteenv.Var{
+		{Entry: remoteenv.Entry{Name: "PROV_SECRET", Source: remoteenv.SourceFile}, Value: secret},
+	}
+
+	// No escape spelling: the byte scrub catches the secret directly, so the
+	// key is already [REDACTED] when the JSON parser sees it; the re-encoder
+	// sorts [REDACTED] (0x5B) before `error` (0x65), unlike the escaped case
+	// where the decoded key sorts after `error` and the post-encode scrub
+	// replaces it in place.
+	byteScrubbed := redactHookInjectedValues([]byte(`{"sk-l1ve-abc123":"rotated","error":"boom"}`), injected)
+	redacted := redactHookOutputTokens(string(byteScrubbed), injected)
+
+	assert.Equal(t, `{"[REDACTED]":"rotated","error":"boom"}`, redacted,
+		"a literal member name caught by the byte scrub must stay redacted after the JSON boundary")
+	assert.NotContains(t, redacted, secret)
+}
+
 // The same end-to-end pipeline for the Go json.Marshal spelling: the secret
 // contains an ampersand, which Go's encoder escapes as \u0026.
 func TestHookRunnerScrubsGoMarshalEscapedInjectedValuesFromCapturedOutput(t *testing.T) {
@@ -315,4 +429,49 @@ func TestHookRunnerScrubsGoMarshalEscapedInjectedValuesFromCapturedOutput(t *tes
 	assert.NotContains(t, redacted, `p@ss\u0026word`)
 	assert.Contains(t, redacted, "provider rejected")
 	assert.Contains(t, redacted, hookOutputRedaction)
+}
+
+// The exploit scenario from the bug report: a hook script emits well-formed JSON
+// whose serializer escaped the secret's bytes in a member NAME position
+// (\u0031\u00323 for "123"). The byte scrub misses the escaped spelling, so the
+// JSON boundary's post-encode scrub must catch the decoded key after re-encode.
+// This exercises the production order — CombinedDiagnostic (byte scrub) then
+// redactHookOutputTokens (JSON boundary) then hookOutputSuffix (error
+// formatter) — verifying both the diagnostic copy and the error suffix.
+func TestHookRunnerScrubsJSONEscapedInjectedSecretAsMemberName(t *testing.T) {
+	const secret = "sk-l1ve-abc123"
+	// The script echoes valid JSON with the secret in its python-ensure_ascii
+	// spelling (\u0031, \u0032 for "1", "2") as a member NAME — the byte scrub
+	// cannot match it.
+	script := filepath.Join(t.TempDir(), "hook.sh")
+	require.NoError(t, os.WriteFile(script, []byte("#!/bin/sh\n"+
+		`echo '{"sk-l1ve-abc\u0031\u00323":"rotated","error":"boom"}'`+"\n"), 0o700))
+
+	out, _, err := runHookScriptWithResolvedEnvironment(time.Minute, script, "", nil, nil,
+		[]remoteenv.Var{{Entry: remoteenv.Entry{Name: "PROV_SECRET", Source: remoteenv.SourceFile}, Value: secret}})
+	require.NoError(t, err)
+
+	// Raw streams keep the escaped spelling — they are protocol, not diagnostics.
+	assert.Contains(t, string(out.Stdout), `\u0031`,
+		"the raw stream carries the escaped spelling the byte scrub sees")
+
+	// The diagnostic copy goes through the full pipeline: byte scrub
+	// (misses the escaped spelling) then the JSON token policy with the
+	// injected-value post-encode scrub (decodes the key and catches the
+	// secret after re-encode).
+	diag := string(out.CombinedDiagnostic())
+	redacted := redactHookOutputTokens(diag, out.injected)
+	assert.NotContains(t, redacted, secret,
+		"the decoded secret must not survive as a member name in the persisted diagnostic")
+	assert.Contains(t, redacted, hookOutputRedaction)
+	// The non-secret sibling and the value under the leaked key stay readable.
+	assert.Contains(t, redacted, "boom")
+	assert.Contains(t, redacted, "rotated")
+
+	// The error-suffix formatter (hookOutputSuffix) is the production entry
+	// point that renders the diagnostic into a returned error; verify it too.
+	suffix := hookOutputSuffix(out.CombinedDiagnostic(), out.injected)
+	assert.NotContains(t, suffix, secret,
+		"the error suffix must not contain the decoded secret as a member name")
+	assert.Contains(t, suffix, hookOutputRedaction)
 }

@@ -89,7 +89,20 @@ func redactHookJSONDocument(document string, injected []remoteenv.Var) (string, 
 		// invariant ever changes rather than returning the original token.
 		return hookOutputRedaction, true
 	}
-	return strings.TrimSuffix(buf.String(), "\n"), true
+	encoded := strings.TrimSuffix(buf.String(), "\n")
+	// The traversal scrubs decoded string leaves, but member names are not
+	// leaves: a key decoded from an escape spelling (\u0031\u00323 -> 123)
+	// carries the secret though no string leaf does, and SetEscapeHTML(false)
+	// re-emits it verbatim. Scrub the re-encoded bytes against the injected
+	// set so the outer document's escape-spelled member names are caught after
+	// decode — the same scrub the nested-serialized-string branch applies to
+	// its re-encoded bytes (#8362 follow-up: escaped member names survived
+	// both boundaries because the raw-stream scrub can only match literal
+	// bytes and the traversal never compared keys to the injected set).
+	if len(injected) > 0 {
+		encoded = string(remoteenv.ScrubInjectedValues([]byte(encoded), injected))
+	}
+	return encoded, true
 }
 
 func decodeHookJSONDocument(document string) (any, bool) {
@@ -180,8 +193,10 @@ func redactHookJSONValue(value any, injected []remoteenv.Var) (any, bool) {
 		// The recursive redact scrubbed injected values in the string leaves it
 		// parsed; member names are not leaves, so a name spelled like an
 		// injected secret (or an injected value appearing inside a member name)
-		// survives the recursive scrub. Catch it now against the re-encoded
-		// bytes, the same way the raw-stream scrub does for the outer document.
+		// survives the recursive scrub. redactHookJSONDocument now scrubs the
+		// re-encoded bytes for exactly this case, so the scrub below is a
+		// defense-in-depth passthrough: it costs nothing, and the guarantee is
+		// security-critical.
 		changed := redacted != value
 		if len(injected) > 0 {
 			if scrubbed := string(remoteenv.ScrubInjectedValues([]byte(redacted), injected)); scrubbed != redacted {
