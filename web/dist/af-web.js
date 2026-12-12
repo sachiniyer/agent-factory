@@ -6883,12 +6883,18 @@ function setupHookFailedText(s) {
   const note = s.setup_hook_failed?.trim() ?? "";
   return note === "" ? "" : SETUP_HOOK_FAILED_PREFIX + note;
 }
+var ACCOUNT_REFRESH_PREFIX = "af account ";
+function accountRefreshText(s) {
+  const note = s.account_refresh?.trim() ?? "";
+  return note === "" ? "" : ACCOUNT_REFRESH_PREFIX + note;
+}
 function sessionWarningText(s) {
   return [
     archiveWarningText(s),
     callbackUnavailableText(s),
     agentConfigSkippedText(s),
-    setupHookFailedText(s)
+    setupHookFailedText(s),
+    accountRefreshText(s)
   ].filter((t) => t !== "").join(" \xB7 ");
 }
 function limitBadgePrefix(s) {
@@ -7093,7 +7099,7 @@ function isMutationOutcomeUncertain(e) {
   return isMutationCommittedError(e) || !(e instanceof ApiError) || !e.daemonRejected;
 }
 var CLIENT_VERSION_HEADER = "X-AF-Client-Version";
-var CLIENT_VERSION = "ad5f7afba4d6";
+var CLIENT_VERSION = "809d85831df1";
 async function af(method, body, token2, signal) {
   const headers = {
     "Content-Type": "application/json",
@@ -13407,7 +13413,7 @@ function openAccountLogin(opts) {
   const note = h(
     "p",
     { class: "af-assistant-note" },
-    `Running ${login.program} on the daemon host with this account's credential directory. af never reads the credential. The pane prints a URL and a device code \xB7 sign in on any device, then paste the code back here.`
+    `Running ${login.program} on the daemon host with this account's credential directory. af never handles your sign-in. The pane prints a URL and a device code \xB7 sign in on any device, then paste the code back here.`
   );
   const termHost2 = h("div", { class: "af-assistant-term" });
   const body = h("div", { class: "af-assistant-body" }, note, termHost2);

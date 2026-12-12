@@ -738,6 +738,15 @@ type InstanceData struct {
 	// failure is still true after a restart, so the row keeps saying so until
 	// a later provision replaces the note. Additive + omitempty.
 	SetupHookFailed string `json:"setup_hook_failed,omitempty"`
+	// AccountRefresh is the daemon credential broker's verdict on the
+	// session's synced claude or codex account when it needs attention
+	// (#8340) — "refresh failed: …", "login required: …" or "refresh
+	// unsupported: …" — and empty while the account refreshes cleanly, or the
+	// session is not an off-box scope of a rotating account. Projection-only
+	// like Parent: derived by the broker loop every minute and scrubbed by
+	// ForStorage, so a verdict the account has since recovered from can never
+	// persist and read back as current. Additive + omitempty.
+	AccountRefresh string `json:"account_refresh,omitempty"`
 	// RemoteEnv is the name+source record of the operator env variables this
 	// session's provision injected (#8236) — `af sessions get` and `af doctor`
 	// show exactly this: a name and whether its value came from the daemon's

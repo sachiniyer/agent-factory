@@ -564,6 +564,7 @@ func (i *Instance) recordHandoffSwapLocked(target, effectiveAgent string, crossA
 			i.Account = ""
 			i.accountAgent = ""
 			i.accountAutoSelected = false
+			i.setAccountRefreshLocked("")
 			i.touchLocked()
 		}
 	}

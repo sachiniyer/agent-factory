@@ -746,16 +746,32 @@ export function setupHookFailedText(s: SessionData): string {
   return note === "" ? "" : SETUP_HOOK_FAILED_PREFIX + note;
 }
 
+/** The cross-surface phrase every surface renders before the credential
+ *  broker's verdict on a session's synced account (#8340). The verdict starts
+ *  with its own label, so the line reads "af account refresh failed: …".
+ *  Mirrors session.AccountRefreshPrefix. */
+export const ACCOUNT_REFRESH_PREFIX = "af account ";
+
+/** The daemon-projected broker verdict, rendered under the shared prefix. ""
+ *  means the account refreshes cleanly (or the session has none the daemon
+ *  refreshes). */
+export function accountRefreshText(s: SessionData): string {
+  const note = s.account_refresh?.trim() ?? "";
+  return note === "" ? "" : ACCOUNT_REFRESH_PREFIX + note;
+}
+
 /** Every session-level notice the persistent pane banner carries — the
  *  incomplete-archive warning, the callback-absence advisory, the skipped
- *  agent-config list, and the setup-hook failure note — joined so a row
- *  carrying several cannot drop one. "" means there is nothing to show. */
+ *  agent-config list, the setup-hook failure note, and the account-refresh
+ *  verdict — joined so a row carrying several cannot drop one. "" means there
+ *  is nothing to show. */
 export function sessionWarningText(s: SessionData): string {
   return [
     archiveWarningText(s),
     callbackUnavailableText(s),
     agentConfigSkippedText(s),
     setupHookFailedText(s),
+    accountRefreshText(s),
   ]
     .filter((t) => t !== "")
     .join(" · ");

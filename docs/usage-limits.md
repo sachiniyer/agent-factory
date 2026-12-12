@@ -572,6 +572,11 @@ account backs at least one such session, paused ones included:
 | `login required: …` | The provider no longer accepts the refresh token. Run `af accounts login <agent> <name>`; the verdict holds until the credential file changes. |
 | `refresh unsupported: …` | The daemon cannot refresh this login: an unknown file format, claude on macOS (its live login is in the Keychain), or codex with `cli_auth_credentials_store` other than `file`. |
 
+Each off-box session on the account shows the same verdict as a warning line in
+the TUI rail and the web banner — `af account refresh failed: …`,
+`af account login required: …` — and `af sessions get --json` carries it as
+`account_refresh`. It clears within a minute of the refresh recovering.
+
 A verdict is shown only while it still describes the credential file the account
 holds. When the last off-box session on an account ends, the daemon stops
 refreshing it, with no final refresh, and local sessions refresh the login

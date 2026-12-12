@@ -132,6 +132,7 @@ func (r *InstanceRenderer) Render(i *session.Instance, _ int, selected bool, has
 	callbackWarning := i.CallbackUnavailable()
 	agentConfigSkipped := i.AgentConfigSkipped()
 	setupHookFailed := i.SetupHookFailed()
+	accountRefresh := i.AccountRefresh()
 	arrow := nonExpandableArrow
 	if Expandable(i) {
 		if expanded {
@@ -580,6 +581,12 @@ func (r *InstanceRenderer) Render(i *session.Instance, _ int, selected bool, has
 		// Same cross-surface contract again (#6667): the row names the failed
 		// setup_commands entry and the retained output log.
 		warningTexts = append(warningTexts, session.SetupHookFailedPrefix+setupHookFailed)
+	}
+	if accountRefresh != "" {
+		// Same contract (#8340): the broker's verdict on the session's synced
+		// account — "af account refresh failed: …", "af account login
+		// required: …" — before the off-box copy's access token runs out.
+		warningTexts = append(warningTexts, session.AccountRefreshPrefix+accountRefresh)
 	}
 	if len(warningTexts) == 0 {
 		if description != "" {

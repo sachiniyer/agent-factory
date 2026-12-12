@@ -22,6 +22,56 @@ func (i *Instance) tabDataLocked(tab *Tab) TabData {
 	return td
 }
 
+// tabsIntoDataLocked projects the whole tab roster into data: the ordered tabs,
+// the staged-but-undrained rows, and the cleanup handles of tabs already removed.
+// Caller holds i.mu.
+func (i *Instance) tabsIntoDataLocked(data *InstanceData) {
+	// Persist each tab so the full local agent+shell tab list survives a restart
+	// (Sachin's hard requirement for #930): on reload FromInstanceData restores
+	// each local tab's tmux session by its exact persisted name. An off-box
+	// session's fixed Agent tab has no daemon-side tmux, so it serializes with an
+	// empty TmuxName and is re-seeded when the AgentServer is launched.
+	// Staged-but-undrained rows are persisted in their OWN field. A sandbox recovery
+	// that fails BEFORE Launch leaves them only in pendingMetadataTabs, and both
+	// failure paths persist whatever this returns — so dropping them loses the tab
+	// permanently. Appending them to Tabs is equally wrong: Tabs reserves index 0
+	// for the agent, and a failed recovery leaves it empty, so a staged web tab
+	// would land in that slot (#3062).
+	data.PendingTabs = append(data.PendingTabs, i.pendingMetadataTabs...)
+	for _, tab := range i.Tabs {
+		data.Tabs = append(data.Tabs, i.tabDataLocked(tab))
+	}
+	// An archived off-box row is inert, but the web rail still renders its
+	// metadata-only tabs as restore placeholders. After a daemon restart those
+	// rows live in pendingMetadataTabs, outside the ordered roster by design; make
+	// them visible only in the snapshot projection, behind an implicit agent row.
+	// ForStorage restores snapshotStorageTabs before writing instances.json, so
+	// durability keeps using PendingTabs and never reintroduces the index-0 bug.
+	if len(i.pendingMetadataTabs) > 0 {
+		data.snapshotTabsProjected = true
+		data.snapshotStorageTabs = data.Tabs
+		data.Tabs = append([]TabData(nil), data.Tabs...)
+		if len(data.Tabs) == 0 {
+			data.Tabs = append(data.Tabs, TabData{Name: "agent", Kind: TabKindAgent})
+		}
+		for _, td := range i.pendingMetadataTabs {
+			if !isRestorableRow(td) {
+				data.Tabs = append(data.Tabs, td)
+			}
+		}
+	}
+
+	// Cleanup handles for tabs whose roster removal is durable but whose tmux
+	// teardown was never confirmed (#2669). Projected alongside Tabs, and from the
+	// same critical section, so a snapshot can never show a tab as both gone and
+	// untracked: whichever side of the close the read lands on, exactly one of the
+	// two lists names the tmux session.
+	if len(i.pendingTabCleanup) > 0 {
+		data.PendingTabCleanup = append([]TabCleanupData(nil), i.pendingTabCleanup...)
+	}
+	data.PendingRemoteTabClose = i.remoteCloseDataLocked()
+}
+
 // TabsData projects the instance's tab roster as TabData rows — the same shape
 // ToInstanceData serializes, agent tab at index 0 — so a peer can consume the
 // roster without the rest of the instance record. It is the /v1/agent/tabs
