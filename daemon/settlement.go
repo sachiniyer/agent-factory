@@ -143,11 +143,20 @@ func (m *Manager) persistRuntimeReplacement(repoID, title string, instance *sess
 	}
 }
 
+// testHookRecordSettlementWrite runs at the top of recordSettlementWrite,
+// before it takes the global manager lock m.mu — the exact point the row-write
+// leaf contract (rowWriteLockForRepo) covers: that lock is the innermost lock and
+// must never be held while acquiring another daemon lock. Tests pin the caller
+// here to probe whether the row-write lock has been released first. No-op in
+// production.
+var testHookRecordSettlementWrite = func() {}
+
 // recordSettlementWrite keeps a failed whole-row write eligible for poll retry,
 // or retires an older obligation when a later whole-row write subsumes it. Every
 // production caller invokes it before releasing the repo start lock that ordered
 // the corresponding write, so completion scheduling cannot invert those facts.
 func (m *Manager) recordSettlementWrite(repoID, key string, instance *session.Instance, err error) {
+	testHookRecordSettlementWrite()
 	owedKey := stableSessionKey(repoID, instance)
 	m.mu.Lock()
 	if err != nil {
