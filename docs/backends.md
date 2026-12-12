@@ -21,7 +21,9 @@ reaches the workspace's own `127.0.0.1:<port>` through the agent-server's port
 relay over the session's existing connection, so the tab shows the dev server
 running inside the sandbox, never a daemon-host port. Plain HTTP external URLs
 cannot be framed by the HTTPS web UI. Admitted remote web tabs
-can be closed, renamed, and reordered like local web tabs.
+can be closed, renamed, and reordered like local web tabs. A docs tab needs
+nothing from the workspace — it edits a proposal in the daemon's own store —
+so it is admitted on every backend.
 
 | Backend | Where the agent runs | Selected with |
 |---------|----------------------|---------------|
