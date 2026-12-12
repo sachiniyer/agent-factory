@@ -1818,7 +1818,10 @@ config, so the host's own login is neither read nor replaced.
   approval prompts still appear unless the codex command itself opts out —
   `--dangerously-bypass-hook-trust` skips the review, `-a never` (or
   `--dangerously-bypass-approvals-and-sandbox`) the prompts — which you set with
-  `program_overrides.codex`; af never adds either. While one of those screens is
+  `program_overrides.codex`; af never adds either. An account-scoped session
+  accepts those flags and few others: see
+  [Run unattended on an account](usage-limits.md#run-unattended-on-an-account)
+  for a working command. While one of those screens is
   up, af holds prompt delivery and sends no key: a send is refused with the
   reason, and a create whose prompt cannot be delivered fails with it.
 

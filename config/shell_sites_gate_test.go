@@ -310,6 +310,11 @@ var shellSiteRegistry = map[string][]classifiedSite{
 		note: "the same -c/--config spellings, matched as text so resumeProgram can step past " +
 			"codex's global options to the subcommand slot (#5238)",
 	}},
+	"internal/sessionenv/account_launch_proof.go:<file scope>": {{
+		class: notAShell,
+		note: "codexStartupArguments — the `-c check_for_update_on_startup=false` words af puts on a codex launch, " +
+			"compared as text so an account refusal does not blame them on the user (#8382)",
+	}},
 	"proposal/git.go:gitConfigArgs": {{
 		class: notAShell,
 		note:  "`git -c <key>=<value>` — git's config flag, paired with the fixed literals of gitFixedConfig",

@@ -129,7 +129,8 @@ func (t *TmuxSession) agentProgramExe() string {
 // rather than leaving a false one: an account-scoped launch is then refused, which
 // is the honest outcome, and it is unreachable for any command the guard would have
 // accepted anyway — a program carrying the user's own flags is unprovable with or
-// without this.
+// without this, except the closed set the guard allows (#8382), and those the
+// insertion fallback below describes af's words around.
 func (t *TmuxSession) rewriteProgramCmdByAf(rewrite func(string) string) {
 	t.programMu.Lock()
 	defer t.programMu.Unlock()

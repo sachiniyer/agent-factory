@@ -1,6 +1,9 @@
 package sessionenv
 
 import (
+	"path/filepath"
+	"slices"
+
 	"mvdan.cc/sh/v3/syntax"
 
 	"github.com/sachiniyer/agent-factory/internal/envcommand"
@@ -79,10 +82,16 @@ func GeneratedArgsBetween(base, final string) ([]string, bool) {
 // account-scoped resume refused, the pane dead.
 //
 // The claim it certifies is narrower than a generic diff, on purpose. It answers
-// yes only when EVERY word of base after the executable is already declared —
-// so the inserted block lands among words af authored — and the rewrite is a
-// pure insertion: a contiguous block of new words with every base word kept, in
-// order. The merged declaration then still enumerates the whole final command.
+// yes only when EVERY word of base after the executable is already declared or
+// is one of the closed set of arguments a user may give an account-scoped agent
+// (accountAllowedArguments, #8382) — so the inserted block lands among words af
+// authored, or beside complete user flags — and the rewrite is a pure insertion:
+// a contiguous block of new words with every base word kept, in order.
+//
+// The merged declaration enumerates af's words ONLY. The user's allowed flags
+// are never added to it, so they stay recognisable to the account boundary as
+// the user's: `codex --sandbox read-only` becoming `codex -c k=v --sandbox
+// read-only` declares `-c k=v` and nothing more.
 //
 // "The executable" is the real agent's word, located the way the account
 // boundary locates it: after a stripped `exec` builtin, or at the command
@@ -117,47 +126,51 @@ func GeneratedArgsByInsertion(base, final string, declared []string) ([]string, 
 	if !ok || len(finalWords) <= len(baseWords) {
 		return nil, false
 	}
-	// Everything up through the executable is not negotiable, and every
-	// post-executable word of base must be a declared one — an insertion among
-	// USER words is unprovable the same way the extension path already treats
-	// them.
+	// Everything up through the executable is not negotiable.
 	for i := 0; i <= execIdx; i++ {
 		if finalWords[i] != baseWords[i] {
 			return nil, false
 		}
 	}
-	if len(baseWords)-execIdx-1 != len(declared) {
-		return nil, false
-	}
-	for i, want := range declared {
-		if baseWords[execIdx+1+i] != want {
-			return nil, false
+	// Every post-executable word of base must be a declared one or part of an
+	// allowed user argument — an insertion among any other USER words is
+	// unprovable the same way the extension path already treats them. The user's
+	// words must survive verbatim at both ends of final, which leaves af's own
+	// block between them.
+	agent := filepath.Base(baseWords[execIdx])
+	baseArgs, finalArgs := baseWords[execIdx+1:], finalWords[execIdx+1:]
+	for _, start := range declaredBlockStarts(agent, baseArgs, declared) {
+		before, after := baseArgs[:start], baseArgs[start+len(declared):]
+		if len(before)+len(after) > len(finalArgs) ||
+			!slices.Equal(finalArgs[:len(before)], before) ||
+			!slices.Equal(finalArgs[len(finalArgs)-len(after):], after) {
+			continue
+		}
+		if merged, ok := spliceDeclaredArgs(declared, finalArgs[len(before):len(finalArgs)-len(after)]); ok {
+			return merged, true
 		}
 	}
-	// The insertion point is the first divergence after the executable; every
-	// base word after it must survive verbatim as final's tail (insertion only —
-	// a rewrite that also replaces or drops words is not describable this way).
-	p := execIdx + 1
-	for p < len(baseWords) && baseWords[p] == finalWords[p] {
+	return nil, false
+}
+
+// spliceDeclaredArgs reports block — af's words in the rewritten command — when
+// it is declared plus one contiguous, non-empty insertion. The insertion point
+// is the first divergence; every declared word after it must survive verbatim
+// as block's tail (insertion only — a rewrite that also replaces or drops words
+// is not describable this way).
+func spliceDeclaredArgs(declared, block []string) ([]string, bool) {
+	if len(block) <= len(declared) {
+		return nil, false
+	}
+	p := 0
+	for p < len(declared) && declared[p] == block[p] {
 		p++
 	}
-	tail := len(baseWords) - p
-	for i := 0; i < tail; i++ {
-		if finalWords[len(finalWords)-tail+i] != baseWords[p+i] {
-			return nil, false
-		}
-	}
-	inserted := finalWords[p : len(finalWords)-tail]
-	if len(inserted) == 0 {
+	tail := declared[p:]
+	if !slices.Equal(block[len(block)-len(tail):], tail) {
 		return nil, false
 	}
-	// Splice the inserted block into the declaration at the point it landed:
-	// declared[:p-execIdx-1] are the base words before the gap, the rest after.
-	out := make([]string, 0, len(declared)+len(inserted))
-	out = append(out, declared[:p-execIdx-1]...)
-	out = append(out, inserted...)
-	out = append(out, declared[p-execIdx-1:]...)
-	return out, true
+	return slices.Clone(block), true
 }
 
 // commandExecutableIndex returns the index of the command's executable word —

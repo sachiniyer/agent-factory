@@ -74,6 +74,23 @@ func TestRewriteProgramCmdByAf_KeepsTheDeclarationInStepWithResume(t *testing.T)
 			agent:     "codex",
 			wantAdded: "--last",
 		},
+		{
+			// The user's own allowed flags follow af's block, so the splice lands
+			// between the two: a real insertion, whose declaration must still hold
+			// af's words alone (#8382).
+			name:      "codex splices resume --last ahead of the user's allowed flags",
+			program:   "codex -c check_for_update_on_startup=false --dangerously-bypass-approvals-and-sandbox --dangerously-bypass-hook-trust",
+			declared:  []string{"-c", "check_for_update_on_startup=false"},
+			agent:     "codex",
+			wantAdded: "resume --last --dangerously-bypass-approvals-and-sandbox",
+		},
+		{
+			name:      "claude appends --continue after the user's allowed flag",
+			program:   "claude --permission-mode plan --plugin-dir /p",
+			declared:  []string{"--plugin-dir", "/p"},
+			agent:     "claude",
+			wantAdded: "--plugin-dir /p --continue",
+		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			session := &TmuxSession{program: test.program, generatedArgs: test.declared}

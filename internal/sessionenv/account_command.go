@@ -108,68 +108,25 @@ func callOverridesName(call *syntax.CallExpr, proof commandProof) (overrides, pr
 	if !callIsLiteral(call) {
 		return false, false
 	}
-	// Bare name, and NO ARGUMENTS. An agent's own flags can redirect its identity
-	// as effectively as the environment can: codex documents
+	// Bare name, and no argument af cannot account for. An agent's own flags can
+	// redirect its identity as effectively as the environment can: codex documents
 	// `-c cli_auth_credentials_store="keyring"`, which makes it ignore the account
 	// directory's auth.json and use the machine-wide keyring instead, and claude's
-	// help points at --settings for auth. Enumerating those per agent is the same
-	// losing game as enumerating shell forms, one layer down, so a scoped
-	// invocation carries no arguments at all (#2983 review).
-	// af's OWN generated arguments are removed here, by PROVENANCE rather than by
-	// shape (#3083). What remains must still satisfy the no-arguments rule below
-	// unchanged — this widens what af can prove about its own output, not what the
-	// rule accepts from anywhere else.
-	words, ok := stripGeneratedArgs(words, proof.generated)
+	// help points at --settings for auth. Hunting those per agent is the same
+	// losing game as enumerating shell forms, one layer down (#2983 review), so the
+	// rule proves good shapes instead: the words af declared it authored on this
+	// launch (#3083), and a closed table of arguments read in the agent's source
+	// and found to touch only approvals and sandboxing (#8382). Everything else is
+	// refused. accountArgumentsProven is that rule, shared with the env branch.
+	args, ok := literalCommandArgs(words)
 	if !ok {
 		return false, false
 	}
-	if len(words) == 1 {
-		if executable, ok := literalShellWord(words[0]); ok && executableIsAgent(executable, proof.agent, proof.trustedExecutable) {
-			return false, true
-		}
+	if accountArgumentsProven(proof.agent, args[1:], proof.generated) &&
+		executableIsAgent(args[0], proof.agent, proof.trustedExecutable) {
+		return false, true
 	}
 	return false, false
-}
-
-// stripGeneratedArgs removes the launcher's declared trailing argument words and
-// reports whether the command ended in exactly them.
-//
-// EXACT, POSITIONAL, and ANCHORED TO THE END — three properties that together are
-// what makes this provenance instead of an allowlist:
-//
-//   - Exact: each word is compared whole against the value the launcher generated
-//     on THIS launch — a specific uuid, a specific plugin directory. A repository
-//     writing `--session-id` into program_overrides does not match, because it
-//     cannot know the uuid. Matching the FLAG NAME instead would be the allowlist
-//     this guard exists to avoid, and would accept any value including one that
-//     redirects identity.
-//   - Positional: order is fixed, so nothing can be reordered to slip an extra
-//     word between two declared ones.
-//   - Anchored, with the COUNT required to match: the command must be the agent
-//     plus these words and nothing else. Merely "contains" or "ends with" would
-//     leave room for an argument in front of them.
-//
-// Every word must also be a shell LITERAL. callIsLiteral has already established
-// that for the whole call, so this is the narrower restatement that survives if
-// that check ever moves: a word whose text matches after expansion is not the
-// word af generated.
-func stripGeneratedArgs(words []*syntax.Word, generated []string) ([]*syntax.Word, bool) {
-	if len(generated) == 0 {
-		return words, true
-	}
-	// The executable plus exactly the declared words. Anything else is unprovable,
-	// including FEWER words than declared: that means the command is not the one the
-	// launcher described, so its description does not apply to it.
-	if len(words) != len(generated)+1 {
-		return nil, false
-	}
-	for idx, want := range generated {
-		got, ok := literalShellWord(words[idx+1])
-		if !ok || got != want {
-			return nil, false
-		}
-	}
-	return words[:1], true
 }
 
 // envOverridesName decides an `env` wrapper through envcommand.Parse, the
@@ -219,30 +176,23 @@ func envOverridesName(args []*syntax.Word, proof commandProof) (overrides, prova
 		return false, true
 	}
 	// env leaves the root alone, so the decision belongs to whatever it runs.
-	// The SAME no-argument rule as a direct invocation. Checking only the command
+	// The SAME argument rule as a direct invocation. Checking only the command
 	// operand let `env codex -c 'cli_auth_credentials_store="keyring"'` through,
 	// which makes Codex ignore the account's auth.json — the exact bypass the
 	// direct branch already refuses, reached one wrapper over (#2983 review).
-	// NOTHING between `env` and the command, and nothing after it. Requiring the
-	// command to be the only operand closes the whole option surface rather than
-	// the options I happen to have modelled: --ignore-signal is accepted by Parse
-	// without becoming a Mutation, and an ignored disposition SURVIVES exec — so
-	// the agent could ignore teardown signals and keep running with the selected
-	// account after af and tmux believe the session ended. Enumerating signal
-	// options would be the fifth grammar this guard tried to enumerate; this is
-	// the last one it needs (#2983 review).
-	// The command operand plus exactly af's declared generated words, and nothing
-	// else — the same provenance rule the direct branch applies, so `env` does not
-	// become the wrapper that reaches a laxer version of it (#3083).
-	if invocation.CommandIndex != 0 || len(literals) != len(proof.generated)+1 {
+	// NOTHING between `env` and the command. Requiring the command to be env's
+	// first operand closes the whole option surface rather than the options I
+	// happen to have modelled: --ignore-signal is accepted by Parse without
+	// becoming a Mutation, and an ignored disposition SURVIVES exec — so the agent
+	// could ignore teardown signals and keep running with the selected account
+	// after af and tmux believe the session ended. Enumerating signal options
+	// would be the fifth grammar this guard tried to enumerate; this is the last
+	// one it needs (#2983 review).
+	if invocation.CommandIndex != 0 {
 		return false, false
 	}
-	for idx, want := range proof.generated {
-		if literals[idx+1] != want {
-			return false, false
-		}
-	}
-	if executableIsAgent(literals[invocation.CommandIndex], proof.agent, proof.trustedExecutable) {
+	if accountArgumentsProven(proof.agent, literals[1:], proof.generated) &&
+		executableIsAgent(literals[0], proof.agent, proof.trustedExecutable) {
 		return false, true
 	}
 	return false, false
