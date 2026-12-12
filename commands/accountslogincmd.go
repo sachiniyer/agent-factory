@@ -56,8 +56,8 @@ file, by checking that it exists, never by reading it.
   af accounts login codex work
   af accounts login claude personal
 
-af never reads, stores, or forwards the credential. It sets one variable and runs
-the agent's own flow:
+The login itself never reads, stores, or forwards the credential. It sets one
+variable and runs the agent's own flow:
 
   claude → claude auth login · codex → codex login --device-auth · gemini → gemini
 

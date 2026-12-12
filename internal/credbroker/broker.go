@@ -221,7 +221,7 @@ func (b *Broker) Tick(ctx context.Context, acct Account) Result {
 	if expiry.Sub(now) > Lead {
 		st := prev
 		st.State, st.Message, st.Failures = StateOK, "", 0
-		st.NextAttemptAt, st.CredentialVersion = time.Time{}, ""
+		st.NextAttemptAt, st.CredentialVersion = time.Time{}, version
 		st.AccessExpiresAt = expiry
 		return b.record(acct, prev, st, OutcomeIdle)
 	}
@@ -284,7 +284,7 @@ func (b *Broker) refresh(ctx context.Context, acct Account, prev Status, path, v
 	if err := commitCredential(acct, path, version, next); err != nil {
 		return b.record(acct, prev, b.failure(prev, now, version, err.Error()), OutcomeFailed)
 	}
-	st := Status{State: StateOK, LastSuccessAt: b.now(), AccessExpiresAt: expiry}
+	st := Status{State: StateOK, LastSuccessAt: b.now(), AccessExpiresAt: expiry, CredentialVersion: digest(next)}
 	return b.record(acct, prev, st, OutcomeRefreshed)
 }
 

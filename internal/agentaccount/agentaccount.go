@@ -1,6 +1,9 @@
 // Package agentaccount owns where an agent account's credentials live and how a
 // session's account is chosen. It never reads, writes, or transports the
-// credential itself (#3051).
+// credential itself (#3051). The parts of af that do are named: the off-box
+// account sync carries an account to a session's own scope on a listed host or
+// hook sandbox, and internal/credbroker refreshes a claude or codex account
+// while such a scope carries it (#8340).
 package agentaccount
 
 import (

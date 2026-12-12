@@ -45,6 +45,8 @@ var accountsJSONFlag bool
 // definition cannot drift from itself.
 type accountEntry = daemon.AccountEntry
 
+type accountRefresh = daemon.AccountRefresh
+
 // accountsFlagError routes a flag-parse failure through the same {data,error}
 // envelope as every other failure in this group.
 //
@@ -77,9 +79,11 @@ var accountsCmd = &cobra.Command{
 	Long: `Prepare the credential directories a session can later be scoped to.
 
 An account is one of an agent's logged-in identities, held as a directory the
-agent CLI treats as its home. af never reads, stores, or forwards the credential
-itself — it decides which directory a session sees, and the agent's own login
-flow puts the material there.
+agent CLI treats as its home. af never logs in for you: the agent's own login
+flow puts the credential there, and af decides which directory a session sees.
+af touches the credential itself in two cases only, both described below: it
+copies an account into a session's own directory on a listed host, and the
+daemon refreshes a claude or codex account while such a session carries it.
 
 add creates that directory and prints its path · login runs the agent's own login
 flow against it · list shows what is registered.
@@ -122,14 +126,24 @@ Account-scoped sessions need tmux 3.2 or newer and run on the local backend, the
 session placed on a host in the global host list (--host <name>). On a listed host
 af syncs the session's account — its credential files, plus any files the
 operator lists in ` + "`sandbox_agent_config`" + ` — into that session's own directory on
-the host, never the remote user's global agent config, writes refreshes back,
-and removes it when the session is killed or archived. A default
+the host, never the remote user's global agent config, keeps it in step with
+the registry, and removes it when the session is killed or archived. A default
 account (default_accounts) is applied the same way; on a target that is not a listed
 host it is not applied, and the session runs on the host's own credentials. An
 explicit --account on such a target is refused, naming the remedy. af refuses rather
 than falling back, because a fallback would run on the ambient account while
 reporting the one you asked for. Sessions on one host share its ssh user, so they can
 read each other's synced credentials.
+
+claude and codex replace their refresh token on every refresh and revoke the
+login when a used one comes back, so two copies that can refresh log each other
+out. While a claude or codex account backs a session on a listed host (or a hook
+sandbox opted in with hook_credentials.agent), that host gets a copy with no
+refresh token, and the daemon refreshes the account 30 minutes before its access
+token expires, with the agent's own token request. af accounts list shows when
+that needs attention (refresh failed, login required). When the last such
+session ends, the daemon stops refreshing it and local sessions refresh it
+themselves again.
 
 sandbox and hook targets cannot be listed, so they refuse an explicit account. docker
 bind-MOUNTS the directory, so account writes land in your real account. ` +
@@ -338,6 +352,12 @@ var accountsListCmd = &cobra.Command{
 	Long: `List the registered accounts, for one agent or for every agent that
 supports account scoping.
 
+For a claude or codex account the daemon refreshes (it backs a session on a
+listed host or a hook sandbox), a last column says when the refresh needs
+attention: "refresh failed: …", "login required: …" or "refresh unsupported: …".
+--json carries the verdict under "refresh", healthy ones included, with its
+times.
+
 An agent absent from this list is one whose credential relocation af has not
 verified, not one that is merely unconfigured — af reports unsupported rather
 than accepting a selection that would silently do nothing.`,
@@ -386,18 +406,11 @@ than accepting a selection that would silently do nothing.`,
 			}
 			registrationOnly := sessionenv.AccountRegistrationOnly(agent)
 			for _, name := range names {
-				dir, err := agentaccount.Dir(home, agent, name)
+				entry, err := daemon.AccountEntryFor(home, agent, name, registrationOnly)
 				if err != nil {
 					return jsonWrapError(cmd, accountsJSONFlag, err)
 				}
-				loggedIn, err := agentaccount.LoggedIn(home, agent, name)
-				if err != nil {
-					return jsonWrapError(cmd, accountsJSONFlag, err)
-				}
-				entries = append(entries, accountEntry{
-					Agent: agent, Name: name, Dir: dir,
-					RegistrationOnly: registrationOnly, LoggedIn: loggedIn,
-				})
+				entries = append(entries, entry)
 			}
 		}
 		sort.Slice(entries, func(i, j int) bool {
@@ -428,6 +441,11 @@ than accepting a selection that would silently do nothing.`,
 			if entry.RegistrationOnly {
 				row += "\t" + sessionenv.AccountRegistrationOnlyMarker
 			}
+			// The daemon's refresh verdict is appended the same way, and only
+			// when it is news: a healthy brokered login adds nothing (#8340).
+			if note := accountRefreshNote(entry.Refresh); note != "" {
+				row += "\t" + note
+			}
 			fmt.Fprintln(cmd.OutOrStdout(), row)
 			if _, seen := noted[entry.Agent]; seen {
 				continue
@@ -452,6 +470,15 @@ func init() {
 	accountsCmd.SetFlagErrorFunc(accountsFlagError)
 	accountsCmd.AddCommand(accountsAddCmd)
 	accountsCmd.AddCommand(accountsListCmd)
+}
+
+// accountRefreshNote is the refresh column of the human listing: the broker's
+// summary when its verdict is anything but ok, "" otherwise.
+func accountRefreshNote(r accountRefresh) string {
+	if r.State == "" || r.State == "ok" {
+		return ""
+	}
+	return r.Summary
 }
 
 // accountLoginStateLabel renders an account's logged-in state for the human

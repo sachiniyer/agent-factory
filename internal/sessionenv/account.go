@@ -9,9 +9,11 @@ import (
 // Account is a per-session credential scope: exactly one of an agent's logged-in
 // identities, held as a directory the agent CLI treats as its home.
 //
-// af never reads, stores, or forwards the secret itself. It decides which
-// directory a session can see, and the agent's own login flow put the material
-// there. A provider changing its token format costs this nothing.
+// Selecting an account never reads, stores, or forwards the secret. It decides
+// which directory a session can see, and the agent's own login flow put the
+// material there. A provider changing its token format costs this nothing. (The
+// off-box sync and the daemon's credential broker, internal/credbroker, are
+// where af does handle a credential, #8340.)
 type Account struct {
 	Agent string
 	Name  string

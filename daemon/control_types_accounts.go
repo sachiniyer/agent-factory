@@ -1,5 +1,7 @@
 package daemon
 
+import "time"
+
 // The accounts wire plane (#3384/#3385).
 //
 // Split out of control_types.go, which had reached the 1000-line production
@@ -52,6 +54,27 @@ type AccountEntry struct {
 	//
 	// Always emitted, for the same reason as RegistrationOnly.
 	LoggedIn bool `json:"logged_in"`
+	// Refresh is the daemon credential broker's verdict on this account's login
+	// (#8340): set only for a claude or codex account the broker has refreshed
+	// or tried to while the account backed an off-box scope, and only while
+	// that verdict still describes the credential file the account holds now
+	// (credbroker.Current). Omitted otherwise. It is a verdict, never material:
+	// a state, a summary that names an HTTP status or an OAuth error code at
+	// most, and times.
+	Refresh AccountRefresh `json:"refresh,omitzero"`
+}
+
+// AccountRefresh is AccountEntry's broker verdict. State is one of ok,
+// refresh_failed, login_required or unsupported — or unknown when af could not
+// read the broker's status file; Summary is the one line every surface renders
+// for it ("refresh failed: …", "login required: …").
+type AccountRefresh struct {
+	State           string    `json:"state"`
+	Summary         string    `json:"summary"`
+	LastAttemptAt   time.Time `json:"last_attempt_at,omitzero"`
+	LastSuccessAt   time.Time `json:"last_success_at,omitzero"`
+	AccessExpiresAt time.Time `json:"access_expires_at,omitzero"`
+	NextAttemptAt   time.Time `json:"next_attempt_at,omitzero"`
 }
 
 // ListAccountsRequest reads the registered accounts on the DAEMON's host, which

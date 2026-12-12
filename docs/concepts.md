@@ -106,9 +106,13 @@ af accounts login codex work   # register it, then run codex's own login in it
 af sessions create --name spike --program codex --account work
 ```
 
-`af` never reads, stores, or forwards the credential itself — it decides which
-directory the agent sees, and the agent's own login flow puts the material
-there. It also refuses an unproved fallback, and by default never rotates
+`af` never logs in for you: the agent's own login flow puts the credential in
+the directory, and `af` decides which directory the agent sees. `af` handles
+the credential itself in two cases only. It copies an account into a session's
+own directory on a listed host or an opted-in hook sandbox. And while a claude
+or codex account backs such a session, the daemon refreshes that account before
+it expires, so the off-box copies never need a refresh token of their own (see
+[backends.md](backends.md#session-scoped-account-sync-listed-hosts)). It also refuses an unproved fallback, and by default never rotates
 accounts on its own: switching identity after a usage limit is opt-in, and needs
 both `limit_auto_resume` and an explicit `limit_account_candidates` list. The
 TUI's naming form (`ctrl+o`) and the web client's new-session modal offer the

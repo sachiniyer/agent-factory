@@ -7,6 +7,7 @@ import (
 
 	"github.com/sachiniyer/agent-factory/config"
 	"github.com/sachiniyer/agent-factory/internal/agentaccount"
+	"github.com/sachiniyer/agent-factory/internal/credbroker"
 	"github.com/sachiniyer/agent-factory/internal/sessionenv"
 	"github.com/sachiniyer/agent-factory/session"
 	"github.com/sachiniyer/agent-factory/session/accountlogin"
@@ -103,7 +104,7 @@ func (m *Manager) ListAccounts(req ListAccountsRequest) (ListAccountsResponse, e
 		}
 		registrationOnly := sessionenv.AccountRegistrationOnly(agent)
 		for _, name := range names {
-			entry, err := accountEntryFor(home, agent, name, registrationOnly)
+			entry, err := AccountEntryFor(home, agent, name, registrationOnly)
 			if err != nil {
 				return ListAccountsResponse{}, err
 			}
@@ -163,16 +164,17 @@ func (m *Manager) RegisterAccount(req RegisterAccountRequest) (RegisterAccountRe
 	// account whose login the agent would ignore). The login route keeps that
 	// refusal; see TestRegisterAccountKeyringAccountSucceeds.
 	notices := agentaccount.RegistrationNotices(req.Agent, dir)
-	entry, err := accountEntryFor(home, req.Agent, req.Name, sessionenv.AccountRegistrationOnly(req.Agent))
+	entry, err := AccountEntryFor(home, req.Agent, req.Name, sessionenv.AccountRegistrationOnly(req.Agent))
 	if err != nil {
 		return RegisterAccountResponse{}, err
 	}
 	return RegisterAccountResponse{Entry: entry, Notices: notices}, nil
 }
 
-// accountEntryFor builds one entry, resolving the directory and probing the
-// artifact through the same helpers every other surface uses.
-func accountEntryFor(home, agent, name string, registrationOnly bool) (AccountEntry, error) {
+// AccountEntryFor builds one entry, resolving the directory and probing the
+// artifact through the same helpers every other surface uses. The CLI's
+// `af accounts list` builds its rows here too, so the two cannot drift.
+func AccountEntryFor(home, agent, name string, registrationOnly bool) (AccountEntry, error) {
 	dir, err := agentaccount.Dir(home, agent, name)
 	if err != nil {
 		return AccountEntry{}, err
@@ -184,5 +186,29 @@ func accountEntryFor(home, agent, name string, registrationOnly bool) (AccountEn
 	return AccountEntry{
 		Agent: agent, Name: name, Dir: dir,
 		RegistrationOnly: registrationOnly, LoggedIn: loggedIn,
+		Refresh: accountRefreshFor(home, credbroker.Account{Agent: agent, Name: name, Dir: dir}),
 	}, nil
+}
+
+// accountRefreshFor is the broker's current verdict on acct, or the zero value
+// when there is none to report: an agent the broker does not refresh, an
+// account it has never looked at, or a verdict about a login the account no
+// longer holds. A status file af cannot read is reported as such rather than
+// failing the whole listing.
+func accountRefreshFor(home string, acct credbroker.Account) AccountRefresh {
+	if !credbroker.Rotating(acct.Agent) {
+		return AccountRefresh{}
+	}
+	st, ok, err := credbroker.Current(home, acct)
+	if err != nil {
+		return AccountRefresh{State: "unknown", Summary: "refresh status unreadable: " + err.Error()}
+	}
+	if !ok {
+		return AccountRefresh{}
+	}
+	return AccountRefresh{
+		State: string(st.State), Summary: st.Summary(),
+		LastAttemptAt: st.LastAttemptAt, LastSuccessAt: st.LastSuccessAt,
+		AccessExpiresAt: st.AccessExpiresAt, NextAttemptAt: st.NextAttemptAt,
+	}
 }

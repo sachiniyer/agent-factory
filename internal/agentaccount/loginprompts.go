@@ -15,7 +15,7 @@ import (
 // to the questions the agent's login flow would otherwise ask about af's
 // directory (#3858).
 //
-// THE BOUNDARY THIS DOES NOT CROSS. af still never reads, writes, or forwards a
+// THE BOUNDARY THIS DOES NOT CROSS. This still never reads, writes, or forwards a
 // credential — the rule #3051/#2983/#3384 are built on. What it writes is the
 // agent's own non-secret configuration, about af's own 0700 directory, with the
 // only value that directory can have: "af made this folder, and the identity in
