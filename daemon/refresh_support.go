@@ -444,6 +444,17 @@ var loadAllRepoInstancesForRefresh = func() (config.RepoInstancesPollResult, err
 // refreshLocked rebuilds the manager's instance map from disk under m.mu. A
 // marked on_complete row that re-materializes here re-arms its owed teardown,
 // the same as at restore (#4162).
+//
+// Rows that did not materialize at startup — a repaired skipped repo, a ghost
+// that loads again, a config-deferred row — re-enter ONLY through this poll.
+// The same #7880 rollback fence restoreInstances runs must therefore run here
+// too, before the rows are published and before armOwedTaskLifecyclesLocked may
+// drain anything: a row whose TaskTargetSession flag a pre-#7880 rollback erased
+// on disk would otherwise re-materialize with the flag false and be
+// killed/archived by its own owed on_complete while the task store still names it
+// as the canonical target. The fence is a no-op for rows the startup pass already
+// restored (TaskTargetSession is already true), so covering the whole refreshed
+// map mirrors restoreInstances exactly.
 func (m *Manager) refreshLocked() error {
 	refreshed, ghosts, skipped, reread, err := refreshDaemonInstances(m.instances)
 	if err != nil {
@@ -451,6 +462,15 @@ func (m *Manager) refreshLocked() error {
 	}
 	owed := persistLoadRuntimeReplacements(refreshed)
 	m.attachCredentialsToAll(refreshed)
+	// #7880 rollback fence: re-derive TaskTargetSession from task-side evidence
+	// before the rows are published and before armOwedTaskLifecyclesLocked may
+	// drain anything — the same load-time re-derivation restoreInstances
+	// performs. Runs while m.mu is held (refreshLocked's caller holds it), so the
+	// happens-before chain publishes the re-derived flag to every post-publish
+	// reader. The fence persists the restored flag durably, so covering the poll
+	// path also stops the erased value from being re-persisted false by a later
+	// whole-row write.
+	m.restoreTaskTargetSessionFence(refreshed)
 	m.instances = refreshed
 	// A repo whose instances.json vanished was preserved above; write its live
 	// sessions' records back so the preservation ends (#6048).
