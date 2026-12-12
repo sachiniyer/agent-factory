@@ -440,6 +440,14 @@ func (m *Manager) ensureRemoteAwake(repoID string, inst *session.Instance) error
 	if !(was || inst.PauseTransitioning() || inst.IsPaused()) {
 		return err
 	}
+	// A resume whose rebind adopted a restarted agent-server ended the session's
+	// in-flight task run (#8413); the owning task is owed that news like any
+	// reattach. Only on success, and here, with the pause gate released: the
+	// stamp's persist takes the repo start lock, which must never be waited for
+	// under the gate.
+	if err == nil {
+		m.settleInterruptedRun(repoID, inst)
+	}
 	// The transition completed — drop the sweep's edge memory before the
 	// completion publish so a later cycle announces again.
 	m.clearResumingAnnounce(repoID, inst)
