@@ -200,6 +200,71 @@ layer means "no default", and because the key merges per agent, an empty entry i
 a project's config wins for that agent and keeps its sessions on the ambient
 identity even when the global layer names an account.
 
+### Run unattended on an account
+
+An account-scoped session accepts only a few arguments of your own in the
+agent's command. An agent's flags can move a session to another identity (a
+codex `-c` or `--profile`, a claude `--settings`), so `af` refuses every
+argument except the ones below, which only decide what the agent asks you and
+how it sandboxes the commands it runs:
+
+| Agent | Argument | Values |
+|---|---|---|
+| codex | `--dangerously-bypass-approvals-and-sandbox` | none |
+| codex | `--dangerously-bypass-hook-trust` | none |
+| codex | `-a` or `--ask-for-approval` | `on-request`, `never` |
+| codex | `-s` or `--sandbox` | `read-only`, `workspace-write`, `danger-full-access` |
+| claude | `--dangerously-skip-permissions` | none |
+| claude | `--permission-mode` | `acceptEdits`, `auto`, `bypassPermissions`, `default`, `dontAsk`, `plan` |
+
+Write a value as `--sandbox read-only` or `--sandbox=read-only`, and give each
+flag at most once. Anything else, including an abbreviated flag or an unlisted
+value, refuses the create and names the argument. Gemini and Devin accept no
+arguments of your own on an account yet.
+
+To run codex with no approval prompt, no codex sandbox and no hooks review, set
+its command once and create sessions as usual:
+
+```bash
+af config set program_overrides.codex "codex --dangerously-bypass-approvals-and-sandbox --dangerously-bypass-hook-trust"
+af sessions create --name nightly --program codex --account work --prompt "Run the test suite and fix what fails"
+```
+
+or, in `config.toml`:
+
+```toml
+[program_overrides]
+codex = "codex --dangerously-bypass-approvals-and-sandbox --dangerously-bypass-hook-trust"
+```
+
+- **These flags remove codex's own safety checks.** The first lets codex run any
+  command as your user without asking; the second runs the repository's codex
+  hooks without you reviewing them. Use them where that access is acceptable, such
+  as a sandbox.
+- **To keep codex's sandbox,** use
+  `codex --ask-for-approval never --sandbox workspace-write` instead. Codex
+  rejects `--ask-for-approval` together with
+  `--dangerously-bypass-approvals-and-sandbox`, so pick one.
+- **Leave out `--dangerously-bypass-hook-trust`** if the repository has no codex
+  hooks, or if you want to review them. `af` never answers that review: a session
+  that meets it waits for you.
+- **Codex's folder-trust question needs no flag.** `af` settles it for the
+  session's own workspace.
+- **Write the bare name `codex`,** not a path to it. An account-scoped session
+  does not accept a path you typed.
+
+The same command works in a sandbox. For a `provision_cmd` hook sandbox, also let
+the project carry accounts into it, then create the session there:
+
+```bash
+af config set hook_credentials.agent true --project ~/work/monorepo
+af sessions create --name nightly --program codex --account work --backend hook --prompt "Run the test suite and fix what fails"
+```
+
+A `launch_cmd` hook cannot carry an account. See
+[Session-scoped account sync](backends.md#session-scoped-account-sync-listed-hosts)
+for what reaches the sandbox.
+
 ### What the account reaches
 
 A pinned account applies to every process `af` starts for that session: the

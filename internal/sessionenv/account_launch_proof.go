@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -67,28 +68,27 @@ func GenerateAccountLaunchProof(base, final string, trustedBaseArgs []string) (A
 		// GeneratedArgsBetween fails when the rewrite is an insertion rather
 		// than a positional extension: a contiguous block of new words landed
 		// amid the base's words instead of after them (a codex resume splice
-		// ahead of af's own startup flag, #5433). With a recorded base
-		// declaration in trustedBaseArgs, re-derive the declaration as a
-		// splice the way rewriteProgramCmdByAf does at the tmux layer:
-		// GeneratedArgsByInsertion verifies the base's post-executable words
-		// are exactly the declared ones and splices the inserted block into
-		// the declaration at the point it landed. Without trusted base args
-		// (no built-in override and no pane recording) nothing is provable,
-		// so the refusal stays — this never vouches for user-authored words.
-		if trustedBaseArgs == nil {
-			return AccountLaunchProof{}, false
-		}
+		// ahead of af's own startup flag, #5433, or that startup flag ahead of
+		// the user's own, #8382). Re-derive the declaration as a splice the way
+		// rewriteProgramCmdByAf does at the tmux layer: GeneratedArgsByInsertion
+		// verifies the base's post-executable words are the declared ones plus
+		// arguments a user may give an account-scoped agent, and splices the
+		// inserted block into the declaration at the point it landed. A base
+		// holding any other undeclared word proves nothing, so the refusal stays:
+		// this never vouches for user-authored words, and the allowed ones are
+		// left out of the declaration for the boundary to judge itself.
 		merged, mergeOK := GeneratedArgsByInsertion(base, final, trustedBaseArgs)
 		if !mergeOK {
 			return AccountLaunchProof{}, false
 		}
-		// The insertion branch is reached only with a pane-recorded declaration
-		// (trustedBaseArgs from the pane fallback), so the executable provenance
-		// is the pane's recording, not the base's first word: an untrusted
-		// absolute override records an empty TrustedExecutable deliberately, and
-		// inferring the path here would launder a repository-controlled executable
-		// into the account boundary's trust. The caller seeds the recorded
-		// provenance; this function does not infer it from the base string.
+		// The insertion branch is reached with a pane-recorded declaration
+		// (trustedBaseArgs from the pane fallback) or with a user's own override,
+		// so the executable provenance is the caller's, not the base's first word:
+		// an untrusted absolute override records an empty TrustedExecutable
+		// deliberately, and inferring the path here would launder a
+		// repository-controlled executable into the account boundary's trust. The
+		// caller seeds the recorded provenance; this function does not infer it
+		// from the base string.
 		return AccountLaunchProof{GeneratedArgs: merged}, true
 	}
 	proof := AccountLaunchProof{GeneratedArgs: added}
@@ -103,17 +103,50 @@ func GenerateAccountLaunchProof(base, final string, trustedBaseArgs []string) (A
 	if len(words) < len(trustedBaseArgs)+1 {
 		return AccountLaunchProof{}, false
 	}
-	baseSuffix := words[len(words)-len(trustedBaseArgs):]
-	for idx, want := range trustedBaseArgs {
-		if baseSuffix[idx] != want {
+	if !slices.Equal(words[len(words)-len(trustedBaseArgs):], trustedBaseArgs) {
+		// Not the base's tail. A codex pane launched with the user's own allowed
+		// flags records af's words AHEAD of them (#8382), so the declaration still
+		// describes the base when only such flags surround it. Words appended
+		// after those flags would split af's block in two, which no declaration
+		// can describe. The executable is not trusted here: only a pane reaches
+		// this, and its caller carries the pane's own recording.
+		if len(added) > 0 || !commandDeclares(base, trustedBaseArgs) {
 			return AccountLaunchProof{}, false
 		}
+		return AccountLaunchProof{GeneratedArgs: slices.Clone(trustedBaseArgs)}, true
 	}
 	proof.GeneratedArgs = append(append([]string(nil), trustedBaseArgs...), added...)
 	if filepath.IsAbs(words[0]) {
 		proof.TrustedExecutable = words[0]
 	}
 	return proof, true
+}
+
+// commandDeclares reports whether command is an agent invocation whose arguments
+// are the declared words in one block, with only allowed user arguments around
+// it: the argument half of the account boundary, asked of a base command.
+func commandDeclares(command string, declared []string) bool {
+	executable, args, ok := accountCommandArguments(command)
+	return ok && accountArgumentsProven(filepath.Base(executable), args, declared)
+}
+
+// accountCommandArguments splits a provable command into its agent executable
+// and the words after it, seeing through the `exec` and `env` wrappers the
+// account boundary models.
+func accountCommandArguments(command string) (executable string, args []string, ok bool) {
+	call, ok := singleSimpleCall(command)
+	if !ok || !callIsLiteral(call) || len(call.Assigns) > 0 {
+		return "", nil, false
+	}
+	idx, ok := commandExecutableIndex(call.Args)
+	if !ok {
+		return "", nil, false
+	}
+	words, ok := literalCommandArgs(call.Args)
+	if !ok {
+		return "", nil, false
+	}
+	return words[idx], words[idx+1:], true
 }
 
 // accountBaseWords parses base the way the account boundary proves a launch: a
@@ -166,9 +199,11 @@ func ValidateAccountCommand(command string, account Account) error {
 	}
 	if args, ok := undeclaredAccountArguments(command, proof); ok {
 		return accountCommandValidationErrorf(
-			"account %q cannot scope agent %q: its resolved program contains undeclared arguments %s; "+
-				"only arguments af authored for this launch can accompany an account-scoped agent, so this program could not be proven safe",
-			account.Name, account.Agent, quoteArguments(args))
+			"account %q cannot scope agent %q: its resolved program contains undeclared arguments %s; an argument can "+
+				"move a session to another identity, so this program could not be proven safe. An account-scoped %s accepts "+
+				"%s. Remove the rest from the agent's command (program_overrides) · %s",
+			account.Name, account.Agent, quoteArguments(args), account.Agent,
+			accountAllowedArgumentsClause(account.Agent), accountArgumentsDocsURL)
 	}
 	return accountCommandValidationErrorf(
 		"account %q cannot scope agent %q: its program could not be proven to be a direct %s invocation free of "+
@@ -303,44 +338,51 @@ func ValidateAccountEnvironmentCommand(command string, account Account) error {
 	return nil
 }
 
+// undeclaredAccountArguments names the words a refusal should blame: those that
+// are neither af's nor allowed for this agent. It runs only after
+// commandOverridesName has refused the command through accountArgumentsProven,
+// so it decides wording and never admission. It reports false when no argument
+// is to blame (the executable is), leaving the caller its general refusal.
 func undeclaredAccountArguments(command string, proof commandProof) ([]string, bool) {
-	call, ok := singleSimpleCall(command)
-	if !ok || len(call.Assigns) > 0 || !callIsLiteral(call) {
-		return nil, false
-	}
-	words, execSeparator := stripExecPrefix(call.Args)
-	if execSeparator {
+	if CommandUsesExecSeparator(command) {
 		// The refusal is about the separator, not about the arguments behind it.
 		return nil, false
 	}
-	stripped, ok := stripDeclaredSuffixForDiagnostics(words, proof.generated)
-	if !ok || len(stripped) < 2 {
+	_, args, ok := accountCommandArguments(command)
+	if !ok {
 		return nil, false
 	}
-	args, ok := literalCommandArgs(stripped[1:])
-	return args, ok
-}
-
-// stripDeclaredSuffixForDiagnostics is deliberately weaker than
-// stripGeneratedArgs: it may leave user arguments in front of af's exact
-// declared suffix so the refusal can name them. It is never an admission check;
-// commandOverridesName has already refused the command through the strict
-// executable-plus-exactly-generated rule before this runs.
-func stripDeclaredSuffixForDiagnostics(words []*syntax.Word, generated []string) ([]*syntax.Word, bool) {
-	if len(generated) == 0 {
-		return words, true
-	}
-	if len(words) < len(generated)+1 {
+	// Deliberately weaker than the admission rule: af's declared block is removed
+	// wherever it stands, so the user's words around it can be named.
+	if args, ok = cutWords(args, proof.generated); !ok {
 		return nil, false
 	}
-	start := len(words) - len(generated)
-	for idx, want := range generated {
-		got, ok := literalShellWord(words[start+idx])
-		if !ok || got != want {
-			return nil, false
+	refused := refusedAccountArguments(proof.agent, args)
+	// A user argument af cannot account for also leaves af's own codex startup
+	// flag undeclared, because the launch cannot be described around it. Blaming
+	// that flag would send the reader looking for a word they never wrote. Alone,
+	// it is the user's.
+	if proof.agent == "codex" {
+		if rest, found := cutWords(refused, codexStartupArguments); found && len(rest) > 0 {
+			refused = rest
 		}
 	}
-	return words[:start], true
+	return refused, len(refused) > 0
+}
+
+// codexStartupArguments are the words tmux.EnsureCodexUpdateCheckDisabled puts
+// on every codex launch. Wording only: they are never accepted on sight.
+var codexStartupArguments = []string{"-c", "check_for_update_on_startup=false"}
+
+// cutWords returns words without the first contiguous run of cut, and whether it
+// was there. An empty cut removes nothing and is always there.
+func cutWords(words, cut []string) ([]string, bool) {
+	for start := 0; start+len(cut) <= len(words); start++ {
+		if end := start + len(cut); slices.Equal(words[start:end], cut) {
+			return slices.Concat(words[:start], words[end:]), true
+		}
+	}
+	return nil, false
 }
 
 func quoteArguments(args []string) string {

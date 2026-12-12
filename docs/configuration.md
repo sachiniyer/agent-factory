@@ -139,6 +139,8 @@ environment whose access matches the risk.
   approval prompts while keeping the sandbox selected by Codex's configuration.
   To disable both approvals and sandboxing, Codex also exposes
   `--dangerously-bypass-approvals-and-sandbox`; that is the higher-risk choice.
+  Codex also stops to review a repository's codex hooks before it runs them;
+  `--dangerously-bypass-hook-trust` skips that review.
 - **Aider:** paste
   `program_overrides.aider = "aider --yes-always"`. See [Aider's option
   reference](https://aider.chat/docs/config/options.html).
@@ -165,6 +167,11 @@ environment whose access matches the risk.
   devin session is opt-in to auto-editing, matching devin's own default. The env
   var `DEVIN_PERMISSION_MODE` works too but a `program_overrides` line is the
   af-native, per-repo way.
+
+A session that runs as a registered [account](usage-limits.md#accounts) accepts
+only a closed set of these arguments, because others could change its identity.
+The Claude and Codex lines above are in it; the Gemini and Devin ones are not.
+See [Run unattended on an account](usage-limits.md#run-unattended-on-an-account).
 
 Agent Factory still dismisses a supported agent's one-time workspace trust
 dialog during first-run setup. That only gets a new session to a usable prompt;
