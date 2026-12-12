@@ -156,7 +156,7 @@ func (i *Instance) runHostResume(ctx context.Context, wake *hostWake, resumeCmd 
 		return fmt.Errorf("%w: it was stopped before it finished", ErrHostWakeNotRun)
 	}
 	// One bounded line: it is quoted in log lines, refusals and the row itself.
-	failure := &HostWakeError{cause: sanitizeLostRestoreError(err.Error() + hookOutputSuffix(out.CombinedDiagnostic()))}
+	failure := &HostWakeError{cause: sanitizeLostRestoreError(err.Error() + hookOutputSuffix(out.CombinedDiagnostic(), out.injected))}
 	i.setHostWakeFailure(failure.Error())
 	return failure
 }
