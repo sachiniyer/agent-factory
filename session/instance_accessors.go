@@ -719,6 +719,14 @@ func (i *Instance) MarkAgentRuntimeReplacedForTest(replaced bool) {
 	i.markAgentRuntimeReplaced(replaced)
 }
 
+// NoteAdoptedRestartForTest settles a restart-adoption exactly as a reattach
+// that adopted a restarted agent-server does. Test-only: a daemon-package test
+// cannot stage a crashed provision_cmd host, so it fires this from inside a
+// resume to model the adoption that resume's rebind performs (#8413).
+func (i *Instance) NoteAdoptedRestartForTest() {
+	i.noteAdoptedRestart()
+}
+
 // SetPendingTabCleanupForTest seeds the unconfirmed tab-teardown handles a
 // previous daemon would have left behind (#2669). Test-only: the real flow
 // writes them from CloseTab's commit and reads them back through
