@@ -88,11 +88,15 @@ func (m *Manager) persistPollChangeWithIdleEvidence(
 	if data.InFlightOp != session.OpNone {
 		// The write is skipped, but a consumed one-shot checkpoint must not be
 		// silently dropped: record the obligation so a later poll re-attempts it.
+		// recordSettlementWrite takes m.mu, so the row-write leaf must be
+		// released first — never hold it while acquiring another daemon lock
+		// (rowWriteLockForRepo contract); the success path and writeSettlement
+		// shape this the same way.
+		rowLock.Unlock()
 		if settlementCheckpoint {
 			key := daemonInstanceKey(repoID, instance.Title)
 			m.recordSettlementWrite(repoID, key, instance, errors.New("ceded to in-flight op"))
 		}
-		rowLock.Unlock()
 		repoStartLock.Unlock()
 		return
 	}
