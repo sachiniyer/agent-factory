@@ -221,7 +221,7 @@ func (p *dockerProvisioner) readBanner() (dockerBanner, error) {
 			logArgs = append(logArgs, p.containerID, dockerContainerCat, dockerLogPath)
 			logOut, _ := p.docker(dockerShortStepTimeout, logArgs...)
 			return dockerBanner{}, fmt.Errorf("backend=docker: af agent-server exited before reporting a startup banner; container log:\n%s",
-				strings.TrimSpace(string(logOut)))
+				p.diagOut(logOut))
 		}
 		if time.Now().After(deadline) {
 			logArgs := []string{"exec"}
@@ -229,7 +229,7 @@ func (p *dockerProvisioner) readBanner() (dockerBanner, error) {
 			logArgs = append(logArgs, p.containerID, dockerContainerCat, dockerLogPath)
 			logOut, _ := p.docker(dockerShortStepTimeout, logArgs...)
 			bannerErr := fmt.Errorf("backend=docker: af agent-server did not report a startup banner within %s; container log:\n%s",
-				dockerBannerPollTimeout, strings.TrimSpace(string(logOut)))
+				dockerBannerPollTimeout, p.diagOut(logOut))
 			// A banner that never appeared is always writer-side evidence:
 			// the reads may keep failing (daemon exec state is a data-root
 			// write), or the file exists empty because the startup shell's
