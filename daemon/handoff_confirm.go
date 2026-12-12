@@ -89,6 +89,17 @@ func (m *Manager) confirmHandoffDeliveryConversation(req ConfirmHandoffDeliveryR
 		return false, session.HandoffConversation{}, fmt.Errorf("session %q has no unconfirmed handoff delivery to settle — inspect `af sessions get %s` for its delivery state", title, title)
 	}
 
+	// Resume a paused row before the liveness probe reaches its remote (#5571
+	// W11): handoff delivery funnels through EnsureRemoteAwake first, matching
+	// the handoff RPC. Without this, a paused row's AgentServer() is the stateless
+	// deadRemoteAgentServer whose Alive() answers ErrRemoteSandboxNotProvisioned,
+	// so the probe below would return probeAbsent and refuse with "its pane is
+	// gone" on a host one resume_cmd away. On an awake row ensureRemoteAwake is a
+	// no-op (returns nil immediately).
+	if err := m.ensureRemoteAwake(repoID, instance); err != nil {
+		return false, session.HandoffConversation{}, err
+	}
+
 	key := daemonInstanceKey(repoID, instance.Title)
 	m.mu.Lock()
 	if _, killing := m.killsInFlight[key]; killing {

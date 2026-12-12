@@ -35,8 +35,8 @@ import (
 //     A reading that cannot be taken is "unknown", and unknown NEVER pauses;
 //   - the agent pane positively shows its own between-turns frame at suspend
 //     time — required of every agent, matcher-covered or not (#8317);
-//   - nothing lifecycle-y is in flight — no op, task run, pending swap, kill
-//     intent, or mid-pause/resume transition.
+//   - nothing lifecycle-y is in flight — no op, task run, pending swap,
+//     pending handoff mission, kill intent, or mid-pause/resume transition.
 //
 // Continuous-hold is expressed by PRESENCE in idlePauseEvidence: an entry
 // exists only while every cheap leg was true when last observed, so any
@@ -159,7 +159,8 @@ func (m *Manager) evaluateIdlePause(repoID string, inst *session.Instance) {
 		return
 	}
 	// The not-mid-anything legs: no op on the axis, no task run, no pending
-	// account swap, no kill intent, not a startup-unknown row.
+	// account swap, no pending handoff mission, no kill intent, not a
+	// startup-unknown row.
 	if inst.GetInFlightOp() != session.OpNone ||
 		inst.TaskRunActive() ||
 		inst.UserKilled() ||
@@ -169,6 +170,15 @@ func (m *Manager) evaluateIdlePause(repoID string, inst *session.Instance) {
 	}
 	if _, _, pending := inst.PendingAccountSwap(); pending {
 		reset("account swap pending")
+		return
+	}
+	// A pending handoff mission is a durable obligation to deliver a takeover
+	// brief — the same class of pending-delivery obligation as an account
+	// swap. Without this leg a row that still owes a brief is judged idle and
+	// suspended, and every path that could deliver it (retry/confirm) runs
+	// against the paused row's clientless sentinel instead of waking the host.
+	if inst.PendingHandoffMission() != "" {
+		reset("handoff mission pending")
 		return
 	}
 	// The no-clients leg: any live PTY subscriber or open relay on the remote
