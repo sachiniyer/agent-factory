@@ -668,3 +668,41 @@ func TestReadEnvFileSurvivesSymlinkSwapRace(t *testing.T) {
 	}
 	t.Logf("reads=%d good=%d refused=%d evil=%d (evil must be 0)", readers*iters, goodSeen.Load(), refused.Load(), evilSeen.Load())
 }
+
+func TestScrubInjectedValuesAndSpellings(t *testing.T) {
+	quote := func(s string) []byte { return []byte(strings.ReplaceAll(s, `"`, `\"`)) }
+	injected := []Var{
+		{Value: `ab"cd`},
+		{Value: `x"y`}, // three raw bytes: below the minimum even though its spelling is four
+	}
+	stream := []byte(`raw ab"cd escaped ab\"cd short x\"y`)
+
+	got := string(ScrubInjectedValuesAndSpellings(stream, injected, quote))
+	if want := `raw [REDACTED] escaped [REDACTED] short x\"y`; got != want {
+		t.Fatalf("got %q, want %q", got, want)
+	}
+
+	// Raw-stream callers are unchanged: the escaped spelling is not theirs.
+	got = string(ScrubInjectedValues([]byte(`escaped ab\"cd`), injected))
+	if want := `escaped ab\"cd`; got != want {
+		t.Fatalf("ScrubInjectedValues got %q, want %q", got, want)
+	}
+
+	// A nil spell is the raw scrub.
+	got = string(ScrubInjectedValuesAndSpellings([]byte(`ab"cd ab\"cd`), injected, nil))
+	if want := `[REDACTED] ab\"cd`; got != want {
+		t.Fatalf("nil spell got %q, want %q", got, want)
+	}
+}
+
+func TestScrubInjectedValuesAndSpellingsLongestFirst(t *testing.T) {
+	// The spelling of the longer value contains the shorter value; longest
+	// first means the whole spelling is replaced, not just its middle.
+	spell := func(s string) []byte { return []byte("<" + s + ">") }
+	injected := []Var{{Value: "secret"}, {Value: "secret-long"}}
+
+	got := string(ScrubInjectedValuesAndSpellings([]byte("x <secret-long> y"), injected, spell))
+	if want := "x [REDACTED] y"; got != want {
+		t.Fatalf("got %q, want %q", got, want)
+	}
+}

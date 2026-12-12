@@ -79,17 +79,13 @@ func redactHookJSONDocument(document string, injected []remoteenv.Var) (string, 
 	// Always re-encode, even when traversal found no surviving token field. The
 	// decoder collapses duplicate object members; returning the original bytes
 	// would resurrect an overwritten earlier member that traversal could not see.
-	var buf bytes.Buffer
-	enc := json.NewEncoder(&buf)
-	// Keep legal JSON bytes such as &, <, and > verbatim so redaction does not
-	// rewrite content merely because it round-tripped through the document encoder.
-	enc.SetEscapeHTML(false)
-	if err := enc.Encode(value); err != nil {
+	encodedBytes, err := encodeHookJSON(value)
+	if err != nil {
 		// Values produced by encoding/json are marshalable, but fail closed if that
 		// invariant ever changes rather than returning the original token.
 		return hookOutputRedaction, true
 	}
-	encoded := strings.TrimSuffix(buf.String(), "\n")
+	encoded := string(encodedBytes)
 	// The traversal scrubs decoded string leaves, but member names are not
 	// leaves: a key decoded from an escape spelling (\u0031\u00323 -> 123)
 	// carries the secret though no string leaf does, and SetEscapeHTML(false)
@@ -99,10 +95,50 @@ func redactHookJSONDocument(document string, injected []remoteenv.Var) (string, 
 	// its re-encoded bytes (#8362 follow-up: escaped member names survived
 	// both boundaries because the raw-stream scrub can only match literal
 	// bytes and the traversal never compared keys to the injected set).
-	if len(injected) > 0 {
-		encoded = string(remoteenv.ScrubInjectedValues([]byte(encoded), injected))
-	}
+	//
+	// The encoder still escapes some bytes even with SetEscapeHTML(false) —
+	// `"`, `\`, control characters and U+2028/U+2029 — so a secret holding
+	// one of them appears here only in its escaped spelling. Scrub that
+	// spelling too, as this same encoder produces it (#8388 follow-up).
+	encoded = scrubHookEncodedInjectedValues(encoded, injected)
 	return encoded, true
+}
+
+// encodeHookJSON is the one encoder configuration redaction re-emits JSON
+// with. hookJSONStringSpelling depends on it being the only one: the escaped
+// spelling it scrubs must be byte-identical to what this produces.
+func encodeHookJSON(value any) ([]byte, error) {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	// Keep legal JSON bytes such as &, <, and > verbatim so redaction does not
+	// rewrite content merely because it round-tripped through the document encoder.
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(value); err != nil {
+		return nil, err
+	}
+	return bytes.TrimSuffix(buf.Bytes(), []byte("\n")), nil
+}
+
+// hookJSONStringSpelling returns the bytes encodeHookJSON emits for value as
+// a JSON string, without the surrounding quotes: the spelling an injected
+// value takes inside af's own re-encoded output, member names included.
+func hookJSONStringSpelling(value string) []byte {
+	encoded, err := encodeHookJSON(value)
+	if err != nil || len(encoded) < 2 {
+		return nil
+	}
+	return encoded[1 : len(encoded)-1]
+}
+
+// scrubHookEncodedInjectedValues scrubs injected values out of text that
+// encodeHookJSON produced, in both their raw and their JSON-escaped spelling.
+// Use it only on re-encoded output: on a raw stream the escaped spelling is
+// not af's own and the raw-only redactHookInjectedValues applies.
+func scrubHookEncodedInjectedValues(encoded string, injected []remoteenv.Var) string {
+	if len(injected) == 0 {
+		return encoded
+	}
+	return string(remoteenv.ScrubInjectedValuesAndSpellings([]byte(encoded), injected, hookJSONStringSpelling))
 }
 
 func decodeHookJSONDocument(document string) (any, bool) {
@@ -198,11 +234,9 @@ func redactHookJSONValue(value any, injected []remoteenv.Var) (any, bool) {
 		// defense-in-depth passthrough: it costs nothing, and the guarantee is
 		// security-critical.
 		changed := redacted != value
-		if len(injected) > 0 {
-			if scrubbed := string(remoteenv.ScrubInjectedValues([]byte(redacted), injected)); scrubbed != redacted {
-				redacted = scrubbed
-				changed = true
-			}
+		if scrubbed := scrubHookEncodedInjectedValues(redacted, injected); scrubbed != redacted {
+			redacted = scrubbed
+			changed = true
 		}
 		return redacted, changed
 	default:
