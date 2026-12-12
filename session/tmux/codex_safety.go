@@ -35,6 +35,33 @@ const (
 	codexSafetyLearnLabel       = "Learn more"
 )
 
+// codexSafetyPickerVariant pairs a safety picker's identifying message and
+// footer with the option labels its picker paints, in the fixed order Codex
+// renders them when the modal first appears (row 1 selected). Both wordings
+// observed in the wild are covered, and the flat (whitespace-collapsed)
+// message form mirrors what codexSafetyPromptCandidate matches on.
+type codexSafetyPickerVariant struct {
+	message string
+	footer  string
+	labels  []string
+	target  string
+}
+
+var codexSafetyPickerVariants = []codexSafetyPickerVariant{
+	{
+		message: "Additional safety checks This request requires additional safety checks, which can take extra time. Hang tight or retry with a faster model for a quicker response, though it may be less capable of handling complex requests.",
+		footer:  "Press enter to confirm or esc to go back",
+		labels:  []string{codexSafetyRetryLabel, codexSafetyWaitLabel, codexSafetyLearnLabel},
+		target:  codexSafetyWaitLabel,
+	},
+	{
+		message: "Our systems are thinking a bit more about this request before responding. Hang tight or retry with a faster model for a quicker response, though it may be less capable of handling complex requests.",
+		footer:  "No action is required. Codex will keep waiting, and this menu will close when the response is ready.",
+		labels:  []string{codexSafetyRetryLabel, codexSafetyDismissWaitLabel, codexSafetyLearnLabel},
+		target:  codexSafetyDismissWaitLabel,
+	},
+}
+
 // codexSafetyNow is time.Now, indirected so tests can drive the selection
 // verification window without sleeping through it.
 var codexSafetyNow = time.Now
@@ -146,6 +173,30 @@ func (t *TmuxSession) handleCodexSafetyBuffering(content string) bool {
 				state.notified = true
 			}
 			return true
+		}
+		// The safety picker paints top-down: message, option rows, then
+		// footer. codexSafetyPromptCandidate requires the footer to end the
+		// pane, so a mid-repaint frame — message and option rows on screen,
+		// footer not yet drawn — matches no recognized shape. On fresh
+		// state, that frame fell through to the "pane is clear" return
+		// below, and the delivery that followed pasted the user's prompt
+		// into the live picker whose trailing Enter confirmed the
+		// preselected "Retry with a faster model" row — the #2181/#2220
+		// failure every other Codex dialog branch was hardened against.
+		// Fail closed the way the sibling handlers do: when the footer gate
+		// misses but the pane still carries picker-shaped trailing rows,
+		// consult the hidden-cursor oracle and hold while the cursor is
+		// hidden. A visible cursor (ordinary composer, e.g. quoted
+		// transcript) still releases the pane, preserving today's
+		// anti-false-positive behavior. Mirrors
+		// codexDirectoryTrustTrailingRows / codexDirectoryTrustQuestionTail
+		// and the update picker's "partial repaint reports the prompt as
+		// present" rule.
+		if codexSafetyPartialCandidate(content) {
+			cursor, err := t.readPaneCursorState()
+			if err != nil || !cursor.Visible {
+				return true
+			}
 		}
 		if model != "" {
 			state.observeModel(model)
@@ -469,18 +520,57 @@ func (t *TmuxSession) inspectCodexSafetyPrompt(content string) (targetLabel stri
 func codexSafetyPromptCandidate(content string) (string, bool) {
 	clean := normalizeCodexPane(content)
 	flat := strings.Join(strings.Fields(clean), " ")
-	const oldMessage = "Additional safety checks This request requires additional safety checks, which can take extra time. Hang tight or retry with a faster model for a quicker response, though it may be less capable of handling complex requests."
-	const oldFooter = "Press enter to confirm or esc to go back"
-	if strings.Contains(flat, oldMessage) && codexSafetyCandidateFooterEndsPane(clean, flat, oldFooter) {
-		return codexSafetyWaitLabel, true
-	}
-
-	const newMessage = "Our systems are thinking a bit more about this request before responding. Hang tight or retry with a faster model for a quicker response, though it may be less capable of handling complex requests."
-	const newFooter = "No action is required. Codex will keep waiting, and this menu will close when the response is ready."
-	if strings.Contains(flat, newMessage) && codexSafetyCandidateFooterEndsPane(clean, flat, newFooter) {
-		return codexSafetyDismissWaitLabel, true
+	for _, v := range codexSafetyPickerVariants {
+		if strings.Contains(flat, v.message) && codexSafetyCandidateFooterEndsPane(clean, flat, v.footer) {
+			return v.target, true
+		}
 	}
 	return "", false
+}
+
+// codexSafetyPartialCandidate reports whether content carries the safety
+// picker's message and a prefix of its option-and-footer rows but NOT the
+// footer that ends the pane — a mid-repaint frame codexSafetyPromptCandidate
+// declines because it requires the footer.
+//
+// Codex paints the picker top-down: message, option rows, then footer. A
+// capture that lands after the option rows are on screen but before the
+// footer is drawn matches no recognized shape, so on fresh state
+// handleCodexSafetyBuffering fell through to its "pane is clear" return
+// (false) even though the terminal cursor is hidden — the positive oracle
+// the codebase trusts as "a modal owns this pane". Every sibling Codex
+// dialog handler fails closed on such frames; this helper extends that
+// treatment to the safety picker, mirroring codexDirectoryTrustTrailingRows
+// / codexDirectoryTrustQuestionTail and the update picker's "partial
+// repaint has no safe navigation target yet, report the prompt as present"
+// rule.
+//
+// The safety message identifies the picker variant; the flat tail after it
+// must be a proper prefix of the picker's known option-and-footer stream
+// (with row 1 selected, the default when the modal first appears).
+// Arbitrary output after the picker — quoted transcript proving the text is
+// not live — is not a prefix and is correctly declined, so the only
+// remaining false-positive risk (picker text quoted above an active composer
+// with a visible cursor) is handled by the hidden-cursor oracle the caller
+// consults, the same one inspectCodexSafetyPrompt already relies on.
+func codexSafetyPartialCandidate(content string) bool {
+	clean := normalizeCodexPane(content)
+	flat := strings.Join(strings.Fields(clean), " ")
+	for _, v := range codexSafetyPickerVariants {
+		if !strings.Contains(flat, v.message) {
+			continue
+		}
+		if codexSafetyCandidateFooterEndsPane(clean, flat, v.footer) {
+			continue
+		}
+		msgIdx := strings.LastIndex(flat, v.message)
+		tail := flat[msgIdx+len(v.message):]
+		stream := " › 1. " + v.labels[0] + " 2. " + v.labels[1] + " 3. " + v.labels[2] + " " + v.footer
+		if strings.HasPrefix(stream, tail) {
+			return true
+		}
+	}
+	return false
 }
 
 func codexSafetyCandidateFooterEndsPane(clean, flat, footer string) bool {
