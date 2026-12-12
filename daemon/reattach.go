@@ -13,7 +13,7 @@ import (
 // ssh connection in the same instant.
 const reattachConcurrency = 8
 
-// reattachRestoredRuntimes re-binds every restored ssh/sandbox row that
+// reattachRestoredRuntimes re-binds every restored ssh/sandbox/hook row that
 // persisted a runtime identity to its still-running agent-server (#5571 W1.5).
 // It runs in the background after the instances are published: a slow or dead
 // host must not hold up daemon readiness, and a row that cannot be reached
@@ -54,50 +54,75 @@ func (m *Manager) reattachRestoredRuntimes() {
 			go func(key string, inst *session.Instance) {
 				defer wg.Done()
 				defer func() { <-sem }()
-				// Ineligible rows (local, docker, archived, tombstoned, hook
-				// sessions without a persisted workspace, or rows written
-				// before the runtime identity existed) return immediately.
-				opLock, _, lockErr := m.lockSessionOperationWithin(key, "reattach", inst.Title)
-				if lockErr != nil {
-					log.WarningLog.Printf("daemon: skipped reattaching session %q: %v", inst.Title, lockErr)
-					return
-				}
-				defer opLock.Unlock()
-				m.mu.Lock()
-				current := m.instances[key] == inst
-				m.mu.Unlock()
-				if !current {
-					return
-				}
-				// A W1.4 restart records its runtime identity (PID, address, the
-				// adoption it still owes) durably before it spawns and before it
-				// adopts: a daemon that exits mid-restart must reload a row that
-				// names the server it left running.
-				repoID, _ := splitDaemonInstanceKey(key)
-				inst.SetRuntimeIdentityPersist(func(i *session.Instance) error {
-					return m.persistInstanceErr(repoID, i)
-				})
-				// An in-flight swap record is reconciled inside the reattach —
-				// before anything is admitted — and its settle is
-				// settlement-class: written under this op lock, the ordering
-				// fence persistSettlementUnderAdmission names (#7793).
-				inst.SetOffBoxSwapPersist(func(i *session.Instance) error {
-					return m.persistSettlementUnderAdmission(repoID, key, i)
-				})
-				err := inst.ReattachSandbox()
-				inst.SettleAttentionAfterReattach()
-				// An adopted restart may have respawned the agent: the session
-				// already ended an in-flight task run (before observations
-				// resumed); the owning task's status is stamped here.
-				if inst.ConsumeTaskRunInterrupted() {
-					stampTaskRunInterrupted(inst, m.taskRunPeerSnapshot())
-					m.persistInstance(repoID, inst)
-				}
+				// Ineligible rows (local, docker, archived, tombstoned, paused,
+				// or rows written before the runtime identity existed) return
+				// immediately.
+				err := m.reattachRow(key, inst)
 				if err != nil && !errors.Is(err, session.ErrReattachIneligible) {
 					log.WarningLog.Printf("daemon: could not reattach session %q to its sandbox after restart: %v", inst.Title, err)
+					// The host may have been paused or stopped while af was down
+					// (#8339); no probe ever visits an unbound row to find out.
+					repoID, _ := splitDaemonInstanceKey(key)
+					m.oweHostReconnect(repoID, inst)
 				}
 			}(r.key, r.inst)
 		}
 		wg.Wait()
 	}()
+}
+
+// reattachRow runs one reattach of a row under its operation lock, as long as the
+// row is still the registered instance.
+func (m *Manager) reattachRow(key string, inst *session.Instance) error {
+	// Joined by a stop like the startup pass: it persists to instances.json.
+	done, admitted := m.reattachRuns.begin()
+	if !admitted {
+		return session.ErrReattachIneligible
+	}
+	defer done()
+	opLock, _, err := m.lockSessionOperationWithin(key, "reattach", inst.Title)
+	if err != nil {
+		return err
+	}
+	defer opLock.Unlock()
+	m.mu.Lock()
+	current := m.instances[key] == inst
+	m.mu.Unlock()
+	if !current {
+		return session.ErrReattachIneligible
+	}
+	repoID, _ := splitDaemonInstanceKey(key)
+	m.installReattachPersists(repoID, key, inst)
+	err = inst.ReattachSandbox()
+	inst.SettleAttentionAfterReattach()
+	m.settleInterruptedRun(repoID, inst)
+	return err
+}
+
+// settleInterruptedRun stamps the owning task when a reattach adopted a restarted
+// agent-server. The restart may have respawned the agent, so the session already
+// ended its in-flight run, before observations resumed.
+func (m *Manager) settleInterruptedRun(repoID string, inst *session.Instance) {
+	if inst.ConsumeTaskRunInterrupted() {
+		stampTaskRunInterrupted(inst, m.taskRunPeerSnapshot())
+		m.persistInstance(repoID, inst)
+	}
+}
+
+// installReattachPersists hands a reattach its two durable writers. The caller
+// holds the row's operation lock.
+func (m *Manager) installReattachPersists(repoID, key string, inst *session.Instance) {
+	// A W1.4 restart records its runtime identity (PID, address, the adoption it
+	// still owes) durably before it spawns and before it adopts: a daemon that
+	// exits mid-restart must reload a row that names the server it left running.
+	inst.SetRuntimeIdentityPersist(func(i *session.Instance) error {
+		return m.persistInstanceErr(repoID, i)
+	})
+	// An in-flight swap record is reconciled inside the reattach — before
+	// anything is admitted — and its settle is settlement-class: written under
+	// this op lock, the ordering fence persistSettlementUnderAdmission names
+	// (#7793).
+	inst.SetOffBoxSwapPersist(func(i *session.Instance) error {
+		return m.persistSettlementUnderAdmission(repoID, key, i)
+	})
 }

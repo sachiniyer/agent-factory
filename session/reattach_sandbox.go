@@ -11,7 +11,7 @@ import (
 )
 
 // ErrReattachIneligible reports a row reattach does not apply to: not a live
-// ssh/sandbox row, archived or tombstoned, already bound, or written before the
+// ssh/sandbox/hook row, archived or tombstoned, already bound, or written before the
 // runtime identity (#5571 W1.1) existed. Such rows keep today's inert path.
 var ErrReattachIneligible = errors.New("session has no reattachable runtime identity")
 
@@ -48,6 +48,10 @@ func reattachProvisioner(b Backend) *sandboxProvisioner {
 // On any failure the transport is dropped and the row is left exactly as the
 // loader produced it (inert, Lost), so a later attempt or the existing
 // restore path still works. ErrReattachIneligible means nothing was tried.
+//
+// A launch_cmd hook row persisted no transport of af's own, only the URL and
+// token its script printed. If that endpoint still answers it is bound again
+// (#8339).
 func (i *Instance) ReattachSandbox() error {
 	i.mu.Lock()
 	paused := i.paused != nil || i.pausing || i.resuming
@@ -60,6 +64,12 @@ func (i *Instance) ReattachSandbox() error {
 		// stall on ssh's connect timeout AND could bind a live client over
 		// the pause marker if an external actor woke it.
 		return ErrReattachIneligible
+	}
+	if i.hookTransportProvisioner() == nil && i.HookRuntimeUnbound() {
+		if err := i.rebindHookTransport(nil); err != nil {
+			return fmt.Errorf("reattach %q: %w", i.Title, err)
+		}
+		return nil
 	}
 	return i.reattachSandbox()
 }
@@ -469,6 +479,13 @@ func (i *Instance) restoreCallbackForReattach(p *sandboxProvisioner) string {
 	if err := restorer.RestoreCallback(ref); err != nil {
 		log.WarningLog.Printf("sandbox runtime: session %q: callback not restored on reattach: %v", i.Title, err)
 		return "the callback credential could not be restored after the restart: " + err.Error()
+	}
+	// A kill marks the row and then revokes. One that did both before the restore
+	// above would leave a killed session holding a live credential; one that marks
+	// the row after this check revokes after it too.
+	if i.UserKilled() {
+		creds.Revoke()
+		return "the session was killed while its callback credential was being restored"
 	}
 	return ""
 }

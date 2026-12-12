@@ -973,4 +973,9 @@ type Instance struct {
 	// on the channel for minutes while i.mu is the session's hot lock.
 	pauseGateMu sync.Mutex
 	pauseGate   *pauseTransition
+	// hostWake is the speculative resume_cmd in flight for a host af did not
+	// pause, and hostWakeFailure why the last one failed (#8339). In memory only:
+	// a restarted daemon asks the host itself. Guarded by i.mu.
+	hostWake        *hostWake
+	hostWakeFailure string
 }

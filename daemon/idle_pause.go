@@ -422,10 +422,25 @@ func (m *Manager) clearResumingAnnounce(repoID string, inst *session.Instance) {
 // itself, which is the expensive part and is bounded by its own timeout.
 //
 // Kill and the status sweep deliberately never call this: delete_cmd closes a
-// paused host without waking it, and a probe must never be what wakes a row.
+// paused host without waking it, and a probe must never be what wakes a row af
+// paused. What both do for a host af did NOT pause is in external_pause.go.
 func (m *Manager) ensureRemoteAwake(repoID string, inst *session.Instance) error {
 	was := inst.PauseTransitioning()
-	err := inst.EnsureRemoteAwake(context.Background(), func(i *session.Instance) error {
+	err := inst.EnsureRemoteAwake(context.Background(), m.pauseMarkerPersist(repoID))
+	if !(was || inst.PauseTransitioning() || inst.IsPaused()) {
+		return err
+	}
+	// The transition completed — drop the sweep's edge memory before the
+	// completion publish so a later cycle announces again.
+	m.clearResumingAnnounce(repoID, inst)
+	m.publishSessionTransition(repoID, inst)
+	return err
+}
+
+// pauseMarkerPersist is the checkpoint writer every pause-marker change made by
+// a resume goes through.
+func (m *Manager) pauseMarkerPersist(repoID string) func(*session.Instance) error {
+	return func(i *session.Instance) error {
 		// Same whole-row ordering as the pause write: the marker-clear must
 		// not be overwritten by an older poll snapshot landing after it.
 		rowLock := m.rowWriteLockForRepo(repoID)
@@ -438,15 +453,7 @@ func (m *Manager) ensureRemoteAwake(repoID string, inst *session.Instance) error
 			return nil
 		}
 		return persistInstanceData(repoID, i.ToInstanceData())
-	})
-	if !(was || inst.PauseTransitioning() || inst.IsPaused()) {
-		return err
 	}
-	// The transition completed — drop the sweep's edge memory before the
-	// completion publish so a later cycle announces again.
-	m.clearResumingAnnounce(repoID, inst)
-	m.publishSessionTransition(repoID, inst)
-	return err
 }
 
 // kickRemoteAwake is ensureRemoteAwake owned by the daemon instead of the

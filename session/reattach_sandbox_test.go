@@ -169,6 +169,33 @@ func TestReattachRestoresTheCallbackCredential(t *testing.T) {
 	assert.Empty(t, inst.callbackUnavailable, "a restored callback must not leave a degraded reason on the row")
 }
 
+// killingCreds commits a kill in the middle of the restore, the way an explicit
+// kill does: mark the row, then revoke.
+type killingCreds struct {
+	fakeCreds
+	inst *Instance
+	live bool
+}
+
+func (c *killingCreds) RestoreCallback(string) error {
+	c.inst.MarkUserKilled()
+	c.Revoke()
+	c.live = true
+	return nil
+}
+
+func (c *killingCreds) Revoke() { c.live = false }
+
+func TestReattachDoesNotReviveAKilledSessionsCredential(t *testing.T) {
+	inst, p := reattachFixture(t, "")
+	p.restoreCallbackIdentity("v1.cb", "127.0.0.1:23456:/s.sock")
+	creds := &killingCreds{inst: inst}
+	inst.sandboxCreds = creds
+
+	require.ErrorIs(t, inst.ReattachSandbox(), ErrReattachIneligible)
+	assert.False(t, creds.live, "the kill's revocation must stand")
+}
+
 func TestReattachSaysSoWhenTheCallbackCannotBeRestored(t *testing.T) {
 	t.Run("restore refused", func(t *testing.T) {
 		inst, p := reattachFixture(t, "")

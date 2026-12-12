@@ -316,8 +316,18 @@ var killRPCTimeout = 60 * time.Second
 // affordance, which the handler surfaces as a confirm.
 var errDaemonUnresponsive = errors.New("daemon did not respond")
 
-var killSessionThroughDaemon = func(request daemon.KillSessionRequest) error {
-	ctx, cancel := context.WithTimeout(context.Background(), killRPCTimeout)
+// killRPCBound is killRPCTimeout, except for a remote-hook session: a kill that
+// cannot reach its host runs resume_cmd before it gives up (#8339), and calling
+// that daemon unresponsive would offer to restart it under a working teardown.
+func killRPCBound(inst *session.Instance) time.Duration {
+	if inst != nil && inst.IsHookRemote() {
+		return apiclient.KillWakeBudget()
+	}
+	return killRPCTimeout
+}
+
+var killSessionThroughDaemon = func(request daemon.KillSessionRequest, bound time.Duration) error {
+	ctx, cancel := context.WithTimeout(context.Background(), bound)
 	defer cancel()
 	err := withDaemonHTTPMutation(func(c *apiclient.Client) error {
 		return c.KillSession(ctx, request)
@@ -346,7 +356,7 @@ var killSessionThroughDaemon = func(request daemon.KillSessionRequest) error {
 	if errors.Is(err, context.DeadlineExceeded) {
 		return fmt.Errorf(
 			"%w within %s — it may be wedged or busy recovering this session; the teardown "+
-				"may still finish in the background", errDaemonUnresponsive, killRPCTimeout)
+				"may still finish in the background", errDaemonUnresponsive, bound)
 	}
 	return err
 }

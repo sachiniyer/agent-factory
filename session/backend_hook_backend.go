@@ -390,6 +390,12 @@ func (o hookScriptOutput) DiagnosticSlice(raw string) string {
 // the same ones its delete must authenticate with (Codex round-7 #8236:
 // file-sourced tokens used to vanish on the reap path and leak the sandbox).
 func runHookScriptWithResolvedEnvironment(timeout time.Duration, name, agent string, authSelectors, passthrough []string, injected []remoteenv.Var, args ...string) (hookScriptOutput, *exec.Cmd, error) {
+	return runHookScriptUnder(context.Background(), timeout, name, agent, authSelectors, passthrough, injected, args...)
+}
+
+// runHookScriptUnder is runHookScriptWithResolvedEnvironment whose script also
+// stops when parent does, for a caller that can be superseded before the bound.
+func runHookScriptUnder(parent context.Context, timeout time.Duration, name, agent string, authSelectors, passthrough []string, injected []remoteenv.Var, args ...string) (hookScriptOutput, *exec.Cmd, error) {
 	makeContext := hookScriptMakeContext
 	if makeContext == nil {
 		makeContext = func(timeout time.Duration) (context.Context, context.CancelFunc) {
@@ -398,6 +404,7 @@ func runHookScriptWithResolvedEnvironment(timeout time.Duration, name, agent str
 	}
 	ctx, cancel := makeContext(timeout)
 	defer cancel()
+	defer context.AfterFunc(parent, cancel)()
 
 	// Regular files, not pipes: see the doc comment. Unlinked immediately on
 	// return — a lingering writer keeps its fd valid and simply writes into an

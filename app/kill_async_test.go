@@ -27,7 +27,7 @@ import (
 func setKillerForTest(t *testing.T, f func(title, repoID string) error) {
 	t.Helper()
 	prev := killSessionThroughDaemon
-	killSessionThroughDaemon = func(request daemon.KillSessionRequest) error {
+	killSessionThroughDaemon = func(request daemon.KillSessionRequest, _ time.Duration) error {
 		return f(request.Title, request.RepoID)
 	}
 	t.Cleanup(func() { killSessionThroughDaemon = prev })

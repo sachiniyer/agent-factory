@@ -94,6 +94,9 @@ func (i *Instance) ClearUnreachableAtObservation(generation AgentObservationGene
 	if generation.value == 0 || i.agentObservationGeneration.Load() != generation.value {
 		return false
 	}
+	if i.hostWakeFailure != "" {
+		i.setHostWakeFailureLocked("") // the host answered (#8339)
+	}
 	if i.unreachableSince.IsZero() {
 		return false
 	}

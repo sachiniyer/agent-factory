@@ -238,6 +238,14 @@ func waitForSandboxTunnelWithin(p *sandboxProvisioner, timeout, poll time.Durati
 					"ssh child — %v. af refuses to use an endpoint it cannot prove is its own",
 					p.label(), sockPath, peerErr)
 			}
+			if note := p.hostWakeFailureNote(); note != "" {
+				// resume_cmd already answered the likelier question (#8339), so it
+				// leads and the ssh checklist follows for a host that is up.
+				return fmt.Errorf("backend=%s: %s. The ssh tunnel to %s never started listening within %s. If the host "+
+					"is running, check that the transport af runs for %s accepts a UNIX-socket -L forward (OpenSSH 6.7+) "+
+					"and that the remote permits port forwarding%s",
+					p.label(), note, sockPath, timeout, sandboxTransportConfigKey(p.label()), tunnelOwnLoginNote(p.label()))
+			}
 			return fmt.Errorf("backend=%s: the ssh tunnel to %s never started listening within %s — "+
 				"af needs the transport's ssh to bind a UNIX-socket -L forward (OpenSSH 6.7+); testing "+
 				"it by hand with a TCP -L proves nothing. Check that the transport af runs for %s accepts "+

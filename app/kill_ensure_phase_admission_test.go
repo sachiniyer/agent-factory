@@ -114,7 +114,7 @@ func TestKillSessionThroughDaemon_EnsurePhaseTimeout_NoFalseTeardown(t *testing.
 
 	done := make(chan error, 1)
 	go func() {
-		done <- killSessionThroughDaemon(daemon.KillSessionRequest{ID: "alpha-id", Title: "alpha", RepoID: "repo-1"})
+		done <- killSessionThroughDaemon(daemon.KillSessionRequest{ID: "alpha-id", Title: "alpha", RepoID: "repo-1"}, killRPCTimeout)
 	}()
 
 	select {
@@ -327,7 +327,7 @@ func TestKillTimeout_PostSendTimeoutStillRewraps(t *testing.T) {
 
 	done := make(chan error, 1)
 	go func() {
-		done <- killSessionThroughDaemon(daemon.KillSessionRequest{ID: "x", Title: "x", RepoID: "r"})
+		done <- killSessionThroughDaemon(daemon.KillSessionRequest{ID: "x", Title: "x", RepoID: "r"}, killRPCTimeout)
 	}()
 	select {
 	case err := <-done:

@@ -46,4 +46,5 @@ func (m *Manager) forgetSessionRuntimeStateLocked(repoID string, instance *sessi
 	// retried from here, and a kill that lands before the retry succeeds would
 	// otherwise leave its entry for the daemon's lifetime.
 	delete(m.worktreeMissingUndurable, key)
+	delete(m.hostWakes, key)
 }

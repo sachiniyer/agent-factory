@@ -56,6 +56,7 @@ func (m *Manager) RefreshStatuses() {
 	m.sweepUnverifiedSendWatches()
 	m.sweepStagedDraftWatches()
 	m.sweepDialogHolds()
+	m.sweepHostWakes()
 
 	// Worktree presence first, on its own bounded fan-out (#5102): it is a
 	// filesystem probe, not a tmux one, and running it inline here would let one
@@ -205,7 +206,9 @@ func (m *Manager) refreshInstanceStatus(repoID string, instance *session.Instanc
 	// the same covers a mid-suspend/resume transition.
 	if instance.PauseTransitioning() {
 		m.clearRemoteLoss(key)
-		instance.ClearUnreachable()
+		if !instance.WakingUnreachableHost() {
+			instance.ClearUnreachable()
+		}
 		m.announceResumingEdge(repoID, instance)
 		return
 	}

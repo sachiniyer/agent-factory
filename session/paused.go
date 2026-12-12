@@ -232,7 +232,8 @@ type pauseTransition struct {
 //
 // Kill and the status sweep deliberately do NOT call it: kill's delete_cmd
 // closes a paused host without waking it, and a probe must never be what
-// wakes a session.
+// wakes a session af paused. A host af did NOT pause has no marker to act on
+// here; external_pause.go covers it.
 //
 // ctx bounds only the WAIT for an in-flight transition — resume_cmd itself
 // runs on hookResumeTimeout so an operation's abandoned client cannot

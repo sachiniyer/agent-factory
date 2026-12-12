@@ -392,11 +392,12 @@ func (m *home) killInstanceCmd(target sessionActionTarget) tea.Cmd {
 	// package var swapped by test seams, so reading it inside the cmd goroutine
 	// would race a sibling parallel test's swap (#960 PR 4 race-fix class).
 	kill := killSessionThroughDaemon
+	bound := killRPCBound(m.resolveSessionActionTarget(target))
 	return func() tea.Msg {
 		// The shell tab's tmux session is owned by the instance and torn down by
 		// LocalBackend.Kill (looping all tabs) inside the daemon teardown — there
 		// is no longer a UI-side terminal cache to clean up (#930 PR 2).
-		if err := kill(target.killRequest()); err != nil {
+		if err := kill(target.killRequest(), bound); err != nil {
 			log.ErrorLog.Printf("could not kill instance: %v", err)
 			return instanceKilledMsg{target: target, err: err}
 		}
