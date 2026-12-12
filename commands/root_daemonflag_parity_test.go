@@ -134,6 +134,13 @@ func TestDaemonFlagParseMatchesAfRoot(t *testing.T) {
 		// undecidable rather than guess — protected on the reap path.
 		{"x", "--daemon"},
 		{"-h", "x", "-h=false", "--daemon"},
+		// #8411: a name the real tree carries routes to that subcommand,
+		// which never parses the root's local --daemon — decided, and the
+		// recognizer must agree with cobra rather than call it undecidable.
+		{"mail", "--daemon"},
+		{"--daemon", "mail"},
+		{"sessions", "watch", "t", "--timeout", "5m", "--daemon"},
+		{"--daemon-url", "http://x", "mail", "--daemon"},
 		// Pre-cobra markers: main consumes these before cobra ever parses.
 		// The throwaway cannot see that — undecidable is the honest verdict.
 		{"__watch-lifeline", "v1", "0", "--", "sh", "-c", "job", "--daemon"},
