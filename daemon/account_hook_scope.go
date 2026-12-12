@@ -15,8 +15,7 @@ import (
 // sandbox-credentialed create would land an account-bearing hook session, the
 // creator must be a session the operator's own rules would lend an account
 // to: a session that cannot hold the account must not launder it through a
-// child it creates and then prompts — the same caller-side check
-// refusePushEscalation applies to push credentials, on the create itself.
+// child it creates and then prompts.
 //
 // accountCarriedForPlacement is session.AccountCarriedForType behind a var so
 // a test can answer the licence question without provisioning a host or
