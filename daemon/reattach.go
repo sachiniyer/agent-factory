@@ -13,7 +13,7 @@ import (
 // ssh connection in the same instant.
 const reattachConcurrency = 8
 
-// reattachRestoredRuntimes re-binds every restored ssh/sandbox row that
+// reattachRestoredRuntimes re-binds every restored ssh/sandbox/hook row that
 // persisted a runtime identity to its still-running agent-server (#5571 W1.5).
 // It runs in the background after the instances are published: a slow or dead
 // host must not hold up daemon readiness, and a row that cannot be reached
@@ -54,9 +54,9 @@ func (m *Manager) reattachRestoredRuntimes() {
 			go func(key string, inst *session.Instance) {
 				defer wg.Done()
 				defer func() { <-sem }()
-				// Ineligible rows (local, docker, archived, tombstoned, hook
-				// sessions without a persisted workspace, or rows written
-				// before the runtime identity existed) return immediately.
+				// Ineligible rows (local, docker, archived, tombstoned, paused,
+				// or rows written before the runtime identity existed) return
+				// immediately.
 				err := m.reattachRow(key, inst)
 				if err != nil && !errors.Is(err, session.ErrReattachIneligible) {
 					log.WarningLog.Printf("daemon: could not reattach session %q to its sandbox after restart: %v", inst.Title, err)

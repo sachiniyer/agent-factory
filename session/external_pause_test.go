@@ -280,6 +280,36 @@ func TestReloadedHookRowIsWokenAndReconnected(t *testing.T) {
 	assert.False(t, fx.ran(t, "delete-ran.log"))
 }
 
+// A launch_cmd row has no transport of af's own to re-dial, so the startup
+// reattach must bind its recorded endpoint or say that it did not answer.
+// "Ineligible" would mean there is nothing to recover.
+func TestReattachBindsARecordedHookEndpoint(t *testing.T) {
+	fx := newPauseFixture(t, "exit 0", "exit 0")
+	var awake atomic.Bool
+	inst := fx.launchStyleInstance(t, sleepingServer(t, awake.Load))
+	inst.remoteClient, inst.runtimeTeardown = nil, func() error { return nil }
+	inst.started, inst.liveness = false, LiveLost
+
+	err := inst.ReattachSandbox()
+	require.Error(t, err)
+	require.NotErrorIs(t, err, ErrReattachIneligible, "the caller must learn that this host still needs waking")
+	assert.True(t, inst.HookRuntimeUnbound())
+	assert.Equal(t, LiveLost, inst.GetLiveness())
+
+	inst.paused = &PausedData{}
+	require.ErrorIs(t, inst.ReattachSandbox(), ErrReattachIneligible, "a row af paused is left asleep")
+	inst.paused = nil
+
+	awake.Store(true)
+	require.NoError(t, inst.ReattachSandbox())
+	assert.False(t, inst.HookRuntimeUnbound())
+	assert.True(t, inst.Started(), "the status sweep owns it again")
+	assert.Equal(t, LiveRunning, inst.GetLiveness())
+	require.ErrorIs(t, inst.ReattachSandbox(), ErrReattachIneligible, "already bound")
+	assert.False(t, fx.ran(t, "resume-ran.log"))
+	assert.False(t, fx.ran(t, "delete-ran.log"))
+}
+
 // wokenProvisionInstance is a provision_cmd-style session on a host that answers
 // ssh and, until the rebuild re-dials it, has no agent-server answering.
 func wokenProvisionInstance(t *testing.T, fx *pauseFixture) (*Instance, *sandboxProvisioner) {

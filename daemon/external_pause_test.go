@@ -223,6 +223,43 @@ func TestOwedReconnectIsRetriedWhenDueAndDroppedWithItsRow(t *testing.T) {
 	assert.Empty(t, fx.m.hostWakes)
 }
 
+// The whole startup path for a launch_cmd session, which has only its recorded
+// endpoint: an awake host is bound without resume_cmd, and a sleeping one is owed
+// a wake that ends with the session bound.
+func TestStartupRecoversALaunchCmdSession(t *testing.T) {
+	startup := func(t *testing.T, fx *hostWakeFixture) {
+		t.Helper()
+		fx.m.reattachRestoredRuntimes()
+		fx.m.reattachRuns.wg.Wait()
+		fx.m.backgroundMutationWG.Wait()
+	}
+	t.Run("awake", func(t *testing.T) {
+		fx := newHostWakeFixture(t)
+		require.NoError(t, os.WriteFile(fx.log("awake"), nil, 0o644))
+		inst := fx.reloaded(t, "awake")
+		startup(t, fx)
+		assert.False(t, inst.HookRuntimeUnbound())
+		assert.True(t, inst.Started())
+		assert.Zero(t, fx.resumes(t), "a host that answers is not woken")
+	})
+	t.Run("asleep", func(t *testing.T) {
+		fx := newHostWakeFixture(t)
+		inst := fx.reloaded(t, "asleep")
+		startup(t, fx)
+		require.Equal(t, 1, fx.resumes(t))
+		require.True(t, inst.HookRuntimeUnbound())
+
+		fx.allow(t)
+		fx.advance(hostWakeBackoffBase + time.Second)
+		fx.m.sweepHostWakes()
+		fx.m.backgroundMutationWG.Wait()
+		assert.Equal(t, 2, fx.resumes(t))
+		assert.False(t, inst.HookRuntimeUnbound(), "woken is not recovered until a client is bound")
+		assert.True(t, inst.Started())
+		assert.False(t, fx.ran(t, "delete-ran.log"))
+	})
+}
+
 func TestManualRestoreWakesASleepingHostInsteadOfReplacingIt(t *testing.T) {
 	fx := newHostWakeFixture(t)
 	inst := fx.reloaded(t, "restoreme")
