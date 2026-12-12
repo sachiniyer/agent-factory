@@ -468,9 +468,11 @@ never opt itself in.
 the agent, the scripts it runs, anything it leaves running — can use the
 daemon's GitHub authority **for that session's own origin repository**: `git
 push`, and `gh` carrying the full login. af's own provision-time clone is lent
-it too, which is what lets a private https GitHub origin clone. The credential
-is fetched per use over the session's af callback (for the clone, straight from
-the daemon over the ssh channel af is running); it is never written to a file,
+it too, which is what lets a private https GitHub origin clone. With
+`workspace_seed`, the adopt's `git fetch origin` against the repointed
+`origin` is too (same credential path). The credential is fetched per use over
+the session's af callback (for the clone or the adopt, straight from the
+daemon over the ssh channel af is running); it is never written to a file,
 an argument, a log, or the provision JSON on the sandbox. Kill, archive and
 reap end access at once — a request from a dead session's callback is refused.
 
