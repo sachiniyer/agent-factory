@@ -2262,9 +2262,13 @@ What the sandbox host needs, and what af does to it:
     reads as *absent* (`probeAbsent` in `daemon/restore.go` and
     `daemon/lostrestore_attempt.go`), not as a sandbox that answered dead. Absent
     means replacement is unconditional: the old runtime is torn down and a
-    fresh sandbox is provisioned from the session's branch on `origin`.
-    **Nothing is pushed first, so work the sandbox never pushed is not
-    preserved on this path**; only what already reached `origin` comes back.
+    fresh sandbox is provisioned from the session's branch on `origin`. A hook
+    session whose project configures `resume_cmd` is the exception ([remote
+    hooks](remote-hooks.md#idle-pause-pause_cmd-and-resume_cmd)): restore wakes
+    and reattaches the existing sandbox first, and refuses rather than replacing
+    a host that will not wake. **Nothing is pushed first, so work the sandbox
+    never pushed is not preserved on this path**; only what already reached
+    `origin` comes back.
     For a branch af chose at create and never saw pushed, the daemon verifies
     it at `origin` before fetching; an `origin` it cannot reach refuses the
     restore and reaps nothing rather than guess the branch.
