@@ -441,7 +441,14 @@ func (m *Manager) killSessionRequestedBy(req KillSessionRequest, requester strin
 	}
 
 	m.mu.Lock()
-	if current := m.instances[key]; current == nil || current == instance || stableIDMatchesForDaemon(current.ID, targetID) {
+	// An empty targetID is a wildcard under stableIDMatchesForDaemon — a
+	// ghost kill of a legacy no-id record must not untrack whatever live
+	// same-key entry a racing title-reuse just tracked. Mirror the
+	// --forget-record guard (#8286 review P3-2): current==nil covers the
+	// normal ghost kill (key unoccupied) and current==instance covers the
+	// live kill; a foreign same-key successor stays tracked for its own
+	// lifecycle.
+	if current := m.instances[key]; current == nil || current == instance || (targetID != "" && current.ID == targetID) {
 		delete(m.instances, key)
 		// Same critical section as the record's removal, so the runtime state
 		// cannot outlive the session it describes (#3031).
