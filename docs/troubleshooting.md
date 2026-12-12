@@ -27,6 +27,9 @@ that accumulate silently rather than failing loudly:
 - `af_` tmux sessions with no backing session record;
 - abandoned agent-factory homes and daemons under the temp dir, and temp
   directories holding nothing but a socket nobody answers on;
+- free space on each filesystem backing the AF home and the session worktree
+  parent — a warning under the low watermark and a failure nearly full, before
+  state writes, checkouts, and archives start hitting ENOSPC;
 - daemon health: control socket, autostart unit, pid file, binary freshness;
 - client/daemon version skew, and the ways a stale daemon survives an upgrade —
   a second daemon on this home, an autostart unit launching a different `af`
