@@ -3,6 +3,7 @@ package app
 import (
 	"errors"
 	"testing"
+	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/stretchr/testify/require"
@@ -95,7 +96,7 @@ func TestKillInstanceCmd_PreservesCapturedStableIdentity(t *testing.T) {
 
 	var got daemon.KillSessionRequest
 	previous := killSessionThroughDaemon
-	killSessionThroughDaemon = func(request daemon.KillSessionRequest) error {
+	killSessionThroughDaemon = func(request daemon.KillSessionRequest, _ time.Duration) error {
 		got = request
 		return nil
 	}

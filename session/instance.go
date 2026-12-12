@@ -126,6 +126,8 @@ type Instance struct {
 	// surfaces in snapshots and `af doctor`; the in-memory kill retry retires
 	// the row while it stands. Guarded by mu.
 	killNeedsOperator *KillNeedsOperatorData
+	// killPending is the pending kill behind a tombstone (#8381). Guarded by mu.
+	killPending *KillPendingData
 	// rebuildTeardownPending records that a recovery rebuilt the worktree at a
 	// new identity but did not finish tearing down the sessions that survived
 	// the deletion. `rebuilt` inside respawnWithConversation is re-derived per
@@ -981,4 +983,9 @@ type Instance struct {
 	// on the channel for minutes while i.mu is the session's hot lock.
 	pauseGateMu sync.Mutex
 	pauseGate   *pauseTransition
+	// hostWake is the speculative resume_cmd in flight for a host af did not
+	// pause, and hostWakeFailure why the last one failed (#8339). In memory only:
+	// a restarted daemon asks the host itself. Guarded by i.mu.
+	hostWake        *hostWake
+	hostWakeFailure string
 }

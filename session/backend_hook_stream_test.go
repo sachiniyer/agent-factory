@@ -77,7 +77,7 @@ func TestHookOutputSuffixKeepsParsedDiagnosticsIntact(t *testing.T) {
 	output := `{"level":"error","msg":"quota exceeded","region":"us-east-1",` +
 		`"resource_id":9223372036854775807,"docs":"https://example.invalid/docs"}`
 
-	suffix := hookOutputSuffix([]byte(output))
+	suffix := hookOutputSuffix([]byte(output), nil)
 	assert.Contains(t, suffix, "quota exceeded")
 	assert.Contains(t, suffix, "9223372036854775807", "unrelated identifiers must stay byte-exact")
 	assert.Contains(t, suffix, "https://example.invalid/docs")
@@ -118,7 +118,7 @@ func FuzzHookOutputSuffix(f *testing.F) {
 		}
 		output := prefix + "\n" + string(record) + "\n" + suffix
 
-		result := hookOutputSuffix([]byte(output))
+		result := hookOutputSuffix([]byte(output), nil)
 		if result == "" {
 			t.Fatal("hookOutputSuffix must always say something about the hook's output")
 		}

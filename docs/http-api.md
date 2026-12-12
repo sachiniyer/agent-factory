@@ -690,6 +690,30 @@ Any operation that needs the remote — attach, preview, send-prompt, tab ops,
 task or mail delivery, handoff, restore, archive — waits for a resumed row
 before proceeding; `kill` is the exception and never resumes first.
 
+### Pending kill
+
+A kill that af has recorded but not finished keeps its row, and the daemon
+retries the teardown behind it. While it does, the row's liveness is out of date:
+read these fields instead.
+
+**`user_killed`** (boolean, omitted when false) — the kill is recorded. The
+session cannot be opened, restored or archived.
+
+**`kill_pending`** (object, present exactly while `user_killed` is true) — how the
+kill is going:
+
+| Field | Meaning |
+| --- | --- |
+| `since` | When the kill was first recorded (RFC 3339). Omitted when af recorded it before it kept this. |
+| `state` | `recorded`: no attempt has failed yet. `retrying`: an attempt failed and the cause may clear on its own. `failing`: the daemon still retries, but enough attempts in a row failed that the cause looks permanent. `stopped`: retrying cannot help, so the daemon no longer does. Treat a value you do not know as `retrying`. |
+| `failures` | How many attempts have failed in a row, across daemon restarts. |
+| `last_cause` | Why the last attempt failed: one line, at most 512 characters. Diagnostic text, not a vocabulary to branch on. Omitted before the first failure. |
+| `remedy` | What you can do about it, as a sentence that contains the exact command. Only on a `failing` or `stopped` kill, and only when af would accept that command now. |
+
+The object is durable, and each failed attempt updates it and publishes
+`session.updated`. A request that carries a sandbox's own credential does not
+receive it.
+
 ### Session warnings
 
 Session objects also carry daemon-projected warnings as additive,

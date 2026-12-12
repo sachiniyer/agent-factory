@@ -51,7 +51,7 @@ func TestRedactHookOutputTokensClosesOverParseOutcome(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			assert.Equal(t, test.want, redactHookOutputTokens(test.output))
+			assert.Equal(t, test.want, redactHookOutputTokens(test.output, nil))
 		})
 	}
 }
@@ -64,7 +64,7 @@ func TestRedactHookOutputTokensRecursesThroughSerializedJSON(t *testing.T) {
 		document = string(encoded)
 	}
 
-	assert.NotContains(t, redactHookOutputTokens(document), "nested-secret")
+	assert.NotContains(t, redactHookOutputTokens(document, nil), "nested-secret")
 }
 
 // A serialized child that parses keeps the precise half of the policy: only the
@@ -72,7 +72,7 @@ func TestRedactHookOutputTokensRecursesThroughSerializedJSON(t *testing.T) {
 func TestRedactHookOutputTokensRedactsParsedSerializedChildrenPrecisely(t *testing.T) {
 	assert.Equal(t,
 		`{"message":"{\"reason\":\"quota exceeded\",\"token\":\"[REDACTED]\"}"}`,
-		redactHookOutputTokens(`{"message":"{\"reason\":\"quota exceeded\",\"token\":\"nested-secret\"}"}`))
+		redactHookOutputTokens(`{"message":"{\"reason\":\"quota exceeded\",\"token\":\"nested-secret\"}"}`, nil))
 }
 
 // A string carrying no object opener — literal or escaped — cannot name a token
@@ -141,7 +141,7 @@ func TestRedactHookOutputTokensPreservesDiagnosticsWithoutObjectOpeners(t *testi
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			assert.Equal(t, test.output, redactHookOutputTokens(test.output),
+			assert.Equal(t, test.output, redactHookOutputTokens(test.output, nil),
 				"a string with no object opener must survive byte-exact")
 		})
 	}
@@ -288,7 +288,7 @@ func TestRedactHookOutputTokensRedactsUnparseableStringsHoldingObjectOpeners(t *
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			assert.Equal(t, want, redactHookOutputTokens(test.output))
+			assert.Equal(t, want, redactHookOutputTokens(test.output, nil))
 		})
 	}
 }
@@ -298,7 +298,7 @@ func TestRedactHookOutputTokensRedactsUnparseableStringsHoldingObjectOpeners(t *
 func TestRedactHookOutputTokensRedactsSerializedObjectsInsideArrays(t *testing.T) {
 	assert.Equal(t,
 		`{"logs":["[INFO] starting","[REDACTED]"]}`,
-		redactHookOutputTokens(`{"logs":["[INFO] starting","error: {\"token\":\"array-prose-secret\"}"]}`))
+		redactHookOutputTokens(`{"logs":["[INFO] starting","error: {\"token\":\"array-prose-secret\"}"]}`, nil))
 }
 
 // Codex on the #8236 credential review: the closed-set policy only knows

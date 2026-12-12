@@ -28,6 +28,10 @@ import (
 // fence — the killsInFlight claim, the per-session op-lock, and the
 // pending-prune fence — so the row the operator was shown cannot change
 // between the verdict and the record drop.
+//
+// An off-box row offers no such proof: once its kill is recorded, the operator's
+// word that the sandbox is gone decides it, and the drop also cleans af's own
+// bookkeeping on this machine (forget_remote.go, #8339).
 
 // forgetRecordNote is the left-in-place note the response carries, in text
 // and in JSON — the whole contract of the flag stated once.
@@ -223,6 +227,8 @@ func (m *Manager) forgetSessionRecordDrop(repoID, title, key, targetID string, i
 			strings.Join(unprobedTmux, ", "), unprobedTmux[0])
 	}
 
+	forgotten := readForgottenRuntime(evidence)
+
 	// The one choke point, with a nil teardown error: the verdict above is
 	// the proof that nothing on disk is af's to tear down, so the record is
 	// all that goes.
@@ -250,6 +256,7 @@ func (m *Manager) forgetSessionRecordDrop(repoID, title, key, targetID string, i
 		delete(m.aliveObservations, rk)
 		delete(m.handoffRetryDue, rk)
 		delete(m.worktreeMissingUndurable, rk)
+		delete(m.hostWakes, rk)
 	}
 	delete(m.ghostCleanupStalls, key)
 	// The schedule dies with the tombstone it describes, on both forget paths:
@@ -288,9 +295,16 @@ func (m *Manager) forgetSessionRecordDrop(repoID, title, key, targetID string, i
 		"forget-record dropped the af record for session %q (stable id %s, repo %s): workspace left at %s%s, branch %s kept, %d recorded tmux handle(s) probed not-live%s — inspect and remove by hand",
 		title, targetID, repoID, workspacePath, remote, branch, len(probedNames), unprobedRemote)
 
+	m.releaseForgottenRuntime(title, targetID, instance, forgotten)
+	sandboxLabel := ""
+	if forgotten != nil {
+		sandboxLabel = forgotten.remote.SandboxLabel
+	}
+
 	return &ForgetRecordInfo{
 		WorkspacePath: workspacePath,
 		Host:          workspaceHost,
+		SandboxLabel:  sandboxLabel,
 		Backend:       workspaceBackend,
 		Occupant:      occupant,
 		TmuxSessions:  probedNames,

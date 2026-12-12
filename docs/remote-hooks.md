@@ -329,7 +329,17 @@ Providers' own idle auto-pause is unreliable for af sessions: once a sandbox sit
 
 Both scripts take the same `--name <slug>` argument as `delete_cmd`, write progress to **stderr**, and exit 0 on success. `pause_cmd` puts the machine to sleep however your provider does it; **`resume_cmd` must not exit 0 until the host is reachable again** — af dials it immediately after, and a resume that reports early is a resume that fails. Memory, processes, and files surviving the pause is the provider's contract, and every mainstream suspend implementation keeps them.
 
-**What af does around the scripts.** When the idle verdict (below) lands, af first records the session **paused** on disk — the durable intent precedes every destructive step, so a daemon death mid-suspend can never strand a suspended host behind an unmarked row — *then* quiesces the session (stops its own probes and keepalives, closes the PTY brokers and relays, and shuts the ssh tunnel a `provision_cmd` session rides), then runs `pause_cmd`. A paused row is never probed and never reported lost; it sleeps until something needs it. Any operation that reaches for the remote — attach, preview, send-prompt, a tab create or close, task or mail delivery, handoff, restore, archive — first waits out any transition in flight, then runs `resume_cmd`, rebuilds the transport, and proceeds. Concurrent callers share one resume; the row shows `resuming` in the interim. **Kill is the exception**: `delete_cmd` closes a paused host without waking it — so a delete script that health-checks or drains the host before destroying it must tolerate (or first wake) a suspended machine; af deliberately never resumes for a kill.
+**What af does around the scripts.** When the idle verdict (below) lands, af first records the session **paused** on disk — the durable intent precedes every destructive step, so a daemon death mid-suspend can never strand a suspended host behind an unmarked row — *then* quiesces the session (stops its own probes and keepalives, closes the PTY brokers and relays, and shuts the ssh tunnel a `provision_cmd` session rides), then runs `pause_cmd`. A paused row is never probed and never reported lost; it sleeps until something needs it. Any operation that reaches for the remote — attach, preview, send-prompt, a tab create or close, task or mail delivery, handoff, restore, archive — first waits out any transition in flight, then runs `resume_cmd`, rebuilds the transport, and proceeds. Concurrent callers share one resume; the row shows `resuming` in the interim. **Kill is the exception**: `delete_cmd` closes a paused host without waking it — so a delete script that health-checks or drains the host before destroying it must tolerate (or first wake) a suspended machine. af wakes a host for a kill only when the teardown could not be completed without it (below).
+
+**A host paused or stopped outside af.** If you or the provider suspend a sandbox, af holds no record of it: the host just stops answering. So af also runs `resume_cmd` when it cannot explain an outage. To get this without idle pausing, configure both scripts and set `pause_after = "0"`.
+
+- **Reconnect.** When a session has been unreachable long enough to be shown as such, af runs `resume_cmd` and reconnects. It tries again after 1 minute, doubling to every 30 minutes, whether or not the last attempt worked. The same happens for a session that did not answer when the daemon started.
+- **Restore.** `af sessions restore` on a session whose host did not answer at daemon start wakes the host and reconnects to the sandbox it already has. If the wake fails the restore is refused, because replacing the sandbox would discard anything it had not pushed; `--force-reap` replaces it anyway.
+- **Kill.** When the teardown cannot reach the host, af runs `resume_cmd` and tears down once more. If that fails, the error names `resume_cmd`, the kill stays recorded, and af keeps retrying.
+
+af never closes or replaces a sandbox because `resume_cmd` failed: a host that cannot be woken may still exist. If you have destroyed it through your provider, kill the session and then run `af sessions kill --forget-record <title>`. That drops af's record and af's own files for the session on this machine, and logs the host, session directory and `--name` label it could not check.
+
+`resume_cmd` may therefore run against a host that is already awake, and must exit 0 there.
 
 **`pause_after`** is the quiet window the idle verdict must hold for, end to end: it defaults to `"15m"` when `pause_cmd` is set, and **only an explicit `"0"` disables pausing** — leaving the key unset does not turn the feature off. The verdict is deliberately strict — every one of these must hold continuously for the window:
 
@@ -458,9 +468,11 @@ never opt itself in.
 the agent, the scripts it runs, anything it leaves running — can use the
 daemon's GitHub authority **for that session's own origin repository**: `git
 push`, and `gh` carrying the full login. af's own provision-time clone is lent
-it too, which is what lets a private https GitHub origin clone. The credential
-is fetched per use over the session's af callback (for the clone, straight from
-the daemon over the ssh channel af is running); it is never written to a file,
+it too, which is what lets a private https GitHub origin clone. With
+`workspace_seed`, the adopt's `git fetch origin` against the repointed
+`origin` is too (same credential path). The credential is fetched per use over
+the session's af callback (for the clone or the adopt, straight from the
+daemon over the ssh channel af is running); it is never written to a file,
 an argument, a log, or the provision JSON on the sandbox. Kill, archive and
 reap end access at once — a request from a dead session's callback is refused.
 

@@ -349,6 +349,9 @@ type Manager struct {
 	// (#2737). In memory on purpose: a restart re-attempts a retired record once,
 	// which is right when an operator may have fixed the cause in between.
 	killRetries map[string]*session.CleanupRetry
+	// hostWakes paces the resume_cmd runs for hook hosts af did not pause itself
+	// (#8339), keyed by stableSessionKey. Guarded by mu.
+	hostWakes map[string]*hostWakeState
 	// ghostCleanupStalls is the process-epoch fence for a descriptor cleanup that
 	// outlived its caller deadline. The persisted record re-arms the exact identity
 	// after restart; this map prevents a second worker in the same daemon process.

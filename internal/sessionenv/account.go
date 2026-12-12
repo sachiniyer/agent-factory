@@ -73,11 +73,11 @@ type Account struct {
 	// `--plugin-dir` would rebuild that mistake one layer in, and the next generated
 	// flag would reopen it. These are VALUES the launcher produced on this launch:
 	// the uuid and the directory are compared whole and positionally, so nothing a
-	// repository can write into program_overrides matches them, and a flag af did
-	// not generate is still refused however harmless it looks.
+	// repository can write into program_overrides matches them. The few arguments
+	// a USER may write are never listed here; accountAllowedArguments holds those
+	// (#8382).
 	//
-	// Empty means af authored no arguments, which is every non-claude agent today
-	// and the only behaviour before this field existed.
+	// Empty means af authored no arguments.
 	GeneratedArgs []string
 }
 

@@ -72,7 +72,7 @@ func TestHookOutputSuffixRedactsOverlappingSerializedEndpoints(t *testing.T) {
 
 	var suffix string
 	require.NotPanics(t, func() {
-		suffix = hookOutputSuffix([]byte(output))
+		suffix = hookOutputSuffix([]byte(output), nil)
 	}, "overlapping serialized values must not abort hook error reporting")
 	assert.NotContains(t, suffix, firstSecret)
 	assert.NotContains(t, suffix, secondSecret)
@@ -83,7 +83,7 @@ func TestHookOutputSuffixRedactsUnterminatedSerializedEndpoint(t *testing.T) {
 	const secret = "unterminated-serialized-token-must-not-leak"
 	output := `INFO endpoint="{\"url\":\"\",\"token\":\"unterminated-serialized-token-must-not-leak\"`
 
-	suffix := hookOutputSuffix([]byte(output))
+	suffix := hookOutputSuffix([]byte(output), nil)
 	assert.NotContains(t, suffix, secret, "an incomplete outer string must not expose its serialized token")
 	assert.Contains(t, suffix, "[REDACTED]")
 }
@@ -92,7 +92,7 @@ func TestHookOutputSuffixRedactsUnterminatedSerializedEndpointBeforeNewline(t *t
 	const secret = "newline-terminated-serialized-token-must-not-leak"
 	output := "INFO endpoint=\"{\\\"token\\\":\\\"newline-terminated-serialized-token-must-not-leak\\\"}\n"
 
-	suffix := hookOutputSuffix([]byte(output))
+	suffix := hookOutputSuffix([]byte(output), nil)
 	assert.NotContains(t, suffix, secret, "a line terminator must not make an incomplete outer string safe")
 	assert.Contains(t, suffix, "[REDACTED]")
 }
@@ -101,7 +101,7 @@ func TestHookOutputSuffixRedactsSerializedEndpointAfterNewline(t *testing.T) {
 	const secret = "post-newline-serialized-token-must-not-leak"
 	output := "INFO endpoint=\"\n{\\\"token\\\":\\\"post-newline-serialized-token-must-not-leak\\\"}\""
 
-	suffix := hookOutputSuffix([]byte(output))
+	suffix := hookOutputSuffix([]byte(output), nil)
 	assert.NotContains(t, suffix, secret, "a raw newline must not hide a following escaped token")
 	assert.Contains(t, suffix, "[REDACTED]")
 }
@@ -141,7 +141,7 @@ func TestHookOutputSuffixResynchronizesAtEscapedSerializedOpener(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			suffix := hookOutputSuffix([]byte(test.output))
+			suffix := hookOutputSuffix([]byte(test.output), nil)
 			assert.NotContains(t, suffix, test.secret, "an invalid quoted prefix must not hide an escaped serialized token")
 			assert.Contains(t, suffix, "[REDACTED]")
 		})
@@ -183,7 +183,7 @@ func TestHookOutputSuffixRedactsSerializedTokenSplitAcrossNewline(t *testing.T) 
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			suffix := hookOutputSuffix([]byte(test.output))
+			suffix := hookOutputSuffix([]byte(test.output), nil)
 			assert.NotContains(t, suffix, test.mustNotLeak, "a raw newline must not split serialized token context")
 			assert.Contains(t, suffix, "[REDACTED]")
 		})

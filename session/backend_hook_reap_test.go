@@ -939,7 +939,7 @@ func TestHookOutputSuffixPreservesNumbersWhileRedactingTokens(t *testing.T) {
 	const resourceID = "9223372036854775807"
 	const secret = "diagnostic-token-must-not-leak"
 
-	suffix := hookOutputSuffix([]byte(`{"resource_id":9223372036854775807,"token":"diagnostic-token-must-not-leak"}`))
+	suffix := hookOutputSuffix([]byte(`{"resource_id":9223372036854775807,"token":"diagnostic-token-must-not-leak"}`), nil)
 	assert.Contains(t, suffix, resourceID, "redaction must preserve the exact remote resource identifier")
 	assert.NotContains(t, suffix, secret, "redaction must remove the bearer token")
 	assert.Contains(t, suffix, "[REDACTED]")
@@ -952,7 +952,7 @@ func TestHookOutputSuffixRedactsJSONEscapedToken(t *testing.T) {
 	const secret = "json-escaped-token-must-not-leak"
 	output := `{"endpoint":"{\"url\":\"\",\"token\":\"json-escaped-token-must-not-leak\"}"}`
 
-	suffix := hookOutputSuffix([]byte(output))
+	suffix := hookOutputSuffix([]byte(output), nil)
 	assert.NotContains(t, suffix, secret, "a serialized endpoint object must not expose its bearer token")
 	assert.Contains(t, suffix, "[REDACTED]")
 }
@@ -964,7 +964,7 @@ func TestHookOutputSuffixRedactsTruncatedJSONEscapedToken(t *testing.T) {
 	const secret = "truncated-json-escaped-token-must-not-leak"
 	output := `{"endpoint":"{\"url\":\"\",\"token\":\"truncated-json-escaped-token-must-not-leak\""}`
 
-	suffix := hookOutputSuffix([]byte(output))
+	suffix := hookOutputSuffix([]byte(output), nil)
 	assert.NotContains(t, suffix, secret, "a truncated serialized endpoint must not expose its bearer token")
 	assert.Contains(t, suffix, "[REDACTED]")
 }
@@ -976,7 +976,7 @@ func TestHookOutputSuffixRedactsTopLevelSerializedEndpoint(t *testing.T) {
 	const secret = "top-level-json-string-token-must-not-leak"
 	output := `"{\"url\":\"\",\"token\":\"top-level-json-string-token-must-not-leak\"}"`
 
-	suffix := hookOutputSuffix([]byte(output))
+	suffix := hookOutputSuffix([]byte(output), nil)
 	assert.NotContains(t, suffix, secret, "a serialized top-level endpoint must not expose its bearer token")
 	assert.Contains(t, suffix, "[REDACTED]")
 }
@@ -1004,7 +1004,7 @@ func TestHookOutputSuffixRedactsSerializedEndpointVariants(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			suffix := hookOutputSuffix([]byte(test.output))
+			suffix := hookOutputSuffix([]byte(test.output), nil)
 			assert.NotContains(t, suffix, test.secret, "a JSON-equivalent serialized endpoint must redact its token")
 			assert.Contains(t, suffix, "[REDACTED]")
 		})

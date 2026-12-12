@@ -712,7 +712,11 @@ func (m *Manager) restoreLostOrDeadSession(repoID, title string, instance *sessi
 	// really lost and healing the row delivers exactly what was asked for, without
 	// the destruction. A user who genuinely wants a new sandbox kills and
 	// recreates (#1794).
-	switch m.remoteSandboxLivenessForOperator(instance) {
+	liveness, err := m.manualRestoreLiveness(repoID, key, instance, force)
+	if err != nil {
+		return "", err
+	}
+	switch liveness {
 	case probeAlive:
 		m.info().Printf("not re-provisioning session %q: its sandbox answers as alive, so it was never lost — clearing the Lost mark instead (re-provisioning would orphan it and discard unpushed work)", title)
 		// The same outcome gate as the startup-unknown heal above (#8073): a

@@ -61,7 +61,7 @@ The rail shows state by glyph only. Hover a row to read its state in words.
 
 | Rail signal | Meaning |
 | --- | --- |
-| Blinking yellow circle | The session needs you — the agent ran `af sessions attention`, or the daemon flagged a prompt whose delivery it couldn't confirm (`sent-unverified` or `could-not-confirm`) still staged in the composer, or the daemon found Claude Code stopped on a launch dialog af won't answer by itself (a folder-trust dialog in a pane too narrow to read, for example). Hover the row for its reason |
+| Blinking yellow circle | The session needs you — the agent ran `af sessions attention`, or the daemon flagged a prompt whose delivery it couldn't confirm (`sent-unverified` or `could-not-confirm`) still staged in the composer, or the daemon found an agent stopped on a launch dialog af won't answer by itself (a folder-trust dialog in a pane too narrow to read, for example). Hover the row for its reason |
 | No glyph | The agent is idle |
 | Muted spinner | Work is in progress |
 | Hollow circle | The agent process is dead, or a prompt was not delivered |
@@ -72,7 +72,8 @@ The rail shows state by glyph only. Hover a row to read its state in words.
 The secondary line shows the branch when available. The selected row also shows
 idle detail, such as `pane changed · 12m ago`. These are observations of terminal activity,
 not a claim that the agent finished or asked a question. Diagnostic title prefixes
-such as `[lost]`, `[deleting]`, `[limit]`, and `[remote]` add context.
+such as `[lost]`, `[deleting]`, `[kill pending]`, `[limit]`, and `[remote]` add
+context.
 
 Agents learn `af sessions attention --self` from the af skill, and run it only when
 they are blocked on a decision or question that only you can answer. The yellow

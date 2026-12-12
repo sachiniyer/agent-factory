@@ -605,7 +605,7 @@ func TestHookHostsPinShapeRejectsASymlinkedKey(t *testing.T) {
 	require.NoError(t, os.WriteFile(target, []byte("k\n"), 0o600))
 	require.NoError(t, os.Symlink(target, filepath.Join(dir, session.HookHostsPinFileName)))
 
-	_, shapeErr := hookHostPinShape(dir)
+	_, shapeErr := session.HookHostPinShape(dir)
 	require.ErrorContains(t, shapeErr, "af did not write it")
 
 	report := f.run(t)

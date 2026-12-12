@@ -142,8 +142,9 @@ func forgetTombstonedVerdict(gw *git.GitWorktree, caps Capabilities, archived, s
 	if gw == nil {
 		// No local worktree handle (remote/hook row, or a reaped row): the
 		// worktree half of teardown is a no-op, so the kill's outcome rides
-		// on teardown af cannot prove from here.
-		return ForgetKillUnproven, "the row has no local worktree — af cannot prove what its kill's teardown would do", ""
+		// on teardown af cannot prove from here. For a runtime on another
+		// machine the operator's word decides it (#8339).
+		return forgetOffBoxTombstoned(data)
 	}
 	if startupUnknown {
 		// keepWorkspace: the kill drops the record and leaves the workspace
@@ -267,11 +268,7 @@ func ForgetRecordWorkspace(data InstanceData) *PlacementData {
 		}
 	}
 	if location == "" {
-		rc := data.RuntimeCleanup
-		if rc == nil {
-			rc = data.runtimeCleanup
-		}
-		if rc != nil {
+		if rc := data.cleanupRecord(); rc != nil {
 			switch {
 			case rc.SSH != nil && rc.SSH.SessionDir != "":
 				location = path.Join(rc.SSH.SessionDir, sshWorkspaceSubdir)
@@ -282,6 +279,11 @@ func ForgetRecordWorkspace(data InstanceData) *PlacementData {
 				}
 			case rc.Sandbox != nil && rc.Sandbox.SessionDir != "":
 				location = path.Join(rc.Sandbox.SessionDir, sshWorkspaceSubdir)
+			case rc.Hook != nil && rc.Hook.SessionDir != "":
+				location = path.Join(rc.Hook.SessionDir, sshWorkspaceSubdir)
+				if rc.Hook.Host != "" {
+					host = rc.Hook.Host
+				}
 			}
 		}
 	}

@@ -526,13 +526,43 @@ const scrubMinValueLen = 4
 // closed set). Replacement is byte-for-byte, longest value first so a value
 // that is a suffix of another cannot leave its tail visible.
 func ScrubInjectedValues(stream []byte, injected []Var) []byte {
+	return scrubInjectedSpellings(stream, injected, nil)
+}
+
+// ScrubInjectedValuesAndSpellings is ScrubInjectedValues for text that a
+// serializer produced: alongside each injected value's raw bytes it also
+// scrubs spell(value) — the exact bytes that serializer emits for the value
+// (for JSON, its escaped spelling without the surrounding quotes). A
+// serializer always escapes some bytes (JSON: `"`, `\`, control characters,
+// U+2028/U+2029), so a value holding one of them appears in the serialized
+// text only in its escaped spelling, which the raw match cannot see (#8388).
+//
+// The minimum-length rule is decided on the RAW value: a value too short to
+// scrub stays unscrubbed however long its spelling is, exactly as it would
+// in a raw stream. All spellings join one longest-first pass, so a spelling
+// that contains another value cannot leave that value's tail visible.
+// Raw-stream callers keep using ScrubInjectedValues; this is opt-in for
+// callers that scrub text they serialized themselves.
+func ScrubInjectedValuesAndSpellings(stream []byte, injected []Var, spell func(string) []byte) []byte {
+	return scrubInjectedSpellings(stream, injected, spell)
+}
+
+func scrubInjectedSpellings(stream []byte, injected []Var, spell func(string) []byte) []byte {
 	if len(stream) == 0 || len(injected) == 0 {
 		return stream
 	}
 	values := make([][]byte, 0, len(injected))
 	for _, v := range injected {
-		if b := []byte(v.Value); len(b) >= scrubMinValueLen {
-			values = append(values, b)
+		b := []byte(v.Value)
+		if len(b) < scrubMinValueLen {
+			continue
+		}
+		values = append(values, b)
+		if spell == nil {
+			continue
+		}
+		if spelled := spell(v.Value); len(spelled) > 0 && !bytes.Equal(spelled, b) {
+			values = append(values, spelled)
 		}
 	}
 	sort.Slice(values, func(i, j int) bool { return len(values[i]) > len(values[j]) })

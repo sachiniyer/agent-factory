@@ -236,6 +236,8 @@ var verbatimInstanceFields = map[string]string{
 	// ("unregistered directory", "a symlink") — the same branch-name policy as
 	// Branch above. Path is collapsed and Refusal scrubDiagnostic'd in
 	// redactInstanceData.
+	// Its LastCause and Remedy are blanked in redactInstanceData.
+	"KillPending.State":          "bounded KillPending* state written only from session's named constants (#8381)",
 	"KillNeedsOperator.Kind":     "bounded KillNeedsOperator* discriminator written only from session's named constants (#8265)",
 	"KillNeedsOperator.Occupant": "the occupant's registered branch ref or an af-minted occupant-kind word — same branch-name policy as Branch above; its Path is collapsed and its Refusal scrubDiagnostic'd in redactInstanceData",
 	// Same class as LostRestoreFailure.Error: daemon writes af's own refusal

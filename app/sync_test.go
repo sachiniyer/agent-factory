@@ -382,3 +382,24 @@ func TestAddInstanceFromSnapshot_EmptyWorktreePath(t *testing.T) {
 	withPath.Worktree.WorktreePath = "/repo/wt"
 	require.False(t, snapshotAwaitingWorktree(withPath))
 }
+
+// An already-open row follows how its kill is going (#8381): only a rebuild used
+// to pick the daemon's account of it up.
+func TestSnapshotReconcilesPendingKill(t *testing.T) {
+	h := newTestHome(t)
+	inst := instanceWithFakeBackend(t, "stuck")
+	data := inst.ToInstanceData()
+	data.UserKilled = true
+	data.KillPending = &session.KillPendingData{
+		State: session.KillPendingFailing, Failures: 7, LastCause: "timed out", Remedy: "run `af x`",
+	}
+
+	require.True(t, h.updateInstanceFromSnapshot(inst, data))
+	require.Equal(t, data.KillPending, inst.KillPendingSnapshot())
+	require.False(t, h.updateInstanceFromSnapshot(inst, data), "an unchanged kill is not a repaint")
+	require.ErrorContains(t, interactiveGuard(inst), "pending deletion — run `af x`")
+
+	data.KillPending = &session.KillPendingData{State: session.KillPendingFailing, Failures: 8}
+	require.True(t, h.updateInstanceFromSnapshot(inst, data))
+	require.Equal(t, 8, inst.KillPendingSnapshot().Failures)
+}

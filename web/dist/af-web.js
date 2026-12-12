@@ -6614,6 +6614,24 @@ function pausedDetail(s, now = /* @__PURE__ */ new Date()) {
   const reason = p.reason?.trim() ?? "";
   return reason === "" ? `paused ${formatPaneChurnAge(since, now)} ago` : `paused ${formatPaneChurnAge(since, now)} ago \xB7 ${reason}`;
 }
+function isKillPending(s) {
+  return s.user_killed === true && !hasInFlightOp(s);
+}
+function killPendingDetail(s, now = /* @__PURE__ */ new Date()) {
+  if (!isKillPending(s)) {
+    return "";
+  }
+  const k = s.kill_pending ?? {};
+  const since = k.since ? new Date(k.since) : null;
+  const age = since && !Number.isNaN(since.getTime()) ? formatPaneChurnAge(since, now) : "";
+  const failures = k.failures ?? 0;
+  if (failures <= 0) {
+    return age === "" ? "kill pending" : `kill pending for ${age}`;
+  }
+  const lead = k.state === "failing" ? "kill keeps failing" : k.state === "stopped" ? "kill stopped" : "kill retrying";
+  const attempts = `${failures} failed ${failures === 1 ? "attempt" : "attempts"}${age === "" ? "" : ` in ${age}`}`;
+  return [lead, attempts, k.remedy ?? "", k.last_cause ?? ""].filter((part) => part !== "").join(" \xB7 ");
+}
 function formatPaneChurnAge(churn, now) {
   return formatDuration(now.getTime() - churn.getTime());
 }
@@ -6627,10 +6645,16 @@ function rowStatus(s) {
   if (op !== InFlightOp.None) {
     return WORKING;
   }
+  if (isKillPending(s) && !isArchived(s)) {
+    return { icon: DEAD_ICON, kind: "dead", label: "Kill pending" };
+  }
   return dotForLiveness(livenessOf(s));
 }
 function isWorking(s) {
   return rowStatus(s).kind === "working";
+}
+function hasInFlightOp(s) {
+  return (s.in_flight_op ?? InFlightOp.None) !== InFlightOp.None;
 }
 function isRestoringLiveSession(s) {
   const lv = livenessOf(s);
@@ -6810,27 +6834,31 @@ function isOffBoxWorkspace(s) {
 function rowTitle(s) {
   const lv = livenessOf(s);
   const op = s.in_flight_op ?? InFlightOp.None;
+  const killPending = isKillPending(s);
   let title = s.title;
   if (isOffBoxWorkspace(s)) {
     title = "[remote] " + title;
   }
-  if (lv === Liveness.Lost) {
+  if (lv === Liveness.Lost && !killPending) {
     title = "[lost] " + title;
   }
   if (op === InFlightOp.Killing || op === InFlightOp.Archiving) {
     title = "[deleting] " + title;
   }
-  if (lv === Liveness.LimitReached) {
+  if (lv === Liveness.LimitReached && !killPending) {
     title = limitBadgePrefix(s) + title;
   }
   if (archiveWarningText(s) !== "") {
     title = "[archive incomplete] " + title;
   }
-  if (s.unreachable?.since && s.unreachable?.error) {
+  if (s.unreachable?.since && s.unreachable?.error && !killPending) {
     title = "[unreachable] " + title;
   }
-  if (s.paused) {
+  if (s.paused && !killPending) {
     title = (s.resuming ? "[resuming] " : "[paused] ") + title;
+  }
+  if (killPending) {
+    title = "[kill pending] " + title;
   }
   if (s.model_change) {
     title = "[model changed] " + title;
@@ -7071,7 +7099,7 @@ function isMutationOutcomeUncertain(e) {
   return isMutationCommittedError(e) || !(e instanceof ApiError) || !e.daemonRejected;
 }
 var CLIENT_VERSION_HEADER = "X-AF-Client-Version";
-var CLIENT_VERSION = "ec7ca8f63b17";
+var CLIENT_VERSION = "809d85831df1";
 async function af(method, body, token2, signal) {
   const headers = {
     "Content-Type": "application/json",
@@ -22029,14 +22057,17 @@ function sessionRow(s, selected, openSession, buildActions, previous) {
   const killable = isKillableSession(s);
   const managed = isActionableSession(s) || killable;
   const title = h("div", { class: "af-row-title" }, rowTitle(s));
-  const pauseDetailText = pausedDetail(s);
-  const outageDetail = pauseDetailText !== "" ? pauseDetailText : unreachableDetail(s);
+  const killDetailText = killPendingDetail(s);
+  const pauseDetailText = killDetailText === "" ? pausedDetail(s) : "";
+  const outageDetail = killDetailText || pauseDetailText || unreachableDetail(s);
   const idleDetail = outageDetail === "" ? idleReasonDetail(s) : outageDetail;
   const branchParts = [];
   if ((selected || outageDetail !== "") && idleDetail) {
     const idle = h("span", { class: "af-idle-reason" }, idleDetail);
     idle.dataset.idleReason = s.idle_reason ?? "";
-    if (pauseDetailText !== "" && s.paused?.since && !s.resuming) {
+    if (killDetailText !== "") {
+      idle.dataset.killPending = JSON.stringify(s.kill_pending ?? {});
+    } else if (pauseDetailText !== "" && s.paused?.since && !s.resuming) {
       idle.dataset.pausedSince = s.paused.since;
       idle.dataset.pausedReason = s.paused.reason ?? "";
     } else if (outageDetail !== "" && s.unreachable) {
@@ -22061,7 +22092,8 @@ function sessionRow(s, selected, openSession, buildActions, previous) {
     placed.title = placementDetail(s);
     branchParts.push(" \xB7 ", placed);
   }
-  const branch = h("div", { class: "af-row-branch" }, ...branchParts);
+  const wraps = killDetailText !== "" && !!s.kill_pending?.remedy;
+  const branch = h("div", { class: `af-row-branch${wraps ? " af-row-branch-wrap" : ""}` }, ...branchParts);
   const stateLabel = h("span", { class: "af-visually-hidden" }, ` ${OPERATOR_KIND_LABELS[operator]}`);
   const main = h("div", { class: "af-row-main" }, title, stateLabel, branch);
   const cls = `af-row af-row-operator-${operator}${selected ? " af-row-selected" : ""}${isArchived(s) ? " af-row-archived" : ""}${actionable ? "" : " af-row-inert"}${creating ? " af-row-creating" : ""}`;
@@ -22118,6 +22150,10 @@ function sessionRow(s, selected, openSession, buildActions, previous) {
   return row;
 }
 function refreshIdleReasonAges(root2, now = /* @__PURE__ */ new Date()) {
+  for (const idle of root2.querySelectorAll(".af-idle-reason[data-kill-pending]")) {
+    const pending = JSON.parse(idle.dataset.killPending ?? "{}");
+    repaintIdleDetail(idle, killPendingDetail({ user_killed: true, kill_pending: pending }, now));
+  }
   for (const idle of root2.querySelectorAll(".af-idle-reason[data-paused-since]")) {
     const detail = pausedDetail(
       {
@@ -22136,15 +22172,7 @@ function refreshIdleReasonAges(root2, now = /* @__PURE__ */ new Date()) {
       },
       now
     );
-    idle.textContent = detail;
-    const row = idle.closest(".af-row");
-    if (row) {
-      const reason = detail ? `; ${detail}` : "";
-      row.setAttribute(
-        "title",
-        `${row.dataset.idleTitleBase ?? ""}${reason}${row.dataset.idleTitleModel ?? ""}${row.dataset.idleTitleArchive ?? ""}${row.dataset.idleTitleCallback ?? ""}${row.dataset.idleTitleAgentConfig ?? ""}${row.dataset.idleTitleInert ?? ""}`
-      );
-    }
+    repaintIdleDetail(idle, detail);
   }
   for (const idle of root2.querySelectorAll(".af-idle-reason[data-pane-churn-at]")) {
     const detail = idleReasonDetail(
@@ -22154,15 +22182,18 @@ function refreshIdleReasonAges(root2, now = /* @__PURE__ */ new Date()) {
       },
       now
     );
-    idle.textContent = detail;
-    const row = idle.closest(".af-row");
-    if (row) {
-      const reason = detail ? `; ${detail}` : "";
-      row.setAttribute(
-        "title",
-        `${row.dataset.idleTitleBase ?? ""}${reason}${row.dataset.idleTitleModel ?? ""}${row.dataset.idleTitleArchive ?? ""}${row.dataset.idleTitleCallback ?? ""}${row.dataset.idleTitleAgentConfig ?? ""}${row.dataset.idleTitleInert ?? ""}`
-      );
-    }
+    repaintIdleDetail(idle, detail);
+  }
+}
+function repaintIdleDetail(idle, detail) {
+  idle.textContent = detail;
+  const row = idle.closest(".af-row");
+  if (row) {
+    const reason = detail ? `; ${detail}` : "";
+    row.setAttribute(
+      "title",
+      `${row.dataset.idleTitleBase ?? ""}${reason}${row.dataset.idleTitleModel ?? ""}${row.dataset.idleTitleArchive ?? ""}${row.dataset.idleTitleCallback ?? ""}${row.dataset.idleTitleAgentConfig ?? ""}${row.dataset.idleTitleInert ?? ""}`
+    );
   }
 }
 

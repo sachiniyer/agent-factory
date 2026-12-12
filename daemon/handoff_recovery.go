@@ -183,6 +183,17 @@ func (m *Manager) retryPendingHandoff(entry pendingHandoffEntry, mission string,
 		return handoffRetryNotPerformed, nil
 	}
 
+	// Resume a paused row before the readiness wait or probe reaches its
+	// remote (#5571 W11): handoff delivery funnels through EnsureRemoteAwake
+	// first, matching the handoff RPC. The idle evaluator excludes a
+	// pending-mission row from pausing, but this wake gate is the
+	// defense-in-depth that keeps a paused row from burning its readiness
+	// budget against the deadRemoteAgentServer sentinel. On an awake row
+	// ensureRemoteAwake is a no-op (returns nil immediately).
+	if err := m.ensureRemoteAwake(entry.repoID, entry.instance); err != nil {
+		return handoffRetryNotPerformed, err
+	}
+
 	// A startup-unknown row has `started` down, and the local backend refuses
 	// both the readiness capture and the send on such a row — so without this
 	// the retry would spend the full readiness timeout under these locks and

@@ -232,7 +232,8 @@ type pauseTransition struct {
 //
 // Kill and the status sweep deliberately do NOT call it: kill's delete_cmd
 // closes a paused host without waking it, and a probe must never be what
-// wakes a session.
+// wakes a session af paused. A host af did NOT pause has no marker to act on
+// here; external_pause.go covers it.
 //
 // ctx bounds only the WAIT for an in-flight transition — resume_cmd itself
 // runs on hookResumeTimeout so an operation's abandoned client cannot
@@ -520,7 +521,7 @@ func (i *Instance) SuspendForIdlePause(hooks *config.RemoteHooks, window time.Du
 			if rout, rcmd, rerr := runHookScriptWithResolvedEnvironment(hookResumeTimeout, hooks.ResumeCmd,
 				agent, selectors, passthrough, injected, "--name", slug); rerr != nil {
 				killHookScriptGroup(rcmd)
-				log.WarningLog.Printf("session %q: pause_cmd failed (%v) AND resume_cmd could not confirm the host: %v%s — the sandbox may be left suspended", i.Title, err, rerr, hookOutputSuffix(rout.CombinedDiagnostic()))
+				log.WarningLog.Printf("session %q: pause_cmd failed (%v) AND resume_cmd could not confirm the host: %v%s — the sandbox may be left suspended", i.Title, err, rerr, hookOutputSuffix(rout.CombinedDiagnostic(), rout.injected))
 			}
 		}
 		rebindErr := i.rebindHookTransport(persist)
@@ -560,7 +561,7 @@ func (i *Instance) SuspendForIdlePause(hooks *config.RemoteHooks, window time.Du
 			}
 			log.WarningLog.Printf("session %q: pause_cmd failed; reconnected and left running: %v", i.Title, err)
 		}
-		return false, fmt.Errorf("pause_cmd failed for session %q: %w%s", i.Title, err, hookOutputSuffix(out.CombinedDiagnostic()))
+		return false, fmt.Errorf("pause_cmd failed for session %q: %w%s", i.Title, err, hookOutputSuffix(out.CombinedDiagnostic(), out.injected))
 	}
 
 	// A kill that landed while the script ran owns the row now — its
@@ -634,7 +635,7 @@ func (i *Instance) resumeRemote(persist func(*Instance) error) error {
 		// wake after a kill deleted this row. Stop the group before the
 		// transition is released.
 		killHookScriptGroup(resumeProc)
-		return fmt.Errorf("session %q: resume_cmd failed: %w%s — the session stays paused; fix resume_cmd or the provider and retry", i.Title, err, hookOutputSuffix(out.CombinedDiagnostic()))
+		return fmt.Errorf("session %q: resume_cmd failed: %w%s — the session stays paused; fix resume_cmd or the provider and retry", i.Title, err, hookOutputSuffix(out.CombinedDiagnostic(), out.injected))
 	}
 	if err := i.rebindHookTransport(persist); err != nil {
 		// Reattachment fails on a killed row by construction — the reattach

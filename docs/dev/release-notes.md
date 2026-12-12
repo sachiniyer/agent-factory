@@ -8,6 +8,23 @@ Read [Release process](release-process.md) first for channels and versioning.
 Use the [release testing plan](release-testing-plan.md) for validation, then
 consult the relevant notes below when preparing the announcement.
 
+## Account-scoped sessions accept a closed set of unattended-mode flags (#8382)
+
+- A session running as an account refused every argument in the agent's command
+  that af did not write itself. That included the codex flags the 1.0.382 docs
+  named for an unattended sandbox session, so
+  `program_overrides.codex = "codex --dangerously-bypass-approvals-and-sandbox --dangerously-bypass-hook-trust"`
+  with `--account` failed to create.
+- Those two flags, codex's `-a`/`--ask-for-approval` and `-s`/`--sandbox`, and
+  claude's `--dangerously-skip-permissions` and `--permission-mode` are now
+  accepted with listed values. Everything else is still refused, and the refusal
+  names the argument, the accepted set and the docs.
+- **Upgrade effect:** a project whose `program_overrides` carries only these flags
+  can now be used with an account. A repository's checked-in `program_overrides`
+  can therefore turn off approvals for an account-scoped session, as it already
+  could for a session without one. Review that value in repositories you do not
+  control.
+
 ## `docker.mount_agent_credentials`: devin sessions now mount devin's real login (#8288)
 
 - With the grant on (`docker.mount_agent_credentials`, or its flat alias

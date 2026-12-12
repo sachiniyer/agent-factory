@@ -455,7 +455,9 @@ func (m *Manager) settleRemoteProbeFailure(
 	// sweep's own PauseTransitioning arm.
 	if instance.PauseTransitioning() || instance.IsPaused() {
 		m.clearRemoteLoss(key)
-		instance.ClearUnreachable()
+		if !instance.WakingUnreachableHost() {
+			instance.ClearUnreachable()
+		}
 		return
 	}
 	// Record the outage on the row FIRST (#5571 W1.3): the flag is an
@@ -468,7 +470,7 @@ func (m *Manager) settleRemoteProbeFailure(
 	// because it is definitive absence — af KNOWS there is no runtime to reach,
 	// and flagging it "unreachable" would invert the word's meaning.
 	if instance.AgentObservationCurrent(generation) && !errors.Is(probeErr, session.ErrRemoteSandboxNotProvisioned) {
-		instance.SetUnreachable(probeErr)
+		instance.SetUnreachable(instance.ExplainUnreachable(probeErr))
 	}
 	if before == session.LiveLost {
 		// Already settled where a failing probe would put it. There is nothing to
@@ -515,6 +517,8 @@ func (m *Manager) settleRemoteProbeFailure(
 			return
 		}
 		m.warn().Printf("remote session %q: agent-server unreachable and still unanswerable after %s — leaving its last-known status unchanged; unreachable is not evidence that this sandbox is gone", instance.Title, remoteLostGracePeriod)
+		// It may only be asleep, paused by something other than af (#8339).
+		m.wakeUnreachableHost(repoID, instance)
 		return
 	}
 	_ = instance.Transition(session.ObserveLiveness(session.LiveLost).AtEpoch(epoch))

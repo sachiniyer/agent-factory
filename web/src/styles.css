@@ -1112,6 +1112,16 @@ button:disabled,
   text-overflow: ellipsis;
 }
 
+/* A pending kill's way out is a command, which an ellipsis would cut (#8381). The
+ * clamp bounds a long cause after it; the row's title has the whole text. */
+.af-row-branch-wrap {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 8;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
 .af-row-branch-name {
   /* Inline text truncates within the branch; an atomic inline-flex box was
    * replaced wholesale by the parent's ellipsis, leaving only the separator. */

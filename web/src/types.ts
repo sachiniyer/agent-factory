@@ -100,6 +100,19 @@ export interface LostRestoreWait {
 
 export type PromptDeliveryStatus = "delivered" | "not-delivered" | "sent-unverified" | "could-not-confirm";
 
+/** Mirrors session.KillPendingData. A `state` this client does not know reads as a
+ *  plain retry. */
+export interface KillPendingData {
+  /** RFC3339; absent when the kill predates the field. */
+  since?: string;
+  state?: "recorded" | "retrying" | "failing" | "stopped" | (string & {});
+  /** Consecutive failed teardown attempts. */
+  failures?: number;
+  last_cause?: string;
+  /** What the operator can do, set only when af would accept the command in it. */
+  remedy?: string;
+}
+
 /** Live remote-probe outage projection (#5571 W1.3): `since` (RFC3339) anchors
  *  the first unanswered probe of the episode, `error` is the last transport
  *  failure — already collapsed, bounded, and token-redacted by the daemon. */
@@ -276,6 +289,10 @@ export interface SessionData {
   startup_state_unknown?: boolean;
   /** Durable kill intent; surviving rows must expose no runtime retry actions. */
   user_killed?: boolean;
+  /** How that kill is going (#8381): present exactly while user_killed is set, and
+   *  absent on a daemon from before the field. The daemon bounds and redacts the
+   *  text; clients render it verbatim. */
+  kill_pending?: KillPendingData;
   /** Backend discriminator; "remote" marks a remote-hook session (→ [remote]). */
   backend_type?: string;
   /** The daemon's OWN answer, per tab kind, to "may this session gain one of

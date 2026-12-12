@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"syscall"
 
 	"github.com/sachiniyer/agent-factory/internal/pathutil"
 	"github.com/sachiniyer/agent-factory/log"
@@ -430,6 +431,104 @@ func concreteDefaultAFHome(absHome string) string {
 		return ""
 	}
 	return absDefault
+}
+
+// afHomeSelfUID is the uid the read-only diagnostic compares the AF home's owner
+// against to predict secureAFHomeForPath's chmod refusal. A var (not a literal
+// os.Getuid call) so a test can stage the foreign-ownership divergence without
+// spawning a second user — the same injection doctor/skew.go's selfUID exists
+// for, and the one the reproduced bug state needs: a non-owner running the
+// diagnostic against a home it can read but cannot chmod.
+var afHomeSelfUID = os.Getuid
+
+// afHomeReadOnlyFS reports whether a directory lives on a read-only-mounted
+// filesystem — the EROFS half of secureAFHomeForPath's refusal. It is
+// platform-split (the read-only flag differs by kernel) and a var so a test can
+// stage EROFS without mounting a filesystem read-only.
+var afHomeReadOnlyFS = afHomeReadOnlyFSProbe
+
+// secureAFHomeRefusalForReadOnly predicts, WITHOUT performing it, whether
+// secureAFHomeForPath would refuse to secure the default AF home for configDir.
+// loadConfig secures the default home (chmod 0700) before reading anything and
+// refuses when it cannot; LoadConfigReadOnly does not, so on a home a user can
+// read but cannot chmod the diagnostic reported success while af refused to
+// start — a diagnostic that disagrees with the thing it diagnoses is worse than
+// no diagnostic (#3660 review).
+//
+// Only the CONCRETE default home (or an alias symlink INTO it) is chmod-repaired
+// at startup; concreteDefaultAFHome returns "" for a custom AGENT_FACTORY_HOME,
+// a default-name symlink, or a missing home, and startup leaves those alone — so
+// none of them diverge and this probe refuses none of them. The repair target is
+// the concrete default even for an alias (af chmods the default's real path,
+// never the alias link), so the alias arrangement is covered too: a uid-check
+// that Lstats the alias home itself would read a symlink, skip it, and leave the
+// alias divergence open; Lstat'ing the repair target closes it.
+//
+// Two refusal bands are predictable without the chmod they stand in for:
+//   - the running user does not own the repair target (os.Chmod returns EPERM), and
+//   - the repair target's filesystem is mounted read-only (os.Chmod returns EROFS,
+//     even for its owner — the uid check alone cannot catch this).
+//
+// The ownership band is a chmod-refusal only for an UNPRIVILEGED caller: root
+// (uid 0, and on Linux any holder of CAP_FOWNER) can chmod a dir it does not own,
+// so os.Chmod never returns EPERM and secureAFHomeForPath boots against a
+// foreign-owned default — the uid comparison is skipped for uid 0 to match that.
+// CAP_FOWNER on a non-root caller is a narrower residual this predictor does not
+// probe, the way the uid check is a predictor rather than the chmod itself.
+//
+// Neither band applies when startup would not chmod at all. secureAFHomeForPath's
+// symlink branch returns without chmod when the alias target already has mode
+// 0700 — so an alias into a 0700 default boots on a read-only filesystem or under
+// a foreign owner. Mirroring that condition here (the configured home a symlink
+// whose target is a 0700 directory) keeps the prediction from refusing a state
+// startup accepts, the inverse of the divergence this predictor exists to close.
+//
+// On a platform where afHomeReadOnlyFSProbe cannot identify a read-only mount the
+// uid check stands as the only predictor: never refusing a state startup might
+// accept on read-only grounds there, conservative the way singleton_lock_fs_other
+// refuses to vouch for an unknown filesystem. The probe is no-write: it Lstats
+// and reads statfs; it never chmods, creates, or touches the home, preserving the
+// no-write contract validate/doctor's tests pin.
+func secureAFHomeRefusalForReadOnly(configDir string) error {
+	absHome, err := filepath.Abs(configDir)
+	if err != nil {
+		return nil
+	}
+	repairTarget := concreteDefaultAFHome(absHome)
+	if repairTarget == "" {
+		return nil
+	}
+	info, err := os.Lstat(repairTarget)
+	if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		// No concrete regular dir to chmod: startup either created one from
+		// nothing (a write this read-only path must not perform) or refused on
+		// a non-dir. Neither is the chmod-refusal this predicts; let the read
+		// path report Missing or its own error.
+		return nil
+	}
+	// Mirror secureAFHomeForPath's symlink branch: when the configured home is an
+	// alias symlink whose target already has mode 0700, startup returns from that
+	// branch without chmoding — so neither the foreign-ownership nor the
+	// read-only-filesystem refusal this predicts applies, and predicting one
+	// would refuse a state startup boots on (the inverse divergence). Only the
+	// alias direction is covered: the default name itself being a symlink is
+	// custom ownership (concreteDefaultAFHome returned "" above) and is never
+	// repaired.
+	if homeInfo, homeErr := os.Lstat(absHome); homeErr == nil && homeInfo.Mode()&os.ModeSymlink != 0 {
+		if target, statErr := os.Stat(absHome); statErr == nil && target.IsDir() && target.Mode().Perm() == 0o700 {
+			return nil
+		}
+	}
+	selfUID := afHomeSelfUID()
+	if st, ok := info.Sys().(*syscall.Stat_t); ok && selfUID != 0 && selfUID != int(st.Uid) {
+		return fmt.Errorf("failed to secure config directory: af would chmod %s to 0700 at startup, but the current user (uid %d) does not own it (owner uid %d); fix the directory ownership (e.g. `sudo chown -R $(id -u) %s`), or set AGENT_FACTORY_HOME to a directory you own",
+			prettyHomePath(repairTarget), selfUID, st.Uid, prettyHomePath(repairTarget))
+	}
+	if readOnly, statErr := afHomeReadOnlyFS(repairTarget); statErr == nil && readOnly {
+		return fmt.Errorf("failed to secure config directory: af would chmod %s to 0700 at startup, but its filesystem is mounted read-only; remount it read-write, or set AGENT_FACTORY_HOME to a directory on a writable filesystem",
+			prettyHomePath(repairTarget))
+	}
+	return nil
 }
 
 // resolveWriteTarget returns the file an atomic write should actually replace.

@@ -129,3 +129,97 @@ func TestAccountsListShowsTheRefreshVerdictWhenItNeedsAttention(t *testing.T) {
 		}
 	}
 }
+
+// TestAccountsAddJSONRefreshAgreesWithList is the consistency guard the shared
+// AccountEntry type exists for: `add --json` and `list --json` are two surfaces
+// reading the same shared struct, and the broker's refresh verdict must not
+// differ between them. The add path once hand-built its entry without setting
+// Refresh, so it omitted the verdict via omitzero while list --json reported it
+// (#8340).
+func TestAccountsAddJSONRefreshAgreesWithList(t *testing.T) {
+	home := t.TempDir()
+
+	// A claude account with a login_required verdict: the credential file is
+	// absent (add leaves the directory empty), and the status carries no
+	// version, so credbroker.Current reports it as current while the file
+	// remains missing.
+	if _, _, err := runAccountsInHome(t, home, "add", "claude", "broken"); err != nil {
+		t.Fatalf("add claude broken: %v", err)
+	}
+	writeBrokerStatus(t, home, "claude", "broken", "login_required",
+		"the provider refused the refresh token; log in again", "")
+
+	// A codex account with a refresh_failed verdict: the credential file is
+	// present, and the status's version is its digest, so credbroker.Current
+	// reports it as current while the file still holds those bytes.
+	if _, _, err := runAccountsInHome(t, home, "add", "codex", "dead"); err != nil {
+		t.Fatalf("add codex dead: %v", err)
+	}
+	v := loginWith(t, home, "codex", "dead", `{"tokens":{}}`)
+	writeBrokerStatus(t, home, "codex", "dead", "refresh_failed",
+		"the token endpoint refused the refresh (HTTP 503)", v)
+
+	for _, tc := range []struct{ agent, name, wantState string }{
+		{"claude", "broken", "login_required"},
+		{"codex", "dead", "refresh_failed"},
+	} {
+		// Re-register via add --json (idempotent). Before the fix, this
+		// omitted refresh entirely because the entry was hand-built without
+		// setting Refresh.
+		addOut, _, err := runAccountsInHome(t, home, "add", tc.agent, tc.name, "--json")
+		if err != nil {
+			t.Fatalf("%s/%s: add --json failed: %v", tc.agent, tc.name, err)
+		}
+		addEnv := requireEnvelope(t, addOut, "stdout")
+		if addEnv.Error != nil {
+			t.Fatalf("%s/%s: add envelope carries an error: %q", tc.agent, tc.name, addOut)
+		}
+		var addEntry accountEntry
+		if err := json.Unmarshal(addEnv.Data, &addEntry); err != nil {
+			t.Fatalf("%s/%s: add envelope data is not an accountEntry: %v (%q)",
+				tc.agent, tc.name, err, addOut)
+		}
+		if addEntry.Refresh.State != tc.wantState {
+			t.Fatalf("%s/%s: add --json refresh state is %q, want %q: %q",
+				tc.agent, tc.name, addEntry.Refresh.State, tc.wantState, addOut)
+		}
+
+		// List via list --json — the surface that already used the builder.
+		listOut, _, err := runAccountsInHome(t, home, "list", tc.agent, "--json")
+		if err != nil {
+			t.Fatalf("%s/%s: list --json failed: %v", tc.agent, tc.name, err)
+		}
+		listEnv := requireEnvelope(t, listOut, "stdout")
+		if listEnv.Error != nil {
+			t.Fatalf("%s/%s: list envelope carries an error: %q", tc.agent, tc.name, listOut)
+		}
+		var listEntries []accountEntry
+		if err := json.Unmarshal(listEnv.Data, &listEntries); err != nil {
+			t.Fatalf("%s/%s: list envelope data is not a list of accountEntry: %v (%q)",
+				tc.agent, tc.name, err, listOut)
+		}
+		var listEntry accountEntry
+		for _, e := range listEntries {
+			if e.Name == tc.name {
+				listEntry = e
+				break
+			}
+		}
+		if listEntry.Name != tc.name {
+			t.Fatalf("%s/%s: list --json did not include this account: %q",
+				tc.agent, tc.name, listOut)
+		}
+		if listEntry.Refresh.State != tc.wantState {
+			t.Fatalf("%s/%s: list --json refresh state is %q, want %q: %q",
+				tc.agent, tc.name, listEntry.Refresh.State, tc.wantState, listOut)
+		}
+
+		// The two surfaces must report the identical verdict: same state,
+		// summary, and times. Before the fix, add --json omitted refresh
+		// entirely via omitzero while list --json reported it.
+		if addEntry.Refresh != listEntry.Refresh {
+			t.Fatalf("%s/%s: add --json and list --json disagree on the broker's refresh verdict:\nadd: %+v\nlist: %+v\nadd: %q\nlist: %q",
+				tc.agent, tc.name, addEntry.Refresh, listEntry.Refresh, addOut, listOut)
+		}
+	}
+}

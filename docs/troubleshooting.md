@@ -27,6 +27,9 @@ that accumulate silently rather than failing loudly:
 - `af_` tmux sessions with no backing session record;
 - abandoned agent-factory homes and daemons under the temp dir, and temp
   directories holding nothing but a socket nobody answers on;
+- free space on each filesystem backing the AF home and the session worktree
+  parent — a warning under the low watermark and a failure nearly full, before
+  state writes, checkouts, and archives start hitting ENOSPC;
 - daemon health: control socket, autostart unit, pid file, binary freshness;
 - client/daemon version skew, and the ways a stale daemon survives an upgrade —
   a second daemon on this home, an autostart unit launching a different `af`
@@ -67,6 +70,12 @@ script on it.
 crash, a reboot, or a worktree someone deleted by hand. Select it and press
 **`r`**, or run `af sessions restore <title>`. Restore is the right move first;
 `af sessions kill` is permanent and takes uncommitted work with it.
+
+**A session says [kill pending].** You killed it, and af has not been able to
+finish: the row has the last cause and how many attempts failed. af keeps trying,
+so a host that comes back ends it. If the host is gone for good, the row names
+the command that drops af's record, once enough attempts have failed. The fields
+are in the [HTTP API guide](http-api.md#pending-kill).
 
 **A session is idle and you cannot tell why.** Every idle row carries the reason
 the daemon can mechanically establish — `usage limit`, `process exited`,

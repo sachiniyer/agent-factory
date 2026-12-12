@@ -38,8 +38,8 @@ const cleanupRetryEscalationThreshold = 6
 //     identical inputs cannot produce a different answer, so the record stops
 //     being retried and is surfaced once for the operator to act on.
 //
-// Identical refusals are reported once per backoff STEP rather than once per
-// attempt (#8265): a fleet of stuck kills used to emit the same warning on
+// Each distinct refusal is reported once, then counted on the row instead of
+// logged (#8265, #8381): a fleet of stuck kills used to emit the same warning on
 // every attempt, which is where a daemon restart's 1,662-line storm came from.
 //
 // The zero value is ready to use. State is in-memory on purpose: a daemon restart
@@ -51,11 +51,8 @@ type CleanupRetry struct {
 	escalated           bool
 	retired             bool
 	retirementReported  bool
-	// lastReportedRefusal and lastReportedBackoff dedupe the per-attempt
-	// warning: an identical refusal is reported once per backoff step (the
-	// interval it was last reported at), not on every attempt.
-	lastReportedRefusal string
-	lastReportedBackoff time.Duration
+	// reported dedupes the per-attempt warning: one report per distinct cause.
+	reported causeLog
 }
 
 // Due reports whether another attempt is allowed now. A retired entry never is.
@@ -70,6 +67,13 @@ func (r *CleanupRetry) Due(now time.Time) bool {
 // given up on. It stays true until the entry is dropped (daemon restart).
 func (r *CleanupRetry) Retired() bool { return r.retired }
 
+// Restart makes the next attempt due now and starts the cadence over, for a
+// caller that just changed what the attempts were failing on. What was already
+// reported stays reported: the same failure after it is not news.
+func (r *CleanupRetry) Restart() {
+	*r = CleanupRetry{escalated: r.escalated, reported: r.reported}
+}
+
 // Failures is the consecutive-failure count, for reporting.
 func (r *CleanupRetry) Failures() int { return r.consecutiveFailures }
 
@@ -78,10 +82,9 @@ func (r *CleanupRetry) Failures() int { return r.consecutiveFailures }
 //   - escalate: this failure earns an operator-visible escalation — true
 //     exactly once per streak, either when the cause is marked needs-operator
 //     (retire) or when the failure count crosses the threshold.
-//   - report: this refusal text is being seen for the first time, or at a new
-//     backoff step — the caller should log it once. An identical refusal at a
-//     step it already reported at returns false, so a never-healing cause does
-//     not reprint its warning on every attempt (#8265).
+//   - report: this cause is being seen for the first time — the caller should
+//     log it. A cause already reported returns false, so one that never heals
+//     does not reprint its warning on every attempt (#8265, #8381).
 func (r *CleanupRetry) RecordFailure(now time.Time, err error) (escalate, report bool) {
 	if r.retired {
 		return false, false
@@ -101,19 +104,12 @@ func (r *CleanupRetry) RecordFailure(now time.Time, err error) (escalate, report
 		r.escalated = true
 		return true, true
 	}
-	backoff := cleanupRetryBackoff(r.consecutiveFailures)
-	r.nextAttempt = now.Add(backoff)
+	r.nextAttempt = now.Add(cleanupRetryBackoff(r.consecutiveFailures))
 	if r.consecutiveFailures >= cleanupRetryEscalationThreshold && !r.escalated {
 		escalate = true
 		r.escalated = true
 	}
-	text := err.Error()
-	if text != r.lastReportedRefusal || backoff != r.lastReportedBackoff {
-		report = true
-		r.lastReportedRefusal = text
-		r.lastReportedBackoff = backoff
-	}
-	return escalate, report
+	return escalate, r.reported.first(err.Error())
 }
 
 // cleanupRetryBackoff doubles the base per consecutive failure and settles at the

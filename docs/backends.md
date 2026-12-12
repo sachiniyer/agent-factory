@@ -21,7 +21,9 @@ reaches the workspace's own `127.0.0.1:<port>` through the agent-server's port
 relay over the session's existing connection, so the tab shows the dev server
 running inside the sandbox, never a daemon-host port. Plain HTTP external URLs
 cannot be framed by the HTTPS web UI. Admitted remote web tabs
-can be closed, renamed, and reordered like local web tabs.
+can be closed, renamed, and reordered like local web tabs. A docs tab needs
+nothing from the workspace — it edits a proposal in the daemon's own store —
+so it is admitted on every backend.
 
 | Backend | Where the agent runs | Selected with |
 |---------|----------------------|---------------|
@@ -1727,8 +1729,10 @@ config, so the host's own login is neither read nor replaced.
   is refused, logged, and never reaches a sibling session (devin's file, in which
   nothing rotates, must decode to the registry copy exactly: every optional key
   its format defines redirects the key or devin's updater, so an added one is
-  refused too, and the same check guards its last write-back at teardown) — and the host must
-  still hold the live send licence, so a host taken off the list keeps a
+  refused too); the same check guards every credential's last write-back at
+  teardown, and the write-back on handoff `--account`'s outgoing-account path
+  (#8287) — and the host must still hold the live send licence, so a host taken
+  off the list keeps a
   reachable, removable scope but commits nothing and is sent nothing new. The
   push is
   conditional and lossless: the host moves each destination aside, re-proves
@@ -1818,7 +1822,10 @@ config, so the host's own login is neither read nor replaced.
   approval prompts still appear unless the codex command itself opts out —
   `--dangerously-bypass-hook-trust` skips the review, `-a never` (or
   `--dangerously-bypass-approvals-and-sandbox`) the prompts — which you set with
-  `program_overrides.codex`; af never adds either. While one of those screens is
+  `program_overrides.codex`; af never adds either. An account-scoped session
+  accepts those flags and few others: see
+  [Run unattended on an account](usage-limits.md#run-unattended-on-an-account)
+  for a working command. While one of those screens is
   up, af holds prompt delivery and sends no key: a send is refused with the
   reason, and a create whose prompt cannot be delivered fails with it.
 
@@ -1903,10 +1910,7 @@ host the daemon's `GH_HOST` names. An ssh origin keeps using the host's own ssh 
   for example by an agent running `af sessions create` through its af callback,
   never gets push credentials. Neither does a session af has no record of who
   created, such as one from before af kept that record: re-create it to make it
-  eligible. A session without push credentials also can't prompt, schedule a
-  task for, or `archive --push` one that has them, or any session on an
-  opted-in machine, even one that has none (such as one listed through another
-  host entry for the same machine).
+  eligible.
 - **Only a machine no code you didn't place has run on.** When af places code
   you didn't place on a machine, it records a *taint* on that machine first,
   before any of the code can run, whichever login it runs as. That covers:
@@ -2020,7 +2024,7 @@ host the daemon's `GH_HOST` names. An ssh origin keeps using the host's own ssh 
 | Who | Gets the token? |
 |---|---|
 | Another session on the same host | **Not through af.** Its wiring names its own session directory, the daemon answers it only for its own origin and only through its own forward, and the token is never stored on the host. While the host is opted in, af has placed no code you didn't place on its machine since the last reset: it refuses to, and answers nobody on a machine where such code ever went. **But** sessions on one host share its ssh user. Any process running as that user can read a session's `0600` `af-callback.env`, connect to that session's own socket, and ask as that session, for that session's origin, until that session ends. That includes one of your sessions, or something a past session left running. That is the trust opting in grants (above). A Unix user per session would close it ([#6432](https://github.com/sachiniyer/agent-factory/issues/6432)). |
-| A repository running on a host you didn't opt in | **No.** A session it creates through af is never eligible and can't be created on a host you opted in. A machine one ran on is tainted: no push credentials, and no opting it in, until you recreate or wipe its users and run `af hosts reset-trust`. It also can't prompt, schedule for or `archive --push` a session that is eligible, or any session on an opted-in machine. |
+| A repository running on a host you didn't opt in | **No.** A session it creates through af is never eligible. A machine one ran on is tainted: no push credentials, and no opting it in, until you recreate or wipe its users and run `af hosts reset-trust`. |
 | Programs the agent runs (a Makefile, a script, a repository's git hooks) | **Never handed it.** af puts the token in no environment, command line or file of theirs. They run with the agent's authority, so they can run `git push` or `gh` themselves, exactly as on a local worktree with your `gh` login, and git is answered only for the session's own origin. |
 | Commands af runs itself | **The same, stated plainly.** `post_worktree_commands` and process tabs run in the session after provisioning has wired the helper and the shim and the callback is up. While the switch is on, they can call the helper or `gh` like any program in the session, and none of them is handed the token. `on_archive_command` for a sandbox session runs on the daemon machine, after the archive has revoked the callback, so it never sees the credential. |
 | Other users on the host | **No.** The session directory is `0700`, the callback file and socket are `0600`, and the token is never on a command line. Root on the host is trusted, as for synced accounts. |
@@ -2062,8 +2066,9 @@ apply. What the opt-in grants instead:
 
 - **Anything in the live sandbox can use your GitHub authority for that
   session's own origin.** The credential arrives per use over the session's af
-  callback (or, for the provision-time clone, through the ssh channel af itself
-  is running). While the session is live, every process inside the sandbox —
+  callback (or, for the cold clone, or a `workspace_seed` adopt's
+  `git fetch origin`, through the ssh channel af itself is running). While the
+  session is live, every process inside the sandbox —
   the agent, its hooks, anything it spawned — can ask for the credential the
   same way the session does. Opt in only a project whose hook sandbox you trust
   with your GitHub login for its repository.
@@ -2088,7 +2093,8 @@ apply. What the opt-in grants instead:
   unchanged.)
 - **The clone is covered.** `af`'s own provision-time clone of a private https
   GitHub origin is lent the credential straight from the daemon — no callback,
-  no disk, no argv.
+  no disk, no argv. With `workspace_seed`, the adopt's `git fetch origin`
+  against the repointed `origin` is too (same credential path).
 - **`launch_cmd` hook sessions are not covered.** That contract hands the
   transport and workspace to the hook script, so af neither clones nor wires
   the callback into it.
@@ -2259,9 +2265,13 @@ What the sandbox host needs, and what af does to it:
     reads as *absent* (`probeAbsent` in `daemon/restore.go` and
     `daemon/lostrestore_attempt.go`), not as a sandbox that answered dead. Absent
     means replacement is unconditional: the old runtime is torn down and a
-    fresh sandbox is provisioned from the session's branch on `origin`.
-    **Nothing is pushed first, so work the sandbox never pushed is not
-    preserved on this path**; only what already reached `origin` comes back.
+    fresh sandbox is provisioned from the session's branch on `origin`. A hook
+    session whose project configures `resume_cmd` is the exception ([remote
+    hooks](remote-hooks.md#idle-pause-pause_cmd-and-resume_cmd)): restore wakes
+    and reattaches the existing sandbox first, and refuses rather than replacing
+    a host that will not wake. **Nothing is pushed first, so work the sandbox
+    never pushed is not preserved on this path**; only what already reached
+    `origin` comes back.
     For a branch af chose at create and never saw pushed, the daemon verifies
     it at `origin` before fetching; an `origin` it cannot reach refuses the
     restore and reaps nothing rather than guess the branch.

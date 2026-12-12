@@ -281,24 +281,21 @@ settings may be seeded; notices explaining them are printed to stderr.`,
 			return jsonWrapError(cmd, accountsJSONFlag, err)
 		}
 
-		// The freshly registered account, including whether it already holds a
-		// credential: `add` is idempotent, so this is routinely run against an
-		// account that is already logged in, and reporting logged_in:false there
-		// would be a claim rather than an omission.
-		loggedIn, err := agentaccount.LoggedIn(home, agent, name)
-		if err != nil {
-			return jsonWrapError(cmd, accountsJSONFlag, err)
-		}
 		for _, notice := range agentaccount.RegistrationNotices(agent, dir) {
 			fmt.Fprintln(cmd.ErrOrStderr(), notice)
 		}
-		// RegistrationOnly mirrors the list path: like list --json and the
-		// daemon's register/list routes, this surface sets the field from
-		// sessionenv.AccountRegistrationOnly. The field is always emitted
-		// (never omitempty), so the uncomputed zero value would read as a
-		// "false" claim even for a registration-only agent (#3609 review).
-		entry := accountEntry{Agent: agent, Name: name, Dir: dir,
-			RegistrationOnly: sessionenv.AccountRegistrationOnly(agent), LoggedIn: loggedIn}
+		// The entry is built by the shared builder every other surface uses
+		// (daemon.AccountEntryFor), so the add path cannot drift from list
+		// --json or the daemon's register/list routes on any field. The builder
+		// resolves dir and logged_in the same way the list path does — `add` is
+		// idempotent, so an already-logged-in account reports logged_in:true —
+		// and fills the broker's refresh verdict, which the hand-built literal
+		// this replaced omitted via omitzero (#8340). dir is kept from Register
+		// above because the human output prints it bare for command substitution.
+		entry, err := daemon.AccountEntryFor(home, agent, name, sessionenv.AccountRegistrationOnly(agent))
+		if err != nil {
+			return jsonWrapError(cmd, accountsJSONFlag, err)
+		}
 		if accountsJSONFlag {
 			return apiproto.WriteEnvelope(cmd.OutOrStdout(), apiproto.Success(entry))
 		}

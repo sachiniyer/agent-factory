@@ -81,7 +81,7 @@ func tuiMutations() map[string]func() error {
 			_, err := startSessionThroughDaemon(nil, sessionStartRequest{Title: "s", RepoPath: "/r"})
 			return err
 		},
-		"/v1/KillSession": func() error { return killSessionThroughDaemon(daemon.KillSessionRequest{ID: "i"}) },
+		"/v1/KillSession": func() error { return killSessionThroughDaemon(daemon.KillSessionRequest{ID: "i"}, killRPCTimeout) },
 		"/v1/ArchiveSession": func() error {
 			_, _, err := archiveSessionThroughDaemon(daemon.ArchiveSessionRequest{ID: "i"})
 			return err

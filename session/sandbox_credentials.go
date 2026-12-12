@@ -170,6 +170,13 @@ func mintForProvision(spec *ProvisionSpec, kind BackendKind, creds SandboxCreden
 		log.WarningLog.Printf("provisioning a %s sandbox with no callback credential: nothing is available to mint one, so its agent will not be able to call af", kind)
 		return SandboxCredential{UnavailableReason: "the daemon attached no callback credential minter to this session"}
 	}
+	// The provision-time credential seam rides the same gate: only a
+	// hook-provisioned clone reads it, and only the daemon implements it.
+	// Attached BEFORE the mint so a refusal still exposes the fetch — the
+	// clone needs the GitHub token regardless of the callback's availability,
+	// and the degrade contract says a refused mint produces a callback-less
+	// session, not a failed provision (#8267).
+	spec.PushCredentialSource, _ = creds.(PushCredentialSource)
 	cred, err := creds.Mint()
 	if err != nil {
 		return SandboxCredential{UnavailableReason: err.Error()}
@@ -180,9 +187,6 @@ func mintForProvision(spec *ProvisionSpec, kind BackendKind, creds SandboxCreden
 	// too late to keep a dead token out of the launched server's environment
 	// (#5571 W3.1, PR #5577 review).
 	spec.CallbackRevalidate = cred.Revalidate
-	// The provision-time credential seam rides the same gate: only a
-	// hook-provisioned clone reads it, and only the daemon implements it.
-	spec.PushCredentialSource, _ = creds.(PushCredentialSource)
 	return cred
 }
 

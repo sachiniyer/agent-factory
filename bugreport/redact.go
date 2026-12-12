@@ -586,6 +586,16 @@ func (r *redactor) redactInstanceData(d *session.InstanceData) {
 	if d.Unreachable != nil && d.Unreachable.Error != "" {
 		d.Unreachable.Error = redactedMarker
 	}
+	// A pending kill's cause is the same transport detail, and its remedy spells
+	// out the title and the project path (#8381). State, age and count stay.
+	if d.KillPending != nil {
+		if d.KillPending.LastCause != "" {
+			d.KillPending.LastCause = redactedMarker
+		}
+		if d.KillPending.Remedy != "" {
+			d.KillPending.Remedy = redactedMarker
+		}
+	}
 	// CallbackUnavailable is a reason string minted from an error — mint
 	// refusals and revalidation failures can embed the operator's configured
 	// callback endpoint or sandbox host detail (e.g. the callback_url an

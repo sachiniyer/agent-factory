@@ -53,7 +53,7 @@ func (c *Client) KillSession(ctx context.Context, req daemon.KillSessionRequest)
 // place in the repo (#6233).
 func (c *Client) KillSessionKept(ctx context.Context, req daemon.KillSessionRequest) (session.KeptBranch, error) {
 	var resp daemon.KillSessionResponse
-	err := c.callCtx(ctx, "KillSession", req, &resp)
+	err := c.callCtxMin(ctx, KillWakeBudget(), "KillSession", req, &resp)
 	return resp.KeptBranch, err
 }
 
@@ -110,7 +110,7 @@ func (c *Client) ArchiveSession(req daemon.ArchiveSessionRequest) (string, *sess
 // RestoreSession asks the daemon to restore an archived, Lost, or Dead session.
 func (c *Client) RestoreSession(req daemon.RestoreSessionRequest) (string, error) {
 	var resp daemon.RestoreSessionResponse
-	err := c.call("RestoreSession", req, &resp)
+	err := c.callCtxMin(context.Background(), resumeAwareFloor(), "RestoreSession", req, &resp)
 	if err != nil && !IsMutationCommitted(err) {
 		return "", err
 	}
@@ -588,6 +588,13 @@ const registerURLSlack = time.Minute
 // Read per call: the budget var is test-shrinkable.
 func resumeAwareFloor() time.Duration {
 	return session.RemoteResumeBudget() + time.Minute
+}
+
+// KillWakeBudget is how long a kill of a remote-hook session may legitimately
+// take: a teardown that cannot reach its host runs resume_cmd and then tears
+// down once more, all inside the request (#8339).
+func KillWakeBudget() time.Duration {
+	return resumeAwareFloor() + 2*time.Minute
 }
 
 // RegisterProjectURL asks the daemon to clone a git URL on ITS host, with its

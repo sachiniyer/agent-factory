@@ -260,10 +260,14 @@ type sandboxProvisioner struct {
 	// credential was granted; each element is composed into the spawn as
 	// `-R "$N"` so the reverse forward gets the same ExitOnForwardFailure
 	// fatality, group teardown, and supervision.
-	tunnel      *tunnelChild
-	forward     string
-	socketPath  string
-	reverseFwds []string
+	tunnel *tunnelChild
+	// hostWakeNote is why the last resume_cmd af ran for this unreachable host
+	// failed (#8339); nil or empty when none did. Atomic because the readiness
+	// error reads it while a reap may hold reapMu for its whole bound.
+	hostWakeNote atomic.Pointer[string]
+	forward      string
+	socketPath   string
+	reverseFwds  []string
 	// tunnelLeader is the lock-free snapshot of tunnel's spawn the peer proof
 	// reads on EVERY fresh unix dial (#7495): it moves atomically with tunnel
 	// under setTunnel, because a dial must never take reapMu — account swaps
@@ -287,6 +291,8 @@ type sandboxProvisioner struct {
 	reapMu  sync.Mutex
 	reaped  bool
 	reapErr error
+	// reapLogged is the failures reap has already logged. Guarded by reapMu.
+	reapLogged causeLog
 	// reaping tells StopAllSandboxTunnels (#5564) that reap() owns this
 	// provisioner's stopTunnel, so a daemon exit skips it rather than park
 	// behind the remote teardown's timeouts. reap's own stopTunnel is its

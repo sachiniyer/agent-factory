@@ -390,6 +390,12 @@ func (o hookScriptOutput) DiagnosticSlice(raw string) string {
 // the same ones its delete must authenticate with (Codex round-7 #8236:
 // file-sourced tokens used to vanish on the reap path and leak the sandbox).
 func runHookScriptWithResolvedEnvironment(timeout time.Duration, name, agent string, authSelectors, passthrough []string, injected []remoteenv.Var, args ...string) (hookScriptOutput, *exec.Cmd, error) {
+	return runHookScriptUnder(context.Background(), timeout, name, agent, authSelectors, passthrough, injected, args...)
+}
+
+// runHookScriptUnder is runHookScriptWithResolvedEnvironment whose script also
+// stops when parent does, for a caller that can be superseded before the bound.
+func runHookScriptUnder(parent context.Context, timeout time.Duration, name, agent string, authSelectors, passthrough []string, injected []remoteenv.Var, args ...string) (hookScriptOutput, *exec.Cmd, error) {
 	makeContext := hookScriptMakeContext
 	if makeContext == nil {
 		makeContext = func(timeout time.Duration) (context.Context, context.CancelFunc) {
@@ -398,6 +404,7 @@ func runHookScriptWithResolvedEnvironment(timeout time.Duration, name, agent str
 	}
 	ctx, cancel := makeContext(timeout)
 	defer cancel()
+	defer context.AfterFunc(parent, cancel)()
 
 	// Regular files, not pipes: see the doc comment. Unlinked immediately on
 	// return — a lingering writer keeps its fd valid and simply writes into an
@@ -560,6 +567,9 @@ type hookProvisioner struct {
 	reapMu  sync.Mutex
 	reaped  bool
 	reapErr error
+	// reapLogged is the delete_cmd timeouts already logged: the daemon retries one
+	// for as long as it takes (#8381). Guarded by reapMu.
+	reapLogged causeLog
 }
 
 // provision runs launch_cmd, parses the endpoint it echoes, and returns the
@@ -670,7 +680,7 @@ func (p *hookProvisioner) launch() (*AgentServerEndpoint, error) {
 		// it. The path is added AFTER, so #1946's diagnostic detail and #1955's
 		// contract both hold.
 		return nil, fmt.Errorf("launch_cmd failed (%s): %w%s", p.hooks.LaunchCmd, err,
-			hookOutputSuffix(out.CombinedDiagnostic()))
+			hookOutputSuffix(out.CombinedDiagnostic(), out.injected))
 	}
 
 	endpoint, sawJSON, violation := parseHookEndpoint(string(out.Stdout))
@@ -686,16 +696,16 @@ func (p *hookProvisioner) launch() (*AgentServerEndpoint, error) {
 			"stdout carries the {\"url\",\"token\"} endpoint JSON and nothing else. Redirect every other "+
 			"writer off it — start a tunnel as `mytunnel >/dev/null 2>&1 &`, or send it to a file — and "+
 			"write progress to stderr instead. See docs/remote-hooks.md%s",
-			p.hooks.LaunchCmd, hookStdoutExcerpt(out.DiagnosticSlice(violation.offending)), hookOutputSuffix(out.CombinedDiagnostic()))
+			p.hooks.LaunchCmd, hookStdoutExcerpt(out.DiagnosticSlice(violation.offending), out.injected), hookOutputSuffix(out.CombinedDiagnostic(), out.injected))
 	}
 	if !sawJSON {
 		return nil, fmt.Errorf("launch_cmd (%s) exited 0 but printed no {\"url\",\"token\"} JSON on stdout "+
-			"(see docs/remote-hooks.md for the recipe)%s", p.hooks.LaunchCmd, hookOutputSuffix(out.CombinedDiagnostic()))
+			"(see docs/remote-hooks.md for the recipe)%s", p.hooks.LaunchCmd, hookOutputSuffix(out.CombinedDiagnostic(), out.injected))
 	}
 	return nil, fmt.Errorf("launch_cmd (%s) exited 0 and printed JSON on stdout, but it is not the endpoint record; "+
 		"it must echo the af agent-server's {\"url\",\"token\"} with both non-empty "+
 		"(see docs/remote-hooks.md for the recipe)%s",
-		p.hooks.LaunchCmd, hookOutputSuffix(out.CombinedDiagnostic()))
+		p.hooks.LaunchCmd, hookOutputSuffix(out.CombinedDiagnostic(), out.injected))
 }
 
 // reap runs delete_cmd to tear down whatever launch_cmd provisioned, idempotently
@@ -743,7 +753,7 @@ func (p *hookProvisioner) reap() error {
 		return nil
 	}
 	reapErr := fmt.Errorf("backend=hook: delete_cmd failed for %q: %s: %w", p.slug,
-		strings.TrimSpace(redactHookOutputTokens(string(out.CombinedDiagnostic()))), err)
+		strings.TrimSpace(redactHookOutputTokens(string(out.CombinedDiagnostic()), out.injected)), err)
 	if errors.Is(err, context.DeadlineExceeded) {
 		// A timeout is proof of NOTHING: delete_cmd was SIGKILLed mid-reap, so the
 		// remote workspace may still be running. Mark it unknown-state so
@@ -752,7 +762,9 @@ func (p *hookProvisioner) reap() error {
 		// buy one poll of retention and then return nil, deleting the record and
 		// leaking the workspace one poll later (#2529). Same as docker/ssh.
 		reapErr = fmt.Errorf("%w: %w", ErrWorkspaceStateUnknown, reapErr)
-		log.ErrorLog.Printf("%s", p.orphanWarning(reapErr))
+		if p.reapLogged.first(reapErr.Error()) {
+			log.ErrorLog.Printf("%s", p.orphanWarning(reapErr))
+		}
 		return reapErr
 	}
 	// delete_cmd ANSWERED with an error: the reap completed and TOLD us something, so
