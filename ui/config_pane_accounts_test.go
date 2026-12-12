@@ -266,7 +266,7 @@ func TestAccountsSectionIsAbsentUntilLoaded(t *testing.T) {
 }
 
 // The selected account explains what enter will do, and says the thing the whole
-// feature rests on: af runs the agent's own flow and never reads the credential.
+// feature rests on: af runs the agent's own flow and never handles the sign-in.
 func TestSelectedAccountExplainsHowToLogIn(t *testing.T) {
 	pane := accountsPane(t, []AccountRow{{Agent: "codex", Name: "work"}}, []string{"codex"})
 	selectAccount(t, pane, "codex", "work")

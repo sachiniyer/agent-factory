@@ -18,6 +18,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/sachiniyer/agent-factory/agentproto"
 	"github.com/sachiniyer/agent-factory/config"
 	"github.com/sachiniyer/agent-factory/internal/credbroker"
 	"github.com/sachiniyer/agent-factory/log"
@@ -56,29 +57,99 @@ func startAccountBrokerLoop(m *Manager, stopCh <-chan struct{}, wg *sync.WaitGro
 	}()
 }
 
-// brokeredAccounts is the broker's account set: every rotating account carried
-// by a live off-box synced scope, paused scopes included, once each.
-func (m *Manager) brokeredAccounts() []credbroker.Account {
+// brokerRow is one live off-box session row and its key, for the verdict.
+type brokerRow struct {
+	key  string
+	inst *session.Instance
+}
+
+// brokerPass is one tick's view of the broker's set: every rotating account
+// carried by a live off-box synced scope, paused scopes included, once each;
+// the rows that carry each; and the off-box rows that carry none, whose
+// verdict is cleared. A row whose provisioner was busy this tick is in
+// neither, so its verdict stands until a tick can look.
+type brokerPass struct {
+	accounts []credbroker.Account
+	rows     map[string][]brokerRow
+	none     []brokerRow
+}
+
+func (m *Manager) brokerPassNow() brokerPass {
 	m.mu.Lock()
-	var remote []*session.Instance
-	for _, inst := range m.instances {
+	var remote []brokerRow
+	for key, inst := range m.instances {
 		if inst.Capabilities().Workspace == session.WorkspaceRemote {
-			remote = append(remote, inst)
+			remote = append(remote, brokerRow{key: key, inst: inst})
 		}
 	}
 	m.mu.Unlock()
+	pass := brokerPass{rows: map[string][]brokerRow{}}
 	byDir := map[string]credbroker.Account{}
-	for _, inst := range remote {
-		if acct, ok := inst.BrokeredAccount(); ok {
+	for _, row := range remote {
+		acct, ok, busy := row.inst.BrokeredAccountProbe()
+		switch {
+		case ok:
 			byDir[acct.Dir] = acct
+			pass.rows[acct.Dir] = append(pass.rows[acct.Dir], row)
+		case !busy:
+			pass.none = append(pass.none, row)
 		}
 	}
-	out := make([]credbroker.Account, 0, len(byDir))
 	for _, acct := range byDir {
-		out = append(out, acct)
+		pass.accounts = append(pass.accounts, acct)
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Dir < out[j].Dir })
-	return out
+	sort.Slice(pass.accounts, func(i, j int) bool { return pass.accounts[i].Dir < pass.accounts[j].Dir })
+	return pass
+}
+
+// brokerVerdictNote is what a row shows for a broker status: the summary when
+// it needs attention, else nothing.
+func brokerVerdictNote(st credbroker.Status) string {
+	if st.State == "" || st.State == credbroker.StateOK {
+		return ""
+	}
+	return st.Summary()
+}
+
+// noteBrokerVerdict puts the broker's verdict on acct on each row that still
+// carries it, and publishes the rows it changed. Never persisted: the field is
+// projection-only, re-derived every tick.
+func (m *Manager) noteBrokerVerdict(rows []brokerRow, acct credbroker.Account, note string) {
+	for _, row := range rows {
+		if row.inst.NoteAccountRefresh(acct.Agent, acct.Name, note) {
+			m.publishBrokerVerdict(row)
+		}
+	}
+}
+
+// clearBrokerVerdict drops the verdict from rows that carry no brokered account.
+func (m *Manager) clearBrokerVerdict(rows []brokerRow) {
+	for _, row := range rows {
+		if row.inst.ReconcileAccountRefresh("") {
+			m.publishBrokerVerdict(row)
+		}
+	}
+}
+
+// publishBrokerVerdict publishes a row whose verdict changed, unless the row is
+// gone or killed. session.updated replaces a client's whole projection of the
+// session, so one landing after session.killed would bring the row back. Every
+// kill removes its registry entry under m.mu before it announces the kill, and
+// the check, the projection and the publish share m.mu here: either this event
+// precedes the removal or the check sees the row gone. The repository start
+// lock orders it with the tab mutations, the order
+// refreshInstanceStatusPublishingOutage keeps.
+func (m *Manager) publishBrokerVerdict(row brokerRow) {
+	repoID, _ := splitDaemonInstanceKey(row.key)
+	repoStartLock := m.startLockForRepo(repoID)
+	repoStartLock.Lock()
+	defer repoStartLock.Unlock()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.instances[row.key] != row.inst || row.inst.UserKilled() {
+		return
+	}
+	m.publishEvent(agentproto.EventSessionUpdated, row.inst.ToInstanceData())
 }
 
 // brokerSyncedAccounts runs one broker pass per brokered account, each on its
@@ -88,13 +159,19 @@ func (m *Manager) brokeredAccounts() []credbroker.Account {
 // after shutdown fired, and one in flight is never cancelled mid-request — a
 // cancelled exchange the provider completed would strand the new refresh token
 // with the old one already spent. The exchange is bounded by the agent's own
-// timeout (15s claude, 45s codex).
+// timeout (15s claude, 45s codex). Each pass leaves its verdict on the rows
+// that carry the account, so a failing refresh shows on the session before its
+// access token runs out. Publishing a verdict waits for the repository's start
+// lock, which a local create holds across its launch, so it always comes last:
+// after the refreshes are launched, and after a refreshed token is pushed.
 func (m *Manager) brokerSyncedAccounts(b *credbroker.Broker) {
-	for _, acct := range m.brokeredAccounts() {
+	pass := m.brokerPassNow()
+	defer m.clearBrokerVerdict(pass.none)
+	for _, acct := range pass.accounts {
 		if _, busy := accountBrokersActive.LoadOrStore(acct.Dir, struct{}{}); busy {
 			continue
 		}
-		acct := acct
+		acct, rows := acct, pass.rows[acct.Dir]
 		launched := m.launchBackgroundMutation(func(stop <-chan struct{}) {
 			defer accountBrokersActive.Delete(acct.Dir)
 			select {
@@ -103,6 +180,7 @@ func (m *Manager) brokerSyncedAccounts(b *credbroker.Broker) {
 			default:
 			}
 			res := b.Tick(context.Background(), acct)
+			defer m.noteBrokerVerdict(rows, acct, brokerVerdictNote(res.Status))
 			if res.Outcome != credbroker.OutcomeRefreshed {
 				return
 			}

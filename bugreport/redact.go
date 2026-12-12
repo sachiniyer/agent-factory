@@ -609,6 +609,12 @@ func (r *redactor) redactInstanceData(d *session.InstanceData) {
 	if d.SetupHookFailed != "" {
 		d.SetupHookFailed = redactedMarker
 	}
+	// AccountRefresh is the credential broker's verdict (#8340): it names the
+	// account and can quote a credential path under the AF home or the token
+	// endpoint's error text. Never token material, but user-chosen text.
+	if d.AccountRefresh != "" {
+		d.AccountRefresh = redactedMarker
+	}
 	// AgentConfigSkipped entries each name an operator-declared agent:file and
 	// the reason af could not place it (#6337): the reason quotes the file's
 	// path under the operator's agent home, which is the same class of

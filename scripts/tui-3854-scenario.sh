@@ -69,7 +69,7 @@ drive_accounts_hint() {
     af_assert_screen 'device code' 'the Accounts row calls the sign-in a device code'
     af_assert_screen 'follow the URL' 'the row says to follow the URL in the pane'
     # And the property the whole feature rests on is still said beside it.
-    af_assert_screen 'never reads or stores' 'the section still says af never reads or stores the credential'
+    af_assert_screen 'never handles your sign-in' 'the section still says af never handles the sign-in'
 
     _af_log '----- Accounts section as an operator sees it -----'
     af_capture >&2

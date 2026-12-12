@@ -122,8 +122,11 @@ const accountsHeading = "Accounts"
 // placement question rather than decoration: there is no account key anywhere in
 // config/, and a row that reads as a config row implies a settable key
 // participating in the precedence chain. The note says what these are before the
-// first row can suggest otherwise.
-const accountsHeadingNote = "Sign in with the agent's login flow · af never reads or stores the credential"
+// first row can suggest otherwise. It used to add "af never reads or stores the
+// credential", which stopped being true when the daemon began refreshing claude
+// and codex accounts behind off-box sessions (#8340); what still holds is that
+// the sign-in itself is the agent's.
+const accountsHeadingNote = "Sign in with the agent's login flow · af never handles your sign-in"
 
 // SetAccounts loads the section from what the daemon reported.
 //

@@ -306,19 +306,31 @@ func (i *Instance) ReconcileSyncedAccount(stop <-chan struct{}) error {
 // reconcile, a swap or a teardown in flight) it reports false for this call,
 // and the broker's next tick asks again.
 func (i *Instance) BrokeredAccount() (credbroker.Account, bool) {
+	acct, ok, _ := i.BrokeredAccountProbe()
+	return acct, ok
+}
+
+// BrokeredAccountProbe is BrokeredAccount that also says when it could not
+// look: busy is true when the provisioner's reapMu was held, so a caller
+// keeping per-row state (the broker's verdict on the row) keeps what it knew
+// rather than read a miss as "no longer brokered".
+func (i *Instance) BrokeredAccountProbe() (acct credbroker.Account, ok, busy bool) {
 	p := i.sandboxProvisioner()
-	if p == nil || !p.reapMu.TryLock() {
-		return credbroker.Account{}, false
+	if p == nil {
+		return credbroker.Account{}, false, false
+	}
+	if !p.reapMu.TryLock() {
+		return credbroker.Account{}, false, true
 	}
 	defer p.reapMu.Unlock()
 	if p.reaped || p.account == nil {
-		return credbroker.Account{}, false
+		return credbroker.Account{}, false, false
 	}
-	acct := p.account.spec.Account
-	if acct.Dir == "" || !credbroker.Rotating(acct.Agent) {
-		return credbroker.Account{}, false
+	spec := p.account.spec.Account
+	if spec.Dir == "" || !credbroker.Rotating(spec.Agent) {
+		return credbroker.Account{}, false, false
 	}
-	return credbroker.Account{Agent: acct.Agent, Name: acct.Name, Dir: acct.Dir}, true
+	return credbroker.Account{Agent: spec.Agent, Name: spec.Name, Dir: spec.Dir}, true, false
 }
 
 // reconcileWarnQuiet is the throttle on the pass-level reconcile warnings: a
