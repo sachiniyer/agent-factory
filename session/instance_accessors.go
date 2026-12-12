@@ -213,6 +213,9 @@ func (i *Instance) MarkUserKilled() {
 		// tombstone, including when OpNone means noteStateChangeLocked is a no-op.
 		i.runtimeEvidenceGeneration.Add(1)
 		i.userKilled = true
+		if i.killPending == nil {
+			i.killPending = NewKillPendingData(time.Now())
+		}
 		// The tombstone permanently disables automatic restore, so an armed
 		// environmental wait becomes a promise nothing can keep — every client
 		// would report "waiting on the environment" while only the tombstone's

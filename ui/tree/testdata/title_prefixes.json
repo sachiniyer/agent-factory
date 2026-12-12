@@ -27,5 +27,22 @@
     "backend_type": "remote",
     "unreachable": { "since": "2026-08-10T12:00:00Z", "error": "dial tcp: i/o timeout" },
     "expected": "[unreachable] [lost] [remote] alpha"
+  },
+  {
+    "name": "kill pending stands in for lost + unreachable",
+    "liveness": 3,
+    "in_flight_op": 0,
+    "backend_type": "remote",
+    "user_killed": true,
+    "unreachable": { "since": "2026-08-10T12:00:00Z", "error": "dial tcp: i/o timeout" },
+    "expected": "[kill pending] [remote] alpha"
+  },
+  {
+    "name": "kill pending on a ready row",
+    "liveness": 2,
+    "in_flight_op": 0,
+    "backend_type": "local",
+    "user_killed": true,
+    "expected": "[kill pending] alpha"
   }
 ]

@@ -64,6 +64,12 @@ func lostRestoreFailureFromData(f *LostRestoreFailure) LostRestoreFailure {
 }
 
 func sanitizeLostRestoreError(raw string) string {
+	return sanitizeRowDiagnostic(raw, "restore failed without a printable error")
+}
+
+// sanitizeRowDiagnostic renders error text for a session row: one line, no
+// control characters, bounded. empty stands in for text with nothing printable.
+func sanitizeRowDiagnostic(raw, empty string) string {
 	clean := make([]rune, 0, lostRestoreFailureMaxRunes)
 	spacePending := false
 	truncated := false
@@ -87,7 +93,7 @@ func sanitizeLostRestoreError(raw string) string {
 		clean = append(clean, r)
 	}
 	if len(clean) == 0 {
-		return "restore failed without a printable error"
+		return empty
 	}
 	if truncated {
 		if len(clean) == lostRestoreFailureMaxRunes {

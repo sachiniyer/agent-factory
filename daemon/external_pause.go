@@ -346,17 +346,34 @@ func (m *Manager) wakeKilledHost(repoID, key string, inst *session.Instance, tea
 	m.startHostWake(repoID, inst, hostWakeForKill, func(ctx context.Context) error {
 		err := inst.WakeForTeardown(ctx)
 		if err == nil {
-			m.forgetKillRetry(key)
+			m.restartKillRetry(key)
 		}
 		return err
 	})
 }
 
-// killNeedsHostError names both ways out of a kill that cannot reach its host.
+// killHostError is a kill that could not reach its host. Its text names both ways
+// out; the row keeps those apart from the cause.
+type killHostError struct {
+	title, cause string
+	teardown     error
+}
+
 func killNeedsHostError(title, cause string, teardownErr error) error {
-	return fmt.Errorf("%s. Fix remote_hooks.resume_cmd or start the host yourself, and the kill finishes on its own. "+
-		"If you have closed the sandbox through its provider, drop af's record with `%s`. The teardown reported: %w",
-		cause, shellsuggest.Command("af", "sessions", "kill", "--forget-record", title), teardownErr)
+	return &killHostError{title: title, cause: cause, teardown: teardownErr}
+}
+
+func (e *killHostError) Error() string {
+	return fmt.Sprintf("%s. Fix remote_hooks.resume_cmd or start the host yourself, and the kill finishes on its own. "+
+		"If you have closed the sandbox through its provider, drop af's record with `%s`. The teardown reported: %v",
+		e.cause, shellsuggest.Command("af", "sessions", "kill", "--forget-record", e.title), e.teardown)
+}
+
+func (e *killHostError) Unwrap() error { return e.teardown }
+
+// facts is the error without its advice.
+func (e *killHostError) facts() error {
+	return fmt.Errorf("%s; the teardown reported: %w", e.cause, e.teardown)
 }
 
 // manualRestoreLiveness is the restore's pre-replacement probe. A hook session

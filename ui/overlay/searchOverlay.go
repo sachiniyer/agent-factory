@@ -378,7 +378,12 @@ func (s *SearchOverlay) renderFrame() (string, int, searchRenderPlan) {
 		statusStyle := lipgloss.NewStyle().Foreground(t.Ink)
 		glyph := " "
 		if r.Instance.GetInFlightOp() == session.OpNone {
-			switch r.Instance.GetLiveness() {
+			liveness := r.Instance.GetLiveness()
+			if r.Instance.UserKilled() && liveness != session.LiveArchived {
+				// The rail's glyph for a pending kill, whose liveness is out of date.
+				liveness = session.LiveDead
+			}
+			switch liveness {
 			case session.LiveRunning, session.LivenessUnset:
 			case session.LiveReady:
 				glyph, statusStyle = "●", statusStyle.Foreground(t.Ready)

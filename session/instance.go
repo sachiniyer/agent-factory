@@ -126,6 +126,8 @@ type Instance struct {
 	// surfaces in snapshots and `af doctor`; the in-memory kill retry retires
 	// the row while it stands. Guarded by mu.
 	killNeedsOperator *KillNeedsOperatorData
+	// killPending is the pending kill behind a tombstone (#8381). Guarded by mu.
+	killPending *KillPendingData
 	// rebuildTeardownPending records that a recovery rebuilt the worktree at a
 	// new identity but did not finish tearing down the sessions that survived
 	// the deletion. `rebuilt` inside respawnWithConversation is re-derived per

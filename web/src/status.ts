@@ -166,6 +166,31 @@ export function pausedDetail(s: SessionData, now: Date = new Date()): string {
     : `paused ${formatPaneChurnAge(since, now)} ago · ${reason}`;
 }
 
+/** True for a committed kill that has not finished and has no op running on it. Its
+ *  own state stands in for the liveness it outdates (#8381), as in render.go. */
+export function isKillPending(s: SessionData): boolean {
+  return s.user_killed === true && !hasInFlightOp(s);
+}
+
+/** Row detail for a pending kill: how it is going, the way out, the last cause.
+ *  Mirrors session.KillPendingData.Summary and the TUI's killPendingDetail. */
+export function killPendingDetail(s: SessionData, now: Date = new Date()): string {
+  if (!isKillPending(s)) {
+    return "";
+  }
+  const k = s.kill_pending ?? {};
+  const since = k.since ? new Date(k.since) : null;
+  const age = since && !Number.isNaN(since.getTime()) ? formatPaneChurnAge(since, now) : "";
+  const failures = k.failures ?? 0;
+  if (failures <= 0) {
+    return age === "" ? "kill pending" : `kill pending for ${age}`;
+  }
+  const lead =
+    k.state === "failing" ? "kill keeps failing" : k.state === "stopped" ? "kill stopped" : "kill retrying";
+  const attempts = `${failures} failed ${failures === 1 ? "attempt" : "attempts"}${age === "" ? "" : ` in ${age}`}`;
+  return [lead, attempts, k.remedy ?? "", k.last_cause ?? ""].filter((part) => part !== "").join(" · ");
+}
+
 function formatPaneChurnAge(churn: Date, now: Date): string {
   return formatDuration(now.getTime() - churn.getTime());
 }
@@ -188,6 +213,9 @@ export function rowStatus(s: SessionData): RowStatus {
   // The [deleting] title prefix (rowTitle) distinguishes kill/archive.
   if (op !== InFlightOp.None) {
     return WORKING;
+  }
+  if (isKillPending(s) && !isArchived(s)) {
+    return { icon: DEAD_ICON, kind: "dead", label: "Kill pending" };
   }
   return dotForLiveness(livenessOf(s));
 }
@@ -633,17 +661,18 @@ export function isOffBoxWorkspace(s: Pick<SessionData, "backend_type">): boolean
 export function rowTitle(s: SessionData): string {
   const lv = livenessOf(s);
   const op = s.in_flight_op ?? InFlightOp.None;
+  const killPending = isKillPending(s);
   let title = s.title;
   if (isOffBoxWorkspace(s)) {
     title = "[remote] " + title;
   }
-  if (lv === Liveness.Lost) {
+  if (lv === Liveness.Lost && !killPending) {
     title = "[lost] " + title;
   }
   if (op === InFlightOp.Killing || op === InFlightOp.Archiving) {
     title = "[deleting] " + title;
   }
-  if (lv === Liveness.LimitReached) {
+  if (lv === Liveness.LimitReached && !killPending) {
     title = limitBadgePrefix(s) + title;
   }
   if (archiveWarningText(s) !== "") {
@@ -651,13 +680,16 @@ export function rowTitle(s: SessionData): string {
   }
   // Mirroring render.go: the outage marker is static text and sits just inside
   // [model changed]; only a complete since/error pair earns it.
-  if (s.unreachable?.since && s.unreachable?.error) {
+  if (s.unreachable?.since && s.unreachable?.error && !killPending) {
     title = "[unreachable] " + title;
   }
   // Same slot, same static-text rule (#5571 W11): [resuming] wins while the
   // wake is in flight so the row says which way the state is moving.
-  if (s.paused) {
+  if (s.paused && !killPending) {
     title = (s.resuming ? "[resuming] " : "[paused] ") + title;
+  }
+  if (killPending) {
+    title = "[kill pending] " + title;
   }
   if (s.model_change) {
     title = "[model changed] " + title;

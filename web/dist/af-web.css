@@ -866,6 +866,13 @@ button:disabled,
   overflow: hidden;
   text-overflow: ellipsis;
 }
+.af-row-branch-wrap {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 8;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
 .af-row-branch-name {
   display: inline;
   font-family: var(--af-font-mono);

@@ -883,3 +883,26 @@ test("each known reason gets a distinct label and hint, so the notice can tell f
 });
 
 
+
+test("a failing kill shows its way out on an unselected row (#8381)", () => {
+  const remedy = "once you have confirmed its sandbox is gone, run `af sessions kill --forget-record s` to drop af's record";
+  const { el } = row({
+    can_kill: true,
+    user_killed: true,
+    liveness: Liveness.Lost,
+    kill_pending: { since: "2026-12-12T00:00:00Z", state: "failing", failures: 7, last_cause: "timed out", remedy },
+  });
+  const all = (e: RowElement): RowElement[] => [e, ...e.children.flatMap(all)];
+  const line = all(el).find((e) => e.className.includes("af-row-branch-wrap"));
+  assert.ok(line, "an ellipsis must not cut the command");
+  const idle = all(line).find((e) => e.className === "af-idle-reason");
+  assert.ok(idle);
+  assert.match(el.getAttribute("title") ?? "", /7 failed attempts .* once you have confirmed .* timed out; cannot be opened · kill pending/);
+
+  // The age moves without a session event, and the way out survives that.
+  const repainted = { dataset: idle.dataset, textContent: "", closest: () => el };
+  const root = { querySelectorAll: (sel: string) => (sel.includes("kill-pending") ? [repainted] : []) };
+  refreshIdleReasonAges(root as unknown as ParentNode, new Date("2026-12-13T00:00:00Z"));
+  assert.equal(repainted.textContent, `kill keeps failing · 7 failed attempts in 1d · ${remedy} · timed out`);
+  assert.match(el.getAttribute("title") ?? "", /in 1d · once you have confirmed .* cannot be opened · kill pending/);
+});

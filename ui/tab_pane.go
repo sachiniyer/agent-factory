@@ -532,11 +532,11 @@ func (p *TabPane) updateAgent(instance *session.Instance, guard contentGuard) er
 		p.setFallbackState(p.creatingFallbackLocked(instance))
 		p.mu.Unlock()
 		return nil
-	case instance.IsTearingDown():
+	case teardownFallback(instance) != "":
 		// Mirror the creating case for a teardown op (#920/#1195): during
 		// teardown Preview() returns ("", nil) and Started()==false, so without
 		// this the generic name fallback below would claim throughout the delete.
-		p.setFallbackState("Tearing down session…")
+		p.setFallbackState(teardownFallback(instance))
 		p.mu.Unlock()
 		return nil
 	case instance.GetLiveness() == session.LiveDead:
@@ -621,8 +621,8 @@ func (p *TabPane) updateShell(instance *session.Instance, activeTab int, guard c
 	// A tearing-down instance reports Started()==false during teardown, so without
 	// this it would fall through to the "not started yet" fallback — misleading
 	// while the session is going away (#920/#1195).
-	if instance.IsTearingDown() {
-		p.setFallbackState("Tearing down session…")
+	if message := teardownFallback(instance); message != "" {
+		p.setFallbackState(message)
 		p.mu.Unlock()
 		return nil
 	}
@@ -866,8 +866,8 @@ func (p *TabPane) scrollBy(instance *session.Instance, activeTab int, intent Scr
 // controller starts the lazy fill only after this in-memory validation succeeds.
 // Caller must hold p.mu.
 func (p *TabPane) canEnterScrollModeLocked(instance *session.Instance, activeTab int) bool {
-	if instance.IsTearingDown() {
-		p.setFallbackState("Tearing down session…")
+	if message := teardownFallback(instance); message != "" {
+		p.setFallbackState(message)
 		return false
 	}
 	// Agent liveness is already authoritative in memory. Reject scroll entry
@@ -938,8 +938,8 @@ func (p *TabPane) ResetToNormalMode(instance *session.Instance, activeTab int) e
 	switch {
 	case instance.IsCreating():
 		p.setFallbackState(p.creatingFallbackLocked(instance))
-	case instance.IsTearingDown():
-		p.setFallbackState("Tearing down session…")
+	case teardownFallback(instance) != "":
+		p.setFallbackState(teardownFallback(instance))
 	case instance.GetLiveness() == session.LiveDead:
 		p.setFallbackState("Session no longer running.")
 	case instance.GetLiveness() == session.LiveLost:
