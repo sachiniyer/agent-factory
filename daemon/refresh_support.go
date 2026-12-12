@@ -452,9 +452,12 @@ var loadAllRepoInstancesForRefresh = func() (config.RepoInstancesPollResult, err
 // drain anything: a row whose TaskTargetSession flag a pre-#7880 rollback erased
 // on disk would otherwise re-materialize with the flag false and be
 // killed/archived by its own owed on_complete while the task store still names it
-// as the canonical target. The fence is a no-op for rows the startup pass already
-// restored (TaskTargetSession is already true), so covering the whole refreshed
-// map mirrors restoreInstances exactly.
+// as the canonical target. The fence writes TaskTargetSession, which the
+// instance contract documents as immutable after construction, so on this poll
+// path it runs only over the newly materialized rows — the rows the startup
+// pass already restored are reused by pointer from m.instances (see
+// refreshDaemonInstances) and mutating their already-published field would race
+// the post-publish readers that read it without m.mu.
 func (m *Manager) refreshLocked() error {
 	refreshed, ghosts, skipped, reread, err := refreshDaemonInstances(m.instances)
 	if err != nil {
@@ -465,12 +468,29 @@ func (m *Manager) refreshLocked() error {
 	// #7880 rollback fence: re-derive TaskTargetSession from task-side evidence
 	// before the rows are published and before armOwedTaskLifecyclesLocked may
 	// drain anything — the same load-time re-derivation restoreInstances
-	// performs. Runs while m.mu is held (refreshLocked's caller holds it), so the
-	// happens-before chain publishes the re-derived flag to every post-publish
-	// reader. The fence persists the restored flag durably, so covering the poll
-	// path also stops the erased value from being re-persisted false by a later
-	// whole-row write.
-	m.restoreTaskTargetSessionFence(refreshed)
+	// performs. TaskTargetSession is documented as immutable after construction
+	// (session/instance.go), so the fence may only write rows that are not yet
+	// published. At startup refreshDaemonInstances(nil) materializes every row
+	// fresh, so restoreInstances mutates the field before publication; on this
+	// poll path refreshDaemonInstances reuses the already-published instance
+	// pointers for rows that survived from m.instances (daemon/daemon_refresh.go),
+	// so the fence here must run only over the newly materialized rows —
+	// mutating a reused row's field, even under m.mu (which refreshLocked's
+	// caller holds), would race the post-publish readers (RefreshStatuses
+	// releases m.mu before polling instances and reading the flag in
+	// applyTaskSessionLifecycleOnRunEnd; ToInstanceData reads it under a
+	// different mutex). A reused row whose flag a pre-#7880 rollback erased stays
+	// the existing #8200 gap on this generation, not a regression this fence
+	// introduces: its flag was already false before this poll. The fence persists
+	// the restored flag durably, so covering the poll path also stops the erased
+	// value from being re-persisted false by a later whole-row write.
+	freshlyMaterialized := make(map[string]*session.Instance, len(refreshed))
+	for key, inst := range refreshed {
+		if prior := m.instances[key]; prior != inst {
+			freshlyMaterialized[key] = inst
+		}
+	}
+	m.restoreTaskTargetSessionFence(freshlyMaterialized)
 	m.instances = refreshed
 	// A repo whose instances.json vanished was preserved above; write its live
 	// sessions' records back so the preservation ends (#6048).
