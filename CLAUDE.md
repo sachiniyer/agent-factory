@@ -225,6 +225,7 @@ new files to dodge the limit — split them. See `docs/dev/file-length-lint.md`.
 - `quota/` — usage-limit evidence and account selection for limited sessions
 - `handoff/` — the automatic account-handoff engine (#6776): a leaf `decide(Facts) → Decision` core plus its durable state and rails files and the edge-triggered shadow event log
 - `proposal/` — proposal store: per-project folders of markdown docs a user and agent sessions edit together, backed by a private git repo under the AF home
+- `mail/` — the durable per-repository mailbox behind `af mail`: agent-to-agent messages and per-recipient handled/nudged state as a versioned JSON event log under the AF home
 - `move/` — moving a live local worktree session to a sandbox: worktree snapshot, the `move_cmd` contract, all-or-nothing orchestration
 - `daemon/` — always-on background daemon: task scheduler, watcher supervisor, session monitor, control-socket RPCs, autostart unit
 - `preflight/` — pre-launch checks (tmux presence, agent command executables)
