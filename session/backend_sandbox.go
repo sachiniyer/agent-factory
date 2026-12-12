@@ -291,6 +291,8 @@ type sandboxProvisioner struct {
 	reapMu  sync.Mutex
 	reaped  bool
 	reapErr error
+	// reapLogged is the failures reap has already logged. Guarded by reapMu.
+	reapLogged causeLog
 	// reaping tells StopAllSandboxTunnels (#5564) that reap() owns this
 	// provisioner's stopTunnel, so a daemon exit skips it rather than park
 	// behind the remote teardown's timeouts. reap's own stopTunnel is its

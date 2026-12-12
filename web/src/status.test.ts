@@ -34,6 +34,7 @@ import {
   rowStatus,
   rowTitle,
   pausedDetail,
+  killPendingDetail,
   unreachableDetail,
   sessionWarningText,
   SETUP_HOOK_FAILED_PREFIX,
@@ -777,4 +778,45 @@ test("attentionWords states the count in words (#6405)", () => {
   assert.equal(attentionWords(0), "");
   assert.equal(attentionWords(1), "1 session needs attention");
   assert.equal(attentionWords(3), "3 sessions need attention");
+});
+
+test("a pending kill shows its own state, not the liveness it outdates (#8381)", () => {
+  const now = new Date("2026-12-12T12:00:00Z");
+  for (const liveness of [Liveness.Ready, Liveness.Lost, Liveness.LimitReached]) {
+    const s = sess({
+      liveness,
+      user_killed: true,
+      unreachable: { since: "2026-12-12T00:00:00Z", error: "down" },
+    });
+    assert.equal(rowTitle(s), "[kill pending] s");
+    assert.equal(rowStatus(s).kind, "dead");
+    assert.equal(operatorKind(s), "broken");
+    assert.notEqual(rowDot(s)?.icon, "loader-circle", "a pending kill is not progress");
+  }
+  // An archived row stays in its section, and an op on the row is newer news.
+  assert.equal(rowStatus(sess({ liveness: Liveness.Archived, user_killed: true })).kind, "archived");
+  const retrying = sess({ liveness: Liveness.Lost, user_killed: true, in_flight_op: InFlightOp.Killing });
+  assert.equal(rowStatus(retrying).kind, "working");
+  assert.equal(killPendingDetail(retrying, now), "");
+});
+
+test("pending-kill detail says how the retries go and names the way out (#8381)", () => {
+  const now = new Date("2026-12-12T12:00:00Z");
+  const since = "2026-12-12T00:00:00Z";
+  const detail = (kill_pending?: SessionData["kill_pending"]): string =>
+    killPendingDetail(sess({ user_killed: true, kill_pending }), now);
+  assert.equal(detail({ since, state: "recorded", failures: 0 }), "kill pending for 12h");
+  assert.equal(
+    detail({ since, state: "retrying", failures: 1, last_cause: "timed out" }),
+    "kill retrying · 1 failed attempt in 12h · timed out",
+  );
+  assert.equal(
+    detail({ since, state: "failing", failures: 118, last_cause: "timed out", remedy: "run `af x`" }),
+    "kill keeps failing · 118 failed attempts in 12h · run `af x` · timed out",
+  );
+  assert.equal(detail({ state: "stopped", failures: 2 }), "kill stopped · 2 failed attempts");
+  // An older daemon sends only the tombstone; a newer one may add a state.
+  assert.equal(detail(), "kill pending");
+  assert.equal(detail({ state: "someday", failures: 2 }), "kill retrying · 2 failed attempts");
+  assert.equal(killPendingDetail(sess({}), now), "");
 });

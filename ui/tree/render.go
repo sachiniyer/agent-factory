@@ -421,7 +421,11 @@ func (r *InstanceRenderer) Render(i *session.Instance, _ int, selected bool, has
 	// The daemon clears the request on those states; this covers a projection
 	// that has not caught up.
 	att := i.Attention()
-	showAttention := att != nil &&
+	// A committed kill's own state stands in for the liveness it outdates (#8381).
+	// An op on the row is newer still, so it draws as any op does.
+	killPending := i.KillPendingSnapshot()
+	showKill := killPending != nil && op == session.OpNone
+	showAttention := att != nil && !showKill &&
 		(op != session.OpNone ||
 			liveness == session.LiveReady ||
 			liveness == session.LiveRunning ||
@@ -435,6 +439,8 @@ func (r *InstanceRenderer) Render(i *session.Instance, _ int, selected bool, has
 	}
 	var join string
 	switch {
+	case showKill && liveness != session.LiveArchived:
+		join = deadStyle.Render(deadIcon)
 	case showAttention:
 		// The ask outranks every status glyph the way the web's attention dot
 		// replaces the status dot — a Ready row's green returns when the request
@@ -496,7 +502,7 @@ func (r *InstanceRenderer) Render(i *session.Instance, _ int, selected bool, has
 	// record" (#1108) is readable without decoding the amber dot; the title
 	// keeps full contrast — unlike deleting/dead treatments, the session is
 	// expected back.
-	if liveness == session.LiveLost {
+	if liveness == session.LiveLost && !showKill {
 		titleText = "[lost] " + titleText
 	}
 	if op == session.OpKilling || op == session.OpArchiving {
@@ -528,7 +534,7 @@ func (r *InstanceRenderer) Render(i *session.Instance, _ int, selected bool, has
 	// reset time when known ("[limit] resets 3pm"), so the sidebar says WHY the
 	// session is stalled and roughly when it frees up — retry now with c. The title
 	// keeps full contrast (like [lost]): the session is blocked, not gone.
-	if liveness == session.LiveLimitReached {
+	if liveness == session.LiveLimitReached && !showKill {
 		titleText = limitBadgePrefix(i, r.now()) + titleText
 	}
 	// An incomplete archive stays exceptional after automatic Lost recovery.
@@ -542,19 +548,22 @@ func (r *InstanceRenderer) Render(i *session.Instance, _ int, selected bool, has
 	// an animated indicator — says only that af's view of it is unverified.
 	// It sits just inside [model changed]: the outage explains why every other
 	// prefix on the row may be stale.
-	if i.UnreachableSnapshot() != nil {
+	if i.UnreachableSnapshot() != nil && !showKill {
 		titleText = "[unreachable] " + titleText
 	}
 	// A paused row (#5571 W11) reads the same way — static text, full contrast:
 	// the sandbox is deliberately suspended, not gone, and the marker says so.
 	// "resuming" wins while the wake is in flight so the row says which way the
 	// state is moving rather than where it was.
-	if p := i.PausedSnapshot(); p != nil {
+	if p := i.PausedSnapshot(); p != nil && !showKill {
 		if i.IsResuming() {
 			titleText = "[resuming] " + titleText
 		} else {
 			titleText = "[paused] " + titleText
 		}
+	}
+	if showKill {
+		titleText = "[kill pending] " + titleText
 	}
 	// A verified post-safety-dialog model change is orthogonal to liveness: the
 	// session can keep working and otherwise look healthy. Add it LAST so it is
@@ -744,13 +753,21 @@ func (r *InstanceRenderer) Render(i *session.Instance, _ int, selected bool, has
 		}
 		descS = descS.Foreground(attentionColor)
 	}
+	if showKill {
+		// Nothing else on the line outlives the kill, so its state replaces it.
+		description, branchMarker = killPendingDetail(killPending, r.now()), ""
+		remainingWidth = r.width - prefixWidth - 1
+		if killPending.Persistent() {
+			descS = descS.Foreground(archiveWarningColor)
+		}
+	}
 	// Don't show the branch if there's no space for it; otherwise fit it into
 	// remainingWidth. runewidth.Truncate reserves the "…" tail (1 cell) inside
 	// remainingWidth itself, so we must NOT subtract for the tail here. The old
 	// code subtracted 3 to reserve the ASCII "..." tail — now that the tail is
 	// a single cell, that over-reserved 2 cells and mis-truncated at narrow
 	// widths (#1772 review).
-	if !selected && !expanded && archiveWarning == "" && callbackWarning == "" && len(agentConfigSkipped) == 0 && !restoreFailed && !restoreWaiting && !unreachableRow && !pausedRow {
+	if !selected && !expanded && archiveWarning == "" && callbackWarning == "" && len(agentConfigSkipped) == 0 && !restoreFailed && !restoreWaiting && !unreachableRow && !pausedRow && !showKill {
 		description = ""
 	}
 	branchWidth := runewidth.StringWidth(description)
@@ -883,17 +900,7 @@ func idleReasonDetail(reason session.IdleReason, churnAt, now time.Time) string 
 }
 
 func formatPaneChurnAge(churnAt, now time.Time) string {
-	age := now.Sub(churnAt)
-	if age < time.Minute {
-		return "<1m"
-	}
-	if age < time.Hour {
-		return fmt.Sprintf("%dm", int(age/time.Minute))
-	}
-	if age < 24*time.Hour {
-		return fmt.Sprintf("%dh", int(age/time.Hour))
-	}
-	return fmt.Sprintf("%dd", int(age/(24*time.Hour)))
+	return session.CompactAge(now.Sub(churnAt))
 }
 
 // activeTabMarker names the tab shown in the pane even when the rail cursor

@@ -5,7 +5,6 @@ import (
 	"strings"
 
 	"github.com/sachiniyer/agent-factory/daemon"
-	"github.com/sachiniyer/agent-factory/internal/shellsuggest"
 	"github.com/sachiniyer/agent-factory/session"
 )
 
@@ -65,23 +64,6 @@ func checkKillNeedsOperator(ctx *scanContext, report *Report, health daemon.Heal
 		}
 		fmt.Fprintf(&detail, "; refusal: %s", mark.Refusal)
 		report.Warn(sectionDaemon, "kill needs operator", detail.String(),
-			killNeedsOperatorRemedy(inst), false)
+			session.KillForgetRemedy(inst), false)
 	}
-}
-
-// killNeedsOperatorRemedy names the way out: the refusal itself says what must
-// be inspected, and the retry door is the kill itself — an explicit
-// `af sessions kill` retries the teardown once, which is exactly what an
-// operator wants after resolving the cause (#8265). When the occupant should
-// simply be left for hand cleanup, `af sessions kill --forget-record` drops
-// af's record alone and never touches the workspace. Scoped to the row's own
-// project like the pending-swap remedies.
-func killNeedsOperatorRemedy(inst session.InstanceData) string {
-	scoped := []string{"sessions", "kill"}
-	if inst.Worktree.RepoPath != "" {
-		scoped = append(scoped, "--repo", inst.Worktree.RepoPath)
-	}
-	kill := shellsuggest.PositionalCommand("af", scoped, inst.Title)
-	forget := shellsuggest.PositionalCommand("af", append(append([]string{}, scoped...), "--forget-record"), inst.Title)
-	return fmt.Sprintf("inspect the path and resolve the refusal, then retry once with `%s`; to leave the workspace in place and drop only af's record, run `%s`", kill, forget)
 }

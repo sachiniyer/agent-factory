@@ -56,6 +56,7 @@ import {
   isRestoringLiveSession,
   idleReasonDetail,
   pausedDetail,
+  killPendingDetail,
   unreachableDetail,
   isLimitReached,
   hasLimitWallLiveness,
@@ -3924,14 +3925,20 @@ export function sessionRow(
   // fact on the row may be stale, so it renders even on unselected rows — the
   // TUI keeps it for the same reason (#5571 W1.3). The pause detail sits in
   // the same slot (#5571 W11): a suspended row's stillness is its story.
-  const pauseDetailText = pausedDetail(s);
-  const outageDetail = pauseDetailText !== "" ? pauseDetailText : unreachableDetail(s);
+  // A pending kill outranks both (#8381): the session is going away whichever
+  // way the sandbox is.
+  const killDetailText = killPendingDetail(s);
+  const pauseDetailText = killDetailText === "" ? pausedDetail(s) : "";
+  const outageDetail = killDetailText || pauseDetailText || unreachableDetail(s);
   const idleDetail = outageDetail === "" ? idleReasonDetail(s) : outageDetail;
   const branchParts: Array<Node | string> = [];
   if ((selected || outageDetail !== "") && idleDetail) {
     const idle = h("span", { class: "af-idle-reason" }, idleDetail);
     idle.dataset.idleReason = s.idle_reason ?? "";
-    if (pauseDetailText !== "" && s.paused?.since && !s.resuming) {
+    if (killDetailText !== "") {
+      // Repaint hook: refreshIdleReasonAges re-ages the kill like the outage.
+      idle.dataset.killPending = JSON.stringify(s.kill_pending ?? {});
+    } else if (pauseDetailText !== "" && s.paused?.since && !s.resuming) {
       // Repaint hook: refreshIdleReasonAges re-ages the pause like the outage.
       idle.dataset.pausedSince = s.paused.since;
       idle.dataset.pausedReason = s.paused.reason ?? "";
@@ -3959,7 +3966,9 @@ export function sessionRow(
     placed.title = placementDetail(s);
     branchParts.push(" · ", placed);
   }
-  const branch = h("div", { class: "af-row-branch" }, ...branchParts);
+  // The way out is a command to copy, so the line it sits on wraps.
+  const wraps = killDetailText !== "" && !!s.kill_pending?.remedy;
+  const branch = h("div", { class: `af-row-branch${wraps ? " af-row-branch-wrap" : ""}` }, ...branchParts);
   // The glyph is aria-hidden and the rail shows no state words, so the option's
   // accessible name carries the state in visually hidden text.
   const stateLabel = h("span", { class: "af-visually-hidden" }, ` ${OPERATOR_KIND_LABELS[operator]}`);
@@ -4042,6 +4051,10 @@ export function sessionRow(
 /** Patch relative pane ages without waiting for a session event or rebuilding
  * the rail. The row's branch, controls, selection, and scroll position survive. */
 export function refreshIdleReasonAges(root: ParentNode, now: Date = new Date()): void {
+  for (const idle of root.querySelectorAll<HTMLElement>(".af-idle-reason[data-kill-pending]")) {
+    const pending = JSON.parse(idle.dataset.killPending ?? "{}") as SessionData["kill_pending"];
+    repaintIdleDetail(idle, killPendingDetail({ user_killed: true, kill_pending: pending } as SessionData, now));
+  }
   for (const idle of root.querySelectorAll<HTMLElement>(".af-idle-reason[data-paused-since]")) {
     const detail = pausedDetail(
       {
@@ -4060,15 +4073,7 @@ export function refreshIdleReasonAges(root: ParentNode, now: Date = new Date()):
       } as SessionData,
       now,
     );
-    idle.textContent = detail;
-    const row = idle.closest(".af-row") as HTMLElement | null;
-    if (row) {
-      const reason = detail ? `; ${detail}` : "";
-      row.setAttribute(
-        "title",
-        `${row.dataset.idleTitleBase ?? ""}${reason}${row.dataset.idleTitleModel ?? ""}${row.dataset.idleTitleArchive ?? ""}${row.dataset.idleTitleCallback ?? ""}${row.dataset.idleTitleAgentConfig ?? ""}${row.dataset.idleTitleInert ?? ""}`,
-      );
-    }
+    repaintIdleDetail(idle, detail);
   }
   for (const idle of root.querySelectorAll<HTMLElement>(".af-idle-reason[data-pane-churn-at]")) {
     const detail = idleReasonDetail(
@@ -4078,15 +4083,19 @@ export function refreshIdleReasonAges(root: ParentNode, now: Date = new Date()):
       } as SessionData,
       now,
     );
-    idle.textContent = detail;
-    const row = idle.closest(".af-row") as HTMLElement | null;
-    if (row) {
-      const reason = detail ? `; ${detail}` : "";
-      row.setAttribute(
-        "title",
-        `${row.dataset.idleTitleBase ?? ""}${reason}${row.dataset.idleTitleModel ?? ""}${row.dataset.idleTitleArchive ?? ""}${row.dataset.idleTitleCallback ?? ""}${row.dataset.idleTitleAgentConfig ?? ""}${row.dataset.idleTitleInert ?? ""}`,
-      );
-    }
+    repaintIdleDetail(idle, detail);
+  }
+}
+
+function repaintIdleDetail(idle: HTMLElement, detail: string): void {
+  idle.textContent = detail;
+  const row = idle.closest(".af-row") as HTMLElement | null;
+  if (row) {
+    const reason = detail ? `; ${detail}` : "";
+    row.setAttribute(
+      "title",
+      `${row.dataset.idleTitleBase ?? ""}${reason}${row.dataset.idleTitleModel ?? ""}${row.dataset.idleTitleArchive ?? ""}${row.dataset.idleTitleCallback ?? ""}${row.dataset.idleTitleAgentConfig ?? ""}${row.dataset.idleTitleInert ?? ""}`,
+    );
   }
 }
 

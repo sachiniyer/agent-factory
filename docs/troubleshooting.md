@@ -68,6 +68,12 @@ crash, a reboot, or a worktree someone deleted by hand. Select it and press
 **`r`**, or run `af sessions restore <title>`. Restore is the right move first;
 `af sessions kill` is permanent and takes uncommitted work with it.
 
+**A session says [kill pending].** You killed it, and af has not been able to
+finish: the row has the last cause and how many attempts failed. af keeps trying,
+so a host that comes back ends it. If the host is gone for good, the row names
+the command that drops af's record, once enough attempts have failed. The fields
+are in the [HTTP API guide](http-api.md#pending-kill).
+
 **A session is idle and you cannot tell why.** Every idle row carries the reason
 the daemon can mechanically establish — `usage limit`, `process exited`,
 `no change after delivery`, `pane changed · 12m ago`. It never claims the agent

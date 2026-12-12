@@ -115,6 +115,11 @@ func (m *home) updateInstanceFromSnapshot(inst *session.Instance, d session.Inst
 	if inst.ReconcileUserKilledSnapshot(d.UserKilled) {
 		changed = true
 	}
+	// How that kill is going moves with every failed attempt (#8381). A snapshot
+	// from before the kill has nothing to say about it.
+	if d.UserKilled && inst.ReconcileKillPending(d.KillPending) {
+		changed = true
+	}
 	snapshotOp := d.InFlightOp
 	tombstoned := d.UserKilled || inst.UserKilled()
 	if tombstoned {

@@ -567,6 +567,9 @@ type hookProvisioner struct {
 	reapMu  sync.Mutex
 	reaped  bool
 	reapErr error
+	// reapLogged is the delete_cmd timeouts already logged: the daemon retries one
+	// for as long as it takes (#8381). Guarded by reapMu.
+	reapLogged causeLog
 }
 
 // provision runs launch_cmd, parses the endpoint it echoes, and returns the
@@ -759,7 +762,9 @@ func (p *hookProvisioner) reap() error {
 		// buy one poll of retention and then return nil, deleting the record and
 		// leaking the workspace one poll later (#2529). Same as docker/ssh.
 		reapErr = fmt.Errorf("%w: %w", ErrWorkspaceStateUnknown, reapErr)
-		log.ErrorLog.Printf("%s", p.orphanWarning(reapErr))
+		if p.reapLogged.first(reapErr.Error()) {
+			log.ErrorLog.Printf("%s", p.orphanWarning(reapErr))
+		}
 		return reapErr
 	}
 	// delete_cmd ANSWERED with an error: the reap completed and TOLD us something, so

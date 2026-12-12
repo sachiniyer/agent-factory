@@ -681,6 +681,10 @@ type InstanceData struct {
 	// auto-retrying a marked row; an explicit `af sessions kill` or a daemon
 	// restart retries it once. `af doctor` lists marked rows.
 	KillNeedsOperator *KillNeedsOperatorData `json:"kill_needs_operator,omitempty"`
+	// KillPending is how a tombstoned row's kill is going (#8381): its age, the
+	// failed attempts, the last cause, and the way out once retrying looks
+	// hopeless. Present exactly while UserKilled is set, and persisted with it.
+	KillPending *KillPendingData `json:"kill_pending,omitempty"`
 	// KilledWithoutLiveRuntime is the inert-at-kill admission marker for a
 	// sandbox kill tombstone (docker/ssh/hook/remote) whose commit found no live
 	// off-box runtime to reap: the kill ran against an inert rebuild (nil

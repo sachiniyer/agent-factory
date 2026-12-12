@@ -70,7 +70,7 @@ func (p *sandboxProvisioner) reap() error {
 	if p.remotePID != "" && !positivePID(p.remotePID) {
 		reapErr := fmt.Errorf("%w: backend=%s: refusing to reap %q with invalid remote PID %q — the agent-server may still be running; inspect before retrying",
 			ErrWorkspaceStateUnknown, p.label(), p.sessionDir, p.remotePID)
-		log.ErrorLog.Printf("sandbox runtime: %v", reapErr)
+		p.logReapFailure(reapErr)
 		return reapErr
 	}
 	// A launch that returned no PID at all is not the pre-launch empty-PID path
@@ -83,7 +83,7 @@ func (p *sandboxProvisioner) reap() error {
 	if p.launchAttempted && p.remotePID == "" {
 		reapErr := fmt.Errorf("%w: backend=%s: refusing to reap %q after a launch returned no remote PID — the agent-server may still be running; inspect before retrying",
 			ErrWorkspaceStateUnknown, p.label(), p.sessionDir)
-		log.ErrorLog.Printf("sandbox runtime: %v", reapErr)
+		p.logReapFailure(reapErr)
 		return reapErr
 	}
 
@@ -93,7 +93,9 @@ func (p *sandboxProvisioner) reap() error {
 	// sandbox in place.
 	if p.account != nil {
 		if aerr := p.account.teardownAccount(sshShortStepTimeout); aerr != nil {
-			log.WarningLog.Printf("sandbox runtime: account teardown for %q: %v", p.sessionDir, aerr)
+			if note := fmt.Sprintf("sandbox runtime: account teardown for %q: %v", p.sessionDir, aerr); p.reapLogged.first(note) {
+				log.WarningLog.Print(note)
+			}
 		}
 	}
 
@@ -110,7 +112,7 @@ func (p *sandboxProvisioner) reap() error {
 		// the entropy source recovers.
 		reapErr := fmt.Errorf("%w: backend=%s: cannot generate a reap challenge for %q, so its sandbox was never contacted; retry the teardown, and remove the sandbox by hand if it keeps failing: %w",
 			ErrWorkspaceStateUnknown, p.label(), p.sessionDir, nonceErr)
-		log.ErrorLog.Printf("sandbox runtime: %v", reapErr)
+		p.logReapFailure(reapErr)
 		return reapErr
 	}
 	script, expect := p.reapScript(nonce)
@@ -122,6 +124,7 @@ func (p *sandboxProvisioner) reap() error {
 	if err == nil && answered {
 		p.reaped = true
 		p.reapErr = nil
+		p.reapLogged.reset()
 		return nil
 	}
 
@@ -157,12 +160,21 @@ func (p *sandboxProvisioner) reap() error {
 		// so it latches and the record may be retired.
 		p.reaped = true
 		p.reapErr = reapErr
-		log.ErrorLog.Printf("sandbox runtime: %v", reapErr)
+		p.logReapFailure(reapErr)
 		return reapErr
 	}
 	reapErr = fmt.Errorf("%w: %w", ErrWorkspaceStateUnknown, reapErr)
-	log.ErrorLog.Printf("sandbox runtime: %v", reapErr)
+	p.logReapFailure(reapErr)
 	return reapErr
+}
+
+// logReapFailure logs a failed reap once per distinct cause. The daemon retries
+// a retained kill for as long as it takes, and the row carries the running count
+// (#8381). Callers hold reapMu.
+func (p *sandboxProvisioner) logReapFailure(reapErr error) {
+	if p.reapLogged.first(reapErr.Error()) {
+		log.ErrorLog.Printf("sandbox runtime: %v", reapErr)
+	}
 }
 
 // The reap's proof-of-execution marker.

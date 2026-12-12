@@ -152,7 +152,10 @@ func interactiveGuard(inst *session.Instance) error {
 	if inst.IsTearingDown() {
 		return fmt.Errorf("session '%s' is being deleted", inst.Title)
 	}
-	if inst.UserKilled() {
+	if pending := inst.KillPendingSnapshot(); pending != nil {
+		if pending.Remedy != "" {
+			return fmt.Errorf("session '%s' was killed and is pending deletion — %s", inst.Title, pending.Remedy)
+		}
 		return fmt.Errorf("session '%s' was killed and is pending deletion", inst.Title)
 	}
 	if inst.GetInFlightOp() == session.OpRestoring {

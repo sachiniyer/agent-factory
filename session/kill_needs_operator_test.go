@@ -11,39 +11,51 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// #8265 Q3: an identical refusal is reported once per backoff step, not on
-// every attempt — that is where the restart storm's 1,662 warnings came from.
-// Simulate thirty minutes of one-second polls against one stuck kill: the
-// schedule still attempts while it backs off, but the report count stays at
-// one per backoff STEP and goes quiet once the cadence settles.
-func TestCleanupRetryReportsAnIdenticalRefusalOncePerBackoffStep(t *testing.T) {
+// #8265, #8381: a refusal is reported when its cause first appears, not on every
+// attempt and not at every backoff step. Simulate thirty minutes of one-second
+// polls against one stuck kill.
+func TestCleanupRetryReportsEachCauseOnce(t *testing.T) {
 	var retry CleanupRetry
 	now := time.Unix(1_800_000_000, 0)
-	same := func() error { return errors.New("the occupant is not provably this session's") }
 
 	attempts, reports := 0, 0
 	for i := 0; i < 1800; i++ {
 		if retry.Due(now) {
-			_, report := retry.RecordFailure(now, same())
 			attempts++
-			if report {
+			// A nonce, a duration and a local port differ on every attempt.
+			err := fmt.Errorf("reap af-sandbox-reaped-%032x: dial 10.0.0.1:%d->10.0.0.2:22 timed out after %ds", i, 40000+i, i+1)
+			if _, report := retry.RecordFailure(now, err); report {
 				reports++
 			}
 		}
 		now = now.Add(time.Second)
 	}
 	require.Greater(t, attempts, 6, "the schedule must still attempt while it backs off")
-	// Steps at 10s/20s/40s/80s/160s/300s each earn one line; every attempt at
-	// the settled 300s cadence reporting the identical text is suppressed —
-	// that suppression IS the fix: without it reports == attempts forever.
-	assert.LessOrEqual(t, reports, 6, "one report per backoff step, then silence")
-	assert.Less(t, reports, attempts)
+	assert.Equal(t, 1, reports)
 
-	// A refusal whose text CHANGES is a new step and must be seen once.
-	_, report := retry.RecordFailure(now, errors.New("a different refusal"))
-	assert.True(t, report)
-	_, report = retry.RecordFailure(now, errors.New("a different refusal"))
-	assert.False(t, report, "and then it too is deduped at the settled cadence")
+	_, report := retry.RecordFailure(now, errors.New("exit status 1"))
+	assert.True(t, report, "a changed cause is heard")
+	_, report = retry.RecordFailure(now, errors.New("exit status 2"))
+	assert.True(t, report, "a status is the cause itself, not noise in it")
+	_, report = retry.RecordFailure(now, errors.New("exit status 1"))
+	assert.False(t, report, "alternating between known causes stays quiet")
+
+	retry.Restart()
+	require.True(t, retry.Due(now))
+	assert.Zero(t, retry.Failures())
+	_, report = retry.RecordFailure(now, errors.New("exit status 2"))
+	assert.False(t, report, "a restarted schedule keeps what it already said")
+}
+
+func TestCauseLogIsBoundedAndForgetsOnReset(t *testing.T) {
+	var logged causeLog
+	for i := range causeLogMax + 1 {
+		assert.True(t, logged.first(fmt.Sprintf("exit status %d", i)))
+	}
+	assert.Len(t, logged.seen, causeLogMax)
+	assert.True(t, logged.first("exit status 0"), "the oldest cause made room")
+	logged.reset()
+	assert.True(t, logged.first("exit status 0"))
 }
 
 // KillCleanupNeedsOperator admits exactly the refusal classes that cannot heal:

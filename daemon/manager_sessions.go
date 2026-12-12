@@ -309,6 +309,9 @@ func (m *Manager) killSessionRequestedBy(req KillSessionRequest, requester strin
 		teardownErr = m.retryKillAfterWake(repoID, instance, stage, teardownErr)
 		restoreCheckpoint()
 		if session.TeardownStateUnknown(teardownErr) {
+			if _, perr := m.recordKillFailure(repoID, instance, teardownErr); perr != nil {
+				m.warn().Printf("session %q: could not persist the state of its pending kill (the daemon's next attempt writes it again): %v", req.Title, perr)
+			}
 			return resolved, m.retainedKillTeardownError(req.Title, teardownErr)
 		}
 		// Checkpoint the settled live teardown BEFORE either fallible tail step.

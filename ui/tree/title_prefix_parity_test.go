@@ -21,6 +21,7 @@ func TestTitlePrefixParity(t *testing.T) {
 		Op          session.InFlightOp       `json:"in_flight_op"`
 		Backend     string                   `json:"backend_type"`
 		Unreachable *session.UnreachableData `json:"unreachable"`
+		UserKilled  bool                     `json:"user_killed"`
 		Expected    string                   `json:"expected"`
 	}
 	require.NoError(t, json.Unmarshal(data, &fixtures))
@@ -37,6 +38,9 @@ func TestTitlePrefixParity(t *testing.T) {
 			}
 			require.NoError(t, inst.Transition(session.ObserveLiveness(tc.Liveness)))
 			inst.ReconcileUnreachable(tc.Unreachable)
+			if tc.UserKilled {
+				inst.MarkUserKilled()
+			}
 			inst.SetInFlightOpForTest(tc.Op)
 			r := NewInstanceRenderer()
 			r.SetWidth(100)

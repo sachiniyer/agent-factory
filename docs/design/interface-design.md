@@ -330,7 +330,7 @@ Ink/muted hierarchy: light **1.693:1**, dark **1.689:1**.
 | Running | Empty string | running text only; no indicator. In-flight operations and unset liveness also suppress the glyph. |
 | Ready | `●` | ready glyph and label; the only green liveness indicator. |
 | Lost | `◌` | lost glyph and label; cannot locate the process, not merely a slow response. |
-| Dead | `○` | dead glyph and label; process exited. |
+| Dead | `○` | dead glyph and label; process exited, or a recorded kill that has not finished. |
 | Archived | `▧` | archived glyph and label; retained history. |
 | Limit reached | `◆` | limit-reached glyph and label; wait or choose an eligible account. |
 
