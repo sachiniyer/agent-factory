@@ -38,16 +38,24 @@ func adoptingWakeServer(t *testing.T, inst *atomic.Pointer[session.Instance]) *c
 	return &cpuScriptServer{srv: srv}
 }
 
-// pausedTaskSession registers a hook session af paused mid task run.
+// pausedTaskSession registers a hook session af paused mid task run: the row a
+// daemon holds for it, with the endpoint its resume rebinds to.
 func pausedTaskSession(t *testing.T, fx *idlePauseFixture, m *Manager, srv *cpuScriptServer, title, taskID string) *session.Instance {
 	t.Helper()
 	seedCronTask(t, taskID, fx.repo)
-	inst := fx.hookInstance(t, srv, title)
-	inst.TaskID = taskID
-	inst.SetStatusForTest(session.Running)
-	inst.SetStartedForTest(true)
+	inst, err := session.FromInstanceData(session.InstanceData{
+		ID: "id-" + title, Title: title, Path: fx.repo, Program: "claude", TaskID: taskID,
+		Status: session.Running, Liveness: session.LiveReady, BackendType: "remote",
+		Paused: &session.PausedData{Since: time.Now(), Reason: "idle for 15m"},
+		RuntimeCleanup: &session.RuntimeCleanupData{Hook: &session.HookRuntimeCleanupData{
+			DeleteCmd: fx.log("delete.sh"), Slug: title, Agent: "claude",
+			Endpoint: &session.HookEndpointData{URL: srv.srv.URL, Token: "test-token"},
+		}},
+	})
+	require.NoError(t, err)
 	inst.ReconcileTaskRunState(true, false, false)
-	inst.ReconcilePaused(&session.PausedData{Since: time.Now(), Reason: "idle for 15m"})
+	require.True(t, inst.IsPaused(), "fixture: the row is paused")
+	require.True(t, inst.TaskRunActive(), "fixture: a task run is in flight")
 	fx.seedStorage(t, inst)
 	m.mu.Lock()
 	m.instances[daemonInstanceKey(fx.repoID, title)] = inst
