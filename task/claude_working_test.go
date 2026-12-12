@@ -23,6 +23,13 @@ func TestIsWorkingContentClaudeRealCapture(t *testing.T) {
 		{"testdata/claude_working_tool.ansi", true},
 		{"testdata/claude_working_tip.ansi", true},
 		{"testdata/claude_working_long.ansi", true},
+		// #8317: frames from hook sandboxes with a synced account that af
+		// reported idle mid-turn (ANSI stripped). Narrow rules in a 120-column
+		// pane, the "gh auth login for PR status" footer segment, and
+		// right-aligned notices between the status row and the composer.
+		{"testdata/claude_remote_tool_call.ansi", true},
+		{"testdata/claude_remote_effort_hint.ansi", true},
+		{"testdata/claude_remote_update_notice.ansi", true},
 		{"testdata/claude_idle_fresh.ansi", false},
 		{"testdata/claude_idle_after_turn.ansi", false},
 		{"testdata/claude_idle_draft.ansi", false},
