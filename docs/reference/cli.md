@@ -3027,6 +3027,11 @@ by hand. For an off-box session (ssh, sandbox, docker,
 hook) the workspace lives on its runtime: the report names the host and the
 directory on it, never the daemon's local checkout.
 
+An ssh, sandbox or hook session whose kill is recorded but cannot finish is
+eligible too: use it after destroying the sandbox through its provider. af
+takes your word that it is gone, clears its own files for that session on this
+machine, and logs the remote state it could not verify.
+
 ```
 af sessions kill [title] [flags]
 ```

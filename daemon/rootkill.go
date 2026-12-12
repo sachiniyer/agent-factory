@@ -221,6 +221,10 @@ func (m *Manager) finishUserKill(repoID string, instance *session.Instance) {
 		m.mu.Unlock()
 		return
 	}
+	if m.killHostWakeRunningLocked(repoID, instance) {
+		m.mu.Unlock()
+		return
+	}
 	m.killsInFlight[key] = struct{}{}
 	m.mu.Unlock()
 	defer func() {
@@ -310,6 +314,11 @@ func (m *Manager) finishUserKill(repoID string, instance *session.Instance) {
 				fmt.Errorf("could not persist the settled live teardown: %w", err))
 			return
 		}
+	} else {
+		teardownErr = explainKillWake(instance, teardownErr)
+		// Deferred so it starts after the failure below is booked: a wake that
+		// succeeds clears that schedule, and the next poll retries at once.
+		defer m.wakeKilledHost(repoID, key, instance, teardownErr)
 	}
 	if err := m.stopVSCodeForInstance(key, instance.ID); err != nil {
 		m.noteKillRetryFailure(repoID, key, instance,

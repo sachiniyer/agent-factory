@@ -306,6 +306,7 @@ func (m *Manager) killSessionRequestedBy(req KillSessionRequest, requester strin
 		// acquired above, which rules out a same-name replacement appearing
 		// mid-teardown (#3413) — see Instance.KillTrustingOwnLifecycleLock.
 		teardownErr = instance.KillTrustingOwnLifecycleLock()
+		teardownErr = m.retryKillAfterWake(repoID, instance, stage, teardownErr)
 		restoreCheckpoint()
 		if session.TeardownStateUnknown(teardownErr) {
 			return resolved, m.retainedKillTeardownError(req.Title, teardownErr)

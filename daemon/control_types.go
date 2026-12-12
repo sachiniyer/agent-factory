@@ -216,9 +216,12 @@ type ForgetSessionRecordResponse struct {
 // drop probed before running — every one answered not-live, or the forget
 // would have refused (#8286 review P2-2). A remote row's handles live on its
 // host's tmux server, which af does not probe — they are not listed.
+// SandboxLabel is the --name a hook session's scripts were given, which is how
+// the provider knows the sandbox af could not verify (#8339).
 type ForgetRecordInfo struct {
 	WorkspacePath string   `json:"workspace_path"`
 	Host          string   `json:"host,omitempty"`
+	SandboxLabel  string   `json:"sandbox_label,omitempty"`
 	Backend       string   `json:"backend,omitempty"`
 	Occupant      string   `json:"occupant"`
 	TmuxSessions  []string `json:"tmux_sessions,omitempty"`

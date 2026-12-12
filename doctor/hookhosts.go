@@ -117,7 +117,7 @@ func checkOrphanedHookHosts(ctx *scanContext, report *Report) {
 			unrecognized = append(unrecognized, name)
 			continue
 		}
-		key, err := hookHostPinShape(filepath.Join(root, name))
+		key, err := session.HookHostPinShape(filepath.Join(root, name))
 		if err != nil {
 			unrecognized = append(unrecognized, name)
 			continue
@@ -209,29 +209,6 @@ func isHookHostSlug(name string) bool {
 	return session.Slugify(name) == name
 }
 
-// hookHostPinShape reports whether dir is one of af's pins — a directory holding
-// exactly one regular file named known_hosts, which is what
-// hookProvisionKnownHosts writes and all it writes — and returns that file's
-// identity.
-//
-// A positive identity test, not a negative one. --fix must remove only a
-// directory it has PROVEN af created; an unreadable or unexpected shape means
-// "not proven", which spares it.
-func hookHostPinShape(dir string) (fs.FileInfo, error) {
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return nil, fmt.Errorf("its contents could not be listed: %w", err)
-	}
-	if len(entries) != 1 || entries[0].Name() != session.HookHostsPinFileName || !entries[0].Type().IsRegular() {
-		return nil, fmt.Errorf("it does not hold exactly one regular %s file, so af did not write it", session.HookHostsPinFileName)
-	}
-	info, err := entries[0].Info()
-	if err != nil {
-		return nil, fmt.Errorf("its pinned %s could not be read: %w", session.HookHostsPinFileName, err)
-	}
-	return info, nil
-}
-
 // hookHostRemoveFix removes one orphaned pin, re-establishing every precondition
 // at fix time.
 //
@@ -255,7 +232,7 @@ func hookHostRemoveFix(ctx *scanContext, root string, pin hookHostPin) func() er
 		if !pathutil.IsStrictlyInside(dir, root) {
 			return fmt.Errorf("refusing to remove %s: it is not inside the pinned host-key store %s", dir, root)
 		}
-		key, err := hookHostPinShape(dir)
+		key, err := session.HookHostPinShape(dir)
 		if err != nil {
 			return fmt.Errorf("refusing to remove %s: %w", dir, err)
 		}

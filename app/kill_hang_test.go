@@ -64,7 +64,7 @@ func TestKillSessionThroughDaemon_WedgedDaemon_ReturnsActionableError(t *testing
 
 	done := make(chan error, 1)
 	go func() {
-		done <- killSessionThroughDaemon(daemon.KillSessionRequest{ID: "alpha-id", Title: "alpha", RepoID: "repo-1"})
+		done <- killSessionThroughDaemon(daemon.KillSessionRequest{ID: "alpha-id", Title: "alpha", RepoID: "repo-1"}, killRPCTimeout)
 	}()
 
 	select {
@@ -181,7 +181,7 @@ func TestKillSessionThroughDaemon_DaemonError_SurfacesVerbatim(t *testing.T) {
 
 	done := make(chan error, 1)
 	go func() {
-		done <- killSessionThroughDaemon(daemon.KillSessionRequest{ID: "ghost-id", Title: "ghost", RepoID: "repo-1"})
+		done <- killSessionThroughDaemon(daemon.KillSessionRequest{ID: "ghost-id", Title: "ghost", RepoID: "repo-1"}, killRPCTimeout)
 	}()
 	select {
 	case err := <-done:

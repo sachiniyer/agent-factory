@@ -239,7 +239,14 @@ var killStageDumpsStacks = true
 // that blocks the path it is supposed to be diagnosing.
 type killStage struct {
 	current atomic.Value // string
+	// allowance is extra time a step took on legitimately after the watchdog was
+	// armed, in nanoseconds.
+	allowance atomic.Int64
 }
+
+// allow extends the watchdog for a bounded step the armed budget did not count:
+// a kill that runs resume_cmd for a paused host, then tears down again (#8339).
+func (s *killStage) allow(d time.Duration) { s.allowance.Add(int64(d)) }
 
 func (s *killStage) set(stage string) { s.current.Store(stage) }
 
@@ -326,10 +333,14 @@ func watchKill(title string, tabs int, stage *killStage) (stop func()) {
 	var once sync.Once
 	delay := killWatchdogDelayFor(tabs)
 	go func() {
-		select {
-		case <-done:
-			return
-		case <-time.After(delay):
+		for wait := delay; wait > 0; {
+			select {
+			case <-done:
+				return
+			case <-time.After(wait):
+			}
+			wait = time.Duration(stage.allowance.Swap(0))
+			delay += wait
 		}
 		log.WarningLog.Printf("kill of session %q has been running for over %s, stuck in stage %q; this is the #1917 wedge shape — the session cannot be killed or acted on until this returns", title, delay, stage.get())
 		if killStageDumpsStacks {

@@ -45,7 +45,12 @@ dropping the record would strand them. The workspace path, its occupant, the
 probed tmux handles and a left-in-place note are printed — inspect and remove
 by hand. For an off-box session (ssh, sandbox, docker,
 hook) the workspace lives on its runtime: the report names the host and the
-directory on it, never the daemon's local checkout.`,
+directory on it, never the daemon's local checkout.
+
+An ssh, sandbox or hook session whose kill is recorded but cannot finish is
+eligible too: use it after destroying the sandbox through its provider. af
+takes your word that it is gone, clears its own files for that session on this
+machine, and logs the remote state it could not verify.`,
 	Args: cobra.MaximumNArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
 		log.Initialize(false)
@@ -120,6 +125,9 @@ directory on it, never the daemon's local checkout.`,
 				result["workspace_path"] = info.WorkspacePath
 				if info.Host != "" {
 					result["host"] = info.Host
+				}
+				if info.SandboxLabel != "" {
+					result["sandbox_label"] = info.SandboxLabel
 				}
 				if info.Backend != "" {
 					result["backend"] = info.Backend

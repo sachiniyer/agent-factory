@@ -160,6 +160,7 @@ func (i *Instance) KillTrustingOwnLifecycleLock() error {
 // workspace-preserving stop reaches teardownTabs — none of those drops the
 // record, so none may drop the payload a rebuild can still consume.
 func (i *Instance) killAgentServer(trustLiveGeneration bool) error {
+	i.settleHostWakeBeforeTeardown()
 	err := i.AgentServer().Kill(trustLiveGeneration)
 	if !TeardownStateUnknown(err) {
 		i.discardLocalSetupPayload()
