@@ -170,6 +170,31 @@ func TestReconnectNeverRefutesWhileATurnItCannotAttributeRuns(t *testing.T) {
 	assert.Equal(t, session.PromptSentUnverified, status, "a turn that may have been the prompt's withholds the negative")
 }
 
+// A sandbox whose link alone was down may have taken the prompt and finished the
+// turn unseen. Its pane then changed since the last frame it served, and that
+// change — or a reattach that lost the comparison — must never read as a loss.
+func TestReconnectNeverRefutesAPaneThatChangedWhileUnseen(t *testing.T) {
+	for name, obs := range map[string]session.Observation{
+		"updated":  {Captured: true, Updated: true, Content: reverifyIdleRow()},
+		"baseline": {Captured: true, Baseline: true, Content: reverifyIdleRow()},
+	} {
+		t.Run(name, func(t *testing.T) {
+			fx := newHostWakeFixture(t)
+			inst, _ := fx.track(t, "unseen-"+name)
+			at := unprovenSendTo(t, inst, session.PromptCouldNotConfirm)
+			fx.m.armUnreachableSend(fx.repoID, inst, nil, at)
+			key := stableSessionKey(fx.repoID, inst)
+
+			assert.False(t, fx.m.noteUnreachableSendEvidence(key, inst, obs, at.Add(30*time.Second)))
+			for d := 31 * time.Second; d <= 30*time.Second+2*unreachableSendSettleWindow; d += 5 * time.Second {
+				assert.False(t, fx.feedReconnected(inst, at, d, reverifyIdleRow()))
+			}
+			_, status := inst.LastPromptDelivery()
+			assert.Equal(t, session.PromptCouldNotConfirm, status, "a pane that changed while unseen withholds the negative")
+		})
+	}
+}
+
 func TestReconnectSettlementIgnoresFramesFromBeforeTheOutage(t *testing.T) {
 	fx := newHostWakeFixture(t)
 	inst, _ := fx.track(t, "stale")

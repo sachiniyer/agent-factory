@@ -30,9 +30,18 @@ import (
 //     probe failed are fed through the send's own evidence watch (#6474,
 //     #6590). A turn the agent began after the send promotes the recorded
 //     verdict to delivered, as today. An agent that sits idle across a short,
-//     observed window — every frame read, none showing its in-turn chrome —
+//     observed window — every frame read, none showing its in-turn chrome, and
+//     none changed since the last frame the sandbox served before the outage —
 //     never began a turn for it, and the verdict is settled not-delivered with
 //     a note telling the caller to send it again.
+//
+// The "unchanged" half is what keeps a network outage from reading as a lost
+// prompt. A sandbox that kept running while only its link was down may have
+// taken the prompt and finished the turn unseen; its pane then differs from the
+// frame its agent-server last captured, and the first reconnected snapshot
+// reports Updated. A host that was frozen, or a send that never reached it,
+// leaves the pane byte-identical. A Baseline frame has lost that comparison, so
+// it withholds the negative too.
 //
 // Nothing is redelivered: resending without proof that the first copy was lost
 // risks a double prompt.
@@ -66,11 +75,12 @@ type unreachableSend struct {
 	armedAt time.Time
 	agent   string
 	watch   *task.TurnWatch
-	// firstAt and frames measure the post-reconnect observation; busy latches
-	// once any of those frames showed a turn, which withholds the negative.
-	firstAt time.Time
-	frames  int
-	busy    bool
+	// firstAt and frames measure the post-reconnect observation; withheld
+	// latches once any of those frames showed a turn or a changed pane, either
+	// of which may be the prompt's, so the negative is off the table.
+	firstAt  time.Time
+	frames   int
+	withheld bool
 }
 
 // unprovenSendStatus reports whether a send's verdict leaves delivery open.
@@ -181,7 +191,7 @@ func (m *Manager) noteUnreachableSendEvidence(key string, instance *session.Inst
 		m.pausedMu.Unlock()
 		return false
 	}
-	verdict := entry.observe(agent, obs.Content, capturedAt)
+	verdict := entry.observe(agent, obs, capturedAt)
 	attemptedAt := entry.attemptedAt
 	if verdict != unreachableSendPending {
 		delete(m.unreachableSends, key)
@@ -203,16 +213,16 @@ func (m *Manager) noteUnreachableSendEvidence(key string, instance *session.Inst
 }
 
 // observe folds one reconnected frame in. Caller holds pausedMu.
-func (e *unreachableSend) observe(agent, content string, capturedAt time.Time) unreachableSendVerdict {
+func (e *unreachableSend) observe(agent string, obs session.Observation, capturedAt time.Time) unreachableSendVerdict {
 	if agent != e.agent {
 		// A handoff swapped the agent while the host was away: its chrome is not
 		// the send's to read, and an idle successor proves nothing about it.
 		return unreachableSendUndecidable
 	}
-	if e.watch.Observe(content, capturedAt) {
+	if e.watch.Observe(obs.Content, capturedAt) {
 		return unreachableSendDelivered
 	}
-	shown, known := task.TurnChromeShown(content, agent)
+	shown, known := task.TurnChromeShown(obs.Content, agent)
 	if !known {
 		return unreachableSendUndecidable // a signatureless agent's turns cannot be seen
 	}
@@ -220,17 +230,18 @@ func (e *unreachableSend) observe(agent, content string, capturedAt time.Time) u
 		e.firstAt = capturedAt
 	}
 	e.frames++
-	if shown {
-		// A turn is running that the watch cannot attribute to the send. It may
-		// be this prompt's, so the negative is off the table; the watch keeps
-		// trying for the positive until the re-verification window closes.
-		e.busy = true
+	if shown || obs.Updated || obs.Baseline {
+		// A turn the watch cannot attribute to the send, or a pane that changed
+		// while nobody watched: either may be this prompt's work, so the
+		// negative is off the table. The watch keeps trying for the positive
+		// until the re-verification window closes.
+		e.withheld = true
 	}
 	elapsed := capturedAt.Sub(e.firstAt)
 	switch {
-	case e.busy && elapsed >= sendReverifyWindow:
+	case e.withheld && elapsed >= sendReverifyWindow:
 		return unreachableSendUndecidable
-	case !e.busy && e.frames >= unreachableSendSettleFrames && elapsed >= unreachableSendSettleWindow:
+	case !e.withheld && e.frames >= unreachableSendSettleFrames && elapsed >= unreachableSendSettleWindow:
 		return unreachableSendNotDelivered
 	}
 	return unreachableSendPending
