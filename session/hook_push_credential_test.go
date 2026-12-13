@@ -3,6 +3,7 @@ package session
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os/exec"
 	"path/filepath"
@@ -46,7 +47,7 @@ func TestMintForProvision_AProvisionCmdHookMints(t *testing.T) {
 
 	src := &fakePushSource{}
 
-	hookUsesProvisionCmd = func(string) bool { return true }
+	hookUsesProvisionCmd = func(string) (bool, error) { return true, nil }
 	spec := ProvisionSpec{RepoRoot: "/repo"}
 	cred := mintForProvision(&spec, BackendHook, src)
 	require.True(t, cred.Granted())
@@ -55,7 +56,7 @@ func TestMintForProvision_AProvisionCmdHookMints(t *testing.T) {
 		"the provision-time fetch seam rides the same minter when it offers one")
 
 	// launch_cmd owns its transport and workspace: never injected.
-	hookUsesProvisionCmd = func(string) bool { return false }
+	hookUsesProvisionCmd = func(string) (bool, error) { return false, nil }
 	spec = ProvisionSpec{RepoRoot: "/repo"}
 	cred = mintForProvision(&spec, BackendHook, src)
 	assert.False(t, cred.Granted())
@@ -64,7 +65,7 @@ func TestMintForProvision_AProvisionCmdHookMints(t *testing.T) {
 
 	// A minter that is not also a push source leaves the seam unset.
 	spec = ProvisionSpec{RepoRoot: "/repo"}
-	hookUsesProvisionCmd = func(string) bool { return true }
+	hookUsesProvisionCmd = func(string) (bool, error) { return true, nil }
 	cred = mintForProvision(&spec, BackendHook, &fakeCreds{})
 	assert.True(t, cred.Granted())
 	assert.Nil(t, spec.PushCredentialSource)
@@ -80,7 +81,7 @@ func TestMintForProvision_AProvisionCmdHookMints(t *testing.T) {
 func TestMintForProvision_PreservesThePushSeamOnARefusedMint(t *testing.T) {
 	prev := hookUsesProvisionCmd
 	t.Cleanup(func() { hookUsesProvisionCmd = prev })
-	hookUsesProvisionCmd = func(string) bool { return true }
+	hookUsesProvisionCmd = func(string) (bool, error) { return true, nil }
 
 	refusal := errors.New("refusing to give this sandbox a callback credential: the daemon's sandbox callback endpoint is not running")
 	src := &fakePushSource{fakeCreds: fakeCreds{mintErr: refusal}}
@@ -104,7 +105,7 @@ func TestMintForProvision_PreservesThePushSeamOnARefusedMint(t *testing.T) {
 func TestProvisionCredential_FetchesAfterARefusedMint(t *testing.T) {
 	prev := hookUsesProvisionCmd
 	t.Cleanup(func() { hookUsesProvisionCmd = prev })
-	hookUsesProvisionCmd = func(string) bool { return true }
+	hookUsesProvisionCmd = func(string) (bool, error) { return true, nil }
 
 	// The daemon's shape: the callback mint refuses (endpoint down), but the
 	// provision-time fetch still grants the GitHub token.
@@ -341,4 +342,173 @@ func TestPushPlacementLicensed_TheHookArmIsTheProjectLicence(t *testing.T) {
 	assert.False(t, p.Licensed(&config.Config{}, "hook", true),
 		"the persisted backend type is remote, not the kind's own string")
 	assert.False(t, p.Licensed(nil, "remote", true))
+}
+
+// --- the transient resolve failure that must not be swallowed -----------------
+//
+// hookUsesProvisionCmd collapses every resolveRepoConfig error into a fabricated
+// false, routing transient "git never answered" failures into the silent early
+// return indistinguishable from "this kind never had a callback." The fix
+// retries unanswered probes and returns the error so mintForProvision can
+// degrade loudly. These tests exercise the retry loop (resolveHookProvisionCmd)
+// and the degrade (mintForProvision through the gate).
+
+// hookProbeUnanswered constructs the error shape the codebase classifies as
+// "git never answered" — the same chain config.RepoFromPath produces when the
+// child is killed or abandoned mid-read.
+func hookProbeUnanswered(err string) error {
+	return fmt.Errorf("%s: %w", err, config.ErrRepoProbeUnanswered)
+}
+
+// hookAnsweredFailure stands in for a resolved-but-invalid config: a real error
+// that is NOT unanswered, so the probe must not retry it.
+func hookAnsweredFailure(err string) error {
+	return errors.New(err)
+}
+
+// TestResolveHookProvisionCmd_RetriesAnUnansweredProbeAndSucceeds: the first
+// attempts go unanswered (transient load), the last succeeds — the retry loop
+// must not fabricate false from the transient failures.
+func TestResolveHookProvisionCmd_RetriesAnUnansweredProbeAndSucceeds(t *testing.T) {
+	prevAttempts, prevPause := hookProbeAttempts, hookProbeRetryPause
+	hookProbeAttempts, hookProbeRetryPause = 3, 0
+	t.Cleanup(func() { hookProbeAttempts, hookProbeRetryPause = prevAttempts, prevPause })
+
+	calls := 0
+	resolve := func(string) (*config.ResolvedConfig, error) {
+		calls++
+		if calls < 3 {
+			return nil, hookProbeUnanswered("git rev-parse timed out")
+		}
+		return &config.ResolvedConfig{RemoteHooks: &config.RemoteHooks{ProvisionCmd: "make-machine"}}, nil
+	}
+	got, err := resolveHookProvisionCmd("/repo", resolve)
+	require.NoError(t, err, "the retry must surface the eventual answer, not the transient failure")
+	assert.True(t, got, "the repo uses provision_cmd")
+	assert.Equal(t, 3, calls, "two unanswered attempts were retried before the third succeeded")
+}
+
+// TestResolveHookProvisionCmd_ReturnsErrorOnPersistentUnanswered: every attempt
+// goes unanswered, so the function returns the error rather than fabricating
+// false. mintForProvision turns this into a loud degrade.
+func TestResolveHookProvisionCmd_ReturnsErrorOnPersistentUnanswered(t *testing.T) {
+	prevAttempts, prevPause := hookProbeAttempts, hookProbeRetryPause
+	hookProbeAttempts, hookProbeRetryPause = 3, 0
+	t.Cleanup(func() { hookProbeAttempts, hookProbeRetryPause = prevAttempts, prevPause })
+
+	probe := hookProbeUnanswered("git was killed")
+	resolve := func(string) (*config.ResolvedConfig, error) { return nil, probe }
+	got, err := resolveHookProvisionCmd("/repo", resolve)
+	assert.False(t, got, "persistent unknown is not a verdict about provision_cmd")
+	require.Error(t, err)
+	assert.ErrorIs(t, err, config.ErrRepoProbeUnanswered, "the returned error must carry the unanswered sentinel")
+}
+
+// TestResolveHookProvisionCmd_AnsweredFailureIsFinal: a resolve that answers
+// with a real error (not-a-repo, invalid config) is NOT retried — the
+// provision's own resolve hits the same deterministically, so false is correct.
+func TestResolveHookProvisionCmd_AnsweredFailureIsFinal(t *testing.T) {
+	prevAttempts, prevPause := hookProbeAttempts, hookProbeRetryPause
+	hookProbeAttempts, hookProbeRetryPause = 3, 0
+	t.Cleanup(func() { hookProbeAttempts, hookProbeRetryPause = prevAttempts, prevPause })
+
+	calls := 0
+	resolve := func(string) (*config.ResolvedConfig, error) {
+		calls++
+		return nil, hookAnsweredFailure("not a git repository")
+	}
+	got, err := resolveHookProvisionCmd("/repo", resolve)
+	assert.False(t, got)
+	assert.NoError(t, err, "an answered failure is final — not an error to the caller")
+	assert.Equal(t, 1, calls, "answered failures must not be retried")
+}
+
+// TestResolveHookProvisionCmd_AnsweredNoProvisionCmd: a resolved repo that does
+// not use provision_cmd (launch_cmd only) returns false without error.
+func TestResolveHookProvisionCmd_AnsweredNoProvisionCmd(t *testing.T) {
+	resolve := func(string) (*config.ResolvedConfig, error) {
+		return &config.ResolvedConfig{RemoteHooks: &config.RemoteHooks{LaunchCmd: "launch.sh"}}, nil
+	}
+	got, err := resolveHookProvisionCmd("/repo", resolve)
+	assert.False(t, got)
+	assert.NoError(t, err)
+}
+
+// TestResolveHookProvisionCmd_NilRemoteHooks: a resolved repo with no
+// remote_hooks at all returns false without error.
+func TestResolveHookProvisionCmd_NilRemoteHooks(t *testing.T) {
+	resolve := func(string) (*config.ResolvedConfig, error) {
+		return &config.ResolvedConfig{}, nil
+	}
+	got, err := resolveHookProvisionCmd("/repo", resolve)
+	assert.False(t, got)
+	assert.NoError(t, err)
+}
+
+// TestMintForProvision_DegradesLoudlyOnAnUnansweredHookProbe: the core bug. A
+// transient resolve failure must not take the "this kind never had a callback"
+// silent early return. Instead, the push seam is attached (the clone needs the
+// GitHub token regardless) and UnavailableReason records why no callback was
+// granted — breaking the silence the feature exists to prevent.
+func TestMintForProvision_DegradesLoudlyOnAnUnansweredHookProbe(t *testing.T) {
+	prev := hookUsesProvisionCmd
+	t.Cleanup(func() { hookUsesProvisionCmd = prev })
+	probeErr := hookProbeUnanswered("git never answered")
+	hookUsesProvisionCmd = func(string) (bool, error) { return false, probeErr }
+
+	src := &fakePushSource{}
+	spec := ProvisionSpec{RepoRoot: "/repo"}
+	cred := mintForProvision(&spec, BackendHook, src)
+
+	assert.False(t, cred.Granted(), "no callback was minted")
+	assert.NotEmpty(t, cred.UnavailableReason,
+		"the degrade must be loud — a transient probe failure is not the silent 'never had a callback' arm")
+	assert.Contains(t, cred.UnavailableReason, "could not resolve the repo config")
+	assert.Contains(t, cred.UnavailableReason, "git repository probe did not complete",
+		"the reason must carry the unanswered sentinel's text so surfaces can classify it")
+	assert.Equal(t, 0, src.mints, "no mint must have run — the callback could not be delivered to a provision_cmd we could not confirm")
+	assert.Same(t, src, spec.PushCredentialSource,
+		"the push seam must be attached so the clone can still authenticate a private origin — the #8267/#8327 contract")
+	assert.Empty(t, spec.CallbackToken)
+	assert.Empty(t, spec.CallbackURL)
+}
+
+// TestMintForProvision_AnUnansweredProbeWithNoMinterStillDegrades: even with no
+// daemon behind the session (a test, the in-sandbox agent-server), the
+// unanswered probe degrades loudly rather than silently — the silence is
+// exactly the failure this file documents it exists to prevent.
+func TestMintForProvision_AnUnansweredProbeWithNoMinterStillDegrades(t *testing.T) {
+	prev := hookUsesProvisionCmd
+	t.Cleanup(func() { hookUsesProvisionCmd = prev })
+	probeErr := hookProbeUnanswered("git never answered")
+	hookUsesProvisionCmd = func(string) (bool, error) { return false, probeErr }
+
+	spec := ProvisionSpec{RepoRoot: "/repo"}
+	cred := mintForProvision(&spec, BackendHook, nil)
+
+	assert.False(t, cred.Granted())
+	assert.NotEmpty(t, cred.UnavailableReason,
+		"no minter is no excuse for silence — the probe failure must still be recorded")
+	assert.Nil(t, spec.PushCredentialSource, "no minter means no push seam to attach")
+}
+
+// TestMintForProvision_AnsweredNoProvisionCmdIsTheSilentEarlyReturn: a repo
+// that ANSWERS "I'm not provision_cmd" (launch_cmd) takes the ordinary silent
+// early return — nothing was lost, so there is nothing to say. This is the
+// control for the degrade test above: the silence is correct for an answered
+// false, wrong only for an unanswered one.
+func TestMintForProvision_AnsweredNoProvisionCmdIsTheSilentEarlyReturn(t *testing.T) {
+	prev := hookUsesProvisionCmd
+	t.Cleanup(func() { hookUsesProvisionCmd = prev })
+	hookUsesProvisionCmd = func(string) (bool, error) { return false, nil }
+
+	src := &fakePushSource{}
+	spec := ProvisionSpec{RepoRoot: "/repo"}
+	cred := mintForProvision(&spec, BackendHook, src)
+
+	assert.False(t, cred.Granted())
+	assert.Empty(t, cred.UnavailableReason,
+		"an answered false is the 'never had a callback' arm — nothing was lost, nothing to say")
+	assert.Equal(t, 0, src.mints)
+	assert.Nil(t, spec.PushCredentialSource, "launch_cmd owns its own transport — no push seam")
 }
