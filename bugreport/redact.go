@@ -615,6 +615,13 @@ func (r *redactor) redactInstanceData(d *session.InstanceData) {
 	if d.AccountRefresh != "" {
 		d.AccountRefresh = redactedMarker
 	}
+	// LastPromptDeliveryNote is a daemon-composed sentence (#8417). Today it is
+	// one of a fixed pair, but nothing pins the field to that pair, and the
+	// verdict it explains survives in LastPromptDeliveryStatus, so it takes the
+	// marker like the other free-text notes above.
+	if d.LastPromptDeliveryNote != "" {
+		d.LastPromptDeliveryNote = redactedMarker
+	}
 	// AgentConfigSkipped entries each name an operator-declared agent:file and
 	// the reason af could not place it (#6337): the reason quotes the file's
 	// path under the operator's agent home, which is the same class of

@@ -10,6 +10,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/sachiniyer/agent-factory/mail"
 	"github.com/sachiniyer/agent-factory/session"
 )
 
@@ -38,7 +39,7 @@ func TestUnprovenSendToASilentRemoteWakesItAtOnce(t *testing.T) {
 	inst, reaps := fx.track(t, "asleep")
 
 	at := unprovenSendTo(t, inst, session.PromptSentUnverified)
-	fx.m.wakeAfterUnprovenSend(fx.repoID, inst, session.PromptSentUnverified, nil, nil, at)
+	fx.m.wakeAfterUnprovenSend(fx.repoID, inst, session.PromptSentUnverified, nil, nil, at, "")
 	fx.m.backgroundMutationWG.Wait()
 	require.Equal(t, 1, fx.resumes(t), "an unproven send to a host that does not answer tries resume_cmd at once, not after the probe window")
 	assert.True(t, fx.unreachableSendArmed(inst), "the send waits for the reconnect that settles it")
@@ -46,7 +47,7 @@ func TestUnprovenSendToASilentRemoteWakesItAtOnce(t *testing.T) {
 
 	// The send path is a second caller of the SAME wake, so its spacing holds.
 	at = unprovenSendTo(t, inst, session.PromptCouldNotConfirm)
-	fx.m.wakeAfterUnprovenSend(fx.repoID, inst, session.PromptCouldNotConfirm, errors.New("context deadline exceeded"), nil, at)
+	fx.m.wakeAfterUnprovenSend(fx.repoID, inst, session.PromptCouldNotConfirm, errors.New("context deadline exceeded"), nil, at, "")
 	fx.m.backgroundMutationWG.Wait()
 	assert.Equal(t, 1, fx.resumes(t), "a second unproven send inside the backoff does not run resume_cmd again")
 
@@ -54,7 +55,7 @@ func TestUnprovenSendToASilentRemoteWakesItAtOnce(t *testing.T) {
 	fx.advance(hostWakeBackoffBase + time.Second)
 	running := fx.m.admitHostWake(fx.repoID, inst, hostWakeOperator)
 	require.NotNil(t, running)
-	fx.m.wakeAfterUnprovenSend(fx.repoID, inst, session.PromptSentUnverified, nil, nil, at)
+	fx.m.wakeAfterUnprovenSend(fx.repoID, inst, session.PromptSentUnverified, nil, nil, at, "")
 	fx.m.backgroundMutationWG.Wait()
 	assert.Equal(t, 1, fx.resumes(t), "a send never starts a second attempt beside a running one")
 	fx.m.mu.Lock()
@@ -62,7 +63,7 @@ func TestUnprovenSendToASilentRemoteWakesItAtOnce(t *testing.T) {
 	fx.m.mu.Unlock()
 
 	fx.allow(t)
-	fx.m.wakeAfterUnprovenSend(fx.repoID, inst, session.PromptSentUnverified, nil, nil, at)
+	fx.m.wakeAfterUnprovenSend(fx.repoID, inst, session.PromptSentUnverified, nil, nil, at, "")
 	fx.m.backgroundMutationWG.Wait()
 	assert.Equal(t, 2, fx.resumes(t), "once due, the next unproven send wakes the host")
 	assert.Zero(t, reaps.Load(), "an unproven send never tears a sandbox down")
@@ -83,7 +84,7 @@ func TestProvenOrRefusedSendsDoNotWakeTheHost(t *testing.T) {
 		{session.PromptSentUnverified, nil, time.Time{}}, // nothing reached the transport
 		{session.PromptCouldNotConfirm, session.ErrDischargeRefusedDelivery, at},
 	} {
-		fx.m.wakeAfterUnprovenSend(fx.repoID, inst, tc.status, tc.err, nil, tc.at)
+		fx.m.wakeAfterUnprovenSend(fx.repoID, inst, tc.status, tc.err, nil, tc.at, "")
 	}
 	fx.m.backgroundMutationWG.Wait()
 	assert.Zero(t, fx.resumes(t))
@@ -96,7 +97,7 @@ func TestUnprovenSendLeavesARowAfPausedAlone(t *testing.T) {
 	inst.ReconcilePaused(&session.PausedData{Since: time.Now(), Reason: "idle for 15m"})
 
 	at := unprovenSendTo(t, inst, session.PromptSentUnverified)
-	fx.m.wakeAfterUnprovenSend(fx.repoID, inst, session.PromptSentUnverified, nil, nil, at)
+	fx.m.wakeAfterUnprovenSend(fx.repoID, inst, session.PromptSentUnverified, nil, nil, at, "")
 	fx.m.backgroundMutationWG.Wait()
 	assert.Zero(t, fx.resumes(t), "af's own pause is woken by ensureRemoteAwake, never by this path")
 	assert.False(t, fx.unreachableSendArmed(inst))
@@ -143,7 +144,7 @@ func TestReconnectAfterATurnThatRanUnseenStaysUnproven(t *testing.T) {
 	// the runtime no longer sees it staged.
 	asked := withDraftRead(t, session.StagedDraftGone)
 	at := unprovenSendTo(t, inst, session.PromptSentUnverified)
-	fx.m.armUnreachableSend(fx.repoID, inst, nil, at, true)
+	fx.m.armUnreachableSend(fx.repoID, inst, nil, at, true, "")
 
 	require.True(t, fx.settleIdle(inst, at))
 	assert.Equal(t, 1, *asked, "the settlement asks for the send-bound draft once")
@@ -165,7 +166,7 @@ func TestReconnectSettlesAStillStagedDraftAsNotDelivered(t *testing.T) {
 	inst, _ := fx.track(t, "staged")
 	withDraftRead(t, session.StagedDraftStaged)
 	at := unprovenSendTo(t, inst, session.PromptSentUnverified)
-	fx.m.armUnreachableSend(fx.repoID, inst, nil, at, true)
+	fx.m.armUnreachableSend(fx.repoID, inst, nil, at, true, "")
 
 	assert.False(t, fx.feedReconnected(inst, at, 30*time.Second, reverifyIdleRow()), "the turn gets its window first")
 	require.True(t, fx.settleIdle(inst, at))
@@ -194,7 +195,7 @@ func TestAStagedDraftNeverRefutesASendWhoseTransportFailed(t *testing.T) {
 	inst, _ := fx.track(t, "unattributable")
 	asked := withDraftRead(t, session.StagedDraftStaged)
 	at := unprovenSendTo(t, inst, session.PromptCouldNotConfirm)
-	fx.m.armUnreachableSend(fx.repoID, inst, nil, at, false)
+	fx.m.armUnreachableSend(fx.repoID, inst, nil, at, false, "")
 
 	require.True(t, fx.settleIdle(inst, at))
 	assert.Zero(t, *asked, "a draft the send cannot own is not even asked for")
@@ -210,7 +211,7 @@ func TestAnUnreadableDraftIsAskedAgainThenLeftUnproven(t *testing.T) {
 	inst, _ := fx.track(t, "blind")
 	asked := withDraftRead(t, session.StagedDraftUnreadable)
 	at := unprovenSendTo(t, inst, session.PromptSentUnverified)
-	fx.m.armUnreachableSend(fx.repoID, inst, nil, at, true)
+	fx.m.armUnreachableSend(fx.repoID, inst, nil, at, true, "")
 
 	assert.False(t, fx.settleIdle(inst, at))
 	assert.Equal(t, 1, *asked)
@@ -229,7 +230,7 @@ func TestReconnectPromotesAPromptWhoseTurnBegan(t *testing.T) {
 	inst, _ := fx.track(t, "landed")
 	asked := withDraftRead(t, session.StagedDraftStaged)
 	at := unprovenSendTo(t, inst, session.PromptSentUnverified)
-	fx.m.armUnreachableSend(fx.repoID, inst, nil, at, true)
+	fx.m.armUnreachableSend(fx.repoID, inst, nil, at, true, "")
 
 	assert.False(t, fx.feedReconnected(inst, at, 30*time.Second, reverifyBusyRow("5s")))
 	require.True(t, fx.feedReconnected(inst, at, 31*time.Second, reverifyBusyRow("6s")))
@@ -245,7 +246,7 @@ func TestReconnectSettlementIgnoresFramesFromBeforeTheOutage(t *testing.T) {
 	inst, _ := fx.track(t, "stale")
 	asked := withDraftRead(t, session.StagedDraftStaged)
 	at := unprovenSendTo(t, inst, session.PromptSentUnverified)
-	fx.m.armUnreachableSend(fx.repoID, inst, nil, at, true)
+	fx.m.armUnreachableSend(fx.repoID, inst, nil, at, true, "")
 	for n := 0; n < 5; n++ {
 		// Requested before the probe found the host silent: not a reconnect.
 		assert.False(t, fx.feedReconnected(inst, at, -time.Duration(n+1)*unreachableSendSettleWindow, reverifyIdleRow()))
@@ -273,7 +274,7 @@ func TestAttachedSessionBackstopSettlesAnUnreachableSend(t *testing.T) {
 	inst := registerStarted(t, manager, repoID, repoPath, "attached", session.NewFakeBackend(), true, session.Ready)
 	at := nowFunc()
 	require.True(t, inst.RecordPromptAttempt(session.PromptSentUnverified, at))
-	manager.armUnreachableSend(repoID, inst, nil, at, true)
+	manager.armUnreachableSend(repoID, inst, nil, at, true, "")
 	require.False(t, inst.TaskRunObservable(nowFunc()), "precondition: a manual send, no task run to admit the backstop")
 
 	manager.PauseStatusPollFor(repoID, "attached", "", "")
@@ -294,7 +295,7 @@ func TestReconnectEvidenceExpiresWithItsWindow(t *testing.T) {
 	inst, _ := fx.track(t, "expired")
 	withDraftRead(t, session.StagedDraftStaged)
 	at := unprovenSendTo(t, inst, session.PromptSentUnverified)
-	fx.m.armUnreachableSend(fx.repoID, inst, nil, at, true)
+	fx.m.armUnreachableSend(fx.repoID, inst, nil, at, true, "")
 
 	assert.False(t, fx.feedReconnected(inst, at, 30*time.Second, reverifyBusyRow("5s")))
 	// Another outage spans the window; the next frame ticks the same timer.
@@ -312,7 +313,7 @@ func TestABusyAgentNeverHasItsQueuedDraftRefuted(t *testing.T) {
 	inst, _ := fx.track(t, "queued")
 	asked := withDraftRead(t, session.StagedDraftStaged)
 	at := unprovenSendTo(t, inst, session.PromptSentUnverified)
-	fx.m.armUnreachableSend(fx.repoID, inst, nil, at, true)
+	fx.m.armUnreachableSend(fx.repoID, inst, nil, at, true, "")
 
 	n := 0
 	for d := 30 * time.Second; d <= 30*time.Second+2*unreachableSendSettleWindow; d += 5 * time.Second {
@@ -334,4 +335,35 @@ func TestABusyAgentNeverHasItsQueuedDraftRefuted(t *testing.T) {
 	assert.Equal(t, 1, *asked)
 	_, status = inst.LastPromptDelivery()
 	assert.Equal(t, session.PromptNotDelivered, status, "sustained idleness with the draft still staged is the proof")
+}
+
+// Codex on #8417: a dispatch the send opened is retired with a proven
+// non-delivery, or the sweep would report "idle without done" for work the
+// agent never received. An unproven settlement keeps it: the work may be there.
+func TestNotDeliveredSettlementRetiresTheSendsOwnDispatch(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		read     session.StagedDraftRead
+		stayOpen bool
+	}{
+		{"staged draft closes it", session.StagedDraftStaged, false},
+		{"unproven keeps it", session.StagedDraftGone, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fx := newHostWakeFixture(t)
+			inst, _ := fx.track(t, "dispatched")
+			withDraftRead(t, tc.read)
+			box, err := fx.m.mailStoreFor(fx.repoID)
+			require.NoError(t, err)
+			d, opened, err := box.store.OpenDispatch(mail.Dispatch{SessionID: inst.ID, Title: inst.Title, Via: mail.DispatchViaSendPrompt})
+			require.NoError(t, err)
+			require.True(t, opened)
+
+			at := unprovenSendTo(t, inst, session.PromptSentUnverified)
+			fx.m.armUnreachableSend(fx.repoID, inst, nil, at, true, d.ID)
+			require.True(t, fx.settleIdle(inst, at))
+			_, stillOpen := box.store.OpenDispatchForSession(inst.ID)
+			assert.Equal(t, tc.stayOpen, stillOpen)
+		})
+	}
 }

@@ -619,7 +619,13 @@ func (m *Manager) sendPromptGuarded(req SendPromptRequest, guard func(inst *sess
 	// An unproven send to a remote whose host has stopped answering wakes it
 	// now rather than after the poll's 60s probe window, and is settled once the
 	// host reconnects (#8417).
-	m.wakeAfterUnprovenSend(repoID, instance, status, err, confirmation, attemptedAt)
+	// A dispatch this send opened is handed along: if the settlement later
+	// proves the prompt never arrived, that dispatch is retired with it.
+	ownedDispatch := ""
+	if dispatchOpened && !dispatchUndelivered(status, err) {
+		ownedDispatch = dispatch.ID
+	}
+	m.wakeAfterUnprovenSend(repoID, instance, status, err, confirmation, attemptedAt, ownedDispatch)
 	// Delivery evidence changes the row even when liveness does not. Publish it
 	// immediately so list clients can distinguish a confirmed miss from #3162's
 	// honest could-not-confirm instead of waiting for the status poll.

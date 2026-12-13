@@ -86,6 +86,10 @@ type unreachableSend struct {
 	armedAt time.Time
 	agent   string
 	watch   *task.TurnWatch
+	// dispatchID is the mail dispatch THIS send opened, if any. A settlement
+	// that proves the prompt never arrived retires it, or the dispatch sweep
+	// reports "idle without done" for work the agent never received.
+	dispatchID string
 	// answered records that the send's own RPC returned without a transport
 	// error: the agent-server took THIS send, so the draft evidence it bound is
 	// this send's. A send whose transport failed may never have arrived, and
@@ -107,7 +111,7 @@ func unprovenSendStatus(status session.PromptDeliveryStatus) bool {
 // wakeAfterUnprovenSend is point 1: probe a remote whose send ended unproven,
 // and wake it through the existing path if it does not answer. attemptedAt is
 // the send's own attempt instant; zero means nothing reached the transport.
-func (m *Manager) wakeAfterUnprovenSend(repoID string, instance *session.Instance, status session.PromptDeliveryStatus, sendErr error, c *task.SendConfirmation, attemptedAt time.Time) {
+func (m *Manager) wakeAfterUnprovenSend(repoID string, instance *session.Instance, status session.PromptDeliveryStatus, sendErr error, c *task.SendConfirmation, attemptedAt time.Time, dispatchID string) {
 	if attemptedAt.IsZero() || !unprovenSendStatus(status) || !isRemoteWorkspace(instance) {
 		return
 	}
@@ -118,6 +122,14 @@ func (m *Manager) wakeAfterUnprovenSend(repoID string, instance *session.Instanc
 	if instance.PauseTransitioning() || instance.UserKilled() {
 		return // af's own pause owns this row; the send woke it already
 	}
+	// The settlement's own turn watch is cloned here, synchronously and under
+	// pausedMu: a task send has already published the confirmation's watch to
+	// the poll's re-verification feed, which folds frames into it under that
+	// same lock. A clone is independent; copying it outside the lock would race
+	// those writes.
+	m.pausedMu.Lock()
+	watch := c.ReverifyWatch().Clone()
+	m.pausedMu.Unlock()
 	stop, ok := m.beginBackgroundMutation()
 	if !ok {
 		return
@@ -138,7 +150,7 @@ func (m *Manager) wakeAfterUnprovenSend(repoID string, instance *session.Instanc
 		if instance.PauseTransitioning() || instance.UserKilled() {
 			return
 		}
-		m.armUnreachableSend(repoID, instance, c, attemptedAt, sendErr == nil)
+		m.armUnreachableSend(repoID, instance, watch, attemptedAt, sendErr == nil, dispatchID)
 		m.info().Printf("prompt to %q: delivery is unproven and its agent-server does not answer; trying to wake its host now (#8417)", instance.Title)
 		m.wakeUnreachableHost(repoID, instance)
 	}()
@@ -146,12 +158,12 @@ func (m *Manager) wakeAfterUnprovenSend(repoID string, instance *session.Instanc
 
 // armUnreachableSend records the send for settlement once its host is back. A
 // newer send to the same session replaces it: the record names only the latest.
-func (m *Manager) armUnreachableSend(repoID string, instance *session.Instance, c *task.SendConfirmation, attemptedAt time.Time, answered bool) {
+//
+// watch must be the settlement's own: never a watch another feed also folds
+// frames into, which would consume the ticks this settlement needs. Nil builds
+// one bound to the attempt.
+func (m *Manager) armUnreachableSend(repoID string, instance *session.Instance, watch *task.TurnWatch, attemptedAt time.Time, answered bool, dispatchID string) {
 	agent := instance.ResolvedAgent()
-	// A clone, never the confirmation's own watch: a task send has already
-	// registered that one with the re-verification feed, which sees every frame
-	// first and would consume the ticks this settlement needs.
-	watch := c.ReverifyWatch().Clone()
 	if watch == nil {
 		watch = task.NewTurnWatch(agent, attemptedAt)
 	}
@@ -171,6 +183,7 @@ func (m *Manager) armUnreachableSend(repoID string, instance *session.Instance, 
 		agent:       agent,
 		watch:       watch,
 		answered:    answered,
+		dispatchID:  dispatchID,
 	}
 }
 
@@ -224,6 +237,7 @@ func (m *Manager) noteUnreachableSendEvidence(key string, instance *session.Inst
 	}
 	verdict := entry.observe(agent, obs, capturedAt)
 	attemptedAt, answered := entry.attemptedAt, entry.answered
+	repoID, dispatchID := entry.repoID, entry.dispatchID
 	m.pausedMu.Unlock()
 
 	if verdict == unreachableSendAskDraft {
@@ -240,6 +254,9 @@ func (m *Manager) noteUnreachableSendEvidence(key string, instance *session.Inst
 				if m.retireUnreachableSend(key, attemptedAt) &&
 					instance.SettleRecordedPromptNotDelivered(attemptedAt, unreachableSendStagedNote) {
 					m.warn().Printf("prompt to %q: its host reconnected with the prompt still unsubmitted in the agent's input box; recorded not delivered, and it was not resent (#8417)", instance.Title)
+					if dispatchID != "" {
+						m.closeUndeliveredDispatch(repoID, dispatchID)
+					}
 					return true
 				}
 				return false
