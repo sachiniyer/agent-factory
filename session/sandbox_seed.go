@@ -210,15 +210,22 @@ fi
 # hides a symref whose target is missing, so scan the loose ref files
 # instead — symrefs are never packed. A fresh clone writes exactly one —
 # origin/HEAD into the tracking namespace — tolerate only that.
-if [ -z "$decline_kind" ]; then
-  if [ -n "$(find "$cdir/refs" -type f 2>/dev/null | while read -r rf; do
+# The scan is a function, called as $(af_foreign_symrefs), and never inlined
+# into the $(...): bash 3.2 — macOS's /bin/sh — ends a command substitution
+# at the first unparenthesized ")" of a case pattern inside it, so the inline
+# form read EVERY seed as SYMREF there, a plain clone included (#8444).
+af_foreign_symrefs() {
+  find "$cdir/refs" -type f 2>/dev/null | while read -r rf; do
     IFS= read -r first < "$rf" 2>/dev/null || continue
     case "$first" in ref:\ *) ;; *) continue ;; esac
     case "$rf:${first#ref: }" in
       */refs/remotes/origin/HEAD:refs/remotes/origin/*) ;;
       *) echo "$rf" ;;
     esac
-  done)" ]; then
+  done
+}
+if [ -z "$decline_kind" ]; then
+  if [ -n "$(af_foreign_symrefs)" ]; then
     decline_kind=SYMREF
     decline_why="a symbolic ref in the snapshot — only a clone's own origin/HEAD may be one"
   fi
