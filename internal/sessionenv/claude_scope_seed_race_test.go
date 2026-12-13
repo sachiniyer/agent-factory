@@ -36,6 +36,21 @@ func captureClaudeSeedWarnings(t *testing.T) func() []string {
 	}
 }
 
+// raceTestSeedLockWait is the lock budget the concurrency tests run under.
+// They prove the lock serializes every writer without losing an entry, not
+// that a contended merge finishes inside the production bound: a loaded -race
+// runner can stretch one merge past that bound, which is a skipped seed and
+// not a lost entry (#8415).
+const raceTestSeedLockWait = 30 * time.Second
+
+// setClaudeSeedLockWait sets the seed lock budget for the test's duration.
+func setClaudeSeedLockWait(t *testing.T, wait time.Duration) {
+	t.Helper()
+	prev := claudeSeedLockWait
+	claudeSeedLockWait = wait
+	t.Cleanup(func() { claudeSeedLockWait = prev })
+}
+
 // assertNoSeedTemp fails if any staging file — the old fixed name or a
 // per-writer CreateTemp name — is left in dir.
 func assertNoSeedTemp(t *testing.T, dir string) {
@@ -84,6 +99,7 @@ func assertEveryWriterLanded(t *testing.T, dir string, worktrees []string) {
 // and no staging file may linger (#8314). flock is per open file description,
 // so goroutines that each open the lock file contend exactly like processes.
 func TestMergeClaudeFirstRun_ConcurrentWritersKeepEveryEntry(t *testing.T) {
+	setClaudeSeedLockWait(t, raceTestSeedLockWait)
 	warnings := captureClaudeSeedWarnings(t)
 	dir := t.TempDir()
 	seedOperatorState(t, dir)
@@ -113,6 +129,9 @@ func TestMergeClaudeFirstRun_ConcurrentWritersKeepEveryEntry(t *testing.T) {
 const (
 	claudeSeedHelperDirEnv     = "AF_TEST_CLAUDE_SEED_DIR"
 	claudeSeedHelperProjectEnv = "AF_TEST_CLAUDE_SEED_PROJECT"
+	// claudeSeedHelperLockWaitEnv carries the parent's lock budget into the
+	// helper process; only the helper reads it.
+	claudeSeedHelperLockWaitEnv = "AF_TEST_CLAUDE_SEED_LOCK_WAIT"
 )
 
 // TestClaudeSeedHelperProcess is one pane's seed, run in its own process by
@@ -121,6 +140,13 @@ func TestClaudeSeedHelperProcess(t *testing.T) {
 	dir := os.Getenv(claudeSeedHelperDirEnv)
 	if dir == "" {
 		t.Skip("helper process for TestMergeClaudeFirstRun_ConcurrentProcessesKeepEveryEntry")
+	}
+	if raw := os.Getenv(claudeSeedHelperLockWaitEnv); raw != "" {
+		wait, err := time.ParseDuration(raw)
+		if err != nil {
+			t.Fatalf("parse %s=%q: %v", claudeSeedHelperLockWaitEnv, raw, err)
+		}
+		setClaudeSeedLockWait(t, wait)
 	}
 	captureClaudeSeedWarnings(t)
 	if !mergeClaudeFirstRun(dir, os.Getenv(claudeSeedHelperProjectEnv), true) {
@@ -147,6 +173,7 @@ func TestMergeClaudeFirstRun_ConcurrentProcessesKeepEveryEntry(t *testing.T) {
 			"AGENT_FACTORY_HOME="+filepath.Join(home, ".agent-factory"),
 			claudeSeedHelperDirEnv+"="+dir,
 			claudeSeedHelperProjectEnv+"="+worktrees[i],
+			claudeSeedHelperLockWaitEnv+"="+raceTestSeedLockWait.String(),
 		)
 		outputs[i] = &strings.Builder{}
 		cmd.Stdout = outputs[i]
