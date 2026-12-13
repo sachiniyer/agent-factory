@@ -223,6 +223,50 @@ func TestOwedReconnectIsRetriedWhenDueAndDroppedWithItsRow(t *testing.T) {
 	assert.Empty(t, fx.m.hostWakes)
 }
 
+// An owed (unbound) row whose first wake attempt cannot even resolve
+// resume_cmd — its repo config is temporarily unreadable, collapsing to
+// ErrNoResumeCmd — must stay armed for the sweep. Once the operator repairs
+// the config, the next due sweep re-reads it from disk and runs resume_cmd.
+// Clearing reconnectOwed on ErrNoResumeCmd abandons an unbound row for the
+// daemon's lifetime: no probe ever visits a row with no bound client, so
+// nothing else would ever retry it.
+func TestOwedReconnectStaysArmedAcrossErrNoResumeCmd(t *testing.T) {
+	fx := newHostWakeFixture(t)
+	inst := fx.reloaded(t, "lost")
+	require.True(t, inst.HookRuntimeUnbound())
+
+	cfgPath := config.InRepoTomlConfigPath(fx.repo)
+	orig, err := os.ReadFile(cfgPath)
+	require.NoError(t, err)
+
+	// Corrupt the in-repo config so pauseHooks() cannot resolve it: the
+	// first attempt collapses to ErrNoResumeCmd without running resume_cmd.
+	require.NoError(t, os.WriteFile(cfgPath, []byte("= not valid toml [[[[\n"), 0o644))
+
+	fx.m.oweHostReconnect(fx.repoID, inst)
+	fx.m.backgroundMutationWG.Wait()
+	assert.Equal(t, 0, fx.resumes(t), "resume_cmd never ran: the config was unreadable")
+
+	fx.m.mu.Lock()
+	st := fx.m.hostWakes[stableSessionKey(fx.repoID, inst)]
+	require.NotNil(t, st)
+	assert.True(t, st.reconnectOwed, "an unreadable config is transient: the sweep must keep retrying")
+	fx.m.mu.Unlock()
+
+	// The operator repairs the config.
+	require.NoError(t, os.WriteFile(cfgPath, orig, 0o644))
+
+	// Not due yet — the base-interval spacing applies to ErrNoResumeCmd.
+	fx.m.sweepHostWakes()
+	fx.m.backgroundMutationWG.Wait()
+	assert.Equal(t, 0, fx.resumes(t), "not due yet")
+
+	fx.advance(hostWakeBackoffBase + time.Second)
+	fx.m.sweepHostWakes()
+	fx.m.backgroundMutationWG.Wait()
+	assert.Equal(t, 1, fx.resumes(t), "after the config is repaired, the sweep re-reads it and runs resume_cmd")
+}
+
 // The whole startup path for a launch_cmd session, which has only its recorded
 // endpoint: an awake host is bound without resume_cmd, and a sleeping one is owed
 // a wake that ends with the session bound.

@@ -130,7 +130,6 @@ func (m *Manager) settleHostWake(st *hostWakeState, err error) {
 	switch {
 	case unanswered:
 		if errors.Is(err, session.ErrNoResumeCmd) {
-			st.reconnectOwed = false
 			// Nothing to pace, but the next look re-reads the project's config.
 			st.nextAt = now.Add(hostWakeBackoffBase)
 		}
