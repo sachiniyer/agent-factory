@@ -263,24 +263,6 @@ func TestFollowedLockReadsThroughThePinnedDirectory(t *testing.T) {
 			return nil
 		}))
 	})
-
-	t.Run("loadConfigLocked reads the locked directory too", func(t *testing.T) {
-		// The method is only worth having if the bodies use it. This drives a
-		// real call site rather than the helper.
-		link, home, first, second := retargetableHome(t)
-		require.NoError(t, os.WriteFile(filepath.Join(first, TomlConfigFileName), []byte("schema_version = 1\nbranch_prefix = 'from-A/'\n"), 0644))
-		require.NoError(t, os.WriteFile(filepath.Join(second, TomlConfigFileName), []byte("schema_version = 1\nbranch_prefix = 'from-B/'\n"), 0644))
-
-		require.NoError(t, withFollowedFileLock(link, func(target lockedTarget) error {
-			retargetHome(t, home, second)
-			cfg, err := loadConfigLocked(target)
-			require.NoError(t, err)
-			assert.Equal(t, "from-A/", cfg.BranchPrefix,
-				"the config read under the lock is the one in the locked directory")
-			retargetHome(t, home, first)
-			return nil
-		}))
-	})
 }
 
 // TestFollowedLockReadsSiblingThroughThePinnedDirectory is the conversion's

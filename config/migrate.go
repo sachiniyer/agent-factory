@@ -298,8 +298,8 @@ func migrateConfigFileWithPolicy(locked lockedTarget, doc migrateDocKind) (*Migr
 	if err != nil && !os.IsNotExist(err) {
 		return nil, fmt.Errorf("failed to read %s: %w", prettyPath, err)
 	}
-	// A missing or contentless config.toml under the lock is an empty document
-	// — the same answer loadConfigLocked gives. It gets here when a zero-byte
+	// A missing or contentless config.toml under the lock is an empty document.
+	// It gets here when a zero-byte
 	// config.json satisfied the pre-lock LoadConfig with in-memory defaults
 	// (#4483 review), when the file is the empty stub that load now leaves
 	// untouched, or when it was removed in the gap before acquisition. Every

@@ -200,8 +200,8 @@ func applyGlobalUnset(locked lockedTarget, prettyPath, canonicalKey string, alia
 	raw, err := locked.read()
 	readOK := err == nil
 	if err != nil {
-		// A missing config.toml under the lock is an empty document, exactly
-		// as loadConfigLocked answers it: a zero-byte config.json can satisfy
+		// A missing config.toml under the lock is an empty document:
+		// a zero-byte config.json can satisfy
 		// the pre-lock LoadConfig with in-memory defaults while this file
 		// stays absent (#4483 review), or the file was removed in the window
 		// between that load and acquisition. Either way there is no key to
