@@ -235,6 +235,7 @@ func TestMergeCodexProjectTrust_EscapesTheKey(t *testing.T) {
 // Sessions on one account start together: every writer's entry survives, and
 // the file parses after all of them (the lock #8314 built for claude).
 func TestMergeCodexProjectTrust_ConcurrentSeedsAllLand(t *testing.T) {
+	setClaudeSeedLockWait(t, raceTestSeedLockWait)
 	dir := codexScopeWithCredential(t)
 	const writers = 16
 	var wg sync.WaitGroup

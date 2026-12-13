@@ -26,10 +26,14 @@ import (
 const claudeSeedLockFile = ".af-seed.lock"
 
 // claudeSeedLockWait bounds how long a pane waits for a peer's seed. A merge
-// holds the lock for milliseconds; a wait this long means something is wrong,
-// and seeding is best-effort (the dialog gate still protects delivery), so the
-// launch proceeds unseeded rather than stalling. A var so tests can shorten it.
-var claudeSeedLockWait = 2 * time.Second
+// holds the lock for milliseconds, but many panes on one account starting
+// together on a loaded host queue behind each other, and a pane that gives up
+// launches unseeded and stalls at claude's trust dialog. A few seconds of
+// launch delay under contention beats that, so the bound is generous (#8415);
+// a wait this long means something is wrong, and seeding is best-effort (the
+// dialog gate still protects delivery), so the launch then proceeds unseeded
+// rather than stalling. A var so tests can set it.
+var claudeSeedLockWait = 10 * time.Second
 
 // errClaudeSeedLockBusy reports that claudeSeedLockWait elapsed with a peer
 // still holding the scope's seed lock.
