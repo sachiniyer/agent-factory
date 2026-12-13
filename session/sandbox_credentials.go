@@ -95,6 +95,15 @@ type SandboxCredentials interface {
 	// Revoke drops the session's credential. Idempotent — every teardown path
 	// calls it and none should fail for it.
 	Revoke()
+	// MarkMintSkipped records that this provision deliberately ran no Mint: the
+	// repo-config probe that decides whether a hook sandbox takes a callback
+	// went unanswered, so mintForProvision degraded to callback-less (#8438).
+	// The daemon records it exactly as it records a refused mint (#8327), so
+	// its provision-time clone fetch can tell "no grant because the mint never
+	// ran" from "no grant because it was revoked" — both otherwise leave the
+	// session holding nothing. Revoke clears the record: a teardown is not a
+	// skip.
+	MarkMintSkipped()
 }
 
 // CallbackRestorer is the optional half of SandboxCredentials a daemon-backed
@@ -146,6 +155,18 @@ type PushCredentialSource interface {
 // comes back in UnavailableReason and the caller records it on the instance,
 // where every surface renders it.
 func mintForProvision(spec *ProvisionSpec, kind BackendKind, creds SandboxCredentials) SandboxCredential {
+	return mintForProvisionWithProbe(spec, kind, creds, hookUsesProvisionCmd)
+}
+
+// MintForProvisionWithProbeForTest runs mintForProvision with usesProvisionCmd
+// standing in for the hook provision_cmd probe, so a test outside this package
+// can drive the real degrade branch against the daemon's own credentials object
+// without swapping a package global other tests read (#8438).
+func MintForProvisionWithProbeForTest(spec *ProvisionSpec, kind BackendKind, creds SandboxCredentials, usesProvisionCmd func(string) (bool, error)) SandboxCredential {
+	return mintForProvisionWithProbe(spec, kind, creds, usesProvisionCmd)
+}
+
+func mintForProvisionWithProbe(spec *ProvisionSpec, kind BackendKind, creds SandboxCredentials, usesProvisionCmd func(string) (bool, error)) SandboxCredential {
 	injects := kind.InjectsSandboxCallback()
 	if !injects && kind == BackendHook {
 		// A provision_cmd hook sandbox is provisioned by the same machinery as
@@ -153,7 +174,7 @@ func mintForProvision(spec *ProvisionSpec, kind BackendKind, creds SandboxCreden
 		// supervised tunnel itself — so the callback is injected the same way.
 		// launch_cmd is the other hook form and gets nothing: its script owns
 		// the transport and the workspace.
-		uses, err := hookUsesProvisionCmd(spec.RepoRoot)
+		uses, err := usesProvisionCmd(spec.RepoRoot)
 		if err != nil {
 			// The probe went UNANSWERED after retries: "slow is not absent"
 			// (config.ResolveWentUnanswered), so this is NOT the "this kind
@@ -170,6 +191,13 @@ func mintForProvision(spec *ProvisionSpec, kind BackendKind, creds SandboxCreden
 			log.WarningLog.Printf("provisioning a %s sandbox with no callback credential: %s", kind, reason)
 			if creds != nil {
 				spec.PushCredentialSource, _ = creds.(PushCredentialSource)
+				// No Mint runs on this branch, so the daemon holds neither a
+				// grant nor a refusal for the session, and its provision-time
+				// fetch would read that empty state as a revocation and refuse
+				// the clone's token. Record the skip so the fetch treats it
+				// like an infrastructure refusal; every other gate on the
+				// fetch still applies (#8438).
+				creds.MarkMintSkipped()
 			}
 			return SandboxCredential{UnavailableReason: reason}
 		}
