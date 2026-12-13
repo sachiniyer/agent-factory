@@ -744,7 +744,7 @@ func (p *hookProvisioner) reap() error {
 	// WithTimeout derived from a dead parent is born expired: delete_cmd would never
 	// spawn and the sandbox would leak in silence. That is the exact failure #1955 is
 	// about, reintroduced by the cleanup.
-	out, _, err := runHookScriptWithResolvedEnvironment(hookDeleteTimeout, p.hooks.DeleteCmd,
+	out, cmd, err := runHookScriptWithResolvedEnvironment(hookDeleteTimeout, p.hooks.DeleteCmd,
 		p.environmentAgent(), p.authSelectors, p.spec.SessionEnvPassthrough, injectedEnv, "--name", p.slug)
 	if err == nil {
 		p.reaped = true
@@ -761,6 +761,32 @@ func (p *hookProvisioner) reap() error {
 		// false) so the next poll actually RE-RUNS delete_cmd — a latch here would
 		// buy one poll of retention and then return nil, deleting the record and
 		// leaking the workspace one poll later (#2529). Same as docker/ssh.
+		reapErr = fmt.Errorf("%w: %w", ErrWorkspaceStateUnknown, reapErr)
+		if p.reapLogged.first(reapErr.Error()) {
+			log.ErrorLog.Printf("%s", p.orphanWarning(reapErr))
+		}
+		return reapErr
+	}
+	// delete_cmd never SPAWNED: a pre-execution local failure (output-file creation,
+	// environment-policy resolution, or cmd.Start itself — *fs.PathError for a
+	// deleted/renamed/non-executable delete_cmd, *exec.Error for a bare name gone
+	// from PATH, or ENOMEM/EAGAIN at fork) left cmd nil or cmd.Process nil. That is
+	// the same state-unknown class as the timeout above: the remote workspace was
+	// never contacted, so its fate is unknown and deleteSessionRecord must RETAIN the
+	// record — latching here would read "never ran" as "ran and answered", delete the
+	// row, and orphan a live launch_cmd-provisioned sandbox behind its only durable
+	// handle. Same guard docker's reap applies for an exec-start-failed `docker rm`
+	// (d3db6370, PR #7938) and the sandbox runtime applies for every pre-execution
+	// failure (#3449); the hook runtime never inherited it. Do NOT latch, so the
+	// daemon's kill-retry re-runs delete_cmd once the local condition clears.
+	//
+	// cmd.Process is the kernel-spawned evidence the launch path already relies on
+	// (launchStarted): it is set by a successful cmd.Start() and never cleared, so it
+	// answers "did delete_cmd execute" directly. Do NOT infer it from the error type:
+	// a documented path delete_cmd that is missing or non-executable surfaces as
+	// *fs.PathError (not *exec.Error), so discriminating on *exec.Error would read
+	// "never spawned" as "spawned and answered" and fire the known-state latch.
+	if cmd == nil || cmd.Process == nil {
 		reapErr = fmt.Errorf("%w: %w", ErrWorkspaceStateUnknown, reapErr)
 		if p.reapLogged.first(reapErr.Error()) {
 			log.ErrorLog.Printf("%s", p.orphanWarning(reapErr))

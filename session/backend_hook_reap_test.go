@@ -512,6 +512,161 @@ func TestHookReapAnsweredErrorIsKnownStateAndLatches(t *testing.T) {
 		"an answered-error reap latches — delete_cmd is not re-run")
 }
 
+// TestHookReapNeverSpawnedIsUnknownState is the exec-start-failure regression the
+// hook runtime's two-state classifier missed (the sibling of docker's d3db6370,
+// PR #7938): a delete_cmd that FAILS TO START — the script path was deleted,
+// renamed, or made non-executable between provisioning and teardown; a bare
+// PATH name re-looked-up at reap time is gone after a daemon restart; or the
+// output-file temp dir is unwritable so createHookOutputFiles fails — returns an
+// error with no tripped deadline and no proof the process executed. The buggy
+// latch classified every non-timeout error as "delete_cmd ANSWERED", latched
+// known-state, and let deleteSessionRecord delete the row while the sandbox was
+// never contacted — orphaning a live, billing sandbox with no record pointing at
+// it.
+//
+// Every such shape must wrap ErrWorkspaceStateUnknown so TeardownStateUnknown
+// keeps the row, and must NOT latch so the daemon's kill-retry can re-run
+// delete_cmd once the local condition clears. Mirrors the docker equivalent
+// (TestDockerReapExecStartFailureIsWorkspaceStateUnknown) and the
+// sandbox runtime's pre-execution-failure routing (#3449).
+func TestHookReapNeverSpawnedIsUnknownState(t *testing.T) {
+	cases := []struct {
+		name      string
+		deleteCmd func(h hookState) string
+		setup     func(t *testing.T)
+	}{
+		{
+			name: "delete_cmd path does not exist",
+			deleteCmd: func(h hookState) string {
+				return filepath.Join(h.dir, "no-such-delete.sh")
+			},
+		},
+		{
+			name: "delete_cmd exists but is not executable",
+			deleteCmd: func(h hookState) string {
+				p := filepath.Join(h.dir, "not-executable.sh")
+				require.NoError(t, os.WriteFile(p, []byte("#!/usr/bin/env bash\ntrue\n"), 0o644))
+				return p
+			},
+		},
+		{
+			name: "delete_cmd bare name not on PATH",
+			deleteCmd: func(h hookState) string {
+				return "af-no-such-delete-binary-xyz"
+			},
+		},
+		{
+			// TMPDIR set to a nonexistent path makes createHookOutputFiles fail
+			// before delete_cmd is ever built — a nil-cmd never-spawned path the
+			// buggy code could not distinguish from a genuine provider answer.
+			// t.TempDir() is called first (under the real TMPDIR) so the state
+			// tree and scripts are already on disk before the override.
+			name:      "TMPDIR unwritable so output files cannot be created",
+			deleteCmd: func(h hookState) string { return h.delete },
+			setup: func(t *testing.T) {
+				t.Setenv("TMPDIR", filepath.Join(t.TempDir(), "nonexistent-dir-xyz"))
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			shrinkHookTimeouts(t, 5*time.Second, 5*time.Second)
+			h := newHookState(t, "exit 0\n", "")
+			if tc.setup != nil {
+				tc.setup(t)
+			}
+			p := newHookProvisioner(h, "start-failed reap")
+			p.hooks.DeleteCmd = tc.deleteCmd(h)
+			p.launchStarted = true
+
+			err := p.reap()
+			require.Error(t, err, "a delete_cmd that failed to start is a failed reap")
+			assert.True(t, errors.Is(err, ErrWorkspaceStateUnknown),
+				"a never-spawned delete_cmd must wrap ErrWorkspaceStateUnknown so the record is retained, not deleted")
+			assert.True(t, TeardownStateUnknown(err),
+				"a never-spawned delete_cmd must be unknown-state so KillSession/deleteSessionRecord RETAIN the row")
+			assert.False(t, p.reaped,
+				"a never-spawned delete_cmd must NOT latch so the daemon's kill-retry can re-run it once the local condition clears")
+			assert.Equal(t, 0, h.deleteRunCount(t),
+				"a never-spawned delete_cmd never wrote its invocation log — the script never ran")
+		})
+	}
+}
+
+// TestHookReapNeverSpawnedIsReRunnable is the no-latch contract for a
+// never-spawned delete_cmd, mirroring TestHookReapTimeoutIsReRunnable and
+// TestDockerReapExecStartFailureIsReRunnable: the daemon's finishUserKill
+// re-invokes reap() on every poll for a retained (unknown-state) record, so a
+// start failure that latched would make the second call return the cached error
+// and never re-run delete_cmd — the row gets deleted and the sandbox is
+// orphaned. A second reap while delete_cmd is still unstartable must (i) not
+// return nil and (ii) keep returning the unknown sentinel, proving it re-entered
+// the full reap body rather than serving a latched answer.
+func TestHookReapNeverSpawnedIsReRunnable(t *testing.T) {
+	shrinkHookTimeouts(t, 5*time.Second, 5*time.Second)
+	h := newHookState(t, "exit 0\n", "")
+	p := newHookProvisioner(h, "re-runnable start failure")
+	p.hooks.DeleteCmd = filepath.Join(h.dir, "no-such-delete.sh")
+	p.launchStarted = true
+
+	first := p.reap()
+	require.Error(t, first, "a never-spawned delete_cmd is a failed reap")
+	require.True(t, errors.Is(first, ErrWorkspaceStateUnknown),
+		"first never-spawned delete_cmd reap must be unknown-state")
+	require.False(t, p.reaped,
+		"a never-spawned delete_cmd must not memoize — reaped is what the next poll consults, and a latch here would skip delete_cmd forever")
+
+	second := p.reap()
+	require.Error(t, second,
+		"a second reap while delete_cmd is still unstartable must not return nil — a nil would let deleteSessionRecord delete the record and orphan the workspace")
+	require.True(t, errors.Is(second, ErrWorkspaceStateUnknown),
+		"a re-run never-spawned reap must keep returning ErrWorkspaceStateUnknown")
+	require.True(t, TeardownStateUnknown(second),
+		"the retained row depends on TeardownStateUnknown staying true across retries")
+	require.False(t, p.reaped,
+		"a re-run never-spawned reap must still not memoize, or the poll after this one gets a cached error and no delete_cmd at all")
+	assert.Equal(t, 0, h.deleteRunCount(t),
+		"delete_cmd never spawned in either reap — the script was never reached")
+}
+
+// TestHookReapNeverSpawnedThenSuccessClears mirrors
+// TestDockerReapExecStartFailureThenSuccessClears: once the local condition
+// clears (delete_cmd path restored, file made executable, TMPDIR fixed), a reap
+// after a prior start failure actually reaps the sandbox and returns nil so the
+// row is finally deleted rather than retained forever — and a further reap stays
+// latched at nil. The delete-ran log count is the proof that the retry genuinely
+// re-ran delete_cmd rather than returning a stale latched result.
+func TestHookReapNeverSpawnedThenSuccessClears(t *testing.T) {
+	shrinkHookTimeouts(t, 5*time.Second, 5*time.Second)
+	h := newHookState(t, "exit 0\n", "")
+	p := newHookProvisioner(h, "recovers start failure")
+	// Initially point at a missing path — delete_cmd never spawns.
+	p.hooks.DeleteCmd = filepath.Join(h.dir, "no-such-delete.sh")
+	p.launchStarted = true
+
+	err := p.reap()
+	require.Error(t, err, "first reap with a missing delete_cmd must fail")
+	require.True(t, errors.Is(err, ErrWorkspaceStateUnknown),
+		"first (start-failed) reap must be unknown-state")
+	require.False(t, p.reaped,
+		"first (start-failed) reap must NOT latch so recovery can retry")
+	require.Equal(t, 0, h.deleteRunCount(t), "delete_cmd never ran — the script was missing")
+
+	// Restore: point DeleteCmd at the working script.
+	p.hooks.DeleteCmd = h.delete
+
+	require.NoError(t, p.reap(),
+		"after delete_cmd is restored, the retry must reap and return nil so the row is deleted")
+	assert.True(t, p.reaped, "a successful reap after recovery must latch")
+	assert.Equal(t, 1, h.deleteRunCount(t),
+		"the post-recovery reap must actually re-run delete_cmd, not return a stale latched result")
+
+	// A completed reap latches: no further delete_cmd, still nil.
+	require.NoError(t, p.reap(), "a completed reap must latch nil")
+	assert.Equal(t, 1, h.deleteRunCount(t),
+		"a completed reap must not re-run delete_cmd (the Kill-retry collapse the latch exists for)")
+}
+
 // TestHookReapUnlatchReRunsDeleteAfterResume is the kill-mid-resume guarantee
 // (#5571 W11): a latch from the FIRST teardown is stale the moment resume_cmd
 // revives the host, so the compensation teardown must reach delete_cmd again —
