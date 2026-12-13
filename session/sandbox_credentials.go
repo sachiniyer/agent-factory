@@ -2,7 +2,10 @@ package session
 
 import (
 	"context"
+	"fmt"
+	"time"
 
+	"github.com/sachiniyer/agent-factory/config"
 	"github.com/sachiniyer/agent-factory/log"
 )
 
@@ -150,7 +153,27 @@ func mintForProvision(spec *ProvisionSpec, kind BackendKind, creds SandboxCreden
 		// supervised tunnel itself — so the callback is injected the same way.
 		// launch_cmd is the other hook form and gets nothing: its script owns
 		// the transport and the workspace.
-		injects = hookUsesProvisionCmd(spec.RepoRoot)
+		uses, err := hookUsesProvisionCmd(spec.RepoRoot)
+		if err != nil {
+			// The probe went UNANSWERED after retries: "slow is not absent"
+			// (config.ResolveWentUnanswered), so this is NOT the "this kind
+			// never had a callback" early return below. The provision's OWN
+			// independent resolve may succeed where the mint's just failed,
+			// run the provision_cmd contract, and leave the sandbox with no
+			// callback env and no push-credential seam — the silence this file
+			// exists to prevent. Attach the push seam (the clone needs the
+			// GitHub token regardless of the callback's availability, #8267)
+			// and degrade loudly: provisioning still proceeds, but the reason
+			// rides ProvisionResult onto the instance's durable record, where
+			// every surface renders it.
+			reason := fmt.Sprintf("could not resolve the repo config to determine whether this hook uses provision_cmd after %d attempts, so no callback credential was minted: %v", hookProbeAttempts, err)
+			log.WarningLog.Printf("provisioning a %s sandbox with no callback credential: %s", kind, reason)
+			if creds != nil {
+				spec.PushCredentialSource, _ = creds.(PushCredentialSource)
+			}
+			return SandboxCredential{UnavailableReason: reason}
+		}
+		injects = uses
 	}
 	if !injects {
 		// This kind never had a callback; nothing is lost and nothing to say.
@@ -190,14 +213,64 @@ func mintForProvision(spec *ProvisionSpec, kind BackendKind, creds SandboxCreden
 	return cred
 }
 
+// hookProbeAttempts is how many times the hook provision_cmd probe asks the
+// repo config before reporting unknown. Only unanswered attempts are repeated;
+// an answer — including "this config is invalid" — is final on the first try.
+// Mirrors the launch-class resolver's budget (launchConfigResolveAttempts).
+// Package vars so tests can drive the loop without sleeping.
+var (
+	hookProbeAttempts   = 3
+	hookProbeRetryPause = 250 * time.Millisecond
+)
+
 // hookUsesProvisionCmd reports whether a BackendHook provision will run the
 // remote_hooks provision_cmd contract — the only hook form whose workspace af
 // provisions, so the only one a callback can be injected into. A repo config
-// that fails to resolve says false: the provision hits the same resolution and
-// reports its own error. A var so a test can place hook creates without files.
-var hookUsesProvisionCmd = func(repoRoot string) bool {
-	resolved, err := resolveRepoConfig(repoRoot)
-	return err == nil && resolved != nil && resolved.RemoteHooks != nil && resolved.RemoteHooks.UsesProvisionCmd()
+// that ANSWERS — resolved or not-a-repo — returns a definite bool: an answered
+// non-provision_cmd says false, and the provision's own resolve hits the same
+// deterministically and reports its own error. An UNANSWERED resolve — the
+// transient "git never answered" class the codebase otherwise classifies and
+// retries (config.ResolveWentUnanswered, #3500) — is retried a bounded number
+// of times before returning the error, so mintForProvision can degrade loudly
+// rather than fabricate "no provision_cmd" and leave the sandbox silently
+// without a callback or push seam. A var so a test can place hook creates
+// without files.
+var hookUsesProvisionCmd = func(repoRoot string) (bool, error) {
+	return resolveHookProvisionCmd(repoRoot, resolveRepoConfig)
+}
+
+// resolveHookProvisionCmd is the retry-and-classify loop behind
+// hookUsesProvisionCmd, extracted so a test can drive it against a stubbed
+// resolver without swapping the whole gate. An answered resolve — success or a
+// real error about the path — is final on the first try; only unanswered
+// attempts are repeated, mirroring resolveProjectConfig in
+// session/program_resolution.go.
+func resolveHookProvisionCmd(repoRoot string, resolve func(string) (*config.ResolvedConfig, error)) (bool, error) {
+	attempts := hookProbeAttempts
+	if attempts < 1 {
+		attempts = 1
+	}
+	var unanswered error
+	for attempt := 1; attempt <= attempts; attempt++ {
+		if attempt > 1 && hookProbeRetryPause > 0 {
+			time.Sleep(hookProbeRetryPause)
+		}
+		resolved, err := resolve(repoRoot)
+		if err == nil {
+			if resolved == nil || resolved.RemoteHooks == nil {
+				return false, nil
+			}
+			return resolved.RemoteHooks.UsesProvisionCmd(), nil
+		}
+		if !config.ResolveWentUnanswered(err) {
+			// An answered failure (not a repo, invalid config): the provision
+			// hits the same resolution deterministically and reports its own
+			// error, so false is correct here.
+			return false, nil
+		}
+		unanswered = err
+	}
+	return false, unanswered
 }
 
 // revalidateAfterProvision re-checks a credential once the sandbox it was minted

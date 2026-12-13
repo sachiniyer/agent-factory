@@ -5,9 +5,11 @@ import (
 	"errors"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/sachiniyer/agent-factory/config"
 	"github.com/sachiniyer/agent-factory/internal/pushcred"
+	"github.com/sachiniyer/agent-factory/log"
 	"github.com/sachiniyer/agent-factory/session"
 )
 
@@ -308,16 +310,56 @@ var repoConfigFor = func(root string) (*config.ResolvedConfig, error) {
 	return config.ResolveConfigForRepo(repo)
 }
 
+// hookPushLicenceAttempts is how many times the hook push-licence probe asks
+// the repo config before failing closed. Only unanswered attempts are
+// repeated; an answer — including "this config is invalid" — is final on the
+// first try. Mirrors the session-side hook probe and the launch-class resolver
+// (launchConfigResolveAttempts).
+var (
+	hookPushLicenceAttempts   = 3
+	hookPushLicenceRetryPause = 250 * time.Millisecond
+)
+
 // hookPushLicenceForRoot reports whether the project owning root opts its
 // provision_cmd hook sandboxes into push credentials (hook_credentials.push),
 // resolved live on every read — a config write needs no restart, and the
 // licence's disappearance withholds the next answer rather than the one after.
+//
+// An UNANSWERED repo probe — the transient "git never answered" class the
+// codebase otherwise classifies and retries (config.ResolveWentUnanswered,
+// #3500) — is retried a bounded number of times before failing closed. Failing
+// closed is correct for a GITHUB TOKEN gate: a token must never be handed out
+// without confirmed authorization. But the retry ensures a transient load
+// spike does not turn into a spurious refusal, and the warning on persistent
+// unknown makes the failure visible rather than a bare "not licensed" the
+// operator cannot distinguish from "the project didn't opt in." This is the
+// daemon-side twin of the session-side hookUsesProvisionCmd gate; both must
+// classify and retry so the two cannot disagree when the mint's probe and the
+// provision's independent resolve race.
 func hookPushLicenceForRoot(root string) bool {
 	if strings.TrimSpace(root) == "" {
 		return false
 	}
-	resolved, err := repoConfigFor(root)
-	return err == nil && resolved != nil && resolved.HookCredentials.Push
+	attempts := hookPushLicenceAttempts
+	if attempts < 1 {
+		attempts = 1
+	}
+	var unanswered error
+	for attempt := 1; attempt <= attempts; attempt++ {
+		if attempt > 1 && hookPushLicenceRetryPause > 0 {
+			time.Sleep(hookPushLicenceRetryPause)
+		}
+		resolved, err := repoConfigFor(root)
+		if err == nil {
+			return resolved != nil && resolved.HookCredentials.Push
+		}
+		if !config.ResolveWentUnanswered(err) {
+			return false
+		}
+		unanswered = err
+	}
+	log.WarningLog.Printf("hook push credential: could not resolve the project config for %q in time to confirm its push licence after %d attempts — refusing until it can be read: %v", root, attempts, unanswered)
+	return false
 }
 
 // hookPushLicensed is hookPushLicenceForRoot for the session's own repository:
