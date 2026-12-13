@@ -378,6 +378,10 @@ func (i *Instance) applyOffBoxRoster(byID map[string]TabData) (changed bool, ado
 		// motivating work too) and the tab the sandbox started is never adopted
 		// even after the block clears — a running command left invisible and
 		// unclosable, and a post-TTL retry that runs it a second time (#5996).
+		// The same is true when the agent tab has not been seeded yet
+		// (agentTabReadyLocked): a shell/process tab must not take the reserved
+		// slot 0 before remote Launch seeds the agent, so the intent stays
+		// un-latched and a later sweep adopts once Launch has run.
 		//
 		// The intent is NOT retired in either arm: a caller whose create failed
 		// with an unknown outcome retries, and that retry must still resolve to
@@ -385,7 +389,7 @@ func (i *Instance) applyOffBoxRoster(byID map[string]TabData) (changed bool, ado
 		// it. The retry consumes the intent; the TTL bounds the rest.
 		if _, have := i.tabIndexByIDLocked(in.id); have {
 			in.adopted = true // already on the roster: nothing left for the sweep to do
-		} else if i.started && i.tabSpawnBlockedLocked() == nil {
+		} else if i.started && i.tabSpawnBlockedLocked() == nil && i.agentTabReadyLocked() {
 			name := uniqueTabNameReserving(i.Tabs, i.tabDisplayClaims, in.name)
 			i.Tabs = append(i.Tabs, &Tab{
 				ID: in.id, Name: name, Kind: in.kind, Command: in.command,

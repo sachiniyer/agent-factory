@@ -587,6 +587,15 @@ func (i *Instance) appendReconciledTab(matchID, name string, tab *Tab) bool {
 	return adopt
 }
 
+// agentTabReadyLocked reports whether the agent tab occupies the reserved slot 0.
+// Index 0 is unclosable everywhere and is what PTY streams target; a failed
+// off-box restore deliberately leaves started=true with an empty roster until
+// remote Launch seeds the agent tab, so no other admission path may fill that
+// empty slot and suppress agent seeding on the retry. Caller holds i.mu.
+func (i *Instance) agentTabReadyLocked() bool {
+	return len(i.Tabs) > 0 && i.Tabs[0] != nil && i.Tabs[0].Kind == TabKindAgent
+}
+
 // AddWebTab appends a new Web-kind tab pointing at url to the instance's Tabs and
 // returns it. Unlike shell/process tabs a web tab has NO tmux session — it is
 // pure metadata (a URL the web UI iframes and, for loopback targets, the daemon

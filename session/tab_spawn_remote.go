@@ -103,6 +103,7 @@ func (i *Instance) addOffBoxTab(id string, kind TabKind, command, requestedName 
 	started := i.started
 	spawnErr := i.tabSpawnBlockedLocked()
 	rs := i.remoteTabServerCachedLocked()
+	agentReady := i.agentTabReadyLocked()
 	base := shellTabName
 	if kind == TabKindProcess {
 		base = processTabBaseName(requestedName, command)
@@ -132,6 +133,13 @@ func (i *Instance) addOffBoxTab(id string, kind TabKind, command, requestedName 
 	}
 	if rs == nil {
 		return nil, fmt.Errorf("cannot add this tab: the session's sandbox is not connected")
+	}
+	if !agentReady {
+		// Index 0 is reserved for the agent everywhere (unclosable, the PTY
+		// stream's target). A failed off-box restore leaves started=true with an
+		// empty roster until remote Launch seeds the agent; a shell/process tab
+		// admitted there would take slot 0 and permanently suppress seeding.
+		return nil, fmt.Errorf("cannot add a %s tab before the session's agent tab is ready", TabKindName(kind))
 	}
 	if id == "" {
 		// The daemon is the id authority: a minted id is also the create's
