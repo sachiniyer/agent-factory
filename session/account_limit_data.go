@@ -121,7 +121,7 @@ type AccountSwapData struct {
 type AccountLimitObservationData struct {
 	Agent   string    `json:"agent"`
 	Account string    `json:"account"`
-	ResetAt time.Time `json:"reset_at,omitempty"`
+	ResetAt time.Time `json:"reset_at,omitzero"`
 	// Evidence is the reset phrase whose parse produced ResetAt — the wall
 	// claim's durable identity (#6959). A time-only or relative phrase
 	// resolves against the READING clock, so a stale banner re-parsed on
@@ -141,7 +141,7 @@ type AccountLimitObservationData struct {
 	// sighting. Zero on rows written before the field existed — or dropped by
 	// an older binary's rewrite — and a sighting-less observation orders
 	// against no retraction at all: see AccountLimitObservationRetracted.
-	ObservedAt time.Time `json:"observed_at,omitempty"`
+	ObservedAt time.Time `json:"observed_at,omitzero"`
 }
 
 // AccountLimitRetractionData is durable positive proof that an account was
