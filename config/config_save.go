@@ -2,7 +2,6 @@ package config
 
 import (
 	"fmt"
-	"os"
 	"path/filepath"
 )
 
@@ -15,38 +14,6 @@ func globalConfigTomlPath() (string, error) {
 		return "", fmt.Errorf("failed to get config directory: %w", err)
 	}
 	return filepath.Join(configDir, TomlConfigFileName), nil
-}
-
-// loadConfigLocked re-reads config.toml from inside the config file lock
-// without taking it, mirroring the raw read SetGlobalConfigValue does under the
-// same lock. Callers MUST already hold the lock (withFollowedFileLock is the
-// only intended way in); the re-read is what lets a load-modify-persist
-// sequence see the writes that landed before it won the lock.
-//
-// A config.toml that is missing or contentless here is either an empty stub
-// the load deliberately left untouched (#4483 — a zero-byte config.json
-// satisfies the load with defaults while this file stays absent) or a file
-// removed in the window between the two — the same case LoadConfig answers
-// with defaults, answered the same way.
-//
-// The read goes through the LOCKED handle, not through the path it was reached
-// through. Reopening the link by name lets the kernel resolve it again, so a
-// link that moved after acquisition would feed this sequence bytes from a file
-// the lock does not cover (#3688) — and a symlinked AF home does that to an
-// ORDINARY config.toml, whose path never changes spelling (#3697). What the
-// user is shown stays the link.
-func loadConfigLocked(locked lockedTarget) (*Config, error) {
-	data, err := locked.read()
-	if err != nil {
-		if os.IsNotExist(err) {
-			return DefaultConfig(), nil
-		}
-		return nil, fmt.Errorf("failed to read config file %s: %w", prettyHomePath(locked.link), err)
-	}
-	if isEffectivelyEmptyToml(data) {
-		return DefaultConfig(), nil
-	}
-	return parseLoadedConfigTOML(data, prettyHomePath(locked.link), locked.link)
 }
 
 // saveConfigLocked saves the configuration to disk as config.toml WITHOUT
