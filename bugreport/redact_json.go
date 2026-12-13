@@ -56,6 +56,27 @@ func (r *redactor) noteUnknownJSONRecord(v any) {
 					r.noteTmuxName(s)
 				case key == "repo_path":
 					repoPaths[s] = struct{}{}
+				case key == "parent":
+					// parent is the resolved parent session TITLE (#8235 PR 3) —
+					// the same user-chosen text title carries. Register it for the
+					// log-tail scrub the way noteSession does (r.noteTitle(d.Parent)),
+					// but do NOT add it to the worktree-title set: a parent title
+					// does not appear in a worktree path, so the worktree-path
+					// derivation below (noteWorktreeTitle/noteWorktreeSubdirectoryTitle)
+					// is not its business — the typed path does not pass Parent to
+					// them either.
+					r.noteTitle(s)
+				case key == "report_to":
+					// report_to is a mail address that is either the reserved
+					// literal "human" or a session title (#8235 PR 3). Register it
+					// for the log-tail scrub the way noteSession does
+					// (r.noteTitle(d.ReportTo) unless d.ReportTo == "human"),
+					// matching the typed path's exception: "human" is never
+					// user-authored. As with parent above, do not add it to the
+					// worktree-title set.
+					if s != "human" {
+						r.noteTitle(s)
+					}
 				}
 			}
 		case []any:
@@ -350,6 +371,14 @@ var sensitiveJSONKeys = map[string]bool{
 	// the socket scalar is blanked, the same whole-value treatment path and
 	// path_bytes give the other collapsePathField-collapsed scalars.
 	"runtime_server_socket": true,
+	// parent and report_to are the tree's two title-shaped fields (#8235 PR 3):
+	// parent is the resolved parent session TITLE, and report_to is a mail
+	// address that is either the reserved literal "human" or a session title.
+	// redactInstanceData blanks both, so a record the typed decode rejects
+	// must not ship them either. parent_id stays structural (it is a minted
+	// instance id like id, classified verbatim in verbatimInstanceFields), and
+	// this key match is exact so "parent" does not touch "parent_id".
+	"parent": true, "report_to": true,
 }
 
 // redactUnknownJSON recursively rebuilds a decoded JSON value, blanking any

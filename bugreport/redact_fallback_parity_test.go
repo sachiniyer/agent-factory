@@ -199,10 +199,10 @@ func TestRedactInstancesFallbackRedactsPushMode(t *testing.T) {
 
 // TestRedactInstancesFallbackRedactsAllNewFields is the comprehensive guard: a
 // single record that fails the typed decode and carries every field the #5571
-// workstream, #5189, #5105, #5459, and #7469 added typed redactions for. Each
-// field uses a distinct sentinel so a surviving value pinpoints exactly which
-// key leaked. Negative controls (worktree_path, title, path) are redacted too,
-// proving the fallback arm itself ran and the leak was the missing-key set.
+// workstream, #5189, #5105, #5459, #7469, and #8235 added typed redactions for.
+// Each field uses a distinct sentinel so a surviving value pinpoints exactly
+// which key leaked. Negative controls (worktree_path, title, path) are redacted
+// too, proving the fallback arm itself ran and the leak was the missing-key set.
 func TestRedactInstancesFallbackRedactsAllNewFields(t *testing.T) {
 	r := &redactor{}
 	raw := json.RawMessage(`[{
@@ -233,7 +233,10 @@ func TestRedactInstancesFallbackRedactsAllNewFields(t *testing.T) {
 			{"id": "tab-1", "push_mode": "ZZPUSHMODEZZ"}
 		],
 		"runtime_server_socket": "/tmp/ZZSOCKETDIRZZ/ZZSOCKETLANEZZ/af",
-		"runtime_server_pid": 1234
+		"runtime_server_pid": 1234,
+		"parent": "ZZPARENTZZ",
+		"report_to": "ZZREPORTTOZZ",
+		"parent_id": "par-1"
 	}]`)
 	out := string(r.redactInstancesJSON(raw))
 	// Every sentinel that should be redacted — the new fields plus the
@@ -250,6 +253,8 @@ func TestRedactInstancesFallbackRedactsAllNewFields(t *testing.T) {
 		"ZZPATHZZ",                        // path, a negative control already in the map
 		"ZZREPOZZ",                        // repo_path, a negative control already in the map
 		"ZZSOCKETDIRZZ", "ZZSOCKETLANEZZ", // runtime_server_socket (#7469)
+		"ZZPARENTZZ",   // parent — resolved parent session title (#8235 PR 3)
+		"ZZREPORTTOZZ", // report_to — mail address / session title (#8235 PR 3)
 	} {
 		if strings.Contains(out, leak) {
 			t.Errorf("fallback path leaked %q:\n%s", leak, out)
@@ -260,9 +265,13 @@ func TestRedactInstancesFallbackRedactsAllNewFields(t *testing.T) {
 	// wholesale (the same trade runtime_cleanup and attention make), so the
 	// per-field layout inside a record this path could not parse is not relied
 	// on. The runtime_server_pid stays — it is a structural key collapsePathField
-	// does not touch on the typed path, so it survives here too.
+	// does not touch on the typed path, so it survives here too. parent_id stays
+	// — it is a minted instance id like id, classified verbatim in
+	// verbatimInstanceFields, and sensitiveJSONKeys matches "parent" exactly so
+	// "parent_id" is untouched (#8235 PR 3).
 	for _, keep := range []string{"leg-1", "feature/test", "tab-1", "1234",
-		`"runtime_server_socket"`} {
+		`"runtime_server_socket"`,
+		`"parent_id": "par-1"`} {
 		if !strings.Contains(out, keep) {
 			t.Errorf("fallback dropped safe structural field %q:\n%s", keep, out)
 		}
@@ -322,5 +331,111 @@ func TestRedactInstancesFallbackRedactsRuntimeServerSocket(t *testing.T) {
 	}
 	if !strings.Contains(out, "leg-1") || !strings.Contains(out, "legacy-string-status") {
 		t.Errorf("fallback dropped safe structural fields:\n%s", out)
+	}
+}
+
+// TestRedactInstancesFallbackRedactsParentAndReportTo is the #8235 PR 3 fallback
+// guard for the tree's two title-shaped fields. Commit 7eb79434 added
+// InstanceData.Parent (wire key "parent", the resolved parent session title) and
+// InstanceData.ReportTo (wire key "report_to", a mail address) and redacted both
+// on the typed path (redactInstanceData blanks them, noteSession registers them
+// for the log-tail scrub), but never mirrored them into the fallback path. A
+// record that fails the typed decode (here status is a string) shipped both
+// verbatim in the JSON bundle and left them unregistered for the log-tail scrub
+// — strictly less private than the identical record the typed decode accepts.
+func TestRedactInstancesFallbackRedactsParentAndReportTo(t *testing.T) {
+	r := &redactor{}
+	raw := json.RawMessage(`[{
+		"id": "leg-1",
+		"status": "legacy-string-status",
+		"title": "ZZTITLEZZ",
+		"parent": "ZZPARENTZZ",
+		"report_to": "ZZREPORTTOZZ",
+		"parent_id": "par-1"
+	}]`)
+	out := string(r.redactInstancesJSON(raw))
+	// Both title-shaped sentinels must be gone from the JSON bundle.
+	for _, leak := range []string{"ZZPARENTZZ", "ZZREPORTTOZZ"} {
+		if strings.Contains(out, leak) {
+			t.Errorf("fallback path leaked %q:\n%s", leak, out)
+		}
+	}
+	// title is redacted (negative control proving the fallback arm ran).
+	if strings.Contains(out, "ZZTITLEZZ") {
+		t.Errorf("fallback path leaked the title sentinel:\n%s", out)
+	}
+	// The parent and report_to keys survive (with redacted values) so triage
+	// still sees the row had a parent and a report target.
+	for _, key := range []string{`"parent"`, `"report_to"`} {
+		if !strings.Contains(out, key) {
+			t.Errorf("fallback dropped the key %s — the marker should keep it for triage:\n%s", key, out)
+		}
+	}
+	// parent_id is a minted instance id (structural, classified verbatim in
+	// verbatimInstanceFields) — it must survive, and the exact key match of
+	// sensitiveJSONKeys ensures "parent" does not clobber "parent_id".
+	if !strings.Contains(out, `"parent_id": "par-1"`) {
+		t.Errorf("fallback redacted the structural parent_id — \"parent\" must not match \"parent_id\":\n%s", out)
+	}
+	// Safe structural fields still survive.
+	if !strings.Contains(out, "leg-1") || !strings.Contains(out, "legacy-string-status") {
+		t.Errorf("fallback dropped safe structural fields:\n%s", out)
+	}
+	// The redaction marker is present.
+	if !strings.Contains(out, redactedMarker) {
+		t.Errorf("expected redaction markers on the fallback path:\n%s", out)
+	}
+	// parent was registered for the log-tail scrub (noteTitle), matching the
+	// typed path's r.noteTitle(d.Parent). Without this, a daemon log line naming
+	// the parent session survives in the bundled log tail.
+	if _, ok := r.titles["ZZPARENTZZ"]; !ok {
+		t.Errorf("fallback did not register parent value \"ZZPARENTZZ\" for log-tail scrub; titles=%v", r.titles)
+	}
+	// report_to was registered for the log-tail scrub (noteTitle), matching the
+	// typed path's r.noteTitle(d.ReportTo) unless d.ReportTo == "human".
+	if _, ok := r.titles["ZZREPORTTOZZ"]; !ok {
+		t.Errorf("fallback did not register report_to value \"ZZREPORTTOZZ\" for log-tail scrub; titles=%v", r.titles)
+	}
+	// End-to-end: the registered titles are actually scrubbed from a log line.
+	scrubbed := r.scrubLog("session leg-1 parent ZZPARENTZZ report to ZZREPORTTOZZ")
+	for _, leak := range []string{"ZZPARENTZZ", "ZZREPORTTOZZ"} {
+		if strings.Contains(scrubbed, leak) {
+			t.Errorf("scrubLog left %q in the log tail after fallback registration: %s", leak, scrubbed)
+		}
+	}
+}
+
+// TestRedactInstancesFallbackRedactsReportToHuman is the #8235 PR 3 fallback
+// guard for report_to's reserved-literal exception. The typed path registers
+// ReportTo for the log-tail scrub UNLESS it equals "human" (a reserved literal
+// that is never user-authored), but still blanks it in the JSON. The fallback
+// must match: "human" is redacted from the JSON bundle (it still identifies the
+// dispatch shape) but is NOT registered as a title for the log-tail scrub,
+// because "human" is not a session title and scrubbing it from logs would be
+// nonsensical over-redaction.
+func TestRedactInstancesFallbackRedactsReportToHuman(t *testing.T) {
+	r := &redactor{}
+	raw := json.RawMessage(`[{
+		"id": "leg-1",
+		"status": "legacy-string-status",
+		"title": "ZZTITLEZZ",
+		"parent": "ZZPARENTZZ",
+		"report_to": "human"
+	}]`)
+	out := string(r.redactInstancesJSON(raw))
+	// report_to is blanked even when it is "human" — the typed path blanks
+	// ReportTo unconditionally (if d.ReportTo != ""), so the fallback matches.
+	if strings.Contains(out, `"report_to": "human"`) {
+		t.Errorf("fallback left report_to \"human\" verbatim — the typed path blanks it:\n%s", out)
+	}
+	// "parent" is still redacted as a negative control.
+	if strings.Contains(out, "ZZPARENTZZ") {
+		t.Errorf("fallback path leaked parent sentinel:\n%s", out)
+	}
+	// "human" must NOT be in the titles set: it is a reserved literal, not a
+	// session title. The typed path's noteSession skips registering it, and
+	// the fallback must match.
+	if _, ok := r.titles["human"]; ok {
+		t.Errorf("fallback registered \"human\" as a title — it is a reserved literal, not user text; titles=%v", r.titles)
 	}
 }
