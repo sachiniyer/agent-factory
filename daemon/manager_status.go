@@ -462,6 +462,12 @@ func (m *Manager) refreshInstanceStatus(repoID string, instance *session.Instanc
 	// The answer retires the outage flag under the same generation gate: a stale
 	// predecessor success must not un-mark an outage a successor runtime earned.
 	instance.ClearUnreachableAtObservation(observationGeneration)
+	// A send that went unproven while this host was silent is settled by the
+	// frames it answers with again (#8417): delivered when the send's turn
+	// began, not-delivered when the agent sat idle through the window.
+	if m.noteUnreachableSendEvidence(key, instance, obs, capturedAt) {
+		settlementCheckpoint = true
+	}
 	// A trust gate holding a launch dialog on an unchanged pane says so on the
 	// observation (#7635). Record it; no hold on a later observation withdraws
 	// the flag this path raised. "No hold" is evidence only from a snapshot

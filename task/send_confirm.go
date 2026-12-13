@@ -168,3 +168,17 @@ func (c *SendConfirmation) ReverifyWatch() *TurnWatch {
 func BeginInstanceSendConfirmation(ctx context.Context, inst *session.Instance) *SendConfirmation {
 	return BeginSendConfirmation(ctx, instanceReadinessTarget{inst: inst})
 }
+
+// TurnChromeShown reports whether one captured frame shows the resolved agent
+// mid-turn by its own chrome, and whether the agent draws any such chrome at all
+// (known). It is the busy answer the pre-send eligibility check uses, exported
+// for the daemon's post-reconnect settlement (#8417): a prompt may be judged
+// "its turn never began" only from frames of an agent whose turns are visible,
+// and only while none of them shows one. A frame that quotes the chrome in prose
+// reads busy here, which only ever withholds that judgement.
+func TurnChromeShown(content, agent string) (shown, known bool) {
+	if !turnSignaturedAgent(agent) {
+		return false, false
+	}
+	return submittedTurnContent(content, agent), true
+}

@@ -517,6 +517,10 @@ type Manager struct {
 	// re-verifying ambiguous account-swap notice verdicts — one per committed
 	// swap, keyed by stableSessionKey like unverifiedSendWatches (#6767).
 	pendingSwapNoticeWatches map[string]*pendingSwapNoticeWatch
+	// unreachableSends holds each session's unproven send whose host did not
+	// answer right after it (#8417), awaiting the reconnect that settles it.
+	// Keyed by stableSessionKey, created lazily; guarded by pausedMu.
+	unreachableSends map[string]*unreachableSend
 	// stagedDraftWatches holds the poll-fed staged-draft watches (#7545): one
 	// per session whose last send still reads sent-unverified and whose bound
 	// composer evidence is being re-checked while the agent sits Ready.

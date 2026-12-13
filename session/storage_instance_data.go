@@ -189,6 +189,12 @@ type InstanceData struct {
 	// path. sent-unverified and could-not-confirm remain uncertainty (#3162), never
 	// failed delivery.
 	LastPromptDeliveryStatus PromptDeliveryStatus `json:"last_prompt_delivery_status,omitempty"`
+	// LastPromptDeliveryNote says what the caller should do about a verdict the
+	// daemon settled after the send returned (#8417): today only a prompt sent
+	// while its remote host was unreachable whose turn never began once the host
+	// reconnected, which reads not-delivered with a request to send it again.
+	// Empty for every verdict the send itself produced. Cleared by the next send.
+	LastPromptDeliveryNote string `json:"last_prompt_delivery_note,omitempty"`
 	// LastPaneChurnAt is when the daemon most recently observed Observation.Updated.
 	// It proves bytes changed, not who produced them or what they meant.
 	LastPaneChurnAt time.Time `json:"last_pane_churn_at,omitzero"`

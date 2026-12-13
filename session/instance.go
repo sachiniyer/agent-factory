@@ -484,6 +484,7 @@ type Instance struct {
 	// Durable delivery and pane-churn evidence; never a semantic claim (#3168).
 	lastPromptAttemptAt      time.Time
 	lastPromptDeliveryStatus PromptDeliveryStatus
+	lastPromptDeliveryNote   string // why a settled verdict reads as it does (#8417)
 	lastPaneChurnAt          time.Time
 	// runtimeReplacedAt is when this process last retired the idle evidence
 	// for a new runtime; in memory only.

@@ -616,6 +616,10 @@ func (m *Manager) sendPromptGuarded(req SendPromptRequest, guard func(inst *sess
 	releaseObservationFence()
 	status = m.promoteUnverifiedSend(instance, status, err, confirmation)
 	m.armUnverifiedSendAfter(repoID, instance, req.TaskID, status, err, confirmation, attemptedAt)
+	// An unproven send to a remote whose host has stopped answering wakes it
+	// now rather than after the poll's 60s probe window, and is settled once the
+	// host reconnects (#8417).
+	m.wakeAfterUnprovenSend(repoID, instance, status, err, confirmation, attemptedAt)
 	// Delivery evidence changes the row even when liveness does not. Publish it
 	// immediately so list clients can distinguish a confirmed miss from #3162's
 	// honest could-not-confirm instead of waiting for the status poll.
