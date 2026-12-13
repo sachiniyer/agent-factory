@@ -206,9 +206,9 @@ cgroup.
 `ensureDedicatedServer` deliberately leaves a foreign or legacy server alone
 rather than moving it, and the unit's `KillMode=process` exists partly to
 preserve servers an older daemon had already placed in the service cgroup
-(`daemon/autostart.go`). Every agent under such a server is its descendant and
-**does** count toward the unit's `MemoryPeak` — until a dedicated scoped server
-replaces it. If your unit has been upgraded in place and its figure looks far
+(`daemon/autostart.go`). The server itself **does** count toward the unit's
+`MemoryPeak` — until a dedicated scoped server replaces it. If your unit has
+been upgraded in place and its figure looks far
 too large for a daemon, check whether a pre-upgrade tmux server is still living
 in its cgroup before reading anything else into the number.
 
@@ -564,8 +564,8 @@ only the hook correlation above connects anything to the peak.
 - **Plus the agents.** Every session runs a real agent process under a real tmux
   server, and that is where session memory actually goes. It is outside the
   daemon's footprint and outside this page; no figure for it was measured here.
-  It is outside the *unit's* figure too — but only once a scoped tmux server has
-  replaced any legacy one left in the service cgroup by a pre-upgrade daemon.
+  It is outside the *unit's* figure too — even under a legacy tmux server left
+  in the service cgroup by a pre-upgrade daemon.
 - **Plus whatever `post_worktree_commands` builds**, per worktree — on whichever
   machine hosts the workspace/agent-server: this box when the
   server runs here, or the remote machine otherwise. For hooks started by a
