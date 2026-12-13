@@ -338,7 +338,7 @@ func (m *Manager) sweepUnverifiedSendWatches() {
 	// window re-arm once here (#6590).
 	m.sendReverifyRearmOnce.Do(m.rearmUnverifiedSendWatches)
 	m.pausedMu.Lock()
-	size := len(m.unverifiedSendWatches) + len(m.pendingSwapNoticeWatches)
+	size := len(m.unverifiedSendWatches) + len(m.pendingSwapNoticeWatches) + len(m.unreachableSends)
 	m.pausedMu.Unlock()
 	if size == 0 {
 		return // nothing armed: skip the instance walk in the common case
@@ -373,6 +373,13 @@ func (m *Manager) sweepUnverifiedSendWatches() {
 	for key, entry := range m.pendingSwapNoticeWatches {
 		if _, ok := live[key]; !ok || !now.Before(entry.expiresAt) {
 			delete(m.pendingSwapNoticeWatches, key)
+		}
+	}
+	// An unreachable send waits for its host however long that takes, so only
+	// the session's removal retires it here (#8417).
+	for key := range m.unreachableSends {
+		if _, ok := live[key]; !ok {
+			delete(m.unreachableSends, key)
 		}
 	}
 }

@@ -260,3 +260,34 @@ func TestSendConfirmation_UnsignaturedAgentHasNoReverifyWatch(t *testing.T) {
 		t.Fatal("an unsignatured agent must not yield a re-verification watch")
 	}
 }
+
+// #8417: the busy answer the daemon's post-reconnect settlement reads.
+func TestTurnChromeShown(t *testing.T) {
+	if shown, known := TurnChromeShown(turnRow("3s"), "claude"); !shown || !known {
+		t.Fatalf("a running claude turn: shown=%v known=%v", shown, known)
+	}
+	if shown, known := TurnChromeShown(idleComposer, "claude"); shown || !known {
+		t.Fatalf("an idle claude composer: shown=%v known=%v", shown, known)
+	}
+	if _, known := TurnChromeShown(idleComposer, "aider"); known {
+		t.Fatal("a signatureless agent's turns cannot be seen, so it is never known idle")
+	}
+}
+
+// #8417: a cloned watch folds frames on its own. Feeding the original a tick
+// must not consume it for the clone.
+func TestTurnWatchCloneIsIndependent(t *testing.T) {
+	boundary := time.Now().Add(-time.Minute)
+	orig := NewTurnWatch("claude", boundary)
+	orig.Observe(turnRow("1s"), boundary.Add(10*time.Second))
+	clone := orig.Clone()
+	if !orig.Observe(turnRow("2s"), boundary.Add(11*time.Second)) {
+		t.Fatal("precondition: the original sees the tick")
+	}
+	if !clone.Observe(turnRow("2s"), boundary.Add(11*time.Second)) {
+		t.Fatal("the clone must see the same tick from its own copy of the earlier frame")
+	}
+	if (*TurnWatch)(nil).Clone() != nil {
+		t.Fatal("a nil watch clones to nil")
+	}
+}

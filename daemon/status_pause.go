@@ -396,6 +396,10 @@ func (m *Manager) observeTaskRunWhilePaused(repoID, key string, instance *sessio
 	// Pending task-send re-verifications feed on the same paused-path captures
 	// (#6590) — an attached target's poll is still the daemon's.
 	m.noteUnverifiedSendEvidence(key, instance, obs, capturedAt)
+	// And an unproven send settling after its host reconnected (#8417).
+	if m.noteUnreachableSendEvidence(key, instance, obs, capturedAt) {
+		churnCheckpoint = true
+	}
 	if obs.Baseline || obs.Updated || obs.HasPrompt {
 		// Updated/prompt proves the run remains active; a baseline cannot establish
 		// that it finished. Either way, the cap has no completion to learn this tick.

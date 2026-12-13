@@ -356,6 +356,24 @@ func NewTurnWatch(agent string, boundary time.Time) *TurnWatch {
 	return &TurnWatch{agent: agent, boundary: boundary}
 }
 
+// Clone returns an independent copy of the watch, with the same boundary and
+// the same frames folded in so far. Two consumers that each feed the frames
+// they see must not share one watch: whichever feeds a frame first consumes
+// the tick, and the other never sees it (#8417). Nil stays nil.
+func (w *TurnWatch) Clone() *TurnWatch {
+	if w == nil {
+		return nil
+	}
+	cp := *w
+	if w.prev != nil {
+		cp.prev = make(map[string]timedRow, len(w.prev))
+		for k, v := range w.prev {
+			cp.prev[k] = v
+		}
+	}
+	return &cp
+}
+
 // Observe folds one captured frame into the watch and reports whether it
 // proves a turn began after the boundary. `at` must be the frame's CAPTURE
 // (or request-start) instant, not the caller's apply time: for a remote
