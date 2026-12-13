@@ -16,17 +16,6 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// idlePauseTestManager builds a Manager via NewManager after the idlePauseFixture
-// has registered its project on disk — so the Manager's refreshLocked can find
-// the repo, and the lock maps are initialized.
-func idlePauseTestManager(t *testing.T, fx *idlePauseFixture) *Manager {
-	t.Helper()
-	require.NoError(t, config.SaveConfig(config.DefaultConfig()))
-	m, err := NewManager(config.DefaultConfig())
-	require.NoError(t, err)
-	return m
-}
-
 // addRemoteHooksConfig writes a remote_hooks config block (pause_cmd, resume_cmd,
 // etc.) into the .agent-factory/config.toml of repoPath, so pauseHooks() and
 // EnsureRemoteAwake can resolve the hooks at runtime.
