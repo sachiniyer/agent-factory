@@ -446,18 +446,20 @@ var loadAllRepoInstancesForRefresh = func() (config.RepoInstancesPollResult, err
 // the same as at restore (#4162).
 //
 // Rows that did not materialize at startup — a repaired skipped repo, a ghost
-// that loads again, a config-deferred row — re-enter ONLY through this poll.
-// The same #7880 rollback fence restoreInstances runs must therefore run here
-// too, before the rows are published and before armOwedTaskLifecyclesLocked may
-// drain anything: a row whose TaskTargetSession flag a pre-#7880 rollback erased
-// on disk would otherwise re-materialize with the flag false and be
-// killed/archived by its own owed on_complete while the task store still names it
-// as the canonical target. The fence writes TaskTargetSession, which the
-// instance contract documents as immutable after construction, so on this poll
-// path it runs only over the newly materialized rows — the rows the startup
-// pass already restored are reused by pointer from m.instances (see
-// refreshDaemonInstances) and mutating their already-published field would race
-// the post-publish readers that read it without m.mu.
+// that loads again, a config-deferred row — re-enter through this poll OR
+// through findSessionByStableID's disk-restore fallback (which runs its own
+// fence before publishing). The same #7880 rollback fence restoreInstances
+// runs must therefore run here too, before the rows are published and before
+// armOwedTaskLifecyclesLocked may drain anything: a row whose
+// TaskTargetSession flag a pre-#7880 rollback erased on disk would otherwise
+// re-materialize with the flag false and be killed/archived by its own owed
+// on_complete while the task store still names it as the canonical target.
+// The fence writes TaskTargetSession, which the instance contract documents
+// as immutable after construction, so on this poll path it runs only over
+// the newly materialized rows — the rows the startup pass already restored
+// are reused by pointer from m.instances (see refreshDaemonInstances) and
+// mutating their already-published field would race the post-publish readers
+// that read it without m.mu.
 func (m *Manager) refreshLocked() error {
 	refreshed, ghosts, skipped, reread, err := refreshDaemonInstances(m.instances)
 	if err != nil {
