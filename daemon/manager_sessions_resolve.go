@@ -444,7 +444,26 @@ func (m *Manager) findSessionByStableID(stableID, title, repoID string) (*sessio
 		}
 		return tracked, rid, data, nil
 	}
+	// Run the #7880 rollback fence on the freshly built instance BEFORE
+	// publishing it to m.instances, mirroring refreshLocked's fence-before-
+	// publish order. findSessionByStableID's disk-restore fallback is the
+	// third materialization-and-registration site for session rows (the
+	// other two are restoreInstances and refreshLocked); without the fence
+	// here, a row absent from m.instances during refresh whose disk record
+	// carries an erased TaskTargetSession flag is published unfenced, and
+	// refreshDaemonInstances's pointer reuse (prior == inst) then excludes
+	// it from the refresh-path fence for the rest of the generation — so the
+	// owed on_complete drain later reaps the durable, reusable target the
+	// fence exists to protect. The fence runs under m.mu, the same lock
+	// refreshLocked holds when it calls the fence, so the pre-publish write
+	// is visible to every post-publish reader of the otherwise immutable-
+	// after-construct TaskTargetSession field. armOwedTaskLifecyclesLocked
+	// re-parks any restored owed lifecycle so the drain sees the restored
+	// flag, the same order refreshLocked uses (fence, publish, arm — all
+	// under m.mu).
+	m.restoreTaskTargetSessionFence(map[string]*session.Instance{key: instance})
 	m.instances[key] = instance
+	m.armOwedTaskLifecyclesLocked()
 	m.mu.Unlock()
 	return instance, rid, data, nil
 }
