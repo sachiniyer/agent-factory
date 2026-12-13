@@ -340,3 +340,141 @@ func TestLimitResetAt_OmittedFromJSONWhenZero(t *testing.T) {
 			"a limit row with a known reset time must still emit limit_reset_at")
 	})
 }
+
+// TestAccountLimitObservation_OmittedFromJSONWhenZero pins the wire contract for
+// AccountLimitObservationData.ResetAt and ObservedAt: both time fields MUST be
+// absent from marshaled JSON when they are the zero time.Time. Go's
+// encoding/json treats a struct as non-empty for omitempty, so the fields must
+// use omitzero (the same fix applied to LimitResetAt in #5425 and already in
+// place on the sibling LimitWallClaimData.ResetAt); a regression to omitempty
+// would re-leak "0001-01-01T00:00:00Z" onto every snapshot, /v1/events payload,
+// RPC instance response, instances.json row, and bugreport bundle that carries
+// an unknown-reset or untimed observation, and a consumer would render a
+// fabricated year-1 reset/sighting date the provider never printed.
+func TestAccountLimitObservation_OmittedFromJSONWhenZero(t *testing.T) {
+	newObservedInstance := func(t *testing.T, reset time.Time) *Instance {
+		i, err := NewInstance(InstanceOptions{Path: t.TempDir(), Program: tmux.ProgramClaude, Account: "work"})
+		require.NoError(t, err)
+		i.SetLimitReached(reset)
+		i.ClearLimitReached()
+		return i
+	}
+
+	t.Run("unknown-reset observation omits reset_at on the wire", func(t *testing.T) {
+		i := newObservedInstance(t, time.Time{})
+		observations := i.AccountLimitObservations()
+		require.NotEmpty(t, observations)
+		require.True(t, observations[0].ResetAt.IsZero(),
+			"this is the unknown-reset durable state the ledger keys on")
+
+		raw, err := json.Marshal(i.ToInstanceData())
+		require.NoError(t, err)
+		require.Contains(t, string(raw), "account_limit_observations",
+			"the observation list must still be present on the wire")
+		require.NotContains(t, string(raw), "reset_at",
+			"an unknown-reset observation must not emit reset_at (omitzero on a zero time.Time)")
+		require.NotContains(t, string(raw), "0001-01-01",
+			"the fabricated year-1 timestamp must never reach the wire")
+	})
+
+	t.Run("ForClients projection omits reset_at for an unknown-reset wall", func(t *testing.T) {
+		i := newObservedInstance(t, time.Time{})
+
+		raw, err := json.Marshal(i.ToInstanceData().ForClients())
+		require.NoError(t, err)
+		require.Contains(t, string(raw), "account_limit_observations",
+			"ForClients must still carry the observation list")
+		require.NotContains(t, string(raw), "reset_at",
+			"a client-facing payload must not emit reset_at for an unknown-reset observation")
+		require.NotContains(t, string(raw), "0001-01-01",
+			"the fabricated year-1 timestamp must never reach the client wire")
+	})
+
+	t.Run("ForStorage projection omits reset_at for an unknown-reset wall", func(t *testing.T) {
+		i := newObservedInstance(t, time.Time{})
+
+		raw, err := json.Marshal(i.ToInstanceData().ForStorage())
+		require.NoError(t, err)
+		require.Contains(t, string(raw), "account_limit_observations",
+			"instances.json must still carry the observation list")
+		require.NotContains(t, string(raw), "reset_at",
+			"a persisted unknown-reset observation must not emit reset_at")
+		require.NotContains(t, string(raw), "0001-01-01",
+			"the fabricated year-1 timestamp must never reach disk")
+	})
+
+	t.Run("direct struct marshal omits both zero time keys", func(t *testing.T) {
+		obs := AccountLimitObservationData{
+			Agent:   tmux.ProgramClaude,
+			Account: "work",
+			// ResetAt and ObservedAt intentionally zero (unknown-reset, untimed)
+		}
+		raw, err := json.Marshal(obs)
+		require.NoError(t, err)
+		require.NotContains(t, string(raw), "reset_at",
+			"a zero ResetAt must not emit reset_at")
+		require.NotContains(t, string(raw), "observed_at",
+			"a zero ObservedAt must not emit observed_at")
+		require.NotContains(t, string(raw), "0001-01-01",
+			"no fabricated year-1 timestamp may reach the wire")
+	})
+
+	t.Run("legacy observation with zero observed_at omits observed_at", func(t *testing.T) {
+		// ObservedAt is stamped by every current writer, so a zero arises only on
+		// rows written before the field existed or dropped by an older binary's
+		// merge. Those rows still ride every payload: the tag must omit the zero
+		// so the wire does not fabricate a year-1 sighting instant.
+		obs := AccountLimitObservationData{
+			Agent:   tmux.ProgramClaude,
+			Account: "work",
+			ResetAt: time.Date(2026, 8, 10, 17, 0, 0, 0, time.UTC),
+			// ObservedAt intentionally zero (legacy untimed row)
+		}
+		raw, err := json.Marshal(obs)
+		require.NoError(t, err)
+		require.Contains(t, string(raw), `"reset_at":"2026-08-10T17:00:00Z"`,
+			"a known reset time must still be present")
+		require.NotContains(t, string(raw), "observed_at",
+			"a legacy observation with no sighting instant must not emit observed_at")
+		require.NotContains(t, string(raw), "0001-01-01",
+			"the fabricated year-1 timestamp must never reach the wire")
+	})
+
+	t.Run("observation with a reset time still emits reset_at", func(t *testing.T) {
+		reset := time.Date(2026, 7, 5, 14, 30, 0, 0, time.UTC)
+		i := newObservedInstance(t, reset)
+
+		observations := i.AccountLimitObservations()
+		require.NotEmpty(t, observations)
+		require.True(t, observations[0].ResetAt.Equal(reset))
+
+		raw, err := json.Marshal(i.ToInstanceData())
+		require.NoError(t, err)
+		require.Contains(t, string(raw), `"reset_at":"2026-07-05T14:30:00Z"`,
+			"a known reset time must still emit reset_at")
+		require.Contains(t, string(raw), "observed_at",
+			"a writer-stamped sighting must still emit observed_at")
+	})
+
+	t.Run("zero time round-trips losslessly", func(t *testing.T) {
+		// A zero ResetAt/ObservedAt unmarshals back to the zero time.Time, so
+		// omitzero does not lose durable state across the daemon restart boundary.
+		original := AccountLimitObservationData{
+			Agent:   tmux.ProgramClaude,
+			Account: "work",
+		}
+		raw, err := json.Marshal(original)
+		require.NoError(t, err)
+		require.NotContains(t, string(raw), "reset_at")
+		require.NotContains(t, string(raw), "observed_at")
+
+		var restored AccountLimitObservationData
+		require.NoError(t, json.Unmarshal(raw, &restored))
+		require.True(t, restored.ResetAt.IsZero(),
+			"a missing reset_at must unmarshal back to the zero time")
+		require.True(t, restored.ObservedAt.IsZero(),
+			"a missing observed_at must unmarshal back to the zero time")
+		require.Equal(t, original, restored,
+			"the observation must round-trip losslessly")
+	})
+}
