@@ -82,26 +82,33 @@ func (t *TmuxSession) programCmd() string {
 
 // agentProgramExe returns the basename of the session's resolved AGENT
 // executable — the identity the vanished-session tier-2 allowlist matches
-// on (#7435 R9). The launch's recorded trusted executable is the resolved
-// binary af actually picked; when no launch recorded one (an untrusted
-// absolute override records none) the program's own executable word is the
-// fallback.
+// on (#7435 R9). The launch's recorded trusted executable is honored only
+// when its basename IS the agent the program's gate resolves: an
+// env-wrapped program (/usr/bin/env FOO=1 claude …) records the wrapper
+// (/usr/bin/env) as its trusted executable, and the wrapper's basename
+// ("env") is a general-purpose runtime tier 2 must never match on (#7435
+// R15). When the recorded value does not name the agent, or no launch
+// recorded one (an untrusted absolute override records none), the
+// program's own executable word is resolved through the same
+// wrapper-aware LocateProgramExecutable the gate trusts.
 //
 // Only a supported AGENT identity answers at all (#7435 R15): a shell or
 // process tab's program — sh, bash, zsh, fish, python, node — is a
 // general-purpose runtime nothing about the agent's re-host is specific
 // to, and tier 2 on that identity is just "kill anything running the
 // runtime". The gate is the same AgentForCommand the launch's credential
-// boundary trusts, so the allowlist's identity can never diverge from the
-// agent af itself resolved at spawn. Empty means tier 2 must not run: the
-// tab gets kernel evidence only.
+// boundary trusts, and the recorded value is checked against it, so the
+// allowlist's identity can never diverge from the agent af itself
+// resolved at spawn. Empty means tier 2 must not run: the tab gets kernel
+// evidence only.
 func (t *TmuxSession) agentProgramExe() string {
 	t.programMu.RLock()
 	defer t.programMu.RUnlock()
-	if sessionenv.AgentForCommand(t.program) == "" {
+	agent := sessionenv.AgentForCommand(t.program)
+	if agent == "" {
 		return ""
 	}
-	if exe := filepath.Base(t.trustedExecutable); exe != "" && exe != "." && exe != "/" {
+	if exe := filepath.Base(t.trustedExecutable); exe != "" && exe != "." && exe != "/" && exe == agent {
 		return exe
 	}
 	if located, err := sessionenv.LocateProgramExecutable(t.program); err == nil {
