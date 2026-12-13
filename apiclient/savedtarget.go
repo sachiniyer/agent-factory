@@ -100,7 +100,7 @@ func ClearSavedTarget() error {
 	if err != nil {
 		return err
 	}
-	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+	if err := config.RemoveFileRefusingLink(path); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
 	return nil
