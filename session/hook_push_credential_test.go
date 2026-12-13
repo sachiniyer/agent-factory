@@ -91,6 +91,7 @@ func TestMintForProvision_PreservesThePushSeamOnARefusedMint(t *testing.T) {
 	assert.False(t, cred.Granted())
 	assert.Equal(t, refusal.Error(), cred.UnavailableReason,
 		"the degraded reason must be the refusal's own text — surfaces render it verbatim")
+	assert.Zero(t, src.skips, "a mint that ran and refused is the daemon's to record, not a skip")
 	assert.Empty(t, spec.CallbackToken, "a refused mint leaves no callback")
 	assert.Empty(t, spec.CallbackURL)
 	assert.Same(t, src, spec.PushCredentialSource,
@@ -467,6 +468,8 @@ func TestMintForProvision_DegradesLoudlyOnAnUnansweredHookProbe(t *testing.T) {
 	assert.Contains(t, cred.UnavailableReason, "git repository probe did not complete",
 		"the reason must carry the unanswered sentinel's text so surfaces can classify it")
 	assert.Equal(t, 0, src.mints, "no mint must have run — the callback could not be delivered to a provision_cmd we could not confirm")
+	assert.Equal(t, 1, src.skips,
+		"the skipped mint must be recorded through the seam, or the daemon reads the empty registry as a revocation (#8438)")
 	assert.Same(t, src, spec.PushCredentialSource,
 		"the push seam must be attached so the clone can still authenticate a private origin — the #8267/#8327 contract")
 	assert.Empty(t, spec.CallbackToken)
@@ -510,5 +513,6 @@ func TestMintForProvision_AnsweredNoProvisionCmdIsTheSilentEarlyReturn(t *testin
 	assert.Empty(t, cred.UnavailableReason,
 		"an answered false is the 'never had a callback' arm — nothing was lost, nothing to say")
 	assert.Equal(t, 0, src.mints)
+	assert.Zero(t, src.skips, "an answered false skipped nothing — no marker")
 	assert.Nil(t, spec.PushCredentialSource, "launch_cmd owns its own transport — no push seam")
 }

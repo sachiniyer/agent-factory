@@ -19,4 +19,6 @@ func (placementRecorder) Mint() (session.SandboxCredential, error) {
 
 func (placementRecorder) Revoke() {}
 
+func (placementRecorder) MarkMintSkipped() {}
+
 func (placementRecorder) RecordPlacement(session.Placement) error { return nil }

@@ -19,6 +19,7 @@ import (
 type fakeCreds struct {
 	mints    int
 	revokes  int
+	skips    int
 	mintErr  error
 	invalid  error
 	lastCred SandboxCredential
@@ -39,6 +40,8 @@ func (f *fakeCreds) Mint() (SandboxCredential, error) {
 }
 
 func (f *fakeCreds) Revoke() { f.revokes++ }
+
+func (f *fakeCreds) MarkMintSkipped() { f.skips++ }
 
 func TestMintForProvision_OnlyForKindsThatInjectACallback(t *testing.T) {
 	creds := &fakeCreds{}

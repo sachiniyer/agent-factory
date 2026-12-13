@@ -118,6 +118,19 @@ func (c *sandboxCredentials) Revoke() {
 	c.manager.sandboxTokens.revoke(c.sessionID)
 }
 
+// MarkMintSkipped records that this session's provision ran no mint because
+// its repo-config probe went unanswered (session.SandboxCredentials, #8438).
+// It is recorded as a refused mint (#8327): the provision-time clone fetch then
+// answers on its remaining gates — row live, licence on, no unconfirmed ledger
+// entry, the auto-push fence — instead of reading the empty registry as a
+// revocation. revoke clears it, so a teardown still withholds.
+func (c *sandboxCredentials) MarkMintSkipped() {
+	if c == nil || c.manager == nil {
+		return
+	}
+	c.manager.sandboxTokens.markMintRefused(c.sessionID)
+}
+
 // attachSandboxCredentials gives an instance the daemon-backed minter, so a
 // replacement sandbox provisioned for it can re-mint.
 //
