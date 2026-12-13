@@ -355,7 +355,7 @@ func TestNotDeliveredSettlementRetiresTheSendsOwnDispatch(t *testing.T) {
 			withDraftRead(t, tc.read)
 			box, err := fx.m.mailStoreFor(fx.repoID)
 			require.NoError(t, err)
-			d, opened, err := box.store.OpenDispatch(mail.Dispatch{SessionID: inst.ID, Title: inst.Title, Via: mail.DispatchViaSendPrompt})
+			d, opened, err := box.store.OpenDispatch(mail.Dispatch{SessionID: inst.ID, Title: inst.Title, ReportTo: "human", Via: mail.DispatchViaSendPrompt})
 			require.NoError(t, err)
 			require.True(t, opened)
 
