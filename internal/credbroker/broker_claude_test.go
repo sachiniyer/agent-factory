@@ -163,7 +163,15 @@ func TestTick_NeverReclaimsARegisteredAccountNamedLikeTheLock(t *testing.T) {
 	acct := h.account(t, Claude, "work", claudeCredentialJSON("SECRET-a", "SECRET-r", h.clock.now().Add(time.Minute)))
 	sibling, err := agentaccount.Register(h.home, Claude, "work.lock")
 	require.NoError(t, err)
-	require.Equal(t, lockPath(t, acct), sibling)
+	// Compare identities, not spellings: lockPath resolves symlinks the way
+	// claude does, while Register returns the path verbatim, so under a
+	// symlinked TMPDIR (macOS's /var → /private/var) the strings differ even
+	// though they name one directory (#8445).
+	lockInfo, err := os.Stat(lockPath(t, acct))
+	require.NoError(t, err)
+	siblingInfo, err := os.Stat(sibling)
+	require.NoError(t, err)
+	require.True(t, os.SameFile(lockInfo, siblingInfo), "the registered account %s is the lock the broker takes, %s", sibling, lockPath(t, acct))
 	for _, age := range []time.Duration{time.Second, 2 * time.Minute} {
 		stamp := h.clock.now().Add(-age)
 		require.NoError(t, os.Chtimes(sibling, stamp, stamp))
