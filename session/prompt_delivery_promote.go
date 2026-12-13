@@ -59,6 +59,29 @@ func (i *Instance) SettleRecordedPromptNotDelivered(attemptedAt time.Time, note 
 	return true
 }
 
+// NoteRecordedPromptUnproven attaches note to the still-unproven verdict of
+// exactly the send stamped attemptedAt, leaving the verdict itself alone
+// (#8417): the daemon looked again and found nothing bound to the send either
+// way, and says so rather than letting silence read as an answer. The same
+// compare-and-set as the settlements above; it reports whether the record
+// changed.
+func (i *Instance) NoteRecordedPromptUnproven(attemptedAt time.Time, note string) bool {
+	if attemptedAt.IsZero() {
+		return false
+	}
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	if !i.lastPromptAttemptAt.Equal(attemptedAt) || i.lastPromptDeliveryNote == note {
+		return false
+	}
+	if i.lastPromptDeliveryStatus != PromptSentUnverified && i.lastPromptDeliveryStatus != PromptCouldNotConfirm {
+		return false
+	}
+	i.lastPromptDeliveryNote = note
+	i.touchLocked()
+	return true
+}
+
 // LastPromptDeliveryNote returns the note a settled verdict carries, if any.
 func (i *Instance) LastPromptDeliveryNote() string {
 	i.mu.RLock()

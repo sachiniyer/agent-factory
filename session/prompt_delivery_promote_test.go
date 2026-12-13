@@ -86,3 +86,36 @@ func TestSettleRecordedPromptNotDelivered(t *testing.T) {
 		t.Fatalf("a new send must clear the old verdict's note, got %q", got)
 	}
 }
+
+// #8417: a look that found nothing either way annotates the unproven verdict and
+// never changes it; a settled verdict or another send's record is left alone.
+func TestNoteRecordedPromptUnproven(t *testing.T) {
+	at := time.Date(2026, 12, 13, 11, 26, 21, 0, time.UTC)
+	const note = "check the pane"
+	for _, tc := range []struct {
+		name     string
+		recorded PromptDeliveryStatus
+		noteAt   time.Time
+		changed  bool
+	}{
+		{"could-not-confirm is annotated", PromptCouldNotConfirm, at, true},
+		{"sent-unverified is annotated", PromptSentUnverified, at, true},
+		{"delivered is settled", PromptDelivered, at, false},
+		{"not-delivered is settled", PromptNotDelivered, at, false},
+		{"another send's instant is refused", PromptSentUnverified, at.Add(time.Second), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			inst := &Instance{}
+			inst.RecordPromptAttempt(tc.recorded, at)
+			if got := inst.NoteRecordedPromptUnproven(tc.noteAt, note); got != tc.changed {
+				t.Fatalf("changed = %v, want %v", got, tc.changed)
+			}
+			if _, got := inst.LastPromptDelivery(); got != tc.recorded {
+				t.Fatalf("status = %q, want it untouched at %q", got, tc.recorded)
+			}
+			if got := inst.LastPromptDeliveryNote(); (got == note) != tc.changed {
+				t.Fatalf("note = %q", got)
+			}
+		})
+	}
+}

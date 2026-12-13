@@ -260,17 +260,3 @@ func TestSendConfirmation_UnsignaturedAgentHasNoReverifyWatch(t *testing.T) {
 		t.Fatal("an unsignatured agent must not yield a re-verification watch")
 	}
 }
-
-// #8417: the busy answer the daemon's post-reconnect settlement reads. Only an
-// agent that draws turn chrome can have its idleness count as evidence.
-func TestTurnChromeShown(t *testing.T) {
-	if shown, known := TurnChromeShown(turnRow("3s"), "claude"); !shown || !known {
-		t.Fatalf("a running claude turn: shown=%v known=%v", shown, known)
-	}
-	if shown, known := TurnChromeShown(idleComposer, "claude"); shown || !known {
-		t.Fatalf("an idle claude composer: shown=%v known=%v", shown, known)
-	}
-	if _, known := TurnChromeShown(idleComposer, "aider"); known {
-		t.Fatal("a signatureless agent's turns cannot be seen, so its idleness is not evidence")
-	}
-}

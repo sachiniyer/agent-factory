@@ -287,7 +287,10 @@ func (m *Manager) refreshInstanceStatus(repoID string, instance *session.Instanc
 		// attached pane's unobserved turn would otherwise expire the watch
 		// unanswered even though the queued draft was answered under it
 		// (#6592 review).
-		if (instance.TaskRunObservable(nowFunc()) || m.unverifiedSendWatchPending(stableSessionKey(repoID, instance))) && m.taskRunBackstopDue(stableSessionKey(repoID, instance)) {
+		// So does an unproven send waiting for its reconnected host's frames
+		// (#8417): a manual send arms no task watch, and an attach would
+		// otherwise leave it unsettled for as long as the user stays.
+		if (instance.TaskRunObservable(nowFunc()) || m.unverifiedSendWatchPending(key) || m.unreachableSendPending(key)) && m.taskRunBackstopDue(key) {
 			m.observeTaskRunWhilePaused(repoID, key, instance)
 			return
 		}

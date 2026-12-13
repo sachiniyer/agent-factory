@@ -15,8 +15,7 @@ import (
 // unproven — sent-unverified, or could-not-confirm — and before this the daemon
 // learned of the outage only from the status poll's debounce: a dead ssh
 // connection noticed by keepalive, then a 60s probe window, then the external
-// wake (#8339). And once the host came back nothing revisited the prompt, so a
-// caller could not tell "it is in the pane" from "it was lost".
+// wake (#8339). And once the host came back nothing revisited the prompt.
 //
 // Two things change, and nothing else:
 //
@@ -26,22 +25,20 @@ import (
 //     backoff, concurrency cap and never-close/never-reprovision rules are the
 //     only ones, because it is the only wake path. A row af paused itself is
 //     never touched here: the send already woke it through ensureRemoteAwake.
-//  2. The reconnect answers. The first captures the poll gets back after the
-//     probe failed are fed through the send's own evidence watch (#6474,
-//     #6590). A turn the agent began after the send promotes the recorded
-//     verdict to delivered, as today. An agent that sits idle across a short,
-//     observed window — every frame read, none showing its in-turn chrome, and
-//     none changed since the last frame the sandbox served before the outage —
-//     never began a turn for it, and the verdict is settled not-delivered with
-//     a note telling the caller to send it again.
+//  2. The reconnect answers, from SEND-BOUND evidence only. The captures the
+//     poll gets back after the probe failed feed the send's own turn watch
+//     (#6474, #6590): a turn the agent began after the send promotes the
+//     verdict to delivered, as today. Otherwise, after a short observed
+//     window, the one negative af can prove is asked for: the send's own
+//     bound draft still sitting unsubmitted in the agent's live input box
+//     (#7545's staged-draft read). That settles not-delivered. Anything
+//     else — no evidence, the draft gone or echoed, a pane af cannot read,
+//     a send whose transport failed — leaves the verdict unproven, with a
+//     note telling the caller to check the pane before resending.
 //
-// The "unchanged" half is what keeps a network outage from reading as a lost
-// prompt. A sandbox that kept running while only its link was down may have
-// taken the prompt and finished the turn unseen; its pane then differs from the
-// frame its agent-server last captured, and the first reconnected snapshot
-// reports Updated. A host that was frozen, or a send that never reached it,
-// leaves the pane byte-identical. A Baseline frame has lost that comparison, so
-// it withholds the negative too.
+// "No turn is running now" is never evidence of non-delivery: a turn can start
+// and finish while the host is unreachable to af, which is exactly how a
+// network outage with a live sandbox looks.
 //
 // Nothing is redelivered: resending without proof that the first copy was lost
 // risks a double prompt.
@@ -52,18 +49,28 @@ var (
 	// budget is enough to tell a host that answers from one that does not.
 	unreachableSendProbeTimeout = remoteLostConfirmTimeout
 	// unreachableSendSettleWindow and unreachableSendSettleFrames are how long,
-	// and over how many captured frames, a reconnected agent must be seen idle
-	// before its prompt is judged undelivered. Both must hold: the clocked
-	// agents need two frames a tick apart to show a running turn at all, and a
-	// fast poll must not burn the frames in a second. Vars so tests compress them.
+	// and over how many captured frames, the reconnected pane is watched for the
+	// send's turn before the staged-draft read is asked. Both must hold: the
+	// clocked agents need two frames a tick apart to show a running turn at all,
+	// and a fast poll must not burn the frames in a second. Vars so tests
+	// compress them.
 	unreachableSendSettleWindow = 20 * time.Second
 	unreachableSendSettleFrames = 3
+	// unreachableSendDraftRead is the staged-draft read, a seam for tests.
+	unreachableSendDraftRead = func(instance *session.Instance) session.StagedDraftRead {
+		read, _ := session.BoundDraftStillStaged(instance.AgentServer())
+		return read
+	}
 )
 
-// unreachableSendNote is the note a not-delivered settlement carries. It is a
-// fixed sentence, never caller text, so every surface can show it as is.
-const unreachableSendNote = "the prompt was not delivered: the session's host did not answer when it was sent, " +
-	"and once it reconnected the agent never began a turn for it. Send the prompt again"
+// The notes a settlement leaves on the session's delivery record. Fixed
+// sentences, never caller text, so every surface can show them as they are.
+const (
+	unreachableSendStagedNote = "the prompt was not delivered: the session's host stopped answering right after it was sent, " +
+		"and once it reconnected the prompt was still sitting unsubmitted in the agent's input box. " +
+		"Submit it from the pane, or clear the input box and send it again"
+	unreachableSendUnprovenNote = "af could not confirm delivery; check the pane before resending"
+)
 
 // unreachableSend is one session's unproven send awaiting its host's return,
 // keyed by stableSessionKey. Guarded by pausedMu, like the send watches beside it.
@@ -75,12 +82,14 @@ type unreachableSend struct {
 	armedAt time.Time
 	agent   string
 	watch   *task.TurnWatch
-	// firstAt and frames measure the post-reconnect observation; withheld
-	// latches once any of those frames showed a turn or a changed pane, either
-	// of which may be the prompt's, so the negative is off the table.
-	firstAt  time.Time
-	frames   int
-	withheld bool
+	// answered records that the send's own RPC returned without a transport
+	// error: the agent-server took THIS send, so the draft evidence it bound is
+	// this send's. A send whose transport failed may never have arrived, and
+	// whatever draft the runtime holds belongs to an earlier send.
+	answered bool
+	// firstAt and frames measure the post-reconnect observation.
+	firstAt time.Time
+	frames  int
 }
 
 // unprovenSendStatus reports whether a send's verdict leaves delivery open.
@@ -122,7 +131,7 @@ func (m *Manager) wakeAfterUnprovenSend(repoID string, instance *session.Instanc
 		if instance.PauseTransitioning() || instance.UserKilled() {
 			return
 		}
-		m.armUnreachableSend(repoID, instance, c, attemptedAt)
+		m.armUnreachableSend(repoID, instance, c, attemptedAt, sendErr == nil)
 		m.info().Printf("prompt to %q: delivery is unproven and its agent-server does not answer; trying to wake its host now (#8417)", instance.Title)
 		m.wakeUnreachableHost(repoID, instance)
 	}()
@@ -130,7 +139,7 @@ func (m *Manager) wakeAfterUnprovenSend(repoID string, instance *session.Instanc
 
 // armUnreachableSend records the send for settlement once its host is back. A
 // newer send to the same session replaces it: the record names only the latest.
-func (m *Manager) armUnreachableSend(repoID string, instance *session.Instance, c *task.SendConfirmation, attemptedAt time.Time) {
+func (m *Manager) armUnreachableSend(repoID string, instance *session.Instance, c *task.SendConfirmation, attemptedAt time.Time, answered bool) {
 	agent := instance.ResolvedAgent()
 	watch := c.ReverifyWatch()
 	if watch == nil {
@@ -151,7 +160,17 @@ func (m *Manager) armUnreachableSend(repoID string, instance *session.Instance, 
 		armedAt:     nowFunc(),
 		agent:       agent,
 		watch:       watch,
+		answered:    answered,
 	}
+}
+
+// unreachableSendPending reports whether the session has an unproven send
+// waiting for its host's frames. The attached-session backstop admits it like a
+// task send's re-verification, or an attach would starve it of frames.
+func (m *Manager) unreachableSendPending(key string) bool {
+	m.pausedMu.Lock()
+	defer m.pausedMu.Unlock()
+	return m.unreachableSends[key] != nil
 }
 
 // unreachableSendVerdict is what one post-reconnect frame decided.
@@ -160,8 +179,10 @@ type unreachableSendVerdict int
 const (
 	unreachableSendPending unreachableSendVerdict = iota
 	unreachableSendDelivered
-	unreachableSendNotDelivered
-	unreachableSendUndecidable
+	// unreachableSendAskDraft: the window passed without the send's turn; ask
+	// whether its bound draft is still staged.
+	unreachableSendAskDraft
+	unreachableSendUnproven
 )
 
 // noteUnreachableSendEvidence is point 2, fed by the same captures as the
@@ -192,22 +213,53 @@ func (m *Manager) noteUnreachableSendEvidence(key string, instance *session.Inst
 		return false
 	}
 	verdict := entry.observe(agent, obs, capturedAt)
-	attemptedAt := entry.attemptedAt
-	if verdict != unreachableSendPending {
-		delete(m.unreachableSends, key)
-	}
+	attemptedAt, answered := entry.attemptedAt, entry.answered
+	observedFor := capturedAt.Sub(entry.firstAt)
 	m.pausedMu.Unlock()
+
+	if verdict == unreachableSendAskDraft {
+		verdict = unreachableSendUnproven
+		if answered {
+			// The read is an RPC, so it runs outside pausedMu.
+			switch unreachableSendDraftRead(instance) {
+			case session.StagedDraftStaged:
+				if m.retireUnreachableSend(key, attemptedAt) &&
+					instance.SettleRecordedPromptNotDelivered(attemptedAt, unreachableSendStagedNote) {
+					m.warn().Printf("prompt to %q: its host reconnected with the prompt still unsubmitted in the agent's input box; recorded not delivered, and it was not resent (#8417)", instance.Title)
+					return true
+				}
+				return false
+			case session.StagedDraftUnreadable:
+				if observedFor < sendReverifyWindow {
+					return false // a blind read is never a negative; ask again on the next frame
+				}
+			}
+		}
+	}
 	switch verdict {
 	case unreachableSendDelivered:
-		if instance.PromoteRecordedPromptDelivered(attemptedAt) {
+		if m.retireUnreachableSend(key, attemptedAt) && instance.PromoteRecordedPromptDelivered(attemptedAt) {
 			m.info().Printf("prompt to %q: its host reconnected and the agent's turn began after the send; delivered (#8417)", instance.Title)
 			return true
 		}
-	case unreachableSendNotDelivered:
-		if instance.SettleRecordedPromptNotDelivered(attemptedAt, unreachableSendNote) {
-			m.warn().Printf("prompt to %q: its host reconnected and the agent never began a turn for it; recorded not delivered, and it was not resent (#8417)", instance.Title)
+	case unreachableSendUnproven:
+		if m.retireUnreachableSend(key, attemptedAt) && instance.NoteRecordedPromptUnproven(attemptedAt, unreachableSendUnprovenNote) {
+			m.info().Printf("prompt to %q: its host reconnected, and nothing bound to the send proves whether it was delivered; it stays unproven and was not resent (#8417)", instance.Title)
 			return true
 		}
+	}
+	return false
+}
+
+// retireUnreachableSend removes the entry for exactly the send stamped
+// attemptedAt and reports whether this call did, so two poll paths racing on
+// one session settle it once.
+func (m *Manager) retireUnreachableSend(key string, attemptedAt time.Time) bool {
+	m.pausedMu.Lock()
+	defer m.pausedMu.Unlock()
+	if e := m.unreachableSends[key]; e != nil && e.attemptedAt.Equal(attemptedAt) {
+		delete(m.unreachableSends, key)
+		return true
 	}
 	return false
 }
@@ -216,33 +268,18 @@ func (m *Manager) noteUnreachableSendEvidence(key string, instance *session.Inst
 func (e *unreachableSend) observe(agent string, obs session.Observation, capturedAt time.Time) unreachableSendVerdict {
 	if agent != e.agent {
 		// A handoff swapped the agent while the host was away: its chrome is not
-		// the send's to read, and an idle successor proves nothing about it.
-		return unreachableSendUndecidable
+		// the send's to read.
+		return unreachableSendUnproven
 	}
 	if e.watch.Observe(obs.Content, capturedAt) {
 		return unreachableSendDelivered
-	}
-	shown, known := task.TurnChromeShown(obs.Content, agent)
-	if !known {
-		return unreachableSendUndecidable // a signatureless agent's turns cannot be seen
 	}
 	if e.firstAt.IsZero() {
 		e.firstAt = capturedAt
 	}
 	e.frames++
-	if shown || obs.Updated || obs.Baseline {
-		// A turn the watch cannot attribute to the send, or a pane that changed
-		// while nobody watched: either may be this prompt's work, so the
-		// negative is off the table. The watch keeps trying for the positive
-		// until the re-verification window closes.
-		e.withheld = true
-	}
-	elapsed := capturedAt.Sub(e.firstAt)
-	switch {
-	case e.withheld && elapsed >= sendReverifyWindow:
-		return unreachableSendUndecidable
-	case !e.withheld && e.frames >= unreachableSendSettleFrames && elapsed >= unreachableSendSettleWindow:
-		return unreachableSendNotDelivered
+	if e.frames >= unreachableSendSettleFrames && capturedAt.Sub(e.firstAt) >= unreachableSendSettleWindow {
+		return unreachableSendAskDraft
 	}
 	return unreachableSendPending
 }
