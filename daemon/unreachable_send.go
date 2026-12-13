@@ -28,13 +28,17 @@ import (
 //  2. The reconnect answers, from SEND-BOUND evidence only. The captures the
 //     poll gets back after the probe failed feed the send's own turn watch
 //     (#6474, #6590): a turn the agent began after the send promotes the
-//     verdict to delivered, as today. Otherwise, after a short observed
-//     window, the one negative af can prove is asked for: the send's own
-//     bound draft still sitting unsubmitted in the agent's live input box
-//     (#7545's staged-draft read). That settles not-delivered. Anything
+//     verdict to delivered, as today. Otherwise, once the agent has been seen
+//     idle — no turn chrome — for a short observed window, and the row reads
+//     Ready, the one negative af can prove is asked for: the send's own bound
+//     draft still sitting unsubmitted in the agent's live input box (#7545's
+//     staged-draft read). A draft queued behind a running turn is not lost, so
+//     a busy agent never reaches that read. That settles not-delivered. Anything
 //     else — no evidence, the draft gone or echoed, a pane af cannot read,
 //     a send whose transport failed — leaves the verdict unproven, with a
-//     note telling the caller to check the pane before resending.
+//     note telling the caller to check the pane before resending. Evidence is
+//     taken only inside sendReverifyWindow of the first reconnected frame;
+//     past it a turn can no longer be attributed to the send.
 //
 // "No turn is running now" is never evidence of non-delivery: a turn can start
 // and finish while the host is unreachable to af, which is exactly how a
@@ -49,8 +53,8 @@ var (
 	// budget is enough to tell a host that answers from one that does not.
 	unreachableSendProbeTimeout = remoteLostConfirmTimeout
 	// unreachableSendSettleWindow and unreachableSendSettleFrames are how long,
-	// and over how many captured frames, the reconnected pane is watched for the
-	// send's turn before the staged-draft read is asked. Both must hold: the
+	// and over how many captured frames, the reconnected agent must be seen
+	// idle before the staged-draft read is asked. Both must hold: the
 	// clocked agents need two frames a tick apart to show a running turn at all,
 	// and a fast poll must not burn the frames in a second. Vars so tests
 	// compress them.
@@ -87,9 +91,12 @@ type unreachableSend struct {
 	// this send's. A send whose transport failed may never have arrived, and
 	// whatever draft the runtime holds belongs to an earlier send.
 	answered bool
-	// firstAt and frames measure the post-reconnect observation.
-	firstAt time.Time
-	frames  int
+	// firstAt is the first reconnected frame: the evidence window runs from it.
+	// idleSince and idleFrames measure the current run of frames that showed
+	// the agent idle; a frame with turn chrome restarts it.
+	firstAt    time.Time
+	idleSince  time.Time
+	idleFrames int
 }
 
 // unprovenSendStatus reports whether a send's verdict leaves delivery open.
@@ -141,7 +148,10 @@ func (m *Manager) wakeAfterUnprovenSend(repoID string, instance *session.Instanc
 // newer send to the same session replaces it: the record names only the latest.
 func (m *Manager) armUnreachableSend(repoID string, instance *session.Instance, c *task.SendConfirmation, attemptedAt time.Time, answered bool) {
 	agent := instance.ResolvedAgent()
-	watch := c.ReverifyWatch()
+	// A clone, never the confirmation's own watch: a task send has already
+	// registered that one with the re-verification feed, which sees every frame
+	// first and would consume the ticks this settlement needs.
+	watch := c.ReverifyWatch().Clone()
 	if watch == nil {
 		watch = task.NewTurnWatch(agent, attemptedAt)
 	}
@@ -214,12 +224,16 @@ func (m *Manager) noteUnreachableSendEvidence(key string, instance *session.Inst
 	}
 	verdict := entry.observe(agent, obs, capturedAt)
 	attemptedAt, answered := entry.attemptedAt, entry.answered
-	observedFor := capturedAt.Sub(entry.firstAt)
 	m.pausedMu.Unlock()
 
 	if verdict == unreachableSendAskDraft {
 		verdict = unreachableSendUnproven
 		if answered {
+			if instance.GetLiveness() != session.LiveReady {
+				// The same exclusion the staged-draft watch applies: a row the
+				// poll still holds Running may be about to take the draft.
+				return false
+			}
 			// The read is an RPC, so it runs outside pausedMu.
 			switch unreachableSendDraftRead(instance) {
 			case session.StagedDraftStaged:
@@ -230,9 +244,9 @@ func (m *Manager) noteUnreachableSendEvidence(key string, instance *session.Inst
 				}
 				return false
 			case session.StagedDraftUnreadable:
-				if observedFor < sendReverifyWindow {
-					return false // a blind read is never a negative; ask again on the next frame
-				}
+				// A blind read is never a negative: ask again on the next frame,
+				// until the evidence window closes in observe.
+				return false
 			}
 		}
 	}
@@ -271,14 +285,32 @@ func (e *unreachableSend) observe(agent string, obs session.Observation, capture
 		// the send's to read.
 		return unreachableSendUnproven
 	}
-	if e.watch.Observe(obs.Content, capturedAt) {
-		return unreachableSendDelivered
-	}
 	if e.firstAt.IsZero() {
 		e.firstAt = capturedAt
 	}
-	e.frames++
-	if e.frames >= unreachableSendSettleFrames && capturedAt.Sub(e.firstAt) >= unreachableSendSettleWindow {
+	if capturedAt.Sub(e.firstAt) >= sendReverifyWindow {
+		// Checked BEFORE the watch: a turn this long after the host came back
+		// can no longer be attributed to the send, and neither can a draft.
+		return unreachableSendUnproven
+	}
+	if e.watch.Observe(obs.Content, capturedAt) {
+		return unreachableSendDelivered
+	}
+	shown, known := task.TurnChromeShown(obs.Content, agent)
+	switch {
+	case !known:
+		// A signatureless agent shows neither a turn nor idleness, so neither
+		// verdict can ever be proven: say so now rather than wait out the window.
+		return unreachableSendUnproven
+	case shown:
+		e.idleSince, e.idleFrames = time.Time{}, 0
+		return unreachableSendPending
+	}
+	if e.idleSince.IsZero() {
+		e.idleSince = capturedAt
+	}
+	e.idleFrames++
+	if e.idleFrames >= unreachableSendSettleFrames && capturedAt.Sub(e.idleSince) >= unreachableSendSettleWindow {
 		return unreachableSendAskDraft
 	}
 	return unreachableSendPending

@@ -3,6 +3,7 @@ package daemon
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -284,4 +285,53 @@ func TestAttachedSessionBackstopSettlesAnUnreachableSend(t *testing.T) {
 	assert.Equal(t, 1, *asked, "the backstop's capture reached the settlement")
 	_, status := inst.LastPromptDelivery()
 	assert.Equal(t, session.PromptNotDelivered, status)
+}
+
+// Codex on #8417: evidence has a deadline. A frame past the window that opened
+// at the reconnect cannot promote the send, even when it shows a turn ticking.
+func TestReconnectEvidenceExpiresWithItsWindow(t *testing.T) {
+	fx := newHostWakeFixture(t)
+	inst, _ := fx.track(t, "expired")
+	withDraftRead(t, session.StagedDraftStaged)
+	at := unprovenSendTo(t, inst, session.PromptSentUnverified)
+	fx.m.armUnreachableSend(fx.repoID, inst, nil, at, true)
+
+	assert.False(t, fx.feedReconnected(inst, at, 30*time.Second, reverifyBusyRow("5s")))
+	// Another outage spans the window; the next frame ticks the same timer.
+	require.True(t, fx.feedReconnected(inst, at, 30*time.Second+sendReverifyWindow, reverifyBusyRow("6s")))
+	_, status := inst.LastPromptDelivery()
+	assert.Equal(t, session.PromptSentUnverified, status, "a turn seen after the evidence window is not attributed to the send")
+	assert.Equal(t, unreachableSendUnprovenNote, inst.LastPromptDeliveryNote())
+}
+
+// Codex on #8417: a prompt queued behind a turn that was already running is not
+// lost. Its draft is not read as unsubmitted until the agent is seen idle for
+// the whole window.
+func TestABusyAgentNeverHasItsQueuedDraftRefuted(t *testing.T) {
+	fx := newHostWakeFixture(t)
+	inst, _ := fx.track(t, "queued")
+	asked := withDraftRead(t, session.StagedDraftStaged)
+	at := unprovenSendTo(t, inst, session.PromptSentUnverified)
+	fx.m.armUnreachableSend(fx.repoID, inst, nil, at, true)
+
+	n := 0
+	for d := 30 * time.Second; d <= 30*time.Second+2*unreachableSendSettleWindow; d += 5 * time.Second {
+		// A turn that began long before the send: never its evidence, and busy.
+		assert.False(t, fx.feedReconnected(inst, at, d, reverifyBusyRow(fmt.Sprintf("9m %ds", n))))
+		n += 5
+	}
+	assert.Zero(t, *asked, "a busy agent's composer is never read as an unsubmitted prompt")
+	_, status := inst.LastPromptDelivery()
+	require.Equal(t, session.PromptSentUnverified, status)
+
+	// The turn ends; the idle run starts over from here.
+	start := 30*time.Second + 2*unreachableSendSettleWindow + 5*time.Second
+	for d := start; d < start+unreachableSendSettleWindow; d += 5 * time.Second {
+		assert.False(t, fx.feedReconnected(inst, at, d, reverifyIdleRow()))
+	}
+	assert.Zero(t, *asked)
+	require.True(t, fx.feedReconnected(inst, at, start+unreachableSendSettleWindow, reverifyIdleRow()))
+	assert.Equal(t, 1, *asked)
+	_, status = inst.LastPromptDelivery()
+	assert.Equal(t, session.PromptNotDelivered, status, "sustained idleness with the draft still staged is the proof")
 }

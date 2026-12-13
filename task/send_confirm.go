@@ -168,3 +168,17 @@ func (c *SendConfirmation) ReverifyWatch() *TurnWatch {
 func BeginInstanceSendConfirmation(ctx context.Context, inst *session.Instance) *SendConfirmation {
 	return BeginSendConfirmation(ctx, instanceReadinessTarget{inst: inst})
 }
+
+// TurnChromeShown reports whether one captured frame shows the resolved agent
+// mid-turn by its own chrome, and whether the agent draws any such chrome at all
+// (known). It is the busy answer the pre-send eligibility check uses, exported
+// for the daemon's post-reconnect settlement (#8417): a staged draft may be
+// read as unsubmitted only while the agent is seen idle, never while a turn it
+// is queued behind still runs. A frame that quotes the chrome in prose reads
+// busy here, which only ever withholds that reading.
+func TurnChromeShown(content, agent string) (shown, known bool) {
+	if !turnSignaturedAgent(agent) {
+		return false, false
+	}
+	return submittedTurnContent(content, agent), true
+}
