@@ -386,7 +386,7 @@ func TestRetryPendingTabCleanup_ReapsAbandonedSpawnHandle(t *testing.T) {
 	var killCount func() int
 	var inst *Instance
 	var mockExec cmd_test.MockCmdExec
-	inst, isAlive, killCount = wedgeRaceInstance(t, agentName,
+	inst, isAlive, _ = wedgeRaceInstance(t, agentName,
 		map[string]bool{orphan: true},
 		func() { flipStarted(inst) },
 	)
