@@ -1,6 +1,7 @@
 package session
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -12,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/sachiniyer/agent-factory/session/git"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -1246,4 +1248,95 @@ func TestHookProvisionWithoutSeedClonesAsBefore(t *testing.T) {
 	assert.False(t, checked)
 	assert.Contains(t, pipe.launchScript, "--repo /remote/session/workspace")
 	assert.NotContains(t, pipe.launchScript, "--seed-worktree")
+}
+
+// The hook lane's cleanup record must persist the DERIVED seed lease branch —
+// not the raw `seedLeaseBranch` field, which is only ever assigned at restore.
+// #8264 regressed this by storing the raw field, so every live hook provision
+// that adopted a seed persisted `seed_lease_branch: ""` (dropped by omitempty);
+// after a daemon restart the rebuilt release guard compared the on-disk lease
+// against ” and could never remove it, leaving the seed declining every later
+// session handed the same workspace_seed on a persistent host — defeating the
+// adoption the lease exists to protect.
+//
+// Mirrors TestSandboxReapScriptReleasesOnlyAClaimedSeedLease's restore-record
+// case, but driven end to end through the REAL hook provision path: it runs
+// provisionHost, asserts the persisted record carries the derived branch,
+// round-trips the cleanup record through JSON (where omitempty dropped the
+// empty branch under the bug), restores a teardown-only provisioner from the
+// serialized form, and proves its release script actually removes the on-disk
+// lease the adopt wrote.
+func TestHookProvisionPersistsDerivedSeedLeaseBranchForRestartReap(t *testing.T) {
+	// A real git repo at the seed path: the restore's release fragment runs
+	// `git -C <seed> rev-parse --absolute-git-dir` against it, so the path must
+	// resolve. newSeedPipeline stubs the provision's remote steps, so this repo
+	// is NOT mutated by provisionHost — only the restored release fragment at
+	// the end touches it.
+	_, _, seed := newSeedRepo(t)
+	spec := seedPipelineSpec()
+	spec.WorkspaceSeed = seed
+	p, _ := newSeedPipeline(t, spec, "OK git@github.com:acme/widgets.git\n")
+
+	res, err := p.provisionHost()
+	require.NoError(t, err)
+	require.NotNil(t, res.Backend)
+
+	hb, ok := res.Backend.(*HookBackend)
+	require.True(t, ok, "a provision_cmd session records as a HookBackend")
+	require.NotNil(t, hb.sandbox, "the inner sandboxProvisioner is retained for teardown")
+	require.True(t, hb.sandbox.seedLeaseHeld,
+		"the OK verdict adopts the seed and claims the lease")
+
+	// THE regression assertion: the record carries the DERIVED branch (what
+	// seedLeaseBranchOf() returns from spec.Branch), not the empty in-memory
+	// field the live provision leaves — matching the sandbox lane's
+	// p.seedLeaseBranchOf() persistence in backend_sandbox.go.
+	assert.Equal(t, "siyer/w11-seed", hb.cleanup.SeedLeaseBranch,
+		"the hook lane must persist the derived branch so a restart can rebuild the release guard")
+	assert.Equal(t, seed, hb.cleanup.WorkspaceSeed)
+	assert.True(t, hb.cleanup.SeedLeaseHeld)
+
+	// Simulate a daemon restart: marshal the cleanup record and reload it. This
+	// is the round-trip omitempty used to drop the empty branch under the bug,
+	// so it is the load-bearing serialization, not a restatement.
+	data := hb.runtimeCleanupData()
+	require.NotNil(t, data, "a seeded hook provision persists a cleanup handle")
+	raw, err := json.Marshal(data)
+	require.NoError(t, err)
+	var roundTripped RuntimeCleanupData
+	require.NoError(t, json.Unmarshal(raw, &roundTripped))
+	assert.Equal(t, "siyer/w11-seed", roundTripped.Hook.SeedLeaseBranch,
+		"the serialized record carries the branch; omitempty no longer drops it")
+
+	// Rebuild a teardown-only backend exactly as a restarted daemon does.
+	backend, _, err := restoreRuntimeCleanup(spec.Title, "remote", &roundTripped)
+	require.NoError(t, err)
+	restored, ok := backend.(*HookBackend)
+	require.True(t, ok)
+	require.NotNil(t, restored.sandbox, "the restored backend retains the inner provisioner")
+	// The restored spec has NO Branch/RestoreBranch (the rebuild carries only
+	// identity fields), so the branch must come from the persisted record. With
+	// the bug this returned "" — the exact empty the release guard compared
+	// against and could never satisfy.
+	assert.Equal(t, "siyer/w11-seed", restored.sandbox.seedLeaseBranchOf(),
+		"the restored provisioner re-derives the branch the lease names from the persisted record")
+
+	// Plant the on-disk lease the adopt wrote on the provisioned host, content
+	// exactly as the adopt's `printf '%s\n' <branch>` leaves it. The release
+	// guard must content-match THIS session's branch and remove it — the
+	// end-to-end behavior the empty-branch regression broke.
+	gd := gitIn(t, seed, "rev-parse", "--absolute-git-dir")
+	lease := filepath.Join(gd, git.SeedLeaseFileName)
+	require.NoError(t, os.WriteFile(lease, []byte("siyer/w11-seed\n"), 0o644))
+
+	script := restored.sandbox.seedLeaseReleaseScript()
+	require.NotEmpty(t, script, "a held lease and a seed path produce a release fragment")
+	// The fragment starts with `;` — it is designed to follow the reap's rm of
+	// the session dir (see backend_sandbox_reap.go's removeAndConfirm), so a
+	// leading `true` stands in for the command that precedes it in production.
+	out, runErr := exec.Command("sh", "-c", "true "+script).CombinedOutput()
+	require.NoError(t, runErr, "release script exited non-zero: %s", out)
+	assert.NoFileExists(t, lease,
+		"the restored release guard matches the lease to this session's branch and removes it — "+
+			"the seed is free for the next session handed this workspace_seed")
 }

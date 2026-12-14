@@ -434,7 +434,13 @@ func (p *hookProvisioner) provisionHost() (ProvisionResult, error) {
 		// leaves the SEED's lease declining every later session forever.
 		hb.cleanup.WorkspaceSeed = sp.spec.WorkspaceSeed
 		hb.cleanup.SeedLeaseHeld = sp.seedLeaseHeld
-		hb.cleanup.SeedLeaseBranch = sp.seedLeaseBranch
+		// seedLeaseBranchOf(), not the raw seedLeaseBranch field: the field is
+		// only ever populated at restore (#8262), so a LIVE hook provision
+		// leaves it empty — persisting it here would drop the branch (omitempty
+		// hides the loss), and the post-restart release guard rebuilt from ""
+		// could never match the on-disk lease. The sandbox lane persists the
+		// derived value for the same reason (backend_sandbox.go).
+		hb.cleanup.SeedLeaseBranch = sp.seedLeaseBranchOf()
 		if sp.account != nil {
 			// The account workspace's half of the same record (#5571 hook
 			// lane): restore rebuilds the write-back channel and re-reads
