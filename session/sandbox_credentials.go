@@ -251,6 +251,38 @@ var (
 	hookProbeRetryPause = 250 * time.Millisecond
 )
 
+// hookProbeResolveBudget bounds each repo-config resolve attempt under
+// hookUsesProvisionCmd. The unbounded ResolveConfigForRepo/RepoFromPath run git
+// and the config-file reads under context.Background() (config/repo.go:
+// RepoFromPathContext's contract), so a wedged git never returns and the
+// classify-and-retry loop in resolveHookProvisionCmd never engages — it only
+// classifies errors a call RETURNS. The bounded variants turn a stall into
+// context.DeadlineExceeded, which ResolveWentUnanswered classifies as
+// unanswered, so the retry loop reaches its intended loud-degrade path.
+// Mirrors the daemon-side twin's hookRepoProbeBudget
+// (daemon/push_credential.go); the two gates must classify identically, so the
+// budget matches. No session caller of the probe carries a request context —
+// the create/replacement paths that reach mintForProvision are ctx-free — so
+// context.Background() bounds each attempt on its own, the same contract
+// daemon/project_identity.go's projectRepoProbeBudget offers.
+var hookProbeResolveBudget = 2 * time.Second
+
+// resolveHookRepoConfig is resolveRepoConfig bounded by hookProbeResolveBudget,
+// so a wedged git under a stalled mount turns into context.DeadlineExceeded
+// rather than hanging the hook provision_cmd probe forever. resolveRepoConfig
+// stays unbounded for the runtime/admission paths that retain its full error
+// contract; only the probe that feeds the mint's classify-and-retry loop is
+// bounded, matching its daemon-side twin (repoConfigFor).
+func resolveHookRepoConfig(repoRoot string) (*config.ResolvedConfig, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), hookProbeResolveBudget)
+	defer cancel()
+	repo, err := config.RepoFromPathContext(ctx, repoRoot)
+	if err != nil {
+		return nil, err
+	}
+	return config.ResolveConfigForRepoContext(ctx, repo)
+}
+
 // hookUsesProvisionCmd reports whether a BackendHook provision will run the
 // remote_hooks provision_cmd contract — the only hook form whose workspace af
 // provisions, so the only one a callback can be injected into. A repo config
@@ -264,7 +296,7 @@ var (
 // without a callback or push seam. A var so a test can place hook creates
 // without files.
 var hookUsesProvisionCmd = func(repoRoot string) (bool, error) {
-	return resolveHookProvisionCmd(repoRoot, resolveRepoConfig)
+	return resolveHookProvisionCmd(repoRoot, resolveHookRepoConfig)
 }
 
 // resolveHookProvisionCmd is the retry-and-classify loop behind

@@ -126,7 +126,7 @@ func (m *Manager) createSession(ctx context.Context, req CreateSessionRequest) (
 	// before the reservation's mutations; whatever the licence reads, the
 	// verdict stamps the row.
 	if verdict, applies := m.hookVerdictForSandboxCreate(req, dispatchRepo.WorkspacePath()); applies {
-		if verdict != nil && hookPushLicenceForRoot(dispatchRepo.WorkspacePath()) {
+		if verdict != nil && hookPushLicenceForRoot(context.Background(), dispatchRepo.WorkspacePath()) {
 			return session.InstanceData{}, verdict
 		}
 		req.creatorPushEligible = verdict == nil
