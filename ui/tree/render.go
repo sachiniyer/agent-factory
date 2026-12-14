@@ -124,6 +124,31 @@ func retainedArchiveLocation(warning string) string {
 	return strings.TrimSpace(rest[:end])
 }
 
+// AttentionShown reports whether the row's status slot draws the attention
+// mark — the predicate Render paints the "!" from (#5461). Exported so the
+// Sessions header's "need attention" count and the "!" dismiss verb's hint
+// answer the same question the mark does, rather than growing their own copy
+// of the rule: the request paints only where the row reads as live — Ready or
+// working, a busy-masked in-flight op included — and never over a committed
+// kill's own state. The guard mirrors the web's hasAttention
+// (web/src/status.ts): the daemon clears the request on Lost/Dead/Archived/
+// LimitReached, and this keeps a stale projection from painting it over those
+// glyphs.
+func AttentionShown(i *session.Instance) bool {
+	if i == nil || i.Attention() == nil {
+		return false
+	}
+	op := i.GetInFlightOp()
+	if i.KillPendingSnapshot() != nil && op == session.OpNone {
+		return false
+	}
+	switch i.GetLiveness() {
+	case session.LiveReady, session.LiveRunning, session.LivenessUnset:
+		return true
+	}
+	return op != session.OpNone
+}
+
 // Render renders an instance row. expanded selects the ▾/▸ tree arrow; a
 // non-expandable instance (see Expandable) renders a blank arrow cell so its
 // title stays aligned with its siblings.
@@ -183,22 +208,15 @@ func (r *InstanceRenderer) Render(i *session.Instance, _ int, selected bool, has
 	// dot; every working/busy state renders blankIcon so the columns stay aligned.
 	liveness := i.GetLiveness()
 	op := i.GetInFlightOp()
-	// The agent's attention request (#5461). The guard mirrors the web's
-	// hasAttention (web/src/status.ts): the request paints only where the row
-	// reads as live — Ready or working, a busy-masked in-flight op included — so
-	// a stale projection cannot put it over a dead/lost/archived/limit glyph.
-	// The daemon clears the request on those states; this covers a projection
-	// that has not caught up.
+	// The agent's attention request (#5461): AttentionShown is the predicate —
+	// the mark paints only where the row reads as live (the liveness guard lives
+	// there so the header count and the "!" verb's hint share it).
 	att := i.Attention()
 	// A committed kill's own state stands in for the liveness it outdates (#8381).
 	// An op on the row is newer still, so it draws as any op does.
 	killPending := i.KillPendingSnapshot()
 	showKill := killPending != nil && op == session.OpNone
-	showAttention := att != nil && !showKill &&
-		(op != session.OpNone ||
-			liveness == session.LiveReady ||
-			liveness == session.LiveRunning ||
-			liveness == session.LivenessUnset)
+	showAttention := AttentionShown(i)
 	attentionText := ""
 	if showAttention {
 		attentionText = "needs attention"

@@ -350,6 +350,7 @@ func (h helpTypeGeneral) toContentWidth(contentWidth int) string {
 			{helpKey(keys.KeyArchive), "Archive locally · sandboxes publish work first"},
 			{helpKey(keys.KeyRestore), "Restore · reconnect or recover; absent sandboxes use last push"},
 			{helpKey(keys.KeyLimitRetry), "Retry a usage limit or inspected handoff"},
+			{helpKey(keys.KeyDismissAttention), "Dismiss an attention request"},
 			{navKeys, "Select a session"},
 			{helpKey(keys.KeyEnter), "Type in the pane · all keys go to that pane"},
 			{helpKey(keys.KeyExitInteractive), "Return to navigation"},

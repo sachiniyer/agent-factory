@@ -213,6 +213,25 @@ const (
 	// (`af projects rebind`, made reachable without leaving the TUI). Fixed:
 	// it is a picker-internal verb like D, not a global binding.
 	KeyRebindProject
+
+	// KeyDismissAttention clears the selected row's attention request — the
+	// TUI's answer to the × on the web's session-header Attention chip and to
+	// `af sessions attention --clear` (#8449 TP-1).
+	//
+	// "!" because it IS the mark: the row's status slot draws AttentionIcon
+	// ("! ") while the request stands, so pressing the glyph clears the glyph
+	// — the dismiss affordance sits on the thing it dismisses, the way the
+	// web's × rides the chip itself. No letter could teach that mapping, and
+	// punctuation defaults are established (?, /, ,, [, ], <, >). It is a
+	// shifted key like ? and the mutating capitals (D/E/F/R/S/C), so an
+	// incidental bump cannot retire an agent's request. It collides with no
+	// default, and it is NOT in reservedKeys: a [keys] table may still bind
+	// the bang elsewhere or move dismiss_attention off it.
+	//
+	// Appended at the end of this iota block for the same reason
+	// KeyConfigAgent was — inserting mid-block renumbers every KeyName after
+	// it.
+	KeyDismissAttention
 )
 
 // spec is one action's canonical binding definition: its default keys, help
@@ -272,6 +291,9 @@ var specs = []spec{
 	// retired key a NEW meaning is worse than leaving it dead — it silently
 	// converts stale muscle memory into an unintended agent swap.
 	{name: KeyHandoff, configKey: "handoff", keys: []string{"F"}, desc: "hand off", dispatch: true},
+	// "!" for the mark the row already shows — see the KeyName comment for why
+	// the glyph itself is the dismiss key.
+	{name: KeyDismissAttention, configKey: "dismiss_attention", keys: []string{"!"}, desc: "dismiss attention", dispatch: true},
 	{name: KeyHelp, configKey: "help", keys: []string{"?"}, desc: "help", dispatch: true},
 	{name: KeyQuit, configKey: "quit", keys: []string{"q"}, desc: "quit", dispatch: true},
 	{name: KeyErrorDetails, configKey: "error_details", keys: []string{"E"}, desc: "details", dispatch: true},

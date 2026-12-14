@@ -2765,15 +2765,15 @@ af sessions attach <title>
 Ask the user for attention, or clear the request
 
 Mark a session as needing the user. The web rail shows a blinking yellow
-dot on the row, and the reason in the row tooltip.
+dot on the row (the TUI draws "!"), and the reason in the row tooltip.
 
 Agents run this with --self only when they are blocked on a decision or
 question that only the user can answer, as the last step before they stop.
 They do not run it when a task has simply finished.
 
-The request clears when the user submits a line in the agent pane, dismisses
-it from the session header in the web UI, or when the agent starts work again
-after it went idle.
+The request clears when the user submits a line in the agent pane, presses !
+on the row in the TUI, dismisses it from the session header in the web UI, or
+when the agent starts work again after it went idle.
 --clear removes it now.
 
 ```

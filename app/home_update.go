@@ -334,6 +334,8 @@ func (m *home) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m.handleRebindConflictSnapshot(msg)
 	case limitRetriedMsg:
 		return m.handleLimitRetried(msg)
+	case attentionDismissedMsg:
+		return m.handleAttentionDismissed(msg)
 	case handoffDeliveryConfirmedMsg:
 		return m.handleHandoffDeliveryConfirmed(msg)
 	case configAgentSpawnedMsg:
