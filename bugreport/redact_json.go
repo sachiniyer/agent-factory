@@ -379,6 +379,18 @@ var sensitiveJSONKeys = map[string]bool{
 	// instance id like id, classified verbatim in verbatimInstanceFields), and
 	// this key match is exact so "parent" does not touch "parent_id".
 	"parent": true, "report_to": true,
+	// last_cause and remedy are the pending-kill tombstone's two free-text
+	// fields (#8381). redactInstanceData blanks both — LastCause is the last
+	// teardown error, whose ssh error text names the internal host, user, port
+	// and can carry a key path; Remedy is built by KillForgetRemedy, which
+	// embeds the session title and --repo <repoPath> inside a shell command.
+	// A record the typed decode rejects must ship neither: the same
+	// operator-private infrastructure detail the accepted record has blanked.
+	// State, Since and Failures stay — they are the bounded enum, the age and
+	// the count triage reads, and like every structural field above they are
+	// absent from this map so the key-driven walk passes them through
+	// unchanged (then the residual text scrub runs over them harmlessly).
+	"last_cause": true, "remedy": true,
 }
 
 // redactUnknownJSON recursively rebuilds a decoded JSON value, blanking any

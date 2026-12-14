@@ -199,8 +199,8 @@ func TestRedactInstancesFallbackRedactsPushMode(t *testing.T) {
 
 // TestRedactInstancesFallbackRedactsAllNewFields is the comprehensive guard: a
 // single record that fails the typed decode and carries every field the #5571
-// workstream, #5189, #5105, #5459, #7469, and #8235 added typed redactions for.
-// Each field uses a distinct sentinel so a surviving value pinpoints exactly
+// workstream, #5189, #5105, #5459, #7469, #8235, and #8381 added typed redactions
+// for. Each field uses a distinct sentinel so a surviving value pinpoints exactly
 // which key leaked. Negative controls (worktree_path, title, path) are redacted
 // too, proving the fallback arm itself ran and the leak was the missing-key set.
 func TestRedactInstancesFallbackRedactsAllNewFields(t *testing.T) {
@@ -236,7 +236,14 @@ func TestRedactInstancesFallbackRedactsAllNewFields(t *testing.T) {
 		"runtime_server_pid": 1234,
 		"parent": "ZZPARENTZZ",
 		"report_to": "ZZREPORTTOZZ",
-		"parent_id": "par-1"
+		"parent_id": "par-1",
+		"kill_pending": {
+			"state": "failing",
+			"failures": 3,
+			"since": "2026-12-01T10:00:00Z",
+			"last_cause": "ssh: connect to host ZZKILLHOSTZZ port 2222: connection refused (ZZKILLUSRZZ@ZZKILLBOXZZ:~/.ssh/ZZKILLKEYZZ)",
+			"remedy": "once you have confirmed its sandbox is gone, run af sessions kill --repo /srv/ZZKILLREPOZZ --forget-record -- ZZKILLTITLEZZ to drop af's record"
+		}
 	}]`)
 	out := string(r.redactInstancesJSON(raw))
 	// Every sentinel that should be redacted — the new fields plus the
@@ -253,8 +260,10 @@ func TestRedactInstancesFallbackRedactsAllNewFields(t *testing.T) {
 		"ZZPATHZZ",                        // path, a negative control already in the map
 		"ZZREPOZZ",                        // repo_path, a negative control already in the map
 		"ZZSOCKETDIRZZ", "ZZSOCKETLANEZZ", // runtime_server_socket (#7469)
-		"ZZPARENTZZ",   // parent — resolved parent session title (#8235 PR 3)
-		"ZZREPORTTOZZ", // report_to — mail address / session title (#8235 PR 3)
+		"ZZPARENTZZ",                                                // parent — resolved parent session title (#8235 PR 3)
+		"ZZREPORTTOZZ",                                              // report_to — mail address / session title (#8235 PR 3)
+		"ZZKILLHOSTZZ", "ZZKILLUSRZZ", "ZZKILLBOXZZ", "ZZKILLKEYZZ", // kill_pending.last_cause (#8381)
+		"ZZKILLREPOZZ", "ZZKILLTITLEZZ", // kill_pending.remedy (#8381)
 	} {
 		if strings.Contains(out, leak) {
 			t.Errorf("fallback path leaked %q:\n%s", leak, out)
@@ -268,10 +277,15 @@ func TestRedactInstancesFallbackRedactsAllNewFields(t *testing.T) {
 	// does not touch on the typed path, so it survives here too. parent_id stays
 	// — it is a minted instance id like id, classified verbatim in
 	// verbatimInstanceFields, and sensitiveJSONKeys matches "parent" exactly so
-	// "parent_id" is untouched (#8235 PR 3).
+	// "parent_id" is untouched (#8235 PR 3). kill_pending's state/failures/since
+	// stay — they are the bounded enum, the count, and the age the typed path
+	// keeps (#8381); only last_cause and remedy are blanked, matching
+	// redactInstanceData.
 	for _, keep := range []string{"leg-1", "feature/test", "tab-1", "1234",
 		`"runtime_server_socket"`,
-		`"parent_id": "par-1"`} {
+		`"parent_id": "par-1"`,
+		`"kill_pending"`,
+		`"state": "failing"`, `"failures": 3`, `"since": "2026-12-01T10:00:00Z"`} {
 		if !strings.Contains(out, keep) {
 			t.Errorf("fallback dropped safe structural field %q:\n%s", keep, out)
 		}
@@ -437,5 +451,75 @@ func TestRedactInstancesFallbackRedactsReportToHuman(t *testing.T) {
 	// the fallback must match.
 	if _, ok := r.titles["human"]; ok {
 		t.Errorf("fallback registered \"human\" as a title — it is a reserved literal, not user text; titles=%v", r.titles)
+	}
+}
+
+// TestRedactInstancesFallbackRedactsKillPending is the #8381 fallback guard for
+// the pending-kill tombstone's two free-text fields. Commit 81f1688e added
+// InstanceData.KillPending (wire key "kill_pending") and redacted
+// KillPending.LastCause and KillPending.Remedy on the typed path
+// (redactInstanceData blanks both), but never mirrored their wire keys
+// "last_cause" and "remedy" into sensitiveJSONKeys. A record that fails the
+// typed decode (here `status` is a string) shipped both verbatim — LastCause is
+// the last teardown error whose ssh error text names the internal host, user,
+// port, and can carry a key path; Remedy is built by KillForgetRemedy, which
+// embeds the session title and --repo <repoPath> inside a shell command —
+// strictly less private than the identical record the typed decode accepts.
+// State, Failures, and Since stay on both paths (bounded enum, count, age).
+func TestRedactInstancesFallbackRedactsKillPending(t *testing.T) {
+	r := &redactor{}
+	raw := json.RawMessage(`[{
+		"id": "leg-1",
+		"status": "legacy-string-status",
+		"title": "ZZTITLEZZ",
+		"kill_pending": {
+			"state": "failing",
+			"failures": 3,
+			"since": "2026-12-01T10:00:00Z",
+			"last_cause": "ssh: connect to host ZZKILLHOSTZZ port 2222: connection refused (ZZKILLUSRZZ@ZZKILLBOXZZ:~/.ssh/ZZKILLKEYZZ)",
+			"remedy": "once you have confirmed its sandbox is gone, run af sessions kill --repo /srv/ZZKILLREPOZZ --forget-record -- ZZKILLTITLEZZ to drop af's record"
+		}
+	}]`)
+	out := string(r.redactInstancesJSON(raw))
+	// Every sensitive sentinel inside last_cause and remedy must be gone: the
+	// internal host, the username, the ssh key path, the repo path, and the
+	// session title the remedy embeds.
+	for _, leak := range []string{
+		"ZZKILLHOSTZZ", "ZZKILLUSRZZ", "ZZKILLBOXZZ", "ZZKILLKEYZZ",
+		"ZZKILLREPOZZ", "ZZKILLTITLEZZ",
+	} {
+		if strings.Contains(out, leak) {
+			t.Errorf("fallback path leaked %q from kill_pending:\n%s", leak, out)
+		}
+	}
+	// title is redacted (negative control proving the fallback arm ran).
+	if strings.Contains(out, "ZZTITLEZZ") {
+		t.Errorf("fallback path leaked the title sentinel:\n%s", out)
+	}
+	// The last_cause and remedy keys survive (with redacted values) so triage
+	// still sees the kill had a cause and a remedy.
+	for _, key := range []string{`"last_cause"`, `"remedy"`, `"kill_pending"`} {
+		if !strings.Contains(out, key) {
+			t.Errorf("fallback dropped the key %s — the marker should keep it for triage:\n%s", key, out)
+		}
+	}
+	// The structural fields the typed path keeps survive here too: state is the
+	// bounded KillPending* enum, failures is the consecutive-failure count, and
+	// since is the recorded age — all three are absent from sensitiveJSONKeys,
+	// so the key-driven walk passes them through unchanged, exactly as
+	// redactInstanceData leaves KillPending.State/Since/Failures intact.
+	for _, keep := range []string{
+		`"state": "failing"`, `"failures": 3`, `"since": "2026-12-01T10:00:00Z"`,
+	} {
+		if !strings.Contains(out, keep) {
+			t.Errorf("fallback dropped safe kill_pending structural field %q:\n%s", keep, out)
+		}
+	}
+	// The redaction marker is present.
+	if !strings.Contains(out, redactedMarker) {
+		t.Errorf("expected the redaction marker on the fallback path:\n%s", out)
+	}
+	if !strings.Contains(out, "leg-1") || !strings.Contains(out, "legacy-string-status") {
+		t.Errorf("fallback dropped safe structural fields:\n%s", out)
 	}
 }
