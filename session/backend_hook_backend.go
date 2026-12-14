@@ -557,13 +557,15 @@ type hookProvisioner struct {
 	endpoint *AgentServerEndpoint
 
 	// Reap memoizes only an attempt that COMPLETED — a success or a delete_cmd that
-	// ANSWERED with an error. A TIMEOUT deliberately does NOT latch: it leaves the
-	// remote workspace state unknown, so the daemon must retain the record and
-	// actually re-run delete_cmd on its next poll. sync.Once cannot express that
-	// conditional latch — it latched the timeout too, so the second reap skipped the
-	// closure and returned nil (reapErr was a per-call local), the record was
-	// deleted, and the sandbox leaked exactly one poll later (#2529), the same
-	// #2063-review defect docker and ssh already fixed this way.
+	// ANSWERED with an error. A TIMEOUT, a SIGNAL DEATH (an externally killed
+	// delete_cmd — OOM, cgroup eviction, operator kill), or a NEVER-SPAWNED
+	// delete_cmd deliberately does NOT latch: it leaves the remote workspace state
+	// unknown, so the daemon must retain the record and actually re-run delete_cmd
+	// on its next poll. sync.Once cannot express that conditional latch — it
+	// latched the timeout too, so the second reap skipped the closure and returned
+	// nil (reapErr was a per-call local), the record was deleted, and the sandbox
+	// leaked exactly one poll later (#2529), the same #2063-review defect docker
+	// and ssh already fixed this way.
 	reapMu  sync.Mutex
 	reaped  bool
 	reapErr error
@@ -716,9 +718,11 @@ func (p *hookProvisioner) launch() (*AgentServerEndpoint, error) {
 //
 // It memoizes CONDITIONALLY (reapMu + reaped, not sync.Once): a success or a
 // delete_cmd that ANSWERED with an error latches, collapsing repeated Kill retries
-// to one delete_cmd. A TIMEOUT does NOT latch — the reap did not complete, so the
-// daemon must re-run delete_cmd on its next poll rather than see a cached nil and
-// delete the record (#2529, the #2063-review defect docker/ssh fixed the same way).
+// to one delete_cmd. A TIMEOUT or a SIGNAL DEATH (an externally killed delete_cmd —
+// OOM, cgroup eviction, operator kill) does NOT latch — the reap did not complete,
+// so the daemon must re-run delete_cmd on its next poll rather than see a cached nil
+// and delete the record (#2529, the #2063-review defect docker/ssh fixed the same
+// way).
 //
 // This is best-effort by contract: it may be called for a sandbox that was never
 // fully built, so delete_cmd must tolerate a slug it cannot find (documented in
@@ -787,6 +791,29 @@ func (p *hookProvisioner) reap() error {
 	// *fs.PathError (not *exec.Error), so discriminating on *exec.Error would read
 	// "never spawned" as "spawned and answered" and fire the known-state latch.
 	if cmd == nil || cmd.Process == nil {
+		reapErr = fmt.Errorf("%w: %w", ErrWorkspaceStateUnknown, reapErr)
+		if p.reapLogged.first(reapErr.Error()) {
+			log.ErrorLog.Printf("%s", p.orphanWarning(reapErr))
+		}
+		return reapErr
+	}
+	// A SIGNAL death of any provenance is a mid-flight kill: the spawn succeeded
+	// (it cleared the never-spawned guard above) but delete_cmd never reached its
+	// own exit, so the reap did not complete and the remote workspace's state is
+	// UNKNOWN. The deadline arm above handles the daemon's OWN SIGKILL (os/exec
+	// surfaces a deadline kill as a bare "signal: killed", and runHookScriptUnder
+	// wraps it with context.DeadlineExceeded); this arm catches the deadline-free
+	// signal death an EXTERNAL killer leaves behind — the host OOM killer, a cgroup
+	// eviction, or an operator's `kill` before hookDeleteTimeout expires. With
+	// ctx.Err() nil, that wrap does not fire, so the bare *exec.ExitError
+	// ("signal: killed", ProcessState.Exited() == false) would reach the latch
+	// below and be classified as "answered" — proof of NOTHING misread as a
+	// known-state teardown. Same unknown-state class, same no-latch contract:
+	// wrap ErrWorkspaceStateUnknown (retain the record), do NOT latch so the
+	// kill-retry loop re-runs delete_cmd — the same #2529 defect on the provenance
+	// it missed. Mirrors docker's reap (d3db6370, PR #7938) and the
+	// ProcessState.Exited() discriminator runHookScriptUnder already relies on.
+	if cmd.ProcessState != nil && !cmd.ProcessState.Exited() {
 		reapErr = fmt.Errorf("%w: %w", ErrWorkspaceStateUnknown, reapErr)
 		if p.reapLogged.first(reapErr.Error()) {
 			log.ErrorLog.Printf("%s", p.orphanWarning(reapErr))
