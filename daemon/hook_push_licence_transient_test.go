@@ -49,7 +49,7 @@ func TestHookPushLicenceForRoot_RetriesAnUnansweredProbeAndSucceeds(t *testing.T
 	t.Cleanup(func() { repoConfigFor = prev })
 
 	calls := 0
-	repoConfigFor = func(string) (*config.ResolvedConfig, error) {
+	repoConfigFor = func(context.Context, string) (*config.ResolvedConfig, error) {
 		calls++
 		if calls < 3 {
 			return nil, hookPushProbeUnanswered("git rev-parse timed out")
@@ -59,7 +59,7 @@ func TestHookPushLicenceForRoot_RetriesAnUnansweredProbeAndSucceeds(t *testing.T
 		}}, nil
 	}
 
-	assert.True(t, hookPushLicenceForRoot("/repo"), "the retry must surface the eventual answer")
+	assert.True(t, hookPushLicenceForRoot(context.Background(), "/repo"), "the retry must surface the eventual answer")
 	assert.Equal(t, 3, calls, "two unanswered attempts were retried before the third succeeded")
 }
 
@@ -74,12 +74,12 @@ func TestHookPushLicenceForRoot_FailsClosedOnPersistentUnanswered(t *testing.T) 
 	t.Cleanup(func() { repoConfigFor = prev })
 
 	calls := 0
-	repoConfigFor = func(string) (*config.ResolvedConfig, error) {
+	repoConfigFor = func(context.Context, string) (*config.ResolvedConfig, error) {
 		calls++
 		return nil, hookPushProbeUnanswered("git was killed")
 	}
 
-	assert.False(t, hookPushLicenceForRoot("/repo"),
+	assert.False(t, hookPushLicenceForRoot(context.Background(), "/repo"),
 		"persistent unknown must fail closed — no token without confirmed authorization")
 	assert.Equal(t, 3, calls, "the retry budget was exhausted")
 }
@@ -94,12 +94,12 @@ func TestHookPushLicenceForRoot_AnsweredFailureIsFinal(t *testing.T) {
 	t.Cleanup(func() { repoConfigFor = prev })
 
 	calls := 0
-	repoConfigFor = func(string) (*config.ResolvedConfig, error) {
+	repoConfigFor = func(context.Context, string) (*config.ResolvedConfig, error) {
 		calls++
 		return nil, hookPushAnsweredFailure("not a git repository")
 	}
 
-	assert.False(t, hookPushLicenceForRoot("/repo"))
+	assert.False(t, hookPushLicenceForRoot(context.Background(), "/repo"))
 	assert.Equal(t, 1, calls, "answered failures must not be retried")
 }
 
@@ -112,14 +112,14 @@ func TestHookPushLicenceForRoot_AnsweredTrueOptInIsFinal(t *testing.T) {
 	t.Cleanup(func() { repoConfigFor = prev })
 
 	calls := 0
-	repoConfigFor = func(string) (*config.ResolvedConfig, error) {
+	repoConfigFor = func(context.Context, string) (*config.ResolvedConfig, error) {
 		calls++
 		return &config.ResolvedConfig{Config: config.Config{
 			HookCredentials: config.HookCredentialsConfig{Push: true},
 		}}, nil
 	}
 
-	assert.True(t, hookPushLicenceForRoot("/repo"))
+	assert.True(t, hookPushLicenceForRoot(context.Background(), "/repo"))
 	assert.Equal(t, 1, calls)
 }
 
@@ -132,14 +132,14 @@ func TestHookPushLicenceForRoot_AnsweredFalseOptInIsFinal(t *testing.T) {
 	t.Cleanup(func() { repoConfigFor = prev })
 
 	calls := 0
-	repoConfigFor = func(string) (*config.ResolvedConfig, error) {
+	repoConfigFor = func(context.Context, string) (*config.ResolvedConfig, error) {
 		calls++
 		return &config.ResolvedConfig{Config: config.Config{
 			HookCredentials: config.HookCredentialsConfig{Push: false},
 		}}, nil
 	}
 
-	assert.False(t, hookPushLicenceForRoot("/repo"))
+	assert.False(t, hookPushLicenceForRoot(context.Background(), "/repo"))
 	assert.Equal(t, 1, calls)
 }
 
@@ -153,13 +153,13 @@ func TestHookPushLicenceForRoot_EmptyRootIsFalseWithoutProbing(t *testing.T) {
 	t.Cleanup(func() { repoConfigFor = prev })
 
 	calls := 0
-	repoConfigFor = func(string) (*config.ResolvedConfig, error) {
+	repoConfigFor = func(context.Context, string) (*config.ResolvedConfig, error) {
 		calls++
 		return nil, nil
 	}
 
-	assert.False(t, hookPushLicenceForRoot(""))
-	assert.False(t, hookPushLicenceForRoot("   "))
+	assert.False(t, hookPushLicenceForRoot(context.Background(), ""))
+	assert.False(t, hookPushLicenceForRoot(context.Background(), "   "))
 	assert.Equal(t, 0, calls, "an empty root must not probe")
 }
 
@@ -174,7 +174,7 @@ func TestHookPushLicenceForRoot_UsesSameClassificationAsSession(t *testing.T) {
 	t.Cleanup(func() { repoConfigFor = prev })
 
 	calls := 0
-	repoConfigFor = func(string) (*config.ResolvedConfig, error) {
+	repoConfigFor = func(context.Context, string) (*config.ResolvedConfig, error) {
 		calls++
 		if calls < 2 {
 			return nil, context_DeadlineExceeded()
@@ -184,7 +184,7 @@ func TestHookPushLicenceForRoot_UsesSameClassificationAsSession(t *testing.T) {
 		}}, nil
 	}
 
-	require.True(t, hookPushLicenceForRoot("/repo"),
+	require.True(t, hookPushLicenceForRoot(context.Background(), "/repo"),
 		"a deadline-exceeded probe is unanswered — it must be retried, not collapsed into false")
 	assert.Equal(t, 2, calls)
 }

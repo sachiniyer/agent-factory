@@ -213,7 +213,7 @@ func (m *Manager) pushEligible(inst *session.Instance) bool {
 		return false
 	}
 	placement, ok := instancePushPlacement(inst)
-	return ok && m.placementLicensed(inst, placement, backend)
+	return ok && m.placementLicensed(context.Background(), inst, placement, backend)
 }
 
 const refuseCredentialedHookCreateText = "this project lends its provision_cmd hook sandboxes GitHub push credentials (hook_credentials.push), and a session that could not itself be lent them — one without push credentials, or on a machine af won't trust with them — cannot create one; dispatch the lane from the operator's own session or an eligible one"

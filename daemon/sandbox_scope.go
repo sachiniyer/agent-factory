@@ -484,7 +484,7 @@ func (s *controlServer) createSessionScoped(ctx context.Context, req CreateSessi
 		// operator's own rules would not lend to must not launder that
 		// authority through a session it creates and then prompts.
 		if verdict, applies := s.manager.hookVerdictForSandboxCreate(req, proj.path); applies {
-			if verdict != nil && hookPushLicenceForRoot(proj.path) {
+			if verdict != nil && hookPushLicenceForRoot(ctx, proj.path) {
 				return verdict
 			}
 			req.creatorPushEligible = verdict == nil

@@ -30,7 +30,7 @@ import (
 func (pf *pushFixture) licenseHooks(t *testing.T, push bool) {
 	t.Helper()
 	prev := repoConfigFor
-	repoConfigFor = func(string) (*config.ResolvedConfig, error) {
+	repoConfigFor = func(context.Context, string) (*config.ResolvedConfig, error) {
 		return &config.ResolvedConfig{Config: config.Config{
 			HookCredentials: config.HookCredentialsConfig{Push: push},
 		}}, nil
