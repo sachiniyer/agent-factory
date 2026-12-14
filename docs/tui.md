@@ -145,6 +145,11 @@ For a named long-running command or a web preview with a URL/port, use
 </figure>
 
 - **`c`** retries a session that's parked on a [usage limit](usage-limits.md).
+- **`!`** dismisses the selected session's request for your attention — the
+  same `!` the row's status slot paints while the request stands. It clears
+  exactly the request shown, so a newer `af sessions attention` call survives
+  it. While any live session is asking, the **Sessions** header counts them
+  ("· N need attention"); inside a pane, the count moves to the status bar.
 - **`s`** opens the selected tab as a workspace pane; **`S`** commits an
   active preview as another pane.
 - **`Left`** / **`Right`** move focus between open workspace panes when a pane

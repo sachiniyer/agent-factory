@@ -646,7 +646,7 @@
       "title": "Ask the user for attention",
       "tui": {
         "status": "yes",
-        "pointer": "ui/tree/render.go attentionIcon/showAttention/attentionText — a static ! in the theme attention role replaces the status glyph on live rows, and 'needs attention: <reason>' leads the row detail; the row reads the same Instance.Attention projection the web rail reads"
+        "pointer": "ui/tree/render.go attentionIcon/AttentionShown/attentionText — a static ! in the theme attention role replaces the status glyph on live rows, and 'needs attention: <reason>' leads the row detail; the row reads the same Instance.Attention projection the web rail reads. `!` (keys.KeyDismissAttention → app/handle_attention.go handleDismissAttention) sends the keyed clear — daemon.SetAttentionRequest{clear, set_at} — the web chip ×'s exact contract. The fleet count (#8449 TP-4) rides the Sessions header in navigation mode and the status bar in interactive mode (ui/sidebar_render.go renderHeader, ui/menu.go attentionCount, app/scroll_ownership.go syncAttentionHint)."
       },
       "web": {
         "status": "yes",
@@ -658,7 +658,7 @@
       },
       "verdict": "parity",
       "issue": "#5461",
-      "notes": "Agents set it with `af sessions attention --self`, as the af skill teaches. Closed by the TUI half of #5461: the rail row paints a static bang in theme.Roles().Attention (the TUI has no animation, #1766) where the web blinks its dot, guards on the same live-only predicate the web's hasAttention applies, and leads the detail with the reason — outranking the ordinary idle detail, yielding to unreachable/restore reports, collapsed to glyph-only on unselected rows like the web's tooltip model. Clear rules stay daemon-owned and surface-agnostic: a submitted line on the agent pane (daemon/attention.go attentionClearingBinding wraps every client's PTY write path), the dismiss control in the web session header (web/src/components.ts terminalChrome), or a Running edge after the agent went idle (session/attention.go noteAttentionLivenessLocked)."
+      "notes": "Agents set it with `af sessions attention --self`, as the af skill teaches. Closed by the TUI half of #5461: the rail row paints a static bang in theme.Roles().Attention (the TUI has no animation, #1766) where the web blinks its dot, guards on the same live-only predicate the web's hasAttention applies — exported as tree.AttentionShown so the mark, the dismiss hint, and the fleet count share one rule — and leads the detail with the reason — outranking the ordinary idle detail, yielding to unreachable/restore reports, collapsed to glyph-only on unselected rows like the web's tooltip model. Clear rules stay daemon-owned and surface-agnostic: a submitted line on the agent pane (daemon/attention.go attentionClearingBinding wraps every client's PTY write path), `!` on the TUI row or the dismiss control in the web session header (web/src/components.ts terminalChrome) — both keyed to the request shown — or a Running edge after the agent went idle (session/attention.go noteAttentionLivenessLocked)."
     },
     {
       "id": "project.color",
@@ -2095,6 +2095,7 @@
       "collapse": "tui.navigation",
       "config_agent": "config-agent",
       "config_editor": "config.write",
+      "dismiss_attention": "session.attention",
       "down": "tui.navigation",
       "error_details": "tui.navigation",
       "expand": "tui.navigation",
@@ -2552,7 +2553,12 @@
       "SetAttentionRequest": {
         "cli": {
           "set_at": {
-            "ok": "The CLI clears whatever request is current: `af sessions attention --clear` is an explicit ask to remove it. Only the web, which clears on sight, names the request it saw."
+            "ok": "The CLI clears whatever request is current: `af sessions attention --clear` is an explicit ask to remove it. The web's chip × and the TUI's `!`, which dismiss on sight, name the request they saw (set_at)."
+          }
+        },
+        "tui": {
+          "reason": {
+            "ok": "`!` is a keyed dismiss (clear + set_at naming the request the row showed), the web chip ×'s exact contract — it never raises a request, so it never carries a reason. `af sessions attention` owns the raise path on this surface too (bound sessions run it in-pane)."
           }
         }
       },

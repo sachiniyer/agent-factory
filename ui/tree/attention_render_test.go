@@ -144,6 +144,35 @@ func TestInstanceRendererAttentionTrailsOutageDetail(t *testing.T) {
 	assert.Contains(t, out, "unreachable <1m ago · ssh: connection reset · needs attention: which file? · af-feature")
 }
 
+// TestAttentionShownSharesTheRowPredicate pins the exported predicate to the
+// render's paint rule (#8449): AttentionShown must answer true exactly where
+// Render draws the mark — a live row with a request, an op-masked row
+// included — and false where it does not (no request, or a committed kill
+// whose own state stands in for the dead row).
+func TestAttentionShownSharesTheRowPredicate(t *testing.T) {
+	ready := attentionInstance(t, session.Ready, "which file?")
+	require.True(t, AttentionShown(ready), "a live row with a request shows the mark")
+
+	masked := attentionInstance(t, session.Ready, "which file?")
+	masked.SetInFlightOpForTest(session.OpRestoring)
+	require.True(t, AttentionShown(masked),
+		"an in-flight op masks the liveness glyph — the mark still paints")
+
+	tombstoned := attentionInstance(t, session.Ready, "which file?")
+	tombstoned.MarkUserKilled()
+	tombstoned.StampKillPending(time.Now())
+	require.False(t, AttentionShown(tombstoned),
+		"a committed kill's own state outranks the request")
+
+	quiet, err := session.NewInstance(session.InstanceOptions{
+		Title: "feature", Path: t.TempDir(), Program: "test",
+	})
+	require.NoError(t, err)
+	quiet.SetStatusForTest(session.Ready)
+	require.False(t, AttentionShown(quiet), "no request, no mark")
+	require.False(t, AttentionShown(nil), "a nil row cannot carry the mark")
+}
+
 // TestNeedsYouMarksShareOneRendering pins the attention mark's rendering
 // (#6510): a live attention request draws "!" through needsYouMark, carrying
 // the attention role's foreground escape.

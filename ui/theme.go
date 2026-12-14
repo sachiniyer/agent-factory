@@ -122,6 +122,13 @@ func applyThemeStyles() {
 	actionGroupStyle = lipgloss.NewStyle().Bold(true).Foreground(activeTheme.Accent)
 	menuStyle = lipgloss.NewStyle().Foreground(activeTheme.Ink)
 
+	// Rebuilt here like every role-derived style — see ui/attention.go.
+	attentionHeaderStyle = lipgloss.NewStyle().Foreground(activeTheme.Attention)
+	attentionHeaderSelectedStyle = lipgloss.NewStyle().
+		Background(activeTheme.SurfaceRaised).
+		Foreground(activeTheme.Attention)
+	attentionMenuStyle = lipgloss.NewStyle().Foreground(activeTheme.Attention)
+
 	tabPaneStyle = lipgloss.NewStyle().Foreground(activeTheme.Ink)
 
 	taskPlaceholderStyle = lipgloss.NewStyle().

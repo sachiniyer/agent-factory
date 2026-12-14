@@ -9,9 +9,11 @@ import (
 	"github.com/sachiniyer/agent-factory/session"
 	"github.com/sachiniyer/agent-factory/ui/layout"
 	"github.com/sachiniyer/agent-factory/ui/layout/zones"
+	"github.com/sachiniyer/agent-factory/ui/tree"
 
 	"github.com/charmbracelet/bubbles/key"
 	"github.com/charmbracelet/lipgloss"
+	"github.com/mattn/go-runewidth"
 )
 
 var keyStyle = lipgloss.NewStyle().Foreground(activeTheme.Ink)
@@ -69,6 +71,10 @@ type Menu struct {
 	// interactive: every keystroke is forwarding into the focused pane's
 	// terminal (#1089, RFC §2.3), so the bar shows only the escape hatch.
 	interactive bool
+	// attentionCount is the fleet's live rows carrying an attention request
+	// (#8449 TP-4). It is fed by the app on every layout sync — in interactive
+	// mode the rail is hidden, so the bar carries the web's drawer count.
+	attentionCount int
 	// scrollAvailable says the current pane action target has truthful AF-owned
 	// history. Child-owned/unknown terminals hide Ctrl-U/Ctrl-D instead of
 	// advertising a capture-pane view of the wrong buffer.
@@ -229,6 +235,14 @@ func (m *Menu) SetFocusRegion(region string) {
 func (m *Menu) SetInteractive(on bool) {
 	m.interactive = on
 	m.updateOptions()
+}
+
+// SetAttentionCount feeds the interactive-mode "· N need attention" suffix
+// (#8449 TP-4): the number of live rows whose attention mark paints — the
+// same AttentionShown predicate the Sessions header counts with. It changes
+// no options, so it skips updateOptions — the suffix is read at render time.
+func (m *Menu) SetAttentionCount(n int) {
+	m.attentionCount = n
 }
 
 // SetScrollAvailable controls whether pane/instance options advertise the AF
@@ -529,6 +543,14 @@ func (m *Menu) addInstanceOptions() {
 		}
 	}
 
+	// Dismiss attention (#8449 TP-1): `!` retires the request the row shows —
+	// the TUI's answer to the web's chip ×. It advertises exactly where the
+	// mark paints (AttentionShown is the shared predicate), so the hint never
+	// outlives the state it offers to clear.
+	if m.instance != nil && tree.AttentionShown(m.instance) {
+		actionGroup = append(actionGroup, keys.KeyDismissAttention)
+	}
+
 	// Tab group: create, close, rename, and number-jump (#930 PR 4). The tab
 	// CYCLE key is gone — Tab now cycles the focus ring (#1024 PR 4); tabs are
 	// reached via the tree, the 1-9 jump keys and the unbounded g prompt.
@@ -745,6 +767,11 @@ var hintDropOrder = [][]keys.KeyName{
 	// deliberately absent from this list entirely.
 	{keys.KeyHandoff},
 	{keys.KeyLimitRetry},
+	// `!` sheds with the state verbs, just ahead of the destructive floor: on
+	// the attention row it is the only hint that answers why the row is marked
+	// (#8449 TP-1), and the shed only takes the advertisement — the verb and
+	// the mark both still work.
+	{keys.KeyDismissAttention},
 	// Below the 42-cell minimum, keep new/help/quit visible; the full
 	// Delete session label remains available in general help.
 	{keys.KeyKill},
@@ -789,6 +816,17 @@ func (m *Menu) String() string {
 			drop[k] = true
 		}
 		line, spans = m.renderHints(drop)
+	}
+
+	// Interactive mode hides the rail, so the bar carries the fleet attention
+	// count the Sessions header otherwise owns (#8449 TP-4) — the web's drawer
+	// count, in the same words. It lives inside whatever cells the hints left;
+	// it never crowds the escape hatch it trails.
+	if m.interactive && m.attentionCount > 0 {
+		if avail := m.width - lipgloss.Width(line); avail > 0 {
+			line += attentionMenuStyle.Render(
+				runewidth.Truncate(attentionCountSuffix(m.attentionCount), avail, ""))
+		}
 	}
 
 	// Register a click zone per surviving hint (#1024 R4), on the exact

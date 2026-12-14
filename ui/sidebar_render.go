@@ -364,6 +364,20 @@ func (s *Sidebar) renderHeader(kind SidebarSectionKind, selected bool) string {
 		label = archivedHeaderLabel(s.proj.GetInstances(), archived, s.contentWidth()-runewidth.StringWidth(arrow))
 	}
 
+	// The fleet attention count (#8449 TP-4) — the TUI's answer to the web's
+	// "N sessions need attention" on the rail (patchNavAttention). It counts
+	// with AttentionShown, the predicate the row's "!" mark paints from, so
+	// the header's claim and the rail's marks never disagree on which sessions
+	// stand; live rows only — an archived row's request cannot paint the mark.
+	attentionCount := 0
+	if kind == SectionInstances {
+		for _, idx := range live {
+			if tree.AttentionShown(instances[idx]) {
+				attentionCount++
+			}
+		}
+	}
+
 	style := sectionHeaderStyle
 	if selected {
 		style = sectionHeaderSelectedStyle
@@ -380,6 +394,20 @@ func (s *Sidebar) renderHeader(kind SidebarSectionKind, selected bool) string {
 			tail = ""
 		}
 		text = runewidth.Truncate(text, w, tail)
+	}
+	if attentionCount > 0 {
+		// The count yields to the label: it draws only in the cells the
+		// truncated header left, painted in the attention role the mark uses.
+		// The selected header paints its whole span, so the suffix repeats the
+		// header's background — the same contract the tree's inline colored
+		// detail keeps on selected rows.
+		suffixStyle := attentionHeaderStyle
+		if selected {
+			suffixStyle = attentionHeaderSelectedStyle
+		}
+		if avail := w - runewidth.StringWidth(text); avail > 0 {
+			text += suffixStyle.Render(runewidth.Truncate(attentionCountSuffix(attentionCount), avail, ""))
+		}
 	}
 	return style.Padding(0, narrowAwarePad(w)).Render(
 		lipgloss.Place(w, 1, lipgloss.Left, lipgloss.Center, text))

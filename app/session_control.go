@@ -469,6 +469,20 @@ var confirmHandoffDeliveryThroughDaemon = func(request daemon.ConfirmHandoffDeli
 	})
 }
 
+// clearAttentionThroughDaemon routes the TUI's `!` attention-dismiss verb
+// (#8449 TP-1) through the daemon — the single writer (#960) — reaching the
+// same SetAttention RPC the web's header-chip × and `af sessions attention
+// --clear` drive, so the three surfaces cannot clear different requests. The
+// daemon publishes the cleared row over the snapshot like every other clear.
+// A package var so the app test suite can stub it without dialing a real
+// daemon.
+var clearAttentionThroughDaemon = func(request daemon.SetAttentionRequest) error {
+	return withDaemonHTTPMutation(func(c *apiclient.Client) error {
+		_, err := c.SetAttention(request)
+		return err
+	})
+}
+
 // handoffSessionThroughDaemon routes the TUI's handoff verb (#2013) through the
 // daemon — the single writer (#960) — which swaps the session's agent program in
 // place, re-launches it in the same worktree, and delivers the mission brief. It
@@ -896,6 +910,15 @@ func SetLimitResumerForTest(f func(daemon.ResumeFromLimitRequest) (daemon.Resume
 	prev := resumeFromLimitThroughDaemon
 	resumeFromLimitThroughDaemon = f
 	return func() { resumeFromLimitThroughDaemon = prev }
+}
+
+// SetAttentionClearerForTest swaps the attention-dismiss seam (#8449 TP-1) so
+// a test can assert the TUI routes `!` through the daemon — without dialing a
+// real one.
+func SetAttentionClearerForTest(f func(daemon.SetAttentionRequest) error) func() {
+	prev := clearAttentionThroughDaemon
+	clearAttentionThroughDaemon = f
+	return func() { clearAttentionThroughDaemon = prev }
 }
 
 // SetHandoffDeliveryConfirmerForTest swaps the resolve-picker's confirm seam
