@@ -9,6 +9,7 @@ import (
 
 	"github.com/sachiniyer/agent-factory/internal/proctree"
 	"github.com/sachiniyer/agent-factory/internal/sessionenv"
+	"github.com/sachiniyer/agent-factory/internal/shellquote"
 	"github.com/sachiniyer/agent-factory/internal/shellsuggest"
 	"github.com/sachiniyer/agent-factory/log"
 )
@@ -714,16 +715,11 @@ func recordedPaneProgramExe(argv []string) string {
 // tokenizes back to exactly argv under the shell parsers AgentForCommand and
 // LocateProgramExecutable use.
 func joinArgvPreservingWords(argv []string) string {
-	var b strings.Builder
+	quoted := make([]string, len(argv))
 	for i, a := range argv {
-		if i > 0 {
-			b.WriteByte(' ')
-		}
-		b.WriteByte('\'')
-		b.WriteString(strings.ReplaceAll(a, "'", `'\''`))
-		b.WriteByte('\'')
+		quoted[i] = shellquote.QuoteAll(a)
 	}
-	return b.String()
+	return strings.Join(quoted, " ")
 }
 
 // tier2ProgramAdmits is the executable-identity allowlist inside tier 2
