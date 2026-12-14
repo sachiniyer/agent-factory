@@ -11,7 +11,15 @@ import (
 // record still matches the stable session identity captured by the caller. A
 // false nil result means a same-titled record exists but belongs to a different
 // instance, so the caller must treat the delete as stale and leave it alone.
-// Empty IDs are legacy-compatible and fall back to title matching.
+//
+// A caller with an EMPTY id is a legacy empty-ID ghost kill, and the only row
+// it may delete is the ghost's own empty-ID row: a non-empty same-titled record
+// is a successor a concurrent title-reuse create committed mid-kill, and
+// matching it would delete the successor's fresh durable record and leave a
+// running session with no row (#8396 follow-up to #8389/#8396). A non-empty id
+// continues to be legacy-compatible in the back-compat direction — it still
+// matches a same-titled empty-ID legacy row — so a live kill may reclaim a row
+// that lost its durable ID.
 //
 // It takes the instances flock with a DEADLINE (config.WithFileLockTimeout), not
 // the blocking WithFileLock every other Storage writer uses: a contended lock
@@ -72,5 +80,17 @@ func (s *Storage) DeleteInstanceByStableID(title, id string) (bool, error) {
 }
 
 func stableIDMatches(recordID, expectedID string) bool {
-	return expectedID == "" || recordID == "" || recordID == expectedID
+	// A caller with an EMPTY expected ID is a legacy empty-ID ghost kill. The
+	// only row it may delete is the ghost's OWN empty-ID row: a non-empty
+	// same-titled record is a successor a concurrent title-reuse create
+	// committed mid-kill, and treating "" as a title wildcard would delete
+	// the successor's fresh durable record along with the kill's "already
+	// gone" report (#8396 follow-up to #8389/#8396). A non-empty caller ID
+	// remains legacy-compatible and matches a same-titled empty-ID row, so
+	// a live kill may still reclaim a row that lost its durable ID during
+	// a pre-backfill lifetime.
+	if expectedID == "" {
+		return recordID == ""
+	}
+	return recordID == "" || recordID == expectedID
 }

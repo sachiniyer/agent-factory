@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"encoding/json"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -175,4 +176,175 @@ func TestGhostKillNonEmptyID_LiveKillStillUntracks(t *testing.T) {
 	manager.mu.Unlock()
 	assert.False(t, tracked, "the live kill (current==instance) must still untrack its resolved entry")
 	assert.True(t, diskRowGone(t, repoID, "live"), "the live session's record is deleted")
+}
+
+// TestGhostKillLegacyEmptyID_MustNotDeleteRacingSuccessorRecord extends the
+// untrack-race coverage (#8389/#8396) to the durable-row delete arm. The
+// kill's tail operated purely on the stale ghost snapshot resolved before the
+// tombstone: when the ghost's ID was empty, DeleteInstanceByStableID treated
+// "" as a title wildcard and matched ANY same-titled row — including a
+// successor a racing same-title create committed mid-kill. The successor's
+// freshly persisted durable record vanished from disk while the kill returned
+// success, leaving a running session with no row.
+//
+// The successor is injected inside ghostCleanupWorktree (after the tombstone,
+// before the record delete) — the same injection point as the existing
+// untrack-race test, the only such window a deterministic test can hit because
+// the create admits while the ghost's Loading row is in flight. After the fix
+// the kill tail's delete refuses a same-title row whose stored ID is the
+// successor's, never the ghost's, and the successor's durable record survives.
+func TestGhostKillLegacyEmptyID_MustNotDeleteRacingSuccessorRecord(t *testing.T) {
+	manager, repoID, repoPath := newLegacyEmptyIDGhostManager(t, "ghost")
+
+	// tmux confirms dead so ghostCleanup reaches the worktree arm — and hence
+	// the record delete after it.
+	stubGhostTmux(t, tmux.PaneStateKnown, nil)
+
+	// The racing create commits inside the kill's window: the hook fires after
+	// the tombstone write and persists the successor's Running row to disk
+	// (overwriting the tombstoned ghost's Loading row).
+	var successor *session.Instance
+	prevWT := ghostCleanupWorktree
+	ghostCleanupWorktree = func(data *session.InstanceData, title string, _ func(*session.InstanceData) error) (git.CleanupState, error, <-chan error) {
+		successor = registerSuccessorUnderKey(t, manager, repoID, repoPath, "ghost", "successor-id")
+		return git.CleanupSettled, nil, nil
+	}
+	t.Cleanup(func() { ghostCleanupWorktree = prevWT })
+
+	_, err := manager.KillSession(KillSessionRequest{Title: "ghost", RepoID: repoID})
+	require.NoError(t, err)
+	require.NotNil(t, successor, "the hook ran and registered the successor")
+
+	// THE FIX (durable arm): the successor's record survives on disk. With the
+	// wildcard guard the empty targetID would have matched the successor's
+	// fresh non-empty-id row and deleted it from under the running session.
+	assert.False(t, diskRowGone(t, repoID, "ghost"),
+		"the racing successor's durable record must NOT be deleted by deleting the legacy ghost row by title")
+	if rec := recordFor(t, repoID, "ghost"); rec != nil {
+		assert.Equal(t, "successor-id", rec.ID,
+			"the surviving durable row belongs to the successor, not the legacy ghost")
+	}
+
+	// AND the successor stays tracked in memory (#8389/#8396, already covered).
+	key := daemonInstanceKey(repoID, "ghost")
+	manager.mu.Lock()
+	tracked := manager.instances[key]
+	manager.mu.Unlock()
+	assert.Same(t, successor, tracked,
+		"the racing successor must stay tracked, and its durable record must stay too — both ends of its lifecycle are owned by it now")
+}
+
+// TestGhostKillLegacyEmptyID_SkipsDestructiveTeardownWhenSuccessorCommitsAtTombstone
+// pins the post-tombstone pre-cleanup gate. The create family holds no
+// per-session op-lock and no killsInFlight claim (manager_create.go commits
+// under m.mu only), so a same-title create admitted between this kill's
+// tombstone write and the destructive tail commits a live successor (instance +
+// durable row) under the same key BEFORE ghostCleanup runs. The kill's recorded
+// tmux name, worktree path and durable row are all now the successor's own,
+// and the kill must short-circuit before doing anything destructive with its
+// stale snapshot — neither ghostKillTmuxByName nor ghostCleanupWorktree nor
+// deleteSessionRecord may fire. Without the pre-cleanup gate the kill would
+// issue kill-session against the by-now-successor's tmux name (reaped as a
+// process tree) and remove the worktree path before the delete's identity
+// refusal could help.
+func TestGhostKillLegacyEmptyID_SkipsDestructiveTeardownWhenSuccessorCommitsAtTombstone(t *testing.T) {
+	manager, repoID, repoPath := newLegacyEmptyIDGhostManager(t, "ghost")
+	key := daemonInstanceKey(repoID, "ghost")
+
+	// ghostKillTmuxByName and ghostCleanupWorktree record every call: with the
+	// pre-cleanup gate firing, both stay empty. Zero is a meaningful answer
+	// here, not an absence of coverage — it is how "destructive cleanup was
+	// skipped" is observed.
+	tmuxCalls := stubGhostTmux(t, tmux.PaneStateKnown, nil)
+	wtCalls := stubGhostWorktree(t, git.CleanupSettled, nil)
+
+	// The racing create commits at the tombstone's write seam: the stub
+	// forwards to the real persist and, once the tombstone is durable,
+	// registers a successor under the kill's exact key and overwrites the
+	// tombstoned ghost's Loading row wholesale. create itself takes no op-lock
+	// and no killsInFlight claim, so this commit happens with the kill holding
+	// both fences — exactly the timing the report describes.
+	var successor *session.Instance
+	prevTomb := killTombstonePersist
+	killTombstonePersist = func(rid string, data session.InstanceData) error {
+		if err := prevTomb(rid, data); err != nil {
+			return err
+		}
+		if successor == nil {
+			successor = registerSuccessorUnderKey(t, manager, repoID, repoPath, "ghost", "successor-id")
+		}
+		return nil
+	}
+	t.Cleanup(func() { killTombstonePersist = prevTomb })
+
+	_, err := manager.KillSession(KillSessionRequest{Title: "ghost", RepoID: repoID})
+	require.NoError(t, err)
+	require.NotNil(t, successor, "the tombstone seam fired and registered the successor")
+
+	// THE FIX: ghostCleanup was skipped because the post-tombstone re-check saw
+	// the successor. With the gate absent the original repro test reached
+	// kill-session-and-reap (one tmux call) before the worktree arm, and then
+	// the record delete — every destructive arm a same-title successor now owns.
+	assert.Empty(t, *tmuxCalls,
+		"the ghost's recorded tmux name must NOT be killed once a same-title successor owns the key")
+	assert.Equal(t, 0, *wtCalls,
+		"the ghost's stale worktree snapshot must NOT be torn down once a same-title successor owns the key")
+
+	// The successor's durable record and in-memory tracking survive unharmed.
+	assert.False(t, diskRowGone(t, repoID, "ghost"),
+		"the durable delete must not even be reached")
+	manager.mu.Lock()
+	tracked := manager.instances[key]
+	manager.mu.Unlock()
+	assert.Same(t, successor, tracked,
+		"the successor stays tracked — the kill never untracks it, by name or by stable id")
+}
+
+// TestDeleteInstanceByStableID_EmptyIDRefusesNonEmptySuccessorRow is the focused
+// storage-level regression for the durable-arm gate. An empty targetID (the
+// legacy empty-ID ghost kill shape) must NOT match a same-titled record whose
+// stored ID is the successor's: the row belongs to a running session the kill
+// cannot prove it owns, and deleting it would leave that session with no durable
+// record. A true legacy ghost's own empty-ID row still deletes (#8396 follow-up).
+func TestDeleteInstanceByStableID_EmptyIDRefusesNonEmptySuccessorRow(t *testing.T) {
+	t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
+	const repoID = "ghost-successor-row"
+	rows := []session.InstanceData{
+		{ID: "successor-id", Title: "ghost"}, // successor a concurrent create committed
+	}
+	seedRows, err := json.Marshal(rows)
+	require.NoError(t, err)
+	require.NoError(t, config.LoadState().SaveInstances(repoID, seedRows))
+
+	storage, err := session.NewStorage(config.LoadState(), repoID)
+	require.NoError(t, err)
+
+	// Empty caller ID must NOT wildcard-match the successor's non-empty row.
+	deleted, err := storage.DeleteInstanceByStableID("ghost", "")
+	require.NoError(t, err, "a refused delete is not an error — it is a stale-id no-op")
+	assert.False(t, deleted, "an empty caller ID (legacy ghost kill) must not delete a non-empty successor row")
+
+	// The successor's row is untouched.
+	rec := recordFor(t, repoID, "ghost")
+	require.NotNil(t, rec, "the successor's durable record must survive")
+	assert.Equal(t, "successor-id", rec.ID, "the surviving row is the successor's, byte-for-byte")
+
+	// The legacy ghost's OWN empty-ID row still deletes: this is the legitimate
+	// empty/empty legacy-compat arm the gate retains.
+	require.NoError(t, config.LoadState().SaveInstances(repoID, mustMarshalRows(t,
+		[]session.InstanceData{{ID: "", Title: "ghost"}})))
+	deleted, err = storage.DeleteInstanceByStableID("ghost", "")
+	require.NoError(t, err)
+	assert.True(t, deleted, "an empty caller ID still deletes the ghost's own empty-ID legacy row")
+	assert.True(t, diskRowGone(t, repoID, "ghost"),
+		"the legacy ghost's own empty-id row is gone after the legitimate delete")
+}
+
+// mustMarshalRows is a small JSON helper local to the regression test, named
+// to read in line with the surrounding assertion.
+func mustMarshalRows(t *testing.T, rows []session.InstanceData) []byte {
+	t.Helper()
+	out, err := json.Marshal(rows)
+	require.NoError(t, err)
+	return out
 }

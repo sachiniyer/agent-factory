@@ -676,7 +676,7 @@ func TestFailedCreateCleanupRetryPublishesRemoval(t *testing.T) {
 // PRE-FIX BEHAVIOR THIS REPRODUCES: deleteSessionRecord refuses and the record
 // survives forever.
 func TestDeleteSessionRecord_EndpointDeadButWorkspaceGone_ClearsTheTombstone(t *testing.T) {
-	manager, repoID, _ := installRaceBackend(t, &raceBackend{}, "remote-ish")
+	manager, repoID, inst := installRaceBackend(t, &raceBackend{}, "remote-ish")
 
 	// The record must EXIST first, or "it is gone" below passes vacuously and this
 	// test would keep reporting success against a fixture that stopped writing one.
@@ -685,7 +685,7 @@ func TestDeleteSessionRecord_EndpointDeadButWorkspaceGone_ClearsTheTombstone(t *
 	}
 
 	endpointDead := fmt.Errorf("kill agent: dial tcp: connection refused")
-	deleted, err := manager.deleteSessionRecord(repoID, "remote-ish", "", endpointDead, session.InstanceData{})
+	deleted, err := manager.deleteSessionRecord(repoID, "remote-ish", inst.ID, endpointDead, session.InstanceData{})
 
 	if err != nil {
 		t.Fatalf("a teardown error that is NOT about workspace state must not block the delete: the "+
@@ -714,10 +714,10 @@ func TestDeleteSessionRecord_EndpointDeadButWorkspaceGone_ClearsTheTombstone(t *
 // direction: narrowing the taxonomy must not let a genuinely-unknown teardown
 // through. This is the case where the workspace may still be on disk.
 func TestDeleteSessionRecord_UnknownState_StillBlocks(t *testing.T) {
-	manager, repoID, _ := installRaceBackend(t, &raceBackend{}, "unknown-state")
+	manager, repoID, inst := installRaceBackend(t, &raceBackend{}, "unknown-state")
 
 	unknown := fmt.Errorf("kill %q: tab %q: %w", "unknown-state", "agent", session.ErrPaneMayBeLive)
-	deleted, err := manager.deleteSessionRecord(repoID, "unknown-state", "", unknown, session.InstanceData{})
+	deleted, err := manager.deleteSessionRecord(repoID, "unknown-state", inst.ID, unknown, session.InstanceData{})
 
 	if err == nil {
 		t.Fatal("an unknown-STATE teardown must still block the record delete: the workspace may " +
@@ -732,13 +732,13 @@ func TestDeleteSessionRecord_UnknownState_StillBlocks(t *testing.T) {
 }
 
 func TestDeleteSessionRecord_DiscardsUnkeyedLimitEvidence(t *testing.T) {
-	manager, repoID, _ := installRaceBackend(t, &raceBackend{}, "malformed-evidence")
+	manager, repoID, inst := installRaceBackend(t, &raceBackend{}, "malformed-evidence")
 	evidence := session.InstanceData{AccountLimitObservations: []session.AccountLimitObservationData{
 		{Agent: "", Account: "work", ResetAt: time.Now().Add(time.Hour)},
 		{Agent: "claude", Account: "", ResetAt: time.Now().Add(time.Hour)},
 	}}
 
-	deleted, err := manager.deleteSessionRecord(repoID, "malformed-evidence", "", nil, evidence)
+	deleted, err := manager.deleteSessionRecord(repoID, "malformed-evidence", inst.ID, nil, evidence)
 	require.NoError(t, err,
 		"evidence without a complete agent/account key cannot exclude an identity and must not retain a completed teardown forever")
 	require.True(t, deleted)

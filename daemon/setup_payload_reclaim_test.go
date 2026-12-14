@@ -65,17 +65,34 @@ func TestDeleteSessionRecordDifferentInstanceKeepsSetupPayload(t *testing.T) {
 		"the stale delete must not reclaim another session's payload")
 }
 
-// A legacy ghost row reaches the delete with an EMPTY stableID — the record
-// delete falls back to title matching and succeeds, but with no id there is
-// no staging dir to name, so the reclaim is skipped silently (the sweep owns
-// whatever remains).
+// A legacy ghost row reaches the delete with an EMPTY stableID and an EMPTY
+// on-disk ID — the only shape that still matches the legacy-compatible empty/empty
+// identity arm of stableIDMatches. A same-titled row with a non-empty ID is now
+// treated as a successor a concurrent create committed mid-kill and refused
+// (#8396 follow-up), so to exercise the genuine legacy-ghost delete path this
+// fixture must seed both: the row's stored ID is "" AND the caller's stableID.
 func TestDeleteSessionRecordEmptyStableIDSkipsReclaim(t *testing.T) {
-	manager, repoID, inst := installRaceBackend(t, &raceBackend{}, "payload-legacy")
-	staging := stageSetupPayload(t, inst.ID)
-
-	deleted, err := manager.deleteSessionRecord(repoID, "payload-legacy", "", nil, session.InstanceData{})
+	t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
+	repoPath := setupControlRepo(t)
+	repo, err := config.RepoFromPath(repoPath)
 	require.NoError(t, err)
-	require.True(t, deleted, "title matching still settles a legacy ghost row")
+	manager, err := NewManager(config.DefaultConfig())
+	require.NoError(t, err)
+
+	seedDiskInstanceData(t, repo.ID, session.InstanceData{
+		ID:          "",
+		Title:       "payload-legacy",
+		Path:        repoPath,
+		Status:      session.Loading,
+		Liveness:    session.LiveLost,
+		BackendType: "local",
+	})
+	failLoadFor(t, "payload-legacy")
+	staging := stageSetupPayload(t, "legacy-ghost")
+
+	deleted, err := manager.deleteSessionRecord(repo.ID, "payload-legacy", "", nil, session.InstanceData{})
+	require.NoError(t, err)
+	require.True(t, deleted, "an empty-ID ghost's own empty-ID row still deletes on title match")
 	_, statErr := os.Stat(staging)
 	assert.NoError(t, statErr,
 		"an empty stable ID names no staging dir — the reclaim skips, and the sweep owns the leftover")

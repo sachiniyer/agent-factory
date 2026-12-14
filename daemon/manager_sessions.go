@@ -329,6 +329,28 @@ func (m *Manager) killSessionRequestedBy(req KillSessionRequest, requester strin
 		}
 	} else if data != nil {
 		stage.set("cleaning up ghost record")
+		// Post-commit re-check (#8396 follow-up): the create family holds no
+		// per-session op-lock and no killsInFlight claim (manager_create.go
+		// commits entirely under m.mu), so a same-title create admitted
+		// between this kill's tombstone write and the destructive tail has
+		// now committed a successor under the same repo+title key —
+		// overwriting the tombstoned ghost's Loading row wholesale on disk
+		// and registering a live instance with its own non-empty stable ID.
+		// The ghost's recorded tmux name, worktree path and durable row are
+		// now the successor's own, and the kill's stale snapshot must NOT
+		// act on them: the by-name tmux kill-and-reap, the `git worktree
+		// remove`/RemoveAll, and the durable-record delete would each
+		// destroy a running session the user just created. The successor's
+		// in-memory tracking is already protected by the #8389/#8396
+		// untrack narrowing; this closes the destructive arms that the
+		// untrack fix left untouched. The durable delete is also backstopped
+		// by stableIDMatches in DeleteInstanceByStableID — a successor's
+		// non-empty row refuses an empty-targetID delete — so a create that
+		// commits AFTER this check still cannot have its record wiped.
+		if targetID == "" && m.ghostSupersededByLiveSuccessor(key) {
+			m.info().Printf("kill of legacy ghost session %q skipped: a same-title successor was committed mid-kill and owns its lifecycle", req.Title)
+			return resolved, nil
+		}
 		// Same gate as the live-instance branch above: retain + retry ONLY on an
 		// UNKNOWN-state teardown, routed through the same session.TeardownStateUnknown
 		// classifier (#1917/#2017). ghostCleanup only ever returns an ErrPaneMayBeLive/

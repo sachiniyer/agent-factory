@@ -439,6 +439,29 @@ func (m *Manager) clearGhostCleanupStall(key, stableID string) {
 	m.mu.Unlock()
 }
 
+// ghostSupersededByLiveSuccessor reports whether m.instances[key] now tracks a
+// live successor whose stable ID is non-empty — i.e. NOT the empty-ID ghost the
+// kill began against. The create family commits entirely under m.mu with no
+// per-session op-lock and no killsInFlight entry (manager_create.go), so a
+// same-title create admitted while a ghost kill is between its tombstone write
+// and its destructive teardown can register a fresh instance under that key and
+// overwrite the tombstoned ghost row on disk wholesale. Once that has happened,
+// the ghost's recorded tmux name, worktree path and durable row are all now the
+// successor's own, and the kill must NOT act on its stale snapshot. Returning
+// true is the gate the kill tail uses to short-circuit destructive cleanup
+// (#8396 follow-up to #8389/#8396, which narrowed only the in-memory untrack).
+//
+// Only a non-empty current.ID qualifies as a successor: the legacy ghost's own
+// data.ID is "" (isLegacyTransientGhost excludes Loading/Deleting rows from the
+// durable ID backfill), so anything tracked with a real ID is provably not the
+// ghost this kill resolved.
+func (m *Manager) ghostSupersededByLiveSuccessor(key string) bool {
+	m.mu.Lock()
+	current := m.instances[key]
+	m.mu.Unlock()
+	return current != nil && current.ID != ""
+}
+
 // completeLateGhostKill applies the same observable tail as a synchronous ghost
 // kill after its identity-anchored worker removes the durable row.
 func (m *Manager) completeLateGhostKill(repoID, title, stableID string) {
