@@ -232,8 +232,12 @@ func (i *Instance) AddShellTabWithID(id string) (resultTab *Tab, resultErr error
 		// Kill is removing or archive is moving. Close is best-effort/idempotent
 		// (#967): a kill-session on an already-gone session is not an error.
 		// Pane state deliberately ignored: this closes a tmux session we just
-		// spawned and are abandoning; no worktree action follows.
-		if _, cerr := shellTmux.Close(); cerr != nil {
+		// spawned and are abandoning; no worktree action follows. A close that
+		// cannot confirm the session dead stages a cleanup handle so the derived
+		// tmux name stays reserved (a later create walks to "-2" instead of
+		// wedging on the orphan's name) and the daemon's sweep reaps it — the
+		// same protection the close path's stageCleanupLocked gives (#5961).
+		if _, cerr := i.closeAbandonedSpawn(shellTmux); cerr != nil {
 			log.WarningLog.Printf("add shell tab to %q: closing orphaned tmux after kill/archive race: %v", title, cerr)
 		}
 		return nil, fmt.Errorf("session was killed during tab creation")
@@ -243,8 +247,9 @@ func (i *Instance) AddShellTabWithID(id string) (resultTab *Tab, resultErr error
 		// and answer the collision the way the early check would have. The name
 		// claim held through this append is what makes the close safe to run
 		// unconditionally: our spawned session can never share the winner's
-		// tmux name.
-		if _, cerr := shellTmux.Close(); cerr != nil {
+		// tmux name. closeAbandonedSpawn stages a handle on an unconfirmed
+		// close, so a tmux hiccup here cannot wedge the survivor's name either.
+		if _, cerr := i.closeAbandonedSpawn(shellTmux); cerr != nil {
 			log.WarningLog.Printf("add shell tab to %q: closing raced same-id spawn: %v", title, cerr)
 		}
 		return existing, colErr
@@ -383,8 +388,15 @@ func (i *Instance) AddProcessTabWithID(id, command, requestedName string) (resul
 	// (#4506 review).
 	exit := awaitImmediateProcessExit(procTmux)
 	if exit != nil && exit.StatusKnown && exit.Status != 0 {
+		// Read the command's last output BEFORE the close: closeAbandonedSpawn
+		// kills the session, and FinishedPaneOutput reads empty against a gone
+		// one. closeAbandonedSpawn stages a handle on an unconfirmed close, so a
+		// tmux hiccup on this failed command's session cannot wedge its derived
+		// name either (#5961).
+		output := procTmux.FinishedPaneOutput(5)
+		_, cerr := i.closeAbandonedSpawn(procTmux)
 		return i.adoptOnSpawnFailure(id, TabKindProcess, command,
-			failedProcessTabError(procTmux, command, exit.Status))
+			failedProcessTabError(procTmux, command, exit.Status, output, cerr))
 	}
 
 	tabID := id
@@ -415,12 +427,15 @@ func (i *Instance) AddProcessTabWithID(id, command, requestedName string) (resul
 	case stale:
 		// Best-effort/idempotent teardown of the orphaned session (#967).
 		// Pane state deliberately ignored: same abandoned-spawn cleanup as above.
-		if _, cerr := procTmux.Close(); cerr != nil {
+		// closeAbandonedSpawn stages a handle on an unconfirmed close so the
+		// orphan's tmux name stays reserved and the daemon's sweep reaps it,
+		// mirroring stageCleanupLocked on the close path (#5961).
+		if _, cerr := i.closeAbandonedSpawn(procTmux); cerr != nil {
 			log.WarningLog.Printf("add process tab to %q: closing orphaned tmux after kill/archive race: %v", title, cerr)
 		}
 		return nil, fmt.Errorf("session was killed during tab creation")
 	case collide:
-		if _, cerr := procTmux.Close(); cerr != nil {
+		if _, cerr := i.closeAbandonedSpawn(procTmux); cerr != nil {
 			log.WarningLog.Printf("add process tab to %q: closing raced same-id spawn: %v", title, cerr)
 		}
 		return existing, colErr
@@ -746,17 +761,66 @@ func awaitImmediateProcessExit(ts *tmux.TmuxSession) *TabExit {
 	}
 }
 
-// failedProcessTabError removes the held pane of a command that failed at once
-// and names the failure, with the command's last output, so tab-create fails
-// the way it did before remain-on-exit kept the pane.
-func failedProcessTabError(ts *tmux.TmuxSession, command string, status int) error {
-	output := ts.FinishedPaneOutput(5)
+// failedProcessTabError names the failure of a process tab whose command exited
+// immediately with status, with the command's last output, so tab-create fails
+// the way it did before remain-on-exit kept the pane. output is the command's
+// last pane output (the caller reads it BEFORE the close, since the close kills
+// the session and FinishedPaneOutput reads empty against a gone one).
+// closeErr is the outcome of the abandoned session's Close (the caller ran
+// closeAbandonedSpawn, which also stages a cleanup handle on an unconfirmed
+// close): a close that could not confirm the session gone is folded into the
+// message so the operator sees the session may still be live.
+func failedProcessTabError(ts *tmux.TmuxSession, command string, status int, output string, closeErr error) error {
 	msg := fmt.Sprintf("process tab command %q exited immediately with status %d", command, status)
 	if output != "" {
 		msg += ":\n" + output
 	}
-	if _, err := ts.Close(); err != nil {
-		msg += fmt.Sprintf("\n(its finished tmux session %s could not be removed: %v)", ts.SanitizedName(), err)
+	if closeErr != nil {
+		msg += fmt.Sprintf("\n(its finished tmux session %s could not be removed: %v)", ts.SanitizedName(), closeErr)
 	}
 	return fmt.Errorf("failed to start process tab: %s", msg)
+}
+
+// closeAbandonedSpawn tears down a tmux session this instance just spawned but is
+// abandoning without ever appending a tab — the abandoned-spawn counterpart of
+// closeRemovedTab (tab_close.go). It is the shared cleanup for the stale and
+// collide arms of AddShellTabWithID/AddProcessTabWithID and for a process tab
+// whose command failed at once: the spawn never reached the roster, so there is
+// no row to remove and nothing to settle, only a tmux session to kill.
+//
+// When Close cannot confirm the session is gone — a kill-session the server
+// answered but the session survived (ErrSessionStillAlive), or a bounded command
+// that tripped its deadline leaving the fate unknown — a TabCleanupData handle is
+// staged into pendingTabCleanup so the derived tmux name stays reserved and the
+// daemon's startup sweep (retryPendingTabCleanup -> killTabCleanupSession) reaps
+// the orphan. This mirrors stageCleanupLocked on the close path (#5961): without
+// it a later create re-derives the orphan's exact name and tmux.Start rejects it
+// as already existing — a wedge no retry clears, because every retry derives the
+// same name. A confirmed idempotent success (an already-gone session) stages
+// nothing, matching stageTabCleanup's discipline of recording nothing when there
+// is no process to leak. Caller must NOT hold i.mu.
+func (i *Instance) closeAbandonedSpawn(ts *tmux.TmuxSession) (tmux.PaneState, error) {
+	state, err := ts.Close()
+	if err != nil || state != tmux.PaneStateKnown {
+		i.mu.Lock()
+		i.stageAbandonedSpawnCleanupLocked(ts.SanitizedName())
+		i.mu.Unlock()
+	}
+	return state, err
+}
+
+// stageAbandonedSpawnCleanupLocked appends a TabCleanupData handle naming an
+// abandoned spawn's tmux session, the spawn-arm counterpart of
+// stageCleanupLocked (tab_close.go). The handle carries no TabID — the spawn
+// never reached the roster, so dropTabCleanup's match-by-tmux-name is the whole
+// retirement key, and the empty-id form is already tolerated by the persisted-
+// record path. A throwaway is all that is needed: the point is to keep the token
+// reserved until the sweep confirms the orphan dead, exactly as a close-path
+// handle does. Caller holds i.mu.
+func (i *Instance) stageAbandonedSpawnCleanupLocked(tmuxName string) {
+	if tmuxName == "" {
+		return
+	}
+	i.pendingTabCleanup = append(i.pendingTabCleanup, TabCleanupData{TmuxName: tmuxName})
+	i.touchLocked()
 }
