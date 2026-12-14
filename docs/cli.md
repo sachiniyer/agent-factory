@@ -324,7 +324,11 @@ socket nobody answers on, directories af's own test harness left under the temp
 dir when a test run ended before its cleanup, pinned remote host-key directories
 no session owns, free space on each filesystem backing the AF home and the
 session worktree parent (a warning under the low watermark, a failure nearly
-full), one row per host in the global `hosts` list (ready, blocked
+full), interrupted kills marked `kill needs operator` (the occupant at the
+recorded worktree path is not provably this session's, or its cleanup handle
+cannot be rebuilt; the row carries the id, archived path, occupant and refusal
+text, plus the scoped `af sessions kill` to retry once the cause is removed),
+one row per host in the global `hosts` list (ready, blocked
 by a prerequisite problem, unknown, or unreachable) when the daemon can
 complete the host check — the daemon's probe can write here, pinning a newly
 learned host key under `accept-new` verification — and daemon problems (stale socket, stale
