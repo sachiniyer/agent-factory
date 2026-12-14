@@ -176,17 +176,20 @@ func mintForProvisionWithProbe(spec *ProvisionSpec, kind BackendKind, creds Sand
 		// the transport and the workspace.
 		uses, err := usesProvisionCmd(spec.RepoRoot)
 		if err != nil {
-			// The probe went UNANSWERED after retries: "slow is not absent"
-			// (config.ResolveWentUnanswered), so this is NOT the "this kind
-			// never had a callback" early return below. The provision's OWN
-			// independent resolve may succeed where the mint's just failed,
-			// run the provision_cmd contract, and leave the sandbox with no
-			// callback env and no push-credential seam — the silence this file
-			// exists to prevent. Attach the push seam (the clone needs the
-			// GitHub token regardless of the callback's availability, #8267)
-			// and degrade loudly: provisioning still proceeds, but the reason
-			// rides ProvisionResult onto the instance's durable record, where
-			// every surface renders it.
+			// The probe FAILED after retries. resolveHookProvisionCmd treats
+			// every resolve error as retryable — not only the "git never
+			// answered" class — so a transient *fs.PathError or a
+			// transient-nonzero-exit git failure reaches this branch too. This
+			// is NOT the "this kind never had a callback" early return below:
+			// the provision's OWN independent resolve may succeed where the
+			// mint's just failed (the transient cleared in the milliseconds
+			// between the two), run the provision_cmd contract, and leave the
+			// sandbox with no callback env and no push-credential seam — the
+			// silence this file exists to prevent. Attach the push seam (the
+			// clone needs the GitHub token regardless of the callback's
+			// availability, #8267) and degrade loudly: provisioning still
+			// proceeds, but the reason rides ProvisionResult onto the
+			// instance's durable record, where every surface renders it.
 			reason := fmt.Sprintf("could not resolve the repo config to determine whether this hook uses provision_cmd after %d attempts, so no callback credential was minted: %v", hookProbeAttempts, err)
 			log.WarningLog.Printf("provisioning a %s sandbox with no callback credential: %s", kind, reason)
 			if creds != nil {
@@ -242,10 +245,18 @@ func mintForProvisionWithProbe(spec *ProvisionSpec, kind BackendKind, creds Sand
 }
 
 // hookProbeAttempts is how many times the hook provision_cmd probe asks the
-// repo config before reporting unknown. Only unanswered attempts are repeated;
-// an answer — including "this config is invalid" — is final on the first try.
-// Mirrors the launch-class resolver's budget (launchConfigResolveAttempts).
-// Package vars so tests can drive the loop without sleeping.
+// repo config before reporting failure. Every failure — not only the
+// "git never answered" class — is retried: an error that proves nothing about
+// the path (a raw *fs.PathError from EMFILE/ENFILE/EIO while reading the
+// in-repo config, a git child that completed with a transient nonzero exit)
+// must not be fabricated as "no provision_cmd" on the first try, because the
+// provision's own resolve milliseconds later may succeed and run the contract
+// while the mint silently took the "this kind never had a callback" early
+// return. A genuine verdict (not-a-repo, invalid config) fails the provision's
+// own resolve deterministically, so routing it through the loud degrade costs
+// nothing. Mirrors the launch-class resolver's budget
+// (launchConfigResolveAttempts). Package vars so tests can drive the loop
+// without sleeping.
 var (
 	hookProbeAttempts   = 3
 	hookProbeRetryPause = 250 * time.Millisecond
@@ -254,31 +265,44 @@ var (
 // hookUsesProvisionCmd reports whether a BackendHook provision will run the
 // remote_hooks provision_cmd contract — the only hook form whose workspace af
 // provisions, so the only one a callback can be injected into. A repo config
-// that ANSWERS — resolved or not-a-repo — returns a definite bool: an answered
-// non-provision_cmd says false, and the provision's own resolve hits the same
-// deterministically and reports its own error. An UNANSWERED resolve — the
-// transient "git never answered" class the codebase otherwise classifies and
-// retries (config.ResolveWentUnanswered, #3500) — is retried a bounded number
-// of times before returning the error, so mintForProvision can degrade loudly
-// rather than fabricate "no provision_cmd" and leave the sandbox silently
-// without a callback or push seam. A var so a test can place hook creates
-// without files.
+// that resolves returns a definite bool: a non-provision_cmd repo says false.
+// A resolve that FAILS — whether the transient "git never answered" class
+// (config.ResolveWentUnanswered, #3500) or a transient environmental failure
+// (*fs.PathError reads, completed-nonzero git exits) — is retried a bounded
+// number of times before returning the error, so mintForProvision can degrade
+// loudly rather than fabricate "no provision_cmd" and leave the sandbox
+// silently without a callback or push seam. A var so a test can place hook
+// creates without files.
 var hookUsesProvisionCmd = func(repoRoot string) (bool, error) {
 	return resolveHookProvisionCmd(repoRoot, resolveRepoConfig)
 }
 
-// resolveHookProvisionCmd is the retry-and-classify loop behind
-// hookUsesProvisionCmd, extracted so a test can drive it against a stubbed
-// resolver without swapping the whole gate. An answered resolve — success or a
-// real error about the path — is final on the first try; only unanswered
-// attempts are repeated, mirroring resolveProjectConfig in
-// session/program_resolution.go.
+// resolveHookProvisionCmd is the retry loop behind hookUsesProvisionCmd,
+// extracted so a test can drive it against a stubbed resolver without swapping
+// the whole gate. A successful resolve returns a definite bool; every failure
+// is retried within the budget and the last error is returned, so
+// mintForProvision degrades loudly rather than fabricating "no provision_cmd".
+//
+// The previous implementation classified errors via
+// config.ResolveWentUnanswered: only the unanswered class was retried, every
+// other error was treated as a final verdict about the path. That was unsafe
+// because the "answered" class also held transient environmental failures —
+// raw *fs.PathError reads of the in-repo/global/legacy config
+// (EMFILE/ENFILE/EIO), checkout-marker I/O errors, and git children that
+// completed with a transient nonzero exit (#8435 review). Those prove nothing
+// about provision_cmd but were fabricated as "no provision_cmd" on the first
+// try, routing the mint into the silent early return with no skip, no reason,
+// and no log — the exact silence the file's doc comment says this feature
+// exists to prevent. The enumeration of "which errors are verdicts" was never
+// complete (#3500), so the gate now fails toward degrade loudly for every
+// error: a genuine verdict fails the provision's own resolve anyway, so the
+// loud degrade loses nothing.
 func resolveHookProvisionCmd(repoRoot string, resolve func(string) (*config.ResolvedConfig, error)) (bool, error) {
 	attempts := hookProbeAttempts
 	if attempts < 1 {
 		attempts = 1
 	}
-	var unanswered error
+	var lastErr error
 	for attempt := 1; attempt <= attempts; attempt++ {
 		if attempt > 1 && hookProbeRetryPause > 0 {
 			time.Sleep(hookProbeRetryPause)
@@ -290,15 +314,9 @@ func resolveHookProvisionCmd(repoRoot string, resolve func(string) (*config.Reso
 			}
 			return resolved.RemoteHooks.UsesProvisionCmd(), nil
 		}
-		if !config.ResolveWentUnanswered(err) {
-			// An answered failure (not a repo, invalid config): the provision
-			// hits the same resolution deterministically and reports its own
-			// error, so false is correct here.
-			return false, nil
-		}
-		unanswered = err
+		lastErr = err
 	}
-	return false, unanswered
+	return false, lastErr
 }
 
 // revalidateAfterProvision re-checks a credential once the sandbox it was minted

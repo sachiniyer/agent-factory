@@ -5,9 +5,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -347,12 +349,17 @@ func TestPushPlacementLicensed_TheHookArmIsTheProjectLicence(t *testing.T) {
 
 // --- the transient resolve failure that must not be swallowed -----------------
 //
-// hookUsesProvisionCmd collapses every resolveRepoConfig error into a fabricated
-// false, routing transient "git never answered" failures into the silent early
-// return indistinguishable from "this kind never had a callback." The fix
-// retries unanswered probes and returns the error so mintForProvision can
-// degrade loudly. These tests exercise the retry loop (resolveHookProvisionCmd)
-// and the degrade (mintForProvision through the gate).
+// resolveHookProvisionCmd retries every resolve error within its budget and
+// returns the last error so mintForProvision can degrade loudly. The previous
+// implementation classified errors via config.ResolveWentUnanswered, treating
+// any non-unanswered error as a final verdict about the path ("no
+// provision_cmd"), but that "answered" class also held transient environmental
+// failures — *fs.PathError reads (EMFILE/ENFILE/EIO), checkout-marker I/O
+// errors, and git children that completed with a transient nonzero exit — which
+// prove nothing about provision_cmd and were fabricated as "no provision_cmd"
+// on the first try, routing the mint into the silent early return. These
+// tests exercise the retry loop (resolveHookProvisionCmd) and the degrade
+// (mintForProvision through the gate) for every error class.
 
 // hookProbeUnanswered constructs the error shape the codebase classifies as
 // "git never answered" — the same chain config.RepoFromPath produces when the
@@ -362,9 +369,36 @@ func hookProbeUnanswered(err string) error {
 }
 
 // hookAnsweredFailure stands in for a resolved-but-invalid config: a real error
-// that is NOT unanswered, so the probe must not retry it.
+// that is NOT unanswered (config.ResolveWentUnanswered returns false for it).
+// The fix retries every error class, so this is now retried and degraded on
+// like any other.
 func hookAnsweredFailure(err string) error {
 	return errors.New(err)
+}
+
+// hookProbeTransientFsError constructs the raw *fs.PathError shape that escapes
+// from the in-repo/global/legacy config readers and checkout-marker reads when
+// the filesystem fails transiently (EMFILE/ENFILE/EIO). It does not carry
+// config.ErrRepoProbeUnanswered, so the previous classification treated it as an
+// answered verdict about the path — the bug.
+func hookProbeTransientFsError(msg string) error {
+	return fmt.Errorf("%s: %w", msg, &fs.PathError{
+		Op: "read", Path: "/repo/.agent-factory/config.toml", Err: syscall.EIO,
+	})
+}
+
+// hookProbeTransientGitExit constructs the shape a git child produces when it
+// completes with a nonzero exit for a transient infrastructure reason (EIO
+// inside git). config.probeWentUnanswered classifies a completed nonzero exit
+// as "answered" (git ran, diagnosed, exited), so the error does not carry
+// config.ErrRepoProbeUnanswered — but the exit proves nothing about the path
+// if the failure was environmental.
+func hookProbeTransientGitExit(msg string) error {
+	err := exec.Command("false").Run()
+	if err == nil {
+		panic("false did not exit nonzero")
+	}
+	return fmt.Errorf("%s: %w", msg, err)
 }
 
 // TestResolveHookProvisionCmd_RetriesAnUnansweredProbeAndSucceeds: the first
@@ -405,23 +439,29 @@ func TestResolveHookProvisionCmd_ReturnsErrorOnPersistentUnanswered(t *testing.T
 	assert.ErrorIs(t, err, config.ErrRepoProbeUnanswered, "the returned error must carry the unanswered sentinel")
 }
 
-// TestResolveHookProvisionCmd_AnsweredFailureIsFinal: a resolve that answers
-// with a real error (not-a-repo, invalid config) is NOT retried — the
-// provision's own resolve hits the same deterministically, so false is correct.
-func TestResolveHookProvisionCmd_AnsweredFailureIsFinal(t *testing.T) {
+// TestResolveHookProvisionCmd_RetriesEveryFailureBeforeDegrading: a resolve that
+// fails with any error — including an "answered" failure shape like
+// not-a-repo or invalid-config — is retried within the budget and the error is
+// returned, so mintForProvision can degrade loudly. The previous implementation
+// treated non-unanswered errors as final verdicts about the path (returning
+// false, nil on attempt 1), but the "answered" class also holds transient
+// environmental failures that prove nothing about provision_cmd.
+func TestResolveHookProvisionCmd_RetriesEveryFailureBeforeDegrading(t *testing.T) {
 	prevAttempts, prevPause := hookProbeAttempts, hookProbeRetryPause
 	hookProbeAttempts, hookProbeRetryPause = 3, 0
 	t.Cleanup(func() { hookProbeAttempts, hookProbeRetryPause = prevAttempts, prevPause })
 
 	calls := 0
+	probeErr := hookAnsweredFailure("not a git repository")
 	resolve := func(string) (*config.ResolvedConfig, error) {
 		calls++
-		return nil, hookAnsweredFailure("not a git repository")
+		return nil, probeErr
 	}
 	got, err := resolveHookProvisionCmd("/repo", resolve)
-	assert.False(t, got)
-	assert.NoError(t, err, "an answered failure is final — not an error to the caller")
-	assert.Equal(t, 1, calls, "answered failures must not be retried")
+	assert.False(t, got, "a failure is not a verdict about provision_cmd")
+	require.Error(t, err, "every failure must be returned as an error, never fabricated as (false, nil)")
+	assert.Equal(t, probeErr, err, "the returned error must be the resolver's own error")
+	assert.Equal(t, 3, calls, "every failure must be retried within the budget, not just unanswered")
 }
 
 // TestResolveHookProvisionCmd_AnsweredNoProvisionCmd: a resolved repo that does
@@ -444,6 +484,81 @@ func TestResolveHookProvisionCmd_NilRemoteHooks(t *testing.T) {
 	got, err := resolveHookProvisionCmd("/repo", resolve)
 	assert.False(t, got)
 	assert.NoError(t, err)
+}
+
+// TestResolveHookProvisionCmd_RetriesAndErrorsOnATransientFsError: the core
+// regression. A raw *fs.PathError (EIO reading the in-repo config) does NOT
+// carry config.ErrRepoProbeUnanswered, so the previous classification treated
+// it as an answered verdict about the path and fabricated (false, nil) on the
+// first try. The fix retries every error, so a transient fs failure is retried
+// within the budget and the error is returned for the loud degrade.
+func TestResolveHookProvisionCmd_RetriesAndErrorsOnATransientFsError(t *testing.T) {
+	prevAttempts, prevPause := hookProbeAttempts, hookProbeRetryPause
+	hookProbeAttempts, hookProbeRetryPause = 3, 0
+	t.Cleanup(func() { hookProbeAttempts, hookProbeRetryPause = prevAttempts, prevPause })
+
+	calls := 0
+	probeErr := hookProbeTransientFsError("failed to read in-repo config")
+	resolve := func(string) (*config.ResolvedConfig, error) {
+		calls++
+		return nil, probeErr
+	}
+	got, err := resolveHookProvisionCmd("/repo", resolve)
+	assert.False(t, got, "a transient fs failure is not a verdict about provision_cmd")
+	require.Error(t, err, "a transient fs failure must not be fabricated as (false, nil)")
+	assert.Equal(t, probeErr, err, "the returned error must be the resolver's own fs error")
+	assert.Equal(t, 3, calls, "a transient fs error must be retried within the budget, not treated as answered-final")
+	assert.False(t, config.ResolveWentUnanswered(probeErr),
+		"the probe error must NOT be classified unanswered — this is the gap the previous classification fell into")
+}
+
+// TestResolveHookProvisionCmd_RetriesAndErrorsOnATransientGitExit: a git child
+// that completes with a nonzero exit (here standing in for a transient EIO
+// inside git) is classified as "answered" by config.probeWentUnanswered, so it
+// does NOT carry config.ErrRepoProbeUnanswered. The previous classification
+// treated it as a final verdict, but a transient nonzero exit proves nothing
+// about the path. The fix retries every error.
+func TestResolveHookProvisionCmd_RetriesAndErrorsOnATransientGitExit(t *testing.T) {
+	prevAttempts, prevPause := hookProbeAttempts, hookProbeRetryPause
+	hookProbeAttempts, hookProbeRetryPause = 3, 0
+	t.Cleanup(func() { hookProbeAttempts, hookProbeRetryPause = prevAttempts, prevPause })
+
+	calls := 0
+	probeErr := hookProbeTransientGitExit("failed to get git repo root")
+	resolve := func(string) (*config.ResolvedConfig, error) {
+		calls++
+		return nil, probeErr
+	}
+	got, err := resolveHookProvisionCmd("/repo", resolve)
+	assert.False(t, got, "a transient git exit is not a verdict about provision_cmd")
+	require.Error(t, err, "a transient git exit must not be fabricated as (false, nil)")
+	assert.Equal(t, probeErr, err, "the returned error must be the resolver's own git exit error")
+	assert.Equal(t, 3, calls, "a transient git exit must be retried within the budget, not treated as answered-final")
+	assert.False(t, config.ResolveWentUnanswered(probeErr),
+		"the probe error must NOT be classified unanswered — this is the gap the previous classification fell into")
+}
+
+// TestResolveHookProvisionCmd_RetriesATransientFsErrorAndSucceeds: the first
+// attempts fail with a transient *fs.PathError, the last succeeds. The retry
+// loop must surface the eventual answer rather than fabricating false from the
+// transient failure on attempt 1.
+func TestResolveHookProvisionCmd_RetriesATransientFsErrorAndSucceeds(t *testing.T) {
+	prevAttempts, prevPause := hookProbeAttempts, hookProbeRetryPause
+	hookProbeAttempts, hookProbeRetryPause = 3, 0
+	t.Cleanup(func() { hookProbeAttempts, hookProbeRetryPause = prevAttempts, prevPause })
+
+	calls := 0
+	resolve := func(string) (*config.ResolvedConfig, error) {
+		calls++
+		if calls < 3 {
+			return nil, hookProbeTransientFsError("failed to read in-repo config")
+		}
+		return &config.ResolvedConfig{RemoteHooks: &config.RemoteHooks{ProvisionCmd: "make-machine"}}, nil
+	}
+	got, err := resolveHookProvisionCmd("/repo", resolve)
+	require.NoError(t, err, "the retry must surface the eventual answer, not the transient failure")
+	assert.True(t, got, "the repo uses provision_cmd")
+	assert.Equal(t, 3, calls, "two transient fs failures were retried before the third succeeded")
 }
 
 // TestMintForProvision_DegradesLoudlyOnAnUnansweredHookProbe: the core bug. A
@@ -495,11 +610,75 @@ func TestMintForProvision_AnUnansweredProbeWithNoMinterStillDegrades(t *testing.
 	assert.Nil(t, spec.PushCredentialSource, "no minter means no push seam to attach")
 }
 
+// TestMintForProvision_DegradesLoudlyOnATransientFsProbeError: the end-to-end
+// regression for the classified-as-answered bug. A transient *fs.PathError
+// (EIO reading the in-repo config) does NOT carry config.ErrRepoProbeUnanswered,
+// so the previous gate fabricated (false, nil) and routed the mint into the
+// silent "this kind never had a callback" early return — no callback env, no
+// push-credential seam, no MarkMintSkipped, no UnavailableReason, no log — while
+// the provision's independent resolve succeeded and ran the provision_cmd
+// contract. The fix treats every probe error as retryable, so the transient fs
+// failure now reaches the loud-degrade path: push seam attached, skip recorded,
+// reason surfaced.
+func TestMintForProvision_DegradesLoudlyOnATransientFsProbeError(t *testing.T) {
+	prev := hookUsesProvisionCmd
+	t.Cleanup(func() { hookUsesProvisionCmd = prev })
+	probeErr := hookProbeTransientFsError("failed to read in-repo config")
+	hookUsesProvisionCmd = func(string) (bool, error) { return false, probeErr }
+
+	src := &fakePushSource{}
+	spec := ProvisionSpec{RepoRoot: "/repo"}
+	cred := mintForProvision(&spec, BackendHook, src)
+
+	assert.False(t, cred.Granted(), "no callback was minted")
+	assert.NotEmpty(t, cred.UnavailableReason,
+		"a transient fs error must degrade loudly — it is not the silent 'never had a callback' arm")
+	assert.Contains(t, cred.UnavailableReason, "could not resolve the repo config")
+	assert.Contains(t, cred.UnavailableReason, "failed to read in-repo config",
+		"the reason must carry the resolver's own error text so surfaces can see what failed")
+	assert.Equal(t, 0, src.mints, "no mint must have run — the callback could not be delivered to a provision_cmd we could not confirm")
+	assert.Equal(t, 1, src.skips,
+		"the skipped mint must be recorded, or the daemon reads the empty registry as a revocation (#8438)")
+	assert.Same(t, src, spec.PushCredentialSource,
+		"the push seam must be attached so the clone can still authenticate a private origin — the #8267/#8327 contract")
+	assert.Empty(t, spec.CallbackToken)
+	assert.Empty(t, spec.CallbackURL)
+}
+
+// TestMintForProvision_DegradesLoudlyOnATransientGitExitProbeError: the
+// end-to-end regression for the git-exit variant. A git child that completes
+// with a transient nonzero exit is classified as "answered" by
+// config.probeWentUnanswered, so it was fabricated as (false, nil) by the
+// previous gate. The fix treats it as retryable and degrades loudly.
+func TestMintForProvision_DegradesLoudlyOnATransientGitExitProbeError(t *testing.T) {
+	prev := hookUsesProvisionCmd
+	t.Cleanup(func() { hookUsesProvisionCmd = prev })
+	probeErr := hookProbeTransientGitExit("failed to get git repo root")
+	hookUsesProvisionCmd = func(string) (bool, error) { return false, probeErr }
+
+	src := &fakePushSource{}
+	spec := ProvisionSpec{RepoRoot: "/repo"}
+	cred := mintForProvision(&spec, BackendHook, src)
+
+	assert.False(t, cred.Granted(), "no callback was minted")
+	assert.NotEmpty(t, cred.UnavailableReason,
+		"a transient git exit must degrade loudly — it is not the silent 'never had a callback' arm")
+	assert.Contains(t, cred.UnavailableReason, "could not resolve the repo config")
+	assert.Equal(t, 0, src.mints)
+	assert.Equal(t, 1, src.skips,
+		"the skipped mint must be recorded, or the daemon reads the empty registry as a revocation (#8438)")
+	assert.Same(t, src, spec.PushCredentialSource,
+		"the push seam must be attached so the clone can still authenticate a private origin")
+	assert.Empty(t, spec.CallbackToken)
+	assert.Empty(t, spec.CallbackURL)
+}
+
 // TestMintForProvision_AnsweredNoProvisionCmdIsTheSilentEarlyReturn: a repo
-// that ANSWERS "I'm not provision_cmd" (launch_cmd) takes the ordinary silent
+// that resolves "I'm not provision_cmd" (launch_cmd) takes the ordinary silent
 // early return — nothing was lost, so there is nothing to say. This is the
-// control for the degrade test above: the silence is correct for an answered
-// false, wrong only for an unanswered one.
+// control for the degrade tests above: the silence is correct for a RESOLVED
+// false, wrong for every error the probe now retries (unanswered, transient fs,
+// transient git exit).
 func TestMintForProvision_AnsweredNoProvisionCmdIsTheSilentEarlyReturn(t *testing.T) {
 	prev := hookUsesProvisionCmd
 	t.Cleanup(func() { hookUsesProvisionCmd = prev })
