@@ -2,6 +2,7 @@ package session
 
 import (
 	"bufio"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -41,10 +42,15 @@ type tmuxModel struct {
 	// launching names a pane whose root is still af's launch shim, until the
 	// model makes the shim refuse; the pane then reads as its failOnStart pane.
 	launching map[string]*launchingPane
-	output    map[string]string
-	started   []string
-	killed    []string
-	missing   *exec.ExitError
+	// unkillable names sessions whose kill-session the server REFUSES while
+	// leaving the session alive — the failure shape close.go reports as
+	// ErrSessionStillAlive. nil (the zero value) means every kill-session
+	// succeeds, which is the behavior every existing tmuxModel test relies on.
+	unkillable map[string]bool
+	output     map[string]string
+	started    []string
+	killed     []string
+	missing    *exec.ExitError
 }
 
 func newTmuxModel(t *testing.T, alive ...string) *tmuxModel {
@@ -153,6 +159,13 @@ func (m *tmuxModel) answer(c *exec.Cmd) ([]byte, error) {
 		return nil, m.gone(name)
 	case strings.Contains(joined, "kill-session"):
 		m.killed = append(m.killed, name)
+		if m.unkillable[name] {
+			// kill-session answered with a failure and the session stays up:
+			// close.go's probe confirms it alive and reports ErrSessionStillAlive
+			// rather than a timeout. Models a refused kill the way cleanupExec
+			// (tab_cleanup_retry_test.go) does for the close path.
+			return nil, errors.New("kill-session refused")
+		}
 		delete(m.alive, name)
 		delete(m.finished, name)
 		return nil, nil
