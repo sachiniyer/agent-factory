@@ -705,3 +705,222 @@ func TestCreateSessionRequest_SandboxProvenanceSurvivesGob(t *testing.T) {
 	assert.Equal(t, "sess-a", got.CreatedBySandbox)
 	assert.False(t, got.creatorPushEligible, "the verdict does not ride the wire — the create derives it server-side")
 }
+
+// --- the taint-ledger withhold windows (#8267 review, P2-2) -------------------
+//
+// refuseCredentialedHookCreate's verdict is the durable creatorPushEligible
+// stamp a lane carries forever. Every other credential-granting path — the
+// /v1/GitCredential route and the provision-time clone fetch — applies two
+// taint-ledger withholds before lending: pushTaintsRestored (fail-closed
+// while the restore pass is unfinished) and grantRefusal (fail-closed on any
+// unconfirmed ledger entry, which withholds everywhere). The create gate
+// must apply them too, or a creator the ledger withholds — whose own
+// credential ask the route refuses — is stamped eligible for a lane that
+// outlives the withhold window, laundering the GitHub authority the gate's
+// own doc comment forbids.
+
+// failTaintRestore makes the restore pass fail the way a transient disk
+// error does: a restored sandbox-created row's taint can't be written, so
+// the ledger stays restored=false and grants are withheld with
+// refusePushTaintsLoading until the ledger is repaired. The ledger stays
+// READABLE (a real, empty struct) — the bug's scenario is a failed WRITE,
+// not a corrupted file; a deferred taint, not a corrupted one — so the
+// creator's machine shows clean to taintsFor, exactly the blind spot the
+// gate omits pushTaintsRestored/grantRefusal for.
+func (pf *pushFixture) failTaintRestore(t *testing.T) {
+	t.Helper()
+	pf.mgr.pushCreds.taints.restored.Store(false)
+	pf.track(t, session.InstanceData{ID: "child-1", Title: "child", CreatedBySandbox: "x"})
+	pf.placeOn(t, "child", session.RuntimeMachine{Host: "box9.example"})
+	// A readable ledger the writer refuses to write through (a symlink to a
+	// read-only real file), exactly as TestRestoredRowsTheOperatorDidNotPlaceAreTaintedFirst.
+	// The content is a valid empty pushLedger struct (NOT "[]", which would
+	// make the read fail and taint every machine — a different bug state).
+	real := filepath.Join(t.TempDir(), "real.json")
+	require.NoError(t, os.WriteFile(real, []byte("{}"), 0o600))
+	require.NoError(t, os.Symlink(real, pf.mgr.pushCreds.taints.path))
+	pf.mgr.recordRestoredPlacements()
+	require.False(t, pf.mgr.pushCreds.taints.restored.Load(), "precondition: the restore pass is unfinished")
+}
+
+// restoreLedger repairs the failing ledger so the next restore pass succeeds
+// and the deferred taint lands on the creator's machine — the laundering
+// scenario's aftermath.
+func (pf *pushFixture) restoreLedger(t *testing.T) {
+	t.Helper()
+	require.NoError(t, os.Remove(pf.mgr.pushCreds.taints.path))
+}
+
+// recordUnconfirmedEntry records a placement af can't place on an identified
+// machine (a sandbox.ssh whose host never resolves): it lands UNCONFIRMED,
+// with an empty identity that matches no machine — invisible to taintsFor but
+// seen by grantRefusal, which withholds everywhere. Recorded while no host is
+// licensed (RecordPlacement refuses an unproven identity with a host opted
+// in), then the licence is restored so the creator (me on box1) is eligible.
+func (pf *pushFixture) recordUnconfirmedEntry(t *testing.T) string {
+	t.Helper()
+	licensedBox1 := pf.mgr.Config().Hosts["box1"]
+	pf.setConfig(func(c *config.Config) { c.Hosts = map[string]config.HostConfig{"box1": {Host: "box1.example"}} })
+	creds := newSandboxCredentials(pf.mgr, "child-1")
+	require.NoError(t, creds.RecordPlacement(session.Placement{Title: "child", Why: "x", Machine: session.RuntimeMachine{SandboxSSH: "/usr/local/bin/to-box"}}))
+	thin, err := pf.mgr.pushCreds.taints.unconfirmed()
+	require.NoError(t, err)
+	require.Len(t, thin, 1, "precondition: an unconfirmed entry exists")
+	// Restore the licence on box1 so me (ssh on box1) is eligible again —
+	// the entry withholds its credential ask anyway, exactly as the route
+	// shows the creator.
+	pf.setConfig(func(c *config.Config) { c.Hosts = map[string]config.HostConfig{"box1": licensedBox1} })
+	return thin[0].ID
+}
+
+// While the restore pass is unfinished, a credentialed hook create is
+// refused with the SAME restore-gate refusal the route applies — nothing is
+// lent while the ledger is unfinished, so nothing is stamped eligible. The
+// creator's own credential ask is refused identically in the same state
+// (anti-vacuous: the route's gate and the create's gate agree).
+func TestSandboxScopedCreate_ARestoreWithholdRefusesTheCredentialedHookCreate(t *testing.T) {
+	pf := newPushFixture(t)
+	pf.licenseHooks(t, true)
+	pf.failTaintRestore(t)
+
+	// Control: the creator's own ask is refused with refusePushTaintsLoading.
+	code, got, msg := pf.askOwn(t)
+	requireRefused(t, code, got, msg, refusePushTaintsLoading)
+
+	// The credentialed hook create is refused the same way — not stamped
+	// eligible, as the bug let it be.
+	code, out, called, _ := pf.scopedCreate(t, `{"title":"lane","backend":"hook"}`)
+	assert.NotEqual(t, http.StatusOK, code)
+	assert.Contains(t, out, refusePushTaintsLoading)
+	assert.False(t, called, "a refused create provisions nothing")
+}
+
+// While the restore pass is unfinished but the licence is OFF, the create
+// lands uncredentialed (the licence refusal is suppressed the same way it
+// always is) — but the verdict is stamped INELIGIBLE, so the lane cannot gain
+// credentials once the ledger is repaired and the licence turned on. The
+// durable stamp does not carry standing the creator never had.
+func TestSandboxScopedCreate_ARestoreWithholdStampsIneligibleWhileLicenceIsOff(t *testing.T) {
+	pf := newPushFixture(t)
+	pf.licenseHooks(t, false)
+	pf.failTaintRestore(t)
+
+	code, out, called, captured := pf.scopedCreate(t, `{"title":"lane","backend":"hook"}`)
+	require.Equal(t, http.StatusOK, code, out)
+	require.True(t, called)
+	assert.False(t, captured.creatorPushEligible, "the withhold-window verdict is stamped ineligible, not eligible")
+
+	// End-to-end: repair the ledger (so the deferred taint lands on box9,
+	// NOT on the creator's box1 — the creator's own machine stays clean) and
+	// turn the licence on. The lane, stamped ineligible, is refused on the
+	// route AND on the provision-time fetch — it never reads the token.
+	pf.restoreLedger(t)
+	lane, err := session.NewInstance(session.InstanceOptions{
+		Title: "lane", Path: pf.me.Path, Program: "claude",
+		CreatedBySandbox:    captured.CreatedBySandbox,
+		CreatorPushEligible: captured.creatorPushEligible,
+	})
+	require.NoError(t, err)
+	lane.SetStartedForTest(true)
+	lane.SetStatusForTest(session.Ready)
+	pf.placeHook("lane", "ref-lane")
+	pf.mgr.mu.Lock()
+	pf.mgr.instances[daemonInstanceKey(pf.repoA, "lane")] = lane
+	pf.mgr.mu.Unlock()
+	secret, err := pf.mgr.sandboxTokens.mint(lane.ID)
+	require.NoError(t, err)
+	pf.giveForward(secret, "ref-lane")
+
+	pf.licenseHooks(t, true)
+	code, got, msg := pf.ask(t, secret, "https", "github.com", "owner/repo.git")
+	requireRefused(t, code, got, msg, refusePushSandboxCreated)
+	_, fetchErr := pf.fetch(t, lane.ID, "https://github.com/owner/repo.git")
+	require.Error(t, fetchErr)
+	assert.Contains(t, fetchErr.Error(), refusePushSandboxCreated)
+	assert.Zero(t, pf.tokenReads.Load(), "an ineligible-stamped lane never reads the token")
+}
+
+// An unconfirmed ledger entry withholds the credentialed hook create the same
+// way it withholds every grant: it is invisible to the gate's taintsFor read
+// (its identity is empty), so without grantRefusal the gate would stamp the
+// creator eligible. With the fix the create is refused with the entry's
+// refusal, matching the creator's own credential ask in the same state.
+func TestSandboxScopedCreate_AnUnconfirmedEntryRefusesTheCredentialedHookCreate(t *testing.T) {
+	pf := newPushFixture(t)
+	pf.licenseHooks(t, true)
+	entry := pf.recordUnconfirmedEntry(t)
+
+	// Control: the creator's own ask is withheld everywhere.
+	code, got, msg := pf.askOwn(t)
+	requireRefused(t, code, got, msg, "af hosts reset-trust --entry "+entry)
+
+	// The credentialed hook create is refused with the same refusal — not
+	// stamped eligible, as the bug let it be.
+	code, out, called, _ := pf.scopedCreate(t, `{"title":"lane","backend":"hook"}`)
+	assert.NotEqual(t, http.StatusOK, code)
+	assert.Contains(t, out, "af hosts reset-trust --entry "+entry)
+	assert.False(t, called, "a refused create provisions nothing")
+
+	// Clearing the entry lets the create through and stamps it eligible:
+	// the withhold was the entry's, not the creator's standing.
+	require.NoError(t, (&controlServer{manager: pf.mgr}).ResetPushTrust(ResetPushTrustRequest{Entry: entry}, &ResetPushTrustResponse{}))
+	code, out, called, captured := pf.scopedCreate(t, `{"title":"lane2","backend":"hook"}`)
+	require.Equal(t, http.StatusOK, code, out)
+	require.True(t, called)
+	assert.True(t, captured.creatorPushEligible, "once the entry clears, an eligible creator's verdict is stamped")
+}
+
+// While an unconfirmed entry exists but the licence is OFF, the create lands
+// uncredentialed but is stamped INELIGIBLE — the entry's global withhold is
+// recorded on the stamp, so the lane cannot gain credentials when the entry
+// clears and the licence turns on independently of the stamp.
+func TestSandboxScopedCreate_AnUnconfirmedEntryStampsIneligibleWhileLicenceIsOff(t *testing.T) {
+	pf := newPushFixture(t)
+	pf.licenseHooks(t, false)
+	pf.recordUnconfirmedEntry(t)
+
+	code, out, called, captured := pf.scopedCreate(t, `{"title":"lane","backend":"hook"}`)
+	require.Equal(t, http.StatusOK, code, out)
+	require.True(t, called)
+	assert.False(t, captured.creatorPushEligible, "the unconfirmed-entry withhold is stamped ineligible, not eligible")
+}
+
+// Control: a real (identity-bearing) taint on the creator's machine is still
+// caught by pushMachineTrusted ahead of the new ledger gates — the fix
+// preserves the existing behaviour that a tainted creator cannot dispatch a
+// credentialed lane. The new withholds only cover the states the gate's
+// taintsFor read is blind to.
+func TestSandboxScopedCreate_ARealTaintOnTheCreatorIsStillCaught(t *testing.T) {
+	pf := newPushFixture(t)
+	pf.licenseHooks(t, true)
+	// me is on box1: taint box1 directly, so pushMachineTrusted sees it.
+	pf.taint(t, "child-1", "child", "created by another session's af", box1Host)
+
+	// The creator's own ask is refused with refusePushHostTainted.
+	code, got, msg := pf.askOwn(t)
+	requireRefused(t, code, got, msg, refusePushHostTainted)
+
+	// The credentialed hook create is refused with refuseCredentialedHookCreateText
+	// (pushMachineTrusted fails before the new ledger gates are reached).
+	code, out, called, _ := pf.scopedCreate(t, `{"title":"lane","backend":"hook"}`)
+	assert.NotEqual(t, http.StatusOK, code)
+	assert.Contains(t, out, refuseCredentialedHookCreateText)
+	assert.False(t, called)
+}
+
+// The happy path is unchanged: with the restore pass complete and a clean
+// ledger, an eligible creator's credentialed hook create is admitted and
+// stamped eligible, and the lane is answered end-to-end.
+func TestSandboxScopedCreate_ACleanLedgerStillStampsTheEligibleCreator(t *testing.T) {
+	pf := newPushFixture(t)
+	pf.licenseHooks(t, true)
+
+	code, out, called, captured := pf.scopedCreate(t, `{"title":"lane","backend":"hook"}`)
+	require.Equal(t, http.StatusOK, code, out)
+	require.True(t, called)
+	assert.True(t, captured.creatorPushEligible, "an eligible creator on a clean ledger is stamped eligible")
+
+	// And the creator's own ask is answered — the same state through the route.
+	code, got, msg := pf.askOwn(t)
+	requireAnswered(t, code, got, msg)
+}

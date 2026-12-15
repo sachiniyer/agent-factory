@@ -226,6 +226,17 @@ const refuseCredentialedHookCreateText = "this project lends its provision_cmd h
 // dispatch further lanes. Anything else — an off-box session on a machine af
 // does not license for pushes, a tainted one, a row that is gone — must not
 // launder GitHub authority through a credentialed lane it then prompts.
+//
+// The verdict this gate returns is the durable creatorPushEligible stamp a
+// lane carries for its whole life, so it must fail closed on the same two
+// taint-ledger withholds every credential-granting path applies (#8267
+// review, P2-2): pushTaintsRestored (nothing is lent while the restore pass
+// is unfinished) and grantRefusal (any unconfirmed ledger entry withholds
+// everywhere). A creator the ledger withholds — whose own credential ask
+// the route refuses — must not be stamped eligible for a lane that outlives
+// the withhold window; otherwise it launders the GitHub authority the
+// gate's own doc comment forbids exactly through the credentialed lane it
+// then prompts.
 func (m *Manager) refuseCredentialedHookCreate(owner string) error {
 	m.mu.Lock()
 	caller, _ := m.trackedSessionByIDLocked(owner)
@@ -233,10 +244,17 @@ func (m *Manager) refuseCredentialedHookCreate(owner string) error {
 	if caller != nil && !offBoxBackendType(instanceBackendType(caller)) {
 		return nil
 	}
-	if m.pushEligible(caller) && m.pushMachineTrusted(caller) {
-		return nil
+	if !m.pushEligible(caller) || !m.pushMachineTrusted(caller) {
+		return sandboxRefusal(refuseCredentialedHookCreateText)
 	}
-	return sandboxRefusal(refuseCredentialedHookCreateText)
+	if !m.pushTaintsRestored() {
+		return sandboxRefusal(refusePushTaintsLoading)
+	}
+	placement, _ := instancePushPlacement(caller)
+	if err := m.grantRefusal(owner, placement.Machine.Identity(), ""); err != nil {
+		return err
+	}
+	return nil
 }
 
 // hookVerdictForSandboxCreate reports whether req is a create carrying sandbox
