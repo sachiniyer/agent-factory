@@ -266,7 +266,7 @@ func TestDeliverTaskPromptOutcome_CommittedAutoCreate_PreservesMarker(t *testing
 		Program:       "claude",
 		Enabled:       true,
 	}
-	_, _, err := deliverTaskPromptOutcome(tsk, tsk.Prompt, true)
+	_, _, err := deliverTaskPromptRun(tsk, tsk.Prompt, true, new(task.RunKey))
 	if err == nil {
 		t.Fatal("expected deliverTaskPromptOutcome to surface the committed auto-create error")
 	}

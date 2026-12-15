@@ -223,7 +223,7 @@ func TestDeliverCronTaskPrompt_CatchesUpOnDetach(t *testing.T) {
 	var status string
 	var err error
 	go func() {
-		status, err = deliverCronTaskPrompt(tsk, tsk.Prompt)
+		status, err = deliverCronTaskPromptRun(tsk, tsk.Prompt, new(task.RunKey))
 		close(done)
 	}()
 
@@ -382,7 +382,7 @@ func TestDeliverCronTaskPrompt_NeverPastesWhileAttached(t *testing.T) {
 	var status string
 	var err error
 	go func() {
-		status, err = deliverCronTaskPrompt(tsk, tsk.Prompt)
+		status, err = deliverCronTaskPromptRun(tsk, tsk.Prompt, new(task.RunKey))
 		close(done)
 	}()
 
