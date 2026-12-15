@@ -4,6 +4,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode"
 
 	"github.com/stretchr/testify/require"
 )
@@ -184,6 +185,95 @@ func TestMarkUserKilledClearsAttention(t *testing.T) {
 func TestNormalizeAttentionReasonCapsLength(t *testing.T) {
 	long := strings.Repeat("é", MaxAttentionReasonLen+10)
 	require.Len(t, []rune(NormalizeAttentionReason(long)), MaxAttentionReasonLen)
+}
+
+// TestNormalizeAttentionReasonStripsControlCharacters pins the fix for the
+// sidebar row-corruption / terminal-escape-injection bug: an agent-controllable
+// reason containing newlines, tabs, ANSI escapes or other control runes must be
+// single-lined and stripped of control bytes before it is persisted, the same
+// discipline session titles and the other row-embedded diagnostics already apply.
+func TestNormalizeAttentionReasonStripsControlCharacters(t *testing.T) {
+	cases := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{
+			name: "interior newline collapsed to a space",
+			in:   "line one\nline two",
+			want: "line one line two",
+		},
+		{
+			name: "carriage return collapsed",
+			in:   "line one\r\nline two",
+			want: "line one line two",
+		},
+		{
+			name: "tab collapsed",
+			in:   "a\tb",
+			want: "a b",
+		},
+		{
+			name: "ANSI color escape stripped",
+			in:   "\x1b[31mred alert\x1b[0m",
+			want: "[31mred alert [0m",
+		},
+		{
+			name: "ANSI escape with hide-cursor stripped of control bytes",
+			in:   "please approve\x1b[?25l",
+			want: "please approve [?25l",
+		},
+		{
+			name: "vertical tab and form feed stripped",
+			in:   "a\x0bb\x0cc",
+			want: "a b c",
+		},
+		{
+			name: "null byte stripped",
+			in:   "a\x00b",
+			want: "a b",
+		},
+		{
+			name: "leading and trailing control runes trimmed",
+			in:   "\n\n  hello  \n\n",
+			want: "hello",
+		},
+		{
+			name: "only control runes becomes empty",
+			in:   "\n\r\t\x1b",
+			want: "",
+		},
+		{
+			name: "plain single-line reason unchanged",
+			in:   "which file should I edit?",
+			want: "which file should I edit?",
+		},
+		{
+			name: "plain reason with multiple spaces unchanged",
+			in:   "a  b",
+			want: "a  b",
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got := NormalizeAttentionReason(c.in)
+			require.Equal(t, c.want, got)
+			require.NotContains(t, got, "\n", "must be single-line")
+			require.NotContains(t, got, "\r", "must contain no carriage returns")
+			require.False(t, strings.IndexFunc(got, unicode.IsControl) >= 0,
+				"result must contain no control runes")
+		})
+	}
+}
+
+// TestNormalizeAttentionReasonCapsLengthAfterSanitization ensures the rune cap
+// still applies after control-character stripping, so a long reason that also
+// contains control runes is both sanitized and bounded.
+func TestNormalizeAttentionReasonCapsLengthAfterSanitization(t *testing.T) {
+	long := strings.Repeat("a", MaxAttentionReasonLen+10) + "\n" + strings.Repeat("b", 50)
+	got := NormalizeAttentionReason(long)
+	require.Len(t, []rune(got), MaxAttentionReasonLen)
+	require.NotContains(t, got, "\n")
 }
 
 func TestSetAttentionRefusesAStoppedAgent(t *testing.T) {

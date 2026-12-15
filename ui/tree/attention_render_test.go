@@ -196,3 +196,62 @@ func TestNeedsYouMarksShareOneRendering(t *testing.T) {
 	fg := termenv.RGBColor(theme.Colors()["attention"].Dark).Sequence(false)
 	require.Contains(t, needsYouMark(AttentionIcon), fg, "the mark carries the attention role's foreground")
 }
+
+// TestInstanceRendererAttentionReasonMultiLineStaysOneLine pins the fix for the
+// sidebar row-corruption bug: a reason containing an interior newline is
+// sanitized at the session boundary (NormalizeAttentionReason), so a
+// collapsed+selected row renders the same number of lines as a plain single-line
+// reason — never the 4-line visually corrupted block an unsanitized reason
+// produced when the injected newline split the detail line.
+func TestInstanceRendererAttentionReasonMultiLineStaysOneLine(t *testing.T) {
+	multi := attentionInstance(t, session.Ready, "line one\nline two")
+	require.Equal(t, "line one line two", multi.Attention().Reason,
+		"the daemon-boundary normalization must collapse the newline before persist")
+	clean := attentionInstance(t, session.Ready, "line one line two")
+
+	r := NewInstanceRenderer()
+	r.SetWidth(120)
+	multiLines := strings.Split(strings.TrimRight(ansiEscape.ReplaceAllString(r.Render(multi, 1, true, false, false), ""), "\n"), "\n")
+	cleanLines := strings.Split(strings.TrimRight(ansiEscape.ReplaceAllString(r.Render(clean, 1, true, false, false), ""), "\n"), "\n")
+	assert.Equal(t, len(cleanLines), len(multiLines),
+		"a sanitized multi-line reason must not produce extra row lines past a clean reason")
+	assert.Contains(t, multiLines[len(multiLines)-1], "needs attention: line one line two",
+		"the reason renders single-line on the detail line")
+}
+
+// TestInstanceRendererAttentionReasonANSIEscapesNotEmitted pins that an
+// agent-supplied ANSI escape sequence in the reason cannot reach the terminal
+// via the styled frame: NormalizeAttentionReason strips the ESC bytes at the
+// boundary, so the raw rendered output carries only lipgloss's own styling
+// escapes, never the agent's.
+func TestInstanceRendererAttentionReasonANSIEscapesNotEmitted(t *testing.T) {
+	inst := attentionInstance(t, session.Ready, "\x1b[31mred alert\x1b[0m")
+	require.NotContains(t, inst.Attention().Reason, "\x1b",
+		"the daemon-boundary normalization must strip ESC before persist")
+
+	r := NewInstanceRenderer()
+	r.SetWidth(120)
+	raw := r.Render(inst, 1, true, false, false)
+	stripped := ansiEscape.ReplaceAllString(raw, "")
+	assert.NotContains(t, stripped, "\x1b",
+		"after stripping lipgloss SGR styling, no ESC bytes may remain in the rendered row")
+}
+
+// TestInstanceRendererAttentionReasonMultiLineExpandedStaysOneLine extends the
+// single-line invariant to the expanded+unselected path, which also shows the
+// detail line and was never covered by an attention test before the fix.
+func TestInstanceRendererAttentionReasonMultiLineExpandedStaysOneLine(t *testing.T) {
+	multi := attentionInstance(t, session.Ready, "line one\nline two")
+	clean := attentionInstance(t, session.Ready, "line one line two")
+
+	r := NewInstanceRenderer()
+	r.SetWidth(120)
+	multiOut := ansiEscape.ReplaceAllString(r.Render(multi, 1, false, false, true), "")
+	cleanOut := ansiEscape.ReplaceAllString(r.Render(clean, 1, false, false, true), "")
+	multiLines := strings.Split(strings.TrimRight(multiOut, "\n"), "\n")
+	cleanLines := strings.Split(strings.TrimRight(cleanOut, "\n"), "\n")
+	assert.Equal(t, len(cleanLines), len(multiLines),
+		"an expanded row with a sanitized reason must produce the same line count as a clean reason")
+	assert.Contains(t, multiOut, "needs attention: line one line two",
+		"the expanded detail line renders the reason single-line")
+}

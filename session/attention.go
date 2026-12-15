@@ -4,6 +4,7 @@ import (
 	"errors"
 	"strings"
 	"time"
+	"unicode"
 )
 
 // AttentionOriginDialogHold marks a request the daemon raised for a launch
@@ -58,9 +59,16 @@ func cloneAttention(a *Attention) *Attention {
 	return &c
 }
 
-// NormalizeAttentionReason trims the reason and caps its length in runes.
+// NormalizeAttentionReason trims the reason, strips any control characters
+// (newlines, ANSI escapes, tabs, ...) so a reason an agent sets cannot corrupt
+// the single-line TUI sidebar row it is embedded in or inject terminal escapes,
+// and caps its length in runes. Mirrors the discipline session titles and the
+// other row-embedded diagnostics already apply (#2640, sanitizeRowDiagnostic).
 func NormalizeAttentionReason(reason string) string {
 	reason = strings.TrimSpace(reason)
+	if strings.IndexFunc(reason, unicode.IsControl) >= 0 {
+		reason = sanitizeRowDiagnostic(reason, "")
+	}
 	if r := []rune(reason); len(r) > MaxAttentionReasonLen {
 		reason = string(r[:MaxAttentionReasonLen])
 	}
