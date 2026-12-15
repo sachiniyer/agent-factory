@@ -344,6 +344,11 @@ The web rail has no state words, so its glyphs differ: an idle row is blank, a
 working row draws a muted spinner, and a row whose agent asked for the user
 (`af sessions attention`) draws a blinking circle in the attention colour.
 
+On either rail a settled Ready row can still read as another state: its
+mechanical idle reason re-buckets it to `○` (broken — a prompt the pane
+provably never took, or an exited process) or `◆` (waiting on a limit), so a
+dropped prompt never wears the healthy waiting mark.
+
 ## Type, spacing and radii
 
 There are **five type steps, four spacing steps and two radii**, shared by every

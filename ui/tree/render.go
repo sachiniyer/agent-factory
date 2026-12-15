@@ -249,7 +249,19 @@ func (r *InstanceRenderer) Render(i *session.Instance, _ int, selected bool, has
 		case session.LiveRunning:
 			join = blankIcon
 		case session.LiveReady:
-			join = readyStyle.Render(readyIcon)
+			// A settled Ready row whose mechanical reason re-buckets it — a
+			// prompt the pane provably never took, or a limit block — reads
+			// broken or waiting on the limit, not healthy-green (#8449 TP-3):
+			// the same reason web/src/status.ts's operatorKind assigns the
+			// same class, mapped by the one shared table so they cannot drift.
+			switch reason, _ := i.IdleReasonSnapshot(); reason.RailKind() {
+			case session.RailKindBroken:
+				join = deadStyle.Render(deadIcon)
+			case session.RailKindWaitingLimit:
+				join = limitStyle.Render(limitIcon)
+			default:
+				join = readyStyle.Render(readyIcon)
+			}
 		case session.LiveDead:
 			join = deadStyle.Render(deadIcon)
 		case session.LiveLost:

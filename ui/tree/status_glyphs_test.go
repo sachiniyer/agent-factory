@@ -3,6 +3,7 @@ package tree
 import (
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -62,6 +63,34 @@ func TestStatusGlyphLegendCoversEveryStatusIcon(t *testing.T) {
 		inst.SetInFlightOpForTest(op)
 		if tail := statusTail(t, inst); tail != "e" {
 			assert.Truef(t, icons[tail], "in-flight op %d draws %q — missing from StatusGlyphs()", op, tail)
+		}
+	}
+
+	// A settled Ready row also re-buckets by its mechanical idle reason
+	// (#8449 TP-3): the reason swaps the drawn glyph without touching the
+	// enums above, so sweep every prompt-delivery status — with and without
+	// pane churn, which is what derives each ready-row reason — the same way.
+	attemptedAt := time.Now().Add(-time.Minute)
+	for _, status := range []session.PromptDeliveryStatus{
+		session.PromptDelivered,
+		session.PromptNotDelivered,
+		session.PromptSentUnverified,
+		session.PromptCouldNotConfirm,
+		session.PromptDeliveryStatus("unforeseen-future"),
+	} {
+		for _, churn := range []bool{false, true} {
+			inst := newInst()
+			inst.SetStatusForTest(session.Ready)
+			require.True(t, inst.RecordPromptAttempt(status, attemptedAt))
+			if churn {
+				_, epoch := inst.InFlightOpAndEpoch()
+				require.True(t, inst.RecordPaneChurnAtEpoch(attemptedAt.Add(time.Second), epoch))
+			}
+			if tail := statusTail(t, inst); tail != "e" {
+				assert.Truef(t, icons[tail],
+					"idle reason from delivery status %q (churn=%v) draws %q — missing from StatusGlyphs()",
+					status, churn, tail)
+			}
 		}
 	}
 

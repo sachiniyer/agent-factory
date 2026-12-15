@@ -26,6 +26,7 @@ func StatusGlyphs() []StatusGlyph {
 		{strings.TrimSpace(readyIcon), "ready · waiting for input"},
 		{strings.TrimSpace(lostIcon), "lost · process vanished · expected back"},
 		{strings.TrimSpace(deadIcon), "dead · process exited or kill pending"},
+		{strings.TrimSpace(deadIcon), "broken · prompt not delivered"},
 		{strings.TrimSpace(archivedIcon), "archived · put away · restartable"},
 		{strings.TrimSpace(limitIcon), "usage limit reached"},
 		{strings.TrimSpace(AttentionIcon), "needs attention"},

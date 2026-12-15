@@ -1122,6 +1122,25 @@
       "notes": "Every surface renders the same daemon Snapshot. The CLI half is the SCRIPTING shape of it, so #3631 made that payload self-describing: `status`, `liveness` and `tabs[].kind` keep their integer types (external scripters already decode them as numbers, and retyping a public field is not a bug fix) and each gained an always-present string twin — `status_name`, `liveness_name`, `tabs[].kind_name` — derived at encode time from the SAME vocabulary tables the `--status` filter and `tab_kinds[].kind` already used (session/state_names.go). The TUI and web are unaffected by construction: they render state as glyphs and rows from the typed struct, never from these words, so this is a wire-shape property of one shared payload rather than a capability a surface can lack."
     },
     {
+      "id": "session.rail-kind",
+      "title": "Classify a rail row by the operator's next action (working / needs you / waiting on a limit / broken / archived)",
+      "tui": {
+        "status": "yes",
+        "pointer": "ui/tree/render.go status-glyph switch — the LiveReady arm consults session.IdleReason.RailKind (session/rail_kind.go) and draws deadIcon/limitIcon over the green dot; the liveness arms are the same switch's LiveLost/LiveDead/LiveLimitReached cases; the legend row lives in ui/tree/status_glyphs.go"
+      },
+      "web": {
+        "status": "yes",
+        "pointer": "web/src/status.ts operatorKind + rowDot (a Ready row whose idle_reason is prompt-not-delivered/process-exited draws the dead circle, usage-limit the limit diamond)"
+      },
+      "cli": {
+        "status": "n/a",
+        "pointer": "`af sessions list` prints the mechanical fields verbatim (liveness_name, idle_reason); the operator grouping is a rail-scan vocabulary and the CLI's scripting shape deliberately carries the ungrouped facts a scripter composes on"
+      },
+      "verdict": "parity",
+      "issue": "#8449",
+      "notes": "The classification exists so a row the evidence says is NOT waiting for input never wears the healthy waiting mark: a Ready row whose prompt provably never delivered is broken, not green — invisible on a collapsed row until #8449 TP-3. One shared Go table, session.IdleReason.RailKind (session/rail_kind.go), owns the idle_reason arms of the web's operatorKind verbatim ('broken', 'waiting-limit'), and parity/operator_kind_test.go pins the mirror in both directions — a reason re-bucketed on one surface alone fails the build. The liveness/op/attention arms need no table: both rails already render them from the same Snapshot fields (the web's rowStatus and the TUI's TOTAL liveness switch are mirrored structures pinned by their own tests), and operatorKind's remaining returns are rowKind reads, not new classes. On the TUI the only reachable re-bucketed Ready row is prompt-not-delivered — IdleReasonFor derives usage-limit/process-exited only under their own livenesses — while the web reads the wire's idle_reason defensively, so the table names all three arms to keep the contract whole."
+    },
+    {
       "id": "session.list.filters",
       "title": "Bound session lists by lifecycle, creation age, and count",
       "tui": {
