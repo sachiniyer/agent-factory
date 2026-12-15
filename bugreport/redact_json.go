@@ -391,6 +391,23 @@ var sensitiveJSONKeys = map[string]bool{
 	// absent from this map so the key-driven walk passes them through
 	// unchanged (then the residual text scrub runs over them harmlessly).
 	"last_cause": true, "remedy": true,
+	// refusal is the needs-operator mark's free-text refusal (#8265).
+	// redactInstanceData scrubs it via scrubDiagnostic — the same class as
+	// LostRestoreFailure.Error and kill_pending.last_cause above — because it is
+	// af-authored refusal text that QUOTES the recorded path and the observed
+	// occupant, and the cleanup and identity refusals both render the session
+	// title inside their remedies (the af sessions kill %q forms and the
+	// worktree path). scrubDiagnostic's family consults r.titles and the tmux
+	// names; the fallback's scrubJSON runs the GENERIC family
+	// (genericBaseTextSpans), which does neither, so a title the typed path
+	// scrubs in place ships verbatim on a record this path could not parse.
+	// Blanking the scalar mirrors last_cause/remedy's per-field treatment
+	// rather than dropping kill_needs_operator wholesale: Kind is a bounded
+	// enum, Occupant is a branch ref or af-minted occupant kind, and At is a
+	// timestamp — the same structural fields the typed path keeps verbatim —
+	// and Path is already covered by the "path" entry above. A record the
+	// typed decode rejects must never be less private than one it accepts.
+	"refusal": true,
 }
 
 // redactUnknownJSON recursively rebuilds a decoded JSON value, blanking any
