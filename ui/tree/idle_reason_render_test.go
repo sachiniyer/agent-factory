@@ -176,6 +176,39 @@ func TestInstanceRendererRestoreWaitDetailLeadsBranch(t *testing.T) {
 		"at this width the branch is what the marker drops")
 }
 
+// TestInstanceRendererReadyRowWithUndeliveredPromptDrawsBroken pins #8449
+// TP-3: a Ready row whose last prompt provably never reached the pane reads
+// BROKEN — the hollow ○ the web's operatorKind draws for the same reason —
+// not the healthy green ● that would hide a dropped prompt on a collapsed
+// row. The detail line keeps naming the reason; the glyph is what carries it
+// to an unselected row.
+func TestInstanceRendererReadyRowWithUndeliveredPromptDrawsBroken(t *testing.T) {
+	t.Parallel()
+
+	inst, err := session.NewInstance(session.InstanceOptions{
+		Title: "worker", Path: t.TempDir(), Program: "claude",
+	})
+	require.NoError(t, err)
+	require.NoError(t, inst.Transition(session.ObserveLiveness(session.LiveReady)))
+	require.True(t, inst.RecordPromptAttempt(session.PromptNotDelivered, time.Now().Add(-time.Hour)))
+	reason, _ := inst.IdleReasonSnapshot()
+	require.Equal(t, session.IdleReasonPromptNotDelivered, reason)
+
+	assert.Equal(t, strings.TrimSpace(deadIcon), statusTail(t, inst),
+		"a Ready row whose prompt never delivered must draw ○, not ●")
+
+	// An ordinary settled Ready row keeps the green dot: only the classified
+	// reasons re-bucket it.
+	calm, err := session.NewInstance(session.InstanceOptions{
+		Title: "waiting", Path: t.TempDir(), Program: "claude",
+	})
+	require.NoError(t, err)
+	require.NoError(t, calm.Transition(session.ObserveLiveness(session.LiveReady)))
+	require.True(t, calm.RecordPromptAttempt(session.PromptDelivered, time.Now().Add(-time.Hour)))
+	assert.Equal(t, strings.TrimSpace(readyIcon), statusTail(t, calm),
+		"a Ready row with no rail kind keeps ●")
+}
+
 // TestInstanceRendererWideSidebarKeepsBranchWithPaneChurn pins the wide-terminal
 // half of #4174: at 200 columns the sidebar is 36 cells, and the old
 // detail-first row `⎇-pane changed · 2m ago · dev…` still cut the branch. With
