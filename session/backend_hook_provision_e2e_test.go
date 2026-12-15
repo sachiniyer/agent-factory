@@ -473,3 +473,141 @@ func TestSSHDOwnershipCheckRejectsAStranger(t *testing.T) {
 	realPort, realKey := throwawaySSHD(t)
 	assert.True(t, sshdOwnsPort(realPort, realKey), "our own sshd must be recognised by its host key")
 }
+
+// hookRewriteConfig writes a temporary ssh_config that rewrites hookAlias to
+// addr:port and supplies the fixture identity, then returns its path. This is the
+// operator ~/.ssh/config whose `HostName` rewrite (#2847) made the hook-provision
+// pin unreachable — written to an explicit file the test injects with -F, since
+// ssh uses the passwd home (not $HOME) for the default config and tests must not
+// touch a developer's real ~/.ssh/config.
+func hookRewriteConfig(t *testing.T, hookAlias, addr string, port int) string {
+	t.Helper()
+	key := os.Getenv("AF_TEST_SSH_IDENTITY")
+	require.NotEmpty(t, key, "throwawaySSHD must have set the test identity")
+	cfg := filepath.Join(t.TempDir(), "config")
+	require.NoError(t, os.WriteFile(cfg, []byte(fmt.Sprintf(
+		"Host %s\n    HostName %s\n    Port %d\n    IdentityFile %s\n    IdentitiesOnly yes\n",
+		hookAlias, addr, port, key)), 0o600))
+	return cfg
+}
+
+// withConfigFile injects `-F <config>` right after `ssh` in a composed command,
+// so the real dial reads the test-owned config — standing in for the operator's
+// ~/.ssh/config the production command deliberately reads.
+func withConfigFile(cmd, configPath string) string {
+	return strings.Replace(cmd, "ssh ", "ssh -F "+shellQuote(configPath)+" ", 1)
+}
+
+// THE bug (#2847): an operator ssh_config that rewrites the hook-returned host
+// with `HostName` changes ssh's known_hosts lookup name, so a pin written under
+// the record's verbatim host is never consulted and host-key verification fails on
+// every dial. This is the "before" state — pin under the verbatim host, connect
+// through a config that rewrites it — and it MUST fail, proving the bug the fix
+// exists to close.
+func TestProvisionedHostFailsWhenPinIsOnTheVerbatimHostUnderAHostNameRewrite(t *testing.T) {
+	port, hostPubKey := throwawaySSHD(t)
+	cfg := hookRewriteConfig(t, "hookalias", "127.0.0.1", port)
+	record := &hookProvisionRecord{Host: "hookalias", Port: 0, HostKey: hostPubKey}
+
+	// Exactly what provisionHost wrote BEFORE the fix: the record's verbatim
+	// host, port defaulted to 22 (a bare-host pin).
+	knownHosts, err := hookProvisionKnownHosts(t.TempDir(), "hookalias", sshDefaultPort, record.HostKey)
+	require.NoError(t, err)
+
+	cmd := hookProvisionSSHCommand(knownHosts, record)
+	cmd = withConfigFile(cmd, cfg) // read the staged config, which rewrites hookalias
+
+	sp := &sandboxProvisioner{sshCmd: cmd}
+	out, err := sp.Run(30*time.Second, "echo should-not-run", nil, true)
+	require.Error(t, err,
+		"a pin under the record's verbatim host must miss the rewritten-name lookup; output: %s", out)
+	assert.NotContains(t, string(out), "should-not-run",
+		"nothing may run when the pin's lookup name does not match ssh's resolved destination")
+}
+
+// THE fix (#2847): af resolves the ssh_config-effective destination with `ssh -G`
+// and pins under that name, so a `HostName` rewrite no longer defeats the pin. A
+// real sshd, a real config rewriting the record's host, the real resolver and the
+// real composed command — and the connection succeeds.
+func TestProvisionedHostConnectsThroughAConfigHostNameRewrite(t *testing.T) {
+	port, hostPubKey := throwawaySSHD(t)
+	cfg := hookRewriteConfig(t, "hookalias", "127.0.0.1", port)
+	record := &hookProvisionRecord{Host: "hookalias", Port: 0, HostKey: hostPubKey}
+
+	// Make the resolver read the SAME staged config the dial will read, so the
+	// pin's lookup name is exactly what ssh -G (and the dial) resolve to. This is
+	// what production does against the operator's ~/.ssh/config.
+	restore := SetSSHPrintConfigForTest(func(ssh string, args []string) (string, error) {
+		out, err := exec.Command(ssh, append([]string{"-G", "-F", cfg}, args...)...).Output()
+		return string(out), err
+	})
+	defer restore()
+
+	pinHost, pinPort, resolved := hookProvisionPinTarget(record)
+	require.True(t, resolved, "ssh -G must resolve the rewritten host")
+	assert.Equal(t, "127.0.0.1", pinHost, "the pin must be under the config-resolved HostName")
+	assert.Equal(t, port, pinPort, "and the config-resolved port")
+
+	knownHosts, err := hookProvisionKnownHosts(t.TempDir(), pinHost, pinPort, record.HostKey)
+	require.NoError(t, err)
+
+	cmd := hookProvisionSSHCommand(knownHosts, record)
+	cmd = withConfigFile(cmd, cfg)
+
+	sp := &sandboxProvisioner{sshCmd: cmd}
+	out, err := sp.Run(30*time.Second, "echo hostkey-rewrite-resolved", nil, true)
+	require.NoError(t, err, "the pinned command must connect through the rewritten address; output: %s", out)
+	assert.Contains(t, string(out), "hostkey-rewrite-resolved",
+		"a command must run when the pin is keyed on the name ssh actually looks up")
+}
+
+// provisionHost resolves the pin through hookProvisionPinTarget, so the
+// per-session known_hosts it writes is keyed on the ssh_config-resolved name, not
+// the record's verbatim host — and the DIAL target is unchanged. Drives the REAL
+// provisionHost through the seam, mocking ssh -G to report a HostName rewrite,
+// and reads the pin file it wrote before aborting the remote steps.
+func TestProvisionHostWritesThePinUnderTheResolvedHost(t *testing.T) {
+	restore := SetSSHPrintConfigForTest(sshGOutput("hostname 10.0.0.7\nport 2222\n"))
+	defer restore()
+
+	hostStore := t.TempDir()
+	t.Setenv("AGENT_FACTORY_HOME", hostStore)
+	preservedKnownHosts := filepath.Join(t.TempDir(), "known_hosts")
+
+	var composed string
+	prev := newHookSandboxProvisioner
+	newHookSandboxProvisioner = func(spec ProvisionSpec, sshCmd, afBin, program string) *sandboxProvisioner {
+		actualKnownHosts := filepath.Join(hostStore, "hook-hosts", Slugify("resolved pin host"), "known_hosts")
+		body, rErr := os.ReadFile(actualKnownHosts)
+		require.NoError(t, rErr)
+		require.NoError(t, os.WriteFile(preservedKnownHosts, body, 0o600))
+		composed = sshCmd
+		sp := prev(spec, sshCmd, afBin, program)
+		sp.runCommandFn = func(time.Duration, string, io.Reader, bool) ([]byte, error) {
+			return nil, errors.New("e2e: captured the composed command; aborting before any remote step")
+		}
+		return sp
+	}
+	t.Cleanup(func() { newHookSandboxProvisioner = prev })
+
+	record := fmt.Sprintf(`{"host":"alias.example","port":2222,"host_key":%q}`, provisionKey)
+	h := newHookState(t, "printf '%s' '"+record+"'\nexit 0\n", "")
+	p := newHookProvisioner(h, "resolved pin host")
+	p.hooks.ProvisionCmd = h.launch
+	p.spec.CloneURL = "https://example.invalid/repo.git"
+
+	_, _ = p.provisionHost()
+	require.NotEmpty(t, composed, "provisionHost must have composed an ssh command")
+
+	body, err := os.ReadFile(preservedKnownHosts)
+	require.NoError(t, err)
+	assert.True(t, strings.HasPrefix(string(body), "[10.0.0.7]:2222 "),
+		"the pin must be under the ssh_config-resolved hostname, got %q", string(body))
+	assert.NotContains(t, string(body), "alias.example",
+		"the record's verbatim host must not appear in the pin — ssh looks it up under the rewritten name")
+	// The dial target is unchanged: the composed command still dials the record's
+	// own host so ssh_config's User/ProxyJump/HostName resolution carries on —
+	// only the pin's lookup name was resolved.
+	assert.Contains(t, composed, "'alias.example'",
+		"the dial target must stay the record's verbatim host, so the config still resolves it")
+}

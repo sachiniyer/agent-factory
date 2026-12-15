@@ -1,6 +1,7 @@
 package session
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -273,4 +274,118 @@ func TestProvisionOnlyHooksAreReportedUsable(t *testing.T) {
 		assert.NotContains(t, reason.Error(), "launch_cmd",
 			"a provision-only repo must never be told its (deliberately absent) launch_cmd is the problem")
 	}
+}
+
+// sshGOutput holds a canned `ssh -G` body the mock returns, so a test states the
+// effective destination as ssh_config would resolve it without running ssh.
+func sshGOutput(body string) func(string, []string) (string, error) {
+	return func(string, []string) (string, error) { return body, nil }
+}
+
+// THE bug (#2847): this transport deliberately reads the operator's ssh_config,
+// and a `Host` block can rewrite the destination's known_hosts lookup name with
+// `HostName`. A pin written under the record's verbatim host is then never
+// consulted, and host-key verification fails on every dial — so the pin must be
+// keyed on the config-resolved name. hookProvisionPinTarget runs `ssh -G` (the
+// same resolution the free-form sandbox backend uses via
+// sandboxSSHEffectiveHost, which exists because "a config can remap its
+// destination with HostName") and returns the resolved name+port.
+func TestHookProvisionPinTargetResolvesAHostNameRewrite(t *testing.T) {
+	restore := SetSSHPrintConfigForTest(sshGOutput("hostname 127.0.0.1\nport 22\n"))
+	defer restore()
+
+	host, port, resolved := hookProvisionPinTarget(&hookProvisionRecord{Host: "alias.example", HostKey: provisionKey})
+	require.True(t, resolved, "ssh -G reported a hostname, so the pin is resolved")
+	assert.Equal(t, "127.0.0.1", host, "the pin must be keyed on the config-resolved HostName, not the record's verbatim host")
+	assert.Equal(t, 22, port, "the resolved default port is reported")
+}
+
+// A config HostKeyAlias REPLACES the known_hosts lookup key, so the pin must be
+// keyed on the alias — pinning under the resolved hostname would be just as
+// unreachable as pinning under the record's verbatim host.
+func TestHookProvisionPinTargetPrefersHostKeyAlias(t *testing.T) {
+	restore := SetSSHPrintConfigForTest(sshGOutput("hostname 127.0.0.1\nport 2222\nhostkeyalias pinned-alias\n"))
+	defer restore()
+
+	host, port, resolved := hookProvisionPinTarget(&hookProvisionRecord{Host: "alias.example", Port: 2222, HostKey: provisionKey})
+	require.True(t, resolved)
+	assert.Equal(t, "pinned-alias", host, "HostKeyAlias overrides the lookup name, so the pin uses it")
+	assert.Equal(t, 2222, port)
+}
+
+// A config `Port` directive for a port-0 record changes the dialed port; the pin
+// must be bracketed with it (the [host]:port spelling OpenSSH looks up). A bare-host
+// pin would only be found via the no-port fallback, which does NOT run once the
+// [host]:port entry exists — so getting this wrong fails verification.
+func TestHookProvisionPinTargetResolvesAConfigPort(t *testing.T) {
+	restore := SetSSHPrintConfigForTest(sshGOutput("hostname alias.example\nport 2222\n"))
+	defer restore()
+
+	host, port, resolved := hookProvisionPinTarget(&hookProvisionRecord{Host: "alias.example", HostKey: provisionKey})
+	require.True(t, resolved)
+	assert.Equal(t, "alias.example", host, "no HostName rewrite, so the record's host stands")
+	assert.Equal(t, 2222, port, "the config Port directive is reported for a port-0 record")
+}
+
+// With no config rewrite, `ssh -G` reports the record's own host and port, so the
+// pin is unchanged — the resolution must be a no-op for the common case.
+func TestHookProvisionPinTargetPassesThroughWhenNoConfigRewrites(t *testing.T) {
+	restore := SetSSHPrintConfigForTest(sshGOutput("hostname 10.0.0.7\nport 2222\n"))
+	defer restore()
+
+	host, port, resolved := hookProvisionPinTarget(&hookProvisionRecord{Host: "10.0.0.7", Port: 2222, HostKey: provisionKey})
+	require.True(t, resolved)
+	assert.Equal(t, "10.0.0.7", host)
+	assert.Equal(t, 2222, port)
+}
+
+// If `ssh -G` is unavailable or reports no hostname, the resolver falls back to
+// the record's own host/port so the connection is still attempted (the prior
+// behavior) and reports resolved=false so the caller can warn that a config
+// rewrite would defeat the pin.
+func TestHookProvisionPinTargetFallsBackWhenSSHGIsUnavailable(t *testing.T) {
+	restore := SetSSHPrintConfigForTest(func(string, []string) (string, error) {
+		return "", errors.New("ssh: not found")
+	})
+	defer restore()
+
+	host, port, resolved := hookProvisionPinTarget(&hookProvisionRecord{Host: "10.0.0.7", Port: 2222, HostKey: provisionKey})
+	assert.False(t, resolved, "an ssh -G failure must report unresolved so the caller warns")
+	assert.Equal(t, "10.0.0.7", host, "fallback pins under the record's verbatim host")
+	assert.Equal(t, 2222, port)
+}
+
+// `ssh -G` reporting no hostname is the second fallback path (a parse that
+// yields nothing). The pin stays on the record's own host too.
+func TestHookProvisionPinTargetFallsBackWhenSSHGReportsNoHostname(t *testing.T) {
+	restore := SetSSHPrintConfigForTest(sshGOutput("port 2222\n"))
+	defer restore()
+
+	host, port, resolved := hookProvisionPinTarget(&hookProvisionRecord{Host: "10.0.0.7", Port: 2222, HostKey: provisionKey})
+	assert.False(t, resolved)
+	assert.Equal(t, "10.0.0.7", host)
+	assert.Equal(t, 2222, port)
+}
+
+// The resolver must pass `ssh -G` the SAME destination the composed command
+// dials — the -p flag (so a record port overrides a config Port) and the
+// user@host target — or it would resolve a different destination than the dial
+// looks up. This captures the args the mock received.
+func TestHookProvisionPinTargetPassesTheDialDestinationToSSHG(t *testing.T) {
+	var seenArgs []string
+	restore := SetSSHPrintConfigForTest(func(_ string, args []string) (string, error) {
+		seenArgs = append([]string(nil), args...)
+		return "hostname 10.0.0.7\nport 2222\n", nil
+	})
+	defer restore()
+
+	_, _, _ = hookProvisionPinTarget(&hookProvisionRecord{Host: "alias.example", Port: 2222, User: "af", HostKey: provisionKey})
+	require.Equal(t, []string{"-p", "2222", "af@alias.example"}, seenArgs,
+		"ssh -G must see the record port (-p overrides a config Port) and the user@host target")
+
+	// A port-0 record passes no -p, leaving the choice to ssh_config.
+	seenArgs = nil
+	_, _, _ = hookProvisionPinTarget(&hookProvisionRecord{Host: "alias.example", HostKey: provisionKey})
+	require.Equal(t, []string{"alias.example"}, seenArgs,
+		"a port-0 record must not pass -p, so a config Port directive can take effect")
 }
