@@ -332,21 +332,25 @@ func (m *Manager) killSessionRequestedBy(req KillSessionRequest, requester strin
 		// Post-commit re-check (#8396 follow-up): the create family holds no
 		// per-session op-lock and no killsInFlight claim (manager_create.go
 		// commits entirely under m.mu), so a same-title create admitted
-		// between this kill's tombstone write and the destructive tail has
-		// now committed a successor under the same repo+title key —
-		// overwriting the tombstoned ghost's Loading row wholesale on disk
-		// and registering a live instance with its own non-empty stable ID.
+		// between this kill's tombstone write and the destructive tail can
+		// commit a successor under the same repo+title key — overwriting
+		// the tombstoned ghost's Loading row wholesale on disk and
+		// registering a live instance with its own non-empty stable ID.
 		// The ghost's recorded tmux name, worktree path and durable row are
-		// now the successor's own, and the kill's stale snapshot must NOT
+		// then the successor's own, and the kill's stale snapshot must NOT
 		// act on them: the by-name tmux kill-and-reap, the `git worktree
 		// remove`/RemoveAll, and the durable-record delete would each
 		// destroy a running session the user just created. The successor's
 		// in-memory tracking is already protected by the #8389/#8396
-		// untrack narrowing; this closes the destructive arms that the
-		// untrack fix left untouched. The durable delete is also backstopped
-		// by stableIDMatches in DeleteInstanceByStableID — a successor's
-		// non-empty row refuses an empty-targetID delete — so a create that
-		// commits AFTER this check still cannot have its record wiped.
+		// untrack narrowing. This pre-cleanup gate catches a successor
+		// already tracked at this point; ghostCleanup then RE-CHECKS the
+		// same gate immediately before each destructive arm (tmux kill and
+		// worktree remove) to close the window a create that commits
+		// between this check and those arms would otherwise exploit — and
+		// returns superseded=true so this caller short-circuits before the
+		// record delete and untrack too. The durable delete is also
+		// backstopped by stableIDMatches in DeleteInstanceByStableID — a
+		// successor's non-empty row refuses an empty-targetID delete.
 		if targetID == "" && m.ghostSupersededByLiveSuccessor(key) {
 			m.info().Printf("kill of legacy ghost session %q skipped: a same-title successor was committed mid-kill and owns its lifecycle", req.Title)
 			return resolved, nil
@@ -369,9 +373,16 @@ func (m *Manager) killSessionRequestedBy(req KillSessionRequest, requester strin
 				recovery.State == sessiongit.RelocationRecoveryCleanupStalled ||
 				recovery.State == sessiongit.RelocationRecoveryCleanupFinalizing)
 		var lateCleanup <-chan error
-		teardownErr, lateCleanup = ghostCleanup(data, req.Title, func(data *session.InstanceData) error {
+		var superseded bool
+		teardownErr, lateCleanup, superseded = ghostCleanup(data, req.Title, func(data *session.InstanceData) error {
 			return m.persistLateGhostCleanupCheckpoint(repoID, data)
+		}, func() bool {
+			return targetID == "" && m.ghostSupersededByLiveSuccessor(key)
 		})
+		if superseded {
+			m.info().Printf("kill of legacy ghost session %q skipped: a same-title successor was committed mid-cleanup and owns its lifecycle", req.Title)
+			return resolved, nil
+		}
 		settledDescriptorGhostCleanup = descriptorCleanup && teardownErr == nil && lateCleanup == nil
 		if session.TeardownStateUnknown(teardownErr) {
 			recovery = data.Worktree.RelocationRecovery

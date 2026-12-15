@@ -348,3 +348,233 @@ func mustMarshalRows(t *testing.T, rows []session.InstanceData) []byte {
 	require.NoError(t, err)
 	return out
 }
+
+// TestGhostCleanup_PreArmsBailWhenSuccessorPresent pins the in-arm
+// successor gate at the unit level. When successorSuperseded returns true
+// from the start (a successor was already committed before ghostCleanup
+// runs, but after the kill's single pre-cleanup gate check), the gate must
+// prevent EVERY destructive arm: no by-name tmux kill, no worktree remove,
+// and the superseded bool must be true so the caller short-circuits.
+//
+// This is the case the one-shot pre-cleanup gate in killSessionRequestedBy
+// cannot cover: a create that commits in the microsecond window between that
+// check and ghostCleanup's first arm. Without the in-arm re-check, both arms
+// would fire on the stale snapshot.
+func TestGhostCleanup_PreArmsBailWhenSuccessorPresent(t *testing.T) {
+	tmuxCalls := stubGhostTmux(t, tmux.PaneStateKnown, nil)
+	wtCalls := stubGhostWorktree(t, git.CleanupSettled, nil)
+
+	data := &session.InstanceData{
+		Title:    "ghost",
+		Program:  "claude",
+		TmuxName: "af_ghost",
+		Worktree: session.GitWorktreeData{
+			RepoPath:     "/tmp/repo",
+			WorktreePath: "/tmp/wt",
+			SessionName:  "ghost",
+			BranchName:   "af/ghost",
+		},
+	}
+
+	_, _, superseded := ghostCleanup(data, "ghost", nil, func() bool { return true })
+
+	assert.True(t, superseded, "ghostCleanup must report superseded when the gate fires before the first arm")
+	assert.Empty(t, *tmuxCalls, "no by-name tmux kill may fire once a successor owns the key")
+	assert.Equal(t, 0, *wtCalls, "no worktree remove may fire once a successor owns the key")
+}
+
+// TestGhostCleanup_WorktreeArmBailsWhenSuccessorCommitsMidTmux covers the
+// successor that commits AFTER the first tmux kill has already fired but
+// BEFORE the worktree arm. The in-arm gate re-checks before each arm, so the
+// worktree remove and branch delete are prevented even though the first
+// by-name tmux kill was not (the successor was not yet tracked when that
+// arm's gate ran). The superseded bool must be true.
+func TestGhostCleanup_WorktreeArmBailsWhenSuccessorCommitsMidTmux(t *testing.T) {
+	var tmuxCount int
+	prevTmux := ghostKillTmuxByName
+	ghostKillTmuxByName = func(name string) (tmux.PaneState, bool, error) {
+		tmuxCount++
+		return tmux.PaneStateKnown, false, nil
+	}
+	t.Cleanup(func() { ghostKillTmuxByName = prevTmux })
+	wtCalls := stubGhostWorktree(t, git.CleanupSettled, nil)
+
+	data := &session.InstanceData{
+		Title:    "ghost",
+		Program:  "claude",
+		TmuxName: "af_ghost",
+		Worktree: session.GitWorktreeData{
+			RepoPath:     "/tmp/repo",
+			WorktreePath: "/tmp/wt",
+			SessionName:  "ghost",
+			BranchName:   "af/ghost",
+		},
+	}
+
+	callCount := 0
+	_, _, superseded := ghostCleanup(data, "ghost", nil, func() bool {
+		callCount++
+		return callCount > 1
+	})
+
+	assert.True(t, superseded, "ghostCleanup must report superseded when the gate fires before the worktree arm")
+	assert.Equal(t, 1, tmuxCount, "the first tmux kill fires because the successor was not yet tracked")
+	assert.Equal(t, 0, *wtCalls, "the worktree arm must be skipped once the successor is tracked")
+}
+
+// TestGhostCleanup_NilGateRunsArmsUnchanged is the regression guard: with no
+// successor gate (nil), ghostCleanup must fire every destructive arm exactly
+// as before the fix. The superseded bool must be false, and both arms must run.
+func TestGhostCleanup_NilGateRunsArmsUnchanged(t *testing.T) {
+	tmuxCalls := stubGhostTmux(t, tmux.PaneStateKnown, nil)
+	wtCalls := stubGhostWorktree(t, git.CleanupSettled, nil)
+
+	data := &session.InstanceData{
+		Title:    "ghost",
+		Program:  "claude",
+		TmuxName: "af_ghost",
+		Worktree: session.GitWorktreeData{
+			RepoPath:     "/tmp/repo",
+			WorktreePath: "/tmp/wt",
+			SessionName:  "ghost",
+			BranchName:   "af/ghost",
+		},
+	}
+
+	_, _, superseded := ghostCleanup(data, "ghost", nil, nil)
+
+	assert.False(t, superseded, "superseded must be false when no gate is supplied")
+	assert.Equal(t, []string{"af_ghost"}, *tmuxCalls, "the tmux kill must fire unchanged with no gate")
+	assert.Equal(t, 1, *wtCalls, "the worktree cleanup must fire unchanged with no gate")
+}
+
+// TestGhostKillLegacyEmptyID_PostGateSuccessorSkipsWorktreeArm is the
+// end-to-end regression through KillSession. A legacy empty-ID ghost is
+// killed; the pre-cleanup gate passes (no successor yet). Then, exactly
+// when the FIRST destructive arm fires (inside ghostKillTmuxByName), a
+// same-title create commits a live successor under the key — overwriting
+// the tombstoned ghost's row on disk and registering the successor in
+// m.instances. This is the window the one-shot gate cannot see.
+//
+// With the in-arm re-check, the worktree arm is skipped (the successor is
+// now tracked), the kill reports success, and the successor stays tracked
+// with its durable record intact. Without the fix, both arms fired on the
+// stale snapshot: the by-name tmux kill destroyed the successor's pane and
+// the worktree arm ran git worktree remove -f / git branch -D on the path
+// the successor now occupies.
+func TestGhostKillLegacyEmptyID_PostGateSuccessorSkipsWorktreeArm(t *testing.T) {
+	manager, repoID, repoPath := newLegacyEmptyIDGhostManager(t, "ghost")
+	key := daemonInstanceKey(repoID, "ghost")
+
+	// The successor's commit is injected at the FIRST destructive arm:
+	// the pre-cleanup gate has already passed, and ghostKillTmuxByName is
+	// about to fire. This is strictly AFTER the one-shot gate check and
+	// BEFORE the worktree arm — the exact window the bug report describes.
+	var (
+		successor          *session.Instance
+		successorCommitted bool
+		killed             []string
+	)
+	prevTmux := ghostKillTmuxByName
+	ghostKillTmuxByName = func(name string) (tmux.PaneState, bool, error) {
+		if !successorCommitted {
+			successorCommitted = true
+			successor = registerSuccessorUnderKey(t, manager, repoID, repoPath, "ghost", "successor-id")
+		}
+		killed = append(killed, name)
+		return tmux.PaneStateKnown, false, nil
+	}
+	t.Cleanup(func() { ghostKillTmuxByName = prevTmux })
+
+	wtCalls := stubGhostWorktree(t, git.CleanupSettled, nil)
+
+	_, err := manager.KillSession(KillSessionRequest{Title: "ghost", RepoID: repoID})
+	require.NoError(t, err, "the kill reports success — the successor now owns the lifecycle")
+	require.NotNil(t, successor, "the successor was committed during the first destructive arm")
+	require.True(t, successorCommitted, "the successor committed inside the tmux kill seam")
+
+	// The first tmux kill is unavoidable: the successor was registered INSIDE
+	// that call, so the in-arm gate before it saw no successor. But the in-arm
+	// gate before the WORKTREE arm must catch it and prevent the destructive
+	// git worktree remove -f / git branch -D.
+	assert.Equal(t, []string{"af_ghost"}, killed,
+		"only the first tmux kill fires — the successor was registered inside it")
+	assert.Equal(t, 0, *wtCalls,
+		"the worktree arm must NOT fire once a successor is tracked under the key — "+
+			"git worktree remove -f / git branch -D would destroy the successor's workspace")
+
+	// The successor's durable record survives: the caller short-circuited on
+	// superseded=true before the record delete could run.
+	assert.False(t, diskRowGone(t, repoID, "ghost"),
+		"the successor's durable record must survive — the kill returned before the delete")
+	if rec := recordFor(t, repoID, "ghost"); rec != nil {
+		assert.Equal(t, "successor-id", rec.ID,
+			"the surviving durable row belongs to the successor, not the legacy ghost")
+	}
+
+	// The successor stays tracked in memory.
+	manager.mu.Lock()
+	tracked := manager.instances[key]
+	manager.mu.Unlock()
+	assert.Same(t, successor, tracked,
+		"the successor must stay tracked — the kill never untracks it")
+}
+
+// TestGhostKillLegacyEmptyID_PreArmSuccessorSkipsAllArms is the end-to-end
+// regression for a successor committed between the pre-cleanup gate check and
+// the FIRST in-arm gate. The successor's runtime (tmux pane, worktree, branch)
+// must be untouched: neither destructive arm fires. This is the primary
+// guarantee the bug report recommends — re-checking the gate immediately before
+// each destructive arm.
+//
+// The successor is injected at the ghostTmuxNames boundary (called inside
+// ghostCleanup, before the first in-arm gate), simulating a create that
+// commits after the pre-cleanup gate but before any arm.
+func TestGhostKillLegacyEmptyID_PreArmSuccessorSkipsAllArms(t *testing.T) {
+	manager, repoID, repoPath := newLegacyEmptyIDGhostManager(t, "ghost")
+	key := daemonInstanceKey(repoID, "ghost")
+
+	// Both arms record calls; with the in-arm gate firing before the first
+	// arm, both stay at zero.
+	tmuxCalls := stubGhostTmux(t, tmux.PaneStateKnown, nil)
+	wtCalls := stubGhostWorktree(t, git.CleanupSettled, nil)
+
+	// The successor commits before ghostCleanup's first in-arm gate runs.
+	// We hook a dedicated gate seam (beforeGhostCleanupArms) that fires
+	// inside ghostCleanup, after the pre-cleanup gate but before the first
+	// tmux kill — exactly the window the one-shot gate cannot cover.
+	var successor *session.Instance
+	prevHook := beforeGhostCleanupArms
+	beforeGhostCleanupArms = func() {
+		if successor == nil {
+			successor = registerSuccessorUnderKey(t, manager, repoID, repoPath, "ghost", "successor-id")
+		}
+	}
+	t.Cleanup(func() { beforeGhostCleanupArms = prevHook })
+
+	_, err := manager.KillSession(KillSessionRequest{Title: "ghost", RepoID: repoID})
+	require.NoError(t, err, "the kill reports success — the successor now owns the lifecycle")
+	require.NotNil(t, successor, "the successor was committed before the first in-arm gate")
+
+	// With a successor tracked before the first in-arm gate, NO destructive
+	// arm may fire — the gate catches it before the tmux kill.
+	assert.Empty(t, *tmuxCalls,
+		"the by-name tmux kill must NOT fire once a successor owns the key — "+
+			"it would destroy the successor's just-spawned agent pane")
+	assert.Equal(t, 0, *wtCalls,
+		"the worktree arm must NOT fire once a successor owns the key — "+
+			"git worktree remove -f / git branch -D would destroy the successor's workspace")
+
+	// The successor's durable record and in-memory tracking survive unharmed.
+	assert.False(t, diskRowGone(t, repoID, "ghost"),
+		"the successor's durable record must survive")
+	if rec := recordFor(t, repoID, "ghost"); rec != nil {
+		assert.Equal(t, "successor-id", rec.ID,
+			"the surviving durable row belongs to the successor")
+	}
+	manager.mu.Lock()
+	tracked := manager.instances[key]
+	manager.mu.Unlock()
+	assert.Same(t, successor, tracked,
+		"the successor must stay tracked — the kill never untracks it")
+}

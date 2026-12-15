@@ -356,6 +356,13 @@ var ghostCleanupWorktree = func(
 
 var beforeGhostCheckpointSnapshot = func() {}
 
+// beforeGhostCleanupArms is a test seam fired at the top of ghostCleanup,
+// after the caller's pre-cleanup gate but before the first in-arm successor
+// re-check. It lets a regression test inject a same-title successor into
+// m.instances under the key at the exact window the one-shot gate cannot
+// observe, then assert the in-arm re-check prevents every destructive arm.
+var beforeGhostCleanupArms = func() {}
+
 // projectGhostPersistenceSnapshot copies relocation ownership and archive
 // completeness from one atomic GitWorktree snapshot. ForStorage rebuilds every
 // rollback projection from these canonical current-reader values before writing.
@@ -655,11 +662,26 @@ func ghostTmuxNames(data *session.InstanceData) []string {
 // and cleaned the worktree regardless, so a wedged server meant deleting the
 // workspace of a session that might still be running. Found by auditing every
 // caller of the bounded teardown rather than by the review itself.
+//
+// successorSuperseded is re-checked immediately before EACH destructive arm (the
+// by-name tmux kill and the worktree remove/branch delete). The create family
+// commits under m.mu with no per-session op-lock and no killsInFlight claim
+// (manager_create.go), so a same-title create can commit a live successor under
+// the same key at any point during this tail, overwriting the tombstoned ghost's
+// row wholesale and claiming its recorded tmux name and worktree path. A single
+// pre-cleanup gate (ghostSupersededByLiveSuccessor in killSessionRequestedBy)
+// cannot see a successor that commits in the window between that check and the
+// arms below; re-checking here shrinks the window from seconds to microseconds
+// (#8469 follow-up). When the gate fires, ghostCleanup returns (nil, nil, true):
+// no error, no late cleanup, and superseded=true so the caller short-circuits
+// before the record delete, vscode tail, and untrack — none of which must touch
+// a successor that now owns the key's runtime, workspace, and durable row.
 func ghostCleanup(
 	data *session.InstanceData,
 	title string,
 	checkpoint func(*session.InstanceData) error,
-) (error, <-chan error) {
+	successorSuperseded func() bool,
+) (error, <-chan error, bool) {
 	// Kill EVERY tmux session this ghost owns, not just the agent tab. The live
 	// teardown path (Instance.teardownTabs) closes every tab's tmux; the ghost
 	// path has no live Instance, so it must reconstruct the same set from the
@@ -673,8 +695,12 @@ func ghostCleanup(
 	// a pane writing into the workspace, so we stop before touching it and keep the
 	// record intact for a retry. Tmux still goes FIRST for the #802 reason (a live
 	// agent racing git's recursive delete leaks a half-deleted directory).
+	beforeGhostCleanupArms()
 	ghostBlind := false
 	for _, name := range ghostTmuxNames(data) {
+		if successorSuperseded != nil && successorSuperseded() {
+			return nil, nil, true
+		}
 		state, blind, killErr := ghostKillTmuxByName(name)
 		ghostBlind = ghostBlind || blind
 		if killErr != nil {
@@ -682,7 +708,7 @@ func ghostCleanup(
 		}
 		if state != tmux.PaneStateKnown {
 			return fmt.Errorf("ghost session %q: %w: leaving its workspace and record intact: %v",
-				title, session.ErrPaneMayBeLive, killErr), nil
+				title, session.ErrPaneMayBeLive, killErr), nil, false
 		}
 	}
 	// After every ghost tmux name is closed, and only if one of them was blind:
@@ -693,13 +719,16 @@ func ghostCleanup(
 	if ghostBlind && ghostWorktreeRemovable(data) {
 		if err := session.CheckWorktreeOccupants(data.Worktree.WorktreePath); err != nil {
 			return fmt.Errorf("ghost session %q: %w: leaving its workspace and record intact: %v",
-				title, session.ErrPaneMayBeLive, err), nil
+				title, session.ErrPaneMayBeLive, err), nil, false
 		}
+	}
+	if successorSuperseded != nil && successorSuperseded() {
+		return nil, nil, true
 	}
 	state, cleanupErr, lateResult := ghostCleanupWorktree(data, title, checkpoint)
 	if state != git.CleanupSettled {
 		return fmt.Errorf("ghost session %q: %w: keeping its record so the cleanup can be retried: %w",
-			title, session.ErrWorkspaceStateUnknown, cleanupErr), lateResult
+			title, session.ErrWorkspaceStateUnknown, cleanupErr), lateResult, false
 	}
-	return nil, nil
+	return nil, nil, false
 }
