@@ -36,7 +36,11 @@ that accumulate silently rather than failing loudly:
   binary than yours, several installs at different versions, sockets left behind
   with nobody answering;
 - remote-hook setup for the current repo, and pinned host-key directories under
-  `hook-hosts/` that no session owns.
+  `hook-hosts/` that no session owns;
+- interrupted kills marked `kill needs operator` — the occupant at the recorded
+  worktree path is not provably this session's, or its cleanup handle cannot be
+  rebuilt: the row carries the id, archived path, occupant and refusal text,
+  plus the scoped `af sessions kill` to retry once the cause is removed.
 
 `af doctor` exits 1 when unresolved actionable issues remain **or** any check
 stopped before finishing, and 0 when neither is present. An incomplete-only run
