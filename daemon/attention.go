@@ -274,7 +274,7 @@ func (d *submitDetector) Submitted(p []byte) bool {
 		d = &submitDetector{}
 	}
 	idle := !d.inPaste && len(d.carry) == 0
-	startsPaste := len(p) < len(bracketedPasteStart) && bytes.HasPrefix(bracketedPasteStart, p)
+	startsPaste := bytes.HasPrefix(bracketedPasteStart, p)
 	if idle && !startsPaste && !isTypedInput(p) {
 		return false // a terminal's own reply (focus, cursor, device query), not the user
 	}
