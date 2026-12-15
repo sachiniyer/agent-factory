@@ -82,7 +82,7 @@ func TestGhostCleanup_KillsEveryTabTmux(t *testing.T) {
 		},
 	}
 
-	cleanupErr, _ := ghostCleanup(data, "ghost2007", nil)
+	cleanupErr, _, _ := ghostCleanup(data, "ghost2007", nil, nil)
 	require.NoError(t, cleanupErr)
 
 	after := liveTmuxSessions(t)
