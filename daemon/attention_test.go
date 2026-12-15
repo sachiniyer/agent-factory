@@ -101,12 +101,13 @@ func TestSubmitDetectorFollowsAPasteAcrossFrames(t *testing.T) {
 		in   []string
 		want []bool
 	}{
-		"paste start, then a continuation with a newline": {[]string{"\x1b[200~line one", "\nline two"}, []bool{false, false}},
-		"the paste ends in a later frame, then Enter":     {[]string{"\x1b[200~a", "b\n", "c\x1b[201~", "\r"}, []bool{false, false, false, true}},
-		"the end marker is split across frames":           {[]string{"\x1b[200~a\n", "\x1b[20", "1~", "\n"}, []bool{false, false, false, true}},
-		"the start marker is split across frames":         {[]string{"\x1b[20", "0~x\ny", "\x1b[201~"}, []bool{false, false, false}},
-		"typed text then Enter is a submission":           {[]string{"hello", "\r"}, []bool{false, true}},
-		"a terminal reply is not a submission":            {[]string{"\x1b[I", "\r"}, []bool{false, true}},
+		"paste start, then a continuation with a newline":          {[]string{"\x1b[200~line one", "\nline two"}, []bool{false, false}},
+		"the full start marker is its own frame, then pasted text": {[]string{"\x1b[200~", "line one\nline two\n"}, []bool{false, false}},
+		"the paste ends in a later frame, then Enter":              {[]string{"\x1b[200~a", "b\n", "c\x1b[201~", "\r"}, []bool{false, false, false, true}},
+		"the end marker is split across frames":                    {[]string{"\x1b[200~a\n", "\x1b[20", "1~", "\n"}, []bool{false, false, false, true}},
+		"the start marker is split across frames":                  {[]string{"\x1b[20", "0~x\ny", "\x1b[201~"}, []bool{false, false, false}},
+		"typed text then Enter is a submission":                    {[]string{"hello", "\r"}, []bool{false, true}},
+		"a terminal reply is not a submission":                     {[]string{"\x1b[I", "\r"}, []bool{false, true}},
 	} {
 		if got := frames(tc.in...); !eq(got, tc.want) {
 			t.Errorf("%s: %q -> %v, want %v", name, tc.in, got, tc.want)
