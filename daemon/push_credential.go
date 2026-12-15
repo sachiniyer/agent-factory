@@ -336,9 +336,14 @@ var repoConfigFor = func(ctx context.Context, root string) (*config.ResolvedConf
 }
 
 // hookPushLicenceAttempts is how many times the hook push-licence probe asks
-// the repo config before failing closed. Only unanswered attempts are
-// repeated; an answer — including "this config is invalid" — is final on the
-// first try. Mirrors the session-side hook probe and the launch-class resolver
+// the repo config before failing closed. Every failure — not only the
+// "git never answered" class — is retried, so a transient environmental
+// failure (a *fs.PathError read from EMFILE/ENFILE/EIO, a git child that
+// completed with a transient nonzero exit) is not fabricated as a final
+// "not licensed" verdict on the first try. A genuine verdict (not-a-repo,
+// invalid config) fails every attempt identically, so retrying it costs only
+// the budget and loses nothing. Mirrors the session-side hook probe
+// (hookProbeAttempts) and the launch-class resolver
 // (launchConfigResolveAttempts).
 var (
 	hookPushLicenceAttempts   = 3
@@ -350,17 +355,21 @@ var (
 // resolved live on every read — a config write needs no restart, and the
 // licence's disappearance withholds the next answer rather than the one after.
 //
-// An UNANSWERED repo probe — the transient "git never answered" class the
-// codebase otherwise classifies and retries (config.ResolveWentUnanswered,
-// #3500) — is retried a bounded number of times before failing closed. Failing
-// closed is correct for a GITHUB TOKEN gate: a token must never be handed out
-// without confirmed authorization. But the retry ensures a transient load
-// spike does not turn into a spurious refusal, and the warning on persistent
-// unknown makes the failure visible rather than a bare "not licensed" the
-// operator cannot distinguish from "the project didn't opt in." This is the
-// daemon-side twin of the session-side hookUsesProvisionCmd gate; both must
-// classify and retry so the two cannot disagree when the mint's probe and the
-// provision's independent resolve race.
+// A repo probe that FAILS — whether the transient "git never answered" class
+// (config.ResolveWentUnanswered, #3500) or a transient environmental failure
+// (a *fs.PathError read from EMFILE/ENFILE/EIO, a git child that completed
+// with a transient nonzero exit) — is retried a bounded number of times
+// before failing closed. Failing closed is correct for a GITHUB TOKEN gate: a
+// token must never be handed out without confirmed authorization. But the
+// retry ensures a transient load spike (or a transient fs error) does not
+// turn into a spurious refusal, and the warning on persistent failure makes
+// it visible rather than a bare "not licensed" the operator cannot
+// distinguish from "the project didn't opt in." A genuine verdict (not-a-repo,
+// invalid config) fails every attempt identically, so retrying it costs only
+// the budget and loses nothing. This is the daemon-side twin of the
+// session-side hookUsesProvisionCmd gate; both must classify and retry every
+// error so the two cannot disagree when the mint's probe and the provision's
+// independent resolve race.
 //
 // ctx bounds each attempt (clamped to hookRepoProbeBudget): a wedged git on a
 // stalled mount returns context.DeadlineExceeded on the first attempt instead
@@ -376,7 +385,7 @@ func hookPushLicenceForRoot(ctx context.Context, root string) bool {
 	if attempts < 1 {
 		attempts = 1
 	}
-	var unanswered error
+	var lastErr error
 	for attempt := 1; attempt <= attempts; attempt++ {
 		if attempt > 1 && hookPushLicenceRetryPause > 0 {
 			time.Sleep(hookPushLicenceRetryPause)
@@ -385,12 +394,9 @@ func hookPushLicenceForRoot(ctx context.Context, root string) bool {
 		if err == nil {
 			return resolved != nil && resolved.HookCredentials.Push
 		}
-		if !config.ResolveWentUnanswered(err) {
-			return false
-		}
-		unanswered = err
+		lastErr = err
 	}
-	log.WarningLog.Printf("hook push credential: could not resolve the project config for %q in time to confirm its push licence after %d attempts — refusing until it can be read: %v", root, attempts, unanswered)
+	log.WarningLog.Printf("hook push credential: could not resolve the project config for %q to confirm its push licence after %d attempts — refusing until it can be read: %v", root, attempts, lastErr)
 	return false
 }
 
