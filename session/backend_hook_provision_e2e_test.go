@@ -491,6 +491,22 @@ func hookRewriteConfig(t *testing.T, hookAlias, addr string, port int) string {
 	return cfg
 }
 
+// hookHostKeyAliasConfig is hookRewriteConfig plus a HostKeyAlias directive, so
+// the known_hosts lookup is pinned to `alias` verbatim regardless of the resolved
+// address/port. OpenSSH uses HostKeyAlias as the lookup key without [alias]:port
+// decoration — the behavior the HostName-only rewrite did not exercise, and the
+// case #2847's port-report regression broke.
+func hookHostKeyAliasConfig(t *testing.T, hookAlias, alias, addr string, port int) string {
+	t.Helper()
+	key := os.Getenv("AF_TEST_SSH_IDENTITY")
+	require.NotEmpty(t, key, "throwawaySSHD must have set the test identity")
+	cfg := filepath.Join(t.TempDir(), "config")
+	require.NoError(t, os.WriteFile(cfg, []byte(fmt.Sprintf(
+		"Host %s\n    HostName %s\n    Port %d\n    HostKeyAlias %s\n    IdentityFile %s\n    IdentitiesOnly yes\n",
+		hookAlias, addr, port, alias, key)), 0o600))
+	return cfg
+}
+
 // withConfigFile injects `-F <config>` right after `ssh` in a composed command,
 // so the real dial reads the test-owned config — standing in for the operator's
 // ~/.ssh/config the production command deliberately reads.
@@ -559,6 +575,73 @@ func TestProvisionedHostConnectsThroughAConfigHostNameRewrite(t *testing.T) {
 	require.NoError(t, err, "the pinned command must connect through the rewritten address; output: %s", out)
 	assert.Contains(t, string(out), "hostkey-rewrite-resolved",
 		"a command must run when the pin is keyed on the name ssh actually looks up")
+}
+
+// THE bug a port-reporting regression introduced for HostKeyAlias: a config that
+// sets `HostKeyAlias` and a non-default `Port` resolves to an alias + port pair,
+// and if the pin is written under the bracketed [alias]:port form it is never
+// consulted — OpenSSH uses the alias VERBATIM (without port decoration) as the
+// known_hosts lookup key. This is the "before" state — pin under [alias]:port,
+// connect through a config that aliases the record's host on a non-default port
+// — and it MUST fail, proving the gap the alias-port suppression exists to close.
+func TestProvisionedHostFailsWhenPinIsBracketedUnderAHostKeyAlias(t *testing.T) {
+	port, hostPubKey := throwawaySSHD(t)
+	cfg := hookHostKeyAliasConfig(t, "hookalias", "hookalias", "127.0.0.1", port)
+	record := &hookProvisionRecord{Host: "hookalias", Port: 0, HostKey: hostPubKey}
+
+	// What hookProvisionPinTarget would have produced BEFORE the alias-port
+	// suppression: the alias as host, the config's Port as port — so the pin is
+	// written under [alias]:port, the spelling ssh never looks up under a
+	// HostKeyAlias.
+	knownHosts, err := hookProvisionKnownHosts(t.TempDir(), "hookalias", port, record.HostKey)
+	require.NoError(t, err)
+
+	cmd := hookProvisionSSHCommand(knownHosts, record)
+	cmd = withConfigFile(cmd, cfg) // read the staged config, which aliases hookalias
+
+	sp := &sandboxProvisioner{sshCmd: cmd}
+	out, err := sp.Run(30*time.Second, "echo should-not-run", nil, true)
+	require.Error(t, err,
+		"a pin under [alias]:port must miss the verbatim-alias lookup; output: %s", out)
+	assert.NotContains(t, string(out), "should-not-run",
+		"nothing may run when the pin's lookup name does not match ssh's alias lookup")
+}
+
+// THE fix for the HostKeyAlias case: when the lookup name comes from a config
+// `HostKeyAlias`, OpenSSH uses it verbatim (no [alias]:port), so the resolver
+// suppresses the port and the pin is written under the bare alias. A real sshd, a
+// real config aliasing the record's host on a non-default port, the real resolver
+// and the real composed command — and the connection succeeds.
+func TestProvisionedHostConnectsUnderAHostKeyAliasOnANonDefaultPort(t *testing.T) {
+	port, hostPubKey := throwawaySSHD(t)
+	cfg := hookHostKeyAliasConfig(t, "hookalias", "hookalias", "127.0.0.1", port)
+	record := &hookProvisionRecord{Host: "hookalias", Port: 0, HostKey: hostPubKey}
+
+	// Make the resolver read the SAME staged config the dial will read, so the
+	// pin's lookup name is exactly what ssh -G (and the dial) resolve to. This is
+	// what production does against the operator's ~/.ssh/config.
+	restore := SetSSHPrintConfigForTest(func(ssh string, args []string) (string, error) {
+		out, err := exec.Command(ssh, append([]string{"-G", "-F", cfg}, args...)...).Output()
+		return string(out), err
+	})
+	defer restore()
+
+	pinHost, pinPort, resolved := hookProvisionPinTarget(record)
+	require.True(t, resolved, "ssh -G must resolve the aliased host")
+	assert.Equal(t, "hookalias", pinHost, "the pin must be under the HostKeyAlias — the verbatim lookup key")
+	assert.Equal(t, 0, pinPort, "OpenSSH uses the alias verbatim without port decoration, so the pin is the bare alias")
+
+	knownHosts, err := hookProvisionKnownHosts(t.TempDir(), pinHost, pinPort, record.HostKey)
+	require.NoError(t, err)
+
+	cmd := hookProvisionSSHCommand(knownHosts, record)
+	cmd = withConfigFile(cmd, cfg)
+
+	sp := &sandboxProvisioner{sshCmd: cmd}
+	out, err := sp.Run(30*time.Second, "echo hostkey-alias-resolved", nil, true)
+	require.NoError(t, err, "the pinned command must connect under the aliased host; output: %s", out)
+	assert.Contains(t, string(out), "hostkey-alias-resolved",
+		"a command must run when the pin is keyed on the verbatim HostKeyAlias ssh looks up")
 }
 
 // provisionHost resolves the pin through hookProvisionPinTarget, so the

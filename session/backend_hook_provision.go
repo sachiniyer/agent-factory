@@ -349,8 +349,16 @@ func hookProvisionPinTarget(record *hookProvisionRecord) (host string, port int,
 	// HostKeyAlias, when set, REPLACES the hostname as the known_hosts lookup key,
 	// so the pin must be keyed on it instead — pinning under the resolved hostname
 	// would be just as unreachable as pinning under the verbatim record host.
+	// OpenSSH uses the alias VERBATIM: unlike a plain hostname, it does NOT spell
+	// the lookup as [alias]:port on a non-default port, so decorating the pin with
+	// the port would make it never match and verification would fail. Suppress the
+	// port here so hookProvisionKnownHosts writes the bare alias — the exact
+	// spelling ssh looks up. (This also keeps the prior behavior for a record whose
+	// host equals its HostKeyAlias with a config-supplied Port: a bare pin, not a
+	// bracketed one.)
 	if alias != "" {
 		effHost = alias
+		effPort = 0
 	}
 	if effHost == "" {
 		return host, port, false

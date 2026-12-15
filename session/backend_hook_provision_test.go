@@ -302,7 +302,10 @@ func TestHookProvisionPinTargetResolvesAHostNameRewrite(t *testing.T) {
 
 // A config HostKeyAlias REPLACES the known_hosts lookup key, so the pin must be
 // keyed on the alias — pinning under the resolved hostname would be just as
-// unreachable as pinning under the record's verbatim host.
+// unreachable as pinning under the record's verbatim host. OpenSSH uses the alias
+// VERBATIM for that lookup (no [alias]:port decoration on a non-default port), so
+// the port is suppressed and the resolver reports 0 — the bare alias is what ssh
+// looks up.
 func TestHookProvisionPinTargetPrefersHostKeyAlias(t *testing.T) {
 	restore := SetSSHPrintConfigForTest(sshGOutput("hostname 127.0.0.1\nport 2222\nhostkeyalias pinned-alias\n"))
 	defer restore()
@@ -310,7 +313,7 @@ func TestHookProvisionPinTargetPrefersHostKeyAlias(t *testing.T) {
 	host, port, resolved := hookProvisionPinTarget(&hookProvisionRecord{Host: "alias.example", Port: 2222, HostKey: provisionKey})
 	require.True(t, resolved)
 	assert.Equal(t, "pinned-alias", host, "HostKeyAlias overrides the lookup name, so the pin uses it")
-	assert.Equal(t, 2222, port)
+	assert.Equal(t, 0, port, "OpenSSH uses the alias verbatim without port decoration, so the pin is the bare alias")
 }
 
 // A config `Port` directive for a port-0 record changes the dialed port; the pin

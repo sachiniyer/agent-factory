@@ -81,7 +81,9 @@ Your script is the only party with an **authentic** channel to that key — it i
 > (the same resolution the free-form `sandbox.ssh` backend uses — its destination is "the
 > one `ssh -G` reports, so your ssh config's `HostName` counts") and spells the pin under
 > the reported `hostname` and `port` instead. A `HostKeyAlias` in your config is handled
-> the same way: when set, ssh keys the lookup on the alias, so af pins under it. The dial
+> the same way: when set, ssh keys the lookup on the alias VERBATIM — it does NOT spell
+> the lookup as `[alias]:port` the way it would for a plain hostname on a non-default
+> port — so af pins under the bare alias and suppresses the port. The dial
 > target is unchanged — ssh still dials the record's `host` so your `User`/`ProxyJump`/
 > `HostName` resolution carries on — only the *pin's* lookup name is resolved. If `ssh -G`
 > cannot run (the binary is absent or reports no hostname) af falls back to the record's
