@@ -75,7 +75,7 @@ var (
 // target has detached (#1586). Var so tests can shrink it.
 var cronDeferPollInterval = 1 * time.Second
 
-// deliverTaskPrompt delivers one rendered prompt for a task and returns the
+// deliverTaskPromptRun delivers one rendered prompt for a task and returns the
 // status string to record on it. With TargetSession empty it creates a fresh
 // session per run (the historical task behavior, status "started"). With
 // TargetSession set it sends the prompt into that session (status "sent"), or
@@ -90,22 +90,6 @@ var cronDeferPollInterval = 1 * time.Second
 // StatusDeferredAttached instead of pasting into the user's in-progress input
 // (#1586). Callers that can catch up a held delivery pass true; a forced final
 // attempt passes false.
-func deliverTaskPrompt(t *task.Task, prompt string, deferWhileAttached bool) (string, error) {
-	status, _, err := deliverTaskPromptOutcome(t, prompt, deferWhileAttached)
-	return status, err
-}
-
-// deliverTaskPromptOutcome adds the one fact a watch task needs beyond the
-// public run status: whether a newly parked session already retained this exact
-// prompt for resume. Such a prompt must not also enter the watch replay queue.
-func deliverTaskPromptOutcome(t *task.Task, prompt string, deferWhileAttached bool) (string, bool, error) {
-	var run task.RunKey
-	return deliverTaskPromptRun(t, prompt, deferWhileAttached, &run)
-}
-
-// deliverTaskPromptRun is deliverTaskPromptOutcome that also reports the run's
-// identity through run when the delivery created a session (zero for a send
-// into a target session): the key its status write must carry (#5661).
 func deliverTaskPromptRun(t *task.Task, prompt string, deferWhileAttached bool, run *task.RunKey) (string, bool, error) {
 	_, err := config.LoadConfig()
 	if err != nil {
@@ -332,7 +316,7 @@ func taskParkedLogMessage(taskID, title string) string {
 	return fmt.Sprintf("task %s parked at a usage limit as instance %q; waiting for the limit window to reset", taskID, title)
 }
 
-// deliverCronTaskPrompt delivers a cron task's prompt, waiting out a #1586
+// deliverCronTaskPromptRun delivers a cron task's prompt, waiting out a #1586
 // deferral (a TUI is attached to the target) so the occurrence is caught up on
 // detach rather than silently skipped — cron has no durable event queue the way
 // watch does. It re-attempts on cronDeferPollInterval with the deferral ALWAYS
@@ -346,13 +330,8 @@ func taskParkedLogMessage(taskID, title string) string {
 // daemon's pause lease auto-expires if the TUI dies (statusPollLease), so a
 // crashed/stale client can never wedge the delivery — it lands on the next poll
 // once the lease lapses.
-func deliverCronTaskPrompt(t *task.Task, prompt string) (string, error) {
-	var run task.RunKey
-	return deliverCronTaskPromptRun(t, prompt, &run)
-}
-
-// deliverCronTaskPromptRun is deliverCronTaskPrompt that also reports the run's
-// identity (see deliverTaskPromptRun).
+//
+// run reports the delivery's run identity (see deliverTaskPromptRun).
 func deliverCronTaskPromptRun(t *task.Task, prompt string, run *task.RunKey) (string, error) {
 	for {
 		status, _, err := deliverTaskPromptRun(t, prompt, true, run)

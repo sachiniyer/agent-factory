@@ -52,7 +52,7 @@ func TestDeliverTaskPromptRecordsUnverifiedSend(t *testing.T) {
 			return taskPromptDeliveryResult{status: "sent", deliveryStatus: tc.verdict}, nil
 		}
 		tk := task.Task{ID: "verdict01", ProjectPath: repoPath, RepoID: config.RepoIDFromRoot(repoPath), TargetSession: "worker", Program: "claude"}
-		got, err := deliverTaskPrompt(&tk, "run it", false)
+		got, _, err := deliverTaskPromptRun(&tk, "run it", false, new(task.RunKey))
 		if err != nil {
 			t.Fatalf("deliverTaskPrompt(%s): %v", tc.verdict, err)
 		}

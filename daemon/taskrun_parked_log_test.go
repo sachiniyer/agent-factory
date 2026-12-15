@@ -68,7 +68,7 @@ func TestParkedDeliveryLoggedPerTransition(t *testing.T) {
 	tsk := &task.Task{ID: "park7843", TargetSession: "limited", Enabled: true}
 	const checks = 20
 	for i := 0; i < checks; i++ {
-		status, err := deliverTaskPrompt(tsk, "prompt", true)
+		status, _, err := deliverTaskPromptRun(tsk, "prompt", true, new(task.RunKey))
 		if err != nil || status != TaskStatusLimitParked {
 			t.Fatalf("check %d: status=%q err=%v, want parked", i, status, err)
 		}
@@ -80,7 +80,7 @@ func TestParkedDeliveryLoggedPerTransition(t *testing.T) {
 	// The delivery landing is the exit transition: one "ended" line, then the
 	// ordinary delivered line — and every re-check before it stayed silent.
 	parked = false
-	if _, err := deliverTaskPrompt(tsk, "prompt", true); err != nil {
+	if _, _, err := deliverTaskPromptRun(tsk, "prompt", true, new(task.RunKey)); err != nil {
 		t.Fatalf("deliver: %v", err)
 	}
 	if got := countLogLines(infoLog.String(), "ended"); got != 1 {
@@ -89,7 +89,7 @@ func TestParkedDeliveryLoggedPerTransition(t *testing.T) {
 
 	// Re-parking after a delivery is a fresh transition and must announce.
 	parked = true
-	if _, err := deliverTaskPrompt(tsk, "prompt", true); err != nil {
+	if _, _, err := deliverTaskPromptRun(tsk, "prompt", true, new(task.RunKey)); err != nil {
 		t.Fatalf("re-park: %v", err)
 	}
 	if got := countLogLines(infoLog.String(), "at a usage limit; prompt not sent"); got != 2 {
@@ -108,16 +108,16 @@ func TestParkedDeliveryLogReminder(t *testing.T) {
 	stubParkedDelivery(t, &parked)
 
 	tsk := &task.Task{ID: "parkrem", TargetSession: "limited", Enabled: true}
-	_, _ = deliverTaskPrompt(tsk, "prompt", true) // announces
+	_, _, _ = deliverTaskPromptRun(tsk, "prompt", true, new(task.RunKey)) // announces
 	for i := 0; i < 5; i++ {
 		advance(10 * time.Second) // the drainer's cadence
-		_, _ = deliverTaskPrompt(tsk, "prompt", true)
+		_, _, _ = deliverTaskPromptRun(tsk, "prompt", true, new(task.RunKey))
 	}
 	if got := countLogLines(infoLog.String(), "still parked"); got != 0 {
 		t.Fatalf("re-checks inside the reminder window wrote %d heartbeats, want 0:\n%s", got, infoLog.String())
 	}
 	advance(parkedDeliveryReminder + time.Second)
-	_, _ = deliverTaskPrompt(tsk, "prompt", true)
+	_, _, _ = deliverTaskPromptRun(tsk, "prompt", true, new(task.RunKey))
 	if got := countLogLines(infoLog.String(), "still parked"); got != 1 {
 		t.Fatalf("the window lapse wrote %d heartbeats, want 1:\n%s", got, infoLog.String())
 	}
@@ -136,10 +136,10 @@ func TestParkedDeliveryRetargetAnnounces(t *testing.T) {
 	stubParkedDelivery(t, &parked)
 
 	tsk := &task.Task{ID: "parkrt", TargetSession: "old-target", Enabled: true}
-	_, _ = deliverTaskPrompt(tsk, "prompt", true)
+	_, _, _ = deliverTaskPromptRun(tsk, "prompt", true, new(task.RunKey))
 
 	tsk.TargetSession = "new-target"
-	_, _ = deliverTaskPrompt(tsk, "prompt", true)
+	_, _, _ = deliverTaskPromptRun(tsk, "prompt", true, new(task.RunKey))
 
 	text := infoLog.String()
 	if !strings.Contains(text, `parked delivery to target session "old-target" ended: the task was retargeted to "new-target"`) {
@@ -167,7 +167,7 @@ func TestParkedDeliveryLogNamesResetTime(t *testing.T) {
 	parked := true
 	stubParkedDelivery(t, &parked)
 	tsk := &task.Task{ID: "parkreset", TargetSession: "limited", ProjectPath: repoPath, Enabled: true}
-	if _, err := deliverTaskPrompt(tsk, "prompt", true); err != nil {
+	if _, _, err := deliverTaskPromptRun(tsk, "prompt", true, new(task.RunKey)); err != nil {
 		t.Fatalf("deliver: %v", err)
 	}
 	want := "the recorded limit resets at " + resetAt.Format(time.RFC3339)
