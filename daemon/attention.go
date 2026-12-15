@@ -256,10 +256,6 @@ func isTypedInput(p []byte) bool {
 	return len(p) > 0 && p[0] != 0x1b
 }
 
-// isSubmittedInput reports whether one frame, judged alone, ends a line. A real
-// connection uses a submitDetector, which carries paste state between frames.
-func isSubmittedInput(p []byte) bool { return (&submitDetector{}).Submitted(p) }
-
 // submitDetector decides, frame by frame, whether the user submitted a line. A
 // newline inside a bracketed paste is part of the pasted text, and a paste can
 // span frames (the CLI attach reads stdin 32 bytes at a time) with its markers
