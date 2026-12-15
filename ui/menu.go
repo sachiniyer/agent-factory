@@ -457,6 +457,15 @@ func (m *Menu) addInstanceOptions() {
 		if canKill {
 			m.options = append(m.options, keys.KeyKill)
 		}
+		// Dismiss attention (#8449 TP-1): the compact None path runs for
+		// rows the mark still paints on — unreachable, startup-unknown, and
+		// mid create/replace/respawn/restore — so the `!` hint must appear
+		// here too, mirroring the full-path gate below. IsTearingDown is
+		// excluded because a teardown row (OpKilling/OpArchiving) also lands
+		// here, and the dismiss handler refuses it with "is being deleted".
+		if m.instance != nil && tree.AttentionShown(m.instance) && !m.instance.IsTearingDown() {
+			m.options = append(m.options, keys.KeyDismissAttention)
+		}
 		m.options = append(m.options, keys.KeyHelp, keys.KeyQuit)
 		m.groups = []menuGroup{
 			{start: 0, end: len(m.options), isAction: false},
