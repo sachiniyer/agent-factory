@@ -501,7 +501,7 @@ func (i *Instance) SuspendForIdlePause(hooks *config.RemoteHooks, window time.Du
 
 	// Step 3: pause_cmd, same --name <slug> argument shape delete_cmd gets.
 	agent, selectors, passthrough, injected, slug := i.hookRunFacts()
-	out, pauseCmd, err := runHookScriptWithResolvedEnvironment(hookPauseTimeout, hooks.PauseCmd,
+	out, pauseCmd, err := runHookScriptWithResolvedEnvironment(hookPauseTimeout, true, hooks.PauseCmd,
 		agent, selectors, passthrough, injected, "--name", slug)
 	if err != nil {
 		// A failed pause_cmd is killed only at the SCRIPT — its provider CLI
@@ -518,7 +518,7 @@ func (i *Instance) SuspendForIdlePause(hooks *config.RemoteHooks, window time.Du
 		// because the marker is the only thing keeping an unreached host
 		// resumable across a daemon death anywhere in this recovery.
 		if hooks.ResumeCmd != "" {
-			if rout, rcmd, rerr := runHookScriptWithResolvedEnvironment(hookResumeTimeout, hooks.ResumeCmd,
+			if rout, rcmd, rerr := runHookScriptWithResolvedEnvironment(hookResumeTimeout, true, hooks.ResumeCmd,
 				agent, selectors, passthrough, injected, "--name", slug); rerr != nil {
 				killHookScriptGroup(rcmd)
 				log.WarningLog.Printf("session %q: pause_cmd failed (%v) AND resume_cmd could not confirm the host: %v%s — the sandbox may be left suspended", i.Title, err, rerr, hookOutputSuffix(rout.CombinedDiagnostic(), rout.injected))
@@ -626,7 +626,7 @@ func (i *Instance) resumeRemote(persist func(*Instance) error) error {
 		return fmt.Errorf("session %q is paused but remote_hooks.resume_cmd is no longer configured — restore the key (or run delete_cmd and re-provision the session)", i.Title)
 	}
 	agent, selectors, passthrough, injected, slug := i.hookRunFacts()
-	out, resumeProc, err := runHookScriptWithResolvedEnvironment(hookResumeTimeout, resumeCmd,
+	out, resumeProc, err := runHookScriptWithResolvedEnvironment(hookResumeTimeout, true, resumeCmd,
 		agent, selectors, passthrough, injected, "--name", slug)
 	if err != nil {
 		// Same hole the failed pause_cmd quiesce closes: the script is dead

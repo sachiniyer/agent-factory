@@ -73,9 +73,9 @@ func (dc *hookDeadlineContext) Err() error {
 //     window never opened; asserting nil forces the test to fail when the
 //     guard is absent.
 //
-// The default Cancel is Process.Kill, which answers nil on a zombie — no
-// straggler is needed to keep the kill non-ESRCH, unlike the archive hook's
-// group-wide kill that needed a survivor in the group.
+// The group-aware Cancel (Kill(-pgid, SIGKILL)) answers nil on a group whose
+// only member is a zombie — no straggler is needed to keep the kill non-ESRCH,
+// unlike the archive hook's group-wide kill that needed a survivor.
 func TestHookScript_ExitZeroAtDeadlineReportsSuccess(t *testing.T) {
 	script := writeHookScript(t, filepath.Join(t.TempDir(), "hook.sh"), "exit 0")
 
@@ -145,7 +145,7 @@ func TestHookScript_ExitZeroAtDeadlineReportsSuccess(t *testing.T) {
 		}
 	}
 
-	out, cmd, err := runHookScriptWithResolvedEnvironment(time.Minute, script, "", nil, nil, nil)
+	out, cmd, err := runHookScriptWithResolvedEnvironment(time.Minute, true, script, "", nil, nil, nil)
 	require.True(t, guardFired,
 		"seam did not observe script-exit followed by Cancel — the test exercised nothing")
 	require.NotNil(t, cmd)
@@ -222,7 +222,7 @@ func TestHookScript_NonzeroExitAtDeadlineSurfacesItsExitError(t *testing.T) {
 		}
 	}
 
-	_, _, err = runHookScriptWithResolvedEnvironment(time.Minute, script, "", nil, nil, nil)
+	_, _, err = runHookScriptWithResolvedEnvironment(time.Minute, true, script, "", nil, nil, nil)
 	require.True(t, windowOpened,
 		"seam did not observe script-exit followed by Cancel — the test exercised nothing")
 	require.Error(t, err, "a script that exited 23 failed, whatever the clock did")
@@ -243,7 +243,7 @@ func TestHookScript_StillRunningAtDeadlineReportsDeadline(t *testing.T) {
 	script := writeHookScript(t, filepath.Join(t.TempDir(), "hook.sh"), "sleep 30")
 
 	start := time.Now()
-	_, _, err := runHookScriptWithResolvedEnvironment(200*time.Millisecond, script, "", nil, nil, nil)
+	_, _, err := runHookScriptWithResolvedEnvironment(200*time.Millisecond, true, script, "", nil, nil, nil)
 
 	require.Error(t, err, "a script that never finished must be reported")
 	assert.True(t, errors.Is(err, context.DeadlineExceeded),

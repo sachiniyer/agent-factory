@@ -79,11 +79,12 @@ var (
 	// hookQuiescePoll is how often that drain is re-checked.
 	hookQuiescePoll = 5 * time.Millisecond
 
-	// hookScriptWaitDelay is the [cmd.WaitDelay] every hook script gets — the
-	// safety net for the group-aware Cancel in runHookScriptUnder. SIGKILL to a
-	// process group is unrefusable, so this only bounds how long cmd.Wait waits
-	// for the killed leader to leave the table (the scripts write to FILES, so
-	// there are no pipe copiers to gather). A var so a test can shrink it.
+	// hookScriptWaitDelay is the [cmd.WaitDelay] a hook script that arms the
+	// group-aware Cancel gets — the safety net for that Cancel in
+	// runHookScriptUnder. SIGKILL to a process group is unrefusable, so this
+	// only bounds how long cmd.Wait waits for the killed leader to leave the
+	// table (the scripts write to FILES, so there are no pipe copiers to
+	// gather). A var so a test can shrink it.
 	hookScriptWaitDelay = time.Second
 )
 
@@ -413,7 +414,7 @@ func (p *hookProvisioner) launch() (*AgentServerEndpoint, error) {
 		args = append(args, "--session-env", name)
 	}
 
-	out, cmd, err := runHookScriptWithResolvedEnvironment(hookLaunchTimeout, p.hooks.LaunchCmd,
+	out, cmd, err := runHookScriptWithResolvedEnvironment(hookLaunchTimeout, false, p.hooks.LaunchCmd,
 		p.environmentAgent(), p.authSelectors, p.spec.SessionEnvPassthrough, p.spec.InjectedEnv, args...)
 
 	// Gate the reap on whether launch_cmd STARTED, not on whether it succeeded
@@ -514,7 +515,7 @@ func (p *hookProvisioner) reap() error {
 	// WithTimeout derived from a dead parent is born expired: delete_cmd would never
 	// spawn and the sandbox would leak in silence. That is the exact failure #1955 is
 	// about, reintroduced by the cleanup.
-	out, cmd, err := runHookScriptWithResolvedEnvironment(hookDeleteTimeout, p.hooks.DeleteCmd,
+	out, cmd, err := runHookScriptWithResolvedEnvironment(hookDeleteTimeout, true, p.hooks.DeleteCmd,
 		p.environmentAgent(), p.authSelectors, p.spec.SessionEnvPassthrough, injectedEnv, "--name", p.slug)
 	if err == nil {
 		p.reaped = true

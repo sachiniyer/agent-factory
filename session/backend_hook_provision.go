@@ -588,7 +588,7 @@ func (p *hookProvisioner) runProvisionCmd() (*hookProvisionRecord, error) {
 	for _, name := range p.spec.SessionEnvPassthrough {
 		args = append(args, "--session-env", name)
 	}
-	out, cmd, err := runHookScriptWithResolvedEnvironment(hookLaunchTimeout, p.hooks.ProvisionCmd,
+	out, cmd, err := runHookScriptWithResolvedEnvironment(hookLaunchTimeout, true, p.hooks.ProvisionCmd,
 		p.environmentAgent(), p.authSelectors, p.spec.SessionEnvPassthrough, p.spec.InjectedEnv, args...)
 	p.launchStarted = cmd != nil && cmd.Process != nil
 	p.launchPgid = 0

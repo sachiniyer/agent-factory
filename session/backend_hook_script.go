@@ -142,13 +142,13 @@ func (o hookScriptOutput) DiagnosticSlice(raw string) string {
 // alike, because the provider credentials a launch authenticates with are
 // the same ones its delete must authenticate with (Codex round-7 #8236:
 // file-sourced tokens used to vanish on the reap path and leak the sandbox).
-func runHookScriptWithResolvedEnvironment(timeout time.Duration, name, agent string, authSelectors, passthrough []string, injected []remoteenv.Var, args ...string) (hookScriptOutput, *exec.Cmd, error) {
-	return runHookScriptUnder(context.Background(), timeout, name, agent, authSelectors, passthrough, injected, args...)
+func runHookScriptWithResolvedEnvironment(timeout time.Duration, killGroupOnCancel bool, name, agent string, authSelectors, passthrough []string, injected []remoteenv.Var, args ...string) (hookScriptOutput, *exec.Cmd, error) {
+	return runHookScriptUnder(context.Background(), timeout, killGroupOnCancel, name, agent, authSelectors, passthrough, injected, args...)
 }
 
 // runHookScriptUnder is runHookScriptWithResolvedEnvironment whose script also
 // stops when parent does, for a caller that can be superseded before the bound.
-func runHookScriptUnder(parent context.Context, timeout time.Duration, name, agent string, authSelectors, passthrough []string, injected []remoteenv.Var, args ...string) (hookScriptOutput, *exec.Cmd, error) {
+func runHookScriptUnder(parent context.Context, timeout time.Duration, killGroupOnCancel bool, name, agent string, authSelectors, passthrough []string, injected []remoteenv.Var, args ...string) (hookScriptOutput, *exec.Cmd, error) {
 	makeContext := hookScriptMakeContext
 	if makeContext == nil {
 		makeContext = func(timeout time.Duration) (context.Context, context.CancelFunc) {
@@ -177,19 +177,30 @@ func runHookScriptUnder(parent context.Context, timeout time.Duration, name, age
 	cmd.Stdout = stdoutFile
 	cmd.Stderr = stderrFile
 	// Lead a process group so the whole script's tree can be torn down as a
-	// unit when its context fires — see cmd.Cancel below and quiesceLaunchGroup
-	// for launch-failure. Setting the group signals nothing by itself: on the
-	// success path Cancel never runs, so a successful launch_cmd's tunnel is
-	// never killed.
+	// unit — by quiesceLaunchGroup on launch-failure, killHookScriptGroup on
+	// pause/resume-failure, or the group-aware Cancel below at the deadline.
+	// Setting the group signals nothing by itself: a successful launch_cmd's
+	// tunnel is never group-killed, because launch does not arm the group-aware
+	// Cancel (killGroupOnCancel=false) — the default Cancel reaches only the
+	// leader, so a survivor in the group is immune.
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	// os/exec's default Cancel SIGKILLs only the script LEADER: a hook killed at
-	// its deadline (delete_cmd under hookDeleteTimeout being the case this
-	// exists for, but the runner is shared with every script) leaves its forked
-	// descendants — curl, terraform, a provider CLI — surviving in the group
-	// forever, and the no-latch reap loop re-spawns delete_cmd on each retry and
-	// stacks a fresh set on the last. SIGKILL the WHOLE group at the deadline,
-	// the way quiesceLaunchGroup (launch) and killHookScriptGroup (pause/resume)
-	// already do.
+	// The group-aware Cancel SIGKILLs the WHOLE group at the deadline, not just
+	// the leader os/exec's default Cancel (Process.Kill) reaches — a hook killed
+	// at its deadline (delete_cmd under hookDeleteTimeout being the case this
+	// exists for) leaves its forked descendants — curl, terraform, a provider CLI
+	// — surviving in the group forever, and the no-latch reap loop re-spawns
+	// delete_cmd on each retry and stacks a fresh set on the last. This mirrors
+	// quiesceLaunchGroup (launch-failure) and killHookScriptGroup (pause/resume)
+	// at the deadline.
+	//
+	// Only hooks whose descendants must NEVER survive the deadline arm this.
+	// launch_cmd does not: a successful launch_cmd backgrounds a tunnel that is
+	// the endpoint's transport, and a deadline that fires in the same instant the
+	// script exits (watchCtx's ctx.Done() arm racing Wait) would group-kill the
+	// tunnel before the exit-zero guard below could clear the error — launch()
+	// would accept an endpoint whose transport was already dead. The default
+	// Cancel (Process.Kill, leader-only) leaves group descendants alone, so
+	// launch_cmd stays on it (#8491 review).
 	//
 	// ESRCH means the group is already empty — a clean exit raced with the
 	// deadline (the #4411 splice the guard below handles) or a concurrent
@@ -201,16 +212,18 @@ func runHookScriptUnder(parent context.Context, timeout time.Duration, name, age
 	// it this attempt, and a member (alive, or the zombie Wait has not reaped)
 	// pins the id against recycling; the stale-pgid concern that keeps
 	// quiesceLaunchGroup off the kill/archive paths does not reach here.
-	cmd.Cancel = func() error {
-		if err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL); err != nil {
-			if errors.Is(err, syscall.ESRCH) {
-				return os.ErrProcessDone
+	if killGroupOnCancel {
+		cmd.Cancel = func() error {
+			if err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL); err != nil {
+				if errors.Is(err, syscall.ESRCH) {
+					return os.ErrProcessDone
+				}
+				return err
 			}
-			return err
+			return nil
 		}
-		return nil
+		cmd.WaitDelay = hookScriptWaitDelay
 	}
-	cmd.WaitDelay = hookScriptWaitDelay
 	if hookScriptBeforeStart != nil {
 		hookScriptBeforeStart(cmd)
 	}

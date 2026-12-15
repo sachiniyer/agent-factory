@@ -270,7 +270,7 @@ func TestHookRunnerScrubsJSONEscapedInjectedValuesFromCapturedOutput(t *testing.
 	require.NoError(t, os.WriteFile(script, []byte("#!/bin/sh\n"+
 		`echo '{"error":"provider rejected caf\u00e9-s\u00e9cret-123"}'`+"\n"), 0o700))
 
-	out, _, err := runHookScriptWithResolvedEnvironment(time.Minute, script, "", nil, nil,
+	out, _, err := runHookScriptWithResolvedEnvironment(time.Minute, true, script, "", nil, nil,
 		[]remoteenv.Var{{Entry: remoteenv.Entry{Name: "PROV_SECRET", Source: remoteenv.SourceFile}, Value: secret}})
 	require.NoError(t, err)
 
@@ -420,7 +420,7 @@ func TestHookRunnerScrubsGoMarshalEscapedInjectedValuesFromCapturedOutput(t *tes
 	require.NoError(t, os.WriteFile(script, []byte("#!/bin/sh\n"+
 		`echo '{"error":"provider rejected p@ss\u0026word-secret-9f4c2e"}'`+"\n"), 0o700))
 
-	out, _, err := runHookScriptWithResolvedEnvironment(time.Minute, script, "", nil, nil,
+	out, _, err := runHookScriptWithResolvedEnvironment(time.Minute, true, script, "", nil, nil,
 		[]remoteenv.Var{{Entry: remoteenv.Entry{Name: "PROV_SECRET", Source: remoteenv.SourceFile}, Value: secret}})
 	require.NoError(t, err)
 
@@ -447,7 +447,7 @@ func TestHookRunnerScrubsJSONEscapedInjectedSecretAsMemberName(t *testing.T) {
 	require.NoError(t, os.WriteFile(script, []byte("#!/bin/sh\n"+
 		`echo '{"sk-l1ve-abc\u0031\u00323":"rotated","error":"boom"}'`+"\n"), 0o700))
 
-	out, _, err := runHookScriptWithResolvedEnvironment(time.Minute, script, "", nil, nil,
+	out, _, err := runHookScriptWithResolvedEnvironment(time.Minute, true, script, "", nil, nil,
 		[]remoteenv.Var{{Entry: remoteenv.Entry{Name: "PROV_SECRET", Source: remoteenv.SourceFile}, Value: secret}})
 	require.NoError(t, err)
 
