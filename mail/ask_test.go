@@ -285,3 +285,28 @@ func TestDecodeQuestionRefusesUnstructured(t *testing.T) {
 	_, err = DecodeQuestion(Message{ID: "x", Type: TypeMessage})
 	assert.ErrorIs(t, err, ErrNotQuestion)
 }
+
+// An old question answered late is kept while its fresh answer is: the asker
+// must read the answer, not a not-found (Codex on #8515).
+func TestCompactionKeepsAnOldQuestionUnderAFreshAnswer(t *testing.T) {
+	s := openAt(t, t.TempDir(), time.Now().Add(-40*24*time.Hour))
+	q := appendQuestion(t, s, "w1", "human", testQuestionPayload())
+	s.now = time.Now
+	a, err := s.AppendAnswer(answerMessage(t, "human", q.ID, AnswerPayload{Text: "x"}))
+	require.NoError(t, err)
+
+	_, err = s.Compact(DefaultRetention)
+	require.NoError(t, err)
+	st, err := s.Question(q.ID)
+	require.NoError(t, err, "the answered question must survive while its answer does")
+	require.NotNil(t, st.Answer)
+	assert.Equal(t, a.ID, st.Answer.ID)
+
+	// Once the answer is read and old, both go.
+	require.NoError(t, s.MarkHandled(a.ID, "w1"))
+	s.now = func() time.Time { return time.Now().Add(40 * 24 * time.Hour) }
+	_, err = s.Compact(DefaultRetention)
+	require.NoError(t, err)
+	_, err = s.Question(q.ID)
+	assert.ErrorIs(t, err, ErrNotFound)
+}

@@ -58,10 +58,11 @@ func TestAsk_OnlyTheHumanAnswersAQuestionToHuman(t *testing.T) {
 	assert.Equal(t, "me", q.From, "the asker is stamped from the caller")
 	assert.Equal(t, "human", q.To, "an empty to defaults to human")
 
-	for _, who := range []string{f.me.ID, f.peer.ID} {
+	// The asker is refused as the asker; any other session as not-the-human.
+	for who, lead := range map[string]string{f.me.ID: AskOwnQuestionLead, f.peer.ID: AskHumanOnlyLead} {
 		_, err := f.answer(AnswerQuestionRequest{SessionID: who, ID: q.ID, Choices: []string{"Postgres"}})
 		require.Error(t, err, "session %s must not answer a question to human", who)
-		assert.Contains(t, err.Error(), AskHumanOnlyLead)
+		assert.Contains(t, err.Error(), lead)
 		assert.Equal(t, http.StatusForbidden, mailHTTPStatus(t, err))
 	}
 
@@ -102,7 +103,7 @@ func TestAsk_SecondAnswerIsRefusedAndTheFirstStands(t *testing.T) {
 // answers their own question.
 func TestAsk_QuestionToASessionIsAnsweredOnlyByIt(t *testing.T) {
 	f := newMailFixture(t)
-	q := f.ask(t, AskQuestionRequest{SessionID: f.me.ID, To: "peer"})
+	q := f.ask(t, AskQuestionRequest{SessionID: f.me.ID, To: "peer", AllowOther: true})
 	assert.False(t, q.Attention, "a question to a session does not flag the human")
 
 	_, err := f.answer(AnswerQuestionRequest{SessionID: f.me.ID, ID: q.ID, Text: "x"})
@@ -312,4 +313,18 @@ func TestAsk_ListAllProjectsIsHumanOnly(t *testing.T) {
 	assert.Empty(t, list.Questions)
 	require.NoError(t, f.cs.listQuestions(ListQuestionsRequest{RepoID: f.repoA, State: "answered"}, &list))
 	assert.Len(t, list.Questions, 1)
+}
+
+// A raise that runs after the answer landed — the ask racing its own answer —
+// does nothing: "needs you" never stands for an answered question (Codex on
+// #8515).
+func TestAsk_RaiseAfterTheAnswerIsANoOp(t *testing.T) {
+	f := newMailFixture(t)
+	q := f.ask(t, AskQuestionRequest{SessionID: f.me.ID, To: "peer"}) // no flag raised for a session question
+	_, err := f.answer(AnswerQuestionRequest{SessionID: f.peer.ID, ID: q.ID, Choices: []string{"Postgres"}})
+	require.NoError(t, err)
+	box, err := f.mgr.mailStoreFor(f.repoA)
+	require.NoError(t, err)
+	assert.False(t, f.mgr.raiseAskAttention(f.repoA, "me", q.ID, "late", box))
+	assert.Nil(t, f.me.Attention())
 }

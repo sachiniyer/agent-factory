@@ -394,16 +394,35 @@ func (s *Store) AppendAnswer(m Message) (Message, error) {
 	return stored, err
 }
 
-// keepForQuestion is the compaction keep rule for questions: an open
-// question is kept whatever its age, and an answer is kept while its question
-// is (keptIDs holds the ids kept so far; a question precedes its answers in
-// creation order). answers is the index built once for the whole pass.
-func keepForQuestion(m *Message, answers map[string]*Message, keptIDs map[string]bool) bool {
+// keepForQuestion is the compaction keep rule for questions and answers,
+// applied on top of the ordinary one (unhandled, or younger than the
+// retention window):
+//   - an open question is kept whatever its age — its asker is still polling;
+//   - an answered question is kept while its answer is kept on the ordinary
+//     rule (liveAnswers), so an old question answered late does not vanish
+//     under its fresh answer and turn the asker's GetQuestion into a not-found;
+//   - an answer is kept while its question is (keptIDs holds the ids kept so
+//     far; a question precedes its answers in creation order), or the
+//     question would read as open again.
+//
+// answers is the index built once for the whole pass.
+func keepForQuestion(m *Message, answers map[string]*Message, liveAnswers, keptIDs map[string]bool) bool {
 	switch m.Type {
 	case TypeQuestion:
-		return answers[m.ID] == nil
+		return answers[m.ID] == nil || liveAnswers[m.ID]
 	case TypeAnswer:
 		return keptIDs[m.ReplyTo]
 	}
 	return false
+}
+
+// answersKeptOnTheirOwn maps each answered question's id to whether its answer
+// survives compaction on the ordinary rule: unhandled, or created at or after
+// cutoff.
+func answersKeptOnTheirOwn(answers map[string]*Message, cutoff time.Time) map[string]bool {
+	out := make(map[string]bool, len(answers))
+	for qid, a := range answers {
+		out[qid] = messageUnhandled(a) || !a.CreatedAt.Before(cutoff)
+	}
+	return out
 }

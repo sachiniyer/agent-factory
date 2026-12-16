@@ -193,7 +193,7 @@ func (s *controlServer) askQuestion(req AskQuestionRequest, resp *AskQuestionRes
 	resp.To = stored.To
 	resp.CreatedAt = stored.CreatedAt
 	if to == "human" && caller.addr != "human" {
-		resp.Attention = s.manager.raiseAskAttention(caller.repoID, caller.addr, stored.ID, summary)
+		resp.Attention = s.manager.raiseAskAttention(caller.repoID, caller.addr, stored.ID, summary, box)
 	}
 	return nil
 }
@@ -486,7 +486,14 @@ func firstLine(s string) string {
 // is the point — the newest question is what the agent needs answered.
 // Failure is not a refusal: the question is stored either way, and `af ask
 // list` shows it.
-func (m *Manager) raiseAskAttention(repoID, title, qid, reason string) bool {
+//
+// The question's state is read under the op lock, the same lock
+// clearAskAttention takes after an answer lands, so the two serialize: an
+// answer stored before this check skips the raise, and one stored after it
+// waits for the raise to finish and then clears it. Without the check, an
+// answer racing the ask would leave "needs you" up for an answered question,
+// with nothing left to clear it.
+func (m *Manager) raiseAskAttention(repoID, title, qid, reason string, box *mailBox) bool {
 	m.mu.Lock()
 	instance := m.instances[daemonInstanceKey(repoID, title)]
 	m.mu.Unlock()
@@ -500,6 +507,9 @@ func (m *Manager) raiseAskAttention(repoID, title, qid, reason string) bool {
 	repoStartLock.Lock()
 	defer repoStartLock.Unlock()
 
+	if st, err := box.store.Question(qid); err != nil || st.Answer != nil {
+		return false
+	}
 	if existing := instance.Attention(); existing != nil && existing.Origin != "" &&
 		!strings.HasPrefix(existing.Origin, askAttentionOriginPrefix) {
 		return false
@@ -533,7 +543,7 @@ func (m *Manager) settleAskAttention(repoID, asker, qid string, box *mailBox) {
 		if err != nil {
 			continue
 		}
-		m.raiseAskAttention(repoID, asker, next.ID, mail.QuestionSummary(q))
+		m.raiseAskAttention(repoID, asker, next.ID, mail.QuestionSummary(q), box)
 		return
 	}
 }
