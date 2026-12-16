@@ -88,11 +88,24 @@ func (c *sandboxCredentials) RestoreCallback(ref string) error {
 	// terminates on is bound (#5897): sshd accepts a forward to a socket nobody
 	// listens on, so without this the callback would be reported restored with
 	// every call dead. Refusing here surfaces the reason on the row (W3.1).
-	if _, err := c.manager.sandboxEndpointOrRefusal(); err != nil {
+	//
+	// The fence is sampled before the endpoint is read, as the mint does: an
+	// endpoint that dies between the check and the adopt advances it, and the
+	// credential just registered is dropped rather than reported restored
+	// against a socket nothing accepts on (#8460).
+	fence := c.manager.sandboxTokens.invalidationCount()
+	socket, err := c.manager.sandboxEndpointOrRefusal()
+	if err != nil {
 		return err
 	}
-	_, err := c.manager.sandboxTokens.adopt(c.sessionID, ref, false)
-	return err
+	if _, err := c.manager.sandboxTokens.adopt(c.sessionID, ref, false); err != nil {
+		return err
+	}
+	if c.manager.sandboxTokens.invalidationCount() != fence {
+		c.manager.sandboxTokens.revoke(c.sessionID)
+		return errSandboxCallbackInvalidated(socket)
+	}
+	return nil
 }
 
 // PushCredentialForProvision is the daemon's session.PushCredentialSource

@@ -85,6 +85,10 @@ type Manager struct {
 	// socket path (#5571 W3.4); nil or empty while it is not listening. The mint
 	// reads it instead of the client listener's address and auth posture.
 	sandboxEndpointSocket atomic.Pointer[string]
+	// sandboxEndpointDeath is why the endpoint stopped when its listener died
+	// rather than being closed (#8460); nil while bound or never bound. It is
+	// the reason the picker and the refused mint report.
+	sandboxEndpointDeath atomic.Pointer[string]
 
 	// previewSecret is the HMAC key from which the web-tab PREVIEW listener derives
 	// a PER-TAB credential (#1856 step 3): the origin label for (sessionID, tabID) is
