@@ -450,7 +450,12 @@ func (s *Store) MarkNudged(id, recipient string) error {
 func (s *Store) markAck(id, recipient, kind string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.markAckLocked(id, recipient, kind)
+}
 
+// markAckLocked is markAck under a caller-held s.mu, so a compound op
+// (AppendAnswer) can mark inside its own critical section.
+func (s *Store) markAckLocked(id, recipient, kind string) error {
 	m, ok := s.byID[id]
 	if !ok {
 		return fmt.Errorf("%w: %q", ErrNotFound, id)
@@ -784,12 +789,18 @@ func (s *Store) Compact(retention time.Duration) (CompactResult, error) {
 	var buf bytes.Buffer
 	var kept []*Message
 	res := CompactResult{}
+	answers := s.answerIndexLocked()
+	keptIDs := map[string]bool{}
 	for _, m := range s.order {
-		if !messageUnhandled(m) && m.CreatedAt.Before(cutoff) {
+		// An open question survives whatever its age: its asker is still
+		// polling for the answer — and an answer survives as long as its
+		// question does, or the question would read as open again (#8448).
+		if !messageUnhandled(m) && m.CreatedAt.Before(cutoff) && !keepForQuestion(m, answers, keptIDs) {
 			res.MessagesDropped++
 			continue
 		}
 		kept = append(kept, m)
+		keptIDs[m.ID] = true
 		res.MessagesKept++
 		line, err := json.Marshal(messageEvent{
 			V: logVersion, Kind: kindMessage,
