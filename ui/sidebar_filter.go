@@ -143,7 +143,8 @@ func (s *Sidebar) selectInstanceRowAt(idx int) {
 }
 
 // railExempt is the row the filter never hides: the store's selected session,
-// or the naming draft the create flow is typing into. Hiding the selected row
+// the naming draft the create flow is typing into, or the row SetSelectedInstance
+// is in the middle of selecting (railPin). Hiding the selected row
 // would pull the cursor off a row whose state merely changed under it (an agent
 // finishing its turn while Working is switched off), and leave a search pick or
 // a new session with nowhere to land. SetRailStatesShown moves the selection
@@ -153,7 +154,7 @@ func (s *Sidebar) railExempt(inst *session.Instance) bool {
 	if inst == nil {
 		return false
 	}
-	return inst == s.proj.Naming() || inst == s.proj.GetSelectedInstance()
+	return inst == s.proj.Naming() || inst == s.proj.GetSelectedInstance() || inst == s.railPin
 }
 
 // railPartition is partitionByArchived with the status filter applied: the

@@ -193,6 +193,9 @@ type Sidebar struct {
 	// filter is the rail status filter (#8449 TP-2, sidebar_filter.go): the
 	// states whose rows the rail leaves out. Zero value hides nothing.
 	filter railFilter
+	// railPin is the row SetSelectedInstance is selecting, exempt from the
+	// filter until the selection lands on it. nil outside that call.
+	railPin *session.Instance
 
 	// Rendering
 	renderer *tree.InstanceRenderer

@@ -197,3 +197,27 @@ func TestRailFilterIndicatorKeepsTheWordFilteredAtTheDefaultRail(t *testing.T) {
 	view := stripANSI(s.View())
 	assert.Contains(t, view, "▼ Sessions · filtered · 2 hidden")
 }
+
+// TestRailFilterSearchPickLandsOnAHiddenRow pins the Codex P2 on #8512: a `/`
+// search pick reaches SelectInstance, which must land on a row the filter
+// hides — selected rows are exempt — rather than leave the old selection.
+func TestRailFilterSearchPickLandsOnAHiddenRow(t *testing.T) {
+	s := newFilterSidebar(t)
+	s.SetRailStatesShown(onlyHide(tree.RailStateIdle))
+	require.Equal(t, []string{"busy"}, railRowTitles(s))
+
+	var idleTwo *session.Instance
+	for _, inst := range s.proj.GetInstances() {
+		if inst.Title == "idle-two" {
+			idleTwo = inst
+		}
+	}
+	s.SelectInstance(idleTwo)
+
+	sel := s.GetSelectedInstance()
+	require.NotNil(t, sel)
+	assert.Equal(t, "idle-two", sel.Title, "the picked row must be selected")
+	assert.Same(t, idleTwo, s.proj.GetSelectedInstance())
+	assert.Equal(t, []string{"busy", "idle-two"}, railRowTitles(s))
+	assert.Contains(t, stripANSI(s.View()), "1 hidden")
+}
