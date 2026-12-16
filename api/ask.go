@@ -48,10 +48,7 @@ var AskCmd = &cobra.Command{
 // runAsk is `af ask` itself: store the question and print its id.
 func runAsk(cmd *cobra.Command, args []string) error {
 	return runMail(func() (any, error) {
-		if strings.TrimSpace(askQuestionFlag) == "" {
-			return nil, mailUsage("--question is required: the question to ask")
-		}
-		options, err := parseAskOptions(askOptionFlags)
+		options, err := askOptionsFromFlags()
 		if err != nil {
 			return nil, err
 		}
@@ -73,6 +70,16 @@ func runAsk(cmd *cobra.Command, args []string) error {
 		}, &resp)
 		return resp, mailCommitted(&resp.MutationOutcome, err)
 	})
+}
+
+// askOptionsFromFlags refuses locally what can be refused before the call —
+// no question, no options — and parses the options (the daemon validates the
+// rest).
+func askOptionsFromFlags() ([]askOption, error) {
+	if strings.TrimSpace(askQuestionFlag) == "" {
+		return nil, mailUsage("--question is required: the question to ask")
+	}
+	return parseAskOptions(askOptionFlags)
 }
 
 // parseAskOptions turns each --option into a label and optional
@@ -264,27 +271,16 @@ var askListCmd = &cobra.Command{
 			default:
 				return nil, mailUsage(fmt.Sprintf("--state %q must be open, answered, or all", askListStateFlag))
 			}
-			req := daemon.ListQuestionsRequest{State: askListStateFlag, AllProjects: askListAllFlag}
-			if askListAllFlag {
-				// Every project: the human caller needs no project scope, and a
-				// session is refused by the daemon with the reason.
-				data, err := mailSelfSession()
-				if err != nil {
-					return nil, err
-				}
-				if data != nil || apiclient.IsRemoteTarget() {
-					caller, err := mailCaller()
-					if err != nil {
-						return nil, err
-					}
-					req.SessionID = caller.sessionID
-				}
-			} else {
-				caller, err := mailCaller()
-				if err != nil {
-					return nil, err
-				}
-				req.SessionID, req.RepoID, req.RepoPath = caller.sessionID, caller.repoID, caller.repoPath
+			caller, err := askListCaller()
+			if err != nil {
+				return nil, err
+			}
+			req := daemon.ListQuestionsRequest{
+				SessionID:   caller.sessionID,
+				RepoID:      caller.repoID,
+				RepoPath:    caller.repoPath,
+				State:       askListStateFlag,
+				AllProjects: askListAllFlag,
 			}
 			var resp daemon.ListQuestionsResponse
 			if err := callMailRoute("ListQuestions", req, &resp); err != nil {
@@ -297,6 +293,25 @@ var askListCmd = &cobra.Command{
 			return out, nil
 		})
 	},
+}
+
+// askListCaller is the list's identity. With --all the human in a plain
+// shell needs no project at all — it lists every project's mailbox — so no
+// scope is resolved for it; a session (or a remote target's credential)
+// still claims its identity, and the daemon refuses a session's --all with
+// the reason.
+func askListCaller() (mailIdentity, error) {
+	if !askListAllFlag || apiclient.IsRemoteTarget() {
+		return mailCaller()
+	}
+	data, err := mailSelfSession()
+	if err != nil {
+		return mailIdentity{}, err
+	}
+	if data != nil {
+		return mailIdentity{sessionID: data.ID}, nil
+	}
+	return mailIdentity{}, nil
 }
 
 // --- answer -------------------------------------------------------------------------------

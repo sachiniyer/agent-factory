@@ -1922,6 +1922,44 @@
       "verdict": "deliberate",
       "issue": "#8235",
       "notes": "PR 4 of the agent-mailbox epic: af mail done/failed/blocked close the calling session's open dispatch and mail its finish to the effective report_to — a session-only verb (a sessionless caller has no report_to and is refused naming `af mail send --to`). PR 7 admitted FinishDispatch to the sandbox callback scope with the mailbox routes: a bound credential reports and closes only its own session's dispatch. The web cell is 'no' for the same reason mail.mailbox's is — a browser caller reaches it only after the epic's web milestone binds the caller identity."
+    },
+    {
+      "id": "ask.question",
+      "title": "Ask the human a structured question without blocking, and poll for the answer",
+      "tui": {
+        "status": "n/a",
+        "pointer": ""
+      },
+      "web": {
+        "status": "n/a",
+        "pointer": ""
+      },
+      "cli": {
+        "status": "yes",
+        "pointer": "api/ask.go runAsk/askGetCmd/askWaitCmd → POST /v1/{Ask,Get}Question (daemon/ask.go); the gob control socket carries the same methods via daemon.CallMail, and a waiting GetQuestion rides HTTP (api/mail.go mailRouteWaits)"
+      },
+      "verdict": "deliberate",
+      "issue": "#8448",
+      "notes": "PR 1 of #8448. Asking is an agent's verb: an agent in a pane reaches af only through the CLI, so the asker side has no TUI or web analogue — the operator's side of the same question (list, read, answer) is ask.answer, where the UIs do belong. The asker is daemon-stamped from the caller identity exactly as mail's sender is (daemon/mail.go resolveMailCaller), so field_coverage records no request-supplied asker. Asking human raises \"needs you\" on the asking session with Origin ask:<id>; that is the attention axis the TUI and web already render, so the flag itself needs no new UI."
+    },
+    {
+      "id": "ask.answer",
+      "title": "See and answer the questions agents asked the human",
+      "tui": {
+        "status": "no",
+        "pointer": ""
+      },
+      "web": {
+        "status": "no",
+        "pointer": ""
+      },
+      "cli": {
+        "status": "yes",
+        "pointer": "api/ask.go askListCmd/askShowCmd/askAnswerCmd → POST /v1/{List,Get,Answer}Question (daemon/ask.go); the gob control socket carries the same methods via daemon.CallMail"
+      },
+      "verdict": "real-gap",
+      "issue": "#8448",
+      "notes": "PR 1 of #8448 lands the contract and the CLI; the owner decided (2026-12-14) that the human answers from the CLI, the web and the TUI. The web question card is PR 2 and the TUI answer overlay PR 3 — until they land these cells are honest gaps. Only the human caller answers a question to human (the daemon refuses an agent session, daemon/ask.go AskHumanOnlyLead); the web and TUI reach the routes as the sessionless operator, which is that caller."
     }
   ],
   "ledger": {
@@ -2035,7 +2073,13 @@
       "af mail show": "mail.mailbox",
       "af mail done": "mail.completion",
       "af mail failed": "mail.completion",
-      "af mail blocked": "mail.completion"
+      "af mail blocked": "mail.completion",
+      "af ask": "ask.question",
+      "af ask get": "ask.question",
+      "af ask wait": "ask.question",
+      "af ask list": "ask.answer",
+      "af ask show": "ask.answer",
+      "af ask answer": "ask.answer"
     },
     "routes": {
       "GET /v1/health": "-",
@@ -2105,7 +2149,11 @@
       "POST /v1/CheckMail": "mail.mailbox",
       "POST /v1/ListMail": "mail.mailbox",
       "POST /v1/GetMail": "mail.mailbox",
-      "POST /v1/FinishDispatch": "mail.completion"
+      "POST /v1/FinishDispatch": "mail.completion",
+      "POST /v1/AskQuestion": "ask.question",
+      "POST /v1/GetQuestion": "ask.question",
+      "POST /v1/ListQuestions": "ask.answer",
+      "POST /v1/AnswerQuestion": "ask.answer"
     },
     "tui_bindings": {
       "archive": "session.archive",
@@ -2546,7 +2594,26 @@
       "af mail blocked --help": "meta.discovery",
       "af mail blocked --summary": "mail.completion",
       "af mail blocked --summary-file": "mail.completion",
-      "af mail blocked --payload": "mail.completion"
+      "af mail blocked --payload": "mail.completion",
+      "af ask --help": "meta.discovery",
+      "af ask --json": "cli.json-envelope",
+      "af ask --repo": "project.switch",
+      "af ask --question": "ask.question",
+      "af ask --option": "ask.question",
+      "af ask --multi": "ask.question",
+      "af ask --header": "ask.question",
+      "af ask --no-other": "ask.question",
+      "af ask --to": "ask.question",
+      "af ask get --help": "meta.discovery",
+      "af ask wait --help": "meta.discovery",
+      "af ask wait --timeout": "ask.question",
+      "af ask list --help": "meta.discovery",
+      "af ask list --all": "ask.answer",
+      "af ask list --state": "ask.answer",
+      "af ask show --help": "meta.discovery",
+      "af ask answer --help": "meta.discovery",
+      "af ask answer --choice": "ask.answer",
+      "af ask answer --text": "ask.answer"
     }
   },
   "field_coverage": {
@@ -3145,7 +3212,11 @@
       "CheckMailRequest": {},
       "ListMailRequest": {},
       "GetMailRequest": {},
-      "FinishDispatchRequest": {}
+      "FinishDispatchRequest": {},
+      "AskQuestionRequest": {},
+      "GetQuestionRequest": {},
+      "ListQuestionsRequest": {},
+      "AnswerQuestionRequest": {}
     },
     "web_rpcs": {
       "SetAttention": {

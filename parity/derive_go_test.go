@@ -126,6 +126,10 @@ var auditedRequests = map[string]reflect.Type{
 	"ListMailRequest":               reflect.TypeOf(daemon.ListMailRequest{}),
 	"GetMailRequest":                reflect.TypeOf(daemon.GetMailRequest{}),
 	"FinishDispatchRequest":         reflect.TypeOf(daemon.FinishDispatchRequest{}),
+	"AskQuestionRequest":            reflect.TypeOf(daemon.AskQuestionRequest{}),
+	"GetQuestionRequest":            reflect.TypeOf(daemon.GetQuestionRequest{}),
+	"ListQuestionsRequest":          reflect.TypeOf(daemon.ListQuestionsRequest{}),
+	"AnswerQuestionRequest":         reflect.TypeOf(daemon.AnswerQuestionRequest{}),
 }
 
 // minGoLiterals guards against a vacuous pass: if the surfaces are refactored to
