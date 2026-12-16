@@ -149,6 +149,31 @@ func AttentionShown(i *session.Instance) bool {
 	return op != session.OpNone
 }
 
+// QuestionShown reports whether the row's attention mark stands for an open
+// `af ask` question to the human (#8448): the mark paints (AttentionShown) and
+// the daemon raised it for a question. The detail line then reads "? <the
+// question's header or first line>" instead of "needs attention: …", and the
+// answer key is offered beside the dismiss key.
+func QuestionShown(i *session.Instance) bool {
+	return AttentionShown(i) && i.Attention().QuestionID() != ""
+}
+
+// attentionDetail is the row's attention text: "? <reason>" for an open
+// question, "needs attention[: reason]" for any other request.
+func attentionDetail(att *session.Attention) string {
+	reason := strings.TrimSpace(att.Reason)
+	if att.QuestionID() != "" {
+		if reason == "" {
+			reason = "question waiting"
+		}
+		return QuestionMark + reason
+	}
+	if reason == "" {
+		return "needs attention"
+	}
+	return "needs attention: " + reason
+}
+
 // Render renders an instance row. expanded selects the ▾/▸ tree arrow; a
 // non-expandable instance (see Expandable) renders a blank arrow cell so its
 // title stays aligned with its siblings.
@@ -219,10 +244,7 @@ func (r *InstanceRenderer) Render(i *session.Instance, _ int, selected bool, has
 	showAttention := AttentionShown(i)
 	attentionText := ""
 	if showAttention {
-		attentionText = "needs attention"
-		if reason := strings.TrimSpace(att.Reason); reason != "" {
-			attentionText += ": " + reason
-		}
+		attentionText = attentionDetail(att)
 	}
 	var join string
 	switch {

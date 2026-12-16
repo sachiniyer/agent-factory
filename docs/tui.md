@@ -156,6 +156,18 @@ For a named long-running command or a web preview with a URL/port, use
   exactly the request shown, so a newer `af sessions attention` call survives
   it. While any live session is asking, the **Sessions** header counts them
   ("· N need attention"); inside a pane, the count moves to the status bar.
+  On a question row (below), `!` dismisses the request only: the question
+  stays open, in `af ask list`, and behind **`i`**.
+- **`i`** answers the selected session's open `af ask` question. An agent that
+  asked you a question keeps working; its row reads **`? <the question's
+  header>`** instead of "needs attention", and its pane leads with the same
+  line. `i` opens the question with its options and their descriptions:
+  `Enter` picks the highlighted option, or — on a multi-select — `Space` checks
+  options and `Enter` sends them. When the agent allowed free text, an
+  **Other** line takes a typed answer. `Esc` closes the form and changes
+  nothing. The first answer stands: if someone answered first from the web or
+  `af ask answer`, the TUI shows that answer instead. The agent picks the
+  answer up with `af ask get`; nothing is typed into its pane.
 - **`s`** opens the selected tab as a workspace pane; **`S`** commits an
   active preview as another pane.
 - **`Left`** / **`Right`** move focus between open workspace panes when a pane

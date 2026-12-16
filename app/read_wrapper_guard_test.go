@@ -28,6 +28,12 @@ var readWrapperMethods = map[string]bool{
 	// Health is GET /v1/health: the daemon's Ping snapshot, read-only. The web
 	// listener notice polls it (#6386).
 	"Health": true,
+	// The `af ask` reads behind the TUI's answer form (#8448): ListQuestions
+	// changes nothing, and GetQuestion marks an answer handled only for the
+	// question's asker (idempotently) — the TUI reads as the addressee, whose
+	// reads mark nothing, and it never sends a wait.
+	"ListQuestions": true,
+	"GetQuestion":   true,
 }
 
 // TestReadWrapperCallsOnlyReads parses the package's production source and

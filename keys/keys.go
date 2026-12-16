@@ -242,6 +242,22 @@ const (
 	// off), which it deliberately is not. Free in the default map. Appended
 	// last for the same renumbering reason as KeyDismissAttention.
 	KeyFilterRail
+
+	// KeyAnswerQuestion opens the answer overlay for the selected session's
+	// open `af ask` question to the human (#8448 PR 3): the question, its
+	// options and descriptions, and a free-text "Other" line when the asker
+	// allowed one — the TUI's answer to the web's question card and to
+	// `af ask answer`.
+	//
+	// "i" for input: the agent asked for yours. Lower-case because opening
+	// the overlay changes nothing — only its enter sends the answer, and esc
+	// leaves the question open. Not "Q": `quit = "Q"` is the rebind
+	// docs/configuration.md shows, and a user binding beats a default, so a
+	// user who copied it would lose the answer key. "a" (archive) and "r"
+	// (restore) are taken, and "A" is a retired default that must stay
+	// unbound. Appended last for the same renumbering reason as
+	// KeyDismissAttention.
+	KeyAnswerQuestion
 )
 
 // spec is one action's canonical binding definition: its default keys, help
@@ -304,6 +320,7 @@ var specs = []spec{
 	// "!" for the mark the row already shows — see the KeyName comment for why
 	// the glyph itself is the dismiss key.
 	{name: KeyDismissAttention, configKey: "dismiss_attention", keys: []string{"!"}, desc: "dismiss attention", dispatch: true},
+	{name: KeyAnswerQuestion, configKey: "answer_question", keys: []string{"i"}, desc: "answer", dispatch: true},
 	{name: KeyHelp, configKey: "help", keys: []string{"?"}, desc: "help", dispatch: true},
 	{name: KeyQuit, configKey: "quit", keys: []string{"q"}, desc: "quit", dispatch: true},
 	{name: KeyErrorDetails, configKey: "error_details", keys: []string{"E"}, desc: "details", dispatch: true},

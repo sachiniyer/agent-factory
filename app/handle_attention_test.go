@@ -115,7 +115,7 @@ func TestDismissAttentionCmd_SurfacesError(t *testing.T) {
 	defer restore()
 
 	target := sessionActionTarget{id: "worker-id", title: "worker", repoID: h.repoID}
-	msg := h.dismissAttentionCmd(target, time.Now())()
+	msg := h.dismissAttentionCmd(target, time.Now(), false)()
 	done, ok := msg.(attentionDismissedMsg)
 	require.True(t, ok)
 	require.Error(t, done.err)

@@ -62,6 +62,7 @@ func TestDefaultMapsMatchApprovedKeymap(t *testing.T) {
 		"m":      KeyTaskList,
 		"/":      KeySearch,
 		"f":      KeyFilterRail,
+		"i":      KeyAnswerQuestion,
 		"e":      KeyHooks,
 		"C":      KeyConfigAgent,
 		",":      KeyConfigEditor,

@@ -1965,8 +1965,8 @@
       "id": "ask.answer",
       "title": "See and answer the questions agents asked the human",
       "tui": {
-        "status": "no",
-        "pointer": ""
+        "status": "yes",
+        "pointer": "the asking row's detail line reads '? <header>' and the pane banner leads with it (tree.QuestionShown, from the attention request's ask:<id> origin; ui/pane_question.go); i (keys.KeyAnswerQuestion) opens ui/overlay/answerOverlay.go — options with descriptions, single or multi select, an Other line under allow_other — and enter sends POST /v1/AnswerQuestion as the sessionless operator via apiclient.AnswerQuestion (app/handle_answer_question.go); a refusal reads the question back and shows the standing answer. ! dismisses only the attention request and leaves the question open and answerable"
       },
       "web": {
         "status": "yes",
@@ -1976,9 +1976,9 @@
         "status": "yes",
         "pointer": "api/ask.go askListCmd/askShowCmd/askAnswerCmd → POST /v1/{List,Get,Answer}Question (daemon/ask.go); the gob control socket carries the same methods via daemon.CallMail"
       },
-      "verdict": "real-gap",
+      "verdict": "parity",
       "issue": "#8448",
-      "notes": "PR 1 of #8448 lands the contract and the CLI; the owner decided (2026-12-14) that the human answers from the CLI, the web and the TUI. PR 2 lands the web question card; the TUI answer overlay is PR 3 — until it lands the TUI cell is an honest gap. Only the human caller answers a question to human (the daemon refuses an agent session, daemon/ask.go AskHumanOnlyLead); the web and TUI reach the routes as the sessionless operator, which is that caller."
+      "notes": "PR 1 of #8448 lands the contract and the CLI; the owner decided (2026-12-14) that the human answers from the CLI, the web and the TUI. PR 2 lands the web question card and PR 3 the TUI answer overlay, so all three surfaces answer. Only the human caller answers a question to human (the daemon refuses an agent session, daemon/ask.go AskHumanOnlyLead); the web and TUI reach the routes as the sessionless operator, which is that caller. On a 409 both read the question back and show the answer that stands."
     }
   ],
   "ledger": {
@@ -2175,6 +2175,7 @@
       "POST /v1/AnswerQuestion": "ask.answer"
     },
     "tui_bindings": {
+      "answer_question": "ask.answer",
       "archive": "session.archive",
       "attach": "session.attach",
       "close_tab": "session.tab.close",
@@ -3237,9 +3238,42 @@
       "GetMailRequest": {},
       "FinishDispatchRequest": {},
       "AskQuestionRequest": {},
-      "GetQuestionRequest": {},
-      "ListQuestionsRequest": {},
-      "AnswerQuestionRequest": {}
+      "GetQuestionRequest": {
+        "tui": {
+          "session_id": {
+            "ok": "The TUI answers as the sessionless operator — the one caller the daemon lets answer a question to human — so it names no session: a session id would make it that agent, which the daemon refuses."
+          },
+          "repo_path": {
+            "ok": "The TUI scopes every ask call by repo_id: the project it is showing for the list, and the question view's own repo_id for a read or an answer. repo_id wins over repo_path, so a path would add nothing."
+          },
+          "wait_ms": {
+            "ok": "The TUI reads a question back only after a refused answer, to show the answer that stands; it never waits on one. Waiting is the asker's verb (`af ask wait`)."
+          }
+        }
+      },
+      "ListQuestionsRequest": {
+        "tui": {
+          "session_id": {
+            "ok": "The TUI answers as the sessionless operator — the one caller the daemon lets answer a question to human — so it names no session: a session id would make it that agent, which the daemon refuses."
+          },
+          "repo_path": {
+            "ok": "The TUI scopes every ask call by repo_id: the project it is showing for the list, and the question view's own repo_id for a read or an answer. repo_id wins over repo_path, so a path would add nothing."
+          },
+          "all_projects": {
+            "ok": "The answer key acts on the selected row, whose questions live in the project the TUI is showing; a cross-project list is `af ask list --all`'s job."
+          }
+        }
+      },
+      "AnswerQuestionRequest": {
+        "tui": {
+          "session_id": {
+            "ok": "The TUI answers as the sessionless operator — the one caller the daemon lets answer a question to human — so it names no session: a session id would make it that agent, which the daemon refuses."
+          },
+          "repo_path": {
+            "ok": "The TUI scopes every ask call by repo_id: the project it is showing for the list, and the question view's own repo_id for a read or an answer. repo_id wins over repo_path, so a path would add nothing."
+          }
+        }
+      }
     },
     "web_rpcs": {
       "AnswerQuestion": {

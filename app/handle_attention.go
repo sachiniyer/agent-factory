@@ -7,6 +7,7 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 
 	"github.com/sachiniyer/agent-factory/apiclient"
+	"github.com/sachiniyer/agent-factory/keys"
 	"github.com/sachiniyer/agent-factory/log"
 	"github.com/sachiniyer/agent-factory/ui/tree"
 )
@@ -18,7 +19,11 @@ import (
 type attentionDismissedMsg struct {
 	target sessionActionTarget
 	setAt  time.Time
-	err    error
+	// question is set when the dismissed request stood for an open `af ask`
+	// question (#8448): the question itself stays open, and the message says
+	// so and names the key that still answers it.
+	question bool
+	err      error
 }
 
 // handleDismissAttention is the explicit dismiss verb (#8449 TP-1, `!`): the
@@ -28,6 +33,14 @@ type attentionDismissedMsg struct {
 // raised a newer one in the meantime keeps it. The daemon RPC writes durable
 // state, so it runs off the event loop like the kill/archive commands rather
 // than freezing the TUI.
+//
+// On a row whose request stands for an open `af ask` question (#8448), `!`
+// still dismisses only the request: that is what the web's chip × and
+// `af sessions attention --clear` do to the same request, and the question
+// stays open — in `af ask list`, on the web, and behind the answer key here,
+// which works on the row with or without the mark. Opening the answer form
+// instead would make `!` mean "dismiss" on one row and "answer" on the next,
+// and leave no way to say "not now" to a question.
 func (m *home) handleDismissAttention() (tea.Model, tea.Cmd) {
 	selected := m.sidebar.RowVerbTarget()
 	if selected == nil {
@@ -41,19 +54,19 @@ func (m *home) handleDismissAttention() (tea.Model, tea.Cmd) {
 		return m, m.handleNotice(fmt.Errorf("session '%s' is not asking for attention", selected.Title))
 	}
 	target := captureSessionActionTarget(selected, m.repoID)
-	return m, m.dismissAttentionCmd(target, att.SetAt)
+	return m, m.dismissAttentionCmd(target, att.SetAt, att.QuestionID() != "")
 }
 
 // dismissAttentionCmd runs the daemon clear off the event loop, mirroring
 // resumeFromLimitCmd.
-func (m *home) dismissAttentionCmd(target sessionActionTarget, setAt time.Time) tea.Cmd {
+func (m *home) dismissAttentionCmd(target sessionActionTarget, setAt time.Time, question bool) tea.Cmd {
 	clear := clearAttentionThroughDaemon
 	return func() tea.Msg {
 		err := clear(target.clearAttentionRequest(setAt))
 		if err != nil && !apiclient.IsMutationCommitted(err) {
 			log.ErrorLog.Printf("could not dismiss attention on session %q: %v", target.title, err)
 		}
-		return attentionDismissedMsg{target: target, setAt: setAt, err: err}
+		return attentionDismissedMsg{target: target, setAt: setAt, question: question, err: err}
 	}
 }
 
@@ -77,8 +90,15 @@ func (m *home) handleAttentionDismissed(msg attentionDismissedMsg) (tea.Model, t
 	if inst := m.resolveSessionActionTarget(msg.target); inst != nil {
 		inst.ClearAttention(msg.setAt)
 	}
-	if committedWarning {
-		return m, m.showTransientMessage(fmt.Sprintf("Attention dismissed on '%s', with warning: %v", msg.target.title, msg.err))
+	done := fmt.Sprintf("Attention dismissed on '%s'", msg.target.title)
+	if msg.question {
+		done += " · the question stays open"
+		if key := keys.GlobalKeyBindings[keys.KeyAnswerQuestion].Help().Key; key != "" {
+			done += " · " + key + " answers it"
+		}
 	}
-	return m, m.showTransientMessage(fmt.Sprintf("Attention dismissed on '%s'", msg.target.title))
+	if committedWarning {
+		return m, m.showTransientMessage(fmt.Sprintf("%s, with warning: %v", done, msg.err))
+	}
+	return m, m.showTransientMessage(done)
 }
