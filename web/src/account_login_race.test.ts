@@ -82,6 +82,7 @@ function stage(): {
       return { close() {} };
     },
     optimisticSessions: { reset() {} },
+    questionsSync: { reset() {} },
     pendingRestores: { reset() {} },
     refreshAccounts: () => {
       counters.refreshAccountsCalls += 1;

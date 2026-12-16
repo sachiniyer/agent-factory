@@ -86,6 +86,8 @@ import { activeRevealKey, scrollDeltaToReveal, shouldRevealActive, tabOverflowFl
 import { pressDistance, TAB_PRESS_LIMITS, tabDragFeedbackRegion, tabPressVerdict } from "./tabtouch.js";
 import { KeyedRows, orderChildren } from "./keyed-rows.js";
 import { sessionKey } from "./sessions.js";
+import { QuestionPanel } from "./question_card.js";
+import type { AnswerInput, QuestionEntry } from "./questions.js";
 import { listToken, rebuildKeepingScroll } from "./scrollkeep.js";
 import { TasksPane } from "./tasks.js";
 import { type ThemeChoice, THEME_CHOICES, currentMode, themeSurfaces } from "./theme.js";
@@ -359,6 +361,10 @@ export interface AppState {
    *  ops have no modal to surface an error in (unlike create/kill/archive), so the
    *  failure is shown here instead of being silently swallowed (#1592 Phase 5 PR7/PR8). */
   tabError: string | null;
+  /** The `af ask` questions shown as cards (#8448): every open question to the
+   *  human, each on the session that asked it, plus any this page saw answered
+   *  and the user has not dismissed. Absent until the first read lands. */
+  questions?: QuestionEntry[];
   tabNotice?: boolean;
   /** An optimistic mutation outcome remains explained until explicitly dismissed. */
   mutationError?: MutationOutcomeNotice;
@@ -451,6 +457,11 @@ export interface Actions {
   retryLimit(): void;
   /** Dismisses the selection's attention request — the × on the header chip. */
   clearAttention(): void;
+  /** Answers an `af ask` question as the operator (#8448); resolves to an error
+   *  to show on the card, or null once the stored answer is in the store. */
+  answerQuestion?(entry: QuestionEntry, input: AnswerInput): Promise<string | null>;
+  /** Drops an answered question's card. */
+  dismissQuestion?(entry: QuestionEntry): void;
   /** Retires the selection's pending handoff mission WITHOUT resending it
    *  (#4429) — the web half of the TUI resolve picker's "Mark delivered" row.
    *  Opens a confirm modal: the attestation is the operator's, so the click must
@@ -1195,6 +1206,13 @@ export class AppShell {
   // limit wall — or is resumed off it — WITHOUT a selection change, which is the
   // only thing that rebuilds the header, so patchMainHead toggles it in place.
   private attentionChip: ReturnType<typeof terminalChrome>["attention"] | null = null;
+  /** The selected session's `af ask` cards (#8448), mounted between the header and
+   *  the terminal; it keeps each card across updates so a half-typed answer
+   *  survives unrelated session events. */
+  private readonly questionPanel = new QuestionPanel({
+    answer: (entry, input) => this.actions.answerQuestion?.(entry, input) ?? Promise.resolve("This client cannot answer questions."),
+    dismiss: (entry) => this.actions.dismissQuestion?.(entry),
+  });
   private retryBtn: HTMLElement | null = null;
   private retryKind: RetryActionPresentation["kind"] | null = null;
   // The "Mark delivered" button and whether it is currently shown (#4429). Same
@@ -2737,9 +2755,9 @@ export class AppShell {
     // The persistent terminal host is (re)mounted here; renderMain runs only on a
     // selection change, so this reparent is rare and never happens mid-type.
     if (warningText === "") {
-      this.main.replaceChildren(head, this.termHost);
+      this.main.replaceChildren(head, this.questionPanel.el, this.termHost);
     } else {
-      this.main.replaceChildren(head, archiveWarning, this.termHost);
+      this.main.replaceChildren(head, archiveWarning, this.questionPanel.el, this.termHost);
     }
     this.sessionFirst = sessionFirstComposition([
       // Restore runs in reverse and inserts each node before its old next sibling,
@@ -3392,7 +3410,8 @@ export class AppShell {
     if (this.terminalChrome) {
       this.terminalChrome.closePane.hidden = state.paneCount < 2;
     }
-    this.attentionChip?.patch(hasAttention(selected), attentionReason(selected));
+    this.attentionChip?.patch(hasAttention(selected), attentionReason(selected), selected.attention !== undefined);
+    this.questionPanel.update((state.questions ?? []).filter((e) => e.sessionId === selected.id));
     const warningText = sessionWarningText(selected);
     if (this.archiveWarning) {
       if (this.archiveWarning.textContent !== warningText) {

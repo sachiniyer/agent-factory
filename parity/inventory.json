@@ -1969,8 +1969,8 @@
         "pointer": ""
       },
       "web": {
-        "status": "no",
-        "pointer": ""
+        "status": "yes",
+        "pointer": "web/src/question_card.ts questionCard/QuestionPanel (the card on the asking session) + web/src/questions_sync.ts QuestionsSync → POST /v1/ListQuestions, /v1/AnswerQuestion, /v1/GetQuestion on 409; an open question marks its session as needing the user (web/src/questions.ts markOpenQuestions, status.ts hasAttention)"
       },
       "cli": {
         "status": "yes",
@@ -1978,7 +1978,7 @@
       },
       "verdict": "real-gap",
       "issue": "#8448",
-      "notes": "PR 1 of #8448 lands the contract and the CLI; the owner decided (2026-12-14) that the human answers from the CLI, the web and the TUI. The web question card is PR 2 and the TUI answer overlay PR 3 — until they land these cells are honest gaps. Only the human caller answers a question to human (the daemon refuses an agent session, daemon/ask.go AskHumanOnlyLead); the web and TUI reach the routes as the sessionless operator, which is that caller."
+      "notes": "PR 1 of #8448 lands the contract and the CLI; the owner decided (2026-12-14) that the human answers from the CLI, the web and the TUI. PR 2 lands the web question card; the TUI answer overlay is PR 3 — until it lands the TUI cell is an honest gap. Only the human caller answers a question to human (the daemon refuses an agent session, daemon/ask.go AskHumanOnlyLead); the web and TUI reach the routes as the sessionless operator, which is that caller."
     }
   ],
   "ledger": {
@@ -2234,6 +2234,9 @@
     },
     "web_rpcs": {
       "SetAttention": "session.attention",
+      "AnswerQuestion": "ask.answer",
+      "GetQuestion": "ask.answer",
+      "ListQuestions": "ask.answer",
       "AccountLogin": "session.account-login",
       "ListAccounts": "session.accounts",
       "RegisterAccount": "session.accounts",
@@ -3239,6 +3242,36 @@
       "AnswerQuestionRequest": {}
     },
     "web_rpcs": {
+      "AnswerQuestion": {
+        "repo_path": {
+          "ok": "The web names the question's project by the repo_id the question view carries, which is exact; a path would only be resolved back to that id."
+        },
+        "session_id": {
+          "ok": "The web is the operator: it sends no session_id, so the daemon stamps it as human, the only caller that may answer a question to human (daemon/ask.go)."
+        }
+      },
+      "GetQuestion": {
+        "repo_path": {
+          "ok": "The web names the question's project by the repo_id the question view carries."
+        },
+        "session_id": {
+          "ok": "The web is the operator: it sends no session_id, so the daemon stamps it as human, the only caller that may answer a question to human (daemon/ask.go)."
+        },
+        "wait_ms": {
+          "ok": "wait_ms is the asker's long-poll (`af ask wait`). The web reads a question once, after a 409, to show the answer that stands."
+        }
+      },
+      "ListQuestions": {
+        "all_projects": {
+          "ok": "The web reads per project with repo_path — the root its session rows carry — so each question is tied to the right session even when titles repeat across projects; all_projects returns repo ids the rows do not carry."
+        },
+        "repo_id": {
+          "ok": "The web scopes by repo_path, the session rows' own project key; the snapshot carries no repo id to send."
+        },
+        "session_id": {
+          "ok": "The web is the operator: it sends no session_id, so the daemon stamps it as human, the only caller that may answer a question to human (daemon/ask.go)."
+        }
+      },
       "SetAttention": {
         "reason": {
           "ok": "The web only clears a request (clear: true). A reason belongs to setting one, which agents do with `af sessions attention --self`."

@@ -1146,6 +1146,9 @@ body[data-project-color] [data-af-theme=dark] {
 .af-term-attention[hidden] {
   display: none;
 }
+.af-term-attention-dismiss[hidden] {
+  display: none;
+}
 .af-term-attention-bell {
   animation: af-attention-blink 1.2s steps(2, jump-none) infinite;
 }
@@ -1307,6 +1310,172 @@ body[data-project-color] [data-af-theme=dark] {
 }
 .af-archive-warning[hidden] {
   display: none;
+}
+.af-questions {
+  flex: 0 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: var(--af-space-2);
+  max-height: 45vh;
+  overflow: auto;
+  padding: var(--af-space-2);
+  border-bottom: calc(var(--af-space-1) * 0.25) solid var(--af-border);
+  background: var(--af-surface);
+}
+.af-questions[hidden] {
+  display: none;
+}
+.af-question {
+  display: flex;
+  flex-direction: column;
+  gap: var(--af-space-2);
+  padding: var(--af-space-2) var(--af-space-3);
+  border: calc(var(--af-space-1) * 0.25) solid var(--af-attention);
+  border-radius: var(--af-radius-control);
+  background: var(--af-surface-raised);
+  color: var(--af-ink);
+  font-size: var(--af-type-body);
+  line-height: 1.5;
+}
+.af-question[data-state=answered] {
+  border-color: var(--af-border);
+}
+.af-question-head {
+  display: flex;
+  align-items: center;
+  gap: var(--af-space-2);
+  min-width: 0;
+}
+.af-question-chip {
+  flex: 0 0 auto;
+  padding: 0 var(--af-space-2);
+  border: calc(var(--af-space-1) * 0.25) solid var(--af-attention);
+  border-radius: var(--af-radius-control);
+  color: var(--af-attention);
+  font-size: var(--af-type-caption);
+}
+.af-question-from {
+  flex: 1 1 auto;
+  min-width: 0;
+  color: var(--af-ink-muted);
+  font-size: var(--af-type-caption);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.af-question-text {
+  margin: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.af-question-options {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--af-space-2);
+}
+.af-question-option,
+.af-question-check {
+  display: inline-flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: calc(var(--af-space-1) * 0.5);
+  max-width: 100%;
+  padding: var(--af-space-1) var(--af-space-2);
+  border: calc(var(--af-space-1) * 0.25) solid var(--af-border);
+  border-radius: var(--af-radius-control);
+  background: var(--af-surface);
+  color: var(--af-ink);
+  font: inherit;
+  text-align: left;
+}
+.af-question-check {
+  flex-direction: row;
+  flex-wrap: wrap;
+  align-items: baseline;
+  cursor: pointer;
+}
+.af-question-option {
+  cursor: pointer;
+}
+.af-question-option:hover:not(:disabled),
+.af-question-option:focus-visible,
+.af-question-check:hover,
+.af-question-check:focus-within {
+  border-color: var(--af-accent);
+}
+.af-question-option-label {
+  font-weight: 600;
+}
+.af-question-option-desc {
+  flex-basis: 100%;
+  color: var(--af-ink-muted);
+  font-size: var(--af-type-caption);
+  overflow-wrap: anywhere;
+}
+.af-question-foot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--af-space-2);
+}
+.af-question-other {
+  flex: 1 1 calc(var(--af-space-4) * 8);
+  min-width: 0;
+  padding: var(--af-space-1) var(--af-space-2);
+  border: calc(var(--af-space-1) * 0.25) solid var(--af-border);
+  border-radius: var(--af-radius-control);
+  background: var(--af-surface);
+  color: var(--af-ink);
+  font: inherit;
+}
+.af-question-submit {
+  padding: var(--af-space-1) var(--af-space-3);
+  border: calc(var(--af-space-1) * 0.25) solid var(--af-accent);
+  border-radius: var(--af-radius-control);
+  background: var(--af-accent);
+  color: var(--af-surface);
+  font: inherit;
+  cursor: pointer;
+}
+.af-question :disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+.af-question-sending {
+  color: var(--af-ink-muted);
+  font-size: var(--af-type-caption);
+}
+.af-question-error {
+  margin: 0;
+  color: var(--af-dead);
+  font-size: var(--af-type-caption);
+}
+.af-question-error[hidden] {
+  display: none;
+}
+.af-question-answer {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+.af-question-answer-label {
+  color: var(--af-ink-muted);
+}
+.af-question-dismiss {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  margin-left: auto;
+  padding: 0 var(--af-space-1);
+  background: transparent;
+  color: var(--af-ink-muted);
+  border: none;
+  border-radius: var(--af-radius-control);
+  cursor: pointer;
+}
+.af-question-dismiss:hover,
+.af-question-dismiss:focus-visible {
+  color: var(--af-ink);
+  background: var(--af-surface);
 }
 .af-tabbar {
   display: flex;

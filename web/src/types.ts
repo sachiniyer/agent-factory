@@ -164,6 +164,17 @@ export interface Attention {
   set_at: string;
 }
 
+/** An open `af ask` question this session put to the human (#8448). CLIENT-DERIVED,
+ *  never on the wire: the web reads the open questions (ListQuestions) and marks
+ *  each asking session with its newest one (questions.ts markOpenQuestions), so the
+ *  "needs you" surfaces treat it like the agent's own attention request. */
+export interface OpenQuestionMark {
+  id: string;
+  /** The question's header chip, else its first line. */
+  summary: string;
+  created_at: string;
+}
+
 /** Where a session runs (#5571 W6.4); additive, derived by the daemon per snapshot. */
 export interface Placement {
   kind: "local" | "remote";
@@ -256,6 +267,9 @@ export interface SessionData {
   idle_reason?: IdleReason;
   /** The agent's own request for the user (`af sessions attention`). */
   attention?: Attention;
+  /** Client-derived, not projected by the daemon: the newest open question this
+   *  session asked the human (see OpenQuestionMark). */
+  open_question?: OpenQuestionMark;
   /** Present while a Lost row has exhausted automatic restore attempts. */
   lost_restore_failure?: LostRestoreFailure;
   /** Present while the restore loop defers a retry on the environment (#5295). */
