@@ -552,6 +552,18 @@ func (r *InstanceRenderer) Render(i *session.Instance, _ int, selected bool, has
 		}
 		descS = descS.Foreground(attentionColor)
 	}
+	// The selected row says why Enter will refuse it before the keystroke
+	// (#8449 TP-10), in the words the web's hover title uses. It outranks the
+	// agent's ask on the selected row only: the ask cannot be answered until
+	// the row opens. The kill and outage details already explain their rows.
+	if inert := i.InertReason(); selected && inert != "" && !unreachableRow && !pausedRow && !showKill {
+		if branch != "" {
+			description = inert + idleDetailSeparator + branch
+		} else {
+			description = inert
+		}
+		descS = descS.Foreground(archiveWarningColor)
+	}
 	if showKill {
 		// Nothing else on the line outlives the kill, so its state replaces it.
 		description, branchMarker = killPendingDetail(killPending, r.now()), ""

@@ -158,6 +158,14 @@ func interactiveGuard(inst *session.Instance) error {
 		}
 		return fmt.Errorf("session '%s' was killed and is pending deletion", inst.Title)
 	}
+	if reason := inst.InertReason(); reason != "" {
+		// A managed-but-inert row (#4394): an unconfirmed startup, or a
+		// committed account swap whose own retry owns the runtime. The web
+		// refuses to open these; the TUI refuses with the same words its
+		// selected row already shows (#8449 TP-10), rather than letting an
+		// unconfirmed startup fall through to the liveness probe below.
+		return fmt.Errorf("session '%s' %s", inst.Title, reason)
+	}
 	if inst.GetInFlightOp() == session.OpRestoring {
 		// Restore in flight (#1210/#1300): archived rows are re-homed into
 		// Instances while the daemon moves/spawns, and Lost/Dead rows keep their
