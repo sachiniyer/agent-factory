@@ -758,6 +758,8 @@ func silenceCobraOutput() {
 	ProposalCmd.SilenceErrors = true
 	MailCmd.SilenceUsage = true
 	MailCmd.SilenceErrors = true
+	AskCmd.SilenceUsage = true
+	AskCmd.SilenceErrors = true
 	if root := SessionsCmd.Root(); root != nil {
 		root.SilenceUsage = true
 		root.SilenceErrors = true
@@ -771,6 +773,10 @@ func silenceCobraOutput() {
 		root.SilenceErrors = true
 	}
 	if root := MailCmd.Root(); root != nil {
+		root.SilenceUsage = true
+		root.SilenceErrors = true
+	}
+	if root := AskCmd.Root(); root != nil {
 		root.SilenceUsage = true
 		root.SilenceErrors = true
 	}

@@ -159,6 +159,21 @@ var sandboxStringClasses = map[reflect.Type]map[string]fieldSpec{
 		"id": closedVocab("mail message id"), "to": callerText, "from": callerText,
 		"recipients": callerText, "reply_to": closedVocab("mail message id"),
 	},
+	// Questions (#8448). Every word of a question and its answer is caller
+	// text — the asker wrote the question and options, the answerer the
+	// choices and text; from/to are titles or human. Ids and the state enum
+	// are closed; the repo id is daemon layout, withheld like everywhere else.
+	reflect.TypeFor[AskQuestionResponse](): {
+		"id": closedVocab("mail message id"), "from": callerText, "to": callerText,
+	},
+	reflect.TypeFor[QuestionView](): {
+		"id": closedVocab("mail message id"), "repo_id": withheld, "from": callerText, "to": callerText,
+		"question": callerText, "header": callerText, "state": closedVocab("question state enum"),
+	},
+	reflect.TypeFor[mail.QuestionOption](): {"label": callerText, "description": callerText},
+	reflect.TypeFor[AnswerView](): {
+		"id": closedVocab("mail message id"), "from": callerText, "choices": callerText, "text": callerText,
+	},
 	// --- parity verbs -----------------------------------------------------------
 	// A branch af does not own, left in the repo by a kill/restore: a branch name
 	// is caller text, like the projected row's branch.
@@ -293,6 +308,10 @@ var sandboxResponseTypes = map[string]reflect.Type{
 	"/v1/ListMail":               reflect.TypeFor[ListMailResponse](),
 	"/v1/GetMail":                reflect.TypeFor[GetMailResponse](),
 	"/v1/FinishDispatch":         reflect.TypeFor[FinishDispatchResponse](),
+	"/v1/AskQuestion":            reflect.TypeFor[AskQuestionResponse](),
+	"/v1/GetQuestion":            reflect.TypeFor[GetQuestionResponse](),
+	"/v1/ListQuestions":          reflect.TypeFor[ListQuestionsResponse](),
+	"/v1/AnswerQuestion":         reflect.TypeFor[AnswerQuestionResponse](),
 }
 
 // jsonField is one JSON-visible field of a struct type, with the struct type that

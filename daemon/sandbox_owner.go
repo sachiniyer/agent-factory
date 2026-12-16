@@ -135,4 +135,10 @@ var sandboxConstrainedRoutes = map[string]string{
 	"/v1/ListMail":       "lists only the bound session's own mailbox; `to` may name only the caller",
 	"/v1/GetMail":        "only messages the bound session sent or received",
 	"/v1/FinishDispatch": "closes only the bound session's own dispatch and reports to that session's effective report_to",
+	// Questions (#8448): the same bound-caller rule as mail. A bound session
+	// can never answer a question to human — only the sessionless operator can.
+	"/v1/AskQuestion":    "the asker is the bound session, in its own project; `to` is human or a session title in that project",
+	"/v1/GetQuestion":    "only questions the bound session asked or was asked",
+	"/v1/ListQuestions":  "only the bound session's own questions in its own project; all_projects is refused",
+	"/v1/AnswerQuestion": "only a question put to the bound session by title — never a question to human, never its own",
 }

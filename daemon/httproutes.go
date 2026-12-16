@@ -649,6 +649,42 @@ var httpRoutes = []HTTPRoute{
 		requestType:    reflect.TypeOf(FinishDispatchRequest{}),
 		handler:        func(cs *controlServer) http.HandlerFunc { return rpcHandlerCtx(cs.finishDispatchScoped) },
 	},
+	// Structured questions (#8448, `af ask`): questions and answers are mail
+	// messages, so they carry the mailbox's identity rules and its sandbox
+	// admission — a bound credential asks, reads and answers as its bound
+	// session, in that session's project, exactly as a local session does.
+	{
+		Method:         http.MethodPost,
+		sandboxAllowed: true,
+		Path:           "/v1/AskQuestion",
+		Description:    "Store a structured question (question, header, 1–8 options, multi, allow_other) and return its id at once — the asker polls GetQuestion. `to` is human (the default) or one session title; the asker is daemon-stamped from the caller. A question to human raises \"needs you\" on the asking session.",
+		requestType:    reflect.TypeOf(AskQuestionRequest{}),
+		handler:        func(cs *controlServer) http.HandlerFunc { return rpcHandlerCtx(cs.askQuestionScoped) },
+	},
+	{
+		Method:         http.MethodPost,
+		sandboxAllowed: true,
+		Path:           "/v1/GetQuestion",
+		Description:    "Return one question with its state (open or answered) and answer. wait_ms holds the request, bounded, until it is answered. Only the asker and the addressee may read it.",
+		requestType:    reflect.TypeOf(GetQuestionRequest{}),
+		handler:        func(cs *controlServer) http.HandlerFunc { return rpcHandlerCtx(cs.getQuestionScoped) },
+	},
+	{
+		Method:         http.MethodPost,
+		sandboxAllowed: true,
+		Path:           "/v1/ListQuestions",
+		Description:    "List the questions the caller asked or must answer, oldest first; state is open (default), answered or all. all_projects spans every project's mailbox and is for the human caller only.",
+		requestType:    reflect.TypeOf(ListQuestionsRequest{}),
+		handler:        func(cs *controlServer) http.HandlerFunc { return rpcHandlerCtx(cs.listQuestionsScoped) },
+	},
+	{
+		Method:         http.MethodPost,
+		sandboxAllowed: true,
+		Path:           "/v1/AnswerQuestion",
+		Description:    "Answer a question with choices (option labels) and/or free text. Only the addressee answers: a question to human only the human caller, never an agent session; no one answers their own. The first answer stands — a second is refused (409). Answering clears the \"needs you\" request that question raised, and only that one.",
+		requestType:    reflect.TypeOf(AnswerQuestionRequest{}),
+		handler:        func(cs *controlServer) http.HandlerFunc { return rpcHandlerCtx(cs.answerQuestionScoped) },
+	},
 	// Tasks.
 	{
 		Method:         http.MethodPost,
