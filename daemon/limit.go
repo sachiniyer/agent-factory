@@ -383,8 +383,9 @@ func (m *Manager) resumeFromLimitLockedOutcome(repoID, key string, instance *ses
 	// Registered AFTER the EndLimitResume defer above so it runs while
 	// OpRespawning is still held — RestoreLivenessUnderResumeFence refuses
 	// otherwise (#8022 N2: the strand-guard's own comment explains the shape).
+	goneProven := false // proved the recorded death; no confirmed replacement yet (#8498)
 	defer func() {
-		m.unstrandDeadOriginSwapRetry(repoID, key, instance, requestedTitle, accountSwap, originalLiveness, resultErr)
+		m.settleDeadOriginSwapRetry(repoID, key, instance, requestedTitle, accountSwap, originalLiveness, goneProven, &resultErr)
 	}()
 
 	forceRespawn := false
@@ -604,6 +605,7 @@ func (m *Manager) resumeFromLimitLockedOutcome(repoID, key string, instance *ses
 	case probeAbsent:
 		if accountSwap != nil && !forceRespawn {
 			if accountSwap.alreadySet {
+				goneProven = true
 				revalidateErr := revalidateGoneAccountSwap(instance, accountSwap.to)
 				// A carried replacement that never proved itself is demoted
 				// to a stated fresh start inside the revalidation; answer
@@ -770,9 +772,9 @@ func (m *Manager) resumeFromLimitLockedOutcome(repoID, key string, instance *ses
 			}
 			return resumeNotPerformed, conversation, fmt.Errorf("failed to re-spawn agent for %q: %w", requestedTitle, rerr)
 		}
-		// The runtime this session's failure history was about is gone; the fresh
-		// sandbox must not inherit it (#1794).
+		// The fresh sandbox must not inherit the gone runtime's history (#1794).
 		m.noteRuntimeReplaced(repoID, instance)
+		goneProven = false // confirmed live: a later failure is not a dead replacement
 		// SendPromptWithEvidence below resolves the agent-server only after Respawn;
 		// the `as` captured above belongs to the remote sandbox just torn down (#1786).
 		// Re-apply the limit block Respawn's ConfirmLive just cleared. A re-spawned

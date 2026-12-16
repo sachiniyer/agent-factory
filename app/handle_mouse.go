@@ -712,6 +712,17 @@ func (m *home) handleModalClick(id string) (tea.Model, tea.Cmd) {
 	// so the same click routing. Its rows are the two answers to "delivery was
 	// not confirmed", and a list that answers the keyboard and ignores the mouse
 	// is the #1819 class.
+	// The rail filter (#8449 TP-2) is the same overlay as a checkbox list: a
+	// click toggles the row it lands on, and enter still applies — a click
+	// that applied the whole filter would leave no way to toggle two states.
+	case stateFilterRail:
+		if m.selectionOverlay == nil {
+			return m, nil
+		}
+		if idx, ok := zones.OverlaySelectIdx(id); ok {
+			m.selectionOverlay.Toggle(idx)
+			return m, nil
+		}
 	case stateSelectHandoffResolve:
 		if m.selectionOverlay == nil {
 			return m, nil

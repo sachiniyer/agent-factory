@@ -25,6 +25,7 @@ func (m *home) projectRows(projects []overlay.Project) []ui.SidebarProject {
 			SessionCount: p.SessionCount,
 			InPlaceCount: p.InPlaceCount,
 			Active:       p.Root == m.repoRoot,
+			Color:        p.Color,
 		})
 	}
 	return rows
@@ -284,6 +285,7 @@ func (m *home) dropSessionGoneRows(old []overlay.Project, registryDegraded bool)
 				row.RegistryRoot = ""
 				row.RegistryCheckoutID = ""
 				row.MissingPath = false
+				row.Color = ""
 			}
 		}
 		kept = append(kept, row)

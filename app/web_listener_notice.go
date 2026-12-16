@@ -33,6 +33,10 @@ const webListenerPollInterval = 15 * time.Second
 type webListenerNoticeMsg struct {
 	notice string
 	hint   ui.WebUIHint
+	// daemonVersion is the version the daemon reported on the same health
+	// read, for the help overlay's version footer (#8449 TP-13). Empty when the
+	// read failed or the daemon predates version reporting.
+	daemonVersion string
 }
 
 // fetchWebListenerPoll is the production reader of the daemon's listener
@@ -42,18 +46,22 @@ type webListenerNoticeMsg struct {
 // the seam on its own home without racing another test's swap.
 func fetchWebListenerPoll() webListenerNoticeMsg {
 	var msg webListenerNoticeMsg
-	if isRemoteTarget() {
-		// A remote daemon's listener is the remote operator's concern, and its
-		// bound address names a socket on THAT host — not one this machine's
-		// browser can open — so the hint stays unknown for the pointer text too.
-		return msg
-	}
 	_ = withDaemonHTTP(func(c *apiclient.Client) error {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		resp, err := c.Health(ctx)
 		if err != nil {
 			return err
+		}
+		msg.daemonVersion = resp.Version
+		if isRemoteTarget() {
+			// A remote daemon's listener is the remote operator's concern, and
+			// its bound address names a socket on THAT host — not one this
+			// machine's browser can open — so the hint stays unknown for the
+			// pointer text too. Its version is still worth naming: a remote
+			// daemon on another release is exactly the skew the help footer
+			// is for.
+			return nil
 		}
 		msg.notice = resp.Listeners.WebListenerStandingNotice()
 		msg.hint = webUIHintFrom(resp)
@@ -142,6 +150,11 @@ func webListenerNoticeCmd(ctx context.Context, fetch func() webListenerNoticeMsg
 // docs rather than keep naming an address that may be gone).
 func (m *home) handleWebListenerNotice(msg webListenerNoticeMsg) (tea.Model, tea.Cmd) {
 	m.webListenerNotice = msg.notice
+	if msg.daemonVersion != "" {
+		// A failed read keeps the last version heard: it says nothing about
+		// which release the daemon runs.
+		m.daemonVersion = msg.daemonVersion
+	}
 	m.webUIHint.Store(&msg.hint)
 	m.applyStandingNotice()
 	return m, webListenerNoticeCmd(m.ctx, m.webListenerFetcher, webListenerPollInterval)

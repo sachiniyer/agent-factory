@@ -49,10 +49,9 @@ func (s *Sidebar) String() string {
 	if !s.focused {
 		titleChip = blurredTitle
 	}
-	titleText := s.titleText()
 	b.WriteString(lipgloss.Place(
 		titleWidth, 1, lipgloss.Left, lipgloss.Bottom,
-		titleChip.Render(fitTitleText(titleText, titleWidth))))
+		s.renderTitleChip(titleChip, titleWidth)))
 
 	if hiddenAbove > 0 {
 		b.WriteString("\n")
@@ -315,6 +314,26 @@ func (s *Sidebar) titleText() string {
 	return " Agent Factory "
 }
 
+// renderTitleChip renders the title chip inside w cells. With a project colour
+// set (#8449 TP-11) the chip reads " ■ name ", the swatch painted in the
+// project's colour on the chip's own background so the chip has no hole in it.
+// The swatch is the first thing to go when the chip cannot also fit a cell of
+// the name: a lone coloured square names nothing.
+func (s *Sidebar) renderTitleChip(chip lipgloss.Style, w int) string {
+	text := s.titleText()
+	if s.projectName != "" && ProjectSwatchShown(s.projectColor) {
+		// " " + "■ " + at least one cell of the name.
+		if lead := 1 + ProjectSwatchWidth(s.projectColor); w <= 0 || w > lead {
+			rest := s.projectName + " "
+			if w > 0 {
+				rest = fitTitleText(rest, w-lead)
+			}
+			return chip.Render(" ") + ProjectSwatch(s.projectColor, chip) + chip.Render(rest)
+		}
+	}
+	return chip.Render(fitTitleText(text, w))
+}
+
 // fitTitleText truncates a title-bar chip's text to w cells so lipgloss.Place
 // (which pads but never clips) can't push the row past the sidebar allocation
 // at ultra-narrow widths.
@@ -341,7 +360,12 @@ func (s *Sidebar) renderHeader(kind SidebarSectionKind, selected bool) string {
 
 	var label string
 	instances := s.proj.GetInstances()
-	live, archived := partitionByArchived(instances)
+	allLive, _ := partitionByArchived(instances)
+	// The rows each section renders, with the status filter applied (#8449
+	// TP-2): the counts name what the rail shows, and hidden says how many it
+	// does not.
+	live, archived, hidden := s.shownPartition()
+	var filterSuffixes []string
 	switch kind {
 	case SectionInstances:
 		// "Sessions" is the one user-facing noun (#1993) — the empty state, help,
@@ -360,6 +384,7 @@ func (s *Sidebar) renderHeader(kind SidebarSectionKind, selected bool) string {
 			}
 		}
 		label = fmt.Sprintf("Sessions (%d)", created)
+		filterSuffixes = railFilterSuffixes(s.filter.active(), hidden)
 	case SectionArchived:
 		label = archivedHeaderLabel(s.proj.GetInstances(), archived, s.contentWidth()-runewidth.StringWidth(arrow))
 	}
@@ -369,9 +394,11 @@ func (s *Sidebar) renderHeader(kind SidebarSectionKind, selected bool) string {
 	// with AttentionShown, the predicate the row's "!" mark paints from, so
 	// the header's claim and the rail's marks never disagree on which sessions
 	// stand; live rows only — an archived row's request cannot paint the mark.
+	// It counts every live row, filtered or not: a request is exactly what a
+	// narrowed rail must not swallow.
 	attentionCount := 0
 	if kind == SectionInstances {
-		for _, idx := range live {
+		for _, idx := range allLive {
 			if tree.AttentionShown(instances[idx]) {
 				attentionCount++
 			}
@@ -385,6 +412,26 @@ func (s *Sidebar) renderHeader(kind SidebarSectionKind, selected bool) string {
 
 	w := s.contentWidth()
 	text := arrow + label
+	if len(filterSuffixes) > 0 {
+		// The filter indicator outranks the label's count: a rail that hides
+		// rows must say so at every width. Each indicator form is tried with
+		// the full label, then with the label's count dropped (the rows it
+		// counts sit right below), widest form first; the last resort is the
+		// hidden count alone.
+		short := filterSuffixes[len(filterSuffixes)-1]
+		candidates := make([]string, 0, 2*len(filterSuffixes)+1)
+		for _, suf := range filterSuffixes {
+			candidates = append(candidates, text+suf, arrow+"Sessions"+suf)
+		}
+		candidates = append(candidates, arrow+strings.TrimPrefix(short, separator))
+		text = candidates[len(candidates)-1]
+		for _, c := range candidates {
+			if w <= 0 || runewidth.StringWidth(c) <= w {
+				text = c
+				break
+			}
+		}
+	}
 	if w > 0 && runewidth.StringWidth(text) > w {
 		// Drop the "…" tail when the container is too narrow to fit it,
 		// otherwise runewidth.Truncate returns content wider than w and
@@ -406,7 +453,11 @@ func (s *Sidebar) renderHeader(kind SidebarSectionKind, selected bool) string {
 			suffixStyle = attentionHeaderSelectedStyle
 		}
 		if avail := w - runewidth.StringWidth(text); avail > 0 {
-			text += suffixStyle.Render(runewidth.Truncate(attentionCountSuffix(attentionCount), avail, ""))
+			// A cut that leaves only the separator says nothing; draw it
+			// only when some of the count itself fits.
+			if cut := runewidth.Truncate(attentionCountSuffix(attentionCount), avail, ""); strings.Trim(cut, " ·") != "" {
+				text += suffixStyle.Render(cut)
+			}
 		}
 	}
 	return style.Padding(0, narrowAwarePad(w)).Render(

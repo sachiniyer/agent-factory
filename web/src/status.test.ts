@@ -93,6 +93,21 @@ test("idle detail renders only mechanical reason values and observed churn age",
     ),
     "archive did not finish — retry the archive, or restore the session to resume it: pane processes 1234 are still alive after bounded teardown",
   );
+  // A committed account swap retired after its replacement kept dying shows
+  // its own sentence too, never "restore gave up after 3 attempts" (#8498).
+  const swapFailed =
+    'account swap from claude account "a" to claude account "b" did not finish — its replacement failed 3 times after the runtime was lost';
+  assert.equal(
+    idleReasonDetail(
+      sess({
+        liveness: Liveness.Lost,
+        idle_reason: "restore-gave-up",
+        lost_restore_failure: { attempts: 3, error: swapFailed, kind: "account-swap-did-not-finish" },
+      }),
+      now,
+    ),
+    swapFailed,
+  );
   assert.equal(
     idleReasonDetail(
       sess({

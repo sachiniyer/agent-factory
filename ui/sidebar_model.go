@@ -190,6 +190,13 @@ type Sidebar struct {
 	renderedStart, renderedEnd int
 	hasRendered                bool
 
+	// filter is the rail status filter (#8449 TP-2, sidebar_filter.go): the
+	// states whose rows the rail leaves out. Zero value hides nothing.
+	filter railFilter
+	// railPin is the row SetSelectedInstance is selecting, exempt from the
+	// filter until the selection lands on it. nil outside that call.
+	railPin *session.Instance
+
 	// Rendering
 	renderer *tree.InstanceRenderer
 	height   int
@@ -200,6 +207,10 @@ type Sidebar struct {
 	// in the title chip so the rail always names which project is in view after
 	// an in-place project switch (#1461). Empty falls back to "Agent Factory".
 	projectName string
+	// projectColor is the active project's registry colour (#rrggbb), drawn
+	// as a swatch before projectName in the title chip (#8449 TP-11). Empty
+	// draws none.
+	projectColor string
 
 	// rect is the pane's screen rect (SetRect); zone registration needs the
 	// absolute origin, not just the size.
@@ -298,11 +309,21 @@ func (s *Sidebar) Blur() { s.focused = false }
 // (#1461). Empty restores the default "Agent Factory" label.
 func (s *Sidebar) SetProjectName(name string) { s.projectName = name }
 
+// SetProjectColor sets the active project's colour, painted as a ■ swatch
+// beside the name in the title chip (#8449 TP-11). Empty, an invalid value, or
+// a colourless terminal (NO_COLOR) draws no swatch. The swatch only ever rides
+// a project name: the "Agent Factory" fallback chip never shows one.
+func (s *Sidebar) SetProjectColor(color string) { s.projectColor = color }
+
 // ProjectName returns the active project's display name set by SetProjectName
 // (empty in registry mode, where the title chip falls back to "Agent Factory").
 // Read-only accessor for tests that assert the sidebar chip follows a project
 // switch or, symmetrically, a delete-of-active-project re-scope that clears it.
 func (s *Sidebar) ProjectName() string { return s.projectName }
+
+// ProjectColor returns the colour set by SetProjectColor: a read-only accessor
+// for tests that assert the title chip's swatch follows the active project.
+func (s *Sidebar) ProjectColor() string { return s.projectColor }
 
 // HandleKey implements layout.Pane. Tree navigation stays routed through the
 // root model's global bindings in PR 4 (the keys also work when the workspace
@@ -334,8 +355,8 @@ func (s *Sidebar) structureSig() string {
 	// identifies the partition, so it catches both a single archive/restore and
 	// a same-count swap.
 	_, archived := partitionByArchived(s.proj.GetInstances())
-	return fmt.Sprintf("%d|%s|%d|%t|%s|%v",
-		s.proj.Version(), selTitle, slots, expandable, collapsedKey(s.treeCollapsed), archived)
+	return fmt.Sprintf("%d|%s|%d|%t|%s|%v|%s",
+		s.proj.Version(), selTitle, slots, expandable, collapsedKey(s.treeCollapsed), archived, s.railFilterSig())
 }
 
 // instanceExpanded reports whether inst's tab children are currently shown:

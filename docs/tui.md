@@ -124,6 +124,12 @@ For a named long-running command or a web preview with a URL/port, use
 
 - **`e`** runs the repo's worktree hooks.
 - **`/`** searches; **`?`** shows the full, live help overlay.
+- **`f`** filters the session rail by state — Needs attention · Idle ·
+  Working · Waiting on a limit · Broken · Archived — with a count beside each.
+  `Space` toggles a state, `Enter` applies, `Esc` leaves the filter as it was.
+  Every state shows by default; while any is off, the **Sessions** header reads
+  "filtered · N hidden". Hidden sessions stay in search and in the attention
+  count, and the selected session is never hidden.
 
 ## Sessions, tasks, and other surfaces
 

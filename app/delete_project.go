@@ -245,6 +245,7 @@ func (m *home) handleProjectDeleted(msg projectDeletedMsg) (tea.Model, tea.Cmd) 
 		m.repoID = ""
 		m.repoRoot = ""
 		m.sidebar.SetProjectName("")
+		m.syncProjectChipColor()
 		// The in-repo config, hooks, and program are scoped to the deleted
 		// project; clear them so nothing from it leaks into the registry-mode
 		// TUI (#1686/#2138). The global default_program is what a project that

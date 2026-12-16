@@ -17,7 +17,7 @@ import (
 func (m *home) handleDefaultKeyPress(msg tea.KeyMsg, name keys.KeyName) (tea.Model, tea.Cmd) {
 	switch name {
 	case keys.KeyHelp:
-		return m.showHelpScreen(helpTypeGeneral{}, nil)
+		return m.showHelpScreen(helpTypeGeneral{daemonVersion: m.daemonVersion}, nil)
 	case keys.KeyErrorDetails:
 		// Reaching here means openNoticeDetails declined the key: the bar
 		// advertises no details key in this state, so none may open them.
@@ -78,6 +78,8 @@ func (m *home) handleDefaultKeyPress(msg tea.KeyMsg, name keys.KeyName) (tea.Mod
 
 	case keys.KeySearch:
 		return m.showSearchOverlay()
+	case keys.KeyFilterRail:
+		return m.showRailFilterOverlay()
 
 	case keys.KeySwitchProject:
 		return m.showProjectPickerOverlay()
