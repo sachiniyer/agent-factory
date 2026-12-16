@@ -23,9 +23,9 @@ func laLoc(t *testing.T) *time.Location {
 }
 
 // TestClaudeWeeklyBannerReset pins #8473's banner and the yearless reset
-// date's year choice. The weekly window is at most seven days, so the year a
-// yearless date names is the one that puts it nearest the reading — not
-// "next year whenever this year's date has passed", which read a banner still
+// date's year choice. The weekly window is at most seven days, so a yearless
+// date that passed within the last week is that date, not next year's —
+// "next year whenever this year's date has passed" read a banner still
 // on screen an hour after its reset as a wall a year away and parked the
 // session until then instead of letting the expired claim retire.
 func TestClaudeWeeklyBannerReset(t *testing.T) {
