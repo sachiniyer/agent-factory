@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"fmt"
+	"net/http"
 	"strings"
 	"sync"
 
@@ -228,6 +229,17 @@ func (r *sandboxTokenRegistry) invalidationCount() uint64 {
 	return r.invalidations
 }
 
+// advanceFence moves the invalidation fence, so every grant issued before it
+// fails its Revalidate and every mint whose window spans it refuses. The
+// endpoint's unexpected death calls it (#8460): before that, nothing in the
+// tree ever advanced the counter, so the fence the mint and the create path
+// compare could not fire.
+func (r *sandboxTokenRegistry) advanceFence() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.invalidations++
+}
+
 // errSandboxEndpointDown is the refusal while the dedicated sandbox endpoint is
 // not listening. It is the only precondition a callback now has (#5571 W3.4):
 // the credential's carrier is the endpoint, not the client listener, so
@@ -278,12 +290,61 @@ func (m *Manager) sandboxEndpointOrRefusal() (string, error) {
 	if path := m.sandboxEndpointSocket.Load(); path != nil && *path != "" {
 		return *path, nil
 	}
+	if cause := m.sandboxEndpointDeath.Load(); cause != nil && *cause != "" {
+		return "", errSandboxEndpointDied(*cause)
+	}
 	return "", errSandboxEndpointDown()
+}
+
+// errSandboxEndpointDied is the refusal once the endpoint was bound and its
+// listener then stopped on its own (#8460): the bind succeeded, so the daemon
+// log's bind failure is not where the operator should look.
+func errSandboxEndpointDied(cause string) error {
+	return fmt.Errorf("refusing to give this sandbox a callback credential: the daemon's sandbox callback endpoint stopped unexpectedly (%s), so a callback would have nothing to reach. Restart the daemon to rebind it", cause)
 }
 
 // setSandboxEndpointSocket records (or, with "", clears) the live endpoint.
 func (m *Manager) setSandboxEndpointSocket(path string) {
+	if path != "" {
+		m.sandboxEndpointDeath.Store(nil)
+	}
 	m.sandboxEndpointSocket.Store(&path)
+}
+
+// startSandboxCallbackEndpoint binds the dedicated endpoint at path and makes
+// the manager's bound state follow the listener's real lifetime (#8460): bound
+// once it accepts, and cleared, with the cause, if it stops without a close.
+func (m *Manager) startSandboxCallbackEndpoint(mux http.Handler, path string) (*sandboxEndpoint, error) {
+	return startSandboxEndpointWith(mux, &m.sandboxTokens, path, sandboxEndpointHooks{
+		bound: func() { m.setSandboxEndpointSocket(path) },
+		died:  func(err error) { m.sandboxEndpointDied(path, err) },
+	})
+}
+
+// sandboxEndpointDied records that the endpoint at path stopped accepting
+// without a close. The order is the fix's correctness argument. The cause is
+// stored before the socket is cleared, so a reader that sees no socket also
+// sees why. The socket is cleared before the fence advances: a mint samples the
+// fence and then reads the socket, so a mint that sampled the advanced fence
+// necessarily reads the cleared socket and refuses, and a mint that sampled the
+// fence before the advance sees it change and revokes. Clearing is skipped
+// when the bound socket is no longer this one, so a stale death cannot undo a
+// later bind.
+func (m *Manager) sandboxEndpointDied(path string, err error) {
+	cause := "listener error"
+	if err != nil {
+		cause = err.Error()
+	}
+	current := m.sandboxEndpointSocket.Load()
+	if current == nil || *current != path {
+		return
+	}
+	m.sandboxEndpointDeath.Store(&cause)
+	if !m.sandboxEndpointSocket.CompareAndSwap(current, nil) {
+		m.sandboxEndpointDeath.Store(nil)
+		return
+	}
+	m.sandboxTokens.advanceFence()
 }
 
 // callbackUnavailableReason answers "would a sandbox created right now get a
