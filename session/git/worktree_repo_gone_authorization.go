@@ -50,6 +50,18 @@ func probeRepoGoneOrigin(ctx context.Context, worktree *GitWorktree) error {
 			return fmt.Errorf("inspect bare Git repository root %s: %w", resolvedPath, err)
 		}
 		if !os.SameFile(recorded, resolved) {
+			// A non-bare layout whose config carries core.bare=true answers
+			// --is-bare-repository as "true" while --absolute-git-dir resolves
+			// to <repoPath>/.git. The metadata never moved: the same repository
+			// is present at its recorded path, so treat it as present rather than
+			// authorizing deletion of the archived worktree (the only copy of
+			// uncommitted work).
+			if recorded.IsDir() {
+				if metadata, metadataErr := os.Stat(filepath.Join(worktree.repoPath, ".git")); metadataErr == nil &&
+					os.SameFile(metadata, resolved) {
+					return nil
+				}
+			}
 			return fmt.Errorf(
 				"%w: recorded bare origin %s resolves to metadata at %s",
 				ErrRepoGone, worktree.repoPath, resolvedPath,
