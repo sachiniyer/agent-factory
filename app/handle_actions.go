@@ -78,6 +78,8 @@ func (m *home) handleDefaultKeyPress(msg tea.KeyMsg, name keys.KeyName) (tea.Mod
 
 	case keys.KeySearch:
 		return m.showSearchOverlay()
+	case keys.KeyFilterRail:
+		return m.showRailFilterOverlay()
 
 	case keys.KeySwitchProject:
 		return m.showProjectPickerOverlay()

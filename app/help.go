@@ -347,6 +347,7 @@ func (h helpTypeGeneral) toContentWidth(contentWidth int) string {
 			{helpKey(keys.KeyKill), "Delete session · its af-owned worktree and branch are removed"},
 			{helpKey(keys.KeyHandoff), "Hand off to another agent"},
 			{helpKey(keys.KeySearch), "Search sessions"},
+			{helpKey(keys.KeyFilterRail), "Filter the rail by state · counts per state"},
 			{helpKey(keys.KeyArchive), "Archive locally · sandboxes publish work first"},
 			{helpKey(keys.KeyRestore), "Restore · reconnect or recover; absent sandboxes use last push"},
 			{helpKey(keys.KeyLimitRetry), "Retry a usage limit or inspected handoff"},

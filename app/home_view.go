@@ -305,7 +305,7 @@ func (m *home) View() string {
 		return placeOverlay(fg, mainView)
 	} else if m.state == stateSelectProgram || m.state == stateSelectHandoffAgent ||
 		m.state == stateSelectBackend || m.state == stateSelectAccount ||
-		m.state == stateSelectHandoffResolve {
+		m.state == stateSelectHandoffResolve || m.state == stateFilterRail {
 		if m.selectionOverlay == nil {
 			log.ErrorLog.Printf("selection overlay is nil")
 		}
