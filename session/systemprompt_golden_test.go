@@ -160,9 +160,14 @@ func TestAfUsageReferenceJoints(t *testing.T) {
 			want: "af keeps them outside the worktree.\n\nAsking for the user:",
 		},
 		{
-			// attention + "\n\n" + outro: a blank line, a new paragraph.
-			name: "attention to inside outro",
-			want: "if you no longer need them.\n\nFinishing up: when the user confirms",
+			// attention + "\n\n" + ask: a blank line, a new paragraph.
+			name: "attention to ask",
+			want: "if you no longer need them.\n\nAsking the user a question:",
+		},
+		{
+			// ask + "\n\n" + outro: a blank line, a new paragraph.
+			name: "ask to inside outro",
+			want: "meant for the user yourself.\n\nFinishing up: when the user confirms",
 		},
 		{
 			// outro + "\n\n" + tail.
@@ -191,8 +196,12 @@ func TestAfPluginUsageReferenceJoints(t *testing.T) {
 			want: `"af daemon status" reports it. Commands print JSON on stdout;`,
 		},
 		{
-			name: "body to plugin outro",
-			want: "no code changes\".\n\nFinishing up: the sessions you create",
+			name: "body to plugin ask",
+			want: "no code changes\".\n\nQuestions from sessions:",
+		},
+		{
+			name: "plugin ask to plugin outro",
+			want: "never decide for them.\n\nFinishing up: the sessions you create",
 		},
 		{
 			name: "plugin outro to maintenance",

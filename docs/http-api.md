@@ -315,6 +315,10 @@ not list. They fall into three groups:
   bound session IS the caller — `from` is always its title (a request `from` is
   refused), the mailbox read is always its own, and the project is always its
   own — the same rules a local session lives under, with nothing narrower.
+  The question routes (`AskQuestion`, `GetQuestion`, `ListQuestions`,
+  `AnswerQuestion`) follow the same rule: the bound session asks and answers as
+  itself, so it can never answer a question to `human` (see
+  [Questions](#questions-af-ask)).
 - **Non-RPC surfaces**, which speak something other than the envelope: the WebSocket
   planes `GET /v1/sessions/{id}/stream`, `GET /v1/sessions/{id}/stream-info` and
   `GET /v1/events`; the config-assistant trio on `/v1/config-assistant` and the
@@ -838,6 +842,65 @@ row — so read `GetConfig` with the same `repo_path` again after a write rather
 than assuming either way. Seed an edit field from `global_value` on a scoped
 row, and say on screen that the edit is global. The TUI's `,` editor and the
 web Config view both do this.
+
+### Questions (`af ask`)
+
+An agent asks the human a structured question and keeps working; the human
+answers when they get to it, and the agent picks the answer up the next time it
+checks. Nothing is injected into the agent's pane — the agent polls. Questions
+and answers are mail messages (type `question` and type `answer`, the answer's
+`reply_to` naming the question), so they are stored durably per project and
+carry the mailbox's identity rules: every request names its caller with
+`session_id`, or nothing for the sessionless `human`, plus `repo_id` or
+`repo_path` for a sessionless caller's project. The asker and the answerer are
+stamped by the daemon from that identity, never taken from the request.
+
+| Route | Request | Response `data` |
+|-------|---------|-----------------|
+| `POST /v1/AskQuestion` | `to` (`human` when empty, or one session title in the caller's project — groups are refused), `question` (required, ≤ 1000 characters), `header` (optional chip; longer than 40 characters is cut to fit), `options` (1–8 `{label, description?}`, labels unique ignoring case, label ≤ 80 and description ≤ 300 characters, single line), `multi`, `allow_other` | `{id, from, to, created_at, attention}` — returns at once |
+| `POST /v1/GetQuestion` | `id`, `wait_ms` (optional, ≤ 30 minutes: hold until answered) | a question view |
+| `POST /v1/ListQuestions` | `state` (`open` when empty, `answered`, or `all`), `all_projects` | `{questions: [question view…]}`, oldest first |
+| `POST /v1/AnswerQuestion` | `id`, `choices` (option labels, spelled exactly as listed), `text` (≤ 2000 characters) | the question view, now answered |
+
+A **question view** is `{id, repo_id, from, to, created_at, question, header,
+options, multi, allow_other, state, answer}`: `state` is `open` or `answered`,
+and `answer` is `null` while open, then `{id, from, created_at, choices,
+text}`. `allow_other` is not defaulted on the wire — send `true` to accept a
+free-text answer (`af ask` sends it unless `--no-other`).
+
+**Who may do what.**
+
+- Only the asker and the addressee can read a question (`GetQuestion`), and
+  `ListQuestions` lists only questions the caller asked or must answer.
+  `all_projects` lists every project's questions to `human` and is refused for a
+  session caller.
+- Only the addressee answers. A question to `human` is answered only by the
+  sessionless human caller — a terminal outside any af session, or the web UI
+  or TUI as the operator — so an agent session, local or sandboxed, can never
+  answer it. A question to a session is answered only by that session. Nobody
+  answers their own question.
+- **The first answer stands.** A second answer is refused with `409` and the
+  first is kept; the check and the write are one step, so two racing answers can
+  never both land.
+
+**An answer must fit its question:** every choice is one of the labels; a
+question without `multi` takes one choice, or the free text instead; free text
+needs `allow_other`; and an answer says something.
+
+**"Needs you."** Asking `human` from a session raises an attention request on
+the asking session, with the question's header (or its first line) as the
+reason; `attention` in the response says whether it was raised. It is not
+raised over a request the daemon raised for its own reasons (a held launch
+dialog). Answering clears that request only while it is still the one this
+question raised — never one the agent or the daemon raised since — and, if the
+session has another open question to `human`, raises it again for the newest
+one. Like any attention request it also clears when the user replies in the
+agent's pane; the question itself stays open until it is answered.
+
+Refusals are `mail_refusal` envelopes: `400` for a malformed question or an
+answer that does not fit, `403` for a caller who may not read or answer, `404`
+for an unknown id, `409` for a second answer. An open question is never
+compacted out of the mailbox, whatever its age.
 
 ## Examples
 

@@ -37,7 +37,7 @@ import (
 // generated plugin artifacts must never carry a verbatim copy of the "you are
 // running inside af" opening, which is false for the audience that installed
 // them.
-const afUsageReference = afUsageIntroInside + "\n\n" + afUsageDispatched + "\n\n" + afUsageBody + "\n\n" + afUsageProposalsInside + "\n\n" + afUsageAttentionInside + "\n\n" + afUsageOutroInside + "\n\n" + afUsageOutro
+const afUsageReference = afUsageIntroInside + "\n\n" + afUsageDispatched + "\n\n" + afUsageBody + "\n\n" + afUsageProposalsInside + "\n\n" + afUsageAttentionInside + "\n\n" + afUsageAskInside + "\n\n" + afUsageOutroInside + "\n\n" + afUsageOutro
 
 // afUsageReferenceCallbackless replaces afUsageReference for an instance that
 // has NO af callback — a sandbox session whose credential could not be minted
@@ -59,7 +59,7 @@ The af CLI is NOT reachable from this session: af could not deliver a callback c
 // plugin does not install), and a closing that tells it how to leave the
 // sessions it created behind. It is what the generated per-agent plugin
 // artifacts carry (see `af gen-docs --plugin-root`).
-const AfPluginUsageReference = afUsageIntroPlugin + " " + afUsageBody + "\n\n" + afUsageOutroPlugin + "\n\n" + afUsageOutro
+const AfPluginUsageReference = afUsageIntroPlugin + " " + afUsageBody + "\n\n" + afUsageAskPlugin + "\n\n" + afUsageOutroPlugin + "\n\n" + afUsageOutro
 
 // afUsageIntroInside frames the body for an agent af launched: it IS an instance.
 // It leads with the model and the terms (instance/session/tab/pane) because an
@@ -165,6 +165,19 @@ const afSkillDescriptionInside = "Manage Agent Factory (af) sessions, tabs, sche
 // skill body only when the request matches its description, and "make a
 // proposal" does not match a description about sessions and tasks.
 const afProposalTrigger = "Use when the user asks to make, write, draft, or start a proposal, plan, spec, or design doc, or to work on, continue, review, or update an existing proposal"
+
+// afUsageAskInside is inside-only (#8448): an agent af launched asks the user
+// through af, never through a blocking prompt in its own pane — the user is
+// watching many sessions and may not be looking at this one, and a prompt
+// there blocks the agent until they do. The answer comes back by polling;
+// nothing is injected into the pane.
+const afUsageAskInside = `Asking the user a question: when you need the user to choose between options or give a short answer, ask with "af ask --question '<question>' --option '<label>' --option '<label>: <description>' ..." (1 to 8 options; add --multi to allow several choices, --header '<short chip>', or --no-other to refuse a free-text answer) instead of a blocking prompt in this pane, such as an interactive question tool. It prints {"id": ...} at once and marks your session as needing the user; they answer from the web UI, the TUI or their own terminal, and nothing is typed into your pane. Keep working on whatever does not depend on the answer, and check with "af ask get <id>" at natural checkpoints and always before you finish: "state" is "open" until it is answered, then "answer" holds "choices" (the option labels picked) and any free "text". Only when nothing else can proceed, block with "af ask wait <id> --timeout 30m". "af ask list" shows your own questions. Never answer a question meant for the user yourself.`
+
+// afUsageAskPlugin is the plugin audience's side of `af ask` (#8448): an agent
+// driving af for a person sees the questions sessions asked that person, and
+// must carry them to the person rather than answer in their place — af cannot
+// tell a person at a terminal from an agent running there.
+const afUsageAskPlugin = `Questions from sessions: agents running in af ask the user structured questions with "af ask". "af ask list" (add --all for every project) shows the open ones with the asking session in "from", and "af ask show <id>" prints one with its options. Put them in front of the user and answer with "af ask answer <id> --choice '<label>'" (repeat --choice when the question allows several) or "--text '<answer>'" only with the user's own answer — never decide for them.`
 
 // afUsageAttentionInside is inside-only: the user scans many sessions at once,
 // and an agent that stops to wait gives no other sign that it needs them.

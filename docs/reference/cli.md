@@ -18,6 +18,12 @@ Run `af <command> --help` for the same information at the terminal. For a narrat
 - [`af accounts login`](#af-accounts-login) — Log in to an agent account by running the agent's own login flow
 - [`af agent-server`](#af-agent-server) — Run a headless single-workspace backend (not the web UI — that is 'af daemon')
 - [`af api`](#af-api) — Show the daemon-hosted HTTP/JSON API catalog
+- [`af ask`](#af-ask) — Ask the human a structured question without blocking
+- [`af ask answer`](#af-ask-answer) — Answer a question
+- [`af ask get`](#af-ask-get) — Check a question for its answer without waiting
+- [`af ask list`](#af-ask-list) — List open questions asked of you (or by you)
+- [`af ask show`](#af-ask-show) — Print one question with its options and answer
+- [`af ask wait`](#af-ask-wait) — Block until a question is answered
 - [`af bug-report`](#af-bug-report) — Bundle logs, versions, tasks, and redacted state for a bug report
 - [`af completion`](#af-completion) — Generate the autocompletion script for the specified shell
 - [`af completion bash`](#af-completion-bash) — Generate the autocompletion script for bash
@@ -142,6 +148,7 @@ af [flags]
 - [`af accounts`](#af-accounts) — Manage per-session agent credential directories
 - [`af agent-server`](#af-agent-server) — Run a headless single-workspace backend (not the web UI — that is 'af daemon')
 - [`af api`](#af-api) — Show the daemon-hosted HTTP/JSON API catalog
+- [`af ask`](#af-ask) — Ask the human a structured question without blocking
 - [`af bug-report`](#af-bug-report) — Bundle logs, versions, tasks, and redacted state for a bug report
 - [`af completion`](#af-completion) — Generate the autocompletion script for the specified shell
 - [`af config`](#af-config) — Read global or project-effective config and write global config
@@ -593,6 +600,165 @@ af api [flags]
 | Flag | Type | Description |
 |------|------|-------------|
 | `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
+| `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
+
+## af ask
+
+Ask the human a structured question without blocking
+
+Store a question with 1–8 options and print its id at once — the asker keeps working and checks for the answer later with `af ask get <id>` (or blocks on purpose with `af ask wait <id>`).
+
+--option takes "label" or "label: description" and repeats, one per choice. --multi lets the answerer pick several; --no-other refuses a free-text answer. --header is a short chip shown where space is tight (default: the question's first line). --to is human (the default) or a session title in this project.
+
+Asking human raises "needs you" on the asking session; answering clears it. The human answers with `af ask answer` from a terminal outside any af session, or in the web UI or TUI — an agent session can never answer a question to human, and no one answers their own.
+
+```
+af ask --question <text> --option <label[: description]>… [--multi] [--header <chip>] [--no-other] [--to <addr>] [flags]
+```
+
+**Subcommands**
+
+- [`af ask answer`](#af-ask-answer) — Answer a question
+- [`af ask get`](#af-ask-get) — Check a question for its answer without waiting
+- [`af ask list`](#af-ask-list) — List open questions asked of you (or by you)
+- [`af ask show`](#af-ask-show) — Print one question with its options and answer
+- [`af ask wait`](#af-ask-wait) — Block until a question is answered
+
+**Flags**
+
+| Flag | Type | Description |
+|------|------|-------------|
+| `--header` | `string` | Short chip shown where space is tight (default: the question's first line) |
+| `--json` |  | Wrap output in the {data,error} JSON envelope (default: bare payload) |
+| `--multi` |  | Let the answerer pick more than one option |
+| `--no-other` |  | Refuse a free-text answer; only the options count |
+| `--option` | `stringArray` | A choice, as "label" or "label: description"; repeat for each (1 to 8) |
+| `--question` | `string` | The question to ask (required) |
+| `--repo` | `string` | Path to the project's git repository (default: the current directory's project) |
+| `--to` | `string` | Who answers: human (default) or a session title in this project |
+
+**Global flags**
+
+| Flag | Type | Description |
+|------|------|-------------|
+| `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
+| `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
+
+## af ask answer
+
+Answer a question
+
+Answer with one --choice per picked option label (several only when the question takes several), and/or --text for a free-text answer when the question allows one. The first answer stands: answering again is refused.
+
+A question to human can be answered only from a terminal outside any af session (or in the web UI or TUI); a question to a session only by that session.
+
+```
+af ask answer <id> (--choice <label>… | --text <text>) [flags]
+```
+
+**Flags**
+
+| Flag | Type | Description |
+|------|------|-------------|
+| `--choice` | `stringArray` | An option label, exactly as listed; repeat for several when the question allows |
+| `--text` | `string` | A free-text answer, when the question allows one |
+
+**Global flags**
+
+| Flag | Type | Description |
+|------|------|-------------|
+| `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
+| `--json` |  | Wrap output in the {data,error} JSON envelope (default: bare payload) |
+| `--repo` | `string` | Path to the project's git repository (default: the current directory's project) |
+| `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
+
+## af ask get
+
+Check a question for its answer without waiting
+
+Print {id, state, answer} for a question: state is "open" until it is answered, then "answered" with the answer's choices and text. It never waits — check at natural checkpoints and before finishing.
+
+```
+af ask get <id>
+```
+
+**Global flags**
+
+| Flag | Type | Description |
+|------|------|-------------|
+| `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
+| `--json` |  | Wrap output in the {data,error} JSON envelope (default: bare payload) |
+| `--repo` | `string` | Path to the project's git repository (default: the current directory's project) |
+| `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
+
+## af ask list
+
+List open questions asked of you (or by you)
+
+List questions the caller asked or must answer, oldest first, with the asking session in "from". Outside an af session that is every question to human in this project; --all spans every project (human only). --state picks open (the default), answered, or all.
+
+```
+af ask list [--all] [--state open|answered|all] [flags]
+```
+
+**Flags**
+
+| Flag | Type | Description |
+|------|------|-------------|
+| `--all` |  | List across every project instead of only the current one (human only) |
+| `--state` | `string` | Which questions: open, answered, or all (default `open`) |
+
+**Global flags**
+
+| Flag | Type | Description |
+|------|------|-------------|
+| `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
+| `--json` |  | Wrap output in the {data,error} JSON envelope (default: bare payload) |
+| `--repo` | `string` | Path to the project's git repository (default: the current directory's project) |
+| `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
+
+## af ask show
+
+Print one question with its options and answer
+
+Print a question in full: who asked it and of whom, the text, header and options, whether it takes several choices or free text, its state, and the answer once there is one. Only the asker and the addressee can read it.
+
+```
+af ask show <id>
+```
+
+**Global flags**
+
+| Flag | Type | Description |
+|------|------|-------------|
+| `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
+| `--json` |  | Wrap output in the {data,error} JSON envelope (default: bare payload) |
+| `--repo` | `string` | Path to the project's git repository (default: the current directory's project) |
+| `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
+
+## af ask wait
+
+Block until a question is answered
+
+Hold until the question is answered, then print {id, state, answer} like `af ask get`. On --timeout (default 30m; 0 waits without limit) it prints the still-open state and exits 0 — check .state. Prefer `af ask get` at checkpoints: waiting stops your work.
+
+```
+af ask wait <id> [--timeout <duration>] [flags]
+```
+
+**Flags**
+
+| Flag | Type | Description |
+|------|------|-------------|
+| `--timeout` | `duration` | Give up after this long and print the open state (0 waits without limit) (default `30m0s`) |
+
+**Global flags**
+
+| Flag | Type | Description |
+|------|------|-------------|
+| `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
+| `--json` |  | Wrap output in the {data,error} JSON envelope (default: bare payload) |
+| `--repo` | `string` | Path to the project's git repository (default: the current directory's project) |
 | `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
 
 ## af bug-report
