@@ -10,6 +10,7 @@ import (
 
 	"github.com/sachiniyer/agent-factory/log"
 	"github.com/sachiniyer/agent-factory/session"
+	"github.com/sachiniyer/agent-factory/ui/layout"
 )
 
 var paneANSI = regexp.MustCompile(`\x1b\[[0-9;]*m`)
@@ -67,8 +68,9 @@ func TestSessionWarningsMirrorTheWebBanner(t *testing.T) {
 }
 
 // The pane leads with the whole sentence the rail truncates, wrapped rather
-// than cut, and the capture below keeps its newest rows in what is left.
-func TestTabPaneLeadsWithUntruncatedWarnings(t *testing.T) {
+// than cut, between its header and the capture, which keeps its newest rows
+// in what is left.
+func TestTabbedWindowLeadsWithUntruncatedWarnings(t *testing.T) {
 	log.Initialize(false)
 	defer log.Close()
 
@@ -78,33 +80,65 @@ func TestTabPaneLeadsWithUntruncatedWarnings(t *testing.T) {
 
 	var capture []string
 	for n := range 20 {
-		capture = append(capture, "line "+strings.Repeat("x", n%3)+string(rune('a'+n)))
+		capture = append(capture, "line "+string(rune('a'+n)))
 	}
-	p := NewTabPane(staticPreview(strings.Join(capture, "\n")))
-	p.SetSize(40, 12)
-	require.NoError(t, p.UpdateContent(inst, 0))
-	out := paneANSI.ReplaceAllString(p.String(), "")
-	rows := strings.Split(out, "\n")
-	require.Len(t, rows, 12, "the banner shares the pane's height, never adds to it")
+	w := NewTabbedWindow(NewTabPane(staticPreview(strings.Join(capture, "\n"))), nil)
+	setWindowInstance(w, inst)
+	w.SetRect(layout.Rect{W: 42, H: 15}) // content: 40x12 under the header
+	require.NoError(t, w.UpdateContent(inst))
+	rows := strings.Split(paneANSI.ReplaceAllString(w.String(), ""), "\n")
+	require.Len(t, rows, 15, "the banner shares the pane's height, never adds to it")
+	inner := func(row string) string { return strings.TrimRight(strings.Trim(row, "│"), " ") }
 
-	assert.True(t, strings.HasPrefix(rows[0], "⚠ af account login required:"), "the banner leads: %q", rows[0])
-	joined := ""
-	for _, row := range rows {
-		if strings.HasPrefix(row, "⚠ ") || strings.HasPrefix(row, "  ") {
-			joined += " " + strings.TrimSpace(strings.TrimPrefix(row, "⚠ "))
+	assert.Contains(t, rows[1], "feature", "the header still leads the frame")
+	assert.True(t, strings.HasPrefix(inner(rows[2]), "⚠ af account login required:"), "the banner follows the header: %q", rows[2])
+	var banner []string
+	for _, row := range rows[2:] {
+		if strings.HasPrefix(inner(row), "line ") {
+			break
 		}
+		banner = append(banner, strings.TrimSpace(strings.TrimPrefix(inner(row), "⚠ ")))
 	}
-	assert.Contains(t, joined, "log in again with af accounts login claude work", "the whole verdict survives, wrapped")
-	assert.NotContains(t, out, "…", "the banner wraps; it never truncates")
-	assert.Equal(t, strings.TrimRight(capture[len(capture)-1], " "), strings.TrimRight(rows[len(rows)-1], " "),
-		"the capture keeps its newest row at the bottom")
+	assert.Contains(t, strings.Join(banner, " "), "log in again with af accounts login claude work", "the whole verdict survives, wrapped")
+	assert.NotContains(t, strings.Join(banner, " "), "…", "the banner wraps; it never truncates")
+	assert.Equal(t, "line t", inner(rows[len(rows)-2]), "the capture keeps its newest row at the bottom")
+	_, height := w.GetPreviewSize()
+	assert.Equal(t, 12-len(banner), height, "the capture is sized to the rows the banner leaves")
 
-	// A session with nothing to say gets the whole pane, as before.
+	// The warning clears: the next frame gives the content its rows back.
 	inst.ReconcileAccountRefresh("")
-	require.NoError(t, p.UpdateContent(inst, 0))
-	out = paneANSI.ReplaceAllString(p.String(), "")
+	out := paneANSI.ReplaceAllString(w.String(), "")
 	assert.NotContains(t, out, "⚠")
-	assert.True(t, strings.HasPrefix(out, "line "), "no banner, no offset: %q", out)
+	_, height = w.GetPreviewSize()
+	assert.Equal(t, 12, height)
+}
+
+// The live terminal is sized to the rows under the banner, re-sized when the
+// banner comes or goes, and its click zone starts below it.
+func TestTabbedWindowSizesLiveViewUnderTheBanner(t *testing.T) {
+	inst := liveInstance(t)
+	w := NewTabbedWindow(NewTabPane(staticPreview("")), nil)
+	setWindowInstance(w, inst)
+	w.SetRect(layout.Rect{W: 42, H: 15})
+	fake := &fakeLiveView{content: "LIVE"}
+	w.SetLive(fake)
+	require.Equal(t, [][2]int{{40, 12}}, fake.resizes)
+
+	inst.ReconcileSetupHookFailed("entry 1 failed: exit status 3")
+	out := paneANSI.ReplaceAllString(w.String(), "")
+	assert.Contains(t, out, "⚠ "+session.SetupHookFailedPrefix)
+	assert.Contains(t, out, "LIVE")
+	want := 12 - len(warningBanner(inst, 40, 12))
+	require.Len(t, fake.resizes, 2)
+	assert.Equal(t, [2]int{40, want}, fake.resizes[1])
+
+	_ = w.String()
+	assert.Len(t, fake.resizes, 2, "an unchanged banner does not re-size the terminal")
+
+	inst.ReconcileSetupHookFailed("")
+	_ = w.String()
+	require.Len(t, fake.resizes, 3)
+	assert.Equal(t, [2]int{40, 12}, fake.resizes[2])
 }
 
 // A fallback (a lost session, here) is centred below the banner, and a
@@ -116,16 +150,17 @@ func TestTabPaneWarningBannerYieldsToTeardown(t *testing.T) {
 	inst := liveInstance(t)
 	inst.ReconcileSetupHookFailed("entry 1 failed: exit status 3")
 	require.NoError(t, inst.Transition(session.ObserveLiveness(session.LiveLost)))
-	p := NewTabPane(staticPreview(""))
-	p.SetSize(60, 10)
-	require.NoError(t, p.UpdateContent(inst, 0))
-	out := paneANSI.ReplaceAllString(p.String(), "")
-	assert.True(t, strings.HasPrefix(out, "⚠ "+session.SetupHookFailedPrefix), "banner first: %q", out)
+	w := NewTabbedWindow(NewTabPane(staticPreview("")), nil)
+	setWindowInstance(w, inst)
+	w.SetRect(layout.Rect{W: 62, H: 13})
+	require.NoError(t, w.UpdateContent(inst))
+	out := paneANSI.ReplaceAllString(w.String(), "")
+	assert.Contains(t, out, "⚠ "+session.SetupHookFailedPrefix)
 	assert.Contains(t, out, "Session lost")
 
 	inst.MarkUserKilled()
-	require.NoError(t, p.UpdateContent(inst, 0))
-	out = paneANSI.ReplaceAllString(p.String(), "")
+	require.NoError(t, w.UpdateContent(inst))
+	out = paneANSI.ReplaceAllString(w.String(), "")
 	assert.Contains(t, out, "Tearing down session…")
 	assert.NotContains(t, out, "⚠", "the kill's own fallback outranks every standing notice")
 }

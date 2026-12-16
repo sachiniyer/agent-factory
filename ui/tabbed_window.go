@@ -131,6 +131,10 @@ type TabbedWindow struct {
 	// still owns its committed store.OpenPane binding, but capture/render uses
 	// preview.instance + preview.tab and the header makes that explicit.
 	preview *windowPreview
+	// bannerRows is the height of the warning banner atop the content area
+	// (#8449 TP-6), as last applied to the content's size; see
+	// syncWarningBanner.
+	bannerRows int
 	// contentSeq invalidates off-loop captures whose binding was superseded
 	// while they were in flight. The root model captures a sequence on the event
 	// loop and TabPane writes only if the sequence is still current.
@@ -327,14 +331,8 @@ func tabLabelFor(inst *session.Instance, idx int) string {
 func (w *TabbedWindow) SetRect(r layout.Rect) {
 	w.rect = r
 	iw, ih := w.innerSize()
-	w.tab.SetSize(iw, ih)
-	// A zero rect means the pane is auto-hidden (§2.6): don't push a
-	// degenerate winsize at the live attachment — the root model closes it
-	// on its next sync, and shrinking the tmux session to ~1x1 in the
-	// meantime would visibly disrupt the session for no reason.
-	if w.live != nil && iw > 0 && ih > 0 {
-		w.live.Resize(iw, ih)
-	}
+	w.bannerRows = len(warningBanner(w.effectiveInstance(), iw, ih))
+	w.applyContentSize()
 }
 
 // innerSize is the TabPane content area: the rect minus the frame and header.
@@ -369,8 +367,8 @@ func (w *TabbedWindow) SetLive(v LiveView) {
 	if v == nil {
 		return
 	}
-	if iw, ih := w.innerSize(); iw > 0 && ih > 0 {
-		v.Resize(iw, ih)
+	if cw, ch := w.contentSize(); cw > 0 && ch > 0 {
+		v.Resize(cw, ch)
 	}
 }
 
@@ -447,9 +445,11 @@ func (w *TabbedWindow) registerZones(liveShowing bool) {
 			X: w.rect.X + 1, Y: w.rect.Y + 1, W: w.rect.W - 2, H: paneHeaderRows,
 		})
 		if liveShowing {
-			iw, ih := w.innerSize()
+			// The terminal grid starts below the warning banner, so a click
+			// still lands on the emulator cell it was painted over.
+			cw, ch := w.contentSize()
 			w.zones.Register(zones.PaneTerm(w.region), layout.Rect{
-				X: w.rect.X + 1, Y: w.rect.Y + 1 + paneHeaderRows, W: iw, H: ih,
+				X: w.rect.X + 1, Y: w.rect.Y + 1 + paneHeaderRows + w.bannerRows, W: cw, H: ch,
 			})
 		}
 	}
@@ -662,7 +662,9 @@ func (w *TabbedWindow) String() string {
 	if w.rect.Empty() {
 		return ""
 	}
-	iw, ih := w.innerSize()
+	iw, _ := w.innerSize()
+	banner := w.syncWarningBanner()
+	cw, ch := w.contentSize()
 	liveShowing := w.live != nil && !w.tab.IsScrolling()
 	w.registerZones(liveShowing)
 	// The live embedded terminal renders instead of the capture when bound
@@ -673,14 +675,14 @@ func (w *TabbedWindow) String() string {
 	if liveShowing {
 		// The cursor overlays only while this pane's terminal owns the
 		// keyboard — the interactive typing cue (#1089 PR 2).
-		content = w.live.Render(iw, ih, w.interactive)
+		content = w.live.Render(cw, ch, w.interactive)
 	} else {
 		content = w.tab.String()
 	}
-	inner := lipgloss.JoinVertical(lipgloss.Left,
-		w.renderHeader(iw),
-		layout.ClampToRect(content, layout.Rect{W: iw, H: ih}),
-	)
+	parts := []string{w.renderHeader(iw)}
+	parts = append(parts, banner...)
+	parts = append(parts, layout.ClampToRect(content, layout.Rect{W: cw, H: ch}))
+	inner := lipgloss.JoinVertical(lipgloss.Left, parts...)
 	return layout.ClampToRect(w.frameStyle().Render(inner), w.rect)
 }
 

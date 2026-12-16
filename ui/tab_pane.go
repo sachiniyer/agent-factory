@@ -753,27 +753,15 @@ func (p *TabPane) String() string {
 		return layout.ClampToRect(strings.Join(viewLines, "\n"), rect)
 	}
 
-	// The selected session's standing warnings lead the pane in full (#8449
-	// TP-6); the content below gets whatever height they leave. Scroll mode
-	// returned above without them: its viewport owns the whole height.
-	banner := warningBanner(p.currentInstance, p.width, p.height)
-	bodyHeight := p.height - len(banner)
-	withBanner := func(body string) string {
-		if len(banner) == 0 {
-			return body
-		}
-		return strings.Join(banner, "\n") + "\n" + body
-	}
-
 	if p.content.fallback {
 		// TabbedWindow.SetRect already subtracts borders/margins/padding from
 		// p.height, so use it directly to match normal mode. Subtracting again
 		// would double-count chrome and leave a trailing blank line (#616/#703).
 		// paneFallbackContent omits the logo when it cannot fit unwrapped (#2146),
 		// then renderCenteredFallback centers the remaining width-aware content.
-		return layout.ClampToRect(withBanner(
+		return layout.ClampToRect(
 			renderCenteredFallback(tabPaneStyle,
-				paneFallbackContent(p.content.text, p.width), p.width, bodyHeight)), rect)
+				paneFallbackContent(p.content.text, p.width), p.width, p.height), rect)
 	}
 
 	lines := strings.Split(p.content.text, "\n")
@@ -797,11 +785,11 @@ func (p *TabPane) String() string {
 		lines = lines[:len(lines)-1]
 	}
 
-	if len(lines) > bodyHeight {
+	if len(lines) > p.height {
 		// Show the newest output, not the oldest (#649). Height is trimmed
 		// here — before the clamp — because ClampToRect keeps the FIRST
 		// height lines, and a capture must keep the newest.
-		lines = lines[len(lines)-bodyHeight:]
+		lines = lines[len(lines)-p.height:]
 	}
 
 	// A preview-only tab keeps the pane's own width (e.g. 80 cols from a prior
@@ -814,7 +802,7 @@ func (p *TabPane) String() string {
 		lines[i] = fitLine(strings.TrimRight(lines[i], " "), p.width)
 	}
 
-	return layout.ClampToRect(withBanner(tabPaneStyle.Render(strings.Join(lines, "\n"))), rect)
+	return layout.ClampToRect(tabPaneStyle.Render(strings.Join(lines, "\n")), rect)
 }
 
 // ScrollUp enters scroll mode (if not already) and scrolls up one line — the
