@@ -358,7 +358,8 @@ func (a *AnswerOverlay) RegisterZones(reg *zones.Registry, origin layout.Point) 
 }
 
 // tailToFit returns the end of s that fits width cells, led by … when the
-// head was cut.
+// head was cut. It walks back from the end once, so a huge paste costs one
+// pass over the runes it keeps, not a measure of every suffix.
 func tailToFit(s string, width int) string {
 	if width <= 0 {
 		return ""
@@ -367,10 +368,21 @@ func tailToFit(s string, width int) string {
 		return s
 	}
 	r := []rune(s)
-	for i := range r {
-		if tail := "…" + string(r[i:]); layout.Cells(tail) <= width {
-			return tail
+	start, used := len(r), 0
+	for start > 0 {
+		w := xansi.StringWidth(string(r[start-1]))
+		if used+w > width-1 {
+			break
 		}
+		used += w
+		start--
 	}
-	return "…"
+	// Per-rune widths can undercount a joined grapheme; trim until the
+	// measured tail fits. Bounded by the handful of runes a cluster spans.
+	tail := "…" + string(r[start:])
+	for start < len(r) && layout.Cells(tail) > width {
+		start++
+		tail = "…" + string(r[start:])
+	}
+	return tail
 }

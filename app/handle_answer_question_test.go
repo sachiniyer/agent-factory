@@ -278,3 +278,45 @@ func TestAnswerRefusalTextKeepsTheReason(t *testing.T) {
 	require.Contains(t, got, "the limit is 2000")
 	require.NotContains(t, got, "Other line")
 }
+
+// TestQuestionLoadIsFencedByProjectAndSelection pins the load fence: a list
+// that lands after the TUI switched project, or after the cursor moved to
+// another session, opens no form — submitting it would answer the old
+// question over a rail it does not belong to.
+func TestQuestionLoadIsFencedByProjectAndSelection(t *testing.T) {
+	q := openQuestion("q-1", "worker", false, true)
+	setup := func(t *testing.T) (*home, questionLoadedMsg) {
+		h := newTestHome(t)
+		h.store.AddInstance(questionRowInstance(t, "worker", "q-1"))
+		h.store.AddInstance(questionRowInstance(t, "other", "q-2"))
+		h.sidebar.SetSelectedInstance(0)
+		stubAskSeams(t, func(daemon.ListQuestionsRequest) (daemon.ListQuestionsResponse, error) {
+			return daemon.ListQuestionsResponse{Questions: []daemon.QuestionView{q}}, nil
+		}, nil, nil)
+		_, cmd := h.handleAnswerQuestion()
+		loaded, ok := cmd().(questionLoadedMsg)
+		require.True(t, ok)
+		require.True(t, loaded.found)
+		return h, loaded
+	}
+
+	t.Run("project switched", func(t *testing.T) {
+		h, loaded := setup(t)
+		h.repoID = "another-project"
+		_, _ = h.Update(loaded)
+		require.Equal(t, stateDefault, h.state)
+		require.Nil(t, h.answerOverlay)
+	})
+	t.Run("selection moved", func(t *testing.T) {
+		h, loaded := setup(t)
+		h.sidebar.SetSelectedInstance(1)
+		_, _ = h.Update(loaded)
+		require.Equal(t, stateDefault, h.state)
+		require.Nil(t, h.answerOverlay)
+	})
+	t.Run("unchanged", func(t *testing.T) {
+		h, loaded := setup(t)
+		_, _ = h.Update(loaded)
+		require.Equal(t, stateAnswerQuestion, h.state)
+	})
+}

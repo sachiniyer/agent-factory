@@ -137,7 +137,11 @@ func (m *home) handleQuestionLoaded(msg questionLoadedMsg) (tea.Model, tea.Cmd) 
 	if !msg.found {
 		return m, m.handleNotice(fmt.Errorf("session '%s' has no open question for you", msg.target.title))
 	}
-	if m.state != stateDefault {
+	// The load is fenced by the project and the row it was started for: one
+	// that lands after the TUI left that project, or after the cursor moved
+	// to another session, is dropped rather than opened over a rail it does
+	// not belong to — the form would answer the old question there.
+	if m.state != stateDefault || !m.questionLoadStillCurrent(msg.target) {
 		return m, nil
 	}
 	q := msg.view
@@ -154,6 +158,16 @@ func (m *home) handleQuestionLoaded(msg questionLoadedMsg) (tea.Model, tea.Cmd) 
 	m.layoutAnswerOverlay()
 	m.state = stateAnswerQuestion
 	return m, nil
+}
+
+// questionLoadStillCurrent reports whether the TUI still shows the project
+// and the selected session a question load was started for.
+func (m *home) questionLoadStillCurrent(target sessionActionTarget) bool {
+	if target.repoID != m.repoID || m.leavingProject() {
+		return false
+	}
+	selected := m.sidebar.RowVerbTarget()
+	return selected != nil && captureSessionActionTarget(selected, m.repoID).sameIdentity(target)
 }
 
 // layoutAnswerOverlay sizes the answer form like the other pickers.

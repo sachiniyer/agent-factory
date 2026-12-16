@@ -3,6 +3,7 @@ package overlay
 import (
 	"strings"
 	"testing"
+	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/stretchr/testify/assert"
@@ -197,4 +198,28 @@ func TestAnswerOverlayOtherShowsTheEditedEnd(t *testing.T) {
 	assert.Contains(t, out, "the very end")
 	assert.Contains(t, out, "Other: …")
 	assert.NotContains(t, out, "Other: start")
+}
+
+// TestTailToFitIsLinear pins the Other row on a huge paste: the visible tail
+// is found in one pass, so a 50,000-character answer still renders at once.
+func TestTailToFitIsLinear(t *testing.T) {
+	assert.Equal(t, "abc", tailToFit("abc", 5))
+	assert.Equal(t, "…cde", tailToFit("abcde", 4))
+	assert.Equal(t, "…界", tailToFit("世界", 3))
+	assert.Equal(t, "", tailToFit("abc", 0))
+
+	a := NewAnswerOverlay(answerQuestionFixture(false, true))
+	a.SetMaxSize(80, 24)
+	for range 3 {
+		a.HandleKeyPress(tea.KeyMsg{Type: tea.KeyDown})
+	}
+	for _, n := range []int{2000, 50000} {
+		a.other = ""
+		a.HandleKeyPress(runes(strings.Repeat("x", n-3) + "end"))
+		start := time.Now()
+		out := renderedText(a.Render())
+		assert.Less(t, time.Since(start), 500*time.Millisecond, "a %d-character paste renders at once", n)
+		assert.Contains(t, out, "xend")
+		assert.Contains(t, out, "Other: …")
+	}
 }
