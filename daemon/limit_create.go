@@ -45,7 +45,7 @@ func finishCreateStart(instance *session.Instance, prompt string, startErr error
 // limitBannerOf adapts a send-path park error's detection anchor (#6823) to the
 // session's recorded-sighting form.
 func limitBannerOf(limitErr *task.LimitReachedError) session.LimitBanner {
-	return session.LimitBanner{Prefix: limitErr.BannerPrefix, Count: limitErr.BannerCount}
+	return session.LimitBanner{Prefix: limitErr.BannerPrefix, Count: limitErr.BannerCount, FreshRefusal: limitErr.FreshRefusal}
 }
 
 // createdTaskStatus maps a freshly created session's data to the task-run status

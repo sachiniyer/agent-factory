@@ -107,13 +107,10 @@ func (m *Manager) setLimitReached(instance *session.Instance, resetAt time.Time,
 	instance.SetLimitReachedAtEvidence(resetAt, evidence, banner, false)
 }
 
-func (m *Manager) setLimitReachedAtEpoch(instance *session.Instance, resetAt time.Time, evidence string, banner session.LimitBanner, epoch uint64, authoritative bool) bool {
+func (m *Manager) setLimitReachedAtEpoch(instance *session.Instance, resetAt time.Time, evidence string, banner session.LimitBanner, epoch uint64, authoritative, freshRefusal bool) bool {
 	m.accountLimitMu.Lock()
 	defer m.accountLimitMu.Unlock()
-	if authoritative {
-		return instance.SetLimitReachedAtEpochAuthoritative(resetAt, evidence, banner, epoch)
-	}
-	return instance.SetLimitReachedAtEpoch(resetAt, evidence, banner, epoch)
+	return instance.SetLimitReachedAtEpochSighting(resetAt, evidence, banner, epoch, authoritative, freshRefusal)
 }
 
 // freshRuntime marks a sighting read off the just-spawned incoming pane — the
@@ -768,7 +765,7 @@ func (m *Manager) settleReplacementRuntime(
 		// no-op rather than re-stamping the wall's instant (#6880); launched is
 		// the fresh-runtime bit — a wall out of a pane this attempt spawned is
 		// always a new sighting.
-		banner := session.LimitBanner{Prefix: limitErr.BannerPrefix, Count: limitErr.BannerCount}
+		banner := limitBannerOf(limitErr)
 		var parkErr error
 		if swap.manual {
 			m.accountLimitMu.Lock()
