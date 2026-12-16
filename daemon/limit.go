@@ -75,13 +75,19 @@ func (m *Manager) resolveIdleLiveness(instance *session.Instance, content string
 		// a cleared row falls through to the ordinary liveness reads below
 		// instead of stalling on the stale banner until it scrolls off the
 		// capture. A still-parked row keeps the early return — the scheduler's
-		// resume owns that transition.
-		if instance.LimitReached() ||
-			!instance.RecordedLimitWallExpired(s.BannerPrefix, s.BannerCount, s.Evidence, false) {
+		// resume owns that transition. A banner the transcript shows the
+		// provider printed for a prompt delivered after that wall is a fresh
+		// refusal, never residue, however exactly it repeats the old one
+		// (#8473).
+		residue, freshRefusal := false, false
+		if !instance.LimitReached() {
+			residue, freshRefusal = instance.LimitSightingIsResidue(nowFunc(), s.BannerPrefix, s.BannerCount, s.Evidence, s.BannerText, false)
+		}
+		if !residue {
 			// Returns false when the decision was superseded; nothing to do about
 			// it here — the next tick observes the session as it is now.
 			_ = m.setLimitReachedAtEpoch(instance, s.ResetAt, s.Evidence,
-				session.LimitBanner{Prefix: s.BannerPrefix, Count: s.BannerCount}, epoch, authoritative)
+				session.LimitBanner{Prefix: s.BannerPrefix, Count: s.BannerCount}, epoch, authoritative, freshRefusal)
 			return
 		}
 	}

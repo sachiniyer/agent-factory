@@ -74,24 +74,7 @@ const claudeLimitTailBytes = 512 * 1024
 // record overriding a weekly wall — is never this wall's). When nothing
 // proves the candidate is the one on screen the pane parse stands instead.
 func (i *Instance) ClaudeActiveLimitReset(now time.Time, banner string) (time.Time, bool) {
-	configDir, dirs, err := i.ClaudeRunTranscriptDirs()
-	if err != nil {
-		return time.Time{}, false
-	}
-	convID := ""
-	if conv := i.AgentConversation(); conv.Agent == tmux.ProgramClaude && conv.ID != "" &&
-		claudeConversationFileRE.MatchString(conv.ID+".jsonl") {
-		// The conversation id IS the transcript's file name — and the regex
-		// confines it to uuid characters, so it can never escape the dir.
-		convID = conv.ID
-	}
-	banner = claudeLimitNormText(banner)
-	if convID == "" && banner == "" {
-		// No conversation identity and no banner text: nothing can prove a
-		// candidate is the wall on screen — the pane parse stands.
-		return time.Time{}, false
-	}
-	claim, ok := i.newestClaudeLimitClaim(configDir, dirs, convID, banner, now)
+	claim, ok := i.claudeLimitClaimForBanner(now, banner)
 	if !ok || claim.verdict != quota.ClaudeLimitParsed || claim.record.ResetsAt == nil {
 		return time.Time{}, false
 	}
@@ -109,6 +92,32 @@ func (i *Instance) ClaudeActiveLimitReset(now time.Time, banner string) (time.Ti
 		return time.Time{}, false
 	}
 	return *claim.record.ResetsAt, true
+}
+
+// claudeLimitClaimForBanner is the freshest refusal claim in the session's
+// Claude transcripts that can be the wall the pane shows: the session's own
+// conversation file when its id is known, else a record whose display text
+// carries the banner. ok=false when nothing can prove a candidate is that
+// wall — no transcript access, or neither a conversation id nor banner text.
+func (i *Instance) claudeLimitClaimForBanner(now time.Time, banner string) (claudeLimitClaim, bool) {
+	configDir, dirs, err := i.ClaudeRunTranscriptDirs()
+	if err != nil {
+		return claudeLimitClaim{}, false
+	}
+	convID := ""
+	if conv := i.AgentConversation(); conv.Agent == tmux.ProgramClaude && conv.ID != "" &&
+		claudeConversationFileRE.MatchString(conv.ID+".jsonl") {
+		// The conversation id IS the transcript's file name — and the regex
+		// confines it to uuid characters, so it can never escape the dir.
+		convID = conv.ID
+	}
+	banner = claudeLimitNormText(banner)
+	if convID == "" && banner == "" {
+		// No conversation identity and no banner text: nothing can prove a
+		// candidate is the wall on screen — the pane parse stands.
+		return claudeLimitClaim{}, false
+	}
+	return i.newestClaudeLimitClaim(configDir, dirs, convID, banner, now)
 }
 
 // claudeLimitClaim is one transcript's freshest usage-limit statement.

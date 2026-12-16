@@ -59,6 +59,9 @@ type LimitReachedError struct {
 	Evidence     string
 	BannerPrefix string
 	BannerCount  int
+	// BannerText is the matched banner lead (LimitSighting.BannerText): what
+	// scopes a transcript refusal record to the wall on screen (#8473).
+	BannerText string
 }
 
 // ErrLimitReached is the sentinel LimitReachedError wraps so callers can match
@@ -142,13 +145,15 @@ func (t instanceReadinessTarget) HooksDone() <-chan struct{} {
 	return postWorktreeHooksDoneForWait(t.inst)
 }
 
-// RecordedLimitWallExpired forwards the session row's residue verdict: the
+// LimitSightingIsResidue forwards the session row's residue verdict: the
 // pane still showing the row's own recorded wall after its claimed reset
-// passed is not a wall the wait may refuse (#6959). freshRuntime is the
+// passed is not a wall the wait may refuse (#6959), unless the transcript
+// recorded a refusal since the last prompt (#8473). freshRuntime is the
 // caller's "this pane was just launched" signal — a just-launched pane can
 // never prove residue (#6972).
-func (t instanceReadinessTarget) RecordedLimitWallExpired(prefix string, count int, evidence string, freshRuntime bool) bool {
-	return t.inst.RecordedLimitWallExpired(prefix, count, evidence, freshRuntime)
+func (t instanceReadinessTarget) LimitSightingIsResidue(prefix string, count int, evidence, bannerText string, freshRuntime bool) bool {
+	residue, _ := t.inst.LimitSightingIsResidue(waitLimitNow(), prefix, count, evidence, bannerText, freshRuntime)
+	return residue
 }
 
 // ClaudeActiveLimitReset forwards the session's structural reset source: the
@@ -427,6 +432,7 @@ func limitParkError(detector LimitDetector, content, agent string, target Readin
 			Evidence:     s.Evidence,
 			BannerPrefix: s.BannerPrefix,
 			BannerCount:  s.BannerCount,
+			BannerText:   s.BannerText,
 		}
 		// A Claude session's own transcript is the authoritative reset source
 		// (#6944): its refusal record carries the wall's instant in epoch
@@ -454,7 +460,7 @@ func limitParkError(detector LimitDetector, content, agent string, target Readin
 // carry no recorded wall behind them, simply do not — and for them every
 // banner remains a wall.
 type recordedLimitWallTarget interface {
-	RecordedLimitWallExpired(prefix string, count int, evidence string, freshRuntime bool) bool
+	LimitSightingIsResidue(prefix string, count int, evidence, bannerText string, freshRuntime bool) bool
 }
 
 // claudeLimitResetTarget is the optional capability a ReadinessTarget exposes
@@ -480,7 +486,7 @@ func expiredRecordedLimitWall(target ReadinessTarget, err error, freshRuntime bo
 		return false
 	}
 	rw, ok := target.(recordedLimitWallTarget)
-	return ok && rw.RecordedLimitWallExpired(limitErr.BannerPrefix, limitErr.BannerCount, limitErr.Evidence, freshRuntime)
+	return ok && rw.LimitSightingIsResidue(limitErr.BannerPrefix, limitErr.BannerCount, limitErr.Evidence, limitErr.BannerText, freshRuntime)
 }
 
 // formatWaitForReadyTimeoutError builds the user-facing timeout error. When
