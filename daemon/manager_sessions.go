@@ -529,7 +529,7 @@ func (m *Manager) sendPromptGuarded(req SendPromptRequest, guard func(inst *sess
 	// delivery target key off the id-resolved identity, not the request's title.
 	req.Title = title
 	if instance == nil {
-		return session.PromptCouldNotConfirm, notAttempted(fmt.Errorf("failed to restore instance %q; %s", req.Title, notDeliveredMarker))
+		return session.PromptCouldNotConfirm, notAttempted(targetNotRestorableError{title: req.Title})
 	}
 
 	key := daemonInstanceKey(repoID, req.Title)
