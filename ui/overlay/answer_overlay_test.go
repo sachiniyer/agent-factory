@@ -162,3 +162,39 @@ func TestAnswerOverlayZonesCoverEveryRow(t *testing.T) {
 		assert.Contains(t, lines[r.Y-5], label, "row %d's zone sits on its own line", i)
 	}
 }
+
+// TestAnswerOverlayLongCursorDescriptionFits pins the worst valid question on
+// an 80x24 terminal: eight options, an Other line and a 300-character
+// description under the cursor. The description gives way to the rows and
+// the hint, so the form never outgrows the screen.
+func TestAnswerOverlayLongCursorDescriptionFits(t *testing.T) {
+	q := AnswerQuestion{Asker: "worker", Question: "Pick one", AllowOther: true}
+	for i := range 8 {
+		q.Options = append(q.Options, AnswerOption{Label: "option " + string(rune('a'+i))})
+	}
+	q.Options[0].Description = strings.Repeat("long description ", 18)[:300]
+	a := NewAnswerOverlay(q)
+	a.SetWidth(48)
+	a.SetMaxSize(80, 24)
+	out := renderedText(a.Render())
+	assert.LessOrEqual(t, len(strings.Split(out, "\n")), 24)
+	for _, want := range []string{"option a", "option h", "Other: ", "esc cancel"} {
+		assert.Contains(t, out, want)
+	}
+}
+
+// TestAnswerOverlayOtherShowsTheEditedEnd pins a long Other answer: the row
+// shows the answer's tail, where typing and backspace act, not its head.
+func TestAnswerOverlayOtherShowsTheEditedEnd(t *testing.T) {
+	a := NewAnswerOverlay(answerQuestionFixture(false, true))
+	a.SetWidth(48)
+	a.SetMaxSize(80, 24)
+	for range 3 {
+		a.HandleKeyPress(tea.KeyMsg{Type: tea.KeyDown})
+	}
+	a.HandleKeyPress(runes(strings.Repeat("start ", 20) + "the very end"))
+	out := renderedText(a.Render())
+	assert.Contains(t, out, "the very end")
+	assert.Contains(t, out, "Other: …")
+	assert.NotContains(t, out, "Other: start")
+}

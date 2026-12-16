@@ -276,8 +276,17 @@ func (a *AnswerOverlay) Render() string {
 		allDesc += len(descLines(i, i == a.cursor))
 	}
 	showAll := rows+allDesc+len(question) <= avail
+	// cursorDesc is the cursor row's description as drawn: whole when it
+	// fits, else cut to what is left after every row and one question line.
+	cursorDesc := descLines(a.cursor, true)
 	if !showAll {
-		budget := max(avail-rows-len(descLines(a.cursor, true)), 1)
+		if limit := max(avail-rows-1, 0); len(cursorDesc) > limit {
+			cursorDesc = cursorDesc[:limit]
+			if limit > 0 {
+				cursorDesc[limit-1] = truncateOverlayLine(muted.Render(xansi.Strip(cursorDesc[limit-1])+"…"), w)
+			}
+		}
+		budget := max(avail-rows-len(cursorDesc), 1)
 		if len(question) > budget {
 			question = question[:budget]
 			question[budget-1] = truncateOverlayLine(xansi.Strip(question[budget-1])+"…", w)
@@ -298,6 +307,11 @@ func (a *AnswerOverlay) Render() string {
 		item := a.rowText(i)
 		a.rowLines[len(lines)] = i
 		if i == a.cursor {
+			if i >= len(a.q.Options) {
+				// The Other row edits at its end, so a long answer shows its
+				// tail: the marker, the label, the caret and the end stay put.
+				item = otherLabel + tailToFit(a.other, w-layout.Cells("▸ "+otherLabel)-1)
+			}
 			row := ui.SelectionMarker("▸ ") + selected.Render(item)
 			if i >= len(a.q.Options) {
 				row += ui.InputCaret()
@@ -306,8 +320,11 @@ func (a *AnswerOverlay) Render() string {
 		} else {
 			lines = append(lines, truncateOverlayLine(normal.Render("  "+item), w))
 		}
-		if showAll || i == a.cursor {
-			lines = append(lines, descLines(i, i == a.cursor)...)
+		switch {
+		case i == a.cursor:
+			lines = append(lines, cursorDesc...)
+		case showAll:
+			lines = append(lines, descLines(i, false)...)
 		}
 	}
 	lines = append(lines, "")
@@ -338,4 +355,22 @@ func (a *AnswerOverlay) RegisterZones(reg *zones.Registry, origin layout.Point) 
 			X: origin.X, Y: origin.Y + top + line, W: width, H: 1,
 		})
 	}
+}
+
+// tailToFit returns the end of s that fits width cells, led by … when the
+// head was cut.
+func tailToFit(s string, width int) string {
+	if width <= 0 {
+		return ""
+	}
+	if layout.Cells(s) <= width {
+		return s
+	}
+	r := []rune(s)
+	for i := range r {
+		if tail := "…" + string(r[i:]); layout.Cells(tail) <= width {
+			return tail
+		}
+	}
+	return "…"
 }
