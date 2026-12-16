@@ -1409,6 +1409,7 @@ body[data-project-color] [data-af-theme=dark] {
 .af-question-option-desc {
   flex-basis: 100%;
   color: var(--af-ink-muted);
+  font-weight: 400;
   font-size: var(--af-type-caption);
   overflow-wrap: anywhere;
 }
