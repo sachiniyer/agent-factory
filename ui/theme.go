@@ -130,6 +130,8 @@ func applyThemeStyles() {
 	attentionMenuStyle = lipgloss.NewStyle().Foreground(activeTheme.Attention)
 
 	tabPaneStyle = lipgloss.NewStyle().Foreground(activeTheme.Ink)
+	// The pane's warning banner takes the rail's ⚠ colour (#8449 TP-6).
+	paneWarningStyle = lipgloss.NewStyle().Foreground(activeTheme.Dead)
 
 	taskPlaceholderStyle = lipgloss.NewStyle().
 		Foreground(activeTheme.InkMuted)
