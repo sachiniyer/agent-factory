@@ -1141,6 +1141,25 @@
       "notes": "The classification exists so a row the evidence says is NOT waiting for input never wears the healthy waiting mark: a Ready row whose prompt provably never delivered is broken, not green — invisible on a collapsed row until #8449 TP-3. One shared Go table, session.IdleReason.RailKind (session/rail_kind.go), owns the idle_reason arms of the web's operatorKind verbatim ('broken', 'waiting-limit'), and parity/operator_kind_test.go pins the mirror in both directions — a reason re-bucketed on one surface alone fails the build. The liveness/op/attention arms need no table: both rails already render them from the same Snapshot fields (the web's rowStatus and the TUI's TOTAL liveness switch are mirrored structures pinned by their own tests), and operatorKind's remaining returns are rowKind reads, not new classes. On the TUI the only reachable re-bucketed Ready row is prompt-not-delivered — IdleReasonFor derives usage-limit/process-exited only under their own livenesses — while the web reads the wire's idle_reason defensively, so the table names all three arms to keep the contract whole."
     },
     {
+      "id": "session.rail-filter",
+      "title": "Filter the session rail by state, with per-state counts",
+      "tui": {
+        "status": "yes",
+        "pointer": "f (keys.KeyFilterRail) opens a multi-select ui/overlay/selectionOverlay.go listing tree.RailStates with counts (app/handle_rail_filter.go); ui/sidebar_filter.go hides the switched-off states' rows and the Sessions header reads 'filtered · N hidden'; the classifier is ui/tree/rail_state.go RailStateOf"
+      },
+      "web": {
+        "status": "yes",
+        "pointer": "web/src/filter.ts (FILTER_KINDS, kindCounts, hiddenCount) + the rail-head menu in web/src/ui.ts"
+      },
+      "cli": {
+        "status": "n/a",
+        "pointer": "a client-side view control over the rail; the CLI's query shape is session.list.filters"
+      },
+      "verdict": "parity",
+      "issue": "#8449",
+      "notes": "A display filter, not a query: the daemon still sends every session and both clients still reconcile the whole Snapshot, so a hidden row is not dropped (the reason session.list.filters keeps the rail unbounded still holds). Both surfaces partition by the bucket the row DISPLAYS — the web's operatorKind, mirrored in Go as tree.RailStateOf on the shared session.IdleReason.RailKind table — and parity/rail_state_test.go pins the state list, its order and its labels to web/src/filter.ts + OPERATOR_KIND_LABELS. Defaults differ on purpose: the web hides archived by default because its rail has no folder; the TUI shows every state by default because its Archived folder already folds the archive away, so the default hides nothing a user saw before. The TUI keeps the choice for the life of the process beside its folder state rather than in durable storage; the web keeps it in localStorage. The TUI never hides the selected row or the create flow's naming draft, and moves the cursor off the selected row when the user's own change hides it."
+    },
+    {
       "id": "session.list.filters",
       "title": "Bound session lists by lifecycle, creation age, and count",
       "tui": {
@@ -2118,6 +2137,7 @@
       "down": "tui.navigation",
       "error_details": "tui.navigation",
       "expand": "tui.navigation",
+      "filter": "session.rail-filter",
       "fixed:account": "session.accounts",
       "fixed:account ✓": "session.accounts",
       "fixed:backend": "session.create.opt.backend",

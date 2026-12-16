@@ -278,8 +278,9 @@ func (s *Sidebar) rebuildVisibleItems() {
 	// Partition projection indices into live and archived (#1028), preserving
 	// order. ItemIndex stays a projection index in both sections so every
 	// downstream resolve (GetSelectedInstance, render) indexes GetInstances()
-	// uniformly.
-	live, archived := partitionByArchived(instances)
+	// uniformly. The status filter (#8449 TP-2) leaves its hidden rows out of
+	// both sections here, the one place the row list is derived.
+	live, archived, _ := s.shownPartition()
 
 	var items []SidebarItem
 	for _, sec := range s.sections {
@@ -362,7 +363,7 @@ type sidebarNavStop struct {
 // their existing selection behavior.
 func (s *Sidebar) liveTabStops() []sidebarTabStop {
 	instances := s.proj.GetInstances()
-	live, _ := partitionByArchived(instances)
+	live, _, _ := s.shownPartition()
 	stops := make([]sidebarTabStop, 0, len(live))
 	for _, idx := range live {
 		inst := instances[idx]
@@ -595,7 +596,7 @@ func (s *Sidebar) collapseArchivedSectionForNav() {
 }
 
 func (s *Sidebar) expandArchivedSectionForNav() bool {
-	_, archived := partitionByArchived(s.proj.GetInstances())
+	_, archived, _ := s.shownPartition()
 	if len(archived) == 0 {
 		return false
 	}

@@ -21,6 +21,10 @@ type SelectionOverlay struct {
 	width       int
 	maxWidth    int
 	maxHeight   int
+	// checks makes the overlay a multi-select (#8449 TP-2): one flag per item,
+	// space toggles the cursor's row and enter applies the set. nil is the
+	// ordinary single-choice picker, where enter submits the cursor's row.
+	checks []bool
 }
 
 // NewSelectionOverlay creates a new selection overlay with the given title and items
@@ -45,6 +49,8 @@ func (s *SelectionOverlay) HandleKeyPress(msg tea.KeyMsg) bool {
 		if s.selectedIdx < len(s.items)-1 {
 			s.selectedIdx++
 		}
+	case " ", "space":
+		s.Toggle(s.selectedIdx)
 	case "enter":
 		s.submitted = true
 		return true
@@ -53,6 +59,49 @@ func (s *SelectionOverlay) HandleKeyPress(msg tea.KeyMsg) bool {
 		return true
 	}
 	return false
+}
+
+// SetChecks turns the overlay into a multi-select with one checkbox per item,
+// initialised from checked (missing entries start unchecked). The caller reads
+// the result back with Checks after a submit.
+func (s *SelectionOverlay) SetChecks(checked []bool) {
+	s.checks = make([]bool, len(s.items))
+	copy(s.checks, checked)
+}
+
+// IsMultiSelect reports whether SetChecks made this a checkbox list.
+func (s *SelectionOverlay) IsMultiSelect() bool { return s.checks != nil }
+
+// Checks returns a copy of the checkbox states, nil for a single-choice picker.
+func (s *SelectionOverlay) Checks() []bool {
+	if s.checks == nil {
+		return nil
+	}
+	return append([]bool(nil), s.checks...)
+}
+
+// Toggle flips item idx's checkbox and moves the cursor onto it — the space
+// key's action, and a click's on a multi-select row. A no-op on a
+// single-choice picker or an out-of-range index.
+func (s *SelectionOverlay) Toggle(idx int) {
+	if s.checks == nil || idx < 0 || idx >= len(s.checks) {
+		return
+	}
+	s.selectedIdx = idx
+	s.checks[idx] = !s.checks[idx]
+}
+
+// itemText is row i as drawn, minus the cursor marker: the item, behind its
+// checkbox on a multi-select. The renderer and the click zones share it so a
+// checked row still matches its own zone.
+func (s *SelectionOverlay) itemText(i int) string {
+	if s.checks == nil {
+		return s.items[i]
+	}
+	if s.checks[i] {
+		return "[x] " + s.items[i]
+	}
+	return "[ ] " + s.items[i]
 }
 
 // GetSelectedIndex returns the index of the selected item
@@ -132,7 +181,7 @@ func (s *SelectionOverlay) Render() string {
 		lines = append(lines, truncateOverlayLine(overflowStyle.Render("  … more above"), textRect.W))
 	}
 	for i := start; i < end; i++ {
-		item := s.items[i]
+		item := s.itemText(i)
 		if i == s.selectedIdx {
 			lines = append(lines, truncateOverlayLine(ui.SelectionMarker("▸ ")+selectedStyle.Render(item), textRect.W))
 		} else {
@@ -154,6 +203,13 @@ func (s *SelectionOverlay) Render() string {
 		"↑/↓ select · enter confirm · esc cancel",
 		"↑/↓ nav · enter · esc cancel",
 		"enter · esc cancel",
+	}
+	if s.checks != nil {
+		candidates = []string{
+			"↑/↓ select · space toggle · enter apply · esc cancel",
+			"space toggle · enter apply · esc cancel",
+			"space · enter · esc cancel",
+		}
 	}
 	if compact {
 		candidates = candidates[1:]

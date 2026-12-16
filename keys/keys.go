@@ -232,6 +232,16 @@ const (
 	// KeyConfigAgent was — inserting mid-block renumbers every KeyName after
 	// it.
 	KeyDismissAttention
+
+	// KeyFilterRail opens the rail status filter (#8449 TP-2): a checkbox list
+	// of the rail's states, each with its count, that narrows which rows the
+	// Sessions rail shows — the TUI's answer to the web's rail filter menu.
+	//
+	// "f" for filter. Lower-case because it changes only the view, never a
+	// session — nothing to guard against an incidental bump, unlike F (hand
+	// off), which it deliberately is not. Free in the default map. Appended
+	// last for the same renumbering reason as KeyDismissAttention.
+	KeyFilterRail
 )
 
 // spec is one action's canonical binding definition: its default keys, help
@@ -337,6 +347,7 @@ var specs = []spec{
 	{name: KeyPanePrev, configKey: "pane_prev", keys: []string{"left"}, desc: "prev pane", contextual: true},
 	{name: KeyPaneNext, configKey: "pane_next", keys: []string{"right"}, desc: "next pane", contextual: true},
 	{name: KeySearch, configKey: "search", keys: []string{"/"}, desc: "search", dispatch: true},
+	{name: KeyFilterRail, configKey: "filter", keys: []string{"f"}, desc: "filter", dispatch: true},
 	{name: KeyHooks, configKey: "hooks", keys: []string{"e"}, desc: "worktree hooks", dispatch: true},
 	// "C" for configure. Capital because lower-case c is taken (limit_retry) and
 	// because this is a deliberate, infrequent action rather than a navigation

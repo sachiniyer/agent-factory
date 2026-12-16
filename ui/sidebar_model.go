@@ -190,6 +190,10 @@ type Sidebar struct {
 	renderedStart, renderedEnd int
 	hasRendered                bool
 
+	// filter is the rail status filter (#8449 TP-2, sidebar_filter.go): the
+	// states whose rows the rail leaves out. Zero value hides nothing.
+	filter railFilter
+
 	// Rendering
 	renderer *tree.InstanceRenderer
 	height   int
@@ -334,8 +338,8 @@ func (s *Sidebar) structureSig() string {
 	// identifies the partition, so it catches both a single archive/restore and
 	// a same-count swap.
 	_, archived := partitionByArchived(s.proj.GetInstances())
-	return fmt.Sprintf("%d|%s|%d|%t|%s|%v",
-		s.proj.Version(), selTitle, slots, expandable, collapsedKey(s.treeCollapsed), archived)
+	return fmt.Sprintf("%d|%s|%d|%t|%s|%v|%s",
+		s.proj.Version(), selTitle, slots, expandable, collapsedKey(s.treeCollapsed), archived, s.railFilterSig())
 }
 
 // instanceExpanded reports whether inst's tab children are currently shown:

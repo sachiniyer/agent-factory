@@ -103,7 +103,7 @@ func (s *SelectionOverlay) RegisterZones(reg *zones.Registry, origin layout.Poin
 		if t == "" {
 			continue
 		}
-		if rowRendersItem(strings.TrimPrefix(t, "▸ "), s.items[next]) {
+		if rowRendersItem(strings.TrimPrefix(t, "▸ "), s.itemText(next)) {
 			reg.Register(zones.OverlaySelectRow(next), layout.Rect{
 				X: origin.X, Y: origin.Y + i, W: width, H: 1,
 			})
