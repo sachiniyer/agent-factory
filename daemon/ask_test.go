@@ -1,0 +1,315 @@
+package daemon
+
+// The `af ask` rules (#8448), pinned on the handlers:
+//
+//   - the asker is stamped from the caller, and a question has one addressee;
+//   - only the addressee answers — a question to human only the sessionless
+//     human, never an agent session; a question to a session only that
+//     session; nobody their own question;
+//   - the first answer stands, a second is refused and changes nothing;
+//   - asking human raises "needs you" on the asker, and answering clears only
+//     the request that question raised.
+
+import (
+	"context"
+	"net/http"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/sachiniyer/agent-factory/mail"
+)
+
+func askOptions(labels ...string) []mail.QuestionOption {
+	out := make([]mail.QuestionOption, len(labels))
+	for i, l := range labels {
+		out[i] = mail.QuestionOption{Label: l}
+	}
+	return out
+}
+
+func (f *mailFixture) ask(t *testing.T, req AskQuestionRequest) AskQuestionResponse {
+	t.Helper()
+	if req.Question == "" {
+		req.Question = "Which database?\nWe need one by Friday."
+	}
+	if req.Options == nil {
+		req.Options = askOptions("Postgres", "SQLite")
+	}
+	var resp AskQuestionResponse
+	require.NoError(t, f.cs.askQuestion(req, &resp))
+	return resp
+}
+
+func (f *mailFixture) answer(req AnswerQuestionRequest) (AnswerQuestionResponse, error) {
+	var resp AnswerQuestionResponse
+	err := f.cs.answerQuestion(req, &resp)
+	return resp, err
+}
+
+// A session can never answer a question to human — not the asker, not a
+// sibling — and the sessionless human can.
+func TestAsk_OnlyTheHumanAnswersAQuestionToHuman(t *testing.T) {
+	f := newMailFixture(t)
+	q := f.ask(t, AskQuestionRequest{SessionID: f.me.ID})
+	assert.Equal(t, "me", q.From, "the asker is stamped from the caller")
+	assert.Equal(t, "human", q.To, "an empty to defaults to human")
+
+	for _, who := range []string{f.me.ID, f.peer.ID} {
+		_, err := f.answer(AnswerQuestionRequest{SessionID: who, ID: q.ID, Choices: []string{"Postgres"}})
+		require.Error(t, err, "session %s must not answer a question to human", who)
+		assert.Contains(t, err.Error(), AskHumanOnlyLead)
+		assert.Equal(t, http.StatusForbidden, mailHTTPStatus(t, err))
+	}
+
+	resp, err := f.answer(AnswerQuestionRequest{RepoID: f.repoA, ID: q.ID, Choices: []string{"Postgres"}})
+	require.NoError(t, err)
+	assert.Equal(t, QuestionStateAnswered, resp.State)
+	require.NotNil(t, resp.Answer)
+	assert.Equal(t, "human", resp.Answer.From)
+	assert.Equal(t, []string{"Postgres"}, resp.Answer.Choices)
+
+	// The asker reads the answer back.
+	var got GetQuestionResponse
+	require.NoError(t, f.cs.getQuestion(context.Background(), GetQuestionRequest{SessionID: f.me.ID, ID: q.ID}, &got))
+	assert.Equal(t, QuestionStateAnswered, got.State)
+	assert.Equal(t, resp.Answer.ID, got.Answer.ID)
+}
+
+// The first answer stands: a second is a 409 and the stored answer is the
+// first one.
+func TestAsk_SecondAnswerIsRefusedAndTheFirstStands(t *testing.T) {
+	f := newMailFixture(t)
+	q := f.ask(t, AskQuestionRequest{SessionID: f.me.ID})
+	first, err := f.answer(AnswerQuestionRequest{RepoID: f.repoA, ID: q.ID, Choices: []string{"SQLite"}})
+	require.NoError(t, err)
+
+	_, err = f.answer(AnswerQuestionRequest{RepoID: f.repoA, ID: q.ID, Choices: []string{"Postgres"}})
+	require.Error(t, err)
+	assert.ErrorContains(t, err, mail.ErrAlreadyAnswered.Error())
+	assert.Equal(t, http.StatusConflict, mailHTTPStatus(t, err))
+
+	var got GetQuestionResponse
+	require.NoError(t, f.cs.getQuestion(context.Background(), GetQuestionRequest{SessionID: f.me.ID, ID: q.ID}, &got))
+	assert.Equal(t, first.Answer.ID, got.Answer.ID)
+	assert.Equal(t, []string{"SQLite"}, got.Answer.Choices)
+}
+
+// A question to a session is answered by that session only, and nobody
+// answers their own question.
+func TestAsk_QuestionToASessionIsAnsweredOnlyByIt(t *testing.T) {
+	f := newMailFixture(t)
+	q := f.ask(t, AskQuestionRequest{SessionID: f.me.ID, To: "peer"})
+	assert.False(t, q.Attention, "a question to a session does not flag the human")
+
+	_, err := f.answer(AnswerQuestionRequest{SessionID: f.me.ID, ID: q.ID, Text: "x"})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), AskOwnQuestionLead)
+
+	for _, req := range []AnswerQuestionRequest{
+		{SessionID: f.lurker.ID, ID: q.ID, Text: "x"},
+		{RepoID: f.repoA, ID: q.ID, Text: "x"}, // the human is not its addressee either
+	} {
+		_, err := f.answer(req)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), AskNotAddresseeLead)
+	}
+
+	resp, err := f.answer(AnswerQuestionRequest{SessionID: f.peer.ID, ID: q.ID, Text: "MySQL"})
+	require.NoError(t, err)
+	assert.Equal(t, "peer", resp.Answer.From)
+	assert.Equal(t, "MySQL", resp.Answer.Text)
+}
+
+// Reading is for the two parties only.
+func TestAsk_OnlyTheAskerAndAddresseeRead(t *testing.T) {
+	f := newMailFixture(t)
+	q := f.ask(t, AskQuestionRequest{SessionID: f.me.ID, To: "peer"})
+	var got GetQuestionResponse
+	err := f.cs.getQuestion(context.Background(), GetQuestionRequest{SessionID: f.lurker.ID, ID: q.ID}, &got)
+	require.Error(t, err)
+	assert.Equal(t, http.StatusForbidden, mailHTTPStatus(t, err))
+	require.NoError(t, f.cs.getQuestion(context.Background(), GetQuestionRequest{SessionID: f.peer.ID, ID: q.ID}, &got))
+	assert.Equal(t, "Which database?\nWe need one by Friday.", got.Question)
+
+	var list ListQuestionsResponse
+	require.NoError(t, f.cs.listQuestions(ListQuestionsRequest{SessionID: f.lurker.ID}, &list))
+	assert.Empty(t, list.Questions)
+	require.NoError(t, f.cs.listQuestions(ListQuestionsRequest{SessionID: f.peer.ID}, &list))
+	require.Len(t, list.Questions, 1)
+	assert.Equal(t, q.ID, list.Questions[0].ID)
+}
+
+func TestAsk_RefusesBadQuestionsAndAddressees(t *testing.T) {
+	f := newMailFixture(t)
+	for name, req := range map[string]AskQuestionRequest{
+		"group":           {SessionID: f.me.ID, To: "@idle", Question: "q", Options: askOptions("a")},
+		"itself":          {SessionID: f.me.ID, To: "me", Question: "q", Options: askOptions("a")},
+		"no options":      {SessionID: f.me.ID, Question: "q", Options: []mail.QuestionOption{}},
+		"duplicate label": {SessionID: f.me.ID, Question: "q", Options: askOptions("a", "A")},
+		"nine options":    {SessionID: f.me.ID, Question: "q", Options: askOptions("1", "2", "3", "4", "5", "6", "7", "8", "9")},
+	} {
+		var resp AskQuestionResponse
+		err := f.cs.askQuestion(req, &resp)
+		require.Errorf(t, err, name)
+		assert.Equalf(t, http.StatusBadRequest, mailHTTPStatus(t, err), name)
+	}
+	var resp AskQuestionResponse
+	err := f.cs.askQuestion(AskQuestionRequest{SessionID: f.me.ID, To: "ghost", Question: "q", Options: askOptions("a")}, &resp)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), MailUnknownRecipientLead)
+}
+
+func TestAsk_AnswerMustFitTheQuestion(t *testing.T) {
+	f := newMailFixture(t)
+	q := f.ask(t, AskQuestionRequest{SessionID: f.me.ID})
+	for name, req := range map[string]AnswerQuestionRequest{
+		"unknown label":  {RepoID: f.repoA, ID: q.ID, Choices: []string{"MySQL"}},
+		"two on single":  {RepoID: f.repoA, ID: q.ID, Choices: []string{"Postgres", "SQLite"}},
+		"text, no other": {RepoID: f.repoA, ID: q.ID, Text: "MySQL"},
+		"nothing":        {RepoID: f.repoA, ID: q.ID},
+	} {
+		_, err := f.answer(req)
+		require.Errorf(t, err, name)
+		assert.Equalf(t, http.StatusBadRequest, mailHTTPStatus(t, err), name)
+	}
+	// None of the refusals answered it.
+	var got GetQuestionResponse
+	require.NoError(t, f.cs.getQuestion(context.Background(), GetQuestionRequest{SessionID: f.me.ID, ID: q.ID}, &got))
+	assert.Equal(t, QuestionStateOpen, got.State)
+	assert.Nil(t, got.Answer)
+}
+
+// Asking human raises "needs you" on the asker with the question's summary,
+// and answering clears exactly that request.
+func TestAsk_AttentionIsRaisedAndClearedByItsOwnQuestion(t *testing.T) {
+	f := newMailFixture(t)
+	q := f.ask(t, AskQuestionRequest{SessionID: f.me.ID, Header: "DB choice"})
+	require.True(t, q.Attention)
+	att := f.me.Attention()
+	require.NotNil(t, att)
+	assert.Equal(t, "DB choice", att.Reason)
+	assert.Equal(t, askAttentionOriginPrefix+q.ID, att.Origin)
+
+	_, err := f.answer(AnswerQuestionRequest{RepoID: f.repoA, ID: q.ID, Choices: []string{"Postgres"}})
+	require.NoError(t, err)
+	assert.Nil(t, f.me.Attention(), "answering clears the request the question raised")
+}
+
+// Answering never clears an attention request the question did not raise.
+func TestAsk_AnswerLeavesAnUnrelatedAttentionRequest(t *testing.T) {
+	f := newMailFixture(t)
+	q := f.ask(t, AskQuestionRequest{SessionID: f.me.ID})
+	require.True(t, q.Attention)
+
+	// The agent raises its own request after asking.
+	var set SetAttentionResponse
+	require.NoError(t, f.cs.SetAttention(SetAttentionRequest{ID: f.me.ID, Reason: "look at the build"}, &set))
+
+	_, err := f.answer(AnswerQuestionRequest{RepoID: f.repoA, ID: q.ID, Choices: []string{"Postgres"}})
+	require.NoError(t, err)
+	att := f.me.Attention()
+	require.NotNil(t, att, "the agent's own request survives the answer")
+	assert.Equal(t, "look at the build", att.Reason)
+}
+
+// With two open questions, answering the newer one re-raises the flag for
+// the older one; answering a question whose flag was already replaced leaves
+// the current flag alone.
+func TestAsk_AttentionFollowsTheOpenQuestions(t *testing.T) {
+	f := newMailFixture(t)
+	q1 := f.ask(t, AskQuestionRequest{SessionID: f.me.ID, Header: "first"})
+	q2 := f.ask(t, AskQuestionRequest{SessionID: f.me.ID, Header: "second"})
+	require.Equal(t, askAttentionOriginPrefix+q2.ID, f.me.Attention().Origin)
+
+	// q1's flag was replaced by q2's: answering q1 must not clear q2's.
+	_, err := f.answer(AnswerQuestionRequest{RepoID: f.repoA, ID: q1.ID, Choices: []string{"Postgres"}})
+	require.NoError(t, err)
+	require.NotNil(t, f.me.Attention())
+	assert.Equal(t, askAttentionOriginPrefix+q2.ID, f.me.Attention().Origin)
+
+	// Answering q2 clears its flag and, nothing else being open, leaves none.
+	_, err = f.answer(AnswerQuestionRequest{RepoID: f.repoA, ID: q2.ID, Choices: []string{"Postgres"}})
+	require.NoError(t, err)
+	assert.Nil(t, f.me.Attention())
+
+	// Two open, newest answered first: the flag moves to the older one.
+	q3 := f.ask(t, AskQuestionRequest{SessionID: f.me.ID, Header: "third"})
+	q4 := f.ask(t, AskQuestionRequest{SessionID: f.me.ID, Header: "fourth"})
+	_, err = f.answer(AnswerQuestionRequest{RepoID: f.repoA, ID: q4.ID, Choices: []string{"Postgres"}})
+	require.NoError(t, err)
+	require.NotNil(t, f.me.Attention())
+	assert.Equal(t, askAttentionOriginPrefix+q3.ID, f.me.Attention().Origin)
+	assert.Equal(t, "third", f.me.Attention().Reason)
+}
+
+// Racing answers: exactly one lands.
+func TestAsk_ConcurrentAnswersOneWins(t *testing.T) {
+	f := newMailFixture(t)
+	q := f.ask(t, AskQuestionRequest{SessionID: f.me.ID})
+	const n = 8
+	var wg sync.WaitGroup
+	errs := make([]error, n)
+	for i := range n {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, errs[i] = f.answer(AnswerQuestionRequest{RepoID: f.repoA, ID: q.ID, Choices: []string{"Postgres"}})
+		}()
+	}
+	wg.Wait()
+	ok := 0
+	for _, err := range errs {
+		if err == nil {
+			ok++
+		}
+	}
+	assert.Equal(t, 1, ok)
+}
+
+// A waiting get wakes on the answer rather than sleeping out its wait.
+func TestAsk_GetWaitWakesOnTheAnswer(t *testing.T) {
+	f := newMailFixture(t)
+	q := f.ask(t, AskQuestionRequest{SessionID: f.me.ID})
+	done := make(chan GetQuestionResponse, 1)
+	go func() {
+		var got GetQuestionResponse
+		_ = f.cs.getQuestion(context.Background(), GetQuestionRequest{SessionID: f.me.ID, ID: q.ID, WaitMs: 60_000}, &got)
+		done <- got
+	}()
+	time.Sleep(50 * time.Millisecond)
+	_, err := f.answer(AnswerQuestionRequest{RepoID: f.repoA, ID: q.ID, Choices: []string{"SQLite"}})
+	require.NoError(t, err)
+	select {
+	case got := <-done:
+		assert.Equal(t, QuestionStateAnswered, got.State)
+	case <-time.After(10 * time.Second):
+		t.Fatal("a waiting GetQuestion did not wake on the answer")
+	}
+}
+
+// --all spans every project for the human and is refused for a session.
+func TestAsk_ListAllProjectsIsHumanOnly(t *testing.T) {
+	f := newMailFixture(t)
+	q := f.ask(t, AskQuestionRequest{SessionID: f.me.ID})
+	var list ListQuestionsResponse
+	require.NoError(t, f.cs.listQuestions(ListQuestionsRequest{AllProjects: true}, &list))
+	require.Len(t, list.Questions, 1)
+	assert.Equal(t, q.ID, list.Questions[0].ID)
+	assert.Equal(t, f.repoA, list.Questions[0].RepoID)
+
+	err := f.cs.listQuestions(ListQuestionsRequest{SessionID: f.me.ID, AllProjects: true}, &list)
+	require.Error(t, err)
+	assert.Equal(t, http.StatusForbidden, mailHTTPStatus(t, err))
+
+	// Answered questions leave the default (open) list.
+	_, err = f.answer(AnswerQuestionRequest{RepoID: f.repoA, ID: q.ID, Choices: []string{"SQLite"}})
+	require.NoError(t, err)
+	require.NoError(t, f.cs.listQuestions(ListQuestionsRequest{RepoID: f.repoA}, &list))
+	assert.Empty(t, list.Questions)
+	require.NoError(t, f.cs.listQuestions(ListQuestionsRequest{RepoID: f.repoA, State: "answered"}, &list))
+	assert.Len(t, list.Questions, 1)
+}
