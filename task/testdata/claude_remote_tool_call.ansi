@@ -1,0 +1,12 @@
+● Counting sessions, building and running tests · 15s
+  ⎿  $ cd /root/.af-sessions/qual-sahara-3.0c27bc/workspace-qual-sahara-3; af sessions list --limit 3 2>/dev/null | grep
+     -c '"id"'; go version; go build ./... 2>&1 | tail -5; echo "build rc=${PIPESTATUS[0]}"; go test ./config/ ./mail/
+     ./apiclient/ 2>&1 | tail -30; echo "test rc=${PIPESTATUS[0]}" (15s · 2 lines)
+     (ctrl+b twice to run in background)
+
+· Flibbertigibbeting… (23s · ↓ 625 tokens)
+
+─────────────────────────────────────────────────────
+❯
+─────────────────────────────────────────────────────
+  ⏵⏵ bypass permissions on (shift+tab to cycle) · gh auth login for PR status · esc to interrupt

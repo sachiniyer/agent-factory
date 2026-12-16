@@ -28,6 +28,9 @@ func TestAwaitingInputContent(t *testing.T) {
 		{"testdata/claude_working_tip.ansi", tmux.ProgramClaude, false},
 		{"testdata/claude_working_long.ansi", tmux.ProgramClaude, false},
 		{"testdata/claude_working_api_retry.ansi", tmux.ProgramClaude, false},
+		{"testdata/claude_remote_tool_call.ansi", tmux.ProgramClaude, false},
+		{"testdata/claude_remote_effort_hint.ansi", tmux.ProgramClaude, false},
+		{"testdata/claude_remote_update_notice.ansi", tmux.ProgramClaude, false},
 		// A permission dialog replaces the composer — the turn is parked
 		// mid-flight, not awaiting the next prompt: no provable idle frame.
 		{"testdata/claude_permission_prompt.ansi", tmux.ProgramClaude, false},
