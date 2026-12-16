@@ -161,7 +161,9 @@ func (m *home) layoutAnswerOverlay() {
 	if m.answerOverlay == nil {
 		return
 	}
-	m.answerOverlay.SetWidth(int(float32(m.termWidth) * 0.6))
+	// A floor keeps the form readable on a narrow terminal; SetMaxSize still
+	// caps it to the screen.
+	m.answerOverlay.SetWidth(max(int(float32(m.termWidth)*0.6), 60))
 	m.answerOverlay.SetMaxSize(m.termWidth, m.termHeight)
 }
 

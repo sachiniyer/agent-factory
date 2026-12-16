@@ -180,6 +180,7 @@ func TestAnswerQuestionUnfitAnswerKeepsTheFormOpen(t *testing.T) {
 		}, nil)
 
 	openAnswerForm(t, h)
+	h.answerOverlay.SetMaxSize(100, 40)
 	_, cmd := h.Update(tea.KeyMsg{Type: tea.KeyEnter})
 	require.Nil(t, cmd)
 	require.Equal(t, stateAnswerQuestion, h.state, "the form stays open")
