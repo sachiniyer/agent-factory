@@ -1,10 +1,10 @@
 package ui
 
 import (
-	"regexp"
-
 	"github.com/charmbracelet/lipgloss"
 	"github.com/muesli/termenv"
+
+	"github.com/sachiniyer/agent-factory/ui/theme"
 )
 
 // projectSwatchGlyph is the mark the TUI draws beside a project's name to carry
@@ -12,17 +12,15 @@ import (
 // and favicon (web/src/project_color.ts).
 const projectSwatchGlyph = "■"
 
-// projectSwatchColorPattern accepts the registry's normalized #rrggbb form
-// (config.NormalizeProjectColor). Anything else draws no swatch rather than
-// handing lipgloss a string it would read as an ANSI index or drop.
-var projectSwatchColorPattern = regexp.MustCompile(`^#[0-9a-fA-F]{6}$`)
-
 // ProjectSwatchShown reports whether a swatch for color would paint: the
 // project has a valid colour and the terminal renders colour at all. Under
 // NO_COLOR or TERM=dumb (termenv's Ascii profile) an uncoloured ■ would say
 // nothing about which project this is, so the name stands alone instead.
 func ProjectSwatchShown(color string) bool {
-	if !projectSwatchColorPattern.MatchString(color) {
+	// theme.ProjectColor accepts only the registry's normalized #rrggbb form
+	// (config.NormalizeProjectColor); anything else draws no swatch rather
+	// than handing lipgloss a string it would read as an ANSI index or drop.
+	if _, ok := theme.ProjectColor(color); !ok {
 		return false
 	}
 	return lipgloss.ColorProfile() != termenv.Ascii
@@ -37,7 +35,8 @@ func ProjectSwatch(color string, base lipgloss.Style) string {
 	if !ProjectSwatchShown(color) {
 		return ""
 	}
-	return base.Foreground(lipgloss.Color(color)).Render(projectSwatchGlyph) + base.Render(" ")
+	c, _ := theme.ProjectColor(color)
+	return base.Foreground(c).Render(projectSwatchGlyph) + base.Render(" ")
 }
 
 // ProjectSwatchWidth is the cells ProjectSwatch takes for color: 2 when it

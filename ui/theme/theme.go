@@ -125,3 +125,20 @@ func Styles() StyleSet {
 		Error:    body.Foreground(c["dead"]),
 	}
 }
+
+// ProjectColor resolves a project's user-chosen display colour — the #rrggbb
+// value `af projects color` stores — for the TUI's project swatch. It is the one
+// colour the TUI draws that these tokens do not own: data a user picked, not a
+// palette role, so it is built here beside the palette rather than in a caller.
+// ok is false for anything but #rrggbb, which callers render as no colour.
+func ProjectColor(hex string) (color lipgloss.Color, ok bool) {
+	if len(hex) != 7 || hex[0] != '#' {
+		return "", false
+	}
+	for _, r := range hex[1:] {
+		if !(r >= '0' && r <= '9' || r >= 'a' && r <= 'f' || r >= 'A' && r <= 'F') {
+			return "", false
+		}
+	}
+	return lipgloss.Color(hex), true
+}
