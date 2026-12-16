@@ -522,6 +522,7 @@ type tunnelLeaderRef struct {
 func (p *sandboxProvisioner) setTunnel(t *tunnelChild) {
 	p.tunnel = t
 	p.publishTunnelLeader(t)
+	p.publishCarrierLocked()
 }
 
 // publishTunnelLeader refreshes the atomic snapshot verifyTunnelPeer reads:

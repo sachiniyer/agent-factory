@@ -3,7 +3,6 @@ package session
 import (
 	"os"
 	"strings"
-	"time"
 
 	"github.com/sachiniyer/agent-factory/config"
 	"github.com/sachiniyer/agent-factory/internal/pushcred"
@@ -201,15 +200,6 @@ func (i *Instance) PushCredentialOrigin() (pushcred.Origin, bool) {
 	return pushcred.ParseOrigin(originRemoteURL(i.Path), os.Getenv("GH_HOST"))
 }
 
-// carrierLockTries and carrierLockWait bound how long a carrier lookup waits for
-// a provisioner whose tunnel lock is held. A reap holds it through its whole
-// remote teardown, and a session being reaped carries nothing worth answering, so
-// the lookup gives up rather than wait: refusing is the safe side.
-const (
-	carrierLockTries = 5
-	carrierLockWait  = 2 * time.Millisecond
-)
-
 // CallbackCarrierRef reports the callback ref of the session whose supervised
 // ssh tunnel is process group pgid, and whether one is. The daemon's sandbox
 // endpoint learns the peer of each connection from the socket; every -R forward
@@ -234,32 +224,50 @@ func CallbackCarrierRef(pgid int) (string, bool) {
 	return ref, found
 }
 
-// carriedCallbackRef reports this provisioner's callback ref when its live tunnel
-// generation is process group pgid and carries a callback forward.
-func (p *sandboxProvisioner) carriedCallbackRef(pgid int) (string, bool) {
-	locked := false
-	for try := 0; try < carrierLockTries; try++ {
-		if p.reapMu.TryLock() {
-			locked = true
-			break
-		}
-		time.Sleep(carrierLockWait)
-	}
-	if !locked {
-		return "", false
-	}
-	defer p.reapMu.Unlock()
+// tunnelCarrier is the lock-free snapshot of what this provisioner's live tunnel
+// generation carries: the spawned leader's pid (its process group, by
+// spawnTunnel's Setpgid), the callback ref its -R forward exists to carry, and
+// the generation's done channel. It is immutable once published, and published
+// only by publishCarrierLocked under reapMu, so a reader sees exactly the state
+// a reader holding reapMu would have seen at some instant.
+//
+// It exists because the lookup must never wait on reapMu (#8526). The periodic
+// account reconcile, and the credential broker's push after a refresh, hold
+// reapMu across a remote round trip; a lookup that needed the lock gave up and
+// refused a credential that arrived through its OWN forward. A reap does not
+// need the lock to win either: its first act under reapMu is stopTunnel, which
+// latches stopped and republishes nil.
+type tunnelCarrier struct {
+	pid  int
+	ref  string
+	done <-chan struct{}
+}
+
+// publishCarrierLocked re-derives the carrier snapshot from the fields it
+// mirrors — tunnel, stopped, reverseFwds and callbackRef — and must run after
+// every write to any of them. Callers hold reapMu (or own the provisioner
+// outright, as tests do).
+func (p *sandboxProvisioner) publishCarrierLocked() {
 	t := p.tunnel
 	if p.stopped || t == nil || t.cmd == nil || t.cmd.Process == nil || len(p.reverseFwds) == 0 || p.callbackRef == "" {
+		p.carrier.Store(nil)
+		return
+	}
+	p.carrier.Store(&tunnelCarrier{pid: t.cmd.Process.Pid, ref: p.callbackRef, done: t.done})
+}
+
+// carriedCallbackRef reports this provisioner's callback ref when its live tunnel
+// generation is process group pgid and carries a callback forward. It reads the
+// published snapshot and takes no lock (#8526).
+func (p *sandboxProvisioner) carriedCallbackRef(pgid int) (string, bool) {
+	c := p.carrier.Load()
+	if c == nil || c.pid != pgid {
 		return "", false
 	}
 	select {
-	case <-t.done:
+	case <-c.done:
 		return "", false // this generation exited; its pid may be reused
 	default:
 	}
-	if t.cmd.Process.Pid != pgid {
-		return "", false
-	}
-	return p.callbackRef, true
+	return c.ref, true
 }

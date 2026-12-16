@@ -274,6 +274,11 @@ type sandboxProvisioner struct {
 	// hold it across the very REST calls that dial through the proof, and a
 	// dial that needed it would stall until its deadline.
 	tunnelLeader atomic.Pointer[tunnelLeaderRef]
+	// carrier is the lock-free snapshot the sandbox endpoint's identity
+	// binding reads (CallbackCarrierRef, #8526): what the live generation
+	// carries, re-derived by publishCarrierLocked on every write to tunnel,
+	// stopped, reverseFwds or callbackRef.
+	carrier atomic.Pointer[tunnelCarrier]
 	// callbackRef is the reference the granted callback credential derives from
 	// (W3.6). It persists with the runtime identity, together with the -R spec in
 	// reverseFwds, so a reattach after a daemon restart re-registers the credential
@@ -470,6 +475,7 @@ func (p *sandboxProvisioner) provision() (ProvisionResult, error) {
 		p.callbackRef = w.spec.CallbackRef
 		p.callbackSocket = w.CallbackSocketPath()
 	}
+	p.publishCarrierLocked()
 	p.reapMu.Unlock()
 	p.clearStaleAdoptedCallbackSocket()
 	if err := w.writePolicy(sshShortStepTimeout); err != nil {
@@ -768,6 +774,9 @@ func (p *sandboxProvisioner) stopTunnel() {
 		p.stopped = true
 		close(p.stoppedChanLocked())
 	}
+	// Withdrawn before the kill, not after it: the generation is spent the
+	// moment stopped latches, and the lookup does not wait on reapMu (#8526).
+	p.publishCarrierLocked()
 	killTunnel(p.tunnel)
 	p.setTunnel(nil)
 	// The dead generation's socket file is unlinked here — hygiene inside this

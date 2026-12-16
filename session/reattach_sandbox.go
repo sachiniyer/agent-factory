@@ -446,6 +446,7 @@ func (p *sandboxProvisioner) restoreCallbackIdentity(ref, reverse string) {
 	if p.sessionDir != "" {
 		p.callbackSocket = p.sessionDir + "/" + sandboxCallbackSocketName
 	}
+	p.publishCarrierLocked()
 	p.reapMu.Unlock()
 }
 
@@ -563,10 +564,12 @@ func (p *sandboxProvisioner) openTunnelForReattach() (endpoint *AgentServerEndpo
 	p.reapMu.Lock()
 	saved := p.reverseFwds
 	p.reverseFwds = nil
+	p.publishCarrierLocked()
 	p.reapMu.Unlock()
 	_, retryErr := p.openTunnel(p.remoteAddr)
 	p.reapMu.Lock()
 	p.reverseFwds = saved
+	p.publishCarrierLocked()
 	p.reapMu.Unlock()
 	if retryErr != nil {
 		return nil, false, "", err
