@@ -312,6 +312,10 @@ func (m *home) View() string {
 		fg := m.selectionOverlay.Render()
 		m.selectionOverlay.RegisterZones(m.zones, overlayOrigin(fg, mainView))
 		return placeOverlay(fg, mainView)
+	} else if m.state == stateAnswerQuestion && m.answerOverlay != nil {
+		fg := m.answerOverlay.Render()
+		m.answerOverlay.RegisterZones(m.zones, overlayOrigin(fg, mainView))
+		return placeOverlay(fg, mainView)
 	} else if m.state == stateSelectTabKind {
 		if m.selectionOverlay == nil {
 			log.ErrorLog.Printf("tab-kind selection overlay is nil")

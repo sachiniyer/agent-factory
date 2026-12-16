@@ -67,8 +67,13 @@ const limitIcon = "◆ "
 //   - AttentionIcon: the session's agent asked for the user (#5461), the web's
 //     bell and Attention chip. A bang, distinct in shape from every
 //     dot/diamond/box glyph, echoing the automations rail's "[!]" marker.
+//   - QuestionMark: the request stands for an open `af ask` question to the
+//     human (#8448). It leads the row's detail line, not the status slot: the
+//     slot keeps the "!" every request wears, so the needs-you count, the
+//     filter and the `!` key read one mark, and the "?" says which kind it is.
 const (
 	AttentionIcon = "! "
+	QuestionMark  = "? "
 )
 
 // needsYouMark draws a needs-you icon in the generated attention role the web's

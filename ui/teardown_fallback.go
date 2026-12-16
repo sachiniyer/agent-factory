@@ -90,7 +90,8 @@ func sessionWarnings(instance *session.Instance) []string {
 	return out
 }
 
-// warningBanner renders sessionWarnings wrapped to width, each led by ⚠ with
+// warningBanner renders an open question's row (questionBanner), then
+// sessionWarnings wrapped to width, each led by ⚠ with
 // a hanging indent, then one blank row to set the pane's own content apart.
 // It returns no rows when there is nothing to say, when a teardown owns the
 // pane (the kill's own fallback outranks every standing notice), or when the
@@ -101,13 +102,13 @@ func warningBanner(instance *session.Instance, width, height int) []string {
 	if instance == nil || width < 3 || height < 2 || teardownFallback(instance) != "" {
 		return nil
 	}
+	rows := questionBanner(instance, width)
 	warnings := sessionWarnings(instance)
-	if len(warnings) == 0 {
+	if len(warnings) == 0 && len(rows) == 0 {
 		return nil
 	}
 	const glyph, indent = "⚠ ", "  "
 	wrap := paneWarningStyle.Width(width - lipgloss.Width(glyph))
-	var rows []string
 	for _, warning := range warnings {
 		for n, row := range strings.Split(wrap.Render(warning), "\n") {
 			lead := indent

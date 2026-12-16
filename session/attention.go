@@ -19,6 +19,21 @@ const AttentionOriginDialogHold = "dialog-hold"
 // or replying in the pane).
 const AttentionOriginAskPrefix = "ask:"
 
+// QuestionID is the id of the open `af ask` question that raised this
+// request, or "" when the agent or another daemon path raised it. Origin is a
+// fact the daemon records, so a request an agent raised for itself can never
+// read as a question.
+func (a *Attention) QuestionID() string {
+	if a == nil {
+		return ""
+	}
+	id, ok := strings.CutPrefix(a.Origin, AttentionOriginAskPrefix)
+	if !ok {
+		return ""
+	}
+	return id
+}
+
 // clearedByWork reports whether the agent's own evidence of work may clear a.
 func clearedByWork(a *Attention) bool {
 	return !strings.HasPrefix(a.Origin, AttentionOriginAskPrefix)

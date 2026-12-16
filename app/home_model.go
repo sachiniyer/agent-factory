@@ -534,6 +534,12 @@ type home struct {
 	// selectionOverlay handles short enum choices: program selection during
 	// new-instance naming and tab-kind selection from the new-tab action.
 	selectionOverlay *overlay.SelectionOverlay
+	// answerOverlay is the `af ask` answer form (#8448 PR 3); answerTarget and
+	// answerQuestion are the session and question it was opened for, kept so
+	// a snapshot that moves the selection cannot redirect the answer.
+	answerOverlay  *overlay.AnswerOverlay
+	answerTarget   sessionActionTarget
+	answerQuestion daemon.QuestionView
 	// tabCreateTarget identifies the session that opened the tab-kind picker.
 	// Background snapshots may move the sidebar selection, replace its pointer,
 	// or reuse its display title while the modal is open (#2358).

@@ -715,6 +715,17 @@ func (m *home) handleModalClick(id string) (tea.Model, tea.Cmd) {
 	// The rail filter (#8449 TP-2) is the same overlay as a checkbox list: a
 	// click toggles the row it lands on, and enter still applies — a click
 	// that applied the whole filter would leave no way to toggle two states.
+	// The answer form (#8448): a click moves to the row it lands on and
+	// toggles a checkbox, but never submits — the first answer stands, so
+	// only enter sends one.
+	case stateAnswerQuestion:
+		if m.answerOverlay == nil {
+			return m, nil
+		}
+		if idx, ok := zones.OverlaySelectIdx(id); ok {
+			m.answerOverlay.Toggle(idx)
+			return m, nil
+		}
 	case stateFilterRail:
 		if m.selectionOverlay == nil {
 			return m, nil

@@ -80,4 +80,8 @@ const (
 	// selection overlay in its multi-select mode, one checkbox per rail state.
 	// It returns to stateDefault; only enter applies the boxes.
 	stateFilterRail
+	// stateAnswerQuestion is the answer form for an `af ask` question to the
+	// human (#8448 PR 3): it returns to stateDefault, and only its enter sends
+	// an answer.
+	stateAnswerQuestion
 )

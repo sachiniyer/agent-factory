@@ -150,6 +150,8 @@ func (m *home) handleDefaultKeyPress(msg tea.KeyMsg, name keys.KeyName) (tea.Mod
 		return m.handleHandoff()
 	case keys.KeyDismissAttention:
 		return m.handleDismissAttention()
+	case keys.KeyAnswerQuestion:
+		return m.handleAnswerQuestion()
 	case keys.KeyEnter:
 		return m.handleEnter()
 	case keys.KeyAttach:

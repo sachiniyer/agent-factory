@@ -99,6 +99,7 @@ func (m *home) renderFittedPaneOverlay(r layout.Rect, setSize func(int, int), re
 func (m *home) layoutModalOverlays() {
 	m.layoutTextOverlay()
 	m.layoutSelectionOverlay()
+	m.layoutAnswerOverlay()
 	m.layoutPromptOverlay()
 	m.layoutConfirmationOverlay()
 	m.layoutSearchOverlay()

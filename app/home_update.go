@@ -337,6 +337,10 @@ func (m *home) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m.handleLimitRetried(msg)
 	case attentionDismissedMsg:
 		return m.handleAttentionDismissed(msg)
+	case questionLoadedMsg:
+		return m.handleQuestionLoaded(msg)
+	case questionAnsweredMsg:
+		return m.handleQuestionAnswered(msg)
 	case handoffDeliveryConfirmedMsg:
 		return m.handleHandoffDeliveryConfirmed(msg)
 	case configAgentSpawnedMsg:
@@ -744,6 +748,8 @@ func (m *home) dispatchKeyAction(msg tea.KeyMsg) (mod tea.Model, cmd tea.Cmd) {
 		return m.handleStateSelectHandoffResolve(msg)
 	case stateFilterRail:
 		return m.handleStateFilterRail(msg)
+	case stateAnswerQuestion:
+		return m.handleStateAnswerQuestion(msg)
 	case stateSelectBackend:
 		return m.pinningNamingNotice(func() (tea.Model, tea.Cmd) { return m.handleStateSelectBackend(msg) })
 	case stateSelectAccount:
