@@ -7,11 +7,11 @@ import (
 	"github.com/sachiniyer/agent-factory/session/tmux"
 )
 
-// ClaudeRefusedSinceLastPrompt reports whether the session's Claude transcript
-// recorded a usage-limit refusal for the wall the pane shows AFTER the row's
-// latest prompt attempt (#8473). Such a refusal is the provider turning down
-// the prompt af just delivered: the banner it printed is a fresh emission of
-// the wall, whatever the pane anchor says.
+// ClaudeRefusedSinceLastPrompt reports whether the session's own Claude
+// transcript recorded a NEW usage-limit refusal for the wall the pane shows —
+// one the row has not already accounted for (#8473). Such a refusal is the
+// provider turning down a prompt delivered after the recorded wall: the banner
+// it printed is a fresh emission of the wall, whatever the pane anchor says.
 //
 // The pane anchor cannot say so on its own. A limited pane that keeps
 // receiving the same prompt and printing the same banner settles into a
@@ -20,27 +20,46 @@ import (
 // count and the same reset phrase. The residue gate built for a banner left
 // over after its wall ended (#6959) then reads every new refusal as that
 // leftover, so the row settles Ready and every later delivery goes into the
-// limited pane. The transcript tells the two apart: a leftover banner gained
-// no refusal record after the send that moved past it (a resume that landed,
-// or usage credits the user bought), while a refused prompt always leaves
-// one behind.
+// limited pane.
 //
-// banner is the sighting's matched banner text (LimitSighting.BannerText); it
-// scopes the record the same way ClaudeActiveLimitReset does. Returns false
-// for a row that has never attempted a prompt, a non-claude session, or no
-// transcript access at all — the pane-only verdict then stands unchanged.
+// A refusal counts as new only when all of these hold, so the verdict can
+// never turn real residue into a park:
+//   - it is in the session's OWN conversation file. A sibling session in the
+//     same repo writes to the same project directory, and its refusal proves
+//     nothing about this row's prompt; with no captured conversation id there
+//     is no attributable transcript and the answer is false.
+//   - it was recorded after the row's latest prompt attempt — a prompt the
+//     provider accepted (a resume that landed, usage credits bought) leaves no
+//     refusal behind it.
+//   - it claims a reset still in the future AND later than the reset the
+//     row's recorded wall carries. The refusal that caused the recorded wall
+//     can itself postdate the last prompt (an incoming swap runtime refused
+//     before its mission was delivered); once that wall's reset has passed,
+//     its own refusal names a reset that has passed too, and the wall retires
+//     instead of re-parking on its own evidence (#8473 review).
+//
+// banner is the sighting's matched banner text (LimitSighting.BannerText).
+// now is the caller's clock: a record stamped after it is not yet evidence.
 func (i *Instance) ClaudeRefusedSinceLastPrompt(now time.Time, banner string) bool {
 	if i.ResolvedAgent() != tmux.ProgramClaude {
 		return false
 	}
 	i.mu.RLock()
 	attemptAt := i.lastPromptAttemptAt
+	wallReset := i.lastLimitWall.resetAt
+	if i.liveness == LiveLimitReached && i.limitResetAt.After(wallReset) {
+		wallReset = i.limitResetAt
+	}
 	i.mu.RUnlock()
 	if attemptAt.IsZero() {
 		return false
 	}
-	claim, ok := i.claudeLimitClaimForBanner(now, banner)
-	return ok && claim.verdict == quota.ClaudeLimitParsed && claim.record.RecordedAt.After(attemptAt)
+	claim, ok := i.claudeLimitClaimForBanner(now, banner, true)
+	if !ok || claim.verdict != quota.ClaudeLimitParsed || claim.record.ResetsAt == nil {
+		return false
+	}
+	resetsAt := *claim.record.ResetsAt
+	return claim.record.RecordedAt.After(attemptAt) && resetsAt.After(now) && resetsAt.After(wallReset)
 }
 
 // LimitSightingIsResidue is the residue verdict the daemon poll and the

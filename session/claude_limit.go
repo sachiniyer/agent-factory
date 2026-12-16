@@ -74,7 +74,7 @@ const claudeLimitTailBytes = 512 * 1024
 // record overriding a weekly wall — is never this wall's). When nothing
 // proves the candidate is the one on screen the pane parse stands instead.
 func (i *Instance) ClaudeActiveLimitReset(now time.Time, banner string) (time.Time, bool) {
-	claim, ok := i.claudeLimitClaimForBanner(now, banner)
+	claim, ok := i.claudeLimitClaimForBanner(now, banner, false)
 	if !ok || claim.verdict != quota.ClaudeLimitParsed || claim.record.ResetsAt == nil {
 		return time.Time{}, false
 	}
@@ -99,7 +99,14 @@ func (i *Instance) ClaudeActiveLimitReset(now time.Time, banner string) (time.Ti
 // conversation file when its id is known, else a record whose display text
 // carries the banner. ok=false when nothing can prove a candidate is that
 // wall — no transcript access, or neither a conversation id nor banner text.
-func (i *Instance) claudeLimitClaimForBanner(now time.Time, banner string) (claudeLimitClaim, bool) {
+//
+// ownOnly restricts the answer to the session's own conversation file and
+// refuses outright when its id is unknown. A banner-text match across the
+// launch project can establish the account's reset — every conversation on
+// one account shares the wall — but not that THIS session's prompt was the
+// one refused: a sibling session in the same repo writes to the same
+// project directory (#8473 review).
+func (i *Instance) claudeLimitClaimForBanner(now time.Time, banner string, ownOnly bool) (claudeLimitClaim, bool) {
 	configDir, dirs, err := i.ClaudeRunTranscriptDirs()
 	if err != nil {
 		return claudeLimitClaim{}, false
@@ -110,6 +117,9 @@ func (i *Instance) claudeLimitClaimForBanner(now time.Time, banner string) (clau
 		// The conversation id IS the transcript's file name — and the regex
 		// confines it to uuid characters, so it can never escape the dir.
 		convID = conv.ID
+	}
+	if ownOnly && convID == "" {
+		return claudeLimitClaim{}, false
 	}
 	banner = claudeLimitNormText(banner)
 	if convID == "" && banner == "" {

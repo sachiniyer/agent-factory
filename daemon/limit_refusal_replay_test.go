@@ -64,13 +64,23 @@ func appendWeeklyRefusal(t *testing.T, path string, recordedAt, resetsAt time.Ti
 // and settle Ready, which let every later delivery go into the limited pane.
 // The control at the end is #6959's residue case: a delivered prompt Claude
 // did NOT refuse (the limit really lifted) leaves the old banner as residue.
-func TestPollParksEachRepeatedWeeklyRefusalAfterADeliveredPrompt(t *testing.T) {
+const (
+	replayOwnConvID     = "28e1b947-ba23-4588-988b-3c688b6f241c"
+	replaySiblingConvID = "11111111-2222-3333-4444-555555555555"
+)
+
+// newWeeklyRefusalReplay builds an auto-resume manager whose claude session
+// is parked on weeklyRefusalPane's wall with a reset that has passed, and
+// whose Claude transcripts live in a temp config dir under the project
+// directory Claude derives from the session's worktree. bindOwn records the
+// session's own conversation id — the only transcript whose refusals are
+// attributable to it. It returns the project directory transcripts go in.
+func newWeeklyRefusalReplay(t *testing.T, bindOwn bool) (*Manager, *session.Instance, *limitResumeBackend, func(time.Duration), string) {
+	t.Helper()
 	advance := withFrozenClock(t)
 	base := nowFunc()
 	manager, _, inst, backend := newAutoResumeManager(t, "", true, "nightly release check", base.Add(-time.Hour))
 
-	// The session's Claude transcripts live under a temp config dir, in the
-	// project directory Claude derives from the session's worktree.
 	t.Setenv("CLAUDE_CONFIG_DIR", t.TempDir())
 	gw, err := sessiongit.NewGitWorktreeFromStorage(inst.Path, t.TempDir(), inst.Title, "limited", "", false, true)
 	if err != nil {
@@ -84,7 +94,14 @@ func TestPollParksEachRepeatedWeeklyRefusalAfterADeliveredPrompt(t *testing.T) {
 	if err := os.MkdirAll(dirs[0], 0o755); err != nil {
 		t.Fatal(err)
 	}
-	transcript := filepath.Join(dirs[0], "28e1b947-ba23-4588-988b-3c688b6f241c.jsonl")
+	if bindOwn {
+		if err := os.WriteFile(filepath.Join(dirs[0], replayOwnConvID+".jsonl"), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if !inst.SetAgentConversation(session.AgentConversationData{Agent: "claude", ID: replayOwnConvID}) {
+			t.Fatal("the fixture must bind the session's own conversation id")
+		}
+	}
 
 	sighting := manager.limitDetector.Load().Sight(weeklyRefusalPane, inst.ResolvedAgent(), nowFunc())
 	if !sighting.Hit || sighting.BannerText != "You've hit your weekly limit" {
@@ -94,8 +111,13 @@ func TestPollParksEachRepeatedWeeklyRefusalAfterADeliveredPrompt(t *testing.T) {
 	// has passed — the resume that answers it is the first delivered prompt.
 	inst.SetLimitReachedAtEvidence(base.Add(-time.Hour), sighting.Evidence,
 		session.LimitBanner{Prefix: sighting.BannerPrefix, Count: sighting.BannerCount}, false)
+	return manager, inst, backend, advance, dirs[0]
+}
 
-	resetAt := base.Add(-time.Hour)
+func TestPollParksEachRepeatedWeeklyRefusalAfterADeliveredPrompt(t *testing.T) {
+	manager, inst, backend, advance, project := newWeeklyRefusalReplay(t, true)
+	transcript := filepath.Join(project, replayOwnConvID+".jsonl")
+	resetAt, _ := inst.LimitResetAt()
 	for cycle := 1; cycle <= 3; cycle++ {
 		// Past reset+grace the scheduler delivers the prompt and clears the wall.
 		advance(resetAt.Sub(nowFunc()) + limitResumeGrace + time.Second)
@@ -144,5 +166,43 @@ func TestPollParksEachRepeatedWeeklyRefusalAfterADeliveredPrompt(t *testing.T) {
 	}
 	if got := inst.GetLiveness(); got != session.LiveReady {
 		t.Fatalf("control: liveness = %v, want ready", got)
+	}
+}
+
+// TestPollIgnoresASiblingSessionsWeeklyRefusal is #8473 review finding 2:
+// two Claude sessions in one repo write their transcripts into the same
+// project directory. Only the sibling's prompt was refused; this session's
+// delivered prompt went through, so its old banner is residue. A refusal this
+// session cannot attribute to its own conversation must not park it.
+func TestPollIgnoresASiblingSessionsWeeklyRefusal(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		bindOwn bool
+	}{
+		{"own conversation bound, only the sibling refused", true},
+		{"no conversation captured, only the sibling refused", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			manager, inst, backend, advance, project := newWeeklyRefusalReplay(t, tc.bindOwn)
+			resetAt, _ := inst.LimitResetAt()
+
+			advance(resetAt.Sub(nowFunc()) + limitResumeGrace + time.Second)
+			manager.ResumeLimitedSessions()
+			if _, _, prompts := backend.snapshot(); len(prompts) != 1 {
+				t.Fatalf("want 1 delivered prompt, got %v", prompts)
+			}
+			appendWeeklyRefusal(t, filepath.Join(project, replaySiblingConvID+".jsonl"),
+				nowFunc().Add(time.Second), nowFunc().Add(time.Hour))
+			advance(2 * time.Second)
+
+			_, epoch := inst.InFlightOpAndEpoch()
+			manager.resolveIdleLiveness(inst, weeklyRefusalPane, epoch)
+			if inst.LimitReached() {
+				t.Fatal("a sibling session's refusal must not park this session")
+			}
+			if got := inst.GetLiveness(); got != session.LiveReady {
+				t.Fatalf("liveness = %v, want ready", got)
+			}
+		})
 	}
 }
