@@ -2,6 +2,7 @@ package app
 
 import (
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -255,4 +256,24 @@ func TestDismissOnQuestionRowLeavesTheQuestionOpen(t *testing.T) {
 	require.True(t, done.question)
 	_, _ = h.Update(done)
 	require.Equal(t, "Attention dismissed on 'worker' · the question stays open · i answers it", statusNoticeText(h))
+}
+
+// TestAnswerRefusalTextKeepsTheReason pins the form's wording: only an empty
+// answer gets the "how to answer here" sentence; a too-long free text keeps
+// the daemon's own reason rather than being told to pick an option.
+func TestAnswerRefusalTextKeepsTheReason(t *testing.T) {
+	q := openQuestion("q-1", "worker", false, true)
+	payload := mail.QuestionPayload{Question: q.Question, Options: q.Options, AllowOther: true}
+
+	empty := mail.AnswerPayload{}
+	err := mail.ValidateAnswer(payload, &empty)
+	require.Error(t, err)
+	require.Equal(t, "Type an answer on the Other line, or pick an option.", answerRefusalText(err, q, true))
+
+	long := mail.AnswerPayload{Text: strings.Repeat("x", mail.MaxAnswerTextRunes+1)}
+	err = mail.ValidateAnswer(payload, &long)
+	require.Error(t, err)
+	got := answerRefusalText(err, q, false)
+	require.Contains(t, got, "the limit is 2000")
+	require.NotContains(t, got, "Other line")
 }

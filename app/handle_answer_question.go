@@ -189,7 +189,7 @@ func (m *home) handleStateAnswerQuestion(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	}
 	answer := mail.AnswerPayload{Choices: choices, Text: text}
 	if err := mail.ValidateAnswer(payload, &answer); err != nil {
-		m.answerOverlay.Reopen(answerRefusalText(err, q))
+		m.answerOverlay.Reopen(answerRefusalText(err, q, len(choices) == 0 && strings.TrimSpace(text) == ""))
 		return m, nil
 	}
 	target := m.answerTarget
@@ -203,20 +203,28 @@ func (m *home) closeAnswerOverlay() {
 	m.menu.SetState(ui.StateDefault)
 }
 
-// answerRefusalText turns a local validation refusal into the form's words:
-// the CLI's flag names mean nothing in the overlay.
-func answerRefusalText(err error, q daemon.QuestionView) string {
-	switch {
-	case !errors.Is(err, mail.ErrInvalidAnswer):
+// answerRefusalText turns a local validation refusal into the form's words.
+// An empty answer — the one a form can easily send — says how to give one
+// here, since the daemon's wording names the CLI's flags; any other refusal
+// (a free text over the length limit) keeps the daemon's own reason.
+func answerRefusalText(err error, q daemon.QuestionView, empty bool) string {
+	if !errors.Is(err, mail.ErrInvalidAnswer) {
 		return err.Error()
-	case q.Multi && q.AllowOther:
-		return "Check an option with space, or type an answer on the Other line."
-	case q.Multi:
-		return "Check at least one option with space."
-	case q.AllowOther:
-		return "Type an answer on the Other line, or pick an option."
+	}
+	if empty {
+		switch {
+		case q.Multi && q.AllowOther:
+			return "Check an option with space, or type an answer on the Other line."
+		case q.Multi:
+			return "Check at least one option with space."
+		case q.AllowOther:
+			return "Type an answer on the Other line, or pick an option."
+		}
 	}
 	msg := strings.TrimPrefix(err.Error(), mail.ErrInvalidAnswer.Error()+": ")
+	if msg == "" {
+		return err.Error()
+	}
 	return strings.ToUpper(msg[:1]) + msg[1:] + "."
 }
 
