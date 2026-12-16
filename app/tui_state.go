@@ -140,6 +140,10 @@ func (m *home) restoreTUISelection(state config.TUIRepoViewState) {
 	m.sidebar.SelectInstance(inst)
 	m.store.SetActiveTab(tab)
 	m.menu.SetInstance(inst)
+	// The pane-focus `s` hint follows the store's selection (what handleOpenPane
+	// resolves), not the row-target the restore just set; after SelectInstance's
+	// pushSelection the store holds inst, so feed it here too.
+	m.menu.SetOpenPaneTarget(m.store.GetSelectedInstance())
 	m.sidebar.SelectTabRow(inst.Title, tab)
 }
 
@@ -173,6 +177,9 @@ func (m *home) reconcileRestoredSelectionWithWorkspace() {
 	m.sidebar.SelectInstance(inst)
 	m.store.SetActiveTab(tab)
 	m.menu.SetInstance(inst)
+	// See restoreTUISelection: feed the store's selected instance so the
+	// pane-focus `s` hint matches what handleOpenPane resolves post-restore.
+	m.menu.SetOpenPaneTarget(m.store.GetSelectedInstance())
 	m.sidebar.SelectTabRow(inst.Title, tab)
 }
 

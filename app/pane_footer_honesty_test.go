@@ -6,6 +6,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/sachiniyer/agent-factory/ui"
 	"github.com/sachiniyer/agent-factory/ui/layout"
 )
 
@@ -101,4 +102,55 @@ func TestPaneFocusFooterDegradesToTreeWhenNoPaneDrawn(t *testing.T) {
 		"with no pane drawn the footer must not advertise the pane-only `x` verb")
 	assert.Contains(t, out, "help", "the tree/global hints survive the degrade")
 	assert.Contains(t, out, "quit")
+}
+
+// TestPaneFocusFooterKeepsOpenPaneWhenCursorRestsOnHeader is the regression the
+// review on this PR named. `s` resolves the store's selected instance
+// (handleOpenPane), not the tree's row-scoped target — so after selecting a
+// live session and moving the sidebar cursor onto a section header, the gate
+// must still advertise `s` from the pane-focus footer: RowVerbTarget (and so
+// m.instance) returns nil for a live binding on a header, but the store RETAINS
+// the selection and `s` still opens or focuses it. The earlier gate read
+// m.instance, hiding a working affordance after ordinary navigation; this pins
+// that the gate now follows the store selection instead.
+func TestPaneFocusFooterKeepsOpenPaneWhenCursorRestsOnHeader(t *testing.T) {
+	h := newTestHome(t)
+	inst := instanceWithFakeBackend(t, "alpha")
+	h.store.AddInstance(inst)
+	h.sidebar.SetSelectedInstance(0)
+	require.Same(t, inst, h.store.GetSelectedInstance(),
+		"precondition: the store's display selection is the live instance")
+	_ = h.selectionChanged()
+	resizeHome(h, 200, 40)
+	h.menu.SetSize(200, 1)
+
+	// Open + focus alpha's pane via `s` from the tree (the dispatch path), so
+	// the focus ring — and the menu's focus region — lands on the pane.
+	pressKey(t, h, "s")
+	require.True(t, layout.IsPaneRegion(h.ring.Active()), "the opened pane takes focus")
+	require.NotEmpty(t, h.visiblePanes, "a pane is drawn")
+	require.Contains(t, h.menu.String(), "hide pane",
+		"a drawn focused pane advertises the pane verb set")
+
+	// Tour the sidebar onto the Instances header — exactly the ordinary
+	// navigation the review flagged. A live binding is deliberately NOT adopted
+	// onto a header (TestSidebar_RowVerbTarget_LiveBindingNotAdopted), so the
+	// tree's row target is nil while the store keeps the live session `s`
+	// resolves. selectionChanged re-syncs the menu off that divergence.
+	h.sidebar.ClickHeaderKind(ui.SectionInstances)
+	require.Nil(t, h.sidebar.RowVerbTarget(),
+		"RowVerbTarget must be nil for a live binding on a header — the divergence")
+	require.Same(t, inst, h.store.GetSelectedInstance(),
+		"the store keeps the live selection `s` resolves while the cursor tours a header")
+	_ = h.selectionChanged()
+
+	// The honest fix: the pane-focus footer advertises `s` because the store's
+	// selection is live — even though m.instance is nil on the header — and
+	// Enter/o/x stay advertised on the focused pane's own binding.
+	out := h.menu.String()
+	assert.Contains(t, out, "open pane",
+		"a focused pane with a live STORE selection must advertise `s` even while the cursor rests on a header")
+	for _, keep := range []string{"interact", "attach", "hide pane"} {
+		assert.Contains(t, out, keep, "the focused pane's own verbs (Enter/o/x) must stay advertised")
+	}
 }

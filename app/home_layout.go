@@ -115,6 +115,10 @@ func (m *home) relayout() {
 	// rests on one, else the on-screen ▾-marked resting row its section
 	// header adopts — the value selectionChanged writes in both branches.
 	m.menu.SetInstance(m.sidebar.RowVerbTarget())
+	// Keep the pane-focus `s` hint's store-selection target current before the
+	// relayout's SetInstance-triggered rebuild reads it: the relayout does not
+	// change the selection, so the value selectionChanged last wrote still holds.
+	m.menu.SetOpenPaneTarget(m.store.GetSelectedInstance())
 	visible := make(map[int]bool, len(m.visiblePanes))
 	for i, p := range m.visiblePanes {
 		visible[p.ID()] = true

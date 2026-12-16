@@ -51,6 +51,21 @@ type Menu struct {
 	state         MenuState
 	instance      *session.Instance
 
+	// openPaneTarget is the instance the selection-scoped `s` open-pane verb
+	// actually resolves — i.e. the store's selected instance (handleOpenPane in
+	// app/handle_panes.go reads m.store.GetSelectedInstance, not m.instance).
+	// It is kept separate from m.instance, which is the tree's row-scoped target
+	// fed by sidebar.RowVerbTarget: on a section header RowVerbTarget returns nil
+	// for a LIVE binding (headers carry no live-row verbs and the panes
+	// legitimately keep showing that selection), but the store retains the
+	// selection and `s` still opens or focuses it. Gating the pane-focus `s`
+	// hint on m.instance alone would therefore hide a working affordance after
+	// ordinary navigation (cursor resting on a header with a live session still
+	// selected); this field carries the store-selection availability the hint
+	// needs. A nil value (cold start, #1099) hides `s`, matching the cold-start
+	// honesty fix.
+	openPaneTarget *session.Instance
+
 	// dropOrder is the hint-shedding priority String() applies when the row
 	// is wider than the bar. Every option set uses the shared hintDropOrder
 	// except the compact resting-row menu, whose primary verb (restore) must
@@ -219,6 +234,18 @@ func (m *Menu) SetInstance(instance *session.Instance) {
 			m.state = StateEmpty
 		}
 	}
+	m.updateOptions()
+}
+
+// SetOpenPaneTarget feeds the instance the selection-scoped `s` open-pane verb
+// resolves — the store's selected instance — kept separate from the tree's
+// row-scoped target (m.instance, fed by sidebar.RowVerbTarget). The two diverge
+// while the cursor rests on a section header with a live binding, where
+// RowVerbTarget returns nil but the store keeps the selection and `s` still opens
+// it; the pane-focus `s` hint follows this field so it never hides a working
+// affordance after ordinary navigation.
+func (m *Menu) SetOpenPaneTarget(inst *session.Instance) {
+	m.openPaneTarget = inst
 	m.updateOptions()
 }
 
@@ -571,24 +598,34 @@ func (m *Menu) addInstanceOptions() {
 // key that cannot fire from the state it is shown in, so the pane-focus pane
 // group gates `s` on a resolvable, openable target.
 //
-// The predicate mirrors addInstanceOptions — the single source of truth for
-// whether the instance row advertises `s` — so the two footers can never
-// disagree about the same selection: a live row offers `s` (LifecycleAction
-// Archive, the full menu path); a lost/dead resting row offers it too (#5260,
-// its fallback pane surface still renders); an archived row does not (its
-// tmux/worktree are torn down — pruneDeadPanes reaps any pane bound to it); and
-// a row with no lifecycle action (unreachable, startup-unknown, mid-op, id-less
-// — the compact None menu) never did, because handleOpenPane fences an in-flight
-// row and an unconfirmed binding has nothing sound to open.
+// The predicate consults m.openPaneTarget — the instance `s` actually resolves
+// (the store's selected instance) — NOT the tree's row-scoped m.instance. The
+// two diverge while the cursor rests on a section header: RowVerbTarget (and so
+// m.instance) returns nil for a LIVE binding there (headers carry no live-row
+// verbs; the panes legitimately keep showing that selection), but the store
+// retains the selection and `s` still opens or focuses it. Reading m.instance
+// here would hide that working affordance after ordinary navigation, so the
+// hint is gated on the store-selection availability instead.
+//
+// The LifecycleAction cases mirror addInstanceOptions — the single source of
+// truth for whether the instance row advertises `s` — applied to the store's
+// selection, so the two footers can never disagree about it: a live selection
+// offers `s` (LifecycleAction Archive, the full menu path); a lost/dead resting
+// selection offers it too (#5260, its fallback pane surface still renders); an
+// archived selection does not (its tmux/worktree are torn down — pruneDeadPanes
+// reaps any pane bound to it); and a selection with no lifecycle action
+// (unreachable, startup-unknown, mid-op, id-less — the compact None menu) never
+// did, because handleOpenPane fences an in-flight row and an unconfirmed binding
+// has nothing sound to open.
 func (m *Menu) openPaneAdvertised() bool {
-	if m.instance == nil {
+	if m.openPaneTarget == nil {
 		return false
 	}
-	switch m.instance.LifecycleAction() {
+	switch m.openPaneTarget.LifecycleAction() {
 	case session.LifecycleActionNone:
 		return false
 	case session.LifecycleActionRestore:
-		return !m.instance.IsArchived()
+		return !m.openPaneTarget.IsArchived()
 	default:
 		return true
 	}
