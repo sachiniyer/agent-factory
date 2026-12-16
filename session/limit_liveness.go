@@ -29,6 +29,13 @@ type LimitBanner struct {
 	// read carried no anchor (a path that observed no pane, like a legacy or
 	// mirrored park), in which case nothing about position can be proven.
 	Count int
+	// FreshRefusal marks a sighting the session's own transcript proved is a
+	// NEW refusal renewing the recorded wall (Instance.LimitSightingIsResidue,
+	// #8473): the readiness wait sets it on its LimitReachedError so the park
+	// that consumes the error takes the refusal's own claim instead of
+	// borrowing the recorded wall's spent reset and send tombstone. It is a
+	// property of this one sighting, never part of the wall's stored identity.
+	FreshRefusal bool
 }
 
 // RecordedLimitWallExpired reports whether the sighted banner is the row's own
@@ -153,7 +160,7 @@ func (i *Instance) setLimitReachedAtEpoch(resetAt time.Time, evidence string, ba
 		if resetAt.IsZero() && evidence == "" {
 			return i.applyDegradedResightLocked(banner)
 		}
-		if evidence == i.limitResetEvidence &&
+		if !freshRefusal && !banner.FreshRefusal && evidence == i.limitResetEvidence &&
 			i.limitWallRuntimeCurrentLocked(i.limitWallRuntimePID, i.limitWallRuntimeStartID, i.limitWallRuntimeGen) &&
 			!(i.limitBannerCount > 0 && banner.Count > i.limitBannerCount) {
 			// Already parked on the SAME wall claim — a re-read of an
@@ -319,6 +326,7 @@ func (i *Instance) setLimitReachedLocked(resetAt time.Time, evidence string, ban
 	if i.inFlightOp != OpNone {
 		return false
 	}
+	freshRefusal = freshRefusal || banner.FreshRefusal
 	agent := i.currentAgentNameLocked()
 	if i.liveness != LiveLimitReached && !freshRefusal &&
 		i.limitWallResidueLocked(banner, evidence, instanceNow(), freshRuntime) {
@@ -454,7 +462,9 @@ func (i *Instance) setLimitReachedLocked(resetAt time.Time, evidence string, ban
 // landed, so the scheduler can tell "the row is parked waiting for the wall"
 // from "the row already sent past this wall" (#6972 item 4).
 func (i *Instance) originalLimitResetLocked(agent string, resetAt time.Time, evidence string, banner LimitBanner, parked, freshEvidence bool, sightedAt, ordSightedAt time.Time) (time.Time, string, bool) {
-	if freshEvidence {
+	if freshEvidence || banner.FreshRefusal {
+		// A fresh refusal (#8473) is a new emission of the wall: it parks on
+		// its own claim, never the recorded one's spent reset or tombstone.
 		return resetAt, evidence, false
 	}
 	if parked && i.limitAgent == agent && i.limitAccount == i.Account &&

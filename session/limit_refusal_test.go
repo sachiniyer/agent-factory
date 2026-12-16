@@ -129,3 +129,35 @@ func TestClaudeRefusedSinceLastPrompt(t *testing.T) {
 			"the wall's own refusal names the wall's own reset; it is not a later one")
 	})
 }
+
+// TestParkAccountSwapAtLimitTakesAFreshRefusalsReset is #8518's Codex finding
+// on the swap consumers of a readiness error (#8473): an incoming replacement
+// parked on a wall whose reset has passed, re-sighting the identical banner
+// that a NEW refusal printed, must take that refusal's reset — not borrow the
+// spent claim as the parked re-read of its own banner, which would retry the
+// swap against a deadline that has already passed.
+func TestParkAccountSwapAtLimitTakesAFreshRefusalsReset(t *testing.T) {
+	now := time.Date(2026, 12, 15, 10, 0, 0, 0, time.UTC)
+	spent := now.Add(-10 * time.Minute)
+	fresh := now.Add(5 * time.Hour)
+	defer freezeInstanceNow(now)()
+
+	t.Run("the fresh refusal's reset stands", func(t *testing.T) {
+		inst := automaticAccountSwapLimitInstance("personal")
+		require.NoError(t, inst.ParkAutomaticAccountSwapAtLimit(spent, clockResetEvidence, staleBanner, false))
+		renewed := staleBanner
+		renewed.FreshRefusal = true
+		require.NoError(t, inst.ParkAutomaticAccountSwapAtLimit(fresh, clockResetEvidence, renewed, false))
+		requireParkedReset(t, inst, fresh)
+		require.False(t, inst.LimitWallPromptSent(), "a fresh refusal carries no send tombstone")
+		require.False(t, inst.LimitBannerAnchor().FreshRefusal,
+			"the flag belongs to the sighting, never the stored wall")
+	})
+
+	t.Run("without the flag the same sighting is the parked re-read", func(t *testing.T) {
+		inst := automaticAccountSwapLimitInstance("personal")
+		require.NoError(t, inst.ParkAutomaticAccountSwapAtLimit(spent, clockResetEvidence, staleBanner, false))
+		require.NoError(t, inst.ParkAutomaticAccountSwapAtLimit(fresh, clockResetEvidence, staleBanner, false))
+		requireParkedReset(t, inst, spent)
+	})
+}

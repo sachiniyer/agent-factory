@@ -765,7 +765,7 @@ func (m *Manager) settleReplacementRuntime(
 		// no-op rather than re-stamping the wall's instant (#6880); launched is
 		// the fresh-runtime bit — a wall out of a pane this attempt spawned is
 		// always a new sighting.
-		banner := session.LimitBanner{Prefix: limitErr.BannerPrefix, Count: limitErr.BannerCount}
+		banner := limitBannerOf(limitErr)
 		var parkErr error
 		if swap.manual {
 			m.accountLimitMu.Lock()
