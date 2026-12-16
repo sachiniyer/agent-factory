@@ -178,6 +178,17 @@ func TestSandboxScope_NoResponseCarriesTheDaemonHostLayout(t *testing.T) {
 			`{"type":"bogus"}`,
 			`{"type":"done","session_id":"` + f.other.ID + `","repo_id":"` + f.repoB + `"}`,
 		},
+		// Questions (#8448): the bound session asks and answers as itself.
+		"/v1/AskQuestion": {
+			`{"question":"q?","options":[{"label":"a"},{"label":"b"}]}`,
+			`{"to":"peer","question":"q?","options":[{"label":"a"}]}`,
+			`{"to":"foreign","question":"q?","options":[{"label":"a"}]}`,
+			`{"to":"` + otherPath + `","question":"q?","options":[{"label":"a"}]}`,
+			`{"question":"q?","options":[{"label":"a"}],"session_id":"` + f.other.ID + `","repo_id":"` + f.repoB + `"}`,
+		},
+		"/v1/GetQuestion":    {`{"id":"no-such-id"}`, `{"id":"no-such-id","session_id":"` + f.other.ID + `"}`},
+		"/v1/ListQuestions":  {`{}`, `{"state":"all"}`, `{"all_projects":true}`, `{"state":"` + otherPath + `"}`},
+		"/v1/AnswerQuestion": {`{"id":"no-such-id","text":"t"}`, `{"id":"no-such-id","choices":["a"],"session_id":"` + f.other.ID + `"}`},
 	}
 
 	// Completeness: a route admitted to the scope without a row here fails, so the
@@ -338,6 +349,10 @@ var requestTypes = map[string]reflect.Type{
 	"/v1/ListMail":               reflect.TypeFor[ListMailRequest](),
 	"/v1/GetMail":                reflect.TypeFor[GetMailRequest](),
 	"/v1/FinishDispatch":         reflect.TypeFor[FinishDispatchRequest](),
+	"/v1/AskQuestion":            reflect.TypeFor[AskQuestionRequest](),
+	"/v1/GetQuestion":            reflect.TypeFor[GetQuestionRequest](),
+	"/v1/ListQuestions":          reflect.TypeFor[ListQuestionsRequest](),
+	"/v1/AnswerQuestion":         reflect.TypeFor[AnswerQuestionRequest](),
 }
 
 // stringFieldPaths lists the JSON path of every settable string field of t,
@@ -461,6 +476,11 @@ func TestSandboxScope_ResponsesDoNotDependOnCallerInputMembership(t *testing.T) 
 		"/v1/ListMail":       {{"empty", map[string]any{}}},
 		"/v1/GetMail":        {{"missing id", map[string]any{"id": "no-such-id"}}},
 		"/v1/FinishDispatch": {{"done", map[string]any{"type": "done"}}},
+		"/v1/AskQuestion": {{"to human", map[string]any{
+			"question": "q?", "options": []any{map[string]any{"label": "a"}}}}},
+		"/v1/GetQuestion":    {{"missing id", map[string]any{"id": "no-such-id"}}},
+		"/v1/ListQuestions":  {{"empty", map[string]any{}}},
+		"/v1/AnswerQuestion": {{"missing id", map[string]any{"id": "no-such-id", "text": "t"}}},
 	}
 	for _, host := range []string{"", "h1"} {
 		for _, backend := range []string{"", "ssh", "local", "docker", "sandbox"} {

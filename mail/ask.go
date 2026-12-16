@@ -39,7 +39,7 @@ const (
 	MinQuestionOptions   = 1
 	MaxQuestionOptions   = 8
 	MaxQuestionTextRunes = 1000
-	MaxQuestionHeader    = 40
+	MaxQuestionHeader    = 40 // longer headers are cut to this, ending in …
 	MaxOptionLabelRunes  = 80
 	MaxOptionDescRunes   = 300
 	MaxAnswerTextRunes   = 2000
@@ -101,8 +101,14 @@ func ValidateQuestion(q *QuestionPayload) error {
 	if hasControlExceptNewline(q.Question) {
 		return fmt.Errorf("%w: the question contains control characters (only newlines and tabs are allowed)", ErrInvalidQuestion)
 	}
-	if err := singleLineField("header", q.Header, MaxQuestionHeader); err != nil {
-		return err
+	// The header is a chip, not content: a long one is cut to fit rather
+	// than refused, so an agent's slightly-too-long chip never costs it the
+	// question.
+	if strings.IndexFunc(q.Header, unicode.IsControl) >= 0 {
+		return fmt.Errorf("%w: the header must be a single line with no control characters", ErrInvalidQuestion)
+	}
+	if r := []rune(q.Header); len(r) > MaxQuestionHeader {
+		q.Header = strings.TrimSpace(string(r[:MaxQuestionHeader-1])) + "…"
 	}
 	if n := len(q.Options); n < MinQuestionOptions || n > MaxQuestionOptions {
 		return fmt.Errorf("%w: a question takes %d to %d options, got %d", ErrInvalidQuestion, MinQuestionOptions, MaxQuestionOptions, n)

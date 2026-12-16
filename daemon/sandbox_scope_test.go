@@ -32,10 +32,12 @@ import (
 // (accounts, config, the project registry, proposals, daemon state).
 func TestSandboxScopeTableIsPinned(t *testing.T) {
 	want := []string{
-		"/v1/AddTask", "/v1/ArchiveSession", "/v1/CheckMail", "/v1/CloseTab", "/v1/ConfirmHandoffDelivery",
+		"/v1/AddTask", "/v1/AnswerQuestion", "/v1/ArchiveSession", "/v1/AskQuestion", "/v1/CheckMail",
+		"/v1/CloseTab", "/v1/ConfirmHandoffDelivery",
 		"/v1/CreateSession", "/v1/CreateTab", "/v1/DeliverPrompt", "/v1/FinishDispatch", "/v1/GetMail",
+		"/v1/GetQuestion",
 		"/v1/GitCredential", "/v1/HandoffSession", "/v1/HandoffSessionV2", "/v1/KillSession", "/v1/ListBackends",
-		"/v1/ListMail", "/v1/ListOnComplete", "/v1/ListPrograms", "/v1/ListTasks", "/v1/PreviewSession",
+		"/v1/ListMail", "/v1/ListOnComplete", "/v1/ListPrograms", "/v1/ListQuestions", "/v1/ListTasks", "/v1/PreviewSession",
 		"/v1/PruneSessions", "/v1/RemoveTask", "/v1/RenameTab", "/v1/ReorderTab", "/v1/RestartTask",
 		"/v1/RestoreArchived", "/v1/RestoreSession", "/v1/ResumeFromLimit", "/v1/SendMail", "/v1/SendPrompt",
 		"/v1/SetAttention", "/v1/SetConversation", "/v1/Snapshot", "/v1/SuggestSessionName", "/v1/TriggerTask",
@@ -265,6 +267,10 @@ func TestSandboxScope_SnapshotResolvesPendingCallerAndFlagsGone(t *testing.T) {
 		"list mail":         {"/v1/ListMail", `{}`},
 		"get mail":          {"/v1/GetMail", `{"id":"x"}`},
 		"finish a dispatch": {"/v1/FinishDispatch", `{"type":"done"}`},
+		"ask a question":    {"/v1/AskQuestion", `{"question":"q","options":[{"label":"a"}]}`},
+		"get a question":    {"/v1/GetQuestion", `{"id":"x"}`},
+		"list questions":    {"/v1/ListQuestions", `{}`},
+		"answer a question": {"/v1/AnswerQuestion", `{"id":"x","text":"t"}`},
 	} {
 		code, out := f.call(t, pendingSecret, tc[0], tc[1])
 		assert.Containsf(t, out, scopeRefusal,

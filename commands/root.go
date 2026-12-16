@@ -445,6 +445,7 @@ func init() {
 	rootCmd.AddCommand(api.ProjectsCmd)
 	rootCmd.AddCommand(api.ProposalCmd)
 	rootCmd.AddCommand(api.MailCmd)
+	rootCmd.AddCommand(api.AskCmd)
 	rootCmd.AddCommand(api.APICmd)
 }
 

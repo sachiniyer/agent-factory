@@ -206,7 +206,7 @@ var callMailRoute = func(method string, req, resp any) error {
 	if apiclient.IsRemoteTarget() {
 		return remoteMailCall(method, req, resp)
 	}
-	if method != "CheckMail" {
+	if !mailRouteWaits(method, req) {
 		return daemon.CallMail(method, req, resp)
 	}
 	if err := daemon.EnsureDaemon(); err != nil {
@@ -239,6 +239,18 @@ var callMailRoute = func(method string, req, resp any) error {
 	}
 }
 
+// mailRouteWaits reports whether a call can hold its handler for minutes —
+// CheckMail always may, and a GetQuestion with a wait (`af ask wait`) does —
+// so it must ride the HTTP socket, whose handler context dies with the
+// connection, rather than the uncancellable gob one.
+func mailRouteWaits(method string, req any) bool {
+	if method == "CheckMail" {
+		return true
+	}
+	r, ok := req.(daemon.GetQuestionRequest)
+	return ok && r.WaitMs > 0
+}
+
 // mailCheckAdmissionWait bounds how long a cold-starting daemon gets to
 // finish binding its HTTP listener and restoring sessions before `af mail
 // check` reports the refusal; mailCheckAdmissionPoll is the retry cadence.
@@ -260,7 +272,10 @@ func remoteMailCall(method string, req, resp any) error {
 	}
 	defer c.CloseIdleConnections()
 	var floor time.Duration
-	if r, ok := req.(daemon.CheckMailRequest); ok {
+	switch r := req.(type) {
+	case daemon.CheckMailRequest:
+		floor = time.Duration(r.WaitMs)*time.Millisecond + mailRemoteWaitSlack
+	case daemon.GetQuestionRequest:
 		floor = time.Duration(r.WaitMs)*time.Millisecond + mailRemoteWaitSlack
 	}
 	err = c.CallMailWait(floor, method, req, resp)
@@ -359,6 +374,15 @@ var mailRefusalLeads = []string{
 	mail.ErrNotFound.Error(),
 	mail.ErrNotRecipient.Error(),
 	mail.ErrUnknownType.Error(),
+	// af ask (#8448).
+	daemon.AskNotAddresseeLead,
+	daemon.AskHumanOnlyLead,
+	daemon.AskOwnQuestionLead,
+	daemon.AskBadAddresseeLead,
+	mail.ErrInvalidQuestion.Error(),
+	mail.ErrInvalidAnswer.Error(),
+	mail.ErrNotQuestion.Error(),
+	mail.ErrAlreadyAnswered.Error(),
 }
 
 // mailCommitted reports a committed send/finish as success-with-warning: the

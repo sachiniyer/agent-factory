@@ -397,6 +397,12 @@ var controlMethodPolicies = map[string]probationPolicy{
 	// FinishDispatch mutates twice — the report append and the dispatch
 	// close — so it waits like the other mutations (#8235 PR 4).
 	"FinishDispatch": blockedDuringProbation,
+	// af ask (#8448): asking and answering append to the store; reading a
+	// question answers during probation like the other mail reads.
+	"AskQuestion":    blockedDuringProbation,
+	"AnswerQuestion": blockedDuringProbation,
+	"GetQuestion":    allowedDuringProbation,
+	"ListQuestions":  allowedDuringProbation,
 }
 
 func TestControlServerProbationAdmissionLedger(t *testing.T) {

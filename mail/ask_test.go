@@ -6,6 +6,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -63,7 +64,6 @@ func TestValidateQuestion(t *testing.T) {
 		"multiline label":    func(q *QuestionPayload) { q.Options[1].Label = "a\nb" },
 		"long label":         func(q *QuestionPayload) { q.Options[1].Label = strings.Repeat("x", MaxOptionLabelRunes+1) },
 		"long description":   func(q *QuestionPayload) { q.Options[1].Description = strings.Repeat("x", MaxOptionDescRunes+1) },
-		"long header":        func(q *QuestionPayload) { q.Header = strings.Repeat("x", MaxQuestionHeader+1) },
 		"multiline header":   func(q *QuestionPayload) { q.Header = "a\nb" },
 		"long question":      func(q *QuestionPayload) { q.Question = strings.Repeat("x", MaxQuestionTextRunes+1) },
 		"escape in question": func(q *QuestionPayload) { q.Question = "hi \x1b[2J" },
@@ -75,6 +75,13 @@ func TestValidateQuestion(t *testing.T) {
 			assert.ErrorIs(t, ValidateQuestion(&q), ErrInvalidQuestion)
 		})
 	}
+	// A long header is cut, not refused.
+	long := testQuestionPayload()
+	long.Header = strings.Repeat("x", MaxQuestionHeader+10)
+	require.NoError(t, ValidateQuestion(&long))
+	assert.Equal(t, MaxQuestionHeader, utf8.RuneCountInString(long.Header))
+	assert.True(t, strings.HasSuffix(long.Header, "…"))
+
 	// Eight options and a non-ASCII question at the rune limit are fine.
 	q := testQuestionPayload()
 	q.Options = many[:8]

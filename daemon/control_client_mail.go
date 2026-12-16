@@ -17,4 +17,8 @@ func CallMail(method string, req, resp any) error {
 // uncancellable wait here.
 var mailMethods = map[string]bool{
 	"SendMail": true, "ListMail": true, "GetMail": true, "FinishDispatch": true,
+	// `af ask` (#8448). GetQuestion rides here only without a wait: the CLI
+	// sends a waiting GetQuestion over HTTP, for the same uncancellable-wait
+	// reason CheckMail is absent.
+	"AskQuestion": true, "GetQuestion": true, "ListQuestions": true, "AnswerQuestion": true,
 }
