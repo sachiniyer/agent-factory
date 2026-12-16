@@ -76,12 +76,14 @@ const afUsageIntroInside = `You are an AI coding agent running inside Agent Fact
 Drive af with the "af" CLI, and prefer its native mechanisms over unrelated or global tools. In particular, to put a web page, running dev server, or editor in front of the user, add a tab to your own session (see Tabs) — not a separate browser or editor tool, which opens somewhere the user cannot see.`
 
 // afUsageDispatched is the inside-only guidance for an agent another instance
-// dispatched: the parent watches the GitHub issue/PR, not this terminal, so a
-// blocker must be surfaced there — never in a local interactive prompt/picker the
-// parent cannot see, and never by guessing silently or idling. Several lanes got
-// stuck invisibly for exactly this reason (#2473). Not in the shared body: the
-// plugin audience installed af itself and is not a dispatched sub-instance.
-const afUsageDispatched = `When another instance dispatched you (your task came from a parent agent or lane, not a person at this terminal): the parent watches the relevant GitHub issue or PR, not your screen. If you hit a question or decision you cannot resolve, raise it there — post it plainly on that issue or PR. Never fall back on a local interactive prompt, picker, or menu: it renders only in your own terminal, so the parent never sees it and you block invisibly. Never guess silently, and never sit idle waiting — an unraised blocker is a stuck lane no one can help.`
+// dispatched. A lane's question goes to the human by default with "af ask"
+// (#8448, agreeing with afUsageAskInside), and is also noted on the issue/PR,
+// because the parent watches GitHub, not this terminal. Never a local
+// interactive prompt/picker the parent cannot see, and never guessing silently
+// or idling: several lanes got stuck invisibly for exactly this reason (#2473).
+// Not in the shared body: the plugin audience installed af itself and is not a
+// dispatched sub-instance.
+const afUsageDispatched = `When another instance dispatched you (your task came from a parent agent or lane, not a person at this terminal): the parent watches the relevant GitHub issue or PR, not your screen. If you hit a question or decision you cannot resolve, ask the user with "af ask" (see Asking the user a question) and also note the open question plainly on that issue or PR, so the parent sees it too. Keep working on whatever does not depend on the answer, and check "af ask get <id>" before you finish. Never fall back on a local interactive prompt, picker, or menu: it renders only in your own terminal, so no one sees it and you block invisibly. Never guess silently, and never sit idle waiting — an unraised blocker is a stuck lane no one can help.`
 
 // afUsageIntroPlugin frames the body for an agent that is not an af session —
 // the plugin/skill audience. It states the two facts that framing changes:
