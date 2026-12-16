@@ -798,11 +798,12 @@ jobs:
           # whose SURFACE the PR touches: `perf` (Performance and visual
           # baselines) for web/**, app/**, ui/**, config/** and their harness,
           # `tui` (TUI driver selftest) for ui/**, app/**, keys/** and the driver
+          # and `selftest` (Web selftest) for web/** and its own harness
+          # (#8523: #8522 touched only web/**, skipped it, and turned master red)
           # — each decided from the changed-file list by the tested helper
           # .github/scripts/web-selftest-scope.js. Go-only PRs elsewhere run
-          # neither. macOS, systemd and the web selftest never run on a PR
-          # (owner decision 2026-10-27, merge throughput; master and the nightly
-          # verify them). Three master-only breaks a surface job would have
+          # none of them. macOS and systemd never run on a PR (owner decision
+          # 2026-10-27, merge throughput; master and the nightly verify them). Three master-only breaks a surface job would have
           # caught on the PR: the TUI driver selftest vs a footer copy change
           # (#5549 -> #5643), the config-page visual goldens (#4806 ->
           # #5671/#5673), and the web bundle size budget (+2.3 KB gzip).
@@ -821,9 +822,10 @@ jobs:
               git diff --no-renames --name-only "$base" HEAD > changed-paths.txt
               perf="$(node .github/scripts/web-selftest-scope.js changed-paths.txt perf | sed 's/^perf_run=//')"
               tui="$(node .github/scripts/web-selftest-scope.js changed-paths.txt tui | sed 's/^tui_run=//')"
+              selftest="$(node .github/scripts/web-selftest-scope.js changed-paths.txt web | sed 's/^web_run=//')"
             else
               echo "::warning::no base parent on HEAD — running the surface jobs rather than guessing."
-              perf=true tui=true
+              perf=true tui=true selftest=true
             fi
           else
             heavy=true perf=true selftest=true tui=true
@@ -853,8 +855,9 @@ jobs:
   web-selftest:
     name: Web selftest
     needs: [web-selftest-scope]
-    # `selftest` is scope's run-verdict AND the event gate: never on
-    # pull_request, and never on `push` — web-selftest.yml's own push trigger
+    # `selftest` is scope's run-verdict AND the event gate: on pull_request
+    # only when the diff touches web/** or the suite's harness (#8523), and
+    # never on `push` — web-selftest.yml's own push trigger
     # already runs this exact suite on master (path-filtered), so calling it
     # here too would double the repo's most expensive job on the same commit
     # and race it under one concurrency group. merge_group, schedule and

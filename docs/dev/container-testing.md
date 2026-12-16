@@ -438,11 +438,11 @@ committed numbers, CI margins, and the explicit golden-update command.
 
 Per-PR CI (`pr.yml`, `pull_request`) runs the fast, high-signal jobs — Lint,
 the Linux `Test` job, `Web`, `Registry-free image build` and `Build` — plus the
-`Performance and visual baselines` and `TUI driver selftest` jobs when the PR
-touches that job's surface (the `web-selftest-scope` job decides from the
+`Performance and visual baselines`, `TUI driver selftest` and `Web selftest`
+jobs when the PR touches that job's surface (the `web-selftest-scope` job decides from the
 changed-file list; a skipped call is `skipped`, which `Build` counts as
-success). The always-off-PR heavy jobs — `Test (macOS)`, `Test (systemd, …)`
-and `Web selftest` — run on a push to master, on the nightly schedule (04:37
+success). The always-off-PR heavy jobs — `Test (macOS)` and `Test (systemd, …)`
+— run on a push to master, on the nightly schedule (04:37
 UTC), on `merge_group` and on `workflow_dispatch`, so a regression they catch
 is named on master (or in the merge queue) rather than blocking each PR.
 
