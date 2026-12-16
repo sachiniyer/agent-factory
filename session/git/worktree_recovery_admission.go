@@ -1,6 +1,7 @@
 package git
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -117,7 +118,16 @@ func (g *GitWorktree) ValidateRelocationCleanupAdmission() error {
 	if generationErr := requireCleanupPathIdentity(
 		g.worktreePath, recovery.identity(), recovery.CleanupGeneration,
 	); generationErr != nil {
-		recovery.State = RelocationRecoveryClaimStale
+		// A stalled generation read is not evidence of a changed identity. Park
+		// as cleanup_stalled so the authorization stays retryable and restores
+		// as cleanup_ready on restart, matching the identity-probe branch above
+		// and revalidateRelocationClaimLocked. Only a conclusive change may
+		// downgrade to claim_stale.
+		if errors.Is(generationErr, context.DeadlineExceeded) {
+			recovery.State = RelocationRecoveryCleanupStalled
+		} else {
+			recovery.State = RelocationRecoveryClaimStale
+		}
 		return errors.Join(fmt.Errorf(
 			"worktree path %s no longer carries its durable cleanup generation: %w",
 			g.worktreePath, generationErr,

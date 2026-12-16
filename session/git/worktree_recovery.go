@@ -513,7 +513,16 @@ func (g *GitWorktree) ClaimRelocationSource() (RelocationClaim, error) {
 		}
 		if normalized.State == RelocationRecoveryCleanupReady {
 			if err := requireCleanupPathIdentity(primary, normalized.identity(), normalized.CleanupGeneration); err != nil {
-				g.relocationRecovery.State = RelocationRecoveryClaimStale
+				// A stalled generation read is not evidence of a changed
+				// identity: park as cleanup_stalled so the authorization stays
+				// retryable and restores as cleanup_ready on restart, matching
+				// the identity-probe branch above. Only a conclusive change
+				// may downgrade to claim_stale.
+				if errors.Is(err, context.DeadlineExceeded) {
+					g.relocationRecovery.State = RelocationRecoveryCleanupStalled
+				} else {
+					g.relocationRecovery.State = RelocationRecoveryClaimStale
+				}
 				return RelocationClaim{}, errors.Join(fmt.Errorf(
 					"worktree path %s has no matching durable cleanup generation: %w", primary, err,
 				), ErrRelocateStateUnknown)
@@ -540,7 +549,15 @@ func (g *GitWorktree) resolveCandidateRecordLocked(primary string, recovery Relo
 	if primaryErr == nil && expected.same(primaryIdentity) {
 		if recovery.State == RelocationRecoveryCleanupReady {
 			if err := requireCleanupPathIdentity(primary, expected, recovery.CleanupGeneration); err != nil {
-				g.relocationRecovery.State = RelocationRecoveryClaimStale
+				// A stalled generation read is not evidence of a changed
+				// identity: park as cleanup_stalled so the authorization stays
+				// retryable and restores as cleanup_ready on restart, matching
+				// the identity-probe branch in revalidateRelocationClaimLocked.
+				if errors.Is(err, context.DeadlineExceeded) {
+					g.relocationRecovery.State = RelocationRecoveryCleanupStalled
+				} else {
+					g.relocationRecovery.State = RelocationRecoveryClaimStale
+				}
 				return RelocationClaim{}, errors.Join(fmt.Errorf(
 					"cleanup candidate %s has no matching durable generation: %w", primary, err,
 				), ErrRelocateStateUnknown)
@@ -591,7 +608,17 @@ func (g *GitWorktree) resolveCandidateRecordLocked(primary string, recovery Relo
 	selected := recovery.AlternatePath
 	if recovery.State == RelocationRecoveryCleanupReady {
 		if err := requireCleanupPathIdentity(selected, expected, recovery.CleanupGeneration); err != nil {
-			g.relocationRecovery.State = RelocationRecoveryClaimStale
+			// A stalled generation read is not evidence of a changed
+			// identity: park as cleanup_stalled so the authorization stays
+			// retryable and restores as cleanup_ready on restart, matching
+			// the identity-probe branch in revalidateRelocationClaimLocked.
+			// The worktree path is left at the primary so the alternate
+			// candidate remains for the next claim to arbitrate.
+			if errors.Is(err, context.DeadlineExceeded) {
+				g.relocationRecovery.State = RelocationRecoveryCleanupStalled
+			} else {
+				g.relocationRecovery.State = RelocationRecoveryClaimStale
+			}
 			return RelocationClaim{}, errors.Join(fmt.Errorf(
 				"cleanup candidate %s has no matching durable generation: %w", selected, err,
 			), ErrRelocateStateUnknown)
@@ -877,7 +904,18 @@ func (g *GitWorktree) revalidateRelocationClaimLocked(claim RelocationClaim, set
 	}
 	if claim.cleanupAuthorized {
 		if err := requireCleanupPathIdentity(claim.Path, claim.identity, claim.cleanupGeneration); err != nil {
-			g.recordStaleClaimLocked(claim)
+			// A stalled generation read is not evidence of a changed identity.
+			// Park as cleanup_stalled so the authorization stays retryable and
+			// restores as cleanup_ready on restart, matching the identity-probe
+			// branch above. Only a conclusive change may downgrade to claim_stale.
+			if errors.Is(err, context.DeadlineExceeded) {
+				recovery := recoveryFromClaim(claim)
+				recovery.State = RelocationRecoveryCleanupStalled
+				g.relocationRecovery = &recovery
+				g.releaseRelocationClaimLocked(&claim)
+			} else {
+				g.recordStaleClaimLocked(claim)
+			}
 			return errors.Join(fmt.Errorf(
 				"worktree path %s no longer carries its durable cleanup generation: %w", claim.Path, err,
 			), ErrRelocateStateUnknown)
