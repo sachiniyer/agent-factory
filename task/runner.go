@@ -59,6 +59,15 @@ type LimitReachedError struct {
 	Evidence     string
 	BannerPrefix string
 	BannerCount  int
+	// BannerText is the matched banner lead (LimitSighting.BannerText): what
+	// scopes a transcript refusal record to the wall on screen (#8473).
+	BannerText string
+	// FreshRefusal reports that the session's own transcript proved this
+	// sighting is a NEW refusal renewing the row's recorded wall, not that
+	// wall's leftover banner (#8473). The park that consumes the error must
+	// take the refusal's own claim — session.LimitBanner.FreshRefusal carries
+	// it there — rather than the recorded wall's spent reset and tombstone.
+	FreshRefusal bool
 }
 
 // ErrLimitReached is the sentinel LimitReachedError wraps so callers can match
@@ -142,13 +151,14 @@ func (t instanceReadinessTarget) HooksDone() <-chan struct{} {
 	return postWorktreeHooksDoneForWait(t.inst)
 }
 
-// RecordedLimitWallExpired forwards the session row's residue verdict: the
+// LimitSightingIsResidue forwards the session row's residue verdict: the
 // pane still showing the row's own recorded wall after its claimed reset
-// passed is not a wall the wait may refuse (#6959). freshRuntime is the
+// passed is not a wall the wait may refuse (#6959), unless the transcript
+// recorded a refusal since the last prompt (#8473). freshRuntime is the
 // caller's "this pane was just launched" signal — a just-launched pane can
 // never prove residue (#6972).
-func (t instanceReadinessTarget) RecordedLimitWallExpired(prefix string, count int, evidence string, freshRuntime bool) bool {
-	return t.inst.RecordedLimitWallExpired(prefix, count, evidence, freshRuntime)
+func (t instanceReadinessTarget) LimitSightingIsResidue(prefix string, count int, evidence, bannerText string, freshRuntime bool) (residue, freshRefusal bool) {
+	return t.inst.LimitSightingIsResidue(waitLimitNow(), prefix, count, evidence, bannerText, freshRuntime)
 }
 
 // ClaudeActiveLimitReset forwards the session's structural reset source: the
@@ -427,6 +437,7 @@ func limitParkError(detector LimitDetector, content, agent string, target Readin
 			Evidence:     s.Evidence,
 			BannerPrefix: s.BannerPrefix,
 			BannerCount:  s.BannerCount,
+			BannerText:   s.BannerText,
 		}
 		// A Claude session's own transcript is the authoritative reset source
 		// (#6944): its refusal record carries the wall's instant in epoch
@@ -454,7 +465,7 @@ func limitParkError(detector LimitDetector, content, agent string, target Readin
 // carry no recorded wall behind them, simply do not — and for them every
 // banner remains a wall.
 type recordedLimitWallTarget interface {
-	RecordedLimitWallExpired(prefix string, count int, evidence string, freshRuntime bool) bool
+	LimitSightingIsResidue(prefix string, count int, evidence, bannerText string, freshRuntime bool) (residue, freshRefusal bool)
 }
 
 // claudeLimitResetTarget is the optional capability a ReadinessTarget exposes
@@ -473,14 +484,23 @@ type claudeLimitResetTarget interface {
 // or the send; honoring it would re-park the row onto an expired claim and the
 // retry's prompt would replay on every idle poll. freshRuntime is the caller's
 // "this pane was just launched" signal: a just-launched pane can never prove
-// residue, so a lookalike banner there stays a wall (#6972).
+// residue, so a lookalike banner there stays a wall (#6972). A sighting the
+// target proves is a fresh refusal is marked on err itself (FreshRefusal), so
+// the park that consumes the error knows it is new evidence (#8473).
 func expiredRecordedLimitWall(target ReadinessTarget, err error, freshRuntime bool) bool {
 	var limitErr *LimitReachedError
 	if !errors.As(err, &limitErr) {
 		return false
 	}
 	rw, ok := target.(recordedLimitWallTarget)
-	return ok && rw.RecordedLimitWallExpired(limitErr.BannerPrefix, limitErr.BannerCount, limitErr.Evidence, freshRuntime)
+	if !ok {
+		return false
+	}
+	residue, fresh := rw.LimitSightingIsResidue(limitErr.BannerPrefix, limitErr.BannerCount, limitErr.Evidence, limitErr.BannerText, freshRuntime)
+	if fresh {
+		limitErr.FreshRefusal = true
+	}
+	return residue
 }
 
 // formatWaitForReadyTimeoutError builds the user-facing timeout error. When

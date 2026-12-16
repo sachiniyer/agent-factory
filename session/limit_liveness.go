@@ -29,6 +29,13 @@ type LimitBanner struct {
 	// read carried no anchor (a path that observed no pane, like a legacy or
 	// mirrored park), in which case nothing about position can be proven.
 	Count int
+	// FreshRefusal marks a sighting the session's own transcript proved is a
+	// NEW refusal renewing the recorded wall (Instance.LimitSightingIsResidue,
+	// #8473): the readiness wait sets it on its LimitReachedError so the park
+	// that consumes the error takes the refusal's own claim instead of
+	// borrowing the recorded wall's spent reset and send tombstone. It is a
+	// property of this one sighting, never part of the wall's stored identity.
+	FreshRefusal bool
 }
 
 // RecordedLimitWallExpired reports whether the sighted banner is the row's own
@@ -85,7 +92,7 @@ func (i *Instance) SetLimitReached(resetAt time.Time) {
 func (i *Instance) SetLimitReachedAtEvidence(resetAt time.Time, evidence string, banner LimitBanner, freshRuntime bool) {
 	i.mu.Lock()
 	defer i.mu.Unlock()
-	i.setLimitReachedLocked(resetAt, evidence, banner, freshRuntime, false)
+	i.setLimitReachedLocked(resetAt, evidence, banner, freshRuntime, false, false)
 }
 
 // SetLimitReachedAtEpoch is SetLimitReached for a decision derived from an
@@ -117,7 +124,7 @@ func (i *Instance) SetLimitReachedAtEvidence(resetAt time.Time, evidence string,
 // can, holds the wall at "unknown reset" without dirtying the durable record
 // rather than guessing.
 func (i *Instance) SetLimitReachedAtEpoch(resetAt time.Time, evidence string, banner LimitBanner, epoch uint64) bool {
-	return i.setLimitReachedAtEpoch(resetAt, evidence, banner, epoch, false)
+	return i.setLimitReachedAtEpoch(resetAt, evidence, banner, epoch, false, false)
 }
 
 // SetLimitReachedAtEpochAuthoritative is SetLimitReachedAtEpoch for a sighting
@@ -130,10 +137,20 @@ func (i *Instance) SetLimitReachedAtEpoch(resetAt time.Time, evidence string, ba
 // pre-fix build persisted — while evidence, banner anchor, and identity stay
 // put: it is the same wall, finally with its real deadline.
 func (i *Instance) SetLimitReachedAtEpochAuthoritative(resetAt time.Time, evidence string, banner LimitBanner, epoch uint64) bool {
-	return i.setLimitReachedAtEpoch(resetAt, evidence, banner, epoch, true)
+	return i.setLimitReachedAtEpoch(resetAt, evidence, banner, epoch, true, false)
 }
 
-func (i *Instance) setLimitReachedAtEpoch(resetAt time.Time, evidence string, banner LimitBanner, epoch uint64, authoritative bool) bool {
+// SetLimitReachedAtEpochSighting is the poll's park entry with both sighting
+// facts spelled out: authoritative as for SetLimitReachedAtEpochAuthoritative,
+// and freshRefusal when the session's transcript recorded a refusal after the
+// row's last prompt (LimitSightingIsResidue, #8473). A fresh refusal parks
+// even where the pane anchor alone would read the banner as the row's own
+// leftover wall, and parks on its own claim rather than the recorded one's.
+func (i *Instance) SetLimitReachedAtEpochSighting(resetAt time.Time, evidence string, banner LimitBanner, epoch uint64, authoritative, freshRefusal bool) bool {
+	return i.setLimitReachedAtEpoch(resetAt, evidence, banner, epoch, authoritative, freshRefusal)
+}
+
+func (i *Instance) setLimitReachedAtEpoch(resetAt time.Time, evidence string, banner LimitBanner, epoch uint64, authoritative, freshRefusal bool) bool {
 	i.mu.Lock()
 	defer i.mu.Unlock()
 	if i.stateEpoch != epoch {
@@ -143,7 +160,7 @@ func (i *Instance) setLimitReachedAtEpoch(resetAt time.Time, evidence string, ba
 		if resetAt.IsZero() && evidence == "" {
 			return i.applyDegradedResightLocked(banner)
 		}
-		if evidence == i.limitResetEvidence &&
+		if !freshRefusal && !banner.FreshRefusal && evidence == i.limitResetEvidence &&
 			i.limitWallRuntimeCurrentLocked(i.limitWallRuntimePID, i.limitWallRuntimeStartID, i.limitWallRuntimeGen) &&
 			!(i.limitBannerCount > 0 && banner.Count > i.limitBannerCount) {
 			// Already parked on the SAME wall claim — a re-read of an
@@ -188,7 +205,7 @@ func (i *Instance) setLimitReachedAtEpoch(resetAt time.Time, evidence string, ba
 			return true
 		}
 	}
-	if !i.setLimitReachedLocked(resetAt, evidence, banner, false, authoritative) {
+	if !i.setLimitReachedLocked(resetAt, evidence, banner, false, authoritative, freshRefusal) {
 		return false
 	}
 	return true
@@ -232,16 +249,16 @@ func (i *Instance) applyDegradedResightLocked(banner LimitBanner) bool {
 	// recorded banner is gone (#6972, Codex).
 	if agent := i.currentAgentNameLocked(); agent != i.limitAgent || i.Account != i.limitAccount ||
 		!i.limitWallRuntimeCurrentLocked(i.limitWallRuntimePID, i.limitWallRuntimeStartID, i.limitWallRuntimeGen) {
-		return i.setLimitReachedLocked(time.Time{}, "", banner, false, false)
+		return i.setLimitReachedLocked(time.Time{}, "", banner, false, false, false)
 	}
 	if sameLimitBannerPosition(i.limitBannerPrefix, banner.Prefix) {
 		return true
 	}
 	if i.limitResetEvidence != "" && strings.Contains(banner.Prefix, i.limitResetEvidence) {
-		return i.setLimitReachedLocked(time.Time{}, "", banner, false, false)
+		return i.setLimitReachedLocked(time.Time{}, "", banner, false, false, false)
 	}
 	if i.limitBannerCount > 0 && banner.Count > i.limitBannerCount {
-		return i.setLimitReachedLocked(time.Time{}, "", banner, false, false)
+		return i.setLimitReachedLocked(time.Time{}, "", banner, false, false, false)
 	}
 	if i.inFlightOp != OpNone {
 		return false
@@ -305,12 +322,13 @@ func (i *Instance) sameLiveLimitBannerLocked(banner LimitBanner) bool {
 // without a phrase passes "" — the slot is cleared rather than left describing
 // a reset it did not produce. banner carries the sighting's anchor (#6823);
 // a caller that observed no pane passes the zero LimitBanner.
-func (i *Instance) setLimitReachedLocked(resetAt time.Time, evidence string, banner LimitBanner, freshRuntime, authoritative bool) bool {
+func (i *Instance) setLimitReachedLocked(resetAt time.Time, evidence string, banner LimitBanner, freshRuntime, authoritative, freshRefusal bool) bool {
 	if i.inFlightOp != OpNone {
 		return false
 	}
+	freshRefusal = freshRefusal || banner.FreshRefusal
 	agent := i.currentAgentNameLocked()
-	if i.liveness != LiveLimitReached &&
+	if i.liveness != LiveLimitReached && !freshRefusal &&
 		i.limitWallResidueLocked(banner, evidence, instanceNow(), freshRuntime) {
 		// The pane still shows the banner the row already parked on — and its
 		// claimed reset has already passed. That sighting is residue, never a
@@ -319,8 +337,12 @@ func (i *Instance) setLimitReachedLocked(resetAt time.Time, evidence string, ban
 		// a banner the row never recorded parks.
 		return false
 	}
+	// A fresh refusal (#8473) is a new emission of the wall, so it parks on
+	// its own claim: borrowing the recorded one would inherit that claim's
+	// spent reset and its send tombstone, and the scheduler would either
+	// resume at once into the same refusal or never resume at all.
 	resetAt, evidence, promptSent := i.originalLimitResetLocked(agent, resetAt, evidence, banner,
-		i.liveness == LiveLimitReached, false, time.Time{}, time.Time{})
+		i.liveness == LiveLimitReached, freshRefusal, time.Time{}, time.Time{})
 	lv, op, prevReset := i.lifecycleStateLocked()
 	// The provenance the ledger merge below needs: the sighting is the
 	// parked wall's own re-read — a wider capture re-exposing its clause —
@@ -440,7 +462,9 @@ func (i *Instance) setLimitReachedLocked(resetAt time.Time, evidence string, ban
 // landed, so the scheduler can tell "the row is parked waiting for the wall"
 // from "the row already sent past this wall" (#6972 item 4).
 func (i *Instance) originalLimitResetLocked(agent string, resetAt time.Time, evidence string, banner LimitBanner, parked, freshEvidence bool, sightedAt, ordSightedAt time.Time) (time.Time, string, bool) {
-	if freshEvidence {
+	if freshEvidence || banner.FreshRefusal {
+		// A fresh refusal (#8473) is a new emission of the wall: it parks on
+		// its own claim, never the recorded one's spent reset or tombstone.
 		return resetAt, evidence, false
 	}
 	if parked && i.limitAgent == agent && i.limitAccount == i.Account &&

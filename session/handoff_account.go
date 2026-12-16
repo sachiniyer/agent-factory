@@ -748,7 +748,7 @@ func (i *Instance) ParkManualAccountSwapAtLimit(resetAt time.Time, evidence stri
 // new emission the fallback may not override (#6959 review). Caller holds
 // i.mu.
 func (i *Instance) sendPathReSightingLocked(banner LimitBanner, evidence string, freshRuntime bool) bool {
-	return i.liveness == LiveLimitReached && !freshRuntime &&
+	return i.liveness == LiveLimitReached && !freshRuntime && !banner.FreshRefusal &&
 		(i.sameLiveLimitBannerLocked(banner) ||
 			(i.limitBannerPrefix == "" &&
 				!(i.limitBannerCount > 0 && banner.Count > i.limitBannerCount) &&

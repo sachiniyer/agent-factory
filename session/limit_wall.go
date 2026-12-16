@@ -415,6 +415,7 @@ func (i *Instance) hydrateLimitWallShadowOnRestore() {
 // the process the wall was sighted on, not the one up at re-mint time.
 // Caller holds i.mu.
 func (i *Instance) noteLimitWallClaimLocked(agent string, resetAt time.Time, evidence string, banner LimitBanner) {
+	banner.FreshRefusal = false // a property of the sighting, not the wall
 	claim := limitWallClaim{
 		agent:      agent,
 		account:    i.Account,
