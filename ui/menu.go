@@ -7,7 +7,6 @@ import (
 	"github.com/sachiniyer/agent-factory/session"
 	"github.com/sachiniyer/agent-factory/ui/layout"
 	"github.com/sachiniyer/agent-factory/ui/layout/zones"
-	"github.com/sachiniyer/agent-factory/ui/tree"
 
 	"github.com/charmbracelet/lipgloss"
 )
@@ -427,8 +426,8 @@ func (m *Menu) addInstanceOptions() {
 		// here too, mirroring the full-path gate below. IsTearingDown is
 		// excluded because a teardown row (OpKilling/OpArchiving) also lands
 		// here, and the dismiss handler refuses it with "is being deleted".
-		if m.instance != nil && tree.AttentionShown(m.instance) && !m.instance.IsTearingDown() {
-			m.options = append(m.options, keys.KeyDismissAttention)
+		if m.instance != nil && !m.instance.IsTearingDown() {
+			m.options = append(m.options, attentionHintKeys(m.instance)...)
 		}
 		m.options = append(m.options, keys.KeyHelp, keys.KeyQuit)
 		m.groups = []menuGroup{
@@ -519,10 +518,9 @@ func (m *Menu) addInstanceOptions() {
 	// Dismiss attention (#8449 TP-1): `!` retires the request the row shows —
 	// the TUI's answer to the web's chip ×. It advertises exactly where the
 	// mark paints (AttentionShown is the shared predicate), so the hint never
-	// outlives the state it offers to clear.
-	if m.instance != nil && tree.AttentionShown(m.instance) {
-		actionGroup = append(actionGroup, keys.KeyDismissAttention)
-	}
+	// outlives the state it offers to clear. An open question adds its answer
+	// key (#8448).
+	actionGroup = append(actionGroup, attentionHintKeys(m.instance)...)
 
 	// Tab group: create, close, rename, and number-jump (#930 PR 4). The tab
 	// CYCLE key is gone — Tab now cycles the focus ring (#1024 PR 4); tabs are
