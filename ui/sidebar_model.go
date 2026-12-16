@@ -314,6 +314,10 @@ func (s *Sidebar) SetProjectColor(color string) { s.projectColor = color }
 // switch or, symmetrically, a delete-of-active-project re-scope that clears it.
 func (s *Sidebar) ProjectName() string { return s.projectName }
 
+// ProjectColor returns the colour set by SetProjectColor: a read-only accessor
+// for tests that assert the title chip's swatch follows the active project.
+func (s *Sidebar) ProjectColor() string { return s.projectColor }
+
 // HandleKey implements layout.Pane. Tree navigation stays routed through the
 // root model's global bindings in PR 4 (the keys also work when the workspace
 // pane has focus); per-pane routing arrives with the split (#1024 PR 5).
