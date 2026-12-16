@@ -196,7 +196,7 @@ func (m *home) View() string {
 	}
 
 	if m.snapshotUnavailable && m.state == stateDefault {
-		return m.fullScreenRecovery("Cannot reach the daemon", "Previous sessions are retained · retrying automatically.",
+		return m.fullScreenRecovery("Cannot reach the daemon", m.snapshotUnavailableDetail(),
 			"Check the daemon connection.")
 	}
 

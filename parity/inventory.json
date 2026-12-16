@@ -478,7 +478,7 @@
       "title": "Discover version, keys, API catalog, debug paths, and built-in help",
       "tui": {
         "status": "partial",
-        "pointer": "keys/keys.go:275 (?) help overlay"
+        "pointer": "keys/keys.go:275 (?) help overlay; app/help.go:424 helpVersionFooter (af and daemon versions)"
       },
       "web": {
         "status": "partial",
@@ -489,7 +489,7 @@
         "pointer": "commands/root.go:224,251,260; api/apicmd.go:26"
       },
       "verdict": "deliberate",
-      "notes": "af version/keys/debug/api are introspection verbs for humans and scripts at a shell, and cobra's built-in `af help` / `--help` / `--version` are the same class. The TUI's ? overlay covers the keys half for its own surface; the web now matches it — the gap was reported for adjudication in #8270 and the `?` overlay (plus the appbar Keys button) that resolved it renders from the same KEY_BINDINGS table decideKey dispatches on, so the legend cannot drift — but the web still offers no version/debug/API discovery in-app, so it stays partial. cobra adds the built-ins lazily at Execute() time, so the derivation inits them before walking — see docs/dev/surface-parity.md."
+      "notes": "af version/keys/debug/api are introspection verbs for humans and scripts at a shell, and cobra's built-in `af help` / `--help` / `--version` are the same class. The TUI's ? overlay covers the keys half for its own surface; the web now matches it — the gap was reported for adjudication in #8270 and the `?` overlay (plus the appbar Keys button) that resolved it renders from the same KEY_BINDINGS table decideKey dispatches on, so the legend cannot drift — but the web still offers no version/debug/API discovery in-app, so it stays partial. The TUI's ? overlay ends on an 'af <version>' line, naming the daemon's version too when it differs (#8449 TP-13); it offers no debug or API discovery, so it stays partial as well. cobra adds the built-ins lazily at Execute() time, so the derivation inits them before walking — see docs/dev/surface-parity.md."
     },
     {
       "id": "meta.internal",
@@ -664,8 +664,8 @@
       "id": "project.color",
       "title": "Give a project a display color",
       "tui": {
-        "status": "no",
-        "pointer": ""
+        "status": "partial",
+        "pointer": "ui/project_swatch.go ProjectSwatch, drawn by ui/sidebar_render.go:322 renderTitleChip (rail title chip), ui/projects.go:302 projectRow (Projects section) and ui/overlay/projectPickerOverlay.go:572 renderRow (ctrl+p picker)"
       },
       "web": {
         "status": "yes",
@@ -676,7 +676,7 @@
         "pointer": "api/projects_color.go projectsColorCmd (af projects color) → daemon SetProjectColor RPC"
       },
       "verdict": "deliberate",
-      "notes": "The color exists to find a project's browser tab or window: the web paints the session frame and the favicon with it. The TUI runs inside a terminal it does not own, so it has no favicon or window chrome to paint; the CLI can still set the color for the web. config.SetProjectColor is the single writer; it stores the color in an appearance.json sidecar beside project.json."
+      "notes": "The color exists to find a project's browser tab or window: the web paints the session frame and the favicon with it. The TUI runs inside a terminal it does not own, so it has no favicon or window chrome to paint, but it does draw project names, and since #8449 TP-11 it carries the same 'which project is this' signal there: a ■ in the registry color beside the name in the rail title chip, the Projects section and the ctrl+p picker. No color, or a colourless terminal (NO_COLOR, TERM=dumb), draws no swatch. Setting the color stays with the web and `af projects color`, which is why the TUI is partial. config.SetProjectColor is the single writer; it stores the color in an appearance.json sidecar beside project.json."
     },
     {
       "id": "project.switch",

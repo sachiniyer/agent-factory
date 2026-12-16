@@ -319,6 +319,7 @@ func (m *home) buildProjectListFromView(data []session.InstanceData, view *proje
 			projects[i].RegistryRoot = rec.Root
 			projects[i].RegistryCheckoutID = rec.CheckoutID
 			projects[i].MissingPath = !rec.PathExists
+			projects[i].Color = rec.Color
 		}
 	}
 	return projects, registryDegraded, probeBudgets

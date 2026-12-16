@@ -406,6 +406,7 @@ func (m *home) buildRemoteProjectList(data []session.InstanceData) ([]overlay.Pr
 		if rec, ok := records[id]; ok {
 			p.RegistryID, p.RegistryRoot, p.RegistryCheckoutID = rec.ID, rec.Root, rec.CheckoutID
 			p.MissingPath = !rec.PathExists
+			p.Color = rec.Color
 		}
 		projects = append(projects, p)
 	}

@@ -80,6 +80,7 @@ func (m *home) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// no reschedule here: re-arming from snapshotFetchedMsg keeps exactly one
 		// fetch in flight.
 		detachTraceMark("tickRefreshExternalMessage-handler-entry")
+		m.snapshotNextAttempt = time.Time{} // the attempt is now, and in flight
 		return m, m.fetchSnapshotCmd()
 	case snapshotFetchedMsg:
 		// Reconcile the sidebar to the daemon's authoritative snapshot on the
@@ -103,7 +104,7 @@ func (m *home) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// rest of the message is dropped below.
 		m.remote.apply(msg.remote, msg.remoteSeq)
 		if msg.repoID != m.repoID {
-			return m, tickRefreshExternalCmd
+			return m, m.armSnapshotTick()
 		}
 		if isRemoteTarget() {
 			// The poll's own task list was computed before any mutation this
@@ -131,7 +132,7 @@ func (m *home) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			changed = true
 		}
 		detachTrace(tickStart, "snapshotFetchedMsg-reconcile-returned")
-		cmds := []tea.Cmd{tickRefreshExternalCmd}
+		cmds := []tea.Cmd{m.armSnapshotTick()}
 		// A save since the last poll dropped a draft whose task was deleted;
 		// say so once (#4798). Do not consume the notice while the recovery
 		// screen shadows the notice bar: the save that drops a draft can
