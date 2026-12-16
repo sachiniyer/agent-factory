@@ -2754,10 +2754,11 @@ export class AppShell {
     // The persistent terminal host is (re)mounted here; renderMain runs only on a
     // selection change, so this reparent is rare and never happens mid-type.
     if (warningText === "") {
-      this.main.replaceChildren(head, this.questionPanel.el, this.termHost);
+      this.main.replaceChildren(head, this.termHost);
     } else {
-      this.main.replaceChildren(head, archiveWarning, this.questionPanel.el, this.termHost);
+      this.main.replaceChildren(head, archiveWarning, this.termHost);
     }
+    this.questionPanel.mountBefore(this.termHost);
     this.sessionFirst = sessionFirstComposition([
       // Restore runs in reverse and inserts each node before its old next sibling,
       // so a node must be listed before the sibling that follows it.
@@ -3410,7 +3411,6 @@ export class AppShell {
       this.terminalChrome.closePane.hidden = state.paneCount < 2;
     }
     this.attentionChip?.patch(hasAttention(selected), attentionReason(selected), selected.attention !== undefined);
-    this.questionPanel.update((state.questions ?? []).filter((e) => e.sessionId === selected.id));
     const warningText = sessionWarningText(selected);
     if (this.archiveWarning) {
       if (this.archiveWarning.textContent !== warningText) {
@@ -3423,6 +3423,7 @@ export class AppShell {
         this.main.insertBefore(this.archiveWarning, this.termHost);
       }
     }
+    this.questionPanel.update((state.questions ?? []).filter((e) => e.sessionId === selected.id));
     // The terminal's connection state is published without being drawn, for the same
     // reason as the event stream above (#2458): the pane header no longer shows
     // "Live · master", but the status still has to be observable for the selftests

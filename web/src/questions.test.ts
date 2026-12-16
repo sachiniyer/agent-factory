@@ -439,16 +439,36 @@ test("the slot loads the card chunk only once a question is on screen, then show
       return new Promise((r) => (finish = () => r({ QuestionPanel } as never)));
     });
     const el = fake(slot.el);
+    const main = fake(document.createElement("div"));
+    const head = fake(document.createElement("div"));
+    const host = fake(document.createElement("div"));
+    main.append(head, host);
+    slot.mountBefore(host as unknown as HTMLElement);
     slot.update([]);
     assert.equal(loads, 0, "no question, no fetch");
+    assert.equal(el.parentNode, null, "no question, no panel in the DOM — the head stays the host's previous sibling (#8523)");
+    assert.equal(host.previousElementSibling, head);
     slot.update([entry()]);
     slot.update([entry(), entry(view({ id: "q2", created_at: "2026-12-16T11:00:00Z" }))]);
     assert.equal(loads, 1, "one fetch however many updates arrive while it loads");
     assert.equal(el.hidden, true);
+    assert.equal(el.parentNode, null, "still loading: nothing to show, so nothing mounted");
     finish();
     await flush();
     assert.equal(el.hidden, false);
     assert.deepEqual(el.querySelectorAll(".af-question").map((c) => c.dataset.questionId), ["q1", "q2"], "the newest entries, not the first");
+    assert.equal(host.previousElementSibling, el, "a showing card sits directly above the terminal");
+    assert.equal(el.previousElementSibling, head);
+    slot.update([]);
+    assert.equal(el.parentNode, null, "the panel leaves the DOM when its last card goes");
+    assert.equal(host.previousElementSibling, head);
+    // Another element landing before the host (the archive warning) keeps the
+    // card directly above the terminal on the next update.
+    const warning = fake(document.createElement("div"));
+    slot.update([entry()]);
+    main.insertBefore(warning, host);
+    slot.update([entry()]);
+    assert.deepEqual(main.children, [head, warning, el, host]);
   } finally {
     restore();
   }

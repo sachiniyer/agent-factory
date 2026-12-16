@@ -52,10 +52,16 @@ Since #2069 a GitHub runner has also run this
 (`.github/workflows/web-selftest.yml`), using the same `make` target — CI does
 not keep its own copy of the steps.
 
-Since #2762 it gates, and since #5615 it gates **off the PR**: the web selftest
-never runs on a `pull_request` — it is one of the heavy jobs that verify on
-master, the nightly schedule (04:37 UTC), `merge_group` and `workflow_dispatch`
-instead of gating each PR.
+Since #2762 it gates. Since #5615 it verifies on master, the nightly schedule
+(04:37 UTC), `merge_group` and `workflow_dispatch`, and since #8523 it also
+gates a `pull_request` whose diff touches the web client — `web/**`, the
+suite's container image and entry script, or its scheduling wiring
+(`WEB_PR_PATHS` in `.github/scripts/web-selftest-scope.js`). A PR that changes
+only Go elsewhere does not run it; master does. #8522 is why: it touched only
+`web/**`, skipped the suite, and its layout regression was found on master.
+
+- **On a PR in scope** `pr.yml`'s `web-selftest-scope` job sets `selftest=true`
+  and the call below runs as a `Build` need, so a red run blocks the merge.
 
 - **On master** a `push` trigger runs the same definition with the same path
   filter. It blocks nothing (master has already merged); its job is to name the

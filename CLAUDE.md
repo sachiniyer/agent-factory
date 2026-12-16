@@ -105,8 +105,9 @@ Working style:
   on Codex, play-tests or a maintainer. P1 Codex findings must be fixed (reply
   `RESOLVED in <sha>`); P2/P3 are advisory — fix if cheap, else reply
   `ACCEPTED: <reason>`. Play-tests and the wider suites verify on master, not
-  before merge, except `Performance and visual baselines` and the `TUI driver
-  selftest`, which additionally gate PRs whose diffs touch their surface; a
+  before merge, except `Performance and visual baselines`, the `TUI driver
+  selftest` and the `Web selftest` (web/** and its harness, #8523), which
+  additionally gate PRs whose diffs touch their surface; a
   regression they find is fixed forward on master as the highest-priority work.
   The nightly stable release preflight (full `go vet`
   plus the `-race` suite) remains the hard gate between master and users. To

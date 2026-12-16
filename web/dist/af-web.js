@@ -7101,7 +7101,7 @@ function isMutationOutcomeUncertain(e) {
   return isMutationCommittedError(e) || !(e instanceof ApiError) || !e.daemonRejected;
 }
 var CLIENT_VERSION_HEADER = "X-AF-Client-Version";
-var CLIENT_VERSION = "0db3be50b222";
+var CLIENT_VERSION = "eccefabc838d";
 async function af(method, body, token2, signal) {
   const headers = {
     "Content-Type": "application/json",
@@ -19674,20 +19674,38 @@ var QuestionSlot = class {
   panel = null;
   loading = false;
   latest = [];
+  anchor = null;
+  mountBefore(anchor) {
+    this.anchor = anchor;
+    this.place();
+  }
   update(entries) {
     this.latest = entries;
-    if (this.panel) return this.panel.update(entries);
+    if (this.panel) {
+      this.panel.update(entries);
+      return this.place();
+    }
     this.el.hidden = true;
+    this.place();
     if (entries.length === 0 || this.loading) return;
     this.loading = true;
     void this.load().then(
       (m) => {
         this.panel = new m.QuestionPanel(this.el, this.actions);
         this.panel.update(this.latest);
+        this.place();
       },
       () => {
       }
     ).finally(() => this.loading = false);
+  }
+  place() {
+    const parent = this.anchor?.parentNode;
+    if (!this.anchor || !parent || this.el.hidden || this.latest.length === 0) {
+      this.el.remove();
+      return;
+    }
+    if (this.el.parentNode !== parent || this.el.nextSibling !== this.anchor) parent.insertBefore(this.el, this.anchor);
   }
 };
 function loadCardModule() {
@@ -21342,10 +21360,11 @@ var AppShell = class {
     this.main.className = "af-main af-main-term";
     this.main.dataset.afTheme = currentMode();
     if (warningText === "") {
-      this.main.replaceChildren(head, this.questionPanel.el, this.termHost);
+      this.main.replaceChildren(head, this.termHost);
     } else {
-      this.main.replaceChildren(head, archiveWarning, this.questionPanel.el, this.termHost);
+      this.main.replaceChildren(head, archiveWarning, this.termHost);
     }
+    this.questionPanel.mountBefore(this.termHost);
     this.sessionFirst = sessionFirstComposition([
       // Restore runs in reverse and inserts each node before its old next sibling,
       // so a node must be listed before the sibling that follows it.
@@ -21856,7 +21875,6 @@ var AppShell = class {
       this.terminalChrome.closePane.hidden = state.paneCount < 2;
     }
     this.attentionChip?.patch(hasAttention(selected), attentionReason(selected), selected.attention !== void 0);
-    this.questionPanel.update((state.questions ?? []).filter((e) => e.sessionId === selected.id));
     const warningText = sessionWarningText(selected);
     if (this.archiveWarning) {
       if (this.archiveWarning.textContent !== warningText) {
@@ -21869,6 +21887,7 @@ var AppShell = class {
         this.main.insertBefore(this.archiveWarning, this.termHost);
       }
     }
+    this.questionPanel.update((state.questions ?? []).filter((e) => e.sessionId === selected.id));
     this.main.dataset.termStatus = state.termStatus;
     this.patchHeadActions(state, selected);
     const nowAction = selected.lifecycle_action ?? null;

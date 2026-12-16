@@ -476,3 +476,92 @@ test("surface jobs are gated by the scope job and listed in Build's needs", () =
   assert.ok(jobNeeds(yaml, "build").includes("tui-driver-selftest"));
   assert.match(readWorkflow("tui-driver-selftest.yml"), /^ {2}workflow_call:$/m);
 });
+
+const { WEB_PR_PATHS, scopeWebPr } = require("./web-selftest-scope.js");
+
+// #8522's exact diff (git show --stat 3be84d32). It touched only web/** and
+// parity/, the PR scope skipped the Web selftest, and the empty question panel it
+// mounted between the terminal header and host turned master red (#8523).
+const PR_8522_FILES = [
+  "parity/inventory.json",
+  "web/build.mjs",
+  "web/dist/af-web.css",
+  "web/dist/af-web.js",
+  "web/dist/lazy/question-card.js",
+  "web/src/account_login_race.test.ts",
+  "web/src/components.ts",
+  "web/src/connect_expired_auth.test.ts",
+  "web/src/hosts_conn.test.ts",
+  "web/src/index.ts",
+  "web/src/modal_invoker.test.ts",
+  "web/src/overlay_teardown.test.ts",
+  "web/src/question_card.ts",
+  "web/src/question_slot.ts",
+  "web/src/questions.test.ts",
+  "web/src/questions.ts",
+  "web/src/questions_sync.ts",
+  "web/src/status.ts",
+  "web/src/styles.css",
+  "web/src/types.ts",
+  "web/src/ui.ts",
+];
+
+test("#8523: a PR like #8522 (web/** only) runs the Web selftest", () => {
+  const { run, matched } = scopeWebPr(PR_8522_FILES);
+  assert.equal(run, true);
+  assert.deepEqual(matched, PR_8522_FILES.filter((p) => p.startsWith("web/")));
+  // The master scope already covered it; only the PR side was missing.
+  assert.equal(scopeWebSelftest(PR_8522_FILES).run, true);
+});
+
+test("the PR web scope is the web client and the suite's own harness, not every Go change", () => {
+  for (const changed of [
+    "web/src/ui.ts", "web/dist/af-web.js", "web/selftest/web-driver.spec.ts", "web/package-lock.json",
+    "scripts/container/Dockerfile.web-selftest", "scripts/container/web-selftest-entry.sh",
+    ".github/workflows/web-selftest.yml", ".github/scripts/web-selftest-scope.js",
+  ]) {
+    assert.equal(scopeWebPr([changed]).run, true, changed);
+  }
+  // Go elsewhere, docs and unrelated harness edits keep the throughput decision:
+  // master runs the suite on them, the PR does not.
+  for (const changed of [
+    "daemon/server.go", "session/git/worktree.go", "main.go", "go.mod", "docs/dev/web-selftest.md",
+    "webhooks/handler.go", "scripts/container/web-demo-entry.sh", "parity/inventory.json",
+  ]) {
+    assert.equal(scopeWebPr([changed]).run, false, changed);
+  }
+  assert.equal(scopeWebPr([]).run, false);
+  // Every PR-scoped path is also watched on master: the PR scope narrows, never widens.
+  for (const pattern of WEB_PR_PATHS) {
+    assert.ok(SELFTEST_PATHS.includes(pattern), `${pattern} must also be in SELFTEST_PATHS`);
+    assert.equal(pattern.endsWith("/**") ? pattern.slice(0, -3).includes("*") : pattern.includes("*"), false, pattern);
+  }
+});
+
+test("pr.yml sets the Web selftest verdict from the PR scope on pull_request (#8523)", () => {
+  const yaml = readWorkflow("pr.yml");
+  const scope = yaml.slice(yaml.indexOf("\n  web-selftest-scope:\n"), yaml.indexOf("\n  web-selftest:\n"));
+  const pr = scope.slice(scope.indexOf('if [ "${GITHUB_EVENT_NAME}" = "pull_request" ]'), scope.indexOf("\n          else\n            heavy=true"));
+  assert.match(
+    pr,
+    /selftest="\$\(node \.github\/scripts\/web-selftest-scope\.js changed-paths\.txt web \| sed 's\/\^web_run=\/\/'\)"/,
+    "a pull_request must compute `selftest` from the web PR scope — without it every web PR skips the suite",
+  );
+  assert.match(pr, /perf=true tui=true selftest=true/, "an unknown diff runs the Web selftest too");
+});
+
+test("web scope CLI fails open for an unreadable diff and emits web_run", () => {
+  const { execFileSync } = require("node:child_process");
+  const { mkdtempSync, writeFileSync, rmSync } = require("node:fs");
+  const { tmpdir } = require("node:os");
+  const dir = mkdtempSync(path.join(tmpdir(), "af-web-scope-"));
+  const file = path.join(dir, "changed.txt");
+  const run = () => execFileSync(process.execPath, [path.join(__dirname, "web-selftest-scope.js"), file, "web"], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+  try {
+    assert.equal(run(), "web_run=true\n");
+    writeFileSync(file, "daemon/server.go\n");
+    assert.equal(run(), "web_run=false\n");
+    writeFileSync(file, PR_8522_FILES.join("\n") + "\n");
+    assert.equal(run(), "web_run=true\n");
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
