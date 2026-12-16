@@ -688,13 +688,14 @@ func parseClaudeReset(rowLead, content string, now time.Time) (time.Time, string
 			year, _ = strconv.Atoi(m[3])
 			return time.Date(year, month, day, hour, minute, 0, 0, loc).UTC(), evidence, true
 		}
-		// No year in the banner: pick the year that puts the date in the
-		// future relative to now (this year, else next).
-		candidate := time.Date(year, month, day, hour, minute, 0, 0, loc)
-		if !candidate.After(now) {
-			candidate = time.Date(year+1, month, day, hour, minute, 0, 0, loc)
-		}
-		return candidate.UTC(), evidence, true
+		// No year in the banner ("resets Dec 16, 5am (…)", #8473): a date
+		// that passed within the last week is the one a banner still on
+		// screen names (Dec 16 read an hour after its reset is this year's,
+		// already spent); otherwise it is the next occurrence (Jan 2 read on
+		// Dec 30 is next year's). "Next year whenever this year's date has
+		// passed" read that stale banner as a wall a year away, so the
+		// expired claim never retired and the row stayed parked.
+		return yearlessResetDate(now, loc, year, month, day, hour, minute).UTC(), evidence, true
 	}
 
 	// Weekday name (weekly variant that names a day): next such weekday at the
@@ -829,6 +830,33 @@ func nextTimeOfDay(now time.Time, loc *time.Location, hour, minute int) time.Tim
 		candidate = candidate.AddDate(0, 0, 1)
 	}
 	return candidate
+}
+
+// claudeStaleResetWindow is how long after a yearless reset date passed a
+// reading still names that date rather than next year's. Claude's longest
+// window is a week, so a banner can only still be on screen within that.
+const claudeStaleResetWindow = 7 * 24 * time.Hour
+
+// yearlessResetDate returns month/day at hour:minute in loc for a yearless
+// reset date: the most recent occurrence at or before now when it passed
+// within claudeStaleResetWindow (a banner still on screen after its reset),
+// else the next occurrence after now.
+func yearlessResetDate(now time.Time, loc *time.Location, year int, month time.Month, day, hour, minute int) time.Time {
+	var past, future time.Time
+	for _, y := range []int{year - 1, year, year + 1} {
+		c := time.Date(y, month, day, hour, minute, 0, 0, loc)
+		if c.After(now) {
+			if future.IsZero() {
+				future = c
+			}
+		} else {
+			past = c
+		}
+	}
+	if !past.IsZero() && now.Sub(past) <= claudeStaleResetWindow {
+		return past
+	}
+	return future
 }
 
 // nextWeekday returns the next instant in loc that falls on target at
