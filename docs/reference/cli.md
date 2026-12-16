@@ -2774,7 +2774,8 @@ They do not run it when a task has simply finished.
 The request clears when the user submits a line in the agent pane, presses !
 on the row in the TUI, dismisses it from the session header in the web UI, or
 when the agent starts work again after it went idle.
---clear removes it now.
+--clear removes the request it last observed, keyed by its timestamp, so a
+newer request raised in the meantime is not erased.
 
 ```
 af sessions attention [<title>] [flags]
