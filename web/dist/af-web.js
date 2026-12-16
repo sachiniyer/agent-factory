@@ -7101,7 +7101,7 @@ function isMutationOutcomeUncertain(e) {
   return isMutationCommittedError(e) || !(e instanceof ApiError) || !e.daemonRejected;
 }
 var CLIENT_VERSION_HEADER = "X-AF-Client-Version";
-var CLIENT_VERSION = "8ade945dbd71";
+var CLIENT_VERSION = "0db3be50b222";
 async function af(method, body, token2, signal) {
   const headers = {
     "Content-Type": "application/json",
@@ -19662,229 +19662,37 @@ function orderChildren(parent, children) {
   }
 }
 
-// src/questions.ts
-async function listOpenQuestions(repoPath, token2, signal) {
-  const data = await af("ListQuestions", { repo_path: repoPath, state: "open" }, token2, signal);
-  return data?.questions ?? [];
-}
-function getQuestion(view, token2) {
-  return af("GetQuestion", { id: view.id, repo_id: view.repo_id }, token2);
-}
-function answerQuestion(view, answer, token2) {
-  const body = { id: view.id, repo_id: view.repo_id };
-  if (answer.choices.length > 0) body.choices = answer.choices;
-  if (answer.text !== "") body.text = answer.text;
-  return af("AnswerQuestion", body, token2);
-}
-function isAlreadyAnswered(e) {
-  return e instanceof ApiError && e.status === 409;
-}
-function questionSummary(q) {
-  const header = (q.header ?? "").trim();
-  if (header !== "") return header;
-  return (q.question.split("\n")[0] ?? "").trim();
-}
-function buildAnswer(q, choices, other) {
-  const text = other.trim();
-  const labels = new Set(q.options.map((o) => o.label));
-  const picked = choices.filter((c) => labels.has(c));
-  if (text !== "" && !q.allow_other) {
-    return { error: "This question takes only the listed options." };
-  }
-  if (!q.multi && picked.length + (text === "" ? 0 : 1) > 1) {
-    return { error: "Pick one option, or write your own answer." };
-  }
-  if (picked.length === 0 && text === "") {
-    return { error: q.multi ? "Pick at least one option." : "Pick an option." };
-  }
-  return { choices: picked, text };
-}
-function matchQuestions(sessions, byRepo) {
-  const out = [];
-  for (const [repoPath, views] of byRepo) {
-    for (const view of views) {
-      if (view.to !== "human" || view.from === "human" || view.state !== "open") continue;
-      const owner = sessions.find((s) => s.id && s.title === view.from && s.worktree?.repo_path === repoPath && !isArchived(s));
-      if (owner?.id) out.push({ sessionId: owner.id, view });
-    }
-  }
-  out.sort((a, b) => a.view.created_at.localeCompare(b.view.created_at));
-  return out;
-}
-function questionRepos(sessions) {
-  const roots = /* @__PURE__ */ new Set();
-  for (const s of sessions) {
-    const root2 = s.worktree?.repo_path;
-    if (root2 && !isArchived(s)) roots.add(root2);
-  }
-  return [...roots].sort();
-}
-function markOpenQuestions(sessions, entries) {
-  const newest = /* @__PURE__ */ new Map();
-  for (const e of entries) {
-    if (e.view.state !== "open") continue;
-    newest.set(e.sessionId, { id: e.view.id, summary: questionSummary(e.view), created_at: e.view.created_at });
-  }
-  return sessions.map((s) => {
-    const mark = s.id ? newest.get(s.id) : void 0;
-    const had = s.open_question;
-    if (!mark && !had) return s;
-    if (mark && had && had.id === mark.id && had.summary === mark.summary) return s;
-    if (!mark) {
-      const { open_question: _drop, ...rest } = s;
-      return rest;
-    }
-    return { ...s, open_question: mark };
-  });
-}
-function mergeQuestionEntries(open, kept) {
-  const keptIds = new Set(kept.map((e) => e.view.id));
-  const out = [...open.filter((e) => !keptIds.has(e.view.id)), ...kept];
-  out.sort((a, b) => a.view.created_at.localeCompare(b.view.created_at));
-  return out;
-}
-
-// src/question_card.ts
-function answerWords(q) {
-  const a = q.answer;
-  if (!a) return "";
-  const parts = [...a.choices ?? []];
-  if (a.text && a.text.trim() !== "") parts.push(`\u201C${a.text.trim()}\u201D`);
-  return parts.join(" \xB7 ");
-}
-function questionCard(entry, actions2) {
-  const q = entry.view;
-  const card = h("section", { class: "af-question" });
-  card.dataset.questionId = q.id;
-  card.dataset.state = q.state;
-  card.setAttribute("aria-label", `Question from ${q.from}`);
-  const head = h("div", { class: "af-question-head" });
-  if (q.header && q.header.trim() !== "") {
-    head.append(h("span", { class: "af-question-chip" }, q.header.trim()));
-  }
-  head.append(h("span", { class: "af-question-from" }, `${q.from} asks`));
-  card.append(head, h("p", { class: "af-question-text" }, q.question));
-  if (q.state === "answered" && q.answer) {
-    const dismiss = h("button", { type: "button", class: "af-question-dismiss", title: "Dismiss" }, icon("x"));
-    dismiss.setAttribute("aria-label", "Dismiss answered question");
-    dismiss.addEventListener("click", () => actions2.dismiss(entry));
-    head.append(dismiss);
-    card.append(h(
-      "p",
-      { class: "af-question-answer", role: "status" },
-      h("span", { class: "af-question-answer-label" }, "Answered: "),
-      answerWords(q)
-    ));
-    return card;
-  }
-  const error = h("p", { class: "af-question-error", role: "alert" });
-  error.hidden = true;
-  const controls = [];
-  const status = h("span", { class: "af-question-sending", role: "status" });
-  let other = null;
-  const send = (choices) => {
-    const built = buildAnswer(q, choices, other?.value ?? "");
-    if ("error" in built) {
-      error.textContent = built.error;
-      error.hidden = false;
-      return;
-    }
-    error.hidden = true;
-    for (const c of controls) c.disabled = true;
-    status.textContent = "Sending\u2026";
-    void actions2.answer(entry, built).then((msg) => {
-      status.textContent = "";
-      if (msg !== null) {
-        for (const c of controls) c.disabled = false;
-        error.textContent = msg;
-        error.hidden = false;
-      }
-    });
-  };
-  const options = h("div", { class: "af-question-options" });
-  const boxes = [];
-  for (const opt of q.options) {
-    const desc = opt.description && opt.description.trim() !== "" ? h("span", { class: "af-question-option-desc" }, opt.description.trim()) : null;
-    if (q.multi) {
-      const box = h("input", { type: "checkbox", class: "af-question-box", value: opt.label });
-      boxes.push(box);
-      controls.push(box);
-      const row = h("label", { class: "af-question-check" }, box, h("span", { class: "af-question-option-label" }, opt.label));
-      if (desc) row.append(desc);
-      options.append(row);
-    } else {
-      const btn = h("button", { type: "button", class: "af-question-option" }, h("span", { class: "af-question-option-label" }, opt.label));
-      if (desc) btn.append(desc);
-      btn.dataset.label = opt.label;
-      btn.addEventListener("click", () => send([opt.label]));
-      controls.push(btn);
-      options.append(btn);
-    }
-  }
-  card.append(options);
-  const foot = h("div", { class: "af-question-foot" });
-  if (q.allow_other) {
-    other = h("input", { type: "text", class: "af-question-other", placeholder: q.multi ? "Add your own answer (optional)\u2026" : "Or write your own answer\u2026" });
-    other.setAttribute("aria-label", "Other answer");
-    other.maxLength = 2e3;
-    controls.push(other);
-    foot.append(other);
-  }
-  if (q.multi || q.allow_other) {
-    const submit = h("button", { type: "button", class: "af-question-submit" }, q.multi ? "Submit" : "Send");
-    submit.addEventListener("click", () => send(q.multi ? boxes.filter((b) => b.checked).map((b) => b.value) : []));
-    controls.push(submit);
-    foot.append(submit);
-  }
-  if (other) {
-    const field2 = other;
-    field2.addEventListener("keydown", (ev) => {
-      if (ev.key === "Enter" && !ev.isComposing) {
-        ev.preventDefault();
-        send(q.multi ? boxes.filter((b) => b.checked).map((b) => b.value) : []);
-      }
-    });
-  }
-  foot.append(status);
-  card.append(foot, error);
-  return card;
-}
-var QuestionPanel = class {
-  constructor(actions2) {
+// src/question_slot.ts
+var QuestionSlot = class {
+  constructor(actions2, load = loadCardModule) {
     this.actions = actions2;
-    this.el = h("div", { class: "af-questions" });
+    this.load = load;
+    this.el.className = "af-questions";
     this.el.hidden = true;
   }
-  el;
-  cards = /* @__PURE__ */ new Map();
-  /** Shows exactly `entries` (the selected session's), in order. */
+  el = document.createElement("div");
+  panel = null;
+  loading = false;
+  latest = [];
   update(entries) {
-    const keep = new Set(entries.map((e) => e.view.id));
-    for (const [id, card] of this.cards) {
-      if (!keep.has(id)) {
-        card.el.remove();
-        this.cards.delete(id);
+    this.latest = entries;
+    if (this.panel) return this.panel.update(entries);
+    this.el.hidden = true;
+    if (entries.length === 0 || this.loading) return;
+    this.loading = true;
+    void this.load().then(
+      (m) => {
+        this.panel = new m.QuestionPanel(this.el, this.actions);
+        this.panel.update(this.latest);
+      },
+      () => {
       }
-    }
-    let prev = null;
-    for (const entry of entries) {
-      let card = this.cards.get(entry.view.id);
-      if (!card || card.state !== entry.view.state) {
-        const el2 = questionCard(entry, this.actions);
-        if (card) {
-          this.el.insertBefore(el2, card.el);
-          card.el.remove();
-        }
-        card = { state: entry.view.state, el: el2 };
-        this.cards.set(entry.view.id, card);
-      }
-      const want = prev ? prev.nextSibling : this.el.firstChild;
-      if (want !== card.el) this.el.insertBefore(card.el, want);
-      prev = card.el;
-    }
-    this.el.hidden = entries.length === 0;
+    ).finally(() => this.loading = false);
   }
 };
+function loadCardModule() {
+  return import(new URL("./lazy/question-card.js", import.meta.url).href);
+}
 
 // src/ui.ts
 var SKIPPED_REPO_REASON = {
@@ -20522,10 +20330,9 @@ var AppShell = class {
   // limit wall — or is resumed off it — WITHOUT a selection change, which is the
   // only thing that rebuilds the header, so patchMainHead toggles it in place.
   attentionChip = null;
-  /** The selected session's `af ask` cards (#8448), mounted between the header and
-   *  the terminal; it keeps each card across updates so a half-typed answer
-   *  survives unrelated session events. */
-  questionPanel = new QuestionPanel({
+  // The selected session's `af ask` cards (#8448), between the header and the
+  // terminal; the cards load lazily the first time a question is on screen.
+  questionPanel = new QuestionSlot({
     answer: (entry, input) => this.actions.answerQuestion?.(entry, input) ?? Promise.resolve("This client cannot answer questions."),
     dismiss: (entry) => this.actions.dismissQuestion?.(entry)
   });
@@ -22641,75 +22448,114 @@ function proposalModal(opts) {
   return handle;
 }
 
+// src/questions.ts
+async function listOpenQuestions(repoPath, token2) {
+  return (await af("ListQuestions", { repo_path: repoPath, state: "open" }, token2))?.questions ?? [];
+}
+function getQuestion(q, token2) {
+  return af("GetQuestion", { id: q.id, repo_id: q.repo_id }, token2);
+}
+function answerQuestion(q, a, token2) {
+  return af("AnswerQuestion", { id: q.id, repo_id: q.repo_id, choices: a.choices, text: a.text || void 0 }, token2);
+}
+function isAlreadyAnswered(e) {
+  return e instanceof ApiError && e.status === 409;
+}
+function questionSummary(q) {
+  return q.header?.trim() || q.question.split("\n")[0].trim();
+}
+function matchQuestions(sessions, byRepo) {
+  const out = [];
+  for (const [repo, views] of byRepo) {
+    for (const view of views) {
+      if (view.to !== "human" || view.from === "human" || view.state !== "open") continue;
+      const s = sessions.find((s2) => s2.id && s2.title === view.from && s2.worktree?.repo_path === repo && !isArchived(s2));
+      if (s?.id) out.push({ sessionId: s.id, view });
+    }
+  }
+  return out.sort(byCreated);
+}
+function byCreated(a, b) {
+  return a.view.created_at.localeCompare(b.view.created_at);
+}
+function questionRepos(sessions) {
+  return [...new Set(sessions.filter((s) => !isArchived(s)).map((s) => s.worktree?.repo_path ?? "").filter(Boolean))].sort();
+}
+function markOpenQuestions(sessions, open) {
+  const newest = /* @__PURE__ */ new Map();
+  for (const { sessionId, view } of open) newest.set(sessionId, { id: view.id, summary: questionSummary(view), created_at: view.created_at });
+  return sessions.map((s) => {
+    const mark = s.id ? newest.get(s.id) : void 0;
+    const had = s.open_question;
+    if (mark?.id === had?.id && mark?.summary === had?.summary) return s;
+    const next = { ...s, open_question: mark };
+    if (!mark) delete next.open_question;
+    return next;
+  });
+}
+
 // src/questions_sync.ts
-var QUESTIONS_EVENT_DEBOUNCE_MS = 150;
 var QUESTIONS_POLL_MS = 15e3;
+var STALE = "Disconnected before the answer was confirmed.";
 var QuestionsSync = class {
   constructor(deps) {
     this.deps = deps;
   }
   byRepo = /* @__PURE__ */ new Map();
   kept = [];
-  gate = createLatestRequestGate();
-  attentionSig = "";
-  timer = null;
-  /** The rows with their open questions marked, and the cards that go with
-   *  them, for `sessions` as they stand now. index.ts runs every session commit
-   *  through this, so a row from the daemon never drops its mark between reads. */
+  settled = /* @__PURE__ */ new Set();
+  conn = 0;
+  read = 0;
+  sig = "";
+  timer = false;
   decorate(sessions) {
     const live = new Set(sessions.map((s) => s.id));
     this.kept = this.kept.filter((e) => live.has(e.sessionId));
-    const keptIds = new Set(this.kept.map((e) => e.view.id));
-    const open = matchQuestions(sessions, this.byRepo).filter((e) => !keptIds.has(e.view.id));
-    return { sessions: markOpenQuestions(sessions, open), questions: mergeQuestionEntries(open, this.kept) };
+    const open = matchQuestions(sessions, this.byRepo);
+    return { sessions: markOpenQuestions(sessions, open), questions: [...open, ...this.kept].sort(byCreated) };
   }
-  /** Called with each committed session list: a change in any row's attention
-   *  request schedules a read. */
   noteSessions(sessions) {
-    const sig = sessions.map((s) => s.attention ? `${s.id}@${s.attention.set_at}` : "").filter(Boolean).join(",");
-    if (sig === this.attentionSig) return;
-    this.attentionSig = sig;
-    this.requestRefresh();
+    const sig = sessions.map((s) => s.attention ? `${s.id}@${s.attention.set_at}` : "").join();
+    if (sig !== this.sig) {
+      this.sig = sig;
+      this.requestRefresh();
+    }
   }
-  /** A debounced read: a burst of session events costs one. */
   requestRefresh() {
-    if (this.timer !== null) return;
-    const set = this.deps.setTimer ?? ((fn, ms) => setTimeout(fn, ms));
-    this.timer = set(() => {
-      this.timer = null;
+    if (this.timer) return;
+    this.timer = true;
+    (this.deps.setTimer ?? setTimeout)(() => {
+      this.timer = false;
       void this.refresh();
-    }, QUESTIONS_EVENT_DEBOUNCE_MS);
+    }, 150);
   }
-  /** Reads every live project's open questions and commits them. A project whose
-   *  read fails keeps what was last read for it, so a blip does not drop its
-   *  cards; a project with no live session any more is forgotten. */
   async refresh() {
     const tok = this.deps.readToken();
     if (tok === null) return;
-    const request = this.gate.begin();
+    const conn = this.conn;
+    const read = ++this.read;
     const repos = questionRepos(this.deps.sessions());
-    const list = this.deps.list ?? listOpenQuestions;
-    const results = await Promise.allSettled(repos.map((r) => list(r, tok)));
-    if (!request.isCurrent() || this.deps.readToken() !== tok) return;
+    const results = await Promise.allSettled(repos.map((r) => (this.deps.list ?? listOpenQuestions)(r, tok)));
+    if (conn !== this.conn || read !== this.read || this.deps.readToken() !== tok) return;
     const next = /* @__PURE__ */ new Map();
     repos.forEach((repo, i) => {
       const r = results[i];
-      if (r.status === "fulfilled") next.set(repo, r.value);
-      else if (this.byRepo.has(repo)) next.set(repo, this.byRepo.get(repo));
+      const views = r.status === "fulfilled" ? r.value : this.byRepo.get(repo);
+      if (views) next.set(repo, views.filter((v) => !this.settled.has(v.id)));
     });
     this.byRepo = next;
     this.commit();
   }
-  /** Answers as the operator. Resolves to null once the stored answer is
-   *  committed — this page's, or the standing one when another client answered
-   *  first (409) — or to the error to show on the card. */
   async answer(entry, input) {
     const tok = this.deps.readToken();
     if (tok === null) return "Not connected to the daemon.";
+    const conn = this.conn;
+    const stale = () => conn !== this.conn || this.deps.readToken() !== tok;
     let view;
     try {
       view = await (this.deps.answer ?? answerQuestion)(entry.view, input, tok);
     } catch (e) {
+      if (stale()) return STALE;
       if (!isAlreadyAnswered(e)) return errorText(e);
       try {
         view = await (this.deps.get ?? getQuestion)(entry.view, tok);
@@ -22717,26 +22563,29 @@ var QuestionsSync = class {
         return `Already answered, but the answer could not be read: ${errorText(e2)}`;
       }
     }
-    if (view.state !== "answered" || !view.answer) {
-      return "The daemon did not record an answer. Try again.";
-    }
-    this.kept = [...this.kept.filter((e) => e.view.id !== view.id), { sessionId: entry.sessionId, view }];
+    if (stale()) return STALE;
+    if (view.state !== "answered") return "The daemon did not record an answer. Try again.";
+    this.settle(view.id);
+    this.kept.push({ sessionId: entry.sessionId, view });
     this.commit();
     this.requestRefresh();
     return null;
   }
-  /** Drops an answered card. An open one cannot be dismissed — it is answered. */
   dismiss(entry) {
-    const before = this.kept.length;
-    this.kept = this.kept.filter((e) => e.view.id !== entry.view.id);
-    if (this.kept.length !== before) this.commit();
+    this.settle(entry.view.id);
+    this.commit();
   }
-  /** Forgets everything (sign-out), and disowns any read in flight. */
   reset() {
-    this.gate.invalidate();
+    this.conn++;
     this.byRepo = /* @__PURE__ */ new Map();
     this.kept = [];
-    this.attentionSig = "";
+    this.settled = /* @__PURE__ */ new Set();
+    this.sig = "";
+  }
+  settle(id) {
+    this.settled.add(id);
+    this.kept = this.kept.filter((e) => e.view.id !== id);
+    for (const [repo, views] of this.byRepo) this.byRepo.set(repo, views.filter((v) => v.id !== id));
   }
   commit() {
     const { sessions, questions } = this.decorate(this.deps.sessions());

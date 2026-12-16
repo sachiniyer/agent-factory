@@ -8,9 +8,9 @@ import assert from "node:assert/strict";
 
 import { ApiError } from "./api.js";
 import { installFakeDom, type FakeElement } from "./fakedom.js";
-import { answerWords, QuestionPanel, questionCard, type QuestionCardActions } from "./question_card.js";
+import { answerWords, buildAnswer, QuestionPanel, questionCard, type QuestionCardActions } from "./question_card.js";
+import { QuestionSlot } from "./question_slot.js";
 import {
-  buildAnswer,
   markOpenQuestions,
   matchQuestions,
   questionRepos,
@@ -253,8 +253,9 @@ test("an answered card shows the stored answer and dismisses", () => {
 test("the panel keeps a card across updates and rebuilds it only when its state changes", () => {
   const { restore } = installFakeDom();
   try {
-    const panel = new QuestionPanel(recorder().actions);
+    const panel = new QuestionPanel(document.createElement("div"), recorder().actions);
     const el = fake(panel.el);
+    el.hidden = true;
     assert.equal(el.hidden, true);
     panel.update([entry()]);
     assert.equal(el.hidden, false);
@@ -279,6 +280,7 @@ test("the panel keeps a card across updates and rebuilds it only when its state 
 // --- the sync: reads, answers, and 409 ------------------------------------------------
 
 function harness(opts: {
+  token?: () => string | null;
   list?: (repo: string) => Promise<QuestionView[]>;
   answer?: () => Promise<QuestionView>;
   get?: () => Promise<QuestionView>;
@@ -287,7 +289,7 @@ function harness(opts: {
   const commits: QuestionEntry[][] = [];
   const timers: (() => void)[] = [];
   const sync = new QuestionsSync({
-    readToken: () => "",
+    readToken: opts.token ?? (() => ""),
     sessions: () => sessions,
     commit: (q, s) => {
       commits.push(q);
@@ -318,9 +320,11 @@ test("answering keeps the stored answer on screen and clears the mark", async ()
   assert.equal(h.rows()[0].open_question, undefined, "an answered question no longer flags the session");
   assert.equal(h.timers.length, 1, "a re-read is scheduled for the next open question");
   h.sync.dismiss(last[0]);
-  // The stale open listing from before the answer is still cached, so the card
-  // comes back open until the next read — but only after dismissal.
-  assert.equal(h.commits.at(-1)![0].view.state, "open");
+  // Codex P2 (#8522): the open listing read before the answer is still cached;
+  // dismissing must not bring the question's controls or its flag back.
+  assert.deepEqual(h.commits.at(-1), [], "a dismissed answered card stays gone");
+  assert.equal(h.rows()[0].open_question, undefined);
+  // ...nor may a read that started before the answer and lands after it.
 });
 
 test("a 409 shows the standing answer instead of an error", async () => {
@@ -360,4 +364,92 @@ test("an attention change schedules one debounced read", () => {
   assert.equal(h.timers.length, 1, "no change, no read");
   h.sync.noteSessions([session()]);
   assert.equal(h.timers.length, 2);
+});
+
+test("a dismissed answer does not come back from a read that started before it", async () => {
+  let release: (v: QuestionView[]) => void = () => {};
+  let slow = false;
+  const answered = view({ state: "answered", answer: { id: "a1", from: "human", created_at: "t", choices: ["Postgres"] } });
+  const h = harness({
+    list: () => (slow ? new Promise((r) => (release = r)) : Promise.resolve([view()])),
+    answer: () => Promise.resolve(answered),
+  });
+  await h.sync.refresh();
+  slow = true;
+  const inFlight = h.sync.refresh();
+  await h.sync.answer(entry(), { choices: ["Postgres"], text: "" });
+  h.sync.dismiss({ sessionId: "s-worker", view: answered });
+  release([view()]); // the stale listing still says open
+  await inFlight;
+  assert.deepEqual(h.commits.at(-1), [], "the stale listing must not resurrect the answered question");
+});
+
+test("an answer that completes after a reconnect commits nothing (Codex P2, #8522)", async () => {
+  let resolve: (v: QuestionView) => void = () => {};
+  const answered = view({ state: "answered", answer: { id: "a1", from: "human", created_at: "t", choices: ["Postgres"] } });
+  const h = harness({ answer: () => new Promise((r) => (resolve = r)) });
+  await h.sync.refresh();
+  const pending = h.sync.answer(entry(), { choices: ["Postgres"], text: "" });
+  h.sync.reset(); // sign-out + reconnect with the same token
+  const before = h.commits.length;
+  resolve(answered);
+  assert.notEqual(await pending, null, "the stale completion reports, not success");
+  assert.equal(h.commits.length, before, "nothing is committed into the new connection");
+  await h.sync.refresh();
+  assert.deepEqual(h.commits.at(-1)?.map((e) => e.view.state), ["open"], "the old answer is not kept");
+});
+
+test("a 409 readback that lands after a reconnect commits nothing", async () => {
+  let resolve: (v: QuestionView) => void = () => {};
+  const standing = view({ state: "answered", answer: { id: "a0", from: "human", created_at: "t", choices: ["SQLite"] } });
+  const h = harness({
+    answer: () => Promise.reject(new ApiError(409, "already answered")),
+    get: () => new Promise((r) => (resolve = r)),
+  });
+  await h.sync.refresh();
+  const pending = h.sync.answer(entry(), { choices: ["Postgres"], text: "" });
+  await flush();
+  h.sync.reset();
+  const before = h.commits.length;
+  resolve(standing);
+  assert.notEqual(await pending, null);
+  assert.equal(h.commits.length, before);
+});
+
+test("an answer under a different token commits nothing", async () => {
+  let tok: string | null = "a";
+  let resolve: (v: QuestionView) => void = () => {};
+  const h = harness({ token: () => tok, answer: () => new Promise((r) => (resolve = r)) });
+  await h.sync.refresh();
+  const pending = h.sync.answer(entry(), { choices: ["Postgres"], text: "" });
+  tok = "b";
+  const before = h.commits.length;
+  resolve(view({ state: "answered", answer: { id: "a1", from: "human", created_at: "t", choices: ["Postgres"] } }));
+  assert.notEqual(await pending, null);
+  assert.equal(h.commits.length, before);
+});
+
+test("the slot loads the card chunk only once a question is on screen, then shows the latest", async () => {
+  const { restore } = installFakeDom();
+  try {
+    let loads = 0;
+    let finish: () => void = () => {};
+    const slot = new QuestionSlot(recorder().actions, () => {
+      loads++;
+      return new Promise((r) => (finish = () => r({ QuestionPanel } as never)));
+    });
+    const el = fake(slot.el);
+    slot.update([]);
+    assert.equal(loads, 0, "no question, no fetch");
+    slot.update([entry()]);
+    slot.update([entry(), entry(view({ id: "q2", created_at: "2026-12-16T11:00:00Z" }))]);
+    assert.equal(loads, 1, "one fetch however many updates arrive while it loads");
+    assert.equal(el.hidden, true);
+    finish();
+    await flush();
+    assert.equal(el.hidden, false);
+    assert.deepEqual(el.querySelectorAll(".af-question").map((c) => c.dataset.questionId), ["q1", "q2"], "the newest entries, not the first");
+  } finally {
+    restore();
+  }
 });

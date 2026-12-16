@@ -260,9 +260,9 @@ const pendingRestores = new PendingRestores(
 );
 const connectionGate = createLatestRequestGate();
 
-/** The open `af ask` questions (#8448): read on a poll and soon after any
- *  session's attention request changes, committed with the session rows they
- *  mark. See questions_sync.ts. */
+// The open `af ask` questions (#8448): read on a poll and soon after any
+// session's attention request changes, committed with the session rows they
+// mark. See questions_sync.ts.
 const questionsSync = new QuestionsSync({
   readToken: () => token,
   sessions: () => store.get().sessions,

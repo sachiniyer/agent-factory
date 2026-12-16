@@ -1,25 +1,42 @@
 // `af ask` questions in the web client (#8448 PR 2): the wire shapes of the
-// question routes, their calls, and the pure rules that tie an open question
-// to the session that asked it. DOM-free, so the matching and the answer
-// rules are unit-tested (questions.test.ts) without a browser; the card that
-// renders a question lives in question_card.ts.
+// question routes, their calls, and the pure rules that tie an open question to
+// the session that asked it. This half ships in the startup bundle, which
+// esbuild emits unminified with function comments kept, so it stays small and
+// its notes live here; the card that renders a question, and the rules an
+// answer must fit, are the lazy chunk question_card.ts.
 //
 // The web answers as the operator: it sends no session_id, so the daemon stamps
 // the answer as `human` — the only caller that may answer a question to human
-// (docs/http-api.md "Questions"). The agent polls for the answer; nothing here
-// writes to its pane.
+// (docs/http-api.md "Questions"). The agent polls; nothing here writes to its
+// pane.
+//
+//   - listOpenQuestions reads one project by its repo root, the key the session
+//     rows carry (worktree.repo_path). Titles can repeat across projects; the
+//     repo root is what tells their questions apart.
+//   - isAlreadyAnswered is the daemon's "the first answer stands" refusal (409).
+//   - questionSummary is the header chip, else the question's first line.
+//   - matchQuestions ties a question addressed to the human, asked by a session
+//     (`from` is its title), to that session in the same project; an archived
+//     row never carries one. Oldest first.
+//   - markOpenQuestions marks each row with its newest open question, so every
+//     "needs you" surface (the rail glyph, the filter, the counts, the header
+//     chip) treats it like the agent's own attention request. The daemon raises
+//     that request when the agent asks, but it can clear (the user replies in
+//     the pane) while the question is still open; the mark keeps the session
+//     flagged until it is answered. An unchanged row keeps its object, so a read
+//     that finds nothing new does not make every rail row look changed.
 
 import { af, ApiError } from "./api.js";
 import { isArchived } from "./status.js";
 import type { OpenQuestionMark, SessionData } from "./types.js";
 
-/** One option of a question, as the daemon stores it (mail.QuestionOption). */
+// One option of a question, as the daemon stores it (mail.QuestionOption).
 export interface QuestionOption {
   label: string;
   description?: string;
 }
 
-/** The answer half of a question view (daemon AnswerView). */
+// The answer half of a question view (daemon AnswerView).
 export interface AnswerView {
   id: string;
   from: string;
@@ -28,7 +45,7 @@ export interface AnswerView {
   text?: string;
 }
 
-/** A question view (daemon QuestionView); field names match its JSON tags. */
+// A question view (daemon QuestionView); field names match its JSON tags.
 export interface QuestionView {
   id: string;
   repo_id: string;
@@ -44,139 +61,69 @@ export interface QuestionView {
   answer: AnswerView | null;
 }
 
-/** A question the web shows on a session: the view, and the session it is on. */
+// A question the web shows on a session: the view, and the session it is on.
 export interface QuestionEntry {
   sessionId: string;
   view: QuestionView;
 }
 
-/** What AnswerQuestion takes besides the id. */
+// What AnswerQuestion takes besides the id.
 export interface AnswerInput {
   choices: string[];
   text: string;
 }
 
-/** The open questions to the human in one project, named by its repo root. The
- *  project is the one the session rows carry (worktree.repo_path), so every
- *  view that comes back belongs to that project's sessions — titles can repeat
- *  across projects, and the repo root is what tells them apart. */
-export async function listOpenQuestions(repoPath: string, token: string, signal?: AbortSignal): Promise<QuestionView[]> {
-  const data = await af<{ questions?: QuestionView[] }>("ListQuestions", { repo_path: repoPath, state: "open" }, token, signal);
-  return data?.questions ?? [];
+type QuestionRef = Pick<QuestionView, "id" | "repo_id">;
+
+export async function listOpenQuestions(repoPath: string, token: string): Promise<QuestionView[]> {
+  return (await af<{ questions?: QuestionView[] }>("ListQuestions", { repo_path: repoPath, state: "open" }, token))?.questions ?? [];
 }
 
-/** Reads one question as the operator (its addressee). */
-export function getQuestion(view: Pick<QuestionView, "id" | "repo_id">, token: string): Promise<QuestionView> {
-  return af<QuestionView>("GetQuestion", { id: view.id, repo_id: view.repo_id }, token);
+export function getQuestion(q: QuestionRef, token: string): Promise<QuestionView> {
+  return af<QuestionView>("GetQuestion", { id: q.id, repo_id: q.repo_id }, token);
 }
 
-/** Answers a question as the operator and returns the stored, answered view. */
-export function answerQuestion(view: Pick<QuestionView, "id" | "repo_id">, answer: AnswerInput, token: string): Promise<QuestionView> {
-  const body: Record<string, unknown> = { id: view.id, repo_id: view.repo_id };
-  if (answer.choices.length > 0) body.choices = answer.choices;
-  if (answer.text !== "") body.text = answer.text;
-  return af<QuestionView>("AnswerQuestion", body, token);
+export function answerQuestion(q: QuestionRef, a: AnswerInput, token: string): Promise<QuestionView> {
+  return af<QuestionView>("AnswerQuestion", { id: q.id, repo_id: q.repo_id, choices: a.choices, text: a.text || undefined }, token);
 }
 
-/** The daemon's "the first answer stands" refusal: someone (another tab, the
- *  CLI, the TUI) answered first. The card then shows the standing answer. */
 export function isAlreadyAnswered(e: unknown): boolean {
   return e instanceof ApiError && e.status === 409;
 }
 
-/** The question's short name: its header chip, else its first line. */
 export function questionSummary(q: Pick<QuestionView, "header" | "question">): string {
-  const header = (q.header ?? "").trim();
-  if (header !== "") return header;
-  return (q.question.split("\n")[0] ?? "").trim();
+  return q.header?.trim() || q.question.split("\n")[0].trim();
 }
 
-/** The answer a card's controls make, or the reason it cannot be sent yet. The
- *  rules are the daemon's (mail.ValidateAnswer), checked here so a click that
- *  could only be refused never leaves the page:
- *    - every choice is one of the labels;
- *    - a single-choice question takes one choice, or the free text instead;
- *    - free text needs allow_other;
- *    - an answer says something. */
-export function buildAnswer(q: QuestionView, choices: readonly string[], other: string): AnswerInput | { error: string } {
-  const text = other.trim();
-  const labels = new Set(q.options.map((o) => o.label));
-  const picked = choices.filter((c) => labels.has(c));
-  if (text !== "" && !q.allow_other) {
-    return { error: "This question takes only the listed options." };
-  }
-  if (!q.multi && picked.length + (text === "" ? 0 : 1) > 1) {
-    return { error: "Pick one option, or write your own answer." };
-  }
-  if (picked.length === 0 && text === "") {
-    return { error: q.multi ? "Pick at least one option." : "Pick an option." };
-  }
-  return { choices: picked, text };
-}
-
-/** Matches each project's open questions to the live session that asked them.
- *  A question is on a session when it is addressed to the human, was asked by a
- *  session (its `from` is the session's title), and came from that session's
- *  project. Archived rows never carry one: their questions stay open for the
- *  CLI, but an archived session is not asking anything of anyone right now.
- *  Returns entries oldest first, the order the daemon lists them in. */
 export function matchQuestions(sessions: readonly SessionData[], byRepo: ReadonlyMap<string, readonly QuestionView[]>): QuestionEntry[] {
   const out: QuestionEntry[] = [];
-  for (const [repoPath, views] of byRepo) {
+  for (const [repo, views] of byRepo) {
     for (const view of views) {
       if (view.to !== "human" || view.from === "human" || view.state !== "open") continue;
-      const owner = sessions.find((s) => s.id && s.title === view.from && s.worktree?.repo_path === repoPath && !isArchived(s));
-      if (owner?.id) out.push({ sessionId: owner.id, view });
+      const s = sessions.find((s) => s.id && s.title === view.from && s.worktree?.repo_path === repo && !isArchived(s));
+      if (s?.id) out.push({ sessionId: s.id, view });
     }
   }
-  out.sort((a, b) => a.view.created_at.localeCompare(b.view.created_at));
-  return out;
+  return out.sort(byCreated);
 }
 
-/** The repo roots whose questions the web reads: each live session's project. */
+export function byCreated(a: QuestionEntry, b: QuestionEntry): number {
+  return a.view.created_at.localeCompare(b.view.created_at);
+}
+
 export function questionRepos(sessions: readonly SessionData[]): string[] {
-  const roots = new Set<string>();
-  for (const s of sessions) {
-    const root = s.worktree?.repo_path;
-    if (root && !isArchived(s)) roots.add(root);
-  }
-  return [...roots].sort();
+  return [...new Set(sessions.filter((s) => !isArchived(s)).map((s) => s.worktree?.repo_path ?? "").filter(Boolean))].sort();
 }
 
-/** The sessions with each one's newest open question marked on it, so every
- *  "needs you" surface (the rail glyph, the filter, the counts, the header chip)
- *  sees an open question exactly as it sees the agent's own attention request.
- *  The daemon raises that request when the agent asks, but the request can clear
- *  (the user replies in the pane) while the question is still open; the mark is
- *  what keeps the session flagged until it is answered.
- *
- *  A row whose mark did not change is returned as the same object, so a refresh
- *  that finds nothing new does not make every rail row look changed. */
-export function markOpenQuestions(sessions: readonly SessionData[], entries: readonly QuestionEntry[]): SessionData[] {
+export function markOpenQuestions(sessions: readonly SessionData[], open: readonly QuestionEntry[]): SessionData[] {
   const newest = new Map<string, OpenQuestionMark>();
-  for (const e of entries) {
-    if (e.view.state !== "open") continue;
-    newest.set(e.sessionId, { id: e.view.id, summary: questionSummary(e.view), created_at: e.view.created_at });
-  }
+  for (const { sessionId, view } of open) newest.set(sessionId, { id: view.id, summary: questionSummary(view), created_at: view.created_at });
   return sessions.map((s) => {
     const mark = s.id ? newest.get(s.id) : undefined;
     const had = s.open_question;
-    if (!mark && !had) return s;
-    if (mark && had && had.id === mark.id && had.summary === mark.summary) return s;
-    if (!mark) {
-      const { open_question: _drop, ...rest } = s;
-      return rest;
-    }
-    return { ...s, open_question: mark };
+    if (mark?.id === had?.id && mark?.summary === had?.summary) return s;
+    const next = { ...s, open_question: mark };
+    if (!mark) delete next.open_question;
+    return next;
   });
-}
-
-/** The cards to show: the open questions just read, plus the ones this page
- *  answered (or found answered) that the user has not dismissed yet, so the
- *  stored answer stays on screen after Submit instead of the card vanishing. */
-export function mergeQuestionEntries(open: readonly QuestionEntry[], kept: readonly QuestionEntry[]): QuestionEntry[] {
-  const keptIds = new Set(kept.map((e) => e.view.id));
-  const out = [...open.filter((e) => !keptIds.has(e.view.id)), ...kept];
-  out.sort((a, b) => a.view.created_at.localeCompare(b.view.created_at));
-  return out;
 }

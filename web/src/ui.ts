@@ -86,7 +86,7 @@ import { activeRevealKey, scrollDeltaToReveal, shouldRevealActive, tabOverflowFl
 import { pressDistance, TAB_PRESS_LIMITS, tabDragFeedbackRegion, tabPressVerdict } from "./tabtouch.js";
 import { KeyedRows, orderChildren } from "./keyed-rows.js";
 import { sessionKey } from "./sessions.js";
-import { QuestionPanel } from "./question_card.js";
+import { QuestionSlot } from "./question_slot.js";
 import type { AnswerInput, QuestionEntry } from "./questions.js";
 import { listToken, rebuildKeepingScroll } from "./scrollkeep.js";
 import { TasksPane } from "./tasks.js";
@@ -1206,10 +1206,9 @@ export class AppShell {
   // limit wall — or is resumed off it — WITHOUT a selection change, which is the
   // only thing that rebuilds the header, so patchMainHead toggles it in place.
   private attentionChip: ReturnType<typeof terminalChrome>["attention"] | null = null;
-  /** The selected session's `af ask` cards (#8448), mounted between the header and
-   *  the terminal; it keeps each card across updates so a half-typed answer
-   *  survives unrelated session events. */
-  private readonly questionPanel = new QuestionPanel({
+  // The selected session's `af ask` cards (#8448), between the header and the
+  // terminal; the cards load lazily the first time a question is on screen.
+  private readonly questionPanel = new QuestionSlot({
     answer: (entry, input) => this.actions.answerQuestion?.(entry, input) ?? Promise.resolve("This client cannot answer questions."),
     dismiss: (entry) => this.actions.dismissQuestion?.(entry),
   });

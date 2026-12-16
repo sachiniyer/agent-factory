@@ -65,6 +65,23 @@ await build({
   logLevel: "info",
 });
 
+// The `af ask` question card (#8448, question_card.ts) is its own small lazy
+// chunk, loaded by question_slot.ts the first time a question is on screen. A
+// separate build, not an entry of the Docs build above: it shares nothing with
+// CodeMirror, and an entry there would perturb that build's split chunks.
+await build({
+  entryPoints: { "question-card": "src/question_card.ts" },
+  bundle: true,
+  format: "esm",
+  platform: "browser",
+  target: "es2022",
+  outdir: "dist/lazy",
+  sourcemap: false,
+  minify: true,
+  legalComments: "none",
+  logLevel: "info",
+});
+
 // The Mermaid library ships as the render frame's own DOCUMENT,
 // dist/lazy/mermaid-frame.html (#6642, #6669): the Docs pane navigates a
 // sandboxed iframe to it when a doc being previewed holds a ```mermaid fence.

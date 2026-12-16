@@ -306,8 +306,7 @@ export function operatorKind(s: SessionData): OperatorKind {
 
 /** True when the agent asked for the user and the row is still live. The daemon
  * clears the request on Lost/Dead/Archived; this guard keeps a stale projection
- * from painting it over those glyphs. An open `af ask` question (#8448) counts the
- * same: the session needs the user until it is answered. */
+ * from painting it over those glyphs. An open `af ask` question counts too. */
 export function hasAttention(s: SessionData): boolean {
   if (!s.attention && !s.open_question) {
     return false;
@@ -329,8 +328,8 @@ export function attentionWords(count: number): string {
   return count === 1 ? "1 session needs attention" : `${count} sessions need attention`;
 }
 
-/** The reason the agent gave with its attention request, trimmed, or "". With no
- *  request (or one without a reason), an open question's summary stands in. */
+/** The reason the agent gave with its attention request, else the open question's
+ *  summary, trimmed, or "". */
 export function attentionReason(s: SessionData): string {
   if (!hasAttention(s)) return "";
   const reason = (s.attention?.reason ?? "").trim();
