@@ -28,6 +28,13 @@ var (
 	targetDeliverPoll = 100 * time.Millisecond
 )
 
+// targetDeliverSleep is the wait-then-send path's pause between polls. It is
+// time.Sleep in production; the #8472 regression test substitutes a function
+// that hands control to the test, so it can stage each intermediate state of a
+// concurrent create (absent, on disk but not restorable, registered) at an
+// exact poll instead of racing a timer.
+var targetDeliverSleep = time.Sleep
+
 // testHookDeliverAfterTargetLock fires in DeliverPrompt immediately after the
 // per-target lock is acquired, before the op lock is taken (inside SendPrompt).
 // No-op in production; the #2006 ABBA regression test substitutes a signal so it
@@ -121,6 +128,19 @@ func (e tearingDownError) Error() string {
 	return fmt.Sprintf("target session %q is being deleted; prompt not delivered", e.title)
 }
 func (e tearingDownError) Is(target error) bool { return target == errTargetTearingDown }
+
+// errTargetNotRestorable matches a send refused because the target's durable
+// record resolved but its instance could not be restored — for a session another
+// creator is still materializing, a transient state (#8472). Nothing was sent.
+var errTargetNotRestorable = errors.New("the target session could not be restored")
+
+// targetNotRestorableError is that refusal, worded as before.
+type targetNotRestorableError struct{ title string }
+
+func (e targetNotRestorableError) Error() string {
+	return fmt.Sprintf("failed to restore instance %q; %s", e.title, notDeliveredMarker)
+}
+func (e targetNotRestorableError) Is(target error) bool { return target == errTargetNotRestorable }
 
 func (e *notAttemptedError) Error() string        { return e.err.Error() }
 func (e *notAttemptedError) Unwrap() error        { return e.err }
@@ -376,34 +396,8 @@ func (m *Manager) deliverPromptWithOutcome(req DeliverPromptRequest) (string, se
 		// send into it. Genuine conflicts (branch collisions, config errors)
 		// are not retryable and surface as-is.
 		if isConcurrentCreateErr(err) {
-			if werr := m.waitForTargetSession(repo.ID, req.Title); werr != nil {
-				// The target never materialized within the wait (it was deleted or
-				// targetDeliverWait elapsed): nothing was
-				// sent, so this is pre-flight and must refund (#2501). This is the
-				// outage path — a 30s wait that times out repeatedly would otherwise
-				// drain the budget the recovery needs.
-				return "", session.PromptCouldNotConfirm, false, session.InstanceData{}, notAttempted(werr)
-			}
-			// A TUI can attach during the wait above, so re-check the defer lease
-			// before sending — otherwise this path pastes into an attached pane the
-			// "exists" path would have deferred (#1638).
-			if m.deferWhileAttached(repo.ID, req) {
-				if req.TaskOrigin && m.taskTargetAtUsageLimit(repo.ID, req.Title) {
-					return TaskStatusLimitParked, session.PromptNotDelivered, false, session.InstanceData{}, nil
-				}
-				return StatusDeferredAttached, session.PromptNotDelivered, false, session.InstanceData{}, nil
-			}
-			deliveryStatus, serr := m.SendPromptWithStatus(SendPromptRequest{
-				Title: req.Title, RepoID: repo.ID, Prompt: req.Prompt, TaskOrigin: req.TaskOrigin,
-				TaskID: req.TaskID, SessionID: req.SessionID,
-			})
-			if serr != nil {
-				if errors.Is(serr, errTargetLimitReached) {
-					return TaskStatusLimitParked, session.PromptNotDelivered, false, session.InstanceData{}, nil
-				}
-				return "", session.PromptCouldNotConfirm, false, session.InstanceData{}, serr
-			}
-			return "sent", deliveryStatus, false, session.InstanceData{}, nil
+			status, deliveryStatus, werr := m.waitThenSendToTarget(repo.ID, req)
+			return status, deliveryStatus, false, session.InstanceData{}, werr
 		}
 		// A committed auto-create (#3357) provisioned a sandbox it could not
 		// confirm teardown/startup for, but it durably recorded the session —
@@ -557,7 +551,13 @@ func (m *Manager) targetSessionState(repoID, title string) (exists, deleting boo
 // final per-instance observation fence: refusing from this point-in-time sample
 // can skip an occurrence while an already-captured healthy snapshot is settling.
 func (m *Manager) waitForTargetSession(repoID, title string) error {
-	deadline := time.Now().Add(targetDeliverWait)
+	return m.waitForTargetSessionUntil(repoID, title, time.Now().Add(targetDeliverWait))
+}
+
+// waitForTargetSessionUntil is waitForTargetSession against a caller-owned
+// deadline, so waitThenSendToTarget can resume waiting after a not-yet-
+// restorable send without granting itself a fresh budget.
+func (m *Manager) waitForTargetSessionUntil(repoID, title string, deadline time.Time) error {
 	for {
 		exists, deleting, err := m.targetSessionState(repoID, title)
 		if err != nil {
@@ -577,7 +577,59 @@ func (m *Manager) waitForTargetSession(repoID, title string) error {
 		if !time.Now().Before(deadline) {
 			return fmt.Errorf("timed out waiting for target session %q to be created; %s", title, notDeliveredMarker)
 		}
-		time.Sleep(targetDeliverPoll)
+		targetDeliverSleep(targetDeliverPoll)
+	}
+}
+
+// waitThenSendToTarget is DeliverPrompt's concurrent-create path (#865): another
+// creator holds the title, so wait for the session and send into it, all within
+// one targetDeliverWait budget.
+//
+// "Exists" is not "deliverable" (#8472). waitForTargetSession ends as soon as the
+// durable record is on disk, but an outside creator publishes that record before
+// its instance can be restored and attached, so a send in that window fails to
+// restore — a pre-flight failure that sent nothing. That is the session still
+// materializing, not a terminal refusal: go back to waiting on the same
+// deadline. Any other send outcome, success or failure, ends the wait. A record
+// that never becomes restorable is bounded by the deadline exactly as an absent
+// session is, and the refusal says which condition it timed out on.
+func (m *Manager) waitThenSendToTarget(repoID string, req DeliverPromptRequest) (string, session.PromptDeliveryStatus, error) {
+	deadline := time.Now().Add(targetDeliverWait)
+	for {
+		if werr := m.waitForTargetSessionUntil(repoID, req.Title, deadline); werr != nil {
+			// The target never materialized within the wait (it was deleted or
+			// targetDeliverWait elapsed): nothing was sent, so this is pre-flight
+			// and must refund (#2501). This is the outage path — a 30s wait that
+			// times out repeatedly would otherwise drain the budget the recovery
+			// needs.
+			return "", session.PromptCouldNotConfirm, notAttempted(werr)
+		}
+		// A TUI can attach during the wait above, so re-check the defer lease
+		// before sending — otherwise this path pastes into an attached pane the
+		// "exists" path would have deferred (#1638).
+		if m.deferWhileAttached(repoID, req) {
+			if req.TaskOrigin && m.taskTargetAtUsageLimit(repoID, req.Title) {
+				return TaskStatusLimitParked, session.PromptNotDelivered, nil
+			}
+			return StatusDeferredAttached, session.PromptNotDelivered, nil
+		}
+		deliveryStatus, serr := m.SendPromptWithStatus(SendPromptRequest{
+			Title: req.Title, RepoID: repoID, Prompt: req.Prompt, TaskOrigin: req.TaskOrigin,
+			TaskID: req.TaskID, SessionID: req.SessionID,
+		})
+		if serr == nil {
+			return "sent", deliveryStatus, nil
+		}
+		if errors.Is(serr, errTargetLimitReached) {
+			return TaskStatusLimitParked, session.PromptNotDelivered, nil
+		}
+		if !errors.Is(serr, errTargetNotRestorable) {
+			return "", session.PromptCouldNotConfirm, serr
+		}
+		if !time.Now().Before(deadline) {
+			return "", session.PromptCouldNotConfirm, notAttempted(fmt.Errorf("timed out waiting for target session %q to become restorable: %w", req.Title, serr))
+		}
+		targetDeliverSleep(targetDeliverPoll)
 	}
 }
 

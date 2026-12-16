@@ -1034,6 +1034,13 @@ func TestIsConcurrentCreateErr(t *testing.T) {
 // delivery property: "root" is an ordinary title, so a delivery racing an
 // outside creator's reservation drops into the same wait-then-send path any
 // titled session gets — deliveries to root keep landing.
+//
+// It also pins #8472: the outside creator publishes the durable record before
+// its instance is restorable, and a delivery that observes the record in that
+// window must keep waiting rather than fail the restore and drop the prompt.
+// The test owns every poll through targetDeliverSleep, so each intermediate
+// state — absent, on disk but not restorable, registered — is staged at an
+// exact poll instead of raced against a timer.
 func TestDeliverPrompt_RootTargetWaitsForConcurrentCreateThenSends(t *testing.T) {
 	t.Setenv("AGENT_FACTORY_HOME", testguard.SocketTempDir(t))
 	rec := installRecordingBackend(t)
@@ -1056,12 +1063,34 @@ func TestDeliverPrompt_RootTargetWaitsForConcurrentCreateThenSends(t *testing.T)
 	manager.reservedTitles[key] = struct{}{}
 	manager.mu.Unlock()
 
-	var wg sync.WaitGroup
+	// Each poll of the wait hands control to the test and blocks until released.
+	polled := make(chan struct{})
+	release := make(chan struct{})
+	// stop frees a delivery parked in a poll if the test ends early, so a failed
+	// run does not strand the goroutine.
+	stop := make(chan struct{})
+	origSleep := targetDeliverSleep
+	targetDeliverSleep = func(time.Duration) {
+		select {
+		case polled <- struct{}{}:
+		case <-stop:
+			return
+		}
+		select {
+		case <-release:
+		case <-stop:
+		}
+	}
+	t.Cleanup(func() {
+		close(stop)
+		targetDeliverSleep = origSleep
+	})
+
 	var status string
 	var deliverErr error
-	wg.Add(1)
+	done := make(chan struct{})
 	go func() {
-		defer wg.Done()
+		defer close(done)
 		status, deliverErr = manager.DeliverPrompt(DeliverPromptRequest{
 			Title:    "root",
 			RepoPath: repoPath,
@@ -1069,10 +1098,35 @@ func TestDeliverPrompt_RootTargetWaitsForConcurrentCreateThenSends(t *testing.T)
 			Prompt:   "monitor-event",
 		})
 	}()
+	// awaitPoll blocks until the delivery is parked in a poll. A delivery that
+	// returns instead has given up while the creator is still mid-create.
+	awaitPoll := func(stage string) {
+		t.Helper()
+		select {
+		case <-polled:
+		case <-done:
+			t.Fatalf("delivery to a momentarily-absent root must wait-then-send, not error (%s): status=%q err=%v", stage, status, deliverErr)
+		case <-time.After(30 * time.Second):
+			t.Fatalf("delivery never reached its poll (%s)", stage)
+		}
+	}
 
-	// A short while into the delivery's wait, the outside creator finishes:
-	// register the instance (recording backend) and drop the reservation.
-	time.Sleep(100 * time.Millisecond)
+	// Poll 1: the title is reserved and nothing is on disk.
+	awaitPoll("title reserved, nothing on disk")
+	// The outside creator publishes its durable record, but the instance is not
+	// restorable yet: a Running row with no tmux/backend to attach to.
+	seedDiskInstance(t, repo.ID, "root", repoPath)
+	release <- struct{}{}
+
+	// Poll 2: the record is on disk, so the wait sees "exists", and the send
+	// finds a record it cannot restore. That is the creator still materializing,
+	// so the delivery must be back in its wait, with nothing sent.
+	awaitPoll("record on disk, not yet restorable")
+	if got := rec.snapshot(); len(got) != 0 {
+		t.Fatalf("nothing may be delivered while the target is unrestorable, got %v", got)
+	}
+	// The outside creator finishes: register the instance (recording backend)
+	// and drop the reservation.
 	inst, err := session.NewInstance(session.InstanceOptions{Title: "root", Path: repoPath, Program: "claude"})
 	if err != nil {
 		t.Fatalf("NewInstance: %v", err)
@@ -1080,13 +1134,19 @@ func TestDeliverPrompt_RootTargetWaitsForConcurrentCreateThenSends(t *testing.T)
 	inst.SetBackend(recordingBackend{readyFakeBackend{session.NewFakeBackend()}, rec})
 	inst.SetStartedForTest(true)
 	inst.SetStatusForTest(session.Running)
-	seedDiskInstance(t, repo.ID, "root", repoPath)
 	manager.mu.Lock()
 	manager.instances[key] = inst
 	delete(manager.reservedTitles, key)
 	manager.mu.Unlock()
+	release <- struct{}{}
 
-	wg.Wait()
+	select {
+	case <-done:
+	case <-polled:
+		t.Fatalf("delivery kept waiting after the target became restorable")
+	case <-time.After(30 * time.Second):
+		t.Fatalf("delivery did not finish after the target became restorable")
+	}
 
 	if deliverErr != nil {
 		t.Fatalf("delivery to a momentarily-absent root must wait-then-send, not error: %v", deliverErr)
