@@ -82,6 +82,7 @@ function stage(names: string[]): {
     connectionGate: { invalidate() {} },
     pendingRestores: { reset() {} },
     optimisticSessions: { reset() {} },
+    questionsSync: { reset() {} },
     stopStream() {},
     closeOverlays() {},
     clearToken() {},

@@ -6686,7 +6686,7 @@ function operatorKind(s) {
   return "needs-you";
 }
 function hasAttention(s) {
-  if (!s.attention) {
+  if (!s.attention && !s.open_question) {
     return false;
   }
   const kind = rowKind(s);
@@ -6700,7 +6700,9 @@ function attentionWords(count) {
   return count === 1 ? "1 session needs attention" : `${count} sessions need attention`;
 }
 function attentionReason(s) {
-  return hasAttention(s) ? (s.attention?.reason ?? "").trim() : "";
+  if (!hasAttention(s)) return "";
+  const reason = (s.attention?.reason ?? "").trim();
+  return reason !== "" ? reason : (s.open_question?.summary ?? "").trim();
 }
 function rowDot(s) {
   if (hasAttention(s)) {
@@ -7099,7 +7101,7 @@ function isMutationOutcomeUncertain(e) {
   return isMutationCommittedError(e) || !(e instanceof ApiError) || !e.daemonRejected;
 }
 var CLIENT_VERSION_HEADER = "X-AF-Client-Version";
-var CLIENT_VERSION = "df9feac8c9ed";
+var CLIENT_VERSION = "0db3be50b222";
 async function af(method, body, token2, signal) {
   const headers = {
     "Content-Type": "application/json",
@@ -8334,8 +8336,9 @@ function attentionChip(onDismiss) {
   });
   const el2 = h("div", { class: "af-term-attention", role: "status" }, icon("bell", "af-term-attention-bell"), label, dismiss);
   el2.hidden = true;
-  const patch = (on, reason) => {
+  const patch = (on, reason, dismissable = true) => {
     el2.hidden = !on;
+    dismiss.hidden = !dismissable;
     const title = reason ? `Needs attention: ${reason}` : "Needs attention";
     if (el2.title !== title) {
       el2.title = title;
@@ -19659,6 +19662,38 @@ function orderChildren(parent, children) {
   }
 }
 
+// src/question_slot.ts
+var QuestionSlot = class {
+  constructor(actions2, load = loadCardModule) {
+    this.actions = actions2;
+    this.load = load;
+    this.el.className = "af-questions";
+    this.el.hidden = true;
+  }
+  el = document.createElement("div");
+  panel = null;
+  loading = false;
+  latest = [];
+  update(entries) {
+    this.latest = entries;
+    if (this.panel) return this.panel.update(entries);
+    this.el.hidden = true;
+    if (entries.length === 0 || this.loading) return;
+    this.loading = true;
+    void this.load().then(
+      (m) => {
+        this.panel = new m.QuestionPanel(this.el, this.actions);
+        this.panel.update(this.latest);
+      },
+      () => {
+      }
+    ).finally(() => this.loading = false);
+  }
+};
+function loadCardModule() {
+  return import(new URL("./lazy/question-card.js", import.meta.url).href);
+}
+
 // src/ui.ts
 var SKIPPED_REPO_REASON = {
   corrupted: "corrupted-instances-json",
@@ -20295,6 +20330,12 @@ var AppShell = class {
   // limit wall — or is resumed off it — WITHOUT a selection change, which is the
   // only thing that rebuilds the header, so patchMainHead toggles it in place.
   attentionChip = null;
+  // The selected session's `af ask` cards (#8448), between the header and the
+  // terminal; the cards load lazily the first time a question is on screen.
+  questionPanel = new QuestionSlot({
+    answer: (entry, input) => this.actions.answerQuestion?.(entry, input) ?? Promise.resolve("This client cannot answer questions."),
+    dismiss: (entry) => this.actions.dismissQuestion?.(entry)
+  });
   retryBtn = null;
   retryKind = null;
   // The "Mark delivered" button and whether it is currently shown (#4429). Same
@@ -21301,9 +21342,9 @@ var AppShell = class {
     this.main.className = "af-main af-main-term";
     this.main.dataset.afTheme = currentMode();
     if (warningText === "") {
-      this.main.replaceChildren(head, this.termHost);
+      this.main.replaceChildren(head, this.questionPanel.el, this.termHost);
     } else {
-      this.main.replaceChildren(head, archiveWarning, this.termHost);
+      this.main.replaceChildren(head, archiveWarning, this.questionPanel.el, this.termHost);
     }
     this.sessionFirst = sessionFirstComposition([
       // Restore runs in reverse and inserts each node before its old next sibling,
@@ -21814,7 +21855,8 @@ var AppShell = class {
     if (this.terminalChrome) {
       this.terminalChrome.closePane.hidden = state.paneCount < 2;
     }
-    this.attentionChip?.patch(hasAttention(selected), attentionReason(selected));
+    this.attentionChip?.patch(hasAttention(selected), attentionReason(selected), selected.attention !== void 0);
+    this.questionPanel.update((state.questions ?? []).filter((e) => e.sessionId === selected.id));
     const warningText = sessionWarningText(selected);
     if (this.archiveWarning) {
       if (this.archiveWarning.textContent !== warningText) {
@@ -22406,6 +22448,151 @@ function proposalModal(opts) {
   return handle;
 }
 
+// src/questions.ts
+async function listOpenQuestions(repoPath, token2) {
+  return (await af("ListQuestions", { repo_path: repoPath, state: "open" }, token2))?.questions ?? [];
+}
+function getQuestion(q, token2) {
+  return af("GetQuestion", { id: q.id, repo_id: q.repo_id }, token2);
+}
+function answerQuestion(q, a, token2) {
+  return af("AnswerQuestion", { id: q.id, repo_id: q.repo_id, choices: a.choices, text: a.text || void 0 }, token2);
+}
+function isAlreadyAnswered(e) {
+  return e instanceof ApiError && e.status === 409;
+}
+function questionSummary(q) {
+  return q.header?.trim() || q.question.split("\n")[0].trim();
+}
+function matchQuestions(sessions, byRepo) {
+  const out = [];
+  for (const [repo, views] of byRepo) {
+    for (const view of views) {
+      if (view.to !== "human" || view.from === "human" || view.state !== "open") continue;
+      const s = sessions.find((s2) => s2.id && s2.title === view.from && s2.worktree?.repo_path === repo && !isArchived(s2));
+      if (s?.id) out.push({ sessionId: s.id, view });
+    }
+  }
+  return out.sort(byCreated);
+}
+function byCreated(a, b) {
+  return a.view.created_at.localeCompare(b.view.created_at);
+}
+function questionRepos(sessions) {
+  return [...new Set(sessions.filter((s) => !isArchived(s)).map((s) => s.worktree?.repo_path ?? "").filter(Boolean))].sort();
+}
+function markOpenQuestions(sessions, open) {
+  const newest = /* @__PURE__ */ new Map();
+  for (const { sessionId, view } of open) newest.set(sessionId, { id: view.id, summary: questionSummary(view), created_at: view.created_at });
+  return sessions.map((s) => {
+    const mark = s.id ? newest.get(s.id) : void 0;
+    const had = s.open_question;
+    if (mark?.id === had?.id && mark?.summary === had?.summary) return s;
+    const next = { ...s, open_question: mark };
+    if (!mark) delete next.open_question;
+    return next;
+  });
+}
+
+// src/questions_sync.ts
+var QUESTIONS_POLL_MS = 15e3;
+var STALE = "Disconnected before the answer was confirmed.";
+var QuestionsSync = class {
+  constructor(deps) {
+    this.deps = deps;
+  }
+  byRepo = /* @__PURE__ */ new Map();
+  kept = [];
+  settled = /* @__PURE__ */ new Set();
+  conn = 0;
+  read = 0;
+  sig = "";
+  timer = false;
+  decorate(sessions) {
+    const live = new Set(sessions.map((s) => s.id));
+    this.kept = this.kept.filter((e) => live.has(e.sessionId));
+    const open = matchQuestions(sessions, this.byRepo);
+    return { sessions: markOpenQuestions(sessions, open), questions: [...open, ...this.kept].sort(byCreated) };
+  }
+  noteSessions(sessions) {
+    const sig = sessions.map((s) => s.attention ? `${s.id}@${s.attention.set_at}` : "").join();
+    if (sig !== this.sig) {
+      this.sig = sig;
+      this.requestRefresh();
+    }
+  }
+  requestRefresh() {
+    if (this.timer) return;
+    this.timer = true;
+    (this.deps.setTimer ?? setTimeout)(() => {
+      this.timer = false;
+      void this.refresh();
+    }, 150);
+  }
+  async refresh() {
+    const tok = this.deps.readToken();
+    if (tok === null) return;
+    const conn = this.conn;
+    const read = ++this.read;
+    const repos = questionRepos(this.deps.sessions());
+    const results = await Promise.allSettled(repos.map((r) => (this.deps.list ?? listOpenQuestions)(r, tok)));
+    if (conn !== this.conn || read !== this.read || this.deps.readToken() !== tok) return;
+    const next = /* @__PURE__ */ new Map();
+    repos.forEach((repo, i) => {
+      const r = results[i];
+      const views = r.status === "fulfilled" ? r.value : this.byRepo.get(repo);
+      if (views) next.set(repo, views.filter((v) => !this.settled.has(v.id)));
+    });
+    this.byRepo = next;
+    this.commit();
+  }
+  async answer(entry, input) {
+    const tok = this.deps.readToken();
+    if (tok === null) return "Not connected to the daemon.";
+    const conn = this.conn;
+    const stale = () => conn !== this.conn || this.deps.readToken() !== tok;
+    let view;
+    try {
+      view = await (this.deps.answer ?? answerQuestion)(entry.view, input, tok);
+    } catch (e) {
+      if (stale()) return STALE;
+      if (!isAlreadyAnswered(e)) return errorText(e);
+      try {
+        view = await (this.deps.get ?? getQuestion)(entry.view, tok);
+      } catch (e2) {
+        return `Already answered, but the answer could not be read: ${errorText(e2)}`;
+      }
+    }
+    if (stale()) return STALE;
+    if (view.state !== "answered") return "The daemon did not record an answer. Try again.";
+    this.settle(view.id);
+    this.kept.push({ sessionId: entry.sessionId, view });
+    this.commit();
+    this.requestRefresh();
+    return null;
+  }
+  dismiss(entry) {
+    this.settle(entry.view.id);
+    this.commit();
+  }
+  reset() {
+    this.conn++;
+    this.byRepo = /* @__PURE__ */ new Map();
+    this.kept = [];
+    this.settled = /* @__PURE__ */ new Set();
+    this.sig = "";
+  }
+  settle(id) {
+    this.settled.add(id);
+    this.kept = this.kept.filter((e) => e.view.id !== id);
+    for (const [repo, views] of this.byRepo) this.byRepo.set(repo, views.filter((v) => v.id !== id));
+  }
+  commit() {
+    const { sessions, questions } = this.decorate(this.deps.sessions());
+    this.deps.commit(questions, sessions);
+  }
+};
+
 // src/viewport-insets.ts
 function viewportInsets(innerHeight, vv) {
   const top = Math.max(0, vv.offsetTop);
@@ -22491,6 +22678,14 @@ var pendingRestores = new PendingRestores(
   requestPendingRestoreResync
 );
 var connectionGate = createLatestRequestGate();
+var questionsSync = new QuestionsSync({
+  readToken: () => token,
+  sessions: () => store.get().sessions,
+  commit: (questions, sessions) => store.set({ questions, sessions })
+});
+window.setInterval(() => {
+  if (store.get().phase === "app") void questionsSync.refresh();
+}, QUESTIONS_POLL_MS);
 var loadHosts = (repoPath) => token === null ? Promise.reject(new Error("not authorized")) : listBackends(repoPath, token).then((catalog) => catalog.hosts ?? []);
 var loadPrograms = (repoPath) => token === null ? Promise.reject(new Error("not authorized")) : listPrograms(repoPath, token);
 var loadCreateAccounts = (repoPath) => token === null ? Promise.reject(new Error("not authorized")) : listAccounts(token, repoPath);
@@ -22703,6 +22898,7 @@ function disconnect(loginError = null, authRequired = store.get().authRequired) 
   rebindInFlight = null;
   pendingRestores.reset();
   optimisticSessions.reset();
+  questionsSync.reset();
   stopStream();
   closeOverlays();
   token = null;
@@ -22723,6 +22919,7 @@ function disconnect(loginError = null, authRequired = store.get().authRequired) 
     openTabs: [],
     paneCount: 1,
     tabError: null,
+    questions: [],
     mutationError: void 0,
     tasks: [],
     registeredProjects: [],
@@ -24598,6 +24795,8 @@ var actions = {
   restore: (session) => openConfirm("restore", session),
   retryLimit: doRetryLimit,
   clearAttention: doClearAttention,
+  answerQuestion: (entry, input) => questionsSync.answer(entry, input),
+  dismissQuestion: (entry) => questionsSync.dismiss(entry),
   markDelivered: doMarkDelivered,
   handoff: doHandoff,
   proposal: doProposal,
@@ -24754,7 +24953,8 @@ function onEvent(ev) {
     requestResync();
   }
 }
-function applySessions(sessions, evidence, authoritative = optimisticSessions.authoritativeRows()) {
+function applySessions(rows, evidence, authoritative = optimisticSessions.authoritativeRows()) {
+  const { sessions, questions } = questionsSync.decorate(rows);
   const prevSel = store.get().selectedId;
   const selectedProject = reconcileProject(
     sessions,
@@ -24774,6 +24974,7 @@ function applySessions(sessions, evidence, authoritative = optimisticSessions.au
   const activeTab = clampActiveTab(sessions, selectedId, settled);
   store.set({
     sessions,
+    questions,
     selectedProject,
     selectedId,
     activeTab,
@@ -24782,6 +24983,7 @@ function applySessions(sessions, evidence, authoritative = optimisticSessions.au
       archive: archiveFromSnapshot(store.get().archive, evidence.archived)
     } : {}
   });
+  questionsSync.noteSessions(sessions);
   if (evidence) pendingRestores.observe(authoritative.map((s) => ({
     id: s.id,
     restoreEligible: isActionableSession(s) && s.lifecycle_action === "restore",

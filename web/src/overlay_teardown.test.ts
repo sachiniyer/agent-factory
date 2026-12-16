@@ -77,6 +77,7 @@ function stage(): {
     openAccountLogin: () => ({ close() {} }),
     openConfigAssistant: () => ({ close() {} }),
     optimisticSessions: { reset() {} },
+    questionsSync: { reset() {} },
     pendingRestores: { reset() {} },
     refreshAccounts() {},
     root: {},
