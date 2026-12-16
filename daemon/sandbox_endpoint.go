@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -55,6 +56,19 @@ type sandboxEndpoint struct {
 	ln   net.Listener
 	path string
 	once sync.Once
+	// stopped closes when Serve returns, for any reason.
+	stopped chan struct{}
+}
+
+// sandboxEndpointHooks lets the owner of the endpoint's bound state follow the
+// listener's real lifetime (#8460). bound runs once the socket accepts, before
+// Serve starts, so a death can never be recorded ahead of the bind it undoes.
+// died runs when Serve returns for any reason other than a close: the callback
+// health and the mint are driven by the bound state, so a listener that dies
+// without telling them leaves both reporting a socket nothing accepts on.
+type sandboxEndpointHooks struct {
+	bound func()
+	died  func(error)
 }
 
 // sandboxOnlyGate is the endpoint's auth gate: auth is always required, no
@@ -71,6 +85,11 @@ func sandboxOnlyGate(reg *sandboxTokenRegistry) *authGate {
 // startSandboxEndpoint binds the endpoint at path and serves mux behind the
 // sandbox-only gate. A stale socket file from a previous daemon is replaced.
 func startSandboxEndpoint(mux http.Handler, reg *sandboxTokenRegistry, path string) (*sandboxEndpoint, error) {
+	return startSandboxEndpointWith(mux, reg, path, sandboxEndpointHooks{})
+}
+
+// startSandboxEndpointWith is startSandboxEndpoint with lifetime hooks.
+func startSandboxEndpointWith(mux http.Handler, reg *sandboxTokenRegistry, path string, hooks sandboxEndpointHooks) (*sandboxEndpoint, error) {
 	if reg == nil {
 		return nil, fmt.Errorf("sandbox callback endpoint needs a credential registry")
 	}
@@ -94,12 +113,25 @@ func startSandboxEndpoint(mux http.Handler, reg *sandboxTokenRegistry, path stri
 			ConnContext:       carrierConnContext,
 			ReadHeaderTimeout: httpReadHeaderTimeout,
 		},
-		ln:   ln,
-		path: path,
+		ln:      ln,
+		path:    path,
+		stopped: make(chan struct{}),
+	}
+	if hooks.bound != nil {
+		hooks.bound()
 	}
 	go func() {
-		if err := e.srv.Serve(ln); err != nil && err != http.ErrServerClosed {
-			log.WarningLog.Printf("daemon sandbox callback endpoint stopped: %v", err)
+		defer close(e.stopped)
+		err := e.srv.Serve(ln)
+		if errors.Is(err, http.ErrServerClosed) {
+			return
+		}
+		if err == nil {
+			err = errors.New("serve returned without an error")
+		}
+		log.WarningLog.Printf("daemon sandbox callback endpoint stopped: %v", err)
+		if hooks.died != nil {
+			hooks.died(err)
 		}
 	}()
 	return e, nil

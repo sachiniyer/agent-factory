@@ -202,11 +202,10 @@ func startHTTPServer(manager *Manager, scheduler *taskScheduler, watchers *watch
 	var sandboxEP *sandboxEndpoint
 	if epPath, pathErr := SandboxEndpointSocketPath(); pathErr != nil {
 		log.WarningLog.Printf("daemon sandbox callback endpoint disabled: %v", pathErr)
-	} else if ep, epErr := startSandboxEndpoint(mux, &manager.sandboxTokens, epPath); epErr != nil {
+	} else if ep, epErr := manager.startSandboxCallbackEndpoint(mux, epPath); epErr != nil {
 		log.WarningLog.Printf("daemon sandbox callback endpoint disabled: %v", epErr)
 	} else {
 		sandboxEP = ep
-		manager.setSandboxEndpointSocket(epPath)
 	}
 
 	var closeOnce sync.Once

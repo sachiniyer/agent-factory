@@ -7,7 +7,10 @@ package session
 
 import (
 	"encoding/json"
+	"fmt"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -16,6 +19,8 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/sachiniyer/agent-factory/cmd/cmd_test"
+	"github.com/sachiniyer/agent-factory/internal/sockpath"
+	"github.com/sachiniyer/agent-factory/internal/testguard"
 	"github.com/sachiniyer/agent-factory/log"
 	"github.com/sachiniyer/agent-factory/session/tmux"
 )
@@ -41,8 +46,28 @@ func TestE2E_PendingTabCleanupSweepReapsOrphanOnRealTmux(t *testing.T) {
 	t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
 
 	// Use a dedicated tmux socket (via TMUX_TMPDIR) so nothing leaks onto the
-	// developer's real server and nothing on that server interferes.
-	socketDir := t.TempDir()
+	// developer's real server and nothing on that server interferes. $TMUX wins
+	// over TMUX_TMPDIR in tmux's socket resolution, so clear it too (empty
+	// counts as unset): run from inside a tmux pane, this test would otherwise
+	// address — and kill sessions on — the surrounding server.
+	t.Setenv("TMUX", "")
+
+	// The dir comes from testguard.SocketTempDir, not t.TempDir() (#8497). tmux
+	// binds $TMUX_TMPDIR/tmux-<uid>/default, and on darwin t.TempDir() is
+	// /var/folders/<2>/<28>/T/ (49 bytes) plus this test's 51-byte name plus a
+	// random suffix (up to 10 digits) and "/001" — ~114 bytes before tmux
+	// appends its own 17 ("/tmux-501/default"), far past the 103 usable bytes of darwin's 104-byte
+	// sun_path, so the server never binds. SocketTempDir roots at /tmp
+	// (/private/tmp on darwin: 12 bytes) + "/af-<10 digits>" (14) = 26, and the
+	// tmux suffix brings it to ~43, leaving 60 bytes of headroom. The assertion
+	// below holds that arithmetic to the portable ceiling on every runner, so a
+	// regression fails here with a readable message on Linux too, rather than as
+	// a bare tmux bind error on the first Mac.
+	socketDir := testguard.SocketTempDir(t)
+	tmuxSocket := filepath.Join(socketDir, fmt.Sprintf("tmux-%d", os.Getuid()), "default")
+	require.LessOrEqualf(t, len(tmuxSocket), sockpath.Portable,
+		"tmux socket path %q is %d bytes, over the %d-byte portable sun_path ceiling",
+		tmuxSocket, len(tmuxSocket), sockpath.Portable)
 	t.Setenv("TMUX_TMPDIR", socketDir)
 
 	const agentName = "af_e2e_orphan"
