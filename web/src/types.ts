@@ -82,7 +82,8 @@ export interface AgentModelChange {
 /** Durable terminal result of the daemon's automatic Lost-session restore loop.
  * `kind` discriminates WHY the row is fenced: absent is the restore loop's own
  * give-up; "archive-did-not-finish" is a requested archive that refused or
- * rolled back (#7754, #7755).
+ * rolled back (#7754, #7755); "account-swap-did-not-finish" is a committed
+ * account swap retired after its replacement kept dying (#8498).
  * Any value still means the row is fenced — an older daemon writes neither kind
  * nor this field and an older client treats the row the same way. */
 export interface LostRestoreFailure {

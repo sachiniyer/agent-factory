@@ -26,6 +26,14 @@ const lostRestoreFailureMaxRunes = 512
 // what actually happened.
 const LostRestoreFailureArchiveDidNotFinish = "archive-did-not-finish"
 
+// LostRestoreFailureAccountSwapDidNotFinish is the LostRestoreFailure.Kind
+// written when a committed account swap's replacement kept dying after the
+// runtime was lost, so the daemon retired the swap without delivering its
+// mission (#8498). Like the archive kind it rides the same durable field, so
+// the automatic restore loop stays off the row and an explicit restore — now
+// the ordinary one, under the committed account — is the way out.
+const LostRestoreFailureAccountSwapDidNotFinish = "account-swap-did-not-finish"
+
 // LostRestoreFailure is the durable terminal outcome of the daemon's automatic
 // Lost-session restore loop. It stays on the session record until an explicit
 // runtime replacement succeeds, so every client can distinguish an actively
@@ -35,8 +43,10 @@ type LostRestoreFailure struct {
 	Error    string `json:"error"`
 	// Kind discriminates WHY the row is fenced. "" is the restore loop's own
 	// give-up; "archive-did-not-finish" is a requested archive that refused or
-	// rolled back. omitempty keeps rows written before it existed — and rows
-	// an older daemon still writes — byte-identical, and any value still
+	// rolled back; "account-swap-did-not-finish" is a committed account swap
+	// retired after its replacement kept dying (#8498). omitempty keeps rows
+	// written before it existed — and rows an older daemon still writes —
+	// byte-identical, and any value still
 	// counts as a terminal fence (valid() ignores it), so a daemon that does
 	// not know a kind still gates the restore loop on the row.
 	Kind string `json:"kind,omitempty"`
@@ -113,7 +123,7 @@ func (f LostRestoreFailure) Detail() string {
 	if !f.valid() {
 		return ""
 	}
-	if f.Kind == LostRestoreFailureArchiveDidNotFinish {
+	if f.Kind == LostRestoreFailureArchiveDidNotFinish || f.Kind == LostRestoreFailureAccountSwapDidNotFinish {
 		return f.Error
 	}
 	noun := "attempts"

@@ -94,7 +94,8 @@ export function idleReasonDetail(s: SessionData, now: Date = new Date()): string
       // Mirror of session.LostRestoreFailure.Detail: a did-not-finish archive
       // row carries the honest sentence as its error, not a restore give-up
       // that never ran and not a refusal the rollback rows never saw (#7755).
-      if (kind === "archive-did-not-finish") {
+      // A retired account swap is the same: its sentence is the error (#8498).
+      if (kind === "archive-did-not-finish" || kind === "account-swap-did-not-finish") {
         detail = error;
       } else {
         const noun = attempts === 1 ? "attempt" : "attempts";

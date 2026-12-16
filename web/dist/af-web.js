@@ -6561,7 +6561,7 @@ function idleReasonDetail(s, now = /* @__PURE__ */ new Date()) {
   if (s.idle_reason === "restore-gave-up" && s.lost_restore_failure) {
     const { attempts, error, kind } = s.lost_restore_failure;
     if (Number.isInteger(attempts) && attempts > 0 && error.trim() !== "") {
-      if (kind === "archive-did-not-finish") {
+      if (kind === "archive-did-not-finish" || kind === "account-swap-did-not-finish") {
         detail = error;
       } else {
         const noun = attempts === 1 ? "attempt" : "attempts";
@@ -7099,7 +7099,7 @@ function isMutationOutcomeUncertain(e) {
   return isMutationCommittedError(e) || !(e instanceof ApiError) || !e.daemonRejected;
 }
 var CLIENT_VERSION_HEADER = "X-AF-Client-Version";
-var CLIENT_VERSION = "809d85831df1";
+var CLIENT_VERSION = "df9feac8c9ed";
 async function af(method, body, token2, signal) {
   const headers = {
     "Content-Type": "application/json",

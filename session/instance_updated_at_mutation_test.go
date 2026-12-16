@@ -81,6 +81,8 @@ func TestUpdatedAtMutations(t *testing.T) {
 			require.NoError(t, i.RestoreAccountSelectionUnderResumeFence("personal", "claude", false, AgentConversationData{}, nil))
 		}},
 		{"clear account swap", func(t *testing.T, i *Instance) { i.pendingAccountSwap = &AccountSwapData{From: "old", To: "new"} }, func(t *testing.T, i *Instance) { i.ClearPendingAccountSwap("old", "new") }},
+		{"note swap recovery failure", func(t *testing.T, i *Instance) { i.pendingAccountSwap = &AccountSwapData{From: "old", To: "new"} }, func(t *testing.T, i *Instance) { i.NoteCommittedAccountSwapRecoveryFailure("old", "new") }},
+		{"fail account swap", func(t *testing.T, i *Instance) { i.pendingAccountSwap = &AccountSwapData{From: "old", To: "new"} }, func(t *testing.T, i *Instance) { i.FailCommittedAccountSwap("old", "new", "failed") }},
 		{"account panes", func(t *testing.T, i *Instance) { i.pendingAccountSwap = &AccountSwapData{} }, func(t *testing.T, i *Instance) { require.NoError(t, i.markAccountSwapReplacementPanesStarted()) }},
 		{"add tab", nil, func(t *testing.T, i *Instance) { i.AddTabForTest("extra", TabKindShell) }},
 		{"add web tab fixture", nil, func(t *testing.T, i *Instance) { i.AddWebTabForTest("extra", "https://example.com") }},

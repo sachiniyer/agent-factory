@@ -298,6 +298,18 @@ func (m *Manager) evaluateManualAccountSwap(instance *session.Instance, swap *au
 // A manual swap can checkpoint a healthy row before its new process starts.
 // Its pending transaction, rather than invented quota evidence, makes that row
 // recoverable even with automatic rotation disabled.
+//
+// A row recorded gone under a COMMITTED swap of either kind is admitted too
+// (#8498). The Lost loop refuses every pending-swap row by design
+// (RuntimeActionRecoverLost), and before this arm nothing else ran it: a
+// replacement that died again under the committed retry re-recorded Lost, and
+// the row sat there with its mission undelivered until an operator happened to
+// restore it. The committed retry re-proves the runtime and relaunches under
+// the committed account exactly as the restore door does, and its failures
+// draw down a durable budget that ends the swap (failCommittedAccountSwap), so
+// the transaction always reaches an outcome. Only a committed record is
+// admitted: an uncommitted one cannot say which account a recovery runs under,
+// and the scheduler must never mint a fresh swap opportunity for a dead row.
 func accountSwapResumeEligible(instance *session.Instance) bool {
 	if instance.StartupStateUnknown() {
 		return false
@@ -305,8 +317,11 @@ func accountSwapResumeEligible(instance *session.Instance) bool {
 	if instance.LimitReached() {
 		return true
 	}
-	manual, _ := instance.PendingManualAccountSwap()
 	live := instance.GetLiveness()
+	if live == session.LiveLost || live == session.LiveDead {
+		return committedAccountSwap(instance) != nil
+	}
+	manual, _ := instance.PendingManualAccountSwap()
 	return manual && (live == session.LiveRunning || live == session.LiveReady)
 }
 

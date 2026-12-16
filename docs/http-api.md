@@ -554,13 +554,20 @@ before it existed):
   `archive did not finish — retry the archive, or restore the session to
   resume it`. The session stays down until the archive is retried or the
   session is restored; the automatic loop never restarts it.
+- **`account-swap-did-not-finish`** — a committed account swap's replacement
+  kept dying after the runtime was lost, so af retired the swap without
+  delivering its handoff notice (#8498). `attempts` counts the failed
+  relaunches (3), and `error` begins `account swap from … to … did not
+  finish`. The session keeps the incoming account; it stays down until it is
+  restored, and the automatic loop never restarts it.
 
 The confirmed-flap count is in-memory evidence only: it does not survive a
 daemon restart the way this record does, and a restart re-opens the count at
 zero while the durable verdict stands.
 
 Clients that render a row detail should prefer the verdict-aware form: for
-`kind: "archive-did-not-finish"` show `error` as written; for absent or
+`kind: "archive-did-not-finish"` or `kind: "account-swap-did-not-finish"` show
+`error` as written; for absent or
 unknown `kind` show `restore gave up after N attempt(s): error`. Rows with an
 unrecognized `kind` are still terminal fences — the verdict vocabulary is
 open, the fence semantics are not.
@@ -640,11 +647,16 @@ matches the session's account selection. A committed dead row on an unsupported
 backend or with selection drift, like an uncommitted dead row whose `to` never
 landed, instead reaches the restore refusal, which names `--delivered` (while
 still confirmable) and `kill`, never `handoff --account`. `--delivered` excludes
-`PromptNotDelivered`, and on a recorded-dead row that verdict does not belong
-to automatic recovery — status refresh skips recorded-gone pending swaps and
-the limit scheduler never auto-resumes a recorded-dead row — so a committed
-dead row needs an explicit `restore` and an uncommitted one's refusal leaves
-only `kill`.
+`PromptNotDelivered`. Status refresh skips recorded-gone pending swaps, but the
+limit scheduler owns a **committed** dead row whose verdict permits a resend
+(never attempted, or positively not delivered): it retries the committed swap
+with backoff, and after 3 relaunches that leave the runtime gone it retires
+the swap without its notice, leaving the row Lost with a
+`lost_restore_failure` of kind `account-swap-did-not-finish` (#8498). The
+plain `af sessions restore <title>` then resumes it under the committed
+account. A committed dead row whose verdict may already have landed still
+needs an explicit `restore` or `--delivered`, and an uncommitted one's refusal
+leaves only `kill`.
 The object's `to` names the intended target account and `from` the outgoing one
 (omitted for the ambient identity); `to` equal to the session's `account` is
 the proof the identity checkpoint landed. The rest is recovery bookkeeping —
