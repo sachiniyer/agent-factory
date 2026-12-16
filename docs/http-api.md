@@ -862,6 +862,11 @@ stamped by the daemon from that identity, never taken from the request.
 | `POST /v1/ListQuestions` | `state` (`open` when empty, `answered`, or `all`), `all_projects` | `{questions: [question view…]}`, oldest first |
 | `POST /v1/AnswerQuestion` | `id`, `choices` (option labels, spelled exactly as listed), `text` (≤ 2000 characters) | the question view, now answered |
 
+When `GetQuestion` returns an answered question to its **asker**, the answer
+mail is marked handled for the asker — reading the answer through
+`af ask get`/`wait` is reading it, so it does not linger in the asker's
+`af mail` as unread. It is idempotent, and the addressee's reads mark nothing.
+
 A **question view** is `{id, repo_id, from, to, created_at, question, header,
 options, multi, allow_other, state, answer}`: `state` is `open` or `answered`,
 and `answer` is `null` while open, then `{id, from, created_at, choices,

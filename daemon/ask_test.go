@@ -365,3 +365,91 @@ func TestAsk_ForeignAndUnknownIDsAreIndistinguishable(t *testing.T) {
 		}
 	}
 }
+
+// get/wait handing the answer to its asker marks the answer read for the
+// asker — only the asker, idempotently — so an asker following the
+// documented flow does not accumulate unread answers (Codex on #8515).
+func TestAsk_GetMarksTheAnswerReadForTheAskerOnly(t *testing.T) {
+	f := newMailFixture(t)
+	q := f.ask(t, AskQuestionRequest{SessionID: f.me.ID})
+	ans, err := f.answer(AnswerQuestionRequest{RepoID: f.repoA, ID: q.ID, Choices: []string{"Postgres"}})
+	require.NoError(t, err)
+	box, err := f.mgr.mailStoreFor(f.repoA)
+	require.NoError(t, err)
+	handled := func() bool {
+		m, err := box.store.Get(ans.Answer.ID)
+		require.NoError(t, err)
+		_, ok := m.HandledAt["me"]
+		return ok
+	}
+	require.False(t, handled(), "a fresh answer is unread")
+
+	// The addressee (human) reading the question marks nothing.
+	var got GetQuestionResponse
+	require.NoError(t, f.cs.getQuestion(context.Background(), GetQuestionRequest{RepoID: f.repoA, ID: q.ID}, &got))
+	assert.False(t, handled(), "only the asker's read marks the answer")
+
+	// The asker's get marks it, and a second get is a harmless no-op.
+	for range 2 {
+		require.NoError(t, f.cs.getQuestion(context.Background(), GetQuestionRequest{SessionID: f.me.ID, ID: q.ID}, &got))
+		assert.Equal(t, QuestionStateAnswered, got.State)
+		assert.True(t, handled())
+	}
+	assert.Empty(t, box.store.Unhandled("me", mail.UnhandledFilter{}), "nothing left unread for the asker")
+
+	// A waiting get that wakes on the answer marks it too.
+	q2 := f.ask(t, AskQuestionRequest{SessionID: f.me.ID})
+	done := make(chan GetQuestionResponse, 1)
+	go func() {
+		var w GetQuestionResponse
+		_ = f.cs.getQuestion(context.Background(), GetQuestionRequest{SessionID: f.me.ID, ID: q2.ID, WaitMs: 60_000}, &w)
+		done <- w
+	}()
+	time.Sleep(50 * time.Millisecond)
+	ans2, err := f.answer(AnswerQuestionRequest{RepoID: f.repoA, ID: q2.ID, Choices: []string{"SQLite"}})
+	require.NoError(t, err)
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the wait did not wake")
+	}
+	m, err := box.store.Get(ans2.Answer.ID)
+	require.NoError(t, err)
+	assert.Contains(t, m.HandledAt, "me")
+}
+
+// Three open questions, the newest two answered at once: whichever settle
+// runs last, the flag ends on the oldest — the one still open — and never
+// drops while it is (Codex on #8515).
+func TestAsk_ConcurrentAnswersKeepTheFlagOnTheOldestOpenQuestion(t *testing.T) {
+	f := newMailFixture(t)
+	for round := range 10 {
+		q1 := f.ask(t, AskQuestionRequest{SessionID: f.me.ID, Header: "oldest"})
+		q2 := f.ask(t, AskQuestionRequest{SessionID: f.me.ID, Header: "middle"})
+		q3 := f.ask(t, AskQuestionRequest{SessionID: f.me.ID, Header: "newest"})
+		require.Equal(t, askAttentionOriginPrefix+q3.ID, f.me.Attention().Origin)
+
+		var wg sync.WaitGroup
+		start := make(chan struct{})
+		for _, id := range []string{q2.ID, q3.ID} {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				_, err := f.answer(AnswerQuestionRequest{RepoID: f.repoA, ID: id, Choices: []string{"Postgres"}})
+				assert.NoError(t, err)
+			}()
+		}
+		close(start)
+		wg.Wait()
+
+		att := f.me.Attention()
+		require.NotNilf(t, att, "round %d: the flag dropped while the oldest question is open", round)
+		assert.Equalf(t, askAttentionOriginPrefix+q1.ID, att.Origin, "round %d", round)
+		assert.Equalf(t, "oldest", att.Reason, "round %d", round)
+
+		_, err := f.answer(AnswerQuestionRequest{RepoID: f.repoA, ID: q1.ID, Choices: []string{"Postgres"}})
+		require.NoError(t, err)
+		require.Nilf(t, f.me.Attention(), "round %d: no open question, no flag", round)
+	}
+}

@@ -280,6 +280,9 @@ func (s *controlServer) getQuestion(ctx context.Context, req GetQuestionRequest,
 		}
 		remaining := time.Until(deadline)
 		if view.State == QuestionStateAnswered || req.WaitMs == 0 || remaining <= 0 {
+			if st.Answer != nil && st.Question.From == caller.addr {
+				s.markAnswerRead(box, st.Answer.ID, caller.addr)
+			}
 			*resp = view
 			return nil
 		}
@@ -292,6 +295,24 @@ func (s *controlServer) getQuestion(ctx context.Context, req GetQuestionRequest,
 		case <-ctx.Done():
 			return ctx.Err()
 		}
+	}
+}
+
+// markAnswerRead marks an answer handled for its asker once GetQuestion (af
+// ask get / wait) has handed it over — the documented way an asker reads its
+// answer — so the answer leaves the asker's unhandled mail and can compact
+// like any read mail (Codex on #8515). Only the asker is ever marked: the
+// answer's sole recipient is the asker, and the addressee reading the same
+// question changes nothing. MarkHandled is idempotent, so every later get is
+// a no-op. Best effort: the answer was delivered whatever the mark does, so a
+// refused mark (an upgrade candidate on probation admits no store writes) or
+// a failed one is logged, never returned.
+func (s *controlServer) markAnswerRead(box *mailBox, answerID, asker string) {
+	if err := s.requireMutationAdmission(); err != nil {
+		return
+	}
+	if err := box.store.MarkHandled(answerID, asker); err != nil {
+		s.manager.warn().Printf("af ask: answer %s returned to %q, but marking it read failed: %v", answerID, asker, err)
 	}
 }
 
@@ -541,15 +562,56 @@ func (m *Manager) raiseAskAttention(repoID, title, qid, reason string, box *mail
 	return true
 }
 
-// settleAskAttention runs after question qid is answered: it clears the
-// asker's "needs you" only while that request is still qid's, then — if it
-// cleared — raises it again for the asker's newest question to human that is
-// still open, so a session with two outstanding questions keeps its flag
-// until both are answered.
+// settleAskAttention runs after question qid is answered. If the asker's
+// "needs you" is still qid's, it moves the flag to the asker's newest question
+// to human that is still open, or clears it when none is — so a session with
+// several outstanding questions keeps its flag until all are answered.
+//
+// Reading the open questions, choosing one and writing the flag all happen in
+// ONE critical section under the session op lock (Codex on #8515). Answers
+// are stored outside that lock, and each answer's own settle takes it after
+// its store, so whatever this section reads as open either really is still
+// open, or its answer's settle runs after this one and moves the flag on
+// again. Choosing outside the lock lost the flag: two answers racing on the
+// newer of three questions each picked the other's (just-answered) question,
+// the guarded raise refused it, and the oldest open question was left with no
+// flag at all.
 func (m *Manager) settleAskAttention(repoID, asker, qid string, box *mailBox) {
-	if !m.clearAskAttention(repoID, asker, qid) {
+	m.mu.Lock()
+	instance := m.instances[daemonInstanceKey(repoID, asker)]
+	m.mu.Unlock()
+	if instance == nil {
 		return
 	}
+	opLock := m.opLockFor(daemonInstanceKey(repoID, asker))
+	opLock.Lock()
+	defer opLock.Unlock()
+	repoStartLock := m.startLockForRepo(repoID)
+	repoStartLock.Lock()
+	defer repoStartLock.Unlock()
+
+	existing := instance.Attention()
+	if existing == nil || existing.Origin != askAttentionOriginPrefix+qid {
+		return // not this question's flag: never touch someone else's request
+	}
+	if next, reason, ok := newestOpenQuestionToHuman(box, asker); ok {
+		undo, err := instance.SetOwnedAttention(reason, askAttentionOriginPrefix+next, nowFunc())
+		if err == nil {
+			m.persistAttention(repoID, instance, undo, "move")
+			return
+		}
+		// Not live any more: fall through and clear the answered question's flag.
+	}
+	undo, cleared := instance.ClearAttention(existing.SetAt)
+	if cleared {
+		m.persistAttention(repoID, instance, undo, "clear")
+	}
+}
+
+// newestOpenQuestionToHuman picks the asker's newest structured question to
+// human that has no answer, read fresh from the store, with its one-line
+// summary.
+func newestOpenQuestionToHuman(box *mailBox, asker string) (id, summary string, ok bool) {
 	open := box.store.Questions(mail.QuestionFilter{Party: asker, Open: true})
 	for i := len(open) - 1; i >= 0; i-- {
 		next := open[i].Question
@@ -560,36 +622,9 @@ func (m *Manager) settleAskAttention(repoID, asker, qid string, box *mailBox) {
 		if err != nil {
 			continue
 		}
-		m.raiseAskAttention(repoID, asker, next.ID, mail.QuestionSummary(q), box)
-		return
+		return next.ID, mail.QuestionSummary(q), true
 	}
-}
-
-// clearAskAttention clears the asker's attention request if, and only if, it
-// is still the one question qid raised. It reports whether it cleared.
-func (m *Manager) clearAskAttention(repoID, title, qid string) bool {
-	m.mu.Lock()
-	instance := m.instances[daemonInstanceKey(repoID, title)]
-	m.mu.Unlock()
-	if instance == nil {
-		return false
-	}
-	opLock := m.opLockFor(daemonInstanceKey(repoID, title))
-	opLock.Lock()
-	defer opLock.Unlock()
-	repoStartLock := m.startLockForRepo(repoID)
-	repoStartLock.Lock()
-	defer repoStartLock.Unlock()
-
-	existing := instance.Attention()
-	if existing == nil || existing.Origin != askAttentionOriginPrefix+qid {
-		return false
-	}
-	undo, cleared := instance.ClearAttention(existing.SetAt)
-	if !cleared {
-		return false
-	}
-	return m.persistAttention(repoID, instance, undo, "clear")
+	return "", "", false
 }
 
 // persistAttention writes the row after an attention change and publishes it,
