@@ -1,0 +1,221 @@
+package ui
+
+import (
+	"fmt"
+	"strings"
+
+	"github.com/sachiniyer/agent-factory/session"
+	"github.com/sachiniyer/agent-factory/ui/tree"
+)
+
+// The rail status filter (#8449 TP-2) — the TUI's answer to the web's rail
+// filter (web/src/filter.ts). It is a pure display filter over the projection:
+// a hidden row is still in the store, in search, in the attention count, and in
+// every snapshot; only its rail row is left out. The authoritative rail and the
+// server-side `session.list.filters` bound are untouched.
+//
+// Unlike the web, the default shows every state, archived included: the TUI
+// already folds the archive away in its collapsed folder, so the filter's
+// default changes nothing a user sees today. Whenever any state is off, the
+// Sessions header says so with "filtered · N hidden" — a row is never hidden
+// without the rail saying how many.
+//
+// The choice lives on the Sidebar for the life of the TUI, beside the folder
+// state (SidebarSection.Expanded) it sits next to.
+
+// railFilter is the set of rail states the user switched off. The zero value
+// hides nothing, so a new Sidebar starts unfiltered and a state added to
+// tree.RailStates later is shown until the user turns it off.
+type railFilter struct {
+	hidden map[tree.RailState]bool
+}
+
+func (f railFilter) active() bool {
+	for _, off := range f.hidden {
+		if off {
+			return true
+		}
+	}
+	return false
+}
+
+func (f railFilter) hides(k tree.RailState) bool { return f.hidden[k] }
+
+// key is the filter's structure-signature form: the hidden states in display
+// order, so the same set always prints the same string.
+func (f railFilter) key() string {
+	var parts []string
+	for _, k := range tree.RailStates() {
+		if f.hidden[k] {
+			parts = append(parts, string(k))
+		}
+	}
+	return strings.Join(parts, ",")
+}
+
+// RailStateShown reports whether rows in state k show on the rail.
+func (s *Sidebar) RailStateShown(k tree.RailState) bool { return !s.filter.hides(k) }
+
+// RailFilterActive reports whether any state is switched off.
+func (s *Sidebar) RailFilterActive() bool { return s.filter.active() }
+
+// RailStateCounts counts every session in each rail state, hidden or not — the
+// filter overlay's per-state counts, so a switched-off state still says how
+// many rows it holds. The naming draft is not a session yet and is not counted.
+func (s *Sidebar) RailStateCounts() map[tree.RailState]int {
+	counts := make(map[tree.RailState]int, len(tree.RailStates()))
+	draft := s.proj.Naming()
+	for _, inst := range s.proj.GetInstances() {
+		if inst == nil || inst == draft {
+			continue
+		}
+		counts[s.railStateOf(inst)]++
+	}
+	return counts
+}
+
+// railStateOf is the filter's classification of one row. A row in the Archived
+// folder is archived whatever else it carries, so the folder and the filter
+// always agree on which rows are the archive; the rest go through the
+// classifier the status glyph mirrors.
+func (s *Sidebar) railStateOf(inst *session.Instance) tree.RailState {
+	if inst.ShownArchived() {
+		return tree.RailStateArchived
+	}
+	return tree.RailStateOf(inst)
+}
+
+// SetRailStatesShown replaces the filter: shown[k] false switches state k off.
+// A state shown leaves out is shown. When the change hides the row the cursor
+// is on, the cursor moves to the first row still shown, so the selection never
+// stays on a row the user just asked not to see; with no row left it stays put,
+// and the selected row stays on the rail (see railExempt).
+func (s *Sidebar) SetRailStatesShown(shown map[tree.RailState]bool) {
+	s.syncFromStore()
+	hidden := map[tree.RailState]bool{}
+	for _, k := range tree.RailStates() {
+		if v, ok := shown[k]; ok && !v {
+			hidden[k] = true
+		}
+	}
+	s.filter = railFilter{hidden: hidden}
+
+	sel := s.proj.GetSelectedInstance()
+	if sel != nil && s.filter.hides(s.railStateOf(sel)) {
+		// Re-home the cursor before the rebuild: the selected row is exempt
+		// from the filter, so it has to stop being selected to go.
+		instances := s.proj.GetInstances()
+		live, archived, _ := s.railPartition(instances, nil)
+		target := -1
+		switch {
+		case len(live) > 0:
+			target = live[0]
+		case len(archived) > 0:
+			target = archived[0]
+		}
+		if target >= 0 {
+			s.proj.SetSelectedInstance(instances[target])
+			s.treeCollapsed = nil
+			s.rebuildVisibleItems()
+			s.selectInstanceRowAt(target)
+			s.afterCursorMove()
+			return
+		}
+	}
+	s.rebuildPreservingCursor()
+	s.afterCursorMove()
+}
+
+// selectInstanceRowAt puts the cursor on projection row idx's instance row, in
+// whichever section it renders, opening the Archived folder for an archived
+// one so the cursor never lands on a folded row.
+func (s *Sidebar) selectInstanceRowAt(idx int) {
+	instances := s.proj.GetInstances()
+	if idx >= 0 && idx < len(instances) && instances[idx].ShownArchived() {
+		s.expandSectionKind(SectionArchived)
+	}
+	for j, item := range s.visibleItems {
+		if isInstanceRow(item) && !item.IsTab && item.ItemIndex == idx {
+			s.selectedIdx = j
+			return
+		}
+	}
+}
+
+// railExempt is the row the filter never hides: the store's selected session,
+// the naming draft the create flow is typing into, or the row SetSelectedInstance
+// is in the middle of selecting (railPin). Hiding the selected row
+// would pull the cursor off a row whose state merely changed under it (an agent
+// finishing its turn while Working is switched off), and leave a search pick or
+// a new session with nowhere to land. SetRailStatesShown moves the selection
+// off a row the user's own change hides, so the exemption only ever holds a row
+// the user went to.
+func (s *Sidebar) railExempt(inst *session.Instance) bool {
+	if inst == nil {
+		return false
+	}
+	return inst == s.proj.Naming() || inst == s.proj.GetSelectedInstance() || inst == s.railPin
+}
+
+// railPartition is partitionByArchived with the status filter applied: the
+// rows each section renders, and how many the filter left out. exempt, when
+// set, decides which rows the filter may not hide (nil: none).
+func (s *Sidebar) railPartition(instances []*session.Instance, exempt func(*session.Instance) bool) (live, archived []int, hidden int) {
+	allLive, allArchived := partitionByArchived(instances)
+	if !s.filter.active() {
+		return allLive, allArchived, 0
+	}
+	keep := func(idx int) bool {
+		inst := instances[idx]
+		if inst == nil || (exempt != nil && exempt(inst)) {
+			return true
+		}
+		return !s.filter.hides(s.railStateOf(inst))
+	}
+	for _, idx := range allLive {
+		if keep(idx) {
+			live = append(live, idx)
+		} else {
+			hidden++
+		}
+	}
+	for _, idx := range allArchived {
+		if keep(idx) {
+			archived = append(archived, idx)
+		} else {
+			hidden++
+		}
+	}
+	return live, archived, hidden
+}
+
+// shownPartition is the partition the rail renders: the filter applied, the
+// selected row and the naming draft exempt.
+func (s *Sidebar) shownPartition() (live, archived []int, hidden int) {
+	return s.railPartition(s.proj.GetInstances(), s.railExempt)
+}
+
+// railFilterSig folds the filter into the structure signature: the switched-off
+// states, plus the rows they hide right now. A row's state changes in place
+// without a projection version bump (a turn ends, a limit lands), and that can
+// move it in or out of the filter, so the shown set itself is the input.
+func (s *Sidebar) railFilterSig() string {
+	if !s.filter.active() {
+		return ""
+	}
+	live, archived, _ := s.shownPartition()
+	return fmt.Sprintf("%s|%v|%v", s.filter.key(), live, archived)
+}
+
+// railFilterSuffixes are the Sessions header's filter indicators, widest
+// first; renderHeader draws the first that fits so the hidden count survives a
+// narrow rail. Empty while no state is switched off.
+func railFilterSuffixes(active bool, hidden int) []string {
+	if !active {
+		return nil
+	}
+	return []string{
+		fmt.Sprintf("%sfiltered%s%d hidden", separator, separator, hidden),
+		fmt.Sprintf("%s%d hidden", separator, hidden),
+	}
+}

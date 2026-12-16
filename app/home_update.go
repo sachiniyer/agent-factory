@@ -742,6 +742,8 @@ func (m *home) dispatchKeyAction(msg tea.KeyMsg) (mod tea.Model, cmd tea.Cmd) {
 		return m.handleStateSelectHandoffAgent(msg)
 	case stateSelectHandoffResolve:
 		return m.handleStateSelectHandoffResolve(msg)
+	case stateFilterRail:
+		return m.handleStateFilterRail(msg)
 	case stateSelectBackend:
 		return m.pinningNamingNotice(func() (tea.Model, tea.Cmd) { return m.handleStateSelectBackend(msg) })
 	case stateSelectAccount:

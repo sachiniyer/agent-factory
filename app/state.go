@@ -76,4 +76,8 @@ const (
 	// semantics — a tab name is one line, so Enter submits and Esc cancels,
 	// neither of which is the composer's meaning for them.
 	stateRenameTab
+	// stateFilterRail is the rail status filter (#8449 TP-2, `f`): the
+	// selection overlay in its multi-select mode, one checkbox per rail state.
+	// It returns to stateDefault; only enter applies the boxes.
+	stateFilterRail
 )
