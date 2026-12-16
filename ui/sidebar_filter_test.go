@@ -186,3 +186,14 @@ func TestRailFilterNeverHidesTheAttentionCount(t *testing.T) {
 	assert.Contains(t, view, "· 1 need attention")
 	assert.Contains(t, view, "1 hidden")
 }
+
+// TestRailFilterIndicatorKeepsTheWordFilteredAtTheDefaultRail pins the
+// fallback order at the default rail width: the label's count goes before
+// "filtered" does, so the header still names the filter in full.
+func TestRailFilterIndicatorKeepsTheWordFilteredAtTheDefaultRail(t *testing.T) {
+	s := newFilterSidebar(t)
+	s.SetRailStatesShown(onlyHide(tree.RailStateIdle))
+	s.SetSize(36, 40)
+	view := stripANSI(s.View())
+	assert.Contains(t, view, "▼ Sessions · filtered · 2 hidden")
+}

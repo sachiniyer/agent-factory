@@ -395,14 +395,16 @@ func (s *Sidebar) renderHeader(kind SidebarSectionKind, selected bool) string {
 	text := arrow + label
 	if len(filterSuffixes) > 0 {
 		// The filter indicator outranks the label's count: a rail that hides
-		// rows must say so at every width, so the widest form that fits wins,
-		// then the label drops its count, then only the hidden count is left.
+		// rows must say so at every width. Each indicator form is tried with
+		// the full label, then with the label's count dropped (the rows it
+		// counts sit right below), widest form first; the last resort is the
+		// hidden count alone.
 		short := filterSuffixes[len(filterSuffixes)-1]
-		candidates := make([]string, 0, len(filterSuffixes)+2)
+		candidates := make([]string, 0, 2*len(filterSuffixes)+1)
 		for _, suf := range filterSuffixes {
-			candidates = append(candidates, text+suf)
+			candidates = append(candidates, text+suf, arrow+"Sessions"+suf)
 		}
-		candidates = append(candidates, arrow+"Sessions"+short, arrow+strings.TrimPrefix(short, separator))
+		candidates = append(candidates, arrow+strings.TrimPrefix(short, separator))
 		text = candidates[len(candidates)-1]
 		for _, c := range candidates {
 			if w <= 0 || runewidth.StringWidth(c) <= w {
@@ -432,7 +434,11 @@ func (s *Sidebar) renderHeader(kind SidebarSectionKind, selected bool) string {
 			suffixStyle = attentionHeaderSelectedStyle
 		}
 		if avail := w - runewidth.StringWidth(text); avail > 0 {
-			text += suffixStyle.Render(runewidth.Truncate(attentionCountSuffix(attentionCount), avail, ""))
+			// A cut that leaves only the separator says nothing; draw it
+			// only when some of the count itself fits.
+			if cut := runewidth.Truncate(attentionCountSuffix(attentionCount), avail, ""); strings.Trim(cut, " ·") != "" {
+				text += suffixStyle.Render(cut)
+			}
 		}
 	}
 	return style.Padding(0, narrowAwarePad(w)).Render(
