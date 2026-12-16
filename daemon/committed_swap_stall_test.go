@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -96,6 +97,10 @@ func TestResumeLimitedSessions_CommittedSwapOnLostRowFailsTerminally(t *testing.
 	require.Contains(t, failure.Error, "af sessions restore")
 	require.Contains(t, failure.Error, "replacement exited before it was ready")
 	require.Equal(t, failure.Error, failure.Detail(), "the row shows the sentence itself")
+	handoff, ok := inst.LastHandoff()
+	require.True(t, ok)
+	require.Contains(t, handoff.Failed, "before its mission was delivered",
+		"the handoff ledger must not read as a completed handoff once the row heals")
 	require.False(t, lostSessionWantsRestore(inst.LifecycleView()),
 		"the automatic Lost loop must not restart the agent without its mission")
 
@@ -139,4 +144,28 @@ func TestResumeLimitedSessions_LostRowWithAmbiguousSwapVerdictStaysOperatorOwned
 	_, _, pending := inst.PendingAccountSwap()
 	require.True(t, pending)
 	require.Nil(t, inst.LostRestoreFailureSnapshot())
+}
+
+// TestSettleDeadOriginSwapRetry_BlindTeardownFencesInsteadOfCharging pins the
+// Codex review finding on #8511: a teardown that could not be observed
+// conclusively launched no replacement and may leave a detached writer, so it
+// raises the startup-unknown inspection fence and never draws down the
+// budget — even when an early return skipped the respawn arm that fences it.
+func TestSettleDeadOriginSwapRetry_BlindTeardownFencesInsteadOfCharging(t *testing.T) {
+	m, repo, inst, _, _ := lostCommittedManualSwapFixture(t)
+	swap := committedAccountSwap(inst)
+	require.NotNil(t, swap)
+	resultErr := fmt.Errorf("stop remaining panes: %w", session.ErrAccountSwapAgentTeardownBlind)
+
+	m.settleDeadOriginSwapRetry(repo, daemonInstanceKey(repo, inst.Title), inst, inst.Title,
+		swap, session.LiveLost, true, &resultErr)
+
+	require.True(t, inst.StartupStateUnknown(), "a blind teardown is fenced for inspection")
+	require.False(t, accountSwapScheduledResumeEligible(inst), "the scheduler must leave the fenced row alone")
+	_, _, pending := inst.PendingAccountSwap()
+	require.True(t, pending, "the committed swap keeps owning the row")
+	saved := persistedInstanceByTitle(t, repo, inst.Title)
+	require.True(t, saved.StartupStateUnknown, "the fence is durable")
+	require.NotNil(t, saved.PendingAccountSwap)
+	require.Zero(t, saved.PendingAccountSwap.RecoveryFailures, "a blind teardown is not a failed relaunch")
 }

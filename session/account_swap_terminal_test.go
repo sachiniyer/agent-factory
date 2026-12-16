@@ -39,7 +39,7 @@ func TestNoteCommittedAccountSwapRecoveryFailureCountsOnlyTheNamedSwap(t *testin
 	require.NoError(t, err)
 	require.Contains(t, string(raw), `"recovery_failures":2`)
 
-	require.True(t, inst.FailCommittedAccountSwap("old", "work"))
+	require.True(t, inst.FailCommittedAccountSwap("old", "work", "replacement kept dying"))
 	_, ok = inst.NoteCommittedAccountSwapRecoveryFailure("old", "work")
 	require.False(t, ok, "a retired swap has nothing left to charge")
 }
@@ -54,18 +54,18 @@ func TestFailCommittedAccountSwapRetiresOnlyTheNamedSwap(t *testing.T) {
 	inst.taskRunIdleEdgeHeld = true
 	inst.taskRunTurnGateHeld = true
 
-	require.False(t, inst.FailCommittedAccountSwap("old", "elsewhere"))
+	require.False(t, inst.FailCommittedAccountSwap("old", "elsewhere", "stale"))
 	_, _, pending := inst.PendingAccountSwap()
 	require.True(t, pending, "a stale caller must not retire a different swap")
 
-	require.True(t, inst.FailCommittedAccountSwap("old", "work"))
+	require.True(t, inst.FailCommittedAccountSwap("old", "work", "replacement kept dying"))
 	_, _, pending = inst.PendingAccountSwap()
 	require.False(t, pending)
 	require.Nil(t, inst.accountSwapLaunch, "the launch plan retires with the record")
 	require.Equal(t, "work", inst.Account, "the committed account selection stands")
 	require.False(t, inst.taskRunIdleEdgeHeld)
 	require.False(t, inst.taskRunTurnGateHeld)
-	require.False(t, inst.FailCommittedAccountSwap("old", "work"), "retiring twice is a no-op")
+	require.False(t, inst.FailCommittedAccountSwap("old", "work", "replacement kept dying"), "retiring twice is a no-op")
 }
 
 // TestLostRestoreFailureAccountSwapDidNotFinishDetail pins the #8498 kind:
@@ -82,4 +82,21 @@ func TestLostRestoreFailureAccountSwapDidNotFinishDetail(t *testing.T) {
 	require.Equal(t, LostRestoreFailureAccountSwapDidNotFinish, failure.Kind)
 	require.Equal(t, msg, failure.Detail())
 	require.True(t, inst.LifecycleView().LostRestoreGaveUp)
+}
+
+// TestFailCommittedAccountSwapMarksTheManualLedgerEntryFailed pins the Codex
+// review finding on #8511: retiring a manual swap terminally records the
+// failure on its trailing ledger entry, so the handoff history never reads as
+// a completed handoff once a later restore clears the row's failure.
+func TestFailCommittedAccountSwapMarksTheManualLedgerEntryFailed(t *testing.T) {
+	inst := newTerminalSwapInstance(t)
+	inst.pendingAccountSwap.CarryFallback = "the replacement stopped before it was confirmed working"
+	inst.Tabs = []*Tab{{Handoffs: []AgentHandoff{{ToAccount: "elsewhere"}, {ToAccount: "work"}}}}
+
+	require.True(t, inst.FailCommittedAccountSwap("old", "work", "replacement kept dying"))
+
+	h := inst.Tabs[0].Handoffs
+	require.Empty(t, h[0].Failed, "only the swap's own entry is marked")
+	require.Equal(t, "replacement kept dying", h[1].Failed)
+	require.Equal(t, "the replacement stopped before it was confirmed working", h[1].Conversation.CarryFailure)
 }

@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 
@@ -42,6 +43,21 @@ func (m *Manager) settleDeadOriginSwapRetry(
 	if lv := instance.GetLiveness(); lv != session.LiveLost && lv != session.LiveDead {
 		return
 	}
+	if errors.Is(*resultErr, session.ErrAccountSwapAgentTeardownBlind) {
+		// A teardown that could not be observed conclusively launched no
+		// replacement, and a detached writer may still hold the worktree.
+		// That is not a failed relaunch: fence the row for the operator's
+		// inspection, as the respawn arm's blind teardown does, and charge
+		// nothing. Some early returns before the respawn skip that arm, so
+		// the fence is applied here.
+		if !instance.StartupStateUnknown() {
+			instance.MarkStartupStateUnknown()
+			if err := m.persistSettlement(repoID, key, instance); err != nil {
+				m.warn().Printf("committed account swap for %q could not persist its blind-teardown fence: %v", requestedTitle, err)
+			}
+		}
+		return
+	}
 	if instance.StartupStateUnknown() || instance.PendingAccountSwapDeliveryUnconfirmed() {
 		return
 	}
@@ -76,9 +92,6 @@ func (m *Manager) failCommittedAccountSwap(
 	repoID, key string, instance *session.Instance, requestedTitle string,
 	accountSwap *autoAccountSwap, failures int, resultErr *error,
 ) {
-	if !instance.FailCommittedAccountSwap(accountSwap.from, accountSwap.to) {
-		return
-	}
 	fromAgent := accountSwap.fromAgent
 	if strings.TrimSpace(fromAgent) == "" {
 		fromAgent = accountSwap.agent
@@ -87,6 +100,10 @@ func (m *Manager) failCommittedAccountSwap(
 	restore := shellsuggest.PositionalCommand("af", []string{"sessions", "restore"}, requestedTitle)
 	outcome := fmt.Sprintf("account swap from %s to %s did not finish — its replacement failed %d times after the runtime was lost, so af retired the swap without delivering its handoff notice; `%s` resumes the session under %s",
 		accountSwapIdentity(fromAgent, accountSwap.from), to, failures, restore, to)
+	ledger := fmt.Sprintf("its replacement failed %d times after the runtime was lost, so af retired it before its mission was delivered", failures)
+	if !instance.FailCommittedAccountSwap(accountSwap.from, accountSwap.to, ledger) {
+		return
+	}
 	instance.SetLostRestoreFailureKind(failures, fmt.Errorf("%s: %w", outcome, *resultErr), session.LostRestoreFailureAccountSwapDidNotFinish)
 	m.warn().Printf("session %q: %s: %v", requestedTitle, outcome, *resultErr)
 	*resultErr = fmt.Errorf("%w; %s", *resultErr, outcome)

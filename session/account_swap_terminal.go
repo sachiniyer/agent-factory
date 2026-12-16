@@ -28,15 +28,33 @@ func (i *Instance) NoteCommittedAccountSwapRecoveryFailure(from, to string) (int
 // delivery is never coming, and the Lost row's ordinary recovery owns the run
 // from here, exactly as it would for any other lost runtime.
 //
+// A manual swap's ledger entry is marked failed with reason before the record
+// goes, as supersedePendingAccountSwapLocked does for an abandoned swap: once
+// a later restore clears the row's failure, the handoff history must still say
+// this mission was never delivered rather than read as a completed handoff.
+// The swap's entry is the trailing one — the pending fence refuses every other
+// handoff while the record stands — and the ToAccount guard confirms it.
+//
 // It returns false when no such swap is pending, so a stale caller can never
-// erase a later transaction. The caller records the visible reason and
-// persists.
-func (i *Instance) FailCommittedAccountSwap(from, to string) bool {
+// erase a later transaction. The caller records the visible reason on the row
+// and persists.
+func (i *Instance) FailCommittedAccountSwap(from, to, reason string) bool {
 	i.mu.Lock()
 	defer i.mu.Unlock()
 	pending := i.pendingAccountSwap
 	if pending == nil || pending.From != from || pending.To != to {
 		return false
+	}
+	if pending.Manual && len(i.Tabs) > 0 {
+		if h := i.Tabs[0].Handoffs; len(h) > 0 && h[len(h)-1].ToAccount == pending.To {
+			entry := &h[len(h)-1]
+			entry.Conversation = HandoffConversation{
+				Carried:          pending.CarriedConversationID != "",
+				CarryFailure:     pending.CarryFallback,
+				ResumeUnverified: pending.ResumeUnverifiedReason,
+			}
+			entry.Failed = reason
+		}
 	}
 	i.pendingAccountSwap = nil
 	i.pendingAccountSwapUnwritten = false
