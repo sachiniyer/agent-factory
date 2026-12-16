@@ -23,10 +23,11 @@ func inertRow(t *testing.T, mutate func(*session.InstanceData)) *session.Instanc
 	return inst
 }
 
-// The selected row says why Enter will refuse it, in the web hover title's
-// words, before the keystroke (#8449 TP-10). An unselected row keeps its
-// ordinary (branchless, here) detail line.
-func TestInstanceRendererNamesInertReasonOnSelectedRow(t *testing.T) {
+// An inert row says why Enter will refuse it, in the web hover title's words,
+// before the keystroke (#8449 TP-10): on the selected row, and on the expanded
+// row whose tab child holds the cursor (j/k stop on tabs, not titles). A
+// collapsed unselected row shows no detail line at all, as before.
+func TestInstanceRendererNamesInertReasonOnDetailLine(t *testing.T) {
 	cases := []struct {
 		name   string
 		mutate func(*session.InstanceData)
@@ -49,8 +50,11 @@ func TestInstanceRendererNamesInertReasonOnSelectedRow(t *testing.T) {
 
 			selected := ansiEscape.ReplaceAllString(r.Render(inst, 1, true, false, false), "")
 			assert.Contains(t, selected, tc.want+" · af-feature", "the reason leads and the branch trails")
-			unselected := ansiEscape.ReplaceAllString(r.Render(inst, 1, false, false, false), "")
-			assert.NotContains(t, unselected, session.InertRowPrefix)
+			assert.NotContains(t, selected, branchIcon+"-"+session.InertRowPrefix, "the ⎇ labels branches, not the reason")
+			expanded := ansiEscape.ReplaceAllString(r.Render(inst, 1, false, false, true), "")
+			assert.Contains(t, expanded, tc.want, "the expanded row's detail line carries it too")
+			collapsed := ansiEscape.ReplaceAllString(r.Render(inst, 1, false, false, false), "")
+			assert.NotContains(t, collapsed, session.InertRowPrefix)
 		})
 	}
 }

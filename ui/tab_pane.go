@@ -593,7 +593,7 @@ func (p *TabPane) updateAgent(instance *session.Instance, guard contentGuard) er
 	// Always update with content, even if empty, so a newly created instance
 	// displays immediately.
 	if len(snapshot.Content) == 0 && !instance.Started() {
-		p.setFallbackState(namingFallback)
+		p.setFallbackState(notStartedFallback(instance, namingFallback))
 	} else {
 		p.publishContent(tabContentState{fallback: false, text: carrySGRAcrossRows(snapshot.Content)})
 	}
@@ -627,7 +627,7 @@ func (p *TabPane) updateShell(instance *session.Instance, activeTab int, guard c
 		return nil
 	}
 	if !instance.Started() {
-		p.setFallbackState("Session is not started yet.")
+		p.setFallbackState(notStartedFallback(instance, "Session is not started yet."))
 		p.mu.Unlock()
 		return nil
 	}

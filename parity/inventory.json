@@ -805,7 +805,7 @@
         "pointer": "api/sessions.go:737 sessionsAttachCmd"
       },
       "verdict": "parity",
-      "notes": "A managed-but-inert row (startup not confirmed, account swap in progress) is not openable on either UI, and both say why before the gesture in the same words: the web's row hover title (web/src/ui.ts inertRowReason), the TUI's selected-row detail line, which its Enter refusal repeats (session/inert_reason.go InertReason, app/handle_attach.go interactiveGuard; #8449 TP-10)."
+      "notes": "A managed-but-inert row (startup not confirmed, account swap in progress) is not openable on either UI, and both say why before the gesture in the same words: the web's row hover title (web/src/ui.ts inertRowReason), the TUI's row detail line (truncated at rail width) and, in full, its pane's fallback, which its Enter refusal repeats (session/inert_reason.go InertReason, app/handle_attach.go interactiveGuard; #8449 TP-10)."
     },
     {
       "id": "session.create",

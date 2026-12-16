@@ -34,6 +34,17 @@ func teardownFallback(instance *session.Instance) string {
 	return strings.Join(lines, "\n\n")
 }
 
+// notStartedFallback is what a tab with nothing started behind it shows: an
+// inert row's reason in full (#8449 TP-10) — "Cannot be opened · startup
+// could not be confirmed." — where the rail's detail line truncates it, and
+// otherwise the slot's ordinary copy.
+func notStartedFallback(instance *session.Instance, otherwise string) string {
+	if reason := instance.InertReason(); reason != "" {
+		return capitalize(reason) + "."
+	}
+	return otherwise
+}
+
 func capitalize(s string) string {
 	if s == "" {
 		return s

@@ -178,3 +178,26 @@ func TestWarningBannerLeavesAContentRow(t *testing.T) {
 	full := warningBanner(inst, 30, 100)
 	assert.Equal(t, "", full[len(full)-1], "a blank row sets the content apart")
 }
+
+// An inert row with nothing started behind it says why it cannot be opened,
+// in full, where the rail's detail line truncates it (#8449 TP-10), on the
+// agent tab and a shell tab alike.
+func TestTabPaneNamesAnInertRowsReason(t *testing.T) {
+	log.Initialize(false)
+	defer log.Close()
+
+	inst, err := session.FromInstanceData(session.InstanceData{
+		ID: "inert", Title: "feature", Branch: "af-feature",
+		Status: session.Running, Liveness: session.LiveRunning,
+		Program: "claude", BackendType: "local", StartupStateUnknown: true,
+	})
+	require.NoError(t, err)
+	require.False(t, inst.Started())
+	p := NewTabPane(staticPreview(""))
+	p.SetSize(80, 10)
+	for tab := range 2 {
+		require.NoError(t, p.UpdateContent(inst, tab))
+		assert.Contains(t, p.String(), "Cannot be opened · startup could not be confirmed.")
+	}
+	assert.Equal(t, namingFallback, notStartedFallback(liveInstance(t), namingFallback))
+}

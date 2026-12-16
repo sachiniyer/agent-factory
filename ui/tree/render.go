@@ -552,15 +552,22 @@ func (r *InstanceRenderer) Render(i *session.Instance, _ int, selected bool, has
 		}
 		descS = descS.Foreground(attentionColor)
 	}
-	// The selected row says why Enter will refuse it before the keystroke
-	// (#8449 TP-10), in the words the web's hover title uses. It outranks the
-	// agent's ask on the selected row only: the ask cannot be answered until
-	// the row opens. The kill and outage details already explain their rows.
-	if inert := i.InertReason(); selected && inert != "" && !unreachableRow && !pausedRow && !showKill {
+	// An inert row says why Enter will refuse it before the keystroke (#8449
+	// TP-10), in the words the web's hover title uses, wherever its detail
+	// line shows — the selected row, or the expanded row whose tab the cursor
+	// rests on (j/k stop on tabs, not titles). It outranks the agent's ask,
+	// which cannot be answered until the row opens. The phrase is not a
+	// branch, so the ⎇ that labels one goes, as it does for a kill. The kill
+	// and outage details already explain their own rows.
+	if inert := i.InertReason(); inert != "" && !unreachableRow && !pausedRow && !showKill {
 		if branch != "" {
 			description = inert + idleDetailSeparator + branch
 		} else {
 			description = inert
+		}
+		if branchMarker != "" {
+			remainingWidth += runewidth.StringWidth(branchMarker)
+			branchMarker = ""
 		}
 		descS = descS.Foreground(archiveWarningColor)
 	}
