@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -435,6 +436,109 @@ func TestCheckRepoPresentForRelocation_PreservesBarePathTrailingWhitespace(t *te
 				t.Fatalf("valid trailing whitespace changed the bare origin identity: %v", err)
 			}
 		})
+	}
+}
+
+func TestCheckRepoPresentForRelocation_AcceptsHybridBareConfigRepository(t *testing.T) {
+	repoPath := filepath.Join(t.TempDir(), "hybrid")
+	if out, err := exec.Command("git", "init", repoPath).CombinedOutput(); err != nil {
+		t.Fatalf("create origin repository: %v (%s)", err, out)
+	}
+	if out, err := exec.Command("git", "-C", repoPath, "config", "user.email", "a@b.c").CombinedOutput(); err != nil {
+		t.Fatalf("set author email: %v (%s)", err, out)
+	}
+	if out, err := exec.Command("git", "-C", repoPath, "config", "user.name", "test").CombinedOutput(); err != nil {
+		t.Fatalf("set author name: %v (%s)", err, out)
+	}
+	if out, err := exec.Command("git", "-C", repoPath, "commit", "--allow-empty", "-m", "init").CombinedOutput(); err != nil {
+		t.Fatalf("seed commit: %v (%s)", err, out)
+	}
+	// `git config core.bare true` on a non-bare layout keeps metadata at
+	// repoPath/.git while rev-parse --is-bare-repository answers "true". The
+	// probe must recognize the same repository at its recorded path rather than
+	// issuing a deletion-authorizing ErrRepoGone.
+	if out, err := exec.Command("git", "-C", repoPath, "config", "core.bare", "true").CombinedOutput(); err != nil {
+		t.Fatalf("set core.bare: %v (%s)", err, out)
+	}
+
+	if err := CheckRepoPresentForRelocation(repoPath); err != nil {
+		t.Fatalf("hybrid core.bare=true repository must be a valid relocation origin: %v", err)
+	}
+}
+
+// TestCheckRepoPresentForRelocation_StillGoneWhenBareMetadataRelocated guards
+// the hybrid-layout acceptance above against over-broadening: when the resolved
+// Git metadata is neither the recorded path itself nor a `.git` entry inside
+// it (here a `recorded/.git` gitfile pointing at an external bare repository
+// whose config carries core.bare=true), the probe must still classify the
+// recorded origin as conclusively gone.
+func TestCheckRepoPresentForRelocation_StillGoneWhenBareMetadataRelocated(t *testing.T) {
+	root := t.TempDir()
+	externalBare := filepath.Join(root, "real")
+	if out, err := exec.Command("git", "init", "--bare", externalBare).CombinedOutput(); err != nil {
+		t.Fatalf("create external bare repository: %v (%s)", err, out)
+	}
+	if out, err := exec.Command("git", "-C", externalBare, "config", "core.bare", "true").CombinedOutput(); err != nil {
+		t.Fatalf("set core.bare: %v (%s)", err, out)
+	}
+	recorded := filepath.Join(root, "recorded")
+	if err := os.Mkdir(recorded, 0o755); err != nil {
+		t.Fatalf("create recorded origin directory: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(recorded, ".git"), []byte("gitdir: "+externalBare+"\n"), 0o644); err != nil {
+		t.Fatalf("write gitfile: %v", err)
+	}
+
+	err := CheckRepoPresentForRelocation(recorded)
+	if !errors.Is(err, ErrRepoGone) {
+		t.Fatalf("relocated bare metadata must remain a gone origin: %v", err)
+	}
+}
+
+// TestValidateRelocationCleanupAdmission_HybridBareOriginRefusesKill exercises
+// the kill-time consequence chain end-to-end at the layer that consumes the
+// probe verdict: a cleanup-ready archived session whose recorded origin is a
+// live repository in a non-bare layout with core.bare=true. Before the fix the
+// probe returned ErrRepoGone for this intact origin, so admission admitted the
+// kill and CleanupClaimedRepoGone would delete the archive — the only copy of
+// uncommitted work. With the fix the probe reports the origin present, so
+// admission must refuse the kill ("origin repo exists again") and retain both
+// the archived worktree and the cleanup authorization for a later retry.
+func TestValidateRelocationCleanupAdmission_HybridBareOriginRefusesKill(t *testing.T) {
+	gw, claim, worktree := repoGoneCleanupClaim(t)
+	gw.PreserveRelocationClaim(claim)
+	repoPath := gw.GetRepoPath()
+	if out, err := exec.Command("git", "init", repoPath).CombinedOutput(); err != nil {
+		t.Fatalf("create origin repository: %v (%s)", err, out)
+	}
+	if out, err := exec.Command("git", "-C", repoPath, "config", "user.email", "a@b.c").CombinedOutput(); err != nil {
+		t.Fatalf("set author email: %v (%s)", err, out)
+	}
+	if out, err := exec.Command("git", "-C", repoPath, "config", "user.name", "test").CombinedOutput(); err != nil {
+		t.Fatalf("set author name: %v (%s)", err, out)
+	}
+	if out, err := exec.Command("git", "-C", repoPath, "commit", "--allow-empty", "-m", "init").CombinedOutput(); err != nil {
+		t.Fatalf("seed commit: %v (%s)", err, out)
+	}
+	if out, err := exec.Command("git", "-C", repoPath, "config", "core.bare", "true").CombinedOutput(); err != nil {
+		t.Fatalf("set core.bare: %v (%s)", err, out)
+	}
+
+	err := gw.ValidateRelocationCleanupAdmission()
+	if err == nil {
+		t.Fatalf("a present hybrid origin must refuse kill admission; the archive (only copy of uncommitted work) would be deleted")
+	}
+	if errors.Is(err, ErrRepoGone) {
+		t.Fatalf("a present hybrid origin must not be classified conclusively gone: %v", err)
+	}
+	if !strings.Contains(err.Error(), "exists again") {
+		t.Fatalf("admission must report the origin exists again, got: %v", err)
+	}
+	if _, statErr := os.Stat(filepath.Join(worktree, "work.txt")); statErr != nil {
+		t.Fatalf("refused admission must retain the archived worktree: %v", statErr)
+	}
+	if recovery, ok := gw.GetRelocationRecovery(); !ok || recovery.State != RelocationRecoveryCleanupReady {
+		t.Fatalf("refused admission must retain cleanup authorization for retry; ok=%v recovery=%+v", ok, recovery)
 	}
 }
 
