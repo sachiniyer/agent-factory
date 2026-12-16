@@ -336,3 +336,26 @@ func TestUnstructuredReplyIsNotTheAnswer(t *testing.T) {
 	require.NotNil(t, st.Answer)
 	assert.Equal(t, a.ID, st.Answer.ID)
 }
+
+// The open-question exemption covers only structured `af ask` questions. A
+// plain mail of type question that every recipient handled compacts on the
+// ordinary rule, while an old, handled, structured question still waiting for
+// its answer is kept (Codex on #8515).
+func TestCompactionExemptsOnlyStructuredQuestions(t *testing.T) {
+	s := openAt(t, t.TempDir(), time.Now().Add(-40*24*time.Hour))
+	plain, err := s.Append(Message{From: "w1", To: "human", Recipients: []string{"human"}, Type: TypeQuestion, Subject: "free-form?", Body: "postgres or sqlite?"})
+	require.NoError(t, err)
+	require.NoError(t, s.MarkHandled(plain.ID, "human"))
+	structured := appendQuestion(t, s, "w1", "human", testQuestionPayload())
+	require.NoError(t, s.MarkHandled(structured.ID, "human"))
+
+	s.now = time.Now
+	res, err := s.Compact(DefaultRetention)
+	require.NoError(t, err)
+	assert.Equal(t, 1, res.MessagesKept)
+	assert.Equal(t, 1, res.MessagesDropped)
+	_, err = s.Get(plain.ID)
+	assert.ErrorIs(t, err, ErrNotFound, "a handled plain question compacts like any mail")
+	_, err = s.Question(structured.ID)
+	assert.NoError(t, err, "an open structured question is kept")
+}

@@ -912,7 +912,8 @@ Refusals are `mail_refusal` envelopes: `400` for a malformed question or an
 answer that does not fit, `403` for the asker answering its own question,
 `404` for an id the caller may not touch (see above), `409` for a second
 answer. An open question is never
-compacted out of the mailbox, whatever its age.
+compacted out of the mailbox, whatever its age; a plain mail of type
+`question` (sent with `af mail send`) compacts like any other mail.
 
 ## Examples
 

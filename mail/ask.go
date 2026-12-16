@@ -427,7 +427,8 @@ func (s *Store) AppendAnswer(m Message) (Message, error) {
 // keepForQuestion is the compaction keep rule for questions and answers,
 // applied on top of the ordinary one (unhandled, or younger than the
 // retention window):
-//   - an open question is kept whatever its age — its asker is still polling;
+//   - an open structured question is kept whatever its age — its asker is
+//     still polling; an unstructured one (plain mail of type question) is not;
 //   - an answered question is kept while its answer is kept on the ordinary
 //     rule (liveAnswers), so an old question answered late does not vanish
 //     under its fresh answer and turn the asker's GetQuestion into a not-found;
@@ -439,6 +440,13 @@ func (s *Store) AppendAnswer(m Message) (Message, error) {
 func keepForQuestion(m *Message, answers map[string]*Message, liveAnswers, keptIDs map[string]bool) bool {
 	switch m.Type {
 	case TypeQuestion:
+		// Only a structured `af ask` question has an asker polling for it. A
+		// plain `af mail send --type question` is ordinary mail: nothing can
+		// ever answer it through AppendAnswer, so exempting it would keep it
+		// forever (Codex on #8515) — it compacts on the ordinary rule.
+		if _, err := DecodeQuestion(*m); err != nil {
+			return false
+		}
 		return answers[m.ID] == nil || liveAnswers[m.ID]
 	case TypeAnswer:
 		return keptIDs[m.ReplyTo]
