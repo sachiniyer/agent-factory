@@ -30,7 +30,12 @@ type home struct {
 	snapshotUnavailable  bool
 	snapshotFailureSince *time.Time
 	snapshotClock        func() time.Time // nil uses time.Now; injected by snapshot recovery tests.
-	ctx                  context.Context
+	// snapshotNextAttempt is when the paced snapshot loop will start its next
+	// fetch: set when a landed poll re-arms the tick, zeroed when the tick
+	// fires and a fetch is in flight. The cannot-reach-daemon screen counts
+	// down to it (#8449 TP-7).
+	snapshotNextAttempt time.Time
+	ctx                 context.Context
 
 	// skippedRepos is the latest successful snapshot's report of repos the
 	// daemon could not load (#6986): while non-empty the bar carries a
@@ -46,6 +51,10 @@ type home struct {
 	skippedRepos             []daemon.SkippedRepo
 	skippedReposNoticeQueued bool
 	webListenerNotice        string
+	// daemonVersion is the version the daemon last reported on the listener
+	// health poll, for the help overlay's footer (#8449 TP-13). Empty until a
+	// read lands, and kept across a failed one.
+	daemonVersion string
 	// webUIHint is the pane placeholders' answer to "where is the web UI"
 	// (#7811): the freshest listener state the webListener poll landed, stored
 	// as a pointer so a placeholder composing off the event loop never races

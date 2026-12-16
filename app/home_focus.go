@@ -51,6 +51,25 @@ func (m *home) syncFocus() {
 // gate here would re-advertise a verb that had just gone inert.
 func (m *home) syncProjectsHint() {
 	m.menu.SetProjectRowsAvailable(m.projects.HasProjects())
+	m.syncProjectChipColor()
+}
+
+// syncProjectChipColor paints the rail title chip's swatch (#8449 TP-11) from
+// the active project's row: the Projects section's rows are the one place the
+// registry colour is already joined to the project the rail is scoped to, and
+// every install of those rows runs through syncProjectsHint. It matches on
+// m.repoRoot rather than the row's Active flag so a project switch can call it
+// the moment the scope moves, before the rows are rebuilt. No matching row — a
+// registry-mode launch — or a project with no colour clears it.
+func (m *home) syncProjectChipColor() {
+	color := ""
+	for _, row := range m.projects.Projects() {
+		if m.repoRoot != "" && row.Root == m.repoRoot {
+			color = row.Color
+			break
+		}
+	}
+	m.sidebar.SetProjectColor(color)
 }
 
 // focusRegion moves focus directly to the given region and re-solves the

@@ -52,6 +52,10 @@ type Project struct {
 	// reports absent (path_exists=false) — the checkout moved or was recloned,
 	// which is exactly what rebind repairs.
 	MissingPath bool
+	// Color is the registration's display colour (#rrggbb), drawn as a ■
+	// swatch before the name (#8449 TP-11). Empty — no registration, or none
+	// chosen — draws none.
+	Color string
 }
 
 // rebindTokens issues request tokens across every picker instance: a fresh
@@ -583,9 +587,9 @@ func (p *ProjectPickerOverlay) renderRow(i int, selectedStyle, normalStyle, coun
 		missing = lipgloss.NewStyle().Foreground(ui.CurrentTheme().Dead).Render(" · missing")
 	}
 	if selected {
-		return "  " + ui.SelectionMarker("▸ ") + selectedStyle.Render(proj.Name+fmt.Sprintf(" (%d)", proj.SessionCount)) + missing
+		return "  " + ui.SelectionMarker("▸ ") + ui.ProjectSwatch(proj.Color, selectedStyle) + selectedStyle.Render(proj.Name+fmt.Sprintf(" (%d)", proj.SessionCount)) + missing
 	}
-	return "    " + normalStyle.Render(proj.Name) + count + missing
+	return "    " + ui.ProjectSwatch(proj.Color, lipgloss.NewStyle()) + normalStyle.Render(proj.Name) + count + missing
 }
 
 // formLines lays out the add/rebind path form inside rows text rows (rows <= 0

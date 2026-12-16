@@ -37,6 +37,9 @@ type SidebarProject struct {
 	// split; the row label itself renders only the total.
 	InPlaceCount int
 	Active       bool
+	// Color is the registration's display colour (#rrggbb), drawn as a ■
+	// swatch before the name (#8449 TP-11). Empty draws none.
+	Color string
 }
 
 // projectsTitleStyle / projectsTitleDimStyle paint the section header — the
@@ -306,19 +309,32 @@ func (p *ProjectsPane) projectRow(proj SidebarProject, selected bool) string {
 		name = "(unnamed)"
 	}
 	label := fmt.Sprintf("%s (%d)", name, proj.SessionCount)
-	// The marker occupies 2 cells; fit the label into the rest of the row.
-	label = fitLine(label, p.rect.W-2)
+	// The marker occupies 2 cells and the colour swatch (#8449 TP-11) 2 more
+	// when it paints; fit the label into the rest of the row. The swatch drops
+	// before the label would shrink below a few cells: the name is what the
+	// row is for.
+	swatchW := ProjectSwatchWidth(proj.Color)
+	if p.rect.W-2-swatchW < 4 {
+		swatchW = 0
+	}
+	label = fitLine(label, p.rect.W-2-swatchW)
+	swatch := func(base lipgloss.Style) string {
+		if swatchW == 0 {
+			return ""
+		}
+		return ProjectSwatch(proj.Color, base)
+	}
 	if selected {
 		cursor := "▸ "
 		if proj.Active {
 			cursor = "▹ "
 		}
-		return SelectionMarker(cursor) + projectRowSelectedStyle.Render(label)
+		return SelectionMarker(cursor) + swatch(projectRowSelectedStyle) + projectRowSelectedStyle.Render(label)
 	}
 	if proj.Active {
-		return marker + projectRowStyle.Bold(true).Render(label)
+		return marker + swatch(lipgloss.NewStyle()) + projectRowStyle.Bold(true).Render(label)
 	}
-	return marker + projectRowStyle.Render(label)
+	return marker + swatch(lipgloss.NewStyle()) + projectRowStyle.Render(label)
 }
 
 // View implements layout.Pane: exactly rect-sized.

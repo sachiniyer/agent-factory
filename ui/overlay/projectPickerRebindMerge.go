@@ -117,6 +117,7 @@ func MergePreservingSessionRows(old, projects []Project, registryDegraded bool) 
 						sessionRow.RegistryRoot = ""
 						sessionRow.RegistryCheckoutID = ""
 						sessionRow.MissingPath = false
+						sessionRow.Color = ""
 						merged = append(merged, sessionRow)
 						seenRepoIDs[sessionRow.RepoID] = true
 						seenRoots[sessionRow.Root] = true
@@ -205,6 +206,7 @@ func MergePreservingSessionRows(old, projects []Project, registryDegraded bool) 
 			sessionRow.RegistryRoot = ""
 			sessionRow.RegistryCheckoutID = ""
 			sessionRow.MissingPath = false
+			sessionRow.Color = ""
 			merged = append(merged, sessionRow)
 			seenRepoIDs[sessionRow.RepoID] = true
 			seenRoots[sessionRow.Root] = true
@@ -240,6 +242,7 @@ func MergePreservingSessionRows(old, projects []Project, registryDegraded bool) 
 					row.RegistryRoot = merged[at].RegistryRoot
 					row.RegistryCheckoutID = merged[at].RegistryCheckoutID
 					row.MissingPath = merged[at].MissingPath
+					row.Color = merged[at].Color
 					if row.SessionCount == 0 && row.InPlaceCount == 0 {
 						row.SessionCount = merged[at].SessionCount
 						row.InPlaceCount = merged[at].InPlaceCount
@@ -321,6 +324,7 @@ func coalesceReboundRows(rows []Project) []Project {
 			rows[at].RegistryRoot = row.RegistryRoot
 			rows[at].RegistryCheckoutID = row.RegistryCheckoutID
 			rows[at].MissingPath = row.MissingPath
+			rows[at].Color = row.Color
 			dropped[i] = true
 		}
 	}

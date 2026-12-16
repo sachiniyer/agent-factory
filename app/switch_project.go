@@ -341,6 +341,7 @@ func (m *home) commitProjectSwitch(repo *config.RepoContext, data []session.Inst
 	m.repoRoot = repo.Root
 	m.repoIdentityRoot = repo.IdentityRoot
 	m.sidebar.SetProjectName(filepath.Base(repo.Root))
+	m.syncProjectChipColor()
 	// The skipped-repo standing line was composed under the outgoing scope —
 	// its labels resolve through m.repoID, which only now points at the
 	// incoming project. Recompose so an incoming skipped repo names its root.

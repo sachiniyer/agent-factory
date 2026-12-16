@@ -16,4 +16,5 @@ func applyTheme() {
 	headerStyle = lipgloss.NewStyle().Bold(true).Foreground(t.Ink)
 	keyStyle = lipgloss.NewStyle().Bold(true).Foreground(t.Ink)
 	descStyle = lipgloss.NewStyle().Foreground(t.Ink)
+	helpFooterStyle = lipgloss.NewStyle().Foreground(t.InkMuted)
 }

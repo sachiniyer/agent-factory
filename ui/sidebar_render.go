@@ -49,10 +49,9 @@ func (s *Sidebar) String() string {
 	if !s.focused {
 		titleChip = blurredTitle
 	}
-	titleText := s.titleText()
 	b.WriteString(lipgloss.Place(
 		titleWidth, 1, lipgloss.Left, lipgloss.Bottom,
-		titleChip.Render(fitTitleText(titleText, titleWidth))))
+		s.renderTitleChip(titleChip, titleWidth)))
 
 	if hiddenAbove > 0 {
 		b.WriteString("\n")
@@ -313,6 +312,26 @@ func (s *Sidebar) titleText() string {
 		return " " + s.projectName + " "
 	}
 	return " Agent Factory "
+}
+
+// renderTitleChip renders the title chip inside w cells. With a project colour
+// set (#8449 TP-11) the chip reads " ■ name ", the swatch painted in the
+// project's colour on the chip's own background so the chip has no hole in it.
+// The swatch is the first thing to go when the chip cannot also fit a cell of
+// the name: a lone coloured square names nothing.
+func (s *Sidebar) renderTitleChip(chip lipgloss.Style, w int) string {
+	text := s.titleText()
+	if s.projectName != "" && ProjectSwatchShown(s.projectColor) {
+		// " " + "■ " + at least one cell of the name.
+		if lead := 1 + ProjectSwatchWidth(s.projectColor); w <= 0 || w > lead {
+			rest := s.projectName + " "
+			if w > 0 {
+				rest = fitTitleText(rest, w-lead)
+			}
+			return chip.Render(" ") + ProjectSwatch(s.projectColor, chip) + chip.Render(rest)
+		}
+	}
+	return chip.Render(fitTitleText(text, w))
 }
 
 // fitTitleText truncates a title-bar chip's text to w cells so lipgloss.Place
