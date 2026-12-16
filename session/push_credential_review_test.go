@@ -119,7 +119,7 @@ func startCarrierTunnel(t *testing.T, p *sandboxProvisioner) int {
 		<-child.done
 	})
 	p.reapMu.Lock()
-	p.tunnel = child
+	p.setTunnel(child)
 	p.reapMu.Unlock()
 	registerSandboxTunnel(p)
 	t.Cleanup(func() { unregisterSandboxTunnel(p) })
@@ -140,23 +140,53 @@ func TestCallbackCarrierRefNamesOnlyTheOwnTunnel(t *testing.T) {
 	_, ok = CallbackCarrierRef(pgidA + pgidB)
 	assert.False(t, ok, "an unknown group carries nothing")
 
-	// A provisioner whose tunnel lock is held by a reap carries nothing (refusing
-	// is the safe side), and one that has stopped carries nothing.
+	// A held tunnel lock does not hide the carrier (#8526): the periodic
+	// account reconcile holds it across a remote round trip, and a credential
+	// on its own forward must still be answered — and still bound.
 	a.reapMu.Lock()
-	_, ok = CallbackCarrierRef(pgidA)
+	ref, ok = CallbackCarrierRef(pgidA)
+	refB, okB := CallbackCarrierRef(pgidB)
 	a.reapMu.Unlock()
-	assert.False(t, ok)
+	assert.True(t, ok)
+	assert.Equal(t, "ref-a", ref)
+	assert.True(t, okB)
+	assert.Equal(t, "ref-b", refB, "a held lock never lends one session's ref to another's forward")
+
+	// A provisioner that has stopped carries nothing, even while it is still
+	// registered and its generation still runs.
 	a.reapMu.Lock()
 	a.stopped = true
+	a.publishCarrierLocked()
 	a.reapMu.Unlock()
 	_, ok = CallbackCarrierRef(pgidA)
 	assert.False(t, ok)
 
-	// A tunnel with no callback forward carries no callback.
+	// A tunnel with no callback forward carries no callback, and neither does
+	// a generation with no granted ref.
 	b.reapMu.Lock()
 	b.reverseFwds = nil
+	b.publishCarrierLocked()
 	b.reapMu.Unlock()
 	_, ok = CallbackCarrierRef(pgidB)
+	assert.False(t, ok)
+	b.reapMu.Lock()
+	b.reverseFwds, b.callbackRef = []string{"/h/b.sock:/d.sock"}, ""
+	b.publishCarrierLocked()
+	b.reapMu.Unlock()
+	_, ok = CallbackCarrierRef(pgidB)
+	assert.False(t, ok)
+}
+
+// A generation that exited carries nothing, even though its snapshot is still
+// published until the supervisor replaces it: its pid may already be reused.
+func TestCallbackCarrierRefRefusesAnExitedGeneration(t *testing.T) {
+	p := &sandboxProvisioner{reverseFwds: []string{"/h/a.sock:/d.sock"}, callbackRef: "ref-a"}
+	pgid := startCarrierTunnel(t, p)
+	_, ok := CallbackCarrierRef(pgid)
+	require.True(t, ok)
+	require.NoError(t, syscall.Kill(pgid, syscall.SIGKILL)) // our own recorded child
+	<-p.tunnel.done
+	_, ok = CallbackCarrierRef(pgid)
 	assert.False(t, ok)
 }
 
