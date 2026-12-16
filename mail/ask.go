@@ -249,6 +249,9 @@ func DecodeQuestion(m Message) (QuestionPayload, error) {
 // DecodeAnswer reads an answer message's payload.
 func DecodeAnswer(m Message) (AnswerPayload, error) {
 	var a AnswerPayload
+	if len(m.Payload) == 0 {
+		return a, fmt.Errorf("answer %s has no structured payload", m.ID)
+	}
 	if err := json.Unmarshal(m.Payload, &a); err != nil {
 		return a, fmt.Errorf("answer %s has an unreadable payload: %w", m.ID, err)
 	}
@@ -280,7 +283,7 @@ func (s *Store) answerIndexLocked() map[string]*Message {
 			continue
 		}
 		q, ok := s.byID[m.ReplyTo]
-		if !ok || q.Type != TypeQuestion || !slices.Contains(q.Recipients, m.From) {
+		if !ok || !countsAsAnswer(q, m) {
 			continue
 		}
 		out[m.ReplyTo] = m
@@ -314,11 +317,34 @@ func (s *Store) firstAnswerLocked(id string) *Message {
 		return nil
 	}
 	for _, m := range s.order {
-		if m.Type == TypeAnswer && m.ReplyTo == id && slices.Contains(q.Recipients, m.From) {
+		if m.Type == TypeAnswer && m.ReplyTo == id && countsAsAnswer(q, m) {
 			return m
 		}
 	}
 	return nil
+}
+
+// countsAsAnswer reports whether a is a valid structured answer to q: q is a
+// structured question, a comes from one of q's recipients, and a's payload
+// decodes and fits q (ValidateAnswer). Only such a message settles the
+// question. A plain `af mail send --type answer --reply-to <id>` — mail the
+// mailbox accepts without question-specific validation — is ordinary mail
+// here: it neither answers the question nor blocks the validated answer
+// AppendAnswer stores, so it can never leave a question that reads as
+// answered yet cannot be shown (Codex on #8515).
+func countsAsAnswer(q, a *Message) bool {
+	if a.Type != TypeAnswer || !slices.Contains(q.Recipients, a.From) {
+		return false
+	}
+	qp, err := DecodeQuestion(*q)
+	if err != nil {
+		return false
+	}
+	ap, err := DecodeAnswer(*a)
+	if err != nil {
+		return false
+	}
+	return ValidateAnswer(qp, &ap) == nil
 }
 
 // QuestionFilter narrows Questions. A question matches Party when Party asked
@@ -379,6 +405,10 @@ func (s *Store) AppendAnswer(m Message) (Message, error) {
 		return Message{}, fmt.Errorf("%w: %s is a %s message", ErrNotQuestion, q.ID, q.Type)
 	case !slices.Contains(q.Recipients, m.From):
 		return Message{}, fmt.Errorf("%w: %q on question %s", ErrNotRecipient, m.From, q.ID)
+	}
+	m.Type = TypeAnswer
+	if !countsAsAnswer(q, &m) {
+		return Message{}, fmt.Errorf("%w: the payload is not a structured answer that fits question %s", ErrInvalidAnswer, q.ID)
 	}
 	if prev := s.firstAnswerLocked(q.ID); prev != nil {
 		return Message{}, fmt.Errorf("%w: %s was answered by %s at %s", ErrAlreadyAnswered, q.ID, prev.From, prev.CreatedAt.Format(time.RFC3339))

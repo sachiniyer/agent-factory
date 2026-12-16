@@ -48,16 +48,20 @@ import (
 // socket flattens a handler error to its text, so `af ask`'s exit-code
 // mapping keys on these — changing one is a client-visible change.
 const (
-	AskNotAddresseeLead = "only the question's addressee can answer it"
-	AskHumanOnlyLead    = "a question to human is answered only by the human"
-	AskOwnQuestionLead  = "no one can answer their own question"
-	AskBadAddresseeLead = "a question goes to exactly one answerer"
+	// AskNoSuchQuestionLead is the ONE refusal for an id the caller may not
+	// touch: an id that does not exist, and a question (or any mail) the
+	// caller neither asked nor was asked, answer identically — same status,
+	// same text — so no caller can learn from a refusal whether an id exists
+	// or whose it is.
+	AskNoSuchQuestionLead = "no such question for this caller"
+	AskOwnQuestionLead    = "no one can answer their own question"
+	AskBadAddresseeLead   = "a question goes to exactly one answerer"
 )
 
 // askAttentionOriginPrefix marks the attention request a question raised:
 // Origin is the prefix plus the question id, so the answer clears exactly the
 // request its own question set and nothing else.
-const askAttentionOriginPrefix = "ask:"
+const askAttentionOriginPrefix = session.AttentionOriginAskPrefix
 
 // askStoreError maps the ask-specific store refusals, then defers to the
 // mailbox's own mapping for the rest.
@@ -104,6 +108,33 @@ func questionView(repoID string, st mail.QuestionState) (QuestionView, error) {
 		}
 	}
 	return v, nil
+}
+
+// askNotFound is the refusal for an unknown id and for a question the
+// caller is not a party to — deliberately the same in both cases. It names
+// the human-only rule, because the commonest way to reach it is an agent
+// session trying to answer a question meant for the human.
+func askNotFound(id string) error {
+	return &mailError{http.StatusNotFound, fmt.Sprintf(
+		"%s: %q is not a question the caller asked or was asked — a question to human is answered only by the human, from a terminal outside any af session or in the web UI or TUI",
+		AskNoSuchQuestionLead, id)}
+}
+
+// partyQuestion reads question id for caller addr. Everything the caller may
+// not see — no such id, or mail it is not a party to — is askNotFound, decided
+// before anything about the message's type is looked at, so a stranger's mail
+// id and an unknown one cannot be told apart. Only on the caller's own mail
+// does a type mismatch say so.
+func (b *mailBox) partyQuestion(id, addr string) (mail.QuestionState, error) {
+	m, err := b.store.Get(id)
+	if err != nil || !askParty(m, addr) {
+		return mail.QuestionState{}, askNotFound(id)
+	}
+	st, err := b.store.Question(id)
+	if err != nil {
+		return mail.QuestionState{}, askStoreError(err)
+	}
+	return st, nil
 }
 
 // askParty reports whether addr asked the question or is its addressee — the
@@ -239,14 +270,9 @@ func (s *controlServer) getQuestion(ctx context.Context, req GetQuestionRequest,
 		// Read the generation BEFORE the store, as CheckMail does: an answer
 		// landing between the read and the select has already closed it.
 		changed := s.manager.mailGeneration(caller.repoID)
-		st, err := box.store.Question(req.ID)
+		st, err := box.partyQuestion(req.ID, caller.addr)
 		if err != nil {
-			return askStoreError(err)
-		}
-		if !askParty(st.Question, caller.addr) {
-			return &mailError{http.StatusForbidden, fmt.Sprintf(
-				"%s: question %q was not asked by or of %q — a caller reads only its own questions",
-				MailForeignMailboxLead, st.Question.ID, caller.addr)}
+			return err
 		}
 		view, err := questionView(caller.repoID, st)
 		if err != nil {
@@ -407,20 +433,11 @@ func (s *controlServer) answerQuestion(req AnswerQuestionRequest, resp *AnswerQu
 	if err != nil {
 		return err
 	}
-	st, err := box.store.Question(req.ID)
+	st, err := box.partyQuestion(req.ID, caller.addr)
 	if err != nil {
-		return askStoreError(err)
+		return err
 	}
 	qm := st.Question
-	if !askParty(qm, caller.addr) {
-		if qm.To == "human" {
-			return &mailError{http.StatusForbidden, fmt.Sprintf(
-				"%s: an agent session cannot answer it — run `af ask answer` from a terminal outside any af session, or answer in the web UI",
-				AskHumanOnlyLead)}
-		}
-		return &mailError{http.StatusForbidden, fmt.Sprintf(
-			"%s: question %q is for %q, and the caller is %q", AskNotAddresseeLead, qm.ID, qm.To, caller.addr)}
-	}
 	if qm.From == caller.addr {
 		return &mailError{http.StatusForbidden, fmt.Sprintf(
 			"%s: %q asked question %q — its answer comes from %q", AskOwnQuestionLead, caller.addr, qm.ID, qm.To)}

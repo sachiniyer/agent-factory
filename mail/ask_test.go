@@ -186,6 +186,9 @@ func TestAppendAnswerRefusals(t *testing.T) {
 	assert.ErrorIs(t, err, ErrNotRecipient)
 	_, err = s.Question(plain.ID)
 	assert.ErrorIs(t, err, ErrNotQuestion)
+	// The store refuses an answer that does not fit, whoever built it.
+	_, err = s.AppendAnswer(answerMessage(t, "human", q.ID, AnswerPayload{Choices: []string{"MySQL"}}))
+	assert.ErrorIs(t, err, ErrInvalidAnswer)
 }
 
 func TestConcurrentAnswersOnlyOneLands(t *testing.T) {
@@ -309,4 +312,27 @@ func TestCompactionKeepsAnOldQuestionUnderAFreshAnswer(t *testing.T) {
 	require.NoError(t, err)
 	_, err = s.Question(q.ID)
 	assert.ErrorIs(t, err, ErrNotFound)
+}
+
+// A reply sent as plain mail — type answer, reply_to the question, but no
+// structured payload, or one that does not fit — is not the answer: the
+// question stays open and the validated answer still lands (Codex on #8515).
+func TestUnstructuredReplyIsNotTheAnswer(t *testing.T) {
+	s := openAt(t, t.TempDir(), time.Now())
+	q := appendQuestion(t, s, "w1", "human", testQuestionPayload())
+	for _, payload := range [][]byte{nil, []byte(`{}`), []byte(`{"choices":["MySQL"]}`)} {
+		_, err := s.Append(Message{From: "human", To: "w1", Recipients: []string{"w1"}, Type: TypeAnswer, ReplyTo: q.ID, Body: "postgres pls", Payload: payload})
+		require.NoError(t, err)
+	}
+	st, err := s.Question(q.ID)
+	require.NoError(t, err)
+	assert.Nil(t, st.Answer, "an unstructured reply does not settle the question")
+	assert.Len(t, s.Questions(QuestionFilter{Open: true}), 1)
+
+	a, err := s.AppendAnswer(answerMessage(t, "human", q.ID, AnswerPayload{Choices: []string{"Postgres"}}))
+	require.NoError(t, err, "the validated answer is not blocked by the plain reply")
+	st, err = s.Question(q.ID)
+	require.NoError(t, err)
+	require.NotNil(t, st.Answer)
+	assert.Equal(t, a.ID, st.Answer.ID)
 }

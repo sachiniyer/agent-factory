@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"reflect"
 	"regexp"
 	"sort"
@@ -538,6 +539,12 @@ func TestSandboxScope_ResponsesDoNotDependOnCallerInputMembership(t *testing.T) 
 		}
 		addStoreTask(t, task.Task{ID: "t-mine", Prompt: "p", CronExpr: "0 * * * *", TargetSession: "peer", ProjectPath: f.me.Path})
 		f.restorePeer(t)
+		// The mailbox is world state too: a question an earlier AskQuestion
+		// case stored with guess A's text in it would otherwise come back in a
+		// later ListQuestions call for both guesses, and only the current
+		// guess is normalized — the same state-masquerading-as-guess the
+		// task reset above exists to prevent.
+		resetMailboxes(t, f.mgr)
 	}
 
 	routes := make([]string, 0, len(requestTypes))
@@ -1059,4 +1066,17 @@ func TestSandboxRemoveTaskNeverInspectsTheExpectedPath(t *testing.T) {
 		_, err = task.GetTask("t-expect")
 		assert.Errorf(t, err, "the removal took effect for expect.project_path=%q", expected)
 	}
+}
+
+// resetMailboxes empties every project's mailbox: the open stores are
+// dropped from the registry and their directories removed, so the next
+// request opens a fresh, empty store.
+func resetMailboxes(t *testing.T, m *Manager) {
+	t.Helper()
+	m.mailStores.mu.Lock()
+	m.mailStores.boxes = nil
+	m.mailStores.mu.Unlock()
+	home, err := config.GetConfigDir()
+	require.NoError(t, err)
+	require.NoError(t, os.RemoveAll(filepath.Join(home, "mail")))
 }

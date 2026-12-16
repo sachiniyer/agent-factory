@@ -400,3 +400,30 @@ func TestReconcileAttentionMirrorsBothTransitions(t *testing.T) {
 	require.False(t, i.HasAttention())
 	require.False(t, i.ReconcileAttention(nil), "an absent request stays absent")
 }
+
+// A request an open `af ask` question raised survives the agent resuming work
+// after an idle spell — on both work paths — because the agent keeps working
+// while it waits for the answer; the agent's own request still clears (#8448,
+// Codex on #8515).
+func TestAskAttentionSurvivesWorkAfterIdle(t *testing.T) {
+	advance := fakeAttentionClock(t)
+	i := &Instance{Title: "w", liveness: LiveRunning}
+	_, err := i.SetOwnedAttention("DB choice", AttentionOriginAskPrefix+"01Q", time.Unix(1_000, 0))
+	require.NoError(t, err)
+
+	moveLiveness(i, LiveReady)
+	advance(attentionAnswerIdle)
+	_, ok := i.AttentionAnsweredByWork(i.stateEpoch)
+	require.False(t, ok, "the poll's work evidence does not answer a question")
+	moveLiveness(i, LiveRunning)
+	require.True(t, i.HasAttention(), "nor does the liveness edge")
+
+	// The agent's own request, same spell, still clears as before.
+	j := &Instance{Title: "x", liveness: LiveRunning}
+	_, err = j.SetAttention("pick A or B", time.Unix(1_000, 0))
+	require.NoError(t, err)
+	moveLiveness(j, LiveReady)
+	advance(attentionAnswerIdle)
+	moveLiveness(j, LiveRunning)
+	require.False(t, j.HasAttention())
+}

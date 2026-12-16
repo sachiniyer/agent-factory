@@ -375,8 +375,7 @@ var mailRefusalLeads = []string{
 	mail.ErrNotRecipient.Error(),
 	mail.ErrUnknownType.Error(),
 	// af ask (#8448).
-	daemon.AskNotAddresseeLead,
-	daemon.AskHumanOnlyLead,
+	daemon.AskNoSuchQuestionLead,
 	daemon.AskOwnQuestionLead,
 	daemon.AskBadAddresseeLead,
 	mail.ErrInvalidQuestion.Error(),

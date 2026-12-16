@@ -224,8 +224,7 @@ func TestMailRouteWaits(t *testing.T) {
 // on the wire, and the store's sentinels.
 func TestAskExitCodes(t *testing.T) {
 	for _, err := range []error{
-		fmt.Errorf("%s: an agent session cannot answer it", daemon.AskHumanOnlyLead),
-		fmt.Errorf("%s: question \"01Q\" is for \"w2\"", daemon.AskNotAddresseeLead),
+		fmt.Errorf("%s: \"01Q\" is not a question the caller asked or was asked", daemon.AskNoSuchQuestionLead),
 		fmt.Errorf("%s: \"w1\" asked question", daemon.AskOwnQuestionLead),
 		fmt.Errorf("%s: \"@idle\" is a group", daemon.AskBadAddresseeLead),
 		fmt.Errorf("%w: options \"a\" and \"A\" have the same label", mail.ErrInvalidQuestion),

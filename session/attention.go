@@ -11,6 +11,19 @@ import (
 // dialog the trust gate holds (#7635).
 const AttentionOriginDialogHold = "dialog-hold"
 
+// AttentionOriginAskPrefix marks a request an open `af ask` question raised
+// (#8448): Origin is this prefix plus the question id. Such a request stands
+// for "a question is waiting for you", which stays true while the agent keeps
+// working — the whole point of a non-blocking question — so the agent
+// resuming work never clears it; its answer does (or the user dismissing it,
+// or replying in the pane).
+const AttentionOriginAskPrefix = "ask:"
+
+// clearedByWork reports whether the agent's own evidence of work may clear a.
+func clearedByWork(a *Attention) bool {
+	return !strings.HasPrefix(a.Origin, AttentionOriginAskPrefix)
+}
+
 // ErrAttentionNotLive rejects an attention request on a session whose agent is
 // not running or waiting: Lost, Dead, Archived, or stopped at a usage limit.
 var ErrAttentionNotLive = errors.New("attention applies only to a live agent")
@@ -209,7 +222,7 @@ func (i *Instance) noteAttentionLivenessLocked() {
 			i.attention.IdleSince = instanceNow().UTC()
 		}
 	case LiveRunning:
-		if i.attentionAnsweredByWorkLocked() {
+		if clearedByWork(i.attention) && i.attentionAnsweredByWorkLocked() {
 			i.attention = nil
 		}
 	case LivenessUnset:
@@ -246,7 +259,7 @@ func (i *Instance) attentionAnsweredByWorkLocked() bool {
 func (i *Instance) AttentionAnsweredByWork(epoch uint64) (time.Time, bool) {
 	i.mu.Lock()
 	defer i.mu.Unlock()
-	if i.attention == nil || epoch < i.attention.setEpoch {
+	if i.attention == nil || epoch < i.attention.setEpoch || !clearedByWork(i.attention) {
 		return time.Time{}, false
 	}
 	if i.attentionAnsweredByWorkLocked() {

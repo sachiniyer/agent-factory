@@ -870,6 +870,11 @@ free-text answer (`af ask` sends it unless `--no-other`).
 
 **Who may do what.**
 
+- An id the caller may not touch — one that does not exist, or a question
+  (or any mail) the caller neither asked nor was asked — gets one refusal,
+  `404` with the same message either way, on `GetQuestion` and
+  `AnswerQuestion` alike, so no caller can learn from a refusal whether an id
+  exists or whose it is.
 - Only the asker and the addressee can read a question (`GetQuestion`), and
   `ListQuestions` lists only questions the caller asked or must answer.
   `all_projects` lists every project's questions to `human` and is refused for a
@@ -894,12 +899,19 @@ raised over a request the daemon raised for its own reasons (a held launch
 dialog). Answering clears that request only while it is still the one this
 question raised — never one the agent or the daemon raised since — and, if the
 session has another open question to `human`, raises it again for the newest
-one. Like any attention request it also clears when the user replies in the
-agent's pane; the question itself stays open until it is answered.
+one. Unlike the agent's own request, it does not clear when the agent resumes
+work after an idle spell — the agent is meant to keep working while it waits.
+It does clear when the user replies in the agent's pane or dismisses it; the
+question itself stays open until it is answered.
+
+Only a structured answer settles a question. A plain mail of type `answer`
+replying to it (`af mail send --type answer --reply-to <id>`) is ordinary mail:
+the question stays open and `AnswerQuestion` still accepts the real answer.
 
 Refusals are `mail_refusal` envelopes: `400` for a malformed question or an
-answer that does not fit, `403` for a caller who may not read or answer, `404`
-for an unknown id, `409` for a second answer. An open question is never
+answer that does not fit, `403` for the asker answering its own question,
+`404` for an id the caller may not touch (see above), `409` for a second
+answer. An open question is never
 compacted out of the mailbox, whatever its age.
 
 ## Examples

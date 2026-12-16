@@ -13,6 +13,7 @@ package daemon
 import (
 	"context"
 	"net/http"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -58,13 +59,16 @@ func TestAsk_OnlyTheHumanAnswersAQuestionToHuman(t *testing.T) {
 	assert.Equal(t, "me", q.From, "the asker is stamped from the caller")
 	assert.Equal(t, "human", q.To, "an empty to defaults to human")
 
-	// The asker is refused as the asker; any other session as not-the-human.
-	for who, lead := range map[string]string{f.me.ID: AskOwnQuestionLead, f.peer.ID: AskHumanOnlyLead} {
-		_, err := f.answer(AnswerQuestionRequest{SessionID: who, ID: q.ID, Choices: []string{"Postgres"}})
-		require.Error(t, err, "session %s must not answer a question to human", who)
-		assert.Contains(t, err.Error(), lead)
-		assert.Equal(t, http.StatusForbidden, mailHTTPStatus(t, err))
-	}
+	// The asker is refused as the asker (403); any other session gets the one
+	// not-found refusal an unknown id gets (404).
+	_, err := f.answer(AnswerQuestionRequest{SessionID: f.me.ID, ID: q.ID, Choices: []string{"Postgres"}})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), AskOwnQuestionLead)
+	assert.Equal(t, http.StatusForbidden, mailHTTPStatus(t, err))
+	_, err = f.answer(AnswerQuestionRequest{SessionID: f.peer.ID, ID: q.ID, Choices: []string{"Postgres"}})
+	require.Error(t, err, "a sibling session must not answer a question to human")
+	assert.Contains(t, err.Error(), AskNoSuchQuestionLead)
+	assert.Equal(t, http.StatusNotFound, mailHTTPStatus(t, err))
 
 	resp, err := f.answer(AnswerQuestionRequest{RepoID: f.repoA, ID: q.ID, Choices: []string{"Postgres"}})
 	require.NoError(t, err)
@@ -116,7 +120,8 @@ func TestAsk_QuestionToASessionIsAnsweredOnlyByIt(t *testing.T) {
 	} {
 		_, err := f.answer(req)
 		require.Error(t, err)
-		assert.Contains(t, err.Error(), AskNotAddresseeLead)
+		assert.Contains(t, err.Error(), AskNoSuchQuestionLead)
+		assert.Equal(t, http.StatusNotFound, mailHTTPStatus(t, err))
 	}
 
 	resp, err := f.answer(AnswerQuestionRequest{SessionID: f.peer.ID, ID: q.ID, Text: "MySQL"})
@@ -132,7 +137,7 @@ func TestAsk_OnlyTheAskerAndAddresseeRead(t *testing.T) {
 	var got GetQuestionResponse
 	err := f.cs.getQuestion(context.Background(), GetQuestionRequest{SessionID: f.lurker.ID, ID: q.ID}, &got)
 	require.Error(t, err)
-	assert.Equal(t, http.StatusForbidden, mailHTTPStatus(t, err))
+	assert.Equal(t, http.StatusNotFound, mailHTTPStatus(t, err))
 	require.NoError(t, f.cs.getQuestion(context.Background(), GetQuestionRequest{SessionID: f.peer.ID, ID: q.ID}, &got))
 	assert.Equal(t, "Which database?\nWe need one by Friday.", got.Question)
 
@@ -327,4 +332,36 @@ func TestAsk_RaiseAfterTheAnswerIsANoOp(t *testing.T) {
 	require.NoError(t, err)
 	assert.False(t, f.mgr.raiseAskAttention(f.repoA, "me", q.ID, "late", box))
 	assert.Nil(t, f.me.Attention())
+}
+
+// An id the caller may not touch answers exactly like an id that does not
+// exist — same status, same text with the id swapped — for a foreign
+// question, for foreign plain mail, on both GetQuestion and AnswerQuestion.
+// No caller learns from a refusal whether an id exists or whose it is.
+func TestAsk_ForeignAndUnknownIDsAreIndistinguishable(t *testing.T) {
+	f := newMailFixture(t)
+	foreignQ := f.ask(t, AskQuestionRequest{SessionID: f.me.ID, To: "peer"})
+	foreignMail := f.send(t, SendMailRequest{SessionID: f.me.ID, To: "peer", Body: "private"})
+	const unknown = "01ZZZZZZZZZZZZZZZZZZZZZZZZ"
+
+	refusal := func(id string, answer bool) (int, string) {
+		var err error
+		if answer {
+			_, err = f.answer(AnswerQuestionRequest{SessionID: f.lurker.ID, ID: id, Text: "x"})
+		} else {
+			var got GetQuestionResponse
+			err = f.cs.getQuestion(context.Background(), GetQuestionRequest{SessionID: f.lurker.ID, ID: id}, &got)
+		}
+		require.Error(t, err)
+		return mailHTTPStatus(t, err), strings.ReplaceAll(err.Error(), id, "<ID>")
+	}
+	for _, answer := range []bool{false, true} {
+		wantCode, wantMsg := refusal(unknown, answer)
+		assert.Equal(t, http.StatusNotFound, wantCode)
+		for _, id := range []string{foreignQ.ID, foreignMail.ID} {
+			code, msg := refusal(id, answer)
+			assert.Equal(t, wantCode, code, "answer=%v id=%s", answer, id)
+			assert.Equal(t, wantMsg, msg, "answer=%v id=%s", answer, id)
+		}
+	}
 }
