@@ -1438,6 +1438,7 @@ body[data-project-color] [data-af-theme="dark"] {
 }
 
 .af-term-attention[hidden] { display: none; }
+.af-term-attention-dismiss[hidden] { display: none; }
 
 .af-term-attention-bell {
   animation: af-attention-blink 1.2s steps(2, jump-none) infinite;
@@ -1608,6 +1609,7 @@ body[data-project-color] [data-af-theme="dark"] {
 .af-archive-warning[hidden] {
   display: none;
 }
+/* The `af ask` question card styles ship with its lazy chunk (question_card.ts). */
 
 /* Tab bar (#1592 Phase 5 PR7, #2224): the flexible middle of the pane's single
  * header row, mirroring the TUI's tab row (ui/tabbed_window.go). The title keeps a

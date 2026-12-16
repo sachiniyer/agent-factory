@@ -10657,9 +10657,14 @@ test("#2224/#3981: desktop keeps title + tabs; phone consolidates session contro
                 barPosition: barStyle.position,
                 barParent: bar.parentElement?.className ?? "",
                 hostPrevious: document.querySelector(".af-term-host")?.previousElementSibling?.className ?? "",
+                questionPanels: document.querySelectorAll(".af-questions").length,
               };
             });
             expect(layout.barParent).toContain("af-term-head");
+            // This fixture asks no `af ask` question, so no question panel may be
+            // mounted: the panel exists only while it shows a card (#8523), and an
+            // empty one between head and host is exactly what broke this check.
+            expect(layout.questionPanels, "no question, no question panel in the DOM").toBe(0);
             expect(layout.hostPrevious).toContain("af-term-head");
             expect(layout.head.height, "phone separates title and tabs; desktop keeps one row").toBeLessThan(width <= 768 ? 170 : 64);
             expect(layout.bar.top).toBeGreaterThanOrEqual(layout.head.top);

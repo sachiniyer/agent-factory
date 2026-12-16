@@ -247,8 +247,11 @@ export function attentionChip(onDismiss: () => void) {
   dismiss.addEventListener("click", (event) => { event.stopPropagation(); dismiss.blur(); onDismiss(); });
   const el = h("div", { class: "af-term-attention", role: "status" }, icon("bell", "af-term-attention-bell"), label, dismiss);
   el.hidden = true;
-  const patch = (on: boolean, reason: string) => {
+  // dismissable is false when only an open `af ask` question (#8448) raises the
+  // chip: answering the question is what clears it, so there is nothing to dismiss.
+  const patch = (on: boolean, reason: string, dismissable = true) => {
     el.hidden = !on;
+    dismiss.hidden = !dismissable;
     const title = reason ? `Needs attention: ${reason}` : "Needs attention";
     if (el.title !== title) {
       el.title = title;

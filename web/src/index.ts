@@ -169,6 +169,8 @@ import { type AccountsResponse, type DaemonHealth, type HostEntry, type SessionD
 import { publishProposalChange, publishProposalResync } from "./docs_tab.js";
 import { attachProposal, detachProposal, listProposals, parseProposalChange, startProposal, type ProposalSummary } from "./proposal_api.js";
 import { proposalModal } from "./proposal_modal.js";
+import { QUESTIONS_POLL_MS, QuestionsSync } from "./questions_sync.js";
+import type { AnswerInput, QuestionEntry } from "./questions.js";
 import { trackViewportInsets } from "./viewport-insets.js";
 
 // Boot stamp (redesign PR1): apply the saved theme choice to <html> BEFORE the app
@@ -257,6 +259,18 @@ const pendingRestores = new PendingRestores(
   requestPendingRestoreResync,
 );
 const connectionGate = createLatestRequestGate();
+
+// The open `af ask` questions (#8448): read on a poll and soon after any
+// session's attention request changes, committed with the session rows they
+// mark. See questions_sync.ts.
+const questionsSync = new QuestionsSync({
+  readToken: () => token,
+  sessions: () => store.get().sessions,
+  commit: (questions, sessions) => store.set({ questions, sessions }),
+});
+window.setInterval(() => {
+  if (store.get().phase === "app") void questionsSync.refresh();
+}, QUESTIONS_POLL_MS);
 /** Fetches the agent catalog for a project (#1970), shared by the three forms that
  *  offer a program picker: new session, add task, edit task. One helper rather than
  *  three copies of the token dance — the hardcoded-list bug this RPC exists to
@@ -615,6 +629,7 @@ function disconnect(loginError: string | null = null, authRequired = store.get()
   rebindInFlight = null;
   pendingRestores.reset();
   optimisticSessions.reset();
+  questionsSync.reset();
   stopStream();
   closeOverlays();
   token = null;
@@ -635,6 +650,7 @@ function disconnect(loginError: string | null = null, authRequired = store.get()
     openTabs: [],
     paneCount: 1,
     tabError: null,
+    questions: [],
     mutationError: undefined,
     tasks: [],
     registeredProjects: [],
@@ -3036,6 +3052,7 @@ window.setInterval(() => {
   }
 }, TASK_HEALTH_POLL_MS);
 
+
 /** Refetches the authoritative task list and commits it to the store. Failures are
  *  swallowed: the events plane / a later action retries, exactly like the Snapshot
  *  resync.
@@ -3709,6 +3726,8 @@ const actions = {
   restore: (session: ActionableSession) => openConfirm("restore", session),
   retryLimit: doRetryLimit,
   clearAttention: doClearAttention,
+  answerQuestion: (entry: QuestionEntry, input: AnswerInput) => questionsSync.answer(entry, input),
+  dismissQuestion: (entry: QuestionEntry) => questionsSync.dismiss(entry),
   markDelivered: doMarkDelivered,
   handoff: doHandoff,
   proposal: doProposal,
@@ -3952,8 +3971,11 @@ function onEvent(ev: WireEvent): void {
  *  so a tab closed/created out-of-band by another client can't leave the visible
  *  tab or the streamed tab pointing past the end; if the selection changed (e.g.
  *  the selected session was killed), the active tab resets to the agent tab. */
-function applySessions(sessions: SessionData[], evidence?: RestoreEvidence,
+function applySessions(rows: SessionData[], evidence?: RestoreEvidence,
   authoritative: ReadonlyArray<SessionData> = optimisticSessions.authoritativeRows()): void {
+  // Open `af ask` questions mark their sessions (#8448), so the rail and every
+  // "needs you" surface read them like an attention request.
+  const { sessions, questions } = questionsSync.decorate(rows);
   const prevSel = store.get().selectedId;
   // Reconcile the project scope against the new session set (redesign PR2): a project
   // that vanished (its last session gone) falls back gracefully to the persisted/
@@ -3988,12 +4010,13 @@ function applySessions(sessions: SessionData[], evidence?: RestoreEvidence,
   // notice from this state instead of presenting the truncated rows as complete.
   // Event deltas (no snapshot evidence) leave skippedRepos untouched — the skip
   // set changes only on a snapshot refresh, so a session.* event never clears it.
-  store.set({ sessions, selectedProject, selectedId, activeTab,
+  store.set({ sessions, questions, selectedProject, selectedId, activeTab,
     ...(evidence?.kind === "snapshot" ? {
       skippedRepos: evidence.skippedRepos ?? [],
       archive: archiveFromSnapshot(store.get().archive, evidence.archived),
     } : {}),
   });
+  questionsSync.noteSessions(sessions);
   // Evidence distinguishes causal completion from delayed updates/cache repaints.
   if (evidence) pendingRestores.observe(authoritative.map(s => ({
     id: s.id, restoreEligible: isActionableSession(s) && s.lifecycle_action === "restore",
