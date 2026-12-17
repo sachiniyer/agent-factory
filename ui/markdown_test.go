@@ -105,3 +105,13 @@ func TestRenderMarkdownLazyContinuationAndNoTrailingBlank(t *testing.T) {
 		t.Fatalf("trailing blank line: %q", lines)
 	}
 }
+
+func TestRenderMarkdownShowsCommentTextWithoutMarkers(t *testing.T) {
+	got := strings.Join(plainMD("## Overview\n\n<!-- The approach in a\nfew sentences. -->\n\n## Design", 60), "\n")
+	if !strings.Contains(got, "The approach in a few sentences.") || strings.Contains(got, "<!--") || strings.Contains(got, "-->") {
+		t.Fatalf("comment render:\n%s", got)
+	}
+	if !strings.Contains(got, "Design") {
+		t.Fatalf("the heading after the comment is kept:\n%s", got)
+	}
+}

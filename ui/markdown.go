@@ -13,7 +13,8 @@ import (
 // (#8449 TP-9): headings, paragraphs, lists and task lists, block quotes, the
 // proposal callouts (`> [!question]`, `> [!todo]`, `> [!decision]`, in the web
 // editor's colours), fenced code, tables and rules, with **bold**, *emphasis*,
-// `code` and links inline. It returns display lines no wider than width.
+// `code` and links inline; an HTML comment (the templates' section guidance)
+// reads as its text, dimmed. It returns display lines no wider than width.
 //
 // It is deliberately a small line-oriented renderer, not a CommonMark engine:
 // proposal docs are the templates' plain markdown, and the repo carries no
@@ -116,6 +117,9 @@ func (r *mdRenderer) render(lines []string) {
 		switch {
 		case trimmed == "":
 			flush()
+		case strings.HasPrefix(trimmed, "<!--"):
+			flush()
+			i = r.comment(lines, i)
 		case mdFence.MatchString(line):
 			flush()
 			i = r.fence(lines, i)
@@ -143,6 +147,32 @@ func (r *mdRenderer) render(lines []string) {
 	for len(r.out) > 0 && r.out[len(r.out)-1] == "" {
 		r.out = r.out[:len(r.out)-1]
 	}
+}
+
+// comment renders an HTML comment — the templates' guidance for each section —
+// as its text, dimmed, and returns the index of the line that closes it.
+func (r *mdRenderer) comment(lines []string, start int) int {
+	var text []string
+	i := start
+	for ; i < len(lines); i++ {
+		l := strings.TrimSpace(lines[i])
+		if i == start {
+			l = strings.TrimPrefix(l, "<!--")
+		}
+		end := strings.Contains(l, "-->")
+		l, _, _ = strings.Cut(l, "-->")
+		if l = strings.TrimSpace(l); l != "" {
+			text = append(text, l)
+		}
+		if end {
+			break
+		}
+	}
+	if len(text) > 0 {
+		r.wrap("", "", r.styles.muted.Render(strings.Join(text, " ")))
+		r.blank()
+	}
+	return min(i, len(lines)-1)
 }
 
 func (r *mdRenderer) heading(line string) {
