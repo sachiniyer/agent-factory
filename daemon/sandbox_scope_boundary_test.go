@@ -633,6 +633,9 @@ func TestSandboxScope_StoreThenReadDoesNotDependOnMembership(t *testing.T) {
 		"/v1/AddTask":   {"task": map[string]any{"prompt": "p", "cron_expr": "0 * * * *", "target_session": "peer"}},
 		"/v1/CreateTab": {"id": f.me.ID, "command": "x"},
 		"/v1/RenameTab": {"id": f.me.ID, "tab_name": "nope", "new_name": "n"},
+		// The caller's own attention request is read back through its snapshot
+		// row (sandboxSafeOwnInstanceData), so its reason is stored caller text.
+		"/v1/SetAttention": {"reason": "r"},
 	}
 	reads := map[string]string{"/v1/ListTasks": `{}`, "/v1/Snapshot": `{}`}
 
@@ -651,6 +654,7 @@ func TestSandboxScope_StoreThenReadDoesNotDependOnMembership(t *testing.T) {
 	}
 	cycle := func(route string, path []string, guess string) map[string]string {
 		require.NoError(t, task.DeleteAllTasks())
+		f.me.ClearAttention(time.Time{})
 		body := cloneJSONMap(writes[route])
 		setJSONPath(body, path, guess)
 		raw, err := json.Marshal(body)
@@ -676,6 +680,13 @@ func TestSandboxScope_StoreThenReadDoesNotDependOnMembership(t *testing.T) {
 		}
 	}
 	require.Greater(t, checked, 40, "the store-then-read matrix shrank unexpectedly (%d cases)", checked)
+
+	// Anti-vacuous for the attention pair: the stored reason does come back, as
+	// supplied, in the caller's own row.
+	for _, guess := range []string{guessA, guessB} {
+		got := cycle("/v1/SetAttention", []string{"reason"}, guess)
+		assert.Contains(t, got["/v1/Snapshot"], jsonQuoted(guess), "the caller's own reason comes back as supplied")
+	}
 
 	// Mail is a write/read pair too (#8235 PR 7): subject, body and payload are
 	// stored by the send and read back by list and get, so they come back
