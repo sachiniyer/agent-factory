@@ -1,4 +1,5 @@
 import { test, expect, type APIRequestContext } from "@playwright/test";
+import { clearAttention } from "./attention-clear";
 import { echoSession, quietSession } from "./quiet-session";
 import { openAfterInitialResync } from "./initial-resync";
 
@@ -99,7 +100,7 @@ test.afterEach(async ({ request }) => {
   // Each dedicated session is killed after its test, which takes its request
   // with it; this clears probe-a in case anything ever lands there.
   const id = await target(request);
-  await request.post("/v1/SetAttention", { data: { id, clear: true } });
+  await clearAttention(request, id);
 });
 
 for (const width of [1280, 390]) {

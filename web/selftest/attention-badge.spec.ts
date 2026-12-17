@@ -1,4 +1,5 @@
 import { test, expect, type APIRequestContext } from "@playwright/test";
+import { clearAttention } from "./attention-clear";
 import { quietSession } from "./quiet-session";
 
 // #6405: on a phone with the rail drawer CLOSED, another session's attention
@@ -21,7 +22,7 @@ async function id(request: APIRequestContext, title: string) {
 }
 
 test.afterEach(async ({ request }) => {
-  await request.post("/v1/SetAttention", { data: { id: await id(request, OTHER), clear: true } });
+  await clearAttention(request, await id(request, OTHER));
 });
 
 for (const [width, height] of [[390, 844], [320, 568]]) {
@@ -58,7 +59,7 @@ for (const [width, height] of [[390, 844], [320, 568]]) {
       await page.locator(".af-nav-scrim").tap({ position: { x: width - 8, y: height / 2 } });
 
       // Cleared: the badge goes away.
-      await request.post("/v1/SetAttention", { data: { id: await id(request, OTHER), clear: true } });
+      await clearAttention(request, await id(request, OTHER), { expectRequest: true });
       await expect(badge).toBeHidden();
       await expect(toggle).toHaveAttribute("aria-label", "Toggle sessions");
     } finally {
