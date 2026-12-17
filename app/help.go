@@ -348,9 +348,13 @@ func (h helpTypeGeneral) toContentWidth(contentWidth int) string {
 			// general help is at its 5-page budget at that size with nothing to spare
 			// (TestGeneralHelpReadsInFarFewerPagesAt80x24). Two clean lines instead of
 			// three, and one line at any width that fits the row.
+			//
+			// The checkout toggle (#8449) rides the same row as a third pair-free
+			// key, so the legend still names every field of the form.
 			{helpKey(keys.KeyChangeProgram) + "/" + helpKey(keys.KeySetPrompt) + " " +
-				helpKey(keys.KeySetBackend) + "/" + helpKey(keys.KeySetAccount),
-				"New session: agent · prompt · backend · account"},
+				helpKey(keys.KeySetBackend) + "/" + helpKey(keys.KeySetAccount) + " " +
+				helpKey(keys.KeySetInPlace),
+				"New session: agent · prompt · backend · account · project checkout"},
 			{helpKey(keys.KeySwitchProject), "Switch projects"},
 			// m opens the selected task's edit form with Name focused (#1249),
 			// so n and r there type into the name. They are live in the list,

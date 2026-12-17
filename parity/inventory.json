@@ -867,19 +867,20 @@
       "id": "session.create.opt.inplace",
       "title": "Attach a session to the repo's existing working tree (--here)",
       "tui": {
-        "status": "no",
-        "pointer": "no InPlace assignment anywhere in app/ (grep-verified)"
+        "status": "yes",
+        "pointer": "app/inplace_toggle.go toggleInPlace: the naming form's ctrl+t toggle -> sessionStartRequest.InPlace -> daemon.CreateSessionRequest.InPlace (app/session_control.go)"
       },
       "web": {
-        "status": "no",
-        "pointer": "web/src/api.ts:536-566 never sends in_place"
+        "status": "yes",
+        "pointer": "web/src/modals.ts newSessionModal 'Work in the project checkout' checkbox -> web/src/api.ts createSession in_place"
       },
       "cli": {
         "status": "yes",
-        "pointer": "api/api.go:784-785 --here / --in-place"
+        "pointer": "api/api.go --here / --in-place"
       },
-      "verdict": "unclear",
-      "notes": "CLI-only. Plausibly deliberate: --here is a scripting affordance for 'run an agent right here in my checkout', and the TUI/web are worktree-oriented session managers. Needs an owner call before filing."
+      "verdict": "parity",
+      "issue": "#8449",
+      "notes": "Owner decided 2026-12-17 to offer it on every create surface. Off by default everywhere, so an untouched form still creates a new worktree and branch. The daemon owns every refusal (an off-box backend, a branch another live session holds) and each surface shows it verbatim; the TUI asks session.InPlaceBackendConflict before submit so the backend clash keeps the draft open."
     },
     {
       "id": "session.create.opt.parent",
@@ -2189,6 +2190,8 @@
       "filter": "session.rail-filter",
       "fixed:account": "session.accounts",
       "fixed:account ✓": "session.accounts",
+      "fixed:project checkout": "session.create.opt.inplace",
+      "fixed:project checkout ✓": "session.create.opt.inplace",
       "fixed:backend": "session.create.opt.backend",
       "fixed:backend ✓": "session.create.opt.backend",
       "fixed:cancel": "session.create",
@@ -2795,9 +2798,6 @@
           "validate_first": {
             "ok": "Opt-in for clients that cannot run the host-owned create checks themselves (the remote CLI). The TUI validates account and preflight client-side on the daemon's own host, so it does not ask the daemon to repeat them (#5744)."
           },
-          "in_place": {
-            "gap": "session.create.opt.inplace"
-          },
           "title_base": {
             "ok": "The naming form refuses a colliding title before submit (git.TitlesCollide mirrors the daemon's rule, #936) and keeps the user editing — an interactive surface surfaces the conflict rather than silently creating '<title>-2', so it sends exact `title` like the CLI. sessionStartRequest.TitleBase was declared and forwarded but never populated, so the wire key was always empty and the audit read the forward as a reach; the dead field was removed so this absence is a real non-send. See session.create.opt.title."
           }
@@ -3383,9 +3383,6 @@
         },
         "session_id": {
           "ok": "Caller-identity claim the daemon uses to stamp parent_id (#8235 PR 3): only the CLI can run inside a session's pane, so only it has a caller session to claim; the web's creates are correctly top-level."
-        },
-        "in_place": {
-          "gap": "session.create.opt.inplace"
         },
         "force_remote": {
           "ok": "The web reaches the hook backend explicitly via backend='hook' — its picker never emits force_remote, and the explicit backend wins over the legacy selector (session/instance_factory.go). Same reason the CLI's force_remote cell is `ok`."

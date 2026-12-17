@@ -258,6 +258,14 @@ const (
 	// unbound. Appended last for the same renumbering reason as
 	// KeyDismissAttention.
 	KeyAnswerQuestion
+
+	// KeySetInPlace/KeyEditInPlace: the naming form's checkout toggle (#8449),
+	// the TUI half of `af sessions create --here` — same display-only swap as
+	// KeySetBackend. ctrl+t: ctrl+r/o/e/u are the form's own, ctrl+b/a are tmux
+	// prefixes, and ctrl+t is unbound in af and tmux's root table. A fixed key of
+	// the modal form like ctrl+r, so NOT in reservedKeys. Appended last.
+	KeySetInPlace
+	KeyEditInPlace
 )
 
 // spec is one action's canonical binding definition: its default keys, help
@@ -388,6 +396,8 @@ var specs = []spec{
 	{name: KeyEditBackend, keys: []string{"ctrl+r"}, desc: "backend ✓"},
 	{name: KeySetAccount, keys: []string{"ctrl+o"}, desc: "account"},
 	{name: KeyEditAccount, keys: []string{"ctrl+o"}, desc: "account ✓"},
+	{name: KeySetInPlace, keys: []string{"ctrl+t"}, desc: "project checkout"},
+	{name: KeyEditInPlace, keys: []string{"ctrl+t"}, desc: "project checkout ✓"},
 	{name: KeyCancelName, keys: []string{"esc"}, desc: "cancel"},
 }
 

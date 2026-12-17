@@ -655,6 +655,13 @@ func (m *home) handleMenuHighlighting(msg tea.KeyMsg) (cmd tea.Cmd, returnEarly 
 			if m.pendingAccount != ambientAccount {
 				name = keys.KeyEditAccount
 			}
+		case "ctrl+t":
+			// The checkout toggle (#8449) flips on this key, so highlight the
+			// variant the bar is about to show.
+			name = keys.KeyEditInPlace
+			if m.pendingInPlace {
+				name = keys.KeySetInPlace
+			}
 		case "esc":
 			name = keys.KeyCancelName
 		default:
