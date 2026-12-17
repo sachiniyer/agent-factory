@@ -14,13 +14,27 @@ import (
 	"github.com/sachiniyer/agent-factory/session"
 )
 
-// docsTabInstance is a live row whose second tab is the Docs tab of slug.
-func docsTabInstance(t *testing.T, title, slug string) *session.Instance {
+// docsTabInstance is a live row carrying a Terminal tab and the Docs tab of
+// slug, both added explicitly. It returns the two tabs' indexes as the roster
+// reports them, so no test assumes how many tabs a fresh instance starts with.
+func docsTabInstance(t *testing.T, title, slug string) (inst *session.Instance, docsIdx, shellIdx int) {
 	t.Helper()
-	inst := proposalRowInstance(t, title)
+	inst = proposalRowInstance(t, title)
+	inst.AddTabForTest("Terminal", session.TabKindShell)
 	inst.AddTabForTest("Proposal", session.TabKindDocs)
-	inst.GetTabs()[1].Proposal = slug
-	return inst
+	docsIdx, shellIdx = -1, -1
+	for i, tab := range inst.GetTabs() {
+		switch {
+		case tab != nil && tab.Kind == session.TabKindDocs && tab.Name == "Proposal":
+			docsIdx = i
+		case tab != nil && tab.Kind == session.TabKindShell && tab.Name == "Terminal":
+			shellIdx = i
+		}
+	}
+	require.GreaterOrEqual(t, docsIdx, 0, "the Docs tab was added")
+	require.GreaterOrEqual(t, shellIdx, 0, "the Terminal tab was added")
+	inst.GetTabs()[docsIdx].Proposal = slug
+	return inst, docsIdx, shellIdx
 }
 
 type docsSeams struct {
@@ -63,16 +77,16 @@ func runDocsCmd(t *testing.T, h *home, cmd tea.Cmd) tea.Cmd {
 func TestEnterOnADocsTabOpensTheReadOnlyView(t *testing.T) {
 	h := newTestHome(t)
 	resizeHome(h, 160, 48)
-	inst := docsTabInstance(t, "worker", "auth")
+	inst, docsIdx, _ := docsTabInstance(t, "worker", "auth")
 	h.store.AddInstance(inst)
 	h.sidebar.SetSelectedInstance(0)
-	h.store.SetActiveTab(1)
+	h.store.SetActiveTab(docsIdx)
 	seams := stubDocsSeams(t, map[string]string{
 		"goals.md": "# Goals\n\n> [!question] Which database?\n\nShip **it**.",
 		"api.md":   "# API\n\n- one route",
 	})
 
-	cmd, ok := h.openDocsViewIfDocsTab(inst, 1)
+	cmd, ok := h.openDocsViewIfDocsTab(inst, docsIdx)
 	require.True(t, ok)
 	require.Equal(t, stateDocsView, h.state)
 	next := runDocsCmd(t, h, cmd)
@@ -100,11 +114,11 @@ func TestEnterOnADocsTabOpensTheReadOnlyView(t *testing.T) {
 func TestDocsViewDropsRepliesForAClosedView(t *testing.T) {
 	h := newTestHome(t)
 	resizeHome(h, 160, 48)
-	inst := docsTabInstance(t, "worker", "auth")
+	inst, docsIdx, _ := docsTabInstance(t, "worker", "auth")
 	h.store.AddInstance(inst)
 	stubDocsSeams(t, map[string]string{"goals.md": "x"})
 
-	cmd, ok := h.openDocsViewIfDocsTab(inst, 1)
+	cmd, ok := h.openDocsViewIfDocsTab(inst, docsIdx)
 	require.True(t, ok)
 	reply := cmd()
 	_, _ = h.Update(tea.KeyMsg{Type: tea.KeyEsc})
@@ -116,22 +130,24 @@ func TestDocsViewDropsRepliesForAClosedView(t *testing.T) {
 func TestDocsViewReportsAProposalItCannotRead(t *testing.T) {
 	h := newTestHome(t)
 	resizeHome(h, 160, 48)
-	inst := docsTabInstance(t, "worker", "auth")
+	inst, docsIdx, _ := docsTabInstance(t, "worker", "auth")
 	h.store.AddInstance(inst)
 	stubDocsSeams(t, nil)
 	getProposalThroughDaemon = func(daemon.GetProposalRequest) (daemon.GetProposalResponse, error) {
 		return daemon.GetProposalResponse{}, errors.New("proposal \"auth\" not found")
 	}
 
-	cmd, _ := h.openDocsViewIfDocsTab(inst, 1)
+	cmd, _ := h.openDocsViewIfDocsTab(inst, docsIdx)
 	require.Nil(t, runDocsCmd(t, h, cmd))
 	require.Contains(t, xansi.Strip(h.View()), "Could not read proposal auth: proposal \"auth\" not found")
 }
 
 func TestOnlyDocsTabsOpenTheDocsView(t *testing.T) {
 	h := newTestHome(t)
-	inst := docsTabInstance(t, "worker", "auth")
-	_, ok := h.openDocsViewIfDocsTab(inst, 0)
-	require.False(t, ok, "the agent tab attaches as before")
+	inst, _, shellIdx := docsTabInstance(t, "worker", "auth")
+	_, ok := h.openDocsViewIfDocsTab(inst, shellIdx)
+	require.False(t, ok, "a Terminal tab attaches as before")
+	_, ok = h.openDocsViewIfDocsTab(inst, len(inst.GetTabs()))
+	require.False(t, ok, "an index past the roster opens nothing")
 	require.Equal(t, stateDefault, h.state)
 }
