@@ -2,6 +2,7 @@ package app
 
 import (
 	"io"
+	"path/filepath"
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/sachiniyer/agent-factory/session"
@@ -75,15 +76,27 @@ func (m *home) terminalTitleCmd() tea.Cmd {
 	if m.titleStale.Swap(false) {
 		m.titleTracker.Invalidate()
 	}
-	project := ""
-	if m.sidebar != nil {
-		project = m.sidebar.ProjectName()
-	}
-	title := ui.TerminalTitle(project, m.liveAttentionCount())
+	title := ui.TerminalTitle(m.titleProject(), m.liveAttentionCount())
 	if !m.titleTracker.Next(title) {
 		return nil
 	}
 	return tea.SetWindowTitle(title)
+}
+
+// titleProject is the project the title names: the rail title chip's name,
+// set by a project switch, else the repo this run was launched in (the chip is
+// empty at launch, and launching in a repo scopes the TUI to it). Registry mode
+// has neither, and the title is plain "af".
+func (m *home) titleProject() string {
+	if m.sidebar != nil {
+		if name := m.sidebar.ProjectName(); name != "" {
+			return name
+		}
+	}
+	if m.repoRoot != "" {
+		return filepath.Base(m.repoRoot)
+	}
+	return ""
 }
 
 // withTerminalTitle adds the title write, when there is one, to the command an

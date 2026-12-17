@@ -105,6 +105,22 @@ func TestTerminalTitleGates(t *testing.T) {
 	assert.Nil(t, h.terminalTitleCmd())
 }
 
+// At launch the rail chip has no name yet; the title names the repo the run
+// is scoped to, and registry mode (no repo) reads plain "af".
+func TestTerminalTitleProjectAtLaunch(t *testing.T) {
+	proj := store.NewProjection()
+	h := &home{store: proj, sidebar: ui.NewSidebar(proj), repoRoot: "/work/my-repo"}
+	h.titlePushed.Store(true)
+	assert.Equal(t, "af · my-repo", writtenTitle(t, h.terminalTitleCmd()))
+
+	h.sidebar.SetProjectName("other")
+	assert.Equal(t, "af · other", writtenTitle(t, h.terminalTitleCmd()), "a project switch renames the title")
+
+	h.sidebar.SetProjectName("")
+	h.repoRoot = ""
+	assert.Equal(t, "af", writtenTitle(t, h.terminalTitleCmd()), "registry mode names no project")
+}
+
 // withTerminalTitle keeps the Update's own command and adds the title write.
 func TestWithTerminalTitleKeepsTheUpdateCommand(t *testing.T) {
 	h, _ := titleTestHome(t)

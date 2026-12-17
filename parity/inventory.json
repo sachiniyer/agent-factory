@@ -665,7 +665,7 @@
       "title": "Signal that sessions need you while the app is out of sight",
       "tui": {
         "status": "yes",
-        "pointer": "app/terminal_title.go terminalTitleCmd (written from home.Update only on a change, via tea.SetWindowTitle) → ui/terminal_title.go TerminalTitle: the terminal title reads '(N) af · <project>' while N sessions need you and 'af · <project>' at zero, N being app/terminal_title.go liveAttentionCount, the Sessions header's count. app/app.go Run pushes the user's title (CSI 22;0t) and pops it (CSI 23;0t) on exit, the signal guard included (app/terminal_exit.go exitOnSignal)"
+        "pointer": "app/terminal_title.go terminalTitleCmd (written from home.Update only on a change, via tea.SetWindowTitle) → ui/terminal_title.go TerminalTitle: the terminal title reads '(N) af · <project>' while N sessions need you and 'af · <project>' at zero, N being app/terminal_title.go liveAttentionCount, the Sessions header's count, and <project> the rail chip's name or, at launch, the scoped repo (titleProject). app/app.go Run pushes the user's title (CSI 22;0t) and pops it (CSI 23;0t) on exit, the signal guard included (app/terminal_exit.go exitOnSignal)"
       },
       "web": {
         "status": "yes",
