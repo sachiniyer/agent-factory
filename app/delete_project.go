@@ -210,6 +210,27 @@ func (m *home) handleProjectDeleted(msg projectDeletedMsg) (tea.Model, tea.Cmd) 
 		}
 		return m, m.handleError(fmt.Errorf("failed to delete project '%s': %w", msg.name, msg.err))
 	}
+	// A confirmed delete of the project a pending switch targets cancels that
+	// switch. switchProject (#7379) fetches the target's snapshot off the
+	// event loop and commits only when the reply lands, so a delete whose
+	// round-trip completes in that window leaves the fetch still in flight;
+	// the reply's guard is generation-only, and the daemon answers a
+	// deregistered repoID with a successful empty snapshot, so the stale
+	// reply would otherwise pass the check and commitProjectSwitch would
+	// re-scope the TUI onto the project this completion just removed and
+	// tombstoned — the zombie active scope the rescope below exists to
+	// prevent. cancelProjectSwitch nils m.projectSwitch (and cancels its
+	// fetch ctx), so the existing gen guard in handleProjectSwitchFetched
+	// drops the late reply. The tombstone in goneProjectRepoIDs is NOT
+	// consulted from the switch path: refreshSidebarProjects below can run a
+	// clean registry read that clearGoneProjectRows uses to drop the
+	// tombstone before the fetch reply lands (the switch fetch never
+	// registers with noteSnapshotFetchStarted, so preMutationSnapshotFetchInFlight
+	// does not retain it), which is why the cancel here — not a tombstone
+	// read in the reply handler — is the reliable close.
+	if m.projectSwitch != nil && msg.repoID == m.projectSwitch.repo.ID {
+		m.cancelProjectSwitch()
+	}
 	// Re-scope when the deleted project was the active one. Evaluated before
 	// any scope mutation and captured in rescoped because the teardown below
 	// clears m.repoID, so a second read of `msg.repoID == m.repoID` after it
