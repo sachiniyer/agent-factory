@@ -27,7 +27,10 @@ func RenderMarkdown(src string, width int) []string {
 		width = 10
 	}
 	r := mdRenderer{width: width, styles: newMDStyles()}
-	r.render(strings.Split(strings.ReplaceAll(src, "\r\n", "\n"), "\n"))
+	// The doc is untrusted (agents write it): no escape sequence or control
+	// character in it may reach the terminal, whatever block it sits in.
+	src = TerminalSafeText(strings.ReplaceAll(src, "\r\n", "\n"))
+	r.render(strings.Split(src, "\n"))
 	return r.out
 }
 
@@ -62,7 +65,6 @@ var calloutLabels = map[string]string{"question": "Question", "todo": "To do", "
 var (
 	mdFence    = regexp.MustCompile("^ {0,3}(`{3,}|~{3,})[ \t]*([^`]*)$")
 	mdHeading  = regexp.MustCompile(`^ {0,3}(#{1,6})[ \t]+(.*?)[ \t#]*$`)
-	mdRule     = regexp.MustCompile(`^ {0,3}([-*_])[ \t]*(?:[-*_][ \t]*){2,}$`)
 	mdQuote    = regexp.MustCompile(`^ {0,3}>[ \t]?(.*)$`)
 	mdCallout  = regexp.MustCompile(`(?i)^\[!(question|todo|decision)\][ \t]*(.*)$`)
 	mdBullet   = regexp.MustCompile(`^([ \t]*)([-*+])[ \t]+(.*)$`)
@@ -126,19 +128,24 @@ func (r *mdRenderer) render(lines []string) {
 		case mdHeading.MatchString(line):
 			flush()
 			r.heading(line)
-		case mdRule.MatchString(line) && !mdBullet.MatchString(line):
+		// A thematic break outranks a list item, as CommonMark orders them:
+		// "- - -" and "* * *" are rules, not bullets (#8531 review).
+		case isThematicBreak(line):
 			flush()
 			r.out = append(r.out, r.styles.rule.Render(strings.Repeat("─", r.width)))
 			r.blank()
 		case mdQuote.MatchString(line):
 			flush()
-			i = r.quote(lines, i)
+			i = max(r.quote(lines, i), i)
 		case mdBullet.MatchString(line) || mdOrdered.MatchString(line):
 			flush()
-			i = r.list(lines, i)
+			// max keeps the loop moving even if a block consumed nothing:
+			// rendering runs on the UI's draw path, so a line revisited
+			// forever would freeze the TUI.
+			i = max(r.list(lines, i), i)
 		case strings.HasPrefix(trimmed, "|") && i+1 < len(lines) && mdTableSep.MatchString(lines[i+1]):
 			flush()
-			i = r.table(lines, i)
+			i = max(r.table(lines, i), i)
 		default:
 			para = append(para, trimmed)
 		}
@@ -147,6 +154,30 @@ func (r *mdRenderer) render(lines []string) {
 	for len(r.out) > 0 && r.out[len(r.out)-1] == "" {
 		r.out = r.out[:len(r.out)-1]
 	}
+}
+
+// isThematicBreak reports a CommonMark thematic break: up to three spaces of
+// indent, then three or more of one of -, * or _, with any spaces or tabs
+// between them and nothing else. Go's regexp has no backreference to say "the
+// same marker throughout", hence the loop.
+func isThematicBreak(line string) bool {
+	indent := len(line) - len(strings.TrimLeft(line, " "))
+	if indent > 3 {
+		return false
+	}
+	var marker rune
+	n := 0
+	for _, c := range line[indent:] {
+		switch {
+		case c == ' ' || c == '\t':
+		case (c == '-' || c == '*' || c == '_') && (marker == 0 || c == marker):
+			marker = c
+			n++
+		default:
+			return false
+		}
+	}
+	return n >= 3
 }
 
 // comment renders an HTML comment — the templates' guidance for each section —
@@ -267,12 +298,15 @@ func (r *mdRenderer) list(lines []string, start int) int {
 	for ; i < len(lines); i++ {
 		line := lines[i]
 		var indent, marker, text string
-		if m := mdBullet.FindStringSubmatch(line); m != nil && !mdRule.MatchString(line) {
+		if isThematicBreak(line) {
+			break
+		}
+		if m := mdBullet.FindStringSubmatch(line); m != nil {
 			indent, marker, text = m[1], "•", m[3]
 		} else if m := mdOrdered.FindStringSubmatch(line); m != nil {
 			indent, marker, text = m[1], m[2]+".", m[3]
 		} else if strings.TrimSpace(line) != "" && len(items) > 0 && !mdHeading.MatchString(line) &&
-			!mdQuote.MatchString(line) && !mdFence.MatchString(line) && !mdRule.MatchString(line) {
+			!mdQuote.MatchString(line) && !mdFence.MatchString(line) {
 			items[len(items)-1].text += " " + strings.TrimSpace(line)
 			continue
 		} else {

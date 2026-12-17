@@ -82,6 +82,7 @@ func docsTabPlaceholder(slug string, h WebUIHint) string {
 	if enter == "" {
 		enter = "enter"
 	}
+	slug = TerminalSafeText(slug)
 	return fmt.Sprintf("Proposal %s · %s reads its docs here.\n\nEdit them in the web UI %s, or run: af proposal path %s", slug, enter, webUITarget(h), slug)
 }
 

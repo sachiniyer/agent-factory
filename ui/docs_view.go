@@ -94,7 +94,7 @@ func (v *DocsView) SetProposal(d proposal.Detail) {
 
 // SetError reports why the proposal itself could not be read.
 func (v *DocsView) SetError(err error) {
-	v.err = err.Error()
+	v.err = TerminalSafeText(err.Error())
 }
 
 // Current is the file of the doc on screen, or "" before the docs load.
@@ -134,7 +134,7 @@ func (v *DocsView) SetDocError(file string, err error) {
 	if !v.lists(file) {
 		return
 	}
-	v.docErrs[file] = err.Error()
+	v.docErrs[file] = TerminalSafeText(err.Error())
 }
 
 func (v *DocsView) lists(file string) bool {
@@ -205,7 +205,7 @@ func (v *DocsView) lines() []string {
 	muted := lipgloss.NewStyle().Foreground(CurrentTheme().InkMuted)
 	switch {
 	case v.err != "":
-		return []string{"Could not read proposal " + v.slug + ": " + v.err}
+		return []string{"Could not read proposal " + TerminalSafeText(v.slug) + ": " + v.err}
 	case !v.loaded:
 		return []string{muted.Render("Loading…")}
 	case len(v.docs) == 0:
@@ -213,7 +213,7 @@ func (v *DocsView) lines() []string {
 	}
 	file := v.Current()
 	if e, ok := v.docErrs[file]; ok {
-		return []string{"Could not read " + file + ": " + e}
+		return []string{"Could not read " + TerminalSafeText(file) + ": " + e}
 	}
 	text, ok := v.texts[file]
 	if !ok {
@@ -241,7 +241,7 @@ func QuestionCountLabel(n int) string {
 func (v *DocsView) String() string {
 	t := CurrentTheme()
 	muted := lipgloss.NewStyle().Foreground(t.InkMuted)
-	header := DialogTitleStyle().Render("Proposal · " + v.slug)
+	header := DialogTitleStyle().Render("Proposal · " + TerminalSafeText(v.slug))
 	if v.openQuestions > 0 {
 		header += muted.Render(" · ") + lipgloss.NewStyle().Foreground(t.CalloutQuestion).Render(QuestionCountLabel(v.openQuestions))
 	}
@@ -277,9 +277,9 @@ func (v *DocsView) strip() string {
 	names := make([]string, len(v.docs))
 	for i, d := range v.docs {
 		if i == v.cur {
-			names[i] = on.Render(d.Name)
+			names[i] = on.Render(TerminalSafeText(d.Name))
 		} else {
-			names[i] = off.Render(d.Name)
+			names[i] = off.Render(TerminalSafeText(d.Name))
 		}
 	}
 	// Drop names from the far side of the current one until the strip fits.

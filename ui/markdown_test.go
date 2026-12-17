@@ -3,6 +3,7 @@ package ui
 import (
 	"strings"
 	"testing"
+	"time"
 
 	xansi "github.com/charmbracelet/x/ansi"
 )
@@ -113,5 +114,53 @@ func TestRenderMarkdownShowsCommentTextWithoutMarkers(t *testing.T) {
 	}
 	if !strings.Contains(got, "Design") {
 		t.Fatalf("the heading after the comment is kept:\n%s", got)
+	}
+}
+
+// TestRenderMarkdownThematicBreaksOutrankListItems pins CommonMark's order
+// (#8531 review): a spaced rule is a rule, not a bullet, and before the fix a
+// line matching both froze the renderer in a loop that never advanced.
+func TestRenderMarkdownThematicBreaksOutrankListItems(t *testing.T) {
+	cases := []struct {
+		line string
+		rule bool
+	}{
+		{"---", true},
+		{"***", true},
+		{"___", true},
+		{"- - -", true},
+		{"* * *", true},
+		{"_ _ _", true},
+		{"-  -   -  -", true},
+		{"   * * *", true},
+		{"*\t*\t*", true},
+		{"    ---", false}, // four spaces is an indented code line, not a rule
+		{"- -", false},
+		{"-*-", false}, // markers must all be the same
+		{"- item", false},
+		{"* a", false},
+		{"--- x", false},
+	}
+	for _, c := range cases {
+		if got := isThematicBreak(c.line); got != c.rule {
+			t.Errorf("isThematicBreak(%q) = %v, want %v", c.line, got, c.rule)
+		}
+	}
+	for _, src := range []string{"- - -", "* * *", "_ _ _", "- a\n- - -\n- b", "* a\n* * *"} {
+		done := make(chan []string, 1)
+		go func() { done <- plainMD(src, 40) }()
+		select {
+		case lines := <-done:
+			got := strings.Join(lines, "\n")
+			if !strings.Contains(got, strings.Repeat("─", 40)) {
+				t.Errorf("%q: no rule in\n%s", src, got)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("%q: the renderer did not return", src)
+		}
+	}
+	got := strings.Join(plainMD("- item\n* a", 40), "\n")
+	if !strings.Contains(got, "• item") || !strings.Contains(got, "• a") || strings.Contains(got, "─") {
+		t.Fatalf("list items stay list items:\n%s", got)
 	}
 }
