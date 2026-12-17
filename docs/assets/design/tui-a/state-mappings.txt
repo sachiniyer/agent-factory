@@ -139,7 +139,8 @@ F14 Sidebar title focused -> Surface/Accent; blurred -> Surface/InkMuted.
     Selected group -> bold I/R; ordinary group I; hidden-count indicators M.
 F15 TabbedWindow header interactive/focused -> bold I/R; ordinary -> bold I;
     no bound session -> M. Scroll/preview/origin are explicit text additions.
-    Frame precedence: preview Border; interactive double Accent; drop-target
+    Frame precedence: preview Border; interactive Accent (double here in A;
+    B made it the shared single frame, #3954/#4787); drop-target
     Accent; sidebar-selected nonfocused Accent; ordinary/blurred Border.
     B owns one frame + Keyboard/Preview wording, and removes stale green-focus
     wording in interactive help. No success green is used by the styles.

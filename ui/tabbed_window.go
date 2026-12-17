@@ -30,8 +30,11 @@ var selectedWindowStyle = windowStyle.
 	BorderForeground(activeTheme.Accent)
 
 // interactiveWindowStyle marks the pane that owns the keyboard in
-// interactive mode (#1089, RFC §2.3): an accent DOUBLE border still signals
-// "keystrokes go INTO this terminal" even when colors are unavailable.
+// interactive mode (#1089, RFC §2.3). Its frame is the same single square
+// border as every other pane (#3954 reduced chrome); the accent colour plus the
+// "· keyboard" header marker (see the header render below) signal "keystrokes
+// go INTO this terminal", and the marker still reads when colours are
+// unavailable.
 var interactiveWindowStyle = windowStyle.
 	Border(lipgloss.NormalBorder()).
 	BorderForeground(activeTheme.Accent)
