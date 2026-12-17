@@ -109,6 +109,35 @@ func probeRepoGoneOrigin(ctx context.Context, worktree *GitWorktree) error {
 		return fmt.Errorf("inspect Git repository root %s: %w", resolvedPath, err)
 	}
 	if !os.SameFile(recorded, resolved) {
+		// A non-bare layout whose config sets core.worktree to a path
+		// outside repoPath answers --show-toplevel with that other path
+		// while the repository's metadata, refs and object database remain
+		// at repoPath/.git. The metadata never moved: the same repository
+		// is present at its recorded path, so treat it as present rather
+		// than authorizing deletion of the archived worktree (the only copy
+		// of uncommitted work). Confirm via --absolute-git-dir that the
+		// metadata root is still repoPath/.git, so a recorded directory
+		// whose .git is a gitfile pointing elsewhere stays gone. An
+		// inability to run the confirmation must not authorize deletion,
+		// so it is reported as an unknown failure that retains the archive.
+		if recorded.IsDir() {
+			gitDir, gitDirErr := worktree.runGitCommandContextWithEnvironment(
+				ctx, worktree.repoPath, commandEnv, "rev-parse", "--absolute-git-dir",
+			)
+			if gitDirErr != nil {
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					return ctxErr
+				}
+				return gitDirErr
+			}
+			metadata, metadataErr := os.Stat(filepath.Join(worktree.repoPath, ".git"))
+			if metadataErr == nil {
+				gitDirResolved, statErr := os.Stat(strings.TrimSuffix(gitDir, "\n"))
+				if statErr == nil && os.SameFile(metadata, gitDirResolved) {
+					return nil
+				}
+			}
+		}
 		return fmt.Errorf(
 			"%w: recorded origin %s resolves through ancestor repository %s",
 			ErrRepoGone, worktree.repoPath, resolvedPath,

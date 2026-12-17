@@ -542,6 +542,145 @@ func TestValidateRelocationCleanupAdmission_HybridBareOriginRefusesKill(t *testi
 	}
 }
 
+// TestCheckRepoPresentForRelocation_AcceptsNonBareCoreWorktreeRedirect pins
+// the mirror-image of the bare-branch hybrid fix: a non-bare layout whose
+// config sets core.worktree to a path outside repoPath answers
+// --show-toplevel with that other path while the repository's metadata, refs
+// and object database remain at repoPath/.git. The metadata never moved, so
+// the probe must classify the origin as present (nil) rather than issuing the
+// deletion-authorizing ErrRepoGone — which would let a subsequent kill delete
+// the archived worktree, the only copy of uncommitted work.
+func TestCheckRepoPresentForRelocation_AcceptsNonBareCoreWorktreeRedirect(t *testing.T) {
+	root := t.TempDir()
+	repoPath := filepath.Join(root, "origin")
+	if out, err := exec.Command("git", "init", repoPath).CombinedOutput(); err != nil {
+		t.Fatalf("create origin repository: %v (%s)", err, out)
+	}
+	if out, err := exec.Command("git", "-C", repoPath, "config", "user.email", "a@b.c").CombinedOutput(); err != nil {
+		t.Fatalf("set author email: %v (%s)", err, out)
+	}
+	if out, err := exec.Command("git", "-C", repoPath, "config", "user.name", "test").CombinedOutput(); err != nil {
+		t.Fatalf("set author name: %v (%s)", err, out)
+	}
+	if out, err := exec.Command("git", "-C", repoPath, "commit", "--allow-empty", "-m", "init").CombinedOutput(); err != nil {
+		t.Fatalf("seed commit: %v (%s)", err, out)
+	}
+	// core.worktree must point to a path that exists, otherwise the probe
+	// fails closed at os.Stat(resolvedPath) rather than reaching the
+	// --absolute-git-dir fallback exercised here.
+	redirect := filepath.Join(root, "elsewhere")
+	if err := os.Mkdir(redirect, 0o755); err != nil {
+		t.Fatalf("create redirect target: %v", err)
+	}
+	if out, err := exec.Command("git", "-C", repoPath, "config", "core.worktree", redirect).CombinedOutput(); err != nil {
+		t.Fatalf("set core.worktree: %v (%s)", err, out)
+	}
+
+	if err := CheckRepoPresentForRelocation(repoPath); err != nil {
+		t.Fatalf("non-bare core.worktree redirect repository must be a valid relocation origin: %v", err)
+	}
+}
+
+// TestCheckRepoPresentForRelocation_StillGoneWhenNonBareGitfileRelocated guards
+// the core.worktree acceptance above against over-broadening: a recorded
+// directory whose .git is a gitfile pointing at relocated metadata is NOT the
+// same repository at its recorded path. The probe confirms via
+// --absolute-git-dir that the metadata root is still repoPath/.git; here the
+// resolved git-dir is the external metadata, which a strict same-file
+// comparison rejects, so the recorded origin must stay conclusively gone.
+func TestCheckRepoPresentForRelocation_StillGoneWhenNonBareGitfileRelocated(t *testing.T) {
+	root := t.TempDir()
+	external := filepath.Join(root, "external")
+	if out, err := exec.Command("git", "init", external).CombinedOutput(); err != nil {
+		t.Fatalf("create external repository: %v (%s)", err, out)
+	}
+	if out, err := exec.Command("git", "-C", external, "config", "user.email", "a@b.c").CombinedOutput(); err != nil {
+		t.Fatalf("set author email: %v (%s)", err, out)
+	}
+	if out, err := exec.Command("git", "-C", external, "config", "user.name", "test").CombinedOutput(); err != nil {
+		t.Fatalf("set author name: %v (%s)", err, out)
+	}
+	if out, err := exec.Command("git", "-C", external, "commit", "--allow-empty", "-m", "init").CombinedOutput(); err != nil {
+		t.Fatalf("seed commit: %v (%s)", err, out)
+	}
+	// Set core.worktree on the external repo so --show-toplevel resolves off
+	// the recorded path, exercising the non-bare mismatch branch (a plain
+	// gitfile would keep --show-toplevel at the recorded worktree).
+	redirect := filepath.Join(root, "elsewhere")
+	if err := os.Mkdir(redirect, 0o755); err != nil {
+		t.Fatalf("create redirect target: %v", err)
+	}
+	if out, err := exec.Command("git", "-C", external, "config", "core.worktree", redirect).CombinedOutput(); err != nil {
+		t.Fatalf("set core.worktree: %v (%s)", err, out)
+	}
+	recorded := filepath.Join(root, "recorded")
+	if err := os.Mkdir(recorded, 0o755); err != nil {
+		t.Fatalf("create recorded origin directory: %v", err)
+	}
+	if err := os.WriteFile(
+		filepath.Join(recorded, ".git"), []byte("gitdir: "+filepath.Join(external, ".git")+"\n"), 0o644,
+	); err != nil {
+		t.Fatalf("write gitfile: %v", err)
+	}
+
+	err := CheckRepoPresentForRelocation(recorded)
+	if !errors.Is(err, ErrRepoGone) {
+		t.Fatalf("relocated non-bare gitfile metadata must remain a gone origin: %v", err)
+	}
+}
+
+// TestValidateRelocationCleanupAdmission_NonBareCoreWorktreeOriginRefusesKill
+// exercises the kill-time consequence chain end-to-end at the layer that
+// consumes the probe verdict: a cleanup-ready archived session whose recorded
+// origin is a live non-bare repository whose config sets core.worktree to a
+// path outside repoPath. Before the fix the probe returned ErrRepoGone for this
+// intact origin, so admission admitted the kill and CleanupClaimedRepoGone
+// would delete the archive — the only copy of uncommitted work. With the fix
+// the probe reports the origin present, so admission must refuse the kill
+// ("origin repo exists again") and retain both the archived worktree and the
+// cleanup authorization for a later retry.
+func TestValidateRelocationCleanupAdmission_NonBareCoreWorktreeOriginRefusesKill(t *testing.T) {
+	gw, claim, worktree := repoGoneCleanupClaim(t)
+	gw.PreserveRelocationClaim(claim)
+	repoPath := gw.GetRepoPath()
+	if out, err := exec.Command("git", "init", repoPath).CombinedOutput(); err != nil {
+		t.Fatalf("create origin repository: %v (%s)", err, out)
+	}
+	if out, err := exec.Command("git", "-C", repoPath, "config", "user.email", "a@b.c").CombinedOutput(); err != nil {
+		t.Fatalf("set author email: %v (%s)", err, out)
+	}
+	if out, err := exec.Command("git", "-C", repoPath, "config", "user.name", "test").CombinedOutput(); err != nil {
+		t.Fatalf("set author name: %v (%s)", err, out)
+	}
+	if out, err := exec.Command("git", "-C", repoPath, "commit", "--allow-empty", "-m", "init").CombinedOutput(); err != nil {
+		t.Fatalf("seed commit: %v (%s)", err, out)
+	}
+	redirect := filepath.Join(filepath.Dir(repoPath), "elsewhere")
+	if err := os.Mkdir(redirect, 0o755); err != nil {
+		t.Fatalf("create redirect target: %v", err)
+	}
+	if out, err := exec.Command("git", "-C", repoPath, "config", "core.worktree", redirect).CombinedOutput(); err != nil {
+		t.Fatalf("set core.worktree: %v (%s)", err, out)
+	}
+
+	err := gw.ValidateRelocationCleanupAdmission()
+	if err == nil {
+		t.Fatalf("a present non-bare core.worktree origin must refuse kill admission; the archive (only copy of uncommitted work) would be deleted")
+	}
+	if errors.Is(err, ErrRepoGone) {
+		t.Fatalf("a present non-bare core.worktree origin must not be classified conclusively gone: %v", err)
+	}
+	if !strings.Contains(err.Error(), "exists again") {
+		t.Fatalf("admission must report the origin exists again, got: %v", err)
+	}
+	if _, statErr := os.Stat(filepath.Join(worktree, "work.txt")); statErr != nil {
+		t.Fatalf("refused admission must retain the archived worktree: %v", statErr)
+	}
+	if recovery, ok := gw.GetRelocationRecovery(); !ok || recovery.State != RelocationRecoveryCleanupReady {
+		t.Fatalf("refused admission must retain cleanup authorization for retry; ok=%v recovery=%+v", ok, recovery)
+	}
+}
+
 func TestProbeRepoGoneOrigin_IgnoresHookRepositoryOverrides(t *testing.T) {
 	repoPath := filepath.Join(t.TempDir(), "origin")
 	if err := exec.Command("git", "init", repoPath).Run(); err != nil {
