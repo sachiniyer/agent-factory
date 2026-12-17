@@ -7101,7 +7101,7 @@ function isMutationOutcomeUncertain(e) {
   return isMutationCommittedError(e) || !(e instanceof ApiError) || !e.daemonRejected;
 }
 var CLIENT_VERSION_HEADER = "X-AF-Client-Version";
-var CLIENT_VERSION = "97495fdb0ba6";
+var CLIENT_VERSION = "f5e756ad9e87";
 async function af(method, body, token2, signal) {
   const headers = {
     "Content-Type": "application/json",
@@ -20363,8 +20363,7 @@ var AppShell = class {
   // The selected session's `af ask` cards (#8448), between the header and the
   // terminal; the cards load lazily the first time a question is on screen.
   questionPanel = new QuestionSlot({
-    answer: (entry, input) => this.actions.answerQuestion?.(entry, input) ?? Promise.resolve("This client cannot answer questions."),
-    dismiss: (entry) => this.actions.dismissQuestion?.(entry)
+    answer: (entry, input) => this.actions.answerQuestion?.(entry, input) ?? Promise.resolve("This client cannot answer questions.")
   });
   retryBtn = null;
   retryKind = null;
@@ -22480,6 +22479,13 @@ function proposalModal(opts) {
 }
 
 // src/questions.ts
+function answerWords(q) {
+  const a = q.answer;
+  if (!a) return "";
+  const parts = [...a.choices ?? []];
+  if (a.text && a.text.trim() !== "") parts.push(`\u201C${a.text.trim()}\u201D`);
+  return parts.join(" \xB7 ");
+}
 async function listOpenQuestions(repoPath, token2) {
   return (await af("ListQuestions", { repo_path: repoPath, state: "open" }, token2))?.questions ?? [];
 }
@@ -22533,17 +22539,14 @@ var QuestionsSync = class {
     this.deps = deps;
   }
   byRepo = /* @__PURE__ */ new Map();
-  kept = [];
   settled = /* @__PURE__ */ new Set();
   conn = 0;
   read = 0;
   sig = "";
   timer = false;
   decorate(sessions) {
-    const live = new Set(sessions.map((s) => s.id));
-    this.kept = this.kept.filter((e) => live.has(e.sessionId));
     const open = matchQuestions(sessions, this.byRepo);
-    return { sessions: markOpenQuestions(sessions, open), questions: [...open, ...this.kept].sort(byCreated) };
+    return { sessions: markOpenQuestions(sessions, open), questions: open };
   }
   noteSessions(sessions) {
     const sig = sessions.map((s) => s.attention ? `${s.id}@${s.attention.set_at}` : "").join();
@@ -22583,11 +22586,13 @@ var QuestionsSync = class {
     const conn = this.conn;
     const stale = () => conn !== this.conn || this.deps.readToken() !== tok;
     let view;
+    let standing = false;
     try {
       view = await (this.deps.answer ?? answerQuestion)(entry.view, input, tok);
     } catch (e) {
       if (stale()) return STALE;
       if (!isAlreadyAnswered(e)) return errorText(e);
+      standing = true;
       try {
         view = await (this.deps.get ?? getQuestion)(entry.view, tok);
       } catch (e2) {
@@ -22597,25 +22602,20 @@ var QuestionsSync = class {
     if (stale()) return STALE;
     if (view.state !== "answered") return "The daemon did not record an answer. Try again.";
     this.settle(view.id);
-    this.kept.push({ sessionId: entry.sessionId, view });
     this.commit();
+    const asker = view.from || entry.view.from;
+    this.deps.notice(standing ? `'${asker}' was already answered \xB7 ${answerWords(view)}` : `Answered '${asker}' \xB7 ${answerWords(view)}`);
     this.requestRefresh();
     return null;
-  }
-  dismiss(entry) {
-    this.settle(entry.view.id);
-    this.commit();
   }
   reset() {
     this.conn++;
     this.byRepo = /* @__PURE__ */ new Map();
-    this.kept = [];
     this.settled = /* @__PURE__ */ new Set();
     this.sig = "";
   }
   settle(id) {
     this.settled.add(id);
-    this.kept = this.kept.filter((e) => e.view.id !== id);
     for (const [repo, views] of this.byRepo) this.byRepo.set(repo, views.filter((v) => v.id !== id));
   }
   commit() {
@@ -22712,7 +22712,8 @@ var connectionGate = createLatestRequestGate();
 var questionsSync = new QuestionsSync({
   readToken: () => token,
   sessions: () => store.get().sessions,
-  commit: (questions, sessions) => store.set({ questions, sessions })
+  commit: (questions, sessions) => store.set({ questions, sessions }),
+  notice: (message) => surfaceNotice(message)
 });
 window.setInterval(() => {
   if (store.get().phase === "app") void questionsSync.refresh();
@@ -24827,7 +24828,6 @@ var actions = {
   retryLimit: doRetryLimit,
   clearAttention: doClearAttention,
   answerQuestion: (entry, input) => questionsSync.answer(entry, input),
-  dismissQuestion: (entry) => questionsSync.dismiss(entry),
   markDelivered: doMarkDelivered,
   handoff: doHandoff,
   proposal: doProposal,

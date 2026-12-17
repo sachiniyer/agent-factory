@@ -16,25 +16,27 @@
 //     questions moved" without a new event type.
 //   - refresh(): one read per project root; a project whose read fails keeps
 //     its last listing, so a blip does not drop its cards.
-//   - byRepo is the last open listing per project root; kept holds answered
-//     cards until the user dismisses them; settled is every question this
-//     connection saw answered. A listing read before an answer landed can still
-//     call that question open, and settled is what overrules it, so neither a
-//     dismiss nor a late read can bring an answered question's controls or its
+//   - byRepo is the last open listing per project root; settled is every
+//     question this connection saw answered. A listing read before an answer
+//     landed can still call that question open, and settled is what overrules
+//     it, so a late read cannot bring an answered question's card or its
 //     "needs you" flag back (Codex P2 on #8522).
-//   - answer(): resolves null once the stored answer is committed — this page's,
-//     or the standing one after a 409, read back with GetQuestion — or to the
-//     error to show on the card.
+//   - answer(): once the answer is stored — this page's, or the standing one
+//     after a 409, read back with GetQuestion — the question is settled, so its
+//     card goes at once (and the panel with it when it was the last), and the
+//     notice says what was answered, as the TUI's status line does: "Answered
+//     '<asker>' · <answer>", or "'<asker>' was already answered · <answer>".
+//     It then resolves null; any failure resolves to the error the card shows.
 //   - Fencing: conn is bumped by reset() (sign-out or reconnect) and read by
 //     every refresh. A read or an answer (including its 409 readback) that
 //     completes on an older conn, an older read, or under another token commits
-//     nothing, so a previous connection's state never lands in a fresh UI
-//     (Codex P2 on #8522).
+//     nothing — no hide, no notice — so a previous connection's state never
+//     lands in a fresh UI (Codex P2 on #8522).
 
 import { errorText } from "./api.js";
 import {
   answerQuestion,
-  byCreated,
+  answerWords,
   getQuestion,
   isAlreadyAnswered,
   listOpenQuestions,
@@ -51,6 +53,7 @@ export interface QuestionsSyncDeps {
   readToken(): string | null;
   sessions(): SessionData[];
   commit(questions: QuestionEntry[], sessions: SessionData[]): void;
+  notice(message: string): void;
   list?: typeof listOpenQuestions;
   answer?: typeof answerQuestion;
   get?: typeof getQuestion;
@@ -63,7 +66,6 @@ const STALE = "Disconnected before the answer was confirmed.";
 
 export class QuestionsSync {
   private byRepo = new Map<string, QuestionView[]>();
-  private kept: QuestionEntry[] = [];
   private settled = new Set<string>();
   private conn = 0;
   private read = 0;
@@ -73,10 +75,8 @@ export class QuestionsSync {
   constructor(private readonly deps: QuestionsSyncDeps) {}
 
   decorate(sessions: readonly SessionData[]): { sessions: SessionData[]; questions: QuestionEntry[] } {
-    const live = new Set(sessions.map((s) => s.id));
-    this.kept = this.kept.filter((e) => live.has(e.sessionId));
     const open = matchQuestions(sessions, this.byRepo);
-    return { sessions: markOpenQuestions(sessions, open), questions: [...open, ...this.kept].sort(byCreated) };
+    return { sessions: markOpenQuestions(sessions, open), questions: open };
   }
 
   noteSessions(sessions: readonly SessionData[]): void {
@@ -120,11 +120,13 @@ export class QuestionsSync {
     const conn = this.conn;
     const stale = () => conn !== this.conn || this.deps.readToken() !== tok;
     let view: QuestionView;
+    let standing = false;
     try {
       view = await (this.deps.answer ?? answerQuestion)(entry.view, input, tok);
     } catch (e) {
       if (stale()) return STALE;
       if (!isAlreadyAnswered(e)) return errorText(e);
+      standing = true;
       try {
         view = await (this.deps.get ?? getQuestion)(entry.view, tok);
       } catch (e2) {
@@ -134,28 +136,22 @@ export class QuestionsSync {
     if (stale()) return STALE;
     if (view.state !== "answered") return "The daemon did not record an answer. Try again.";
     this.settle(view.id);
-    this.kept.push({ sessionId: entry.sessionId, view });
     this.commit();
+    const asker = view.from || entry.view.from;
+    this.deps.notice(standing ? `'${asker}' was already answered · ${answerWords(view)}` : `Answered '${asker}' · ${answerWords(view)}`);
     this.requestRefresh();
     return null;
-  }
-
-  dismiss(entry: QuestionEntry): void {
-    this.settle(entry.view.id);
-    this.commit();
   }
 
   reset(): void {
     this.conn++;
     this.byRepo = new Map();
-    this.kept = [];
     this.settled = new Set();
     this.sig = "";
   }
 
   private settle(id: string): void {
     this.settled.add(id);
-    this.kept = this.kept.filter((e) => e.view.id !== id);
     for (const [repo, views] of this.byRepo) this.byRepo.set(repo, views.filter((v) => v.id !== id));
   }
 
