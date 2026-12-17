@@ -22,6 +22,7 @@ import (
 func TestNamingFormInPlaceToggleReachesSessionStartRequest(t *testing.T) {
 	h := newTestHome(t)
 	h.errBox.SetSize(200, 1)
+	h.menu.SetSize(200, 1)
 	got := recordStartRequest(t)
 	startNaming(t, h, "in-my-checkout")
 
@@ -43,6 +44,7 @@ func TestNamingFormInPlaceToggleReachesSessionStartRequest(t *testing.T) {
 func TestNamingFormInPlaceDefaultsOffAndTogglesBack(t *testing.T) {
 	h := newTestHome(t)
 	h.errBox.SetSize(200, 1)
+	h.menu.SetSize(200, 1)
 	got := recordStartRequest(t)
 	startNaming(t, h, "new-worktree")
 
@@ -136,4 +138,18 @@ func TestInstanceStartHelpNamesTheProjectCheckoutForAnInPlaceSession(t *testing.
 
 	worktree := xansi.Strip(helpStart(newStartedInstance(t, "isolated")).toContent())
 	assert.Contains(t, worktree, "isolated worktree", "an ordinary session keeps its wording")
+}
+
+// Clicking the toggle's footer hint must press ctrl+t: the hint registers a
+// click zone, and an unsynthesizable key would make it decoration (#8449).
+func TestNamingFormInPlaceHintClickSynthesizesCtrlT(t *testing.T) {
+	msg, ok := keyMsgFromString(helpKey(keys.KeySetInPlace))
+	require.True(t, ok, "the checkout hint's key must synthesize")
+	require.Equal(t, tea.KeyCtrlT, msg.Type)
+
+	h := newTestHome(t)
+	h.errBox.SetSize(200, 1)
+	startNaming(t, h, "clicked")
+	pressExpectingNotice(t, h, msg)
+	require.True(t, h.pendingInPlace, "the synthesized key flips the toggle")
 }
