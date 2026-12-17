@@ -1745,7 +1745,7 @@
       "title": "Enable / disable a task",
       "tui": {
         "status": "yes",
-        "pointer": "ui/task_pane.go:503-504 (x)"
+        "pointer": "ui/task_pane.go toggleSelectedTask (x); ui/task_pane_unsaved.go draftLabel marks the pending toggle"
       },
       "web": {
         "status": "yes",
@@ -1756,7 +1756,7 @@
         "pointer": "api/api.go:788 --enabled"
       },
       "verdict": "parity",
-      "notes": ""
+      "notes": "The web writes the toggle through at once; the TUI tasks overlay saves on close, so until then the toggled row (and its edit form's title and footer) reads `· unsaved` and the rail keeps the durable value (#8535)."
     },
     {
       "id": "task.trigger",

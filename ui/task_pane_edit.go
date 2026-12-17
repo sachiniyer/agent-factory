@@ -454,7 +454,7 @@ func (s *TaskPane) renderEditMode() string {
 		b.WriteString(editTitleStyle.Render("New task"))
 	} else if s.selectedTaskInRange() {
 		tsk := s.tasks[s.selectedIdx]
-		b.WriteString(editTitleStyle.Render(fmt.Sprintf("Edit task %s", tsk.ID)))
+		b.WriteString(editTitleStyle.Render(s.withDraftLabel("Edit task "+tsk.ID, tsk)))
 	}
 	b.WriteString("\n")
 
@@ -583,7 +583,7 @@ func (s *TaskPane) renderEditMode() string {
 		if s.focusIndex == taskFocusPrompt {
 			hint = []string{"tab/shift+tab fields", "tab fields"}
 		}
-		b.WriteString(ActionHint(fitLine(firstFittingTier(hint, s.width), s.width)))
+		b.WriteString(ActionHint(fitLine(firstFittingTier(s.withDraftTiers(hint), s.width), s.width)))
 		b.WriteString("\n")
 		// The action row is contextual (#5538), the same contract the Trigger
 		// selector's "←/→ switch" already follows: r/x/D fire only from

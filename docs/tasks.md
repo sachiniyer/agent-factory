@@ -135,6 +135,8 @@ stale working file and error envelopes on stderr; they never execute the watch.
 
 Tasks live in `~/.agent-factory/tasks.json`. Manage them via `af tasks` (JSON CLI) or the TUI Tasks pane: `m` opens the selected task's edit form, and `esc` goes to the list, where `n` creates a task and `r` runs one.
 
+The Tasks pane saves when you close it. Until then a toggled (`x`) or edited task is a draft: its row, and its edit form's title and footer, carry `· unsaved`, and `af tasks get` and the rail still show the saved value. The marker goes once the close saves the edit; if the save fails it stays, beside the error, until a later save lands. An edit whose save could not be confirmed reads `· unconfirmed` instead, because the next close does not re-send it.
+
 | Field | Meaning |
 |---|---|
 | `id` | 8-char hex identifier, generated on add |
