@@ -162,3 +162,57 @@ func TestRailFilterArchivedPickReassignsToAnotherPick(t *testing.T) {
 	assert.NotContains(t, railRowTitles(s), "put-away-one",
 		"the prior archived pick drops once the cursor leaves it for another")
 }
+
+// TestRailFilterDropsArchivedPinWhenStateHidden pins the filter-change half of
+// the pin's exemption lifecycle: with the cursor resting on an archived row the
+// rail pin is holding, switching that state off in the filter overlay must
+// release the pin and re-home the cursor to a shown session — not strand the
+// now-hidden row (and its folder) on the rail. pushSelection never records an
+// archived row as the store binding (it writes only live SectionInstances
+// rows), so SetRailStatesShown's store-binding re-home check alone never fires
+// for the cursor's archived row; without releasing the pin, railExempt keeps
+// the hidden row and rebuildPreservingCursor strands the cursor on it.
+func TestRailFilterDropsArchivedPinWhenStateHidden(t *testing.T) {
+	s := newFilterSidebar(t)
+	require.False(t, s.RailFilterActive(), "precondition: no state is hidden")
+
+	putAway := findInstanceByTitle(s, t, "put-away")
+	busy := findInstanceByTitle(s, t, "busy")
+	s.SelectInstance(putAway)
+	require.Same(t, putAway, s.GetSelectedInstance(), "the cursor rests on the archived row")
+	require.Contains(t, railRowTitles(s), "put-away")
+
+	s.SetRailStatesShown(onlyHide(tree.RailStateArchived))
+
+	assert.NotContains(t, railRowTitles(s), "put-away",
+		"hiding Archived must drop the cursor's pinned archived row")
+	assert.Equal(t, []string{"busy", "idle-one", "idle-two"}, railRowTitles(s),
+		"only the live rows stay on the rail")
+	sel := s.GetSelectedInstance()
+	require.NotNil(t, sel)
+	assert.Same(t, busy, sel, "the cursor re-homes to the first shown session")
+}
+
+// TestRailFilterKeepsArchivedPinAcrossUnrelatedStateChange pins the scope of the
+// release: a search pick that landed on a hidden archived row keeps its pin when
+// the user switches a DIFFERENT state off, so the row the cursor rests on
+// survives a change the user did not aim at it. Only switching off the pin's own
+// state releases it (the test above).
+func TestRailFilterKeepsArchivedPinAcrossUnrelatedStateChange(t *testing.T) {
+	s := newFilterSidebar(t)
+	s.SetRailStatesShown(onlyHide(tree.RailStateArchived))
+	require.Equal(t, []string{"busy", "idle-one", "idle-two"}, railRowTitles(s),
+		"precondition: Archived off hides the archived row")
+
+	putAway := findInstanceByTitle(s, t, "put-away")
+	s.SelectInstance(putAway)
+	require.Same(t, putAway, s.GetSelectedInstance(), "the pick landed on the hidden archived row")
+	require.Contains(t, railRowTitles(s), "put-away", "the pinned row stays on the rail")
+
+	// Switching a different state off must not release the archived pin.
+	s.SetRailStatesShown(onlyHide(tree.RailStateArchived, tree.RailStateIdle))
+
+	assert.Contains(t, railRowTitles(s), "put-away",
+		"the pinned archived row survives a change to a different state")
+	assert.Same(t, putAway, s.GetSelectedInstance(), "the cursor stays on the pinned row")
+}

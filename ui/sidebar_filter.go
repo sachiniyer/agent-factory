@@ -98,12 +98,32 @@ func (s *Sidebar) SetRailStatesShown(shown map[tree.RailState]bool) {
 			hidden[k] = true
 		}
 	}
+
+	// The cursor can rest on an archived row only while the rail pin holds it
+	// there: pushSelection never records an archived row as the store binding
+	// (it writes only live SectionInstances rows), so the store-binding re-home
+	// check below cannot see it. When the user's change switches that state
+	// from shown to hidden, the pin would strand the now-hidden row — and its
+	// folder — on the rail instead of re-homing the cursor to a shown session.
+	// Release the pin on that transition only; a state that was already hidden
+	// (a search-picked archived row the cursor still rests on) keeps its pin
+	// across a change to a different state.
+	var pinHidden bool
+	if s.railPin != nil {
+		st := s.railStateOf(s.railPin)
+		pinHidden = !s.filter.hides(st) && hidden[st]
+	}
 	s.filter = railFilter{hidden: hidden}
+	if pinHidden {
+		s.railPin = nil
+	}
 
 	sel := s.proj.GetSelectedInstance()
-	if sel != nil && s.filter.hides(s.railStateOf(sel)) {
-		// Re-home the cursor before the rebuild: the selected row is exempt
-		// from the filter, so it has to stop being selected to go.
+	if (sel != nil && s.filter.hides(s.railStateOf(sel))) || pinHidden {
+		// Re-home the cursor before the rebuild: the row it rests on is going
+		// (an exempt selection the change hid, or a released archived pin), so
+		// move it to the first shown row before the flatter list clamps the
+		// stale index onto the wrong row.
 		instances := s.proj.GetInstances()
 		live, archived, _ := s.railPartition(instances, nil)
 		target := -1
