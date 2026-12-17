@@ -360,7 +360,10 @@ func (h helpTypeGeneral) toContentWidth(contentWidth int) string {
 			// so n and r there type into the name. They are live in the list,
 			// which esc reaches, and the row says so (#6400).
 			{helpKey(keys.KeyTaskList), "Edit a task · esc for the list: n new · r run"},
-			{helpKey(keys.KeyKill), "Delete session · its af-owned worktree and branch are removed"},
+			// Two lines at 80 columns, not three: the help's 5-page budget at
+			// 80x24 has no spare line once the naming form's checkout key (#8449)
+			// wraps its row to three.
+			{helpKey(keys.KeyKill), "Delete session · af-owned worktree and branch go too"},
 			{helpKey(keys.KeyHandoff), "Hand off to another agent"},
 			{helpKey(keys.KeySearch), "Search sessions"},
 			{helpKey(keys.KeyFilterRail), "Filter the rail by state · counts per state"},
