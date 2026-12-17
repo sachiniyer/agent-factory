@@ -208,6 +208,15 @@ func TestSandboxScope_NoResponseCarriesTheDaemonHostLayout(t *testing.T) {
 
 	for path, bodies := range requests {
 		for _, body := range bodies {
+			// Each case is judged on its OWN response. The caller's snapshot row
+			// carries its own attention request, and that reason is caller text
+			// handed back verbatim (sandboxStringClasses) — so the SetAttention
+			// case that raises a path-shaped reason must not be read back by a
+			// later Snapshot case as the daemon leaking its layout. Whether caller
+			// text read back is independent of the layout is the store-then-read
+			// test's property. Zero time is the session layer's clear-anything
+			// primitive, not reachable over the wire.
+			f.me.ClearAttention(time.Time{})
 			code, out := f.call(t, f.secret, path, body)
 			for _, needle := range needles {
 				assert.NotContainsf(t, out, needle, "%s %s (status %d) must not carry the daemon host's layout", path, body, code)
