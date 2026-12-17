@@ -52,3 +52,23 @@ func (c *Client) DetachProposal(req daemon.DetachProposalRequest) (daemon.Detach
 	}
 	return resp, nil
 }
+
+// GetProposal reads a proposal's docs and open-question count, over
+// /v1/GetProposal — what the TUI's read-only Docs view (#8449 TP-9) draws its
+// doc strip from.
+func (c *Client) GetProposal(req daemon.GetProposalRequest) (daemon.GetProposalResponse, error) {
+	var resp daemon.GetProposalResponse
+	if err := c.call("GetProposal", req, &resp); err != nil {
+		return daemon.GetProposalResponse{}, err
+	}
+	return resp, nil
+}
+
+// ReadProposalDoc reads one doc's text, over /v1/ReadProposalDoc.
+func (c *Client) ReadProposalDoc(req daemon.ReadProposalDocRequest) (daemon.ReadProposalDocResponse, error) {
+	var resp daemon.ReadProposalDocResponse
+	if err := c.call("ReadProposalDoc", req, &resp); err != nil {
+		return daemon.ReadProposalDocResponse{}, err
+	}
+	return resp, nil
+}

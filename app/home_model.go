@@ -554,6 +554,12 @@ type home struct {
 	// proposalPicks the action behind each of its rows (#8449 TP-8).
 	proposalTarget sessionActionTarget
 	proposalPicks  []ui.ProposalPick
+	// docsView is the read-only Docs tab view (#8449 TP-9); docsTarget is the
+	// session whose Docs tab opened it, and docsGen fences replies to the view
+	// that asked for them.
+	docsView   *ui.DocsView
+	docsTarget sessionActionTarget
+	docsGen    int
 	// tabCreateTarget identifies the session that opened the tab-kind picker.
 	// Background snapshots may move the sidebar selection, replace its pointer,
 	// or reuse its display title while the modal is open (#2358).

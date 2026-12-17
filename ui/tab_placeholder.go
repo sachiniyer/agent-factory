@@ -3,6 +3,7 @@ package ui
 import (
 	"fmt"
 
+	"github.com/sachiniyer/agent-factory/keys"
 	"github.com/sachiniyer/agent-factory/session"
 )
 
@@ -73,10 +74,16 @@ func vscodeTabPlaceholder(h WebUIHint) string {
 	return fmt.Sprintf("Open this VS Code tab in the web UI %s.", webUITarget(h))
 }
 
-// docsTabPlaceholder is the TUI pane for a proposal Docs tab. The editor is web
-// only, so the pane names the proposal and the way to read it from a terminal.
-func docsTabPlaceholder(slug string) string {
-	return fmt.Sprintf("The Proposal tab is web only. Open it in the web UI to edit proposal %s.\n\nIn a terminal, run: af proposal path %s", slug, slug)
+// docsTabPlaceholder is the TUI pane for a proposal Docs tab. The pane has no
+// PTY to show; the enter key opens the read-only Docs view over it (#8449
+// TP-9), and editing stays in the web UI, so the pane names both.
+func docsTabPlaceholder(slug string, h WebUIHint) string {
+	enter := keys.GlobalKeyBindings[keys.KeyEnter].Help().Key
+	if enter == "" {
+		enter = "enter"
+	}
+	slug = TerminalSafeText(slug)
+	return fmt.Sprintf("Proposal %s · %s reads its docs here.\n\nEdit them in the web UI %s, or run: af proposal path %s", slug, enter, webUITarget(h), slug)
 }
 
 // tabPlaceholder returns the TUI placeholder for a tab kind the terminal cannot
@@ -89,7 +96,7 @@ func tabPlaceholder(tab *session.Tab, h WebUIHint) (string, bool) {
 	case session.TabKindVSCode:
 		return vscodeTabPlaceholder(h), true
 	case session.TabKindDocs:
-		return docsTabPlaceholder(tab.Proposal), true
+		return docsTabPlaceholder(tab.Proposal, h), true
 	default:
 		return "", false
 	}

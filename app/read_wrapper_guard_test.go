@@ -37,6 +37,11 @@ var readWrapperMethods = map[string]bool{
 	// The proposal picker's catalog (#8449 TP-8): ListProposals reads the
 	// project's proposal store and changes nothing.
 	"ListProposals": true,
+	// The read-only Docs view's reads (#8449 TP-9): GetProposal changes
+	// nothing, and ReadProposalDoc at most commits an on-disk edit it finds
+	// uncommitted — a replay finds it committed and does nothing more.
+	"GetProposal":     true,
+	"ReadProposalDoc": true,
 }
 
 // TestReadWrapperCallsOnlyReads parses the package's production source and

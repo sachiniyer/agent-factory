@@ -112,6 +112,9 @@ func (m *home) handleEnter() (tea.Model, tea.Cmd) {
 	if err := interactiveGuard(selected); err != nil {
 		return m, m.handleGuardResult(err)
 	}
+	if cmd, ok := m.openDocsViewIfDocsTab(selected, m.store.ActiveTab()); ok {
+		return m, cmd
+	}
 	if err := webTabAttachGuard(selected, m.store.ActiveTab()); err != nil {
 		return m, m.handleNotice(err)
 	}
@@ -293,6 +296,9 @@ func (m *home) handleAttach() (tea.Model, tea.Cmd) {
 	if err := interactiveGuard(selected); err != nil {
 		return m, m.handleGuardResult(err)
 	}
+	if cmd, ok := m.openDocsViewIfDocsTab(selected, m.store.ActiveTab()); ok {
+		return m, cmd
+	}
 	if err := webTabAttachGuard(selected, m.store.ActiveTab()); err != nil {
 		return m, m.handleNotice(err)
 	}
@@ -318,7 +324,9 @@ func webTabAttachGuard(inst *session.Instance, tabIdx int) error {
 	case session.TabKindVSCode:
 		return fmt.Errorf("this is a VS Code tab — view it in the web UI; a terminal can't render the editor")
 	case session.TabKindDocs:
-		return fmt.Errorf("this is a Proposal tab — the proposal editor is web only; view it in the web UI")
+		// Reached only for a Docs tab that names no proposal: every other one
+		// opens the read-only Docs view before this guard runs (#8449 TP-9).
+		return fmt.Errorf("this Proposal tab names no proposal — edit proposals in the web UI")
 	default:
 		return nil
 	}
