@@ -6,8 +6,9 @@
 // One card per open question on the selected session, between its header and
 // its terminal. A single-choice question answers with one click on an option; a
 // --multi question takes checkboxes and Submit; allow_other adds a free-text
-// field. After an answer lands — this page's, or one that beat it (409) — the
-// card shows the stored answer until the user dismisses it.
+// field. Once an answer lands — this page's, or one that beat it (409) — the
+// question leaves the store and its card goes with it; questions_sync.ts says
+// what was answered in the transient notice, as the TUI does on submit.
 //
 // No animation: a submit in flight disables the controls and says "Sending…".
 // Built with h() only (CSP-safe, no innerHTML), so the fake DOM tests it. Its
@@ -19,17 +20,15 @@ import type { AnswerInput, QuestionEntry, QuestionView } from "./questions.js";
 
 export interface QuestionCardActions {
   /** Sends the answer; resolves to an error to show, or null once the answer
-   *  (or the standing one) is in the store — the panel then redraws the card. */
+   *  (or the standing one) is stored — the question has then left the store,
+   *  and the panel has dropped its card. */
   answer(entry: QuestionEntry, input: AnswerInput): Promise<string | null>;
-  /** Drops an answered card from view. */
-  dismiss(entry: QuestionEntry): void;
 }
 
 const CSS = `
 .af-questions{flex:0 0 auto;display:flex;flex-direction:column;gap:var(--af-space-2);max-height:45vh;overflow:auto;padding:var(--af-space-2);border-bottom:calc(var(--af-space-1) * 0.25) solid var(--af-border);background:var(--af-surface)}
 .af-questions[hidden]{display:none}
 .af-question{display:flex;flex-direction:column;gap:var(--af-space-2);padding:var(--af-space-2) var(--af-space-3);border:calc(var(--af-space-1) * 0.25) solid var(--af-attention);border-radius:var(--af-radius-control);background:var(--af-surface-raised);color:var(--af-ink);font-size:var(--af-type-body);line-height:1.5}
-.af-question[data-state="answered"]{border-color:var(--af-border)}
 .af-question-head{display:flex;align-items:center;gap:var(--af-space-2);min-width:0}
 .af-question-chip{flex:0 0 auto;padding:0 var(--af-space-2);border:calc(var(--af-space-1) * 0.25) solid var(--af-attention);border-radius:var(--af-radius-control);color:var(--af-attention);font-size:var(--af-type-caption)}
 .af-question-from{flex:1 1 auto;min-width:0;color:var(--af-ink-muted);font-size:var(--af-type-caption);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
@@ -48,10 +47,6 @@ const CSS = `
 .af-question-sending{color:var(--af-ink-muted);font-size:var(--af-type-caption)}
 .af-question-error{margin:0;color:var(--af-dead);font-size:var(--af-type-caption)}
 .af-question-error[hidden]{display:none}
-.af-question-answer{margin:0;overflow-wrap:anywhere}
-.af-question-answer-label{color:var(--af-ink-muted)}
-.af-question-dismiss{display:inline-flex;align-items:center;justify-content:center;margin-left:auto;padding:0 var(--af-space-1);background:transparent;color:var(--af-ink-muted);border:none;border-radius:var(--af-radius-control);cursor:pointer}
-.af-question-dismiss:hover,.af-question-dismiss:focus-visible{color:var(--af-ink);background:var(--af-surface)}
 `;
 
 /** The answer a card's controls make, or the reason it cannot be sent yet. The
@@ -77,21 +72,11 @@ export function buildAnswer(q: QuestionView, choices: readonly string[], other: 
   return { choices: picked, text };
 }
 
-/** The stored answer in words: the choices, then the free text. */
-export function answerWords(q: QuestionView): string {
-  const a = q.answer;
-  if (!a) return "";
-  const parts = [...(a.choices ?? [])];
-  if (a.text && a.text.trim() !== "") parts.push(`“${a.text.trim()}”`);
-  return parts.join(" · ");
-}
-
-/** One card. Open: the controls; answered: the stored answer and a dismiss. */
+/** One open question's card: its options, and a field and Submit as it takes them. */
 export function questionCard(entry: QuestionEntry, actions: QuestionCardActions): HTMLElement {
   const q = entry.view;
   const card = h("section", { class: "af-question" });
   card.dataset.questionId = q.id;
-  card.dataset.state = q.state;
   card.setAttribute("aria-label", `Question from ${q.from}`);
 
   const head = h("div", { class: "af-question-head" });
@@ -100,16 +85,6 @@ export function questionCard(entry: QuestionEntry, actions: QuestionCardActions)
   }
   head.append(h("span", { class: "af-question-from" }, `${q.from} asks`));
   card.append(head, h("p", { class: "af-question-text" }, q.question));
-
-  if (q.state === "answered" && q.answer) {
-    const dismiss = h("button", { type: "button", class: "af-question-dismiss", title: "Dismiss" }, "×");
-    dismiss.setAttribute("aria-label", "Dismiss answered question");
-    dismiss.addEventListener("click", () => actions.dismiss(entry));
-    head.append(dismiss);
-    card.append(h("p", { class: "af-question-answer", role: "status" },
-      h("span", { class: "af-question-answer-label" }, "Answered: "), answerWords(q)));
-    return card;
-  }
 
   const error = h("p", { class: "af-question-error", role: "alert" });
   error.hidden = true;
@@ -130,8 +105,8 @@ export function questionCard(entry: QuestionEntry, actions: QuestionCardActions)
     for (const c of controls) c.disabled = true;
     status.textContent = "Sending…";
     void actions.answer(entry, built).then((msg) => {
-      // A success redraws the card from the store; only a failure lands here
-      // with a card still on screen to re-enable.
+      // A success has already removed this card with its question; only a
+      // failure lands here with a card still on screen to re-enable.
       status.textContent = "";
       if (msg !== null) {
         for (const c of controls) c.disabled = false;
@@ -186,10 +161,11 @@ export function questionCard(entry: QuestionEntry, actions: QuestionCardActions)
 }
 
 /** The selected session's cards inside `host`, kept across store updates: a
- *  card is rebuilt only when its question's state changes, so a half-ticked
- *  checkbox list or a half-typed answer survives every unrelated session event. */
+ *  card is built once per question and dropped when the question leaves the
+ *  store (answered, or its session gone), so a half-ticked checkbox list or a
+ *  half-typed answer survives every unrelated session event. */
 export class QuestionPanel {
-  private readonly cards = new Map<string, { state: string; el: HTMLElement }>();
+  private readonly cards = new Map<string, HTMLElement>();
 
   constructor(readonly el: HTMLElement, private readonly actions: QuestionCardActions) {
     if (typeof document !== "undefined" && document.head && !document.getElementById("af-question-css")) {
@@ -201,27 +177,22 @@ export class QuestionPanel {
   /** Shows exactly `entries` (the selected session's), in order. */
   update(entries: readonly QuestionEntry[]): void {
     const keep = new Set(entries.map((e) => e.view.id));
-    for (const [id, card] of this.cards) {
+    for (const [id, el] of this.cards) {
       if (!keep.has(id)) {
-        card.el.remove();
+        el.remove();
         this.cards.delete(id);
       }
     }
     let prev: HTMLElement | null = null;
     for (const entry of entries) {
-      let card = this.cards.get(entry.view.id);
-      if (!card || card.state !== entry.view.state) {
-        const el = questionCard(entry, this.actions);
-        if (card) {
-          this.el.insertBefore(el, card.el);
-          card.el.remove();
-        }
-        card = { state: entry.view.state, el };
-        this.cards.set(entry.view.id, card);
+      let el = this.cards.get(entry.view.id);
+      if (!el) {
+        el = questionCard(entry, this.actions);
+        this.cards.set(entry.view.id, el);
       }
       const want: Node | null = prev ? prev.nextSibling : this.el.firstChild;
-      if (want !== card.el) this.el.insertBefore(card.el, want);
-      prev = card.el;
+      if (want !== el) this.el.insertBefore(el, want);
+      prev = el;
     }
     this.el.hidden = entries.length === 0;
   }

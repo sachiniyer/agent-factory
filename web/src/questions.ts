@@ -15,6 +15,8 @@
 //     repo root is what tells their questions apart.
 //   - isAlreadyAnswered is the daemon's "the first answer stands" refusal (409).
 //   - questionSummary is the header chip, else the question's first line.
+//   - answerWords is a stored answer in words — its choices, then the quoted
+//     free text — for the notice that confirms it.
 //   - matchQuestions ties a question addressed to the human, asked by a session
 //     (`from` is its title), to that session in the same project; an archived
 //     row never carries one. Oldest first.
@@ -75,6 +77,14 @@ export interface AnswerInput {
 
 type QuestionRef = Pick<QuestionView, "id" | "repo_id">;
 
+export function answerWords(q: QuestionView): string {
+  const a = q.answer;
+  if (!a) return "";
+  const parts = [...(a.choices ?? [])];
+  if (a.text && a.text.trim() !== "") parts.push(`“${a.text.trim()}”`);
+  return parts.join(" · ");
+}
+
 export async function listOpenQuestions(repoPath: string, token: string): Promise<QuestionView[]> {
   return (await af<{ questions?: QuestionView[] }>("ListQuestions", { repo_path: repoPath, state: "open" }, token))?.questions ?? [];
 }
@@ -107,7 +117,7 @@ export function matchQuestions(sessions: readonly SessionData[], byRepo: Readonl
   return out.sort(byCreated);
 }
 
-export function byCreated(a: QuestionEntry, b: QuestionEntry): number {
+function byCreated(a: QuestionEntry, b: QuestionEntry): number {
   return a.view.created_at.localeCompare(b.view.created_at);
 }
 

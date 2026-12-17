@@ -458,10 +458,8 @@ export interface Actions {
   /** Dismisses the selection's attention request — the × on the header chip. */
   clearAttention(): void;
   /** Answers an `af ask` question as the operator (#8448); resolves to an error
-   *  to show on the card, or null once the stored answer is in the store. */
+   *  to show on the card, or null once the answer is stored and the card gone. */
   answerQuestion?(entry: QuestionEntry, input: AnswerInput): Promise<string | null>;
-  /** Drops an answered question's card. */
-  dismissQuestion?(entry: QuestionEntry): void;
   /** Retires the selection's pending handoff mission WITHOUT resending it
    *  (#4429) — the web half of the TUI resolve picker's "Mark delivered" row.
    *  Opens a confirm modal: the attestation is the operator's, so the click must
@@ -1210,7 +1208,6 @@ export class AppShell {
   // terminal; the cards load lazily the first time a question is on screen.
   private readonly questionPanel = new QuestionSlot({
     answer: (entry, input) => this.actions.answerQuestion?.(entry, input) ?? Promise.resolve("This client cannot answer questions."),
-    dismiss: (entry) => this.actions.dismissQuestion?.(entry),
   });
   private retryBtn: HTMLElement | null = null;
   private retryKind: RetryActionPresentation["kind"] | null = null;

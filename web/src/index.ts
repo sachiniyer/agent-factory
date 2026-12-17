@@ -267,6 +267,7 @@ const questionsSync = new QuestionsSync({
   readToken: () => token,
   sessions: () => store.get().sessions,
   commit: (questions, sessions) => store.set({ questions, sessions }),
+  notice: (message) => surfaceNotice(message),
 });
 window.setInterval(() => {
   if (store.get().phase === "app") void questionsSync.refresh();
@@ -3727,7 +3728,6 @@ const actions = {
   retryLimit: doRetryLimit,
   clearAttention: doClearAttention,
   answerQuestion: (entry: QuestionEntry, input: AnswerInput) => questionsSync.answer(entry, input),
-  dismissQuestion: (entry: QuestionEntry) => questionsSync.dismiss(entry),
   markDelivered: doMarkDelivered,
   handoff: doHandoff,
   proposal: doProposal,
