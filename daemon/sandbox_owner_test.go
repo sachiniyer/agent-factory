@@ -3,6 +3,7 @@ package daemon
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -181,6 +182,70 @@ func TestSnapshot_SandboxCredentialSeesOnlyItsOwnProject(t *testing.T) {
 		"delivery alarms name their target by TITLE, so they are withheld from a sandbox entirely rather than filtered by an id-to-title mapping")
 }
 
+// A sandbox reads its OWN session's attention request — local-agent parity,
+// identity binding the only sandbox rule (owner decision, 2026-12-10) — and
+// never a sibling's, then dismisses its own with the keyed clear the daemon
+// requires (#8503). Driven end to end over the real gated mux: the key the
+// sandbox sends is the one the real projection served it.
+func TestSandboxReadsOnlyItsOwnAttentionAndClearsItKeyed(t *testing.T) {
+	f := newScopeFixture(t)
+	mineAt, peerAt := time.Unix(1_000, 0).UTC(), time.Unix(2_000, 0).UTC()
+	_, err := f.me.SetAttention("pick A or B", mineAt)
+	require.NoError(t, err)
+	_, err = f.peer.SetAttention("the sibling's private question", peerAt)
+	require.NoError(t, err)
+
+	snapshot := func(token string) (SnapshotResponse, string) {
+		t.Helper()
+		code, body := f.call(t, token, "/v1/Snapshot", `{}`)
+		require.Equalf(t, http.StatusOK, code, "body: %s", body)
+		var env struct {
+			Data SnapshotResponse `json:"data"`
+		}
+		require.NoError(t, json.Unmarshal([]byte(body), &env), "body: %s", body)
+		return env.Data, body
+	}
+	byID := func(rows []session.InstanceData) map[string]session.InstanceData {
+		m := map[string]session.InstanceData{}
+		for _, d := range rows {
+			m[d.ID] = d
+		}
+		return m
+	}
+
+	// The operator sees both requests: proof the fixture raised them, so the
+	// sandbox's narrower read below is the projection, not an empty fixture.
+	all, _ := snapshot("operator-token")
+	require.NotNil(t, byID(all.Instances)[f.peer.ID].Attention, "the fixture must have raised the sibling's request")
+
+	sb, raw := snapshot(f.secret)
+	rows := byID(sb.Instances)
+	require.Contains(t, rows, f.me.ID)
+	require.Contains(t, rows, f.peer.ID, "the sibling row itself stays visible (W3.5 project scope)")
+	mine := rows[f.me.ID].Attention
+	require.NotNil(t, mine, "the credential's own row must carry its request, or a sandbox can never send a keyed clear")
+	assert.Equal(t, "pick A or B", mine.Reason)
+	assert.True(t, mine.SetAt.Equal(mineAt), "set_at must survive the wire exactly: it is the clear's key")
+	assert.Empty(t, mine.Origin)
+	assert.Nil(t, rows[f.peer.ID].Attention, "another session's request must not be readable through a sandbox credential")
+	assert.NotContains(t, raw, "the sibling's private question")
+	assert.NotContains(t, raw, peerAt.Format(time.RFC3339Nano), "not even the sibling's key")
+
+	// The keyed clear, with the key the sandbox just read, retires its request.
+	code, body := f.call(t, f.secret, "/v1/SetAttention",
+		fmt.Sprintf(`{"clear":true,"set_at":%q}`, mine.SetAt.Format(time.RFC3339Nano)))
+	require.Equalf(t, http.StatusOK, code, "body: %s", body)
+	assert.Nil(t, f.me.Attention(), "the keyed clear from the sandbox must retire its own request")
+	assert.NotNil(t, f.peer.Attention(), "and touch nobody else's")
+
+	// An unkeyed clear from the sandbox is still refused (#8503).
+	_, err = f.me.SetAttention("again", time.Unix(3_000, 0).UTC())
+	require.NoError(t, err)
+	code, _ = f.call(t, f.secret, "/v1/SetAttention", `{"clear":true}`)
+	assert.NotEqual(t, http.StatusOK, code)
+	assert.NotNil(t, f.me.Attention(), "an unkeyed clear must leave the request standing")
+}
+
 // The owner's OWN row must still not describe the daemon host (#3065 review).
 //
 // Reflective rather than a list of field assertions, and that is the point: the
@@ -217,6 +282,10 @@ func TestSandboxSafeInstanceData_WithholdsEverythingNotExplicitlyAllowed(t *test
 		Prompt:                   "the operator's prompt text",
 		PendingHandoffMission:    "mission",
 		Tabs:                     []session.TabData{{Name: "shell"}},
+		Attention: &session.Attention{
+			Reason: "pick A or B", SetAt: time.Unix(80, 0).UTC(), Origin: session.AttentionOriginDialogHold,
+			SeenIdle: true, IdleSince: time.Unix(85, 0).UTC(),
+		},
 	}
 	full.Worktree.RepoPath = "/home/operator/private/repo"
 	full.Worktree.WorktreePath = "/home/operator/private/repo/.af/worktrees/mine"
@@ -255,4 +324,31 @@ func TestSandboxSafeInstanceData_WithholdsEverythingNotExplicitlyAllowed(t *test
 	assert.Nil(t, got.LostRestoreFailure, "restore errors can carry host paths and stay outside sandbox snapshots")
 	assert.Empty(t, got.Path, "the host's absolute repo root is the field this projection exists for")
 	assert.Empty(t, got.Worktree.WorktreePath, "the worktree carries host paths too, so the whole struct is withheld")
+	assert.Nil(t, got.Attention, "the SHARED projection also serves sibling rows: another session's attention request is never readable through a sandbox credential")
+
+	// The credential's OWN row is the one exception, and only for Attention.
+	// Deliberate, per the owner decision in effect since 2026-12-10: sandboxes get
+	// local-agent parity, and identity binding is the only sandbox-specific rule.
+	// A local agent reads its own request; a sandbox agent needs the same read to
+	// send the keyed clear the daemon requires (#8503) — set_at names the request
+	// it observed. Only Reason and SetAt cross: Origin, SeenIdle and IdleSince are
+	// daemon bookkeeping the clear does not need.
+	ownAllowed := map[string]bool{"Attention": true}
+	for k := range allowed {
+		ownAllowed[k] = true
+	}
+	own := sandboxSafeOwnInstanceData(full)
+	ov := reflect.ValueOf(own)
+	var ownLeaked []string
+	for i := 0; i < typ.NumField(); i++ {
+		if name := typ.Field(i).Name; !ownAllowed[name] && !ov.Field(i).IsZero() {
+			ownLeaked = append(ownLeaked, name)
+		}
+	}
+	assert.Emptyf(t, ownLeaked, "sandboxSafeOwnInstanceData passed through %v beyond the shared allow-list plus Attention", ownLeaked)
+	require.NotNil(t, own.Attention, "the caller's own request must be readable, or `attention --self --clear` cannot name it")
+	assert.Equal(t, session.Attention{Reason: "pick A or B", SetAt: time.Unix(80, 0).UTC()}, *own.Attention,
+		"only the reason and the set_at key cross; origin and the idle bookkeeping stay daemon-side")
+	assert.NotSame(t, full.Attention, own.Attention, "the projection must not alias the manager's row")
+	assert.Nil(t, sandboxSafeOwnInstanceData(session.InstanceData{ID: "sess-a"}).Attention, "no request, no attention")
 }

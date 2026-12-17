@@ -545,6 +545,11 @@ func TestSandboxScope_ResponsesDoNotDependOnCallerInputMembership(t *testing.T) 
 		// guess is normalized — the same state-masquerading-as-guess the
 		// task reset above exists to prevent.
 		resetMailboxes(t, f.mgr)
+		// So is the caller's attention request, now that its own snapshot row
+		// carries it: a SetAttention case's reason (a guess) would otherwise
+		// come back in every later Snapshot case. Zero time is the session
+		// layer's clear-anything primitive, reachable here and not over the wire.
+		f.me.ClearAttention(time.Time{})
 	}
 
 	routes := make([]string, 0, len(requestTypes))
@@ -766,6 +771,14 @@ func TestSandboxStringFieldsAreAllClassified(t *testing.T) {
 	fill(reflect.ValueOf(&inst).Elem())
 	check(sandboxSafeInstanceData(inst), instT)
 	assert.Empty(t, sandboxSafeInstanceData(inst).Program, "Program is caller-supplied text the sandbox does not need back: omitted")
+	// The caller's own row adds its attention request: measure what crosses there.
+	var attn session.Attention
+	fill(reflect.ValueOf(&attn).Elem())
+	attn.SetAt = time.Unix(1, 0)
+	inst.Attention = &attn
+	ownAttn := sandboxSafeOwnInstanceData(inst).Attention
+	require.NotNil(t, ownAttn)
+	check(*ownAttn, reflect.TypeFor[session.Attention]())
 	var tk task.Task
 	fill(reflect.ValueOf(&tk).Elem())
 	check(sandboxSafeTask(tk), taskT)

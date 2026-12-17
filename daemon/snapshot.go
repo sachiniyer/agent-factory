@@ -605,7 +605,7 @@ func (s *controlServer) snapshot(ctx context.Context, req SnapshotRequest, resp 
 	}
 	alarms := s.deliveryAlarms(req.RepoID)
 	if isSandbox {
-		instances = projectRowsForSandbox(instances, sandboxProjectID, sandboxProjectErr == nil)
+		instances = projectRowsForSandbox(instances, sandboxProjectID, sandboxOwnerID, sandboxProjectErr == nil)
 		resp.Caller = sandboxOwnerID
 		if sandboxProjectErr != nil {
 			// The owner is not a committed session. If a still-provisioning
@@ -619,7 +619,7 @@ func (s *controlServer) snapshot(ctx context.Context, req SnapshotRequest, resp 
 			// pending row was captured under the same lock that judged the
 			// committed set, so gone is decided from one consistent view.
 			if pendingCallerRow.ID != "" {
-				instances = []session.InstanceData{sandboxSafeInstanceData(pendingCallerRow)}
+				instances = []session.InstanceData{sandboxSafeOwnInstanceData(pendingCallerRow)}
 			} else {
 				resp.CallerGone = true
 			}
@@ -676,15 +676,20 @@ func (s *controlServer) snapshot(ctx context.Context, req SnapshotRequest, resp 
 }
 
 // projectRowsForSandbox projects the rows of the caller's project (already
-// filtered to it by repo) through the sandbox-safe projection. With no known
-// project it returns an EMPTY slice, never the input: the direction a bug here
-// should fail in.
-func projectRowsForSandbox(instances []session.InstanceData, projectID string, known bool) []session.InstanceData {
+// filtered to it by repo) through the sandbox-safe projection. The caller's own
+// row (owner) gets the own-row projection, which adds its attention request; a
+// sibling's row never does. With no known project it returns an EMPTY slice,
+// never the input: the direction a bug here should fail in.
+func projectRowsForSandbox(instances []session.InstanceData, projectID, owner string, known bool) []session.InstanceData {
 	out := make([]session.InstanceData, 0, len(instances))
 	if !known || projectID == "" {
 		return out
 	}
 	for _, d := range instances {
+		if owner != "" && d.ID == owner {
+			out = append(out, sandboxSafeOwnInstanceData(d))
+			continue
+		}
 		out = append(out, sandboxSafeInstanceData(d))
 	}
 	return out
@@ -699,10 +704,40 @@ func onlyOwnedBySandbox(instances []session.InstanceData, owner string) []sessio
 	owned := make([]session.InstanceData, 0, 1)
 	for _, d := range instances {
 		if d.ID != "" && d.ID == owner {
-			owned = append(owned, sandboxSafeInstanceData(d))
+			owned = append(owned, sandboxSafeOwnInstanceData(d))
 		}
 	}
 	return owned
+}
+
+// sandboxSafeOwnInstanceData is sandboxSafeInstanceData for the ONE row the
+// credential is bound to: the shared projection plus that session's own attention
+// request, reduced to sandboxSafeAttention. A sibling row in the same project
+// stays on sandboxSafeInstanceData and carries no attention at all.
+//
+// Why the caller's own request is readable: sandboxes get local-agent parity, and
+// identity binding is the only sandbox-specific rule (owner decision, in effect
+// since 2026-12-10). A local agent reads its own row's request; a sandbox agent
+// needs the same read to dismiss it, because a clear must name the request it
+// observed (set_at) — the daemon rejects an unkeyed one (#8503) — and without the
+// key `af sessions attention --self --clear` could never succeed in a sandbox.
+func sandboxSafeOwnInstanceData(d session.InstanceData) session.InstanceData {
+	out := sandboxSafeInstanceData(d)
+	out.Attention = sandboxSafeAttention(d.Attention)
+	return out
+}
+
+// sandboxSafeAttention keeps what the caller needs to see and dismiss its own
+// request: the reason (caller text — the agent's own words, an `af ask` question
+// put to it, or a dialog-hold notice composed from a closed kind and a size) and
+// set_at, the key a keyed clear names. Origin, SeenIdle and IdleSince are the
+// daemon's bookkeeping about who owns the request and when it may be answered;
+// the clear needs none of them, so they are withheld, default-deny like the row.
+func sandboxSafeAttention(a *session.Attention) *session.Attention {
+	if a == nil || a.SetAt.IsZero() {
+		return nil
+	}
+	return &session.Attention{Reason: a.Reason, SetAt: a.SetAt}
 }
 
 // sandboxSafeInstanceData projects one session row down to what a sandbox may
