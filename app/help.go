@@ -365,7 +365,7 @@ func (h helpTypeGeneral) toContentWidth(contentWidth int) string {
 			{helpKey(keys.KeyLimitRetry), "Retry a usage limit or inspected handoff"},
 			{helpKey(keys.KeyDismissAttention), "Dismiss attention · questions stay open"},
 			{helpKey(keys.KeyAnswerQuestion), "Answer the agent's question"},
-			{helpKey(keys.KeyProposal), "Proposal · start, attach or detach"},
+			{helpKey(keys.KeyProposal), "Start or attach a proposal"},
 			{navKeys, "Select a session"},
 			{helpKey(keys.KeyEnter), "Type in the pane · all keys go to that pane"},
 			{helpKey(keys.KeyExitInteractive), "Return to navigation"},

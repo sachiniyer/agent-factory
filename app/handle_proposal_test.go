@@ -80,6 +80,8 @@ func runProposalCmd(t *testing.T, h *home, cmd tea.Cmd) {
 
 func TestProposalPickerAttachesBySessionAndBriefsTheAgent(t *testing.T) {
 	h := newTestHome(t)
+	// An unsized test home squeezes every overlay row to "…".
+	resizeHome(h, 160, 48)
 	inst := proposalRowInstance(t, "worker")
 	h.store.AddInstance(inst)
 	h.sidebar.SetSelectedInstance(0)
@@ -103,6 +105,8 @@ func TestProposalPickerAttachesBySessionAndBriefsTheAgent(t *testing.T) {
 
 func TestProposalPickerStartsANamedProposal(t *testing.T) {
 	h := newTestHome(t)
+	// An unsized test home squeezes every overlay row to "…".
+	resizeHome(h, 160, 48)
 	inst := proposalRowInstance(t, "worker")
 	h.store.AddInstance(inst)
 	h.sidebar.SetSelectedInstance(0)
@@ -136,6 +140,8 @@ func TestProposalPickerStartsANamedProposal(t *testing.T) {
 
 func TestProposalPickerDetachesAnAttachedSession(t *testing.T) {
 	h := newTestHome(t)
+	// An unsized test home squeezes every overlay row to "…".
+	resizeHome(h, 160, 48)
 	inst := proposalRowInstance(t, "worker")
 	h.store.AddInstance(inst)
 	h.sidebar.SetSelectedInstance(0)
@@ -163,6 +169,8 @@ func TestProposalPickerDetachesAnAttachedSession(t *testing.T) {
 
 func TestProposalPickerEscSendsNothing(t *testing.T) {
 	h := newTestHome(t)
+	// An unsized test home squeezes every overlay row to "…".
+	resizeHome(h, 160, 48)
 	h.store.AddInstance(proposalRowInstance(t, "worker"))
 	h.sidebar.SetSelectedInstance(0)
 	seams := stubProposalSeams(t, []proposal.Summary{{Slug: "auth"}})
@@ -178,6 +186,8 @@ func TestProposalPickerEscSendsNothing(t *testing.T) {
 
 func TestProposalRefusalIsReported(t *testing.T) {
 	h := newTestHome(t)
+	// An unsized test home squeezes every overlay row to "…".
+	resizeHome(h, 160, 48)
 	h.store.AddInstance(proposalRowInstance(t, "worker"))
 	h.sidebar.SetSelectedInstance(0)
 	stubProposalSeams(t, []proposal.Summary{{Slug: "auth"}})
@@ -194,6 +204,8 @@ func TestProposalRefusalIsReported(t *testing.T) {
 
 func TestProposalLoadDroppedAfterTheCursorMoved(t *testing.T) {
 	h := newTestHome(t)
+	// An unsized test home squeezes every overlay row to "…".
+	resizeHome(h, 160, 48)
 	h.store.AddInstance(proposalRowInstance(t, "worker"))
 	h.sidebar.SetSelectedInstance(0)
 	stubProposalSeams(t, nil)
