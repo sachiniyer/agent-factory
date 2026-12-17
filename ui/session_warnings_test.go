@@ -128,7 +128,7 @@ func TestTabbedWindowSizesLiveViewUnderTheBanner(t *testing.T) {
 	out := paneANSI.ReplaceAllString(w.String(), "")
 	assert.Contains(t, out, "⚠ "+session.SetupHookFailedPrefix)
 	assert.Contains(t, out, "LIVE")
-	want := 12 - len(warningBanner(inst, 40, 12))
+	want := 12 - len(warningBanner(inst, 40, 12, false))
 	require.Len(t, fake.resizes, 2)
 	assert.Equal(t, [2]int{40, want}, fake.resizes[1])
 
@@ -172,10 +172,10 @@ func TestWarningBannerLeavesAContentRow(t *testing.T) {
 		CallbackUnavailable: strings.Repeat("long reason ", 20),
 		SetupHookFailed:     "entry 1 failed",
 	})
-	assert.Len(t, warningBanner(inst, 30, 4), 3)
-	assert.Empty(t, warningBanner(inst, 30, 1))
-	assert.Empty(t, warningBanner(inst, 2, 10))
-	full := warningBanner(inst, 30, 100)
+	assert.Len(t, warningBanner(inst, 30, 4, false), 3)
+	assert.Empty(t, warningBanner(inst, 30, 1, false))
+	assert.Empty(t, warningBanner(inst, 2, 10, false))
+	full := warningBanner(inst, 30, 100, false)
 	assert.Equal(t, "", full[len(full)-1], "a blank row sets the content apart")
 }
 

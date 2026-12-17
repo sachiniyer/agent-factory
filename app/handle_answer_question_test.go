@@ -7,6 +7,7 @@ import (
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/sachiniyer/agent-factory/daemon"
@@ -319,4 +320,76 @@ func TestQuestionLoadIsFencedByProjectAndSelection(t *testing.T) {
 		_, _ = h.Update(loaded)
 		require.Equal(t, stateAnswerQuestion, h.state)
 	})
+}
+
+// TestPaneQuestionBannerAdvertisesTheKeyOnlyForTheCursorTargetSession is the
+// #8448 PR 3 wrong-target fix for the pane question banner. The pane banner
+// renders its effective instance's open question and used to advertise
+// `i answer` for whatever session the pane showed, but the answer key resolves
+// its target from the sidebar cursor (RowVerbTarget) — a different session
+// whenever the cursor is not on the pane's session. So a multi-pane workspace
+// could advertise the key for one asker's question while `i` opened the answer
+// form for another session's question. The banner now advertises the key only
+// when the pane's effective instance is the cursor's session; the
+// `? <question>` row itself is unchanged.
+//
+// This builds the divergent state with production mechanisms only: `s`'s
+// open-pane path (openTestPane) commits a pane to asker; opening a second pane
+// moves the focus/preview owner off it, so a later cursor move leaves the
+// asker pane committed to asker while the cursor rests on another session.
+// The asker pane's banner is then rendered through the real View() path that
+// wires SetAnswerTarget to RowVerbTarget.
+func TestPaneQuestionBannerAdvertisesTheKeyOnlyForTheCursorTargetSession(t *testing.T) {
+	h := newTestHome(t)
+	asker := questionRowInstance(t, "asker", "q-1")
+	bystander := instanceWithFakeBackend(t, "bystander")
+	third := instanceWithFakeBackend(t, "third")
+	for _, inst := range []*session.Instance{asker, bystander, third} {
+		h.store.AddInstance(inst)
+	}
+	h.sidebar.SetSelectedInstance(0) // asker
+	_ = h.selectionChanged()
+	resizeHome(h, 200, 40)
+
+	askerPane := openTestPane(t, h, asker, 0)
+	require.Same(t, asker, askerPane.Instance(), "precondition: asker's pane is committed to asker")
+	askerWin := h.paneWindows[askerPane.ID()]
+	require.NotNil(t, askerWin)
+	askerBanner := func() string {
+		// View() wires SetAnswerTarget(RowVerbTarget) into each pane, then the
+		// window's own View() re-renders the banner against the synced target.
+		_ = h.View()
+		return askerWin.View()
+	}
+
+	// Cursor on asker: the pane's session IS the key's target, so the banner
+	// advertises the key beside the question.
+	assert.Contains(t, askerBanner(), "Which DB? · i answer",
+		"the banner advertises the key when the cursor targets the pane's session")
+
+	// Open a second pane (bystander) so the preview owner is no longer asker's
+	// pane, then move the cursor onto third. asker's pane stays committed to
+	// asker — the multi-pane divergence — while the key targets third.
+	openTestPane(t, h, bystander, 0)
+	h.sidebar.SetSelectedInstance(2) // third
+	_ = h.selectionChanged()
+	require.False(t, h.paneIsPreviewing(askerPane),
+		"precondition: asker's pane is committed, not previewing")
+	require.Same(t, asker, askerPane.Instance(),
+		"precondition: the committed binding is still asker")
+	require.Same(t, third, h.sidebar.RowVerbTarget(),
+		"precondition: the key targets third, not asker")
+
+	banner := askerBanner()
+	assert.Contains(t, banner, "Which DB?",
+		"the question row stays even when the key targets another session")
+	assert.NotContains(t, banner, "i answer",
+		"the banner never advertises a key whose target is not this pane's session")
+
+	// The gate is dynamic: steering the cursor back onto asker re-advertises
+	// the key — the banner tracks the cursor's target, not a one-shot drop.
+	h.sidebar.SetSelectedInstance(0) // asker
+	_ = h.selectionChanged()
+	assert.Contains(t, askerBanner(), "Which DB? · i answer",
+		"the banner re-advertises the key when the cursor targets the pane again")
 }
