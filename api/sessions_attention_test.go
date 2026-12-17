@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os/exec"
 	"testing"
@@ -9,6 +10,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/sachiniyer/agent-factory/apiclient"
 	"github.com/sachiniyer/agent-factory/daemon"
 	"github.com/sachiniyer/agent-factory/session"
 )
@@ -62,32 +64,58 @@ func TestSessionsAttention_ScopesTheTitleLikeOtherRoutedVerbs(t *testing.T) {
 		"a remote titled clear is keyed the same way")
 }
 
-// --self --clear names the request the caller's own row showed, read from the
-// resolved session's attention. The credential-bound row is authoritative for a
-// sandbox caller (tmux is never consulted), so the key it carries is what the
-// keyed clear dispatches.
+// --self --clear in a sandbox, over the wire: the CLI holds only a sandbox
+// credential, resolves itself from the Snapshot the daemon serves it, and sends
+// the set_at its own row carries. Nothing is stubbed between the CLI and the
+// HTTP plane — the caller row is read through the real credential-bound
+// resolution, and the server answers with what the daemon's own-row projection
+// emits (reason and set_at only; a sibling row carries no attention).
+// daemon.TestSandboxReadsOnlyItsOwnAttentionAndClearsItKeyed pins that the real
+// projection serves exactly that, and that the key clears the request.
 func TestSessionsAttentionClear_SelfSendsKeyedSetAt(t *testing.T) {
+	srv, url := newScopeServer(t)
 	t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
-	t.Setenv("AF_DAEMON_TOKEN", "tok")
-	setAt := time.Unix(1_000, 0).UTC()
-	stubCallerSession(t, func(context.Context) (session.InstanceData, bool, error) {
-		return session.InstanceData{
-			ID: "sess-1", Title: "mine",
-			Attention: &session.Attention{SetAt: setAt},
-		}, true, nil
-	})
+	oldURL, oldTok, oldRepo := apiclient.FlagDaemonURL, apiclient.FlagDaemonToken, repoFlag
+	apiclient.FlagDaemonURL, apiclient.FlagDaemonToken = url, "sandbox-secret"
+	t.Cleanup(func() { apiclient.FlagDaemonURL, apiclient.FlagDaemonToken, repoFlag = oldURL, oldTok, oldRepo })
+	repoFlag = ""
 	stubCurrentTmuxName(t, func() (string, error) {
 		return "", errors.New("the credential-bound row is authoritative; tmux is never consulted")
 	})
+	setAt := time.Date(2026, 12, 17, 9, 30, 0, 123456789, time.UTC)
+	srv.mu.Lock()
+	srv.meAttention = &session.Attention{Reason: "pick A or B", SetAt: setAt}
+	srv.mu.Unlock()
 
-	reqs := stubSetAttention(t)
 	require.NoError(t, runWithFlags(t, newSessionsAttentionCmd(), map[string]string{"self": "true", "clear": "true"}))
-	require.Len(t, *reqs, 1)
-	require.Equal(t, "sess-1", (*reqs)[0].ID)
-	require.True(t, (*reqs)[0].Clear)
-	require.Equal(t, setAt.Format(time.RFC3339Nano), (*reqs)[0].SetAt,
-		"--self --clear must name the request the row showed — the keyed clear the web chip × and TUI `!` share")
-	require.Empty(t, (*reqs)[0].Reason, "a dismiss never raises — it sends no reason")
+	srv.mu.Lock()
+	defer srv.mu.Unlock()
+	require.Empty(t, srv.refused, "the keyed clear must use only routes a sandbox credential is admitted to")
+	require.Contains(t, srv.seen, "/v1/Snapshot", "the key comes from the credential-bound row the daemon served")
+	var sent daemon.SetAttentionRequest
+	require.NoError(t, json.Unmarshal(srv.bodies["/v1/SetAttention"], &sent), "body: %s", srv.bodies["/v1/SetAttention"])
+	require.Equal(t, "me-id", sent.ID)
+	require.True(t, sent.Clear)
+	require.Equal(t, setAt.Format(time.RFC3339Nano), sent.SetAt,
+		"--self --clear must name the request its own row showed — the keyed clear the web chip × and TUI `!` share")
+	require.Empty(t, sent.Reason, "a dismiss never raises — it sends no reason")
+}
+
+// A sandbox reads no sibling's request, so a titled clear of a sibling has no key
+// to send: it declines at the CLI and dispatches nothing the daemon would refuse.
+func TestSessionsAttentionClear_SandboxCannotKeyASiblingsRequest(t *testing.T) {
+	srv, url := newScopeServer(t)
+	t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
+	oldURL, oldTok, oldRepo := apiclient.FlagDaemonURL, apiclient.FlagDaemonToken, repoFlag
+	apiclient.FlagDaemonURL, apiclient.FlagDaemonToken = url, "sandbox-secret"
+	t.Cleanup(func() { apiclient.FlagDaemonURL, apiclient.FlagDaemonToken, repoFlag = oldURL, oldTok, oldRepo })
+	repoFlag = ""
+
+	err := runWithFlags(t, newSessionsAttentionCmd(), map[string]string{"clear": "true"}, "peer")
+	require.ErrorContains(t, err, "not asking for attention")
+	srv.mu.Lock()
+	defer srv.mu.Unlock()
+	require.NotContains(t, srv.seen, "/v1/SetAttention")
 }
 
 // --self --clear on a session that is not asking declines at the CLI rather than

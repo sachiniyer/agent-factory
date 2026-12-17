@@ -36,6 +36,9 @@ type scopeServer struct {
 	// operator: the credential is an operator token — every route admitted, and a
 	// Snapshot that names no caller.
 	operator bool
+	// meAttention is the caller's own request as the daemon's own-row projection
+	// (sandboxSafeOwnInstanceData) serves it; sibling rows never carry one.
+	meAttention *session.Attention
 }
 
 func newScopeServer(t *testing.T) (*scopeServer, string) {
@@ -68,7 +71,9 @@ func newScopeServer(t *testing.T) (*scopeServer, string) {
 			_ = apiproto.WriteEnvelope(w, apiproto.Failure("unauthorized"))
 			return
 		}
-		me := session.InstanceData{ID: "me-id", Title: "me"}
+		s.mu.Lock()
+		me := session.InstanceData{ID: "me-id", Title: "me", Attention: s.meAttention}
+		s.mu.Unlock()
 		peer := session.InstanceData{ID: "peer-id", Title: "peer"}
 		var data any
 		switch r.URL.Path {
