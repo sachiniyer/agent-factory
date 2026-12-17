@@ -128,29 +128,54 @@ func TestTaskPaneUnconfirmedEditIsNotCalledUnsaved(t *testing.T) {
 	assert.NotContains(t, row, "· unsaved")
 }
 
+// TestTaskPaneEditFormMarksDraft checks the form's two surfaces. The title
+// carries the marker, and so does the action row: that row is the one footer
+// row a windowed form pins, so the marker must stay there at every stop and
+// size, including the 34-column minimum, where it keeps the toggle state too.
 func TestTaskPaneEditFormMarksDraft(t *testing.T) {
 	base := cronEditTask(t)
-	for _, width := range []int{80, 34} {
-		tp := newUnsavedTestPane(t, []task.Task{base})
-		tp.SetSize(width, 40)
-		tp.EnterEditSelected()
-		tp.focusIndex = taskFocusTrigger // a selector stop, where x toggles
-		tp.updateEditFocus()
+	watch := base
+	watch.ID = "w1"
+	watch.CronExpr = ""
+	watch.WatchCmd = "tail -f log"
+	type size struct{ w, h int }
+	for _, tsk := range []task.Task{base, watch} {
+		for _, sz := range []size{{80, 40}, {52, 12}, {34, 10}} {
+			for stop := 0; stop < taskFocusCount; stop++ {
+				tp := newUnsavedTestPane(t, []task.Task{tsk})
+				tp.SetSize(sz.w, sz.h)
+				tp.EnterEditSelected()
+				tp.focusIndex = taskFocusTrigger // a selector stop, where x toggles
+				tp.updateEditFocus()
+				pressTaskKey(tp, "x")
+				tp.focusIndex = stop
+				tp.updateEditFocus()
 
-		clean := tp.String()
-		assert.NotContains(t, clean, taskUnsavedLabel,
-			"width %d: a clean form carries no marker:\n%s", width, clean)
-
-		pressTaskKey(tp, "x")
-		out := tp.String()
-		lines := strings.Split(out, "\n")
-		require.NotEmpty(t, lines)
-		assert.Contains(t, lines[0], "Edit task "+base.ID+" · unsaved",
-			"width %d: the title names the draft:\n%s", width, out)
-		footer := lines[len(lines)-2]
-		assert.True(t, strings.HasPrefix(strings.TrimSpace(xansi.Strip(footer)), taskUnsavedLabel+" · "),
-			"width %d: the footer leads with the marker, so it survives clipping: %q", width, footer)
+				out := tp.String()
+				lines := strings.Split(out, "\n")
+				footer := strings.TrimSpace(xansi.Strip(lines[len(lines)-1]))
+				assert.True(t, strings.HasPrefix(footer, taskUnsavedLabel+" · "),
+					"%s %dx%d stop %d: the pinned footer leads with the marker: %q", tsk.ID, sz.w, sz.h, stop, footer)
+				if !tp.textFocusStop() {
+					assert.Contains(t, footer, "[✗]",
+						"%s %dx%d stop %d: the marker never pushes out the toggle state: %q", tsk.ID, sz.w, sz.h, stop, footer)
+					assert.Contains(t, footer, "esc", "%s %dx%d stop %d: esc stays", tsk.ID, sz.w, sz.h, stop)
+				}
+				if sz.h == 40 {
+					assert.Contains(t, out, "Edit task "+tsk.ID+" · unsaved",
+						"%s stop %d: the title names the draft:\n%s", tsk.ID, stop, out)
+				}
+			}
+		}
 	}
+}
+
+func TestTaskPaneEditFormCleanCarriesNoMarker(t *testing.T) {
+	tp := newUnsavedTestPane(t, []task.Task{cronEditTask(t)})
+	tp.EnterEditSelected()
+	tp.focusIndex = taskFocusTrigger
+	tp.updateEditFocus()
+	assert.NotContains(t, tp.String(), taskUnsavedLabel)
 }
 
 func TestTaskPaneEditFormCreateCarriesNoMarker(t *testing.T) {

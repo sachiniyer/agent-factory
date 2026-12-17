@@ -55,15 +55,18 @@ func (s *TaskPane) selectedDraftLabel() string {
 }
 
 // withDraftTiers prefixes every footer tier with the selected row's draft
-// label, so the marker survives at whichever width the footer settles on. The
-// marker leads rather than trails because fitLine clips the tail.
-func (s *TaskPane) withDraftTiers(tiers []string) []string {
+// label. It goes on the edit form's action row, the one footer row the windowed
+// form pins, so the marker stays visible when the title has scrolled away. It
+// leads rather than trails because fitLine clips the tail. The fallbacks are
+// shorter rows, also prefixed, for a width at which no full tier fits with the
+// marker; the marker-only row is the last resort.
+func (s *TaskPane) withDraftTiers(tiers []string, fallbacks ...string) []string {
 	label := s.selectedDraftLabel()
 	if label == "" {
 		return tiers
 	}
-	out := make([]string, 0, len(tiers)+1)
-	for _, tier := range tiers {
+	out := make([]string, 0, len(tiers)+len(fallbacks)+1)
+	for _, tier := range append(append([]string(nil), tiers...), fallbacks...) {
 		out = append(out, label+" · "+tier)
 	}
 	return append(out, label)
