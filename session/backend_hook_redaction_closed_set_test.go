@@ -317,7 +317,7 @@ func TestHookRunnerScrubsInjectedValuesFromCapturedOutput(t *testing.T) {
 		`echo '{"error":"provider rejected `+secret+`"}'`+"\n"+
 		`echo 'quota trace `+secret+` again' >&2`+"\n"), 0o700))
 
-	out, _, err := runHookScriptWithResolvedEnvironment(time.Minute, script, "", nil, nil,
+	out, _, err := runHookScriptWithResolvedEnvironment(time.Minute, true, script, "", nil, nil,
 		[]remoteenv.Var{{Entry: remoteenv.Entry{Name: "PROVIDER_TOKEN", Source: remoteenv.SourceFile}, Value: secret}})
 	require.NoError(t, err)
 
@@ -339,7 +339,7 @@ func TestHookRunnerScrubsInjectedValuesFromCapturedOutput(t *testing.T) {
 	epScript := filepath.Join(t.TempDir(), "endpoint.sh")
 	require.NoError(t, os.WriteFile(epScript, []byte("#!/bin/sh\n"+
 		`echo '{"url":"http://`+port+`","token":"t"}'`+"\n"), 0o700))
-	epOut, _, err := runHookScriptWithResolvedEnvironment(time.Minute, epScript, "", nil, nil,
+	epOut, _, err := runHookScriptWithResolvedEnvironment(time.Minute, true, epScript, "", nil, nil,
 		[]remoteenv.Var{{Entry: remoteenv.Entry{Name: "PORT"}, Value: "8080"}})
 	require.NoError(t, err)
 	endpoint, sawJSON, violation := parseHookEndpoint(string(epOut.Stdout))

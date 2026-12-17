@@ -143,7 +143,7 @@ func (i *Instance) claimHostWake(ctx context.Context, forKill bool) (context.Con
 func (i *Instance) runHostResume(ctx context.Context, wake *hostWake, resumeCmd string) error {
 	defer close(wake.scriptDone)
 	agent, selectors, passthrough, injected, slug := i.hookRunFacts()
-	out, proc, err := runHookScriptUnder(ctx, hookResumeTimeout, resumeCmd,
+	out, proc, err := runHookScriptUnder(ctx, hookResumeTimeout, true, resumeCmd,
 		agent, selectors, passthrough, injected, "--name", slug)
 	if err == nil {
 		i.setHostWakeFailure("")
