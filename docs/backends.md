@@ -1724,8 +1724,8 @@ config, so the host's own login is neither read nor replaced.
   session's committed refresh, or the daemon's own refresh of a claude or codex
   login — it is pushed into this scope. A pull commit is
   gated twice before it can land: the pulled file must look like a refresh of
-  that account — it must parse as the agent's format and carry the same
-  identity fields as the registry copy, so garbage or another account's token
+  that account — it must parse as the agent's format and name the same account
+  as the registry copy, so garbage or a credential that names another account
   is refused, logged, and never reaches a sibling session (devin's file, in which
   nothing rotates, must decode to the registry copy exactly: every optional key
   its format defines redirects the key or devin's updater, so an added one is
