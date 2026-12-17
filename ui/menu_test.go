@@ -776,6 +776,10 @@ func TestMenuPaneHintsFollowFocus(t *testing.T) {
 	local := readyUIInstance()
 	m := NewMenu()
 	m.SetInstance(local)
+	// The pane-focus `s` gate follows the STORE's selected instance
+	// (SetOpenPaneTarget), not the row-target above; in the coherent case this
+	// test models they are the same instance.
+	m.SetOpenPaneTarget(local)
 
 	has := func(want keys.KeyName) bool {
 		for _, k := range m.options {
@@ -813,6 +817,83 @@ func TestMenuPaneHintsFollowFocus(t *testing.T) {
 	m.SetSplitPaneAvailable(true)
 	if !has(keys.KeySplitPane) {
 		t.Errorf("a focused pane must advertise keep preview while a preview can be committed; options=%v", m.options)
+	}
+}
+
+// TestMenuPaneFocusOpenPaneGatesOnSelection pins the footer-honesty fix for
+// the pane-focus context. `s` (open pane) resolves the store's selected
+// instance regardless of which region holds focus (handleOpenPane in
+// app/handle_panes.go), so a focused pane alone does NOT make it live: on cold
+// start the auto-opened pane never selects a sidebar row (#1099), leaving the
+// selection nil and `s` to refuse "No session under the cursor". Per the #2935
+// doctrine the bar must not advertise a key that cannot fire from the state it
+// is shown in. The pane-focus footer therefore gates `s` on the STORE's
+// selection (fed via SetOpenPaneTarget — what handleOpenPane resolves — NOT the
+// tree's row-scoped m.instance) so live and lost/dead selections offer `s`; a
+// nil selection and an archived selection (whose pane surface is gone) do not.
+// Enter/o/x act on the focused pane's OWN binding and stay advertised
+// unconditionally — they degrade honestly even with no selection.
+func TestMenuPaneFocusOpenPaneGatesOnSelection(t *testing.T) {
+	has := func(m *Menu, want keys.KeyName) bool {
+		for _, k := range m.options {
+			if k == want {
+				return true
+			}
+		}
+		return false
+	}
+
+	// Cold-start shape: pane focused, no selection at all (the cursor rests on
+	// the Instances header by design — launch never auto-selects a row).
+	m := NewMenu()
+	m.SetFocusRegion(layout.PaneRegion(7))
+	if has(m, keys.KeyOpenPane) {
+		t.Errorf("pane focus with no selection must NOT advertise `s` — handleOpenPane refuses with no instance; options=%v", m.options)
+	}
+	if !has(m, keys.KeyEnter) || !has(m, keys.KeyAttach) || !has(m, keys.KeyHidePane) {
+		t.Errorf("pane focus with no selection must keep Enter/o/x — they act on the focused pane, not the selection; options=%v", m.options)
+	}
+
+	// A live selection resolves `s` → advertise it, even when the tree's
+	// row-scoped target (m.instance) is nil. That is the header case the review
+	// on this PR caught: cursor moves onto a section header, RowVerbTarget
+	// returns nil for a live binding, but the store keeps the selection and `s`
+	// still opens it. The gate must follow the store selection — not the row
+	// target — or ordinary navigation hides a working affordance.
+	m.SetInstance(nil)
+	m.SetOpenPaneTarget(readyUIInstance())
+	if !has(m, keys.KeyOpenPane) {
+		t.Errorf("pane focus with a live selection but a nil row target must still advertise `s`; options=%v", m.options)
+	}
+
+	// An archived selection cannot hold a pane (pruneDeadPanes reaps it) and
+	// handleOpenPane refuses it — must NOT advertise `s`, mirroring the
+	// instance-row resting menu.
+	archived := &session.Instance{ID: "archived-id"}
+	archived.SetStatusForTest(session.Archived)
+	m.SetOpenPaneTarget(archived)
+	if has(m, keys.KeyOpenPane) {
+		t.Errorf("pane focus with an archived selection must NOT advertise `s` — its pane surface is gone; options=%v", m.options)
+	}
+	if !has(m, keys.KeyEnter) || !has(m, keys.KeyAttach) || !has(m, keys.KeyHidePane) {
+		t.Errorf("pane focus with an archived selection must still keep Enter/o/x; options=%v", m.options)
+	}
+
+	// A lost/dead resting selection keeps its fallback pane surface, so `s`
+	// works there and the footer must say so (#5260) — for both focus contexts.
+	for _, status := range []session.Status{session.Lost, session.Dead} {
+		resting := &session.Instance{ID: "resting-id"}
+		resting.SetStatusForTest(status)
+		m.SetOpenPaneTarget(resting)
+		if !has(m, keys.KeyOpenPane) {
+			t.Errorf("pane focus with a %v selection must advertise `s` — its fallback pane still renders; options=%v", status, m.options)
+		}
+	}
+
+	// Clearing the selection again drops `s` — the gate is live, not latched.
+	m.SetOpenPaneTarget(nil)
+	if has(m, keys.KeyOpenPane) {
+		t.Errorf("pane focus must drop `s` again once the selection clears; options=%v", m.options)
 	}
 }
 
@@ -865,6 +946,9 @@ func TestMenuProjectsFocusFooterIsHonest(t *testing.T) {
 func TestMenuNarrowPaneFocusDoesNotShowHideWithoutOpen(t *testing.T) {
 	m := NewMenu()
 	m.SetInstance(readyUIInstance())
+	// A live selection is in scope (the pane-focus `s` gate reads it), so the
+	// recovery/open action stays advertised alongside `x hide pane`.
+	m.SetOpenPaneTarget(readyUIInstance())
 	m.SetFocusRegion(layout.PaneRegion(7))
 	m.SetSize(80, 1)
 

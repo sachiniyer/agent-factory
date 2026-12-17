@@ -31,7 +31,21 @@ func (m *home) syncFocus() {
 		m.store.TouchOpenPane(p)
 		m.lastFocusedPaneID = p.ID()
 	}
-	m.menu.SetFocusRegion(active)
+	// A fallback relayout (terminal too small) clears m.visiblePanes WITHOUT
+	// rebuilding the ring, so the ring can stay Active on a pane region whose
+	// pane no longer exists. Reporting that region to the menu would advertise
+	// the pane verb set — `s`/Enter/`o`/`x` — for a pane that is not there, and
+	// Enter falls through to sidebar selection semantics instead of acting on
+	// the focused pane (handlePaneFocusKey bails on a nil focusedOpenPane).
+	// That is the same footer-lie class as #2935. Re-home the MENU's focus
+	// region to the tree so the footer degrades honestly (the ring itself is
+	// untouched — key routing is unaffected, only the hints change), matching
+	// the tree footer the user effectively has while no pane can draw.
+	menuRegion := active
+	if layout.IsPaneRegion(active) && m.focusedOpenPane() == nil {
+		menuRegion = layout.RegionTree
+	}
+	m.menu.SetFocusRegion(menuRegion)
 	m.syncSplitPaneHint()
 	m.syncScrollHint()
 	// ←/→ move focus between VISIBLE panes, and focusAdjacentPane returns early

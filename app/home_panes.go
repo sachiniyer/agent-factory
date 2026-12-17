@@ -99,6 +99,13 @@ func (m *home) selectionChangedCmds() (tea.Cmd, bool) {
 		}
 	}
 
+	// The pane-focus `s` hint follows the STORE's selection (what handleOpenPane
+	// resolves), not the tree's row-scoped target above. They diverge while the
+	// cursor rests on a section header: RowVerbTarget returns nil for a live
+	// binding (above), but the store keeps the selection and `s` still opens it —
+	// so the hint must be fed the post-branch store selection to stay honest.
+	m.menu.SetOpenPaneTarget(m.store.GetSelectedInstance())
+
 	refresh, dispatchedCapture := m.panesRefresh(attachedNow)
 	return tea.Batch(previewCmd, refresh), dispatchedCapture
 }
