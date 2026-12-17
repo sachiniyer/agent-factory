@@ -500,6 +500,11 @@ export interface CreateSessionInput {
    *  did not choose, and createSession then sends NO account so the session runs
    *  on the ambient identity. It is a directory name, never credential material. */
   account?: string;
+  /** Create the session in the project's own checkout, at its current branch,
+   *  instead of a new worktree and branch (#8449) — `af sessions create --here`.
+   *  Absent or false is a new worktree, so createSession sends `in_place` only
+   *  when it is true. */
+  inPlace?: boolean;
 }
 
 /** Lists the runtimes a session in this repo can be created on, whether the repo's
@@ -562,6 +567,13 @@ export async function createSession(input: CreateSessionInput, token: string): P
   const account = (input.account ?? "").trim();
   if (account !== "") {
     body.account = account;
+  }
+  // `in_place` only when asked for (#8449), so an untouched form's body is
+  // byte-identical to every create before the option existed. The daemon owns
+  // its refusals (an off-box backend, a branch another live session holds) and
+  // their words reach the user verbatim through the create's error path.
+  if (input.inPlace === true) {
+    body.in_place = true;
   }
   const resp = await af<{ instance: SessionData; warning?: string }>("CreateSession", body, token);
   if (resp.warning) {

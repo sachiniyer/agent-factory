@@ -120,8 +120,13 @@ func TestDerivationSeesWebCreateOptions(t *testing.T) {
 			"`const body = {…}; body.backend = …` variable — if resolveWebBodyVar regressed the " +
 			"parser is blind again; if the feature was reverted, flip the inventory cell back.")
 	}
-	// Still not sent — the remaining half of the create-option gap.
-	for _, f := range []string{"force_remote", "in_place"} {
+	// #8449 landed: the checkout option sends in_place.
+	if !contains(sent, "in_place") {
+		t.Error("web CreateSession no longer sends `in_place` (#8449) — if the feature was " +
+			"reverted, flip session.create.opt.inplace's web cell back.")
+	}
+	// Still not sent — compatibility-only, reached through backend instead.
+	for _, f := range []string{"force_remote"} {
 		if contains(sent, f) {
 			t.Errorf("web CreateSession now sends %q — update session.create.opt.* and "+
 				"field_coverage.web_rpcs.CreateSession in the same change.", f)

@@ -292,6 +292,20 @@ test("a scoped create carries a name and nothing else new", async () => {
   );
 });
 
+// The checkout-on-create contract (#8449): `af sessions create --here`.
+test("createSession sends in_place only when the user asks for the project checkout", async () => {
+  const on = stubFetch();
+  await createSession(createInput({ inPlace: true }), "tok");
+  assert.equal(on.body.in_place, true, "the checkout option must reach the daemon as in_place, as --here does");
+  assert.equal("backend" in on.body, false, "the option picks no backend: the repo's config still decides, as with --here");
+
+  for (const inPlace of [false, undefined]) {
+    const off = stubFetch();
+    await createSession(createInput({ inPlace }), "tok");
+    assert.equal("in_place" in off.body, false, "an untouched option must send no in_place key");
+  }
+});
+
 test("listBackends asks the daemon for the picked repo's catalog", async () => {
   const cap = stubFetch();
   await listBackends("/repos/af", "tok");
