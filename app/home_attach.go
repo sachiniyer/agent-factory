@@ -333,6 +333,9 @@ func (m *home) reclaimTerminalFromAttach(out io.Writer, released bool) {
 		}
 	}
 	_, _ = io.WriteString(out, remoteDetachTerminalReassert)
+	// The attach's client may have set its own terminal title; write af's
+	// again on the next Update (#8449 TP-5).
+	m.titleStale.Store(true)
 }
 
 // statusPollRenewInterval is how often an attached TUI re-sends PauseStatusPoll

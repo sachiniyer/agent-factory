@@ -661,6 +661,25 @@
       "notes": "Agents set it with `af sessions attention --self`, as the af skill teaches. Closed by the TUI half of #5461: the rail row paints a static bang in theme.Roles().Attention (the TUI has no animation, #1766) where the web blinks its dot, guards on the same live-only predicate the web's hasAttention applies — exported as tree.AttentionShown so the mark, the dismiss hint, and the fleet count share one rule — and leads the detail with the reason — outranking the ordinary idle detail, yielding to unreachable/restore reports, collapsed to glyph-only on unselected rows like the web's tooltip model. Clear rules stay daemon-owned and surface-agnostic: a submitted line on the agent pane (daemon/attention.go attentionClearingBinding wraps every client's PTY write path), `!` on the TUI row or the dismiss control in the web session header (web/src/components.ts terminalChrome) — both keyed to the request shown — or a Running edge after the agent went idle (session/attention.go noteAttentionLivenessLocked)."
     },
     {
+      "id": "session.attention.signal",
+      "title": "Signal that sessions need you while the app is out of sight",
+      "tui": {
+        "status": "yes",
+        "pointer": "app/terminal_title.go terminalTitleCmd (written from home.Update only on a change, via tea.SetWindowTitle) → ui/terminal_title.go TerminalTitle: the terminal title reads '(N) af · <project>' while N sessions need you and 'af · <project>' at zero, N being app/terminal_title.go liveAttentionCount, the Sessions header's count, and <project> the rail chip's name or, at launch, the scoped repo (titleProject). app/app.go Run pushes the user's title (CSI 22;0t) and pops it (CSI 23;0t) on exit, the signal guard included (app/terminal_exit.go exitOnSignal)"
+      },
+      "web": {
+        "status": "yes",
+        "pointer": "web/src/project_color.ts applyProjectFavicon (the favicon swaps its colors every FAVICON_BLINK_MS while attention is true) ← web/src/ui.ts (any session in the selected project with hasAttention)"
+      },
+      "cli": {
+        "status": "n/a",
+        "pointer": "the CLI runs a verb and exits; it has no window or tab to badge"
+      },
+      "verdict": "parity",
+      "issue": "#8449",
+      "notes": "#8449 TP-5, owner decision 2026-12-17: the terminal title, on by default, no bell. The TUI's analogue of the web's blinking favicon is a static title (the TUI has no animation, #1766), which a terminal tab, a window list or a tmux status line shows while af is out of sight. Inside tmux the OSC 2 sets the pane title; a terminal without OSC titles or the xterm title stack ignores all three sequences. No config key: the TUI has no display-preferences section to hold an opt-out. Nothing is written while a full-screen attach holds the terminal, and the title is written again once the TUI takes it back."
+    },
+    {
       "id": "project.color",
       "title": "Give a project a display color",
       "tui": {
