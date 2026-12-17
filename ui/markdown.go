@@ -64,7 +64,7 @@ var calloutLabels = map[string]string{"question": "Question", "todo": "To do", "
 
 var (
 	mdFence    = regexp.MustCompile("^ {0,3}(`{3,}|~{3,})[ \t]*([^`]*)$")
-	mdHeading  = regexp.MustCompile(`^ {0,3}(#{1,6})[ \t]+(.*?)[ \t#]*$`)
+	mdHeading  = regexp.MustCompile(`^ {0,3}(#{1,6})(?:[ \t]+(.*))?$`)
 	mdQuote    = regexp.MustCompile(`^ {0,3}>[ \t]?(.*)$`)
 	mdCallout  = regexp.MustCompile(`(?i)^\[!(question|todo|decision)\][ \t]*(.*)$`)
 	mdBullet   = regexp.MustCompile(`^([ \t]*)([-*+])[ \t]+(.*)$`)
@@ -180,6 +180,23 @@ func isThematicBreak(line string) bool {
 	return n >= 3
 }
 
+// headingText is an ATX heading's content without its optional closing
+// sequence. Per CommonMark the closing run of '#' counts only when it is the
+// whole content or follows a space or tab, so "C#" keeps its '#' while
+// "Title ##" drops the run (#8531 review). Backslash escapes are not handled:
+// "foo \###" keeps its text as written.
+func headingText(content string) string {
+	content = strings.TrimRight(content, " \t")
+	trimmed := strings.TrimRight(content, "#")
+	switch {
+	case trimmed == "":
+		return ""
+	case trimmed != content && (strings.HasSuffix(trimmed, " ") || strings.HasSuffix(trimmed, "\t")):
+		return strings.TrimRight(trimmed, " \t")
+	}
+	return content
+}
+
 // comment renders an HTML comment — the templates' guidance for each section —
 // as its text, dimmed, and returns the index of the line that closes it.
 func (r *mdRenderer) comment(lines []string, start int) int {
@@ -208,6 +225,7 @@ func (r *mdRenderer) comment(lines []string, start int) int {
 
 func (r *mdRenderer) heading(line string) {
 	m := mdHeading.FindStringSubmatch(line)
+	m[2] = headingText(m[2])
 	style := r.styles.h3
 	switch len(m[1]) {
 	case 1:

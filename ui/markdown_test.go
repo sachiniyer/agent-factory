@@ -164,3 +164,35 @@ func TestRenderMarkdownThematicBreaksOutrankListItems(t *testing.T) {
 		t.Fatalf("list items stay list items:\n%s", got)
 	}
 }
+
+// TestHeadingClosingSequence pins CommonMark's ATX closing sequence (#8531
+// review): a trailing run of '#' is dropped only when it is the whole content
+// or follows a space or tab.
+func TestHeadingClosingSequence(t *testing.T) {
+	cases := []struct{ line, want string }{
+		{"## C#", "C#"},
+		{"## F# #", "F#"},
+		{"# Title ##", "Title"},
+		{"# Title ##   ", "Title"},
+		{"# #", ""},
+		{"#", ""},
+		{"### a#b", "a#b"},
+		{"## Title\t#", "Title"},
+	}
+	for _, c := range cases {
+		m := mdHeading.FindStringSubmatch(c.line)
+		if m == nil {
+			t.Fatalf("%q is not read as a heading", c.line)
+		}
+		if got := headingText(m[2]); got != c.want {
+			t.Errorf("heading %q → %q, want %q", c.line, got, c.want)
+		}
+	}
+	if mdHeading.MatchString("#hashtag") {
+		t.Error("'#hashtag' is a paragraph, not a heading")
+	}
+	got := strings.Join(plainMD("## C#\n\ntext", 40), "\n")
+	if !strings.Contains(got, "C#") {
+		t.Fatalf("rendered heading lost its '#':\n%s", got)
+	}
+}
