@@ -134,8 +134,14 @@ var sandboxStringClasses = map[reflect.Type]map[string]fieldSpec{
 	reflect.TypeFor[SetConversationResponse](): {"reason": withheld},
 	// SetAttention answers with the one session the owner id resolved to: its id and
 	// its title, which the sandbox itself supplied. The reason a caller sets is never
-	// echoed, and the projected row drops attention entirely.
+	// echoed. A projected sibling row drops attention entirely.
 	reflect.TypeFor[SetAttentionResponse](): {"id": closedVocab("session id"), "title": callerText},
+	// The caller's OWN row carries its own attention request (sandboxSafeAttention,
+	// for the keyed clear). The reason is the agent's own words, an `af ask`
+	// question put to it, or a dialog-hold notice composed from a closed kind and a
+	// size — caller text or daemon text with no layout in it, so it comes back
+	// verbatim. Origin is withheld by the projection.
+	reflect.TypeFor[session.Attention](): {"reason": callerText, "origin": withheld},
 	// The push credential goes back to the session that asked for it, for its own
 	// origin only (push_credential.go); the username is GitHub's fixed one.
 	reflect.TypeFor[GitCredentialResponse](): {

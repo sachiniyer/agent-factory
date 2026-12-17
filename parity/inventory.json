@@ -654,7 +654,7 @@
       },
       "cli": {
         "status": "yes",
-        "pointer": "api/sessions_attention.go newSessionsAttentionCmd (af sessions attention) → daemon SetAttention RPC"
+        "pointer": "api/sessions_attention.go newSessionsAttentionCmd (af sessions attention) → daemon SetAttention RPC; --clear is keyed like the chip × and `!` — it sends the set_at of the request the resolved row shows (attentionClearKey), and in a sandbox that row is the credential-bound one, which carries its own request (daemon sandboxSafeOwnInstanceData)"
       },
       "verdict": "parity",
       "issue": "#5461",
@@ -2684,11 +2684,6 @@
     ],
     "requests": {
       "SetAttentionRequest": {
-        "cli": {
-          "set_at": {
-            "ok": "The CLI clears whatever request is current: `af sessions attention --clear` is an explicit ask to remove it. The web's chip × and the TUI's `!`, which dismiss on sight, name the request they saw (set_at)."
-          }
-        },
         "tui": {
           "reason": {
             "ok": "`!` is a keyed dismiss (clear + set_at naming the request the row showed), the web chip ×'s exact contract — it never raises a request, so it never carries a reason. `af sessions attention` owns the raise path on this surface too (bound sessions run it in-pane)."

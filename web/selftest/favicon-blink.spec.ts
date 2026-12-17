@@ -1,4 +1,5 @@
 import { test, expect, type Page } from "@playwright/test";
+import { clearAttention } from "./attention-clear";
 import { quietSession } from "./quiet-session";
 
 // The needs-attention blink on the favicon (#6284 theme A), against the real
@@ -40,7 +41,7 @@ test.describe.configure({ mode: "serial" });
 
 test.afterEach(async ({ request }) => {
   const id = await target(request);
-  await request.post("/v1/SetAttention", { data: { id, clear: true } });
+  await clearAttention(request, id);
 });
 
 test("the favicon blinks while a session needs attention, and stops when it is dismissed", async ({ page, request }) => {

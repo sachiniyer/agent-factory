@@ -74,9 +74,24 @@ func (m *Manager) SetAttention(req SetAttentionRequest) (string, string, error) 
 		return "", "", fmt.Errorf("session %q is not loaded by the daemon", title)
 	}
 	var setAt time.Time
-	if req.Clear && req.SetAt != "" {
+	if req.Clear {
+		// Keyed clears only: the clearer names the request it observed, so a
+		// client that saw an older request cannot erase a newer one — the
+		// contract the web's chip ×, the TUI `!`, and `af sessions attention
+		// --clear` share. An empty set_at reaches ClearAttention as the zero
+		// time, the session layer's "clear anything" primitive (clearing
+		// whatever is on the row), and a zero-valued RFC 3339 parses back to
+		// that same zero time; either would dismiss a newer request the user
+		// never saw, or a daemon-owned dialog-hold notice. Every legitimate
+		// production caller sends a real key; reject the rest at the boundary.
+		if req.SetAt == "" {
+			return "", "", fmt.Errorf("clearing requires set_at naming the request to clear")
+		}
 		if setAt, err = time.Parse(time.RFC3339Nano, req.SetAt); err != nil {
 			return "", "", fmt.Errorf("set_at %q is not an RFC 3339 time: %w", req.SetAt, err)
+		}
+		if setAt.IsZero() {
+			return "", "", fmt.Errorf("clearing requires set_at naming the request to clear")
 		}
 	}
 

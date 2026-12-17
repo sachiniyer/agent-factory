@@ -208,6 +208,15 @@ func TestSandboxScope_NoResponseCarriesTheDaemonHostLayout(t *testing.T) {
 
 	for path, bodies := range requests {
 		for _, body := range bodies {
+			// Each case is judged on its OWN response. The caller's snapshot row
+			// carries its own attention request, and that reason is caller text
+			// handed back verbatim (sandboxStringClasses) — so the SetAttention
+			// case that raises a path-shaped reason must not be read back by a
+			// later Snapshot case as the daemon leaking its layout. Whether caller
+			// text read back is independent of the layout is the store-then-read
+			// test's property. Zero time is the session layer's clear-anything
+			// primitive, not reachable over the wire.
+			f.me.ClearAttention(time.Time{})
 			code, out := f.call(t, f.secret, path, body)
 			for _, needle := range needles {
 				assert.NotContainsf(t, out, needle, "%s %s (status %d) must not carry the daemon host's layout", path, body, code)
@@ -545,6 +554,11 @@ func TestSandboxScope_ResponsesDoNotDependOnCallerInputMembership(t *testing.T) 
 		// guess is normalized — the same state-masquerading-as-guess the
 		// task reset above exists to prevent.
 		resetMailboxes(t, f.mgr)
+		// So is the caller's attention request, now that its own snapshot row
+		// carries it: a SetAttention case's reason (a guess) would otherwise
+		// come back in every later Snapshot case. Zero time is the session
+		// layer's clear-anything primitive, reachable here and not over the wire.
+		f.me.ClearAttention(time.Time{})
 	}
 
 	routes := make([]string, 0, len(requestTypes))
@@ -619,6 +633,9 @@ func TestSandboxScope_StoreThenReadDoesNotDependOnMembership(t *testing.T) {
 		"/v1/AddTask":   {"task": map[string]any{"prompt": "p", "cron_expr": "0 * * * *", "target_session": "peer"}},
 		"/v1/CreateTab": {"id": f.me.ID, "command": "x"},
 		"/v1/RenameTab": {"id": f.me.ID, "tab_name": "nope", "new_name": "n"},
+		// The caller's own attention request is read back through its snapshot
+		// row (sandboxSafeOwnInstanceData), so its reason is stored caller text.
+		"/v1/SetAttention": {"reason": "r"},
 	}
 	reads := map[string]string{"/v1/ListTasks": `{}`, "/v1/Snapshot": `{}`}
 
@@ -637,6 +654,7 @@ func TestSandboxScope_StoreThenReadDoesNotDependOnMembership(t *testing.T) {
 	}
 	cycle := func(route string, path []string, guess string) map[string]string {
 		require.NoError(t, task.DeleteAllTasks())
+		f.me.ClearAttention(time.Time{})
 		body := cloneJSONMap(writes[route])
 		setJSONPath(body, path, guess)
 		raw, err := json.Marshal(body)
@@ -662,6 +680,13 @@ func TestSandboxScope_StoreThenReadDoesNotDependOnMembership(t *testing.T) {
 		}
 	}
 	require.Greater(t, checked, 40, "the store-then-read matrix shrank unexpectedly (%d cases)", checked)
+
+	// Anti-vacuous for the attention pair: the stored reason does come back, as
+	// supplied, in the caller's own row.
+	for _, guess := range []string{guessA, guessB} {
+		got := cycle("/v1/SetAttention", []string{"reason"}, guess)
+		assert.Contains(t, got["/v1/Snapshot"], jsonQuoted(guess), "the caller's own reason comes back as supplied")
+	}
 
 	// Mail is a write/read pair too (#8235 PR 7): subject, body and payload are
 	// stored by the send and read back by list and get, so they come back
@@ -766,6 +791,14 @@ func TestSandboxStringFieldsAreAllClassified(t *testing.T) {
 	fill(reflect.ValueOf(&inst).Elem())
 	check(sandboxSafeInstanceData(inst), instT)
 	assert.Empty(t, sandboxSafeInstanceData(inst).Program, "Program is caller-supplied text the sandbox does not need back: omitted")
+	// The caller's own row adds its attention request: measure what crosses there.
+	var attn session.Attention
+	fill(reflect.ValueOf(&attn).Elem())
+	attn.SetAt = time.Unix(1, 0)
+	inst.Attention = &attn
+	ownAttn := sandboxSafeOwnInstanceData(inst).Attention
+	require.NotNil(t, ownAttn)
+	check(*ownAttn, reflect.TypeFor[session.Attention]())
 	var tk task.Task
 	fill(reflect.ValueOf(&tk).Elem())
 	check(sandboxSafeTask(tk), taskT)
