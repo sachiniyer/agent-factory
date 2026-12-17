@@ -65,6 +65,7 @@ func (s *Sidebar) syncFromStore() {
 // single-threaded event loop; nothing else can write between).
 func (s *Sidebar) afterCursorMove() {
 	s.pushSelection()
+	s.maintainRailPin()
 	s.seenSig = s.structureSig()
 	s.seenSelSeq = s.proj.SelectionSeq()
 }
@@ -771,9 +772,15 @@ func (s *Sidebar) SetSelectedInstance(idx int) {
 	// selection — is exempt from the moment it is asked for: the rebuilds below
 	// run while the store still selects the old row, so without the pin the
 	// target's row would not exist for the cursor to land on. pushSelection
-	// makes it the store's selection, whose own exemption takes over.
+	// makes a LIVE target the store's selection, whose own exemption takes over;
+	// an ARCHIVED target never reaches the store binding (pushSelection writes
+	// only live SectionInstances rows), so its exemption must outlive this call.
+	// afterCursorMove's maintainRailPin hands the pin off: it keeps it pointed at
+	// the archived row the cursor rests on, and clears it once the cursor leaves,
+	// so a hidden archived pick stays on the rail across the syncs the pick
+	// handler itself fires instead of evaporating and drifting the cursor onto a
+	// neighboring live row.
 	s.railPin = instances[idx]
-	defer func() { s.railPin = nil }()
 	// Expand whichever section holds the target so its row is part of visibleItems;
 	// otherwise the search below would silently no-op (#1210: ShownArchived match).
 	if instances[idx].ShownArchived() {

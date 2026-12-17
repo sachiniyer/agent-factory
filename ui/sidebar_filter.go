@@ -98,12 +98,32 @@ func (s *Sidebar) SetRailStatesShown(shown map[tree.RailState]bool) {
 			hidden[k] = true
 		}
 	}
+
+	// The cursor can rest on an archived row only while the rail pin holds it
+	// there: pushSelection never records an archived row as the store binding
+	// (it writes only live SectionInstances rows), so the store-binding re-home
+	// check below cannot see it. When the user's change switches that state
+	// from shown to hidden, the pin would strand the now-hidden row — and its
+	// folder — on the rail instead of re-homing the cursor to a shown session.
+	// Release the pin on that transition only; a state that was already hidden
+	// (a search-picked archived row the cursor still rests on) keeps its pin
+	// across a change to a different state.
+	var pinHidden bool
+	if s.railPin != nil {
+		st := s.railStateOf(s.railPin)
+		pinHidden = !s.filter.hides(st) && hidden[st]
+	}
 	s.filter = railFilter{hidden: hidden}
+	if pinHidden {
+		s.railPin = nil
+	}
 
 	sel := s.proj.GetSelectedInstance()
-	if sel != nil && s.filter.hides(s.railStateOf(sel)) {
-		// Re-home the cursor before the rebuild: the selected row is exempt
-		// from the filter, so it has to stop being selected to go.
+	if (sel != nil && s.filter.hides(s.railStateOf(sel))) || pinHidden {
+		// Re-home the cursor before the rebuild: the row it rests on is going
+		// (an exempt selection the change hid, or a released archived pin), so
+		// move it to the first shown row before the flatter list clamps the
+		// stale index onto the wrong row.
 		instances := s.proj.GetInstances()
 		live, archived, _ := s.railPartition(instances, nil)
 		target := -1
@@ -155,6 +175,65 @@ func (s *Sidebar) railExempt(inst *session.Instance) bool {
 		return false
 	}
 	return inst == s.proj.Naming() || inst == s.proj.GetSelectedInstance() || inst == s.railPin
+}
+
+// cursorArchivedInstance is the archived session under the cursor, or nil when
+// the cursor does not rest on an archived row. pushSelection never records an
+// archived row as the store binding (it writes only live SectionInstances
+// rows), so railExempt's store-binding check cannot keep a hidden archived row
+// the cursor landed on — the rail pin does.
+func (s *Sidebar) cursorArchivedInstance() *session.Instance {
+	sel := s.rawSelection()
+	if !isInstanceRow(sel) {
+		return nil
+	}
+	instances := s.proj.GetInstances()
+	if sel.ItemIndex < 0 || sel.ItemIndex >= len(instances) {
+		return nil
+	}
+	inst := instances[sel.ItemIndex]
+	if !inst.ShownArchived() {
+		return nil
+	}
+	return inst
+}
+
+// maintainRailPin keeps railPin pointed at the archived row the cursor rests
+// on (or nil when the cursor is off archived rows). It runs at the end of every
+// cursor-settling step (afterCursorMove), so SetSelectedInstance no longer has
+// to clear the pin itself: a LIVE target pushSelection just bound stays exempt
+// via the store binding, but an ARCHIVED target — which the store binding never
+// holds — would lose its only exemption the moment SetSelectedInstance returned,
+// so the very next sync (fired inside the pick handler before it returns) would
+// drop the row and drift the cursor onto a neighboring live row that
+// afterCursorMove's pushSelection then committed as the store's display
+// selection. Keeping the pin until the cursor deliberately leaves the row holds
+// the landed archived row on the rail, matching the live-row promise
+// TestRailFilterSearchPickLandsOnAHiddenRow pins.
+//
+// The pin is reassigned, not just cleared: a cursor move between two archived
+// rows transfers the exemption to the new row and drops the old one, so an
+// archived folder never holds an unselected, unexempt row open. A live row the
+// pin briefly held (SetSelectedInstance pins the target before pushSelection
+// binds it) is exempt via the store binding once pushSelection runs, so clearing
+// its pin never moved a row and the re-derivation is skipped for it.
+func (s *Sidebar) maintainRailPin() {
+	want := s.cursorArchivedInstance()
+	if want == s.railPin {
+		return
+	}
+	prev := s.railPin
+	s.railPin = want
+	if !s.filter.active() {
+		return
+	}
+	// A live row the pin held is exempt via the store binding now that
+	// pushSelection ran, so clearing its pin never moved a row — only an
+	// archived row (which the store binding never holds) needs re-derivation.
+	if prev != nil && !prev.ShownArchived() {
+		return
+	}
+	s.rebuildPreservingCursor()
 }
 
 // railPartition is partitionByArchived with the status filter applied: the

@@ -193,8 +193,14 @@ type Sidebar struct {
 	// filter is the rail status filter (#8449 TP-2, sidebar_filter.go): the
 	// states whose rows the rail leaves out. Zero value hides nothing.
 	filter railFilter
-	// railPin is the row SetSelectedInstance is selecting, exempt from the
-	// filter until the selection lands on it. nil outside that call.
+	// railPin is the archived row the cursor rests on, kept exempt from the
+	// filter because pushSelection never records an archived row as the store
+	// binding (it writes only live SectionInstances rows). SetSelectedInstance
+	// pins its target before the rebuilds that run while the store still
+	// selects the old row; afterCursorMove's maintainRailPin then keeps the
+	// pin on the archived row the cursor landed on until the cursor leaves it
+	// (or nil when the cursor is off archived rows), so a hidden archived pick
+	// survives the syncs the pick handler itself fires.
 	railPin *session.Instance
 
 	// Rendering
