@@ -208,6 +208,7 @@ func (m *home) enterConfigAgent(sessionName, socketPath string) tea.Cmd {
 	cmd := execConfigAgentAttach(sessionName, socketPath)
 	return tea.ExecProcess(cmd, func(err error) tea.Msg {
 		bareAttachCleanup(cmd)
+		m.titleStale.Store(true) // the attached client may have set its own title (#8449 TP-5)
 		return configAgentDoneMsg{sessionName: sessionName, err: err}
 	})
 }

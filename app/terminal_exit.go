@@ -85,6 +85,7 @@ func (m *home) guardTerminalOnSignal(out io.Writer) func() {
 // terminal raw (#6072).
 func exitOnSignal(m *home, sig os.Signal, out io.Writer, restoreAttached func(), kill func(syscall.Signal)) {
 	restoreAttached()
+	m.popTerminalTitle(out)
 	m.restoreTerminalAtExit(out)
 	if s, ok := sig.(syscall.Signal); ok {
 		kill(s)
