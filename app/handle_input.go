@@ -143,14 +143,8 @@ func (m *home) handleStateNew(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			Backend: session.BackendKind(m.pendingBackend),
 			Host:    m.pendingHost,
 		}, instance.Path)
-		// The checkout toggle cannot ride an off-box backend (#8449). Asked
-		// through the daemon's own check, so the form refuses with the daemon's
-		// words and keeps the draft, rather than losing it to a failed create.
-		if err := session.InPlaceBackendConflict(session.InstanceOptions{
-			Backend: session.BackendKind(m.pendingBackend),
-			Host:    m.pendingHost,
-			InPlace: m.pendingInPlace,
-		}, instance.Path); err != nil {
+		// The checkout toggle cannot ride an off-box backend (#8449).
+		if err := m.inPlaceClientRefusal(instance.Path); err != nil {
 			return m, m.handleNotice(err)
 		}
 		if backendKindErr == nil && backendKind == session.BackendHook {

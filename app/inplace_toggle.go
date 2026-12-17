@@ -3,6 +3,8 @@ package app
 import (
 	"errors"
 
+	"github.com/sachiniyer/agent-factory/session"
+
 	tea "github.com/charmbracelet/bubbletea"
 )
 
@@ -32,4 +34,22 @@ func (m *home) toggleInPlace() tea.Cmd {
 		hint = inPlaceOnHint
 	}
 	return m.clearTransientMessageAfterDelay(m.setTransientHint(errors.New(hint)))
+}
+
+// inPlaceClientRefusal is the checkout toggle's one pre-submit check: an
+// in-place create on an off-box backend. It asks the daemon's own
+// session.InPlaceBackendConflict, so the form refuses in the daemon's words and
+// keeps the draft rather than losing it to a failed create. A remote daemon
+// resolves the repo's backend from ITS config, which this client cannot see, so
+// there the daemon alone decides — the same reason preflightSessionCreate skips
+// client-local resolution for remote targets.
+func (m *home) inPlaceClientRefusal(repoPath string) error {
+	if !m.pendingInPlace || isRemoteTarget() {
+		return nil
+	}
+	return session.InPlaceBackendConflict(session.InstanceOptions{
+		Backend: session.BackendKind(m.pendingBackend),
+		Host:    m.pendingHost,
+		InPlace: true,
+	}, repoPath)
 }

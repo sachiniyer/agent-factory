@@ -153,3 +153,16 @@ func TestNamingFormInPlaceHintClickSynthesizesCtrlT(t *testing.T) {
 	pressExpectingNotice(t, h, msg)
 	require.True(t, h.pendingInPlace, "the synthesized key flips the toggle")
 }
+
+// Against a remote daemon the client cannot see the daemon's repo config, so
+// the in-place/backend clash is the daemon's call alone (Codex review).
+func TestNamingFormInPlaceLeavesBackendClashToARemoteDaemon(t *testing.T) {
+	h := newTestHome(t)
+	inst := startNaming(t, h, "remote-here")
+	h.pendingBackend = config.BackendDocker
+	h.pendingInPlace = true
+	require.Error(t, h.inPlaceClientRefusal(inst.Path), "precondition: a local target refuses")
+
+	stubRemoteTarget(t)
+	assert.NoError(t, h.inPlaceClientRefusal(inst.Path))
+}
