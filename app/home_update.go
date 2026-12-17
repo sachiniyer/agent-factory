@@ -14,8 +14,11 @@ import (
 	"github.com/sachiniyer/agent-factory/ui/layout"
 )
 
-func (m *home) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+func (m *home) Update(msg tea.Msg) (_ tea.Model, titled tea.Cmd) {
 	defer m.persistTUIViewStateAfter(msg)
+	// The terminal title (#8449 TP-5) follows the needs-you count; every message
+	// flows through here, and terminalTitleCmd writes only on a change.
+	defer func() { titled = m.withTerminalTitle(titled) }()
 	// The double-click tracker is only valid within an unbroken run of
 	// stateDefault: any modal/overlay excursion between two clicks must
 	// invalidate a pre-modal press so it can't pair with a post-modal press

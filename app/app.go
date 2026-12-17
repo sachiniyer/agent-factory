@@ -35,6 +35,11 @@ func Run(ctx context.Context, program, configuredDefault string, repo *config.Re
 	// normal quit, an error, a panic, and the signals that end Run or the process —
 	// whenever an attach ever drove it (#6063).
 	defer h.restoreTerminalAtExit(terminalExitWriter)
+	// Save the user's terminal title before af writes its own needs-you title,
+	// and put it back on the way out (#8449 TP-5). Deferred after the restore
+	// above, so it runs first, while the terminal is still on af's screen.
+	h.pushTerminalTitle(terminalExitWriter)
+	defer h.popTerminalTitle(terminalExitWriter)
 	defer h.guardTerminalOnSignal(terminalExitWriter)()
 	_, err := p.Run()
 	return err

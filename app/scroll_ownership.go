@@ -4,7 +4,6 @@ import (
 	"github.com/sachiniyer/agent-factory/terminal"
 	"github.com/sachiniyer/agent-factory/ui"
 	"github.com/sachiniyer/agent-factory/ui/store"
-	"github.com/sachiniyer/agent-factory/ui/tree"
 )
 
 // scrollOwnerForKnownModes is the one authoritative terminal ownership decision
@@ -92,18 +91,5 @@ func (m *home) syncScrollHint() {
 // over the same live partition the Sessions header counts, so the bar's claim
 // and the rail's marks never disagree.
 func (m *home) syncAttentionHint() {
-	if m.store == nil {
-		m.menu.SetAttentionCount(0)
-		return
-	}
-	count := 0
-	for _, inst := range m.store.GetInstances() {
-		if inst.ShownArchived() {
-			continue
-		}
-		if tree.AttentionShown(inst) {
-			count++
-		}
-	}
-	m.menu.SetAttentionCount(count)
+	m.menu.SetAttentionCount(m.liveAttentionCount())
 }
