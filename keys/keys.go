@@ -258,6 +258,19 @@ const (
 	// unbound. Appended last for the same renumbering reason as
 	// KeyDismissAttention.
 	KeyAnswerQuestion
+
+	// KeyProposal opens the proposal picker for the selected session (#8449
+	// TP-8): start a proposal, attach the session to one of the project's
+	// proposals, or detach it — the TUI's answer to the web's Proposal modal
+	// and to `af proposal start|attach|detach`. The TUI does not edit docs;
+	// agents and the web do.
+	//
+	// "p" for proposal. Lower-case because opening the picker changes nothing —
+	// only a submitted row acts. It is free in the default map, and it is not
+	// "P": the capitals are left free so a user can pin the old ergonomic
+	// bindings to them (see KeySwitchProject). Appended last for the same
+	// renumbering reason as KeyDismissAttention.
+	KeyProposal
 )
 
 // spec is one action's canonical binding definition: its default keys, help
@@ -321,6 +334,7 @@ var specs = []spec{
 	// the glyph itself is the dismiss key.
 	{name: KeyDismissAttention, configKey: "dismiss_attention", keys: []string{"!"}, desc: "dismiss attention", dispatch: true},
 	{name: KeyAnswerQuestion, configKey: "answer_question", keys: []string{"i"}, desc: "answer", dispatch: true},
+	{name: KeyProposal, configKey: "proposal", keys: []string{"p"}, desc: "proposal", dispatch: true},
 	{name: KeyHelp, configKey: "help", keys: []string{"?"}, desc: "help", dispatch: true},
 	{name: KeyQuit, configKey: "quit", keys: []string{"q"}, desc: "quit", dispatch: true},
 	{name: KeyErrorDetails, configKey: "error_details", keys: []string{"E"}, desc: "details", dispatch: true},

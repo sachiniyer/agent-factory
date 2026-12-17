@@ -550,6 +550,10 @@ type home struct {
 	answerOverlay  *overlay.AnswerOverlay
 	answerTarget   sessionActionTarget
 	answerQuestion daemon.QuestionView
+	// proposalTarget is the session the proposal picker was opened for, and
+	// proposalPicks the action behind each of its rows (#8449 TP-8).
+	proposalTarget sessionActionTarget
+	proposalPicks  []ui.ProposalPick
 	// tabCreateTarget identifies the session that opened the tab-kind picker.
 	// Background snapshots may move the sidebar selection, replace its pointer,
 	// or reuse its display title while the modal is open (#2358).

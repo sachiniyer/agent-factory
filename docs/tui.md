@@ -168,6 +168,15 @@ For a named long-running command or a web preview with a URL/port, use
   nothing. The first answer stands: if someone answered first from the web or
   `af ask answer`, the TUI shows that answer instead. The agent picks the
   answer up with `af ask get`; nothing is typed into its pane.
+- **`p`** opens the selected session's proposals: every proposal of its
+  project, newest edit first, with its doc count and the sessions attached to
+  it. **New proposal…** asks for a name (lowercase letters, digits and dashes)
+  and starts one from the doc templates; a proposal's row attaches the session
+  to it; **Detach** drops the session's attachment. Starting or attaching
+  opens the proposal's Docs tab beside the agent and briefs the agent with the
+  proposal's working rules — the status line says so if either did not happen.
+  The TUI does not edit docs: the agent edits them, and you edit them in the
+  web UI or with `$EDITOR` on `af proposal path <slug>`.
 - **`s`** opens the selected tab as a workspace pane; **`S`** commits an
   active preview as another pane.
 - **`Left`** / **`Right`** move focus between open workspace panes when a pane

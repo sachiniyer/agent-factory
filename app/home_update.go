@@ -344,6 +344,10 @@ func (m *home) Update(msg tea.Msg) (_ tea.Model, titled tea.Cmd) {
 		return m.handleQuestionLoaded(msg)
 	case questionAnsweredMsg:
 		return m.handleQuestionAnswered(msg)
+	case proposalsLoadedMsg:
+		return m.handleProposalsLoaded(msg)
+	case proposalActedMsg:
+		return m.handleProposalActed(msg)
 	case handoffDeliveryConfirmedMsg:
 		return m.handleHandoffDeliveryConfirmed(msg)
 	case configAgentSpawnedMsg:
@@ -753,6 +757,10 @@ func (m *home) dispatchKeyAction(msg tea.KeyMsg) (mod tea.Model, cmd tea.Cmd) {
 		return m.handleStateFilterRail(msg)
 	case stateAnswerQuestion:
 		return m.handleStateAnswerQuestion(msg)
+	case stateSelectProposal:
+		return m.handleStateSelectProposal(msg)
+	case stateNameProposal:
+		return m.handleStateNameProposal(msg)
 	case stateSelectBackend:
 		return m.pinningNamingNotice(func() (tea.Model, tea.Cmd) { return m.handleStateSelectBackend(msg) })
 	case stateSelectAccount:
