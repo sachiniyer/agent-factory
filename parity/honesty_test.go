@@ -120,8 +120,13 @@ func TestDerivationSeesWebCreateOptions(t *testing.T) {
 			"`const body = {…}; body.backend = …` variable — if resolveWebBodyVar regressed the " +
 			"parser is blind again; if the feature was reverted, flip the inventory cell back.")
 	}
-	// Still not sent — the remaining half of the create-option gap.
-	for _, f := range []string{"force_remote", "in_place"} {
+	// #8449 landed: the checkout option sends in_place.
+	if !contains(sent, "in_place") {
+		t.Error("web CreateSession no longer sends `in_place` (#8449) — if the feature was " +
+			"reverted, flip session.create.opt.inplace's web cell back.")
+	}
+	// Still not sent — compatibility-only, reached through backend instead.
+	for _, f := range []string{"force_remote"} {
 		if contains(sent, f) {
 			t.Errorf("web CreateSession now sends %q — update session.create.opt.* and "+
 				"field_coverage.web_rpcs.CreateSession in the same change.", f)
@@ -173,9 +178,10 @@ func TestWebPromptParityNamesTheLiveTerminalTransport(t *testing.T) {
 //   - under-reporting: the TUI sets title/program/prompt/backend, so a
 //     walk that missed real usage would report them unreached and manufacture a
 //     false gap — including reporting #1933 as still open after it was fixed.
-//   - over-reporting: the TUI sets no in_place (session.create.opt.inplace, still
-//     open), so a walk that credited construction it never saw would report nothing
-//     unreached and hide a real gap.
+//   - over-reporting: the TUI sets no force_remote (compatibility-only, #4017)
+//     and no title_base, so a walk that credited construction it never saw would
+//     report nothing unreached and hide a real gap. in_place used to be this
+//     side's fixture until the naming form's checkout toggle closed it (#8449).
 func TestDerivationTracksTUICreateFieldUse(t *testing.T) {
 	use := deriveGoRequestUse(t, "tui")
 	typeUse := deriveTypeFieldUse(t, "tui")
@@ -186,12 +192,12 @@ func TestDerivationTracksTUICreateFieldUse(t *testing.T) {
 			"(expected app/session_control.go, startSessionThroughDaemon)")
 	}
 	unreached := unreachedFields(auditedRequests["CreateSessionRequest"], u, typeUse)
-	// --here has no TUI analogue; force_remote is compatibility-only (#4017);
+	// force_remote is compatibility-only (#4017);
 	// title_base is deliberately unsent — the naming form refuses a collision
 	// in-form rather than letting the daemon auto-suffix, and the
 	// never-populated sessionStartRequest.TitleBase forward that used to
 	// fake this reach was removed.
-	for _, f := range []string{"in_place", "force_remote", "title_base"} {
+	for _, f := range []string{"force_remote", "title_base"} {
 		if !contains(unreached, f) {
 			t.Errorf("derivation says the TUI reaches CreateSession.%s, but sessionStartRequest "+
 				"has no such field. Either the gap was fixed (retire the fixture) or the AST "+
@@ -199,7 +205,7 @@ func TestDerivationTracksTUICreateFieldUse(t *testing.T) {
 		}
 	}
 	// Not blind: the TUI provably does set these.
-	for _, f := range []string{"program", "prompt", "backend"} {
+	for _, f := range []string{"program", "prompt", "backend", "in_place"} {
 		if contains(unreached, f) {
 			t.Errorf("derivation says the TUI never sets CreateSession.%s, but it does "+
 				"(app/session_control.go startSessionThroughDaemon) — the AST walk is "+

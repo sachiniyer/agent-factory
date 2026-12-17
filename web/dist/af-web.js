@@ -7101,7 +7101,7 @@ function isMutationOutcomeUncertain(e) {
   return isMutationCommittedError(e) || !(e instanceof ApiError) || !e.daemonRejected;
 }
 var CLIENT_VERSION_HEADER = "X-AF-Client-Version";
-var CLIENT_VERSION = "eccefabc838d";
+var CLIENT_VERSION = "97495fdb0ba6";
 async function af(method, body, token2, signal) {
   const headers = {
     "Content-Type": "application/json",
@@ -7208,6 +7208,9 @@ async function createSession(input, token2) {
   const account = (input.account ?? "").trim();
   if (account !== "") {
     body.account = account;
+  }
+  if (input.inPlace === true) {
+    body.in_place = true;
   }
   const resp = await af("CreateSession", body, token2);
   if (resp.warning) {
@@ -14010,6 +14013,7 @@ function asForm(card, onSubmit) {
     onSubmit();
   });
 }
+var IN_PLACE_HINT = "No worktree \xB7 the session works on the checkout's current branch";
 function newSessionModal(projects, defaultProject2, callbacks) {
   const { handle, body, confirmBtn } = modalChrome({
     title: "New session",
@@ -14044,6 +14048,9 @@ function newSessionModal(projects, defaultProject2, callbacks) {
   const backendHint = h("p", { class: "af-modal-hint af-backend-hint" });
   backendHint.setAttribute("role", "status");
   let choices = backendChoices(null);
+  const inPlaceBox = h("input", { type: "checkbox" });
+  inPlaceBox.setAttribute("aria-label", "Work in the project checkout");
+  const inPlaceHint = h("p", { class: "af-modal-hint af-inplace-hint" }, IN_PLACE_HINT);
   const accountSelect = h("select", { class: "af-input" });
   accountSelect.setAttribute("aria-label", "Account");
   const accountHint = h("p", { class: "af-modal-hint af-account-hint" });
@@ -14071,6 +14078,7 @@ function newSessionModal(projects, defaultProject2, callbacks) {
     defaults.setSummary([
       `Program: ${choiceLabel(programSelect)}`,
       `Backend: ${choiceLabel(backendSelect)}`,
+      ...inPlaceBox.checked ? ["Project checkout"] : [],
       ...accountNeedsChoice ? [] : [`Account: ${choiceLabel(accountSelect)}`]
     ]);
     const accountParent = accountNeedsChoice ? accountSlot : defaults.body;
@@ -14081,7 +14089,7 @@ function newSessionModal(projects, defaultProject2, callbacks) {
       if (ownsFocus) focused.focus();
     }
     accountSlot.hidden = !accountNeedsChoice;
-    if (backendHint.textContent || programSelect.value !== PROGRAM_REPO_DEFAULT || backendSelect.value !== REPO_DEFAULT) defaults.el.open = true;
+    if (backendHint.textContent || programSelect.value !== PROGRAM_REPO_DEFAULT || backendSelect.value !== REPO_DEFAULT || inPlaceBox.checked) defaults.el.open = true;
     confirmBtn.disabled = busy || projects.length === 0 || !backendSelectable(choices, backendSelect.value) || !accountSelectable(accountRows, accountSelect.value) || (accounts === null || programsPending || !accountAgentFor(programSelect.value, programCatalog)) && accountSelection.namedChoicePending;
   };
   const chromeSetBusy = handle.setBusy.bind(handle);
@@ -14186,10 +14194,13 @@ function newSessionModal(projects, defaultProject2, callbacks) {
   projectSelect.addEventListener("change", () => loadCatalogsFor(projectSelect.value));
   const promptArea = h("textarea", { class: "af-input af-textarea", placeholder: "Initial prompt (optional)", rows: 3 });
   promptArea.setAttribute("aria-label", "Initial prompt");
+  inPlaceBox.addEventListener("change", syncSubmitState);
   defaults.body.append(
     field("Program", programSelect),
     field("Backend", backendSelect),
     backendHint,
+    h("label", { class: "af-check-row" }, inPlaceBox, h("span", {}, "Work in the project checkout")),
+    inPlaceHint,
     accountBlock
   );
   body.append(field("Title", titleInput), field("Project", projectSelect), field("Prompt", promptArea), accountSlot, defaults.el);
@@ -14231,7 +14242,8 @@ function newSessionModal(projects, defaultProject2, callbacks) {
       // preselect is not a choice: only a deliberate pick may travel as an
       // explicit account, or off-box backends see the default as a user
       // request and refuse the create outright (#6695).
-      account: accountSelection.picked ? accountSelect.value : AMBIENT_ACCOUNT
+      account: accountSelection.picked ? accountSelect.value : AMBIENT_ACCOUNT,
+      inPlace: inPlaceBox.checked
     });
   });
   queueMicrotask(() => titleInput.focus());

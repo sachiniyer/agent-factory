@@ -30,7 +30,7 @@
 | app/help.go | While naming a new session: pick its agent / initial prompt / backend / account | 79 | New session: agent · prompt · backend · account | 47 |
 | app/help.go | Switch to another project (repo) in place | 41 | Switch projects | 15 |
 | app/help.go | Manage tasks (n inside the manager creates one, r runs one) | 59 | Manage tasks · n create · r run | 31 |
-| app/help.go | Kill (delete) the selected session | 34 | Delete session · its af-owned worktree and branch are removed | 61 |
+| app/help.go | Kill (delete) the selected session | 34 | Delete session · af-owned worktree and branch go too | 52 |
 | app/help.go | Archive the selected live session | 33 | Archive locally · sandboxes publish work first | 46 |
 | app/help.go | Restore the selected archived / lost / dead session | 51 | Restore · reconnect or recover; absent sandboxes use last push | 62 |
 | app/help.go | Retry a session blocked at a usage limit (re-spawn + resume) | 60 | Resume after a usage limit | 26 |

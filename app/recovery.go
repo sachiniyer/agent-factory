@@ -125,6 +125,9 @@ func (m *home) restoreFailedCreate() (bool, tea.Cmd) {
 	// away, and replaying it as a pick would retry the same dead program.
 	m.pendingProgram, m.pendingPrompt = instance.Program, failed.rawPrompt
 	m.pendingBackend, m.pendingHost, m.pendingAccount = req.Backend, req.Host, req.Account
+	// The checkout toggle comes back as it was sent (#8449): a refusal such as
+	// a branch another session holds is fixed outside the form, then retried.
+	m.setPendingInPlace(req.InPlace)
 	// The wire values can't tell a user choice from a derived one: a program
 	// the account-pairing pinned is indistinguishable from a pick, and a
 	// deliberate "Ambient identity" is indistinguishable from an untouched

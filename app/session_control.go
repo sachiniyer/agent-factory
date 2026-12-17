@@ -241,6 +241,10 @@ type sessionStartRequest struct {
 	// restore — overwriting a deliberate ambient pick would lose the user's
 	// input (#4889 review).
 	AccountChosen bool
+	// InPlace creates the session in the project's own checkout instead of a
+	// new worktree (#8449) — CreateSessionRequest.InPlace, the field
+	// `af sessions create --here` fills. The daemon owns every refusal.
+	InPlace bool
 }
 
 // daemonHealth is the Ping the host-pick gate reads — the daemon's capability
@@ -282,6 +286,7 @@ var startSessionThroughDaemon = func(_ *session.Instance, req sessionStartReques
 				Backend:  req.Backend,
 				Host:     req.Host,
 				Account:  req.Account,
+				InPlace:  req.InPlace,
 			})
 			return e
 		})

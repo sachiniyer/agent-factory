@@ -626,6 +626,12 @@ type home struct {
 	// would silently replace it — putting the session on an identity the user had
 	// just chosen against, which is the whole failure this field exists to prevent.
 	pendingAccountChosen bool
+	// pendingInPlace is the naming form's checkout toggle (#8449): true creates
+	// the session in the project's own checkout at its current branch, the
+	// field `af sessions create --here` fills. False, the default, is a new
+	// worktree and branch, so an untouched form is byte-identical to every
+	// create before the toggle existed. Reset with the rest of the form.
+	pendingInPlace bool
 	// pendingProgramChosen records that the USER confirmed this form's program
 	// through the picker (#4889 review) — including deliberately re-picking the
 	// value already shown. A confirmed choice submits the concrete program on

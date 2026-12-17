@@ -348,15 +348,22 @@ func (h helpTypeGeneral) toContentWidth(contentWidth int) string {
 			// general help is at its 5-page budget at that size with nothing to spare
 			// (TestGeneralHelpReadsInFarFewerPagesAt80x24). Two clean lines instead of
 			// three, and one line at any width that fits the row.
+			//
+			// The checkout toggle (#8449) rides the same row as a third pair-free
+			// key, so the legend still names every field of the form.
 			{helpKey(keys.KeyChangeProgram) + "/" + helpKey(keys.KeySetPrompt) + " " +
-				helpKey(keys.KeySetBackend) + "/" + helpKey(keys.KeySetAccount),
-				"New session: agent · prompt · backend · account"},
+				helpKey(keys.KeySetBackend) + "/" + helpKey(keys.KeySetAccount) + " " +
+				helpKey(keys.KeySetInPlace),
+				"New session: agent · prompt · backend · account · project checkout"},
 			{helpKey(keys.KeySwitchProject), "Switch projects"},
 			// m opens the selected task's edit form with Name focused (#1249),
 			// so n and r there type into the name. They are live in the list,
 			// which esc reaches, and the row says so (#6400).
 			{helpKey(keys.KeyTaskList), "Edit a task · esc for the list: n new · r run"},
-			{helpKey(keys.KeyKill), "Delete session · its af-owned worktree and branch are removed"},
+			// Two lines at 80 columns, not three: the help's 5-page budget at
+			// 80x24 has no spare line once the naming form's checkout key (#8449)
+			// wraps its row to three.
+			{helpKey(keys.KeyKill), "Delete session · af-owned worktree and branch go too"},
 			{helpKey(keys.KeyHandoff), "Hand off to another agent"},
 			{helpKey(keys.KeySearch), "Search sessions"},
 			{helpKey(keys.KeyFilterRail), "Filter the rail by state · counts per state"},
@@ -481,6 +488,11 @@ func (h helpTypeInstanceStart) toContent() string {
 		keyStyle.Render(helpKey(keys.KeyEnter)) + descStyle.Render(fmt.Sprintf("     - Interact with the session in its pane (%s returns to nav)", helpKey(keys.KeyExitInteractive))),
 		keyStyle.Render(helpKey(keys.KeyAttach)) + descStyle.Render("     - Attach to the session full-screen"),
 		keyStyle.Render(tmux.DetachKeyDisplay) + descStyle.Render("     - Leave full-screen"),
+	}
+	// An in-place session (#8449, `--here`) has no worktree of its own: it works
+	// in the project checkout, and deleting it leaves the tree and branch be.
+	if h.instance.IsExternalWorktree() {
+		branchLine = "• Git branch: %s (the project checkout · no worktree)"
 	}
 	if h.instance.Capabilities().Workspace == session.WorkspaceRemote {
 		branchLine = "• Git branch: %s (in the sandbox's workspace)"

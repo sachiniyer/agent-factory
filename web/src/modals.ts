@@ -55,6 +55,9 @@ export function asForm(card: HTMLElement, onSubmit: () => void): void {
   });
 }
 
+/** What the New session modal's checkout option means (#8449), under the box. */
+export const IN_PLACE_HINT = "No worktree · the session works on the checkout's current branch";
+
 /** The new-session modal: title, project picker, program, backend, account, and
  *  initial prompt. Projects are the distinct repo roots derived from the current
  *  sessions (like the TUI's zero-config picker). onSubmit fires with the collected
@@ -147,6 +150,13 @@ export function newSessionModal(
 
   let choices: BackendChoice[] = backendChoices(null);
 
+  // The checkout option (#8449): `af sessions create --here`. Off by default, so an
+  // untouched form still creates a new worktree and branch. It lives with the
+  // other placement choices, and its hint says what it means without a click.
+  const inPlaceBox = h("input", { type: "checkbox" }) as HTMLInputElement;
+  inPlaceBox.setAttribute("aria-label", "Work in the project checkout");
+  const inPlaceHint = h("p", { class: "af-modal-hint af-inplace-hint" }, IN_PLACE_HINT);
+
   // The account field (#3844): which of the agent's registered credential accounts
   // the session runs as. Its options come from the daemon's ListAccounts registry,
   // never from a list here, so an account registered a second ago is offered with
@@ -200,6 +210,7 @@ export function newSessionModal(
     const accountNeedsChoice = !!accountHint.textContent || accountSelection.picked
       || (accountRows.length > 2 && !accountDefaultFor(accounts, accountAgentFor(programSelect.value, programCatalog)));
     defaults.setSummary([`Program: ${choiceLabel(programSelect)}`, `Backend: ${choiceLabel(backendSelect)}`,
+      ...(inPlaceBox.checked ? ["Project checkout"] : []),
       ...(accountNeedsChoice ? [] : [`Account: ${choiceLabel(accountSelect)}`])]);
     const accountParent = accountNeedsChoice ? accountSlot : defaults.body;
     if (accountBlock.parentElement !== accountParent) {
@@ -209,7 +220,8 @@ export function newSessionModal(
       if (ownsFocus) focused.focus();
     }
     accountSlot.hidden = !accountNeedsChoice;
-    if (backendHint.textContent || programSelect.value !== PROGRAM_REPO_DEFAULT || backendSelect.value !== REPO_DEFAULT) defaults.el.open = true;
+    if (backendHint.textContent || programSelect.value !== PROGRAM_REPO_DEFAULT || backendSelect.value !== REPO_DEFAULT
+      || inPlaceBox.checked) defaults.el.open = true;
     confirmBtn.disabled = busy
       || projects.length === 0
       || !backendSelectable(choices, backendSelect.value)
@@ -376,7 +388,10 @@ export function newSessionModal(
   const promptArea = h("textarea", { class: "af-input af-textarea", placeholder: "Initial prompt (optional)", rows: 3 });
   promptArea.setAttribute("aria-label", "Initial prompt");
 
+  inPlaceBox.addEventListener("change", syncSubmitState);
+
   defaults.body.append(field("Program", programSelect), field("Backend", backendSelect), backendHint,
+    h("label", { class: "af-check-row" }, inPlaceBox, h("span", {}, "Work in the project checkout")), inPlaceHint,
     accountBlock);
   body.append(field("Title", titleInput), field("Project", projectSelect), field("Prompt", promptArea), accountSlot, defaults.el);
 
@@ -432,6 +447,7 @@ export function newSessionModal(
       // explicit account, or off-box backends see the default as a user
       // request and refuse the create outright (#6695).
       account: accountSelection.picked ? accountSelect.value : AMBIENT_ACCOUNT,
+      inPlace: inPlaceBox.checked,
     });
   });
 

@@ -877,7 +877,7 @@ func (m *home) paneByRegion(region string) (*store.OpenPane, *ui.TabbedWindow) {
 // GlobalKeyStringsMap the keyboard press would. The fallback switch still
 // covers the un-bound specials a hint can advertise WITHOUT being in
 // GlobalKeyStringsMap: ctrl+] the interactive-mode exit, the naming form's
-// ctrl+r/ctrl+o, and the diff-only shift+up/shift+down.
+// ctrl+r/ctrl+o/ctrl+t, and the diff-only shift+up/shift+down.
 func keyMsgFromString(s string) (tea.KeyMsg, bool) {
 	if _, ok := keys.GlobalKeyStringsMap[s]; ok {
 		if msg, ok := keys.KeyMsgForString(s); ok {
@@ -919,6 +919,10 @@ func keyMsgFromString(s string) (tea.KeyMsg, bool) {
 	// The account hint (#3844), for the same reason.
 	case "ctrl+o":
 		return tea.KeyMsg{Type: tea.KeyCtrlO}, true
+	// The checkout toggle (#8449), for the same reason: clicking its hint flips
+	// the toggle exactly as pressing ctrl+t does.
+	case "ctrl+t":
+		return tea.KeyMsg{Type: tea.KeyCtrlT}, true
 	case "ctrl+]":
 		return tea.KeyMsg{Type: tea.KeyCtrlCloseBracket}, true
 	}
