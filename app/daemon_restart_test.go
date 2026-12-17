@@ -11,6 +11,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/sachiniyer/agent-factory/session"
+	"github.com/sachiniyer/agent-factory/ui/tree"
 )
 
 // #2479: a kill that times out against a WEDGED LOCAL daemon must OFFER an
@@ -208,4 +209,153 @@ func TestKillTimeout_LocalWedgedDaemonStillOffersRestart(t *testing.T) {
 	assert.Contains(t, hm.confirmationOverlay.Render(), "Restart it?", "the confirm must offer the restart")
 	assert.Nil(t, hm.recovery, "the local restart offer preempts the 'retained' recovery")
 	assert.Empty(t, hm.errBox.FullError(), "the restart offer preempts the unknown-outcome message")
+}
+
+// TestKillTimeout_RestartOfferDoesNotClobberRailFilterOverlay is the regression
+// lock for the "don't pop a modal onto them" convention (#7379 /
+// instanceStartedMsg's userStillWatching guard in home_update.go) on the
+// daemon-restart offer path. An async kill that times out with
+// errDaemonUnresponsive can complete while the user is in ANY non-default UI
+// state — here the rail status filter (#8449 TP-2, `f`).
+//
+// Before the fix the offer branch only checked project scope, so
+// confirmActionWithDetail unconditionally set m.state = stateConfirm, replacing
+// the filter overlay and discarding the user's un-submitted checkbox toggles;
+// dismissing the dialog then returned to stateDefault with the filter gone and
+// no way to resume it. The fix gates the offer on m.state == stateDefault and
+// otherwise routes to the existing non-modal handleError(mutationOutcomeError)
+// fallback — the same path the remote-target and actionElsewhere arms already
+// take — so the user keeps their filter overlay and in-progress edits, and the
+// wedged-daemon outcome is reported on the bar instead.
+func TestKillTimeout_RestartOfferDoesNotClobberRailFilterOverlay(t *testing.T) {
+	setRemoteTargetForTest(t, false)
+	setRestartActionForTest(t, func() error {
+		t.Fatal("the restart action must not run while the user is in a non-default state")
+		return nil
+	})
+
+	h := newTestHome(t)
+	resizeHome(h, 120, 45)
+	target := armKilledInstance(t, h, "wedged")
+
+	// Open the rail status filter from stateDefault, the way the `f` key does.
+	model, _ := h.showRailFilterOverlay()
+	hm := model.(*home)
+	require.Equal(t, stateFilterRail, hm.state, "the rail filter must be open")
+	require.NotNil(t, hm.selectionOverlay, "the filter overlay must be set")
+	states := tree.RailStates()
+	require.NotEmpty(t, states, "the filter must have at least one checkbox row")
+
+	// Toggle the cursor row's checkbox (space), capturing before/after so the
+	// preservation assertion is independent of the default filter state.
+	before := hm.selectionOverlay.Checks()
+	_, _ = hm.Update(tea.KeyMsg{Type: tea.KeySpace})
+	afterToggle := hm.selectionOverlay.Checks()
+	require.Len(t, afterToggle, len(before))
+	require.NotEqual(t, before[0], afterToggle[0],
+		"space must toggle the cursor row's checkbox while the filter is open")
+	toggledShown := afterToggle[0]
+
+	// The async kill comes back with the wedged-daemon error while the filter is
+	// still open. Before the fix this flipped m.state to stateConfirm and stamped
+	// a fresh confirmationOverlay for the daemon-restart offer, orphaning the
+	// filter overlay and its edits.
+	model, _ = hm.Update(instanceKilledMsg{target: target, err: wedgedKillResult()})
+	hm = model.(*home)
+
+	require.Equal(t, stateFilterRail, hm.state,
+		"the wedged-daemon outcome must not pop a modal over the open filter — the user keeps their UI state")
+	require.Nil(t, hm.confirmationOverlay,
+		"the restart confirm must not be raised over a non-default state")
+	require.NotNil(t, hm.selectionOverlay,
+		"the filter overlay must remain open so the user can resume and submit their edits")
+	preserved := hm.selectionOverlay.Checks()
+	require.Len(t, preserved, len(before))
+	require.Equal(t, afterToggle[0], preserved[0],
+		"the toggled checkbox must be preserved (the in-progress filter edit was not discarded)")
+
+	// The outcome is reported non-modally on the bar, the way the remote-target
+	// and actionElsewhere arms already route it.
+	assert.Contains(t, hm.errBox.FullError(), "could not be confirmed",
+		"the wedged local daemon must fall through to the non-modal outcome-unknown notice")
+	assert.Contains(t, hm.errBox.FullError(), "wedged",
+		"the notice must name the session whose kill outcome is unknown")
+
+	// The user can still complete the filter they were editing: Enter applies the
+	// boxes. After submit the toggled rail state is reflected on the sidebar, so
+	// the edit survived the async interruption.
+	model, _ = hm.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	hm = model.(*home)
+	require.Equal(t, stateDefault, hm.state, "Enter must close the filter overlay")
+	require.Nil(t, hm.selectionOverlay, "Enter must nil the filter overlay on submit")
+	require.Equal(t, toggledShown, hm.sidebar.RailStateShown(states[0]),
+		"the toggled checkbox must be applied to the sidebar filter on submit")
+}
+
+// TestKillTimeout_RestartOfferDoesNotReplaceExistingConfirm locks the worst case
+// on the same unguarded path: a live stateConfirm dialog — here a pending kill for
+// a second session — being silently replaced by the daemon-restart offer. Before
+// the fix confirmActionWithDetail overwrote m.confirmationOverlay (and its
+// OnConfirm/OnCancel), so the user's next keypress answered the restart question
+// and the destructive action they were confirming never ran. The fix leaves the
+// existing dialog untouched and routes the wedged outcome to the non-modal bar
+// notice instead; confirming afterwards still runs the user's intended action.
+func TestKillTimeout_RestartOfferDoesNotReplaceExistingConfirm(t *testing.T) {
+	setRemoteTargetForTest(t, false)
+	setRestartActionForTest(t, func() error {
+		t.Fatal("the restart action must not run over an already-open confirm dialog")
+		return nil
+	})
+
+	h := newTestHome(t)
+	resizeHome(h, 120, 45)
+	// alpha's kill is the one that hangs against the wedged daemon; its async
+	// instanceKilledMsg lands while the user is mid-confirming beta's kill.
+	alphaTarget := armKilledInstance(t, h, "alpha")
+	beta := newKillableInstance(t, "beta")
+	h.store.AddInstance(beta)
+	h.sidebar.SelectInstance(beta)
+	require.Same(t, beta, h.sidebar.GetSelectedInstance(), "beta must be selectable for its kill dialog")
+
+	// Open the kill confirmation for beta — stateConfirm with beta's dialog.
+	model, _ := h.handleKill()
+	hm := model.(*home)
+	require.Equal(t, stateConfirm, hm.state, "the kill verb must open beta's confirmation")
+	require.NotNil(t, hm.confirmationOverlay, "beta's kill dialog must be open")
+	betaDialog := hm.confirmationOverlay
+	dialogText := betaDialog.Render()
+	require.Contains(t, dialogText, "beta", "the open dialog must be beta's kill confirmation")
+	require.NotContains(t, dialogText, "Restart it?", "beta's kill dialog is not the daemon-restart offer")
+
+	// alpha's wedged-kill result arrives while beta's confirm is still open. Before
+	// the fix this replaced betaDialog with the restart offer (OnConfirm swapped to
+	// a daemonRestartRequestedMsg), silently dropping beta's pending kill.
+	model, _ = hm.Update(instanceKilledMsg{target: alphaTarget, err: wedgedKillResult()})
+	hm = model.(*home)
+
+	require.Equal(t, stateConfirm, hm.state,
+		"the wedged-daemon outcome must not pop a modal over the open confirm — the user keeps their dialog")
+	require.Same(t, betaDialog, hm.confirmationOverlay,
+		"the existing confirmation overlay must not be replaced by the daemon-restart offer")
+	assert.Contains(t, hm.confirmationOverlay.Render(), "beta",
+		"the dialog still belongs to beta's kill, not the restart offer")
+	assert.NotContains(t, hm.confirmationOverlay.Render(), "Restart it?",
+		"the restart-offer text must not appear over the existing confirm")
+
+	// The outcome is reported non-modally on the bar, naming alpha (the wedged
+	// session), without disturbing beta's dialog.
+	assert.Contains(t, hm.errBox.FullError(), "could not be confirmed",
+		"alpha's wedged kill must fall through to the non-modal outcome-unknown notice")
+	assert.Contains(t, hm.errBox.FullError(), "alpha",
+		"the notice must name the session whose kill outcome is unknown")
+
+	// Confirming still runs the user's intended action — beta's kill
+	// (startKillMsg) — never the daemon restart (daemonRestartRequestedMsg).
+	model, cmd := hm.handleStateConfirm(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("y")})
+	hm = model.(*home)
+	require.Equal(t, stateDefault, hm.state, "confirming closes the dialog")
+	require.NotNil(t, cmd, "the confirm must forward beta's kill action")
+	forwarded := cmd()
+	require.IsType(t, startKillMsg{}, forwarded,
+		"confirming must run beta's kill, not the daemon restart")
 }
