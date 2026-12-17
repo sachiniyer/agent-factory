@@ -98,11 +98,14 @@ func sessionWarnings(instance *session.Instance) []string {
 // pane is too short to keep at least one row of its own content. A banner
 // taller than height-1 keeps its first rows: the earliest notice is the one
 // the web banner leads with too.
-func warningBanner(instance *session.Instance, width, height int) []string {
+//
+// answerKey is forwarded to questionBanner: the banner advertises the answer
+// key only when the pane's effective instance is the session the key targets.
+func warningBanner(instance *session.Instance, width, height int, answerKey bool) []string {
 	if instance == nil || width < 3 || height < 2 || teardownFallback(instance) != "" {
 		return nil
 	}
-	rows := questionBanner(instance, width)
+	rows := questionBanner(instance, width, answerKey)
 	warnings := sessionWarnings(instance)
 	if len(warnings) == 0 && len(rows) == 0 {
 		return nil

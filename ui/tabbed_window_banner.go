@@ -33,7 +33,7 @@ func (w *TabbedWindow) applyContentSize() {
 // sized, it re-sizes the content beneath it. Event-loop only, like Resize.
 func (w *TabbedWindow) syncWarningBanner() []string {
 	iw, ih := w.innerSize()
-	rows := warningBanner(w.effectiveInstance(), iw, ih)
+	rows := warningBanner(w.effectiveInstance(), iw, ih, w.answerKeyAdvertised())
 	if len(rows) != w.bannerRows {
 		w.bannerRows = len(rows)
 		w.applyContentSize()

@@ -130,6 +130,15 @@ type TabbedWindow struct {
 	// tab drag is active. It is render-only and never changes pane focus.
 	dropTarget bool
 
+	// answerTarget is the session the answer key (i) will act on — the sidebar
+	// cursor's row (RowVerbTarget). The pane's question banner advertises the
+	// key only when its effective instance is this session, so the banner never
+	// names a key whose target is a different session than the one it shows
+	// (#8448 fix). Set by the app each frame before the window renders; nil
+	// (or a different session) suppresses the advertisement but leaves the
+	// "? <question>" row.
+	answerTarget *session.Instance
+
 	// preview is a transient render binding for #1321. While set, the window
 	// still owns its committed store.OpenPane binding, but capture/render uses
 	// preview.instance + preview.tab and the header makes that explicit.
@@ -334,7 +343,7 @@ func tabLabelFor(inst *session.Instance, idx int) string {
 func (w *TabbedWindow) SetRect(r layout.Rect) {
 	w.rect = r
 	iw, ih := w.innerSize()
-	w.bannerRows = len(warningBanner(w.effectiveInstance(), iw, ih))
+	w.bannerRows = len(warningBanner(w.effectiveInstance(), iw, ih, w.answerKeyAdvertised()))
 	w.applyContentSize()
 }
 
@@ -429,6 +438,27 @@ func (w *TabbedWindow) SetSidebarSelected(on bool) {
 // SetDropTarget marks whether this pane is the current tab-drag drop target.
 func (w *TabbedWindow) SetDropTarget(on bool) {
 	w.dropTarget = on
+}
+
+// SetAnswerTarget records the session the answer key (i) targets — the sidebar
+// cursor's row — so the pane's question banner advertises the key only when it
+// shows that session. nil (the default, or a row with no session) suppresses
+// the advertisement; the "? <question>" row itself is unchanged. The app sets
+// this each frame before the window renders, the same way it sets the selection
+// hint.
+func (w *TabbedWindow) SetAnswerTarget(target *session.Instance) {
+	w.answerTarget = target
+}
+
+// answerKeyAdvertised reports whether the answer key's target is the session
+// this pane is showing — the pane's effective instance equals the cursor's
+// row — so the banner names a key whose target it actually performs. While a
+// preview owns this pane, effectiveInstance() is the cursor's instance, so a
+// previewing pane advertises; a pane whose committed binding is not the
+// cursor's session does not.
+func (w *TabbedWindow) answerKeyAdvertised() bool {
+	inst := w.effectiveInstance()
+	return inst != nil && inst == w.answerTarget
 }
 
 // registerZones records this frame's hit-test rects: the whole pane as the

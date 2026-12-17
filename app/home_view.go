@@ -251,6 +251,11 @@ func (m *home) View() string {
 			cols = append(cols, ui.FirstRunWorkspace(m.lastLayout.Workspace))
 		}
 	}
+	// The answer key (i) targets the sidebar cursor's row, not whichever pane
+	// the banner renders, so each pane advertises the key only when its
+	// effective instance is that session (#8448 fix). Resolved once: every
+	// pane shares the same cursor-derived target this frame.
+	answerTarget := m.sidebar.RowVerbTarget()
 	for i, p := range m.visiblePanes {
 		if i > 0 {
 			cols = append(cols, m.renderDivider(i-1))
@@ -258,6 +263,7 @@ func (m *home) View() string {
 		if w := m.paneWindows[p.ID()]; w != nil {
 			w.SetSidebarSelected(m.paneMatchesSelection(p))
 			w.SetSelectionHint(m.paneSelectionHint(p))
+			w.SetAnswerTarget(answerTarget)
 			w.SetDropTarget(m.tabDragDropTargetRegion() == layout.PaneRegion(p.ID()))
 			cols = append(cols, w.View())
 		}
