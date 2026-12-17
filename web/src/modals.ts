@@ -391,7 +391,8 @@ export function newSessionModal(
   inPlaceBox.addEventListener("change", syncSubmitState);
 
   defaults.body.append(field("Program", programSelect), field("Backend", backendSelect), backendHint,
-    field("Work in the project checkout", inPlaceBox), inPlaceHint, accountBlock);
+    h("label", { class: "af-check-row" }, inPlaceBox, h("span", {}, "Work in the project checkout")), inPlaceHint,
+    accountBlock);
   body.append(field("Title", titleInput), field("Project", projectSelect), field("Prompt", promptArea), accountSlot, defaults.el);
 
   renderPrograms();

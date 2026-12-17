@@ -110,3 +110,30 @@ func TestGeneralHelpNamesTheCheckoutToggle(t *testing.T) {
 		"the legend must name the checkout toggle's key; got:\n%s", content)
 	require.Contains(t, content, "account · project checkout")
 }
+
+// The "Session created" card must not promise an isolated worktree to a session
+// that works in the project checkout (#8449).
+func TestInstanceStartHelpNamesTheProjectCheckoutForAnInPlaceSession(t *testing.T) {
+	base, err := session.NewInstance(session.InstanceOptions{
+		Title: "here", Path: t.TempDir(), Program: "claude",
+	})
+	require.NoError(t, err)
+	data := base.ToInstanceData()
+	data.Status = session.Running
+	data.Liveness = session.LiveRunning
+	data.Branch = "main"
+	data.Worktree = session.GitWorktreeData{
+		RepoPath: data.Path, WorktreePath: data.Path, SessionName: data.Title,
+		BranchName: "main", ExternalWorktree: true,
+	}
+	inst, err := session.FromInstanceData(data)
+	require.NoError(t, err)
+	require.True(t, inst.IsExternalWorktree(), "precondition: the row is in place")
+
+	content := xansi.Strip(helpStart(inst).toContent())
+	assert.Contains(t, content, "(the project checkout · no worktree)")
+	assert.NotContains(t, content, "isolated worktree")
+
+	worktree := xansi.Strip(helpStart(newStartedInstance(t, "isolated")).toContent())
+	assert.Contains(t, worktree, "isolated worktree", "an ordinary session keeps its wording")
+}

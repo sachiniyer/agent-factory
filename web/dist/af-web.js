@@ -7101,7 +7101,7 @@ function isMutationOutcomeUncertain(e) {
   return isMutationCommittedError(e) || !(e instanceof ApiError) || !e.daemonRejected;
 }
 var CLIENT_VERSION_HEADER = "X-AF-Client-Version";
-var CLIENT_VERSION = "6d8a15b22b2b";
+var CLIENT_VERSION = "97495fdb0ba6";
 async function af(method, body, token2, signal) {
   const headers = {
     "Content-Type": "application/json",
@@ -14199,7 +14199,7 @@ function newSessionModal(projects, defaultProject2, callbacks) {
     field("Program", programSelect),
     field("Backend", backendSelect),
     backendHint,
-    field("Work in the project checkout", inPlaceBox),
+    h("label", { class: "af-check-row" }, inPlaceBox, h("span", {}, "Work in the project checkout")),
     inPlaceHint,
     accountBlock
   );

@@ -485,6 +485,11 @@ func (h helpTypeInstanceStart) toContent() string {
 		keyStyle.Render(helpKey(keys.KeyAttach)) + descStyle.Render("     - Attach to the session full-screen"),
 		keyStyle.Render(tmux.DetachKeyDisplay) + descStyle.Render("     - Leave full-screen"),
 	}
+	// An in-place session (#8449, `--here`) has no worktree of its own: it works
+	// in the project checkout, and deleting it leaves the tree and branch be.
+	if h.instance.IsExternalWorktree() {
+		branchLine = "• Git branch: %s (the project checkout · no worktree)"
+	}
 	if h.instance.Capabilities().Workspace == session.WorkspaceRemote {
 		branchLine = "• Git branch: %s (in the sandbox's workspace)"
 		runLine = "• Agent process running in the sandbox"
