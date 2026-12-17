@@ -13,6 +13,7 @@ import (
 	"github.com/sachiniyer/agent-factory/config"
 	"github.com/sachiniyer/agent-factory/keys"
 	"github.com/sachiniyer/agent-factory/session"
+	"github.com/sachiniyer/agent-factory/session/git"
 )
 
 // The naming form's checkout toggle (#8449) is the TUI half of
@@ -116,20 +117,13 @@ func TestGeneralHelpNamesTheCheckoutToggle(t *testing.T) {
 // The "Session created" card must not promise an isolated worktree to a session
 // that works in the project checkout (#8449).
 func TestInstanceStartHelpNamesTheProjectCheckoutForAnInPlaceSession(t *testing.T) {
-	base, err := session.NewInstance(session.InstanceOptions{
-		Title: "here", Path: t.TempDir(), Program: "claude",
-	})
+	// Built like newStartedInstance, then given an external worktree, rather
+	// than through FromInstanceData: a Running row there restores and attaches
+	// a real tmux session, which a help-text test has no reason to touch (#8532).
+	inst := newStartedInstance(t, "here")
+	gw, err := git.NewGitWorktreeFromStorage(inst.Path, inst.Path, inst.Title, "main", "", true, false)
 	require.NoError(t, err)
-	data := base.ToInstanceData()
-	data.Status = session.Running
-	data.Liveness = session.LiveRunning
-	data.Branch = "main"
-	data.Worktree = session.GitWorktreeData{
-		RepoPath: data.Path, WorktreePath: data.Path, SessionName: data.Title,
-		BranchName: "main", ExternalWorktree: true,
-	}
-	inst, err := session.FromInstanceData(data)
-	require.NoError(t, err)
+	inst.SetGitWorktreeForTest(gw)
 	require.True(t, inst.IsExternalWorktree(), "precondition: the row is in place")
 
 	content := xansi.Strip(helpStart(inst).toContent())
