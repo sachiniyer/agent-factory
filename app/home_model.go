@@ -185,6 +185,16 @@ type home struct {
 	// takeover) has had the real terminal at least once, so Run's exit path knows
 	// to leave it the way the shell expects (#6063).
 	tookTerminal atomic.Bool
+	// titlePushed records that Run pushed the user's terminal title onto the
+	// title stack, so exactly one exit path pops it (#8449 TP-5).
+	titlePushed atomic.Bool
+	// titleStale is set when something else had the terminal and may have set
+	// its own title (a full-screen attach, an ExecProcess child); the next
+	// Update writes af's title again even if it has not changed.
+	titleStale atomic.Bool
+	// titleTracker remembers the terminal title last written, so it is written
+	// only on a change. Event-loop owned.
+	titleTracker ui.TerminalTitleTracker
 	// appConfig stores persistent application configuration
 	appConfig *config.Config
 	// appState stores persistent application state like seen help screens

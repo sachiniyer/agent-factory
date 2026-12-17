@@ -245,6 +245,7 @@ func (m *home) enterAccountLogin(agent, name, sessionName, socketPath string) te
 	cmd := execAccountLoginAttach(sessionName, socketPath)
 	return tea.ExecProcess(cmd, func(err error) tea.Msg {
 		bareAttachCleanup(cmd)
+		m.titleStale.Store(true) // the attached client may have set its own title (#8449 TP-5)
 		return accountLoginDoneMsg{agent: agent, name: name, err: err}
 	})
 }
