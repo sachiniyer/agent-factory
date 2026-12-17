@@ -441,8 +441,16 @@ func (m *home) handleInstanceKilled(msg instanceKilledMsg) (tea.Model, tea.Cmd) 
 		// be routed here (#4824).
 		if errors.Is(msg.err, errDaemonUnresponsive) {
 			// The offer is a modal, so not while the user is leaving this
-			// project (#7379); the outcome-unknown notice below says it instead.
-			if !isRemoteTarget() && !m.actionElsewhere(msg.target.repoID) {
+			// project (#7379) — nor while any other overlay owns the keyboard.
+			// This instanceKilledMsg is dispatched by message type regardless of
+			// m.state, so it can land while the user is in a confirmation, the
+			// rail filter, or any other non-default state; confirmActionWithDetail
+			// would then unconditionally clobber it (set m.state = stateConfirm and
+			// overwrite m.confirmationOverlay), the exact "yank their selection or
+			// pop a modal onto them" instanceStartedMsg's userStillWatching guard
+			// avoids. Gate on stateDefault, the way that handler does, and fall
+			// through to the non-modal outcome-unknown notice below instead.
+			if !isRemoteTarget() && !m.actionElsewhere(msg.target.repoID) && m.state == stateDefault {
 				return m, m.offerDaemonRestart(msg.target.title)
 			}
 			action, where := m.outcomeScope(fmt.Sprintf("killing session '%s'", msg.target.title), msg.target.repoID, msg.target.repoRoot)
