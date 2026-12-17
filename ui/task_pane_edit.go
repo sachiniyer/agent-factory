@@ -454,7 +454,7 @@ func (s *TaskPane) renderEditMode() string {
 		b.WriteString(editTitleStyle.Render("New task"))
 	} else if s.selectedTaskInRange() {
 		tsk := s.tasks[s.selectedIdx]
-		b.WriteString(editTitleStyle.Render(fmt.Sprintf("Edit task %s", tsk.ID)))
+		b.WriteString(editTitleStyle.Render(s.withDraftLabel("Edit task "+tsk.ID, tsk)))
 	}
 	b.WriteString("\n")
 
@@ -588,7 +588,7 @@ func (s *TaskPane) renderEditMode() string {
 		// The action row is contextual (#5538), the same contract the Trigger
 		// selector's "←/→ switch" already follows: r/x/D fire only from
 		// selector/button stops. At a text stop they are typed input (#4838).
-		var tiers []string
+		var tiers, draftFallback []string
 		if s.textFocusStop() {
 			// A text stop lists no verb at all, not even as a destination
 			// (#6400). The row used to read "tab → r run now · …", and
@@ -640,7 +640,11 @@ func (s *TaskPane) renderEditMode() string {
 					toggle + " · D del · esc",
 				}
 			}
+			// A draft's marker (#8535) leads every tier; where none fits,
+			// it keeps the toggle state and esc and drops the other verbs.
+			draftFallback = []string{toggle + " · esc"}
 		}
+		tiers = s.withDraftTiers(tiers, draftFallback...)
 		b.WriteString(ActionHint(fitLine(firstFittingTier(tiers, s.width), s.width)))
 	}
 
