@@ -1,0 +1,164 @@
+package ui
+
+import (
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/sachiniyer/agent-factory/session"
+	"github.com/sachiniyer/agent-factory/ui/store"
+	"github.com/sachiniyer/agent-factory/ui/tree"
+)
+
+// findInstanceByTitle returns the projection instance titled title, or fails.
+func findInstanceByTitle(s *Sidebar, t *testing.T, title string) *session.Instance {
+	t.Helper()
+	for _, inst := range s.proj.GetInstances() {
+		if inst.Title == title {
+			return inst
+		}
+	}
+	require.Failf(t, "fixture missing instance", "no instance titled %q", title)
+	return nil
+}
+
+// TestRailFilterSearchPickLandsOnHiddenArchivedRow mirrors
+// TestRailFilterSearchPickLandsOnAHiddenRow for an archived target: with the
+// rail filter's Archived state switched off, a `/` search pick of an archived
+// session must land on its row and stay there. pushSelection never records an
+// archived row as the store binding (it writes only live SectionInstances
+// rows), so the picked row's filter exemption cannot come from the store — it
+// must survive on its own until the cursor leaves it. Before the fix the rail
+// pin lapsed the moment SetSelectedInstance returned, the very next sync
+// (fired inside the pick handler) dropped the row, and the cursor drifted onto
+// a neighboring live session that pushSelection then committed as the store's
+// display selection.
+func TestRailFilterSearchPickLandsOnHiddenArchivedRow(t *testing.T) {
+	s := newFilterSidebar(t)
+	s.SetRailStatesShown(onlyHide(tree.RailStateArchived))
+	require.Equal(t, []string{"busy", "idle-one", "idle-two"}, railRowTitles(s),
+		"precondition: Archived off hides the archived row")
+
+	putAway := findInstanceByTitle(s, t, "put-away")
+	busy := findInstanceByTitle(s, t, "busy")
+	require.Same(t, busy, s.proj.GetSelectedInstance(),
+		"precondition: the store binding names the prior live selection")
+
+	s.SelectInstance(putAway)
+
+	// The cursor-derived selection must be the picked archived session — the
+	// bug drifted it onto a live neighbor.
+	sel := s.GetSelectedInstance()
+	require.NotNil(t, sel)
+	assert.Equal(t, "put-away", sel.Title, "the picked archived row must stay selected")
+	assert.Same(t, putAway, sel)
+
+	// The row must stay on the rail through the sync the pick handler itself
+	// fires, rather than evaporate and re-clamp the cursor elsewhere.
+	assert.Contains(t, railRowTitles(s), "put-away",
+		"the picked archived row must stay on the rail")
+
+	// The store binding never holds an archived row (pushSelection writes only
+	// live rows) — but it must NOT be hijacked onto a neighboring live session:
+	// it keeps the prior live selection it held before the pick.
+	assert.Same(t, busy, s.proj.GetSelectedInstance(),
+		"the store binding keeps the prior live row, not a drifted neighbor")
+}
+
+// TestArchivedSearchPickPersistsWithoutFilter is the control: with no state
+// filtered off, the same archived pick keeps the cursor on the archived row
+// across the sync the pick handler fires. (The store binding still keeps the
+// prior live session — the documented divergence an archived row never pushes
+// itself into the store binding — so that is NOT asserted here.)
+func TestArchivedSearchPickPersistsWithoutFilter(t *testing.T) {
+	s := newFilterSidebar(t)
+	require.False(t, s.RailFilterActive(), "precondition: no state is hidden")
+
+	putAway := findInstanceByTitle(s, t, "put-away")
+	s.SelectInstance(putAway)
+
+	sel := s.GetSelectedInstance()
+	require.NotNil(t, sel)
+	assert.Equal(t, "put-away", sel.Title, "the picked archived row must be selected")
+	assert.Same(t, putAway, sel)
+	assert.Contains(t, railRowTitles(s), "put-away", "the archived row stays on the rail")
+}
+
+// TestRailFilterArchivedPickRowVerbTarget pins the restore end of the bug: with
+// the cursor on the picked archived row, a selection-scoped row verb — the
+// footer's restore hint plus Enter/`o` (#2489), which read
+// Sidebar.GetSelectedInstance/RowVerbTarget — must resolve exactly the session
+// the user searched for. Before the fix the cursor drifted onto an unrelated
+// live session, so the verb would have attached/restored the wrong one.
+func TestRailFilterArchivedPickRowVerbTarget(t *testing.T) {
+	s := newFilterSidebar(t)
+	s.SetRailStatesShown(onlyHide(tree.RailStateArchived))
+
+	putAway := findInstanceByTitle(s, t, "put-away")
+	s.SelectInstance(putAway)
+	require.Same(t, putAway, s.GetSelectedInstance(), "precondition: the pick landed and stayed")
+
+	assert.Same(t, putAway, s.RowVerbTarget(),
+		"a selection-scoped verb must resolve the picked archived row, not a drifted live one")
+}
+
+// TestRailFilterArchivedPickDropsWhenCursorLeaves pins the leaving half of the
+// fix's exemption lifecycle: once the cursor deliberately leaves the picked
+// archived row, the row loses its filter exemption and leaves the rail — the
+// pin does not strand a hidden row open after the cursor has gone. (A live row
+// the cursor moves to is exempt via the store binding, so the picked archived
+// row is the only one that must leave.)
+func TestRailFilterArchivedPickDropsWhenCursorLeaves(t *testing.T) {
+	s := NewSidebar(store.NewProjection())
+	liveInst := archTestInstance(t, "live-one", session.Ready)
+	addAgentShellTabs(liveInst)
+	putAway := archTestInstance(t, "put-away", session.Archived)
+	addTestInstance(s, liveInst)
+	addTestInstance(s, putAway)
+	s.SetSize(40, 40)
+	s.SelectInstance(liveInst)
+	s.SetRailStatesShown(onlyHide(tree.RailStateArchived))
+	require.Equal(t, []string{"live-one"}, railRowTitles(s), "precondition: Archived off hides the archived row")
+
+	s.SelectInstance(putAway)
+	require.Same(t, putAway, s.GetSelectedInstance(), "the pick landed on the archived row")
+	require.Contains(t, railRowTitles(s), "put-away", "the picked row stays on the rail while the cursor is on it")
+
+	// Navigate back up into the live instance's tab stops.
+	s.Up()
+	sel := s.GetSelection()
+	require.Equal(t, SectionInstances, sel.Kind, "the cursor returned to a live tab")
+	require.True(t, sel.IsTab)
+	assert.NotContains(t, railRowTitles(s), "put-away",
+		"leaving the picked archived row must drop it from the rail")
+	assert.Same(t, liveInst, s.GetSelectedInstance())
+}
+
+// TestRailFilterArchivedPickReassignsToAnotherPick pins the re-pin transfer: a
+// second search pick onto a different hidden archived row moves the exemption
+// to the new row and drops the old one, so the archived folder never holds an
+// unselected, unexempt row open.
+func TestRailFilterArchivedPickReassignsToAnotherPick(t *testing.T) {
+	s := NewSidebar(store.NewProjection())
+	base := time.Date(2026, 7, 10, 12, 0, 0, 0, time.UTC)
+	one := archTestInstance(t, "put-away-one", session.Archived)
+	one.CreatedAt = base.Add(2 * time.Minute) // newer -> renders first in the folder
+	two := archTestInstance(t, "put-away-two", session.Archived)
+	two.CreatedAt = base.Add(1 * time.Minute)
+	addTestInstance(s, one)
+	addTestInstance(s, two)
+	s.SetSize(40, 40)
+	s.SetRailStatesShown(onlyHide(tree.RailStateArchived))
+
+	s.SelectInstance(one)
+	require.Same(t, one, s.GetSelectedInstance())
+	assert.Contains(t, railRowTitles(s), "put-away-one")
+
+	s.SelectInstance(two)
+	assert.Same(t, two, s.GetSelectedInstance(), "the second pick lands and stays")
+	assert.Contains(t, railRowTitles(s), "put-away-two", "the newly picked row stays on the rail")
+	assert.NotContains(t, railRowTitles(s), "put-away-one",
+		"the prior archived pick drops once the cursor leaves it for another")
+}
