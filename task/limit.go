@@ -849,10 +849,13 @@ func nextTimeOfDay(now time.Time, loc *time.Location, hour, minute int) time.Tim
 
 // claudeStaleResetWindow is how long after a reset the banner names could
 // still be on screen: Claude's longest window is a week, so a yearless reset
-// date or a named weekday that passed within the last week is the spent wall a
-// banner still on screen names, not next year's/week's occurrence. Used by
-// yearlessResetDate (the yearless-date form) and nextWeekday (the weekly
-// weekday form).
+// date that passed within the last week is the spent wall a banner still on
+// screen names, not next year's occurrence. Used by yearlessResetDate (the
+// yearless-date form). The weekly weekday form does NOT use it: the weekly
+// period equals this window, so the past-within-window check carries no
+// signal there — a same-weekday past clock time is always within the window,
+// and a fresh banner first read after that clock time legitimately refers to
+// next week's occurrence (under seven days away). See nextWeekday.
 const claudeStaleResetWindow = 7 * 24 * time.Hour
 
 // fiveHourLimitWindow is the duration of the usage-limit window a bare
@@ -889,28 +892,30 @@ func yearlessResetDate(now time.Time, loc *time.Location, year int, month time.M
 }
 
 // nextWeekday resolves a weekly weekday reset phrase (Claude's "resets Monday
-// at 2pm") to an absolute instant in loc.
+// at 2pm") to the next instant in loc that falls on target at hour:minute and
+// is strictly after now. When today is the target weekday but the clock time
+// has already passed, it rolls a full week forward.
 //
-// The only case where today's occurrence can already have passed is when today
-// IS the target weekday and the clock time has passed: in that case the banner
-// on screen is today's spent wall when its reset passed within
-// claudeStaleResetWindow (a week — the weekly window), mirroring the
-// stale-banner handling of yearlessResetDate and nextTimeOfDay; otherwise it
-// rolls a full week forward. The weekday form uses this past-within-window
-// bound (rather than nextTimeOfDay's "tomorrow within the window" check)
-// because the weekly period equals the window — a fresh banner for next week
-// is always within the window when today's clock has passed — so only the
-// banner-still-on-screen freshness bound distinguishes a stale wall.
+// Unlike the time-only form (nextTimeOfDay) and the yearless-date form
+// (yearlessResetDate), this weekly form deliberately has NO stale-banner
+// handling. claudeStaleResetWindow (7 days) equals the weekly period, so a
+// same-weekday past clock time is always within the window — a same-day spent
+// wall is indistinguishable from a fresh banner whose next-week occurrence is
+// under seven days away ("resets Monday at 2pm" first read on Monday at 3pm
+// legitimately means next Monday at 2pm). Treating every same-weekday past
+// clock time as today's spent wall would therefore mint an already-expired
+// reset on the fresh case, and the daemon (daemon/limitresume.go) would
+// compute an already-due resume deadline and retry before the actual reset.
+// The parser rolls a week forward instead, and the unchanged-banner
+// spent-wall property for the weekly form is what the daemon's evidence
+// dedupe (#6765) keeps on a re-read of a banner already recorded — that is
+// the layer with the "this banner is unchanged" signal the parser lacks as
+// inputs (now, loc, target, hour, minute).
 func nextWeekday(now time.Time, loc *time.Location, target time.Weekday, hour, minute int) time.Time {
 	base := now.In(loc)
 	daysAhead := (int(target) - int(base.Weekday()) + 7) % 7
 	candidate := time.Date(base.Year(), base.Month(), base.Day(), hour, minute, 0, 0, loc).AddDate(0, 0, daysAhead)
 	if !candidate.After(now) {
-		// Today is the target weekday and the clock time already passed: a
-		// reset that passed within the weekly window is today's spent wall.
-		if now.Sub(candidate) <= claudeStaleResetWindow {
-			return candidate
-		}
 		candidate = candidate.AddDate(0, 0, 7)
 	}
 	return candidate

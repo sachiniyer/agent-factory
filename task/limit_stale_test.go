@@ -12,9 +12,10 @@ import (
 // ("resets 2pm", "try again at 6:34 AM") is first parsed AFTER the stated clock
 // time has already passed — the daemon-down-across-the-reset case — the banner
 // on screen names today's spent wall, not tomorrow's occurrence. The
-// yearless-date form was fixed for this in #8516; the time-only and weekly
-// weekday forms were not, so a stale parse rolled the wall ~24h into the
-// future and parked a free session for a day.
+// yearless-date form was fixed for this in #8516; the time-only form was not,
+// so a stale parse rolled the wall ~24h into the future and parked a free
+// session for a day. (The weekly weekday form is the sibling this fix does NOT
+// extend to the parser — see TestNextWeekdayStaleBanner.)
 //
 // fiveHourLimitWindow bounds it: a 5h-window banner names a reset within 5h,
 // so tomorrow's occurrence is only a candidate once it is within that window
@@ -111,11 +112,18 @@ func TestNextTimeOfDayStaleBanner(t *testing.T) {
 	}
 }
 
-// TestNextWeekdayStaleBanner pins the fix for the weekly weekday reset form:
-// "resets Monday at 2pm" read on the target weekday after the clock time has
-// passed names today's spent wall (within claudeStaleResetWindow), mirroring
-// the yearless-date and time-only forms. A genuinely future weekday still
-// resolves to its next occurrence.
+// TestNextWeekdayStaleBanner documents that the weekly weekday reset form
+// deliberately has NO parser-level stale-banner handling: when "resets Monday
+// at 2pm" is read on its target weekday AFTER the clock time has passed, the
+// banner COULD be today's spent wall — but a fresh banner printed on Monday at
+// 3pm legitimately refers to next Monday (less than seven days away), and
+// nextWeekday's inputs (now, loc, target, hour, minute) carry no signal that
+// distinguishes those. A same-weekday past clock time is therefore always
+// rolled a full week forward (the pre-existing behavior), and the unchanged
+// banner's spent-wall property is what the daemon's evidence dedupe (#6765)
+// keeps on a re-read of a recorded banner — that is the layer with the "this
+// banner is unchanged" evidence the parser lacks. A genuinely future weekday
+// still resolves to its next occurrence.
 func TestNextWeekdayStaleBanner(t *testing.T) {
 	loc := nyLoc(t)
 	weekly := "  ⎿  You've hit your weekly limit · resets Monday at 2pm (America/New_York)\n"
@@ -133,9 +141,9 @@ func TestNextWeekdayStaleBanner(t *testing.T) {
 		want time.Time
 	}{
 		{
-			name: "read 30m after Monday's 2pm reset names today's spent wall",
+			name: "read 30m after Monday's 2pm clock rolls a week forward (fresh banner for next Monday is possible)",
 			now:  time.Date(2026, 7, 6, 14, 30, 0, 0, loc), // Mon 2:30pm
-			want: time.Date(2026, 7, 6, 14, 0, 0, 0, loc),  // Mon 2pm today (spent)
+			want: time.Date(2026, 7, 13, 14, 0, 0, 0, loc), // next Mon 2pm
 		},
 		{
 			name: "read before Monday's 2pm resolves to today (future)",
