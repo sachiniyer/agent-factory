@@ -85,17 +85,20 @@ func TestRefreshStatuses_SendPathParkedRow_TimeOnlyPhraseCanDriftResetByOneDay(t
 	}
 }
 
-// TestRefreshStatuses_SendPathParkedRow_NoEvidenceStillDrifts documents the
-// pre-fix shape: a park that stores a reset WITHOUT its phrase (the old
-// SetLimitReached path, or any caller that resolves a reset without parsing a
-// banner) still drifts when the first poll is after the stated time. This is
-// the behavior the fix moves OFF the send path: callers that DO parse a banner
-// now use SetLimitReachedAtEvidence, so the drift no longer reaches them. A
-// caller that genuinely has no phrase (a no-reset banner, or a display-only
-// mirror) still passes "" and the poll adopts the phrase on the first
-// re-read — which is correct for those paths, since they have no first parse to
-// keep.
-func TestRefreshStatuses_SendPathParkedRow_NoEvidenceStillDrifts(t *testing.T) {
+// TestRefreshStatuses_SendPathParkedRow_NoEvidenceReparseKeepsSpentWall
+// shows the parser-level stale-banner fix closing the drift the send-path
+// evidence fix (#6765) could not: a park that stored a reset WITHOUT its
+// phrase (the old SetLimitReached path, or any caller that resolves a reset
+// without parsing a banner) has an empty evidence slot, so the poll re-parses
+// the still-visible banner against the later clock. Before the limit-parser
+// fix that re-parse rolled a time-only phrase ("try again at 6:34 AM") read
+// past 6:34 to the NEXT day — drifting the stored reset by ~24h. Now
+// nextTimeOfDay recognizes the stale banner and returns today's spent wall,
+// so the re-parse lands on the same instant the row already carried and the
+// reset does not move. (A caller that genuinely has no phrase — a no-reset
+// banner, a display-only mirror — still adopts the phrase on the first
+// re-read, which is correct for those paths.)
+func TestRefreshStatuses_SendPathParkedRow_NoEvidenceReparseKeepsSpentWall(t *testing.T) {
 	now := time.Date(2026, 11, 4, 6, 0, 0, 0, time.Local)
 	prevNow := nowFunc
 	nowFunc = func() time.Time { return now }
@@ -106,13 +109,15 @@ func TestRefreshStatuses_SendPathParkedRow_NoEvidenceStillDrifts(t *testing.T) {
 	inst := registerStarted(t, manager, repoID, repoPath, "limited", backend, true, session.Running)
 	inst.Program = "codex"
 
-	// The pre-fix send-path park shape: a resolved reset with NO phrase.
+	// The send-path park shape: a resolved reset with NO phrase.
 	todayReset := time.Date(2026, 11, 4, 6, 34, 0, 0, time.Local).UTC()
 	inst.SetLimitReached(todayReset)
 	manager.persistInstance(repoID, inst)
 
 	// Advance past the stated time and poll: the empty evidence slot lets the
-	// poll re-parse against the later clock, moving the reset to tomorrow.
+	// poll re-parse against the later clock, but the stale banner names today's
+	// already-fired wall (tomorrow's 6:34 AM is still ~24h away, outside the
+	// 5h window a fresh banner could name), so the reset stays put.
 	now = time.Date(2026, 11, 4, 6, 40, 0, 0, time.Local)
 	manager.RefreshStatuses()
 
@@ -120,9 +125,8 @@ func TestRefreshStatuses_SendPathParkedRow_NoEvidenceStillDrifts(t *testing.T) {
 	if !ok {
 		t.Fatal("a still-visible banner must not drop its stored reset")
 	}
-	tomorrowReset := time.Date(2026, 11, 5, 6, 34, 0, 0, time.Local).UTC()
-	if !gotReset.Equal(tomorrowReset) {
-		t.Fatalf("after 6:40 poll with no stored evidence: LimitResetAt=%v, want %v (a park without evidence drifts to the next day — this is the behavior the fix moves off the send path)", gotReset, tomorrowReset)
+	if !gotReset.Equal(todayReset) {
+		t.Fatalf("after 6:40 poll with no stored evidence: LimitResetAt=%v, want %v (a stale time-only banner re-parsed past its reset names today's spent wall, not tomorrow's — the parser fix closes the drift #6765's evidence fix could not)", gotReset, todayReset)
 	}
 	if got := inst.LimitResetEvidence(); got != "try again at 6:34 AM" {
 		t.Fatalf("after 6:40 poll: LimitResetEvidence=%q, want the adopted phrase", got)

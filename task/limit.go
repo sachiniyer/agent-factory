@@ -821,21 +821,50 @@ func parseClockTime(s string) (hour, minute int, ok bool) {
 	return hour, minute, true
 }
 
-// nextTimeOfDay returns the next instant in loc whose clock reads hour:minute
-// and that is strictly after now — today if it has not passed, else tomorrow.
+// nextTimeOfDay resolves a bare clock-time reset phrase (Claude's "resets 2pm",
+// Codex's "try again at 6:34 AM") to an absolute instant in loc.
+//
+// When today's clock time has not yet passed it is today's occurrence. When it
+// has passed, the banner on screen is the spent wall named unless tomorrow's
+// occurrence could itself be a fresh banner's reset — a 5h-window banner names
+// a reset within fiveHourLimitWindow, so tomorrow is only a candidate once it
+// falls within that window of now; before then the spent wall stands. This
+// mirrors the stale-banner handling of yearlessResetDate (the yearless-date
+// form): the time-only form previously rolled unconditionally to tomorrow,
+// minting a wall ~24h in the future from a banner already past its reset.
 func nextTimeOfDay(now time.Time, loc *time.Location, hour, minute int) time.Time {
 	base := now.In(loc)
 	candidate := time.Date(base.Year(), base.Month(), base.Day(), hour, minute, 0, 0, loc)
 	if !candidate.After(now) {
+		// Today's clock time already passed. Tomorrow's occurrence cannot be a
+		// fresh 5h-window banner's reset until it is within fiveHourLimitWindow
+		// of now; until then the banner still on screen is today's spent wall.
+		if candidate.AddDate(0, 0, 1).Sub(now) > fiveHourLimitWindow {
+			return candidate
+		}
 		candidate = candidate.AddDate(0, 0, 1)
 	}
 	return candidate
 }
 
-// claudeStaleResetWindow is how long after a yearless reset date passed a
-// reading still names that date rather than next year's. Claude's longest
-// window is a week, so a banner can only still be on screen within that.
+// claudeStaleResetWindow is how long after a reset the banner names could
+// still be on screen: Claude's longest window is a week, so a yearless reset
+// date or a named weekday that passed within the last week is the spent wall a
+// banner still on screen names, not next year's/week's occurrence. Used by
+// yearlessResetDate (the yearless-date form) and nextWeekday (the weekly
+// weekday form).
 const claudeStaleResetWindow = 7 * 24 * time.Hour
+
+// fiveHourLimitWindow is the duration of the usage-limit window a bare
+// clock-time reset phrase names a reset within: the 5-hour rolling limit for
+// the Claude ("resets 2pm (…)", "reset at 2pm") and Codex ("try again at
+// 6:34 AM") time-only forms. nextTimeOfDay uses it to tell a stale
+// (already-fired) banner from a fresh one: a banner printed within this window
+// BEFORE today's stated clock time cannot refer to tomorrow's occurrence until
+// that occurrence falls within the window of now (a 5h banner reset is at most
+// 5h in the future when printed), so today's spent wall stands until tomorrow
+// is within the window.
+const fiveHourLimitWindow = 5 * time.Hour
 
 // yearlessResetDate returns month/day at hour:minute in loc for a yearless
 // reset date: the most recent occurrence at or before now when it passed
@@ -859,14 +888,29 @@ func yearlessResetDate(now time.Time, loc *time.Location, year int, month time.M
 	return future
 }
 
-// nextWeekday returns the next instant in loc that falls on target at
-// hour:minute and is strictly after now. When today is the target weekday but
-// the clock time has already passed, it rolls a full week forward.
+// nextWeekday resolves a weekly weekday reset phrase (Claude's "resets Monday
+// at 2pm") to an absolute instant in loc.
+//
+// The only case where today's occurrence can already have passed is when today
+// IS the target weekday and the clock time has passed: in that case the banner
+// on screen is today's spent wall when its reset passed within
+// claudeStaleResetWindow (a week — the weekly window), mirroring the
+// stale-banner handling of yearlessResetDate and nextTimeOfDay; otherwise it
+// rolls a full week forward. The weekday form uses this past-within-window
+// bound (rather than nextTimeOfDay's "tomorrow within the window" check)
+// because the weekly period equals the window — a fresh banner for next week
+// is always within the window when today's clock has passed — so only the
+// banner-still-on-screen freshness bound distinguishes a stale wall.
 func nextWeekday(now time.Time, loc *time.Location, target time.Weekday, hour, minute int) time.Time {
 	base := now.In(loc)
 	daysAhead := (int(target) - int(base.Weekday()) + 7) % 7
 	candidate := time.Date(base.Year(), base.Month(), base.Day(), hour, minute, 0, 0, loc).AddDate(0, 0, daysAhead)
 	if !candidate.After(now) {
+		// Today is the target weekday and the clock time already passed: a
+		// reset that passed within the weekly window is today's spent wall.
+		if now.Sub(candidate) <= claudeStaleResetWindow {
+			return candidate
+		}
 		candidate = candidate.AddDate(0, 0, 7)
 	}
 	return candidate

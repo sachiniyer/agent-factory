@@ -28,9 +28,15 @@ func TestClaudeResetParenTimezone(t *testing.T) {
 		{[]string{"GMT"}, "2026-09-07T17:00:00Z", true, false},
 		{[]string{"Zulu"}, "2026-09-07T17:00:00Z", true, false},
 		{[]string{"Japan"}, "2026-09-08T08:00:00Z", true, false},
-		{[]string{"Israel"}, "2026-09-08T14:00:00Z", true, false},
-		{[]string{"Singapore"}, "2026-09-08T09:00:00Z", true, false},
-		{[]string{"Turkey"}, "2026-09-08T14:00:00Z", true, false},
+		// now (2026-09-07 11:00 America/New_York = 15:00 UTC) is PAST 5pm in
+		// these east-of-UTC zones (Israel/Turkey 5pm = 14:00Z, Singapore 5pm =
+		// 09:00Z), so the banner names today's already-fired wall, not
+		// tomorrow's — the stale-banner handling nextTimeOfDay shares with the
+		// yearless-date form. Japan/Etc/GMT-9 stay tomorrow because 11:00 ET is
+		// already the next calendar day there (5pm is future, no roll).
+		{[]string{"Israel"}, "2026-09-07T14:00:00Z", true, false},
+		{[]string{"Singapore"}, "2026-09-07T09:00:00Z", true, false},
+		{[]string{"Turkey"}, "2026-09-07T14:00:00Z", true, false},
 		{[]string{"EST"}, "2026-09-07T22:00:00Z", true, false},
 		{[]string{"America/New_York"}, "2026-09-07T21:00:00Z", true, false},
 		{[]string{"Etc/UTC"}, "2026-09-07T17:00:00Z", true, false},

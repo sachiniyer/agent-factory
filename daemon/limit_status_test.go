@@ -165,16 +165,18 @@ func TestRefreshStatuses_LimitBannerBecomesLimitReached(t *testing.T) {
 const codexRelativeLimitBanner = "■ You've hit your usage limit, try again in 4 days 2 hours 46 minutes."
 
 // codexTimeOnlyLimitBanner is Codex's 5h-window form: a clock time with no
-// date. Re-reading it after the stated time mints the NEXT day's occurrence —
-// a stale banner on screen postpones auto-resume by a day, not by a tick.
+// date. Re-reading it after the stated time returns today's spent wall (the
+// stale-banner handling nextTimeOfDay shares with the yearless-date form), not
+// the next day's occurrence — so a stale banner on screen no longer postpones
+// auto-resume by a day.
 const codexTimeOnlyLimitBanner = "■ You've hit your usage limit. Please try again at 6:34 AM."
 
 // TestRefreshStatuses_UnchangedBannerKeepsReset is the #6765 regression:
 // several polls over an unchanged banner must not move its stored reset. The
-// relative form drifts every poll; the time-only form jumps a full day once
-// the stated clock time passes. Re-reading evidence already recorded is not a
-// new observation — the first parse of a phrase is the one nearest the wall
-// the provider printed.
+// relative form drifts every poll; the time-only form used to jump a full day
+// once the stated clock time passed. Re-reading evidence already recorded is
+// not a new observation — the first parse of a phrase is the one nearest the
+// wall the provider printed.
 func TestRefreshStatuses_UnchangedBannerKeepsReset(t *testing.T) {
 	base := time.Date(2026, 11, 3, 9, 0, 0, 0, time.UTC)
 	now := base
@@ -242,7 +244,10 @@ func TestRefreshStatuses_UnchangedBannerKeepsReset(t *testing.T) {
 // NO phrase, so the first poll that re-reads the banner adopts the phrase while
 // changing neither liveness nor reset time. A persist gate watching only those
 // two drops the adoption — and after a restart the blank evidence slot lets the
-// same banner re-parse against a later clock, moving the reset to tomorrow.
+// same banner re-parse. The parser now recognizes a stale time-only banner, so
+// that re-parse returns today's spent wall rather than tomorrow's; the durable
+// phrase adoption is still what keeps the relative form's per-poll drift off the
+// row.
 func TestRefreshStatuses_SendPathParkedRowAdoptsPhraseDurably(t *testing.T) {
 	now := time.Date(2026, 11, 4, 6, 0, 0, 0, time.Local)
 	prevNow := nowFunc

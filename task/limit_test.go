@@ -93,12 +93,16 @@ func TestIsLimitContent(t *testing.T) {
 			wantResetUTC: time.Date(2026, 7, 4, 14, 30, 0, 0, loc).UTC(), // 18:30 UTC
 		},
 		{
-			name:         "codex 5h window: time-only rolls to tomorrow (already past today)",
+			// now (10:00) is 3h26m past the stated 6:34 AM, so today's clock
+			// time already passed. The banner names a reset within the 5h
+			// window, and tomorrow's 6:34 AM is still ~20h away — outside it —
+			// so the banner on screen is today's spent wall, not tomorrow's.
+			name:         "codex 5h window: stale time-only banner read after its reset names the spent wall",
 			agent:        tmux.ProgramCodex,
 			content:      "You've hit your usage limit. Please try again at 6:34 AM.",
 			wantHit:      true,
 			wantReset:    true,
-			wantResetUTC: time.Date(2026, 7, 5, 6, 34, 0, 0, loc).UTC(), // 10:34 UTC
+			wantResetUTC: time.Date(2026, 7, 4, 6, 34, 0, 0, loc).UTC(), // 10:34 UTC, today 6:34 (already passed)
 		},
 		{
 			name:         "codex weekly: full date + time with ordinal suffix",
@@ -276,9 +280,10 @@ func TestIsLimitContent(t *testing.T) {
 			if resetAt.Location() != time.UTC {
 				t.Fatalf("resetAt location = %v, want UTC", resetAt.Location())
 			}
-			if !resetAt.After(now) {
-				t.Fatalf("resetAt = %v is not after now = %v", resetAt, now)
-			}
+			// resetAt is NOT required to be after now: a stale banner read after
+			// the stated clock time resolves to the spent wall (today's, already
+			// passed); a fresh banner resolves to a future instant. The per-case
+			// wantResetUTC above pins the exact value either way.
 		})
 	}
 }
