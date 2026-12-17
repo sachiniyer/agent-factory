@@ -255,6 +255,12 @@ var sandboxRunStatusHeads = map[string]bool{
 	// target-lost marks a task whose target session refused the threshold of
 	// consecutive deliveries for being Lost or Dead (#8150) — its own head.
 	"target-lost": true,
+	// held marks a fire the daemon is holding (taskStatusHeldPrefix, #7518): a
+	// placed-and-prompted row whose agent the daemon cannot prove stopped is not
+	// delivered again on a guess. It is its own head (no ':' inside the head), so
+	// a closed-vocabulary consumer needs it listed — its tail embeds a session
+	// title, which the head-only projection drops, like aborted's tail.
+	"held": true,
 }
 
 // sandboxRunStatusHead projects a run status to its closed head, or "" when the head
