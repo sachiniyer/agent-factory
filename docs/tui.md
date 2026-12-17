@@ -177,6 +177,13 @@ For a named long-running command or a web preview with a URL/port, use
   proposal's working rules — the status line says so if either did not happen.
   The TUI does not edit docs: the agent edits them, and you edit them in the
   web UI or with `$EDITOR` on `af proposal path <slug>`.
+- **`Enter`** (or **`o`**) on a proposal's **Proposal** tab opens its docs,
+  read-only, over the workspace: each doc rendered as markdown, with the
+  `> [!question]`, `> [!todo]` and `> [!decision]` callouts in the web editor's
+  colours, a strip of the proposal's docs in template order, and its count of
+  open questions. `←`/`→` move between docs, `↑`/`↓`, `PgUp`/`PgDn` and `g`/`G`
+  scroll, `r` reads the proposal again (the view does not follow edits live),
+  and `Esc` closes it. Nothing here edits a doc.
 - **`s`** opens the selected tab as a workspace pane; **`S`** commits an
   active preview as another pane.
 - **`Left`** / **`Right`** move focus between open workspace panes when a pane

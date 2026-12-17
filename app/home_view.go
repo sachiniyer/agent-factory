@@ -335,6 +335,8 @@ func (m *home) View() string {
 			return mainView
 		}
 		return placeOverlay(m.promptOverlay.Render(), mainView)
+	} else if m.state == stateDocsView && m.docsView != nil {
+		return placeOverlay(m.renderDocsOverlay(), mainView)
 	} else if m.state == stateHooks {
 		return m.placePaneOverlay(m.renderHooksOverlay(), mainView, m.hooksPane)
 	} else if m.state == stateTasks {

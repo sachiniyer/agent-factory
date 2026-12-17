@@ -670,6 +670,14 @@ func (m *home) enterPane(p *store.OpenPane, replayKey *tea.KeyMsg) (tea.Model, t
 	// body click on a previewed web tab rebinds the pane to it, and without this the
 	// unstreamable tab would fall through to a full-screen attach instead of the
 	// "view it in the web UI" message.
+	// A Docs tab opens the read-only Docs view (#8449 TP-9) on Enter or a
+	// click; a typed rune is pane input with nowhere to go, so it opens nothing.
+	if _, isDocs := docsTabSlug(p.Instance(), p.Tab()); isDocs && replayKey != nil && isSwitchTypingKey(*replayKey) {
+		return m, commitCmd
+	}
+	if docsCmd, ok := m.openDocsViewIfDocsTab(p.Instance(), p.Tab()); ok {
+		return m, tea.Batch(commitCmd, docsCmd)
+	}
 	if webErr := webTabAttachGuard(p.Instance(), p.Tab()); webErr != nil {
 		return m, tea.Batch(commitCmd, m.handleNotice(webErr))
 	}
@@ -713,6 +721,9 @@ func (m *home) handleEnterPane(p *store.OpenPane) (tea.Model, tea.Cmd) {
 	// is what gets attached. Without this, Enter/`o` on such a pane dials a PTY
 	// stream for a tab that has none and surfaces the low-level attach failure
 	// rather than the message telling the user where to actually view it.
+	if cmd, ok := m.openDocsViewIfDocsTab(instance, p.Tab()); ok {
+		return m, cmd
+	}
 	if err := webTabAttachGuard(instance, p.Tab()); err != nil {
 		return m, m.handleNotice(err)
 	}

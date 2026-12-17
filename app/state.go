@@ -91,4 +91,7 @@ const (
 	// stateNameProposal is the new proposal's name field: the shared
 	// promptOverlay, one line, Enter starts and Esc abandons.
 	stateNameProposal
+	// stateDocsView is the read-only Docs tab view (#8449 TP-9): a proposal's
+	// docs rendered over the workspace. It returns to stateDefault.
+	stateDocsView
 )

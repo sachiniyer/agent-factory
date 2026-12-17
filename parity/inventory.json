@@ -1889,8 +1889,8 @@
       "id": "proposal.docs",
       "title": "List, read and edit the docs of a proposal",
       "tui": {
-        "status": "n/a",
-        "pointer": ""
+        "status": "partial",
+        "pointer": "app/handle_docs_view.go + ui/docs_view.go: the read-only Docs view lists a proposal's docs (GetProposal) and reads each (ReadProposalDoc) by the Docs tab's session_id; it adds, removes and saves nothing"
       },
       "web": {
         "status": "yes",
@@ -1902,14 +1902,14 @@
       },
       "verdict": "deliberate",
       "issue": "#5848",
-      "notes": "The web Docs tab (step 2b) now reads, adds, removes and saves docs over the same daemon routes the CLI uses, so no cell is missing: the one n/a is the TUI, and it is deliberate. the TUI's proposal editor is a recorded non-goal (#5848; goals.md: 'The TUI does not get an editor. The Docs tab is web only.'); the TUI's analogue of an existing docs tab is the placeholder that hands the user `af proposal path <slug>`. The web addresses a proposal by session_id and the daemon resolves its repo, so it never sends repo_id or repo_path (see field_coverage.web_rpcs). SaveProposalDoc, the three-way human save, has no CLI verb: it is for the editor. It carries writer and seq (the per-writer fence, #6311), which only the web editor has a use for. Re-open if the read-only TUI view in future.md lands: that would flip the tui cell to partial for the read half."
+      "notes": "The web Docs tab (step 2b) now reads, adds, removes and saves docs over the same daemon routes the CLI uses, so no cell is missing. The TUI is partial, deliberately: its read-only Docs view (#8449 TP-9) lists and reads the docs over GetProposal and ReadProposalDoc, and the write half is a recorded non-goal (#5848; goals.md: 'The TUI does not get an editor.') — agents and the web edit the docs. The web addresses a proposal by session_id and the daemon resolves its repo, so it never sends repo_id or repo_path (see field_coverage.web_rpcs). SaveProposalDoc, the three-way human save, has no CLI verb: it is for the editor. It carries writer and seq (the per-writer fence, #6311), which only the web editor has a use for."
     },
     {
       "id": "proposal.docs-tab",
       "title": "Open the Docs tab of a proposal beside the agent",
       "tui": {
-        "status": "n/a",
-        "pointer": "ui/tab_pane.go:582 docsTabPlaceholder"
+        "status": "yes",
+        "pointer": "Enter or o on a Docs tab (TabKindDocs) → app/handle_docs_view.go openDocsViewIfDocsTab → ui/docs_view.go DocsView: the proposal's docs rendered as markdown (ui/markdown.go RenderMarkdown), the web's doc strip in template order and its open-question count, scrolled with ↑/↓ pgup/pgdn g/G, docs switched with ←/→, r reloads; the pane itself shows ui/tab_placeholder.go docsTabPlaceholder, which names the key and the web UI for editing"
       },
       "web": {
         "status": "yes",
@@ -1919,9 +1919,9 @@
         "status": "yes",
         "pointer": "api/sessions_tabs.go --kind docs --proposal; api/proposals.go start/attach create it"
       },
-      "verdict": "deliberate",
+      "verdict": "parity",
       "issue": "#5848",
-      "notes": "The web renders the docs tab kind (session.TabKindDocs) as the proposal editor. the TUI's proposal editor is a recorded non-goal (#5848; goals.md: 'The TUI does not get an editor. The Docs tab is web only.'); the TUI's handling of an existing docs tab IS docsTabPlaceholder, a pane that says so and hands the user `af proposal path <slug>` for a terminal view — the surface's designed analogue, not a missing editor."
+      "notes": "The web renders the docs tab kind (session.TabKindDocs) as the proposal editor; the TUI renders it as a read-only Docs view (#8449 TP-9, owner decision 2026-12-17): the same docs, the same doc strip and open-question count, rendered as markdown with the proposal callouts in the editor's colours. goals.md's non-goal ('The TUI does not get an editor') stands — the TUI view writes nothing; the docs are edited by agents, in the web UI, or with $EDITOR on `af proposal path <slug>`, which the pane placeholder names. The TUI view re-reads on r rather than following proposal.changed events live."
     },
     {
       "id": "mail.mailbox",
@@ -3300,6 +3300,26 @@
         }
       },
       "ListProposalsRequest": {
+        "tui": {
+          "repo_id": {
+            "ok": "The TUI addresses every proposal route by the selected session's id, as the web does: the daemon resolves the project from the session, so a repo_id or repo_path would add nothing."
+          },
+          "repo_path": {
+            "ok": "The TUI addresses every proposal route by the selected session's id, as the web does: the daemon resolves the project from the session, so a repo_id or repo_path would add nothing."
+          }
+        }
+      },
+      "GetProposalRequest": {
+        "tui": {
+          "repo_id": {
+            "ok": "The TUI addresses every proposal route by the selected session's id, as the web does: the daemon resolves the project from the session, so a repo_id or repo_path would add nothing."
+          },
+          "repo_path": {
+            "ok": "The TUI addresses every proposal route by the selected session's id, as the web does: the daemon resolves the project from the session, so a repo_id or repo_path would add nothing."
+          }
+        }
+      },
+      "ReadProposalDocRequest": {
         "tui": {
           "repo_id": {
             "ok": "The TUI addresses every proposal route by the selected session's id, as the web does: the daemon resolves the project from the session, so a repo_id or repo_path would add nothing."
