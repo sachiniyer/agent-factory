@@ -1851,8 +1851,8 @@
       "id": "proposal.agent-workflow",
       "title": "Start or attach a session to a proposal and sync its edits",
       "tui": {
-        "status": "n/a",
-        "pointer": ""
+        "status": "yes",
+        "pointer": "p (keys.KeyProposal) on a session row → app/handle_proposal.go: ListProposals by session_id opens the picker (ui/proposal_picker.go ProposalPickerRows) — New proposal… (a name field, proposal.ValidateSlug) → StartProposal, a proposal row → AttachProposal, Detach → DetachProposal, the start/attach with deliver_rules; the outcome names a Docs tab that did not open or rules that did not reach the agent (ui.ProposalOutcome)"
       },
       "web": {
         "status": "yes",
@@ -1862,9 +1862,9 @@
         "status": "yes",
         "pointer": "api/proposals.go proposalStartCmd/proposalAttachCmd/proposalDetachCmd/proposalChangesCmd/proposalCheckpointCmd → POST /v1/{Start,Attach,Detach}Proposal, PullProposalChanges, CheckpointProposal (daemon/proposals.go)"
       },
-      "verdict": "deliberate",
+      "verdict": "parity",
       "issue": "#6753",
-      "notes": "The web's Proposal modal (the session Actions menu) starts a proposal, attaches the session to an existing one over ListProposals, or detaches it — the same daemon routes the CLI verbs call, so the surfaces cannot disagree (#6753 closed the step-2b web gap). PullProposalChanges and CheckpointProposal stay unwebbed on purpose: they are the agent's cursor verbs (`af proposal changes|checkpoint` run inside the session), and the agent reads the user's edits itself with `af proposal changes`. The web addresses the project by session_id like every proposal route it calls (field_coverage.web_rpcs). The tui cell is n/a rather than a gap: goals.md's non-goals state 'The TUI does not get an editor. The Docs tab is web only.', so the TUI has no proposal-editing analogue by design; future.md's read-only TUI view is a different, later capability, not this one. The web's start/attach opt into daemon delivery of the rules contract (deliver_rules, #6755): the daemon pastes Rules() into the agent's pane once, only into a pane that can take it, so both surfaces leave the agent briefed — the CLI instead prints the rules field for the agent to read."
+      "notes": "The web's Proposal modal (the session Actions menu) and the TUI's proposal picker (`p`, #8449 TP-8, owner decision 2026-12-17) start a proposal, attach the session to an existing one over ListProposals, or detach it — the same daemon routes the CLI verbs call, so the surfaces cannot disagree (#6753 closed the step-2b web gap). PullProposalChanges and CheckpointProposal stay off both UIs on purpose: they are the agent's cursor verbs (`af proposal changes|checkpoint` run inside the session), and the agent reads the user's edits itself with `af proposal changes`. The web and the TUI address the project by session_id for every proposal route they call (field_coverage). goals.md's non-goal ('The TUI does not get an editor') scopes out editing docs, not these verbs: the TUI starts, attaches and detaches, and the docs are edited by agents and through the web. The web's and the TUI's start/attach opt into daemon delivery of the rules contract (deliver_rules, #6755): the daemon pastes Rules() into the agent's pane once, only into a pane that can take it, so both surfaces leave the agent briefed — the CLI instead prints the rules field for the agent to read."
     },
     {
       "id": "proposal.docs",
@@ -2222,6 +2222,7 @@
       "pane_next": "tui.panes",
       "pane_prev": "tui.panes",
       "prev_section": "tui.navigation",
+      "proposal": "proposal.agent-workflow",
       "quit": "tui.navigation",
       "rename_tab": "session.tab.rename",
       "restore": "session.restore",
@@ -2822,6 +2823,11 @@
           "deliver_rules": {
             "ok": "Web-only (#6755). `af proposal start` runs INSIDE the agent's pane and prints the rules to its stdout — that print IS the delivery, so asking the daemon to also paste them would brief the agent twice. The web's start never runs af in the pane, so it sets the flag and the daemon owes the delivery instead."
           }
+        },
+        "tui": {
+          "docs": {
+            "ok": "The TUI starts a proposal from the built-in templates — the daemon's default for an empty docs list, and the CLI's default --docs set — as the web's form does; it asks only for the name. Docs are added later by agents, the web or `af proposal add-doc`."
+          }
         }
       },
       "CreateTabRequest": {
@@ -3271,6 +3277,16 @@
           },
           "repo_path": {
             "ok": "The TUI scopes every ask call by repo_id: the project it is showing for the list, and the question view's own repo_id for a read or an answer. repo_id wins over repo_path, so a path would add nothing."
+          }
+        }
+      },
+      "ListProposalsRequest": {
+        "tui": {
+          "repo_id": {
+            "ok": "The TUI addresses every proposal route by the selected session's id, as the web does: the daemon resolves the project from the session, so a repo_id or repo_path would add nothing."
+          },
+          "repo_path": {
+            "ok": "The TUI addresses every proposal route by the selected session's id, as the web does: the daemon resolves the project from the session, so a repo_id or repo_path would add nothing."
           }
         }
       }

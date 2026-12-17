@@ -305,7 +305,8 @@ func (m *home) View() string {
 		return placeOverlay(fg, mainView)
 	} else if m.state == stateSelectProgram || m.state == stateSelectHandoffAgent ||
 		m.state == stateSelectBackend || m.state == stateSelectAccount ||
-		m.state == stateSelectHandoffResolve || m.state == stateFilterRail {
+		m.state == stateSelectHandoffResolve || m.state == stateFilterRail ||
+		m.state == stateSelectProposal {
 		if m.selectionOverlay == nil {
 			log.ErrorLog.Printf("selection overlay is nil")
 		}
@@ -324,7 +325,8 @@ func (m *home) View() string {
 		fg := m.selectionOverlay.Render()
 		m.selectionOverlay.RegisterZones(m.zones, overlayOrigin(fg, mainView))
 		return placeOverlay(fg, mainView)
-	} else if m.state == statePromptInput || m.state == stateJumpTab || m.state == stateRenameTab {
+	} else if m.state == statePromptInput || m.state == stateJumpTab || m.state == stateRenameTab ||
+		m.state == stateNameProposal {
 		// These states drive the same promptOverlay — the naming form's initial-prompt
 		// field, the jump-to-tab prompt (#3021), and the rename-tab prompt. They differ
 		// in who owns the answer, not in how a single line of text is drawn.

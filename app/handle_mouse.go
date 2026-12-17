@@ -726,6 +726,16 @@ func (m *home) handleModalClick(id string) (tea.Model, tea.Cmd) {
 			m.answerOverlay.Toggle(idx)
 			return m, nil
 		}
+	// The proposal picker (#8449 TP-8) is the same overlay again: a click
+	// submits the row it lands on, as on the new-tab picker.
+	case stateSelectProposal:
+		if m.selectionOverlay == nil {
+			return m, nil
+		}
+		if idx, ok := zones.OverlaySelectIdx(id); ok {
+			m.selectionOverlay.SetSelectedIndex(idx)
+			return m.handleStateSelectProposal(tea.KeyMsg{Type: tea.KeyEnter})
+		}
 	case stateFilterRail:
 		if m.selectionOverlay == nil {
 			return m, nil

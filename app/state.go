@@ -84,4 +84,11 @@ const (
 	// human (#8448 PR 3): it returns to stateDefault, and only its enter sends
 	// an answer.
 	stateAnswerQuestion
+	// stateSelectProposal is the proposal picker (#8449 TP-8, `p`): the
+	// selection overlay over the project's proposals. It returns to
+	// stateDefault, or to stateNameProposal for "New proposal…".
+	stateSelectProposal
+	// stateNameProposal is the new proposal's name field: the shared
+	// promptOverlay, one line, Enter starts and Esc abandons.
+	stateNameProposal
 )

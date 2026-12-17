@@ -34,6 +34,9 @@ var readWrapperMethods = map[string]bool{
 	// reads mark nothing, and it never sends a wait.
 	"ListQuestions": true,
 	"GetQuestion":   true,
+	// The proposal picker's catalog (#8449 TP-8): ListProposals reads the
+	// project's proposal store and changes nothing.
+	"ListProposals": true,
 }
 
 // TestReadWrapperCallsOnlyReads parses the package's production source and
