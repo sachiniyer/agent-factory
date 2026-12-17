@@ -3,8 +3,10 @@ package ui
 import (
 	"strings"
 	"testing"
+	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/lipgloss"
 	xansi "github.com/charmbracelet/x/ansi"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -205,4 +207,23 @@ func TestAutomationsRailShowsDurableStateNotDraft(t *testing.T) {
 	assert.Contains(t, rail, "[✓] nightly", "the rail keeps the durable value:\n%s", rail)
 	assert.NotContains(t, rail, "[✗] nightly", "the rail never shows the draft:\n%s", rail)
 	assert.NotContains(t, rail, taskUnsavedLabel)
+}
+
+// TestTaskPaneUnsavedMarkerSurvivesNarrowRow pins the marker's reserved room:
+// the row is clipped to the pane width, so a long name, or an enabled row's
+// next-run label, is truncated instead of the marker.
+func TestTaskPaneUnsavedMarkerSurvivesNarrowRow(t *testing.T) {
+	next := time.Date(2026, time.December, 18, 3, 0, 0, 0, time.UTC)
+	long := []task.Task{{ID: "a", Name: "nightly-production-backup-job", CronExpr: "0 3 * * *", Prompt: "p", Enabled: false, NextRunAt: &next}}
+	for _, width := range []int{34, 52} {
+		tp := newUnsavedTestPane(t, long)
+		tp.setNowForTest(func() time.Time { return next.Add(-time.Hour) })
+		tp.SetSize(width, 40)
+		pressTaskKey(tp, "x") // enable: the row gains a next-run label too
+
+		row := xansi.Strip(taskRowLine(t, tp.String(), "nightly"))
+		assert.Contains(t, row, "[✓]", "precondition: the toggle reached the row")
+		assert.Contains(t, row, "… · unsaved", "width %d: the name is truncated, not the marker: %q", width, row)
+		assert.LessOrEqual(t, lipgloss.Width(row), width)
+	}
 }

@@ -889,7 +889,7 @@ func (s *TaskPane) renderListModeRows() (string, []int) {
 		if tsk.Enabled && tsk.NextRunAt != nil {
 			parts = append(parts, "next "+nextRunLabel(tsk, s.now()))
 		}
-		header := s.withDraftLabel(strings.Join(parts, "  "), tsk)
+		header := s.listRowHeader(parts, tsk)
 
 		isSelected := i == s.selectedIdx
 		if isSelected && s.hasFocus {

@@ -1,6 +1,13 @@
 package ui
 
-import "github.com/sachiniyer/agent-factory/task"
+import (
+	"strings"
+
+	"github.com/charmbracelet/lipgloss"
+	xansi "github.com/charmbracelet/x/ansi"
+
+	"github.com/sachiniyer/agent-factory/task"
+)
 
 // This file marks the tasks overlay's drafts (#8535). The overlay saves on
 // close: a toggle (x) or an edit form's Enter writes into the pane's row and
@@ -44,6 +51,23 @@ func (s *TaskPane) withDraftLabel(text string, t task.Task) string {
 		return text + " · " + label
 	}
 	return text
+}
+
+// listRowHeader joins a list row's fragments and appends its draft label. The
+// row is clipped to the pane width, so the label's room is reserved first: the
+// name and next-run text are truncated instead, and a long name can never push
+// the marker off the row. The 2 cells are the selection marker's indent.
+func (s *TaskPane) listRowHeader(parts []string, t task.Task) string {
+	header := strings.Join(parts, "  ")
+	label := s.draftLabel(t)
+	if label == "" {
+		return header
+	}
+	suffix := " · " + label
+	if budget := s.width - 2 - lipgloss.Width(suffix); s.width > 0 && lipgloss.Width(header) > budget {
+		header = xansi.Truncate(header, max(budget, 0), "…")
+	}
+	return header + suffix
 }
 
 // selectedDraftLabel is draftLabel for the row the edit form is bound to.
