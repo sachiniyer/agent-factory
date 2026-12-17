@@ -69,6 +69,26 @@ Your script is the only party with an **authentic** channel to that key — it i
 > documented default (no command), no hook workflow depends on a config-injected one,
 > and it arrived in OpenSSH 7.6 — beneath the `KnownHostsCommand` 8.5 floor — so it
 > costs no version.
+>
+> **The pin is keyed on the name ssh actually looks up, not the record's `host`.** Because
+> this command reads your `ssh_config`, a `Host` block that matches the record's `host` can
+> rewrite the destination with `HostName` (or to supply a `User`/`IdentityFile` for an
+> alias the record returns), and OpenSSH keys its `known_hosts` lookup on the *resolved*
+> name. A pin written under the record's verbatim `host` would then never be consulted
+> and host-key verification would fail on every dial of the session — for a machine
+> created seconds ago, with an error that reads like a wrong-key alarm rather than naming
+> the `HostName` that caused it. So af resolves the effective destination with `ssh -G`
+> (the same resolution the free-form `sandbox.ssh` backend uses — its destination is "the
+> one `ssh -G` reports, so your ssh config's `HostName` counts") and spells the pin under
+> the reported `hostname` and `port` instead. A `HostKeyAlias` in your config is handled
+> the same way: when set, ssh keys the lookup on the alias VERBATIM — it does NOT spell
+> the lookup as `[alias]:port` the way it would for a plain hostname on a non-default
+> port — so af pins under the bare alias and suppresses the port. The dial
+> target is unchanged — ssh still dials the record's `host` so your `User`/`ProxyJump`/
+> `HostName` resolution carries on — only the *pin's* lookup name is resolved. If `ssh -G`
+> cannot run (the binary is absent or reports no hostname) af falls back to the record's
+> own `host` and logs a warning: in that fallback a `HostName` rewrite would defeat the
+> pin, so the warning names the record host and points here.
 
 > **The port-forward never shares a connection.** Because this command reads your
 > `ssh_config`, a `ControlMaster` there carries af's setup and cleanup steps. The
