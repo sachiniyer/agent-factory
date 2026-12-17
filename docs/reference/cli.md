@@ -2042,7 +2042,7 @@ Close this session's current dispatch and send "blocked" to its report_to — th
 
 --summary (or --summary-file <path>; - reads stdin) is the report text. --payload carries a machine-readable JSON object (max 8 KiB). For a code lane's `done` the payload convention is {"pr": <n>, "head": "<sha>", "report": "<path>"} — documented, not enforced.
 
-Run inside an af session; outside one there is no report_to and the verb is refused (use `af mail send --to <addr>` to mail an address directly).
+Run inside an af session (or as one a sandbox callback credential is bound to); outside one there is no report_to and the verb is refused (use `af mail send --to <addr>` to mail an address directly).
 
 ```
 af mail blocked [--summary <text> | --summary-file <path>] [--payload <json>] [flags]
@@ -2102,7 +2102,7 @@ Close this session's current dispatch and send "done" to its report_to — the a
 
 --summary (or --summary-file <path>; - reads stdin) is the report text. --payload carries a machine-readable JSON object (max 8 KiB). For a code lane's `done` the payload convention is {"pr": <n>, "head": "<sha>", "report": "<path>"} — documented, not enforced.
 
-Run inside an af session; outside one there is no report_to and the verb is refused (use `af mail send --to <addr>` to mail an address directly).
+Run inside an af session (or as one a sandbox callback credential is bound to); outside one there is no report_to and the verb is refused (use `af mail send --to <addr>` to mail an address directly).
 
 ```
 af mail done [--summary <text> | --summary-file <path>] [--payload <json>] [flags]
@@ -2133,7 +2133,7 @@ Close this session's current dispatch and send "failed" to its report_to — the
 
 --summary (or --summary-file <path>; - reads stdin) is the report text. --payload carries a machine-readable JSON object (max 8 KiB). For a code lane's `done` the payload convention is {"pr": <n>, "head": "<sha>", "report": "<path>"} — documented, not enforced.
 
-Run inside an af session; outside one there is no report_to and the verb is refused (use `af mail send --to <addr>` to mail an address directly).
+Run inside an af session (or as one a sandbox callback credential is bound to); outside one there is no report_to and the verb is refused (use `af mail send --to <addr>` to mail an address directly).
 
 ```
 af mail failed [--summary <text> | --summary-file <path>] [--payload <json>] [flags]

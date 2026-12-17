@@ -634,7 +634,7 @@ func mailFinishCmd(kind mail.Type) *cobra.Command {
 			"a machine-readable JSON object (max 8 KiB). For a code lane's `done` the payload "+
 			"convention is {\"pr\": <n>, \"head\": \"<sha>\", \"report\": \"<path>\"} — documented, "+
 			"not enforced.\n\n"+
-			"Run inside an af session; outside one there is no report_to and the verb is refused "+
+			"Run inside an af session (or as one a sandbox callback credential is bound to); outside one there is no report_to and the verb is refused "+
 			"(use `af mail send --to <addr>` to mail an address directly).", kind),
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
