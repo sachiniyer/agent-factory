@@ -131,7 +131,7 @@ func TestClaudeResetWrappedBanner(t *testing.T) {
 				"     limit ·\n" +
 				"     resets\n" +
 				"     9:40am",
-			want:   time.Date(2026, 1, 3, 9, 40, 0, 0, now.Location()).UTC(), // next 9:40am host zone
+			want:   time.Date(2026, 1, 2, 9, 40, 0, 0, now.Location()).UTC(), // today 9:40am host zone (20m ago, stale banner)
 			wantEv: "resets 9:40am",
 		},
 		{
@@ -186,8 +186,9 @@ func TestClaudeResetClauseEndsAtContinuationIndent(t *testing.T) {
 	twoPmHere := time.Date(2026, 1, 2, 14, 0, 0, 0, now.Location()).UTC()
 	sevenPmHere := time.Date(2026, 1, 2, 19, 0, 0, 0, now.Location()).UTC()
 	twoPmNY := time.Date(2026, 1, 2, 14, 0, 0, 0, est).UTC()
-	// now is 10:00 UTC, so a bare 9:40am mints tomorrow's occurrence.
-	nineFortyHere := time.Date(2026, 1, 3, 9, 40, 0, 0, now.Location()).UTC()
+	// now is 10:00 UTC; a bare 9:40am passed 20m ago, so a stale banner names
+	// today's spent wall (within the 5h window), not tomorrow's occurrence.
+	nineFortyHere := time.Date(2026, 1, 2, 9, 40, 0, 0, now.Location()).UTC()
 
 	cases := []struct {
 		name      string
