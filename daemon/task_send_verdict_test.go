@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"strings"
 	"testing"
 	"time"
 
@@ -109,6 +110,60 @@ func TestAbortedRunStatusesSurviveTheSandboxProjection(t *testing.T) {
 	}
 	// A genuinely empty status (never ran) still projects to "", so the
 	// distinction the interrupted-run marker exists to communicate is preserved.
+	if got := sandboxRunStatusHead(""); got != "" {
+		t.Errorf("sandboxRunStatusHead(\"\") = %q, want \"\"", got)
+	}
+}
+
+// The held fire (#7518): a placed-and-prompted row whose agent the daemon
+// cannot prove stopped is not delivered again on a guess. The daemon records
+// "held: ..." (taskStatusHeldPrefix, heldTaskFireStatus) on the task's
+// last_run_status — its own head ("held", no ':' inside the head), so a
+// closed-vocabulary consumer needs the head listed (sandboxRunStatusHeads).
+// Without it the projection collapses the status to "" — indistinguishable from
+// "never ran" — while the operator TUI/CLI still reads "held: ...", and the
+// sandbox sees a last_run_at/last_run_id with a blank last_run_status. The head
+// is daemon-chosen and closed-form (its tail embeds a session title), so
+// admitting it adds nothing a sandbox must not read; the head-only projection
+// is what drops the tail. Same rule as the aborted head (#6839).
+func TestHeldRunStatusesSurviveTheSandboxProjection(t *testing.T) {
+	// The daemon persists the held status via heldTaskFireStatus, which composes
+	// taskStatusHeldPrefix with the held fire's detail. Build the real string the
+	// daemon writes so this test tracks the producer, not a hand-rolled guess.
+	status, ok := heldTaskFireStatus(&taskFireHeld{session: "worker"})
+	if !ok {
+		t.Fatal("heldTaskFireStatus did not recognize a *taskFireHeld error")
+	}
+	if !strings.HasPrefix(status, taskStatusHeldPrefix) {
+		t.Fatalf("heldTaskFireStatus produced %q, want prefix %q", status, taskStatusHeldPrefix)
+	}
+	if got := sandboxRunStatusHead(status); got != "held" {
+		t.Errorf("sandboxRunStatusHead(%q) = %q, want %q; the held head must survive the sandbox projection, not collapse to \"\"", status, got, "held")
+	}
+	// The tail after the head is free-form (it carries the session title and a
+	// reason), so the projection must keep only the head and never the whole
+	// status.
+	if got := sandboxRunStatusHead(status); got == status {
+		t.Errorf("sandboxRunStatusHead(%q) returned the whole status; only the head may cross the boundary", status)
+	}
+	// sandboxSafeTask keeps LastRunAt/LastRunID and projects LastRunStatus to the
+	// head, so a sandbox sees a last-run timestamp and id with "held" — not "" —
+	// for a held occurrence (the bug's "timestamp with a blank status" state).
+	at := time.Now()
+	got := sandboxSafeTask(task.Task{
+		ID: "t", LastRunAt: &at, LastRunID: "sess-1", LastRunStatus: status,
+	})
+	if got.LastRunStatus != "held" {
+		t.Errorf("sandboxSafeTask LastRunStatus = %q, want %q", got.LastRunStatus, "held")
+	}
+	if got.LastRunAt == nil || !got.LastRunAt.Equal(at) {
+		t.Errorf("sandboxSafeTask LastRunAt was not preserved: got %v, want %v", got.LastRunAt, at)
+	}
+	if got.LastRunID != "sess-1" {
+		t.Errorf("sandboxSafeTask LastRunID = %q, want %q", got.LastRunID, "sess-1")
+	}
+	// A genuinely empty status (never ran) still projects to "", so the
+	// distinction the held marker exists to communicate is preserved.
 	if got := sandboxRunStatusHead(""); got != "" {
 		t.Errorf("sandboxRunStatusHead(\"\") = %q, want \"\"", got)
 	}
