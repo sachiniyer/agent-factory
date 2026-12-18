@@ -852,17 +852,22 @@ func (s *Sidebar) SyncCursorToActiveTab() {
 	if pre.Kind != SectionInstances || pre.IsHeader || !pre.IsTab {
 		return
 	}
-	instances := s.proj.GetInstances()
-	if pre.ItemIndex < 0 || pre.ItemIndex >= len(instances) {
+	// pre.ItemIndex indexes the list the rows were BUILT from (rowInstances),
+	// not the projection's current list: a same-title swap's sortInstances can
+	// re-order the projection between the last rebuild and this call (within
+	// one reconcile pass), so resolving the parent against GetInstances() would
+	// pin the cursor on a re-sorted neighbor (#7229). Resolve it through the
+	// build-time snapshot instead, mirroring builtCursorRow.
+	if pre.ItemIndex < 0 || pre.ItemIndex >= len(s.rowInstances) {
 		return
 	}
 	// Key the parent instance by pointer: the rebuild below re-derives the row
-	// list of an unchanged instance list, and flat/instance indices are only
-	// stable across it by identity. A title could match another row that
-	// carries it (#7060).
-	parent := instances[pre.ItemIndex]
+	// list of the instance list, and flat/instance indices are only stable
+	// across it by identity. A title could match another row that carries it
+	// (#7060).
+	parent := s.rowInstances[pre.ItemIndex]
 	s.rebuildVisibleItems()
-	instances = s.proj.GetInstances()
+	instances := s.proj.GetInstances()
 	found := false
 	for j, item := range s.visibleItems {
 		if item.Kind == SectionInstances && !item.IsHeader && item.IsTab &&
