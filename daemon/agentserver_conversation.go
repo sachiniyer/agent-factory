@@ -1,6 +1,8 @@
 package daemon
 
 import (
+	"errors"
+	"fmt"
 	"time"
 
 	"github.com/sachiniyer/agent-factory/log"
@@ -74,6 +76,7 @@ func (hs *headlessServer) codexConversationCaptureLoop(snap session.Conversation
 		log.WarningLog.Printf(format, hs.inst.Title, err)
 	}
 	timeout := first
+	retake := false
 	for {
 		if !hs.codexCaptureStillOwed(token) {
 			return
@@ -89,9 +92,15 @@ func (hs *headlessServer) codexConversationCaptureLoop(snap session.Conversation
 		if err := hs.inst.CheckConversationCaptureEvidence(); err != nil {
 			warn("agent-server: conversation capture for %q has recorded nothing, so restoring this session starts a fresh conversation: %v", err)
 		} else {
-			// Adoption is attributed to the launched runtime's own open files,
-			// not merely to a new rollout naming the right directory (#6847).
-			conv, err := session.CaptureAgentConversation(token.Agent(), hs.inst.BindConversationCaptureRuntime(snap), timeout)
+			// The two remedies the daemon's own loop has for a transiently
+			// failed baseline — a retake and the baseline-free held query
+			// (#7123/#7127/#7131) — live in the attempt helper, so a one-shot
+			// pre-spawn store-scan failure (EMFILE, EIO) no longer wedges
+			// capture for the sandbox's whole runtime life. This loop is the
+			// only capture path for a remote/sandbox Codex session (#8341):
+			// keeping the wedged snapshot for the runtime's life is the exact
+			// permanent loss the daemon's loop warns about.
+			conv, err := hs.codexAgentServerCaptureAttempt(&snap, token, timeout, retake)
 			if err != nil {
 				warn("agent-server: conversation capture for %q failed: %v", err)
 			} else if conv.HasID() {
@@ -100,6 +109,7 @@ func (hs *headlessServer) codexConversationCaptureLoop(snap session.Conversation
 			}
 		}
 		timeout = retry
+		retake = true
 		timer := time.NewTimer(rearm)
 		select {
 		case <-stop:
@@ -108,6 +118,95 @@ func (hs *headlessServer) codexConversationCaptureLoop(snap session.Conversation
 		case <-timer.C:
 		}
 	}
+}
+
+// codexAgentServerCaptureAttempt is one attempt of the agent-server's Codex
+// conversation capture loop. It mirrors the daemon's
+// captureAgentConversationAttempt, porting the two remedies that loop has for a
+// transiently failed baseline (#7123/#7127/#7131) so a single pre-spawn
+// store-scan failure no longer permanently wedges conversation-id capture for a
+// sandbox session — whose only capture path this loop is (#8341/#8374).
+//
+//   - Retake: a snapshot whose baseline scan failed is rebuilt by re-running the
+//     sandbox-local codexHomeFor + BeginConversationCaptureAtCodexHomeAndWorkingDir,
+//     not the daemon's inst.RetakeSessionCodexCaptureBaseline — that helper
+//     returns an empty snapshot for a row whose workspace is not a local
+//     worktree (sessionCodexCaptureStoreFor refuses off-host stores). A retake
+//     that binds the same store and working directory (sameCaptureScope) replaces
+//     the loop's snapshot, so later attempts diff against a sound baseline.
+//   - Held fallback: when the new-since-baseline diff is refused
+//     (ErrCodexCaptureChannelUnavailable) or returns no id, the baseline-free
+//     HeldAgentConversation asks the runtime which rollout it holds open —
+//     exactly the channel a wedged baseline closes.
+//
+// A recorded id is returned to the loop, which commits it to the instance; the
+// daemon persists what its reporting paths carry (launch response, snapshot
+// polls, relaunch report), not this attempt.
+func (hs *headlessServer) codexAgentServerCaptureAttempt(loopSnap *session.ConversationCaptureSnapshot, token session.AgentRuntimeToken, timeout time.Duration, retake bool) (session.AgentConversationData, error) {
+	snap := *loopSnap
+	if hs.inst == nil {
+		return session.AgentConversationData{}, nil
+	}
+	agent := token.Agent()
+	if agent == "" {
+		return session.AgentConversationData{}, nil
+	}
+	// Remedy A: retake a failed baseline, now that the attempt can use it. One
+	// walk per rearm, never per poll. A retake only ever replaces the loop's
+	// baseline, never its scope (sameCaptureScope), so a project config that
+	// turned invalid cannot switch the watch to another store.
+	var retakeErr error
+	if retake && snap.CodexBaselineErr() != nil {
+		retaken := session.BeginConversationCaptureAtCodexHomeAndWorkingDir(
+			codexHomeFor(hs.program, hs.inst.GetWorktreePath()),
+			session.LaunchCaptureWorkingDir(hs.program, hs.inst.GetWorktreePath()))
+		if retaken.CapturesCodex() {
+			if err := sameCaptureScope(snap, retaken); err != nil {
+				retakeErr = err
+			} else {
+				*loopSnap = retaken
+				snap = retaken
+			}
+		}
+	}
+	// Adoption is attributed to the launched runtime's own open files, not
+	// merely to a new rollout naming the right directory (#6847). The binding
+	// re-reads the launch evidence on each judgement, so a snapshot armed
+	// before the launch recorded it still attributes to that runtime once it
+	// has. Reuse one bound snapshot for the diff and the held query below.
+	snap = hs.inst.BindConversationCaptureRuntime(snap)
+	var conv session.AgentConversationData
+	var err error
+	baselineErr := snap.CodexBaselineErr()
+	// The diff needs a sound before-image. A scope-only snapshot has none, and
+	// a failed one can never answer: asking it would only re-read the latched
+	// error for the attempt's whole window, before the held query below — which
+	// needs no baseline — got its turn. Both go straight to the held query.
+	var diffErr error
+	if !snap.BaselineFree() && baselineErr == nil {
+		if conv, err = session.CaptureAgentConversation(agent, snap, timeout); err != nil {
+			if !errors.Is(err, session.ErrCodexCaptureChannelUnavailable) {
+				return session.AgentConversationData{}, err
+			}
+			diffErr = err
+		}
+	}
+	// Remedy B: nothing new appeared, or the diff's channel could not be read.
+	// Ask the runtime itself which rollout it holds open — baseline-free, so a
+	// wedged or absent before-image decides nothing.
+	if !conv.HasID() {
+		why := diffUnanswered(baselineErr, retakeErr, diffErr)
+		if conv, err = session.HeldAgentConversation(agent, snap); err != nil {
+			if why != nil {
+				err = fmt.Errorf("%w; %w", err, why)
+			}
+			return session.AgentConversationData{}, err
+		}
+		if !conv.HasID() && why != nil {
+			return session.AgentConversationData{}, fmt.Errorf("af can record only a rollout the agent holds open, because %w", why)
+		}
+	}
+	return conv, nil
 }
 
 // codexCaptureStillOwed is the loop's gate: the runtime it was started for is
