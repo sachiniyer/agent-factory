@@ -1,6 +1,7 @@
 package task
 
 import (
+	"regexp"
 	"strings"
 	"unicode/utf8"
 
@@ -20,15 +21,18 @@ import (
 // gutter's text column: Codex wraps its banner continuation at column 0
 // (verbatim from #4718: "…settings/usage to\npurchase more credits or try
 // again at…"), so the lead's text column cannot identify a continuation the
-// way Claude's hanging indent does. A row continues the banner's message only
-// while the prior row did NOT close the message with terminal punctuation
-// (".!?") — Codex's real wrapped continuations (#4718) follow a row that ended
-// mid-sentence ("…usage to"), and a row that opens a fresh sentence after the
-// banner's message ended is a different speaker's row (agent reply, user
-// draft) whose "try again at 9am" can never supply this wall's reset. A
-// blank row or the composer/prompt row ("›"/"»") ends the message
-// unconditionally. Whatever clock, weekday, or date a row beyond that boundary
-// carries is never the banner's.
+// way Claude's hanging indent does. A row opens a different speaker's turn —
+// an agent reply, a user draft, a composer draft that escaped the composer
+// glyph — when it leads with a first-person subject pronoun (" I ", never used
+// by the banner's own voice); such a row's "try again at 9am" can never supply
+// this wall's reset. Terminal punctuation alone does NOT establish the
+// boundary — the supported Codex banners in task/limit_test.go are
+// multi-sentence ("You've hit your usage limit. Please try again at 6:34
+// AM.", "…limit. You can try again at Jul 25th, 2026 5:55 PM."), and a narrow
+// pane wrapping one immediately after "You've hit your usage limit." must
+// still absorb the wrapped reset phrase. A blank row or the composer/prompt
+// row ("›"/"»") ends the message unconditionally. Whatever clock, weekday,
+// or date a row beyond that boundary carries is never the banner's.
 func codexBannerMessage(rowLead, content string) string {
 	// rowLead is the banner's first-row lead ("■ ", possibly styled). Codex
 	// wraps its continuation at column 0, so the lead's text column does not
@@ -47,23 +51,31 @@ func codexBannerMessage(rowLead, content string) string {
 		if isCodexComposerRow(stripped) {
 			break // the composer/prompt row ends the banner's message
 		}
-		if len(rows) > 0 && endsSentence(rows[len(rows)-1]) {
-			break // the prior row closed the banner's message; this is a new speaker's row
+		if len(rows) > 0 && opensNewSpeakerRow(stripped) {
+			break // a row that opens a different speaker's turn ends the banner's message
 		}
 		rows = append(rows, strings.TrimSpace(stripped))
 	}
 	return strings.Join(rows, " ")
 }
 
-// endsSentence reports whether row closes a sentence with terminal
-// punctuation. A continuation row that follows a sentence-closing row is a
-// different speaker's row, not the banner's wrapped continuation.
-func endsSentence(row string) bool {
-	if row == "" {
-		return false
-	}
-	r, _ := utf8.DecodeLastRuneInString(row)
-	return r == '.' || r == '!' || r == '?'
+// newSpeakerSubject matches a first-person subject pronoun at a word
+// boundary — " I " or row-initial "I " followed by a space or contraction
+// apostrophe ("I'll", "I've"). The Codex banner voice never uses one: the
+// supported banners (You've/Upgrade/Visit/purchase/Please/You can) all address
+// the user in the second person or open with an imperative, while every
+// post-banner reply the bounded scan must reject ("I will try again…",
+// "Sure, I will try again…", "ok, I will try again…") leads with one.
+var newSpeakerSubject = regexp.MustCompile(`(?:^|\s)I[\s']`)
+
+// opensNewSpeakerRow reports whether row opens a NEW speaker's turn (an
+// agent reply or user draft) rather than continuing the banner's own wrapped
+// message. See codexBannerMessage for why the first-person subject pronoun is
+// the principled bound instead of terminal punctuation: the supported Codex
+// banners span multiple sentences, so ending the message on every ".!?"
+// discarded the wrapped continuation's reset phrase.
+func opensNewSpeakerRow(row string) bool {
+	return newSpeakerSubject.MatchString(row)
 }
 
 // isCodexComposerRow reports whether a banner-capture row opens with Codex's

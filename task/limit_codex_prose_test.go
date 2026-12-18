@@ -239,10 +239,61 @@ func TestCodexResetWrappedAbsoluteBannerStillParses(t *testing.T) {
 	}
 }
 
+func TestCodexResetWrappedMultiSentenceBannerParses(t *testing.T) {
+	// Regression guard for the chatgpt-codex P2 finding: a narrow pane wrapping
+	// a multi-sentence Codex banner immediately after "You've hit your usage
+	// limit." must still parse the wrapped reset sentence. The supported Codex
+	// banners in task/limit_test.go are multi-sentence, so a sentence-end
+	// period cannot establish the message boundary — the wrapped "Please try
+	// again at <time>." (5h) and "You can try again at <date> <time>." (weekly)
+	// continuations must be absorbed, not treated as a different speaker's row
+	// and dropped. The single-line shapes (task/limit_test.go) already cover
+	// the unwrapped parse; this pins the wrapped shape end-to-end.
+	now, _ := codexNow(t)
+	det := NewLimitDetector(nil)
+
+	for _, tc := range []struct {
+		name   string
+		pane   string
+		want   time.Time
+		wantEv string
+	}{
+		{
+			name:   "5h time-only banner wrapped after the first sentence",
+			pane:   "■ You've hit your usage limit.\nPlease try again at 6:34 AM.",
+			want:   time.Date(2026, 7, 4, 6, 34, 0, 0, now.Location()).UTC(),
+			wantEv: "try again at 6:34 AM",
+		},
+		{
+			name:   "weekly date+time banner wrapped after the first sentence",
+			pane:   "■ You've hit your usage limit.\nYou can try again at Jul 25th, 2026 5:55 PM.",
+			want:   time.Date(2026, 7, 25, 17, 55, 0, 0, now.Location()).UTC(),
+			wantEv: "try again at Jul 25th, 2026 5:55 PM",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := det.Sight(tc.pane, tmux.ProgramCodex, now)
+			if !s.HasResetTime {
+				t.Fatalf("a wrapped multi-sentence banner must still parse its reset: %+v", s)
+			}
+			if !s.ResetAt.Equal(tc.want) {
+				t.Fatalf("wrapped resetAt = %v, want %v", s.ResetAt.UTC(), tc.want)
+			}
+			if s.Evidence != tc.wantEv {
+				t.Fatalf("wrapped evidence = %q, want %q", s.Evidence, tc.wantEv)
+			}
+		})
+	}
+}
+
 // TestCodexBannerMessageBoundary pins codexBannerMessage's row-boundary rules
-// directly: the bound is the message boundary (blank row / composer row / a
-// row that opens a new sentence after the message ended), not the gutter's
-// text column — because Codex wraps its continuation at column 0 (#4718).
+// directly: the bound is the message boundary (a blank row, the composer/prompt
+// glyph, or a row that opens a different speaker's turn — a first-person
+// subject pronoun — not the gutter's text column, because Codex wraps its
+// continuation at column 0 (#4718). Terminal punctuation alone does NOT bound
+// the message: the supported Codex banners are multi-sentence, and a narrow
+// pane wrapping one immediately after "You've hit your usage limit." must
+// still absorb the wrapped reset sentence.
 func TestCodexBannerMessageBoundary(t *testing.T) {
 	cases := []struct {
 		name    string
@@ -289,6 +340,18 @@ func TestCodexBannerMessageBoundary(t *testing.T) {
 			rowLead: "■ ",
 			content: "You've hit your usage limit.\nok, I will try again at 9am tomorrow then.",
 			want:    "You've hit your usage limit.",
+		},
+		{
+			name:    "a sentence-ending row does NOT bound when the next row is the banner's own wrapped reset sentence",
+			rowLead: "■ ",
+			content: "You've hit your usage limit.\nPlease try again at 6:34 AM.",
+			want:    "You've hit your usage limit. Please try again at 6:34 AM.",
+		},
+		{
+			name:    "a sentence-ending row does NOT bound for the weekly You-can continuation",
+			rowLead: "■ ",
+			content: "You've hit your usage limit.\nYou can try again at Jul 25th, 2026 5:55 PM.",
+			want:    "You've hit your usage limit. You can try again at Jul 25th, 2026 5:55 PM.",
 		},
 		{
 			name:    "Ultra-tier composer glyph ends the message",
