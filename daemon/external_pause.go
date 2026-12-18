@@ -243,6 +243,28 @@ func (m *Manager) oweHostReconnect(repoID string, inst *session.Instance) {
 	m.startOwedReconnect(st)
 }
 
+// owePausedReconnect arms the reconnect sweep for a paused row whose durable
+// marker records a failed recovery (PausedData.ReconnectOwed): resume_cmd (or
+// an ssh probe) proved the host awake, the transport rebind failed, and the
+// durable marker was left over a reachable host whose client is nil. Such a row
+// is exactly the "no probe will ever retrigger" case reconnectOwed exists for,
+// but oweHostReconnect cannot serve it — HookRuntimeUnbound is false while the
+// pause marker is held, and the startup reattach returns ErrReattachIneligible
+// for paused rows, so nothing else arms it. A deliberate idle pause leaves
+// ReconnectOwed false, so this is a no-op for the rows the idle-pause feature
+// parks on purpose — waking every persisted-paused row at boot would defeat it.
+func (m *Manager) owePausedReconnect(repoID string, inst *session.Instance) {
+	snap := inst.PausedSnapshot()
+	if snap == nil || !snap.ReconnectOwed {
+		return
+	}
+	m.mu.Lock()
+	st := m.hostWakeStateLocked(repoID, inst)
+	st.reconnectOwed = true
+	m.mu.Unlock()
+	m.startOwedReconnect(st)
+}
+
 func (m *Manager) startOwedReconnect(st *hostWakeState) {
 	inst, repoID := st.instance, st.repoID
 	m.startHostWake(repoID, inst, hostWakeAutomatic, func(ctx context.Context) error {

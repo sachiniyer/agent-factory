@@ -223,6 +223,36 @@ func TestPausedRemoteRowReloadsPausedNotLost(t *testing.T) {
 	assert.Equal(t, LiveReady, reloaded.GetLiveness())
 }
 
+// The durable reconnect-owed flag survives a storage round-trip exactly: a
+// row the daemon must re-arm the sweep for reloads with the flag set, and an
+// ordinary idle pause reloads with it clear (so the startup reattach does not
+// wake every persisted-paused row). ReconcilePaused must observe a change in
+// the flag, or a loader-installed marker could silently keep a stale value.
+func TestPausedReconnectOwedSurvivesStorageRoundTrip(t *testing.T) {
+	inst := pausedFixtureInstance(t, "nap")
+	inst.paused = &PausedData{Since: time.Now(), Reason: "idle for 15m", ReconnectOwed: true}
+	stored := inst.ToInstanceData().ForStorage()
+	require.NotNil(t, stored.Paused)
+	assert.True(t, stored.Paused.ReconnectOwed, "the durable flag survives ForStorage")
+	stored.BackendType = "remote"
+	restored, err := FromInstanceData(stored)
+	require.NoError(t, err)
+	snap := restored.PausedSnapshot()
+	require.NotNil(t, snap)
+	assert.True(t, snap.ReconnectOwed, "the flag reloads so a restart re-arms the sweep")
+
+	// ReconcilePaused detects a flag change (otherwise an in-memory marker
+	// could keep a stale flag through a loader refresh).
+	inst2 := pausedFixtureInstance(t, "nap2")
+	inst2.paused = &PausedData{Since: time.Now(), Reason: "reconnecting to a host that was paused or stopped outside af", ReconnectOwed: true}
+	persisted := &PausedData{Since: inst2.paused.Since, Reason: inst2.paused.Reason} // ReconnectOwed false
+	assert.True(t, inst2.ReconcilePaused(persisted),
+		"a flag flip is a real change the reconcile must observe")
+	assert.False(t, inst2.paused.ReconnectOwed, "the loader-installed value wins")
+	assert.False(t, inst2.ReconcilePaused(&PausedData{Since: inst2.paused.Since, Reason: inst2.paused.Reason}),
+		"an identical marker (flag included) reports no change")
+}
+
 func TestSuspendForIdlePauseQuiescesThenRunsPauseCmd(t *testing.T) {
 	fx := newPauseFixture(t, "exit 0", "exit 0")
 	_, httpSrv := pauseWireServer(t)
@@ -302,7 +332,51 @@ func TestSuspendForIdlePauseFailureReconnects(t *testing.T) {
 		"resume_cmd runs after a failed pause — the provider may have suspended the host before its script failed")
 	require.Len(t, persisted, 2, "the durable intent lands before pause_cmd and is cleared only after the host is reachable")
 	assert.NotNil(t, persisted[0].Paused, "intent persisted before the destructive step")
+	assert.False(t, persisted[0].Paused.ReconnectOwed, "a successful rebind clears the marker, so the durable flag is never stamped")
 	assert.Nil(t, persisted[1].Paused, "marker-clear persisted after the transport was rebuilt")
+}
+
+// The half of the failed-pause contract the rebind-success branch does not
+// cover: pause_cmd failed, resume_cmd confirmed the host awake, and the
+// transport rebind failed too. The durable marker must stay (the host may have
+// been suspended by the failed pause_cmd's child), and the failure must stamp
+// ReconnectOwed so the daemon's reconnect sweep drives an idle session that
+// would otherwise never generate the "next operation" the leave-the-marker
+// branch assumed.
+func TestSuspendForIdlePauseFailureWithFailedRebindStampsReconnectOwed(t *testing.T) {
+	fx := newPauseFixture(t, "exit 1", "exit 0")
+	_, httpSrv := pauseWireServer(t)
+	inst := fx.launchStyleInstance(t, httpSrv)
+	hooks := &config.RemoteHooks{PauseCmd: fx.pause, ResumeCmd: fx.resume}
+
+	var persisted []InstanceData
+	persist := func(i *Instance) error { persisted = append(persisted, i.ToInstanceData()); return nil }
+	// Close the endpoint so the post-resume rebind's alive probe fails: the
+	// host is awake (resume_cmd succeeded) but the transport cannot rebuild.
+	httpSrv.Close()
+
+	paused, err := inst.SuspendForIdlePause(hooks, 15*time.Minute, persist)
+	require.Error(t, err)
+	assert.False(t, paused)
+	assert.True(t, inst.IsPaused(), "the durable marker stays over the awake host")
+	snap := inst.PausedSnapshot()
+	require.NotNil(t, snap)
+	assert.True(t, snap.ReconnectOwed, "a failed rebind over an awake host stamps the durable reconnect-owed flag")
+
+	inst.mu.RLock()
+	rc := inst.remoteClient
+	inst.mu.RUnlock()
+	assert.Nil(t, rc, "the transport could not be rebuilt")
+
+	require.NotEmpty(t, persisted, "the marker was persisted")
+	intent := persisted[0].Paused
+	require.NotNil(t, intent, "intent persisted before the destructive step")
+	assert.False(t, intent.ReconnectOwed, "the pre-failure marker carries the ordinary idle reason")
+	last := persisted[len(persisted)-1].Paused
+	require.NotNil(t, last, "the marker survived to disk after the failed rebind")
+	assert.True(t, last.ReconnectOwed, "the reconnect-owed flag is durable")
+	assert.Equal(t, 1, fx.runCount(t, "resume-ran.log"),
+		"resume_cmd ran once to confirm the host before the failed rebind")
 }
 
 // A pause_cmd the timeout kills is dead only at the SCRIPT — a provider CLI

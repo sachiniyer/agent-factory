@@ -48,6 +48,24 @@ import (
 type PausedData struct {
 	Since  time.Time `json:"since"`
 	Reason string    `json:"reason,omitempty"`
+	// ReconnectOwed records that this marker was NOT left by a deliberate
+	// idle suspend: a recovery ran resume_cmd (or an ssh probe) and proved
+	// the host awake, and the transport rebind that followed failed — so the
+	// durable marker stays over a REACHABLE host whose client is nil. The two
+	// write sites are the failed-pause_cmd recovery in SuspendForIdlePause and
+	// the woken-host rebuild in rebuildWokenTransport. The host is awake (or was
+	// just proven so) but remoteClient is nil, so no status probe ever visits
+	// the row to retrigger recovery, and an idle session never self-generates
+	// the "next operation" those leave-the-marker branches once assumed. The
+	// daemon's reconnect sweep must therefore drive the retry. Durable so a
+	// daemon restart re-arms the sweep: the in-memory reconnectOwed the daemon
+	// arms for the external-pause flavor is lost on restart, the failed-pause
+	// flavor is never armed in-memory at all, and the startup reattach refuses
+	// paused rows — so nothing else could re-derive the obligation from disk.
+	// False for an ordinary idle pause (the feature must keep parking idle
+	// rows, not wake every persisted-paused one at boot); cleared alongside the
+	// marker when an op-driven resume succeeds.
+	ReconnectOwed bool `json:"reconnect_owed,omitempty"`
 }
 
 // clonePausedData copies a pause marker — the projections copy out, so a
@@ -123,7 +141,7 @@ func (i *Instance) ReconcilePaused(p *PausedData) bool {
 	i.mu.Lock()
 	defer i.mu.Unlock()
 	same := (i.paused == nil && p == nil) ||
-		(i.paused != nil && p != nil && i.paused.Since.Equal(p.Since) && i.paused.Reason == p.Reason)
+		(i.paused != nil && p != nil && i.paused.Since.Equal(p.Since) && i.paused.Reason == p.Reason && i.paused.ReconnectOwed == p.ReconnectOwed)
 	if same {
 		return false
 	}
@@ -526,7 +544,27 @@ func (i *Instance) SuspendForIdlePause(hooks *config.RemoteHooks, window time.Du
 		}
 		rebindErr := i.rebindHookTransport(persist)
 		if rebindErr != nil {
-			log.WarningLog.Printf("session %q: pause_cmd failed (%v) AND the transport could not be rebuilt: %v — the pause marker stays durable so the next operation still wakes the host", i.Title, err, rebindErr)
+			// resume_cmd just proved the host awake, but the transport rebind
+			// failed and this durable marker now sits over a REACHABLE host
+			// nothing will revisit: the status sweep skips paused rows, and an
+			// idle session never generates "the next operation" the marker was
+			// left for — so without an armed driver the row strands indefinitely
+			// over a billing host. Stamp ReconnectOwed so the daemon's reconnect
+			// sweep drives the retry, and make it durable so a daemon restart
+			// re-arms it: the in-memory reconnectOwed the external-pause path
+			// arms is never armed for this flavor and is lost on restart anyway.
+			i.mu.Lock()
+			if i.paused != nil {
+				i.paused.ReconnectOwed = true
+				i.touchLocked()
+			}
+			i.mu.Unlock()
+			if persist != nil {
+				if perr := persist(i); perr != nil {
+					log.WarningLog.Printf("session %q: the reconnect-owed flag could not be persisted after the failed-pause rebind: %v — a daemon restart may not re-arm the sweep", i.Title, perr)
+				}
+			}
+			log.WarningLog.Printf("session %q: pause_cmd failed (%v) AND the transport could not be rebuilt: %v — the pause marker stays durable; the reconnect sweep will retry", i.Title, err, rebindErr)
 		}
 		// A kill that landed anywhere in this recovery owns the row now — and
 		// its teardown may have fired while the host was still suspended,
