@@ -57,10 +57,7 @@ func (s *Sidebar) syncFromStore() {
 			s.moveCursorToInstance(inst)
 		}
 	}
-	// A projection mutation drifts the cursor's stale flat index, so
-	// followCursorRow's expandSectionKind rebuild runs on the wrong archived
-	// row and momentarily re-exempts the stale store binding; reconcile now
-	// that the cursor has settled, mirroring SetSelectedInstance's rebuild.
+	// Reconcile railExempt after followCursorRow settles, mirroring SetSelectedInstance's archived-target rebuild below (a projection shift briefly re-exempts the stale binding while the cursor drifts through the wrong archived row).
 	if s.filter.active() && s.cursorArchivedInstance() != nil {
 		s.rebuildPreservingCursor()
 	}
@@ -802,17 +799,13 @@ func (s *Sidebar) SetSelectedInstance(idx int) {
 			break
 		}
 	}
-	// The expandSectionKind rebuild above ran while the cursor still rested on
-	// the prior row, so railExempt still exempted the stale store binding then
-	// (cursorArchivedInstance was nil). Settling the cursor on an ARCHIVED
-	// target changes the binding's exemption: a live binding whose own state is
-	// switched off loses it the moment the cursor is on a pinned archived row.
-	// pushSelection never binds an archived row, and maintainRailPin then
-	// early-returns because the pin is already at the target, so neither it nor
-	// afterCursorMove rebuilds — and afterCursorMove records the signature seen,
-	// leaving the stale live row on the rail even though the header counts it
-	// as hidden. Rebuild here while the filter is active so the rail reflects
-	// railExempt before the signature is recorded.
+	// The expandSectionKind rebuild above ran while the cursor still rested
+	// on the prior row, so railExempt still exempted the stale store binding
+	// (cursorArchivedInstance was nil then). Settling on an ARCHIVED target
+	// flips that binding's exemption, but maintainRailPin early-returns (the
+	// pin is already at the target) and afterCursorMove records the signature
+	// without rebuilding — leaving the stale live row on the rail. Rebuild
+	// before the signature is recorded so the rail reflects railExempt.
 	if instances[idx].ShownArchived() && s.filter.active() {
 		s.rebuildPreservingCursor()
 	}
