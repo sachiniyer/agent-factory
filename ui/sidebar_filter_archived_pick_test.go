@@ -379,3 +379,72 @@ func TestRailFilterKeepsExemptBindingWhenPrecedingRowRemoved(t *testing.T) {
 	assert.Contains(t, railRowTitles(s), "b", "b stays on the rail")
 	require.Nil(t, s.railPin, "no archived row was pinned by the drift")
 }
+
+// TestRailFilterReconcilesExemptionsAfterFollowingShiftedArchivedRow pins the
+// Codex P2 review on this PR: with the cursor resting on a pinned archived row
+// C and a stale store binding holding a live row B whose own state is switched
+// off (kept off the rail only by railExempt's pinned-cursor suppression),
+// removing a PRECEDING live session re-indexes the projection so the first
+// rebuild drifts the cursor's stale flat index onto a DIFFERENT archived row D.
+// followCursorRow then rebuilds (expandSectionKind) while the cursor still
+// rests on D — cursorArchivedInstance no longer equals the pin, so the hidden
+// binding B regains its exemption and reappears. Once followCursorRow restores
+// the cursor onto C, maintainRailPin early-returns (the pin is already there)
+// and afterCursorMove records the signature without rebuilding, leaving B on
+// the rail even though the header counts it as hidden. The new post-pick
+// rebuild covers the SetSelectedInstance path; this exercises the
+// projection-mutation path through syncFromStore. The fix reconciles the
+// exemptions after the cursor settles there as well.
+func TestRailFilterReconcilesExemptionsAfterFollowingShiftedArchivedRow(t *testing.T) {
+	s := NewSidebar(store.NewProjection())
+	base := time.Date(2026, 7, 10, 12, 0, 0, 0, time.UTC)
+	a := archTestInstance(t, "a", session.Ready)
+	a.CreatedAt = base
+	b := archTestInstance(t, "b", session.Ready)
+	b.CreatedAt = base.Add(1 * time.Minute)
+	c := archTestInstance(t, "c", session.Archived)
+	c.CreatedAt = base.Add(3 * time.Minute) // newer -> renders first in the archived folder
+	d := archTestInstance(t, "d", session.Archived)
+	d.CreatedAt = base.Add(2 * time.Minute)
+	addTestInstance(s, a)
+	addTestInstance(s, b)
+	addTestInstance(s, c)
+	addTestInstance(s, d)
+	s.SetSize(60, 40)
+	s.expandSectionKind(SectionArchived)
+
+	// The store binding names b; switch Working off, then flip b into it. b
+	// stays on the rail only via its selection exemption while the cursor
+	// rests on it.
+	s.SelectInstance(b)
+	s.SetRailStatesShown(onlyHide(tree.RailStateWorking))
+	b.SetStatusForTest(session.Running)
+	require.Contains(t, railRowTitles(s), "b",
+		"precondition: the bound row stays on the rail via its exemption after flipping into the hidden Working state")
+
+	// Move the cursor onto the archived row c: once it rests on a pinned
+	// archived row, railExempt suppresses the stale binding, so b leaves the
+	// rail while the store binding keeps it for the workspace panes.
+	s.SelectInstance(c)
+	require.Same(t, c, s.GetSelectedInstance(), "the cursor rests on the pinned archived row")
+	require.Contains(t, railRowTitles(s), "c", "the pinned archived row stays on the rail")
+	require.NotContains(t, railRowTitles(s), "b",
+		"precondition: the stale hidden binding's row is off the rail once the cursor is on the pinned archived row")
+	require.Same(t, b, s.proj.GetSelectedInstance(),
+		"precondition: the store binding keeps the prior live row for the workspace panes")
+
+	// Removing the PRECEDING session re-indexes the projection: the rebuild
+	// drifts the cursor's stale flat index onto the neighboring archived row d,
+	// and followCursorRow rebuilds while the cursor is briefly on d (not the
+	// pin), which re-exempts the stale binding unless the exemptions are
+	// reconciled after the cursor settles back on c.
+	require.True(t, s.proj.RemoveInstance(a))
+
+	require.Same(t, c, s.GetSelectedInstance(),
+		"the cursor stays on the pinned archived row after the removal")
+	assert.Contains(t, railRowTitles(s), "c", "the pinned archived row stays on the rail")
+	assert.NotContains(t, railRowTitles(s), "b",
+		"the stale hidden binding's row must not reappear on the rail after the cursor settles back on the pinned archived row")
+	assert.Same(t, b, s.proj.GetSelectedInstance(),
+		"the store binding keeps the prior live row for the workspace panes")
+}

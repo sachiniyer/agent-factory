@@ -57,6 +57,13 @@ func (s *Sidebar) syncFromStore() {
 			s.moveCursorToInstance(inst)
 		}
 	}
+	// A projection mutation drifts the cursor's stale flat index, so
+	// followCursorRow's expandSectionKind rebuild runs on the wrong archived
+	// row and momentarily re-exempts the stale store binding; reconcile now
+	// that the cursor has settled, mirroring SetSelectedInstance's rebuild.
+	if s.filter.active() && s.cursorArchivedInstance() != nil {
+		s.rebuildPreservingCursor()
+	}
 	s.afterCursorMove()
 }
 
