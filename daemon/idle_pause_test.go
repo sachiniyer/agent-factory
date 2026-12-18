@@ -769,6 +769,49 @@ func TestRestartLeavesAnOrdinaryIdlePauseParked(t *testing.T) {
 	m.mu.Unlock()
 }
 
+// A killed tombstone can carry the durable ReconnectOwed marker: MarkUserKilled
+// does not clear it, and FromInstanceData restores it. The startup reattach
+// refuses the row (ErrReattachIneligible, paused), which routes it to
+// owePausedReconnect — but arming the sweep there would run resume_cmd on a host
+// the user explicitly killed, racing the tombstone's own teardown retry. The
+// row's kill must exclude it from recovery admission, leaving no probe, no
+// resume_cmd, and no armed obligation across the restart.
+func TestRestartDoesNotArmTheSweepForAKilledTombstoneCarryingReconnectOwed(t *testing.T) {
+	fx := newIdlePauseFixture(t, "15m", "exit 0", "exit 0")
+	srv := newCPUScriptServer(t, nil) // /v1/agent/alive answers 200 — a resume WOULD succeed if it ran
+	inst, err := session.FromInstanceData(session.InstanceData{
+		Title: "killed", Path: fx.repo, Program: "claude",
+		BackendType: "remote", Liveness: session.LiveReady, UserKilled: true,
+		Paused: &session.PausedData{
+			Since: time.Now(), Reason: "reconnecting to a host that was paused or stopped outside af",
+			ReconnectOwed: true,
+		},
+		RuntimeCleanup: &session.RuntimeCleanupData{Hook: &session.HookRuntimeCleanupData{
+			DeleteCmd: filepath.Join(fx.dir, "delete.sh"), Slug: "killed", Agent: "claude",
+			Endpoint: &session.HookEndpointData{URL: srv.srv.URL, Token: "test-token"},
+		}},
+	})
+	require.NoError(t, err)
+	require.True(t, inst.UserKilled(), "the loaded tombstone carries the kill")
+	fx.seedStorage(t, inst)
+	m, _ := newManagerCapturingLogs(t, config.DefaultConfig())
+	m.mu.Lock()
+	m.instances[daemonInstanceKey(fx.repoID, "killed")] = inst
+	m.mu.Unlock()
+
+	m.reattachRestoredRuntimes()
+	m.reattachRuns.wg.Wait()
+	m.backgroundMutationWG.Wait()
+
+	assert.False(t, fx.ran(t, "resume-ran.log"),
+		"a killed tombstone is never revived by the reconnect sweep")
+	assert.True(t, inst.IsPaused(), "the durable marker stays on the killed tombstone")
+	assert.True(t, inst.UserKilled(), "the kill survives the reattach sweep")
+	m.mu.Lock()
+	assert.Empty(t, m.hostWakes, "no reconnect obligation was armed for a killed row")
+	m.mu.Unlock()
+}
+
 // The failed-pause_cmd flavor previously armed NO automatic reconnect driver:
 // SuspendForIdlePause is called from the idle evaluator, not the host-wake
 // machinery, and session/ cannot touch the daemon's private hostWakes map. So a
