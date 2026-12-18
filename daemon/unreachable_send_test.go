@@ -107,7 +107,7 @@ func TestUnprovenSendLeavesARowAfPausedAlone(t *testing.T) {
 // feedReconnected hands one post-reconnect capture to the settlement, d after
 // the send's attempt instant.
 func (fx *hostWakeFixture) feedReconnected(inst *session.Instance, at time.Time, d time.Duration, pane string) bool {
-	return fx.m.noteUnreachableSendEvidence(stableSessionKey(fx.repoID, inst), inst,
+	return fx.m.noteUnreachableSendEvidence(fx.repoID, stableSessionKey(fx.repoID, inst), inst,
 		session.Observation{Captured: true, Content: pane}, at.Add(d))
 }
 
@@ -364,6 +364,99 @@ func TestNotDeliveredSettlementRetiresTheSendsOwnDispatch(t *testing.T) {
 			require.True(t, fx.settleIdle(inst, at))
 			_, stillOpen := box.store.OpenDispatchForSession(inst.ID)
 			assert.Equal(t, tc.stayOpen, stillOpen)
+		})
+	}
+}
+
+// After a daemon restart during the outage, the live-armed unreachableSends map
+// is gone but the durable record (lastPromptAttemptAt +
+// lastPromptDeliveryStatus) survives. The settlement must re-arm lazily from
+// that record — the same contract its sibling mechanisms keep
+// (rearmUnverifiedSendWatches, notePendingSwapNoticeEvidence) — or the exact
+// failure #8417 was filed to fix re-appears: the reconnected host's frames
+// settle nothing and a delivered prompt stays sent-unverified forever (#8417).
+//
+// Pre-fix this returned false for every frame because the entry was nil. With
+// the lazy re-arm the first reconnected frame rebuilds the watch from the
+// durable attempt instant, and the same frames that promoted on the live path
+// promote here. The rebuilt entry is a strict subset: it forgoes only the
+// transport-answered flag (not durable), so the staged-draft not-delivered read
+// stays unreachable while the delivered promotion and the unproven note remain.
+
+// A daemon restart is simulated by leaving the unreachableSends map empty: the
+// durable record alone holds the unproven verdict. The same busy-row pair that
+// promotes on the live path (TestReconnectPromotesAPromptWhoseTurnBegan) now
+// settles the record without any in-memory arm.
+func TestUnreachableSendRearmsFromRecordAfterRestartAndPromotesDelivered(t *testing.T) {
+	fx := newHostWakeFixture(t)
+	inst, _ := fx.track(t, "restarted-delivered")
+	asked := withDraftRead(t, session.StagedDraftStaged)
+	at := unprovenSendTo(t, inst, session.PromptSentUnverified)
+	// No armUnreachableSend: the map is empty the way a restarted daemon's is.
+	require.False(t, fx.unreachableSendArmed(inst), "precondition: the in-memory entry was lost by the restart")
+
+	// The first reconnected frame re-arms from the durable record and feeds the
+	// watch; it does not yet promote (the turn needs its second frame).
+	assert.False(t, fx.feedReconnected(inst, at, 30*time.Second, reverifyBusyRow("5s")))
+	assert.True(t, fx.unreachableSendArmed(inst), "the durable record rebuilt the entry on the first frame")
+	// The second frame detects the turn ticking and promotes.
+	require.True(t, fx.feedReconnected(inst, at, 31*time.Second, reverifyBusyRow("6s")))
+	_, status := inst.LastPromptDelivery()
+	assert.Equal(t, session.PromptDelivered, status, "after a restart the reconnected host's turn still promotes the send")
+	assert.Empty(t, inst.LastPromptDeliveryNote())
+	assert.Zero(t, *asked)
+	assert.False(t, fx.unreachableSendArmed(inst), "the settled entry retired itself")
+}
+
+// After a restart the not-delivered path also recovers: the staged-draft read
+// the rebuilt entry cannot own is forgone (answered is false, not durable), so a
+// prompt still sitting unsubmitted reaches the unproven note rather than the
+// not-delivered verdict. This matches the documented re-arm contract.
+func TestUnreachableSendRearmsFromRecordAfterRestartLeavesUnproven(t *testing.T) {
+	fx := newHostWakeFixture(t)
+	inst, _ := fx.track(t, "restarted-unproven")
+	// A re-armed entry's answered flag is false, so the staged-draft read is
+	// never asked even when the draft is staged: the send's transport answered
+	// state did not survive the restart, and a draft the send cannot own is not
+	// its evidence.
+	asked := withDraftRead(t, session.StagedDraftStaged)
+	at := unprovenSendTo(t, inst, session.PromptSentUnverified)
+	require.False(t, fx.unreachableSendArmed(inst), "precondition: restarted manager holds no in-memory entry")
+
+	require.True(t, fx.settleIdle(inst, at))
+	assert.Zero(t, *asked, "a rebuilt entry's answered=false never asks for the staged draft")
+	_, status := inst.LastPromptDelivery()
+	assert.Equal(t, session.PromptSentUnverified, status, "without the answered flag the verdict stays unproven")
+	assert.Equal(t, unreachableSendUnprovenNote, inst.LastPromptDeliveryNote())
+	assert.False(t, fx.unreachableSendArmed(inst))
+}
+
+// A record that has already moved past unproven — delivered, not-delivered, or
+// superseded by a newer send — must not re-arm: the settlement's CAS
+// (recordedAt.Equal) already retires a stale entry, and a lazy re-arm that
+// ignored it would fight a settled record. Only an unproven verdict on a remote
+// workspace arms.
+func TestUnreachableSendRearmFromRecordLeavesASettledRecordAlone(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status session.PromptDeliveryStatus
+	}{
+		{"delivered does not re-arm", session.PromptDelivered},
+		{"not-delivered does not re-arm", session.PromptNotDelivered},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fx := newHostWakeFixture(t)
+			inst, _ := fx.track(t, "settled-"+tc.name)
+			withDraftRead(t, session.StagedDraftStaged)
+			at := unprovenSendTo(t, inst, tc.status) // record the SETTLED verdict durably
+			require.False(t, fx.unreachableSendArmed(inst), "precondition: no in-memory entry")
+
+			// The first frame after restart: a settled verdict re-arms nothing,
+			// and feeds nothing into a watch that was never built.
+			assert.False(t, fx.feedReconnected(inst, at, 30*time.Second, reverifyBusyRow("5s")))
+			assert.False(t, fx.unreachableSendArmed(inst), "a settled record never rebuilds the entry")
+			_, status := inst.LastPromptDelivery()
+			assert.Equal(t, tc.status, status, "the record the durable load restored is untouched")
 		})
 	}
 }

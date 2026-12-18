@@ -468,7 +468,7 @@ func (m *Manager) refreshInstanceStatus(repoID string, instance *session.Instanc
 	// A send that went unproven while this host was silent is settled by the
 	// frames it answers with again (#8417): delivered when the send's turn
 	// began, not-delivered when the agent sat idle through the window.
-	if m.noteUnreachableSendEvidence(key, instance, obs, capturedAt) {
+	if m.noteUnreachableSendEvidence(repoID, key, instance, obs, capturedAt) {
 		settlementCheckpoint = true
 	}
 	// A trust gate holding a launch dialog on an unchanged pane says so on the

@@ -196,6 +196,40 @@ func (m *Manager) unreachableSendPending(key string) bool {
 	return m.unreachableSends[key] != nil
 }
 
+// rearmUnreachableSendFromRecord rebuilds the in-memory settlement watch from
+// the durable record after a daemon restart dropped the live arm (#8417). The
+// unreachableSends map is memory-only — like the sibling
+// rearmUnverifiedSendWatches and the lazy notePendingSwapNoticeEvidence — so a
+// restart between the failed probe and the host's reconnect silently destroyed
+// the settlement. The recording (lastPromptAttemptAt +
+// lastPromptDeliveryStatus) survives the restart in instances.json, and this
+// rebuilds a conservative entry from it: attemptedAt is the durable attempt
+// instant, armedAt is now (the restart is the new fence — only post-restart
+// captures can come from the reconnected host), answered is false (whether the
+// send's own RPC returned without a transport error is not durable, so the
+// rebuilt entry recovers the delivered promotion and the unproven note and only
+// forgoes the staged-draft not-delivered read), and dispatchID is empty (the
+// opened dispatch is not durably tied to the attempt). The CAS already in place
+// (recordedAt.Equal(entry.attemptedAt)) keeps a newer send from being settled
+// by the rebuilt entry. Caller holds pausedMu.
+func (m *Manager) rearmUnreachableSendFromRecord(repoID, key string, instance *session.Instance, agent string, recordedAt time.Time, recorded session.PromptDeliveryStatus) {
+	if recordedAt.IsZero() || !unprovenSendStatus(recorded) || !isRemoteWorkspace(instance) {
+		return
+	}
+	if m.unreachableSends == nil {
+		m.unreachableSends = map[string]*unreachableSend{}
+	}
+	m.unreachableSends[key] = &unreachableSend{
+		repoID:      repoID,
+		attemptedAt: recordedAt,
+		armedAt:     nowFunc(),
+		agent:       agent,
+		watch:       task.NewTurnWatch(agent, recordedAt),
+		answered:    false,
+		dispatchID:  "",
+	}
+}
+
 // unreachableSendVerdict is what one post-reconnect frame decided.
 type unreachableSendVerdict int
 
@@ -210,8 +244,12 @@ const (
 
 // noteUnreachableSendEvidence is point 2, fed by the same captures as the
 // task-send re-verification. It reports whether the session's delivery record
-// changed, so the poll checkpoints it.
-func (m *Manager) noteUnreachableSendEvidence(key string, instance *session.Instance, obs session.Observation, capturedAt time.Time) bool {
+// changed, so the poll checkpoints it. It re-arms lazily from the durable record
+// — like notePendingSwapNoticeEvidence — so a daemon restart during the outage
+// does not lose the settlement: the recording (lastPromptAttemptAt +
+// lastPromptDeliveryStatus) survives the restart, and the first post-restart
+// reconnected frame rebuilds the in-memory watch from it (#8417).
+func (m *Manager) noteUnreachableSendEvidence(repoID, key string, instance *session.Instance, obs session.Observation, capturedAt time.Time) bool {
 	if !obs.Captured {
 		return false
 	}
@@ -221,8 +259,12 @@ func (m *Manager) noteUnreachableSendEvidence(key string, instance *session.Inst
 	m.pausedMu.Lock()
 	entry := m.unreachableSends[key]
 	if entry == nil {
-		m.pausedMu.Unlock()
-		return false
+		m.rearmUnreachableSendFromRecord(repoID, key, instance, agent, recordedAt, recorded)
+		entry = m.unreachableSends[key]
+		if entry == nil {
+			m.pausedMu.Unlock()
+			return false
+		}
 	}
 	if !recordedAt.Equal(entry.attemptedAt) || !unprovenSendStatus(recorded) {
 		// A newer send, a replaced runtime or another settlement moved the
