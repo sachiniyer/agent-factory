@@ -795,6 +795,20 @@ func (s *Sidebar) SetSelectedInstance(idx int) {
 			break
 		}
 	}
+	// The expandSectionKind rebuild above ran while the cursor still rested on
+	// the prior row, so railExempt still exempted the stale store binding then
+	// (cursorArchivedInstance was nil). Settling the cursor on an ARCHIVED
+	// target changes the binding's exemption: a live binding whose own state is
+	// switched off loses it the moment the cursor is on a pinned archived row.
+	// pushSelection never binds an archived row, and maintainRailPin then
+	// early-returns because the pin is already at the target, so neither it nor
+	// afterCursorMove rebuilds — and afterCursorMove records the signature seen,
+	// leaving the stale live row on the rail even though the header counts it
+	// as hidden. Rebuild here while the filter is active so the rail reflects
+	// railExempt before the signature is recorded.
+	if instances[idx].ShownArchived() && s.filter.active() {
+		s.rebuildPreservingCursor()
+	}
 	s.afterCursorMove()
 }
 

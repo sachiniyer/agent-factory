@@ -256,3 +256,44 @@ func TestRailFilterKeepsArchivedPinWhenStaleBindingStateHidden(t *testing.T) {
 	assert.Same(t, busy, s.proj.GetSelectedInstance(),
 		"the store binding keeps the prior live row for the workspace panes")
 }
+
+// TestRailFilterArchivedPickDropsStaleHiddenLiveBinding pins the Codex P2 review
+// on this PR: when the store binding names a live row whose own state flipped
+// into a filtered-out state while the cursor rested on it (kept on the rail by
+// its selection exemption), a search pick of an archived row must drop that
+// stale live binding from the rail. SetSelectedInstance rebuilds before moving
+// the cursor, so that first rebuild still exempts the binding; once the cursor
+// settles on the archived target the binding loses its exemption, but
+// maintainRailPin early-returns (the pin is already at the target) and
+// afterCursorMove records the new signature without rebuilding — leaving the
+// stale live row on the rail even though the header counts it as hidden. The
+// fix rebuilds after the cursor transition changes the binding's exemption,
+// before the signature is recorded.
+func TestRailFilterArchivedPickDropsStaleHiddenLiveBinding(t *testing.T) {
+	s := NewSidebar(store.NewProjection())
+	liveInst := archTestInstance(t, "live-one", session.Ready)
+	putAway := archTestInstance(t, "put-away", session.Archived)
+	addTestInstance(s, liveInst)
+	addTestInstance(s, putAway)
+	s.SetSize(40, 40)
+	s.SelectInstance(liveInst)
+
+	// Switch the binding's own state off: the cursor rests on it, so it stays
+	// on the rail via its selection exemption even after flipping into the
+	// hidden Working state.
+	s.SetRailStatesShown(onlyHide(tree.RailStateWorking, tree.RailStateArchived))
+	liveInst.SetStatusForTest(session.Running)
+	require.Equal(t, []string{"live-one"}, railRowTitles(s),
+		"precondition: the live row stays on the rail via its exemption after flipping into the hidden Working state")
+
+	// A search pick of the archived row must drop the stale live binding: the
+	// cursor no longer rests on it, so railExempt no longer keeps it.
+	s.SelectInstance(putAway)
+
+	assert.Same(t, putAway, s.GetSelectedInstance(), "the pick landed on the archived row")
+	assert.Contains(t, railRowTitles(s), "put-away", "the picked archived row stays on the rail")
+	assert.NotContains(t, railRowTitles(s), "live-one",
+		"the stale live binding's row leaves the rail once the cursor moves off it")
+	assert.Same(t, liveInst, s.proj.GetSelectedInstance(),
+		"the store binding keeps the prior live row for the workspace panes")
+}
