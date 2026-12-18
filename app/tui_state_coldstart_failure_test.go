@@ -225,3 +225,70 @@ func TestTUIViewStateColdStartSuccessRestoresImmediately(t *testing.T) {
 	resizeHome(h, 200, 40)
 	require.Len(t, h.store.OpenPanes(), 2)
 }
+
+// TestTUIViewStateColdStartFailureProjectSwitchDropsPendingRestore covers the
+// project-switch edge of the cold-start failure fix (#8583): when repo A's
+// launch cold start hard-failed and stashed A's saved layout on
+// pendingTUIRestoreState, a switch to repo B before A's recovery poll succeeds
+// must drop that pending restore. commitProjectSwitch already flushes A (gated
+// to a no-op, protecting A's saved file) and resets the projection, but without
+// the clear the next successful B snapshot poll's applyPendingTUIRestore would
+// apply A's panes/selection/focus to B — resolveTUIStateInstance falls back to
+// titles, so B's identically named sessions acquire them.
+func TestTUIViewStateColdStartFailureProjectSwitchDropsPendingRestore(t *testing.T) {
+	h := newTestHome(t)
+	repoAID := h.repoID
+	h.initialPaneOpened = false
+	alpha := tuiStateTestInstance(t, "alpha")
+	beta := tuiStateTestInstance(t, "beta")
+	saveTwoPaneLayout(t, h, alpha, beta)
+
+	// Repo B is a fresh checkout that happens to run sessions named alpha/beta,
+	// so a leaked pending restore would resolve against them by title.
+	repoBRoot := t.TempDir()
+	repoB := &config.RepoContext{Root: repoBRoot, ID: config.RepoIDFromRoot(repoBRoot)}
+	repoBAlpha := tuiStateTestInstance(t, "alpha")
+	repoBBeta := tuiStateTestInstance(t, "beta")
+	repoBSessions := []session.InstanceData{repoBAlpha.ToInstanceData(), repoBBeta.ToInstanceData()}
+
+	stubSnapshotBuilder(t)
+
+	// The cold start (repo A) hard-fails; the switch fetch (repo B) succeeds
+	// with no sessions yet, so commitProjectSwitch lands an empty B.
+	h.snapshotFetcher = func(_ context.Context, repoID string) (daemon.SnapshotResponse, error) {
+		if repoID == repoB.ID {
+			return daemon.SnapshotResponse{}, nil
+		}
+		return daemon.SnapshotResponse{}, errors.New("connection refused")
+	}
+	require.Error(t, h.coldStartFromSnapshot(), "premise: repo A's cold start hard-failed")
+	require.True(t, h.snapshotUnavailable, "premise: the outage screen is armed for repo A")
+	// Mirror production: the restore seeds the persistence baseline, not
+	// newTestHome's wireTestPanes pre-seed (see coldStartFailureHome).
+	h.lastTUIViewState = config.TUIRepoViewState{}
+	h.hasLastTUIViewState = false
+
+	require.Zero(t, h.restoreTUIViewStateOnLaunch(), "A's saved layout is deferred, not applied to the empty A store")
+	require.NotNil(t, h.pendingTUIRestoreState, "premise: A's saved layout is stashed for re-apply")
+
+	// Switch to repo B before A's recovery poll lands.
+	switchProjectNow(t, h, repoB)
+	require.Equal(t, repoB.ID, h.repoID, "the switch committed to repo B")
+	require.Nil(t, h.pendingTUIRestoreState, "the outgoing repo's pending restore is dropped on switch")
+
+	// A's saved layout survives on disk: the switch's flush stayed gated.
+	loadedA, ok := config.LoadTUIRepoViewState(repoAID)
+	require.True(t, ok)
+	require.Len(t, loadedA.OpenPanes, 2, "A's saved two-pane layout survives the switch's gated flush")
+
+	// B has no saved view state, so nothing is restored on switch: no panes open.
+	require.Empty(t, h.store.OpenPanes(), "B opens no panes from A's pending restore")
+
+	// The next successful B snapshot poll is where a leaked pending restore
+	// would apply A's layout to B (by title fallback on the identically named
+	// sessions that the reconcile just populated).
+	h.handleSnapshot(snapshotFetchedMsg{data: repoBSessions, repoID: h.repoID})
+	require.False(t, h.snapshotUnavailable, "the outage clears once B's snapshot succeeds")
+	require.Nil(t, h.pendingTUIRestoreState, "no pending restore survives into B's poll")
+	require.Empty(t, h.store.OpenPanes(), "A's panes/selection/focus do not leak into B")
+}
