@@ -57,9 +57,12 @@ func probeRepoGoneOrigin(ctx context.Context, worktree *GitWorktree) error {
 			// authorizing deletion of the archived worktree (the only copy of
 			// uncommitted work).
 			if recorded.IsDir() {
-				if metadata, metadataErr := os.Stat(filepath.Join(worktree.repoPath, ".git")); metadataErr == nil &&
-					os.SameFile(metadata, resolved) {
+				metadata, metadataErr := repoGoneOriginStat(filepath.Join(worktree.repoPath, ".git"))
+				switch {
+				case metadataErr == nil && os.SameFile(metadata, resolved):
 					return nil
+				case metadataErr != nil && !errors.Is(metadataErr, os.ErrNotExist):
+					return fmt.Errorf("inspect repository metadata: %w", metadataErr)
 				}
 			}
 			return fmt.Errorf(
@@ -130,12 +133,18 @@ func probeRepoGoneOrigin(ctx context.Context, worktree *GitWorktree) error {
 				}
 				return gitDirErr
 			}
-			metadata, metadataErr := os.Stat(filepath.Join(worktree.repoPath, ".git"))
-			if metadataErr == nil {
-				gitDirResolved, statErr := os.Stat(strings.TrimSuffix(gitDir, "\n"))
+			metadata, metadataErr := repoGoneOriginStat(filepath.Join(worktree.repoPath, ".git"))
+			switch {
+			case metadataErr == nil:
+				gitDirResolved, statErr := repoGoneOriginStat(strings.TrimSuffix(gitDir, "\n"))
 				if statErr == nil && os.SameFile(metadata, gitDirResolved) {
 					return nil
 				}
+				if statErr != nil && !errors.Is(statErr, os.ErrNotExist) {
+					return fmt.Errorf("inspect resolved metadata root: %w", statErr)
+				}
+			case metadataErr != nil && !errors.Is(metadataErr, os.ErrNotExist):
+				return fmt.Errorf("inspect repository metadata: %w", metadataErr)
 			}
 		}
 		return fmt.Errorf(
@@ -187,6 +196,13 @@ func environmentContainsName(environment []string, wanted string) bool {
 
 var repoGoneOriginProbe = probeRepoGoneOrigin
 var repoGoneOriginProbeAfterUnpublish = func() {}
+
+// repoGoneOriginStat is the metadata-confirmation stat used by the
+// "metadata never moved" recovery blocks of probeRepoGoneOrigin. It is a
+// package var so a non-ENOENT stat failure (EACCES/EIO/ESTALE) on a live
+// origin can be injected by tests: such a failure must fail closed rather
+// than fall through to a deletion-authorizing ErrRepoGone.
+var repoGoneOriginStat = os.Stat
 
 type repoGoneOriginProbeFlight struct {
 	done           chan struct{}
