@@ -368,7 +368,7 @@ to it.
 `hook` backend only has to hand back an agent-server endpoint; its `launch_cmd`
 may perfectly well start that server **on the daemon host**, which
 `session/runtime.go` calls out explicitly. `launch_cmd` itself is spawned with a
-plain `exec` (`session/backend_hook_backend.go`), so af moves nothing out of the
+plain `exec` (`session/backend_hook_script.go`), so af moves nothing out of the
 cgroup it lands in: such a tree is a descendant of the daemon unit after all,
 and it counts toward the unit's peak. What its *hooks* do is a separate
 question — the cgroup fallback in `RunningDaemonProcess()` means a server
