@@ -297,3 +297,85 @@ func TestRailFilterArchivedPickDropsStaleHiddenLiveBinding(t *testing.T) {
 	assert.Same(t, liveInst, s.proj.GetSelectedInstance(),
 		"the store binding keeps the prior live row for the workspace panes")
 }
+
+// TestRailFilterKeepsBoundRowWhenAllStatesHiddenFromArchivedPin pins the Codex
+// P2 review on this PR: with the cursor on a pinned archived row, switching
+// off every remaining state — Archived and the bound live row's own — releases
+// the pin (pinHidden) but finds no shown row to re-home onto. railExempt then
+// suppressed the bound live row during the fall-through rebuild because the
+// cursor was still on the archived row, leaving only the Sessions header,
+// clamping the cursor onto it, and never reconciling — so the rail showed
+// nothing even though a live session stayed bound. The suppression now holds
+// only while the pin actually owns the cursor's archived row: once the pin is
+// released the binding reclaims its exemption, its row stays on the rail, and
+// the cursor lands on it instead of stranding on the header.
+func TestRailFilterKeepsBoundRowWhenAllStatesHiddenFromArchivedPin(t *testing.T) {
+	s := NewSidebar(store.NewProjection())
+	liveInst := archTestInstance(t, "live-one", session.Ready) // Idle
+	putAway := archTestInstance(t, "put-away", session.Archived)
+	addTestInstance(s, liveInst)
+	addTestInstance(s, putAway)
+	s.SetSize(40, 40)
+	s.SelectInstance(liveInst)
+	s.SelectInstance(putAway)
+	require.Same(t, putAway, s.GetSelectedInstance(), "precondition: the cursor rests on the archived row")
+	require.Contains(t, railRowTitles(s), "put-away")
+
+	// Switch off Archived (releases the pin) AND the bound live row's own Idle:
+	// no shown row exists to re-home onto, so the binding must reclaim its
+	// exemption once the pin releases and stay on the rail.
+	s.SetRailStatesShown(onlyHide(tree.RailStateIdle, tree.RailStateArchived))
+
+	assert.Equal(t, []string{"live-one"}, railRowTitles(s),
+		"the bound row stays on the rail once the pin releases")
+	assert.Same(t, liveInst, s.GetSelectedInstance(),
+		"the cursor re-homes onto the bound row, not the Sessions header")
+}
+
+// TestRailFilterKeepsExemptBindingWhenPrecedingRowRemoved pins the Codex P2
+// review on this PR: cursorArchivedInstance resolved the cursor's ItemIndex
+// against the projection's CURRENT instance list, but that index indexes the
+// roster the row list was last built from. With projection order
+// [A live, B selected live, C archived], Archived expanded, and B retained by
+// its selection exemption after flipping into a hidden state, removing A
+// re-indexes the projection so B's stale index resolves to C — cursorArchived
+// then returned C, railExempt suppressed B's exemption, the rebuild dropped B,
+// and the cursor drifted onto C (which maintainRailPin then pinned), so a row
+// verb resolved the archived session the user never selected. Resolving the
+// cursor against the built roster names B, leaves the exemption intact, and
+// keeps the cursor on B across the removal.
+func TestRailFilterKeepsExemptBindingWhenPrecedingRowRemoved(t *testing.T) {
+	s := NewSidebar(store.NewProjection())
+	base := time.Date(2026, 7, 10, 12, 0, 0, 0, time.UTC)
+	a := archTestInstance(t, "a", session.Ready)
+	a.CreatedAt = base
+	b := archTestInstance(t, "b", session.Ready)
+	b.CreatedAt = base.Add(1 * time.Minute)
+	c := archTestInstance(t, "c", session.Archived)
+	c.CreatedAt = base.Add(2 * time.Minute)
+	addTestInstance(s, a)
+	addTestInstance(s, b)
+	addTestInstance(s, c)
+	s.SetSize(40, 40)
+	s.expandSectionKind(SectionArchived)
+
+	s.SelectInstance(b)
+	require.Same(t, b, s.GetSelectedInstance(), "precondition: cursor on b")
+
+	// Hide Working, then flip b into it: b stays on the rail only via its
+	// selection exemption (the cursor rests on it).
+	s.SetRailStatesShown(onlyHide(tree.RailStateWorking))
+	b.SetStatusForTest(session.Running)
+	require.Contains(t, railRowTitles(s), "b", "precondition: the bound row stays on the rail via its exemption")
+
+	// Removing the PRECEDING session re-indexes the projection; b's stale
+	// ItemIndex must not resolve against the mutated list and suppress its
+	// exemption. Before the fix it resolved to c, dropped b, and drifted the
+	// cursor (and the rail pin) onto c.
+	require.True(t, s.proj.RemoveInstance(a))
+
+	require.Same(t, b, s.GetSelectedInstance(),
+		"the cursor must stay on b, not drift onto the archived row c")
+	assert.Contains(t, railRowTitles(s), "b", "b stays on the rail")
+	require.Nil(t, s.railPin, "no archived row was pinned by the drift")
+}

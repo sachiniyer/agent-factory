@@ -200,7 +200,14 @@ func (s *Sidebar) railExempt(inst *session.Instance) bool {
 	if inst == s.proj.Naming() || inst == s.railPin {
 		return true
 	}
-	if s.cursorArchivedInstance() != nil {
+	// The suppression holds only while the pin actually owns the cursor's
+	// archived row. SetRailStatesShown releases the pin (pinHidden) before
+	// re-homing, but the cursor is still on the archived row during that
+	// transition's rebuild; checking the pin keeps the binding exempt then so
+	// it reclaims its row (and the cursor lands on it) rather than stranding
+	// the rail on a bare header once every state is switched off.
+	cur := s.cursorArchivedInstance()
+	if cur != nil && cur == s.railPin {
 		return false
 	}
 	return inst == s.proj.GetSelectedInstance()
@@ -211,16 +218,26 @@ func (s *Sidebar) railExempt(inst *session.Instance) bool {
 // archived row as the store binding (it writes only live SectionInstances
 // rows), so railExempt's store-binding check cannot keep a hidden archived row
 // the cursor landed on — the rail pin does.
+//
+// The cursor's SidebarItem.ItemIndex indexes the roster the row list was last
+// built from (rowInstances), so the instance is resolved through that same
+// roster rather than the projection's current list: a projection mutation
+// since the build (a preceding session removed, a same-title swap) re-indexes
+// the live list, and reading the current projection would re-point the stale
+// index at whatever instance now occupies it — an archived row a live cursor
+// never rested on — spuriously suppressing the bound row's exemption and
+// drifting the cursor onto that archived row. builtCursorRow carries the same
+// identity for the rebuild-preservation path; this does the same for the
+// exemption decision.
 func (s *Sidebar) cursorArchivedInstance() *session.Instance {
 	sel := s.rawSelection()
 	if !isInstanceRow(sel) {
 		return nil
 	}
-	instances := s.proj.GetInstances()
-	if sel.ItemIndex < 0 || sel.ItemIndex >= len(instances) {
+	if sel.ItemIndex < 0 || sel.ItemIndex >= len(s.rowInstances) {
 		return nil
 	}
-	inst := instances[sel.ItemIndex]
+	inst := s.rowInstances[sel.ItemIndex]
 	if !inst.ShownArchived() {
 		return nil
 	}
