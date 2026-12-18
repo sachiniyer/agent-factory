@@ -31,6 +31,7 @@ func (s *Sidebar) syncFromStore() {
 	if s.structureSig() == s.seenSig && s.proj.SelectionSeq() == s.seenSelSeq {
 		return
 	}
+	s.transferPinToAssertedArchived()
 	prev := s.builtCursorRow()
 	s.rebuildVisibleItems()
 	// treeCollapsed is the user's fold of the BOUND live row's tab subtree.
@@ -933,6 +934,7 @@ func (s *Sidebar) ClickHeaderKind(kind SidebarSectionKind) {
 			break
 		}
 	}
+	s.settleHeaderClickExemption()
 	s.ToggleSection()
 }
 

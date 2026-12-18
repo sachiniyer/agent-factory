@@ -448,3 +448,83 @@ func TestRailFilterReconcilesExemptionsAfterFollowingShiftedArchivedRow(t *testi
 	assert.Same(t, b, s.proj.GetSelectedInstance(),
 		"the store binding keeps the prior live row for the workspace panes")
 }
+
+// TestRailFilterReplacedPinnedArchivedRowStaysExempt pins the Codex P2 review on
+// this PR: when a snapshot's same-title swap replaces the archived row the
+// cursor already pins (the replacement asserted through store.SelectInstance —
+// the swapInstanceFromSnapshot contract, see app/sync.go), syncFromStore rebuilds
+// before moveCursorToInstance consumes the assertion. railExempt resolves the
+// cursor against the pre-rebuild roster, so the cursor's stale archived row
+// still equals railPin and the suppression drops the replacement's exemption —
+// it then has no visible row for the cursor to follow and drifts onto a
+// neighbor. Transfer the pin to the asserted replacement first (mirroring
+// SetSelectedInstance's pin) so the replacement is exempt while the assertion is
+// consumed.
+func TestRailFilterReplacedPinnedArchivedRowStaysExempt(t *testing.T) {
+	s := NewSidebar(store.NewProjection())
+	base := time.Date(2026, 7, 10, 12, 0, 0, 0, time.UTC)
+	live := archTestInstance(t, "live", session.Ready)
+	live.CreatedAt = base
+	orig := archTestInstance(t, "pick", session.Archived)
+	orig.CreatedAt = base.Add(1 * time.Minute)
+	addTestInstance(s, live)
+	addTestInstance(s, orig)
+	s.SetSize(40, 40)
+	s.SetRailStatesShown(onlyHide(tree.RailStateArchived)) // Archived off: orig is a hidden archived pick
+	s.SelectInstance(orig)
+	require.Same(t, orig, s.GetSelectedInstance(), "precondition: the pinned archived row is the cursor's row")
+	require.Contains(t, railRowTitles(s), "pick", "precondition: the pinned archived row stays on the rail")
+
+	// A same-title snapshot swap of the pinned archived row in place (same
+	// CreatedAt so the sort keeps its index), asserted through SelectInstance —
+	// the swapInstanceFromSnapshot contract.
+	repl := archTestInstance(t, "pick", session.Archived)
+	repl.CreatedAt = base.Add(1 * time.Minute)
+	require.True(t, s.proj.ReplaceInstance(orig, repl))
+	s.proj.SelectInstance(repl)
+
+	// The cursor follows the asserted replacement, not a drifted neighbor.
+	require.Same(t, repl, s.GetSelectedInstance(),
+		"the replacement keeps its exemption and the cursor follows it, not a drifted neighbor")
+	assert.Contains(t, railRowTitles(s), "pick", "the replacement's row stays on the rail")
+}
+
+// TestRailFilterArchivedHeaderClickTogglesFolder pins the Codex P2 review on this
+// PR: with the cursor on a pinned archived row and the stale store binding
+// filtered out (kept off the rail by railExempt's pinned-cursor suppression),
+// clicking the Archived header moves the cursor onto the header and then calls
+// ToggleSection. Its syncFromStore sees the changed filter signature — the
+// cursor no longer rests on the pin, so railExempt re-exempts the stale binding
+// and its row re-inserts above the header, shifting the header's flat index —
+// but followCursorRow skips headers, so the cursor is left on the inserted row
+// and ToggleSection reads an instance row and returns without toggling,
+// selecting that row instead. Settle the exemption change while preserving the
+// header (and the pin that keeps the folder populated) before the nested sync,
+// so the click toggles the folder.
+func TestRailFilterArchivedHeaderClickTogglesFolder(t *testing.T) {
+	s := NewSidebar(store.NewProjection())
+	live := archTestInstance(t, "live", session.Ready)
+	stale := archTestInstance(t, "stale", session.Ready) // the bound live row, flipped into the hidden Working state
+	pick := archTestInstance(t, "pick", session.Archived)
+	addTestInstance(s, live)
+	addTestInstance(s, stale)
+	addTestInstance(s, pick)
+	s.SetSize(40, 40)
+
+	s.SelectInstance(stale) // cursor + store binding on the live row that will be hidden
+	s.SetRailStatesShown(onlyHide(tree.RailStateWorking, tree.RailStateArchived))
+	stale.SetStatusForTest(session.Running) // Working off: stale stays only via its selection exemption
+	s.SelectInstance(pick)                  // cursor on the pinned archived row; railPin=pick
+	require.Same(t, pick, s.GetSelectedInstance(), "precondition: the cursor rests on the pinned archived row")
+	require.Contains(t, railRowTitles(s), "pick")
+	require.NotContains(t, railRowTitles(s), "stale",
+		"precondition: the stale binding is suppressed while the cursor is on the pin")
+	require.True(t, s.sections[1].Expanded, "precondition: the Archived folder is expanded for the pinned row")
+
+	// Clicking the Archived header toggles the folder rather than drifting
+	// onto the re-exempted stale binding and selecting it without toggling.
+	s.ClickHeaderKind(SectionArchived)
+
+	assert.False(t, s.sections[1].Expanded,
+		"clicking the Archived header toggles the folder, not a stale live row")
+}

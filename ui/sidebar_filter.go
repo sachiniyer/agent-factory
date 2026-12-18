@@ -282,6 +282,48 @@ func (s *Sidebar) maintainRailPin() {
 	s.rebuildPreservingCursor()
 }
 
+// transferPinToAssertedArchived moves railPin onto a pending SelectInstance
+// assertion's archived target before rebuildVisibleItems runs in syncFromStore.
+// syncFromStore rebuilds before moveCursorToInstance consumes the assertion,
+// and railExempt resolves the cursor against the pre-rebuild roster
+// (cursorArchivedInstance), so while the cursor already pins an archived row
+// the suppression would otherwise drop the asserted replacement's exemption —
+// leaving it with no visible row for the cursor to follow and drifting onto a
+// neighbor (a snapshot's same-title swap of the pinned row, asserted through
+// store.SelectInstance). Mirroring SetSelectedInstance's pin, transfer the pin
+// to the asserted archived replacement so the replacement is exempt while the
+// assertion is consumed.
+func (s *Sidebar) transferPinToAssertedArchived() {
+	if s.proj.SelectionSeq() == s.seenSelSeq {
+		return
+	}
+	tgt := s.proj.GetSelectedInstance()
+	if tgt == nil || !tgt.ShownArchived() || s.railPin == nil || tgt == s.railPin {
+		return
+	}
+	s.railPin = tgt
+}
+
+// settleHeaderClickExemption folds the exemption change a header click triggers
+// into the seen signature before ToggleSection's nested sync runs it. Leaving a
+// pinned archived row for the header re-exempts the stale store binding (the
+// cursor no longer rests on the pin), so the next sync's rebuild inserts that
+// row above the header, shifts the header's flat index, and — followCursorRow
+// skips headers — leaves the cursor on the inserted row, making ToggleSection
+// read an instance row and return without toggling. Settle by rebuilding with
+// the cursor on the header and recording the signature WITHOUT clearing the
+// pin (afterCursorMove would): the pin still holds the cursor's archived row,
+// so its folder — and the header the user clicked — stay on the rail while the
+// nested sync becomes a no-op and toggles the header the cursor rests on.
+func (s *Sidebar) settleHeaderClickExemption() {
+	if !s.filter.active() || s.railPin == nil {
+		return
+	}
+	s.rebuildPreservingCursor()
+	s.seenSig = s.structureSig()
+	s.seenSelSeq = s.proj.SelectionSeq()
+}
+
 // railPartition is partitionByArchived with the status filter applied: the
 // rows each section renders, and how many the filter left out. exempt, when
 // set, decides which rows the filter may not hide (nil: none).
