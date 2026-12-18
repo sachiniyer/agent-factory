@@ -91,7 +91,16 @@ func newSchedulePicker() *schedulePicker {
 	raw := textinput.New()
 	raw.Placeholder = "e.g. 0 9 * * 1-5"
 	raw.PlaceholderStyle = taskPlaceholderStyle
-	raw.CharLimit = 64
+	// NO CharLimit. It is a truncating limit, not a validating one: SetValue
+	// silently drops everything past it, so seeding the raw field with a
+	// stored cron longer than the old 64-rune cap clipped it before the user
+	// touched anything, and pressing Enter wrote the truncated expression back
+	// — silently dropping runs on the days the cut removed (or, when the cut
+	// landed mid-token, blocking the save with an "invalid cron" error for a
+	// field the user never edited). The store imposes no length cap on a cron
+	// expression, and the CLI/web can both store one longer than 64 runes, so
+	// the raw field must round-trip it intact. Length is the loader's
+	// business; task.ValidateCronExpr is the gate, not a text field's clip.
 	raw.Blur()
 
 	p := &schedulePicker{raw: raw, now: time.Now}
