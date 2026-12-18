@@ -216,3 +216,43 @@ func TestRailFilterKeepsArchivedPinAcrossUnrelatedStateChange(t *testing.T) {
 		"the pinned archived row survives a change to a different state")
 	assert.Same(t, putAway, s.GetSelectedInstance(), "the cursor stays on the pinned row")
 }
+
+// TestRailFilterKeepsArchivedPinWhenStaleBindingStateHidden pins the gap the
+// sibling test above sidesteps: the store binding still names the prior LIVE row
+// (pushSelection never binds an archived row), so the re-home condition must
+// decide on the row the cursor rests on, not the stale store binding. When the
+// user switches off the state that stale live binding carries — a DIFFERENT
+// state than the pinned archived row's own — the pin must still hold, the
+// cursor must stay on the picked archived row, and the stale binding's row must
+// leave the rail (it is no longer the cursor's row, so railExempt must not keep
+// it) without dragging the cursor with it. Before the fix the stale store
+// binding fired the re-home, which moved the cursor off the archived row and
+// cleared the pin via maintainRailPin, dropping the picked row from the rail —
+// the selection hijack #8549 documented.
+func TestRailFilterKeepsArchivedPinWhenStaleBindingStateHidden(t *testing.T) {
+	s := newFilterSidebar(t)
+	s.SetRailStatesShown(onlyHide(tree.RailStateArchived))
+	require.Equal(t, []string{"busy", "idle-one", "idle-two"}, railRowTitles(s),
+		"precondition: Archived off hides the archived row")
+
+	putAway := findInstanceByTitle(s, t, "put-away")
+	busy := findInstanceByTitle(s, t, "busy")
+	require.Same(t, busy, s.proj.GetSelectedInstance(),
+		"precondition: the store binding names the prior live selection (Running/Working)")
+
+	s.SelectInstance(putAway)
+	require.Same(t, putAway, s.GetSelectedInstance(), "the pick landed on the hidden archived row")
+	require.Contains(t, railRowTitles(s), "put-away", "the pinned row stays on the rail")
+
+	// Switch the stale store binding's OWN state off — the same state busy
+	// carries — not the pin's Archived. The pin must survive.
+	s.SetRailStatesShown(onlyHide(tree.RailStateArchived, tree.RailStateWorking))
+
+	assert.Contains(t, railRowTitles(s), "put-away",
+		"the pinned archived row survives a change to the stale binding's state")
+	assert.Same(t, putAway, s.GetSelectedInstance(), "the cursor stays on the pinned row")
+	assert.NotContains(t, railRowTitles(s), "busy",
+		"the stale store binding's row leaves the rail once its state is switched off")
+	assert.Same(t, busy, s.proj.GetSelectedInstance(),
+		"the store binding keeps the prior live row for the workspace panes")
+}

@@ -118,8 +118,21 @@ func (s *Sidebar) SetRailStatesShown(shown map[tree.RailState]bool) {
 		s.railPin = nil
 	}
 
+	// Re-home the cursor based on the row it actually rests on, not the store
+	// binding. When the cursor rests on a search-picked archived row the rail pin
+	// holds, pushSelection never bound that row (it writes only live
+	// SectionInstances rows), so the store binding still names the prior live row
+	// — a row the user's change may have just switched off. Firing the re-home on
+	// that stale binding would yank the cursor off the pinned archived row (which
+	// the change did not touch) and clear the pin via maintainRailPin, dropping
+	// the row the user deliberately searched for. Only pinHidden — the pin's own
+	// state going away — legitimately re-homes an archived cursor; the
+	// store-binding arm runs only when the cursor is on a live row, where the
+	// binding equals the cursor's row. railExempt reconciles the stale binding
+	// separately so its now-hidden row leaves the rail without moving the cursor.
+	cursorArchived := s.cursorArchivedInstance()
 	sel := s.proj.GetSelectedInstance()
-	if (sel != nil && s.filter.hides(s.railStateOf(sel))) || pinHidden {
+	if (cursorArchived == nil && sel != nil && s.filter.hides(s.railStateOf(sel))) || pinHidden {
 		// Re-home the cursor before the rebuild: the row it rests on is going
 		// (an exempt selection the change hid, or a released archived pin), so
 		// move it to the first shown row before the flatter list clamps the
@@ -162,19 +175,35 @@ func (s *Sidebar) selectInstanceRowAt(idx int) {
 	}
 }
 
-// railExempt is the row the filter never hides: the store's selected session,
-// the naming draft the create flow is typing into, or the row SetSelectedInstance
-// is in the middle of selecting (railPin). Hiding the selected row
-// would pull the cursor off a row whose state merely changed under it (an agent
-// finishing its turn while Working is switched off), and leave a search pick or
-// a new session with nowhere to land. SetRailStatesShown moves the selection
-// off a row the user's own change hides, so the exemption only ever holds a row
-// the user went to.
+// railExempt is the row the filter never hides: the naming draft the create flow
+// is typing into, the row SetSelectedInstance is in the middle of selecting
+// (railPin), or the store's selected session when the cursor rests on a live
+// row. Hiding the selected row would pull the cursor off a row whose state
+// merely changed under it (an agent finishing its turn while Working is
+// switched off), and leave a search pick or a new session with nowhere to land.
+// SetRailStatesShown moves the selection off a row the user's own change hides,
+// so the exemption only ever holds a row the user went to.
+//
+// The store binding is the cursor's row except when the cursor rests on a
+// pinned archived row: pushSelection never binds an archived row, so the
+// binding still names the prior live row, which a filter change may have just
+// switched off. Exempting that stale binding would keep its now-hidden row on
+// the rail (with the header reporting "filtered · 0 hidden") even though the
+// cursor is on a different row the change did not touch. The pin holds the
+// cursor's archived row; the binding keeps the workspace panes on the prior
+// live row — neither needs the binding's row on the rail, so the binding is not
+// exempt while the cursor is on a pinned archived row.
 func (s *Sidebar) railExempt(inst *session.Instance) bool {
 	if inst == nil {
 		return false
 	}
-	return inst == s.proj.Naming() || inst == s.proj.GetSelectedInstance() || inst == s.railPin
+	if inst == s.proj.Naming() || inst == s.railPin {
+		return true
+	}
+	if s.cursorArchivedInstance() != nil {
+		return false
+	}
+	return inst == s.proj.GetSelectedInstance()
 }
 
 // cursorArchivedInstance is the archived session under the cursor, or nil when
