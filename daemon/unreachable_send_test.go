@@ -460,3 +460,67 @@ func TestUnreachableSendRearmFromRecordLeavesASettledRecordAlone(t *testing.T) {
 		})
 	}
 }
+
+// A send that already exhausted its evidence window and settled unproven
+// (status unchanged, the unproven note attached by NoteRecordedPromptUnproven)
+// must not re-arm on the next poll. Without the note guard the lazy rebuild
+// would fire on every frame — re-running the evidence window indefinitely and,
+// once a much later unrelated turn began, incorrectly promoting the stale
+// prompt to delivered. The durable note is the retirement marker the in-memory
+// retire could not keep.
+func TestUnreachableSendRearmFromRecordLeavesAnAlreadySettledUnprovenAlone(t *testing.T) {
+	fx := newHostWakeFixture(t)
+	inst, _ := fx.track(t, "settled-unproven")
+	asked := withDraftRead(t, session.StagedDraftGone)
+	at := unprovenSendTo(t, inst, session.PromptSentUnverified)
+	fx.m.armUnreachableSend(fx.repoID, inst, nil, at, true, "")
+
+	// A live settlement that concludes unproven retires the entry and attaches
+	// the unproven note, leaving the verdict itself unchanged.
+	require.True(t, fx.settleIdle(inst, at))
+	assert.Equal(t, 1, *asked, "the staged draft was read once during the live settlement")
+	_, status := inst.LastPromptDelivery()
+	require.Equal(t, session.PromptSentUnverified, status, "an unproven settlement leaves the verdict unproven")
+	require.Equal(t, unreachableSendUnprovenNote, inst.LastPromptDeliveryNote())
+	require.False(t, fx.unreachableSendArmed(inst), "the live settlement retired the in-memory entry")
+
+	// A later frame — the durable record still reads unproven, but the note
+	// marks it settled: re-arm must not fire, nothing feeds a rebuilt watch, and
+	// a busy frame can never promote the stale send.
+	assert.False(t, fx.feedReconnected(inst, at, time.Hour, reverifyBusyRow("5s")))
+	assert.False(t, fx.unreachableSendArmed(inst), "an already-settled unproven verdict never rebuilds the entry")
+	_, status = inst.LastPromptDelivery()
+	assert.Equal(t, session.PromptSentUnverified, status, "the already-settled record is untouched")
+	assert.Equal(t, unreachableSendUnprovenNote, inst.LastPromptDeliveryNote())
+	assert.Equal(t, 1, *asked, "no second settlement reads the draft again")
+}
+
+// In production the poll stamps capturedAt before SnapshotAgent returns; a
+// rebuild that stamped armedAt from nowFunc would run inside that frame's poll
+// — after its capture instant — and fence out the very first reconnected frame,
+// so for clockless agents the idle baseline the next frame needs is lost. The
+// fixture's clock is hand-stepped, so advancing it past the capture reproduces
+// the production ordering. With the durable attempt instant as the fence — not
+// now — the first frame still feeds the rebuilt watch.
+func TestUnreachableSendRearmFeedsTheFirstReconnectedFrameUnderProductionClock(t *testing.T) {
+	fx := newHostWakeFixture(t)
+	inst, _ := fx.track(t, "restarted-production-clock")
+	asked := withDraftRead(t, session.StagedDraftStaged)
+	at := unprovenSendTo(t, inst, session.PromptSentUnverified)
+	require.False(t, fx.unreachableSendArmed(inst), "precondition: a restart left no in-memory entry")
+
+	// The rebuild runs after the capture's instant, the way it does in
+	// production: nowFunc is past capturedAt when noteUnreachableSendEvidence
+	// re-arms from the durable record.
+	fx.advance(time.Minute)
+
+	assert.False(t, fx.feedReconnected(inst, at, 30*time.Second, reverifyBusyRow("5s")))
+	assert.True(t, fx.unreachableSendArmed(inst), "the first reconnected frame rebuilt the entry")
+	require.True(t, fx.feedReconnected(inst, at, 31*time.Second, reverifyBusyRow("6s")),
+		"the first frame fed the watch, so the second detects the turn")
+	_, status := inst.LastPromptDelivery()
+	assert.Equal(t, session.PromptDelivered, status, "after a restart the reconnected host's turn still promotes the send")
+	assert.Empty(t, inst.LastPromptDeliveryNote())
+	assert.Zero(t, *asked)
+	assert.False(t, fx.unreachableSendArmed(inst), "the settled entry retired itself")
+}

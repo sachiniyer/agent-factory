@@ -204,16 +204,22 @@ func (m *Manager) unreachableSendPending(key string) bool {
 // the settlement. The recording (lastPromptAttemptAt +
 // lastPromptDeliveryStatus) survives the restart in instances.json, and this
 // rebuilds a conservative entry from it: attemptedAt is the durable attempt
-// instant, armedAt is now (the restart is the new fence — only post-restart
-// captures can come from the reconnected host), answered is false (whether the
-// send's own RPC returned without a transport error is not durable, so the
-// rebuilt entry recovers the delivered promotion and the unproven note and only
-// forgoes the staged-draft not-delivered read), and dispatchID is empty (the
-// opened dispatch is not durably tied to the attempt). The CAS already in place
+// instant, armedAt is that same attempt instant (only a capture taken after the
+// send can be its evidence, and the watch is already bound to it — stamping now
+// would fence out the very first reconnected frame, since this lazy rebuild runs
+// inside that frame's poll, after its capture instant), answered is false
+// (whether the send's own RPC returned without a transport error is not
+// durable, so the rebuilt entry recovers the delivered promotion and the
+// unproven note and only forgoes the staged-draft not-delivered read), and
+// dispatchID is empty (the opened dispatch is not durably tied to the attempt).
+// A record that already carries a settlement note is not re-armed:
+// NoteRecordedPromptUnproven leaves the verdict unproven while attaching its
+// note, so without this guard a settled send would re-arm on every poll and
+// re-run its evidence window indefinitely. The CAS already in place
 // (recordedAt.Equal(entry.attemptedAt)) keeps a newer send from being settled
 // by the rebuilt entry. Caller holds pausedMu.
-func (m *Manager) rearmUnreachableSendFromRecord(repoID, key string, instance *session.Instance, agent string, recordedAt time.Time, recorded session.PromptDeliveryStatus) {
-	if recordedAt.IsZero() || !unprovenSendStatus(recorded) || !isRemoteWorkspace(instance) {
+func (m *Manager) rearmUnreachableSendFromRecord(repoID, key string, instance *session.Instance, agent string, recordedAt time.Time, recorded session.PromptDeliveryStatus, note string) {
+	if recordedAt.IsZero() || !unprovenSendStatus(recorded) || note != "" || !isRemoteWorkspace(instance) {
 		return
 	}
 	if m.unreachableSends == nil {
@@ -222,7 +228,7 @@ func (m *Manager) rearmUnreachableSendFromRecord(repoID, key string, instance *s
 	m.unreachableSends[key] = &unreachableSend{
 		repoID:      repoID,
 		attemptedAt: recordedAt,
-		armedAt:     nowFunc(),
+		armedAt:     recordedAt,
 		agent:       agent,
 		watch:       task.NewTurnWatch(agent, recordedAt),
 		answered:    false,
@@ -248,7 +254,10 @@ const (
 // — like notePendingSwapNoticeEvidence — so a daemon restart during the outage
 // does not lose the settlement: the recording (lastPromptAttemptAt +
 // lastPromptDeliveryStatus) survives the restart, and the first post-restart
-// reconnected frame rebuilds the in-memory watch from it (#8417).
+// reconnected frame rebuilds the in-memory watch from it. A record that already
+// carries a settlement note is left alone: the unproven verdict attaches its
+// note without changing the status, so without this guard a settled send would
+// re-arm on every poll and re-run its evidence window indefinitely (#8417).
 func (m *Manager) noteUnreachableSendEvidence(repoID, key string, instance *session.Instance, obs session.Observation, capturedAt time.Time) bool {
 	if !obs.Captured {
 		return false
@@ -256,10 +265,11 @@ func (m *Manager) noteUnreachableSendEvidence(repoID, key string, instance *sess
 	// Both reads take i.mu, so they come BEFORE pausedMu, never nested in it.
 	agent := instance.ResolvedAgent()
 	recordedAt, recorded := instance.LastPromptDelivery()
+	note := instance.LastPromptDeliveryNote()
 	m.pausedMu.Lock()
 	entry := m.unreachableSends[key]
 	if entry == nil {
-		m.rearmUnreachableSendFromRecord(repoID, key, instance, agent, recordedAt, recorded)
+		m.rearmUnreachableSendFromRecord(repoID, key, instance, agent, recordedAt, recorded, note)
 		entry = m.unreachableSends[key]
 		if entry == nil {
 			m.pausedMu.Unlock()
