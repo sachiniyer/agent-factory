@@ -10,6 +10,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/sachiniyer/agent-factory/internal/execgroup"
 	"github.com/sachiniyer/agent-factory/internal/remoteenv"
 	"github.com/sachiniyer/agent-factory/internal/sessionenv"
 )
@@ -202,26 +203,18 @@ func runHookScriptUnder(parent context.Context, timeout time.Duration, killGroup
 	// Cancel (Process.Kill, leader-only) leaves group descendants alone, so
 	// launch_cmd stays on it (#8491 review).
 	//
-	// ESRCH means the group is already empty — a clean exit raced with the
-	// deadline (the #4411 splice the guard below handles) or a concurrent
-	// quiesce got there first. os.Process.Kill surfaces that as os.ErrProcessDone,
-	// which watchCtx treats as "already finished; don't inject a spurious error"
-	// (a wrapped ESRCH would defeat the guard and a clean exit-at-deadline would
-	// report failure). Mirror it exactly so this Cancel survives every arm of the
-	// same race the default does. Safe because the group is FRESH — the script led
-	// it this attempt, and a member (alive, or the zombie Wait has not reaped)
-	// pins the id against recycling; the stale-pgid concern that keeps
-	// quiesceLaunchGroup off the kill/archive paths does not reach here.
+	// The "group already gone" outcome — a clean exit raced with the deadline
+	// (the #4411 splice the guard below handles) or a concurrent quiesce got
+	// there first — must surface as os.ErrProcessDone so watchCtx treats it as
+	// "already finished; don't inject a spurious error"; a wrapped ESRCH/EPERM
+	// would defeat the guard and a clean exit-at-deadline would report failure.
+	// On Linux that is ESRCH; on darwin a group holding only zombies/exiting
+	// members answers EPERM instead. execgroup.KillOnCancel states both mappings
+	// once (routing darwin's EPERM through afterEPERM), so this survives every
+	// arm of the same race the default Cancel does — which a hand-rolled copy
+	// that handled only ESRCH did not (#7072, regressed by 3ce6b21e).
 	if killGroupOnCancel {
-		cmd.Cancel = func() error {
-			if err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL); err != nil {
-				if errors.Is(err, syscall.ESRCH) {
-					return os.ErrProcessDone
-				}
-				return err
-			}
-			return nil
-		}
+		execgroup.KillOnCancel(cmd)
 		cmd.WaitDelay = hookScriptWaitDelay
 	}
 	if hookScriptBeforeStart != nil {
