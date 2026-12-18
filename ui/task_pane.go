@@ -215,10 +215,15 @@ func (s *TaskPane) SetSize(width, height int) {
 // empty create form (path prefilled with defaultPath); otherwise the fields
 // are seeded from the task being edited.
 func (s *TaskPane) initForm(tsk *task.Task, defaultPath string) {
+	// NO CharLimit on these text fields: bubbles textinput.SetValue silently
+	// truncates to CharLimit, so seeding a stored value longer than the limit
+	// corrupted it on open and pressing Enter wrote the clipped value back
+	// (config_pane.go documents the same fix/rationale). The store imposes no
+	// length cap on any field, so long CLI/web values round-trip intact. maxRuns
+	// is exempt: strconv.Itoa(int) is always short, so its CharLimit can't truncate.
 	name := textinput.New()
 	name.Placeholder = "Task name"
 	name.PlaceholderStyle = taskPlaceholderStyle
-	name.CharLimit = 64
 	name.Focus()
 
 	prompt := textarea.New()
@@ -240,19 +245,16 @@ func (s *TaskPane) initForm(tsk *task.Task, defaultPath string) {
 	watch := textinput.New()
 	watch.Placeholder = "Long-running command · one output line triggers one run"
 	watch.PlaceholderStyle = taskPlaceholderStyle
-	watch.CharLimit = 256
 	watch.Blur()
 
 	host := textinput.New()
 	host.Placeholder = "(repo backend · a name from your hosts list)"
 	host.PlaceholderStyle = taskPlaceholderStyle
-	host.CharLimit = 64
 	host.Blur()
 
 	target := textinput.New()
 	target.Placeholder = "(new session per run)"
 	target.PlaceholderStyle = taskPlaceholderStyle
-	target.CharLimit = 64
 	target.Blur()
 
 	maxRuns := textinput.New()
@@ -263,7 +265,6 @@ func (s *TaskPane) initForm(tsk *task.Task, defaultPath string) {
 
 	path := textinput.New()
 	path.PlaceholderStyle = taskPlaceholderStyle
-	path.CharLimit = 256
 	path.Blur()
 
 	if tsk != nil {
