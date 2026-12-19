@@ -580,6 +580,25 @@ func (m *home) Update(msg tea.Msg) (_ tea.Model, titled tea.Cmd) {
 			return m, tea.Batch(accountSkew, tea.WindowSize(), m.selectionChanged())
 		}
 
+		// Re-pin the sidebar cursor onto the started session after the swap,
+		// mirroring the snapshot-reconcile swap path's pre-pin in app/sync.go.
+		// ReplaceInstance silently re-points the display binding to the
+		// replacement and then re-sorts by the daemon-assigned CreatedAt
+		// (#1144), which can move the row off the cursor's stale flat index
+		// when another session was created during the RPC flight. The
+		// cursor-follow (followCursorRow) searches by pointer only, so the
+		// swapped-out placeholder misses and the stale flat index is left
+		// naming a neighbor — which the trailing selectionChanged()'s
+		// pushSelection would then commit as the display binding, drifting
+		// the preview target, menu hints, rail highlight, and row-verb
+		// resolution onto a session the user never selected. SelectInstance
+		// re-pins the cursor through moveCursorToInstance and feeds the
+		// trailing sync a correct selection instead of the drifted one.
+		// Gated on userStillWatching so a cursor that genuinely moved
+		// elsewhere is not yanked back (the rule ReplaceInstance's silent
+		// re-point was written for).
+		m.store.SelectInstance(started)
+
 		m.menu.SetState(ui.StateDefault)
 		// A fresh session with an empty workspace opens its agent pane
 		// (#1088): the pre-N-pane TUI showed the new session immediately, and
