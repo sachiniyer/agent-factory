@@ -320,6 +320,17 @@ func (m *home) commitProjectSwitch(repo *config.RepoContext, data []session.Inst
 	m.store.ResetInstances()
 	m.initialPaneOpened = false
 	m.hasLastTUIViewState = false
+	// Drop a deferred TUI view-state restore stashed for the OUTGOING project
+	// when its cold start failed (#8583). flushTUIViewStateBestEffort above
+	// stayed gated to protect that project's saved layout on disk, but the
+	// pending state is now stale: the incoming project's snapshot already
+	// succeeded, so restoreTUIViewStateOnLaunch below re-primes from the new
+	// repo's own saved state. Leaving it set would apply the outgoing repo's
+	// panes/selection/focus to the incoming store on the next successful
+	// poll — resolveTUIStateInstance falls back to titles, so identically
+	// named sessions would acquire them and a later persist would write them
+	// under the new repoID.
+	m.pendingTUIRestoreState = nil
 	// Drop the outgoing project's visibility state so the incoming restore
 	// consumes a fresh auto-hide baseline (#1535). closePaneWindow removes each
 	// pane from the store but leaves m.visiblePanes pointing at the (now

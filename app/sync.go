@@ -411,8 +411,11 @@ func buildSnapshotInstances(data []session.InstanceData, workers int) []*session
 // tolerates a warming daemon (#829) exactly like create/kill — see
 // fetchSnapshotWaitingOutWarmup — and tells the user on stdout that it is
 // waiting, matching newHome's other pre-TUI startup messages. On a hard error
-// the daemon is unavailable and the launch aborts — post-#782 the daemon is
-// always-on, so there is no degraded standalone path. A project switch never
+// the daemon is unavailable; newHome logs the failure and renders the
+// cannot-reach-daemon outage screen rather than aborting, while the background
+// snapshot poll retries — and restoreTUIViewStateOnLaunch defers re-applying
+// the saved TUI view state until the first successful reconcile populates the
+// store, so the persisted layout survives the outage. A project switch never
 // comes here: it runs the same wait in a tea.Cmd, where nothing may write to
 // stdout over the alt-screen (#7377).
 func (m *home) fetchColdStartSnapshot(repoID string) ([]session.InstanceData, []daemon.SkippedRepo, error) {
@@ -544,6 +547,15 @@ func (m *home) handleSnapshot(msg snapshotFetchedMsg) bool {
 	// stays live.
 	if m.repoID != "" {
 		changed = m.reconcileSnapshot(msg.data) || changed
+	}
+	// A cold-start failure deferred the saved view-state restore until the store
+	// had the instances the saved panes reference. The first successful
+	// reconcile above just populated them, so re-apply now — before this Update
+	// returns and the persist defer runs, so the degraded empty-store capture is
+	// never written over the saved layout. This is the only point that consumes
+	// pendingTUIRestoreState; subsequent successful polls find it nil and no-op.
+	if m.applyPendingTUIRestore() {
+		changed = true
 	}
 	if m.applyDeliveryAlarms(msg.alarms) {
 		changed = true
