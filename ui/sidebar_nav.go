@@ -31,6 +31,7 @@ func (s *Sidebar) syncFromStore() {
 	if s.structureSig() == s.seenSig && s.proj.SelectionSeq() == s.seenSelSeq {
 		return
 	}
+	s.transferPinToAssertedArchived()
 	prev := s.builtCursorRow()
 	s.rebuildVisibleItems()
 	// treeCollapsed is the user's fold of the BOUND live row's tab subtree.
@@ -56,6 +57,10 @@ func (s *Sidebar) syncFromStore() {
 		if inst := s.proj.GetSelectedInstance(); inst != nil {
 			s.moveCursorToInstance(inst)
 		}
+	}
+	// Reconcile railExempt after followCursorRow settles, mirroring SetSelectedInstance's archived-target rebuild below (a projection shift briefly re-exempts the stale binding while the cursor drifts through the wrong archived row).
+	if s.filter.active() && s.cursorArchivedInstance() != nil {
+		s.rebuildPreservingCursor()
 	}
 	s.afterCursorMove()
 }
@@ -795,6 +800,16 @@ func (s *Sidebar) SetSelectedInstance(idx int) {
 			break
 		}
 	}
+	// The expandSectionKind rebuild above ran while the cursor still rested
+	// on the prior row, so railExempt still exempted the stale store binding
+	// (cursorArchivedInstance was nil then). Settling on an ARCHIVED target
+	// flips that binding's exemption, but maintainRailPin early-returns (the
+	// pin is already at the target) and afterCursorMove records the signature
+	// without rebuilding — leaving the stale live row on the rail. Rebuild
+	// before the signature is recorded so the rail reflects railExempt.
+	if instances[idx].ShownArchived() && s.filter.active() {
+		s.rebuildPreservingCursor()
+	}
 	s.afterCursorMove()
 }
 
@@ -924,6 +939,7 @@ func (s *Sidebar) ClickHeaderKind(kind SidebarSectionKind) {
 			break
 		}
 	}
+	s.settleHeaderClickExemption()
 	s.ToggleSection()
 }
 

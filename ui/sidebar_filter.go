@@ -118,8 +118,21 @@ func (s *Sidebar) SetRailStatesShown(shown map[tree.RailState]bool) {
 		s.railPin = nil
 	}
 
+	// Re-home the cursor based on the row it actually rests on, not the store
+	// binding. When the cursor rests on a search-picked archived row the rail pin
+	// holds, pushSelection never bound that row (it writes only live
+	// SectionInstances rows), so the store binding still names the prior live row
+	// — a row the user's change may have just switched off. Firing the re-home on
+	// that stale binding would yank the cursor off the pinned archived row (which
+	// the change did not touch) and clear the pin via maintainRailPin, dropping
+	// the row the user deliberately searched for. Only pinHidden — the pin's own
+	// state going away — legitimately re-homes an archived cursor; the
+	// store-binding arm runs only when the cursor is on a live row, where the
+	// binding equals the cursor's row. railExempt reconciles the stale binding
+	// separately so its now-hidden row leaves the rail without moving the cursor.
+	cursorArchived := s.cursorArchivedInstance()
 	sel := s.proj.GetSelectedInstance()
-	if (sel != nil && s.filter.hides(s.railStateOf(sel))) || pinHidden {
+	if (cursorArchived == nil && sel != nil && s.filter.hides(s.railStateOf(sel))) || pinHidden {
 		// Re-home the cursor before the rebuild: the row it rests on is going
 		// (an exempt selection the change hid, or a released archived pin), so
 		// move it to the first shown row before the flatter list clamps the
@@ -162,19 +175,42 @@ func (s *Sidebar) selectInstanceRowAt(idx int) {
 	}
 }
 
-// railExempt is the row the filter never hides: the store's selected session,
-// the naming draft the create flow is typing into, or the row SetSelectedInstance
-// is in the middle of selecting (railPin). Hiding the selected row
-// would pull the cursor off a row whose state merely changed under it (an agent
-// finishing its turn while Working is switched off), and leave a search pick or
-// a new session with nowhere to land. SetRailStatesShown moves the selection
-// off a row the user's own change hides, so the exemption only ever holds a row
-// the user went to.
+// railExempt is the row the filter never hides: the naming draft the create flow
+// is typing into, the row SetSelectedInstance is in the middle of selecting
+// (railPin), or the store's selected session when the cursor rests on a live
+// row. Hiding the selected row would pull the cursor off a row whose state
+// merely changed under it (an agent finishing its turn while Working is
+// switched off), and leave a search pick or a new session with nowhere to land.
+// SetRailStatesShown moves the selection off a row the user's own change hides,
+// so the exemption only ever holds a row the user went to.
+//
+// The store binding is the cursor's row except when the cursor rests on a
+// pinned archived row: pushSelection never binds an archived row, so the
+// binding still names the prior live row, which a filter change may have just
+// switched off. Exempting that stale binding would keep its now-hidden row on
+// the rail (with the header reporting "filtered · 0 hidden") even though the
+// cursor is on a different row the change did not touch. The pin holds the
+// cursor's archived row; the binding keeps the workspace panes on the prior
+// live row — neither needs the binding's row on the rail, so the binding is not
+// exempt while the cursor is on a pinned archived row.
 func (s *Sidebar) railExempt(inst *session.Instance) bool {
 	if inst == nil {
 		return false
 	}
-	return inst == s.proj.Naming() || inst == s.proj.GetSelectedInstance() || inst == s.railPin
+	if inst == s.proj.Naming() || inst == s.railPin {
+		return true
+	}
+	// The suppression holds only while the pin actually owns the cursor's
+	// archived row. SetRailStatesShown releases the pin (pinHidden) before
+	// re-homing, but the cursor is still on the archived row during that
+	// transition's rebuild; checking the pin keeps the binding exempt then so
+	// it reclaims its row (and the cursor lands on it) rather than stranding
+	// the rail on a bare header once every state is switched off.
+	cur := s.cursorArchivedInstance()
+	if cur != nil && cur == s.railPin {
+		return false
+	}
+	return inst == s.proj.GetSelectedInstance()
 }
 
 // cursorArchivedInstance is the archived session under the cursor, or nil when
@@ -182,16 +218,26 @@ func (s *Sidebar) railExempt(inst *session.Instance) bool {
 // archived row as the store binding (it writes only live SectionInstances
 // rows), so railExempt's store-binding check cannot keep a hidden archived row
 // the cursor landed on — the rail pin does.
+//
+// The cursor's SidebarItem.ItemIndex indexes the roster the row list was last
+// built from (rowInstances), so the instance is resolved through that same
+// roster rather than the projection's current list: a projection mutation
+// since the build (a preceding session removed, a same-title swap) re-indexes
+// the live list, and reading the current projection would re-point the stale
+// index at whatever instance now occupies it — an archived row a live cursor
+// never rested on — spuriously suppressing the bound row's exemption and
+// drifting the cursor onto that archived row. builtCursorRow carries the same
+// identity for the rebuild-preservation path; this does the same for the
+// exemption decision.
 func (s *Sidebar) cursorArchivedInstance() *session.Instance {
 	sel := s.rawSelection()
 	if !isInstanceRow(sel) {
 		return nil
 	}
-	instances := s.proj.GetInstances()
-	if sel.ItemIndex < 0 || sel.ItemIndex >= len(instances) {
+	if sel.ItemIndex < 0 || sel.ItemIndex >= len(s.rowInstances) {
 		return nil
 	}
-	inst := instances[sel.ItemIndex]
+	inst := s.rowInstances[sel.ItemIndex]
 	if !inst.ShownArchived() {
 		return nil
 	}
@@ -234,6 +280,48 @@ func (s *Sidebar) maintainRailPin() {
 		return
 	}
 	s.rebuildPreservingCursor()
+}
+
+// transferPinToAssertedArchived moves railPin onto a pending SelectInstance
+// assertion's archived target before rebuildVisibleItems runs in syncFromStore.
+// syncFromStore rebuilds before moveCursorToInstance consumes the assertion,
+// and railExempt resolves the cursor against the pre-rebuild roster
+// (cursorArchivedInstance), so while the cursor already pins an archived row
+// the suppression would otherwise drop the asserted replacement's exemption —
+// leaving it with no visible row for the cursor to follow and drifting onto a
+// neighbor (a snapshot's same-title swap of the pinned row, asserted through
+// store.SelectInstance). Mirroring SetSelectedInstance's pin, transfer the pin
+// to the asserted archived replacement so the replacement is exempt while the
+// assertion is consumed.
+func (s *Sidebar) transferPinToAssertedArchived() {
+	if s.proj.SelectionSeq() == s.seenSelSeq {
+		return
+	}
+	tgt := s.proj.GetSelectedInstance()
+	if tgt == nil || !tgt.ShownArchived() || s.railPin == nil || tgt == s.railPin {
+		return
+	}
+	s.railPin = tgt
+}
+
+// settleHeaderClickExemption folds the exemption change a header click triggers
+// into the seen signature before ToggleSection's nested sync runs it. Leaving a
+// pinned archived row for the header re-exempts the stale store binding (the
+// cursor no longer rests on the pin), so the next sync's rebuild inserts that
+// row above the header, shifts the header's flat index, and — followCursorRow
+// skips headers — leaves the cursor on the inserted row, making ToggleSection
+// read an instance row and return without toggling. Settle by rebuilding with
+// the cursor on the header and recording the signature WITHOUT clearing the
+// pin (afterCursorMove would): the pin still holds the cursor's archived row,
+// so its folder — and the header the user clicked — stay on the rail while the
+// nested sync becomes a no-op and toggles the header the cursor rests on.
+func (s *Sidebar) settleHeaderClickExemption() {
+	if !s.filter.active() || s.railPin == nil {
+		return
+	}
+	s.rebuildPreservingCursor()
+	s.seenSig = s.structureSig()
+	s.seenSelSeq = s.proj.SelectionSeq()
 }
 
 // railPartition is partitionByArchived with the status filter applied: the
