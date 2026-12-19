@@ -329,7 +329,7 @@ This means your `delete_cmd` must **tolerate being called for a sandbox that was
 
 af does **not** run `delete_cmd` when `launch_cmd` could not start at all — a missing file, a file that is not executable, a bad shebang. Nothing ran, so nothing was provisioned.
 
-If `delete_cmd` itself fails, af cannot clean up and does not retry. It reports the slug and the exact command to run by hand, both on the session-create error and at error level in the log:
+If `delete_cmd` itself answers with an error, af cannot clean up and does not retry. It reports the slug and the exact command to run by hand, both on the session-create error and at error level in the log:
 
 ```
 A sandbox may still be running on your infrastructure — delete_cmd could not reap it, and af will not retry.
