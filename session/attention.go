@@ -55,8 +55,8 @@ const attentionAnswerIdle = 10 * time.Second
 
 // Attention is an agent's explicit request for the user, set with
 // `af sessions attention --self`. It clears when the user submits a line in
-// the agent pane, dismisses it in the web UI, or when the agent starts work
-// again after it was idle for attentionAnswerIdle.
+// the agent pane, presses ! on the row in the TUI, dismisses it in the web UI,
+// or when the agent starts work again after it was idle for attentionAnswerIdle.
 type Attention struct {
 	Reason string    `json:"reason,omitempty"`
 	SetAt  time.Time `json:"set_at"`
