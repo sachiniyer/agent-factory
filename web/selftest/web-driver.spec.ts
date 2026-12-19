@@ -7110,7 +7110,10 @@ test("tasks view edit (#1935): the Edit form is seeded from the task, and a chan
   // leaves the toggle's bit as-stored (the field-level merge, #1700).
   expect(updateBody?.id, "UpdateTask must target the id AddTask minted").toBe(addedTaskId);
   expect(updateBody?.update?.cron_expr).toBe(newCron);
-  expect(updateBody?.update?.watch_cmd, "switching to/keeping cron clears watch_cmd").toBe("");
+  // The task was created with cron and no watch_cmd, so an edit that stays on cron
+  // carries it through patchedWatchCmd as `undefined` (#8242 — no spurious patch for
+  // the unchanged, empty trigger arm), the same no-op the `enabled` line below uses.
+  expect(updateBody?.update, "switching to/keeping cron with no stored watch omits watch_cmd").not.toHaveProperty("watch_cmd");
   expect(updateBody?.update?.prompt).toBe("echo edited");
   expect(updateBody?.update?.project_path, "the edit reaches project_path (#1935)").toBeTruthy();
   expect(updateBody?.update, "the edit patch omits `enabled` (the toggle owns it)").not.toHaveProperty("enabled");
