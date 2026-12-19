@@ -397,7 +397,7 @@ func (m *Manager) observeTaskRunWhilePaused(repoID, key string, instance *sessio
 	// (#6590) — an attached target's poll is still the daemon's.
 	m.noteUnverifiedSendEvidence(key, instance, obs, capturedAt)
 	// And an unproven send settling after its host reconnected (#8417).
-	if m.noteUnreachableSendEvidence(key, instance, obs, capturedAt) {
+	if m.noteUnreachableSendEvidence(repoID, key, instance, obs, capturedAt) {
 		churnCheckpoint = true
 	}
 	if obs.Baseline || obs.Updated || obs.HasPrompt {
