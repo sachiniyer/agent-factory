@@ -141,9 +141,17 @@ func (s *TaskPane) renderListModeRows() (string, []int) {
 		// actionable, and an arming refusal (#2929) may be the ONLY thing a task
 		// ever reports, since a task that never armed never runs to write a
 		// status of its own.
+		//
+		// The summary's tail is the diagnostic the daemon kept (a crash-loop's
+		// last output line, or the arming-refusal cause), so it word-wraps
+		// across detail lines rather than ellipsis-clipping the single row that
+		// holds it — a clipped tail reads as no explanation at all (#1973, the
+		// same rationale as the list notice below).
 		if strings.HasPrefix(tsk.LastRunStatus, "errored:") {
-			b.WriteString(erroredStyle.Render(fitLine("      "+tsk.LastRunStatus, s.width)))
-			b.WriteString("\n")
+			for _, line := range strings.Split(xansi.Wrap(tsk.LastRunStatus, detailWidth, ""), "\n") {
+				b.WriteString(erroredStyle.Render("      " + line))
+				b.WriteString("\n")
+			}
 		}
 
 		// The selected row expands with prompt + agent + last-run detail.
