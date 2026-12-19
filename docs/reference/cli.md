@@ -1299,7 +1299,8 @@ Settable keys:
 Legacy CLI aliases listen_addr, preview_listen_addr, editor_origin_ports,
 require_token, require_loopback_token, allow_unauthenticated_network,
 cors_allowed_origins, allowed_hosts, docker_mount_agent_credentials,
-ssh_host_key_verification, sandbox_ssh, and sandbox_binary
+ssh_host_key_verification, sandbox_ssh, sandbox_binary, and
+sandbox_push_credentials
 remain accepted and edit the same canonical grouped values.
 
 Structured values must be shell-quoted so the JSON remains one argument. A write
@@ -1372,7 +1373,8 @@ With --project, unset targets a project's machine-local config (a prj_ id from
 (listen_addr, preview_listen_addr, editor_origin_ports, require_token,
 require_loopback_token, allow_unauthenticated_network, cors_allowed_origins,
 allowed_hosts) or a backend key (docker.mount_agent_credentials,
-ssh.host_key_verification, sandbox.ssh, sandbox.binary). Their legacy flat CLI names are
+ssh.host_key_verification, sandbox.ssh, sandbox.binary,
+sandbox.push_credentials). Their legacy flat CLI names are
 accepted aliases. Global unset removes both on-disk spellings together, so a
 conflicting legacy value cannot silently reappear. Every path edits only the
 target setting, preserves unknown keys and comments, and is a clean no-op when
