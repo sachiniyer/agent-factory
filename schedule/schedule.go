@@ -18,6 +18,7 @@ package schedule
 
 import (
 	"fmt"
+	"reflect"
 	"sort"
 	"strconv"
 	"strings"
@@ -171,6 +172,34 @@ func ParseCron(expr string) (Schedule, bool) {
 
 func custom(expr string) Schedule {
 	return Schedule{Type: Custom, Raw: expr}
+}
+
+// EquivalentCron reports whether two cron expressions describe the same
+// schedule — ParseCron maps both to the same structured Schedule. It is the
+// semantic equality the task editor's trigger-preservation relies on: the
+// schedule picker canonicalizes its generated cron (no leading zeros, Sunday as
+// 0, a sorted day list) while ParseCron deliberately accepts those spellings as
+// the same preset (#2057). Comparing the trigger bytewise against the picker's
+// regeneration would therefore mark a non-canonical stored spelling as "changed"
+// on an untouched re-save and emit a spurious cron_expr patch — the exact
+// lost-update the field-level-patch design exists to prevent (#8242, the
+// property commit 69db1703 states for the triggerless case).
+//
+// Both sides go through the same lenient ParseCron, which normalizes weekday
+// lists (maps 7→Sunday, sorts, de-duplicates), so equivalent spellings produce
+// DeepEqual Schedules. Empty expressions are equivalent only to each other; two
+// expressions that both fall back to Custom are equivalent only when their raw
+// text is identical.
+func EquivalentCron(a, b string) bool {
+	if a == b {
+		return true
+	}
+	if strings.TrimSpace(a) == "" || strings.TrimSpace(b) == "" {
+		return false
+	}
+	pa, _ := ParseCron(a)
+	pb, _ := ParseCron(b)
+	return reflect.DeepEqual(pa, pb)
 }
 
 // weekdayField renders the day-of-week cron field: a sorted, de-duplicated,

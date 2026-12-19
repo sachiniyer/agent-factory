@@ -221,6 +221,20 @@ func (s *TaskPane) handleEditMode(msg tea.KeyMsg) bool {
 				s.editErrorField = taskFocusPath
 				return true
 			}
+			// Preserve the stored trigger spelling when the user did not
+			// change it semantically. The schedule picker canonicalizes its
+			// generated cron (no leading zeros, dow 7, unsorted day list)
+			// while schedule.ParseCron is lenient, and triggerValues trims
+			// the watch buffer; without this an untouched save rewrites a
+			// non-canonical-but-equivalent stored spelling and — dirty
+			// tracking being byte-based (task.DiffTask) — emits a spurious
+			// cron_expr/watch_cmd patch that can clobber a concurrent
+			// writer's trigger change (#8242/#2057). The diff baseline is
+			// the loaded original, so preserve against it.
+			if orig, ok := s.originals[s.tasks[s.selectedIdx].ID]; ok {
+				cron = preservedCron(orig.CronExpr, cron)
+				watch = preservedWatch(orig.WatchCmd, watch)
+			}
 			s.tasks[s.selectedIdx].Name = s.editName.Value()
 			s.tasks[s.selectedIdx].Prompt = s.editPrompt.Value()
 			s.tasks[s.selectedIdx].CronExpr = cron

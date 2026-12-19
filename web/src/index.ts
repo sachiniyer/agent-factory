@@ -140,7 +140,7 @@ import {
   type ThemeChoice,
 } from "./theme.js";
 import { createFencedRefetcher, createLatestRequestGate, retryWithBackoff, type LatestRequest } from "./refetch.js";
-import { addTaskModal, type AddTaskInput, buildTask, editTaskModal } from "./tasks.js";
+import { addTaskModal, type AddTaskInput, buildTask, editTaskModal, patchedCronExpr, patchedWatchCmd } from "./tasks.js";
 import type { ProgramCatalog } from "./programs.js";
 import type { TerminalStatus } from "./terminal.js";
 import {
@@ -3296,6 +3296,16 @@ function openEditTask(task: TaskData): void {
         const m = modal;
         m.setBusy(true);
         const value = buildTask(input);
+        // `cron_expr` and `watch_cmd` are patched only when CHANGED
+        // (semantically, not bytewise — see patchedCronExpr/patchedWatchCmd):
+        // an untouched re-save must not rewrite a non-canonical-but-equivalent
+        // stored cron spelling (leading zeros, dow 7, unsorted day list) or trim
+        // a stored watch command's surrounding whitespace, which the picker /
+        // submit canonicalizes/trim while parseCron and the store are lenient
+        // (#8242/#2057). The unused trigger clears to "" only when the task
+        // actually carried it (otherwise undefined drops out of the JSON, same
+        // no-op as `host` below). Both keys stay present so the surface-parity
+        // field audit (parity/honesty_test.go) still derives their reach here.
         // `host` is patched only when CHANGED (undefined drops out of the JSON): an
         // unrelated edit must not re-validate, and fail on, a host removed from the
         // list since the task was written.
@@ -3304,8 +3314,8 @@ function openEditTask(task: TaskData): void {
           {
             name: input.name,
             prompt: input.prompt,
-            cron_expr: input.trigger === "cron" ? input.cron : "",
-            watch_cmd: input.trigger === "watch" ? input.watchCmd : "",
+            cron_expr: patchedCronExpr(input.trigger, input.cron, task.cron_expr ?? ""),
+            watch_cmd: patchedWatchCmd(input.trigger, input.watchCmd, task.watch_cmd ?? ""),
             target_session: input.targetSession,
             on_complete: value.on_complete ?? "",
             max_concurrent_runs: value.max_concurrent_runs ?? 0,
