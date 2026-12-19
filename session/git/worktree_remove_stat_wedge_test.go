@@ -155,9 +155,9 @@ func TestRemoveWorktreeDirStalledStatShortcutRefusesDelete(t *testing.T) {
 	}
 }
 
-// THE REAP. reapWorktreeWriters resolved the worktree root through
-// normalizeWorktreePath, whose EvalSymlinks walk is documented as unbounded on a
-// hung mount. The bounded resolver (boundedResolveForCompare) must be used
+// THE REAP. reapWorktreeWriters resolved the worktree root through an
+// unbounded EvalSymlinks walk, which hangs on a stalled mount. The bounded
+// resolver (boundedResolveForCompare) must be used
 // instead, and on a timeout the reap must REPORT that it could not resolve its
 // root and return — never hang — so each caller can refuse the way it refuses
 // any other deadline on the path (#8126). The report itself is pinned by
@@ -265,7 +265,7 @@ func recordingGitOnPath(t *testing.T) string {
 // THE REAP'S REPORT (B1). An unresolved reap root is UNKNOWN, not an empty
 // kill set: the old lexical fallback spelled no process's kernel cwd on a
 // symlinked-ancestor path, so the reap selected nothing and read as "nothing
-// to reap" — and the unbounded normalizeWorktreePath before it could never
+// to reap" — and the unbounded resolver before it could never
 // report at all. The review's M4 (revert to the unbounded resolve) stayed
 // green precisely because nothing pinned the report; this does.
 func TestReapWorktreeWritersStalledResolveIsReported(t *testing.T) {

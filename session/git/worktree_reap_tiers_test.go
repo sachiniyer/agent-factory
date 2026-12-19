@@ -97,7 +97,7 @@ func TestReapWorktreeWriters_LeavesAProcessThatBecameTmuxOutOfTheLaterTier(t *te
 	require.NoError(t, err)
 	process, err := proctree.Lookup(fixture.Process.Pid)
 	require.NoError(t, err)
-	root := normalizeWorktreePath(worktree)
+	root := pathutil.ResolveForCompare(worktree)
 	requireEventually(t, 5*time.Second, func() bool {
 		cwd, ok := proctree.WorkingDir(process.PID)
 		return ok && pathutil.IsAtOrInside(filepath.Clean(cwd), root)

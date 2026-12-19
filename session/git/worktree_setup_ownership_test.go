@@ -10,6 +10,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/sachiniyer/agent-factory/config"
+	"github.com/sachiniyer/agent-factory/internal/pathutil"
 	"github.com/sachiniyer/agent-factory/internal/testguard"
 )
 
@@ -73,7 +74,7 @@ func TestSetupRefusesWorktreeRestoredAtSelectedPath(t *testing.T) {
 	require.NoError(t, err)
 	var restoredStillRegistered bool
 	for _, binding := range bindings {
-		if normalizeWorktreePath(binding.Path) == normalizeWorktreePath(restorePath) {
+		if pathutil.ResolveForCompare(binding.Path) == pathutil.ResolveForCompare(restorePath) {
 			restoredStillRegistered = binding.Branch == archivedBranch && !binding.Detached
 		}
 	}
