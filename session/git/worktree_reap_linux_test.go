@@ -55,7 +55,7 @@ func TestReapWorktreeWriters_LeavesAProcessWithAnUnreadableArgvAlone(t *testing.
 
 	process, err := proctree.Lookup(fixture.Pid)
 	require.NoError(t, err)
-	root := normalizeWorktreePath(worktree)
+	root := pathutil.ResolveForCompare(worktree)
 	requireEventually(t, 5*time.Second, func() bool {
 		cwd, ok := proctree.WorkingDir(fixture.Pid)
 		return ok && pathutil.IsAtOrInside(filepath.Clean(cwd), root)

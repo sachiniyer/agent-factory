@@ -9,6 +9,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/sachiniyer/agent-factory/internal/pathutil"
 )
 
 // runGitInPlaceTest runs a git command in dir and returns trimmed stdout,
@@ -50,7 +52,7 @@ func TestNewGitWorktreeInPlace(t *testing.T) {
 	assert.False(t, gw.BranchCreatedByUs(), "af did not create the current branch")
 	assert.Equal(t, gw.GetRepoPath(), gw.GetWorktreePath(),
 		"in-place: the worktree IS the repo root")
-	assert.Equal(t, normalizeWorktreePath(repoRoot), normalizeWorktreePath(gw.GetWorktreePath()))
+	assert.Equal(t, pathutil.ResolveForCompare(repoRoot), pathutil.ResolveForCompare(gw.GetWorktreePath()))
 	assert.Equal(t, headSHA, gw.GetBaseCommitSHA(), "base commit must be the current HEAD")
 
 	// Setup must be a no-op: no new worktree registered, no branch created,
@@ -93,8 +95,8 @@ func TestNewGitWorktreeInPlace_BareCloneLinkedWorktree(t *testing.T) {
 	gw, branch, err := NewGitWorktreeInPlace(worktree)
 	require.NoError(t, err)
 	assert.NotEmpty(t, branch)
-	assert.Equal(t, normalizeWorktreePath(bare), normalizeWorktreePath(gw.GetRepoPath()))
-	assert.Equal(t, normalizeWorktreePath(worktree), normalizeWorktreePath(gw.GetWorktreePath()))
+	assert.Equal(t, pathutil.ResolveForCompare(bare), pathutil.ResolveForCompare(gw.GetRepoPath()))
+	assert.Equal(t, pathutil.ResolveForCompare(worktree), pathutil.ResolveForCompare(gw.GetWorktreePath()))
 	assert.True(t, gw.IsExternalWorktree())
 
 	require.NoError(t, gw.Setup())

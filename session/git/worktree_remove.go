@@ -886,32 +886,3 @@ func listTargetViaDanglingLeaf(porcelain, worktreePath string) (bool, bool) {
 	}
 	return false, true
 }
-
-// normalizeWorktreePath cleans the path and resolves symlinks so `worktree list`
-// output compares equal to a stored path even when one side went through a
-// symlinked parent (e.g. /var -> /private/var on macOS). git reports the
-// CANONICAL path; AF stores whatever spelling the session was created with, so
-// both sides must be canonicalized the same way or the comparison is meaningless.
-//
-// It resolves through the deepest EXISTING ancestor, which is the difference
-// that matters (#2110). The old plain EvalSymlinks gave up on a path whose last
-// component had just been deleted — precisely the state every post-removal probe
-// runs in — so on a symlinked root neither side got canonicalized and a
-// still-registered worktree compared as absent. A probe that could not resolve
-// the path answered "not registered" with full confidence, which is the same
-// fabricated negative this file's verification exists to prevent, one layer down.
-//
-// This helper swallows resolution errors (it returns the guessed lexical
-// spelling) because its callers only want a stable comparison key, not a
-// verdict: the test-suite assertions and the writer-reap root derivation below
-// compare two spellings the same way, so an error both sides swallow the same
-// way still compares honestly for stable symlinks. The deletion-decision probes
-// (worktreeListed above, and through it registered() and worktreeRegisteredIn)
-// use the error-aware pathutil.ResolveForCompareWith directly so a component the
-// walk can only fall back past — EIO/ESTALE/EACCES, a dangling symlink
-// (#7286/#7295) — surfaces as a probe error the caller latches unknown on,
-// rather than a guessed spelling that fabricates a settled "not registered"
-// and authorizes os.RemoveAll of a still-registered worktree.
-func normalizeWorktreePath(p string) string {
-	return pathutil.ResolveForCompare(p)
-}

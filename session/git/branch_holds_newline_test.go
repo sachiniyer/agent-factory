@@ -9,6 +9,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/sachiniyer/agent-factory/internal/pathutil"
 )
 
 // newlineHoldRepo builds a repo with two linked worktrees whose paths contain a
@@ -101,7 +103,7 @@ func TestBranchesHeldByWorktrees_ReportsHoldsAtNewlineBearingPaths(t *testing.T)
 // spelling t.TempDir() hands out. On macOS those differ — TMPDIR lives under
 // /var, which is a symlink to /private/var — so an exact string compare fails
 // on the prefix while saying nothing about the property under test. That is
-// what normalizeWorktreePath exists for, and worktreeListed already reads every
+// what path canonicalization is for, and worktreeListed already reads every
 // listing through it for exactly this reason.
 //
 // Canonicalizing does not weaken the claim. A TRUNCATED holder (the #3524 bug:
@@ -110,7 +112,7 @@ func TestBranchesHeldByWorktrees_ReportsHoldsAtNewlineBearingPaths(t *testing.T)
 // makes that intent unmissable rather than implied.
 func assertHolds(t *testing.T, want, got, msg string) {
 	t.Helper()
-	assert.Equal(t, normalizeWorktreePath(want), normalizeWorktreePath(got), msg)
+	assert.Equal(t, pathutil.ResolveForCompare(want), pathutil.ResolveForCompare(got), msg)
 	assert.Contains(t, got, "\n",
 		"the recorded holder must still carry the path's newline — losing it is the truncation this guards")
 }

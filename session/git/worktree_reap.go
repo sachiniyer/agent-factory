@@ -77,8 +77,8 @@ var (
 func reapWorktreeWriters(worktreePath string) error {
 	// Resolve through the bounded resolver so a stalled mount surfaces as a
 	// timeout instead of wedging the reap before the bounded git removal below:
-	// normalizeWorktreePath's EvalSymlinks walk is documented as unbounded on a
-	// hung mount, the exact hazard bounding discipline targets (#3096).
+	// an unbounded EvalSymlinks walk hangs on a stalled mount, the exact hazard
+	// bounding discipline targets (#3096).
 	//
 	// An UNRESOLVED root is REPORTED, never guessed at (#8126): the lexical
 	// filepath.Clean spelling a silent fallback would match against is a
