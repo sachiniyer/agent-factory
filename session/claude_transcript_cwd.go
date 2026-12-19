@@ -29,29 +29,7 @@ const (
 	claudeTranscriptTailBudget = 64 << 10
 )
 
-// claudeTranscriptDir returns the directory the transcript at path records its
-// conversation in now: the last record in its tail that names one, else the
-// cwd of its first record that does. When /cd, an SDK set_cwd or a worktree
-// switch moves a conversation, Claude appends {"type":"relocated",
-// "relocatedCwd":…} and every record after it names the new directory as its
-// cwd, so the tail says where the conversation lives however far back the
-// move was; the head names where it began (#7221 review R1, Codex review). ok
-// is false when no record af can read names an absolute directory, or the file
-// cannot be read. The read runs inside fsprobe's per-path bound (#7223): it is
-// made on the restore loop, at load and on the carry check-ahead, where a
-// transcript on a wedged mount must read as unknown, not stall them.
-func claudeTranscriptDir(path string) (string, bool) {
-	got, err := fsprobe.ReadFileWith(path, func(file *os.File) (any, error) {
-		return readClaudeTranscriptDir(file)
-	})
-	dir, _ := got.(string)
-	if err != nil || dir == "" {
-		return "", false
-	}
-	return dir, true
-}
-
-// readClaudeTranscriptDir is claudeTranscriptDir over an open transcript: ""
+// readClaudeTranscriptDir reads the directory an open transcript records: ""
 // when no record af can read names a directory.
 func readClaudeTranscriptDir(file *os.File) (string, error) {
 	if dir, ok := claudeTranscriptTailDir(file); ok {
