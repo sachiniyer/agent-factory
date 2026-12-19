@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/x/ansi"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -358,4 +359,111 @@ func TestKillTimeout_RestartOfferDoesNotReplaceExistingConfirm(t *testing.T) {
 	forwarded := cmd()
 	require.IsType(t, startKillMsg{}, forwarded,
 		"confirming must run beta's kill, not the daemon restart")
+}
+
+// TestKillTimeout_RestartOfferDoesNotArmOverRecoveryOverlay locks the stateless
+// recovery-overlay blind spot in the daemon-restart offer gate. The guard comment
+// says the offer must not fire while "any other overlay owns the keyboard", but
+// the full-screen recovery overlay (m.recovery, raised by showSessionRecovery on a
+// prior async kill/archive/create/save failure) is a stateless modal: it owns the
+// keyboard (beginUserInput consumes every key to dismiss it) yet never changes
+// m.state. So the m.state == stateDefault gate alone passes while m.recovery is up,
+// and confirmActionWithDetail arms the restart confirm (stateConfirm +
+// confirmationOverlay) behind a View() that renders only the recovery screen — the
+// dialog is invisible. The user's dismissal keystroke is consumed by beginUserInput
+// (which dispatches nothing), so the hidden dialog survives; with m.recovery
+// cleared, View() now paints it, and a reflexive follow-up key (Enter is aliased to
+// the default confirm key 'y') confirms a daemon restart that drops running
+// sessions. The fix requires m.recovery == nil alongside stateDefault, so the offer
+// never arms over the recovery and the wedged outcome falls through to the existing
+// non-modal outcome-unknown notice — exactly as the gate already does for every
+// state-keyed non-default UI state (#8550).
+//
+// Reproduction, modeled on the existing #8550 regression locks: two mid-kill
+// sessions; beta's kill completes first with a plain error that raises the recovery
+// screen; alpha's kill then times out against the wedged LOCAL daemon while the
+// recovery is up.
+func TestKillTimeout_RestartOfferDoesNotArmOverRecoveryOverlay(t *testing.T) {
+	setRemoteTargetForTest(t, false)
+	restartCalled := false
+	setRestartActionForTest(t, func() error {
+		restartCalled = true
+		t.Fatal("the restart action must never run while a recovery overlay is on screen or just dismissed")
+		return nil
+	})
+
+	h := newTestHome(t)
+	resizeHome(h, 120, 45) // roomy, so a confirm would render its full copy if armed
+	alphaTarget := armKilledInstance(t, h, "alpha")
+	beta := newKillableInstance(t, "beta")
+	h.store.AddInstance(beta)
+	betaTarget := captureSessionActionTarget(beta, h.repoID)
+	require.Len(t, h.store.GetInstances(), 2)
+
+	// Beta's kill comes back with a plain (non-unresponsive, non-unknown) error:
+	// handleInstanceKilled routes it to showSessionRecovery, raising the
+	// stateless full-screen recovery overlay. m.state stays stateDefault — the
+	// exact condition the offer gate's m.state == stateDefault check cannot
+	// distinguish from a truly idle UI.
+	_, _ = h.Update(instanceKilledMsg{target: betaTarget, err: errors.New("daemon refused the kill")})
+	require.NotNil(t, h.recovery, "the plain kill error must raise the recovery overlay")
+	require.Equal(t, stateDefault, h.state, "recovery never changes m.state")
+	require.Nil(t, h.confirmationOverlay, "raising recovery must not arm a confirm")
+
+	// Alpha's kill times out against the wedged LOCAL daemon while the recovery
+	// is up. Before the fix, the m.state == stateDefault gate passed (recovery
+	// never changed it), confirmActionWithDetail armed the restart confirm
+	// (m.state = stateConfirm, m.confirmationOverlay installed) behind a View()
+	// that renders only the recovery screen.
+	model, _ := h.Update(instanceKilledMsg{target: alphaTarget, err: wedgedKillResult()})
+	hm := model.(*home)
+
+	require.NotNil(t, hm.recovery, "the recovery overlay must stay up over the wedged outcome")
+	require.NotEqual(t, stateConfirm, hm.state,
+		"the restart confirm must not arm while the recovery overlay owns the keyboard")
+	require.Nil(t, hm.confirmationOverlay,
+		"the restart confirm overlay must not be installed behind the recovery screen")
+
+	// View() short-circuits on m.recovery: the recovery text is rendered, and the
+	// (now-not-)armed restart dialog is absent.
+	view := hm.View()
+	assert.Contains(t, ansi.Strip(view), "Cannot kill session",
+		"the recovery screen must render over the wedged-kill outcome")
+	assert.NotContains(t, ansi.Strip(view), "Restart it?",
+		"the restart dialog must not appear behind the recovery screen")
+
+	// The wedged outcome is reported non-modally on the bar, the way the
+	// remote-target, actionElsewhere, and other non-default-state arms already
+	// route it — naming alpha, the session whose kill outcome is unknown.
+	assert.Contains(t, hm.errBox.FullError(), "could not be confirmed",
+		"the wedged local daemon must fall through to the non-modal outcome-unknown notice")
+	assert.Contains(t, hm.errBox.FullError(), "alpha",
+		"the notice must name the session whose kill outcome is unknown")
+
+	// Dismiss the recovery with a key press (the screen's named action).
+	// beginUserInput consumes the key without dispatching. Before the fix this
+	// left the armed stateConfirm dialog behind; with the fix m.state is still
+	// stateDefault and no confirm overlay exists.
+	model, _ = hm.Update(tea.KeyMsg{Type: tea.KeySpace})
+	hm = model.(*home)
+	require.Nil(t, hm.recovery, "a key press dismisses the recovery overlay")
+	require.Equal(t, stateDefault, hm.state, "no confirm must survive the recovery dismissal")
+	require.Nil(t, hm.confirmationOverlay, "no confirm overlay must surface after dismissal")
+
+	// The follow-up key that, before the fix, would have confirmed the hidden
+	// restart dialog: 'y' is the default confirm key (Enter is aliased to it for
+	// un-escalated dialogs). With the dialog never armed this is a plain
+	// default-state keypress; the restart must never dispatch.
+	model, cmd := hm.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("y")})
+	hm = model.(*home)
+	require.Equal(t, stateDefault, hm.state, "a default-state keypress must not arm a confirm")
+	require.Nil(t, hm.confirmationOverlay, "the restart confirm must not surface post-dismissal")
+	if cmd != nil {
+		// Run any returned cmd the way bubbletea would, so a dispatched
+		// daemonRestartRequestedMsg would reach the restart stub.
+		if msg := cmd(); msg != nil {
+			_, _ = h.Update(msg)
+		}
+	}
+	assert.False(t, restartCalled, "the daemon restart must never run from a recovery dismissal + confirm key")
 }
