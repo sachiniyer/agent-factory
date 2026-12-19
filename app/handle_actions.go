@@ -470,7 +470,17 @@ func (m *home) handleInstanceKilled(msg instanceKilledMsg) (tea.Model, tea.Cmd) 
 			// pop a modal onto them" instanceStartedMsg's userStillWatching guard
 			// avoids. Gate on stateDefault, the way that handler does, and fall
 			// through to the non-modal outcome-unknown notice below instead.
-			if !isRemoteTarget() && !m.actionElsewhere(msg.target.repoID) && m.state == stateDefault {
+			//
+			// The full-screen session-recovery overlay (m.recovery) is a stateless
+			// modal — it owns the keyboard (beginUserInput consumes every press to
+			// dismiss it) but never changes m.state, so the stateDefault gate alone
+			// would let the offer arm behind it: View() short-circuits on
+			// m.recovery != nil, so the armed dialog is invisible until the user
+			// dismisses the recovery, and a reflexive follow-up key then confirms a
+			// daemon restart that drops running sessions. Require m.recovery == nil
+			// alongside stateDefault so the offer never arms over it, matching every
+			// other non-default UI state that already falls through to the bar notice.
+			if !isRemoteTarget() && !m.actionElsewhere(msg.target.repoID) && m.state == stateDefault && m.recovery == nil {
 				return m, m.offerDaemonRestart(msg.target.title)
 			}
 			action, where := m.outcomeScope(fmt.Sprintf("killing session '%s'", msg.target.title), msg.target.repoID, msg.target.repoRoot)
