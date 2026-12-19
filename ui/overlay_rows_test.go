@@ -181,6 +181,70 @@ func TestTaskPaneRowLinesFollowTheDrawnRows(t *testing.T) {
 	assert.False(t, s.SelectRow(0))
 }
 
+// TestTaskPaneRowLinesTagWrappedErroredSummary pins the #7175 click-zone
+// invariant after the #1431-truncation fix: a long failure summary word-wraps
+// across multiple detail lines, and every one of those continuation lines must
+// still name the task it belongs to — the per-task line-tagging loop counts
+// newlines, so a wrapped summary must not drop or mis-attribute its tail lines.
+// Covers both the selected task (its prompt/agent details sit beneath the
+// summary) and a non-selected errored task (the always-on detail).
+func TestTaskPaneRowLinesTagWrappedErroredSummary(t *testing.T) {
+	const longStatus = "errored: gave up after 5 failures in 10m0s (last: exit status 1): BlockingIOError: [Errno 11] Resource temporarily unavailable while reading config"
+	tasks := []task.Task{
+		{ID: "a", Name: "alpha", CronExpr: "0 1 * * *", Prompt: "alpha prompt body", Enabled: true},
+		{ID: "b", Name: "beta", WatchCmd: "tail -f log", ProjectPath: "/tmp/repo", LastRunStatus: longStatus, Enabled: true},
+		{ID: "c", Name: "gamma", CronExpr: "0 2 * * *", LastRunStatus: longStatus, Enabled: true},
+	}
+	s := NewTaskPane()
+	// Narrow enough that the summary wraps across several detail lines.
+	s.SetSize(48, 40)
+	s.SetTasks(tasks)
+	s.SetFocus(true)
+	require.False(t, s.IsEditing(), "precondition: list mode")
+
+	for sel := range tasks {
+		require.True(t, s.SelectRow(sel))
+		lines := drawnLines(s.String())
+		rows := s.RowLines()
+		require.Len(t, rows, len(lines), "selection %d: one entry per drawn line", sel)
+
+		// Every drawn line of a task's wrapped failure summary must name
+		// that task — including the diagnostic tail continuation lines.
+		// An errored task's continuation lines must name THAT errored task
+		// (beta=1, gamma=2), never a sibling or chrome.
+		for k, l := range lines {
+			if strings.Contains(l, "errored") || strings.Contains(l, "BlockingIOError") ||
+				strings.Contains(l, "Resource") || strings.Contains(l, "reading config") ||
+				strings.Contains(l, "gave up after") {
+				r := rows[k]
+				require.GreaterOrEqual(t, r, 0, "selection %d: line %d (%q) names no row", sel, k, l)
+				assert.Equal(t, longStatus, tasks[r].LastRunStatus,
+					"selection %d: a wrapped summary line (%q) must name its errored task", sel, l)
+			}
+		}
+
+		// The count of lines tagged to each errored task must exceed one
+		// — i.e. the summary actually wrapped, and the wrap was tagged.
+		for i, tsk := range tasks {
+			if tsk.LastRunStatus != longStatus {
+				continue
+			}
+			tagged := 0
+			for _, r := range rows {
+				if r == i {
+					tagged++
+				}
+			}
+			assert.Greater(t, tagged, 2,
+				"selection %d: errored task %d's wrapped summary must tag multiple lines", sel, i)
+		}
+		// Chrome (title, hint, blanks, cues) still names no row.
+		assertCueLinesAreChrome(t, lines, rows)
+		assert.Equal(t, -1, rows[0], "the title names no row")
+		assert.Equal(t, -1, rows[len(rows)-1], "the hint names no row")
+	}
+}
+
 // TestTaskPaneRowLinesFollowTheWindow: a list taller than the pane windows to
 // keep the selection visible; the report must be cut from that same window.
 func TestTaskPaneRowLinesFollowTheWindow(t *testing.T) {
