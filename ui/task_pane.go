@@ -486,6 +486,44 @@ func (s *TaskPane) triggerValues() (cron, watch string) {
 	return "", ""
 }
 
+// preservedCron returns the cron string to write for a time-triggered task on
+// save. The schedule picker canonicalizes its generated cron (no leading zeros,
+// Sunday as 0, a sorted day list) while schedule.ParseCron is deliberately
+// lenient and accepts those spellings as the same preset (#2057). Without
+// preservation, an untouched save rewrites the stored spelling and — because
+// dirty tracking is byte-based (task.DiffTask) — emits a spurious cron_expr
+// patch that can clobber a concurrent writer's trigger change (#8242, the
+// lost-update the field-level patch design exists to prevent).
+//
+// When the stored expression is semantically equivalent to the picker's
+// regeneration (schedule.EquivalentCron), the stored bytes are returned verbatim
+// so the trigger round-trips unchanged; otherwise the picker's canonical cron is
+// used. An empty stored expression (a watch/none task being switched to cron,
+// or the trigger being shed) always takes the generated value.
+func preservedCron(stored, generated string) string {
+	if strings.TrimSpace(stored) == "" {
+		return generated
+	}
+	if schedule.EquivalentCron(stored, generated) {
+		return stored
+	}
+	return generated
+}
+
+// preservedWatch returns the watch command to write for a watch-triggered task
+// on save. The form seeds the watch input verbatim but triggerValues trims
+// surrounding whitespace, so a stored WatchCmd with leading/trailing whitespace
+// (legacy data, a hand-edited tasks.json — the CLI trims on add/update) would
+// otherwise be rewritten as a watch_cmd patch on an untouched save. When the
+// trimmed value is unchanged the stored bytes are returned verbatim; a genuine
+// edit uses the trimmed value.
+func preservedWatch(stored, generated string) string {
+	if strings.TrimSpace(stored) == strings.TrimSpace(generated) {
+		return stored
+	}
+	return generated
+}
+
 // HasPendingCreate returns true if a new task was submitted and needs saving.
 func (s *TaskPane) HasPendingCreate() bool {
 	return s.pendingCreate

@@ -178,10 +178,16 @@ export function parseCron(expr: string): ParseResult {
   if (everyMin !== null && hour === "*" && dom === "*" && dow === "*") {
     return { schedule: { type: "everyNMinutes", interval: everyMin }, ok: true };
   }
-  // every N hours: 0 */N * * * (N in 1-23)
+  // every N hours: 0 */N * * * (N in 1-23). Parse the minute numerically so an
+  // equivalent zero-padded field selects the same preset — mirrors Go's
+  // singleInt(minute, 0, 59), which accepts "00" (the leading-zero form
+  // leading_zero_test.go pins on the Go side, #2367).
   const everyHour = stepOfStar(hour, 23);
-  if (everyHour !== null && minute === "0" && dom === "*" && dow === "*") {
-    return { schedule: { type: "everyNHours", interval: everyHour }, ok: true };
+  if (everyHour !== null && dom === "*" && dow === "*") {
+    const m = singleInt(minute, 0, 59);
+    if (m === 0) {
+      return { schedule: { type: "everyNHours", interval: everyHour }, ok: true };
+    }
   }
   // hourly: M * * * *
   const hourlyMinute = singleInt(minute, 0, 59);
@@ -216,6 +222,90 @@ export function parseCron(expr: string): ParseResult {
 
 function custom(expr: string): Schedule {
   return { type: "custom", raw: expr };
+}
+
+/**
+ * Reports whether two cron expressions describe the same schedule — parseCron
+ * maps both to the same structured Schedule. Mirrors Go's `schedule.EquivalentCron`,
+ * the semantic equality the task editor's trigger-preservation relies on: the
+ * schedule picker canonicalizes its generated cron (no leading zeros, Sunday as
+ * 0, a sorted day list) while parseCron is deliberately lenient and accepts
+ * those spellings as the same preset (#2057). Comparing the trigger bytewise
+ * against the picker's regeneration would therefore mark a non-canonical stored
+ * spelling as "changed" on an untouched re-save and emit a spurious cron_expr
+ * patch (#8242, the property commit 69db1703 states for the triggerless case).
+ *
+ * Both sides go through the same lenient parseCron, which normalizes weekday
+ * lists (maps 7→Sunday, sorts, de-duplicates), so equivalent spellings produce
+ * equal Schedules. Empty expressions are equivalent only to each other; two
+ * expressions that both fall back to custom are equivalent only when their raw
+ * text is identical.
+ */
+export function cronEquivalent(a: string, b: string): boolean {
+  if (a === b) {
+    return true;
+  }
+  if (a.trim() === "" || b.trim() === "") {
+    return false;
+  }
+  return schedulesEqual(parseCron(a).schedule, parseCron(b).schedule);
+}
+
+/** Structural equality of two Schedules — the TS counterpart of Go's
+ *  reflect.DeepEqual over two ParseCron results. parseCron normalizes weekday
+ *  lists (sorted, de-duplicated) and returns only the fields relevant to the
+ *  type (the rest absent, standing in for Go's zero values), so a field-by-field
+ *  compare with `?? 0`/`?? []` defaults matches the Go struct comparison. */
+function schedulesEqual(a: Schedule, b: Schedule): boolean {
+  if (a.type !== b.type) {
+    return false;
+  }
+  switch (a.type) {
+    case "everyNMinutes":
+    case "everyNHours":
+      return (a.interval ?? 0) === (b.interval ?? 0);
+    case "hourly":
+      return (a.minute ?? 0) === (b.minute ?? 0);
+    case "daily":
+      return (a.minute ?? 0) === (b.minute ?? 0) && (a.hour ?? 0) === (b.hour ?? 0);
+    case "weekly":
+      return (
+        (a.minute ?? 0) === (b.minute ?? 0) &&
+        (a.hour ?? 0) === (b.hour ?? 0) &&
+        sameNumbers(sortedWeekdays(a.weekdays), sortedWeekdays(b.weekdays))
+      );
+    case "monthly":
+      return (
+        (a.minute ?? 0) === (b.minute ?? 0) &&
+        (a.hour ?? 0) === (b.hour ?? 0) &&
+        (a.dayOfMonth ?? 0) === (b.dayOfMonth ?? 0)
+      );
+    default: // custom
+      return (a.raw ?? "") === (b.raw ?? "");
+  }
+}
+
+/** Sorted, de-duplicated weekday list (the shape parseCron already produces, but
+ *  defensive so a Schedule built elsewhere still compares as a set). Mirrors the
+ *  normalization normalizeWeekdays applies to the cron field and description. */
+function sortedWeekdays(days: number[] | undefined): number[] {
+  const seen = new Set<number>();
+  for (const d of days ?? []) {
+    seen.add(((Math.trunc(d) % 7) + 7) % 7);
+  }
+  return [...seen].sort((x, y) => x - y);
+}
+
+function sameNumbers(a: number[], b: number[]): boolean {
+  if (a.length !== b.length) {
+    return false;
+  }
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) {
+      return false;
+    }
+  }
+  return true;
 }
 
 /** Splits on runs of whitespace, dropping empties — Go's `strings.Fields`. */
