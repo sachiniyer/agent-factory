@@ -84,10 +84,18 @@ type AutomationsPane struct {
 	focused bool
 
 	// selected is the focused section's cursor over the projection's task
-	// list (clamped on every read); offset is the scroll window start so the
-	// cursor stays visible in the few in-rail rows.
-	selected int
-	offset   int
+	// list; selectedTaskID is the ID of the task that cursor names. The
+	// projection's task list is replaced wholesale on the 750ms poll
+	// (app/sync.go refreshTasks), so a raw index silently re-points at a
+	// different task after an out-of-band remove/reorder ahead of the cursor.
+	// resolveSelected re-homes the index onto the tracked ID whenever the
+	// cursor is read, falling back to the clamped index only when that task is
+	// gone — the same identity-tracking the TaskPane (selectTaskID) and
+	// ProjectsPane (SetProjects) use (#7116, #7229, #7551). offset is the
+	// scroll window start so the cursor stays visible in the few in-rail rows.
+	selected       int
+	selectedTaskID string
+	offset         int
 
 	// now returns the current time for next-run derivation; a fixed value in
 	// tests so rendered "next" columns are deterministic.
@@ -146,14 +154,48 @@ func (a *AutomationsPane) Blur() {
 	a.focused = false
 }
 
+// resolveSelected re-homes the cursor onto the task it tracks by ID, falling
+// back to the clamped index only when that task is gone — the identity-tracking
+// the TaskPane (selectTaskID) and ProjectsPane (SetProjects) use to keep a cursor
+// from drifting onto a different row after the projection replaces its task list
+// wholesale on the 750ms poll (#7116, #7229, #7551). The ID is what survives a
+// remove/reorder ahead of the cursor; the index is recomputed from it on every
+// read. When the tracked task no longer exists the cursor keeps its position,
+// clamped, so it lands on the neighbour that took its place, and re-binds the
+// tracked ID to that row so a later poll keeps following THAT row instead of
+// the removed task again.
+func (a *AutomationsPane) resolveSelected() {
+	tasks := a.proj.GetTasks()
+	if a.selectedTaskID != "" {
+		for i, tsk := range tasks {
+			if tsk.ID == a.selectedTaskID {
+				a.selected = i
+				return
+			}
+		}
+	}
+	if len(tasks) == 0 {
+		a.selected = 0
+		a.selectedTaskID = ""
+		return
+	}
+	if a.selected < 0 {
+		a.selected = 0
+	} else if a.selected >= len(tasks) {
+		a.selected = len(tasks) - 1
+	}
+	a.selectedTaskID = tasks[a.selected].ID
+}
+
 // SelectedTaskIndex returns the cursor's task index (clamped; -1 when there
 // are no tasks) — the task the manager overlay preselects on open.
 func (a *AutomationsPane) SelectedTaskIndex() int {
-	n := len(a.proj.GetTasks())
-	if n == 0 {
+	a.resolveSelected()
+	tasks := a.proj.GetTasks()
+	if len(tasks) == 0 {
 		return -1
 	}
-	return layout.ClampInt(a.selected, 0, n-1)
+	return layout.ClampInt(a.selected, 0, len(tasks)-1)
 }
 
 // HandleKey implements layout.Pane: the focused section owns only its cursor
@@ -180,11 +222,14 @@ func (a *AutomationsPane) SetZoneRegistry(reg *zones.Registry) {
 }
 
 // SelectTaskByID moves the section cursor onto the task with the given id —
-// the click action for a task row. Reports whether the task was found.
+// the click action for a task row. Reports whether the task was found. The id
+// is stored, not just resolved to an index, so resolveSelected keeps the cursor
+// on this task across the wholesale list replacements the 750ms poll feeds.
 func (a *AutomationsPane) SelectTaskByID(id string) bool {
 	for i, tsk := range a.proj.GetTasks() {
 		if tsk.ID == id {
 			a.selected = i
+			a.selectedTaskID = id
 			return true
 		}
 	}
@@ -193,15 +238,21 @@ func (a *AutomationsPane) SelectTaskByID(id string) bool {
 
 // ScrollUp moves the section cursor up (wheel/key routing).
 func (a *AutomationsPane) ScrollUp() {
+	a.resolveSelected()
+	tasks := a.proj.GetTasks()
 	if a.selected > 0 {
 		a.selected--
+		a.selectedTaskID = tasks[a.selected].ID
 	}
 }
 
 // ScrollDown moves the section cursor down.
 func (a *AutomationsPane) ScrollDown() {
-	if a.selected < len(a.proj.GetTasks())-1 {
+	a.resolveSelected()
+	tasks := a.proj.GetTasks()
+	if a.selected < len(tasks)-1 {
 		a.selected++
+		a.selectedTaskID = tasks[a.selected].ID
 	}
 }
 
@@ -704,12 +755,7 @@ func (a *AutomationsPane) String() string {
 	}
 
 	tasks := a.proj.GetTasks()
-	if a.selected >= len(tasks) {
-		a.selected = len(tasks) - 1
-	}
-	if a.selected < 0 {
-		a.selected = 0
-	}
+	a.resolveSelected()
 
 	// 1-line degraded summary (RFC §2.6, <80 cols). The summary has no room
 	// for task rows, so every task it counts is hidden below the header — the
