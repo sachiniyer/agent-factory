@@ -10,6 +10,7 @@ import (
 	"github.com/sachiniyer/agent-factory/session/tmux"
 	"github.com/sachiniyer/agent-factory/task"
 
+	"github.com/charmbracelet/bubbles/runeutil"
 	"github.com/charmbracelet/bubbles/textarea"
 	"github.com/charmbracelet/bubbles/textinput"
 	tea "github.com/charmbracelet/bubbletea"
@@ -511,17 +512,76 @@ func preservedCron(stored, generated string) string {
 }
 
 // preservedWatch returns the watch command to write for a watch-triggered task
-// on save. The form seeds the watch input verbatim but triggerValues trims
-// surrounding whitespace, so a stored WatchCmd with leading/trailing whitespace
-// (legacy data, a hand-edited tasks.json — the CLI trims on add/update) would
-// otherwise be rewritten as a watch_cmd patch on an untouched save. When the
-// trimmed value is unchanged the stored bytes are returned verbatim; a genuine
-// edit uses the trimmed value.
+// on save. The form seeds the watch input via textinput SetValue, which runs
+// bubbles v0.20.0's rune sanitizer (\t/\r/\n collapse to a single space), and
+// triggerValues trims the buffer's surrounding whitespace; without preservation
+// an untouched save would rewrite a stored WatchCmd containing \t or \r —
+// interior control characters as well as legacy edge whitespace the CLI would
+// have trimmed on add — and the byte-based DiffTask would emit a spurious
+// watch_cmd patch that can clobber a concurrent writer's change (#8242). When
+// the trimmed buffer is the sanitized-and-trimmed rendering of the stored
+// original (the user left the field untouched), the stored bytes are returned
+// verbatim; a genuine edit uses the trimmed buffer.
 func preservedWatch(stored, generated string) string {
-	if strings.TrimSpace(stored) == strings.TrimSpace(generated) {
+	if sanitizeTextInputTrimmed(stored) == strings.TrimSpace(generated) {
 		return stored
 	}
 	return generated
+}
+
+// preservedTextField returns the value to persist for a text-input/textarea-
+// seeded field on save. bubbles v0.20.0 sanitizes the seeded value inside
+// SetValue (see sanitizeTextInput/sanitizeTextArea), so the widget buffer no
+// longer matches the loaded original even when the user changed nothing.
+// Writing the buffer back unconditionally would rewrite stored text containing
+// \t or \r (silent corruption of e.g. a tab-indented or CRLF prompt) and —
+// dirty tracking being byte-based (task.DiffTask) — emit a spurious patch that
+// can clobber a concurrent writer's change to that field (#8242/#2057's class,
+// extended to Name/Prompt/Target/Host). When the buffer is the sanitized
+// rendering of the stored original (the user left the field untouched), the
+// stored bytes are returned verbatim; a genuine edit uses the buffer.
+//
+// sanitize mirrors the seeding widget's sanitizer so the comparison matches
+// what SetValue produced when the form was opened.
+func preservedTextField(stored, buffer string, sanitize func(string) string) string {
+	if sanitize(stored) == buffer {
+		return stored
+	}
+	return buffer
+}
+
+// sanitizeTextInput mirrors bubbles textinput.Model.SetValue's rune sanitizer:
+// tabs, carriage returns, and newlines each collapse to a single space, and
+// every other control rune (plus utf8.RuneError) is dropped. The edit form
+// seeds Name/WatchCmd/TargetSession/Host via textinput SetValue, so this is the
+// sanitized rendering preservedTextField compares the buffer against. Watch is
+// already covered by preservedWatch (which trims); this helper applies the raw
+// sanitizer with no trimming.
+func sanitizeTextInput(s string) string {
+	san := runeutil.NewSanitizer(runeutil.ReplaceTabs(" "), runeutil.ReplaceNewlines(" "))
+	return string(san.Sanitize([]rune(s)))
+}
+
+// sanitizeTextInputTrimmed mirrors what the Host field's save path produces:
+// textinput sanitization (sanitizeTextInput) followed by the edge trim the
+// save branch applies (and the daemon re-applies on store). Host is stored
+// trimmed, so both sides of the preservation comparison trim.
+func sanitizeTextInputTrimmed(s string) string {
+	return strings.TrimSpace(sanitizeTextInput(s))
+}
+
+// sanitizeTextArea mirrors bubbles textarea.Model.SetValue's rune sanitizer:
+// tabs widen to four spaces, carriage returns and newlines both map to a single
+// newline, and every other control rune (plus utf8.RuneError) is dropped. The
+// textarea's SetValue splits the sanitized runes into rows and Value rejoins
+// them with "\n" (trimming the single trailing newline the rejoin appends),
+// which is identity for a sanitized string — so re-applying just the sanitizer
+// reproduces what the widget's Value() returns after seeding. The edit form
+// seeds Prompt via textarea SetValue, so this is the sanitized rendering
+// preservedTextField compares the buffer against.
+func sanitizeTextArea(s string) string {
+	san := runeutil.NewSanitizer()
+	return string(san.Sanitize([]rune(s)))
 }
 
 // HasPendingCreate returns true if a new task was submitted and needs saving.
