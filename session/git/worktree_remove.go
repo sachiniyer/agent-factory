@@ -110,6 +110,24 @@ func RemoveWorktreeDir(repoRoot, worktreePath string) (bool, error) {
 			// (#8126). Refuse and keep the record instead.
 			return false, worktreeUnprovableStatError(worktreePath, err)
 		}
+		// Reap any process still writing inside the tree before removing it
+		// (#2025) — the same race every other destructive path in this package
+		// guards: a survivor re-creating files defeats os.RemoveAll
+		// ("directory not empty") and is left alive to repopulate the tree.
+		// proveOccupantRegistrationGone above already proved this directory is
+		// AF's deregistered orphan, so the cwd-scoped reap only ever hits this
+		// session's processes. The reap resolves only the worktree path, never
+		// the (missing) repo root, so a de-git'd, moved, unmounted or stripped
+		// repo root does not hinder it. An UNRESOLVED reap root is REPORTED,
+		// never guessed at as "no writers" (#8126): the lexical fallback
+		// spelling matches no process's kernel cwd on a symlinked-ancestor
+		// path, so the reap is refused like any deadline on the path rather than
+		// let the remove race a writer it could not see — wrapping
+		// worktreeStalledError so the session record is retained, the same
+		// verdict the main path reaches and every other reap site enforces.
+		if err := reapWorktreeWriters(worktreePath); err != nil {
+			return false, worktreeStalledError(worktreePath, worktreeProbeStall(err))
+		}
 		if rmErr := os.RemoveAll(worktreePath); rmErr != nil {
 			return false, fmt.Errorf("remove worktree dir %s: %w", worktreePath, rmErr)
 		}
