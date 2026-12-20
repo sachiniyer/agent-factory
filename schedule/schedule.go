@@ -178,18 +178,23 @@ func custom(expr string) Schedule {
 // schedule — ParseCron maps both to the same structured Schedule. It is the
 // semantic equality the task editor's trigger-preservation relies on: the
 // schedule picker canonicalizes its generated cron (no leading zeros, Sunday as
-// 0, a sorted day list) while ParseCron deliberately accepts those spellings as
-// the same preset (#2057). Comparing the trigger bytewise against the picker's
-// regeneration would therefore mark a non-canonical stored spelling as "changed"
-// on an untouched re-save and emit a spurious cron_expr patch — the exact
-// lost-update the field-level-patch design exists to prevent (#8242, the
-// property commit 69db1703 states for the triggerless case).
+// 0, a sorted day list, surrounding whitespace trimmed) while ParseCron is
+// deliberately lenient and accepts those spellings as the same preset (#2057).
+// Comparing the trigger bytewise against the picker's regeneration would
+// therefore mark a non-canonical stored spelling as "changed" on an untouched
+// re-save and emit a spurious cron_expr patch — the exact lost-update the
+// field-level-patch design exists to prevent (#8242, the property commit
+// 69db1703 states for the triggerless case).
 //
 // Both sides go through the same lenient ParseCron, which normalizes weekday
 // lists (maps 7→Sunday, sorts, de-duplicates), so equivalent spellings produce
-// DeepEqual Schedules. Empty expressions are equivalent only to each other; two
-// expressions that both fall back to Custom are equivalent only when their raw
-// text is identical.
+// equal Schedules. Empty expressions are equivalent only to each other; two
+// expressions that both fall back to Custom are equivalent when their trimmed
+// raw text matches — a stored Custom cron with surrounding whitespace (legacy
+// data, a hand-edited tasks.json) and the picker's trimmed regeneration
+// describe the same schedule, so an untouched save round-trips the stored
+// bytes. Mirrors the watch arm's preservedWatch surrounding-whitespace
+// treatment (#8242/#2057).
 func EquivalentCron(a, b string) bool {
 	if a == b {
 		return true
@@ -199,7 +204,28 @@ func EquivalentCron(a, b string) bool {
 	}
 	pa, _ := ParseCron(a)
 	pb, _ := ParseCron(b)
-	return reflect.DeepEqual(pa, pb)
+	return schedulesEqual(pa, pb)
+}
+
+// schedulesEqual reports structural equality of two parsed Schedules — the Go
+// counterpart of schedulesEqual in web/src/schedule.ts. ParseCron normalizes
+// weekday lists (sorted, de-duplicated) and returns only the fields relevant to
+// the type (the rest stay zero), so a type-switched compare with the weekday
+// slice normalized matches reflect.DeepEqual for presets.
+//
+// The Custom arm compares the TRIMMED raw text: a stored Custom cron with
+// surrounding whitespace (legacy data, a hand-edited tasks.json) and the
+// picker's trimmed regeneration describe the same schedule, so an untouched
+// save must not rewrite the stored bytes — the same surrounding-whitespace
+// treatment preservedWatch gives the watch arm (#8242/#2057).
+func schedulesEqual(a, b Schedule) bool {
+	if a.Type != b.Type {
+		return false
+	}
+	if a.Type == Custom {
+		return strings.TrimSpace(a.Raw) == strings.TrimSpace(b.Raw)
+	}
+	return reflect.DeepEqual(a, b)
 }
 
 // weekdayField renders the day-of-week cron field: a sorted, de-duplicated,

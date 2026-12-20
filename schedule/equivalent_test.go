@@ -53,13 +53,25 @@ func TestEquivalentCron(t *testing.T) {
 		{"cron vs empty", "0 9 * * *", "", false},
 		{"whitespace-only vs cron", "   ", "0 9 * * *", false},
 
-		// Two Custom expressions are equivalent only when their raw text is
-		// identical; a custom form is not silently equated to a preset that
-		// parses to the same schedule (the picker's Custom raw is the user's
-		// expression verbatim, not a canonicalization).
+		// Two Custom expressions are equivalent when their trimmed raw text
+		// matches; a custom form is not silently equated to a preset that parses
+		// to the same schedule (the picker's Custom raw is the user's expression
+		// verbatim, not a canonicalization).
 		{"custom identical", "0 9 * * 1-5", "0 9 * * 1-5", true},
 		{"custom vs preset-different-raw", "0 9 * * 1-5", "0 9 * * 1,2,3,4,5", false},
 		{"custom vs custom-different", "0 9 * * 1-5", "0 9 * * 1-4", false},
+
+		// A Custom cron stored with surrounding whitespace (legacy data, a
+		// hand-edited tasks.json — the picker trims on the way out) is
+		// equivalent to its trimmed regeneration, so an untouched save
+		// round-trips the stored bytes (#8604). Mirrors the watch arm's
+		// preservedWatch trim.
+		{"padded custom -> trimmed", "  0 9 * * 1-5  ", "0 9 * * 1-5", true},
+		{"leading-space custom -> trimmed", " 0 9 * * 1-5", "0 9 * * 1-5", true},
+		{"trailing-space custom -> trimmed", "0 9 * * 1-5\t", "0 9 * * 1-5", true},
+		// Internal whitespace is NOT normalized — only surrounding, matching
+		// the watch arm's `TrimSpace(stored) == TrimSpace(generated)` rule.
+		{"internal-whitespace custom stays distinct", "0  9 * * 1-5", "0 9 * * 1-5", false},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {

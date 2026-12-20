@@ -24,6 +24,11 @@ test("patchedCronExpr: an untouched non-canonical cron is left alone (undefined)
   assert.equal(patchedCronExpr("cron", "0 9 * * 1,2", "0 9 * * 2,1"), undefined);
   // Canonical self is also unchanged.
   assert.equal(patchedCronExpr("cron", "0 9 * * *", "0 9 * * *"), undefined);
+  // A Custom cron stored with surrounding whitespace (legacy data, a
+  // hand-edited tasks.json — the picker trims on the way out) must round-trip
+  // its stored bytes: the regenerated trimmed form is equivalent, so no patch.
+  assert.equal(patchedCronExpr("cron", "0 9 * * 1-5", "  0 9 * * 1-5  "), undefined);
+  assert.equal(patchedCronExpr("cron", "0 9 * * 1-5", "0 9 * * 1-5\t"), undefined);
 });
 
 test("patchedCronExpr: a genuinely changed cron rides the patch", () => {

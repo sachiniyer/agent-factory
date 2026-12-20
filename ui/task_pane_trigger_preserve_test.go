@@ -30,6 +30,13 @@ func TestTaskPaneEditUntouchedSavePreservesNonCanonicalCron(t *testing.T) {
 		{"zero-padded-step-minutes", "*/05 * * * *"},
 		{"dow-7-is-sunday", "0 9 * * 7"},
 		{"unsorted-dow-list", "0 9 * * 2,1"},
+		// A Custom cron whose stored bytes carry surrounding whitespace (legacy
+		// data, a hand-edited tasks.json — every in-repo surface trims on the
+		// way in). The picker seeds the raw field verbatim but trims on the way
+		// out, so an untouched save must round-trip the padded stored bytes
+		// rather than rewrite them to the trimmed regeneration (#8604). This is
+		// the cron twin of the watch-whitespace case below.
+		{"padded-custom-cron", "  0 9 * * 1-5  "},
 		// The canonical control: already byte-identical to what the picker
 		// regenerates, so it round-tripped even before the fix.
 		{"canonical-daily", "0 9 * * *"},
@@ -268,6 +275,8 @@ func TestPreservedCronAndWatchHelpers(t *testing.T) {
 		"shedding the cron trigger clears it (generated is \"\")")
 	assert.Equal(t, "0 9 * * 7", preservedCron("0 9 * * 7", "0 9 * * 0"),
 		"dow-7 stored spelling is preserved against its canonical Sunday-0 form")
+	assert.Equal(t, "  0 9 * * 1-5  ", preservedCron("  0 9 * * 1-5  ", "0 9 * * 1-5"),
+		"a padded Custom cron is preserved verbatim when the picker trims on the way out (#8604)")
 
 	// preservedWatch
 	assert.Equal(t, "tail -F x", preservedWatch("", "tail -F x"),

@@ -7101,7 +7101,7 @@ function isMutationOutcomeUncertain(e) {
   return isMutationCommittedError(e) || !(e instanceof ApiError) || !e.daemonRejected;
 }
 var CLIENT_VERSION_HEADER = "X-AF-Client-Version";
-var CLIENT_VERSION = "504f287e1f28";
+var CLIENT_VERSION = "01cb84eb7cc7";
 async function af(method, body, token2, signal) {
   const headers = {
     "Content-Type": "application/json",
@@ -18202,7 +18202,7 @@ function schedulesEqual(a, b) {
     case "monthly":
       return (a.minute ?? 0) === (b.minute ?? 0) && (a.hour ?? 0) === (b.hour ?? 0) && (a.dayOfMonth ?? 0) === (b.dayOfMonth ?? 0);
     default:
-      return (a.raw ?? "") === (b.raw ?? "");
+      return (a.raw ?? "").trim() === (b.raw ?? "").trim();
   }
 }
 function sortedWeekdays(days) {
