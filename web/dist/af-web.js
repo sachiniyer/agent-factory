@@ -7101,7 +7101,7 @@ function isMutationOutcomeUncertain(e) {
   return isMutationCommittedError(e) || !(e instanceof ApiError) || !e.daemonRejected;
 }
 var CLIENT_VERSION_HEADER = "X-AF-Client-Version";
-var CLIENT_VERSION = "01cb84eb7cc7";
+var CLIENT_VERSION = "a4562056fa68";
 async function af(method, body, token2, signal) {
   const headers = {
     "Content-Type": "application/json",
@@ -18370,6 +18370,12 @@ function patchedWatchCmd(trigger, generated, stored) {
   }
   return generated;
 }
+function patchedTargetSession(generated, stored) {
+  if (generated.trim() === stored.trim()) {
+    return void 0;
+  }
+  return generated;
+}
 function capUnavailableReason(trigger, targetSession) {
   if (trigger === "none") {
     return "The task has no trigger.";
@@ -24612,7 +24618,7 @@ function openEditTask(task) {
             prompt: input.prompt,
             cron_expr: patchedCronExpr(input.trigger, input.cron, task.cron_expr ?? ""),
             watch_cmd: patchedWatchCmd(input.trigger, input.watchCmd, task.watch_cmd ?? ""),
-            target_session: input.targetSession,
+            target_session: patchedTargetSession(input.targetSession, task.target_session ?? ""),
             on_complete: value.on_complete ?? "",
             max_concurrent_runs: value.max_concurrent_runs ?? 0,
             host: (input.host ?? "") !== (task.host ?? "") ? input.host ?? "" : void 0,

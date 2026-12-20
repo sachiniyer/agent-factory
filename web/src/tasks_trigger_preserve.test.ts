@@ -6,13 +6,14 @@
 // semantically unchanged, mirroring the `host` field's existing conditional and
 // the TUI's preservedCron/preservedWatch (ui/task_pane.go).
 //
-// patchedCronExpr/patchedWatchCmd are the pure helpers behind the call site; the
-// surface-parity field audit (parity/honesty_test.go) still derives their reach
-// because the keys stay present in the updateTask literal.
+// patchedCronExpr/patchedWatchCmd/patchedTargetSession are the pure helpers
+// behind the call site; the surface-parity field audit (parity/honesty_test.go)
+// still derives their reach because the keys stay present in the updateTask
+// literal.
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { patchedCronExpr, patchedWatchCmd } from "./tasks.js";
+import { patchedCronExpr, patchedTargetSession, patchedWatchCmd } from "./tasks.js";
 
 test("patchedCronExpr: an untouched non-canonical cron is left alone (undefined)", () => {
   // The picker regenerates the canonical form; the stored non-canonical spelling
@@ -67,4 +68,44 @@ test("patchedWatchCmd: shedding the watch trigger clears it only when it was set
   assert.equal(patchedWatchCmd("cron", "", "tail -F x"), "");
   assert.equal(patchedWatchCmd("none", "", "tail -F x"), "");
   assert.equal(patchedWatchCmd("cron", "", ""), undefined);
+});
+
+// `target_session` follows the same changed-gate rule the trigger fields got.
+// The form seeds the field VERBATIM from the stored value but submit trims, so
+// an untouched re-save on a padded stored target (" mysession ") would feed the
+// trimmed-submitter ("mysession") in unconditionally — the daemon stores the
+// raw bytes and compares byte-wise for its retarget heuristic
+// (CanonicalTargetSession preserves non-blank values verbatim), rewriting the
+// stored bytes (silently redirecting the next fire to the trimmed title — which
+// then misses the original session) AND resetting TargetLostRefusals on a no-op
+// (#8150). The helper compares trimmed-to-trimmed so a padded stored value
+// round-trips intact while a genuine retarget still rides the patch, exactly
+// like patchedWatchCmd above.
+test("patchedTargetSession: an untouched padded target is left alone (undefined)", () => {
+  // Stored with surrounding whitespace (a deliberately first-class state — CLI
+  // and TUI ship it verbatim, and TestPaddedTargetSessionSurvivesWriteVerbatim
+  // pins it as a legal, distinct session); submit trims, but a no-op save must
+  // not rewrite the stored bytes.
+  assert.equal(patchedTargetSession("mysession", " mysession "), undefined);
+  assert.equal(patchedTargetSession("mysession", "  mysession  "), undefined);
+  assert.equal(patchedTargetSession("  mysession  ", " mysession "), undefined);
+  // Canonical self is also unchanged.
+  assert.equal(patchedTargetSession("mysession", "mysession"), undefined);
+  // Both empty (or all-whitespace) -> no-op: an all-whitespace stored value
+  // canonicalizes to "" on the daemon side (CanonicalTargetSession), so an empty
+  // submit is semantically the same target (no target at all).
+  assert.equal(patchedTargetSession("", ""), undefined);
+  assert.equal(patchedTargetSession("", "   "), undefined);
+  assert.equal(patchedTargetSession("   ", "   "), undefined);
+});
+
+test("patchedTargetSession: a genuinely changed target rides the patch", () => {
+  // A real retarget ships the submit-trimmed value.
+  assert.equal(patchedTargetSession("newsession", "oldsession"), "newsession");
+  assert.equal(patchedTargetSession("mysession", " mysession  old "), "mysession");
+  // Empty stored (switching from no-target to a target) sends the new value.
+  assert.equal(patchedTargetSession("mysession", ""), "mysession");
+  // Clearing an existing target (stored nonempty, submit empty) emits "".
+  assert.equal(patchedTargetSession("", "mysession"), "");
+  assert.equal(patchedTargetSession("", " mysession "), "");
 });

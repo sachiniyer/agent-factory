@@ -173,6 +173,34 @@ export function patchedWatchCmd(
   return generated;
 }
 
+/** The target_session value to send in an edit's UpdateTask patch, or `undefined`
+ *  to leave the stored target unchanged. The TUI twin of the same rule as
+ *  patchedWatchCmd: the form seeds the target input VERBATIM but submit trims
+ *  surrounding whitespace, so a stored TargetSession with leading/trailing
+ *  whitespace (a deliberately first-class state — CLI / TUI ship it verbatim,
+ *  and CanonicalTargetSession preserves non-blank values byte-identically) would
+ *  otherwise be rewritten as a target_session patch on an untouched save. That
+ *  patch is byte-different from the stored value, which the daemon stores RAW
+ *  and its retarget heuristic compares byte-wise against the stored bytes
+ *  (CanonicalTargetSession is identity for non-blank values), so a trimmed
+ *  re-save rewrites the stored bytes — silently redirecting the task to the
+ *  trimmed title at the next fire (delivery looks the session up by EXACT title)
+ *  AND resetting the daemon-owned TargetLostRefusals backoff counter on a no-op
+ *  (#8150). Compare trimmed-to-trimmed so a padded stored value round-trips
+ *  intact, while a genuinely changed target still rides the patch. `generated`
+ *  is the submit-trimmed target (or "" when the field was cleared); `stored` is
+ *  the task's loaded target_session. undefined drops out of the JSON patch, the
+ *  same no-op the `host` field uses. */
+export function patchedTargetSession(generated: string, stored: string): string | undefined {
+  // Both sides are compared trimmed, so a stored " mysession " and a
+  // submit-trimmed "mysession" — what an untouched save produces — are treated
+  // as unchanged and the stored bytes are left alone.
+  if (generated.trim() === stored.trim()) {
+    return undefined;
+  }
+  return generated;
+}
+
 /** THE one predicate for "can this task shape carry a concurrency cap" on the
  *  web (#4180) — the browser twin of task.CapUnavailableReason, pinned to it by
  *  the shared vectors in task/testdata/cap_vectors.json (the same
