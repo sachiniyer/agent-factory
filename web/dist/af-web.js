@@ -7101,7 +7101,7 @@ function isMutationOutcomeUncertain(e) {
   return isMutationCommittedError(e) || !(e instanceof ApiError) || !e.daemonRejected;
 }
 var CLIENT_VERSION_HEADER = "X-AF-Client-Version";
-var CLIENT_VERSION = "1217bf4fe66d";
+var CLIENT_VERSION = "d20636e60aa9";
 async function af(method, body, token2, signal) {
   const headers = {
     "Content-Type": "application/json",
@@ -15015,8 +15015,9 @@ function defaultProject(sessions, tasks, registeredRoots = []) {
   }
   return bestTask?.project_path ?? summaries[0]?.root ?? null;
 }
-function reconcileProject(sessions, tasks, persisted, current, registeredRoots = []) {
+function reconcileProject(sessions, tasks, persisted, current, registeredRoots = [], visitedRoot = null) {
   const valid = validRoots(sessions, tasks, registeredRoots);
+  if (visitedRoot) valid.add(visitedRoot);
   if (current && valid.has(current)) {
     return current;
   }
@@ -23058,9 +23059,11 @@ function tabSynthOf(list, id) {
 }
 var resolvingRoute = false;
 var routeSelection = null;
+var visitId = null;
 var createSelectionIntent = new CreateSelectionIntent();
 function resolveRoute() {
   createSelectionIntent.navigate();
+  visitId = null;
   if (store.get().phase !== "app") {
     stashLoginRoute();
     return;
@@ -23076,6 +23079,7 @@ function resolveRoute() {
       if (session.worktree?.repo_path) switchProject(session.worktree.repo_path);
       store.set({ statusFilter: withKind(durableFilter, operatorKind(session), true) });
       openFromRail(session.id);
+      visitId = session.id;
     } else if (lookup && route) {
       void resolveArchivedRoute(route.session, createSelectionIntent.snapshot());
     } else if (projectRoute) {
@@ -25069,20 +25073,24 @@ function onEvent(ev) {
 function applySessions(rows, evidence, authoritative = optimisticSessions.authoritativeRows()) {
   const { sessions, questions } = questionsSync.decorate(rows);
   const prevSel = store.get().selectedId;
+  let selectedId = pickSelection(sessions, prevSel);
+  const visited = visitId && selectedId === visitId ? sessions.find((s) => s.id === visitId && isArchived(s)) : null;
+  const visitedRoot = visited?.worktree?.repo_path ?? null;
   const selectedProject = reconcileProject(
     sessions,
     store.get().tasks,
     loadProjectChoice(),
     store.get().selectedProject,
-    projectRoots(store.get().registeredProjects)
+    projectRoots(store.get().registeredProjects),
+    visitedRoot
   );
-  let selectedId = pickSelection(sessions, prevSel);
   if (selectedId) {
     const sel = sessions.find((s) => s.id === selectedId);
     if (sel && sel.worktree?.repo_path !== selectedProject) {
       selectedId = null;
     }
   }
+  if (!visitedRoot) visitId = null;
   const settled = selectedId ? splitView.settledTab(selectedId, tabIdsOf(sessions, selectedId), tabSynthOf(sessions, selectedId)) : 0;
   const activeTab = clampActiveTab(sessions, selectedId, settled);
   store.set({

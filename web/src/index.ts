@@ -687,9 +687,19 @@ function tabSynthOf(list: SessionData[], id: string | null): string[] {
 // Resolve only against an authenticated snapshot, never a partially loaded rail.
 let resolvingRoute = false;
 let routeSelection: string | null = null;
+// The session id a deep link (#/session/<id>) to an ARCHIVED session is visiting.
+// resolveRoute sets it to its target; applySessions reads it to hold the visited
+// session's repo scoped for the visit (reconcileProject's visitedRoot) against the
+// #1735 archived-only demotion that would otherwise clear the selection the visit
+// just built. A live target's repo is already a project, so visitedRoot only holds
+// for an archived target; applySessions clears visitId once the visit ends.
+let visitId: string | null = null;
 const createSelectionIntent = new CreateSelectionIntent();
 function resolveRoute(): void {
   createSelectionIntent.navigate();
+  // Each resolution re-derives the visit: a prior visit ends unless this resolution
+  // re-establishes it against its target session below.
+  visitId = null;
   if (store.get().phase !== "app") {
     stashLoginRoute();
     return;
@@ -707,6 +717,11 @@ function resolveRoute(): void {
       if (session.worktree?.repo_path) switchProject(session.worktree.repo_path);
       store.set({ statusFilter: withKind(durableFilter, operatorKind(session), true) });
       openFromRail(session.id);
+      // Track the target so applySessions can hold its repo scoped for the visit
+      // (visitedRoot) when the target is archived and its repo is archived-only.
+      // applySessions clears visitId for any non-archived selection, so a live
+      // target — whose repo is already a project — is never held by this.
+      visitId = session.id;
     } else if (lookup && route) {
       void resolveArchivedRoute(route.session, createSelectionIntent.snapshot());
     } else if (projectRoute) {
@@ -4000,6 +4015,19 @@ function applySessions(rows: SessionData[], evidence?: RestoreEvidence,
   // "needs you" surface read them like an attention request.
   const { sessions, questions } = questionsSync.decorate(rows);
   const prevSel = store.get().selectedId;
+  let selectedId = pickSelection(sessions, prevSel);
+  // A deep-link visit to an ARCHIVED session holds that session's repo scoped for the
+  // visit. The target is archived, so its repo is not a root validRoots admits — an
+  // archived-only repo (no live session, no task, no registration) drops out (#1735).
+  // Without holding it, the next projection commit's reconcileProject demotes the
+  // scope and the drop below clears the selection the visit just built. The visit
+  // holds only while the visited archived session is the current selection; a rail
+  // click, a kill, or a restore to live moves the selection off it and the visit ends
+  // (visitedRoot null ⇒ visitId clears, restoring the #1735 demotion for a dead root).
+  const visited = visitId && selectedId === visitId
+    ? sessions.find((s) => s.id === visitId && isArchived(s))
+    : null;
+  const visitedRoot = visited?.worktree?.repo_path ?? null;
   // Reconcile the project scope against the new session set (redesign PR2): a project
   // that vanished (its last session gone) falls back gracefully to the persisted/
   // default one, so the rail is never pinned to a dead root.
@@ -4009,8 +4037,8 @@ function applySessions(rows: SessionData[], evidence?: RestoreEvidence,
     loadProjectChoice(),
     store.get().selectedProject,
     projectRoots(store.get().registeredProjects),
+    visitedRoot,
   );
-  let selectedId = pickSelection(sessions, prevSel);
   // Drop a selection that no longer belongs to the scoped project, so the terminal
   // never stays attached to a session hidden from the (now re-scoped) rail.
   if (selectedId) {
@@ -4019,6 +4047,7 @@ function applySessions(rows: SessionData[], evidence?: RestoreEvidence,
       selectedId = null;
     }
   }
+  if (!visitedRoot) visitId = null;
   // The split layout owns which TAB is focused; resolve its retained identity against
   // this roster before store.set synchronously rerenders AppShell. Keeping the old
   // ordinal for an unchanged selection is wrong when another client reordered tabs:

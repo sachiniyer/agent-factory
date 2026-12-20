@@ -252,6 +252,15 @@ export function defaultProject(
  * if it is; else pick the default. Called on connect AND on every session/task change,
  * so a project that vanishes (its last live session archived AND no tasks) falls back
  * gracefully instead of leaving the rail pinned to a dead root.
+ *
+ * `visitedRoot` holds a repo an active deep-link visit is viewing even though it is
+ * not a project the switcher lists: an archived-only repo (no live session, no task,
+ * no registration) the #1735 rule excludes from projectSummaries. resolveRoute adopts
+ * an archived session by id and selects it; without holding the repo, the very next
+ * projection commit would demote the scope here and the caller's scope-drop would
+ * clear the selection the visit just built. Treating the visited root as valid
+ * (parallel to how registeredRoots outranks the exclusion) holds the visit — the
+ * switcher still does not list the repo, only this reconcile keeps it as the project.
  */
 export function reconcileProject(
   sessions: SessionData[],
@@ -259,8 +268,10 @@ export function reconcileProject(
   persisted: string | null,
   current: string | null,
   registeredRoots: string[] = [],
+  visitedRoot: string | null = null,
 ): string | null {
   const valid = validRoots(sessions, tasks, registeredRoots);
+  if (visitedRoot) valid.add(visitedRoot);
   if (current && valid.has(current)) {
     return current;
   }

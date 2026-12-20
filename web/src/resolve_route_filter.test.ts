@@ -148,6 +148,9 @@ function stage(initial: Partial<StoreState> = {}): Stage {
     persistFilter,
     // resolveRoute reads/writes this module-level flag.
     resolvingRoute: false,
+    // resolveRoute reads/writes this module-level visit tracker (a deep link to an
+    // archived session sets it; applySessions, extracted elsewhere, consumes it).
+    visitId: null,
     // navigate()/snapshot() are all resolveRoute touches; the filter assertions
     // don't depend on the ordering ticket, so a stub is sufficient.
     createSelectionIntent: { navigate() {}, snapshot() { return 0; } },
