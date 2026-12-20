@@ -53,7 +53,7 @@ func uniqueTabName(tabs []*Tab, base string) string {
 //
 // It reads the live roster and nothing else, so a name stops being taken the
 // instant its tab is renamed away from it or closed. Collisions in the tmux
-// namespace are not this function's business: uniqueTabTmuxName handles them
+// namespace are not this function's business: uniqueTabTmuxNameReserving handles them
 // where they arise, at spawn.
 //
 // This is the shared collision handling for shell tabs (AddShellTab), CLI-spawned
@@ -84,33 +84,11 @@ func uniqueTabNameReserving(tabs []*Tab, claimed map[string]bool, base string) s
 	return firstFreeName(used, base)
 }
 
-// uniqueTabTmuxName returns the tmux session name to spawn a new sibling tab
-// under: the agent session's sanitized name, the "__" separator, and a token
-// starting at base that collides with no live tmux session on the roster.
-//
-// base is the new tab's already-resolved display NAME, so the two normally
-// agree and a session stays greppable by the tab it belongs to. They diverge
-// only when a rename has left an older tab's live session holding the token —
-// the #1957 sequence — and then it is the spawned session, not the user's
-// requested name, that takes the "-2".
-//
-// pending is the instance's unconfirmed tab-cleanup list (#2669), and it is
-// reserved against for the same reason the roster is: those sessions may still
-// be alive. A close whose kill-session timed out leaves no tab holding the
-// token, so without this a `tab-create --name fresh` would re-derive the
-// survivor's exact name and Start would reject it as already existing — a wedge
-// no retry clears, because every retry derives the same name. Reserving instead
-// walks the spawn to "fresh-2", exactly as it does around a renamed sibling.
-//
-// agentSanitized is passed in rather than read off tabs[0] because the caller
-// (tab_spawn.go) already holds the agent session it is spawning a sibling of,
-// and an instance with no agent session cannot spawn a sibling at all.
-func uniqueTabTmuxName(tabs []*Tab, pending []TabCleanupData, agentSanitized, base string) string {
-	return uniqueTabTmuxNameReserving(tabs, pending, nil, agentSanitized, base)
-}
-
-// uniqueTabTmuxNameReserving is uniqueTabTmuxName with one more reservation
-// source: claimed holds the FULL session names of sibling spawns still in
+// uniqueTabTmuxNameReserving derives the tmux session name to spawn a new sibling
+// tab under: the agent's sanitized name, the "__" separator, and a token starting
+// at base that collides with no live tmux session on the roster, the pending
+// tab-cleanup list (#2669), and in-flight sibling spawns. claimed holds the FULL
+// session names of sibling spawns still in
 // flight — names a create derived but has not appended its tab for yet
 // (Instance.tabSpawnClaims, #5571 W4.3). They reserve exactly like the roster's
 // live sessions and the pending list. The reservation matters because two

@@ -880,7 +880,7 @@ func (b *LocalBackend) setupTabs(i *Instance) (setupErr error) {
 	// create path hermetic. Reuse the dead tab's OWN persisted tmux name rather than
 	// re-deriving from its display name (#1957): the session it names is dead, so
 	// retaking it is free, and it cannot collide with a renamed tab's live session.
-	// uniqueTabTmuxName covers only a legacy single-shell row whose TmuxName predates
+	// uniqueTabTmuxNameReserving covers only a legacy single-shell row whose TmuxName predates
 	// that field. Names derived this pass are RESERVED as they are chosen — not
 	// recomputed against the stale snapshot, which never learns them — so two
 	// nil-TmuxName dead shells cannot resolve to the same token and collide on the
