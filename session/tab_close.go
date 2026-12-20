@@ -130,7 +130,7 @@ func (i *Instance) settleRetainedTeardown(tabID string) error {
 // stable id plus incarnation for an off-box one. Staging before teardown rather
 // than after its failure closes #5961: a create overlapping the close would
 // otherwise find the closing tab's still-live tmux name free and collide with it
-// (uniqueTabTmuxName reserves pending tokens). Caller holds i.mu.
+// (uniqueTabTmuxNameReserving reserves pending tokens). Caller holds i.mu.
 func (i *Instance) stageCleanupLocked(tab *Tab) (*TabCleanupData, *RemoteTabCleanupData) {
 	handle, staged := stageTabCleanup(i.pendingTabCleanup, tab)
 	i.pendingTabCleanup = staged
@@ -280,7 +280,7 @@ func stageTabCleanup(pending []TabCleanupData, tab *Tab) (*TabCleanupData, []Tab
 
 // dropTabCleanup removes handle from pending, matching on the tmux name rather
 // than the TabID. The name is what a retry actually targets, and it is the field
-// guaranteed unique across the list: uniqueTabTmuxName reserves pending tokens,
+// guaranteed unique across the list: uniqueTabTmuxNameReserving reserves pending tokens,
 // so no live tab and no other handle can hold the same session name. TabID is
 // carried for diagnostics and can be empty on a hand-edited or pre-#1738 record,
 // which would leave such an entry unretirable. Returns nil for an emptied list

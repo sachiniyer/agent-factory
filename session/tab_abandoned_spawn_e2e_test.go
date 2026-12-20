@@ -143,7 +143,7 @@ func TestE2E_PendingTabCleanupSweepReapsOrphanOnRealTmux(t *testing.T) {
 // tmux name reserved, so uniqueTabTmuxNameReserving walks the next spawn to
 // "-2" instead of re-deriving the live orphan's exact name (which tmux.Start
 // would reject as already existing — the wedge). This mirrors
-// TestUniqueTabTmuxName_ReservesPendingCleanupTokens but is phrased in terms of
+// TestUniqueTabTmuxNameReserving_ReservesPendingCleanupTokens but is phrased in terms of
 // the abandoned-spawn scenario this fix addresses.
 func TestE2E_NameReservationBlocksReDerivation(t *testing.T) {
 	const agentName = "af_e2e_reserve"
@@ -152,7 +152,7 @@ func TestE2E_NameReservationBlocksReDerivation(t *testing.T) {
 
 	// Without the handle (the pre-fix state), the spawn re-derives the orphan's
 	// exact name — the wedge.
-	assert.Equal(t, orphan, uniqueTabTmuxName(tabs, nil, agentName, shellTabName),
+	assert.Equal(t, orphan, uniqueTabTmuxNameReserving(tabs, nil, nil, agentName, shellTabName),
 		"with nothing pending the spawn re-derives the freed token")
 
 	// With a staged handle (as closeAbandonedSpawn leaves behind), the token is
@@ -160,7 +160,7 @@ func TestE2E_NameReservationBlocksReDerivation(t *testing.T) {
 	// renamed sibling or a close-path handle.
 	pending := []TabCleanupData{{TmuxName: orphan}}
 	assert.Equal(t, agentName+tmuxTabSeparator+"shell-2",
-		uniqueTabTmuxName(tabs, pending, agentName, shellTabName),
+		uniqueTabTmuxNameReserving(tabs, pending, nil, agentName, shellTabName),
 		"a spawn re-derived the tmux name of a session whose teardown was never confirmed; Start would reject it as already existing")
 }
 
