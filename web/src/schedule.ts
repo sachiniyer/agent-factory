@@ -238,8 +238,12 @@ function custom(expr: string): Schedule {
  * Both sides go through the same lenient parseCron, which normalizes weekday
  * lists (maps 7→Sunday, sorts, de-duplicates), so equivalent spellings produce
  * equal Schedules. Empty expressions are equivalent only to each other; two
- * expressions that both fall back to custom are equivalent only when their raw
- * text is identical.
+ * expressions that both fall back to custom are equivalent when their trimmed
+ * raw text matches — a stored Custom cron with surrounding whitespace (legacy
+ * data, a hand-edited tasks.json) and the picker's trimmed regeneration
+ * describe the same schedule, so an untouched save round-trips the stored
+ * bytes. Mirrors the watch arm's `patchedWatchCmd` surrounding-whitespace
+ * treatment (#8242/#2057).
  */
 export function cronEquivalent(a: string, b: string): boolean {
   if (a === b) {
@@ -252,10 +256,16 @@ export function cronEquivalent(a: string, b: string): boolean {
 }
 
 /** Structural equality of two Schedules — the TS counterpart of Go's
- *  reflect.DeepEqual over two ParseCron results. parseCron normalizes weekday
+ *  schedulesEqual over two ParseCron results. parseCron normalizes weekday
  *  lists (sorted, de-duplicated) and returns only the fields relevant to the
  *  type (the rest absent, standing in for Go's zero values), so a field-by-field
- *  compare with `?? 0`/`?? []` defaults matches the Go struct comparison. */
+ *  compare with `?? 0`/`?? []` defaults matches the Go struct comparison.
+ *
+ *  The custom arm compares the TRIMMED raw text: a stored Custom cron with
+ *  surrounding whitespace (legacy data, a hand-edited tasks.json) and the
+ *  picker's trimmed regeneration describe the same schedule, so an untouched
+ *  save must not rewrite the stored bytes — the same surrounding-whitespace
+ *  treatment `patchedWatchCmd` gives the watch arm (#8242/#2057). */
 function schedulesEqual(a: Schedule, b: Schedule): boolean {
   if (a.type !== b.type) {
     return false;
@@ -280,8 +290,8 @@ function schedulesEqual(a: Schedule, b: Schedule): boolean {
         (a.hour ?? 0) === (b.hour ?? 0) &&
         (a.dayOfMonth ?? 0) === (b.dayOfMonth ?? 0)
       );
-    default: // custom
-      return (a.raw ?? "") === (b.raw ?? "");
+    default: // custom — surrounding whitespace is not a semantic difference
+      return (a.raw ?? "").trim() === (b.raw ?? "").trim();
   }
 }
 

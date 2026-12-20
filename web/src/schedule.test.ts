@@ -262,9 +262,23 @@ test("cronEquivalent: a non-canonical spelling equals its canonical form", () =>
     { name: "cron vs empty", a: "0 9 * * *", b: "", want: false },
     { name: "whitespace-only vs cron", a: "   ", b: "0 9 * * *", want: false },
 
-    // Two Custom expressions are equivalent only when their raw text matches.
+    // Two Custom expressions are equivalent when their trimmed raw text matches;
+    // a custom form is not silently equated to a preset that parses to the same
+    // schedule (the picker's Custom raw is the user's expression verbatim, not a
+    // canonicalization).
     { name: "custom identical", a: "0 9 * * 1-5", b: "0 9 * * 1-5", want: true },
     { name: "custom vs preset-different-raw", a: "0 9 * * 1-5", b: "0 9 * * 1,2,3,4,5", want: false },
+
+    // A Custom cron stored with surrounding whitespace (legacy data, a
+    // hand-edited tasks.json — the picker trims on the way out) is equivalent
+    // to its trimmed regeneration, so an untouched save round-trips the stored
+    // bytes (#8604). Mirrors the watch arm's patchedWatchCmd trim.
+    { name: "padded custom -> trimmed", a: "  0 9 * * 1-5  ", b: "0 9 * * 1-5", want: true },
+    { name: "leading-space custom -> trimmed", a: " 0 9 * * 1-5", b: "0 9 * * 1-5", want: true },
+    { name: "trailing-space custom -> trimmed", a: "0 9 * * 1-5\t", b: "0 9 * * 1-5", want: true },
+    // Internal whitespace is NOT normalized — only surrounding, matching the
+    // watch arm's `stored.trim() === generated.trim()` treatment.
+    { name: "internal-whitespace custom stays distinct", a: "0  9 * * 1-5", b: "0 9 * * 1-5", want: false },
   ];
   for (const c of cases) {
     assert.equal(cronEquivalent(c.a, c.b), c.want, `${c.name}: cronEquivalent(${JSON.stringify(c.a)}, ${JSON.stringify(c.b)})`);
