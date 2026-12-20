@@ -7,6 +7,8 @@ import (
 	"strings"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/sachiniyer/agent-factory/internal/ptrutil"
 )
 
 // ArchiveSkipReason is the stable, JSON-encoded explanation for a manifest
@@ -210,31 +212,20 @@ func (report ArchiveReport) Clone() ArchiveReport {
 	}
 	if report.RollbackFence != nil {
 		fence := *report.RollbackFence
-		if fence.OriginalBranchCreatedByUs != nil {
-			branchCreatedByUs := *fence.OriginalBranchCreatedByUs
-			fence.OriginalBranchCreatedByUs = &branchCreatedByUs
-		}
+		fence.OriginalBranchCreatedByUs = ptrutil.Clone(fence.OriginalBranchCreatedByUs)
 		if fence.OriginalRelocationRecovery != nil {
 			recovery := *fence.OriginalRelocationRecovery
-			recovery.CleanupOriginalExternalWorktree = cloneBool(recovery.CleanupOriginalExternalWorktree)
-			recovery.CleanupOriginalBranchCreatedByUs = cloneBool(recovery.CleanupOriginalBranchCreatedByUs)
-			recovery.CleanupOriginalStartupStateUnknown = cloneBool(recovery.CleanupOriginalStartupStateUnknown)
-			recovery.OriginalExternalWorktree = cloneBool(recovery.OriginalExternalWorktree)
-			recovery.OriginalBranchCreatedByUs = cloneBool(recovery.OriginalBranchCreatedByUs)
-			recovery.OriginalStartupStateUnknown = cloneBool(recovery.OriginalStartupStateUnknown)
+			recovery.CleanupOriginalExternalWorktree = ptrutil.Clone(recovery.CleanupOriginalExternalWorktree)
+			recovery.CleanupOriginalBranchCreatedByUs = ptrutil.Clone(recovery.CleanupOriginalBranchCreatedByUs)
+			recovery.CleanupOriginalStartupStateUnknown = ptrutil.Clone(recovery.CleanupOriginalStartupStateUnknown)
+			recovery.OriginalExternalWorktree = ptrutil.Clone(recovery.OriginalExternalWorktree)
+			recovery.OriginalBranchCreatedByUs = ptrutil.Clone(recovery.OriginalBranchCreatedByUs)
+			recovery.OriginalStartupStateUnknown = ptrutil.Clone(recovery.OriginalStartupStateUnknown)
 			fence.OriginalRelocationRecovery = &recovery
 		}
 		clone.RollbackFence = &fence
 	}
 	return clone
-}
-
-func cloneBool(value *bool) *bool {
-	if value == nil {
-		return nil
-	}
-	clone := *value
-	return &clone
 }
 
 func (report ArchiveReport) append(newReport ArchiveReport) ArchiveReport {

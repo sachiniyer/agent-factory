@@ -3,6 +3,7 @@ package session
 import (
 	"fmt"
 
+	"github.com/sachiniyer/agent-factory/internal/ptrutil"
 	"github.com/sachiniyer/agent-factory/session/git"
 )
 
@@ -90,9 +91,9 @@ func projectRelocationRecoveryForPreviousRelease(recovery *GitWorktreeRelocation
 		// additive lifecycle. Preserve the actual values for current readers, and
 		// give the old reader ownership values which remain safe even after its
 		// repo-gone restore consumes claim_stale and clears the record.
-		recovery.CleanupOriginalExternalWorktree = cloneBoolPointer(recovery.OriginalExternalWorktree)
-		recovery.CleanupOriginalBranchCreatedByUs = cloneBoolPointer(recovery.OriginalBranchCreatedByUs)
-		recovery.CleanupOriginalStartupStateUnknown = cloneBoolPointer(recovery.OriginalStartupStateUnknown)
+		recovery.CleanupOriginalExternalWorktree = ptrutil.Clone(recovery.OriginalExternalWorktree)
+		recovery.CleanupOriginalBranchCreatedByUs = ptrutil.Clone(recovery.OriginalBranchCreatedByUs)
+		recovery.CleanupOriginalStartupStateUnknown = ptrutil.Clone(recovery.OriginalStartupStateUnknown)
 		safeExternal := true
 		safeBranchOwned := false
 		safeStartupUnknown := true

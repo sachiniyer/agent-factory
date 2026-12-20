@@ -10,6 +10,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/sachiniyer/agent-factory/config"
+	"github.com/sachiniyer/agent-factory/internal/ptrutil"
 	sessiongit "github.com/sachiniyer/agent-factory/session/git"
 	"github.com/sachiniyer/agent-factory/session/tmux"
 )
@@ -54,7 +55,7 @@ func committedXAgentManualPendingSwap(t *testing.T, outgoing, incoming, id, miss
 		Program:        incoming,
 		ConversationID: id,
 		CarryFallback:  staleCommittedConversationReason,
-		CrossAgent:     cloneBoolPointer(verdict),
+		CrossAgent:     ptrutil.Clone(verdict),
 	}
 	if len(inst.Tabs) > 0 {
 		inst.Tabs[0].Handoffs = append(inst.Tabs[0].Handoffs, AgentHandoff{

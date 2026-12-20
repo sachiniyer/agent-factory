@@ -1,24 +1,19 @@
 package session
 
-import "github.com/sachiniyer/agent-factory/session/git"
+import (
+	"github.com/sachiniyer/agent-factory/internal/ptrutil"
+	"github.com/sachiniyer/agent-factory/session/git"
+)
 
 // The archive-rollback projections: how a record's worktree facts become the
 // git layer's rollback fence, and back. Split from storage.go, which holds the
 // record shapes themselves.
 
-func cloneBoolPointer(value *bool) *bool {
-	if value == nil {
-		return nil
-	}
-	clone := *value
-	return &clone
-}
-
 func archiveRollbackFence(data InstanceData) *git.ArchiveRollbackFence {
 	fence := &git.ArchiveRollbackFence{
 		OriginalStartupStateUnknown: data.StartupStateUnknown,
 		OriginalExternalWorktree:    data.Worktree.ExternalWorktree,
-		OriginalBranchCreatedByUs:   cloneBoolPointer(data.Worktree.BranchCreatedByUs),
+		OriginalBranchCreatedByUs:   ptrutil.Clone(data.Worktree.BranchCreatedByUs),
 		RelocationRecoveryProjected: true,
 	}
 	if recovery := data.Worktree.RelocationRecovery; recovery != nil {
@@ -31,12 +26,12 @@ func archiveRollbackFence(data InstanceData) *git.ArchiveRollbackFence {
 			Inode:                              recovery.Inode,
 			FileType:                           recovery.FileType,
 			CleanupGeneration:                  recovery.CleanupGeneration,
-			CleanupOriginalExternalWorktree:    cloneBoolPointer(recovery.CleanupOriginalExternalWorktree),
-			CleanupOriginalBranchCreatedByUs:   cloneBoolPointer(recovery.CleanupOriginalBranchCreatedByUs),
-			CleanupOriginalStartupStateUnknown: cloneBoolPointer(recovery.CleanupOriginalStartupStateUnknown),
-			OriginalExternalWorktree:           cloneBoolPointer(recovery.OriginalExternalWorktree),
-			OriginalBranchCreatedByUs:          cloneBoolPointer(recovery.OriginalBranchCreatedByUs),
-			OriginalStartupStateUnknown:        cloneBoolPointer(recovery.OriginalStartupStateUnknown),
+			CleanupOriginalExternalWorktree:    ptrutil.Clone(recovery.CleanupOriginalExternalWorktree),
+			CleanupOriginalBranchCreatedByUs:   ptrutil.Clone(recovery.CleanupOriginalBranchCreatedByUs),
+			CleanupOriginalStartupStateUnknown: ptrutil.Clone(recovery.CleanupOriginalStartupStateUnknown),
+			OriginalExternalWorktree:           ptrutil.Clone(recovery.OriginalExternalWorktree),
+			OriginalBranchCreatedByUs:          ptrutil.Clone(recovery.OriginalBranchCreatedByUs),
+			OriginalStartupStateUnknown:        ptrutil.Clone(recovery.OriginalStartupStateUnknown),
 		}
 	}
 	return fence
@@ -55,12 +50,12 @@ func archiveRollbackRelocationRecovery(recovery *git.ArchiveRollbackRelocationRe
 		Inode:                              recovery.Inode,
 		FileType:                           recovery.FileType,
 		CleanupGeneration:                  recovery.CleanupGeneration,
-		CleanupOriginalExternalWorktree:    cloneBoolPointer(recovery.CleanupOriginalExternalWorktree),
-		CleanupOriginalBranchCreatedByUs:   cloneBoolPointer(recovery.CleanupOriginalBranchCreatedByUs),
-		CleanupOriginalStartupStateUnknown: cloneBoolPointer(recovery.CleanupOriginalStartupStateUnknown),
-		OriginalExternalWorktree:           cloneBoolPointer(recovery.OriginalExternalWorktree),
-		OriginalBranchCreatedByUs:          cloneBoolPointer(recovery.OriginalBranchCreatedByUs),
-		OriginalStartupStateUnknown:        cloneBoolPointer(recovery.OriginalStartupStateUnknown),
+		CleanupOriginalExternalWorktree:    ptrutil.Clone(recovery.CleanupOriginalExternalWorktree),
+		CleanupOriginalBranchCreatedByUs:   ptrutil.Clone(recovery.CleanupOriginalBranchCreatedByUs),
+		CleanupOriginalStartupStateUnknown: ptrutil.Clone(recovery.CleanupOriginalStartupStateUnknown),
+		OriginalExternalWorktree:           ptrutil.Clone(recovery.OriginalExternalWorktree),
+		OriginalBranchCreatedByUs:          ptrutil.Clone(recovery.OriginalBranchCreatedByUs),
+		OriginalStartupStateUnknown:        ptrutil.Clone(recovery.OriginalStartupStateUnknown),
 	}
 }
 
@@ -68,7 +63,7 @@ func archiveReportKillFence(report git.ArchiveReport) *GitWorktreeRelocationReco
 	tree := report.RetainedTrees[0]
 	fence := report.RollbackFence
 	originalExternal := fence.OriginalExternalWorktree
-	originalBranch := cloneBoolPointer(fence.OriginalBranchCreatedByUs)
+	originalBranch := ptrutil.Clone(fence.OriginalBranchCreatedByUs)
 	originalStartup := fence.OriginalStartupStateUnknown
 	return &GitWorktreeRelocationRecoveryData{
 		// A previous reader refuses explicit kill while any recovery record is
@@ -106,7 +101,7 @@ func (d InstanceData) ForStorage() InstanceData {
 		d.Worktree.RelocationRecovery = nil
 		if hasRecovery {
 			externalWorktree := d.Worktree.ExternalWorktree
-			branchCreatedByUs := cloneBoolPointer(d.Worktree.BranchCreatedByUs)
+			branchCreatedByUs := ptrutil.Clone(d.Worktree.BranchCreatedByUs)
 			startupStateUnknown := d.StartupStateUnknown
 			d.Worktree.RelocationRecovery = &GitWorktreeRelocationRecoveryData{
 				State: recovery.State, AlternatePath: recovery.AlternatePath,
