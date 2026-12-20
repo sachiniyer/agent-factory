@@ -3313,8 +3313,12 @@ function openEditTask(task: TaskData): void {
         // stored target would otherwise rewrite the bytes — silently
         // redirecting the next fire to the trimmed title AND resetting
         // TargetLostRefusals on a no-op (#8150). `patchedTargetSession` compares
-        // trimmed-to-trimmed so a padded value round-trips intact while a
-        // genuine retarget still rides the patch.
+        // the field's RAW form value (targetSessionRaw) to the stored bytes, so a
+        // padded stored value round-trips intact on an untouched save while an
+        // explicit whitespace-only retarget (stripping padding off
+        // " mysession " → "mysession" — a distinct target under
+        // CanonicalTargetSession, which a trimmed-only comparison would drop)
+        // still rides the patch with the submit-trimmed value.
         // `host` is patched only when CHANGED (undefined drops out of the JSON): an
         // unrelated edit must not re-validate, and fail on, a host removed from the
         // list since the task was written.
@@ -3325,7 +3329,7 @@ function openEditTask(task: TaskData): void {
             prompt: input.prompt,
             cron_expr: patchedCronExpr(input.trigger, input.cron, task.cron_expr ?? ""),
             watch_cmd: patchedWatchCmd(input.trigger, input.watchCmd, task.watch_cmd ?? ""),
-            target_session: patchedTargetSession(input.targetSession, task.target_session ?? ""),
+            target_session: patchedTargetSession(input.targetSessionRaw ?? input.targetSession, task.target_session ?? ""),
             on_complete: value.on_complete ?? "",
             max_concurrent_runs: value.max_concurrent_runs ?? 0,
             host: (input.host ?? "") !== (task.host ?? "") ? input.host ?? "" : undefined,

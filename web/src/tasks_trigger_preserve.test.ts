@@ -70,33 +70,45 @@ test("patchedWatchCmd: shedding the watch trigger clears it only when it was set
   assert.equal(patchedWatchCmd("cron", "", ""), undefined);
 });
 
-// `target_session` follows the same changed-gate rule the trigger fields got.
-// The form seeds the field VERBATIM from the stored value but submit trims, so
-// an untouched re-save on a padded stored target (" mysession ") would feed the
+// `target_session` follows the same changed-gate rule the trigger fields got,
+// but with a RAW byte comparison rather than a trimmed one. The form seeds the
+// field VERBATIM from the stored value but submit trims, so an untouched re-save
+// on a padded stored target (" mysession ") would otherwise feed the
 // trimmed-submitter ("mysession") in unconditionally — the daemon stores the
 // raw bytes and compares byte-wise for its retarget heuristic
 // (CanonicalTargetSession preserves non-blank values verbatim), rewriting the
 // stored bytes (silently redirecting the next fire to the trimmed title — which
 // then misses the original session) AND resetting TargetLostRefusals on a no-op
-// (#8150). The helper compares trimmed-to-trimmed so a padded stored value
-// round-trips intact while a genuine retarget still rides the patch, exactly
-// like patchedWatchCmd above.
-test("patchedTargetSession: an untouched padded target is left alone (undefined)", () => {
-  // Stored with surrounding whitespace (a deliberately first-class state — CLI
-  // and TUI ship it verbatim, and TestPaddedTargetSessionSurvivesWriteVerbatim
-  // pins it as a legal, distinct session); submit trims, but a no-op save must
-  // not rewrite the stored bytes.
-  assert.equal(patchedTargetSession("mysession", " mysession "), undefined);
-  assert.equal(patchedTargetSession("mysession", "  mysession  "), undefined);
-  assert.equal(patchedTargetSession("  mysession  ", " mysession "), undefined);
-  // Canonical self is also unchanged.
+// (#8150). The helper compares the field's RAW (untrimmed) form value to the
+// stored bytes: a byte-equal value is a true no-op (omit the key), while any
+// byte-difference — including an explicit whitespace-only retarget that a
+// trimmed comparison would wrongly collapse to equal — rides the patch with the
+// submit-trimmed value.
+test("patchedTargetSession: an untouched target is left alone (undefined)", () => {
+  // The field is seeded VERBATIM, so an untouched save leaves the raw form value
+  // byte-equal to the stored bytes — even when the stored target carries
+  // surrounding whitespace (a deliberately first-class state — CLI and TUI ship
+  // it verbatim, and TestPaddedTargetSessionSurvivesWriteVerbatim pins it as a
+  // legal, distinct session). Submit trims, but a byte-equal raw value is a true
+  // no-op: omit the key so the daemon leaves the stored bytes AND
+  // TargetLostRefusals alone (#8150). A touch that lands back on the stored
+  // value is byte-equal too, so it is also a no-op.
+  assert.equal(patchedTargetSession(" mysession ", " mysession "), undefined);
+  assert.equal(patchedTargetSession("  mysession  ", "  mysession  "), undefined);
   assert.equal(patchedTargetSession("mysession", "mysession"), undefined);
-  // Both empty (or all-whitespace) -> no-op: an all-whitespace stored value
-  // canonicalizes to "" on the daemon side (CanonicalTargetSession), so an empty
-  // submit is semantically the same target (no target at all).
   assert.equal(patchedTargetSession("", ""), undefined);
-  assert.equal(patchedTargetSession("", "   "), undefined);
   assert.equal(patchedTargetSession("   ", "   "), undefined);
+});
+
+test("patchedTargetSession: an explicit whitespace retarget rides the patch", () => {
+  // The case the review flagged: a task aimed at " mysession " whose operator
+  // deliberately strips the padding to retarget onto "mysession". These are
+  // DISTINCT targets under task.CanonicalTargetSession (non-blank values are
+  // preserved byte-for-byte), so a trimmed-only comparison would collapse them
+  // onto an untouched no-op and silently drop the retarget. The raw byte
+  // comparison sees the difference and ships the submit-trimmed value.
+  assert.equal(patchedTargetSession("mysession", " mysession "), "mysession");
+  assert.equal(patchedTargetSession(" mysession ", "mysession"), "mysession");
 });
 
 test("patchedTargetSession: a genuinely changed target rides the patch", () => {
@@ -108,4 +120,7 @@ test("patchedTargetSession: a genuinely changed target rides the patch", () => {
   // Clearing an existing target (stored nonempty, submit empty) emits "".
   assert.equal(patchedTargetSession("", "mysession"), "");
   assert.equal(patchedTargetSession("", " mysession "), "");
+  // An all-whitespace stored value canonicalizes to "" (CanonicalTargetSession),
+  // so clearing it lands on the same canonical target — harmless to send.
+  assert.equal(patchedTargetSession("", "   "), "");
 });
