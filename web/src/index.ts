@@ -717,11 +717,14 @@ function resolveRoute(): void {
       if (session.worktree?.repo_path) switchProject(session.worktree.repo_path);
       store.set({ statusFilter: withKind(durableFilter, operatorKind(session), true) });
       openFromRail(session.id);
-      // Track the target so applySessions can hold its repo scoped for the visit
-      // (visitedRoot) when the target is archived and its repo is archived-only.
-      // applySessions clears visitId for any non-archived selection, so a live
-      // target — whose repo is already a project — is never held by this.
-      visitId = session.id;
+      // Track the target ONLY when it is already archived at route resolution: the
+      // hold exists to defeat the #1735 archived-only demotion for an archived-row
+      // visit, and a live target's repo is already a project. Gating here closes the
+      // window between this assignment and the next applySessions commit — without
+      // it, a live visit (track set, applySessions not yet run) would become a held
+      // archived visit if another client archived the target before the next commit,
+      // bypassing the demotion the delete flow needs (#1735).
+      visitId = isArchived(session) ? session.id : null;
     } else if (lookup && route) {
       void resolveArchivedRoute(route.session, createSelectionIntent.snapshot());
     } else if (projectRoute) {
@@ -3087,12 +3090,23 @@ const tasksRefetcher = createFencedRefetcher({
     // task-only project appears once its tasks load, and drops when its last task
     // is removed (if it also has no live sessions). This is what makes a task-only
     // repo reachable in the switcher and its tasks scoped to it.
+    const sessions = store.get().sessions;
+    // An active deep-link visit to an ARCHIVED session must survive a background
+    // task reconciliation: passing the visited repo as visitedRoot (parallel to
+    // applySessions) keeps the scope on it, so an unrelated task.* event in another
+    // repo does not demote a held visit before the next session commit can recover
+    // it. Without this, reconcileProject would switch the scope off /visit-repo and
+    // applySessions' scope-drop would clear the visited selection and its URL.
+    const visited = visitId && store.get().selectedId === visitId
+      ? sessions.find((s) => s.id === visitId && isArchived(s))
+      : null;
     const selectedProject = reconcileProject(
-      store.get().sessions,
+      sessions,
       tasks,
       loadProjectChoice(),
       store.get().selectedProject,
       projectRoots(store.get().registeredProjects),
+      visited?.worktree?.repo_path ?? null,
     );
     store.set({ tasks, selectedProject, tasksError: "" });
   },
@@ -3165,12 +3179,21 @@ function commitRegisteredProjects(projects: RegisteredProject[]): void {
       projectColorRegistrations.delete(root);
     }
   }
+  const sessions = store.get().sessions;
+  // An active deep-link visit's repo must stay scoped across a registry read too
+  // (parallel to applySessions' visitedRoot): without this, registering a nearby
+  // project would demote a held archived-only visit before the next session commit
+  // recovers it.
+  const visited = visitId && store.get().selectedId === visitId
+    ? sessions.find((s) => s.id === visitId && isArchived(s))
+    : null;
   const selectedProject = reconcileProject(
-    store.get().sessions,
+    sessions,
     store.get().tasks,
     loadProjectChoice(),
     store.get().selectedProject,
     projectRoots(projects),
+    visited?.worktree?.repo_path ?? null,
   );
   store.set({ registeredProjects: projects, selectedProject, projectsError: "" });
 }

@@ -13,7 +13,7 @@ import {
   withKind,
   type StatusFilter,
 } from "./filter.js";
-import { operatorKind, type OperatorKind } from "./status.js";
+import { isArchived, operatorKind, type OperatorKind } from "./status.js";
 import { Liveness, type SessionData } from "./types.js";
 
 // Pins the deep-link filter-reveal fix in resolveRoute() (web/src/index.ts).
@@ -144,6 +144,7 @@ function stage(initial: Partial<StoreState> = {}): Stage {
     parseProjectRoute,
     withKind,
     operatorKind,
+    isArchived,
     defaultFilter,
     persistFilter,
     // resolveRoute reads/writes this module-level flag.
