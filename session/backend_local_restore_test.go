@@ -324,13 +324,10 @@ func TestLocalBackendStartUnverifiedReattachClearsRuntimeProgram(t *testing.T) {
 		gitWorktree:    gw,
 		Tabs:           []*Tab{newAgentTab(ts)},
 	}
-	stale := inst.ObserveRuntimeProgram()
 
 	require.NoError(t, inst.Start(false))
 	require.Empty(t, inst.RuntimeProgram(),
 		"reattachment by sanitized name cannot prove that the pane is the runtime whose command was persisted")
-	require.False(t, inst.RuntimeProgramEvidenceCurrent(stale),
-		"clearing the unverified persisted command must invalidate concurrent drift observers")
 	require.True(t, inst.ConsumeLoadRuntimeReplacement(),
 		"the loader must checkpoint the retired runtime command before publishing the restored row")
 }

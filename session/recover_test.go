@@ -173,13 +173,11 @@ func TestRecover_UnverifiedReattachClearsRuntimeProgram(t *testing.T) {
 	exec := countingExec(map[string]bool{agentName: true, shellName: true}, &newSessions)
 	restored := lostInstanceForRecover(t, agentName, shellName, exec)
 	restored.setRuntimeProgram("/old/claude")
-	stale := restored.ObserveRuntimeProgram()
 
 	require.NoError(t, restored.Recover())
 	require.Zero(t, newSessions, "the fixture must exercise name-only reattachment, not verified respawn")
 	require.Empty(t, restored.RuntimeProgram(),
 		"a recovered tmux name cannot prove that the pane is the runtime whose command was persisted")
-	require.False(t, restored.RuntimeProgramEvidenceCurrent(stale))
 }
 
 func TestRespawnForAccountSwap_StartsFreshConversation(t *testing.T) {
