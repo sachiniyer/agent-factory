@@ -147,8 +147,20 @@ func (s *TaskPane) renderListModeRows() (string, []int) {
 		// across detail lines rather than ellipsis-clipping the single row that
 		// holds it — a clipped tail reads as no explanation at all (#1973, the
 		// same rationale as the list notice below).
+		//
+		// The daemon persists that tail verbatim from script output and only
+		// byte-caps it, so an "errored:" status can carry raw CR, BEL, OSC and
+		// CSI bytes — including a sequence the cap cut mid-way (#2149 class).
+		// Reduce it to plain text before wrapping/rendering, the same as every
+		// sibling surface for daemon/agent-supplied text (sanitizeError,
+		// TerminalSafeText, sanitizeRowDiagnostic): an interior \r corrupts the
+		// modal's row geometry, BEL rings every frame, and an unterminated
+		// OSC/CSI inside this modal swallows the frame — or, via OSC 52,
+		// overwrites the clipboard. A terminal escape injection from a
+		// script-controlled field.
 		if strings.HasPrefix(tsk.LastRunStatus, "errored:") {
-			for _, line := range strings.Split(xansi.Wrap(tsk.LastRunStatus, detailWidth, ""), "\n") {
+			status := TerminalSafeText(tsk.LastRunStatus)
+			for _, line := range strings.Split(xansi.Wrap(status, detailWidth, ""), "\n") {
 				b.WriteString(erroredStyle.Render("      " + line))
 				b.WriteString("\n")
 			}
