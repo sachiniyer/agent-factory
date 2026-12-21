@@ -107,8 +107,10 @@ type TaskPane struct {
 	editPath textinput.Model
 	// Program selector state. editProgramOptions is the list of choices shown
 	// inline (index 0 is always the "use config default" entry, followed by
-	// tmux.SupportedPrograms). Per-task Program is restricted to the agent
-	// enum (#658); per-task paths-with-flags are out of scope.
+	// tmux.SupportedPrograms, optionally followed by a trailing keep option
+	// preserving a stored value the local binary does not recognize — see
+	// setProgramFromValue). Per-task Program is restricted to the agent enum
+	// (#658); per-task paths-with-flags are out of scope.
 	editProgramOptions []string
 	editProgramIdx     int
 	// Spawned-session lifecycle selector state (#2595). editOnCompleteOptions
@@ -355,33 +357,55 @@ func (s *TaskPane) EnterCreateMode(defaultPath string) {
 
 // setProgramFromValue initializes the selector state from a stored Program
 // string. An empty value selects "(use config default)"; a value matching a
-// SupportedPrograms entry pre-selects that canonical option; any non-enum
-// value (legacy task data from before #658) is treated as the default so
-// the user can re-pick a canonical option without losing edits to other
-// fields. Save-side validation rejects non-enum Program writes outright.
+// SupportedPrograms entry pre-selects that canonical option; any other value
+// is preserved verbatim as a trailing keep option so an untouched save
+// round-trips it unchanged.
+//
+// The keep option exists for client/daemon version skew: the daemon is
+// upgraded independently of its clients (docs/http-api.md), so a newer daemon
+// legitimately stores per-task agent values an older TUI binary's compile-time
+// SupportedPrograms list does not contain. Collapsing such a value to the
+// "Use config default" sentinel meant an untouched save silently rewrote it to
+// "" — durable loss of the task's explicit per-task agent assignment, with a
+// spurious program patch the daemon accepted (validation is skipped when the
+// merged value is empty). This mirrors the web UI's programChoices `keep`
+// choice (web/src/programs.ts): the daemon is the authority on what it
+// accepts, so a client that vetoed a value it merely does not recognize would
+// be the hardcoded-enum bug wearing a different hat. An untouched save now
+// emits no program patch at all (task.DiffTask sees the same value); the
+// daemon never validates a value the client does not recognize.
 func (s *TaskPane) setProgramFromValue(value string) {
-	opts := make([]string, 0, len(tmux.SupportedPrograms)+1)
+	opts := make([]string, 0, len(tmux.SupportedPrograms)+2)
 	opts = append(opts, programDefaultLabel)
 	opts = append(opts, tmux.SupportedPrograms...)
-	s.editProgramOptions = opts
 
 	trimmed := strings.TrimSpace(value)
 	if trimmed == "" {
+		s.editProgramOptions = opts
 		s.editProgramIdx = 0
 		return
 	}
 	for i, p := range tmux.SupportedPrograms {
 		if trimmed == p {
+			s.editProgramOptions = opts
 			s.editProgramIdx = i + 1
 			return
 		}
 	}
-	s.editProgramIdx = 0
+	// The stored value is not in the local binary's list. Append it as a
+	// trailing keep option and select it, so the selector faithfully displays
+	// and round-trips the daemon-valid value verbatim. Use the raw (untrimmed)
+	// value so an untouched save is byte-identical to the loaded original and
+	// task.DiffTask emits no patch.
+	opts = append(opts, value)
+	s.editProgramOptions = opts
+	s.editProgramIdx = len(opts) - 1
 }
 
 // programValue returns the Program string corresponding to the current
-// selector state: "" for the default option, or the canonical agent name
-// otherwise.
+// selector state: "" for the default option, a canonical agent name for a
+// SupportedPrograms entry, or the raw stored value verbatim for the keep
+// option (see setProgramFromValue).
 func (s *TaskPane) programValue() string {
 	if s.editProgramIdx <= 0 || s.editProgramIdx >= len(s.editProgramOptions) {
 		return ""
