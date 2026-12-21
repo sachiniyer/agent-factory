@@ -37,13 +37,17 @@ func (i *Instance) closeTabByID(tabID, gen string) error {
 		exists = false
 	}
 	if !exists {
-		absent := idx < 0 || idx >= len(i.Tabs) || i.Tabs[idx].ID != tabID
 		i.mu.Unlock()
-		if gen != "" && absent {
-			// A conditional close is the daemon's retry of an unconfirmed one. The
-			// row may be gone only because an earlier close removed it and then
+		if gen != "" {
+			// A conditional close is the daemon's retry of an unconfirmed one.
+			// The row may be gone — or held by a newer incarnation under the
+			// same id — only because an earlier close removed it and then
 			// failed its teardown, leaving a retained handle: "gone" is not the
-			// truth until that handle is spent (#6022).
+			// truth until that handle is spent (#6022). The settle targets
+			// handles by their own tmux session name, which
+			// uniqueTabTmuxNameReserving reserves against reuse, so a newer
+			// incarnation under the same id holds a different session and is
+			// never touched (#6030).
 			if err := i.settleRetainedTeardown(tabID); err != nil {
 				return err
 			}

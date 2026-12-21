@@ -159,6 +159,84 @@ func TestConditionalCloseSpendsRetainedTeardown(t *testing.T) {
 	require.ErrorIs(t, inst.CloseTabByIDIfGen("never-existed", "g"), ErrTabGone)
 }
 
+// A conditional close whose id is present but held by a NEWER incarnation (gen
+// mismatch) must still spend any retained teardown handle for that id before
+// answering "gone" (#6022). The gen-mismatch path fences the newer tab (exists
+// is forced false), but the retained handle names the OLD incarnation's own tmux
+// session, which uniqueTabTmuxNameReserving reserves against reuse — so the
+// settle kills it without touching the newer tab. Without the settle, the
+// daemon's ErrTabGone retires its durable retry record while the old tmux
+// session (and any command in it) leaks forever.
+func TestConditionalCloseSettlesRetainedTeardownOnGenMismatch(t *testing.T) {
+	const agentName = "af_genmismatch_agent"
+	oldSession := agentName + "__shell"   // old incarnation's tmux session (retained handle)
+	newSession := agentName + "__shell-2" // newer incarnation's tmux session (live tab)
+
+	t.Run("killable old session: settled and retired", func(t *testing.T) {
+		mockExec, aliveFn, killCount := cleanupExec(
+			map[string]bool{agentName: true, oldSession: true, newSession: true},
+			nil)
+		pty := persistPtyFactory{t: t, cmdExec: mockExec}
+		prev := restoreTmuxSession
+		restoreTmuxSession = func(name, program string) *tmux.TmuxSession {
+			return tmux.NewTmuxSessionFromSanitizedNameWithDeps(name, program, pty, mockExec)
+		}
+		t.Cleanup(func() { restoreTmuxSession = prev })
+		t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
+
+		data := cleanupInstanceData(t, agentName, oldSession)
+		// The live roster holds a NEWER incarnation under the same id (gen2, own
+		// tmux session), while the retained handle names the OLD incarnation's
+		// session — the state the daemon's race produces.
+		data.Tabs[1] = TabData{ID: "tab-shell", Name: shellTabName, Kind: TabKindShell, TmuxName: newSession, Gen: "gen2"}
+		data.PendingTabCleanup = []TabCleanupData{{TabID: "tab-shell", TmuxName: oldSession}}
+		inst, err := FromInstanceData(data)
+		require.NoError(t, err)
+
+		killsBefore := killCount()
+		err = inst.CloseTabByIDIfGen("tab-shell", "gen1")
+		require.ErrorIs(t, err, ErrTabGone, "a gen mismatch answers 'gone' for the old incarnation")
+		assert.Greater(t, killCount(), killsBefore, "the gen-mismatch conditional close must settle the retained teardown (kill the old session)")
+		assert.False(t, aliveFn(oldSession), "the old incarnation's tmux session must be killed by the settle")
+		assert.True(t, aliveFn(newSession), "the newer incarnation's tmux session must be untouched (gen fence)")
+		assert.Empty(t, inst.PendingTabCleanup(), "the retained handle must be retired after the settle")
+
+		idx, still := inst.TabIndexByID("tab-shell")
+		require.True(t, still, "the newer incarnation must remain on the roster")
+		assert.Equal(t, "gen2", inst.Tabs[idx].gen)
+	})
+
+	t.Run("unkillable old session: not gone, handle retained", func(t *testing.T) {
+		mockExec, aliveFn, _ := cleanupExec(
+			map[string]bool{agentName: true, oldSession: true, newSession: true},
+			map[string]bool{oldSession: true}) // old session refuses to die
+		pty := persistPtyFactory{t: t, cmdExec: mockExec}
+		prev := restoreTmuxSession
+		restoreTmuxSession = func(name, program string) *tmux.TmuxSession {
+			return tmux.NewTmuxSessionFromSanitizedNameWithDeps(name, program, pty, mockExec)
+		}
+		t.Cleanup(func() { restoreTmuxSession = prev })
+		t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
+
+		data := cleanupInstanceData(t, agentName, oldSession)
+		data.Tabs[1] = TabData{ID: "tab-shell", Name: shellTabName, Kind: TabKindShell, TmuxName: newSession, Gen: "gen2"}
+		data.PendingTabCleanup = []TabCleanupData{{TabID: "tab-shell", TmuxName: oldSession}}
+		inst, err := FromInstanceData(data)
+		require.NoError(t, err)
+
+		err = inst.CloseTabByIDIfGen("tab-shell", "gen1")
+		require.Error(t, err)
+		assert.NotErrorIs(t, err, ErrTabGone, "an unconfirmed teardown is not 'gone' — the daemon must keep retrying")
+		assert.True(t, aliveFn(oldSession), "the unkillable old session must remain alive")
+		assert.True(t, aliveFn(newSession), "the newer incarnation's session must be untouched")
+		assert.Len(t, inst.PendingTabCleanup(), 1, "the retained handle must survive an unconfirmed settle so the next retry can spend it")
+
+		idx, still := inst.TabIndexByID("tab-shell")
+		require.True(t, still)
+		assert.Equal(t, "gen2", inst.Tabs[idx].gen)
+	})
+}
+
 // A retry of a request shape that has an intent never mints a new id, even when
 // every matching intent is already being retried: it joins that attempt, so the
 // command cannot run a second time (#6030, property 1).
