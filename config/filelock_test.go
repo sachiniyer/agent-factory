@@ -65,8 +65,8 @@ func TestAtomicWriteFileCreatesDir(t *testing.T) {
 // TestAtomicWriteFileSucceedsEvenIfDirSyncWouldFail locks in the post-rename
 // contract for #608: once os.Rename has placed the data on disk, AtomicWriteFile
 // must return nil. The parent-directory fsync is best-effort for crash
-// durability and must not turn into a returned error -- callers (api/tasks.go,
-// daemon/control.go) treat any error as "data was not persisted" and roll back.
+// durability and must not turn into a returned error -- callers (task/store.go,
+// session/storage.go) treat any error as "data was not persisted" and roll back.
 //
 // The function as-written makes injecting a real dir-sync failure require
 // either a func var seam or an OS-specific hack; both were considered worse
