@@ -11,7 +11,7 @@ import (
 
 // repoGoneCleanupRetainedTrees is the seam both cleanup paths run inside a
 // deadline-bound worker: this file's repo-gone goroutine, and the plain kill's
-// spawned worker in worktree_ops.go (#7928). Production always uses the real
+// spawned worker in worktree_cleanup.go (#7928). Production always uses the real
 // loop; tests substitute it to place a controlled stall inside the worker.
 var repoGoneCleanupRetainedTrees = func(worktree *GitWorktree) error {
 	return worktree.cleanupRetainedArchiveTrees()

@@ -45,7 +45,7 @@ func (g *GitWorktree) CleanupRegisteredOnly() (CleanupState, error) {
 //
 // The refusal is scoped to the GATE: which outcomes latch the run unknown
 // stays exactly as on master (verdict errors and the run.git deadline latch,
-// nothing else — registered() in worktree_ops.go). A failed probe that is not
+// nothing else — registered() below). A failed probe that is not
 // in master's latch set refuses the delete while the run still reports the
 // state master reports — Settled (master's stub-row run even returned a nil
 // error: it deleted silently) — so the record drops the way #478's

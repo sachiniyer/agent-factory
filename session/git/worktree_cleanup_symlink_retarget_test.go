@@ -14,7 +14,7 @@ import (
 )
 
 // These tests pin the symlinked-ancestor retarget fix for the kill path's
-// registration probe (session/git/worktree_ops.go:registered,
+// registration probe (session/git/worktree_cleanup_modes.go:registered,
 // session/git/worktree_remove.go:worktreeListed) and the factory reset's twin
 // (worktreeRegisteredIn). The probe used to compare git's frozen (canonicalized
 // at `worktree add` time) registration spelling against the session record's
