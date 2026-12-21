@@ -36,7 +36,7 @@ reading markdown.
 
 - A proposal has no status (draft, accepted, implemented). `af proposal list`
   sorts by the last edit.
-- The TUI does not get an editor. The Docs tab is web only.
+- The TUI does not get an editor.
 - No real-time co-editing between two humans. There is no CRDT.
 - The files are not in the project's git history. A later
   `af proposal export` can copy them into the repo.

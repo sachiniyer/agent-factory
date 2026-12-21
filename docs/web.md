@@ -914,5 +914,5 @@ af sessions tab-create my-session --kind docs --proposal auth-rework
   close the tab or the page first, the doc saves with the markers in it, so no
   edit is lost and the agent sees both sides.
 
-The editor loads the first time a Proposal tab opens. In the **TUI** a Proposal tab
-shows a placeholder.
+The editor loads the first time a Proposal tab opens. In the **TUI**, `Enter`/`o`
+on a Proposal tab opens its docs read-only.
