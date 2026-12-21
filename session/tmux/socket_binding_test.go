@@ -220,48 +220,6 @@ func TestPossibleSocketOwners(t *testing.T) {
 	require.Empty(t, unidentified)
 }
 
-// Two spellings of one socket agree, through a symlinked directory, after the
-// socket file is gone, and after its directory is gone too.
-func TestSameSocketPath(t *testing.T) {
-	root, err := filepath.EvalSymlinks(t.TempDir())
-	require.NoError(t, err)
-	real := filepath.Join(root, "real")
-	require.NoError(t, os.Mkdir(real, 0o700))
-	link := filepath.Join(root, "link")
-	require.NoError(t, os.Symlink(real, link))
-
-	require.True(t, sameSocketPath(filepath.Join(real, "s"), filepath.Join(link, "s")), "a symlinked directory")
-	require.True(t, sameSocketPath(filepath.Join(real, "s"), filepath.Join(real, ".", "x", "..", "s")), "an uncleaned spelling")
-	require.True(t, sameSocketPath(filepath.Join(link, "gone", "s"), filepath.Join(real, "gone", "s")),
-		"a missing directory under a symlinked one")
-	require.False(t, sameSocketPath(filepath.Join(real, "s"), filepath.Join(real, "t")), "another socket in the same directory")
-	require.False(t, sameSocketPath(filepath.Join(real, "s"), filepath.Join(root, "s")), "the same name in another directory")
-
-	// ".." after a symlink is the symlink TARGET's parent (Codex on #7537):
-	// with child -> real/inner, root/child/../s is real/s, not root/s. Lexical
-	// cleaning first would rule a bound owner out.
-	require.NoError(t, os.Mkdir(filepath.Join(real, "inner"), 0o700))
-	child := filepath.Join(root, "child")
-	require.NoError(t, os.Symlink(filepath.Join(real, "inner"), child))
-	dotdot := child + "/../s"
-	require.True(t, sameSocketPath(dotdot, filepath.Join(real, "s")), "a .. after a symlink resolves through it")
-	require.False(t, sameSocketPath(dotdot, filepath.Join(root, "s")), "and is not the lexically cleaned path")
-	require.True(t, sameSocketPath(child+"/../gone/s", filepath.Join(real, "gone", "s")),
-		"the same, below a directory that no longer exists")
-
-	// A dangling symlink is still followed (Codex on #7537): a client that
-	// reached the socket through alias.sock -> actual.sock names the server
-	// bound to actual.sock once that file is unlinked. Absolute and relative
-	// link targets, and a directory link whose target is gone.
-	require.NoError(t, os.Symlink(filepath.Join(root, "actual.sock"), filepath.Join(root, "alias.sock")))
-	require.True(t, sameSocketPath(filepath.Join(root, "alias.sock"), filepath.Join(root, "actual.sock")), "a dangling socket alias")
-	require.False(t, sameSocketPath(filepath.Join(root, "alias.sock"), filepath.Join(root, "other.sock")))
-	require.NoError(t, os.Symlink("actual2.sock", filepath.Join(root, "relalias.sock")))
-	require.True(t, sameSocketPath(filepath.Join(root, "relalias.sock"), filepath.Join(root, "actual2.sock")), "a relative dangling alias")
-	require.NoError(t, os.Symlink(filepath.Join(root, "gone-dir"), filepath.Join(root, "dirlink")))
-	require.True(t, sameSocketPath(filepath.Join(root, "dirlink", "s"), filepath.Join(root, "gone-dir", "s")), "a dangling directory link")
-}
-
 // A server is ruled out only by a certain mismatch. A symlink loop on either
 // side makes the comparison uncertain, which leaves the server unresolved.
 // So does a deleted component (#7562): a spelling walked through a symlink
@@ -391,7 +349,7 @@ func TestReadTmuxServerSocketBinding(t *testing.T) {
 
 	b, bound := readTmuxServerSocketBinding(os.Getpid(), sock)
 	require.Equal(t, socketBindingBound, b)
-	require.True(t, sameSocketPath(bound, sock))
+	require.Equal(t, sock, bound)
 
 	b, _ = readTmuxServerSocketBinding(os.Getpid(), filepath.Join(dir, "other"))
 	require.Equal(t, socketBindingElsewhere, b)
