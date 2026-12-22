@@ -196,6 +196,10 @@ func deliverTaskPromptRun(t *task.Task, prompt string, deferWhileAttached bool, 
 		// attached to the target so it never pastes into and submits the user's
 		// in-progress input (#1586). The caller decides how a hold is handled.
 		DeferWhileAttached: deferWhileAttached,
+		// Mail mode stores the prompt as af mail from task:<id> instead of
+		// typing it (daemon/task_mail.go); prompt — the default — types.
+		Deliver:     t.DeliveryMode(),
+		MailSubject: task.MailSubject(*t),
 	})
 	if err != nil {
 		// A committed auto-create is a durable mutation, not a clean delivery
@@ -219,6 +223,16 @@ func deliverTaskPromptRun(t *task.Task, prompt string, deferWhileAttached bool, 
 			return "", false, err
 		}
 		wrapped := fmt.Errorf("failed to deliver prompt to target session %q: %w", target, err)
+		// A watch event's refusal re-queues for replay rather than failing a
+		// run, so the row would otherwise never say the mail was refused —
+		// the body bound and the unhandled cap must fail visibly, not hide
+		// behind a replay (cron records its errored run in RunTask's defer).
+		if t.IsWatch() && isTaskMailRefusal(err) {
+			now := nowFunc()
+			if _, serr := updateWatchTaskStatus(t.ID, &now, "errored: "+err.Error(), target); serr != nil {
+				log.ErrorLog.Printf("task %s: failed to record the mail refusal: %v", t.ID, serr)
+			}
+		}
 		// A refusal because the target is Lost or Dead counts toward the task's
 		// consecutive-refusal run (#8150): the recording lives on the row, so it
 		// survives a daemon restart, and crossing the threshold stamps
@@ -287,6 +301,13 @@ func deliverTaskPromptRun(t *task.Task, prompt string, deferWhileAttached bool, 
 	// here, at the status write's owner, rather than "started" — the same
 	// verdict the create-per-run branch already reports. Without this a
 	// provably-undelivered auto-created run reads as healthy.
+	if status == TaskStatusMailed {
+		if mark, ok := taskParkedDeliveries.end(t.ID); ok {
+			log.InfoLog.Printf("task %s: parked delivery to target session %q ended (%s)", t.ID, mark.target, status)
+		}
+		log.InfoLog.Printf("task %s mailed its prompt to target session %q", t.ID, target)
+		return status, false, nil
+	}
 	if result.sessionID != "" && result.lastPromptDeliveryStatus == session.PromptNotDelivered {
 		log.InfoLog.Printf("task %s auto-created target session %q but its prompt provably did not land", t.ID, target)
 		return taskStatusErroredPromptUndelivered, false, nil

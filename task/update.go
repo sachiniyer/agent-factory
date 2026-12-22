@@ -48,6 +48,10 @@ type TaskUpdate struct {
 	// BACK to, and a plain string could not tell "revert to keep" from "leave it
 	// alone".
 	OnComplete *string `json:"on_complete,omitempty"`
+	// Deliver patches the delivery mode (task/deliver.go). A pointer so
+	// "prompt" — the revert to the default — is distinguishable from "leave
+	// it alone".
+	Deliver *string `json:"deliver,omitempty"`
 	// Host patches the listed host sessions are placed on (#5571 W6.3). A pointer
 	// so "" (clear the pick) is distinguishable from "leave it alone".
 	Host        *string `json:"host,omitempty"`
@@ -85,7 +89,7 @@ func (u *TaskUpdate) GobDecode(data []byte) error {
 func (u TaskUpdate) IsEmpty() bool {
 	return u.Name == nil && u.Prompt == nil && u.CronExpr == nil &&
 		u.WatchCmd == nil && u.TargetSession == nil && u.MaxConcurrentRuns == nil &&
-		u.OnComplete == nil && u.Host == nil &&
+		u.OnComplete == nil && u.Deliver == nil && u.Host == nil &&
 		u.ProjectPath == nil && u.Program == nil && u.Enabled == nil
 }
 
@@ -118,6 +122,9 @@ func (u TaskUpdate) apply(t Task) Task {
 	}
 	if u.OnComplete != nil {
 		t.OnComplete = *u.OnComplete
+	}
+	if u.Deliver != nil {
+		t.Deliver = *u.Deliver
 	}
 	if u.Host != nil {
 		t.Host = strings.TrimSpace(*u.Host)
@@ -164,6 +171,11 @@ func (u TaskUpdate) apply(t Task) Task {
 		t.TargetLostRefusals = 0
 	}
 	t.canonicalizeOnComplete()
+	// No clearInapplicable rule for Deliver: a mail task whose target is
+	// cleared is refused by ValidateTrigger rather than silently reverted to
+	// pasting, because "prompt" would start typing into sessions the operator
+	// chose to reach only through the mailbox.
+	t.canonicalizeDeliver()
 	// Drop a cap the merged record can no longer carry, unless this patch set it
 	// explicitly (#1892). A partial patch that only moves the trigger or the
 	// delivery mode — which is every non-CLI writer, since DiffTask sends just the
@@ -232,6 +244,9 @@ func DiffTask(old, cur Task) TaskUpdate {
 	// the moment a surface starts editing it.
 	if cur.OnComplete != old.OnComplete {
 		u.OnComplete = &cur.OnComplete
+	}
+	if cur.Deliver != old.Deliver {
+		u.Deliver = &cur.Deliver
 	}
 	if cur.Host != old.Host {
 		u.Host = &cur.Host
@@ -416,6 +431,9 @@ func UpdateTaskChecked(id string, update TaskUpdate, expect ProjectExpectation, 
 				// row, since the triggering write canonicalizes the on-disk value.
 				if CanonicalOnComplete(existing.OnComplete) == CanonicalOnComplete(merged.OnComplete) && existing.OnComplete != merged.OnComplete {
 					appendAudit(&merged, ActorDaemonUpgrade, AuditUpdated, []string{"on_complete"}, nowFn())
+				}
+				if CanonicalDeliver(existing.Deliver) == CanonicalDeliver(merged.Deliver) && existing.Deliver != merged.Deliver {
+					appendAudit(&merged, ActorDaemonUpgrade, AuditUpdated, []string{"deliver"}, nowFn())
 				}
 				if CanonicalTargetSession(existing.TargetSession) == CanonicalTargetSession(merged.TargetSession) && existing.TargetSession != merged.TargetSession {
 					appendAudit(&merged, ActorDaemonUpgrade, AuditUpdated, []string{"target_session"}, nowFn())

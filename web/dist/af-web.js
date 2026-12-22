@@ -7101,7 +7101,7 @@ function isMutationOutcomeUncertain(e) {
   return isMutationCommittedError(e) || !(e instanceof ApiError) || !e.daemonRejected;
 }
 var CLIENT_VERSION_HEADER = "X-AF-Client-Version";
-var CLIENT_VERSION = "2182aaa697a1";
+var CLIENT_VERSION = "bde546459262";
 async function af(method, body, token2, signal) {
   const headers = {
     "Content-Type": "application/json",
@@ -18335,6 +18335,7 @@ function buildTask(input) {
     watch_cmd: input.trigger === "watch" ? input.watchCmd : "",
     target_session: input.targetSession,
     on_complete: input.targetSession.trim() ? "" : input.onComplete ?? "",
+    deliver: input.deliver ?? "",
     max_concurrent_runs: (
       // Same shape gate as on_complete above: a cap the task cannot carry is
       // stored as 0 (unlimited), never a value ValidateTrigger refuses (#4180).
@@ -18346,6 +18347,12 @@ function buildTask(input) {
     enabled: true,
     created_at: (/* @__PURE__ */ new Date()).toISOString()
   };
+}
+function deliverHint(value) {
+  return value === "mail" ? "Stores the prompt as af mail; the session is told to run af mail check once it is idle." : "Types the prompt into the target session.";
+}
+function deliverRefusal(deliver, targetSession) {
+  return deliver === "mail" && targetSession.trim() === "" ? "Mail delivery needs a target session." : null;
 }
 function onCompleteUnavailableReason(targetSession) {
   return targetSession.trim() ? "Target session will be reused." : null;
@@ -18679,6 +18686,9 @@ var TasksPane = class {
         h("span", { class: "af-task-target" }, icon("arrow-right"), t.target_session),
         " \xB7 "
       );
+      if (t.deliver === "mail") {
+        metaParts.push(h("span", { class: "af-task-deliver" }, "by mail"), " \xB7 ");
+      }
     }
     metaParts.push(lastRunSummary(t));
     const meta = h("div", { class: "af-task-meta" }, ...metaParts);
@@ -19109,6 +19119,23 @@ function taskFormModal(opts) {
     onCompleteReason.textContent = reason ?? "";
   };
   targetInput.addEventListener("input", syncOnComplete);
+  const deliverSelect = h(
+    "select",
+    { class: "af-input" },
+    h("option", { value: "" }, "Type into the session"),
+    h("option", { value: "mail" }, "Send as af mail")
+  );
+  deliverSelect.setAttribute("aria-label", "Delivery");
+  const deliverHintEl = h("span", { class: "af-modal-hint", id: "af-task-deliver-hint" });
+  deliverSelect.setAttribute("aria-describedby", deliverHintEl.id);
+  const deliverField = field("Delivery", deliverSelect);
+  deliverField.append(deliverHintEl);
+  const syncDeliver = () => {
+    deliverField.hidden = targetInput.value.trim() === "" && deliverSelect.value !== "mail";
+    deliverHintEl.textContent = deliverHint(deliverSelect.value);
+  };
+  targetInput.addEventListener("input", syncDeliver);
+  deliverSelect.addEventListener("change", syncDeliver);
   const capInput = h("input", { type: "text", inputMode: "numeric", class: "af-input", placeholder: "0 \xB7 unlimited", autocomplete: "off" });
   capInput.setAttribute("aria-label", "Max concurrent runs");
   const capField = field("Max concurrent runs", capInput);
@@ -19233,12 +19260,14 @@ function taskFormModal(opts) {
     syncTriggerFields();
     promptArea.value = s.prompt ?? "";
     targetInput.value = s.target_session ?? "";
+    deliverSelect.value = s.deliver === "mail" ? "mail" : "";
     capInput.value = s.max_concurrent_runs ? String(s.max_concurrent_runs) : "";
     programSelect.value = s.program ?? "";
   }
   loadProgramsFor(projectSelect.value);
   loadHostsFor(projectSelect.value);
   syncOnComplete();
+  syncDeliver();
   syncCap();
   body.append(
     field("Name", nameInput),
@@ -19249,6 +19278,7 @@ function taskFormModal(opts) {
     noTriggerField,
     field("Prompt", promptArea),
     field("Target session", targetInput),
+    deliverField,
     onCompleteField,
     onCompleteReasonField,
     capField,
@@ -19293,6 +19323,11 @@ function taskFormModal(opts) {
       }
       maxConcurrentRuns = parsed;
     }
+    const deliverErr = deliverRefusal(deliverSelect.value, targetInput.value);
+    if (deliverErr !== null) {
+      handle.setError(deliverErr);
+      return;
+    }
     handle.setError(null);
     opts.onSubmit({
       name,
@@ -19308,6 +19343,7 @@ function taskFormModal(opts) {
       // buildTask / the add flow ignore this field.
       targetSessionRaw: targetInput.value,
       onComplete: onCompleteSelect.value,
+      deliver: deliverSelect.value,
       maxConcurrentRuns,
       host: hostSelect.value,
       program: programSelect.value
@@ -24635,6 +24671,7 @@ function openEditTask(task) {
             watch_cmd: patchedWatchCmd(input.trigger, input.watchCmd, task.watch_cmd ?? ""),
             target_session: patchedTargetSession(input.targetSessionRaw ?? input.targetSession, task.target_session ?? ""),
             on_complete: value.on_complete ?? "",
+            deliver: (value.deliver ?? "") !== (task.deliver ?? "") ? value.deliver ?? "" : void 0,
             max_concurrent_runs: value.max_concurrent_runs ?? 0,
             host: (input.host ?? "") !== (task.host ?? "") ? input.host ?? "" : void 0,
             project_path: input.projectPath,

@@ -62,6 +62,11 @@ func (s *TaskPane) validateForm() (string, int) {
 	// inapplicable buffer never reaches this check — and an applicable one is
 	// parsed by the same rule the web form uses (task.ParseCapInput, pinned by
 	// the shared vectors in task/testdata/cap_vectors.json).
+	// Mail needs a session to wait in (task.validateDeliver): refused here
+	// rather than silently reverted to typing.
+	if s.editDeliverMail && task.CanonicalTargetSession(s.editTarget.Value()) == "" {
+		return "mail delivery needs a target session — name one, or switch back to prompt", taskFocusDeliver
+	}
 	if s.capApplies() {
 		if _, ok := task.ParseCapInput(s.editMaxRuns.Value()); !ok {
 			return "max runs must be a non-negative integer", taskFocusMaxRuns
@@ -255,6 +260,7 @@ func (s *TaskPane) handleEditMode(msg tea.KeyMsg) bool {
 			s.tasks[s.selectedIdx].WatchCmd = watch
 			s.tasks[s.selectedIdx].TargetSession = target
 			s.tasks[s.selectedIdx].OnComplete = s.onCompleteValue()
+			s.tasks[s.selectedIdx].Deliver = s.deliverValue()
 			s.tasks[s.selectedIdx].MaxConcurrentRuns = s.capValue()
 			s.tasks[s.selectedIdx].Host = host
 			s.tasks[s.selectedIdx].ProjectPath = absPath
@@ -281,6 +287,11 @@ func (s *TaskPane) handleEditMode(msg tea.KeyMsg) bool {
 			s.editPrompt, _ = s.editPrompt.Update(msg)
 		case taskFocusTarget:
 			s.editTarget, _ = s.editTarget.Update(msg)
+		case taskFocusDeliver:
+			switch msg.String() {
+			case "up", "k", "left", "h", "down", "j", "right", "l", " ":
+				s.editDeliverMail = !s.editDeliverMail
+			}
 		case taskFocusOnComplete:
 			s.handleOnCompleteKey(msg)
 		case taskFocusMaxRuns:
@@ -541,6 +552,12 @@ func (s *TaskPane) renderEditMode() string {
 	b.WriteString(s.editTarget.View())
 	b.WriteString("\n")
 	markEnd(taskFocusTarget)
+	markStart(taskFocusDeliver)
+	b.WriteString(label("Deliver:"))
+	b.WriteString(s.renderDeliverSelector())
+	b.WriteString("\n")
+	b.WriteString(fieldErr(taskFocusDeliver))
+	markEnd(taskFocusDeliver)
 	markStart(taskFocusOnComplete)
 	b.WriteString(label("On done:"))
 	b.WriteString(s.renderOnCompleteSelector())
@@ -782,6 +799,27 @@ func (s *TaskPane) renderTriggerSelector() string {
 		out += hintStyle.Render("   ←/→ switch")
 	}
 	return out
+}
+
+// renderDeliverSelector renders the delivery-mode toggle in the selector
+// shape: the current mode, with ←/→ switching when focused.
+func (s *TaskPane) renderDeliverSelector() string {
+	t := CurrentTheme()
+	hintStyle := DialogHintStyle()
+	value := task.DeliverPrompt
+	if s.editDeliverMail {
+		value = task.DeliverMail
+	}
+	if s.focusIndex != taskFocusDeliver {
+		return lipgloss.NewStyle().Foreground(t.Ink).Render(value)
+	}
+	selectedStyle := lipgloss.NewStyle().Bold(true).Background(t.SurfaceRaised).Foreground(t.Ink)
+	picker := SelectionMarker("◂ ") + selectedStyle.Render(value) + SelectionMarker(" ▸")
+	hint := "←/→ " + task.DeliverHint(value)
+	if s.width > 0 && taskLabelWidth+lipgloss.Width(picker)+3+lipgloss.Width(hint) > s.width {
+		return picker + "\n" + strings.Repeat(" ", taskLabelWidth) + hintStyle.Render(s.wrapFieldText(hint))
+	}
+	return picker + hintStyle.Render("   "+hint)
 }
 
 // renderOnCompleteSelector renders the spawned-session lifecycle choice on one

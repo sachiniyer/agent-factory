@@ -128,6 +128,7 @@ var (
 	taskAddMaxConcurrentRunsFlag int
 	taskAddOnCompleteFlag        string
 	taskAddHostFlag              string
+	taskAddDeliverFlag           string
 	taskAddProgramFlag           string
 )
 
@@ -218,6 +219,7 @@ var tasksAddCmd = &cobra.Command{
 			TargetSession:     taskAddTargetSessionFlag,
 			MaxConcurrentRuns: taskAddMaxConcurrentRunsFlag,
 			OnComplete:        taskAddOnCompleteFlag,
+			Deliver:           taskAddDeliverFlag,
 			Host:              strings.TrimSpace(taskAddHostFlag),
 			ProjectPath:       projectPath,
 			Program:           program,
@@ -236,6 +238,13 @@ var tasksAddCmd = &cobra.Command{
 		// backend. The daemon's store refuses a name outside the global host list.
 		if s.Host != "" {
 			if err := requireHostPickOn(hostPickOnTask, s.Host); err != nil {
+				return jsonError(err)
+			}
+		}
+		// Same rule for mail delivery: an older daemon would drop the mode and
+		// every run would keep typing into the session.
+		if s.DeliversMail() {
+			if err := requireTaskDeliverMail(); err != nil {
 				return jsonError(err)
 			}
 		}
@@ -428,6 +437,7 @@ var (
 	taskUpdateMaxConcurrentRunsFlag int
 	taskUpdateOnCompleteFlag        string
 	taskUpdateHostFlag              string
+	taskUpdateDeliverFlag           string
 	taskUpdateProjectPathFlag       string
 	taskUpdateEnabledFlag           string
 	taskUpdateProgramFlag           string
@@ -577,6 +587,16 @@ var tasksUpdateCmd = &cobra.Command{
 		// the two above do (#2595).
 		if cmd.Flags().Changed("on-complete") {
 			patch.OnComplete = strPtr(taskUpdateOnCompleteFlag)
+		}
+		// --deliver prompt is a meaningful value (revert to typing), so this
+		// gates on the flag being passed, like --on-complete.
+		if cmd.Flags().Changed("deliver") {
+			patch.Deliver = strPtr(taskUpdateDeliverFlag)
+			if task.CanonicalDeliver(taskUpdateDeliverFlag) == task.DeliverMail {
+				if err := requireTaskDeliverMail(); err != nil {
+					return jsonError(err)
+				}
+			}
 		}
 		// --host "" clears the pick, so this gates on the flag being passed too.
 		if cmd.Flags().Changed("host") {

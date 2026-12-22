@@ -91,6 +91,9 @@ func (m *Manager) RefreshStatuses() {
 	// the same tick as the probe results it reads — ended sessions are those
 	// the pass just found gone or terminal.
 	m.sweepDispatchNotices()
+	// The mail pump (#8235): wake idle recipients of task mail, and raise
+	// needs-you on task mail left unread. Off the tick, one pass at a time.
+	m.startMailPump()
 
 	lastStatusSweepNs.Store(int64(nowFunc().Sub(sweepStart)))
 }

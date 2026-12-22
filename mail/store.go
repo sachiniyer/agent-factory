@@ -68,6 +68,11 @@ const (
 	kindMessage = "message"
 	kindHandled = "handled"
 	kindNudged  = "nudged"
+	// kindFlagged records that the daemon raised "needs you" on a recipient
+	// because the message sat unhandled past the pump's attention window —
+	// the durable once-per-batch mark (daemon/mail_pump.go). An older daemon
+	// skips the kind as unknown, which costs it nothing: it has no pump.
+	kindFlagged = "flagged"
 )
 
 // eventEnvelope is the discriminator read before a line is decoded for
@@ -289,7 +294,7 @@ func (s *Store) applyLine(line []byte) {
 		s.byID[m.ID] = m
 	case kindDispatchOpen, kindDispatchEnd, kindDispatchNotice:
 		s.applyDispatchEvent(line)
-	case kindHandled, kindNudged:
+	case kindHandled, kindNudged, kindFlagged:
 		var ev recipientEvent
 		if err := json.Unmarshal(line, &ev); err != nil || ev.ID == "" || ev.Recipient == "" || ev.At.IsZero() {
 			s.skipped++
@@ -303,17 +308,11 @@ func (s *Store) applyLine(line []byte) {
 			s.skipped++
 			return
 		}
-		if ev.Kind == kindHandled {
-			if m.HandledAt == nil {
-				m.HandledAt = make(map[string]time.Time)
-			}
-			m.HandledAt[ev.Recipient] = ev.At
-		} else {
-			if m.NudgedAt == nil {
-				m.NudgedAt = make(map[string]time.Time)
-			}
-			m.NudgedAt[ev.Recipient] = ev.At
+		target := m.ackMap(ev.Kind)
+		if *target == nil {
+			*target = make(map[string]time.Time)
 		}
+		(*target)[ev.Recipient] = ev.At
 	default:
 		// A kind this daemon does not know: a newer format's event.
 		// Skipped, never fatal — downgrading must not wedge the mailbox.
@@ -404,6 +403,7 @@ func (s *Store) appendMessageLocked(m Message) (Message, error) {
 	m.CreatedAt = now.UTC()
 	m.HandledAt = nil
 	m.NudgedAt = nil
+	m.FlaggedAt = nil
 	// The index holds these slices; detach them from the caller's copy so a
 	// caller mutating its Message afterwards cannot corrupt stored state.
 	m.Recipients = slices.Clone(m.Recipients)
@@ -446,6 +446,14 @@ func (s *Store) MarkNudged(id, recipient string) error {
 	return s.markAck(id, recipient, kindNudged)
 }
 
+// MarkFlagged records that the daemon raised "needs you" on one recipient
+// for a message left unhandled past the pump's attention window — the
+// durable once-per-batch mark, so a restart or a dismissed request never
+// raises the same batch again. Same idempotent shape as MarkHandled.
+func (s *Store) MarkFlagged(id, recipient string) error {
+	return s.markAck(id, recipient, kindFlagged)
+}
+
 // markAck appends a handled or nudged event and updates the index.
 func (s *Store) markAck(id, recipient, kind string) error {
 	s.mu.Lock()
@@ -463,10 +471,7 @@ func (s *Store) markAckLocked(id, recipient, kind string) error {
 	if !slices.Contains(m.Recipients, recipient) {
 		return fmt.Errorf("%w: %q on message %s", ErrNotRecipient, recipient, id)
 	}
-	target := &m.HandledAt
-	if kind == kindNudged {
-		target = &m.NudgedAt
-	}
+	target := m.ackMap(kind)
 	if *target != nil {
 		if _, done := (*target)[recipient]; done {
 			// Already recorded — but if that record's fsync failed earlier
@@ -704,6 +709,23 @@ func (s *Store) Unhandled(recipient string, f UnhandledFilter) []Message {
 	return out
 }
 
+// AnyUnhandledFrom reports whether any message whose sender starts with
+// fromPrefix still has a recipient who has not handled it — the daemon's
+// cheap "is a pump pass owed?" question, asked on every status tick.
+func (s *Store) AnyUnhandledFrom(fromPrefix string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.unhandled == 0 {
+		return false
+	}
+	for _, m := range s.order {
+		if strings.HasPrefix(m.From, fromPrefix) && messageUnhandled(m) {
+			return true
+		}
+	}
+	return false
+}
+
 // ListFilter narrows List. Empty fields match everything.
 type ListFilter struct {
 	To   string // concrete recipient the mail is addressed to; "" = any
@@ -825,6 +847,11 @@ func (s *Store) Compact(retention time.Duration) (CompactResult, error) {
 			buf.Write(ack)
 			buf.WriteByte('\n')
 		}
+		for _, r := range slices.Sorted(maps.Keys(m.FlaggedAt)) {
+			ack, _ := json.Marshal(recipientEvent{V: logVersion, Kind: kindFlagged, ID: m.ID, Recipient: r, At: m.FlaggedAt[r]})
+			buf.Write(ack)
+			buf.WriteByte('\n')
+		}
 	}
 	// Dispatch records ride along unconditionally: they are few and small,
 	// and the open set plus notice marks are the once-per-dispatch dedupe a
@@ -892,5 +919,17 @@ func copyMessage(m *Message) Message {
 	c.Payload = bytes.Clone(m.Payload)
 	c.HandledAt = maps.Clone(m.HandledAt)
 	c.NudgedAt = maps.Clone(m.NudgedAt)
+	c.FlaggedAt = maps.Clone(m.FlaggedAt)
 	return c
+}
+
+// ackMap returns the per-recipient map a recipient event kind folds into.
+func (m *Message) ackMap(kind string) *map[string]time.Time {
+	switch kind {
+	case kindNudged:
+		return &m.NudgedAt
+	case kindFlagged:
+		return &m.FlaggedAt
+	}
+	return &m.HandledAt
 }

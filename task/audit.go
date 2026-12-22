@@ -227,6 +227,7 @@ func changedFields(before, after Task) []string {
 	add(CanonicalTargetSession(before.TargetSession) != CanonicalTargetSession(after.TargetSession), "target_session")
 	add(before.MaxConcurrentRuns != after.MaxConcurrentRuns, "max_concurrent_runs")
 	add(CanonicalOnComplete(before.OnComplete) != CanonicalOnComplete(after.OnComplete), "on_complete")
+	add(CanonicalDeliver(before.Deliver) != CanonicalDeliver(after.Deliver), "deliver")
 	add(before.ProjectPath != after.ProjectPath, "project_path")
 	add(before.Host != after.Host, "host")
 	add(before.Program != after.Program, "program")
