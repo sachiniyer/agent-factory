@@ -847,6 +847,18 @@ shows a `[limit]` badge, and — when the banner carried a parseable reset time 
 (whether you resume it, the daemon auto-resumes it, or the banner scrolls away
 on its own).
 
+Once a wall's reset has passed and the session moves past it, the banner it
+leaves on screen is treated as leftover, not as a new wall, so the session is not
+parked again on a reset that already fired. Two things make an unchanged banner
+a live wall again: a refusal Claude recorded after the session's last prompt, and
+a banner whose own reset names a calendar date that is still ahead — for example
+*"resets Dec 23, 5am (America/Los_Angeles)"*, or Codex's *"try again at Dec 23rd,
+2026 5:00 AM"*. Such a banner parks the session on that date, and task deliveries
+wait for it. A dated banner whose date has passed stays leftover. A time-only
+(*"resets 5am"*), weekday or relative banner never counts by itself, because its
+reset is read against the current clock and would move forward a day each time
+it was re-read.
+
 ## The usage report
 
 `af quota` prints a per-agent report of the same signal, answered on all three
