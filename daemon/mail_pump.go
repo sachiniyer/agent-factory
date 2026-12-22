@@ -74,29 +74,73 @@ var errMailPumpHeld = errors.New("mail pump nudge held")
 
 // startMailPump runs one pump pass in the background, at most one at a time:
 // a nudge waits on a pane, and the status tick must not wait with it.
+//
+// The pass is a daemon-owned background mutation (launchBackgroundMutation):
+// shutdown closes its admission and joins it inside the drain's bounded join,
+// and the pass stands down at the next session once stop closes, so it never
+// writes mail marks or attention after teardown. It is started only when a
+// pass is owed — task mail some session has not handled, or a needs-you the
+// pump raised that may now need clearing — so a daemon (or a test) with no
+// task mail never runs one.
 func (m *Manager) startMailPump() {
-	if !m.Ready() || !m.mailPumpBusy.CompareAndSwap(false, true) {
+	if !m.Ready() || !m.taskMailPumpOwed() {
 		return
 	}
-	go func() {
+	if !m.mailPumpBusy.CompareAndSwap(false, true) {
+		return
+	}
+	if !m.launchBackgroundMutation(func(stop <-chan struct{}) {
 		defer m.mailPumpBusy.Store(false)
-		m.pumpTaskMail()
-	}()
+		m.pumpTaskMailUntil(stop)
+	}) {
+		m.mailPumpBusy.Store(false)
+	}
 }
 
-// pumpTaskMail is one pass over every tracked session whose project has a
-// mailbox on disk. It never creates a mailbox: a project with no mail has
-// nothing to pump.
-func (m *Manager) pumpTaskMail() {
+// taskMailPumpOwed reports whether a pump pass has anything to do. It reads
+// only mailboxes already open: the dispatch sweep, which runs just before on
+// the same tick, opens every project's mailbox that exists on disk.
+func (m *Manager) taskMailPumpOwed() bool {
+	m.mailStores.mu.Lock()
+	boxes := make([]*mailBox, 0, len(m.mailStores.boxes))
+	for _, box := range m.mailStores.boxes {
+		boxes = append(boxes, box)
+	}
+	m.mailStores.mu.Unlock()
+	for _, box := range boxes {
+		if box.store.AnyUnhandledFrom("task:") {
+			return true
+		}
+	}
+	// A request the pump raised clears on a pass once its mail is handled,
+	// so the pass is owed while one is up even with no task mail left.
+	m.mu.Lock()
+	insts := make([]*session.Instance, 0, len(m.instances))
+	for _, inst := range m.instances {
+		if inst != nil {
+			insts = append(insts, inst)
+		}
+	}
+	m.mu.Unlock()
+	for _, inst := range insts {
+		if a := inst.Attention(); a != nil && a.Origin == session.AttentionOriginTaskMail {
+			return true
+		}
+	}
+	return false
+}
+
+// pumpTaskMail is one pass with no stop signal — the synchronous form tests
+// drive directly.
+func (m *Manager) pumpTaskMail() { m.pumpTaskMailUntil(nil) }
+
+// pumpTaskMailUntil is one pass over every tracked session whose project has
+// a mailbox on disk, standing down between sessions once stop closes. It
+// never creates a mailbox: a project with no mail has nothing to pump.
+func (m *Manager) pumpTaskMailUntil(stop <-chan struct{}) {
 	if !m.Ready() {
 		return
 	}
-	// A daemon stop joins the pass: a nudge mid-transport is a delivery.
-	done, admitted := beginTaskDelivery()
-	if !admitted {
-		return
-	}
-	defer done()
 	type target struct {
 		repoID string
 		inst   *session.Instance
@@ -113,6 +157,11 @@ func (m *Manager) pumpTaskMail() {
 	m.mu.Unlock()
 	boxes := map[string]*mailBox{}
 	for _, tg := range targets {
+		select {
+		case <-stop: // nil in the synchronous form: never ready
+			return
+		default:
+		}
 		box, seen := boxes[tg.repoID]
 		if !seen {
 			box = m.existingMailBox(tg.repoID)

@@ -618,3 +618,47 @@ func TestMailPump_AnsweringAQuestionDoesNotReviveADismissedFlag(t *testing.T) {
 	f.mgr.pumpTaskMail()
 	assert.Nil(t, f.me.Attention(), "nor by the next pump pass")
 }
+
+// CI on 6c3606f6: the pump's goroutine outlived the status tick that started
+// it and raced tests restoring the package clock. A pass is now started only
+// when one is owed, is a daemon-owned background mutation that shutdown
+// joins, and is refused once shutdown has closed admission.
+func TestStartMailPump_OnlyWhenOwedAndJoinedByShutdown(t *testing.T) {
+	f := newMailFixture(t)
+	p := stubPump(t, f)
+	f.me.SetStatusForTest(session.Ready)
+
+	// Agent mail only: nothing is owed, so no pass starts at all.
+	f.send(t, SendMailRequest{SessionID: f.peer.ID, To: "me", Body: "agent mail"})
+	require.False(t, f.mgr.taskMailPumpOwed())
+	f.mgr.startMailPump()
+	assert.False(t, f.mgr.mailPumpBusy.Load(), "no task mail, no pump goroutine")
+
+	// Task mail: a pass is owed, runs in the background, and shutdown's join
+	// waits for it — after the join it has finished and typed its line.
+	f.taskMail(t, "me", "work")
+	require.True(t, f.mgr.taskMailPumpOwed())
+	f.mgr.startMailPump()
+	f.mgr.stopAndWaitBackgroundMutationsForShutdown()
+	assert.False(t, f.mgr.mailPumpBusy.Load(), "the join waited the pass out")
+	assert.Len(t, p.sends, 1)
+
+	// After shutdown closed admission, new task mail starts nothing.
+	f.taskMail(t, "me", "late")
+	f.mgr.startMailPump()
+	assert.False(t, f.mgr.mailPumpBusy.Load(), "no pass is admitted after teardown")
+	assert.Len(t, p.sends, 1)
+}
+
+// A pump-raised needs-you keeps a pass owed after its mail is handled, so the
+// pass that clears it still runs.
+func TestTaskMailPumpOwed_WhileItsFlagIsUp(t *testing.T) {
+	f := newMailFixture(t)
+	stubPump(t, f)
+	_, err := f.me.SetOwnedAttention("unread", session.AttentionOriginTaskMail, time.Now())
+	require.NoError(t, err)
+	assert.True(t, f.mgr.taskMailPumpOwed())
+	f.mgr.pumpTaskMail()
+	assert.Nil(t, f.me.Attention(), "no flagged mail left: the pass clears it")
+	assert.False(t, f.mgr.taskMailPumpOwed())
+}

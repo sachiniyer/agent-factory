@@ -751,3 +751,21 @@ func TestMarkFlaggedSurvivesReopenAndCompaction(t *testing.T) {
 	assert.Contains(t, back.FlaggedAt, "worker", "compaction keeps the flag")
 	assert.Equal(t, 1, s3.UnhandledCount())
 }
+
+func TestAnyUnhandledFrom(t *testing.T) {
+	s := openAt(t, t.TempDir(), time.Now())
+	assert.False(t, s.AnyUnhandledFrom("task:"), "an empty store owes nothing")
+	agent, err := s.Append(testMessage())
+	require.NoError(t, err)
+	assert.False(t, s.AnyUnhandledFrom("task:"), "agent mail is not task mail")
+
+	m := testMessage()
+	m.From = "task:t1"
+	tm, err := s.Append(m)
+	require.NoError(t, err)
+	assert.True(t, s.AnyUnhandledFrom("task:"))
+	require.NoError(t, s.MarkHandled(tm.ID, "worker"))
+	assert.False(t, s.AnyUnhandledFrom("task:"), "handled task mail owes nothing")
+	assert.True(t, s.AnyUnhandledFrom("coord"), "the agent mail is still unhandled")
+	_ = agent
+}

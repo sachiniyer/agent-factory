@@ -709,6 +709,23 @@ func (s *Store) Unhandled(recipient string, f UnhandledFilter) []Message {
 	return out
 }
 
+// AnyUnhandledFrom reports whether any message whose sender starts with
+// fromPrefix still has a recipient who has not handled it — the daemon's
+// cheap "is a pump pass owed?" question, asked on every status tick.
+func (s *Store) AnyUnhandledFrom(fromPrefix string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.unhandled == 0 {
+		return false
+	}
+	for _, m := range s.order {
+		if strings.HasPrefix(m.From, fromPrefix) && messageUnhandled(m) {
+			return true
+		}
+	}
+	return false
+}
+
 // ListFilter narrows List. Empty fields match everything.
 type ListFilter struct {
 	To   string // concrete recipient the mail is addressed to; "" = any
