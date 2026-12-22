@@ -426,12 +426,16 @@ func waitForUnitDaemonReady(deadline time.Time) error {
 		if werr := waitForDaemonReady(time.Now().Add(daemonDialTimeout)); werr == nil {
 			return nil
 		}
-		restartDeadline := time.Now().Add(ensureUnitStartTimeout)
-		if rerr := runEnsureManagerCommand(restartDeadline, "systemctl", "--user", "restart", autostartUnitName); rerr == nil {
-			if werr := waitForDaemonReady(time.Now().Add(daemonReadyTimeout)); werr == nil {
-				return nil
-			}
+		// Only a unit that has been active for a while is wedged; one that
+		// became active a moment ago is starting, and every client restarting
+		// it is what spent the start limit in #8664. reclaimOrAwaitUnit
+		// decides from systemd's activation stamp and restarts at most once
+		// per start of the unit across every client of this home.
+		rerr := reclaimOrAwaitUnit()
+		if rerr == nil {
+			return nil
 		}
+		err = rerr
 	}
 	if admissionDeadlineExpired(deadline) {
 		err = fmt.Errorf("%w: %w", err, context.DeadlineExceeded)

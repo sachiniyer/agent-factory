@@ -28,6 +28,11 @@ import (
 // booted less than an hour ago.
 const fakeUnitClockOffset = 24 * time.Hour
 
+// fakeLongActiveUnitShow is the `show` arm of a fake manager whose unit has
+// been active since boot: a wedge the readiness reclaim must still restart
+// (#4475), as opposed to a unit that is still starting (#8664).
+const fakeLongActiveUnitShow = "  show) printf 'ActiveState=active\\nActiveEnterTimestampMonotonic=1\\n'; exit 0;;\n"
+
 // fakeUnitClockNow is the monotonic reading the fake manager stamps
 // activations with, in systemd's unit (microseconds since boot).
 func fakeUnitClockNow() time.Duration {
@@ -77,7 +82,7 @@ func installFakeSystemdUnit(t *testing.T, bootDelay time.Duration, activatedAgo 
 		"  start) exit 0;;\n" +
 		"  is-active) exit 0;;\n" +
 		"  show) printf 'ActiveState=active\\nActiveEnterTimestampMonotonic=%s\\n' \"$(cat " + st + "/activated)\"; exit 0;;\n" +
-		"  restart) cp " + st + "/clock " + st + "/activated.tmp && mv " + st + "/activated.tmp " + st + "/activated && printf 'restart\\n' >> " + st + "/restarts; exit 0;;\n" +
+		"  restart) printf 'restart\\n' >> " + st + "/restarts; cp " + st + "/clock " + st + "/activated.$$ && mv " + st + "/activated.$$ " + st + "/activated; exit 0;;\n" +
 		"  reset-failed) exit 0;;\n" +
 		"esac\n" +
 		"exit 64\n"
@@ -238,5 +243,93 @@ func TestUnitReadinessWaitReclaimsAWedgedUnitOnce(t *testing.T) {
 		if err != nil {
 			t.Errorf("client %d: the reclaimed daemon answered, got: %v", i, err)
 		}
+	}
+}
+
+// installCountingManager installs a fake manager whose unit is active, whose
+// daemon never answers, whose `show` arm is showArm, and whose restarts are
+// counted but change nothing. It returns the restart counter.
+func installCountingManager(t *testing.T, showArm string) func() int {
+	t.Helper()
+	_, _ = installEnsureTestUnitAndManager(t, false)
+	dir := t.TempDir()
+	log := filepath.Join(dir, "restarts")
+	script := "#!/bin/sh\n" +
+		"case \"$2\" in\n" +
+		"  start) exit 0;;\n" +
+		"  is-active) exit 0;;\n" +
+		showArm +
+		"  restart) printf 'restart\\n' >> " + shellQuote(log) + "; exit 0;;\n" +
+		"  reset-failed) exit 0;;\n" +
+		"esac\n" +
+		"exit 64\n"
+	if err := os.WriteFile(filepath.Join(dir, "systemctl"), []byte(script), 0o700); err != nil {
+		t.Fatalf("write fake systemctl: %v", err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	shrinkUnitReadinessBudgets(t)
+	return func() int {
+		data, _ := os.ReadFile(log)
+		return bytes.Count(data, []byte("restart\n"))
+	}
+}
+
+func shrinkUnitReadinessBudgets(t *testing.T) {
+	t.Helper()
+	prevReady, prevStarting := daemonReadyTimeout, unitStartingWaitBudget
+	t.Cleanup(func() { daemonReadyTimeout, unitStartingWaitBudget = prevReady, prevStarting })
+	daemonReadyTimeout = 300 * time.Millisecond
+	unitStartingWaitBudget = 300 * time.Millisecond
+}
+
+// TestUnitReadinessWaitDoesNotRestartWhenActivationUnreadable: a unit whose
+// activation time cannot be read might be starting, so the reclaim fails
+// toward waiting — it reports the silent daemon and restarts nothing.
+func TestUnitReadinessWaitDoesNotRestartWhenActivationUnreadable(t *testing.T) {
+	for name, showArm := range map[string]string{
+		"show fails":   "  show) exit 1;;\n",
+		"no timestamp": "  show) printf 'ActiveState=active\\nActiveEnterTimestampMonotonic=0\\n'; exit 0;;\n",
+		"garbled":      "  show) printf 'ActiveState=active\\nActiveEnterTimestampMonotonic=soon\\n'; exit 0;;\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			restarts := installCountingManager(t, showArm)
+			err := waitForUnitDaemonReady(time.Now().Add(200 * time.Millisecond))
+			if err == nil {
+				t.Fatal("a daemon that never answered was reported ready")
+			}
+			if n := restarts(); n != 0 {
+				t.Fatalf("restarted a unit whose activation time could not be read %d times (want 0)", n)
+			}
+		})
+	}
+}
+
+// TestUnitReadinessWaitReclaimsEachStartAtMostOnce: a restart that did not
+// produce a new start of the unit (it timed out, or the manager dropped it)
+// must not be followed by another one from the next client. The reclaim
+// record says which start was already reclaimed.
+func TestUnitReadinessWaitReclaimsEachStartAtMostOnce(t *testing.T) {
+	restarts := installCountingManager(t, fakeLongActiveUnitShow)
+	for i := 0; i < 3; i++ {
+		if err := waitForUnitDaemonReady(time.Now().Add(200 * time.Millisecond)); err == nil {
+			t.Fatalf("client %d: a daemon that never answered was reported ready", i)
+		}
+	}
+	if n := restarts(); n != 1 {
+		t.Fatalf("three clients restarted one start of the unit %d times (want 1)", n)
+	}
+}
+
+func TestParseUnitActivation(t *testing.T) {
+	got, err := parseUnitActivation([]byte("ActiveState=active\nInvocationID=abc\nActiveEnterTimestampMonotonic=1500000\n"))
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	want := unitActivation{State: "active", InvocationID: "abc", Entered: 1500 * time.Millisecond}
+	if got != want {
+		t.Fatalf("parse = %+v, want %+v", got, want)
+	}
+	if _, err := parseUnitActivation([]byte("")); err == nil {
+		t.Fatal("empty show output parsed as a unit")
 	}
 }
