@@ -66,7 +66,8 @@ const (
 	MaxUnhandledMessages = 10000
 	// DefaultRetention is how long fully handled mail survives compaction.
 	// Unhandled mail is never dropped whatever its age (decided 2026-12-09,
-	// see #8235).
+	// see #8235), and neither is a structured `af ask` question nor the
+	// answer that settled it (decided 2026-12-17, keepForQuestion).
 	DefaultRetention = 30 * 24 * time.Hour
 )
 
