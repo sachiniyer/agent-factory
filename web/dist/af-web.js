@@ -7101,7 +7101,7 @@ function isMutationOutcomeUncertain(e) {
   return isMutationCommittedError(e) || !(e instanceof ApiError) || !e.daemonRejected;
 }
 var CLIENT_VERSION_HEADER = "X-AF-Client-Version";
-var CLIENT_VERSION = "546d5075b12e";
+var CLIENT_VERSION = "2182aaa697a1";
 async function af(method, body, token2, signal) {
   const headers = {
     "Content-Type": "application/json",
