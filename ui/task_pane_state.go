@@ -470,6 +470,8 @@ func (s *TaskPane) FocusedField() string {
 		return "prompt"
 	case taskFocusTarget:
 		return "target"
+	case taskFocusDeliver:
+		return "deliver"
 	case taskFocusOnComplete:
 		return "on_complete"
 	case taskFocusMaxRuns:
