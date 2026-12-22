@@ -91,7 +91,7 @@ func (h HookCredentialsConfig) PushTokenSource() (setting, value string, ok bool
 func validateHookCredentials(h HookCredentialsConfig) error {
 	file, command := strings.TrimSpace(h.PushTokenFile), strings.TrimSpace(h.PushTokenCommand)
 	if file != "" && command != "" {
-		return fmt.Errorf("[hook_credentials] sets both push_token_file and push_token_command: name one token source — remove one with `af config unset %s` or `af config unset %s`", PushTokenFileSetting, PushTokenCommandSetting)
+		return fmt.Errorf("[hook_credentials] sets both push_token_file and push_token_command: name one token source — clear the other with `af config set %s ''` or `af config set %s ''` (add --project <path> for a project's file)", PushTokenFileSetting, PushTokenCommandSetting)
 	}
 	if file != "" && !filepath.IsAbs(file) {
 		return fmt.Errorf("%s must be an absolute path, got %q", PushTokenFileSetting, file)
@@ -131,13 +131,10 @@ func resolveHookPushTokenSource(res *ResolvedConfig) {
 
 // validatePushTokenFileLeaf is the `af config set hook_credentials.push_token_file`
 // check: the same absolute-path rule the loader applies, before anything is
-// written. Unsetting is `af config unset`, so an empty value is refused too.
+// written. An empty value clears the leaf.
 func validatePushTokenFileLeaf(_ string, value string) error {
 	value = strings.TrimSpace(value)
-	if value == "" {
-		return fmt.Errorf("%s must name a file; to stop using one, run `af config unset %s`", PushTokenFileSetting, PushTokenFileSetting)
-	}
-	if !filepath.IsAbs(value) {
+	if value != "" && !filepath.IsAbs(value) {
 		return fmt.Errorf("%s must be an absolute path, got %q", PushTokenFileSetting, value)
 	}
 	return nil

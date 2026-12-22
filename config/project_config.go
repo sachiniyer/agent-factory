@@ -325,6 +325,7 @@ func parseProjectConfig(data []byte, path string) (*ProjectConfig, error) {
 	shellValues := shellValueSet{}
 	shellValues.addMap("program_overrides", cfg.ProgramOverrides, nil, "")
 	shellValues.add("on_archive_command", cfg.OnArchiveCommand)
+	shellValues.add("hook_credentials.push_token_command", cfg.HookCredentials.PushTokenCommand)
 	shellValues.warnExecSeparator(prettyPath)
 
 	normalizedCandidates, err := normalizeLimitAccountCandidates(cfg.LimitAccountCandidates)
