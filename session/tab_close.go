@@ -56,17 +56,42 @@ func (i *Instance) closeTabByID(tabID, gen, tmuxName string) error {
 		// that newer tab's session — even on a generation mismatch, which also
 		// reaches this branch. A current roster tab holding the name means the
 		// original session is already gone and the live name belongs to a
-		// different tab we must not touch.
+		// different tab we must not touch. An in-flight spawn that already
+		// claimed the name (tabSpawnClaims) has a session started but no roster
+		// row yet — AddShellTabWithID appends only after Start — so the roster
+		// scan alone would miss it. The name is also reserved in
+		// tabSpawnClaims for the span of the kill so a spawn cannot claim and
+		// start it between this scan (under i.mu) and the kill (outside i.mu);
+		// uniqueTabTmuxNameReserving consults tabSpawnClaims, so the reservation
+		// blocks exactly the reuse the scan would otherwise race.
 		nameHeldByLiveTab := false
+		reservedName := false
 		if tmuxName != "" {
+			if i.tabSpawnClaims[tmuxName] {
+				nameHeldByLiveTab = true
+			}
 			for _, t := range i.Tabs {
 				if t != nil && t.tmux != nil && t.tmux.SanitizedName() == tmuxName {
 					nameHeldByLiveTab = true
 					break
 				}
 			}
+			if !nameHeldByLiveTab {
+				if i.tabSpawnClaims == nil {
+					i.tabSpawnClaims = map[string]bool{}
+				}
+				i.tabSpawnClaims[tmuxName] = true
+				reservedName = true
+			}
 		}
 		i.mu.Unlock()
+		defer func() {
+			if reservedName {
+				i.mu.Lock()
+				delete(i.tabSpawnClaims, tmuxName)
+				i.mu.Unlock()
+			}
+		}()
 		if gen != "" {
 			// A conditional close is the daemon's retry of an unconfirmed one.
 			// The row may be gone — or held by a newer incarnation under the

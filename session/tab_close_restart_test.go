@@ -286,6 +286,57 @@ func TestCloseTabByIDWithTmuxName_SparesReusedName(t *testing.T) {
 	assert.True(t, tmuxSessionExists(t, sessionName), "the reused session is spared when a live tab owns the name")
 }
 
+// TestCloseTabByIDWithTmuxName_SparesInFlightSpawnClaim verifies the name-based
+// kill is fenced against a spawn that has claimed the tmux name but not yet
+// appended to the roster. AddShellTabWithID reserves tabSpawnClaims before
+// spawning and appends the tab only after Start completes, so a session can be
+// live without a roster row the scan would see. Without consulting
+// tabSpawnClaims the retried close would terminate the in-flight spawn's
+// session. The fence also reserves an otherwise-unowned name through the kill so
+// a spawn cannot claim it between the scan and the kill; that reservation is
+// released once the kill finishes.
+func TestCloseTabByIDWithTmuxName_SparesInFlightSpawnClaim(t *testing.T) {
+	prev := restoreTmuxSession
+	restoreTmuxSession = tmux.NewTmuxSessionFromSanitizedName
+	defer func() { restoreTmuxSession = prev }()
+
+	const sessionName = "af_restart_test__inflight"
+	createTmuxSession(t, sessionName)
+	t.Cleanup(func() { _ = exec.Command("tmux", "kill-session", "-t", sessionName).Run() })
+
+	// A lightweight instance with an in-flight spawn claim on the name — the
+	// state AddShellTabWithID leaves between reserving the name and appending
+	// the tab. No NewInstance: closeTabByID only needs i.Tabs/i.mu.
+	inst := &Instance{Title: "restart-test"}
+	inst.tabSpawnClaims = map[string]bool{sessionName: true}
+
+	// The daemon retries the old close, carrying the claimed tmux name. The
+	// fence sees the in-flight spawn claim and spares the session.
+	err := inst.CloseTabByIDWithTmuxName("old-tab-id", "old-gen", sessionName)
+	require.ErrorIs(t, err, ErrTabGone, "the retried close reports the old tab gone")
+	assert.True(t, tmuxSessionExists(t, sessionName), "the in-flight spawn's session is spared")
+	assert.True(t, inst.tabSpawnClaims[sessionName], "a pre-existing spawn claim is left in place")
+}
+
+// TestCloseTabByIDWithTmuxName_ReleasesNameReservationAfterKill verifies the
+// reservation the fence takes on an unowned name is released once the kill
+// finishes, so the name is free for a later spawn to reuse.
+func TestCloseTabByIDWithTmuxName_ReleasesNameReservationAfterKill(t *testing.T) {
+	prev := restoreTmuxSession
+	restoreTmuxSession = tmux.NewTmuxSessionFromSanitizedName
+	defer func() { restoreTmuxSession = prev }()
+
+	const sessionName = "af_restart_test__reserved"
+	createTmuxSession(t, sessionName)
+
+	inst := &Instance{Title: "restart-test"}
+
+	err := inst.CloseTabByIDWithTmuxName("unknown-tab-id", "gen-1", sessionName)
+	require.ErrorIs(t, err, ErrTabGone, "the close returns ErrTabGone after spending the name")
+	assert.False(t, tmuxSessionExists(t, sessionName), "the surviving tmux session was killed by name")
+	assert.False(t, inst.tabSpawnClaims[sessionName], "the reservation is released once the kill finishes")
+}
+
 // --- wire-shape tests ---
 
 // TestAgentTabCloseReq_EncodesTmuxName verifies the wire request JSON includes
