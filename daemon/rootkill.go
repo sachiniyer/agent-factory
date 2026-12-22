@@ -36,7 +36,13 @@ func (m *Manager) currentInstanceReplaced(key string, target *session.Instance, 
 	return current != nil && current != target && current.ID != "" && current.ID != targetID
 }
 
-func stableIDMatchesForDaemon(recordID, expectedID string) bool {
+// stableIDCompatible reports whether a record's stable ID contradicts an
+// expected ID: an empty ID on either side is unknown and contradicts nothing,
+// so an empty expectedID is a wildcard and an empty recordID is a legacy
+// record that never stored an ID. It is deliberately looser than session's
+// stableIDMatches, where an empty expected ID binds only an empty record
+// (the ghost-kill case, #8396) — the two are NOT interchangeable.
+func stableIDCompatible(recordID, expectedID string) bool {
 	return expectedID == "" || recordID == "" || recordID == expectedID
 }
 

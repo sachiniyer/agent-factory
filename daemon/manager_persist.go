@@ -61,7 +61,7 @@ var testHookPersistInstanceData = func(string, session.InstanceData) error { ret
 // "key by stable id, not title/ordinal" class as #1678/#1738): if a record with
 // the same title carries a DIFFERENT stable id, a kill/recreate has replaced the
 // session out from under this writer, so it REFUSES to write rather than clobber
-// the new instance's identity with the caller's stale data. stableIDMatchesForDaemon
+// the new instance's identity with the caller's stale data. stableIDCompatible
 // treats an empty id on either side as a match, so legacy records without a
 // stored id, and callers whose in-memory instance predates the id, still persist.
 // Errors when no record with that title exists (the caller already resolved a
@@ -95,7 +95,7 @@ func persistInstanceData(repoID string, data session.InstanceData) error {
 			if existing[i].Title != data.Title {
 				continue
 			}
-			if stableIDMatchesForDaemon(existing[i].ID, data.ID) {
+			if stableIDCompatible(existing[i].ID, data.ID) {
 				match = i
 				break
 			}
@@ -147,7 +147,7 @@ func renameInstanceDataTitle(repoID, oldTitle string, newData session.InstanceDa
 		// holds. Drop any such ghost before the collision check so the rename
 		// REPLACES the ghost instead of writing a second same-titled record beside
 		// it (#1951). Without this the ghost's empty ID also makes
-		// stableIDMatchesForDaemon report a match, so the collision guard below
+		// stableIDCompatible report a match, so the collision guard below
 		// never fires and the duplicate persists silently — two rows sharing one
 		// title, i.e. instances.json corruption.
 		kept := existing[:0]
@@ -159,7 +159,7 @@ func renameInstanceDataTitle(repoID, oldTitle string, newData session.InstanceDa
 		}
 		existing = kept
 		for i := range existing {
-			if existing[i].Title == newData.Title && !stableIDMatchesForDaemon(existing[i].ID, newData.ID) {
+			if existing[i].Title == newData.Title && !stableIDCompatible(existing[i].ID, newData.ID) {
 				return nil, fmt.Errorf("cannot rename archived session to %q: another session already holds that title", newData.Title)
 			}
 		}
@@ -167,7 +167,7 @@ func renameInstanceDataTitle(repoID, oldTitle string, newData session.InstanceDa
 			if existing[i].Title != oldTitle {
 				continue
 			}
-			if !stableIDMatchesForDaemon(existing[i].ID, newData.ID) {
+			if !stableIDCompatible(existing[i].ID, newData.ID) {
 				continue
 			}
 			existing[i] = newData
