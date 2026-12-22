@@ -68,7 +68,9 @@ func (i *Instance) ClaudeRefusedSinceLastPrompt(now time.Time, banner string) bo
 // (RecordedLimitWallExpired), and nothing proves it a fresh emission. Two
 // signals do: a refusal recorded since the last prompt
 // (ClaudeRefusedSinceLastPrompt, #8473), and a banner that itself names a
-// dated reset still ahead (bannerNamesStandingWall, #8634). freshRefusal
+// dated reset still ahead (bannerNamesStandingWall, #8634) — unless the
+// session's own transcript shows a turn served after the refusal that printed
+// it (claudeTurnServedSinceBanner): the wall ended early. freshRefusal
 // reports either on its own, so a caller that goes on to park can tell the
 // park the sighting is new evidence rather than a re-read — it parks on the
 // sighting's own claim, never the expired one's spent reset or send
@@ -82,7 +84,10 @@ func (i *Instance) LimitSightingIsResidue(now time.Time, prefix string, count in
 	if !i.RecordedLimitWallExpired(prefix, count, evidence, freshRuntime) {
 		return false, false
 	}
-	if bannerNamesStandingWall(now, datedReset) || i.ClaudeRefusedSinceLastPrompt(now, bannerText) {
+	if bannerNamesStandingWall(now, datedReset) && !i.claudeTurnServedSinceBanner(now, bannerText, evidence) {
+		return false, true
+	}
+	if i.ClaudeRefusedSinceLastPrompt(now, bannerText) {
 		return false, true
 	}
 	return true, false

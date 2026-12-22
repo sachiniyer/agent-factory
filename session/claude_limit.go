@@ -158,6 +158,10 @@ type claudeLimitScanEntry struct {
 	size      int64
 	watermark int64
 	claims    []claudeLimitClaim
+	// turns are the timestamps of the successful assistant turns in the
+	// same eligible region (quota.ParseClaudeTurnLine) — the evidence that
+	// a wall ended before the date its banner names (#8634).
+	turns []time.Time
 }
 
 // claudeLimitSnapshot reads the durable carry bookkeeping: the first
@@ -282,12 +286,12 @@ func (i *Instance) newestClaudeLimitClaim(configDir string, dirs []string, convI
 			}
 			if !ok || !entry.modTime.Equal(info.ModTime()) || entry.size != info.Size() ||
 				entry.watermark != watermark {
-				claims, err := transcriptLimitClaims(path, info.ModTime(), watermark)
+				claims, turns, err := transcriptLimitClaims(path, info.ModTime(), watermark)
 				if err != nil {
 					continue
 				}
 				entry = claudeLimitScanEntry{
-					modTime: info.ModTime(), size: info.Size(), watermark: watermark, claims: claims,
+					modTime: info.ModTime(), size: info.Size(), watermark: watermark, claims: claims, turns: turns,
 				}
 			}
 			live[path] = entry
@@ -347,16 +351,18 @@ func (i *Instance) newestClaudeLimitClaim(configDir string, dirs []string, convI
 // timestamp is unreadable. The eligible region is [watermark, size): bytes
 // below the carried-prefix watermark are the SOURCE account's records — a
 // refusal recorded before the file carried cannot supply the new account's
-// reset.
-func transcriptLimitClaims(path string, mtime time.Time, watermark int64) ([]claudeLimitClaim, error) {
+// reset. turns are the region's successful assistant turns, by timestamp: the
+// same watermark bounds them, so a turn the source account served before the
+// carry cannot prove the new account's wall ended (#8634).
+func transcriptLimitClaims(path string, mtime time.Time, watermark int64) ([]claudeLimitClaim, []time.Time, error) {
 	f, err := os.Open(path)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer f.Close()
 	info, err := f.Stat()
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	offset := int64(0)
 	if size := info.Size(); size > claudeLimitTailBytes {
@@ -366,14 +372,14 @@ func transcriptLimitClaims(path string, mtime time.Time, watermark int64) ([]cla
 		offset = watermark
 	}
 	if offset >= info.Size() {
-		return nil, nil
+		return nil, nil, nil
 	}
 	if _, err = f.Seek(offset, io.SeekStart); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	tail, err := io.ReadAll(f)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	lines := bytes.Split(tail, []byte{'\n'})
 	if offset > 0 && offset != watermark {
@@ -385,6 +391,7 @@ func transcriptLimitClaims(path string, mtime time.Time, watermark int64) ([]cla
 		lines = lines[1:]
 	}
 	var claims []claudeLimitClaim
+	var turns []time.Time
 	for _, raw := range lines {
 		line := bytes.TrimSpace(raw)
 		if len(line) == 0 {
@@ -401,11 +408,14 @@ func transcriptLimitClaims(path string, mtime time.Time, watermark int64) ([]cla
 				sortAt = mtime
 			}
 		default:
+			if at, ok := quota.ParseClaudeTurnLine(line); ok {
+				turns = append(turns, at)
+			}
 			continue
 		}
 		claims = append(claims, claudeLimitClaim{verdict: verdict, record: record, sortAt: sortAt})
 	}
-	return claims, nil
+	return claims, turns, nil
 }
 
 // claudeLimitNormText normalizes banner/record text for comparison: fold
