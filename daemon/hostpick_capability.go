@@ -58,3 +58,25 @@ func (s HostPickSurface) Require(label string, resp PingResponse, pingErr error,
 	return fmt.Errorf("the daemon (%s) does not support %s here: it would ignore %q and %s. "+
 		"Upgrade it and run `af daemon restart`, then retry; nothing was created or changed", version, label, host, s.Ignored)
 }
+
+// RequireTaskDeliverMail returns nil only when the daemon affirmed it stores
+// a task's deliver mode. A daemon that predates the field would drop "mail"
+// and every run would keep typing its prompt into the target's composer —
+// the exact behavior the user opted out of — so "could not verify" refuses
+// too, like a host pick.
+func RequireTaskDeliverMail(label string, resp PingResponse, pingErr error) error {
+	if pingErr != nil {
+		return fmt.Errorf("%s mail was not sent: could not confirm the daemon supports mail delivery for tasks: %v", label, pingErr)
+	}
+	if resp.TaskDeliverMail {
+		return nil
+	}
+	version := resp.Version
+	if version == "" {
+		version = "an unknown version that predates version reporting"
+	} else {
+		version = "v" + version
+	}
+	return fmt.Errorf("the daemon (%s) does not support %s mail: it would store the task without it, so every run would keep typing its prompt into the session. "+
+		"Upgrade it and run `af daemon restart`, then retry; nothing was created or changed", version, label)
+}

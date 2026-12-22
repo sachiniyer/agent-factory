@@ -347,6 +347,9 @@ type Manager struct {
 	// window (delaying the notice), while the mail log's notice event is the
 	// once-ever dedupe. Guarded by m.mu; the poll sweep alone touches it.
 	dispatchIdleSince map[string]time.Time
+	// mailPumpBusy keeps the mail pump (mail_pump.go) to one pass at a time:
+	// a nudge waits on a pane, so the pass runs off the status tick.
+	mailPumpBusy atomic.Bool
 
 	// killRetries paces finishUserKill's retry of a retained tombstone, keyed by
 	// daemon instance key. Without it the poll retried every second forever

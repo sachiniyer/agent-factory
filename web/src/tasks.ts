@@ -45,6 +45,8 @@ export interface AddTaskInput {
   prompt: string;
   targetSession: string;
   onComplete?: string;
+  /** "" (prompt, the default) or "mail" — how a run reaches the target. */
+  deliver?: string;
   /** The watch-task concurrency cap, already parsed to the stored int: 0 for
    *  unlimited, and 0 when the submitted shape cannot carry one (#4180). */
   maxConcurrentRuns?: number;
@@ -99,6 +101,7 @@ export function buildTask(input: AddTaskInput): TaskData {
     watch_cmd: input.trigger === "watch" ? input.watchCmd : "",
     target_session: input.targetSession,
     on_complete: input.targetSession.trim() ? "" : input.onComplete ?? "",
+    deliver: input.deliver ?? "",
     max_concurrent_runs:
       // Same shape gate as on_complete above: a cap the task cannot carry is
       // stored as 0 (unlimited), never a value ValidateTrigger refuses (#4180).
@@ -109,6 +112,20 @@ export function buildTask(input: AddTaskInput): TaskData {
     enabled: true,
     created_at: new Date().toISOString(),
   };
+}
+
+/** The consequence line beside the delivery picker — the twin of
+ *  task.DeliverHint. */
+export function deliverHint(value: string): string {
+  return value === "mail"
+    ? "Stores the prompt as af mail; the session is told to run af mail check once it is idle."
+    : "Types the prompt into the target session.";
+}
+
+/** Why a delivery choice cannot be saved, or null. Mail needs a session to
+ *  wait in (task.validateDeliver). */
+export function deliverRefusal(deliver: string, targetSession: string): string | null {
+  return deliver === "mail" && targetSession.trim() === "" ? "Mail delivery needs a target session." : null;
 }
 
 /** Targeted tasks reuse a session, so a spawned-session policy cannot apply. */
@@ -679,6 +696,9 @@ export class TasksPane {
         h("span", { class: "af-task-target" }, icon("arrow-right"), t.target_session),
         " · ",
       );
+      if (t.deliver === "mail") {
+        metaParts.push(h("span", { class: "af-task-deliver" }, "by mail"), " · ");
+      }
     }
     metaParts.push(lastRunSummary(t));
     const meta = h("div", { class: "af-task-meta" }, ...metaParts);
@@ -1245,6 +1265,24 @@ function taskFormModal(opts: {
   };
   targetInput.addEventListener("input", syncOnComplete);
 
+  // Delivery mode: shown while a target is set (mail needs one), and kept
+  // visible for a seeded mail task so clearing the target is refused, not
+  // silently reverted to typing.
+  const deliverSelect = h("select", { class: "af-input" },
+    h("option", { value: "" }, "Type into the session"),
+    h("option", { value: "mail" }, "Send as af mail"));
+  deliverSelect.setAttribute("aria-label", "Delivery");
+  const deliverHintEl = h("span", { class: "af-modal-hint", id: "af-task-deliver-hint" });
+  deliverSelect.setAttribute("aria-describedby", deliverHintEl.id);
+  const deliverField = field("Delivery", deliverSelect);
+  deliverField.append(deliverHintEl);
+  const syncDeliver = (): void => {
+    deliverField.hidden = targetInput.value.trim() === "" && deliverSelect.value !== "mail";
+    deliverHintEl.textContent = deliverHint(deliverSelect.value);
+  };
+  targetInput.addEventListener("input", syncDeliver);
+  deliverSelect.addEventListener("change", syncDeliver);
+
   // The watch-task concurrency cap (#4180): a plain text input like the target
   // field, shown only while the shape can carry one (capUnavailableReason, the
   // pinned twin of task.CapUnavailableReason). The reason row takes its place
@@ -1410,6 +1448,7 @@ function taskFormModal(opts: {
     syncTriggerFields();
     promptArea.value = s.prompt ?? "";
     targetInput.value = s.target_session ?? "";
+    deliverSelect.value = s.deliver === "mail" ? "mail" : "";
     // 0/absent stores as unlimited and seeds an empty field — the same
     // empty-means-default convention the target field uses — so only a positive
     // cap is shown as a value.
@@ -1422,6 +1461,7 @@ function taskFormModal(opts: {
   loadProgramsFor(projectSelect.value);
   loadHostsFor(projectSelect.value);
   syncOnComplete();
+  syncDeliver();
   syncCap();
 
   body.append(
@@ -1433,6 +1473,7 @@ function taskFormModal(opts: {
     noTriggerField,
     field("Prompt", promptArea),
     field("Target session", targetInput),
+    deliverField,
     onCompleteField,
     onCompleteReasonField,
     capField,
@@ -1490,6 +1531,11 @@ function taskFormModal(opts: {
       }
       maxConcurrentRuns = parsed;
     }
+    const deliverErr = deliverRefusal(deliverSelect.value, targetInput.value);
+    if (deliverErr !== null) {
+      handle.setError(deliverErr);
+      return;
+    }
     handle.setError(null);
     opts.onSubmit({
       name,
@@ -1500,6 +1546,7 @@ function taskFormModal(opts: {
       prompt: promptArea.value,
       targetSession: targetInput.value.trim(),
       onComplete: onCompleteSelect.value,
+      deliver: deliverSelect.value,
       maxConcurrentRuns,
       host: hostSelect.value,
       program: programSelect.value,

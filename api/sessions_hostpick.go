@@ -36,6 +36,7 @@ func routedPing() (daemon.PingResponse, error) {
 			return daemon.PingResponse{
 				OK: true, HostPick: snap.Capabilities.HostPick,
 				DeliverHostPick: snap.Capabilities.DeliverHostPick, TaskHost: snap.Capabilities.TaskHost,
+				TaskDeliverMail: snap.Capabilities.TaskDeliverMail,
 			}, nil
 		}
 	}
@@ -53,6 +54,12 @@ var (
 // requireHostPickSupport fails closed BEFORE a host pick is sent to create.
 func requireHostPickSupport(host string) error {
 	return requireHostPickOn(hostPickOnCreate, host)
+}
+
+// requireTaskDeliverMail fails closed BEFORE --deliver mail is sent.
+func requireTaskDeliverMail() error {
+	resp, err := pingViaDaemon()
+	return daemon.RequireTaskDeliverMail("--deliver", resp, err)
 }
 
 func requireHostPickOn(surface daemon.HostPickSurface, host string) error {

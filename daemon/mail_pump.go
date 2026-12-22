@@ -1,0 +1,341 @@
+package daemon
+
+// The mail pump (#8235 "Waking", scoped to task mail): mail a task stores in
+// "mail" mode (task_mail.go) is pulled by the recipient with `af mail
+// check`, so something has to tell an idle agent it has mail. On each status
+// poll the pump looks at every live session with unhandled mail from a task:
+//
+//   - Nudge. When that mail includes messages not yet nudged for the
+//     recipient, and the recipient is idle, not at a usage limit, has a
+//     runtime, has no TUI attached or focused on it, carries no other
+//     attention request, and its composer is PROVABLY empty, the pump types
+//     one fixed line — never a message body — through the same guarded send
+//     every automated delivery takes, with the checks repeated under the
+//     session's op lock. One line covers all unread mail. Each covered
+//     message is then marked nudged (durable, so a restart never re-nudges);
+//     mail that arrives later may nudge again. A refused check types nothing
+//     and the next poll looks again. There is no repeating nudge.
+//   - Flag. Task mail still unhandled 30 minutes after its nudge — or 30
+//     minutes after it was stored, when no nudge was ever possible — raises
+//     the session's "needs you" attention, once per batch (the durable
+//     flagged mark), so an ignored or ambiguous nudge never leaves mail
+//     sitting silently. A session at a usage limit is already flagged by the
+//     limit itself and is not raised twice. The request is not cleared by the
+//     agent working; it clears when the flagged mail is handled (or the user
+//     dismisses it).
+//
+// Ordinary agent-to-agent mail never wakes or flags anything here: only mail
+// from task:<id> senders, which only the daemon's mail-mode delivery stamps.
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/sachiniyer/agent-factory/config"
+	"github.com/sachiniyer/agent-factory/log"
+	"github.com/sachiniyer/agent-factory/mail"
+	"github.com/sachiniyer/agent-factory/session"
+)
+
+// taskMailAttentionAfter is how long task mail may sit unhandled after its
+// nudge (or its arrival, when no nudge was possible) before the pump raises
+// "needs you". The epic's 30 minutes (#8235, Waking).
+var taskMailAttentionAfter = 30 * time.Minute
+
+// mailPumpComposerEmpty proves the recipient's composer is empty through a
+// non-consuming preview. A var so tests can stand in for a pane.
+var mailPumpComposerEmpty = reportComposerProvableEmpty
+
+// mailPumpSend is the guarded send the nudge types through. A var so tests
+// can observe exactly what the pump would type without a tmux pane.
+var mailPumpSend = func(m *Manager, req SendPromptRequest, guard func(*session.Instance, string) error) (session.PromptDeliveryStatus, error) {
+	return m.sendPromptGuarded(req, guard)
+}
+
+// taskMailNudgeLine is the only text the pump ever types.
+func taskMailNudgeLine(n int) string {
+	if n == 1 {
+		return "You have 1 new af message. Run: af mail check"
+	}
+	return fmt.Sprintf("You have %d new af messages. Run: af mail check", n)
+}
+
+// isTaskMail reports whether a message came from a task's mail-mode delivery.
+func isTaskMail(msg mail.Message) bool {
+	return strings.HasPrefix(msg.From, "task:")
+}
+
+// errMailPumpHeld is the guard's veto: nothing typed, look again next poll.
+var errMailPumpHeld = errors.New("mail pump nudge held")
+
+// startMailPump runs one pump pass in the background, at most one at a time:
+// a nudge waits on a pane, and the status tick must not wait with it.
+func (m *Manager) startMailPump() {
+	if !m.Ready() || !m.mailPumpBusy.CompareAndSwap(false, true) {
+		return
+	}
+	go func() {
+		defer m.mailPumpBusy.Store(false)
+		m.pumpTaskMail()
+	}()
+}
+
+// pumpTaskMail is one pass over every tracked session whose project has a
+// mailbox on disk. It never creates a mailbox: a project with no mail has
+// nothing to pump.
+func (m *Manager) pumpTaskMail() {
+	if !m.Ready() {
+		return
+	}
+	// A daemon stop joins the pass: a nudge mid-transport is a delivery.
+	done, admitted := beginTaskDelivery()
+	if !admitted {
+		return
+	}
+	defer done()
+	type target struct {
+		repoID string
+		inst   *session.Instance
+	}
+	var targets []target
+	m.mu.Lock()
+	for key, inst := range m.instances {
+		if inst == nil {
+			continue
+		}
+		rid, _ := splitDaemonInstanceKey(key)
+		targets = append(targets, target{repoID: rid, inst: inst})
+	}
+	m.mu.Unlock()
+	boxes := map[string]*mailBox{}
+	for _, tg := range targets {
+		box, seen := boxes[tg.repoID]
+		if !seen {
+			box = m.existingMailBox(tg.repoID)
+			boxes[tg.repoID] = box
+		}
+		if box == nil {
+			continue
+		}
+		m.pumpSessionMail(tg.repoID, box, tg.inst)
+	}
+}
+
+// existingMailBox returns the project's mailbox only when one exists — open
+// already, or a mail log on disk — so the pump never mints a directory.
+func (m *Manager) existingMailBox(repoID string) *mailBox {
+	if config.ValidateRepoID(repoID) != nil {
+		return nil
+	}
+	m.mailStores.mu.Lock()
+	box := m.mailStores.boxes[repoID]
+	m.mailStores.mu.Unlock()
+	if box != nil {
+		return box
+	}
+	home, err := config.GetConfigDir()
+	if err != nil {
+		return nil
+	}
+	if _, err := os.Stat(filepath.Join(home, "mail", repoID)); err != nil {
+		return nil
+	}
+	box, err = m.mailStoreFor(repoID)
+	if err != nil {
+		log.WarningLog.Printf("mail pump: cannot open %q's mailbox: %v", repoID, err)
+		return nil
+	}
+	return box
+}
+
+// pumpSessionMail runs the nudge, flag and settle steps for one session.
+func (m *Manager) pumpSessionMail(repoID string, box *mailBox, inst *session.Instance) {
+	title := inst.Title
+	if !mailAddressableTitle(title) {
+		return
+	}
+	all := box.store.Unhandled(title, mail.UnhandledFilter{})
+	var taskMail, pending []mail.Message
+	for _, msg := range all {
+		if !isTaskMail(msg) {
+			continue
+		}
+		taskMail = append(taskMail, msg)
+		if _, nudged := msg.NudgedAt[title]; !nudged {
+			pending = append(pending, msg)
+		}
+	}
+	if len(pending) > 0 {
+		m.nudgeTaskMail(repoID, box, inst, len(all), pending)
+	}
+	m.flagTaskMail(repoID, box, inst, taskMail)
+	m.settleTaskMailAttention(repoID, box, inst)
+}
+
+// taskMailNudgeHeld names the first condition that forbids typing into the
+// recipient right now, or "" when every condition holds. It runs once as a
+// cheap pre-check and again as the send guard, under the op lock.
+func (m *Manager) taskMailNudgeHeld(repoID string, inst *session.Instance) string {
+	if !inst.Started() {
+		return "no runtime"
+	}
+	view := inst.LifecycleView()
+	if view.Liveness == session.LiveLimitReached {
+		return "at a usage limit"
+	}
+	if view.Activity() != session.ActivityIdle {
+		return "not idle"
+	}
+	if m.isPollPaused(repoID, inst.Title, inst.ID) {
+		return "a TUI is attached or focused"
+	}
+	if a := inst.Attention(); a != nil && a.Origin != session.AttentionOriginTaskMail {
+		return "it is waiting on another attention request"
+	}
+	if !mailPumpComposerEmpty(inst) {
+		return "its composer is not provably empty"
+	}
+	return ""
+}
+
+// nudgeTaskMail types the wake line when every condition holds, then marks
+// the pending mail nudged. total is all of the recipient's unhandled mail —
+// what `af mail check` will return — so the line's count is honest.
+func (m *Manager) nudgeTaskMail(repoID string, box *mailBox, inst *session.Instance, total int, pending []mail.Message) {
+	if m.taskMailNudgeHeld(repoID, inst) != "" {
+		return
+	}
+	guard := func(cur *session.Instance, rid string) error {
+		if why := m.taskMailNudgeHeld(rid, cur); why != "" {
+			return fmt.Errorf("%w: %s", errMailPumpHeld, why)
+		}
+		return nil
+	}
+	status, err := mailPumpSend(m, SendPromptRequest{
+		ID: inst.ID, Title: inst.Title, RepoID: repoID,
+		Prompt: taskMailNudgeLine(total), TaskOrigin: true,
+	}, guard)
+	switch {
+	case err != nil && (errors.Is(err, errNotAttempted) || isNotAttemptedErr(err)):
+		return // nothing was typed: a later poll tries again
+	case err == nil && status == session.PromptNotDelivered:
+		return // proven not to have arrived: safe to try again
+	}
+	if err != nil {
+		// Ambiguous: the line may have landed. Mark it nudged anyway — a
+		// doubled nudge is harmless, a loop is not — and let the attention
+		// window catch mail the agent never picks up.
+		log.WarningLog.Printf("mail pump: nudge to %q may not have landed: %v", inst.Title, err)
+	} else {
+		log.InfoLog.Printf("mail pump: nudged %q about %d unread af message(s) (%s)", inst.Title, total, status)
+	}
+	for _, msg := range pending {
+		if merr := box.store.MarkNudged(msg.ID, inst.Title); merr != nil && !errors.Is(merr, mail.ErrDurabilityUnconfirmed) {
+			log.WarningLog.Printf("mail pump: cannot record the nudge for %s to %q: %v", msg.ID, inst.Title, merr)
+		}
+	}
+}
+
+// taskMailOverdue reports whether a message has waited past the attention
+// window: measured from its nudge, or from its arrival when it was never
+// nudged.
+func taskMailOverdue(msg mail.Message, recipient string, now time.Time) bool {
+	since := msg.CreatedAt
+	if at, ok := msg.NudgedAt[recipient]; ok {
+		since = at
+	}
+	return now.Sub(since) >= taskMailAttentionAfter
+}
+
+// flagTaskMail raises "needs you" for task mail left unhandled past the
+// window, once per batch: the messages it covers are marked flagged, so a
+// dismissed request or a restart never raises them again, while later mail
+// that goes overdue is a new batch.
+func (m *Manager) flagTaskMail(repoID string, box *mailBox, inst *session.Instance, taskMail []mail.Message) {
+	title := inst.Title
+	now := nowFunc()
+	var overdue []mail.Message
+	for _, msg := range taskMail {
+		if _, flagged := msg.FlaggedAt[title]; flagged {
+			continue
+		}
+		if taskMailOverdue(msg, title, now) {
+			overdue = append(overdue, msg)
+		}
+	}
+	if len(overdue) == 0 {
+		return
+	}
+	// A limit-parked session already reads as blocked; raising would flag
+	// it twice. The batch stays unflagged, so it is raised if the session
+	// comes back and still has not read it.
+	if inst.GetLiveness() == session.LiveLimitReached {
+		return
+	}
+	key := daemonInstanceKey(repoID, title)
+	opLock := m.opLockFor(key)
+	opLock.Lock()
+	defer opLock.Unlock()
+	repoStartLock := m.startLockForRepo(repoID)
+	repoStartLock.Lock()
+	defer repoStartLock.Unlock()
+	m.mu.Lock()
+	current := m.instances[key]
+	m.mu.Unlock()
+	if current != inst {
+		return
+	}
+	if existing := inst.Attention(); existing != nil && existing.Origin != session.AttentionOriginTaskMail {
+		// Already "needs you" for another reason; raise once that clears.
+		return
+	}
+	reason := fmt.Sprintf("%d af message(s) from tasks unread for %s — run af mail check", len(taskMail), taskMailAttentionAfter)
+	undo, err := inst.SetOwnedAttention(reason, session.AttentionOriginTaskMail, now)
+	if err != nil {
+		return // not live: lost, dead, archived, or at a usage limit
+	}
+	if !m.persistAttention(repoID, inst, undo, "raise") {
+		return
+	}
+	log.InfoLog.Printf("mail pump: %q has %d af message(s) from tasks unread past %s; raised needs-you", title, len(overdue), taskMailAttentionAfter)
+	for _, msg := range overdue {
+		if merr := box.store.MarkFlagged(msg.ID, title); merr != nil && !errors.Is(merr, mail.ErrDurabilityUnconfirmed) {
+			log.WarningLog.Printf("mail pump: cannot record the flag for %s to %q: %v", msg.ID, title, merr)
+		}
+	}
+}
+
+// settleTaskMailAttention clears the pump's own "needs you" once no flagged
+// task mail is left unhandled — the mail was handled. It never touches a
+// request another path raised.
+func (m *Manager) settleTaskMailAttention(repoID string, box *mailBox, inst *session.Instance) {
+	if a := inst.Attention(); a == nil || a.Origin != session.AttentionOriginTaskMail {
+		return
+	}
+	key := daemonInstanceKey(repoID, inst.Title)
+	opLock := m.opLockFor(key)
+	opLock.Lock()
+	defer opLock.Unlock()
+	repoStartLock := m.startLockForRepo(repoID)
+	repoStartLock.Lock()
+	defer repoStartLock.Unlock()
+	existing := inst.Attention()
+	if existing == nil || existing.Origin != session.AttentionOriginTaskMail {
+		return
+	}
+	// Read under the op lock the raise takes, so a raise and this settle
+	// serialize and a just-flagged batch is never cleared by a stale read.
+	for _, msg := range box.store.Unhandled(inst.Title, mail.UnhandledFilter{}) {
+		if _, flagged := msg.FlaggedAt[inst.Title]; flagged && isTaskMail(msg) {
+			return
+		}
+	}
+	if undo, cleared := inst.ClearAttention(existing.SetAt); cleared {
+		m.persistAttention(repoID, inst, undo, "clear")
+	}
+}
+

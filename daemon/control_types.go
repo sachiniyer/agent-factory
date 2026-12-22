@@ -424,6 +424,13 @@ type DeliverPromptRequest struct {
 	// claimed session rather than landing top-level. Ignored when the prompt
 	// lands in an existing session.
 	SessionID string `json:"session_id,omitempty"`
+	// Deliver is the owning task's delivery mode (task.Task.Deliver). "mail"
+	// stores Prompt as af mail from task:<TaskID> to Title with MailSubject as
+	// its subject, instead of typing it (daemon/task_mail.go). Daemon-internal
+	// like TaskID: gob loopback only, so no client can ask an ordinary
+	// send-prompt to forge task mail.
+	Deliver     string `json:"-"`
+	MailSubject string `json:"-"`
 }
 
 // DeliverPromptResponse reports how the prompt was handled. Status is "started"
@@ -764,6 +771,11 @@ type PingResponse struct {
 	// two releases honors one and silently drops the other.
 	DeliverHostPick bool `json:"deliver_host_pick,omitempty"`
 	TaskHost        bool `json:"task_host,omitempty"`
+	// TaskDeliverMail: the daemon honors Task.Deliver / TaskUpdate.Deliver
+	// (task/deliver.go). An older daemon drops the field and the task would
+	// keep typing its prompt into the session, so a client setting "mail"
+	// must see true here first.
+	TaskDeliverMail bool `json:"task_deliver_mail,omitempty"`
 	// ConfigHostsEdit: the daemon honors SetConfigValueRequest.HostsEdit. An older
 	// daemon drops the field, so an edit must see true here first.
 	ConfigHostsEdit bool `json:"config_hosts_edit,omitempty"`
