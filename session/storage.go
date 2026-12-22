@@ -195,8 +195,10 @@ func (s *Storage) saveInstances(instances []*Instance, withLock func(path string
 			// data-loss class persistInstanceData's title+ID guard exists to
 			// prevent. Drop the stale in-memory row and let the on-disk
 			// replacement survive the wholesale rewrite verbatim (retained below
-			// outside the ghost reaper). An empty ID on either side is a legacy record and still
-			// matches, mirroring stableIDMatchesForDaemon (#6048 review).
+			// outside the ghost reaper). An empty DISK id is a legacy record and
+			// still matches; an empty in-memory id matches only an empty record —
+			// stableIDMatches, deliberately stricter than the daemon-side
+			// wildcard predicate (#6048 review, #8396).
 			//
 			// Duplicate disk titles are resolved FIRST, newest UpdatedAt wins (ties
 			// keep the earliest), the same rule dedupeInstanceData applies: only

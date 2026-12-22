@@ -262,6 +262,6 @@ af sessions tab-create <title> --kind docs --proposal <slug>
   kinds.
 - The tab has no tmux process, like a web tab. It works for every backend,
   because the store is on the daemon host.
-- The TUI shows a placeholder that says the Docs tab is web only.
+- The TUI opens the docs read-only on `Enter`/`o`; the editor is web-only.
 - `start` and `attach` create this tab for the calling session when it has no
   Docs tab for the slug, and print `"tab": "<name>"`. `detach` closes it.

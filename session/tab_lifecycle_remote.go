@@ -157,12 +157,16 @@ func (i *Instance) isOffBoxTabLocked(tab *Tab) bool {
 // stageRemoteCloseLocked records the pending close of an off-box tab in the same
 // critical section that removes its row, so the roster never shows a tab as gone
 // while nothing names a command that may still be running (#5957). Nil for a
-// tab that is not off-box. Caller holds i.mu.
+// tab that is not off-box. TmuxName is the sandbox tmux session name the daemon
+// already knows (tab.sandboxTmux); it survives a sandbox restart — the headless
+// server never persists tab/roster/cleanup state — so the durable record can
+// still tell a restarted sandbox what to kill when it has no roster row for the
+// id. Caller holds i.mu.
 func (i *Instance) stageRemoteCloseLocked(tab *Tab) *RemoteTabCleanupData {
 	if !i.isOffBoxTabLocked(tab) {
 		return nil
 	}
-	h := RemoteTabCleanupData{TabID: tab.ID, Gen: tab.gen}
+	h := RemoteTabCleanupData{TabID: tab.ID, Gen: tab.gen, TmuxName: tab.sandboxTmux}
 	for _, p := range i.pendingRemoteClose {
 		if p == h {
 			return &h
@@ -325,11 +329,20 @@ func (i *Instance) ReconcileOffBoxTabs() (changed bool) {
 // fenced, so it falls back to the roster just read: closed only if the id is
 // still present. That residual check-then-act exists solely for tabs created
 // before generations; every tab a current sandbox creates carries one.
+//
+// TmuxName closes the restart gap: the headless sandbox agent-server never
+// persists tab/roster/cleanup state, so a restart erases the in-memory teardown
+// handle while the surviving tmux session lives on. The durable record carries
+// the sandbox tmux session name, and the close RPC forwards it so a restarted
+// sandbox can kill the survivor by name. A record with a TmuxName is always sent
+// to the sandbox (even with no Gen and no roster row), because only the sandbox
+// can prove the session is gone — the daemon's roster absence proves nothing
+// after a restart.
 func (i *Instance) retryPendingRemoteClose(rs *remoteAgentServer, byID map[string]TabData) (retired bool) {
 	for _, h := range i.PendingRemoteTabClose() {
 		_, present := byID[h.TabID]
-		if h.Gen != "" || present {
-			if cerr := rs.rc.closeTab(h.TabID, h.Gen); cerr != nil && !errors.Is(cerr, ErrTabGone) {
+		if h.Gen != "" || present || h.TmuxName != "" {
+			if cerr := rs.rc.closeTab(h.TabID, h.Gen, h.TmuxName); cerr != nil && !errors.Is(cerr, ErrTabGone) {
 				log.WarningLog.Printf("session %q: close of sandbox tab %q is still unconfirmed and will be retried: %v", i.Title, h.TabID, cerr)
 				continue
 			}

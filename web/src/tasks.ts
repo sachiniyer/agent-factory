@@ -44,6 +44,16 @@ export interface AddTaskInput {
   watchCmd: string;
   prompt: string;
   targetSession: string;
+  /** The target-session field's RAW (untrimmed) value as it stood in the form at
+   *  submit. Only the edit form reads this: `patchedTargetSession` compares it
+   *  against the stored bytes to tell an untouched verbatim-seeded save from an
+   *  explicit whitespace retarget (the field is seeded VERBATIM but submit trims,
+   *  so a trimmed-only comparison would also collapse " mysession " → "mysession"
+   *  onto a no-op — CanonicalTargetSession preserves non-blank values
+   *  byte-for-byte, so those are DISTINCT targets). Absent on hand-built inputs
+   *  (tests) and unused by the add flow, which writes the trimmed `targetSession`
+   *  directly via buildTask. */
+  targetSessionRaw?: string;
   onComplete?: string;
   /** The watch-task concurrency cap, already parsed to the stored int: 0 for
    *  unlimited, and 0 when the submitted shape cannot carry one (#4180). */
@@ -171,6 +181,50 @@ export function patchedWatchCmd(
     return undefined;
   }
   return generated;
+}
+
+/** The target_session value to send in an edit's UpdateTask patch, or `undefined`
+ *  to leave the stored target unchanged. The TUI twin of the same rule as
+ *  patchedWatchCmd, but with a RAW byte comparison instead of a trimmed one: the
+ *  form seeds the target input VERBATIM from the stored value but submit trims
+ *  surrounding whitespace, so a stored TargetSession with leading/trailing
+ *  whitespace (a deliberately first-class state — CLI / TUI ship it verbatim,
+ *  and CanonicalTargetSession preserves non-blank values byte-identically) would
+ *  otherwise be rewritten as a target_session patch on an untouched save. That
+ *  patch is byte-different from the stored value, which the daemon stores RAW
+ *  and its retarget heuristic compares byte-wise against the stored bytes
+ *  (CanonicalTargetSession is identity for non-blank values), so a trimmed
+ *  re-save rewrites the stored bytes — silently redirecting the task to the
+ *  trimmed title at the next fire (delivery looks the session up by EXACT title)
+ *  AND resetting the daemon-owned TargetLostRefusals backoff counter (#8150).
+ *
+ *  `generated` is the field's RAW (untrimmed) value as it stood in the form at
+ *  submit — NOT the submit-trimmed value. A TRIMMED comparison would also
+ *  collapse an explicit whitespace-only retarget (stripping the padding off
+ *  " mysession " → "mysession") onto an untouched no-op, discarding the change:
+ *  CanonicalTargetSession preserves non-blank values byte-for-byte, so
+ *  " mysession " and "mysession" are DISTINCT targets. The raw byte comparison
+ *  sees the difference. A byte-EQUAL form value (an untouched save, or a touch
+ *  that landed back on the stored value) is a true no-op: omit the key so the
+ *  daemon leaves both the stored bytes AND TargetLostRefusals alone. Any
+ *  byte-difference rides the patch with the submit-trimmed value, matching what
+ *  the add flow stores — and the daemon resets the #8150 backoff only when the
+ *  CANONICAL target changed, so a retarget whose trimmed form lands on the same
+ *  canonical title is harmless to send. `stored` is the task's loaded
+ *  target_session. undefined drops out of the JSON patch, the same no-op the
+ *  `host` field uses. */
+export function patchedTargetSession(generated: string, stored: string): string | undefined {
+  // Compare the RAW form value to the stored bytes: the field is seeded
+  // verbatim, so a byte-equal form value means the field was not changed (a true
+  // no-op that must not rewrite the stored bytes or reset TargetLostRefusals,
+  // #8150) — including a touch that landed back on the stored value. Any
+  // byte-difference — including an explicit whitespace-only retarget a trimmed
+  // comparison would wrongly collapse to equal — rides the patch with the
+  // submit-trimmed value, matching what the add flow stores.
+  if (generated === stored) {
+    return undefined;
+  }
+  return generated.trim();
 }
 
 /** THE one predicate for "can this task shape carry a concurrency cap" on the
@@ -1499,6 +1553,11 @@ function taskFormModal(opts: {
       watchCmd,
       prompt: promptArea.value,
       targetSession: targetInput.value.trim(),
+      // The RAW (untrimmed) field value so patchedTargetSession's byte
+      // comparison can tell an untouched verbatim-seeded save from an explicit
+      // whitespace retarget (the field is seeded VERBATIM but submit trims).
+      // buildTask / the add flow ignore this field.
+      targetSessionRaw: targetInput.value,
       onComplete: onCompleteSelect.value,
       maxConcurrentRuns,
       host: hostSelect.value,

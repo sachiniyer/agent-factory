@@ -35,6 +35,17 @@ type tabRuntimeState struct {
 	// instance that never spawns a sibling never needs it.
 	tabSpawnClaims map[string]bool
 
+	// tabTeardownReservations distinguishes the fallback teardown's name
+	// reservation (closeTabByID's !exists branch) from a spawn claim in
+	// tabSpawnClaims. Both maps carry the same name while a fallback kill is in
+	// progress: tabSpawnClaims blocks spawns (uniqueTabTmuxNameReserving
+	// consults it), and tabTeardownReservations lets a concurrent retry detect
+	// that a teardown — not a replacement tab — owns the name, so it returns a
+	// retryable error instead of ErrTabGone and the daemon keeps the durable
+	// record until the first kill's result is known. Guarded by i.mu; lazily
+	// allocated; set and released in lockstep with tabSpawnClaims.
+	tabTeardownReservations map[string]bool
+
 	// tabDisplayClaims is tabSpawnClaims for the roster DISPLAY name: names
 	// derived by in-flight creates but not yet on i.Tabs. Guarded by i.mu.
 	tabDisplayClaims map[string]bool

@@ -338,6 +338,7 @@ func (r *redactor) noteSession(d *session.InstanceData) {
 	for _, cleanup := range d.PendingTabCleanup {
 		r.noteTmuxName(cleanup.TmuxName)
 	}
+	r.notePendingRemoteTabClose(d)
 }
 
 // noteTitle records one raw session title for structured-string and log
@@ -683,6 +684,7 @@ func (r *redactor) redactInstanceData(d *session.InstanceData) {
 			d.PendingTabCleanup[i].TmuxName = redactedMarker
 		}
 	}
+	r.redactPendingRemoteTabClose(d)
 	for i := range d.Tabs {
 		redactTabData(&d.Tabs[i])
 	}

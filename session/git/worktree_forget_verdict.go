@@ -108,12 +108,14 @@ func archivedRegistrationRefusal(repoPath, worktreePath, branchName, archiveNonc
 			worktreePath, err)
 	}
 	var nonceIdentityErr error
+	nonceAdmitted := false
 	if archiveNonce != "" {
 		switch err := VerifyArchiveOccupant(worktreePath, archiveNonce, time.Time{}); {
 		case err == nil:
-			// The nonce admits the occupant — with the same detached-HEAD
-			// rescue the cleanup runs on this arm.
-			return unreachableDetachedHeadRefusal(repoPath, worktreePath)
+			// The nonce is the stronger proof — admit regardless of the
+			// registration's branch spelling. The detached-HEAD rescue guard
+			// runs after every admission path below, mirroring the kill.
+			nonceAdmitted = true
 		case errors.Is(err, errWorktreeIdentityMismatch):
 			nonceIdentityErr = err
 		default:
@@ -122,27 +124,40 @@ func archivedRegistrationRefusal(repoPath, worktreePath, branchName, archiveNonc
 				worktreePath, err)
 		}
 	}
-	if branchName != "" {
-		expected := "refs/heads/" + branchName
-		if branch != expected {
+	if !nonceAdmitted {
+		if branchName != "" {
+			expected := "refs/heads/" + branchName
+			if branch != expected {
+				return worktreeIdentityMismatchOccupantf(branch,
+					"refusing to remove %s: git registers it with branch %q, not this session's %q — it is not provably this session's worktree; leaving it and the record in place",
+					worktreePath, branch, expected)
+			}
+		}
+		if nonceIdentityErr != nil {
 			return worktreeIdentityMismatchOccupantf(branch,
-				"refusing to remove %s: git registers it with branch %q, not this session's %q — it is not provably this session's worktree; leaving it and the record in place",
-				worktreePath, branch, expected)
+				"refusing to remove %s: %v; leaving it and the record in place",
+				worktreePath, nonceIdentityErr)
 		}
 	}
-	if nonceIdentityErr != nil {
-		return worktreeIdentityMismatchOccupantf(branch,
-			"refusing to remove %s: %v; leaving it and the record in place",
-			worktreePath, nonceIdentityErr)
-	}
-	return nil
+	// The detached-HEAD rescue guard runs for every admitted occupant, mirroring
+	// the kill's hoisted guard: a detached HEAD at a commit no ref contains
+	// survives only in the registration leaf's reflog, which the removal
+	// destroys. The branch-admitted case is a no-op in practice (a detached
+	// worktree reports no `branch` line so the branch comparison refuses before
+	// reaching here), but the legacy branchless case — admitted on the occupant
+	// binding alone — has no ref proving its commits reachable.
+	return unreachableDetachedHeadRefusal(repoPath, worktreePath)
 }
 
 // unreachableDetachedHeadRefusal is the verdict twin of
 // cleanupRun.refuseUnreachableDetachedHead (worktree_cleanup_modes.go): a
 // detached HEAD at a commit no ref contains survives only in the registration
 // leaf's reflog, which the removal destroys — so the cleanup refuses as
-// needs-operator and names the sha.
+// needs-operator and names the sha. Runs for every admitted occupant, mirroring
+// the kill's hoisted guard: the branch-admitted case is a no-op in practice
+// (a detached worktree reports no `branch` line so the branch comparison
+// refuses before reaching here), but the legacy branchless case — admitted on
+// the occupant binding alone — has no ref proving its commits reachable.
 func unreachableDetachedHeadRefusal(repoPath, worktreePath string) error {
 	headRef, err := runBoundedWorktreeGit(repoPath, false, "-C", worktreePath, "rev-parse", "--abbrev-ref", "HEAD")
 	if err != nil {

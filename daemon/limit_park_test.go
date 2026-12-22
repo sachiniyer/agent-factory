@@ -26,18 +26,46 @@ import (
 // instance.Start return immediately.
 type limitBannerCreateBackend struct {
 	*session.FakeBackend
+	banner string
 }
 
-func (limitBannerCreateBackend) Preview(*session.Instance) (string, error) {
-	return "Claude usage limit reached. Your limit will reset at 2pm (America/New_York)", nil
+func (b limitBannerCreateBackend) Preview(*session.Instance) (string, error) {
+	return b.banner, nil
+}
+
+// limitBannerResetLead is how far ahead of the install-time clock the fixture
+// banner's reset sits: inside the 5h window a bare clock-time reset is read
+// against (task.fiveHourLimitWindow), so the parse always lands on a future
+// wall, and far enough out that no test outlives it.
+const limitBannerResetLead = 2 * time.Hour
+
+// futureLimitBanner renders a Claude 5h-window banner whose bare clock-time
+// reset is lead after now, in America/New_York. A fixed "2pm" here made the
+// fixture's wall already spent from 14:02 to ~09:00 New York time, because a
+// passed time-only reset reads as today's spent wall (nextTimeOfDay), so the
+// account-swap fence test failed ~19h a day (#8556). The same rendering is
+// pinned against the parser at several base times in
+// task/limit_banner_clock_test.go.
+func futureLimitBanner(t *testing.T, now time.Time, lead time.Duration) string {
+	t.Helper()
+	loc, err := time.LoadLocation("America/New_York")
+	if err != nil {
+		t.Fatalf("load America/New_York: %v", err)
+	}
+	return "Claude usage limit reached. Your limit will reset at " +
+		now.Add(lead).In(loc).Format("3:04pm") + " (America/New_York)"
 }
 
 func installLimitBannerBackend(t *testing.T) {
 	t.Helper()
+	// Rendered once from the real clock: the readiness detector resolves the
+	// banner against task's own time.Now, and the swap fence reads nowFunc, so
+	// both see a reset limitBannerResetLead ahead whatever the time of day.
+	banner := futureLimitBanner(t, time.Now(), limitBannerResetLead)
 	restore := session.SetBackendFactoryForTest(func(_ session.InstanceOptions, _ string) (session.Backend, error) {
 		backend := session.NewFakeBackend()
 		backend.CompleteStart()
-		return limitBannerCreateBackend{backend}, nil
+		return limitBannerCreateBackend{FakeBackend: backend, banner: banner}, nil
 	})
 	t.Cleanup(restore)
 }
