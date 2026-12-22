@@ -65,19 +65,60 @@ func (i *Instance) ClaudeRefusedSinceLastPrompt(now time.Time, banner string) bo
 // LimitSightingIsResidue is the residue verdict the daemon poll and the
 // readiness wait consult before honouring a usage-limit sighting: the pane's
 // banner is the row's own recorded wall left over after that wall ended
-// (RecordedLimitWallExpired), and no refusal was recorded since the last
-// prompt that could make it a fresh one (ClaudeRefusedSinceLastPrompt, #8473).
-// freshRefusal reports the second half on its own, so a caller that goes on to
-// park can tell the park the sighting is new evidence rather than a re-read.
-// now is the caller's clock, the one its prompt sends are stamped with; it
-// bounds which transcript records count (a record stamped later is not yet
-// evidence), exactly as for ClaudeActiveLimitReset.
-func (i *Instance) LimitSightingIsResidue(now time.Time, prefix string, count int, evidence, bannerText string, freshRuntime bool) (residue, freshRefusal bool) {
+// (RecordedLimitWallExpired), and nothing proves it a fresh emission. Two
+// signals do: a refusal recorded since the last prompt
+// (ClaudeRefusedSinceLastPrompt, #8473), and a banner that itself names a
+// dated reset still ahead (bannerNamesStandingWall, #8634) — unless the
+// session's own transcript shows a turn served after the refusal that printed
+// it (claudeTurnServedSinceBanner): the wall ended early. freshRefusal
+// reports either on its own, so a caller that goes on to park can tell the
+// park the sighting is new evidence rather than a re-read — it parks on the
+// sighting's own claim, never the expired one's spent reset or send
+// tombstone. now is the caller's clock, the one its prompt sends are stamped
+// with; it bounds which transcript records count (a record stamped later is
+// not yet evidence), exactly as for ClaudeActiveLimitReset.
+//
+// datedReset is the pane parse's reset when the banner's phrase named an
+// explicit calendar date (task.LimitSighting.DatedReset), zero otherwise.
+func (i *Instance) LimitSightingIsResidue(now time.Time, prefix string, count int, evidence, bannerText string, datedReset time.Time, freshRuntime bool) (residue, freshRefusal bool) {
 	if !i.RecordedLimitWallExpired(prefix, count, evidence, freshRuntime) {
 		return false, false
+	}
+	if bannerNamesStandingWall(now, datedReset) && !i.claudeTurnServedSinceBanner(now, bannerText, evidence) {
+		return false, true
 	}
 	if i.ClaudeRefusedSinceLastPrompt(now, bannerText) {
 		return false, true
 	}
 	return true, false
+}
+
+// datedLimitResetHorizon is how far ahead a banner's dated reset may lie and
+// still be a wall's: Claude's longest window is a week (task's
+// claudeStaleResetWindow), so no fresh banner names a reset further out. A
+// yearless date that passed more than a week ago resolves to next year's
+// occurrence; this bound keeps such a stale banner from parking the row for a
+// year.
+const datedLimitResetHorizon = 7 * 24 * time.Hour
+
+// bannerNamesStandingWall reports whether a sighting's own dated reset proves
+// the wall it shows still stands (#8634). The residue verdict otherwise judges
+// a sighting only against the recorded claim's reset, and a recorded claim
+// can match a banner it did not produce: one with no phrase of its own (its
+// clause clipped, a reset-less hold, the native wait status) admits any phrase
+// at its position, and one carrying the same phrase may hold a different,
+// spent instant (a transcript correction, a borrowed shadow). Once that claim
+// expires, a live banner reading "resets Dec 23, 5am" at the recorded
+// position is filed as residue — the row settles Ready and every delivery is
+// typed into a quota-dead composer. Nothing else rescues it: no new turn
+// starts, so the transcript records no fresh refusal.
+//
+// A dated phrase is the banner's own fact, not a reading-clock guess:
+// re-parsing it later resolves to the same instant, and a date that just
+// passed stays this year's. So a dated reset still ahead is a wall, and a
+// dated reset already passed is the stale banner it always was — neither
+// rolls forward, the property #6959 and #6765 protect. Time-only, weekday and
+// relative phrases resolve against the reading clock and never qualify.
+func bannerNamesStandingWall(now, datedReset time.Time) bool {
+	return datedReset.After(now) && datedReset.Sub(now) <= datedLimitResetHorizon
 }

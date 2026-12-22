@@ -248,20 +248,29 @@ func TestCompactionKeepsOpenQuestionsAndTheirAnswers(t *testing.T) {
 	// old, and still waiting — it must survive.
 	open := appendQuestion(t, s, "w1", "human", testQuestionPayload())
 	require.NoError(t, s.MarkHandled(open.ID, "human"))
-	// An answered question whose answer the asker read: both go.
+	// An answered question whose answer the asker read: the pair is the
+	// session's history and is kept forever (2026-12-17).
 	done := appendQuestion(t, s, "w1", "human", testQuestionPayload())
 	ans, err := s.AppendAnswer(answerMessage(t, "human", done.ID, AnswerPayload{Text: "x"}))
 	require.NoError(t, err)
 	require.NoError(t, s.MarkHandled(ans.ID, "w1"))
+	// Ordinary handled mail of the same age still goes.
+	plain, err := s.Append(testMessage())
+	require.NoError(t, err)
+	require.NoError(t, s.MarkHandled(plain.ID, "worker"))
 
 	s.now = time.Now
 	res, err := s.Compact(DefaultRetention)
 	require.NoError(t, err)
-	assert.Equal(t, 1, res.MessagesKept)
-	assert.Equal(t, 2, res.MessagesDropped)
+	assert.Equal(t, 3, res.MessagesKept)
+	assert.Equal(t, 1, res.MessagesDropped)
 	_, err = s.Question(open.ID)
 	assert.NoError(t, err)
-	_, err = s.Question(done.ID)
+	st, err := s.Question(done.ID)
+	require.NoError(t, err)
+	require.NotNil(t, st.Answer)
+	assert.Equal(t, ans.ID, st.Answer.ID)
+	_, err = s.Get(plain.ID)
 	assert.ErrorIs(t, err, ErrNotFound)
 
 	// An answered question kept for a reason of its own (here: the answerer's
@@ -276,7 +285,7 @@ func TestCompactionKeepsOpenQuestionsAndTheirAnswers(t *testing.T) {
 	s.now = time.Now
 	_, err = s.Compact(DefaultRetention)
 	require.NoError(t, err)
-	st, err := s.Question(q.ID)
+	st, err = s.Question(q.ID)
 	require.NoError(t, err)
 	require.NotNil(t, st.Answer)
 	assert.Equal(t, a.ID, st.Answer.ID)
@@ -305,13 +314,71 @@ func TestCompactionKeepsAnOldQuestionUnderAFreshAnswer(t *testing.T) {
 	require.NotNil(t, st.Answer)
 	assert.Equal(t, a.ID, st.Answer.ID)
 
-	// Once the answer is read and old, both go.
+	// Once the answer is read and old, the pair is still kept, together.
 	require.NoError(t, s.MarkHandled(a.ID, "w1"))
-	s.now = func() time.Time { return time.Now().Add(40 * 24 * time.Hour) }
+	s.now = func() time.Time { return time.Now().Add(400 * 24 * time.Hour) }
 	_, err = s.Compact(DefaultRetention)
 	require.NoError(t, err)
-	_, err = s.Question(q.ID)
+	st, err = s.Question(q.ID)
+	require.NoError(t, err)
+	require.NotNil(t, st.Answer)
+	assert.Equal(t, a.ID, st.Answer.ID)
+}
+
+// Only the settling answer rides with its question. A plain `--type answer`
+// reply to the same question is ordinary mail and compacts on the 30-day
+// rule, so the forever exemption cannot be used to pin arbitrary mail.
+func TestCompactionDropsPlainRepliesToKeptQuestions(t *testing.T) {
+	s := openAt(t, t.TempDir(), time.Now().Add(-40*24*time.Hour))
+	q := appendQuestion(t, s, "w1", "human", testQuestionPayload())
+	plain, err := s.Append(Message{From: "human", To: "w1", Recipients: []string{"w1"}, Type: TypeAnswer, ReplyTo: q.ID, Body: "postgres pls"})
+	require.NoError(t, err)
+	require.NoError(t, s.MarkHandled(plain.ID, "w1"))
+	a, err := s.AppendAnswer(answerMessage(t, "human", q.ID, AnswerPayload{Choices: []string{"Postgres"}}))
+	require.NoError(t, err)
+	require.NoError(t, s.MarkHandled(a.ID, "w1"))
+
+	s.now = time.Now
+	res, err := s.Compact(DefaultRetention)
+	require.NoError(t, err)
+	assert.Equal(t, 2, res.MessagesKept)
+	assert.Equal(t, 1, res.MessagesDropped)
+	_, err = s.Get(plain.ID)
 	assert.ErrorIs(t, err, ErrNotFound)
+	st, err := s.Question(q.ID)
+	require.NoError(t, err)
+	require.NotNil(t, st.Answer)
+	assert.Equal(t, a.ID, st.Answer.ID)
+}
+
+// Thousands of kept pairs stay cheap to compact and reload, survive both, and
+// do not count against the unhandled cap once read.
+func TestCompactionKeepsManyAnsweredPairsCheaply(t *testing.T) {
+	const pairs = 3000
+	dir := t.TempDir()
+	s := openAt(t, dir, time.Now().Add(-400*24*time.Hour))
+	for range pairs {
+		q := appendQuestion(t, s, "w1", "human", testQuestionPayload())
+		a, err := s.AppendAnswer(answerMessage(t, "human", q.ID, AnswerPayload{Choices: []string{"SQLite"}}))
+		require.NoError(t, err)
+		require.NoError(t, s.MarkHandled(a.ID, "w1"))
+	}
+	assert.Equal(t, 0, s.UnhandledCount(), "answered, read pairs are not unhandled mail")
+
+	s.now = time.Now
+	start := time.Now()
+	res, err := s.Compact(DefaultRetention)
+	require.NoError(t, err)
+	assert.Less(t, time.Since(start), 5*time.Second)
+	assert.Equal(t, 2*pairs, res.MessagesKept)
+	assert.Equal(t, 0, res.MessagesDropped)
+
+	start = time.Now()
+	r, err := Open(dir)
+	require.NoError(t, err)
+	assert.Less(t, time.Since(start), 5*time.Second)
+	assert.Equal(t, 0, r.UnhandledCount())
+	assert.Len(t, r.Questions(QuestionFilter{Party: "w1", Answered: true}), pairs)
 }
 
 // A reply sent as plain mail — type answer, reply_to the question, but no

@@ -812,13 +812,12 @@ func (s *Store) Compact(retention time.Duration) (CompactResult, error) {
 	var kept []*Message
 	res := CompactResult{}
 	answers := s.answerIndexLocked()
-	liveAnswers := answersKeptOnTheirOwn(answers, cutoff)
 	keptIDs := map[string]bool{}
 	for _, m := range s.order {
-		// An open question survives whatever its age: its asker is still
-		// polling for the answer — and an answer survives as long as its
-		// question does, or the question would read as open again (#8448).
-		if !messageUnhandled(m) && m.CreatedAt.Before(cutoff) && !keepForQuestion(m, answers, liveAnswers, keptIDs) {
+		// A structured question and its settling answer survive whatever
+		// their age: open, the asker is still polling; answered, the pair is
+		// the session's history, kept forever (#8448, keepForQuestion).
+		if !messageUnhandled(m) && m.CreatedAt.Before(cutoff) && !keepForQuestion(m, answers, keptIDs) {
 			res.MessagesDropped++
 			continue
 		}
