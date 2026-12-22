@@ -2088,8 +2088,10 @@ The rules:
 - **One source per file.** Setting both `push_token_file` and
   `push_token_command` in the same file is a load error. Across files, a
   project's source wins whole: a project that sets a command doesn't inherit
-  the global file. To clear one, set it to `''` (or `af config unset
-  --project <path> <key>` for a project).
+  the global file. A blank value means not set, so a project whose own
+  leaf is blank still uses the global source, never the daemon's login. To
+  clear one, set it to `''` (or `af config unset --project <path> <key>` for
+  a project).
 - **Never checked in.** Like the rest of `[hook_credentials]`, a value in a
   repository's `.agent-factory` config is a load error.
 - **When af can't tell which project.** If a session's project config can't
@@ -2103,7 +2105,9 @@ output from a failed clone or fetch is scrubbed of it. `af config get --repo
 <path> hook_credentials.push_token_file` (or `push_token_command`) shows the
 source a project resolves to. `af doctor` lists the global source and each
 project's own, and warns about a token file the daemon would refuse. Neither
-ever shows a token, and `af doctor` doesn't print a command's text.
+ever shows a token, and `af doctor` doesn't print a command's text. An `af
+bug-report` bundle replaces `push_token_command`'s whole value with a
+redaction marker.
 
 Docker sandboxes are never lent push credentials, so a token source doesn't
 apply to them. A Docker session authenticates with whatever its image,

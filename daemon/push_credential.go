@@ -332,7 +332,12 @@ var repoConfigFor = func(ctx context.Context, root string) (*config.ResolvedConf
 	if err != nil {
 		return nil, err
 	}
-	return config.ResolveConfigForRepoContext(ctx, repo)
+	// Strict: which credential a project is lent, and whether it is lent one,
+	// need the project's COMPLETE personal policy. The ordinary resolve turns
+	// an unreadable registry into "no personal layer", which would drop a
+	// project's narrow token source (lending the daemon's login) or its
+	// push = false (review on #8662).
+	return config.ResolveConfigForRepoContextStrict(ctx, repo)
 }
 
 // hookPushLicenceAttempts is how many times the hook push-licence probe asks

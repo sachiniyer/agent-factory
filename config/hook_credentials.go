@@ -1,6 +1,7 @@
 package config
 
 import (
+	"context"
 	"fmt"
 	"path/filepath"
 	"strings"
@@ -100,32 +101,78 @@ func validateHookCredentials(h HookCredentialsConfig) error {
 }
 
 // resolveHookPushTokenSource makes the two token-source leaves resolve as ONE
-// setting. The table merges leaf-wise, so a global push_token_file and a
-// personal push_token_command would otherwise both survive the merge; the
-// project's source wins whole, and the leaf it did not set is dropped together
-// with its provenance. Each layer already names at most one leaf
-// (validateHookCredentials), so the only way both survive is from two layers.
-func resolveHookPushTokenSource(res *ResolvedConfig) {
+// setting, the project's source winning whole over the global one (#8655).
+// The table merges leaf-wise, which gets two cases wrong on its own:
+//
+//   - a global push_token_file and a personal push_token_command would both
+//     survive the merge; the project's command must replace the global file;
+//   - a BLANK personal leaf (`push_token_file = ""`, or what
+//     `af config set --project … push_token_file ”` writes) would win over
+//     the global value and resolve to no source at all — silently lending the
+//     daemon's full login to a project whose operator only cleared its own
+//     narrow token (security review on #8662). Blank means "not set here":
+//     the global source still applies.
+//
+// So the effective source is the personal layer's non-blank leaf when it has
+// one, else the global table's source, and the leaves and their provenance
+// are rewritten to say exactly that. Each layer names at most one non-blank
+// leaf (validateHookCredentials).
+func resolveHookPushTokenSource(res *ResolvedConfig, global *Config) {
+	var value *ResolvedValue
+	for i := range res.Resolution {
+		if res.Resolution[i].Key == "hook_credentials" {
+			value = &res.Resolution[i]
+			break
+		}
+	}
+	project := SourceProjectPersonal.String()
+	fromProject := func(leaf, v string) bool {
+		return value != nil && value.Origins[leaf].Layer == project && strings.TrimSpace(v) != ""
+	}
 	h := &res.HookCredentials
-	if strings.TrimSpace(h.PushTokenFile) == "" || strings.TrimSpace(h.PushTokenCommand) == "" {
+	keep, keptGlobal := "", false
+	switch {
+	case fromProject("push_token_file", h.PushTokenFile):
+		keep = "push_token_file"
+		h.PushTokenCommand = ""
+	case fromProject("push_token_command", h.PushTokenCommand):
+		keep = "push_token_command"
+		h.PushTokenFile = ""
+	default:
+		// No project source: the global table's, whole — or none.
+		h.PushTokenFile, h.PushTokenCommand = "", ""
+		if global != nil {
+			setting, v, ok := global.HookCredentials.PushTokenSource()
+			switch {
+			case ok && setting == PushTokenFileSetting:
+				h.PushTokenFile, keep, keptGlobal = v, "push_token_file", true
+			case ok:
+				h.PushTokenCommand, keep, keptGlobal = v, "push_token_command", true
+			}
+		}
+	}
+	if value == nil {
 		return
 	}
-	drop := "push_token_command"
-	for i := range res.Resolution {
-		value := &res.Resolution[i]
-		if value.Key != "hook_credentials" {
+	for _, leaf := range []string{"push_token_file", "push_token_command"} {
+		if leaf != keep {
+			delete(value.Origins, leaf)
 			continue
 		}
-		if value.Origins["push_token_command"].Layer == SourceProjectPersonal.String() &&
-			value.Origins["push_token_file"].Layer != SourceProjectPersonal.String() {
-			drop = "push_token_file"
+		if !keptGlobal {
+			continue
 		}
-		delete(value.Origins, drop)
-	}
-	if drop == "push_token_file" {
-		h.PushTokenFile = ""
-	} else {
-		h.PushTokenCommand = ""
+		// The kept value is the global one; say so even where a blank
+		// personal leaf had been recorded as the winner.
+		for _, c := range value.Candidates {
+			if c.Layer == SourceGlobal.String() {
+				if value.Origins == nil {
+					value.Origins = map[string]SourceRef{}
+				}
+				value.Origins[leaf] = SourceRef{Layer: c.Layer, Path: c.Path, Format: c.Format, KeyPath: "hook_credentials." + leaf}
+				break
+			}
+		}
 	}
 }
 
@@ -147,13 +194,30 @@ func validatePushTokenFileLeaf(_ string, value string) error {
 // the daemon's own login is safe only while NO source is configured, because
 // the source the operator named might be the one this session's project
 // resolves to. A registry or personal file that can't be read counts as
-// configured — the caller can't rule a source out.
-func PushTokenSourceConfiguredAnywhere(global *Config) bool {
+// configured — the caller can't rule a source out — and so does a scan ctx
+// ends first: the file reads are ordinary I/O a stalled mount can hold
+// forever, so the scan runs off the caller's goroutine and an unanswered one
+// is a refusal, never a wait (Codex P2 on #8662).
+func PushTokenSourceConfiguredAnywhere(ctx context.Context, global *Config) bool {
 	if global != nil {
 		if _, _, ok := global.HookCredentials.PushTokenSource(); ok {
 			return true
 		}
 	}
+	if ctx.Err() != nil {
+		return true
+	}
+	done := make(chan bool, 1)
+	go func() { done <- personalPushTokenSourceConfigured() }()
+	select {
+	case configured := <-done:
+		return configured
+	case <-ctx.Done():
+		return true
+	}
+}
+
+func personalPushTokenSourceConfigured() bool {
 	projects, err := ListProjects()
 	if err != nil {
 		return true

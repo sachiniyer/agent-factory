@@ -3,6 +3,7 @@ package pushcred
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -176,4 +177,37 @@ func TestReadTokenCancelled(t *testing.T) {
 	assertRefused(t, err, "s.cmd", ReasonCancelled)
 	_, err = ReadToken(context.Background(), TokenSource{Setting: "s"})
 	assertRefused(t, err, "s", ReasonUnset)
+}
+
+// A command that prints its token, exits 0 and leaves a background child on
+// its stdout is answered — and that child does not outlive the read (security
+// review on #8662).
+func TestReadTokenCommandKillsAChildLeftOnStdout(t *testing.T) {
+	pidFile := filepath.Join(t.TempDir(), "child.pid")
+	got, err := ReadToken(context.Background(), TokenSource{Setting: "s.cmd",
+		Command: "echo " + fakeToken + "; sleep 60 & echo $! > " + pidFile})
+	if err != nil || got != fakeToken {
+		t.Fatalf("ReadToken = %q, %v; want the token the command printed before exiting 0", got, err)
+	}
+	raw, err := os.ReadFile(pidFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pid := 0
+	if _, err := fmt.Sscan(strings.TrimSpace(string(raw)), &pid); err != nil || pid <= 0 {
+		t.Fatalf("bad child pid %q", raw)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		// The child is our grandchild, reaped by init once killed; signal 0
+		// reports whether it still exists.
+		if err := syscall.Kill(pid, 0); errors.Is(err, syscall.ESRCH) {
+			return
+		}
+		if time.Now().After(deadline) {
+			_ = syscall.Kill(pid, syscall.SIGKILL)
+			t.Fatalf("the background child %d still runs after the read", pid)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
 }

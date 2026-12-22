@@ -1,6 +1,8 @@
 package config
 
 import (
+	"context"
+	"os"
 	"path/filepath"
 	"testing"
 
@@ -153,11 +155,119 @@ func TestPushTokenSourceSetPerProject(t *testing.T) {
 
 func TestPushTokenSourceConfiguredAnywhere(t *testing.T) {
 	_, _, project := registeredTestProject(t)
-	assert.False(t, PushTokenSourceConfiguredAnywhere(&Config{}), "no source anywhere")
-	assert.True(t, PushTokenSourceConfiguredAnywhere(&Config{HookCredentials: HookCredentialsConfig{PushTokenFile: "/etc/af/t"}}),
+	assert.False(t, PushTokenSourceConfiguredAnywhere(context.Background(), &Config{}), "no source anywhere")
+	assert.True(t, PushTokenSourceConfiguredAnywhere(context.Background(), &Config{HookCredentials: HookCredentialsConfig{PushTokenFile: "/etc/af/t"}}),
 		"a global source counts")
 	writePersonalConfig(t, project.ID, "[hook_credentials]\npush_token_command = \"print-token\"\n")
-	assert.True(t, PushTokenSourceConfiguredAnywhere(&Config{}), "a project's personal source counts")
+	assert.True(t, PushTokenSourceConfiguredAnywhere(context.Background(), &Config{}), "a project's personal source counts")
 	writePersonalConfig(t, project.ID, "[hook_credentials\n")
-	assert.True(t, PushTokenSourceConfiguredAnywhere(&Config{}), "an unreadable personal file can't rule a source out")
+	assert.True(t, PushTokenSourceConfiguredAnywhere(context.Background(), &Config{}), "an unreadable personal file can't rule a source out")
+
+	// A scan the request's context has ended is a refusal, never a wait.
+	writePersonalConfig(t, project.ID, "[hook_credentials]\npush = true\n")
+	require.False(t, PushTokenSourceConfiguredAnywhere(context.Background(), &Config{}), "control: nothing configured")
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	assert.True(t, PushTokenSourceConfiguredAnywhere(ctx, &Config{}), "an unanswered scan can't rule a source out")
+}
+
+// Security review on #8662, item 1: a blank or whitespace personal leaf is
+// NOT a project source. Clearing a project's own token must fall back to the
+// global narrow source, never resolve to "no source" — which lends the
+// daemon's full login. Every combination: either global source, either
+// personal leaf, blank or whitespace, written in the file or through
+// `af config set --project … ”`.
+func TestPushTokenSourceBlankProjectLeafKeepsTheGlobalSource(t *testing.T) {
+	globals := map[string]struct {
+		toml, setting, value string
+	}{
+		"global file":    {"push_token_file = \"/etc/af/global-token\"", PushTokenFileSetting, "/etc/af/global-token"},
+		"global command": {"push_token_command = \"print-global-token\"", PushTokenCommandSetting, "print-global-token"},
+	}
+	for gname, g := range globals {
+		for _, leaf := range []string{"push_token_file", "push_token_command"} {
+			for blankName, blank := range map[string]string{"blank": "", "whitespace": "   "} {
+				for _, how := range []string{"file", "config set"} {
+					t.Run(gname+"/"+leaf+"/"+blankName+"/"+how, func(t *testing.T) {
+						home, repoRoot, project := registeredTestProject(t)
+						writeGlobalTOML(t, home, "[hook_credentials]\npush = true\n"+g.toml+"\n")
+						if how == "file" {
+							writePersonalConfig(t, project.ID, "[hook_credentials]\n"+leaf+" = \""+blank+"\"\n")
+						} else {
+							// First a real project source, then cleared the way
+							// the load error tells people to.
+							first := "/etc/af/project-token"
+							if leaf == "push_token_command" {
+								first = "print-project-token"
+							}
+							_, err := SetProjectConfigValue(repoRoot, "hook_credentials."+leaf, first)
+							require.NoError(t, err)
+							resolved, err := ResolveConfig(repoRoot)
+							require.NoError(t, err)
+							_, v, _ := resolved.HookCredentials.PushTokenSource()
+							require.Equal(t, first, v, "control: the project source wins while it is set")
+							_, err = SetProjectConfigValue(repoRoot, "hook_credentials."+leaf, blank)
+							require.NoError(t, err)
+						}
+						resolved, err := ResolveConfig(repoRoot)
+						require.NoError(t, err)
+						setting, value, ok := resolved.HookCredentials.PushTokenSource()
+						require.True(t, ok, "a cleared project leaf must not resolve to the machine login")
+						assert.Equal(t, g.setting, setting)
+						assert.Equal(t, g.value, value)
+						leafValue, ok := resolved.ResolvedValuePath(g.setting)
+						require.True(t, ok)
+						assert.Equal(t, SourceGlobal.String(), leafValue.Winner.Layer, "the provenance names the global layer")
+						other := PushTokenFileSetting
+						if g.setting == PushTokenFileSetting {
+							other = PushTokenCommandSetting
+						}
+						_, ok = resolved.ResolvedValuePath(other)
+						assert.False(t, ok, "the unused leaf claims no provenance")
+					})
+				}
+			}
+		}
+	}
+}
+
+// writeCorruptProjectRecord adds a newer-schema record that makes the whole
+// registry unreadable (the shape TestResolveConfigDegradesOnUnreadableRegistry
+// uses).
+func writeCorruptProjectRecord(t *testing.T, home string) {
+	t.Helper()
+	dir := filepath.Join(home, ProjectRegistryDirName, "prj_cccccccccccccccccccccccccccccccc")
+	require.NoError(t, os.MkdirAll(dir, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, projectMetadataFileName), []byte(`{"schema_version": 999,
+  "id": "prj_cccccccccccccccccccccccccccccccc", "checkout_id": "chk_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "root": "/repo", "checkout_root": "/repo", "relative_root": "."}`), 0o644))
+	_, err := ListProjects()
+	require.Error(t, err, "the record must genuinely make the registry unreadable")
+}
+
+// Codex P1 on #8662: the ordinary resolve degrades an unreadable registry to
+// "no personal layer", which drops a project's narrow token source and its
+// push = false. The strict resolve the push credential uses refuses instead.
+func TestResolveConfigForRepoContextStrictRefusesAnUnreadableRegistry(t *testing.T) {
+	home, repoRoot, project := registeredTestProject(t)
+	writeGlobalTOML(t, home, "[hook_credentials]\npush = true\n")
+	writePersonalConfig(t, project.ID, "[hook_credentials]\npush = false\npush_token_file = \"/etc/af/project-token\"\n")
+	repo, err := RepoFromPath(repoRoot)
+	require.NoError(t, err)
+
+	resolved, err := ResolveConfigForRepoContextStrict(context.Background(), repo)
+	require.NoError(t, err, "control: a readable registry resolves")
+	_, value, _ := resolved.HookCredentials.PushTokenSource()
+	assert.Equal(t, "/etc/af/project-token", value)
+	assert.False(t, resolved.HookCredentials.Push)
+
+	writeCorruptProjectRecord(t, home)
+	degraded, err := ResolveConfigForRepoContext(context.Background(), repo)
+	require.NoError(t, err)
+	_, _, ok := degraded.HookCredentials.PushTokenSource()
+	require.False(t, ok, "precondition: the ordinary resolve drops the project's source")
+	require.True(t, degraded.HookCredentials.Push, "precondition: and its push = false")
+
+	_, err = ResolveConfigForRepoContextStrict(context.Background(), repo)
+	require.Error(t, err, "the strict resolve refuses an incomplete personal policy")
 }

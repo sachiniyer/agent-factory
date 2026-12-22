@@ -178,6 +178,37 @@ var resolveRepoForBound = func(repo *RepoContext) (*ResolvedConfig, error) {
 // resolve — a worker that finishes after its callers timed out recorded a
 // load that genuinely happened.
 func ResolveConfigForRepoContext(ctx context.Context, repo *RepoContext) (*ResolvedConfig, error) {
+	return boundedRepoResolve(ctx, repo, false)
+}
+
+// resolveRepoForBoundStrict is resolveRepoForBound with the personal policy
+// required: an unreadable project registry fails the resolve instead of
+// degrading to "no personal layer".
+var resolveRepoForBoundStrict = func(repo *RepoContext) (*ResolvedConfig, error) {
+	resolved, err := resolveConfigRootsWithOptions(repo.IdentityPath(), repo.WorkspacePath(),
+		recordInRepoLoadObservation, resolveOptions{requirePersonalPolicy: true})
+	if err != nil {
+		return nil, err
+	}
+	warnRetainedLegacyBareRepoConfig(repo)
+	return resolved, nil
+}
+
+// ResolveConfigForRepoContextStrict is ResolveConfigForRepoContext for a
+// decision that needs the COMPLETE personal policy — which GitHub credential
+// a project's sandboxes are lent, and whether they are lent one at all
+// (#8655, review on #8662). The ordinary resolve degrades an unreadable
+// project registry to "no personal layer", which there would silently drop a
+// project's narrow push token source (lending the daemon's login instead) or
+// its push = false over a global push = true. Here an incomplete read is an
+// error, as for ResolveConfigForIdentityDecisionFromGlobal. It shares the
+// per-repository flight bound, keyed apart from the ordinary resolve so the
+// two never answer each other's callers.
+func ResolveConfigForRepoContextStrict(ctx context.Context, repo *RepoContext) (*ResolvedConfig, error) {
+	return boundedRepoResolve(ctx, repo, true)
+}
+
+func boundedRepoResolve(ctx context.Context, repo *RepoContext, strict bool) (*ResolvedConfig, error) {
 	if ctx == nil {
 		return nil, fmt.Errorf("context is required for bounded repo resolution")
 	}
@@ -188,6 +219,9 @@ func ResolveConfigForRepoContext(ctx context.Context, repo *RepoContext) (*Resol
 		return nil, fmt.Errorf("resolve repository config: %w", err)
 	}
 	key := repo.IdentityPath() + "\x00" + repo.WorkspacePath()
+	if strict {
+		key += "\x00strict"
+	}
 	firstJoin := true
 	for {
 		// A joiner that wakes to a dead ctx must not spawn a fresh worker for
@@ -202,6 +236,9 @@ func ResolveConfigForRepoContext(ctx context.Context, repo *RepoContext) (*Resol
 			flight = &repoResolveFlight{done: make(chan struct{})}
 			repoResolveFlights[key] = flight
 			resolve := resolveRepoForBound // seam read at spawn: the flight may be abandoned by its waiter
+			if strict {
+				resolve = resolveRepoForBoundStrict
+			}
 			go func() {
 				val, err := resolve(repo)
 				repoResolveFlightsMu.Lock()
@@ -645,7 +682,7 @@ func materializeResolution(global *Config, projectRoot string, entries []Manifes
 	}
 	// The token source for lent push credentials is one setting spread over two
 	// leaves: the project's wins whole (#8655).
-	resolveHookPushTokenSource(res)
+	resolveHookPushTokenSource(res, global)
 	// A stored personal branch_prefix resolves as precedence-disallowed; relabel
 	// it as the accepted-but-unapplied state it actually is (#4539) so explain
 	// output and the get/list marker describe it honestly. No-op on the

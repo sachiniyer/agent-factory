@@ -323,7 +323,7 @@ func TestPushTokenSource_AnUnresolvableProjectRefusesWhileASourceIsConfigured(t 
 	}
 
 	configured := true
-	pushConfiguredAnywhere = func(*config.Config) bool { return configured }
+	pushConfiguredAnywhere = func(context.Context, *config.Config) bool { return configured }
 	pf := newPushFixture(t) // the listed host: its licence needs no project config
 	code, got, msg := pf.askOwn(t)
 	requireRefused(t, code, got, msg, refusePushSourceUnresolved)
@@ -339,4 +339,77 @@ func TestPushTokenSource_AnUnresolvableProjectRefusesWhileASourceIsConfigured(t 
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), refusePushSourceUnresolved)
 	assert.True(t, strings.Contains(err.Error(), "never falls back"))
+}
+
+// Codex P1 on #8662, through the REAL resolver: the project's narrow source
+// lives in its personal file, and a registry or personal file that can't be
+// read must refuse — the route and the provision-time fetch alike — never
+// degrade to "no personal layer" and lend the daemon's login.
+func TestPushTokenSource_AnUnreadablePersonalPolicyRefuses(t *testing.T) {
+	prevPause := hookPushLicenceRetryPause
+	hookPushLicenceRetryPause = 0
+	t.Cleanup(func() { hookPushLicenceRetryPause = prevPause })
+
+	setup := func(t *testing.T, hook bool) (*pushFixture, config.Project) {
+		t.Helper()
+		pf := newPushFixture(t) // its AF home is the test's own temp dir
+		if hook {
+			pf.placeHook("me", "ref-me")
+		}
+		home := os.Getenv("AGENT_FACTORY_HOME")
+		require.NotEmpty(t, home)
+		require.NoError(t, os.WriteFile(filepath.Join(home, config.TomlConfigFileName),
+			[]byte("[hook_credentials]\npush = true\n"), 0o600))
+		project, err := config.RegisterProject(pf.me.Path)
+		require.NoError(t, err)
+		path, err := config.ProjectConfigTomlPath(project.ID)
+		require.NoError(t, err)
+		require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o700))
+		require.NoError(t, os.WriteFile(path, []byte("[hook_credentials]\npush_token_file = \""+
+			writeSourceFile(t, testSourceToken+"\n", 0o600)+"\"\n"), 0o600))
+		// Control: the real resolve finds the project's source.
+		code, got, msg := pf.askOwn(t)
+		requireAnsweredWith(t, code, got, msg, testSourceToken)
+		require.Zero(t, pf.tokenReads.Load())
+		return pf, project
+	}
+	breakages := map[string]func(t *testing.T, project config.Project){
+		"corrupt registry record": func(t *testing.T, _ config.Project) {
+			dir := filepath.Join(os.Getenv("AGENT_FACTORY_HOME"), config.ProjectRegistryDirName, "prj_cccccccccccccccccccccccccccccccc")
+			require.NoError(t, os.MkdirAll(dir, 0o755))
+			require.NoError(t, os.WriteFile(filepath.Join(dir, "project.json"), []byte(`{"schema_version": 999,
+  "id": "prj_cccccccccccccccccccccccccccccccc", "checkout_id": "chk_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "root": "/repo", "checkout_root": "/repo", "relative_root": "."}`), 0o644))
+			_, err := config.ListProjects()
+			require.Error(t, err, "the record must make the registry unreadable")
+		},
+		"unreadable personal file": func(t *testing.T, project config.Project) {
+			path, err := config.ProjectConfigTomlPath(project.ID)
+			require.NoError(t, err)
+			// A directory in the file's place: unreadable whoever runs the
+			// test, root included.
+			require.NoError(t, os.Remove(path))
+			require.NoError(t, os.Mkdir(path, 0o700))
+		},
+	}
+	for name, breakIt := range breakages {
+		for _, hook := range []bool{true, false} {
+			placement := "listed host"
+			if hook {
+				placement = "hook"
+			}
+			t.Run(name+"/"+placement, func(t *testing.T) {
+				pf, project := setup(t, hook)
+				breakIt(t, project)
+				code, got, msg := pf.askOwn(t)
+				assert.NotEqual(t, 200, code, "refused: %s", msg)
+				assert.Empty(t, got.Password)
+				if hook {
+					_, err := pf.fetch(t, pf.me.ID, "https://github.com/owner/repo.git")
+					require.Error(t, err, "the provision-time fetch refuses too")
+				}
+				assert.Zero(t, pf.tokenReads.Load(), "the daemon's own login is never read")
+			})
+		}
+	}
 }

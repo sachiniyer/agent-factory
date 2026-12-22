@@ -91,7 +91,7 @@ func (m *Manager) pushSourceFor(ctx context.Context, owner, root string) (config
 		resolved, _, resolveErr = resolvePushProjectConfig(ctx, root)
 	}
 	if resolveErr != nil || resolved == nil {
-		if pushConfiguredAnywhere(m.Config()) {
+		if pushConfiguredAnywhere(ctx, m.Config()) {
 			m.info().Printf("push credential: withheld from session %s: a push token source is configured and its project config could not be resolved: %v", owner, resolveErr)
 			return configuredPushSource{}, refuseTokenSource(refusePushSourceUnresolved)
 		}

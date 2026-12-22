@@ -11,6 +11,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/sachiniyer/agent-factory/internal/execgroup"
 )
 
 // A configured token source for lent push credentials (#8655): a file or a
@@ -233,18 +235,20 @@ func runTokenCommand(ctx context.Context, command string) (raw []byte, reason, d
 	cmd.Dir = "/"
 	cmd.Stdin = nil
 	cmd.Env = os.Environ()
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.Cancel = func() error {
-		if cmd.Process == nil {
-			return nil
-		}
-		return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-	}
+	// af's one bounded-command contract (internal/execgroup): the command
+	// leads its own group, a deadline SIGKILLs the whole group, and after the
+	// leader exits any member still holding stdout or stderr WaitDelay later
+	// is SIGKILLed too — so a command that exits 0 but leaves a background
+	// child on its stdout does not leave that child running once per
+	// credential request (security review on #8662). A member holding none of
+	// its pipes — an ssh ControlPersist master's proxy a `ssh secrets-host …`
+	// command leaves behind — is deliberately left alone (#7115).
+	execgroup.Lead(cmd)
 	cmd.WaitDelay = time.Second
 	var stdout bytes.Buffer
 	cmd.Stdout = &limitedWriter{w: &stdout, n: maxTokenBytes + 1}
 	cmd.Stderr = io.Discard
-	err := cmd.Run()
+	err := execgroup.Run(cmd)
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		if errors.Is(ctxErr, context.DeadlineExceeded) {
 			return nil, ReasonTimedOut, fmt.Sprintf("killed after %s", TokenSourceTimeout)
