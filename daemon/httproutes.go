@@ -673,7 +673,7 @@ var httpRoutes = []HTTPRoute{
 		Method:         http.MethodPost,
 		sandboxAllowed: true,
 		Path:           "/v1/ListQuestions",
-		Description:    "List the questions the caller asked or must answer, oldest first; state is open (default), answered or all. all_projects spans every project's mailbox and is for the human caller only.",
+		Description:    "List the questions the caller asked or must answer, oldest first (order newest reverses it); state is open (default), answered or all. from keeps one asker, since keeps questions asked at or after a time, and limit keeps the newest n (total counts every match). all_projects spans every project's mailbox and is for the human caller only.",
 		requestType:    reflect.TypeOf(ListQuestionsRequest{}),
 		handler:        func(cs *controlServer) http.HandlerFunc { return rpcHandlerCtx(cs.listQuestionsScoped) },
 	},

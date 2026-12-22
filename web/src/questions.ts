@@ -13,6 +13,12 @@
 //   - listOpenQuestions reads one project by its repo root, the key the session
 //     rows carry (worktree.repo_path). Titles can repeat across projects; the
 //     repo root is what tells their questions apart.
+//   - listAnsweredQuestions reads one session's answered history: the questions
+//     it asked (`from` is its title) since it was created, newest first, at most
+//     `limit` of them; `total` counts them all. The title is the session's mail
+//     identity and a killed session's title can be reused, but a stored question
+//     records only the title, so `since` (the session's created_at) is what
+//     keeps a previous holder's questions out of this one's history.
 //   - isAlreadyAnswered is the daemon's "the first answer stands" refusal (409).
 //   - questionSummary is the header chip, else the question's first line.
 //   - answerWords is a stored answer in words — its choices, then the quoted
@@ -83,6 +89,29 @@ export function answerWords(q: QuestionView): string {
   const parts = [...(a.choices ?? [])];
   if (a.text && a.text.trim() !== "") parts.push(`“${a.text.trim()}”`);
   return parts.join(" · ");
+}
+
+// One session's answered questions (listAnsweredQuestions), as the view shows
+// them: newest first, at most the limit, and the full count.
+export interface AnsweredHistory {
+  sessionId: string;
+  total: number;
+  questions: QuestionView[];
+}
+
+export const ANSWERED_LIMIT = 50;
+
+export async function listAnsweredQuestions(repoPath: string, from: string, since: string | undefined, token: string, limit = ANSWERED_LIMIT): Promise<{ questions: QuestionView[]; total: number }> {
+  const r = await af<{ questions?: QuestionView[]; total?: number }>("ListQuestions", { repo_path: repoPath, state: "answered", from, since: since || undefined, limit, order: "newest" }, token);
+  const got = (r?.questions ?? []).filter((q) => q.state === "answered" && q.answer);
+  if (typeof r?.total === "number") return { questions: got, total: Math.max(r.total, got.length) };
+  // A daemon that predates the filter ignores from/since/limit/order and sends
+  // every answered question of the project, oldest first, with no total.
+  const sinceMs = since ? Date.parse(since) : NaN;
+  const mine = got
+    .filter((q) => q.from === from && (Number.isNaN(sinceMs) || Date.parse(q.created_at) >= sinceMs))
+    .sort((a, b) => b.created_at.localeCompare(a.created_at));
+  return { questions: mine.slice(0, limit), total: mine.length };
 }
 
 export async function listOpenQuestions(repoPath: string, token: string): Promise<QuestionView[]> {

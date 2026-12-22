@@ -564,6 +564,8 @@ type home struct {
 	answerOverlay  *overlay.AnswerOverlay
 	answerTarget   sessionActionTarget
 	answerQuestion daemon.QuestionView
+	// answeredOverlay is the answered-questions list (#8448 follow-up).
+	answeredOverlay *overlay.AnsweredOverlay
 	// proposalTarget is the session the proposal picker was opened for, and
 	// proposalPicks the action behind each of its rows (#8449 TP-8).
 	proposalTarget sessionActionTarget

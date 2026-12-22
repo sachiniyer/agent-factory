@@ -258,11 +258,14 @@ var askShowCmd = &cobra.Command{
 // --- list ---------------------------------------------------------------------------------
 
 var askListCmd = &cobra.Command{
-	Use:   "list [--all] [--state open|answered|all]",
+	Use:   "list [--all] [--state open|answered|all] [--from <session>] [--since <time>] [--limit <n>] [--newest]",
 	Short: "List open questions asked of you (or by you)",
 	Long: "List questions the caller asked or must answer, oldest first, with the asking session in " +
 		"\"from\". Outside an af session that is every question to human in this project; --all spans " +
-		"every project (human only). --state picks open (the default), answered, or all.",
+		"every project (human only). --state picks open (the default), answered, or all.\n\n" +
+		"--from keeps the questions one session asked, and --since keeps those asked at or after an " +
+		"RFC 3339 time. A killed session's title can be reused, so pass the session's own created_at as " +
+		"--since to see only its history. --limit keeps the newest n, and --newest prints newest first.",
 	Args: cobra.NoArgs,
 	RunE: func(cmd *cobra.Command, args []string) error {
 		return runMail(func() (any, error) {
@@ -271,11 +274,30 @@ var askListCmd = &cobra.Command{
 			default:
 				return nil, mailUsage(fmt.Sprintf("--state %q must be open, answered, or all", askListStateFlag))
 			}
+			var since time.Time
+			if askListSinceFlag != "" {
+				t, err := time.Parse(time.RFC3339Nano, askListSinceFlag)
+				if err != nil {
+					return nil, mailUsage(fmt.Sprintf("--since %q is not an RFC 3339 time, like 2026-12-17T09:30:00Z", askListSinceFlag))
+				}
+				since = t
+			}
+			if askListLimitFlag < 0 {
+				return nil, mailUsage(fmt.Sprintf("--limit %d is negative — pass 0 for no limit", askListLimitFlag))
+			}
+			order := daemon.QuestionOrderOldest
+			if askListNewestFlag {
+				order = daemon.QuestionOrderNewest
+			}
 			caller, err := askListCaller()
 			if err != nil {
 				return nil, err
 			}
 			req := daemon.ListQuestionsRequest{
+				From:        askListFromFlag,
+				Since:       since,
+				Limit:       askListLimitFlag,
+				Order:       order,
 				SessionID:   caller.sessionID,
 				RepoID:      caller.repoID,
 				RepoPath:    caller.repoPath,
@@ -361,8 +383,12 @@ var (
 
 	askWaitTimeoutFlag time.Duration
 
-	askListAllFlag   bool
-	askListStateFlag string
+	askListAllFlag    bool
+	askListStateFlag  string
+	askListFromFlag   string
+	askListSinceFlag  string
+	askListLimitFlag  int
+	askListNewestFlag bool
 
 	askAnswerChoiceFlags []string
 	askAnswerTextFlag    string
@@ -386,6 +412,10 @@ func init() {
 
 	askListCmd.Flags().BoolVar(&askListAllFlag, "all", false, "List across every project instead of only the current one (human only)")
 	askListCmd.Flags().StringVar(&askListStateFlag, "state", daemon.QuestionStateOpen, "Which questions: open, answered, or all")
+	askListCmd.Flags().StringVar(&askListFromFlag, "from", "", "Only questions this session (title) asked")
+	askListCmd.Flags().StringVar(&askListSinceFlag, "since", "", "Only questions asked at or after this RFC 3339 time")
+	askListCmd.Flags().IntVar(&askListLimitFlag, "limit", 0, "Keep only the newest n questions (0 keeps all)")
+	askListCmd.Flags().BoolVar(&askListNewestFlag, "newest", false, "Print newest first instead of oldest first")
 
 	askAnswerCmd.Flags().StringArrayVar(&askAnswerChoiceFlags, "choice", nil, "An option label, exactly as listed; repeat for several when the question allows")
 	askAnswerCmd.Flags().StringVar(&askAnswerTextFlag, "text", "", "A free-text answer, when the question allows one")

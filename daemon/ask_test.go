@@ -453,3 +453,43 @@ func TestAsk_ConcurrentAnswersKeepTheFlagOnTheOldestOpenQuestion(t *testing.T) {
 		require.Nilf(t, f.me.Attention(), "round %d: no open question, no flag", round)
 	}
 }
+
+// One session's history (#8448 follow-up): from keeps one asker, since keeps
+// what that session asked once it existed, limit keeps the newest and total
+// still counts every match; order newest reverses the list.
+func TestAsk_ListFiltersOneSessionsHistory(t *testing.T) {
+	f := newMailFixture(t)
+	var ids []string
+	for range 3 {
+		q := f.ask(t, AskQuestionRequest{SessionID: f.me.ID})
+		_, err := f.answer(AnswerQuestionRequest{RepoID: f.repoA, ID: q.ID, Choices: []string{"SQLite"}})
+		require.NoError(t, err)
+		ids = append(ids, q.ID)
+	}
+	other := f.ask(t, AskQuestionRequest{SessionID: f.peer.ID})
+	_, err := f.answer(AnswerQuestionRequest{RepoID: f.repoA, ID: other.ID, Choices: []string{"SQLite"}})
+	require.NoError(t, err)
+
+	var list ListQuestionsResponse
+	require.NoError(t, f.cs.listQuestions(ListQuestionsRequest{
+		RepoID: f.repoA, State: QuestionStateAnswered, From: "me", Limit: 2, Order: QuestionOrderNewest,
+	}, &list))
+	assert.Equal(t, 3, list.Total)
+	require.Len(t, list.Questions, 2)
+	assert.Equal(t, ids[2], list.Questions[0].ID)
+	assert.Equal(t, ids[1], list.Questions[1].ID)
+
+	// A time after every question keeps none: a later holder of the title
+	// does not inherit them.
+	require.NoError(t, f.cs.listQuestions(ListQuestionsRequest{
+		RepoID: f.repoA, State: QuestionStateAnswered, From: "me", Since: time.Now().Add(time.Hour),
+	}, &list))
+	assert.Equal(t, 0, list.Total)
+	assert.Empty(t, list.Questions)
+
+	for _, bad := range []ListQuestionsRequest{{RepoID: f.repoA, Order: "sideways"}, {RepoID: f.repoA, Limit: -1}} {
+		err := f.cs.listQuestions(bad, &list)
+		require.Error(t, err)
+		assert.Equal(t, http.StatusBadRequest, mailHTTPStatus(t, err))
+	}
+}

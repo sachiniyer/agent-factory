@@ -86,6 +86,15 @@ swaps its tile and mark colors every second, so you can see it from another tab.
 When your system asks for reduced motion, neither the circle nor the favicon blinks,
 the circle has a ring around it, the working spinner does not turn, and the chip's bell is still.
 
+Once you answer a session's `af ask` question, its card goes away, and the
+answer joins a collapsed **Answered questions (N)** list in the same place,
+between the session header and its terminal. Open it to see each answered
+question, newest first: the question, the options you picked and any text you
+wrote, who answered, and when. The list shows the newest 50 and is absent
+while the session has none. Answered questions and their answers are kept
+forever. A killed session's title can be reused, so a session lists only the
+questions asked since it was created.
+
 When the browser loses its connection to the daemon (the event stream or the focused terminal's socket) for more than about two seconds, the pane header shows **Reconnecting…** with the time of the next retry, and the rail says the same on desktop. It is a static glyph plus words, with no animation, and it clears when the connection returns. Keystrokes typed meanwhile are queued, in order, and delivered on reconnect; only past a 64 KiB backlog does the terminal say "typing was not delivered".
 
 The **funnel** opens state checkboxes: **Needs attention · Idle · Working · Waiting

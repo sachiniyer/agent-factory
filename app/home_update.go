@@ -344,6 +344,8 @@ func (m *home) Update(msg tea.Msg) (_ tea.Model, titled tea.Cmd) {
 		return m.handleQuestionLoaded(msg)
 	case questionAnsweredMsg:
 		return m.handleQuestionAnswered(msg)
+	case answeredQuestionsLoadedMsg:
+		return m.handleAnsweredQuestionsLoaded(msg)
 	case proposalsLoadedMsg:
 		return m.handleProposalsLoaded(msg)
 	case proposalActedMsg:
@@ -787,6 +789,8 @@ func (m *home) dispatchKeyAction(msg tea.KeyMsg) (mod tea.Model, cmd tea.Cmd) {
 		return m.handleStateFilterRail(msg)
 	case stateAnswerQuestion:
 		return m.handleStateAnswerQuestion(msg)
+	case stateAnsweredQuestions:
+		return m.handleStateAnsweredQuestions(msg)
 	case stateSelectProposal:
 		return m.handleStateSelectProposal(msg)
 	case stateNameProposal:

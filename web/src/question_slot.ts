@@ -10,18 +10,22 @@
 // every update that arrives meanwhile (the newest entries win), and a failed
 // load is retried on the next update with something to show. mountBefore()
 // names the node the panel goes before (the terminal host); place() keeps it
-// there, directly above the host, exactly while a card is showing.
+// there, directly above the host, exactly while a card is showing. The
+// session's answered history (a collapsed "Answered questions (N)" list) rides
+// in the same panel and chunk, so a session with history but no open question
+// shows the panel too, and one with neither keeps it out of the DOM.
 
 import type { QuestionCardActions } from "./question_card.js";
-import type { QuestionEntry } from "./questions.js";
+import type { AnsweredHistory, QuestionEntry } from "./questions.js";
 
 type CardModule = typeof import("./question_card.js");
 
 export class QuestionSlot {
   readonly el = document.createElement("div");
-  private panel: { update(e: readonly QuestionEntry[]): void } | null = null;
+  private panel: { update(e: readonly QuestionEntry[], h: AnsweredHistory | null): void } | null = null;
   private loading = false;
   private latest: readonly QuestionEntry[] = [];
+  private history: AnsweredHistory | null = null;
   private anchor: HTMLElement | null = null;
 
   constructor(private readonly actions: QuestionCardActions, private readonly load: () => Promise<CardModule> = loadCardModule) {
@@ -34,29 +38,34 @@ export class QuestionSlot {
     this.place();
   }
 
-  update(entries: readonly QuestionEntry[]): void {
+  update(entries: readonly QuestionEntry[], history: AnsweredHistory | null = null): void {
     this.latest = entries;
+    this.history = history && history.total > 0 ? history : null;
     if (this.panel) {
-      this.panel.update(entries);
+      this.panel.update(entries, this.history);
       return this.place();
     }
     this.el.hidden = true;
     this.place();
-    if (entries.length === 0 || this.loading) return;
+    if (!this.showing() || this.loading) return;
     this.loading = true;
     void this.load().then(
       (m) => {
         this.panel = new m.QuestionPanel(this.el, this.actions);
-        this.panel.update(this.latest);
+        this.panel.update(this.latest, this.history);
         this.place();
       },
       () => {},
     ).finally(() => (this.loading = false));
   }
 
+  private showing(): boolean {
+    return this.latest.length > 0 || this.history !== null;
+  }
+
   private place(): void {
     const parent = this.anchor?.parentNode;
-    if (!this.anchor || !parent || this.el.hidden || this.latest.length === 0) {
+    if (!this.anchor || !parent || this.el.hidden || !this.showing()) {
       this.el.remove();
       return;
     }

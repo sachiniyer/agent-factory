@@ -170,6 +170,7 @@ import { publishProposalChange, publishProposalResync } from "./docs_tab.js";
 import { attachProposal, detachProposal, listProposals, parseProposalChange, startProposal, type ProposalSummary } from "./proposal_api.js";
 import { proposalModal } from "./proposal_modal.js";
 import { QUESTIONS_POLL_MS, QuestionsSync } from "./questions_sync.js";
+import { AnsweredSync } from "./answered_sync.js";
 import type { AnswerInput, QuestionEntry } from "./questions.js";
 import { trackViewportInsets } from "./viewport-insets.js";
 
@@ -268,9 +269,24 @@ const questionsSync = new QuestionsSync({
   sessions: () => store.get().sessions,
   commit: (questions, sessions) => store.set({ questions, sessions }),
   notice: (message) => surfaceNotice(message),
+  answered: () => void answeredSync.refresh(),
 });
+// The selected session's answered questions (#8448 follow-up), read on the
+// same poll, on a new selection and after an answer. See answered_sync.ts.
+const answeredSync = new AnsweredSync({
+  readToken: () => token,
+  selected: () => {
+    const st = store.get();
+    return st.phase === "app" ? st.sessions.find((s) => s.id === st.selectedId) ?? null : null;
+  },
+  commit: (answered) => store.set({ answered: answered ?? undefined }),
+});
+store.subscribe(() => answeredSync.note());
 window.setInterval(() => {
-  if (store.get().phase === "app") void questionsSync.refresh();
+  if (store.get().phase === "app") {
+    void questionsSync.refresh();
+    void answeredSync.refresh();
+  }
 }, QUESTIONS_POLL_MS);
 /** Fetches the agent catalog for a project (#1970), shared by the three forms that
  *  offer a program picker: new session, add task, edit task. One helper rather than
@@ -631,6 +647,7 @@ function disconnect(loginError: string | null = null, authRequired = store.get()
   pendingRestores.reset();
   optimisticSessions.reset();
   questionsSync.reset();
+  answeredSync.reset();
   stopStream();
   closeOverlays();
   token = null;

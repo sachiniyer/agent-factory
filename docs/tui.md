@@ -168,6 +168,14 @@ For a named long-running command or a web preview with a URL/port, use
   nothing. The first answer stands: if someone answered first from the web or
   `af ask answer`, the TUI shows that answer instead. The agent picks the
   answer up with `af ask get`; nothing is typed into its pane.
+- **`I`** lists the selected session's answered `af ask` questions, newest
+  first, under **Answered questions (N)**. Each entry is one line — the
+  question's header, the answer, who answered and when — and `Enter` (or `→`)
+  expands the highlighted one to the whole question, the chosen options and
+  any free text. `Esc` closes the list. A session with no answered questions
+  gets a notice instead. Answered questions are kept forever, and the list
+  shows only what this session asked: a killed session's questions do not
+  show up under a new session that reuses its title.
 - **`p`** opens the selected session's proposals: every proposal of its
   project, newest edit first, with its doc count and the sessions attached to
   it. **New proposal…** asks for a name (lowercase letters, digits and dashes)

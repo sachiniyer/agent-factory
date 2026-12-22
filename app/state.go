@@ -94,4 +94,8 @@ const (
 	// stateDocsView is the read-only Docs tab view (#8449 TP-9): a proposal's
 	// docs rendered over the workspace. It returns to stateDefault.
 	stateDocsView
+	// stateAnsweredQuestions is the read-only list of the selected session's
+	// answered `af ask` questions (#8448 follow-up, `I`). It returns to
+	// stateDefault and changes nothing.
+	stateAnsweredQuestions
 )

@@ -337,7 +337,18 @@ func (s *controlServer) listQuestions(req ListQuestionsRequest, resp *ListQuesti
 	if err := s.requireManagerReady(); err != nil {
 		return err
 	}
-	filter := mail.QuestionFilter{}
+	filter := mail.QuestionFilter{From: req.From, Since: req.Since}
+	switch req.Order {
+	case "", QuestionOrderOldest, QuestionOrderNewest:
+	default:
+		return &mailError{http.StatusBadRequest, fmt.Sprintf(
+			"%s: order %q is not one of oldest, newest", MailBadRequestLead, req.Order)}
+	}
+	if req.Limit < 0 {
+		return &mailError{http.StatusBadRequest, fmt.Sprintf(
+			"%s: limit %d is negative — pass 0 for no limit", MailBadRequestLead, req.Limit)}
+	}
+	defer func() { boundQuestionList(resp, req.Limit, req.Order) }()
 	switch req.State {
 	case "", QuestionStateOpen:
 		filter.Open = true
@@ -384,6 +395,19 @@ func (s *controlServer) listQuestions(req ListQuestionsRequest, resp *ListQuesti
 	filter.Party = caller.addr
 	resp.Questions = appendQuestionViews(resp.Questions, caller.repoID, box.store.Questions(filter))
 	return nil
+}
+
+// boundQuestionList applies a list request's limit and order to a response
+// built oldest first: Total counts every match, the list keeps the newest
+// limit of them (all when limit is 0), and order "newest" reverses it.
+func boundQuestionList(resp *ListQuestionsResponse, limit int, order string) {
+	resp.Total = len(resp.Questions)
+	if limit > 0 && len(resp.Questions) > limit {
+		resp.Questions = resp.Questions[len(resp.Questions)-limit:]
+	}
+	if order == QuestionOrderNewest {
+		slices.Reverse(resp.Questions)
+	}
 }
 
 // appendQuestionViews renders sts onto out, skipping any question without a

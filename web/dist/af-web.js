@@ -7101,7 +7101,7 @@ function isMutationOutcomeUncertain(e) {
   return isMutationCommittedError(e) || !(e instanceof ApiError) || !e.daemonRejected;
 }
 var CLIENT_VERSION_HEADER = "X-AF-Client-Version";
-var CLIENT_VERSION = "bde546459262";
+var CLIENT_VERSION = "1800e788c208";
 async function af(method, body, token2, signal) {
   const headers = {
     "Content-Type": "application/json",
@@ -19418,17 +19418,17 @@ function connectionWords(notice) {
 }
 
 // src/project-menu-focus.ts
-function replaceMenuChildrenPreservingFocus(menu, children, fallback, keyOf, selector) {
+function replaceMenuChildrenPreservingFocus(menu, children, fallback, keyOf2, selector) {
   const active = menu.ownerDocument.activeElement;
   const wasInMenu = active != null && menu.contains(active);
-  const key = wasInMenu ? keyOf(active) : void 0;
+  const key = wasInMenu ? keyOf2(active) : void 0;
   menu.replaceChildren(...children);
   if (!wasInMenu) return;
   if (key === void 0 || menu.getClientRects().length === 0) {
     fallback.focus({ preventScroll: true });
     return;
   }
-  const replacement = Array.from(menu.querySelectorAll(selector)).find((control) => keyOf(control) === key && !control.disabled);
+  const replacement = Array.from(menu.querySelectorAll(selector)).find((control) => keyOf2(control) === key && !control.disabled);
   (replacement ?? fallback).focus({ preventScroll: true });
 }
 function replaceProjectMenuChildren(menu, children, fallback) {
@@ -19805,34 +19805,39 @@ var QuestionSlot = class {
   panel = null;
   loading = false;
   latest = [];
+  history = null;
   anchor = null;
   mountBefore(anchor) {
     this.anchor = anchor;
     this.place();
   }
-  update(entries) {
+  update(entries, history2 = null) {
     this.latest = entries;
+    this.history = history2 && history2.total > 0 ? history2 : null;
     if (this.panel) {
-      this.panel.update(entries);
+      this.panel.update(entries, this.history);
       return this.place();
     }
     this.el.hidden = true;
     this.place();
-    if (entries.length === 0 || this.loading) return;
+    if (!this.showing() || this.loading) return;
     this.loading = true;
     void this.load().then(
       (m) => {
         this.panel = new m.QuestionPanel(this.el, this.actions);
-        this.panel.update(this.latest);
+        this.panel.update(this.latest, this.history);
         this.place();
       },
       () => {
       }
     ).finally(() => this.loading = false);
   }
+  showing() {
+    return this.latest.length > 0 || this.history !== null;
+  }
   place() {
     const parent = this.anchor?.parentNode;
-    if (!this.anchor || !parent || this.el.hidden || this.latest.length === 0) {
+    if (!this.anchor || !parent || this.el.hidden || !this.showing()) {
       this.el.remove();
       return;
     }
@@ -22017,7 +22022,10 @@ var AppShell = class {
         this.main.insertBefore(this.archiveWarning, this.termHost);
       }
     }
-    this.questionPanel.update((state.questions ?? []).filter((e) => e.sessionId === selected.id));
+    this.questionPanel.update(
+      (state.questions ?? []).filter((e) => e.sessionId === selected.id),
+      state.answered?.sessionId === selected.id ? state.answered : null
+    );
     this.main.dataset.termStatus = state.termStatus;
     this.patchHeadActions(state, selected);
     const nowAction = selected.lifecycle_action ?? null;
@@ -22605,6 +22613,15 @@ function answerWords(q) {
   if (a.text && a.text.trim() !== "") parts.push(`\u201C${a.text.trim()}\u201D`);
   return parts.join(" \xB7 ");
 }
+var ANSWERED_LIMIT = 50;
+async function listAnsweredQuestions(repoPath, from, since, token2, limit = ANSWERED_LIMIT) {
+  const r = await af("ListQuestions", { repo_path: repoPath, state: "answered", from, since: since || void 0, limit, order: "newest" }, token2);
+  const got = (r?.questions ?? []).filter((q) => q.state === "answered" && q.answer);
+  if (typeof r?.total === "number") return { questions: got, total: Math.max(r.total, got.length) };
+  const sinceMs = since ? Date.parse(since) : NaN;
+  const mine = got.filter((q) => q.from === from && (Number.isNaN(sinceMs) || Date.parse(q.created_at) >= sinceMs)).sort((a, b) => b.created_at.localeCompare(a.created_at));
+  return { questions: mine.slice(0, limit), total: mine.length };
+}
 async function listOpenQuestions(repoPath, token2) {
   return (await af("ListQuestions", { repo_path: repoPath, state: "open" }, token2))?.questions ?? [];
 }
@@ -22725,6 +22742,7 @@ var QuestionsSync = class {
     const asker = view.from || entry.view.from;
     this.deps.notice(standing ? `'${asker}' was already answered \xB7 ${answerWords(view)}` : `Answered '${asker}' \xB7 ${answerWords(view)}`);
     this.requestRefresh();
+    this.deps.answered?.();
     return null;
   }
   reset() {
@@ -22740,6 +22758,60 @@ var QuestionsSync = class {
   commit() {
     const { sessions, questions } = this.decorate(this.deps.sessions());
     this.deps.commit(questions, sessions);
+  }
+};
+
+// src/answered_sync.ts
+function keyOf(s) {
+  if (!s?.id || !s.worktree?.repo_path) return "";
+  return `${s.id}\0${s.title}\0${s.created_at ?? ""}\0${s.worktree.repo_path}`;
+}
+function sigOf(h2) {
+  return h2 ? `${h2.sessionId}:${h2.total}:${h2.questions.map((q) => q.id).join(",")}` : "";
+}
+var AnsweredSync = class {
+  constructor(deps) {
+    this.deps = deps;
+  }
+  key = "";
+  shown = "";
+  read = 0;
+  conn = 0;
+  note() {
+    const key = keyOf(this.deps.selected());
+    if (key === this.key) return;
+    this.key = key;
+    queueMicrotask(() => {
+      if (this.key === key) this.put(null);
+    });
+    if (key !== "") void this.refresh();
+  }
+  async refresh() {
+    const tok = this.deps.readToken();
+    const sel = this.deps.selected();
+    const key = keyOf(sel);
+    if (tok === null || key === "" || !sel?.id) return;
+    const read = ++this.read;
+    const conn = this.conn;
+    let got;
+    try {
+      got = await (this.deps.list ?? listAnsweredQuestions)(sel.worktree.repo_path, sel.title, sel.created_at, tok);
+    } catch {
+      return;
+    }
+    if (read !== this.read || conn !== this.conn || this.deps.readToken() !== tok || keyOf(this.deps.selected()) !== key) return;
+    this.put(got.total > 0 ? { sessionId: sel.id, total: got.total, questions: got.questions } : null);
+  }
+  reset() {
+    this.conn++;
+    this.key = "";
+    this.put(null);
+  }
+  put(h2) {
+    const sig = sigOf(h2);
+    if (sig === this.shown) return;
+    this.shown = sig;
+    this.deps.commit(h2);
   }
 };
 
@@ -22832,10 +22904,23 @@ var questionsSync = new QuestionsSync({
   readToken: () => token,
   sessions: () => store.get().sessions,
   commit: (questions, sessions) => store.set({ questions, sessions }),
-  notice: (message) => surfaceNotice(message)
+  notice: (message) => surfaceNotice(message),
+  answered: () => void answeredSync.refresh()
 });
+var answeredSync = new AnsweredSync({
+  readToken: () => token,
+  selected: () => {
+    const st = store.get();
+    return st.phase === "app" ? st.sessions.find((s) => s.id === st.selectedId) ?? null : null;
+  },
+  commit: (answered) => store.set({ answered: answered ?? void 0 })
+});
+store.subscribe(() => answeredSync.note());
 window.setInterval(() => {
-  if (store.get().phase === "app") void questionsSync.refresh();
+  if (store.get().phase === "app") {
+    void questionsSync.refresh();
+    void answeredSync.refresh();
+  }
 }, QUESTIONS_POLL_MS);
 var loadHosts = (repoPath) => token === null ? Promise.reject(new Error("not authorized")) : listBackends(repoPath, token).then((catalog) => catalog.hosts ?? []);
 var loadPrograms = (repoPath) => token === null ? Promise.reject(new Error("not authorized")) : listPrograms(repoPath, token);
@@ -23050,6 +23135,7 @@ function disconnect(loginError = null, authRequired = store.get().authRequired) 
   pendingRestores.reset();
   optimisticSessions.reset();
   questionsSync.reset();
+  answeredSync.reset();
   stopStream();
   closeOverlays();
   token = null;

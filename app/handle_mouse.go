@@ -726,6 +726,17 @@ func (m *home) handleModalClick(id string) (tea.Model, tea.Cmd) {
 			m.answerOverlay.Toggle(idx)
 			return m, nil
 		}
+	// The answered-questions list: a click highlights the entry it lands on
+	// and expands it, or collapses it when it already is — read-only, so a
+	// click can do no more than enter does.
+	case stateAnsweredQuestions:
+		if m.answeredOverlay == nil {
+			return m, nil
+		}
+		if idx, ok := zones.OverlaySelectIdx(id); ok {
+			m.answeredOverlay.Toggle(idx)
+			return m, nil
+		}
 	// The proposal picker (#8449 TP-8) is the same overlay again: a click
 	// submits the row it lands on, as on the new-tab picker.
 	case stateSelectProposal:

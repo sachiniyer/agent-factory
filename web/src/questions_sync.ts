@@ -54,6 +54,8 @@ export interface QuestionsSyncDeps {
   sessions(): SessionData[];
   commit(questions: QuestionEntry[], sessions: SessionData[]): void;
   notice(message: string): void;
+  /** Called once an answer is stored, so the answered history can re-read. */
+  answered?(): void;
   list?: typeof listOpenQuestions;
   answer?: typeof answerQuestion;
   get?: typeof getQuestion;
@@ -140,6 +142,7 @@ export class QuestionsSync {
     const asker = view.from || entry.view.from;
     this.deps.notice(standing ? `'${asker}' was already answered · ${answerWords(view)}` : `Answered '${asker}' · ${answerWords(view)}`);
     this.requestRefresh();
+    this.deps.answered?.();
     return null;
   }
 

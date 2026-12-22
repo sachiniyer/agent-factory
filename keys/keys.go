@@ -278,6 +278,20 @@ const (
 	// the modal form like ctrl+r, so NOT in reservedKeys. Appended last.
 	KeySetInPlace
 	KeyEditInPlace
+
+	// KeyAnsweredQuestions lists the selected session's answered `af ask`
+	// questions (#8448 follow-up): newest first, each collapsed to one line
+	// until enter expands it — the TUI's answer to the web's "Answered
+	// questions (N)" list and to `af ask list --state answered --from`.
+	//
+	// "I", the capital of the answer key "i": the questions i answers are the
+	// ones I lists. Read-only, but capital because the lower-case letters near
+	// it are spoken for and the rest of the free lower-case set has no
+	// mnemonic. Not "H" for history: H is a retired default kept unbound
+	// (TestOldErgonomicReplacementsAreNotBoundByDefault). Free in the default
+	// map. Appended last for the same renumbering reason as
+	// KeyDismissAttention.
+	KeyAnsweredQuestions
 )
 
 // spec is one action's canonical binding definition: its default keys, help
@@ -341,6 +355,7 @@ var specs = []spec{
 	// the glyph itself is the dismiss key.
 	{name: KeyDismissAttention, configKey: "dismiss_attention", keys: []string{"!"}, desc: "dismiss attention", dispatch: true},
 	{name: KeyAnswerQuestion, configKey: "answer_question", keys: []string{"i"}, desc: "answer", dispatch: true},
+	{name: KeyAnsweredQuestions, configKey: "answered_questions", keys: []string{"I"}, desc: "answered", dispatch: true},
 	{name: KeyProposal, configKey: "proposal", keys: []string{"p"}, desc: "proposal", dispatch: true},
 	{name: KeyHelp, configKey: "help", keys: []string{"?"}, desc: "help", dispatch: true},
 	{name: KeyQuit, configKey: "quit", keys: []string{"q"}, desc: "quit", dispatch: true},
