@@ -9,9 +9,10 @@ import (
 )
 
 // respawnReadyTimeout bounds how long the upgrade respawn waits for the daemon
-// it restarted through the unit to answer. A daemon restores every session
-// before it serves, which took 11.4s with ~40 sessions in #8664, so the bound
-// leaves room for a large home without letting `af upgrade` hang.
+// it restarted through the unit to answer. The daemon binds its control socket
+// and answers Ping before it restores sessions (daemon.RunDaemon), so this
+// covers only the startup ahead of that bind; the bound is generous for a slow
+// host without letting `af upgrade` hang.
 var respawnReadyTimeout = 30 * time.Second
 
 // waitForRespawnedDaemonFn is indirected so respawn tests never ping the
@@ -36,6 +37,6 @@ func awaitRespawnedUnitDaemon() error {
 // restart` as "the restart itself failed".
 func respawnNotReadyNote(err error) string {
 	return fmt.Sprintf("The daemon autostart unit was restarted, but the new daemon has not answered after %s (%v).\n"+
-		"It may still be restoring sessions. Run `af daemon status` to check; if it still is not answering, run `af daemon adopt` to restart it through the service manager.\n",
+		"Run `af daemon status` to check; if it still is not answering, run `af daemon adopt` to restart it through the service manager.\n",
 		respawnReadyTimeout, err)
 }
