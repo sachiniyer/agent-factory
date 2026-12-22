@@ -643,6 +643,9 @@ func materializeResolution(global *Config, projectRoot string, entries []Manifes
 	if err := validateAccountHandoff(res.AccountHandoff); err != nil {
 		return nil, fmt.Errorf("resolved [account_handoff] is invalid across the merged layers: %w", err)
 	}
+	// The token source for lent push credentials is one setting spread over two
+	// leaves: the project's wins whole (#8655).
+	resolveHookPushTokenSource(res)
 	// A stored personal branch_prefix resolves as precedence-disallowed; relabel
 	// it as the accepted-but-unapplied state it actually is (#4539) so explain
 	// output and the get/list marker describe it honestly. No-op on the

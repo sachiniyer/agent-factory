@@ -342,6 +342,9 @@ func parseProjectConfig(data []byte, path string) (*ProjectConfig, error) {
 	if err := validateAccountHandoffFields(cfg.AccountHandoff); err != nil {
 		return nil, fmt.Errorf("Config issue in %s: %w", prettyPath, err)
 	}
+	if err := validateHookCredentials(cfg.HookCredentials); err != nil {
+		return nil, fmt.Errorf("Config issue in %s: %w", prettyPath, err)
+	}
 	return &cfg, nil
 }
 

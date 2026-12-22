@@ -251,8 +251,10 @@ var settableKeySpecs = map[string]settableKeySpec{
 	// account (checked per send), `push` lends the daemon's GitHub authority
 	// (read per credential request).
 	"hook_credentials": {structured: true, subkeys: map[string]settableLeafSpec{
-		"agent": {kind: cfgBool},
-		"push":  {kind: cfgBool},
+		"agent":              {kind: cfgBool},
+		"push":               {kind: cfgBool},
+		"push_token_file":    {kind: cfgString, validate: validatePushTokenFileLeaf},
+		"push_token_command": {kind: cfgString},
 	}},
 }
 
