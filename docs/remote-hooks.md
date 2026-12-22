@@ -505,6 +505,15 @@ apply here. In its place is a creator-eligibility stamp: a lane an ineligible
 session dispatched is not lent credentials, and while the licence is on an
 ineligible creator cannot run the hook create at all.
 
+**A narrower token.** By default the lent token is the daemon machine's own
+login. Set `hook_credentials.push_token_file` (a `0600` file holding one token
+line) or `hook_credentials.push_token_command` (a command printing one) to lend
+only that token instead, globally or per project. The project's source
+replaces the global one. The source is read at every request. If it can't be
+used, the request (and a provision) fails, naming the setting, and af never
+falls back to the daemon's login. See
+[Token source for lent push credentials](backends.md#token-source-for-lent-push-credentials).
+
 **`launch_cmd` sessions are not covered.** That contract hands the transport
 and the workspace to your script — af neither clones nor wires a callback into
 it, and `hook_credentials.push` changes nothing there. Your script keeps owning
