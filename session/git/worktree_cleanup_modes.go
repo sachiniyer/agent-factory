@@ -244,18 +244,17 @@ func (r *cleanupRun) requireRegisteredBranchMatch() error {
 	// the leaf's nonce still proves the occupant (#8265). The zero archivedAt
 	// is fine — a recorded nonce never consults it.
 	var nonceIdentityErr error
+	nonceAdmitted := false
 	if r.g.archiveNonce != "" {
 		switch err := VerifyArchiveOccupant(r.g.worktreePath, r.g.archiveNonce, time.Time{}); {
 		case err == nil:
 			// The nonce is the stronger proof — admit regardless of the
-			// registration's branch spelling. One guard first: the nonce
-			// identifies the DIRECTORY, but cannot rescue a commit that lives
-			// only in the registration leaf's reflog, which the remove deletes
-			// with the leaf (#8265 review).
-			if err := r.refuseUnreachableDetachedHead(); err != nil {
-				return err
-			}
-			return nil
+			// registration's branch spelling. The detached-HEAD rescue guard
+			// runs after every admission path below, so a nonce that proves
+			// the DIRECTORY still cannot destroy a commit that lives only in
+			// the registration leaf's reflog, which the remove deletes with
+			// the leaf (#8265 review).
+			nonceAdmitted = true
 		case errors.Is(err, errWorktreeIdentityMismatch):
 			// Keep the verdict: if the branch also mismatches, the branch
 			// refusal names the concrete disagreement the operator sees; if
@@ -272,45 +271,68 @@ func (r *cleanupRun) requireRegisteredBranchMatch() error {
 			return refusal
 		}
 	}
-	// A legacy archive persisted before branches were recorded has no branch
-	// to compare (#3278 review); ownership for those rests on the exact
-	// occupant/backpointer binding above, which needs no branch — refusing on
-	// an impossible "refs/heads/" match would make such rows undeletable.
-	if r.g.branchName != "" {
-		expected := "refs/heads/" + r.g.branchName
-		if branch != expected {
+	// A nonce that admitted the occupant skips the branch comparison: the nonce
+	// is the stronger proof and a branch mismatch under a valid nonce is the
+	// agent-switched-branches case the nonce exists to admit (#8265). A legacy
+	// archive persisted before branches were recorded has no branch to compare
+	// (#3278 review); ownership for those rests on the exact occupant/backpointer
+	// binding above, which needs no branch — refusing on an impossible
+	// "refs/heads/" match would make such rows undeletable.
+	if !nonceAdmitted {
+		if r.g.branchName != "" {
+			expected := "refs/heads/" + r.g.branchName
+			if branch != expected {
+				r.unknown = true
+				refusal := worktreeIdentityMismatchOccupantf(branch,
+					"refusing to remove %s: git registers it with branch %q, not this session's %q — it is not provably this session's worktree; leaving it and the record in place",
+					r.g.worktreePath, branch, expected,
+				)
+				r.errs = append(r.errs, refusal)
+				return refusal
+			}
+		}
+		if nonceIdentityErr != nil {
+			// The branch comparison cannot save this occupant: a re-created
+			// worktree CAN carry the same branch spelling, and the recorded nonce
+			// is the evidence that distinguishes the genuine archive (#5189).
 			r.unknown = true
 			refusal := worktreeIdentityMismatchOccupantf(branch,
-				"refusing to remove %s: git registers it with branch %q, not this session's %q — it is not provably this session's worktree; leaving it and the record in place",
-				r.g.worktreePath, branch, expected,
+				"refusing to remove %s: %v; leaving it and the record in place",
+				r.g.worktreePath, nonceIdentityErr,
 			)
 			r.errs = append(r.errs, refusal)
 			return refusal
 		}
 	}
-	if nonceIdentityErr != nil {
-		// The branch comparison cannot save this occupant: a re-created
-		// worktree CAN carry the same branch spelling, and the recorded nonce
-		// is the evidence that distinguishes the genuine archive (#5189).
-		r.unknown = true
-		refusal := worktreeIdentityMismatchOccupantf(branch,
-			"refusing to remove %s: %v; leaving it and the record in place",
-			r.g.worktreePath, nonceIdentityErr,
-		)
-		r.errs = append(r.errs, refusal)
-		return refusal
+	// The detached-HEAD rescue guard runs for every admitted occupant, whether
+	// admission was by nonce, branch match, or legacy branchless fallback: a
+	// detached HEAD at a commit no ref contains survives only in the
+	// registration leaf's reflog, which `git worktree remove` deletes with the
+	// leaf. The branch-admitted case is a no-op in practice (an attached HEAD
+	// at the matched ref is reachable, and a detached worktree reports no
+	// `branch` line so the branch comparison refuses before reaching here), but
+	// the legacy branchless case — admitted on the occupant binding alone — has
+	// no ref proving its commits reachable, so this guard is the only thing
+	// between its detached-HEAD-only commit and the removal (#8265 review).
+	if err := r.refuseUnreachableDetachedHead(); err != nil {
+		return err
 	}
 	return nil
 }
 
-// refuseUnreachableDetachedHead conserves the one casualty a nonce admission
-// adds (#8265 review): an agent that detached HEAD inside its own worktree and
-// committed there leaves the commit reachable only through the registration
+// refuseUnreachableDetachedHead conserves the one casualty any admission path
+// can add (#8265 review): an agent that detached HEAD inside its own worktree
+// and committed there leaves the commit reachable only through the registration
 // leaf's reflog, which `git worktree remove` deletes with the leaf. When HEAD
 // is detached at a commit no ref contains, refuse as needs-operator and name
-// the sha so the operator knows what to rescue. Only the nonce path calls
-// this: a branch-admitted occupant's commits are reachable through the ref
-// the branch check already matched.
+// the sha so the operator knows what to rescue. Runs for every admitted
+// occupant — nonce, branch match, or legacy branchless fallback: the
+// branch-admitted case is a no-op in practice (an attached HEAD at the matched
+// ref is reachable, and a detached worktree reports no `branch` line so the
+// branch comparison refuses before admission), but the legacy branchless case
+// is admitted on the occupant binding alone, so no ref proves its commits
+// reachable and this guard is the only thing between its detached-HEAD-only
+// commit and the removal.
 func (r *cleanupRun) refuseUnreachableDetachedHead() error {
 	headRef, err := r.git("-C", r.g.worktreePath, "rev-parse", "--abbrev-ref", "HEAD")
 	if err != nil {
