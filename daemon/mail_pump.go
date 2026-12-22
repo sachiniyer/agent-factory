@@ -170,7 +170,11 @@ func (m *Manager) pumpSessionMail(repoID string, box *mailBox, inst *session.Ins
 		}
 	}
 	if len(pending) > 0 {
-		m.nudgeTaskMail(repoID, box, inst, len(all), pending)
+		if inst.IsPaused() || inst.PauseTransitioning() {
+			m.wakePausedForTaskMail(repoID, inst, pending[len(pending)-1].ID)
+		} else {
+			m.nudgeTaskMail(repoID, box, inst, len(all), pending)
+		}
 	}
 	m.flagTaskMail(repoID, box, inst, taskMail)
 	m.settleTaskMailAttention(repoID, box, inst)
@@ -183,6 +187,11 @@ func (m *Manager) taskMailNudgeHeld(repoID string, inst *session.Instance) strin
 	if !inst.Started() {
 		return "no runtime"
 	}
+	// A paused sandbox has no pane to read: the preview would fail against
+	// it on every poll. wakePausedForTaskMail owns that case.
+	if inst.IsPaused() || inst.PauseTransitioning() {
+		return "its sandbox is idle-paused"
+	}
 	view := inst.LifecycleView()
 	if view.Liveness == session.LiveLimitReached {
 		return "at a usage limit"
@@ -193,13 +202,56 @@ func (m *Manager) taskMailNudgeHeld(repoID string, inst *session.Instance) strin
 	if m.isPollPaused(repoID, inst.Title, inst.ID) {
 		return "a TUI is attached or focused"
 	}
-	if a := inst.Attention(); a != nil && a.Origin != session.AttentionOriginTaskMail {
+	// An open af ask question does not hold the nudge: it is non-blocking by
+	// design, so the agent keeps working — and goes idle — while it waits,
+	// possibly for days. The nudge is daemon automation (TaskOrigin), which
+	// never clears attention, and only `af ask` answers a question. A dialog
+	// hold or the agent's own request is a session waiting on the user in its
+	// pane: typing there would answer it, so those still hold.
+	if a := inst.Attention(); a != nil && a.Origin != session.AttentionOriginTaskMail && a.QuestionID() == "" {
 		return "it is waiting on another attention request"
 	}
 	if !mailPumpComposerEmpty(inst) {
 		return "its composer is not provably empty"
 	}
 	return ""
+}
+
+// mailPumpWake is the wake a paused target gets: the daemon-owned background
+// resume (kickRemoteAwake), the same ensureRemoteAwake a typed prompt runs
+// before it transports. A var so tests can count the kicks.
+var mailPumpWake = func(m *Manager, repoID string, inst *session.Instance) {
+	m.kickRemoteAwake(repoID, inst)
+}
+
+// wakePausedForTaskMail wakes an idle-paused sandbox once per batch of new
+// task mail: newest is the newest un-nudged message, and the kick is spent on
+// it whether the resume then succeeds or fails, so a failing wake is never
+// retried on every status poll — only newer mail kicks again (a daemon
+// restart forgets the memory and allows one more). Once awake, the next poll
+// nudges through the ordinary checks; a wake that never lands leaves the mail
+// stored for the 30-minute flag.
+func (m *Manager) wakePausedForTaskMail(repoID string, inst *session.Instance, newest string) {
+	switch inst.GetLiveness() {
+	case session.LiveLimitReached, session.LiveLost, session.LiveDead, session.LiveArchived:
+		return
+	}
+	if inst.UserKilled() || inst.IsTearingDown() {
+		return
+	}
+	key := daemonInstanceKey(repoID, inst.Title)
+	m.mu.Lock()
+	if m.mailPumpWoke == nil {
+		m.mailPumpWoke = map[string]string{}
+	}
+	if m.mailPumpWoke[key] == newest {
+		m.mu.Unlock()
+		return
+	}
+	m.mailPumpWoke[key] = newest
+	m.mu.Unlock()
+	log.InfoLog.Printf("mail pump: waking idle-paused %q for new af mail from a task", inst.Title)
+	mailPumpWake(m, repoID, inst)
 }
 
 // nudgeTaskMail types the wake line when every condition holds, then marks
@@ -290,10 +342,13 @@ func (m *Manager) flagTaskMail(repoID string, box *mailBox, inst *session.Instan
 		return
 	}
 	if existing := inst.Attention(); existing != nil && existing.Origin != session.AttentionOriginTaskMail {
-		// Already "needs you" for another reason; raise once that clears.
+		// Already "needs you" for another reason — an open question, a dialog
+		// hold, the agent's own request. That request is never replaced; the
+		// batch stays unflagged and is raised once it clears. A question's
+		// settle hands the flag over itself (settleAskAttention).
 		return
 	}
-	reason := fmt.Sprintf("%d af message(s) from tasks unread for %s — run af mail check", len(taskMail), taskMailAttentionAfter)
+	reason := taskMailAttentionReason(len(taskMail))
 	undo, err := inst.SetOwnedAttention(reason, session.AttentionOriginTaskMail, now)
 	if err != nil {
 		return // not live: lost, dead, archived, or at a usage limit
@@ -307,6 +362,27 @@ func (m *Manager) flagTaskMail(repoID string, box *mailBox, inst *session.Instan
 			log.WarningLog.Printf("mail pump: cannot record the flag for %s to %q: %v", msg.ID, title, merr)
 		}
 	}
+}
+
+// flaggedTaskMailReason reports whether recipient still has unhandled task
+// mail the pump flagged, with the reason its needs-you request carries.
+func flaggedTaskMailReason(box *mailBox, recipient string) (string, bool) {
+	taskMail, flagged := 0, false
+	for _, msg := range box.store.Unhandled(recipient, mail.UnhandledFilter{}) {
+		if !isTaskMail(msg) {
+			continue
+		}
+		taskMail++
+		if _, ok := msg.FlaggedAt[recipient]; ok {
+			flagged = true
+		}
+	}
+	return taskMailAttentionReason(taskMail), flagged
+}
+
+// taskMailAttentionReason is the needs-you text for n unread task messages.
+func taskMailAttentionReason(n int) string {
+	return fmt.Sprintf("%d af message(s) from tasks unread for %s — run af mail check", n, taskMailAttentionAfter)
 }
 
 // settleTaskMailAttention clears the pump's own "needs you" once no flagged

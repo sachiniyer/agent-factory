@@ -39,6 +39,11 @@ const taskMailRefusedLead = "task mail not stored"
 // disturbs nothing, and the pump decides when, or whether, to wake it.
 func (m *Manager) deliverTaskMail(repoID string, req DeliverPromptRequest, exists bool) (string, session.InstanceData, error) {
 	var created session.InstanceData
+	if exists {
+		if err := m.taskMailTargetRefusal(repoID, req.Title); err != nil {
+			return "", session.InstanceData{}, err
+		}
+	}
 	if !exists {
 		createReq := req
 		createReq.Prompt = ""
@@ -65,6 +70,34 @@ func (m *Manager) deliverTaskMail(repoID string, req DeliverPromptRequest, exist
 		return "", created, err
 	}
 	return TaskStatusMailed, created, nil
+}
+
+// taskMailTargetRefusal refuses mail to a target the prompt path would refuse
+// as not live — Lost, Dead or Archived, tearing down, or on record but not
+// restorable — with the same notAttempted refusals, so the #8150 target-lost
+// count, status and backoff apply and a watch event stays queued. Storing
+// mail for such a target would record "mailed" on every run while nothing
+// could ever read it. A usage-limited, busy or attached target is NOT
+// refused: it can read its mail once it is free.
+func (m *Manager) taskMailTargetRefusal(repoID, title string) error {
+	key := daemonInstanceKey(repoID, title)
+	m.mu.Lock()
+	inst := m.instances[key]
+	_, killing := m.killsInFlight[key]
+	m.mu.Unlock()
+	if killing {
+		return notAttempted(tearingDownError{title: title})
+	}
+	if inst == nil {
+		return notAttempted(targetNotRestorableError{title: title})
+	}
+	if inst.IsTearingDown() {
+		return notAttempted(tearingDownError{title: title})
+	}
+	if err := promptTargetLivenessError(title, inst.GetLiveness()); err != nil {
+		return notAttempted(err)
+	}
+	return nil
 }
 
 // storeTaskMail appends the task's mail and wakes any CheckMail waiting on

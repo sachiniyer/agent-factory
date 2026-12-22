@@ -424,3 +424,155 @@ func TestDeliverTaskMail_RefusesAnUnaddressableTarget(t *testing.T) {
 	assert.True(t, isTaskMailRefusal(err))
 	assert.Empty(t, f.mailTo(t, f.repoA, "human"), "a task never mails the operator's inbox")
 }
+
+// Review item 2: a target the prompt path refuses as not live is refused in
+// mail mode too, with the same refusal, so the #8150 lost-target machinery
+// applies instead of every run reading "mailed".
+func TestDeliverTaskMail_RefusesANotLiveTarget(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status session.Status
+		want   string
+	}{
+		{"lost", session.Lost, "is Lost; prompt not delivered"},
+		{"archived", session.Archived, "is Archived; prompt not delivered"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newMailFixture(t)
+			f.me.SetStatusForTest(tc.status)
+			_, _, _, _, err := f.mgr.deliverPromptWithOutcome(f.mailReq("me", "work"))
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tc.want, "the prompt path's own refusal")
+			assert.True(t, isNotAttemptedErr(err), "nothing was stored")
+			assert.Empty(t, f.mailTo(t, f.repoA, "me"))
+		})
+	}
+	// The refusal is exactly promptTargetLivenessError's, Dead included.
+	assert.Contains(t, promptTargetLivenessError("me", session.LiveDead).Error(), "is Dead; prompt not delivered")
+}
+
+func TestDeliverTaskPromptRun_LostMailTargetCountsTowardTargetLost(t *testing.T) {
+	f := newMailFixture(t)
+	stubDeliverThroughManager(t, f)
+	require.NoError(t, task.AddTask(task.Task{
+		ID: "wlost1", WatchCmd: "true", TargetSession: "me", Deliver: task.DeliverMail,
+		ProjectPath: f.repoPath, Program: "claude", Enabled: true,
+	}))
+	f.me.SetStatusForTest(session.Lost)
+	tk, err := task.GetTask("wlost1")
+	require.NoError(t, err)
+
+	_, _, err = deliverTaskPromptRun(tk, "work", true, new(task.RunKey))
+	require.Error(t, err)
+	assert.True(t, isTargetNotLiveErr(err))
+	stored, err := task.GetTask("wlost1")
+	require.NoError(t, err)
+	assert.Equal(t, 1, stored.TargetLostRefusals, "the refusal is counted like prompt mode's")
+	assert.NotEqual(t, TaskStatusMailed, stored.LastRunStatus)
+}
+
+// Review item 1: an open af ask question does not hold the nudge, and the
+// typed line leaves the question open with its attention in place.
+func TestMailPump_OpenQuestionDoesNotHoldTheNudge(t *testing.T) {
+	f := newMailFixture(t)
+	p := stubPump(t, f)
+	f.me.SetStatusForTest(session.Ready)
+	q := f.ask(t, AskQuestionRequest{SessionID: f.me.ID})
+	require.NotNil(t, f.me.Attention())
+	require.Equal(t, q.ID, f.me.Attention().QuestionID())
+	f.taskMail(t, "me", "work")
+
+	f.mgr.pumpTaskMail()
+	require.Len(t, p.sends, 1, "an open question does not silence the pump")
+	assert.True(t, p.sends[0].TaskOrigin, "automation never clears or answers attention")
+	assert.Equal(t, q.ID, f.me.Attention().QuestionID(), "the question's request stays up")
+	box, err := f.mgr.mailStoreFor(f.repoA)
+	require.NoError(t, err)
+	st, err := box.store.Question(q.ID)
+	require.NoError(t, err)
+	assert.Nil(t, st.Answer, "the question stays open")
+}
+
+func TestMailPump_DialogHoldAndAgentRequestStillHold(t *testing.T) {
+	for _, origin := range []string{session.AttentionOriginDialogHold, ""} {
+		t.Run("origin="+origin, func(t *testing.T) {
+			f := newMailFixture(t)
+			p := stubPump(t, f)
+			f.me.SetStatusForTest(session.Ready)
+			_, err := f.me.SetOwnedAttention("waiting in the pane", origin, time.Now())
+			require.NoError(t, err)
+			f.taskMail(t, "me", "work")
+			f.mgr.pumpTaskMail()
+			assert.Empty(t, p.sends, "a session waiting on the user in its pane is never typed into")
+		})
+	}
+}
+
+// The flag never replaces a question's request: the batch waits, unflagged,
+// and is raised once the question clears. A question raised while the flag is
+// up takes it over, and answering the last question hands it back.
+func TestMailPump_FlagAndQuestionsShareNeedsYou(t *testing.T) {
+	f := newMailFixture(t)
+	stubPump(t, f)
+	setTaskMailAttentionAfter(t, 0)
+	f.me.SetStatusForTest(session.Ready)
+	q1 := f.ask(t, AskQuestionRequest{SessionID: f.me.ID})
+	m := f.taskMail(t, "me", "work")
+
+	f.mgr.pumpTaskMail()
+	assert.Equal(t, q1.ID, f.me.Attention().QuestionID(), "the question keeps its request")
+	assert.NotContains(t, f.message(t, m.ID).FlaggedAt, "me", "the batch waits, unflagged")
+
+	_, err := f.answer(AnswerQuestionRequest{RepoID: f.repoA, ID: q1.ID, Choices: []string{"Postgres"}})
+	require.NoError(t, err)
+	f.mgr.pumpTaskMail()
+	require.NotNil(t, f.me.Attention())
+	assert.Equal(t, session.AttentionOriginTaskMail, f.me.Attention().Origin, "raised once the question cleared")
+
+	q2 := f.ask(t, AskQuestionRequest{SessionID: f.me.ID})
+	assert.Equal(t, q2.ID, f.me.Attention().QuestionID(), "a new question takes the request over")
+	_, err = f.answer(AnswerQuestionRequest{RepoID: f.repoA, ID: q2.ID, Choices: []string{"SQLite"}})
+	require.NoError(t, err)
+	require.NotNil(t, f.me.Attention())
+	assert.Equal(t, session.AttentionOriginTaskMail, f.me.Attention().Origin, "the unread batch takes the flag back")
+
+	var check CheckMailResponse
+	require.NoError(t, f.cs.checkMail(context.Background(), CheckMailRequest{SessionID: f.me.ID}, &check))
+	f.mgr.pumpTaskMail()
+	assert.Nil(t, f.me.Attention(), "handled mail clears it")
+}
+
+// Review item 3: an idle-paused target is woken once per batch of new task
+// mail through the background resume, never previewed, and a wake is not
+// retried every poll.
+func TestMailPump_PausedTargetIsWokenOncePerBatch(t *testing.T) {
+	f := newMailFixture(t)
+	p := stubPump(t, f)
+	previews := 0
+	mailPumpComposerEmpty = func(*session.Instance) bool { previews++; return true }
+	wakes := 0
+	origWake := mailPumpWake
+	mailPumpWake = func(*Manager, string, *session.Instance) { wakes++ } // the resume never lands
+	t.Cleanup(func() { mailPumpWake = origWake })
+	f.me.SetStatusForTest(session.Ready)
+	f.me.ReconcilePaused(&session.PausedData{Since: time.Now(), Reason: "idle for 15m"})
+	require.True(t, f.me.IsPaused())
+
+	f.taskMail(t, "me", "one")
+	for i := 0; i < 5; i++ {
+		f.mgr.pumpTaskMail()
+	}
+	assert.Equal(t, 1, wakes, "one wake per batch, not one per poll")
+	assert.Empty(t, p.sends, "nothing is typed while paused")
+	assert.Zero(t, previews, "a paused pane is never previewed")
+
+	f.taskMail(t, "me", "two")
+	f.mgr.pumpTaskMail()
+	assert.Equal(t, 2, wakes, "newer mail may wake again")
+
+	// Awake: the next poll nudges through the ordinary checks.
+	f.me.ReconcilePaused(nil)
+	f.mgr.pumpTaskMail()
+	require.Len(t, p.sends, 1)
+	assert.Equal(t, "You have 2 new af messages. Run: af mail check", p.sends[0].Prompt)
+}

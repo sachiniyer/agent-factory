@@ -548,8 +548,12 @@ func (m *Manager) raiseAskAttention(repoID, title, qid, reason string, box *mail
 	if st, err := box.store.Question(qid); err != nil || st.Answer != nil {
 		return false
 	}
+	// The mail pump's unread-task-mail flag yields to a question: the
+	// question is what the agent needs answered, and settleAskAttention hands
+	// the flag back once the last question is answered.
 	if existing := instance.Attention(); existing != nil && existing.Origin != "" &&
-		!strings.HasPrefix(existing.Origin, askAttentionOriginPrefix) {
+		!strings.HasPrefix(existing.Origin, askAttentionOriginPrefix) &&
+		existing.Origin != session.AttentionOriginTaskMail {
 		return false
 	}
 	undo, err := instance.SetOwnedAttention(reason, askAttentionOriginPrefix+qid, nowFunc())
@@ -601,6 +605,16 @@ func (m *Manager) settleAskAttention(repoID, asker, qid string, box *mailBox) {
 			return
 		}
 		// Not live any more: fall through and clear the answered question's flag.
+	}
+	// No question left open: a batch of task mail the pump flagged and that
+	// is still unread takes the flag back, rather than vanishing with the
+	// question that displaced it.
+	if reason, ok := flaggedTaskMailReason(box, asker); ok {
+		undo, err := instance.SetOwnedAttention(reason, session.AttentionOriginTaskMail, nowFunc())
+		if err == nil {
+			m.persistAttention(repoID, instance, undo, "move")
+			return
+		}
 	}
 	undo, cleared := instance.ClearAttention(existing.SetAt)
 	if cleared {

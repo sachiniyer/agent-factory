@@ -287,20 +287,32 @@ af tasks add --name "Nightly review" --cron "0 2 * * *" --target-session captain
 
 - **Nothing is typed into a busy session.** The mail is stored whatever the target is
   doing — working, attached in a TUI, or parked at a usage limit — and the run records
-  `mailed`.
+  `mailed`. A target that prompt mode would refuse as not live (Lost, Dead, Archived,
+  or being deleted) is refused the same way: nothing is stored, the run fails with the
+  same message, and three refusals in a row mark the task `target-lost` with the same
+  backoff.
 - **The wake.** On each status poll the daemon checks sessions with unread task mail.
   When a session is idle, not at a usage limit, has no TUI attached or focused on it,
-  has no other attention request up, and its composer is provably empty, the daemon types
+  is not waiting on you in its pane (a held launch dialog or its own attention request),
+  and its composer is provably empty, the daemon types
   one fixed line: `You have N new af messages. Run: af mail check`. It never types a
   message body, and one line covers all the unread mail. If any check fails, nothing is
   typed and a later poll looks again. Mail already nudged is not nudged again — not after
-  a daemon restart either — and new mail can nudge again.
+  a daemon restart either — and new mail can nudge again. An open `af ask` question does
+  not hold the nudge: the agent keeps working while it waits, and the nudge neither
+  answers nor clears the question.
 - **Unread mail raises needs-you.** If task mail is still unread 30 minutes after its
   nudge — or 30 minutes after it arrived, when no nudge was possible — the session is
   flagged as needing you, once per batch. The flag clears when the mail is handled
   (`af mail check`) or you dismiss it, and the agent working does not clear it. A session
-  parked at a usage limit is already flagged and is not flagged twice. There is no
-  repeating nudge.
+  parked at a usage limit is already flagged and is not flagged twice. The flag never
+  replaces another needs-you request: while a question is open the batch waits unflagged
+  and is raised once the question is answered, and a question asked while the flag is up
+  takes it over and hands it back when answered. There is no repeating nudge.
+- **An idle-paused sandbox** (`remote_hooks` pause) is woken once per batch of new task
+  mail, in the background, through the same resume a typed prompt runs; once awake it is
+  nudged as above. A wake that fails is not retried on every poll — only newer mail (or a
+  daemon restart) wakes again — and the 30-minute flag covers mail that never gets read.
 - **A missing target is still auto-created**, but with no initial prompt: the mail is
   stored for it and the wake reaches it once its agent is idle.
 - **Refusals fail the run visibly.** A rendered prompt over af mail's 64 KiB body limit,

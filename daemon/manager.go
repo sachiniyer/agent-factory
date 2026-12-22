@@ -350,6 +350,10 @@ type Manager struct {
 	// mailPumpBusy keeps the mail pump (mail_pump.go) to one pass at a time:
 	// a nudge waits on a pane, so the pass runs off the status tick.
 	mailPumpBusy atomic.Bool
+	// mailPumpWoke remembers, per paused target, the newest task mail the
+	// pump already spent a sandbox wake on, so a failing resume is not
+	// retried every poll. In-memory by design; guarded by m.mu.
+	mailPumpWoke map[string]string
 
 	// killRetries paces finishUserKill's retry of a retained tombstone, keyed by
 	// daemon instance key. Without it the poll retried every second forever
