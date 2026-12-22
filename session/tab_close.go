@@ -17,7 +17,7 @@ import (
 // same critical section. An ordinal resolved from an earlier snapshot is never
 // applied to the live roster (#2200).
 func (i *Instance) CloseTabByID(tabID string) error {
-	return i.closeTabByID(tabID, "")
+	return i.closeTabByID(tabID, "", "")
 }
 
 // CloseTabByIDIfGen is CloseTabByID that closes only the INCARNATION gen names:
@@ -27,10 +27,20 @@ func (i *Instance) CloseTabByID(tabID string) error {
 // incarnation asked about no longer exists. An empty gen is an unconditional
 // close.
 func (i *Instance) CloseTabByIDIfGen(tabID, gen string) error {
-	return i.closeTabByID(tabID, gen)
+	return i.closeTabByID(tabID, gen, "")
 }
 
-func (i *Instance) closeTabByID(tabID, gen string) error {
+// CloseTabByIDWithTmuxName is CloseTabByIDIfGen that also carries the sandbox
+// tmux session name the daemon's durable record holds for an off-box tab. A
+// restarted sandbox has no roster row and no in-memory teardown handle for the
+// id; the name lets the close path kill the surviving session by name the way
+// settleRetainedTeardown/killTabCleanupSession already do, so "no record of the
+// id" no longer false-confirms "gone".
+func (i *Instance) CloseTabByIDWithTmuxName(tabID, gen, tmuxName string) error {
+	return i.closeTabByID(tabID, gen, tmuxName)
+}
+
+func (i *Instance) closeTabByID(tabID, gen, tmuxName string) error {
 	i.mu.Lock()
 	idx, exists := i.tabIndexByIDLocked(tabID)
 	if exists && gen != "" && i.Tabs[idx].gen != gen {
@@ -50,6 +60,20 @@ func (i *Instance) closeTabByID(tabID, gen string) error {
 			// never touched (#6030).
 			if err := i.settleRetainedTeardown(tabID); err != nil {
 				return err
+			}
+		}
+		// A restarted sandbox has no in-memory handle (and no roster row) for a
+		// tab whose close was unconfirmed before the restart. The daemon's
+		// durable record carries the sandbox tmux session name so the fresh
+		// instance can still kill the survivor by name — the same exact-name
+		// binding settleRetainedTeardown/killTabCleanupSession spend for the
+		// in-memory handle. Killing an already-absent session succeeds (tmux
+		// Close is idempotent, #967), so a stale name is safe; a name that
+		// cannot be killed returns an error so the daemon keeps retrying
+		// instead of false-confirming the tab gone.
+		if tmuxName != "" {
+			if _, err := killTabCleanupSession(TabCleanupData{TmuxName: tmuxName}, false); err != nil {
+				return fmt.Errorf("session %q tab id %q: teardown of the surviving tmux session %q is still unconfirmed: %w", i.Title, tabID, tmuxName, err)
 			}
 		}
 		return fmt.Errorf("session %q tab id %q: %w", i.Title, tabID, ErrTabGone)

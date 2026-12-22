@@ -22,11 +22,12 @@ type lifecycleSandbox struct {
 	tabs        map[string]TabData // id → row, as /v1/agent/tabs reports it
 	executions  map[string]int     // command → times it was started
 	closeCalls  []string
-	dropCreate  bool            // execute, then hang up without answering
-	closeDown   bool            // hang up on every close
-	refuseNew   bool            // refuse a create that would start a new execution (a definitive answer)
-	hold        chan struct{}   // when set, a create answers only once it is closed
-	stuck       map[string]bool // ids whose tmux teardown fails: the row goes, the command stays (#6022)
+	closeReqs   []agentTabCloseReq // every close request the daemon issued, in order
+	dropCreate  bool               // execute, then hang up without answering
+	closeDown   bool               // hang up on every close
+	refuseNew   bool               // refuse a create that would start a new execution (a definitive answer)
+	hold        chan struct{}      // when set, a create answers only once it is closed
+	stuck       map[string]bool    // ids whose tmux teardown fails: the row goes, the command stays (#6022)
 	genSeq      int
 	rosterCalls int
 }
@@ -68,7 +69,11 @@ func newLifecycleSandbox(t *testing.T) (*lifecycleSandbox, *Instance) {
 				req.Name = "shell"
 			}
 			td = TabData{ID: req.ID, Gen: "gen-" + req.ID + "-" + string(rune('a'+sb.genSeq)),
-				Name: req.Name, Kind: kind, Command: req.Command}
+				Name: req.Name, Kind: kind, Command: req.Command,
+				// The sandbox reports its tmux session name at create; the daemon
+				// records it as SandboxTmux so a restarted sandbox can still be
+				// told what to kill.
+				TmuxName: "srv__" + req.ID}
 			sb.tabs[req.ID] = td
 			sb.executions[req.Command]++
 		}
@@ -89,6 +94,7 @@ func newLifecycleSandbox(t *testing.T) (*lifecycleSandbox, *Instance) {
 		_ = json.NewDecoder(r.Body).Decode(&req)
 		sb.mu.Lock()
 		down := sb.closeDown
+		sb.closeReqs = append(sb.closeReqs, req)
 		// The generation is compared HERE, with the removal, the way the real
 		// agent-server does it (#5996): a mismatch is tab_gone, never a close.
 		td, held := sb.tabs[req.ID]
@@ -143,6 +149,21 @@ func (sb *lifecycleSandbox) closed() []string {
 	sb.mu.Lock()
 	defer sb.mu.Unlock()
 	return append([]string(nil), sb.closeCalls...)
+}
+
+func (sb *lifecycleSandbox) closeRequests() []agentTabCloseReq {
+	sb.mu.Lock()
+	defer sb.mu.Unlock()
+	return append([]agentTabCloseReq(nil), sb.closeReqs...)
+}
+
+// restart simulates an agent-server restart: the in-memory tab roster and
+// pending cleanup state are erased, exactly the way the headless server's fresh
+// NewInstance restores nothing. The surviving tmux session lives on.
+func (sb *lifecycleSandbox) restart() {
+	sb.mu.Lock()
+	defer sb.mu.Unlock()
+	sb.tabs = map[string]TabData{}
 }
 
 func (sb *lifecycleSandbox) ids() map[string]bool {
