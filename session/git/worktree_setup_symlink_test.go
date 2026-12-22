@@ -11,6 +11,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/sachiniyer/agent-factory/internal/pathutil"
 	"github.com/sachiniyer/agent-factory/internal/testguard"
 )
 
@@ -63,7 +64,7 @@ func (v symlinkVictim) requireIntact(t *testing.T) {
 	require.NoError(t, err)
 	registered := false
 	for _, binding := range bindings {
-		if normalizeWorktreePath(binding.Path) == normalizeWorktreePath(v.path) {
+		if pathutil.ResolveForCompare(binding.Path) == pathutil.ResolveForCompare(v.path) {
 			registered = binding.Branch == v.branch && !binding.Detached
 		}
 	}

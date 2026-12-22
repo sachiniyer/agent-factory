@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/sachiniyer/agent-factory/config"
+	"github.com/sachiniyer/agent-factory/internal/pathutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -48,7 +49,7 @@ func TestRepositoryNamedProbes(t *testing.T) {
 			assert.NoError(t, r.requireRegisteredBranchMatch(), "archive branch authorization")
 			held, err := BranchesHeldByWorktrees(repo)
 			require.NoError(t, err)
-			assert.Equal(t, []string{normalizeWorktreePath(wt)}, held[branch])
+			assert.Equal(t, []string{pathutil.ResolveForCompare(wt)}, held[branch])
 			// Hook resume uses an empty GitWorktree, without session passthrough.
 			output, err := (&GitWorktree{}).runGitCommandContext(context.Background(), repo, "worktree", "list", "--porcelain", "-z")
 			require.NoError(t, err)

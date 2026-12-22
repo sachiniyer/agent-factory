@@ -17,7 +17,7 @@ import (
 
 // #7389 site for ReadFileWith: the default open under ReadFileWith's bounded
 // flight was os.Open, so a FIFO swapped in at a path the caller reads through
-// the flight (the head of a Claude transcript, claudeTranscriptDir /
+// the flight (the head of a Claude transcript,
 // claudeTranscriptRecordedDir) wedged the flight's work goroutine in openat
 // forever and latched its registry entry, the same hazard the staleness
 // comparison's open had. The default is now OpenRegular — O_NONBLOCK |

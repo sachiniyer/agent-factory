@@ -45,64 +45,6 @@ func claudeSymlinkedSubdirs(t *testing.T, worktree, real string) string {
 	return outside
 }
 
-func TestClaudeTranscriptDirReadsWhatClaudesResumeReads(t *testing.T) {
-	dir := t.TempDir()
-	write := func(name, content string) string {
-		t.Helper()
-		path := filepath.Join(dir, name)
-		require.NoError(t, os.WriteFile(path, []byte(content), 0o600))
-		return path
-	}
-	summary := `{"type":"summary","summary":"earlier work","leafUuid":"x"}` + "\n"
-	read := func(path string) (string, bool) {
-		t.Helper()
-		return claudeTranscriptDir(path)
-	}
-
-	got, ok := read(write("ordered.jsonl", summary+claudeRecordLine(t, "/work/a")+claudeRecordLine(t, "/work/a/web")))
-	require.True(t, ok)
-	require.Equal(t, "/work/a/web", got, "the last record names where the conversation is now")
-
-	// Codex review of #7221: a relocation far behind the tail window is still
-	// told by the records after it, which name the new directory.
-	far := claudeRecordLine(t, "/work/a-b") + `{"type":"relocated","relocatedCwd":"/work/a.b"}` + "\n" +
-		strings.Repeat(claudeRecordLine(t, "/work/a.b"), 2000)
-	require.Greater(t, len(far), claudeTranscriptTailBudget)
-	got, ok = read(write("relocated-long-ago.jsonl", far))
-	require.True(t, ok)
-	require.Equal(t, "/work/a.b", got)
-
-	// With nothing whole in the tail (one record longer than the window), the
-	// head names where the conversation began.
-	got, ok = read(write("tail-is-one-record.jsonl", claudeRecordLine(t, "/work/a")+
-		`{"type":"assistant","message":{"content":"`+strings.Repeat("y", 2*claudeTranscriptTailBudget)+`"}}`+"\n"))
-	require.True(t, ok)
-	require.Equal(t, "/work/a", got)
-
-	relocated := claudeRecordLine(t, "/work/a") + `{"type":"relocated","relocatedCwd":"/work/c"}` + "\n" + claudeRecordLine(t, "/work/c")
-	got, ok = read(write("relocated.jsonl", relocated))
-	require.True(t, ok)
-	require.Equal(t, "/work/c", got, "the last relocation names where the conversation now lives")
-
-	// One record longer than af parses (a pasted image) is read past: the
-	// next record names the same directory (#7221 review R2).
-	oversize := `{"type":"user","message":{"content":"` + strings.Repeat("x", claudeTranscriptRecordLimit) + `"},"cwd":"/work/a"}` + "\n"
-	got, ok = read(write("oversize.jsonl", oversize+claudeRecordLine(t, "/work/a")))
-	require.True(t, ok, "an oversize record does not decide unknown")
-	require.Equal(t, "/work/a", got)
-
-	_, ok = read(write("only-oversize.jsonl", oversize))
-	require.False(t, ok, "a record af does not parse names nothing")
-	_, ok = read(write("none.jsonl", summary+"{}\n"))
-	require.False(t, ok)
-	_, ok = read(write("relative.jsonl", `{"type":"user","cwd":"work"}`+"\n"))
-	require.False(t, ok, "a relative cwd names no directory")
-	_, ok = read(write("torn.jsonl", `{"type":"user","cwd":"/work/a"`))
-	require.False(t, ok, "a record still being written names nothing yet")
-	_, ok = read(filepath.Join(dir, "missing.jsonl"))
-	require.False(t, ok)
-}
-
 // #7208: Claude's project names collide (a.b and a-b both become a-b), so the
 // project directory a worktree's spelling names can hold another directory's
 // conversations. Those are no evidence that the user moved on; a newer
@@ -260,10 +202,6 @@ func TestClaudeTranscriptDirIsBoundedOnAWedgedMount(t *testing.T) {
 		restoreTimeout()
 	})
 
-	start := time.Now()
-	_, ok := claudeTranscriptDir(path)
-	require.False(t, ok, "a read that does not answer names no directory")
-	require.Less(t, time.Since(start), 2*time.Second, "the read is bounded")
 	require.Equal(t, claudeOwnershipUnknown, claudeTranscriptOwnership(
 		claudeTranscript{dir: filepath.Dir(path), name: filepath.Base(path)}, "/work/a"))
 }

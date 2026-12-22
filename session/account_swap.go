@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/sachiniyer/agent-factory/internal/ptrutil"
 	"github.com/sachiniyer/agent-factory/internal/sessionenv"
 	"github.com/sachiniyer/agent-factory/session/tmux"
 )
@@ -98,8 +99,8 @@ func cloneAccountSwapData(data *AccountSwapData) *AccountSwapData {
 		return nil
 	}
 	copy := *data
-	copy.OriginalStartupStateUnknown = cloneBoolPointer(data.OriginalStartupStateUnknown)
-	copy.CrossAgent = cloneBoolPointer(data.CrossAgent)
+	copy.OriginalStartupStateUnknown = ptrutil.Clone(data.OriginalStartupStateUnknown)
+	copy.CrossAgent = ptrutil.Clone(data.CrossAgent)
 	return &copy
 }
 

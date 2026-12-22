@@ -110,6 +110,24 @@ func RemoveWorktreeDir(repoRoot, worktreePath string) (bool, error) {
 			// (#8126). Refuse and keep the record instead.
 			return false, worktreeUnprovableStatError(worktreePath, err)
 		}
+		// Reap any process still writing inside the tree before removing it
+		// (#2025) — the same race every other destructive path in this package
+		// guards: a survivor re-creating files defeats os.RemoveAll
+		// ("directory not empty") and is left alive to repopulate the tree.
+		// proveOccupantRegistrationGone above already proved this directory is
+		// AF's deregistered orphan, so the cwd-scoped reap only ever hits this
+		// session's processes. The reap resolves only the worktree path, never
+		// the (missing) repo root, so a de-git'd, moved, unmounted or stripped
+		// repo root does not hinder it. An UNRESOLVED reap root is REPORTED,
+		// never guessed at as "no writers" (#8126): the lexical fallback
+		// spelling matches no process's kernel cwd on a symlinked-ancestor
+		// path, so the reap is refused like any deadline on the path rather than
+		// let the remove race a writer it could not see — wrapping
+		// worktreeStalledError so the session record is retained, the same
+		// verdict the main path reaches and every other reap site enforces.
+		if err := reapWorktreeWriters(worktreePath); err != nil {
+			return false, worktreeStalledError(worktreePath, worktreeProbeStall(err))
+		}
 		if rmErr := os.RemoveAll(worktreePath); rmErr != nil {
 			return false, fmt.Errorf("remove worktree dir %s: %w", worktreePath, rmErr)
 		}
@@ -201,7 +219,7 @@ func RemoveWorktreeDir(repoRoot, worktreePath string) (bool, error) {
 			// command that never started, an unreadable listing, and a miss
 			// the arbitration could not prove are all "could not ask" — the
 			// sibling Cleanup path refuses the same gate and withholds prune +
-			// branch -D on it (probeUnanswered in worktree_ops.go), latching
+			// branch -D on it (probeUnanswered in worktree_cleanup.go), latching
 			// the run only where master's latch set already did. A `list` that
 			// cannot produce a verdict after a "validation failed" removal is
 			// a state change between the two commands, never the corrupted
@@ -885,33 +903,4 @@ func listTargetViaDanglingLeaf(porcelain, worktreePath string) (bool, bool) {
 		}
 	}
 	return false, true
-}
-
-// normalizeWorktreePath cleans the path and resolves symlinks so `worktree list`
-// output compares equal to a stored path even when one side went through a
-// symlinked parent (e.g. /var -> /private/var on macOS). git reports the
-// CANONICAL path; AF stores whatever spelling the session was created with, so
-// both sides must be canonicalized the same way or the comparison is meaningless.
-//
-// It resolves through the deepest EXISTING ancestor, which is the difference
-// that matters (#2110). The old plain EvalSymlinks gave up on a path whose last
-// component had just been deleted — precisely the state every post-removal probe
-// runs in — so on a symlinked root neither side got canonicalized and a
-// still-registered worktree compared as absent. A probe that could not resolve
-// the path answered "not registered" with full confidence, which is the same
-// fabricated negative this file's verification exists to prevent, one layer down.
-//
-// This helper swallows resolution errors (it returns the guessed lexical
-// spelling) because its callers only want a stable comparison key, not a
-// verdict: the test-suite assertions and the writer-reap root derivation below
-// compare two spellings the same way, so an error both sides swallow the same
-// way still compares honestly for stable symlinks. The deletion-decision probes
-// (worktreeListed above, and through it registered() and worktreeRegisteredIn)
-// use the error-aware pathutil.ResolveForCompareWith directly so a component the
-// walk can only fall back past — EIO/ESTALE/EACCES, a dangling symlink
-// (#7286/#7295) — surfaces as a probe error the caller latches unknown on,
-// rather than a guessed spelling that fabricates a settled "not registered"
-// and authorizes os.RemoveAll of a still-registered worktree.
-func normalizeWorktreePath(p string) string {
-	return pathutil.ResolveForCompare(p)
 }

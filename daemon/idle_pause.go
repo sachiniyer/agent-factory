@@ -355,6 +355,13 @@ func (m *Manager) suspendIdleSession(repoID string, inst *session.Instance, hook
 			// SuspendForIdlePause already left the session reconnected and
 			// running; the warning is its own audit trail.
 			m.warn().Printf("idle pause of %q failed: %v", inst.Title, err)
+			// When the failed-pause recovery's rebind failed it left the durable
+			// marker over an awake host with ReconnectOwed stamped. Arm the
+			// sweep so an idle session (which never generates an op to wake it)
+			// is not stranded indefinitely with no probe and no reconnect
+			// attempt. owePausedReconnect is a no-op for every other failure
+			// shape (a refused/interrupted suspend sets no marker).
+			m.owePausedReconnect(repoID, inst)
 		case paused:
 			// The quiesce dropped the session's remote server; the cached
 			// web-tab/editor relay transports' idle conns point at it. Drop

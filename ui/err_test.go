@@ -192,9 +192,9 @@ func TestErrBoxStripsANSIVariants(t *testing.T) {
 }
 
 // TestErrBoxStripsCarriageReturns is a regression test for issue #668. Hook
-// scripts (see session/backend_hook.go, which wraps mixed stdout/stderr from
-// CombinedOutput into error messages) commonly emit \r from progress
-// indicators. A \r reaching the terminal moves the cursor to column 0,
+// scripts (see hookOutputSuffix in session/backend_hook_stdout_contract.go,
+// which wraps a hook script's combined stdout/stderr into error messages)
+// commonly emit \r from progress indicators. A \r reaching the terminal moves the cursor to column 0,
 // overwriting lipgloss.Place's padding and corrupting the error box.
 func TestErrBoxStripsCarriageReturns(t *testing.T) {
 	e := NewErrBox()

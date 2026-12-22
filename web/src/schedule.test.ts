@@ -19,7 +19,7 @@ import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
 
-import { SCHEDULE_TYPE_OPTIONS, type Schedule, type ScheduleType, cron, describe, parseCron, previewIsRedundant } from "./schedule.js";
+import { SCHEDULE_TYPE_OPTIONS, type Schedule, type ScheduleType, cron, cronEquivalent, describe, parseCron, previewIsRedundant } from "./schedule.js";
 
 const here = dirname(fileURLToPath(import.meta.url));
 // web/src → repo-root/schedule/testdata/vectors.json (single source of truth,
@@ -228,5 +228,60 @@ test("previewIsRedundant keeps every preset's preview, which is not an echo", ()
   for (const s of presets) {
     assert.equal(previewIsRedundant(s), false, `${s.type} preview carries plain English the inputs do not`);
     assert.notEqual(describe(s), cron(s), `${s.type}: the two halves must differ for the pairing to be worth showing`);
+  }
+});
+
+// cronEquivalent is the semantic equality the task editor's trigger-preservation
+// relies on (#8242): a non-canonical-but-valid stored cron and the picker's
+// canonical regeneration must compare as equivalent, so an untouched re-save
+// never rewrites the stored bytes or emits a spurious cron_expr patch. Mirrors
+// Go's schedule.EquivalentCron (schedule/equivalent_test.go).
+test("cronEquivalent: a non-canonical spelling equals its canonical form", () => {
+  const cases: { name: string; a: string; b: string; want: boolean }[] = [
+    { name: "identical", a: "0 9 * * *", b: "0 9 * * *", want: true },
+    { name: "both empty", a: "", b: "", want: true },
+
+    // Each reproduction from the bug report's evidence table. The picker's
+    // canonical regeneration (b) must be equivalent to the stored (a).
+    { name: "leading-zero minute/hour -> daily", a: "05 04 * * *", b: "5 4 * * *", want: true },
+    { name: "zero-padded minute on every-N-hours", a: "00 */3 * * *", b: "0 */3 * * *", want: true },
+    { name: "zero-padded step", a: "*/05 * * * *", b: "*/5 * * * *", want: true },
+    { name: "dow 7 is Sunday", a: "0 9 * * 7", b: "0 9 * * 0", want: true },
+    { name: "unsorted dow list", a: "0 9 * * 2,1", b: "0 9 * * 1,2", want: true },
+    { name: "sun+sat display-order vs sorted", a: "0 9 * * 6,0", b: "0 9 * * 0,6", want: true },
+
+    // Genuinely different schedules are NOT equivalent.
+    { name: "different minute", a: "0 9 * * *", b: "5 9 * * *", want: false },
+    { name: "different hour", a: "0 9 * * *", b: "0 10 * * *", want: false },
+    { name: "daily vs weekly", a: "0 9 * * *", b: "0 9 * * 1", want: false },
+    { name: "every-5 vs every-10 minutes", a: "*/5 * * * *", b: "*/10 * * * *", want: false },
+    { name: "different weekdays", a: "0 9 * * 1", b: "0 9 * * 2", want: false },
+
+    // Empty is equivalent only to itself.
+    { name: "empty vs cron", a: "", b: "0 9 * * *", want: false },
+    { name: "cron vs empty", a: "0 9 * * *", b: "", want: false },
+    { name: "whitespace-only vs cron", a: "   ", b: "0 9 * * *", want: false },
+
+    // Two Custom expressions are equivalent when their trimmed raw text matches;
+    // a custom form is not silently equated to a preset that parses to the same
+    // schedule (the picker's Custom raw is the user's expression verbatim, not a
+    // canonicalization).
+    { name: "custom identical", a: "0 9 * * 1-5", b: "0 9 * * 1-5", want: true },
+    { name: "custom vs preset-different-raw", a: "0 9 * * 1-5", b: "0 9 * * 1,2,3,4,5", want: false },
+
+    // A Custom cron stored with surrounding whitespace (legacy data, a
+    // hand-edited tasks.json — the picker trims on the way out) is equivalent
+    // to its trimmed regeneration, so an untouched save round-trips the stored
+    // bytes (#8604). Mirrors the watch arm's patchedWatchCmd trim.
+    { name: "padded custom -> trimmed", a: "  0 9 * * 1-5  ", b: "0 9 * * 1-5", want: true },
+    { name: "leading-space custom -> trimmed", a: " 0 9 * * 1-5", b: "0 9 * * 1-5", want: true },
+    { name: "trailing-space custom -> trimmed", a: "0 9 * * 1-5\t", b: "0 9 * * 1-5", want: true },
+    // Internal whitespace is NOT normalized — only surrounding, matching the
+    // watch arm's `stored.trim() === generated.trim()` treatment.
+    { name: "internal-whitespace custom stays distinct", a: "0  9 * * 1-5", b: "0 9 * * 1-5", want: false },
+  ];
+  for (const c of cases) {
+    assert.equal(cronEquivalent(c.a, c.b), c.want, `${c.name}: cronEquivalent(${JSON.stringify(c.a)}, ${JSON.stringify(c.b)})`);
+    assert.equal(cronEquivalent(c.b, c.a), c.want, `${c.name}: cronEquivalent must be symmetric`);
   }
 });

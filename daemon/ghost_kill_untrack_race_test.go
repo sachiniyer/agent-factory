@@ -17,7 +17,7 @@ import (
 // that matches any tracked same-key occupant. A legacy ghost record persisted
 // with no stable ID resolves to (instance==nil, targetID==""), and a live
 // same-title successor that a racing title-reuse registered into m.instances
-// mid-kill would be untracked by the old stableIDMatchesForDaemon wildcard —
+// mid-kill would be untracked by the old stableIDCompatible wildcard —
 // leaving a running session invisible and unmanaged. The narrowed guard mirrors
 // the --forget-record path's P3-2 fix (#8286): only current==nil (the normal
 // ghost kill, key unoccupied) and current==instance (the live kill) untrack

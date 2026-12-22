@@ -290,26 +290,26 @@ func TestRetryPendingTabCleanup_RetiresOnlyConfirmedKills(t *testing.T) {
 		"only the confirmed kill may be retired; an unconfirmed one keeps its handle for the next start")
 }
 
-// TestUniqueTabTmuxName_ReservesPendingCleanupTokens covers the user-visible
+// TestUniqueTabTmuxNameReserving_ReservesPendingCleanupTokens covers the user-visible
 // half of the finding. After an unconfirmed close of "fresh" nothing on the
 // roster holds that token, so the next spawn re-derived the survivor's exact
 // name and TmuxSession.Start rejected it as already existing — a wedge no retry
 // clears, because every retry derives the same name. Reserving the pending token
 // walks the spawn to "fresh-2" instead, exactly as it does around a renamed
 // sibling (#1957).
-func TestUniqueTabTmuxName_ReservesPendingCleanupTokens(t *testing.T) {
+func TestUniqueTabTmuxNameReserving_ReservesPendingCleanupTokens(t *testing.T) {
 	const agentName = "af_tab-cleanup_agent"
 	tabs := []*Tab{{Name: agentTabName, Kind: TabKindAgent}}
 
-	assert.Equal(t, agentName+"__fresh", uniqueTabTmuxName(tabs, nil, agentName, "fresh"),
+	assert.Equal(t, agentName+"__fresh", uniqueTabTmuxNameReserving(tabs, nil, nil, agentName, "fresh"),
 		"with nothing pending the spawn keeps the requested token")
 
 	pending := []TabCleanupData{{TabID: "closed", TmuxName: agentName + "__fresh"}}
-	assert.Equal(t, agentName+"__fresh-2", uniqueTabTmuxName(tabs, pending, agentName, "fresh"),
+	assert.Equal(t, agentName+"__fresh-2", uniqueTabTmuxNameReserving(tabs, pending, nil, agentName, "fresh"),
 		"a spawn re-derived the tmux name of a session whose teardown was never confirmed; Start would reject it as already existing")
 
 	// A handle from some other prefix reserves nothing here — the same honesty
 	// tabTmuxToken applies rather than deriving a token it cannot trust.
 	foreign := []TabCleanupData{{TabID: "closed", TmuxName: "af_other_agent__fresh"}}
-	assert.Equal(t, agentName+"__fresh", uniqueTabTmuxName(tabs, foreign, agentName, "fresh"))
+	assert.Equal(t, agentName+"__fresh", uniqueTabTmuxNameReserving(tabs, foreign, nil, agentName, "fresh"))
 }

@@ -66,7 +66,7 @@ letting the daemon auto-suffix).
 | Backend (docker/ssh/sandbox/hook) | yes | yes | yes |
 | Force-remote (hook) | yes | yes | yes |
 | Account (`--account`) | yes | yes | yes |
-| In-place (`--here`) | **no** | **no** | yes |
+| In-place (`--here`) | yes | yes | yes |
 
 The web's backend and force-remote cells sat at `partial` for a long stretch —
 not for missing controls, but because nobody had shown a **working** remote
@@ -148,7 +148,7 @@ accepts that a surface never sends:
 - [#1933](https://github.com/sachiniyer/agent-factory/issues/1933) — the TUI
   never set `CreateSessionRequest.Backend`, so every TUI session ran on whatever
   the repo's checked-in `backend` key said (now closed; its fixture stays,
-  repointed, and `in_place` is the field still unsent)
+  repointed)
 - [#1948](https://github.com/sachiniyer/agent-factory/issues/1948) — the CLI
   never set `PreviewRequest.Tab` / `TabID` / `Full` (now closed; the fixture
   stays, repointed, in the honesty table below)
@@ -289,7 +289,7 @@ aspirations:
 |---|---|
 | cobra's lazy surface — `af completion bash`, `af help`, `--help`, `--version` | the tree is walked **after** cobra finishes building it |
 | [#1933](https://github.com/sachiniyer/agent-factory/issues/1933) — the web now **does** send `CreateSession.backend` (#1968 landed), via a `const body` variable | the web body parser, incl. variable resolution |
-| #1933 (TUI half) — closed; `sessionStartRequest` now carries `Backend`, so the fixture is repointed to track that the walk still sees the TUI's use of `backend`/`prompt` **and** its non-use of `in_place`/`force_remote` (#4017) and `title_base` | the Go AST walk |
+| #1933 (TUI half) — closed; `sessionStartRequest` now carries `Backend`, so the fixture is repointed to track that the walk still sees the TUI's use of `backend`/`prompt`/`in_place` **and** its non-use of `force_remote` (#4017) and `title_base` | the Go AST walk |
 | [#1948](https://github.com/sachiniyer/agent-factory/issues/1948) — closed; the CLI now sets `Preview.Tab/TabID/TabName/Full`, so the fixture is repointed to track that the walk still sees both the CLI's usage and the TUI's non-use of `tab_name` | the AST **on an internal route**, invisible to the public catalog |
 | [#1935](https://github.com/sachiniyer/agent-factory/issues/1935) — `TaskUpdate.project_path` is now sent by every surface; the web now sends `max_concurrent_runs` too (#4180 landed), so the fixture is repointed to assert that reach by value | nested recursion **behind a wrapper route**, plus the TS-interface read, web value walk, and the CLI's field-by-field assignment walk |
 

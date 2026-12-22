@@ -7101,7 +7101,7 @@ function isMutationOutcomeUncertain(e) {
   return isMutationCommittedError(e) || !(e instanceof ApiError) || !e.daemonRejected;
 }
 var CLIENT_VERSION_HEADER = "X-AF-Client-Version";
-var CLIENT_VERSION = "f5e756ad9e87";
+var CLIENT_VERSION = "1217bf4fe66d";
 async function af(method, body, token2, signal) {
   const headers = {
     "Content-Type": "application/json",
@@ -18143,8 +18143,11 @@ function parseCron(expr) {
     return { schedule: { type: "everyNMinutes", interval: everyMin }, ok: true };
   }
   const everyHour = stepOfStar(hour, 23);
-  if (everyHour !== null && minute === "0" && dom === "*" && dow === "*") {
-    return { schedule: { type: "everyNHours", interval: everyHour }, ok: true };
+  if (everyHour !== null && dom === "*" && dow === "*") {
+    const m2 = singleInt(minute, 0, 59);
+    if (m2 === 0) {
+      return { schedule: { type: "everyNHours", interval: everyHour }, ok: true };
+    }
   }
   const hourlyMinute = singleInt(minute, 0, 59);
   if (hourlyMinute !== null && hour === "*" && dom === "*" && dow === "*") {
@@ -18172,6 +18175,53 @@ function parseCron(expr) {
 }
 function custom(expr) {
   return { type: "custom", raw: expr };
+}
+function cronEquivalent(a, b) {
+  if (a === b) {
+    return true;
+  }
+  if (a.trim() === "" || b.trim() === "") {
+    return false;
+  }
+  return schedulesEqual(parseCron(a).schedule, parseCron(b).schedule);
+}
+function schedulesEqual(a, b) {
+  if (a.type !== b.type) {
+    return false;
+  }
+  switch (a.type) {
+    case "everyNMinutes":
+    case "everyNHours":
+      return (a.interval ?? 0) === (b.interval ?? 0);
+    case "hourly":
+      return (a.minute ?? 0) === (b.minute ?? 0);
+    case "daily":
+      return (a.minute ?? 0) === (b.minute ?? 0) && (a.hour ?? 0) === (b.hour ?? 0);
+    case "weekly":
+      return (a.minute ?? 0) === (b.minute ?? 0) && (a.hour ?? 0) === (b.hour ?? 0) && sameNumbers(sortedWeekdays(a.weekdays), sortedWeekdays(b.weekdays));
+    case "monthly":
+      return (a.minute ?? 0) === (b.minute ?? 0) && (a.hour ?? 0) === (b.hour ?? 0) && (a.dayOfMonth ?? 0) === (b.dayOfMonth ?? 0);
+    default:
+      return (a.raw ?? "").trim() === (b.raw ?? "").trim();
+  }
+}
+function sortedWeekdays(days) {
+  const seen = /* @__PURE__ */ new Set();
+  for (const d of days ?? []) {
+    seen.add((Math.trunc(d) % 7 + 7) % 7);
+  }
+  return [...seen].sort((x, y) => x - y);
+}
+function sameNumbers(a, b) {
+  if (a.length !== b.length) {
+    return false;
+  }
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) {
+      return false;
+    }
+  }
+  return true;
 }
 function fields(expr) {
   return expr.split(/\s+/).filter((part) => part !== "");
@@ -18298,6 +18348,33 @@ function buildTask(input) {
 }
 function onCompleteUnavailableReason(targetSession) {
   return targetSession.trim() ? "Target session will be reused." : null;
+}
+function patchedCronExpr(trigger, generated, stored) {
+  if (trigger !== "cron") {
+    return stored.trim() === "" ? void 0 : "";
+  }
+  if (stored.trim() === "") {
+    return generated;
+  }
+  if (cronEquivalent(stored, generated)) {
+    return void 0;
+  }
+  return generated;
+}
+function patchedWatchCmd(trigger, generated, stored) {
+  if (trigger !== "watch") {
+    return stored.trim() === "" ? void 0 : "";
+  }
+  if (stored.trim() === generated.trim()) {
+    return void 0;
+  }
+  return generated;
+}
+function patchedTargetSession(generated, stored) {
+  if (generated === stored) {
+    return void 0;
+  }
+  return generated.trim();
 }
 function capUnavailableReason(trigger, targetSession) {
   if (trigger === "none") {
@@ -19224,6 +19301,11 @@ function taskFormModal(opts) {
       watchCmd,
       prompt: promptArea.value,
       targetSession: targetInput.value.trim(),
+      // The RAW (untrimmed) field value so patchedTargetSession's byte
+      // comparison can tell an untouched verbatim-seeded save from an explicit
+      // whitespace retarget (the field is seeded VERBATIM but submit trims).
+      // buildTask / the add flow ignore this field.
+      targetSessionRaw: targetInput.value,
       onComplete: onCompleteSelect.value,
       maxConcurrentRuns,
       host: hostSelect.value,
@@ -24539,9 +24621,9 @@ function openEditTask(task) {
           {
             name: input.name,
             prompt: input.prompt,
-            cron_expr: input.trigger === "cron" ? input.cron : "",
-            watch_cmd: input.trigger === "watch" ? input.watchCmd : "",
-            target_session: input.targetSession,
+            cron_expr: patchedCronExpr(input.trigger, input.cron, task.cron_expr ?? ""),
+            watch_cmd: patchedWatchCmd(input.trigger, input.watchCmd, task.watch_cmd ?? ""),
+            target_session: patchedTargetSession(input.targetSessionRaw ?? input.targetSession, task.target_session ?? ""),
             on_complete: value.on_complete ?? "",
             max_concurrent_runs: value.max_concurrent_runs ?? 0,
             host: (input.host ?? "") !== (task.host ?? "") ? input.host ?? "" : void 0,

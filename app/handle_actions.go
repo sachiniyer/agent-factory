@@ -266,12 +266,17 @@ func (m *home) handleKill() (tea.Model, tea.Cmd) {
 	selectedTitle := selected.Title
 	target := m.captureProjectActionTarget(selected)
 	// Capture liveness at press time. The kill dialog's loss description
-	// (including the W8.5 "archived without pushing" warning) is derived once,
-	// here, from the row's current state; the confirm-time closure re-checks it
-	// at the boundary, mirroring the sibling archive/restore verbs. A row that
-	// was ALREADY archived at press time already carried the W8.5 warning, so
-	// confirming it is informed consent; only a row that was LIVE at press time
-	// and has SINCE been archived by another client must be refused (see below).
+	// (including the W8.5 "archived without pushing" warning and the off-box
+	// W8.2 measurement, which is gated on liveness) is derived once, here, from
+	// the row's current state; the confirm-time closure re-checks it at the
+	// boundary in BOTH directions, mirroring the sibling archive/restore verbs.
+	// A row that was ALREADY archived at press time had its loss assessment
+	// derived against the inert archived state (for a push-archived remote row
+	// the dialog is entirely bare), so its confirm is informed ONLY while the
+	// row stays archived: a row that was LIVE at press time and has SINCE been
+	// archived by another client, OR a row that was archived at press time and
+	// has SINCE been restored to live by another client, must be refused so a
+	// fresh dialog is derived against the current state (see below).
 	wasArchivedAtPress := selected.IsArchived()
 
 	// Runs synchronously in the confirmation overlay's OnConfirm, on the
@@ -289,18 +294,15 @@ func (m *home) handleKill() (tea.Model, tea.Cmd) {
 		}
 		// Re-check state at the confirm boundary, mirroring the sibling archive
 		// and restore verbs: the 750ms snapshot poll reconciles rows in place and
-		// overlays deliberately outlive it, so a row that was LIVE at press time
-		// (press-time dialog ran the W8.2 off-box measurement and warned about
-		// the live workspace) can have settled to Archived while this dialog was
-		// open. The daemon supports killing an archived row and reaps its
-		// preserved workspace, and the press-time dialog never carried the W8.5
-		// "archived without pushing" framing the codebase promises before killing
-		// such a row — killing on that stale consent would destroy the preserved
-		// workspace with no warning. Refuse the confirm and let the user re-press:
-		// the in-place reconcile mirrors ArchivedWorkspace from the snapshot
-		// (app/sync_update.go), so a fresh press re-derives the dialog now
-		// carrying the W8.5 warning. A row that was archived at PRESS time
-		// (wasArchivedAtPress) already warned, so its confirm is informed.
+		// overlays deliberately outlive it, so a row can have changed state while
+		// this dialog was open. The daemon supports killing an archived row and
+		// reaps its preserved workspace, and the press-time dialog never carried
+		// the W8.5 "archived without pushing" framing the codebase promises
+		// before killing such a row — killing on that stale consent would
+		// destroy the preserved workspace with no warning. Refuse the confirm
+		// and let the user re-press: the in-place reconcile mirrors
+		// ArchivedWorkspace from the snapshot (app/sync_update.go), so a fresh
+		// press re-derives the dialog now carrying the W8.5 warning.
 		if inst.IsArchived() && !wasArchivedAtPress {
 			// Unlike the sibling archive verb — whose silent refusal leaves the
 			// row where the user asked it to go — the requested delete has NOT
@@ -314,6 +316,24 @@ func (m *home) handleKill() (tea.Model, tea.Cmd) {
 			// forwards it onto the event loop (auto-clear included).
 			return m.handleNotice(fmt.Errorf(
 				"session '%s' was archived by another client while the delete dialog was open; press %s again to re-open the confirmation against its current state",
+				selectedTitle, keys.GlobalKeyBindings[keys.KeyKill].Help().Key))
+		}
+		// Mirror guard for the reverse drift: a row that was ALREADY archived at
+		// press time (wasArchivedAtPress) had its loss assessment derived against
+		// the inert archived state — for a push-archived remote row the off-box
+		// W8.2 measurement is skipped (it is gated on liveness, above) and the
+		// W8.5 warning does not apply, so the press-time dialog was bare. If
+		// another client (web, CLI, a second TUI) RESTORED the row to live while
+		// this dialog was open, the daemon — which kills unconditionally — would
+		// tear down the now-LIVE session on that stale, safe-looking consent,
+		// destroying unpushed/uncommitted work the dialog never warned about.
+		// Refuse the confirm the same way the live→archived drift is refused:
+		// the requested delete has not happened, so a silent close would read as
+		// accepted (#5373 convention). A fresh press re-opens the dialog against
+		// the now-live row, this time running the W8.2 off-box measurement.
+		if !inst.IsArchived() && wasArchivedAtPress {
+			return m.handleNotice(fmt.Errorf(
+				"session '%s' was restored by another client while the delete dialog was open; press %s again to re-open the confirmation against its current state",
 				selectedTitle, keys.GlobalKeyBindings[keys.KeyKill].Help().Key))
 		}
 		// BeginKill is allowed-from-always, so this only fails under the illegal-
@@ -450,7 +470,17 @@ func (m *home) handleInstanceKilled(msg instanceKilledMsg) (tea.Model, tea.Cmd) 
 			// pop a modal onto them" instanceStartedMsg's userStillWatching guard
 			// avoids. Gate on stateDefault, the way that handler does, and fall
 			// through to the non-modal outcome-unknown notice below instead.
-			if !isRemoteTarget() && !m.actionElsewhere(msg.target.repoID) && m.state == stateDefault {
+			//
+			// The full-screen session-recovery overlay (m.recovery) is a stateless
+			// modal — it owns the keyboard (beginUserInput consumes every press to
+			// dismiss it) but never changes m.state, so the stateDefault gate alone
+			// would let the offer arm behind it: View() short-circuits on
+			// m.recovery != nil, so the armed dialog is invisible until the user
+			// dismisses the recovery, and a reflexive follow-up key then confirms a
+			// daemon restart that drops running sessions. Require m.recovery == nil
+			// alongside stateDefault so the offer never arms over it, matching every
+			// other non-default UI state that already falls through to the bar notice.
+			if !isRemoteTarget() && !m.actionElsewhere(msg.target.repoID) && m.state == stateDefault && m.recovery == nil {
 				return m, m.offerDaemonRestart(msg.target.title)
 			}
 			action, where := m.outcomeScope(fmt.Sprintf("killing session '%s'", msg.target.title), msg.target.repoID, msg.target.repoRoot)

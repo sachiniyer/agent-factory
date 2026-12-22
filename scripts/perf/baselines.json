@@ -1,13 +1,13 @@
 {
     "raw_bytes": {
-        "baseline": 1212950,
+        "baseline": 1283683,
         "samples": [
-            1212950,
-            1212950,
-            1212950
+            1283683,
+            1283683,
+            1283683
         ],
         "stddev": 0,
-        "margin": 68876.8
+        "margin": 64184.15
     },
     "gzip_bytes": {
         "baseline": 292384,

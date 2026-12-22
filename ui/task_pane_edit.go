@@ -221,14 +221,42 @@ func (s *TaskPane) handleEditMode(msg tea.KeyMsg) bool {
 				s.editErrorField = taskFocusPath
 				return true
 			}
-			s.tasks[s.selectedIdx].Name = s.editName.Value()
-			s.tasks[s.selectedIdx].Prompt = s.editPrompt.Value()
+			// Preserve the stored spelling when the user did not change a field
+			// semantically. bubbles v0.20.0's textinput/textarea SetValue run a
+			// rune sanitizer over the seeded value (textinput: \t/\r/\n collapse
+			// to a single space; textarea: \t widens to four spaces, \r and \n
+			// both map to \n), so the widget buffers diverge from the loaded
+			// original even on an untouched save. Writing them back
+			// unconditionally would rewrite stored text containing \t or \r
+			// (silent corruption of e.g. a tab-indented or CRLF prompt) and —
+			// dirty tracking being byte-based (task.DiffTask) — emit a spurious
+			// patch that can clobber a concurrent writer's change to that
+			// field. preservedCron/preservedWatch already cover the trigger
+			// value (#8242/#2057); the same preservation is applied here to the
+			// remaining text fields (Name/Prompt/Target/Host). The diff
+			// baseline is the loaded original, so preserve against it. Host is
+			// additionally edge-trimmed on save (and stored trimmed), so its
+			// mirrored sanitizer trims too.
+			name := s.editName.Value()
+			prompt := s.editPrompt.Value()
+			target := s.editTarget.Value()
+			host := strings.TrimSpace(s.editHost.Value())
+			if orig, ok := s.originals[s.tasks[s.selectedIdx].ID]; ok {
+				cron = preservedCron(orig.CronExpr, cron)
+				watch = preservedWatch(orig.WatchCmd, watch)
+				name = preservedTextField(orig.Name, name, sanitizeTextInput)
+				prompt = preservedTextField(orig.Prompt, prompt, sanitizeTextArea)
+				target = preservedTextField(orig.TargetSession, target, sanitizeTextInput)
+				host = preservedTextField(orig.Host, host, sanitizeTextInputTrimmed)
+			}
+			s.tasks[s.selectedIdx].Name = name
+			s.tasks[s.selectedIdx].Prompt = prompt
 			s.tasks[s.selectedIdx].CronExpr = cron
 			s.tasks[s.selectedIdx].WatchCmd = watch
-			s.tasks[s.selectedIdx].TargetSession = s.editTarget.Value()
+			s.tasks[s.selectedIdx].TargetSession = target
 			s.tasks[s.selectedIdx].OnComplete = s.onCompleteValue()
 			s.tasks[s.selectedIdx].MaxConcurrentRuns = s.capValue()
-			s.tasks[s.selectedIdx].Host = strings.TrimSpace(s.editHost.Value())
+			s.tasks[s.selectedIdx].Host = host
 			s.tasks[s.selectedIdx].ProjectPath = absPath
 			s.tasks[s.selectedIdx].Program = s.programValue()
 			s.markTaskDirty(s.tasks[s.selectedIdx].ID)

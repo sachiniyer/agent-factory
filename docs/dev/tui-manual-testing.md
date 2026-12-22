@@ -384,7 +384,7 @@ af_wait_for 'initial prompt ✓'
 ```
 
 The backend field (#1933) is the third field and needs a wide terminal: its hint
-sheds below ~93 columns (`ui/menu.go` hintDropOrder), so drive this at 120+ or the
+sheds below ~93 columns (`hintDropOrder`), so drive this at 120+ or the
 marker will legitimately be absent.
 
 ```bash

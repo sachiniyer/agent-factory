@@ -19,7 +19,7 @@ import (
 // would re-run the command that just timed out against the same wedged server,
 // and a periodic one would keep doing so forever; neither adds information. The
 // other half of the problem — a new tab deriving the survivor's name — is not
-// solved by killing at all but by uniqueTabTmuxName reserving the pending token,
+// solved by killing at all but by uniqueTabTmuxNameReserving reserving the pending token,
 // so a spawn stays correct whether or not the retry has succeeded yet.
 
 // PendingTabCleanup returns a copy of the instance's unconfirmed tab-teardown

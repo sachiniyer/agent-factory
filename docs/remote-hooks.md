@@ -329,7 +329,7 @@ This means your `delete_cmd` must **tolerate being called for a sandbox that was
 
 af does **not** run `delete_cmd` when `launch_cmd` could not start at all — a missing file, a file that is not executable, a bad shebang. Nothing ran, so nothing was provisioned.
 
-If `delete_cmd` itself fails, af cannot clean up and does not retry. It reports the slug and the exact command to run by hand, both on the session-create error and at error level in the log:
+If `delete_cmd` itself answers with an error, af cannot clean up and does not retry. It reports the slug and the exact command to run by hand, both on the session-create error and at error level in the log:
 
 ```
 A sandbox may still be running on your infrastructure — delete_cmd could not reap it, and af will not retry.
@@ -369,7 +369,7 @@ af never closes or replaces a sandbox because `resume_cmd` failed: a host that c
 - the remote process tree is quiet — CPU below a small threshold across the whole window, measured by the agent-server over the panes plus the subtrees it supervises outside them (code-server and its language servers, debug sessions, and integrated-terminal builds). **If CPU cannot be measured af does not pause**, so a running build or test always wins — including one still running in the VS Code terminal after its tab closes. Two blind spots are worth knowing: on **macOS-hosted sandboxes** the kernel gives no reaped-children accounting, so a build whose workers are born and die entirely inside `pause_after` can measure as quiet; and work that self-daemonizes out of any af-visible parentage (`setsid` + reparent, `docker compose` containers, `systemd-run`, supervisor-managed daemons) is invisible to the walk from userspace;
 - no provision, restore, handoff, archive, kill, or pause/resume transition is in flight.
 
-Any leg that flickers restarts the window. If `pause_cmd` fails af reconnects the transport and leaves the session running, with a warning in the log — a failed pause is a stayed-awake session, never a stuck one. A `resume_cmd` that exhausts its timeout surfaces an actionable error to the operation that asked; the session stays paused for the next attempt.
+Any leg that flickers restarts the window. If `pause_cmd` fails af reconnects the transport and leaves the session running, with a warning in the log — a failed pause is a stayed-awake session, never a stuck one. When the reconnect itself cannot complete either, af leaves the durable pause marker in place and arms the reconnect sweep to retry it (and re-arms it on the next daemon restart), so an idle session is never stranded over an awake host: the marker is what keeps the reachable host from reading as never-provisioned, and the sweep is what eventually clears it. The same supervision covers a host af finds awake over ssh while its agent-server is not — if that transport rebuild fails the durable marker stays and the sweep drives the retry. A `resume_cmd` that exhausts its timeout surfaces an actionable error to the operation that asked; the session stays paused for the next attempt.
 
 **`launch_cmd` sessions pause too.** For `provision_cmd` sessions af owns the transport and closes it for you; for `launch_cmd` the transport is yours — af drops its client connections and re-proves the endpoint's liveness after `resume_cmd`, but a tunnel your launch script backgrounded keeps running while the host sleeps (it is a local process, so this is usually correct; if yours should die with the host, have `pause_cmd` kill it and `resume_cmd` restart it).
 

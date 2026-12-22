@@ -1,6 +1,10 @@
 package session
 
-import "fmt"
+import (
+	"fmt"
+
+	"github.com/sachiniyer/agent-factory/internal/ptrutil"
+)
 
 // RestoreRelocationRecoveryOriginals reverses the rollback-safe ownership and
 // lifecycle projection made by ForStorage before a current reader interprets a
@@ -44,9 +48,9 @@ func (data InstanceData) RestoreRelocationRecoveryOriginals() (InstanceData, err
 	// in Original* would make the next ForStorage projection forget the real owner.
 	recovery.State = state
 	recovery.CleanupLifecycle = ""
-	recovery.OriginalExternalWorktree = cloneBoolPointer(originalExternal)
-	recovery.OriginalBranchCreatedByUs = cloneBoolPointer(originalBranch)
-	recovery.OriginalStartupStateUnknown = cloneBoolPointer(originalStartup)
+	recovery.OriginalExternalWorktree = ptrutil.Clone(originalExternal)
+	recovery.OriginalBranchCreatedByUs = ptrutil.Clone(originalBranch)
+	recovery.OriginalStartupStateUnknown = ptrutil.Clone(originalStartup)
 	recovery.CleanupOriginalExternalWorktree = nil
 	recovery.CleanupOriginalBranchCreatedByUs = nil
 	recovery.CleanupOriginalStartupStateUnknown = nil

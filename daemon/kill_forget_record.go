@@ -242,7 +242,7 @@ func (m *Manager) forgetSessionRecordDrop(repoID, title, key, targetID string, i
 	}
 
 	m.mu.Lock()
-	// An empty targetID is a wildcard under stableIDMatchesForDaemon — a
+	// An empty targetID is a wildcard under stableIDCompatible — a
 	// forget of a legacy no-id record must not untrack whatever live same-key
 	// entry a racing title-reuse just tracked (#8286 review P3-2).
 	if current := m.instances[key]; current == nil || current == instance || (targetID != "" && current.ID == targetID) {

@@ -919,7 +919,7 @@ Both config editors — the TUI's `,` overlay and the web Config view — show t
 
 ### Project colors
 
-Give a registered project a color so you can find its browser tab or window quickly. The web client uses the selected project's color as its accent, fills the top bar with it, and paints the tab's favicon:
+Give a registered project a color so you can find it at a glance in either client. The web client uses the selected project's color as its accent, fills the top bar with it, and paints the tab's favicon; the TUI draws a ■ in the color beside the project name in the rail title chip, the Projects section, and the ctrl+p picker (no swatch without a color or under NO_COLOR/TERM=dumb):
 
 ```bash
 af projects color ~/work/myrepo '#e11d48'   # a prj_ id or any path inside the project

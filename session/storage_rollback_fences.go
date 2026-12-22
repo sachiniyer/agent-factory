@@ -1,5 +1,7 @@
 package session
 
+import "github.com/sachiniyer/agent-factory/internal/ptrutil"
+
 // RestoreArchiveRollbackFence removes the previous-release safety projection
 // from a persisted row. FromInstanceData uses it before reconstructing an
 // Instance; storage-only cleanup paths use it before manually reconstructing a
@@ -12,7 +14,7 @@ func (d InstanceData) RestoreArchiveRollbackFence() InstanceData {
 	fence := d.ArchiveReport.RollbackFence
 	d.StartupStateUnknown = fence.OriginalStartupStateUnknown
 	d.Worktree.ExternalWorktree = fence.OriginalExternalWorktree
-	d.Worktree.BranchCreatedByUs = cloneBoolPointer(fence.OriginalBranchCreatedByUs)
+	d.Worktree.BranchCreatedByUs = ptrutil.Clone(fence.OriginalBranchCreatedByUs)
 	if fence.RelocationRecoveryProjected {
 		d.Worktree.RelocationRecovery = archiveRollbackRelocationRecovery(fence.OriginalRelocationRecovery)
 	}

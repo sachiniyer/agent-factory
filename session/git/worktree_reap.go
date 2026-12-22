@@ -44,7 +44,7 @@ var (
 // server, a package manager) can leave that writer alive after the kill tore down
 // the agent/tmux — the tmux reaper (#1104) escalates asynchronously and does not
 // block this removal — and it then races, and beats, the delete, orphaning the
-// worktree (the worktree_ops.go / teardown.go "directory not empty" pair).
+// worktree (the worktree_cleanup.go / worktree_remove.go "directory not empty" pair).
 // Killing the writers first removes the racer so the delete can finish.
 //
 // WHICH processes are killed is deliberately narrow (the #1104 "only our own
@@ -77,8 +77,8 @@ var (
 func reapWorktreeWriters(worktreePath string) error {
 	// Resolve through the bounded resolver so a stalled mount surfaces as a
 	// timeout instead of wedging the reap before the bounded git removal below:
-	// normalizeWorktreePath's EvalSymlinks walk is documented as unbounded on a
-	// hung mount, the exact hazard bounding discipline targets (#3096).
+	// an unbounded EvalSymlinks walk hangs on a stalled mount, the exact hazard
+	// bounding discipline targets (#3096).
 	//
 	// An UNRESOLVED root is REPORTED, never guessed at (#8126): the lexical
 	// filepath.Clean spelling a silent fallback would match against is a

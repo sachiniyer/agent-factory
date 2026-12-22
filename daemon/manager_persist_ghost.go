@@ -9,6 +9,7 @@ import (
 
 	"github.com/sachiniyer/agent-factory/agentproto"
 	"github.com/sachiniyer/agent-factory/config"
+	"github.com/sachiniyer/agent-factory/internal/ptrutil"
 	"github.com/sachiniyer/agent-factory/log"
 	"github.com/sachiniyer/agent-factory/session"
 	"github.com/sachiniyer/agent-factory/session/git"
@@ -378,7 +379,7 @@ func projectGhostPersistenceSnapshot(data *session.InstanceData, gw *git.GitWork
 			startupUnknown := data.StartupStateUnknown
 			persisted = &session.GitWorktreeRelocationRecoveryData{
 				OriginalExternalWorktree:    &external,
-				OriginalBranchCreatedByUs:   cloneBool(data.Worktree.BranchCreatedByUs),
+				OriginalBranchCreatedByUs:   ptrutil.Clone(data.Worktree.BranchCreatedByUs),
 				OriginalStartupStateUnknown: &startupUnknown,
 			}
 			data.Worktree.RelocationRecovery = persisted
@@ -401,14 +402,6 @@ func projectGhostPersistenceSnapshot(data *session.InstanceData, gw *git.GitWork
 		report.RollbackFence = nil
 		data.ArchiveReport = &report
 	}
-}
-
-func cloneBool(value *bool) *bool {
-	if value == nil {
-		return nil
-	}
-	clone := *value
-	return &clone
 }
 
 func ghostRestoredWorktreeRemovable(data *session.InstanceData) bool {
@@ -440,7 +433,7 @@ func (m *Manager) markGhostCleanupStalled(key, stableID string) {
 
 func (m *Manager) clearGhostCleanupStall(key, stableID string) {
 	m.mu.Lock()
-	if current, ok := m.ghostCleanupStalls[key]; ok && stableIDMatchesForDaemon(current, stableID) {
+	if current, ok := m.ghostCleanupStalls[key]; ok && stableIDCompatible(current, stableID) {
 		delete(m.ghostCleanupStalls, key)
 	}
 	m.mu.Unlock()

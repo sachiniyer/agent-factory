@@ -323,7 +323,7 @@ var httpRoutes = []HTTPRoute{
 		Method:         http.MethodPost,
 		Path:           "/v1/SetAttention",
 		sandboxAllowed: true,
-		Description:    "Set (with an optional reason) or clear a session's attention request — the agent's explicit ask for the user. It clears when the user submits a line in the agent pane, dismisses it in the web UI, or when the agent starts work again after it went idle.",
+		Description:    "Set (with an optional reason) or clear a session's attention request — the agent's explicit ask for the user. It clears when the user submits a line in the agent pane, presses ! on the row in the TUI, dismisses it in the web UI, or when the agent starts work again after it went idle.",
 		requestType:    reflect.TypeOf(SetAttentionRequest{}),
 		// rpcHandlerCtx, not rpcHandler: a sandbox caller is constrained to its
 		// own session, like Snapshot's owner narrowing (#3056).
@@ -512,7 +512,7 @@ var httpRoutes = []HTTPRoute{
 	{
 		Method:      http.MethodPost,
 		Path:        "/v1/UnsetConfigValue",
-		Description: "Clear one migrated global setting — a `network.*` key (listen_addr, preview_listen_addr, editor_origin_ports, require_token, require_loopback_token, allow_unauthenticated_network, cors_allowed_origins, allowed_hosts) or a backend key (docker.mount_agent_credentials, ssh.host_key_verification, sandbox.ssh, sandbox.binary) — exactly as `af config unset` does (both alias spellings, atomically).",
+		Description: "Clear one migrated global setting — a `network.*` key (listen_addr, preview_listen_addr, editor_origin_ports, require_token, require_loopback_token, allow_unauthenticated_network, cors_allowed_origins, allowed_hosts) or a backend key (docker.mount_agent_credentials, ssh.host_key_verification, sandbox.ssh, sandbox.binary, sandbox.push_credentials) — exactly as `af config unset` does (both alias spellings, atomically).",
 		requestType: reflect.TypeOf(UnsetConfigValueRequest{}),
 		handler:     func(cs *controlServer) http.HandlerFunc { return rpcHandler(cs.UnsetConfigValue) },
 	},

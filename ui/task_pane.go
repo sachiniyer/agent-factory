@@ -10,6 +10,7 @@ import (
 	"github.com/sachiniyer/agent-factory/session/tmux"
 	"github.com/sachiniyer/agent-factory/task"
 
+	"github.com/charmbracelet/bubbles/runeutil"
 	"github.com/charmbracelet/bubbles/textarea"
 	"github.com/charmbracelet/bubbles/textinput"
 	tea "github.com/charmbracelet/bubbletea"
@@ -106,8 +107,10 @@ type TaskPane struct {
 	editPath textinput.Model
 	// Program selector state. editProgramOptions is the list of choices shown
 	// inline (index 0 is always the "use config default" entry, followed by
-	// tmux.SupportedPrograms). Per-task Program is restricted to the agent
-	// enum (#658); per-task paths-with-flags are out of scope.
+	// tmux.SupportedPrograms, optionally followed by a trailing keep option
+	// preserving a stored value the local binary does not recognize — see
+	// setProgramFromValue). Per-task Program is restricted to the agent enum
+	// (#658); per-task paths-with-flags are out of scope.
 	editProgramOptions []string
 	editProgramIdx     int
 	// Spawned-session lifecycle selector state (#2595). editOnCompleteOptions
@@ -215,10 +218,15 @@ func (s *TaskPane) SetSize(width, height int) {
 // empty create form (path prefilled with defaultPath); otherwise the fields
 // are seeded from the task being edited.
 func (s *TaskPane) initForm(tsk *task.Task, defaultPath string) {
+	// NO CharLimit on these text fields: bubbles textinput.SetValue silently
+	// truncates to CharLimit, so seeding a stored value longer than the limit
+	// corrupted it on open and pressing Enter wrote the clipped value back
+	// (config_pane.go documents the same fix/rationale). The store imposes no
+	// length cap on any field, so long CLI/web values round-trip intact. maxRuns
+	// is exempt: strconv.Itoa(int) is always short, so its CharLimit can't truncate.
 	name := textinput.New()
 	name.Placeholder = "Task name"
 	name.PlaceholderStyle = taskPlaceholderStyle
-	name.CharLimit = 64
 	name.Focus()
 
 	prompt := textarea.New()
@@ -240,19 +248,16 @@ func (s *TaskPane) initForm(tsk *task.Task, defaultPath string) {
 	watch := textinput.New()
 	watch.Placeholder = "Long-running command · one output line triggers one run"
 	watch.PlaceholderStyle = taskPlaceholderStyle
-	watch.CharLimit = 256
 	watch.Blur()
 
 	host := textinput.New()
 	host.Placeholder = "(repo backend · a name from your hosts list)"
 	host.PlaceholderStyle = taskPlaceholderStyle
-	host.CharLimit = 64
 	host.Blur()
 
 	target := textinput.New()
 	target.Placeholder = "(new session per run)"
 	target.PlaceholderStyle = taskPlaceholderStyle
-	target.CharLimit = 64
 	target.Blur()
 
 	maxRuns := textinput.New()
@@ -263,7 +268,6 @@ func (s *TaskPane) initForm(tsk *task.Task, defaultPath string) {
 
 	path := textinput.New()
 	path.PlaceholderStyle = taskPlaceholderStyle
-	path.CharLimit = 256
 	path.Blur()
 
 	if tsk != nil {
@@ -353,33 +357,55 @@ func (s *TaskPane) EnterCreateMode(defaultPath string) {
 
 // setProgramFromValue initializes the selector state from a stored Program
 // string. An empty value selects "(use config default)"; a value matching a
-// SupportedPrograms entry pre-selects that canonical option; any non-enum
-// value (legacy task data from before #658) is treated as the default so
-// the user can re-pick a canonical option without losing edits to other
-// fields. Save-side validation rejects non-enum Program writes outright.
+// SupportedPrograms entry pre-selects that canonical option; any other value
+// is preserved verbatim as a trailing keep option so an untouched save
+// round-trips it unchanged.
+//
+// The keep option exists for client/daemon version skew: the daemon is
+// upgraded independently of its clients (docs/http-api.md), so a newer daemon
+// legitimately stores per-task agent values an older TUI binary's compile-time
+// SupportedPrograms list does not contain. Collapsing such a value to the
+// "Use config default" sentinel meant an untouched save silently rewrote it to
+// "" — durable loss of the task's explicit per-task agent assignment, with a
+// spurious program patch the daemon accepted (validation is skipped when the
+// merged value is empty). This mirrors the web UI's programChoices `keep`
+// choice (web/src/programs.ts): the daemon is the authority on what it
+// accepts, so a client that vetoed a value it merely does not recognize would
+// be the hardcoded-enum bug wearing a different hat. An untouched save now
+// emits no program patch at all (task.DiffTask sees the same value); the
+// daemon never validates a value the client does not recognize.
 func (s *TaskPane) setProgramFromValue(value string) {
-	opts := make([]string, 0, len(tmux.SupportedPrograms)+1)
+	opts := make([]string, 0, len(tmux.SupportedPrograms)+2)
 	opts = append(opts, programDefaultLabel)
 	opts = append(opts, tmux.SupportedPrograms...)
-	s.editProgramOptions = opts
 
 	trimmed := strings.TrimSpace(value)
 	if trimmed == "" {
+		s.editProgramOptions = opts
 		s.editProgramIdx = 0
 		return
 	}
 	for i, p := range tmux.SupportedPrograms {
 		if trimmed == p {
+			s.editProgramOptions = opts
 			s.editProgramIdx = i + 1
 			return
 		}
 	}
-	s.editProgramIdx = 0
+	// The stored value is not in the local binary's list. Append it as a
+	// trailing keep option and select it, so the selector faithfully displays
+	// and round-trips the daemon-valid value verbatim. Use the raw (untrimmed)
+	// value so an untouched save is byte-identical to the loaded original and
+	// task.DiffTask emits no patch.
+	opts = append(opts, value)
+	s.editProgramOptions = opts
+	s.editProgramIdx = len(opts) - 1
 }
 
 // programValue returns the Program string corresponding to the current
-// selector state: "" for the default option, or the canonical agent name
-// otherwise.
+// selector state: "" for the default option, a canonical agent name for a
+// SupportedPrograms entry, or the raw stored value verbatim for the keep
+// option (see setProgramFromValue).
 func (s *TaskPane) programValue() string {
 	if s.editProgramIdx <= 0 || s.editProgramIdx >= len(s.editProgramOptions) {
 		return ""
@@ -483,6 +509,103 @@ func (s *TaskPane) triggerValues() (cron, watch string) {
 		return s.schedule.Cron(), ""
 	}
 	return "", ""
+}
+
+// preservedCron returns the cron string to write for a time-triggered task on
+// save. The schedule picker canonicalizes its generated cron (no leading zeros,
+// Sunday as 0, a sorted day list) while schedule.ParseCron is deliberately
+// lenient and accepts those spellings as the same preset (#2057). Without
+// preservation, an untouched save rewrites the stored spelling and — because
+// dirty tracking is byte-based (task.DiffTask) — emits a spurious cron_expr
+// patch that can clobber a concurrent writer's trigger change (#8242, the
+// lost-update the field-level patch design exists to prevent).
+//
+// When the stored expression is semantically equivalent to the picker's
+// regeneration (schedule.EquivalentCron), the stored bytes are returned verbatim
+// so the trigger round-trips unchanged; otherwise the picker's canonical cron is
+// used. An empty stored expression (a watch/none task being switched to cron,
+// or the trigger being shed) always takes the generated value.
+func preservedCron(stored, generated string) string {
+	if strings.TrimSpace(stored) == "" {
+		return generated
+	}
+	if schedule.EquivalentCron(stored, generated) {
+		return stored
+	}
+	return generated
+}
+
+// preservedWatch returns the watch command to write for a watch-triggered task
+// on save. The form seeds the watch input via textinput SetValue, which runs
+// bubbles v0.20.0's rune sanitizer (\t/\r/\n collapse to a single space), and
+// triggerValues trims the buffer's surrounding whitespace; without preservation
+// an untouched save would rewrite a stored WatchCmd containing \t or \r —
+// interior control characters as well as legacy edge whitespace the CLI would
+// have trimmed on add — and the byte-based DiffTask would emit a spurious
+// watch_cmd patch that can clobber a concurrent writer's change (#8242). When
+// the trimmed buffer is the sanitized-and-trimmed rendering of the stored
+// original (the user left the field untouched), the stored bytes are returned
+// verbatim; a genuine edit uses the trimmed buffer.
+func preservedWatch(stored, generated string) string {
+	if sanitizeTextInputTrimmed(stored) == strings.TrimSpace(generated) {
+		return stored
+	}
+	return generated
+}
+
+// preservedTextField returns the value to persist for a text-input/textarea-
+// seeded field on save. bubbles v0.20.0 sanitizes the seeded value inside
+// SetValue (see sanitizeTextInput/sanitizeTextArea), so the widget buffer no
+// longer matches the loaded original even when the user changed nothing.
+// Writing the buffer back unconditionally would rewrite stored text containing
+// \t or \r (silent corruption of e.g. a tab-indented or CRLF prompt) and —
+// dirty tracking being byte-based (task.DiffTask) — emit a spurious patch that
+// can clobber a concurrent writer's change to that field (#8242/#2057's class,
+// extended to Name/Prompt/Target/Host). When the buffer is the sanitized
+// rendering of the stored original (the user left the field untouched), the
+// stored bytes are returned verbatim; a genuine edit uses the buffer.
+//
+// sanitize mirrors the seeding widget's sanitizer so the comparison matches
+// what SetValue produced when the form was opened.
+func preservedTextField(stored, buffer string, sanitize func(string) string) string {
+	if sanitize(stored) == buffer {
+		return stored
+	}
+	return buffer
+}
+
+// sanitizeTextInput mirrors bubbles textinput.Model.SetValue's rune sanitizer:
+// tabs, carriage returns, and newlines each collapse to a single space, and
+// every other control rune (plus utf8.RuneError) is dropped. The edit form
+// seeds Name/WatchCmd/TargetSession/Host via textinput SetValue, so this is the
+// sanitized rendering preservedTextField compares the buffer against. Watch is
+// already covered by preservedWatch (which trims); this helper applies the raw
+// sanitizer with no trimming.
+func sanitizeTextInput(s string) string {
+	san := runeutil.NewSanitizer(runeutil.ReplaceTabs(" "), runeutil.ReplaceNewlines(" "))
+	return string(san.Sanitize([]rune(s)))
+}
+
+// sanitizeTextInputTrimmed mirrors what the Host field's save path produces:
+// textinput sanitization (sanitizeTextInput) followed by the edge trim the
+// save branch applies (and the daemon re-applies on store). Host is stored
+// trimmed, so both sides of the preservation comparison trim.
+func sanitizeTextInputTrimmed(s string) string {
+	return strings.TrimSpace(sanitizeTextInput(s))
+}
+
+// sanitizeTextArea mirrors bubbles textarea.Model.SetValue's rune sanitizer:
+// tabs widen to four spaces, carriage returns and newlines both map to a single
+// newline, and every other control rune (plus utf8.RuneError) is dropped. The
+// textarea's SetValue splits the sanitized runes into rows and Value rejoins
+// them with "\n" (trimming the single trailing newline the rejoin appends),
+// which is identity for a sanitized string — so re-applying just the sanitizer
+// reproduces what the widget's Value() returns after seeding. The edit form
+// seeds Prompt via textarea SetValue, so this is the sanitized rendering
+// preservedTextField compares the buffer against.
+func sanitizeTextArea(s string) string {
+	san := runeutil.NewSanitizer()
+	return string(san.Sanitize([]rune(s)))
 }
 
 // HasPendingCreate returns true if a new task was submitted and needs saving.

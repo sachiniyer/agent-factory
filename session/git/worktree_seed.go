@@ -20,7 +20,7 @@ import (
 // uses; keep them in lockstep with session/sandbox_seed.go.
 //
 // cleanup()'s seeded arm and NewGitWorktreeSeeded's bind-time verification
-// stay in worktree_ops.go and worktree.go — this file holds the lease half.
+// stay in worktree_cleanup.go and worktree.go — this file holds the lease half.
 
 // releaseSeedLease drops the adoption lease the provision claimed in the
 // seed's git directory — but only while the file names THIS session's branch:

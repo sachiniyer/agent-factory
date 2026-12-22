@@ -517,3 +517,161 @@ func TestInstanceStarted_ReplacesSwappedSameTitleRow(t *testing.T) {
 	assert.Same(t, started, instances[0], "the started instance must replace the disk-built copy")
 	assert.Equal(t, session.Running, started.GetStatus())
 }
+
+// TestInstanceStarted_Success_CursorStaysOnStartedAcrossResort is the
+// create-success half of the drift class TestSwapSameTitleTabCursorSurvivesReplacementResort
+// pins for the snapshot-reconcile swap. ReplaceInstance silently re-points the
+// display binding to the replacement and then re-sorts by the daemon-assigned
+// CreatedAt (#1144); an interloper session created during the RPC flight (task
+// spawn, sandbox hook, a second client) lands between the placeholder and the
+// started row, moving the swapped-in row off the cursor's stale flat index.
+// The cursor-follow (followCursorRow) searches by pointer only, so the
+// swapped-out placeholder misses and the stale index is left naming the
+// interloper — which the trailing selectionChanged's pushSelection then commits
+// as the display binding, drifting the preview target, menu hints, rail
+// highlight, and row-verb resolution onto a session the user never selected.
+// The fix re-pins via SelectInstance(started), mirroring the snapshot swap
+// path's pre-pin (app/sync.go).
+func TestInstanceStarted_Success_CursorStaysOnStartedAcrossResort(t *testing.T) {
+	h := newTestHome(t)
+	base := time.Now().Add(-4 * time.Hour)
+
+	// older (T-2h) sorts first.
+	older := instanceWithFakeBackend(t, "older")
+	older.ID = "older-id"
+	older.CreatedAt = base
+	// The Loading placeholder the naming flow parked the cursor on (T0 =
+	// form-open). newLoadingInstance stamps time.Now(); override it.
+	placeholder := newLoadingInstance(t, "scripts")
+	placeholder.ID = "placeholder-id"
+	placeholder.CreatedAt = base.Add(2 * time.Hour)
+	// An interloper session another actor created during the RPC flight
+	// (T0+1m). It lands between the placeholder and the started row after the
+	// swap's re-sort, which is what moves the started row off the cursor's
+	// stale flat index.
+	interloper := instanceWithFakeBackend(t, "spawned-during-flight")
+	interloper.ID = "interloper-id"
+	interloper.CreatedAt = base.Add(2*time.Hour + time.Minute)
+
+	h.store.AddInstance(older)
+	h.store.AddInstance(placeholder)
+	h.store.AddInstance(interloper)
+	// Cursor parked on the placeholder — the state the naming flow's
+	// SelectInstance leaves and userStillWatching requires.
+	h.sidebar.SelectInstance(placeholder)
+	require.Same(t, placeholder, h.store.GetSelectedInstance(),
+		"precondition: the display binding is on the placeholder")
+	require.Same(t, placeholder, h.sidebar.GetSelectedInstance(),
+		"precondition: the cursor is on the placeholder")
+
+	// started carries the daemon's CreatedAt (T0+2m) — sorts after the
+	// interloper, moving the swapped-in row off the placeholder's old index.
+	started := newLoadingInstance(t, "scripts")
+	started.SetStartedForTest(true)
+	started.ID = "started-id"
+	started.CreatedAt = base.Add(2*time.Hour + 2*time.Minute)
+
+	_, _ = h.Update(instanceStartedMsg{repoID: h.repoID, instance: placeholder, started: started})
+
+	// Both the store's display binding (preview target, menu hints, rail
+	// highlight, RowVerbTarget) and the sidebar cursor must stay on the session
+	// the user just created — not drift onto the interloper after the swap's
+	// re-sort.
+	require.Same(t, started, h.store.GetSelectedInstance(),
+		"the display binding must stay on the created session, not drift to the interloper")
+	require.Same(t, started, h.sidebar.GetSelectedInstance(),
+		"the sidebar cursor must stay on the created session, not drift to the interloper")
+	require.Same(t, started, h.sidebar.RowVerbTarget(),
+		"selection-scoped row verbs must target the created session, not the interloper")
+	sel := h.sidebar.GetSelection()
+	require.False(t, sel.IsHeader, "the cursor must rest on the started row, not a header")
+	instances := h.store.GetInstances()
+	require.GreaterOrEqual(t, sel.ItemIndex, 0)
+	require.Less(t, sel.ItemIndex, len(instances))
+	assert.Same(t, started, instances[sel.ItemIndex],
+		"the cursor's flat index must resolve to the started session")
+}
+
+// TestInstanceStarted_Success_NoInterloperKeepsSelection is the control run for
+// TestInstanceStarted_Success_CursorStaysOnStartedAcrossResort: without an
+// interloper the placeholder was the newest row at form-open and the started
+// session is newer still, so the swap's re-sort keeps the row at the
+// placeholder's old index and the stale cursor index already names the right
+// row. The SelectInstance assertion is a harmless re-pin here, so the common
+// single-user, single-client case the existing tests already cover is unaffected.
+func TestInstanceStarted_Success_NoInterloperKeepsSelection(t *testing.T) {
+	h := newTestHome(t)
+	base := time.Now().Add(-2 * time.Hour)
+
+	older := instanceWithFakeBackend(t, "older")
+	older.ID = "older-id"
+	older.CreatedAt = base
+	placeholder := newLoadingInstance(t, "scripts")
+	placeholder.ID = "placeholder-id"
+	placeholder.CreatedAt = base.Add(time.Hour)
+	h.store.AddInstance(older)
+	h.store.AddInstance(placeholder)
+	h.sidebar.SelectInstance(placeholder)
+	require.Same(t, placeholder, h.sidebar.GetSelectedInstance(), "precondition: cursor on placeholder")
+
+	started := newLoadingInstance(t, "scripts")
+	started.SetStartedForTest(true)
+	started.ID = "started-id"
+	started.CreatedAt = base.Add(2 * time.Hour)
+
+	_, _ = h.Update(instanceStartedMsg{repoID: h.repoID, instance: placeholder, started: started})
+
+	require.Same(t, started, h.store.GetSelectedInstance(),
+		"the display binding must stay on the created session")
+	require.Same(t, started, h.sidebar.GetSelectedInstance(),
+		"the cursor must stay on the created session")
+}
+
+// TestInstanceStarted_Success_CursorStaysOnStartedWithPanesOpen covers the
+// NumOpenPanes() != 0 path the report flags: with panes already open the
+// handler does not open a new pane bound to started, so the preview binding
+// drift is the only visible symptom. The SelectInstance assertion re-pins the
+// cursor before the trailing selectionChanged commits the drifted neighbor.
+func TestInstanceStarted_Success_CursorStaysOnStartedWithPanesOpen(t *testing.T) {
+	h := newTestHome(t)
+	resizeHome(h, 200, 40)
+	base := time.Now().Add(-4 * time.Hour)
+
+	older := instanceWithFakeBackend(t, "older")
+	older.ID = "older-id"
+	older.CreatedAt = base
+	placeholder := newLoadingInstance(t, "scripts")
+	placeholder.ID = "placeholder-id"
+	placeholder.CreatedAt = base.Add(2 * time.Hour)
+	interloper := instanceWithFakeBackend(t, "spawned-during-flight")
+	interloper.ID = "interloper-id"
+	interloper.CreatedAt = base.Add(2*time.Hour + time.Minute)
+
+	h.store.AddInstance(older)
+	h.store.AddInstance(placeholder)
+	h.store.AddInstance(interloper)
+	// Open a pane on the older session so NumOpenPanes() != 0 — the handler
+	// takes the path that does NOT open a new pane bound to started.
+	openTestPane(t, h, older, 0)
+	require.Equal(t, 1, h.store.NumOpenPanes(), "precondition: a pane is already open")
+	// Re-select the placeholder after opening the pane moved focus.
+	h.sidebar.SelectInstance(placeholder)
+	require.Same(t, placeholder, h.sidebar.GetSelectedInstance(),
+		"precondition: cursor back on the placeholder")
+
+	started := newLoadingInstance(t, "scripts")
+	started.SetStartedForTest(true)
+	started.ID = "started-id"
+	started.CreatedAt = base.Add(2*time.Hour + 2*time.Minute)
+
+	_, _ = h.Update(instanceStartedMsg{repoID: h.repoID, instance: placeholder, started: started})
+
+	require.Same(t, started, h.store.GetSelectedInstance(),
+		"the display binding must stay on the created session with panes open")
+	require.Same(t, started, h.sidebar.GetSelectedInstance(),
+		"the cursor must stay on the created session with panes open")
+	require.Same(t, started, h.sidebar.RowVerbTarget(),
+		"row verbs must target the created session with panes open")
+	// The handler did not open a new pane for started (panes were already open).
+	require.Equal(t, 1, h.store.NumOpenPanes(), "no new pane opened with panes already open")
+}

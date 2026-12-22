@@ -229,7 +229,7 @@ func TestArchiveWorktree_DoesNotKillTmuxServer(t *testing.T) {
 
 	process, err := proctree.Lookup(cmd.Process.Pid)
 	require.NoError(t, err)
-	root := normalizeWorktreePath(srcPath)
+	root := pathutil.ResolveForCompare(srcPath)
 	requireEventually(t, 5*time.Second, func() bool {
 		cwd, ok := proctree.WorkingDir(process.PID)
 		return ok && pathutil.IsAtOrInside(filepath.Clean(cwd), root)

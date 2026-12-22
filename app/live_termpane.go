@@ -496,6 +496,15 @@ func liveSessionName(inst *session.Instance, tab int) string {
 	case session.LiveDead, session.LiveLost:
 		return ""
 	}
+	// A tombstoned row whose teardown keeps failing is going away though its
+	// liveness still says otherwise: the daemon short-circuits status polling
+	// for tombstoned rows and never rewrites liveness during the kill-pending
+	// period, so without this gate the pane stays live-bind-eligible and
+	// TabbedWindow renders the live grid instead of the TabPane that carries
+	// the #8381 fallback text (#8383). Nothing streams behind it anymore.
+	if inst.KillPendingSnapshot() != nil {
+		return ""
+	}
 	if local {
 		return inst.TabTmuxName(tab)
 	}

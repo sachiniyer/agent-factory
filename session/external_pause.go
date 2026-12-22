@@ -253,7 +253,25 @@ func (i *Instance) rebuildWokenTransport(persist func(*Instance) error) error {
 		if i.UserKilled() {
 			return fmt.Errorf("%w: the session was killed while it reconnected", ErrHostWakeNotRun)
 		}
-		return fmt.Errorf("resume_cmd succeeded, but the session could not be reconnected: %w; it stays paused until the next attempt", err)
+		// The host answered ssh, so it is awake; the rebind failed over a
+		// reachable host this durable marker now covers. The daemon's
+		// in-memory reconnectOwed arms on this path's failure (settleHostWake's
+		// stillPaused), but it is lost on a daemon restart and the startup
+		// reattach refuses paused rows — so nothing would re-derive the
+		// obligation from disk. Stamp ReconnectOwed so a restart re-arms the
+		// sweep, the same durable shape as the failed-pause_cmd recovery.
+		i.mu.Lock()
+		if i.paused != nil {
+			i.paused.ReconnectOwed = true
+			i.touchLocked()
+		}
+		i.mu.Unlock()
+		if persist != nil {
+			if perr := persist(i); perr != nil {
+				log.WarningLog.Printf("session %q: the reconnect-owed flag could not be persisted after the failed woken-host rebind: %v — a daemon restart may not re-arm the sweep", i.Title, perr)
+			}
+		}
+		return fmt.Errorf("resume_cmd succeeded, but the session could not be reconnected: %w; it stays paused and the reconnect sweep retries", err)
 	}
 	i.unlatchHookReap()
 	i.clearPausedMarker()

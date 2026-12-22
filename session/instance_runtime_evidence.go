@@ -1,13 +1,11 @@
 // The runtime-identity EVIDENCE record: which command the last positively
 // established agent runtime ran (i.runtimeProgram), the pane-root
 // (pid, startID) and tmux-server identity pinned beside it at the launch
-// boundary (#5066, #7469), the generation counter that lets a captured
-// RuntimeProgramEvidence be validated without holding i.mu, and
-// settleReattachVerification — the single probe that keeps or retires a
-// surviving claim on reattach. Launch boundaries write through
-// setRuntimeLaunch / setRuntimeEvidence*Locked; lock-free consumers read
-// through the evidence token so a verdict can never straddle a runtime
-// replacement. instance_accessors.go keeps the general accessor surface.
+// boundary (#5066, #7469), the generation counter that records every
+// runtime replacement, and settleReattachVerification — the single probe
+// that keeps or retires a surviving claim on reattach. Launch boundaries
+// write through setRuntimeLaunch / setRuntimeEvidence*Locked.
+// instance_accessors.go keeps the general accessor surface.
 package session
 
 import (
@@ -38,55 +36,6 @@ func (i *Instance) RuntimeServerIdentity() (pid int, startID uint64, ok bool) {
 	defer i.mu.RUnlock()
 	return i.runtimeServerPID, i.runtimeServerStartID,
 		i.runtimeServerPID > 0 && i.runtimeServerStartID != 0
-}
-
-// RuntimeProgramEvidence binds one runtime command to the lifecycle generation
-// in which it was observed. Its generation is deliberately opaque outside the
-// session package; callers can only validate it through Instance.
-type RuntimeProgramEvidence struct {
-	program    string
-	generation uint64
-}
-
-// Program returns the resolved command captured by this evidence.
-func (e RuntimeProgramEvidence) Program() string { return e.program }
-
-// ObserveRuntimeProgram captures the command and its invalidation generation
-// under the same instance lock.
-func (i *Instance) ObserveRuntimeProgram() RuntimeProgramEvidence {
-	i.mu.RLock()
-	defer i.mu.RUnlock()
-	return RuntimeProgramEvidence{
-		program:    i.runtimeProgram,
-		generation: i.runtimeEvidenceGeneration.Load(),
-	}
-}
-
-// RuntimeProgramEvidenceCurrent reports whether no runtime-command or
-// lifecycle transition has superseded evidence since it was observed. It is
-// lock-free so daemon callers can validate inside Manager.mu without reversing
-// the manager/instance lock order.
-func (i *Instance) RuntimeProgramEvidenceCurrent(evidence RuntimeProgramEvidence) bool {
-	return evidence.generation == i.runtimeEvidenceGeneration.Load()
-}
-
-// CommitRuntimeProgramEvidence runs commit only while evidence still describes
-// this instance's current runtime generation. The read lock is the commit
-// boundary: every lifecycle or runtime replacement that invalidates evidence
-// owns i.mu for writing, so either that invalidation lands first and commit is
-// refused, or it waits until commit returns.
-//
-// commit must not call methods that acquire i.mu. It is intended for a small
-// external side effect whose truth depends on this evidence, such as emitting a
-// diagnostic about the runtime command.
-func (i *Instance) CommitRuntimeProgramEvidence(evidence RuntimeProgramEvidence, commit func()) bool {
-	i.mu.RLock()
-	defer i.mu.RUnlock()
-	if evidence.generation != i.runtimeEvidenceGeneration.Load() {
-		return false
-	}
-	commit()
-	return true
 }
 
 // setRuntimeProgram records a command only after a launch boundary positively
