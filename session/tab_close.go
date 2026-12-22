@@ -64,9 +64,22 @@ func (i *Instance) closeTabByID(tabID, gen, tmuxName string) error {
 		// start it between this scan (under i.mu) and the kill (outside i.mu);
 		// uniqueTabTmuxNameReserving consults tabSpawnClaims, so the reservation
 		// blocks exactly the reuse the scan would otherwise race.
+		//
+		// A concurrent retry whose RPC dropped while the sandbox handler kept
+		// running the first kill would see that reservation in tabSpawnClaims
+		// and mistake it for a spawn claim — answering ErrTabGone and causing
+		// the daemon to retire the durable record while the first kill is still
+		// unconfirmed. tabTeardownReservations distinguishes the teardown's own
+		// reservation from a spawn claim: the retry sees it and returns a
+		// retryable error so the daemon keeps the record until the first kill's
+		// result is known.
 		nameHeldByLiveTab := false
 		reservedName := false
 		if tmuxName != "" {
+			if i.tabTeardownReservations[tmuxName] {
+				i.mu.Unlock()
+				return fmt.Errorf("session %q tab id %q: teardown of the surviving tmux session %q is already in progress", i.Title, tabID, tmuxName)
+			}
 			if i.tabSpawnClaims[tmuxName] {
 				nameHeldByLiveTab = true
 			}
@@ -81,6 +94,10 @@ func (i *Instance) closeTabByID(tabID, gen, tmuxName string) error {
 					i.tabSpawnClaims = map[string]bool{}
 				}
 				i.tabSpawnClaims[tmuxName] = true
+				if i.tabTeardownReservations == nil {
+					i.tabTeardownReservations = map[string]bool{}
+				}
+				i.tabTeardownReservations[tmuxName] = true
 				reservedName = true
 			}
 		}
@@ -89,6 +106,7 @@ func (i *Instance) closeTabByID(tabID, gen, tmuxName string) error {
 			if reservedName {
 				i.mu.Lock()
 				delete(i.tabSpawnClaims, tmuxName)
+				delete(i.tabTeardownReservations, tmuxName)
 				i.mu.Unlock()
 			}
 		}()

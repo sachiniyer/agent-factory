@@ -337,6 +337,37 @@ func TestCloseTabByIDWithTmuxName_ReleasesNameReservationAfterKill(t *testing.T)
 	assert.False(t, inst.tabSpawnClaims[sessionName], "the reservation is released once the kill finishes")
 }
 
+// TestCloseTabByIDWithTmuxName_TeardownInProgressIsRetryable verifies that a
+// concurrent retry whose RPC dropped while the sandbox handler kept running the
+// fallback kill does not false-confirm the tab gone. The earlier teardown's name
+// reservation is tracked in tabTeardownReservations (alongside tabSpawnClaims, which
+// blocks spawns); the retry sees the reservation and returns a retryable error
+// instead of ErrTabGone, so the daemon keeps the durable record until the first
+// kill's result is known. Without the distinction the retry would mistake the
+// reservation for a spawn claim, answer ErrTabGone, and cause the daemon to retire
+// the record while the first kill is still unconfirmed — orphaning the session if
+// that kill subsequently fails.
+func TestCloseTabByIDWithTmuxName_TeardownInProgressIsRetryable(t *testing.T) {
+	const sessionName = "af_restart_test__inprogress"
+	createTmuxSession(t, sessionName)
+	t.Cleanup(func() { _ = exec.Command("tmux", "kill-session", "-t", sessionName).Run() })
+
+	// A lightweight instance whose fallback teardown for sessionName is already
+	// in progress — the state closeTabByID leaves between reserving the name
+	// and releasing it after the kill. Both maps carry the name: tabSpawnClaims
+	// blocks spawns, tabTeardownReservations marks it as a teardown reservation.
+	inst := &Instance{Title: "restart-test"}
+	inst.tabSpawnClaims = map[string]bool{sessionName: true}
+	inst.tabTeardownReservations = map[string]bool{sessionName: true}
+
+	// The daemon retries the close. The retry sees the teardown reservation and
+	// returns a retryable error — NOT ErrTabGone — so the durable record stays.
+	err := inst.CloseTabByIDWithTmuxName("old-tab-id", "old-gen", sessionName)
+	require.Error(t, err)
+	assert.NotErrorIs(t, err, ErrTabGone, "a teardown in progress is retryable, not 'gone'")
+	assert.True(t, tmuxSessionExists(t, sessionName), "the session is not killed while a teardown is in progress")
+}
+
 // --- wire-shape tests ---
 
 // TestAgentTabCloseReq_EncodesTmuxName verifies the wire request JSON includes
