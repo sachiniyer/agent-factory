@@ -114,7 +114,7 @@ func TestClaudeRefusedSinceLastPrompt(t *testing.T) {
 		require.False(t, inst.ClaudeRefusedSinceLastPrompt(now, refusalWeeklyBanner),
 			"a refusal claiming a reset that already passed cannot renew the wall")
 		residue, fresh := inst.LimitSightingIsResidue(now, staleBanner.Prefix, staleBanner.Count,
-			clockResetEvidence, refusalWeeklyBanner, false)
+			clockResetEvidence, refusalWeeklyBanner, time.Time{}, false)
 		require.True(t, residue, "readiness must send past the expired wall")
 		require.False(t, fresh)
 	})

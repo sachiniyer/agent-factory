@@ -59,6 +59,10 @@ func (m *Manager) resolveIdleLiveness(instance *session.Instance, content string
 		// that keeps a pane re-parse from moving the stored reset must not
 		// also keep the record from fixing it.
 		authoritative := false
+		// The banner's own dated reset, read before a transcript record can
+		// replace ResetAt: the residue verdict weighs what the banner says
+		// against the recorded wall (#8634).
+		datedReset := s.DatedReset()
 		if agent == tmux.ProgramClaude {
 			if resetAt, ok := instance.ClaudeActiveLimitReset(nowFunc(), s.BannerText); ok {
 				s.ResetAt, authoritative = resetAt, true
@@ -70,10 +74,11 @@ func (m *Manager) resolveIdleLiveness(instance *session.Instance, content string
 		// instead of stalling on the stale banner until it scrolls off the
 		// capture. A still-parked row keeps the early return — the scheduler's
 		// resume owns that transition. A banner Claude printed for a prompt
-		// delivered after that wall is a fresh refusal, never residue (#8473).
+		// delivered after that wall is a fresh refusal, never residue (#8473),
+		// and so is a banner naming a dated reset still ahead (#8634).
 		var residue, freshRefusal bool
 		if !instance.LimitReached() {
-			residue, freshRefusal = instance.LimitSightingIsResidue(nowFunc(), s.BannerPrefix, s.BannerCount, s.Evidence, s.BannerText, false)
+			residue, freshRefusal = instance.LimitSightingIsResidue(nowFunc(), s.BannerPrefix, s.BannerCount, s.Evidence, s.BannerText, datedReset, false)
 		}
 		if !residue { // false return: superseded; the next tick re-decides
 			_ = m.setLimitReachedAtEpoch(instance, s.ResetAt, s.Evidence,
