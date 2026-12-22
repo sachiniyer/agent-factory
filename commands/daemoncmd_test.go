@@ -9,6 +9,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/sachiniyer/agent-factory/daemon"
 )
@@ -19,7 +20,9 @@ func stubAutostartScope(t *testing.T, serves, installed bool, gateErr error) {
 	t.Helper()
 	prevServes := autostartUnitServesHomeFn
 	prevConfigDir := configDirFn
+	prevReady := waitForRespawnedDaemonFn
 	t.Cleanup(func() {
+		waitForRespawnedDaemonFn = prevReady
 		autostartUnitServesHomeFn = prevServes
 		configDirFn = prevConfigDir
 	})
@@ -82,6 +85,7 @@ func stubRespawnCollaborators(t *testing.T, installed bool, restartErr error) (r
 		return nil
 	}
 	waitForShutdownCompletionFn = func(daemon.ShutdownTarget) error { return nil }
+	waitForRespawnedDaemonFn = func(time.Duration) error { return nil }
 	return restartCalls, ensureCalls
 }
 
