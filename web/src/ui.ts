@@ -87,7 +87,7 @@ import { pressDistance, TAB_PRESS_LIMITS, tabDragFeedbackRegion, tabPressVerdict
 import { KeyedRows, orderChildren } from "./keyed-rows.js";
 import { sessionKey } from "./sessions.js";
 import { QuestionSlot } from "./question_slot.js";
-import type { AnswerInput, QuestionEntry } from "./questions.js";
+import type { AnswerInput, AnsweredHistory, QuestionEntry } from "./questions.js";
 import { listToken, rebuildKeepingScroll } from "./scrollkeep.js";
 import { TasksPane } from "./tasks.js";
 import { type ThemeChoice, THEME_CHOICES, currentMode, themeSurfaces } from "./theme.js";
@@ -365,6 +365,9 @@ export interface AppState {
    *  human, each on the session that asked it, plus any this page saw answered
    *  and the user has not dismissed. Absent until the first read lands. */
   questions?: QuestionEntry[];
+  /** The selected session's answered `af ask` questions, newest first, for the
+   *  collapsed "Answered questions (N)" list; absent while there are none. */
+  answered?: AnsweredHistory;
   tabNotice?: boolean;
   /** An optimistic mutation outcome remains explained until explicitly dismissed. */
   mutationError?: MutationOutcomeNotice;
@@ -3420,7 +3423,10 @@ export class AppShell {
         this.main.insertBefore(this.archiveWarning, this.termHost);
       }
     }
-    this.questionPanel.update((state.questions ?? []).filter((e) => e.sessionId === selected.id));
+    this.questionPanel.update(
+      (state.questions ?? []).filter((e) => e.sessionId === selected.id),
+      state.answered?.sessionId === selected.id ? state.answered : null,
+    );
     // The terminal's connection state is published without being drawn, for the same
     // reason as the event stream above (#2458): the pane header no longer shows
     // "Live · master", but the status still has to be observable for the selftests

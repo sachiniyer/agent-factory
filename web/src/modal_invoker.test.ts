@@ -237,7 +237,7 @@ test("reconnect retains a completed restore through its pre-response initial Sna
     errorText: () => "", connectionAttemptMayCommit: () => true,
     reconcileProject: () => "", loadProjectChoice: () => null,
     projectRoots: (projects: { root: string }[]) => projects.map((p) => p.root),
-    optimisticSessions: { reset() {} }, questionsSync: { reset() {} }, pickSelection: () => null,
+    optimisticSessions: { reset() {} }, questionsSync: { reset() {} }, answeredSync: { reset() {} }, pickSelection: () => null,
     archiveFromSnapshot: () => ({}), emptyArchive: () => ({}),
     applySessions: (_sessions: unknown, evidence: Parameters<PendingRestores["observe"]>[1]) => {
       pending.observe(rows, evidence);

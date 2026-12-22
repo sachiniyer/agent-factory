@@ -10,13 +10,20 @@
 // question leaves the store and its card goes with it; questions_sync.ts says
 // what was answered in the transient notice, as the TUI does on submit.
 //
+// Below the cards, the session's answered history (#8448 follow-up): a native
+// <details> reading "Answered questions (N)", collapsed by default and absent
+// at zero. Expanded, each entry, newest first, shows the question, the chosen
+// labels and/or free text, who answered, and when. The open/closed state
+// survives every update; the list inside is rebuilt only when it changes.
+//
 // No animation: a submit in flight disables the controls and says "Sending…".
 // Built with h() only (CSP-safe, no innerHTML), so the fake DOM tests it. Its
 // styles ride along below and are installed once, on first use; they read only
 // --af-* tokens, like styles.css.
 
 import { h } from "./dom.js";
-import type { AnswerInput, QuestionEntry, QuestionView } from "./questions.js";
+import type { AnsweredHistory, AnswerInput, QuestionEntry, QuestionView } from "./questions.js";
+import { formatTime } from "./time.js";
 
 export interface QuestionCardActions {
   /** Sends the answer; resolves to an error to show, or null once the answer
@@ -47,6 +54,14 @@ const CSS = `
 .af-question-sending{color:var(--af-ink-muted);font-size:var(--af-type-caption)}
 .af-question-error{margin:0;color:var(--af-dead);font-size:var(--af-type-caption)}
 .af-question-error[hidden]{display:none}
+.af-answered{color:var(--af-ink);font-size:var(--af-type-body)}
+.af-answered-summary{cursor:pointer;color:var(--af-ink-muted);font-size:var(--af-type-caption)}
+.af-answered-summary:hover,.af-answered-summary:focus-visible{color:var(--af-ink)}
+.af-answered-list{display:flex;flex-direction:column;gap:var(--af-space-2);margin:var(--af-space-2) 0 0;padding:0;list-style:none}
+.af-answered-entry{display:flex;flex-direction:column;gap:var(--af-space-1);padding:var(--af-space-2) var(--af-space-3);border:calc(var(--af-space-1) * 0.25) solid var(--af-border);border-radius:var(--af-radius-control);background:var(--af-surface-raised);line-height:1.5}
+.af-answered-entry .af-question-chip{border-color:var(--af-border);color:var(--af-ink-muted)}
+.af-answered-answer{margin:0;font-weight:600;overflow-wrap:anywhere;white-space:pre-wrap}
+.af-answered-more{margin:0;color:var(--af-ink-muted);font-size:var(--af-type-caption)}
 `;
 
 /** The answer a card's controls make, or the reason it cannot be sent yet. The
@@ -160,12 +175,40 @@ export function questionCard(entry: QuestionEntry, actions: QuestionCardActions)
   return card;
 }
 
+/** An answer in words: its choices, then the quoted free text. */
+export function answeredWords(q: QuestionView): string {
+  const a = q.answer;
+  if (!a) return "";
+  const parts = [...(a.choices ?? [])];
+  if (a.text && a.text.trim() !== "") parts.push(`“${a.text.trim()}”`);
+  return parts.join(" · ");
+}
+
+/** One answered question in the history list. */
+export function answeredEntry(q: QuestionView, now: Date = new Date()): HTMLElement {
+  const li = h("li", { class: "af-answered-entry" });
+  li.dataset.questionId = q.id;
+  const head = h("div", { class: "af-question-head" });
+  if (q.header && q.header.trim() !== "") head.append(h("span", { class: "af-question-chip" }, q.header.trim()));
+  const by = q.answer ? `Answered by ${q.answer.from} · ${formatTime(q.answer.created_at, now)}` : "";
+  head.append(h("span", { class: "af-question-from" }, by));
+  li.append(head, h("p", { class: "af-question-text" }, q.question), h("p", { class: "af-answered-answer" }, answeredWords(q)));
+  return li;
+}
+
+/** The collapsed "Answered questions (N)" list. */
+export function answeredSummary(total: number): string {
+  return `Answered questions (${total})`;
+}
+
 /** The selected session's cards inside `host`, kept across store updates: a
  *  card is built once per question and dropped when the question leaves the
  *  store (answered, or its session gone), so a half-ticked checkbox list or a
  *  half-typed answer survives every unrelated session event. */
 export class QuestionPanel {
   private readonly cards = new Map<string, HTMLElement>();
+  private answered: HTMLDetailsElement | null = null;
+  private answeredSig = "";
 
   constructor(readonly el: HTMLElement, private readonly actions: QuestionCardActions) {
     if (typeof document !== "undefined" && document.head && !document.getElementById("af-question-css")) {
@@ -174,8 +217,9 @@ export class QuestionPanel {
     }
   }
 
-  /** Shows exactly `entries` (the selected session's), in order. */
-  update(entries: readonly QuestionEntry[]): void {
+  /** Shows exactly `entries` (the selected session's), in order, then its
+   *  answered history when it has one. */
+  update(entries: readonly QuestionEntry[], history: AnsweredHistory | null = null): void {
     const keep = new Set(entries.map((e) => e.view.id));
     for (const [id, el] of this.cards) {
       if (!keep.has(id)) {
@@ -194,6 +238,34 @@ export class QuestionPanel {
       if (want !== el) this.el.insertBefore(el, want);
       prev = el;
     }
-    this.el.hidden = entries.length === 0;
+    this.updateAnswered(history && history.total > 0 ? history : null);
+    this.el.hidden = entries.length === 0 && this.answered === null;
+  }
+
+  private updateAnswered(history: AnsweredHistory | null): void {
+    if (!history) {
+      this.answered?.remove();
+      this.answered = null;
+      this.answeredSig = "";
+      return;
+    }
+    if (!this.answered) {
+      this.answered = h("details", { class: "af-answered" });
+      this.answeredSig = "";
+    }
+    const d = this.answered;
+    if (this.el.lastChild !== d) this.el.append(d);
+    const sig = `${history.sessionId}:${history.total}:${history.questions.map((q) => `${q.id}@${q.answer?.created_at ?? ""}`).join(",")}`;
+    if (sig === this.answeredSig) return;
+    this.answeredSig = sig;
+    const open = d.open;
+    d.replaceChildren(h("summary", { class: "af-answered-summary" }, answeredSummary(history.total)));
+    const list = h("ul", { class: "af-answered-list" });
+    for (const q of history.questions) list.append(answeredEntry(q));
+    d.append(list);
+    if (history.total > history.questions.length) {
+      d.append(h("p", { class: "af-answered-more" }, `Showing the newest ${history.questions.length} · af ask list --state answered lists the rest`));
+    }
+    d.open = open;
   }
 }
