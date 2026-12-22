@@ -69,8 +69,9 @@ type agentLimitMatcher struct {
 	// tested path never calls time.Now() itself, so tests are deterministic.
 	// nil for a detect-only (surface-only) agent — devin (#2411), whose
 	// exhaustion banner is recognizable but whose reset format is
-	// uncharacterized.
-	parseReset func(rowLead, content string, now time.Time) (resetAt time.Time, evidence string, ok bool)
+	// uncharacterized. dated reports that the phrase named an explicit
+	// calendar date (LimitSighting.ResetDated, #8634).
+	parseReset func(rowLead, content string, now time.Time) (resetAt time.Time, evidence string, dated, ok bool)
 }
 
 var (
@@ -149,8 +150,8 @@ var (
 // per config without mutating shared state.
 func builtinLimitMatchers() map[string]agentLimitMatcher {
 	return map[string]agentLimitMatcher{
-		tmux.ProgramClaude: {detect: claudeLimitDetect, parseReset: parseClaudeReset, lineAnchored: true},
-		tmux.ProgramCodex:  {detect: codexLimitDetect, parseReset: parseCodexReset, lineAnchored: true},
+		tmux.ProgramClaude: {detect: claudeLimitDetect, parseReset: claudeResetParse, lineAnchored: true},
+		tmux.ProgramCodex:  {detect: codexLimitDetect, parseReset: codexResetParse, lineAnchored: true},
 		// devin is DETECT-ONLY (#2411): its exhaustion banner is inferred from the
 		// binary (not captured live) and its reset format is uncharacterized — so no
 		// parseReset and no auto-resume. See devinLimitDetect.
@@ -226,6 +227,15 @@ type LimitSighting struct {
 	// Evidence is the reset phrase the parse consumed — identical whenever an
 	// unchanged banner is re-read (#6765).
 	Evidence string
+	// ResetDated reports that the reset phrase named an explicit calendar date
+	// ("resets Dec 23, 5am (…)", "try again at Jul 25th, 2026 5:55 PM"), so
+	// ResetAt is the banner's own fact rather than a guess against the reading
+	// clock: re-parsing it later resolves to the same instant, and a date that
+	// just passed stays this year's (yearlessResetDate). A time-only, weekday or
+	// relative phrase rolls forward with the clock and is never dated. The
+	// session's residue verdict trusts a dated reset still ahead over a recorded
+	// wall that already expired (#8634).
+	ResetDated bool
 	// BannerPrefix is the capture's bytes before the LAST banner match — the
 	// match's absolute position inside this capture. Comparing it to the
 	// prefix a parked session recorded is what proves the last match sits at
@@ -328,10 +338,20 @@ func isLimitSighting(content, agent string, matchers map[string]agentLimitMatche
 		return s
 	}
 	lineStart := strings.LastIndexByte(content[:last[0]], '\n') + 1
-	if reset, phrase, parsed := matcher.parseReset(content[lineStart:last[0]], content[last[0]:], now); parsed {
-		s.ResetAt, s.HasResetTime, s.Evidence = reset.UTC(), true, phrase
+	if reset, phrase, dated, parsed := matcher.parseReset(content[lineStart:last[0]], content[last[0]:], now); parsed {
+		s.ResetAt, s.HasResetTime, s.Evidence, s.ResetDated = reset.UTC(), true, phrase, dated
 	}
 	return s
+}
+
+// DatedReset returns the sighting's reset when its phrase named an explicit
+// calendar date (ResetDated), else zero — the input the session's residue
+// verdict takes, captured before a transcript record overrides ResetAt.
+func (s LimitSighting) DatedReset() time.Time {
+	if !s.ResetDated {
+		return time.Time{}
+	}
+	return s.ResetAt
 }
 
 // bannerLeadMarkers are the glyphs an agent draws in front of its own error or
@@ -625,9 +645,16 @@ func cutLine(s string) (line, rest string) {
 // degrades to hit=true, hasResetTime=false (#6944: a clause that cannot prove
 // its extent records what it can prove, never a guess from a neighbor row).
 func parseClaudeReset(rowLead, content string, now time.Time) (time.Time, string, bool) {
+	reset, evidence, _, ok := claudeResetParse(rowLead, content, now)
+	return reset, evidence, ok
+}
+
+// claudeResetParse is parseClaudeReset plus whether the clause named an
+// explicit calendar date — the matcher's parseReset (LimitSighting.ResetDated).
+func claudeResetParse(rowLead, content string, now time.Time) (time.Time, string, bool, bool) {
 	evidence, reset := claudeResetClause(rowLead, content)
 	if reset == "" {
-		return time.Time{}, "", false
+		return time.Time{}, "", false, false
 	}
 
 	loc := now.Location()
@@ -653,7 +680,7 @@ func parseClaudeReset(rowLead, content string, now time.Time) (time.Time, string
 	}
 	hour, minute, ok := parseClockTime(reset)
 	if !ok {
-		return time.Time{}, "", false
+		return time.Time{}, "", false, false
 	}
 	if len(rejected) > 0 && !zoneSeen {
 		// The banner carried a parenthesized zone and every candidate failed
@@ -664,7 +691,7 @@ func parseClaudeReset(rowLead, content string, now time.Time) (time.Time, string
 		// candidate resolving in the host zone resumed one session five
 		// hours early).
 		warnClaudeTimezoneOnce(content, rejected)
-		return time.Time{}, "", false
+		return time.Time{}, "", false, false
 	}
 
 	// Scan the reset clause with the parenthesized timezone spans blanked out:
@@ -686,7 +713,7 @@ func parseClaudeReset(rowLead, content string, now time.Time) (time.Time, string
 		year := now.In(loc).Year()
 		if m[3] != "" {
 			year, _ = strconv.Atoi(m[3])
-			return time.Date(year, month, day, hour, minute, 0, 0, loc).UTC(), evidence, true
+			return time.Date(year, month, day, hour, minute, 0, 0, loc).UTC(), evidence, true, true
 		}
 		// No year in the banner ("resets Dec 16, 5am (…)", #8473): a date
 		// that passed within the last week is the one a banner still on
@@ -695,7 +722,7 @@ func parseClaudeReset(rowLead, content string, now time.Time) (time.Time, string
 		// Dec 30 is next year's). "Next year whenever this year's date has
 		// passed" read that stale banner as a wall a year away, so the
 		// expired claim never retired and the row stayed parked.
-		return yearlessResetDate(now, loc, year, month, day, hour, minute).UTC(), evidence, true
+		return yearlessResetDate(now, loc, year, month, day, hour, minute).UTC(), evidence, true, true
 	}
 
 	// Weekday name (weekly variant that names a day): next such weekday at the
@@ -703,11 +730,11 @@ func parseClaudeReset(rowLead, content string, now time.Time) (time.Time, string
 	// weekday-prefixed tz name cannot satisfy this regex — see the clause note.
 	if m := weekday.FindStringSubmatch(clause); m != nil {
 		target := weekdayIndex[strings.ToLower(m[1][:3])]
-		return nextWeekday(now, loc, target, hour, minute).UTC(), evidence, true
+		return nextWeekday(now, loc, target, hour, minute).UTC(), evidence, false, true
 	}
 
 	// Time-only (5h window): next occurrence of the clock time after now.
-	return nextTimeOfDay(now, loc, hour, minute).UTC(), evidence, true
+	return nextTimeOfDay(now, loc, hour, minute).UTC(), evidence, false, true
 }
 
 var (
@@ -736,38 +763,45 @@ var (
 // evidence is the matched reset phrase itself — identical whenever the banner
 // is re-read unchanged (#6765). Returns ok=false when neither form is found or
 // parses, so a reworded banner degrades to hit=true, hasResetTime=false.
-func parseCodexReset(_ string, content string, now time.Time) (time.Time, string, bool) {
+func parseCodexReset(rowLead, content string, now time.Time) (time.Time, string, bool) {
+	reset, evidence, _, ok := codexResetParse(rowLead, content, now)
+	return reset, evidence, ok
+}
+
+// codexResetParse is parseCodexReset plus whether the phrase carried an
+// explicit date — only the weekly "Jul 25th, 2026 5:55 PM" layout does.
+func codexResetParse(_ string, content string, now time.Time) (time.Time, string, bool, bool) {
 	if m := codexResetAt.FindStringSubmatch(content); m != nil {
-		if t, ok := parseCodexAbsolute(strings.TrimSpace(m[1]), now); ok {
-			return t, strings.TrimSpace(m[0]), true
+		if t, dated, ok := parseCodexAbsolute(strings.TrimSpace(m[1]), now); ok {
+			return t, strings.TrimSpace(m[0]), dated, true
 		}
 	}
 	if m := codexResetIn.FindStringSubmatch(content); m != nil {
 		if d, ok := parseRelativeDuration(m[1]); ok {
-			return now.Add(d), strings.TrimSpace(m[0]), true
+			return now.Add(d), strings.TrimSpace(m[0]), false, true
 		}
 	}
-	return time.Time{}, "", false
+	return time.Time{}, "", false, false
 }
 
 // parseCodexAbsolute parses a Codex "try again at" timestamp in now's
 // location, trying the weekly date+time layout first, then the 5h time-only
-// form (whose next occurrence after now is minted).
-func parseCodexAbsolute(ts string, now time.Time) (time.Time, bool) {
+// form (whose next occurrence after now is minted). dated reports the former.
+func parseCodexAbsolute(ts string, now time.Time) (time.Time, bool, bool) {
 	loc := now.Location()
 	cleaned := ordinalSuffix.ReplaceAllString(ts, "$1")
 
 	// Weekly: "Jul 25, 2026 5:55 PM" (post-ordinal-strip).
 	if t, err := time.ParseInLocation("Jan 2, 2006 3:04 PM", cleaned, loc); err == nil {
-		return t, true
+		return t, true, true
 	}
 
 	// 5h window: "6:34 AM" — a clock time with no date. Mint the next
 	// occurrence after now.
 	if hour, minute, ok := parseClockTime(cleaned); ok {
-		return nextTimeOfDay(now, loc, hour, minute), true
+		return nextTimeOfDay(now, loc, hour, minute), false, true
 	}
-	return time.Time{}, false
+	return time.Time{}, false, false
 }
 
 // parseRelativeDuration sums the day/hour/minute components of a Codex
