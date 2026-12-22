@@ -165,34 +165,62 @@ func TestRetryPendingRemoteClose_KeepsRetryingWhenKillFails(t *testing.T) {
 // --- sandbox-side tests (real tmux) ---
 
 // tmuxSessionExists reports whether a tmux session name is live on the test's
-// own private tmux server (set up by createTmuxSession via testguard.IsolateTmux).
+// own private tmux server (set up by liveTmuxServer).
 func tmuxSessionExists(t *testing.T, name string) bool {
 	t.Helper()
 	err := exec.Command("tmux", "has-session", "-t", name).Run()
 	return err == nil
 }
 
-// createTmuxSession creates a detached tmux session that sleeps, so it stays
-// alive until explicitly killed, on a tmux server private to the calling test.
+// keeperTmuxSession is an unrelated session that holds each test's private tmux
+// server up. No test below passes it to the code under test.
+const keeperTmuxSession = "restart_test_keeper"
+
+// liveTmuxServer points the test at its own private tmux server and holds one
+// unrelated session on it for the test's whole lifetime, so the server is up
+// whenever the code under test talks to it.
 //
-// The tests below used to share the package's tmux server (testguard.SandboxTmux)
-// and most of them end by killing the only session on it. tmux exits when its
-// last session goes, so the next test's new-session could reach a server that
-// was already shutting down and fail with `server exited unexpectedly` here, in
-// the fixture, before any code under test ran (#8661). testguard.IsolateTmux
-// gives each test a fresh socket, so no earlier test's server is in the way, and
-// its t.Cleanup kills that private server — and only it — whether the test passes
-// or fails. testguard.KeepTmuxServerOnEmpty then pins the server for the rest of
-// the test, so the name-based kill under test empties the server without ending
-// it and the has-session check that follows reads a live server's answer.
+// That is what these tests mean. "Session already gone" means the server is up
+// and the named session is absent, not "no server at all": with no server the
+// product cannot tell a missing session from an unreachable server. If the
+// socket-owner sweep sees a tmux process it cannot attribute, as CI runners can,
+// it rightly answers "still unconfirmed" and not ErrTabGone. A private,
+// sessionless socket failed that way on PR #8663's first CI run.
+//
+// The tests used to share the package's server (testguard.SandboxTmux) and most
+// of them killed its only session, so tmux exited and the next test's
+// new-session could reach a server already shutting down (#8661). The private
+// socket from testguard.IsolateTmux removes that, and its t.Cleanup kills that
+// private server, and only it, whether the test passes or fails.
+//
+// The precondition is checked, not assumed. The keeper must answer has-session
+// before the test body runs, and again in a cleanup that runs before the
+// server is killed. So a fixture change that loses the live server, or a close
+// that kills a session it was not named for, fails with a message naming it.
 //
 // Not usable with t.Parallel (IsolateTmux uses t.Setenv).
-func createTmuxSession(t *testing.T, name string) {
+func liveTmuxServer(t *testing.T) {
 	t.Helper()
 	testguard.IsolateTmux(t)
+	out, err := exec.Command("tmux", "new-session", "-d", "-s", keeperTmuxSession, "sleep", "300").CombinedOutput()
+	require.NoError(t, err, "create keeper tmux session: %s", out)
+	require.True(t, tmuxSessionExists(t, keeperTmuxSession), "fixture: the private tmux server is up before the test")
+	// Registered after IsolateTmux's, so it runs first (LIFO), while the
+	// private server is still up.
+	t.Cleanup(func() {
+		assert.True(t, tmuxSessionExists(t, keeperTmuxSession),
+			"the unrelated keeper session survived the test, so the server stayed up and was never torn down")
+	})
+}
+
+// createTmuxSession creates a detached tmux session that sleeps, so it stays
+// alive until explicitly killed, on a live tmux server private to the test
+// (see liveTmuxServer).
+func createTmuxSession(t *testing.T, name string) {
+	t.Helper()
+	liveTmuxServer(t)
 	out, err := exec.Command("tmux", "new-session", "-d", "-s", name, "sleep", "300").CombinedOutput()
 	require.NoError(t, err, "create tmux session %q: %s", name, out)
-	testguard.KeepTmuxServerOnEmpty(t)
 }
 
 // TestCloseTabByIDWithTmuxName_KillsSurvivingSession verifies the sandbox's
@@ -229,10 +257,9 @@ func TestCloseTabByIDWithTmuxName_SessionAlreadyGone(t *testing.T) {
 	restoreTmuxSession = tmux.NewTmuxSessionFromSanitizedName
 	defer func() { restoreTmuxSession = prev }()
 
-	// A private, empty socket: the absent session is answered by "no server
-	// running", not by a shared server that an earlier test emptied and that may
-	// still be shutting down (#8661).
-	testguard.IsolateTmux(t)
+	// The server is up and only this session is absent. A server-less socket
+	// would make this "unreachable", not "gone" (see liveTmuxServer).
+	liveTmuxServer(t)
 
 	inst := &Instance{Title: "restart-test"}
 
