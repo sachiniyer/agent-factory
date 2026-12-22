@@ -394,8 +394,12 @@ func unitReadinessRefusal(goos string, readyErr error) error {
 // loop is wedged, every command fails identically and the home stays wedged
 // until manual recovery (#4475 review). The reclaim is what `af daemon adopt`
 // does — a restart owned by the manager — followed by a fresh readiness wait.
-// launchd needs no such branch: `kickstart -k` already kills and restarts a
-// running job.
+// The reclaim runs only for a unit that has been active for a while, and at
+// most once per start of the unit across every client of the home: a unit
+// that became active a moment ago is starting, and every client restarting it
+// is what spent systemd's start limit on an upgrade (#8664). See
+// reclaimOrAwaitUnit. launchd needs no such branch: `kickstart -k` already
+// kills and restarts a running job.
 //
 // The reclaim gets its OWN bounded budgets rather than sharing the outer
 // admission deadline: the readiness wait above can legitimately consume that
