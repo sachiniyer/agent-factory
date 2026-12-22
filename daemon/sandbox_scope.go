@@ -613,6 +613,7 @@ func sandboxSafeTask(t task.Task) task.Task {
 		TargetSession:           t.TargetSession,
 		MaxConcurrentRuns:       t.MaxConcurrentRuns,
 		OnComplete:              t.OnComplete,
+		Deliver:                 t.Deliver,
 		Host:                    t.Host,
 		Program:                 t.Program,
 		Enabled:                 t.Enabled,

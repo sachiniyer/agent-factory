@@ -100,6 +100,7 @@ var sandboxStringClasses = map[reflect.Type]map[string]fieldSpec{
 		"id": closedVocab("task id"), "name": callerText, "prompt": callerText, "cron_expr": callerText,
 		"target_session": callerText, "last_run_status": closedVocab("run status heads"),
 		"watch_cmd": callerText, "on_complete": closedVocab("on_complete enum"),
+		"deliver": closedVocab("deliver enum"),
 		// Host is the listed-host name the caller may pick with --host — caller
 		// text it sends back, like a session row's host.
 		"host": callerText, "program": closedVocab("supported agent names"),
@@ -251,7 +252,7 @@ var sandboxStringClasses = map[reflect.Type]map[string]fieldSpec{
 // word before the first ':'). The rest of a status is a free-form message that can
 // carry a path or caller text, so a sandbox is shown only the head.
 var sandboxRunStatusHeads = map[string]bool{
-	"started": true, "sent": true, "sent-unverified": true, "sent-unconfirmed": true, "errored": true, "deferred": true, "parked": true,
+	"started": true, "sent": true, "sent-unverified": true, "sent-unconfirmed": true, "mailed": true, "errored": true, "deferred": true, "parked": true,
 	"dropped": true, "stopped": true, "skipped": true, "ok": true,
 	// aborted is the head of the interrupted-run family the daemon persists on
 	// shutdown draining (taskStatusAbortedShutdown) and runtime replacement
