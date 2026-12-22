@@ -1003,3 +1003,15 @@ the first option. Send `on_complete` on the task in `AddTask`, or on `update` in
 `UpdateTask`; send the selected verb unchanged. The store canonicalizes keep to
 empty on both create and update. Completion policies apply only to spawned
 sessions, so tasks with `target_session` must use empty.
+
+### Task delivery mode
+
+A task's `deliver` field is `"prompt"` (the default; absent on a task that never set
+it) or `"mail"`. Send it on the task in `AddTask`, or on `update` in `UpdateTask`. The
+store keeps prompt as empty, refuses an unknown mode, and refuses `"mail"` on a task
+without a `target_session` that can receive mail. A mail-mode run stores its prompt as
+mail from `task:<id>` to the target session and records `last_run_status: "mailed"`; see
+[Delivering as mail](tasks.md#delivering-as-mail) for the wake and the needs-you flag.
+A client must see `task_deliver_mail: true` on `/v1/health` (or, for a sandbox
+credential, in `Snapshot`'s `capabilities`) before it sends `"mail"`. A daemon without
+it drops the field and keeps typing the prompt.

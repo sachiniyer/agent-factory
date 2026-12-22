@@ -7101,7 +7101,7 @@ function isMutationOutcomeUncertain(e) {
   return isMutationCommittedError(e) || !(e instanceof ApiError) || !e.daemonRejected;
 }
 var CLIENT_VERSION_HEADER = "X-AF-Client-Version";
-var CLIENT_VERSION = "89c97db3d622";
+var CLIENT_VERSION = "40bd2a506877";
 async function af(method, body, token2, signal) {
   const headers = {
     "Content-Type": "application/json",
@@ -24650,8 +24650,6 @@ function openEditTask(task) {
             watch_cmd: patchedWatchCmd(input.trigger, input.watchCmd, task.watch_cmd ?? ""),
             target_session: input.targetSession,
             on_complete: value.on_complete ?? "",
-            // Patched only when changed, like host: an unrelated edit must not
-            // re-validate the delivery mode.
             deliver: (value.deliver ?? "") !== (task.deliver ?? "") ? value.deliver ?? "" : void 0,
             max_concurrent_runs: value.max_concurrent_runs ?? 0,
             host: (input.host ?? "") !== (task.host ?? "") ? input.host ?? "" : void 0,

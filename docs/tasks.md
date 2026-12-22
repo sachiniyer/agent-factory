@@ -18,6 +18,8 @@ Tasks are hosted by the agent-factory daemon, which starts automatically wheneve
 
 When `target_session` is set, the session title is looked up in the task's own repo (a same-titled session in an unrelated repo can never receive the prompt). If no session with that title exists at fire time, it is **auto-created** with the task's `project_path`/`program` and the rendered prompt as its initial prompt — same behavior as `af sessions send-prompt --create`.
 
+A targeted task can also choose **how** the prompt arrives: typed into the session's composer (`deliver: prompt`, the default) or stored as af mail for the session to read (`deliver: mail`) — see [Delivering as mail](#delivering-as-mail).
+
 ## Worked examples
 
 Run these from the repository you want the task to own, with Claude installed
@@ -146,13 +148,14 @@ The Tasks pane saves when you close it. Until then a toggled (`x`) or edited tas
 | `watch_cmd` | Event trigger — long-running command; each stdout line fires the task (exactly one of `cron_expr` / `watch_cmd`) |
 | `target_session` | Deliver into this session by title (auto-created if missing). Empty = create a new session per fire |
 | `max_concurrent_runs` | Cap on how many sessions this watch task may have in flight at once. `0` (the default) = unlimited. Excess events are queued in order and delivered as sessions finish, rather than spawning more runs (subject to the durable queue's retention limits). Watch tasks with an empty `target_session` only (see [Limiting concurrent sessions](#limiting-concurrent-sessions)) |
+| `deliver` | How a run reaches `target_session`: `prompt` (the default; absent on disk) types the rendered prompt into the session, `mail` stores it as af mail from `task:<id>`. `mail` requires a `target_session` that can receive mail (not `human`), and its prompt must fit af mail's 64 KiB body limit (see [Delivering as mail](#delivering-as-mail)) |
 | `on_complete` | What happens to a session this task spawned once its run finishes: `keep` (the default — leave it in place), `archive`, or `kill`. Rejected on a `target_session` task, whose session exists to be reused (see [What happens to a run's session](#what-happens-to-a-runs-session)) |
 | `host` | Listed host (from your global [`hosts`](configuration.md) list) to place the sessions this task creates on, over ssh; empty uses the repo's backend. A name not in the list is refused on add or update, and `--host ""` on `update` clears it |
 | `project_path` | Repo the task operates on; also the watch script's working directory |
 | `repo_id` | The owning project's id, resolved once when the task is bound and retained. Derived, not editable — it is recomputed only when `project_path` changes. It exists so that deleting the recorded directory cannot strand the task outside its own project; rows created before this field fall back to resolving `project_path` |
 | `program` | Agent to run (`claude`, `codex`, `aider`, `gemini`, `amp`, `opencode`, `devin`). Empty = configured `default_program` |
 | `enabled` | Disabled tasks never fire; their watch script is stopped |
-| `last_run_at` / `last_run_status` | Set by the daemon: `started` (session created — also what a watch earns back once a re-armed run stays healthy for a full crash window, see below), `sent` (prompt delivered into a session — the pane showed it land, or a `sent-unverified`/`sent-unconfirmed` verdict was promoted on evidence the agent's own turn began after the send), `sent-unverified` (the prompt was pasted and submitted into a session but the pane never proved it landed and the bounded re-check found no positive turn evidence either — a collapsed-paste placeholder that stayed staged, a remedy Enter withheld, or a redelivery withheld; the daemon logs the same verdict as a `submit:` warning, and keeps the send's turn evidence armed past the bounded window: the status poll feeds it and promotes the verdict to `sent` if the agent demonstrably begins that send's turn inside its evidence window), `sent-unconfirmed` (the send went out but the pane could not be observed, so there is no verdict either way; the daemon keeps the same turn-evidence watch armed and promotes the verdict to `sent` if the agent demonstrably begins that send's turn inside its evidence window — a pane that stays unobservable, or no turn starting, leaves it unconfirmed), `parked: usage limit` (a created or targeted session is waiting at a plan usage-limit wall, not failed — see [usage-limits.md](usage-limits.md#task-runs-park-dont-fail)), `held: …` (the daemon restarted mid-delivery, and the local session this cron occurrence created came back Lost with nothing proving its agent stopped, so the occurrence is not delivered again on a guess: if the session is reattached it counts as delivered, and if it is killed meanwhile the occurrence is consumed as `aborted: the session it was held on was removed`; if its agent is respawned the occurrence is delivered once — a respawn proves the first agent gone, not that it never finished, so after a long hold this can re-run an occurrence that agent had already completed; the task's next fire never waits on it), `target-lost` (three consecutive deliveries refused because the `target_session` was Lost or Dead — recover or retarget the session; once marked, retries pace at one attempt per 30 minutes until a delivery reaches the target, which clears the marker and the count), and for watch tasks `stopped`, `errored` — a crash-loop give-up reads `errored: gave up after N failures in W (last: <exit>): <newest output line>` — or `dropped: event rate limit exceeded` (see below) |
+| `last_run_at` / `last_run_status` | Set by the daemon: `started` (session created — also what a watch earns back once a re-armed run stays healthy for a full crash window, see below), `sent` (prompt delivered into a session — the pane showed it land, or a `sent-unverified`/`sent-unconfirmed` verdict was promoted on evidence the agent's own turn began after the send), `sent-unverified` (the prompt was pasted and submitted into a session but the pane never proved it landed and the bounded re-check found no positive turn evidence either — a collapsed-paste placeholder that stayed staged, a remedy Enter withheld, or a redelivery withheld; the daemon logs the same verdict as a `submit:` warning, and keeps the send's turn evidence armed past the bounded window: the status poll feeds it and promotes the verdict to `sent` if the agent demonstrably begins that send's turn inside its evidence window), `mailed` (a `deliver: mail` run stored its prompt in the target session's af mailbox — the store is the whole receipt, so it never reads `sent`), `sent-unconfirmed` (the send went out but the pane could not be observed, so there is no verdict either way; the daemon keeps the same turn-evidence watch armed and promotes the verdict to `sent` if the agent demonstrably begins that send's turn inside its evidence window — a pane that stays unobservable, or no turn starting, leaves it unconfirmed), `parked: usage limit` (a created or targeted session is waiting at a plan usage-limit wall, not failed — see [usage-limits.md](usage-limits.md#task-runs-park-dont-fail)), `held: …` (the daemon restarted mid-delivery, and the local session this cron occurrence created came back Lost with nothing proving its agent stopped, so the occurrence is not delivered again on a guess: if the session is reattached it counts as delivered, and if it is killed meanwhile the occurrence is consumed as `aborted: the session it was held on was removed`; if its agent is respawned the occurrence is delivered once — a respawn proves the first agent gone, not that it never finished, so after a long hold this can re-run an occurrence that agent had already completed; the task's next fire never waits on it), `target-lost` (three consecutive deliveries refused because the `target_session` was Lost or Dead — recover or retarget the session; once marked, retries pace at one attempt per 30 minutes until a delivery reaches the target, which clears the marker and the count), and for watch tasks `stopped`, `errored` — a crash-loop give-up reads `errored: gave up after N failures in W (last: <exit>): <newest output line>` — or `dropped: event rate limit exceeded` (see below) |
 | `last_failed_run_at` / `last_failed_run_status` | Set by the daemon: the most recent run that failed — its time and the `errored: …` status it recorded as `last_run_status`. Unlike `last_run_status`, a later run does not overwrite it — only a newer failure does — so a lost fire stays visible after the next tick reports `started`. A status-only supervision note (a watch's crash-loop give-up, an arming refusal) is not a run and does not set it. Absent on a task none of whose runs has failed. Daemon-owned and not editable; `af tasks show` prints it as `Last failure` once a later run has replaced it as the last run |
 | `dropped_events` | Cumulative source events this watch task lost without delivering or queueing them: events past `watcher_events_per_minute`, and undelivered events the durable replay queue could not accept (no queue available, a failed append, or a stop while the queue was unreadable). Each one records `last_run_status` as `dropped: event rate limit exceeded`, whatever the cause, unless the watcher has since stopped or errored — that newer terminal status is preserved rather than clobbered by the drop. Daemon-owned and not editable. It does not count the separately bounded durable queue's overflow or expiry |
 | `audit` | Bounded trail (last 20 entries) of mutations to this task: `{at, actor, action, fields}`, where `action` is `created` / `updated` / `enabled` / `disabled` / `triggered` and `actor` is the surface that made it (`cli`, `tui`, `api`, `daemon-upgrade`, `unknown`). `triggered` records a manual fire (`af tasks trigger`, the TUI/web run-now, or their shared HTTP route); scheduled cron and watch-line fires write nothing. `triggered` entries are evicted first when the trail overflows, so fires can never push the configuration history — `created` included — out of the window. Written by the task store inside the same locked write that commits the change; never a client input. See [Is it actually firing?](#is-it-actually-firing) |
@@ -269,6 +272,55 @@ How it behaves:
 - **A parked task is healthy**, not failing: it logs quietly and never raises the delivery-failure alarm.
 
 Pick the cap from what a run actually costs. If each event triggers an expensive post-worktree build, a low cap keeps the machine usable; if runs are cheap, leave it unlimited and let `watcher_events_per_minute` be the only bound.
+
+## Delivering as mail
+
+By default a targeted task types its prompt into the target session's composer and
+presses Enter, whatever the agent is doing. With `--deliver mail` the daemon instead
+stores the rendered prompt as one af mail message — from `task:<id>`, subject the task's
+name — and lets the session read it when it is ready:
+
+```bash
+af tasks add --name "Nightly review" --cron "0 2 * * *" --target-session captain \
+  --deliver mail --prompt "Review yesterday's merged PRs and file issues for regressions"
+```
+
+- **Nothing is typed into a busy session.** The mail is stored whatever the target is
+  doing — working, attached in a TUI, or parked at a usage limit — and the run records
+  `mailed`.
+- **The wake.** On each status poll the daemon checks sessions with unread task mail.
+  When a session is idle, not at a usage limit, has no TUI attached or focused on it,
+  has no other attention request up, and its composer is provably empty, the daemon types
+  one fixed line: `You have N new af messages. Run: af mail check`. It never types a
+  message body, and one line covers all the unread mail. If any check fails, nothing is
+  typed and a later poll looks again. Mail already nudged is not nudged again — not after
+  a daemon restart either — and new mail can nudge again.
+- **Unread mail raises needs-you.** If task mail is still unread 30 minutes after its
+  nudge — or 30 minutes after it arrived, when no nudge was possible — the session is
+  flagged as needing you, once per batch. The flag clears when the mail is handled
+  (`af mail check`) or you dismiss it, and the agent working does not clear it. A session
+  parked at a usage limit is already flagged and is not flagged twice. There is no
+  repeating nudge.
+- **A missing target is still auto-created**, but with no initial prompt: the mail is
+  stored for it and the wake reaches it once its agent is idle.
+- **Refusals fail the run visibly.** A rendered prompt over af mail's 64 KiB body limit,
+  or a mailbox at its 10,000-unhandled-message cap, stores nothing and records
+  `errored: task mail not stored …`. A watch event refused this way stays in the durable
+  replay queue rather than being dropped.
+- A watch burst stores one message per line, and one nudge covers the batch.
+- Only task mail wakes or flags a session. Ordinary `af mail send` traffic between agents
+  behaves exactly as before.
+- **Off-box sessions** (hook, docker) take the same guarded send and the same composer
+  check, which reads the pane through the session's agent-server. When that read fails or
+  cannot prove the composer empty, nothing is typed, the mail stays stored, and the
+  session is flagged after 30 minutes.
+
+`--deliver prompt` on `update` switches back to typing. A mail task is not allowed to lose
+its target: `--target-session ""` on a mail task is refused until you also pass
+`--deliver prompt`. The mode shows in `af tasks get/list` as `deliver` (absent means
+`prompt`), in `af tasks show` as the Delivery row, and as the Deliver row (TUI) and the
+Delivery picker (web) of the task form. An `af` client refuses `--deliver mail` against
+a daemon that predates the field, rather than let it drop the mode and keep typing.
 
 ## What happens to a run's session
 
@@ -451,11 +503,11 @@ Versions before #791 installed one systemd timer / launchd plist **per task** (`
 
 ```bash
 af tasks list [--all]
-af tasks add --name <n> --prompt <p> --cron "0 9 * * *" [--target-session <title>] [--on-complete keep|archive|kill] [--host <name>] [--program <agent>]
-af tasks add --name <n> --watch-cmd <cmd> [--prompt "… {{line}} …"] [--target-session <title>] [--max-concurrent-runs <n>] [--on-complete keep|archive|kill] [--host <name>]
+af tasks add --name <n> --prompt <p> --cron "0 9 * * *" [--target-session <title> [--deliver prompt|mail]] [--on-complete keep|archive|kill] [--host <name>] [--program <agent>]
+af tasks add --name <n> --watch-cmd <cmd> [--prompt "… {{line}} …"] [--target-session <title> [--deliver prompt|mail]] [--max-concurrent-runs <n>] [--on-complete keep|archive|kill] [--host <name>]
 af tasks get <id-or-name>
 af tasks show <id-or-name>     # human-readable: schedule health and audit trail
-af tasks update <id-or-name> [--cron …|--watch-cmd …] [--prompt …|--prompt-file <path>] [--target-session …] [--max-concurrent-runs <n>] [--on-complete keep|archive|kill] [--host <name>|--host ""] [--project-path <repo>] [--program <agent>] [--enabled true|false]
+af tasks update <id-or-name> [--cron …|--watch-cmd …] [--prompt …|--prompt-file <path>] [--target-session …] [--deliver prompt|mail] [--max-concurrent-runs <n>] [--on-complete keep|archive|kill] [--host <name>|--host ""] [--project-path <repo>] [--program <agent>] [--enabled true|false]
 af tasks restart <id-or-name>  # enabled watch tasks only; reloads an edited script
 af tasks trigger <id-or-name>  # cron tasks only
 af tasks remove <id-or-name>
@@ -467,7 +519,7 @@ af tasks remove <id-or-name>
 
 Every subcommand is scoped to one project — the current directory's, or the one `--repo` names — so `tasks list` shows this project's tasks (`--all` spans every project) and an id or name belonging to another project is refused rather than acted on. `tasks add` binds the task to the resolved project and reports it as `project_path`. On `tasks update`, `--repo` authorizes the task in its current project while `--project-path` moves it to a new project and working directory. See [Project scoping](cli.md#project-scoping) for the full contract.
 
-On `update`, setting one trigger clears the other (switching watch→cron requires a prompt when the resulting cron task is enabled). `--target-session ""` explicitly reverts to create-per-run; omitting the flag leaves it untouched. `--max-concurrent-runs 0` explicitly reverts to unlimited; omitting the flag leaves the current cap untouched. `--on-complete keep` explicitly reverts to leaving sessions in place; omitting the flag leaves the current policy untouched. `--program` accepts the same agent enum as `tasks add`; omitting it keeps the task's current program.
+On `update`, setting one trigger clears the other (switching watch→cron requires a prompt when the resulting cron task is enabled). `--target-session ""` explicitly reverts to create-per-run; omitting the flag leaves it untouched. `--max-concurrent-runs 0` explicitly reverts to unlimited; omitting the flag leaves the current cap untouched. `--on-complete keep` explicitly reverts to leaving sessions in place; omitting the flag leaves the current policy untouched. `--deliver prompt` explicitly reverts to typing; omitting the flag leaves the mode untouched. `--program` accepts the same agent enum as `tasks add`; omitting it keeps the task's current program.
 
 ## Examples
 

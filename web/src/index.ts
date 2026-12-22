@@ -3308,7 +3308,7 @@ function openEditTask(task: TaskData): void {
         // field audit (parity/honesty_test.go) still derives their reach here.
         // `host` is patched only when CHANGED (undefined drops out of the JSON): an
         // unrelated edit must not re-validate, and fail on, a host removed from the
-        // list since the task was written.
+        // list since the task was written. `deliver` follows the same rule.
         void updateTask(
           task,
           {
@@ -3318,8 +3318,6 @@ function openEditTask(task: TaskData): void {
             watch_cmd: patchedWatchCmd(input.trigger, input.watchCmd, task.watch_cmd ?? ""),
             target_session: input.targetSession,
             on_complete: value.on_complete ?? "",
-            // Patched only when changed, like host: an unrelated edit must not
-            // re-validate the delivery mode.
             deliver: (value.deliver ?? "") !== (task.deliver ?? "") ? value.deliver ?? "" : undefined,
             max_concurrent_runs: value.max_concurrent_runs ?? 0,
             host: (input.host ?? "") !== (task.host ?? "") ? input.host ?? "" : undefined,

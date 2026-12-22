@@ -427,3 +427,19 @@ func TestAskAttentionSurvivesWorkAfterIdle(t *testing.T) {
 	moveLiveness(j, LiveRunning)
 	require.False(t, j.HasAttention())
 }
+
+// A request the mail pump raised for unread task mail survives the agent
+// resuming work: the mail is still unread. Handling the mail clears it.
+func TestTaskMailAttentionSurvivesWorkAfterIdle(t *testing.T) {
+	advance := fakeAttentionClock(t)
+	i := &Instance{Title: "w", liveness: LiveRunning}
+	_, err := i.SetOwnedAttention("unread", AttentionOriginTaskMail, time.Unix(1_000, 0))
+	require.NoError(t, err)
+
+	moveLiveness(i, LiveReady)
+	advance(attentionAnswerIdle)
+	_, ok := i.AttentionAnsweredByWork(i.stateEpoch)
+	require.False(t, ok, "work evidence does not settle unread mail")
+	moveLiveness(i, LiveRunning)
+	require.True(t, i.HasAttention(), "nor does the liveness edge")
+}

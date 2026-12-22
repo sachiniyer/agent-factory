@@ -100,6 +100,7 @@ var pluginReleaseDigests = []string{
 	"64076051f2a30463f44496225385672ab56b47aa24f86c1963d37266dccd4bc3", // 3.35 — af reset warning names the real scope: every worktree and branch af created for its sessions, not all linked ones (#7758)
 	"c0028a4cd17b2e9360f0bb996a3a784e0d18474505c065b86d03be112f08f5e9", // 3.36 — remove the root agent; "root" is an ordinary session title (#8247)
 	"b42953200d4e6c9825bede926496fea2cc63042cfb3f068b5051efb91ffb2837", // 3.37 — af ask: carry the questions sessions asked to the user, never answer for them (#8448)
+	"36c8f9e2c9dc7bd34c293a767421690960089a0d9ae0cb0bc553becbeef43131", // 3.38 — af tasks --deliver mail: a task's prompt arrives as af mail (#8235)
 }
 
 // pluginGenBanner marks a generated Markdown/shell artifact. Like genBanner it

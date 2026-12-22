@@ -75,6 +75,11 @@ func (m *Manager) storeTaskMail(repoID string, req DeliverPromptRequest) error {
 	if req.TaskID == "" {
 		return notAttempted(fmt.Errorf("%s: a mail-mode delivery needs its task id", taskMailRefusedLead))
 	}
+	// The store accepts human as a recipient; a task must never mail the
+	// operator's inbox in a session's name, whatever a hand-edited row holds.
+	if !mailAddressableTitle(req.Title) {
+		return notAttempted(fmt.Errorf("%s: target session %q cannot own an af mailbox", taskMailRefusedLead, req.Title))
+	}
 	box, err := m.mailStoreFor(repoID)
 	if err != nil {
 		return notAttempted(fmt.Errorf("%s: %w", taskMailRefusedLead, err))
