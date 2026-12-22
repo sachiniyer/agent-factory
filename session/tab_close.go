@@ -47,6 +47,25 @@ func (i *Instance) closeTabByID(tabID, gen, tmuxName string) error {
 		exists = false
 	}
 	if !exists {
+		// Fence the name-based kill against tmux name reuse. The daemon-side
+		// durable record's TmuxName is safe to kill only when no live tab owns
+		// it: uniqueTabTmuxNameReserving reserves current tabs, pending local
+		// cleanup, and in-flight spawns, but not a name the sandbox already
+		// retired the handle for (a close whose response was lost). A newer tab
+		// can then reuse the freed name, and a retried close would terminate
+		// that newer tab's session — even on a generation mismatch, which also
+		// reaches this branch. A current roster tab holding the name means the
+		// original session is already gone and the live name belongs to a
+		// different tab we must not touch.
+		nameHeldByLiveTab := false
+		if tmuxName != "" {
+			for _, t := range i.Tabs {
+				if t != nil && t.tmux != nil && t.tmux.SanitizedName() == tmuxName {
+					nameHeldByLiveTab = true
+					break
+				}
+			}
+		}
 		i.mu.Unlock()
 		if gen != "" {
 			// A conditional close is the daemon's retry of an unconfirmed one.
@@ -70,8 +89,10 @@ func (i *Instance) closeTabByID(tabID, gen, tmuxName string) error {
 		// in-memory handle. Killing an already-absent session succeeds (tmux
 		// Close is idempotent, #967), so a stale name is safe; a name that
 		// cannot be killed returns an error so the daemon keeps retrying
-		// instead of false-confirming the tab gone.
-		if tmuxName != "" {
+		// instead of false-confirming the tab gone. The fence above skips the
+		// kill when a live roster tab owns the name, so a reused session is
+		// never terminated by a retried close.
+		if tmuxName != "" && !nameHeldByLiveTab {
 			if _, err := killTabCleanupSession(TabCleanupData{TmuxName: tmuxName}, false); err != nil {
 				return fmt.Errorf("session %q tab id %q: teardown of the surviving tmux session %q is still unconfirmed: %w", i.Title, tabID, tmuxName, err)
 			}
