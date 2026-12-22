@@ -430,6 +430,14 @@ func waitForDaemonReady(deadline time.Time) error {
 	return fmt.Errorf("daemon did not become ready: %w", lastErr)
 }
 
+// WaitForDaemonReady waits up to timeout for this home's daemon to answer a
+// ping. It never ensures or restarts a daemon: the upgrade respawn uses it to
+// learn whether the daemon it just restarted came up, and must not become one
+// more client restarting it (#8664).
+func WaitForDaemonReady(timeout time.Duration) error {
+	return waitForDaemonReady(time.Now().Add(timeout))
+}
+
 func pingDaemon() error {
 	_, err := pingDaemonResponse()
 	return err

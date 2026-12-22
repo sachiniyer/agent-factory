@@ -524,12 +524,15 @@ func runDaemonRestart(w, errOut io.Writer) error {
 		return err
 	}
 
-	switch result.Shutdown {
-	case daemon.ShutdownNoDaemon:
+	switch {
+	case result.Shutdown == daemon.ShutdownNoDaemon:
 		if !daemonRestartQuiet {
 			fmt.Fprintln(w, "no running daemon to restart")
 		}
-	case daemon.ShutdownViaSIGTERM:
+	case result.Respawn.NotReadyErr != nil:
+		// The unit took the restart, but no new daemon has answered (#8664).
+		fmt.Fprint(errOut, respawnNotReadyNote(result.Respawn.NotReadyErr))
+	case result.Shutdown == daemon.ShutdownViaSIGTERM:
 		fmt.Fprintln(w, "daemon restarted (stopped old daemon via SIGTERM fallback)")
 	default:
 		fmt.Fprintln(w, "daemon restarted")
@@ -697,6 +700,10 @@ type respawnResult struct {
 	// program path at install time, so a second install on the box brings the
 	// OLD image straight back up — the restart lands, and changes nothing.
 	StaleUnitExec string
+	// NotReadyErr is set when the unit restart was accepted but the new daemon
+	// did not answer within respawnReadyTimeout (#8664): the restart happened,
+	// the daemon is not known to be back. Callers must not report it restarted.
+	NotReadyErr error
 }
 
 // restartPhase names the step of the shutdown-then-respawn sequence that
@@ -906,7 +913,10 @@ func respawnDaemonAfterUpgrade(execPath string, target daemon.ShutdownTarget) (r
 		err := restartAutostartUnitFn()
 		if err == nil {
 			log.InfoLog.Printf("restarted the daemon autostart unit from the new binary")
-			return respawnResult{StaleUnitExec: staleUnitExec(unitExec, execPath)}, nil
+			return respawnResult{
+				StaleUnitExec: staleUnitExec(unitExec, execPath),
+				NotReadyErr:   awaitRespawnedUnitDaemon(),
+			}, nil
 		}
 		unitErr = err
 		log.WarningLog.Printf("failed to restart the daemon autostart unit; falling back to an ad-hoc daemon: %v", err)

@@ -3,8 +3,9 @@
 //
 // Layout: Open is handed a per-repository directory (the daemon passes
 // <AF home>/mail/<repoID>/), created 0700 if missing. Inside it,
-// mail.jsonl holds one JSON event per line. Three event kinds exist: a
-// "message" event carries a whole message; "handled" and "nudged" events
+// mail.jsonl holds one JSON event per line. The core event kinds: a
+// "message" event carries a whole message; "handled", "nudged" and
+// "flagged" events
 // carry (message id, recipient, time) — handled and nudged state is per
 // recipient, so a message expanded from a group is acknowledged by each
 // member separately. Every line stamps a format version ("v"); a reader
@@ -113,4 +114,7 @@ type Message struct {
 	// PR 5).
 	HandledAt map[string]time.Time `json:"-"`
 	NudgedAt  map[string]time.Time `json:"-"`
+	// FlaggedAt is set by MarkFlagged: the daemon raised "needs you" on the
+	// recipient because the message sat unhandled past the pump's window.
+	FlaggedAt map[string]time.Time `json:"-"`
 }

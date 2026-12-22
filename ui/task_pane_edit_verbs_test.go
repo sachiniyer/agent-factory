@@ -130,10 +130,10 @@ func TestTaskPaneEditModeVerbGlyphsTypeIntoTextFields(t *testing.T) {
 		{"Name", 0, func(tp *TaskPane) { tp.editName.SetValue("") }, func(tp *TaskPane) string { return tp.editName.Value() }, cron},
 		{"Prompt", 3, func(tp *TaskPane) { tp.editPrompt.SetValue("") }, func(tp *TaskPane) string { return tp.editPrompt.Value() }, cron},
 		{"Target", 4, func(tp *TaskPane) { tp.editTarget.SetValue("") }, func(tp *TaskPane) string { return tp.editTarget.Value() }, cron},
-		{"Host", 7, func(tp *TaskPane) { tp.editHost.SetValue("") }, func(tp *TaskPane) string { return tp.editHost.Value() }, cron},
-		{"Path", 8, func(tp *TaskPane) { tp.editPath.SetValue("") }, func(tp *TaskPane) string { return tp.editPath.Value() }, cron},
+		{"Host", 8, func(tp *TaskPane) { tp.editHost.SetValue("") }, func(tp *TaskPane) string { return tp.editHost.Value() }, cron},
+		{"Path", 9, func(tp *TaskPane) { tp.editPath.SetValue("") }, func(tp *TaskPane) string { return tp.editPath.Value() }, cron},
 		{"Watch", 2, func(tp *TaskPane) { tp.editWatch.SetValue("") }, func(tp *TaskPane) string { return tp.editWatch.Value() }, watch},
-		{"MaxRuns", 6, func(tp *TaskPane) { tp.editMaxRuns.SetValue("") }, func(tp *TaskPane) string { return tp.editMaxRuns.Value() }, watch},
+		{"MaxRuns", 7, func(tp *TaskPane) { tp.editMaxRuns.SetValue("") }, func(tp *TaskPane) string { return tp.editMaxRuns.Value() }, watch},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -188,7 +188,7 @@ func TestTaskPaneEditModeCronTriggerValueDoesNotFireVerbs(t *testing.T) {
 // selector/button stop r runs, x toggles, and D is a no-op in-pane (the app
 // layer confirms it — see app/task_confirmation_test.go).
 func TestTaskPaneEditModeVerbsReachableAtSelectorStops(t *testing.T) {
-	// (Name→Trigger=1, OnComplete=5, Program=9, Save=10; the MaxRuns stop sits
+	// (Name→Trigger=1, Deliver=5, OnComplete=6, Program=10, Save=11; the MaxRuns stop sits
 	// between OnComplete and Host and is a text stop only for cap-carrying
 	// watch tasks, so it keeps verbs for this cron task)
 	selectorStops := []struct {
@@ -196,9 +196,10 @@ func TestTaskPaneEditModeVerbsReachableAtSelectorStops(t *testing.T) {
 		tabs int
 	}{
 		{"Trigger", 1},
-		{"OnComplete", 5},
-		{"Program", 9},
-		{"Save", 10},
+		{"Deliver", 5},
+		{"OnComplete", 6},
+		{"Program", 10},
+		{"Save", 11},
 	}
 	for _, sc := range selectorStops {
 		t.Run(sc.name, func(t *testing.T) {

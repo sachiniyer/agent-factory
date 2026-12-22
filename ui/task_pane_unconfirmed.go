@@ -167,6 +167,10 @@ func (s *TaskPane) editLanded(draft, record task.Task) bool {
 		task.CanonicalOnComplete(*patch.OnComplete) != task.CanonicalOnComplete(record.OnComplete) {
 		return false
 	}
+	if patch.Deliver != nil &&
+		task.CanonicalDeliver(*patch.Deliver) != task.CanonicalDeliver(record.Deliver) {
+		return false
+	}
 	if patch.ProjectPath != nil && *patch.ProjectPath != record.ProjectPath {
 		return false
 	}

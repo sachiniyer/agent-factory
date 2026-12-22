@@ -114,6 +114,13 @@ var shellSiteRegistry = map[string][]classifiedSite{
 			"warning — a repository must not choose a program af runs with the operator's credentials " +
 			"(TestInRepoConfigRejectsMoveCmd, config/inrepo_move_cmd_test.go).",
 	}},
+	"internal/pushcred/tokensource.go:runTokenCommand": {{
+		class: operatorConfig, keys: []string{"hook_credentials.push_token_command"},
+		note: "the operator's token command for lent push credentials (#8655), run as `sh -c <command>` on the " +
+			"daemon box from /, with stdin empty and a bounded run. THE USER CHOOSES IT: [hook_credentials] is a " +
+			"global or personal per-project table, never checked in — an in-repo value is a load error " +
+			"(TestPushTokenSourceIsRejectedInRepo).",
+	}},
 	"session/archive_sandbox_reprovision.go:lsRemoteArgs": {{
 		class: afAuthored,
 		note: "`git -c <key>=<helper> ls-remote`: the `-c` is git's config flag, but the VALUE is a credential " +

@@ -89,6 +89,7 @@ func (m *home) handleTaskCreate() tea.Cmd {
 		// session), so a task created here is byte-identical to one created
 		// before the field was reachable unless the user chose otherwise.
 		OnComplete: draft.OnComplete,
+		Deliver:    draft.Deliver,
 		Host:       draft.Host,
 		// The concurrency cap the form collected (#4180), in the same stored
 		// form: 0 for unlimited, and 0 whenever the draft's shape cannot carry

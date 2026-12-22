@@ -2,9 +2,15 @@ package session
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"io"
+	"os/exec"
 	"strings"
+	"time"
 
+	"github.com/sachiniyer/agent-factory/internal/pushcred"
+	"github.com/sachiniyer/agent-factory/internal/remoteenv"
 	"github.com/sachiniyer/agent-factory/log"
 )
 
@@ -21,17 +27,68 @@ import (
 // that runs before its session's callback carrier exists (#5571). A refusal
 // degrades to the unauthenticated clone the workspace has always run, never a
 // provision failure; the reason goes to the daemon log.
-func (w *sandboxWorkspace) provisionCredential() {
+//
+// One refusal is different: the operator named a token source for this
+// project's lent credentials (hook_credentials.push_token_file or
+// push_token_command, #8655) and it could not be used. That fails the
+// provision with the daemon's refusal — which names the setting and the
+// reason, never a value — because an unauthenticated clone would hide the
+// misconfiguration until the first push, and any other credential the clone
+// might find is not the one the operator chose.
+func (w *sandboxWorkspace) provisionCredential() error {
 	if !w.spec.HookProvision || !w.spec.PushCredentials || w.spec.PushCredentialSource == nil {
-		return
+		return nil
 	}
 	pass, err := w.spec.PushCredentialSource.PushCredentialForProvision(context.Background(), w.spec.CloneURL)
+	if errors.Is(err, pushcred.ErrTokenSource) {
+		return fmt.Errorf("the provision-time clone credential was refused: %w", err)
+	}
 	if err != nil {
 		log.WarningLog.Printf("session %q: the provision-time clone credential was refused (%v); the clone runs unauthenticated", w.spec.Title, err)
-		return
+		return nil
 	}
 	w.cloneCredential = pass
+	return nil
 }
+
+// runCredentialedGit runs a remote git script under credentialedGitScript and
+// scrubs the provision credential out of whatever a failure returns — the
+// captured output and the stderr an error carries — because those bytes are
+// embedded in errors, log lines and API surfaces. git does not print a
+// helper's password, but a helper, a proxy or a trace setting on the host
+// might; nothing the clone returns may carry the token af lent it (#8655).
+// Successful output is protocol, not diagnostics, and stays byte-exact.
+func (w *sandboxWorkspace) runCredentialedGit(timeout time.Duration, script string) ([]byte, error) {
+	script, stdin := w.credentialedGitScript(script)
+	out, err := w.shell.Run(timeout, script, stdin, true)
+	if err == nil || w.cloneCredential == "" {
+		return out, err
+	}
+	lent := []remoteenv.Var{{Entry: remoteenv.Entry{Name: hookCloneCredentialVar}, Value: w.cloneCredential}}
+	out = remoteenv.ScrubInjectedValues(out, lent)
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) && len(exitErr.Stderr) > 0 {
+		exitErr.Stderr = remoteenv.ScrubInjectedValues(exitErr.Stderr, lent)
+	}
+	var captured *capturedStderrError
+	if errors.As(err, &captured) && len(captured.stderr) > 0 {
+		captured.stderr = remoteenv.ScrubInjectedValues(captured.stderr, lent)
+	}
+	if strings.Contains(err.Error(), w.cloneCredential) {
+		err = &scrubbedError{msg: string(remoteenv.ScrubInjectedValues([]byte(err.Error()), lent)), err: err}
+	}
+	return out, err
+}
+
+// scrubbedError is an error whose text had a lent value scrubbed out. It keeps
+// the chain, so errors.Is/As still see what the step returned.
+type scrubbedError struct {
+	msg string
+	err error
+}
+
+func (e *scrubbedError) Error() string { return e.msg }
+func (e *scrubbedError) Unwrap() error { return e.err }
 
 // credentialedGitScript wraps a remote git script so its git invocations read
 // the provision-time credential from their environment: the value crosses only

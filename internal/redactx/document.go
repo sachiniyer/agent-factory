@@ -12,14 +12,17 @@ import (
 )
 
 // Scalar is one string token inside a parser-proven document: its raw source
-// range, its decoded value, and whether the document's schema proves it a
-// shell command. A scalar's replacement must be re-encoded into the owning
-// grammar — that is what the Encode*String functions are for.
+// range, its decoded value, whether the document's schema proves it a shell
+// command, and — for a VALUE scalar — the key path it sits at (nil for a key
+// scalar), so a consumer's schema can treat a whole field specially. A
+// scalar's replacement must be re-encoded into the owning grammar — that is
+// what the Encode*String functions are for.
 type Scalar struct {
 	Start int
 	End   int
 	Value string
 	Shell bool
+	Path  []string
 }
 
 // ParseJSONScalars decodes every string scalar in a JSON document — object
@@ -143,6 +146,7 @@ func appendTOMLValueScalars(
 		scalars = append(scalars, Scalar{
 			Start: start, End: start + int(node.Raw.Length),
 			Value: string(node.Data), Shell: shell != nil && shell(path),
+			Path: appendConfigPath(nil, path...),
 		})
 		return scalars
 	}
@@ -182,6 +186,7 @@ func (p *jsonDocumentParser) parseValue(path []string) bool {
 			if p.shell != nil {
 				scalar.Shell = p.shell(path)
 			}
+			scalar.Path = appendConfigPath(nil, path...)
 			p.scalars = append(p.scalars, scalar)
 		}
 		return ok

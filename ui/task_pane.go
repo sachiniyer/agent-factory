@@ -48,6 +48,7 @@ const (
 	taskFocusTriggerValue // cron expression or watch command, per the selector
 	taskFocusPrompt
 	taskFocusTarget
+	taskFocusDeliver    // delivery mode: prompt | mail (task/deliver.go)
 	taskFocusOnComplete // spawned-session lifecycle: keep | archive | kill (#2595)
 	taskFocusMaxRuns    // watch-task in-flight session cap (#4180)
 	taskFocusHost       // listed host sessions are placed on (#5571 W6.3)
@@ -120,8 +121,11 @@ type TaskPane struct {
 	// enum the daemon owns).
 	editOnCompleteOptions []string
 	editOnCompleteIdx     int
-	editError             string // last validation error shown to the user
-	editErrorField        int    // focus stop the error is rendered under (-1 = none)
+	// editDeliverMail is the delivery-mode toggle: false types the prompt
+	// (the default), true stores it as af mail (task.DeliverMail).
+	editDeliverMail bool
+	editError       string // last validation error shown to the user
+	editErrorField  int    // focus stop the error is rendered under (-1 = none)
 	// listNotice is the list-mode counterpart of editError: edit mode hangs a
 	// validation message under the offending field, but list mode has no
 	// fields, so a refused action (r on a watch task) reported nothing and the
@@ -296,6 +300,7 @@ func (s *TaskPane) initForm(tsk *task.Task, defaultPath string) {
 		}
 		s.setProgramFromValue(tsk.Program)
 		s.setOnCompleteFromValue(tsk.OnComplete)
+		s.editDeliverMail = tsk.DeliversMail()
 		// Re-open an existing time trigger on its matching preset when the cron
 		// maps cleanly; otherwise ParseCron falls back to Custom with the raw
 		// expression shown, so nothing is lost (#2057).
@@ -308,6 +313,7 @@ func (s *TaskPane) initForm(tsk *task.Task, defaultPath string) {
 		s.editTrigger = editTriggerCron
 		s.setProgramFromValue("")
 		s.setOnCompleteFromValue("")
+		s.editDeliverMail = false
 	}
 
 	s.editName = name
@@ -473,6 +479,15 @@ func (s *TaskPane) capValue() int {
 	return n
 }
 
+// deliverValue returns the Deliver mode to save, in the STORED form: "" for
+// prompt, so an untouched task's record stays byte-identical.
+func (s *TaskPane) deliverValue() string {
+	if s.editDeliverMail {
+		return task.DeliverMail
+	}
+	return ""
+}
+
 // onCompleteValue returns the OnComplete verb to save for the current selector
 // state, in the STORED form: "" for keep, so an untouched task's record is
 // byte-identical to what it was before the field existed (task.canonicalizeOnComplete).
@@ -635,6 +650,9 @@ type TaskDraft struct {
 	// (#2595): "" for keep, and "" as well when the draft names a target
 	// session, which cannot carry one. See TaskPane.onCompleteValue.
 	OnComplete string
+	// Deliver is the delivery mode in its STORED form: "" for prompt, or
+	// "mail". See TaskPane.deliverValue.
+	Deliver string
 	// MaxConcurrentRuns is the watch-task concurrency cap in its STORED form
 	// (#4180): 0 for unlimited, and 0 as well when the draft's shape cannot
 	// carry one. See TaskPane.capValue.
@@ -656,6 +674,7 @@ func (s *TaskPane) ConsumePendingCreate() TaskDraft {
 		Path:              s.editPath.Value(),
 		Program:           s.programValue(),
 		OnComplete:        s.onCompleteValue(),
+		Deliver:           s.deliverValue(),
 		MaxConcurrentRuns: s.capValue(),
 		Host:              strings.TrimSpace(s.editHost.Value()),
 	}

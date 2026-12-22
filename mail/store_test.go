@@ -719,3 +719,53 @@ func TestReturnedMessagesAreDetached(t *testing.T) {
 	assert.Equal(t, []string{"worker"}, back.Recipients)
 	assert.NotContains(t, back.HandledAt, "mutated")
 }
+
+// The flagged mark (the pump's once-per-batch attention record) is durable
+// like nudged: it survives a reopen and a compaction, it is idempotent, and
+// it is refused for an address outside the message's expansion.
+func TestMarkFlaggedSurvivesReopenAndCompaction(t *testing.T) {
+	dir := t.TempDir()
+	s := openAt(t, dir, time.Now())
+	got, err := s.Append(testMessage())
+	require.NoError(t, err)
+	require.NoError(t, s.MarkNudged(got.ID, "worker"))
+	require.NoError(t, s.MarkFlagged(got.ID, "worker"))
+	require.NoError(t, s.MarkFlagged(got.ID, "worker"), "a second mark is a no-op")
+	assert.ErrorIs(t, s.MarkFlagged(got.ID, "intruder"), ErrNotRecipient)
+
+	s2, err := Open(dir)
+	require.NoError(t, err)
+	assert.Equal(t, 0, s2.SkippedLines(), "the doubled mark wrote one line, not two")
+	back, err := s2.Get(got.ID)
+	require.NoError(t, err)
+	assert.Contains(t, back.FlaggedAt, "worker")
+	assert.Contains(t, back.NudgedAt, "worker")
+	assert.NotContains(t, back.HandledAt, "worker", "a flag is not a handle")
+
+	_, err = s2.Compact(DefaultRetention)
+	require.NoError(t, err)
+	s3, err := Open(dir)
+	require.NoError(t, err)
+	back, err = s3.Get(got.ID)
+	require.NoError(t, err)
+	assert.Contains(t, back.FlaggedAt, "worker", "compaction keeps the flag")
+	assert.Equal(t, 1, s3.UnhandledCount())
+}
+
+func TestAnyUnhandledFrom(t *testing.T) {
+	s := openAt(t, t.TempDir(), time.Now())
+	assert.False(t, s.AnyUnhandledFrom("task:"), "an empty store owes nothing")
+	agent, err := s.Append(testMessage())
+	require.NoError(t, err)
+	assert.False(t, s.AnyUnhandledFrom("task:"), "agent mail is not task mail")
+
+	m := testMessage()
+	m.From = "task:t1"
+	tm, err := s.Append(m)
+	require.NoError(t, err)
+	assert.True(t, s.AnyUnhandledFrom("task:"))
+	require.NoError(t, s.MarkHandled(tm.ID, "worker"))
+	assert.False(t, s.AnyUnhandledFrom("task:"), "handled task mail owes nothing")
+	assert.True(t, s.AnyUnhandledFrom("coord"), "the agent mail is still unhandled")
+	_ = agent
+}

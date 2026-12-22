@@ -19,6 +19,13 @@ const AttentionOriginDialogHold = "dialog-hold"
 // or replying in the pane).
 const AttentionOriginAskPrefix = "ask:"
 
+// AttentionOriginTaskMail marks a request the mail pump raised because task
+// mail sat unhandled past its window (daemon/mail_pump.go). Like a question,
+// it stands for something still waiting — unread mail — which the agent
+// resuming unrelated work does not settle; handling the mail does (or the
+// user dismissing it).
+const AttentionOriginTaskMail = "task-mail"
+
 // QuestionID is the id of the open `af ask` question that raised this
 // request, or "" when the agent or another daemon path raised it. Origin is a
 // fact the daemon records, so a request an agent raised for itself can never
@@ -36,7 +43,7 @@ func (a *Attention) QuestionID() string {
 
 // clearedByWork reports whether the agent's own evidence of work may clear a.
 func clearedByWork(a *Attention) bool {
-	return !strings.HasPrefix(a.Origin, AttentionOriginAskPrefix)
+	return !strings.HasPrefix(a.Origin, AttentionOriginAskPrefix) && a.Origin != AttentionOriginTaskMail
 }
 
 // ErrAttentionNotLive rejects an attention request on a session whose agent is

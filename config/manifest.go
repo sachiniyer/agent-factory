@@ -603,7 +603,7 @@ var configManifest = []ManifestEntry{
 		Key:        "hook_credentials",
 		Type:       "table",
 		Default:    "no table · nothing is lent",
-		Purpose:    "Credential opt-ins for remote_hooks provision_cmd sandboxes (#5571): agent syncs the session's registered account into the per-session scope on the host provision_cmd returns — the same W7.3 write-back/reconcile/teardown mechanism a listed host gets; push lets them clone a private https origin at provision, git push and run gh as you, each fetched over the session's scoped callback and never stored on the machine · global or personal per-project, never checked in: whose credentials a machine may borrow is identity policy, the #3174 boundary.",
+		Purpose:    "Credential opt-ins for remote_hooks provision_cmd sandboxes (#5571): agent syncs the session's registered account into the per-session scope on the host provision_cmd returns — the same W7.3 write-back/reconcile/teardown mechanism a listed host gets; push lets them clone a private https origin at provision, git push and run gh as you, each fetched over the session's scoped callback and never stored on the machine; push_token_file (an absolute path, mode 0600) or push_token_command (run with sh -c) names the one token push lends to every sandbox of the project instead of the daemon box's GitHub login — read at each request, and a source that can't be read refuses rather than falling back — one per file, and a project's source replaces the global one whole · global or personal per-project, never checked in: whose credentials a machine may borrow is identity policy, the #3174 boundary.",
 		Tier:       TierAdvanced,
 		Settable:   true,
 		Sources:    sourceGlobalPersonal,

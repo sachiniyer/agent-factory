@@ -1419,7 +1419,9 @@ func TestTaskPaneEditFormClampsToHeightWithFocusInView(t *testing.T) {
 // TestTaskPaneEditFormUnclampedWhenItFits: at normal sizes the form renders
 // unchanged — no window, no more-markers.
 //
-// 27, measured, not guessed: the Max-runs row (#4180) moved the unclamped floor
+// 29, measured, not guessed: the Deliver row (task mail delivery) moved the
+// unclamped floor from 27 — two rows, because the prompt textarea (height/4)
+// crossed its own step at 28 — and the Max-runs row (#4180) had moved it
 // from 26 (itself moved from 25 by the Host row, #5571 W6.3, and from 23 by the
 // On-done row, #2595, whose two-row jump was the prompt textarea, sized at
 // height/4, crossing its own step at the same time) to 27. A pane 26 tall is
@@ -1428,7 +1430,7 @@ func TestTaskPaneEditFormClampsToHeightWithFocusInView(t *testing.T) {
 func TestTaskPaneEditFormUnclampedWhenItFits(t *testing.T) {
 	repo := newGitRepo(t)
 	tp := NewTaskPane()
-	tp.SetSize(80, 27)
+	tp.SetSize(80, 29)
 	tp.EnterCreateMode(repo)
 
 	out := tp.String()

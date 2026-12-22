@@ -67,6 +67,7 @@ func (s *controlServer) Ping(_ PingRequest, resp *PingResponse) error {
 	resp.HostPick = true
 	resp.DeliverHostPick = true
 	resp.TaskHost = true
+	resp.TaskDeliverMail = true
 	resp.ConfigHostsEdit = true
 	resp.Version = Version()
 	resp.PID = os.Getpid()

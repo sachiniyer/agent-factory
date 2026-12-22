@@ -16,6 +16,7 @@ import (
 
 	"github.com/sachiniyer/agent-factory/config"
 	"github.com/sachiniyer/agent-factory/session"
+	"github.com/sachiniyer/agent-factory/task"
 )
 
 // targetDeliverWait bounds how long DeliverPrompt waits for a target session to
@@ -350,6 +351,12 @@ func (m *Manager) deliverPromptWithOutcome(req DeliverPromptRequest) (string, se
 	}
 	if deleting {
 		return "", session.PromptCouldNotConfirm, false, session.InstanceData{}, notAttempted(fmt.Errorf("target session %q is being deleted; %s", req.Title, notDeliveredMarker))
+	}
+	if req.Deliver == task.DeliverMail {
+		// Mail mode never types: no attach deferral and no limit park apply,
+		// because storing mail disturbs nothing (daemon/task_mail.go).
+		status, created, err := m.deliverTaskMail(repo.ID, req, exists)
+		return status, session.PromptCouldNotConfirm, false, created, err
 	}
 	if exists {
 		// A TUI is attached full-screen to this session (#1160 pause lease), so

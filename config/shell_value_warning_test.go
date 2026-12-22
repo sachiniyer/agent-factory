@@ -149,6 +149,12 @@ func TestWarnedShellValueKeys_EachOneActuallyWarns(t *testing.T) {
 			require.NoError(t, err)
 			return warnings.String()
 		},
+		"hook_credentials.push_token_command": func(t *testing.T) string {
+			warnings := captureLog(t, &aflog.WarningLog)
+			_, err := parseConfigTOML([]byte("[hook_credentials]\npush_token_command = \"exec -- ./token.sh\"\n"), "global.toml")
+			require.NoError(t, err)
+			return warnings.String()
+		},
 		"move_cmd": func(t *testing.T) string {
 			warnings := captureLog(t, &aflog.WarningLog)
 			_, err := parseConfigTOML([]byte("move_cmd = \"exec -- ./move.sh\"\n"), "global.toml")

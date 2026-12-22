@@ -474,6 +474,18 @@ func reportUpgradeRestart(out, errOut io.Writer, outcome restartOutcome, restart
 		return
 	}
 
+	// The unit took the restart but the new daemon has not answered yet: it
+	// may still be restoring sessions, or it may not be coming back. Either
+	// way "restarted" is not yet true, so say what is (#8664).
+	if notReady := outcome.Respawn.NotReadyErr; notReady != nil {
+		fmt.Fprintln(out, "Upgraded successfully!")
+		fmt.Fprint(errOut, respawnNotReadyNote(notReady))
+		if stale := outcome.Respawn.StaleUnitExec; stale != "" {
+			fmt.Fprintf(errOut, "The autostart unit also launches %s — not the binary this upgrade wrote (%s). Re-point it at this one with `af daemon install`.\n", stale, upgradedPath)
+		}
+		return
+	}
+
 	// The restart landed — but on WHAT? A unit that relaunches another
 	// install's binary brought the daemon back on the OLD image, so the
 	// success line must not go on to claim the new one. stderr is routinely

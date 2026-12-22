@@ -1686,6 +1686,24 @@
       "notes": "Both halves shipped: #3960 added the TUI On done selector and #3961 added the web add/edit picker, closing #3959. All surfaces offer task.OnCompleteValues() in canonical order; the web receives values and shared task.OnCompleteHint consequences through ListOnComplete, and the TUI uses the same hint function. Create and update send the selected verb, with the task store canonicalizing keep to empty. Target-session tasks render the inapplicability reason instead of a live selector. The web preserves an existing policy on catalog failure and shows the failure beneath the field."
     },
     {
+      "id": "task.deliver",
+      "title": "Deliver a targeted task's prompt as af mail instead of typing it",
+      "tui": {
+        "status": "yes",
+        "pointer": "ui/task_pane.go taskFocusDeliver + editDeliverMail/deliverValue -> ui/task_pane_edit.go renderDeliverSelector (the \"Deliver:\" row); a create lands via app/home_tasks.go task.Task{Deliver: draft.Deliver}, an edit via task.DiffTask -> TaskUpdate.Deliver"
+      },
+      "web": {
+        "status": "yes",
+        "pointer": "web/src/tasks.ts the Delivery select in taskFormModal and buildTask; web/src/index.ts openEditTask sends a `deliver` patch only when it changed"
+      },
+      "cli": {
+        "status": "yes",
+        "pointer": "api/api.go af tasks add/update --deliver; api/tasks_show.go Delivery row"
+      },
+      "verdict": "parity",
+      "notes": "Every surface offers prompt (the default, empty on disk) and mail, and refuses mail without a target session with the same rule task.validateDeliver applies. The CLI checks the daemon's task_deliver_mail capability before sending mail, so an older daemon cannot silently keep typing."
+    },
+    {
       "id": "task.host",
       "title": "Place the sessions a task creates on a listed host (global `hosts`)",
       "tui": {
@@ -2565,6 +2583,7 @@
       "af tasks --json": "cli.json-envelope",
       "af tasks --repo": "project.switch",
       "af tasks add --cron": "task.add",
+      "af tasks add --deliver": "task.deliver",
       "af tasks add --help": "meta.discovery",
       "af tasks add --host": "task.host",
       "af tasks add --max-concurrent-runs": "task.max-concurrent-runs",
@@ -2582,6 +2601,7 @@
       "af tasks restart --help": "meta.discovery",
       "af tasks trigger --help": "meta.discovery",
       "af tasks update --cron": "task.edit",
+      "af tasks update --deliver": "task.deliver",
       "af tasks update --enabled": "task.toggle",
       "af tasks update --help": "meta.discovery",
       "af tasks update --host": "task.host",
@@ -3132,6 +3152,9 @@
           },
           "update.on_complete": {
             "ok": "Reached via task.DiffTask over the edited task.Task (ui/task_pane_state.go:91): the TUI never writes a task.TaskUpdate literal, so the AST cannot prove the field statically. Derivation reports it unreached — the SAFE direction, since unprovable forces a declaration rather than a silent pass. The form's On-done row (ui/task_pane_edit.go renderOnCompleteSelector) writes task.Task.OnComplete and the diff carries it; the AddTask side of the SAME field needs no declaration because app/home_tasks.go builds the task.Task literal, which the walk can read."
+          },
+          "update.deliver": {
+            "ok": "Reached via task.DiffTask over the edited task.Task (ui/task_pane_state.go:91): the TUI never writes a task.TaskUpdate literal, so the AST cannot prove the field statically. Derivation reports it unreached — the SAFE direction, since unprovable forces a declaration rather than a silent pass. The form's Deliver row (ui/task_pane_edit.go renderDeliverSelector) writes task.Task.Deliver and the diff carries it; the AddTask side of the SAME field needs no declaration because app/home_tasks.go builds the task.Task literal, which the walk can read."
           }
         },
         "cli": {

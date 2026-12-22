@@ -325,6 +325,7 @@ func parseProjectConfig(data []byte, path string) (*ProjectConfig, error) {
 	shellValues := shellValueSet{}
 	shellValues.addMap("program_overrides", cfg.ProgramOverrides, nil, "")
 	shellValues.add("on_archive_command", cfg.OnArchiveCommand)
+	shellValues.add("hook_credentials.push_token_command", cfg.HookCredentials.PushTokenCommand)
 	shellValues.warnExecSeparator(prettyPath)
 
 	normalizedCandidates, err := normalizeLimitAccountCandidates(cfg.LimitAccountCandidates)
@@ -340,6 +341,9 @@ func parseProjectConfig(data []byte, path string) (*ProjectConfig, error) {
 	// the EFFECTIVE table and is checked on the merged result in
 	// materializeResolution.
 	if err := validateAccountHandoffFields(cfg.AccountHandoff); err != nil {
+		return nil, fmt.Errorf("Config issue in %s: %w", prettyPath, err)
+	}
+	if err := validateHookCredentials(cfg.HookCredentials); err != nil {
 		return nil, fmt.Errorf("Config issue in %s: %w", prettyPath, err)
 	}
 	return &cfg, nil

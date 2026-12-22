@@ -57,6 +57,12 @@ type Task struct {
 	// (auto-created with ProjectPath/Program if missing). Empty keeps the
 	// historical behavior of creating a fresh session per run.
 	TargetSession string `json:"target_session,omitempty"`
+	// Deliver is how a run reaches TargetSession (task/deliver.go): empty — the
+	// default — or "prompt" types the rendered prompt into the session's
+	// composer, the historical behavior; "mail" stores it as af mail from
+	// task:<id> and lets the daemon's mail pump wake the session. "mail"
+	// requires a target session. omitempty + additive: no tasks schema bump.
+	Deliver string `json:"deliver,omitempty"`
 	// MaxConcurrentRuns caps how many sessions this watch task may have in flight
 	// at once (#1892). Zero — the default — means unlimited, preserving the
 	// historical behavior for every task written before this field existed; a
@@ -360,7 +366,7 @@ func (t Task) ValidateTrigger() error {
 	default:
 		return fmt.Errorf("task %s has an unknown on_complete %q; use one of %s", t.ID, t.OnComplete, strings.Join(OnCompleteValues(), ", "))
 	}
-	return nil
+	return t.validateDeliver()
 }
 
 // watchLinePlaceholder is the template token in a watch task's prompt that is
@@ -432,6 +438,7 @@ func AddTaskChecked(t Task, actor Actor, validate func(Task) error, sandboxOwner
 	// session" and then behave as one at delivery time (#1892).
 	t.canonicalizeTargetSession()
 	t.canonicalizeOnComplete()
+	t.canonicalizeDeliver()
 	t.Host = strings.TrimSpace(t.Host)
 	if err := t.ValidateTrigger(); err != nil {
 		return Task{}, err

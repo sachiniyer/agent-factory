@@ -78,7 +78,9 @@ func (r *redactor) scrubEncodedText(
 	}
 	for _, scalar := range scalars {
 		redacted := secretMarker
-		if !overlapsAnySpan(scalar.Start, scalar.End, crossCredentials) {
+		if isConfigSecretPath(scalar.Path) {
+			// The whole value, whatever it looks like: see isConfigSecretPath.
+		} else if !overlapsAnySpan(scalar.Start, scalar.End, crossCredentials) {
 			prov := redactx.ProvConfigScalar
 			if scalar.Shell {
 				prov = redactx.ProvConfigShell
@@ -180,6 +182,17 @@ func isConfigShellPath(path []string) bool {
 			path[0] == "root_agent" && path[1] == "program"
 	}
 	return len(path) == 3 && path[0] == "root_agents" && path[2] == "program"
+}
+
+// isConfigSecretPath names the config fields redacted WHOLE, not scrubbed for
+// credential-shaped spans: hook_credentials.push_token_command exists to fetch
+// a secret (#8655), so its text can carry one in any shape — a plain
+// `--password hunter2` survives the shell scrubber, which removes only
+// credential-shaped values. af doctor declines to print it for the same
+// reason. The path is the scalar's key path in either grammar: the TOML table
+// form, a dotted key, an inline table, or the JSON object.
+func isConfigSecretPath(path []string) bool {
+	return len(path) == 2 && path[0] == "hook_credentials" && path[1] == "push_token_command"
 }
 
 // toLocalSpans converts the shared stage's spans back to the package-local
