@@ -156,6 +156,12 @@ type agentTabCloseReq struct {
 	// Gen makes the close conditional on the tab's incarnation, checked
 	// atomically on the sandbox (#5996). Empty closes whatever holds the id.
 	Gen string `json:"gen,omitempty"`
+	// TmuxName is the sandbox tmux session name the daemon's durable record
+	// carries. A restarted sandbox has no roster row and no in-memory handle for
+	// the id, so without a name to kill it would answer ErrTabGone for a session
+	// that is still alive. With the name, the close path kills the survivor by
+	// name the way settleRetainedTeardown/killTabCleanupSession already do.
+	TmuxName string `json:"tmux_name,omitempty"`
 }
 
 // agentTabsResp is the sandbox's roster: every tab as TabData, exit evidence

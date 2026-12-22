@@ -743,9 +743,12 @@ func (c *remoteAgentClient) createTab(id, kind, command, name string) (TabData, 
 // closeTab asks the sandbox to close the tab a stable id names — never an
 // ordinal. ErrTabGone when it names no live tab (reconstructed from the
 // envelope's tab_gone code), which a W4.4 reconciler reads as "already closed"
-// rather than a failure.
-func (c *remoteAgentClient) closeTab(id, gen string) error {
-	return c.call("/v1/agent/tab-close", agentTabCloseReq{ID: id, Gen: gen}, nil)
+// rather than a failure. TmuxName is the sandbox tmux session name the daemon's
+// durable record carries; a restarted sandbox that has no roster row and no
+// in-memory handle for the id spends it to kill the surviving session by name,
+// so "no record of the id" no longer false-confirms "gone".
+func (c *remoteAgentClient) closeTab(id, gen, tmuxName string) error {
+	return c.call("/v1/agent/tab-close", agentTabCloseReq{ID: id, Gen: gen, TmuxName: tmuxName}, nil)
 }
 
 // tabs reads the sandbox's roster: every tab with its stable id, kind, name,
