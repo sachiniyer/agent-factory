@@ -354,6 +354,13 @@ type Manager struct {
 	// pump already spent a sandbox wake on, so a failing resume is not
 	// retried every poll. In-memory by design; guarded by m.mu.
 	mailPumpWoke map[string]string
+	// mailFlagDisplaced records, by stable session id, that an af ask
+	// question replaced a LIVE task-mail needs-you request — the only case
+	// settleAskAttention may hand that request back. A request the user had
+	// already dismissed is never in it, so answering a later question cannot
+	// revive it. In-memory: after a restart a displaced flag is not handed
+	// back (it errs toward never resurrecting a dismissal). Guarded by m.mu.
+	mailFlagDisplaced map[string]bool
 
 	// killRetries paces finishUserKill's retry of a retained tombstone, keyed by
 	// daemon instance key. Without it the poll retried every second forever

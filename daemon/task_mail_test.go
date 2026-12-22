@@ -576,3 +576,45 @@ func TestMailPump_PausedTargetIsWokenOncePerBatch(t *testing.T) {
 	require.Len(t, p.sends, 1)
 	assert.Equal(t, "You have 2 new af messages. Run: af mail check", p.sends[0].Prompt)
 }
+
+// Codex P2 on #8660: mail that arrived long before the session could be
+// nudged (here: a usage-limit park past the window) is judged on the nudge
+// this pass just made, not on its arrival — the session gets its full window.
+func TestMailPump_FlagWindowStartsAtTheFreshNudge(t *testing.T) {
+	f := newMailFixture(t)
+	p := stubPump(t, f)
+	setTaskMailAttentionAfter(t, time.Second)
+	f.me.SetLimitReached(time.Now().Add(time.Hour))
+	m := f.taskMail(t, "me", "work")
+	time.Sleep(1200 * time.Millisecond) // the mail is now older than the window
+
+	f.me.SetStatusForTest(session.Ready) // back from the limit, idle
+	f.mgr.pumpTaskMail()
+	require.Len(t, p.sends, 1, "nudged on its return")
+	assert.Nil(t, f.me.Attention(), "not flagged in the same pass as its nudge")
+	assert.NotContains(t, f.message(t, m.ID).FlaggedAt, "me")
+}
+
+// Codex P2 on #8660: a flag the user dismissed stays dismissed when a later,
+// unrelated question is answered — only a flag a question displaced while it
+// was up is handed back.
+func TestMailPump_AnsweringAQuestionDoesNotReviveADismissedFlag(t *testing.T) {
+	f := newMailFixture(t)
+	stubPump(t, f)
+	setTaskMailAttentionAfter(t, 0)
+	f.me.SetStatusForTest(session.Ready)
+	f.taskMail(t, "me", "work")
+	f.mgr.pumpTaskMail()
+	a := f.me.Attention()
+	require.NotNil(t, a)
+	require.Equal(t, session.AttentionOriginTaskMail, a.Origin)
+
+	_, cleared := f.me.ClearAttention(a.SetAt) // the user dismisses it
+	require.True(t, cleared)
+	q := f.ask(t, AskQuestionRequest{SessionID: f.me.ID})
+	_, err := f.answer(AnswerQuestionRequest{RepoID: f.repoA, ID: q.ID, Choices: []string{"Postgres"}})
+	require.NoError(t, err)
+	assert.Nil(t, f.me.Attention(), "the dismissed flag is not resurrected")
+	f.mgr.pumpTaskMail()
+	assert.Nil(t, f.me.Attention(), "nor by the next pump pass")
+}

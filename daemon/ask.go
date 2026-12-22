@@ -556,12 +556,19 @@ func (m *Manager) raiseAskAttention(repoID, title, qid, reason string, box *mail
 		existing.Origin != session.AttentionOriginTaskMail {
 		return false
 	}
+	displacing := false
+	if existing := instance.Attention(); existing != nil && existing.Origin == session.AttentionOriginTaskMail {
+		displacing = true
+	}
 	undo, err := instance.SetOwnedAttention(reason, askAttentionOriginPrefix+qid, nowFunc())
 	if err != nil {
 		return false // not live: lost, dead, archived, or at a usage limit
 	}
 	if !m.persistAttention(repoID, instance, undo, "raise") {
 		return false
+	}
+	if displacing {
+		m.noteMailFlagDisplaced(instance.ID, true)
 	}
 	return true
 }
@@ -606,10 +613,13 @@ func (m *Manager) settleAskAttention(repoID, asker, qid string, box *mailBox) {
 		}
 		// Not live any more: fall through and clear the answered question's flag.
 	}
-	// No question left open: a batch of task mail the pump flagged and that
-	// is still unread takes the flag back, rather than vanishing with the
-	// question that displaced it.
-	if reason, ok := flaggedTaskMailReason(box, asker); ok {
+	// No question left open: a batch of task mail the pump flagged, that a
+	// question displaced while it was still up, and that is still unread,
+	// takes the flag back rather than vanishing with that question. A flag
+	// the user dismissed before any question was never displaced, so it
+	// stays dismissed (Codex on #8660).
+	displaced := m.noteMailFlagDisplaced(instance.ID, false)
+	if reason, ok := flaggedTaskMailReason(box, asker); ok && displaced {
 		undo, err := instance.SetOwnedAttention(reason, session.AttentionOriginTaskMail, nowFunc())
 		if err == nil {
 			m.persistAttention(repoID, instance, undo, "move")

@@ -273,6 +273,22 @@ func gateHostPick(c *apiclient.Client, surface daemon.HostPickSurface, host stri
 	return send()
 }
 
+// gateTaskDeliverMail runs send only when the daemon affirmed it stores a
+// task's deliver mode. An older daemon drops "mail" silently and every run
+// keeps typing into the session the user chose to reach only by mail, so the
+// TUI refuses as the CLI does (daemon.RequireTaskDeliverMail). A write that
+// does not choose mail is never gated, and costs no health round trip.
+func gateTaskDeliverMail(c *apiclient.Client, mail bool, send func() error) error {
+	if !mail {
+		return send()
+	}
+	resp, err := daemonHealth(c)
+	if err := daemon.RequireTaskDeliverMail("mail delivery", resp, err); err != nil {
+		return err
+	}
+	return send()
+}
+
 var startSessionThroughDaemon = func(_ *session.Instance, req sessionStartRequest) (*session.Instance, error) {
 	var data *session.InstanceData
 	err := withDaemonHTTPMutation(func(c *apiclient.Client) error {
@@ -558,9 +574,11 @@ var (
 		taskAck = taskMutationAck{}
 		return withDaemonHTTPMutation(func(c *apiclient.Client) error {
 			return gateHostPick(c, daemon.HostPickOnTask, t.Host, func() error {
-				rec, err := c.AddTaskResult(t, task.ActorTUI)
-				taskAck.record = rec
-				return err
+				return gateTaskDeliverMail(c, t.DeliversMail(), func() error {
+					rec, err := c.AddTaskResult(t, task.ActorTUI)
+					taskAck.record = rec
+					return err
+				})
 			})
 		})
 	}
@@ -571,12 +589,15 @@ var (
 			host = *update.Host
 		}
 		return withDaemonHTTPMutation(func(c *apiclient.Client) error {
+			mail := update.Deliver != nil && task.CanonicalDeliver(*update.Deliver) == task.DeliverMail
 			return gateHostPick(c, daemon.HostPickOnTask, host, func() error {
-				rec, err := c.UpdateTask(id, update, expect, task.ActorTUI)
-				if err == nil {
-					taskAck.record = &rec
-				}
-				return err
+				return gateTaskDeliverMail(c, mail, func() error {
+					rec, err := c.UpdateTask(id, update, expect, task.ActorTUI)
+					if err == nil {
+						taskAck.record = &rec
+					}
+					return err
+				})
 			})
 		})
 	}

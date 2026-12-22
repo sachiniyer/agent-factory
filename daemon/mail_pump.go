@@ -172,8 +172,17 @@ func (m *Manager) pumpSessionMail(repoID string, box *mailBox, inst *session.Ins
 	if len(pending) > 0 {
 		if inst.IsPaused() || inst.PauseTransitioning() {
 			m.wakePausedForTaskMail(repoID, inst, pending[len(pending)-1].ID)
-		} else {
-			m.nudgeTaskMail(repoID, box, inst, len(all), pending)
+		} else if m.nudgeTaskMail(repoID, box, inst, len(all), pending) {
+			// Re-read after a nudge: the snapshot above predates the
+			// NudgedAt marks just written, and judging the batch on its
+			// arrival time would flag a session the moment it came back
+			// from a long limit park, skipping the window a nudge owes it.
+			taskMail = taskMail[:0]
+			for _, msg := range box.store.Unhandled(title, mail.UnhandledFilter{}) {
+				if isTaskMail(msg) {
+					taskMail = append(taskMail, msg)
+				}
+			}
 		}
 	}
 	m.flagTaskMail(repoID, box, inst, taskMail)
@@ -255,11 +264,12 @@ func (m *Manager) wakePausedForTaskMail(repoID string, inst *session.Instance, n
 }
 
 // nudgeTaskMail types the wake line when every condition holds, then marks
-// the pending mail nudged. total is all of the recipient's unhandled mail —
-// what `af mail check` will return — so the line's count is honest.
-func (m *Manager) nudgeTaskMail(repoID string, box *mailBox, inst *session.Instance, total int, pending []mail.Message) {
+// the pending mail nudged, and reports whether it marked any. total is all of
+// the recipient's unhandled mail — what `af mail check` will return — so the
+// line's count is honest.
+func (m *Manager) nudgeTaskMail(repoID string, box *mailBox, inst *session.Instance, total int, pending []mail.Message) bool {
 	if m.taskMailNudgeHeld(repoID, inst) != "" {
-		return
+		return false
 	}
 	guard := func(cur *session.Instance, rid string) error {
 		if why := m.taskMailNudgeHeld(rid, cur); why != "" {
@@ -273,9 +283,9 @@ func (m *Manager) nudgeTaskMail(repoID string, box *mailBox, inst *session.Insta
 	}, guard)
 	switch {
 	case err != nil && (errors.Is(err, errNotAttempted) || isNotAttemptedErr(err)):
-		return // nothing was typed: a later poll tries again
+		return false // nothing was typed: a later poll tries again
 	case err == nil && status == session.PromptNotDelivered:
-		return // proven not to have arrived: safe to try again
+		return false // proven not to have arrived: safe to try again
 	}
 	if err != nil {
 		// Ambiguous: the line may have landed. Mark it nudged anyway — a
@@ -290,6 +300,7 @@ func (m *Manager) nudgeTaskMail(repoID string, box *mailBox, inst *session.Insta
 			log.WarningLog.Printf("mail pump: cannot record the nudge for %s to %q: %v", msg.ID, inst.Title, merr)
 		}
 	}
+	return true
 }
 
 // taskMailOverdue reports whether a message has waited past the attention
@@ -362,6 +373,23 @@ func (m *Manager) flagTaskMail(repoID string, box *mailBox, inst *session.Instan
 			log.WarningLog.Printf("mail pump: cannot record the flag for %s to %q: %v", msg.ID, title, merr)
 		}
 	}
+}
+
+// noteMailFlagDisplaced sets (displaced=true) or consumes (false) the
+// session's displaced-flag memory, returning what it held before.
+func (m *Manager) noteMailFlagDisplaced(sessionID string, displaced bool) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	was := m.mailFlagDisplaced[sessionID]
+	if displaced {
+		if m.mailFlagDisplaced == nil {
+			m.mailFlagDisplaced = map[string]bool{}
+		}
+		m.mailFlagDisplaced[sessionID] = true
+	} else {
+		delete(m.mailFlagDisplaced, sessionID)
+	}
+	return was
 }
 
 // flaggedTaskMailReason reports whether recipient still has unhandled task
