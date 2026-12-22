@@ -871,7 +871,7 @@ stamped by the daemon from that identity, never taken from the request.
 |-------|---------|-----------------|
 | `POST /v1/AskQuestion` | `to` (`human` when empty, or one session title in the caller's project — groups are refused), `question` (required, ≤ 1000 characters), `header` (optional chip; longer than 40 characters is cut to fit), `options` (1–8 `{label, description?}`, labels unique ignoring case, label ≤ 80 and description ≤ 300 characters, single line), `multi`, `allow_other` | `{id, from, to, created_at, attention}` — returns at once |
 | `POST /v1/GetQuestion` | `id`, `wait_ms` (optional, ≤ 30 minutes: hold until answered) | a question view |
-| `POST /v1/ListQuestions` | `state` (`open` when empty, `answered`, or `all`), `all_projects` | `{questions: [question view…]}`, oldest first |
+| `POST /v1/ListQuestions` | `state` (`open` when empty, `answered`, or `all`), `all_projects`, optional `from` (asker), `since` (RFC 3339), `limit`, `order` (`oldest` when empty, or `newest`) | `{questions: [question view…], total}`, oldest first unless `order` is `newest`; `total` counts every match before `limit` |
 | `POST /v1/AnswerQuestion` | `id`, `choices` (option labels, spelled exactly as listed), `text` (≤ 2000 characters) | the question view, now answered |
 
 When `GetQuestion` returns an answered question to its **asker**, the answer
@@ -896,6 +896,11 @@ free-text answer (`af ask` sends it unless `--no-other`).
   `ListQuestions` lists only questions the caller asked or must answer.
   `all_projects` lists every project's questions to `human` and is refused for a
   session caller.
+- One session's history is `from` set to its title, `since` set to its
+  `created_at`, `state: "answered"`, `order: "newest"` and a `limit`. A
+  stored question records only the asker's title, and a killed session's
+  title can be reused; `since` is what keeps a previous holder's questions out
+  of the new session's history.
 - Only the addressee answers. A question to `human` is answered only by the
   sessionless human caller — a terminal outside any af session, or the web UI
   or TUI as the operator — so an agent session, local or sandboxed, can never

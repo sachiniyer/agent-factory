@@ -351,6 +351,10 @@ func countsAsAnswer(q, a *Message) bool {
 // it or is among its recipients; "" matches every question.
 type QuestionFilter struct {
 	Party string
+	// From keeps only questions From asked; "" keeps every asker.
+	From string
+	// Since keeps only questions created at or after it; zero keeps all.
+	Since time.Time
 	// Open and Answered select by state; both false means both states.
 	Open     bool
 	Answered bool
@@ -367,6 +371,9 @@ func (s *Store) Questions(f QuestionFilter) []QuestionState {
 			continue
 		}
 		if f.Party != "" && m.From != f.Party && !slices.Contains(m.Recipients, f.Party) {
+			continue
+		}
+		if f.From != "" && m.From != f.From || !f.Since.IsZero() && m.CreatedAt.Before(f.Since) {
 			continue
 		}
 		a := answers[m.ID]

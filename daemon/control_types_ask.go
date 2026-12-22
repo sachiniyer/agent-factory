@@ -78,12 +78,36 @@ type ListQuestionsRequest struct {
 	// AllProjects lists across every project with a mailbox. Only the human
 	// caller may ask for it; a session is confined to its own project.
 	AllProjects bool `json:"all_projects,omitempty"`
+	// From keeps only questions this address asked — a session title, the
+	// per-session history the web and TUI show. Empty keeps every asker.
+	From string `json:"from,omitempty"`
+	// Since keeps only questions created at or after this time. A session's
+	// title is its mail identity and a killed session's title can be reused,
+	// and a stored question records only the title, so a view of one
+	// session's history passes the session's own created_at here: questions a
+	// previous holder of the title asked are older than the session and drop
+	// out. Zero keeps every question.
+	Since time.Time `json:"since,omitzero"`
+	// Limit keeps only the newest Limit matching questions; 0 keeps them all.
+	// Total in the response still counts every match.
+	Limit int `json:"limit,omitempty"`
+	// Order is "oldest" (the default when empty) or "newest" first.
+	Order string `json:"order,omitempty"`
 }
 
-// ListQuestionsResponse lists questions oldest first.
+// ListQuestionsResponse lists questions oldest first, or newest first when
+// the request's Order is "newest".
 type ListQuestionsResponse struct {
 	Questions []QuestionView `json:"questions"`
+	// Total is how many questions matched before Limit cut the list.
+	Total int `json:"total"`
 }
+
+// Question list orders (ListQuestionsRequest.Order).
+const (
+	QuestionOrderOldest = "oldest"
+	QuestionOrderNewest = "newest"
+)
 
 // AnswerQuestionRequest answers one question. At least one of Choices and
 // Text; see mail.ValidateAnswer for how they combine.

@@ -426,3 +426,22 @@ func TestCompactionExemptsOnlyStructuredQuestions(t *testing.T) {
 	_, err = s.Question(structured.ID)
 	assert.NoError(t, err, "an open structured question is kept")
 }
+
+func TestQuestionsFilterByAskerAndTime(t *testing.T) {
+	base := time.Now().Add(-time.Hour)
+	s := openAt(t, t.TempDir(), base)
+	old := appendQuestion(t, s, "w1", "human", testQuestionPayload())
+	s.now = func() time.Time { return base.Add(30 * time.Minute) }
+	fresh := appendQuestion(t, s, "w1", "human", testQuestionPayload())
+	appendQuestion(t, s, "w2", "human", testQuestionPayload())
+	ids := func(sts []QuestionState) []string {
+		out := []string{}
+		for _, st := range sts {
+			out = append(out, st.Question.ID)
+		}
+		return out
+	}
+	assert.Equal(t, []string{old.ID, fresh.ID}, ids(s.Questions(QuestionFilter{From: "w1"})))
+	assert.Equal(t, []string{fresh.ID}, ids(s.Questions(QuestionFilter{From: "w1", Since: base.Add(time.Minute)})))
+	assert.Equal(t, []string{fresh.ID}, ids(s.Questions(QuestionFilter{From: "w1", Since: fresh.CreatedAt})), "since is inclusive")
+}
