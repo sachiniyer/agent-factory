@@ -62,7 +62,7 @@ async function askAndAnswer(request: APIRequestContext, session: Row, n: number)
 }
 
 async function railRow(page: Page, title: string) {
-  return page.locator(".af-row").filter({ has: page.locator(".af-row-title", { hasText: title }) });
+  return page.locator(".af-row").filter({ has: page.locator(".af-row-title", { hasText: new RegExp(`^${title}$`) }) });
 }
 
 test("a session's answered questions: collapsed, newest first, scrollable, and never shown on another session", async ({ page, request }, info) => {
