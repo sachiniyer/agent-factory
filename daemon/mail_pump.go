@@ -338,4 +338,3 @@ func (m *Manager) settleTaskMailAttention(repoID string, box *mailBox, inst *ses
 		m.persistAttention(repoID, inst, undo, "clear")
 	}
 }
-
