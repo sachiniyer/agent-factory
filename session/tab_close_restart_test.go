@@ -287,36 +287,22 @@ func TestCloseTabByIDWithTmuxName_UnconditionalGenlessKill(t *testing.T) {
 // retrying, and a newer tab reused the freed name. Without the fence the retried
 // close would kill the newer tab's session.
 func TestCloseTabByIDWithTmuxName_SparesReusedName(t *testing.T) {
-	log.Initialize(false)
-	defer log.Close()
-	t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
-
-	prev := restoreTmuxSession
-	restoreTmuxSession = tmux.NewTmuxSessionFromSanitizedName
-	defer func() { restoreTmuxSession = prev }()
-
 	const sessionName = "af_restart_test__reused"
 	createTmuxSession(t, sessionName)
 	t.Cleanup(func() { _ = exec.Command("tmux", "kill-session", "-t", sessionName).Run() })
 
-	inst, err := NewInstance(InstanceOptions{Title: "restart-test", Path: "/tmp/restart-test", Program: "claude"})
-	require.NoError(t, err)
-
-	// A newer tab whose tmux session reuses the freed name — the exact state
-	// uniqueTabTmuxNameReserving permits once the original's cleanup handle is
-	// retired (its close succeeded but the response was lost).
-	inst.mu.Lock()
-	inst.Tabs = append(inst.Tabs, &Tab{
-		ID:   "newer-tab",
-		Name: "shell",
-		Kind: TabKindShell,
-		tmux: tmux.NewTmuxSessionFromSanitizedName(sessionName, "bash"),
-	})
-	inst.mu.Unlock()
+	// A lightweight instance with a live tab whose tmux session reuses the
+	// freed name — the exact state uniqueTabTmuxNameReserving permits once the
+	// original's cleanup handle is retired (its close succeeded but the
+	// response was lost). No NewInstance: closeTabByID only needs i.Tabs/i.mu.
+	inst := &Instance{Title: "restart-test", Tabs: []*Tab{
+		{ID: "newer-tab", Name: "shell", Kind: TabKindShell,
+			tmux: tmux.NewTmuxSessionFromSanitizedName(sessionName, "bash")},
+	}}
 
 	// The daemon retries the old close, carrying the reused tmux name. The fence
 	// sees a live roster tab owns it and spares the session.
-	err = inst.CloseTabByIDWithTmuxName("old-tab-id", "old-gen", sessionName)
+	err := inst.CloseTabByIDWithTmuxName("old-tab-id", "old-gen", sessionName)
 	require.ErrorIs(t, err, ErrTabGone, "the retried close reports the old tab gone")
 	assert.True(t, tmuxSessionExists(t, sessionName), "the reused session is spared when a live tab owns the name")
 }
