@@ -100,6 +100,7 @@ func (m *home) layoutModalOverlays() {
 	m.layoutTextOverlay()
 	m.layoutSelectionOverlay()
 	m.layoutAnswerOverlay()
+	m.layoutAnsweredOverlay()
 	m.layoutPromptOverlay()
 	m.layoutConfirmationOverlay()
 	m.layoutSearchOverlay()

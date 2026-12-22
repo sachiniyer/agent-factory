@@ -371,7 +371,11 @@ func (h helpTypeGeneral) toContentWidth(contentWidth int) string {
 			{helpKey(keys.KeyRestore), "Restore · reconnect or recover; absent sandboxes use last push"},
 			{helpKey(keys.KeyLimitRetry), "Retry a usage limit or inspected handoff"},
 			{helpKey(keys.KeyDismissAttention), "Dismiss attention · questions stay open"},
-			{helpKey(keys.KeyAnswerQuestion), "Answer the agent's question"},
+			// One row for the pair, not two, and one line at 80 columns: the
+			// general help is at its page budget at 80x24
+			// (TestGeneralHelpReadsInFarFewerPagesAt80x24) with no spare line.
+			// i answers the open question; I reviews the answered ones.
+			{helpKey(keys.KeyAnswerQuestion) + "/" + helpKey(keys.KeyAnsweredQuestions), "Answer or review questions"},
 			{helpKey(keys.KeyProposal), "Start or attach a proposal"},
 			{navKeys, "Select a session"},
 			{helpKey(keys.KeyEnter), "Type in the pane · all keys go to that pane"},
