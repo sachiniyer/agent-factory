@@ -928,9 +928,16 @@ the question stays open and `AnswerQuestion` still accepts the real answer.
 Refusals are `mail_refusal` envelopes: `400` for a malformed question or an
 answer that does not fit, `403` for the asker answering its own question,
 `404` for an id the caller may not touch (see above), `409` for a second
-answer. An open question is never
-compacted out of the mailbox, whatever its age; a plain mail of type
-`question` (sent with `af mail send`) compacts like any other mail.
+answer.
+
+A structured question is never compacted out of the mailbox, whatever its
+age: open, its asker is still polling; answered, it is kept forever together
+with the answer that settled it, as the session's history of answered
+questions. Ordinary mail keeps the 30-day rule for handled messages. A plain
+mail of type `question` (sent with `af mail send`), and a plain `answer` reply
+that did not settle a question, compact like any other mail. Kept questions
+and answers that every recipient has handled do not count against the
+10,000 unhandled-message cap.
 
 ## Examples
 

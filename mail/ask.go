@@ -15,9 +15,9 @@ package mail
 //     never both land — the first one wins and the second is refused with
 //     ErrAlreadyAnswered;
 //   - Questions, the open/answered view the ask verbs read;
-//   - a compaction rule: a question nobody has answered is never compacted
-//     away, whatever its age or handled state, because the asker is still
-//     polling for it.
+//   - a compaction rule: a structured question and its settling answer are
+//     never compacted away, whatever their age or handled state — open, the
+//     asker is still polling; answered, the pair is the session's history.
 
 import (
 	"encoding/json"
@@ -426,41 +426,32 @@ func (s *Store) AppendAnswer(m Message) (Message, error) {
 
 // keepForQuestion is the compaction keep rule for questions and answers,
 // applied on top of the ordinary one (unhandled, or younger than the
-// retention window):
-//   - an open structured question is kept whatever its age — its asker is
-//     still polling; an unstructured one (plain mail of type question) is not;
-//   - an answered question is kept while its answer is kept on the ordinary
-//     rule (liveAnswers), so an old question answered late does not vanish
-//     under its fresh answer and turn the asker's GetQuestion into a not-found;
-//   - an answer is kept while its question is (keptIDs holds the ids kept so
-//     far; a question precedes its answers in creation order), or the
-//     question would read as open again.
+// retention window). A structured question and its answer are kept forever
+// (owner decision 2026-12-17: the answered-question history is per session
+// and kept indefinitely):
+//   - a structured question is kept whatever its age or state — open, its
+//     asker is still polling; answered, it is the session's history;
+//   - the answer that settled it (the first counting answer, answers[qid]) is
+//     kept while its question is (keptIDs holds the ids kept so far; a
+//     question precedes its answers in creation order), so the pair is always
+//     kept together and the question never reads as open again.
+//
+// Everything else compacts on the ordinary rule: a plain `af mail send --type
+// question` (no structured payload, nothing can ever answer it), and a plain
+// `--type answer` reply that is not the question's settling answer.
+//
+// Kept pairs do not count against MaxUnhandledMessages: the cap counts only
+// messages a recipient has not handled, and keeping a handled message does not
+// make it unhandled.
 //
 // answers is the index built once for the whole pass.
-func keepForQuestion(m *Message, answers map[string]*Message, liveAnswers, keptIDs map[string]bool) bool {
+func keepForQuestion(m *Message, answers map[string]*Message, keptIDs map[string]bool) bool {
 	switch m.Type {
 	case TypeQuestion:
-		// Only a structured `af ask` question has an asker polling for it. A
-		// plain `af mail send --type question` is ordinary mail: nothing can
-		// ever answer it through AppendAnswer, so exempting it would keep it
-		// forever (Codex on #8515) — it compacts on the ordinary rule.
-		if _, err := DecodeQuestion(*m); err != nil {
-			return false
-		}
-		return answers[m.ID] == nil || liveAnswers[m.ID]
+		_, err := DecodeQuestion(*m)
+		return err == nil
 	case TypeAnswer:
-		return keptIDs[m.ReplyTo]
+		return answers[m.ReplyTo] == m && keptIDs[m.ReplyTo]
 	}
 	return false
-}
-
-// answersKeptOnTheirOwn maps each answered question's id to whether its answer
-// survives compaction on the ordinary rule: unhandled, or created at or after
-// cutoff.
-func answersKeptOnTheirOwn(answers map[string]*Message, cutoff time.Time) map[string]bool {
-	out := make(map[string]bool, len(answers))
-	for qid, a := range answers {
-		out[qid] = messageUnhandled(a) || !a.CreatedAt.Before(cutoff)
-	}
-	return out
 }
