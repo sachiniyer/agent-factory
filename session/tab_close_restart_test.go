@@ -8,7 +8,6 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/sachiniyer/agent-factory/log"
 	"github.com/sachiniyer/agent-factory/session/tmux"
 )
 
@@ -186,11 +185,6 @@ func createTmuxSession(t *testing.T, name string) {
 // fresh instance has no in-memory handle and no roster row, but the tmux name
 // from the wire lets it kill the survivor anyway.
 func TestCloseTabByIDWithTmuxName_KillsSurvivingSession(t *testing.T) {
-	log.Initialize(false)
-	defer log.Close()
-	t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
-
-	// Use the real restoreTmuxSession (the package var default), not a mock.
 	prev := restoreTmuxSession
 	restoreTmuxSession = tmux.NewTmuxSessionFromSanitizedName
 	defer func() { restoreTmuxSession = prev }()
@@ -199,13 +193,13 @@ func TestCloseTabByIDWithTmuxName_KillsSurvivingSession(t *testing.T) {
 	createTmuxSession(t, sessionName)
 	require.True(t, tmuxSessionExists(t, sessionName), "the survivor is alive before the close")
 
-	// A fresh instance with no tabs — the exact state a restarted headless
-	// agent-server's NewInstance leaves (no roster restore).
-	inst, err := NewInstance(InstanceOptions{Title: "restart-test", Path: "/tmp/restart-test", Program: "claude"})
-	require.NoError(t, err)
+	// A lightweight instance with no tabs — the exact state a restarted
+	// headless agent-server's NewInstance leaves (no roster restore).
+	// closeTabByID only needs i.Tabs/i.mu/i.Title.
+	inst := &Instance{Title: "restart-test"}
 
 	// The tab is not on the roster (restart). The close carries the tmux name.
-	err = inst.CloseTabByIDWithTmuxName("unknown-tab-id", "gen-1", sessionName)
+	err := inst.CloseTabByIDWithTmuxName("unknown-tab-id", "gen-1", sessionName)
 	require.ErrorIs(t, err, ErrTabGone, "the close returns ErrTabGone after spending the name")
 	assert.False(t, tmuxSessionExists(t, sessionName), "the surviving tmux session was killed by name")
 }
@@ -215,19 +209,14 @@ func TestCloseTabByIDWithTmuxName_KillsSurvivingSession(t *testing.T) {
 // name is safe — it does not manufacture an error that would keep the daemon
 // retrying forever.
 func TestCloseTabByIDWithTmuxName_SessionAlreadyGone(t *testing.T) {
-	log.Initialize(false)
-	defer log.Close()
-	t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
-
 	prev := restoreTmuxSession
 	restoreTmuxSession = tmux.NewTmuxSessionFromSanitizedName
 	defer func() { restoreTmuxSession = prev }()
 
-	inst, err := NewInstance(InstanceOptions{Title: "restart-test", Path: "/tmp/restart-test", Program: "claude"})
-	require.NoError(t, err)
+	inst := &Instance{Title: "restart-test"}
 
 	// No tmux session was ever created for this name.
-	err = inst.CloseTabByIDWithTmuxName("gone-tab", "gen-1", "af_restart_test__already_gone")
+	err := inst.CloseTabByIDWithTmuxName("gone-tab", "gen-1", "af_restart_test__already_gone")
 	require.ErrorIs(t, err, ErrTabGone, "an absent session is gone, not an error")
 }
 
@@ -235,10 +224,6 @@ func TestCloseTabByIDWithTmuxName_SessionAlreadyGone(t *testing.T) {
 // a tmux name, the close path behaves exactly as before: a tab not on the roster
 // returns ErrTabGone without attempting any kill.
 func TestCloseTabByIDWithTmuxName_NoTmuxNameUsesExistingPath(t *testing.T) {
-	log.Initialize(false)
-	defer log.Close()
-	t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
-
 	prev := restoreTmuxSession
 	restoreTmuxSession = tmux.NewTmuxSessionFromSanitizedName
 	defer func() { restoreTmuxSession = prev }()
@@ -247,11 +232,10 @@ func TestCloseTabByIDWithTmuxName_NoTmuxNameUsesExistingPath(t *testing.T) {
 	createTmuxSession(t, sessionName)
 	t.Cleanup(func() { _ = exec.Command("tmux", "kill-session", "-t", sessionName).Run() })
 
-	inst, err := NewInstance(InstanceOptions{Title: "restart-test", Path: "/tmp/restart-test", Program: "claude"})
-	require.NoError(t, err)
+	inst := &Instance{Title: "restart-test"}
 
 	// No tmux name: the existing path applies. The session is NOT killed.
-	err = inst.CloseTabByIDWithTmuxName("unknown-tab", "gen-1", "")
+	err := inst.CloseTabByIDWithTmuxName("unknown-tab", "gen-1", "")
 	require.ErrorIs(t, err, ErrTabGone)
 	assert.True(t, tmuxSessionExists(t, sessionName), "without a name the session is untouched")
 }
@@ -260,10 +244,6 @@ func TestCloseTabByIDWithTmuxName_NoTmuxNameUsesExistingPath(t *testing.T) {
 // is spent even when gen is empty (an unconditional close retried against a
 // restarted sandbox). This covers the gen-less record path.
 func TestCloseTabByIDWithTmuxName_UnconditionalGenlessKill(t *testing.T) {
-	log.Initialize(false)
-	defer log.Close()
-	t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
-
 	prev := restoreTmuxSession
 	restoreTmuxSession = tmux.NewTmuxSessionFromSanitizedName
 	defer func() { restoreTmuxSession = prev }()
@@ -271,10 +251,9 @@ func TestCloseTabByIDWithTmuxName_UnconditionalGenlessKill(t *testing.T) {
 	const sessionName = "af_restart_test__genless"
 	createTmuxSession(t, sessionName)
 
-	inst, err := NewInstance(InstanceOptions{Title: "restart-test", Path: "/tmp/restart-test", Program: "claude"})
-	require.NoError(t, err)
+	inst := &Instance{Title: "restart-test"}
 
-	err = inst.CloseTabByIDWithTmuxName("genless-tab", "", sessionName)
+	err := inst.CloseTabByIDWithTmuxName("genless-tab", "", sessionName)
 	require.ErrorIs(t, err, ErrTabGone)
 	assert.False(t, tmuxSessionExists(t, sessionName), "the session was killed by name even without a gen")
 }
