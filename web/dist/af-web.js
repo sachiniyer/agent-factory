@@ -7101,7 +7101,7 @@ function isMutationOutcomeUncertain(e) {
   return isMutationCommittedError(e) || !(e instanceof ApiError) || !e.daemonRejected;
 }
 var CLIENT_VERSION_HEADER = "X-AF-Client-Version";
-var CLIENT_VERSION = "01cb84eb7cc7";
+var CLIENT_VERSION = "1217bf4fe66d";
 async function af(method, body, token2, signal) {
   const headers = {
     "Content-Type": "application/json",
@@ -18370,6 +18370,12 @@ function patchedWatchCmd(trigger, generated, stored) {
   }
   return generated;
 }
+function patchedTargetSession(generated, stored) {
+  if (generated === stored) {
+    return void 0;
+  }
+  return generated.trim();
+}
 function capUnavailableReason(trigger, targetSession) {
   if (trigger === "none") {
     return "The task has no trigger.";
@@ -19295,6 +19301,11 @@ function taskFormModal(opts) {
       watchCmd,
       prompt: promptArea.value,
       targetSession: targetInput.value.trim(),
+      // The RAW (untrimmed) field value so patchedTargetSession's byte
+      // comparison can tell an untouched verbatim-seeded save from an explicit
+      // whitespace retarget (the field is seeded VERBATIM but submit trims).
+      // buildTask / the add flow ignore this field.
+      targetSessionRaw: targetInput.value,
       onComplete: onCompleteSelect.value,
       maxConcurrentRuns,
       host: hostSelect.value,
@@ -24612,7 +24623,7 @@ function openEditTask(task) {
             prompt: input.prompt,
             cron_expr: patchedCronExpr(input.trigger, input.cron, task.cron_expr ?? ""),
             watch_cmd: patchedWatchCmd(input.trigger, input.watchCmd, task.watch_cmd ?? ""),
-            target_session: input.targetSession,
+            target_session: patchedTargetSession(input.targetSessionRaw ?? input.targetSession, task.target_session ?? ""),
             on_complete: value.on_complete ?? "",
             max_concurrent_runs: value.max_concurrent_runs ?? 0,
             host: (input.host ?? "") !== (task.host ?? "") ? input.host ?? "" : void 0,

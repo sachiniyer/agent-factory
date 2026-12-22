@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -692,4 +693,189 @@ func TestCreateTabWakesAPausedRowBeforeRefusingTheKind(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "cannot create a tab",
 		"a post-wake refuse reports the refreshed advertisement")
+}
+
+// The durable ReconnectOwed flag is what a daemon restart reads to re-arm the
+// reconnect sweep for a paused row left by a failed recovery: the startup
+// reattach refuses paused rows (ErrReattachIneligible), so without the flag and
+// owePausedReconnect nothing would ever retry an idle session stranded over an
+// awake host. Here the flagged row is loaded the way a restart loads it, and the
+// startup reattach sweep must re-arm it — running resume_cmd and clearing the
+// marker once the transport rebinds.
+func TestRestartReArmsTheSweepForAPersistedReconnectOwedPausedRow(t *testing.T) {
+	fx := newIdlePauseFixture(t, "15m", "exit 0", "exit 0")
+	srv := newCPUScriptServer(t, nil) // /v1/agent/alive answers 200, so the rebind succeeds
+	inst, err := session.FromInstanceData(session.InstanceData{
+		Title: "stranded", Path: fx.repo, Program: "claude",
+		BackendType: "remote", Liveness: session.LiveReady,
+		Paused: &session.PausedData{
+			Since: time.Now(), Reason: "reconnecting to a host that was paused or stopped outside af",
+			ReconnectOwed: true,
+		},
+		RuntimeCleanup: &session.RuntimeCleanupData{Hook: &session.HookRuntimeCleanupData{
+			DeleteCmd: filepath.Join(fx.dir, "delete.sh"), Slug: "stranded", Agent: "claude",
+			Endpoint: &session.HookEndpointData{URL: srv.srv.URL, Token: "test-token"},
+		}},
+	})
+	require.NoError(t, err)
+	fx.seedStorage(t, inst)
+	m, _ := newManagerCapturingLogs(t, config.DefaultConfig())
+	m.mu.Lock()
+	m.instances[daemonInstanceKey(fx.repoID, "stranded")] = inst
+	m.mu.Unlock()
+
+	m.reattachRestoredRuntimes()
+	m.reattachRuns.wg.Wait()
+	m.backgroundMutationWG.Wait()
+
+	assert.True(t, fx.ran(t, "resume-ran.log"),
+		"the reconnect sweep was re-armed from the durable flag and ran resume_cmd")
+	assert.False(t, inst.IsPaused(), "a successful resume cleared the marker")
+}
+
+// The negative of the above: an ordinary idle pause (ReconnectOwed false) must
+// stay parked across a restart. Waking every persisted-paused row at boot would
+// defeat the idle-pause feature — so the startup reattach's owePausedReconnect
+// must be a no-op for a row that was deliberately suspended, leaving no probe,
+// no resume_cmd, and no marker change.
+func TestRestartLeavesAnOrdinaryIdlePauseParked(t *testing.T) {
+	fx := newIdlePauseFixture(t, "15m", "exit 0", "exit 0")
+	srv := newCPUScriptServer(t, nil)
+	inst, err := session.FromInstanceData(session.InstanceData{
+		Title: "parked", Path: fx.repo, Program: "claude",
+		BackendType: "remote", Liveness: session.LiveReady,
+		Paused: &session.PausedData{Since: time.Now(), Reason: "idle for 15m"},
+		RuntimeCleanup: &session.RuntimeCleanupData{Hook: &session.HookRuntimeCleanupData{
+			DeleteCmd: filepath.Join(fx.dir, "delete.sh"), Slug: "parked", Agent: "claude",
+			Endpoint: &session.HookEndpointData{URL: srv.srv.URL, Token: "test-token"},
+		}},
+	})
+	require.NoError(t, err)
+	fx.seedStorage(t, inst)
+	m, _ := newManagerCapturingLogs(t, config.DefaultConfig())
+	m.mu.Lock()
+	m.instances[daemonInstanceKey(fx.repoID, "parked")] = inst
+	m.mu.Unlock()
+
+	m.reattachRestoredRuntimes()
+	m.reattachRuns.wg.Wait()
+	m.backgroundMutationWG.Wait()
+
+	assert.False(t, fx.ran(t, "resume-ran.log"),
+		"an ordinary idle pause is never woken at boot")
+	assert.True(t, inst.IsPaused(), "the deliberate suspend stays in place")
+	m.mu.Lock()
+	assert.Empty(t, m.hostWakes, "no reconnect obligation was armed for a deliberate pause")
+	m.mu.Unlock()
+}
+
+// A killed tombstone can carry the durable ReconnectOwed marker: MarkUserKilled
+// does not clear it, and FromInstanceData restores it. The startup reattach
+// refuses the row (ErrReattachIneligible, paused), which routes it to
+// owePausedReconnect — but arming the sweep there would run resume_cmd on a host
+// the user explicitly killed, racing the tombstone's own teardown retry. The
+// row's kill must exclude it from recovery admission, leaving no probe, no
+// resume_cmd, and no armed obligation across the restart.
+func TestRestartDoesNotArmTheSweepForAKilledTombstoneCarryingReconnectOwed(t *testing.T) {
+	fx := newIdlePauseFixture(t, "15m", "exit 0", "exit 0")
+	srv := newCPUScriptServer(t, nil) // /v1/agent/alive answers 200 — a resume WOULD succeed if it ran
+	inst, err := session.FromInstanceData(session.InstanceData{
+		Title: "killed", Path: fx.repo, Program: "claude",
+		BackendType: "remote", Liveness: session.LiveReady, UserKilled: true,
+		Paused: &session.PausedData{
+			Since: time.Now(), Reason: "reconnecting to a host that was paused or stopped outside af",
+			ReconnectOwed: true,
+		},
+		RuntimeCleanup: &session.RuntimeCleanupData{Hook: &session.HookRuntimeCleanupData{
+			DeleteCmd: filepath.Join(fx.dir, "delete.sh"), Slug: "killed", Agent: "claude",
+			Endpoint: &session.HookEndpointData{URL: srv.srv.URL, Token: "test-token"},
+		}},
+	})
+	require.NoError(t, err)
+	require.True(t, inst.UserKilled(), "the loaded tombstone carries the kill")
+	fx.seedStorage(t, inst)
+	m, _ := newManagerCapturingLogs(t, config.DefaultConfig())
+	m.mu.Lock()
+	m.instances[daemonInstanceKey(fx.repoID, "killed")] = inst
+	m.mu.Unlock()
+
+	m.reattachRestoredRuntimes()
+	m.reattachRuns.wg.Wait()
+	m.backgroundMutationWG.Wait()
+
+	assert.False(t, fx.ran(t, "resume-ran.log"),
+		"a killed tombstone is never revived by the reconnect sweep")
+	assert.True(t, inst.IsPaused(), "the durable marker stays on the killed tombstone")
+	assert.True(t, inst.UserKilled(), "the kill survives the reattach sweep")
+	m.mu.Lock()
+	assert.Empty(t, m.hostWakes, "no reconnect obligation was armed for a killed row")
+	m.mu.Unlock()
+}
+
+// The failed-pause_cmd flavor previously armed NO automatic reconnect driver:
+// SuspendForIdlePause is called from the idle evaluator, not the host-wake
+// machinery, and session/ cannot touch the daemon's private hostWakes map. So a
+// row whose recovery rebind failed stayed paused indefinitely over an awake,
+// billing host. The fix arms the daemon sweep (owePausedReconnect) from
+// suspendIdleSession when the durable marker is left with ReconnectOwed, and
+// the sweep drives the retry. This proves the in-memory arming for the
+// failed-pause flavor (the restart half is covered above).
+func TestFailedIdlePauseArmsTheReconnectSweep(t *testing.T) {
+	fx := newIdlePauseFixture(t, "15m", "exit 1", "exit 0") // pause_cmd fails; resume_cmd succeeds (host awake)
+	srv := newCPUScriptServer(t, []map[string]any{cpuReading(0, time.Now())})
+	inst := fx.hookInstance(t, srv, "stranded")
+	inst.SetStatusForTest(session.Ready)
+	inst.SetStartedForTest(true)
+	fx.seedStorage(t, inst)
+	m, _ := newManagerCapturingLogs(t, config.DefaultConfig())
+	m.mu.Lock()
+	m.instances[daemonInstanceKey(fx.repoID, "stranded")] = inst
+	m.mu.Unlock()
+
+	// The clock the sweep's spacing reads.
+	clock := &atomic.Int64{}
+	clock.Store(time.Now().UnixNano())
+	prevNow := nowFunc
+	nowFunc = func() time.Time { return time.Unix(0, clock.Load()) }
+	t.Cleanup(func() { nowFunc = prevNow })
+	resumeRuns := func() int {
+		data, err := os.ReadFile(fx.log("resume-ran.log"))
+		if err != nil {
+			return 0
+		}
+		return strings.Count(string(data), "\n")
+	}
+
+	rc, err := inspectRepoConfigForDefault(fx.repo)
+	require.NoError(t, err)
+	hooks := rc.RemoteHooks
+	window, ok := hooks.IdlePause()
+	require.True(t, ok)
+
+	// The rebind fails by construction: hookInstance's factory returns a
+	// HookBackend with no provisioner, so rebindHookTransport reports "no hook
+	// provisioner is bound" and the durable marker stays over the host
+	// resume_cmd just proved awake.
+	m.suspendIdleSession(fx.repoID, inst, hooks, window)
+	m.backgroundMutationWG.Wait()
+
+	require.True(t, inst.IsPaused(), "the failed-pause recovery left the durable marker")
+	snap := inst.PausedSnapshot()
+	require.NotNil(t, snap)
+	assert.True(t, snap.ReconnectOwed, "the marker records a failed recovery")
+	require.Equal(t, 2, resumeRuns(),
+		"resume_cmd ran once in the suspend's recovery and once in the reconnect sweep's first retry")
+
+	m.mu.Lock()
+	st := m.hostWakes[stableSessionKey(fx.repoID, inst)]
+	m.mu.Unlock()
+	require.NotNil(t, st)
+	assert.True(t, st.reconnectOwed, "the sweep is armed for the next retry")
+
+	// Advance past the backoff: the sweep retries the row again, proving the
+	// obligation survives the first attempt and keeps driving the row.
+	clock.Add(int64(hostWakeBackoffBase + time.Second))
+	m.sweepHostWakes()
+	m.backgroundMutationWG.Wait()
+	assert.Equal(t, 3, resumeRuns(), "the sweep retried the row once it was due")
 }

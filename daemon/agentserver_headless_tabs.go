@@ -77,6 +77,11 @@ type agentTabCloseRequest struct {
 	// match is checked atomically with the removal, so a retried close cannot
 	// take down a newer tab that reused the id. A mismatch is a 404 tab_gone.
 	Gen string `json:"gen,omitempty"`
+	// TmuxName, when set, is the sandbox tmux session name the daemon's durable
+	// record carries for this off-box tab. A restarted sandbox has no roster row
+	// and no in-memory handle for the id; the name lets the close path kill the
+	// surviving session by name rather than false-confirming it gone.
+	TmuxName string `json:"tmux_name,omitempty"`
 }
 
 // genCloser is the conditional close a real *session.Instance serves.
@@ -84,10 +89,21 @@ type genCloser interface {
 	CloseTabByIDIfGen(tabID, gen string) error
 }
 
+// tmuxNameCloser is the close path that carries the sandbox tmux session name
+// the daemon's durable record holds for an off-box tab. A restarted sandbox has
+// no roster row and no in-memory handle for the id; the name lets the close path
+// kill the surviving session by name rather than answering ErrTabGone for a tab
+// whose process is still alive.
+type tmuxNameCloser interface {
+	CloseTabByIDWithTmuxName(tabID, gen, tmuxName string) error
+}
+
 // TabClose closes the tab req.ID names through the same CloseTabByID the
 // daemon's own close path issues, so its broker teardown and stream ends fire
 // identically. A stale or empty id is a 404 through the shared ErrTabGone
-// mapping; an empty id fails validation first.
+// mapping; an empty id fails validation first. When the daemon's durable record
+// carries a sandbox tmux session name (req.TmuxName), the close path spends it
+// by name so a restarted sandbox can still kill a surviving session.
 func (hs *headlessServer) TabClose(req agentTabCloseRequest, resp *agentOKResponse) error {
 	if req.ID == "" {
 		return fmt.Errorf("a stable tab id is required")
@@ -97,7 +113,19 @@ func (hs *headlessServer) TabClose(req agentTabCloseRequest, resp *agentOKRespon
 		return err
 	}
 	closeErr := error(nil)
-	if req.Gen != "" {
+	if req.TmuxName != "" {
+		if tc, ok := tabs.(tmuxNameCloser); ok {
+			closeErr = tc.CloseTabByIDWithTmuxName(req.ID, req.Gen, req.TmuxName)
+		} else if req.Gen != "" {
+			gc, ok := tabs.(genCloser)
+			if !ok {
+				return fmt.Errorf("this agent-server cannot close a tab conditionally on its generation")
+			}
+			closeErr = gc.CloseTabByIDIfGen(req.ID, req.Gen)
+		} else {
+			closeErr = tabs.CloseTabByID(req.ID)
+		}
+	} else if req.Gen != "" {
 		gc, ok := tabs.(genCloser)
 		if !ok {
 			return fmt.Errorf("this agent-server cannot close a tab conditionally on its generation")

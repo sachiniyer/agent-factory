@@ -243,10 +243,50 @@ func (m *Manager) oweHostReconnect(repoID string, inst *session.Instance) {
 	m.startOwedReconnect(st)
 }
 
+// owePausedReconnect arms the reconnect sweep for a paused row whose durable
+// marker records a failed recovery (PausedData.ReconnectOwed): resume_cmd (or
+// an ssh probe) proved the host awake, the transport rebind failed, and the
+// durable marker was left over a reachable host whose client is nil. Such a row
+// is exactly the "no probe will ever retrigger" case reconnectOwed exists for,
+// but oweHostReconnect cannot serve it — HookRuntimeUnbound is false while the
+// pause marker is held, and the startup reattach returns ErrReattachIneligible
+// for paused rows, so nothing else arms it. A deliberate idle pause leaves
+// ReconnectOwed false, so this is a no-op for the rows the idle-pause feature
+// parks on purpose — waking every persisted-paused row at boot would defeat it.
+// A killed tombstone is excluded: MarkUserKilled does not clear the marker, and
+// FromInstanceData restores it, so a row the user killed can still arrive here on
+// a daemon restart. Arming the sweep would run resume_cmd on a host the user
+// explicitly killed — racing the tombstone's teardown retry — so the tombstone's
+// own teardown must settle the row instead.
+func (m *Manager) owePausedReconnect(repoID string, inst *session.Instance) {
+	snap := inst.PausedSnapshot()
+	if snap == nil || !snap.ReconnectOwed {
+		return
+	}
+	if inst.UserKilled() {
+		return
+	}
+	m.mu.Lock()
+	st := m.hostWakeStateLocked(repoID, inst)
+	st.reconnectOwed = true
+	m.mu.Unlock()
+	m.startOwedReconnect(st)
+}
+
 func (m *Manager) startOwedReconnect(st *hostWakeState) {
 	inst, repoID := st.instance, st.repoID
 	m.startHostWake(repoID, inst, hostWakeAutomatic, func(ctx context.Context) error {
 		if inst.IsPaused() {
+			// A kill that landed after the sweep was armed (or a killed
+			// tombstone the in-memory map still holds) must not run resume_cmd:
+			// it would revive the host the user killed before the tombstone's
+			// teardown settled it. compensateKilledResume only catches a
+			// mid-resume kill AFTER resume_cmd ran. Returning nil settles the
+			// attempt and clears the obligation, the same way a settled hook
+			// row does below.
+			if inst.UserKilled() {
+				return nil
+			}
 			return m.ensureRemoteAwake(repoID, inst)
 		}
 		if !inst.HookRuntimeUnbound() {

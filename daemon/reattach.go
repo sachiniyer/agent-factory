@@ -64,6 +64,19 @@ func (m *Manager) reattachRestoredRuntimes() {
 					// (#8339); no probe ever visits an unbound row to find out.
 					repoID, _ := splitDaemonInstanceKey(key)
 					m.oweHostReconnect(repoID, inst)
+				} else if errors.Is(err, session.ErrReattachIneligible) {
+					// A paused row is ineligible — its transport was cut
+					// deliberately and only an op-driven resume may rebuild it.
+					// But a marker left by a FAILED recovery (PausedData.
+					// ReconnectOwed) covers an awake host nothing will revisit: no
+					// probe runs on a paused row and an idle session never
+					// self-generates the wake op. The startup reattach cannot
+					// re-derive that obligation the way it does for an unbound row
+					// (HookRuntimeUnbound is false while paused), so re-arm the
+					// sweep from the durable flag. owePausedReconnect is a no-op for
+					// an ordinary idle pause and every non-hook ineligible row.
+					repoID, _ := splitDaemonInstanceKey(key)
+					m.owePausedReconnect(repoID, inst)
 				}
 			}(r.key, r.inst)
 		}

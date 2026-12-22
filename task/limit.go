@@ -755,14 +755,22 @@ var (
 	ordinalSuffix = regexp.MustCompile(`(?i)(\d{1,2})(st|nd|rd|th)`)
 )
 
-// parseCodexReset scans the detector-matched tail for Codex's reset phrase. It
-// prefers an absolute "try again at <ts>" timestamp (weekly
-// date+time or 5h time-only), then falls back to a relative "try again in
-// <duration>" countdown. Codex renders in local time with no timezone in the
-// banner, so absolute forms are interpreted in now's location. The returned
-// evidence is the matched reset phrase itself — identical whenever the banner
-// is re-read unchanged (#6765). Returns ok=false when neither form is found or
-// parses, so a reworded banner degrades to hit=true, hasResetTime=false.
+// parseCodexReset scans the banner's own message rows for Codex's reset
+// phrase. It bounds the scan to the banner's own rows (codexBannerMessage) so
+// post-banner prose — an agent reply, a user draft, a composer draft — that
+// happens to contain a "try again at/in <time>" phrase can never supply or
+// override this wall's reset, then picks the LEFTMOST parseable "try again
+// at/in" phrase within those rows. Neither form is preferred by precedence: a
+// relative countdown the banner actually carries is not overridden by an
+// absolute phrase that sits further down the same banner, and any matching
+// phrase outside the banner's own rows is rejected outright — the unbounded,
+// absolute-first scan this replaced once let post-banner prose hijack or
+// fabricate the reset time. Codex renders in local time with no timezone in
+// the banner, so absolute forms are interpreted in now's location. The
+// returned evidence is the matched reset phrase itself — identical whenever
+// the banner is re-read unchanged (#6765). Returns ok=false when neither
+// form is found or parses, so a reworded banner degrades to hit=true,
+// hasResetTime=false.
 func parseCodexReset(rowLead, content string, now time.Time) (time.Time, string, bool) {
 	reset, evidence, _, ok := codexResetParse(rowLead, content, now)
 	return reset, evidence, ok
@@ -770,16 +778,40 @@ func parseCodexReset(rowLead, content string, now time.Time) (time.Time, string,
 
 // codexResetParse is parseCodexReset plus whether the phrase carried an
 // explicit date — only the weekly "Jul 25th, 2026 5:55 PM" layout does.
-func codexResetParse(_ string, content string, now time.Time) (time.Time, string, bool, bool) {
-	if m := codexResetAt.FindStringSubmatch(content); m != nil {
-		if t, dated, ok := parseCodexAbsolute(strings.TrimSpace(m[1]), now); ok {
-			return t, strings.TrimSpace(m[0]), dated, true
-		}
+func codexResetParse(rowLead, content string, now time.Time) (time.Time, string, bool, bool) {
+	joined := codexBannerMessage(rowLead, content)
+	at := codexResetAt.FindStringSubmatchIndex(joined)
+	in := codexResetIn.FindStringSubmatchIndex(joined)
+	// Leftmost phrase within the banner's own rows wins. The prior parser
+	// tried the absolute form first over the whole capture; that let a
+	// post-banner "try again at 9am" override the banner's own relative
+	// countdown or fabricate a reset from a no-reset banner. Once the scan
+	// is bounded to the banner's own rows, leftmost is the principled pick,
+	// and a phrase that fails to parse degrades to no reset rather than
+	// borrowing a later phrase's clock.
+	var m []int
+	absolute := false
+	switch {
+	case at == nil && in == nil:
+		return time.Time{}, "", false, false
+	case at == nil:
+		m = in
+	case in == nil:
+		m, absolute = at, true
+	case at[0] <= in[0]:
+		m, absolute = at, true
+	default:
+		m = in
 	}
-	if m := codexResetIn.FindStringSubmatch(content); m != nil {
-		if d, ok := parseRelativeDuration(m[1]); ok {
-			return now.Add(d), strings.TrimSpace(m[0]), false, true
+	phrase := strings.TrimSpace(joined[m[0]:m[1]])
+	if absolute {
+		if t, dated, ok := parseCodexAbsolute(strings.TrimSpace(joined[m[2]:m[3]]), now); ok {
+			return t, phrase, dated, true
 		}
+		return time.Time{}, "", false, false
+	}
+	if d, ok := parseRelativeDuration(joined[m[2]:m[3]]); ok {
+		return now.Add(d), phrase, false, true
 	}
 	return time.Time{}, "", false, false
 }

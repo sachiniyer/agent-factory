@@ -359,3 +359,38 @@ func TestWokenHostRebuildYieldsToAnotherOperation(t *testing.T) {
 	defer inst.mu.RUnlock()
 	assert.NotNil(t, inst.remoteClient)
 }
+
+// The failed-rebuild half of rebuildWokenTransport: the host answered ssh (so
+// it is awake) but the transport rebind failed. The durable marker stays (it is
+// what keeps the half-rebuilt row from reading as never-provisioned), and the
+// failure must stamp ReconnectOwed so the daemon's reconnect sweep drives the
+// retry — the in-memory reconnectOwed settleHostWake arms is lost on a daemon
+// restart, and the startup reattach refuses paused rows.
+func TestWokenHostRebuildFailureStampsReconnectOwed(t *testing.T) {
+	shrinkHostWakeWait(t)
+	fx := newPauseFixture(t, "exit 0", "exit 0")
+	inst, sp := wokenProvisionInstance(t, fx)
+	// The rebuild's rebind must fail: the tunnel cannot be re-established.
+	sp.startTunnelFn = func(string) (*AgentServerEndpoint, error) {
+		return nil, errors.New("the tunnel could not be re-established")
+	}
+
+	var persisted []InstanceData
+	persist := func(i *Instance) error { persisted = append(persisted, i.ToInstanceData()); return nil }
+
+	err := inst.WakeUnreachableHost(t.Context(), persist, nil)
+	require.Error(t, err)
+	assert.True(t, inst.IsPaused(), "the marker stays behind the failed rebuild")
+
+	snap := inst.PausedSnapshot()
+	require.NotNil(t, snap)
+	assert.True(t, snap.ReconnectOwed, "a failed rebind over an awake host stamps the durable flag")
+	assert.Equal(t, "reconnecting to a host that was paused or stopped outside af", snap.Reason)
+
+	require.Len(t, persisted, 2, "the marker persisted before and after the failed rebind")
+	require.NotNil(t, persisted[0].Paused)
+	assert.False(t, persisted[0].Paused.ReconnectOwed, "the marker is stamped only on the failure branch")
+	last := persisted[1].Paused
+	require.NotNil(t, last)
+	assert.True(t, last.ReconnectOwed, "the reconnect-owed flag is durable")
+}

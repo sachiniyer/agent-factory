@@ -383,6 +383,20 @@ type home struct {
 	// The pane bindings can restore immediately, but a pane focus target is only
 	// focusable after the first non-fallback relayout has rebuilt the ring.
 	pendingTUIViewFocus *config.TUIStateFocus
+	// pendingTUIRestoreState holds the persisted TUI view state loaded at launch
+	// when the cold-start snapshot fetch hard-failed (snapshotUnavailable). The
+	// store is empty in that window, so applying the saved panes immediately
+	// would resolve zero of them, seed the persistence baseline from that
+	// degraded empty capture, and leave the auto-open latch open — so the first
+	// successful snapshot poll's reconcile would later overwrite the user's saved
+	// multi-pane layout with a single auto-opened pane (and a quit during the
+	// outage would flush an empty capture over it). Instead the restore is
+	// deferred: applyPendingTUIRestore re-runs applyTUIViewState once the first
+	// successful snapshot reconcile populates the instances the saved panes
+	// reference, and the persist/flush gates below refuse to write while it is
+	// set, so the saved layout survives a transient daemon outage (the outage
+	// screen's "Previous sessions are retained" promise).
+	pendingTUIRestoreState *config.TUIRepoViewState
 
 	// interactive is the two-mode keyboard switch (#1089 PR 2, RFC §2.3).
 	// Nav mode (false): the host owns the keyboard — focus ring, verbs,
