@@ -2,6 +2,7 @@ package app
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -72,25 +73,42 @@ func (m *home) handleAnsweredQuestionsLoaded(msg answeredQuestionsLoadedMsg) (te
 	if m.state != stateDefault || !m.questionLoadStillCurrent(msg.target) {
 		return m, nil
 	}
-	entries := answeredEntries(msg.resp.Questions, msg.target.title)
+	entries, total := answeredEntries(msg.resp, answeredQuestionsRequest(msg.target))
 	if len(entries) == 0 {
 		return m, m.handleNotice(fmt.Errorf("session '%s' has no answered questions", msg.target.title))
 	}
-	m.answeredOverlay = overlay.NewAnsweredOverlay(msg.target.title, msg.resp.Total, entries)
+	m.answeredOverlay = overlay.NewAnsweredOverlay(msg.target.title, total, entries)
 	m.layoutAnsweredOverlay()
 	m.state = stateAnsweredQuestions
 	return m, nil
 }
 
-// answeredEntries maps the daemon's views onto the overlay's entries, keeping
-// only answered questions the session asked the human — the daemon already
-// filtered them; this guards an older daemon that ignores the new fields.
-func answeredEntries(views []daemon.QuestionView, asker string) []overlay.AnsweredEntry {
-	out := make([]overlay.AnsweredEntry, 0, len(views))
-	for _, q := range views {
-		if q.From != asker || q.To != askHuman || q.Answer == nil {
+// answeredEntries maps the daemon's views onto the overlay's entries and
+// returns them with the total to show. The daemon already applied req; this
+// applies it again so a daemon that predates the from/since/limit/order fields,
+// and ignores them, still gets the same list (Codex on #8666): only answered
+// questions this session asked the human, none older than the session (a
+// killed session's reused title must not inherit them), newest first, cut to
+// the limit. Such a daemon sends no total (0), so the count is taken before
+// the cut; a current one's total is kept.
+func answeredEntries(resp daemon.ListQuestionsResponse, req daemon.ListQuestionsRequest) ([]overlay.AnsweredEntry, int) {
+	views := make([]daemon.QuestionView, 0, len(resp.Questions))
+	for _, q := range resp.Questions {
+		if q.From != req.From || q.To != askHuman || q.Answer == nil || q.CreatedAt.Before(req.Since) {
 			continue
 		}
+		views = append(views, q)
+	}
+	slices.SortStableFunc(views, func(a, b daemon.QuestionView) int { return b.CreatedAt.Compare(a.CreatedAt) })
+	total := resp.Total
+	if total == 0 {
+		total = len(views)
+	}
+	if req.Limit > 0 && len(views) > req.Limit {
+		views = views[:req.Limit]
+	}
+	out := make([]overlay.AnsweredEntry, 0, len(views))
+	for _, q := range views {
 		out = append(out, overlay.AnsweredEntry{
 			Summary:  questionViewSummary(q),
 			Question: q.Question,
@@ -100,7 +118,7 @@ func answeredEntries(views []daemon.QuestionView, asker string) []overlay.Answer
 			At:       q.Answer.CreatedAt,
 		})
 	}
-	return out
+	return out, total
 }
 
 // questionViewSummary is the header chip, else the question's first line.

@@ -15,6 +15,7 @@ import (
 func answeredQuestion(id, from string, at time.Time) daemon.QuestionView {
 	q := openQuestion(id, from, false, true)
 	q.State = daemon.QuestionStateAnswered
+	q.CreatedAt = at
 	q.Answer = &daemon.AnswerView{ID: id + "-a", From: askHuman, CreatedAt: at, Choices: []string{"Postgres"}}
 	return q
 }
@@ -33,8 +34,8 @@ func TestAnsweredQuestionsListsTheSessionsHistory(t *testing.T) {
 	stubAskSeams(t, func(req daemon.ListQuestionsRequest) (daemon.ListQuestionsResponse, error) {
 		listed = req
 		return daemon.ListQuestionsResponse{Total: 72, Questions: []daemon.QuestionView{
-			answeredQuestion("q-2", "worker", now),
-			answeredQuestion("q-1", "worker", now.Add(-time.Hour)),
+			answeredQuestion("q-2", "worker", now.Add(2*time.Second)),
+			answeredQuestion("q-1", "worker", now.Add(time.Second)),
 		}}, nil
 	}, nil, nil)
 
@@ -78,20 +79,37 @@ func TestAnsweredQuestionsNoneIsANotice(t *testing.T) {
 	require.Equal(t, "session 'worker' has no answered questions", statusNoticeText(h))
 }
 
-// An older daemon ignores the filter fields; the TUI still shows only the
-// session's own answered questions to human.
-func TestAnsweredEntriesKeepOnlyTheAskersAnsweredQuestionsToHuman(t *testing.T) {
-	now := time.Now()
-	other := answeredQuestion("q-3", "other", now)
-	toPeer := answeredQuestion("q-4", "worker", now)
+// An older daemon ignores the filter fields and sends no total: the TUI applies
+// them itself (Codex on #8666) — only the session's own answered questions to
+// human, none older than the session, newest first, cut to the limit, with the
+// total counted before the cut.
+func TestAnsweredEntriesApplyTheFilterForAnOlderDaemon(t *testing.T) {
+	born := time.Now().Truncate(time.Second)
+	req := daemon.ListQuestionsRequest{From: "worker", Since: born, Limit: 2, Order: daemon.QuestionOrderNewest}
+	other := answeredQuestion("q-3", "other", born.Add(time.Minute))
+	toPeer := answeredQuestion("q-4", "worker", born.Add(time.Minute))
 	toPeer.To = "reviewer"
-	got := answeredEntries([]daemon.QuestionView{
-		answeredQuestion("q-1", "worker", now), other, toPeer, openQuestion("q-5", "worker", false, false),
-	}, "worker")
-	require.Len(t, got, 1)
-	assert.Equal(t, "Which DB?", got[0].Summary)
+	reused := answeredQuestion("q-0", "worker", born.Add(-time.Hour)) // the title's previous holder
+	oldest := answeredQuestion("q-1", "worker", born)
+	oldest.Header = "First"
+	middle := answeredQuestion("q-2", "worker", born.Add(time.Minute))
+	middle.Header = "Second"
+	newest := answeredQuestion("q-5", "worker", born.Add(2*time.Minute))
+	newest.Header = "Third"
+	// Oldest first, as an older daemon returns them.
+	got, total := answeredEntries(daemon.ListQuestionsResponse{Questions: []daemon.QuestionView{
+		reused, oldest, other, toPeer, middle, openQuestion("q-6", "worker", false, false), newest,
+	}}, req)
+	assert.Equal(t, 3, total, "the count is taken before the limit")
+	require.Len(t, got, 2)
+	assert.Equal(t, "Third", got[0].Summary, "newest first")
+	assert.Equal(t, "Second", got[1].Summary)
 	assert.Equal(t, []string{"Postgres"}, got[0].Choices)
 	assert.Equal(t, askHuman, got[0].By)
+
+	// A current daemon's total is kept.
+	_, total = answeredEntries(daemon.ListQuestionsResponse{Total: 40, Questions: []daemon.QuestionView{newest}}, req)
+	assert.Equal(t, 40, total)
 }
 
 func TestAnsweredQuestionsLoadIsFencedBySelection(t *testing.T) {

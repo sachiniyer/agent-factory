@@ -111,3 +111,51 @@ func TestAnsweredOverlayClickTogglesTheEntry(t *testing.T) {
 	assert.Equal(t, 1, a.Cursor())
 	assert.Equal(t, 1, a.Expanded())
 }
+
+// An expanded entry taller than the box scrolls (Codex on #8666): at 80x24 a
+// 25-line question with a long free-text answer is readable to its last line,
+// down past the end moves on to the next entry, and up scrolls back first.
+func TestAnsweredOverlayScrollsATallExpandedEntry(t *testing.T) {
+	at := time.Date(2026, 12, 17, 9, 30, 0, 0, time.UTC)
+	var q []string
+	for i := 1; i <= 25; i++ {
+		q = append(q, fmt.Sprintf("Question line %d.", i))
+	}
+	entries := []AnsweredEntry{
+		{Summary: "Tall", Question: strings.Join(q, "\n"), Text: strings.Repeat("long answer ", 30) + "END-OF-ANSWER", By: "human", At: at},
+		{Summary: "Next", Question: "Short?", Choices: []string{"Postgres"}, By: "human", At: at.Add(-time.Hour)},
+	}
+	a := NewAnsweredOverlay("worker", 2, entries)
+	a.SetLocation(time.UTC)
+	a.SetWidth(60)
+	a.SetMaxSize(80, 24)
+	a.HandleKeyPress(tea.KeyMsg{Type: tea.KeyEnter})
+	out := renderedText(a.Render())
+	assert.Contains(t, out, "Question line 1.")
+	assert.NotContains(t, out, "Answered by human", "the tail is below the box at first")
+	assert.Contains(t, out, "↑/↓ scroll")
+
+	for range 100 {
+		if strings.Contains(renderedText(a.Render()), "Answered by human · 2026-12-17 09:30") {
+			break
+		}
+		a.HandleKeyPress(tea.KeyMsg{Type: tea.KeyDown})
+	}
+	out = renderedText(a.Render())
+	assert.Contains(t, out, "END-OF-ANSWER")
+	assert.Contains(t, out, "Answered by human · 2026-12-17 09:30", "scrolling reaches the entry's last line")
+	assert.Equal(t, 0, a.Cursor(), "scrolling stays on the expanded entry")
+
+	a.HandleKeyPress(tea.KeyMsg{Type: tea.KeyDown})
+	a.Render()
+	assert.Equal(t, 1, a.Cursor(), "down past the end moves to the next entry")
+
+	a.HandleKeyPress(tea.KeyMsg{Type: tea.KeyUp})
+	a.Render()
+	assert.Equal(t, 0, a.Cursor())
+	a.HandleKeyPress(tea.KeyMsg{Type: tea.KeyPgDown})
+	a.Render()
+	a.HandleKeyPress(tea.KeyMsg{Type: tea.KeyUp})
+	a.Render()
+	assert.Equal(t, 0, a.Cursor(), "up scrolls the detail back before it leaves the entry")
+}

@@ -61,6 +61,13 @@ type AnsweredOverlay struct {
 	// rowLines maps a content line of the last render to the entry it heads,
 	// so RegisterZones lays click targets over exactly what is on screen.
 	rowLines map[int]int
+	// scroll is how many lines the expanded entry under the cursor is scrolled
+	// down, for a detail taller than the box (Codex on #8666); overflow is how
+	// far it can scroll, measured by the last render, and page that render's
+	// body height.
+	scroll   int
+	overflow int
+	page     int
 }
 
 // NewAnsweredOverlay opens the list on its newest entry, every entry
@@ -80,15 +87,33 @@ func (a *AnsweredOverlay) SetLocation(loc *time.Location) { a.loc = loc }
 func (a *AnsweredOverlay) HandleKeyPress(msg tea.KeyMsg) bool {
 	switch msg.String() {
 	case "up", "k":
-		a.move(-1)
+		if a.scrolling() && a.scroll > 0 {
+			a.scroll--
+		} else {
+			a.move(-1)
+		}
 	case "down", "j":
-		a.move(1)
+		if a.scrolling() && a.scroll < a.overflow {
+			a.scroll++
+		} else {
+			a.move(1)
+		}
+	case "pgup":
+		if a.scrolling() {
+			a.scroll = max(a.scroll-max(a.page-1, 1), 0)
+		}
+	case "pgdown":
+		if a.scrolling() {
+			a.scroll = min(a.scroll+max(a.page-1, 1), a.overflow)
+		}
 	case "enter", " ", "space":
 		a.Toggle(a.cursor)
 	case "right", "l":
-		a.expanded = a.cursor
+		if a.expanded != a.cursor {
+			a.expanded, a.scroll = a.cursor, 0
+		}
 	case "left", "h":
-		a.expanded = -1
+		a.expanded, a.scroll = -1, 0
 	case "esc", "ctrl+c", "q":
 		a.closed = true
 		return true
@@ -99,7 +124,14 @@ func (a *AnsweredOverlay) HandleKeyPress(msg tea.KeyMsg) bool {
 func (a *AnsweredOverlay) move(delta int) {
 	if next := a.cursor + delta; next >= 0 && next < len(a.entries) {
 		a.cursor = next
+		a.scroll = 0
 	}
+}
+
+// scrolling reports whether the cursor's entry is expanded and taller than
+// the box, so up/down scroll its detail before they move between entries.
+func (a *AnsweredOverlay) scrolling() bool {
+	return a.expanded == a.cursor && a.overflow > 0
 }
 
 // Toggle moves the cursor to entry idx and expands it, or collapses it when it
@@ -109,6 +141,7 @@ func (a *AnsweredOverlay) Toggle(idx int) {
 		return
 	}
 	a.cursor = idx
+	a.scroll = 0
 	if a.expanded == idx {
 		a.expanded = -1
 	} else {
@@ -197,8 +230,12 @@ func (a *AnsweredOverlay) hint(width int) string {
 	if a.expanded == a.cursor {
 		verb = "collapse"
 	}
+	move := "↑/↓ select"
+	if a.scrolling() {
+		move = "↑/↓ scroll"
+	}
 	for _, c := range []string{
-		"↑/↓ select · enter " + verb + " · esc close",
+		move + " · enter " + verb + " · esc close",
 		"enter " + verb + " · esc close",
 	} {
 		if layout.Cells(c) <= width {
@@ -258,10 +295,19 @@ func (a *AnsweredOverlay) Render() string {
 		avail = max(text.H-fixed, 1)
 	}
 	start := 0
+	a.page, a.overflow = avail, 0
+	if a.expanded == a.cursor {
+		a.overflow = max(cursorBottom-cursorTop-avail, 0)
+	}
+	a.scroll = min(max(a.scroll, 0), a.overflow)
 	if len(body) > avail {
 		// The smallest start that shows the cursor entry whole, but never past
-		// its head: a detail taller than the box is cut at the bottom.
+		// its head. A detail taller than the box starts at its head and scrolls
+		// down by a.scroll, so all of it can be read.
 		start = max(min(cursorBottom-avail, cursorTop), 0)
+		if a.overflow > 0 {
+			start = cursorTop + a.scroll
+		}
 	}
 	end := min(start+avail, len(body))
 
