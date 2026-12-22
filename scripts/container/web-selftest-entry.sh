@@ -49,6 +49,15 @@ MOCK3=/work/mock-repo-3
 # A real git repo that is deliberately given NO sessions and NO tasks, so it is a
 # project ONLY once registered (#2456): the add/delete-registered-empty selftest.
 MOCK_EMPTY=/work/mock-repo-empty
+# A repo seeded with ONE session that is then ARCHIVED, leaving the repo
+# archived-only (no live session, no task, no registration) — exactly the
+# post-#1735-delete condition. A deep link (#/session/<id>) to its archived
+# session must hold the visit through the websocket-onopen resync (#6178/#6209/#7057),
+# not be silently dropped by reconcileProject's archived-only demotion +
+# applySessions' scope-drop. Named distinctly ("shelved-archonly") so no substring
+# collides with another session the row() filter matches by name.
+MOCK_ARCH=/work/mock-repo-archived
+SESSION_ARCH=shelved-archonly
 # The Add-project directory picker's browse tree (#2788). A deliberate shape:
 # TWO levels to descend through, a real git checkout to select at the bottom, a
 # plain directory beside it that must stay navigable-but-not-a-target, and a
@@ -246,7 +255,7 @@ cat >"$HOME_DIR/config.json" <<EOF
 EOF
 
 # --- mock project repos (never real repos) ----------------------------------
-for repo in "$MOCK" "$MOCK2" "$MOCK3" "$MOCK_EMPTY"; do
+for repo in "$MOCK" "$MOCK2" "$MOCK3" "$MOCK_EMPTY" "$MOCK_ARCH"; do
     if [ ! -d "$repo" ]; then
         mkdir -p "$repo"
         (
@@ -453,6 +462,7 @@ cleanup() {
     "$BIN" sessions kill "$SESSION_DEAD" >/dev/null 2>&1 || true
     "$BIN" sessions kill "$SESSION_ORDER" >/dev/null 2>&1 || true
     "$BIN" sessions kill "$SESSION_GEOM" >/dev/null 2>&1 || true
+    "$BIN" sessions kill "$SESSION_ARCH" >/dev/null 2>&1 || true
     # Sweep hook-provisioned sessions the named list cannot know: the serial
     # create test submits through the modal, so if an assertion fails the row
     # outlives its test and its detached agent-server contaminates every later
@@ -791,6 +801,20 @@ if ! "$BIN" sessions get "$SESSION_WEB_SHELVED" | grep -q shelvedweb; then
     exit 1
 fi
 
+# --- a fully-archived-only repo (#6178/#6209/#7057 deep-link visit) ------------
+# Create one session in MOCK_ARCH and archive it, leaving the repo with NO live
+# session, NO task, and NO registration — the post-#1735-delete condition a deep
+# link (#/session/<id>) to its archived session must hold through the resync.
+echo ">>> creating archived-only-repo session $SESSION_ARCH (#6178/#6209/#7057 visit) ..."
+"$BIN" sessions create --repo "$MOCK_ARCH" --name "$SESSION_ARCH" --program claude >/dev/null
+for i in $(seq 1 30); do
+    if "$BIN" sessions get "$SESSION_ARCH" >/dev/null 2>&1; then
+        break
+    fi
+    sleep 1
+done
+"$BIN" sessions archive "$SESSION_ARCH" --repo "$MOCK_ARCH" >/dev/null
+
 # --- the mirror-path (#1806/#1811) session -----------------------------------
 # One web tab targeting a SUBDIRECTORY document with sibling / parent-relative /
 # absolute assets.
@@ -980,6 +1004,7 @@ export AF_WEB_SESSION_C="$SESSION_C"
 export AF_WEB_SESSION_WEB="$SESSION_WEB"
 export AF_WEB_SESSION_WEB_RESTORED="$SESSION_WEB_RESTORED"
 export AF_WEB_SESSION_WEB_SHELVED="$SESSION_WEB_SHELVED"
+export AF_WEB_SESSION_ARCH_ONLY="$SESSION_ARCH"
 export AF_WEB_READY_MARKER="$READY_MARKER"
 export AF_WEB_TASK_NAME="$SEEDED_TASK"
 export AF_WEB_TASK_CRON="$FIXTURE_CRON"
