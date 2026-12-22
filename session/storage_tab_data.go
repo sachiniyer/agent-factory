@@ -114,10 +114,21 @@ type TabCleanupData struct {
 }
 
 // RemoteTabCleanupData names an off-box tab whose close the sandbox has not
-// confirmed. The stable id is the whole handle — the sandbox addresses its tabs
-// by it — and Gen pins the incarnation, so a retry can never close a later tab
-// that reused the id.
+// confirmed. The stable id is the whole handle while the sandbox instance that
+// knows it stays alive — the sandbox addresses its tabs by it — and Gen pins the
+// incarnation, so a retry can never close a later tab that reused the id. But the
+// headless sandbox agent-server never persists tab/roster/cleanup state, so a
+// restart (crash, OOM, or the upgrade SIGKILL) erases the in-memory teardown
+// handle while the workspace's tmux server and the surviving session live on;
+// TmuxName carries the sandbox tmux session name the daemon already knows so a
+// restarted sandbox can still kill the survivor by name, and "no record of the
+// id" no longer implies "gone".
 type RemoteTabCleanupData struct {
 	TabID string `json:"tab_id"`
 	Gen   string `json:"gen,omitempty"`
+	// TmuxName is the sandbox-side tmux session name for this off-box tab, as the
+	// sandbox reported it at create (the daemon records it on the tab row as
+	// SandboxTmux). Spent by name when a restarted sandbox has no roster row and
+	// no in-memory handle for the id — the exact state a restart leaves.
+	TmuxName string `json:"tmux_name,omitempty"`
 }

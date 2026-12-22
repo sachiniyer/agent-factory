@@ -247,7 +247,8 @@ var sensitiveJSONKeys = map[string]bool{
 	"runtime_cleanup": true,
 	// tmux_name and session_name mirror the typed-path redaction
 	// (redactInstanceData drops TmuxName, Worktree.SessionName,
-	// Tabs[].TmuxName, and PendingTabCleanup[].TmuxName): each carries the
+	// Tabs[].TmuxName, PendingTabCleanup[].TmuxName, and
+	// PendingRemoteTabClose[].TmuxName): each carries the
 	// free-text session title. Without them the fallback path leaked titles
 	// the typed path already scrubs, including the nested tabs[].tmux_name
 	// and worktree.session_name the recursive walk below reaches (#1680).
