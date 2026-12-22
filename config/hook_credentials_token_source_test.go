@@ -150,3 +150,14 @@ func TestPushTokenSourceSetPerProject(t *testing.T) {
 	assert.Equal(t, PushTokenFileSetting, setting)
 	assert.Equal(t, "/etc/af/token", value)
 }
+
+func TestPushTokenSourceConfiguredAnywhere(t *testing.T) {
+	_, _, project := registeredTestProject(t)
+	assert.False(t, PushTokenSourceConfiguredAnywhere(&Config{}), "no source anywhere")
+	assert.True(t, PushTokenSourceConfiguredAnywhere(&Config{HookCredentials: HookCredentialsConfig{PushTokenFile: "/etc/af/t"}}),
+		"a global source counts")
+	writePersonalConfig(t, project.ID, "[hook_credentials]\npush_token_command = \"print-token\"\n")
+	assert.True(t, PushTokenSourceConfiguredAnywhere(&Config{}), "a project's personal source counts")
+	writePersonalConfig(t, project.ID, "[hook_credentials\n")
+	assert.True(t, PushTokenSourceConfiguredAnywhere(&Config{}), "an unreadable personal file can't rule a source out")
+}

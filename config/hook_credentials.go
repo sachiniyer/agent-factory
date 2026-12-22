@@ -139,3 +139,36 @@ func validatePushTokenFileLeaf(_ string, value string) error {
 	}
 	return nil
 }
+
+// PushTokenSourceConfiguredAnywhere reports whether any layer af can see names
+// a push token source: the given global table, or any registered project's
+// personal file (#8655). It answers the question a credential request asks
+// when its session can't be tied to a project config at request time: lending
+// the daemon's own login is safe only while NO source is configured, because
+// the source the operator named might be the one this session's project
+// resolves to. A registry or personal file that can't be read counts as
+// configured — the caller can't rule a source out.
+func PushTokenSourceConfiguredAnywhere(global *Config) bool {
+	if global != nil {
+		if _, _, ok := global.HookCredentials.PushTokenSource(); ok {
+			return true
+		}
+	}
+	projects, err := ListProjects()
+	if err != nil {
+		return true
+	}
+	for _, p := range projects {
+		personal, err := LoadProjectConfig(p.ID)
+		if err != nil {
+			return true
+		}
+		if personal == nil {
+			continue
+		}
+		if _, _, ok := personal.HookCredentials.PushTokenSource(); ok {
+			return true
+		}
+	}
+	return false
+}
