@@ -44,9 +44,12 @@ import (
 //     W7.8 changes no af-initiated push (the owner's answer to the plan's Q4). An
 //     explicit `archive --push` and the agent's own pushes are answered.
 //
-// The token itself comes from the daemon box (internal/pushcred): its own
-// GH_TOKEN-family variables, else `gh auth token`, with gh located on absolute
-// PATH entries only. It is held in memory for at most a minute and never logged.
+// The token itself comes from the session's project's configured token source
+// when one resolves (hook_credentials.push_token_file / push_token_command,
+// #8655, push_credential_token_source.go) — and then ONLY from it. With none,
+// it comes from the daemon box (internal/pushcred): its own GH_TOKEN-family
+// variables, else `gh auth token`, with gh located on absolute PATH entries
+// only, held in memory for at most a minute. Neither is ever logged.
 
 // GitCredentialRequest is the git credential-protocol request the in-sandbox
 // helper relays: the three fields git sends with credential.useHttpPath.
@@ -139,14 +142,11 @@ type pushAsk struct {
 // meant to stop. A LAST liveness check follows, and only then is the answer
 // logged, so the audit line records what was actually sent.
 func (m *Manager) pushCredentialFor(ctx context.Context, ask pushAsk) (string, error) {
-	origin, _, err := m.authorizePushCredential(ctx, ask)
+	origin, pass, err := m.authorizePushCredential(ctx, ask)
 	if err != nil {
 		return "", err
 	}
-	token, err := m.pushCreds.token(ctx, origin)
-	if errors.Is(err, pushcred.ErrNoLogin) {
-		return "", sandboxRefusal(refusePushNoLogin)
-	}
+	token, err := m.pushTokenFor(ctx, ask.owner, pass.inst.Path, origin)
 	if err != nil {
 		return "", err
 	}
@@ -332,7 +332,12 @@ var repoConfigFor = func(ctx context.Context, root string) (*config.ResolvedConf
 	if err != nil {
 		return nil, err
 	}
-	return config.ResolveConfigForRepoContext(ctx, repo)
+	// Strict: which credential a project is lent, and whether it is lent one,
+	// need the project's COMPLETE personal policy. The ordinary resolve turns
+	// an unreadable registry into "no personal layer", which would drop a
+	// project's narrow token source (lending the daemon's login) or its
+	// push = false (review on #8662).
+	return config.ResolveConfigForRepoContextStrict(ctx, repo)
 }
 
 // hookPushLicenceAttempts is how many times the hook push-licence probe asks
@@ -381,6 +386,18 @@ func hookPushLicenceForRoot(ctx context.Context, root string) bool {
 	if strings.TrimSpace(root) == "" {
 		return false
 	}
+	resolved, attempts, err := resolvePushProjectConfig(ctx, root)
+	if err == nil {
+		return resolved != nil && resolved.HookCredentials.Push
+	}
+	log.WarningLog.Printf("hook push credential: could not resolve the project config for %q to confirm its push licence after %d attempts — refusing until it can be read: %v", root, attempts, err)
+	return false
+}
+
+// resolvePushProjectConfig is the bounded, retried repo-config resolve every
+// push-credential read of a project's config shares: the hook licence and the
+// token source (#8655). It returns the attempts it made, for the caller's log.
+func resolvePushProjectConfig(ctx context.Context, root string) (*config.ResolvedConfig, int, error) {
 	attempts := hookPushLicenceAttempts
 	if attempts < 1 {
 		attempts = 1
@@ -392,12 +409,11 @@ func hookPushLicenceForRoot(ctx context.Context, root string) bool {
 		}
 		resolved, err := repoConfigFor(ctx, root)
 		if err == nil {
-			return resolved != nil && resolved.HookCredentials.Push
+			return resolved, attempt, nil
 		}
 		lastErr = err
 	}
-	log.WarningLog.Printf("hook push credential: could not resolve the project config for %q to confirm its push licence after %d attempts — refusing until it can be read: %v", root, attempts, lastErr)
-	return false
+	return nil, attempts, lastErr
 }
 
 // hookPushLicensed is hookPushLicenceForRoot for the session's own repository:
@@ -497,10 +513,7 @@ func (m *Manager) pushCredentialForProvision(ctx context.Context, owner, cloneUR
 	if inst != nil && m.pushCreds.autoPushFenced(inst.ID, ref) {
 		return "", sandboxRefusal(refusePushAutoPreserve)
 	}
-	token, err := m.pushCreds.token(ctx, origin)
-	if errors.Is(err, pushcred.ErrNoLogin) {
-		return "", sandboxRefusal(refusePushNoLogin)
-	}
+	token, err := m.pushTokenFor(ctx, owner, licenceRoot, origin)
 	if err != nil {
 		return "", err
 	}

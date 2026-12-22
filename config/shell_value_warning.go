@@ -40,6 +40,7 @@ import (
 // to warn from a real loader. `default_program` is deliberately absent — it is
 // enum-validated to a bare agent name, so it cannot carry a command.
 var warnedShellValueKeys = []string{
+	"hook_credentials.push_token_command",
 	"move_cmd",
 	"on_archive_command",
 	"post_worktree_commands",
@@ -169,6 +170,7 @@ func warnGlobalShellValues(config *Config, prettyConfigPath string) {
 	values.add("on_archive_command", config.OnArchiveCommand)
 	values.add("move_cmd", config.MoveCmd)
 	values.add("sandbox.ssh", config.SandboxSSH)
+	values.add("hook_credentials.push_token_command", config.HookCredentials.PushTokenCommand)
 	values.warnExecSeparator(prettyConfigPath)
 }
 

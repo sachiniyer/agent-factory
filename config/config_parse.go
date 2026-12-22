@@ -294,6 +294,9 @@ func validateConfig(config *Config, prettyConfigPath string, warnShellValues boo
 	if err := validateAccountHandoff(config.AccountHandoff); err != nil {
 		return nil, fmt.Errorf("Config issue in %s: %w", prettyConfigPath, err)
 	}
+	if err := validateHookCredentials(config.HookCredentials); err != nil {
+		return nil, fmt.Errorf("Config issue in %s: %w", prettyConfigPath, err)
+	}
 
 	sanitizeLimitPatterns(config)
 	sanitizeHosts(config)

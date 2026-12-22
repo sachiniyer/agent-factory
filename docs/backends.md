@@ -2034,8 +2034,84 @@ host the daemon's `GH_HOST` names. An ssh origin keeps using the host's own ssh 
 
 Not covered yet: cloning a private repository through the helper on a listed host
 (the af callback comes up after the clone, so the host still needs read access of
-its own — a `provision_cmd` hook sandbox's clone *is* covered; see below), ssh
-origins, and a repository-scoped token source.
+its own — a `provision_cmd` hook sandbox's clone *is* covered; see below) and ssh
+origins. To lend a narrower token than the daemon machine's login, see
+[Token source for lent push credentials](#token-source-for-lent-push-credentials).
+
+## Token source for lent push credentials
+
+By default, push credentials lend the daemon machine's own GitHub login, and `gh`
+in the sandbox carries all of it. To lend a narrower token instead, for example a
+fine-grained token scoped to one repository, name a **token source** in the
+machine-local config. Use one of:
+
+```bash
+# A file holding the token on one line.
+af config set hook_credentials.push_token_file /home/me/.config/af/widgets-token
+# Or a command that prints the token on one line.
+af config set hook_credentials.push_token_command 'pass show github/widgets-token'
+
+# Per project. The project's source replaces the global one for that project.
+af config set --project /path/to/repo hook_credentials.push_token_file /home/me/.config/af/widgets-token
+```
+
+The rules:
+
+- **Only the source.** When a source resolves for a session's project, every
+  credential af lends that session uses only that token: the provision-time
+  clone (and the clone or fetch of a restore, a re-provision and a
+  `workspace_seed` adopt), `git push`, and `gh`. This holds on every placement
+  that lends push credentials: a `provision_cmd` hook sandbox, a listed host
+  and the `sandbox.ssh` target. The source does not turn anything on.
+  `hook_credentials.push` (or a host's `push_credentials`) is still the opt-in,
+  and with no source set nothing changes.
+- **Fails closed.** If the source can't be used, the request is refused with
+  the setting's name and the reason, and af never falls back to the daemon's
+  own login. Refused cases: the file is missing, is not a regular file (a
+  symlink is refused), is not owned by the daemon's user, or is readable or
+  writable by group or others; the command can't start, exits non-zero or
+  takes longer than 10 seconds; the value is empty, more than one line, or not
+  a single printable token. On a provision this fails the create or restore
+  instead of cloning unauthenticated.
+- **Read at every request.** Nothing is cached, so a rotated file or a
+  changed, added or removed setting takes effect on the next request with no
+  restart. A request that races a config edit is refused rather than answered
+  with the source the edit replaced.
+- **The file** must be named by an absolute path, and must be a regular file
+  owned by the daemon's user, mode `0600` or stricter. This is the same rule
+  af applies to its operator env file.
+- **The command** runs on the daemon machine with `sh -c`, like `move_cmd` and
+  `on_archive_command`. It runs from `/`, in the daemon's environment, with an
+  empty stdin, and its whole process group is killed at the 10-second
+  timeout. Only the first 4 KiB of its stdout is kept, and its stderr is
+  discarded, never logged or shown.
+- **One source per file.** Setting both `push_token_file` and
+  `push_token_command` in the same file is a load error. Across files, a
+  project's source wins whole: a project that sets a command doesn't inherit
+  the global file. A blank value means not set, so a project whose own
+  leaf is blank still uses the global source, never the daemon's login. To
+  clear one, set it to `''` (or `af config unset --project <path> <key>` for
+  a project).
+- **Never checked in.** Like the rest of `[hook_credentials]`, a value in a
+  repository's `.agent-factory` config is a load error.
+- **When af can't tell which project.** If a session's project config can't
+  be read at the request, af lends the daemon's login only while no source is
+  configured anywhere, globally or for any project. Otherwise it refuses,
+  because the source you named may be that session's.
+
+The token itself is held only in the daemon's memory for the request. It is
+never put in an argument, a file on the sandbox, a log or an error, and git's
+output from a failed clone or fetch is scrubbed of it. `af config get --repo
+<path> hook_credentials.push_token_file` (or `push_token_command`) shows the
+source a project resolves to. `af doctor` lists the global source and each
+project's own, and warns about a token file the daemon would refuse. Neither
+ever shows a token, and `af doctor` doesn't print a command's text. An `af
+bug-report` bundle replaces `push_token_command`'s whole value with a
+redaction marker.
+
+Docker sandboxes are never lent push credentials, so a token source doesn't
+apply to them. A Docker session authenticates with whatever its image,
+`docker.run_args` or `session_env_passthrough` give it.
 
 ## Push credentials (provision_cmd hook sandboxes)
 

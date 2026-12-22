@@ -256,7 +256,9 @@ func (w *sandboxWorkspace) configureGit(timeout time.Duration) error {
 // remote, persists value-free GitHub credentials, and — on a restore — fetches
 // the archived branch as a local ref.
 func (w *sandboxWorkspace) cloneWorkspace(cloneTimeout, shortTimeout time.Duration) error {
-	w.provisionCredential()
+	if err := w.provisionCredential(); err != nil {
+		return err
+	}
 	clone := gitCloneCommand(w.spec.CloneURL, w.WorkspacePath(), false)
 	if w.cloneCredential != "" {
 		// The clone predates the repo config the persist step writes, so its
@@ -272,8 +274,7 @@ func (w *sandboxWorkspace) cloneWorkspace(cloneTimeout, shortTimeout time.Durati
 				" " + strings.TrimPrefix(clone, "git ")
 		}
 	}
-	script, stdin := w.credentialedGitScript(clone)
-	out, err := w.shell.Run(cloneTimeout, script, stdin, true)
+	out, err := w.runCredentialedGit(cloneTimeout, clone)
 	if err != nil {
 		return fmt.Errorf("cloning %q on the remote failed (is git installed, and the URL reachable from the remote host?): %s: %w",
 			w.spec.CloneURL, strings.TrimSpace(string(out)), err)
@@ -320,8 +321,7 @@ func (w *sandboxWorkspace) fetchRestoreBranch(branch string, timeout time.Durati
 			"else git -C %[1]s fetch --update-head-ok origin %[2]s && if git -C %[1]s rev-parse -q --verify HEAD >/dev/null; then git -C %[1]s checkout -q --detach && git -C %[1]s reset -q --hard; fi; "+
 			"fi",
 		ws, refspec)
-	script, stdin := w.credentialedGitScript(script)
-	out, err := w.shell.Run(timeout, script, stdin, true)
+	out, err := w.runCredentialedGit(timeout, script)
 	if err != nil {
 		return fmt.Errorf("restoring archived branch %q on the remote failed (was it pushed to origin?): %s: %w",
 			branch, strings.TrimSpace(string(out)), err)
