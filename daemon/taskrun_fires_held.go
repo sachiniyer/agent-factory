@@ -129,7 +129,7 @@ func (m *Manager) lostRowSettles(repoID string, row *session.InstanceData) bool 
 	m.mu.Lock()
 	inst := m.instances[daemonInstanceKey(repoID, row.Title)]
 	m.mu.Unlock()
-	if inst == nil || !stableIDMatchesForDaemon(inst.ID, row.ID) {
+	if inst == nil || !stableIDCompatible(inst.ID, row.ID) {
 		return false
 	}
 	view := inst.LifecycleView()

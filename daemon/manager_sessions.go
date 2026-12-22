@@ -474,7 +474,7 @@ func (m *Manager) killSessionRequestedBy(req KillSessionRequest, requester strin
 	}
 
 	m.mu.Lock()
-	// An empty targetID is a wildcard under stableIDMatchesForDaemon — a
+	// An empty targetID is a wildcard under stableIDCompatible — a
 	// ghost kill of a legacy no-id record must not untrack whatever live
 	// same-key entry a racing title-reuse just tracked. Mirror the
 	// --forget-record guard (#8286 review P3-2): current==nil covers the

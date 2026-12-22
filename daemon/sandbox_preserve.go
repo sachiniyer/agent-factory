@@ -278,7 +278,7 @@ func requireDurableSandboxBranch(repoID string, instance *session.Instance) erro
 	// Titles are reused — an archived name can be reclaimed — so a stored row
 	// belonging to a different instance says nothing about whether this
 	// sandbox's branch is durable.
-	if !stableIDMatchesForDaemon(rec.ID, instance.ID) {
+	if !stableIDCompatible(rec.ID, instance.ID) {
 		return fmt.Errorf(
 			"cannot replace the sandbox for %q: the stored record under that title belongs to a "+
 				"different session (stored ID %q, current ID %q), so af cannot confirm this sandbox's "+
@@ -328,7 +328,7 @@ func findPersistedInstance(repoID, title, instanceID string) (*session.InstanceD
 		if data[i].Title != title {
 			continue
 		}
-		if stableIDMatchesForDaemon(data[i].ID, instanceID) {
+		if stableIDCompatible(data[i].ID, instanceID) {
 			return &data[i], nil
 		}
 		if foreign == nil {

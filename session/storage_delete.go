@@ -88,7 +88,9 @@ func stableIDMatches(recordID, expectedID string) bool {
 	// gone" report (#8396 follow-up to #8389/#8396). A non-empty caller ID
 	// remains legacy-compatible and matches a same-titled empty-ID row, so
 	// a live kill may still reclaim a row that lost its durable ID during
-	// a pre-backfill lifetime.
+	// a pre-backfill lifetime. Deliberately stricter than daemon's
+	// stableIDCompatible, where an empty expected ID is a wildcard — the
+	// two are NOT interchangeable.
 	if expectedID == "" {
 		return recordID == ""
 	}

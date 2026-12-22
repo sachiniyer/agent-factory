@@ -433,7 +433,7 @@ func (m *Manager) markGhostCleanupStalled(key, stableID string) {
 
 func (m *Manager) clearGhostCleanupStall(key, stableID string) {
 	m.mu.Lock()
-	if current, ok := m.ghostCleanupStalls[key]; ok && stableIDMatchesForDaemon(current, stableID) {
+	if current, ok := m.ghostCleanupStalls[key]; ok && stableIDCompatible(current, stableID) {
 		delete(m.ghostCleanupStalls, key)
 	}
 	m.mu.Unlock()
