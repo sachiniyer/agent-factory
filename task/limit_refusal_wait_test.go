@@ -82,9 +82,13 @@ func writeWeeklyRefusal(t *testing.T, path string, recordedAt, resetsAt time.Tim
 // retires and the wait sends past the banner.
 func TestWaitForReadyCarriesFreshRefusalIntoThePark(t *testing.T) {
 	defer setWaitForReadyTimingForTest(2*time.Second, time.Millisecond)()
-	defer setWaitLimitForTest(NewLimitDetector(nil), time.Now)()
+	// A fixed clock (#8556, #8634): the banner names "Dec 16", and a dated
+	// reset still ahead is a live wall, so reading it against the real clock
+	// would flip this test every year in the week before Dec 16. Two days
+	// past that date the banner's own reset is spent, as the test intends.
+	now := time.Date(2026, 12, 18, 10, 0, 0, 0, time.UTC)
+	defer setWaitLimitForTest(NewLimitDetector(nil), func() time.Time { return now })()
 
-	now := time.Now().Truncate(time.Second)
 	spentReset := now.Add(-10 * time.Minute)
 	attempt := now.Add(-time.Minute)
 	sighting := NewLimitDetector(nil).Sight(refusalWaitPane, "claude", now)

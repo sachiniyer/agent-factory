@@ -158,14 +158,6 @@ func bindingAgainst(socketPath string, paths []string) (socketBinding, string) {
 	return socketBindingElsewhere, strings.Join(paths, ", ")
 }
 
-// sameSocketPath reports whether two absolute socket paths certainly name the
-// same socket (see canonicalSocketPath and sameSocketDir).
-func sameSocketPath(a, b string) bool {
-	ca, okA := canonicalSocketPath(a)
-	cb, okB := canonicalSocketPath(b)
-	return (okA && okB && ca.path == cb.path) || sameSocketDir(a, b)
-}
-
 // sameSocketDir reports whether two paths have the same last component in
 // directories that both exist and are the same directory: a bind mount, say,
 // which no spelling reveals. os.Stat lets the kernel walk each spelling,

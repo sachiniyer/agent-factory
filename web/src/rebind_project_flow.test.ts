@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { runInNewContext } from "node:vm";
 import ts from "typescript";
+import { isArchived } from "./status.js";
 
 // Drives index.ts's real openRebindProject / followConfirmedRebind /
 // commitRegisteredProjects in a sandbox, the same extract-and-run harness
@@ -97,6 +98,12 @@ function harness(initial: { registeredProjects: Project[]; selectedProject: stri
     },
     loadProjectChoice: () => persisted,
     projectRoots: (projects: Project[]) => projects.map(p => p.root),
+    // commitRegisteredProjects reads the deep-link visit tracker and isArchived
+    // (parallel to applySessions) so an active archived-only visit is held by the
+    // same reconcile it now joins — neither is exercised by this flow, but both
+    // must exist on the sandbox so the real handler runs unmodified.
+    visitId: null,
+    isArchived,
     // The real reconcile's shape: keep current if valid, else persisted, else none.
     reconcileProject: (_s: unknown, _t: unknown, saved: string | null, current: string | null, roots: string[]) =>
       current && roots.includes(current) ? current : saved && roots.includes(saved) ? saved : null,

@@ -13,7 +13,7 @@ import {
   withKind,
   type StatusFilter,
 } from "./filter.js";
-import { operatorKind, type OperatorKind } from "./status.js";
+import { isArchived, operatorKind, type OperatorKind } from "./status.js";
 import { Liveness, type SessionData } from "./types.js";
 
 // Pins the deep-link filter-reveal fix in resolveRoute() (web/src/index.ts).
@@ -144,10 +144,14 @@ function stage(initial: Partial<StoreState> = {}): Stage {
     parseProjectRoute,
     withKind,
     operatorKind,
+    isArchived,
     defaultFilter,
     persistFilter,
     // resolveRoute reads/writes this module-level flag.
     resolvingRoute: false,
+    // resolveRoute reads/writes this module-level visit tracker (a deep link to an
+    // archived session sets it; applySessions, extracted elsewhere, consumes it).
+    visitId: null,
     // navigate()/snapshot() are all resolveRoute touches; the filter assertions
     // don't depend on the ordering ticket, so a stub is sufficient.
     createSelectionIntent: { navigate() {}, snapshot() { return 0; } },

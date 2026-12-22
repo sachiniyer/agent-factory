@@ -200,3 +200,42 @@ func claudeRecordText(message any) string {
 	}
 	return b.String()
 }
+
+// ParseClaudeTurnLine reports whether one Claude transcript JSONL line is a
+// SUCCESSFUL assistant turn — a reply the provider actually served — and its
+// own timestamp (#8634). A turn served after the refusal that printed a
+// usage-limit banner proves the wall ended early (an in-pane /login to
+// another account, a plan upgrade, a provider reset), whatever date the
+// banner still on screen names.
+//
+// The match is structural, like ParseClaudeLimitRecordLine: type
+// "assistant", a message whose role is "assistant" and whose model is a
+// real one — Claude stamps the refusals and other errors it writes itself
+// "<synthetic>" — and no apiError or isApiErrorMessage marker. A user turn
+// or tool result quoting an assistant record's shape is a different record
+// type and never matches. ok is false for every other line, and for a turn
+// whose timestamp cannot be read: it cannot be ordered against a refusal.
+func ParseClaudeTurnLine(line []byte) (time.Time, bool) {
+	if !bytes.Contains(line, []byte(`"assistant"`)) {
+		return time.Time{}, false
+	}
+	var rec struct {
+		Type              string          `json:"type"`
+		Timestamp         string          `json:"timestamp"`
+		APIError          json.RawMessage `json:"apiError"`
+		IsAPIErrorMessage bool            `json:"isApiErrorMessage"`
+		Message           struct {
+			Role  string `json:"role"`
+			Model string `json:"model"`
+		} `json:"message"`
+	}
+	if err := json.Unmarshal(line, &rec); err != nil {
+		return time.Time{}, false
+	}
+	if rec.Type != "assistant" || rec.Message.Role != "assistant" ||
+		rec.Message.Model == "" || rec.Message.Model == "<synthetic>" ||
+		rec.IsAPIErrorMessage || (len(rec.APIError) > 0 && string(rec.APIError) != "null") {
+		return time.Time{}, false
+	}
+	return claudeRecordTime(rec.Timestamp)
+}
