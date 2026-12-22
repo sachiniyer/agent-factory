@@ -622,7 +622,8 @@ func TestMailPump_AnsweringAQuestionDoesNotReviveADismissedFlag(t *testing.T) {
 // CI on 6c3606f6: the pump's goroutine outlived the status tick that started
 // it and raced tests restoring the package clock. A pass is now started only
 // when one is owed, is a daemon-owned background mutation that shutdown
-// joins, and is refused once shutdown has closed admission.
+// joins, and is refused once shutdown has closed admission. Synchronized
+// with channels, never sleeps (Codex and review on #8660).
 func TestStartMailPump_OnlyWhenOwedAndJoinedByShutdown(t *testing.T) {
 	f := newMailFixture(t)
 	p := stubPump(t, f)
@@ -634,14 +635,37 @@ func TestStartMailPump_OnlyWhenOwedAndJoinedByShutdown(t *testing.T) {
 	f.mgr.startMailPump()
 	assert.False(t, f.mgr.mailPumpBusy.Load(), "no task mail, no pump goroutine")
 
-	// Task mail: a pass is owed, runs in the background, and shutdown's join
-	// waits for it — after the join it has finished and typed its line.
+	// Task mail: the pass starts, and its send signals then blocks.
+	entered, release := make(chan struct{}), make(chan struct{})
+	inner := mailPumpSend
+	mailPumpSend = func(m *Manager, req SendPromptRequest, guard func(*session.Instance, string) error) (session.PromptDeliveryStatus, error) {
+		close(entered)
+		<-release
+		return inner(m, req, guard)
+	}
 	f.taskMail(t, "me", "work")
 	require.True(t, f.mgr.taskMailPumpOwed())
 	f.mgr.startMailPump()
-	f.mgr.stopAndWaitBackgroundMutationsForShutdown()
-	assert.False(t, f.mgr.mailPumpBusy.Load(), "the join waited the pass out")
-	assert.Len(t, p.sends, 1)
+	<-entered
+
+	f.mgr.backgroundMutationMu.Lock()
+	stop := f.mgr.backgroundMutationStop
+	f.mgr.backgroundMutationMu.Unlock()
+	require.NotNil(t, stop, "the pass was admitted as a background mutation")
+	joined := make(chan struct{})
+	go func() { f.mgr.stopAndWaitBackgroundMutationsForShutdown(); close(joined) }()
+	// Shutdown closes stop and only then waits; with the send still blocked,
+	// it cannot have returned.
+	<-stop
+	select {
+	case <-joined:
+		t.Fatal("shutdown returned while the pump pass was mid-send")
+	default:
+	}
+	close(release)
+	<-joined
+	assert.Len(t, p.sends, 1, "the joined pass finished its one send")
+	assert.False(t, f.mgr.mailPumpBusy.Load())
 
 	// After shutdown closed admission, new task mail starts nothing.
 	f.taskMail(t, "me", "late")
@@ -650,15 +674,43 @@ func TestStartMailPump_OnlyWhenOwedAndJoinedByShutdown(t *testing.T) {
 	assert.Len(t, p.sends, 1)
 }
 
+// A pass whose stop has already closed stands down before its first session
+// and types nothing.
+func TestMailPump_StopClosedFirstTypesNothing(t *testing.T) {
+	f := newMailFixture(t)
+	p := stubPump(t, f)
+	f.me.SetStatusForTest(session.Ready)
+	m := f.taskMail(t, "me", "work")
+	stop := make(chan struct{})
+	close(stop)
+
+	f.mgr.pumpTaskMailUntil(stop)
+	assert.Empty(t, p.sends)
+	assert.NotContains(t, f.message(t, m.ID).NudgedAt, "me", "nothing was marked either")
+}
+
 // A pump-raised needs-you keeps a pass owed after its mail is handled, so the
-// pass that clears it still runs.
+// pass that clears it still runs. The state is built the way it happens:
+// delivered task mail, overdue, flagged by the pump, then handled.
 func TestTaskMailPumpOwed_WhileItsFlagIsUp(t *testing.T) {
 	f := newMailFixture(t)
 	stubPump(t, f)
-	_, err := f.me.SetOwnedAttention("unread", session.AttentionOriginTaskMail, time.Now())
+	setTaskMailAttentionAfter(t, 0)
+	f.me.SetStatusForTest(session.Ready)
+	status, _, _, _, err := f.mgr.deliverPromptWithOutcome(f.mailReq("me", "work"))
 	require.NoError(t, err)
-	assert.True(t, f.mgr.taskMailPumpOwed())
+	require.Equal(t, TaskStatusMailed, status)
+
+	f.mgr.pumpTaskMail() // nudges, and with a zero window flags at once
+	require.NotNil(t, f.me.Attention())
+	require.Equal(t, session.AttentionOriginTaskMail, f.me.Attention().Origin)
+
+	var check CheckMailResponse
+	require.NoError(t, f.cs.checkMail(context.Background(), CheckMailRequest{SessionID: f.me.ID}, &check))
+	require.Len(t, check.Messages, 1)
+	assert.True(t, f.mgr.taskMailPumpOwed(), "the flag keeps a pass owed after the mail is handled")
+
 	f.mgr.pumpTaskMail()
-	assert.Nil(t, f.me.Attention(), "no flagged mail left: the pass clears it")
+	assert.Nil(t, f.me.Attention(), "the pass clears it")
 	assert.False(t, f.mgr.taskMailPumpOwed())
 }
