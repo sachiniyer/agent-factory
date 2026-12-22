@@ -90,6 +90,16 @@ func (s *Sidebar) CollapseSection() {
 				break
 			}
 		}
+		// Settle the exemption change leaving a pinned archived row for the
+		// header re-exempts (the cursor no longer rests on the pin), so the
+		// collapse rebuild below would re-insert the stale store binding above
+		// the header, shift the header's flat index, and — rebuildVisibleItems
+		// keeps the old index — leave the cursor on the re-inserted live row
+		// for afterCursorMove to commit. Mirroring ClickHeaderKind, rebuild
+		// with the cursor on the header and record the signature WITHOUT
+		// clearing the pin, so the collapse rebuild keeps the cursor on the
+		// header the user is collapsing onto.
+		s.settleHeaderClickExemption()
 	}
 	for i, sec := range s.sections {
 		if sec.Kind == sel.Kind {

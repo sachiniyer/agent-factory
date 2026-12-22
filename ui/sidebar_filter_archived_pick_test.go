@@ -528,3 +528,49 @@ func TestRailFilterArchivedHeaderClickTogglesFolder(t *testing.T) {
 	assert.False(t, s.sections[1].Expanded,
 		"clicking the Archived header toggles the folder, not a stale live row")
 }
+
+// TestRailFilterArchivedHeaderKeyboardCollapseTogglesFolder pins the Codex P2
+// review on this PR: with the cursor on a pinned archived row and the stale
+// store binding's state filtered out (kept off the rail by railExempt's
+// pinned-cursor suppression), pressing h/← (CollapseSection) moves the cursor
+// onto the Archived header and collapses the folder. Moving off the pin
+// re-exempts the stale binding, so rebuildVisibleItems re-inserts its row
+// above the header, shifting the header's flat index; the rebuild retains the
+// old index, leaving the cursor on the re-inserted live row, and
+// afterCursorMove commits that row as the selection — so the keypress selects
+// the stale binding instead of leaving the cursor on the collapsed Archived
+// header. Unlike the repaired ClickHeaderKind path, the keyboard path in
+// sidebar_section.go never preserves the header across this exemption-changing
+// rebuild. Settle the exemption change while preserving the header (and the pin
+// that keeps the folder populated) before the collapse rebuild, mirroring
+// ClickHeaderKind.
+func TestRailFilterArchivedHeaderKeyboardCollapseTogglesFolder(t *testing.T) {
+	s := NewSidebar(store.NewProjection())
+	live := archTestInstance(t, "live", session.Ready)
+	stale := archTestInstance(t, "stale", session.Ready) // the bound live row, flipped into the hidden Working state
+	pick := archTestInstance(t, "pick", session.Archived)
+	addTestInstance(s, live)
+	addTestInstance(s, stale)
+	addTestInstance(s, pick)
+	s.SetSize(40, 40)
+
+	s.SelectInstance(stale) // cursor + store binding on the live row that will be hidden
+	s.SetRailStatesShown(onlyHide(tree.RailStateWorking))
+	stale.SetStatusForTest(session.Running) // Working off: stale stays only via its selection exemption
+	s.SelectInstance(pick)                  // cursor on the pinned archived row; railPin=pick
+	require.Same(t, pick, s.GetSelectedInstance(), "precondition: the cursor rests on the pinned archived row")
+	require.Contains(t, railRowTitles(s), "pick")
+	require.NotContains(t, railRowTitles(s), "stale",
+		"precondition: the stale binding is suppressed while the cursor is on the pin")
+	require.True(t, s.sections[1].Expanded, "precondition: the Archived folder is expanded for the pinned row")
+
+	// h/← collapses the Archived folder and leaves the cursor on its header
+	// rather than drifting onto the re-exempted stale binding and selecting it.
+	s.CollapseSection()
+
+	assert.False(t, s.sections[1].Expanded,
+		"collapsing the Archived folder folds it, not a stale live row")
+	sel := s.rawSelection()
+	assert.True(t, sel.IsHeader && sel.Kind == SectionArchived,
+		"the cursor rests on the collapsed Archived header, not the re-exempted stale binding")
+}
