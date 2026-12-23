@@ -132,9 +132,6 @@ func startInstancePollLoop(manager *Manager, pollInterval time.Duration, stopCh 
 			// Handle stop before ticker.
 			select {
 			case <-stopCh:
-				// A clean stop writes every flip still deferred, so only a
-				// crash can leave one unwritten (#6976).
-				manager.flushDeferredFlips(true)
 				return
 			case <-manager.pollReloadCh:
 				// daemon_poll_interval changed via ApplyConfig (#2480): reset the

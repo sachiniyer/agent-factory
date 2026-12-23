@@ -55,8 +55,8 @@ func (m *Manager) persistPollChangeWithIdleEvidence(
 	// or the scheduler settles a wall it never answered (#6972, Codex).
 	wallChanged := instance.LimitWallUnpersisted()
 	// A liveness change is durable too, unless it is a plain running↔ready
-	// flip on a row deferrableFlip admits: that is decided under the locks
-	// below, against the re-read projection (#6976).
+	// flip statusOnlyFlip admits: that is decided under the locks below,
+	// against the re-read projection (#6976).
 	otherDurable := resetChanged || evidenceChanged || settlementCheckpoint || conversationNeedsWrite(instance) || obsChanged || wallChanged
 	publishChanged := livenessChanged || otherDurable || projectionChanged
 	if !publishChanged {
@@ -103,8 +103,7 @@ func (m *Manager) persistPollChangeWithIdleEvidence(
 		repoStartLock.Unlock()
 		return
 	}
-	key := daemonInstanceKey(repoID, instance.Title)
-	durableChanged := otherDurable || (livenessChanged && !deferrableFlip(before, data))
+	durableChanged := otherDurable || (livenessChanged && !statusOnlyFlip(before, data))
 	var err error
 	if durableChanged {
 		err = persistInstanceData(repoID, data)
@@ -113,16 +112,11 @@ func (m *Manager) persistPollChangeWithIdleEvidence(
 		if err == nil {
 			instance.MarkAccountLimitObservationsPersisted(data.AccountLimitObservations)
 			instance.MarkLimitWallPersisted(data.LastLimitWall)
-			// The row just written carries any flip deferred before it.
-			m.deferredFlips.clear(key, instance)
 		}
 	} else {
 		rowLock.Unlock()
-		if livenessChanged {
-			// Published below as always; written by flushDeferredFlips.
-			m.deferredFlips.note(repoID, key, instance)
-		}
 	}
+	key := daemonInstanceKey(repoID, instance.Title)
 	testHookPollBeforeSettlementRecord()
 	switch {
 	case err == nil && durableChanged:
