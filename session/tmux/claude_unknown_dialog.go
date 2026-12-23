@@ -25,7 +25,8 @@ var claudeDialogFooterHint = regexp.MustCompile(`^[^\s?]+ to [a-z]+( [a-z]+){0,2
 // modes: ❯ or > for a prompt, ! for bash and # for memory.
 var claudeComposerPromptGlyphs = []string{"❯", ">", "!", "#"}
 
-// claudeUnknownDialogMaxTitle bounds the dialog title a refusal names.
+// claudeUnknownDialogMaxTitle bounds, in runes, the dialog title a refusal
+// names.
 const claudeUnknownDialogMaxTitle = 80
 
 // claudeUnknownDialogOf reports a Claude Code dialog that no reader knows, by
@@ -115,8 +116,8 @@ func claudeUnknownDialogOf(screen visibleText) (title string, held bool) {
 			break
 		}
 	}
-	if len(title) > claudeUnknownDialogMaxTitle {
-		title = title[:claudeUnknownDialogMaxTitle] + "…"
+	if runes := []rune(title); len(runes) > claudeUnknownDialogMaxTitle {
+		title = string(runes[:claudeUnknownDialogMaxTitle]) + "…"
 	}
 	return title, true
 }

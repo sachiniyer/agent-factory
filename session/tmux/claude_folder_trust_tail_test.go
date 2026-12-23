@@ -93,9 +93,10 @@ func TestCheckAndHandleTrustPrompt_FolderTrustTailAmongOtherRowsStaysClear(t *te
 
 // Another picker's rows over a picker footer at the bottom of the pane, with no
 // composer anywhere, are no folder-trust dialog, and the folder-trust readers
-// leave them alone as before. Since #8801 they hold all the same, without a
-// key and under the generic subject: they are a dialog af does not know, and
-// the create's prompt and Enter would choose its preselected row.
+// leave them alone as before. Since #8801 they hold all the same while af
+// launches the agent, without a key and under the generic subject: they are a
+// dialog af does not know, and the create's prompt and Enter would choose its
+// preselected row. On a live session they read clear, as before.
 func TestCheckAndHandleTrustPrompt_FolderTrustTailUnderAnotherPickerHoldsAsUnknown(t *testing.T) {
 	for _, tt := range []struct{ name, content string }{
 		{"another picker's row in the block", "❯ Resume previous conversation\n  No, exit\n\nEnter to\nconfirm · Esc\nto cancel"},
@@ -105,8 +106,12 @@ func TestCheckAndHandleTrustPrompt_FolderTrustTailUnderAnotherPickerHoldsAsUnkno
 			screen := claudeScreenOf(tt.content)
 			require.Equal(t, claudeFolderTrustNone, claudeFolderTrustDialogOf(screen), "no folder-trust reader takes it")
 			require.Equal(t, DialogHoldOther, claudeDialogHoldKind(screen))
-			handled, cmds := pollStaticPane(t, tt.content, 4)
+			handled, cmds := pollLaunchFrames(t, 4, tt.content)
 			require.True(t, handled, "%s", tt.content)
+			require.Empty(t, sentKeystrokes(cmds))
+			// On a pane af did not launch it reads clear, as on master.
+			handled, cmds = pollStaticPane(t, tt.content, 4)
+			require.False(t, handled, "%s", tt.content)
 			require.Empty(t, sentKeystrokes(cmds))
 		})
 	}

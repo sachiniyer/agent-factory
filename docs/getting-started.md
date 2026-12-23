@@ -98,6 +98,17 @@ On a fresh project the sidebar has no sessions. From here:
    folder and its repository", or "Trust this repository?" from 2.1.353). That
    yes covers the repository, including anything added to it later, and
    Claude Code remembers it, so later sessions there are not asked again.
+   With `af`'s default Claude command, which runs it with
+   `--dangerously-skip-permissions`, Claude Code then starts the MCP servers
+   the repository's `.mcp.json` declares without asking about them (measured
+   on 2.1.328, 2.1.341 and 2.1.357), so trust only repositories whose
+   `.mcp.json` you would run.
+
+   If Claude Code shows a screen `af` does not recognise while a session
+   starts, `af` types nothing into it: the create fails and names it, and you
+   can answer it once by starting `claude` in the repository yourself. A menu
+   or question the agent shows later, while it works, is yours to answer as
+   before.
 3. Press **`↵`** (Enter) to **interact** with the selected agent right in the
    pane, or **`o`** to **attach** full-screen. From an in-pane interaction,
    **`ctrl+]`** returns you to navigation mode; from a full-screen attach,

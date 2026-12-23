@@ -1,11 +1,60 @@
 package tmux
 
 import (
+	"errors"
+	"os/exec"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
+	"github.com/sachiniyer/agent-factory/cmd/cmd_test"
 	"github.com/stretchr/testify/require"
 )
+
+// pollLaunchFrames polls a pane af launched, whose launch gate is open as
+// Start leaves it, showing frames in turn, one per poll and the last one
+// thereafter.
+func pollLaunchFrames(t *testing.T, polls int, frames ...string) (handled bool, cmds []string) {
+	t.Helper()
+	advance := setClaudeTrustClock(t)
+	var mu sync.Mutex
+	shown := 0
+	cmdExec := cmd_test.MockCmdExec{
+		RunFunc: func(c *exec.Cmd) error {
+			mu.Lock()
+			defer mu.Unlock()
+			cmds = append(cmds, strings.Join(c.Args, " "))
+			return nil
+		},
+		OutputFunc: func(c *exec.Cmd) ([]byte, error) {
+			if strings.Contains(strings.Join(c.Args, " "), "display-message") {
+				return []byte("0 0 0"), nil
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			return []byte(frames[min(shown, len(frames)-1)]), nil
+		},
+	}
+	session := newTmuxSession(toTmuxName("launch", ""), ProgramClaude, NewMockPtyFactory(t), cmdExec)
+	session.claudeTrust.launching = true
+	for i := 0; i < polls; i++ {
+		advance(time.Second)
+		handled = session.CheckAndHandleTrustPrompt()
+		mu.Lock()
+		shown++
+		mu.Unlock()
+	}
+	return handled, cmds
+}
+
+// requireLaunchHold is requireRemnantHold on a pane af launched.
+func requireLaunchHold(t *testing.T, name, content string) {
+	t.Helper()
+	handled, cmds := pollLaunchFrames(t, 4, content)
+	require.True(t, handled, "%s: the pane shows a launch dialog and read clear:\n%s", name, visibleTextOf(content))
+	require.Empty(t, sentKeystrokes(cmds), "%s: a hold sends no key; got %v", name, cmds)
+}
 
 // #8801: every launch dialog af answers or holds, as Claude Code 2.1.341 and
 // 2.1.357 paint it. Both builds paint every footer in lower case, and the
@@ -58,7 +107,7 @@ func TestIssue8801CutOffNewFormsHold(t *testing.T) {
 		names = append(names, build+"_mcp_server_dialog_30_columns.ansi", build+"_mcp_multi_server_dialog_30_columns.ansi")
 	}
 	for _, name := range names {
-		requireRemnantHold(t, name, readTrustFixture(t, name))
+		requireLaunchHold(t, name, readTrustFixture(t, name))
 	}
 }
 
@@ -84,10 +133,10 @@ const unknownDialog = "───────────────────
 	" ❯ Keep it private\n   Share it\n\n" +
 	" enter to confirm · esc to cancel\n"
 
-// TestIssue8801UnknownDialogHolds pins the general rule: a picker footer at
-// the bottom of the pane under an option block with the ❯ cursor holds,
-// without a key, under the generic subject — whatever the dialog says, and
-// whatever case its footer is in.
+// TestIssue8801UnknownDialogHolds pins the general rule: while af launches the
+// agent, a picker footer at the bottom of the pane under an option block with
+// the ❯ cursor holds, without a key, under the generic subject — whatever the
+// dialog says, and whatever case its footer is in.
 func TestIssue8801UnknownDialogHolds(t *testing.T) {
 	for name, content := range map[string]string{
 		"the dialog":                     unknownDialog,
@@ -103,10 +152,31 @@ func TestIssue8801UnknownDialogHolds(t *testing.T) {
 			require.Equal(t, "Choose how this project shares its history?", title)
 		}
 		require.Equal(t, DialogHoldOther, claudeDialogHoldKind(screen), name)
-		handled, cmds := pollStaticPane(t, content, 4)
+		handled, cmds := pollLaunchFrames(t, 4, content)
 		require.True(t, handled, name)
 		require.Empty(t, sentKeystrokes(cmds), "%s: af does not know the options, so it sends no key", name)
 	}
+}
+
+// The same shape on a live session is the agent's own question, or a menu the
+// user opened (/model, /config): the rule leaves it to every path that already
+// handles a live pane, as on master. A pane af did not launch — adopted after
+// a daemon restart — has no launch gate, and a launched pane closes its gate
+// once the agent's input box has been drawn last on it.
+func TestIssue8801UnknownDialogOnALiveSessionStaysClear(t *testing.T) {
+	handled, cmds := pollStaticPane(t, unknownDialog, 4)
+	require.False(t, handled, "a pane af did not launch")
+	require.Empty(t, sentKeystrokes(cmds))
+
+	composer := readTrustFixture(t, "claude_2_1_328_idle_composer_80x24.ansi")
+	require.True(t, claudeComposerIsLast(claudeScreenOf(composer)), "the fixture is the agent at its input box")
+	handled, cmds = pollLaunchFrames(t, 4, composer, unknownDialog)
+	require.False(t, handled, "a launched pane that has shown its input box")
+	require.Empty(t, sentKeystrokes(cmds))
+
+	// Before the input box, the same pane holds.
+	handled, _ = pollLaunchFrames(t, 4, unknownDialog)
+	require.True(t, handled)
 }
 
 // The rule leaves alone what is not a live picker: the ordinary input box,
@@ -149,4 +219,113 @@ func TestIssue8801FootersCanonical(t *testing.T) {
 	} {
 		require.Equal(t, content, claudeFootersCanonical(content), name)
 	}
+}
+
+// The title a refusal names is cut by runes, never inside a character.
+func TestIssue8801UnknownDialogTitleIsCutByRunes(t *testing.T) {
+	long := strings.Repeat("é", claudeUnknownDialogMaxTitle+5)
+	content := " " + long + "\n\n ❯ Keep it private\n   Share it\n\n enter to confirm · esc to cancel\n"
+	title, held := claudeUnknownDialogOf(claudeScreenOf(content))
+	require.True(t, held)
+	require.Equal(t, strings.Repeat("é", claudeUnknownDialogMaxTitle)+"…", title)
+}
+
+// liveQuestion is Claude Code's multiple-choice question as the #8807 review
+// quotes its footer. It is built, not captured: the real one needs a model
+// turn, so a login. /model and /config are real 2.1.357 captures, taken in a
+// trusted throwaway repository by typing the command at the input box.
+const liveQuestion = "  Which file should I change first?\n\n" +
+	"  ❯ 1. config.go\n    2. main.go\n    3. Type something.\n\n" +
+	"  Enter to select · ↑/↓ to navigate · Esc to cancel\n"
+
+// TestIssue8801LiveMenusAreNeitherHeldNorFlagged pins the #8807 decision: the
+// general rule acts only while a session starts. A live session showing the
+// agent's multiple-choice question, /model or /config gets no hold from it, no
+// hold kind on record (so nothing for attention to flag), and no key — the
+// same as on master. Live is a launched pane that has shown its input box, or
+// a pane af did not launch at all.
+func TestIssue8801LiveMenusAreNeitherHeldNorFlagged(t *testing.T) {
+	composer := readTrustFixture(t, "claude_2_1_357_idle_composer_100x30.ansi")
+	require.True(t, claudeComposerIsLast(claudeScreenOf(composer)), "the fixture is the agent at its input box")
+	model := readTrustFixture(t, "claude_2_1_357_live_model.ansi")
+	_, modelShape := claudeUnknownDialogOf(claudeScreenOf(model))
+	require.False(t, modelShape, "the /model menu's footer has a hint the rule does not read as a picker's")
+	for name, screen := range map[string]string{
+		"the multiple-choice question": liveQuestion,
+		"/model":                       model,
+		"/config":                      readTrustFixture(t, "claude_2_1_357_live_config.ansi"),
+		"an unknown picker":            unknownDialog,
+	} {
+		handled, cmds := pollLaunchFrames(t, 4, composer, screen)
+		require.False(t, handled, "%s after the input box", name)
+		require.Empty(t, sentKeystrokes(cmds), name)
+
+		handled, cmds = pollStaticPane(t, screen, 4)
+		require.False(t, handled, "%s on a pane af did not launch", name)
+		require.Empty(t, sentKeystrokes(cmds), name)
+	}
+	// Nothing on record either: the recorder only times a hold.
+	session := newTmuxSession(toTmuxName("live", ""), ProgramClaude, NewMockPtyFactory(t), cmd_test.MockCmdExec{
+		RunFunc: func(*exec.Cmd) error { return nil },
+		OutputFunc: func(c *exec.Cmd) ([]byte, error) {
+			if strings.Contains(strings.Join(c.Args, " "), "display-message") {
+				return []byte("0 0 0"), nil
+			}
+			return []byte(liveQuestion), nil
+		},
+	})
+	advance := setClaudeTrustClock(t)
+	for i := 0; i < 4; i++ {
+		advance(claudeDialogHoldSettle)
+		require.False(t, session.CheckAndHandleTrustPrompt())
+	}
+	require.Empty(t, session.HeldDialogKind(), "no hold kind for attention to flag")
+	_, noticed := session.DialogHoldNotice()
+	require.False(t, noticed, "no hold notice")
+}
+
+// TestIssue8801RestartedAgentHoldsAgain pins the other half: a session already
+// past its launch that af starts anew — a relaunch, or a restore that starts
+// the agent again — goes through Start, which opens the launch gate, so an
+// unknown dialog on the new pane process holds again.
+func TestIssue8801RestartedAgentHoldsAgain(t *testing.T) {
+	var started bool
+	var mu sync.Mutex
+	session := newTmuxSession(toTmuxName("relaunch", ""), ProgramClaude, NewMockPtyFactory(t), cmd_test.MockCmdExec{
+		RunFunc: func(c *exec.Cmd) error {
+			mu.Lock()
+			defer mu.Unlock()
+			if !started {
+				for _, arg := range c.Args {
+					if arg == "has-session" {
+						return errors.New("can't find session")
+					}
+				}
+			}
+			return nil
+		},
+		OutputFunc: func(c *exec.Cmd) ([]byte, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			if !started {
+				return nil, errors.New("no server running")
+			}
+			if strings.Contains(strings.Join(c.Args, " "), "display-message") {
+				return []byte("0 0 0"), nil
+			}
+			return []byte(unknownDialog), nil
+		},
+	})
+	session.claudeTrust.launching = false // the previous pane process reached its input box
+	_ = session.Start(t.TempDir())        // the boundary is the name proven absent, not the launch succeeding
+	mu.Lock()
+	started = true
+	mu.Unlock()
+
+	advance := setClaudeTrustClock(t)
+	for i := 0; i < 4; i++ {
+		advance(time.Second)
+		require.True(t, session.CheckAndHandleTrustPrompt(), "the relaunched agent's unknown dialog holds")
+	}
+	require.Equal(t, DialogHoldOther, session.HeldDialogKind())
 }

@@ -71,6 +71,23 @@ func claudeComposersCanonical(screen visibleText) visibleText {
 	return visibleText(strings.Join(out, "\n"))
 }
 
+// claudeComposerIsLast reports whether screen ends with a whole composer, as
+// claudeComposersCanonical finds one: the agent at its input box.
+func claudeComposerIsLast(screen visibleText) bool {
+	if !strings.ContainsAny(string(screen), "─") {
+		return false
+	}
+	lines := screen.lines()
+	closing := -1
+	for i := 0; i < len(lines); i++ {
+		if c, _, ok := claudeComposerBlockAt(lines, i); ok {
+			closing = c
+			i = c
+		}
+	}
+	return closing >= 0 && claudeComposerDrawnLast(lines[closing+1:])
+}
+
 // claudeComposerDrawnLast reports whether below, the lines under a composer's
 // closing line, are only what a composer drawn last paints under itself: its
 // one status row, straight under the closing line and indented from the first

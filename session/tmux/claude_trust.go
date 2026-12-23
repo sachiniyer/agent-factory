@@ -152,6 +152,13 @@ var (
 // Access only while inputMu is held.
 type claudeTrustState struct {
 	refusalLogged bool
+	// launching: af started this pane's agent (Start) and has not yet seen
+	// its input box drawn last on the pane. Only then does the gate hold a
+	// dialog no reader knows (claudeUnknownDialogOf, #8801): launch dialogs
+	// come before the input box, and the pickers a working agent shows — its
+	// questions, /model, /config — come after it, where a hold would refuse
+	// sends and raise attention for a menu the user opened.
+	launching bool
 	// pendingFrom is the label the cursor sat on when af last sent a movement
 	// key whose redraw it did not get to observe. While it is set af sends NO
 	// further movement key: `send-keys` returning is not proof the key landed,
@@ -943,11 +950,12 @@ func (t *TmuxSession) holdPendingTrustMove(p trustPicker) {
 // resetClaudeTrustState drops this handler's cross-poll memory at a proven
 // runtime boundary. A movement key af sent to the PREVIOUS pane process cannot
 // be pending against a new one, and a refusal reported for the old pane must not
-// silence the same refusal for its replacement.
+// silence the same refusal for its replacement. Its one caller is Start, so the
+// new pane process is one af launched: its launch gate is open.
 func (t *TmuxSession) resetClaudeTrustState() {
 	t.inputMu.Lock()
 	defer t.inputMu.Unlock()
-	t.claudeTrust = claudeTrustState{}
+	t.claudeTrust = claudeTrustState{launching: true}
 }
 
 // awaitTrustPickerRepaint waits for the pane to show the cursor on a different
