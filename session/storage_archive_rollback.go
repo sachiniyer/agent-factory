@@ -128,6 +128,7 @@ func (d InstanceData) ForStorage() InstanceData {
 	d.LifecycleAction = LifecycleActionNone
 	d.CanKill = false
 	d.CanHandoff = false
+	d.MoveTo = ""
 	d.CurrentAgent = ""
 	d.IsRoot = false
 	d.ModelChange = nil

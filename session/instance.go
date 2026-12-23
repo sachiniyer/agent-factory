@@ -973,6 +973,7 @@ type Instance struct {
 	// sweep never probes the row and never reports it lost, and kill reaches
 	// delete_cmd through the dead-remote shape. Guarded by i.mu.
 	paused *PausedData
+	projectedMoveTo string // a client row's mirror of InstanceData.MoveTo (#8656)
 	// pausing/resuming mark a suspend/resume transition in flight — for the
 	// sweep's skip and the surfaces' "resuming" glyph. Transition state:
 	// in-memory only, never persisted. Guarded by i.mu.

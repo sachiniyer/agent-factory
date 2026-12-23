@@ -173,7 +173,13 @@ func HookMoveRefusal(repoRoot string) error {
 	if err != nil {
 		return fmt.Errorf("the project's config could not be read: %w", err)
 	}
-	if resolved.RemoteHooks == nil {
+	return HookMoveConfigRefusal(resolved)
+}
+
+// HookMoveConfigRefusal is HookMoveRefusal for a config already resolved —
+// the backend catalog's, so it reads nothing.
+func HookMoveConfigRefusal(resolved *config.ResolvedConfig) error {
+	if resolved == nil || resolved.RemoteHooks == nil {
 		return fmt.Errorf("this project configures no remote_hooks, so there is no hook sandbox to move to")
 	}
 	if err := resolved.RemoteHooks.Validate(); err != nil {
