@@ -20,7 +20,12 @@ var ProposalCmd = &cobra.Command{
 		"\"af proposal changes\" shows a session what others changed since it last looked.\n\n" +
 		"Commands that need a session use the calling af session, or --session <title>. The " +
 		"others follow the shared project contract: --repo names a project, otherwise the " +
-		"current directory's project is used.",
+		"current directory's project is used.\n\n" +
+		"In a sandbox session, attach, detach, changes and checkpoint keep a working copy of the " +
+		"proposal in the session directory, outside the workspace, and send only changed docs to " +
+		"the daemon over the session's callback. checkpoint merges each doc with others' edits, " +
+		"and an edited doc in the working copy is never replaced. The other verbs need the " +
+		"daemon's machine.",
 }
 
 func runProposal(fn func() (any, error)) error {
@@ -68,17 +73,21 @@ var proposalAttachCmd = &cobra.Command{
 	Long: "Attach the session to an existing proposal and print the rules. A session holds one " +
 		"proposal at a time, so this detaches it from any other. With no slug, print the current " +
 		"proposal and the rules again. The session gets a Proposal tab when it has " +
-		"none, and \"tab\" names it.",
+		"none, and \"tab\" names it. In a sandbox session, \"path\" is the working copy in the " +
+		"session directory; a doc there that has uncheckpointed edits is kept, and \"kept\" lists it.",
 	Args: cobra.MaximumNArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
 		return runProposal(func() (any, error) {
-			c, err := requireProposalSession("attach")
-			if err != nil {
-				return nil, err
-			}
 			slug := ""
 			if len(args) == 1 {
 				slug = args[0]
+			}
+			if out, off, err := offBox(func() (any, error) { return wcAttach(slug) }); off {
+				return out, err
+			}
+			c, err := requireProposalSession("attach")
+			if err != nil {
+				return nil, err
 			}
 			req := daemon.AttachProposalRequest{SessionID: c.sessionID, Slug: slug}
 			var resp daemon.AttachProposalResponse
@@ -95,6 +104,9 @@ var proposalDetachCmd = &cobra.Command{
 	Args:  cobra.NoArgs,
 	RunE: func(cmd *cobra.Command, args []string) error {
 		return runProposal(func() (any, error) {
+			if out, off, err := offBox(wcDetach); off {
+				return out, err
+			}
 			c, err := requireProposalSession("detach")
 			if err != nil {
 				return nil, err
@@ -203,10 +215,15 @@ var proposalChangesCmd = &cobra.Command{
 	Short: "Print what others changed since this session's cursor, then move the cursor",
 	Long: "Print every edit to this session's proposal since its cursor that the session did " +
 		"not checkpoint itself — edits by the user, by other editors, and by other sessions — " +
-		"then move the cursor. An empty edits array means nobody else changed the proposal.",
+		"then move the cursor. An empty edits array means nobody else changed the proposal. In a " +
+		"sandbox session the edits are also pulled into the working copy, except into a doc with " +
+		"uncheckpointed edits: \"kept\" lists those, and the next checkpoint merges them.",
 	Args: cobra.NoArgs,
 	RunE: func(cmd *cobra.Command, args []string) error {
 		return runProposal(func() (any, error) {
+			if out, off, err := offBox(wcChanges); off {
+				return out, err
+			}
 			c, err := requireProposalSession("changes")
 			if err != nil {
 				return nil, err
@@ -228,10 +245,16 @@ var proposalCheckpointCmd = &cobra.Command{
 	Short: "Commit this session's edits to its proposal and move its cursor",
 	Long: "Commit the uncommitted edits in this session's proposal as the session's own, so " +
 		"\"af proposal changes\" does not show them back to it. The cursor does not move past " +
-		"edits by others that changes has not shown yet; unseen counts them.",
+		"edits by others that changes has not shown yet; unseen counts them. In a sandbox session " +
+		"it sends each doc edited in the working copy, and \"docs\" says what happened to each: " +
+		"saved, merged, or not committed (conflict, removed, unresolved). A conflict leaves both " +
+		"versions in the doc between af's marker lines and exits non-zero.",
 	Args: cobra.NoArgs,
 	RunE: func(cmd *cobra.Command, args []string) error {
 		return runProposal(func() (any, error) {
+			if out, off, err := offBox(wcCheckpoint); off {
+				return out, err
+			}
 			c, err := requireProposalSession("checkpoint")
 			if err != nil {
 				return nil, err
