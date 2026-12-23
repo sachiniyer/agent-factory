@@ -9,10 +9,16 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// sandboxRepoFixture lays a repository out as a sandbox does: origin, its
-// clone (the default branch checked out in the clone's own directory), and
-// the session's checkout as a linked worktree on af/s, holding a commit and an
-// untracked file of its own, which the move carries.
+// fakeNetworkOrigin is where a fixture's origin points once cloned: a network
+// URL nothing fetches from, so that what its tracking refs hold counts as
+// pushed. A test that needs them current fetches from the path by hand.
+const fakeNetworkOrigin = "https://git.example.invalid/origin.git"
+
+// sandboxRepoFixture lays a repository out as a sandbox does: origin (a
+// network URL), its clone (the default branch checked out in the clone's own
+// directory), and the session's checkout as a linked worktree on af/s, holding
+// a commit, an untracked and an ignored file of its own, which the move carries
+// or discards.
 func sandboxRepoFixture(t *testing.T) (clone, checkout string) {
 	t.Helper()
 	d := t.TempDir()
@@ -21,11 +27,13 @@ func sandboxRepoFixture(t *testing.T) (clone, checkout string) {
 	seed := filepath.Join(d, "seed")
 	gitIn(t, d, "init", "-q", "-b", "main", seed)
 	require.NoError(t, os.WriteFile(filepath.Join(seed, ".gitignore"), []byte("*.log\n"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(seed, "a.txt"), []byte("a"), 0o644))
 	gitIn(t, seed, "add", "-A")
 	gitIn(t, seed, "commit", "-q", "-m", "init")
 	gitIn(t, seed, "push", "-q", origin, "main")
 	clone = filepath.Join(d, "workspace")
 	gitIn(t, d, "clone", "-q", origin, clone)
+	gitIn(t, clone, "remote", "set-url", "origin", fakeNetworkOrigin)
 	checkout = filepath.Join(d, "wt")
 	gitIn(t, clone, "worktree", "add", "-q", "-b", "af/s", checkout)
 	require.NoError(t, os.WriteFile(filepath.Join(checkout, "work.txt"), []byte("w"), 0o644))
@@ -41,137 +49,151 @@ func moveBackFacts(t *testing.T, clone, checkout string) WorkspaceFacts {
 	return MeasureWorkspaceFor(checkout, clone, WorkspaceFactsRequest{IncludeIgnored: true})
 }
 
-// #8656, the independent review's P1: a move back refuses, and the check
-// lists, everything in the sandbox the move does not bring here: another
-// worktree's commits and files, the clone's own directory included, and
-// commits on any other branch. --discard-ignored never covers them.
+// confirmed is a discard confirmed for exactly what f lists.
+func confirmed(f WorkspaceFacts) *WorkspaceFacts { return &WorkspaceFacts{Ignored: f.Ignored} }
+
+// #8656: a move back refuses by layout on what it does not bring here, and
+// the sandbox's deletion would destroy: another worktree's presence, a remote
+// inside the sandbox, the clone directory's changed, untracked and hidden
+// files, and commits no network remote holds. The clone directory's ignored
+// files join the one confirmed discard list.
 func TestMoveBackRefusesWhatLiesOutsideTheCheckout(t *testing.T) {
 	t.Run("baseline: the session's own work moves", func(t *testing.T) {
 		clone, checkout := sandboxRepoFixture(t)
 		f := moveBackFacts(t, clone, checkout)
 		require.NotNil(t, f.Beyond, "measured, and marked as measured")
-		require.Equal(t, MoveBackBeyond{}, *f.Beyond)
-		require.NoError(t, MoveBackRefusal(f, true, nil))
+		require.Equal(t, MoveBackBeyond{Clone: BeyondClone{Path: clone}}, *f.Beyond)
+		require.Equal(t, []string{"run.log"}, f.Ignored)
+		require.NoError(t, MoveBackRefusal(f, true, confirmed(f)))
 	})
 
-	t.Run("a second worktree with a commit and an untracked file", func(t *testing.T) {
+	t.Run("another worktree refuses by its presence", func(t *testing.T) {
 		clone, checkout := sandboxRepoFixture(t)
 		extra := filepath.Join(filepath.Dir(clone), "extra")
 		gitIn(t, clone, "worktree", "add", "-q", "-b", "experiment", extra)
-		require.NoError(t, os.WriteFile(filepath.Join(extra, "e.txt"), []byte("e"), 0o644))
-		gitIn(t, extra, "add", "e.txt")
-		gitIn(t, extra, "commit", "-q", "-m", "experiment")
-		require.NoError(t, os.WriteFile(filepath.Join(extra, "loose.txt"), []byte("x"), 0o644))
-
-		f := moveBackFacts(t, clone, checkout)
-		require.Equal(t, []string{"experiment"}, f.Beyond.Refs)
-		require.Equal(t, 1, f.Beyond.Commits)
-		require.Len(t, f.Beyond.Worktrees, 1)
-		require.Equal(t, BeyondWorktree{Path: extra, Branch: "experiment", Commits: 1, Changed: []string{"loose.txt"}}, f.Beyond.Worktrees[0])
-		for _, discard := range []bool{false, true} {
-			err := MoveBackRefusal(f, discard, nil)
-			require.ErrorContains(t, err, "worktree "+extra+" (on experiment) holds 1 commit(s)")
-			require.ErrorContains(t, err, "changed or untracked files: loose.txt")
-			require.ErrorContains(t, err, "neither on the session's branch nor pushed, on experiment")
-		}
-	})
-
-	t.Run("plus a commit, an untracked and an ignored file in the clone's own directory", func(t *testing.T) {
-		clone, checkout := sandboxRepoFixture(t)
-		extra := filepath.Join(filepath.Dir(clone), "extra")
-		gitIn(t, clone, "worktree", "add", "-q", "-b", "experiment", extra)
-		require.NoError(t, os.WriteFile(filepath.Join(extra, "e.txt"), []byte("e"), 0o644))
-		gitIn(t, extra, "add", "e.txt")
-		gitIn(t, extra, "commit", "-q", "-m", "experiment")
-		require.NoError(t, os.WriteFile(filepath.Join(clone, "m.txt"), []byte("m"), 0o644))
-		gitIn(t, clone, "add", "m.txt")
-		gitIn(t, clone, "commit", "-q", "-m", "unpushed on main")
-		require.NoError(t, os.WriteFile(filepath.Join(clone, "notes.md"), []byte("n"), 0o644))
-		require.NoError(t, os.WriteFile(filepath.Join(clone, "debug.log"), []byte("d"), 0o644))
-
-		f := moveBackFacts(t, clone, checkout)
-		require.Equal(t, 2, f.Beyond.Commits)
-		require.ElementsMatch(t, []string{"experiment", "main"}, f.Beyond.Refs)
-		require.Equal(t, []string{"run.log"}, f.Ignored, "the checkout's own ignored list is unchanged")
-		var inClone *BeyondWorktree
-		for i := range f.Beyond.Worktrees {
-			if f.Beyond.Worktrees[i].Path == clone {
-				inClone = &f.Beyond.Worktrees[i]
-			}
-		}
-		require.NotNil(t, inClone)
-		require.Equal(t, BeyondWorktree{Path: clone, Branch: "main", Commits: 1, Changed: []string{"notes.md"}, Ignored: []string{"debug.log"}}, *inClone)
-		err := MoveBackRefusal(f, true, &WorkspaceFacts{Ignored: f.Ignored})
-		require.ErrorContains(t, err, "ignored files: debug.log", "--discard-ignored covers only the checkout's")
-		require.ErrorContains(t, err, "changed or untracked files: notes.md")
-	})
-
-	t.Run("a detached worktree with a commit", func(t *testing.T) {
-		clone, checkout := sandboxRepoFixture(t)
 		det := filepath.Join(filepath.Dir(clone), "det")
 		gitIn(t, clone, "worktree", "add", "-q", "--detach", det)
-		gitIn(t, det, "commit", "-q", "--allow-empty", "-m", "detached")
 		f := moveBackFacts(t, clone, checkout)
-		require.Equal(t, 1, f.Beyond.Commits)
-		require.Empty(t, f.Beyond.Refs)
-		require.ErrorContains(t, MoveBackRefusal(f, true, nil), "worktree "+det+" holds 1 commit(s)")
+		require.ElementsMatch(t, []BeyondWorktree{{Path: extra, Branch: "experiment"}, {Path: det}}, f.Beyond.Worktrees)
+		err := MoveBackRefusal(f, true, confirmed(f))
+		require.ErrorContains(t, err, "another worktree at "+extra+" (on experiment); commit and push what you need from it, then remove it with git worktree remove")
+		require.ErrorContains(t, err, "another worktree at "+det+" (detached)")
 	})
 
-	t.Run("a submodule with commits of its own", func(t *testing.T) {
-		clone, checkout := sandboxRepoFixture(t)
-		subOrigin := filepath.Join(filepath.Dir(clone), "sub.git")
-		subSeed := filepath.Join(filepath.Dir(clone), "subseed")
-		gitIn(t, filepath.Dir(clone), "init", "-q", "--bare", "-b", "main", subOrigin)
-		gitIn(t, filepath.Dir(clone), "init", "-q", "-b", "main", subSeed)
-		gitIn(t, subSeed, "commit", "-q", "--allow-empty", "-m", "sub")
-		gitIn(t, subSeed, "push", "-q", subOrigin, "main")
-		gitIn(t, checkout, "-c", "protocol.file.allow=always", "submodule", "add", "-q", subOrigin, "sub")
-		gitIn(t, checkout, "commit", "-q", "-m", "add sub")
-		require.NoError(t, MoveBackRefusal(moveBackFacts(t, clone, checkout), true, nil), "a pushed submodule moves")
-		gitIn(t, filepath.Join(checkout, "sub"), "commit", "-q", "--allow-empty", "-m", "unpushed in sub")
-		f := moveBackFacts(t, clone, checkout)
-		require.Equal(t, []string{checkout + ": sub"}, f.Beyond.Submodules)
-		require.ErrorContains(t, MoveBackRefusal(f, true, nil), "submodule(s) "+checkout+": sub hold commits no remote has")
-	})
-
-	t.Run("a pushed branch elsewhere loses nothing", func(t *testing.T) {
-		clone, checkout := sandboxRepoFixture(t)
-		gitIn(t, clone, "branch", "old", "main")
-		require.NoError(t, MoveBackRefusal(moveBackFacts(t, clone, checkout), true, nil))
-	})
-
-	t.Run("a worktree that cannot be read refuses", func(t *testing.T) {
+	t.Run("a locked or missing worktree names its own way out", func(t *testing.T) {
 		clone, checkout := sandboxRepoFixture(t)
 		locked := filepath.Join(filepath.Dir(clone), "locked")
-		gitIn(t, clone, "worktree", "add", "-q", "--detach", locked)
+		gitIn(t, clone, "worktree", "add", "-q", "-b", "l", locked)
 		gitIn(t, clone, "worktree", "lock", locked)
 		gone := filepath.Join(filepath.Dir(clone), "gone")
-		gitIn(t, clone, "worktree", "add", "-q", "--detach", gone)
+		gitIn(t, clone, "worktree", "add", "-q", "-b", "g", gone)
 		require.NoError(t, os.RemoveAll(gone))
 		err := MoveBackRefusal(moveBackFacts(t, clone, checkout), true, nil)
-		require.ErrorContains(t, err, "the worktree "+locked+", which is locked")
-		require.ErrorContains(t, err, "the worktree "+gone+", registered but its directory is gone")
+		require.ErrorContains(t, err, "another worktree at "+locked+" (on l), locked; commit and push what you need from it, then git worktree unlock and git worktree remove it")
+		require.ErrorContains(t, err, "a worktree registered at "+gone+" (on g) whose directory is gone; run git worktree prune there")
 	})
 
-	t.Run("files beside a worktree nested in the clone are listed", func(t *testing.T) {
+	t.Run("the clone's own directory: a commit, changed and untracked files refuse; ignored files join the list", func(t *testing.T) {
 		clone, checkout := sandboxRepoFixture(t)
-		nested := filepath.Join(clone, ".claude", "worktrees", "x")
-		gitIn(t, clone, "worktree", "add", "-q", "--detach", nested)
-		require.NoError(t, os.WriteFile(filepath.Join(clone, ".claude", "notes.md"), []byte("n"), 0o644))
+		require.NoError(t, os.WriteFile(filepath.Join(clone, "debug.log"), []byte("d"), 0o644))
 		f := moveBackFacts(t, clone, checkout)
-		require.Len(t, f.Beyond.Worktrees, 1)
-		require.Equal(t, []string{".claude/notes.md"}, f.Beyond.Worktrees[0].Changed, "untracked beside the nested worktree")
+		require.Equal(t, []string{"run.log", filepath.Join(clone, "debug.log")}, f.Ignored, "one list, the clone's by full path")
+		require.ErrorContains(t, MoveBackRefusal(f, false, nil), "ignored files would be lost with the sandbox: run.log, "+filepath.Join(clone, "debug.log"))
+		require.NoError(t, MoveBackRefusal(f, true, confirmed(f)), "a confirmed discard covers the clone's ignored files")
+		require.ErrorContains(t, MoveBackRefusal(f, true, &WorkspaceFacts{Ignored: []string{"run.log"}}), "changed since they were confirmed (new: "+filepath.Join(clone, "debug.log")+")")
 
-		// The same directory ignored: --directory folds it into one entry,
-		// which is listed file by file instead.
-		require.NoError(t, os.WriteFile(filepath.Join(clone, ".git", "info", "exclude"), []byte(".claude/\n"), 0o644))
+		require.NoError(t, os.WriteFile(filepath.Join(clone, "a.txt"), []byte("edited"), 0o644))
+		require.NoError(t, os.WriteFile(filepath.Join(clone, "notes.md"), []byte("n"), 0o644))
+		gitIn(t, clone, "commit", "-q", "--allow-empty", "-m", "unpushed on main")
 		f = moveBackFacts(t, clone, checkout)
-		require.Len(t, f.Beyond.Worktrees, 1)
-		require.Equal(t, []string{".claude/notes.md"}, f.Beyond.Worktrees[0].Ignored, "ignored beside the nested worktree")
-		require.ErrorContains(t, MoveBackRefusal(f, true, nil), "ignored files: .claude/notes.md")
+		require.Equal(t, []string{"a.txt", "notes.md"}, f.Beyond.Clone.Changed)
+		require.Equal(t, 1, f.Beyond.Commits)
+		require.Equal(t, []string{"main"}, f.Beyond.Refs)
+		err := MoveBackRefusal(f, true, confirmed(f))
+		require.ErrorContains(t, err, "the clone's own directory "+clone+" holds changed or untracked files: a.txt, notes.md")
+		require.ErrorContains(t, err, "1 commit(s) neither on the session's branch nor pushed to a remote outside the sandbox, on main")
 	})
 
-	t.Run("a submodule that cannot be read is not a pushed one", func(t *testing.T) {
+	t.Run("hidden entries in the clone refuse when present on disk", func(t *testing.T) {
+		clone, checkout := sandboxRepoFixture(t)
+		gitIn(t, clone, "update-index", "--assume-unchanged", "a.txt")
+		require.NoError(t, os.WriteFile(filepath.Join(clone, "a.txt"), []byte("hidden edit"), 0o644))
+		f := moveBackFacts(t, clone, checkout)
+		require.Empty(t, f.Beyond.Clone.Changed, "git status cannot see it")
+		require.Equal(t, []string{"a.txt"}, f.Beyond.Clone.Hidden)
+		require.ErrorContains(t, MoveBackRefusal(f, true, confirmed(f)), "files flagged assume-unchanged or skip-worktree: a.txt")
+
+		// A sparse exclusion: skip-worktree, the file absent. It holds nothing.
+		gitIn(t, clone, "update-index", "--no-assume-unchanged", "a.txt")
+		gitIn(t, clone, "checkout", "--", "a.txt")
+		gitIn(t, clone, "update-index", "--skip-worktree", "a.txt")
+		require.NoError(t, os.Remove(filepath.Join(clone, "a.txt")))
+		f = moveBackFacts(t, clone, checkout)
+		require.Empty(t, f.Beyond.Clone.Hidden)
+		require.NoError(t, MoveBackRefusal(f, true, confirmed(f)))
+	})
+
+	t.Run("a remote inside the sandbox refuses by its presence, origin included", func(t *testing.T) {
+		clone, checkout := sandboxRepoFixture(t)
+		backup := filepath.Join(filepath.Dir(clone), "backup.git")
+		gitIn(t, clone, "init", "-q", "--bare", backup)
+		gitIn(t, clone, "remote", "add", "backup", backup)
+		f := moveBackFacts(t, clone, checkout)
+		require.Equal(t, []BeyondRemote{{Name: "backup", URL: backup}}, f.Beyond.LocalRemotes)
+		require.ErrorContains(t, MoveBackRefusal(f, true, confirmed(f)), "the sandbox's remote backup ("+backup+") is not outside the sandbox, so what is pushed there is deleted with it; remove the remote, or push its branches somewhere outside the sandbox")
+		gitIn(t, clone, "remote", "remove", "backup")
+
+		for name, configure := range map[string][]string{
+			"a local origin":       {"remote", "set-url", "origin", "file://" + backup},
+			"a local push URL":     {"remote", "set-url", "--push", "origin", backup},
+			"insteadOf to a path":  {"config", "url." + backup + ".insteadOf", fakeNetworkOrigin},
+			"a loopback origin":    {"remote", "set-url", "origin", "http://127.0.0.1:9418/repo.git"},
+			"a remote helper":      {"remote", "set-url", "origin", "ext::git-upload-pack " + backup},
+			"pushInsteadOf a path": {"config", "url." + backup + ".pushInsteadOf", fakeNetworkOrigin},
+		} {
+			t.Run(name, func(t *testing.T) {
+				clone, checkout := sandboxRepoFixture(t)
+				gitIn(t, clone, configure...)
+				f := moveBackFacts(t, clone, checkout)
+				require.Len(t, f.Beyond.LocalRemotes, 1)
+				require.Equal(t, "origin", f.Beyond.LocalRemotes[0].Name)
+				require.ErrorContains(t, MoveBackRefusal(f, true, confirmed(f)), "the sandbox's remote origin (")
+			})
+		}
+	})
+
+	t.Run("a branch pushed to a network remote moves", func(t *testing.T) {
+		clone, checkout := sandboxRepoFixture(t)
+		origin := filepath.Join(filepath.Dir(clone), "origin.git")
+		gitIn(t, clone, "branch", "old", "main")
+		gitIn(t, clone, "commit", "-q", "--allow-empty", "-m", "pushed")
+		gitIn(t, clone, "push", "-q", origin, "main")
+		gitIn(t, clone, "fetch", "-q", origin, "+refs/heads/*:refs/remotes/origin/*")
+		f := moveBackFacts(t, clone, checkout)
+		require.NoError(t, MoveBackRefusal(f, true, confirmed(f)))
+	})
+
+	t.Run("commits under refs/worktree and other refs", func(t *testing.T) {
+		clone, checkout := sandboxRepoFixture(t)
+		parked := gitIn(t, checkout, "commit-tree", "-p", "HEAD", "-m", "parked", "HEAD^{tree}")
+		gitIn(t, checkout, "update-ref", "refs/worktree/af-park", parked)
+		f := moveBackFacts(t, clone, checkout)
+		require.Equal(t, 1, f.Beyond.Commits)
+		require.Equal(t, []string{"refs/worktree/af-park"}, f.Beyond.Refs)
+		require.ErrorContains(t, MoveBackRefusal(f, true, confirmed(f)), "on refs/worktree/af-park")
+
+		gitIn(t, checkout, "update-ref", "-d", "refs/worktree/af-park")
+		gitIn(t, checkout, "update-ref", "refs/custom/keep", parked)
+		require.Equal(t, []string{"refs/custom/keep"}, moveBackFacts(t, clone, checkout).Beyond.Refs)
+
+		// af's own move refs are not work.
+		gitIn(t, checkout, "update-ref", "-d", "refs/custom/keep")
+		gitIn(t, checkout, "update-ref", "refs/af-move/sandbox/snapshot", parked)
+		f = moveBackFacts(t, clone, checkout)
+		require.NoError(t, MoveBackRefusal(f, true, confirmed(f)))
+	})
+
+	t.Run("submodules: a local remote, unpushed commits, a stash, an unreadable ref", func(t *testing.T) {
 		clone, checkout := sandboxRepoFixture(t)
 		subOrigin := filepath.Join(filepath.Dir(clone), "sub.git")
 		subSeed := filepath.Join(filepath.Dir(clone), "subseed")
@@ -182,53 +204,108 @@ func TestMoveBackRefusesWhatLiesOutsideTheCheckout(t *testing.T) {
 		gitIn(t, checkout, "-c", "protocol.file.allow=always", "submodule", "add", "-q", subOrigin, "sub")
 		gitIn(t, checkout, "commit", "-q", "-m", "add sub")
 		sub := filepath.Join(checkout, "sub")
-		// A stash in the submodule is deleted with the sandbox too.
+		f := moveBackFacts(t, clone, checkout)
+		require.Equal(t, []string{checkout + ": sub (its remote origin is inside the sandbox)"}, f.Beyond.Submodules)
+
+		gitIn(t, sub, "remote", "set-url", "origin", "git@git.example.invalid:sub.git")
+		f = moveBackFacts(t, clone, checkout)
+		require.Empty(t, f.Beyond.Submodules, "a pushed submodule moves")
+		require.NoError(t, MoveBackRefusal(f, true, confirmed(f)))
+
 		require.NoError(t, os.WriteFile(filepath.Join(sub, "s.txt"), []byte("s"), 0o644))
 		gitIn(t, sub, "stash", "push", "-q", "-u", "-m", "sub stash")
-		f := moveBackFacts(t, clone, checkout)
+		f = moveBackFacts(t, clone, checkout)
 		require.Equal(t, []string{checkout + ": sub"}, f.Beyond.Submodules, "a stash in a submodule")
+		require.ErrorContains(t, MoveBackRefusal(f, true, confirmed(f)), "submodule(s) "+checkout+": sub hold commits no remote outside the sandbox has")
 		gitIn(t, sub, "stash", "drop", "-q")
+
+		gitIn(t, sub, "commit", "-q", "--allow-empty", "-m", "unpushed in sub")
+		require.Equal(t, []string{checkout + ": sub"}, moveBackFacts(t, clone, checkout).Beyond.Submodules)
+		gitIn(t, sub, "reset", "-q", "--hard", "HEAD^")
+		gitIn(t, sub, "reflog", "expire", "--expire=now", "--all")
+
 		gitDir := gitIn(t, sub, "rev-parse", "--absolute-git-dir")
 		require.NoError(t, os.WriteFile(filepath.Join(gitDir, "refs", "heads", "broken"), []byte("0123456789012345678901234567890123456789\n"), 0o644))
 		f = moveBackFacts(t, clone, checkout)
 		require.Empty(t, f.Beyond.Submodules)
-		require.Contains(t, f.Beyond.Unreadable, "the submodules of "+checkout)
-		require.ErrorContains(t, MoveBackRefusal(f, true, nil), "could not read the submodules of "+checkout)
+		require.Contains(t, f.Beyond.Unreadable, "the submodule "+checkout+": sub")
 	})
 
-	t.Run("commits under refs/worktree and other refs", func(t *testing.T) {
+	t.Run("a worktree nested in the clone: refused, and the files beside it listed", func(t *testing.T) {
 		clone, checkout := sandboxRepoFixture(t)
-		parked := gitIn(t, checkout, "commit-tree", "-p", "HEAD", "-m", "parked", "HEAD^{tree}")
-		gitIn(t, checkout, "update-ref", "refs/worktree/af-park", parked)
+		nested := filepath.Join(clone, ".claude", "worktrees", "x")
+		gitIn(t, clone, "worktree", "add", "-q", "--detach", nested)
+		require.NoError(t, os.WriteFile(filepath.Join(clone, ".claude", "notes.md"), []byte("n"), 0o644))
 		f := moveBackFacts(t, clone, checkout)
-		require.Equal(t, 1, f.Beyond.Commits)
-		require.Equal(t, []string{"refs/worktree/af-park (worktree " + checkout + ")"}, f.Beyond.Refs)
-		require.ErrorContains(t, MoveBackRefusal(f, true, nil), "refs/worktree/af-park")
+		require.Equal(t, []BeyondWorktree{{Path: nested}}, f.Beyond.Worktrees)
+		require.Equal(t, []string{".claude/notes.md"}, f.Beyond.Clone.Changed, "untracked beside the nested worktree")
 
-		gitIn(t, checkout, "update-ref", "-d", "refs/worktree/af-park")
-		gitIn(t, checkout, "update-ref", "refs/custom/keep", parked)
+		// The same directory ignored: --directory folds it into one entry,
+		// which is listed file by file instead.
+		require.NoError(t, os.WriteFile(filepath.Join(clone, ".git", "info", "exclude"), []byte(".claude/\n"), 0o644))
 		f = moveBackFacts(t, clone, checkout)
-		require.Equal(t, []string{"refs/custom/keep"}, f.Beyond.Refs)
-
-		// af's own move refs are not work.
-		gitIn(t, checkout, "update-ref", "-d", "refs/custom/keep")
-		gitIn(t, checkout, "update-ref", "refs/af-move/sandbox/snapshot", parked)
-		require.NoError(t, MoveBackRefusal(moveBackFacts(t, clone, checkout), true, nil))
+		require.Equal(t, []string{"run.log", filepath.Join(clone, ".claude", "notes.md")}, f.Ignored)
 	})
 
-	t.Run("a checkout nested in the clone's directory is its own", func(t *testing.T) {
-		d := t.TempDir()
-		origin := filepath.Join(d, "origin.git")
-		gitIn(t, d, "init", "-q", "--bare", "-b", "main", origin)
-		clone := filepath.Join(d, "workspace")
-		gitIn(t, d, "clone", "-q", origin, clone)
-		gitIn(t, clone, "commit", "-q", "--allow-empty", "-m", "init")
-		gitIn(t, clone, "push", "-q", "origin", "main")
+	t.Run("the session's checkout nested in the clone's directory is its own", func(t *testing.T) {
+		clone, _ := sandboxRepoFixture(t)
 		checkout := filepath.Join(clone, "wt")
-		gitIn(t, clone, "worktree", "add", "-q", "-b", "af/s", checkout)
+		gitIn(t, clone, "worktree", "add", "-q", "-b", "af/n", checkout)
+		require.NoError(t, os.WriteFile(filepath.Join(checkout, "mine.txt"), []byte("m"), 0o644))
+		gitIn(t, clone, "worktree", "remove", "--force", filepath.Join(filepath.Dir(clone), "wt"))
+		gitIn(t, clone, "branch", "-q", "-D", "af/s") // the fixture's own session, gone
 		f := moveBackFacts(t, clone, checkout)
-		require.Equal(t, MoveBackBeyond{}, *f.Beyond)
+		require.Equal(t, MoveBackBeyond{Clone: BeyondClone{Path: clone}}, *f.Beyond)
 	})
+
+	t.Run("the session's checkout is the clone's directory", func(t *testing.T) {
+		clone, _ := sandboxRepoFixture(t)
+		gitIn(t, clone, "worktree", "remove", "--force", filepath.Join(filepath.Dir(clone), "wt"))
+		gitIn(t, clone, "branch", "-q", "-D", "af/s") // the fixture's own session, gone
+		gitIn(t, clone, "checkout", "-q", "-b", "af/s2")
+		require.NoError(t, os.WriteFile(filepath.Join(clone, "a.txt"), []byte("the session's edit"), 0o644))
+		require.NoError(t, os.WriteFile(filepath.Join(clone, "new.txt"), []byte("n"), 0o644))
+		gitIn(t, clone, "commit", "-q", "--allow-empty", "-m", "session work")
+		f := moveBackFacts(t, clone, clone)
+		require.Equal(t, MoveBackBeyond{}, *f.Beyond, "the session's own changes are not the clone's")
+		require.NoError(t, MoveBackRefusal(f, true, confirmed(f)))
+	})
+
+	t.Run("names with control characters are escaped, not stripped", func(t *testing.T) {
+		clone, checkout := sandboxRepoFixture(t)
+		require.NoError(t, os.WriteFile(filepath.Join(clone, "new\nline.txt"), []byte("n"), 0o644))
+		f := moveBackFacts(t, clone, checkout)
+		require.ErrorContains(t, MoveBackRefusal(f, true, confirmed(f)), `changed or untracked files: "new\nline.txt"`)
+	})
+}
+
+func TestIsNetworkURL(t *testing.T) {
+	for u, want := range map[string]bool{
+		"https://github.com/o/r.git":  true,
+		"ssh://git@host/r.git":        true,
+		"git://host/r.git":            true,
+		"git@github.com:o/r.git":      true,
+		"host:r.git":                  true,
+		"[git@host]:r.git":            true,
+		"/srv/mirror/r.git":           false,
+		"../r.git":                    false,
+		"./a:b":                       false,
+		"/x/a:b":                      false,
+		"file:///srv/r.git":           false,
+		"http://localhost:8080/r.git": false,
+		"https://127.0.0.2/r.git":     false,
+		"ssh://[::1]/r.git":           false,
+		"git@localhost:r.git":         false,
+		"ext::ssh -i key host %S r":   false,
+		"fd::3":                       false,
+		"custom-helper://host/r.git":  false,
+		"ssh://0.0.0.0/r.git":         false,
+	} {
+		require.Equal(t, want, isNetworkURL(u), u)
+	}
+	if own, err := os.Hostname(); err == nil {
+		require.False(t, isNetworkURL("ssh://"+own+"/r.git"), "the host's own name")
+	}
 }
 
 // An agent-server that predates the measurement answers without it: that is

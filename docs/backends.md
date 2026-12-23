@@ -1750,16 +1750,32 @@ where `delete_cmd` is a real risk.
   `ignored_deleted` lists them, complete. (`left_behind` is set only by a move
   to hook, where it is the kept local worktree's path.) Stashes refuse the
   move too: apply or drop them first.
-- **Everything outside the session's checkout refuses the move**, listed,
-  because only the checkout comes back and the whole sandbox is deleted:
-  another worktree's commits, changed, untracked and ignored files (the
-  clone's own directory included, named by path), commits that neither the
-  session's branch nor a pushed branch holds and the refs that hold them
-  (branches, tags, `refs/worktree/*`, any other ref), and submodule commits
-  and stashes no remote has. `--discard-ignored` never covers these: deal with
-  them in the sandbox, or push them. A worktree af cannot read (one that is
-  locked, or registered with its directory gone) refuses too, and so does a
-  sandbox whose af is too old to measure any of this: upgrade it.
+- **What lies outside the session's checkout refuses the move by layout**,
+  because only the checkout comes back and the whole sandbox is deleted. Each
+  of these refuses, whatever the flags, with what to do:
+  - **another worktree**, by its presence, named by path and branch: commit and
+    push what you need from it, then `git worktree remove` it (`git worktree
+    unlock` it first if it is locked; `git worktree prune` if its directory is
+    gone);
+  - **a remote inside the sandbox**, by its presence, named: one whose fetch or
+    push URL (after `insteadOf`) is a path, a `file://` URL, `localhost`, a
+    loopback address, the sandbox's own hostname, or a `<helper>::` transport.
+    That includes `origin`, so a sandbox cloned from a local mirror cannot move
+    back for now;
+  - **the clone's own directory**: its changed and untracked files, and files
+    flagged `assume-unchanged` or `skip-worktree` that are present on disk (an
+    absent `skip-worktree` entry is a sparse exclusion, and holds nothing);
+  - **commits no network remote holds**, on any ref but the remote-tracking
+    ones, the stash and af's own `refs/af-move/` — branches, tags,
+    `refs/worktree/*` — named by ref, and the same for each submodule, whose
+    stash and branches count too.
+
+  A remote-tracking ref is the last state af knows of: af does not ask the
+  remote whether it still holds the branch. Anything af cannot read refuses,
+  and so does a sandbox whose af is too old to measure any of this: upgrade
+  it. The clone directory's ignored files are not refused separately: they
+  join the one list `--discard-ignored` confirms, by their full path in the
+  sandbox.
 - **Files outside the repository are not measured** — the sandbox's home
   directory, `/tmp` — and are deleted with the sandbox. Copy out anything you
   need there first.

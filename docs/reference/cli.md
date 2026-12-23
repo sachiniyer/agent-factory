@@ -3228,15 +3228,16 @@ id>/ and named in conversation.carry_failure, with the agent starting fresh. A
 conversation that can do neither refuses or rolls back the move, so the sandbox
 is deleted only once its conversation is here. Only claude and codex
 conversations come back; other agents are refused. Files the sandbox's git
-ignores refuse the move, listed, unless --discard-ignored leaves them to be
-deleted with the sandbox (the output's ignored_deleted lists them; left_behind
-is set only by a move to hook). Anything else the sandbox holds outside the
-session's checkout refuses the move, listed, whatever the flags: another
-worktree's commits and files (the clone's own directory included), commits on
-no pushed branch or other ref, stashes, and submodule commits no remote has. A
-sandbox whose af is too old to measure this is refused; upgrade it. Files
-outside the repository (the sandbox's home directory, /tmp) are not measured
-and are deleted with the sandbox.
+ignores, in the checkout and in the clone's own directory, refuse the move,
+listed, unless --discard-ignored leaves them to be deleted with the sandbox
+(the output's ignored_deleted lists them; left_behind is set only by a move to
+hook). Whatever the flags, the move is refused by another worktree, a remote
+that is not a network URL (origin included), changed, untracked or flagged
+files in the clone's own directory, stashes, and commits on any ref or
+submodule that no network remote holds; a remote-tracking ref counts as the
+last state af knows of. A sandbox whose af is too old to measure this is
+refused; upgrade it. Files outside the repository (the sandbox's home
+directory, /tmp) are not measured and are deleted with the sandbox.
 
 --dry-run, with --backend, checks a move without making it: the output lists
 every refusal, a move back's ignored files, and whether it would move.

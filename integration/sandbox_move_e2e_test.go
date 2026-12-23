@@ -16,6 +16,7 @@ import (
 	"github.com/sachiniyer/agent-factory/config"
 	"github.com/sachiniyer/agent-factory/daemon"
 	"github.com/sachiniyer/agent-factory/internal/testguard"
+	"github.com/sachiniyer/agent-factory/move"
 	"github.com/sachiniyer/agent-factory/session"
 )
 
@@ -26,7 +27,9 @@ import (
 // one record per launch naming the directory, appended — for the id af gives
 // it (--session-id for a new conversation, --resume to go on with one), and it
 // logs every launch's directory and arguments to $HOME/af-move-e2e-agent.log,
-// so the test can tell which conversation each launch resumed.
+// so the test can tell which conversation each launch resumed, and its pid to
+// $HOME/af-move-e2e-agent.pids (exec keeps it), so the test can tell whether
+// an agent is still running.
 const moveE2EAgentScript = `#!/bin/sh
 id=""; prev=""
 for a in "$@"; do
@@ -35,6 +38,7 @@ for a in "$@"; do
 done
 dir=$(pwd -P)
 printf '%s\t%s\n' "$dir" "$*" >> "$HOME/af-move-e2e-agent.log"
+echo $$ >> "$HOME/af-move-e2e-agent.pids"
 if [ -n "$id" ]; then
   store="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/projects/$(printf '%s' "$dir" | sed 's/[^A-Za-z0-9]/-/g')"
   mkdir -p "$store"
@@ -54,15 +58,16 @@ var moveE2ESessionIDRe = regexp.MustCompile(`--session-id ([0-9a-f-]{36})`)
 //  1. a local session with a commit, an uncommitted change, an untracked file
 //     and a recorded conversation moves to hook, and all of it is there;
 //  2. in the sandbox: another commit, another change, a longer conversation
-//     and an ignored file; a second worktree with a commit refuses the dry run
-//     and the move, and is still there afterwards;
+//     and an ignored file; the harness's origin, a path on the host, refuses
+//     until it is repointed at a network URL; a second worktree with a commit
+//     refuses the dry run and the move, and is still there afterwards;
 //  3. --dry-run lists the ignored file and changes nothing; the move refuses
 //     because of it;
 //  4. --discard-ignored moves it back: work and conversation are here, the
-//     local agent resumed that conversation, and delete_cmd ran once, after
-//     the commit;
-//  5. a delete_cmd that fails leaves the session local, and the daemon retries
-//     the teardown.
+//     local agent resumed that conversation, no agent is left in the sandbox,
+//     and delete_cmd ran once, after the commit, with no retry pending;
+//  5. a delete_cmd that fails leaves the session local and no agent in the
+//     sandbox, and the daemon retries the teardown.
 //
 // CI only (.github/workflows/sandbox-e2e.yml); SKIPS cleanly without docker.
 func TestSandboxMoveE2E(t *testing.T) {
@@ -98,9 +103,9 @@ func TestSandboxMoveE2E(t *testing.T) {
 	failOnce := filepath.Join(stateDir, "fail-next-delete")
 	hooksDir := filepath.Join(repo, ".agent-factory", "hooks")
 	writeScript(t, filepath.Join(hooksDir, "provision.sh"), fmt.Sprintf("cat %q", recordPath))
-	// delete_cmd records each call with the move phase persisted at that
-	// moment, so the log shows it ran after the commit; it fails once when
-	// armed.
+	// delete_cmd records each call with a copy of the rows persisted at that
+	// moment, so the test reads the session's own move phase from it and can
+	// tell it ran after the commit; it fails once when armed.
 	writeScript(t, filepath.Join(hooksDir, "delete.sh"), fmt.Sprintf(`NAME=""
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -109,15 +114,16 @@ while [ $# -gt 0 ]; do
   esac
 done
 [ -n "$NAME" ] || { echo "delete: --name required" >&2; exit 64; }
-phase=$(find %q -name instances.json -exec cat {} + 2>/dev/null | tr -d ' \n' | grep -o '"phase":"[^"]*"' | head -n 1)
+rows=%q/rows-$(date +%%s%%N).json
+find %q -name instances.json -exec cat {} + > "$rows" 2>/dev/null
 if [ -f %q ]; then
   rm -f %q
-  printf '%%s %%s failed\n' "$NAME" "$phase" >> %q
+  printf '%%s %%s failed\n' "$NAME" "$rows" >> %q
   echo "delete: failing as armed" >&2
   exit 1
 fi
-printf '%%s %%s\n' "$NAME" "$phase" >> %q
-printf '{"deleted":true}\n'`, home, failOnce, failOnce, deletesLog, deletesLog))
+printf '%%s %%s\n' "$NAME" "$rows" >> %q
+printf '{"deleted":true}\n'`, stateDir, home, failOnce, failOnce, deletesLog, deletesLog))
 	writeFile(t, filepath.Join(repo, ".agent-factory", "config.json"), fmt.Sprintf(
 		`{"remote_hooks":{"provision_cmd":%q,"delete_cmd":%q}}`,
 		filepath.Join(hooksDir, "provision.sh"), filepath.Join(hooksDir, "delete.sh")), 0644)
@@ -190,12 +196,22 @@ printf '{"deleted":true}\n'`, home, failOnce, failOnce, deletesLog, deletesLog))
 	host.execOK(t, "printf '%s\\n' '{\"type\":\"user\",\"message\":\"sandbox turn\"}' >> "+shQuote(sbxTranscript))
 	mv.waitIdle(title)
 
+	// The harness's origin is a path on the host (file:///repo.git): what is
+	// pushed there is deleted with the sandbox, so its presence refuses. A
+	// network origin is what a real sandbox clones from.
+	dry := mv.handoff(title, "--backend", "local", "--dry-run")
+	if dry["movable"] != false || !strings.Contains(fmt.Sprint(dry["refusals"]), "remote origin (file:///repo.git) is not outside the sandbox") {
+		t.Fatalf("dry run with a local origin = %v, want not movable, naming the remote", dry)
+	}
+	mv.assertUnmoved(title)
+	networkOrigin(t, host, sbx)
+
 	// A second worktree with a commit: the move back would delete it, so the
 	// dry run and the move refuse, and it is still there afterwards.
 	const extra = "/root/move-e2e-extra"
 	host.execOK(t, gitID+"worktree add -q -b experiment "+extra+" && "+
 		"git -c safe.directory='*' -c user.name=e2e -c user.email=e2e@example.com -C "+extra+" commit -q --allow-empty -m experiment")
-	dry := mv.handoff(title, "--backend", "local", "--dry-run")
+	dry = mv.handoff(title, "--backend", "local", "--dry-run")
 	if dry["movable"] != false || !strings.Contains(fmt.Sprint(dry["refusals"]), extra) {
 		t.Fatalf("dry run with a second worktree = %v, want not movable, naming %s", dry, extra)
 	}
@@ -245,23 +261,26 @@ printf '{"deleted":true}\n'`, home, failOnce, failOnce, deletesLog, deletesLog))
 	if last := mv.lastLocalLaunch(); !strings.HasPrefix(last, home2+"\t") || !strings.Contains(last, "--resume "+conv) {
 		t.Fatalf("the local agent's launch is %q, want it in %s resuming %s", last, home2, conv)
 	}
+	mv.assertNoSandboxAgent()
+	// The record is cleared: the daemon's teardown retry (RecoverMoves) only
+	// visits rows that carry one, so none is pending.
 	row := mv.row(title)
 	if row.BackendType == "remote" || row.Move != nil {
 		t.Fatalf("after the move back the row is %q with move %+v", row.BackendType, row.Move)
 	}
-	time.Sleep(3 * time.Second) // a poll or two: nothing may delete it again
-	if deletes := mv.deletes(title); len(deletes) != 1 || !strings.Contains(deletes[0], `"phase":"back-committed"`) {
-		t.Fatalf("delete_cmd calls for %s = %q, want exactly one, made once the move had committed", title, deletes)
-	}
+	mv.assertDeletedOnceAfterCommit(title)
 
 	// --- 5. a delete_cmd that fails ------------------------------------------
 	const second = "sbx-back-e2e"
 	mv.createLocal(second)
 	mv.localConversationIDFor(mv.row(second).Worktree.WorktreePath)
-	if out := mv.handoff(second, "--backend", "hook"); out["to_backend"] != "hook" {
-		t.Fatalf("second move to hook = %v", out)
+	toHook2 := mv.handoff(second, "--backend", "hook")
+	sbx2, _ := toHook2["workspace"].(string)
+	if toHook2["to_backend"] != "hook" || sbx2 == "" {
+		t.Fatalf("second move to hook = %v", toHook2)
 	}
 	mv.waitIdle(second)
+	networkOrigin(t, host, sbx2)
 	writeFile(t, failOnce, "armed\n", 0644)
 	failed := mv.handoff(second, "--backend", "local")
 	if failed["to_backend"] != "local" || !strings.Contains(fmt.Sprint(failed["warning"]), "tearing the sandbox down failed") {
@@ -270,14 +289,21 @@ printf '{"deleted":true}\n'`, home, failOnce, failOnce, deletesLog, deletesLog))
 	if row := mv.row(second); row.BackendType == "remote" {
 		t.Fatalf("a failed teardown moved the session back to the sandbox: %+v", row)
 	}
+	mv.assertNoSandboxAgent()
 	waitFor(t, "the daemon to retry the sandbox's teardown", 2*time.Minute, func() bool {
 		d := mv.deletes(second)
 		return len(d) == 2 && strings.HasSuffix(d[0], " failed") && !strings.HasSuffix(d[1], " failed")
 	})
+	if p := mv.deletePhase(second, mv.deletes(second)[1]); p != string(move.PhaseCommitted) {
+		t.Fatalf("the retried delete_cmd ran with %s's move at phase %q, want %q", second, p, move.PhaseCommitted)
+	}
 	waitFor(t, "the move record to clear once the sandbox is gone", 30*time.Second, func() bool {
 		r := mv.row(second)
 		return r.Move == nil && r.BackendType != "remote"
 	})
+	// A full retry cadence has passed since step 4: the first session's
+	// sandbox was still deleted exactly once.
+	mv.assertDeletedOnceAfterCommit(title)
 	t.Logf("moved to hook and back twice; a failed delete_cmd was retried; refusals left the sandbox untouched")
 }
 
@@ -399,6 +425,88 @@ func (m *moveE2E) deletes(title string) []string {
 		}
 	}
 	return out
+}
+
+// deletePhase is the move phase title's own row had when delete_cmd logged
+// line: the rows it copied, decoded, and the one with that title found.
+func (m *moveE2E) deletePhase(title, line string) string {
+	m.t.Helper()
+	fields := strings.Fields(line)
+	if len(fields) < 2 {
+		m.t.Fatalf("delete_cmd's log line %q has no rows file", line)
+	}
+	raw, err := os.ReadFile(fields[1])
+	if err != nil {
+		m.t.Fatalf("reading the rows delete_cmd copied: %v", err)
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	for {
+		var doc any
+		if err := dec.Decode(&doc); err != nil {
+			break
+		}
+		if p, ok := findRowPhase(doc, title); ok {
+			return p
+		}
+	}
+	m.t.Fatalf("no row titled %s in the rows delete_cmd copied (%s)", title, fields[1])
+	return ""
+}
+
+// findRowPhase finds, anywhere in a decoded instances file, the row titled
+// title and returns its move phase ("" for a row with no move).
+func findRowPhase(v any, title string) (string, bool) {
+	switch x := v.(type) {
+	case map[string]any:
+		if x["title"] == title {
+			mv, _ := x["move"].(map[string]any)
+			p, _ := mv["phase"].(string)
+			return p, true
+		}
+		for _, c := range x {
+			if p, ok := findRowPhase(c, title); ok {
+				return p, true
+			}
+		}
+	case []any:
+		for _, c := range x {
+			if p, ok := findRowPhase(c, title); ok {
+				return p, true
+			}
+		}
+	}
+	return "", false
+}
+
+// assertDeletedOnceAfterCommit checks delete_cmd ran exactly once for title's
+// sandbox, with its own row's move committed.
+func (m *moveE2E) assertDeletedOnceAfterCommit(title string) {
+	m.t.Helper()
+	d := m.deletes(title)
+	if len(d) != 1 || strings.HasSuffix(d[0], " failed") {
+		m.t.Fatalf("delete_cmd calls for %s = %q, want exactly one", title, d)
+	}
+	if p := m.deletePhase(title, d[0]); p != string(move.PhaseCommitted) {
+		m.t.Fatalf("delete_cmd ran with %s's move at phase %q, want %q", title, p, move.PhaseCommitted)
+	}
+}
+
+// assertNoSandboxAgent checks no agent the sandbox ever launched still runs:
+// once the local agent runs, the sandbox's must have stopped.
+func (m *moveE2E) assertNoSandboxAgent() {
+	m.t.Helper()
+	var alive string
+	waitFor(m.t, "the sandbox's agent to have stopped", 15*time.Second, func() bool {
+		alive = m.host.exec(m.t, `for p in $(cat /root/af-move-e2e-agent.pids 2>/dev/null); do kill -0 "$p" 2>/dev/null && echo "$p"; done; true`)
+		return strings.TrimSpace(alive) == ""
+	})
+}
+
+// networkOrigin repoints a sandbox clone's origin, a path on the host in this
+// harness, at a network URL nothing fetches from, as a real sandbox's is.
+func networkOrigin(t *testing.T, host *sandboxHost, checkout string) {
+	t.Helper()
+	host.execOK(t, "git -c safe.directory='*' -C "+shQuote(checkout)+" remote set-url origin https://git.example.invalid/repo.git")
 }
 
 // assertUnmoved checks a refused move changed nothing: the row still in the

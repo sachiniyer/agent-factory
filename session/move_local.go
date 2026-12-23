@@ -9,7 +9,6 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/sachiniyer/agent-factory/internal/printsafety"
 	"github.com/sachiniyer/agent-factory/log"
 	"github.com/sachiniyer/agent-factory/move"
 	"github.com/sachiniyer/agent-factory/session/git"
@@ -364,12 +363,13 @@ func (i *Instance) TeardownRemoteForMove() error {
 const moveBackIgnoredCap = 50
 
 // MoveSafeList renders a list the sandbox chose for a terminal, a log or a
-// reply: each entry stripped of what must not reach a terminal (printsafety),
+// reply: each entry quoted and escaped when it holds what must not reach a
+// terminal (moveSafeName),
 // at most moveBackIgnoredCap of them, then how many more.
 func MoveSafeList(items []string) string {
 	shown := make([]string, 0, min(len(items), moveBackIgnoredCap)+1)
 	for _, p := range items[:min(len(items), moveBackIgnoredCap)] {
-		shown = append(shown, printsafety.Field(p))
+		shown = append(shown, moveSafeName(p))
 	}
 	if more := len(items) - moveBackIgnoredCap; more > 0 {
 		shown = append(shown, fmt.Sprintf("and %d more", more))

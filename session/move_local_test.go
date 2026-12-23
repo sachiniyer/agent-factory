@@ -135,7 +135,7 @@ func TestMoveBackRefusal(t *testing.T) {
 		"gone":           {WorkspaceFacts{}, "workspace is gone"},
 		"stash":          {WorkspaceFacts{Exists: true, Stashes: 2}, "2 stash"},
 		"not measured":   {WorkspaceFacts{Exists: true}, "upgrade the sandbox's af"},
-		"other branches": {WorkspaceFacts{Exists: true, Beyond: &MoveBackBeyond{Commits: 1, Refs: []string{"x"}}}, "1 commit(s) neither on the session's branch nor pushed, on x"},
+		"other branches": {WorkspaceFacts{Exists: true, Beyond: &MoveBackBeyond{Commits: 1, Refs: []string{"x"}}}, "1 commit(s) neither on the session's branch nor pushed to a remote outside the sandbox, on x"},
 		"ignored":        {WorkspaceFacts{Exists: true, Beyond: nothing, Ignored: []string{".env", "node_modules/"}}, ".env, node_modules/; copy them out, or pass --discard-ignored"},
 	} {
 		require.ErrorContains(t, MoveBackRefusal(tc.f, false, nil), tc.want, name)
@@ -235,7 +235,8 @@ func TestLocalMoveBranchOnlyAheadIsNotDiverged(t *testing.T) {
 }
 
 func TestMoveSafeList(t *testing.T) {
-	require.Equal(t, "a, b[2J", MoveSafeList([]string{"a", "b\x1b[2J"}), "the escape is stripped; what is left prints as text")
+	require.Equal(t, `a, "b\x1b[2J"`, MoveSafeList([]string{"a", "b\x1b[2J"}), "the escape is escaped, so nothing reaches the terminal raw")
+	require.Equal(t, `"new\nline.txt", "\x01ctl.txt"`, MoveSafeList([]string{"new\nline.txt", "\x01ctl.txt"}), "each name reads as the file it is")
 	many := make([]string, 53)
 	for i := range many {
 		many[i] = "x"

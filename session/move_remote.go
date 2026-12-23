@@ -64,8 +64,11 @@ func MeasureWorkspaceFor(checkout, clone string, req WorkspaceFactsRequest) Work
 		if err != nil {
 			facts.Unverified = append(facts.Unverified, "ignored")
 		}
-		facts.Ignored = ignored
-		facts.Beyond = measureMoveBackBeyond(checkout)
+		// The clone directory's ignored files join the one confirmed discard
+		// list, by full path in the sandbox.
+		beyond, cloneIgnored := measureMoveBackBeyond(checkout)
+		facts.Ignored = append(ignored, cloneIgnored...)
+		facts.Beyond = beyond
 	}
 	return facts
 }
