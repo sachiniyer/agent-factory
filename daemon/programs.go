@@ -57,9 +57,10 @@ type ProgramOption struct {
 	// Name is the wire value: what a client sends back as CreateSessionRequest.Program,
 	// and — absent a label to render — what it shows the user verbatim.
 	Name string `json:"name"`
-	// NotFound marks a program whose executable is absent on the daemon's host,
-	// for a repo whose sessions run there (see the note above). False means
-	// found, or not checked.
+	// NotFound marks a program whose executable is absent on the daemon's host
+	// — on the daemon's PATH and its login shell's, as a create checks — for a
+	// repo whose sessions run there (see the note above). False means found, or
+	// not checked.
 	NotFound bool `json:"not_found,omitempty"`
 }
 
@@ -82,8 +83,9 @@ type ListProgramsResponse struct {
 }
 
 // ListPrograms reports the selectable agent programs, and which one an
-// unspecified create resolves to. It is read-only: it starts nothing, dials
-// nothing, and touches no session state.
+// unspecified create resolves to. It is read-only: it touches no session state
+// and dials nothing. Its not-found marks run the create's install check, which
+// may start one login shell to confirm a miss.
 func (s *controlServer) ListPrograms(req ListProgramsRequest, resp *ListProgramsResponse) error {
 	resp.Programs = programCatalog(tmux.SupportedPrograms)
 
@@ -128,13 +130,17 @@ func markProgramsNotFound(programs []ProgramOption, cfg *config.Config, repoPath
 	if err != nil || !local {
 		return
 	}
+	// One confirmation for the whole catalog: however many agents miss the
+	// daemon's PATH, opening the dialog waits for one shell start at most.
+	confirm := confirmOnLoginShell()
 	for i := range programs {
-		programs[i].NotFound = programNotFound(cfg, programs[i].Name, workspace)
+		programs[i].NotFound = programNotFound(cfg, programs[i].Name, workspace, confirm)
 	}
 }
 
-// programNotFound is the install check the marks use; a package var so tests
-// answer it without the test machine's PATH.
+// programNotFound is the install check the marks use: the one a create runs,
+// with the same login-shell confirmation (#6404). A package var so tests answer
+// it without the test machine's PATH.
 var programNotFound = preflight.ProgramNotFound
 
 // programCatalog turns a list of agent names into the options a client renders,
