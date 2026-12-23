@@ -29,7 +29,6 @@ func TestHandoffStatusShowsAndResetClearsTheQuarantine(t *testing.T) {
 	}
 
 	var status HandoffStatusResponse
-	status = HandoffStatusResponse{}
 	require.NoError(t, s.HandoffStatus(HandoffStatusRequest{}, &status))
 	require.Equal(t, []HandoffQuarantineEntry{
 		{Path: "/home/a/r1.jsonl", Covered: 40, At: at},
@@ -111,7 +110,6 @@ func TestHandoffResetQuarantineMatchesThePrintedPath(t *testing.T) {
 		require.NoError(t, err)
 	}
 	var status HandoffStatusResponse
-	status = HandoffStatusResponse{}
 	require.NoError(t, s.HandoffStatus(HandoffStatusRequest{}, &status))
 	require.Len(t, status.Quarantine, 2)
 	printed := status.Quarantine[0].Path
