@@ -3,7 +3,6 @@ package move
 import (
 	"context"
 	"fmt"
-	"os/exec"
 	"strings"
 	"time"
 )
@@ -258,13 +257,11 @@ func sourceUnchanged(ctx context.Context, worktree string, snap *Snapshot) error
 	if err := refuseDirtySubmodules(ctx, worktree); err != nil {
 		return changed("a submodule has uncommitted changes")
 	}
-	cmd := exec.CommandContext(ctx, "sh", "-c", snap.VerifyCommand())
-	cmd.Dir = worktree
-	out, err := cmd.Output()
+	tree, err := workingTree(ctx, worktree)
 	if err != nil {
 		return fmt.Errorf("recheck the local worktree: %w", err)
 	}
-	if strings.TrimSpace(string(out)) != snap.Tree {
+	if tree != snap.Tree {
 		return changed("something other than the agent wrote to it")
 	}
 	return nil
