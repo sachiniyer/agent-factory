@@ -1,7 +1,9 @@
 package session
 
 import (
+	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
@@ -50,15 +52,16 @@ func TestRecoverRefusesToReapAKeptWorkspaceWithUnsavedWork(t *testing.T) {
 		}
 	}
 	for name, host := range map[string]func(string) ([]byte, error){
-		"uncommitted": answer("UNCOMMITTED /home/u/.af-sessions/s/s-wt"),
-		"unpushed":    answer("UNPUSHED /home/u/.af-sessions/s/s-wt 2"),
-		"stashed":     answer("STASHED /home/u/.af-sessions/s/workspace"),
-		"unreadable":  answer("UNREADABLE /home/u/.af-sessions/s/s-wt"),
+		"uncommitted":       answer("UNCOMMITTED /home/u/.af-sessions/s/s-wt"),
+		"unpushed":          answer("UNPUSHED /home/u/.af-sessions/s/s-wt 2"),
+		"stashed":           answer("STASHED /home/u/.af-sessions/s/workspace"),
+		"unreadable":        answer("UNREADABLE /home/u/.af-sessions/s/s-wt"),
+		"unpushed-branches": answer("UNPUSHED-BRANCHES /home/u/.af-sessions/s/workspace 1"),
 	} {
 		i, reaps := keptWorkspaceRow(t, host)
 		err := recoverSandbox(i)
 		require.Error(t, err, name)
-		assert.Contains(t, err.Error(), strings.ToUpper(name), name)
+		assert.Contains(t, err.Error(), name+" /home/u/.af-sessions/s/", name)
 		assert.Contains(t, err.Error(), "af sessions restore --repo", name)
 		assert.Contains(t, err.Error(), "--force-reap -- s", name)
 		assert.Zero(t, *reaps, "%s: the kept workspace is not reaped", name)
@@ -72,10 +75,33 @@ func TestRecoverRefusesToReapAKeptWorkspaceWithUnsavedWork(t *testing.T) {
 	err := recoverSandbox(i)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "may pass once the host answers")
+	assert.ErrorIs(t, err, ErrKeptWorkspaceUnanswered, "a host that does not answer is a wait, not a failed attempt")
 	assert.Zero(t, *reaps)
 	for _, readOnly := range []string{"status --porcelain", "--not --remotes", "refs/stash"} {
 		assert.Contains(t, asked, readOnly)
 	}
+
+	// The check's own budget, named when it runs out.
+	i, _ = keptWorkspaceRow(t, func(string) ([]byte, error) {
+		return nil, fmt.Errorf("ssh timed out after 2m0s: %w", context.DeadlineExceeded)
+	})
+	err = i.refuseReplacingUnsavedWork()
+	assert.ErrorIs(t, err, ErrKeptWorkspaceUnanswered)
+	assert.Contains(t, err.Error(), "ran out of time after")
+
+	// What the host prints is sanitized and capped; a line the check does not
+	// know (git's own stderr, or a hostile host) is one unreadable item.
+	var lines []string
+	for n := range 20 {
+		lines = append(lines, fmt.Sprintf("UNCOMMITTED /wt%d\x1b[31m", n))
+	}
+	i, _ = keptWorkspaceRow(t, answer(append(lines, "fatal: detected dubious ownership")...))
+	err = i.refuseReplacingUnsavedWork()
+	require.Error(t, err)
+	assert.NotContains(t, err.Error(), "\x1b", "control sequences never reach a terminal")
+	assert.NotContains(t, err.Error(), "dubious ownership")
+	assert.Contains(t, err.Error(), "unreadable output from the host's git")
+	assert.Equal(t, keptWorkFoundCap, strings.Count(err.Error(), "uncommitted /wt"))
 
 	// Past the guard, this fixture's placement check refuses before any reap,
 	// so "replaced as before" is: the guard lets the replacement through.
@@ -129,6 +155,14 @@ func TestKeptWorkScriptReadsARealWorkspace(t *testing.T) {
 	require.NoError(t, os.WriteFile(filepath.Join(wt, "new.txt"), []byte("y"), 0o644))
 	gitOut(t, wt, "-c", "user.email=t@t", "-c", "user.name=t", "stash", "-q")
 	assert.Contains(t, run(sessionDir), "STASHED "+clone)
+
+	// A commit on a branch nobody has checked out counts too.
+	gitOut(t, clone, "branch", "side", "af/s")
+	gitOut(t, wt, "reset", "-q", "--hard", "HEAD~1")
+	gitOut(t, clone, "stash", "clear")
+	out = run(sessionDir)
+	assert.NotContains(t, out, "UNPUSHED "+wt)
+	assert.Contains(t, out, "UNPUSHED-BRANCHES "+clone+" 1")
 
 	assert.Contains(t, run(filepath.Join(t.TempDir(), "gone")), "GONE")
 }
