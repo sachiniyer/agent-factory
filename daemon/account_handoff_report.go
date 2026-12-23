@@ -430,8 +430,13 @@ func (m *Manager) deliverHandoffReport(key string, queued []queuedReport) (repor
 		if errors.Is(err, errReportHeld) {
 			return reportHeld, rows
 		}
-		m.warn().Printf("account-handoff report to %q: %v", target.Title, err)
-		return reportDropped, rows
+		if isNotAttemptedErr(err) { // provably nothing reached the recipient
+			m.warn().Printf("account-handoff report to %q: %v", target.Title, err)
+			return reportDropped, rows
+		}
+		m.warn().Printf("account-handoff report to %q (recipient %s): %v — the digest was submitted but its arrival could not be confirmed; not resending it, check that session for the digest",
+			target.Title, key, err)
+		return reportUnconfirmed, rows
 	}
 	// A nil error means the submission call returned, not that the digest
 	// landed; the status says which of three things happened.

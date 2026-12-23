@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -135,4 +136,40 @@ func TestStaleSpecDropsOnlyItsOwnRows(t *testing.T) {
 	require.NotContains(t, sends[0], "from-bare-title", "the stale spec's row is not sent")
 	require.Contains(t, pending[inst.ID].sent, handoff.ReportSignature(fresh))
 	require.NotContains(t, pending[inst.ID].sent, handoff.ReportSignature(stale), "nor marked sent")
+}
+
+// failingSendBackend submits the prompt, then fails: the ambiguous send.
+type failingSendBackend struct{ verdictRecordingBackend }
+
+func (b failingSendBackend) SendPromptCommandWithStatus(_ *session.Instance, prompt string) (session.PromptDeliveryStatus, error) {
+	b.rec.add(prompt)
+	return session.PromptCouldNotConfirm, errors.New("transport reset after the paste")
+}
+
+// A send that fails after the paste may have landed (#6776 PR 5b review), so
+// the halt counts as sent and the next reannouncement sends nothing.
+func TestAmbiguousSendErrorCountsAsSent(t *testing.T) {
+	t.Setenv("AGENT_FACTORY_HOME", testguard.SocketTempDir(t))
+	repoPath := setupControlRepo(t)
+	repo, err := config.RepoFromPath(repoPath)
+	require.NoError(t, err)
+	cfg := config.DefaultConfig()
+	cfg.AccountHandoff.Mode = config.AccountHandoffModeShadow
+	cfg.AccountHandoff.ReportTo = "observer"
+	manager, _ := newManagerCapturingWarnings(t, cfg)
+	inst, rec := stashReportReadyRecipient(t, manager, repo.ID, repoPath, session.PromptDelivered)
+	inst.SetBackend(failingSendBackend{verdictRecordingBackend{
+		recordingBackend: recordingBackend{readyFakeBackend{session.NewFakeBackend()}, rec},
+		verdict:          session.PromptDelivered,
+	}})
+	halt := handoff.EventRow{Kind: handoff.EventHalted, ReasonCode: handoff.ReasonMoverHalted,
+		SessionKey: "mover", Mode: "shadow", Params: map[string]string{"halt_reason": handoff.HaltMoveFailed}}
+	job := handoffReportJob{spec: "observer", key: inst.ID, rows: []handoff.EventRow{halt}}
+	pending := map[string]*reportPending{}
+
+	manager.queueReportJob(pending, job)
+	require.Len(t, rec.snapshot(), 1, "the paste was submitted")
+	require.Contains(t, pending[inst.ID].sent, handoff.ReportSignature(halt))
+	manager.queueReportJob(pending, job) // the engine's reannouncement
+	require.Len(t, rec.snapshot(), 1, "a send that may have landed is not repeated")
 }
