@@ -522,6 +522,9 @@ button:disabled,
   color: var(--af-ink-muted);
   white-space: pre;
 }
+.af-notify > :is(.af-notify__label, .af-notify__sep, .af-notify__status) {
+  display: none;
+}
 .af-notify__steps {
   margin: var(--af-space-2) 0 0;
   padding-left: var(--af-space-4);
@@ -2729,10 +2732,14 @@ body[data-project-color] [data-af-theme=dark] {
     column-gap: var(--af-space-1);
     text-align: left;
   }
-  .af-appbar-tools .af-notify__sep {
+  .af-appbar-tools .af-notify > .af-notify__label {
+    display: inline;
+  }
+  .af-appbar-tools .af-notify > .af-notify__sep {
     display: none;
   }
-  .af-appbar-tools .af-notify__status {
+  .af-appbar-tools .af-notify > .af-notify__status {
+    display: inline;
     grid-column: 2;
     white-space: normal;
   }

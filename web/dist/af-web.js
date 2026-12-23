@@ -15512,7 +15512,7 @@ var NotificationsControl = class {
     this.statusEl = h("span", { class: "af-notify__status" });
     const sep = h("span", { class: "af-notify__sep" }, " \xB7 ");
     sep.setAttribute("aria-hidden", "true");
-    const btn = h("button", { type: "button", class: "af-ghost af-notify" }, icon("bell"), h("span", {}, "Notifications"), sep, this.statusEl);
+    const btn = h("button", { type: "button", class: "af-ghost af-notify" }, icon("bell"), h("span", { class: "af-notify__label" }, "Notifications"), sep, this.statusEl);
     btn.addEventListener("click", () => this.openDialog());
     this.el = btn;
     void this.refresh();
@@ -15568,7 +15568,10 @@ var NotificationsControl = class {
     this.paint();
   }
   paint() {
-    this.statusEl.textContent = this.state === "on" && this.unconfirmed ? "Not confirmed" : notifyCopy(this.state, this.secure).status;
+    const status = this.state === "on" && this.unconfirmed ? "Not confirmed" : notifyCopy(this.state, this.secure).status;
+    this.statusEl.textContent = status;
+    this.el.title = `Notifications \xB7 ${status}`;
+    this.el.setAttribute("aria-label", `Notifications: ${status}`);
     this.el.dataset.state = this.state;
   }
   /** Subscribed under the daemon's current key, and the daemon told about it,

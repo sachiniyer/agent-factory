@@ -181,3 +181,15 @@ test("a device the daemon could not confirm says so, not a plain On", async () =
     assert.match((c.el as unknown as FakeElement).textContent, /Not confirmed/);
   } finally { restore(); dom.restore(); }
 });
+
+test("the bell alone carries its name and state: aria-label and title", async () => {
+  const dom = installFakeDom();
+  try {
+    const { device } = fakeDevice({ permission: "denied" });
+    const { c } = control(device);
+    await c.refresh();
+    const el = c.el as unknown as FakeElement;
+    assert.equal(el.getAttribute("aria-label"), "Notifications: Blocked");
+    assert.equal(el.title, "Notifications · Blocked");
+  } finally { dom.restore(); }
+});

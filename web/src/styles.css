@@ -652,6 +652,13 @@ button:disabled,
   white-space: pre;
 }
 
+/* The desktop bar shows the bell alone: the words would wrap the bar onto a
+ * second row at its narrowest width. The button's title and aria-label carry
+ * the name and state; the phone menu below shows the words. */
+.af-notify > :is(.af-notify__label, .af-notify__sep, .af-notify__status) {
+  display: none;
+}
+
 .af-notify__steps {
   margin: var(--af-space-2) 0 0;
   padding-left: var(--af-space-4);
@@ -3505,11 +3512,16 @@ body[data-project-color] [data-af-theme="dark"] {
     text-align: left;
   }
 
-  .af-appbar-tools .af-notify__sep {
+  .af-appbar-tools .af-notify > .af-notify__label {
+    display: inline;
+  }
+
+  .af-appbar-tools .af-notify > .af-notify__sep {
     display: none;
   }
 
-  .af-appbar-tools .af-notify__status {
+  .af-appbar-tools .af-notify > .af-notify__status {
+    display: inline;
     grid-column: 2;
     white-space: normal;
   }

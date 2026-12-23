@@ -161,7 +161,9 @@ export class NotificationsControl {
     this.statusEl = h("span", { class: "af-notify__status" });
     const sep = h("span", { class: "af-notify__sep" }, " · ");
     sep.setAttribute("aria-hidden", "true");
-    const btn = h("button", { type: "button", class: "af-ghost af-notify" }, icon("bell"), h("span", {}, "Notifications"), sep, this.statusEl);
+    // On a desktop bar the button is the bell alone, named by aria-label and
+    // titled with its state; the words show in the phone's More menu (styles.css).
+    const btn = h("button", { type: "button", class: "af-ghost af-notify" }, icon("bell"), h("span", { class: "af-notify__label" }, "Notifications"), sep, this.statusEl);
     btn.addEventListener("click", () => this.openDialog());
     this.el = btn;
     void this.refresh();
@@ -203,7 +205,10 @@ export class NotificationsControl {
   }
 
   private paint(): void {
-    this.statusEl.textContent = this.state === "on" && this.unconfirmed ? "Not confirmed" : notifyCopy(this.state, this.secure).status;
+    const status = this.state === "on" && this.unconfirmed ? "Not confirmed" : notifyCopy(this.state, this.secure).status;
+    this.statusEl.textContent = status;
+    this.el.title = `Notifications · ${status}`;
+    this.el.setAttribute("aria-label", `Notifications: ${status}`);
     this.el.dataset.state = this.state;
   }
 
