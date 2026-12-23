@@ -622,6 +622,22 @@ export class TerminalKeybar {
     this.paste(text);
   }
   /**
+   * Voice input's corrections (#8797): `count` backspaces (DEL, what the
+   * Backspace key sends). Keybar-sourced like sendPaste, so an armed sticky
+   * Ctrl/Alt neither rewrites them nor is consumed by them, and queued behind a
+   * pending IME commit the same way, so they keep their order with the pastes
+   * around them. The only control byte voice input ever sends.
+   */
+  sendErase(count: number): void {
+    if (this.disposed || count <= 0) return;
+    const run = (): void => {
+      this.markUserInput(undefined, true);
+      this.input("\x7f".repeat(count));
+    };
+    if (this.softInput.deferAfterPendingComposition(run)) return;
+    run();
+  }
+  /**
    * The never-silent fallback for requestPaste: a small sheet with a focused
    * textarea. A long press inside opens the OS paste menu (or the user types),
    * and Send routes the text through the same sendPaste path a direct

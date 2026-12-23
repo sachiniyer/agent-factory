@@ -299,8 +299,14 @@ export class AttachTerminal {
   /** The last input was dictation (#8736): set after its paste, whose onData
    *  fires synchronously, and cleared by any later input. */
   private dictated = false;
+  /** Counts every input this page sent to the terminal (#8797): voice input
+   *  compares it with what it saw after its own last edit, and freezes its text
+   *  when anything else was sent in between. */
+  private inputSeq = 0;
   readonly voiceTarget: VoiceTarget = {
     paste: (text) => { this.keybar.sendPaste(text); this.dictated = true; },
+    erase: (count) => { this.keybar.sendErase(count); this.dictated = true; },
+    mark: () => this.inputSeq,
     continues: () => this.dictated,
     notice: (message) => this.flashNotice(message),
     focus: () => this.focus(),
@@ -908,7 +914,7 @@ export class AttachTerminal {
     // (regular chars and key escape sequences alike); UTF-8 encode it so a typed
     // multibyte char reaches the PTY as the same bytes a real terminal would send.
     this.term.onKey(({ domEvent }) => this.keybar.markUserInput(domEvent));
-    this.term.onData((data) => { this.dictated = false; this.sendInput(this.keybar.transform(data)); });
+    this.term.onData((data) => { this.dictated = false; this.inputSeq += 1; this.sendInput(this.keybar.transform(data)); });
     // Mouse reports in xterm's DEFAULT encoding (wheel/click without SGR 1006)
     // leave on the binary channel — a byte string, one char per byte.
     this.term.onBinary((data) => this.sendBinary(data));

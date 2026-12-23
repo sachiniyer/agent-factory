@@ -1,6 +1,8 @@
-// Voice input (#8736): pins what reaches the terminal (final results only, as
-// plain words, once each, never a newline), when listening stops, and what is
-// dropped after a stop — against a fake recogniser, with no browser microphone.
+// Voice input (#8736, #8797): pins what reaches the terminal (plain words typed
+// as they are recognised, corrected by the smallest edit, never a newline, and
+// never a deletion of anything voice did not type for a result still open),
+// when listening stops, and what is dropped after a stop — against a fake
+// recogniser and a fake terminal line, with no browser microphone.
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -8,6 +10,7 @@ import assert from "node:assert/strict";
 import {
   FINISH_MS, type Recogniser, SILENT_MS, type SpeechHost, VOICE_EMPTY, VOICE_FAILED, VOICE_INSECURE, VOICE_PRIVACY, VOICE_SILENT, VOICE_UNSUPPORTED,
   EMPTY_END_MS, VOICE_BLOCKED, VOICE_NO_TERMINAL, VoiceInput, type VoiceTarget, sanitiseSpeech, voiceErrorReason, voiceStopMessage,
+  EDIT_MS, graphemes, voiceEdit,
 } from "./voice-input.js";
 import type { SheetCopy } from "./terminal-keybar.js";
 
@@ -66,9 +69,20 @@ function rig(opts: { create?: boolean; secure?: boolean; available?: string; rem
     clearTimer: (t) => { (t as { live: boolean }).live = false; },
   };
   const voice = new VoiceInput(host);
-  const target = (): VoiceTarget & { pasted: string[]; notices: string[]; focused: number; sheets: SheetCopy[]; dictated: boolean } => {
-    const t = { pasted: [] as string[], notices: [] as string[], focused: 0, sheets: [] as SheetCopy[], dictated: false,
-      paste(text: string) { t.pasted.push(text); t.dictated = true; }, notice(m: string) { t.notices.push(m); }, focus() { t.focused++; },
+  /** A terminal's input line as seen from here: pastes append, an erase
+   *  removes that many graphemes, and type() is the user's own key or paste. */
+  const target = (): VoiceTarget & { pasted: string[]; erased: number[]; screen: string; seq: number; notices: string[]; focused: number; sheets: SheetCopy[]; dictated: boolean; type(text: string): void; sent: string[] } => {
+    const t = { pasted: [] as string[], erased: [] as number[], screen: "", seq: 0, sent: [] as string[], notices: [] as string[], focused: 0, sheets: [] as SheetCopy[], dictated: false,
+      paste(text: string) { t.pasted.push(text); t.sent.push(text); t.screen += text; t.seq++; t.dictated = true; },
+      erase(count: number) {
+        t.erased.push(count); t.sent.push("\x7f".repeat(count));
+        const g = graphemes(t.screen);
+        t.screen = g.slice(0, Math.max(0, g.length - count)).join("");
+        t.seq++; t.dictated = true;
+      },
+      mark() { return t.seq; },
+      type(text: string) { t.screen += text; t.sent.push(text); t.seq++; t.dictated = false; },
+      notice(m: string) { t.notices.push(m); }, focus() { t.focused++; },
       sheet(copy: SheetCopy) { t.sheets.push(copy); }, continues() { return t.dictated; } };
     return t;
   };
@@ -160,7 +174,7 @@ test("a start() that throws falls back the same way", async () => {
   assert.equal(voice.state(), "idle");
 });
 
-test("start: continuous, final results only, browser language; the button hands focus back", async () => {
+test("start: continuous, interim results on, browser language; the button hands focus back", async () => {
   const { voice, target, recognisers } = rig();
   const t = target();
   voice.toggle(t);
@@ -168,13 +182,13 @@ test("start: continuous, final results only, browser language; the button hands 
   const r = recognisers[0];
   assert.equal(r.started, 1);
   assert.equal(r.continuous, true);
-  assert.equal(r.interimResults, false);
+  assert.equal(r.interimResults, true);
   assert.equal(r.lang, "en-GB");
   assert.equal(r.processLocally, undefined);
   assert.equal(voice.state(t), "listening");
   assert.equal(t.focused, 1);
   r.say("hel", false);
-  assert.deepEqual(t.pasted, []);
+  assert.deepEqual(t.pasted, ["hel"], "words appear while they are spoken (#8797)");
 });
 
 test("spacing: one space between consecutive results, never doubled, none leading", async () => {
@@ -572,4 +586,154 @@ test("covered: a dialog, sheet or drawer over the terminal stops listening; the 
   void asking.voice.start(asking.target());
   await Promise.resolve();
   assert.equal(asking.voice.state(), "starting", "its own notice does not stop it");
+});
+
+// --- typing while speaking (#8797) -------------------------------------------
+
+/** Starts listening on a fresh rig and returns what the interim tests need.
+ *  `revise` replaces the newest result's text, as a recogniser revises it. */
+async function speaking(opts: Parameters<typeof rig>[0] = {}) {
+  const r0 = rig(opts);
+  const t = r0.target();
+  await r0.voice.start(t);
+  const r = r0.recognisers[0];
+  const revise = (transcript: string, isFinal = false): void => {
+    r.results[r.results.length - 1] = { transcript, isFinal };
+    r.emit(r.results.length - 1);
+  };
+  /** Moves past the edit limit, so the next version is typed at once. */
+  const later = (): void => { r0.clock.now += EDIT_MS; };
+  return { ...r0, t, r, revise, later };
+}
+
+test("interim: a growing result is typed as it grows and ends as exactly the final text", async () => {
+  const { t, r, revise, later } = await speaking();
+  r.say("hel", false);
+  later(); revise("hello");
+  later(); revise("hello wor");
+  later(); revise("hello world", true);
+  assert.deepEqual(t.pasted, ["hel", "lo", " wor", "ld"]);
+  assert.deepEqual(t.erased, [], "growth never backspaces");
+  assert.equal(t.screen, "hello world");
+});
+
+test("interim: a corrected ending is backspaced and retyped, nothing more", async () => {
+  const { t, r, revise, later } = await speaking();
+  r.say("I'd like the cat", false);
+  later(); revise("I'd like the cut");
+  later(); revise("I'd like the cut please", true);
+  assert.deepEqual(t.erased, [2]);
+  assert.deepEqual(t.pasted, ["I'd like the cat", "ut", " please"]);
+  assert.equal(t.screen, "I'd like the cut please");
+});
+
+test("interim: a correction in the middle keeps the common start and retypes the rest", async () => {
+  const { t, r, revise, later } = await speaking();
+  r.say("send the file to bob", false);
+  later(); revise("send a file to bob", true);
+  assert.deepEqual(t.erased, [graphemes("the file to bob").length]);
+  assert.deepEqual(t.pasted.at(-1), "a file to bob");
+  assert.equal(t.screen, "send a file to bob");
+});
+
+for (const [what, input] of [["a key", "x"], ["a paste", " pasted text"], ["Enter", "\r"]] as const) {
+  test(`freeze: ${what} between two versions keeps what is typed and deletes nothing afterwards`, async () => {
+    const { t, r, revise, later } = await speaking();
+    r.say("hello wor", false);
+    t.type(input);
+    const sent = t.sent.length;
+    later(); revise("hello wo");
+    later(); revise("hello world", true);
+    assert.equal(t.sent.length, sent, "nothing of the frozen result is sent again, no backspace");
+    assert.equal(t.screen, `hello wor${input}`);
+    // The next result starts fresh, after a space.
+    r.say("next", false);
+    later(); revise("next one", true);
+    assert.deepEqual(t.erased, []);
+    assert.equal(t.screen, `hello wor${input} next one`);
+  });
+}
+
+test("final: a final result delivered again changes nothing", async () => {
+  const { t, r } = await speaking();
+  r.say("deploy it");
+  r.emit(0);
+  r.emit(0);
+  r.say("now");
+  r.emit(0);
+  assert.equal(t.screen, "deploy it now");
+  assert.deepEqual(t.erased, []);
+  assert.deepEqual(t.pasted, ["deploy it", " now"]);
+});
+
+for (const [stop, run] of [
+  ["Esc", (s: Awaited<ReturnType<typeof speaking>>) => { assert.ok(s.voice.escape()); }],
+  ["a session or tab switch", (s: Awaited<ReturnType<typeof speaking>>) => s.voice.shown(s.target())],
+  ["a closed terminal", (s: Awaited<ReturnType<typeof speaking>>) => s.voice.release(s.t)],
+  ["a dialog over the terminal", (s: Awaited<ReturnType<typeof speaking>>) => s.voice.covered()],
+  ["a recogniser error", (s: Awaited<ReturnType<typeof speaking>>) => s.r.onerror?.({ error: "network" })],
+  ["a silent recogniser", (s: Awaited<ReturnType<typeof speaking>>) => s.fire(SILENT_MS)],
+  ["the recogniser ending", (s: Awaited<ReturnType<typeof speaking>>) => s.r.onend?.()],
+] as const) {
+  test(`stop: ${stop} leaves the words already typed and sends no more`, async () => {
+    const s = await speaking({ worked: true });
+    s.r.say("hello wor", false);
+    s.revise("hello wxyz"); // within the edit limit: waits for its timer
+    const sent = s.t.sent.length;
+    run(s);
+    assert.equal(s.voice.state(), "idle");
+    for (const timer of [EDIT_MS, FINISH_MS]) { try { s.fire(timer); } catch { /* none left */ } }
+    s.revise("hello world", true);
+    assert.equal(s.t.sent.length, sent, "no backspace and no word after the stop");
+    assert.equal(s.t.screen, "hello wor");
+  });
+}
+
+test("stop: the graceful stop still takes the last correction", async () => {
+  const { voice, t, r, revise, later } = await speaking();
+  r.say("hello wor", false);
+  voice.toggle(t);
+  assert.equal(voice.state(t), "finishing");
+  later(); revise("hello world", true);
+  assert.equal(t.screen, "hello world");
+  r.onend?.();
+  assert.equal(voice.state(), "idle");
+});
+
+test("graphemes: a backspace removes a whole accented letter, combining mark or emoji", () => {
+  const decomposed = "cafe\u0301";
+  assert.equal(graphemes(decomposed).length, 4);
+  assert.deepEqual(voiceEdit("cafe", decomposed), { erase: 1, insert: "e\u0301" });
+  assert.deepEqual(voiceEdit("hi 👨‍👩‍👧 there", "hi 👍 there"), { erase: 7, insert: "👍 there" });
+  assert.equal(graphemes("👨‍👩‍👧🇬🇧").length, 2);
+  // Applying the edit to what is on screen always gives exactly the new text.
+  for (const [from, to] of [["नमस्ते", "नमस्कार"], ["안녕하세요", "안녕히 가세요"], ["naïve résumé", "naïve resume"], ["👋🏽 hi", "👋🏿 hi"]]) {
+    const { erase, insert } = voiceEdit(from, to);
+    const kept = graphemes(from);
+    assert.equal(kept.slice(0, kept.length - erase).join("") + insert, to, `${from} → ${to}`);
+  }
+});
+
+test("graphemes: interim corrections over combining characters and emoji leave exactly the final text", async () => {
+  const { t, r, revise, later } = await speaking();
+  r.say("cafe", false);
+  later(); revise("cafe\u0301 👨‍👩‍👧");
+  later(); revise("cafe\u0301 👍", true);
+  assert.equal(t.screen, "cafe\u0301 👍");
+  assert.deepEqual(t.erased, [1, 1]);
+});
+
+test("rate: interim edits come at most every EDIT_MS, end on the newest version, and nothing unchanged is sent", async () => {
+  const { t, r, revise, clock, fire } = await speaking();
+  r.say("one", false);
+  clock.now += 10; revise("one two");
+  clock.now += 10; revise("one two three");
+  clock.now += 10; revise("one two three four");
+  assert.deepEqual(t.pasted, ["one"], "the versions within EDIT_MS wait");
+  clock.now = EDIT_MS;
+  fire(EDIT_MS - 10); // armed by the first version that had to wait
+  assert.deepEqual(t.pasted, ["one", " two three four"], "one edit, to the newest version");
+  clock.now += EDIT_MS;
+  revise("one two three four");
+  assert.equal(t.sent.length, 2, "an unchanged version sends nothing");
 });

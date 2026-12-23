@@ -1,8 +1,18 @@
 // Voice input (#8736): the browser's own SpeechRecognition types what the user
 // says into one terminal, through the same paste path as the Paste key, and never
-// submits it. Only final results are inserted, stripped of every control
-// character and newline, so recognised text can neither press Enter nor drive the
-// terminal.
+// submits it. Recognised text is stripped of every control character and
+// newline, so it can neither press Enter nor drive the terminal.
+//
+// Words are typed while the user speaks (#8797). Recognisers revise the words
+// they have not finalised, so each new version is applied as the smallest edit:
+// keep the common start, backspace over the rest, paste the new end. The rule
+// that keeps this safe: af only ever deletes characters voice input itself typed
+// for text that is not final yet. Anything else sent to the terminal from this
+// page — a key, a paste, Enter, the phone's key bar — freezes that text: it
+// stays as typed, nothing of it is deleted any more, and later versions of it
+// are ignored. A final result closes its text for good. Backspaces count
+// graphemes, the backspace is the only control byte this ever sends, and edits
+// come at most every EDIT_MS, always ending on the newest version.
 //
 // The terminal is fixed when listening starts. The button stops gracefully: the
 // last word, which usually arrives just after the click, is still inserted while
@@ -59,6 +69,12 @@ export interface SpeechHost {
 /** Where recognised text goes: one terminal, fixed at start. */
 export interface VoiceTarget {
   paste(text: string): void;
+  /** Sends `count` backspaces: voice input's own corrections (#8797). */
+  erase(count: number): void;
+  /** Changes whenever this page sends the terminal any input, voice input's
+   *  own included: compared after voice's own last edit, it tells whether
+   *  anything else was sent since. */
+  mark(): number;
   notice(message: string): void;
   focus(): void;
   /** Opens the text sheet, synchronously (iOS raises the keyboard only then). */
@@ -80,6 +96,9 @@ export const VOICE_NO_TERMINAL = "Voice input types into a terminal — select a
 export const VOICE_BLOCKED = "Microphone blocked — allow it for this site in the browser's settings, or tap the microphone again to dictate with the keyboard instead.";
 export const VOICE_SILENT = "Voice input stopped answering";
 export const VOICE_EMPTY = "Voice input ended without hearing anything";
+/** The least time between two interim edits (#8797): a few a second, the
+ *  newest version always last. A final result is typed at once. */
+export const EDIT_MS = 250;
 /** How long "Finishing" waits for the last result after the button is clicked. */
 export const FINISH_MS = 3000;
 /** How long a recogniser may go without any event before af stops trusting it. */
@@ -118,12 +137,38 @@ export function sanitiseSpeech(text: string): string {
   return text.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, " ").replace(/\s+/g, " ").trim();
 }
 
+type GraphemeSegmenter = { segment(text: string): Iterable<{ segment: string }> };
+let segmenter: GraphemeSegmenter | null | undefined;
+
+/** What one backspace removes, in order: grapheme clusters where the browser
+ *  can segment them, so an accented letter, a combining mark or an emoji
+ *  sequence is one; code points otherwise. */
+export function graphemes(text: string): string[] {
+  if (segmenter === undefined) {
+    const Segmenter = (Intl as unknown as { Segmenter?: new (locale: undefined, options: { granularity: "grapheme" }) => GraphemeSegmenter }).Segmenter;
+    segmenter = Segmenter ? new Segmenter(undefined, { granularity: "grapheme" }) : null;
+  }
+  return segmenter ? Array.from(segmenter.segment(text), (s) => s.segment) : Array.from(text);
+}
+
+/** The smallest edit from `typed` to `want`: keep the common start, erase the
+ *  rest of `typed`, insert the rest of `want`. */
+export function voiceEdit(typed: string, want: string): { erase: number; insert: string } {
+  const a = graphemes(typed);
+  const b = graphemes(want);
+  let same = 0;
+  while (same < a.length && same < b.length && a[same] === b[same]) same += 1;
+  return { erase: a.length - same, insert: b.slice(same).join("") };
+}
+
 export class VoiceInput {
   private target: VoiceTarget | null = null;
   private recogniser: Recogniser | null = null;
   private current: VoiceState = "idle";
   private generation = 0;
   private timer: unknown = null;
+  /** The pending interim edit (#8797), dropped by every stop. */
+  private editTimer: unknown = null;
   private closePrompt: (() => void) | null = null;
   /** Consecutive quick empty ends, this page. */
   private emptyEnds = 0;
@@ -207,11 +252,18 @@ export class VoiceInput {
     this.recogniser = recogniser;
     recogniser.lang = host.lang;
     recogniser.continuous = true;
-    recogniser.interimResults = false;
+    recogniser.interimResults = true;
     if (local) recogniser.processLocally = true;
-    // Each final result is inserted once, by index: some Android browsers
-    // deliver the same final result again in a later event.
-    const inserted = new Set<number>();
+    // Results before `closed` are done with: final and typed, or frozen. A
+    // final result delivered again in a later event, as some Android browsers
+    // do, sits below it and changes nothing. `typed` is what voice typed for
+    // the results from `closed` up to `through`, not final yet; `mark` is the
+    // terminal's input mark after voice's own last edit.
+    let closed = 0;
+    let through = 0;
+    let typed = "";
+    let mark = target.mark();
+    let lastEdit = -Infinity;
     let wrote = target.continues();
     let heard = false;
     let startedAt = 0;
@@ -225,21 +277,71 @@ export class VoiceInput {
       target.notice(voiceStopMessage(reason, soft));
       this.abort();
     };
-    recogniser.onresult = (event) => {
-      if (generation !== this.generation) return;
-      heard = true;
-      for (let i = event.resultIndex; i < event.results.length; i++) {
-        const result = event.results[i];
-        if (!result?.isFinal || inserted.has(i)) continue;
-        inserted.add(i);
-        const text = sanitiseSpeech(result[0]?.transcript ?? "");
-        if (!text) continue;
+    // Types `want` for the open results up to `upTo`, as the smallest edit from
+    // what is typed. False when something else was sent to the terminal since
+    // voice's own last edit: that text is then frozen — closed as it stands,
+    // nothing of it deleted — and the caller starts afresh after it.
+    const edit = (want: string, upTo: number): boolean => {
+      if (target.mark() !== mark) {
+        mark = target.mark();
+        if (typed !== "") {
+          closed = through;
+          typed = "";
+          wrote = true;
+          return false;
+        }
+      }
+      const { erase, insert } = voiceEdit(typed, want);
+      if (erase === 0 && insert === "") { through = upTo; return true; }
+      if (erase > 0) target.erase(erase);
+      if (insert !== "") target.paste(insert);
+      typed = want;
+      through = upTo;
+      mark = target.mark();
+      lastEdit = host.now();
+      if (insert !== "") {
         host.store.set("worked", true);
         host.store.set("failed", false);
         this.emptyEnds = 0;
-        target.paste(wrote ? ` ${text}` : text);
-        wrote = true;
       }
+      return true;
+    };
+    let latest: ArrayLike<ArrayLike<{ transcript: string }> & { isFinal: boolean }> | null = null;
+    // Brings the terminal to the newest results: finals at once, interim
+    // versions at most every EDIT_MS, the newest always last.
+    const apply = (now: boolean): void => {
+      const results = latest;
+      if (!results) return;
+      const text = (i: number): string => sanitiseSpeech(results[i]?.[0]?.transcript ?? "");
+      for (let attempt = 0; attempt < 2; attempt++) {
+        let finals = closed;
+        while (finals < results.length && results[finals]?.isFinal) finals += 1;
+        const join = (from: number, to: number): string => {
+          const words: string[] = [];
+          for (let i = from; i < to; i++) { const t = text(i); if (t) words.push(t); }
+          return words.length === 0 ? "" : (wrote ? " " : "") + words.join(" ");
+        };
+        // The finals' text is a prefix of the whole: same lead, same separator.
+        const done = join(closed, finals);
+        const want = join(closed, results.length);
+        if (finals === closed && !now && host.now() - lastEdit < EDIT_MS) {
+          this.armEdit(lastEdit + EDIT_MS - host.now(), () => apply(true));
+          return;
+        }
+        if (!edit(want, results.length)) continue;
+        if (finals > closed) {
+          closed = finals;
+          if (done !== "") wrote = true;
+          typed = typed.slice(done.length);
+        }
+        return;
+      }
+    };
+    recogniser.onresult = (event) => {
+      if (generation !== this.generation) return;
+      heard = true;
+      latest = event.results;
+      apply(false);
       if (this.current === "listening") this.arm(SILENT_MS, () => fail(VOICE_SILENT, true));
     };
     recogniser.onerror = (event) => {
@@ -287,6 +389,9 @@ export class VoiceInput {
     this.generation += 1;
     if (this.timer !== null) this.host.clearTimer(this.timer);
     this.timer = null;
+    // Every stop leaves the words already typed: a pending correction goes.
+    if (this.editTimer !== null) this.host.clearTimer(this.editTimer);
+    this.editTimer = null;
     const close = this.closePrompt;
     this.closePrompt = null;
     close?.();
@@ -333,6 +438,17 @@ export class VoiceInput {
     if (this.timer !== null) this.host.clearTimer(this.timer);
     const generation = this.generation;
     this.timer = this.host.setTimer(() => { if (generation === this.generation) run(); }, ms);
+  }
+
+  /** One pending interim edit at a time; the newest results are read when it
+   *  runs. */
+  private armEdit(ms: number, run: () => void): void {
+    if (this.editTimer !== null) return;
+    const generation = this.generation;
+    this.editTimer = this.host.setTimer(() => {
+      this.editTimer = null;
+      if (generation === this.generation) run();
+    }, Math.max(0, ms));
   }
 
   private set(state: VoiceState): void {

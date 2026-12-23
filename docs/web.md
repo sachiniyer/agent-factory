@@ -144,11 +144,18 @@ the top bar beside **Keys** on a desktop, and beside the attention chip in the
 phone's top row (hidden there while **Reconnecting…** shows, and on a phone
 screen without a terminal). Tap it, allow the microphone, and speak; it reads **Listening** until you
 tap it again, press Esc, switch session, tab or view, or open a dialog or the
-phone's session drawer: a microphone never stays on out of sight. The words land in the
-session's input through the same path as **Paste** and are never submitted:
-newlines and control characters become spaces, and you press Enter yourself. A
-tap to stop keeps the last word, which usually arrives just after the tap; Esc,
-a switch, a lost connection or a hidden page drop it. Esc while listening (on a
+phone's session drawer: a microphone never stays on out of sight. The words appear in the
+session's input while you speak, through the same path as **Paste**, and are never submitted:
+newlines and control characters become spaces, and you press Enter yourself.
+When the browser revises a word it has not settled yet, af backspaces over just
+the part that changed and types the new end, so the input ends up as exactly the
+final text. af only ever backspaces over words it typed itself and the browser
+has not settled: if you type, paste or press any key while you speak, what is
+already there stays as it is, nothing of it is deleted, and af carries on with
+your next words. A tap to stop keeps the words already typed and still takes the
+browser's last correction, which usually arrives just after the tap; Esc, a
+switch, a lost connection or a hidden page keep the words already typed and
+change nothing more. Esc while listening (on a
 phone, the key bar's **Esc**) only stops listening and never reaches the agent.
 Dictating again right after a dictation, with no key in between, puts one space
 between the two. On a phone, starting leaves the on-screen keyboard down; the

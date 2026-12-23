@@ -8185,6 +8185,7 @@ var VOICE_NO_TERMINAL = "Voice input types into a terminal \u2014 select a sessi
 var VOICE_BLOCKED = "Microphone blocked \u2014 allow it for this site in the browser's settings, or tap the microphone again to dictate with the keyboard instead.";
 var VOICE_SILENT = "Voice input stopped answering";
 var VOICE_EMPTY = "Voice input ended without hearing anything";
+var EDIT_MS = 250;
 var FINISH_MS = 3e3;
 var SILENT_MS = 3e4;
 var EMPTY_END_MS = 2e3;
@@ -8210,6 +8211,21 @@ function voiceStopMessage(reason, soft) {
 function sanitiseSpeech(text) {
   return text.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, " ").replace(/\s+/g, " ").trim();
 }
+var segmenter;
+function graphemes(text) {
+  if (segmenter === void 0) {
+    const Segmenter = Intl.Segmenter;
+    segmenter = Segmenter ? new Segmenter(void 0, { granularity: "grapheme" }) : null;
+  }
+  return segmenter ? Array.from(segmenter.segment(text), (s) => s.segment) : Array.from(text);
+}
+function voiceEdit(typed, want) {
+  const a = graphemes(typed);
+  const b = graphemes(want);
+  let same = 0;
+  while (same < a.length && same < b.length && a[same] === b[same]) same += 1;
+  return { erase: a.length - same, insert: b.slice(same).join("") };
+}
 var VoiceInput = class {
   constructor(host) {
     this.host = host;
@@ -8219,6 +8235,8 @@ var VoiceInput = class {
   current = "idle";
   generation = 0;
   timer = null;
+  /** The pending interim edit (#8797), dropped by every stop. */
+  editTimer = null;
   closePrompt = null;
   /** Consecutive quick empty ends, this page. */
   emptyEnds = 0;
@@ -8304,9 +8322,13 @@ var VoiceInput = class {
     this.recogniser = recogniser;
     recogniser.lang = host.lang;
     recogniser.continuous = true;
-    recogniser.interimResults = false;
+    recogniser.interimResults = true;
     if (local) recogniser.processLocally = true;
-    const inserted = /* @__PURE__ */ new Set();
+    let closed = 0;
+    let through = 0;
+    let typed = "";
+    let mark = target.mark();
+    let lastEdit = -Infinity;
     let wrote = target.continues();
     let heard = false;
     let startedAt = 0;
@@ -8316,21 +8338,70 @@ var VoiceInput = class {
       target.notice(voiceStopMessage(reason, soft));
       this.abort();
     };
-    recogniser.onresult = (event) => {
-      if (generation !== this.generation) return;
-      heard = true;
-      for (let i = event.resultIndex; i < event.results.length; i++) {
-        const result = event.results[i];
-        if (!result?.isFinal || inserted.has(i)) continue;
-        inserted.add(i);
-        const text = sanitiseSpeech(result[0]?.transcript ?? "");
-        if (!text) continue;
+    const edit = (want, upTo) => {
+      if (target.mark() !== mark) {
+        mark = target.mark();
+        if (typed !== "") {
+          closed = through;
+          typed = "";
+          wrote = true;
+          return false;
+        }
+      }
+      const { erase, insert } = voiceEdit(typed, want);
+      if (erase === 0 && insert === "") {
+        through = upTo;
+        return true;
+      }
+      if (erase > 0) target.erase(erase);
+      if (insert !== "") target.paste(insert);
+      typed = want;
+      through = upTo;
+      mark = target.mark();
+      lastEdit = host.now();
+      if (insert !== "") {
         host.store.set("worked", true);
         host.store.set("failed", false);
         this.emptyEnds = 0;
-        target.paste(wrote ? ` ${text}` : text);
-        wrote = true;
       }
+      return true;
+    };
+    let latest = null;
+    const apply = (now) => {
+      const results = latest;
+      if (!results) return;
+      const text = (i) => sanitiseSpeech(results[i]?.[0]?.transcript ?? "");
+      for (let attempt = 0; attempt < 2; attempt++) {
+        let finals = closed;
+        while (finals < results.length && results[finals]?.isFinal) finals += 1;
+        const join = (from, to) => {
+          const words = [];
+          for (let i = from; i < to; i++) {
+            const t = text(i);
+            if (t) words.push(t);
+          }
+          return words.length === 0 ? "" : (wrote ? " " : "") + words.join(" ");
+        };
+        const done = join(closed, finals);
+        const want = join(closed, results.length);
+        if (finals === closed && !now && host.now() - lastEdit < EDIT_MS) {
+          this.armEdit(lastEdit + EDIT_MS - host.now(), () => apply(true));
+          return;
+        }
+        if (!edit(want, results.length)) continue;
+        if (finals > closed) {
+          closed = finals;
+          if (done !== "") wrote = true;
+          typed = typed.slice(done.length);
+        }
+        return;
+      }
+    };
+    recogniser.onresult = (event) => {
+      if (generation !== this.generation) return;
+      heard = true;
+      latest = event.results;
+      apply(false);
       if (this.current === "listening") this.arm(SILENT_MS, () => fail(VOICE_SILENT, true));
     };
     recogniser.onerror = (event) => {
@@ -8383,6 +8454,8 @@ var VoiceInput = class {
     this.generation += 1;
     if (this.timer !== null) this.host.clearTimer(this.timer);
     this.timer = null;
+    if (this.editTimer !== null) this.host.clearTimer(this.editTimer);
+    this.editTimer = null;
     const close = this.closePrompt;
     this.closePrompt = null;
     close?.();
@@ -8428,6 +8501,16 @@ var VoiceInput = class {
     this.timer = this.host.setTimer(() => {
       if (generation === this.generation) run();
     }, ms);
+  }
+  /** One pending interim edit at a time; the newest results are read when it
+   *  runs. */
+  armEdit(ms, run) {
+    if (this.editTimer !== null) return;
+    const generation = this.generation;
+    this.editTimer = this.host.setTimer(() => {
+      this.editTimer = null;
+      if (generation === this.generation) run();
+    }, Math.max(0, ms));
   }
   set(state) {
     if (this.current === state) return;
@@ -11466,6 +11549,22 @@ var TerminalKeybar = class {
     this.paste(text);
   }
   /**
+   * Voice input's corrections (#8797): `count` backspaces (DEL, what the
+   * Backspace key sends). Keybar-sourced like sendPaste, so an armed sticky
+   * Ctrl/Alt neither rewrites them nor is consumed by them, and queued behind a
+   * pending IME commit the same way, so they keep their order with the pastes
+   * around them. The only control byte voice input ever sends.
+   */
+  sendErase(count) {
+    if (this.disposed || count <= 0) return;
+    const run = () => {
+      this.markUserInput(void 0, true);
+      this.input("\x7F".repeat(count));
+    };
+    if (this.softInput.deferAfterPendingComposition(run)) return;
+    run();
+  }
+  /**
    * The never-silent fallback for requestPaste: a small sheet with a focused
    * textarea. A long press inside opens the OS paste menu (or the user types),
    * and Send routes the text through the same sendPaste path a direct
@@ -12293,6 +12392,7 @@ var AttachTerminal = class {
     this.term.onKey(({ domEvent }) => this.keybar.markUserInput(domEvent));
     this.term.onData((data) => {
       this.dictated = false;
+      this.inputSeq += 1;
       this.sendInput(this.keybar.transform(data));
     });
     this.term.onBinary((data) => this.sendBinary(data));
@@ -12359,11 +12459,20 @@ var AttachTerminal = class {
   /** The last input was dictation (#8736): set after its paste, whose onData
    *  fires synchronously, and cleared by any later input. */
   dictated = false;
+  /** Counts every input this page sent to the terminal (#8797): voice input
+   *  compares it with what it saw after its own last edit, and freezes its text
+   *  when anything else was sent in between. */
+  inputSeq = 0;
   voiceTarget = {
     paste: (text) => {
       this.keybar.sendPaste(text);
       this.dictated = true;
     },
+    erase: (count) => {
+      this.keybar.sendErase(count);
+      this.dictated = true;
+    },
+    mark: () => this.inputSeq,
     continues: () => this.dictated,
     notice: (message) => this.flashNotice(message),
     focus: () => this.focus(),

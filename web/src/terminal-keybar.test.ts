@@ -916,7 +916,7 @@ test("#8736 the bar's Esc only stops voice input while it listens; nothing reach
     const voice = voiceInput();
     const { keybar, writes } = pastingKeybar();
     Object.assign(keybar, { applicationCursor: () => false });
-    const target = { paste() {}, notice() {}, focus() {}, sheet() {}, continues: () => false };
+    const target = { paste() {}, erase() {}, mark: () => 0, notice() {}, focus() {}, sheet() {}, continues: () => false };
     await voice.start(target);
     assert.equal(voice.state(), "listening");
     keybar.sendBarKey("Esc");
