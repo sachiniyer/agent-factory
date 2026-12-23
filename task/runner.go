@@ -392,6 +392,11 @@ type contextPreviewer interface {
 	PreviewContext(ctx context.Context, tab int, full bool) (string, error)
 }
 
+// CaptureAgentPane is capturePreview for the daemon's due-time checks (#8753).
+func CaptureAgentPane(ctx context.Context, instance *session.Instance) (string, error) {
+	return capturePreview(ctx, instance)
+}
+
 // capturePreview captures the agent pane but abandons the wait the moment ctx is
 // done OR the capture exceeds waitForReadyCaptureTimeout, so a cancelled/timed-out
 // create returns — and releases the per-repo start lock — within a bounded window
