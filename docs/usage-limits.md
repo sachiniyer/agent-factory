@@ -1288,7 +1288,9 @@ mode = "shadow"
   row doesn't wait: it goes out as soon as it arrives, through the same
   guards, and each recipient gets one verdict once in 24 hours, so the
   engine's half-hourly reannouncement of an unchanged halt doesn't repeat
-  it. When two projects' `report_to` name the same recipient, both
+  it (a daemon restart forgets what was sent, so it may repeat once). Shadow
+  mode never sends either: it moves nothing, so it never fails a move or
+  records a halt. When two projects' `report_to` name the same recipient, both
   projects' rows reach it in one digest. Delivery never delays a tick. By
   design the digest drops rows that name a resolved recipient — a session
   never reads reports about itself (that loop is how report ping-pong
@@ -1353,11 +1355,8 @@ by title:
   count, held-report markers, the unrecorded-carry quarantine, and the
   account-level flags a full quarantine records. Keeping
   these out of the shared file means a downgrade's carry rewrite cannot
-  erase them. A quarantine marker also raises the shared file's watermark
-  for its file to the span it covers, so an older af that never reads the
-  rails file still excludes those bytes. If that write fails too (it may be
-  the one that failed in the first place), a downgrade loses the
-  quarantine for that file; the marker still protects this version.
+  erase them. A release before v1.0.346 doesn't read the rails file, so it
+  doesn't honour the quarantine; upgrading again re-reads it.
 
 Both files preserve fields a later version adds, refuse symlinked paths,
 and fail closed on corruption: a corrupt file is an error on every surface,

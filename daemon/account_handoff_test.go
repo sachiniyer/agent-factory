@@ -181,8 +181,9 @@ func TestQueueReportRowSendsAnImmediateRowOncePerRecipient(t *testing.T) {
 	require.True(t, m.queueReportRow(pending, job, halt))
 	require.False(t, m.queueReportRow(pending, job, halt), "already queued for this recipient")
 
-	m.noteImmediateSent("k1", pending["k1"].rows)
-	delete(pending, "k1")
+	pending["k1"].sent = map[string]time.Time{handoff.ReportSignature(halt): now}
+	m.retireReports(pending, "k1", pending["k1"])
+	require.Empty(t, pending["k1"].rows)
 	require.False(t, m.queueReportRow(pending, job, halt), "already sent to this recipient")
 	require.True(t, m.queueReportRow(pending, handoffReportJob{spec: "watcher", key: "k2"}, halt),
 		"another recipient still hears it")

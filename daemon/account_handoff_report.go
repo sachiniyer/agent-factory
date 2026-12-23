@@ -26,13 +26,11 @@ type handoffReportJob struct {
 }
 
 // reportFlushInterval caps the digest cadence (R15): at most one digest a
-// minute per recipient. A halted or move-failed row does not wait for it:
-// its arrival attempts delivery at once (handoff.ImmediateReport).
+// minute per recipient. An immediate row (halted, move-failed) does not wait.
 var reportFlushInterval = time.Minute
 
-// reportImmediateTTL is how long an immediate row's signature stays sent to
-// one recipient: the engine reannounces an unchanged verdict every 30
-// minutes, and each must not reach the recipient again (#6818 review).
+// reportImmediateTTL: one recipient hears an immediate verdict once in this
+// window, though the engine reannounces it every 30 minutes.
 const reportImmediateTTL = 24 * time.Hour
 
 // reportPendingCap bounds rows held for one recipient while delivery waits —
@@ -55,24 +53,18 @@ const (
 	reportUnconfirmed
 )
 
-// reportPending is one recipient's digest backlog. Each row keeps the
-// report_to spec it was emitted under, so two specs that resolve to one
-// recipient keep both their rows and share one digest (#6818 review): a row
-// whose emitter no longer reports to its spec drops at flush. The held
-// fields drive retry backoff and the warn-once latch: a recipient whose
-// composer never proves empty is retried on a doubling schedule, never
-// every minute, and reported once it has been silent too long (#6818 final
-// review).
+// reportPending is one recipient's backlog: rows (each with the spec it was
+// emitted under, so specs sharing a recipient share its digest), the immediate
+// signatures sent there, and the held retry state (doubling backoff, warn once).
 type reportPending struct {
 	rows        []queuedReport
-	heldSince   time.Time     // first held verdict this episode
-	nextAttempt time.Time     // no delivery attempt before this instant
-	backoff     time.Duration // current hold delay — doubles to the cap
-	warned      bool          // warn-once latch for this held episode
+	sent        map[string]time.Time // immediate row signature → when it was sent here
+	heldSince   time.Time            // first held verdict this episode
+	nextAttempt time.Time            // no delivery attempt before this instant
+	backoff     time.Duration        // current hold delay — doubles to the cap
+	warned      bool                 // warn-once latch for this held episode
 }
 
-// queuedReport is one backlog row and the report_to spec it was emitted
-// under.
 type queuedReport struct {
 	spec string
 	row  handoff.EventRow
@@ -130,54 +122,68 @@ func (m *Manager) flushHandoffReports(pending map[string]*reportPending) {
 	}
 }
 
-// flushHandoffRecipient makes one delivery attempt to one recipient — now,
-// for an immediate row (force), else once its held backoff has elapsed.
-// Only reportHeld keeps the rows for a later attempt; every other outcome —
-// reportUnconfirmed included, so an ambiguous digest is never submitted
-// twice — retires them, and the immediate rows among them count as sent.
+// flushHandoffRecipient makes one delivery attempt: now for an immediate row
+// (force), else once the held backoff has elapsed. Only reportHeld keeps the
+// rows; any other outcome, reportUnconfirmed included, retires them.
 func (m *Manager) flushHandoffRecipient(pending map[string]*reportPending, key string, force bool) {
 	entry := pending[key]
 	if entry == nil {
 		return
 	}
 	rows := m.liveReportRows(entry)
-	if len(rows) == 0 {
-		m.clearReportsHeldIf(pending, entry)
-		delete(pending, key)
-		return
-	}
-	if !force && nowFunc().Before(entry.nextAttempt) {
+	if len(rows) > 0 && !force && nowFunc().Before(entry.nextAttempt) {
 		return // held backoff — no resolve+restore yet
 	}
-	// Every spec must still resolve uniquely to THIS recipient at send time
-	// (#6818 review); deliverHandoffReport re-checks the one it is handed.
-	rows = m.reportRowsStillAddressed(key, rows)
+	if len(rows) > 0 {
+		rows = m.reportRowsStillAddressed(key, rows)
+	}
 	if len(rows) == 0 {
-		m.clearReportsHeldIf(pending, entry)
-		delete(pending, key)
+		m.retireReports(pending, key, entry)
 		return
 	}
 	digest := make([]handoff.EventRow, len(rows))
 	for i, q := range rows {
 		digest[i] = q.row
 	}
-	switch m.deliverHandoffReport(rows[0].spec, key, handoff.ReportDigest(digest)) {
-	case reportHeld:
+	if m.deliverHandoffReport(rows[0].spec, key, handoff.ReportDigest(digest)) == reportHeld {
 		entry.rows = rows
 		m.noteReportHeld(key, entry)
-	default:
-		m.noteImmediateSent(key, rows)
-		m.clearReportsHeldIf(pending, entry)
-		delete(pending, key)
+		return
 	}
+	for _, q := range rows {
+		if handoff.ImmediateReport(q.row) {
+			if entry.sent == nil {
+				entry.sent = map[string]time.Time{}
+			}
+			entry.sent[handoff.ReportSignature(q.row)] = nowFunc()
+		}
+	}
+	m.retireReports(pending, key, entry)
 }
 
-// reportRowsStillAddressed keeps the rows whose spec still resolves
-// uniquely to recipient key, over one fresh walk of the sessions.
+// retireReports drops a recipient's rows and held state, keeping the entry
+// only while an immediate signature sent there is younger than
+// reportImmediateTTL.
+func (m *Manager) retireReports(pending map[string]*reportPending, key string, entry *reportPending) {
+	m.clearReportsHeldIf(pending, entry)
+	for sig, at := range entry.sent {
+		if nowFunc().Sub(at) >= reportImmediateTTL {
+			delete(entry.sent, sig)
+		}
+	}
+	if len(entry.sent) == 0 {
+		delete(pending, key)
+		return
+	}
+	pending[key] = &reportPending{sent: entry.sent}
+}
+
+// reportRowsStillAddressed keeps the rows whose spec still resolves uniquely
+// to recipient key at send time (#6818 review).
 func (m *Manager) reportRowsStillAddressed(key string, rows []queuedReport) []queuedReport {
 	inputs := m.accountHandoffInputs()
 	addressed := map[string]bool{}
-	out := rows[:0:0]
+	var out []queuedReport
 	for _, q := range rows {
 		ok, seen := addressed[q.spec]
 		if !seen {
@@ -195,31 +201,8 @@ func (m *Manager) reportRowsStillAddressed(key string, rows []queuedReport) []qu
 	return out
 }
 
-// noteImmediateSent records the immediate rows of a retired delivery as
-// sent to recipient key, so a reannouncement inside reportImmediateTTL —
-// or a copy already queued behind a held digest — does not reach it again
-// (#6818 review: once per recipient, deferred deliveries included).
-func (m *Manager) noteImmediateSent(key string, rows []queuedReport) {
-	now := nowFunc()
-	for sig, at := range m.handoffImmediateSent {
-		if now.Sub(at) >= reportImmediateTTL {
-			delete(m.handoffImmediateSent, sig)
-		}
-	}
-	for _, q := range rows {
-		if !handoff.ImmediateReport(q.row) {
-			continue
-		}
-		if m.handoffImmediateSent == nil {
-			m.handoffImmediateSent = map[string]time.Time{}
-		}
-		m.handoffImmediateSent[key+"\x00"+handoff.ReportSignature(q.row)] = now
-	}
-}
-
-// queueReportJob adds a tick's rows to the recipient's backlog. A new
-// halted or move-failed row attempts delivery at once instead of waiting
-// for the next flush.
+// queueReportJob adds a tick's rows to the recipient's backlog; a new
+// immediate row is delivered at once rather than at the next flush.
 func (m *Manager) queueReportJob(pending map[string]*reportPending, job handoffReportJob) {
 	immediate := false
 	for _, row := range job.rows {
@@ -282,11 +265,9 @@ func (m *Manager) clearReportsHeldIf(pending map[string]*reportPending, entry *r
 	}
 }
 
-// queueReportRow appends one row to the recipient's backlog under its cap
-// and reports whether it did. An immediate row already sent to this
-// recipient inside reportImmediateTTL, or already queued for it, is not
-// queued again: the signature is per recipient, so each recipient of a
-// mover-level halt hears it once (#6818 review).
+// queueReportRow appends one row under the cap and reports whether it did.
+// An immediate row already sent to this recipient within reportImmediateTTL,
+// or already queued for it, is not queued again.
 func (m *Manager) queueReportRow(pending map[string]*reportPending, job handoffReportJob, row handoff.EventRow) bool {
 	entry := pending[job.key]
 	if entry == nil {
@@ -295,11 +276,11 @@ func (m *Manager) queueReportRow(pending map[string]*reportPending, job handoffR
 	}
 	if handoff.ImmediateReport(row) {
 		sig := handoff.ReportSignature(row)
-		if at, sent := m.handoffImmediateSent[job.key+"\x00"+sig]; sent && nowFunc().Sub(at) < reportImmediateTTL {
+		if at, sent := entry.sent[sig]; sent && nowFunc().Sub(at) < reportImmediateTTL {
 			return false
 		}
 		for _, q := range entry.rows {
-			if handoff.ImmediateReport(q.row) && handoff.ReportSignature(q.row) == sig {
+			if handoff.ReportSignature(q.row) == sig {
 				return false
 			}
 		}

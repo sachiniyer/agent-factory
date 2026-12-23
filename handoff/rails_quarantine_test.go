@@ -50,36 +50,3 @@ func TestClearQuarantine(t *testing.T) {
 		t.Fatalf("clear all = %d, %v", n, err)
 	}
 }
-
-// A quarantine marker lives in the rails file, which v1.0.345 never reads
-// (#6852 round 2 (c)). So the marker also raises the shared state file's
-// carried prefix to the span it covers, the one field that version honours,
-// and a state file that cannot take the write does not stop the marker.
-func TestNoteUnrecordedCarryAlsoRecordsItsSpanForAnOlderReader(t *testing.T) {
-	rails, state := railsFixture(t)
-	at := time.Date(2026, 12, 23, 9, 0, 0, 0, time.UTC)
-	if _, err := rails.NoteUnrecordedCarry("/home/a/r.jsonl", "/home/a", 42, at); err != nil {
-		t.Fatal(err)
-	}
-	prefixes, err := state.CarriedPrefixes()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if prefixes["/home/a/r.jsonl"] != 42 {
-		t.Fatalf("state carried prefixes = %v, want the marker's span", prefixes)
-	}
-
-	if err := os.WriteFile(state.Path(), []byte("{not json"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := rails.NoteUnrecordedCarry("/home/a/s.jsonl", "/home/a", 7, at); err != nil {
-		t.Fatalf("a corrupt state file stopped the marker: %v", err)
-	}
-	got, err := rails.Load()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got.UnrecordedCarries["/home/a/s.jsonl"].Covered != 7 {
-		t.Fatalf("marker = %+v", got.UnrecordedCarries)
-	}
-}

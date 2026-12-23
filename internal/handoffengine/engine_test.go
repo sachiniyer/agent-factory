@@ -1170,3 +1170,31 @@ func TestTickTellsTheDriftCheckTheSessionsFolders(t *testing.T) {
 		}
 	}
 }
+
+// Shadow moves nothing, so it never reports halted or move-failed, the rows
+// report_to delivers at once (#6776 PR 5b): a halt row needs a halt record,
+// and only an engine move writes one.
+func TestShadowNeverEmitsImmediateRows(t *testing.T) {
+	parked := shadowSession()
+	working := shadowSession()
+	working.Key, working.Parked, working.Working = "sess-2", false, true
+	attached := shadowSession()
+	attached.Key, attached.Attached = "sess-3", true
+	pinned := shadowSession()
+	pinned.Key, pinned.Auto = "sess-4", false
+	d := &depCounts{mode: "shadow", reportTo: "observer"}
+	e := New(d.deps())
+	for range 3 {
+		if _, err := e.Tick([]SessionInput{parked, working, attached, pinned}); err != nil {
+			t.Fatalf("tick: %v", err)
+		}
+	}
+	if len(d.rows) == 0 {
+		t.Fatal("fixture: shadow wrote no rows at all")
+	}
+	for _, row := range d.rows {
+		if handoff.ImmediateReport(row) {
+			t.Fatalf("shadow emitted an immediate row: %+v", row)
+		}
+	}
+}

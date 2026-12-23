@@ -28,11 +28,9 @@ type HandoffMoveEntry struct {
 	At         time.Time `json:"at"`
 }
 
-// HandoffQuarantineEntry is one carry-quarantine record. A file entry is a
-// carried rollout whose copied span af could not record: its first Covered
-// bytes never count as that account's own usage. An account entry is a home
-// whose marker list overflowed: none of its usage claims count until a
-// covering watermark retires the flag or an operator clears it.
+// HandoffQuarantineEntry is one carry-quarantine record: a carried file whose
+// first Covered bytes never count as its account's usage, or (Account) a home
+// none of whose usage counts.
 type HandoffQuarantineEntry struct {
 	Path    string    `json:"path"`
 	Account bool      `json:"account,omitempty"`
@@ -68,8 +66,7 @@ type HandoffStatusResponse struct {
 	// along so the reader can interpret the records against the same rules
 	// the engine applies.
 	RecentMoves []HandoffMoveEntry `json:"recent_moves,omitempty"`
-	// Quarantine is the carry quarantine, sorted by path: files first, then
-	// account homes.
+	// Quarantine: files by path, then account homes.
 	Quarantine     []HandoffQuarantineEntry `json:"quarantine,omitempty"`
 	MaxMoves       int                      `json:"max_moves"`
 	MaxMovesWindow string                   `json:"max_moves_window,omitempty"`

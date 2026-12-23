@@ -148,8 +148,9 @@ func (s *controlServer) sessionTitles() map[string]string {
 
 // HandoffReset serves `af accounts handoff reset` (#6776 slice 5): clear the
 // ONE record the operator named — the durable halt, the refusal backoffs,
-// the recent-move ledger, or the carry quarantine — and nothing else. Named-record grammar is the
-// safety property: the rails protect each other from an impatient reset, so
+// the recent-move ledger, or the carry quarantine — and nothing else.
+// Named-record grammar is the safety property: the rails protect each other
+// from an impatient reset, so
 // clearing a halt can never silently take the switch-loop history with it.
 //
 // It mutates durable state, so it passes the upgrade-probation admission
