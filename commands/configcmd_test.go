@@ -217,7 +217,7 @@ func TestConfigListDistinguishesUnsetFromConfiguredEmpty(t *testing.T) {
 
 func TestConfigSetHelpListsEveryProjectAdmittedKey(t *testing.T) {
 	want := "(default_program, program_overrides, program_overrides.<agent>, default_accounts, " +
-		"default_accounts.<agent>, branch_prefix, on_archive_command, " +
+		"default_accounts.<agent>, branch_prefix, on_archive_command, default_backend, " +
 		"limit_account_candidates, account_handoff, account_handoff.<leaf>, " +
 		"hook_credentials, hook_credentials.agent, hook_credentials.push, hook_credentials.push_token_file, hook_credentials.push_token_command)"
 	if !strings.Contains(configSetCmd.Long, want) {

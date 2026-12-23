@@ -159,6 +159,7 @@ func printHandoffStatus(cmd *cobra.Command, resp daemon.HandoffStatusResponse) {
 		ModeUnknown: resp.ModeUnknown,
 		Halted:      resp.Halted,
 		HaltReason:  resp.HaltReason,
+		HaltSession: resp.HaltSession,
 	}
 	if resp.HaltAt != nil {
 		mover.HaltAt = *resp.HaltAt

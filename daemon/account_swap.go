@@ -63,6 +63,7 @@ type autoAccountSwap struct {
 	// candidates are the engine's order, and admitHandoffSwap — never the
 	// limit scheduler's admission — admits it.
 	engine      bool
+	counted     bool // recorded on the switch-loop ledger (countHandoffMove)
 	alreadySet  bool
 	fallbackDue bool
 	fellBack    bool
@@ -488,6 +489,9 @@ func (m *Manager) commitNewAccountSwapIdentity(
 	}
 	if err != nil {
 		return true, nil, fmt.Errorf("no configured account can replace the limited identity for %q: %w", requestedTitle, err)
+	}
+	if err := m.countHandoffMove(repoID, instance, admitted); err != nil {
+		return true, nil, err
 	}
 	admitted.fallbackDue = fallbackDue
 	// Update the scheduler-owned opportunity too: the first candidate can be

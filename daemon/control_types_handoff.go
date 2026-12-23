@@ -44,9 +44,10 @@ type HandoffStatusResponse struct {
 	// Halted/HaltReason/HaltAt carry the durable halt record (R16: a halted
 	// mover is never silent). Only engine-originated moves are stopped;
 	// ordinary wait-for-reset resume is unaffected.
-	Halted     bool       `json:"halted,omitempty"`
-	HaltReason string     `json:"halt_reason,omitempty"`
-	HaltAt     *time.Time `json:"halt_at,omitempty"`
+	Halted      bool       `json:"halted,omitempty"`
+	HaltReason  string     `json:"halt_reason,omitempty"`
+	HaltSession string     `json:"halt_session,omitempty"` // title, else key, of the session the halt names
+	HaltAt      *time.Time `json:"halt_at,omitempty"`
 	// ReportsHeldSince is the oldest standing report_to delivery hold.
 	ReportsHeldSince *time.Time `json:"reports_held_since,omitempty"`
 	// Backoffs are the live refusal backoffs, sorted by until then key.
