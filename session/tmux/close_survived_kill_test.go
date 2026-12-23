@@ -31,6 +31,12 @@ import (
 // PaneStateKnown alongside "error killing tmux session" is not a mixed signal
 // the caller can weigh — it is a licence to delete.
 
+// unmarkedShowEnvironmentCase is a fake tmux script's case arm answering
+// show-environment as tmux does for a session with no AF_HOME marker: the
+// targeted query names the variable unknown, the untargeted one succeeds. The
+// #8109 home check then keeps the session as this home's.
+const unmarkedShowEnvironmentCase = "show-environment) [ $# -ge 4 ] && { echo \"unknown variable: $4\" >&2; exit 1; }; exit 0 ;;\n"
+
 // scriptedTmuxOnPath installs a fake tmux whose behaviour per subcommand is
 // given by the caller, so a test can stage the exact combination of answers that
 // a real wedged/permission-refusing server would produce. Unless the body says
@@ -39,9 +45,7 @@ import (
 func scriptedTmuxOnPath(t *testing.T, body string) {
 	t.Helper()
 	dir := t.TempDir()
-	script := "#!/bin/sh\ncase \"$1\" in\n" + body +
-		"\nshow-environment) [ $# -ge 4 ] && { echo \"unknown variable: $4\" >&2; exit 1; }; exit 0 ;;" +
-		"\n*) exit 97 ;;\nesac\n"
+	script := "#!/bin/sh\ncase \"$1\" in\n" + body + "\n" + unmarkedShowEnvironmentCase + "*) exit 97 ;;\nesac\n"
 	if err := os.WriteFile(filepath.Join(dir, "tmux"), []byte(script), 0o755); err != nil {
 		t.Fatalf("write fake tmux: %v", err)
 	}

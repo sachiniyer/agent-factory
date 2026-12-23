@@ -1,6 +1,8 @@
 package tmux
 
 import (
+	"fmt"
+	"os"
 	"os/exec"
 	"testing"
 
@@ -36,7 +38,77 @@ func tmuxSessionPresent(name string) bool {
 func livenessOf(name string) probeAnswer {
 	ctx, cancel := tmuxTimeoutContext()
 	defer cancel()
-	return probeSessionAs(ctx, cmd.MakeExecutor(), name, probeLiveness)
+	return NewTmuxSessionFromSanitizedName(name, "sh").probeOwnSessionAs(ctx, probeLiveness)
+}
+
+// countingExec is the real executor, counting the tmux processes it starts.
+type countingExec struct {
+	cmd.Executor
+	n int
+}
+
+func (e *countingExec) Run(c *exec.Cmd) error { e.n++; return e.Executor.Run(c) }
+func (e *countingExec) Output(c *exec.Cmd) ([]byte, error) {
+	e.n++
+	return e.Executor.Output(c)
+}
+
+// The verdict is read once per incarnation: an idle poll costs the one tmux
+// process it cost before #8109, and a session that takes over the name is a
+// new incarnation and is read afresh.
+func TestHomeVerdictIsReadOncePerIncarnation(t *testing.T) {
+	testguard.IsolateTmux(t)
+	own := t.TempDir()
+	t.Setenv("AGENT_FACTORY_HOME", own)
+	const name = "af_8109_cached"
+	startHomeMarkedSession(t, name, own)
+
+	exe := &countingExec{Executor: cmd.MakeExecutor()}
+	s := NewTmuxSessionFromSanitizedNameWithDeps(name, "sh", MakePtyFactory(), exe)
+	exists, known, notOurs := s.ProbeSessionLiveness()
+	require.True(t, exists && known)
+	require.NoError(t, notOurs)
+	first := exe.n
+	for range 3 {
+		exe.n = 0
+		exists, known, notOurs = s.ProbeSessionLiveness()
+		require.True(t, exists && known)
+		require.NoError(t, notOurs)
+		require.Equal(t, 1, exe.n, "an idle poll must cost one tmux process, as before #8109")
+	}
+	require.Equal(t, 2, first, "the first poll reads the marker once")
+
+	// Another home's session takes over the name: a new incarnation, read afresh.
+	require.NoError(t, exec.Command("tmux", "kill-session", "-t", ExactTarget(name)).Run())
+	startHomeMarkedSession(t, name, t.TempDir())
+	_, known, notOurs = s.ProbeSessionLiveness()
+	require.False(t, known, "a replacement under the same name must not inherit the cached verdict")
+	require.ErrorIs(t, notOurs, errSessionNotThisHomes)
+}
+
+// ptyFactoryStartingForeign stands in for another home creating the same name
+// between Start's existence gate and its PTY failure (#8109 review P3).
+type ptyFactoryStartingForeign struct {
+	t          *testing.T
+	name, home string
+}
+
+func (f ptyFactoryStartingForeign) Start(*exec.Cmd) (*os.File, error) {
+	startHomeMarkedSession(f.t, f.name, f.home)
+	return nil, fmt.Errorf("simulated pty start failure")
+}
+
+func TestStartFailureCleanupLeavesAnotherHomesSessionStanding(t *testing.T) {
+	testguard.IsolateTmux(t)
+	t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
+	forceNewSessionEnvMarkers(t, false)
+	s := NewTmuxSessionWithDeps("8109-start", "sh",
+		ptyFactoryStartingForeign{t: t, name: toTmuxName("8109-start", ""), home: t.TempDir()}, cmd.MakeExecutor())
+
+	err := s.Start(t.TempDir())
+	require.ErrorIs(t, err, ErrSessionNotStarted)
+	require.ErrorIs(t, err, errSessionNotThisHomes)
+	require.True(t, tmuxSessionPresent(toTmuxName("8109-start", "")), "Start's cleanup killed another af home's session")
 }
 
 func TestForeignHomeSessionIsNeitherProbedAsOursNorClosed(t *testing.T) {

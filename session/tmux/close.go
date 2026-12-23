@@ -174,7 +174,7 @@ func (t *TmuxSession) Close() (PaneState, error) {
 // provably gone, which leaves nothing to kill and keeps the idempotent close
 // (#967). Anything else is a refusal the caller reports as PaneStateUnknown.
 func (t *TmuxSession) closeOwnershipRefusal() error {
-	unmarked, err := homeOwnershipRefusal(t.cmdExec, t.sanitizedName)
+	unmarked, err := homeOwnershipRefusal(t.cmdExec, ExactTarget(t.sanitizedName), t.sanitizedName)
 	if err == nil {
 		if unmarked {
 			log.InfoLog.Printf("tmux session %s carries no %s marker (a pre-marker af build or tmux < 3.2); closing it as this home's own",

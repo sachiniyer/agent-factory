@@ -151,7 +151,9 @@ func (m *tmuxModel) answer(c *exec.Cmd) ([]byte, error) {
 	case name == "":
 		return nil, nil
 	case !m.alive[name]:
-		if strings.Contains(joined, "display-message") {
+		// A has-session chained with a display-message stops at the
+		// has-session, as tmux does, and fails.
+		if strings.Contains(joined, "display-message") && !strings.Contains(joined, "has-session") {
 			// tmux answers a missing target with the format's literal text and
 			// exit 0 (measured: `||`).
 			return []byte(paneFieldsBlank.Replace(c.Args[len(c.Args)-1]) + "\n"), nil
