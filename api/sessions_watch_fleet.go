@@ -2,6 +2,7 @@ package api
 
 import (
 	"fmt"
+	"os"
 	"sort"
 	"time"
 
@@ -667,6 +668,8 @@ type fleetWatchDeps struct {
 	timeout  time.Duration
 	now      func() time.Time
 	sleep    func(time.Duration)
+	// notice writes a line for the user; nil means stderr.
+	notice func(string)
 }
 
 // watchFleet polls the whole fleet until at least one session transitions, and
@@ -681,6 +684,7 @@ func watchFleet(d fleetWatchDeps, includeCurrent bool) ([]watchEvent, error) {
 	watcher := newFleetWatcher(includeCurrent)
 	start := d.now()
 	baseline := watchSourceNone
+	noticed := false
 	for {
 		snapshot, source, err := d.list()
 		if err != nil {
@@ -706,7 +710,29 @@ func watchFleet(d fleetWatchDeps, includeCurrent bool) ([]watchEvent, error) {
 					"and comparing the two would report transitions that did not happen — re-run to start a fresh baseline",
 				baseline, source)
 		}
-		if events := watcher.observe(snapshot); len(events) > 0 {
+		events := watcher.observe(snapshot)
+		if source == watchSourceDisk {
+			// No daemon answered, so nobody is observing these sessions: a
+			// stored idle is not idle (#6976). Every other stop reason is af's
+			// own durable verdict and is still reported.
+			observed := events[:0]
+			for _, e := range events {
+				if e.Reason != watchStopIdle {
+					observed = append(observed, e)
+				}
+			}
+			if len(observed) < len(events) && !noticed {
+				noticed = true
+				line := "af sessions watch: the af daemon is not running, so no session can be confirmed idle; idle sessions are not reported until it comes back"
+				if d.notice != nil {
+					d.notice(line)
+				} else {
+					fmt.Fprintln(os.Stderr, line)
+				}
+			}
+			events = observed
+		}
+		if len(events) > 0 {
 			return events, nil
 		}
 		if d.timeout > 0 && !d.now().Before(start.Add(d.timeout)) {
