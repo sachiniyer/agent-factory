@@ -206,6 +206,7 @@ func TestRecoverMovesAtEveryPhase(t *testing.T) {
 				require.NotNil(t, got.Move())
 				require.True(t, got.Move().Held, "the row says the rollback is pending")
 				require.Equal(t, session.OpMoving, got.GetInFlightOp(), "no agent may run while the sandbox may")
+				require.Error(t, got.ValidateRuntimeAction(session.RuntimeActionRecoverLost), "the Lost restore cannot relaunch a held move")
 			} else {
 				require.Nil(t, got.Move())
 				require.NotEqual(t, session.OpMoving, got.GetInFlightOp())
@@ -213,7 +214,11 @@ func TestRecoverMovesAtEveryPhase(t *testing.T) {
 				require.False(t, f.refExists("mover-id"), "nor a snapshot ref in the user's repository")
 			}
 			if tc.wantLost {
+				// The rebuilt row started nothing on load; the Lost restore is the one
+				// relaunch, and it is now admitted.
 				require.Equal(t, session.LiveLost, got.GetLiveness(), "the Lost restore relaunches the local agent")
+				require.True(t, got.Started())
+				require.NoError(t, got.ValidateRuntimeAction(session.RuntimeActionRecoverLost))
 			}
 			if tc.worktreed {
 				require.FileExists(t, filepath.Join(f.wt, "work.txt"), "the local work is untouched")

@@ -189,6 +189,13 @@ func (st *hookMoveSteps) Provision(_ context.Context, s move.Session, _ move.Hos
 	sb, err := st.source.ProvisionMoveSandbox(session.MoveProvision{
 		Snapshot: snap,
 		RecordCleanup: func(c *session.RuntimeCleanupData) error {
+			if c != nil && c.Hook != nil {
+				// An af older than this one drops the move record and, with it, the
+				// only pointer to this sandbox — which may hold the session's synced
+				// account and its uncommitted work. Name it where an operator looks.
+				st.m.info().Printf("move: session %q: provisioning hook sandbox %q; if it outlives the move, reap it with: %s --name %s",
+					s.Title, c.Hook.Slug, c.Hook.DeleteCmd, c.Hook.Slug)
+			}
 			st.rec.Destination.RuntimeCleanup = c
 			st.source.SetMove(st.rec)
 			return st.persist(st.source)

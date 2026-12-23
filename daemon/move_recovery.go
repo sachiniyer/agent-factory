@@ -269,9 +269,15 @@ func (m *Manager) moveSourceRow(repoID, key string, inst *session.Instance, rec 
 	if inst.ToInstanceData().BackendType == rec.Source.BackendType {
 		return inst, nil
 	}
-	data := session.MoveSourceData(inst.ToInstanceData(), rec)
-	data.Move = nil
-	built, err := fromInstanceDataForRefresh(data, loadRestoreContext(repoID, nil))
+	m.mu.Lock()
+	replaced := m.instances[key] != inst
+	m.mu.Unlock()
+	if replaced {
+		return nil, fmt.Errorf("the row was replaced during the move's recovery")
+	}
+	// Built with the record still on it, so the load starts nothing: the
+	// caller lowers the fence, and the Lost restore relaunches the agent once.
+	built, err := fromInstanceDataForRefresh(session.MoveSourceData(inst.ToInstanceData(), rec), loadRestoreContext(repoID, nil))
 	if err != nil {
 		return nil, fmt.Errorf("the local row could not be rebuilt: %w", err)
 	}

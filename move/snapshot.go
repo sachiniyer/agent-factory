@@ -211,6 +211,15 @@ func workingTree(ctx context.Context, worktree string) (string, error) {
 		if werr := os.WriteFile(tmpIdx.Name(), data, 0o600); werr != nil {
 			return "", werr
 		}
+		// The copy keeps the real index's mtime: git treats an entry whose file
+		// is not older than the index as racily clean and re-reads its content.
+		// A copy stamped "now" would make a same-size edit made in the second the
+		// index was written look unchanged, and the snapshot would drop it.
+		if st, serr := os.Stat(realIdx); serr == nil {
+			if cerr := os.Chtimes(tmpIdx.Name(), st.ModTime(), st.ModTime()); cerr != nil {
+				return "", cerr
+			}
+		}
 	} else if rerr := os.Remove(tmpIdx.Name()); rerr != nil {
 		return "", rerr
 	}
@@ -449,7 +458,9 @@ func verifyStaged(ctx context.Context, worktree string, env []string) error {
 // prints the tree its working tree hashes to (untracked ignored files excluded,
 // tracked ones kept, as in the snapshot). CheckTree compares the output.
 func (s *Snapshot) VerifyCommand() string {
-	// Built the way the snapshot was: start from the destination's own index (so
+	// Built the way the snapshot was: start from a copy of the destination's own
+	// index that keeps its mtime (cp -p, as workingTree does, so git's racy-entry
+	// check still re-reads a same-size edit made in the index's second) (so
 	// tracked files stay in the set even when they match an ignore rule), clear the
 	// assume-unchanged and skip-worktree flags it carries for files present on disk
 	// (they make add -A skip a file the move script changed, so a stale destination
@@ -459,7 +470,7 @@ func (s *Snapshot) VerifyCommand() string {
 	// xargs -0, update-index -z), so quoting never reaches the shell and the
 	// existence test and the clear see exactly the same list.
 	return `d=$(mktemp -d) && idx=$(git rev-parse --path-format=absolute --git-path index) && top=$(git rev-parse --show-toplevel) && ` +
-		`{ [ ! -f "$idx" ] || cp "$idx" "$d/index"; } && ` +
+		`{ [ ! -f "$idx" ] || cp -p "$idx" "$d/index"; } && ` +
 		`{ cd "$top" && git ls-files -v -z | xargs -0 sh -c 'for l in "$@"; do case "$l" in [a-zS]\ *) p=${l#??}; if [ -e "$p" ] || [ -L "$p" ]; then printf "%s\0" "$p"; fi;; esac; done' sh > "$d/hidden"; } && ` +
 		`export GIT_INDEX_FILE="$d/index" && git update-index --no-assume-unchanged -z --stdin < "$d/hidden" && git update-index --no-skip-worktree -z --stdin < "$d/hidden" && ` +
 		`git add -A && git write-tree; rc=$?; rm -rf "$d"; exit $rc`

@@ -933,6 +933,19 @@ func FromInstanceDataWithContext(data InstanceData, rc *RestoreContext) (*Instan
 		return inertReturn(), nil
 	}
 
+	// A local row mid-move (#8656) belongs to the move's recovery: its agent was
+	// stopped, and whether it may run again depends on whether the destination
+	// is confirmed gone. Load it materialized but unstarted — no tmux touched —
+	// so a held move runs no agent, and a rollback relaunches it exactly once,
+	// through the Lost restore once recovery lowers the OpMoving fence.
+	if data.Move != nil {
+		instance.mu.Lock()
+		instance.started = true
+		instance.touchLocked()
+		instance.mu.Unlock()
+		return instance, nil
+	}
+
 	// A rebuild-teardown obligation means every tmux name this row binds was
 	// last observed inside the deleted inode: Start(false) would reattach
 	// them before the teardown owner retries, which is the stale-pane bind
