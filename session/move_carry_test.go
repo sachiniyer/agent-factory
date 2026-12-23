@@ -94,3 +94,23 @@ func TestCarryConversationThatDiffersInstallsNothing(t *testing.T) {
 	require.NoError(t, rerr)
 	require.Empty(t, entries, "nothing is installed and the scratch directory is gone")
 }
+
+// #8656 PR 3: only the carried conversation is pinned on the destination's
+// agent tab, so the launch resumes it; an agent whose conversation af cannot
+// carry gets a stated fresh start instead of a plan.
+func TestMoveConversationPinAndUnsupportedAgent(t *testing.T) {
+	src := InstanceData{Program: "claude", Tabs: []TabData{{ID: "agent", Kind: TabKindAgent}, {ID: "docs", Kind: TabKindWeb, URL: "https://example.com"}}}
+	d := MoveDestinationData(src, nil, &MoveRecord{})
+	require.Nil(t, d.AgentConversation, "fresh unless a carry was proven")
+	conv := AgentConversationData{Agent: tmux.ProgramClaude, ID: moveCarryTestID}
+	d = WithMoveConversation(d, conv)
+	require.Equal(t, conv, *d.AgentConversation)
+	require.Equal(t, conv, *d.Tabs[0].Conversation)
+	require.Nil(t, d.Tabs[1].Conversation)
+
+	inst, err := NewInstance(InstanceOptions{Title: "g", Path: t.TempDir(), Program: "gemini"})
+	require.NoError(t, err)
+	carry, reason := inst.PlanMoveCarry()
+	require.Nil(t, carry)
+	require.Contains(t, reason, "cannot be carried")
+}

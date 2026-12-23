@@ -403,3 +403,39 @@ func TestUncommittedMoveRowIsNotOwedAHostWake(t *testing.T) {
 		require.Zero(t, f.reaps(t))
 	}
 }
+
+// #8656 PR 3: the commit records the move in the agent tab's handoff ledger,
+// once, with what became of the conversation — the answer the response gives —
+// so 'af sessions get' shows it afterwards: carried, or why it starts fresh.
+func TestMoveCommitLedgersTheConversationOutcome(t *testing.T) {
+	for name, carried := range map[string]bool{"carried": true, "fresh": false} {
+		t.Run(name, func(t *testing.T) {
+			manager, repoID, repoPath := newStatusTestManager(t)
+			inst := registerHandoffSubject(t, manager, repoID, repoPath, "mover", &handoffBackend{FakeBackend: session.NewFakeBackend()})
+			st := &hookMoveSteps{m: manager, repoID: repoID, key: daemonInstanceKey(repoID, "mover"), source: inst, headSHA: "abc123",
+				carryReason: "the conversation could not be carried to the sandbox: a carried file differs on arrival"}
+			if carried {
+				st.carried = &session.AgentConversationData{Agent: "claude", ID: "conv-outgoing-42"}
+			}
+			st.rec = session.NewMoveRecord(inst.ToInstanceData(), "remote", time.Now())
+			ms := move.Session{ID: inst.ID, Title: "mover"}
+			require.NoError(t, st.Record(t.Context(), ms, move.PhaseCommitted))
+			require.NoError(t, st.Record(t.Context(), ms, move.PhaseCommitted), "a retried commit write")
+
+			want := session.HandoffConversation{Carried: true}
+			if !carried {
+				want = session.HandoffConversation{CarryFailure: st.carryReason}
+			}
+			require.Equal(t, want, st.conversation())
+			last, ok := inst.LastHandoff()
+			require.True(t, ok)
+			require.Equal(t, session.HandoffReasonMove, last.Reason)
+			require.Equal(t, "local", last.FromBackend)
+			require.Equal(t, "hook", last.ToBackend)
+			require.Equal(t, "abc123", last.HeadSHA)
+			require.Equal(t, "conv-outgoing-42", last.From.ID)
+			require.Equal(t, want, last.Conversation)
+			require.Len(t, inst.ToInstanceData().Tabs[0].Handoffs, 1, "one entry, however often the commit is written")
+		})
+	}
+}

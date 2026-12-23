@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/sachiniyer/agent-factory/session/tmux"
 )
@@ -192,4 +193,37 @@ check() { [ "$(git hash-object -- "$1")" = "$2" ] || { echo "a carried file diff
 func (m *MoveSandbox) sourceIdentity() string {
 	p := shellQuote(m.sessionDir + "/" + sshIdentityEnvName)
 	return "if [ -f " + p + " ]; then set -a; . " + p + "; set +a; fi\n"
+}
+
+// WithMoveConversation is the destination row with conv pinned on its agent
+// tab, so the launch resumes it: only a carry proven installed is pinned.
+func WithMoveConversation(d InstanceData, conv AgentConversationData) InstanceData {
+	d.AgentConversation = cloneConversationData(&conv)
+	d.Tabs = moveTabs(d.Tabs, "", &conv)
+	return d
+}
+
+// RecordMoveHandoff appends the committed move to the agent tab's handoff
+// ledger, with what became of the conversation, so 'af sessions get' answers
+// it after the move.
+func (i *Instance) RecordMoveHandoff(rec *MoveRecord, toBackend, headSHA string, conv HandoffConversation) {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	if len(i.Tabs) == 0 || rec == nil {
+		return
+	}
+	agent := i.currentAgentNameLocked()
+	var from AgentConversationData
+	if rec.Conversation != nil {
+		from = rec.Conversation.withoutRepairStamp()
+	}
+	if strings.TrimSpace(from.Agent) == "" {
+		from.Agent = agent
+	}
+	i.Tabs[0].Handoffs = append(i.Tabs[0].Handoffs, AgentHandoff{
+		From: from, To: agent, FromAccount: i.Account, ToAccount: i.Account, At: time.Now(),
+		HeadSHA: strings.TrimSpace(headSHA), Reason: HandoffReasonMove,
+		FromBackend: rec.Source.BackendType, ToBackend: toBackend, Conversation: conv,
+	})
+	i.touchLocked()
 }
