@@ -129,9 +129,13 @@ func markProgramsNotFound(programs []ProgramOption, cfg *config.Config, repoPath
 		return
 	}
 	for i := range programs {
-		programs[i].NotFound = preflight.ProgramNotFound(cfg, programs[i].Name, workspace)
+		programs[i].NotFound = programNotFound(cfg, programs[i].Name, workspace)
 	}
 }
+
+// programNotFound is the install check the marks use; a package var so tests
+// answer it without the test machine's PATH.
+var programNotFound = preflight.ProgramNotFound
 
 // programCatalog turns a list of agent names into the options a client renders,
 // preserving order and adding, removing and rewriting nothing.
