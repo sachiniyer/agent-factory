@@ -1,0 +1,132 @@
+package agentaccount
+
+import (
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+// TestCodexRuntimeDriftKeyEffectiveSandboxSurface is phase 3 PR 4 of #6776
+// (R9; the 11-05 carries to the live mover): the drift compare must cover the
+// effective sandbox surface, not only the keys a config spells out. An
+// omitted sandbox_mode or approval_policy is not a value both homes share —
+// codex derives it from the home's own project trust rows — and mcp_servers
+// widens what the agent can reach outside the sandbox. A move must never land
+// a session on a home where either would differ; a surface af cannot verify
+// makes the candidate ineligible (drift:unverifiable), never equal.
+func TestCodexRuntimeDriftKeyEffectiveSandboxSurface(t *testing.T) {
+	base := t.TempDir()
+	src, tgt := filepath.Join(base, "src"), filepath.Join(base, "tgt")
+	const trusted = "[projects.\"/work/repo\"]\ntrust_level = \"trusted\"\n"
+	const untrusted = "[projects.\"/work/repo\"]\ntrust_level = \"untrusted\"\n"
+
+	cases := []struct {
+		name     string
+		src, tgt string
+		key      string
+		inc      bool
+	}{
+		{
+			// The gap #6817's review named: both homes omit the mode, so the
+			// keyed compare reads them equal, yet one trusts the worktree
+			// (workspace-write) and the other does not (read-only). Without
+			// the worktree path af cannot tell which row the session hits.
+			name: "omitted mode with differing trust rows is unverifiable",
+			src:  "model = \"gpt-5\"\n" + trusted,
+			tgt:  "model = \"gpt-5\"\n",
+			inc:  true,
+		},
+		{
+			name: "omitted approval with differing trust rows is unverifiable",
+			src:  "sandbox_mode = \"read-only\"\n" + trusted,
+			tgt:  "sandbox_mode = \"read-only\"\n" + untrusted,
+			inc:  true,
+		},
+		{
+			name: "omitted mode with identical trust rows is equal",
+			src:  trusted + "[projects.\"/other\"]\ntrust_level = \"untrusted\"\n",
+			tgt:  "[projects.\"/other\"]\ntrust_level = \"untrusted\"\n" + trusted,
+		},
+		{
+			// Rows other than trust_level do not decide the default.
+			name: "non-trust project keys do not count",
+			src:  "[projects.\"/work/repo\"]\ntrust_level = \"trusted\"\nnote = \"a\"\n",
+			tgt:  "[projects.\"/work/repo\"]\ntrust_level = \"trusted\"\n",
+		},
+		{
+			// Both runtime keys explicit: trust derives nothing, so a target
+			// that trusts a different set of folders is still equivalent.
+			name: "explicit mode and approval make trust irrelevant",
+			src:  "approval_policy = \"on-request\"\nsandbox_mode = \"read-only\"\n" + trusted,
+			tgt:  "approval_policy = \"on-request\"\nsandbox_mode = \"read-only\"\n",
+		},
+		{
+			name: "malformed trust row is unverifiable",
+			src:  "[projects.\"/work/repo\"]\ntrust_level = 1\n",
+			tgt:  "[projects.\"/work/repo\"]\ntrust_level = 1\n",
+			inc:  true,
+		},
+		{
+			name: "projects that is not a table is unverifiable",
+			src:  "projects = \"all\"\n",
+			tgt:  "projects = \"all\"\n",
+			inc:  true,
+		},
+		{
+			name: "a project entry that is not a table is unverifiable",
+			src:  "[projects]\n\"/work/repo\" = \"trusted\"\n",
+			tgt:  "[projects]\n\"/work/repo\" = \"trusted\"\n",
+			inc:  true,
+		},
+		{
+			name: "mcp servers on one side only is drift",
+			src:  "approval_policy = \"never\"\nsandbox_mode = \"read-only\"\n[mcp_servers.docs]\ncommand = \"docs-mcp\"\n",
+			tgt:  "approval_policy = \"never\"\nsandbox_mode = \"read-only\"\n",
+			key:  "mcp_servers",
+		},
+		{
+			name: "mcp servers differing only in a secret is drift",
+			src:  "[mcp_servers.gh]\ncommand = \"gh-mcp\"\nenv = { GH_TOKEN = \"source-secret-value\" }\n",
+			tgt:  "[mcp_servers.gh]\ncommand = \"gh-mcp\"\nenv = { GH_TOKEN = \"target-secret-value\" }\n",
+			key:  "mcp_servers",
+		},
+		{
+			name: "identical mcp servers are equal",
+			src:  "[mcp_servers.gh]\ncommand = \"gh-mcp\"\nargs = [\"--ro\"]\nenv = { GH_TOKEN = \"same\" }\n",
+			tgt:  "[mcp_servers.gh]\nargs = [\"--ro\"]\nenv = { GH_TOKEN = \"same\" }\ncommand = \"gh-mcp\"\n",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			writeCodexConfig(t, src, tc.src)
+			writeCodexConfig(t, tgt, tc.tgt)
+			key, inc := CodexRuntimeDriftKey(src, tgt, "codex")
+			if key != tc.key || inc != tc.inc {
+				t.Fatalf("got (%q,%v), want (%q,%v)", key, inc, tc.key, tc.inc)
+			}
+			// The key is the only thing a caller logs or reports; it must
+			// never carry a configured value.
+			if strings.Contains(key, "secret") || strings.Contains(key, "/work") {
+				t.Fatalf("drift key %q carries a configured value", key)
+			}
+		})
+	}
+}
+
+// TestCodexSettingDigest pins that the compare sees values only as digests:
+// equal values share one, different values do not, and a value the digest
+// cannot encode is reported as such rather than collapsing to a shared form.
+func TestCodexSettingDigest(t *testing.T) {
+	a, okA := codexSettingDigest(map[string]any{"env": map[string]any{"T": "x"}, "command": "c"})
+	b, okB := codexSettingDigest(map[string]any{"command": "c", "env": map[string]any{"T": "x"}})
+	c, okC := codexSettingDigest(map[string]any{"command": "c", "env": map[string]any{"T": "y"}})
+	if !okA || !okB || !okC || a != b || a == c {
+		t.Fatalf("digests a=%q b=%q c=%q ok=%v,%v,%v", a, b, c, okA, okB, okC)
+	}
+	if len(a) != 64 || strings.Trim(a, "0123456789abcdef") != "" {
+		t.Fatalf("digest %q is not an opaque hex sha256", a)
+	}
+	if _, ok := codexSettingDigest(func() {}); ok {
+		t.Fatal("an unencodable value produced a digest")
+	}
+}

@@ -1210,8 +1210,13 @@ mode = "shadow"
   snapshot — no extra pane reads — the durable wall ledger, the bounded usage
   indexer, and the registered-account drift check. A candidate whose
   `config.toml` runtime settings (`model`, `model_reasoning_effort`,
-  `approval_policy`, `sandbox_mode`) differ from the session's home is
-  reported `config-drift` and skipped; one af cannot verify is skipped too.
+  `approval_policy`, `sandbox_mode`, `sandbox_workspace_write`,
+  `mcp_servers`) differ from the session's home is reported `config-drift`
+  and skipped; one af cannot verify is skipped too. When both homes leave
+  `approval_policy` or `sandbox_mode` unset, Codex derives it from project
+  trust, so their `[projects]` trust rows must match as well; if they
+  differ, the candidate can't be verified and is skipped. Values are
+  compared as digests and never logged, since `mcp_servers` can hold tokens.
 - **A Claude wall is confirmed by Claude's own refusal record.** Claude
   writes no usage reading, so with `confirm_wall = true` a banner alone
   never confirms its wall. When a Claude session is parked or showing a
