@@ -53,6 +53,9 @@ func TestHandoffAccountBlindAgentStaysInert(t *testing.T) {
 			}
 			inst.SetBackend(&session.LocalBackend{})
 			inst.SetTmuxSession(tmux.NewTmuxSessionFromSanitizedNameWithDeps(name, "claude", tabPtyFactory{t: t, cmdExec: executor}, executor))
+			// An empty worktree would prove the vanished agent left no writer
+			// behind (#8567); this one keeps a markerless occupant.
+			occupyWorktree(t, inst.GetWorktreePath())
 			_, err := m.HandoffSession(HandoffSessionRequest{Title: inst.Title, RepoID: repo, Account: "personal"})
 			require.True(t, vanished, "exercise disappearance during teardown, after the admission probe")
 			require.ErrorContains(t, err, "detached child")

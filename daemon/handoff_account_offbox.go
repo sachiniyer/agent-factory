@@ -187,7 +187,9 @@ func (m *Manager) commitOffBoxAccountSwap(instance *session.Instance, repoID, ke
 // tryOffBoxAccountSwap runs the in-place swap when the session is a listed-host
 // sandbox and reports nil, nil when it is not (the caller takes the local path).
 func (m *Manager) tryOffBoxAccountSwap(instance *session.Instance, repoID, key string, scheduled *autoAccountSwap, global *config.Config, fallbackEligible *bool) (*session.OffBoxAccountSwap, error) {
-	if scheduled.manual || !instance.OffBoxAccountHandoffApplies() {
+	// An engine move never takes the off-box path: version 1 moves local
+	// worktrees only (#6776), and its admission refuses every other backend.
+	if scheduled.manual || scheduled.engine || !instance.OffBoxAccountHandoffApplies() {
 		return nil, nil
 	}
 	res, err := m.commitOffBoxAccountSwap(instance, repoID, key, scheduled, global)

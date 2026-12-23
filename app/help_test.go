@@ -672,6 +672,44 @@ func TestHelpKeyColumnWrapsOnlyTheOutlier(t *testing.T) {
 	}
 }
 
+// TestHelpRowGivesEveryWrappedKeyLineADescription is #8613: between ~90 and
+// ~160 columns the naming form's three-key row wrapped its keys to three lines
+// and its description to two, so ctrl+t sat beside a blank cell and read as an
+// undocumented binding. Every key line must carry description text, and the
+// row must grow no taller than its keys.
+func TestHelpRowGivesEveryWrappedKeyLineADescription(t *testing.T) {
+	key := "tab/shift+tab ctrl+r/ctrl+o ctrl+t"
+	sections := []helpSection{{title: "Managing:", rows: []helpRow{
+		{key, "New session: agent · prompt · backend · account · project checkout"},
+		{"ctrl+u/ctrl+d", "Scroll preview in navigation mode"},
+	}}}
+	for contentWidth := 40; contentWidth <= 160; contentWidth++ {
+		keyCol := helpKeyColumnWidth([]int{len(key), len("ctrl+u/ctrl+d")}, contentWidth)
+		lines := strings.Split(xansi.Strip(renderHelpSections("header", sections, contentWidth)), "\n")
+		var row []string
+		for i, line := range lines {
+			if strings.HasPrefix(line, "tab/shift+tab") {
+				for _, l := range lines[i:] {
+					if strings.HasPrefix(l, "ctrl+u/ctrl+d") {
+						break
+					}
+					row = append(row, l)
+				}
+				break
+			}
+		}
+		require.NotEmptyf(t, row, "width %d: the row must render", contentWidth)
+		keyLines := lipgloss.Height(lipgloss.NewStyle().Width(keyCol).PaddingRight(helpKeyColumnGutter(keyCol)).Render(key))
+		descLines := lipgloss.Height(lipgloss.NewStyle().Width(contentWidth - keyCol - 2).Render(sections[0].rows[0].desc))
+		require.Equalf(t, max(keyLines, descLines), len(row),
+			"width %d: the rewrap must not make the row taller:\n%s", contentWidth, strings.Join(row, "\n"))
+		for _, line := range row {
+			require.NotEmptyf(t, strings.TrimSpace(line[min(keyCol, len(line)):]),
+				"width %d: a key line with no description beside it:\n%s", contentWidth, strings.Join(row, "\n"))
+		}
+	}
+}
+
 // TestGeneralHelpReadsInFarFewerPagesAt80x24 is the user-visible metric from
 // #3629: the help was 8 page-downs at 80x24 versus 1 at 200x50, because every
 // description had 16 columns and wrapped into 3-5-line ribbons.

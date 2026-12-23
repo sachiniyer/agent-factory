@@ -398,8 +398,9 @@ func unitReadinessRefusal(goos string, readyErr error) error {
 // most once per start of the unit across every client of the home: a unit
 // that became active a moment ago is starting, and every client restarting it
 // is what spent systemd's start limit on an upgrade (#8664). See
-// reclaimOrAwaitUnit. launchd needs no such branch: `kickstart -k` already
-// kills and restarts a running job.
+// reclaimOrAwaitUnit. On darwin the same rules hold: the ensure path's plain
+// `kickstart` leaves a running job alone, and the reclaim's `kickstart -k` is
+// the restart (#8667).
 //
 // The reclaim gets its OWN bounded budgets rather than sharing the outer
 // admission deadline: the readiness wait above can legitimately consume that
@@ -420,7 +421,9 @@ func waitForUnitDaemonReady(deadline time.Time) error {
 	if err == nil {
 		return nil
 	}
-	if autostartGOOS == "linux" && systemdUnitActive(time.Now().Add(ensureUnitStartTimeout)) {
+	// launchd has no is-active; reclaimOrAwaitUnit reads the job's state
+	// from `launchctl print` instead.
+	if autostartGOOS == "darwin" || (autostartGOOS == "linux" && systemdUnitActive(time.Now().Add(ensureUnitStartTimeout))) {
 		// is-active proves the unit's process lives — not that its daemon is
 		// still wedged: the last readiness poll may have just missed a socket
 		// the unit bound on the deadline's edge (RestartSec=5 matches the 5s
@@ -468,8 +471,12 @@ func runEnsureUnitStartCommand(deadline time.Time) error {
 			deadline, "systemctl", "--user", "start", autostartUnitName,
 		)
 	case "darwin":
+		// No -k: "If the service is already running, kill the running
+		// instance before restarting the service" (launchctl(1)). Every
+		// waiting client killing the daemon the previous one started was
+		// #8667; a wedged job is reclaimed once, in reclaimOrAwaitUnit.
 		return runEnsureManagerCommand(
-			deadline, "launchctl", "kickstart", "-k", launchdServiceTarget(),
+			deadline, "launchctl", "kickstart", launchdServiceTarget(),
 		)
 	default:
 		return fmt.Errorf("daemon autostart is not supported on %s", autostartGOOS)

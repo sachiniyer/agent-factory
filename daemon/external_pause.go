@@ -439,3 +439,64 @@ func (m *Manager) manualRestoreLiveness(repoID, key string, inst *session.Instan
 	}
 	return m.remoteSandboxLivenessForOperator(inst), nil
 }
+
+// restoreUnreachableInPlace is `af sessions restore` for a hook session that is
+// still marked live but whose agent-server has stopped answering (#8672). When
+// the host answers over ssh, it proves the recorded agent-server gone (and it is
+// restarted in the existing workspace, the agent adopted or relaunched on its
+// conversation) or still running (and af's tunnel to it is re-dialed); see
+// session.RestartDeadAgentServer. Nothing is ever re-provisioned here. No
+// answer, or an unclear one, refuses, naming why, and leaves the session as it
+// was.
+func (m *Manager) restoreUnreachableInPlace(repoID, title string, inst *session.Instance, u *session.UnreachableData) (string, error) {
+	key := daemonInstanceKey(repoID, title)
+	deleteSeq := m.projectDeleteSeqNow()
+	opLock, waited, err := m.lockSessionOperationWithin(key, "restore", title)
+	if err != nil {
+		return "", err
+	}
+	defer opLock.Unlock()
+	if err := m.claimRestoreOperation(repoID, key, title, waited, deleteSeq); err != nil {
+		return "", err
+	}
+	defer m.releaseRestoreOperation(key)
+	m.mu.Lock()
+	current := m.instances[key] == inst
+	m.mu.Unlock()
+	if !current {
+		return "", fmt.Errorf("session %q changed state before restore could start", title)
+	}
+	var outcome session.InPlaceRecovery
+	err = m.runHostWake(context.Background(), repoID, inst, hostWakeOperator, func(ctx context.Context) error {
+		m.installReattachPersists(repoID, key, inst)
+		var rerr error
+		outcome, rerr = inst.RestartDeadAgentServer(ctx, m.pauseMarkerPersist(repoID))
+		return rerr
+	})
+	if err != nil {
+		// A duration under a second is a flag just raised, not an outage's span.
+		silence := "is not answering"
+		if time.Since(u.Since) >= time.Second {
+			silence = "has not answered for " + unreachableAge(u)
+		}
+		return "", fmt.Errorf(
+			"cannot restore session %q: its agent-server %s (%s), and af could not recover it in place: %v. "+
+				"The session is still marked live, and af retries the connection automatically. "+
+				"Replacing its sandbox would discard everything it has not pushed; if that is expendable, kill and recreate it: %s",
+			title, silence, u.Error, err, killSuggestionFor(inst))
+	}
+	// Only a relaunched agent is a replaced runtime. An answer, a re-dial or an
+	// adopted tmux session keeps the agent that was prompted, and with it the
+	// prompt evidence and task-run boundary a replacement would retire: a task
+	// must not be finished before its turn is seen.
+	if outcome == session.RecoveryAgentRelaunched {
+		m.noteRuntimeReplaced(repoID, inst)
+	} else {
+		m.clearRemoteLoss(stableSessionKey(repoID, inst))
+	}
+	if err := m.persistSettlement(repoID, key, inst); err != nil {
+		return restoredArchiveResult(inst, inst.GetWorktreePath(),
+			fmt.Errorf("session %q's agent-server was restarted, but the session could not be written to disk: %w", title, err))
+	}
+	return restoredArchiveResult(inst, inst.GetWorktreePath())
+}

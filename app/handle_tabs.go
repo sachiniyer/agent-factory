@@ -494,9 +494,11 @@ func (m *home) showRenameTabPrompt() (tea.Model, tea.Cmd) {
 		tabLabel:         session.TabLabel(tab),
 		rosterGeneration: inst.TabRosterGeneration(),
 	}
-	// Seeded with the current name so the user edits rather than retypes; the
-	// name — not the label — is the editable field.
+	// Seeded with the current name, selected as the web's rename input is
+	// (#8645): typing replaces it, an arrow edits it. The name — not the
+	// label — is the editable field.
 	m.promptOverlay = overlay.NewPromptOverlay(fmt.Sprintf("Rename tab %q", m.tabRenameTarget.tabLabel), tab.Name)
+	m.promptOverlay.SelectAll()
 	m.promptOverlay.SetPlaceholder("New tab name…")
 	m.promptOverlay.SetHints("enter rename · esc cancel", "enter rename · esc cancel")
 	// One line of input deserves a one-line dialog (#7701), the same fix the

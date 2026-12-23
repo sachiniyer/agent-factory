@@ -86,7 +86,8 @@ func TestEnsureDaemonPrefersHomeServingLaunchdUnit(t *testing.T) {
 	managerDir := t.TempDir()
 	marker := filepath.Join(managerDir, "kickstart-called")
 	script := "#!/bin/sh\n" +
-		"if [ \"$1\" != \"kickstart\" ] || [ \"$2\" != \"-k\" ] || [ \"$3\" != \"" + launchdServiceTarget() + "\" ]; then\n" +
+		// Plain kickstart: -k would kill a job that is still starting (#8667).
+		"if [ \"$1\" != \"kickstart\" ] || [ \"$2\" != \"" + launchdServiceTarget() + "\" ] || [ $# -ne 2 ]; then\n" +
 		"  exit 64\n" +
 		"fi\n" +
 		"printf 'called\\n' > " + shellQuote(marker) + "\n"
