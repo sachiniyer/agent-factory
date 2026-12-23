@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/sachiniyer/agent-factory/internal/hashutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -100,9 +101,9 @@ func TestLoadInRepoConfig_BOM(t *testing.T) {
 	// LoadInRepoConfig returns the raw file bytes for content-hash tracking;
 	// the BOM stays there so existing hashes remain stable across this fix.
 	assert.True(t, bytes.HasPrefix(raw, []byte(utf8BOM)), "raw bytes retain BOM for hashing")
-	hash := InRepoConfigHash(raw)
+	hash := hashutil.SHA256Hex(raw)
 	assert.NotEmpty(t, hash)
-	assert.Equal(t, hash, InRepoConfigHash(raw), "hash is deterministic over the same bytes")
+	assert.Equal(t, hash, hashutil.SHA256Hex(raw), "hash is deterministic over the same bytes")
 }
 
 func TestParseProjectConfig_BOM(t *testing.T) {

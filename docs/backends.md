@@ -1755,8 +1755,53 @@ where `delete_cmd` is a real risk.
   one line), because the sandbox and everything in it is deleted after the
   move. `--discard-ignored` leaves them to be deleted with it; the output's
   `ignored_deleted` lists them, complete. (`left_behind` is set only by a move
-  to hook, where it is the kept local worktree's path.) Stashes and extra branches in the sandbox refuse
-  the move too: push or drop them first.
+  to hook, where it is the kept local worktree's path.) Stashes refuse the
+  move too: apply or drop them first.
+- **What lies outside the session's checkout refuses the move by layout**,
+  because only the checkout comes back and the whole sandbox is deleted. Each
+  of these refuses, whatever the flags, with what to do:
+  - **another worktree**, by its presence, named by path and branch: commit and
+    push what you need from it, then `git worktree remove` it (`git worktree
+    unlock` it first if it is locked; `git worktree prune` if its directory is
+    gone);
+  - **a remote inside the sandbox**, by its presence, named: one whose fetch or
+    push URL (after `insteadOf`) is a path, a `file://` URL, `localhost`, a
+    loopback address, the sandbox's own hostname, or a `<helper>::` transport.
+    That includes `origin`, so a sandbox cloned from a local mirror cannot move
+    back for now. Hosts are compared by spelling, not resolved: a loopback
+    address written another way (`127.1`), a name `/etc/hosts` maps to one, or
+    the sandbox's own non-loopback address reads as network;
+  - **the clone's own directory**: its changed and untracked files, and files
+    flagged `assume-unchanged` or `skip-worktree` that are present on disk (an
+    absent `skip-worktree` entry is a sparse exclusion, and holds nothing);
+  - **commits no network remote holds**, on any ref but the stash and af's own
+    `refs/af-move/` — branches, `refs/worktree/*`, and the tracking refs of a
+    remote that is not a network one or no longer exists — named by ref, and
+    the same for each submodule, whose stash, branches and tags count too;
+  - **a tag holding such commits**, unless this repository has the same tag
+    at the same object: a release tag fetched from origin on both sides
+    moves. For any other, run `git fetch --tags` here if it is a published
+    tag; otherwise push it or delete it in the sandbox. A submodule's tags are
+    not compared this way: one holding commits on no remote branch refuses.
+    If a commit is only on a tag there, delete the tag in the sandbox's
+    submodule;
+  - **a ref at a tree or a blob** rather than a commit (`git tag wip
+    $(git write-tree)` saves work that way), tags included, named in full,
+    unless this repository has the same ref at the same object: no commit
+    walk can say a remote has it. In a submodule, such a ref refuses
+    without that comparison.
+
+  A remote-tracking ref is the last state af knows of: af does not ask the
+  remote whether it still holds the branch. A remote's URL is reported
+  without its user, password, query and fragment, and a `<helper>::` URL as
+  its helper alone (`gcrypt::`), since what follows is the helper's to read. Anything af cannot read refuses,
+  and so does a sandbox whose af is too old to measure any of this: upgrade
+  it. The clone directory's ignored files are not refused separately: they
+  join the one list `--discard-ignored` confirms, by their full path in the
+  sandbox.
+- **Files outside the repository are not measured** — the sandbox's home
+  directory, `/tmp` — and are deleted with the sandbox. Copy out anything you
+  need there first.
 - **The conversation comes back.** Only claude and codex conversations can;
   any other agent is refused, naming it. af asks the sandbox's agent-server for
   the conversation af recorded for the session, after the stop, and accepts
@@ -1783,9 +1828,9 @@ where `delete_cmd` is a real risk.
   was, stops the local agent if it started (confirmed by the pane's directory),
   and relaunches the sandbox's agent. Only one agent ever runs.
 - **Refused up front**, all reasons at once, one per line: the conditions of a
-  move there that apply here, the sandbox's ignored files, stashes and extra
-  branches, work the sandbox could not verify, and a conversation that cannot
-  come back.
+  move there that apply here, the sandbox's ignored files, stashes, anything
+  outside the session's checkout, work the sandbox could not verify, and a
+  conversation that cannot come back.
 
 Limits of the conversation's return:
 

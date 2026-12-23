@@ -5,6 +5,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/sachiniyer/agent-factory/internal/hashutil"
+
 	"github.com/stretchr/testify/require"
 )
 
@@ -46,8 +48,8 @@ func preimagePlan(t *testing.T, executable, expected string) Plan {
 // exactly what an `af upgrade` during the daemon's download does.
 func TestPrepare_RefusesWhenTheExecutableChangedSinceTheCallerObservedIt(t *testing.T) {
 	executable := lockTestExecutable(t)
-	observed := digest([]byte("af binary"))
-	require.Equal(t, observed, digest(mustRead(t, executable)),
+	observed := hashutil.SHA256Hex([]byte("af binary"))
+	require.Equal(t, observed, hashutil.SHA256Hex(mustRead(t, executable)),
 		"precondition: the digest under test must be the one the fixture actually has")
 
 	// Somebody else's in-place install lands between the caller's observation
@@ -66,7 +68,7 @@ func TestPrepare_RefusesWhenTheExecutableChangedSinceTheCallerObservedIt(t *test
 func TestPrepare_ProceedsWhenTheExpectedPreImageStillMatches(t *testing.T) {
 	executable := lockTestExecutable(t)
 
-	txn, err := Prepare(preimagePlan(t, executable, digest(mustRead(t, executable))))
+	txn, err := Prepare(preimagePlan(t, executable, hashutil.SHA256Hex(mustRead(t, executable))))
 	require.NoError(t, err, "an unchanged executable must not be refused")
 	require.NotNil(t, txn)
 }

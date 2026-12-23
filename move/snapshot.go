@@ -282,6 +282,11 @@ func workingTree(ctx context.Context, worktree string) (string, error) {
 		return "", err
 	}
 	if _, err := git(ctx, worktree, env, "add", "-A"); err != nil {
+		if sparse, _ := git(ctx, worktree, nil, "config", "--bool", "core.sparseCheckout"); sparse == "true" {
+			// git refuses paths outside the cone with a message about its own
+			// flags: name the reason instead.
+			return "", fmt.Errorf("move snapshot: the checkout %s is sparse (git sparse-checkout) and has files outside its cone, which a move cannot stage; run `git sparse-checkout disable` there and move again", worktree)
+		}
 		return "", fmt.Errorf("move snapshot: staging the working tree failed: %w", err)
 	}
 	if err := refuseEmbeddedRepos(ctx, worktree, env, realGitlinks); err != nil {

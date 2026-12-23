@@ -9,7 +9,7 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/sachiniyer/agent-factory/internal/printsafety"
+	"github.com/sachiniyer/agent-factory/internal/pathutil"
 	"github.com/sachiniyer/agent-factory/log"
 	"github.com/sachiniyer/agent-factory/move"
 	"github.com/sachiniyer/agent-factory/session/git"
@@ -271,16 +271,10 @@ var stopMoveLocalAgent = func(title, tmuxName, program, worktree string) error {
 	return confirmAgentStopped(title, ts, true)
 }
 
-// within reports whether p is dir or below it, through symlinks.
+// within reports whether p is dir or below it, through symlinks, including a
+// path that no longer exists under a symlinked ancestor (macOS /var).
 func within(p, dir string) bool {
-	if rp, err := filepath.EvalSymlinks(p); err == nil {
-		p = rp
-	}
-	if rd, err := filepath.EvalSymlinks(dir); err == nil {
-		dir = rd
-	}
-	rel, err := filepath.Rel(dir, p)
-	return err == nil && rel != ".." && !strings.HasPrefix(rel, "../")
+	return pathutil.IsAtOrInside(pathutil.ResolveForCompare(p), pathutil.ResolveForCompare(dir))
 }
 
 // SetMoveLocalAgentStopForTest replaces how a rollback stops the local agent.
@@ -364,12 +358,13 @@ func (i *Instance) TeardownRemoteForMove() error {
 const moveBackIgnoredCap = 50
 
 // MoveSafeList renders a list the sandbox chose for a terminal, a log or a
-// reply: each entry stripped of what must not reach a terminal (printsafety),
+// reply: each entry quoted and escaped when it holds what must not reach a
+// terminal (moveSafeName),
 // at most moveBackIgnoredCap of them, then how many more.
 func MoveSafeList(items []string) string {
 	shown := make([]string, 0, min(len(items), moveBackIgnoredCap)+1)
 	for _, p := range items[:min(len(items), moveBackIgnoredCap)] {
-		shown = append(shown, printsafety.Field(p))
+		shown = append(shown, moveSafeName(p))
 	}
 	if more := len(items) - moveBackIgnoredCap; more > 0 {
 		shown = append(shown, fmt.Sprintf("and %d more", more))
@@ -378,8 +373,9 @@ func MoveSafeList(items []string) string {
 }
 
 // MoveBackRefusal is every reason the sandbox's workspace cannot move back
-// as measured: a measurement that failed (unknown is not empty), stashes and
-// other branches (they do not move, and the sandbox is deleted), and ignored
+// as measured: a measurement that failed (unknown is not empty), stashes,
+// anything outside the session's checkout (MoveBackBeyond: none of it moves,
+// and the sandbox is deleted, and its absence refuses), and ignored
 // files unless discarding them was asked for — and then, when admitted names
 // the list that was confirmed, only those: an entry that appeared since is
 // refused too, with the whole new list.
@@ -394,9 +390,9 @@ func MoveBackRefusal(f WorkspaceFacts, discard bool, admitted *WorkspaceFacts) e
 	if f.Stashes > 0 {
 		why = append(why, fmt.Sprintf("the sandbox holds %d stash entr(ies), which do not move; apply or drop them first", f.Stashes))
 	}
-	if f.ExtraBranches > 0 {
-		why = append(why, fmt.Sprintf("the sandbox holds %d other branch(es), which do not move; push or delete them first", f.ExtraBranches))
-	}
+	// Everything outside the session's checkout: --discard-ignored never
+	// covers it.
+	why = append(why, moveBackBeyondRefusals(f.Beyond)...)
 	lost := f.Ignored
 	if discard && admitted != nil {
 		lost = slices.DeleteFunc(slices.Clone(f.Ignored), func(p string) bool { return slices.Contains(admitted.Ignored, p) })

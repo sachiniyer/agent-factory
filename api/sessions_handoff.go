@@ -115,19 +115,28 @@ waits stops only the waiting: the move goes on in the daemon, and
 'af sessions get' shows where it is.
 
 --backend local moves a session in a provision_cmd hook sandbox back to a local
-worktree, on the same branch (a launch_cmd sandbox is refused). Its committed work fast-forwards the local branch (a branch that
-has diverged, or is checked out elsewhere, is refused), and its uncommitted and
-untracked files are verified in the new worktree before the local setup hooks
-run on them. The conversation comes back too: installed in the local store, or,
-when the local copy is longer or differs, saved under
-<af home>/moved-conversations/<session id>/ and named in
-conversation.carry_failure, with the agent starting fresh. A conversation that
-can do neither refuses or rolls back the move, so the sandbox is deleted only
-once its conversation is here. Only claude and codex conversations come back;
-other agents are refused. Files the sandbox's git ignores refuse the move,
+worktree, on the same branch (a launch_cmd sandbox is refused). Its committed
+work fast-forwards the local branch (a branch that has diverged, or is checked
+out elsewhere, is refused), and its uncommitted and untracked files are
+verified in the new worktree before the local setup hooks run on them. The
+conversation comes back too: installed in the local store, or, when the local
+copy is longer or differs, saved under <af home>/moved-conversations/<session
+id>/ and named in conversation.carry_failure, with the agent starting fresh. A
+conversation that can do neither refuses or rolls back the move, so the sandbox
+is deleted only once its conversation is here. Only claude and codex
+conversations come back; other agents are refused. Files the sandbox's git
+ignores, in the checkout and in the clone's own directory, refuse the move,
 listed, unless --discard-ignored leaves them to be deleted with the sandbox
 (the output's ignored_deleted lists them; left_behind is set only by a move to
-hook).
+hook). Whatever the flags, the move is refused by another worktree, a remote
+that is not a network URL (origin included), changed, untracked or flagged
+files in the clone's own directory, stashes, and commits on any ref or
+submodule that no network remote holds (a tag only when this repository lacks
+it at the same object), and refs at a tree or a blob, which this repository
+does not have at the same object; a remote-tracking ref counts as the last
+state af knows of. A sandbox whose af is too old to measure this is refused; upgrade it. Files
+outside the repository (the sandbox's home directory, /tmp) are not measured
+and are deleted with the sandbox.
 
 --dry-run, with --backend, checks a move without making it: the output lists
 every refusal, a move back's ignored files, and whether it would move.

@@ -69,6 +69,9 @@ func newMoveBackWorld(t *testing.T, withConv bool) *moveBackWorld {
 	git(repo, "branch", "moving")
 	w.sandbox = filepath.Join(t.TempDir(), "sandbox")
 	git(filepath.Dir(w.sandbox), "clone", "-q", "-b", "moving", repo, w.sandbox)
+	// A real sandbox clones from a network origin; a path one is inside the
+	// sandbox and refuses a move back by its presence (#8656).
+	git(w.sandbox, "remote", "set-url", "origin", "https://git.example.invalid/repo.git")
 	require.NoError(t, os.WriteFile(filepath.Join(w.sandbox, ".gitignore"), []byte("*.log\n"), 0o644))
 	require.NoError(t, os.WriteFile(filepath.Join(w.sandbox, "done.txt"), []byte("committed in the sandbox\n"), 0o644))
 	git(w.sandbox, "add", "-A")

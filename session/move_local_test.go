@@ -96,7 +96,9 @@ func TestLocalMoveBranchRefusals(t *testing.T) {
 		local, snap := moveBackFixture(t)
 		other := filepath.Join(t.TempDir(), "other")
 		gitIn(t, local, "worktree", "add", "-q", other, "feat")
-		_, err := PrepareLocalMoveBranch(local, "id1", snap)
+		other, err := filepath.EvalSymlinks(other) // git names it resolved
+		require.NoError(t, err)
+		_, err = PrepareLocalMoveBranch(local, "id1", snap)
 		require.ErrorContains(t, err, "checked out in the worktree "+other)
 	})
 	t.Run("extra ref in the bundle", func(t *testing.T) {
@@ -123,7 +125,8 @@ func TestLocalMoveBranchRefusals(t *testing.T) {
 // an empty: a measurement that failed refuses too. Ignored files go only with
 // --discard-ignored, and then only those admitted.
 func TestMoveBackRefusal(t *testing.T) {
-	clean := WorkspaceFacts{Exists: true}
+	nothing := &MoveBackBeyond{}
+	clean := WorkspaceFacts{Exists: true, Beyond: nothing}
 	require.NoError(t, MoveBackRefusal(clean, false, nil))
 
 	for name, tc := range map[string]struct {
@@ -133,13 +136,14 @@ func TestMoveBackRefusal(t *testing.T) {
 		"unverified":     {WorkspaceFacts{Exists: true, Unverified: []string{"stashes"}}, "could not measure stashes"},
 		"gone":           {WorkspaceFacts{}, "workspace is gone"},
 		"stash":          {WorkspaceFacts{Exists: true, Stashes: 2}, "2 stash"},
-		"other branches": {WorkspaceFacts{Exists: true, ExtraBranches: 1}, "1 other branch"},
-		"ignored":        {WorkspaceFacts{Exists: true, Ignored: []string{".env", "node_modules/"}}, ".env, node_modules/; copy them out, or pass --discard-ignored"},
+		"not measured":   {WorkspaceFacts{Exists: true}, "upgrade the sandbox's af"},
+		"other branches": {WorkspaceFacts{Exists: true, Beyond: &MoveBackBeyond{Commits: 1, Refs: []string{"x"}}}, "1 commit(s) neither on the session's branch nor pushed to a remote outside the sandbox, on x"},
+		"ignored":        {WorkspaceFacts{Exists: true, Beyond: nothing, Ignored: []string{".env", "node_modules/"}}, ".env, node_modules/; copy them out, or pass --discard-ignored"},
 	} {
 		require.ErrorContains(t, MoveBackRefusal(tc.f, false, nil), tc.want, name)
 	}
 
-	long := WorkspaceFacts{Exists: true}
+	long := WorkspaceFacts{Exists: true, Beyond: nothing}
 	for i := 0; i < 60; i++ {
 		long.Ignored = append(long.Ignored, fmt.Sprintf("f%02d\x1b[31m", i))
 	}
@@ -147,14 +151,14 @@ func TestMoveBackRefusal(t *testing.T) {
 	require.ErrorContains(t, err, "and 10 more", "the list is capped")
 	require.NotContains(t, err.Error(), "\x1b", "and made safe to print")
 
-	withEnv := WorkspaceFacts{Exists: true, Ignored: []string{".env"}}
+	withEnv := WorkspaceFacts{Exists: true, Beyond: nothing, Ignored: []string{".env"}}
 	require.NoError(t, MoveBackRefusal(withEnv, true, nil), "--discard-ignored admits the list")
 	require.NoError(t, MoveBackRefusal(withEnv, true, &withEnv), "and the same list after the stop")
-	grown := WorkspaceFacts{Exists: true, Ignored: []string{".env", "build.log"}}
+	grown := WorkspaceFacts{Exists: true, Beyond: nothing, Ignored: []string{".env", "build.log"}}
 	err = MoveBackRefusal(grown, true, &withEnv)
 	require.ErrorContains(t, err, "changed since they were confirmed (new: build.log)")
 	require.ErrorContains(t, err, "they are now: "+MoveSafeList(grown.Ignored))
-	require.ErrorContains(t, MoveBackRefusal(WorkspaceFacts{Exists: true, Unverified: []string{"ignored"}}, true, &withEnv),
+	require.ErrorContains(t, MoveBackRefusal(WorkspaceFacts{Exists: true, Beyond: nothing, Unverified: []string{"ignored"}}, true, &withEnv),
 		"could not measure ignored", "discarding does not cover a list that could not be taken")
 }
 
@@ -233,7 +237,8 @@ func TestLocalMoveBranchOnlyAheadIsNotDiverged(t *testing.T) {
 }
 
 func TestMoveSafeList(t *testing.T) {
-	require.Equal(t, "a, b[2J", MoveSafeList([]string{"a", "b\x1b[2J"}), "the escape is stripped; what is left prints as text")
+	require.Equal(t, `a, "b\x1b[2J"`, MoveSafeList([]string{"a", "b\x1b[2J"}), "the escape is escaped, so nothing reaches the terminal raw")
+	require.Equal(t, `"new\nline.txt", "\x01ctl.txt"`, MoveSafeList([]string{"new\nline.txt", "\x01ctl.txt"}), "each name reads as the file it is")
 	many := make([]string, 53)
 	for i := range many {
 		many[i] = "x"
@@ -272,6 +277,14 @@ func TestWithin(t *testing.T) {
 	require.True(t, within(filepath.Join(dir, "sub"), dir))
 	require.False(t, within(filepath.Dir(dir), dir))
 	require.False(t, within(dir+"-other", dir))
+
+	// A missing path below a symlinked directory (macOS /var) is still inside
+	// it, whichever side is spelled through the link.
+	link := filepath.Join(t.TempDir(), "link")
+	require.NoError(t, os.Symlink(dir, link))
+	require.True(t, within(filepath.Join(link, "gone"), dir))
+	require.True(t, within(filepath.Join(dir, "gone"), link))
+	require.False(t, within(filepath.Join(link+"-other", "gone"), dir))
 }
 
 // The branch tip is read exactly: a branch feat/sub does not answer for feat.

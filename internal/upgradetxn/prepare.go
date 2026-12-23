@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/sachiniyer/agent-factory/internal/hashutil"
 )
 
 // Creating a transaction. Split from transaction.go, which keeps the journal
@@ -87,7 +89,7 @@ func Prepare(stablePlan Plan) (_ *Transaction, retErr error) {
 	if err != nil {
 		return nil, fmt.Errorf("read running executable: %w", err)
 	}
-	if digest(previousBinary) == digest(stablePlan.Candidate) {
+	if hashutil.SHA256Hex(previousBinary) == hashutil.SHA256Hex(stablePlan.Candidate) {
 		return nil, errors.New("candidate binary is byte-identical to the previous binary")
 	}
 	// The rejected-candidate ledger, read HERE, under the preparation lock (#3043).
@@ -123,7 +125,7 @@ func Prepare(stablePlan Plan) (_ *Transaction, retErr error) {
 	// the newer binary as its rollback target and install an older candidate
 	// over it (#2212).
 	if expected := stablePlan.ExpectedPreviousSHA256; expected != "" {
-		if actual := digest(previousBinary); actual != expected {
+		if actual := hashutil.SHA256Hex(previousBinary); actual != expected {
 			return nil, fmt.Errorf(
 				"the executable changed since the caller last observed it (expected %s, found %s); refusing to replace a binary this upgrade was not planned against",
 				expected, actual)
@@ -278,9 +280,9 @@ func Prepare(stablePlan Plan) (_ *Transaction, retErr error) {
 		RecoveryNonce:        recoveryNonce,
 		RecoveryLockIdentity: recoveryLockIdentity,
 		PreviousBinaryPath:   previousPath,
-		PreviousBinarySHA256: digest(previousBinary),
+		PreviousBinarySHA256: hashutil.SHA256Hex(previousBinary),
 		CandidatePath:        candidatePath,
-		CandidateSHA256:      digest(stablePlan.Candidate),
+		CandidateSHA256:      hashutil.SHA256Hex(stablePlan.Candidate),
 		ExecutableMode:       uint32(mode),
 		Daemon:               stablePlan.Daemon,
 		RecoveryJob:          stablePlan.RecoveryJob,

@@ -556,6 +556,12 @@ func (b *LocalBackend) respawnWithConversation(i *Instance, resume bool, prepare
 	// map) and skips a remote runtime's agent-server (not a localAgentServer).
 	resetAgentBrokerCaptures(i, !reattachedVerified)
 	committed = restoreResult == tmux.RestoreRespawned
+	if committed && resume && prepared == nil {
+		i.setLaunchResumed(refusal.resumed)
+		if refusal.onRecord {
+			i.recordPinnedConversation()
+		}
+	}
 	return nil
 }
 
@@ -823,22 +829,27 @@ func respawnLaunchProgram(i *Instance, resolvedProgram, declarationBase string,
 	if resume {
 		rewritten, ok, decline := prepareExactResumeConversation(i, program)
 		resumed := ""
+		onRecord := false
 		switch {
 		case ok:
 			program = rewritten
 			refusal.notice = decline.notice
 			resumed = i.resumableConversation().ID
+			onRecord = true
 		case decline.startsOnRecorded:
 			// The recorded id holds no transcript: start Claude on it (#7215).
 			program = rewritten
 			log.InfoLog.Printf("session %q: recorded claude conversation %s: %s", i.Title, i.resumableConversation().ID, decline.reason)
+			onRecord = true
 		default:
 			refusal = i.exactResumeRefusal(decline)
 			if refusal.retire {
 				program, refusal.replacement = planReplacementConversation(program)
 			}
 		}
-		i.setLaunchResumed(resumed)
+		refusal.resumed, refusal.onRecord = resumed, onRecord
+		// Nothing is resumed until a respawn commits (respawnWithConversation).
+		i.setLaunchResumed("")
 	} else {
 		// A re-spawn is never the instance's first launch, so a fresh start must
 		// not come up on the instance id (planCreateConversation, #7211).
@@ -877,6 +888,14 @@ type resumeRefusal struct {
 	// notice): the caller logs it only once a respawn actually resumes — a
 	// reattach to a live pane resumes nothing (#7609 review).
 	notice string
+	// resumed is the conversation the plan resumes, and onRecord says the plan
+	// comes up on the resumable conversation (resumed, or started on its id).
+	// Like notice they speak only for a respawn that commits: only then does
+	// the caller claim resumed (setLaunchResumed) and make a pin the tab's
+	// record (recordPinnedConversation). A reattach to a live pane keeps
+	// whatever conversation that pane runs, which may no longer be the pin.
+	resumed  string
+	onRecord bool
 }
 
 // exactResumeRefusal turns prepareExactResumeConversation's decline into the

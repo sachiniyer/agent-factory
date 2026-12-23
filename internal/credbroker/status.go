@@ -12,6 +12,7 @@ import (
 
 	"github.com/sachiniyer/agent-factory/internal/afhome"
 	"github.com/sachiniyer/agent-factory/internal/agentaccount"
+	"github.com/sachiniyer/agent-factory/internal/hashutil"
 )
 
 // StatusDirName is the broker's status root under the agent-factory home. It is
@@ -130,7 +131,7 @@ func Current(home string, acct Account) (Status, bool, error) {
 	data, readErr := readCredential(filepath.Join(acct.Dir, rel))
 	switch {
 	case st.CredentialVersion != "":
-		if readErr != nil || digest(data) != st.CredentialVersion {
+		if readErr != nil || hashutil.SHA256Hex(data) != st.CredentialVersion {
 			return Status{}, false, nil
 		}
 	case st.State == StateLoginRequired:

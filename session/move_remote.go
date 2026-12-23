@@ -55,6 +55,8 @@ type WorkspaceFactsRequest struct {
 
 // MeasureWorkspaceFor is MeasureWorkspaceAt plus what req asks for. A list that
 // could not be taken is named in Unverified ("ignored"), never reported empty.
+// The ignored list is a move back's request, so it brings what the rest of the
+// repository holds (Beyond) with it.
 func MeasureWorkspaceFor(checkout, clone string, req WorkspaceFactsRequest) WorkspaceFacts {
 	facts := MeasureWorkspaceAt(checkout, clone)
 	if req.IncludeIgnored {
@@ -62,7 +64,11 @@ func MeasureWorkspaceFor(checkout, clone string, req WorkspaceFactsRequest) Work
 		if err != nil {
 			facts.Unverified = append(facts.Unverified, "ignored")
 		}
-		facts.Ignored = ignored
+		// The clone directory's ignored files join the one confirmed discard
+		// list, by full path in the sandbox.
+		beyond, cloneIgnored := measureMoveBackBeyond(checkout)
+		facts.Ignored = append(ignored, cloneIgnored...)
+		facts.Beyond = beyond
 	}
 	return facts
 }
@@ -350,7 +356,9 @@ func (i *Instance) RemoteMoveFacts() (WorkspaceFacts, error) {
 	if err != nil {
 		return WorkspaceFacts{}, err
 	}
-	return rc.moveFacts()
+	facts, err := rc.moveFacts()
+	DropKnownRefs(&facts, i.Path)
+	return facts, err
 }
 
 // MoveAgentStopper is the agent-server side of POST /v1/agent/move-stop.
@@ -392,7 +400,9 @@ func (i *Instance) RemoteMoveSnapshot(dir string) (*move.Snapshot, WorkspaceFact
 	if err != nil {
 		return nil, WorkspaceFacts{}, err
 	}
-	return rc.moveSnapshot(i.Path, i.GetBranch(), dir)
+	snap, facts, err := rc.moveSnapshot(i.Path, i.GetBranch(), dir)
+	DropKnownRefs(&facts, i.Path)
+	return snap, facts, err
 }
 
 // RemoteMoveRecheck describes the sandbox's workspace again without a bundle,
@@ -408,7 +418,9 @@ func (i *Instance) RemoteMoveRecheck() (*move.Snapshot, WorkspaceFacts, error) {
 	if err != nil {
 		return nil, WorkspaceFacts{}, err
 	}
-	return resp.snapshot(), resp.Facts, nil
+	facts := resp.Facts
+	DropKnownRefs(&facts, i.Path)
+	return resp.snapshot(), facts, nil
 }
 
 func (i *Instance) moveRemoteClient() (*remoteAgentClient, error) {

@@ -22,7 +22,24 @@ func (m *Manager) InstancesSnapshot() []*session.Instance {
 // worker already stood down. Flush the pending clears first so the checkpoint
 // reflects the stand-down decision rather than the marker the failed clear left
 // behind.
+//
+// Each step is recorded as it starts (noteSavePhase), so a save abandoned at
+// its deadline is logged with the step it was in (#6976).
 func (m *Manager) SaveInstancesForShutdown() error {
+	m.noteSavePhase("retrying owed settlement writes")
 	m.FlushOwedSettlements()
-	return m.storage.SaveInstancesForShutdown(m.InstancesSnapshot())
+	m.noteSavePhase("taking the session snapshot")
+	instances := m.InstancesSnapshot()
+	return m.storage.SaveInstancesForShutdown(instances, m.noteSavePhase)
+}
+
+// noteSavePhase records the final save's current step.
+func (m *Manager) noteSavePhase(phase string) { m.savePhase.Store(&phase) }
+
+// savePhaseNow is the final save's last recorded step, or "" before it began.
+func (m *Manager) savePhaseNow() string {
+	if p := m.savePhase.Load(); p != nil {
+		return *p
+	}
+	return ""
 }

@@ -15,8 +15,6 @@
 package throwawaysandbox
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -25,6 +23,8 @@ import (
 	"strconv"
 	"syscall"
 	"time"
+
+	"github.com/sachiniyer/agent-factory/internal/hashutil"
 )
 
 // MarkerFileName is the file a throwaway sandbox's AF home is created with.
@@ -448,8 +448,7 @@ type registryEntry struct {
 // already be canonicalized by the caller; the hash makes the lookup
 // spelling-independent.
 func RegistryEntryPath(dir, home string) string {
-	sum := sha256.Sum256([]byte(home))
-	return filepath.Join(dir, hex.EncodeToString(sum[:])+".json")
+	return filepath.Join(dir, hashutil.SHA256Hex([]byte(home))+".json")
 }
 
 // WriteRegistryEntry records canonicalHome in the registry dir, creating the
