@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 
 import { ApiError, MUTATION_COMMITTED_ERROR_CODE, checkSessionMove, moveSession } from "./api.js";
 import { moveTargetOption } from "./backends.js";
-import { MOVE_BACK_DETAIL, MOVE_LIST_CAP, type MoveRun, moveDecision, moveFailureRoute, moveListLines, runMove, shellQuote, tooManyIgnoredText } from "./move_modal.js";
+import { MOVE_BACK_DETAIL, MOVE_LIST_CAP, type MoveRun, moveDecision, moveDetailShown, moveFailureRoute, moveListLines, runMove, shellQuote, tooManyIgnoredText } from "./move_modal.js";
 import { handoffActionVisible } from "./status.js";
 import type { SessionData } from "./types.js";
 
@@ -160,4 +160,13 @@ test("a refused move with its dialog open stays in the dialog; a committed one i
   await runMove(r.run);
   assert.equal(r.log.done, 1);
   assert.equal(r.log.closed, 1);
+});
+
+test("the paragraph on how the move works shows only when the dialog can move", () => {
+  const names = (n: number) => Array.from({ length: n }, (_, i) => `f${i}`);
+  const shown = (res: Parameters<typeof moveDecision>[0]) => moveDetailShown(moveDecision(res));
+  assert.equal(shown({ ok: true, refusals: [], ignored: [] }), true, "ready to move");
+  assert.equal(shown({ ok: true, refusals: [], ignored: [".env"] }), true, "asks about the ignored files");
+  assert.equal(shown({ ok: true, refusals: ["its agent is working"], ignored: [] }), false, "refused: nothing moves");
+  assert.equal(shown({ ok: true, refusals: [], ignored: names(MOVE_LIST_CAP + 1) }), false, "left to the command");
 });

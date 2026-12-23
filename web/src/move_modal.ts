@@ -98,6 +98,14 @@ export function tooManyIgnoredText(sessionTitle: string, count: number): string 
 }
 
 /** A move back's account of what it does, files outside the repository included. */
+/** Whether the dialog keeps its paragraph on how the move works. Not when
+ *  nothing will move from the dialog — refused, or left to the command: the
+ *  paragraph describes a move that will not happen, and on a phone it pushes
+ *  the buttons away from the reasons. The TUI dialog replaces it the same way. */
+export function moveDetailShown(decision: ReturnType<typeof moveDecision>): boolean {
+  return decision === "discard" || decision === "move";
+}
+
 export const MOVE_BACK_DETAIL = "It takes a few minutes. af stops the idle agent in the sandbox, brings its work and conversation here and verifies them, then starts the agent in a local worktree on the same branch and deletes the sandbox. Files outside the repository in the sandbox (its home directory, /tmp) do not move and are deleted with it. A failure leaves the session in the sandbox.";
 
 export function moveModal(
@@ -136,7 +144,9 @@ export function moveModal(
     list.hidden = false;
   };
   void callbacks.check().then((res) => {
-    switch (moveDecision(res)) {
+    const decision = moveDecision(res);
+    detail.hidden = !moveDetailShown(decision);
+    switch (decision) {
       case "refused":
         status.textContent = `${sessionTitle} cannot move ${back ? "back to local" : `to ${destination}`}:`;
         showList(res.refusals);

@@ -15104,6 +15104,9 @@ function tooManyIgnoredText(sessionTitle, count) {
   const command = `af sessions handoff ${shellQuote(sessionTitle)} --backend local`;
   return `${sessionTitle} has ${count} ignored files or folders in the sandbox, more than this dialog can list for you to confirm. They do not move; a move back deletes them with the sandbox. To see them all: ${command} --dry-run. To move back once you have copied out what you need, deleting the rest: ${command} --discard-ignored.`;
 }
+function moveDetailShown(decision) {
+  return decision === "discard" || decision === "move";
+}
 var MOVE_BACK_DETAIL = "It takes a few minutes. af stops the idle agent in the sandbox, brings its work and conversation here and verifies them, then starts the agent in a local worktree on the same branch and deletes the sandbox. Files outside the repository in the sandbox (its home directory, /tmp) do not move and are deleted with it. A failure leaves the session in the sandbox.";
 function moveModal(sessionTitle, backend, destination, callbacks) {
   const back = backend === "local";
@@ -15125,7 +15128,9 @@ function moveModal(sessionTitle, backend, destination, callbacks) {
     list.hidden = false;
   };
   void callbacks.check().then((res) => {
-    switch (moveDecision(res)) {
+    const decision = moveDecision(res);
+    detail.hidden = !moveDetailShown(decision);
+    switch (decision) {
       case "refused":
         status.textContent = `${sessionTitle} cannot move ${back ? "back to local" : `to ${destination}`}:`;
         showList(res.refusals);
