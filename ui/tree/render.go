@@ -354,15 +354,19 @@ func (r *InstanceRenderer) Render(i *session.Instance, _ int, selected bool, has
 	// A usage-limit-blocked row (#1146) is prefixed with a [limit] marker and its
 	// reset time when known ("[limit] resets 3pm"), so the sidebar says WHY the
 	// session is stalled and roughly when it frees up — retry now with c. The title
-	// keeps full contrast (like [lost]): the session is blocked, not gone.
+	// keeps full contrast (like [lost]): the session is blocked, not gone. The
+	// badge yields to the name below (#6424); the ◆ glyph still marks the row.
+	var limitForms []string
 	if liveness == session.LiveLimitReached && !showKill {
-		titleText = limitBadgePrefix(i, r.now()) + titleText
+		limitForms = []string{limitBadgePrefix(i, r.now()), "[limit] ", ""}
 	}
+	// The prefixes from here on wrap the badge and the name as one unit.
+	outer := ""
 	// An incomplete archive stays exceptional after automatic Lost recovery.
 	// Unlike an operation toast, this prefix and the retained-source line below
 	// are derived on every render from the live snapshot, so they cannot expire.
 	if archiveWarning != "" {
-		titleText = "[archive incomplete] " + titleText
+		outer = "[archive incomplete] " + outer
 	}
 	// An unreachable row (#5571 W1.3) keeps full contrast like [lost]: the
 	// session is expected back, and the marker — deliberately STATIC text, not
@@ -370,7 +374,7 @@ func (r *InstanceRenderer) Render(i *session.Instance, _ int, selected bool, has
 	// It sits just inside [model changed]: the outage explains why every other
 	// prefix on the row may be stale.
 	if i.UnreachableSnapshot() != nil && !showKill {
-		titleText = "[unreachable] " + titleText
+		outer = "[unreachable] " + outer
 	}
 	// A paused row (#5571 W11) reads the same way — static text, full contrast:
 	// the sandbox is deliberately suspended, not gone, and the marker says so.
@@ -378,26 +382,31 @@ func (r *InstanceRenderer) Render(i *session.Instance, _ int, selected bool, has
 	// state is moving rather than where it was.
 	if p := i.PausedSnapshot(); p != nil && !showKill {
 		if i.IsResuming() {
-			titleText = "[resuming] " + titleText
+			outer = "[resuming] " + outer
 		} else {
-			titleText = "[paused] " + titleText
+			outer = "[paused] " + outer
 		}
 	}
 	if showKill {
-		titleText = "[kill pending] " + titleText
+		outer = "[kill pending] " + outer
 	}
 	// A verified post-safety-dialog model change is orthogonal to liveness: the
 	// session can keep working and otherwise look healthy. Add it LAST so it is
 	// the outermost prefix; narrow rails retain the reason before lower-priority
 	// remote/lifecycle context or the title can be clipped (#2307).
 	if i.AgentModelChange() != nil {
-		titleText = "[model changed] " + titleText
+		outer = "[model changed] " + outer
 	}
 	prefixSepWidth := 0
 	if prefix != "" {
 		prefixSepWidth = 1
 	}
 	widthAvail := r.width - 3 - prefixWidth - prefixSepWidth
+	if limitForms != nil {
+		name, badge := fitNameAndBadge(titleText, limitForms, widthAvail-runewidth.StringWidth(outer))
+		titleText = badge + name
+	}
+	titleText = outer + titleText
 	if widthAvail <= 0 {
 		// No room for any title text at this width; render just the prefix.
 		// lipgloss.Place doesn't clip oversize content, so leaving titleText

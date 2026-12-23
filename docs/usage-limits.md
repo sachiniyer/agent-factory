@@ -839,8 +839,13 @@ shows a `[limit]` badge, and — when the banner carried a parseable reset time 
 `devin`, which carries none) — when the limit resets:
 
 ```
-▸ fix-auth-bug   [limit] resets 2:00 PM
+▸ [limit] resets 2pm fix-auth-bug ◆
 ```
+
+The session's name always keeps its share of the row. On a narrow sidebar the
+reset time gives way first, then the `[limit]` word, so two limited sessions
+still read as two different names. The `◆` glyph marks the row either way, and a
+wider terminal shows the reset time again.
 
 `[limit]` means "parked at a usage-limit wall", distinct from working, idle
 (ready), or dead. The badge clears automatically once the session resumes work
