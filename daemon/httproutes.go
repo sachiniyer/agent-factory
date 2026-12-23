@@ -454,14 +454,14 @@ var httpRoutes = []HTTPRoute{
 	{
 		Method:      http.MethodPost,
 		Path:        "/v1/HandoffStatus",
-		Description: "Report the auto-handoff rails: the resolved mode, whether the engine is observing, the durable halt record, refusal backoffs, and the recent-move ledger the switch-loop rail and move credits count.",
+		Description: "Report the auto-handoff rails: the resolved mode, whether the engine is observing, the durable halt record, refusal backoffs, the recent-move ledger the switch-loop rail and move credits count, and the carry quarantine.",
 		requestType: reflect.TypeOf(HandoffStatusRequest{}),
 		handler:     func(cs *controlServer) http.HandlerFunc { return rpcHandler(cs.HandoffStatus) },
 	},
 	{
 		Method:      http.MethodPost,
 		Path:        "/v1/HandoffReset",
-		Description: "Clear one named auto-handoff rail record — halt, backoff, or moves — optionally scoped to one stable session identity.",
+		Description: "Clear one named auto-handoff rail record — halt, backoff, moves, or quarantine — optionally scoped to one stable session identity (backoff, moves) or one carried file or account home (quarantine).",
 		requestType: reflect.TypeOf(HandoffResetRequest{}),
 		handler:     func(cs *controlServer) http.HandlerFunc { return rpcHandler(cs.HandoffReset) },
 	},
