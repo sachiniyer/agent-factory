@@ -356,7 +356,16 @@ func (t *TmuxSession) start(workDir string) error {
 		// cleanup for injected factories or platform edges that expose a partial
 		// session. ExistsOrUnknown is safe here: the only action gated on true is a
 		// bounded best-effort kill-session, never a false liveness claim.
-		if t.ExistsOrUnknown() {
+		exists := t.ExistsOrUnknown()
+		var notOurs error
+		if exists {
+			notOurs = t.closeOwnershipRefusal()
+		}
+		if notOurs != nil {
+			// #8109: nothing at the name is this start's (see below), and one this
+			// home cannot prove its own is never captured or killed.
+			err = fmt.Errorf("%w (the session at the name was left standing: %w)", err, notOurs)
+		} else if exists {
 			captured, captureErr := captureSessionProcessTrees(t.cmdExec, t.sanitizedName, "", false)
 			leaked := captured.Procs
 			// Protection is decided from the SAME snapshot the capture used —

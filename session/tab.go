@@ -375,6 +375,24 @@ func newRemoteAgentTab() *Tab {
 	return &Tab{ID: newTabID(), Name: agentTabName, Kind: TabKindAgent}
 }
 
+// seedRemoteAgentTabLocked puts the agent tab in slot 0 of an empty off-box
+// roster, carrying the reload's recorded resume handle onto it (#5826). It is
+// the one seeder every path that returns a remote runtime to service shares,
+// so a live remote session cannot be left with the empty roster every tab
+// admission refuses (#8561). Reports whether it seeded. Caller holds i.mu.
+func (i *Instance) seedRemoteAgentTabLocked() bool {
+	if len(i.Tabs) != 0 {
+		return false
+	}
+	i.Tabs = []*Tab{newRemoteAgentTab()}
+	i.touchLocked()
+	if i.reportedConversation.HasID() && i.setAgentConversationLocked(i.reportedConversation) {
+		// Reported before the tab existed to hold it: still owes a durable write.
+		i.conversationUnpersisted = true
+	}
+	return true
+}
+
 // newWebTab returns a TabKindWeb tab pointing at url. It carries no tmux
 // session (web tabs have no PTY): the target is rendered as an iframe in the web
 // UI and as a placeholder in the TUI. The caller sets a unique name.

@@ -282,6 +282,9 @@ type GitWorktree struct {
 	// not run because the project config could not be read (#7079); "" when
 	// they ran or the project has none. Surfaced with setupOverlayErr.
 	hookConfigNote string
+	// hookStatus is the live state of the most recent hook run this process
+	// started, which an off-box agent-server reports to the daemon (#5571 W2.6).
+	hookStatus hookRunStatus
 	// lastCleanupProvedClear records the verdict of the most recent bounded
 	// cleanup (Cleanup or CleanupRegisteredOnly): true only when the run
 	// reported CleanupSettled with no error — every command answered and

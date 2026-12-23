@@ -97,6 +97,7 @@ func (i *Instance) ClearUnreachableAtObservation(generation AgentObservationGene
 	if i.hostWakeFailure != "" {
 		i.setHostWakeFailureLocked("") // the host answered (#8339)
 	}
+	i.endConfirmedOutageLocked()
 	if i.unreachableSince.IsZero() {
 		return false
 	}
@@ -137,4 +138,86 @@ func (i *Instance) ReconcileUnreachable(u *UnreachableData) bool {
 	i.unreachableErr = errText
 	i.touchLocked()
 	return true
+}
+
+// OutageNotice is one edge of a confirmed outage that the daemon owes the
+// session's report_to a mail about (#8672): the confirmation, or the answer
+// that ended it.
+type OutageNotice struct {
+	Ended bool
+	// Since is the outage's first unanswered probe. It is zero on an ended
+	// notice when the daemon restarted during the outage.
+	Since       time.Time
+	Error       string
+	ConfirmedAt time.Time
+}
+
+// outageNoticeState is embedded in Instance; i.mu guards it.
+type outageNoticeState struct {
+	// unreachableConfirmedAt is persisted (InstanceData.UnreachableConfirmedAt):
+	// it is what keeps a restarted daemon from mailing the same outage twice.
+	unreachableConfirmedAt time.Time
+	// outageNotice is the edge not yet mailed. In memory only: a crash before
+	// the mail loses the confirmation's mark with it, so the outage is
+	// confirmed, and mailed, again.
+	outageNotice *OutageNotice
+}
+
+// ConfirmUnreachable records that an outage outlived the remote-loss debounce
+// and its confirmation probe. Only the first confirmation of an outage owes a
+// mail; later ones, and the ones after a daemon restart, find it marked.
+//
+// A mark older than the flag's Since was left by a plain ClearUnreachable,
+// which is no answer, so report_to has had the start and is still owed the
+// end. It moves to now, tying it to the current flag, and owes no second mail
+// (#8672): a reader counts a confirmation only from its own outage onward.
+func (i *Instance) ConfirmUnreachable() {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	if i.unreachableSince.IsZero() {
+		return
+	}
+	if c := i.unreachableConfirmedAt; !c.IsZero() {
+		if c.Before(i.unreachableSince) {
+			i.unreachableConfirmedAt = time.Now()
+			i.touchLocked()
+		}
+		return
+	}
+	i.unreachableConfirmedAt = time.Now()
+	i.outageNotice = &OutageNotice{Since: i.unreachableSince, Error: i.unreachableErr, ConfirmedAt: i.unreachableConfirmedAt}
+	i.touchLocked()
+}
+
+// endConfirmedOutageLocked is an answered probe's half: a confirmed outage
+// owes its end. One that ends before its confirmation was mailed owes
+// nothing. Callers hold i.mu.
+func (i *Instance) endConfirmedOutageLocked() {
+	if i.unreachableConfirmedAt.IsZero() {
+		return
+	}
+	if i.outageNotice != nil && !i.outageNotice.Ended {
+		i.outageNotice = nil
+	} else {
+		i.outageNotice = &OutageNotice{Ended: true, Since: i.unreachableSince, ConfirmedAt: i.unreachableConfirmedAt}
+	}
+	i.unreachableConfirmedAt = time.Time{}
+	i.touchLocked()
+}
+
+// AgentServerAtObservation returns the agent-server a liveness probe should ask,
+// with the generation an answer from it settles: the attached-session path
+// probes outside SnapshotAgent and still ends a confirmed outage (#8672).
+func (i *Instance) AgentServerAtObservation() (AgentServer, AgentObservationGeneration) {
+	t := i.agentObservationTarget()
+	return t.server, t.runtime.generation
+}
+
+// TakeOutageNotice returns the edge the daemon has yet to mail, once.
+func (i *Instance) TakeOutageNotice() *OutageNotice {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	n := i.outageNotice
+	i.outageNotice = nil
+	return n
 }

@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"time"
@@ -309,10 +310,11 @@ func (m *Manager) killSessionRequestedBy(req KillSessionRequest, requester strin
 		teardownErr = m.retryKillAfterWake(repoID, instance, stage, teardownErr)
 		restoreCheckpoint()
 		if session.TeardownStateUnknown(teardownErr) {
-			if _, perr := m.recordKillFailure(repoID, instance, teardownErr); perr != nil {
+			pending, perr := m.recordKillFailure(repoID, instance, teardownErr)
+			if perr != nil {
 				m.warn().Printf("session %q: could not persist the state of its pending kill (the daemon's next attempt writes it again): %v", req.Title, perr)
 			}
-			return resolved, m.retainedKillTeardownError(req.Title, teardownErr)
+			return resolved, m.retainedKillTeardownError(req.Title, teardownErr, pending)
 		}
 		// Checkpoint the settled live teardown BEFORE either fallible tail step.
 		// CleanupClaimedRepoGone consumes its in-memory recovery record after the
@@ -416,7 +418,11 @@ func (m *Manager) killSessionRequestedBy(req KillSessionRequest, requester strin
 					teardownErr = errors.Join(teardownErr, fmt.Errorf("persist the needs-operator mark: %w", persistErr))
 				}
 				m.warn().Printf("kill of session %q could not complete its ghost teardown; the record is kept and marked needs-operator — run the kill again once the cause clears: %v", req.Title, teardownErr)
-				return resolved, &mutationCommittedError{err: fmt.Errorf("kill of session %q could not finish tearing it down safely, so its workspace was left intact and its record kept; it is marked needs-operator — inspect the refusal, then kill the session again once af can prove it: %w", req.Title, teardownErr)}
+				wayOut := ""
+				if verdict, _, _ := session.ForgetKillVerdictData(data); verdict == session.ForgetKillEligible {
+					wayOut = ". To end it, " + session.KillForgetRemedy(*data)
+				}
+				return resolved, &mutationCommittedError{err: fmt.Errorf("kill of session %q could not finish tearing it down safely, so its workspace was left intact and its record kept; it is marked needs-operator — inspect the refusal, then kill the session again once af can prove it: %w%s", req.Title, teardownErr, wayOut)}
 			}
 			if data.KillNeedsOperator != nil {
 				data.KillNeedsOperator = nil
@@ -509,7 +515,15 @@ func (m *Manager) SendPromptWithStatus(req SendPromptRequest) (session.PromptDel
 // reach and may refuse it; a sandbox-created task uses it to pin the delivery to
 // the session it authorized (#5571 W3.5). It is an argument, not a request
 // field: the request is wire data and stays comparable.
+// A caller's send refused at the dial is held through sendPromptHeld (#8669).
 func (m *Manager) sendPromptGuarded(req SendPromptRequest, guard func(inst *session.Instance, repoID string) error) (session.PromptDeliveryStatus, error) {
+	return m.sendPromptAttempt(context.Background(), req, guard)
+}
+
+// sendPromptAttempt is sendPromptGuarded withdrawn, with nothing sent, when
+// ctx ends before the prompt reaches the transport (a held send whose caller
+// left, #8669).
+func (m *Manager) sendPromptAttempt(ctx context.Context, req SendPromptRequest, guard func(inst *session.Instance, repoID string) error) (session.PromptDeliveryStatus, error) {
 	if req.Prompt == "" {
 		return session.PromptCouldNotConfirm, fmt.Errorf("prompt is required")
 	}
@@ -643,10 +657,18 @@ func (m *Manager) sendPromptGuarded(req SendPromptRequest, guard func(inst *sess
 	// is the reliable command path automated deliveries need. This crosses the
 	// socket, so its failure is ambiguous ("never sent" vs "sent, reply lost") and
 	// is deliberately NOT tagged notAttempted — an ambiguous failure stays charged.
-	confirmation := beginSendConfirmation(instance)
+	// A held send's caller may leave during this pre-send capture (#8669).
+	confirmation := beginSendConfirmation(ctx, instance)
 	var attemptedAt time.Time
-	status, err := instance.SendPromptWithEvidence(req.Prompt, sendAttemptClock(confirmation, &attemptedAt))
+	status, err := instance.SendPromptWithEvidenceCtx(ctx, req.Prompt, sendAttemptClock(confirmation, &attemptedAt))
 	releaseObservationFence()
+	if attemptedAt.IsZero() && err != nil && ctx.Err() != nil {
+		// Withdrawn before the transport: nothing was sent or recorded.
+		if dispatchOpened {
+			m.closeUndeliveredDispatch(repoID, dispatch.ID)
+		}
+		return session.PromptNotDelivered, notAttempted(fmt.Errorf("%w: %w; %s", errSendWithdrawn, err, notDeliveredMarker))
+	}
 	status = m.promoteUnverifiedSend(instance, status, err, confirmation)
 	m.armUnverifiedSendAfter(repoID, instance, req.TaskID, status, err, confirmation, attemptedAt)
 	// An unproven send to a remote whose host has stopped answering wakes it
@@ -685,6 +707,11 @@ func (m *Manager) sendPromptGuarded(req SendPromptRequest, guard func(inst *sess
 		// is the named not-running refusal rather than tmux's raw exit status.
 		if errors.Is(err, tmux.ErrSessionGone) {
 			return status, notAttempted(sessionNotRunningPromptRefusal(req.Title))
+		}
+		// A refused or missing endpoint at the dial: no byte left this
+		// machine, and the record already reads not delivered (#8669).
+		if errors.Is(err, session.ErrEndpointRefused) {
+			return status, notAttempted(&refusedSendError{title: req.Title, id: instance.ID, err: err})
 		}
 		return status, fmt.Errorf("failed to send prompt: %w", err)
 	}

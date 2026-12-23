@@ -40,6 +40,7 @@ func (i *Instance) toInstanceDataLocked() InstanceData {
 		CallbackUnavailable:      i.callbackUnavailable,
 		AgentConfigSkipped:       append([]string(nil), i.agentConfigSkipped...),
 		SetupHookFailed:          i.setupHookFailed,
+		SetupRunning:             cloneSetupRunning(i.remoteSetup.running),
 		AccountRefresh:           i.accountRefresh,
 		RemoteEnv:                append([]remoteenv.Entry(nil), i.remoteEnvEntries...),
 		LostRestoreFailure:       cloneLostRestoreFailure(i.lostRestoreFailure),
@@ -49,6 +50,7 @@ func (i *Instance) toInstanceDataLocked() InstanceData {
 		LostAgentGone:            i.liveness == LiveLost && i.lostAgentGone,
 		RebuildTeardownPending:   i.rebuildTeardownPending,
 		Unreachable:              i.unreachableDataLocked(),
+		UnreachableConfirmedAt:   i.unreachableConfirmedAt,
 		Paused:                   clonePausedData(i.paused),
 		Resuming:                 i.resuming,
 		LastPromptAttemptAt:      i.lastPromptAttemptAt,
@@ -79,6 +81,7 @@ func (i *Instance) toInstanceDataLocked() InstanceData {
 		Host:                     i.Host,
 		BranchUnpushed:           i.branchUnpushed,
 		ArchivedWorkspace:        cloneArchivedWorkspace(i.archivedWorkspace),
+		Move:                     cloneMoveRecord(i.move),
 		AccountAgent:             i.accountAgent,
 		AccountAutoSelected:      i.accountAutoSelected,
 		AccountLimitObservations: append([]AccountLimitObservationData(nil), i.accountLimitObservations...),
@@ -484,6 +487,7 @@ func FromInstanceDataWithContext(data InstanceData, rc *RestoreContext) (*Instan
 		callbackUnavailable:    data.CallbackUnavailable,
 		agentConfigSkipped:     append([]string(nil), data.AgentConfigSkipped...),
 		setupHookFailed:        data.SetupHookFailed,
+		remoteSetup:            remoteSetupState{running: cloneSetupRunning(data.SetupRunning)},
 		accountRefresh:         data.AccountRefresh,
 		remoteEnvEntries:       append([]remoteenv.Entry(nil), data.RemoteEnv...),
 		lostRestoreFailure:     lostRestoreFailureFromData(data.LostRestoreFailure),
@@ -494,6 +498,7 @@ func FromInstanceDataWithContext(data InstanceData, rc *RestoreContext) (*Instan
 		rebuildTeardownPending: data.RebuildTeardownPending,
 		unreachableSince:       unreachableSinceFromData(data.Unreachable),
 		unreachableErr:         unreachableErrFromData(data.Unreachable),
+		outageNoticeState:      outageNoticeState{unreachableConfirmedAt: data.UnreachableConfirmedAt},
 		// The pause marker is durable: a row reloaded with it stays paused —
 		// never probed, never lost — until an op's EnsureRemoteAwake resumes it
 		// (#5571 W11). resuming is transition state and reloads cleared.
@@ -522,6 +527,7 @@ func FromInstanceDataWithContext(data InstanceData, rc *RestoreContext) (*Instan
 		Host:                     data.Host,
 		branchUnpushed:           data.BranchUnpushed,
 		archivedWorkspace:        cloneArchivedWorkspace(data.ArchivedWorkspace),
+		move:                     cloneMoveRecord(data.Move),
 		placement:                clonePlacement(data.Placement),
 		projectedTabManagement:   data.TabManagement != nil && *data.TabManagement,
 		accountAgent:             data.AccountAgent,

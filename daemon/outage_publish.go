@@ -30,8 +30,20 @@ func (m *Manager) refreshInstanceStatusPublishingOutage(repoID string, instance 
 	// this is where its reachability is already being probed (#5955, #5957).
 	instance.ReconcileAgentTabID()
 	tabsChanged := instance.ReconcileOffBoxTabs()
+	// The sandbox's post_worktree_commands are followed off the poll; their
+	// projection and failure notes publish here (#5571 W2.6).
+	var setupChanged, setupPersist bool
+	if instance.GetInFlightOp() == session.OpNone {
+		setupChanged, setupPersist = instance.TakeSetupRunningChange()
+	}
 	after := instance.UnreachableSnapshot()
-	if (unreachableDataEqual(before, after) && !tabsChanged) || instance.GetInFlightOp() != session.OpNone {
+	// A confirmed outage, or the answer that ended one, is mailed to report_to
+	// and its mark persisted below (#8672).
+	notice := instance.TakeOutageNotice()
+	if notice != nil {
+		m.mailOutageNotice(repoID, instance, *notice)
+	}
+	if (unreachableDataEqual(before, after) && !tabsChanged && !setupChanged && notice == nil) || instance.GetInFlightOp() != session.OpNone {
 		return
 	}
 	repoStartLock := m.startLockForRepo(repoID)
@@ -63,13 +75,15 @@ func (m *Manager) refreshInstanceStatusPublishingOutage(repoID string, instance 
 		rowLock.Unlock()
 		return
 	}
-	if tabsChanged {
+	if tabsChanged || setupPersist || notice != nil {
 		// A reconciled tab change (an adopted create, a retired close, a recorded
 		// exit) has no other writer: persist it with the publish so a stable
 		// session neither shows stale tabs to event-driven clients nor loses the
-		// change across a restart. Best-effort — the next write carries it too.
+		// change across a restart. The same goes for an outage mark, which keeps a restarted
+		// daemon from mailing the same outage twice. Best-effort — the next write
+		// carries it too.
 		if err := persistInstanceData(repoID, data); err != nil {
-			m.warn().Printf("off-box tab reconciliation for %q could not be persisted: %v", instance.Title, err)
+			m.warn().Printf("the off-box tabs or outage mark of %q could not be persisted: %v", instance.Title, err)
 		}
 	}
 	rowLock.Unlock()

@@ -46,6 +46,11 @@ type hookRun struct {
 	// not be read (#7079) or resolved, or a run list that could not be persisted
 	// (#7084). It is called before runPostWorktreeHooks returns.
 	onNotRun func(note string)
+	// onEntryStarted and onEntryFailed feed the worktree's live run status
+	// (#5571 W2.6): the output log of the entry now running, and the note for
+	// an entry that failed. Nil for a run nobody reports.
+	onEntryStarted func(outputPath string)
+	onEntryFailed  func(note string)
 }
 
 // HookNotRunNotePrefix begins every note a hook run records when it did not
@@ -246,6 +251,9 @@ func runPostWorktreeHooks(ctx context.Context, run hookRun) <-chan struct{} {
 				continue
 			}
 			outputPath := outputFile.Name()
+			if run.onEntryStarted != nil {
+				run.onEntryStarted(outputPath)
+			}
 			// Keep an arbitrary multiline command in one grammar-delimited log field;
 			// bug-report redaction also recognizes the legacy raw %s spelling.
 			log.InfoLog.Print(postWorktreeHookStartMessage(run.worktreePath, outputPath, commandForLog))
@@ -419,6 +427,9 @@ func runPostWorktreeHooks(ctx context.Context, run hookRun) <-chan struct{} {
 				// One entry, not the hook's whole output: the full output is in the
 				// file this names, and a dump of it reads as log entries (#4853).
 				log.ErrorLog.Printf("post-worktree hook %q failed (full output: %s): %v%s", commandForLog, outputPath, waitErr, hooklog.Excerpt(outputTail))
+				if run.onEntryFailed != nil {
+					run.onEntryFailed(hookFailedNote(commandForLog, outputPath, waitErr, outputTail))
+				}
 			}
 			index++
 		}

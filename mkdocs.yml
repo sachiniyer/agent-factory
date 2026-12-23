@@ -147,6 +147,7 @@ nav:
       - Tasks: tasks.md
       - Accounts and usage limits: usage-limits.md
       - Backends and remote access:
+          - One daemon, many machines: topology.md
           - Backends: backends.md
           - Remote daemon access: remote-http-auth.md
           - Remote hooks: remote-hooks.md

@@ -121,7 +121,12 @@ func (i *Instance) agentServerLocked() AgentServer {
 			// the poll's remote-probe-failure path (#1794) and the restore loop's
 			// Alive gate already handle that, and the instance keeps its started+Lost
 			// state so auto-recovery is never stranded.
-			i.agentSrv = &deadRemoteAgentServer{title: i.Title, teardown: i.runtimeTeardown}
+			//
+			// An ssh/sandbox row that still holds a reattachable runtime identity
+			// is not "not provisioned": its workspace may be on a host that was
+			// down when the daemon started. A missing client is not evidence of
+			// absence, so its Alive reports unbound instead (#5571 W1.6).
+			i.agentSrv = &deadRemoteAgentServer{title: i.Title, teardown: i.runtimeTeardown, unbound: i.sandboxRuntimeUnboundLocked()}
 		default:
 			las := &localAgentServer{inst: i}
 			// Rehydrate the recorder from the durable store the agent-server

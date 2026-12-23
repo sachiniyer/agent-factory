@@ -92,9 +92,17 @@ func setupCoreWorktreeRedirectOrigin(t *testing.T, repoPath string) {
 // block, where the metadata stat (recorded/.git, the gitfile) answers but the
 // resolved --absolute-git-dir root (external/.git) is the stat whose failure
 // the recovery block must fail closed on independently of the metadata stat.
+//
+// The root is canonicalized because the stat seam matches paths as strings and
+// git prints --absolute-git-dir with symlinks resolved: under a symlinked
+// TMPDIR (macOS's /var -> /private/var) a fault registered on the unresolved
+// external/.git never fires (#8594).
 func setupNonBareGitfileRedirectedOrigin(t *testing.T) (recorded, external string) {
 	t.Helper()
-	root := t.TempDir()
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatalf("resolve temp dir: %v", err)
+	}
 	external = filepath.Join(root, "external")
 	recorded = filepath.Join(root, "recorded")
 	if out, err := exec.Command("git", "init", external).CombinedOutput(); err != nil {

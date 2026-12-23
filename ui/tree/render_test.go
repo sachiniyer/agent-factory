@@ -912,9 +912,11 @@ func TestRenderTab_DeadMarker(t *testing.T) {
 	assert.NotContains(t, live, "dead", "a live tab never reads dead")
 }
 
-// deadMarkerVisible is activeMarkerVisible's twin for the " · dead" marker.
+// deadMarkerVisible is activeMarkerVisible's twin for the " · dead" marker,
+// or its short form once the label needs the room (#8117).
 func deadMarkerVisible(row string) bool {
-	return strings.HasSuffix(strings.TrimRight(ansiEscape.ReplaceAllString(row, ""), " "), "dead")
+	clean := strings.TrimRight(ansiEscape.ReplaceAllString(row, ""), " ")
+	return strings.HasSuffix(clean, deadTabMarker) || strings.HasSuffix(clean, deadTabMarkerShort)
 }
 
 // TestRenderTab_DeadMarkerSurvivesTruncation reserves the dead marker the same
@@ -931,10 +933,12 @@ func TestRenderTab_DeadMarkerSurvivesTruncation(t *testing.T) {
 }
 
 // activeMarkerVisible reports whether a rendered tab row still carries its " · open"
-// active marker. lipgloss.Place pads the row out to the full width, so the
-// marker is the last NON-SPACE cell rather than the last cell.
+// active marker, or its short form once the label needs the room (#8117). The
+// row is padded out to the full width, so the marker is the last NON-SPACE
+// cell rather than the last cell.
 func activeMarkerVisible(row string) bool {
-	return strings.HasSuffix(strings.TrimRight(ansiEscape.ReplaceAllString(row, ""), " "), "open")
+	clean := strings.TrimRight(ansiEscape.ReplaceAllString(row, ""), " ")
+	return strings.HasSuffix(clean, activeTabMarker) || strings.HasSuffix(clean, activeTabMarkerShort)
 }
 
 // TestRenderTab_ActiveMarkerSurvivesTruncation is the regression for #1983: a
@@ -992,8 +996,8 @@ func TestRenderTab_ActiveMarkerSurvivesWideRuneTruncation(t *testing.T) {
 // active marker and the instance row's status glyph — right-anchored is what puts
 // an indicator in front of right-to-left truncation, so these are the two that
 // need an explicit width reservation. (Every other affordance — the ⎇ icon, the
-// [limit] badge, the ▲/▼ arrow, the kind glyph, the slot number — is
-// left-anchored and elides its content first by construction.)
+// ▲/▼ arrow, the kind glyph, the slot number — is left-anchored and elides its
+// content first by construction; the [limit] badge yields to the name, #6424.)
 //
 // Asserted on the RENDERED row: the model always knew which tab was active, and
 // the rendering is what lied.
@@ -1027,7 +1031,7 @@ func TestIndicatorsSurviveTruncation(t *testing.T) {
 // encodings rather than what the user sees.
 func nameShown(row string) string {
 	clean := strings.TrimRight(ansiEscape.ReplaceAllString(row, ""), " ")
-	clean = strings.TrimSuffix(clean, " · open")
+	clean = strings.TrimSuffix(strings.TrimSuffix(clean, activeTabMarker), activeTabMarkerShort)
 	_, name, _ := strings.Cut(clean, "2 ")
 	return name
 }
@@ -1035,7 +1039,8 @@ func nameShown(row string) string {
 // TestRenderTab_InactiveRowsUnaffected: reserving the marker's width must be a
 // no-op for rows that have no marker, which are most of them. An inactive tab
 // gives its full width to the name, and the active row buys its marker with
-// exactly the marker's own 2 cells of name — no more.
+// exactly the marker's own cells of name — no more. At this width the label
+// keeps its share, so the marker is the short form (#8117).
 func TestRenderTab_InactiveRowsUnaffected(t *testing.T) {
 	r := NewInstanceRenderer()
 	r.SetWidth(24)
@@ -1047,7 +1052,7 @@ func TestRenderTab_InactiveRowsUnaffected(t *testing.T) {
 
 	active := r.RenderTab(label, 2, false, false, true, false)
 	assert.Equal(t,
-		runewidth.StringWidth(nameShown(inactive))-runewidth.StringWidth(activeTabMarker),
+		runewidth.StringWidth(nameShown(inactive))-runewidth.StringWidth(activeTabMarkerShort),
 		runewidth.StringWidth(nameShown(active)),
 		"the active row must spend exactly the marker's width of name, and the inactive row none of it")
 }
@@ -1097,4 +1102,26 @@ func TestTabLabelsMirrorRealTabs(t *testing.T) {
 	inst.AddTabForTest("btop", session.TabKindProcess)
 	assert.Equal(t, []string{"Agent", "› Terminal", "› btop"}, TabLabels(inst),
 		"process tabs extend the list under their own names")
+}
+
+// TestRenderTab_ActiveLabelKeepsItsShare is #8117: at the rail widths an 80
+// and 100 column terminal give (content 20 and 23 cells), " · open" cut the
+// active tab's label to "Ter…" and two tabs named npm-watch and npm-build read
+// "npm…" alike. The label keeps its share and the marker takes its short form;
+// with room to spare the full marker comes back.
+func TestRenderTab_ActiveLabelKeepsItsShare(t *testing.T) {
+	r := NewInstanceRenderer()
+	for _, width := range []int{20, 23} {
+		r.SetWidth(width)
+		row := func(label string) string {
+			return strings.TrimRight(ansiEscape.ReplaceAllString(r.RenderTab(label, 2, true, false, true, false), ""), " ")
+		}
+		assert.True(t, strings.HasSuffix(row(ShellTabGlyph+" Terminal"), "└ 2 › Terminal *"),
+			"width %d: the active tab's label stays whole: %q", width, row(ShellTabGlyph+" Terminal"))
+		assert.NotEqual(t, row(ProcessTabGlyph+" npm-watch"), row(ProcessTabGlyph+" npm-build"),
+			"width %d: two active-tab labels must stay tellable apart", width)
+	}
+	r.SetWidth(28)
+	assert.Contains(t, ansiEscape.ReplaceAllString(r.RenderTab(ShellTabGlyph+" Terminal", 2, true, false, true, false), ""),
+		"└ 2 › Terminal · open", "with room, the full marker is kept")
 }

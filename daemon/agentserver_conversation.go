@@ -50,6 +50,22 @@ func (hs *headlessServer) stopConversationCaptures() {
 	})
 }
 
+// beginCodexCapture baselines a Codex runtime's store before a spawn, so
+// captureCodexConversation can tell the rollout the spawn mints from older ones.
+// Correlated against the directory the launch command actually runs the agent
+// in (an `env -C DIR codex` moves it off the worktree), not the worktree;
+// unscoped when that is not provable (#5861). Shared by the launch and relaunch
+// routes, both of which can start a fresh conversation (#5947, #8581). codex is
+// false, and nothing is scanned, for any other runtime.
+func (hs *headlessServer) beginCodexCapture() (snap session.ConversationCaptureSnapshot, codex bool) {
+	if hs.inst == nil || tmux.DetectAgentFromCommand(hs.program) != tmux.ProgramCodex {
+		return session.ConversationCaptureSnapshot{}, false
+	}
+	return session.BeginConversationCaptureAtCodexHomeAndWorkingDir(
+		codexHomeFor(hs.program, hs.inst.GetWorktreePath()),
+		session.LaunchCaptureWorkingDir(hs.program, hs.inst.GetWorktreePath())), true
+}
+
 // captureCodexConversation discovers the Codex conversation id in the
 // background — the capture the daemon Manager runs for a local session — and
 // records it on the instance, from which Snapshot reports it. Bound to the

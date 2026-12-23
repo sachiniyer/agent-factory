@@ -168,6 +168,14 @@ type InstanceData struct {
 	// a restarted daemon re-derives the claim from its own probes rather than
 	// inheriting an outage it never observed.
 	Unreachable *UnreachableData `json:"unreachable,omitempty"`
+	// UnreachableConfirmedAt is when af confirmed the current outage (#8672):
+	// the probes stayed unanswered past the remote-loss debounce and its
+	// confirmation probe got no answer either, so report_to was mailed. Unlike
+	// Unreachable it IS persisted, so a restarted daemon neither mails the same
+	// outage again nor forgets to say when it ends. Cleared by the next answered
+	// probe. Like Unreachable it is an observation beside the last-known
+	// liveness, never a liveness of its own.
+	UnreachableConfirmedAt time.Time `json:"unreachable_confirmed_at,omitzero"`
 	// Paused projects the durable idle-pause marker (#5571 W11): this remote
 	// hook session's sandbox was deliberately suspended at Since, Reason is the
 	// one-line cause, and its transport was quiesced — the row answers nothing
@@ -523,6 +531,9 @@ type InstanceData struct {
 	// (#5571 W8.5): the preserved directory on its host, or the pushed branch.
 	// Absent on every row archived before the field, and on live rows.
 	ArchivedWorkspace *ArchivedWorkspaceData `json:"archived_workspace,omitempty"`
+	// Move is a backend move in progress (#8656); absent on every other row.
+	// move.Phase documents what an older af, which drops it, does with the row.
+	Move *MoveRecord `json:"move,omitempty"`
 	// AccountAutoSelected is true only when af's opt-in limit scheduler chose the
 	// account. Missing/false preserves every pre-#3127 account as an explicit pin.
 	AccountAutoSelected bool `json:"account_auto_selected,omitempty"`
@@ -744,6 +755,11 @@ type InstanceData struct {
 	// failure is still true after a restart, so the row keeps saying so until
 	// a later provision replaces the note. Additive + omitempty.
 	SetupHookFailed string `json:"setup_hook_failed,omitempty"`
+	// SetupRunning projects an off-box session's in-sandbox
+	// post_worktree_commands while they run (#5571 W2.6): since when, and the
+	// running entry's last output lines. Projection-only like Unreachable:
+	// ForStorage scrubs it, and a restarted daemon follows no run.
+	SetupRunning *SetupRunningData `json:"setup_running,omitempty"`
 	// AccountRefresh is the daemon credential broker's verdict on the
 	// session's synced claude or codex account when it needs attention
 	// (#8340) — "refresh failed: …", "login required: …" or "refresh
