@@ -31,7 +31,7 @@ func (m *Manager) deliverAutomaticAccountNotice(repoID, key string, instance *se
 		return err
 	}
 	var attemptedAt time.Time
-	confirmation := beginSendConfirmation(context.Background(), instance)
+	confirmation := task.BeginInstanceSendConfirmation(context.Background(), instance)
 	status, err := instance.SendPromptWithEvidence(prompt, sendAttemptClock(confirmation, &attemptedAt))
 	status = m.promoteUnverifiedSend(instance, status, err, confirmation)
 	// Bind the verdict to the transaction before it is read back: the record

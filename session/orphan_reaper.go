@@ -79,12 +79,17 @@ func SweepOrphanContainers(homeID string, protectedSlugs map[string]bool) Orphan
 	if strings.TrimSpace(homeID) == "" {
 		return OrphanSweepResult{}
 	}
-	return reapListedContainers(containerReap{
+	result := reapListedContainers(containerReap{
 		logPrefix: "orphan sweep",
 		list:      func(env []string) ([]afContainer, error) { return listAfContainers(env, homeID) },
 		spare:     func(c afContainer) bool { return protectedSlugs[c.slug] },
 		reapedWhy: "no live session owns it",
 	})
+	if !result.Unlisted {
+		// The kept-workspace check's throwaways (#8737), whoever they copied.
+		sweepKeptCheckLeftovers(sessionenv.DockerCLIEnvironment(os.Environ(), "", nil), homeID)
+	}
+	return result
 }
 
 // ReapHomeContainers removes every af session container whose af.home label

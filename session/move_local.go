@@ -51,8 +51,10 @@ func PrepareLocalMoveBranch(repo, key string, snap *move.Snapshot) (*MoveBranchT
 	} else if wt != "" {
 		return nil, fmt.Errorf("the branch %s is checked out in the worktree %s; check out another branch there (or remove it) and move again", snap.Branch, wt)
 	}
+	// Forced: they are af's own scratch refs, and a crash in an earlier move of
+	// this session can have left them behind.
 	if _, err := move.Git(repo, "fetch", "--no-tags", "--no-write-fetch-head", snap.BundlePath,
-		branchRef+":"+move.FetchedHeadRef(key), snap.Ref+":"+move.SnapshotRef(key)); err != nil {
+		"+"+branchRef+":"+move.FetchedHeadRef(key), "+"+snap.Ref+":"+move.SnapshotRef(key)); err != nil {
 		return nil, fmt.Errorf("fetching the sandbox's bundle: %w", err)
 	}
 	before, _ := move.Git(repo, "rev-parse", "--verify", "--quiet", branchRef+"^{commit}")

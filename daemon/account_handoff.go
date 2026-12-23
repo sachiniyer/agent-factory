@@ -116,10 +116,7 @@ func (m *Manager) accountHandoffDiscover() {
 			if inst == nil {
 				continue
 			}
-			root := inst.GetRepoPath()
-			if root == "" {
-				root = inst.Path
-			}
+			root := instanceConfigRoot(inst)
 			if root != "" {
 				roots = append(roots, root)
 			}
@@ -164,10 +161,7 @@ func (m *Manager) resolvedHandoffPolicy() config.AccountHandoffConfig {
 		if inst == nil {
 			continue
 		}
-		root := inst.GetRepoPath()
-		if root == "" {
-			root = inst.Path
-		}
+		root := instanceConfigRoot(inst)
 		if root != "" {
 			roots = append(roots, root)
 		}
@@ -319,6 +313,13 @@ func (m *Manager) accountHandoffEngine() *handoffengine.Engine {
 			}
 			return log_.Append(rows)
 		},
+		SeedRows: func(day time.Time) ([]handoff.EventRow, error) {
+			log_, err := handoff.DefaultEventLog()
+			if err != nil {
+				return nil, err
+			}
+			return log_.RowsOn(day)
+		},
 		DeliverReport: func(spec string, recipient handoffengine.SessionInput, rows []handoff.EventRow) {
 			m.enqueueHandoffReport(spec, recipient.Key, rows)
 		},
@@ -380,10 +381,7 @@ func (m *Manager) accountHandoffInputs() []handoffengine.SessionInput {
 		account, auto := inst.AccountSelection()
 		_, _, pendingSwap := inst.PendingAccountSwap()
 		manual, _ := inst.PendingManualAccountSwap()
-		repoRoot := inst.GetRepoPath()
-		if repoRoot == "" {
-			repoRoot = inst.Path
-		}
+		repoRoot := instanceConfigRoot(inst)
 		obs := m.handoffObserved[sessionKey]
 		agent := accountSwapAgent(inst)
 		carryPossible, carryRefusal := accountHandoffCarryPrecondition(inst)

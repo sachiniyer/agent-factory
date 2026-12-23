@@ -1130,3 +1130,12 @@ export function markDeliveredModal(sessionTitle: string, onConfirm: () => void, 
   asForm(handle.el.firstElementChild as HTMLElement, onConfirm);
   return handle;
 }
+
+/** Voice input's first-use notice (#8736): shown once per browser, before
+ *  listening starts, when recognition is not on the device. */
+export function voicePrivacyModal(message: string, onContinue: () => void, onCancel: () => void): ModalHandle {
+  const { handle, body } = modalChrome({ title: "Voice input", confirmLabel: "Continue", confirmClass: "af-primary", onCancel });
+  body.append(h("p", { class: "af-modal-text" }, message));
+  asForm(handle.el.firstElementChild as HTMLElement, onContinue);
+  return handle;
+}

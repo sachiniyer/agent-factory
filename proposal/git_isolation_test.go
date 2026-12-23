@@ -62,7 +62,7 @@ func TestAgentGitConfigCannotRunPrograms(t *testing.T) {
 	if _, _, err := s.Write("p", "technical", "human edit\n", Committer{Author: AuthorHuman}); err != nil {
 		t.Fatal(err)
 	}
-	c, err := s.Changes(sessB)
+	c, err := s.ChangesOf(sessB, "")
 	if err != nil {
 		t.Fatal(err)
 	}

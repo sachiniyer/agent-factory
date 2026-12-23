@@ -44,7 +44,7 @@ import (
 //
 // Uses the options-recording FakeBackend so no real tmux/git/ssh provisioning runs:
 // the assertion is about the recorded field, not the runtime. ValidateFirst is
-// deliberately NOT set so validateCreateFirst (and its LocalSessionPrereqsAt PATH
+// deliberately NOT set so validateCreateFirst (and its LocalSessionPrereqsConfirmed PATH
 // check) does not run — mirroring TestCreateRPC_WhitespaceAccountIsNormalizedAtCreateBoundary.
 func TestCreateRPC_WhitespaceHostIsNormalizedAtCreateBoundary(t *testing.T) {
 	t.Setenv("AGENT_FACTORY_HOME", testguard.SocketTempDir(t))
@@ -144,14 +144,14 @@ func TestCreateRPC_ValidHostWithSurroundingWhitespaceIsTrimmed(t *testing.T) {
 // After the fix the boundary trim makes req.Host "" before validateCreateFirst, so
 // resolveBackendKind resolves from config (default local) rather than being forced
 // to ssh by the whitespace pick: createNeedsDaemonHostPrereqs reports local=true,
-// and LocalSessionPrereqsAt runs BEFORE reserveCreate, refusing the create (neither
+// and LocalSessionPrereqsConfirmed runs BEFORE reserveCreate, refusing the create (neither
 // tmux nor the agent CLI is on the controlled PATH this test sets after setup) ahead
 // of the reservation — so the archived session is left untouched on every surface
 // the rename would have mutated, and the refusal is NOT the post-rename "requires
 // ssh.host" message.
 //
 // The pre-reservation refusal is made hermetic by setting PATH to an empty temp dir
-// after the repo/seed setup: LocalSessionPrereqsAt's CheckTmux/LookPath then fails
+// after the repo/seed setup: LocalSessionPrereqsConfirmed's CheckTmux/LookPath then fails
 // deterministically regardless of what is installed on the host, so the assertion
 // never depends on the daemon host's real PATH (the fragility account_whitespace
 // _create_test.go avoids by using a docker backend instead).
@@ -174,7 +174,7 @@ func TestCreateRPC_WhitespaceHostDoesNotFailAfterArchivedRename(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = closeServer() })
 
-	// Pin PATH to an empty dir for the create call ONLY: LocalSessionPrereqsAt's
+	// Pin PATH to an empty dir for the create call ONLY: LocalSessionPrereqsConfirmed's
 	// CheckTmux then refuses deterministically (independent of the host's real
 	// PATH, which is the fragility the reviewer flagged). Restore afterward so
 	// assertArchivedUntouched's RestoreArchived can run git against the seeded
@@ -187,7 +187,7 @@ func TestCreateRPC_WhitespaceHostDoesNotFailAfterArchivedRename(t *testing.T) {
 	// The exact remote-create shape: ValidateFirst is what routedCreateSession sets
 	// for --daemon-url, Backend "" is the CLI default for `--host` without
 	// `--background`, title colliding with the archived row. Hermetic — after the
-	// fix it is refused at validateCreateFirst's LocalSessionPrereqsAt (nothing on
+	// fix it is refused at validateCreateFirst's LocalSessionPrereqsConfirmed (nothing on
 	// the controlled PATH) before any ssh dialing or archived rename.
 	var resp CreateSessionResponse
 	createErr := callDaemonNoEnsure("CreateSession", CreateSessionRequest{
@@ -234,7 +234,7 @@ func TestCreateRPC_WhitespaceHostDoesNotFailAfterArchivedRename(t *testing.T) {
 //
 // A docker backend would contradict a non-empty Host pick (resolveBackendKind
 // refuses --host + --backend docker); an explicit ssh backend avoids both the
-// contradiction and the LocalSessionPrereqsAt PATH check (ssh is not local), so
+// contradiction and the LocalSessionPrereqsConfirmed PATH check (ssh is not local), so
 // the host-list gate is the only thing exercised here.
 func TestValidateCreateFirst_WhitespaceHostTreatedAsAbsent(t *testing.T) {
 	t.Setenv("AGENT_FACTORY_HOME", testguard.SocketTempDir(t))

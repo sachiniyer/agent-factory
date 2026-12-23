@@ -24,6 +24,7 @@ import { icon } from "./icon.js";
 import { connectionInput, connectionNotice, connectionWords, isDown } from "./connection.js";
 import type { KeyboardFocus, View } from "./nav.js";
 import { h } from "./dom.js";
+import { voiceInput, type VoiceTarget } from "./voice-input.js";
 import { isSessionFirst, sessionFirstComposition, appbarControls, viewNavigation, terminalChrome, applyTerminalTitle, applyTerminalPlacement, actionsDisclosure, placeMenu } from "./components.js";
 import { type DragPayload, type TabDropResult, resolveDragTab, TAB_DND_MIME } from "./layout.js";
 import {
@@ -495,6 +496,8 @@ export interface Actions {
    *  (#5500): ±1 selects the direction; the step size, clamp, and the debounced
    *  config write all live in terminal-font.ts. */
   stepTerminalFontSize(delta: number): void;
+  /** The focused pane's terminal, for voice input (#8736). */
+  voiceTarget?(): VoiceTarget | null;
   /** Switches to a tab AND attaches its terminal (a tab-bar click, mirroring how a
    *  session-row click attaches). */
   openTab(index: number): void;
@@ -1577,6 +1580,8 @@ export class AppShell {
       return;
     }
     this.navOpen = open;
+    // The drawer covers the terminal and the phone app bar's button (#8736).
+    if (open) voiceInput().covered();
     this.el.classList.toggle("af-nav-open", open);
     this.navToggle.setAttribute("aria-expanded", open ? "true" : "false");
     // The drawer overlays the pane, so its transition need not change the host's
@@ -2698,6 +2703,7 @@ export class AppShell {
       clearAttention: () => this.actions.clearAttention(),
       closePane: () => this.actions.closePane?.(),
       fontSizeStep: (delta) => this.actions.stepTerminalFontSize(delta),
+      voiceTarget: () => this.actions.voiceTarget?.() ?? null,
     });
     this.terminalChrome = chrome;
     this.headTitle = chrome.title;
@@ -2746,6 +2752,9 @@ export class AppShell {
 
     const head = chrome.head;
     head.insertBefore(this.connNotice, chrome.attention.el);
+    // Voice input lives in the app bar beside Keys (#8736); the phone
+    // composition below moves it beside the attention chip.
+    this.header.insertBefore(chrome.voice, this.appControls.el);
     const warningText = sessionWarningText(selected);
     const archiveWarning = h("div", { class: "af-archive-warning", role: "status" }, warningText);
     archiveWarning.hidden = warningText === "";
@@ -2767,7 +2776,7 @@ export class AppShell {
       [chrome.title, this.header],
       [this.viewNav, this.appControls.panel], [this.projectSwitchWrap, this.appControls.panel],
       ...Array.from(this.appControls.panel.children, node => [node as HTMLElement, this.appControls.panel] as [HTMLElement, HTMLElement]),
-      [chrome.tabs, this.appControls.panel], [chrome.newTabs, this.header], [this.connNotice, this.header], [chrome.attention.el, this.header],
+      [chrome.tabs, this.appControls.panel], [chrome.newTabs, this.header], [this.connNotice, this.header], [chrome.attention.el, this.header], [chrome.voice, this.header],
       [chrome.retry, this.appControls.panel], [chrome.menu.panel, this.appControls.panel],
     ]);
     this.renderTabBar(state);
