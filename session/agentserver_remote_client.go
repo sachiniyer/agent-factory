@@ -55,6 +55,30 @@ type AgentServerEndpoint struct {
 	EndpointGone func()
 }
 
+// ErrEndpointRefused marks a call that provably sent nothing (#8669): its
+// connection was refused, or the tunnel's local socket was missing, at the
+// dial. net/http retries a POST only on a connection it wrote nothing to, so a
+// dial error as the final answer means no attempt wrote a byte. A timeout, a
+// reset or a cut after the connection is not this: the request may have
+// arrived.
+var ErrEndpointRefused = errors.New("the agent-server's endpoint refused the connection")
+
+// endpointRefusedError tags err with ErrEndpointRefused, message unchanged.
+type endpointRefusedError struct{ err error }
+
+func (e *endpointRefusedError) Error() string        { return e.err.Error() }
+func (e *endpointRefusedError) Unwrap() error        { return e.err }
+func (e *endpointRefusedError) Is(target error) bool { return target == ErrEndpointRefused }
+
+// tagRefusedDial returns err tagged when it is a refused or missing-socket dial.
+func tagRefusedDial(err error) error {
+	var op *net.OpError
+	if errors.As(err, &op) && op.Op == "dial" && (errors.Is(err, unix.ECONNREFUSED) || errors.Is(err, unix.ENOENT)) {
+		return &endpointRefusedError{err: err}
+	}
+	return err
+}
+
 // remoteAgentClient is the transport to ONE `af agent-server`: a token-bearing
 // plain-HTTP client for the /v1/agent/* control REST and a matching WS dialer for
 // the /v1/sessions/{title}/stream data plane. It is the session-package analogue
