@@ -130,7 +130,7 @@ func TestRestartDeadAgentServerRefusesAnUnclearAnswerAndTouchesNothing(t *testin
 	_, err := inst.RestartDeadAgentServer(t.Context(), func(*Instance) error {
 		t.Error("a refusal persists nothing")
 		return nil
-	})
+	}, OpNone)
 
 	require.ErrorIs(t, err, errAgentServerNotRestartable)
 	assert.Contains(t, err.Error(), "could not tell")
@@ -171,7 +171,7 @@ func TestRestartDeadAgentServerAdoptsASurvivingAgentAndKeepsItsRun(t *testing.T)
 	inst, h := crashedHookHost(t, fx)
 	h.agentKept = true
 
-	outcome, err := inst.RestartDeadAgentServer(t.Context(), func(*Instance) error { return nil })
+	outcome, err := inst.RestartDeadAgentServer(t.Context(), func(*Instance) error { return nil }, OpNone)
 
 	require.NoError(t, err)
 	assert.Equal(t, RecoveryAgentAdopted, outcome)
@@ -190,7 +190,7 @@ func TestRestartDeadAgentServerRelaunchesAnAgentThatDidNotSurvive(t *testing.T) 
 	fx := newPauseFixture(t, "exit 0", "exit 0")
 	inst, h := crashedHookHost(t, fx)
 
-	outcome, err := inst.RestartDeadAgentServer(t.Context(), func(*Instance) error { return nil })
+	outcome, err := inst.RestartDeadAgentServer(t.Context(), func(*Instance) error { return nil }, OpNone)
 
 	require.NoError(t, err)
 	assert.Equal(t, RecoveryAgentRelaunched, outcome)
@@ -216,7 +216,7 @@ func TestRestartDeadAgentServerRedialsAServerTheHostProvesRunning(t *testing.T) 
 	inst.taskRunActive = true
 	inst.mu.Unlock()
 
-	outcome, err := inst.RestartDeadAgentServer(t.Context(), func(*Instance) error { return nil })
+	outcome, err := inst.RestartDeadAgentServer(t.Context(), func(*Instance) error { return nil }, OpNone)
 
 	require.NoError(t, err)
 	assert.Equal(t, RecoveryRedialed, outcome)
@@ -246,7 +246,7 @@ func TestRestartDeadAgentServerSaysARunningServerStillDoesNotAnswerAndStaysOwed(
 	var persisted []InstanceData
 	persist := func(i *Instance) error { persisted = append(persisted, i.ToInstanceData()); return nil }
 
-	_, err := inst.RestartDeadAgentServer(t.Context(), persist)
+	_, err := inst.RestartDeadAgentServer(t.Context(), persist, OpNone)
 
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "the agent-server did not answer")
@@ -280,7 +280,7 @@ func TestRestartDeadAgentServerThatAnswersRebuildsNothing(t *testing.T) {
 	outcome, err := inst.RestartDeadAgentServer(t.Context(), func(*Instance) error {
 		t.Error("nothing was rebuilt, so nothing is persisted")
 		return nil
-	})
+	}, OpNone)
 
 	require.NoError(t, err)
 	assert.Equal(t, RecoveryAnswered, outcome)
@@ -292,7 +292,7 @@ func TestRestartDeadAgentServerNeedsATransportOfAfsOwn(t *testing.T) {
 	fx := newPauseFixture(t, "exit 0", "exit 0")
 	inst := fx.launchStyleInstance(t, sleepingServer(t, func() bool { return false }))
 
-	_, err := inst.RestartDeadAgentServer(t.Context(), nil)
+	_, err := inst.RestartDeadAgentServer(t.Context(), nil, OpNone)
 
 	require.ErrorIs(t, err, errAgentServerNotRestartable)
 	assert.Equal(t, 1, fx.runCount(t, "resume-ran.log"), "resume_cmd may still bring it back; only then is a transport needed")
@@ -319,7 +319,7 @@ func TestOwedReconnectWithoutResumeCmdRetriesTheRebindAlone(t *testing.T) {
 		return dial(addr)
 	}
 
-	_, err := inst.RestartDeadAgentServer(t.Context(), func(*Instance) error { return nil })
+	_, err := inst.RestartDeadAgentServer(t.Context(), func(*Instance) error { return nil }, OpNone)
 	require.Error(t, err)
 	require.True(t, inst.IsPaused())
 	require.True(t, inst.PausedSnapshot().ReconnectOwed)

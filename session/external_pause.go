@@ -220,7 +220,7 @@ func (i *Instance) reconnectWokenHost(ctx context.Context, persist func(*Instanc
 		// moment the path heals, so its transport must not be touched.
 		return fmt.Errorf("resume_cmd succeeded, but the host still does not answer over ssh: %w; af keeps re-dialing it", err)
 	}
-	rebuild := func() error { return i.rebuildWokenTransport(persist) }
+	rebuild := func() error { return i.rebuildWokenTransport(persist, OpNone) }
 	if exclusive == nil {
 		return rebuild()
 	}
@@ -230,16 +230,12 @@ func (i *Instance) reconnectWokenHost(ctx context.Context, persist func(*Instanc
 // rebuildWokenTransport replaces the transport of a host that answers ssh but
 // whose agent-server does not, behind the durable pause marker. It is reached
 // after resume_cmd and from a restore that ran none, so its errors claim
-// neither.
-func (i *Instance) rebuildWokenTransport(persist func(*Instance) error) error {
+// neither. held is the operation fence the caller raised itself, if any.
+func (i *Instance) rebuildWokenTransport(persist func(*Instance) error, held InFlightOp) error {
 	i.mu.Lock()
-	if i.userKilled {
+	if err := i.heldFenceErrLocked(held); err != nil {
 		i.mu.Unlock()
-		return fmt.Errorf("%w: the session was killed while it reconnected", ErrHostWakeNotRun)
-	}
-	if i.inFlightOp != OpNone {
-		i.mu.Unlock()
-		return errors.New("the host answers over ssh, but another operation is using the session's transport, so it was not rebuilt")
+		return err
 	}
 	i.paused = &PausedData{Since: time.Now(), Reason: "reconnecting to a host that was paused or stopped outside af"}
 	i.touchLocked()
@@ -283,6 +279,25 @@ func (i *Instance) rebuildWokenTransport(persist func(*Instance) error) error {
 		}
 	}
 	i.noteWokenHostReconnected()
+	return nil
+}
+
+// heldFenceErr reports whether the session is still the one an operation holding
+// fence held owns: not killed, and with exactly that fence in flight. Anything
+// else means another operation took the row, and its transport is not touched.
+func (i *Instance) heldFenceErr(held InFlightOp) error {
+	i.mu.RLock()
+	defer i.mu.RUnlock()
+	return i.heldFenceErrLocked(held)
+}
+
+func (i *Instance) heldFenceErrLocked(held InFlightOp) error {
+	if i.userKilled {
+		return fmt.Errorf("%w: the session was killed while it reconnected", ErrHostWakeNotRun)
+	}
+	if i.inFlightOp != held {
+		return errors.New("the host answers over ssh, but another operation is using the session's transport, so it was not rebuilt")
+	}
 	return nil
 }
 

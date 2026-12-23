@@ -470,7 +470,7 @@ func (m *Manager) restoreUnreachableInPlace(repoID, title string, inst *session.
 	err = m.runHostWake(context.Background(), repoID, inst, hostWakeOperator, func(ctx context.Context) error {
 		m.installReattachPersists(repoID, key, inst)
 		var rerr error
-		outcome, rerr = inst.RestartDeadAgentServer(ctx, m.pauseMarkerPersist(repoID))
+		outcome, rerr = inst.RestartDeadAgentServer(ctx, m.pauseMarkerPersist(repoID), session.OpNone)
 		return rerr
 	})
 	if err != nil {
