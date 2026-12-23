@@ -18,7 +18,7 @@ func withFrozenClock(t *testing.T) func(d time.Duration) {
 	cur := base
 	prev := nowFunc
 	nowFunc = func() time.Time { return cur }
-	t.Cleanup(func() { nowFunc = prev })
+	t.Cleanup(func() { joinIdlePauseSweep(); nowFunc = prev })
 	return func(d time.Duration) { cur = cur.Add(d) }
 }
 
