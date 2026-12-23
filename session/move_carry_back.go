@@ -484,7 +484,7 @@ func extractCarryBack(archive string, conv AgentConversationData, project, stage
 }
 
 func writeStaged(p string, r io.Reader, size int64) error {
-	if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+	if err := config.MkdirAllUnderAFHome(filepath.Dir(p), 0o700); err != nil {
 		return err
 	}
 	out, err := os.OpenFile(p, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
