@@ -94,7 +94,7 @@ func TestSaveInstancesForShutdown_RealFilesystem_PreservesGhostAcrossRestart(t *
 	// atomic write via config.LoadState().
 	storage, err := NewStorage(config.LoadState(), "")
 	require.NoError(t, err)
-	require.NoError(t, storage.SaveInstancesForShutdown(inMemory),
+	require.NoError(t, storage.SaveInstancesForShutdown(inMemory, nil),
 		"the shutdown checkpoint must succeed on the real filesystem")
 
 	// Read the REAL on-disk file back (through the same config-layer read

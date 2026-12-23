@@ -87,7 +87,7 @@ func dedupeInstanceData(data []InstanceData) []InstanceData {
 //     carve-out for an older binary's disposable Loading/Deleting projection
 //     (#551) is reaped; durable ghosts are preserved verbatim.
 func (s *Storage) SaveInstances(instances []*Instance) error {
-	return s.saveInstances(instances, config.WithFileLock)
+	return s.saveInstances(instances, nil, config.WithFileLock)
 }
 
 // SaveInstancesWithin is SaveInstances with a DEADLINE on every instances-flock
@@ -99,7 +99,7 @@ func (s *Storage) SaveInstances(instances []*Instance) error {
 // restore, bounded by the poll/shutdown grace) use this form (#6048 review).
 func (s *Storage) SaveInstancesWithin(instances []*Instance, budget time.Duration) error {
 	deadline := time.Now().Add(budget)
-	return s.saveInstances(instances, func(path string, fn func() error) error {
+	return s.saveInstances(instances, nil, func(path string, fn func() error) error {
 		// A spent budget (0) is a genuinely non-blocking attempt: a free lock is
 		// never refused for being late, a held one times out at once without
 		// sleeping, so a pass over many repos cannot overrun the shared deadline.
@@ -108,8 +108,13 @@ func (s *Storage) SaveInstancesWithin(instances []*Instance, budget time.Duratio
 }
 
 // saveInstances is the checkpoint body; withLock is how each repo's instances
-// flock is taken.
-func (s *Storage) saveInstances(instances []*Instance, withLock func(path string, fn func() error) error) error {
+// flock is taken. note, when set, is told each step as it starts — which
+// project's lock it is taking and which project it is writing — so a
+// checkpoint abandoned at a deadline can say where it was (#6976).
+func (s *Storage) saveInstances(instances []*Instance, note func(string), withLock func(path string, fn func() error) error) error {
+	if note == nil {
+		note = func(string) {}
+	}
 	// Keep the live instances grouped by their stable storage repo. Each repo is
 	// projected once to decide whether it has anything to checkpoint, then again
 	// inside its file lock so an archive that starts after collection cannot be
@@ -145,7 +150,10 @@ func (s *Storage) saveInstances(instances []*Instance, withLock func(path string
 		if pathErr != nil {
 			return pathErr
 		}
+		project := repoInstances[0].Path
+		note(fmt.Sprintf("taking the instances lock of project %s (%s)", project, path))
 		if err := withLock(path, func() error {
+			note(fmt.Sprintf("writing project %s (%d sessions)", project, len(repoInstances)))
 			checkpoint := snapshotInstancesForCheckpoint(repoInstances)
 			if !checkpoint.shouldWrite() {
 				return nil
@@ -283,17 +291,23 @@ func (s *Storage) saveInstances(instances []*Instance, withLock func(path string
 // has not begun is refused, while an archive already behind its BeginArchive
 // fence is joined through its settling transition. The final snapshot therefore
 // cannot precede an archive that the terminating process allowed to commit.
-func (s *Storage) SaveInstancesForShutdown(instances []*Instance) error {
+//
+// note, when set, is told each step as it starts (#6976): the daemon names the
+// step in the line it logs if the save is abandoned at its deadline.
+func (s *Storage) SaveInstancesForShutdown(instances []*Instance, note func(string)) error {
 	settled := make([]<-chan struct{}, 0, len(instances))
 	for _, inst := range instances {
 		if archiveSettled := inst.sealArchiveCheckpoint(); archiveSettled != nil {
 			settled = append(settled, archiveSettled)
 		}
 	}
+	if len(settled) > 0 && note != nil {
+		note(fmt.Sprintf("waiting for %d archives in flight to settle", len(settled)))
+	}
 	for _, archiveSettled := range settled {
 		<-archiveSettled
 	}
-	return s.SaveInstances(instances)
+	return s.saveInstances(instances, note, config.WithFileLock)
 }
 
 // InstanceDeleteLockTimeout bounds how long DeleteInstanceByStableID waits for
