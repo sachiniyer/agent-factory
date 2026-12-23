@@ -1,0 +1,260 @@
+package daemon
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+
+	"github.com/sachiniyer/agent-factory/config"
+	"github.com/sachiniyer/agent-factory/session"
+)
+
+// moveBackWorld is a whole move back to local in one process: a hook row bound to
+// a fake agent-server over a real sandbox checkout, the local repository it came
+// from, and the two agents modelled — the sandbox's (stopped and relaunched
+// through the agent-server) and the local one (started and stopped through the
+// move's seams) — so every outcome can be held to "exactly one agent alive".
+type moveBackWorld struct {
+	t                     *testing.T
+	m                     *Manager
+	repoID, repo, sandbox string
+	deleteLog             string
+
+	mu           sync.Mutex
+	sandboxAlive bool
+	localAlive   bool
+	metaCalls    int
+
+	failSnapshot bool
+	onStop       func()
+	onMeta       func(n int)
+	startErr     error
+}
+
+func newMoveBackWorld(t *testing.T) *moveBackWorld {
+	t.Helper()
+	manager, repoID, repo := newStatusTestManager(t)
+	w := &moveBackWorld{t: t, m: manager, repoID: repoID, repo: repo, sandboxAlive: true}
+	git := func(dir string, args ...string) string {
+		out, err := exec.Command("git", append([]string{"-C", dir, "-c", "user.name=t", "-c", "user.email=t@t"}, args...)...).CombinedOutput()
+		require.NoError(t, err, string(out))
+		return strings.TrimSpace(string(out))
+	}
+	git(repo, "commit", "-q", "--allow-empty", "-m", "base")
+	git(repo, "branch", "moving")
+	w.sandbox = filepath.Join(t.TempDir(), "sandbox")
+	git(filepath.Dir(w.sandbox), "clone", "-q", "-b", "moving", repo, w.sandbox)
+	require.NoError(t, os.WriteFile(filepath.Join(w.sandbox, ".gitignore"), []byte("*.log\n"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(w.sandbox, "done.txt"), []byte("committed in the sandbox\n"), 0o644))
+	git(w.sandbox, "add", "-A")
+	git(w.sandbox, "commit", "-q", "-m", "work in the sandbox")
+	require.NoError(t, os.WriteFile(filepath.Join(w.sandbox, "wip.txt"), []byte("uncommitted\n"), 0o644))
+
+	cfgDir := filepath.Join(repo, config.InRepoConfigDirName)
+	require.NoError(t, os.MkdirAll(cfgDir, 0o755))
+	hooks, _ := json.Marshal(map[string]any{"remote_hooks": map[string]any{"provision_cmd": "/bin/true", "delete_cmd": "/bin/true"}})
+	require.NoError(t, os.WriteFile(filepath.Join(cfgDir, config.ConfigFileName), hooks, 0o644))
+
+	dir := t.TempDir()
+	w.deleteLog = filepath.Join(dir, "delete.log")
+	deleteCmd := filepath.Join(dir, "delete.sh")
+	require.NoError(t, os.WriteFile(deleteCmd, []byte("#!/bin/sh\necho \"$*\" >> '"+w.deleteLog+"'\n"), 0o755))
+
+	srv := httptest.NewServer(w.agentServer(t.TempDir()))
+	t.Cleanup(srv.Close)
+	data := session.InstanceData{ID: "back-id", Title: "back", Path: repo, Branch: "moving", Program: "claude",
+		Status: session.Ready, Liveness: session.LiveReady, BackendType: "remote",
+		RuntimeCleanup: &session.RuntimeCleanupData{Hook: &session.HookRuntimeCleanupData{
+			DeleteCmd: deleteCmd, Slug: "back", AgentResolved: true, AuthSelectorsResolved: true,
+			Endpoint: &session.HookEndpointData{URL: srv.URL, Token: "test-token"}}}}
+	inst, err := session.FromInstanceData(data)
+	require.NoError(t, err)
+	require.NoError(t, inst.ReconnectWokenRuntime(nil))
+	_ = inst.Transition(session.ObserveLiveness(session.LiveReady))
+	seedDiskInstanceData(t, repoID, inst.ToInstanceData())
+	manager.mu.Lock()
+	manager.instances[daemonInstanceKey(repoID, "back")] = inst
+	manager.mu.Unlock()
+
+	prevStart, prevDeliver := startLocalMoveAgent, deliverMoveBrief
+	startLocalMoveAgent = func(*session.Instance) error {
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		w.localAlive = true // started, and on startErr not confirmed: the worst case
+		return w.startErr
+	}
+	deliverMoveBrief = func(*Manager, *hookMoveSteps) error { return nil }
+	restoreStop := session.SetMoveLocalAgentStopForTest(func(string, string) error {
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		w.localAlive = false
+		return nil
+	})
+	t.Cleanup(func() { startLocalMoveAgent, deliverMoveBrief = prevStart, prevDeliver; restoreStop() })
+	return w
+}
+
+func envelope(w http.ResponseWriter, data any) {
+	_ = json.NewEncoder(w).Encode(map[string]any{"data": data})
+}
+
+// agentServer is the sandbox's agent-server: the move snapshot routes over the
+// real MoveSnapshotServer, plus the stop, relaunch and liveness the move drives.
+func (w *moveBackWorld) agentServer(bundleDir string) http.Handler {
+	var snaps session.MoveSnapshotServer
+	mux := http.NewServeMux()
+	mux.HandleFunc("/v1/health", func(rw http.ResponseWriter, _ *http.Request) {
+		envelope(rw, map[string]any{"ok": true, "features": []string{session.MoveSnapshotFeature, session.RelaunchFeature}})
+	})
+	mux.HandleFunc("/v1/agent/alive", func(rw http.ResponseWriter, _ *http.Request) {
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		envelope(rw, map[string]any{"alive": w.sandboxAlive})
+	})
+	mux.HandleFunc("/v1/agent/stop", func(rw http.ResponseWriter, _ *http.Request) {
+		w.mu.Lock()
+		w.sandboxAlive = false
+		w.mu.Unlock()
+		if w.onStop != nil {
+			w.onStop()
+		}
+		envelope(rw, map[string]any{})
+	})
+	mux.HandleFunc("/v1/agent/relaunch", func(rw http.ResponseWriter, _ *http.Request) {
+		w.mu.Lock()
+		w.sandboxAlive = true
+		w.mu.Unlock()
+		envelope(rw, map[string]any{"ok": true})
+	})
+	mux.HandleFunc("/v1/agent/workspace-facts", func(rw http.ResponseWriter, r *http.Request) {
+		var req session.WorkspaceFactsRequest
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		envelope(rw, session.MeasureWorkspaceFor(w.sandbox, "", req))
+	})
+	mux.HandleFunc("/v1/agent/move-snapshot", func(rw http.ResponseWriter, r *http.Request) {
+		var req session.MoveSnapshotRequest
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		if req.MetadataOnly {
+			w.mu.Lock()
+			w.metaCalls++
+			n := w.metaCalls
+			w.mu.Unlock()
+			if w.onMeta != nil {
+				w.onMeta(n)
+			}
+		} else if w.failSnapshot {
+			rw.WriteHeader(http.StatusInternalServerError)
+			_ = json.NewEncoder(rw).Encode(map[string]any{"error": map[string]any{"message": "the sandbox could not snapshot"}})
+			return
+		}
+		resp, err := snaps.Take(context.Background(), w.sandbox, "", "moving", bundleDir, req.MetadataOnly)
+		if err != nil {
+			rw.WriteHeader(http.StatusInternalServerError)
+			_ = json.NewEncoder(rw).Encode(map[string]any{"error": map[string]any{"message": err.Error()}})
+			return
+		}
+		envelope(rw, resp)
+	})
+	mux.HandleFunc("GET /v1/agent/move-bundle", snaps.ServeBundle)
+	mux.HandleFunc("/", func(rw http.ResponseWriter, _ *http.Request) { envelope(rw, map[string]any{}) })
+	return mux
+}
+
+func (w *moveBackWorld) tip() string {
+	out, _ := exec.Command("git", "-C", w.repo, "rev-parse", "moving").Output()
+	return strings.TrimSpace(string(out))
+}
+
+func (w *moveBackWorld) reaps() int {
+	b, _ := os.ReadFile(w.deleteLog)
+	return strings.Count(string(b), "\n")
+}
+
+func (w *moveBackWorld) agents() (sandbox, local bool) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.sandboxAlive, w.localAlive
+}
+
+// #8656 (review of 5a, point 4): the move back run in-process through
+// runBackendMove — the whole move, and a failure at each step after the stop.
+// Every outcome leaves exactly one agent alive; nothing runs delete_cmd before
+// the commit; a rollback puts the local branch back where it was and leaves no
+// worktree behind.
+func TestMoveBackInProcess(t *testing.T) {
+	t.Run("the whole move", func(t *testing.T) {
+		w := newMoveBackWorld(t)
+		resp, err := w.m.runBackendMove(HandoffSessionRequest{Title: "back", RepoID: w.repoID}, "local", false)
+		require.NoError(t, err)
+		require.Equal(t, "hook", resp.FromBackend)
+		require.Equal(t, "local", resp.ToBackend)
+		got := current(w.m, w.repoID, "back")
+		require.Equal(t, "local", got.ToInstanceData().BackendType)
+		require.Nil(t, got.Move())
+		sandbox, local := w.agents()
+		require.False(t, sandbox, "the sandbox's agent is stopped")
+		require.True(t, local, "and the local one runs")
+		require.Equal(t, 1, w.reaps(), "the sandbox is released once the move committed")
+		body, err := os.ReadFile(filepath.Join(resp.Workspace, "wip.txt"))
+		require.NoError(t, err)
+		require.Equal(t, "uncommitted\n", string(body), "the sandbox's uncommitted work arrived")
+		require.FileExists(t, filepath.Join(resp.Workspace, "done.txt"))
+	})
+
+	for name, fail := range map[string]func(w *moveBackWorld){
+		"the snapshot fails": func(w *moveBackWorld) { w.failSnapshot = true },
+		"an ignored file appears after the stop": func(w *moveBackWorld) {
+			w.onStop = func() { _ = os.WriteFile(filepath.Join(w.sandbox, "late.log"), []byte("x"), 0o644) }
+		},
+		"the local branch diverged": func(w *moveBackWorld) {
+			out, err := exec.Command("sh", "-c", fmt.Sprintf("git -C %q -c user.name=t -c user.email=t@t commit -q --allow-empty -m local && git -C %q branch -f moving HEAD", w.repo, w.repo)).CombinedOutput()
+			require.NoError(w.t, err, string(out))
+		},
+		"the recheck before the start sees a change": func(w *moveBackWorld) {
+			w.onMeta = func(n int) {
+				if n == 1 {
+					_ = os.WriteFile(filepath.Join(w.sandbox, "late.txt"), []byte("x"), 0o644)
+				}
+			}
+		},
+		"the local agent fails to start": func(w *moveBackWorld) { w.startErr = fmt.Errorf("the pane never came up") },
+		"the recheck after the start sees a change": func(w *moveBackWorld) {
+			w.onMeta = func(n int) {
+				if n == 2 {
+					_ = os.WriteFile(filepath.Join(w.sandbox, "late.txt"), []byte("x"), 0o644)
+				}
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			w := newMoveBackWorld(t)
+			fail(w)
+			before := w.tip()
+			_, wt, err := current(w.m, w.repoID, "back").LocalMoveWorktree("moving")
+			require.NoError(t, err)
+
+			_, err = w.m.runBackendMove(HandoffSessionRequest{Title: "back", RepoID: w.repoID}, "local", false)
+			require.Error(t, err)
+
+			got := current(w.m, w.repoID, "back")
+			require.Equal(t, "remote", got.ToInstanceData().BackendType, "the session stays the sandbox's")
+			require.Nil(t, got.Move())
+			sandbox, local := w.agents()
+			require.True(t, sandbox, "the sandbox's agent runs again")
+			require.False(t, local, "and no local agent runs beside it")
+			require.Zero(t, w.reaps(), "nothing runs delete_cmd before the commit")
+			require.Equal(t, before, w.tip(), "the local branch is back where it was")
+			require.NoDirExists(t, wt.WorktreePath, "no worktree is left behind")
+		})
+	}
+}
