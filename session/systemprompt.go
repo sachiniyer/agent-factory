@@ -139,6 +139,8 @@ Sessions (one agent per isolated worktree):
   af sessions restore <title>                          Restore an archived, lost, or dead session
   af sessions prune --older-than <dur> [--all] [--apply [--yes]]  List reclaimable archived worktrees (dry run); --apply deletes them, keeping the branch
 
+With no af daemon running, "af sessions watch" never reports idle: the status on disk is not being observed, so it waits until --timeout.
+
 Never rebind an af worktree to another lane's branch with "git checkout -B", "git switch -C", or a direct ref/HEAD write. Those commands bypass Git's ordinary worktree collision refusal and can turn the other lane's unchanged index into a staged revert when the branch moves. Use "af sessions handoff --to <agent> -- <title>" to continue in the existing worktree, or create a session on a different branch.
 
 ` + afTabsLead + afTabsRestrictions + afTabsTail + "\n" + afTabLineShell + "\n" + afTabLineProcess + "\n" + afTabLineWeb + "\n" + afTabLineVSCode + "\n" + afTabLineDelete + `
