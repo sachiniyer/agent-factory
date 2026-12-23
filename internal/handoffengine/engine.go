@@ -169,8 +169,8 @@ type namespace struct {
 }
 
 // Tick runs one shadow pass over the sessions the daemon fed. It returns the
-// count of sessions whose resolved config opted into shadow — the daemon's
-// poll-observation gate keys off it (#6817 review). It exits before touching
+// count of live sessions whose resolved config opted into shadow (#6817
+// review). It exits before touching
 // state, registry, evidence, or disk unless at least one session's resolved
 // config opts into mode="shadow" — the "does nothing unless" contract the
 // lane's tests pin.
@@ -186,6 +186,7 @@ func (e *Engine) Tick(sessions []SessionInput) (int, error) {
 	resolved := map[string]*config.ResolvedConfig{}
 	resolutionFailed := false
 	var gov []governed
+	specs := map[string]bool{}
 	for _, in := range sessions {
 		if in.Persisted {
 			continue // ambiguity evidence only — never governed (#6818 review)
@@ -203,6 +204,16 @@ func (e *Engine) Tick(sessions []SessionInput) (int, error) {
 			resolved[in.RepoRoot] = cfg
 		}
 		if cfg == nil || cfg.AccountHandoff.Mode != config.AccountHandoffModeShadow {
+			continue
+		}
+		if cfg.AccountHandoff.ReportTo != "" {
+			specs[cfg.AccountHandoff.ReportTo] = true
+		}
+		// A dead, archived or unstarted row is never governed: Decide could
+		// only answer "ignored: not-live", and an archive fleet re-announcing
+		// that every heartbeat filled the day's log (#6776). It stays an
+		// input for occupancy and report_to resolution below.
+		if !in.Started || !in.Live {
 			continue
 		}
 		gov = append(gov, governed{in: in, cfg: cfg})
@@ -231,17 +242,20 @@ func (e *Engine) Tick(sessions []SessionInput) (int, error) {
 	}
 
 	// Retention: prune the rails file once per tick, with the WIDEST window
-	// any governed session resolved — a project that narrows the window
-	// must not erase records a wider one still counts. Unbounded wins:
-	// window <= 0 means records never age out anywhere. A root whose config
-	// failed to resolve has an unknown window: pruning at the resolved
-	// roots' bound could erase moves it still counts, so the pass waits
-	// for a fully resolved tick (#6776 review).
+	// any shadow root resolved, archived-only roots included — a project
+	// that narrows the window must not erase records a wider one still
+	// counts. Unbounded wins: window <= 0 means records never age out
+	// anywhere. A root whose config failed to resolve has an unknown window:
+	// pruning at the resolved roots' bound could erase moves it still
+	// counts, so the pass waits for a fully resolved tick (#6776 review).
 	if e.deps.PruneRails != nil && !resolutionFailed {
 		maxWindow := time.Duration(0)
 		unbounded := false
-		for _, g := range gov {
-			w, werr := time.ParseDuration(g.cfg.AccountHandoff.MaxMovesWindow)
+		for _, cfg := range resolved {
+			if cfg == nil || cfg.AccountHandoff.Mode != config.AccountHandoffModeShadow {
+				continue
+			}
+			w, werr := time.ParseDuration(cfg.AccountHandoff.MaxMovesWindow)
 			switch {
 			case werr != nil || w <= 0:
 				// Parse is config-validated, so a failure or non-positive
@@ -330,12 +344,8 @@ func (e *Engine) Tick(sessions []SessionInput) (int, error) {
 	var rows []handoff.EventRow
 	reportRows := map[string][]handoff.EventRow{} // report_to spec → emitted rows
 	specByKey := map[string]string{}
-	specs := map[string]bool{}
 	for _, g := range gov {
 		specByKey[g.in.Key] = g.cfg.AccountHandoff.ReportTo
-		if g.cfg.AccountHandoff.ReportTo != "" {
-			specs[g.cfg.AccountHandoff.ReportTo] = true
-		}
 	}
 	// A halt is a MOVER-level event (#6818 round-2 review): one row while
 	// the rails say stopped — edge-triggered on the mover key, so a
@@ -365,7 +375,7 @@ func (e *Engine) Tick(sessions []SessionInput) (int, error) {
 	for _, g := range gov {
 		// The leaf's Phase-A scope gates run here BEFORE any evidence read:
 		// a pinned session excluded by include_pinned=false, an
-		// exclude_sessions entry, a dead/archived row, an unsupported agent,
+		// exclude_sessions entry, an unsupported agent,
 		// or an ambient seat the config ignores never touches the account
 		// registry or a usage file (#6817 review). It still reaches Decide —
 		// on empty accounts — so its pinned-ineligible edge can fire.
