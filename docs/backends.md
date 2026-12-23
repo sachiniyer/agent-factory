@@ -1658,11 +1658,7 @@ it keeps working. A repo whose hook uses `launch_cmd` is refused.
   the daemon, and `af sessions get` shows it. A daemon restart in the middle finishes or rolls
   back the move from its durable record.
 - **Moving back to local is not available yet** (`--backend local` is refused).
-  Its sandbox half is in place: an agent-server that advertises `move-snapshot`
-  on `/v1/health` can snapshot its workspace, stream the bundle (at most 2 GiB,
-  checked by size and digest) and list the ignored files a move back would
-  leave, whole ignored directories as one line. A sandbox running an older af
-  will need its af upgraded before it can move back.
+  A sandbox running an older af will need an upgrade before it can move back.
 - **Older daemon:** a daemon that predates moves refuses with "upgrade af and
   restart the daemon"; nothing is changed.
 

@@ -32,6 +32,9 @@ func sandboxWorkspaceRepo(t *testing.T) string {
 	return dir
 }
 
+// hostileReply, when set, rewrites the snapshot reply the fake server sends.
+var hostileReply func(*MoveSnapshotResponse)
+
 func writeEnvelope(w http.ResponseWriter, data any) {
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]any{"data": data})
@@ -62,6 +65,9 @@ func fakeMoveAgentServer(t *testing.T, worktree string, features []string, bundl
 	}
 	mux.HandleFunc("/v1/agent/move-snapshot", func(w http.ResponseWriter, r *http.Request) {
 		resp, err := snaps.Take(context.Background(), worktree, "feat", dir)
+		if err == nil && hostileReply != nil {
+			hostileReply(&resp)
+		}
 		if err != nil {
 			w.WriteHeader(http.StatusInternalServerError)
 			_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]any{"message": err.Error()}})
@@ -92,7 +98,7 @@ func TestRemoteMoveSnapshotRoundTrip(t *testing.T) {
 	gitIn(t, local, "init", "-q", "-b", "main")
 	dir := t.TempDir()
 
-	snap, ignored, err := rc.moveSnapshot(local, dir)
+	snap, ignored, err := rc.moveSnapshot(local, "feat", dir)
 	require.NoError(t, err)
 	require.Equal(t, []string{".env", "node_modules/"}, ignored)
 	require.FileExists(t, snap.BundlePath)
@@ -124,18 +130,18 @@ func TestRemoteMoveSnapshotRoundTrip(t *testing.T) {
 func TestRemoteMoveSnapshotTellsAnOlderServerFromAFailure(t *testing.T) {
 	src := sandboxWorkspaceRepo(t)
 	old := fakeMoveAgentServer(t, src, nil, nil)
-	_, _, err := old.moveSnapshot(t.TempDir(), t.TempDir())
+	_, _, err := old.moveSnapshot(t.TempDir(), "feat", t.TempDir())
 	require.ErrorIs(t, err, ErrMoveSnapshotUnsupported)
 	_, err = old.moveFacts()
 	require.ErrorIs(t, err, ErrMoveSnapshotUnsupported)
 
 	// Advertises the feature but has no route: version skew, still unsupported.
 	skewed := fakeMoveAgentServer(t, "", []string{MoveSnapshotFeature}, nil)
-	_, _, err = skewed.moveSnapshot(t.TempDir(), t.TempDir())
+	_, _, err = skewed.moveSnapshot(t.TempDir(), "feat", t.TempDir())
 	require.ErrorIs(t, err, ErrMoveSnapshotUnsupported)
 
 	failing := fakeMoveAgentServer(t, t.TempDir(), []string{MoveSnapshotFeature}, nil) // not a repository
-	_, _, err = failing.moveSnapshot(t.TempDir(), t.TempDir())
+	_, _, err = failing.moveSnapshot(t.TempDir(), "feat", t.TempDir())
 	require.Error(t, err)
 	require.NotErrorIs(t, err, ErrMoveSnapshotUnsupported, "a failure is not an older server")
 }
@@ -170,7 +176,7 @@ func TestRemoteMoveSnapshotRefusesAnIncompleteOrOversizedBundle(t *testing.T) {
 				}
 			})
 			dir := t.TempDir()
-			_, _, err := rc.moveSnapshot(local, dir)
+			_, _, err := rc.moveSnapshot(local, "feat", dir)
 			require.Error(t, err)
 			left, _ := os.ReadDir(dir)
 			require.Empty(t, left, "an incomplete fetch leaves nothing behind")
@@ -181,7 +187,55 @@ func TestRemoteMoveSnapshotRefusesAnIncompleteOrOversizedBundle(t *testing.T) {
 	MoveBundleMaxBytes = 10
 	t.Cleanup(func() { MoveBundleMaxBytes = prev })
 	rc := fakeMoveAgentServer(t, src, []string{MoveSnapshotFeature}, nil)
-	_, _, err := rc.moveSnapshot(local, t.TempDir())
+	_, _, err := rc.moveSnapshot(local, "feat", t.TempDir())
 	require.ErrorContains(t, err, "over af's limit of 10")
 	require.ErrorContains(t, err, "commit and push the large files")
+}
+
+// #8656 (review of ea6e92a6): nothing the sandbox replies reaches a local path or
+// a git argument unchecked. A reply that does not describe the snapshot asked
+// for is refused before anything is fetched or written.
+func TestRemoteMoveSnapshotRefusesAHostileReply(t *testing.T) {
+	src := sandboxWorkspaceRepo(t)
+	local := t.TempDir()
+	gitIn(t, local, "init", "-q")
+	for name, mutate := range map[string]func(*MoveSnapshotResponse){
+		"id escapes the directory": func(r *MoveSnapshotResponse) { r.BundleID = "../../escaped" },
+		"another branch":           func(r *MoveSnapshotResponse) { r.Branch = "main" },
+		"an option as branch":      func(r *MoveSnapshotResponse) { r.Branch = "--upload-pack=x" },
+		"another ref":              func(r *MoveSnapshotResponse) { r.Ref = "refs/heads/main" },
+		"short head":               func(r *MoveSnapshotResponse) { r.Head = r.Head[:7] },
+		"tree not hex":             func(r *MoveSnapshotResponse) { r.Tree = "--output=/tmp/x" + r.Tree[15:] },
+		"commit as option":         func(r *MoveSnapshotResponse) { r.Commit = "-" + r.Commit[1:] },
+		"digest not sha256":        func(r *MoveSnapshotResponse) { r.BundleSHA256 = "abc" },
+		"no size":                  func(r *MoveSnapshotResponse) { r.BundleSize = 0 },
+		"negative size":            func(r *MoveSnapshotResponse) { r.BundleSize = -1 },
+	} {
+		t.Run(name, func(t *testing.T) {
+			hostileReply = mutate
+			t.Cleanup(func() { hostileReply = nil })
+			fetched := false
+			rc := fakeMoveAgentServer(t, src, []string{MoveSnapshotFeature}, func(real http.HandlerFunc) http.HandlerFunc {
+				return func(w http.ResponseWriter, r *http.Request) { fetched = true; real(w, r) }
+			})
+			parent := t.TempDir()
+			dir := filepath.Join(parent, "moves")
+			require.NoError(t, os.Mkdir(dir, 0o700))
+			_, _, err := rc.moveSnapshot(local, "feat", dir)
+			require.ErrorContains(t, err, "refusing it")
+			require.False(t, fetched, "nothing is fetched for a reply that is refused")
+			for _, d := range []string{dir, parent} {
+				left, _ := os.ReadDir(d)
+				names := []string{}
+				for _, e := range left {
+					names = append(names, e.Name())
+				}
+				if d == parent {
+					require.Equal(t, []string{"moves"}, names, "nothing is written outside dir")
+				} else {
+					require.Empty(t, names, "nothing is written")
+				}
+			}
+		})
+	}
 }

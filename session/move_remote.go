@@ -11,7 +11,6 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -39,6 +38,10 @@ var MoveBundleMaxBytes int64 = 2 << 30
 // moveBundleFetchTimeout bounds the transfer like the seed bundle's
 // (sshProvisionStepTimeout).
 var moveBundleFetchTimeout = sshProvisionStepTimeout
+
+// moveSnapshotKey names the snapshot ref in the sandbox's repository, which
+// holds one session; the client expects exactly move.SnapshotRef(moveSnapshotKey).
+const moveSnapshotKey = "sandbox"
 
 // WorkspaceFactsRequest is /v1/agent/workspace-facts' request; a caller that
 // sets nothing gets exactly the answer it always got.
@@ -88,7 +91,7 @@ type MoveSnapshotServer struct {
 
 // Take snapshots worktree on branch into dir and keeps the bundle for one fetch.
 func (s *MoveSnapshotServer) Take(ctx context.Context, worktree, branch, dir string) (resp MoveSnapshotResponse, err error) {
-	snap, err := move.TakeSnapshot(ctx, worktree, branch, "sandbox", dir)
+	snap, err := move.TakeSnapshot(ctx, worktree, branch, moveSnapshotKey, dir)
 	if err != nil {
 		return resp, err
 	}
@@ -162,8 +165,11 @@ func (c *remoteAgentClient) moveFacts() (WorkspaceFacts, error) {
 	return facts, unsupportedIfRouteMissing(err)
 }
 
-// moveSnapshot takes the sandbox's snapshot and fetches its bundle into dir.
-func (c *remoteAgentClient) moveSnapshot(repo, dir string) (*move.Snapshot, []string, error) {
+// moveSnapshot takes the sandbox's snapshot of branch and fetches its bundle
+// into dir. Nothing the sandbox replied reaches a local path or a git argument
+// unchecked: the local file is named here, and the reply must describe exactly
+// the snapshot asked for (checkMoveSnapshotReply).
+func (c *remoteAgentClient) moveSnapshot(repo, branch, dir string) (*move.Snapshot, []string, error) {
 	if err := c.moveSnapshotSupported(); err != nil {
 		return nil, nil, err
 	}
@@ -171,15 +177,55 @@ func (c *remoteAgentClient) moveSnapshot(repo, dir string) (*move.Snapshot, []st
 	if err := c.callWithin("/v1/agent/move-snapshot", struct{}{}, &resp, sshProvisionStepTimeout); err != nil {
 		return nil, nil, unsupportedIfRouteMissing(err)
 	}
-	if resp.BundleSize > MoveBundleMaxBytes {
-		return nil, nil, fmt.Errorf("the sandbox's move bundle is %d bytes, over af's limit of %d; commit and push the large files (or copy them by hand) and move again", resp.BundleSize, MoveBundleMaxBytes)
+	if err := checkMoveSnapshotReply(resp, branch); err != nil {
+		return nil, nil, err
 	}
-	final := filepath.Join(dir, "af-move-"+resp.BundleID+".bundle")
+	f, err := os.CreateTemp(dir, "af-move-*.bundle")
+	if err != nil {
+		return nil, nil, err
+	}
+	final := f.Name()
+	f.Close()
 	if err := c.fetchMoveBundle(repo, resp.BundleID, resp.BundleSize, resp.BundleSHA256, final); err != nil {
+		_ = os.Remove(final)
 		return nil, nil, err
 	}
 	return &move.Snapshot{Branch: resp.Branch, Head: resp.Head, Tree: resp.Tree, Commit: resp.Commit,
 		Dirty: resp.Dirty, Ref: resp.Ref, BundlePath: final}, resp.Ignored, nil
+}
+
+// checkMoveSnapshotReply refuses a reply that does not describe the snapshot
+// asked for: the row's own branch, the ref TakeSnapshot writes, full hex object
+// ids, bundle id and digest, and a size within the cap.
+func checkMoveSnapshotReply(r MoveSnapshotResponse, branch string) error {
+	bad := func(what string) error {
+		return fmt.Errorf("the sandbox's snapshot reply has %s; refusing it", what)
+	}
+	switch {
+	case r.Branch != branch:
+		return bad(fmt.Sprintf("branch %q, not the session's %q", r.Branch, branch))
+	case r.Ref != move.SnapshotRef(moveSnapshotKey):
+		return bad(fmt.Sprintf("ref %q", r.Ref))
+	case !isObjectID(r.Head) || !isObjectID(r.Tree) || !isObjectID(r.Commit):
+		return bad("an object id that is not a full hex id")
+	case len(r.BundleID) != 32 || !isHex(r.BundleID):
+		return bad("a bundle id that is not the server's own")
+	case len(r.BundleSHA256) != 64 || !isHex(r.BundleSHA256):
+		return bad("a digest that is not a SHA-256")
+	case r.BundleSize <= 0:
+		return bad(fmt.Sprintf("bundle size %d", r.BundleSize))
+	case r.BundleSize > MoveBundleMaxBytes:
+		return fmt.Errorf("the sandbox's move bundle is %d bytes, over af's limit of %d; commit and push the large files (or copy them by hand) and move again", r.BundleSize, MoveBundleMaxBytes)
+	}
+	return nil
+}
+
+// isObjectID reports a full SHA-1 or SHA-256 git object id.
+func isObjectID(s string) bool { return (len(s) == 40 || len(s) == 64) && isHex(s) }
+
+func isHex(s string) bool {
+	_, err := hex.DecodeString(s)
+	return err == nil && strings.ToLower(s) == s
 }
 
 // fetchMoveBundle streams the bundle to a temporary name and renames it to dst
@@ -257,7 +303,7 @@ func (i *Instance) RemoteMoveSnapshot(dir string) (*move.Snapshot, []string, err
 	if err != nil {
 		return nil, nil, err
 	}
-	return rc.moveSnapshot(i.Path, dir)
+	return rc.moveSnapshot(i.Path, i.GetBranch(), dir)
 }
 
 func (i *Instance) moveRemoteClient() (*remoteAgentClient, error) {
