@@ -79,7 +79,7 @@ func wedgeKillSessionAfterCreateOnPath(t *testing.T) {
 	state := filepath.Join(dir, "has_session_calls")
 	pidFile := filepath.Join(dir, "wedge.pid")
 	script := "#!/bin/sh\n" +
-		"case \"$1\" in\n" +
+		"case \"$1\" in\n" + unmarkedShowEnvironmentCase +
 		"has-session)\n" +
 		"  n=$(cat " + state + " 2>/dev/null || echo 0)\n" +
 		"  n=$((n + 1))\n" +
@@ -172,7 +172,7 @@ func deadPaneRowKillSessionOnPath(t *testing.T, paneRow, killMarker string) {
 	dir := t.TempDir()
 	state := filepath.Join(dir, "has_session_calls")
 	script := "#!/bin/sh\n" +
-		"case \"$1\" in\n" +
+		"case \"$1\" in\n" + unmarkedShowEnvironmentCase +
 		"has-session)\n" +
 		"  n=$(cat " + state + " 2>/dev/null || echo 0)\n" +
 		"  n=$((n + 1))\n" +

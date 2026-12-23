@@ -3552,6 +3552,14 @@ gets one more Enter only when it is exactly the single paste chip bound to this
 delivery and nothing in the composer changed; every other staged shape is
 reported sent-unverified. It is never re-pasted.
 
+If a remote session's agent-server refuses the connection, nothing was sent:
+af wakes its host and the command waits up to 5 minutes, then sends the prompt
+once the session answers again. If the host does not come back in time, the
+command fails with "prompt not delivered, nothing was sent" and a non-zero exit,
+so sending it again is safe. Stopping the command during that wait (Ctrl-C, or
+a caller's timeout shorter than 5 minutes) is safe too: once the command is
+gone, af sends nothing.
+
 If --create made the session but could not confirm its start, the command still
 exits 0: the JSON carries a warning, the status stays could-not-confirm, and
 stderr says the session was created. Do not retry; inspect it with
@@ -4011,9 +4019,10 @@ Idle does not mean the work is complete.
 Polls the daemon's snapshot (the same read path as 'af sessions get') every
 --interval (default 2s). Exits non-zero if the session reaches a terminal state
 it can't leave on its own (lost, dead, or archived), if it disappears (killed),
-if af has confirmed it unreachable (its unreachable_confirmed_at is set: its
-agent-server stopped answering past the daemon's retries, so it cannot report
-idle until it answers again), or if --timeout elapses first (default 30m). A session that is still working, a
+if af has confirmed it unreachable (it carries unreachable.since and an
+unreachable_confirmed_at no earlier than that: its agent-server stopped
+answering past the daemon's retries, so it cannot report idle until it answers
+again; a lost, dead or archived row reports that state instead), or if --timeout elapses first (default 30m). A session that is still working, a
 usage-limit block that auto-resumes, or a create/archive/restore in progress all
 keep the watch waiting.
 
@@ -4030,7 +4039,9 @@ archived sessions, which are inert by construction and cannot change on their ow
 
 Each reported session carries a reason a driver can act on: idle, usage-limited
 (af resumes it automatically — do not prompt it), lost, dead, archived, killed,
-gone, or unknown. "idle" covers both "finished its work" and "waiting on input":
+gone, unreachable (af confirmed an outage, on the same condition that ends the
+single-title form; reported again only after the session answers and stops
+anew), or unknown. "idle" covers both "finished its work" and "waiting on input":
 af records both as the same state and does not distinguish them, so neither does
 this. A session af cannot classify reports "unknown" and is never reported as
 idle, because an idle report tells a driver to act.
@@ -4216,6 +4227,8 @@ A task is bound to exactly one project, and every run's worktree is created insi
 Outside a git repository, --repo is required — the binding is never guessed. A current directory that resolves to a clone inside af's own home is refused as a stray checkout (#1891); pass --repo to name the intended project.
 
 With --daemon-url/AF_DAEMON_URL set, the task is added to that daemon and --repo is required, naming a path on the DAEMON's host: it is sent as typed and resolved there, since a path on this machine says nothing about the daemon's filesystem. The success line names the daemon URL beside the path. An omitted --program is left to the daemon's own default_program rather than resolved from this machine's config.
+
+A --watch-cmd command is started again on every daemon start, including af upgrade and crash recovery, and af does not drop lines it has seen before. Print only new events, and keep a cursor in a file so a restart resumes where the last run stopped. The command does not run while the daemon is down. See docs/tasks.md, "Restarts run the command again", for an example.
 
 ```
 af tasks add [flags]

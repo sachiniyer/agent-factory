@@ -179,6 +179,10 @@ func (m *home) updateInstanceFromSnapshot(inst *session.Instance, d session.Inst
 	if inst.ReconcileSetupHookFailed(d.SetupHookFailed) {
 		changed = true
 	}
+	// So is an off-box session's running setup (#5571 W2.6).
+	if inst.ReconcileSetupRunning(d.SetupRunning) {
+		changed = true
+	}
 	// The credential broker's verdict on the session's synced account (#8340)
 	// is the same class, re-derived by the daemon every minute while liveness
 	// stays Ready/Running.

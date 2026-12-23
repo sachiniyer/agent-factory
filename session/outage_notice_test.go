@@ -65,7 +65,8 @@ func TestConfirmedOutageOwesOneNoticeEachWayAcrossARestart(t *testing.T) {
 	up := reloaded.TakeOutageNotice()
 	require.NotNil(t, up, "the answer that ends a confirmed outage is owed")
 	assert.True(t, up.Ended)
-	assert.True(t, up.ConfirmedAt.Equal(data.UnreachableConfirmedAt))
+	assert.False(t, up.ConfirmedAt.Before(data.UnreachableConfirmedAt),
+		"the mark was tied to the reloaded flag, which began after it")
 	assert.True(t, reloaded.ToInstanceData().UnreachableConfirmedAt.IsZero())
 
 	reloaded.ClearUnreachableAtObservation(gen)
