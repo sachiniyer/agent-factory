@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os/exec"
 	"strings"
 	"time"
 
@@ -107,7 +108,9 @@ func (i *Instance) refuseReplacingUnsavedWork() error {
 	if reaped {
 		return nil
 	}
-	out, err := p.Run(keptWorkCheckTimeout, keptWorkScript(p.sessionDir), nil, true)
+	// Stdout only: ssh's own warnings, a login banner or a noisy rc file
+	// write to stderr and are not answers.
+	out, err := p.Run(keptWorkCheckTimeout, keptWorkScript(p.sessionDir), nil, false)
 	return keptWorkVerdict(i.Title, out, err, force)
 }
 
@@ -120,20 +123,20 @@ func keptWorkVerdict(title string, out []byte, err error, force string) error {
 		if errors.Is(err, context.DeadlineExceeded) {
 			why = fmt.Sprintf("the check on its host ran out of time after %s", keptWorkCheckTimeout)
 		}
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) && len(exitErr.Stderr) > 0 {
+			why += ": " + printsafety.Field(string(exitErr.Stderr))
+		}
 		return fmt.Errorf("refusing to replace the sandbox for %q: %s, and the workspace it keeps may hold unsaved work that replacing it would delete (%w). This may pass once the host answers; af retries. To discard the workspace instead: %s",
 			title, why, ErrKeptWorkspaceUnanswered, force)
 	}
 	var found, advice []string
-	unknown := false
 	for _, line := range strings.Split(string(out), "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" || line == keptWorkMarker || line == "GONE" {
-			continue
-		}
-		kind, rest, _ := strings.Cut(line, " ")
+		// A line that is not an answer (a warning, a banner) is skipped: a
+		// hostile host could print the marker alone anyway.
+		kind, rest, _ := strings.Cut(strings.TrimSpace(line), " ")
 		todo, known := keptWorkKinds[kind]
 		if !known {
-			unknown = true // git's own stderr, or anything else the host printed
 			continue
 		}
 		if !strings.Contains(strings.Join(advice, "; "), todo) {
@@ -142,10 +145,6 @@ func keptWorkVerdict(title string, out []byte, err error, force string) error {
 		if len(found) < keptWorkFoundCap {
 			found = append(found, strings.ToLower(kind)+" "+printsafety.Field(rest))
 		}
-	}
-	if unknown {
-		found = append(found, "unreadable output from the host's git")
-		advice = append(advice, keptWorkKinds["UNREADABLE"])
 	}
 	if len(found) == 0 {
 		return nil
