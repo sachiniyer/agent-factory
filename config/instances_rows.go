@@ -24,7 +24,11 @@ type InstanceRowKey struct {
 type InstanceRowsWrite struct {
 	Before, After RepoFileSignature
 	Data          []byte
-	Replaced      map[int]json.RawMessage
+	// Instances is Data's instances array: the bytes a poll of the written
+	// file serves, so a cache primed from this write can check it is
+	// replaying exactly them.
+	Instances json.RawMessage
+	Replaced  map[int]json.RawMessage
 }
 
 // UpdateRepoInstanceRows replaces whole rows of one repo's instances file, under
@@ -113,12 +117,12 @@ func UpdateRepoInstanceRows(repoID string, fn func(keys []InstanceRowKey) (map[i
 			}
 			return SaveRepoInstances(repoID, out)
 		}
-		out := instancesEnvelopeFromRows(rows)
+		out, array := instancesEnvelopeFromRows(rows)
 		if err := AtomicWriteFile(path, out, 0644); err != nil {
 			return err
 		}
 		lastInstanceRowsWrite.Store(path, out)
-		written = InstanceRowsWrite{Before: before, After: statRepoFileSignature(path), Data: out, Replaced: replacements}
+		written = InstanceRowsWrite{Before: before, After: statRepoFileSignature(path), Data: out, Instances: array, Replaced: replacements}
 		return nil
 	})
 	if err != nil {
@@ -133,8 +137,8 @@ var lastInstanceRowsWrite sync.Map
 
 // instancesEnvelopeFromRows writes the current envelope around rows already
 // indented for it, byte for byte what marshalInstancesEnvelope writes for the
-// same rows.
-func instancesEnvelopeFromRows(rows []json.RawMessage) []byte {
+// same rows, and returns the instances array within it.
+func instancesEnvelopeFromRows(rows []json.RawMessage) (envelope, array []byte) {
 	size := 64
 	for _, row := range rows {
 		size += len(row) + 6
@@ -142,7 +146,9 @@ func instancesEnvelopeFromRows(rows []json.RawMessage) []byte {
 	b := make([]byte, 0, size)
 	b = append(b, "{\n  \"schema_version\": "...)
 	b = strconv.AppendInt(b, InstancesSchemaVersion, 10)
-	b = append(b, ",\n  \"instances\": ["...)
+	b = append(b, ",\n  \"instances\": "...)
+	start := len(b)
+	b = append(b, '[')
 	for i, row := range rows {
 		if i > 0 {
 			b = append(b, ',')
@@ -153,7 +159,10 @@ func instancesEnvelopeFromRows(rows []json.RawMessage) []byte {
 	if len(rows) > 0 {
 		b = append(b, "\n  "...)
 	}
-	return append(b, "]\n}"...)
+	b = append(b, ']')
+	end := len(b)
+	b = append(b, "\n}"...)
+	return b, b[start:end]
 }
 
 // splitValidJSONArray returns the elements of array, which must already have

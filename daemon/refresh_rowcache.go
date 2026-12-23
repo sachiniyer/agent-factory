@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"bytes"
 	"encoding/json"
 	"maps"
 	"strings"
@@ -40,6 +41,18 @@ type repoRowsOutcome struct {
 	// place since rows was decoded (noteWrite). rows is shared and never
 	// modified, so a write costs a copy of this small map, not of every row.
 	written map[int]session.InstanceData
+	// instances, set on an outcome noteWrite carried across an own write, is
+	// the array that write produced. The signature alone cannot vouch for
+	// it: an outside in-place rewrite in the same tick keeps the signature,
+	// and the file cache tells the two apart only by bytes. So such an
+	// outcome replays only while the loader serves exactly these bytes.
+	instances json.RawMessage
+}
+
+// replays reports whether the outcome describes raw, the array the loader
+// served under its signature.
+func (o repoRowsOutcome) replays(raw json.RawMessage) bool {
+	return o.instances == nil || bytes.Equal(o.instances, raw)
 }
 
 // repoRowsOutcomeCache stores one outcome per repoID, keyed by the file
@@ -91,7 +104,7 @@ func (c *repoRowsOutcomeCache) store(repoID string, outcome repoRowsOutcome) {
 // written — what a full decode would produce, without one. Anything else is
 // left for the next poll to decode.
 func (c *repoRowsOutcomeCache) noteWrite(repoID string, w config.InstanceRowsWrite) {
-	if w.Data == nil || !w.Before.Known() || !w.After.Known() {
+	if w.Instances == nil || !w.Before.Known() || !w.After.Known() {
 		return
 	}
 	c.mu.Lock()
@@ -116,7 +129,7 @@ func (c *repoRowsOutcomeCache) noteWrite(repoID string, w config.InstanceRowsWri
 		}
 		written[i] = row
 	}
-	c.entries[repoID] = repoRowsOutcome{sig: w.After, rows: ent.rows, keys: ent.keys, written: written}
+	c.entries[repoID] = repoRowsOutcome{sig: w.After, rows: ent.rows, keys: ent.keys, written: written, instances: w.Instances}
 }
 
 // prune drops outcomes for repos absent from this poll's load result — dirs

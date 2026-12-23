@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"bytes"
 	"encoding/json"
 	"testing"
 	"time"
@@ -77,4 +78,57 @@ func TestOwnRowWriteIsReadBackWithoutADecode(t *testing.T) {
 	require.NoError(t, err)
 	_, ok = refreshRowOutcomes.get(repoID, load.Signatures[repoID])
 	require.False(t, ok)
+}
+
+// An outside writer that rewrites the file in place, same size, inside the
+// tick of an own write keeps the file's signature; the file cache tells the two
+// apart only by bytes (#6976 review). The outcome carried across the own write
+// must then not be replayed: the poll decodes the bytes the file holds.
+func TestOwnRowWriteOutcomeIsNotReplayedOverDifferentBytes(t *testing.T) {
+	_, repoID, repoPath := newStatusTestManager(t)
+	rows := []session.InstanceData{
+		{ID: session.NewInstanceID(), Title: "a", Path: repoPath, Status: session.Ready},
+		{ID: session.NewInstanceID(), Title: "b", Path: repoPath, Status: session.Ready},
+	}
+	raw, err := json.Marshal(rows)
+	require.NoError(t, err)
+	require.NoError(t, config.LoadState().SaveInstances(repoID, raw))
+	clock := time.Now().Add(time.Second)
+	t.Cleanup(refreshRepoFileCache.SetRacyClockForTest(func() time.Time { return clock }))
+	load, err := refreshRepoFileCache.LoadAll()
+	require.NoError(t, err)
+	var decoded []session.InstanceData
+	require.NoError(t, json.Unmarshal(load.Instances[repoID], &decoded))
+	refreshRowOutcomes.store(repoID, repoRowsOutcome{sig: load.Signatures[repoID], rows: decoded,
+		keys: []string{daemonInstanceKey(repoID, "a"), daemonInstanceKey(repoID, "b")}})
+
+	changed := rows[1]
+	changed.Branch = "af/b-renamed"
+	require.NoError(t, persistInstanceData(repoID, changed))
+	clock = clock.Add(time.Second)
+	load, err = refreshRepoFileCache.LoadAll()
+	require.NoError(t, err)
+	pinned := load.Signatures[repoID]
+	_, ok := refreshRowOutcomes.get(repoID, pinned)
+	require.True(t, ok, "premise: the own write's outcome is primed")
+
+	// The same-size rewrite, served under the very same signature.
+	foreign := bytes.Replace(load.Instances[repoID], []byte("af/b-renamed"), []byte("af/b-RENAMED"), 1)
+	require.Len(t, foreign, len(load.Instances[repoID]))
+	prev := loadAllRepoInstancesForRefresh
+	t.Cleanup(func() { loadAllRepoInstancesForRefresh = prev })
+	loadAllRepoInstancesForRefresh = func() (config.RepoInstancesPollResult, error) {
+		return config.RepoInstancesPollResult{
+			Instances:  map[string]json.RawMessage{repoID: foreign},
+			Missing:    map[string]bool{},
+			Signatures: map[string]config.RepoFileSignature{repoID: pinned},
+		}, nil
+	}
+	_, _, _, _, err = refreshDaemonInstances(map[string]*session.Instance{})
+	require.NoError(t, err)
+
+	outcome, ok := refreshRowOutcomes.get(repoID, pinned)
+	require.True(t, ok)
+	require.Nil(t, outcome.written, "the carried outcome was dropped for the file's own decode")
+	require.Equal(t, "af/b-RENAMED", outcome.rows[1].Branch, "the poll sees the bytes the file holds")
 }

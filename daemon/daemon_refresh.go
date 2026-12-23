@@ -84,7 +84,7 @@ func refreshDaemonInstances(existing map[string]*session.Instance) (map[string]*
 		var data []session.InstanceData
 		var keys []string
 		var written map[int]session.InstanceData
-		if outcome, ok := refreshRowOutcomes.get(repoID, sig); ok {
+		if outcome, ok := refreshRowOutcomes.get(repoID, sig); ok && outcome.replays(raw) {
 			// The file's signature is unchanged, so its parse verdict and row
 			// set are the ones recorded when it was read — replay them and let
 			// the row loop below re-run its per-tick materialization against

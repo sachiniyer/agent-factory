@@ -468,11 +468,7 @@ func (c *RepoInstancesFileCache) NoteWrite(repoID string, w InstanceRowsWrite) {
 	if err != nil {
 		return
 	}
-	raw, err := instancesArrayInCurrentEnvelope(w.Data)
-	if err != nil {
-		return
-	}
-	c.store(path, w.After, w.Data, raw, c.now())
+	c.store(path, w.After, w.Data, w.Instances, c.now())
 }
 
 func (c *RepoInstancesFileCache) get(path string) (repoInstancesPollEntry, bool) {
