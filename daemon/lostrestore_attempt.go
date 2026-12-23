@@ -185,8 +185,18 @@ func (m *Manager) restoreLostSession(key, repoID string, inst *session.Instance)
 	// wedged remote cannot stall the poll loop here either.
 	switch m.remoteSandboxLiveness(inst) {
 	case probeAlive:
+		// The manual heal's outcome gate (#8105): a heal the session layer
+		// refused, or held Lost (#5371), is not a restore, so nothing about the
+		// loss is cleared and the live sandbox is not re-provisioned either.
+		if err := sandboxAliveHealOutcome(inst.Title, inst, inst.Transition(session.ObserveLiveness(session.LiveRunning))); err != nil {
+			m.mu.Lock()
+			st.remoteUnknownAttempts++
+			st.nextAttempt = time.Now().Add(lostRestoreBackoff(st.remoteUnknownAttempts))
+			m.mu.Unlock()
+			m.warn().Printf("automatic restore of lost session %q (repo %s) skipped: %v", inst.Title, repoID, err)
+			return
+		}
 		m.info().Printf("restore of lost session %q (repo %s): restored after 0 attempts; its existing remote sandbox answered alive, so the Lost mark was cleared without re-provisioning", inst.Title, repoID)
-		_ = inst.Transition(session.ObserveLiveness(session.LiveRunning))
 		inst.ClearLostRestoreFailure()
 		inst.ClearLostRestoreWait()
 		// The answered probe is transport evidence: the outage flag retires

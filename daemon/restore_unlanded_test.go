@@ -5,7 +5,9 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/sachiniyer/agent-factory/agentproto"
 	"github.com/sachiniyer/agent-factory/internal/shellsuggest"
@@ -277,4 +279,50 @@ func TestRestoreSession_AliveSandboxHeldLostClearsNothing(t *testing.T) {
 	failure := inst.LostRestoreFailureSnapshot()
 	require.NotNil(t, failure, "the refused heal erases no recorded failure")
 	require.Equal(t, 2, failure.Attempts)
+}
+
+// TestRestoreLostSessions_AliveSandboxHeldLostKeepsLossBookkeeping is the
+// automatic loop's half of the same gate (#8109 item 2). The loop's
+// sandbox-alive heal discarded the transition's outcome just as the manual
+// restore did before #8105, then cleared the durable wait, the in-memory
+// episode and the remote-loss count over a row the session layer held Lost.
+// With the gate the loop keeps all of it and re-provisions nothing.
+func TestRestoreLostSessions_AliveSandboxHeldLostKeepsLossBookkeeping(t *testing.T) {
+	withRemoteLossThresholds(t, 3, time.Minute, time.Second)
+	zeroRestoreBackoff(t)
+	var probes atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/v1/agent/alive" {
+			probes.Add(1)
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"alive": true}})
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	t.Cleanup(srv.Close)
+	manager, repoID, repoPath := newStatusTestManager(t)
+	inst, backend := registerStartedRemote(t, manager, repoID, repoPath, "loop-sandbox-held-lost", srv.URL, session.Lost)
+	inst.SetRebuildTeardownNotify(manager.rebuildTeardownNotify(repoID))
+	require.NoError(t, inst.SetRebuildTeardownPending(true))
+	require.True(t, inst.SetLostRestoreWait(2, errors.New("no space left on device")))
+	stateKey := stableSessionKey(repoID, inst)
+	manager.mu.Lock()
+	manager.lostRestoreStates[stateKey] = &lostRestoreState{environmentalFailures: 2, totalAttempts: 2}
+	manager.mu.Unlock()
+
+	manager.RestoreLostSessions()
+
+	require.NotZero(t, probes.Load(), "the loop must reach the sandbox-alive arm")
+	require.Zero(t, backend.recoverCalls(), "a sandbox that answers alive is never re-provisioned")
+	require.Equal(t, session.LiveLost, inst.GetLiveness())
+	require.True(t, inst.RebuildTeardownPending())
+	wait := inst.LostRestoreWaitSnapshot()
+	require.NotNil(t, wait, "a heal held Lost erases no environmental wait")
+	require.Equal(t, 2, wait.Attempts)
+	manager.mu.Lock()
+	st := manager.lostRestoreStates[stateKey]
+	manager.mu.Unlock()
+	require.NotNil(t, st, "a heal held Lost ends no loss episode")
+	require.Equal(t, 2, st.totalAttempts)
 }
