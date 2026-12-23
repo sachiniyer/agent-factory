@@ -439,3 +439,47 @@ func (m *Manager) manualRestoreLiveness(repoID, key string, inst *session.Instan
 	}
 	return m.remoteSandboxLivenessForOperator(inst), nil
 }
+
+// restoreUnreachableInPlace is `af sessions restore` for a hook session that is
+// still marked live but whose agent-server has stopped answering (#8672). When
+// the host answers over ssh and proves the recorded agent-server gone, the
+// agent-server is restarted in the existing workspace and the agent is adopted
+// or relaunched on its conversation (session.RestartDeadAgentServer). Nothing
+// is ever re-provisioned here. A proof that fails or cannot be read refuses,
+// naming why, and leaves the session as it was.
+func (m *Manager) restoreUnreachableInPlace(repoID, title string, inst *session.Instance, u *session.UnreachableData) (string, error) {
+	key := daemonInstanceKey(repoID, title)
+	deleteSeq := m.projectDeleteSeqNow()
+	opLock, waited, err := m.lockSessionOperationWithin(key, "restore", title)
+	if err != nil {
+		return "", err
+	}
+	defer opLock.Unlock()
+	if err := m.claimRestoreOperation(repoID, key, title, waited, deleteSeq); err != nil {
+		return "", err
+	}
+	defer m.releaseRestoreOperation(key)
+	m.mu.Lock()
+	current := m.instances[key] == inst
+	m.mu.Unlock()
+	if !current {
+		return "", fmt.Errorf("session %q changed state before restore could start", title)
+	}
+	err = m.runHostWake(context.Background(), repoID, inst, hostWakeOperator, func(ctx context.Context) error {
+		m.installReattachPersists(repoID, key, inst)
+		return inst.RestartDeadAgentServer(ctx, m.pauseMarkerPersist(repoID))
+	})
+	if err != nil {
+		return "", fmt.Errorf(
+			"cannot restore session %q: its agent-server has not answered for %s (%s), and it was not restarted in place: %v. "+
+				"The session is still marked live, and af retries the connection automatically. "+
+				"Replacing its sandbox would discard everything it has not pushed; if that is expendable, kill and recreate it: %s",
+			title, unreachableAge(u), u.Error, err, killSuggestionFor(inst))
+	}
+	m.noteRuntimeReplaced(repoID, inst)
+	if err := m.persistSettlement(repoID, key, inst); err != nil {
+		return restoredArchiveResult(inst, inst.GetWorktreePath(),
+			fmt.Errorf("session %q's agent-server was restarted, but the session could not be written to disk: %w", title, err))
+	}
+	return restoredArchiveResult(inst, inst.GetWorktreePath())
+}

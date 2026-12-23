@@ -1,6 +1,7 @@
 package session
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"strings"
@@ -199,6 +200,44 @@ func (p *sandboxProvisioner) restartAgentServer(expectedToken string, persist fu
 		return err
 	}
 	return nil
+}
+
+// RestartDeadAgentServer is `af sessions restore` for a live hook session whose
+// agent-server stopped answering (#8672). It runs resume_cmd when the project
+// has one, then restarts the agent-server in the workspace that is there,
+// adopting the agent's tmux session when it survived, or relaunching the agent
+// on the same conversation when it did not. It never provisions a replacement.
+//
+// The license is the one a startup reattach uses: the host answers over ssh and
+// proves, against the PIDs recorded for this row, that none of its
+// agent-servers is running. The proof runs before the transport is touched, so
+// a refusal leaves the session exactly as it was. The caller holds the
+// session's operation lock.
+func (i *Instance) RestartDeadAgentServer(ctx context.Context, persist func(*Instance) error) error {
+	p := i.hookTransportProvisioner()
+	if p == nil {
+		return fmt.Errorf("%w: af holds no ssh transport of its own to this session's host", errAgentServerNotRestartable)
+	}
+	wakeCtx, wake, release, err := i.claimHostWake(ctx, false)
+	if err != nil {
+		return err
+	}
+	defer release()
+	if resumeCmd, cerr := i.resumeCommand(); cerr == nil {
+		if err := i.runHostResume(wakeCtx, wake, resumeCmd); err != nil {
+			return err
+		}
+	} else {
+		close(wake.scriptDone)
+	}
+	if _, err := i.AgentServer().Alive(); err == nil {
+		i.noteWokenHostReconnected()
+		return nil
+	}
+	if err := p.agentServerProvenDead(); err != nil {
+		return err
+	}
+	return i.rebuildWokenTransport(persist)
 }
 
 // stopUnadoptedServer stops the restarted agent-server before it has been asked
