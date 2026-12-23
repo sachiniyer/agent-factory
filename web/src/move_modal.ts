@@ -69,7 +69,8 @@ export function moveModal(
         return;
       case "discard":
         discard = res.ignored;
-        status.textContent = "These files git ignores in the sandbox do not move; they are deleted with the sandbox. Copy out any you need first.";
+        status.textContent = "These files git ignores in the sandbox do not move; they are deleted with the sandbox. Copy out any you need first."
+          + (res.ignored.length > MOVE_LIST_CAP ? ` For the full list: af sessions handoff ${sessionTitle} --backend local --dry-run.` : "");
         showList(res.ignored);
         confirmBtn.textContent = "Delete them and move";
         confirmBtn.className = "af-danger";
