@@ -52,3 +52,11 @@ test("the codeblocks chunk is measured apart from the Docs lazy bundle", () => {
   assert.equal(sum.mermaid_raw_bytes, 0);
   assert.ok(sum.codeblocks_gzip_bytes > 0);
 });
+
+test("the task form chunk is measured apart from the Docs lazy bundle and the shell (#8798)", () => {
+  const sum = bundleBytes([["af-web.js", Buffer.from("a")], ["lazy/docs-editor.js", Buffer.from("aa")], ["lazy/task-form.js", Buffer.from("bbbb")]]);
+  assert.equal(sum.raw_bytes, 1);
+  assert.equal(sum.lazy_raw_bytes, 2);
+  assert.equal(sum.taskform_raw_bytes, 4);
+  assert.ok(sum.taskform_gzip_bytes > 0);
+});
