@@ -4,9 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net/http"
 	"os"
-	"reflect"
 	"strings"
 	"time"
 
@@ -28,22 +26,6 @@ const moveConversationReason = "carrying the conversation to a sandbox is not im
 
 // moveBackendTargets maps a --backend value to the row's backend type.
 var moveBackendTargets = map[string]string{"hook": "remote"}
-
-// The backend move's HTTP route, for a remote CLI: internal (the transport of
-// HandoffSession with backend, like HandoffSessionV2's) and not sandbox-allowed.
-// Registered from here, as a package variable that initializes after
-// internalHTTPRoutes and before httproutes.go's init derives every route's
-// fields, so the route lives beside its handler.
-var _ = func() bool {
-	internalHTTPRoutes = append(internalHTTPRoutes, HTTPRoute{
-		Method:      http.MethodPost,
-		Path:        "/v1/" + BackendMoveHandoffMethod,
-		Description: "Version-bound transport for a backend move (HandoffSession with backend). Not served to sandbox callers.",
-		requestType: reflect.TypeOf(HandoffSessionRequest{}),
-		handler:     func(cs *controlServer) http.HandlerFunc { return rpcHandler(cs.HandoffSessionBackend) },
-	})
-	return true
-}()
 
 // HandoffSessionBackend serves BackendMoveHandoffMethod.
 func (s *controlServer) HandoffSessionBackend(req HandoffSessionRequest, resp *HandoffSessionResponse) error {
