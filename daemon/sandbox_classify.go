@@ -204,9 +204,9 @@ var sandboxStringClasses = map[reflect.Type]map[string]fieldSpec{
 		"from_account": withheld, "to_account": callerText,
 		"from": closedVocab("supported agent names"), "to": closedVocab("supported agent names"),
 		"head_sha": closedVocab("git sha"),
-		// A backend move's fields (#8656): no sandbox can ask for a move, and the
-		// two paths name the operator's machines, so they stay withheld.
-		"from_backend": closedVocab("backend names"), "to_backend": closedVocab("backend names"),
+		// A backend move's fields (#8656): the scoped route refuses a move, so
+		// they are always empty there; withheld, the projection drops them.
+		"from_backend": withheld, "to_backend": withheld,
 		"workspace": withheld, "left_behind": withheld,
 	},
 	reflect.TypeFor[DeliverPromptResponse](): {
