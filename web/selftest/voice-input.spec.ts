@@ -236,7 +236,7 @@ test("#8736 desktop: switching to Tasks or Config, or opening a dialog, stops li
     await page.getByRole("tab", { name: "Sessions", exact: true }).click();
     await mic.click();
     await expect(mic).toHaveAttribute("data-state", "listening");
-    await page.getByRole("button", { name: "Keys" }).click();
+    await page.getByRole("button", { name: "Keyboard shortcuts", exact: true }).click();
     await expect(page.locator('[aria-modal="true"]').first()).toBeVisible();
     await expect(page.locator(".af-term-voice")).toHaveAttribute("data-state", "idle");
     await say(page, "said behind a dialog");
