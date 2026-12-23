@@ -769,6 +769,9 @@ func runDaemon(cfg *config.Config, upgradeTransactionID string) (retErr error) {
 	// the unit's cgroup memory.peak spikes (#7698): one compact line per
 	// ticker plus a final sample at shutdown, all off the poll goroutine.
 	startMemorySplitLoop(manager, stopCh, wg)
+	// The archive cleanup hook runs the operator's command for sessions archived
+	// past archive_cleanup_after (#6316), one at a time, off every other loop.
+	startArchiveCleanupLoop(manager, stopCh, wg)
 
 	// Watch our own AF home directory (the dir holding tasks.json, the
 	// control socket, and state). If it is deleted out from under us — an
