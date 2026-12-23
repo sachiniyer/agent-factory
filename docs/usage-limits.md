@@ -827,9 +827,22 @@ clock parses but no zone loads, one warning names the banner and all rejected
 candidates, and the wall records no reset rather than guessing the daemon's timezone. An unparseable
 clock does not warn or suppress a later warning. Repeated warnings are
 suppressed by a process-local cache of the last 64 distinct banner-and-candidate keys; an
-evicted banner can warn again. A banner without a zone uses the
-daemon's timezone. The sidebar displays the resulting instant in your local
-timezone; auto-resume uses that same instant plus its grace buffer.
+evicted banner can warn again.
+
+Newer Claude Code shows one wall twice: a banner that names its zone ("resets
+1pm (UTC)") and a footer that does not ("limit resets 1pm"). When both are on
+screen and state the same clock time, af reads the footer as the banner's wall,
+in the banner's zone. A zoned banner further up with a different clock is an
+older wall and does not count.
+
+A reset clock with no zone at all is read in the zone of the machine the agent
+runs on. For a local session that is the daemon's zone. For a docker, ssh,
+sandbox or hook session af does not know the sandbox's zone, so it records no
+reset from such a clock rather than guess. A session already parked on that
+wall keeps the reset it recorded, for example from the zoned banner before it
+scrolled away. A countdown ("try again in 2 hours") needs no zone and is always
+read. The sidebar displays the resulting instant in your local timezone;
+auto-resume uses that same instant plus its grace buffer.
 
 ## The `[limit]` badge
 
