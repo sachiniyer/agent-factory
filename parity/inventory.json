@@ -354,7 +354,7 @@
       },
       "web": {
         "status": "yes",
-        "pointer": "web/src/programs.ts renders the served ListPrograms catalog (modals.ts + tasks.ts pickers)"
+        "pointer": "web/src/programs.ts renders the served ListPrograms catalog (modals.ts + task_form.ts pickers)"
       },
       "cli": {
         "status": "yes",
@@ -1568,7 +1568,7 @@
       },
       "web": {
         "status": "yes",
-        "pointer": "web/src/tasks.ts:1515 addTaskModal -> web/src/api.ts:1432 addTask"
+        "pointer": "web/src/task_form.ts addTaskModal -> web/src/api.ts:1432 addTask"
       },
       "cli": {
         "status": "yes",
@@ -1586,7 +1586,7 @@
       },
       "web": {
         "status": "yes",
-        "pointer": "web/src/tasks.ts editTaskModal (seeded from the task) -> web/src/index.ts openEditTask sends a field-level TaskUpdate patch via api.ts updateTask"
+        "pointer": "web/src/task_form.ts editTaskModal (seeded from the task) -> web/src/index.ts openEditTask sends a field-level TaskUpdate patch via api.ts updateTask"
       },
       "cli": {
         "status": "yes",
@@ -1604,7 +1604,7 @@
       },
       "web": {
         "status": "n/a",
-        "pointer": "web/src/tasks.ts editTaskModal edits prompt text directly"
+        "pointer": "web/src/task_form.ts editTaskModal edits prompt text directly"
       },
       "cli": {
         "status": "yes",
@@ -1622,7 +1622,7 @@
       },
       "web": {
         "status": "yes",
-        "pointer": "web/src/tasks.ts editTaskModal project picker (seeded, editable) -> web/src/index.ts openEditTask sends update.project_path"
+        "pointer": "web/src/task_form.ts editTaskModal project picker (seeded, editable) -> web/src/index.ts openEditTask sends update.project_path"
       },
       "cli": {
         "status": "yes",
