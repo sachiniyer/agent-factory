@@ -14,6 +14,7 @@ import (
 
 	"github.com/sachiniyer/agent-factory/config"
 	"github.com/sachiniyer/agent-factory/internal/testguard"
+	"github.com/sachiniyer/agent-factory/preflight"
 	"github.com/sachiniyer/agent-factory/session"
 	"github.com/sachiniyer/agent-factory/session/tmux"
 )
@@ -26,7 +27,7 @@ import (
 func listPrograms(t *testing.T, mgr *Manager, repoPath string, installed ...string) ListProgramsResponse {
 	t.Helper()
 	prev := programNotFound
-	programNotFound = func(_ *config.Config, agent, _ string) bool {
+	programNotFound = func(_ *config.Config, agent, _ string, _ preflight.ShellFinds) bool {
 		return len(installed) > 0 && !slices.Contains(installed, agent)
 	}
 	defer func() { programNotFound = prev }()
@@ -274,23 +275,31 @@ func TestDefaultProgramFor_FallsBackWhenTheRepoCannotBeResolved(t *testing.T) {
 	assert.Equal(t, tmux.ProgramAider, program, "a path that is not a repo falls back to the global default")
 }
 
-// TestProgramNotFoundConfirmsOnLoginShell pins that the catalog's not-found
-// mark asks the login shell as a create does (#6404): an agent only the shell
-// finds is one a create accepts, so the catalog must not call it missing.
-func TestProgramNotFoundConfirmsOnLoginShell(t *testing.T) {
+// TestListPrograms_ConfirmsMissesOnOneLoginShell pins that the catalog's
+// not-found marks ask the login shell as a create does (#6404) — an agent only
+// the shell finds is one a create accepts — and that one confirmation serves
+// every program, so the dialog waits for one shell start at most.
+func TestListPrograms_ConfirmsMissesOnOneLoginShell(t *testing.T) {
+	t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
+	repo := setupControlRepo(t)
 	t.Setenv("PATH", t.TempDir())
-	cfg := &config.Config{}
 	prev := confirmOnLoginShell
 	t.Cleanup(func() { confirmOnLoginShell = prev })
-
+	confirms := 0
 	var asked []string
-	confirmOnLoginShell = func(name string) (bool, bool) {
-		asked = append(asked, name)
-		return true, true
+	confirmOnLoginShell = func() preflight.ShellFinds {
+		confirms++
+		return func(name string) (bool, bool) {
+			asked = append(asked, name)
+			return name == tmux.ProgramCodex, true
+		}
 	}
-	assert.False(t, programNotFound(cfg, tmux.ProgramClaude, ""), "found by the login shell: a create accepts it")
-	assert.Equal(t, []string{"claude"}, asked)
 
-	confirmOnLoginShell = func(string) (bool, bool) { return false, true }
-	assert.True(t, programNotFound(cfg, tmux.ProgramClaude, ""), "absent on both PATHs")
+	var resp ListProgramsResponse
+	require.NoError(t, (&controlServer{}).ListPrograms(ListProgramsRequest{RepoPath: repo}, &resp))
+	for _, p := range resp.Programs {
+		assert.Equal(t, p.Name != tmux.ProgramCodex, p.NotFound, "program %s", p.Name)
+	}
+	assert.Equal(t, 1, confirms, "one confirmation for the whole catalog")
+	assert.Len(t, asked, len(tmux.SupportedPrograms), "every miss is confirmed")
 }

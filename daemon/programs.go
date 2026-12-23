@@ -129,17 +129,18 @@ func markProgramsNotFound(programs []ProgramOption, cfg *config.Config, repoPath
 	if err != nil || !local {
 		return
 	}
+	// One confirmation for the whole catalog: however many agents miss the
+	// daemon's PATH, opening the dialog waits for one shell start at most.
+	confirm := confirmOnLoginShell()
 	for i := range programs {
-		programs[i].NotFound = programNotFound(cfg, programs[i].Name, workspace)
+		programs[i].NotFound = programNotFound(cfg, programs[i].Name, workspace, confirm)
 	}
 }
 
 // programNotFound is the install check the marks use: the one a create runs,
 // with the same login-shell confirmation (#6404). A package var so tests answer
 // it without the test machine's PATH.
-var programNotFound = func(cfg *config.Config, agent, workspace string) bool {
-	return preflight.ProgramNotFound(cfg, agent, workspace, confirmOnLoginShell)
-}
+var programNotFound = preflight.ProgramNotFound
 
 // programCatalog turns a list of agent names into the options a client renders,
 // preserving order and adding, removing and rewriting nothing.
