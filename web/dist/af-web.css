@@ -1248,6 +1248,20 @@ body[data-project-color] [data-af-theme=dark] {
 .af-term-action[hidden] {
   display: none;
 }
+.af-term-voice {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--af-space-1);
+}
+.af-term-voice span:empty {
+  display: none;
+}
+.af-term-voice[aria-pressed=true] {
+  background: var(--af-surface-raised);
+  color: var(--af-ink);
+  font-weight: 600;
+  border-inline-start: var(--af-space-1) solid var(--af-accent);
+}
 .af-term-actions[hidden] {
   display: none;
 }
@@ -3749,6 +3763,13 @@ textarea[class] {
   }
   .af-session-first .af-term-attention-label {
     display: none;
+  }
+  .af-session-first .af-term-voice {
+    order: 2;
+    flex-shrink: 0;
+    justify-content: center;
+    min-width: calc(var(--af-space-4) + var(--af-space-3) + var(--af-space-1));
+    min-height: calc(var(--af-space-4) + var(--af-space-3) + var(--af-space-1));
   }
   .af-session-first .af-term-new-group {
     order: 3;

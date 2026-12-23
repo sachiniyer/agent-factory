@@ -1582,8 +1582,9 @@ body[data-project-color] [data-af-theme="dark"] {
 .af-term-voice span:empty { display: none; }
 .af-term-voice[aria-pressed="true"] {
   background: var(--af-surface-raised);
-  box-shadow: inset 0 0 0 1px var(--af-accent);
   color: var(--af-ink);
+  font-weight: 600;
+  border-inline-start: var(--af-space-1) solid var(--af-accent);
 }
 
 .af-term-actions[hidden] {
@@ -4445,6 +4446,14 @@ button[class], input[class], select[class], textarea[class] { font-size: var(--a
   .af-session-first .af-term-title { order: 1; flex: 1; }
   .af-session-first .af-term-attention { order: 2; flex-shrink: 0; }
   .af-session-first .af-term-attention-label { display: none; }
+  /* Voice input (#8736) beside the chip: a 44px target that never shrinks — the title gives way. */
+  .af-session-first .af-term-voice {
+    order: 2;
+    flex-shrink: 0;
+    justify-content: center;
+    min-width: calc(var(--af-space-4) + var(--af-space-3) + var(--af-space-1));
+    min-height: calc(var(--af-space-4) + var(--af-space-3) + var(--af-space-1));
+  }
   /* The strip of Proposal shortcuts can be as long as the session has Proposal tabs: the group gives way
    * (its shortcuts scroll) so the app menu behind it, which holds the tab bar, never leaves the screen. */
   .af-session-first .af-term-new-group { order: 3; flex-shrink: 1; min-width: 0; }

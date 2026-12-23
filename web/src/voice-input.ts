@@ -298,15 +298,17 @@ type SpeechWindow = { SpeechRecognition?: (new () => Recogniser) & { available?:
 /** The page's one voice input: one terminal listens at a time. */
 export function voiceInput(): VoiceInput {
   if (shared) return shared;
-  const sw = window as unknown as SpeechWindow;
+  // globalThis, not window: split.ts and terminal.ts reach this from node
+  // unit tests too, where there is no window and nothing to listen with.
+  const sw = globalThis as unknown as SpeechWindow & Partial<Window>;
   const Ctor = sw.SpeechRecognition ?? sw.webkitSpeechRecognition;
   const available = sw.SpeechRecognition?.available;
-  const storage = (): Storage | null => { try { return window.localStorage; } catch { return null; } };
+  const storage = (): Storage | null => { try { return sw.localStorage ?? null; } catch { return null; } };
   const voice = shared = new VoiceInput({
     create: Ctor ? () => new Ctor() : undefined,
     available: available ? (options) => available.call(sw.SpeechRecognition, options) : undefined,
-    secure: window.isSecureContext,
-    lang: navigator.language || "en-US",
+    secure: sw.isSecureContext ?? false,
+    lang: sw.navigator?.language || "en-US",
     confirmPrivacy: (message) => privacyPrompt(message),
     remembered: () => storage()?.getItem(PRIVACY_KEY) === "1",
     remember: () => { try { storage()?.setItem(PRIVACY_KEY, "1"); } catch { /* asked again next time */ } },
@@ -314,9 +316,10 @@ export function voiceInput(): VoiceInput {
     rememberFailure: (failed) => {
       try { if (failed) storage()?.setItem(FAILED_KEY, "1"); else storage()?.removeItem(FAILED_KEY); } catch { /* tries voice again next time */ }
     },
-    setTimer: (run, ms) => window.setTimeout(run, ms),
-    clearTimer: (timer) => window.clearTimeout(timer as number),
+    setTimer: (run, ms) => setTimeout(run, ms),
+    clearTimer: (timer) => clearTimeout(timer as ReturnType<typeof setTimeout>),
   });
+  if (typeof window === "undefined" || typeof document === "undefined") return voice;
   window.addEventListener("pagehide", () => voice.abort());
   document.addEventListener("visibilitychange", () => { if (document.hidden) voice.abort(); });
   // Window capture runs before the app's document-level key handling and
@@ -343,7 +346,7 @@ export function voiceButton(className: string, target: () => VoiceTarget | null)
     const state = voice.state(target());
     const why = voice.unavailable();
     label.textContent = LABELS[state];
-    button.dataset.state = state;
+    button.setAttribute("data-state", state);
     button.setAttribute("aria-pressed", String(state !== "idle"));
     if (why) button.setAttribute("aria-description", why);
     else button.removeAttribute("aria-description");

@@ -7986,6 +7986,13 @@ var Menu = [
   ["path", { d: "M4 19h16" }]
 ];
 
+// node_modules/lucide/dist/esm/icons/mic.mjs
+var Mic = [
+  ["path", { d: "M12 19v3" }],
+  ["path", { d: "M19 10v2a7 7 0 0 1-14 0v-2" }],
+  ["rect", { x: "9", y: "2", width: "6", height: "13", rx: "3" }]
+];
+
 // node_modules/lucide/dist/esm/icons/octagon-x.mjs
 var OctagonX = [
   ["path", { d: "m15 9-6 6" }],
@@ -8110,6 +8117,7 @@ var ICONS = {
   "git-branch": GitBranch,
   link: Link,
   menu: Menu,
+  mic: Mic,
   "octagon-x": OctagonX,
   panels: PanelsTopLeft,
   pencil: Pencil,
@@ -8152,6 +8160,308 @@ function phoneMedia() {
 }
 function isPhone() {
   return typeof window !== "undefined" && typeof window.matchMedia === "function" && window.matchMedia(PHONE_MEDIA_QUERY).matches;
+}
+
+// src/voice-input.ts
+var INSTEAD = "tap the microphone again to dictate with the keyboard instead.";
+var VOICE_INSECURE = "Speech recognition needs https or localhost \u2014 tap to dictate with the keyboard instead.";
+var VOICE_UNSUPPORTED = "This browser has no speech recognition \u2014 tap to dictate with the keyboard instead.";
+var VOICE_FAILED = "Speech recognition failed in this browser \u2014 tap to dictate with the keyboard, or try voice again from there.";
+var VOICE_PRIVACY = "Your browser may send audio to its maker to turn it into text.";
+var VOICE_SILENT = `Voice input stopped answering \u2014 ${INSTEAD}`;
+var VOICE_EMPTY = `Voice input ended without hearing anything \u2014 ${INSTEAD}`;
+var FINISH_MS = 3e3;
+var SILENT_MS = 3e4;
+function voiceErrorMessage(error) {
+  switch (error) {
+    case "not-allowed":
+      return `Microphone blocked for this site \u2014 ${INSTEAD}`;
+    case "audio-capture":
+      return `No microphone found \u2014 ${INSTEAD}`;
+    case "network":
+      return `This browser's speech service is unreachable \u2014 ${INSTEAD}`;
+    case "service-not-allowed":
+    case "language-not-supported":
+      return `This browser won't recognise speech here \u2014 ${INSTEAD}`;
+    default:
+      return "";
+  }
+}
+function sanitiseSpeech(text) {
+  return text.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, " ").replace(/\s+/g, " ").trim();
+}
+var VoiceInput = class {
+  constructor(host) {
+    this.host = host;
+  }
+  target = null;
+  recogniser = null;
+  current = "idle";
+  generation = 0;
+  timer = null;
+  listeners = /* @__PURE__ */ new Set();
+  /** "" when recognition can start here, else why the button opens the text
+   *  sheet instead, in one sentence. */
+  unavailable() {
+    if (!this.host.create) return this.host.secure ? VOICE_UNSUPPORTED : VOICE_INSECURE;
+    return this.host.failedBefore() ? VOICE_FAILED : "";
+  }
+  /** The state as seen from `target`'s button: idle unless it is the one listening. */
+  state(target) {
+    return target === void 0 || target === this.target ? this.current : "idle";
+  }
+  subscribe(listener) {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+  /** The button: start, or stop gracefully when this target is listening. The
+   *  keyboard goes back to the terminal either way, so Enter sends. */
+  toggle(target) {
+    const state = this.state(target);
+    if (state === "idle" && this.unavailable()) {
+      this.openSheet(target);
+      return;
+    }
+    if (state === "listening") this.finish();
+    else if (state === "idle") void this.start(target);
+    else this.abort();
+    target.focus();
+  }
+  /** The fallback: the keyboard's own dictation into a text sheet. */
+  openSheet(target) {
+    this.abort();
+    target.sheet({
+      title: "Dictate",
+      hint: "Tap the microphone on your keyboard and speak, then tap Insert \u2014 nothing is sent until you press Enter.",
+      label: "Text to insert",
+      placeholder: "Speak or type here",
+      send: "Insert",
+      clean: sanitiseSpeech,
+      retry: this.host.create ? { label: "Try voice again", run: () => {
+        this.host.rememberFailure(false);
+        void this.start(target);
+      } } : void 0
+    });
+  }
+  async start(target) {
+    this.abort();
+    if (!this.host.create) {
+      this.openSheet(target);
+      return;
+    }
+    const generation = this.generation;
+    this.target = target;
+    this.set("starting");
+    let local = false;
+    try {
+      local = await this.host.available?.({ langs: [this.host.lang], processLocally: true }) === "available";
+    } catch {
+    }
+    if (generation !== this.generation) return;
+    if (!local && !this.host.remembered()) {
+      const ok = await this.host.confirmPrivacy(VOICE_PRIVACY);
+      if (generation !== this.generation) return;
+      if (!ok) {
+        this.abort();
+        return;
+      }
+      this.host.remember();
+      target.focus();
+    }
+    const recogniser = this.host.create();
+    this.recogniser = recogniser;
+    recogniser.lang = this.host.lang;
+    recogniser.continuous = true;
+    recogniser.interimResults = false;
+    if (local) recogniser.processLocally = true;
+    const inserted = /* @__PURE__ */ new Set();
+    let wrote = false;
+    let heard = false;
+    const fail = (message) => {
+      this.host.rememberFailure(true);
+      target.notice(message);
+      this.abort();
+    };
+    recogniser.onresult = (event) => {
+      if (generation !== this.generation) return;
+      heard = true;
+      for (let i = event.resultIndex; i < event.results.length; i++) {
+        const result = event.results[i];
+        if (!result?.isFinal || inserted.has(i)) continue;
+        inserted.add(i);
+        const text = sanitiseSpeech(result[0]?.transcript ?? "");
+        if (!text) continue;
+        target.paste(wrote ? ` ${text}` : text);
+        wrote = true;
+      }
+      if (this.current === "listening") this.arm(SILENT_MS, () => fail(VOICE_SILENT));
+    };
+    recogniser.onerror = (event) => {
+      if (generation !== this.generation) return;
+      heard = true;
+      const message = voiceErrorMessage(event.error);
+      if (message) fail(message);
+      else this.abort();
+    };
+    recogniser.onend = () => {
+      if (generation !== this.generation) return;
+      if (!heard && this.current === "listening") fail(VOICE_EMPTY);
+      else this.abort();
+    };
+    try {
+      recogniser.start();
+    } catch {
+      fail(voiceErrorMessage("audio-capture"));
+      return;
+    }
+    this.set("listening");
+    this.arm(SILENT_MS, () => fail(VOICE_SILENT));
+  }
+  /** The graceful stop: results already spoken still arrive, then idle. */
+  finish() {
+    if (this.current !== "listening" || !this.recogniser) return;
+    this.set("finishing");
+    try {
+      this.recogniser.stop();
+    } catch {
+      this.abort();
+      return;
+    }
+    this.arm(FINISH_MS, () => this.abort());
+  }
+  /** Stops at once and drops anything still in flight. */
+  abort() {
+    this.generation += 1;
+    if (this.timer !== null) this.host.clearTimer(this.timer);
+    this.timer = null;
+    const recogniser = this.recogniser;
+    this.recogniser = null;
+    this.target = null;
+    if (recogniser) {
+      recogniser.onresult = recogniser.onerror = recogniser.onend = null;
+      try {
+        recogniser.abort();
+      } catch {
+      }
+    }
+    this.set("idle");
+  }
+  /** The active session and tab now show `target` (null for none): listening
+   *  for any other terminal stops. */
+  shown(target) {
+    if (this.target && this.target !== target) this.abort();
+  }
+  /** Its terminal closed or disconnected. */
+  release(target) {
+    if (this.target === target) this.abort();
+  }
+  /** Esc while listening only stops listening; the caller swallows the key so
+   *  it never reaches the agent as an interrupt. Not while the privacy notice is
+   *  open: that is the notice's own Esc. */
+  escape() {
+    if (this.current !== "listening" && this.current !== "finishing") return false;
+    this.abort();
+    return true;
+  }
+  arm(ms, run) {
+    if (this.timer !== null) this.host.clearTimer(this.timer);
+    const generation = this.generation;
+    this.timer = this.host.setTimer(() => {
+      if (generation === this.generation) run();
+    }, ms);
+  }
+  set(state) {
+    if (this.current === state) return;
+    this.current = state;
+    for (const listener of this.listeners) listener();
+  }
+};
+var PRIVACY_KEY = "af.voice.privacy-noted";
+var FAILED_KEY = "af.voice.failed";
+var privacyPrompt = async () => false;
+var shared;
+function setVoicePrivacyPrompt(prompt) {
+  privacyPrompt = prompt;
+}
+function voiceInput() {
+  if (shared) return shared;
+  const sw = globalThis;
+  const Ctor = sw.SpeechRecognition ?? sw.webkitSpeechRecognition;
+  const available = sw.SpeechRecognition?.available;
+  const storage = () => {
+    try {
+      return sw.localStorage ?? null;
+    } catch {
+      return null;
+    }
+  };
+  const voice = shared = new VoiceInput({
+    create: Ctor ? () => new Ctor() : void 0,
+    available: available ? (options) => available.call(sw.SpeechRecognition, options) : void 0,
+    secure: sw.isSecureContext ?? false,
+    lang: sw.navigator?.language || "en-US",
+    confirmPrivacy: (message) => privacyPrompt(message),
+    remembered: () => storage()?.getItem(PRIVACY_KEY) === "1",
+    remember: () => {
+      try {
+        storage()?.setItem(PRIVACY_KEY, "1");
+      } catch {
+      }
+    },
+    failedBefore: () => storage()?.getItem(FAILED_KEY) === "1",
+    rememberFailure: (failed) => {
+      try {
+        if (failed) storage()?.setItem(FAILED_KEY, "1");
+        else storage()?.removeItem(FAILED_KEY);
+      } catch {
+      }
+    },
+    setTimer: (run, ms) => setTimeout(run, ms),
+    clearTimer: (timer) => clearTimeout(timer)
+  });
+  if (typeof window === "undefined" || typeof document === "undefined") return voice;
+  window.addEventListener("pagehide", () => voice.abort());
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) voice.abort();
+  });
+  window.addEventListener("keydown", (event) => {
+    if (event.key === "Escape" && voice.escape()) {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+    }
+  }, true);
+  return voice;
+}
+var LABELS = { idle: "", starting: "Starting\u2026", listening: "Listening", finishing: "Finishing\u2026" };
+function voiceButton(className, target) {
+  const voice = voiceInput();
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = className;
+  button.setAttribute("aria-label", "Voice input");
+  const label = document.createElement("span");
+  button.append(icon("mic"), label);
+  const paint = () => {
+    const state = voice.state(target());
+    const why = voice.unavailable();
+    label.textContent = LABELS[state];
+    button.setAttribute("data-state", state);
+    button.setAttribute("aria-pressed", String(state !== "idle"));
+    if (why) button.setAttribute("aria-description", why);
+    else button.removeAttribute("aria-description");
+    button.title = state !== "idle" ? "Stop voice input \xB7 Esc" : why || "Type what you say into this session \xB7 Never submitted";
+  };
+  button.addEventListener("mousedown", (event) => event.preventDefault());
+  button.addEventListener("click", () => {
+    const t = target();
+    if (t) voice.toggle(t);
+    paint();
+  });
+  const unsubscribe = voice.subscribe(paint);
+  paint();
+  return { button, dispose: unsubscribe };
 }
 
 // src/components.ts
@@ -8352,8 +8662,32 @@ function terminalChrome(opts) {
   closePane.hidden = true;
   menu.panel.append(placement, tabUnavailable, copy, handoff, proposal, deliver, actions2, closePane);
   const attention = attentionChip(opts.clearAttention);
-  const head = h("div", { class: "af-term-head" }, titleBox, tabs, newTabs, attention.el, fontDecrease, fontIncrease, retry, menu.el);
-  return { head, title, placement, tabs, attention, retry, deliver, handoff, proposal, closePane, actions: actions2, newTabs, newTerminal, newVSCode, docsShortcuts: docsShortcuts2, tabUnavailable, menu, dispose: menu.dispose };
+  const voice = voiceButton("af-ghost af-term-action af-term-voice", () => opts.voiceTarget?.() ?? null);
+  const head = h("div", { class: "af-term-head" }, titleBox, tabs, newTabs, attention.el, voice.button, fontDecrease, fontIncrease, retry, menu.el);
+  return {
+    head,
+    title,
+    placement,
+    tabs,
+    attention,
+    voice: voice.button,
+    retry,
+    deliver,
+    handoff,
+    proposal,
+    closePane,
+    actions: actions2,
+    newTabs,
+    newTerminal,
+    newVSCode,
+    docsShortcuts: docsShortcuts2,
+    tabUnavailable,
+    menu,
+    dispose: () => {
+      voice.dispose();
+      menu.dispose();
+    }
+  };
 }
 function attentionChip(onDismiss) {
   const label = h("span", { class: "af-term-attention-label" }, "Attention");
@@ -10765,6 +11099,13 @@ function keybarPointerDown(event, act) {
 function keybarClickIsPointerless(event) {
   return event.detail === 0 && !event.pointerType;
 }
+var PASTE_SHEET = {
+  title: "Paste",
+  hint: "Couldn't read the clipboard \u2014 paste or type the text, then tap Send.",
+  label: "Text to paste",
+  placeholder: "Paste or type here",
+  send: "Send"
+};
 function keybarSheetClickIsOpeningGesture(event, opening) {
   return opening !== void 0;
 }
@@ -11027,23 +11368,23 @@ var TerminalKeybar = class {
    * trailing click would otherwise hit-test the fresh backdrop and dismiss it
    * inside the same gesture (#5428).
    */
-  openPasteSheet(gesture) {
+  openPasteSheet(gesture, copy = PASTE_SHEET) {
     if (this.pasteSheet) {
       this.pasteSheetArea?.focus();
       return;
     }
-    if (this.disposed || !this.focused) return;
-    if (this.softInput.deferAfterPendingComposition(() => this.openPasteSheet(gesture))) return;
+    if (this.disposed || !this.focused && copy === PASTE_SHEET) return;
+    if (this.softInput.deferAfterPendingComposition(() => this.openPasteSheet(gesture, copy))) return;
     const title = document.createElement("h2");
     title.className = "af-modal-title";
-    title.textContent = "Paste";
+    title.textContent = copy.title;
     const hint = document.createElement("p");
     hint.className = "af-modal-hint";
-    hint.textContent = "Couldn't read the clipboard \u2014 paste or type the text, then tap Send.";
+    hint.textContent = copy.hint;
     const area = document.createElement("textarea");
     area.className = "af-input af-textarea";
-    area.setAttribute("aria-label", "Text to paste");
-    area.placeholder = "Paste or type here";
+    area.setAttribute("aria-label", copy.label);
+    area.placeholder = copy.placeholder;
     area.setAttribute("autocapitalize", "none");
     area.setAttribute("autocorrect", "off");
     area.spellcheck = false;
@@ -11053,7 +11394,7 @@ var TerminalKeybar = class {
     const send = document.createElement("button");
     send.type = "button";
     send.className = "af-primary";
-    send.textContent = "Send";
+    send.textContent = copy.send;
     send.disabled = true;
     area.addEventListener("input", () => {
       send.disabled = !area.value;
@@ -11064,19 +11405,31 @@ var TerminalKeybar = class {
     cancel.textContent = "Cancel";
     const foot = document.createElement("div");
     foot.className = "af-modal-foot";
-    foot.append(cancel, send);
+    const buttons = [cancel, send];
+    if (copy.retry) {
+      const retry = document.createElement("button");
+      retry.type = "button";
+      retry.className = "af-ghost";
+      retry.textContent = copy.retry.label;
+      retry.addEventListener("click", () => {
+        this.closePasteSheet(false);
+        copy.retry?.run();
+      });
+      buttons.unshift(retry);
+    }
+    foot.append(...buttons);
     const card = document.createElement("div");
     card.className = "af-modal-card";
     card.setAttribute("role", "dialog");
     card.setAttribute("aria-modal", "true");
-    card.setAttribute("aria-label", "Paste");
+    card.setAttribute("aria-label", copy.title);
     card.tabIndex = -1;
     card.append(title, body, foot);
     card.addEventListener("click", (event) => event.stopPropagation());
     card.addEventListener("keydown", (event) => {
       if (event.key === "Escape") this.closePasteSheet(false);
       if (event.key === "Tab") {
-        const ring = [area, cancel, send].filter((el2) => !el2.disabled);
+        const ring = [area, ...buttons].filter((el2) => !el2.disabled);
         const at = ring.indexOf(document.activeElement);
         event.preventDefault();
         ring[(at + (event.shiftKey ? -1 : 1) + ring.length) % ring.length]?.focus();
@@ -11094,7 +11447,7 @@ var TerminalKeybar = class {
       this.closePasteSheet(false);
     });
     cancel.addEventListener("click", () => this.closePasteSheet(false));
-    send.addEventListener("click", () => this.closePasteSheet(true));
+    send.addEventListener("click", () => this.closePasteSheet(true, copy.clean));
     this.pasteSheet = backdrop;
     this.pasteSheetArea = area;
     this.pasteSheetGesture = gesture;
@@ -11102,14 +11455,21 @@ var TerminalKeybar = class {
     document.body.append(backdrop);
     area.focus();
   }
-  closePasteSheet(send) {
+  /** Voice input's fallback (#8736): the same sheet, where the phone keyboard's
+   *  own dictation key works without the page needing a microphone or https.
+   *  Opens synchronously, so a tap that calls it also raises the iOS keyboard. */
+  openDictationSheet(copy) {
+    this.openPasteSheet(void 0, copy);
+  }
+  closePasteSheet(send, clean = (text) => text) {
     const area = this.pasteSheetArea;
     this.pasteSheet?.remove();
     this.pasteSheet = void 0;
     this.pasteSheetArea = void 0;
     this.pasteSheetGesture = void 0;
     document.removeEventListener("pointerdown", this.disarmPasteSheetGesture, true);
-    if (send && area?.value) this.sendPaste(area.value);
+    const text = send && area ? clean(area.value) : "";
+    if (text) this.sendPaste(text);
     this.textarea?.focus?.();
   }
   paint() {
@@ -11883,6 +12243,13 @@ var AttachTerminal = class {
   term;
   fit;
   keybar;
+  /** Voice input (#8736) types into this terminal through the Paste key's path. */
+  voiceTarget = {
+    paste: (text) => this.keybar.sendPaste(text),
+    notice: (message) => this.flashNotice(message),
+    focus: () => this.focus(),
+    sheet: (copy) => this.keybar.openDictationSheet(copy)
+  };
   enc = new TextEncoder();
   // Type-ahead: what was typed while the socket was down, replayed on open
   // (#2811). Held here rather than dropped in send().
@@ -12291,6 +12658,7 @@ var AttachTerminal = class {
    *  disconnects the observer, and disposes xterm (freeing its DOM/renderer). */
   dispose() {
     this.stopped = true;
+    voiceInput().release(this.voiceTarget);
     this.keybar.dispose();
     this.releaseMidLine();
     this.pendingInput.clear();
@@ -12785,6 +13153,7 @@ var AttachTerminal = class {
 `);
       this.cb.onStatus("exited");
       this.stopped = true;
+      voiceInput().release(this.voiceTarget);
       this.closeSocket();
     }
   }
@@ -12793,6 +13162,7 @@ var AttachTerminal = class {
       return;
     }
     this.ws = null;
+    voiceInput().release(this.voiceTarget);
     const delay2 = Math.min(BACKOFF_BASE_MS * 2 ** this.retry, BACKOFF_MAX_MS);
     this.cb.onStatus("reconnecting", Date.now() + delay2);
     this.retry += 1;
@@ -14561,12 +14931,12 @@ function addProjectModal(callbacks) {
   });
 }
 function rebindProjectModal(opts) {
-  const { projectLabel: projectLabel2, ...shared } = opts;
+  const { projectLabel: projectLabel2, ...shared2 } = opts;
   return checkoutPathModal({
     title: `Rebind project ${projectLabel2}`,
     confirmLabel: "Rebind",
     hint: "Enter the checkout this project should track now \u2014 an absolute repo path on the daemon host (~ works).",
-    ...shared
+    ...shared2
   });
 }
 function checkoutPathModal(opts) {
@@ -14661,6 +15031,12 @@ function markDeliveredModal(sessionTitle, onConfirm, onCancel) {
     )
   );
   asForm(handle.el.firstElementChild, onConfirm);
+  return handle;
+}
+function voicePrivacyModal(message, onContinue, onCancel) {
+  const { handle, body } = modalChrome({ title: "Voice input", confirmLabel: "Continue", confirmClass: "af-primary", onCancel });
+  body.append(h("p", { class: "af-modal-text" }, message));
+  asForm(handle.el.firstElementChild, onContinue);
   return handle;
 }
 
@@ -15465,7 +15841,7 @@ function synthIdentities(kinds, names) {
   return kinds.map((k, i) => `${k}:${names[i] ?? ""}`);
 }
 function adoptedSynthIdentities(prevIds, ids, nextSynth) {
-  const shared = new Set(prevIds.filter((id) => id !== "" && ids.includes(id)));
+  const shared2 = new Set(prevIds.filter((id) => id !== "" && ids.includes(id)));
   const isNewReal = (id) => id !== "" && !isSynth(id) && !prevIds.includes(id);
   const adopted = /* @__PURE__ */ new Set();
   const fallback = /* @__PURE__ */ new Set();
@@ -15485,7 +15861,7 @@ function adoptedSynthIdentities(prevIds, ids, nextSynth) {
   const gapOfNew = /* @__PURE__ */ new Set();
   let key = "";
   ids.forEach((id, i) => {
-    if (shared.has(id)) {
+    if (shared2.has(id)) {
       key = id;
     } else if (unpaired.has(i)) {
       gapOfNew.add(key);
@@ -15493,7 +15869,7 @@ function adoptedSynthIdentities(prevIds, ids, nextSynth) {
   });
   key = "";
   for (const id of prevIds) {
-    if (shared.has(id)) {
+    if (shared2.has(id)) {
       key = id;
     } else if (vanished.has(id) && !adopted.has(id) && gapOfNew.has(key)) {
       fallback.add(id);
@@ -16265,6 +16641,11 @@ var SplitView = class {
     if (!this.focus()) {
       this.blur();
     }
+  }
+  /** The focused pane's terminal as a voice-input target; null for a web or VS
+   *  Code pane, which has no terminal to type into. */
+  focusedVoiceTarget() {
+    return (this.focusedId ? this.panes.get(this.focusedId)?.term?.voiceTarget : null) ?? null;
   }
   /** Takes the keyboard away from every pane (back to rail nav). */
   blur() {
@@ -17393,6 +17774,7 @@ var SplitView = class {
    *  changed — never on a no-op, so writing the store from it can't loop. */
   report() {
     this.syncFocusedTabId();
+    voiceInput().shown(this.focusedVoiceTarget());
     const display = this.displayTree ?? this.tree;
     const shownTabs = display ? leaves(display).map((l) => l.tab) : [];
     const openTabs = display ? leaves(display).filter((l) => this.panes.get(l.id)?.status === "open").map((l) => l.tab) : [];
@@ -21483,7 +21865,8 @@ var AppShell = class {
       markDelivered: () => this.actions.markDelivered(),
       clearAttention: () => this.actions.clearAttention(),
       closePane: () => this.actions.closePane?.(),
-      fontSizeStep: (delta) => this.actions.stepTerminalFontSize(delta)
+      fontSizeStep: (delta) => this.actions.stepTerminalFontSize(delta),
+      voiceTarget: () => this.actions.voiceTarget?.() ?? null
     });
     this.terminalChrome = chrome;
     this.headTitle = chrome.title;
@@ -21538,6 +21921,7 @@ var AppShell = class {
       [chrome.newTabs, this.header],
       [this.connNotice, this.header],
       [chrome.attention.el, this.header],
+      [chrome.voice, this.header],
       [chrome.retry, this.appControls.panel],
       [chrome.menu.panel, this.appControls.panel]
     ]);
@@ -25044,6 +25428,15 @@ function doRemoveTask(task) {
     });
   }, closeModal));
 }
+setVoicePrivacyPrompt((message) => new Promise((resolve) => {
+  openModal(voicePrivacyModal(message, () => {
+    closeModal();
+    resolve(true);
+  }, () => {
+    closeModal();
+    resolve(false);
+  }));
+}));
 function setTheme(choice) {
   if (store.get().themeChoice === choice) {
     return;
@@ -25116,6 +25509,7 @@ var actions = {
   switchView,
   setConfigValue: applyConfigValue,
   stepTerminalFontSize: (delta) => stepTerminalFontSize(delta),
+  voiceTarget: () => splitView.focusedVoiceTarget(),
   openConfigAssistant: doOpenConfigAssistant,
   openKeys: openKeysOverlay,
   explainConfig: explainConfigValue,
@@ -25594,6 +25988,7 @@ lucide/dist/esm/icons/git-branch.mjs:
 lucide/dist/esm/icons/link.mjs:
 lucide/dist/esm/icons/loader-circle.mjs:
 lucide/dist/esm/icons/menu.mjs:
+lucide/dist/esm/icons/mic.mjs:
 lucide/dist/esm/icons/octagon-x.mjs:
 lucide/dist/esm/icons/panels-top-left.mjs:
 lucide/dist/esm/icons/pencil.mjs:
