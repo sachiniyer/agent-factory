@@ -1215,7 +1215,10 @@ mode = "shadow"
   and skipped; one af cannot verify is skipped too. When both homes leave
   `approval_policy` or `sandbox_mode` unset, Codex derives it from project
   trust, so their `[projects]` trust rows must match as well; if they
-  differ, the candidate can't be verified and is skipped. Values are
+  differ, the candidate can't be verified and is skipped. A session whose
+  launch command sets both itself (`--dangerously-bypass-approvals-and-sandbox`,
+  or `-s`/`--sandbox` with `-a`/`--ask-for-approval`) skips the trust
+  compare. Values are
   compared as digests and never logged, since `mcp_servers` can hold tokens.
 - **A Claude wall is confirmed by Claude's own refusal record.** Claude
   writes no usage reading, so with `confirm_wall = true` a banner alone

@@ -130,3 +130,53 @@ func TestCodexSettingDigest(t *testing.T) {
 		t.Fatal("an unencodable value produced a digest")
 	}
 }
+
+// TestCodexRuntimeDriftKeyProgramFixesRuntime is the #8716 review: when the
+// launch program itself sets both approval and sandbox, trust derives
+// nothing, and the same program runs on either account, so differing trust
+// rows do not make the candidate unverifiable. A program af cannot parse, or
+// one that sets only one of the two, keeps the trust compare.
+func TestCodexRuntimeDriftKeyProgramFixesRuntime(t *testing.T) {
+	base := t.TempDir()
+	src, tgt := filepath.Join(base, "src"), filepath.Join(base, "tgt")
+	writeCodexConfig(t, src, "model = \"gpt-5\"\n[projects.\"/work/repo\"]\ntrust_level = \"trusted\"\n")
+	writeCodexConfig(t, tgt, "model = \"gpt-5\"\n")
+
+	for _, program := range []string{
+		"codex --dangerously-bypass-approvals-and-sandbox",
+		"codex -c check_for_update_on_startup=false --dangerously-bypass-approvals-and-sandbox",
+		"codex --dangerously-bypass-approvals-and-sandbox -c check_for_update_on_startup=false resume abc123",
+		"codex --dangerously-bypass-approvals-and-sandbox resume --last",
+		"CODEX_HOME=/tmp/h codex --dangerously-bypass-approvals-and-sandbox",
+		"codex -s workspace-write -a never",
+		"codex --sandbox read-only --ask-for-approval on-request",
+		"codex --sandbox=danger-full-access --ask-for-approval=never 'fix it'",
+	} {
+		if key, inc := CodexRuntimeDriftKey(src, tgt, program); key != "" || inc {
+			t.Fatalf("program %q: got (%q,%v), want (\"\",false)", program, key, inc)
+		}
+	}
+	for _, program := range []string{
+		"codex",
+		"codex -s workspace-write",
+		"codex -a never",
+		"codex --sandbox=read-only",
+		// A value af does not validate is not a proven setting.
+		"codex -s workspace-write -a sometimes",
+		"codex -s everything -a never",
+		"codex -s workspace-write -a",
+		// Wrappers and -c operands af did not write stay unparseable.
+		"my-wrapper codex --dangerously-bypass-approvals-and-sandbox",
+		"bash -c 'codex --dangerously-bypass-approvals-and-sandbox'",
+		"codex -c 'sandbox_mode=\"read-only\"' --dangerously-bypass-approvals-and-sandbox",
+		// Options inside a subcommand, or a subcommand other than resume,
+		// are grammar af does not model for this question.
+		"codex resume --dangerously-bypass-approvals-and-sandbox",
+		"codex --dangerously-bypass-approvals-and-sandbox exec 'run'",
+		"codex --dangerously-bypass-approvals-and-sandbox login",
+	} {
+		if key, inc := CodexRuntimeDriftKey(src, tgt, program); key != "" || !inc {
+			t.Fatalf("program %q: got (%q,%v), want (\"\",true)", program, key, inc)
+		}
+	}
+}

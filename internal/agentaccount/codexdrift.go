@@ -83,7 +83,7 @@ func CodexRuntimeDriftKey(sourceDir, targetDir, program string) (key string, inc
 	// another -c operand, a mode or profile flag, a wrapper — answers yes,
 	// and sandbox_workspace_write must be compared even when both configs
 	// call it inert (#6902).
-	programNeutral := codexProgramSandboxNeutral(program)
+	programNeutral, programFixesRuntime := codexProgramClass(program)
 	for _, k := range codexRuntimeCompareKeys {
 		// sandbox_workspace_write is only effective under workspace-write.
 		// codexRuntimeSource shape-validates the table only in that mode, and
@@ -144,7 +144,9 @@ func CodexRuntimeDriftKey(sourceDir, targetDir, program string) (key string, inc
 	// that is unverifiable — the candidate is ineligible, never presumed equal.
 	_, sandboxSet := source["sandbox_mode"]
 	_, approvalSet := source["approval_policy"]
-	if !sandboxSet || !approvalSet {
+	// A launch program that itself fixes both settings leaves trust nothing
+	// to derive, and the same program runs on either account (#8716 review).
+	if (!sandboxSet || !approvalSet) && !programFixesRuntime {
 		sd, sOK := codexTrustDigest(sourceDoc)
 		td, tOK := codexTrustDigest(targetDoc)
 		if !sOK || !tOK || sd != td {
