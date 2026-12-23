@@ -21,8 +21,9 @@ import (
 )
 
 // MoveSnapshotFeature is the /v1/health token of an agent-server that serves the
-// sandbox side of a move back to local (#8656): POST /v1/agent/move-snapshot,
-// GET /v1/agent/move-bundle, and include_ignored on /v1/agent/workspace-facts.
+// sandbox side of a move back to local (#8656): POST /v1/agent/move-stop,
+// POST /v1/agent/move-snapshot, GET /v1/agent/move-bundle, and include_ignored
+// on /v1/agent/workspace-facts.
 // Its absence tells an older agent-server apart from one that failed.
 const MoveSnapshotFeature = "move-snapshot"
 
@@ -327,6 +328,36 @@ func (i *Instance) RemoteMoveFacts() (WorkspaceFacts, error) {
 		return WorkspaceFacts{}, err
 	}
 	return rc.moveFacts()
+}
+
+// MoveAgentStopper is the agent-server side of POST /v1/agent/move-stop.
+type MoveAgentStopper interface {
+	StopAgentForMove() error
+}
+
+// StopAgentForMove stops this workspace's agent for a move back to local — the
+// relaunch's confirmed stop, serialized with relaunches — and keeps serving:
+// unlike the archive's stop, the server stays up for the snapshot, the
+// rechecks and, on a rollback, the relaunch. A daemon that dies after it hands
+// the row to the move's recovery, which relaunches this agent in place (the
+// Lost restore) or, once the move committed, reaps the sandbox.
+func (s *localAgentServer) StopAgentForMove() error {
+	s.agentOpMu.Lock()
+	defer s.agentOpMu.Unlock()
+	return s.inst.StopAgentForMove()
+}
+
+// StopRemoteAgentForMove stops a sandbox session's agent for a move back to
+// local, keeping its agent-server up (POST /v1/agent/move-stop).
+func (i *Instance) StopRemoteAgentForMove() error {
+	rc, err := i.moveRemoteClient()
+	if err != nil {
+		return err
+	}
+	if err := rc.moveSnapshotSupported(); err != nil {
+		return err
+	}
+	return rc.call("/v1/agent/move-stop", struct{}{}, nil)
 }
 
 // RemoteMoveSnapshot snapshots this sandbox session's workspace — its agent
