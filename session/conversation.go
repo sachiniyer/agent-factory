@@ -521,14 +521,6 @@ func planReplacementConversation(program string) (string, AgentConversationData)
 	return planLaunchConversation("", program)
 }
 
-func prepareResumeConversation(i *Instance, program string) string {
-	// A start-on-id decline is the launch to make, as the launch paths take it.
-	if rewritten, ok, decline := prepareExactResumeConversation(i, program); ok || decline.startsOnRecorded {
-		return rewritten
-	}
-	return program
-}
-
 // prepareExactResumeConversation rewrites program to resume this session's own
 // recorded conversation, or refuses: a recorded Codex id that is missing,
 // provably stale (a newer top-level rollout for the same working directory
@@ -547,6 +539,11 @@ func prepareExactResumeConversation(i *Instance, program string) (string, bool, 
 	conv := i.resumableConversation()
 	if !conv.HasID() {
 		return program, false, resumeDecline{}
+	}
+	if conv.Agent == tmux.ProgramClaude && conv.CaptureKind == ConversationCaptureClaudeHook {
+		// Claude reported this id from the pane, so a selector the command
+		// was created with names the conversation the pane left (#8670).
+		program = tmux.ClaudeProgramWithoutConversationSelector(program)
 	}
 	rewritten, ok := tmux.ResumeProgramWithConversationID(program, conv.Agent, conv.ID)
 	if !ok {

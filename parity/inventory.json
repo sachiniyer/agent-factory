@@ -507,7 +507,7 @@
         "pointer": "commands/docs_gen.go:29 (hidden); commands/docs_gen.go:61 (--plugin-root); commands/agentservercmd.go:34; commands/legacy_tmuxguardcmd.go"
       },
       "verdict": "deliberate",
-      "notes": "af gen-docs is Hidden:true (CI docs generation). af agent-server is daemon-consumed plumbing — its own Long says it 'exists to be consumed by a daemon rather than opened by a person' — and af --daemon is a hidden flag. af hook-guard-tmux is also hidden: #2608 retains the removed command name only as an exit-0 compatibility tombstone for already-running pre-#2563 Codex hooks; it performs no guard or user operation. af ssh-relay is hidden for the same class of reason (#3086): it is the stdio↔TCP relay af composes into its OWN ssh invocations as a ProxyCommand, so every step of a remote session dials the one address the session was pinned to. Its stdout IS the ssh transport stream while it runs, so it is af talking to af and not something a person invokes — running it by hand does nothing useful. af internal git-credential and af internal gh-shim are hidden for the same reason (#5571 W7.8): git runs the first as the credential helper a sandbox workspace's repo-local config names, and the gh shim on the session's PATH runs the second; each asks the daemon for the session's own push credential over its own callback, so no person invokes them. None are user capabilities. af gen-docs --plugin-root (#2172) regenerates the committed per-agent plugin artifacts from the canonical af usage text; like the rest of gen-docs it is build tooling, run by scripts/gen-docs.sh and the CI drift gate. The TUI and web will deliberately never expose these internals — regenerating a repo's committed build artifacts and legacy hook compatibility are not things either surface should offer — so this is a recorded decision, not a parity gap to re-report."
+      "notes": "af gen-docs is Hidden:true (CI docs generation). af agent-server is daemon-consumed plumbing — its own Long says it 'exists to be consumed by a daemon rather than opened by a person' — and af --daemon is a hidden flag. af hook-guard-tmux is also hidden: #2608 retains the removed command name only as an exit-0 compatibility tombstone for already-running pre-#2563 Codex hooks; it performs no guard or user operation. af ssh-relay is hidden for the same class of reason (#3086): it is the stdio↔TCP relay af composes into its OWN ssh invocations as a ProxyCommand, so every step of a remote session dials the one address the session was pinned to. Its stdout IS the ssh transport stream while it runs, so it is af talking to af and not something a person invokes — running it by hand does nothing useful. af internal git-credential and af internal gh-shim are hidden for the same reason (#5571 W7.8): git runs the first as the credential helper a sandbox workspace's repo-local config names, and the gh shim on the session's PATH runs the second; each asks the daemon for the session's own push credential over its own callback, so no person invokes them. af internal claude-session-start is hidden for the same reason (#8670): Claude Code runs it as the SessionStart hook in the plugin af passes an agent tab, so af follows the conversation that tab's Claude is on; no person invokes it. None are user capabilities. af gen-docs --plugin-root (#2172) regenerates the committed per-agent plugin artifacts from the canonical af usage text; like the rest of gen-docs it is build tooling, run by scripts/gen-docs.sh and the CI drift gate. The TUI and web will deliberately never expose these internals — regenerating a repo's committed build artifacts and legacy hook compatibility are not things either surface should offer — so this is a recorded decision, not a parity gap to re-report."
     },
     {
       "id": "task.path-validate",
@@ -864,6 +864,25 @@
       "notes": "The TUI half is CLOSED: the naming form has a backend field (ctrl+r) whose list is the daemon's ListBackends catalog — the same RPC the web picker reads, reached through apiclient.ListBackends — and the choice rides sessionStartRequest.Backend to CreateSessionRequest.Backend, the field `af sessions create --backend` fills. It is a control and not merely a reachable field: the picker offers exactly the backends the daemon named (no enum in app/), refuses an `unavailable`/`unknown` row with the daemon's own reason rather than promising it, and its 'repo default' row sends NO backend so the repo config still decides. The hint sheds below ~93 columns (ui/menu.go hintDropOrder); the help overlay names the field at every width. The web cell was `partial` rather than `yes` for one reason: nobody had shown a WORKING remote session created over the browser's request path — #1968 watched provisioning succeed and the session then time out waiting for its program, cause unresolved. That evidence now exists and is executable: TestWebCreateSessionOnHookBackend (integration/web_remote_hook_test.go) POSTs the modal's verbatim body — title_base/repo_path/program/prompt/backend='hook' — to /v1/CreateSession against a repo carrying remote_hooks but NO backend key (so the field, not repo config, does the routing), watches launch_cmd's agent-server come up and the daemon's readiness wait complete over the remote pane, attaches /v1/sessions/{id}/stream and reads typed input echoed back, then observes KillSession -> MsgExit -> delete_cmd reaping. Green on a PR Validation probe. The browser-level run DID reproduce the class of failure #1968 saw, with two root causes found and handled: (1) a remote session whose program_overrides point at a non-agent binary can never satisfy readiness — resolvedAgentLocked has no remote tmux binding, falls back to the config name, and demands a glyph the override never prints; filed as #5108, worked around in the fixture by having the fake agent emit `❯` like every integration fixture; (2) the settled projection dropped Worktree.RepoPath for sandbox backends, so the web rail scoped the remote row out of every project and cleared its selection — invisible sessions, the actual #1933 symptom; fixed in session/instance_data.go. The web-driver selftest then covers the seams the wire-level test cannot see — the modal actually SENDING the picked backend and the row staying visible/attachable — by submitting + New with hook selected and attaching the remote session through the browser UI. See docs/dev/surface-parity.md 'reachable != user-settable'."
     },
     {
+      "id": "session.create.default_backend",
+      "title": "See which backend a new session gets by default and why, and set that default (default_backend)",
+      "tui": {
+        "status": "yes",
+        "pointer": "app/backend_picker.go backendChoicesFrom labels the default row 'Default (<backend> · <ListBackends.default_source>)' and shows default_note on choosing it; the key is set in the `,` config editor (ui/config_target.go applyingConfigSet)"
+      },
+      "web": {
+        "status": "yes",
+        "pointer": "web/src/backends.ts backendChoices labels the default row from default/default_source and carries default_note as its notice; the key is set through SetConfigValue (web/src/api.ts)"
+      },
+      "cli": {
+        "status": "yes",
+        "pointer": "api/sessions_backends.go `af sessions backends` prints default/default_source/default_note; api/sessionsremote.go routedCreateSession prints the create's backend_note; commands/configcmd.go `af config set [--project] default_backend`"
+      },
+      "verdict": "parity",
+      "issue": "#5571",
+      "notes": "W10.6, explicit only (owner decision 2026-12-23). One resolver, session.resolveBackendKind in the daemon: --host/--backend, then the repo's checked-in backend when set, then default_backend (personal project over global), then local. ListBackends reports the effective default with default_source and default_note, and CreateSession returns backend_note when the repo's backend overrode the user's default. Per-project values are CLI-only, like every personal project write (see config.write-project). Task-started creates ignore the key."
+    },
+    {
       "id": "session.create.opt.host",
       "title": "Choose which listed host (global `hosts`) the session runs on, per session",
       "tui": {
@@ -1084,6 +1103,23 @@
       "verdict": "parity",
       "issue": "#1934",
       "notes": "Closed across all three surfaces. #1934 promoted ResumeFromLimit into the public catalog and added the web Retry action; `af sessions retry-limit <title>` closes the remaining CLI half using the same daemon controlServer and Manager.resumeFromLimit action. The CLI follows the established repo-scoped title contract and leaves stable-id addressing to the all-project web client (wire.id-addressing). Every surface therefore shares the daemon-owned respawn, pending-prompt delivery, and durable liveness transition instead of implementing recovery client-side."
+    },
+    {
+      "id": "session.handoff.backend",
+      "title": "Move a session to another backend (local to a provision_cmd hook sandbox and back), keeping its row",
+      "tui": {
+        "status": "no"
+      },
+      "web": {
+        "status": "no"
+      },
+      "cli": {
+        "status": "yes",
+        "pointer": "api/sessions_handoff.go handoffBackend — `af sessions handoff <title> --backend hook` -> daemon.HandoffSession -> the version-bound HandoffSessionBackend method"
+      },
+      "verdict": "real-gap",
+      "issue": "#8656",
+      "notes": "Staged by the approved split on #8656. The CLI sets backend (`af sessions handoff --backend hook`, PR 2b) for the daemon's move (local → hook, fresh conversation). The TUI and web backend choice is a tracked gap, PR 7, sent only after hook → local (PR 5) has merged."
     },
     {
       "id": "session.handoff-delivery-confirm",
@@ -1902,7 +1938,7 @@
       },
       "verdict": "parity",
       "issue": "#6753",
-      "notes": "The web's Proposal modal (the session Actions menu) and the TUI's proposal picker (`p`, #8449 TP-8, owner decision 2026-12-17) start a proposal, attach the session to an existing one over ListProposals, or detach it — the same daemon routes the CLI verbs call, so the surfaces cannot disagree (#6753 closed the step-2b web gap). PullProposalChanges and CheckpointProposal stay off both UIs on purpose: they are the agent's cursor verbs (`af proposal changes|checkpoint` run inside the session), and the agent reads the user's edits itself with `af proposal changes`. The web and the TUI address the project by session_id for every proposal route they call (field_coverage). goals.md's non-goal ('The TUI does not get an editor') scopes out editing docs, not these verbs: the TUI starts, attaches and detaches, and the docs are edited by agents and through the web. The web's and the TUI's start/attach opt into daemon delivery of the rules contract (deliver_rules, #6755): the daemon pastes Rules() into the agent's pane once, only into a pane that can take it, so both surfaces leave the agent briefed — the CLI instead prints the rules field for the agent to read."
+      "notes": "The web's Proposal modal (the session Actions menu) and the TUI's proposal picker (`p`, #8449 TP-8, owner decision 2026-12-17) start a proposal, attach the session to an existing one over ListProposals, or detach it — the same daemon routes the CLI verbs call, so the surfaces cannot disagree (#6753 closed the step-2b web gap). PullProposalChanges and CheckpointProposal stay off both UIs on purpose: they are the agent's cursor verbs (`af proposal changes|checkpoint` run inside the session), and the agent reads the user's edits itself with `af proposal changes`. The web and the TUI address the project by session_id for every proposal route they call (field_coverage). goals.md's non-goal ('The TUI does not get an editor') scopes out editing docs, not these verbs: the TUI starts, attaches and detaches, and the docs are edited by agents and through the web. The web's and the TUI's start/attach opt into daemon delivery of the rules contract (deliver_rules, #6755): the daemon pastes Rules() into the agent's pane once, only into a pane that can take it, so both surfaces leave the agent briefed — the CLI instead prints the rules field for the agent to read. An off-box session's own af reaches AttachProposal, DetachProposal, ReadProposalDoc, PullProposalChanges and CheckpointProposal through its sandbox callback credential, bound to that session (#8654): AttachProposal and CheckpointProposal take working_copy (and the checkpoint docs) for the in-sandbox working copy, which only that af keeps, so the web and the TUI never send them."
     },
     {
       "id": "proposal.docs",
@@ -2023,19 +2059,19 @@
       "title": "Review a session's answered questions",
       "tui": {
         "status": "yes",
-        "pointer": "I (keys.KeyAnsweredQuestions, [keys] answered_questions) on the selected session opens ui/overlay/answeredOverlay.go, 'Answered questions (N)': one line per question newest first, enter expands the question, the chosen labels and free text, who answered and when (app/handle_answered_questions.go → POST /v1/ListQuestions with from, since, limit, order newest)"
+        "pointer": "I (keys.KeyAnsweredQuestions, [keys] answered_questions) on the selected session opens ui/overlay/answeredOverlay.go, 'Answered questions (N)': one line per question newest first, enter expands the question, the chosen labels and free text, who answered and when (app/handle_answered_questions.go → POST /v1/ListQuestions with from_session_id, from, since, limit, order newest)"
       },
       "web": {
         "status": "yes",
-        "pointer": "web/src/answered_sync.ts + web/src/question_card.ts: a collapsed 'Answered questions (N)' <details> in the selected session's question panel, hidden at zero (web/src/questions.ts listAnsweredQuestions → POST /v1/ListQuestions with from, since, limit, order newest)"
+        "pointer": "web/src/answered_sync.ts + web/src/question_card.ts: a collapsed 'Answered questions (N)' <details> in the selected session's question panel, hidden at zero (web/src/questions.ts listAnsweredQuestions → POST /v1/ListQuestions with from_session_id, from, since, limit, order newest)"
       },
       "cli": {
         "status": "yes",
-        "pointer": "api/ask.go askListCmd --state answered --from <session> --since <created_at> --limit <n> --newest → POST /v1/ListQuestions (daemon/ask.go boundQuestionList)"
+        "pointer": "api/ask.go askListCmd --state answered --from-session <id> --from <session> --since <created_at> --limit <n> --newest → POST /v1/ListQuestions (daemon/ask.go boundQuestionList)"
       },
       "verdict": "parity",
       "issue": "#8448",
-      "notes": "Owner decision 2026-12-17: view per session, retention forever (mail/ask.go keepForQuestion keeps a structured question and its settling answer through compaction). A stored question records only the asker's title, and a killed session's title can be reused, so every surface passes the session's own created_at as since: questions an earlier holder of the title asked are older than the session and drop out."
+      "notes": "Owner decision 2026-12-17: view per session, retention forever (mail/ask.go keepForQuestion keeps a structured question and its settling answer through compaction). #8668: a question records its asker's session id (mail.QuestionPayload.from_session_id) and every surface reads by it, so the history follows a session renamed to free its title and never shows on a later holder of the title. A question stored before that records only the title, so every surface also passes the title as from and the session's own created_at as since: such questions an earlier holder of the title asked are older than the session and drop out."
     }
   ],
   "ledger": {
@@ -2078,6 +2114,7 @@
       "af hook-guard-tmux": "meta.internal",
       "af internal git-credential": "meta.internal",
       "af internal gh-shim": "meta.internal",
+      "af internal claude-session-start": "meta.internal",
       "af keys": "meta.discovery",
       "af projects add": "project.add",
       "af projects delete": "project.delete",
@@ -2442,6 +2479,7 @@
       "af internal git-credential --session-dir": "meta.internal",
       "af internal gh-shim --help": "meta.internal",
       "af internal gh-shim --session-dir": "meta.internal",
+      "af internal claude-session-start --help": "meta.internal",
       "af keys --help": "meta.discovery",
       "af keys --json": "cli.json-envelope",
       "af projects --help": "meta.discovery",
@@ -2482,6 +2520,7 @@
       "af sessions --help": "meta.discovery",
       "af sessions --json": "cli.json-envelope",
       "af sessions --repo": "project.switch",
+      "af sessions archive --force": "session.archive",
       "af sessions archive --help": "meta.discovery",
       "af sessions archive --push": "session.archive",
       "af sessions archive --self": "session.archive",
@@ -2503,6 +2542,7 @@
       "af sessions create --report-to": "session.create.opt.report_to",
       "af sessions get --help": "meta.discovery",
       "af sessions handoff --account": "session.handoff",
+      "af sessions handoff --backend": "session.handoff.backend",
       "af sessions handoff --brief": "session.handoff",
       "af sessions handoff --help": "meta.discovery",
       "af sessions handoff --to": "session.handoff",
@@ -2699,6 +2739,7 @@
       "af ask list --all": "ask.answer",
       "af ask list --state": "ask.answer",
       "af ask list --from": "ask.history",
+      "af ask list --from-session": "ask.history",
       "af ask list --since": "ask.history",
       "af ask list --limit": "ask.history",
       "af ask list --newest": "ask.history",
@@ -2855,9 +2896,6 @@
           "force_remote": {
             "ok": "Compatibility-only wire selector; the TUI uses the creation form backend field instead (#4017)."
           },
-          "validate_first": {
-            "ok": "Opt-in for clients that cannot run the host-owned create checks themselves (the remote CLI). The TUI validates account and preflight client-side on the daemon's own host, so it does not ask the daemon to repeat them (#5744)."
-          },
           "title_base": {
             "ok": "The naming form refuses a colliding title before submit (git.TitlesCollide mirrors the daemon's rule, #936) and keeps the user editing — an interactive surface surfaces the conflict rather than silently creating '<title>-2', so it sends exact `title` like the CLI. sessionStartRequest.TitleBase was declared and forwarded but never populated, so the wire key was always empty and the audit read the forward as a reach; the dead field was removed so this absence is a real non-send. See session.create.opt.title."
           }
@@ -2867,6 +2905,9 @@
         "tui": {
           "push": {
             "ok": "Opt-in: the default archive preserves the workspace and publishes nothing (W8.5); publishing the branch before the sandbox is reaped is an explicit CLI choice (`sessions archive --push`). The TUI and web archive actions take the default until the restore half (W8.6) makes the pushed path a pickable choice."
+          },
+          "force": {
+            "ok": "An override, not a choice (#8654): the TUI shows the refusal that names a sandbox's uncheckpointed proposal files and never drops them; dropping them anyway is the explicit CLI `sessions archive --force`."
           }
         }
       },
@@ -2874,6 +2915,11 @@
         "cli": {
           "deliver_rules": {
             "ok": "Web-only (#6755). `af proposal attach` runs INSIDE the agent's pane and prints the rules to its stdout — that print IS the delivery, so asking the daemon to also paste them would brief the agent twice. The web's attach never runs af in the pane, so it sets the flag and the daemon owes the delivery instead."
+          }
+        },
+        "tui": {
+          "working_copy": {
+            "ok": "Sandbox-only (#8654). It marks the in-sandbox af that keeps a working copy of the docs, and a sandbox credential's attach is refused without it. This surface attaches a session whose agent opens the store's docs directly, so it never keeps a working copy."
           }
         }
       },
@@ -3270,6 +3316,9 @@
           }
         },
         "tui": {
+          "backend": {
+            "gap": "session.handoff.backend"
+          },
           "brief": {
             "ok": "Deliberate. The TUI handoff is pick-agent-then-confirm; the mission defaults to the session's stored prompt, which the TUI can now set at create time (session.create.opt.prompt, shipped in #2075) and change any time via send-prompt. Putting a free-text field inside a confirmation dialog is a different interaction from a form field, and the confirm is deliberately one decision. `af sessions handoff --brief` is the surface for overriding the mission inline."
           }
@@ -3484,14 +3533,14 @@
         },
         "force_remote": {
           "ok": "The web reaches the hook backend explicitly via backend='hook' — its picker never emits force_remote, and the explicit backend wins over the legacy selector (session/instance_factory.go). Same reason the CLI's force_remote cell is `ok`."
-        },
-        "validate_first": {
-          "ok": "Opt-in used by the remote CLI, which cannot run the host-owned account and preflight checks itself; the web's pickers offer only accounts and backends the daemon already reported, so it does not need the daemon to repeat them (#5744)."
         }
       },
       "ArchiveSession": {
         "push": {
           "ok": "Opt-in: the default archive preserves the workspace and publishes nothing (W8.5); publishing the branch before the sandbox is reaped is an explicit CLI choice (`sessions archive --push`). The TUI and web archive actions take the default until the restore half (W8.6) makes the pushed path a pickable choice."
+        },
+        "force": {
+          "ok": "An override, not a choice (#8654): an archive that removes a sandbox refuses while its proposal working copy holds uncheckpointed text, and every surface shows that refusal with the files it names. Dropping the text anyway is the explicit CLI `sessions archive --force`; the TUI and web archive actions never drop it, so their user checkpoints in the session first."
         }
       },
       "CreateTab": {
@@ -3658,6 +3707,11 @@
       "StartProposal": {
         "docs": {
           "ok": "The web start form takes only the slug: the daemon's empty docs IS the CLI's no-flag default (the full built-in template set), and no route serves the template enum for a picker to offer subsets — hardcoding a doc list in the client is exactly the drift the enum derivations exist to prevent."
+        }
+      },
+      "AttachProposal": {
+        "working_copy": {
+          "ok": "Sandbox-only (#8654). It marks the in-sandbox af that keeps a working copy of the docs, and a sandbox credential's attach is refused without it. This surface attaches a session whose agent opens the store's docs directly, so it never keeps a working copy."
         }
       }
     }

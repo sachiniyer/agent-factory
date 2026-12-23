@@ -697,10 +697,10 @@ List open questions asked of you (or by you)
 
 List questions the caller asked or must answer, oldest first, with the asking session in "from". Outside an af session that is every question to human in this project; --all spans every project (human only). --state picks open (the default), answered, or all.
 
---from keeps the questions one session asked, and --since keeps those asked at or after an RFC 3339 time. A killed session's title can be reused, so pass the session's own created_at as --since to see only its history. --limit keeps the newest n, and --newest prints newest first.
+--from keeps the questions one session asked, by title, and --since keeps those asked at or after an RFC 3339 time. --from-session keeps the questions one session asked, by its id: a question records its asker's id, so this finds them after the session is renamed, and never those of an earlier or later session with the same title. A question stored before af recorded the id is matched by --from and --since instead, so for one session's whole history pass all three, with the session's own created_at as --since. --limit keeps the newest n, and --newest prints newest first.
 
 ```
-af ask list [--all] [--state open|answered|all] [--from <session>] [--since <time>] [--limit <n>] [--newest] [flags]
+af ask list [--all] [--state open|answered|all] [--from <session>] [--from-session <id>] [--since <time>] [--limit <n>] [--newest] [flags]
 ```
 
 **Flags**
@@ -709,6 +709,7 @@ af ask list [--all] [--state open|answered|all] [--from <session>] [--since <tim
 |------|------|-------------|
 | `--all` |  | List across every project instead of only the current one (human only) |
 | `--from` | `string` | Only questions this session (title) asked |
+| `--from-session` | `string` | Only questions this session (id) asked; questions stored before ids were recorded match --from and --since |
 | `--limit` | `int` | Keep only the newest n questions (0 keeps all) (default `0`) |
 | `--newest` |  | Print newest first instead of oldest first |
 | `--since` | `string` | Only questions asked at or after this RFC 3339 time |
@@ -1305,6 +1306,9 @@ Settable keys:
   sandbox.push_credentials   true | false  (let sessions on the sandbox.ssh target push and run gh as you; global-only)
   hosts                      compact JSON object of host name to {host,user,port,identity_file,workspace_root,host_key_verification,use_ssh_config,push_credentials} (global-only)
   default_host               name of the listed host used when a session does not pick one (global-only)
+  default_backend            local | docker | ssh | sandbox | hook, or "" for local: where a session runs when
+                             the create names no backend and the repo sets no backend. Explicit only; an
+                             unusable value fails the create. Tasks never follow it. Also per project (--project).
 
 Legacy CLI aliases listen_addr, preview_listen_addr, editor_origin_ports,
 require_token, require_loopback_token, allow_unauthenticated_network,
@@ -1322,7 +1326,7 @@ With --project <id-or-path> the value is written to a registered project's
 machine-local config instead of the global file, as a personal override that
 beats the checked-in in-repo value on this machine and is never committed. Only
 the preference keys the manifest admits per project are accepted there
-(default_program, program_overrides, program_overrides.<agent>, default_accounts, default_accounts.<agent>, branch_prefix, on_archive_command, limit_account_candidates, account_handoff, account_handoff.<leaf>, hook_credentials, hook_credentials.agent, hook_credentials.push, hook_credentials.push_token_file, hook_credentials.push_token_command); a global-only key
+(default_program, program_overrides, program_overrides.<agent>, default_accounts, default_accounts.<agent>, branch_prefix, on_archive_command, default_backend, limit_account_candidates, account_handoff, account_handoff.<leaf>, hook_credentials, hook_credentials.agent, hook_credentials.push, hook_credentials.push_token_file, hook_credentials.push_token_command); a global-only key
 is rejected with the location it actually belongs to. One caveat: a
 per-project branch_prefix is accepted and stored but ignored for now — the
 global prefix applies to every project until #4539 lands the real feature.
@@ -2450,6 +2454,8 @@ A proposal is a folder of markdown docs that belongs to the project. The user an
 
 Commands that need a session use the calling af session, or --session <title>. The others follow the shared project contract: --repo names a project, otherwise the current directory's project is used.
 
+In a sandbox session, attach, detach, changes and checkpoint keep a working copy of the proposal in the session directory, outside the workspace, and send only changed docs to the daemon over the session's callback. checkpoint merges each doc with others' edits, and an edited doc in the working copy is never replaced. The other verbs need the daemon's machine.
+
 ```
 af proposal
 ```
@@ -2509,7 +2515,7 @@ af proposal add-doc <slug> <name> [flags]
 
 Attach this session to a proposal and print the rules
 
-Attach the session to an existing proposal and print the rules. A session holds one proposal at a time, so this detaches it from any other. With no slug, print the current proposal and the rules again. The session gets a Proposal tab when it has none, and "tab" names it.
+Attach the session to an existing proposal and print the rules. A session holds one proposal at a time, so this detaches it from any other. With no slug, print the current proposal and the rules again. The session gets a Proposal tab when it has none, and "tab" names it. In a sandbox session, "path" is the working copy in the session directory; a doc there that has uncheckpointed edits is kept, and "kept" lists it.
 
 ```
 af proposal attach [<slug>] [flags]
@@ -2551,7 +2557,7 @@ af proposal cat <slug> <doc>
 
 Print what others changed since this session's cursor, then move the cursor
 
-Print every edit to this session's proposal since its cursor that the session did not checkpoint itself — edits by the user, by other editors, and by other sessions — then move the cursor. An empty edits array means nobody else changed the proposal.
+Print every edit to this session's proposal since its cursor that the session did not checkpoint itself — edits by the user, by other editors, and by other sessions — then move the cursor. An empty edits array means nobody else changed the proposal. In a sandbox session the edits are also pulled into the working copy, except into a doc with uncheckpointed edits: "kept" lists those, and the next checkpoint merges them.
 
 ```
 af proposal changes [flags]
@@ -2576,7 +2582,7 @@ af proposal changes [flags]
 
 Commit this session's edits to its proposal and move its cursor
 
-Commit the uncommitted edits in this session's proposal as the session's own, so "af proposal changes" does not show them back to it. The cursor does not move past edits by others that changes has not shown yet; unseen counts them.
+Commit the uncommitted edits in this session's proposal as the session's own, so "af proposal changes" does not show them back to it. The cursor does not move past edits by others that changes has not shown yet; unseen counts them. In a sandbox session it sends each doc edited in the working copy, and "docs" says what happened to each: saved, merged, or not committed (conflict, removed, unresolved). A conflict leaves both versions in the doc between af's marker lines and exits non-zero. A file there that is not a doc of the proposal is not sent, and "untracked" names it.
 
 ```
 af proposal checkpoint [flags]
@@ -2892,7 +2898,14 @@ archived and the agent resumes its conversation; nothing is cloned, pushed or
 re-hooked. A session run under a synced account starts a fresh conversation
 on that restore instead, since that account directory is removed on archive.
 If the host proves the workspace gone, restore re-provisions onto the
-recorded branch or fails. In-place (--here) sessions cannot be archived because af does not own
+recorded branch or fails.
+
+An archive that removes the sandbox (--push, or any docker or hook archive)
+first asks it which files of the session's proposal working copy were never
+checkpointed, and refuses while there are any, naming them: run af proposal
+checkpoint in the session, or pass --force to drop them. A sandbox whose af
+predates the check, or that cannot be asked, archives as before. The agent keeps
+running until the teardown, so stop it first if it is still editing the proposal. In-place (--here) sessions cannot be archived because af does not own
 their worktree.
 
 On success the output is the archived session's record — the same JSON
@@ -2907,6 +2920,7 @@ af sessions archive [title] [flags]
 
 | Flag | Type | Description |
 |------|------|-------------|
+| `--force` |  | Archive even though it drops proposal edits a sandbox session never checkpointed; without it such an archive is refused and names them |
 | `--push` |  | Push an ssh/sandbox session's branch to origin before archiving. Without it nothing is published: the agent stops and the workspace stays on its host (docker and hook sessions always push) |
 | `--self` |  | Archive the current session (resolved via whoami); use from inside a session when your work is done |
 
@@ -2997,10 +3011,15 @@ preconditions against the project's config and answers one of three things:
 "unknown" is deliberately not folded into either of the other two: reporting an
 unchecked backend as available is a promise nobody verified.
 
-"default" is the backend a create with no --backend resolves to here. It is
-EMPTY when the project's 'backend' config key names something unrecognized, or
-its effective configuration cannot be resolved — such a create fails rather
-than quietly running local, and "default_reason" names the cause.
+"default" is the backend a create with no --backend resolves to here: the
+repo's checked-in 'backend' when it sets one, then your default_backend setting
+(personal project, then global), then local. "default_source" says which of
+those chose it, and "default_note" is set when the repo's 'backend' overrides a
+default_backend you set. "default" is EMPTY when the project's 'backend' config
+key names something unrecognized, its effective configuration cannot be
+resolved, or default_backend names a backend this project cannot use — such a
+create fails rather than quietly running local, and "default_reason" names the
+cause and the key to fix.
 
 The reasons are the same text a create prints when it refuses, because both come
 from the same precondition checks.
@@ -3055,7 +3074,7 @@ af sessions create [title] [flags]
 | Flag | Type | Description |
 |------|------|-------------|
 | `--account` | `string` | Credential account `name` to run the agent as (register it with af accounts add; defaults to this project's default_accounts entry for the agent, else the ambient identity) |
-| `--backend` | `string` | Runtime to run the session on (one of: local, docker, ssh, sandbox, hook; defaults to the repo's backend config, or local). docker runs the session in a container (set docker.image in the repo config); ssh runs it on a remote host (set ssh.host in the repo config). Run "af sessions backends" for which of these this project can actually use, and why not |
+| `--backend` | `string` | Runtime to run the session on (one of: local, docker, ssh, sandbox, hook; defaults to the repo's backend config, then your default_backend setting, then local). docker runs the session in a container (set docker.image in the repo config); ssh runs it on a remote host (set ssh.host in the repo config). Run "af sessions backends" for which of these this project can actually use, and why not |
 | `--here` |  | Run in the repo's existing working tree at its current branch (no new worktree/branch; kill preserves both) |
 | `--host` | `string` | Listed host to run the session on, by name from the global host list (af config set hosts …); implies --backend ssh. Run "af sessions backends" to see each host and whether it is usable |
 | `--in-place` |  | Alias for --here |
@@ -3169,10 +3188,27 @@ agent in the same workspace and resolves the new agent's program on its own host
 A cross-agent --to on an account-scoped sandbox session, and any handoff on
 docker or hook sessions, cannot be handed off yet.
 
+--backend hook moves a local session to a provision_cmd hook sandbox, keeping
+its title, mailbox, parent, account and branch. It changes one thing, so it
+cannot be combined with --to or --account. The agent must be idle; it is
+stopped, and it starts fresh in the sandbox with a brief (--brief, or the
+session's stored prompt), because its conversation does not move yet.
+Committed work and uncommitted and untracked files move and are verified on
+arrival; files git ignores (.env, node_modules) do not. The old local worktree
+is kept, moved aside under <worktree root>/.af-moved/ and detached, and the
+output's left_behind names it. A move takes minutes. If it fails, the session
+goes on where it was. If the sandbox cannot be confirmed gone after a failure,
+the move is held: no agent runs until a retry confirms it gone, and
+'af sessions kill' still works; a held move exits non-zero. Ctrl-C while it
+waits stops only the waiting: the move goes on in the daemon, and
+'af sessions get' shows where it is. Moving back to local is not available yet.
+See docs/backends.md for the limits.
+
 Examples:
   af sessions handoff fix-auth --account personal
   af sessions handoff fix-auth --to claude
   af sessions handoff fix-auth --to gemini --brief "finish the retry test, skip the docs"
+  af sessions handoff fix-auth --backend hook
 
 ```
 af sessions handoff <title> [flags]
@@ -3183,6 +3219,7 @@ af sessions handoff <title> [flags]
 | Flag | Type | Description |
 |------|------|-------------|
 | `--account` | `string` | Registered target account; omit --to to keep the same agent |
+| `--backend` | `string` | Move the session to another backend: hook (a provision_cmd sandbox); not with --to or --account |
 | `--brief` | `string` | Mission for the incoming agent, replacing the session's stored prompt |
 | `--to` | `string` | Agent to hand the session off to (one of claude, codex, aider, gemini, amp, opencode, devin) |
 
@@ -3259,6 +3296,8 @@ List sessions in the current project.
 Scope follows the shared project-context contract: --repo names a project, otherwise the current directory's project is used, and --all spans every project. Run from outside a git repository with no --repo, there is no project context and every project's sessions are listed — one stderr line says so, so an empty list cannot be misread as an empty fleet. An empty list scoped by the current directory likewise prints one stderr line naming that project. Under --json neither line is printed. Lifecycle, age, and limit filters compose and are applied by the daemon before transfer. With no filter flags, the complete list and its existing order are unchanged.
 
 Every row names its own integers. liveness_name is the one --status matches, and it round-trips exactly; status_name only names the legacy status integer and is not a filter value. tabs[].kind_name uses the tab_kinds[].kind words.
+
+A remote session whose agent-server has stopped answering keeps its last-known liveness and also carries unreachable.since (its first unanswered probe) and unreachable.error. unreachable_confirmed_at is set once the outage outlasts the daemon's retries and the session's report_to has been mailed about it.
 
 ```
 af sessions list [flags]
@@ -3435,9 +3474,30 @@ unpushed would be destroyed. If that push fails, or if af cannot tell whether
 the sandbox is gone or merely unreachable, the restore REFUSES and the session
 stays recoverable.
 
---force-reap replaces the sandbox anyway, skipping the relaunch and the push.
-It discards whatever that sandbox has not pushed, so it is for a sandbox you
-know is expendable. It applies to this one session and this one command; there
+A hook session whose agent-server has stopped answering, whether it is still
+marked live (its row carries unreachable) or already marked lost and its probe
+goes unanswered, is restored in place, never replaced:
+af runs remote_hooks.resume_cmd if one is configured, and asks the host over ssh
+whether the agent-server it recorded for the session is still running. If
+the host proves it gone, af starts the agent-server again in the existing
+workspace. That re-adopts the agent's tmux session if it survived, or
+relaunches the agent on the same conversation. If the host proves it still
+running, only af's connection to it is broken, so af re-dials it and starts
+nothing beside it. If ssh does not answer or the check is not conclusive, the
+restore is refused and says why.
+
+An ssh or sandbox session whose host did not answer when the daemon started is
+reconnected to the workspace it already has, never replaced; while that host
+still does not answer, the restore refuses and the session stays as it was.
+The daemon also retries that reconnect by itself, so the session comes back
+without a restore once its host accepts the connection; until then the session
+shows as unreachable with ssh's error from the last attempt.
+
+--force-reap replaces the sandbox anyway, skipping the reconnect, the relaunch
+and the push. It deletes the session's workspace on its host, discarding
+everything there that is not on origin: uncommitted and untracked files,
+commits that were never pushed, and proposal edits that were never checkpointed. So it is for a sandbox you know is expendable.
+It applies to this one session and this one command; there
 is no global equivalent.
 
 ```
@@ -3448,7 +3508,7 @@ af sessions restore <title> [flags]
 
 | Flag | Type | Description |
 |------|------|-------------|
-| `--force-reap` |  | replace a reachable sandbox WITHOUT pushing its work first (discards anything it has not pushed) |
+| `--force-reap` |  | replace the sandbox without reconnecting to it or pushing its work first (deletes its workspace: uncommitted files, unpushed commits and uncheckpointed proposal edits are lost) |
 
 **Global flags**
 
@@ -3541,6 +3601,14 @@ gets one more Enter only when it is exactly the single paste chip bound to this
 delivery and nothing in the composer changed; every other staged shape is
 reported sent-unverified. It is never re-pasted.
 
+If a remote session's agent-server refuses the connection, nothing was sent:
+af wakes its host and the command waits up to 5 minutes, then sends the prompt
+once the session answers again. If the host does not come back in time, the
+command fails with "prompt not delivered, nothing was sent" and a non-zero exit,
+so sending it again is safe. Stopping the command during that wait (Ctrl-C, or
+a caller's timeout shorter than 5 minutes) is safe too: once the command is
+gone, af sends nothing.
+
 If --create made the session but could not confirm its start, the command still
 exits 0: the JSON carries a warning, the status stays could-not-confirm, and
 stderr says the session was created. Do not retry; inspect it with
@@ -3569,7 +3637,7 @@ af sessions send-prompt <title> <prompt> [flags]
 | `--all` |  | Broadcast the prompt to every live session in scope (current repo by default) |
 | `--all-repos` |  | With --all, broadcast across every repo instead of only the current/--repo one |
 | `--create` |  | Auto-create the session if it doesn't exist (run from inside another session, the new session is placed under it in the tree) |
-| `--host` | `string` | With --create: place a NEWLY created session on a host from your global `hosts` list, over ssh (see `af sessions backends`). If the session already exists the prompt is sent to it unchanged |
+| `--host` | `string` | With --create: place a NEWLY created session on a host from your global `hosts` list, over ssh (see `af sessions backends`). If the session already exists the prompt is sent to it unchanged. Without it a new session follows the repo's backend, then your default_backend |
 | `--include-root` |  | Deprecated no-op, accepted for compatibility: every session is included |
 | `--program` | `string` | Program to run when creating a new session (one of: claude, codex, aider, gemini, amp, opencode, devin; defaults to config default) |
 | `--prompt` | `string` | The prompt to send (alias for the positional <prompt>, matching 'sessions create --prompt') |
@@ -4000,7 +4068,10 @@ Idle does not mean the work is complete.
 Polls the daemon's snapshot (the same read path as 'af sessions get') every
 --interval (default 2s). Exits non-zero if the session reaches a terminal state
 it can't leave on its own (lost, dead, or archived), if it disappears (killed),
-or if --timeout elapses first (default 30m). A session that is still working, a
+if af has confirmed it unreachable (it carries unreachable.since and an
+unreachable_confirmed_at no earlier than that: its agent-server stopped
+answering past the daemon's retries, so it cannot report idle until it answers
+again; a lost, dead or archived row reports that state instead), or if --timeout elapses first (default 30m). A session that is still working, a
 usage-limit block that auto-resumes, or a create/archive/restore in progress all
 keep the watch waiting.
 
@@ -4017,7 +4088,9 @@ archived sessions, which are inert by construction and cannot change on their ow
 
 Each reported session carries a reason a driver can act on: idle, usage-limited
 (af resumes it automatically — do not prompt it), lost, dead, archived, killed,
-gone, or unknown. "idle" covers both "finished its work" and "waiting on input":
+gone, unreachable (af confirmed an outage, on the same condition that ends the
+single-title form; reported again only after the session answers and stops
+anew), or unknown. "idle" covers both "finished its work" and "waiting on input":
 af records both as the same state and does not distinguish them, so neither does
 this. A session af cannot classify reports "unknown" and is never reported as
 idle, because an idle report tells a driver to act.
@@ -4204,6 +4277,8 @@ Outside a git repository, --repo is required — the binding is never guessed. A
 
 With --daemon-url/AF_DAEMON_URL set, the task is added to that daemon and --repo is required, naming a path on the DAEMON's host: it is sent as typed and resolved there, since a path on this machine says nothing about the daemon's filesystem. The success line names the daemon URL beside the path. An omitted --program is left to the daemon's own default_program rather than resolved from this machine's config.
 
+A --watch-cmd command is started again on every daemon start, including af upgrade and crash recovery, and af does not drop lines it has seen before. Print only new events, and keep a cursor in a file so a restart resumes where the last run stopped. The command does not run while the daemon is down. See docs/tasks.md, "Restarts run the command again", for an example.
+
 ```
 af tasks add [flags]
 ```
@@ -4214,7 +4289,7 @@ af tasks add [flags]
 |------|------|-------------|
 | `--cron` | `string` | Cron expression (exactly one of --cron / --watch-cmd) |
 | `--deliver` | `string` | How each run reaches --target-session: prompt (default, types the prompt into the session) or mail (stores it as af mail from task:<id>; the session is told to run af mail check once it is idle). mail requires --target-session |
-| `--host` | `string` | Place each session this task creates on a host from your global `hosts` list, over ssh (see `af sessions backends`); empty uses the repo's backend. A name that is not in the list is refused |
+| `--host` | `string` | Place each session this task creates on a host from your global `hosts` list, over ssh (see `af sessions backends`); empty uses the repo's backend, then local — task sessions never follow default_backend. A name that is not in the list is refused |
 | `--max-concurrent-runs` | `int` | Cap how many sessions this watch task may have in flight at once; excess events are queued in order instead of spawning runs, subject to the durable queue's retention limits (0 = unlimited; --watch-cmd tasks without --target-session only) (default `0`) |
 | `--name` | `string` | Task name (required) |
 | `--on-complete` | `string` | What happens to the session a run spawns once it finishes: keep (default, leaves it in place), archive (restorable, but retains its whole worktree), or kill (reclaims the worktree and prunes the session's branch). Not for --target-session tasks, whose session is meant to be reused |

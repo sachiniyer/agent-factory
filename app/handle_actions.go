@@ -212,6 +212,8 @@ func inFlightOpNotice(inst *session.Instance) error {
 		return fmt.Errorf("session '%s' is mid-handoff", inst.Title)
 	case session.OpRespawning:
 		return fmt.Errorf("session '%s' is resuming", inst.Title)
+	case session.OpMoving:
+		return fmt.Errorf("session '%s' is moving to another backend", inst.Title)
 	}
 	return nil
 }

@@ -40,10 +40,15 @@ preconditions against the project's config and answers one of three things:
 "unknown" is deliberately not folded into either of the other two: reporting an
 unchecked backend as available is a promise nobody verified.
 
-"default" is the backend a create with no --backend resolves to here. It is
-EMPTY when the project's 'backend' config key names something unrecognized, or
-its effective configuration cannot be resolved — such a create fails rather
-than quietly running local, and "default_reason" names the cause.
+"default" is the backend a create with no --backend resolves to here: the
+repo's checked-in 'backend' when it sets one, then your default_backend setting
+(personal project, then global), then local. "default_source" says which of
+those chose it, and "default_note" is set when the repo's 'backend' overrides a
+default_backend you set. "default" is EMPTY when the project's 'backend' config
+key names something unrecognized, its effective configuration cannot be
+resolved, or default_backend names a backend this project cannot use — such a
+create fails rather than quietly running local, and "default_reason" names the
+cause and the key to fix.
 
 The reasons are the same text a create prints when it refuses, because both come
 from the same precondition checks.

@@ -453,6 +453,9 @@ type Instance struct {
 	// onto client projections by ReconcileSetupHookFailed; surfaces render it
 	// under SetupHookFailedPrefix. Mutex-protected; see setup_hook_failed.go.
 	setupHookFailed string
+	// remoteSetup follows an off-box session's in-sandbox post_worktree_commands
+	// (#5571 W2.6). Mutex-protected; see setup_running.go.
+	remoteSetup remoteSetupState
 	// accountRefresh is the daemon credential broker's verdict on this
 	// session's synced claude or codex account, when it needs attention
 	// (#8340): "refresh failed: …", "login required: …" or "refresh
@@ -467,7 +470,8 @@ type Instance struct {
 	// carries no value field by construction, so the row, `af sessions get`
 	// and every JSON surface are safe by shape. Persisted like
 	// agentConfigSkipped and refreshed by every reprovision.
-	remoteEnvEntries []remoteenv.Entry
+	remoteEnvEntries      []remoteenv.Entry
+	continuedOriginBranch bool // see InstanceData.ContinuedOriginBranch (#5571 W8.7)
 	// hostedRemotely marks an instance running INSIDE a sandbox, where the daemon
 	// holds the session as a remote workspace (guidance.go, #5571 W3.3).
 	hostedRemotely       bool
@@ -634,6 +638,8 @@ type Instance struct {
 	// archivedWorkspace records where this archived off-box session's work lives
 	// (#5571 W8.5); nil for a live row or one archived before the field.
 	archivedWorkspace *ArchivedWorkspaceData
+	// move is the durable record of a backend move in progress (#8656).
+	move *MoveRecord
 	// placement is the daemon-projected place this row runs (#5571 W6.4). Set on
 	// a client row built from a snapshot, which has no runtime to derive it from.
 	placement *PlacementData
@@ -958,6 +964,8 @@ type Instance struct {
 	// observed. Guarded by i.mu.
 	unreachableSince time.Time
 	unreachableErr   string
+	// The confirmed outage report_to is mailed about (#8672). Guarded by i.mu.
+	outageNoticeState
 
 	// paused is the durable idle-pause marker (#5571 W11): non-nil while this
 	// session's hook-provisioned sandbox is deliberately suspended — remoteClient

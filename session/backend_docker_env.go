@@ -608,10 +608,12 @@ var afProvisionKeepNames = []string{"PATH", "HOME"}
 // spawns children of its own (#7889 R1, #7895). Its git children get the
 // same allowlist shape from the other side: the agent-server's env is
 // built by FilterForCommand, which admits only commonNames plus the
-// operator's forwarded names, and afGitScopedEnvironment applies the
-// selector rule on top — a name like GIT_TEST_FSMONITOR is not in the
-// allowlist upstream, so it cannot reach the agent-server's git unless
-// the operator forwards it.
+// operator's forwarded names, and afGitScopedEnvironment narrows that to
+// the same rule as this wall (#8193): a name reaches af's own git only if
+// the operator forwarded it with a host value or it is on that function's
+// short ambient allowlist (PATH, HOME, commit identity). A hostless claim
+// on an image value — GIT_TRACE, LD_PRELOAD, an image ENV HTTPS_PROXY —
+// is dropped there as here.
 //
 // Plain sessions keep image TLS config verbatim: with no credential
 // carried the image's own CA setup is the operator's choice.

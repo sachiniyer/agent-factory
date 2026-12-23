@@ -26,6 +26,16 @@ import (
 
 // CreateSession asks the daemon to create, start, and persist a session.
 func (c *Client) CreateSession(req daemon.CreateSessionRequest) (*session.InstanceData, error) {
+	resp, err := c.CreateSessionWithResponse(req)
+	if resp == nil {
+		return nil, err
+	}
+	return &resp.Instance, err
+}
+
+// CreateSessionWithResponse is CreateSession returning the whole response, for
+// the caller that reports its BackendNote (#5571 W10.6).
+func (c *Client) CreateSessionWithResponse(req daemon.CreateSessionRequest) (*daemon.CreateSessionResponse, error) {
 	var resp daemon.CreateSessionResponse
 	err := c.call("CreateSession", req, &resp)
 	// call() classifies a committed outcome generically; keep the payload on
@@ -34,7 +44,7 @@ func (c *Client) CreateSession(req daemon.CreateSessionRequest) (*session.Instan
 	if err != nil && !IsMutationCommitted(err) {
 		return nil, err
 	}
-	return &resp.Instance, err
+	return &resp, err
 }
 
 // KillSession asks the daemon to kill a session and remove it from storage.
@@ -219,6 +229,13 @@ func (c *Client) ConfirmHandoffDelivery(req daemon.ConfirmHandoffDeliveryRequest
 // actually performed (outgoing agent, incoming agent, attribution boundary).
 func (c *Client) HandoffSession(req daemon.HandoffSessionRequest) (daemon.HandoffSessionResponse, error) {
 	var resp daemon.HandoffSessionResponse
+	if strings.TrimSpace(req.Backend) != "" {
+		err := c.callCtxMin(context.Background(), daemon.MoveCallBudget, daemon.BackendMoveHandoffMethod, req, &resp)
+		if IsRouteNotServed(err) {
+			return daemon.HandoffSessionResponse{}, daemon.ErrBackendMoveUnsupported
+		}
+		return resp, err
+	}
 	err := c.callCtxMin(context.Background(), resumeAwareFloor(), daemon.AccountAwareHandoffMethod, req, &resp)
 	if IsRouteNotServed(err) {
 		return daemon.HandoffSessionResponse{}, daemon.ErrAccountHandoffUnsupported
@@ -714,4 +731,11 @@ func (c *Client) ListProjectsContext(ctx context.Context) ([]config.Project, err
 		return nil, err
 	}
 	return resp.Projects, nil
+}
+
+// FollowClaudeConversation sends af's Claude SessionStart hook report (#8670).
+func (c *Client) FollowClaudeConversation(req daemon.FollowClaudeConversationRequest) (daemon.FollowClaudeConversationResponse, error) {
+	var resp daemon.FollowClaudeConversationResponse
+	err := c.call("FollowClaudeConversation", req, &resp)
+	return resp, err
 }

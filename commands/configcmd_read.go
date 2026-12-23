@@ -92,6 +92,7 @@ var globalConfigReadOrder = []string{
 	"sandbox.push_credentials",
 	"hosts",
 	"default_host",
+	"default_backend",
 	"limit_retry_interval",
 	"limit_patterns",
 	"account_handoff",

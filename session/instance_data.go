@@ -40,6 +40,8 @@ func (i *Instance) toInstanceDataLocked() InstanceData {
 		CallbackUnavailable:      i.callbackUnavailable,
 		AgentConfigSkipped:       append([]string(nil), i.agentConfigSkipped...),
 		SetupHookFailed:          i.setupHookFailed,
+		ContinuedOriginBranch:    i.continuedOriginBranch,
+		SetupRunning:             cloneSetupRunning(i.remoteSetup.running),
 		AccountRefresh:           i.accountRefresh,
 		RemoteEnv:                append([]remoteenv.Entry(nil), i.remoteEnvEntries...),
 		LostRestoreFailure:       cloneLostRestoreFailure(i.lostRestoreFailure),
@@ -49,6 +51,7 @@ func (i *Instance) toInstanceDataLocked() InstanceData {
 		LostAgentGone:            i.liveness == LiveLost && i.lostAgentGone,
 		RebuildTeardownPending:   i.rebuildTeardownPending,
 		Unreachable:              i.unreachableDataLocked(),
+		UnreachableConfirmedAt:   i.unreachableConfirmedAt,
 		Paused:                   clonePausedData(i.paused),
 		Resuming:                 i.resuming,
 		LastPromptAttemptAt:      i.lastPromptAttemptAt,
@@ -79,6 +82,7 @@ func (i *Instance) toInstanceDataLocked() InstanceData {
 		Host:                     i.Host,
 		BranchUnpushed:           i.branchUnpushed,
 		ArchivedWorkspace:        cloneArchivedWorkspace(i.archivedWorkspace),
+		Move:                     cloneMoveRecord(i.move),
 		AccountAgent:             i.accountAgent,
 		AccountAutoSelected:      i.accountAutoSelected,
 		AccountLimitObservations: append([]AccountLimitObservationData(nil), i.accountLimitObservations...),
@@ -446,6 +450,12 @@ func FromInstanceDataWithContext(data InstanceData, rc *RestoreContext) (*Instan
 		pendingHandoffMissionNeedsFence(data.HandoffDeliveryStatus) {
 		inFlightOp = OpReplacing
 	}
+	// A row mid-move rebuilds the move fence (#8656): the restart's recovery
+	// settles the move from the record, and nothing may prompt or relaunch the
+	// session before it has. A kill tombstone outranks it, as above.
+	if data.Move != nil && !data.UserKilled {
+		inFlightOp = OpMoving
+	}
 	// Legacy records retain their last save time. Only truly missing timestamps
 	// fall back to creation; serialization never invents activity.
 	if data.UpdatedAt.IsZero() {
@@ -484,6 +494,8 @@ func FromInstanceDataWithContext(data InstanceData, rc *RestoreContext) (*Instan
 		callbackUnavailable:    data.CallbackUnavailable,
 		agentConfigSkipped:     append([]string(nil), data.AgentConfigSkipped...),
 		setupHookFailed:        data.SetupHookFailed,
+		continuedOriginBranch:  data.ContinuedOriginBranch,
+		remoteSetup:            remoteSetupState{running: cloneSetupRunning(data.SetupRunning)},
 		accountRefresh:         data.AccountRefresh,
 		remoteEnvEntries:       append([]remoteenv.Entry(nil), data.RemoteEnv...),
 		lostRestoreFailure:     lostRestoreFailureFromData(data.LostRestoreFailure),
@@ -494,6 +506,7 @@ func FromInstanceDataWithContext(data InstanceData, rc *RestoreContext) (*Instan
 		rebuildTeardownPending: data.RebuildTeardownPending,
 		unreachableSince:       unreachableSinceFromData(data.Unreachable),
 		unreachableErr:         unreachableErrFromData(data.Unreachable),
+		outageNoticeState:      outageNoticeState{unreachableConfirmedAt: data.UnreachableConfirmedAt},
 		// The pause marker is durable: a row reloaded with it stays paused —
 		// never probed, never lost — until an op's EnsureRemoteAwake resumes it
 		// (#5571 W11). resuming is transition state and reloads cleared.
@@ -522,6 +535,7 @@ func FromInstanceDataWithContext(data InstanceData, rc *RestoreContext) (*Instan
 		Host:                     data.Host,
 		branchUnpushed:           data.BranchUnpushed,
 		archivedWorkspace:        cloneArchivedWorkspace(data.ArchivedWorkspace),
+		move:                     cloneMoveRecord(data.Move),
 		placement:                clonePlacement(data.Placement),
 		projectedTabManagement:   data.TabManagement != nil && *data.TabManagement,
 		accountAgent:             data.AccountAgent,
@@ -921,6 +935,19 @@ func FromInstanceDataWithContext(data InstanceData, rc *RestoreContext) (*Instan
 		// reattach does not bring the row back to a live state.
 		instance.mu.Unlock()
 		return inertReturn(), nil
+	}
+
+	// A local row mid-move (#8656) belongs to the move's recovery: its agent was
+	// stopped, and whether it may run again depends on whether the destination
+	// is confirmed gone. Load it materialized but unstarted — no tmux touched —
+	// so a held move runs no agent, and a rollback relaunches it exactly once,
+	// through the Lost restore once recovery lowers the OpMoving fence.
+	if data.Move != nil {
+		instance.mu.Lock()
+		instance.started = true
+		instance.touchLocked()
+		instance.mu.Unlock()
+		return instance, nil
 	}
 
 	// A rebuild-teardown obligation means every tmux name this row binds was

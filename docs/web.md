@@ -73,7 +73,10 @@ The secondary line shows the branch when available. The selected row also shows
 idle detail, such as `pane changed · 12m ago`. These are observations of terminal activity,
 not a claim that the agent finished or asked a question. Diagnostic title prefixes
 such as `[lost]`, `[deleting]`, `[kill pending]`, `[limit]`, and `[remote]` add
-context.
+context. The session's name always keeps its share of the row: on a narrow rail
+the prefixes shorten first (a limited row's reset time before the `[limit]` word),
+so two limited sessions still show two different names. The glyph still marks the
+state, hovering the row reads it in words, and a screen reader hears the whole title.
 
 Agents learn `af sessions attention --self` from the af skill, and run it only when
 they are blocked on a decision or question that only you can answer. The yellow
@@ -92,8 +95,10 @@ between the session header and its terminal. Open it to see each answered
 question, newest first: the question, the options you picked and any text you
 wrote, who answered, and when. The list shows the newest 50 and is absent
 while the session has none. Answered questions and their answers are kept
-forever. A killed session's title can be reused, so a session lists only the
-questions asked since it was created.
+forever. A session lists only the questions it asked, even after it is
+renamed, and never those of an earlier session with the same title. (A
+question asked before af recorded the asking session's id is matched by title,
+so it stays with the title through a rename.)
 
 When the browser loses its connection to the daemon (the event stream or the focused terminal's socket) for more than about two seconds, the pane header shows **Reconnecting…** with the time of the next retry, and the rail says the same on desktop. It is a static glyph plus words, with no animation, and it clears when the connection returns. Keystrokes typed meanwhile are queued, in order, and delivered on reconnect; only past a 64 KiB backlog does the terminal say "typing was not delivered".
 

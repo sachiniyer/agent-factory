@@ -337,6 +337,16 @@ func (i *Instance) transitionLocked(ev TransitionEvent) error {
 			i.touchLocked()
 		}
 	}
+	// A remote runtime returning to service holds its agent in slot 0; every
+	// live edge passes here, so every way back to service reseeds it (#8561).
+	if to.liveness != from.liveness && i.started && i.remoteTabServerCachedLocked() != nil {
+		switch to.liveness {
+		case LiveRunning, LiveReady, LiveLimitReached:
+			if i.seedRemoteAgentTabLocked() {
+				i.appendPendingMetadataTabsLocked()
+			}
+		}
+	}
 	// A model-change diagnostic belongs to one concrete agent process. Archive
 	// retires that process, and restore starts a new one under the same Instance
 	// identity; neither boundary may carry the predecessor's warning across.
@@ -469,6 +479,8 @@ func opLabel(op InFlightOp) string {
 		return "Replacing"
 	case OpRespawning:
 		return "Respawning"
+	case OpMoving:
+		return "Moving"
 	}
 	return fmt.Sprintf("InFlightOp(%d)", int(op))
 }

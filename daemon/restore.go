@@ -137,6 +137,10 @@ func (m *Manager) RestoreSession(req RestoreSessionRequest) (string, session.Ins
 		// restore is neither needed nor able to verify that. Name the outage and
 		// the remedy rather than implying a state problem (#5571 W1.3).
 		if u := instance.UnreachableSnapshot(); u != nil {
+			if instance.IsHookRemote() {
+				path, restoreErr := m.restoreUnreachableInPlace(repoID, title, instance, u)
+				return path, resolved, restoreErr
+			}
 			return "", session.InstanceData{}, fmt.Errorf(
 				"cannot restore session %q: its sandbox has been unreachable for %s (%s) — the session is still marked live, and af retries the connection automatically. "+
 					"Retry when the row recovers; if its work is expendable, kill and recreate it instead",
@@ -251,7 +255,7 @@ func (m *Manager) restoreLostOrDeadSession(repoID, title string, instance *sessi
 		// The startup-unknown refusal is not decided by this cheap pre-check:
 		// the locked validation below owns that row's probe-backed door
 		// (#8022) — the marker waits for an inspection only a probe supplies.
-		if !startupUnknownRestoreCandidate(instance.LifecycleView()) {
+		if view := instance.LifecycleView(); !startupUnknownRestoreCandidate(view) && !unboundSandboxRestoreCandidate(instance, view) {
 			return "", fmt.Errorf("cannot restore: %w", err)
 		}
 	}
@@ -363,6 +367,17 @@ func (m *Manager) restoreLostOrDeadSession(repoID, title string, instance *sessi
 	}
 	view := instance.LifecycleView()
 	afterRestoreLivenessSnapshot()
+	if unboundSandboxRestoreCandidate(instance, view) {
+		// Admitted to the ordinary fenced Lost path below, which needs a started
+		// row: there a restore reattaches the recorded workspace first
+		// (reattachBeforeReplacing), and only --force-reap replaces it. A restore
+		// that leaves the row unbound un-admits it; this defer runs before the
+		// fence's release, so the released row is announced as it was.
+		if instance.AdmitUnboundForRestore() {
+			defer instance.RetractUnboundAdmission()
+		}
+		view = instance.LifecycleView()
+	}
 	// Set when the startup-unknown arm below routes a teardown-pending row into
 	// the ordinary recovery, so a failure there can say what happens next.
 	teardownRecovery := false
@@ -548,9 +563,20 @@ func (m *Manager) restoreLostOrDeadSession(repoID, title string, instance *sessi
 	// really lost and healing the row delivers exactly what was asked for, without
 	// the destruction. A user who genuinely wants a new sandbox kills and
 	// recreates (#1794).
+	if err := m.reattachBeforeReplacing(repoID, key, instance, force); err != nil {
+		return "", err
+	}
 	liveness, err := m.manualRestoreLiveness(repoID, key, instance, force)
 	if err != nil {
 		return "", err
+	}
+	// A hook row whose probe went unanswered gets the in-place recovery first
+	// (#8672): the host must prove its agent-server gone before it is restarted
+	// in the existing workspace. --force-reap keeps the indeterminate arm.
+	if liveness == probeUnknown && !force && instance.IsHookRemote() {
+		if liveness, err = m.restoreLostHookInPlace(repoID, key, instance); err != nil {
+			return "", err
+		}
 	}
 	switch liveness {
 	case probeAlive:
@@ -831,4 +857,51 @@ func (m *Manager) restoreLostOrDeadSession(repoID, title string, instance *sessi
 		return restoredArchiveResult(instance, instance.GetWorktreePath(), failure)
 	}
 	return restoredArchiveResult(instance, instance.GetWorktreePath())
+}
+
+// unboundSandboxRestoreCandidate is the one exception restore makes to its
+// started rule besides startup-unknown: an ssh/sandbox row whose host did not
+// answer the startup reattach (#5571 W1.6). The loader leaves it unstarted, so
+// without this its only exits were a daemon restart or a kill. It must pass every
+// other check a started row would (Lost or Dead, no op in flight, no pending
+// swap). Killed, archived, paused, startup-unknown and cleanup-unknown rows are
+// not unbound, and the automatic Lost loop still never sees an unstarted row.
+func unboundSandboxRestoreCandidate(inst *session.Instance, v session.LifecycleView) bool {
+	if v.Started || !inst.SandboxRuntimeUnbound() {
+		return false
+	}
+	v.Started = true
+	return v.ValidateRuntimeAction(session.RuntimeActionRestoreLostOrDead) == nil
+}
+
+// reattachBeforeReplacing is the restore's first step for an unbound ssh/sandbox
+// row (unboundSandboxRestoreCandidate), under the operation lock and the recover
+// fence. Nothing proves that row's workspace gone, so it reconnects first: a host
+// that answers is bound again, and an agent-server it proves dead is restarted in
+// place (W1.4). The probe that follows then decides: alive heals the row, and a
+// dead agent behind a live agent-server takes the ordinary recovery.
+// Nothing is reaped, cloned or re-provisioned. A failed reattach refuses and the
+// row stays recoverable. Only --force-reap skips this.
+func (m *Manager) reattachBeforeReplacing(repoID, key string, inst *session.Instance, force bool) error {
+	if force || !inst.SandboxRuntimeUnbound() {
+		return nil
+	}
+	m.installReattachPersists(repoID, key, inst)
+	err := inst.ReattachSandbox()
+	if err == nil {
+		// A reattach proves the agent-server answers, not that the agent lives,
+		// yet it marks the row Running. Hold it Lost under this fence, so the probe
+		// below chooses between the heal and the recovery (a relaunch in place, or
+		// the preserve-first path) that a dead agent needs.
+		_ = inst.Transition(session.ObserveLiveness(session.LiveLost))
+	}
+	inst.SettleAttentionAfterReattach()
+	m.settleInterruptedRun(repoID, inst)
+	if err == nil || errors.Is(err, session.ErrReattachIneligible) {
+		return nil
+	}
+	return fmt.Errorf(
+		"cannot restore %q: af could not reconnect to the workspace it recorded on the session's host (%w), so it cannot tell whether that workspace is gone, "+
+			"and replacing it would discard anything it has not pushed. It stays recoverable: af keeps retrying in the background, and reconnects it once the host accepts the connection. Recovery guidance: %s",
+		inst.Title, err, reapRefusalSuggestionFor(repoID, inst))
 }

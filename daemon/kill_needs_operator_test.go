@@ -115,6 +115,14 @@ func TestKillNeedsOperator_ExplicitKillRetriesOnce(t *testing.T) {
 	// one-more-attempt schedule.
 	_, err := manager.KillSession(KillSessionRequest{Title: "retry-me", RepoID: repoID})
 	require.Error(t, err)
+	// The refusal carries the row's own way out, the same KillForgetRemedy
+	// text the TUI, the web and `af doctor` show for this row (#8265).
+	row := persistedInstanceByTitle(t, repoID, "retry-me")
+	require.NotNil(t, row.KillPending)
+	require.NotEmpty(t, row.KillPending.Remedy, "a needs-operator row is eligible to forget")
+	assert.Equal(t, session.KillForgetRemedy(row), row.KillPending.Remedy)
+	assert.Contains(t, err.Error(), ". To end it, "+row.KillPending.Remedy,
+		"the refusal names the same way out as the row and `af doctor`")
 	manager.mu.Lock()
 	cleared := manager.killRetries[daemonInstanceKey(repoID, "retry-me")]
 	manager.mu.Unlock()

@@ -2,7 +2,6 @@ package config
 
 import (
 	"bytes"
-	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -118,11 +117,15 @@ type RepoInstancesPollResult struct {
 type repoInstancesPollEntry struct {
 	sig RepoFileSignature
 	raw json.RawMessage
-	// contentHash is the SHA-256 of the file bytes raw was extracted from.
-	// While the entry is racy a signature match cannot attest the content —
-	// a same-tick rewrite would carry this exact signature — so the file is
-	// re-read and compared on this hash instead.
-	contentHash [sha256.Size]byte
+	// data is the file bytes raw was extracted from. While the entry is racy
+	// a signature match cannot attest the content — a same-tick rewrite would
+	// carry this exact signature — so the file is re-read and compared
+	// against these bytes instead. Keeping them costs nothing in the common
+	// case: a current-schema raw is a subslice of data, so its backing array
+	// is retained anyway, and a corrupt file's raw IS data. Comparing bytes
+	// is exact and, unlike hashing them, near free: a SHA-256 of a
+	// 6,000-session file took ~24ms on every cache miss.
+	data []byte
 	// recordedAt is the observation-clock instant this content was last
 	// verified: at store, or at a racy re-verification that found the bytes
 	// unchanged. The entry stops being racy once recordedAt lands a full
@@ -149,7 +152,7 @@ type repoInstancesPollEntry struct {
 // Racy-timestamp handling (#8284), after git's index: while a cached entry's
 // signature sits inside one racy margin of when it was recorded, a signature
 // match no longer proves the bytes — a same-tick rewrite would carry the
-// identical signature — so the file is re-read and its content hash compared
+// identical signature — so the file is re-read and compared byte for byte
 // instead. Each matching verification re-stamps recordedAt; once it lands a
 // full margin past the stamps the ambiguity tick has closed and the cheap
 // signature-only path resumes.
@@ -270,9 +273,10 @@ func (c *RepoInstancesFileCache) LoadAll() (RepoInstancesPollResult, error) {
 
 // loadRepoFile produces the loader-visible bytes for one repo file: a
 // non-racy signature hit serves the recorded extraction, a racy one re-reads
-// the file and verifies the content hash — a same-tick rewrite would carry
-// the identical signature — and a miss performs today's full pipeline: read,
-// migrate-if-needed, extract, cached under the file's observed signature.
+// the file and compares it to the recorded bytes — a same-tick rewrite would
+// carry the identical signature — and a miss performs today's full pipeline:
+// read, migrate-if-needed, extract, cached under the file's observed
+// signature.
 func (c *RepoInstancesFileCache) loadRepoFile(repoID, path string) (json.RawMessage, bool, RepoFileSignature, error) {
 	observedAt := c.now()
 	pre := c.statSig(path)
@@ -308,9 +312,9 @@ func readFailure(repoID string, rerr error) (json.RawMessage, bool, RepoFileSign
 
 // verifyRacy resolves a signature hit on a racy entry: while the stamps sit
 // inside the margin of their recording instant, a rewrite landing in their
-// tick would carry this exact signature, so the file is re-read and hashed
-// against the recorded content hash — the same thing git does when it
-// re-stats a racily clean index entry by content. A hash match re-attests the
+// tick would carry this exact signature, so the file is re-read and compared
+// against the recorded bytes — the same thing git does when it re-stats a
+// racily clean index entry by content. A content match re-attests the
 // cached extraction at this observation (touch advances recordedAt, which is
 // what eventually lets the entry leave the racy window); a mismatch is the
 // rewrite the racy path exists to catch, and the fresh bytes go through the
@@ -321,7 +325,7 @@ func (c *RepoInstancesFileCache) verifyRacy(repoID, path string, pre RepoFileSig
 		return readFailure(repoID, rerr)
 	}
 	c.reads.Add(1)
-	if c.statSig(path) == pre && sha256.Sum256(data) == ent.contentHash {
+	if c.statSig(path) == pre && bytes.Equal(data, ent.data) {
 		c.hits.Add(1)
 		return ent.raw, false, c.touch(path, ent, observedAt), nil
 	}
@@ -407,9 +411,9 @@ func (c *RepoInstancesFileCache) migrateAndExtract(repoID, path string, data []b
 // content. The racy check is what makes the signature reportable: while its
 // stamps sit inside one margin of recordedAt, a same-tick rewrite could still
 // reproduce them — so downstream signature-keyed caches get no signature to
-// bind to these bytes until the window closes (#8284). contentHash covers the
-// file bytes themselves (data), not the extracted raw, so the racy path can
-// compare a fresh read against exactly what was parsed.
+// bind to these bytes until the window closes (#8284). The entry keeps
+// the file bytes themselves (data), not just the extracted raw, so the racy
+// path can compare a fresh read against exactly what was parsed.
 func (c *RepoInstancesFileCache) store(path string, pre RepoFileSignature, data, raw json.RawMessage, observedAt time.Time) RepoFileSignature {
 	if !pre.Known() {
 		return RepoFileSignature{}
@@ -421,10 +425,10 @@ func (c *RepoInstancesFileCache) store(path string, pre RepoFileSignature, data,
 	recordedAt := observedAt.UnixNano()
 	c.mu.Lock()
 	c.entries[path] = repoInstancesPollEntry{
-		sig:         pre,
-		raw:         raw,
-		contentHash: sha256.Sum256(data),
-		recordedAt:  recordedAt,
+		sig:        pre,
+		raw:        raw,
+		data:       data,
+		recordedAt: recordedAt,
 	}
 	c.mu.Unlock()
 	if pre.racy(recordedAt, c.racyMargin) {
@@ -449,6 +453,22 @@ func (c *RepoInstancesFileCache) touch(path string, ent repoInstancesPollEntry, 
 		return RepoFileSignature{}
 	}
 	return ent.sig
+}
+
+// NoteWrite records the bytes this process just wrote in place (#6976), so the
+// next poll's read-back verifies them by content — the racy path's re-read and
+// byte comparison — instead of migrating and extracting the file again. The
+// entry goes through store, so a file rewritten since the write is not cached,
+// and a later rewrite under the same signature fails the comparison.
+func (c *RepoInstancesFileCache) NoteWrite(repoID string, w InstanceRowsWrite) {
+	if w.Data == nil || !w.After.Known() {
+		return
+	}
+	path, err := repoInstancesPath(repoID)
+	if err != nil {
+		return
+	}
+	c.store(path, w.After, w.Data, w.Instances, c.now())
 }
 
 func (c *RepoInstancesFileCache) get(path string) (repoInstancesPollEntry, bool) {

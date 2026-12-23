@@ -150,7 +150,7 @@ The Tasks pane saves when you close it. Until then a toggled (`x`) or edited tas
 | `max_concurrent_runs` | Cap on how many sessions this watch task may have in flight at once. `0` (the default) = unlimited. Excess events are queued in order and delivered as sessions finish, rather than spawning more runs (subject to the durable queue's retention limits). Watch tasks with an empty `target_session` only (see [Limiting concurrent sessions](#limiting-concurrent-sessions)) |
 | `deliver` | How a run reaches `target_session`: `prompt` (the default; absent on disk) types the rendered prompt into the session, `mail` stores it as af mail from `task:<id>`. `mail` requires a `target_session` that can receive mail (not `human`), and its prompt must fit af mail's 64 KiB body limit (see [Delivering as mail](#delivering-as-mail)) |
 | `on_complete` | What happens to a session this task spawned once its run finishes: `keep` (the default — leave it in place), `archive`, or `kill`. Rejected on a `target_session` task, whose session exists to be reused (see [What happens to a run's session](#what-happens-to-a-runs-session)) |
-| `host` | Listed host (from your global [`hosts`](configuration.md) list) to place the sessions this task creates on, over ssh; empty uses the repo's backend. A name not in the list is refused on add or update, and `--host ""` on `update` clears it |
+| `host` | Listed host (from your global [`hosts`](configuration.md) list) to place the sessions this task creates on, over ssh; empty uses the repo's backend, then local. Task sessions never follow your [`default_backend`](configuration.md) setting, so setting it does not move a task that already exists. A name not in the list is refused on add or update, and `--host ""` on `update` clears it |
 | `project_path` | Repo the task operates on; also the watch script's working directory |
 | `repo_id` | The owning project's id, resolved once when the task is bound and retained. Derived, not editable — it is recomputed only when `project_path` changes. It exists so that deleting the recorded directory cannot strand the task outside its own project; rows created before this field fall back to resolving `project_path` |
 | `program` | Agent to run (`claude`, `codex`, `aider`, `gemini`, `amp`, `opencode`, `devin`). Empty = configured `default_program` |
@@ -230,6 +230,44 @@ af tasks add --name "gh-issues" --watch-cmd "./watch-issues.sh" \
   - **Usage-limit park**: when `target_session` is already `[limit]`, the event is retained for replay instead of typed into the pane. This known, bounded recovery wait is exempt from the 72h expiry and oldest-event overflow policy. At the same 500-event / 256KB threshold, the daemon backpressures the watch command's stdout until replay makes room, keeping AF's disk use bounded without dropping distinct events. The on-disk park marker and backlog both survive daemon restarts; as with every watcher restart, scripts should retain their own source cursor for output not yet read from the pipe.
   - **Committed auto-create (not replayed)**: when a delivery's auto-create commits durable state but cannot confirm its startup outcome (the "unsure" session [What happens to a run's session](#what-happens-to-a-runs-session) keeps for inspection), it is logged with a warning instead of being queued for replay — replaying it could create a second session or paste the prompt twice. Inspect the target session the warning names rather than waiting for a replay.
   - **Disabled vs deleted**: a disabled task keeps its backlog and replays it on re-enable; a deleted task's queue is removed.
+
+### Restarts run the command again
+
+af starts every enabled watch command again on every daemon start, including
+after `af upgrade` and crash recovery, and including one that had stopped or
+errored. The new run starts from nothing, and af
+does not drop lines that look like ones it delivered before, because it can't
+tell a repeated line from a repeated event. A command that prints current state
+when it starts ("the open PRs", `tail -n 1`, a poller's first pass) therefore
+delivers that state again on each restart. Print only new events, and keep your
+own cursor so a restart resumes where the last run stopped.
+
+The command stops when the daemon stops, so nothing runs while af is down. On a
+clean stop, af still delivers the lines already written to the pipe. If the
+daemon dies abruptly, lines it had not read yet are lost. Events that happen
+while af is down are picked up by the next run, from its cursor.
+
+This command prints each new line of `app.log` once, across restarts:
+
+```bash
+log=app.log; cur="${XDG_STATE_HOME:-$HOME/.local/state}/af-watch-$AF_TASK_ID"
+mkdir -p "$(dirname "$cur")"
+[ -f "$cur" ] || echo $(($(wc -l < "$log"))) > "$cur"  # first run: start at the end
+while :; do
+  n=$(cat "$cur"); total=$(($(wc -l < "$log")))
+  [ "$total" -lt "$n" ] && n=0                         # truncated or rotated
+  if [ "$total" -gt "$n" ]; then
+    sed -n "$((n + 1)),${total}p" "$log" || exit 1     # af's end is gone: keep the cursor
+  fi
+  echo "$total" > "$cur"                               # saved only after printing
+  sleep 10
+done
+```
+
+The cursor is saved only after the lines are printed, so a crash between the two
+can repeat a line but never skips one. A cursor that counts lines can't see a
+rotation, though: lines rotated away between two checks are skipped.
+`examples/tasks/gh-issue-poll.sh` applies the same idea to the GitHub API.
 
 ### Re-arming a stopped watcher
 
@@ -527,6 +565,8 @@ af tasks remove <id-or-name>
 ```
 
 `--host <name>` places every session the task creates (including a missing `--target-session`) on a host from your global `hosts` list, over ssh. A name that is not in the list is refused when you add or update the task, with the same message `af sessions create --host` gives; `--host ""` on `update` clears it. The same flag exists on `af sessions send-prompt --create`, where it applies only to a session that call creates.
+
+**Tasks do not follow `default_backend`.** A session a task creates — per run, or a missing `--target-session` — runs on the task's `--host`, else the repo's checked-in `backend`, else locally, whatever [`default_backend`](configuration.md) says. That keeps every existing task where it was when the key is set later. To run a task's sessions off this machine, give it `--host`, or set `backend` in the repo's config. (`af sessions send-prompt --create` is a create you run yourself, so it does follow `default_backend`.)
 
 `<id-or-name>` accepts a task's id or its exact name. An id match always wins — a name that collides with another task's id still resolves to the id — while a name resolves only when exactly one task in scope carries it: several in-scope matches are refused with their ids listed, so a shared name can never act on a task at random.
 

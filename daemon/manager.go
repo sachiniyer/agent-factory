@@ -26,6 +26,9 @@ type Manager struct {
 	// which persists to instances.json, so a stop joins it by its deadline or
 	// exits holding the home (#7440). Zero-value safe.
 	reattachRuns joinedRuns
+	// moves tracks backend moves (#8656): which run in this process, and the
+	// retry state of the ones recovery is settling. Zero-value safe.
+	moves moveTracker
 	// cfg is the FROZEN startup config. It is read only by the keys that
 	// deliberately do NOT hot-reload: branch_prefix (the title-reservation
 	// helpers). The network listener keys used
@@ -272,7 +275,10 @@ type Manager struct {
 	// reservedArchiveDestinations holds active archive moves by (repoID, path).
 	// The owning instance identifies both the refusal and the release authority.
 	reservedArchiveDestinations map[string]*session.Instance
-	worktreeMissingUndurable    map[string]struct{} // owed flag writes (#5102); guarded by mu — see worktree_missing_poll.go
+	worktreeMissingUndurable    map[string]bool // owed flag writes (#5102), true once announced; guarded by mu — see worktree_missing_poll.go
+	// worktreeMissingWriteBackoff holds, per repo, when a worktree-missing pass
+	// may next try a write that failed for the whole file (#6976); guarded by mu.
+	worktreeMissingWriteBackoff map[string]time.Time
 	// reservedRemoteNames holds in-flight remote-hook slug reservations, keyed by
 	// the BARE slug — deliberately global, unlike every other name a session owns.
 	//

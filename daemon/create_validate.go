@@ -1,13 +1,21 @@
 package daemon
 
 import (
+	"context"
 	"strings"
 
 	"github.com/sachiniyer/agent-factory/config"
 	"github.com/sachiniyer/agent-factory/internal/agentaccount"
 	"github.com/sachiniyer/agent-factory/internal/sessionenv"
 	"github.com/sachiniyer/agent-factory/preflight"
+	"github.com/sachiniyer/agent-factory/session"
 )
+
+// confirmOnLoginShell is the shell confirmation a daemon-side miss gets; a
+// package var so tests can stand in a shell.
+var confirmOnLoginShell preflight.ShellFinds = func(name string) (bool, bool) {
+	return session.LoginShellFinds(context.Background(), name)
+}
 
 // validateCreateFirst runs the host-owned checks the local CLI runs client-side
 // (api/sessions.go localCreateInputs), on the host that owns the answers, BEFORE
@@ -64,7 +72,10 @@ func validateCreateFirst(req CreateSessionRequest) error {
 	if local {
 		// Relative overrides resolve where the launch will run: the session's
 		// repo/workspace, not this daemon's cwd (#5779).
-		return preflight.LocalSessionPrereqsAt(&cfg.Config, program, repo.WorkspacePath())
+		// The daemon's PATH is the one captured at `af daemon install`; the
+		// pane's shell may find an agent installed since, so a miss is
+		// confirmed there before it refuses (#6404).
+		return preflight.LocalSessionPrereqsConfirmed(&cfg.Config, program, repo.WorkspacePath(), confirmOnLoginShell)
 	}
 	return nil
 }

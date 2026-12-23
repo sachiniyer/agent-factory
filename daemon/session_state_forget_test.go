@@ -37,9 +37,9 @@ func TestForgetSessionRuntimeState_ReturnsToBaseline(t *testing.T) {
 		manager.handoffRetryDue[key] = nowFunc()
 		// And what the worktree-missing poll does when its write cedes (#5102).
 		if manager.worktreeMissingUndurable == nil {
-			manager.worktreeMissingUndurable = make(map[string]struct{})
+			manager.worktreeMissingUndurable = make(map[string]bool)
 		}
-		manager.worktreeMissingUndurable[key] = struct{}{}
+		manager.worktreeMissingUndurable[key] = true
 		manager.mu.Unlock()
 	}
 

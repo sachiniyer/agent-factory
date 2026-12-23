@@ -298,11 +298,11 @@ func (m *Manager) accountHandoffEngine() *handoffengine.Engine {
 		ReadUsage: func(dir string, carried map[string]int64) handoff.ReadingFacts {
 			return readingFactsFrom(m.refreshAccountUsage(dir, carried))
 		},
-		DriftKey: func(agent, sourceDir, targetDir, program string) (string, bool) {
+		DriftKey: func(agent, sourceDir, targetDir, program string, folders []string) (string, bool) {
 			if agent != tmux.ProgramCodex {
 				return "", false
 			}
-			return agentaccount.CodexRuntimeDriftKey(sourceDir, targetDir, program)
+			return agentaccount.CodexRuntimeDriftKey(sourceDir, targetDir, program, folders...)
 		},
 		DetectWall: func(content, agent string) bool {
 			hit, _, _, _ := m.limitDetector.Load().Check(content, agent, nowFunc())
@@ -389,6 +389,7 @@ func (m *Manager) accountHandoffInputs() []handoffengine.SessionInput {
 				Title:       inst.Title,
 				RepoID:      repoID,
 				RepoRoot:    repoRoot,
+				Worktree:    inst.GetWorktreePath(),
 				Agent:       agent,
 				Account:     account,
 				Auto:        auto,
@@ -411,6 +412,7 @@ func (m *Manager) accountHandoffInputs() []handoffengine.SessionInput {
 				CarryRefusal:   carryRefusal,
 				CarryCheck:     inst.AccountSwapCarryRefusal,
 				CarryCheckTo:   inst.AccountSwapCarryRefusalTo,
+				TranscriptWall: inst.ClaudeTranscriptWall,
 				LimitAccount:   limitAccountFor(inst),
 				WallObservedAt: wallObservedAtFor(inst),
 				Captured:       obs.captured,

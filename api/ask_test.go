@@ -1,9 +1,11 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"testing"
 	"time"
 
@@ -12,6 +14,7 @@ import (
 
 	"github.com/sachiniyer/agent-factory/daemon"
 	"github.com/sachiniyer/agent-factory/mail"
+	"github.com/sachiniyer/agent-factory/session"
 )
 
 // stubMailRoute replaces the daemon call for one test.
@@ -246,4 +249,117 @@ func TestAskVerbsRegistered(t *testing.T) {
 	for _, flag := range []string{"question", "option", "multi", "header", "no-other", "to"} {
 		assert.NotNilf(t, AskCmd.Flags().Lookup(flag), "af ask must take --%s", flag)
 	}
+}
+
+// #8519: `af ask list --all` against a remote daemon resolves only whether the
+// credential is bound. Unbound, it needs no --repo — the daemon's all-projects
+// listing takes no scope; bound, it claims the session, and the daemon refuses
+// --all for it.
+func TestAskListCaller_AllAgainstARemoteDaemon(t *testing.T) {
+	t.Setenv("AF_DAEMON_URL", "http://box.example:8443")
+	prevAll, prevRepo, prevFn := askListAllFlag, repoFlag, callerSessionFn
+	askListAllFlag, repoFlag = true, ""
+	t.Cleanup(func() { askListAllFlag, repoFlag, callerSessionFn = prevAll, prevRepo, prevFn })
+
+	callerSessionFn = func(context.Context) (session.InstanceData, bool, error) {
+		return session.InstanceData{}, false, nil
+	}
+	got, err := askListCaller()
+	require.NoError(t, err, "an unbound credential lists every project without --repo")
+	assert.Equal(t, mailIdentity{}, got)
+
+	callerSessionFn = func(context.Context) (session.InstanceData, bool, error) {
+		return session.InstanceData{ID: "sess-bound"}, true, nil
+	}
+	got, err = askListCaller()
+	require.NoError(t, err)
+	assert.Equal(t, mailIdentity{sessionID: "sess-bound"}, got, "a bound credential claims its session")
+}
+
+// `af ask list --from-session` sends the session id the daemon matches a
+// stamped question on (#8668), next to --from for older, unstamped ones.
+func TestAskList_FromSessionReachesTheDaemon(t *testing.T) {
+	setupRepoForCmd(t)
+	t.Setenv("TMUX", "")
+	resetAskFlags(t)
+	prevFrom, prevSession := askListFromFlag, askListFromSessionFlag
+	askListFromFlag, askListFromSessionFlag = "worker-1", "sess-old"
+	t.Cleanup(func() { askListFromFlag, askListFromSessionFlag = prevFrom, prevSession })
+
+	var got daemon.ListQuestionsRequest
+	stubMailRoute(t, func(method string, req, resp any) error {
+		require.Equal(t, "ListQuestions", method)
+		got = req.(daemon.ListQuestionsRequest)
+		return nil
+	})
+	_, err := runCmdCaptureStdout(t, askListCmd, nil)
+	require.NoError(t, err)
+	assert.Equal(t, "worker-1", got.From)
+	assert.Equal(t, "sess-old", got.FromSessionID)
+}
+
+// An older daemon ignores from_session_id and returns every asker's questions,
+// none stamped. The CLI re-applies the asker rule, so --from-session alone
+// lists nothing it cannot vouch for, and a stamped question from a current
+// daemon passes through.
+func TestAskList_FromSessionAgainstAnOlderDaemon(t *testing.T) {
+	setupRepoForCmd(t)
+	t.Setenv("TMUX", "")
+	resetAskFlags(t)
+	prevFrom, prevSession := askListFromFlag, askListFromSessionFlag
+	askListFromFlag, askListFromSessionFlag = "", "sess-old"
+	t.Cleanup(func() { askListFromFlag, askListFromSessionFlag = prevFrom, prevSession })
+
+	views := []daemon.QuestionView{{ID: "q-legacy", From: "worker"}, {ID: "q-other", From: "peer"}}
+	stubMailRoute(t, func(_ string, _, resp any) error {
+		resp.(*daemon.ListQuestionsResponse).Questions = slices.Clone(views)
+		return nil
+	})
+	out, err := runCmdCaptureStdout(t, askListCmd, nil)
+	require.NoError(t, err)
+	assert.JSONEq(t, `[]`, string(out))
+
+	views = append(views, daemon.QuestionView{ID: "q-mine", From: "worker-1", FromSessionID: "sess-old"},
+		daemon.QuestionView{ID: "q-theirs", From: "worker", FromSessionID: "sess-new"})
+	out, err = runCmdCaptureStdout(t, askListCmd, nil)
+	require.NoError(t, err)
+	var got []daemon.QuestionView
+	require.NoError(t, json.Unmarshal(out, &got))
+	require.Len(t, got, 1)
+	assert.Equal(t, "q-mine", got[0].ID)
+}
+
+// A daemon older than --limit and --newest ignores both and returns every
+// match oldest first, with no total. The CLI applies them itself, so the
+// command prints what it asked for; a current daemon's answer passes through.
+func TestAskList_LimitAndNewestAgainstAnOlderDaemon(t *testing.T) {
+	setupRepoForCmd(t)
+	t.Setenv("TMUX", "")
+	resetAskFlags(t)
+	prevLimit, prevNewest := askListLimitFlag, askListNewestFlag
+	askListLimitFlag, askListNewestFlag = 2, true
+	t.Cleanup(func() { askListLimitFlag, askListNewestFlag = prevLimit, prevNewest })
+
+	resp := daemon.ListQuestionsResponse{Questions: []daemon.QuestionView{{ID: "q1"}, {ID: "q2"}, {ID: "q3"}}}
+	stubMailRoute(t, func(_ string, _, out any) error {
+		r := resp
+		r.Questions = slices.Clone(resp.Questions)
+		*out.(*daemon.ListQuestionsResponse) = r
+		return nil
+	})
+	ids := func() []string {
+		out, err := runCmdCaptureStdout(t, askListCmd, nil)
+		require.NoError(t, err)
+		var got []daemon.QuestionView
+		require.NoError(t, json.Unmarshal(out, &got))
+		var ids []string
+		for _, q := range got {
+			ids = append(ids, q.ID)
+		}
+		return ids
+	}
+	assert.Equal(t, []string{"q3", "q2"}, ids(), "an older daemon's list is cut and ordered by the CLI")
+
+	resp = daemon.ListQuestionsResponse{Questions: []daemon.QuestionView{{ID: "q9"}, {ID: "q8"}}, Total: 5}
+	assert.Equal(t, []string{"q9", "q8"}, ids(), "a current daemon's bounded list passes through")
 }

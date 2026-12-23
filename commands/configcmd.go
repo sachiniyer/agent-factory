@@ -204,6 +204,9 @@ Settable keys:
   sandbox.push_credentials   true | false  (let sessions on the sandbox.ssh target push and run gh as you; global-only)
   hosts                      compact JSON object of host name to {host,user,port,identity_file,workspace_root,host_key_verification,use_ssh_config,push_credentials} (global-only)
   default_host               name of the listed host used when a session does not pick one (global-only)
+  default_backend            local | docker | ssh | sandbox | hook, or "" for local: where a session runs when
+                             the create names no backend and the repo sets no backend. Explicit only; an
+                             unusable value fails the create. Tasks never follow it. Also per project (--project).
 
 Legacy CLI aliases listen_addr, preview_listen_addr, editor_origin_ports,
 require_token, require_loopback_token, allow_unauthenticated_network,
@@ -221,7 +224,7 @@ With --project <id-or-path> the value is written to a registered project's
 machine-local config instead of the global file, as a personal override that
 beats the checked-in in-repo value on this machine and is never committed. Only
 the preference keys the manifest admits per project are accepted there
-(default_program, program_overrides, program_overrides.<agent>, default_accounts, default_accounts.<agent>, branch_prefix, on_archive_command, limit_account_candidates, account_handoff, account_handoff.<leaf>, hook_credentials, hook_credentials.agent, hook_credentials.push, hook_credentials.push_token_file, hook_credentials.push_token_command); a global-only key
+(default_program, program_overrides, program_overrides.<agent>, default_accounts, default_accounts.<agent>, branch_prefix, on_archive_command, default_backend, limit_account_candidates, account_handoff, account_handoff.<leaf>, hook_credentials, hook_credentials.agent, hook_credentials.push, hook_credentials.push_token_file, hook_credentials.push_token_command); a global-only key
 is rejected with the location it actually belongs to. One caveat: a
 per-project branch_prefix is accepted and stored but ignored for now — the
 global prefix applies to every project until #4539 lands the real feature.
@@ -275,7 +278,7 @@ owns.`, tmux.SupportedProgramsString()),
 				return apiproto.WriteEnvelope(cmd.OutOrStdout(), apiproto.Success(res))
 			}
 			fmt.Fprintf(cmd.OutOrStdout(), "set %s = %s for project %s in %s\n",
-				res.Key, echoValue(res.Value), configSetProjectFlag, prettyPath(res.Path))
+				res.Key, config.EchoValue(res.Value), configSetProjectFlag, prettyPath(res.Path))
 			// Writer warnings (e.g. a stored-but-inert per-project branch_prefix,
 			// #4539) go to stderr like the global write path's, before the
 			// effect notice below.
@@ -307,7 +310,7 @@ owns.`, tmux.SupportedProgramsString()),
 				result: res, applyOutcome: resp.ApplyOutcome,
 			}))
 		}
-		fmt.Fprintf(cmd.OutOrStdout(), "set %s = %s in %s\n", res.Key, echoValue(res.Value), configWriteLocation(res.Path))
+		fmt.Fprintf(cmd.OutOrStdout(), "set %s = %s in %s\n", res.Key, config.EchoValue(res.Value), configWriteLocation(res.Path))
 		// Writer warnings (validation) before the apply note: what the value MEANS
 		// matters more than when it takes effect, and the last line is read first.
 		for _, w := range res.Warnings {
@@ -540,19 +543,6 @@ func projectConfigEffectNotice(key string) string {
 
 func projectConfigRestartNotice() string {
 	return "note: af and the daemon read config at startup — restart them to apply (same as a hand-edit)"
-}
-
-// echoValue renders a just-set value for the `set <key> = <value>` echo. An
-// empty string renders as `""` rather than as nothing: `set listen_addr =  in
-// …` is ambiguous (did it clear the value, or did the echo break?), and the
-// manifest already renders an unset value as `""`, so the two surfaces agree.
-// The config agent is told to mirror this echo, which is another reason it must
-// be unambiguous.
-func echoValue(v string) string {
-	if v == "" {
-		return `""`
-	}
-	return v
 }
 
 // prettyPath abbreviates $HOME to ~ for display, matching how the config

@@ -387,10 +387,8 @@ func TestWokenHostRebuildFailureStampsReconnectOwed(t *testing.T) {
 	assert.True(t, snap.ReconnectOwed, "a failed rebind over an awake host stamps the durable flag")
 	assert.Equal(t, "reconnecting to a host that was paused or stopped outside af", snap.Reason)
 
-	require.Len(t, persisted, 2, "the marker persisted before and after the failed rebind")
+	require.Len(t, persisted, 1, "the marker is written once, before the rebind")
 	require.NotNil(t, persisted[0].Paused)
-	assert.False(t, persisted[0].Paused.ReconnectOwed, "the marker is stamped only on the failure branch")
-	last := persisted[1].Paused
-	require.NotNil(t, last)
-	assert.True(t, last.ReconnectOwed, "the reconnect-owed flag is durable")
+	assert.True(t, persisted[0].Paused.ReconnectOwed,
+		"the reconnect-owed flag is durable from the first write, so a daemon stopped mid-rebind retries too (#8672)")
 }

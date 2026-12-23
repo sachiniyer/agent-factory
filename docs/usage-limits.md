@@ -839,8 +839,13 @@ shows a `[limit]` badge, and — when the banner carried a parseable reset time 
 `devin`, which carries none) — when the limit resets:
 
 ```
-▸ fix-auth-bug   [limit] resets 2:00 PM
+▸ [limit] resets 2pm fix-auth-bug ◆
 ```
+
+The session's name always keeps its share of the row. On a narrow sidebar the
+reset time gives way first, then the `[limit]` word, so two limited sessions
+still read as two different names. The `◆` glyph marks the row either way, and a
+wider terminal shows the reset time again.
 
 `[limit]` means "parked at a usage-limit wall", distinct from working, idle
 (ready), or dead. The badge clears automatically once the session resumes work
@@ -1012,7 +1017,11 @@ limit_retry_interval = "30m"   # fallback cadence when a banner states no reset 
   and new identities before repeating the stored task prompt.
 - **One credential boundary.** A local swap stops every agent, shell, and process
   pane before committing the new identity, then restores the agent and shell
-  panes with the selected account environment. A claude or codex agent keeps
+  panes with the selected account environment. If the agent's pane is already
+  gone, af goes on only once no process is left working inside the worktree;
+  if one is, or af cannot tell, three attempts in a row, automatic resume
+  stops and the session reads as startup unconfirmed. Stop what is left in
+  the worktree, then run `af sessions retry-limit --repo <repo> <title>`. A claude or codex agent keeps
   its conversation: af copies the transcript into the new account's home before
   committing the new identity, and the replacement resumes it. The copy stays in
   the new account's home, and the provider replays that history under the new
@@ -1199,13 +1208,44 @@ mode = "shadow"
   seen, candidate chosen, draft blocking, pinned-ineligible — plus at most one
   unchanged-verdict heartbeat every 30 minutes. Rows are JSON with
   `ts`, `kind`, `session_key`, `agent`, `title`, `from`, `to`, `reason_code`,
-  `params`, `mode`; files rotate daily and prune after seven days.
+  `params`, `mode`; files rotate daily and prune after seven days. Only live
+  sessions are logged: an archived, dead or never-started session writes no
+  row until it runs again.
 - **Same evidence as live.** Shadow reads the daemon's existing status
   snapshot — no extra pane reads — the durable wall ledger, the bounded usage
   indexer, and the registered-account drift check. A candidate whose
   `config.toml` runtime settings (`model`, `model_reasoning_effort`,
-  `approval_policy`, `sandbox_mode`) differ from the session's home is
-  reported `config-drift` and skipped; one af cannot verify is skipped too.
+  `approval_policy`, `sandbox_mode`, `sandbox_workspace_write`,
+  `mcp_servers`) differ from the session's home is reported `config-drift`
+  and skipped; one af cannot verify is skipped too. When both homes leave
+  `approval_policy` or `sandbox_mode` unset, Codex derives it from project
+  trust, so their `[projects]` trust rows for the session's worktree and
+  its repository root must match as well; if they differ, the candidate
+  can't be verified and is skipped. Rows for other folders don't count. A
+  session whose launch command sets both itself
+  (`--dangerously-bypass-approvals-and-sandbox`, or `-s`/`--sandbox` with
+  `-a`/`--ask-for-approval`) skips the trust compare, unless the worktree
+  or the repository root has its own `.codex/config.toml`: Codex loads that
+  file only for a trusted folder, so trust is compared whenever it exists,
+  whatever the runtime keys say. A selected profile that sets `mcp_servers` or
+  `sandbox_workspace_write` can't be verified either. Values are
+  compared as digests and never logged, since `mcp_servers` can hold tokens.
+- **A Claude wall is confirmed by Claude's own refusal record.** Claude
+  writes no usage reading, so with `confirm_wall = true` a banner alone
+  never confirms its wall. When a Claude session is parked or showing a
+  limit, af reads the session's own transcript. The wall row is confirmed
+  (`reason_code` `transcript-refusal`) only when all of these hold: the
+  newest usage-limit refusal is in that session's own conversation, on the
+  account it runs on now (not bytes carried in from another account), its
+  reset is still ahead, and no turn was served after it. Five-hour and
+  weekly limits both count. The session must also be parked or provably
+  idle: a working pane may have a new prompt in flight that the transcript
+  can't show yet, so its row reads `transcript-refusal-working`. Otherwise
+  the row stays `wall-unconfirmed`.
+  Either way `params.transcript` names the verdict (`transcript-refusal`,
+  `no-refusal`, `no-transcript`, `no-conversation`, `refusal-expired`, `refusal-no-reset`,
+  `refusal-malformed`, `turn-served`, `transcript-unreadable`,
+  `carry-untrusted`, …), and a parsed record adds `limit` and `resets_at`.
 - **`require_carry = true` refuses a move that would start fresh.** Each
   tick the engine asks whether the session's conversation would carry. It
   asks in two steps, and the row tells you which step refused:
@@ -1341,6 +1381,24 @@ af accounts handoff reset <halt|backoff|moves> [--session <key>]
   stopped mover is never silent. Ordinary wait-for-reset resume —
   including a `limit_account_candidates` auto-swap — is *not* gated by the
   halt record: it is a different mechanism with its own rails.
+- **What an automatic move records.** Nothing moves today, but the rules
+  are fixed: a move is counted in the recent-move ledger before its agent
+  is stopped, so a crash over-counts rather than under-counts. Every
+  admitted move counts, including one refused or failed later. When every
+  candidate refuses, or a move goes back to its own account and
+  conversation because the conversation couldn't be carried, the session
+  gets a `refused_backoff` backoff. When a carried launch loses its agent
+  and af can't tell whether it did work on the new account, af launches
+  nothing and halts the mover (`carried-launch-unverifiable`) whatever
+  `on_failure` says, because only a person can tell where the session's
+  turns are. The halt names its session, and the `mover:` line says to
+  settle it (hand it off or kill it) before `af accounts handoff reset
+  halt`; clearing first just halts again on the next retry. The same halt
+  recorded again keeps its first time. Any other failed move follows `on_failure`: the halt
+  (`move-failed`) under `halt`, a backoff under `skip`. A move that never
+  started, because another move was in flight or the session had a VS Code
+  tab, records nothing, and so does a failed retry of a move af had already
+  committed, which keeps its own retry budget.
 - **The verbs are daemon calls on every transport.** Local runs use the
   control socket; `--daemon-url`/`AF_DAEMON_URL` targets route over the
   authenticated HTTP API (`POST /v1/HandoffStatus`, `POST /v1/HandoffReset`)

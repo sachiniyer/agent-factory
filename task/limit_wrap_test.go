@@ -131,7 +131,7 @@ func TestClaudeResetWrappedBanner(t *testing.T) {
 				"     limit ·\n" +
 				"     resets\n" +
 				"     9:40am",
-			want:   time.Date(2026, 1, 2, 9, 40, 0, 0, now.Location()).UTC(), // today 9:40am host zone (20m ago, stale banner)
+			want:   time.Date(2026, 1, 3, 9, 40, 0, 0, now.Location()).UTC(), // tomorrow 9:40am host zone: a weekly time-only clause read after its clock time (#8634)
 			wantEv: "resets 9:40am",
 		},
 		{

@@ -88,7 +88,7 @@ func questionView(repoID string, st mail.QuestionState) (QuestionView, error) {
 	}
 	v := QuestionView{
 		ID: st.Question.ID, RepoID: repoID,
-		From: st.Question.From, To: st.Question.To, CreatedAt: st.Question.CreatedAt,
+		From: st.Question.From, FromSessionID: q.FromSessionID, To: st.Question.To, CreatedAt: st.Question.CreatedAt,
 		Question: q.Question, Header: q.Header, Options: q.Options,
 		Multi: q.Multi, AllowOther: q.AllowOther,
 		State: QuestionStateOpen,
@@ -183,6 +183,7 @@ func (s *controlServer) askQuestion(req AskQuestionRequest, resp *AskQuestionRes
 	q := mail.QuestionPayload{
 		Question: req.Question, Header: req.Header, Options: req.Options,
 		Multi: req.Multi, AllowOther: req.AllowOther,
+		FromSessionID: caller.sessionID, // stamped, never request-supplied
 	}
 	if err := mail.ValidateQuestion(&q); err != nil {
 		return askStoreError(err)
@@ -337,7 +338,7 @@ func (s *controlServer) listQuestions(req ListQuestionsRequest, resp *ListQuesti
 	if err := s.requireManagerReady(); err != nil {
 		return err
 	}
-	filter := mail.QuestionFilter{From: req.From, Since: req.Since}
+	filter := mail.QuestionFilter{From: req.From, Since: req.Since, FromSessionID: req.FromSessionID}
 	switch req.Order {
 	case "", QuestionOrderOldest, QuestionOrderNewest:
 	default:
@@ -348,7 +349,7 @@ func (s *controlServer) listQuestions(req ListQuestionsRequest, resp *ListQuesti
 		return &mailError{http.StatusBadRequest, fmt.Sprintf(
 			"%s: limit %d is negative — pass 0 for no limit", MailBadRequestLead, req.Limit)}
 	}
-	defer func() { boundQuestionList(resp, req.Limit, req.Order) }()
+	defer func() { BoundQuestionList(resp, req.Limit, req.Order) }()
 	switch req.State {
 	case "", QuestionStateOpen:
 		filter.Open = true
@@ -397,10 +398,10 @@ func (s *controlServer) listQuestions(req ListQuestionsRequest, resp *ListQuesti
 	return nil
 }
 
-// boundQuestionList applies a list request's limit and order to a response
+// BoundQuestionList applies a list request's limit and order to a response
 // built oldest first: Total counts every match, the list keeps the newest
 // limit of them (all when limit is 0), and order "newest" reverses it.
-func boundQuestionList(resp *ListQuestionsResponse, limit int, order string) {
+func BoundQuestionList(resp *ListQuestionsResponse, limit int, order string) {
 	resp.Total = len(resp.Questions)
 	if limit > 0 && len(resp.Questions) > limit {
 		resp.Questions = resp.Questions[len(resp.Questions)-limit:]

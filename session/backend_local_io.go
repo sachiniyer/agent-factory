@@ -127,7 +127,12 @@ func (b *LocalBackend) IsAlive(i *Instance) (bool, error) {
 	// "exists", so taking it here would report a wedged server as a live agent.
 	// ProbeSessionLiveness: an unlinked socket with a live server is unknown,
 	// not gone, so a live agent is never respawned over (#4135).
-	exists, known := ts.ProbeSessionLiveness()
+	// A session at the name that this home cannot prove is its own is unknown,
+	// never this home's live agent and never its death (#8109).
+	exists, known, notOurs := ts.ProbeSessionLiveness()
+	if notOurs != nil {
+		return false, notOurs
+	}
 	if !known {
 		return false, fmt.Errorf("%w: has-session while probing liveness", tmux.ErrTmuxTimeout)
 	}

@@ -2,6 +2,8 @@ package session
 
 import (
 	"errors"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -13,6 +15,8 @@ import (
 
 // requireCarryInstance is a limit-blocked Codex session on the registered
 // "old" account whose recorded thread is filed there, swapping into "work".
+// Its writer-lock directory holds no lock, so the orphan-turn guard finds the
+// thread free.
 func requireCarryInstance(t *testing.T) (*Instance, string) {
 	t.Helper()
 	carryAmbientProviderHomes(t)
@@ -21,6 +25,7 @@ func requireCarryInstance(t *testing.T) (*Instance, string) {
 	inst.Account, inst.accountAutoSelected = "old", true
 	recordOutgoingConversation(t, inst, tmux.ProgramCodex, carryTestID)
 	writeCarryFile(t, source, codexRolloutRel(carryTestID), codexRollout(inst.GetWorktreePath()))
+	require.NoError(t, os.Mkdir(filepath.Join(source, codexWriterLockDir), 0o700))
 	return inst, target
 }
 
@@ -34,7 +39,7 @@ func TestValidateAccountSwapRequiringCarryRefusesAPlanTimeFallback(t *testing.T)
 	writeCarryFile(t, target, codexRolloutRelDay(carryTestID, time.Date(2026, 9, 17, 0, 0, 0, 0, time.Local)),
 		codexRollout(inst.GetWorktreePath()))
 
-	err := inst.ValidateAccountSwapRequiringCarry("work")
+	err := inst.ValidateAccountSwapRequiringCarry("work", false)
 	var required *CarryRequiredError
 	require.ErrorAs(t, err, &required, "a plan that falls back must be refused under require_carry")
 	require.Equal(t, carryTargetHoldsOtherRolloutReason, required.Reason)
@@ -51,7 +56,7 @@ func TestValidateAccountSwapRequiringCarryRefusesAPlanTimeFallback(t *testing.T)
 // recorded as ValidateAccountSwap records it.
 func TestValidateAccountSwapRequiringCarryAdmitsACarry(t *testing.T) {
 	inst, _ := requireCarryInstance(t)
-	require.NoError(t, inst.ValidateAccountSwapRequiringCarry("work"))
+	require.NoError(t, inst.ValidateAccountSwapRequiringCarry("work", false))
 	require.NotNil(t, inst.accountSwapLaunch)
 	require.NotNil(t, inst.accountSwapLaunch.carry)
 	require.Empty(t, inst.accountSwapLaunch.carryFallback)
@@ -62,7 +67,7 @@ func TestValidateAccountSwapRequiringCarryRefusesWithoutAConversation(t *testing
 	carryAmbientProviderHomes(t)
 	inst, _ := carrySwapInstance(t, tmux.ProgramCodex)
 
-	err := inst.ValidateAccountSwapRequiringCarry("work")
+	err := inst.ValidateAccountSwapRequiringCarry("work", false)
 	var required *CarryRequiredError
 	require.ErrorAs(t, err, &required)
 	require.Equal(t, handoff.CarryUnrecorded, required.Code())
@@ -93,7 +98,7 @@ func TestValidateAccountSwapRequiringCarryExemptsOnlyTheCommittedSwap(t *testing
 		inst, _ := requireCarryInstance(t)
 		inst.pendingAccountSwap = &AccountSwapData{From: "old", To: "work",
 			CarryFallback: carryTargetHoldsOtherRolloutReason}
-		notRequired(t, inst.ValidateAccountSwapRequiringCarry("work"))
+		notRequired(t, inst.ValidateAccountSwapRequiringCarry("work", false))
 		fellBack(t, inst)
 	})
 	t.Run("committed to a carry whose plan now falls back", func(t *testing.T) {
@@ -106,7 +111,7 @@ func TestValidateAccountSwapRequiringCarryExemptsOnlyTheCommittedSwap(t *testing
 		// carry's plan falls back to a missing rollout.
 		inst.pendingAccountSwap = &AccountSwapData{From: "old", To: "work",
 			CarriedConversationID: carryTestID, CarrySourceAccount: "old"}
-		notRequired(t, inst.ValidateAccountSwapRequiringCarry("work"))
+		notRequired(t, inst.ValidateAccountSwapRequiringCarry("work", false))
 		fellBack(t, inst)
 	})
 	t.Run("pending for another account", func(t *testing.T) {
@@ -115,7 +120,7 @@ func TestValidateAccountSwapRequiringCarryExemptsOnlyTheCommittedSwap(t *testing
 			codexRollout(inst.GetWorktreePath()))
 		inst.pendingAccountSwap = &AccountSwapData{From: "old", To: "elsewhere",
 			CarryFallback: carryTargetHoldsOtherRolloutReason}
-		err := inst.ValidateAccountSwapRequiringCarry("work")
+		err := inst.ValidateAccountSwapRequiringCarry("work", false)
 		var required *CarryRequiredError
 		require.ErrorAs(t, err, &required, "a record for another account commits nothing to this one")
 		require.Equal(t, handoff.CarryDuplicated, required.Code())
@@ -135,4 +140,24 @@ func TestRequiredCarryRefusalOfAPlanThatCarriesNothing(t *testing.T) {
 
 	require.NoError(t, requiredCarryRefusal(false, false, nil, ""), "without require_carry nothing is refused")
 	require.NoError(t, requiredCarryRefusal(true, true, nil, ""), "a committed swap is exempt")
+}
+
+// The live mover may consume a pin Decide moves under include_pinned = true
+// (#6776, comment of 11-14 item 1): the entry point admits that session and
+// refuses it only for carry reasons. Without consumePin the pin still holds,
+// so the docs' "a pin is never overridden" promise stands for every caller
+// that did not opt in.
+func TestValidateAccountSwapRequiringCarryConsumesAPinOnlyWhenAsked(t *testing.T) {
+	inst, _ := requireCarryInstance(t)
+	inst.accountAutoSelected = false // "old" is an explicit --account pin
+
+	err := inst.ValidateAccountSwapRequiringCarry("work", false)
+	require.ErrorContains(t, err, "explicitly pinned")
+	require.Nil(t, inst.accountSwapLaunch)
+
+	require.NoError(t, inst.ValidateAccountSwapRequiringCarry("work", true))
+	require.NotNil(t, inst.accountSwapLaunch)
+	require.NotNil(t, inst.accountSwapLaunch.carry, "a consumed pin still carries")
+	require.True(t, inst.accountSwapLaunch.consumePin,
+		"the plan remembers the consumed pin so a copy-time re-plan does not refuse it")
 }

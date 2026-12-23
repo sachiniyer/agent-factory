@@ -79,7 +79,7 @@ func (i *Instance) committedConversationLaunch(program, workDir, account, id str
 	case recordedClaudeAbandoned:
 		launch, conversation = planLaunchConversation(newSessionID(), program)
 		return launch, conversation, conversation.HasID(), false, false
-	case recordedClaudeResume:
+	case recordedClaudeResume, recordedClaudeResumeUnattributed:
 		if resumed, ok := tmux.ResumeProgramWithConversationID(program, tmux.ProgramClaude, id); ok {
 			return resumed, AgentConversationData{
 				Agent:       tmux.ProgramClaude,

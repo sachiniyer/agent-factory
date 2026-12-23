@@ -1,9 +1,11 @@
 package daemon
 
 import (
+	"errors"
 	"fmt"
 	"sort"
 	"sync"
+	"time"
 
 	"github.com/sachiniyer/agent-factory/agentproto"
 	"github.com/sachiniyer/agent-factory/session"
@@ -25,6 +27,19 @@ const worktreeProbeConcurrency = 8
 // summary INFO line, since a reclaimed-archive backlog is a normal state, not
 // an anomaly.
 const worktreeMissingSummaryThreshold = 20
+
+// worktreeMissingWriteRetry is how long a repo whose worktree-missing write
+// failed for the whole file waits before the next attempt (#6976). The failure
+// is the file's — a full disk, a read-only remount, a lock held elsewhere — so
+// retrying it every one-second pass only rewrites nothing and logs it again.
+var worktreeMissingWriteRetry = 30 * time.Second
+
+// owedWorktreeWrite is a row a pass owes a write, and whether its flag
+// transition was already announced to clients by an earlier attempt.
+type owedWorktreeWrite struct {
+	instance  *session.Instance
+	announced bool
+}
 
 type worktreeProbeTarget struct {
 	repoID   string
@@ -56,6 +71,7 @@ func (m *Manager) refreshWorktreesMissing(targets []worktreeProbeTarget) {
 	var wg sync.WaitGroup
 	var mu sync.Mutex
 	var flagged []worktreeMissingFlag
+	owed := map[string][]owedWorktreeWrite{}
 	for _, target := range targets {
 		inst := target.instance
 		if inst == nil || inst.UserKilled() || inst.StartupStateUnknown() ||
@@ -67,14 +83,24 @@ func (m *Manager) refreshWorktreesMissing(targets []worktreeProbeTarget) {
 		go func(repoID string, inst *session.Instance) {
 			defer wg.Done()
 			defer func() { <-sem }()
-			if flag := m.refreshWorktreeMissing(repoID, inst); flag != nil {
-				mu.Lock()
+			flag, write, announced := m.probeWorktreeMissing(repoID, inst)
+			mu.Lock()
+			if flag != nil {
 				flagged = append(flagged, *flag)
-				mu.Unlock()
 			}
+			if write {
+				owed[repoID] = append(owed[repoID], owedWorktreeWrite{inst, announced})
+			}
+			mu.Unlock()
 		}(target.repoID, inst)
 	}
 	wg.Wait()
+	// One write per repo for the whole pass, after every probe has answered
+	// (#6976): each write rewrites every stored row, and the probes cannot
+	// write in parallel anyway — they serialize on the repo's locks.
+	for repoID, rows := range owed {
+		m.persistWorktreesMissing(repoID, rows)
+	}
 	m.logWorktreesMissing(flagged)
 }
 
@@ -134,23 +160,30 @@ func (m *Manager) logWorktreesMissing(flagged []worktreeMissingFlag) {
 // (forgetSessionRuntimeStateLocked). The field's doc lives here because
 // manager.go sits at its file-length limit.
 
-// refreshWorktreeMissing folds one presence probe of the tracked worktree into
-// the row's worktree-missing flag and, on a transition only, persists and
+// probeWorktreeMissing folds one presence probe of the tracked worktree into
+// the row's worktree-missing flag; on a transition only, the pass persists and
 // publishes it so every listing surface picks it up (#5102). Steady state costs
 // one bounded lstat and no write. It reports the transition to the caller —
 // nil when the row did not newly flag missing — and logging is the pass's,
 // after every probe has answered, so a backlog sweep can be summarized rather
 // than warned a row at a time (#5547).
 //
-// A transition whose write had to be abandoned (see persistWorktreeMissing) is
+// A transition whose write had to be abandoned (see persistWorktreesMissing) is
 // remembered and retried on later passes: the flag is sticky, so the probe will
 // never report that transition a second time.
-func (m *Manager) refreshWorktreeMissing(repoID string, instance *session.Instance) *worktreeMissingFlag {
+//
+// The write itself is the caller's, so a pass can batch it: this reports
+// whether the row owes one (a transition, or a retry of one that did not land)
+// and whether that transition was already announced.
+func (m *Manager) probeWorktreeMissing(repoID string, instance *session.Instance) (*worktreeMissingFlag, bool, bool) {
 	missing, changed := instance.RefreshWorktreeMissing()
 	key := stableSessionKey(repoID, instance)
-	if !changed && !m.takeWorktreeMissingUndurable(key) {
-		return nil
+	owed, announced := m.takeWorktreeMissingUndurable(key)
+	if !changed && !owed {
+		return nil, false, false
 	}
+	// A fresh transition changed memory again, so it is announced again.
+	announced = announced && !changed
 	var flag *worktreeMissingFlag
 	if changed && missing {
 		flag = &worktreeMissingFlag{
@@ -158,8 +191,7 @@ func (m *Manager) refreshWorktreeMissing(repoID string, instance *session.Instan
 			detail:   fmt.Sprintf("session %q: tracked worktree %s is gone (deleted outside af); flagging it — %s; if a directory reappears at that path, inspect it before acting, since af cannot verify it is the session's", instance.Title, instance.GetWorktreePath(), worktreeMissingRemedy(instance)),
 		}
 	}
-	m.persistWorktreeMissing(repoID, instance)
-	return flag
+	return flag, true, announced
 }
 
 // worktreeMissingRemedy names the resolution that actually exists for a row
@@ -186,8 +218,8 @@ func worktreeMissingRemedy(instance *session.Instance) string {
 	}
 }
 
-// persistWorktreeMissing writes and publishes the row for a flag transition
-// with the ordering the ordinary poll writer uses
+// persistWorktreesMissing writes and publishes every row of one repo that a pass
+// owes a write, in one storage write, with the ordering the ordinary poll writer uses
 // (persistPollChangeWithIdleEvidence): a lock-free gate, then the WHOLE
 // projection re-read and the op axis re-checked under the repo ordering lock.
 // An operation that began after the probe — a handoff's OpReplacing, say —
@@ -196,7 +228,9 @@ func worktreeMissingRemedy(instance *session.Instance) string {
 // would let a crash reload the intermediate payload as settled. Such a write is
 // ceded: the flag stays in memory and the transition is queued for a later
 // pass. A failed write is queued the same way, rather than left to the next
-// unrelated checkpoint. It reports whether the write landed.
+// unrelated checkpoint. Each row keeps its own op fence, retry queue and
+// publish; only the file I/O is shared. It reports whether each row's write
+// landed.
 //
 // The probe ran on a snapshot of the instance, outside every lock, so the
 // session may have been killed while it ran: a bounded lstat on a stalled
@@ -210,11 +244,14 @@ func worktreeMissingRemedy(instance *session.Instance) string {
 // session in every event-driven client, and the retry entry
 // forgetSessionRuntimeStateLocked just cleared would be re-added with nothing
 // left to ever take it (#5102).
-func (m *Manager) persistWorktreeMissing(repoID string, instance *session.Instance) bool {
-	if instance.GetInFlightOp() != session.OpNone {
-		m.settleWorktreeMissingWrite(repoID, instance, nil, false)
-		return false
-	}
+//
+// A row is announced once per transition — on the first attempt that reaches
+// it — never again on a retry. A write that fails for the whole file logs one
+// line for the repo and holds the repo's next attempt for worktreeMissingWriteRetry; rows owed meanwhile, new
+// transitions included, are announced and queued without a write.
+func (m *Manager) persistWorktreesMissing(repoID string, rows []owedWorktreeWrite) []bool {
+	landed := make([]bool, len(rows))
+	held := m.worktreeMissingWriteHeld(repoID)
 	repoStartLock := m.startLockForRepo(repoID)
 	repoStartLock.Lock()
 	defer repoStartLock.Unlock()
@@ -222,31 +259,102 @@ func (m *Manager) persistWorktreeMissing(repoID string, instance *session.Instan
 	// restore's lock-free admission write cannot be overtaken by this snapshot.
 	rowLock := m.rowWriteLockForRepo(repoID)
 	rowLock.Lock()
-	data := instance.ToInstanceData()
-	if data.InFlightOp != session.OpNone {
-		rowLock.Unlock()
-		m.settleWorktreeMissingWrite(repoID, instance, nil, false)
-		return false
+	datas := make([]*session.InstanceData, len(rows))
+	var batch []session.InstanceData
+	var written []int
+	for i, row := range rows {
+		if (held && row.announced) || row.instance.GetInFlightOp() != session.OpNone {
+			continue
+		}
+		data := row.instance.ToInstanceData()
+		if data.InFlightOp != session.OpNone {
+			continue
+		}
+		datas[i] = &data
+		batch = append(batch, data)
+		written = append(written, i)
 	}
-	err := persistInstanceData(repoID, data)
+	errs := make([]error, len(rows))
+	var fileErr error
+	if held {
+		fileErr = errWorktreeMissingWriteHeld
+	} else if len(batch) > 0 {
+		var batchErrs []error
+		batchErrs, fileErr = persistInstancesData(repoID, batch)
+		for k, i := range written {
+			if fileErr == nil {
+				errs[i] = batchErrs[k]
+			}
+		}
+	}
 	rowLock.Unlock()
-	// Memory has changed either way; clients converge on it, as with every
-	// other poll publish.
-	if !m.settleWorktreeMissingWrite(repoID, instance, &data, err == nil) {
-		return false
+	if fileErr != nil && !errors.Is(fileErr, errWorktreeMissingWriteHeld) {
+		m.warn().Printf("failed to persist worktree-missing state for %d sessions (will retry): %v", len(written), fileErr)
+		m.holdWorktreeMissingWrites(repoID)
 	}
-	if err != nil {
-		m.warn().Printf("failed to persist worktree-missing state for %q (will retry): %v", instance.Title, err)
-		return false
+	for i, row := range rows {
+		data := datas[i]
+		if data == nil {
+			// Ceded to an operation, or already announced while the repo's
+			// writes are held: the flag stays in memory and the transition is
+			// queued for a later pass, announced as before.
+			m.settleWorktreeMissingWrite(repoID, row.instance, nil, false, row.announced)
+			continue
+		}
+		err := errs[i]
+		if fileErr != nil {
+			err = fileErr
+		}
+		announce := data
+		if row.announced {
+			announce = nil
+		}
+		// Memory has changed either way; clients converge on it, as with
+		// every other poll publish.
+		if !m.settleWorktreeMissingWrite(repoID, row.instance, announce, err == nil, true) {
+			continue
+		}
+		if err != nil {
+			if fileErr == nil {
+				m.warn().Printf("failed to persist worktree-missing state for %q (will retry): %v", row.instance.Title, err)
+			}
+			continue
+		}
+		landed[i] = true
 	}
-	return true
+	return landed
 }
 
-// settleWorktreeMissingWrite is persistWorktreeMissing's tail, under m.mu: if
+// errWorktreeMissingWriteHeld stands in for the write a backed-off repo did
+// not attempt.
+var errWorktreeMissingWriteHeld = errors.New("worktree-missing write held after a failed write")
+
+func (m *Manager) worktreeMissingWriteHeld(repoID string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	until, ok := m.worktreeMissingWriteBackoff[repoID]
+	if ok && !nowFunc().Before(until) {
+		delete(m.worktreeMissingWriteBackoff, repoID)
+		return false
+	}
+	return ok
+}
+
+func (m *Manager) holdWorktreeMissingWrites(repoID string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.worktreeMissingWriteBackoff == nil {
+		m.worktreeMissingWriteBackoff = make(map[string]time.Time)
+	}
+	m.worktreeMissingWriteBackoff[repoID] = nowFunc().Add(worktreeMissingWriteRetry)
+}
+
+// settleWorktreeMissingWrite is persistWorktreesMissing's tail, under m.mu: if
 // instance is still the tracked row it publishes data (when there is a write to
-// announce) and queues a retry for a write that did not land. It reports
-// whether the row was still tracked; a killed row gets neither.
-func (m *Manager) settleWorktreeMissingWrite(repoID string, instance *session.Instance, data *session.InstanceData, durable bool) bool {
+// announce) and queues a retry for a write that did not land, remembering
+// whether its transition has been announced. It reports whether the row was
+// still tracked; a killed row gets neither.
+func (m *Manager) settleWorktreeMissingWrite(repoID string, instance *session.Instance, data *session.InstanceData, durable, announced bool) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if !m.tracksInstanceLocked(repoID, instance) {
@@ -257,9 +365,9 @@ func (m *Manager) settleWorktreeMissingWrite(repoID string, instance *session.In
 	}
 	if !durable {
 		if m.worktreeMissingUndurable == nil {
-			m.worktreeMissingUndurable = make(map[string]struct{})
+			m.worktreeMissingUndurable = make(map[string]bool)
 		}
-		m.worktreeMissingUndurable[stableSessionKey(repoID, instance)] = struct{}{}
+		m.worktreeMissingUndurable[stableSessionKey(repoID, instance)] = announced
 	}
 	return true
 }
@@ -281,12 +389,10 @@ func (m *Manager) tracksInstanceLocked(repoID string, instance *session.Instance
 	return false
 }
 
-func (m *Manager) takeWorktreeMissingUndurable(key string) bool {
+func (m *Manager) takeWorktreeMissingUndurable(key string) (owed, announced bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if _, ok := m.worktreeMissingUndurable[key]; !ok {
-		return false
-	}
+	announced, owed = m.worktreeMissingUndurable[key]
 	delete(m.worktreeMissingUndurable, key)
-	return true
+	return owed, announced
 }

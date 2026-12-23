@@ -81,9 +81,6 @@ func TestSnapshotRefusesAShallowRepo(t *testing.T) {
 	_, err = TakeSnapshot(context.Background(), shallow, "feat", "s", t.TempDir())
 	require.ErrorContains(t, err, "shallow")
 	require.ErrorContains(t, err, "git fetch --unshallow")
-	require.Error(t, CheckShallow(context.Background(), shallow), "the dry run refuses too")
-	_, err = Describe(context.Background(), Session{Title: "t", Branch: "feat", Worktree: shallow}, Host{Name: "h"}, Options{})
-	require.ErrorContains(t, err, "shallow")
 }
 
 // #5975: cancelling mid-snapshot removes the ref, so the next move is not blocked.
@@ -133,10 +130,10 @@ func TestRunRefusesToProceedWhenTheDestinationDiffers(t *testing.T) {
 	dir := repoWithWork(t)
 	s := Session{ID: "sess-1", Title: "t", Branch: "feat", Worktree: dir}
 	f := &fakeSteps{destTree: "deadbeef"}
-	err := Run(context.Background(), f, s, Host{Name: "h"}, Options{TempDir: t.TempDir()})
+	_, err := Run(context.Background(), f, s, Host{Name: "h"}, Options{TempDir: t.TempDir()})
 	require.ErrorContains(t, err, "not the snapshot's")
 	assert.NotContains(t, f.calls, "start", "the agent is not started on a wrong tree")
-	assert.NotContains(t, f.calls, "archive", "and the source is not released")
+	assert.NotContains(t, f.calls, "release", "and the source is not released")
 	assert.Equal(t, 1, f.reaped)
 	assert.Empty(t, snapRefs(t, dir))
 }
@@ -303,10 +300,10 @@ func TestRunKeepsTheSourceWhenAFlaggedFileIsStaleAtTheDestination(t *testing.T) 
 		require.NoError(t, os.WriteFile(filepath.Join(dst, "a.txt"), []byte("stale\n"), 0o644)) // the edit never arrived
 		return sh(snap.VerifyCommand()), nil
 	}
-	err := Run(context.Background(), f, s, Host{Name: "h"}, Options{TempDir: t.TempDir()})
+	_, err := Run(context.Background(), f, s, Host{Name: "h"}, Options{TempDir: t.TempDir()})
 	require.ErrorContains(t, err, "not the snapshot's")
 	assert.NotContains(t, f.calls, "start")
-	assert.NotContains(t, f.calls, "archive")
+	assert.NotContains(t, f.calls, "release")
 }
 
 // #6033: paths that git quotes (spaces, non-ASCII) go through the same flag clear

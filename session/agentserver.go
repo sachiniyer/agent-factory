@@ -89,6 +89,9 @@ type StagedDraftChecker interface {
 func SendPromptWithStatus(server AgentServer, prompt string) (PromptDeliveryStatus, error) {
 	if reporter, ok := server.(PromptDeliveryReporter); ok {
 		status, err := reporter.SendPromptWithStatus(prompt)
+		if errors.Is(err, ErrEndpointRefused) {
+			return PromptNotDelivered, err // nothing left this machine (#8669)
+		}
 		if err != nil {
 			return PromptCouldNotConfirm, err
 		}
@@ -313,6 +316,9 @@ type Observation struct {
 	// narrower contract already asserts the observation ran — and a remote
 	// observation resolves the wire field's compat default before here.
 	Captured bool
+	// AliveByCapture reports that this snapshot's own capture already answered
+	// what Alive would ask (#6976). Only the local tmux backend sets it.
+	AliveByCapture bool
 	// Reflow marks an Updated observation whose change is attributed to a
 	// daemon-driven viewer resize — the pane reflowed or repainted under a
 	// size-changing resize-window apply (#7434). It is churn, not the agent's

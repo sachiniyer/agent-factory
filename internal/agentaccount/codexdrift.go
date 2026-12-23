@@ -1,8 +1,13 @@
 package agentaccount
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"io/fs"
+	"os"
 	"path/filepath"
-	"reflect"
 )
 
 // codexRuntimeCompareKeys are the effective settings a moved session must not
@@ -22,8 +27,11 @@ import (
 // malformed inactive table is incomparable here because codexRuntimeSource
 // does not validate it outside workspace-write. Any cross-mode asymmetry is
 // already caught by the sandbox_mode key earlier in this list, so this gate
-// cannot hide a widening.
-var codexRuntimeCompareKeys = []string{"model", "model_reasoning_effort", "approval_policy", "sandbox_mode", "sandbox_workspace_write"}
+// cannot hide a widening. mcp_servers is part of the effective sandbox
+// surface (#6776 phase 3, 11-05 (a)): an MCP server runs outside the agent's
+// sandbox, so a home with another server set reaches different things. Its
+// values can hold tokens, so it is compared by digest like every key here.
+var codexRuntimeCompareKeys = []string{"model", "model_reasoning_effort", "approval_policy", "sandbox_mode", "sandbox_workspace_write", "mcp_servers"}
 
 // CodexRuntimeDriftKey compares the effective runtime settings of a source
 // home (the session's own account dir, or the ambient home) against a
@@ -47,9 +55,18 @@ var codexRuntimeCompareKeys = []string{"model", "model_reasoning_effort", "appro
 // sandbox mode cannot be proven. Unevaluable also makes the candidate
 // ineligible; the caller names the reason.
 //
-// No credential material, profile, or provider configuration is compared or
-// copied — the same boundary the registration seeder holds.
-func CodexRuntimeDriftKey(sourceDir, targetDir, program string) (key string, incomparable bool) {
+// Where both homes omit approval_policy or sandbox_mode, codex derives the
+// value from project trust, so the omission is equal only when the homes'
+// trust rows are; otherwise the candidate is unevaluable. Given the session's
+// folders (worktree, repository root), only their rows count. A selected profile
+// that sets a compared key codex does not read from a profile (mcp_servers,
+// sandbox_workspace_write) is unevaluable too.
+//
+// No credential material, profile, or provider configuration is copied —
+// the same boundary the registration seeder holds. mcp_servers may carry
+// tokens, so every value is compared only as a sha256 digest and none is
+// returned: the key names the drift, never its value.
+func CodexRuntimeDriftKey(sourceDir, targetDir, program string, folders ...string) (key string, incomparable bool) {
 	_, sourceDoc, err := readCodexSettings(filepath.Join(sourceDir, "config.toml"))
 	if err != nil || sourceDoc == nil {
 		return "", true
@@ -66,13 +83,19 @@ func CodexRuntimeDriftKey(sourceDir, targetDir, program string) (key string, inc
 	if reason != "" {
 		return "", true
 	}
+	if k := codexProfileUnreadKey(sourceDoc); k != "" {
+		return k, true
+	}
+	if k := codexProfileUnreadKey(targetDoc); k != "" {
+		return k, true
+	}
 	// The one question the launch program can settle for this compare: could
 	// it change the sandbox mode or the selected profile? Only a program
 	// provably built of af's own argument words answers no; anything else —
 	// another -c operand, a mode or profile flag, a wrapper — answers yes,
 	// and sandbox_workspace_write must be compared even when both configs
 	// call it inert (#6902).
-	programNeutral := codexProgramSandboxNeutral(program)
+	programNeutral, programFixesRuntime := codexProgramClass(program)
 	for _, k := range codexRuntimeCompareKeys {
 		// sandbox_workspace_write is only effective under workspace-write.
 		// codexRuntimeSource shape-validates the table only in that mode, and
@@ -108,9 +131,129 @@ func CodexRuntimeDriftKey(sourceDir, targetDir, program string) (key string, inc
 		}
 		sv, sOK := source[k]
 		tv, tOK := target[k]
-		if sOK != tOK || (sOK && !reflect.DeepEqual(sv, tv)) {
+		if sOK != tOK {
+			return k, false
+		}
+		if !sOK {
+			continue
+		}
+		sd, sDigest := codexSettingDigest(sv)
+		td, tDigest := codexSettingDigest(tv)
+		if !sDigest || !tDigest {
+			return k, true
+		}
+		if sd != td {
 			return k, false
 		}
 	}
+	// Both homes agree on every key above. Where both omit approval_policy or
+	// sandbox_mode, codex derives it from the folders' trust rows, so those
+	// must be equal too. A launch program that fixes both leaves trust nothing
+	// to derive (#8716 review), unless a folder has its own .codex/config.toml,
+	// which codex loads only for a trusted folder.
+	_, sandboxSet := source["sandbox_mode"]
+	_, approvalSet := source["approval_policy"]
+	only, local, err := codexSessionFolders(folders)
+	if err != nil {
+		return "", true
+	}
+	if local || ((!sandboxSet || !approvalSet) && !programFixesRuntime) {
+		sd, sOK := codexTrustDigest(sourceDoc, only)
+		td, tOK := codexTrustDigest(targetDoc, only)
+		if !sOK || !tOK || sd != td {
+			return "", true
+		}
+	}
 	return "", false
+}
+
+// codexProfileRuntimeKeys are the compared keys codex reads from a selected
+// profile (ConfigProfile: model, reasoning effort, approval, sandbox mode).
+var codexProfileRuntimeKeys = map[string]bool{
+	"model": true, "model_reasoning_effort": true, "approval_policy": true, "sandbox_mode": true,
+}
+
+// codexProfileUnreadKey names a compared key the selected profile sets that
+// codex may not read there (mcp_servers, sandbox_workspace_write). The
+// overlay would let that profile value stand in for the root's, hiding a
+// real difference (#8716 independent review), so the caller treats it as
+// unverifiable rather than guess which one codex uses.
+func codexProfileUnreadKey(doc map[string]any) string {
+	profile, _ := codexSelectedProfile(doc)
+	for _, k := range codexRuntimeCompareKeys {
+		if _, set := profile[k]; set && !codexProfileRuntimeKeys[k] {
+			return k
+		}
+	}
+	return ""
+}
+
+// codexSessionFolders returns the [projects] keys that can name folders (as
+// given and symlink-resolved) and whether any has a .codex/config.toml.
+func codexSessionFolders(folders []string) (keys map[string]bool, local bool, err error) {
+	keys = map[string]bool{}
+	for _, folder := range folders {
+		if folder == "" {
+			continue
+		}
+		keys[filepath.Clean(folder)] = true
+		if resolved, rerr := filepath.EvalSymlinks(folder); rerr == nil {
+			keys[filepath.Clean(resolved)] = true
+		}
+		if _, serr := os.Stat(filepath.Join(folder, ".codex", "config.toml")); serr == nil {
+			local = true
+		} else if !errors.Is(serr, fs.ErrNotExist) {
+			return nil, false, serr
+		}
+	}
+	return keys, local, nil
+}
+
+// codexTrustDigest digests the home's root [projects] trust rows: folder →
+// trust_level, nothing else from each row; only the rows in only, when given.
+// Profiles cannot set trust. ok is
+// false when the table has a shape codex's own schema would not accept
+// (projects or an entry that is not a table, a trust_level that is not a
+// string), because then af cannot say what codex derives from it.
+func codexTrustDigest(doc map[string]any, only map[string]bool) (digest string, ok bool) {
+	rows := map[string]string{}
+	if raw, exists := doc["projects"]; exists {
+		projects, isTable := raw.(map[string]any)
+		if !isTable {
+			return "", false
+		}
+		for folder, entry := range projects {
+			row, isTable := entry.(map[string]any)
+			if !isTable {
+				return "", false
+			}
+			if len(only) > 0 && !only[filepath.Clean(folder)] {
+				continue
+			}
+			level, exists := row["trust_level"]
+			if !exists {
+				continue
+			}
+			name, isString := level.(string)
+			if !isString {
+				return "", false
+			}
+			rows[folder] = name
+		}
+	}
+	return codexSettingDigest(rows)
+}
+
+// codexSettingDigest is the only form in which the compare sees a value: a
+// sha256 of its canonical JSON (object keys sorted). mcp_servers can hold
+// tokens in env or headers, so values are hashed, never kept, printed or
+// returned. ok is false when the value cannot be encoded; the caller treats
+// that as unverifiable, never as equal.
+func codexSettingDigest(v any) (digest string, ok bool) {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return "", false
+	}
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:]), true
 }

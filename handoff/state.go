@@ -71,8 +71,10 @@ type State struct {
 
 // Halt is the durable halt record: when the mover stopped and why.
 type Halt struct {
-	At     time.Time `json:"at"`
-	Reason string    `json:"reason"`
+	At         time.Time `json:"at"`
+	Reason     string    `json:"reason"`
+	SessionKey string    `json:"session_key,omitempty"` // the session to settle, when one caused it
+	Title      string    `json:"title,omitempty"`
 }
 
 // stateKeys are the top-level fields this binary models in the state file;
@@ -233,13 +235,16 @@ func (s *Store) HaltedAt() (*Halt, error) {
 // instant engine-originated moves are stopped until an operator clears the
 // record. The live-mover slice is the writer; the reset surface and af quota
 // are the readers. A halt carries a reason — a reasonless halt would stop
-// the mover silently, which is the failure R16 exists to prevent.
-func (s *Store) RecordHalt(reason string, at time.Time) error {
+// the mover silently, which is the failure R16 exists to prevent. The same
+// reason for the same session keeps the standing record, so one halt is one.
+func (s *Store) RecordHalt(reason, sessionKey, title string, at time.Time) error {
 	if reason == "" || at.IsZero() {
 		return fmt.Errorf("halt needs a reason and a timestamp, got %q / %v", reason, at)
 	}
 	return s.mutate(func(state *State) error {
-		state.Halted = &Halt{At: at, Reason: reason}
+		if h := state.Halted; h == nil || h.Reason != reason || h.SessionKey != sessionKey {
+			state.Halted = &Halt{At: at, Reason: reason, SessionKey: sessionKey, Title: title}
+		}
 		return nil
 	})
 }

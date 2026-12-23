@@ -10,6 +10,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/sachiniyer/agent-factory/config"
 	"github.com/sachiniyer/agent-factory/mail"
 	"github.com/sachiniyer/agent-factory/session"
 )
@@ -366,4 +367,116 @@ func TestNotDeliveredSettlementRetiresTheSendsOwnDispatch(t *testing.T) {
 			assert.Equal(t, tc.stayOpen, stillOpen)
 		})
 	}
+}
+
+// #8560: the settlement must survive a daemon restart during the outage, and
+// re-arm from nothing but the durable marker the arm wrote.
+
+// The marker is a sentence on the durable record. Records written by released
+// versions carry exactly this text: if the wording changes, awaitingReconnect
+// must still accept this one, or a restart across the upgrade drops them.
+func TestAwaitingMarkerStillReadsRecordsFromReleasedVersions(t *testing.T) {
+	assert.True(t, awaitingReconnect("the session's host stopped answering right after this prompt was sent; "+
+		"af settles whether it arrived once the host reconnects. Do not resend it yet"))
+	assert.False(t, awaitingReconnect(unreachableSendUnprovenNote))
+	assert.False(t, awaitingReconnect(""))
+}
+
+// restart drops the daemon's memory of armed settlements, as a restart does.
+func (fx *hostWakeFixture) restart() {
+	fx.m.pausedMu.Lock()
+	fx.m.unreachableSends = nil
+	fx.m.pausedMu.Unlock()
+}
+
+func TestRestartDuringTheOutageReArmsFromTheMarker(t *testing.T) {
+	fx := newHostWakeFixture(t)
+	inst, _ := fx.track(t, "restarted")
+	key := stableSessionKey(fx.repoID, inst)
+	at := unprovenSendTo(t, inst, session.PromptSentUnverified)
+	fx.m.wakeAfterUnprovenSend(fx.repoID, inst, session.PromptSentUnverified, nil, nil, at, "")
+	fx.m.backgroundMutationWG.Wait()
+	require.True(t, fx.unreachableSendArmed(inst))
+	require.True(t, awaitingReconnect(inst.LastPromptDeliveryNote()), "arming writes the durable marker")
+	// Owed to the settlement retry, which writes under the session's op fence
+	// (Codex on #8677), and stored by the poll's next flush.
+	fx.m.FlushOwedSettlements()
+	raw, err := config.LoadRepoInstances(fx.repoID)
+	require.NoError(t, err)
+	assert.Contains(t, string(raw), "Do not resend it yet", "and stores it")
+
+	fx.restart()
+	// Finding 4: the attached-session backstop admits the rebuilt settlement.
+	assert.True(t, fx.m.unreachableSendPending(key, inst))
+	fx.restart()
+	// Finding 2: the daemon's clock is well past the captures, and the first
+	// reconnected frame still feeds the watch.
+	fx.advance(time.Hour)
+	assert.True(t, fx.feedReconnected(inst, at, 30*time.Second, reverifyBusyRow("5s")), "the first frame drops the marker, for the poll to store")
+	assert.Empty(t, inst.LastPromptDeliveryNote())
+	require.True(t, fx.feedReconnected(inst, at, 31*time.Second, reverifyBusyRow("6s")))
+	_, status := inst.LastPromptDelivery()
+	assert.Equal(t, session.PromptDelivered, status)
+	assert.Empty(t, inst.LastPromptDeliveryNote())
+}
+
+// Codex on #8677: the evidence window starts at the first reconnected frame
+// and is not durable. A restart past that frame must not open a fresh window
+// in which an unrelated later turn could promote the old prompt.
+func TestRestartAfterTheReconnectDoesNotReopenTheWindow(t *testing.T) {
+	fx := newHostWakeFixture(t)
+	inst, _ := fx.track(t, "late")
+	key := stableSessionKey(fx.repoID, inst)
+	at := unprovenSendTo(t, inst, session.PromptSentUnverified)
+	fx.m.armUnreachableSend(fx.repoID, inst, nil, at, true, "")
+	require.True(t, inst.NoteRecordedPromptUnproven(at, unreachableSendAwaitingNote))
+
+	assert.True(t, fx.feedReconnected(inst, at, 30*time.Second, reverifyIdleRow()))
+	fx.restart()
+	assert.False(t, fx.m.unreachableSendPending(key, inst))
+	assert.False(t, fx.feedReconnected(inst, at, time.Hour, reverifyBusyRow("5s")))
+	assert.False(t, fx.feedReconnected(inst, at, time.Hour+time.Second, reverifyBusyRow("6s")))
+	_, status := inst.LastPromptDelivery()
+	assert.Equal(t, session.PromptSentUnverified, status, "an unrelated later turn never promotes it")
+}
+
+func TestOnlyAnAwaitingRecordReArms(t *testing.T) {
+	fx := newHostWakeFixture(t)
+	inst, _ := fx.track(t, "plain")
+	key := stableSessionKey(fx.repoID, inst)
+
+	// Finding 3: a host that answered the probe wrote no marker.
+	at := unprovenSendTo(t, inst, session.PromptSentUnverified)
+	assert.False(t, fx.m.unreachableSendPending(key, inst))
+	assert.False(t, fx.feedReconnected(inst, at, time.Minute, reverifyBusyRow("5s")))
+	assert.False(t, fx.unreachableSendArmed(inst))
+
+	// Finding 1: a settled unproven send keeps its status but not the marker,
+	// so its evidence window never runs again.
+	require.True(t, inst.NoteRecordedPromptUnproven(at, unreachableSendAwaitingNote))
+	require.True(t, fx.m.unreachableSendPending(key, inst))
+	require.True(t, inst.NoteRecordedPromptUnproven(at, unreachableSendUnprovenNote))
+	fx.restart()
+	assert.False(t, fx.m.unreachableSendPending(key, inst))
+	assert.False(t, fx.unreachableSendArmed(inst))
+}
+
+// Codex on #8677: the poll can re-arm from the marker and observe the first
+// reconnected frame before the live arm runs. The live arm must keep that
+// entry's evidence window, or a turn after the window could read as this send's.
+func TestLiveArmKeepsTheWindowOfAnAlreadyObservingRebuild(t *testing.T) {
+	fx := newHostWakeFixture(t)
+	inst, _ := fx.track(t, "raced")
+	at := unprovenSendTo(t, inst, session.PromptSentUnverified)
+	require.True(t, inst.NoteRecordedPromptUnproven(at, unreachableSendAwaitingNote))
+
+	assert.True(t, fx.feedReconnected(inst, at, 30*time.Second, reverifyIdleRow()), "rebuilt, observing, marker dropped")
+	fx.m.armUnreachableSend(fx.repoID, inst, nil, at, true, "")
+
+	past := 30*time.Second + sendReverifyWindow + time.Second
+	fx.feedReconnected(inst, at, past, reverifyBusyRow("5s"))
+	fx.feedReconnected(inst, at, past+time.Second, reverifyBusyRow("6s"))
+	_, status := inst.LastPromptDelivery()
+	assert.Equal(t, session.PromptSentUnverified, status, "a turn past the first window is not this send's")
+	assert.Equal(t, unreachableSendUnprovenNote, inst.LastPromptDeliveryNote())
 }

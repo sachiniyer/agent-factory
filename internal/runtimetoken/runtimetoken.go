@@ -24,6 +24,7 @@ import (
 	"encoding/base64"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 
@@ -225,8 +226,32 @@ func SessionDir() (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("agent-server cannot resolve its own binary path: %w", err)
 	}
-	return sessionLaunchDir(exe, argv0()), nil
+	return sessionLaunchDir(exe, launchPath(argv0())), nil
 }
+
+// launchPath is argv[0] as a path. A bare name, as an agent types "af", is
+// looked up on PATH; the pane's PATH may reach the session directory through a
+// link to it (session/pane_path_dir.go), so that directory, never the binary,
+// is resolved. A binary link into the per-host cache is left for
+// sessionLaunchDir's same-file check to see through.
+func launchPath(arg0 string) string {
+	if arg0 == "" || strings.ContainsRune(arg0, filepath.Separator) {
+		return arg0
+	}
+	found, err := lookPath(arg0)
+	if err != nil {
+		return arg0
+	}
+	if abs, err := filepath.Abs(found); err == nil {
+		found = abs
+	}
+	if dir, err := filepath.EvalSymlinks(filepath.Dir(found)); err == nil {
+		found = filepath.Join(dir, filepath.Base(found))
+	}
+	return found
+}
+
+var lookPath = exec.LookPath
 
 // SuppliedAgentServerToken reads the token a W1.1 provision placed beside THIS
 // binary's session-specific launch path — <dirname(argv[0])>/af-server-token — when one exists. It returns

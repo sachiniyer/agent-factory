@@ -89,6 +89,41 @@ func TestArchiveCleanupDue(t *testing.T) {
 	assert.True(t, archiveCleanupDue(legacy, after, now), "a legacy row falls back to updated_at, as prune does")
 }
 
+// TestArchiveCleanupPass_SkipsARefusedArchive: an archive refused before it
+// commits — #8729's unsaved proposal edits, or any other refusal — cancels the
+// fence and leaves the row live with no archive time. However long it has been
+// idle, the cleanup never runs for it.
+func TestArchiveCleanupPass_SkipsARefusedArchive(t *testing.T) {
+	manager, repoID, _ := archiveCleanupTestManager(t, "true")
+	idle := time.Now().Add(-40 * 24 * time.Hour)
+	inst, err := session.FromInstanceData(session.InstanceData{
+		ID: "refused", Title: "refused", Status: session.Ready, Liveness: session.LiveReady,
+		CreatedAt: idle.Add(-time.Hour), UpdatedAt: idle, Branch: "af/refused",
+		Worktree: session.GitWorktreeData{RepoPath: "/repos/p", WorktreePath: "/worktrees/refused",
+			SessionName: "refused", BranchName: "af/refused"},
+	})
+	require.NoError(t, err)
+	// The refusal path in archiveRemoteSession: the fence goes up, then is cancelled.
+	require.NoError(t, inst.Transition(session.BeginArchive()))
+	require.NoError(t, inst.Transition(session.CancelArchive()))
+	manager.mu.Lock()
+	manager.instances[daemonInstanceKey(repoID, "refused")] = inst
+	manager.mu.Unlock()
+
+	data := inst.ToInstanceData()
+	require.NotEqual(t, session.LiveArchived, data.Liveness, "premise: a refused archive leaves the row live")
+	require.True(t, data.ArchivedAt.IsZero(), "premise: a refused archive stamps no archive time")
+	assert.False(t, archiveCleanupDue(data, 30*24*time.Hour, time.Now()))
+
+	ran := 0
+	stubArchiveCleanupRun(t, func(context.Context, string, session.InstanceData, []string) error {
+		ran++
+		return nil
+	})
+	manager.runArchiveCleanupPass(context.Background())
+	assert.Zero(t, ran, "the cleanup command ran for a session whose archive was refused")
+}
+
 // TestArchiveCleanupPass_BacklogRestartContinuesWithoutRepeats is #6316's
 // first-run case: over a thousand archives are due the moment the keys are set.
 // A shutdown part-way through stops the pass, hands back the interrupted

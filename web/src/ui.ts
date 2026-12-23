@@ -56,6 +56,7 @@ import {
   isRestoringLiveSession,
   idleReasonDetail,
   pausedDetail,
+  setupRunningDetail,
   killPendingDetail,
   unreachableDetail,
   isLimitReached,
@@ -71,7 +72,7 @@ import {
   operatorKind,
   rowDot,
   rowStatus,
-  rowTitle,
+  rowTitleParts,
   isOffBoxWorkspace,
   sessionWarningText,
 } from "./status.js";
@@ -102,6 +103,7 @@ import {
   type TaskData,
   TabKind,
 } from "./types.js";
+import { phoneMedia } from "./phone.js";
 
 /** The daemon's stable reason codes for a skipped repo (daemon/snapshot.go). Mirror
  *  the exact strings the Go side stamps so the web never reclassifies a reason the
@@ -1100,7 +1102,7 @@ export class AppShell {
   // stays mounted while another view shows — hidden, not destroyed — so switching
   // views never tears down the focused terminal or its scrollback.
   private readonly viewTabs: Map<View, HTMLElement>;
-  private readonly phone = window.matchMedia("(max-width: 768px)");
+  private readonly phone = phoneMedia();
   private readonly header: HTMLElement;
   private readonly viewNav: HTMLElement;
   private sessionFirst: ReturnType<typeof sessionFirstComposition> | null = null;
@@ -3942,16 +3944,33 @@ export function sessionRow(
   const killable = isKillableSession(s);
   const managed = isActionableSession(s) || killable;
 
-  const title = h("div", { class: "af-row-title" }, rowTitle(s));
+  // The prefixes and the name are separate boxes so CSS gives the name its share
+  // and shrinks the prefixes first (#8712); the row's text, and so its accessible
+  // name, is still every prefix followed by the name.
+  const parts = rowTitleParts(s);
+  const title = h("div", { class: "af-row-title" });
+  if (parts.prefixes.length > 0) {
+    title.append(
+      h(
+        "span",
+        { class: "af-row-prefixes" },
+        ...parts.prefixes.map((p) => h("span", { class: p.reset ? "af-row-reset" : "af-row-badge" }, p.text)),
+      ),
+    );
+  }
+  title.append(h("span", { class: "af-row-name" }, parts.name));
   // The outage detail outranks the idle reason: it explains why every other
   // fact on the row may be stale, so it renders even on unselected rows — the
   // TUI keeps it for the same reason (#5571 W1.3). The pause detail sits in
   // the same slot (#5571 W11): a suspended row's stillness is its story.
   // A pending kill outranks both (#8381): the session is going away whichever
-  // way the sandbox is.
+  // way the sandbox is. An off-box setup still running (#5571 W2.6) takes the
+  // slot last: it is why the agent may be slow to come up.
   const killDetailText = killPendingDetail(s);
   const pauseDetailText = killDetailText === "" ? pausedDetail(s) : "";
-  const outageDetail = killDetailText || pauseDetailText || unreachableDetail(s);
+  const unreachableText = unreachableDetail(s);
+  const setupDetailText = killDetailText || pauseDetailText || unreachableText ? "" : setupRunningDetail(s);
+  const outageDetail = killDetailText || pauseDetailText || unreachableText || setupDetailText;
   const idleDetail = outageDetail === "" ? idleReasonDetail(s) : outageDetail;
   const branchParts: Array<Node | string> = [];
   if ((selected || outageDetail !== "") && idleDetail) {
@@ -3964,6 +3983,10 @@ export function sessionRow(
       // Repaint hook: refreshIdleReasonAges re-ages the pause like the outage.
       idle.dataset.pausedSince = s.paused.since;
       idle.dataset.pausedReason = s.paused.reason ?? "";
+    } else if (setupDetailText !== "" && s.setup_running?.since) {
+      // Repaint hook: refreshIdleReasonAges re-ages the running setup.
+      idle.dataset.setupSince = s.setup_running.since;
+      idle.dataset.setupOutput = s.setup_running.output?.at(-1) ?? "";
     } else if (outageDetail !== "" && s.unreachable) {
       // Repaint hook: refreshIdleReasonAges re-ages the outage without a
       // session event, exactly like the pane-churn arm below.
@@ -4087,6 +4110,10 @@ export function refreshIdleReasonAges(root: ParentNode, now: Date = new Date()):
     if (detail !== "") {
       idle.textContent = detail;
     }
+  }
+  for (const idle of root.querySelectorAll<HTMLElement>(".af-idle-reason[data-setup-since]")) {
+    const output = idle.dataset.setupOutput ? [idle.dataset.setupOutput] : [];
+    repaintIdleDetail(idle, setupRunningDetail({ setup_running: { since: idle.dataset.setupSince, output } } as SessionData, now));
   }
   for (const idle of root.querySelectorAll<HTMLElement>(".af-idle-reason[data-unreachable-since]")) {
     const detail = unreachableDetail(

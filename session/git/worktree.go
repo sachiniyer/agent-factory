@@ -219,6 +219,10 @@ type GitWorktree struct {
 	// itself (via setupNewWorktree). When false, Cleanup() must NOT delete the
 	// branch because it pre-existed and likely contains user work.
 	branchCreatedByUs bool
+	// continuedOriginBranch is set when setupNewWorktree made the branch from
+	// an existing origin/<branch> with unmerged work (#5571 W8.7). In memory
+	// only: the instance copies it onto its row right after Setup.
+	continuedOriginBranch bool
 	// seededWorkspace is true when this worktree is a pre-seeded checkout a
 	// remote provision adopted (provision_cmd's "workspace_seed", #5571 W11,
 	// NewGitWorktreeSeeded). The checkout and its branch belong to the
@@ -282,6 +286,9 @@ type GitWorktree struct {
 	// not run because the project config could not be read (#7079); "" when
 	// they ran or the project has none. Surfaced with setupOverlayErr.
 	hookConfigNote string
+	// hookStatus is the live state of the most recent hook run this process
+	// started, which an off-box agent-server reports to the daemon (#5571 W2.6).
+	hookStatus hookRunStatus
 	// lastCleanupProvedClear records the verdict of the most recent bounded
 	// cleanup (Cleanup or CleanupRegisteredOnly): true only when the run
 	// reported CleanupSettled with no error — every command answered and

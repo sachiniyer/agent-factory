@@ -298,7 +298,10 @@ not list. They fall into three groups:
   `POST /v1/HandoffSessionV2` (the version-bound account-aware handoff transport),
   `POST /v1/WorkspaceFacts` (reads a session's workspace for kill
   confirmations: the off-box TUI's remote measurement of what a kill destroys,
-  and the web client's local kept-branch lookup), and `POST /v1/GitCredential`
+  and the web client's local kept-branch lookup), `POST /v1/FollowClaudeConversation`
+  (the report af's Claude `SessionStart` hook sends when a Claude session's agent
+  tab starts or moves to a conversation; a sandbox credential reports only for its
+  own session), and `POST /v1/GitCredential`
   (the push credential a sandbox session's own git credential helper asks for).
   `GitCredential` answers only a sandbox
   session's own callback credential, only on the dedicated sandbox callback
@@ -318,7 +321,13 @@ not list. They fall into three groups:
   The question routes (`AskQuestion`, `GetQuestion`, `ListQuestions`,
   `AnswerQuestion`) follow the same rule: the bound session asks and answers as
   itself, so it can never answer a question to `human` (see
-  [Questions](#questions-af-ask)).
+  [Questions](#questions-af-ask)). Five proposal routes (`AttachProposal`,
+  `DetachProposal`, `ReadProposalDoc`, `PullProposalChanges`,
+  `CheckpointProposal`) are in that scope for an off-box session's working copy
+  of its proposal: the bound session attaches, reads only its attached
+  proposal, pulls and checkpoints as itself, in its own project, and gets no
+  daemon-host path back (see "Sandbox credential" in
+  `docs/dev/proposals/proposal-mode/api.md`).
 - **Non-RPC surfaces**, which speak something other than the envelope: the WebSocket
   planes `GET /v1/sessions/{id}/stream`, `GET /v1/sessions/{id}/stream-info` and
   `GET /v1/events`; the config-assistant trio on `/v1/config-assistant` and the
@@ -347,7 +356,7 @@ never empty text. For other tabs, scrollback, or raw escapes, use
 `af sessions preview`.
 
 **Response shapes.** These are not part of the generated request-field catalog,
-so they are documented here. `CreateSession` returns `{ "instance": <session> }`;
+so they are documented here. `CreateSession` returns `{ "instance": <session>, "backend_note"?: "…" }` — `backend_note` is present when the repo's checked-in `backend` overrode the caller's `default_backend`, and says where the session actually runs; `ListBackends` reports the same as `default_note`, beside `default_source` (why `default` is the default);
 `Snapshot` returns `{ "instances": [<session>…] }`;
 `ArchiveSession` returns `{ "ok": true, "archived_path": "…", "instance": <session> }` — `instance` is the committed post-archive row (the same projection `Snapshot` serves), so `status_name`/`liveness_name` read `archived` without a second read; `archived_workspace` names where an off-box session's work went, absent for a local archive.
 `RestoreArchived` returns `{ "ok": true, "worktree_path": "…" }`;
@@ -355,6 +364,10 @@ so they are documented here. `CreateSession` returns `{ "instance": <session> }`
 `sent-unverified` means the paste and Enter were accepted while a readable pane
 did not render exact prompt content; `could-not-confirm` means the pane observer
 itself was unavailable. Neither status claims delivery.
+A send the session's host refuses at the dial is held for up to 5 minutes while
+af reconnects the host, then either goes through or fails with an error saying
+nothing was sent, so a `SendPrompt` client needs a longer timeout; nothing is
+sent once the client gives up.
 `PruneSessions` returns
 `{ "ok": true, "older_than": "<duration>", "archived_before": "<rfc3339>", "candidates": [<entry>…], "skipped"?: [<entry>…], "reclaimable_bytes": <int>, "warnings"?: [<string>…] }`:
 without `"apply"` it is the read-only dry run for the archived-session
@@ -469,6 +482,9 @@ same value, so a payload can be read without consulting Go source:
 | `status` | `status_name` | `running`, `ready`, `loading`, `deleting`, `dead`, `lost`, `archived` |
 | `liveness` | `liveness_name` | `running`, `ready`, `lost`, `dead`, `archived`, `limit-reached` |
 | `tabs[].kind` | `tabs[].kind_name` | `agent`, `shell`, `process`, `web`, `vscode`, `docs` |
+
+`liveness` alone is not "is it idle": a row being created already reads
+`ready`. See **`in_flight_op`** below for the rule.
 
 The twins are **always present** — never omitted, even when the integer beside
 them is (`liveness` carries `omitempty`) — and they are derived by whichever
@@ -623,6 +639,13 @@ sent, since the op may have been raised after the snapshot was taken. Read it
 to explain why a row is ignoring a gesture; never read its absence as proof
 that nothing is in flight.
 
+**Read `liveness` together with `in_flight_op`.** A non-zero `in_flight_op`
+means the row is in motion whatever its `liveness` says: a session still being
+created reports `liveness: 2` (`ready`) until its create confirms the agent
+live, and a row mid-restore or mid-handoff keeps its last liveness. Treat a row
+as idle only when `liveness_name` is `ready` **and** `in_flight_op` is `0` — the
+rule `af sessions watch` applies (#8317).
+
 **`pending_account_swap`** (object, omitted when absent) — an account swap
 whose replacement runtime still owes the session its notice and stored task.
 The record is committed only once the incoming identity's checkpoint landed
@@ -706,6 +729,22 @@ Any operation that needs the remote — attach, preview, send-prompt, tab ops,
 task or mail delivery, handoff, restore, archive — waits for a resumed row
 before proceeding; `kill` is the exception and never resumes first.
 
+### Setup running
+
+**`setup_running`** (object, omitted when nothing is running) — an off-box
+session's `post_worktree_commands` are still running in its sandbox (#5571
+W2.6): `{ "since": "<RFC 3339>", "output": ["<line>", …] }`. `since` is on
+the daemon's clock, derived from the elapsed time the host reports, so a host
+clock that disagrees does not skew it. `output` holds the last lines (at most
+five) of the running entry's output log, with recognised credentials redacted.
+The field is present from the moment the run is seen, including on the pending
+row of a create still waiting for its agent. While it is present, the agent's
+readiness budget waits for the run, as it does for a local session, for up to
+ten minutes. Like `resuming`, it is process-local: a row read off disk or after
+a daemon restart omits it. A sandbox credential never reads it, for any session
+including its own, and a bug report replaces each line with a marker. An entry
+that fails puts its note on `setup_hook_failed` (below).
+
 ### Pending kill
 
 A kill that af has recorded but not finished keeps its row, and the daemon
@@ -758,7 +797,12 @@ a session's non-blocking daemon-side setup did not fully run: a
 because the project config could not be resolved (a read that timed out
 (#7079) or a config the repo answered as invalid (#7084)), or because the
 durable run list for the post-worktree hooks could not be persisted before
-starting. For the `setup_commands` case, the note is produced once the setup
+starting, or — for an off-box session — a `post_worktree_commands` entry that
+failed in the sandbox: `post_worktree_commands entry "<command>" failed:
+<status> (full output: <log on the host>) — last output: <lines joined by
+" | ">`, with recognised credentials redacted. Once these notes fill about
+4 KiB, a further note keeps its entry, status and log path and drops the quoted
+output. For the `setup_commands` case, the note is produced once the setup
 pipeline is running: when the staging root is unusable, when a staging
 directory cannot be created, when a Docker payload transfer or
 worktree-overlay step fails, or when an entry fails, times out, cannot
@@ -797,6 +841,14 @@ no value by construction — the field is the only form of a resolved variable
 any API or stored row is allowed to show, and `af sessions get` prints it
 unchanged. See
 [configuration.md → Session environment isolation](configuration.md#session-environment-isolation).
+
+**`continued_origin_branch`** (boolean, omitted when false) — set at create
+when the session's branch already existed on `origin` with work its default
+branch does not contain, so the session continues that work instead of
+starting from the default branch (#5571 W8.7). `af sessions create` also prints
+a note on stderr. A merged leftover of the same name (contained in the default
+branch, or squash-merged so merging it changes nothing) is not continued, nor
+is a branch already deleted on `origin`, and the field stays omitted.
 
 ### Config reads
 
@@ -871,7 +923,7 @@ stamped by the daemon from that identity, never taken from the request.
 |-------|---------|-----------------|
 | `POST /v1/AskQuestion` | `to` (`human` when empty, or one session title in the caller's project — groups are refused), `question` (required, ≤ 1000 characters), `header` (optional chip; longer than 40 characters is cut to fit), `options` (1–8 `{label, description?}`, labels unique ignoring case, label ≤ 80 and description ≤ 300 characters, single line), `multi`, `allow_other` | `{id, from, to, created_at, attention}` — returns at once |
 | `POST /v1/GetQuestion` | `id`, `wait_ms` (optional, ≤ 30 minutes: hold until answered) | a question view |
-| `POST /v1/ListQuestions` | `state` (`open` when empty, `answered`, or `all`), `all_projects`, optional `from` (asker), `since` (RFC 3339), `limit`, `order` (`oldest` when empty, or `newest`) | `{questions: [question view…], total}`, oldest first unless `order` is `newest`; `total` counts every match before `limit` |
+| `POST /v1/ListQuestions` | `state` (`open` when empty, `answered`, or `all`), `all_projects`, optional `from` (asker title), `from_session_id` (asker session id), `since` (RFC 3339), `limit`, `order` (`oldest` when empty, or `newest`) | `{questions: [question view…], total}`, oldest first unless `order` is `newest`; `total` counts every match before `limit` |
 | `POST /v1/AnswerQuestion` | `id`, `choices` (option labels, spelled exactly as listed), `text` (≤ 2000 characters) | the question view, now answered |
 
 When `GetQuestion` returns an answered question to its **asker**, the answer
@@ -879,8 +931,10 @@ mail is marked handled for the asker — reading the answer through
 `af ask get`/`wait` is reading it, so it does not linger in the asker's
 `af mail` as unread. It is idempotent, and the addressee's reads mark nothing.
 
-A **question view** is `{id, repo_id, from, to, created_at, question, header,
-options, multi, allow_other, state, answer}`: `state` is `open` or `answered`,
+A **question view** is `{id, repo_id, from, from_session_id, to, created_at,
+question, header, options, multi, allow_other, state, answer}`:
+`from_session_id` is the asking session's id, omitted for `human` and for a
+question stored before af recorded it. `state` is `open` or `answered`,
 and `answer` is `null` while open, then `{id, from, created_at, choices,
 text}`. `allow_other` is not defaulted on the wire — send `true` to accept a
 free-text answer (`af ask` sends it unless `--no-other`).
@@ -896,11 +950,15 @@ free-text answer (`af ask` sends it unless `--no-other`).
   `ListQuestions` lists only questions the caller asked or must answer.
   `all_projects` lists every project's questions to `human` and is refused for a
   session caller.
-- One session's history is `from` set to its title, `since` set to its
-  `created_at`, `state: "answered"`, `order: "newest"` and a `limit`. A
-  stored question records only the asker's title, and a killed session's
-  title can be reused; `since` is what keeps a previous holder's questions out
-  of the new session's history.
+- One session's history is `from_session_id` set to its id, `from` set to its
+  title, `since` set to its `created_at`, `state: "answered"`, `order:
+  "newest"` and a `limit`. A question records its asker's session id and is
+  matched on it alone, so it stays in its session's history after that
+  session is renamed and never shows in another session's under the same
+  title. A question stored before af recorded the id is matched by `from` and
+  `since` instead: a killed session's title can be reused, and `since` keeps a
+  previous holder's questions out of the new session's history. With no
+  `from_session_id`, `from` and `since` apply to every question.
 - Only the addressee answers. A question to `human` is answered only by the
   sessionless human caller — a terminal outside any af session, or the web UI
   or TUI as the operator — so an agent session, local or sandboxed, can never

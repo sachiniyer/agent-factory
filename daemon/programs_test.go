@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -19,9 +20,16 @@ import (
 
 // listPrograms answers from the agent enum and a resolved config — it never
 // touches session state — so a controlServer carrying nothing but a manager (for
-// the global default) is the whole fixture.
-func listPrograms(t *testing.T, mgr *Manager, repoPath string) ListProgramsResponse {
+// the global default) is the whole fixture. The install check behind the
+// not_found marks is stubbed so no answer depends on the test machine's PATH:
+// with no names given every agent counts as installed, otherwise only those.
+func listPrograms(t *testing.T, mgr *Manager, repoPath string, installed ...string) ListProgramsResponse {
 	t.Helper()
+	prev := programNotFound
+	programNotFound = func(_ *config.Config, agent, _ string) bool {
+		return len(installed) > 0 && !slices.Contains(installed, agent)
+	}
+	defer func() { programNotFound = prev }()
 	var resp ListProgramsResponse
 	require.NoError(t, (&controlServer{manager: mgr}).ListPrograms(ListProgramsRequest{RepoPath: repoPath}, &resp))
 	return resp
@@ -83,6 +91,13 @@ func TestListPrograms_OffersEverySupportedProgram(t *testing.T) {
 
 	assert.Equal(t, tmux.SupportedPrograms, programNames(resp),
 		"the catalog is tmux.SupportedPrograms verbatim, in its canonical (append-only) order")
+	// A missing agent is marked, never dropped (#6427): with only codex
+	// installed, the same seven are offered and the other six carry the mark.
+	marked := listPrograms(t, nil, repo, tmux.ProgramCodex)
+	assert.Equal(t, tmux.SupportedPrograms, programNames(marked), "a missing agent is still offered")
+	for _, p := range marked.Programs {
+		assert.Equal(t, p.Name != tmux.ProgramCodex, p.NotFound, "program %s", p.Name)
+	}
 	// The RPC feeds the canonical enum straight into the catalog builder and does no
 	// filtering of its own. This is the second half of the anti-drift pair (see
 	// TestListPrograms_NewProgramReachesClientsWithNoClientChange): that one proves

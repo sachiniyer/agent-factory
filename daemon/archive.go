@@ -285,7 +285,7 @@ func (m *Manager) archiveSession(req ArchiveSessionRequest, taskTargets map[stri
 	// Phase 4 PR6). Route it to the remote body, which shares this method's guards,
 	// locks, and archive fence.
 	if instance.Capabilities().Workspace == session.WorkspaceRemote {
-		archivedPath, rerr := m.archiveRemoteSession(repoID, instance, req.Title, req.Push)
+		archivedPath, rerr := m.archiveRemoteSession(repoID, instance, req.Title, req.Push, req.Force)
 		if rerr != nil && !isMutationCommitted(rerr) {
 			return "", session.InstanceData{}, rerr
 		}

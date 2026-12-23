@@ -6,6 +6,7 @@ import (
 
 	"github.com/sachiniyer/agent-factory/apiproto"
 	"github.com/sachiniyer/agent-factory/mail"
+	"github.com/sachiniyer/agent-factory/proposal"
 	"github.com/sachiniyer/agent-factory/session"
 	"github.com/sachiniyer/agent-factory/task"
 )
@@ -92,6 +93,9 @@ var sandboxStringClasses = map[reflect.Type]map[string]fieldSpec{
 		// guessed host as a layout existence oracle.
 		"host": callerText,
 	},
+	// The create response's note about the host user's default_backend: the
+	// sandbox did not set that key and cannot change it (projectSandboxCreateResponse).
+	reflect.TypeFor[CreateSessionResponse](): {"backend_note": withheld},
 	// The projected task (sandboxSafeTask), now the parity projection: it keeps
 	// every field a local agent's `af tasks` view carries, withholding the
 	// daemon's path/repo identity, internal provenance, and the audit trail;
@@ -132,7 +136,8 @@ var sandboxStringClasses = map[reflect.Type]map[string]fieldSpec{
 	reflect.TypeFor[SendPromptResponse]():            {"status": closedVocab("delivery status enum")},
 	// The refusal clause is daemon-composed text, not a closed vocabulary — it
 	// could embed a detail a sandbox must not read. Withheld like warning above.
-	reflect.TypeFor[SetConversationResponse](): {"reason": withheld},
+	reflect.TypeFor[SetConversationResponse]():  {"reason": withheld},
+	reflect.TypeFor[session.ClaudeHookResult](): {"reason": withheld},
 	// SetAttention answers with the one session the owner id resolved to: its id and
 	// its title, which the sandbox itself supplied. The reason a caller sets is never
 	// echoed. A projected sibling row drops attention entirely.
@@ -169,13 +174,15 @@ var sandboxStringClasses = map[reflect.Type]map[string]fieldSpec{
 	// Questions (#8448). Every word of a question and its answer is caller
 	// text — the asker wrote the question and options, the answerer the
 	// choices and text; from/to are titles or human. Ids and the state enum
-	// are closed; the repo id is daemon layout, withheld like everywhere else.
+	// are closed — from_session_id too: only AskQuestion stamps it, from the
+	// resolved caller, and sendMail refuses one in a plain send (#8668). The
+	// repo id is daemon layout, withheld like everywhere else.
 	reflect.TypeFor[AskQuestionResponse](): {
 		"id": closedVocab("mail message id"), "from": callerText, "to": callerText,
 	},
 	reflect.TypeFor[QuestionView](): {
 		"id": closedVocab("mail message id"), "repo_id": withheld, "from": callerText, "to": callerText,
-		"question": callerText, "header": callerText, "state": closedVocab("question state enum"),
+		"from_session_id": closedVocab("session id"), "question": callerText, "header": callerText, "state": closedVocab("question state enum"),
 	},
 	reflect.TypeFor[mail.QuestionOption](): {"label": callerText, "description": callerText},
 	reflect.TypeFor[AnswerView](): {
@@ -201,6 +208,10 @@ var sandboxStringClasses = map[reflect.Type]map[string]fieldSpec{
 		"from_account": withheld, "to_account": callerText,
 		"from": closedVocab("supported agent names"), "to": closedVocab("supported agent names"),
 		"head_sha": closedVocab("git sha"),
+		// A backend move's fields (#8656): the scoped route refuses a move, so
+		// they are always empty there; withheld, the projection drops them.
+		"from_backend": withheld, "to_backend": withheld,
+		"workspace": withheld, "left_behind": withheld,
 	},
 	reflect.TypeFor[DeliverPromptResponse](): {
 		"status":          closedVocab("deliver status enum"),
@@ -229,6 +240,8 @@ var sandboxStringClasses = map[reflect.Type]map[string]fieldSpec{
 		"default":        closedVocab("backend enum"),
 		"default_status": closedVocab("backend availability enum"),
 		"default_reason": withheld,
+		"default_source": withheld,
+		"default_note":   withheld,
 		"default_host":   callerText,
 	},
 	reflect.TypeFor[BackendOption](): {
@@ -246,6 +259,33 @@ var sandboxStringClasses = map[reflect.Type]map[string]fieldSpec{
 	reflect.TypeFor[ProgramOption]():                   {"name": closedVocab("supported agent names")},
 	reflect.TypeFor[apiproto.ListOnCompleteResponse](): {},
 	reflect.TypeFor[apiproto.OnCompleteOption]():       {"value": closedVocab("on_complete enum"), "hint": withheld},
+	// Proposals (#8654). A doc's text, its name, the slug and a patch are
+	// project content a sandbox session can write itself, so they are caller
+	// text; titles of attached sessions are caller text as everywhere. Commits
+	// are git shas. The store path, the rules that embed it, and daemon
+	// composed tab and delivery text are withheld.
+	reflect.TypeFor[proposal.Summary](): {
+		"slug": callerText, "path": withheld, "docs": callerText, "attached_sessions": callerText,
+		"last_edit": closedVocab("RFC 3339 time"), "rules": withheld, "tab": callerText,
+		"tab_error": withheld, "rules_delivery": closedVocab("rules delivery enum"), "rules_error": withheld,
+	},
+	reflect.TypeFor[proposal.DetachResult](): {"slug": callerText, "tab": callerText},
+	reflect.TypeFor[proposal.ReadResult](): {
+		"slug": callerText, "doc": callerText, "text": callerText, "commit": closedVocab("git sha"),
+	},
+	reflect.TypeFor[proposal.Changes](): {"slug": callerText, "from": closedVocab("git sha"), "to": closedVocab("git sha")},
+	reflect.TypeFor[proposal.Edit](): {
+		"commit": closedVocab("git sha"), "author": closedVocab("proposal author enum"),
+		"session": closedVocab("session id"), "at": closedVocab("RFC 3339 time"),
+		"files": callerText, "patch": callerText,
+	},
+	reflect.TypeFor[proposal.Checkpoint](): {
+		"slug": callerText, "commit": closedVocab("git sha"), "cursor": closedVocab("git sha"),
+	},
+	reflect.TypeFor[proposal.DocCheckpoint](): {
+		"doc": callerText, "status": closedVocab("upload status enum"), "text": callerText,
+		"theirs": callerText, "base": closedVocab("git sha"),
+	},
 }
 
 // sandboxRunStatusHeads is the closed vocabulary of a task run status's head (the
@@ -285,46 +325,52 @@ func sandboxRunStatusHead(status string) string {
 // scope. The boundary walks a response by it, and a test requires an entry for
 // every admitted route.
 var sandboxResponseTypes = map[string]reflect.Type{
-	"/v1/Snapshot":               reflect.TypeFor[SnapshotResponse](),
-	"/v1/SendPrompt":             reflect.TypeFor[SendPromptResponse](),
-	"/v1/SetAttention":           reflect.TypeFor[SetAttentionResponse](),
-	"/v1/ArchiveSession":         reflect.TypeFor[ArchiveSessionResponse](),
-	"/v1/CreateSession":          reflect.TypeFor[CreateSessionResponse](),
-	"/v1/CreateTab":              reflect.TypeFor[CreateTabResponse](),
-	"/v1/CloseTab":               reflect.TypeFor[CloseTabResponse](),
-	"/v1/RenameTab":              reflect.TypeFor[RenameTabResponse](),
-	"/v1/ReorderTab":             reflect.TypeFor[ReorderTabResponse](),
-	"/v1/ListTasks":              reflect.TypeFor[ListTasksResponse](),
-	"/v1/AddTask":                reflect.TypeFor[AddTaskResponse](),
-	"/v1/RemoveTask":             reflect.TypeFor[RemoveTaskResponse](),
-	"/v1/GitCredential":          reflect.TypeFor[GitCredentialResponse](),
-	"/v1/KillSession":            reflect.TypeFor[KillSessionResponse](),
-	"/v1/RestoreArchived":        reflect.TypeFor[RestoreArchivedResponse](),
-	"/v1/RestoreSession":         reflect.TypeFor[RestoreSessionResponse](),
-	"/v1/PreviewSession":         reflect.TypeFor[PreviewSessionResponse](),
-	"/v1/ResumeFromLimit":        reflect.TypeFor[ResumeFromLimitResponse](),
-	"/v1/ConfirmHandoffDelivery": reflect.TypeFor[ConfirmHandoffDeliveryResponse](),
-	"/v1/SetConversation":        reflect.TypeFor[SetConversationResponse](),
-	"/v1/HandoffSession":         reflect.TypeFor[HandoffSessionResponse](),
-	"/v1/HandoffSessionV2":       reflect.TypeFor[HandoffSessionResponse](),
-	"/v1/PruneSessions":          reflect.TypeFor[PruneSessionsResponse](),
-	"/v1/DeliverPrompt":          reflect.TypeFor[DeliverPromptResponse](),
-	"/v1/ListBackends":           reflect.TypeFor[ListBackendsResponse](),
-	"/v1/ListPrograms":           reflect.TypeFor[ListProgramsResponse](),
-	"/v1/SuggestSessionName":     reflect.TypeFor[SuggestSessionNameResponse](),
-	"/v1/ListOnComplete":         reflect.TypeFor[apiproto.ListOnCompleteResponse](),
-	"/v1/UpdateTask":             reflect.TypeFor[UpdateTaskResponse](),
-	"/v1/TriggerTask":            reflect.TypeFor[TriggerTaskResponse](),
-	"/v1/RestartTask":            reflect.TypeFor[RestartTaskResponse](),
-	"/v1/SendMail":               reflect.TypeFor[SendMailResponse](),
-	"/v1/CheckMail":              reflect.TypeFor[CheckMailResponse](),
-	"/v1/ListMail":               reflect.TypeFor[ListMailResponse](),
-	"/v1/GetMail":                reflect.TypeFor[GetMailResponse](),
-	"/v1/FinishDispatch":         reflect.TypeFor[FinishDispatchResponse](),
-	"/v1/AskQuestion":            reflect.TypeFor[AskQuestionResponse](),
-	"/v1/GetQuestion":            reflect.TypeFor[GetQuestionResponse](),
-	"/v1/ListQuestions":          reflect.TypeFor[ListQuestionsResponse](),
-	"/v1/AnswerQuestion":         reflect.TypeFor[AnswerQuestionResponse](),
+	"/v1/Snapshot":                 reflect.TypeFor[SnapshotResponse](),
+	"/v1/SendPrompt":               reflect.TypeFor[SendPromptResponse](),
+	"/v1/SetAttention":             reflect.TypeFor[SetAttentionResponse](),
+	"/v1/ArchiveSession":           reflect.TypeFor[ArchiveSessionResponse](),
+	"/v1/CreateSession":            reflect.TypeFor[CreateSessionResponse](),
+	"/v1/CreateTab":                reflect.TypeFor[CreateTabResponse](),
+	"/v1/CloseTab":                 reflect.TypeFor[CloseTabResponse](),
+	"/v1/RenameTab":                reflect.TypeFor[RenameTabResponse](),
+	"/v1/ReorderTab":               reflect.TypeFor[ReorderTabResponse](),
+	"/v1/ListTasks":                reflect.TypeFor[ListTasksResponse](),
+	"/v1/AddTask":                  reflect.TypeFor[AddTaskResponse](),
+	"/v1/RemoveTask":               reflect.TypeFor[RemoveTaskResponse](),
+	"/v1/GitCredential":            reflect.TypeFor[GitCredentialResponse](),
+	"/v1/KillSession":              reflect.TypeFor[KillSessionResponse](),
+	"/v1/RestoreArchived":          reflect.TypeFor[RestoreArchivedResponse](),
+	"/v1/RestoreSession":           reflect.TypeFor[RestoreSessionResponse](),
+	"/v1/PreviewSession":           reflect.TypeFor[PreviewSessionResponse](),
+	"/v1/ResumeFromLimit":          reflect.TypeFor[ResumeFromLimitResponse](),
+	"/v1/ConfirmHandoffDelivery":   reflect.TypeFor[ConfirmHandoffDeliveryResponse](),
+	"/v1/SetConversation":          reflect.TypeFor[SetConversationResponse](),
+	"/v1/FollowClaudeConversation": reflect.TypeFor[FollowClaudeConversationResponse](),
+	"/v1/HandoffSession":           reflect.TypeFor[HandoffSessionResponse](),
+	"/v1/HandoffSessionV2":         reflect.TypeFor[HandoffSessionResponse](),
+	"/v1/PruneSessions":            reflect.TypeFor[PruneSessionsResponse](),
+	"/v1/DeliverPrompt":            reflect.TypeFor[DeliverPromptResponse](),
+	"/v1/ListBackends":             reflect.TypeFor[ListBackendsResponse](),
+	"/v1/ListPrograms":             reflect.TypeFor[ListProgramsResponse](),
+	"/v1/SuggestSessionName":       reflect.TypeFor[SuggestSessionNameResponse](),
+	"/v1/ListOnComplete":           reflect.TypeFor[apiproto.ListOnCompleteResponse](),
+	"/v1/UpdateTask":               reflect.TypeFor[UpdateTaskResponse](),
+	"/v1/TriggerTask":              reflect.TypeFor[TriggerTaskResponse](),
+	"/v1/RestartTask":              reflect.TypeFor[RestartTaskResponse](),
+	"/v1/SendMail":                 reflect.TypeFor[SendMailResponse](),
+	"/v1/CheckMail":                reflect.TypeFor[CheckMailResponse](),
+	"/v1/ListMail":                 reflect.TypeFor[ListMailResponse](),
+	"/v1/GetMail":                  reflect.TypeFor[GetMailResponse](),
+	"/v1/FinishDispatch":           reflect.TypeFor[FinishDispatchResponse](),
+	"/v1/AskQuestion":              reflect.TypeFor[AskQuestionResponse](),
+	"/v1/GetQuestion":              reflect.TypeFor[GetQuestionResponse](),
+	"/v1/ListQuestions":            reflect.TypeFor[ListQuestionsResponse](),
+	"/v1/AnswerQuestion":           reflect.TypeFor[AnswerQuestionResponse](),
+	"/v1/AttachProposal":           reflect.TypeFor[AttachProposalResponse](),
+	"/v1/DetachProposal":           reflect.TypeFor[DetachProposalResponse](),
+	"/v1/ReadProposalDoc":          reflect.TypeFor[ReadProposalDocResponse](),
+	"/v1/PullProposalChanges":      reflect.TypeFor[PullProposalChangesResponse](),
+	"/v1/CheckpointProposal":       reflect.TypeFor[CheckpointProposalResponse](),
 }
 
 // jsonField is one JSON-visible field of a struct type, with the struct type that
