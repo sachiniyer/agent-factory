@@ -61,6 +61,8 @@ type remoteAgentServer struct {
 	// restartAdoption is set on the short-lived server a W1.4 restart uses to
 	// adopt the surviving workspace; it rides the Launch request.
 	restartAdoption bool
+	// agentKept is the restart adoption's Launch answer (agentLaunchResp.AgentKept).
+	agentKept bool
 	// teardown reaps the off-box workspace AFTER its in-sandbox agent is killed over
 	// REST. nil for an out-of-process `af agent-server` the caller owns. Run
 	// best-effort in Kill so a session kill also removes its sandbox; idempotent
@@ -178,6 +180,7 @@ func (s *remoteAgentServer) Launch(firstTimeSetup bool) error {
 		if s.inst != nil && len(req.Tabs) > 0 {
 			s.inst.applyRestoreOutcome(req.Tabs, resp.TabsRestored, resp.TabsGone)
 		}
+		s.agentKept = s.restartAdoption && resp.AgentKept
 	}
 	return err
 }
@@ -597,7 +600,7 @@ func (c *remoteAgentClient) doJSON(method, path string, req, resp any, timeout t
 
 	httpResp, err := c.httpClient.Do(httpReq)
 	if err != nil {
-		return fmt.Errorf("remote agent-server: %s %s: %w", method, path, c.scrubEndpointURL(err))
+		return tagRefusedDial(fmt.Errorf("remote agent-server: %s %s: %w", method, path, c.scrubEndpointURL(err)))
 	}
 	defer func() { _ = httpResp.Body.Close() }()
 

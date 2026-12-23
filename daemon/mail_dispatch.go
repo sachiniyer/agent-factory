@@ -188,16 +188,17 @@ func (m *Manager) openSendDispatch(repoID string, inst *session.Instance, req Se
 }
 
 // dispatchUndelivered reports whether the transport PROVED nothing arrived:
-// the nil-error PromptNotDelivered verdict, or the two send-path errors the
+// the nil-error PromptNotDelivered verdict, or the send-path errors the
 // delivery layer classifies as "no byte reached a pane"
-// (ErrDischargeRefusedDelivery, tmux.ErrSessionGone). Every other outcome —
+// (ErrDischargeRefusedDelivery, tmux.ErrSessionGone, ErrEndpointRefused). Every other outcome —
 // a wire error, SentUnverified, CouldNotConfirm — is ambiguous and keeps the
 // dispatch, because the work may have landed and its notices stay honest.
 func dispatchUndelivered(status session.PromptDeliveryStatus, err error) bool {
 	if err == nil {
 		return status == session.PromptNotDelivered
 	}
-	return errors.Is(err, session.ErrDischargeRefusedDelivery) || errors.Is(err, tmux.ErrSessionGone)
+	return errors.Is(err, session.ErrDischargeRefusedDelivery) || errors.Is(err, tmux.ErrSessionGone) ||
+		errors.Is(err, session.ErrEndpointRefused)
 }
 
 // closeUndeliveredDispatch retires the record a just-sent prompt opened when

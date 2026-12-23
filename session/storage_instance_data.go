@@ -168,6 +168,14 @@ type InstanceData struct {
 	// a restarted daemon re-derives the claim from its own probes rather than
 	// inheriting an outage it never observed.
 	Unreachable *UnreachableData `json:"unreachable,omitempty"`
+	// UnreachableConfirmedAt is when af confirmed the current outage (#8672):
+	// the probes stayed unanswered past the remote-loss debounce and its
+	// confirmation probe got no answer either, so report_to was mailed. Unlike
+	// Unreachable it IS persisted, so a restarted daemon neither mails the same
+	// outage again nor forgets to say when it ends. Cleared by the next answered
+	// probe. Like Unreachable it is an observation beside the last-known
+	// liveness, never a liveness of its own.
+	UnreachableConfirmedAt time.Time `json:"unreachable_confirmed_at,omitzero"`
 	// Paused projects the durable idle-pause marker (#5571 W11): this remote
 	// hook session's sandbox was deliberately suspended at Since, Reason is the
 	// one-line cause, and its transport was quiesced — the row answers nothing

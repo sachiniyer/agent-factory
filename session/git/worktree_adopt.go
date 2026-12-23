@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 )
 
@@ -32,13 +33,9 @@ func (g *GitWorktree) VerifyLandedMove(dest string) error {
 	if branch == "" {
 		return fmt.Errorf("cannot prove %s is this session's worktree: no branch is recorded for it", dest)
 	}
-	listing, err := g.boundedWorktreeListing()
+	listed, registered, err := g.registeredBranchAt(dest)
 	if err != nil {
 		return err
-	}
-	listed, registered, err := worktreeListedBranchBounded(listing, dest)
-	if err != nil {
-		return fmt.Errorf("cannot read the worktree registration for %s: %w", dest, err)
 	}
 	if !registered {
 		return fmt.Errorf("git does not register %s as a worktree", dest)
@@ -50,6 +47,73 @@ func (g *GitWorktree) VerifyLandedMove(dest string) error {
 		return fmt.Errorf("the directory at %s is not the worktree git registers there: %w", dest, err)
 	}
 	return nil
+}
+
+// registeredBranchAt reads git's registration of dest: the ref it lists the
+// worktree there on ("" when detached) and whether dest is registered at all.
+func (g *GitWorktree) registeredBranchAt(dest string) (string, bool, error) {
+	listing, err := g.boundedWorktreeListing()
+	if err != nil {
+		return "", false, err
+	}
+	listed, registered, err := worktreeListedBranchBounded(listing, dest)
+	if err != nil {
+		return "", false, fmt.Errorf("cannot read the worktree registration for %s: %w", dest, err)
+	}
+	return listed, registered, nil
+}
+
+// BranchMovedWorktreeAt answers whether dest, where this session's worktree was
+// placed, still holds that worktree after it left the session's recorded branch
+// (#8514): an agent renamed the branch, switched to another, or detached HEAD.
+// moved is false, with no error, when git registers nothing at dest or registers
+// it on the recorded branch itself, so this answer adopts nothing. moved is true
+// only once all of git's own evidence agrees: dest is registered in this
+// repository, its directory is the worktree that registration describes, and the
+// registration's HEAD log records this checkout leaving the recorded branch. That
+// last part is what tells this session's checkout from another worktree created
+// at the same path later. It says nothing about the branch the session works
+// on, which stays the recorded one.
+func (g *GitWorktree) BranchMovedWorktreeAt(dest string) (moved bool, err error) {
+	branch := strings.TrimSpace(g.GetBranchName())
+	if branch == "" {
+		return false, nil
+	}
+	listed, registered, err := g.registeredBranchAt(dest)
+	if err != nil || !registered || listed == "refs/heads/"+branch {
+		return false, err
+	}
+	if err := VerifyRegisteredWorktreeOccupant(dest, g.GetRepoPath()); err != nil {
+		return false, fmt.Errorf("git registers %s on %q, but the directory there is not that worktree: %w", dest, listed, err)
+	}
+	leaf, err := registrationLeaf(dest)
+	if err != nil {
+		return false, fmt.Errorf("cannot read the registration of %s: %w", dest, err)
+	}
+	history, err := boundedReadFile(filepath.Join(leaf, "logs", "HEAD"))
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return false, fmt.Errorf("cannot read the branch history of %s: %w", dest, err)
+	}
+	if !headLogLeftBranch(string(history), branch) {
+		return false, fmt.Errorf("git registers %s on %q, and its HEAD log does not record it leaving this session's branch %q, "+
+			"so it is not proven to be this session's checkout", dest, listed, branch)
+	}
+	return true, nil
+}
+
+// headLogLeftBranch reports whether a worktree's HEAD reflog records it moving
+// off branch: a checkout or switch from it (to another branch or a detached
+// commit), or a rename of it. A branch name cannot contain a space, so the
+// prefixes match it exactly.
+func headLogLeftBranch(log, branch string) bool {
+	for _, line := range strings.Split(log, "\n") {
+		_, msg, ok := strings.Cut(line, "\t")
+		if ok && (strings.HasPrefix(msg, "checkout: moving from "+branch+" to ") ||
+			strings.HasPrefix(msg, "Branch: renamed refs/heads/"+branch+" to ")) {
+			return true
+		}
+	}
+	return false
 }
 
 // RegisteredPathForBranch reports where git registers this session's branch as

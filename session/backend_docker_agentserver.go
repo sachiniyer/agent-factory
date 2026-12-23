@@ -77,9 +77,10 @@ func (p *dockerProvisioner) agentServerCommand() (string, error) {
 	// the image's own ENV value is what the claim then admits, which is
 	// the documented passthrough contract for the AGENT's env. For af's own
 	// git the rule is stricter (#7891 N2): the same extras reach
-	// gitCommandEnvironment's filter, so afGitScopedEnvironment drops every
-	// trust-family name the AF_GIT_FORWARDED marker does not list — a
-	// claimed-but-hostless name never reaches af's credentialed git. The
+	// gitCommandEnvironment's filter, so afGitScopedEnvironment admits only
+	// the names the AF_GIT_FORWARDED marker lists plus its short ambient
+	// allowlist (#8193) — a claimed-but-hostless name never reaches af's
+	// credentialed git. The
 	// pins and re-asserts ride the same channel as before.
 	agentServerEnvNames := append(
 		append([]string(nil), p.spec.SessionEnvPassthrough...),

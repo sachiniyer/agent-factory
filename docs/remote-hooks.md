@@ -355,6 +355,8 @@ Both scripts take the same `--name <slug>` argument as `delete_cmd`, write progr
 
 - **Reconnect.** When a session has been unreachable long enough to be shown as such, af runs `resume_cmd` and reconnects. It tries again after 1 minute, doubling to every 30 minutes, whether or not the last attempt worked. The same happens for a session that did not answer when the daemon started.
 - **Restore.** `af sessions restore` on a session whose host did not answer at daemon start wakes the host and reconnects to the sandbox it already has. If the wake fails the restore is refused, because replacing the sandbox would discard anything it had not pushed; `--force-reap` replaces it anyway.
+- **Restore of a live session whose agent-server died.** `af sessions restore` on a session still marked running but unreachable runs `resume_cmd`, then asks the host over ssh whether the agent-server af recorded for the session is still running. If the host proves it is gone, af starts the agent-server again in the existing workspace. It re-adopts the agent's tmux session if that survived, or relaunches the agent on the same conversation. If the host proves it is still running, only af's connection is broken: af re-dials it and starts nothing beside it. Nothing is re-provisioned. If ssh does not answer, or the check is not conclusive, the restore is refused and says why. If the reconnect itself fails, the session shows as paused and af keeps retrying the reconnect, after a daemon restart too, until the host answers. That works with or without a `resume_cmd`.
+- **Telling report_to.** When an outage is confirmed (the probes went unanswered for a minute, and a confirming probe got no answer either), af mails the session's report_to once, and once more when the session answers again. A shorter blip sends nothing. A session af paused itself sends nothing. A daemon restart does not repeat the mail. `af sessions list` and `get` show the outage as `unreachable.since` and `unreachable_confirmed_at` beside the last-known status. `af sessions watch <title>` exits non-zero once the outage is confirmed.
 - **Kill.** When the teardown cannot reach the host, af runs `resume_cmd` and tears down once more. If that fails, the error names `resume_cmd`, the kill stays recorded, and af keeps retrying.
 
 af never closes or replaces a sandbox because `resume_cmd` failed: a host that cannot be woken may still exist. If you have destroyed it through your provider, kill the session and then run `af sessions kill --forget-record <title>`. That drops af's record and af's own files for the session on this machine, and logs the host, session directory and `--name` label it could not check.
@@ -495,6 +497,11 @@ the session's af callback (for the clone or the adopt, straight from the
 daemon over the ssh channel af is running); it is never written to a file,
 an argument, a log, or the provision JSON on the sandbox. Kill, archive and
 reap end access at once — a request from a dead session's callback is refused.
+The agent gets its first prompt a moment before af finishes creating the
+session, so a `git` or `gh` call made in that moment waits for the create (up
+to 15 seconds) and is then answered like any later one. If the create is still
+running after that, the refusal says the session is still starting; try again
+in a moment.
 
 Because the sandbox is made for the one session and retired with it, sessions
 created by *another* session (an agent dispatching lanes — a sandbox session's

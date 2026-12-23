@@ -306,7 +306,7 @@ func (i *Instance) relaunchLocalAgentReporting() (*RelaunchConversationReport, e
 		return nil, fmt.Errorf("relaunch: cannot tell whether %q's agent is running: %w", i.Title, err)
 	}
 	var report *RelaunchConversationReport
-	err = stopThenRespawn(i.Title, ts, alive, func() error {
+	err = stopThenRespawn(i.Title, ts, alive, i.noteAgentRuntimeReplaced, func() error {
 		outcome, resumed := i.respawnConversationPlan()
 		report = &RelaunchConversationReport{
 			Session:      i.Title,
@@ -329,10 +329,21 @@ func (i *Instance) relaunchLocalAgentReporting() (*RelaunchConversationReport, e
 // after its session died makes the stop refuse; skipping the stop for a dead
 // session would start a replacement beside that child. The respawn runs only
 // when the stop is confirmed.
-func stopThenRespawn(title string, ts paneStopper, wasAlive bool, respawn func() error) error {
+//
+// retire runs once the stop is confirmed and before the respawn plans: it
+// retires the stopped agent's runtime generation, so a capture still bound to
+// it — one already mid-poll included — can record nothing it finds from here
+// on. Without it the stopped agent's rollout could land as the session's
+// conversation between the stop and the respawn's own generation advance,
+// after the respawn planned a fresh start, and the next restore would resume
+// the abandoned conversation (#8581). Anything recorded before it is there
+// when the plan is made, which then resumes it. A refused stop retires
+// nothing: the agent it could not stop keeps its capture and its state.
+func stopThenRespawn(title string, ts paneStopper, wasAlive bool, retire func(), respawn func() error) error {
 	if err := confirmAgentStopped(title, ts, wasAlive); err != nil {
 		return err
 	}
+	retire()
 	return respawn()
 }
 

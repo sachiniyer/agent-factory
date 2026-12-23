@@ -169,13 +169,15 @@ var sandboxStringClasses = map[reflect.Type]map[string]fieldSpec{
 	// Questions (#8448). Every word of a question and its answer is caller
 	// text — the asker wrote the question and options, the answerer the
 	// choices and text; from/to are titles or human. Ids and the state enum
-	// are closed; the repo id is daemon layout, withheld like everywhere else.
+	// are closed — from_session_id too: only AskQuestion stamps it, from the
+	// resolved caller, and sendMail refuses one in a plain send (#8668). The
+	// repo id is daemon layout, withheld like everywhere else.
 	reflect.TypeFor[AskQuestionResponse](): {
 		"id": closedVocab("mail message id"), "from": callerText, "to": callerText,
 	},
 	reflect.TypeFor[QuestionView](): {
 		"id": closedVocab("mail message id"), "repo_id": withheld, "from": callerText, "to": callerText,
-		"question": callerText, "header": callerText, "state": closedVocab("question state enum"),
+		"from_session_id": closedVocab("session id"), "question": callerText, "header": callerText, "state": closedVocab("question state enum"),
 	},
 	reflect.TypeFor[mail.QuestionOption](): {"label": callerText, "description": callerText},
 	reflect.TypeFor[AnswerView](): {

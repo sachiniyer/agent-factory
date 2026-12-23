@@ -50,6 +50,7 @@ func (i *Instance) toInstanceDataLocked() InstanceData {
 		LostAgentGone:            i.liveness == LiveLost && i.lostAgentGone,
 		RebuildTeardownPending:   i.rebuildTeardownPending,
 		Unreachable:              i.unreachableDataLocked(),
+		UnreachableConfirmedAt:   i.unreachableConfirmedAt,
 		Paused:                   clonePausedData(i.paused),
 		Resuming:                 i.resuming,
 		LastPromptAttemptAt:      i.lastPromptAttemptAt,
@@ -496,6 +497,7 @@ func FromInstanceDataWithContext(data InstanceData, rc *RestoreContext) (*Instan
 		rebuildTeardownPending: data.RebuildTeardownPending,
 		unreachableSince:       unreachableSinceFromData(data.Unreachable),
 		unreachableErr:         unreachableErrFromData(data.Unreachable),
+		outageNoticeState:      outageNoticeState{unreachableConfirmedAt: data.UnreachableConfirmedAt},
 		// The pause marker is durable: a row reloaded with it stays paused —
 		// never probed, never lost — until an op's EnsureRemoteAwake resumes it
 		// (#5571 W11). resuming is transition state and reloads cleared.

@@ -36,13 +36,13 @@ func (i *Instance) CheckManualAccountSwap(name, agent string, crossAgent bool) e
 }
 
 func (i *Instance) validateAccountSwap(name, agent string, crossAgent, manual, recordLaunch bool) error {
-	return i.validateAccountSwapPlan(name, agent, crossAgent, manual, recordLaunch, "", false)
+	return i.validateAccountSwapPlan(name, agent, crossAgent, manual, false, recordLaunch, "", false)
 }
 
 // validateAccountSwapPlan is validateAccountSwap with a carry failure this
 // attempt already hit: a non-empty carryFailure plans a fresh conversation
 // whose notice repeats it.
-func (i *Instance) validateAccountSwapPlan(name, agent string, crossAgent, manual, recordLaunch bool, carryFailure string, requireCarry bool) error {
+func (i *Instance) validateAccountSwapPlan(name, agent string, crossAgent, manual, consumePin, recordLaunch bool, carryFailure string, requireCarry bool) error {
 	backend := i.currentBackend()
 	i.mu.RLock()
 	current := i.Account
@@ -60,7 +60,7 @@ func (i *Instance) validateAccountSwapPlan(name, agent string, crossAgent, manua
 		return fmt.Errorf("account swap for %q requires the limit-resume fence", i.Title)
 	}
 	committedManual := pending != nil && pending.Manual && pending.To == current && name == current
-	if strings.TrimSpace(current) != "" && !auto && !manual && !committedManual {
+	if strings.TrimSpace(current) != "" && !auto && !manual && !consumePin && !committedManual {
 		return fmt.Errorf("account %q was explicitly pinned for session %q and will not be overridden", current, i.Title)
 	}
 	if backend == nil {
@@ -461,7 +461,7 @@ func (i *Instance) validateAccountSwapPlan(name, agent string, crossAgent, manua
 	i.accountSwapLaunch = &accountSwapLaunchPlan{
 		account: name, base: resolvedProgram, runtimeBase: runtimeBase, program: launchProgram,
 		proof: proof, conversation: conversation, conversationCapture: conversationCapture,
-		agent: agent, crossAgent: crossAgent, manual: manual,
+		agent: agent, crossAgent: crossAgent, manual: manual, consumePin: consumePin,
 		carry: carry, carryFallback: carryFallback, passthrough: env.passthrough, passthroughFrozen: true,
 	}
 	var replaced, missionFrom string
