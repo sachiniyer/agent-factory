@@ -92,6 +92,9 @@ var sandboxStringClasses = map[reflect.Type]map[string]fieldSpec{
 		// guessed host as a layout existence oracle.
 		"host": callerText,
 	},
+	// The create response's note about the host user's default_backend: the
+	// sandbox did not set that key and cannot change it (projectSandboxCreateResponse).
+	reflect.TypeFor[CreateSessionResponse](): {"backend_note": withheld},
 	// The projected task (sandboxSafeTask), now the parity projection: it keeps
 	// every field a local agent's `af tasks` view carries, withholding the
 	// daemon's path/repo identity, internal provenance, and the audit trail;

@@ -516,10 +516,14 @@ func (s *controlServer) createSessionScoped(ctx context.Context, req CreateSessi
 // own pick, and the create's post-create guard (api/sessions.go) audits what came
 // BACK against it — withholding it here would report a false "daemon did not record
 // host" skew failure for every sandbox-credentialed create.
+//
+// BackendNote is withheld: it is about the host user's own default_backend,
+// which a sandboxed session did not set and cannot change.
 func projectSandboxCreateResponse(resp *CreateSessionResponse) {
 	host := resp.Instance.Host
 	resp.Instance = sandboxSafeInstanceData(resp.Instance)
 	resp.Instance.Host = host
+	resp.BackendNote = ""
 }
 
 // --- tasks -------------------------------------------------------------------
