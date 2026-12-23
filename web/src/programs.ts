@@ -18,7 +18,7 @@
 // to this file — the property web/src/programs.test.ts pins. A label map would look
 // harmless and would silently render a new agent as blank.
 //
-// Availability is a mark, never a block (#6427). Whether an agent binary is
+// Availability is a mark, never a block, in the new-session form only (#6427). Whether an agent binary is
 // installed is a fact about the machine the agent will run on, so the daemon
 // reports `not_found` only for a repo whose sessions run on its own host (see
 // daemon/programs.go). The picker labels such a program and still offers it: a
@@ -85,19 +85,24 @@ export interface ProgramChoice {
  * unrecognized selection: the daemon is the authority on what it accepts, and a
  * client that vetoed a value it merely does not recognize would be the hardcoded-enum
  * bug wearing a different hat.
+ *
+ * `marked` labels the programs the daemon found missing. Only the new-session form
+ * sets it: the marks describe an interactive create in this repo, and a task or a
+ * handoff can run somewhere else.
  */
-export function programChoices(catalog: ProgramCatalog | null, keep = ""): ProgramChoice[] {
+export function programChoices(catalog: ProgramCatalog | null, keep = "", marked = false): ProgramChoice[] {
+  const marks = marked ? catalog : null;
   const choices: ProgramChoice[] = [
     {
       value: PROGRAM_REPO_DEFAULT,
       // "Repo default" with no parenthetical when the daemon reports no default —
       // naming an agent there would be inventing one.
-      label: catalog === null || catalog.default === "" ? "Repo default" : `Repo default (${catalog.default}${notFound(catalog, catalog.default) ? " · not on PATH" : ""})`,
+      label: catalog === null || catalog.default === "" ? "Repo default" : `Repo default (${catalog.default}${notFound(marks, catalog.default) ? " · not on PATH" : ""})`,
     },
   ];
 
   for (const opt of catalog?.programs ?? []) {
-    choices.push({ value: opt.name, label: programLabel(catalog, opt.name) });
+    choices.push({ value: opt.name, label: programLabel(marks, opt.name) });
   }
 
   const extra = keep.trim();
@@ -128,7 +133,7 @@ export function handoffAgentChoices(catalog: ProgramCatalog | null, current: str
     if (opt.name === cur) {
       continue;
     }
-    choices.push({ value: opt.name, label: programLabel(catalog, opt.name) });
+    choices.push({ value: opt.name, label: opt.name });
   }
   return choices;
 }

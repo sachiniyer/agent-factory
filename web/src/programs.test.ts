@@ -166,13 +166,15 @@ test("handoffAgentChoices with an unknown current agent excludes nothing and kee
   assert.deepEqual(choices.map((c) => c.value), ["claude", "codex"], "an empty current agent drops nothing");
 });
 
-// #6427: the daemon marks agents it found no executable for. The picker labels
-// them and still offers them — a mark, never a block.
-test("a program the daemon found missing is marked, and still offered", () => {
+// #6427: the daemon marks agents it found no executable for. The new-session
+// picker labels them and still offers them — a mark, never a block. The task and
+// handoff pickers describe a different create, so they are not marked.
+test("a program the daemon found missing is marked in the new-session picker only", () => {
   const cat = catalog({ programs: [{ name: "claude", not_found: true }, { name: "codex" }] });
-  const choices = programChoices(cat);
+  const choices = programChoices(cat, "", true);
 
   assert.deepEqual(choices.map((c) => c.label), ["Repo default (claude · not on PATH)", "claude (not on PATH)", "codex"]);
   assert.deepEqual(choices.map((c) => c.value), [PROGRAM_REPO_DEFAULT, "claude", "codex"], "values stay the bare names");
-  assert.deepEqual(handoffAgentChoices(cat, "codex").map((c) => c.label), ["claude (not on PATH)"]);
+  assert.deepEqual(programChoices(cat).map((c) => c.label), ["Repo default (claude)", "claude", "codex"], "task picker: unmarked");
+  assert.deepEqual(handoffAgentChoices(cat, "codex").map((c) => c.label), ["claude"], "handoff picker: unmarked");
 });

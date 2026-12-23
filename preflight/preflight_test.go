@@ -2,6 +2,7 @@ package preflight
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -502,4 +503,50 @@ func TestMissingProgramErrorNamesInstalledAgents(t *testing.T) {
 	notExec := filepath.Join(bin, "aider")
 	require.NoError(t, os.WriteFile(notExec, []byte("#!/bin/sh\n"), 0o644))
 	require.False(t, ProgramNotFound(cfg, tmux.ProgramAider, ""))
+}
+
+// TestLocalSessionPrereqsConfirmed pins the #6404 review fix: the daemon's PATH
+// can be older than the pane's shell, so a miss is confirmed by the shell before
+// it refuses, and only a miss starts one.
+func TestLocalSessionPrereqsConfirmed(t *testing.T) {
+	tmuxPath, err := exec.LookPath("tmux")
+	if err != nil {
+		t.Skip("tmux not available")
+	}
+	bin := t.TempDir()
+	require.NoError(t, os.Symlink(tmuxPath, filepath.Join(bin, "tmux")))
+	t.Setenv("PATH", bin)
+	cfg := &config.Config{}
+	dir := t.TempDir()
+
+	var asked []string
+	shell := func(found, answered bool) ShellFinds {
+		return func(name string) (bool, bool) {
+			asked = append(asked, name)
+			return found, answered
+		}
+	}
+
+	// Found only by the shell: the create goes ahead.
+	require.NoError(t, LocalSessionPrereqsConfirmed(cfg, tmux.ProgramClaude, dir, shell(true, true)))
+	require.Equal(t, []string{"claude"}, asked)
+
+	// The shell cannot tell (hung, failed): the create goes ahead.
+	require.NoError(t, LocalSessionPrereqsConfirmed(cfg, tmux.ProgramClaude, dir, shell(false, false)))
+
+	// Absent in both: refused, naming the daemon-install fix.
+	err = LocalSessionPrereqsConfirmed(cfg, tmux.ProgramClaude, dir, shell(false, true))
+	require.ErrorContains(t, err, "Claude Code is not installed or not on PATH")
+	require.ErrorContains(t, err, "af daemon install")
+
+	// A found agent never starts a shell.
+	require.NoError(t, os.WriteFile(filepath.Join(bin, "claude"), []byte("#!/bin/sh\n"), 0o755))
+	asked = nil
+	require.NoError(t, LocalSessionPrereqsConfirmed(cfg, tmux.ProgramClaude, dir, shell(false, true)))
+	require.Empty(t, asked)
+
+	// A path-qualified command is not a PATH question: refused without a shell.
+	cfg.ProgramOverrides = map[string]string{tmux.ProgramCodex: filepath.Join(dir, "absent-codex")}
+	require.Error(t, LocalSessionPrereqsConfirmed(cfg, tmux.ProgramCodex, dir, shell(true, true)))
+	require.Empty(t, asked)
 }

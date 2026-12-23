@@ -7101,7 +7101,7 @@ function isMutationOutcomeUncertain(e) {
   return isMutationCommittedError(e) || !(e instanceof ApiError) || !e.daemonRejected;
 }
 var CLIENT_VERSION_HEADER = "X-AF-Client-Version";
-var CLIENT_VERSION = "da873707a9ec";
+var CLIENT_VERSION = "668337de9344";
 async function af(method, body, token2, signal) {
   const headers = {
     "Content-Type": "application/json",
@@ -13978,17 +13978,18 @@ function notFound(catalog, name) {
 function programLabel(catalog, name) {
   return notFound(catalog, name) ? `${name} (not on PATH)` : name;
 }
-function programChoices(catalog, keep = "") {
+function programChoices(catalog, keep = "", marked = false) {
+  const marks = marked ? catalog : null;
   const choices = [
     {
       value: PROGRAM_REPO_DEFAULT,
       // "Repo default" with no parenthetical when the daemon reports no default —
       // naming an agent there would be inventing one.
-      label: catalog === null || catalog.default === "" ? "Repo default" : `Repo default (${catalog.default}${notFound(catalog, catalog.default) ? " \xB7 not on PATH" : ""})`
+      label: catalog === null || catalog.default === "" ? "Repo default" : `Repo default (${catalog.default}${notFound(marks, catalog.default) ? " \xB7 not on PATH" : ""})`
     }
   ];
   for (const opt of catalog?.programs ?? []) {
-    choices.push({ value: opt.name, label: programLabel(catalog, opt.name) });
+    choices.push({ value: opt.name, label: programLabel(marks, opt.name) });
   }
   const extra = keep.trim();
   if (extra !== "" && !choices.some((c) => c.value === extra)) {
@@ -14003,7 +14004,7 @@ function handoffAgentChoices(catalog, current) {
     if (opt.name === cur) {
       continue;
     }
-    choices.push({ value: opt.name, label: programLabel(catalog, opt.name) });
+    choices.push({ value: opt.name, label: opt.name });
   }
   return choices;
 }
@@ -14154,7 +14155,7 @@ function newSessionModal(projects, defaultProject2, callbacks) {
       }
       programsPending = false;
       programCatalog = catalog;
-      programs = programChoices(catalog);
+      programs = programChoices(catalog, "", true);
       renderPrograms();
     }).catch(() => {
       if (seq !== loadSeq) {

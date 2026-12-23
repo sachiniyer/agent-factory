@@ -115,7 +115,7 @@ var sandboxConstrainedRoutes = map[string]string{
 	"/v1/ReorderTab":             "the session must be in the caller's project",
 	"/v1/CreateSession":          "repo is the caller's project; the child records the caller as its creator; a hook create still carries the credential licence and the creator-eligibility stamp",
 	"/v1/ListBackends":           "the repo answered for is the caller's project",
-	"/v1/ListPrograms":           "the repo answered for is the caller's project",
+	"/v1/ListPrograms":           "the repo answered for is the caller's project; its not_found marks (which agents resolve on the daemon host's PATH) are intended, since the caller may create a local session in that project",
 	"/v1/SuggestSessionName":     "none beyond the credential: the answer is a generated name, as for a local caller",
 	"/v1/ListTasks":              "tasks of the caller's own project only, sandbox-safe projection",
 	"/v1/AddTask":                "the task is stamped to the caller's project and records the caller as its owner; the rest is the caller's record",
