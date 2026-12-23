@@ -1119,7 +1119,7 @@
       },
       "verdict": "real-gap",
       "issue": "#8656",
-      "notes": "Staged by the approved split on #8656. The CLI sets backend (`af sessions handoff --backend hook`, PR 2b) for the daemon's move (local → hook, carrying a claude or codex conversation). The TUI and web backend choice is a tracked gap, PR 7, sent only after hook → local (PR 5) has merged."
+      "notes": "Staged by the approved split on #8656. The CLI sets backend (`af sessions handoff --backend hook`, PR 2b) for the daemon's move (local → hook, carrying a claude or codex conversation); the move back is PR 5b (#8785, `af sessions handoff --backend local`, open). The TUI and web backend choice is a tracked gap whose fix is already in flight — PR 7a (#8786, TUI hand-off picker) and PR 7b (#8787, web handoff action) are open and held behind 5b; do not duplicate."
     },
     {
       "id": "session.handoff-delivery-confirm",
