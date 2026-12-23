@@ -94,26 +94,30 @@ func TestOnlyAnAnsweredProbeEndsAConfirmedOutage(t *testing.T) {
 }
 
 // identityProbeAnswers is a provision_cmd host that answers ssh, and answers the
-// agent-server identity probe with mark.
-func identityProbeAnswers(sp *sandboxProvisioner, mark string, probes *atomic.Int32) {
+// agent-server identity probe with mark. It counts the restart's launch too.
+func identityProbeAnswers(sp *sandboxProvisioner, mark string, probes, launches *atomic.Int32) {
 	sp.runCommandFn = func(_ time.Duration, script string, _ io.Reader, _ bool) ([]byte, error) {
-		if strings.Contains(script, "matches_session") {
+		switch {
+		case strings.Contains(script, "matches_session"):
 			probes.Add(1)
 			return []byte(mark + "\n"), nil
+		case strings.Contains(script, agentServerPIDName) && strings.Contains(script, "printf"):
+			launches.Add(1)
+			return nil, errors.New("this fixture launches nothing")
 		}
 		return nil, nil
 	}
 }
 
 // The incident in #8672: the sandbox's agent-server died with the unit it ran
-// in, ssh came back, and restore refused. Without proof the restore still
-// refuses, and touches nothing.
-func TestRestartDeadAgentServerRefusesWithoutProofAndTouchesNothing(t *testing.T) {
+// in, ssh came back, and restore refused it. A host that cannot say whether the
+// server is running still refuses, and nothing is touched.
+func TestRestartDeadAgentServerRefusesAnUnclearAnswerAndTouchesNothing(t *testing.T) {
 	shrinkHostWakeWait(t)
 	fx := newPauseFixture(t, "exit 0", "exit 0")
 	inst, sp := wokenProvisionInstance(t, fx)
-	var probes atomic.Int32
-	identityProbeAnswers(sp, agentServerAliveMark, &probes)
+	var probes, launches atomic.Int32
+	identityProbeAnswers(sp, agentServerUnknown, &probes, &launches)
 	inst.mu.RLock()
 	before := inst.remoteClient
 	inst.mu.RUnlock()
@@ -124,7 +128,7 @@ func TestRestartDeadAgentServerRefusesWithoutProofAndTouchesNothing(t *testing.T
 	})
 
 	require.ErrorIs(t, err, errAgentServerNotRestartable)
-	assert.Contains(t, err.Error(), "still running but did not answer")
+	assert.Contains(t, err.Error(), "could not tell")
 	assert.Equal(t, 1, fx.runCount(t, "resume-ran.log"), "resume_cmd runs first, as for any unexplained outage")
 	assert.Equal(t, int32(1), probes.Load())
 	assert.False(t, inst.IsPaused())
@@ -140,8 +144,8 @@ func TestRestartDeadAgentServerRebuildsInPlaceOnceTheHostProvesItGone(t *testing
 	shrinkHostWakeWait(t)
 	fx := newPauseFixture(t, "exit 0", "exit 0")
 	inst, sp := wokenProvisionInstance(t, fx)
-	var probes atomic.Int32
-	identityProbeAnswers(sp, agentServerProvedDead, &probes)
+	var probes, launches atomic.Int32
+	identityProbeAnswers(sp, agentServerProvedDead, &probes, &launches)
 	inst.SetUnreachable(errors.New("connection reset by peer"))
 	inst.mu.RLock()
 	before := inst.remoteClient
@@ -161,6 +165,68 @@ func TestRestartDeadAgentServerRebuildsInPlaceOnceTheHostProvesItGone(t *testing
 	assert.NotNil(t, inst.remoteClient)
 	assert.NotSame(t, before, inst.remoteClient)
 	assert.False(t, fx.ran(t, "delete-ran.log"), "nothing is ever replaced")
+}
+
+// An agent-server the host proves still running sits behind a broken tunnel
+// of af's own: restore re-dials and binds it, and starts nothing beside it.
+func TestRestartDeadAgentServerRedialsAServerTheHostProvesRunning(t *testing.T) {
+	shrinkHostWakeWait(t)
+	fx := newPauseFixture(t, "exit 0", "exit 0")
+	inst, sp := wokenProvisionInstance(t, fx)
+	var probes, launches atomic.Int32
+	identityProbeAnswers(sp, agentServerAliveMark, &probes, &launches)
+	inst.SetUnreachable(errors.New("connection reset by peer"))
+	inst.mu.RLock()
+	before := inst.remoteClient
+	inst.mu.RUnlock()
+
+	require.NoError(t, inst.RestartDeadAgentServer(t.Context(), func(*Instance) error { return nil }))
+
+	assert.Positive(t, probes.Load())
+	assert.Zero(t, launches.Load(), "a running server is never restarted")
+	assert.False(t, inst.IsPaused())
+	assert.Nil(t, inst.UnreachableSnapshot())
+	inst.mu.RLock()
+	defer inst.mu.RUnlock()
+	assert.NotSame(t, before, inst.remoteClient, "the tunnel was re-dialed")
+}
+
+// The re-dial reaches the running server and it still does not answer. That is
+// said, nothing is started beside it, and the row is left the way a failed
+// woken-host rebuild leaves it: paused with ReconnectOwed, durably, so the
+// reconnect sweep retries it, after a daemon restart too.
+func TestRestartDeadAgentServerSaysARunningServerStillDoesNotAnswerAndStaysOwed(t *testing.T) {
+	shrinkHostWakeWait(t)
+	fx := newPauseFixture(t, "exit 0", "exit 0")
+	inst, sp := wokenProvisionInstance(t, fx)
+	var probes, launches atomic.Int32
+	identityProbeAnswers(sp, agentServerAliveMark, &probes, &launches)
+	sp.launchScript = "launch-agent-server"
+	silent := sleepingServer(t, func() bool { return false })
+	sp.startTunnelFn = func(string) (*AgentServerEndpoint, error) { return &AgentServerEndpoint{URL: silent.URL}, nil }
+	var persisted []InstanceData
+	persist := func(i *Instance) error { persisted = append(persisted, i.ToInstanceData()); return nil }
+
+	err := inst.RestartDeadAgentServer(t.Context(), persist)
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "the agent-server did not answer")
+	assert.Contains(t, err.Error(), "still running")
+	assert.Contains(t, err.Error(), "the reconnect sweep retries")
+	assert.NotContains(t, err.Error(), "resume_cmd succeeded", "restore reaches this with or without a resume_cmd")
+	assert.Zero(t, launches.Load(), "nothing is started beside a running server")
+	assert.True(t, inst.IsPaused())
+	require.NotNil(t, inst.PausedSnapshot())
+	assert.True(t, inst.PausedSnapshot().ReconnectOwed)
+
+	require.NotEmpty(t, persisted)
+	payload, err := json.Marshal(persisted[len(persisted)-1].ForStorage())
+	require.NoError(t, err)
+	var reloaded InstanceData
+	require.NoError(t, json.Unmarshal(payload, &reloaded))
+	require.NotNil(t, reloaded.Paused, "a restarted daemon reloads the row paused, never as an outage to replace")
+	assert.True(t, reloaded.Paused.ReconnectOwed, "and owePausedReconnect re-arms the sweep from this flag")
+	assert.False(t, fx.ran(t, "delete-ran.log"))
 }
 
 func TestRestartDeadAgentServerNeedsATransportOfAfsOwn(t *testing.T) {

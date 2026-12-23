@@ -79,9 +79,9 @@ func TestConfirmedOutageMailsReportToOnceAndAgainWhenItEnds(t *testing.T) {
 }
 
 // restore on a live hook row whose agent-server stopped answering no longer
-// refuses outright: it tries the in-place restart, and when that is not
+// refuses outright: it tries to recover it in place, and when that is not
 // possible it says why, without touching the session.
-func TestRestoreOfALiveUnreachableHookRowSaysWhyItWasNotRestartedInPlace(t *testing.T) {
+func TestRestoreOfALiveUnreachableHookRowSaysWhyItWasNotRecoveredInPlace(t *testing.T) {
 	fx := newHostWakeFixture(t)
 	inst, reaps := fx.track(t, "dead-server")
 	inst.SetUnreachable(errors.New("connection reset by peer"))
@@ -89,7 +89,7 @@ func TestRestoreOfALiveUnreachableHookRowSaysWhyItWasNotRestartedInPlace(t *test
 	_, _, err := fx.m.RestoreSession(RestoreSessionRequest{Title: "dead-server", RepoID: fx.repoID})
 
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "it was not restarted in place")
+	assert.Contains(t, err.Error(), "af could not recover it in place")
 	assert.Contains(t, err.Error(), "no ssh transport of its own")
 	assert.Contains(t, err.Error(), "connection reset by peer")
 	assert.Contains(t, err.Error(), "sessions kill", "the escape it names is one that works on a live row")

@@ -31,6 +31,11 @@ const (
 // errAgentServerNotRestartable carries why a restart was not attempted.
 var errAgentServerNotRestartable = errors.New("the agent-server was not restarted")
 
+// errAgentServerStillRunning is the host's positive answer that the recorded
+// agent-server is this row's and still running. It forbids a restart; it does
+// not forbid re-dialing.
+var errAgentServerStillRunning = errors.New("its agent-server is still running")
+
 // remotePIDIdentityProbeScript answers, without touching the process, whether
 // remotePID is still this row's agent-server. It reuses the identity prelude the
 // reap's kill script runs, so the two can never disagree about what "ours" means.
@@ -66,7 +71,7 @@ func (p *sandboxProvisioner) probeAgentServerPID(pid string) error {
 	case strings.HasSuffix(got, agentServerProvedDead):
 		return nil
 	case strings.HasSuffix(got, agentServerAliveMark):
-		return fmt.Errorf("%w: its process (pid %s) is still running but did not answer", errAgentServerNotRestartable, pid)
+		return fmt.Errorf("%w: %w (pid %s) but did not answer", errAgentServerNotRestartable, errAgentServerStillRunning, pid)
 	default:
 		return fmt.Errorf("%w: the host could not tell whether pid %s is still the agent-server", errAgentServerNotRestartable, pid)
 	}
@@ -208,10 +213,17 @@ func (p *sandboxProvisioner) restartAgentServer(expectedToken string, persist fu
 // adopting the agent's tmux session when it survived, or relaunching the agent
 // on the same conversation when it did not. It never provisions a replacement.
 //
-// The license is the one a startup reattach uses: the host answers over ssh and
-// proves, against the PIDs recorded for this row, that none of its
-// agent-servers is running. The proof runs before the transport is touched, so
-// a refusal leaves the session exactly as it was. The caller holds the
+// The host is asked over ssh, against the PIDs recorded for this row, before
+// the transport is touched, and the answer decides the path:
+//   - proven gone: the rebuild's reattach restarts it, the license a startup
+//     reattach uses;
+//   - proven running: only af's tunnel is broken, so the same rebuild re-dials
+//     and binds it. Its reattach can never start a second server beside a
+//     running one, and if the re-dial still gets no answer it says so;
+//   - no answer, or an unclear one: refused, and the session is left as it was.
+//
+// A rebuild that fails leaves the row paused with ReconnectOwed, durably, for
+// the reconnect sweep, the same as one after resume_cmd. The caller holds the
 // session's operation lock.
 func (i *Instance) RestartDeadAgentServer(ctx context.Context, persist func(*Instance) error) error {
 	p := i.hookTransportProvisioner()
@@ -234,7 +246,7 @@ func (i *Instance) RestartDeadAgentServer(ctx context.Context, persist func(*Ins
 		i.noteWokenHostReconnected()
 		return nil
 	}
-	if err := p.agentServerProvenDead(); err != nil {
+	if err := p.agentServerProvenDead(); err != nil && !errors.Is(err, errAgentServerStillRunning) {
 		return err
 	}
 	return i.rebuildWokenTransport(persist)

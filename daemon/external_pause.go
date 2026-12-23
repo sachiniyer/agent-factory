@@ -442,11 +442,12 @@ func (m *Manager) manualRestoreLiveness(repoID, key string, inst *session.Instan
 
 // restoreUnreachableInPlace is `af sessions restore` for a hook session that is
 // still marked live but whose agent-server has stopped answering (#8672). When
-// the host answers over ssh and proves the recorded agent-server gone, the
-// agent-server is restarted in the existing workspace and the agent is adopted
-// or relaunched on its conversation (session.RestartDeadAgentServer). Nothing
-// is ever re-provisioned here. A proof that fails or cannot be read refuses,
-// naming why, and leaves the session as it was.
+// the host answers over ssh, it proves the recorded agent-server gone (and it is
+// restarted in the existing workspace, the agent adopted or relaunched on its
+// conversation) or still running (and af's tunnel to it is re-dialed); see
+// session.RestartDeadAgentServer. Nothing is ever re-provisioned here. No
+// answer, or an unclear one, refuses, naming why, and leaves the session as it
+// was.
 func (m *Manager) restoreUnreachableInPlace(repoID, title string, inst *session.Instance, u *session.UnreachableData) (string, error) {
 	key := daemonInstanceKey(repoID, title)
 	deleteSeq := m.projectDeleteSeqNow()
@@ -471,7 +472,7 @@ func (m *Manager) restoreUnreachableInPlace(repoID, title string, inst *session.
 	})
 	if err != nil {
 		return "", fmt.Errorf(
-			"cannot restore session %q: its agent-server has not answered for %s (%s), and it was not restarted in place: %v. "+
+			"cannot restore session %q: its agent-server has not answered for %s (%s), and af could not recover it in place: %v. "+
 				"The session is still marked live, and af retries the connection automatically. "+
 				"Replacing its sandbox would discard everything it has not pushed; if that is expendable, kill and recreate it: %s",
 			title, unreachableAge(u), u.Error, err, killSuggestionFor(inst))
