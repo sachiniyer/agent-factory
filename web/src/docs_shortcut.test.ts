@@ -5,6 +5,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { docsShortcuts, docsTabIndexes } from "./docs_shortcut.js";
+import { PHONE_MEDIA_QUERY } from "./phone.js";
 import { TabKind } from "./types.js";
 
 class Element extends EventTarget {
@@ -73,9 +74,10 @@ function rules(selector: string): string[] {
   return out;
 }
 
-/** The body of the first `@media (max-width: 768px)` block holding `selector`. */
+/** The body of the first phone `@media` block holding `selector`. */
 function phoneRules(selector: string): string {
-  for (const m of css.matchAll(/@media \(max-width: 768px\) \{/g)) {
+  const phoneBlock = new RegExp(`@media ${PHONE_MEDIA_QUERY.replace(/[()]/g, "\\$&")} \\{`, "g");
+  for (const m of css.matchAll(phoneBlock)) {
     let depth = 1;
     let i = m.index + m[0].length;
     const start = i;
