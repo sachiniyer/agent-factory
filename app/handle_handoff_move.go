@@ -3,12 +3,14 @@ package app
 import (
 	"fmt"
 	"strings"
+	"unicode"
 
 	tea "github.com/charmbracelet/bubbletea"
 
 	"github.com/sachiniyer/agent-factory/apiclient"
 	"github.com/sachiniyer/agent-factory/daemon"
 	"github.com/sachiniyer/agent-factory/internal/printsafety"
+	"github.com/sachiniyer/agent-factory/internal/shellquote"
 	"github.com/sachiniyer/agent-factory/session"
 	"github.com/sachiniyer/agent-factory/ui/overlay"
 )
@@ -34,7 +36,7 @@ const (
 // the session then runs, and what the move does.
 var moveCopy = map[string]struct{ row, where, runs, detail string }{
 	"local": {"Move back to local", "back to local", "locally",
-		"It takes a few minutes. af stops the idle agent in the sandbox, brings its work and conversation here and verifies them, then starts the agent in a local worktree on the same branch and deletes the sandbox. A failure leaves the session in the sandbox."},
+		"It takes a few minutes. af stops the idle agent in the sandbox, brings its work and conversation here and verifies them, then starts the agent in a local worktree on the same branch and deletes the sandbox. Files outside the repository in the sandbox (its home directory, /tmp) do not move and are deleted with it. A failure leaves the session in the sandbox."},
 	"hook": {"Move to a hook sandbox", "to a hook sandbox", "in a hook sandbox",
 		"It takes minutes. af stops the idle agent, provisions the sandbox, copies the branch, the uncommitted work and the conversation there and verifies them, then starts the agent there. The local worktree is kept, moved aside. A failure leaves the session here."},
 }
@@ -115,7 +117,9 @@ func (m *home) openMoveConfirm(target handoffPickerTarget, backend string) tea.C
 }
 
 // handleMoveChecked fills the pending dialog in with the check's answer: the
-// plain move, the discard question, or — closing it — the list of refusals.
+// plain move or the discard question; or, with nothing to confirm, the
+// refusals or the pointer to the command for a list too long to show. A
+// failed check closes it.
 func (m *home) handleMoveChecked(msg moveCheckedMsg) (tea.Model, tea.Cmd) {
 	if m.state != stateConfirm || m.confirmationOverlay != msg.dialog {
 		return m, nil
@@ -129,21 +133,35 @@ func (m *home) handleMoveChecked(msg moveCheckedMsg) (tea.Model, tea.Cmd) {
 	case msg.err != nil:
 		m.state, m.confirmationOverlay = stateDefault, nil
 		return m, m.handleError(fmt.Errorf("could not check whether '%s' can move %s: %w", selected.Title, where, msg.err))
-	case len(msg.resp.Refusals) > 0:
-		m.state, m.confirmationOverlay = stateDefault, nil
-		lines := make([]string, len(msg.resp.Refusals))
-		for i, r := range msg.resp.Refusals {
-			lines[i] = printsafety.Field(r)
-		}
-		return m, m.handleError(fmt.Errorf("'%s' cannot move %s:\n- %s", selected.Title, where, strings.Join(lines, "\n- ")))
 	}
 	dialog := msg.dialog
-	if ignored := msg.resp.Ignored; len(ignored) > 0 {
+	if refusals := msg.resp.Refusals; len(refusals) > 0 {
+		// The dialog stays open with the confirm withheld, so each reason and
+		// its remedy can be read whole, scrolling if need be; a status line
+		// would cut them off and clear them in seconds.
+		lines := make([]string, len(refusals))
+		for i, r := range refusals {
+			lines[i] = "- " + moveRefusalText(r)
+		}
+		dialog.SetMessage(fmt.Sprintf("%q cannot move %s", selected.Title, where))
+		dialog.SetDetail(strings.Join(lines, "\n"))
+		dialog.SetPending(moveRefusedNote)
+		m.layoutConfirmationOverlay()
+		return m, nil
+	}
+	if ignored := msg.resp.Ignored; len(ignored) > moveListCap {
+		// Past what the list shows, a confirm would consent to names the user
+		// never saw: the discard is left to the command, which lists them all.
+		command := "af sessions handoff " + shellquote.QuoteAll(selected.Title) + " --backend local"
+		dialog.SetMessage(fmt.Sprintf("%q has %d ignored files or folders in the sandbox, more than this dialog can list for you to confirm", selected.Title, len(ignored)))
+		dialog.SetDetail(fmt.Sprintf("They do not move; a move back deletes them with the sandbox. To see them all: %s --dry-run. To move back once you have copied out what you need, deleting the rest: %s --discard-ignored.",
+			command, command))
+		dialog.SetPending(moveTooManyNote)
+		m.layoutConfirmationOverlay()
+		return m, nil
+	} else if len(ignored) > 0 {
 		*msg.discard = ignored
 		detail := fmt.Sprintf("These files git ignores in the sandbox do not move; they are deleted with the sandbox: %s. ", session.MoveSafeList(ignored))
-		if len(ignored) > moveListCap {
-			detail += fmt.Sprintf("For the full list: af sessions handoff %s --backend local --dry-run. ", selected.Title)
-		}
 		dialog.SetMessage(fmt.Sprintf("Move %q back to local, deleting its ignored files with the sandbox?", selected.Title))
 		dialog.SetDetail(detail + "Copy out any you need first. " + moveCopy[msg.backend].detail)
 		dialog.SetConfirmKey(moveDiscardConfirmKey)
@@ -154,8 +172,36 @@ func (m *home) handleMoveChecked(msg moveCheckedMsg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
-// moveListCap is how many entries session.MoveSafeList shows before "and N more".
+// moveListCap is how many entries session.MoveSafeList shows before "and N
+// more": the most a discard confirmation can list for consent.
 const moveListCap = 50
+
+// The hint line of a move dialog that has nothing to confirm, in place of the
+// confirm key (ConfirmationOverlay.SetPending); cancel closes it.
+const (
+	moveRefusedNote = "Cannot move"
+	moveTooManyNote = "Use the command"
+)
+
+// moveRefusalTextCap bounds one refusal as shown. The daemon already escapes
+// and caps each name in it, and a refusal's remedy comes last, so the cap is
+// generous: a status line's field cap would cut the remedy off.
+const moveRefusalTextCap = 2000
+
+// moveRefusalText is a refusal with anything that would not print as itself
+// removed, whole up to moveRefusalTextCap.
+func moveRefusalText(s string) string {
+	out := []rune(strings.Map(func(r rune) rune {
+		if !unicode.IsPrint(r) || unicode.Is(unicode.Cf, r) {
+			return -1
+		}
+		return r
+	}, s))
+	if len(out) > moveRefusalTextCap {
+		return string(out[:moveRefusalTextCap]) + "…"
+	}
+	return string(out)
+}
 
 type startMoveMsg struct {
 	request daemon.HandoffSessionRequest
