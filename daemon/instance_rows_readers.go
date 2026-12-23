@@ -37,6 +37,10 @@ var freshInstanceRowDecodes atomic.Int64
 // already-decoded rows when its outcome for this signature describes exactly
 // these bytes, else a fresh decode. The error is the decode's, so a corrupt
 // file fails its reader as before.
+//
+// fn gets each row by value, but a reused row shares its slices, maps and
+// pointers (tabs, observations, the worktree record…) with the poll's cache and
+// every other reader: fn must only read them, and copy before changing one.
 func decodeInstanceRows(repoID string, raw json.RawMessage, sig config.RepoFileSignature, fn func(session.InstanceData)) error {
 	if outcome, ok := refreshRowOutcomes.get(repoID, sig); ok && outcome.replays(raw) {
 		if outcome.corruptErr != nil {

@@ -21,6 +21,9 @@ import (
 // QuotaReport it is deliberately not gated on requireManagerReady — the file
 // answers truthfully while the daemon warms.
 func (s *controlServer) HandoffStatus(_ HandoffStatusRequest, resp *HandoffStatusResponse) error {
+	// The handler appends to resp; starting from zero makes a reused response
+	// (an in-process caller, a test) report this call alone.
+	*resp = HandoffStatusResponse{}
 	store, err := handoff.DefaultStore()
 	if err != nil {
 		return err
