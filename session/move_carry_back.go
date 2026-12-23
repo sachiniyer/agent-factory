@@ -459,7 +459,7 @@ func extractCarryBack(archive string, conv AgentConversationData, project, stage
 			continue
 		}
 		name, ok := strings.CutPrefix(h.Name, "files/")
-		if !ok || seen[name] {
+		if !ok || seen[name] || !filepath.IsLocal(name) {
 			return "", fmt.Errorf("the archive holds %q out of place", h.Name)
 		}
 		seen[name] = true
