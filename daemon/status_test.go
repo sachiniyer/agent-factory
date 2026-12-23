@@ -194,9 +194,8 @@ func TestRefreshStatuses_LiveIdleSessionBecomesReady(t *testing.T) {
 	if got := inst.GetStatus(); got != session.Ready {
 		t.Fatalf("in-memory status = %v, want Ready", got)
 	}
-	if got := persistedStatus(t, repoID, "idle"); got != session.Ready {
-		t.Fatalf("persisted status = %v, want Ready (daemon must persist the transition)", got)
-	}
+	// A plain running↔ready flip is published but not written (#6976);
+	// readers ask the daemon, and the row's next write carries it.
 }
 
 func TestRefreshStatuses_ConfirmedAliveClearsTerminalRestoreFailure(t *testing.T) {
