@@ -967,3 +967,198 @@ func TestReconcilePendingTaskFire_AdoptsASandboxRowAtOnce(t *testing.T) {
 		})
 	}
 }
+
+// A row on disk but not materialized into m.instances this boot — its repo is in
+// the skip set because its rows failed to load — is still settling: the row may
+// materialize on a later poll, and its own restore then decides the fire. A row
+// whose repo is NOT in the skip set was genuinely deleted, so nothing will
+// settle it. The skip set is what distinguishes "not yet materialized" from
+// "nothing will ever settle it" (#7518).
+func TestManagerLostRowSettles_BootUnmaterializedRowInSkippedRepo(t *testing.T) {
+	t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
+	const repoID = "repo-7550"
+	row := session.InstanceData{ID: "inst-1", Title: "nightly", Liveness: session.LiveLost, TaskRunActive: true}
+
+	t.Run("repo in skip set (row not materialized)", func(t *testing.T) {
+		m := &Manager{
+			instances:    map[string]*session.Instance{},
+			skippedRepos: []SkippedRepo{{RepoID: repoID, Reason: SkippedRepoReasonRowsFailedToLoad, FailedRows: 1}},
+		}
+		if !m.lostRowSettles(repoID, &row) {
+			t.Fatal("a row on disk but not materialized this boot is still settling: the boot recorded the repo as rows-failed, so the row may yet load")
+		}
+	})
+	t.Run("repo not in skip set (row genuinely absent)", func(t *testing.T) {
+		m := &Manager{instances: map[string]*session.Instance{}}
+		if m.lostRowSettles(repoID, &row) {
+			t.Fatal("a row the daemon does not hold and whose repo is not skipped was genuinely deleted; nothing will settle it")
+		}
+	})
+	t.Run("corrupted repo in skip set (file later repaired)", func(t *testing.T) {
+		m := &Manager{
+			instances:    map[string]*session.Instance{},
+			skippedRepos: []SkippedRepo{{RepoID: repoID, Reason: SkippedRepoReasonCorruptedInstancesJSON}},
+		}
+		if !m.lostRowSettles(repoID, &row) {
+			t.Fatal("a row from a repo the boot could not load — for any skip reason — is still settling, not adopted for nothing")
+		}
+	})
+}
+
+// The boot-materialization-failure case the bug report describes: a matched Lost
+// row is on disk but never entered m.instances because this boot failed to load
+// it (the repo is in the skip set). Without consulting the skip set,
+// lostRowSettles would answer "not held → not settling" and the reconcile would
+// adopt the row, clearing the marker and consuming the occurrence for nothing.
+// The fix holds the fire instead, preserving the marker until the row
+// materializes and its restore settles (#7518).
+func TestReconcilePendingTaskFire_HoldsALostRowOnDiskButAbsentFromManagerMap(t *testing.T) {
+	t.Setenv("AGENT_FACTORY_HOME", testguard.SocketTempDir(t))
+	repoPath := setupTaskRepo(t)
+	creates, _ := stubTaskDelivery(t)
+	intendedAt := time.Now().Add(-time.Minute)
+	repoID := lostFire(t, "ab0r7551", repoPath, intendedAt, nil)
+
+	m := &Manager{
+		instances:    map[string]*session.Instance{},
+		skippedRepos: []SkippedRepo{{RepoID: repoID, Reason: SkippedRepoReasonRowsFailedToLoad, FailedRows: 1}},
+	}
+	prev := setTaskFireRowSettles(m.lostRowSettles)
+	t.Cleanup(func() { setTaskFireRowSettles(prev) })
+
+	fire, err := readTaskFireMarker("ab0r7551")
+	if err != nil || fire == nil {
+		t.Fatalf("readTaskFireMarker: %v (marker=%v)", err, fire)
+	}
+	done, err := reconcilePendingTaskFire(lastRun(t, "ab0r7551"), fire)
+	requireHeld(t, err)
+	if done || !markerExists(t, "ab0r7551") {
+		t.Fatalf("the fire must be held: the row is on disk but not materialized; done=%v", done)
+	}
+	if len(*creates) != 0 {
+		t.Fatalf("a held fire delivers nothing; creates = %d", len(*creates))
+	}
+}
+
+// End-to-end: the boot replay holds a fire whose matched Lost row is on disk but
+// absent from the manager's map because the boot failed to materialize it. The
+// marker survives and nothing is delivered, so the occurrence is not consumed
+// for nothing. The control case — same disk state but the repo is not in the
+// skip set — adopts the row as before, since nothing will settle it.
+func TestRunTask_ReplayHoldsALostRowAbsentFromManagerMap(t *testing.T) {
+	t.Setenv("AGENT_FACTORY_HOME", testguard.SocketTempDir(t))
+	repoPath := setupTaskRepo(t)
+	creates, _ := stubTaskDelivery(t)
+	intendedAt := time.Now().Add(-time.Minute)
+
+	for _, tc := range []struct {
+		name       string
+		taskID     string
+		skipped    bool
+		wantHeld   bool
+		wantStatus string
+	}{
+		{"repo skipped (boot materialization failed)", "ab0r7552", true, true, taskStatusHeldPrefix},
+		{"repo not skipped (row genuinely absent)", "ab0r7553", false, false, "started"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			repoID := lostFire(t, tc.taskID, repoPath, intendedAt, nil)
+			var skip []SkippedRepo
+			if tc.skipped {
+				skip = []SkippedRepo{{RepoID: repoID, Reason: SkippedRepoReasonRowsFailedToLoad, FailedRows: 1}}
+			}
+			m := &Manager{
+				instances:    map[string]*session.Instance{},
+				skippedRepos: skip,
+			}
+			prev := setTaskFireRowSettles(m.lostRowSettles)
+			t.Cleanup(func() { setTaskFireRowSettles(prev) })
+
+			before := len(*creates)
+			err := runTaskDelivery(tc.taskID, task.ProjectExpectation{}, replayMarker(tc.taskID, intendedAt))
+			if tc.wantHeld {
+				requireHeld(t, err)
+				if !markerExists(t, tc.taskID) {
+					t.Fatal("a held fire keeps its marker: the occurrence is still owed")
+				}
+				if got := len(*creates) - before; got != 0 {
+					t.Fatalf("a held fire delivers nothing; creates = %d", got)
+				}
+				if got := lastRunStatus(t, tc.taskID); !strings.HasPrefix(got, tc.wantStatus) {
+					t.Fatalf("LastRunStatus = %q, want prefix %q", got, tc.wantStatus)
+				}
+			} else {
+				if err != nil {
+					t.Fatalf("the row is genuinely absent and should be adopted: %v", err)
+				}
+				if markerExists(t, tc.taskID) {
+					t.Fatal("adoption discharges the marker")
+				}
+				if got := len(*creates) - before; got != 0 {
+					t.Fatalf("nothing proves the agent gone, so nothing is delivered again; creates = %d", got)
+				}
+				if got := lastRunStatus(t, tc.taskID); got != tc.wantStatus {
+					t.Fatalf("LastRunStatus = %q, want %q", got, tc.wantStatus)
+				}
+			}
+		})
+	}
+}
+
+// A held fire whose row was absent from the manager's map (boot materialization
+// failed) resolves once the row's restore settles on disk, exactly like a held
+// fire whose row was in the map all along. The marker survives the
+// unmaterialized hold, and a later look — after the restore rebinds — adopts
+// the live row.
+func TestReplayTaskFire_HoldsThroughUnmaterializedRowThenResolves(t *testing.T) {
+	t.Setenv("AGENT_FACTORY_HOME", testguard.SocketTempDir(t))
+	repoPath := setupTaskRepo(t)
+	creates, _ := stubTaskDelivery(t)
+	intendedAt := time.Now().Add(-time.Minute)
+	repoID := lostFire(t, "ab0r7554", repoPath, intendedAt, nil)
+
+	m := &Manager{
+		instances:    map[string]*session.Instance{},
+		skippedRepos: []SkippedRepo{{RepoID: repoID, Reason: SkippedRepoReasonRowsFailedToLoad, FailedRows: 1}},
+	}
+	prev := setTaskFireRowSettles(m.lostRowSettles)
+	t.Cleanup(func() { setTaskFireRowSettles(prev) })
+
+	var waits []int
+	orig := taskFireRecheckDelay
+	taskFireRecheckDelay = func(attempt int) time.Duration {
+		waits = append(waits, attempt)
+		if attempt == 1 {
+			if got := len(*creates); got != 0 {
+				t.Fatalf("a look while the row is unmaterialized delivers nothing; creates = %d", got)
+			}
+			if !markerExists(t, "ab0r7554") {
+				t.Fatal("a look while the row is unmaterialized keeps the marker")
+			}
+			// The row's restore settles on disk (rebind), and the repo is no
+			// longer skipped: its rows all loaded on the poll that materialized
+			// it.
+			settleRow(t, repoID, "ab0r7554", rebound)
+			m.mu.Lock()
+			m.skippedRepos = nil
+			m.mu.Unlock()
+		}
+		return 0
+	}
+	t.Cleanup(func() { taskFireRecheckDelay = orig })
+
+	before := len(*creates)
+	replayTaskFire(replayMarker("ab0r7554", intendedAt))
+	if len(waits) != 1 {
+		t.Fatalf("the replay holds once (unmaterialized), then resolves once the row loads and rebinds; waited at attempts %v", waits)
+	}
+	if got := len(*creates) - before; got != 0 {
+		t.Fatalf("a rebind is adopted, not delivered; creates = %d", got)
+	}
+	if markerExists(t, "ab0r7554") {
+		t.Fatal("the resolved fire discharges its marker")
+	}
+	if got := lastRunStatus(t, "ab0r7554"); got != "started" {
+		t.Fatalf("LastRunStatus = %q, want started (adopted after rebind)", got)
+	}
+}

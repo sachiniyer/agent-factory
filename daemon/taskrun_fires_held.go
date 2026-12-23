@@ -125,11 +125,30 @@ func setTaskFireRowSettles(settles func(repoID string, row *session.InstanceData
 // A row it does not hold, or holds Lost and idle with nothing retrying it,
 // never settles on its own: a sandbox row whose reattach failed loads inert,
 // and a local row can exhaust its restore budget.
+//
+// A row the daemon does not hold in m.instances can still be settling if this
+// boot failed to materialize it: reconcile reads candidate rows straight from
+// instances.json, so a matched row that is on disk but never entered the map
+// (deferred project config, a rows-failed materialization, or a corrupted file
+// repaired after boot) reads "not held" here. The boot records every repo whose
+// rows failed to load in its skip set, so a row from such a repo is treated as
+// still settling — hold the fire, keep the marker, and let a later look read
+// the row once it materializes and its own restore decides it. A repo NOT in
+// the skip set has no pending materialization, so a row absent from the map was
+// genuinely deleted (its kill completed and removed the record) and never
+// settles (#7518).
 func (m *Manager) lostRowSettles(repoID string, row *session.InstanceData) bool {
 	m.mu.Lock()
 	inst := m.instances[daemonInstanceKey(repoID, row.Title)]
+	notHeldButUnmaterialized := inst == nil && m.repoSkippedLocked(repoID)
 	m.mu.Unlock()
-	if inst == nil || !stableIDCompatible(inst.ID, row.ID) {
+	if inst == nil {
+		if notHeldButUnmaterialized {
+			return true
+		}
+		return false
+	}
+	if !stableIDCompatible(inst.ID, row.ID) {
 		return false
 	}
 	view := inst.LifecycleView()
