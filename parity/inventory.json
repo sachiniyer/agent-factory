@@ -2081,8 +2081,8 @@
         "pointer": ""
       },
       "web": {
-        "status": "no",
-        "pointer": ""
+        "status": "yes",
+        "pointer": "web/src/notifications.ts NotificationsControl (button + dialog, five states) -> POST /v1/NotificationsKey, NotificationsSubscribe, NotificationsUnsubscribe, NotificationsTest; web/src/sw.js push + notificationclick; web/src/index.ts setBadge"
       },
       "cli": {
         "status": "n/a",
@@ -2090,7 +2090,7 @@
       },
       "verdict": "deliberate",
       "issue": "#8796",
-      "notes": "#8796 slice 1 adds the daemon half: Web Push (internal/webpush, RFC 8291/8292 on the standard library) and POST /v1/NotificationsKey, NotificationsSubscribe, NotificationsUnsubscribe, NotificationsTest. A request is announced once, from daemon/web_notify.go, to devices that opted in. Slice 2 adds the web button, the service worker's push and notificationclick handlers and the badge, and flips web to yes. It is deliberately web-only: a push subscription belongs to a browser's service worker, and the TUI and CLI already run on the machine with the sessions, where the attention count is on screen."
+      "notes": "#8796 slice 1 adds the daemon half: Web Push (internal/webpush, RFC 8291/8292 on the standard library) and POST /v1/NotificationsKey, NotificationsSubscribe, NotificationsUnsubscribe, NotificationsTest. A request is announced once, from daemon/web_notify.go, to devices that opted in. Slice 2 adds the web button, the service worker's push and notificationclick handlers and the badge. It is deliberately web-only: a push subscription belongs to a browser's service worker, and the TUI and CLI already run on the machine with the sessions, where the attention count is on screen."
     }
   ],
   "ledger": {
@@ -2355,6 +2355,10 @@
       "up": "tui.navigation"
     },
     "web_rpcs": {
+      "NotificationsKey": "web.notifications",
+      "NotificationsSubscribe": "web.notifications",
+      "NotificationsTest": "web.notifications",
+      "NotificationsUnsubscribe": "web.notifications",
       "SetAttention": "session.attention",
       "AnswerQuestion": "ask.answer",
       "GetQuestion": "ask.answer",
