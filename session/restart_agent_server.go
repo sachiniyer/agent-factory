@@ -1,6 +1,7 @@
 package session
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"strings"
@@ -29,6 +30,11 @@ const (
 
 // errAgentServerNotRestartable carries why a restart was not attempted.
 var errAgentServerNotRestartable = errors.New("the agent-server was not restarted")
+
+// errAgentServerStillRunning is the host's positive answer that the recorded
+// agent-server is this row's and still running. It forbids a restart; it does
+// not forbid re-dialing.
+var errAgentServerStillRunning = errors.New("its agent-server is still running")
 
 // remotePIDIdentityProbeScript answers, without touching the process, whether
 // remotePID is still this row's agent-server. It reuses the identity prelude the
@@ -65,7 +71,7 @@ func (p *sandboxProvisioner) probeAgentServerPID(pid string) error {
 	case strings.HasSuffix(got, agentServerProvedDead):
 		return nil
 	case strings.HasSuffix(got, agentServerAliveMark):
-		return fmt.Errorf("%w: its process (pid %s) is still running but did not answer", errAgentServerNotRestartable, pid)
+		return fmt.Errorf("%w: %w (pid %s) but did not answer", errAgentServerNotRestartable, errAgentServerStillRunning, pid)
 	default:
 		return fmt.Errorf("%w: the host could not tell whether pid %s is still the agent-server", errAgentServerNotRestartable, pid)
 	}
@@ -199,6 +205,83 @@ func (p *sandboxProvisioner) restartAgentServer(expectedToken string, persist fu
 		return err
 	}
 	return nil
+}
+
+// InPlaceRecovery is what RestartDeadAgentServer did to the session's runtime
+// (#8672). Only RecoveryAgentRelaunched replaced the agent; in every other case
+// the agent that was prompted is the one still running, so its prompt evidence
+// and task-run boundary stand.
+type InPlaceRecovery int
+
+const (
+	// RecoveryAnswered: the agent-server answered once asked; nothing was rebuilt.
+	RecoveryAnswered InPlaceRecovery = iota
+	// RecoveryRedialed: af's tunnel was re-dialed to the agent-server that was running.
+	RecoveryRedialed
+	// RecoveryAgentAdopted: the agent-server was restarted and reattached the
+	// agent's surviving tmux session.
+	RecoveryAgentAdopted
+	// RecoveryAgentRelaunched: the agent-server was restarted and the agent was
+	// relaunched on its conversation, or the server could not say it survived.
+	RecoveryAgentRelaunched
+)
+
+// AgentRuntimeReplaced reports the last launch's verdict on the agent: true when
+// it respawned the agent, or reattached a pane it could not prove is the one
+// af launched. The agent-server reports it to a restart adoption (#8672).
+func (i *Instance) AgentRuntimeReplaced() bool {
+	i.mu.RLock()
+	defer i.mu.RUnlock()
+	return i.agentRuntimeReplaced
+}
+
+// RestartDeadAgentServer is `af sessions restore` for a live hook session whose
+// agent-server stopped answering (#8672). It runs resume_cmd when the project
+// has one, then restarts the agent-server in the workspace that is there,
+// adopting the agent's tmux session when it survived, or relaunching the agent
+// on the same conversation when it did not. It never provisions a replacement.
+//
+// The host is asked over ssh, against the PIDs recorded for this row, before
+// the transport is touched, and the answer decides the path:
+//   - proven gone: the rebuild's reattach restarts it, the license a startup
+//     reattach uses;
+//   - proven running: only af's tunnel is broken, so the same rebuild re-dials
+//     and binds it. Its reattach can never start a second server beside a
+//     running one, and if the re-dial still gets no answer it says so;
+//   - no answer, or an unclear one: refused, and the session is left as it was.
+//
+// A rebuild that fails leaves the row paused with ReconnectOwed, durably, for
+// the reconnect sweep, the same as one after resume_cmd. The outcome says
+// whether the agent itself was replaced. The caller holds the session's
+// operation lock.
+func (i *Instance) RestartDeadAgentServer(ctx context.Context, persist func(*Instance) error) (InPlaceRecovery, error) {
+	wakeCtx, wake, release, err := i.claimHostWake(ctx, false)
+	if err != nil {
+		return 0, err
+	}
+	defer release()
+	if resumeCmd, cerr := i.resumeCommand(); cerr == nil {
+		if err := i.runHostResume(wakeCtx, wake, resumeCmd); err != nil {
+			return 0, err
+		}
+	} else {
+		close(wake.scriptDone)
+	}
+	if _, err := i.AgentServer().Alive(); err == nil {
+		i.noteWokenHostReconnected()
+		return RecoveryAnswered, nil
+	}
+	p := i.hookTransportProvisioner()
+	if p == nil {
+		return 0, fmt.Errorf("%w: af holds no ssh transport of its own to this session's host", errAgentServerNotRestartable)
+	}
+	if err := p.agentServerProvenDead(); err != nil && !errors.Is(err, errAgentServerStillRunning) {
+		return 0, err
+	}
+	if err := i.rebuildWokenTransport(persist); err != nil {
+		return 0, err
+	}
+	return p.lastReattach, nil
 }
 
 // stopUnadoptedServer stops the restarted agent-server before it has been asked

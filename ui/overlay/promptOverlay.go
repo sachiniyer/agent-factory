@@ -62,6 +62,12 @@ type PromptOverlay struct {
 	// for the jump field, the tab it would land on or "no match" (#5587).
 	// Rendered between the field and the hint, only when set.
 	status string
+	// statusIsError renders status as a refusal (SetError), not a hint.
+	statusIsError bool
+	// selected marks the seeded value as selected, the web's input.select()
+	// (#8645): the first typed character replaces it, a delete clears it, and
+	// any other key just drops the selection and edits from the end.
+	selected bool
 }
 
 // NewPromptOverlay creates a prompt overlay seeded with value, so reopening it
@@ -101,6 +107,21 @@ func (p *PromptOverlay) HandleKeyPress(msg tea.KeyMsg) bool {
 		return true
 	case tea.KeyTab, tea.KeyEsc:
 		return true
+	}
+	if p.selected {
+		p.selected = false
+		// Only real text replaces the selection: Alt+B/Alt+F arrive as runes
+		// with Alt set and are word motions, not input. ^H is the Backspace
+		// some terminals send.
+		switch msg.Type {
+		case tea.KeyRunes, tea.KeySpace:
+			if !msg.Alt {
+				p.textarea.Reset()
+			}
+		case tea.KeyBackspace, tea.KeyDelete, tea.KeyCtrlH:
+			p.textarea.Reset()
+			return false
+		}
 	}
 	// Everything else — including Enter — is text. The blink cmd is dropped
 	// deliberately: this repo has no animated indicators (#1766).
@@ -179,9 +200,18 @@ func (p *PromptOverlay) Render() string {
 	p.textarea.SetHeight(rows)
 
 	lines := []string{truncateOverlayLine(titleStyle.Render(p.title), textRect.W), ""}
-	lines = append(lines, strings.Split(p.textarea.View(), "\n")...)
+	if p.selected {
+		for _, line := range strings.Split(p.textarea.Value(), "\n") {
+			lines = append(lines, truncateOverlayLine(lipgloss.NewStyle().Reverse(true).Render(line), textRect.W))
+		}
+	} else {
+		lines = append(lines, strings.Split(p.textarea.View(), "\n")...)
+	}
 	if p.status != "" {
 		statusStyle := lipgloss.NewStyle().Foreground(t.InkMuted)
+		if p.statusIsError {
+			statusStyle = lipgloss.NewStyle().Foreground(t.Dead).Bold(true)
+		}
 		lines = append(lines, truncateOverlayLine(statusStyle.Render(p.status), textRect.W))
 	}
 	lines = append(lines, "")
@@ -216,6 +246,13 @@ func (p *PromptOverlay) SetHints(full, short string) {
 	p.hint, p.shortHint = full, short
 }
 
+// SelectAll selects the seeded value, so typing replaces it rather than
+// appending to it (#8645). For a field whose usual edit is a retype — the
+// rename prompt — where the naming form's resume-at-the-end seed is wrong.
+func (p *PromptOverlay) SelectAll() {
+	p.selected = p.textarea.Value() != ""
+}
+
 // SetCompact makes the textarea take only the rows its content needs, so the
 // dialog sizes to a short answer instead of filling the screen around it
 // (#5587). The naming form leaves this off: a prompt is prose and earns the
@@ -228,5 +265,12 @@ func (p *PromptOverlay) SetCompact() {
 // (#5587). The caller owns the text — for the jump field it is the tab the
 // current query would land on, or why it lands nowhere. Empty clears it.
 func (p *PromptOverlay) SetStatus(status string) {
-	p.status = status
+	p.status, p.statusIsError = status, false
+}
+
+// SetError sets the status line to a refused submit, in the error colour the
+// task form's own refusals use, so it reads as the web modal's error line
+// rather than another muted hint (#8570).
+func (p *PromptOverlay) SetError(msg string) {
+	p.status, p.statusIsError = msg, true
 }

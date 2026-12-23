@@ -46,20 +46,34 @@ func (s *controlServer) archiveSessionGuarded(ctx context.Context, req *ArchiveS
 	return nil
 }
 
+// SendPrompt is the net/rpc entrypoint. net/rpc carries no per-call context,
+// so the call's context ends with its control connection: the connection's
+// pendingReplies drain the moment its read loop sees the client gone, which
+// ends a held send before it sends anything (#8669). The HTTP route passes its
+// request context instead.
 func (s *controlServer) SendPrompt(req SendPromptRequest, resp *SendPromptResponse) error {
-	return s.sendPrompt(req, resp, nil)
+	ctx := context.Background()
+	if s.pendingReplies != nil {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithCancel(ctx)
+		key := new(byte) // a distinct pointer, never another call's argv
+		s.pendingReplies.addFor(key, cancel)
+		defer s.pendingReplies.releaseFor(key)
+	}
+	return s.sendPrompt(ctx, req, resp, nil)
 }
 
 // sendPrompt is SendPrompt with an optional send guard evaluated under the
 // target's op lock on the instance the send reaches (see sendPromptGuarded).
-func (s *controlServer) sendPrompt(req SendPromptRequest, resp *SendPromptResponse, guard func(*session.Instance, string) error) error {
+// A refused send is held only while ctx lives (sendPromptHeld).
+func (s *controlServer) sendPrompt(ctx context.Context, req SendPromptRequest, resp *SendPromptResponse, guard func(*session.Instance, string) error) error {
 	if err := s.requireStateMutationAdmission(); err != nil {
 		return err
 	}
 	if err := validateRPCRepoID(req.RepoID); err != nil {
 		return err
 	}
-	status, err := s.manager.sendPromptGuarded(req, guard)
+	status, err := s.manager.sendPromptHeld(ctx, req, guard)
 	if err != nil {
 		return err
 	}

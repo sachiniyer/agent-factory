@@ -1,6 +1,7 @@
 package session
 
 import (
+	"context"
 	"sync"
 	"time"
 )
@@ -109,6 +110,16 @@ func (i *Instance) AgentObservationCurrent(generation AgentObservationGeneration
 // snapshot already in flight has completed, then records the delivery verdict
 // before another snapshot can begin.
 func (i *Instance) SendPromptWithEvidence(prompt string, now func() time.Time) (PromptDeliveryStatus, error) {
+	return i.SendPromptWithEvidenceCtx(context.Background(), prompt, now)
+}
+
+// SendPromptWithEvidenceCtx is SendPromptWithEvidence for a send that is
+// withdrawn when ctx ends before transport: ctx is checked last, under the
+// runtime lock, immediately before the prompt is handed to the transport. A
+// withdrawn send returns ctx's error without calling now or recording an
+// attempt, so nothing was sent (#8669). Once transport began, ctx no longer
+// matters: the verdict is the transport's.
+func (i *Instance) SendPromptWithEvidenceCtx(ctx context.Context, prompt string, now func() time.Time) (PromptDeliveryStatus, error) {
 	for {
 		target := i.agentObservationTarget()
 		target.runtime.mu.Lock()
@@ -118,6 +129,10 @@ func (i *Instance) SendPromptWithEvidence(prompt string, now func() time.Time) (
 		if !current {
 			target.runtime.mu.Unlock()
 			continue
+		}
+		if err := ctx.Err(); err != nil {
+			target.runtime.mu.Unlock()
+			return PromptNotDelivered, err
 		}
 		attemptedAt := now()
 		status, err := SendPromptWithStatus(target.server, prompt)

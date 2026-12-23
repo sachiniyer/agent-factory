@@ -139,11 +139,61 @@ type fakeStopper struct {
 	blind bool
 	err   error
 	calls int
+	// onClose runs while the stop is in progress.
+	onClose func()
 }
 
 func (f *fakeStopper) CloseAndWaitForPaneExitReportingBlindness() (tmux.PaneState, bool, error) {
 	f.calls++
+	if f.onClose != nil {
+		f.onClose()
+	}
 	return f.state, f.blind, f.err
+}
+
+// A capture bound to the agent a relaunch stopped must record nothing from
+// the confirmed stop on, one already mid-poll included: the stopped agent's
+// rollout landing after the respawn planned a fresh start would be resumed by
+// the next restore as though it were the running conversation (#8581). A write
+// during the stop may land: it is there when the plan is made, which resumes it.
+func TestRelaunchRetiresTheStoppingAgentsCapture(t *testing.T) {
+	inst, old := codexInstanceWithCapture(t)
+	stopped := AgentConversationData{Agent: tmux.ProgramCodex, ID: "stopped-conversation"}
+	later := AgentConversationData{Agent: tmux.ProgramCodex, ID: "found-after-the-stop"}
+	var duringStop, duringRespawn bool
+	stopper := &fakeStopper{state: tmux.PaneStateKnown, onClose: func() {
+		duringStop = inst.SetAgentConversationForRuntime(old, stopped)
+	}}
+	require.NoError(t, stopThenRespawn("t", stopper, true, inst.noteAgentRuntimeReplaced, func() error {
+		duringRespawn = inst.SetAgentConversationForRuntime(old, later)
+		return nil
+	}))
+	assert.True(t, duringStop, "a write before the stop is confirmed belongs to the agent still running")
+	assert.False(t, duringRespawn, "the stopped agent's capture recorded a conversation during the respawn")
+	assert.Equal(t, stopped.ID, inst.AgentConversation().ID)
+}
+
+// A stop that refuses leaves the agent it could not stop running, so its
+// capture must still be able to record the conversation it is in.
+func TestRefusedRelaunchStopLeavesTheCaptureRecording(t *testing.T) {
+	inst, old := codexInstanceWithCapture(t)
+	stuck := &fakeStopper{state: tmux.PaneStateUnknown, err: errors.New("kill failed")}
+	require.Error(t, stopThenRespawn("t", stuck, true, inst.noteAgentRuntimeReplaced, func() error {
+		t.Fatal("a refused stop must not respawn")
+		return nil
+	}))
+	assert.True(t, inst.SetAgentConversationForRuntime(old, AgentConversationData{Agent: tmux.ProgramCodex, ID: "live"}),
+		"a refused stop retired the surviving agent's capture")
+}
+
+// codexInstanceWithCapture is a Codex instance with an agent tab and the
+// runtime token a capture of its current agent holds.
+func codexInstanceWithCapture(t *testing.T) (*Instance, AgentRuntimeToken) {
+	t.Helper()
+	inst, err := NewInstance(InstanceOptions{Title: "t", Path: t.TempDir(), Program: tmux.ProgramCodex})
+	require.NoError(t, err)
+	inst.Tabs = []*Tab{newRemoteAgentTab()}
+	return inst, inst.AgentRuntimeToken()
 }
 
 // The agent's tmux session is gone but a child it spawned survives: the stop's
@@ -154,7 +204,7 @@ func TestRelaunchStopsADeadSessionAndRefusesWhenAChildSurvives(t *testing.T) {
 	survivor := &fakeStopper{state: tmux.PaneStateUnknown, blind: true,
 		err: errors.New("pane processes 4242 are still alive after bounded teardown")}
 	respawned := 0
-	err := stopThenRespawn("t", survivor, false, func() error { respawned++; return nil })
+	err := stopThenRespawn("t", survivor, false, func() {}, func() error { respawned++; return nil })
 	require.Error(t, err)
 	assert.Equal(t, 1, survivor.calls, "the stop (and its survivor sweep) must run even though the session is gone")
 	assert.Zero(t, respawned, "no replacement may start beside a surviving child")
@@ -163,7 +213,7 @@ func TestRelaunchStopsADeadSessionAndRefusesWhenAChildSurvives(t *testing.T) {
 func TestRelaunchOfADeadSessionWithNoSurvivorsRespawns(t *testing.T) {
 	clean := &fakeStopper{state: tmux.PaneStateKnown, blind: true} // vanished, sweep found nothing
 	respawned := 0
-	require.NoError(t, stopThenRespawn("t", clean, false, func() error { respawned++; return nil }))
+	require.NoError(t, stopThenRespawn("t", clean, false, func() {}, func() error { respawned++; return nil }))
 	assert.Equal(t, 1, clean.calls)
 	assert.Equal(t, 1, respawned)
 }
@@ -171,12 +221,12 @@ func TestRelaunchOfADeadSessionWithNoSurvivorsRespawns(t *testing.T) {
 func TestRelaunchOfARunningAgentRefusesAnUnobservedVanish(t *testing.T) {
 	vanished := &fakeStopper{state: tmux.PaneStateKnown, blind: true}
 	respawned := 0
-	err := stopThenRespawn("t", vanished, true, func() error { respawned++; return nil })
+	err := stopThenRespawn("t", vanished, true, func() {}, func() error { respawned++; return nil })
 	require.ErrorContains(t, err, "detached child")
 	assert.Zero(t, respawned)
 
 	stuck := &fakeStopper{state: tmux.PaneStateKnown, err: errors.New("kill failed")}
-	require.Error(t, stopThenRespawn("t", stuck, true, func() error { respawned++; return nil }))
+	require.Error(t, stopThenRespawn("t", stuck, true, func() {}, func() error { respawned++; return nil }))
 	assert.Zero(t, respawned)
 }
 
