@@ -690,10 +690,7 @@ func (s *localAgentServer) Kill(trustLiveGeneration bool) error {
 	// Instance.RetireDurableAccountSwapRecord itself after this kill succeeds
 	// (row-removal kills AND archive teardown both call it — archive keeping
 	// its row is safe because archive refuses a session with an in-flight
-	// swap). Every signal-driven path that lands here — a host reboot's
-	// SIGTERM through shutdownWorkspace, a restart's pre-launch
-	// stopUnadoptedServer on a never-launched server — keeps the record for
-	// the reattach's restart to rehydrate in this same session dir; the
-	// mktemp reap's own rm -rf covers the SIGTERM-then-reap case.
+	// swap). A signal never lands here (#8737): shutdownWorkspace takes
+	// StopPreservingWorkspace instead.
 	return s.inst.currentBackend().Kill(s.inst, trustLiveGeneration)
 }

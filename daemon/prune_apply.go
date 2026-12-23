@@ -116,6 +116,13 @@ func (m *Manager) claimPruneOperation(repoID, key, title string, waited time.Dur
 	if m.projectDeleteMovedLocked(repoID, sinceDeleteSeq) {
 		return fmt.Errorf("cannot prune session %q%s: project %s was deleted while this run was waiting", title, afterOpLockWait(waited), repoID)
 	}
+	// The archive cleanup command's own `prune --id` runs under the command's
+	// claim (#6316): prune keeps its op lock and every check above and in its
+	// verdict, and the claim stays held until the last prune under it ends.
+	if c := m.archiveCleanupClaims[key]; c != nil {
+		c.prunes++
+		return nil
+	}
 	if _, busy := m.killsInFlight[key]; busy {
 		return fmt.Errorf("an operation is already in progress for session %q%s", title, afterOpLockWait(waited))
 	}
@@ -125,8 +132,13 @@ func (m *Manager) claimPruneOperation(repoID, key, title string, waited time.Dur
 
 func (m *Manager) releasePruneOperation(key string) {
 	m.mu.Lock()
+	defer m.mu.Unlock()
+	if c := m.archiveCleanupClaims[key]; c != nil {
+		c.prunes--
+		m.dropArchiveCleanupClaimLocked(key, c)
+		return
+	}
 	delete(m.killsInFlight, key)
-	m.mu.Unlock()
 }
 
 // pruneApply runs the apply half over the dry-run listing.
@@ -270,7 +282,7 @@ func (m *Manager) pruneRows(req PruneSessionsRequest) []pruneRow {
 	defer m.mu.Unlock()
 	for key, instance := range m.instances {
 		repoID, _ := splitDaemonInstanceKey(key)
-		if req.RepoID != "" && repoID != req.RepoID {
+		if req.RepoID != "" && repoID != req.RepoID || req.ID != "" && instance.ID != req.ID {
 			continue
 		}
 		rows = append(rows, pruneRow{repoID: repoID, instance: instance})

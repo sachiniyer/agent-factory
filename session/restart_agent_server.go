@@ -305,9 +305,9 @@ func (i *Instance) RestartDeadAgentServer(ctx context.Context, persist func(*Ins
 
 // stopUnadoptedServer stops the restarted agent-server before it has been asked
 // to adopt anything (best effort; the identity check keeps it off a reused PID).
-// It must NOT be used once Provision has been sent: a server that holds the
-// workspace tears it down on SIGTERM, and a half-adopted workspace is kept (and
-// finished by the next reattach) rather than stopped.
+// Its SIGTERM keeps any workspace the server holds (#8737); it is still not
+// used once Provision has been sent, because a half-adopted workspace is
+// finished by the next reattach rather than stopped.
 func (p *sandboxProvisioner) stopUnadoptedServer() {
 	_, _ = p.Run(sshShortStepTimeout, remotePIDIdentityKillScript(p.remotePID, p.sessionDir+"/"+sshAfBinaryName, p.tokenRef), nil, true)
 }

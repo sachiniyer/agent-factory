@@ -98,6 +98,12 @@ func lostRestoreEnvironmentalClass(err error) lostRestoreEnvClass {
 	if errors.Is(err, sessiontmux.ErrSessionSocketUnverified) {
 		return lostRestoreEnvErrno
 	}
+	// A replacement refused because the host that may still hold the kept
+	// workspace did not answer the unsaved-work check (#8737) waits for that
+	// host: recovery must still be there when it comes back.
+	if errors.Is(err, session.ErrKeptWorkspaceUnanswered) {
+		return lostRestoreEnvErrno
+	}
 	// Neither half of an environmental non-answer signature is exempt on its
 	// own. context.DeadlineExceeded alone is ambiguous — a permanently hung
 	// user launch_cmd wraps it too, and that is a session defect, not an

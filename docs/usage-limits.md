@@ -1284,8 +1284,16 @@ mode = "shadow"
   stalled row counts toward ambiguity rather than redirecting the report
   to a surviving same-titled session in another project. Reports
   use a fixed template of reason codes and parameters (never pane text) and
-  batch into a digest at most once a minute — every row batches; shadow
-  mode has no immediate-delivery path. Delivery never delays a tick. By
+  batch into a digest at most once a minute. A `halted` or `move-failed`
+  row doesn't wait: it goes out as soon as it arrives, through the same
+  guards, once per recipient while the daemon runs (within 24 hours), so
+  the engine's half-hourly reannouncement of an unchanged halt doesn't
+  repeat it; a restart may repeat a standing halt. A report the recipient
+  couldn't take, for example because it is at its own limit, isn't counted
+  as sent, so the next reannouncement tries again. Shadow
+  mode never sends either: it moves nothing, so it never fails a move or
+  records a halt. When two projects' `report_to` name the same recipient, both
+  projects' rows reach it in one digest. Delivery never delays a tick. By
   design the digest drops rows that name a resolved recipient — a session
   never reads reports about itself (that loop is how report ping-pong
   starts), so its own wall events reach it only through the event log. A
@@ -1349,7 +1357,8 @@ by title:
   count, held-report markers, the unrecorded-carry quarantine, and the
   account-level flags a full quarantine records. Keeping
   these out of the shared file means a downgrade's carry rewrite cannot
-  erase them.
+  erase them. A release before v1.0.346 doesn't read the rails file, so it
+  doesn't honour the quarantine; upgrading again re-reads it.
 
 Both files preserve fields a later version adds, refuse symlinked paths,
 and fail closed on corruption: a corrupt file is an error on every surface,
@@ -1358,6 +1367,7 @@ never an empty report. Two operator verbs read and repair the records:
 ```
 af accounts handoff status
 af accounts handoff reset <halt|backoff|moves> [--session <key>]
+af accounts handoff reset quarantine [--path <file-or-account-home>]
 ```
 
 - **status** prints the resolved `account_handoff.mode` (the absent table is
@@ -1366,14 +1376,21 @@ af accounts handoff reset <halt|backoff|moves> [--session <key>]
   observing, the recorded halt with its reason and timestamp, live refusal
   backoffs — expired ones stay in the file for the next prune but never
   print — and the recent-move entries alongside the `max_moves`/`window`
-  they are counted against. Either file corrupt is an error, not an empty
-  report — the rails fail closed.
+  they are counted against, and the carry quarantine: each carried file
+  whose copied span af couldn't record, with that span, and each account
+  home that took too many of them. Either file corrupt is an error, not an
+  empty report — the rails fail closed.
 - **reset clears only the record you name.** `halt` clears the mover halt;
   `backoff` and `moves` clear refusal backoffs and recent-move entries,
   all of them or one session's with `--session`. Clearing a halt never
   silently takes the loop history or a held report with it — each rail
   protects the others from an impatient reset, and a reset that matched
   nothing says so rather than claiming a clearance it did not perform.
+  `quarantine` clears the carry quarantine, all of it or one file's or
+  account home's with `--path`. Clearing it makes af count those usage
+  readings as the account's own again, so clear one only once you know the
+  copied readings are gone or don't matter. A later carry whose watermark
+  covers the span clears a file's marker by itself.
 - **A halt stops only automatic moves.** `on_failure = "halt"` (the default)
   is for the live-mover slice; nothing moves today. The recorded halt is
   still honored on the surfaces: it appears on `af accounts handoff status`,
