@@ -6280,6 +6280,9 @@ function renderMutationOutcome(notice) {
   if (notice.kind === "uncertain") {
     return mutationNotice("Outcome not confirmed", notice.detail, "Check the session before acting.", false);
   }
+  if (notice.kind === "held") {
+    return mutationNotice("Move held", notice.detail, "Watch the session's row; it runs again once the sandbox is gone.");
+  }
   if (notice.kind === "confirmed") {
     return mutationNotice("Operation completed", notice.detail, "Review the result before acting.", false);
   }
@@ -6287,7 +6290,7 @@ function renderMutationOutcome(notice) {
 }
 function appendMutationOutcome(previous, next) {
   return {
-    kind: previous?.kind === "uncertain" || next.kind === "uncertain" ? "uncertain" : previous?.kind === "confirmed" || next.kind === "confirmed" ? "confirmed" : "failed",
+    kind: previous?.kind === "uncertain" || next.kind === "uncertain" ? "uncertain" : previous?.kind === "held" || next.kind === "held" ? "held" : previous?.kind === "confirmed" || next.kind === "confirmed" ? "confirmed" : "failed",
     detail: [previous?.detail, next.detail].filter(Boolean).join("\n\n")
   };
 }
@@ -6820,6 +6823,9 @@ function isPendingSwapDeliveryConfirmable(s) {
 function canHandoff(s) {
   return s.can_handoff === true;
 }
+function handoffActionVisible(s) {
+  return canHandoff(s) || s.move_to === "local";
+}
 function canProposal(s) {
   return !isArchived(s) && !isOffBoxWorkspace(s);
 }
@@ -6955,6 +6961,9 @@ function placementDetail(s) {
 }
 
 // src/backends.ts
+function moveTargetOption(backends) {
+  return backends.find((b) => b.move_target === true && b.status === "available") ?? null;
+}
 var HOST_VALUE_PREFIX = "host:";
 function hostFromChoiceValue(value) {
   return value.startsWith(HOST_VALUE_PREFIX) ? value.slice(HOST_VALUE_PREFIX.length) : "";
@@ -14389,6 +14398,36 @@ function openConfigAssistant(opts) {
   return { close };
 }
 
+// src/chunk_loader.ts
+function chunkLoader(load) {
+  let loaded = null;
+  let loading = null;
+  return (open, stillWanted, failed) => {
+    if (loaded) {
+      open(loaded);
+      return;
+    }
+    if (!loading) {
+      loading = load().then((m) => loaded = m, (e) => {
+        loading = null;
+        throw e;
+      });
+    }
+    loading.then((m) => {
+      if (stillWanted()) open(m);
+    }, failed);
+  };
+}
+
+// src/move_modal_slot.ts
+var MOVE_DIALOG_FAILED = "Couldn't load the move dialog \u2014 check the connection and click again to retry.";
+function importMoveModal() {
+  return import(new URL("./lazy/move-modal.js", import.meta.url).href);
+}
+function moveModalLoader(load = importMoveModal) {
+  return chunkLoader(load);
+}
+
 // src/events.ts
 var BACKOFF_BASE_MS2 = 500;
 var BACKOFF_MAX_MS2 = 1e4;
@@ -15124,6 +15163,16 @@ function handoffModal(sessionTitle, currentAgent, recordedProgram, callbacks) {
     renderChoices([]);
     settle();
   });
+  if (callbacks.loadMoveTarget && callbacks.onMove) {
+    const onMove = callbacks.onMove;
+    void callbacks.loadMoveTarget().then((target) => {
+      if (!target) return;
+      const moveBtn = h("button", { type: "button", class: "af-ghost" }, `Move to ${target.label}\u2026`);
+      moveBtn.addEventListener("click", () => onMove(target));
+      body.append(moveBtn);
+    }).catch(() => {
+    });
+  }
   agentSelect.addEventListener("change", refreshAccounts2);
   accountSelect.addEventListener("change", syncAccountSelection);
   if (callbacks.loadAccounts) {
@@ -19693,23 +19742,7 @@ function importTaskForm() {
   return import(new URL("./lazy/task-form.js", import.meta.url).href);
 }
 function taskFormLoader(load = importTaskForm) {
-  let loaded = null;
-  let loading = null;
-  return (open, stillWanted, failed) => {
-    if (loaded) {
-      open(loaded);
-      return;
-    }
-    if (!loading) {
-      loading = load().then((m) => loaded = m, (e) => {
-        loading = null;
-        throw e;
-      });
-    }
-    loading.then((m) => {
-      if (stillWanted()) open(m);
-    }, failed);
-  };
+  return chunkLoader(load);
 }
 
 // src/connection.ts
@@ -21825,7 +21858,7 @@ var AppShell = class {
     this.deliverVisible = markDeliveredActionForSession(selected) !== null;
     chrome.deliver.hidden = !this.deliverVisible;
     this.handoffBtn = chrome.handoff;
-    this.handoffVisible = canHandoff(selected);
+    this.handoffVisible = handoffActionVisible(selected);
     chrome.handoff.hidden = !this.handoffVisible;
     this.proposalBtn = chrome.proposal;
     this.proposalVisible = canProposal(selected);
@@ -22457,7 +22490,7 @@ var AppShell = class {
       this.deliverVisible = nowDeliver;
       this.deliverBtn.hidden = !nowDeliver;
     }
-    const nowHandoff = canHandoff(selected);
+    const nowHandoff = handoffActionVisible(selected);
     if (this.handoffBtn && nowHandoff !== this.handoffVisible) {
       this.handoffVisible = nowHandoff;
       this.handoffBtn.hidden = !nowHandoff;
@@ -25333,16 +25366,26 @@ function doMarkDelivered() {
 }
 function doHandoff() {
   const sel = selectedSessionData();
-  if (!sel || !sel.id || !canHandoff(sel)) {
+  if (!sel || !sel.id) {
     return;
   }
   const target = { id: sel.id, title: sel.title };
+  const invoker = captureModalInvoker();
+  if (!canHandoff(sel)) {
+    if (sel.move_to === "local") openMoveModal(target, "local", "local", invoker);
+    return;
+  }
+  const repoPath = sel.worktree?.repo_path ?? "";
   openModal(
     handoffModal(sel.title, sel.current_agent ?? "", sel.program ?? "", {
       // The agent enum is global (#1970), so the picker asks with no repo scope.
       loadPrograms: () => loadPrograms(""),
       loadAccounts: () => loadCreateAccounts(sel.worktree?.repo_path ?? ""),
       currentAccount: sel.account,
+      // A local session may move to a hook sandbox: the catalog the new-session
+      // form loads says so (#8656).
+      loadMoveTarget: () => token === null || repoPath === "" ? Promise.resolve(null) : listBackends(repoPath, token).then((catalog) => moveTargetOption(catalog.backends ?? [])),
+      onMove: (dest) => openMoveModal(target, dest.name, dest.label, invoker),
       onSubmit: (to, account) => {
         const tok = token;
         if (tok === null || !modal) {
@@ -25364,7 +25407,50 @@ function doHandoff() {
         });
       },
       onCancel: closeModal
-    })
+    }),
+    false,
+    invoker
+  );
+}
+var loadMoveModal = moveModalLoader();
+function openMoveModal(target, backend, destination, invoker) {
+  const tok = token;
+  const generation = modalGeneration;
+  const was = modal;
+  loadMoveModal(
+    (m) => openMoveModalNow(m, target, backend, destination, invoker),
+    () => token === tok && modalGeneration === generation && modal === was,
+    () => showTransientNotice(MOVE_DIALOG_FAILED, false)
+  );
+}
+function openMoveModalNow({ moveModal, checkSessionMove, moveSession, runMove }, target, backend, destination, invoker) {
+  openModal(
+    moveModal(target.title, backend, destination, {
+      check: () => token === null ? Promise.reject(new Error("not authorized")) : checkSessionMove(target.id, target.title, backend, token),
+      onSubmit: (discard) => {
+        const tok = token;
+        if (tok === null || !modal) {
+          return;
+        }
+        const m = modal;
+        void runMove({
+          move: () => moveSession(target.id, target.title, backend, discard, tok),
+          dialogOpen: () => modal === m,
+          closeDialog: closeModal,
+          setBusy: (busy) => m.setBusy(busy),
+          setError: (message) => m.setError(message),
+          resync: requestResync,
+          outcome: (e, kind) => surfaceMutationError(e, kind),
+          done: (res) => {
+            const why = res.conversation?.carry_failure;
+            surfaceNotice(`${target.title} now runs ${backend === "local" ? "locally" : `in ${destination}`}${why ? ` \xB7 its conversation did not resume: ${why}` : ""}`);
+          }
+        });
+      },
+      onCancel: closeModal
+    }),
+    false,
+    invoker
   );
 }
 function doProposal() {

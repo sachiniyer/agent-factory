@@ -475,6 +475,10 @@ export function handoffModal(
     currentAccount?: string;
     onCancel: () => void;
     loadPrograms: () => Promise<ProgramCatalog>;
+    /** The backend a local session can move to, from the catalog (#8656), or
+     *  null; with onMove, the modal offers the move once it answers. */
+    loadMoveTarget?: () => Promise<{ name: string; label: string } | null>;
+    onMove?: (target: { name: string; label: string }) => void;
   },
 ): ModalHandle {
   const { handle, body, confirmBtn } = modalChrome({
@@ -642,6 +646,18 @@ export function handoffModal(
       renderChoices([]);
       settle();
     });
+
+  // The move to a hook sandbox (#8656) is offered once the catalog says so,
+  // appended after everything else, so nothing shifts while the user reads.
+  if (callbacks.loadMoveTarget && callbacks.onMove) {
+    const onMove = callbacks.onMove;
+    void callbacks.loadMoveTarget().then((target) => {
+      if (!target) return;
+      const moveBtn = h("button", { type: "button", class: "af-ghost" }, `Move to ${target.label}…`);
+      moveBtn.addEventListener("click", () => onMove(target));
+      body.append(moveBtn);
+    }).catch(() => { /* a catalog that cannot answer offers no move */ });
+  }
 
   agentSelect.addEventListener("change", refreshAccounts);
   accountSelect.addEventListener("change", syncAccountSelection);

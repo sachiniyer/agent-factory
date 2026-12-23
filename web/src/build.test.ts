@@ -85,6 +85,22 @@ test("the task form is a separate lazy chunk that the shell does not carry", () 
   assert.match(chunk, /export\s*\{[^}]*editTaskModal/, "the chunk must export editTaskModal");
 });
 
+// The move dialog is a lazy chunk (#8656, the shell's bundle budget): needed
+// only after a click on Handoff or Move, so the shell names it and does not
+// carry it, nor the move's daemon calls; the shell keeps the notices.
+test("the move dialog is a separate lazy chunk that the shell does not carry", () => {
+  execFileSync("node", ["build.mjs"], { cwd: webRoot, stdio: "pipe" });
+  const shell = readFileSync(join(webRoot, "dist", "af-web.js"), "utf8");
+  const chunk = readFileSync(join(webRoot, "dist", "lazy", "move-modal.js"), "utf8");
+  assert.ok(shell.includes('"./lazy/move-modal.js"'), "the shell must load the move dialog by its path");
+  assert.ok(!shell.includes("Delete them and move"), "the dialog must not be in the shell");
+  assert.ok(chunk.includes("Delete them and move"), "the dialog must be in the chunk");
+  assert.ok(!shell.includes("HandoffSessionBackend"), "the move's daemon calls must not be in the shell");
+  assert.ok(chunk.includes("HandoffSessionBackend"), "the move's daemon calls must be in the chunk");
+  assert.ok(shell.includes("Move held"), "the shell still renders a held move's notice");
+  assert.match(chunk, /export\s*\{[^}]*moveModal/, "the chunk must export moveModal");
+});
+
 // #6642 + #6669: a ```mermaid fence renders through mermaid 12, which is far
 // too big for either the shell or the Docs bundle — so it ships as its own
 // lazy DOCUMENT, dist/lazy/mermaid-frame.html, the whole library inlined into

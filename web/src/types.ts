@@ -218,6 +218,11 @@ export interface SessionData {
    *  re-deriving the TUI's handoff policy from backend/liveness fields; absence/false
    *  fails closed. */
   can_handoff?: boolean;
+  /** Daemon-owned backend move this session admits now (#8656): "local" for a
+   *  hook sandbox session that can move back. A local session's move to a hook
+   *  sandbox comes from the backend catalog (BackendOption.move_target) when the
+   *  handoff modal opens. Absent: no move offered. */
+  move_to?: string;
   /** The agent enum this session is treated AS (session.CurrentAgentName): the
    *  handoff picker excludes it, matching the daemon's same-agent guard. Absent
    *  when unknowable. */

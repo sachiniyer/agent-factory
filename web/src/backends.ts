@@ -43,6 +43,14 @@ export interface BackendOption {
   /** Advisory beside a selectable backend whose host verdict is stale or not
    *  yet probed — never a block (a create re-checks the host live). */
   note?: string;
+  /** A local session of this project can be moved to this backend (#8656). */
+  move_target?: boolean;
+}
+
+/** The backend a local session of this project can move to, from the catalog —
+ *  the first available option the daemon marks as a move target — or null. */
+export function moveTargetOption(backends: BackendOption[]): BackendOption | null {
+  return backends.find((b) => b.move_target === true && b.status === "available") ?? null;
 }
 
 /** One host of the operator's global list as the daemon reports it

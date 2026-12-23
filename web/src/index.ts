@@ -90,7 +90,8 @@ import { emptyQuotaState } from "./quota.js";
 import { accountSkewMessage } from "./account_scope.js";
 import { type AccountLoginController, loginWithoutPaneCopy, openAccountLogin } from "./account_login_overlay.js";
 import { type ConfigAssistantController, openConfigAssistant } from "./config_assistant.js";
-import type { HostOption } from "./backends.js";
+import { type HostOption, moveTargetOption } from "./backends.js";
+import { MOVE_DIALOG_FAILED, type MoveModalModule, moveModalLoader } from "./move_modal_slot.js";
 import { EventStream, type EventStreamStatus } from "./events.js";
 import {
   addProjectModal,
@@ -3619,16 +3620,32 @@ function doMarkDelivered(): void {
  * agent), which the id/title-only selectedSession() omits. */
 function doHandoff(): void {
   const sel = selectedSessionData();
-  if (!sel || !sel.id || !canHandoff(sel)) {
+  if (!sel || !sel.id) {
     return;
   }
   const target = { id: sel.id, title: sel.title };
+  // The Handoff action is the invoker of whichever dialog follows, so focus
+  // returns to it even when the move dialog replaces the handoff modal.
+  const invoker = captureModalInvoker();
+  if (!canHandoff(sel)) {
+    // A hook session cannot swap its agent, but the daemon may offer the move
+    // back (#8656): the action then opens the move directly.
+    if (sel.move_to === "local") openMoveModal(target, "local", "local", invoker);
+    return;
+  }
+  const repoPath = sel.worktree?.repo_path ?? "";
   openModal(
     handoffModal(sel.title, sel.current_agent ?? "", sel.program ?? "", {
       // The agent enum is global (#1970), so the picker asks with no repo scope.
       loadPrograms: () => loadPrograms(""),
       loadAccounts: () => loadCreateAccounts(sel.worktree?.repo_path ?? ""),
       currentAccount: sel.account,
+      // A local session may move to a hook sandbox: the catalog the new-session
+      // form loads says so (#8656).
+      loadMoveTarget: () => (token === null || repoPath === ""
+        ? Promise.resolve(null)
+        : listBackends(repoPath, token).then((catalog) => moveTargetOption(catalog.backends ?? []))),
+      onMove: (dest) => openMoveModal(target, dest.name, dest.label, invoker),
       onSubmit: (to: string, account?: string) => {
         const tok = token;
         // `=== null` not `!tok`: "" is the authorized-tokenless credential (#1696).
@@ -3654,6 +3671,62 @@ function doHandoff(): void {
       },
       onCancel: closeModal,
     }),
+    false,
+    invoker,
+  );
+}
+
+const loadMoveModal = moveModalLoader();
+
+/** Opens the move dialog for `target` (#8656): it checks with the daemon, then
+ *  moves on confirm. The move takes minutes; the dialog stays busy meanwhile, and
+ *  the session's updates repaint the rail as it goes. */
+function openMoveModal(target: { id: string; title: string }, backend: string, destination: string, invoker: ModalInvoker): void {
+  // The dialog is a lazy chunk (move_modal_slot.ts). The hand-off modal may be
+  // the one open when Move is pressed, so "still wanted" is: the same modal and
+  // connection as at the click.
+  const tok = token;
+  const generation = modalGeneration;
+  const was = modal;
+  loadMoveModal(
+    (m) => openMoveModalNow(m, target, backend, destination, invoker),
+    () => token === tok && modalGeneration === generation && modal === was,
+    () => showTransientNotice(MOVE_DIALOG_FAILED, false),
+  );
+}
+
+/** openMoveModal once the dialog's chunk is loaded. */
+function openMoveModalNow(
+  { moveModal, checkSessionMove, moveSession, runMove }: MoveModalModule,
+  target: { id: string; title: string }, backend: string, destination: string, invoker: ModalInvoker,
+): void {
+  openModal(
+    moveModal(target.title, backend, destination, {
+      check: () => (token === null ? Promise.reject(new Error("not authorized")) : checkSessionMove(target.id, target.title, backend, token)),
+      onSubmit: (discard: string[]) => {
+        const tok = token;
+        if (tok === null || !modal) {
+          return;
+        }
+        const m = modal;
+        void runMove({
+          move: () => moveSession(target.id, target.title, backend, discard, tok),
+          dialogOpen: () => modal === m,
+          closeDialog: closeModal,
+          setBusy: (busy) => m.setBusy(busy),
+          setError: (message) => m.setError(message),
+          resync: requestResync,
+          outcome: (e, kind) => surfaceMutationError(e, kind),
+          done: (res) => {
+            const why = res.conversation?.carry_failure;
+            surfaceNotice(`${target.title} now runs ${backend === "local" ? "locally" : `in ${destination}`}${why ? ` · its conversation did not resume: ${why}` : ""}`);
+          },
+        });
+      },
+      onCancel: closeModal,
+    }),
+    false,
+    invoker,
   );
 }
 

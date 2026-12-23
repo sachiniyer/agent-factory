@@ -811,6 +811,7 @@ export async function handoffSession(id: string, title: string, to: string, toke
   return result;
 }
 
+
 /** The daemon's DeleteProject response: how many sessions it archived vs tore
  *  down (in-place ones that can't be archived), and whether it removed the
  *  durable project registration. */

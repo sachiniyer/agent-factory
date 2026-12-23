@@ -1112,15 +1112,16 @@
         "pointer": "app/handle_handoff_move.go — the hand-off picker's last row, \"Move back to local\" (InstanceData.MoveTo) or \"Move to a hook sandbox\" (the backend catalog's move_target) -> CheckSessionMove when the confirmation opens -> HandoffSessionBackend"
       },
       "web": {
-        "status": "no"
+        "status": "yes",
+        "pointer": "web/src/move_modal.ts moveModal — the Handoff action on a session the daemon marks move_to=local, or the handoff modal's \"Move to …\" button once the backend catalog marks a move_target (web/src/index.ts openMoveModal) -> checkSessionMove (CheckSessionMove) when the dialog opens -> moveSession (HandoffSessionBackend)"
       },
       "cli": {
         "status": "yes",
         "pointer": "api/sessions_handoff.go handoffBackend — `af sessions handoff <title> --backend hook|local [--discard-ignored]` -> daemon.HandoffSession -> the version-bound HandoffSessionBackend method"
       },
-      "verdict": "real-gap",
+      "verdict": "parity",
       "issue": "#8656",
-      "notes": "Staged by the approved split on #8656. The CLI sets backend (`af sessions handoff --backend hook|local`, PRs 2b and 5b) for the daemon's move either way, carrying a claude or codex conversation. The TUI offers it in the hand-off picker (PR 7a); the web is the remaining gap, PR 7b."
+      "notes": "Closed across all three surfaces by the split on #8656: the CLI (`af sessions handoff --backend hook|local`, PRs 2b and 5b), the TUI's hand-off picker (PR 7a) and the web's move dialog (PR 7b) all send HandoffSessionBackend, and the two dialogs ask the read-only CheckSessionMove first. The gate is the daemon's: InstanceData.MoveTo for a move back, the backend catalog's move_target for a move to a hook sandbox; neither surface re-derives it."
     },
     {
       "id": "session.handoff-delivery-confirm",
@@ -2377,6 +2378,8 @@
       "GetConfig": "config.read",
       "ExplainConfig": "config.explain",
       "HandoffSessionV2": "session.handoff",
+      "CheckSessionMove": "session.handoff.backend",
+      "HandoffSessionBackend": "session.handoff.backend",
       "KillSession": "session.kill",
       "ListBackends": "backend.list",
       "ListDirectory": "project.browse",

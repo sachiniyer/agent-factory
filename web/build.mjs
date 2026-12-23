@@ -67,12 +67,13 @@ await build({
 
 // The `af ask` question card (#8448, question_card.ts) is its own small lazy
 // chunk, loaded by question_slot.ts the first time a question is on screen,
-// and so is the task form (task_form.ts, loaded by task_form_slot.ts the first
-// time a task form opens). Separate entries without splitting, not entries of
+// and so are the task form (task_form.ts, loaded by task_form_slot.ts the first
+// time a task form opens) and the move dialog (move_modal.ts, loaded by
+// move_modal_slot.ts the first time a move dialog opens). Separate entries without splitting, not entries of
 // the Docs build above: they share nothing with CodeMirror, and an entry there
 // would perturb that build's split chunks.
 await build({
-  entryPoints: { "question-card": "src/question_card.ts", "task-form": "src/task_form.ts" },
+  entryPoints: { "question-card": "src/question_card.ts", "task-form": "src/task_form.ts", "move-modal": "src/move_modal.ts" },
   bundle: true,
   format: "esm",
   platform: "browser",
