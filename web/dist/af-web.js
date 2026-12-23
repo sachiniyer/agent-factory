@@ -6281,7 +6281,7 @@ function renderMutationOutcome(notice) {
     return mutationNotice("Outcome not confirmed", notice.detail, "Check the session before acting.", false);
   }
   if (notice.kind === "held") {
-    return mutationNotice("Move held", notice.detail, "No agent runs until the sandbox is confirmed gone. af keeps retrying; kill still works.");
+    return mutationNotice("Move held", notice.detail, "Watch the session's row; it runs again once the sandbox is gone.");
   }
   if (notice.kind === "confirmed") {
     return mutationNotice("Operation completed", notice.detail, "Review the result before acting.", false);

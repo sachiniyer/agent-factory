@@ -35,7 +35,7 @@ for (const kind of ["uncertain", "held", "confirmed", "failed"] as const) {
       // A held move (#8656) is a problem, not a completion, and af retries it itself.
       assert.equal(heading.textContent, "Move held");
       assert.doesNotMatch(notice.textContent, /completed|then retry/i);
-      assert.match(notice.textContent, /No agent runs until the sandbox is confirmed gone/);
+      assert.match(notice.textContent, /runs again once the sandbox is gone/);
       assert.equal(heading.className, "af-recovery-failed");
     } else if (kind === "confirmed") {
       assert.equal(heading.textContent, "Operation completed");
