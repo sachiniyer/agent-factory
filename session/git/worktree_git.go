@@ -376,11 +376,20 @@ const afGitForwardedEnvName = "AF_GIT_FORWARDED"
 // operator's value and exempts only its own slot — a claimed system file
 // stays claimed (no NOSYSTEM asserted over it), a claimed global keeps
 // its file. Every UNclaimed slot gets af's root: NOSYSTEM=1, the af-owned
-// GLOBAL file, SYSTEM and XDG redirects dropped. And every trust-family
-// env name the operator did not forward with a value is dropped outright
-// (#7891 N2): a claimed-but-hostless passthrough name would otherwise
-// admit the image's GIT_SSL_NO_VERIFY or GIT_CONFIG_* pairs into af's
-// credentialed git through the filter extras.
+// GLOBAL file, SYSTEM and XDG redirects dropped.
+//
+// Admission is an allowlist, the rule the provisioning preamble's env -i
+// wall applies (#8193): a name reaches af's git only when the operator
+// forwarded it with a host value (AF_GIT_FORWARDED) or it is one of
+// afGitAmbientNames. Everything else the agent-server's env holds — an
+// image ENV value a hostless session_env_passthrough claim admitted, or a
+// common-allowlist name like HTTPS_PROXY the image set with no claim at
+// all — is dropped: trace sinks, GIT_ALLOW_PROTOCOL, the loader and
+// TLS-library names, proxies, the trust and config-route families, the
+// exec-class selectors. A deny-list grew one name per bug (#8187); an
+// allowlist covers the class. A forwarded proxy spelling also claims its
+// case twin with the operator's value, so an image twin cannot outrank
+// the claim and a lowercase-only reader still finds it.
 //
 // The SSH-transport/askpass selector pairs get the same
 // forwarded-or-default rule the provisioning preamble installs (#8002
@@ -393,9 +402,8 @@ const afGitForwardedEnvName = "AF_GIT_FORWARDED"
 // unclaimed member is dropped; a pair with no claim at all takes
 // GitSelectorDefault's values — ssh and /bin/false, the same defaults
 // the preamble exports and the credential-mount boundary re-asserts.
-// GIT_SSH_VARIANT rides the drop rule too: an image's variant grammar
-// would misshape the arguments af's pinned ssh reads. The agent's panes
-// keep the image's own values — this filter is af's git only.
+// The agent's panes keep the image's own values — this filter is af's
+// git only.
 func afGitScopedEnvironment(environ []string) []string {
 	file := os.Getenv(afGitConfigEnvName)
 	if file == "" {
@@ -405,10 +413,19 @@ func afGitScopedEnvironment(environ []string) []string {
 	out := make([]string, 0, len(environ)+2)
 	for _, entry := range environ {
 		name, _, _ := strings.Cut(entry, "=")
-		if !forwarded[name] && (afGitTrustName(name) || sessionenv.GitSelectorScopedName(name)) {
-			continue
+		if forwarded[name] || afGitAmbientNames[name] {
+			out = append(out, entry)
 		}
-		out = append(out, entry)
+	}
+	for _, pair := range sessionenv.ProxyEnvCasePairs {
+		for i, name := range pair {
+			twin := pair[1-i]
+			if forwarded[twin] && !forwarded[name] {
+				if value := afGitEnvValue(environ, twin); value != "" {
+					out = append(out, name+"="+value)
+				}
+			}
+		}
 	}
 	for _, pair := range sessionenv.GitTransportSelectorPairs {
 		if forwarded[pair[0]] || forwarded[pair[1]] {
@@ -470,35 +487,17 @@ func afGitForwardedSet() map[string]bool {
 	return set
 }
 
-// afGitTrustName reports whether name steers af's own git's trust,
-// verification, config roots, or the programs its transport children
-// exec from: git's TLS env family (the same TrustStripNames set the
-// provisioning preamble unsets), the shared SSL pins, the config-file
-// route names, the env-config injection family, af's own markers, and
-// the exec-class program selectors GIT_EXEC_PATH (the directory git
-// resolves every helper — ssh, git-remote-https, git-upload-pack — from
-// first) and GIT_PROXY_COMMAND (exec'd verbatim as the connect proxy
-// for git:// origins). Inside the lockdown such a name survives only
-// when the operator forwarded it WITH a host value (#7891 N2); names
-// outside the family carry either allowlisted or af-emitted values.
-// The exec-class pair rides the same drop rule as GIT_SSH_VARIANT:
-// no safe default is correct across images, so an unclaimed member is
-// dropped outright (mirroring the provisioning preamble's
-// gitEnvDropped classification for both names — the agent-server's
-// scoped filter is the second wall for the same class).
-func afGitTrustName(name string) bool {
-	if sessionenv.TrustStripName(name) {
-		return true
-	}
-	switch name {
-	case "SSL_CERT_FILE", "SSL_CERT_DIR",
-		"GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM",
-		"XDG_CONFIG_HOME", "GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS",
-		"GIT_EXEC_PATH", "GIT_PROXY_COMMAND",
-		afGitConfigEnvName, afGitForwardedEnvName:
-		return true
-	}
-	return strings.HasPrefix(name, "GIT_CONFIG_KEY_") || strings.HasPrefix(name, "GIT_CONFIG_VALUE_")
+// afGitAmbientNames are the names af's own git keeps from the agent-server's
+// environment without an operator forward. PATH and HOME are the preamble's
+// afProvisionKeepNames: af emits HOME, and PATH resolves the image's own
+// git, the documented residual trust. The commit identity names label the
+// archive snapshot commit the agent-server makes — the preamble only clones,
+// so it never needs them — and steer no program, file or connection.
+// Nothing else is admitted unforwarded; af appends its own pins after.
+var afGitAmbientNames = map[string]bool{
+	"PATH": true, "HOME": true,
+	"GIT_AUTHOR_NAME": true, "GIT_AUTHOR_EMAIL": true,
+	"GIT_COMMITTER_NAME": true, "GIT_COMMITTER_EMAIL": true,
 }
 
 // reinsertForwardedGitConfigCount restores operator-forwarded GIT_CONFIG_COUNT

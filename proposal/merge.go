@@ -114,18 +114,14 @@ func (s *Store) SaveGuarded(slug, doc, text, base string, guard SaveGuard) (*Sav
 			return err
 		}
 		data := []byte(theirs)
-		next, merged := text, false
-		if theirs != baseText && theirs != text {
-			out, clean, err := s.mergeFile(text, baseText, theirs)
-			if err != nil {
-				return err
-			}
-			if !clean {
-				return &ConflictError{File: file, BaseRef: baseCommit, Versions: ConflictData{
-					Ours: text, Theirs: theirs, Base: baseText, Head: head,
-				}, snapshotted: snap != ""}
-			}
-			next, merged = out, true
+		next, merged, clean, err := s.threeWay(text, baseText, theirs, [3]string{"ours", "base", "theirs"})
+		if err != nil {
+			return err
+		}
+		if !clean {
+			return &ConflictError{File: file, BaseRef: baseCommit, Versions: ConflictData{
+				Ours: text, Theirs: theirs, Base: baseText, Head: head,
+			}, snapshotted: snap != ""}
 		}
 		commit := head
 		if next != theirs {
@@ -151,19 +147,35 @@ func (s *Store) SaveGuarded(slug, doc, text, base string, guard SaveGuard) (*Sav
 
 // fileAt returns the text of rel at commit, or "" when rel does not exist there.
 func (s *Store) fileAt(commit, rel string) (string, error) {
+	text, _, err := s.blobAt(commit, rel)
+	return text, err
+}
+
+// blobAt returns the text of rel at commit, and whether rel exists there.
+func (s *Store) blobAt(commit, rel string) (string, bool, error) {
 	out, err := s.gitTrim("ls-tree", "--name-only", commit, "--", rel)
-	if err != nil {
-		return "", err
+	if err != nil || out == "" {
+		return "", false, err
 	}
-	if out == "" {
-		return "", nil
+	text, err := s.git(nil, "cat-file", "blob", commit+":"+rel)
+	return text, err == nil, err
+}
+
+// threeWay merges ours and theirs, both edited from base. When theirs is
+// base or ours already, ours stands and nothing is merged. A conflict returns
+// clean false with both versions between markers labelled by labels (ours,
+// base, theirs).
+func (s *Store) threeWay(ours, base, theirs string, labels [3]string) (text string, merged, clean bool, err error) {
+	if theirs == base || theirs == ours {
+		return ours, false, true, nil
 	}
-	return s.git(nil, "cat-file", "blob", commit+":"+rel)
+	text, clean, err = s.mergeFile(ours, base, theirs, labels)
+	return text, true, clean, err
 }
 
 // mergeFile runs git merge-file on the three texts. clean is false when the
 // merge has conflicts.
-func (s *Store) mergeFile(ours, base, theirs string) (merged string, clean bool, err error) {
+func (s *Store) mergeFile(ours, base, theirs string, labels [3]string) (merged string, clean bool, err error) {
 	var paths []string
 	defer func() {
 		for _, p := range paths {
@@ -182,7 +194,7 @@ func (s *Store) mergeFile(ours, base, theirs string) (merged string, clean bool,
 			return "", false, err
 		}
 	}
-	out, err := s.gitOutput(nil, "merge-file", "-p", "-L", "ours", "-L", "base", "-L", "theirs", paths[0], paths[1], paths[2])
+	out, err := s.gitOutput(nil, "merge-file", "-p", "-L", labels[0], "-L", labels[1], "-L", labels[2], paths[0], paths[1], paths[2])
 	if err == nil {
 		return out, true, nil
 	}

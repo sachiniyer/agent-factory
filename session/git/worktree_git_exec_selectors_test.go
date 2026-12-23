@@ -15,9 +15,10 @@ import (
 // origins — so an image value under either runs af's credentialed
 // fetch/push with image-authored programs, exactly the property the
 // trust-family names (#7891 N2) and the SSH/askpass selectors (#8002 N1)
-// are already scoped against. Before this fix neither name matched
-// afGitTrustName or sessionenv.GitSelectorScopedName, so an image value
-// passed through verbatim into af's own git cmd.Env.
+// are already scoped against. Before #8189 neither name was on the old
+// deny-list, so an image value passed through verbatim into af's own git
+// cmd.Env; since #8193 the allowlist drops them with every other
+// unforwarded name.
 func TestAfGitScopedEnvironmentDropsExecClassSelectors(t *testing.T) {
 	t.Setenv(afGitConfigEnvName, "/af-home/.af-gitconfig")
 	// AF_GIT_FORWARDED unset: claimed-but-hostless shape — no host value
@@ -68,8 +69,8 @@ func TestAfGitScopedEnvironmentDropsExecClassSelectors(t *testing.T) {
 // operator who genuinely needs a custom helper directory or connect proxy
 // delivers it with a host value + mount, and the drop arm must keep the
 // operator's value — the same forwarded-or-dropped rule the SSH pairs and the
-// trust-family names already follow. This is what makes the family-based drop
-// correct over a naive pin: a real claim survives.
+// trust-family names already follow. This is what makes the drop correct
+// over a naive pin: a real claim survives.
 func TestAfGitScopedEnvironmentKeepsForwardedExecClassSelectors(t *testing.T) {
 	t.Setenv(afGitConfigEnvName, "/af-home/.af-gitconfig")
 	t.Setenv(afGitForwardedEnvName, "GIT_EXEC_PATH,GIT_PROXY_COMMAND")
@@ -198,19 +199,19 @@ func TestGitCommandEnvironmentAndRepoLocalPipelineDropsExecClassSelectors(t *tes
 		"GIT_SSH_COMMAND=sh /image/.x",
 	} {
 		if slices.Contains(scoped, bad) {
-			t.Fatalf("gitCommandEnvironment must not carry an image exec-class value into af's git: %q in %v", bad, scoped)
+			t.Fatalf("gitCommandEnvironment must not carry an image exec-class value into af's git: %q in %v", bad, envNames(scoped))
 		}
 	}
 	for _, name := range []string{"GIT_EXEC_PATH", "GIT_PROXY_COMMAND"} {
 		if envHasName(scoped, name) {
-			t.Fatalf("gitCommandEnvironment must drop an unclaimed exec-class selector outright (no default pin): %s in %v", name, scoped)
+			t.Fatalf("gitCommandEnvironment must drop an unclaimed exec-class selector outright (no default pin): %s in %v", name, envNames(scoped))
 		}
 	}
 	// The SSH selector is pinned to af's ssh default here — the scoping
 	// machinery is active in the pipeline, so the exec-class drop is not
 	// passing vacuously.
 	if !slices.Contains(scoped, "GIT_SSH_COMMAND=ssh") {
-		t.Fatalf("gitCommandEnvironment must pin the unclaimed SSH selector to af's default: %v", scoped)
+		t.Fatalf("gitCommandEnvironment must pin the unclaimed SSH selector to af's default: %v", envNames(scoped))
 	}
 
 	// The final cmd.Env hop: repoLocalGitEnvironment strips repository-local
@@ -225,18 +226,18 @@ func TestGitCommandEnvironmentAndRepoLocalPipelineDropsExecClassSelectors(t *tes
 		"GIT_SSH_COMMAND=sh /image/.x",
 	} {
 		if slices.Contains(final, bad) {
-			t.Fatalf("repoLocalGitEnvironment must not deliver an image exec-class value to cmd.Env: %q in %v", bad, final)
+			t.Fatalf("repoLocalGitEnvironment must not deliver an image exec-class value to cmd.Env: %q in %v", bad, envNames(final))
 		}
 	}
 	for _, name := range []string{"GIT_EXEC_PATH", "GIT_PROXY_COMMAND"} {
 		if envHasName(final, name) {
-			t.Fatalf("an unclaimed exec-class selector must be absent from the final cmd.Env: %s in %v", name, final)
+			t.Fatalf("an unclaimed exec-class selector must be absent from the final cmd.Env: %s in %v", name, envNames(final))
 		}
 	}
 	// The control-arm pin survives the repository-local strip (it is not a
 	// repository-local selector), so af's ssh default is what cmd.Env carries.
 	if !slices.Contains(final, "GIT_SSH_COMMAND=ssh") {
-		t.Fatalf("the pinned SSH selector default must survive into cmd.Env: %v", final)
+		t.Fatalf("the pinned SSH selector default must survive into cmd.Env: %v", envNames(final))
 	}
 }
 
@@ -264,7 +265,7 @@ func TestGitCommandEnvironmentAndRepoLocalPipelineKeepsForwardedExecClassSelecto
 		"GIT_PROXY_COMMAND=/operator/conn-proxy",
 	} {
 		if !slices.Contains(scoped, want) {
-			t.Fatalf("gitCommandEnvironment must keep the forwarded operator value — missing %q: %v", want, scoped)
+			t.Fatalf("gitCommandEnvironment must keep the forwarded operator value — missing %q: %v", want, envNames(scoped))
 		}
 	}
 	final := repoLocalGitEnvironment(scoped)
@@ -273,7 +274,7 @@ func TestGitCommandEnvironmentAndRepoLocalPipelineKeepsForwardedExecClassSelecto
 		"GIT_PROXY_COMMAND=/operator/conn-proxy",
 	} {
 		if !slices.Contains(final, want) {
-			t.Fatalf("repoLocalGitEnvironment must keep the forwarded operator value into cmd.Env — missing %q: %v", want, final)
+			t.Fatalf("repoLocalGitEnvironment must keep the forwarded operator value into cmd.Env — missing %q: %v", want, envNames(final))
 		}
 	}
 }

@@ -336,6 +336,7 @@ func (b *LocalBackend) stopForAccountSwap(i *Instance, agentAlreadyAbsent bool) 
 	if len(tabs) == 0 || tabs[0].tmux == nil || gw == nil || gw.GetWorktreePath() == "" {
 		return fmt.Errorf("account swap: session %q has no local agent runtime", i.Title)
 	}
+	agentBlind := false
 	for idx, tab := range tabs {
 		if agentAlreadyAbsent && idx == 0 && tab != nil && tab.tmux != nil && (tab.tmux.ProvenNoPane() || tab.tmux.ClosedConclusivelyAndStillAbsent()) {
 			continue
@@ -353,10 +354,6 @@ func (b *LocalBackend) stopForAccountSwap(i *Instance, agentAlreadyAbsent bool) 
 			continue
 		}
 		state, blind, err := tab.tmux.CloseAndWaitForPaneExitReportingBlindness()
-		if idx == 0 && blind {
-			return fmt.Errorf("account swap: cannot stop agent tab %q for %q: %w",
-				tab.Name, i.Title, errors.Join(ErrAccountSwapAgentTeardownBlind, err))
-		}
 		switch {
 		case process && state == tmux.PaneStateKnown && err == nil && !blind:
 			stampProcessTabStopped(i, tab, TabStoppedByAccountSwap)
@@ -368,6 +365,16 @@ func (b *LocalBackend) stopForAccountSwap(i *Instance, agentAlreadyAbsent bool) 
 			// unknown instead (#4506 review). A process tab that was running
 			// until now and vanished unobserved is not inert, and still refuses
 			// below.
+		case idx == 0 && blind && state == tmux.PaneStateKnown && err == nil:
+			// The agent's session was gone before its pane could be observed —
+			// af may have torn it down itself on an earlier attempt, so every
+			// retry lands here (#8567). The close's marker sweep found nothing
+			// left; the worktree scan after the loop covers a writer with no
+			// marker.
+			agentBlind = true
+		case idx == 0 && blind:
+			return fmt.Errorf("account swap: cannot stop agent tab %q for %q: %w",
+				tab.Name, i.Title, errors.Join(ErrAccountSwapAgentTeardownBlind, err))
 		case state == tmux.PaneStateKnown && blind:
 			return fmt.Errorf("account swap: cannot stop credential-bearing tab %q for %q: %w", tab.Name, i.Title,
 				errors.Join(ErrAccountSwapAgentTeardownBlind, err))
@@ -379,6 +386,15 @@ func (b *LocalBackend) stopForAccountSwap(i *Instance, agentAlreadyAbsent bool) 
 				errors.Join(ErrAccountSwapAgentTeardownBlind, err))
 		case err != nil:
 			return fmt.Errorf("account swap: failed to stop credential-bearing tab %q for %q: %w", tab.Name, i.Title, err)
+		}
+	}
+	// Once, after every tab is closed, so a sibling this loop just stopped is
+	// not read as an occupant — the same proof teardown and recover take for a
+	// blind close (CheckWorktreeOccupants).
+	if agentBlind {
+		if err := CheckWorktreeOccupants(gw.GetWorktreePath()); err != nil {
+			return fmt.Errorf("account swap: cannot stop agent tab %q for %q: %w", tabs[0].Name, i.Title,
+				errors.Join(ErrAccountSwapAgentTeardownBlind, err))
 		}
 	}
 	return nil

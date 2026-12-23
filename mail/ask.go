@@ -77,6 +77,11 @@ type QuestionPayload struct {
 	// AllowOther lets the answerer reply with free text instead of, or (for a
 	// multi question) as well as, the listed options.
 	AllowOther bool `json:"allow_other"`
+	// FromSessionID is the asking session's stable id, stamped by the daemon
+	// (#8668); empty for the human and on questions stored before it existed.
+	// It rides the payload, not the message, so an older daemon keeps it
+	// verbatim through compaction and ignores it on read.
+	FromSessionID string `json:"from_session_id,omitempty"`
 }
 
 // AnswerPayload is an answer message's payload. Choices are option labels
@@ -355,6 +360,12 @@ type QuestionFilter struct {
 	From string
 	// Since keeps only questions created at or after it; zero keeps all.
 	Since time.Time
+	// FromSessionID keeps only questions that session asked (#8668). A
+	// question stamped with an asker id matches on the id alone, whatever its
+	// title or time, so it follows a renamed session and never shows on a
+	// later holder of the title. An unstamped question falls back to From and
+	// Since, and matches nothing when From is empty.
+	FromSessionID string
 	// Open and Answered select by state; both false means both states.
 	Open     bool
 	Answered bool
@@ -373,7 +384,7 @@ func (s *Store) Questions(f QuestionFilter) []QuestionState {
 		if f.Party != "" && m.From != f.Party && !slices.Contains(m.Recipients, f.Party) {
 			continue
 		}
-		if f.From != "" && m.From != f.From || !f.Since.IsZero() && m.CreatedAt.Before(f.Since) {
+		if q, _ := DecodeQuestion(*m); !f.MatchesAsker(m.From, q.FromSessionID, m.CreatedAt) {
 			continue
 		}
 		a := answers[m.ID]
@@ -390,6 +401,22 @@ func (s *Store) Questions(f QuestionFilter) []QuestionState {
 		out = append(out, st)
 	}
 	return out
+}
+
+// MatchesAsker reports whether a question asked by title from, session id
+// sessionID ("" when unstamped) at time at passes f's asker filters: From,
+// Since and FromSessionID. Every surface that re-checks a list applies this
+// one rule.
+func (f QuestionFilter) MatchesAsker(from, sessionID string, at time.Time) bool {
+	if f.FromSessionID != "" {
+		if sessionID != "" {
+			return sessionID == f.FromSessionID
+		}
+		if f.From == "" {
+			return false
+		}
+	}
+	return (f.From == "" || from == f.From) && (f.Since.IsZero() || !at.Before(f.Since))
 }
 
 // AppendAnswer stores m — an answer whose ReplyTo names a question — only if

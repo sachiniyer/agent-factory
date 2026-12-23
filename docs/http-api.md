@@ -871,7 +871,7 @@ stamped by the daemon from that identity, never taken from the request.
 |-------|---------|-----------------|
 | `POST /v1/AskQuestion` | `to` (`human` when empty, or one session title in the caller's project — groups are refused), `question` (required, ≤ 1000 characters), `header` (optional chip; longer than 40 characters is cut to fit), `options` (1–8 `{label, description?}`, labels unique ignoring case, label ≤ 80 and description ≤ 300 characters, single line), `multi`, `allow_other` | `{id, from, to, created_at, attention}` — returns at once |
 | `POST /v1/GetQuestion` | `id`, `wait_ms` (optional, ≤ 30 minutes: hold until answered) | a question view |
-| `POST /v1/ListQuestions` | `state` (`open` when empty, `answered`, or `all`), `all_projects`, optional `from` (asker), `since` (RFC 3339), `limit`, `order` (`oldest` when empty, or `newest`) | `{questions: [question view…], total}`, oldest first unless `order` is `newest`; `total` counts every match before `limit` |
+| `POST /v1/ListQuestions` | `state` (`open` when empty, `answered`, or `all`), `all_projects`, optional `from` (asker title), `from_session_id` (asker session id), `since` (RFC 3339), `limit`, `order` (`oldest` when empty, or `newest`) | `{questions: [question view…], total}`, oldest first unless `order` is `newest`; `total` counts every match before `limit` |
 | `POST /v1/AnswerQuestion` | `id`, `choices` (option labels, spelled exactly as listed), `text` (≤ 2000 characters) | the question view, now answered |
 
 When `GetQuestion` returns an answered question to its **asker**, the answer
@@ -879,8 +879,10 @@ mail is marked handled for the asker — reading the answer through
 `af ask get`/`wait` is reading it, so it does not linger in the asker's
 `af mail` as unread. It is idempotent, and the addressee's reads mark nothing.
 
-A **question view** is `{id, repo_id, from, to, created_at, question, header,
-options, multi, allow_other, state, answer}`: `state` is `open` or `answered`,
+A **question view** is `{id, repo_id, from, from_session_id, to, created_at,
+question, header, options, multi, allow_other, state, answer}`:
+`from_session_id` is the asking session's id, omitted for `human` and for a
+question stored before af recorded it. `state` is `open` or `answered`,
 and `answer` is `null` while open, then `{id, from, created_at, choices,
 text}`. `allow_other` is not defaulted on the wire — send `true` to accept a
 free-text answer (`af ask` sends it unless `--no-other`).
@@ -896,11 +898,15 @@ free-text answer (`af ask` sends it unless `--no-other`).
   `ListQuestions` lists only questions the caller asked or must answer.
   `all_projects` lists every project's questions to `human` and is refused for a
   session caller.
-- One session's history is `from` set to its title, `since` set to its
-  `created_at`, `state: "answered"`, `order: "newest"` and a `limit`. A
-  stored question records only the asker's title, and a killed session's
-  title can be reused; `since` is what keeps a previous holder's questions out
-  of the new session's history.
+- One session's history is `from_session_id` set to its id, `from` set to its
+  title, `since` set to its `created_at`, `state: "answered"`, `order:
+  "newest"` and a `limit`. A question records its asker's session id and is
+  matched on it alone, so it stays in its session's history after that
+  session is renamed and never shows in another session's under the same
+  title. A question stored before af recorded the id is matched by `from` and
+  `since` instead: a killed session's title can be reused, and `since` keeps a
+  previous holder's questions out of the new session's history. With no
+  `from_session_id`, `from` and `since` apply to every question.
 - Only the addressee answers. A question to `human` is answered only by the
   sessionless human caller — a terminal outside any af session, or the web UI
   or TUI as the operator — so an agent session, local or sandboxed, can never

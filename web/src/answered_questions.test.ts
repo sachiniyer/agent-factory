@@ -65,8 +65,8 @@ async function withFetch<T>(body: unknown, fn: (calls: unknown[]) => Promise<T>)
 
 test("listAnsweredQuestions asks for one session's answered questions, newest first, bounded", async () => {
   await withFetch({ questions: [answered("q2"), answered("q1")], total: 7 }, async (calls) => {
-    const got = await listAnsweredQuestions("/repo/a", "worker", "2026-12-16T09:00:00Z", "tok", 2);
-    assert.deepEqual(calls[0], { repo_path: "/repo/a", state: "answered", from: "worker", since: "2026-12-16T09:00:00Z", limit: 2, order: "newest" });
+    const got = await listAnsweredQuestions("/repo/a", "worker", "s-worker", "2026-12-16T09:00:00Z", "tok", 2);
+    assert.deepEqual(calls[0], { repo_path: "/repo/a", state: "answered", from: "worker", from_session_id: "s-worker", since: "2026-12-16T09:00:00Z", limit: 2, order: "newest" });
     assert.deepEqual(got.questions.map((q) => q.id), ["q2", "q1"]);
     assert.equal(got.total, 7);
   });
@@ -80,7 +80,7 @@ test("listAnsweredQuestions filters client-side when the daemon predates the fil
     answered("q2", { created_at: "2026-12-16T12:00:00Z" }),
   ];
   await withFetch({ questions: rows }, async () => {
-    const got = await listAnsweredQuestions("/repo/a", "worker", "2026-12-16T09:00:00Z", "tok", 1);
+    const got = await listAnsweredQuestions("/repo/a", "worker", "s-worker", "2026-12-16T09:00:00Z", "tok", 1);
     assert.deepEqual(got.questions.map((q) => q.id), ["q2"]);
     assert.equal(got.total, 2);
   });
@@ -97,7 +97,7 @@ test("the sync reads the selected session, drops a stale read, and clears on a n
     list: ((...args: unknown[]) => new Promise((resolve) => pending.push({ args, resolve }))) as never,
   });
   sync.note();
-  assert.deepEqual(pending[0].args.slice(0, 3), ["/repo/a", "worker", "2026-12-16T09:00:00Z"]);
+  assert.deepEqual(pending[0].args.slice(0, 4), ["/repo/a", "worker", "s-worker", "2026-12-16T09:00:00Z"]);
   // The selection moves before the first read lands: its result is dropped.
   selected = session({ id: "s-other", title: "other" });
   sync.note();

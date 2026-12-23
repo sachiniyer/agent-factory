@@ -7103,7 +7103,7 @@ function isMutationOutcomeUncertain(e) {
   return isMutationCommittedError(e) || !(e instanceof ApiError) || !e.daemonRejected;
 }
 var CLIENT_VERSION_HEADER = "X-AF-Client-Version";
-var CLIENT_VERSION = "0747ffaa8145";
+var CLIENT_VERSION = "web";
 async function af(method, body, token2, signal) {
   const headers = {
     "Content-Type": "application/json",
@@ -22616,8 +22616,8 @@ function answerWords(q) {
   return parts.join(" \xB7 ");
 }
 var ANSWERED_LIMIT = 50;
-async function listAnsweredQuestions(repoPath, from, since, token2, limit = ANSWERED_LIMIT) {
-  const r = await af("ListQuestions", { repo_path: repoPath, state: "answered", from, since: since || void 0, limit, order: "newest" }, token2);
+async function listAnsweredQuestions(repoPath, from, sessionId, since, token2, limit = ANSWERED_LIMIT) {
+  const r = await af("ListQuestions", { repo_path: repoPath, state: "answered", from, from_session_id: sessionId, since: since || void 0, limit, order: "newest" }, token2);
   const got = (r?.questions ?? []).filter((q) => q.state === "answered" && q.answer);
   if (typeof r?.total === "number") return { questions: got, total: Math.max(r.total, got.length) };
   const sinceMs = since ? Date.parse(since) : NaN;
@@ -22644,7 +22644,7 @@ function matchQuestions(sessions, byRepo) {
   for (const [repo, views] of byRepo) {
     for (const view of views) {
       if (view.to !== "human" || view.from === "human" || view.state !== "open") continue;
-      const s = sessions.find((s2) => s2.id && s2.title === view.from && s2.worktree?.repo_path === repo && !isArchived(s2));
+      const s = sessions.find((s2) => s2.id && (view.from_session_id ? s2.id === view.from_session_id : s2.title === view.from) && s2.worktree?.repo_path === repo && !isArchived(s2));
       if (s?.id) out.push({ sessionId: s.id, view });
     }
   }
@@ -22797,7 +22797,7 @@ var AnsweredSync = class {
     const conn = this.conn;
     let got;
     try {
-      got = await (this.deps.list ?? listAnsweredQuestions)(sel.worktree.repo_path, sel.title, sel.created_at, tok);
+      got = await (this.deps.list ?? listAnsweredQuestions)(sel.worktree.repo_path, sel.title, sel.id, sel.created_at, tok);
     } catch {
       return;
     }

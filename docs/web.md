@@ -92,8 +92,10 @@ between the session header and its terminal. Open it to see each answered
 question, newest first: the question, the options you picked and any text you
 wrote, who answered, and when. The list shows the newest 50 and is absent
 while the session has none. Answered questions and their answers are kept
-forever. A killed session's title can be reused, so a session lists only the
-questions asked since it was created.
+forever. A session lists only the questions it asked, even after it is
+renamed, and never those of an earlier session with the same title. (A
+question asked before af recorded the asking session's id is matched by title,
+so it stays with the title through a rename.)
 
 When the browser loses its connection to the daemon (the event stream or the focused terminal's socket) for more than about two seconds, the pane header shows **Reconnecting…** with the time of the next retry, and the rail says the same on desktop. It is a static glyph plus words, with no animation, and it clears when the connection returns. Keystrokes typed meanwhile are queued, in order, and delivered on reconnect; only past a 64 KiB backlog does the terminal say "typing was not delivered".
 
