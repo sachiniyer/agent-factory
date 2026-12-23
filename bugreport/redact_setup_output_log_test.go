@@ -317,3 +317,18 @@ func TestScrubLogSetupOutputConsistentWithStructuredField(t *testing.T) {
 		t.Errorf("log scrub leaked hook output that the structured field marks:\n%s", got)
 	}
 }
+
+// TestScrubLogRedactsWatchTaskOutput covers the same leak through a watch
+// task's failure line, whose tail (daemon/tailbuffer.go logSuffix) quotes the
+// command's output as "; last output:" and one "  "-indented line each.
+func TestScrubLogRedactsWatchTaskOutput(t *testing.T) {
+	r := &redactor{}
+	line := "WARNING: 2026/12/23 10:00:00 watcher.go:559: watch task t1: watch command failed (exit status 1); restarting in 5s; last output:\n  " +
+		"rsync -a " + privateStagingPath + "/\n  ssh deploy@" + internalHostname + "\nINFO: 2026/12/23 10:00:05 watcher.go:1: next entry"
+
+	got := r.scrubLog(line)
+	assertNoHookOutputLeaks(t, got, "watch task tail")
+	if !strings.Contains(got, "watch command failed (exit status 1); restarting in 5s; last output: "+redactedMarker+"\nINFO:") {
+		t.Errorf("watch task line lost its frame or the next entry:\n%s", got)
+	}
+}
