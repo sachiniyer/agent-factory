@@ -373,9 +373,24 @@ func (m *Manager) resumeLimitedSession(
 	// Record the attempt and set the backoff/interval gate BEFORE firing, so a
 	// resume that re-hits the wall on the very next tick is already throttled —
 	// never a hot re-limit loop.
+	//
+	// A candidate's preflight retries are throttled independently of the
+	// original wall, and a committed swap that is not at a wall retries its
+	// delivery on the ladder. A committed swap parked at its incoming identity's
+	// wall is retrying the identity that wall belongs to, so a reset-less wall
+	// keeps the configured interval (#8770). The wall's live attribution decides,
+	// as for incomingManualReset above: a failed respawn re-parks the outgoing
+	// wall under its own attribution, but stamps the wall shadow with the
+	// already-committed account. An empty account is the ambient identity, and
+	// a committed swap's target never is.
 	ordinaryAttempt := ordinarySchedulable && !now.Before(ordinaryDue)
+	committedAtWall := false
+	if accountSwap != nil && accountSwap.alreadySet {
+		limitedAgent, limitedAccount, limited := inst.LimitIdentity()
+		committedAtWall = limited && limitedAgent == accountSwap.accountNamespace() && limitedAccount == accountSwap.to
+	}
 	attempts, wait := m.limitResumeAttempted(
-		st, now, hadReset || accountSwap != nil, retryInterval, ordinaryDue, ordinaryAttempt)
+		st, now, hadReset || (accountSwap != nil && !committedAtWall), retryInterval, ordinaryDue, ordinaryAttempt)
 
 	outcome, _, resumeErr := m.resumeFromLimitLockedWithAccount(repoID, key, inst, inst.Title, accountSwap)
 	// A Claude that resumes by itself got nothing from af (#8753): settle the

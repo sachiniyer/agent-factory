@@ -174,6 +174,14 @@ func TestResumeLimitedSessions_FixedRetryFallbackKeepsConfiguredCadence(t *testi
 	// Candidate preflight fails immediately. When the independent fixed fallback
 	// becomes due, that same refusal yields to an ordinary resume.
 	manager.ResumeLimitedSessions()
+	// The refused candidate retries on the ladder: its cadence is independent of
+	// the original identity's reset-less wall (#8770).
+	manager.mu.Lock()
+	candidateRetry := manager.limitResumeStates[stableSessionKey(repoID, inst)].nextAttempt
+	manager.mu.Unlock()
+	if want := base.Add(limitResumeBackoffBase); !candidateRetry.Equal(want) {
+		t.Fatalf("refused candidate retry = %v, want the backoff ladder at %v", candidateRetry, want)
+	}
 	advance(30 * time.Minute)
 	manager.ResumeLimitedSessions()
 	if _, _, prompts := backend.snapshot(); len(prompts) != 1 || prompts[0] != "continue on the original account" {
