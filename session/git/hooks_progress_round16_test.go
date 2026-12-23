@@ -202,12 +202,25 @@ func TestTerminalHookAbandonmentSharesRestoreBudget(t *testing.T) {
 	batchReadFinished := make(chan struct{}, len(candidates))
 	hookProgressBatchReadFinished = func() { batchReadFinished <- struct{}{} }
 	useRelocationIdentityTimeoutForTest(t, 80*time.Millisecond)
+	// Durable storage on a loaded runner can outlast the compressed restore
+	// budget. One candidate's terminal marker write is made to, so the
+	// completion phase below proves it is not held to that budget (#8653).
+	originalMark := hookProgressMarkFinished
+	slowMarker := filepath.Join(candidates[0].progress.Directory, "finished")
+	slowMarkerDelay := relocationIdentityTimeout.Load() + 100*time.Millisecond
+	hookProgressMarkFinished = func(path string, data []byte, mode os.FileMode) error {
+		if path == slowMarker {
+			time.Sleep(slowMarkerDelay)
+		}
+		return originalMark(path, data, mode)
+	}
 	// Registered BEFORE the draining cleanup below, so LIFO runs it AFTER.
 	// A t.Fatal in that drain calls runtime.Goexit and skips the rest of
 	// ITS OWN body, but cannot skip a separately registered cleanup (#4160).
 	t.Cleanup(func() {
 		hookProgressReadFile = originalRead
 		hookProgressBatchReadFinished = originalBatchReadFinished
+		hookProgressMarkFinished = originalMark
 	})
 	t.Cleanup(func() {
 		releaseOnce.Do(func() { close(release) })
@@ -235,6 +248,12 @@ func TestTerminalHookAbandonmentSharesRestoreBudget(t *testing.T) {
 	if elapsed := time.Since(started); elapsed > 3*relocationIdentityTimeout.Load() {
 		t.Fatalf("terminal abandonment consumed serial restore budgets: %s", elapsed)
 	}
+	// The compressed bound was for the restore budget just measured. The
+	// abandonment's retries take the shared .progress lock and write the marker
+	// durably under the bound each attempt reads; left compressed, one slow write
+	// fails every attempt while holding the lock, and its siblings exhaust their
+	// backoff on lock-busy (#8653). Completion work gets the completion bound.
+	storeRelocationIdentityTimeoutForTest(t, relocationIdentityCompletionBound)
 	for _, candidate := range candidates {
 		if candidate.worktree.hooksRetirementDone == nil || candidate.progress.finished() {
 			t.Fatal("terminal restore did not install asynchronous abandonment")
