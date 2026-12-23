@@ -154,12 +154,23 @@ func (m *Manager) RecoverMoves() {
 	m.moves.prune(moving)
 	now := time.Now()
 	for _, e := range entries {
-		if !m.moves.claim(e.key, now) {
+		// The op lock is taken before the claim, and handed to the recovery
+		// goroutine: a claim — what a kill reads as "settling it now" — then
+		// exists only while a recovery holds the lock. Claiming first let a kill
+		// in the gap before a missed TryLock be told the daemon was settling a
+		// move nobody was working on (#8728 review).
+		opLock := m.opLockFor(e.key)
+		if !opLock.TryLock() {
 			continue
 		}
-		if !m.launchBackgroundMutation(func(stop <-chan struct{}) { m.recoverMoveEntry(e.repoID, e.key, e.inst, stop) }) {
+		if !m.moves.claim(e.key, now) {
+			opLock.Unlock()
+			continue
+		}
+		if !m.launchBackgroundMutation(func(stop <-chan struct{}) { m.recoverMoveEntry(e.repoID, e.key, e.inst, opLock, stop) }) {
 			// The daemon is stopping: start nothing; the next daemon recovers it.
 			m.moves.release(e.key)
+			opLock.Unlock()
 		}
 	}
 }
@@ -191,12 +202,10 @@ func stopping(stop <-chan struct{}) bool {
 	}
 }
 
-func (m *Manager) recoverMoveEntry(repoID, key string, inst *session.Instance, stop <-chan struct{}) {
-	opLock := m.opLockFor(key)
-	if !opLock.TryLock() {
-		m.moves.release(key)
-		return
-	}
+// recoverMoveEntry runs one claimed recovery. RecoverMoves took key's op lock
+// before claiming it and hands it over held; it is released here, after the
+// claim, so a claim never outlives the lock it stands for.
+func (m *Manager) recoverMoveEntry(repoID, key string, inst *session.Instance, opLock *sync.Mutex, stop <-chan struct{}) {
 	defer opLock.Unlock()
 	m.mu.Lock()
 	current := m.instances[key]
