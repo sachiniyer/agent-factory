@@ -527,7 +527,10 @@ hold:
 		switch {
 		case errors.Is(err, errHeldNotYet), errors.As(err, new(*refusedSendError)):
 			continue
-		case ctx.Err() != nil && errors.Is(err, ctx.Err()):
+		case ctx.Err() != nil && errors.Is(err, ctx.Err()) && isNotAttemptedErr(err):
+			// Withdrawn by the guard or at the transport boundary. A transport
+			// timeout can match the same deadline, but it is not the
+			// not-attempted class: it keeps its own, unproven verdict.
 			break hold
 		}
 		return status, err
