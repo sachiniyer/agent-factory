@@ -246,26 +246,13 @@ export function isMutationOutcomeUncertain(e: unknown): boolean {
 }
 
 /**
- * The version this web client reports as an af client over
- * {@link CLIENT_VERSION_HEADER}. The daemon keys ONLY on the header's PRESENCE
- * (agentproto.ClientVersionHeader) to switch its request decoder to tolerant mode —
- * the value is diagnostics only and is not trusted input (see
- * agentproto/clientVersionHeader: "a client that cannot resolve its own version still
- * gets forward-compatible decoding"). So unlike the af version, which CI bumps
- * without rebuilding web/dist (which is why the service-worker cache is named by a
- * content hash instead), this is a content hash of the web bundle itself — stamped at
- * build time by build.mjs, which is deterministic and changes exactly when the bundle
- * the browser runs changes.
- *
- * build.mjs replaces the `__AF_CLIENT_VERSION__` placeholder with that hash when it
- * emits dist/af-web.js. The placeholder is the UNTAMPED source literal, which keeps the
- * request working everywhere the build has not run: under tsx (the unit tests), where
- * no stamp is applied, the literal non-empty string still opts the request into the
- * daemon's tolerant decode — the same graceful fallback the Go apiclient gets from its
- * "unknown" sentinel (apiclient/client.go unknownClientVersion).
+ * Marks every request as coming from an af client, which switches the daemon to its
+ * tolerant request decoder (agentproto.ClientVersionHeader). The daemon reads only the
+ * header's PRESENCE, so the value is a constant: a per-build hash here was one
+ * committed line that every pair of open web PRs conflicted on (#4116).
  */
 const CLIENT_VERSION_HEADER = "X-AF-Client-Version";
-const CLIENT_VERSION = "__AF_CLIENT_VERSION__";
+const CLIENT_VERSION = "web";
 
 /**
  * POSTs /v1/<method> with the given JSON body and bearer token, then unwraps the

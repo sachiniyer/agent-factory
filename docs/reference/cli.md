@@ -697,10 +697,10 @@ List open questions asked of you (or by you)
 
 List questions the caller asked or must answer, oldest first, with the asking session in "from". Outside an af session that is every question to human in this project; --all spans every project (human only). --state picks open (the default), answered, or all.
 
---from keeps the questions one session asked, and --since keeps those asked at or after an RFC 3339 time. A killed session's title can be reused, so pass the session's own created_at as --since to see only its history. --limit keeps the newest n, and --newest prints newest first.
+--from keeps the questions one session asked, by title, and --since keeps those asked at or after an RFC 3339 time. --from-session keeps the questions one session asked, by its id: a question records its asker's id, so this finds them after the session is renamed, and never those of an earlier or later session with the same title. A question stored before af recorded the id is matched by --from and --since instead, so for one session's whole history pass all three, with the session's own created_at as --since. --limit keeps the newest n, and --newest prints newest first.
 
 ```
-af ask list [--all] [--state open|answered|all] [--from <session>] [--since <time>] [--limit <n>] [--newest] [flags]
+af ask list [--all] [--state open|answered|all] [--from <session>] [--from-session <id>] [--since <time>] [--limit <n>] [--newest] [flags]
 ```
 
 **Flags**
@@ -709,6 +709,7 @@ af ask list [--all] [--state open|answered|all] [--from <session>] [--since <tim
 |------|------|-------------|
 | `--all` |  | List across every project instead of only the current one (human only) |
 | `--from` | `string` | Only questions this session (title) asked |
+| `--from-session` | `string` | Only questions this session (id) asked; questions stored before ids were recorded match --from and --since |
 | `--limit` | `int` | Keep only the newest n questions (0 keeps all) (default `0`) |
 | `--newest` |  | Print newest first instead of oldest first |
 | `--since` | `string` | Only questions asked at or after this RFC 3339 time |

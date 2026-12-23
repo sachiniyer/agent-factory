@@ -60,22 +60,33 @@ func TestPickQuestionPrefersTheRowsQuestionElseTheNewest(t *testing.T) {
 		{ID: "q-4", From: "worker", To: "reviewer", State: daemon.QuestionStateOpen},
 		openQuestion("q-5", "worker", false, false),
 	}
-	view, open, ok := pickQuestion(qs, "worker", "q-3")
+	view, open, ok := pickQuestion(qs, "worker", "", "q-3")
 	require.True(t, ok)
 	require.Equal(t, "q-3", view.ID, "the question whose mark the row shows")
 	require.Equal(t, 3, open, "only the asker's open questions to human count")
 
-	view, _, ok = pickQuestion(qs, "worker", "")
+	view, _, ok = pickQuestion(qs, "worker", "", "")
 	require.True(t, ok)
 	require.Equal(t, "q-5", view.ID, "without a mark, the newest — list order is oldest first")
 
-	view, _, ok = pickQuestion(qs, "worker", "gone")
+	view, _, ok = pickQuestion(qs, "worker", "", "gone")
 	require.True(t, ok)
 	require.Equal(t, "q-5", view.ID, "a mark naming an answered question falls back to the newest")
 
-	_, open, ok = pickQuestion(qs, "nobody", "")
+	_, open, ok = pickQuestion(qs, "nobody", "", "")
 	require.False(t, ok)
 	require.Zero(t, open)
+
+	// #8668: a question stamped with its asker's id goes with that session,
+	// not with whoever holds the title now.
+	stamped := openQuestion("q-6", "worker", false, false)
+	stamped.FromSessionID = "sess-old"
+	_, open, _ = pickQuestion(append(qs, stamped), "worker", "sess-new", "")
+	require.Equal(t, 3, open, "the earlier holder's stamped question is not the new holder's")
+	view, open, ok = pickQuestion(append(qs, stamped), "worker-1", "sess-old", "")
+	require.True(t, ok)
+	require.Equal(t, "q-6", view.ID, "the renamed session keeps its stamped question")
+	require.Equal(t, 1, open)
 }
 
 // openAnswerForm drives the answer key through the list fetch to the open
