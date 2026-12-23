@@ -103,7 +103,9 @@ import {
   newSessionModal,
   rebindProjectModal,
   removeTaskModal,
+  voicePrivacyModal,
 } from "./modals.js";
+import { setVoicePrivacyPrompt, voiceInput } from "./voice-input.js";
 import { confirmDeleteTabModal } from "./delete_tab_modal.js";
 import { InstallAffordance } from "./install.js";
 import { decideKey, type KeyboardFocus, type View } from "./nav.js";
@@ -946,6 +948,8 @@ function switchView(view: View): void {
   clearTabError();
   if (view !== "sessions") {
     splitView.blur();
+    // Tasks and Config have no terminal and hide the button: stop listening (#8736).
+    voiceInput().abort();
   }
   store.set({ view, focus: "rail" });
   if (view === "tasks") {
@@ -3748,6 +3752,13 @@ function doRemoveTask(task: TaskData): void {
   }, closeModal));
 }
 
+// A stop while the question is open (a switch, a hidden page) closes it too.
+setVoicePrivacyPrompt((message, signal) => new Promise<boolean>((resolve) => {
+  const notice = voicePrivacyModal(message, () => { closeModal(); resolve(true); }, () => { closeModal(); resolve(false); });
+  openModal(notice);
+  signal.addEventListener("abort", () => { if (modal === notice) closeModal(); resolve(false); }, { once: true });
+}));
+
 /** The action callbacks the shell + login view invoke. */
 // --- theme (redesign PR1) --------------------------------------------------
 
@@ -3831,6 +3842,7 @@ const actions = {
   switchView,
   setConfigValue: applyConfigValue,
   stepTerminalFontSize: (delta: number) => stepTerminalFontSize(delta),
+  voiceTarget: () => splitView.focusedVoiceTarget(),
   openConfigAssistant: doOpenConfigAssistant,
   openKeys: openKeysOverlay,
   explainConfig: explainConfigValue,

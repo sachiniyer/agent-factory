@@ -136,6 +136,45 @@ attached to this daemon.
 
 ![Session-first phone terminal](assets/design/3981/after-phone-session-390.png)
 
+**Voice input.** The microphone button types what you say into the session: in
+the top bar beside **Keys** on a desktop, and beside the attention chip in the
+phone's top row (hidden there while **Reconnecting…** shows, and on a phone
+screen without a terminal). Tap it, allow the microphone, and speak; it reads **Listening** until you
+tap it again, press Esc, switch session, tab or view, or open a dialog or the
+phone's session drawer: a microphone never stays on out of sight. The words land in the
+session's input through the same path as **Paste** and are never submitted:
+newlines and control characters become spaces, and you press Enter yourself. A
+tap to stop keeps the last word, which usually arrives just after the tap; Esc,
+a switch, a lost connection or a hidden page drop it. Esc while listening (on a
+phone, the key bar's **Esc**) only stops listening and never reaches the agent.
+Dictating again right after a dictation, with no key in between, puts one space
+between the two. On a phone, starting leaves the on-screen keyboard down; the
+tap that stops brings the terminal back, so Enter is there. The button is
+unavailable while a web or VS Code tab is in front, and says so: it types only
+into a terminal.
+
+It uses the browser's own speech recognition (Chrome, Edge, Safari, and Firefox
+160 or later on the desktop). Where that is missing, or the page is plain `http://` on
+another machine (browsers allow the microphone only on `https` or `localhost`),
+or recognition failed in this browser before (Brave's desktop speech API has no
+speech service behind it, for one), the button opens a **Dictate** sheet instead:
+tap your keyboard's own microphone key (on a desktop, start the system's
+dictation), speak, and tap **Insert**. That needs no
+microphone permission from the page and no `https`, and it is the route for
+Brave on an iPhone if its recognition fails. **Try voice again** in the sheet
+retries the browser's recognition. Once recognition has worked in a browser, a
+pause or a network outage only stops listening, and the next tap listens again.
+A blocked or missing microphone, or a browser that refuses to recognise speech,
+leads to the sheet on the next tap; for a blocked microphone the notice says to
+allow it in the browser's settings.
+
+**Privacy.** Some browsers send the audio to their maker's servers to turn it
+into text. Where the browser offers recognition on the device for your language
+already installed, af asks for that and the audio stays on the device; otherwise
+af says so once, before the first use, with Continue and Cancel. af itself
+neither receives nor stores any audio; only the recognised text reaches the
+session.
+
 **Share a link to a session.** Open **…** in the pane header and choose **Copy link**,
 or copy the address bar: it follows your selection.
 Links use the stable session ID (`/#/session/<id>`) and open on this daemon,

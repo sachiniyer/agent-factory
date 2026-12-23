@@ -82,6 +82,19 @@ viewer has attached. Use `tmux resize-window` if you want the pane at a
 different size. (Account login panes and the config agent are the exception:
 they still size to the attaching client, the way tmux does by default.)
 
+**Voice input.** The TUI has no microphone button: a terminal program cannot
+reach the microphone. Your operating system's dictation already types into
+any terminal, so use it while a pane has the keyboard. On a Mac, use the
+Dictation shortcut or the microphone key
+([Apple](https://support.apple.com/guide/mac-help/use-dictation-mh40584/mac)). On Windows,
+press Windows key+H
+([Microsoft](https://support.microsoft.com/en-us/windows/use-voice-typing-to-talk-instead-of-type-on-your-pc-fec94565-c4bd-329d-e59a-af033fa5689f)).
+It works over ssh too, because the words are typed on your own machine.
+**A spoken "new line" presses Return, which submits the prompt to the agent**:
+dictation arrives as ordinary keystrokes, so af cannot hold it back. For text
+that is never submitted, use the web client's microphone button (see
+[voice input](web.md#sessions-view) in the web client docs).
+
 ## Accounts
 
 On the new-session naming form (`n`), press `ctrl+o` to choose an account for
