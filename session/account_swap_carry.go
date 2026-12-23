@@ -82,6 +82,8 @@ func (c *conversationCarry) newerCounts(launchDir string) bool {
 	return c.newerIsEvidence == nil || c.newerIsEvidence(launchDir)
 }
 
+// providerConversationIDRE is the UUID shape of a Claude session id and a
+// Codex rollout id alike.
 var providerConversationIDRE = regexp.MustCompile(`(?i)^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 
 // carrySupportedAgent names the providers whose conversation is a local,

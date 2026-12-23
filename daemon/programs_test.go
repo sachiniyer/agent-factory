@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"testing"
@@ -282,7 +283,12 @@ func TestDefaultProgramFor_FallsBackWhenTheRepoCannotBeResolved(t *testing.T) {
 func TestListPrograms_ConfirmsMissesOnOneLoginShell(t *testing.T) {
 	t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
 	repo := setupControlRepo(t)
-	t.Setenv("PATH", t.TempDir())
+	// Only git on PATH: the repo must still resolve, and every agent misses.
+	gitPath, err := exec.LookPath("git")
+	require.NoError(t, err)
+	bin := t.TempDir()
+	require.NoError(t, os.Symlink(gitPath, filepath.Join(bin, "git")))
+	t.Setenv("PATH", bin)
 	prev := confirmOnLoginShell
 	t.Cleanup(func() { confirmOnLoginShell = prev })
 	confirms := 0

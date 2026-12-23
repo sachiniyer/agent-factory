@@ -10,6 +10,7 @@ import (
 	"github.com/sachiniyer/agent-factory/session"
 	sessiongit "github.com/sachiniyer/agent-factory/session/git"
 	"github.com/sachiniyer/agent-factory/session/tmux"
+	"github.com/sachiniyer/agent-factory/task"
 )
 
 // errSessionNotFound classifies only a resolver's authoritative miss. Its text
@@ -675,7 +676,7 @@ func (m *Manager) sendPromptAttempt(ctx context.Context, req SendPromptRequest, 
 	// socket, so its failure is ambiguous ("never sent" vs "sent, reply lost") and
 	// is deliberately NOT tagged notAttempted — an ambiguous failure stays charged.
 	// A held send's caller may leave during this pre-send capture (#8669).
-	confirmation := beginSendConfirmation(ctx, instance)
+	confirmation := task.BeginInstanceSendConfirmation(ctx, instance)
 	var attemptedAt time.Time
 	status, err := instance.SendPromptWithEvidenceCtx(ctx, req.Prompt, sendAttemptClock(confirmation, &attemptedAt))
 	releaseObservationFence()
