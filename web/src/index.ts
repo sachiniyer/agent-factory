@@ -105,7 +105,7 @@ import {
   removeTaskModal,
   voicePrivacyModal,
 } from "./modals.js";
-import { setVoicePrivacyPrompt } from "./voice-input.js";
+import { setVoicePrivacyPrompt, voiceInput } from "./voice-input.js";
 import { confirmDeleteTabModal } from "./delete_tab_modal.js";
 import { InstallAffordance } from "./install.js";
 import { decideKey, type KeyboardFocus, type View } from "./nav.js";
@@ -948,6 +948,8 @@ function switchView(view: View): void {
   clearTabError();
   if (view !== "sessions") {
     splitView.blur();
+    // Tasks and Config have no terminal and hide the button: stop listening (#8736).
+    voiceInput().abort();
   }
   store.set({ view, focus: "rail" });
   if (view === "tasks") {

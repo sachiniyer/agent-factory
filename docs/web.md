@@ -140,7 +140,8 @@ attached to this daemon.
 the top bar beside **Keys** on a desktop, and beside the attention chip in the
 phone's top row (hidden there while **Reconnecting…** shows, and on a phone
 screen without a terminal). Tap it, allow the microphone, and speak; it reads **Listening** until you
-tap it again, press Esc, or switch session or tab. The words land in the
+tap it again, press Esc, switch session, tab or view, or open a dialog or the
+phone's session drawer: a microphone never stays on out of sight. The words land in the
 session's input through the same path as **Paste** and are never submitted:
 newlines and control characters become spaces, and you press Enter yourself. A
 tap to stop keeps the last word, which usually arrives just after the tap; Esc,

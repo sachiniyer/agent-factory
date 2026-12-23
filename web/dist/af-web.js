@@ -8392,6 +8392,12 @@ var VoiceInput = class {
     if (this.target && this.target !== target) this.abort();
     for (const listener of this.listeners) listener();
   }
+  /** Something now covers the terminal or hides the button (a dialog, a
+   *  sheet, the phone drawer): a microphone never stays on out of sight. The
+   *  privacy notice that start() itself opens is the one exception. */
+  covered() {
+    if (this.current !== "idle" && !this.closePrompt) this.abort();
+  }
   /** Its terminal closed or disconnected. */
   release(target) {
     if (this.target === target) this.abort();
@@ -8458,6 +8464,13 @@ function voiceInput() {
   });
   if (typeof window === "undefined" || typeof document === "undefined") return voice;
   window.addEventListener("pagehide", () => voice.abort());
+  const dialogs = typeof MutationObserver === "undefined" ? null : new MutationObserver(() => {
+    if (document.querySelector('[aria-modal="true"]')) voice.covered();
+  });
+  voice.subscribe(() => {
+    if (voice.state() === "idle") dialogs?.disconnect();
+    else dialogs?.observe(document.body, { childList: true, subtree: true });
+  });
   document.addEventListener("visibilitychange", () => {
     if (document.hidden) voice.abort();
   });
@@ -21087,6 +21100,7 @@ var AppShell = class {
       return;
     }
     this.navOpen = open;
+    if (open) voiceInput().covered();
     this.el.classList.toggle("af-nav-open", open);
     this.navToggle.setAttribute("aria-expanded", open ? "true" : "false");
     this.actions.layoutChanged();
@@ -23808,6 +23822,7 @@ function switchView(view) {
   clearTabError();
   if (view !== "sessions") {
     splitView.blur();
+    voiceInput().abort();
   }
   store.set({ view, focus: "rail" });
   if (view === "tasks") {

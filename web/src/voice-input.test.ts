@@ -553,3 +553,23 @@ test("once recognition has worked here, two quick empty ends are a passing cause
   voice.toggle(t);
   assert.deepEqual(t.sheets, [], "the next tap listens again");
 });
+
+test("covered: a dialog, sheet or drawer over the terminal stops listening; the privacy notice does not", async () => {
+  const { voice, target, recognisers } = rig();
+  const t = target();
+  await voice.start(t);
+  voice.covered();
+  assert.equal(voice.state(), "idle");
+  recognisers[0].say("behind the dialog");
+  assert.deepEqual(t.pasted, [], "nothing typed while covered");
+  voice.covered();
+  assert.equal(voice.state(), "idle", "idle stays idle");
+
+  const asking = rig({ remembered: false });
+  const host = (asking.voice as unknown as { host: SpeechHost }).host;
+  // The notice opens through the same overlay funnel, which calls covered().
+  host.confirmPrivacy = () => { asking.voice.covered(); return new Promise(() => {}); };
+  void asking.voice.start(asking.target());
+  await Promise.resolve();
+  assert.equal(asking.voice.state(), "starting", "its own notice does not stop it");
+});

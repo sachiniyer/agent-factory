@@ -214,3 +214,35 @@ test("#8736 desktop: the voice button shows only in the Sessions view", async ({
     await done();
   }
 });
+
+// A microphone never stays on out of sight: leaving Sessions, or a dialog over
+// the terminal, stops listening, and nothing said afterwards is typed.
+test("#8736 desktop: switching to Tasks or Config, or opening a dialog, stops listening", async ({ browser, request }) => {
+  const { page, stream, mic, done } = await setup(browser, request, "works", { phone: false, dark: false });
+  try {
+    await mic.click();
+    await page.getByRole("dialog", { name: "Voice input" }).getByRole("button", { name: "Continue" }).click();
+    await expect(mic).toHaveAttribute("data-state", "listening");
+    const before = stream().length;
+    await page.getByRole("tab", { name: "Tasks", exact: true }).click();
+    await expect(page.locator(".af-term-voice")).toHaveAttribute("data-state", "idle");
+    await say(page, "said on tasks");
+    await page.getByRole("tab", { name: "Config", exact: true }).click();
+    await expect(page.locator(".af-term-voice")).toHaveAttribute("data-state", "idle");
+    await say(page, "said on config");
+    await page.waitForTimeout(200);
+    expect(stream().slice(before), "nothing typed out of sight").toBe("");
+
+    await page.getByRole("tab", { name: "Sessions", exact: true }).click();
+    await mic.click();
+    await expect(mic).toHaveAttribute("data-state", "listening");
+    await page.getByRole("button", { name: "Keys" }).click();
+    await expect(page.locator('[aria-modal="true"]').first()).toBeVisible();
+    await expect(page.locator(".af-term-voice")).toHaveAttribute("data-state", "idle");
+    await say(page, "said behind a dialog");
+    await page.waitForTimeout(200);
+    expect(stream().slice(before), "nothing typed behind a dialog").toBe("");
+  } finally {
+    await done();
+  }
+});

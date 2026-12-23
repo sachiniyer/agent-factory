@@ -24,7 +24,7 @@ import { icon } from "./icon.js";
 import { connectionInput, connectionNotice, connectionWords, isDown } from "./connection.js";
 import type { KeyboardFocus, View } from "./nav.js";
 import { h } from "./dom.js";
-import type { VoiceTarget } from "./voice-input.js";
+import { voiceInput, type VoiceTarget } from "./voice-input.js";
 import { isSessionFirst, sessionFirstComposition, appbarControls, viewNavigation, terminalChrome, applyTerminalTitle, applyTerminalPlacement, actionsDisclosure, placeMenu } from "./components.js";
 import { type DragPayload, type TabDropResult, resolveDragTab, TAB_DND_MIME } from "./layout.js";
 import {
@@ -1580,6 +1580,8 @@ export class AppShell {
       return;
     }
     this.navOpen = open;
+    // The drawer covers the terminal and the phone app bar's button (#8736).
+    if (open) voiceInput().covered();
     this.el.classList.toggle("af-nav-open", open);
     this.navToggle.setAttribute("aria-expanded", open ? "true" : "false");
     // The drawer overlays the pane, so its transition need not change the host's
