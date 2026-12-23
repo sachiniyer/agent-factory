@@ -466,3 +466,40 @@ func TestLocalSessionPrereqsAtResolvesRelativeOverrideInWorkdir(t *testing.T) {
 	require.NoError(t, LocalSessionPrereqsAt(cfg, "claude", dir))
 	require.Error(t, LocalSessionPrereqsAt(cfg, "claude", t.TempDir()), "a directory without bin/claude must be refused")
 }
+
+// TestMissingProgramErrorNamesInstalledAgents pins #6404/#6427: a create whose
+// agent is not installed says which supported agents are, and how to pick one,
+// without switching anything — and says so plainly when none is.
+func TestMissingProgramErrorNamesInstalledAgents(t *testing.T) {
+	bin := t.TempDir()
+	t.Setenv("PATH", bin)
+	cfg := &config.Config{}
+
+	_, cause := CheckProgram(cfg, tmux.ProgramClaude)
+	require.Error(t, cause)
+	require.True(t, ProgramNotFound(cfg, tmux.ProgramClaude, ""))
+	msg := MissingProgramError(cfg, tmux.ProgramClaude, "", cause).Error()
+	require.Contains(t, msg, "Claude Code is not installed or not on PATH")
+	require.Contains(t, msg, "no other supported agent ("+tmux.SupportedProgramsString()+") was found")
+
+	for _, name := range []string{"codex", "devin"} {
+		require.NoError(t, os.WriteFile(filepath.Join(bin, name), []byte("#!/bin/sh\n"), 0o755))
+	}
+	require.False(t, ProgramNotFound(cfg, tmux.ProgramCodex, ""))
+	msg = MissingProgramError(cfg, tmux.ProgramClaude, "", cause).Error()
+	require.Contains(t, msg, "Installed: codex, devin.")
+	require.Contains(t, msg, "af config set default_program codex")
+	require.Less(t, strings.Index(msg, "Installed:"), strings.Index(msg, "Details:"),
+		"the alternatives must come before the details a banner truncates")
+
+	// An override counts by the same check a create runs: a wrapper that exists
+	// makes its agent installed, one that does not takes it away.
+	require.NoError(t, os.WriteFile(filepath.Join(bin, "my-gemini"), []byte("#!/bin/sh\n"), 0o755))
+	cfg.ProgramOverrides = map[string]string{tmux.ProgramGemini: "my-gemini --yolo", tmux.ProgramDevin: "absent-devin"}
+	require.Contains(t, MissingProgramError(cfg, tmux.ProgramClaude, "", cause).Error(), "Installed: codex, gemini.")
+
+	// A failure that is not "absent" is not dressed up as a missing install.
+	notExec := filepath.Join(bin, "aider")
+	require.NoError(t, os.WriteFile(notExec, []byte("#!/bin/sh\n"), 0o644))
+	require.False(t, ProgramNotFound(cfg, tmux.ProgramAider, ""))
+}

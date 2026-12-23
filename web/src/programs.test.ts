@@ -165,3 +165,14 @@ test("handoffAgentChoices with an unknown current agent excludes nothing and kee
 
   assert.deepEqual(choices.map((c) => c.value), ["claude", "codex"], "an empty current agent drops nothing");
 });
+
+// #6427: the daemon marks agents it found no executable for. The picker labels
+// them and still offers them — a mark, never a block.
+test("a program the daemon found missing is marked, and still offered", () => {
+  const cat = catalog({ programs: [{ name: "claude", not_found: true }, { name: "codex" }] });
+  const choices = programChoices(cat);
+
+  assert.deepEqual(choices.map((c) => c.label), ["Repo default (claude · not on PATH)", "claude (not on PATH)", "codex"]);
+  assert.deepEqual(choices.map((c) => c.value), [PROGRAM_REPO_DEFAULT, "claude", "codex"], "values stay the bare names");
+  assert.deepEqual(handoffAgentChoices(cat, "codex").map((c) => c.label), ["claude (not on PATH)"]);
+});
