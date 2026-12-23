@@ -497,6 +497,13 @@ user's real home and mounts it only if it exists, so:
         host value does. A forwarded spelling also sets its case twin
         (`HTTPS_PROXY` ↔ `https_proxy`) to the operator's value for af's
         own git, so an image twin cannot outrank it.
+      - A value set with `docker.run_args -e` (a proxy, a token, a
+        trace or library variable) no longer reaches the agent-server's
+        own fetch and archive push either, matching the provisioning
+        clone: a repository can choose `run_args`, so only a
+        `session_env_passthrough` forward with a host value counts. Set
+        a proxy for af's git that way, not through `run_args`. The
+        agent's panes still see the `run_args` value.
 
       The agent's panes still receive the image's environment
       verbatim. The scripts
