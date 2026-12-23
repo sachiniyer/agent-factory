@@ -47,32 +47,45 @@ step() {
 }
 
 # #4017/#4054: the model of tab deletion must require dialog consent. Keep the
-# real wait/count helpers; replace only terminal I/O and focus setup.
+# real wait/count helpers; replace only terminal I/O and focus setup. The stub
+# screen draws the consent the way af does: an opaque modal that blanks every
+# row it spans, rail included (#5297), so no tab row shows while it is up.
 # shellcheck disable=SC2317
 _expect_tab_delete_consent() {
     local AF_DRIVER_TIMEOUT=1 AF_DRIVER_POLL=0.02
     (
-        local tabs=3 dialog=0 confirms=0 show_dialog=1 output
+        local tabs=3 dialog=0 confirms=0 escapes=0 show_dialog=1 y_closes=1 output
         af_ensure_nav() { :; }
         af_focus_tree() { :; }
-        _af_tab_count() { printf '%s\n' "$tabs"; }
         af_capture() {
+            local i
+            printf '%s\n' ' Agent Factory' ' ▼ Sessions (1)' '  ▾  stub               ●'
             if [ "$dialog" -eq 1 ]; then
-                printf '%s\n' 'Delete tab "shell" from session "stub"?' '[y] Yes · [n] No'
+                printf '%s\n' \
+'                        ╭──────────────────────────────────────────────────╮' \
+'                        │  Delete tab "shell" from session "stub"?         │' \
+'                        │  y/enter confirm · n/esc cancel                  │' \
+'                        ╰──────────────────────────────────────────────────╯'
             else
-                printf '%s\n' 'Sessions · no deletion dialog'
+                for ((i = 1; i < tabs; i++)); do printf '    ├ %d tab-%d\n' "$i" "$i"; done
+                printf '    └ %d tab-%d\n' "$tabs" "$tabs"
             fi
+            printf '%s\n' '    n new · t new tab · w del tab · ? help · q quit'
         }
         af_send() {
             case "$1" in
-                w) dialog="$show_dialog" ;;
+                w) [ "$dialog" -eq 1 ] || dialog="$show_dialog" ;;
                 n) dialog=0 ;;
+                Escape) escapes=$((escapes + 1)); dialog=0 ;;
                 y)
                     confirms=$((confirms + 1))
                     [ "$dialog" -eq 1 ] || { _af_fail 'confirmed before the dialog appeared'; return 1; }
+                    [ "$y_closes" -eq 1 ] || return 0
                     tabs=$((tabs - 1)); dialog=0 ;;
             esac
         }
+        output="$(mktemp)"
+        trap 'rm -f "$output"' EXIT
         af_send w
         if [ "$tabs" -ne 3 ] || [ "$dialog" -ne 1 ]; then
             _af_fail 'bare w must open consent without reducing the tab count'; return 1
@@ -82,13 +95,30 @@ _expect_tab_delete_consent() {
         if [ "$tabs" -ne 2 ] || [ "$confirms" -ne 1 ]; then
             _af_fail 'af_close_tab must confirm once before the tab count drops'; return 1
         fi
-        show_dialog=0
-        output="$(mktemp)"
-        trap 'rm -f "$output"' EXIT
+        # #8636: a consent already pending on entry hides the tab rows, so a
+        # baseline counted under it read 0 and the real deletion could never
+        # fall below it. It must be cancelled, then the delete run as usual.
+        af_send w
+        if ! af_close_tab >"$output" 2>&1; then
+            cat "$output" >&2
+            _af_fail '#8636: a consent pending on entry must not fail af_close_tab'; return 1
+        fi
+        if [ "$tabs" -ne 1 ] || [ "$confirms" -ne 2 ] || [ "$escapes" -ne 1 ]; then
+            _af_fail "#8636: expected the pending consent cancelled and one delete (tabs=$tabs confirms=$confirms escapes=$escapes)"
+            return 1
+        fi
+        # A frame still showing the dialog after y reads no tab rows at all; it
+        # must not stand in for the deletion.
+        tabs=3 y_closes=0
+        if af_close_tab >"$output" 2>&1; then
+            _af_fail 'a dialog still up after y must not count as the tab deleted'; return 1
+        fi
+        af_send Escape
+        tabs=2 y_closes=1 show_dialog=0
         if af_close_tab >"$output" 2>&1; then
             _af_fail 'missing deletion dialog must fail'; return 1
         fi
-        if [ "$confirms" -ne 1 ] || [ "$tabs" -ne 2 ]; then
+        if [ "$confirms" -ne 3 ] || [ "$tabs" -ne 2 ]; then
             _af_fail 'missing dialog must never send consent or delete a tab'; return 1
         fi
         grep -q 'delete-tab confirmation did not appear' "$output" || {
@@ -96,6 +126,78 @@ _expect_tab_delete_consent() {
             _af_fail 'missing dialog must name the failed confirmation guard'; return 1
         }
     )
+}
+
+# #8635: af_send_to_pane must type its text VERBATIM. It used to prefix every
+# line with a `: "AF…";` delivery marker, which inside a heredoc is body text:
+# the closing EOF arrived as `: "AF…"; EOF` and the heredoc never ended. The
+# stub records exactly what reached the pane and echoes it back, as a terminal
+# does, so the best-effort echo sync still has something to find.
+# shellcheck disable=SC2317,SC2016
+_expect_send_to_pane_verbatim() {
+    local AF_DRIVER_POLL=0.02
+    (
+        local probe line want
+        probe="$(mktemp -d)"
+        trap 'rm -rf "$probe"' EXIT
+        : >"$probe/typed"
+        af_send_literal() { printf '%s' "$1" >>"$probe/typed"; }
+        af_send() { [ "$1" != Enter ] || printf '\n' >>"$probe/typed"; }
+        af_capture() { cat "$probe/typed"; }
+        for line in "cat <<'EOF' | bash" 'echo HEREDOC_$((8000+635))' 'EOF'; do
+            af_send_to_pane "$line" 2>/dev/null || return 1
+        done
+        want="$(printf '%s\n' "cat <<'EOF' | bash" 'echo HEREDOC_$((8000+635))' 'EOF')"
+        if [ "$(cat "$probe/typed")" != "$want" ]; then
+            _af_log 'the pane received:'
+            cat "$probe/typed" >&2
+            _af_fail '#8635: af_send_to_pane must type each line verbatim'; return 1
+        fi
+    )
+}
+
+# _expect_pane_heredoc_runs — the live half of #8635: a heredoc typed line by
+# line through af_send_to_pane must close and run. HEREDOC_8635 is computed by
+# the heredoc's body, so only the command's output can show it; before the fix
+# the pane sat at `>` with every later line swallowed as body text.
+# shellcheck disable=SC2317,SC2016
+_expect_pane_heredoc_runs() {
+    af_send_to_pane "cat <<'EOF' | bash" || return 1
+    af_send_to_pane 'echo HEREDOC_$((8000+635))' || return 1
+    af_send_to_pane 'EOF' || return 1
+    af_wait_for 'HEREDOC_8635([^0-9]|$)' 10 'heredoc closed and ran (#8635)'
+}
+
+# _expect_close_tab_over_pending_consent — the live half of #8636. At 14 rows
+# the consent dialog spans the rail's tab rows, so with a stray `w` pending the
+# old af_close_tab counted 0 tabs as its baseline and false-failed a deletion
+# that happened. Precondition: the selected session has a deletable tab.
+# shellcheck disable=SC2317
+_expect_close_tab_over_pending_consent() {
+    local saved_cols="$AF_DRIVER_COLS" saved_rows="$AF_DRIVER_ROWS" rc=0 before
+    af_resize 100 14 || return 1
+    af_ensure_nav
+    af_focus_tree || rc=1
+    before="$(_af_tab_count)"
+    if [ "$rc" -eq 0 ]; then
+        af_send w
+        _af_wait_for_screen_state _af_dialog_frame_present 1 "$AF_DRIVER_TIMEOUT" \
+            'the stray consent dialog' || rc=1
+    fi
+    if [ "$rc" -eq 0 ] && [ "$(_af_tab_count)" -ge "$before" ]; then
+        _af_fail "#8636 premise not met: the dialog hides no tab row ($before visible), so this step proves nothing"
+        af_capture >&2
+        rc=1
+    fi
+    if [ "$rc" -eq 0 ]; then
+        af_close_tab || rc=1
+    fi
+    if [ "$rc" -eq 0 ] && [ "$(_af_tab_count)" -ne $((before - 1)) ]; then
+        _af_fail "expected $((before - 1)) tab rows after the delete, saw $(_af_tab_count)"
+        rc=1
+    fi
+    af_resize "$saved_cols" "$saved_rows" || return 1
+    return "$rc"
 }
 
 # --- #6750 regression: a close helper may report "closed" only on positive ---
@@ -550,8 +652,8 @@ _expect_wrapped_send_no_timeout() {
     return "$rc"
 }
 
-# _expect_wrapped_marker_recognized — regression proof for #1994. When
-# af_send_to_pane's short delivery marker wraps INSIDE the framed pane, the
+# _expect_wrapped_marker_recognized — regression proof for #1994. When pane
+# echo (then af_send_to_pane's delivery marker) wraps INSIDE the framed pane, the
 # wrap-tolerant matcher must still recognize it instead of burning the full 8s
 # false timeout. Driven against a stubbed capture (no live TUI) that reproduces
 # the exact failing shape: the marker AF32561AE1 is split across two rows AND the
@@ -1273,13 +1375,7 @@ _expect_cycle_w_closes_viewed() {
     # Keep pane focus: af_close_tab would focus the tree and change this target.
     af_send w || return 1                  # asks about the VIEWED tab (#1884)
     _af_confirm_tab_delete || return 1
-    local deadline; deadline=$(( $(_af_now) + AF_DRIVER_TIMEOUT ))
-    while [ "$(_af_tab_count)" -ge "$before" ]; do
-        if [ "$(_af_now)" -ge "$deadline" ]; then
-            _af_fail "w did not close a tab (still $before)"; return 1
-        fi
-        sleep "$AF_DRIVER_POLL"
-    done
+    _af_wait_tab_deleted "$before" || return 1
 
     # Reopen a pane and land on tab 2: it must now be shell-2 (its marker), proof
     # that confirmed w deleted the VIEWED shell tab and left shell-2 alive.
@@ -1904,6 +2000,7 @@ SELFTEST_BASE_ROWS="$AF_DRIVER_ROWS"
 # Start from a clean slate so the run is deterministic even in a reused
 # container (scoped to the sandbox; fails closed on a non-sandbox home).
 step "tab deletion requires confirmation (#4017/#4054)" _expect_tab_delete_consent
+step "af_send_to_pane types each line verbatim (#8635)" _expect_send_to_pane_verbatim
 step "config close returns only on proof the editor is gone (#6750)" _expect_close_config_really_closes
 step "literal plus (#4037)" _expect_regex_escape_literal 'a+b' 'ab'
 step "literal dot (#4037)" _expect_regex_escape_literal 'x.y' 'xay'
@@ -2684,6 +2781,7 @@ step "recognize a delivery marker split by a pane wrap (#1994)" _expect_wrapped_
 step "type a command into the pane"                         af_send_to_pane 'echo SELFTEST_$((6*7))'
 step "assert the pane RAN it (computed marker, not input echo)" \
     af_wait_for 'SELFTEST_42([^0-9]|$)' 10 'computed pane output'
+step "a heredoc typed line by line closes and runs (#8635)"  _expect_pane_heredoc_runs
 step "exit interactive mode"                                af_exit_interactive
 
 step "attach full-screen"                                   af_attach
@@ -2755,6 +2853,12 @@ step "a committed pane on an idle alternate-screen tab renders it (#7037)" _expe
 # Same 'cycle' instance; the previewing pane it opens from is the one above.
 step "a pane opened on a finished one-shot tab shows its output and the dead marker (#7061)" _expect_dead_tab_pane_renders
 step "a dead shell tab reads dead everywhere and Enter refuses with the respawn hint (#7944)" _expect_dead_shell_tab_renders
+
+# --- #8636: af_close_tab with a delete-tab consent already pending ---
+step "consent: create a two-tab instance"                   af_new_instance consent
+step "consent: select it"                                   af_select consent
+step "consent: add a shell tab (t)"                         af_new_tab
+step "af_close_tab over a pending consent deletes the tab (#8636)" _expect_close_tab_over_pending_consent
 
 # --- #7485 regression: the rail ellipsizes a title past its cell ---
 # The rail gives a title avail = clamp(⌊cols·25%⌋,22,36) − 9 cells and draws
