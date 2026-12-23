@@ -3166,10 +3166,25 @@ agent in the same workspace and resolves the new agent's program on its own host
 A cross-agent --to on an account-scoped sandbox session, and any handoff on
 docker or hook sessions, cannot be handed off yet.
 
+--backend hook moves a local session to a provision_cmd hook sandbox, keeping
+its title, mailbox, parent, account and branch. It changes one thing, so it
+cannot be combined with --to or --account. The agent must be idle; it is
+stopped, and it starts fresh in the sandbox with a brief (--brief, or the
+session's stored prompt), because its conversation does not move yet.
+Committed work and uncommitted and untracked files move and are verified on
+arrival; files git ignores (.env, node_modules) do not. The old local worktree
+is kept, moved aside under <worktree root>/.af-moved/ and detached, and the
+output's left_behind names it. A move takes minutes. If it fails, the session
+goes on where it was. If the sandbox cannot be confirmed gone after a failure,
+the move is held: no agent runs until a retry confirms it gone, and
+'af sessions kill' still works. Moving back to local is not available yet.
+See docs/backends.md for the limits.
+
 Examples:
   af sessions handoff fix-auth --account personal
   af sessions handoff fix-auth --to claude
   af sessions handoff fix-auth --to gemini --brief "finish the retry test, skip the docs"
+  af sessions handoff fix-auth --backend hook
 
 ```
 af sessions handoff <title> [flags]
@@ -3180,6 +3195,7 @@ af sessions handoff <title> [flags]
 | Flag | Type | Description |
 |------|------|-------------|
 | `--account` | `string` | Registered target account; omit --to to keep the same agent |
+| `--backend` | `string` | Move the session to another backend: hook (a provision_cmd sandbox); not with --to or --account |
 | `--brief` | `string` | Mission for the incoming agent, replacing the session's stored prompt |
 | `--to` | `string` | Agent to hand the session off to (one of claude, codex, aider, gemini, amp, opencode, devin) |
 
