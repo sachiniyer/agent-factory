@@ -65,6 +65,19 @@ type watchDeps struct {
 	sleep    func(time.Duration)
 }
 
+// unreachableDetail reports a confirmed outage (#8672), which stops both forms
+// of the watch: no answer can come until the agent-server answers again, and
+// its last-known status cannot be confirmed. A blip the daemon has not
+// confirmed keeps waiting.
+func unreachableDetail(d session.InstanceData) (string, bool) {
+	u := d.Unreachable
+	if u == nil || d.UnreachableConfirmedAt.IsZero() {
+		return "", false
+	}
+	return fmt.Sprintf("its agent-server has not answered since %s (%s); its last-known status, %s, cannot be confirmed",
+		u.Since.UTC().Format(time.RFC3339), u.Error, session.LivenessName(d.Liveness)), true
+}
+
 // watchForReady polls until the session reaches a ready-for-review state,
 // reaches a terminal state, disappears, or the timeout elapses. On success it
 // returns the final snapshot and a nil error; every other outcome returns a
@@ -87,12 +100,8 @@ func watchForReady(d watchDeps, title string) (*session.InstanceData, error) {
 		}
 		seen = true
 
-		// A confirmed outage (#8672) stops the watch: no answer can come until the
-		// agent-server answers again, and its last-known status cannot be
-		// confirmed. A blip the daemon has not confirmed keeps waiting.
-		if u := data.Unreachable; u != nil && !data.UnreachableConfirmedAt.IsZero() {
-			return data, fmt.Errorf("session %q is unreachable: its agent-server has not answered since %s (%s); its last-known status, %s, cannot be confirmed",
-				title, u.Since.UTC().Format(time.RFC3339), u.Error, session.LivenessName(data.Liveness))
+		if detail, ok := unreachableDetail(*data); ok {
+			return data, fmt.Errorf("session %q is unreachable: %s", title, detail)
 		}
 
 		outcome, reason := classifyWatch(data)
@@ -288,7 +297,9 @@ archived sessions, which are inert by construction and cannot change on their ow
 
 Each reported session carries a reason a driver can act on: idle, usage-limited
 (af resumes it automatically — do not prompt it), lost, dead, archived, killed,
-gone, or unknown. "idle" covers both "finished its work" and "waiting on input":
+gone, unreachable (af confirmed an outage, on the same condition that ends the
+single-title form; reported again only after the session answers and stops
+anew), or unknown. "idle" covers both "finished its work" and "waiting on input":
 af records both as the same state and does not distinguish them, so neither does
 this. A session af cannot classify reports "unknown" and is never reported as
 idle, because an idle report tells a driver to act.`,

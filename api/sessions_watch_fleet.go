@@ -65,6 +65,10 @@ const (
 	// Distinct from `killed`, which is a state the record still reports; this is the
 	// record itself disappearing.
 	watchStopGone watchStopReason = "gone"
+	// watchStopUnreachable: af confirmed an outage (#8672): the agent-server
+	// stopped answering past the daemon's retries, so its last-known liveness
+	// cannot be confirmed and it cannot report idle until it answers again.
+	watchStopUnreachable watchStopReason = "unreachable"
 	// watchStopUnknown: af cannot determine the state.
 	//
 	// Never silently mapped to idle, and that is the whole point of having it. An
@@ -107,6 +111,11 @@ func classifyWatchStop(d session.InstanceData) (watchStopReason, string) {
 	// is already happening.
 	if d.UserKilled {
 		return watchStopKilled, "killed; its teardown may still be running"
+	}
+	// A confirmed outage outranks every other axis, as in the single-title form:
+	// whatever the row last showed cannot be confirmed while it goes unanswered.
+	if detail, ok := unreachableDetail(d); ok {
+		return watchStopUnreachable, detail
 	}
 	// A pending account swap is a durable replacement transaction whose mission
 	// delivery may not have settled, and it reaches the watch path populated
