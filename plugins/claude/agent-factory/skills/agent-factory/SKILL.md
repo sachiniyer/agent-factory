@@ -21,6 +21,7 @@ Sessions (one agent per isolated worktree):
   af sessions attention --self [--reason <text>]        Tell the user you need them (a blinking dot on your row in the web UI); clears when they reply
   af sessions handoff <title> [--to <agent>] [--account <name>]  Continue under another agent, account, or both
   af sessions handoff <title> --backend hook           Move an idle local session to a provision_cmd sandbox (claude/codex conversation carried, takes minutes)
+  af sessions handoff <title> --backend local          Move an idle hook session back to a local worktree (conversation installed or saved; --discard-ignored drops ignored files)
   af sessions retry-limit <title>                      Retry a usage-limit resume or an inspected, unconfirmed handoff
   af sessions retry-limit <title> --delivered           Mark an inspected handoff mission delivered (no resend); only after confirming it landed
   af sessions restore <title>                          Restore an archived, lost, or dead session

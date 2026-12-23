@@ -51,26 +51,25 @@ const MoveCallBudget = 20 * time.Minute
 // moveAdmissionTimeout bounds the dry snapshot probe at admission.
 const moveAdmissionTimeout = 2 * time.Minute
 
-// MoveSessionBackend moves a session to another backend, keeping its row (#8656).
-// Only local → provision_cmd hook exists yet; the move itself is move.Run over
-// hookMoveSteps.
+// MoveSessionBackend moves a session to another backend, keeping its row
+// (#8656): local → provision_cmd hook, or back. The move itself is move.Run
+// over the steps that face that way.
 func (m *Manager) MoveSessionBackend(req HandoffSessionRequest) (HandoffSessionResponse, error) {
 	target := strings.TrimSpace(req.Backend)
 	switch {
-	case target == "local":
-		return HandoffSessionResponse{}, fmt.Errorf("moving a hook session back to local is not available yet (#8656); only --backend hook is")
 	case moveBackendTargets[target] == "":
-		return HandoffSessionResponse{}, fmt.Errorf("unknown backend %q: --backend must be hook", req.Backend)
+		return HandoffSessionResponse{}, fmt.Errorf("unknown backend %q: --backend must be hook or local", req.Backend)
 	case strings.TrimSpace(req.To) != "" || strings.TrimSpace(req.Account) != "":
 		return HandoffSessionResponse{}, fmt.Errorf("--backend cannot be combined with --to or --account: a handoff changes one thing at a time")
+	case req.DiscardIgnored && target != "local":
+		return HandoffSessionResponse{}, fmt.Errorf("--discard-ignored applies only to --backend local: a move to a hook sandbox keeps ignored files in the local worktree")
 	}
-	return m.runBackendMove(req, target, false)
+	return m.runBackendMove(req, target, req.DiscardIgnored)
 }
 
 // runBackendMove moves the session to target ("hook" or "local") under its
-// locks, through move.Run over the steps that face that way. A move back to
-// local (#8656 PR 5a) is not reachable from a client until its conversation
-// can come back too (PR 6); discardIgnored is its --discard-ignored.
+// locks, through move.Run over the steps that face that way; discardIgnored is
+// a move back's --discard-ignored.
 func (m *Manager) runBackendMove(req HandoffSessionRequest, target string, discardIgnored bool) (HandoffSessionResponse, error) {
 	instance, repoID, title, _, _, err := m.resolveActionSession(req.ID, req.Title, req.RepoID)
 	if err != nil {
@@ -247,7 +246,11 @@ func (m *Manager) moveAdmission(instance *session.Instance, key, toType string, 
 	if len(refusals) == 0 {
 		return facts, nil
 	}
-	return facts, fmt.Errorf("session %q cannot move to %s: %s", instance.Title, where, strings.Join(refusals, "; "))
+	if len(refusals) == 1 {
+		return facts, fmt.Errorf("session %q cannot move to %s: %s", instance.Title, where, refusals[0])
+	}
+	// Every reason at once, one per line, so all can be fixed before a retry.
+	return facts, fmt.Errorf("session %q cannot move to %s, for %d reasons:\n- %s", instance.Title, where, len(refusals), strings.Join(refusals, "\n- "))
 }
 
 // backendName is the --backend spelling of a row's backend type.

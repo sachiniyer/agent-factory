@@ -3193,7 +3193,21 @@ goes on where it was. If the sandbox cannot be confirmed gone after a failure,
 the move is held: no agent runs until a retry confirms it gone, and
 'af sessions kill' still works; a held move exits non-zero. Ctrl-C while it
 waits stops only the waiting: the move goes on in the daemon, and
-'af sessions get' shows where it is. Moving back to local is not available yet.
+'af sessions get' shows where it is.
+
+--backend local moves a hook sandbox session back to a local worktree, on the
+same branch. Its committed work fast-forwards the local branch (a branch that
+has diverged, or is checked out elsewhere, is refused), and its uncommitted and
+untracked files are verified in the new worktree before the local setup hooks
+run on them. The conversation comes back too: installed in the local store, or,
+when the local copy is longer or differs, saved under
+<af home>/moved-conversations/<session id>/ and named in
+conversation.carry_failure, with the agent starting fresh. A conversation that
+can do neither refuses or rolls back the move, so the sandbox is deleted only
+once its conversation is here. Only claude and codex conversations come back;
+other agents are refused. Files the sandbox's git ignores refuse the move,
+listed, unless --discard-ignored leaves them to be deleted with the sandbox
+(left_behind names them).
 See docs/backends.md for the limits.
 
 Examples:
@@ -3201,6 +3215,7 @@ Examples:
   af sessions handoff fix-auth --to claude
   af sessions handoff fix-auth --to gemini --brief "finish the retry test, skip the docs"
   af sessions handoff fix-auth --backend hook
+  af sessions handoff fix-auth --backend local --discard-ignored
 
 ```
 af sessions handoff <title> [flags]
@@ -3211,8 +3226,9 @@ af sessions handoff <title> [flags]
 | Flag | Type | Description |
 |------|------|-------------|
 | `--account` | `string` | Registered target account; omit --to to keep the same agent |
-| `--backend` | `string` | Move the session to another backend: hook (a provision_cmd sandbox); not with --to or --account |
+| `--backend` | `string` | Move the session to another backend: hook (a provision_cmd sandbox) or local (back from one); not with --to or --account |
 | `--brief` | `string` | Mission for the incoming agent, replacing the session's stored prompt |
+| `--discard-ignored` |  | With --backend local: leave the sandbox's git-ignored files to be deleted with it instead of refusing the move |
 | `--to` | `string` | Agent to hand the session off to (one of claude, codex, aider, gemini, amp, opencode, devin) |
 
 **Global flags**

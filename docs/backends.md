@@ -1674,8 +1674,7 @@ it keeps working. A repo whose hook uses `launch_cmd` is refused.
   and waits for the result. Ctrl-C stops only the waiting: the move goes on in
   the daemon, and `af sessions get` shows it. A daemon restart in the middle finishes or rolls
   back the move from its durable record.
-- **Moving back to local is not available yet** (`--backend local` is refused).
-  A sandbox running an older af will need an upgrade before it can move back.
+- **Moving back** is `--backend local`; see the next section.
 - **Older daemon:** a daemon that predates moves refuses with "upgrade af and
   restart the daemon"; nothing is changed.
 
@@ -1685,6 +1684,79 @@ it keeps working. A repo whose hook uses `launch_cmd` is refused.
 > nothing reaps it. The daemon log names that sandbox and the exact
 > `delete_cmd --name <slug>` that removes it when provisioning starts. An older
 > af never starts a second agent and never deletes the local worktree.
+
+## Moving a hook session back to local
+
+```bash
+af sessions handoff <title> --backend local [--discard-ignored] [--brief "<mission>"]
+```
+
+This moves a session running in a `provision_cmd` hook sandbox back to a local
+worktree, keeping its row as the move there does. It works for any hook
+session, whether it was moved there or created there. A sandbox whose af
+predates moving back is refused with "upgrade the sandbox's af".
+
+- **The agent must be idle**, as for a move there. af stops it in the sandbox,
+  confirms the stop, and keeps the sandbox's agent-server serving until the
+  move is done.
+- **What comes back.** The sandbox's committed work fast-forwards the local
+  branch; a local branch with commits the sandbox lacks, a branch that has
+  diverged, and a branch checked out in another worktree are refused, naming
+  both tips or the worktree. The sandbox's uncommitted and untracked files are
+  laid over a new local worktree and verified by tree hash before anything
+  else runs there. **Then the repository's local setup hooks run on what the
+  sandbox produced**, as they would for a branch you pull.
+- **Files git ignores refuse the move**, listed (whole ignored directories as
+  one line), because the sandbox and everything in it is deleted after the
+  move. `--discard-ignored` leaves them to be deleted with it; the output's
+  `left_behind` lists them. Stashes and extra branches in the sandbox refuse
+  the move too: push or drop them first.
+- **The conversation comes back.** Only claude and codex conversations can;
+  any other agent is refused, naming it. af asks the sandbox's agent-server for
+  the conversation af recorded for the session, after the stop, and accepts
+  only the files that conversation's own paths name. If af recorded no
+  conversation, the sandbox must confirm it holds none for this workspace;
+  otherwise the move is refused, naming what it found. The transcript is then:
+  - **installed** in the local store, when the local store has no copy or an
+    older one (an exact prefix of the sandbox's, as after a round trip), and
+    the local agent resumes it;
+  - **saved** in `<af home>/moved-conversations/<session id>/<time>-<random>/`
+    (mode 0700) when the local copy is longer, differs, or (codex) is filed
+    under another date, or when installing it fails. The agent then starts
+    fresh with a brief, and `conversation.carry_failure` says why and where the
+    copy is. af never removes a saved copy: delete the directory once you no
+    longer need it.
+
+  If the conversation can be neither installed nor saved, the move rolls back.
+  The sandbox is deleted only after the move commits, so its conversation is
+  always on this machine first.
+- **A failure leaves the session in the sandbox.** Until the commit, a failed
+  move removes the local worktree it made, puts the local branch back where it
+  was, stops the local agent if it started (confirmed by the pane's directory),
+  and relaunches the sandbox's agent. Only one agent ever runs.
+- **Refused up front**, all reasons at once, one per line: the conditions of a
+  move there that apply here, the sandbox's ignored files, stashes and extra
+  branches, work the sandbox could not verify, and a conversation that cannot
+  come back.
+
+Limits of the conversation's return:
+
+- **A rollback after the local agent started** can leave a local transcript
+  that the local agent added to. The next move back then finds the local copy
+  longer, so it saves the sandbox's conversation instead of installing it.
+- **A transcript open elsewhere.** af does not check whether a local process
+  (your own `codex resume <id>` in a terminal, say) has the transcript open.
+  Installing replaces the file, so such a process goes on writing to the old
+  copy, which is then gone. Close it before moving back.
+- **A symlinked `projects` directory** (`~/.claude/projects` itself a link):
+  af refuses to write through links below the store's root, so every move back
+  saves the conversation instead of installing it.
+
+> **Downgrade note.** Moving back is enabled one release after the release
+> that taught `af sessions kill` to refuse a move record it cannot settle. An
+> af from before both (v1.0.388 or older) holds a move back's record in
+> recovery but does not know it on kill: do not kill a session whose move is
+> held there; upgrade af first, then kill it.
 
 ### The move script (`move_cmd`)
 

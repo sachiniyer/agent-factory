@@ -27,10 +27,15 @@ type HandoffSessionRequest struct {
 	// more specific and more current than a prompt stored at create time.
 	Brief string `json:"brief"`
 	// Backend moves the session to another backend instead (#8656): "hook" (a
-	// provision_cmd sandbox). Only BackendMoveHandoffMethod honours it; every
-	// other handoff method refuses a request that sets it, so an older daemon
-	// can never drop it and run an ordinary handoff.
+	// provision_cmd sandbox) or "local" (back from one). Only
+	// BackendMoveHandoffMethod honours it; every other handoff method refuses a
+	// request that sets it, so an older daemon can never drop it and run an
+	// ordinary handoff.
 	Backend string `json:"backend,omitempty"`
+	// DiscardIgnored lets a move back to local leave the sandbox's ignored files
+	// behind, to be deleted with it; without it they refuse the move. Only a
+	// move to local honours it.
+	DiscardIgnored bool `json:"discard_ignored,omitempty"`
 }
 
 // AccountAwareHandoffMethod is the version-bound mutation endpoint used by
@@ -80,7 +85,7 @@ func (s *controlServer) HandoffSession(req HandoffSessionRequest, resp *HandoffS
 	if err := validateRPCRepoID(req.RepoID); err != nil {
 		return err
 	}
-	if strings.TrimSpace(req.Backend) != "" {
+	if strings.TrimSpace(req.Backend) != "" || req.DiscardIgnored {
 		return errBackendNeedsMoveMethod
 	}
 	result, err := s.manager.HandoffSession(req)

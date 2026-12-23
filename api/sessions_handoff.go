@@ -17,6 +17,7 @@ var (
 	sessionsHandoffBrief   string
 	sessionsHandoffAccount string
 	sessionsHandoffBackend string
+	sessionsHandoffDiscard bool
 )
 
 // handoffSessionViaDaemon is the daemon seam, matching the other session verbs
@@ -106,21 +107,36 @@ goes on where it was. If the sandbox cannot be confirmed gone after a failure,
 the move is held: no agent runs until a retry confirms it gone, and
 'af sessions kill' still works; a held move exits non-zero. Ctrl-C while it
 waits stops only the waiting: the move goes on in the daemon, and
-'af sessions get' shows where it is. Moving back to local is not available yet.
+'af sessions get' shows where it is.
+
+--backend local moves a hook sandbox session back to a local worktree, on the
+same branch. Its committed work fast-forwards the local branch (a branch that
+has diverged, or is checked out elsewhere, is refused), and its uncommitted and
+untracked files are verified in the new worktree before the local setup hooks
+run on them. The conversation comes back too: installed in the local store, or,
+when the local copy is longer or differs, saved under
+<af home>/moved-conversations/<session id>/ and named in
+conversation.carry_failure, with the agent starting fresh. A conversation that
+can do neither refuses or rolls back the move, so the sandbox is deleted only
+once its conversation is here. Only claude and codex conversations come back;
+other agents are refused. Files the sandbox's git ignores refuse the move,
+listed, unless --discard-ignored leaves them to be deleted with the sandbox
+(left_behind names them).
 See docs/backends.md for the limits.
 
 Examples:
   af sessions handoff fix-auth --account personal
   af sessions handoff fix-auth --to claude
   af sessions handoff fix-auth --to gemini --brief "finish the retry test, skip the docs"
-  af sessions handoff fix-auth --backend hook`,
+  af sessions handoff fix-auth --backend hook
+  af sessions handoff fix-auth --backend local --discard-ignored`,
 	Args: cobra.ExactArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
 		log.Initialize(false)
 		defer log.Close()
 
 		title := args[0]
-		if sessionsHandoffBackend != "" {
+		if sessionsHandoffBackend != "" || sessionsHandoffDiscard {
 			return handoffBackend(title)
 		}
 		if sessionsHandoffTo == "" && sessionsHandoffAccount == "" {
@@ -177,21 +193,28 @@ Examples:
 // which changes nothing else, so --to and --account are refused before the
 // daemon is asked.
 func handoffBackend(title string) error {
-	if sessionsHandoffTo != "" || sessionsHandoffAccount != "" {
+	target := sessionsHandoffBackend
+	switch {
+	case sessionsHandoffTo != "" || sessionsHandoffAccount != "":
 		return jsonError(fmt.Errorf("--backend cannot be combined with --to or --account: a handoff changes one thing at a time; nothing was changed"))
-	}
-	if sessionsHandoffBackend != "hook" {
-		return jsonError(fmt.Errorf("unknown backend %q: --backend must be hook (moving back to local is not available yet)", sessionsHandoffBackend))
+	case sessionsHandoffDiscard && target != "local":
+		return jsonError(fmt.Errorf("--discard-ignored applies only to --backend local: a move to a hook sandbox keeps ignored files in the local worktree"))
+	case target != "hook" && target != "local":
+		return jsonError(fmt.Errorf("unknown backend %q: --backend must be hook or local", target))
 	}
 	scope, err := resolveLookupScope()
 	if err != nil {
 		return jsonError(err)
 	}
 	if !envelopeOutput {
-		fmt.Fprintf(os.Stderr, "moving %q to a hook sandbox: this takes minutes — af stops the idle agent, waits for provision_cmd, then verifies the work in the sandbox before the agent starts there\n", title)
+		if target == "local" {
+			fmt.Fprintf(os.Stderr, "moving %q back to local: af stops the idle agent in the sandbox, brings its work and conversation here and verifies them, then starts the agent locally and deletes the sandbox\n", title)
+		} else {
+			fmt.Fprintf(os.Stderr, "moving %q to a hook sandbox: this takes minutes — af stops the idle agent, waits for provision_cmd, then verifies the work in the sandbox before the agent starts there\n", title)
+		}
 	}
 	resp, err := handoffSessionViaDaemon(daemon.HandoffSessionRequest{
-		Title: title, RepoID: scope.RepoID, Brief: sessionsHandoffBrief, Backend: sessionsHandoffBackend,
+		Title: title, RepoID: scope.RepoID, Brief: sessionsHandoffBrief, Backend: target, DiscardIgnored: sessionsHandoffDiscard,
 	})
 	warning := ""
 	switch {
@@ -212,12 +235,21 @@ func handoffBackend(title string) error {
 		output["warning"] = warning
 	}
 	if !envelopeOutput && resp.Workspace != "" {
-		fmt.Fprintf(os.Stderr, "%q now runs in the %s sandbox at %s · the old local worktree was left at %s\n", title, resp.ToBackend, resp.Workspace, resp.LeftBehind)
+		if target == "local" {
+			fmt.Fprintf(os.Stderr, "%q now runs locally at %s\n", title, resp.Workspace)
+			if why := resp.Conversation.CarryFailure; why != "" {
+				fmt.Fprintf(os.Stderr, "its conversation did not resume: %s\n", why)
+			}
+		} else {
+			fmt.Fprintf(os.Stderr, "%q now runs in the %s sandbox at %s · the old local worktree was left at %s\n", title, resp.ToBackend, resp.Workspace, resp.LeftBehind)
+		}
 	}
 	return jsonOut(output)
 }
 
 func init() {
 	sessionsHandoffCmd.Flags().StringVar(&sessionsHandoffAccount, "account", "", "Registered target account; omit --to to keep the same agent")
-	sessionsHandoffCmd.Flags().StringVar(&sessionsHandoffBackend, "backend", "", "Move the session to another backend: hook (a provision_cmd sandbox); not with --to or --account")
+	sessionsHandoffCmd.Flags().StringVar(&sessionsHandoffBackend, "backend", "", "Move the session to another backend: hook (a provision_cmd sandbox) or local (back from one); not with --to or --account")
+	sessionsHandoffCmd.Flags().BoolVar(&sessionsHandoffDiscard, "discard-ignored", false, "With --backend local: leave the sandbox's git-ignored files to be deleted with it instead of refusing the move")
+	_ = sessionsHandoffCmd.RegisterFlagCompletionFunc("backend", cobra.FixedCompletions([]string{"hook", "local"}, cobra.ShellCompDirectiveNoFileComp))
 }
