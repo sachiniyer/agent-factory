@@ -11,8 +11,9 @@ import (
 )
 
 // The task form's delivery-mode row (task mail delivery): it seeds from the
-// stored mode, toggles, saves in the stored form ("" for prompt), and refuses
-// mail without a target session rather than reverting it to typing.
+// stored mode, cycles default → mail → prompt, saves in the stored form (""
+// for the default), and refuses mail without a target session rather than
+// reverting it to typing.
 
 func editTaskWithDeliver(t *testing.T, deliver, target string) *TaskPane {
 	t.Helper()
@@ -27,21 +28,24 @@ func editTaskWithDeliver(t *testing.T, deliver, target string) *TaskPane {
 	return tp
 }
 
-func TestTaskPaneDeliverSeedsAndToggles(t *testing.T) {
+func TestTaskPaneDeliverSeedsAndCycles(t *testing.T) {
 	tp := editTaskWithDeliver(t, "", "lane")
-	assert.False(t, tp.editDeliverMail, "a legacy task opens on prompt")
-	assert.Equal(t, "", tp.deliverValue(), "prompt saves as the empty stored form")
+	assert.Equal(t, "", tp.deliverValue(), "a legacy task opens on the default, saved as the empty stored form")
 	tp.SetSize(80, 40)
-	assert.Contains(t, tp.String(), "Deliver:")
+	assert.Contains(t, tp.String(), "default")
 
 	tabN(tp, taskFocusDeliver)
 	tp.HandleKeyPress(tea.KeyMsg{Type: tea.KeyRight})
-	assert.True(t, tp.editDeliverMail)
 	assert.Equal(t, task.DeliverMail, tp.deliverValue())
+	tp.HandleKeyPress(tea.KeyMsg{Type: tea.KeyRight})
+	assert.Equal(t, task.DeliverPrompt, tp.deliverValue(), "prompt is a choice of its own, kept as prompt")
+	tp.HandleKeyPress(tea.KeyMsg{Type: tea.KeyRight})
+	assert.Equal(t, "", tp.deliverValue())
 	tp.HandleKeyPress(tea.KeyMsg{Type: tea.KeyLeft})
-	assert.False(t, tp.editDeliverMail)
+	assert.Equal(t, task.DeliverPrompt, tp.deliverValue())
 
-	assert.True(t, editTaskWithDeliver(t, "mail", "lane").editDeliverMail, "a mail task opens on mail")
+	assert.Equal(t, task.DeliverMail, editTaskWithDeliver(t, "mail", "lane").deliverValue(), "a mail task opens on mail")
+	assert.Equal(t, task.DeliverPrompt, editTaskWithDeliver(t, "prompt", "lane").deliverValue(), "a prompt task opens on prompt")
 }
 
 func TestTaskPaneDeliverMailNeedsATarget(t *testing.T) {

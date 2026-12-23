@@ -64,8 +64,8 @@ func (s *TaskPane) validateForm() (string, int) {
 	// the shared vectors in task/testdata/cap_vectors.json).
 	// Mail needs a session to wait in (task.validateDeliver): refused here
 	// rather than silently reverted to typing.
-	if s.editDeliverMail && task.CanonicalTargetSession(s.editTarget.Value()) == "" {
-		return "mail delivery needs a target session — name one, or switch back to prompt", taskFocusDeliver
+	if s.editDeliver == task.DeliverMail && task.CanonicalTargetSession(s.editTarget.Value()) == "" {
+		return "mail delivery needs a target session — name one, or switch to default or prompt", taskFocusDeliver
 	}
 	if s.capApplies() {
 		if _, ok := task.ParseCapInput(s.editMaxRuns.Value()); !ok {
@@ -288,9 +288,19 @@ func (s *TaskPane) handleEditMode(msg tea.KeyMsg) bool {
 		case taskFocusTarget:
 			s.editTarget, _ = s.editTarget.Update(msg)
 		case taskFocusDeliver:
+			modes := []string{"", task.DeliverMail, task.DeliverPrompt}
+			step := 0
 			switch msg.String() {
-			case "up", "k", "left", "h", "down", "j", "right", "l", " ":
-				s.editDeliverMail = !s.editDeliverMail
+			case "down", "j", "right", "l", " ":
+				step = 1
+			case "up", "k", "left", "h":
+				step = len(modes) - 1
+			}
+			for i, mode := range modes {
+				if step != 0 && mode == s.editDeliver {
+					s.editDeliver = modes[(i+step)%len(modes)]
+					break
+				}
 			}
 		case taskFocusOnComplete:
 			s.handleOnCompleteKey(msg)
@@ -806,16 +816,16 @@ func (s *TaskPane) renderTriggerSelector() string {
 func (s *TaskPane) renderDeliverSelector() string {
 	t := CurrentTheme()
 	hintStyle := DialogHintStyle()
-	value := task.DeliverPrompt
-	if s.editDeliverMail {
-		value = task.DeliverMail
+	value := s.editDeliver
+	if value == "" {
+		value = "default"
 	}
 	if s.focusIndex != taskFocusDeliver {
 		return lipgloss.NewStyle().Foreground(t.Ink).Render(value)
 	}
 	selectedStyle := lipgloss.NewStyle().Bold(true).Background(t.SurfaceRaised).Foreground(t.Ink)
 	picker := SelectionMarker("◂ ") + selectedStyle.Render(value) + SelectionMarker(" ▸")
-	hint := "←/→ " + task.DeliverHint(value)
+	hint := "←/→ " + task.DeliverHint(s.editDeliver)
 	if s.width > 0 && taskLabelWidth+lipgloss.Width(picker)+3+lipgloss.Width(hint) > s.width {
 		return picker + "\n" + strings.Repeat(" ", taskLabelWidth) + hintStyle.Render(s.wrapFieldText(hint))
 	}
