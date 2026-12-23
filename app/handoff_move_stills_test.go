@@ -7,7 +7,6 @@ import (
 	"path/filepath"
 	"testing"
 
-	tea "github.com/charmbracelet/bubbletea"
 	"github.com/stretchr/testify/require"
 
 	"github.com/sachiniyer/agent-factory/daemon"
@@ -38,11 +37,6 @@ func TestMoveDialogDesignScenes(t *testing.T) {
 	for _, mode := range []string{"dark", "light"} {
 		for _, scene := range scenes {
 			t.Run(scene.name+"-"+mode, func(t *testing.T) {
-				prev := checkSessionMoveThroughDaemon
-				t.Cleanup(func() { checkSessionMoveThroughDaemon = prev })
-				checkSessionMoveThroughDaemon = func(daemon.HandoffSessionRequest) (daemon.CheckSessionMoveResponse, error) {
-					return scene.resp, nil
-				}
 				h, _ := newDesignDriverSceneHome(t, mode, nil)
 				inst := handoffActionInstance(t, "Continue migration", tmux.ProgramClaude)
 				inst.SetBackend(noSwapBackend{session.NewFakeBackend()})
@@ -51,10 +45,12 @@ func TestMoveDialogDesignScenes(t *testing.T) {
 				h.store.AddInstance(inst)
 				h.sidebar.SelectInstance(inst)
 				h.relayout()
-				h.handleHandoff()
-				_, cmd := h.handleStateSelectHandoffAgent(tea.KeyMsg{Type: tea.KeyEnter})
-				require.NotNil(t, cmd)
-				h.Update(cmd())
+				// The dialog as the check's answer fills it in, with no command
+				// run: the scene renders, it does not drive the event loop.
+				target := h.captureProjectActionTarget(inst)
+				h.openMoveConfirm(target, "local")
+				require.NotNil(t, h.confirmationOverlay)
+				h.handleMoveChecked(moveCheckedMsg{dialog: h.confirmationOverlay, target: target, backend: "local", discard: new([]string), resp: scene.resp})
 				require.NotNil(t, h.confirmationOverlay)
 
 				frame := h.View()
