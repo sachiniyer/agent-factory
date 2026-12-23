@@ -876,10 +876,10 @@ wait for it — unless the session's own Claude transcript shows a reply served
 after the refusal that printed the banner (you ran `/login` to another account,
 upgraded, or the quota came back early): then the wall has ended and the banner
 stays leftover. When af cannot read that transcript, it parks on the date. A
-dated banner whose date has passed stays leftover. A time-only
-(*"resets 5am"*), weekday or relative banner never counts by itself, because its
-reset is read against the current clock and would move forward a day each time
-it was re-read.
+dated or time-only (*"resets 5am"*) banner whose reset has passed stays
+leftover. A weekday or relative banner never counts by itself, because its
+reset is read against the current clock and would move forward each time it was
+re-read.
 
 ## The usage report
 
