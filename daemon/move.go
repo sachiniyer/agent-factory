@@ -95,10 +95,10 @@ func (m *Manager) MoveSessionBackend(req HandoffSessionRequest) (HandoffSessionR
 	}
 	req.Title = title
 	key := daemonInstanceKey(repoID, title)
-	if err := m.moveAdmission(instance, key, moveBackendTargets[target]); err != nil {
-		return HandoffSessionResponse{}, err
-	}
 
+	// The locks first, then admission once under them: nothing a refusal reads —
+	// a tab, a mission, a limit, a kill — can change between the check and the
+	// fence the move raises.
 	unlock := m.lockTarget(repoID, title)
 	defer unlock()
 	opLock := m.opLockFor(key)
@@ -108,14 +108,17 @@ func (m *Manager) MoveSessionBackend(req HandoffSessionRequest) (HandoffSessionR
 	defer opLock.Unlock()
 	m.mu.Lock()
 	current := m.instances[key]
-	_, killing := m.killsInFlight[key]
 	m.mu.Unlock()
-	if killing || current != instance {
+	if current != instance {
 		return HandoffSessionResponse{}, fmt.Errorf("session %q is no longer available to move", title)
 	}
-	if err := instance.ValidateRuntimeAction(session.RuntimeActionHandoff); err != nil {
+	if err := m.moveAdmission(instance, key, moveBackendTargets[target]); err != nil {
 		return HandoffSessionResponse{}, err
 	}
+	if !m.moves.begin(key) {
+		return HandoffSessionResponse{}, fmt.Errorf("session %q is already moving", title)
+	}
+	defer m.moves.end(key)
 
 	st := &hookMoveSteps{m: m, repoID: repoID, key: key, source: instance, brief: req.Brief}
 	ms := move.Session{ID: instance.ID, Title: title, Branch: instance.GetBranch(), Worktree: instance.GetWorktreePath(), Account: instance.Account}
@@ -124,7 +127,7 @@ func (m *Manager) MoveSessionBackend(req HandoffSessionRequest) (HandoffSessionR
 		return HandoffSessionResponse{}, err
 	}
 	outcome, runErr := move.Run(context.Background(), st, ms, move.Host{Name: "hook sandbox"}, move.Options{TempDir: tmp})
-	_ = os.Remove(tmp) // empty once the snapshot's bundle is cleaned up
+	_ = os.RemoveAll(tmp) // the bundle is the snapshot's; recovery needs only the record
 	agent := instance.CurrentAgentName()
 	resp := HandoffSessionResponse{
 		From: agent, To: agent, FromBackend: "local", ToBackend: target,
@@ -173,6 +176,12 @@ func (m *Manager) moveAdmission(instance *session.Instance, key, toType string) 
 		add(fmt.Errorf("it runs on the %s backend, and only a local session can move to a hook sandbox", from))
 	}
 	add(instance.ValidateRuntimeAction(session.RuntimeActionHandoff))
+	if instance.GetLiveness() == session.LiveRunning {
+		// The design stops an idle agent; stopping a working one would cut its
+		// turn off mid-edit, so the move waits for the operator instead.
+		add(fmt.Errorf("its agent is working; move it once it is idle"))
+	}
+	add(session.MoveProgramRefusal(instance.Path, instance.Program))
 	if instance.GetInFlightOp() != session.OpNone {
 		add(fmt.Errorf("another operation is in flight on it"))
 	}

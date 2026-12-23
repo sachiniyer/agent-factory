@@ -122,6 +122,11 @@ func (m *Manager) killSessionRequestedBy(req KillSessionRequest, requester strin
 	// not committed to anything yet — the tombstone below is the commit point, so
 	// a timeout at this line leaves the session bit-for-bit unchanged and the
 	// retry the error asks for is a true retry.
+	// A backend move running in this process holds the op lock for as long as
+	// provisioning takes; say so now rather than after opLockTimeout (#8656).
+	if m.moves.isRunning(key) {
+		return session.InstanceData{}, fmt.Errorf("session %q is moving to another backend; the move finishes or rolls back on its own — kill it after that", req.Title)
+	}
 	opLock := m.opLockFor(key)
 	if acquired, _ := lockWithin(opLock, opLockTimeout); !acquired {
 		m.warn().Printf("kill of session %q could not acquire its operation lock within %s; another operation on this session is not releasing it", req.Title, opLockTimeout)

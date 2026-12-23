@@ -243,13 +243,20 @@ func (st *hookMoveSteps) ReleaseSource(_ context.Context, s move.Session) error 
 	return nil
 }
 
-// moveTempDir is where a move's snapshot bundle is written: <af home>/moves/<id>.
-func moveTempDir(id string) (string, error) {
+// moveTempDirPath is where a move's snapshot bundle is written: <af home>/moves/<id>.
+func moveTempDirPath(id string) (string, error) {
 	home, err := config.GetConfigDir()
 	if err != nil {
 		return "", err
 	}
-	dir := filepath.Join(home, "moves", id)
+	return filepath.Join(home, "moves", id), nil
+}
+
+func moveTempDir(id string) (string, error) {
+	dir, err := moveTempDirPath(id)
+	if err != nil {
+		return "", err
+	}
 	if err := afhome.MkdirAll(dir, 0o700); err != nil {
 		return "", err
 	}

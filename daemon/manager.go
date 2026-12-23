@@ -26,6 +26,9 @@ type Manager struct {
 	// which persists to instances.json, so a stop joins it by its deadline or
 	// exits holding the home (#7440). Zero-value safe.
 	reattachRuns joinedRuns
+	// moves tracks backend moves (#8656): which run in this process, and the
+	// retry state of the ones recovery is settling. Zero-value safe.
+	moves moveTracker
 	// cfg is the FROZEN startup config. It is read only by the keys that
 	// deliberately do NOT hot-reload: branch_prefix (the title-reservation
 	// helpers). The network listener keys used

@@ -3,6 +3,7 @@ package session
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -11,6 +12,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/sachiniyer/agent-factory/move"
+	"github.com/sachiniyer/agent-factory/session/tmux"
 )
 
 // moveSource builds a local repo on branch feat with committed, modified,
@@ -215,4 +217,48 @@ func TestReapMoveDestinationByRecordedIdentity(t *testing.T) {
 		})
 	}
 	require.NoError(t, ReapMoveDestination("t", MoveEndpoint{BackendType: "remote"}), "no identity recorded: nothing was created")
+}
+
+// #8656 (review point 9): the move's stop closes the source agent's tmux
+// session and goes on only once nothing of it is left — so no source tmux
+// session survives into the commit. A close that cannot confirm that refuses
+// the move before anything is snapshotted.
+func TestMoveStopLeavesNoSourceTmuxSession(t *testing.T) {
+	inst := &Instance{Title: "t"}
+	gone := &fakeStopper{state: tmux.PaneStateKnown}
+	require.NoError(t, inst.stopAgentForMoveWith(gone, true))
+	require.Equal(t, 1, gone.calls, "the stop must close the session, not merely read it")
+
+	for name, st := range map[string]*fakeStopper{
+		"unconfirmed": {state: tmux.PaneStateUnknown, err: errors.New("tmux did not answer")},
+		"survivor":    {state: tmux.PaneStateKnown, err: errors.New("pane processes 4242 are still alive")},
+		"unobserved":  {state: tmux.PaneStateKnown, blind: true},
+	} {
+		require.Error(t, inst.stopAgentForMoveWith(st, true), name)
+	}
+}
+
+// #8656 (review point 4): a program that pins a conversation is launched
+// without the pin in the sandbox, where that conversation does not exist; the
+// record keeps it for a rollback. A pin af cannot strip is refused by name.
+func TestMoveStripsAConversationPinForTheDestination(t *testing.T) {
+	src := InstanceData{ID: "s1", Title: "t", BackendType: "local", Program: "claude --resume abc-123 --model opus"}
+	rec := NewMoveRecord(src, "remote", time.Now())
+	dst := MoveDestinationData(src, &RuntimeCleanupData{Hook: &HookRuntimeCleanupData{DeleteCmd: "d", Slug: "t"}}, rec)
+	require.Equal(t, "claude --model opus", dst.Program)
+	require.Equal(t, src.Program, dst.Move.Program, "the rollback relaunches the program as it was")
+	require.Equal(t, src.Program, MoveSourceData(dst, dst.Move).Program)
+
+	listBox1(t)
+	repo := hookRepo(t, map[string]any{"remote_hooks": map[string]any{
+		"provision_cmd": "/bin/true", "delete_cmd": "/bin/true"}})
+	require.NoError(t, MoveProgramRefusal(repo, src.Program))
+	require.ErrorContains(t, MoveProgramRefusal(repo, "codex resume 0199aaaa-bbbb"), "resume 0199aaaa-bbbb")
+}
+
+// #8656 (review point 3): with an identity on record, only a reap that ran and
+// succeeded is "confirmed gone" — an identity that cannot be turned into a
+// teardown is an error, never nil.
+func TestReapMoveDestinationRefusesAnUnusableIdentity(t *testing.T) {
+	require.Error(t, ReapMoveDestination("t", MoveEndpoint{BackendType: "remote", RuntimeCleanup: &RuntimeCleanupData{}}))
 }

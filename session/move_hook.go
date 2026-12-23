@@ -8,8 +8,10 @@ import (
 	"strings"
 	"time"
 
+	"github.com/sachiniyer/agent-factory/config"
 	"github.com/sachiniyer/agent-factory/internal/afhome"
 	"github.com/sachiniyer/agent-factory/move"
+	"github.com/sachiniyer/agent-factory/session/tmux"
 )
 
 // Moving a local session to a provision_cmd hook sandbox (#8656 PR 2). The
@@ -86,7 +88,7 @@ func (i *Instance) ProvisionMoveSandbox(mp MoveProvision) (*MoveSandbox, error) 
 	spec := ProvisionSpec{
 		RepoRoot:               i.Path,
 		Title:                  i.Title,
-		Program:                i.Program,
+		Program:                moveDestinationProgram(i.Program),
 		CloneURL:               originRemoteURL(i.Path),
 		Branch:                 snap.Branch,
 		Host:                   i.Host,
@@ -179,6 +181,31 @@ func HookMoveRefusal(repoRoot string) error {
 	return nil
 }
 
+// moveDestinationProgram is the source's program without a Claude conversation
+// selector (--resume, --session-id, --continue): that conversation is not in
+// the new sandbox, so the agent would exit at launch. The record keeps the
+// program as it was, for a rollback.
+func moveDestinationProgram(program string) string {
+	return tmux.ClaudeProgramWithoutConversationSelector(program)
+}
+
+// MoveProgramRefusal is why the program a session in repoRoot launches cannot
+// start fresh in a sandbox, or nil: a conversation selector that is not a
+// Claude one on the row itself — a `codex resume <id>`, or any selector a
+// program_overrides entry adds — cannot be stripped without changing what the
+// operator configured, so the move names it instead.
+func MoveProgramRefusal(repoRoot, program string) error {
+	resolved, err := resolveRepoConfig(repoRoot)
+	if err != nil {
+		return fmt.Errorf("the project's config could not be read: %w", err)
+	}
+	launch := config.ResolveProgram(&resolved.Config, moveDestinationProgram(program))
+	if args := tmux.ConversationSelectorArgs(launch); len(args) > 0 {
+		return fmt.Errorf("its program pins the conversation %q, which the sandbox does not have; remove it from the program (or program_overrides) and move again", strings.Join(args, " "))
+	}
+	return nil
+}
+
 // NewMoveRecord is the record a move from local to `to` starts with: the
 // source's worktree, agent tmux session, program and conversation, read from
 // data before anything changes.
@@ -207,6 +234,7 @@ func NewMoveRecord(data InstanceData, to string, now time.Time) *MoveRecord {
 func MoveDestinationData(src InstanceData, cleanup *RuntimeCleanupData, rec *MoveRecord) InstanceData {
 	d := src
 	d.BackendType = "remote"
+	d.Program = moveDestinationProgram(src.Program)
 	d.Worktree = GitWorktreeData{}
 	d.TmuxName = ""
 	d.AgentConversation = nil
@@ -296,6 +324,13 @@ func (i *Instance) StopAgentForMove() error {
 	if err != nil {
 		return fmt.Errorf("cannot tell whether %q's agent is running: %w", i.Title, err)
 	}
+	return i.stopAgentForMoveWith(ts, alive)
+}
+
+// stopAgentForMoveWith is the stop with its tmux session injected: it closes
+// the agent's tmux session and returns only when nothing of it is left, so
+// nothing of the source's runtime survives into the commit.
+func (i *Instance) stopAgentForMoveWith(ts paneStopper, alive bool) error {
 	if err := confirmAgentStopped(i.Title, ts, alive); err != nil {
 		return err
 	}
@@ -326,7 +361,9 @@ func ReapMoveDestination(title string, e MoveEndpoint) error {
 		return err
 	}
 	if teardown == nil {
-		return nil
+		// An identity is on record, so something may exist; no way to reap it
+		// is not a confirmed reap.
+		return fmt.Errorf("the recorded %s cleanup identity yields no teardown, so the sandbox cannot be confirmed gone", e.BackendType)
 	}
 	return teardown()
 }

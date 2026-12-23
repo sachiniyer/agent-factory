@@ -135,6 +135,30 @@ func (f moveFixture) register(t *testing.T, m *Manager, repoID, title string, p 
 	return inst
 }
 
+// recoverMovesNow runs one recovery pass and waits for its goroutines.
+func recoverMovesNow(t *testing.T, m *Manager) {
+	t.Helper()
+	m.RecoverMoves()
+	require.Eventually(t, m.moves.idle, 30*time.Second, 10*time.Millisecond)
+}
+
+// leaveLeftovers plants what a move that died mid-snapshot leaves: the bundle
+// directory under the AF home and the snapshot ref in the user's repository.
+func (f moveFixture) leaveLeftovers(t *testing.T, id string) (dir string) {
+	t.Helper()
+	dir, err := moveTempDirPath(id)
+	require.NoError(t, err)
+	require.NoError(t, os.MkdirAll(dir, 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "af-move-1.bundle"), []byte("uncommitted work"), 0o600))
+	out, err := exec.Command("git", "-C", f.repo, "update-ref", move.SnapshotRef(id), "HEAD").CombinedOutput()
+	require.NoError(t, err, string(out))
+	return dir
+}
+
+func (f moveFixture) refExists(id string) bool {
+	return exec.Command("git", "-C", f.repo, "rev-parse", "--verify", "--quiet", move.SnapshotRef(id)).Run() == nil
+}
+
 func current(m *Manager, repoID, title string) *session.Instance {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -171,8 +195,9 @@ func TestRecoverMovesAtEveryPhase(t *testing.T) {
 			manager, repoID, repoPath := newStatusTestManager(t)
 			f := newMoveFixture(t, repoPath, tc.deleteRC)
 			f.register(t, manager, repoID, "mover", tc.phase)
+			leftovers := f.leaveLeftovers(t, "mover-id")
 
-			manager.RecoverMoves()
+			recoverMovesNow(t, manager)
 
 			got := current(manager, repoID, "mover")
 			require.Equal(t, tc.reaps, f.reaps(t), "delete_cmd runs")
@@ -184,6 +209,8 @@ func TestRecoverMovesAtEveryPhase(t *testing.T) {
 			} else {
 				require.Nil(t, got.Move())
 				require.NotEqual(t, session.OpMoving, got.GetInFlightOp())
+				require.NoDirExists(t, leftovers, "a settled move leaves no bundle behind")
+				require.False(t, f.refExists("mover-id"), "nor a snapshot ref in the user's repository")
 			}
 			if tc.wantLost {
 				require.Equal(t, session.LiveLost, got.GetLiveness(), "the Lost restore relaunches the local agent")
@@ -222,6 +249,7 @@ func TestKillSettlesAMoveAtEveryPhase(t *testing.T) {
 			manager, repoID, repoPath := newStatusTestManager(t)
 			f := newMoveFixture(t, repoPath, tc.deleteRC)
 			inst := f.register(t, manager, repoID, "mover", tc.phase)
+			leftovers := f.leaveLeftovers(t, "mover-id")
 
 			got, err := manager.settleMoveBeforeKill(repoID, daemonInstanceKey(repoID, "mover"), inst)
 			require.Equal(t, tc.reaps, f.reaps(t), "delete_cmd runs")
@@ -235,6 +263,53 @@ func TestKillSettlesAMoveAtEveryPhase(t *testing.T) {
 			require.Equal(t, tc.wantType, got.ToInstanceData().BackendType, "the kill goes on as an ordinary kill of this side")
 			require.Same(t, got, current(manager, repoID, "mover"))
 			require.FileExists(t, filepath.Join(f.wt, "work.txt"), "settling never removes the source itself")
+			require.NoDirExists(t, leftovers)
+			require.False(t, f.refExists("mover-id"))
 		})
 	}
+}
+
+// #8656 (review point 1): a held move is retried with the Lost restore's
+// backoff — no daemon restart — and its retry state is dropped once it settles.
+func TestRecoverMovesRetriesAHeldMove(t *testing.T) {
+	zeroRestoreBackoff(t)
+	manager, repoID, repoPath := newStatusTestManager(t)
+	f := newMoveFixture(t, repoPath, 7)
+	f.register(t, manager, repoID, "mover", move.PhaseStarting)
+	key := daemonInstanceKey(repoID, "mover")
+
+	recoverMovesNow(t, manager)
+	require.True(t, current(manager, repoID, "mover").Move().Held)
+	manager.moves.mu.Lock()
+	require.Equal(t, 1, manager.moves.retries[key].attempts)
+	manager.moves.mu.Unlock()
+
+	// The provider is back.
+	require.NoError(t, os.WriteFile(f.deleteCmd, []byte("#!/bin/sh\necho \"$*\" >> '"+f.deleteLog+"'\nexit 0\n"), 0o755))
+	recoverMovesNow(t, manager)
+	got := current(manager, repoID, "mover")
+	require.Nil(t, got.Move(), "the retry settled the move")
+	require.Equal(t, "local", got.ToInstanceData().BackendType)
+	manager.moves.mu.Lock()
+	require.Nil(t, manager.moves.retries[key], "a settled move keeps no retry state")
+	manager.moves.mu.Unlock()
+}
+
+// #8656 (review point 8): a kill of a session whose move runs in this process
+// is answered at once, not after the move's op lock times out.
+func TestKillDuringARunningMoveAnswersPromptly(t *testing.T) {
+	manager, repoID, repoPath := newStatusTestManager(t)
+	inst := registerHandoffSubject(t, manager, repoID, repoPath, "mover", &handoffBackend{FakeBackend: session.NewFakeBackend()})
+	key := daemonInstanceKey(repoID, "mover")
+	require.True(t, manager.moves.begin(key))
+	defer manager.moves.end(key)
+	opLock := manager.opLockFor(key)
+	opLock.Lock() // the running move holds it
+	defer opLock.Unlock()
+
+	start := time.Now()
+	_, err := manager.KillSession(KillSessionRequest{Title: "mover", RepoID: repoID, ID: inst.ID})
+	require.ErrorContains(t, err, "moving to another backend")
+	require.Less(t, time.Since(start), 5*time.Second)
+	require.False(t, inst.UserKilled(), "nothing was torn down")
 }

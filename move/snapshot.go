@@ -9,6 +9,7 @@ package move
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -160,6 +161,25 @@ func CheckMovable(ctx context.Context, worktree, branch string) error {
 	}
 	_, err := workingTree(ctx, worktree)
 	return err
+}
+
+// RemoveLeftovers removes what a move of sessionKey may have left behind when
+// its process died: the snapshot ref in the user's repository (normally removed
+// as soon as the bundle is written) and the bundle directory, which holds the
+// session's uncommitted work. Run once the move is settled.
+func RemoveLeftovers(repo, sessionKey, dir string) error {
+	var errs []error
+	if repo != "" && validSessionKey(sessionKey) {
+		if _, err := Git(repo, "update-ref", "-d", SnapshotRef(sessionKey)); err != nil {
+			if _, verr := Git(repo, "rev-parse", "--verify", "--quiet", SnapshotRef(sessionKey)); verr == nil {
+				errs = append(errs, err)
+			}
+		}
+	}
+	if dir != "" {
+		errs = append(errs, os.RemoveAll(dir))
+	}
+	return errors.Join(errs...)
 }
 
 // workingTree hashes the worktree's whole working tree — tracked, uncommitted
