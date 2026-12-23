@@ -58,18 +58,24 @@ func (m *Manager) countHandoffMove(repoID string, instance *session.Instance, sw
 	return nil
 }
 
-// recordHandoffMoveOutcome writes the backoff or halt for an engine move that
-// did not land, under the session's own policy. started: this resume counted
-// the move (a recovery keeps its own retry budget, #8498).
-func (m *Manager) recordHandoffMoveOutcome(repoID string, instance *session.Instance, moveErr error, started bool) {
+// handoffPolicy is the session's account_handoff policy, or the default when
+// its project's config cannot resolve.
+func (m *Manager) handoffPolicy(instance *session.Instance) config.AccountHandoffConfig {
 	root := instance.GetRepoPath()
 	if root == "" {
 		root = instance.Path
 	}
-	policy := config.DefaultConfig().AccountHandoff // if the project's config cannot resolve
 	if cfg, err := config.ResolveConfigForIdentityDecisionFromGlobal(root, m.Config()); err == nil && cfg != nil {
-		policy = cfg.AccountHandoff
+		return cfg.AccountHandoff
 	}
+	return config.DefaultConfig().AccountHandoff
+}
+
+// recordHandoffMoveOutcome writes the backoff or halt for an engine move that
+// did not land, under the session's own policy. started: this resume counted
+// the move (a recovery keeps its own retry budget, #8498).
+func (m *Manager) recordHandoffMoveOutcome(repoID string, instance *session.Instance, moveErr error, started bool) {
+	policy := m.handoffPolicy(instance)
 	action, reason := handoff.ClassifyMoveFailure(moveErr, policy.OnFailure, started)
 	var err error
 	switch action {

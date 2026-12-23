@@ -82,3 +82,7 @@ func (i *Instance) CarriedTranscriptHolds(sourceAccount, targetAccount, id strin
 	}
 	return "", got.grew
 }
+
+// CarryFailureCode is the stable code of a move's carry failure, "" for none:
+// rows carry codes, never this prose (#8758 review).
+func CarryFailureCode(reason string) string { return carryRefusalCode(reason) }

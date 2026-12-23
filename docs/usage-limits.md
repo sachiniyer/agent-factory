@@ -1430,17 +1430,21 @@ af accounts handoff reset quarantine [--path <file-or-account-home>]
   mover acts only on a decision whose row is in the decision log: a move held
   by a refused write waits for the write that logs it, and only goes ahead if
   the session still needs to move then. After a move, af checks that the
-  pending swap is cleared, that the agent resumed the carried conversation,
-  and that the new account's copy of it starts with all of the old account's.
-  It then waits up to two minutes for proof the session works on the new
-  account: the conversation must grow with a turn the new account ran,
-  because every resume sends a prompt. A pane that only looks ready, such as
-  a login screen, isn't enough. A login, setup or trust screen that af holds
+  pending swap is cleared. If the move carried its conversation, af also
+  checks that the agent resumed it and that the new account's copy starts
+  with all of the old account's. A move that started a fresh conversation
+  passes these checks only under `require_carry = false`. It then waits up to
+  two minutes for proof the session works on the new account. For a carried
+  conversation, the proof is that it grew with a turn the new account ran,
+  because every resume sends a prompt. For a fresh one, it is the agent
+  working. A pane that only looks ready, such as a login screen, isn't
+  enough. A login, setup or trust screen that af holds
   fails the move at once. A usage limit or a missing agent fails it only if
   it lasts 30 seconds, because a stale reading can show up right after the
   swap. The check holds no lock while it waits, so your prompt and attach are
-  never kept waiting. A move that passes writes `moved` and
-  `goal-not-copied`, because af doesn't copy a goal yet. A move that fails
+  never kept waiting. A move that passes writes `moved`, saying whether the
+  conversation was carried or started fresh, and `goal-not-copied`, because
+  af doesn't copy a goal yet. A move that fails
   writes `move-failed` naming the failed check, and is treated like any other
   failed move. Killing or archiving the session, restarting its agent, or
   stopping the daemon during the wait ends the check without a verdict: it

@@ -153,7 +153,7 @@ func TestAwaitHandoffTurnEndsAtOnceOnAKill(t *testing.T) {
 	}
 	require.Equal(t, handoffVerifyEnded, got.outcome)
 
-	m.settleHandoffWait(repoID, inst, swap, got.outcome, got.failure)
+	m.settleHandoffWait(repoID, inst, swap, handoffMoveResult{conversation: "carried"}, got.outcome, got.failure)
 	require.Empty(t, handoffResultRows(t), "an ended wait writes no row")
 	rails, err := handoff.DefaultRailsStore()
 	require.NoError(t, err)
@@ -179,23 +179,64 @@ func TestAwaitHandoffTurnEndsOnShutdown(t *testing.T) {
 	require.Equal(t, handoffVerifyEnded, outcome)
 }
 
-// The instant checks refuse a move whose swap is still pending or whose agent
-// did not resume the carried conversation.
+// The instant checks follow the move's stated outcome: a fresh start passes
+// when the policy allows one and fails under require_carry; a move that says
+// it carried fails when its tab doesn't show it; a pending swap fails first.
 func TestHandoffInstantChecks(t *testing.T) {
 	_, _, inst := handoffVerifyFixture(t)
 	swap := &autoAccountSwap{agent: tmux.ProgramCodex, to: "work", previousAccount: "old", engine: true,
 		previousConversation: session.AgentConversationData{Agent: tmux.ProgramCodex, ID: "0199a213-81c0-7800-8aa1-bbab2a035a53"}}
-	failure := handoffInstantChecks(inst, swap, session.HandoffConversation{Carried: false})
+	fresh := session.HandoffConversation{CarryFailure: "af has no record of this session's conversation"}
+	require.Nil(t, handoffInstantChecks(inst, swap, fresh, false), "a fresh start the policy allows")
+	failure := handoffInstantChecks(inst, swap, fresh, true)
 	require.NotNil(t, failure)
-	require.Equal(t, verifyNotCarried, failure.code, "a move that started fresh did not carry")
-	failure = handoffInstantChecks(inst, swap, session.HandoffConversation{Carried: true})
+	require.Equal(t, verifyNotCarried, failure.code, "require_carry never accepts a fresh start")
+
+	failure = handoffInstantChecks(inst, swap, session.HandoffConversation{Carried: true}, true)
 	require.NotNil(t, failure)
 	require.Equal(t, verifyNotCarried, failure.code, "the agent tab holds no carried conversation")
 
 	inst.ReconcileAccountHandoffSnapshot("work", tmux.ProgramCodex, true, &session.AccountSwapData{To: "work"})
-	failure = handoffInstantChecks(inst, swap, session.HandoffConversation{Carried: true})
+	failure = handoffInstantChecks(inst, swap, fresh, false)
 	require.NotNil(t, failure)
 	require.Equal(t, verifyPendingSwap, failure.code)
+}
+
+// Under the default require_carry = false, an engine move that started fresh
+// verifies on a working pane: moved says it was fresh, and nothing halts
+// (#8758 review P2).
+func TestVerifyHandoffMoveAcceptsAnAllowedFreshStart(t *testing.T) {
+	shortHandoffVerifyWait(t, time.Hour)
+	m, repoID, inst := handoffVerifyFixture(t) // a working pane, default policy
+	swap := &autoAccountSwap{agent: tmux.ProgramCodex, to: "work", previousAccount: "old", engine: true}
+	m.verifyHandoffMove(repoID, inst, swap,
+		session.HandoffConversation{CarryFailure: "af has no record of this session's conversation"})
+	require.Eventually(t, func() bool { return len(handoffResultRows(t)) > 0 }, 5*time.Second, 10*time.Millisecond)
+	rows := handoffResultRows(t)
+	require.Equal(t, handoff.EventMoved, rows[0].Kind, "rows %+v", rows)
+	require.Equal(t, "fresh", rows[0].Params["conversation"])
+	require.NotEmpty(t, rows[0].Params["carry"], "the carry failure, as its code")
+	state, err := handoff.DefaultStore()
+	require.NoError(t, err)
+	halted, err := state.HaltedAt()
+	require.NoError(t, err)
+	require.Nil(t, halted, "an allowed fresh start halts nothing")
+}
+
+// A fresh start has no carried copy to grow: a working sample is its turn,
+// and a pane that only reads ready for the whole wait fails.
+func TestAwaitHandoffTurnForAFreshStart(t *testing.T) {
+	shortHandoffVerifyWait(t, 50*time.Millisecond)
+	shortHandoffBadFor(t, time.Hour)
+	m, _, inst := handoffVerifyFixture(t)
+	var held atomic.Bool
+	probe := handoffTurnProbe{gen: agentTabGen(inst), held: held.Load}
+	outcome, _ := m.awaitHandoffTurn(context.Background(), inst, probe)
+	require.Equal(t, handoffVerified, outcome, "a working pane")
+	inst.SetStatusForTest(session.Ready)
+	outcome, failure := m.awaitHandoffTurn(context.Background(), inst, probe)
+	require.Equal(t, handoffVerifyFailed, outcome, "ready for the whole wait, no turn")
+	require.Equal(t, verifyNoTurn, failure.code)
 }
 
 // A verified move writes moved and goal-not-copied; a failed one writes
@@ -205,10 +246,11 @@ func TestFinishHandoffVerifyRows(t *testing.T) {
 	m, repoID, inst := handoffVerifyFixture(t)
 	swap := &autoAccountSwap{agent: tmux.ProgramCodex, to: "work", previousAccount: "old", engine: true}
 
-	m.finishHandoffVerify(repoID, inst, swap, nil)
+	m.finishHandoffVerify(repoID, inst, swap, handoffMoveResult{conversation: "carried"}, nil)
 	rows := handoffResultRows(t)
 	require.Len(t, rows, 2)
 	require.Equal(t, handoff.EventMoved, rows[0].Kind)
+	require.Equal(t, "carried", rows[0].Params["conversation"])
 	require.Equal(t, handoff.EventGoalNotCopied, rows[1].Kind)
 	for _, r := range rows {
 		require.Equal(t, "live", r.Mode)
@@ -216,7 +258,7 @@ func TestFinishHandoffVerifyRows(t *testing.T) {
 		require.Equal(t, "work", r.To)
 	}
 
-	m.finishHandoffVerify(repoID, inst, swap, &handoffVerifyError{verifyTranscript, "the new account's copy lacks part of the conversation"})
+	m.finishHandoffVerify(repoID, inst, swap, handoffMoveResult{conversation: "carried"}, &handoffVerifyError{verifyTranscript, "the new account's copy lacks part of the conversation"})
 	rows = handoffResultRows(t)
 	require.Len(t, rows, 3)
 	require.Equal(t, handoff.EventMoveFailed, rows[2].Kind)
