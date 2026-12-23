@@ -244,7 +244,11 @@ func (c *Client) HandoffSession(req daemon.HandoffSessionRequest) (daemon.Handof
 		return daemon.HandoffSessionResponse{}, err
 	}
 	requestedAccount := strings.TrimSpace(req.Account)
-	if requestedAccount != "" && resp.ToAccount != requestedAccount {
+	// A response that names no swap (To empty) is the daemon asserting nothing:
+	// the off-box indeterminate arm, whose host state is unknown, answers so
+	// with its own committed warning. The missing account echo is not an older
+	// daemon there, and saying so would contradict that warning (#8768).
+	if requestedAccount != "" && resp.To != "" && resp.ToAccount != requestedAccount {
 		mismatch := &mutationCommittedError{detail: fmt.Sprintf("daemon did not honor the requested account %q (likely an older daemon — upgrade it); the runtime was already restarted, but the resulting credential identity is unknown because the source account label may have carried across agent namespaces", requestedAccount)}
 		return resp, errors.Join(err, mismatch)
 	}
