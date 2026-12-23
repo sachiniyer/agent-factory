@@ -531,6 +531,9 @@ type InstanceData struct {
 	// (#5571 W8.5): the preserved directory on its host, or the pushed branch.
 	// Absent on every row archived before the field, and on live rows.
 	ArchivedWorkspace *ArchivedWorkspaceData `json:"archived_workspace,omitempty"`
+	// Move is a backend move in progress (#8656); absent on every other row.
+	// move.Phase documents what an older af, which drops it, does with the row.
+	Move *MoveRecord `json:"move,omitempty"`
 	// AccountAutoSelected is true only when af's opt-in limit scheduler chose the
 	// account. Missing/false preserves every pre-#3127 account as an explicit pin.
 	AccountAutoSelected bool `json:"account_auto_selected,omitempty"`
