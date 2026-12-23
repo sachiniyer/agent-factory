@@ -22,14 +22,23 @@ const carriedWorkScanLimit = 64 << 20
 // record type af does not know, or a tail too long to judge. Losing turns is
 // the worse mistake, so anything af cannot place counts as work.
 //
-// The record types are the ones af's own readers parse. Claude: a served
-// assistant turn (quota.ParseClaudeTurnLine) is work; a usage-limit refusal
-// (quota.ParseClaudeLimitRecordLine) and user, summary, system and relocated
-// records are not. Codex: response_item model output — an assistant message,
-// a tool call or its output, reasoning — and the agent_message and
-// agent_reasoning events are work; the session_meta header, turn_context
-// settings, user and developer messages and the token_count and user_message
-// events are not. So af's own notice with no reply is not work.
+// Claude (#8714 review, from the record types of a long, often-resumed real
+// transcript): every reply and every tool call is a served assistant record
+// (quota.ParseClaudeTurnLine's shape: a real model, no API error), so that is
+// the work. An assistant record that was not served — Claude's own synthetic
+// records, a usage-limit or authentication failure, any API error — is the
+// API's answer, not the agent's, and is not work; nor is any other record
+// type, of which Claude writes many for its own bookkeeping (user, system,
+// attachment, mode, queue-operation, file-history-snapshot, …). Two shapes
+// still count as work: a line af cannot parse, and a record of another type
+// whose message.role is "assistant".
+//
+// Codex, from the rollout envelope af's readers parse: response_item model
+// output — an assistant message, a tool call or its output, reasoning — and
+// the agent_message and agent_reasoning events are work; the session_meta
+// header, turn_context settings, user and developer messages and the
+// token_count and user_message events are not, and any other type counts as
+// work. So af's own notice with no reply is not work for either agent.
 func carriedTailWork(agent, path string, offset int64) string {
 	file, err := os.Open(path)
 	if err != nil {
@@ -64,7 +73,13 @@ func carriedTailWork(agent, path string, offset int64) string {
 // carriedRecordWork is carriedTailWork's verdict on one record.
 func carriedRecordWork(agent string, line []byte) string {
 	var rec struct {
-		Type    string `json:"type"`
+		Type              string          `json:"type"`
+		APIError          json.RawMessage `json:"apiError"`
+		IsAPIErrorMessage bool            `json:"isApiErrorMessage"`
+		Message           struct {
+			Role  string `json:"role"`
+			Model string `json:"model"`
+		} `json:"message"`
 		Payload struct {
 			Type string `json:"type"`
 			Role string `json:"role"`
@@ -73,21 +88,22 @@ func carriedRecordWork(agent string, line []byte) string {
 	if err := json.Unmarshal(line, &rec); err != nil {
 		return "it holds a record af cannot read"
 	}
-	unknown := fmt.Sprintf("it holds a %s record af does not know (%q)", agent, rec.Type)
+	const took = "the agent took a turn there"
 	switch agent {
 	case tmux.ProgramClaude:
-		switch rec.Type {
-		case "user", "summary", "system", "relocated":
-			return ""
-		case "assistant":
-			if _, served := quota.ParseClaudeTurnLine(line); served {
-				return "the agent took a turn there"
+		switch {
+		case rec.Type == "assistant":
+			// ParseClaudeTurnLine also needs a timestamp to order a turn; a
+			// served record without one is still the agent's reply.
+			unserved := rec.Message.Model == "" || rec.Message.Model == "<synthetic>" || rec.IsAPIErrorMessage ||
+				(len(rec.APIError) > 0 && string(rec.APIError) != "null")
+			if _, served := quota.ParseClaudeTurnLine(line); served || !unserved {
+				return took
 			}
-			if verdict, _ := quota.ParseClaudeLimitRecordLine(line); verdict != quota.ClaudeLimitAbsent {
-				return ""
-			}
+		case rec.Message.Role == "assistant":
+			return fmt.Sprintf("it holds a %q record with an assistant message", rec.Type)
 		}
-		return unknown
+		return ""
 	case tmux.ProgramCodex:
 		switch {
 		case rec.Type == "session_meta" || rec.Type == "turn_context":
@@ -95,18 +111,39 @@ func carriedRecordWork(agent string, line []byte) string {
 		case rec.Type == "event_msg" && (rec.Payload.Type == "token_count" || rec.Payload.Type == "user_message"):
 			return ""
 		case rec.Type == "event_msg" && (rec.Payload.Type == "agent_message" || rec.Payload.Type == "agent_reasoning"):
-			return "the agent took a turn there"
+			return took
 		case rec.Type == "response_item" && rec.Payload.Type == "message":
 			switch rec.Payload.Role {
 			case "user", "developer":
 				return ""
 			case "assistant":
-				return "the agent took a turn there"
+				return took
 			}
 		case rec.Type == "response_item" && rec.Payload.Type != "":
-			return "the agent took a turn there"
+			return took
 		}
-		return unknown
 	}
-	return unknown
+	return fmt.Sprintf("it holds a %s record af does not know (%q)", agent, rec.Type)
+}
+
+// codexForkBaseThread is the thread a Codex rollout's session_meta
+// history_base names — the parent whose prefix a paginated fork continues —
+// or "" when it names none.
+func codexForkBaseThread(path string) (string, error) {
+	rec, err := readCodexRolloutFirstLine(path)
+	if err != nil {
+		return "", err
+	}
+	var meta struct {
+		Type    string `json:"type"`
+		Payload struct {
+			HistoryBase *struct {
+				ThreadID string `json:"thread_id"`
+			} `json:"history_base"`
+		} `json:"payload"`
+	}
+	if json.Unmarshal(rec.line, &meta) != nil || meta.Type != "session_meta" || meta.Payload.HistoryBase == nil {
+		return "", nil
+	}
+	return meta.Payload.HistoryBase.ThreadID, nil
 }

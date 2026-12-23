@@ -341,7 +341,18 @@ func TestRequireCarryDidWorkCountsAgentRecordsNotBytes(t *testing.T) {
 			"one assistant record": {keeps: true, records: []string{
 				`{"type":"user","timestamp":"2026-12-23T03:00:00Z","message":{"role":"user","content":"` + notice + `"}}`,
 				`{"type":"assistant","timestamp":"2026-12-23T03:00:05Z","message":{"role":"assistant","model":"claude-opus-5-5","content":[]}}`}},
-			"unknown record":    {keeps: true, records: []string{`{"type":"mystery","timestamp":"2026-12-23T03:00:00Z"}`}},
+			"authentication failure alone": {records: []string{
+				`{"type":"assistant","timestamp":"2026-12-23T03:00:01Z","apiError":"authentication_failed","isApiErrorMessage":true,"message":{"role":"assistant","model":"<synthetic>","content":[{"type":"text","text":"Please run /login"}]}}`}},
+			"bookkeeping with af's notice": {records: []string{
+				`{"type":"file-history-snapshot","messageId":"m1","snapshot":{}}`,
+				`{"type":"queue-operation","operation":"enqueue","timestamp":"2026-12-23T03:00:00Z"}`,
+				`{"type":"mode","mode":"default"}`,
+				`{"type":"last-prompt","prompt":"` + notice + `"}`,
+				`{"type":"attachment","timestamp":"2026-12-23T03:00:00Z"}`,
+				`{"type":"user","timestamp":"2026-12-23T03:00:00Z","message":{"role":"user","content":"` + notice + `"}}`,
+				`{"type":"api-request-start","timestamp":"2026-12-23T03:00:00Z"}`}},
+			"unknown type with an assistant message": {keeps: true, records: []string{
+				`{"type":"mystery","timestamp":"2026-12-23T03:00:05Z","message":{"role":"assistant","content":[]}}`}},
 			"unreadable record": {keeps: true, records: []string{`not json`}},
 		},
 		tmux.ProgramCodex: {
@@ -377,6 +388,28 @@ func TestRequireCarryDidWorkCountsAgentRecordsNotBytes(t *testing.T) {
 			})
 		}
 	}
+}
+
+// A fork of a fork cannot be placed (#8714 review): the carried thread S
+// forked into F1 on the new account, where the agent did work, and F1 into a
+// paginated F2 with no turns yet. F2's history_base names F1, not S, so F1's
+// turns lie outside the rollout capture follows, and the swap is kept.
+func TestRequireCarryForkOfAForkKeepsTheSwap(t *testing.T) {
+	const f1, f2 = "6c2e3d4f-5061-4b7c-9d8e-0f1a2b3c4d5e", "7d3f4e50-6172-4c8d-ae9f-1a2b3c4d5e6f"
+	inst, copyPath := requireCarryCommitted(t, tmux.ProgramCodex)
+	dir, cwd := filepath.Dir(copyPath), inst.GetWorktreePath()
+	f1Path := filepath.Join(dir, filepath.Base(codexRolloutRel(f1)))
+	require.NoError(t, os.WriteFile(f1Path, []byte(codexForkRollout(cwd, f1, carryTestID, true)), 0o600))
+	appendRecords(t, f1Path, `{"timestamp":"2026-12-23T03:00:05Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[]}}`)
+	require.NoError(t, os.WriteFile(filepath.Join(dir, filepath.Base(codexRolloutRel(f2))),
+		[]byte(codexForkRollout(cwd, f2, f1, true)), 0o600)) // paginated on F1, no turns yet
+	inst.mu.Lock()
+	inst.pendingAccountSwap.CarriedConversationID = f2
+	inst.mu.Unlock()
+
+	err := inst.AbandonCarriedConversationAfterFailedLaunch("work")
+	var grew *CarriedConversationGrewError
+	require.ErrorAs(t, err, &grew, "F1's turns must not be left behind")
 }
 
 // A Codex fork gets the same test: a paginated fork's rollout holds only what

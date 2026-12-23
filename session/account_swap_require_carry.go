@@ -146,10 +146,11 @@ func (i *Instance) requiredCarryAbandonVerdict(account, carriedID string, origin
 	}
 	var offset int64
 	if carriedID != origin.Conversation.ID {
-		// Capture followed a Codex fork. A paginated fork's rollout holds only
-		// what came after the fork point; a fork written whole also holds the
-		// parent's turns, and af cannot tell where the fork begins.
-		if based, err := codexRolloutHistoryBase(path); err != nil || !based {
+		// Capture followed a Codex fork. A paginated fork of the carried thread
+		// holds only what came after the fork point. A fork written whole also
+		// holds the parent's turns, and a fork of another fork continues turns
+		// this rollout does not hold: af cannot place either fork point.
+		if base, err := codexForkBaseThread(path); err != nil || base != origin.Conversation.ID {
 			return &CarriedConversationGrewError{ID: carriedID, Account: account, Why: "it forked, and af cannot place the fork point"}
 		}
 	} else {
