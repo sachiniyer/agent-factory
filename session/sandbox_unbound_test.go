@@ -98,3 +98,32 @@ func TestReloadedHookRowIsNeverSandboxUnbound(t *testing.T) {
 	_, err = inst.AgentServer().Alive()
 	assert.False(t, errors.Is(err, ErrRemoteSandboxUnbound), "got %v", err)
 }
+
+// The outage note a failed owed reattach leaves on an unbound row must not hide
+// Restore, which is exactly the verb that row needs (independent review on
+// 7400029a); a live row with the note still offers no verb.
+func TestUnreachableNoteHidesLifecycleVerbsOnlyOnALiveRow(t *testing.T) {
+	refused := errors.New("sandbox@sandbox-host: Permission denied (publickey).")
+	inst := reloadedSandboxRow(t, "sandbox", &RuntimeCleanupData{Sandbox: &SandboxRuntimeCleanupData{
+		SSHCommand: "ssh fake-target", SessionDir: "/remote/af-sessions/x", RemotePID: "4242",
+		RemoteAddr: "127.0.0.1:1", AgentServerVersion: "1.0.0", TokenRef: "ref",
+	}})
+	require.True(t, inst.SandboxRuntimeUnbound())
+	inst.SetUnreachable(refused)
+	require.NotNil(t, inst.UnreachableSnapshot())
+	assert.Equal(t, LifecycleActionRestore, inst.LifecycleAction(), "TUI: an unbound Lost row with the note offers Restore")
+	assert.Equal(t, LifecycleActionRestore, inst.ToInstanceData().LifecycleAction, "web: the projection offers Restore")
+	rebuilt, err := FromInstanceData(inst.ToInstanceData())
+	require.NoError(t, err)
+	assert.Equal(t, LifecycleActionRestore, rebuilt.LifecycleAction(), "a TUI rebuilt from the projection offers Restore")
+
+	live, err := NewInstance(InstanceOptions{Title: "live", Path: t.TempDir(), Program: "claude"})
+	require.NoError(t, err)
+	live.SetStartedForTest(true)
+	live.ID = "id-live"
+	require.NoError(t, live.Transition(ObserveLiveness(LiveReady)))
+	require.Equal(t, LifecycleActionArchive, live.LifecycleAction(), "setup: a live row offers Archive")
+	live.SetUnreachable(refused)
+	assert.Equal(t, LifecycleActionNone, live.LifecycleAction(), "a live row with the note offers no verb")
+	assert.Equal(t, LifecycleActionNone, live.ToInstanceData().LifecycleAction)
+}
