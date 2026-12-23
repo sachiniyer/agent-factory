@@ -29,6 +29,9 @@ type MoveRecord struct {
 	Program string `json:"program,omitempty"`
 	// Conversation is the source agent's conversation, resumed on a rollback.
 	Conversation *AgentConversationData `json:"conversation,omitempty"`
+	// Branch is the local branch a move back to local set (#8656), so a
+	// rollback restores it — only while it still points where the move set it.
+	Branch *MoveBranchTip `json:"branch,omitempty"`
 	// Held marks a rollback that could not confirm the destination gone: no
 	// agent runs, and the daemon retries the reap at its next start. Clients
 	// see it; the reason is in the daemon log and the caller's error.
@@ -109,6 +112,14 @@ func (r *MoveRecord) ForClients() *MoveRecord {
 	}
 }
 
+// MoveBranchTip is a local branch a move set: its tip before (empty when the
+// move created it) and the tip the move set.
+type MoveBranchTip struct {
+	Name   string `json:"name"`
+	Before string `json:"before,omitempty"`
+	Set    string `json:"set"`
+}
+
 func cloneMoveEndpoint(e MoveEndpoint) MoveEndpoint {
 	if e.Worktree != nil {
 		w := *e.Worktree
@@ -136,6 +147,10 @@ func cloneMoveRecord(r *MoveRecord) *MoveRecord {
 	if r.Conversation != nil {
 		v := *r.Conversation
 		c.Conversation = &v
+	}
+	if r.Branch != nil {
+		v := *r.Branch
+		c.Branch = &v
 	}
 	return &c
 }

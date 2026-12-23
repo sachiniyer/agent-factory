@@ -34,6 +34,13 @@ func SnapshotRef(sessionKey string) string {
 	return "refs/af-move/" + sessionKey + "/snapshot"
 }
 
+// FetchedHeadRef is where a move back to local fetches the sandbox's branch
+// before it may move the local one (#8656): private and per session, like
+// SnapshotRef, and removed with it by RemoveLeftovers.
+func FetchedHeadRef(sessionKey string) string {
+	return "refs/af-move/" + sessionKey + "/head"
+}
+
 const snapshotMessage = "af: move snapshot (uncommitted + untracked work)"
 
 // Snapshot is a self-contained, transferable copy of a worktree: the branch
@@ -211,9 +218,11 @@ func CheckMovable(ctx context.Context, worktree, branch string) error {
 func RemoveLeftovers(repo, sessionKey, dir string) error {
 	var errs []error
 	if repo != "" && validSessionKey(sessionKey) {
-		if _, err := Git(repo, "update-ref", "-d", SnapshotRef(sessionKey)); err != nil {
-			if _, verr := Git(repo, "rev-parse", "--verify", "--quiet", SnapshotRef(sessionKey)); verr == nil {
-				errs = append(errs, err)
+		for _, ref := range []string{SnapshotRef(sessionKey), FetchedHeadRef(sessionKey)} {
+			if _, err := Git(repo, "update-ref", "-d", ref); err != nil {
+				if _, verr := Git(repo, "rev-parse", "--verify", "--quiet", ref); verr == nil {
+					errs = append(errs, err)
+				}
 			}
 		}
 	}

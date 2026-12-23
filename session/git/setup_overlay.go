@@ -134,6 +134,12 @@ func (g *GitWorktree) SetSetupOverlayDir(dir string) {
 	g.setupOverlayDir = dir
 }
 
+// SetBeforeHooks sets the callback Setup runs once a new worktree is placed
+// and before the setup overlay and hooks; its error fails the Setup.
+func (g *GitWorktree) SetBeforeHooks(fn func(worktreePath string) error) {
+	g.beforeHooks = fn
+}
+
 // SetupOverlayError reports why the payload copy failed, or "" when it
 // applied cleanly (or no payload existed). The instance reads this after the
 // worktree create and records it on the row — an overlay failure is

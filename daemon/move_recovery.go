@@ -247,7 +247,7 @@ func (m *Manager) recoverMove(repoID, key string, inst *session.Instance, stop <
 		return m.settleMove(repoID, inst)
 	case move.ActionReapThenResume:
 		ctx, cancel := stopContext(stop)
-		rerr := session.ReapMoveDestination(ctx, inst.Title, rec.Destination)
+		rerr := rec.ReapDestination(ctx, inst.Title)
 		cancel()
 		if stopping(stop) {
 			return errMoveRecoveryStoodDown
@@ -313,7 +313,7 @@ func (m *Manager) settleMoveBeforeKill(repoID, key string, inst *session.Instanc
 		_ = inst.Transition(session.EndMove())
 		return inst, nil
 	}
-	if err := session.ReapMoveDestination(context.Background(), inst.Title, rec.Destination); err != nil {
+	if err := rec.ReapDestination(context.Background(), inst.Title); err != nil {
 		return nil, fmt.Errorf("kill of session %q was not started: it is mid-move and its sandbox could not be confirmed gone: %w", inst.Title, err)
 	}
 	src, err := m.moveSourceRow(repoID, key, inst, rec)

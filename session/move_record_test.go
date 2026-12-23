@@ -27,6 +27,7 @@ func fullMoveRecord(p move.Phase) *MoveRecord {
 		Program:      "claude",
 		Conversation: &AgentConversationData{Agent: "claude", ID: "conv-1"},
 		Held:         true,
+		Branch:       &MoveBranchTip{Name: "feat", Before: "abc", Set: "def"},
 	}
 }
 
@@ -114,6 +115,7 @@ var moveRecordClientFields = map[string]bool{
 	"MoveEndpoint.RuntimeCleanup": false,
 	"MoveEndpoint.TmuxName":       false,
 	"MoveRecord.Held":             true,
+	"MoveRecord.Branch":           false,
 }
 
 // #8656 (Codex on 0ff0b16a): every client projection — the snapshot and events
