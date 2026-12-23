@@ -7205,7 +7205,8 @@ async function createSession(input, token2) {
     title_base: input.title,
     repo_path: input.repoPath,
     program: input.program,
-    prompt: input.prompt
+    prompt: input.prompt,
+    validate_first: true
   };
   const backend = (input.backend ?? "").trim();
   const host = hostFromChoiceValue(backend);
@@ -13980,17 +13981,24 @@ function directoryPicker(callbacks) {
 
 // src/programs.ts
 var PROGRAM_REPO_DEFAULT = "";
-function programChoices(catalog, keep = "") {
+function notFound(catalog, name) {
+  return catalog?.programs.some((p) => p.name === name && p.not_found === true) ?? false;
+}
+function programLabel(catalog, name) {
+  return notFound(catalog, name) ? `${name} (not on PATH)` : name;
+}
+function programChoices(catalog, keep = "", marked = false) {
+  const marks = marked ? catalog : null;
   const choices = [
     {
       value: PROGRAM_REPO_DEFAULT,
       // "Repo default" with no parenthetical when the daemon reports no default —
       // naming an agent there would be inventing one.
-      label: catalog === null || catalog.default === "" ? "Repo default" : `Repo default (${catalog.default})`
+      label: catalog === null || catalog.default === "" ? "Repo default" : `Repo default (${catalog.default}${notFound(marks, catalog.default) ? " \xB7 not on PATH" : ""})`
     }
   ];
   for (const opt of catalog?.programs ?? []) {
-    choices.push({ value: opt.name, label: opt.name });
+    choices.push({ value: opt.name, label: programLabel(marks, opt.name) });
   }
   const extra = keep.trim();
   if (extra !== "" && !choices.some((c) => c.value === extra)) {
@@ -14156,7 +14164,7 @@ function newSessionModal(projects, defaultProject2, callbacks) {
       }
       programsPending = false;
       programCatalog = catalog;
-      programs = programChoices(catalog);
+      programs = programChoices(catalog, "", true);
       renderPrograms();
     }).catch(() => {
       if (seq !== loadSeq) {

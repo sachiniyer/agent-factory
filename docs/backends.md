@@ -4,6 +4,8 @@ For anyone who wants a session's agent to run somewhere other than this machine.
 After this page you will know what each backend needs, how to point a repository
 at one, and what changes about tabs, archive, and restore when a session is
 off-box.
+For the whole layout, a daemon on one machine with sessions and clients
+elsewhere, start at [One daemon, many machines](topology.md).
 
 A session's **backend** decides *where* its workspace and agent run. Every
 backend exposes the same session surface — attach, preview, prompt delivery, the
@@ -2391,26 +2393,26 @@ What the sandbox host needs, and what af does to it:
     launch command or PID, the recorded PID still alive, or the host
     cannot tell — is reported and left alone, so a slow agent-server is
     never doubled.
-  - **Reattach is not attempted or fails** (no persisted runtime identity, the
-    host does not answer, or the agent-server is not restartable above). The
-    row stays Lost and holds *no* agent-server client: it carries the "not
-    provisioned" sentinel (`ErrRemoteSandboxNotProvisioned`), which restore
-    reads as *absent* (`probeAbsent` in `daemon/restore.go` and
-    `daemon/lostrestore_attempt.go`), not as a sandbox that answered dead. Absent
-    means replacement is unconditional: the old runtime is torn down and a
-    fresh sandbox is provisioned from the session's branch on `origin`. A hook
-    session whose project configures `resume_cmd` is the exception ([remote
-    hooks](remote-hooks.md#idle-pause-pause_cmd-and-resume_cmd)): restore wakes
-    and reattaches the existing sandbox first, and refuses rather than replacing
-    a host that will not wake. **Nothing is pushed first, so work the sandbox
-    never pushed is not preserved on this path**; only what already reached
-    `origin` comes back.
-    For a branch af chose at create and never saw pushed, the daemon verifies
-    it at `origin` before fetching; an `origin` it cannot reach refuses the
-    restore and reaps nothing rather than guess the branch.
-    Provisioning needs the host, so a host that is still unreachable fails
-    that attempt and the row stays Lost, but that is the provision failing,
-    not a guard.
+  - **Reattach fails at startup** (the host does not answer, or the
+    agent-server is not restartable above) for an `ssh`/`sandbox` row that
+    persisted a runtime identity. The row loads Lost and not started, with no
+    agent-server client. af knows the workspace may still be on the host, so the
+    row's probe reads *unbound* (`ErrRemoteSandboxUnbound`), which is not
+    evidence that anything is gone. `af sessions restore` reattaches it
+    (#5571 W1.6): a host that answers is bound again with nothing re-provisioned
+    or re-cloned, and an agent-server the host proves dead is restarted in place
+    as above. If the host still does not answer, the restore is **refused** and
+    the row is left exactly as it was; retry once the host is back. The daemon
+    does not yet retry this reattach on its own for `ssh`/`sandbox` rows, so the
+    restore (or a daemon restart) is what brings the row back. Rows already in
+    this state from an earlier af version take the same path. Before W1.6,
+    restore refused these rows as "not started", `--force-reap` included.
+  - **No reattachable identity** (an `ssh`/`sandbox` row written before the
+    runtime identity existed). The row also loads Lost and not started, and
+    carries the "not provisioned" sentinel (`ErrRemoteSandboxNotProvisioned`).
+    `af sessions restore` refuses it as "not started", with or without
+    `--force-reap`, and nothing is reaped; `af sessions kill` removes it. Hook
+    sessions follow [remote hooks](remote-hooks.md#idle-pause-pause_cmd-and-resume_cmd).
   - **A live client sees the agent die** (no restart involved, or the row was
     reattached first). If the agent-server answers that the agent is gone, the
     sandbox is still there. When it advertises `relaunch` recovery relaunches
@@ -2419,9 +2421,17 @@ What the sandbox host needs, and what af does to it:
     refuses to replace anything if that push does not land. If it does not
     answer at all, the probe is unknown and replacement is refused:
     unreachable is not dead.
-  - **`--force-reap`** replaces a sandbox that answered dead, or one that could
-    not be probed, without pushing it; it still requires the session's branch
-    to be known so the replacement never lands on the default branch.
+  - **`--force-reap`** replaces a sandbox that answered dead, one that could
+    not be probed, or an unbound one restore could not reattach, without
+    pushing it; it still requires the session's branch to be known so the
+    replacement never lands on the default branch. It deletes the session's
+    workspace on the host, so everything there that is not on `origin` is
+    discarded: uncommitted and untracked files, and commits that were never
+    pushed. For a branch af chose at create and never saw pushed, the daemon
+    verifies it at `origin` before fetching; an `origin` it cannot reach
+    refuses the restore and reaps nothing rather than guess the branch. The
+    reap needs the host, so a host that still does not answer fails the
+    attempt and the row stays Lost.
 
 Work that matters should therefore reach `origin` before a daemon restart can
 leave a row un-reattached. For an `ssh`/`sandbox` session, the default archive

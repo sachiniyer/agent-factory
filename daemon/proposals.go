@@ -301,7 +301,15 @@ func (s *controlServer) CheckpointProposal(req CheckpointProposalRequest, resp *
 	if err := s.requireStateMutationAdmission(); err != nil {
 		return err
 	}
-	out, err := s.manager.proposalService().Checkpoint(req.SessionID)
+	svc := s.manager.proposalService()
+	var out *proposal.Checkpoint
+	var err error
+	if req.WorkingCopy {
+		// A working copy's checkpoint (#8654): the docs it sends, merged.
+		out, err = svc.CheckpointUpload(req.SessionID, req.Docs)
+	} else {
+		out, err = svc.Checkpoint(req.SessionID)
+	}
 	if err != nil {
 		return err
 	}

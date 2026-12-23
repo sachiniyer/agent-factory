@@ -1,0 +1,226 @@
+package daemon
+
+import (
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/sachiniyer/agent-factory/config"
+	"github.com/sachiniyer/agent-factory/internal/runtimetoken"
+	"github.com/sachiniyer/agent-factory/session"
+)
+
+// #5571 W1.6: a listed host that is down when the daemon starts leaves its
+// ssh/sandbox rows unbound, Lost and unstarted. On master restore refused such a
+// row outright ("is not started"), --force-reap included, so the session came
+// back only through a daemon restart after its host returned. Restore now
+// reattaches the workspace the row already has, never reaps it unasked, and
+// --force-reap replaces it as its help says.
+
+type returningHost struct {
+	srv *httptest.Server
+	up  atomic.Bool
+	// agentDead makes the agent-server answer that its agent is gone.
+	agentDead atomic.Bool
+	mu        sync.Mutex
+	paths     []string
+	// watch is the row whose Kill affordance each dial records: the restore's
+	// fence must hide Kill for the whole reconnect, as on the ordinary path.
+	watch         *session.Instance
+	killAtDial    []bool
+	projectedKill []bool
+}
+
+func newReturningHost(t *testing.T) *returningHost {
+	t.Helper()
+	h := &returningHost{}
+	h.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h.mu.Lock()
+		h.paths = append(h.paths, r.URL.Path)
+		h.mu.Unlock()
+		if r.URL.Path != "/v1/agent/alive" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"alive": !h.agentDead.Load()}})
+	}))
+	t.Cleanup(h.srv.Close)
+	return h
+}
+
+// tunnel stands in for the ssh -L reattach opens: it fails while the host is down.
+func (h *returningHost) tunnel(string) (*session.AgentServerEndpoint, error) {
+	h.mu.Lock()
+	if h.watch != nil {
+		h.killAtDial = append(h.killAtDial, h.watch.CanKill())
+		h.projectedKill = append(h.projectedKill, h.watch.ToInstanceData().CanKill)
+	}
+	h.mu.Unlock()
+	if !h.up.Load() {
+		return nil, errors.New("ssh: connect to host sandbox-host port 22: Connection timed out")
+	}
+	return &session.AgentServerEndpoint{URL: h.srv.URL}, nil
+}
+
+func (h *returningHost) requested() []string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return append([]string(nil), h.paths...)
+}
+
+// reloadUnboundSandboxRow registers the row a daemon (this version or an older
+// one that wrote the W1.1 identity) loads from instances.json for a session whose
+// host did not answer at startup. Its reap only counts: the host is reachable
+// by the time it would run, so a call is a deleted workspace.
+func reloadUnboundSandboxRow(t *testing.T, m *Manager, repoID, repoPath, title, branch string, h *returningHost) (*session.Instance, *atomic.Int32) {
+	t.Helper()
+	_, err := runtimetoken.EnsureKey()
+	require.NoError(t, err)
+	ref, err := runtimetoken.NewTokenRef()
+	require.NoError(t, err)
+	data := session.InstanceData{
+		ID: "id-" + title, Title: title, Path: repoPath, Program: "claude", Branch: branch,
+		Status: session.Running, Liveness: session.LiveRunning, BackendType: "sandbox",
+		RuntimeCleanup: &session.RuntimeCleanupData{Sandbox: &session.SandboxRuntimeCleanupData{
+			SSHCommand: "ssh sandbox-host", SessionDir: "/home/af/.af-sessions/" + title, RemotePID: "4242",
+			RemoteAddr: "127.0.0.1:7777", AgentServerVersion: session.DaemonVersion(), TokenRef: ref,
+		}},
+	}
+	raw, err := json.Marshal([]session.InstanceData{data})
+	require.NoError(t, err)
+	require.NoError(t, config.LoadState().SaveInstances(repoID, raw))
+	inst, err := session.FromInstanceData(data)
+	require.NoError(t, err)
+	session.SetReattachTunnelForTest(inst, h.tunnel)
+	reaps := &atomic.Int32{}
+	session.SetRuntimeTeardownForTest(inst, func() error {
+		reaps.Add(1)
+		return nil
+	})
+	require.True(t, inst.SandboxRuntimeUnbound(), "setup: the row must be the unbound shape under test")
+	require.False(t, inst.Started(), "setup: the loader leaves an unbound row unstarted")
+	h.mu.Lock()
+	h.watch = inst
+	h.mu.Unlock()
+	m.mu.Lock()
+	m.instances[daemonInstanceKey(repoID, title)] = inst
+	m.mu.Unlock()
+	return inst, reaps
+}
+
+func TestRestoreReattachesAnUnboundSandboxRowInsteadOfReplacingIt(t *testing.T) {
+	manager, repoID, repoPath := newStatusTestManager(t)
+	host := newReturningHost(t)
+	inst, reaps := reloadUnboundSandboxRow(t, manager, repoID, repoPath, "host-was-down", "", host)
+
+	// The host is still down: nothing proves the workspace gone, so restore refuses.
+	_, _, err := manager.RestoreSession(RestoreSessionRequest{Title: "host-was-down", RepoID: repoID})
+	require.Error(t, err, "restore replaced a sandbox it could not reach")
+	assert.Contains(t, err.Error(), "could not reconnect")
+	assert.Contains(t, err.Error(), "discard anything it has not pushed")
+	assert.Zero(t, reaps.Load(), "the workspace was reaped while its host was down")
+	assert.Equal(t, session.LiveLost, inst.GetLiveness())
+	assert.True(t, inst.SandboxRuntimeUnbound(), "a refused restore leaves the row reattachable")
+	assert.False(t, inst.Started(), "a refused restore leaves the row as the loader gave it")
+
+	// The host returns: restore reattaches the workspace it already has.
+	host.up.Store(true)
+	_, _, err = manager.RestoreSession(RestoreSessionRequest{Title: "host-was-down", RepoID: repoID})
+	require.NoError(t, err)
+	assert.Zero(t, reaps.Load(), "restore reaped the workspace (and its unpushed work) on a host that came back")
+	assert.NotEqual(t, session.LiveLost, inst.GetLiveness())
+	assert.False(t, inst.SandboxRuntimeUnbound(), "the row is bound to its agent-server again")
+	host.mu.Lock()
+	killAtDial, projected := append([]bool(nil), host.killAtDial...), append([]bool(nil), host.projectedKill...)
+	host.mu.Unlock()
+	require.Len(t, killAtDial, 2, "each restore dialled the host once")
+	for i := range killAtDial {
+		assert.False(t, killAtDial[i], "Kill was offered while the restore's reconnect held the claim (dial %d)", i)
+		assert.False(t, projected[i], "the projected can_kill offered Kill during the reconnect (dial %d)", i)
+	}
+	assert.True(t, inst.CanKill(), "the fence is released once the restore returns")
+	for _, p := range host.requested() {
+		assert.False(t, strings.Contains(p, "provision") || strings.Contains(p, "launch"),
+			"a reattach sends no provision or launch, got %s", p)
+	}
+}
+
+func TestForceReapOfAnUnboundSandboxRowWithoutADurableBranchRefusesAndUnadmits(t *testing.T) {
+	manager, repoID, repoPath := newStatusTestManager(t)
+	host := newReturningHost(t)
+	host.up.Store(true)
+	inst, reaps := reloadUnboundSandboxRow(t, manager, repoID, repoPath, "force-no-branch", "", host)
+
+	// --force-reap is admitted past the started rule, skips the reattach, and
+	// reaches the indeterminate arm, whose durable-branch guard refuses a row with
+	// no recorded branch rather than cloning the default branch.
+	_, _, err := manager.RestoreSession(RestoreSessionRequest{Title: "force-no-branch", RepoID: repoID, ForceReap: true})
+	require.Error(t, err)
+	assert.NotContains(t, err.Error(), "is not started", "--force-reap must reach the replacement path")
+	assert.Contains(t, err.Error(), "cannot replace the sandbox")
+	assert.Zero(t, reaps.Load())
+	assert.Empty(t, host.requested(), "--force-reap skips the reattach")
+	assert.False(t, inst.Started(), "a forced restore that replaced nothing un-admits the row")
+	assert.True(t, inst.SandboxRuntimeUnbound())
+}
+
+func TestForceReapOfAnUnboundSandboxRowReapsItsWorkspace(t *testing.T) {
+	manager, repoID, repoPath := newStatusTestManager(t)
+	host := newReturningHost(t)
+	host.up.Store(true)
+	_, reaps := reloadUnboundSandboxRow(t, manager, repoID, repoPath, "force-branch", "af/force-branch", host)
+
+	// With the branch durable, the flag does what its help says: the recorded
+	// workspace is reaped for a replacement (which this fixture cannot provision).
+	_, _, _ = manager.RestoreSession(RestoreSessionRequest{Title: "force-branch", RepoID: repoID, ForceReap: true})
+	assert.Equal(t, int32(1), reaps.Load(), "--force-reap did not replace the unbound sandbox")
+	assert.Empty(t, host.requested(), "--force-reap skips the reattach")
+}
+
+func TestUnboundSandboxRowCarryingTheOutageFlagTakesTheReattachPath(t *testing.T) {
+	// The one state both restore paths could seem to claim: an unbound
+	// ssh/sandbox row that also carries the W1.3 outage flag. #8672's in-place
+	// restore serves live hook rows; this row is Lost and ssh/sandbox, so it is
+	// reattached here and is never refused as "still marked live".
+	manager, repoID, repoPath := newStatusTestManager(t)
+	host := newReturningHost(t)
+	host.up.Store(true)
+	inst, reaps := reloadUnboundSandboxRow(t, manager, repoID, repoPath, "flagged-unbound", "", host)
+	inst.SetUnreachable(errors.New("ssh: connect to host sandbox-host port 22: Connection timed out"))
+	require.NotNil(t, inst.UnreachableSnapshot())
+
+	_, _, err := manager.RestoreSession(RestoreSessionRequest{Title: "flagged-unbound", RepoID: repoID})
+	require.NoError(t, err)
+	assert.Zero(t, reaps.Load())
+	assert.False(t, inst.SandboxRuntimeUnbound(), "the row is bound to its agent-server again")
+	assert.Nil(t, inst.UnreachableSnapshot(), "the answered reattach retires the outage flag")
+}
+
+func TestRestoreOfAnUnboundRowWhoseAgentDiedTakesTheRecoveryNotTheHeal(t *testing.T) {
+	// Codex on 3d3d5565: the host returns with its agent-server up but the agent
+	// dead. The reattach succeeds, so it must not leave the row Running: the
+	// restore's probe answers dead and the recovery that follows needs Lost.
+	// This stand-in advertises no relaunch and refuses the push, so the
+	// preserve-first recovery refuses, and the row stays Lost and unreaped.
+	manager, repoID, repoPath := newStatusTestManager(t)
+	host := newReturningHost(t)
+	host.up.Store(true)
+	host.agentDead.Store(true)
+	inst, reaps := reloadUnboundSandboxRow(t, manager, repoID, repoPath, "agent-died", "", host)
+
+	_, _, err := manager.RestoreSession(RestoreSessionRequest{Title: "agent-died", RepoID: repoID})
+	require.Error(t, err, "a dead agent was healed as if it were alive")
+	assert.NotContains(t, err.Error(), "is not lost", "the recovery was refused because the reattach marked the row Running")
+	assert.Equal(t, session.LiveLost, inst.GetLiveness(), "a dead agent must not be left marked Running")
+	assert.Zero(t, reaps.Load())
+	assert.Contains(t, host.requested(), "/v1/agent/archive", "the preserve-first recovery ran")
+}

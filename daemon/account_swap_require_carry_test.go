@@ -9,6 +9,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/sachiniyer/agent-factory/session"
+	sessiongit "github.com/sachiniyer/agent-factory/session/git"
 	"github.com/sachiniyer/agent-factory/session/tmux"
 )
 
@@ -20,13 +21,17 @@ import (
 // TestResumeFromLimitAbandonsACarryWhoseLaunchDidNotSurvive's fresh start.
 func TestResumeFromLimitReturnsARequireCarrySwapToItsOwnConversation(t *testing.T) {
 	m, repo, inst, backend := newAutoResumeManager(t, "", false, "continue", time.Now().Add(time.Hour))
-	// An ambient Claude home, as carryHandoffFixture gives one: the verdict
-	// re-plans the committed carry, and with no home to resolve af cannot
-	// place either copy, so it would rightly launch nothing. Here neither
+	// A worktree and an ambient Claude home, as carryHandoffFixture gives
+	// them: the verdict re-plans the committed carry, which needs the
+	// session's launch directory to find its transcripts. Without one af
+	// cannot place either copy and rightly launches nothing. Here neither
 	// home holds the conversation, so nothing ran on "work" to lose.
 	t.Setenv("HOME", t.TempDir())
 	t.Setenv("CLAUDE_CONFIG_DIR", "")
 	require.NoError(t, os.Unsetenv("CLAUDE_CONFIG_DIR"))
+	gw, err := sessiongit.NewGitWorktreeFromStorage(inst.Path, inst.Path, inst.Title, "main", "", false, true)
+	require.NoError(t, err)
+	inst.SetGitWorktreeForTest(gw)
 	configureLimitAccountCandidate(t, m, "work")
 	own := session.AgentConversationData{Agent: tmux.ProgramClaude, ID: carryHandoffConversationID,
 		CaptureKind: session.ConversationCaptureInjected}
@@ -37,7 +42,7 @@ func TestResumeFromLimitReturnsARequireCarrySwapToItsOwnConversation(t *testing.
 		RequireCarry:          &session.AccountSwapOrigin{Auto: true, Conversation: own},
 	})
 
-	_, err := m.resumeFromLimitOutcome(ResumeFromLimitRequest{Title: inst.Title, RepoID: repo})
+	_, err = m.resumeFromLimitOutcome(ResumeFromLimitRequest{Title: inst.Title, RepoID: repo})
 	var reverted *carryRevertedError
 	require.ErrorAs(t, err, &reverted, "the move did not happen, and the resume says so")
 

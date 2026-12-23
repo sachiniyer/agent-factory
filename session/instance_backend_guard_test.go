@@ -108,6 +108,9 @@ var backendReadersUnderLock = map[string]bool{
 	// wake failure mirrored onto that backend's transport.
 	"HookRuntimeUnbound":       true,
 	"setHostWakeFailureLocked": true,
+	// sandboxRuntimeUnboundLocked (#5571 W1.6) is the ssh/sandbox twin of
+	// HookRuntimeUnbound; its callers hold i.mu.
+	"sandboxRuntimeUnboundLocked": true,
 }
 
 // TestBackendFieldIsOnlyReadUnderLock is a source-level guard for #2096/#2165.

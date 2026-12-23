@@ -281,9 +281,17 @@ test("a scoped create carries a name and nothing else new", async () => {
 
   assert.deepEqual(
     Object.keys(cap.body).sort(),
-    ["account", "program", "prompt", "repo_path", "title_base"],
+    ["account", "program", "prompt", "repo_path", "title_base", "validate_first"],
     "the account field adds a name to the request and nothing that could carry a secret",
   );
+});
+
+// #6404: the web create asks the daemon to refuse a missing agent before it
+// creates anything, the same check `af sessions create` and the TUI run.
+test("createSession asks the daemon to validate before creating", async () => {
+  const cap = stubFetch();
+  await createSession(createInput(), "tok");
+  assert.equal(cap.body.validate_first, true);
 });
 
 // The checkout-on-create contract (#8449): `af sessions create --here`.
