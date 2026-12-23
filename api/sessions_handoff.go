@@ -130,8 +130,10 @@ deleted with the sandbox (the output's ignored_deleted lists them; left_behind
 is set only by a move to hook). Anything else the sandbox holds outside the
 session's checkout refuses the move, listed, whatever the flags: another
 worktree's commits and files (the clone's own directory included), commits on
-no pushed branch, stashes, and submodule commits no remote has. A sandbox whose
-af is too old to measure this is refused; upgrade it.
+no pushed branch or other ref, stashes, and submodule commits no remote has. A
+sandbox whose af is too old to measure this is refused; upgrade it. Files
+outside the repository (the sandbox's home directory, /tmp) are not measured
+and are deleted with the sandbox.
 
 --dry-run, with --backend, checks a move without making it: the output lists
 every refusal, a move back's ignored files, and whether it would move.

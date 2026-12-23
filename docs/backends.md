@@ -1754,11 +1754,15 @@ where `delete_cmd` is a real risk.
   because only the checkout comes back and the whole sandbox is deleted:
   another worktree's commits, changed, untracked and ignored files (the
   clone's own directory included, named by path), commits that neither the
-  session's branch nor a pushed branch holds and the branches that hold them,
-  and submodule commits no remote has. `--discard-ignored` never covers these:
-  deal with them in the sandbox, or push them. A worktree af cannot read (one
-  that is locked, or registered with its directory gone) refuses too, and so
-  does a sandbox whose af is too old to measure any of this: upgrade it.
+  session's branch nor a pushed branch holds and the refs that hold them
+  (branches, tags, `refs/worktree/*`, any other ref), and submodule commits
+  and stashes no remote has. `--discard-ignored` never covers these: deal with
+  them in the sandbox, or push them. A worktree af cannot read (one that is
+  locked, or registered with its directory gone) refuses too, and so does a
+  sandbox whose af is too old to measure any of this: upgrade it.
+- **Files outside the repository are not measured** — the sandbox's home
+  directory, `/tmp` — and are deleted with the sandbox. Copy out anything you
+  need there first.
 - **The conversation comes back.** Only claude and codex conversations can;
   any other agent is refused, naming it. af asks the sandbox's agent-server for
   the conversation af recorded for the session, after the stop, and accepts

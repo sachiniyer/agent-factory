@@ -135,7 +135,7 @@ func TestMoveBackRefusal(t *testing.T) {
 		"gone":           {WorkspaceFacts{}, "workspace is gone"},
 		"stash":          {WorkspaceFacts{Exists: true, Stashes: 2}, "2 stash"},
 		"not measured":   {WorkspaceFacts{Exists: true}, "upgrade the sandbox's af"},
-		"other branches": {WorkspaceFacts{Exists: true, Beyond: &MoveBackBeyond{Commits: 1, Branches: []string{"x"}}}, "1 commit(s) neither on the session's branch nor pushed, on the branch(es) x"},
+		"other branches": {WorkspaceFacts{Exists: true, Beyond: &MoveBackBeyond{Commits: 1, Refs: []string{"x"}}}, "1 commit(s) neither on the session's branch nor pushed, on x"},
 		"ignored":        {WorkspaceFacts{Exists: true, Beyond: nothing, Ignored: []string{".env", "node_modules/"}}, ".env, node_modules/; copy them out, or pass --discard-ignored"},
 	} {
 		require.ErrorContains(t, MoveBackRefusal(tc.f, false, nil), tc.want, name)

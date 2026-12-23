@@ -27,13 +27,14 @@ import (
 type MoveBackBeyond struct {
 	// Worktrees are the other worktrees that hold something, each with what.
 	Worktrees []BeyondWorktree `json:"worktrees,omitempty"`
-	// Commits counts the distinct commits reachable from a local branch, a tag
-	// or any worktree's HEAD that the session's HEAD and every remote-tracking
-	// ref lack.
+	// Commits counts the distinct commits reachable from any ref or any
+	// worktree's HEAD — except remote-tracking refs, the stash and af's move
+	// refs — that the session's HEAD and every remote-tracking ref lack.
 	Commits int `json:"commits,omitempty"`
-	// Branches are the local branches other than the session's that hold such
-	// commits, checked out or not.
-	Branches []string `json:"branches,omitempty"`
+	// Refs are the refs other than the session's branch that hold such
+	// commits: a branch by its short name, checked out or not, any other ref
+	// in full (refs/worktree/* with the worktree it belongs to).
+	Refs []string `json:"refs,omitempty"`
 	// Submodules are submodules, in any worktree, with commits no remote of
 	// theirs holds: "<worktree path>: <submodule path>".
 	Submodules []string `json:"submodules,omitempty"`
@@ -88,22 +89,25 @@ func measureMoveBackBeyond(checkout string) *MoveBackBeyond {
 	registered := make([]string, 0, len(trees))
 	for _, t := range trees {
 		registered = append(registered, resolvedPath(t.path))
-	}
-	var heads []string
-	for _, t := range trees {
-		if t.head != "" && strings.Trim(t.head, "0") != "" {
-			heads = append(heads, t.head)
-		}
 		if resolvedPath(t.path) == self {
 			sessionBranch = t.branch
-			b.measureSubmodules(t.path)
+		}
+	}
+	commits := map[string]bool{}
+	for _, t := range trees {
+		if t.gone {
+			if resolvedPath(t.path) != self {
+				unreadable("the worktree %s, registered but its directory is gone (git worktree prune removes the registration)", t.path)
+			}
 			continue
 		}
-		switch {
-		case t.gone:
-			unreadable("the worktree %s, registered but its directory is gone (git worktree prune removes the registration)", t.path)
+		// Every worktree's refs, its own refs/worktree/* and HEAD included.
+		b.measureRefs(t.path, sessionHead, sessionBranch, commits)
+		b.measureSubmodules(t.path)
+		if resolvedPath(t.path) == self {
 			continue
-		case t.locked:
+		}
+		if t.locked {
 			unreadable("the worktree %s, which is locked (git worktree lock)", t.path)
 			continue
 		}
@@ -114,60 +118,105 @@ func measureMoveBackBeyond(checkout string) *MoveBackBeyond {
 		if w.Commits > 0 || len(w.Changed) > 0 || len(w.Ignored) > 0 {
 			b.Worktrees = append(b.Worktrees, w)
 		}
-		b.measureSubmodules(t.path)
 	}
-	args := append([]string{"rev-list", "--branches", "--tags"}, heads...)
-	if out, err := runWorkspaceGit(checkout, append(args, "--not", sessionHead, "--remotes")...); err != nil {
-		unreadable("the repository's commits")
-	} else {
-		b.Commits = countLines(out)
-	}
-	refs, err := runWorkspaceGit(checkout, "for-each-ref", "--format=%(refname:short)", "refs/heads")
-	if err != nil {
-		unreadable("the repository's branches")
-		return b
-	}
-	for _, name := range strings.Fields(string(refs)) {
-		if name == sessionBranch {
-			continue
-		}
-		out, err := runWorkspaceGit(checkout, "rev-list", "-n1", "refs/heads/"+name, "--not", sessionHead, "--remotes")
-		switch {
-		case err != nil:
-			unreadable("the branch %s", name)
-		case strings.TrimSpace(string(out)) != "":
-			b.Branches = append(b.Branches, name)
-		}
-	}
+	b.Commits = len(commits)
 	return b
 }
 
-// measureBeyondWorktree reads what one other worktree holds. A path that is
-// itself, or contains, a registered worktree is that worktree's, not this
-// one's: a checkout nested inside the clone's directory shows there as an
-// untracked directory. ok is false when a read failed.
+// moveBackRefExcludes are the refs whose commits a move back does not weigh:
+// remote-tracking refs (pushed), the stash (refused on its own) and af's own
+// move refs, each by its exact prefix.
+var moveBackRefExcludes = []string{"refs/remotes/", "refs/stash", "refs/af-move/"}
+
+// measureRefs adds, as read from the worktree at dir, the commits every ref
+// holds that neither the session's HEAD nor a remote-tracking ref contains —
+// branches, tags, HEAD, refs/worktree/* (each worktree has its own) and any
+// other ref — and names each ref that holds one.
+func (b *MoveBackBeyond) measureRefs(dir, sessionHead, sessionBranch string, commits map[string]bool) {
+	args := []string{"rev-list"}
+	for _, ex := range moveBackRefExcludes {
+		args = append(args, "--exclude="+ex+"*")
+	}
+	out, err := runWorkspaceGit(dir, append(args, "--all", "--not", sessionHead, "--remotes")...)
+	if err != nil {
+		b.Unreadable = append(b.Unreadable, fmt.Sprintf("the commits seen from %s", dir))
+		return
+	}
+	for _, c := range strings.Fields(string(out)) {
+		commits[c] = true
+	}
+	refs, err := runWorkspaceGit(dir, "for-each-ref", "--format=%(refname)")
+	if err != nil {
+		b.Unreadable = append(b.Unreadable, fmt.Sprintf("the refs seen from %s", dir))
+		return
+	}
+	for _, ref := range strings.Fields(string(refs)) {
+		if ref == "refs/heads/"+sessionBranch || slices.ContainsFunc(moveBackRefExcludes, func(ex string) bool { return strings.HasPrefix(ref, ex) }) {
+			continue
+		}
+		name := strings.TrimPrefix(ref, "refs/heads/")
+		if strings.HasPrefix(ref, "refs/worktree/") {
+			name = ref + " (worktree " + dir + ")"
+		}
+		if slices.Contains(b.Refs, name) {
+			continue
+		}
+		held, err := runWorkspaceGit(dir, "rev-list", "-n1", ref, "--not", sessionHead, "--remotes")
+		switch {
+		case err != nil:
+			b.Unreadable = append(b.Unreadable, "the ref "+name)
+		case strings.TrimSpace(string(held)) != "":
+			b.Refs = append(b.Refs, name)
+		}
+	}
+}
+
+// measureBeyondWorktree reads what one other worktree holds. Only an entry
+// that is itself a registered worktree belongs to that worktree; a directory
+// that merely contains one (Claude Code's .claude/worktrees/) is listed file
+// by file, so nothing beside the nested worktree hides behind it. ok is false
+// when a read failed.
 func measureBeyondWorktree(t linkedWorktree, sessionHead string, registered []string) (BeyondWorktree, bool) {
 	w := BeyondWorktree{Path: t.path, Branch: t.branch}
 	ok := true
 	root := resolvedPath(t.path)
-	foreign := func(rel string) bool {
-		abs := filepath.Join(root, strings.TrimSuffix(rel, "/"))
-		for _, r := range registered {
-			if r != root && (r == abs || strings.HasPrefix(r, abs+string(filepath.Separator))) {
-				return true
-			}
-		}
-		return false
+	abs := func(rel string) string { return filepath.Join(root, strings.TrimSuffix(rel, "/")) }
+	isWorktree := func(rel string) bool {
+		a := abs(rel)
+		return slices.ContainsFunc(registered, func(r string) bool { return r != root && r == a })
 	}
-	if out, err := runWorkspaceGit(t.path, "status", "--porcelain", "-z", "--untracked-files=normal"); err != nil {
+	holdsWorktree := func(rel string) bool {
+		a := abs(rel) + string(filepath.Separator)
+		return slices.ContainsFunc(registered, func(r string) bool { return r != root && strings.HasPrefix(r, a) })
+	}
+	if out, err := runWorkspaceGit(t.path, "status", "--porcelain", "-z", "--untracked-files=all"); err != nil {
 		ok = false
 	} else {
-		w.Changed = porcelainPaths(string(out), foreign)
+		w.Changed = porcelainPaths(string(out), isWorktree)
 	}
 	if ignored, err := move.IgnoredPaths(context.Background(), t.path); err != nil {
 		ok = false
 	} else {
-		w.Ignored = slices.DeleteFunc(ignored, foreign)
+		for _, p := range ignored {
+			switch {
+			case isWorktree(p):
+			case holdsWorktree(p):
+				// --directory folded a directory holding a worktree into one
+				// entry: list what is in it instead.
+				out, err := runWorkspaceGit(t.path, "ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--", p)
+				if err != nil {
+					ok = false
+					continue
+				}
+				for _, q := range strings.Split(string(out), "\x00") {
+					if q != "" && !isWorktree(q) {
+						w.Ignored = append(w.Ignored, q)
+					}
+				}
+			default:
+				w.Ignored = append(w.Ignored, p)
+			}
+		}
 	}
 	if t.head != "" && strings.Trim(t.head, "0") != "" {
 		if out, err := runWorkspaceGit(t.path, "rev-list", t.head, "--not", sessionHead, "--remotes"); err != nil {
@@ -200,10 +249,13 @@ func porcelainPaths(out string, skip func(string) bool) []string {
 }
 
 // measureSubmodules notes each initialized submodule of the worktree at dir
-// whose HEAD holds commits no remote-tracking ref of its own contains.
+// with commits no remote-tracking ref of its own contains, on any of its refs
+// (its branches and stash included, all deleted with the sandbox). A read that
+// fails in any submodule stops the walk and reads as unreadable, never as
+// nothing.
 func (b *MoveBackBeyond) measureSubmodules(dir string) {
 	out, err := runWorkspaceGit(dir, "submodule", "foreach", "--quiet", "--recursive",
-		`printf '%s %s\n' "$(git rev-list -n1 HEAD --not --remotes)" "$displaypath"`)
+		`r=$(git rev-list -n1 --exclude='refs/remotes/*' --all --not --remotes) || exit 1; printf '%s %s\n' "$r" "$displaypath"`)
 	if err != nil {
 		b.Unreadable = append(b.Unreadable, fmt.Sprintf("the submodules of %s", dir))
 		return
@@ -254,12 +306,12 @@ func moveBackBeyondRefusals(b *MoveBackBeyond) []string {
 	}
 	if b.Commits > 0 {
 		where := ""
-		if len(b.Branches) > 0 {
-			where = fmt.Sprintf(", on the branch(es) %s", MoveSafeList(b.Branches))
+		if len(b.Refs) > 0 {
+			where = fmt.Sprintf(", on %s", MoveSafeList(b.Refs))
 		}
 		why = append(why, fmt.Sprintf("the sandbox holds %d commit(s) neither on the session's branch nor pushed%s, which do not move and would be deleted; push them first", b.Commits, where))
-	} else if len(b.Branches) > 0 {
-		why = append(why, fmt.Sprintf("the sandbox's branch(es) %s hold commits neither on the session's branch nor pushed; push them first", MoveSafeList(b.Branches)))
+	} else if len(b.Refs) > 0 {
+		why = append(why, fmt.Sprintf("the sandbox's refs %s hold commits neither on the session's branch nor pushed; push them first", MoveSafeList(b.Refs)))
 	}
 	if len(b.Submodules) > 0 {
 		why = append(why, fmt.Sprintf("submodule(s) %s hold commits no remote has, which do not move; push them first", MoveSafeList(b.Submodules)))
