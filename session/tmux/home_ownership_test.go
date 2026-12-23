@@ -191,3 +191,26 @@ show-environment)
 		require.FileExists(t, plain, "the failure must be re-asked with a plain has-session")
 	}
 }
+
+// A marker and home that are both absolute but cannot be examined yet (the
+// marker names this home by a symlink that does not exist yet) are unknown,
+// and asked again on the next probe rather than remembered for the
+// incarnation (Codex on #8686).
+func TestUnexaminableHomeIsReaskedNotCached(t *testing.T) {
+	testguard.IsolateTmux(t)
+	own := t.TempDir()
+	t.Setenv("AGENT_FACTORY_HOME", own)
+	alias := filepath.Join(t.TempDir(), "alias")
+	const name = "af_8109_alias"
+	startHomeMarkedSession(t, name, alias)
+
+	s := NewTmuxSessionFromSanitizedName(name, "sh")
+	_, known, notOurs := s.ProbeSessionLiveness()
+	require.False(t, known, "a home marker that cannot be examined is unknown")
+	require.ErrorIs(t, notOurs, errSessionNotThisHomes)
+
+	require.NoError(t, os.Symlink(own, alias))
+	exists, known, notOurs := s.ProbeSessionLiveness()
+	require.NoError(t, notOurs, "the comparison must be asked again once the filesystem answers")
+	require.True(t, exists && known)
+}

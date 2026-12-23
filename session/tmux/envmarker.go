@@ -238,18 +238,23 @@ func sessionOwnershipRefusal(cmdExec cmd.Executor, target, sanitizedName string)
 		return false, fmt.Errorf("%w: %w: cannot resolve this af home to compare with tmux session %s's marker %q: %w",
 			errSessionNotThisHomes, errOwnershipUnanswered, sanitizedName, home, err)
 	}
-	switch classifyHomeDir(home, ownHome) {
-	case homeSame:
+	switch match := classifyHomeDir(home, ownHome); {
+	case match == homeSame:
 		return false, nil
-	case homeForeign:
+	case match == homeForeign:
 		return false, fmt.Errorf("%w: tmux session %s belongs to af home %s, not this one (%s); af leaves it alone",
 			errSessionNotThisHomes, sanitizedName, home, ownHome)
-	default:
-		// Relative or unstat-able: classifyHomeDir explains why a relative
-		// path proves nothing (#7433).
+	case !filepath.IsAbs(home) || !filepath.IsAbs(ownHome):
+		// classifyHomeDir explains why a relative path proves nothing (#7433);
+		// that never changes, so it is a verdict.
 		return false, fmt.Errorf("%w: tmux session %s's home marker %q cannot be proven to name this af home (%s), so af leaves it alone; "+
 			"if AGENT_FACTORY_HOME is a relative path, set it to an absolute one",
 			errSessionNotThisHomes, sanitizedName, home, ownHome)
+	default:
+		// Two absolute paths that would not stat: a filesystem that may
+		// recover, so the comparison is asked again rather than remembered.
+		return false, fmt.Errorf("%w: %w: tmux session %s's home marker %q and this af home (%s) cannot both be examined, so af leaves it alone",
+			errSessionNotThisHomes, errOwnershipUnanswered, sanitizedName, home, ownHome)
 	}
 }
 
