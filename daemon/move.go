@@ -20,10 +20,6 @@ import (
 // sandbox cannot move a session between backends.
 const BackendMoveHandoffMethod = "HandoffSessionBackend"
 
-// moveConversationReason is the stated conversation outcome of a move to a hook
-// sandbox until the carry lands (#8656 PR 3).
-const moveConversationReason = "carrying the conversation to a sandbox is not implemented yet, so the agent starts a fresh conversation with the usual brief"
-
 // moveBackendTargets maps a --backend value to the row's backend type.
 var moveBackendTargets = map[string]string{"hook": "remote", "local": "local"}
 
@@ -130,6 +126,7 @@ func (m *Manager) runBackendMove(req HandoffSessionRequest, target string, disca
 	if err != nil {
 		return HandoffSessionResponse{}, err
 	}
+	st.tmp = tmp
 	host := "hook sandbox" // v1.0.388's wording in "start agent on …"
 	if target == "local" {
 		host = "local"
@@ -144,7 +141,7 @@ func (m *Manager) runBackendMove(req HandoffSessionRequest, target string, disca
 	agent := instance.CurrentAgentName()
 	resp := HandoffSessionResponse{
 		From: agent, To: agent, FromBackend: backendName(from), ToBackend: target,
-		Conversation: session.HandoffConversation{CarryFailure: moveConversationReason},
+		Conversation: st.conversation(),
 	}
 	switch outcome {
 	case move.Moved:

@@ -41,6 +41,8 @@ type MoveSandbox struct {
 	shell    sandboxShell
 	worktree string
 	creds    SandboxCredentials
+	// accountScoped: the agent reads the account scope under the session dir.
+	accountScoped bool
 }
 
 // Reap removes the sandbox and anything running in it through delete_cmd, and
@@ -144,7 +146,8 @@ func (i *Instance) ProvisionMoveSandbox(mp MoveProvision) (*MoveSandbox, error) 
 		ms := &MoveSandbox{res: res, creds: creds}
 		return nil, errors.Join(fmt.Errorf("the hook runtime did not provision through provision_cmd"), ms.Reap())
 	}
-	return &MoveSandbox{res: res, shell: hb.sandbox, worktree: hb.sandbox.sessionDir + "/" + moveWorktreeSubdir, creds: creds}, nil
+	return &MoveSandbox{res: res, shell: hb.sandbox, worktree: hb.sandbox.sessionDir + "/" + moveWorktreeSubdir, creds: creds,
+		accountScoped: spec.Account.Dir != ""}, nil
 }
 
 // MoveAccountRefusal is why an account-scoped session in repoRoot cannot move to

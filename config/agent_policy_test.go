@@ -33,7 +33,8 @@ func TestInstalledAgentPolicyNeverTouchesTheHostAFHome(t *testing.T) {
 	require.NoError(t, err)
 	assert.True(t, cfg.GlobalAgentSkills, "global_agent_skills comes from the daemon, not the host")
 	assert.Equal(t, "ops/", cfg.BranchPrefix)
-	assert.Equal(t, WorktreeRootSubdirectory, cfg.WorktreeRoot)
+	assert.Equal(t, WorktreeRootSibling, cfg.WorktreeRoot,
+		"an agent-server keeps its worktree beside the workspace, inside the session dir the reap removes (#8737)")
 	assert.Equal(t, []string{"MY_TOKEN_NAME"}, cfg.SessionEnvPassthrough)
 
 	global, err := ResolveGlobalConfig()

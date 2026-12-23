@@ -329,6 +329,9 @@ func (i *Instance) wokenHostAnswers(ctx context.Context) bool {
 // its host was woken, for either hook contract. The caller holds the session's
 // operation lock.
 func (i *Instance) ReconnectWokenRuntime(persist func(*Instance) error) error {
+	if i.MoveOwnsDestination() {
+		return errMoveOwnsDestination // only the move's recovery binds it (#8656)
+	}
 	if !i.HookRuntimeUnbound() {
 		return ErrReattachIneligible
 	}

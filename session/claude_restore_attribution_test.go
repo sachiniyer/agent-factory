@@ -136,6 +136,10 @@ func TestAnInPlaceClaudeRowResumesItsOwnConversation(t *testing.T) {
 			require.NotEmpty(t, spawn)
 			require.Contains(t, spawn, "--resume "+carryTestID, "the user's own conversation in the checkout is not this row's")
 			require.Equal(t, carryTestID, restored.AgentConversation().ID)
+			if tc.status == Lost {
+				// The respawn: the launch a move's adopted launch is (#8656).
+				require.Equal(t, carryTestID, restored.LaunchResumedConversation(), "the launch states what it resumed")
+			}
 		})
 	}
 }
