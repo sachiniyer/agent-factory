@@ -144,6 +144,24 @@ func TakeSnapshot(ctx context.Context, worktree, branch, sessionKey, dir string)
 	return &Snapshot{Branch: branch, Head: head, Tree: tree, Commit: commit, Dirty: commit != head, Ref: ref, BundlePath: f.Name()}, nil
 }
 
+// CheckMovable runs the snapshot's refusals without writing a bundle or any
+// ref — the dry probe a move's admission asks before it stops the agent, so the
+// common refusals (a missing branch, a shallow clone, a dirty submodule, a nested
+// repository, an uncovered path) cost nothing.
+func CheckMovable(ctx context.Context, worktree, branch string) error {
+	if _, err := git(ctx, worktree, nil, "rev-parse", "--verify", "--quiet", "refs/heads/"+branch+"^{commit}"); err != nil {
+		return fmt.Errorf("move snapshot: branch %q not found in %s: %w", branch, worktree, err)
+	}
+	if err := refuseShallow(ctx, worktree); err != nil {
+		return err
+	}
+	if err := refuseDirtySubmodules(ctx, worktree); err != nil {
+		return err
+	}
+	_, err := workingTree(ctx, worktree)
+	return err
+}
+
 // workingTree hashes the worktree's whole working tree — tracked, uncommitted
 // and untracked, ignored files excluded — through a throwaway index, leaving the
 // real index and the worktree untouched. It is the snapshot's tree, and the
@@ -199,6 +217,14 @@ func workingTree(ctx context.Context, worktree string) (string, error) {
 		return "", fmt.Errorf("move snapshot: writing the tree failed: %w", err)
 	}
 	return tree, nil
+}
+
+// Git runs git in dir for a caller outside the package (the release of a moved
+// worktree), with the same environment and error shape as the snapshot's own.
+func Git(dir string, args ...string) (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), cleanupTimeout)
+	defer cancel()
+	return git(ctx, dir, nil, args...)
 }
 
 func git(ctx context.Context, dir string, env []string, args ...string) (string, error) {

@@ -161,6 +161,11 @@ func (m *Manager) killSessionRequestedBy(req KillSessionRequest, requester strin
 	if err := m.runSessionTeardownGuard(guard, key); err != nil {
 		return session.InstanceData{}, err
 	}
+	// A moving row's sandbox is settled first, so what follows is an ordinary
+	// kill of whichever side owns the row (#8656).
+	if instance, err = m.settleMoveBeforeKill(repoID, key, instance); err != nil {
+		return session.InstanceData{}, err
+	}
 	// Admission belongs before the commit point and before AgentServer.Kill closes
 	// brokers or the local backend tears panes down. Cleanup's later backstop can
 	// retain a record, but it cannot undo teardown that already happened.

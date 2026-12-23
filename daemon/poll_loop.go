@@ -86,6 +86,10 @@ func startInstancePollLoop(manager *Manager, pollInterval time.Duration, stopCh 
 			// and Lost recovery so it acts only on a positively ready pane, and
 			// before limit resume so a newly observed incoming limit can inherit the
 			// exact rendered mission in the same tick.
+			// Settle a backend move a restart interrupted (#8656) before a pending
+			// mission its commit recorded is delivered.
+			manager.RecoverMoves()
+
 			manager.ResumePendingHandoffs()
 
 			// Opt-in auto-resume of usage-limit-blocked sessions (#1146 PR3):

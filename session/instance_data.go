@@ -448,6 +448,12 @@ func FromInstanceDataWithContext(data InstanceData, rc *RestoreContext) (*Instan
 		pendingHandoffMissionNeedsFence(data.HandoffDeliveryStatus) {
 		inFlightOp = OpReplacing
 	}
+	// A row mid-move rebuilds the move fence (#8656): the restart's recovery
+	// settles the move from the record, and nothing may prompt or relaunch the
+	// session before it has. A kill tombstone outranks it, as above.
+	if data.Move != nil && !data.UserKilled {
+		inFlightOp = OpMoving
+	}
 	// Legacy records retain their last save time. Only truly missing timestamps
 	// fall back to creation; serialization never invents activity.
 	if data.UpdatedAt.IsZero() {

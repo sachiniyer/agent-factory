@@ -219,6 +219,13 @@ func (c *Client) ConfirmHandoffDelivery(req daemon.ConfirmHandoffDeliveryRequest
 // actually performed (outgoing agent, incoming agent, attribution boundary).
 func (c *Client) HandoffSession(req daemon.HandoffSessionRequest) (daemon.HandoffSessionResponse, error) {
 	var resp daemon.HandoffSessionResponse
+	if strings.TrimSpace(req.Backend) != "" {
+		err := c.callCtxMin(context.Background(), daemon.MoveCallBudget, daemon.BackendMoveHandoffMethod, req, &resp)
+		if IsRouteNotServed(err) {
+			return daemon.HandoffSessionResponse{}, daemon.ErrBackendMoveUnsupported
+		}
+		return resp, err
+	}
 	err := c.callCtxMin(context.Background(), resumeAwareFloor(), daemon.AccountAwareHandoffMethod, req, &resp)
 	if IsRouteNotServed(err) {
 		return daemon.HandoffSessionResponse{}, daemon.ErrAccountHandoffUnsupported

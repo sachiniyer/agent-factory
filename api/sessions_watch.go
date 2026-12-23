@@ -146,6 +146,8 @@ func describeWatchState(d *session.InstanceData) string {
 		// distinct pending op, and "blocked on a usage limit" would describe the
 		// state the resume is in the middle of leaving.
 		return "being respawned"
+	case session.OpMoving:
+		return "being moved to another backend"
 	}
 	// An operation this build has no name for, from a newer daemon. ClassifyActivity
 	// holds such a record pending (#3450), so a skewed pair can now reach this

@@ -29,6 +29,10 @@ type MoveRecord struct {
 	Program string `json:"program,omitempty"`
 	// Conversation is the source agent's conversation, resumed on a rollback.
 	Conversation *AgentConversationData `json:"conversation,omitempty"`
+	// Held marks a rollback that could not confirm the destination gone: no
+	// agent runs, and the daemon retries the reap at its next start. Clients
+	// see it; the reason is in the daemon log and the caller's error.
+	Held bool `json:"held,omitempty"`
 }
 
 // MoveEndpoint is one side of a move: a local worktree, or an off-box runtime
@@ -38,6 +42,8 @@ type MoveEndpoint struct {
 	BackendType string `json:"backend_type"`
 	// Worktree is a local side's worktree.
 	Worktree *GitWorktreeData `json:"worktree,omitempty"`
+	// TmuxName is a local side's agent tmux session, rebound on a rollback.
+	TmuxName string `json:"tmux_name,omitempty"`
 	// RuntimeCleanup is an off-box side's cleanup identity: what reaps it, and
 	// what reattaches it.
 	RuntimeCleanup *RuntimeCleanupData `json:"runtime_cleanup,omitempty"`
@@ -97,7 +103,7 @@ func (r *MoveRecord) ForClients() *MoveRecord {
 		return nil
 	}
 	return &MoveRecord{
-		Phase: r.Phase, StartedAt: r.StartedAt,
+		Phase: r.Phase, StartedAt: r.StartedAt, Held: r.Held,
 		Source:      MoveEndpoint{BackendType: r.Source.BackendType},
 		Destination: MoveEndpoint{BackendType: r.Destination.BackendType},
 	}

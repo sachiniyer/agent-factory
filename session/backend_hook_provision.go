@@ -393,6 +393,13 @@ func (p *hookProvisioner) provisionHost() (ProvisionResult, error) {
 	if p.spec.CloneURL == "" {
 		return ProvisionResult{}, missingOriginError(BackendHook, p.spec.RepoRoot)
 	}
+	if p.spec.RecordHookCleanup != nil {
+		cleanup := p.cleanupData()
+		cleanup.HasKnownHostsDir = true
+		if err := p.spec.RecordHookCleanup(&RuntimeCleanupData{Hook: cleanup}); err != nil {
+			return ProvisionResult{}, fmt.Errorf("backend=hook: recording the sandbox's cleanup identity before provision_cmd: %w", err)
+		}
+	}
 	record, err := p.runProvisionCmd()
 	if err != nil {
 		return ProvisionResult{}, err
@@ -472,7 +479,9 @@ func (p *hookProvisioner) provisionHost() (ProvisionResult, error) {
 	// provisioning from transport.
 	sp := newHookSandboxProvisioner(p.spec, hookProvisionSSHCommand(knownHosts, &pinned), afBin, p.program)
 	sp.sandboxBinary = p.sandboxBinary
-	sp.spec.WorkspaceSeed = strings.TrimSpace(record.WorkspaceSeed)
+	if p.spec.MoveOverlay == "" {
+		sp.spec.WorkspaceSeed = strings.TrimSpace(record.WorkspaceSeed)
+	}
 	res, err := sp.provision()
 	if err != nil {
 		// sp owns LOCAL state the hook cleanup cannot touch: a tunnel child whose
