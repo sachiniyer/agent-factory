@@ -8,6 +8,7 @@ import (
 	"github.com/sachiniyer/agent-factory/internal/hooklog"
 	"github.com/sachiniyer/agent-factory/session"
 	sessiongit "github.com/sachiniyer/agent-factory/session/git"
+	"github.com/sachiniyer/agent-factory/task"
 )
 
 // Private text a setup hook might print: not a credential shape, not under
@@ -277,7 +278,7 @@ func TestScrubLogDoesNotAffectUnrelatedLines(t *testing.T) {
 	unrelated := `session "deploy": restored lost session from ` + privateStagingPath + "/archive"
 
 	got := r.scrubLog(unrelated)
-	// The unrelated line is NOT a setup-output shape, so scrubSetupOutputExcerpts
+	// The unrelated line is NOT a setup-output shape, so markQuotedOutput
 	// does not touch it. scrubRecognizedText may or may not collapse the path
 	// (it does not here, since no root is registered), but the line must not
 	// contain a spurious redactedMarker from the setup-output scrub.
@@ -330,5 +331,38 @@ func TestScrubLogRedactsWatchTaskOutput(t *testing.T) {
 	assertNoHookOutputLeaks(t, got, "watch task tail")
 	if !strings.Contains(got, "watch command failed (exit status 1); restarting in 5s; last output: "+redactedMarker+"\nINFO:") {
 		t.Errorf("watch task line lost its frame or the next entry:\n%s", got)
+	}
+}
+
+// A carriage return inside a quoted line (progress output: "50%\r100%") is part
+// of that line, so neither the rest of it nor the lines after it survive.
+func TestScrubLogRedactsWatchTaskOutputWithCarriageReturn(t *testing.T) {
+	r := &redactor{}
+	line := "WARNING: 2026/12/23 10:00:00 watcher.go:559: watch task t1: watch command failed (exit status 1); restarting in 5s; last output:\n" +
+		"  downloading " + privateStagingPath + " 50%\r100% " + internalHostname + "\n  second " + privateBackupPath
+
+	got := r.scrubLog(line)
+	assertNoHookOutputLeaks(t, got, "watch tail with \\r")
+	if !strings.HasSuffix(got, "; last output: "+redactedMarker) {
+		t.Errorf("watch tail with \\r was not marked through its last line:\n%q", got)
+	}
+}
+
+// A watch task's give-up status quotes its command's newest output line, in
+// the task's LastRunStatus and in the log line a failed status write prints.
+func TestRedactsWatchGiveUpOutput(t *testing.T) {
+	r := &redactor{}
+	status := "errored: gave up after 5 failures in 1m0s (last: exit status 1): rsync " + privateStagingPath + " to " + internalHostname
+	want := "errored: gave up after 5 failures in 1m0s (last: exit status 1): " + redactedMarker
+
+	if got := r.redactTask(task.Task{ID: "t1", LastRunStatus: status}).LastRunStatus; got != want {
+		t.Errorf("LastRunStatus = %q, want %q", got, want)
+	}
+	logLine := fmt.Sprintf("WARNING: 2026/12/23 10:00:00 watcher_drop_visibility.go:22: failed to record watcher status %q on task t1: disk full", status)
+	assertNoHookOutputLeaks(t, r.scrubLog(logLine), "give-up status in the log")
+	// The cap can drop the "(last: …)" segment; the output is still marked.
+	short := "errored: gave up after 5 failures in 1m0s: " + privateBackupPath
+	if got := r.redactTask(task.Task{ID: "t1", LastRunStatus: short}).LastRunStatus; got != "errored: gave up after 5 failures in 1m0s: "+redactedMarker {
+		t.Errorf("LastRunStatus without (last: …) = %q", got)
 	}
 }
