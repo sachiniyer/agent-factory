@@ -90,7 +90,7 @@ func TestRecoverRefusesToReapAKeptWorkspaceWithUnsavedWork(t *testing.T) {
 	assert.Contains(t, err.Error(), "ran out of time after")
 
 	// What the host prints is sanitized and capped; a line the check does not
-	// know (git's own stderr, or a hostile host) is one unreadable item.
+	// know is not an answer.
 	var lines []string
 	for n := range 20 {
 		lines = append(lines, fmt.Sprintf("UNCOMMITTED /wt%d\x1b[31m", n))
@@ -100,7 +100,6 @@ func TestRecoverRefusesToReapAKeptWorkspaceWithUnsavedWork(t *testing.T) {
 	require.Error(t, err)
 	assert.NotContains(t, err.Error(), "\x1b", "control sequences never reach a terminal")
 	assert.NotContains(t, err.Error(), "dubious ownership")
-	assert.Contains(t, err.Error(), "unreadable output from the host's git")
 	assert.Equal(t, keptWorkFoundCap, strings.Count(err.Error(), "uncommitted /wt"))
 
 	// Past the guard, this fixture's placement check refuses before any reap,
@@ -122,6 +121,18 @@ func TestRecoverRefusesToReapAKeptWorkspaceWithUnsavedWork(t *testing.T) {
 	reapedP := i.backend.(*sshBackend).provisioner
 	reapedP.reaped = true
 	passes("already reaped", i)
+
+	// ssh's own warning on a clean, pushed workspace is no reason to refuse
+	// (#8741 review): the check reads stdout alone and skips what it does not
+	// know.
+	var combined []bool
+	i, _ = keptWorkspaceRow(t, nil)
+	i.backend.(*sshBackend).provisioner.runCommandFn = func(_ time.Duration, _ string, _ io.Reader, c bool) ([]byte, error) {
+		combined = append(combined, c)
+		return []byte("** WARNING: connection is not using a post-quantum key exchange algorithm.\n" + keptWorkMarker + "\n"), nil
+	}
+	passes("ssh warning", i)
+	assert.Equal(t, []bool{false}, combined, "the check reads stdout only")
 }
 
 // The host check itself, run with sh over a real clone with a session
