@@ -474,11 +474,16 @@ func (m *Manager) restoreUnreachableInPlace(repoID, title string, inst *session.
 		return rerr
 	})
 	if err != nil {
+		// A duration under a second is a flag just raised, not an outage's span.
+		silence := "is not answering"
+		if time.Since(u.Since) >= time.Second {
+			silence = "has not answered for " + unreachableAge(u)
+		}
 		return "", fmt.Errorf(
-			"cannot restore session %q: its agent-server has not answered for %s (%s), and af could not recover it in place: %v. "+
+			"cannot restore session %q: its agent-server %s (%s), and af could not recover it in place: %v. "+
 				"The session is still marked live, and af retries the connection automatically. "+
 				"Replacing its sandbox would discard everything it has not pushed; if that is expendable, kill and recreate it: %s",
-			title, unreachableAge(u), u.Error, err, killSuggestionFor(inst))
+			title, silence, u.Error, err, killSuggestionFor(inst))
 	}
 	// Only a relaunched agent is a replaced runtime. An answer, a re-dial or an
 	// adopted tmux session keeps the agent that was prompted, and with it the

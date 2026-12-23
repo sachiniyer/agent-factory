@@ -82,7 +82,9 @@ func TestConfirmedOutageMailsReportToOnceAndAgainWhenItEnds(t *testing.T) {
 
 // restore on a live hook row whose agent-server stopped answering no longer
 // refuses outright: it tries to recover it in place, and when that is not
-// possible it says why, without touching the session.
+// possible it says why, without touching the session. resume_cmd runs first,
+// and this fixture's fails until the host is allowed to wake, so that failure
+// is the reason given.
 func TestRestoreOfALiveUnreachableHookRowSaysWhyItWasNotRecoveredInPlace(t *testing.T) {
 	fx := newHostWakeFixture(t)
 	inst, reaps := fx.track(t, "dead-server")
@@ -92,12 +94,36 @@ func TestRestoreOfALiveUnreachableHookRowSaysWhyItWasNotRecoveredInPlace(t *test
 
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "af could not recover it in place")
-	assert.Contains(t, err.Error(), "no ssh transport of its own")
-	assert.Contains(t, err.Error(), "connection reset by peer")
+	assert.Contains(t, err.Error(), "resume_cmd failed")
+	assert.Equal(t, 1, fx.resumes(t))
+	assert.Contains(t, err.Error(), "is not answering (connection reset by peer)", "a flag raised a moment ago has no span worth printing")
+	assert.NotContains(t, err.Error(), "for 0s")
 	assert.Contains(t, err.Error(), "sessions kill", "the escape it names is one that works on a live row")
 	assert.NotContains(t, err.Error(), "force-reap", "restore ignores --force-reap on a live row, so advising it would loop")
 	assert.Equal(t, session.LiveReady, inst.GetLiveness())
 	assert.NotNil(t, inst.UnreachableSnapshot())
+	assert.Zero(t, reaps.Load())
+	assert.False(t, fx.ran(t, "delete-ran.log"))
+}
+
+// With no resume_cmd and a host that still does not answer, a launch_cmd row has
+// no transport of af's own to restart an agent-server over: that is the reason
+// given, and the outage's span is named once it has one.
+func TestRestoreOfALiveUnreachableLaunchRowNamesTheMissingTransport(t *testing.T) {
+	fx := newHostWakeFixture(t)
+	fx.withoutResumeCmd(t)
+	inst, reaps := fx.track(t, "no-transport")
+	// The outage began two minutes ago; the refusal's age reads the wall clock.
+	inst.ReconcileUnreachable(&session.UnreachableData{Since: time.Now().Add(-2 * time.Minute), Error: "connection reset by peer"})
+
+	_, _, err := fx.m.RestoreSession(RestoreSessionRequest{Title: "no-transport", RepoID: fx.repoID})
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "af could not recover it in place")
+	assert.Contains(t, err.Error(), "no ssh transport of its own")
+	assert.Contains(t, err.Error(), "has not answered for 2m0s")
+	assert.Zero(t, fx.resumes(t), "there is no resume_cmd to run")
+	assert.Equal(t, session.LiveReady, inst.GetLiveness())
 	assert.Zero(t, reaps.Load())
 	assert.False(t, fx.ran(t, "delete-ran.log"))
 }
