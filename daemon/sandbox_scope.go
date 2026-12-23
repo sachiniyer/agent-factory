@@ -181,7 +181,7 @@ var testHookSandboxAfterAuthorize func()
 func (s *controlServer) sendPromptScoped(ctx context.Context, req SendPromptRequest, resp *SendPromptResponse) error {
 	owner, ok := sandboxOwner(ctx)
 	if !ok {
-		return s.SendPrompt(req, resp)
+		return s.sendPrompt(ctx, req, resp, nil)
 	}
 	proj, inst, err := s.manager.authorizeSandboxSession(owner, req.ID, req.Title)
 	if err != nil {
@@ -199,7 +199,7 @@ func (s *controlServer) sendPromptScoped(ctx context.Context, req SendPromptRequ
 	// Addressed by the authorized session's ID, never re-resolved by title, and
 	// re-validated under the target's op lock on the instance the send reaches:
 	// authorization is atomic with the action.
-	return s.sendPrompt(req, resp, s.manager.sandboxSessionGuard(inst.ID, proj.repoID))
+	return s.sendPrompt(ctx, req, resp, s.manager.sandboxSessionGuard(inst.ID, proj.repoID))
 }
 
 func (s *controlServer) archiveSessionScoped(ctx context.Context, req *ArchiveSessionRequest, resp *ArchiveSessionResponse) error {

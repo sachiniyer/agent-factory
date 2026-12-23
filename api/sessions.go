@@ -270,7 +270,11 @@ var sessionsListCmd = &cobra.Command{
 		"With no filter flags, the complete list and its existing order are unchanged.\n\n" +
 		"Every row names its own integers. liveness_name is the one --status matches, " +
 		"and it round-trips exactly; status_name only names the legacy status integer " +
-		"and is not a filter value. tabs[].kind_name uses the tab_kinds[].kind words.",
+		"and is not a filter value. tabs[].kind_name uses the tab_kinds[].kind words.\n\n" +
+		"A remote session whose agent-server has stopped answering keeps its last-known " +
+		"liveness and also carries unreachable.since (its first unanswered probe) and " +
+		"unreachable.error. unreachable_confirmed_at is set once the outage outlasts the " +
+		"daemon's retries and the session's report_to has been mailed about it.",
 	RunE: func(cmd *cobra.Command, args []string) error {
 		log.Initialize(false)
 		defer log.Close()

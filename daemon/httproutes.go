@@ -673,7 +673,7 @@ var httpRoutes = []HTTPRoute{
 		Method:         http.MethodPost,
 		sandboxAllowed: true,
 		Path:           "/v1/ListQuestions",
-		Description:    "List the questions the caller asked or must answer, oldest first (order newest reverses it); state is open (default), answered or all. from keeps one asker, since keeps questions asked at or after a time, and limit keeps the newest n (total counts every match). all_projects spans every project's mailbox and is for the human caller only.",
+		Description:    "List the questions the caller asked or must answer, oldest first (order newest reverses it); state is open (default), answered or all. from keeps one asker by title and from_session_id by session id (a question stored before ids were recorded falls back to from and since), since keeps questions asked at or after a time, and limit keeps the newest n (total counts every match). all_projects spans every project's mailbox and is for the human caller only.",
 		requestType:    reflect.TypeOf(ListQuestionsRequest{}),
 		handler:        func(cs *controlServer) http.HandlerFunc { return rpcHandlerCtx(cs.listQuestionsScoped) },
 	},
@@ -810,6 +810,17 @@ var internalHTTPRoutes = []HTTPRoute{
 	// to the sandbox scope, and its handler answers only the caller's own session,
 	// only over the dedicated sandbox endpoint, and only for that session's own
 	// origin (push_credential.go).
+	// af's Claude SessionStart hook reports the conversation the agent tab is
+	// on (#8670); internal, as af's own hook is the only caller. A sandbox
+	// reports for its own session, forwarded to the agent-server owning the pane.
+	{
+		Method:         http.MethodPost,
+		sandboxAllowed: true,
+		Path:           "/v1/FollowClaudeConversation",
+		Description:    "Record the conversation a Claude session's agent tab reports from af's SessionStart hook. The report must come from that tab's pane generation; a sandbox credential reports only for its own session. retry asks the hook to report again once an operation settles.",
+		requestType:    reflect.TypeOf(FollowClaudeConversationRequest{}),
+		handler:        func(cs *controlServer) http.HandlerFunc { return rpcHandlerCtx(cs.followClaudeConversationScoped) },
+	},
 	{
 		Method:         http.MethodPost,
 		Path:           "/v1/GitCredential",

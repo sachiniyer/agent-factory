@@ -233,6 +233,9 @@ type sandboxProvisioner struct {
 	// environment only — an agent pane that survived the crash still resolves
 	// in-pane af through the abandoned PATH entry (#7787).
 	panePathRemintFrom string
+	// lastReattach is what the last successful reattach did to the runtime:
+	// re-dialed, adopted the surviving agent, or relaunched it (#8672).
+	lastReattach InPlaceRecovery
 	// persistIdentity is the daemon-installed durable write of the row a W1.4
 	// restart fires before it spawns, before it adopts and when adoption ends.
 	// In memory only; the daemon reinstalls it per reattach attempt.

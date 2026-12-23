@@ -110,6 +110,14 @@ test("a question lands on the asking session of its own project, never a same-ti
   assert.deepEqual(questionRepos([a, b, archived]), ["/repo/a", "/repo/b"]);
 });
 
+test("a question stamped with its asker's session id lands on that session, not on a later holder of the title (#8668)", () => {
+  const renamed = session({ id: "s-first", title: "worker-1" });
+  const holder = session({ id: "s-second" }); // titled "worker" now
+  const byRepo = new Map([["/repo/a", [view({ from_session_id: "s-first" }), view({ id: "q-legacy" })]]]);
+  const out = matchQuestions([renamed, holder], byRepo);
+  assert.deepEqual(out.map((e) => [e.view.id, e.sessionId]), [["q1", "s-first"], ["q-legacy", "s-second"]]);
+});
+
 test("an open question marks its session as needing the user on every surface", () => {
   const s = session();
   const [marked] = markOpenQuestions([s], [entry()]);

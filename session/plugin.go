@@ -34,6 +34,31 @@ const pluginManifest = `{
 }
 `
 
+// pluginHooks is the plugin's hooks/hooks.json: one async SessionStart hook
+// that reports the conversation Claude started or resumed, so af's record
+// follows a /clear or /resume (#8670). Only the agent tab's launch passes this
+// plugin, so only that Claude runs it. It is async so it never delays the
+// start, and it always exits 0 with no output, so an af on PATH that is
+// missing or predates the command changes nothing the user sees. compact
+// keeps the id and fork may leave the pane where it was, so neither matches.
+const pluginHooks = `{
+  "hooks": {
+    "SessionStart": [
+      {
+        "matcher": "startup|resume|clear",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "af internal claude-session-start >/dev/null 2>&1 || true",
+            "async": true
+          }
+        ]
+      }
+    ]
+  }
+}
+`
+
 // legacyGuardNoop keeps already-running pre-#2563 Claude sessions usable after
 // an af upgrade. Those sessions retain their loaded PreToolUse wrapper, which
 // still executes this path even after hooks.json is removed. New sessions never
@@ -131,18 +156,29 @@ func ensurePluginDir(caps guidanceCaps) (string, error) {
 		return "", err
 	}
 
-	// A prior af wrote hooks.json + guard-tmux.sh. Remove only the registration
-	// so new sessions load no PreToolUse guard, then replace its executable with
-	// a no-op for already-running Claude sessions that cached the old wrapper at
-	// startup (#2608). Deleting the whole directory leaves those live wrappers
-	// failing closed on every Bash call.
-	if err := os.Remove(filepath.Join(hooksDir, "hooks.json")); err != nil && !os.IsNotExist(err) {
-		return "", err
-	}
 	// Every write below refuses a symlinked destination (#3672). <config-dir>/plugin
 	// is regenerated wholesale on each claude session launch — af writes the
 	// manifest, rewrites the commands, and prunes what it no longer declares — so
 	// a link inside it is a path af would otherwise clobber on the next launch.
+	//
+	// hooks.json registers only the conversation follow's SessionStart hook
+	// (#8670), and only where a callback can carry its report. A prior af wrote
+	// hooks.json + guard-tmux.sh: rewriting or removing the registration means new
+	// sessions load no PreToolUse guard, and the executable is replaced with a
+	// no-op for already-running Claude sessions that cached the old wrapper at
+	// startup (#2608). Deleting the whole directory leaves those live wrappers
+	// failing closed on every Bash call.
+	hooksPath := filepath.Join(hooksDir, "hooks.json")
+	if caps.Callback {
+		if err := config.MkdirAllUnderAFHome(hooksDir, 0755); err != nil {
+			return "", err
+		}
+		if err := config.AtomicWriteFileRefusingLink(hooksPath, []byte(pluginHooks), 0644); err != nil {
+			return "", err
+		}
+	} else if err := os.Remove(hooksPath); err != nil && !os.IsNotExist(err) {
+		return "", err
+	}
 	if err := config.AtomicWriteFileRefusingLink(filepath.Join(hooksDir, "guard-tmux.sh"), []byte(legacyGuardNoop), 0755); err != nil {
 		return "", err
 	}

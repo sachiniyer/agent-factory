@@ -2,6 +2,7 @@ package api
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -258,14 +259,17 @@ var askShowCmd = &cobra.Command{
 // --- list ---------------------------------------------------------------------------------
 
 var askListCmd = &cobra.Command{
-	Use:   "list [--all] [--state open|answered|all] [--from <session>] [--since <time>] [--limit <n>] [--newest]",
+	Use:   "list [--all] [--state open|answered|all] [--from <session>] [--from-session <id>] [--since <time>] [--limit <n>] [--newest]",
 	Short: "List open questions asked of you (or by you)",
 	Long: "List questions the caller asked or must answer, oldest first, with the asking session in " +
 		"\"from\". Outside an af session that is every question to human in this project; --all spans " +
 		"every project (human only). --state picks open (the default), answered, or all.\n\n" +
-		"--from keeps the questions one session asked, and --since keeps those asked at or after an " +
-		"RFC 3339 time. A killed session's title can be reused, so pass the session's own created_at as " +
-		"--since to see only its history. --limit keeps the newest n, and --newest prints newest first.",
+		"--from keeps the questions one session asked, by title, and --since keeps those asked at or after an " +
+		"RFC 3339 time. --from-session keeps the questions one session asked, by its id: a question records " +
+		"its asker's id, so this finds them after the session is renamed, and never those of an earlier or " +
+		"later session with the same title. A question stored before af recorded the id is matched by --from " +
+		"and --since instead, so for one session's whole history pass all three, with the session's own " +
+		"created_at as --since. --limit keeps the newest n, and --newest prints newest first.",
 	Args: cobra.NoArgs,
 	RunE: func(cmd *cobra.Command, args []string) error {
 		return runMail(func() (any, error) {
@@ -294,21 +298,28 @@ var askListCmd = &cobra.Command{
 				return nil, err
 			}
 			req := daemon.ListQuestionsRequest{
-				From:        askListFromFlag,
-				Since:       since,
-				Limit:       askListLimitFlag,
-				Order:       order,
-				SessionID:   caller.sessionID,
-				RepoID:      caller.repoID,
-				RepoPath:    caller.repoPath,
-				State:       askListStateFlag,
-				AllProjects: askListAllFlag,
+				From:          askListFromFlag,
+				FromSessionID: askListFromSessionFlag,
+				Since:         since,
+				Limit:         askListLimitFlag,
+				Order:         order,
+				SessionID:     caller.sessionID,
+				RepoID:        caller.repoID,
+				RepoPath:      caller.repoPath,
+				State:         askListStateFlag,
+				AllProjects:   askListAllFlag,
 			}
 			var resp daemon.ListQuestionsResponse
 			if err := callMailRoute("ListQuestions", req, &resp); err != nil {
 				return nil, err
 			}
-			out := mailListOrEmpty(resp.Questions)
+			// A daemon older than #8668 ignores from_session_id and would hand
+			// back every asker's questions, so the asker rule is re-applied
+			// here; against a current daemon it drops nothing.
+			asker := mail.QuestionFilter{From: req.From, Since: req.Since, FromSessionID: req.FromSessionID}
+			out := mailListOrEmpty(slices.DeleteFunc(resp.Questions, func(q daemon.QuestionView) bool {
+				return !asker.MatchesAsker(q.From, q.FromSessionID, q.CreatedAt)
+			}))
 			for i := range out {
 				out[i] = askViewOrEmpty(out[i])
 			}
@@ -317,14 +328,20 @@ var askListCmd = &cobra.Command{
 	},
 }
 
-// askListCaller is the list's identity. With --all the human in a plain
-// shell needs no project at all — it lists every project's mailbox — so no
-// scope is resolved for it; a session (or a remote target's credential)
-// still claims its identity, and the daemon refuses a session's --all with
-// the reason.
+// askListCaller is the list's identity. With --all the human needs no
+// project at all — it lists every project's mailbox — so no scope is resolved
+// for it; a session (or a remote target's bound credential) still claims its
+// identity, and the daemon refuses a session's --all with the reason (#8519).
 func askListCaller() (mailIdentity, error) {
-	if !askListAllFlag || apiclient.IsRemoteTarget() {
+	if !askListAllFlag {
 		return mailCaller()
+	}
+	if apiclient.IsRemoteTarget() {
+		row, ok, err := pollCredentialBoundCaller()
+		if err != nil || !ok {
+			return mailIdentity{}, err
+		}
+		return mailIdentity{sessionID: row.ID}, nil
 	}
 	data, err := mailSelfSession()
 	if err != nil {
@@ -383,12 +400,13 @@ var (
 
 	askWaitTimeoutFlag time.Duration
 
-	askListAllFlag    bool
-	askListStateFlag  string
-	askListFromFlag   string
-	askListSinceFlag  string
-	askListLimitFlag  int
-	askListNewestFlag bool
+	askListAllFlag         bool
+	askListStateFlag       string
+	askListFromFlag        string
+	askListFromSessionFlag string
+	askListSinceFlag       string
+	askListLimitFlag       int
+	askListNewestFlag      bool
 
 	askAnswerChoiceFlags []string
 	askAnswerTextFlag    string
@@ -413,6 +431,7 @@ func init() {
 	askListCmd.Flags().BoolVar(&askListAllFlag, "all", false, "List across every project instead of only the current one (human only)")
 	askListCmd.Flags().StringVar(&askListStateFlag, "state", daemon.QuestionStateOpen, "Which questions: open, answered, or all")
 	askListCmd.Flags().StringVar(&askListFromFlag, "from", "", "Only questions this session (title) asked")
+	askListCmd.Flags().StringVar(&askListFromSessionFlag, "from-session", "", "Only questions this session (id) asked; questions stored before ids were recorded match --from and --since")
 	askListCmd.Flags().StringVar(&askListSinceFlag, "since", "", "Only questions asked at or after this RFC 3339 time")
 	askListCmd.Flags().IntVar(&askListLimitFlag, "limit", 0, "Keep only the newest n questions (0 keeps all)")
 	askListCmd.Flags().BoolVar(&askListNewestFlag, "newest", false, "Print newest first instead of oldest first")

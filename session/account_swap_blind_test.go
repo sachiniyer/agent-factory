@@ -54,11 +54,55 @@ func TestAccountSwapBlindTeardownIdentifiesOnlyAgent(t *testing.T) {
 				// inert, and the swap passes it (#4506 review).
 				{ID: "shell", Name: "shell", Kind: TabKindShell, tmux: tmux.NewTmuxSessionFromSanitizedNameWithDeps(names[1], "/bin/sh", nil, executor)},
 			}
+			// The marker sweep cannot see a markerless writer, so a gone agent
+			// pane lets the swap proceed only once the worktree is proven empty
+			// (#8567). A blind sibling refuses regardless (#4506).
+			occupant := occupyDir(t, repo)
 			err = inst.StopForAccountSwap()
 			require.ErrorContains(t, err, "detached child")
+			if agentBlind {
+				require.ErrorContains(t, err, fmt.Sprint(occupant), "the refusal names what is still in the worktree")
+			}
 			require.True(t, errors.Is(fmt.Errorf("wrapped teardown: %w", err), ErrAccountSwapAgentTeardownBlind), "every blind credential-bearing tab must classify the teardown as unsafe")
 		})
 	}
+}
+
+// #8567: a pane af itself already tore down is gone for good, so every retry of
+// the swap closes it blind. When nothing is working inside the worktree that
+// is the proof the stop needs, and the resume goes on instead of refusing
+// forever.
+func TestAccountSwapGonePaneProceedsWhenTheWorktreeIsEmpty(t *testing.T) {
+	t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
+	const name = "af_gone_before_account_swap"
+	var missing *exec.ExitError
+	require.ErrorAs(t, exec.Command("sh", "-c", "exit 1").Run(), &missing)
+	missing.Stderr = []byte("can't find session: " + name)
+	// What tmux answers for a session that no longer exists: has-session and
+	// list-panes say "can't find session", display-message names no pane.
+	executor := cmd_test.MockCmdExec{
+		RunFunc: func(c *exec.Cmd) error {
+			if strings.Contains(c.String(), "has-session") {
+				return errors.New("session does not exist")
+			}
+			return nil
+		},
+		OutputFunc: func(c *exec.Cmd) ([]byte, error) {
+			if strings.Contains(c.String(), "has-session") || strings.Contains(c.String(), "list-panes") {
+				return nil, missing
+			}
+			return nil, nil
+		},
+	}
+	inst := accountSwapTestInstance("claude")
+	repo := initTempGitRepo(t)
+	gw, err := git.NewGitWorktreeFromStorage(repo, repo, inst.Title, "main", "", false, true)
+	require.NoError(t, err)
+	inst.gitWorktree = gw
+	inst.Tabs = []*Tab{newAgentTab(tmux.NewTmuxSessionFromSanitizedNameWithDeps(name, "claude", nil, executor))}
+
+	require.NoError(t, inst.StopRemainingPanesForAccountSwap())
+	require.NoError(t, inst.StopForAccountSwap())
 }
 
 func TestAccountSwapAbsentProbeStillChecksAgentPane(t *testing.T) {

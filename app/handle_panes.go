@@ -88,9 +88,14 @@ func (m *home) focusedOpenPane() *store.OpenPane {
 // selection — nil while the cursor rests on a section header — never the
 // store's sticky display binding (#5154 review): pushSelection deliberately
 // leaves that binding in place on a header click, and a title still naming it
-// would claim a cursor position the tree is not showing.
+// would claim a cursor position the tree is not showing. The same holds while
+// the Automations or Projects rail has focus (#8569): the cursor is on a task
+// or project row there, and the tree's last row is not under it.
 func (m *home) paneSelectionHint(p *store.OpenPane) string {
 	if p == nil {
+		return ""
+	}
+	if active := m.ring.Active(); active == layout.RegionAutomations || active == layout.RegionProjects {
 		return ""
 	}
 	selected := m.sidebar.GetSelectedInstance()

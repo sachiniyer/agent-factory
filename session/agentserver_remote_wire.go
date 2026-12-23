@@ -39,6 +39,10 @@ type agentLaunchResp struct {
 	// to a live session, and the ids whose session tmux confirmed absent.
 	TabsRestored []string `json:"tabs_restored,omitempty"`
 	TabsGone     []string `json:"tabs_gone,omitempty"`
+	// AgentKept answers a restart adoption's launch: true when the agent's
+	// tmux session survived and was reattached, not respawned (#8672). A server
+	// built before the field omits it, which reads as a respawn.
+	AgentKept bool `json:"agent_kept,omitempty"`
 	// SetupHookFailed relays an in-sandbox setup-payload overlay failure the
 	// remote worktree create recorded (#6667).
 	SetupHookFailed string `json:"setup_hook_failed,omitempty"`

@@ -366,14 +366,15 @@ const staleCarryReason = "the conversation af recorded is no longer the newest o
 // conversation it is in. A Claude worktree's conversations are every one
 // filed under any spelling of its path locateClaude searched
 // (claudeCarryStaleness).
-// outgoing is the record being carried; only a Codex operator repair is
-// judged differently, and the kind buys a Claude record nothing — no repair
-// ever writes one.
+// outgoing is the record being carried. A Codex operator repair is judged
+// differently; a Claude record the pane's own hook reported (#8670) dates when
+// the pane was seen on it, and a conversation last written before then is no
+// evidence of a move.
 func (c *conversationCarry) staleReason(program, workDir string, outgoing AgentConversationData) string {
 	switch c.agent {
 	case tmux.ProgramClaude:
 		return claudeCarryStaleness(c.srcHome, c.claudeProjects, c.claudeLaunchDir, c.transcript, c.id,
-			func() bool { return c.newerCounts(c.claudeLaunchDir) })
+			claudeHookObservedSince(outgoing, c.id), func() bool { return c.newerCounts(c.claudeLaunchDir) })
 	case tmux.ProgramCodex:
 		return c.staleCodexReason(program, workDir, outgoing)
 	}
@@ -694,7 +695,7 @@ func (i *Instance) carryOrReplan(plan *accountSwapLaunchPlan) (string, error) {
 	reason := carryFailureReason(copyErr)
 	log.WarningLog.Printf("account swap for %q could not carry %s conversation %s into account %q, so the replacement starts a fresh conversation: %v",
 		i.Title, plan.carry.agent, plan.carry.id, plan.account, copyErr)
-	if err := i.validateAccountSwapPlan(plan.account, plan.agent, plan.crossAgent, plan.manual, true, reason, false); err != nil {
+	if err := i.validateAccountSwapPlan(plan.account, plan.agent, plan.crossAgent, plan.manual, plan.consumePin, true, reason, false); err != nil {
 		return reason, fmt.Errorf("account swap for %q could not carry its conversation (%s), and a fresh conversation could not be prepared either: %w",
 			i.Title, reason, err)
 	}
@@ -858,7 +859,7 @@ func (i *Instance) AbandonCarriedConversationAfterFailedLaunch(account string) e
 	}
 	log.WarningLog.Printf("account swap for %q launched carried conversation %s under account %q and must launch again; starting a fresh conversation instead",
 		i.Title, id, account)
-	if err := i.validateAccountSwapPlan(account, "", false, false, true, abandonedCarryReason, false); err != nil {
+	if err := i.validateAccountSwapPlan(account, "", false, false, false, true, abandonedCarryReason, false); err != nil {
 		return fmt.Errorf("account swap for %q could not prepare a fresh conversation after its carried launch failed: %w", i.Title, err)
 	}
 	return i.demotePendingAccountSwapCarry(account, abandonedCarryReason)

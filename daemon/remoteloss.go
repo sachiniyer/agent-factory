@@ -517,6 +517,9 @@ func (m *Manager) settleRemoteProbeFailure(
 			return
 		}
 		m.warn().Printf("remote session %q: agent-server unreachable and still unanswerable after %s — leaving its last-known status unchanged; unreachable is not evidence that this sandbox is gone", instance.Title, remoteLostGracePeriod)
+		// The outage is confirmed: report_to is told once (#8672), by the
+		// publishing wrapper once this refresh returns.
+		instance.ConfirmUnreachable()
 		// It may only be asleep, paused by something other than af (#8339).
 		m.wakeUnreachableHost(repoID, instance)
 		return

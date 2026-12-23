@@ -11,8 +11,8 @@ import (
 
 // beginSendConfirmation captures the pre-send frame the #6474 re-check needs to
 // exclude a turn that was already running. Call it before the send.
-func beginSendConfirmation(instance *session.Instance) *task.SendConfirmation {
-	return task.BeginInstanceSendConfirmation(context.Background(), instance)
+func beginSendConfirmation(ctx context.Context, instance *session.Instance) *task.SendConfirmation {
+	return task.BeginInstanceSendConfirmation(ctx, instance)
 }
 
 // promoteUnverifiedSend is #6474: a delivery that landed but could not be proven
