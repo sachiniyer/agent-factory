@@ -15,7 +15,8 @@ const CheckSessionMoveMethod = "CheckSessionMove"
 const MoveCheckBudget = 3 * moveAdmissionTimeout
 
 // CheckSessionMoveResponse is the move's admission, as data. Refusals are
-// every reason the move would be refused, ignored files aside; Ignored is the
+// every reason the move would be refused, ignored files aside — text for
+// people, which may change, not codes to match on; Ignored is the
 // complete list of the sandbox's ignored files on a move back, which the move
 // refuses unless they are confirmed for discarding (discard_ignored_paths).
 type CheckSessionMoveResponse struct {

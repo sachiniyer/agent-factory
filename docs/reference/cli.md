@@ -3195,8 +3195,8 @@ the move is held: no agent runs until a retry confirms it gone, and
 waits stops only the waiting: the move goes on in the daemon, and
 'af sessions get' shows where it is.
 
---backend local moves a hook sandbox session back to a local worktree, on the
-same branch. Its committed work fast-forwards the local branch (a branch that
+--backend local moves a session in a provision_cmd hook sandbox back to a local
+worktree, on the same branch (a launch_cmd sandbox is refused). Its committed work fast-forwards the local branch (a branch that
 has diverged, or is checked out elsewhere, is refused), and its uncommitted and
 untracked files are verified in the new worktree before the local setup hooks
 run on them. The conversation comes back too: installed in the local store, or,

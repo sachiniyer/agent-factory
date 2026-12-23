@@ -274,10 +274,23 @@ func TestBranchTipIsExact(t *testing.T) {
 }
 
 // #8656 5b review: a move back needs only what deletes the sandbox, which the
-// row records — not the project's current hooks.
+// row records — not the project's current hooks — and the record must show a
+// provision_cmd sandbox: a launch_cmd one is refused, naming why.
 func TestMoveBackTeardownRefusal(t *testing.T) {
 	inst := &Instance{Title: "back"}
 	require.ErrorContains(t, inst.MoveBackTeardownRefusal(), "records no delete_cmd")
-	inst.runtimeTeardown = func() error { return nil }
-	require.NoError(t, inst.MoveBackTeardownRefusal())
+
+	for name, provisioned := range map[string]bool{"provision_cmd": true, "launch_cmd": false} {
+		t.Run(name, func(t *testing.T) {
+			backend, teardown, err := restoreRuntimeCleanup("back", "remote", &RuntimeCleanupData{
+				Hook: &HookRuntimeCleanupData{DeleteCmd: "true", Slug: "back-1", HasKnownHostsDir: provisioned}})
+			require.NoError(t, err)
+			inst := &Instance{Title: "back", backend: backend, runtimeTeardown: teardown}
+			if provisioned {
+				require.NoError(t, inst.MoveBackTeardownRefusal())
+			} else {
+				require.ErrorContains(t, inst.MoveBackTeardownRefusal(), "not made by provision_cmd")
+			}
+		})
+	}
 }
