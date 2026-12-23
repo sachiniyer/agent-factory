@@ -6280,6 +6280,9 @@ function renderMutationOutcome(notice) {
   if (notice.kind === "uncertain") {
     return mutationNotice("Outcome not confirmed", notice.detail, "Check the session before acting.", false);
   }
+  if (notice.kind === "held") {
+    return mutationNotice("Move held", notice.detail, "No agent runs until the sandbox is confirmed gone. af keeps retrying; kill still works.");
+  }
   if (notice.kind === "confirmed") {
     return mutationNotice("Operation completed", notice.detail, "Review the result before acting.", false);
   }
@@ -6287,7 +6290,7 @@ function renderMutationOutcome(notice) {
 }
 function appendMutationOutcome(previous, next) {
   return {
-    kind: previous?.kind === "uncertain" || next.kind === "uncertain" ? "uncertain" : previous?.kind === "confirmed" || next.kind === "confirmed" ? "confirmed" : "failed",
+    kind: previous?.kind === "uncertain" || next.kind === "uncertain" ? "uncertain" : previous?.kind === "held" || next.kind === "held" ? "held" : previous?.kind === "confirmed" || next.kind === "confirmed" ? "confirmed" : "failed",
     detail: [previous?.detail, next.detail].filter(Boolean).join("\n\n")
   };
 }
@@ -7341,6 +7344,12 @@ async function checkSessionMove(id, title, backend, token2) {
     throw moveRouteMissing(e);
   }
 }
+var MoveHeldError = class extends ApiError {
+  constructor(title, warning) {
+    super(200, `The move of ${title} is held: no agent runs until its sandbox is confirmed gone; af keeps retrying, and kill still works. ${warning}`, MUTATION_COMMITTED_ERROR_CODE);
+    this.name = "MoveHeldError";
+  }
+};
 async function moveSession(id, title, backend, discard, token2) {
   let result;
   try {
@@ -7355,6 +7364,7 @@ async function moveSession(id, title, backend, discard, token2) {
     throw moveRouteMissing(e);
   }
   if (result.warning) {
+    if (!result.workspace) throw new MoveHeldError(title, result.warning);
     throw new ApiError(200, result.warning, result.code || MUTATION_COMMITTED_ERROR_CODE);
   }
   return result;
@@ -15076,6 +15086,12 @@ async function runMove(r) {
     if (r.dialogOpen()) r.closeDialog();
     r.done(res);
   } catch (e) {
+    if (e instanceof MoveHeldError) {
+      if (r.dialogOpen()) r.closeDialog();
+      r.resync();
+      r.outcome(e, "held");
+      return;
+    }
     const route = moveFailureRoute(isMutationCommittedError(e), isMutationOutcomeUncertain(e), r.dialogOpen());
     if (route === "dialog") {
       r.setBusy(false);

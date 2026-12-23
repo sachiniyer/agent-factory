@@ -7,6 +7,7 @@ import assert from "node:assert/strict";
 import { ApiError, MUTATION_COMMITTED_ERROR_CODE, checkSessionMove, moveSession } from "./api.js";
 import { moveTargetOption } from "./backends.js";
 import { MOVE_BACK_DETAIL, MOVE_LIST_CAP, type MoveRun, moveDecision, moveDetailShown, moveFailureRoute, moveListLines, runMove, shellQuote, tooManyIgnoredText } from "./move_modal.js";
+import { appendMutationOutcome } from "./recovery.js";
 import { handoffActionVisible } from "./status.js";
 import type { SessionData } from "./types.js";
 
@@ -169,4 +170,44 @@ test("the paragraph on how the move works shows only when the dialog can move", 
   assert.equal(shown({ ok: true, refusals: [], ignored: [".env"] }), true, "asks about the ignored files");
   assert.equal(shown({ ok: true, refusals: ["its agent is working"], ignored: [] }), false, "refused: nothing moves");
   assert.equal(shown({ ok: true, refusals: [], ignored: names(MOVE_LIST_CAP + 1) }), false, "left to the command");
+});
+
+// The three ways a move can commit (#8656 7b review, P2), through the same
+// path the dialog runs: the daemon's reply, moveSession, then runMove.
+async function commitWith(data: unknown, open: boolean) {
+  capture(data);
+  const errs: unknown[] = [];
+  const { run, log } = recordRun(() => moveSession("id-1", "w", "local", [], "tok") as never, open);
+  run.outcome = (e, kind) => { errs.push(e); log.outcomes.push(kind); };
+  await runMove(run);
+  return { log, errs };
+}
+
+test("a move that committed is told apart: moved, moved with a warning, or held", async () => {
+  let r = await commitWith({ ok: true, workspace: "/wt/w" }, true);
+  assert.equal(r.log.done, 1, "moved: reported done");
+  assert.deepEqual(r.log.outcomes, []);
+
+  r = await commitWith({ ok: true, workspace: "/wt/w", warning: "tearing the sandbox down failed; af retries it in the background" }, true);
+  assert.equal(r.log.done, 0);
+  assert.deepEqual(r.log.outcomes, ["confirmed"], "moved with a warning: it runs here");
+  assert.equal(r.log.resync, 1);
+
+  for (const open of [true, false]) {
+    r = await commitWith({ ok: true, workspace: "", warning: "the sandbox could not be confirmed gone" }, open);
+    assert.equal(r.log.done, 0, "held: never a success");
+    assert.deepEqual(r.log.outcomes, ["held"], `held, dialog ${open ? "open" : "closed"}: reported as held`);
+    assert.deepEqual(r.log.errors, [], "not left in the dialog");
+    assert.equal(r.log.resync, 1);
+    assert.equal(r.log.closed, open ? 1 : 0);
+    const message = String((r.errs[0] as Error).message);
+    assert.match(message, /^The move of w is held: no agent runs until its sandbox is confirmed gone; af keeps retrying, and kill still works\./);
+    assert.match(message, /could not be confirmed gone$/, "the daemon's warning is kept");
+  }
+});
+
+test("a held move outranks a completed or failed one in the merged notice", () => {
+  assert.equal(appendMutationOutcome({ kind: "confirmed", detail: "a" }, { kind: "held", detail: "b" }).kind, "held");
+  assert.equal(appendMutationOutcome({ kind: "held", detail: "a" }, { kind: "failed", detail: "b" }).kind, "held");
+  assert.equal(appendMutationOutcome({ kind: "held", detail: "a" }, { kind: "uncertain", detail: "b" }).kind, "uncertain");
 });

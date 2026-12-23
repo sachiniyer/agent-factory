@@ -7,7 +7,7 @@
 // otherwise the plain confirmation. The daemon's answers are rendered as text
 // only.
 
-import { type CheckSessionMoveResult, type MoveResult, errorText, isMutationCommittedError, isMutationOutcomeUncertain } from "./api.js";
+import { type CheckSessionMoveResult, MoveHeldError, type MoveResult, errorText, isMutationCommittedError, isMutationOutcomeUncertain } from "./api.js";
 import { modalChrome, type ModalHandle } from "./components.js";
 import { h } from "./dom.js";
 import { asForm } from "./modals.js";
@@ -42,7 +42,7 @@ export interface MoveRun {
   setBusy: (busy: boolean) => void;
   setError: (message: string) => void;
   resync: () => void;
-  outcome: (e: unknown, kind: "confirmed" | "uncertain" | "failed") => void;
+  outcome: (e: unknown, kind: "confirmed" | "held" | "uncertain" | "failed") => void;
   done: (res: MoveResult) => void;
 }
 
@@ -54,6 +54,14 @@ export async function runMove(r: MoveRun): Promise<void> {
     if (r.dialogOpen()) r.closeDialog();
     r.done(res);
   } catch (e) {
+    if (e instanceof MoveHeldError) {
+      // Committed, so the row resyncs; but nothing runs, so it is a problem
+      // reported in the notices, never a completion and never the dialog's error.
+      if (r.dialogOpen()) r.closeDialog();
+      r.resync();
+      r.outcome(e, "held");
+      return;
+    }
     const route = moveFailureRoute(isMutationCommittedError(e), isMutationOutcomeUncertain(e), r.dialogOpen());
     if (route === "dialog") {
       r.setBusy(false);

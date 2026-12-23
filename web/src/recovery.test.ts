@@ -12,7 +12,7 @@ class ElementStub {
   }
 }
 
-for (const kind of ["uncertain", "confirmed", "failed"] as const) {
+for (const kind of ["uncertain", "held", "confirmed", "failed"] as const) {
   test(`mutation outcome rendering preserves ${kind} semantics`, (t) => {
     const previous = Object.getOwnPropertyDescriptor(globalThis, "document");
     Object.defineProperty(globalThis, "document", { configurable: true, value: {
@@ -31,6 +31,12 @@ for (const kind of ["uncertain", "confirmed", "failed"] as const) {
       assert.doesNotMatch(notice.textContent, /failed|try again/i);
       assert.match(notice.textContent, /Check the session/);
       assert.equal(heading.className, "");
+    } else if (kind === "held") {
+      // A held move (#8656) is a problem, not a completion, and af retries it itself.
+      assert.equal(heading.textContent, "Move held");
+      assert.doesNotMatch(notice.textContent, /completed|then retry/i);
+      assert.match(notice.textContent, /No agent runs until the sandbox is confirmed gone/);
+      assert.equal(heading.className, "af-recovery-failed");
     } else if (kind === "confirmed") {
       assert.equal(heading.textContent, "Operation completed");
       assert.doesNotMatch(notice.textContent, /failed|try again/i);

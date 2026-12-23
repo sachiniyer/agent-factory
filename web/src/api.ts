@@ -844,11 +844,23 @@ export interface MoveResult extends HandoffResult {
   conversation?: { carried?: boolean; carry_failure?: string };
 }
 
+/** A move that committed but is held (#8656): the daemon answered with a
+ *  warning and no workspace, as the TUI tells it apart (handleMoveDone). The
+ *  session runs nowhere until its sandbox is confirmed gone; the daemon keeps
+ *  retrying the teardown. Committed, so the row resyncs, but never a success. */
+export class MoveHeldError extends ApiError {
+  constructor(title: string, warning: string) {
+    super(200, `The move of ${title} is held: no agent runs until its sandbox is confirmed gone; af keeps retrying, and kill still works. ${warning}`, MUTATION_COMMITTED_ERROR_CODE);
+    this.name = "MoveHeldError";
+  }
+}
+
 /** Moves a session to `backend` (#8656), keeping its row; it takes minutes.
  *  `discard` is a move back's ignored files the user confirmed deleting, exactly
  *  as the check listed them: if they changed since, the daemon refuses again. A
  *  move that committed with a warning (the session moved; a follow-up failed)
- *  throws the committed error, as handoffSession does. */
+ *  throws the committed error, as handoffSession does; one that committed with a
+ *  warning and no workspace is held, and throws MoveHeldError. */
 export async function moveSession(id: string, title: string, backend: string, discard: string[], token: string): Promise<MoveResult> {
   let result: MoveResult;
   try {
@@ -860,6 +872,7 @@ export async function moveSession(id: string, title: string, backend: string, di
     throw moveRouteMissing(e);
   }
   if (result.warning) {
+    if (!result.workspace) throw new MoveHeldError(title, result.warning);
     throw new ApiError(200, result.warning, result.code || MUTATION_COMMITTED_ERROR_CODE);
   }
   return result;
