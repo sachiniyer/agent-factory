@@ -15,6 +15,17 @@ type InstanceRowKey struct {
 	ID    string `json:"id"`
 }
 
+// InstanceRowsWrite describes a write UpdateRepoInstanceRows made in place: the
+// file's signature before the read and after the write, both taken under the
+// file lock, the bytes written, and the replacement rows by index. It is empty
+// when nothing was written in place (no replacement, or a legacy file written
+// back through SaveRepoInstances).
+type InstanceRowsWrite struct {
+	Before, After RepoFileSignature
+	Data          []byte
+	Replaced      map[int]json.RawMessage
+}
+
 // UpdateRepoInstanceRows replaces whole rows of one repo's instances file, under
 // the same lock and atomic write as UpdateRepoInstances (#6976). fn receives
 // every stored row's key, in stored order, and returns the replacement rows by
@@ -26,12 +37,14 @@ type InstanceRowKey struct {
 // difference between milliseconds and most of a second per row change. A file
 // that is not provably at the current schema takes the ordinary migrating read
 // and is written back through SaveRepoInstances, exactly as before.
-func UpdateRepoInstanceRows(repoID string, fn func(keys []InstanceRowKey) (map[int]json.RawMessage, error)) error {
+func UpdateRepoInstanceRows(repoID string, fn func(keys []InstanceRowKey) (map[int]json.RawMessage, error)) (InstanceRowsWrite, error) {
 	path, err := repoInstancesPath(repoID)
 	if err != nil {
-		return err
+		return InstanceRowsWrite{}, err
 	}
-	return WithFileLockTimeout(path, RepoInstancesLockTimeout, func() error {
+	var written InstanceRowsWrite
+	err = WithFileLockTimeout(path, RepoInstancesLockTimeout, func() error {
+		before := statRepoFileSignature(path)
 		data, err := os.ReadFile(path)
 		if err != nil && !os.IsNotExist(err) {
 			return fmt.Errorf("failed to read repo instances: %w", err)
@@ -86,8 +99,17 @@ func UpdateRepoInstanceRows(repoID string, fn func(keys []InstanceRowKey) (map[i
 			}
 			return SaveRepoInstances(repoID, out)
 		}
-		return AtomicWriteFile(path, instancesEnvelopeFromRows(rows), 0644)
+		out := instancesEnvelopeFromRows(rows)
+		if err := AtomicWriteFile(path, out, 0644); err != nil {
+			return err
+		}
+		written = InstanceRowsWrite{Before: before, After: statRepoFileSignature(path), Data: out, Replaced: replacements}
+		return nil
 	})
+	if err != nil {
+		return InstanceRowsWrite{}, err
+	}
+	return written, nil
 }
 
 // instancesEnvelopeFromRows writes the current envelope around rows already

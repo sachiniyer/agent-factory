@@ -25,13 +25,25 @@ func saveRows(t *testing.T, repoID string, rows []map[string]any) {
 	require.NoError(t, SaveRepoInstances(repoID, raw))
 }
 
-func repoFileBytes(t *testing.T, repoID string) []byte {
+func mustRepoPath(t *testing.T, repoID string) string {
 	t.Helper()
 	path, err := repoInstancesPath(repoID)
 	require.NoError(t, err)
-	data, err := os.ReadFile(path)
+	return path
+}
+
+func repoFileBytes(t *testing.T, repoID string) []byte {
+	t.Helper()
+	data, err := os.ReadFile(mustRepoPath(t, repoID))
 	require.NoError(t, err)
 	return data
+}
+
+func replaceRows(t *testing.T, repoID string, fn func([]InstanceRowKey) (map[int]json.RawMessage, error)) InstanceRowsWrite {
+	t.Helper()
+	w, err := UpdateRepoInstanceRows(repoID, fn)
+	require.NoError(t, err)
+	return w
 }
 
 // Replacing rows in place writes exactly the bytes the whole-file writer would
@@ -41,27 +53,26 @@ func TestUpdateRepoInstanceRows_MatchesTheWholeFileWriter(t *testing.T) {
 	t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
 	rows := rowsFixture(5)
 	saveRows(t, "splice", rows)
+	before := statRepoFileSignature(mustRepoPath(t, "splice"))
 
 	var seen []InstanceRowKey
-	require.NoError(t, UpdateRepoInstanceRows("splice", func(keys []InstanceRowKey) (map[int]json.RawMessage, error) {
+	w := replaceRows(t, "splice", func(keys []InstanceRowKey) (map[int]json.RawMessage, error) {
 		seen = keys
 		return map[int]json.RawMessage{1: json.RawMessage(`{"id":"id-1","status":2,"title":"row-1"}`), 4: json.RawMessage(`{"id":"id-4","status":3,"title":"row-4"}`)}, nil
-	}))
+	})
 	require.Len(t, seen, 5)
 	require.Equal(t, InstanceRowKey{Title: "row-3", ID: "id-3"}, seen[3])
 	spliced := repoFileBytes(t, "splice")
+	require.Equal(t, spliced, w.Data, "the write reports the bytes it wrote")
+	require.Equal(t, before, w.Before)
+	require.Equal(t, statRepoFileSignature(mustRepoPath(t, "splice")), w.After)
+	require.Len(t, w.Replaced, 2)
 
 	rows[1] = map[string]any{"id": "id-1", "title": "row-1", "status": 2}
 	rows[4] = map[string]any{"id": "id-4", "title": "row-4", "status": 3}
 	t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
 	saveRows(t, "splice", rows)
 	require.Equal(t, string(repoFileBytes(t, "splice")), string(spliced))
-
-	got, err := LoadRepoInstances("splice")
-	require.NoError(t, err)
-	var decoded []map[string]any
-	require.NoError(t, json.Unmarshal(got, &decoded))
-	require.EqualValues(t, 3, decoded[4]["status"])
 }
 
 // Rows the caller does not replace keep their stored bytes, fields this build
@@ -73,34 +84,36 @@ func TestUpdateRepoInstanceRows_LeavesOtherRowsAlone(t *testing.T) {
 	saveRows(t, "alone", rows)
 	before := repoFileBytes(t, "alone")
 
-	require.NoError(t, UpdateRepoInstanceRows("alone", func([]InstanceRowKey) (map[int]json.RawMessage, error) { return nil, nil }))
+	w := replaceRows(t, "alone", func([]InstanceRowKey) (map[int]json.RawMessage, error) { return nil, nil })
+	require.Nil(t, w.Data)
 	require.Equal(t, before, repoFileBytes(t, "alone"), "no replacement, no write")
 
-	require.NoError(t, UpdateRepoInstanceRows("alone", func([]InstanceRowKey) (map[int]json.RawMessage, error) {
+	replaceRows(t, "alone", func([]InstanceRowKey) (map[int]json.RawMessage, error) {
 		return map[int]json.RawMessage{0: json.RawMessage(`{"id":"id-0","title":"row-0"}`)}, nil
-	}))
+	})
 	require.Contains(t, string(repoFileBytes(t, "alone")), `"from_a_newer_af": {`)
 
-	require.Error(t, UpdateRepoInstanceRows("alone", func([]InstanceRowKey) (map[int]json.RawMessage, error) {
+	_, err := UpdateRepoInstanceRows("alone", func([]InstanceRowKey) (map[int]json.RawMessage, error) {
 		return map[int]json.RawMessage{3: json.RawMessage(`{}`)}, nil
-	}), "an index past the stored rows is refused")
+	})
+	require.Error(t, err, "an index past the stored rows is refused")
 }
 
 // A legacy array-root file takes the migrating read and is written back as the
 // current envelope, as the whole-file writer does; a missing file has no rows.
 func TestUpdateRepoInstanceRows_LegacyAndMissingFiles(t *testing.T) {
 	t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
-	path, err := repoInstancesPath("legacy")
-	require.NoError(t, err)
+	path := mustRepoPath(t, "legacy")
 	legacy, err := json.Marshal(rowsFixture(2))
 	require.NoError(t, err)
 	require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o755))
 	require.NoError(t, os.WriteFile(path, legacy, 0o644))
 
-	require.NoError(t, UpdateRepoInstanceRows("legacy", func(keys []InstanceRowKey) (map[int]json.RawMessage, error) {
+	w := replaceRows(t, "legacy", func(keys []InstanceRowKey) (map[int]json.RawMessage, error) {
 		require.Len(t, keys, 2)
 		return map[int]json.RawMessage{1: json.RawMessage(`{"id":"id-1","title":"row-1","status":9}`)}, nil
-	}))
+	})
+	require.Nil(t, w.Data, "a migrated write is not an in-place one")
 	require.True(t, ProveJSONSchemaVersion(repoFileBytes(t, "legacy"), InstancesSchemaVersion))
 	got, err := LoadRepoInstances("legacy")
 	require.NoError(t, err)
@@ -108,12 +121,42 @@ func TestUpdateRepoInstanceRows_LegacyAndMissingFiles(t *testing.T) {
 	require.NoError(t, json.Unmarshal(got, &decoded))
 	require.EqualValues(t, 9, decoded[1]["status"])
 
-	require.NoError(t, UpdateRepoInstanceRows("missing", func(keys []InstanceRowKey) (map[int]json.RawMessage, error) {
+	replaceRows(t, "missing", func(keys []InstanceRowKey) (map[int]json.RawMessage, error) {
 		require.Empty(t, keys)
 		return nil, nil
-	}))
-	missing, err := repoInstancesPath("missing")
-	require.NoError(t, err)
-	_, err = os.Stat(missing)
+	})
+	_, err = os.Stat(mustRepoPath(t, "missing"))
 	require.True(t, os.IsNotExist(err), "nothing to write, nothing created")
+}
+
+// A write this process made is read back as a cache hit: the next poll
+// compares the file with the bytes it wrote rather than migrating and
+// extracting it again, and still catches a rewrite it did not make.
+func TestRepoInstancesFileCache_NoteWriteMakesTheReadBackAHit(t *testing.T) {
+	t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
+	saveRows(t, "own", rowsFixture(3))
+	cache := NewRepoInstancesFileCache()
+	_, err := cache.LoadAll()
+	require.NoError(t, err)
+
+	w := replaceRows(t, "own", func([]InstanceRowKey) (map[int]json.RawMessage, error) {
+		return map[int]json.RawMessage{2: json.RawMessage(`{"id":"id-2","title":"row-2","status":7}`)}, nil
+	})
+	cache.NoteWrite("own", w)
+	hits, _ := cache.Stats()
+	got, err := cache.LoadAll()
+	require.NoError(t, err)
+	after, _ := cache.Stats()
+	require.Equal(t, hits+1, after, "the read-back of an own write is a hit")
+	var decoded []map[string]any
+	require.NoError(t, json.Unmarshal(got.Instances["own"], &decoded))
+	require.EqualValues(t, 7, decoded[2]["status"])
+
+	// A rewrite this process did not note is read and extracted afresh.
+	saveRows(t, "own", rowsFixture(1))
+	got, err = cache.LoadAll()
+	require.NoError(t, err)
+	decoded = nil
+	require.NoError(t, json.Unmarshal(got.Instances["own"], &decoded))
+	require.Len(t, decoded, 1)
 }

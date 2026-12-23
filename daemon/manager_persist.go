@@ -109,7 +109,7 @@ func persistInstancesData(repoID string, rows []session.InstanceData) (errs []er
 	// Only the matched rows are encoded; every other stored row keeps its bytes
 	// (config.UpdateRepoInstanceRows), so a write no longer costs a decode and
 	// re-encode of the whole home (#6976).
-	if err := config.UpdateRepoInstanceRows(repoID, func(keys []config.InstanceRowKey) (map[int]json.RawMessage, error) {
+	written, err := config.UpdateRepoInstanceRows(repoID, func(keys []config.InstanceRowKey) (map[int]json.RawMessage, error) {
 		byTitle := make(map[string][]int, len(keys))
 		for j, key := range keys {
 			byTitle[key.Title] = append(byTitle[key.Title], j)
@@ -141,9 +141,14 @@ func persistInstancesData(repoID string, rows []session.InstanceData) (errs []er
 		// No replacement leaves the file unchanged; the caller turns !found /
 		// sameTitleDifferentID into an error below.
 		return replacements, nil
-	}); err != nil {
+	})
+	if err != nil {
 		return nil, err
 	}
+	// This process's own write is read back by the next poll as a cache hit
+	// rather than a re-parse of every stored row (#6976).
+	refreshRepoFileCache.NoteWrite(repoID, written)
+	refreshRowOutcomes.noteWrite(repoID, written)
 	for i, data := range pending {
 		switch {
 		case found[i]:

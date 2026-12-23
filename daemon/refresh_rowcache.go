@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"encoding/json"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -77,6 +78,37 @@ func (c *repoRowsOutcomeCache) store(repoID string, outcome repoRowsOutcome) {
 	c.mu.Lock()
 	c.entries[repoID] = outcome
 	c.mu.Unlock()
+}
+
+// noteWrite carries repoID's outcome across an in-place row write this process
+// made (#6976): when the cached outcome is for exactly the bytes the write
+// replaced rows in (its signature is the write's Before), the outcome for the
+// written bytes is the same rows with the replaced ones decoded from what was
+// written — what a full decode would produce, without one. Anything else is
+// left for the next poll to decode.
+func (c *repoRowsOutcomeCache) noteWrite(repoID string, w config.InstanceRowsWrite) {
+	if w.Data == nil || !w.Before.Known() || !w.After.Known() {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	ent, ok := c.entries[repoID]
+	if !ok || ent.sig != w.Before || ent.corruptErr != nil || ent.empty {
+		return
+	}
+	rows := slices.Clone(ent.rows)
+	keys := slices.Clone(ent.keys)
+	for i, raw := range w.Replaced {
+		if i < 0 || i >= len(rows) {
+			return
+		}
+		var row session.InstanceData
+		if err := json.Unmarshal(raw, &row); err != nil {
+			return
+		}
+		rows[i], keys[i] = row, daemonInstanceKey(repoID, row.Title)
+	}
+	c.entries[repoID] = repoRowsOutcome{sig: w.After, rows: rows, keys: keys}
 }
 
 // prune drops outcomes for repos absent from this poll's load result — dirs
