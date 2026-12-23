@@ -505,7 +505,7 @@ func resolveBackendChoice(opts InstanceOptions, absPath string) (BackendChoice, 
 		return BackendChoice{}, fmt.Errorf("cannot determine the backend for %s: its configuration could not be resolved, and creating the session on the local machine instead could bypass the isolation the repo asks for — fix the config and retry: %w", absPath, err)
 	}
 	if cfg == nil {
-		return BackendChoice{Kind: BackendLocal, Source: "built-in default"}, nil
+		return BackendChoice{Kind: BackendLocal, Source: BuiltinBackendSource}, nil
 	}
 	return configuredBackendChoice(cfg, opts.IgnoreDefaultBackend)
 }

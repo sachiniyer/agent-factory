@@ -289,6 +289,8 @@ test("the default row names its source and carries the override note", () => {
   assert.match(overridden.reason, /overrides your default_backend/);
   assert.equal(overridden.status, "available", "the note is advisory, not a block");
 
-  // An older daemon sends no source: the old label stays.
+  // An older daemon sends no source, and nothing chose the built-in local:
+  // both keep master's label, so the dialog never says "default" twice.
   assert.equal(backendChoices(catalog())[0].label, "Repo default (local)");
+  assert.equal(backendChoices(catalog({ default_source: "built-in default" }))[0].label, "Repo default (local)");
 });

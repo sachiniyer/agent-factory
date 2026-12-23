@@ -98,6 +98,9 @@ export function hostFromChoiceValue(value: string): string {
  *  sent as a literal backend name. */
 export const REPO_DEFAULT = "";
 
+/** default_source when nothing chose the default (session.BuiltinBackendSource). */
+const BUILTIN_DEFAULT_SOURCE = "built-in default";
+
 /** A backend choice, ready to render as an <option>. */
 export interface BackendChoice {
   /** The <option> value: REPO_DEFAULT, or a backend name to send verbatim. */
@@ -147,6 +150,8 @@ export function backendChoices(catalog: BackendCatalog | null): BackendChoice[] 
     return parts.join(" · ");
   };
 
+  // Only a source something chose is named: the built-in local keeps the
+  // plain label, so the dialog does not say "default" twice (#5571 W10.6).
   const resolvedDefault = catalog.backends.find((opt) => opt.name === catalog.default);
   const choices: BackendChoice[] = [
     {
@@ -156,7 +161,7 @@ export function backendChoices(catalog: BackendCatalog | null): BackendChoice[] 
       // one. The reason says what is wrong with the key.
       label: catalog.default === ""
         ? "Repo default"
-        : catalog.default_source
+        : catalog.default_source && catalog.default_source !== BUILTIN_DEFAULT_SOURCE
           ? `Default (${resolvedDefault?.label ?? catalog.default} · ${catalog.default_source})`
           : `Repo default (${resolvedDefault?.label ?? catalog.default})`,
       // Taken from the daemon, not inferred here. A repo whose declared default is

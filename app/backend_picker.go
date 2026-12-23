@@ -81,10 +81,11 @@ func backendChoicesFrom(catalog daemon.ListBackendsResponse) []backendChoice {
 			}
 		}
 		label = fmt.Sprintf("Repo default (%s)", resolved)
-		if catalog.DefaultSource != "" {
-			// Say WHY it is the default (#5571 W10.6): a default_backend the user
-			// set, the repo's own `backend`, or the built-in local. An older
-			// daemon sends no source and keeps the old label.
+		if catalog.DefaultSource != "" && catalog.DefaultSource != session.BuiltinBackendSource {
+			// Say WHY it is the default (#5571 W10.6) when something chose it: a
+			// default_backend the user set, or the repo's own `backend`. The
+			// built-in local, and an older daemon that sends no source, keep the
+			// old label, so nobody who never set the key sees "default" twice.
 			label = fmt.Sprintf("Default (%s · %s)", resolved, catalog.DefaultSource)
 		}
 	}

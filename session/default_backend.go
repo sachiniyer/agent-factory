@@ -17,6 +17,11 @@ type BackendChoice struct {
 	Note   string
 }
 
+// BuiltinBackendSource is BackendChoice.Source when nothing chose the backend:
+// no --backend, no repo `backend` key and no default_backend. Pickers show
+// master's plain label for it rather than naming a source nobody set.
+const BuiltinBackendSource = "built-in default"
+
 // ErrDefaultBackendUnusable marks a create refused because the configured
 // default_backend cannot run in this project. Callers that classify the
 // default (ListBackends) tell it apart from a bad in-repo `backend`.
@@ -51,7 +56,7 @@ func configuredBackendChoice(cfg *config.ResolvedConfig, ignoreDefault bool) (Ba
 		return choice, nil
 	}
 	if def == "" {
-		return BackendChoice{Kind: BackendLocal, Source: "built-in default"}, nil
+		return BackendChoice{Kind: BackendLocal, Source: BuiltinBackendSource}, nil
 	}
 	origin := defaultBackendOrigin(cfg)
 	kind, err := ParseBackendKind(def)

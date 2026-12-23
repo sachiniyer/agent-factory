@@ -6946,6 +6946,7 @@ function hostFromChoiceValue(value) {
   return value.startsWith(HOST_VALUE_PREFIX) ? value.slice(HOST_VALUE_PREFIX.length) : "";
 }
 var REPO_DEFAULT = "";
+var BUILTIN_DEFAULT_SOURCE = "built-in default";
 function backendChoices(catalog) {
   if (catalog === null) {
     return [{ value: REPO_DEFAULT, label: "Repo default", status: "available", reason: "" }];
@@ -6964,7 +6965,7 @@ function backendChoices(catalog) {
       // "Repo default" with no parenthetical when the daemon reports no default:
       // that is the misconfigured case, where naming a backend would be inventing
       // one. The reason says what is wrong with the key.
-      label: catalog.default === "" ? "Repo default" : catalog.default_source ? `Default (${resolvedDefault?.label ?? catalog.default} \xB7 ${catalog.default_source})` : `Repo default (${resolvedDefault?.label ?? catalog.default})`,
+      label: catalog.default === "" ? "Repo default" : catalog.default_source && catalog.default_source !== BUILTIN_DEFAULT_SOURCE ? `Default (${resolvedDefault?.label ?? catalog.default} \xB7 ${catalog.default_source})` : `Repo default (${resolvedDefault?.label ?? catalog.default})`,
       // Taken from the daemon, not inferred here. A repo whose declared default is
       // broken resolves to that broken backend and FAILS — it does not quietly run
       // local — so the default is not automatically a safe harbour.

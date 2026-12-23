@@ -12,6 +12,7 @@ import (
 
 	"github.com/sachiniyer/agent-factory/config"
 	"github.com/sachiniyer/agent-factory/daemon"
+	"github.com/sachiniyer/agent-factory/session"
 )
 
 // These tests drive the REAL key path (handleKeyPress plus the async catalog
@@ -560,6 +561,11 @@ func TestBackendChoicesFromDescribesTheDefaultHonestly(t *testing.T) {
 		assert.Equal(t, "Default (local · this repo's `backend` key)", choices[0].label)
 		assert.Equal(t, daemon.BackendAvailable, choices[0].status, "the note is advisory, not a refusal")
 		assert.Contains(t, choices[0].reason, "overrides your default_backend")
+
+		// Nothing chose the built-in local: master's label, no source.
+		catalog.DefaultSource = session.BuiltinBackendSource
+		catalog.DefaultNote = ""
+		assert.Equal(t, "Repo default (local)", backendChoicesFrom(catalog)[0].label)
 	})
 }
 
