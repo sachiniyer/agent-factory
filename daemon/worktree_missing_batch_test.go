@@ -67,7 +67,7 @@ func TestPersistWorktreesMissing_OneRefusalKeepsTheRest(t *testing.T) {
 	// row-1 is ceded to an operation that began after its probe.
 	require.NoError(t, instances[1].Transition(session.BeginArchive()))
 
-	landed := manager.persistWorktreesMissing(repoID, owed, true)
+	landed := manager.persistWorktreesMissing(repoID, owed)
 
 	assert.Equal(t, []bool{true, false, true}, landed)
 	for i, inst := range instances {

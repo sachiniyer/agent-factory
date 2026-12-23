@@ -191,6 +191,12 @@ type captureAwareUpdateBackend interface {
 	HasUpdatedObserved(*Instance) (updated bool, hasPrompt bool, content string, baseline bool, captured bool, reflow bool)
 }
 
+// captureLivenessBackend reports whether the capture HasUpdatedObserved just
+// took proved the session live (Observation.AliveByCapture, #6976).
+type captureLivenessBackend interface {
+	CaptureProvedLive(*Instance) bool
+}
+
 func (s *localAgentServer) Provision(firstTimeSetup bool) error {
 	return s.inst.currentBackend().Provision(s.inst, firstTimeSetup)
 }
@@ -221,10 +227,13 @@ func (s *localAgentServer) Snapshot() (Observation, error) {
 	// reports the narrower contract, which already asserts its observation
 	// ran. Only the tmux path can prove a probe returned nothing.
 	captured := true
-	var reflow bool
+	var reflow, aliveByCapture bool
 	switch aware := b.(type) {
 	case captureAwareUpdateBackend:
 		updated, hasPrompt, content, baseline, captured, reflow = aware.HasUpdatedObserved(s.inst)
+		if proof, ok := b.(captureLivenessBackend); ok && captured {
+			aliveByCapture = proof.CaptureProvedLive(s.inst)
+		}
 	case baselineUpdateBackend:
 		updated, hasPrompt, content, baseline = aware.HasUpdatedWithBaseline(s.inst)
 	default:
@@ -236,14 +245,15 @@ func (s *localAgentServer) Snapshot() (Observation, error) {
 		dialogHold = holder.DialogHold(s.inst)
 	}
 	return Observation{
-		Updated:     updated,
-		Baseline:    baseline,
-		HasPrompt:   hasPrompt,
-		Content:     content,
-		ModelChange: b.AgentModelChange(s.inst),
-		Captured:    captured,
-		Reflow:      reflow,
-		DialogHold:  dialogHold,
+		Updated:        updated,
+		Baseline:       baseline,
+		HasPrompt:      hasPrompt,
+		Content:        content,
+		ModelChange:    b.AgentModelChange(s.inst),
+		Captured:       captured,
+		AliveByCapture: aliveByCapture,
+		Reflow:         reflow,
+		DialogHold:     dialogHold,
 	}, nil
 }
 

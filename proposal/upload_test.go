@@ -18,7 +18,7 @@ func mustHead(t *testing.T, s *Store) string {
 	return h
 }
 
-func mustUpload(t *testing.T, s *Store, id string, docs ...DocUpload) *UploadCheckpoint {
+func mustUpload(t *testing.T, s *Store, id string, docs ...DocUpload) *Checkpoint {
 	t.Helper()
 	cp, err := s.CheckpointUpload(id, docs)
 	if err != nil {
@@ -218,7 +218,6 @@ func TestUploadRefusesBadRequestsBeforeWriting(t *testing.T) {
 	base := mustHead(t, s)
 	big := strings.Repeat("x", maxDocSize+1)
 	for name, docs := range map[string][]DocUpload{
-		"no docs":      nil,
 		"duplicate":    {{Doc: "goals", Text: "a", Base: base}, {Doc: "goals.md", Text: "b", Base: base}},
 		"bad name":     {{Doc: "../x", Text: "a", Base: base}},
 		"missing base": {{Doc: "goals", Text: "a"}},
@@ -235,6 +234,21 @@ func TestUploadRefusesBadRequestsBeforeWriting(t *testing.T) {
 	}
 	if mustHead(t, s) != base {
 		t.Fatal("a refused upload must commit nothing")
+	}
+}
+
+// A working copy with nothing edited still checkpoints: nothing is committed,
+// and the reply carries the slug and cursor as an on-disk checkpoint's does.
+func TestUploadWithNoDocsCommitsNothing(t *testing.T) {
+	s, _ := newTestStore(t)
+	startAttached(t, s, "p", sessA, "goals")
+	base := mustHead(t, s)
+	cp := mustUpload(t, s, sessA)
+	if cp.Slug != "p" || cp.Commit != "" || len(cp.Docs) != 0 {
+		t.Fatalf("got %+v, want slug p, no commit and no docs", cp)
+	}
+	if mustHead(t, s) != base {
+		t.Fatal("an empty upload must commit nothing")
 	}
 }
 

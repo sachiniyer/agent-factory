@@ -29,26 +29,34 @@ type HookRunStatus struct {
 // adopted from an earlier process is not recorded, and reads as not running.
 type hookRunStatus struct {
 	mu        sync.Mutex
+	run       uint64 // numbers each begin, so a late finish cannot end a later run
 	running   bool
 	startedAt time.Time
 	outputLog string
 	failed    []string
 }
 
-// begin resets the status before a run's goroutine can report anything.
-func (s *hookRunStatus) begin() {
+// begin resets the status before a run's goroutine can report anything, and
+// returns the run's number for track.
+func (s *hookRunStatus) begin() uint64 {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.run++
 	s.running, s.startedAt, s.outputLog, s.failed = true, time.Now(), "", nil
+	return s.run
 }
 
-// track marks the run finished once done closes — at once for a run that had
-// nothing to do, so it never reads as running.
-func (s *hookRunStatus) track(done <-chan struct{}) {
+// track marks run finished once done closes — at once for a run that had
+// nothing to do, so it never reads as running. A rebuild joins the runner but
+// not this tracker, so a finish that lands after the next begin leaves that
+// run alone (#8721).
+func (s *hookRunStatus) track(run uint64, done <-chan struct{}) {
 	finish := func() {
 		s.mu.Lock()
 		defer s.mu.Unlock()
-		s.running, s.outputLog = false, ""
+		if s.run == run {
+			s.running, s.outputLog = false, ""
+		}
 	}
 	select {
 	case <-done:

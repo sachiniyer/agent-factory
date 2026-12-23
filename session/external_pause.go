@@ -220,7 +220,7 @@ func (i *Instance) reconnectWokenHost(ctx context.Context, persist func(*Instanc
 		// moment the path heals, so its transport must not be touched.
 		return fmt.Errorf("resume_cmd succeeded, but the host still does not answer over ssh: %w; af keeps re-dialing it", err)
 	}
-	rebuild := func() error { return i.rebuildWokenTransport(persist) }
+	rebuild := func() error { return i.rebuildWokenTransport(persist, OpNone) }
 	if exclusive == nil {
 		return rebuild()
 	}
@@ -230,18 +230,19 @@ func (i *Instance) reconnectWokenHost(ctx context.Context, persist func(*Instanc
 // rebuildWokenTransport replaces the transport of a host that answers ssh but
 // whose agent-server does not, behind the durable pause marker. It is reached
 // after resume_cmd and from a restore that ran none, so its errors claim
-// neither.
-func (i *Instance) rebuildWokenTransport(persist func(*Instance) error) error {
+// neither. held is the operation fence the caller raised itself, if any.
+func (i *Instance) rebuildWokenTransport(persist func(*Instance) error, held InFlightOp) error {
 	i.mu.Lock()
-	if i.userKilled {
+	if err := i.heldFenceErrLocked(held); err != nil {
 		i.mu.Unlock()
-		return fmt.Errorf("%w: the session was killed while it reconnected", ErrHostWakeNotRun)
+		return err
 	}
-	if i.inFlightOp != OpNone {
-		i.mu.Unlock()
-		return errors.New("the host answers over ssh, but another operation is using the session's transport, so it was not rebuilt")
-	}
-	i.paused = &PausedData{Since: time.Now(), Reason: "reconnecting to a host that was paused or stopped outside af"}
+	// ReconnectOwed from the first write: the daemon's in-memory reconnectOwed
+	// is lost on a restart, and the startup reattach refuses paused rows, so a
+	// daemon that stops during the rebind, or a rebind that fails, would leave
+	// a marker nothing retries. The flag lets owePausedReconnect re-arm the
+	// sweep from disk; it goes with the marker once the rebind lands (#8672).
+	i.paused = &PausedData{Since: time.Now(), Reason: "reconnecting to a host that was paused or stopped outside af", ReconnectOwed: true}
 	i.touchLocked()
 	i.mu.Unlock()
 	if persist != nil {
@@ -256,23 +257,7 @@ func (i *Instance) rebuildWokenTransport(persist func(*Instance) error) error {
 			return fmt.Errorf("%w: the session was killed while it reconnected", ErrHostWakeNotRun)
 		}
 		// The host answered ssh, so it is awake; the rebind failed over a
-		// reachable host this durable marker now covers. The daemon's
-		// in-memory reconnectOwed arms on this path's failure (settleHostWake's
-		// stillPaused), but it is lost on a daemon restart and the startup
-		// reattach refuses paused rows — so nothing would re-derive the
-		// obligation from disk. Stamp ReconnectOwed so a restart re-arms the
-		// sweep, the same durable shape as the failed-pause_cmd recovery.
-		i.mu.Lock()
-		if i.paused != nil {
-			i.paused.ReconnectOwed = true
-			i.touchLocked()
-		}
-		i.mu.Unlock()
-		if persist != nil {
-			if perr := persist(i); perr != nil {
-				log.WarningLog.Printf("session %q: the reconnect-owed flag could not be persisted after the failed woken-host rebind: %v — a daemon restart may not re-arm the sweep", i.Title, perr)
-			}
-		}
+		// reachable host the durable ReconnectOwed marker already covers.
 		return fmt.Errorf("the host answers over ssh, but the session could not be reconnected: %w; it stays paused and the reconnect sweep retries", err)
 	}
 	i.unlatchHookReap()
@@ -283,6 +268,25 @@ func (i *Instance) rebuildWokenTransport(persist func(*Instance) error) error {
 		}
 	}
 	i.noteWokenHostReconnected()
+	return nil
+}
+
+// heldFenceErr reports whether the session is still the one an operation holding
+// fence held owns: not killed, and with exactly that fence in flight. Anything
+// else means another operation took the row, and its transport is not touched.
+func (i *Instance) heldFenceErr(held InFlightOp) error {
+	i.mu.RLock()
+	defer i.mu.RUnlock()
+	return i.heldFenceErrLocked(held)
+}
+
+func (i *Instance) heldFenceErrLocked(held InFlightOp) error {
+	if i.userKilled {
+		return fmt.Errorf("%w: the session was killed while it reconnected", ErrHostWakeNotRun)
+	}
+	if i.inFlightOp != held {
+		return errors.New("the host answers over ssh, but another operation is using the session's transport, so it was not rebuilt")
+	}
 	return nil
 }
 
