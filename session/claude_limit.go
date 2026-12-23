@@ -215,7 +215,7 @@ func claudeLimitSnapshot() (handoff.Snapshot, error) {
 // named limit (its rateLimitType, else its text) contradicts the displayed
 // banner's is skipped; an unnamed side cannot contradict.
 func (i *Instance) newestClaudeLimitClaim(configDir string, dirs []string, convID, banner string, now time.Time) (claudeLimitClaim, bool) {
-	bannerKind := claudeLimitKindOf(banner)
+	bannerKind := ClaudeLimitKindOf(banner)
 	snap, snapErr := claudeLimitSnapshot()
 	if snapErr == nil && configDir != "" && snap.AccountUntrusted(configDir) {
 		return claudeLimitClaim{}, false
@@ -434,14 +434,15 @@ func claudeLimitTextMatches(recordText, banner string) bool {
 	return strings.Contains(claudeLimitNormText(recordText), banner)
 }
 
-// claudeLimitKindOf names the limit a text advertises — Claude's display
-// language ("5-hour limit", "Opus limit", "weekly limit") and its
-// structural rateLimitType spellings share the same vocabulary here so
+// ClaudeLimitKindOf names the limit a text advertises — Claude's display
+// language ("5-hour limit", "session limit", "Opus limit", "weekly limit")
+// and its structural rateLimitType spellings share the same vocabulary here so
 // either side of a contradiction check can come from either carrier. The
 // model-specific kinds check first: a "seven_day_opus" type or an "Opus
 // weekly" banner is the opus pool, not the plain weekly one. "" means the
 // text names no limit kind af recognizes: it cannot contradict anything.
-func claudeLimitKindOf(text string) string {
+// task's claudeTimeOnlyWindow keys the time-only reset window on it (#8634).
+func ClaudeLimitKindOf(text string) string {
 	lower := strings.ToLower(text)
 	switch {
 	case strings.Contains(lower, "opus"):
@@ -450,7 +451,8 @@ func claudeLimitKindOf(text string) string {
 		return "sonnet"
 	case strings.Contains(lower, "5-hour"), strings.Contains(lower, "5 hour"),
 		strings.Contains(lower, "5_hour"), strings.Contains(lower, "five-hour"),
-		strings.Contains(lower, "five hour"), strings.Contains(lower, "five_hour"):
+		strings.Contains(lower, "five hour"), strings.Contains(lower, "five_hour"),
+		strings.Contains(lower, "session limit"):
 		return "five_hour"
 	case strings.Contains(lower, "week"), strings.Contains(lower, "7-day"),
 		strings.Contains(lower, "7 day"), strings.Contains(lower, "7_day"),
@@ -466,10 +468,10 @@ func claudeLimitKindOf(text string) string {
 // the refusal record and the pane banner render the same wall's language
 // (#6975 review).
 func claudeLimitRecordKind(record quota.ClaudeLimitRecord) string {
-	if kind := claudeLimitKindOf(record.RateLimitType); kind != "" {
+	if kind := ClaudeLimitKindOf(record.RateLimitType); kind != "" {
 		return kind
 	}
-	return claudeLimitKindOf(record.Text)
+	return ClaudeLimitKindOf(record.Text)
 }
 
 // claudeClaimTimestamp extracts a transcript line's own timestamp to order a

@@ -495,6 +495,11 @@ the session's af callback (for the clone or the adopt, straight from the
 daemon over the ssh channel af is running); it is never written to a file,
 an argument, a log, or the provision JSON on the sandbox. Kill, archive and
 reap end access at once — a request from a dead session's callback is refused.
+The agent gets its first prompt a moment before af finishes creating the
+session, so a `git` or `gh` call made in that moment waits for the create (up
+to 15 seconds) and is then answered like any later one. If the create is still
+running after that, the refusal says the session is still starting; try again
+in a moment.
 
 Because the sandbox is made for the one session and retired with it, sessions
 created by *another* session (an agent dispatching lanes — a sandbox session's
