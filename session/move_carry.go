@@ -255,18 +255,10 @@ func (i *Instance) RecordMoveHandoff(rec *MoveRecord, toBackend, headSHA string,
 	i.touchLocked()
 }
 
-// LaunchStartedOnCarried reports whether the last launch started on the
-// conversation it was handed rather than resuming it: no store held it.
-func (i *Instance) LaunchStartedOnCarried() bool {
+// LaunchResumedConversation is the conversation id the last launch resumed —
+// the remote one, as its reply stated it — or "" when it resumed none.
+func (i *Instance) LaunchResumedConversation() string {
 	i.mu.RLock()
 	defer i.mu.RUnlock()
-	return i.launchStartedOnCarried
-}
-
-// LaunchReportedConversation is the conversation the remote launch reported it
-// came up on; empty when it reported none.
-func (i *Instance) LaunchReportedConversation() AgentConversationData {
-	i.mu.RLock()
-	defer i.mu.RUnlock()
-	return i.reportedConversation
+	return i.launchResumed
 }

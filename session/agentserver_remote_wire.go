@@ -35,8 +35,8 @@ type agentLifecycleReq struct {
 // agentLaunchResp carries back the conversation the server launched or resumed.
 type agentLaunchResp struct {
 	Conversation *AgentConversationData `json:"conversation,omitempty"`
-	// StartedOnCarried: the launch started on the sent conversation's id, not resuming it (#8656).
-	StartedOnCarried bool `json:"started_on_carried,omitempty"`
+	// ResumedConversation is the id the launch resumed; absent when it resumed none (#8656).
+	ResumedConversation string `json:"resumed_conversation,omitempty"`
 	// TabsRestored and TabsGone answer a restart adoption's Tabs: the ids rebound
 	// to a live session, and the ids whose session tmux confirmed absent.
 	TabsRestored []string `json:"tabs_restored,omitempty"`

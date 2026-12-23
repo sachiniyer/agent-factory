@@ -186,3 +186,13 @@ func TestCarryConversationKeepsCRLFFiles(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "line1\r\nline2\r\n", string(got))
 }
+
+// #8656: a fresh start resumes nothing, so it clears what an earlier launch
+// resumed — the move's verdict reads only a positive statement.
+func TestFreshLaunchResumesNothing(t *testing.T) {
+	inst, err := NewInstance(InstanceOptions{Title: "f", Path: t.TempDir(), Program: "claude"})
+	require.NoError(t, err)
+	inst.setLaunchResumed(moveCarryTestID)
+	prepareLaunchConversation(inst, "claude", "11111111-2222-4333-8444-555555555555")
+	require.Empty(t, inst.LaunchResumedConversation())
+}

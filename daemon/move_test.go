@@ -447,26 +447,23 @@ func TestMoveCommitLedgersTheConversationOutcome(t *testing.T) {
 }
 
 // #8656 PR 3 review: a copied conversation counts as carried only when the
-// launch reports it came up on that conversation and resumed it; only then does
-// the agent get the short notice. Otherwise — another conversation, or a start
-// on the carried id because no store held it — it starts fresh with the full
-// brief, and the reason says the copy stays in the sandbox user's store.
+// launch states it resumed exactly that conversation; only then does the agent
+// get the short notice. Silence — a codex launch that started fresh, an older
+// agent-server — or another id starts fresh with the full brief, and the reason
+// says the copy stays in the sandbox user's store.
 func TestMoveCarryCountsOnlyWhatTheLaunchDid(t *testing.T) {
-	carried := session.AgentConversationData{Agent: "claude", ID: "conv-outgoing-42"}
 	for name, tc := range map[string]struct {
-		reported session.AgentConversationData
-		started  bool
-		want     bool
+		resumed string
+		want    bool
 	}{
-		"resumed":            {carried, false, true},
-		"started on the id":  {carried, true, false},
-		"other conversation": {session.AgentConversationData{Agent: "claude", ID: "conv-new"}, false, false},
-		"no report":          {session.AgentConversationData{}, false, false},
+		"resumed it":         {"conv-outgoing-42", true},
+		"said nothing":       {"", false},
+		"other conversation": {"conv-new", false},
 	} {
 		t.Run(name, func(t *testing.T) {
-			c := carried
-			st := &hookMoveSteps{mission: "the full brief", workspace: "/sandbox/wt", carried: &c}
-			st.settleCarry(tc.reported, tc.started)
+			st := &hookMoveSteps{mission: "the full brief", workspace: "/sandbox/wt",
+				carried: &session.AgentConversationData{Agent: "claude", ID: "conv-outgoing-42"}}
+			st.settleCarry(tc.resumed)
 			if tc.want {
 				require.Equal(t, session.HandoffConversation{Carried: true}, st.conversation())
 				require.Contains(t, st.mission, "your conversation came with it")

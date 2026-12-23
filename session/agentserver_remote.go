@@ -174,7 +174,7 @@ func (s *remoteAgentServer) Launch(firstTimeSetup bool) error {
 			s.inst.recordReportedConversationFrom(s.rc, *resp.Conversation)
 		}
 		if s.inst != nil {
-			s.inst.setLaunchStartedOnCarried(resp.StartedOnCarried)
+			s.inst.setLaunchResumed(resp.ResumedConversation)
 		}
 		if s.inst != nil && resp.SetupHookFailed != "" {
 			s.inst.noteSetupHookFailure(resp.SetupHookFailed)

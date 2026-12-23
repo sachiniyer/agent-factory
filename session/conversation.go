@@ -375,16 +375,23 @@ func prepareLaunchConversation(i *Instance, program, freshID string) string {
 	if conversation.HasID() {
 		i.SetAgentConversation(conversation)
 	}
-	i.setLaunchStartedOnCarried(startedOnCarried)
+	i.mu.RLock()
+	carried := i.carriedConversation
+	i.mu.RUnlock()
+	resumed := ""
+	if !startedOnCarried && carried.HasID() && conversation.ID == carried.ID {
+		resumed = carried.ID // planCreateConversation's resume arm
+	}
+	i.setLaunchResumed(resumed)
 	return rewritten
 }
 
-// setLaunchStartedOnCarried records, with the conversation a launch commits,
-// whether that launch started on the carried id rather than resuming it.
-func (i *Instance) setLaunchStartedOnCarried(started bool) {
+// setLaunchResumed records the conversation id a launch resumed, or "" for one
+// that resumed none.
+func (i *Instance) setLaunchResumed(id string) {
 	i.mu.Lock()
 	defer i.mu.Unlock()
-	i.launchStartedOnCarried = started
+	i.launchResumed = id
 }
 
 // planCreateConversation decides which conversation a launch comes up on.

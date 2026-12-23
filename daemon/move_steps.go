@@ -247,14 +247,14 @@ func (st *hookMoveSteps) SyncAccount(context.Context, move.Session, move.Host) e
 	return nil
 }
 
-// settleCarry counts the carry only when the launch reports it came up on the
-// carried conversation and resumed it, rather than starting fresh on its id, and
-// picks the mission to match: a short notice, or the full brief.
-func (st *hookMoveSteps) settleCarry(reported session.AgentConversationData, startedOnCarried bool) {
+// settleCarry counts the carry only when the launch states it resumed the
+// carried conversation — silence, or any other id, is a fresh start — and picks
+// the mission to match: a short notice, or the full brief.
+func (st *hookMoveSteps) settleCarry(resumed string) {
 	if st.carried == nil {
 		return
 	}
-	if reported.ID != st.carried.ID || startedOnCarried {
+	if resumed != st.carried.ID {
 		st.carryReason = fmt.Sprintf("the conversation was copied to the sandbox, but the sandbox's agent did not resume it, so the agent starts a fresh conversation with the usual brief; the copy stays in the sandbox user's store under conversation %s", st.carried.ID)
 		st.carried = nil
 		return
@@ -288,7 +288,7 @@ func (st *hookMoveSteps) StartAgent(context.Context, move.Session, move.Host) er
 	if !alive {
 		return fmt.Errorf("the sandbox's agent is not running after its launch")
 	}
-	st.settleCarry(st.dest.LaunchReportedConversation(), st.dest.LaunchStartedOnCarried())
+	st.settleCarry(st.dest.LaunchResumedConversation())
 	return nil
 }
 
