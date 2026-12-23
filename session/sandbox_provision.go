@@ -12,6 +12,7 @@ import (
 	"github.com/sachiniyer/agent-factory/internal/runtimetoken"
 	"github.com/sachiniyer/agent-factory/internal/sessionenv"
 	"github.com/sachiniyer/agent-factory/internal/unixurl"
+	"github.com/sachiniyer/agent-factory/log"
 	"github.com/sachiniyer/agent-factory/session/tmux"
 )
 
@@ -50,6 +51,10 @@ type sandboxWorkspace struct {
 	shell   sandboxShell
 	spec    ProvisionSpec
 	program string
+
+	// continuedOriginBranch is set when the post-clone step made the session
+	// branch from an existing origin/<branch> (#5571 W8.7).
+	continuedOriginBranch bool
 
 	// syncedVersion is, per credential file, the version this session synced into
 	// its scope (W7.3): the baseline a write-back is judged against. In memory
@@ -276,8 +281,14 @@ func (w *sandboxWorkspace) cloneWorkspace(cloneTimeout, shortTimeout time.Durati
 	}
 	out, err := w.runCredentialedGit(cloneTimeout, clone)
 	if err != nil {
-		return fmt.Errorf("cloning %q on the remote failed (is git installed, and the URL reachable from the remote host?): %s: %w",
-			w.spec.CloneURL, strings.TrimSpace(string(out)), err)
+		// The origin URL and git's output can carry an embedded credential
+		// (https://user:secret@host/…), so the message is redacted.
+		msg := fmt.Sprintf("cloning %q on the remote failed (is git installed, and the URL reachable from the remote host?): %s",
+			w.spec.CloneURL, strings.TrimSpace(string(out)))
+		if hint := unreachableOriginHint(w.spec.CloneURL); hint != "" {
+			msg = fmt.Sprintf("cloning %q on the remote failed: %s: %s", w.spec.CloneURL, hint, strings.TrimSpace(string(out)))
+		}
+		return fmt.Errorf("%s: %w", log.RedactCredentials(msg), err)
 	}
 	if credentialCommand := w.persistCredentialCommand(); credentialCommand != "" {
 		out, err = w.shell.Run(shortTimeout, credentialCommand, nil, true)
@@ -288,6 +299,9 @@ func (w *sandboxWorkspace) cloneWorkspace(cloneTimeout, shortTimeout time.Durati
 	}
 	if branch := strings.TrimSpace(w.spec.RestoreBranch); branch != "" {
 		return w.fetchRestoreBranch(branch, cloneTimeout)
+	}
+	if w.spec.SeedBundlePath == "" {
+		w.continueOriginBranch(shortTimeout)
 	}
 	return w.seedFromBundle(cloneTimeout)
 }

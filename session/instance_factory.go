@@ -913,6 +913,7 @@ func NewInstance(opts InstanceOptions) (*Instance, error) {
 		callbackUnavailable:   callbackUnavailableReasonFor(opts, res),
 		agentConfigSkipped:    append([]string(nil), res.AgentConfigSkipped...),
 		setupHookFailed:       res.SetupHookFailed,
+		continuedOriginBranch: res.ContinuedOriginBranch,
 		remoteEnvEntries:      append([]remoteenv.Entry(nil), res.RemoteEnv...),
 		hostedRemotely:        opts.HostedRemotely,
 		advertisedFeatures:    opts.AdvertisedFeatures,

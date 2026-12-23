@@ -115,3 +115,19 @@ func TestInitializedLoggerRedactsAccessTokenQuery(t *testing.T) {
 		t.Fatalf("logging boundary lost useful redacted context: %s", got)
 	}
 }
+
+// TestRedactCredentialsURLUserinfo is #5571: an origin URL with a plain
+// password in its userinfo, as git echoes it in a clone failure, loses the
+// password and keeps the user name; a user-only URL is unchanged.
+func TestRedactCredentialsURLUserinfo(t *testing.T) {
+	for in, want := range map[string]string{
+		`cloning "https://user:secret@host/x.git" failed`:           `cloning "https://user:[redacted-secret]@host/x.git" failed`,
+		"fatal: unable to access 'https://user:secret@host/x.git/'": "fatal: unable to access 'https://user:[redacted-secret]@host/x.git/'",
+		"ssh://git@host/x.git":                                      "ssh://git@host/x.git",
+		"https://host:8443/x.git":                                   "https://host:8443/x.git",
+	} {
+		if got := RedactCredentials(in); got != want {
+			t.Errorf("RedactCredentials(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
