@@ -168,8 +168,9 @@ For a named long-running command or a web preview with a URL/port, use
   line. `i` opens the question with its options and their descriptions:
   `Enter` picks the highlighted option, or — on a multi-select — `Space` checks
   options and `Enter` sends them. When the agent allowed free text, an
-  **Other** line takes a typed answer. `Esc` closes the form and changes
-  nothing. The first answer stands: if someone answered first from the web or
+  **Other** line takes a typed answer. The highlighted option's label always
+  shows in full, and on a short terminal the options scroll with the cursor.
+  `Esc` closes the form and changes nothing. The first answer stands: if someone answered first from the web or
   `af ask answer`, the TUI shows that answer instead. The agent picks the
   answer up with `af ask get`; nothing is typed into its pane.
 - **`I`** lists the selected session's answered `af ask` questions, newest
