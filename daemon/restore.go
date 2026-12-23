@@ -867,7 +867,8 @@ func unboundSandboxRestoreCandidate(inst *session.Instance, v session.LifecycleV
 // row (unboundSandboxRestoreCandidate), under the operation lock and the recover
 // fence. Nothing proves that row's workspace gone, so it reconnects first: a host
 // that answers is bound again, and an agent-server it proves dead is restarted in
-// place (W1.4); the probe that follows then finds it alive and heals the row.
+// place (W1.4). The probe that follows then decides: alive heals the row, and a
+// dead agent behind a live agent-server takes the ordinary recovery.
 // Nothing is reaped, cloned or re-provisioned. A failed reattach refuses and the
 // row stays recoverable. Only --force-reap skips this.
 func (m *Manager) reattachBeforeReplacing(repoID, key string, inst *session.Instance, force bool) error {
@@ -876,6 +877,13 @@ func (m *Manager) reattachBeforeReplacing(repoID, key string, inst *session.Inst
 	}
 	m.installReattachPersists(repoID, key, inst)
 	err := inst.ReattachSandbox()
+	if err == nil {
+		// A reattach proves the agent-server answers, not that the agent lives,
+		// yet it marks the row Running. Hold it Lost under this fence, so the probe
+		// below chooses between the heal and the recovery (a relaunch in place, or
+		// the preserve-first path) that a dead agent needs.
+		_ = inst.Transition(session.ObserveLiveness(session.LiveLost))
+	}
 	inst.SettleAttentionAfterReattach()
 	m.settleInterruptedRun(repoID, inst)
 	if err == nil || errors.Is(err, session.ErrReattachIneligible) {

@@ -26,10 +26,12 @@ import (
 // --force-reap replaces it as its help says.
 
 type returningHost struct {
-	srv   *httptest.Server
-	up    atomic.Bool
-	mu    sync.Mutex
-	paths []string
+	srv *httptest.Server
+	up  atomic.Bool
+	// agentDead makes the agent-server answer that its agent is gone.
+	agentDead atomic.Bool
+	mu        sync.Mutex
+	paths     []string
 	// watch is the row whose Kill affordance each dial records: the restore's
 	// fence must hide Kill for the whole reconnect, as on the ordinary path.
 	watch         *session.Instance
@@ -49,7 +51,7 @@ func newReturningHost(t *testing.T) *returningHost {
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"alive": true}})
+		_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"alive": !h.agentDead.Load()}})
 	}))
 	t.Cleanup(h.srv.Close)
 	return h
@@ -201,4 +203,24 @@ func TestUnboundSandboxRowCarryingTheOutageFlagTakesTheReattachPath(t *testing.T
 	assert.Zero(t, reaps.Load())
 	assert.False(t, inst.SandboxRuntimeUnbound(), "the row is bound to its agent-server again")
 	assert.Nil(t, inst.UnreachableSnapshot(), "the answered reattach retires the outage flag")
+}
+
+func TestRestoreOfAnUnboundRowWhoseAgentDiedTakesTheRecoveryNotTheHeal(t *testing.T) {
+	// Codex on 3d3d5565: the host returns with its agent-server up but the agent
+	// dead. The reattach succeeds, so it must not leave the row Running: the
+	// restore's probe answers dead and the recovery that follows needs Lost.
+	// This stand-in advertises no relaunch and refuses the push, so the
+	// preserve-first recovery refuses, and the row stays Lost and unreaped.
+	manager, repoID, repoPath := newStatusTestManager(t)
+	host := newReturningHost(t)
+	host.up.Store(true)
+	host.agentDead.Store(true)
+	inst, reaps := reloadUnboundSandboxRow(t, manager, repoID, repoPath, "agent-died", "", host)
+
+	_, _, err := manager.RestoreSession(RestoreSessionRequest{Title: "agent-died", RepoID: repoID})
+	require.Error(t, err, "a dead agent was healed as if it were alive")
+	assert.NotContains(t, err.Error(), "is not lost", "the recovery was refused because the reattach marked the row Running")
+	assert.Equal(t, session.LiveLost, inst.GetLiveness(), "a dead agent must not be left marked Running")
+	assert.Zero(t, reaps.Load())
+	assert.Contains(t, host.requested(), "/v1/agent/archive", "the preserve-first recovery ran")
 }
