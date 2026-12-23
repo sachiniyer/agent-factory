@@ -258,6 +258,14 @@ func TestLocalBackendStartRestoreReinjectsSystemPrompt(t *testing.T) {
 	cmdExec := cmd_test.MockCmdExec{
 		RunFunc: func(c *exec.Cmd) error {
 			if strings.Contains(c.String(), "has-session") {
+				if strings.Contains(c.String(), "display-message") {
+					// A probe's chained form fails as its plain re-ask will:
+					// together they are one has-session answer.
+					if hasSessionCalls < 2 {
+						return fmt.Errorf("can't find session")
+					}
+					return nil
+				}
 				hasSessionCalls++
 				if hasSessionCalls <= 2 {
 					return fmt.Errorf("can't find session")

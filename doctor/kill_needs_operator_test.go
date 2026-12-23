@@ -2,6 +2,7 @@ package doctor
 
 import (
 	"errors"
+	"fmt"
 	"net"
 	"os"
 	"testing"
@@ -144,4 +145,80 @@ func TestCheckKillNeedsOperatorBlindInventoryIsAWarning(t *testing.T) {
 	require.Equal(t, StatusWarn, rows[0].Status)
 	require.Contains(t, rows[0].Detail, "daemon unreachable")
 	require.Contains(t, report.Incomplete, "kill needs operator")
+}
+
+// A real install can carry more than a hundred marked rows (#8265). The check
+// names the first few, then one summary row with the total and how to list the
+// rest — never a row per session. It stays a non-problem warning: nothing here
+// is fixable, so --fix forgets nothing.
+func TestCheckKillNeedsOperatorSummarizesALargeFleet(t *testing.T) {
+	const marked = 120
+	var instances []session.InstanceData
+	base := time.Now().Add(-48 * time.Hour)
+	for i := range 6000 {
+		inst := session.InstanceData{ID: fmt.Sprintf("rec-%d", i), Title: fmt.Sprintf("s-%04d", i), Liveness: session.LiveArchived}
+		if i%50 == 0 {
+			inst.UserKilled = true
+			inst.Worktree = session.GitWorktreeData{RepoPath: "/srv/repo"}
+			inst.KillNeedsOperator = &session.KillNeedsOperatorData{
+				Kind: session.KillNeedsOperatorIdentity, Path: "/archived/" + inst.Title,
+				Refusal: "refusing to remove it", At: base.Add(time.Duration(i) * time.Second),
+			}
+		}
+		instances = append(instances, inst)
+	}
+	report := runKillNeedsOperatorCheck(func() ([]session.InstanceData, error) {
+		return instances, nil
+	}, daemon.HealthStatus{})
+
+	rows := findCheckRows(report, "kill needs operator")
+	require.Len(t, rows, killNeedsOperatorShown+1, "the first few, then one summary row")
+	for _, row := range rows {
+		require.Equal(t, StatusWarn, row.Status)
+		require.False(t, row.Problem, "a warning, never a failure")
+	}
+	require.Contains(t, rows[0].Detail, `"s-0000"`, "the oldest mark comes first")
+	summary := rows[len(rows)-1]
+	require.Contains(t, summary.Detail, fmt.Sprintf("%d sessions", marked))
+	require.Contains(t, summary.Detail, fmt.Sprintf("%d more", marked-killNeedsOperatorShown))
+	require.Contains(t, summary.Remediation, "af sessions list --all", "how to list the rest")
+	require.Contains(t, summary.Remediation, "kill_needs_operator")
+	require.Contains(t, summary.Remediation, "--forget-record")
+	require.Contains(t, summary.Remediation, "deletes, moves and deregisters nothing",
+		"says what the command does not touch")
+	require.Empty(t, report.Findings, "no fixable finding, so --fix forgets nothing")
+}
+
+// An off-box row past the cap gets only the summary's remedy, and the forget
+// path takes the operator's word that its sandbox is gone — so the summary must
+// carry that condition whenever an unlisted row is off-box (#8707 review).
+func TestCheckKillNeedsOperatorSummaryKeepsTheOffBoxCondition(t *testing.T) {
+	mark := func(title, backend string, age time.Duration) session.InstanceData {
+		return session.InstanceData{ID: "rec-" + title, Title: title, UserKilled: true, BackendType: backend,
+			Worktree: session.GitWorktreeData{RepoPath: "/srv/repo"},
+			KillNeedsOperator: &session.KillNeedsOperatorData{
+				Kind: session.KillNeedsOperatorHandle, Refusal: "refusing", At: time.Now().Add(-age)}}
+	}
+	run := func(lastBackend string) CheckResult {
+		var instances []session.InstanceData
+		for i := range killNeedsOperatorShown {
+			instances = append(instances, mark(fmt.Sprintf("local-%d", i), "", time.Duration(10-i)*time.Hour))
+		}
+		instances = append(instances, mark("unlisted", lastBackend, time.Minute))
+		report := runKillNeedsOperatorCheck(func() ([]session.InstanceData, error) {
+			return instances, nil
+		}, daemon.HealthStatus{})
+		rows := findCheckRows(report, "kill needs operator")
+		require.Len(t, rows, killNeedsOperatorShown+1)
+		require.NotContains(t, rows[killNeedsOperatorShown-1].Detail, "unlisted", "the newest mark is past the cap")
+		return rows[killNeedsOperatorShown]
+	}
+
+	summary := run("ssh")
+	require.Contains(t, summary.Remediation, "1 of them is an ssh, sandbox or hook session")
+	require.Contains(t, summary.Remediation, "only after you have confirmed its sandbox is gone")
+	require.Contains(t, summary.Remediation, `.worktree.repo_path`, "the listing names each row's repo for --repo")
+
+	require.NotContains(t, run("").Remediation, "confirmed its sandbox is gone",
+		"an all-local remainder needs no off-box condition")
 }

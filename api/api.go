@@ -919,7 +919,7 @@ func init() {
 	// refusal names this exact invocation, and no config key restores the
 	// data-losing behaviour globally.
 	sessionsRestoreCmd.Flags().Bool("force-reap", false,
-		"replace a reachable sandbox WITHOUT pushing its work first (discards anything it has not pushed)")
+		"replace the sandbox without reconnecting to it or pushing its work first (deletes its workspace: uncommitted files and unpushed commits are lost)")
 	SessionsCmd.AddCommand(sessionsRestoreCmd)
 
 	sessionsPruneCmd.Flags().StringVar(&sessionsPruneOlderThanStr, "older-than", "",

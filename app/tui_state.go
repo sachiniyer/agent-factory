@@ -141,6 +141,12 @@ func (m *home) restoreTUIViewPanes(saved []config.TUIStateOpenPane) int {
 		pane := m.store.FindOpenPane(inst, tab)
 		if pane == nil {
 			pane = m.openPaneWindow(inst, tab)
+			// A new window is blank until its first capture lands, which takes
+			// seconds for a long scrollback (#8596). Say so instead. A pane
+			// that was already open keeps the content it has in memory.
+			if pane != nil && m.paneWindows[pane.ID()] != nil {
+				m.paneWindows[pane.ID()].InvalidateContent(inst, tab, "Reconnecting…")
+			}
 		}
 		if pane == nil {
 			continue

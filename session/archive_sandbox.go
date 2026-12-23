@@ -280,6 +280,7 @@ func (i *Instance) bindProvisionResult(res ProvisionResult) error {
 	i.agentSrv = nil
 	i.backend = res.Backend
 	i.remoteClient = rc
+	i.retireRemoteSetupLocked() // the replaced sandbox's setup is not this one's (#5571 W2.6)
 	i.runtimeTeardown = res.Teardown
 	i.setHostWakeFailureLocked("") // a bound runtime answered, or is a new one (#8339)
 	// A bound runtime supersedes the refused cleanup handle a fail-closed
@@ -319,6 +320,7 @@ func (i *Instance) retainProvisionResultCleanup(res ProvisionResult) {
 	i.agentSrv = nil
 	i.backend = res.Backend
 	i.remoteClient = nil
+	i.retireRemoteSetupLocked()
 	i.runtimeTeardown = res.Teardown
 	// Same supersede as bindProvisionResult: this backend carries the cleanup
 	// identity of the runtime just provisioned, so a refused handle an earlier
@@ -367,6 +369,7 @@ func (i *Instance) resetRemoteRuntime() {
 	i.agentSrv = nil
 	i.remoteClient = nil
 	i.runtimeTeardown = nil
+	i.retireRemoteSetupLocked()
 	// A confirmed reap discharged the off-box runtime this backend's immutable
 	// cleanup identity points at. Clear it under the same lock so the next
 	// checkpoint stages no RuntimeCleanup for a runtime af already reaped:

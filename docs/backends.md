@@ -4,6 +4,8 @@ For anyone who wants a session's agent to run somewhere other than this machine.
 After this page you will know what each backend needs, how to point a repository
 at one, and what changes about tabs, archive, and restore when a session is
 off-box.
+For the whole layout, a daemon on one machine with sessions and clients
+elsewhere, start at [One daemon, many machines](topology.md).
 
 A session's **backend** decides *where* its workspace and agent run. Every
 backend exposes the same session surface — attach, preview, prompt delivery, the
@@ -1511,6 +1513,38 @@ the host. The file carries `global_agent_skills`, `worktree_root`, `branch_prefi
 edits and hooks saved in the TUI included. It never carries `sandbox.ssh`, `hosts`,
 `move_cmd` or accounts.
 
+### Setup hooks on the sandbox
+
+`post_worktree_commands` run inside the sandbox, in the session's worktree,
+while the agent starts, as they do beside a local session. The daemon follows the run
+over the agent-server (#5571 W2.6), so it behaves like a local one:
+
+- **The agent's start budget waits for it.** A slow but working setup does not
+  fail the create: the readiness timeout starts when the run ends, and it waits for at most ten
+  minutes. A run still going then is logged in the daemon log with its last output, and the
+  budget starts anyway.
+- **The row shows it.** While it runs, including while the create still waits
+  for the agent, the TUI and web rails show `setup running <age>` and the
+  running entry's last output line, and `af sessions get` carries
+  `setup_running` (see [http-api.md](http-api.md#setup-running)).
+- **A failure is reported without ssh.** Each failed entry is noted on the row
+  as `af setup hook failed: post_worktree_commands entry "<command>" failed: …`.
+  The note gives the exit status, the log's path on the host and the log's last
+  lines. The same note goes to the daemon log. Once the notes fill about 4 KiB, a
+  further note keeps its log path and drops the quoted lines. The full output
+  stays in the host's `~/.agent-factory/logs/hooks/`.
+- **Output is treated as private.** Recognised credentials are redacted on the
+  host and again on the daemon, but redaction only catches known shapes. Avoid
+  printing secrets from setup. Neither the running output nor the failure note is
+  readable with a sandbox credential, and bug reports mark both.
+
+The daemon stops following a run when the agent-server stops answering for
+about thirty seconds, and each check gives up after five. It does not resume
+following after a daemon restart, or after the session's sandbox is replaced.
+In both cases the start budget starts at once, which is how it behaved before this
+change. An agent-server older than the daemon reports nothing, and the session
+behaves the same way.
+
 Operator-chosen `[remote_env]` values (#8236) travel by a separate channel —
 never through the policy file: the resolved pairs stream over the session's
 connection stdin into a `0600` env file in the session directory, which the
@@ -2384,26 +2418,26 @@ What the sandbox host needs, and what af does to it:
     launch command or PID, the recorded PID still alive, or the host
     cannot tell — is reported and left alone, so a slow agent-server is
     never doubled.
-  - **Reattach is not attempted or fails** (no persisted runtime identity, the
-    host does not answer, or the agent-server is not restartable above). The
-    row stays Lost and holds *no* agent-server client: it carries the "not
-    provisioned" sentinel (`ErrRemoteSandboxNotProvisioned`), which restore
-    reads as *absent* (`probeAbsent` in `daemon/restore.go` and
-    `daemon/lostrestore_attempt.go`), not as a sandbox that answered dead. Absent
-    means replacement is unconditional: the old runtime is torn down and a
-    fresh sandbox is provisioned from the session's branch on `origin`. A hook
-    session whose project configures `resume_cmd` is the exception ([remote
-    hooks](remote-hooks.md#idle-pause-pause_cmd-and-resume_cmd)): restore wakes
-    and reattaches the existing sandbox first, and refuses rather than replacing
-    a host that will not wake. **Nothing is pushed first, so work the sandbox
-    never pushed is not preserved on this path**; only what already reached
-    `origin` comes back.
-    For a branch af chose at create and never saw pushed, the daemon verifies
-    it at `origin` before fetching; an `origin` it cannot reach refuses the
-    restore and reaps nothing rather than guess the branch.
-    Provisioning needs the host, so a host that is still unreachable fails
-    that attempt and the row stays Lost, but that is the provision failing,
-    not a guard.
+  - **Reattach fails at startup** (the host does not answer, or the
+    agent-server is not restartable above) for an `ssh`/`sandbox` row that
+    persisted a runtime identity. The row loads Lost and not started, with no
+    agent-server client. af knows the workspace may still be on the host, so the
+    row's probe reads *unbound* (`ErrRemoteSandboxUnbound`), which is not
+    evidence that anything is gone. `af sessions restore` reattaches it
+    (#5571 W1.6): a host that answers is bound again with nothing re-provisioned
+    or re-cloned, and an agent-server the host proves dead is restarted in place
+    as above. If the host still does not answer, the restore is **refused** and
+    the row is left exactly as it was; retry once the host is back. The daemon
+    does not yet retry this reattach on its own for `ssh`/`sandbox` rows, so the
+    restore (or a daemon restart) is what brings the row back. Rows already in
+    this state from an earlier af version take the same path. Before W1.6,
+    restore refused these rows as "not started", `--force-reap` included.
+  - **No reattachable identity** (an `ssh`/`sandbox` row written before the
+    runtime identity existed). The row also loads Lost and not started, and
+    carries the "not provisioned" sentinel (`ErrRemoteSandboxNotProvisioned`).
+    `af sessions restore` refuses it as "not started", with or without
+    `--force-reap`, and nothing is reaped; `af sessions kill` removes it. Hook
+    sessions follow [remote hooks](remote-hooks.md#idle-pause-pause_cmd-and-resume_cmd).
   - **A live client sees the agent die** (no restart involved, or the row was
     reattached first). If the agent-server answers that the agent is gone, the
     sandbox is still there. When it advertises `relaunch` recovery relaunches
@@ -2412,9 +2446,17 @@ What the sandbox host needs, and what af does to it:
     refuses to replace anything if that push does not land. If it does not
     answer at all, the probe is unknown and replacement is refused:
     unreachable is not dead.
-  - **`--force-reap`** replaces a sandbox that answered dead, or one that could
-    not be probed, without pushing it; it still requires the session's branch
-    to be known so the replacement never lands on the default branch.
+  - **`--force-reap`** replaces a sandbox that answered dead, one that could
+    not be probed, or an unbound one restore could not reattach, without
+    pushing it; it still requires the session's branch to be known so the
+    replacement never lands on the default branch. It deletes the session's
+    workspace on the host, so everything there that is not on `origin` is
+    discarded: uncommitted and untracked files, and commits that were never
+    pushed. For a branch af chose at create and never saw pushed, the daemon
+    verifies it at `origin` before fetching; an `origin` it cannot reach
+    refuses the restore and reaps nothing rather than guess the branch. The
+    reap needs the host, so a host that still does not answer fails the
+    attempt and the row stays Lost.
 
 Work that matters should therefore reach `origin` before a daemon restart can
 leave a row un-reattached. For an `ssh`/`sandbox` session, the default archive

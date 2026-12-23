@@ -25,8 +25,9 @@ var (
 	// waitForReadyHookGrace bounds how long in-flight post-worktree hooks may
 	// hold the readiness deadline open (see WaitForReady). It only matters for a
 	// misconfigured non-terminating hook; real provisioning builds finish far
-	// inside it, so it is generous rather than tight.
-	waitForReadyHookGrace = 10 * time.Minute
+	// inside it, so it is generous rather than tight. Shared with the daemon's
+	// report of an off-box run still going past it (#5571 W2.6).
+	waitForReadyHookGrace = session.PostWorktreeHookGrace
 )
 
 // postWorktreeHooksDoneForWait resolves the instance's post-worktree hook

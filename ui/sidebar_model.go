@@ -202,6 +202,12 @@ type Sidebar struct {
 	// (or nil when the cursor is off archived rows), so a hidden archived pick
 	// survives the syncs the pick handler itself fires.
 	railPin *session.Instance
+	// railReleased is a store binding SetRailStatesShown took the exemption
+	// from (#8580): the cursor rested on a pinned archived row while the user
+	// switched off the state of the live row still bound behind it. The row
+	// leaves the rail but stays bound for the workspace; pushSelection clears
+	// the mark once the cursor binds a row again.
+	railReleased *session.Instance
 
 	// Rendering
 	renderer *tree.InstanceRenderer

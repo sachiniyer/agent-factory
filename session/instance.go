@@ -453,6 +453,9 @@ type Instance struct {
 	// onto client projections by ReconcileSetupHookFailed; surfaces render it
 	// under SetupHookFailedPrefix. Mutex-protected; see setup_hook_failed.go.
 	setupHookFailed string
+	// remoteSetup follows an off-box session's in-sandbox post_worktree_commands
+	// (#5571 W2.6). Mutex-protected; see setup_running.go.
+	remoteSetup remoteSetupState
 	// accountRefresh is the daemon credential broker's verdict on this
 	// session's synced claude or codex account, when it needs attention
 	// (#8340): "refresh failed: …", "login required: …" or "refresh

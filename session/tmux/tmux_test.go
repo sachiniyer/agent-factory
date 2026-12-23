@@ -49,6 +49,9 @@ func TestMain(m *testing.M) {
 	// developer's real server. CleanupSessions runs in this package's tests —
 	// exactly the sweep that killed every production session in outage #3.
 	restoreTmux := testguard.SandboxTmux()
+	// #8109: a mock executor scripts no session environment, so it models an
+	// unmarked session (kept as ours). Real executors keep the real check.
+	SetUnmarkedExecutorsForTest(cmd_test.IsMock)
 	aflog.Initialize(false)
 	code := m.Run()
 	aflog.Close()
@@ -203,6 +206,14 @@ func TestRestoreRespawnsWhenSessionMissing(t *testing.T) {
 	cmdExec := cmd_test.MockCmdExec{
 		RunFunc: func(cmd *exec.Cmd) error {
 			if strings.Contains(cmd.String(), "has-session") {
+				if strings.Contains(cmd.String(), "display-message") {
+					// A probe's chained form fails as its plain re-ask will:
+					// together they are one has-session answer.
+					if hasSessionCalls < 2 {
+						return fmt.Errorf("can't find session")
+					}
+					return nil
+				}
 				hasSessionCalls++
 				if hasSessionCalls <= 2 {
 					return fmt.Errorf("can't find session")
