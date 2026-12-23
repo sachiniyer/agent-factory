@@ -744,6 +744,11 @@ type InstanceData struct {
 	// failure is still true after a restart, so the row keeps saying so until
 	// a later provision replaces the note. Additive + omitempty.
 	SetupHookFailed string `json:"setup_hook_failed,omitempty"`
+	// SetupRunning projects an off-box session's in-sandbox
+	// post_worktree_commands while they run (#5571 W2.6): since when, and the
+	// running entry's last output lines. Projection-only like Unreachable:
+	// ForStorage scrubs it, and a restarted daemon follows no run.
+	SetupRunning *SetupRunningData `json:"setup_running,omitempty"`
 	// AccountRefresh is the daemon credential broker's verdict on the
 	// session's synced claude or codex account when it needs attention
 	// (#8340) — "refresh failed: …", "login required: …" or "refresh

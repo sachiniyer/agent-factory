@@ -185,6 +185,25 @@ type agentOKResponse struct {
 	SetupHookFailed string `json:"setup_hook_failed,omitempty"`
 }
 
+// agentSetupStatusResponse is the workspace's post_worktree_commands run, which
+// the daemon follows to hold the agent's readiness budget and to show the run on
+// the row (#5571 W2.6). Mirrors session.agentSetupStatusResp.
+type agentSetupStatusResponse struct {
+	Running bool      `json:"running"`
+	Since   time.Time `json:"since,omitzero"`
+	Output  []string  `json:"output,omitempty"`
+	Failed  []string  `json:"failed,omitempty"`
+}
+
+func (hs *headlessServer) SetupStatus(_ struct{}, resp *agentSetupStatusResponse) error {
+	if hs.inst == nil {
+		return nil
+	}
+	st := hs.inst.PostWorktreeHookStatus()
+	resp.Running, resp.Since, resp.Output, resp.Failed = st.Running, st.StartedAt, st.Output, st.Failed
+	return nil
+}
+
 func (hs *headlessServer) Provision(req agentLifecycleRequest, resp *agentOKResponse) error {
 	if hs.inst != nil && req.SiblingTabs > 0 {
 		hs.inst.SetPersistedSiblingTabs(req.SiblingTabs)

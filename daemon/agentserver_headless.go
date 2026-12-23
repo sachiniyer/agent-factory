@@ -507,6 +507,7 @@ func (hs *headlessServer) newMux() *http.ServeMux {
 	mux.HandleFunc("/v1/agent/restore-tabs", rpcHandler(hs.RestoreTabs))
 	mux.HandleFunc("/v1/agent/expose", rpcHandler(hs.Expose))
 	mux.HandleFunc("/v1/agent/snapshot", rpcHandler(hs.Snapshot))
+	mux.HandleFunc("/v1/agent/setup-status", rpcHandler(hs.SetupStatus))
 	mux.HandleFunc("/v1/agent/preview", rpcHandler(hs.Preview))
 	mux.HandleFunc("/v1/agent/alive", rpcHandler(hs.Alive))
 	// Internal like the rest of /v1/agent/* — the daemon's idle-pause evaluator
