@@ -137,6 +137,15 @@ func (st *hookMoveSteps) StopSource(context.Context, move.Session) error {
 	return nil
 }
 
+// Snapshot and SourceUnchanged read the local worktree, the source here.
+func (st *hookMoveSteps) Snapshot(ctx context.Context, s move.Session, dir string) (*move.Snapshot, error) {
+	return move.LocalSnapshot(ctx, s, dir)
+}
+
+func (st *hookMoveSteps) SourceUnchanged(ctx context.Context, s move.Session, snap *move.Snapshot) error {
+	return move.SourceUnchanged(ctx, s.Worktree, snap)
+}
+
 func (st *hookMoveSteps) SourceRestorable(context.Context, move.Session) error {
 	if st.rec == nil {
 		return fmt.Errorf("the move has no record")

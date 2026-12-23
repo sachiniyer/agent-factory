@@ -166,6 +166,12 @@ func (f *fakeSteps) Record(_ context.Context, _ Session, p Phase) error {
 	return f.step(name)
 }
 func (f *fakeSteps) StopSource(context.Context, Session) error { return f.step("stop") }
+func (f *fakeSteps) Snapshot(ctx context.Context, s Session, dir string) (*Snapshot, error) {
+	return LocalSnapshot(ctx, s, dir)
+}
+func (f *fakeSteps) SourceUnchanged(ctx context.Context, s Session, snap *Snapshot) error {
+	return SourceUnchanged(ctx, s.Worktree, snap)
+}
 func (f *fakeSteps) SourceRestorable(context.Context, Session) error {
 	return f.step("restorable")
 }

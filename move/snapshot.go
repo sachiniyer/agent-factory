@@ -66,6 +66,26 @@ func (s *Snapshot) Cleanup() {
 	}
 }
 
+// Overlay makes worktree — a checkout of the snapshot's branch at Head —
+// hold the snapshot's working tree, nothing staged: OverlayCommand in Go, for a
+// destination on this machine.
+func (s *Snapshot) Overlay(ctx context.Context, worktree string) error {
+	if !s.Dirty {
+		return nil
+	}
+	if _, err := git(ctx, worktree, nil, "read-tree", "-u", "--reset", s.Commit); err != nil {
+		return err
+	}
+	_, err := git(ctx, worktree, nil, "reset", "-q")
+	return err
+}
+
+// WorkingTree is the tree worktree's working tree hashes to, as the snapshot
+// computes it: VerifyCommand in Go, for a destination on this machine.
+func WorkingTree(ctx context.Context, worktree string) (string, error) {
+	return workingTree(ctx, worktree)
+}
+
 // OverlayCommand is the shell snippet that, run inside the seeded sandbox
 // workspace (cwd = the worktree on the branch), makes the working tree equal
 // the snapshot while leaving HEAD at the branch tip and nothing staged, so the
@@ -206,7 +226,7 @@ func RemoveLeftovers(repo, sessionKey, dir string) error {
 // workingTree hashes the worktree's whole working tree — tracked, uncommitted
 // and untracked, ignored files excluded — through a throwaway index, leaving the
 // real index and the worktree untouched. It is the snapshot's tree, and the
-// source recheck's (sourceUnchanged), so the two can never disagree on what
+// source recheck's (SourceUnchanged), so the two can never disagree on what
 // "unchanged" means.
 func workingTree(ctx context.Context, worktree string) (string, error) {
 	gitDir, err := git(ctx, worktree, nil, "rev-parse", "--git-dir")
