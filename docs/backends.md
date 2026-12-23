@@ -761,7 +761,10 @@ user's real home and mounts it only if it exists, so:
       trust prompts Claude, Codex, and Gemini ask before treating a
       directory's own settings as authoritative — the workspace is told
       trusted, so anything those settings then do is inside the same
-      image/repo trust this grant already requires.
+      image/repo trust this grant already requires. In a git worktree,
+      Claude Code 2.1.341 and later ask about the whole repository, and
+      af's yes there trusts the repository and everything added to it
+      later, which Claude Code remembers.
     - **Env names the classification does not cover.** A name that neither
       substitutes, relocates, nor routes the credential is allowed through;
       the per-agent reachable surface is pinned by test, but a name an agent

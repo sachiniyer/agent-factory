@@ -123,6 +123,11 @@ const (
 	claudeLaunchDialogLabelAffirmative = iota
 	claudeLaunchDialogLabelLegacyProceed
 	claudeLaunchDialogLabelExit
+	// claudeLaunchDialogLabelAffirmativeRepository and
+	// claudeLaunchDialogLabelAffirmativeRepositoryOnly: the affirmative row in a
+	// git worktree, 2.1.341's and 2.1.353's (#8801).
+	claudeLaunchDialogLabelAffirmativeRepository
+	claudeLaunchDialogLabelAffirmativeRepositoryOnly
 	// claudeLaunchDialogLabelInlineYesNo: the legacy dialog's single-row inline
 	// picker "Yes  No" (claudeLegacyInlinePairText), squashed "YesNo". The
 	// inline pair IS the legacy dialog's affirmative — the cursor sits on its
@@ -143,6 +148,8 @@ var (
 		claudeSquash(claudeTrustAffirmativeLabel),
 		claudeSquash(claudeLegacyTrustProceedLabel),
 		claudeSquash(claudeFolderTrustExitLabel),
+		claudeSquash(claudeTrustAffirmativeLabels[1]),
+		claudeSquash(claudeTrustAffirmativeLabels[2]),
 		claudeSquash(claudeLegacyInlinePairText),
 		claudeSquash(claudeLegacyInlineOrdinalPairText),
 	}
@@ -200,7 +207,9 @@ func claudeFolderTrustOptionsRead(read []int, footer int) (claudeLaunchDialogKin
 	var affirmative, proceed bool
 	for _, i := range read {
 		switch i {
-		case claudeLaunchDialogLabelAffirmative:
+		case claudeLaunchDialogLabelAffirmative,
+			claudeLaunchDialogLabelAffirmativeRepository,
+			claudeLaunchDialogLabelAffirmativeRepositoryOnly:
 			affirmative = true
 		case claudeLaunchDialogLabelLegacyProceed,
 			claudeLaunchDialogLabelInlineYesNo,

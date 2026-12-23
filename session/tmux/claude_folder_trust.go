@@ -3,6 +3,7 @@ package tmux
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 )
 
@@ -29,6 +30,10 @@ const claudeFolderTrustFooterLower = "enter to confirm · esc to cancel"
 // 2.1.353 on, a row of its own and the dialog's title. Those builds paint no
 // claudeFolderTrustQuestion (#8801).
 const claudeFolderTrustTitleQuestion = "Trust this folder?"
+
+// claudeFolderTrustTitleQuestions are the title questions 2.1.353 on paint: the
+// folder's, and in a git worktree the repository's (#8801).
+var claudeFolderTrustTitleQuestions = []string{claudeFolderTrustTitleQuestion, "Trust this repository?"}
 
 // claudeFolderTrustMinLabelStart is the shortest first row a narrow pane can
 // leave of the affirmative label that is still read as that option: "Yes, I".
@@ -371,7 +376,7 @@ func claudeFolderTrustQuestionRows(rows []claudeTrustRow) (first, last int, ok b
 			joined.WriteString(rows[i].label)
 		}
 		for i := end; i >= start; i-- {
-			if !rows[i].selected && rows[i].label == claudeFolderTrustTitleQuestion {
+			if !rows[i].selected && slices.Contains(claudeFolderTrustTitleQuestions, rows[i].label) {
 				return i, i, true
 			}
 		}
@@ -424,7 +429,7 @@ func claudeFolderTrustOptionStarts(rows []claudeTrustRow, i int, lastPainted boo
 		return false
 	}
 	if label := rows[i].label; lastPainted &&
-		(strings.HasPrefix(claudeTrustAffirmativeLabel, label) || strings.HasPrefix(claudeFolderTrustExitLabel, label)) {
+		(claudeTrustAffirmativeBegunBy(label) || strings.HasPrefix(claudeFolderTrustExitLabel, label)) {
 		return true
 	}
 	from, to := claudeTrustRunBounds(rows, i)
@@ -439,8 +444,8 @@ func claudeFolderTrustOptionStarts(rows []claudeTrustRow, i int, lastPainted boo
 // claudeFolderTrustOptionLabel reports whether label is one of the dialog's own
 // option rows, or the first row a narrow pane leaves of the affirmative one.
 func claudeFolderTrustOptionLabel(label string) bool {
-	return label == claudeTrustAffirmativeLabel || label == claudeFolderTrustExitLabel ||
-		(len(label) >= claudeFolderTrustMinLabelStart && strings.HasPrefix(claudeTrustAffirmativeLabel, label))
+	return claudeTrustIsAffirmative(label) || label == claudeFolderTrustExitLabel ||
+		(len(label) >= claudeFolderTrustMinLabelStart && claudeTrustAffirmativeBegunBy(label))
 }
 
 // claudeFolderTrustLabelRead reads the affirmative label out of the option
@@ -453,12 +458,12 @@ func claudeFolderTrustLabelRead(rows []claudeTrustRow, options, question, footer
 	from, to = max(from, question+1), min(to, footer-1)
 	labels := make([]string, 0, to-from+1)
 	for i := from; i <= to; i++ {
-		if rows[i].label == claudeTrustAffirmativeLabel {
+		if claudeTrustIsAffirmative(rows[i].label) {
 			return true, true
 		}
 		labels = append(labels, rows[i].label)
 	}
-	return false, strings.Contains(strings.Join(labels, " "), claudeTrustAffirmativeLabel)
+	return false, claudeTrustAffirmativeIn(strings.Join(labels, " "))
 }
 
 // claudeComposerRule reports whether line is a rule of the kind Claude Code
@@ -483,7 +488,7 @@ func claudeFolderTrustOwnRun(rows []claudeTrustRow, i int) bool {
 	for j := from; j <= to; j++ {
 		label := rows[j].label
 		if label == "" ||
-			!(strings.HasPrefix(claudeTrustAffirmativeLabel, label) || strings.HasPrefix(claudeFolderTrustExitLabel, label)) {
+			!(claudeTrustAffirmativeBegunBy(label) || strings.HasPrefix(claudeFolderTrustExitLabel, label)) {
 			return false
 		}
 	}
@@ -561,8 +566,8 @@ func claudeFolderTrustHeadless(lines []string, rows []claudeTrustRow) bool {
 		label := rows[j].label
 		// The legacy dialog's affirmative row counts as the reworded one's
 		// does (#7338): its option block over its footer is the same frame.
-		affirmative = affirmative || label == claudeTrustAffirmativeLabel || label == claudeLegacyTrustProceedLabel ||
-			(len(label) >= claudeFolderTrustMinLabelStart && strings.HasPrefix(claudeTrustAffirmativeLabel, label))
+		affirmative = affirmative || claudeTrustIsAffirmative(label) || label == claudeLegacyTrustProceedLabel ||
+			(len(label) >= claudeFolderTrustMinLabelStart && claudeTrustAffirmativeBegunBy(label))
 		own = own && claudeFolderTrustOptionLabel(label)
 	}
 	if !affirmative {
@@ -635,7 +640,7 @@ func claudeFolderTrustFooterOnly(lines []string, rows []claudeTrustRow) bool {
 	for j := i + 1; j <= tail; j++ {
 		labels = append(labels, rows[j].label)
 	}
-	if !strings.HasSuffix(claudeTrustAffirmativeLabel, " "+strings.Join(labels, " ")) {
+	if !claudeTrustAffirmativeEndedBy(" " + strings.Join(labels, " ")) {
 		return false
 	}
 	for ; i >= 0; i-- {
@@ -683,7 +688,7 @@ func claudeFolderTrustUnreadablePicker(screen visibleText) (trustPicker, error) 
 			pair = true
 		}
 	}
-	if !(legacy || pair) || strings.Contains(pane.text, claudeSquash(claudeTrustAffirmativeLabel)) {
+	if !(legacy || pair) || claudeTrustAffirmativeSquashedIn(pane.text) {
 		return claudeFolderTrustPicker, claudeFolderTrustUnreadableWhy(screen)
 	}
 	picker := trustPicker{name: claudeLegacyFolderTrustDialogName, affirmative: claudeLegacyTrustProceedLabel}

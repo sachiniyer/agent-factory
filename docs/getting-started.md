@@ -90,6 +90,14 @@ On a fresh project the sidebar has no sessions. From here:
    terminal output and resulting diff to judge whether the work succeeded. If
    an agent sign-in or trust prompt remains on screen, interact with the pane
    to handle it before expecting the agent to work.
+
+   The first time Claude Code runs in a repository you have not trusted, it
+   asks whether to trust it, and `af` answers yes for you: you asked it to run
+   an agent there. In a worktree, which is where `af` starts sessions, Claude
+   Code 2.1.341 and later ask about the whole repository ("Yes, I trust this
+   folder and its repository", or "Trust this repository?" from 2.1.353). That
+   yes covers the repository, including anything added to it later, and
+   Claude Code remembers it, so later sessions there are not asked again.
 3. Press **`↵`** (Enter) to **interact** with the selected agent right in the
    pane, or **`o`** to **attach** full-screen. From an in-pane interaction,
    **`ctrl+]`** returns you to navigation mode; from a full-screen attach,
