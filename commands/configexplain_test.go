@@ -284,13 +284,14 @@ func TestConfigListProjectIncludesRepoOnlyKeysButBareListDoesNot(t *testing.T) {
 	setConfigListReadFlags(t, "", false, false)
 	globalOutput, err := runConfigListForTest(t)
 	require.NoError(t, err)
-	assert.NotContains(t, globalOutput, "backend")
+	// default_backend is a global key (#5571 W10.6); the repo-only `backend` is not.
+	assert.NotRegexp(t, `(?m)^backend\b`, globalOutput)
 	assert.NotContains(t, globalOutput, "post_worktree_commands")
 
 	configListProjectFlag = repoRoot
 	projectOutput, err := runConfigListForTest(t)
 	require.NoError(t, err)
-	assert.Contains(t, projectOutput, "backend")
+	assert.Regexp(t, `(?m)^backend\b`, projectOutput)
 	assert.Contains(t, projectOutput, "docker")
 	assert.Contains(t, projectOutput, "post_worktree_commands")
 }
