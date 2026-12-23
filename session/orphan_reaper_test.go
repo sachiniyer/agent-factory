@@ -103,8 +103,13 @@ func dockerExecStub(t *testing.T, infoIDs []string, psOutput string, removed *[]
 			infoCall++
 			return []byte(id + "\n"), nil
 		case "ps":
+			if slices.Contains(args, "label="+dockerKeptCheckLabel) {
+				return nil, nil // no kept-check leftovers (#8737)
+			}
 			// Record the filter so tests can assert home-scoping.
 			return []byte(psOutput), nil
+		case "images":
+			return nil, nil
 		case "rm":
 			*removed = append(*removed, args[len(args)-1])
 			return nil, nil
@@ -144,7 +149,9 @@ func TestSweepScopesQueryToHome(t *testing.T) {
 		case "info":
 			return []byte("engine-1\n"), nil
 		case "ps":
-			psArgs = append([]string(nil), args...)
+			if psArgs == nil { // the container sweep's own query, not the kept-check one
+				psArgs = append([]string(nil), args...)
+			}
 			return []byte(""), nil
 		default:
 			return nil, fmt.Errorf("unexpected docker call: %v", args)
