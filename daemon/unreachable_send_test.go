@@ -409,11 +409,32 @@ func TestRestartDuringTheOutageReArmsFromTheMarker(t *testing.T) {
 	// Finding 2: the daemon's clock is well past the captures, and the first
 	// reconnected frame still feeds the watch.
 	fx.advance(time.Hour)
-	assert.False(t, fx.feedReconnected(inst, at, 30*time.Second, reverifyBusyRow("5s")))
+	assert.True(t, fx.feedReconnected(inst, at, 30*time.Second, reverifyBusyRow("5s")), "the first frame drops the marker, for the poll to store")
+	assert.Empty(t, inst.LastPromptDeliveryNote())
 	require.True(t, fx.feedReconnected(inst, at, 31*time.Second, reverifyBusyRow("6s")))
 	_, status := inst.LastPromptDelivery()
 	assert.Equal(t, session.PromptDelivered, status)
 	assert.Empty(t, inst.LastPromptDeliveryNote())
+}
+
+// Codex on #8677: the evidence window starts at the first reconnected frame
+// and is not durable. A restart past that frame must not open a fresh window
+// in which an unrelated later turn could promote the old prompt.
+func TestRestartAfterTheReconnectDoesNotReopenTheWindow(t *testing.T) {
+	fx := newHostWakeFixture(t)
+	inst, _ := fx.track(t, "late")
+	key := stableSessionKey(fx.repoID, inst)
+	at := unprovenSendTo(t, inst, session.PromptSentUnverified)
+	fx.m.armUnreachableSend(fx.repoID, inst, nil, at, true, "")
+	require.True(t, inst.NoteRecordedPromptUnproven(at, unreachableSendAwaitingNote))
+
+	assert.True(t, fx.feedReconnected(inst, at, 30*time.Second, reverifyIdleRow()))
+	fx.restart()
+	assert.False(t, fx.m.unreachableSendPending(key, inst))
+	assert.False(t, fx.feedReconnected(inst, at, time.Hour, reverifyBusyRow("5s")))
+	assert.False(t, fx.feedReconnected(inst, at, time.Hour+time.Second, reverifyBusyRow("6s")))
+	_, status := inst.LastPromptDelivery()
+	assert.Equal(t, session.PromptSentUnverified, status, "an unrelated later turn never promotes it")
 }
 
 func TestOnlyAnAwaitingRecordReArms(t *testing.T) {

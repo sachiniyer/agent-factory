@@ -76,8 +76,9 @@ const (
 		"Submit it from the pane, or clear the input box and send it again"
 	unreachableSendUnprovenNote = "af could not confirm delivery; check the pane before resending"
 	// unreachableSendAwaitingNote is the durable marker that a send is awaiting
-	// its host's reconnect (#8560): written when the settlement is armed, and
-	// replaced by every settlement or cleared by the next send. It is the only
+	// its host's reconnect (#8560): written when the settlement is armed,
+	// dropped at the first reconnected frame, and replaced by every settlement
+	// or cleared by the next send. It is the only
 	// state that survives a daemon restart, so it is read back through
 	// awaitingReconnect alone. Records written by released versions carry this
 	// exact sentence: rewording it must keep accepting the old one there.
@@ -174,7 +175,7 @@ func (m *Manager) wakeAfterUnprovenSend(repoID string, instance *session.Instanc
 			// The durable marker, so a restart before the reconnect re-arms
 			// this settlement and nothing else (#8560).
 			if instance.NoteRecordedPromptUnproven(attemptedAt, unreachableSendAwaitingNote) {
-				if err := m.persistSettlement(repoID, stableSessionKey(repoID, instance), instance); err != nil {
+				if err := m.persistSettlement(repoID, daemonInstanceKey(repoID, instance.Title), instance); err != nil {
 					m.warn().Printf("prompt to %q: %v", instance.Title, err)
 				}
 			}
@@ -298,10 +299,18 @@ func (m *Manager) noteUnreachableSendEvidence(key string, instance *session.Inst
 		m.pausedMu.Unlock()
 		return false
 	}
+	first := entry.firstAt.IsZero()
 	verdict := entry.observe(agent, obs, capturedAt)
 	attemptedAt, answered := entry.attemptedAt, entry.answered
 	repoID, dispatchID := entry.repoID, entry.dispatchID
 	m.pausedMu.Unlock()
+	// The marker means "awaiting the reconnect" and nothing more. The evidence
+	// window starts at this frame and is not durable, so a restart past it
+	// could only open a fresh one, in which an unrelated later turn could read
+	// as this send's. The first reconnected frame drops the marker: a restart
+	// from here on leaves the send unproven rather than re-arm it.
+	cleared := first && awaitingReconnect(instance.LastPromptDeliveryNote()) &&
+		instance.NoteRecordedPromptUnproven(attemptedAt, "")
 
 	if verdict == unreachableSendAskDraft {
 		verdict = unreachableSendUnproven
@@ -342,7 +351,7 @@ func (m *Manager) noteUnreachableSendEvidence(key string, instance *session.Inst
 			return true
 		}
 	}
-	return false
+	return cleared
 }
 
 // retireUnreachableSend removes the entry for exactly the send stamped
