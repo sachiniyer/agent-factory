@@ -76,8 +76,9 @@ func (g *GitWorktree) registeredBranchAt(dest string) (string, bool, error) {
 //
 // renamed is the session's own branch under a new name: set only when HEAD is
 // on the end of a chain of renames of the recorded branch that the same log
-// records. A branch the agent merely checked out (the default branch, someone
-// else's PR) is never the session's, because an archive commits the worktree's
+// records and that does not end on the default branch (isDefaultBranch). A
+// branch the agent merely checked out (the default branch, someone else's PR)
+// is never the session's, because an archive commits the worktree's
 // uncommitted work and pushes HEAD to the session's branch: renamed is then ""
 // and the session keeps its recorded branch, as it does when HEAD is detached.
 func (g *GitWorktree) BranchMovedWorktreeAt(dest string) (renamed string, moved bool, err error) {
@@ -105,10 +106,26 @@ func (g *GitWorktree) BranchMovedWorktreeAt(dest string) (renamed string, moved 
 		return "", false, fmt.Errorf("git registers %s on %q, and its HEAD log does not record it leaving this session's branch %q, "+
 			"so it is not proven to be this session's checkout", dest, listed, branch)
 	}
-	if listed == "refs/heads/"+renamedTo {
+	if listed == "refs/heads/"+renamedTo && !g.isDefaultBranch(renamedTo) {
 		return renamedTo, true, nil
 	}
 	return "", true, nil
+}
+
+// isDefaultBranch reports whether name is the repository's default branch:
+// the one refs/remotes/origin/HEAD names, or main or master when that ref is
+// missing. A rename onto it (`git branch -M main`) is not followed, because an
+// archive would publish the session's snapshot there. A listing that cannot be
+// read answers true, which keeps the session's recorded branch.
+func (g *GitWorktree) isDefaultBranch(name string) bool {
+	out, err := runBoundedWorktreeGit(g.GetRepoPath(), false, "for-each-ref", "--format=%(symref)", "refs/remotes/origin/HEAD")
+	if err != nil {
+		return true
+	}
+	if def, ok := strings.CutPrefix(strings.TrimSpace(string(out)), "refs/remotes/origin/"); ok {
+		return name == def
+	}
+	return name == "main" || name == "master"
 }
 
 // readHeadLog reads a worktree's HEAD reflog for branch. left reports a record

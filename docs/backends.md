@@ -2331,7 +2331,9 @@ What the sandbox host needs, and what af does to it:
     registration's worktree, and its HEAD log must record it leaving the
     session's branch. A rename of the session's branch (one or several,
     recorded in that log) is followed: the row then shows the new name and
-    an archive pushes to it. A branch the agent only checked out (the
+    an archive pushes to it, unless the new name is the repository's
+    default branch (the one `origin/HEAD` names, or `main` or `master`
+    when it names none). A branch the agent only checked out (the
     default branch, another PR's branch) never becomes the session's:
     the row keeps its branch, as it does for a detached HEAD, and an
     archive pushes HEAD there, so it never writes to a branch the session

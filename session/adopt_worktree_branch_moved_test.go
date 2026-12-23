@@ -105,11 +105,21 @@ func TestAdoptExistingWorktreeFollowsItsAgentOffTheRecordedBranch(t *testing.T) 
 }
 
 // The archive after such an adoption, through the real push to a local bare
-// origin: a branch the agent only checked out stays exactly as origin has it,
-// and the work lands on the session's branch.
+// origin: a branch the agent only checked out, or renamed the session's branch
+// onto when it is the default branch, stays exactly as origin has it, and the
+// work lands on the session's branch.
 func TestArchiveAfterAdoptionNeverPushesToABranchTheAgentOnlyCheckedOut(t *testing.T) {
-	for _, onto := range []string{"main", "feature"} {
-		t.Run(onto, func(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		originHead string // the branch refs/remotes/origin/HEAD names; "" leaves it missing
+		move       []string
+	}{
+		{"checked out the default branch", "", []string{"checkout", "main"}},
+		{"checked out another existing branch", "", []string{"checkout", "feature"}},
+		{"renamed onto main with git branch -M", "", []string{"branch", "-M", "main"}},
+		{"renamed onto the branch origin/HEAD names", "feature", []string{"branch", "-M", "feature"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			inst, gw, branch := hostedWorkspace(t)
 			path := gw.GetWorktreePath()
 			origin := filepath.Join(t.TempDir(), "origin.git")
@@ -117,12 +127,16 @@ func TestArchiveAfterAdoptionNeverPushesToABranchTheAgentOnlyCheckedOut(t *testi
 			gitOut(t, inst.Path, "remote", "add", "origin", origin)
 			gitOut(t, inst.Path, "branch", "feature", "main")
 			gitOut(t, inst.Path, "push", "-q", "origin", "main", "feature")
+			if tc.originHead != "" {
+				gitOut(t, inst.Path, "remote", "set-head", "origin", tc.originHead)
+			}
 			before := gitOut(t, origin, "for-each-ref", "refs/heads/main", "refs/heads/feature")
 			gitOut(t, inst.Path, "checkout", "--detach")
-			gitOut(t, path, "checkout", onto)
+			gitOut(t, path, tc.move...)
 			require.NoError(t, os.WriteFile(filepath.Join(path, "wip.txt"), []byte("agent wip"), 0o644))
 
 			require.NoError(t, inst.adoptExistingWorktree())
+			assert.Equal(t, branch, inst.Branch, "the row keeps the session's branch")
 			pushed, err := inst.pushBranchForArchive()
 			require.NoError(t, err)
 
