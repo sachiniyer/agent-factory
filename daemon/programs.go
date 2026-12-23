@@ -83,8 +83,9 @@ type ListProgramsResponse struct {
 }
 
 // ListPrograms reports the selectable agent programs, and which one an
-// unspecified create resolves to. It is read-only: it starts nothing, dials
-// nothing, and touches no session state.
+// unspecified create resolves to. It is read-only: it touches no session state
+// and dials nothing. Its not-found marks run the create's install check, which
+// may start one login shell to confirm a miss.
 func (s *controlServer) ListPrograms(req ListProgramsRequest, resp *ListProgramsResponse) error {
 	resp.Programs = programCatalog(tmux.SupportedPrograms)
 
