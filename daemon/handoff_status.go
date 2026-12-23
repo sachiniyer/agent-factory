@@ -107,6 +107,23 @@ func (s *controlServer) HandoffStatus(_ HandoffStatusRequest, resp *HandoffStatu
 		}
 		return resp.RecentMoves[i].SessionKey < resp.RecentMoves[j].SessionKey
 	})
+	for path, marker := range rails.UnrecordedCarries {
+		resp.Quarantine = append(resp.Quarantine, HandoffQuarantineEntry{
+			Path: printsafety.Field(path), Covered: marker.Covered, At: marker.At,
+		})
+	}
+	for dir, q := range rails.QuarantinedAccounts {
+		resp.Quarantine = append(resp.Quarantine, HandoffQuarantineEntry{
+			Path: printsafety.Field(dir), Account: true, At: q.At,
+		})
+	}
+	sort.Slice(resp.Quarantine, func(i, j int) bool {
+		a, b := resp.Quarantine[i], resp.Quarantine[j]
+		if a.Account != b.Account {
+			return !a.Account
+		}
+		return a.Path < b.Path
+	})
 	return nil
 }
 
@@ -130,8 +147,8 @@ func (s *controlServer) sessionTitles() map[string]string {
 }
 
 // HandoffReset serves `af accounts handoff reset` (#6776 slice 5): clear the
-// ONE record the operator named — the durable halt, the refusal backoffs, or
-// the recent-move ledger — and nothing else. Named-record grammar is the
+// ONE record the operator named — the durable halt, the refusal backoffs,
+// the recent-move ledger, or the carry quarantine — and nothing else. Named-record grammar is the
 // safety property: the rails protect each other from an impatient reset, so
 // clearing a halt can never silently take the switch-loop history with it.
 //
@@ -142,7 +159,35 @@ func (s *controlServer) HandoffReset(req HandoffResetRequest, resp *HandoffReset
 	if err := s.requireMutationAdmission(); err != nil {
 		return err
 	}
+	if req.Path != "" && req.Record != "quarantine" {
+		return fmt.Errorf(`--path scopes only record "quarantine"`)
+	}
 	switch req.Record {
+	case "quarantine":
+		if req.SessionKey != "" {
+			return fmt.Errorf(`record "quarantine" is per file or account home — scope it with --path, not --session`)
+		}
+		store, err := handoff.DefaultRailsStore()
+		if err != nil {
+			return err
+		}
+		n, err := store.ClearQuarantine(req.Path)
+		if err != nil {
+			return err
+		}
+		resp.Changed = n > 0
+		path := printsafety.Field(req.Path)
+		switch {
+		case n == 0 && path != "":
+			resp.Summary = fmt.Sprintf("no quarantine was recorded for %q", path)
+		case n == 0:
+			resp.Summary = "no quarantine was recorded"
+		case path != "":
+			resp.Summary = fmt.Sprintf("cleared the quarantine of %q — its usage readings count as that account's own again", path)
+		default:
+			resp.Summary = fmt.Sprintf("cleared %d quarantine %s — those usage readings count as their accounts' own again",
+				n, plural(n, "record", "records"))
+		}
 	case "halt":
 		if req.SessionKey != "" {
 			return fmt.Errorf(`record "halt" is mover-level — it takes no session scope`)
@@ -191,9 +236,9 @@ func (s *controlServer) HandoffReset(req HandoffResetRequest, resp *HandoffReset
 		}
 	default:
 		if req.Record == "" {
-			return fmt.Errorf(`reset needs the record to clear — one of: halt, backoff, moves`)
+			return fmt.Errorf(`reset needs the record to clear — one of: halt, backoff, moves, quarantine`)
 		}
-		return fmt.Errorf(`unknown record %q — name one of: halt, backoff, moves`, req.Record)
+		return fmt.Errorf(`unknown record %q — name one of: halt, backoff, moves, quarantine`, req.Record)
 	}
 	return nil
 }
