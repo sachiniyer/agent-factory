@@ -111,6 +111,11 @@ var backendReadersUnderLock = map[string]bool{
 	// sandboxRuntimeUnboundLocked (#5571 W1.6) is the ssh/sandbox twin of
 	// HookRuntimeUnbound; its callers hold i.mu.
 	"sandboxRuntimeUnboundLocked": true,
+	// moveBackTeardownRefusalLocked (#8656) reads i.backend for its cleanup
+	// record beside i.runtimeTeardown, under the i.mu its callers hold
+	// (MoveBackTeardownRefusal's RLock, and toInstanceDataLocked's through
+	// moveToLocked), so the record and the teardown answer for one runtime.
+	"moveBackTeardownRefusalLocked": true,
 }
 
 // TestBackendFieldIsOnlyReadUnderLock is a source-level guard for #2096/#2165.
