@@ -287,6 +287,19 @@ var httpRoutes = []HTTPRoute{
 		requestType:    reflect.TypeOf(SetConversationRequest{}),
 		handler:        func(cs *controlServer) http.HandlerFunc { return rpcHandlerCtx(cs.setConversationScoped) },
 	},
+	// af's SessionStart hook in a Claude session's agent tab reports the
+	// conversation Claude is on, so the record follows a /clear or /resume
+	// (#8670). Admitted under parity: a sandbox's hook reports for its own
+	// bound session only, and the daemon forwards it to that sandbox's
+	// agent-server, which owns the pane.
+	{
+		Method:         http.MethodPost,
+		sandboxAllowed: true,
+		Path:           "/v1/FollowClaudeConversation",
+		Description:    "Record the conversation a Claude session's agent tab reports from af's SessionStart hook. The report must come from that tab's pane generation; a sandbox credential reports only for its own session. retry asks the hook to report again once an operation settles.",
+		requestType:    reflect.TypeOf(FollowClaudeConversationRequest{}),
+		handler:        func(cs *controlServer) http.HandlerFunc { return rpcHandlerCtx(cs.followClaudeConversationScoped) },
+	},
 	{
 		Method:         http.MethodPost,
 		sandboxAllowed: true,

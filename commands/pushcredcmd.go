@@ -16,6 +16,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/sachiniyer/agent-factory/api"
 	"github.com/sachiniyer/agent-factory/apiclient"
 	"github.com/sachiniyer/agent-factory/daemon"
 	"github.com/sachiniyer/agent-factory/internal/pushcred"
@@ -343,5 +344,5 @@ func newGHShimCmd() *cobra.Command {
 }
 
 func init() {
-	internalCmd.AddCommand(newGitCredentialCmd(), newGHShimCmd())
+	internalCmd.AddCommand(newGitCredentialCmd(), newGHShimCmd(), api.NewClaudeSessionStartCmd())
 }
