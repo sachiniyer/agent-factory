@@ -99,3 +99,19 @@ func TestSeedFromTodaysRows(t *testing.T) {
 		t.Fatal("a different verdict is a change")
 	}
 }
+
+// A key the log stored sanitized still seeds the raw key's edge (#8752
+// review): a restart writes nothing for its unchanged verdict.
+func TestSeedMatchesASanitizedKey(t *testing.T) {
+	raw := "repo/" + strings.Repeat("k", 300) + "\x07"
+	stored := sanitizeEventLabel(raw)
+	if stored == raw {
+		t.Fatal("the fixture key must change under sanitizing")
+	}
+	now := time.Date(2026, 12, 23, 9, 0, 0, 0, time.UTC)
+	tr := NewEdgeTracker()
+	tr.Seed([]EventRow{{TS: now, Kind: EventWall, SessionKey: stored, ReasonCode: "usage-reading"}})
+	if ev, _ := tr.FilterEdge(raw, []Event{{Kind: EventWall, Reason: "usage-reading"}}, now.Add(time.Minute), 30*time.Minute); ev != nil {
+		t.Fatal("a sanitized key's seed must match its raw key")
+	}
+}

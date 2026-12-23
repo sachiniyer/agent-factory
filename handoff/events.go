@@ -31,6 +31,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/sachiniyer/agent-factory/config"
+	aflog "github.com/sachiniyer/agent-factory/log"
 )
 
 // EventFilePrefix names the day-rotated files under <af-home>/instances/.
@@ -233,7 +234,12 @@ func (l *EventLog) Append(rows []EventRow) error {
 			return fmt.Errorf("append %s: %w", file, err)
 		}
 	}
-	return l.prune()
+	// The rows are durable by now: a failed prune is a warning, never a
+	// refusal that would make the caller write them again (#8752 review).
+	if err := l.prune(); err != nil {
+		aflog.WarningLog.Printf("shadow decision log: prune old day files: %v", err)
+	}
+	return nil
 }
 
 // RowsOn reads back the rows of day's file, skipping any line that does not

@@ -195,6 +195,7 @@ type namespace struct {
 // lane's tests pin.
 func (e *Engine) Tick(sessions []SessionInput) (int, error) {
 	now := e.deps.Now()
+	e.dropPastDays(now)
 
 	// Resolve config once per repo root; keep only sessions opting into
 	// shadow. A resolution error skips that root's sessions — fail closed —
@@ -437,7 +438,7 @@ func (e *Engine) Tick(sessions []SessionInput) (int, error) {
 			}
 		}
 	}
-	writeErr := e.writeRows(rows, now)
+	writeErr := e.writeRows(rows, pending)
 	e.edges = pending
 	// report_to delivery happens after the log write — the durable record is
 	// the primary artifact — and on the wiring's own async path (R15).
@@ -491,28 +492,52 @@ func (e *Engine) Tick(sessions []SessionInput) (int, error) {
 	return len(gov), writeErr
 }
 
-// writeRows writes a tick's rows after any rows a refused write held. A
-// refused write holds the batch for the next tick, at most heldRowsCap rows
-// with decisions first, instead of re-deriving every verdict each tick, and
-// reports only an episode's first refusal. What the episode lost (rows past
-// the cap, rows held past their own day) is counted and reported once, when a
-// write succeeds or the day turns (#6776).
-func (e *Engine) writeRows(rows []handoff.EventRow, now time.Time) error {
+// dropPastDays drops held rows whose day has passed and forgets their
+// sessions' edges, so this tick writes each standing verdict to the new day's
+// file instead of it going unlogged until it changes (#8752 review). It runs
+// before the edge filter, and on every tick, governed sessions or not.
+func (e *Engine) dropPastDays(now time.Time) {
 	today := now.UTC().Format("20060102")
-	episode := len(e.held) > 0
-	var batch []handoff.EventRow
+	kept := e.held[:0]
+	var dropped []handoff.EventRow
 	for _, r := range e.held {
 		if r.TS.UTC().Format("20060102") == today {
-			batch = append(batch, r)
+			kept = append(kept, r)
 		} else {
-			e.lost++
+			dropped = append(dropped, r)
 		}
 	}
-	if len(batch) == 0 && e.lost > 0 {
+	e.held = kept
+	forgetDropped(e.edges, dropped, kept)
+	if e.lost += len(dropped); e.lost > 0 && len(kept) == 0 {
 		e.warnf("decision log: %d row(s) the day's file refused were dropped at the day's end", e.lost)
 		e.lost = 0
 	}
-	batch = append(batch, rows...)
+}
+
+// forgetDropped forgets the edge of each session a dropped row belonged to,
+// unless a row of it is still held, so its verdict is written again.
+func forgetDropped(edges *handoff.EdgeTracker, dropped, held []handoff.EventRow) {
+	still := map[string]bool{}
+	for _, r := range held {
+		still[r.SessionKey] = true
+	}
+	for _, r := range dropped {
+		if !still[r.SessionKey] {
+			edges.Forget(r.SessionKey)
+		}
+	}
+}
+
+// writeRows writes a tick's rows after any rows a refused write held. A
+// refused write holds the batch for the next tick, at most heldRowsCap rows
+// with decisions first, instead of re-deriving every verdict each tick, and
+// reports only an episode's first refusal. Rows cut past the cap forget their
+// edges in pending, so the next tick writes those verdicts again; the count
+// is reported once, when a write succeeds (#6776).
+func (e *Engine) writeRows(rows []handoff.EventRow, pending *handoff.EdgeTracker) error {
+	episode := len(e.held) > 0
+	batch := append(e.held, rows...)
 	e.held = nil
 	if len(batch) == 0 {
 		return nil
@@ -531,6 +556,7 @@ func (e *Engine) writeRows(rows []handoff.EventRow, now time.Time) error {
 	})
 	if over := len(batch) - heldRowsCap; over > 0 {
 		e.lost += over
+		forgetDropped(pending, batch[heldRowsCap:], batch[:heldRowsCap])
 		batch = batch[:heldRowsCap]
 	}
 	e.held = batch
