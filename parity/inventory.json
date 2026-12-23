@@ -3269,9 +3269,15 @@
         "cli": {
           "id": {
             "ok": "The CLI resolves sessions by title under --repo scoping, exactly as kill/archive/send-prompt do; the stable id is the web client's collision-proof key. Adding it here would be a new CLI concept, not a parity fix."
+          },
+          "backend": {
+            "ok": "Staged (#8656): the daemon's backend move lands first (PR 2a) behind the version-bound HandoffSessionBackend method; `af sessions handoff --backend` is the next PR (2b), and this entry goes with it."
           }
         },
         "tui": {
+          "backend": {
+            "ok": "Staged (#8656): the TUI and web backend choice is PR 7 of the approved split, sent only after hook → local (PR 5) has merged."
+          },
           "brief": {
             "ok": "Deliberate. The TUI handoff is pick-agent-then-confirm; the mission defaults to the session's stored prompt, which the TUI can now set at create time (session.create.opt.prompt, shipped in #2075) and change any time via send-prompt. Putting a free-text field inside a confirmation dialog is a different interaction from a form field, and the confirm is deliberately one decision. `af sessions handoff --brief` is the surface for overriding the mission inline."
           }
