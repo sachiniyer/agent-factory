@@ -3,15 +3,48 @@ package handoff
 // report.go renders the report_to surface (#6776, R15): a FIXED structured
 // template over EventRow fields — the only text a report may carry. Pane,
 // transcript, and composer text can never appear in one, same rule as the
-// event log itself. Every row batches through the digest — shadow mode has
-// no immediate-delivery path; that returns with the live mover in slice 6,
-// where halted and move-failed actually exist (#6818 review).
+// event log itself. halted and move-failed go out at once (ImmediateReport),
+// once per recipient and signature; every other row batches through the
+// once-a-minute digest.
 
 import (
 	"sort"
 	"strconv"
 	"strings"
 )
+
+// ImmediateReport reports whether a row is delivered at once rather than in
+// the next digest: a halted mover or a failed move (#6776 phase 3, 11-05 (c)).
+func ImmediateReport(r EventRow) bool {
+	return r.Kind == EventHalted || r.Kind == EventMoveFailed
+}
+
+// ReportSignature names one verdict for once-only delivery: everything the
+// template renders except the timestamp, so the engine's reannouncement of
+// an unchanged verdict signs the same and a new episode (a new halted_at)
+// does not. Fields are length-prefixed, so no value can forge another
+// row's signature.
+func ReportSignature(r EventRow) string {
+	var b strings.Builder
+	field := func(v string) {
+		b.WriteString(strconv.Itoa(len(v)))
+		b.WriteByte(':')
+		b.WriteString(v)
+	}
+	for _, v := range []string{string(r.Kind), r.ReasonCode, r.SessionKey, r.Agent, r.From, r.To} {
+		field(v)
+	}
+	keys := make([]string, 0, len(r.Params))
+	for k := range r.Params {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		field(k)
+		field(r.Params[k])
+	}
+	return b.String()
+}
 
 // ReportLine renders one row as the fixed template:
 //

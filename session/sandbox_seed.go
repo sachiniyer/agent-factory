@@ -654,7 +654,8 @@ func (w *sandboxWorkspace) workspaceSeedCheckVerdict(seed, out string) error {
 // strictly behind — but a local tip containing work origin does not is
 // refused, because deleting a commit the snapshot claims is the session's
 // would lose work af cannot see. On a fresh create the branch is created at
-// the default-branch head, and a leftover local branch of that name makes
+// the default-branch head (or origin's branch of that name with unmerged work,
+// #5571 W8.7), and a leftover local branch of that name makes
 // checkout fail loudly rather than attach to state from a different session.
 //
 // sessionRoot is the shell word sessionRootDir gives, as for the check.
@@ -798,7 +799,8 @@ fi`, git.SeedUntrackedBaselineName,
 		git.SeedUntrackedBaselineName, git.SeedUntrackedBaselineName,
 		git.SeedUntrackedHashesName, git.SeedUntrackedHashesName)
 	if restoreBranch != "" {
-		return preamble + fmt.Sprintf(`# The rest of origin under the snapshot's own refspec — best effort, and
+		return preamble + fmt.Sprintf(`br=%s
+# The rest of origin under the snapshot's own refspec — best effort, and
 # FIRST: the snapshot's fetch config is image content, so a preserved refspec
 # like +refs/heads/old:refs/remotes/origin/<branch> would map some other
 # branch onto the session branch's tracking ref. It must run before the
@@ -811,43 +813,35 @@ gitc fetch --no-recurse-submodules origin 2>/dev/null || true
 # Fetch ONLY the archived branch, by explicit refspec — the same shape
 # fetchRestoreBranch uses for fresh checkouts. REQUIRED and last, so no
 # preserved refspec can overwrite the tracking ref it lands.
-if ! gitc fetch --no-recurse-submodules origin "+refs/heads/%s:refs/remotes/origin/%s" 2>/dev/null; then
-  echo "the archived branch %s is not on origin; cannot restore into the seed" >&2
+if ! gitc fetch --no-recurse-submodules origin "+refs/heads/$br:refs/remotes/origin/$br" 2>/dev/null; then
+  echo "the archived branch $br is not on origin; cannot restore into the seed" >&2
   exit 1
 fi
 # The fetched archived tip may carry submodule state the seed's HEAD did not
 # — decline into the clone fallback before any checkout lands it.
-submod_why=$(rev_submod_why "refs/remotes/origin/%s") || true
+submod_why=$(rev_submod_why "refs/remotes/origin/$br") || true
 if [ -n "$submod_why" ]; then seed_decline "$submod_why"; fi
 # Fully qualified refs in every comparison: a snapshot could carry a tag
 # with the session branch's name, and unqualified revs would resolve to the
 # tag — passing or failing the ancestry check on the wrong commit.
-if gitc rev-parse -q --verify "refs/heads/%s" >/dev/null 2>&1; then
-  if [ "$(gitc rev-parse "refs/heads/%s")" = "$(gitc rev-parse "refs/remotes/origin/%s")" ]; then
-    gitc checkout -q %s
-  elif gitc merge-base --is-ancestor "refs/heads/%s" "refs/remotes/origin/%s"; then
-    gitc checkout -q -B %s "refs/remotes/origin/%s"
+if gitc rev-parse -q --verify "refs/heads/$br" >/dev/null 2>&1; then
+  if [ "$(gitc rev-parse "refs/heads/$br")" = "$(gitc rev-parse "refs/remotes/origin/$br")" ]; then
+    gitc checkout -q "$br"
+  elif gitc merge-base --is-ancestor "refs/heads/$br" "refs/remotes/origin/$br"; then
+    gitc checkout -q -B "$br" "refs/remotes/origin/$br"
   else
-    echo "the seed's branch %s has commits origin/%s does not contain; refusing to overwrite them" >&2
+    echo "the seed's branch $br has commits origin/$br does not contain; refusing to overwrite them" >&2
     exit 1
   fi
 else
-  gitc checkout -q -b %s "refs/remotes/origin/%s"
+  gitc checkout -q -b "$br" "refs/remotes/origin/$br"
 fi`,
-			// Bare command arguments take the shell-quoted name; operands
-			// already inside double quotes take it plain.
-			branch, branch,
-			branch,
-			branch,
-			branch,
-			branch, branch,
-			b,
-			branch, branch,
-			b, branch,
-			branch, branch,
-			b, branch) + epilogue
+			// The name is bound once, shell-quoted, and every use expands
+			// "$br": a name holding a quote or $(…) is never re-parsed.
+			b) + epilogue
 	}
-	return preamble + fmt.Sprintf(`# Resolve the session branch's base from the remote's CURRENTLY advertised
+	return preamble + fmt.Sprintf(`br=%s
+# Resolve the session branch's base from the remote's CURRENTLY advertised
 # HEAD, fetched by explicit refspec — before anything touches the snapshot's
 # own fetch config, which a --single-branch seed narrows to a branch origin
 # may have renamed away since; a configured-refspec fetch first would die
@@ -909,15 +903,22 @@ base=$(gitc rev-parse -q --verify refs/remotes/origin/HEAD 2>/dev/null || \
   gitc rev-parse -q --verify refs/remotes/origin/main 2>/dev/null || \
   gitc rev-parse -q --verify refs/remotes/origin/master 2>/dev/null || true)
 if [ -z "$base" ]; then
-  echo "the seed's origin has no default branch to create %s from" >&2
+  echo "the seed's origin has no default branch to create $br from" >&2
   exit 1
 fi
-# The fetched default tip may carry submodule state the seed's HEAD did not
+# #5571 W8.7: continue origin's branch of this name (originBranchToContinueScript),
+# only after an explicit fetch of it, never from a snapshot's stale tracking ref.
+if gitc fetch --no-recurse-submodules origin %s 2>/dev/null; then
+  ctip=$( %s ) || ctip=
+  if [ -n "$ctip" ]; then base=$ctip; echo %s; fi
+fi
+# The fetched tip may carry submodule state the seed's HEAD did not
 # — decline into the clone fallback before any checkout lands it.
 submod_why=$(rev_submod_why "$base") || true
 if [ -n "$submod_why" ]; then seed_decline "$submod_why"; fi
-gitc checkout -q -b %s "$base"`,
-		branch, b) + epilogue
+gitc checkout -q -b "$br" "$base"`,
+		b, shellQuote("+refs/heads/"+branch+":refs/remotes/origin/"+branch),
+		originBranchToContinueScript("gitc", branch), originBranchContinuedMarker) + epilogue
 }
 
 // adoptWorkspaceSeed verifies the record's pre-seeded checkout on the
@@ -986,5 +987,7 @@ func (w *sandboxWorkspace) adoptWorkspaceSeed(cloneTimeout, shortTimeout time.Du
 	}
 	w.seedLeaseHeld = true
 	w.seedPath = seed
+	// The create arm continued origin's branch of this name (#5571 W8.7).
+	w.continuedOriginBranch = w.spec.RestoreBranch == "" && strings.Contains(string(out), originBranchContinuedMarker)
 	return nil
 }

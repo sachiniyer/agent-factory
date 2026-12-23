@@ -1,6 +1,7 @@
-package session
+package config
 
 import (
+	"fmt"
 	"strconv"
 	"strings"
 	"time"
@@ -48,4 +49,33 @@ func ParseAgeDuration(value string) (time.Duration, error) {
 		b.WriteString(value[start:i])
 	}
 	return time.ParseDuration(b.String())
+}
+
+// ArchiveCleanupAfterDuration returns the parsed archive_cleanup_after: 0 when
+// it is empty (the hook is off), and an error for a value that is not a
+// positive age. Load does not rewrite a bad value, so the daemon reports it and
+// runs nothing (#6316).
+func (c *Config) ArchiveCleanupAfterDuration() (time.Duration, error) {
+	v := strings.TrimSpace(c.ArchiveCleanupAfter)
+	if v == "" {
+		return 0, nil
+	}
+	if err := validateArchiveCleanupAfter(v); err != nil {
+		return 0, err
+	}
+	d, _ := ParseAgeDuration(v)
+	return d, nil
+}
+
+// validateArchiveCleanupAfter is the `af config set archive_cleanup_after`
+// check: empty turns the hook off, anything else must be a positive age.
+func validateArchiveCleanupAfter(value string) error {
+	v := strings.TrimSpace(value)
+	if v == "" {
+		return nil
+	}
+	if d, err := ParseAgeDuration(v); err != nil || d <= 0 {
+		return fmt.Errorf("archive_cleanup_after must be a positive duration such as \"30d\", \"2w\" or \"720h\", or \"\" to turn the cleanup hook off, got %q", value)
+	}
+	return nil
 }

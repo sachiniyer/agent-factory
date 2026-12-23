@@ -39,6 +39,18 @@ want a clean machine per session, or many at once. `backend = "sandbox"` is the
 listed-host path through your own ssh command, for jump hosts and bastions; see
 [Sandbox backend](backends.md#sandbox-backend).
 
+To make one the default, set
+[`default_backend`](configuration.md#global-config):
+`af config set default_backend hook` for every project, or
+`af config set --project <p> default_backend ssh` for one. Nothing switches by
+itself: with the key unset, sessions stay local even after you add hosts. A
+repository's own checked-in `backend` wins over it, and the create says so.
+Scheduled and watch tasks ignore it and run where the task's `host` or the
+repository's `backend` puts them, on the daemon box by default. A session you
+coordinate others from (one titled `root`, say) is an ordinary session, so start
+it with `--backend local` to keep it on the daemon box. `--backend local` is
+also the way back for any single session.
+
 ## A worked setup
 
 A daemon box called `box`, one listed host called `build`, both on a tailnet,
@@ -118,7 +130,9 @@ af sessions create fix-login --repo <path from af projects list> --host build \
 Against a remote daemon, `--repo` is a path on the daemon box and is required.
 `--host` implies `--backend ssh`. The TUI and web pickers offer the same hosts.
 To make a host the default for a repository, commit `backend = "ssh"` to its
-`.agent-factory/config.toml` and rely on `default_host`.
+`.agent-factory/config.toml` and rely on `default_host`. To make it your default
+everywhere without committing anything, run `af config set default_backend ssh`
+on `box`; see [Choosing where sessions run](#choosing-where-sessions-run).
 
 A few verbs act on files that exist only on the daemon box, so they refuse a
 remote target: `af hosts`, `af token`, `af daemon restart`/`install`,
@@ -190,7 +204,7 @@ is refused.
 | **The ssh connection to a host drops** | The daemon reconnects with no action from you. |
 | **The agent-server dies but the host is up** | Once the host shows the old process is gone, the daemon restarts it from its recorded launch and adopts the existing workspace, so uncommitted work stays. |
 | **A host is unreachable while the daemon runs** | The session can't be reached. af doesn't treat unreachable as dead, so it won't replace the workspace. It reconnects when the host answers. |
-| **A listed host is unreachable when the daemon starts** | The session stays Lost and shows ssh's error from the last attempt. af retries the reattach on its own (after 1 minute, doubling to every 30 minutes) and binds the session to its running agent-server once the host accepts the connection; `af sessions restore` does the same at once, and refuses while the host is down. Only `af sessions restore --force-reap` replaces the workspace with a fresh one from `origin`, discarding uncommitted files and unpushed commits. A hook session also retries on its own, and wakes a paused machine with `resume_cmd`. |
+| **A listed host is unreachable when the daemon starts** | The session stays Lost and shows ssh's error from the last attempt. af retries the reattach on its own (after 1 minute, doubling to every 30 minutes) and binds the session to its running agent-server once the host accepts the connection; `af sessions restore` does the same at once, and refuses while the host is down. Only `af sessions restore --force-reap` replaces the workspace with a fresh one from `origin`, discarding uncommitted files and unpushed commits. The same holds when the host answers but its agent-server is gone and cannot be restarted in place: before af replaces the sandbox, it asks the host whether the workspace holds uncommitted or untracked files, commits on no remote (on any local branch), or a stash, and refuses if it does, naming what it found and the `--force-reap` command for that session. A host that does not answer that check is waited for, like a host that is down: af retries, and recovery goes ahead once it answers. A hook session also retries on its own, and wakes a paused machine with `resume_cmd`. |
 | **A hook machine is deleted** | Restore provisions a new one from the session's branch on `origin`. Only pushed work comes back. |
 | **The daemon box is lost** | Session records live only there, and a new daemon does not adopt workspaces left on hosts. Push work you care about. |
 
