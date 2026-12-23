@@ -592,11 +592,6 @@ type Manager struct {
 	// it (sync.Mutex is not re-entrant, so that deadlocks the tick), and no
 	// other caller may Lock it either.
 	handoffMoveMu sync.Mutex
-	// handoffImmediateSent maps recipient key + report signature to when an
-	// immediate report_to row (halted, move-failed) was delivered there, so
-	// each recipient hears one verdict once (reportImmediateTTL). The report
-	// worker goroutine is its only reader and writer.
-	handoffImmediateSent map[string]time.Time
 	// sendReverifyRearmOnce runs the boot re-arm once on the first sweep: the
 	// watches are memory-only while their verdict rows are durable (#6590).
 	sendReverifyRearmOnce sync.Once

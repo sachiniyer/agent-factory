@@ -1,7 +1,6 @@
 package daemon
 
 import (
-	"fmt"
 	"time"
 
 	"github.com/sachiniyer/agent-factory/config"
@@ -56,24 +55,15 @@ func handoffMoveResume(instance *session.Instance, swap *autoAccountSwap) bool {
 	return pending != nil && pending.RequireCarry != nil
 }
 
-// countHandoffMove counts an admitted engine move before anything is torn
-// down (R6: a crash over-counts, never under) and marks it counted; other
-// swaps pass. A count that cannot be written refuses the move, as a move
-// that never started: an uncounted move would slip past the switch-loop
-// rail.
-func (m *Manager) countHandoffMove(repoID string, instance *session.Instance, swap *autoAccountSwap) error {
-	if !swap.engine {
-		return nil
-	}
+// recordHandoffMoveStart counts an admitted engine move before anything is
+// torn down. A count that cannot be written refuses the move: an uncounted
+// move would slip past the switch-loop rail.
+func (m *Manager) recordHandoffMoveStart(repoID string, instance *session.Instance, swap *autoAccountSwap) error {
 	store, err := handoff.DefaultRailsStore()
-	if err == nil {
-		err = store.RecordMove(stableSessionKey(repoID, instance), swap.agent, swap.to, nowFunc())
-	}
 	if err != nil {
-		return &handoffAdmissionError{err: fmt.Errorf("record the automatic move of %q before teardown: %w", instance.Title, err)}
+		return err
 	}
-	swap.counted = true
-	return nil
+	return store.RecordMove(stableSessionKey(repoID, instance), swap.agent, swap.to, nowFunc())
 }
 
 // recordHandoffMoveOutcome writes the rails action for an engine move that

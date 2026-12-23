@@ -1284,12 +1284,8 @@ mode = "shadow"
   stalled row counts toward ambiguity rather than redirecting the report
   to a surviving same-titled session in another project. Reports
   use a fixed template of reason codes and parameters (never pane text) and
-  batch into a digest at most once a minute. A `halted` or `move-failed`
-  row doesn't wait: it goes out as soon as it arrives, through the same
-  guards, and each recipient gets one verdict once in 24 hours, so the
-  engine's half-hourly reannouncement of an unchanged halt doesn't repeat
-  it. When two projects' `report_to` name the same recipient, both
-  projects' rows reach it in one digest. Delivery never delays a tick. By
+  batch into a digest at most once a minute — every row batches; shadow
+  mode has no immediate-delivery path. Delivery never delays a tick. By
   design the digest drops rows that name a resolved recipient — a session
   never reads reports about itself (that loop is how report ping-pong
   starts), so its own wall events reach it only through the event log. A

@@ -26,14 +26,8 @@ func TestHandoffMoveRailsWriters(t *testing.T) {
 	state, err := handoff.DefaultStore()
 	require.NoError(t, err)
 
-	require.NoError(t, m.countHandoffMove(repo, inst, &autoAccountSwap{agent: "codex", to: "work"}))
+	require.NoError(t, m.recordHandoffMoveStart(repo, inst, &autoAccountSwap{agent: "codex", to: "work"}))
 	got, err := rails.Load()
-	require.NoError(t, err)
-	require.Empty(t, got.RecentMoves, "only an engine move is counted")
-	swap := &autoAccountSwap{agent: "codex", to: "work", engine: true}
-	require.NoError(t, m.countHandoffMove(repo, inst, swap))
-	require.True(t, swap.counted)
-	got, err = rails.Load()
 	require.NoError(t, err)
 	require.Len(t, got.RecentMoves, 1)
 	require.Equal(t, key, got.RecentMoves[0].SessionKey)
