@@ -33,7 +33,7 @@ func TestHandoffMoveRailsWriters(t *testing.T) {
 	require.Equal(t, key, got.RecentMoves[0].SessionKey)
 	require.Equal(t, "work", got.RecentMoves[0].Account)
 
-	m.recordHandoffMoveOutcome(repo, inst, fmt.Errorf("admission: %w", &handoffAdmissionError{err: errors.New("busy")}))
+	m.recordHandoffMoveOutcome(repo, inst, fmt.Errorf("admission: %w", &handoffAdmissionError{err: errors.New("busy")}), false)
 	got, err = rails.Load()
 	require.NoError(t, err)
 	require.Empty(t, got.RefusedUntil, "a move that never started records nothing")
@@ -44,7 +44,7 @@ func TestHandoffMoveRailsWriters(t *testing.T) {
 	} {
 		_, err := rails.ClearRefused("")
 		require.NoError(t, err)
-		m.recordHandoffMoveOutcome(repo, inst, moveErr)
+		m.recordHandoffMoveOutcome(repo, inst, moveErr, true)
 		got, err = rails.Load()
 		require.NoError(t, err)
 		require.True(t, got.RefusedUntil[key].After(time.Now().Add(time.Hour)), "%s: backoff %v", name, got.RefusedUntil)
@@ -53,7 +53,12 @@ func TestHandoffMoveRailsWriters(t *testing.T) {
 	require.NoError(t, err)
 	require.Nil(t, halted, "a backoff is not a halt")
 
-	m.recordHandoffMoveOutcome(repo, inst, errors.New("the replacement never became ready"))
+	m.recordHandoffMoveOutcome(repo, inst, errors.New("the session is not blocked on a usage limit"), false)
+	halted, err = state.HaltedAt()
+	require.NoError(t, err)
+	require.Nil(t, halted, "a failure before the move started records nothing")
+
+	m.recordHandoffMoveOutcome(repo, inst, errors.New("the replacement never became ready"), true)
 	halted, err = state.HaltedAt()
 	require.NoError(t, err)
 	require.NotNil(t, halted)

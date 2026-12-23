@@ -68,9 +68,12 @@ func (m *Manager) recordHandoffMoveStart(repoID string, instance *session.Instan
 
 // recordHandoffMoveOutcome writes the rails action for an engine move that
 // did not land: the session's refusal backoff, or the mover halt, under the
-// session's own project policy. A write that fails is logged: the move is
-// already over, and the halt's absence is visible on status.
-func (m *Manager) recordHandoffMoveOutcome(repoID string, instance *session.Instance, moveErr error) {
+// session's own project policy. started says this resume counted the move;
+// a committed swap's recovery keeps its own retry budget (#8498), so it
+// records only the outcomes that fix their action. A write that fails is
+// logged: the move is already over, and the halt's absence is visible on
+// status.
+func (m *Manager) recordHandoffMoveOutcome(repoID string, instance *session.Instance, moveErr error, started bool) {
 	root := instance.GetRepoPath()
 	if root == "" {
 		root = instance.Path
@@ -79,7 +82,7 @@ func (m *Manager) recordHandoffMoveOutcome(repoID string, instance *session.Inst
 	if cfg, err := config.ResolveConfigForIdentityDecisionFromGlobal(root, m.Config()); err == nil && cfg != nil {
 		policy = cfg.AccountHandoff
 	}
-	action, reason := handoff.ClassifyMoveFailure(moveErr, policy.OnFailure)
+	action, reason := handoff.ClassifyMoveFailure(moveErr, policy.OnFailure, started)
 	var err error
 	switch action {
 	case handoff.MoveBackoff:

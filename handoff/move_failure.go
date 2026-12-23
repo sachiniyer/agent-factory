@@ -42,14 +42,19 @@ type MoveOutcome interface {
 // ClassifyMoveFailure is the rails action for an engine move's error: the
 // error's own action when it fixes one (MoveOutcome, found through
 // wrapping), else on_failure's — backoff under "skip", the halt otherwise,
-// "halt" being the default.
-func ClassifyMoveFailure(err error, onFailure string) (MoveAction, string) {
+// "halt" being the default. on_failure applies only once the move started
+// (it was counted): an earlier failure, such as a session no longer at its
+// wall, records nothing.
+func ClassifyMoveFailure(err error, onFailure string, started bool) (MoveAction, string) {
 	if err == nil {
 		return MoveNone, ""
 	}
 	var fixed MoveOutcome
 	if errors.As(err, &fixed) {
 		return fixed.HandoffMoveAction()
+	}
+	if !started {
+		return MoveNone, ""
 	}
 	if onFailure == config.AccountHandoffOnFailureSkip {
 		return MoveBackoff, ""

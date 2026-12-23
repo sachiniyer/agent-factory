@@ -63,6 +63,7 @@ type autoAccountSwap struct {
 	// candidates are the engine's order, and admitHandoffSwap — never the
 	// limit scheduler's admission — admits it.
 	engine      bool
+	counted     bool // an engine move recorded on the switch-loop ledger (recordHandoffMoveStart)
 	alreadySet  bool
 	fallbackDue bool
 	fellBack    bool
@@ -494,6 +495,7 @@ func (m *Manager) commitNewAccountSwapIdentity(
 		if err := m.recordHandoffMoveStart(repoID, instance, admitted); err != nil {
 			return true, nil, &handoffAdmissionError{err: fmt.Errorf("record the automatic move of %q before teardown: %w", requestedTitle, err)}
 		}
+		admitted.counted = true
 	}
 	admitted.fallbackDue = fallbackDue
 	// Update the scheduler-owned opportunity too: the first candidate can be

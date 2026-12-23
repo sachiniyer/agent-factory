@@ -1405,7 +1405,8 @@ af accounts handoff reset quarantine [--path <file-or-account-home>]
   turns are. Any other failed move follows `on_failure`: the halt
   (`move-failed`) under `halt`, a backoff under `skip`. A move that never
   started, because another move was in flight or the session had a VS Code
-  tab, records nothing.
+  tab, records nothing, and so does a failed retry of a move af had already
+  committed, which keeps its own retry budget.
 - **The verbs are daemon calls on every transport.** Local runs use the
   control socket; `--daemon-url`/`AF_DAEMON_URL` targets route over the
   authenticated HTTP API (`POST /v1/HandoffStatus`, `POST /v1/HandoffReset`)

@@ -25,7 +25,7 @@ func TestCarriedLaunchThatCannotBeToldHaltsTheMover(t *testing.T) {
 	err := restored.AbandonCarriedConversationAfterFailedLaunch("work")
 	var unverifiable *CarriedLaunchUnverifiableError
 	require.ErrorAs(t, err, &unverifiable)
-	action, reason := handoff.ClassifyMoveFailure(err, config.AccountHandoffOnFailureSkip)
+	action, reason := handoff.ClassifyMoveFailure(err, config.AccountHandoffOnFailureSkip, false)
 	require.Equal(t, handoff.MoveHalt, action)
 	require.Equal(t, handoff.HaltCarriedLaunchUnverifiable, reason)
 }
