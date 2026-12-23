@@ -1,6 +1,7 @@
 package session
 
 import (
+	"os"
 	"path/filepath"
 	"time"
 
@@ -36,7 +37,7 @@ func (i *Instance) ClaudeTranscriptWall(now time.Time) handoff.TranscriptWall {
 	claim, ok := i.claudeLimitClaimForBanner(now, "", true)
 	switch {
 	case !ok:
-		return unconfirmed(i.claudeNoRefusalReason())
+		return unconfirmed(i.claudeNoRefusalReason(conv.ID + ".jsonl"))
 	case claim.verdict != quota.ClaudeLimitParsed:
 		return unconfirmed("refusal-malformed")
 	case claim.record.SessionID != "" && claim.record.SessionID != conv.ID:
@@ -61,11 +62,13 @@ func (i *Instance) ClaudeTranscriptWall(now time.Time) handoff.TranscriptWall {
 	return out
 }
 
-// claudeNoRefusalReason names why the transcript scan found no refusal: the
-// scan itself answers only "none", and an unreadable store or an untrusted
-// carry must not read as a clean transcript on the shadow row.
-func (i *Instance) claudeNoRefusalReason() string {
-	configDir, _, err := i.ClaudeRunTranscriptDirs()
+// claudeNoRefusalReason names why the transcript scan found no refusal. The
+// scan skips every I/O failure and answers only "none", so an unreadable
+// store, an untrusted carry, or a conversation file that can't be listed or
+// opened must not read as a transcript inspected clean on the shadow row.
+// own is the session's conversation file name.
+func (i *Instance) claudeNoRefusalReason(own string) string {
+	configDir, dirs, err := i.ClaudeRunTranscriptDirs()
 	if err != nil {
 		return "transcript-unreadable"
 	}
@@ -75,6 +78,27 @@ func (i *Instance) claudeNoRefusalReason() string {
 		return "carry-state-unreadable"
 	case configDir != "" && snap.AccountUntrusted(configDir):
 		return "carry-untrusted"
+	}
+	found := false
+	for _, dir := range dirs {
+		transcripts, err := claudeProjectTranscripts(dir)
+		if err != nil {
+			return "transcript-unreadable"
+		}
+		for _, transcript := range transcripts {
+			if transcript.name != own {
+				continue
+			}
+			f, err := os.Open(filepath.Join(dir, own))
+			if err != nil {
+				return "transcript-unreadable"
+			}
+			f.Close()
+			found = true
+		}
+	}
+	if !found {
+		return "no-transcript"
 	}
 	return "no-refusal"
 }

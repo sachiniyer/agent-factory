@@ -82,6 +82,12 @@ func TestClaudeTranscriptWall(t *testing.T) {
 			wantReason: "no-refusal",
 		},
 		{
+			name:       "no transcript file for the conversation",
+			bindOwn:    true,
+			sibling:    [][]byte{claudeTurnRecord(t, refusedAt)},
+			wantReason: "no-transcript",
+		},
+		{
 			name:       "no recorded conversation",
 			bindOwn:    false,
 			own:        [][]byte{refusal(refusedAt, "seven_day", weeklyReset.Unix())},
@@ -135,4 +141,34 @@ func TestClaudeTranscriptWallNotClaude(t *testing.T) {
 	inst := &Instance{Program: "codex"}
 	require.Equal(t, handoff.TranscriptWall{Reason: "not-claude"},
 		inst.ClaudeTranscriptWall(time.Date(2026, 12, 23, 9, 0, 0, 0, time.UTC)))
+}
+
+// A conversation file the scan cannot open is unreadable evidence, never a
+// transcript inspected clean (Codex review on #8694).
+func TestClaudeTranscriptWallUnreadableFile(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root opens a 0o000 file")
+	}
+	now := time.Date(2026, 12, 23, 9, 0, 0, 0, time.UTC)
+	inst := refusalInstance(t, true, [][]byte{claudeLimitRecordWith(t, now.Add(-time.Hour).UTC().Format(time.RFC3339),
+		refusalWeeklyText, "seven_day", now.Add(72*time.Hour).Unix())}, nil)
+	_, dirs, err := inst.ClaudeRunTranscriptDirs()
+	require.NoError(t, err)
+	var path string
+	for _, dir := range dirs {
+		if candidate := filepath.Join(dir, refusalOwnConvID+".jsonl"); fileExists(candidate) {
+			path = candidate
+		}
+	}
+	require.NotEmpty(t, path)
+	require.NoError(t, os.Chmod(path, 0o000))
+	t.Cleanup(func() { _ = os.Chmod(path, 0o600) })
+	got := inst.ClaudeTranscriptWall(now)
+	require.False(t, got.Confirmed)
+	require.Equal(t, "transcript-unreadable", got.Reason)
+}
+
+func fileExists(path string) bool {
+	_, err := os.Stat(path)
+	return err == nil
 }

@@ -1219,7 +1219,7 @@ mode = "shadow"
   can't show yet, so its row reads `transcript-refusal-working`. Otherwise
   the row stays `wall-unconfirmed`.
   Either way `params.transcript` names the verdict (`transcript-refusal`,
-  `no-refusal`, `no-conversation`, `refusal-expired`, `refusal-no-reset`,
+  `no-refusal`, `no-transcript`, `no-conversation`, `refusal-expired`, `refusal-no-reset`,
   `refusal-malformed`, `turn-served`, `transcript-unreadable`,
   `carry-untrusted`, …), and a parsed record adds `limit` and `resets_at`.
 - **`require_carry = true` refuses a move that would start fresh.** Each
