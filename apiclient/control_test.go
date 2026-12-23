@@ -196,6 +196,21 @@ func TestControlRoundTrips(t *testing.T) {
 		}
 	})
 
+	t.Run("HandoffSession surfaces an off-box indeterminate swap's warning alone", func(t *testing.T) {
+		// handoffAccountOffBox's indeterminate arm (#8768): a zero response, so
+		// no swap and no account is asserted, with a committed warning.
+		c := routeServer(t, daemon.AccountAwareHandoffMethod, func([]byte) apiproto.Envelope {
+			return apiproto.Success(daemon.HandoffSessionResponse{
+				OK:              true,
+				MutationOutcome: daemon.MutationOutcome{Code: apiproto.ErrorCodeMutationCommitted, Warning: "the host's account could not be established"},
+			})
+		})
+		_, err := c.HandoffSession(daemon.HandoffSessionRequest{Account: "personal"})
+		if !IsMutationCommitted(err) || !strings.Contains(err.Error(), "could not be established") || strings.Contains(err.Error(), "did not honor") {
+			t.Fatalf("HandoffSession error = %v; want the committed warning alone", err)
+		}
+	})
+
 	t.Run("HandoffSession preserves committed warning with account mismatch", func(t *testing.T) {
 		c := routeServer(t, daemon.AccountAwareHandoffMethod, func([]byte) apiproto.Envelope {
 			return apiproto.Success(daemon.HandoffSessionResponse{

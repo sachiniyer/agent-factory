@@ -4122,6 +4122,13 @@ keep the watch waiting.
 By default prints a concise line on transition; with --json emits the final
 session record. Honors --repo to scope the title lookup to one repository.
 
+If no af daemon answers, watch reads the sessions' on-disk records instead. Those
+hold the last status the daemon wrote, and nothing is observing the sessions, so
+watch never reports idle from them. The single-title form keeps waiting and
+says so once on stderr; when the daemon comes back the watch goes on as usual.
+A lost, dead or archived record still ends it. The fleet form does not report
+idle sessions while it reads from disk.
+
 With NO title (or --all) it watches every session in scope and returns on the
 first stop-state change or disappearance, printing which session and why. It is edge-triggered: the
 first poll establishes a baseline and reports nothing, so a session that was

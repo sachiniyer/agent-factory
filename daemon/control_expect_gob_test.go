@@ -46,6 +46,14 @@ func (legacyCommittedTaskRPC) AddTask(_ AddTaskRequest, _ *AddTaskResponse) erro
 
 type accountIgnoringHandoffRPC struct{}
 
+// offBoxIndeterminateHandoffRPC models the daemon's committed off-box
+// indeterminate swap (#5945): the host's account could not be established, so
+// the daemon asserts NEITHER account (ToAccount stays empty), leaves the row
+// fenced, and reports its own accurate warning as a committed outcome — the
+// exact wire shape a current daemon produces, and the one the client's
+// "older daemon" echo check must not misread.
+type offBoxIndeterminateHandoffRPC struct{}
+
 type unsupportedAccountHandoffRPC struct {
 	handoffCalls int
 }
@@ -66,6 +74,19 @@ func (accountIgnoringHandoffRPC) Ping(_ PingRequest, resp *PingResponse) error {
 
 func (accountIgnoringHandoffRPC) HandoffSessionV2(_ HandoffSessionRequest, resp *HandoffSessionResponse) error {
 	*resp = HandoffSessionResponse{OK: true, From: "claude", To: "codex"}
+	return nil
+}
+
+func (offBoxIndeterminateHandoffRPC) Ping(_ PingRequest, resp *PingResponse) error {
+	resp.OK = true
+	resp.AccountHandoff = true
+	return nil
+}
+
+func (offBoxIndeterminateHandoffRPC) HandoffSessionV2(_ HandoffSessionRequest, resp *HandoffSessionResponse) error {
+	// Mirrors handoffAccountOffBox's indeterminate arm: a zero response (no
+	// ToAccount) whose committed outcome carries the daemon's warning.
+	resp.MutationOutcome.record(&mutationCommittedError{err: errors.New("the host's account could not be established after the swap; the row stays fenced until a daemon restart reconciles the swap or `af sessions kill` removes it")})
 	return nil
 }
 
@@ -176,6 +197,28 @@ func TestControlClientClassifiesIgnoredHandoffAccountAsCommitted(t *testing.T) {
 	require.NotContains(t, err.Error(), "ambient identity")
 	require.True(t, isMutationCommitted(err),
 		"an older daemon already restarted the runtime, so the compatibility mismatch is committed: %T: %v", err, err)
+}
+
+// TestControlClientSurfacesOffBoxIndeterminateSwapWarningAlone pins the
+// committed off-box indeterminate shape (#5945): a current daemon that tried
+// the requested account but could not establish the host's state answers with
+// a committed outcome carrying its accurate warning and NO to_account echo. The
+// client must surface that warning alone — not append the "older daemon did not
+// honor the requested account" mismatch, which is false here (the daemon served
+// HandoffSessionV2 and attempted the account; the outcome is unknown, not
+// refused) and contradicts the daemon's own warning in the same message.
+func TestControlClientSurfacesOffBoxIndeterminateSwapWarningAlone(t *testing.T) {
+	serveControlRPC(t, offBoxIndeterminateHandoffRPC{})
+
+	resp, err := HandoffSession(HandoffSessionRequest{To: "claude", Account: "personal"})
+	require.Error(t, err)
+	require.True(t, isMutationCommitted(err),
+		"a committed off-box indeterminate swap must remain classified committed: %T: %v", err, err)
+	require.Contains(t, err.Error(), "host's account could not be established")
+	require.NotContains(t, err.Error(), "did not honor")
+	require.NotContains(t, err.Error(), "older daemon")
+	require.NotContains(t, err.Error(), "credential identity is unknown")
+	require.Empty(t, resp.ToAccount, "the indeterminate swap asserts neither account")
 }
 
 func TestControlClientRefusesTargetOnlyHandoffBeforeUnsupportedDaemonMutates(t *testing.T) {
