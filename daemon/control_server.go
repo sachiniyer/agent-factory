@@ -588,6 +588,9 @@ func (s *controlServer) createSession(ctx context.Context, req CreateSessionRequ
 		return err
 	}
 	resp.Instance = data.ForClients()
+	if repo, rerr := config.RepoFromPath(req.RepoPath); rerr == nil {
+		resp.BackendNote = createBackendNote(req, repo.WorkspacePath())
+	}
 	return nil
 }
 

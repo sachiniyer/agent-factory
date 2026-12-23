@@ -124,6 +124,14 @@ type ListBackendsResponse struct {
 	// DefaultReason explains a DefaultStatus that is not available, naming the
 	// offending value and the file it is in.
 	DefaultReason string `json:"default_reason,omitempty"`
+	// DefaultSource says why Default is the default (#5571 W10.6): "built-in
+	// default", "this repo's `backend` key", or "default_backend (global config)"
+	// / "default_backend (personal project config)". Every surface shows it beside
+	// the default. Empty from an older daemon, and when there is no default.
+	DefaultSource string `json:"default_source,omitempty"`
+	// DefaultNote is set when the repo's `backend` overrides a default_backend the
+	// user configured: the same note the create returns as backend_note.
+	DefaultNote string `json:"default_note,omitempty"`
 	// Hosts is every host in the operator's global host list, sorted by name, with
 	// whether a create picking it (CreateSessionRequest.Host) would work right now
 	// (W6.3). Absent when no hosts are configured. Reason follows the same rule as
@@ -233,7 +241,12 @@ func (s *controlServer) ListBackends(req ListBackendsRequest, resp *ListBackends
 		callbackReason = s.manager.callbackUnavailableReason()
 	}
 	resp.Backends = backendCatalog(config.SupportedBackends, cfg, cfgErr, workspace, callbackReason)
-	resp.Default, resp.DefaultStatus, resp.DefaultReason = defaultFor(resp.Backends, cfg, cfgErr, workspace)
+	var choice session.BackendChoice
+	choice, resp.DefaultStatus, resp.DefaultReason = defaultFor(resp.Backends, cfg, cfgErr, workspace)
+	resp.Default = string(choice.Kind)
+	if resp.Default != "" {
+		resp.DefaultSource, resp.DefaultNote = choice.Source, choice.Note
+	}
 	// default_host and the host list are both global-only, so they survive a
 	// broken repo layer. Load the global config once for both halves: when the
 	// repo layer is unreadable we still report each listed host as unknown
@@ -384,8 +397,9 @@ func backendLabel(kind session.BackendKind, cfg *config.ResolvedConfig) string {
 // invalid `backend` value makes a create fail; a catalog that answered "local"
 // there would tell a user with a broken config that everything is normal, and
 // their sessions would land on a backend they never chose.
-func defaultFor(backends []BackendOption, cfg *config.ResolvedConfig, cfgErr error, repoRoot string) (string, BackendAvailability, string) {
-	kind, kerr := session.BackendKindFor(session.InstanceOptions{}, repoRoot)
+func defaultFor(backends []BackendOption, cfg *config.ResolvedConfig, cfgErr error, repoRoot string) (session.BackendChoice, BackendAvailability, string) {
+	choice, kerr := session.ResolveBackendChoice(session.InstanceOptions{}, repoRoot)
+	kind := choice.Kind
 	// BackendKindFor re-reads the project config independently of the daemon's own
 	// resolve (cfgErr). After #7078 that re-read can fail transiently — every git
 	// probe unanswered under load — and return a wrapped *ProjectConfigUnknownError
@@ -398,7 +412,13 @@ func defaultFor(backends []BackendOption, cfg *config.ResolvedConfig, cfgErr err
 	// performed over the launch/configure callers but missed this read-only catalog.
 	var unknown *session.ProjectConfigUnknownError
 	if errors.As(kerr, &unknown) {
-		return "", BackendUnknown, kerr.Error()
+		return session.BackendChoice{}, BackendUnknown, kerr.Error()
+	}
+	if errors.Is(kerr, session.ErrDefaultBackendUnusable) {
+		// default_backend names a backend this project cannot use, so a create
+		// with no explicit backend fails naming that key rather than running
+		// locally. The reason is the create's own refusal.
+		return session.BackendChoice{}, BackendUnavailable, kerr.Error()
 	}
 	if kerr != nil && cfgErr != nil {
 		// The repo's config exists but could not be resolved, so a create with no
@@ -406,7 +426,7 @@ func defaultFor(backends []BackendOption, cfg *config.ResolvedConfig, cfgErr err
 		// "unavailable" (a checked precondition that failed) but "could not be
 		// evaluated", like the per-backend rows, and the user can still choose a
 		// backend explicitly (local reads no repo config) while they fix the file.
-		return "", BackendUnknown, kerr.Error()
+		return session.BackendChoice{}, BackendUnknown, kerr.Error()
 	}
 	if kerr != nil {
 		// Reached only when the config LOADED and named a backend we do not
@@ -418,18 +438,18 @@ func defaultFor(backends []BackendOption, cfg *config.ResolvedConfig, cfgErr err
 		}
 		// "or pick a backend above" assumed a rendered list above the reader; see the
 		// note on the unknown-status reason. Name the ACTION both surfaces have.
-		return "", BackendUnavailable, fmt.Sprintf("this repo's %s sets backend = %q, which is not a known backend (valid: %s). A session created here fails rather than falling back to local — fix that key, or choose a backend explicitly for this session.", config.InRepoConfigFileName(repoRoot), raw, config.SupportedBackendsString())
+		return session.BackendChoice{}, BackendUnavailable, fmt.Sprintf("this repo's %s sets backend = %q, which is not a known backend (valid: %s). A session created here fails rather than falling back to local — fix that key, or choose a backend explicitly for this session.", config.InRepoConfigFileName(repoRoot), raw, config.SupportedBackendsString())
 	}
 
 	// The default's usability IS the resolved backend's usability; reuse the answer
 	// already computed for it rather than re-deriving one that could disagree.
 	for _, opt := range backends {
 		if opt.Name == string(kind) {
-			return string(kind), opt.Status, opt.Reason
+			return choice, opt.Status, opt.Reason
 		}
 	}
 	// A registered backend missing from the catalog would be an enum/registry drift
 	// the session package's guard test exists to prevent; say so rather than
 	// claiming it is fine.
-	return string(kind), BackendUnknown, fmt.Sprintf("this repo defaults to backend=%s, which is not in the supported list (%s)", kind, config.SupportedBackendsString())
+	return choice, BackendUnknown, fmt.Sprintf("this repo defaults to backend=%s, which is not in the supported list (%s)", kind, config.SupportedBackendsString())
 }
