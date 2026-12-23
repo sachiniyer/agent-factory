@@ -129,3 +129,31 @@ func TestExplicitTaskMailToAnUnreadableTargetIsRefused(t *testing.T) {
 	write.Deliver = task.DeliverPrompt
 	assert.NoError(t, f.mgr.validateEnabledTaskTarget(write), "prompt needs no callback")
 }
+
+// TestResolveTaskDelivery_StoredProgramWithFlags: a long-lived session's
+// stored program often carries flags (claude --resume <id> --model x). Its
+// agent is still provable, so it is mailed. An override applies only to a bare
+// enum, exactly as the launch resolves it (config.ResolveProgram), so
+// program_overrides.claude does not re-point a flagged claude command.
+func TestResolveTaskDelivery_StoredProgramWithFlags(t *testing.T) {
+	useRealDeliveryDefault(t)
+	f := newMailFixture(t)
+	f.mkAgentSession(t, "resumed-claude", "claude --resume 0b1c2d --model opus")
+	f.mkAgentSession(t, "resumed-codex", "codex resume 019a --model gpt-5")
+	f.mkAgentSession(t, "flagged-gemini", "gemini --model pro")
+	req := func(title string) DeliverPromptRequest {
+		r := f.mailReq(title, "p")
+		r.Deliver = ""
+		return r
+	}
+	assert.Equal(t, "claude", launchAgent(f.repoPath, "claude --resume 0b1c2d --model opus"))
+	assert.Equal(t, task.DeliverMail, f.mgr.resolveTaskDelivery(f.repoA, f.repoPath, req("resumed-claude"), true))
+	assert.Equal(t, task.DeliverMail, f.mgr.resolveTaskDelivery(f.repoA, f.repoPath, req("resumed-codex"), true))
+	assert.Equal(t, task.DeliverPrompt, f.mgr.resolveTaskDelivery(f.repoA, f.repoPath, req("flagged-gemini"), true))
+
+	cfg := config.DefaultConfig()
+	cfg.ProgramOverrides = map[string]string{"claude": "gemini"}
+	require.NoError(t, config.SaveConfig(cfg))
+	assert.Equal(t, task.DeliverMail, f.mgr.resolveTaskDelivery(f.repoA, f.repoPath, req("resumed-claude"), true),
+		"a flagged command launches as stored; the claude override names the bare enum only")
+}
