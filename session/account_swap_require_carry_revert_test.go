@@ -281,3 +281,129 @@ func TestRequireCarryLaunchThatDidNoWorkGoesBackAcrossARestart(t *testing.T) {
 	var required *CarryRequiredError
 	require.ErrorAs(t, err, &required)
 }
+
+// requireCarryCommitted is a session on "old" that a require_carry swap
+// carried into "work" and committed, whose carried launch started. It returns
+// the carried copy's path in the target home.
+func requireCarryCommitted(t *testing.T, agent string) (*Instance, string) {
+	t.Helper()
+	var inst *Instance
+	if agent == tmux.ProgramCodex {
+		inst, _ = requireCarryInstance(t)
+	} else {
+		carryAmbientProviderHomes(t)
+		inst, _ = carrySwapInstance(t, agent)
+		source := registerAccount(t, agent, "old")
+		inst.Account, inst.accountAutoSelected = "old", true
+		recordOutgoingConversation(t, inst, agent, carryTestID)
+		writeCarryFile(t, source, claudeTranscriptRel(inst.GetWorktreePath(), carryTestID), "{}\n")
+	}
+	require.NoError(t, inst.ValidateAccountSwapRequiringCarry("work", false))
+	require.NoError(t, inst.CarryAccountSwapConversation())
+	copyPath := inst.accountSwapLaunch.carry.carriedTranscriptPath()
+	_, err := inst.SelectAccountAutomatically("old", "work")
+	require.NoError(t, err)
+	inst.markCarriedLaunchStarted("work")
+	require.FileExists(t, copyPath)
+	return inst, copyPath
+}
+
+func appendRecords(t *testing.T, path string, records ...string) {
+	t.Helper()
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0)
+	require.NoError(t, err)
+	for _, r := range records {
+		_, err = f.WriteString(r + "\n")
+		require.NoError(t, err)
+	}
+	require.NoError(t, f.Close())
+}
+
+// "Did work" means the agent's own records past the carried prefix, not bytes
+// (#8714 review): headers, settings, token counts, a usage-limit refusal and
+// af's notice with no reply go back to the old account; one agent record, or a
+// record af does not know or cannot read, keeps the swap where the turns are.
+func TestRequireCarryDidWorkCountsAgentRecordsNotBytes(t *testing.T) {
+	const notice = "[Agent Factory] This session switched accounts. Continue the same task."
+	cases := map[string]map[string]struct {
+		records []string
+		keeps   bool
+	}{
+		tmux.ProgramClaude: {
+			"header only": {records: []string{
+				`{"type":"summary","summary":"Resumed","leafUuid":"u1"}`,
+				`{"type":"system","content":"resumed","timestamp":"2026-12-23T03:00:00Z"}`}},
+			"notice without a reply": {records: []string{
+				`{"type":"user","timestamp":"2026-12-23T03:00:00Z","message":{"role":"user","content":"` + notice + `"}}`}},
+			"usage-limit refusal": {records: []string{
+				`{"type":"user","timestamp":"2026-12-23T03:00:00Z","message":{"role":"user","content":"` + notice + `"}}`,
+				`{"type":"assistant","timestamp":"2026-12-23T03:00:01Z","apiError":"usage_limit_reached","isApiErrorMessage":true,"apiErrorParams":{"rate_limit_info":{"resetsAt":1798000000}},"message":{"role":"assistant","model":"<synthetic>","content":[{"type":"text","text":"limit reached"}]}}`}},
+			"one assistant record": {keeps: true, records: []string{
+				`{"type":"user","timestamp":"2026-12-23T03:00:00Z","message":{"role":"user","content":"` + notice + `"}}`,
+				`{"type":"assistant","timestamp":"2026-12-23T03:00:05Z","message":{"role":"assistant","model":"claude-opus-5-5","content":[]}}`}},
+			"unknown record":    {keeps: true, records: []string{`{"type":"mystery","timestamp":"2026-12-23T03:00:00Z"}`}},
+			"unreadable record": {keeps: true, records: []string{`not json`}},
+		},
+		tmux.ProgramCodex: {
+			"header only": {records: []string{
+				`{"timestamp":"2026-12-23T03:00:00Z","type":"session_meta","payload":{"id":"` + carryTestID + `"}}`,
+				`{"timestamp":"2026-12-23T03:00:00Z","type":"turn_context","payload":{"model":"gpt-5.5","approval_policy":"never"}}`,
+				`{"timestamp":"2026-12-23T03:00:00Z","type":"event_msg","payload":{"type":"token_count","info":null}}`}},
+			"notice without a reply": {records: []string{
+				`{"timestamp":"2026-12-23T03:00:00Z","type":"event_msg","payload":{"type":"user_message","message":"` + notice + `"}}`,
+				`{"timestamp":"2026-12-23T03:00:00Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"` + notice + `"}]}}`}},
+			"one assistant record": {keeps: true, records: []string{
+				`{"timestamp":"2026-12-23T03:00:05Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[]}}`}},
+			"one tool call": {keeps: true, records: []string{
+				`{"timestamp":"2026-12-23T03:00:05Z","type":"response_item","payload":{"type":"function_call","name":"shell","arguments":"{}"}}`}},
+			"unknown record": {keeps: true, records: []string{`{"timestamp":"2026-12-23T03:00:00Z","type":"mystery","payload":{}}`}},
+		},
+	}
+	for agent, byName := range cases {
+		for name, tc := range byName {
+			t.Run(agent+"/"+name, func(t *testing.T) {
+				inst, copyPath := requireCarryCommitted(t, agent)
+				appendRecords(t, copyPath, tc.records...)
+				err := inst.AbandonCarriedConversationAfterFailedLaunch("work")
+				var grew *CarriedConversationGrewError
+				var required *CarryRequiredError
+				if tc.keeps {
+					require.ErrorAs(t, err, &grew, "the turns stay where they are")
+					require.False(t, errors.As(err, &required))
+				} else {
+					require.ErrorAs(t, err, &required, "nothing the source lacks: go back")
+					require.False(t, errors.As(err, &grew))
+				}
+			})
+		}
+	}
+}
+
+// A Codex fork gets the same test: a paginated fork's rollout holds only what
+// came after the fork point, so a fork with no agent record has nothing to
+// lose, and one agent record keeps it.
+func TestRequireCarryForkWithoutAgentRecordsGoesBack(t *testing.T) {
+	for _, keeps := range []bool{false, true} {
+		t.Run(map[bool]string{false: "header only", true: "one assistant record"}[keeps], func(t *testing.T) {
+			inst, copyPath := requireCarryCommitted(t, tmux.ProgramCodex)
+			forkPath := filepath.Join(filepath.Dir(copyPath), filepath.Base(codexRolloutRel(carryOtherThreadID)))
+			require.NoError(t, os.WriteFile(forkPath,
+				[]byte(codexForkRollout(inst.GetWorktreePath(), carryOtherThreadID, carryTestID, true)), 0o600))
+			if keeps {
+				appendRecords(t, forkPath, `{"timestamp":"2026-12-23T03:00:05Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[]}}`)
+			}
+			inst.mu.Lock()
+			inst.pendingAccountSwap.CarriedConversationID = carryOtherThreadID // capture followed the fork
+			inst.mu.Unlock()
+
+			err := inst.AbandonCarriedConversationAfterFailedLaunch("work")
+			var grew *CarriedConversationGrewError
+			if keeps {
+				require.ErrorAs(t, err, &grew)
+			} else {
+				var required *CarryRequiredError
+				require.ErrorAs(t, err, &required)
+			}
+		})
+	}
+}

@@ -98,32 +98,30 @@ func (i *Instance) RevertRequiredCarry() (bool, error) {
 
 // CarriedConversationGrewError is AbandonCarriedConversationAfterFailedLaunch's
 // answer for a require_carry swap whose carried launch did work on the new
-// account before its runtime was lost (#8714 review): the target's copy has
-// grown past the carried prefix, so the source conversation lacks those turns
-// and going back would lose them. The swap stays committed and resumes that
-// conversation on the new account by exact id; the launch plan is already
-// recorded.
-type CarriedConversationGrewError struct{ ID, Account string }
+// account before its runtime was lost (#8714 review): the records past the
+// carried prefix include the agent's own, so the source conversation lacks
+// those turns and going back would lose them. The swap stays committed and
+// resumes that conversation on the new account by exact id. Why says what
+// counted as work (carriedTailWork).
+type CarriedConversationGrewError struct{ ID, Account, Why string }
 
 func (e *CarriedConversationGrewError) Error() string {
-	return fmt.Sprintf("carried conversation %s already did work under account %q, so it resumes there", e.ID, e.Account)
+	return fmt.Sprintf("carried conversation %s did work under account %q (%s), so it resumes there", e.ID, e.Account, e.Why)
 }
 
 // requiredCarryAbandonVerdict decides what a require_carry swap whose carried
-// launch started and whose runtime is gone does next, from whether the
-// target's copy grew past the prefix af carried into it: not grown — nothing
-// ran there that the source lacks — is require_carry's refusal, and the caller
-// goes back to the origin; grown is *CarriedConversationGrewError; anything af
-// cannot tell is a plain error, and the caller launches nothing.
+// launch started and whose runtime is gone does next, from what the agent
+// recorded past the prefix af carried: nothing that is work — no copy at all,
+// a copy that did not grow, or only headers, settings and af's own notice —
+// is require_carry's refusal, and the caller goes back to the origin; work, or
+// a record af cannot place, is *CarriedConversationGrewError; a prefix af holds
+// no record of is a plain error, and the caller launches nothing.
 func (i *Instance) requiredCarryAbandonVerdict(account, carriedID string, origin *AccountSwapOrigin) error {
 	cannotTell := func(why string) error {
 		return fmt.Errorf("account swap for %q launched carried conversation %s under account %q and lost its runtime, and af cannot tell whether it did work there (%s), so it launches nothing — neither resuming it there nor going back to the conversation it left; inspect the session before restoring it",
 			i.Title, carriedID, account, why)
 	}
-	if carriedID != origin.Conversation.ID {
-		// Capture followed a fork: the replacement wrote a thread of its own.
-		return &CarriedConversationGrewError{ID: carriedID, Account: account}
-	}
+	notWork := &CarryRequiredError{Reason: abandonedCarryReason}
 	if err := i.validateAccountSwapPlan(account, "", false, false, false, true, "", false); err != nil {
 		return cannotTell(err.Error())
 	}
@@ -132,8 +130,7 @@ func (i *Instance) requiredCarryAbandonVerdict(account, carriedID string, origin
 	i.mu.RUnlock()
 	if plan.carry == nil {
 		if plan.carryFallback == carryTranscriptMissingReason || plan.carryFallback == carryRolloutMissingReason {
-			// No copy in either home: nothing ran there to lose.
-			return &CarryRequiredError{Reason: abandonedCarryReason}
+			return notWork // no copy in either home: nothing ran there to lose
 		}
 		return cannotTell(plan.carryFallback)
 	}
@@ -143,23 +140,34 @@ func (i *Instance) requiredCarryAbandonVerdict(account, carriedID string, origin
 	}
 	info, err := os.Stat(path)
 	if errors.Is(err, fs.ErrNotExist) {
-		return &CarryRequiredError{Reason: abandonedCarryReason}
+		return notWork
 	} else if err != nil {
 		return cannotTell(err.Error())
 	}
-	instances := filepath.Join(plan.carry.dstRoot.base, "instances")
-	statePath := filepath.Join(instances, handoff.StateFileName)
-	snap, stateErr, railsErr := handoff.LoadSnapshot(handoff.NewStore(statePath),
-		handoff.NewRailsStore(filepath.Join(instances, handoff.RailsFileName), statePath))
-	if err := errors.Join(stateErr, railsErr); err != nil {
-		return cannotTell(err.Error())
+	var offset int64
+	if carriedID != origin.Conversation.ID {
+		// Capture followed a Codex fork. A paginated fork's rollout holds only
+		// what came after the fork point; a fork written whole also holds the
+		// parent's turns, and af cannot tell where the fork begins.
+		if based, err := codexRolloutHistoryBase(path); err != nil || !based {
+			return &CarriedConversationGrewError{ID: carriedID, Account: account, Why: "it forked, and af cannot place the fork point"}
+		}
+	} else {
+		instances := filepath.Join(plan.carry.dstRoot.base, "instances")
+		statePath := filepath.Join(instances, handoff.StateFileName)
+		snap, stateErr, railsErr := handoff.LoadSnapshot(handoff.NewStore(statePath),
+			handoff.NewRailsStore(filepath.Join(instances, handoff.RailsFileName), statePath))
+		if err := errors.Join(stateErr, railsErr); err != nil {
+			return cannotTell(err.Error())
+		}
+		boundary, recorded := snap.CarriedBoundary(path)
+		if !recorded || boundary == math.MaxInt64 || info.Size() < boundary {
+			return cannotTell("the carried prefix of " + path + " is not on record")
+		}
+		offset = boundary
 	}
-	boundary, recorded := snap.CarriedBoundary(path)
-	switch {
-	case !recorded || boundary == math.MaxInt64 || info.Size() < boundary:
-		return cannotTell("the carried prefix of " + path + " is not on record")
-	case info.Size() > boundary:
-		return &CarriedConversationGrewError{ID: carriedID, Account: account}
+	if why := carriedTailWork(plan.carry.agent, path, offset); why != "" {
+		return &CarriedConversationGrewError{ID: carriedID, Account: account, Why: why}
 	}
-	return &CarryRequiredError{Reason: abandonedCarryReason}
+	return notWork
 }
