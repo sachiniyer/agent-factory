@@ -213,8 +213,17 @@ func (m *Manager) armUnreachableSend(repoID string, instance *session.Instance, 
 	key := stableSessionKey(repoID, instance)
 	m.pausedMu.Lock()
 	defer m.pausedMu.Unlock()
-	if prev := m.unreachableSends[key]; prev != nil && prev.attemptedAt.After(attemptedAt) {
-		return // a newer send already owns the record
+	if prev := m.unreachableSends[key]; prev != nil {
+		if prev.attemptedAt.After(attemptedAt) {
+			return // a newer send already owns the record
+		}
+		if prev.attemptedAt.Equal(attemptedAt) && !prev.firstAt.IsZero() {
+			// Rebuilt from the marker and already observing the reconnect:
+			// its window and evidence stand, or a later turn could read as
+			// this send's in a fresh one. Add only what the live arm knows.
+			prev.repoID, prev.answered, prev.dispatchID = repoID, answered, dispatchID
+			return
+		}
 	}
 	if m.unreachableSends == nil {
 		m.unreachableSends = map[string]*unreachableSend{}

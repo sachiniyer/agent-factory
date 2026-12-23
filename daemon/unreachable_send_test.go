@@ -460,3 +460,23 @@ func TestOnlyAnAwaitingRecordReArms(t *testing.T) {
 	assert.False(t, fx.m.unreachableSendPending(key, inst))
 	assert.False(t, fx.unreachableSendArmed(inst))
 }
+
+// Codex on #8677: the poll can re-arm from the marker and observe the first
+// reconnected frame before the live arm runs. The live arm must keep that
+// entry's evidence window, or a turn after the window could read as this send's.
+func TestLiveArmKeepsTheWindowOfAnAlreadyObservingRebuild(t *testing.T) {
+	fx := newHostWakeFixture(t)
+	inst, _ := fx.track(t, "raced")
+	at := unprovenSendTo(t, inst, session.PromptSentUnverified)
+	require.True(t, inst.NoteRecordedPromptUnproven(at, unreachableSendAwaitingNote))
+
+	assert.True(t, fx.feedReconnected(inst, at, 30*time.Second, reverifyIdleRow()), "rebuilt, observing, marker dropped")
+	fx.m.armUnreachableSend(fx.repoID, inst, nil, at, true, "")
+
+	past := 30*time.Second + sendReverifyWindow + time.Second
+	fx.feedReconnected(inst, at, past, reverifyBusyRow("5s"))
+	fx.feedReconnected(inst, at, past+time.Second, reverifyBusyRow("6s"))
+	_, status := inst.LastPromptDelivery()
+	assert.Equal(t, session.PromptSentUnverified, status, "a turn past the first window is not this send's")
+	assert.Equal(t, unreachableSendUnprovenNote, inst.LastPromptDeliveryNote())
+}
