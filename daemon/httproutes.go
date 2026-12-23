@@ -291,7 +291,7 @@ var httpRoutes = []HTTPRoute{
 		Method:         http.MethodPost,
 		sandboxAllowed: true,
 		Path:           "/v1/HandoffSession",
-		Description:    "Continue a session in place under a different agent (to), another account for the same agent (account), or both (to and account). Keep its worktree and branch, and deliver a mission brief with the goal and existing work to the replacement conversation. Omit to to keep the current agent.",
+		Description:    "Continue a session in place under a different agent (to), another account for the same agent (account), or both (to and account). Keep its worktree and branch, and deliver a mission brief with the goal and existing work to the replacement conversation. Omit to to keep the current agent. A request that sets backend is refused here: a backend move has its own version-bound route.",
 		requestType:    reflect.TypeOf(HandoffSessionRequest{}),
 		handler:        func(cs *controlServer) http.HandlerFunc { return rpcHandlerCtx(cs.handoffSessionScoped) },
 	},
@@ -783,13 +783,6 @@ var internalHTTPRoutes = []HTTPRoute{
 		Description:    "Version-bound account-aware transport for HandoffSession.",
 		requestType:    reflect.TypeOf(HandoffSessionRequest{}),
 		handler:        func(cs *controlServer) http.HandlerFunc { return rpcHandlerCtx(cs.handoffSessionScoped) },
-	},
-	{
-		Method:      http.MethodPost,
-		Path:        "/v1/" + BackendMoveHandoffMethod,
-		Description: "Version-bound transport for a backend move (HandoffSession with backend). Not served to sandbox callers.",
-		requestType: reflect.TypeOf(HandoffSessionRequest{}),
-		handler:     func(cs *controlServer) http.HandlerFunc { return rpcHandler(cs.HandoffSessionBackend) },
 	},
 	{
 		Method:      http.MethodPost,

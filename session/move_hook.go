@@ -37,14 +37,21 @@ type MoveSandbox struct {
 	res      ProvisionResult
 	shell    sandboxShell
 	worktree string
+	creds    SandboxCredentials
 }
 
-// Reap removes the sandbox and anything running in it through delete_cmd.
+// Reap removes the sandbox and anything running in it through delete_cmd, and
+// once that is confirmed revokes the callback credential minted for it.
 func (m *MoveSandbox) Reap() error {
-	if m.res.Teardown == nil {
-		return nil
+	if m.res.Teardown != nil {
+		if err := m.res.Teardown(); err != nil {
+			return err
+		}
 	}
-	return m.res.Teardown()
+	if m.creds != nil {
+		m.creds.Revoke()
+	}
+	return nil
 }
 
 // Cleanup is the provisioned sandbox's full cleanup identity — what the record
@@ -131,10 +138,10 @@ func (i *Instance) ProvisionMoveSandbox(mp MoveProvision) (*MoveSandbox, error) 
 	}
 	hb, ok := res.Backend.(*HookBackend)
 	if !ok || hb.sandbox == nil {
-		ms := &MoveSandbox{res: res}
+		ms := &MoveSandbox{res: res, creds: creds}
 		return nil, errors.Join(fmt.Errorf("the hook runtime did not provision through provision_cmd"), ms.Reap())
 	}
-	return &MoveSandbox{res: res, shell: hb.sandbox, worktree: hb.sandbox.sessionDir + "/" + moveWorktreeSubdir}, nil
+	return &MoveSandbox{res: res, shell: hb.sandbox, worktree: hb.sandbox.sessionDir + "/" + moveWorktreeSubdir, creds: creds}, nil
 }
 
 // MoveAccountRefusal is why an account-scoped session in repoRoot cannot move to

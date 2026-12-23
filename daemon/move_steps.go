@@ -156,6 +156,8 @@ func (st *hookMoveSteps) ResumeSource(context.Context, move.Session) error {
 		if err := st.swap(st.dest, st.source); err != nil {
 			return err
 		}
+		// Only its attach resources: the sandbox itself is already reaped.
+		_ = st.dest.CloseAttachOnly()
 		st.dest = nil
 	}
 	st.rec.Phase = move.PhaseStopping
@@ -231,6 +233,8 @@ func (st *hookMoveSteps) ReleaseSource(_ context.Context, s move.Session) error 
 	if st.rec.Source.Worktree == nil {
 		return nil
 	}
+	// The source instance no longer owns the row; its agent is already stopped.
+	_ = st.source.CloseAttachOnly()
 	path, err := session.ReleaseMovedWorktree(*st.rec.Source.Worktree, s.Title, s.ID)
 	st.leftBehind = path
 	if err != nil {

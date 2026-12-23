@@ -4,6 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
+	"os"
+	"reflect"
 	"strings"
 	"time"
 
@@ -25,6 +28,22 @@ const moveConversationReason = "carrying the conversation to a sandbox is not im
 
 // moveBackendTargets maps a --backend value to the row's backend type.
 var moveBackendTargets = map[string]string{"hook": "remote"}
+
+// The backend move's HTTP route, for a remote CLI: internal (the transport of
+// HandoffSession with backend, like HandoffSessionV2's) and not sandbox-allowed.
+// Registered from here, as a package variable that initializes after
+// internalHTTPRoutes and before httproutes.go's init derives every route's
+// fields, so the route lives beside its handler.
+var _ = func() bool {
+	internalHTTPRoutes = append(internalHTTPRoutes, HTTPRoute{
+		Method:      http.MethodPost,
+		Path:        "/v1/" + BackendMoveHandoffMethod,
+		Description: "Version-bound transport for a backend move (HandoffSession with backend). Not served to sandbox callers.",
+		requestType: reflect.TypeOf(HandoffSessionRequest{}),
+		handler:     func(cs *controlServer) http.HandlerFunc { return rpcHandler(cs.HandoffSessionBackend) },
+	})
+	return true
+}()
 
 // HandoffSessionBackend serves BackendMoveHandoffMethod.
 func (s *controlServer) HandoffSessionBackend(req HandoffSessionRequest, resp *HandoffSessionResponse) error {
@@ -105,6 +124,7 @@ func (m *Manager) MoveSessionBackend(req HandoffSessionRequest) (HandoffSessionR
 		return HandoffSessionResponse{}, err
 	}
 	outcome, runErr := move.Run(context.Background(), st, ms, move.Host{Name: "hook sandbox"}, move.Options{TempDir: tmp})
+	_ = os.Remove(tmp) // empty once the snapshot's bundle is cleaned up
 	agent := instance.CurrentAgentName()
 	resp := HandoffSessionResponse{
 		From: agent, To: agent, FromBackend: "local", ToBackend: target,
@@ -123,6 +143,14 @@ func (m *Manager) MoveSessionBackend(req HandoffSessionRequest) (HandoffSessionR
 		return resp, nil
 	case move.Held:
 		m.warn().Printf("move: session %q held: %v", title, runErr)
+		if cur := st.current(); cur.Move() != nil {
+			rec := cur.Move()
+			rec.Held = true
+			cur.SetMove(rec)
+			if err := st.persist(cur); err != nil {
+				m.warn().Printf("move: session %q: recording the hold failed: %v", title, err)
+			}
+		}
 		return HandoffSessionResponse{}, &mutationCommittedError{err: fmt.Errorf("move rollback pending: no agent runs for %q until the sandbox is confirmed gone; `af sessions kill` still works: %w", title, runErr)}
 	default:
 		return HandoffSessionResponse{}, fmt.Errorf("session %q was not moved and runs where it was: %w", title, runErr)
