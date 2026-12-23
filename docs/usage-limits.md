@@ -1014,9 +1014,9 @@ limit_retry_interval = "30m"   # fallback cadence when a banner states no reset 
   pane before committing the new identity, then restores the agent and shell
   panes with the selected account environment. If the agent's pane is already
   gone, af goes on only once no process is left working inside the worktree;
-  if one is, or af cannot tell, automatic resume stops and the session reads
-  as startup unconfirmed. Stop what is left in the worktree, then run
-  `af sessions retry-limit <title>`. A claude or codex agent keeps
+  if one is, or af cannot tell, three attempts in a row, automatic resume
+  stops and the session reads as startup unconfirmed. Stop what is left in
+  the worktree, then run `af sessions retry-limit --repo <repo> <title>`. A claude or codex agent keeps
   its conversation: af copies the transcript into the new account's home before
   committing the new identity, and the replacement resumes it. The copy stays in
   the new account's home, and the provider replays that history under the new

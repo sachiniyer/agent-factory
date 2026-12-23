@@ -40,9 +40,9 @@ func occupyWorktree(t *testing.T, dir string) int {
 // #8567: a committed swap parked at its limit whose agent pane af already tore
 // down. Every retry's stop closes that pane blind; with a markerless process
 // still in the worktree it cannot prove nothing is writing. The scheduler
-// must stop at the first such refusal — fenced, persisted, and saying what to
-// do — instead of retrying at the backoff cap forever, and must never launch a
-// second agent beside the occupant.
+// must stop after a bounded run of such refusals — fenced, persisted, and
+// saying what to do — instead of retrying at the backoff cap forever, and must
+// never launch a second agent beside the occupant.
 func TestResumeLimitedSessions_GonePaneWithOccupiedWorktreeStopsRetrying(t *testing.T) {
 	advance := withFrozenClock(t)
 	m, repo, inst, _ := pendingSwapReadyFixture(t, false)
@@ -76,21 +76,39 @@ func TestResumeLimitedSessions_GonePaneWithOccupiedWorktreeStopsRetrying(t *test
 	occupyWorktree(t, inst.GetWorktreePath())
 	warn := captureWarnings(t)
 
+	// One reading is not proof: the occupant may exit, the table may be
+	// briefly unreadable. Below the budget the scheduler backs off as usual.
+	for i := 1; i < limitResumeBlindRefusalBudget; i++ {
+		m.ResumeLimitedSessions()
+		require.False(t, inst.StartupStateUnknown(), "refusal %d of %d must not fence yet", i, limitResumeBlindRefusalBudget)
+		require.Contains(t, warn.String(), "backing off")
+		advance(limitResumeBackoffMax)
+	}
 	m.ResumeLimitedSessions()
 
-	require.True(t, inst.StartupStateUnknown(), "a blind stop that cannot be cleared must fence the row")
+	require.True(t, inst.StartupStateUnknown(), "consecutive blind refusals at the budget must fence the row")
 	require.False(t, accountSwapScheduledResumeEligible(inst), "the fence takes the row off the scheduler")
 	_, _, pending = inst.PendingAccountSwap()
 	require.True(t, pending, "the committed swap stays owed for the explicit retry")
 	require.True(t, persistedInstanceByTitle(t, repo, inst.Title).StartupStateUnknown, "the stop survives a restart")
 	logged := warn.String()
-	require.Contains(t, logged, "stopped")
+	require.Contains(t, logged, "stopped after 3 attempts in a row")
 	require.Contains(t, logged, inst.GetWorktreePath())
-	require.Contains(t, logged, "retry-limit")
-	require.NotContains(t, logged, "backing off")
+	require.Contains(t, logged, "af sessions retry-limit --repo ", "the suggested command must carry its project")
 
 	advance(time.Hour)
 	before := strings.Count(warn.String(), "auto-resume")
 	m.ResumeLimitedSessions()
 	require.Equal(t, before, strings.Count(warn.String(), "auto-resume"), "a fenced row is not retried")
+}
+
+// Only CONSECUTIVE blind refusals count toward the fence: any other outcome
+// in between starts the count over (#8567 review).
+func TestLimitResumeBlindRefusalsResetOnAnotherOutcome(t *testing.T) {
+	m := &Manager{}
+	st := &limitResumeState{}
+	require.Equal(t, 1, m.limitResumeBlindRefused(st, true))
+	require.Equal(t, 2, m.limitResumeBlindRefused(st, true))
+	require.Equal(t, 0, m.limitResumeBlindRefused(st, false))
+	require.Equal(t, 1, m.limitResumeBlindRefused(st, true))
 }
