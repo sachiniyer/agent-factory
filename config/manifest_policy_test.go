@@ -239,7 +239,7 @@ func expectedPrecedence(entry ManifestEntry) []ConfigSource {
 		// Global-only precedence while Sources still admits the personal layer
 		// for storage — see manifestDeferredSources (#4539).
 		return precedenceGlobal
-	case "on_archive_command", "root_agent", "default_accounts", "limit_account_candidates", "account_handoff", "hook_credentials":
+	case "on_archive_command", "default_backend", "root_agent", "default_accounts", "limit_account_candidates", "account_handoff", "hook_credentials":
 		return precedenceGlobalPersonal
 	default:
 		if entry.Sources == sourceGlobalOnly {
