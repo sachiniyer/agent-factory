@@ -236,6 +236,11 @@ func (m *Manager) wakeUnreachableHost(repoID string, inst *session.Instance) {
 // for good. Hook rows and ssh/sandbox rows (#5571 W1.6) alike; an ssh/sandbox
 // row shows cause, the reattach's error, as ssh said it.
 func (m *Manager) oweHostReconnect(repoID string, inst *session.Instance, cause error) {
+	if inst.MoveOwnsDestination() {
+		// Recovery owns an uncommitted move's destination; nothing may wake it
+		// (#8656). A committed move's row is owed like any other.
+		return
+	}
 	sandbox := inst.SandboxRuntimeUnbound()
 	if !sandbox && !inst.HookRuntimeUnbound() {
 		return
@@ -289,6 +294,9 @@ func (m *Manager) owePausedReconnect(repoID string, inst *session.Instance) {
 
 func (m *Manager) startOwedReconnect(st *hostWakeState) {
 	inst, repoID := st.instance, st.repoID
+	if inst.MoveOwnsDestination() {
+		return
+	}
 	m.startHostWake(repoID, inst, hostWakeAutomatic, func(ctx context.Context) error {
 		if inst.IsPaused() {
 			// A kill that landed after the sweep was armed (or a killed

@@ -300,6 +300,23 @@ func (i *Instance) SetMove(r *MoveRecord) {
 	i.touchLocked()
 }
 
+// MoveOwnsDestination reports whether a backend move that has not committed is
+// recorded on the row (#8656). Until it commits, only the move's recovery may
+// touch the destination: recovery may already have decided to reap it, so a
+// reattach or a resume_cmd that revived it could leave a live sandbox beside
+// the relaunched source, with the record — the only pointer to it — cleared.
+// A phase this af does not know counts as uncommitted. A committed move's
+// destination is the session's runtime, and is reattached like any other.
+func (i *Instance) MoveOwnsDestination() bool {
+	i.mu.RLock()
+	defer i.mu.RUnlock()
+	return i.move != nil && i.move.Phase != move.PhaseCommitted
+}
+
+// errMoveOwnsDestination is the refusal of every path that would wake or bind
+// the destination of an uncommitted move.
+var errMoveOwnsDestination = errors.New("a backend move that has not committed owns this sandbox; only its recovery may touch it")
+
 // Move returns a copy of the row's move record, or nil.
 func (i *Instance) Move() *MoveRecord {
 	i.mu.RLock()
