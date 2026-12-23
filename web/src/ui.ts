@@ -3943,8 +3943,8 @@ export function sessionRow(
   const managed = isActionableSession(s) || killable;
 
   // The prefixes and the name are separate boxes so CSS gives the name its share
-  // and shrinks the prefixes first (#8712); the text, and so the accessible name,
-  // is still the whole rowTitle string.
+  // and shrinks the prefixes first (#8712); the row's text, and so its accessible
+  // name, is still every prefix followed by the name.
   const parts = rowTitleParts(s);
   const title = h("div", { class: "af-row-title" });
   if (parts.prefixes.length > 0) {

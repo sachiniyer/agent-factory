@@ -32,7 +32,6 @@ import {
   operatorKind,
   rowDot,
   rowStatus,
-  rowTitle,
   rowTitleParts,
   pausedDetail,
   killPendingDetail,
@@ -44,6 +43,12 @@ import {
   accountRefreshText,
 } from "./status.js";
 import { InFlightOp, Liveness, Status, type SessionData } from "./types.js";
+
+/** The row's whole text: its prefixes, then the name, as the rail renders them. */
+function rowTitle(s: SessionData): string {
+  const { prefixes, name } = rowTitleParts(s);
+  return prefixes.map((p) => p.text).join("") + name;
+}
 
 function sess(over: Partial<SessionData> = {}): SessionData {
   return { title: "s", branch: "b", ...over };
@@ -524,11 +529,6 @@ test("rowTitleParts keeps the name apart from the badges so the rail can shrink 
     name: "w",
   });
   assert.deepEqual(rowTitleParts(sess({ title: "w" })), { prefixes: [], name: "w" });
-  // The plain string every text use reads is exactly the parts joined.
-  for (const s of [limited, sess({ title: "w", liveness: Liveness.Lost, model_change: { before: "a", after: "b" } })]) {
-    const { prefixes, name } = rowTitleParts(s);
-    assert.equal(prefixes.map((p) => p.text).join("") + name, rowTitle(s));
-  }
 });
 
 test("isArchived reads the liveness (and the legacy fallback)", () => {

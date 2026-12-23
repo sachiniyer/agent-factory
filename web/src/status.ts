@@ -211,7 +211,7 @@ const WORKING: RowStatus = { icon: "loader-circle", kind: "working", label: ROW_
  */
 export function rowStatus(s: SessionData): RowStatus {
   const op = s.in_flight_op ?? InFlightOp.None;
-  // The [deleting] title prefix (rowTitle) distinguishes kill/archive.
+  // The [deleting] title prefix (rowTitleParts) distinguishes kill/archive.
   if (op !== InFlightOp.None) {
     return WORKING;
   }
@@ -426,7 +426,7 @@ export function isArchived(s: SessionData): boolean {
  *  This gates the action. It is NOT the whole story for display, and an earlier
  *  version of this note claimed otherwise: rowStatus above returns WORKING for any
  *  in-flight op, so a respawning row shows the working circle and isWorking() counts it as
- *  working (project.ts). Only the "[limit] resets …" prefix from rowTitle survives,
+ *  working (project.ts). Only the "[limit] resets …" prefix from rowTitleParts survives,
  *  because that arm keys on liveness. Consistent with every other op. */
 export function isLimitReached(s: SessionData): boolean {
   return (
@@ -713,12 +713,6 @@ export function rowTitleParts(s: SessionData): { prefixes: RowTitlePart[]; name:
     add("[model changed] ");
   }
   return { prefixes, name: s.title };
-}
-
-/** The whole row title as one plain string, for every place it is used as text. */
-export function rowTitle(s: SessionData): string {
-  const { prefixes, name } = rowTitleParts(s);
-  return prefixes.map((p) => p.text).join("") + name;
 }
 
 /** The daemon-projected, bounded incomplete-archive notice. Keeping the trim in
