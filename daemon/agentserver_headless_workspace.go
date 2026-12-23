@@ -154,6 +154,11 @@ func (hs *headlessServer) Launch(req agentLifecycleRequest, resp *agentOKRespons
 		rep := restoreSurvivingTabs(hs.inst, req.Tabs)
 		resp.TabsRestored, resp.TabsGone = rep.Restored, rep.Gone
 	}
+	// Tell the restarting daemon whether the agent it prompted is still the one
+	// running, so a reattach keeps its evidence and only a respawn drops it (#8672).
+	if req.RestartAdoption && hs.inst != nil {
+		resp.AgentKept = !hs.inst.AgentRuntimeReplaced()
+	}
 	return nil
 }
 
@@ -179,6 +184,9 @@ type agentOKResponse struct {
 	// TabsRestored / TabsGone answer a restart adoption's Tabs.
 	TabsRestored []string `json:"tabs_restored,omitempty"`
 	TabsGone     []string `json:"tabs_gone,omitempty"`
+	// AgentKept answers a restart adoption: the agent's tmux session survived
+	// and was reattached rather than respawned (#8672).
+	AgentKept bool `json:"agent_kept,omitempty"`
 	// SetupHookFailed carries the in-sandbox overlay failure the launch recorded
 	// (#6667): the daemon-side hook failure travels the ProvisionResult; this is
 	// the half only the remote worktree can see.

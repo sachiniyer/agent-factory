@@ -228,7 +228,9 @@ func (i *Instance) reconnectWokenHost(ctx context.Context, persist func(*Instanc
 }
 
 // rebuildWokenTransport replaces the transport of a host that answers ssh but
-// whose agent-server does not, behind the durable pause marker.
+// whose agent-server does not, behind the durable pause marker. It is reached
+// after resume_cmd and from a restore that ran none, so its errors claim
+// neither.
 func (i *Instance) rebuildWokenTransport(persist func(*Instance) error) error {
 	i.mu.Lock()
 	if i.userKilled {
@@ -237,7 +239,7 @@ func (i *Instance) rebuildWokenTransport(persist func(*Instance) error) error {
 	}
 	if i.inFlightOp != OpNone {
 		i.mu.Unlock()
-		return errors.New("resume_cmd succeeded, but another operation is using the session's transport, so it was not rebuilt")
+		return errors.New("the host answers over ssh, but another operation is using the session's transport, so it was not rebuilt")
 	}
 	i.paused = &PausedData{Since: time.Now(), Reason: "reconnecting to a host that was paused or stopped outside af"}
 	i.touchLocked()
@@ -245,7 +247,7 @@ func (i *Instance) rebuildWokenTransport(persist func(*Instance) error) error {
 	if persist != nil {
 		if err := persist(i); err != nil {
 			i.clearPausedMarker()
-			return fmt.Errorf("resume_cmd succeeded, but the transport was not rebuilt: its pause marker could not be persisted: %w", err)
+			return fmt.Errorf("the host answers over ssh, but its transport was not rebuilt: the pause marker could not be persisted: %w", err)
 		}
 	}
 	i.quiesceRemoteTransport()
@@ -271,7 +273,7 @@ func (i *Instance) rebuildWokenTransport(persist func(*Instance) error) error {
 				log.WarningLog.Printf("session %q: the reconnect-owed flag could not be persisted after the failed woken-host rebind: %v — a daemon restart may not re-arm the sweep", i.Title, perr)
 			}
 		}
-		return fmt.Errorf("resume_cmd succeeded, but the session could not be reconnected: %w; it stays paused and the reconnect sweep retries", err)
+		return fmt.Errorf("the host answers over ssh, but the session could not be reconnected: %w; it stays paused and the reconnect sweep retries", err)
 	}
 	i.unlatchHookReap()
 	i.clearPausedMarker()

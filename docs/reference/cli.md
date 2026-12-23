@@ -3257,6 +3257,8 @@ Scope follows the shared project-context contract: --repo names a project, other
 
 Every row names its own integers. liveness_name is the one --status matches, and it round-trips exactly; status_name only names the legacy status integer and is not a filter value. tabs[].kind_name uses the tab_kinds[].kind words.
 
+A remote session whose agent-server has stopped answering keeps its last-known liveness and also carries unreachable.since (its first unanswered probe) and unreachable.error. unreachable_confirmed_at is set once the outage outlasts the daemon's retries and the session's report_to has been mailed about it.
+
 ```
 af sessions list [flags]
 ```
@@ -3425,6 +3427,17 @@ its work to origin first, because recovery re-clones from there and anything
 unpushed would be destroyed. If that push fails, or if af cannot tell whether
 the sandbox is gone or merely unreachable, the restore REFUSES and the session
 stays recoverable.
+
+A hook session that is still marked live but whose agent-server has stopped
+answering (its row carries unreachable) is restored in place, never replaced:
+af runs remote_hooks.resume_cmd if one is configured, and asks the host over ssh
+whether the agent-server it recorded for the session is still running. If
+the host proves it gone, af starts the agent-server again in the existing
+workspace. That re-adopts the agent's tmux session if it survived, or
+relaunches the agent on the same conversation. If the host proves it still
+running, only af's connection to it is broken, so af re-dials it and starts
+nothing beside it. If ssh does not answer or the check is not conclusive, the
+restore is refused and says why.
 
 --force-reap replaces the sandbox anyway, skipping the relaunch and the push.
 It discards whatever that sandbox has not pushed, so it is for a sandbox you
@@ -3991,7 +4004,9 @@ Idle does not mean the work is complete.
 Polls the daemon's snapshot (the same read path as 'af sessions get') every
 --interval (default 2s). Exits non-zero if the session reaches a terminal state
 it can't leave on its own (lost, dead, or archived), if it disappears (killed),
-or if --timeout elapses first (default 30m). A session that is still working, a
+if af has confirmed it unreachable (its unreachable_confirmed_at is set: its
+agent-server stopped answering past the daemon's retries, so it cannot report
+idle until it answers again), or if --timeout elapses first (default 30m). A session that is still working, a
 usage-limit block that auto-resumes, or a create/archive/restore in progress all
 keep the watch waiting.
 
