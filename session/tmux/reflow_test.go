@@ -96,14 +96,14 @@ func TestResizeReflowMarksChangedCapture(t *testing.T) {
 	tm := &reflowProbeTmux{size: "80x24", pane: "short line"}
 	session := newReflowSession(t, tm)
 
-	updated, _, _, _, captured, reflow := session.HasUpdatedObserved(nil)
+	updated, _, _, _, captured, reflow := session.HasUpdatedObserved(nil, false)
 	require.True(t, updated, "the first capture establishes the baseline frame")
 	require.True(t, captured)
 	require.False(t, reflow)
 
 	require.NoError(t, session.ResizeWindow(120, 40))
 	tm.pane = "short line rewrapped at 120"
-	updated, _, _, _, captured, reflow = session.HasUpdatedObserved(nil)
+	updated, _, _, _, captured, reflow = session.HasUpdatedObserved(nil, false)
 	require.True(t, captured)
 	require.True(t, updated, "the reflowed frame IS still an update — status and readiness read it")
 	require.True(t, reflow, "a changed capture after a size-changing resize is the viewer's repaint, not work")
@@ -115,21 +115,21 @@ func TestResizeReflowMarksChangedCapture(t *testing.T) {
 func TestReflowGraceBoundsTheRepaintTail(t *testing.T) {
 	tm := &reflowProbeTmux{size: "80x24", pane: "short line"}
 	session := newReflowSession(t, tm)
-	session.HasUpdatedObserved(nil)
+	session.HasUpdatedObserved(nil, false)
 
 	require.NoError(t, session.ResizeWindow(120, 40))
 	tm.pane = "reflowed once"
-	_, _, _, _, _, reflow := session.HasUpdatedObserved(nil)
+	_, _, _, _, _, reflow := session.HasUpdatedObserved(nil, false)
 	require.True(t, reflow, "the epoch mismatch marks the first reflowed capture")
 
 	tm.pane = "the app's repaint answering SIGWINCH a poll late"
-	updated, _, _, _, _, reflow := session.HasUpdatedObserved(nil)
+	updated, _, _, _, _, reflow := session.HasUpdatedObserved(nil, false)
 	require.True(t, updated)
 	require.True(t, reflow, "the repaint tail inside reflowGrace is still the viewer's")
 
 	ageReflowStamp(t, session)
 	tm.pane = "real agent output"
-	updated, _, _, _, _, reflow = session.HasUpdatedObserved(nil)
+	updated, _, _, _, _, reflow = session.HasUpdatedObserved(nil, false)
 	require.True(t, updated)
 	require.False(t, reflow, "past the grace a changed capture is the agent's work again")
 }
@@ -141,7 +141,7 @@ func TestReflowGraceBoundsTheRepaintTail(t *testing.T) {
 func TestResizeSameSizeDoesNotStamp(t *testing.T) {
 	tm := &reflowProbeTmux{size: "120x40", pane: "content at rest"}
 	session := newReflowSession(t, tm)
-	session.HasUpdatedObserved(nil)
+	session.HasUpdatedObserved(nil, false)
 
 	// The resize-window apply still runs — the client's assertion is real —
 	// but with no size change it must not stamp the monitor.
@@ -149,7 +149,7 @@ func TestResizeSameSizeDoesNotStamp(t *testing.T) {
 	require.Equal(t, 1, tm.resizes)
 
 	tm.pane = "real agent output inside the would-be grace"
-	updated, _, _, _, _, reflow := session.HasUpdatedObserved(nil)
+	updated, _, _, _, _, reflow := session.HasUpdatedObserved(nil, false)
 	require.True(t, updated)
 	require.False(t, reflow, "a same-size apply opens no grace: real output still answers the request")
 }
@@ -161,11 +161,11 @@ func TestResizeSameSizeDoesNotStamp(t *testing.T) {
 func TestResizeUnparseableProbeStamps(t *testing.T) {
 	tm := &reflowProbeTmux{size: "80x24", pane: "content", probe: "not-a-size"}
 	session := newReflowSession(t, tm)
-	session.HasUpdatedObserved(nil)
+	session.HasUpdatedObserved(nil, false)
 
 	require.NoError(t, session.ResizeWindow(120, 40))
 	tm.pane = "reflowed"
-	updated, _, _, _, _, reflow := session.HasUpdatedObserved(nil)
+	updated, _, _, _, _, reflow := session.HasUpdatedObserved(nil, false)
 	require.True(t, updated)
 	require.True(t, reflow, "an unreadable pre-size stamps conservatively — preserving the request")
 }
@@ -177,16 +177,16 @@ func TestResizeUnparseableProbeStamps(t *testing.T) {
 func TestResizeWithoutReflowLeavesNoStaleEpoch(t *testing.T) {
 	tm := &reflowProbeTmux{size: "80x24", pane: "a line too short to rewrap"}
 	session := newReflowSession(t, tm)
-	session.HasUpdatedObserved(nil)
+	session.HasUpdatedObserved(nil, false)
 
 	require.NoError(t, session.ResizeWindow(200, 50))
-	updated, _, _, _, _, reflow := session.HasUpdatedObserved(nil)
+	updated, _, _, _, _, reflow := session.HasUpdatedObserved(nil, false)
 	require.False(t, updated, "the pane's bytes did not move: nothing reflowed")
 	require.False(t, reflow)
 
 	ageReflowStamp(t, session)
 	tm.pane = "real agent output"
-	updated, _, _, _, _, reflow = session.HasUpdatedObserved(nil)
+	updated, _, _, _, _, reflow = session.HasUpdatedObserved(nil, false)
 	require.True(t, updated)
 	require.False(t, reflow, "the epoch already synced on the unchanged capture — real work is not a repaint")
 }
@@ -198,16 +198,16 @@ func TestResizeWithoutReflowLeavesNoStaleEpoch(t *testing.T) {
 func TestResizeStampIsEpochOrdered(t *testing.T) {
 	tm := &reflowProbeTmux{size: "80x24", pane: "frame one"}
 	session := newReflowSession(t, tm)
-	session.HasUpdatedObserved(nil)
+	session.HasUpdatedObserved(nil, false)
 
 	tm.pane = "frame two — the agent's own output, before any resize"
-	updated, _, _, _, _, reflow := session.HasUpdatedObserved(nil)
+	updated, _, _, _, _, reflow := session.HasUpdatedObserved(nil, false)
 	require.True(t, updated)
 	require.False(t, reflow, "output that predates the resize cannot be its repaint")
 
 	require.NoError(t, session.ResizeWindow(120, 40))
 	tm.pane = "frame three — the resize's reflow"
-	_, _, _, _, _, reflow = session.HasUpdatedObserved(nil)
+	_, _, _, _, _, reflow = session.HasUpdatedObserved(nil, false)
 	require.True(t, reflow)
 }
 
@@ -220,7 +220,7 @@ func TestResizeStampIsEpochOrdered(t *testing.T) {
 func TestResizeStampPrecedesTheApply(t *testing.T) {
 	tm := &reflowProbeTmux{size: "80x24", pane: "steady frame"}
 	session := newReflowSession(t, tm)
-	session.HasUpdatedObserved(nil)
+	session.HasUpdatedObserved(nil, false)
 
 	// The capture the poll takes while resize-window is still in flight: the
 	// server has already applied the size (the mock's size moved above) and
@@ -229,7 +229,7 @@ func TestResizeStampPrecedesTheApply(t *testing.T) {
 	var midApplyUpdated, midApplyReflow bool
 	tm.onResizeApply = func() {
 		tm.pane = "the in-flight apply's rewrap"
-		_, _, _, _, _, midApplyReflow = session.HasUpdatedObserved(nil)
+		_, _, _, _, _, midApplyReflow = session.HasUpdatedObserved(nil, false)
 		midApplyUpdated = true
 	}
 	require.NoError(t, session.ResizeWindow(120, 40))
@@ -241,7 +241,7 @@ func TestResizeStampPrecedesTheApply(t *testing.T) {
 	// inside it, and one past it is the agent's work again.
 	ageReflowStamp(t, session)
 	tm.pane = "real agent output"
-	updated, _, _, _, _, reflow := session.HasUpdatedObserved(nil)
+	updated, _, _, _, _, reflow := session.HasUpdatedObserved(nil, false)
 	require.True(t, updated)
 	require.False(t, reflow, "the grace aged out — real work answers")
 }
