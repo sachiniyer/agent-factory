@@ -319,7 +319,7 @@ export function newSessionModal(
         }
         programsPending = false;
         programCatalog = catalog;
-        programs = programChoices(catalog);
+        programs = programChoices(catalog, "", true);
         renderPrograms();
       })
       .catch(() => {
