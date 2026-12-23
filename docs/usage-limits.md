@@ -827,9 +827,22 @@ clock parses but no zone loads, one warning names the banner and all rejected
 candidates, and the wall records no reset rather than guessing the daemon's timezone. An unparseable
 clock does not warn or suppress a later warning. Repeated warnings are
 suppressed by a process-local cache of the last 64 distinct banner-and-candidate keys; an
-evicted banner can warn again. A banner without a zone uses the
-daemon's timezone. The sidebar displays the resulting instant in your local
-timezone; auto-resume uses that same instant plus its grace buffer.
+evicted banner can warn again.
+
+Newer Claude Code shows one wall twice: a banner that names its zone ("resets
+1pm (UTC)") and a footer that does not ("limit resets 1pm"). When both are on
+screen and state the same clock time, af reads the footer as the banner's wall,
+in the banner's zone. A zoned banner further up with a different clock is an
+older wall and does not count.
+
+A reset clock with no zone at all is read in the zone of the machine the agent
+runs on. For a local session that is the daemon's zone. For a docker, ssh,
+sandbox or hook session af does not know the sandbox's zone, so it records no
+reset from such a clock rather than guess. A session already parked on that
+wall keeps the reset it recorded, for example from the zoned banner before it
+scrolled away. A countdown ("try again in 2 hours") needs no zone and is always
+read. The sidebar displays the resulting instant in your local timezone;
+auto-resume uses that same instant plus its grace buffer.
 
 ## The `[limit]` badge
 
@@ -926,6 +939,19 @@ limit_retry_interval = "30m"   # fallback cadence when a banner states no reset 
 - **Parsed reset time** → the daemon resumes shortly after that time (a small
   grace buffer is added because limit windows are rolling and approximate). A
   reset time already in the past resumes promptly.
+- **A Claude session that resumes by itself** ("Continuing automatically at
+  1pm · esc to cancel") gets no second turn from af. At resume time the daemon
+  looks at the screen first. If the agent is working, or the limit message is
+  gone, Claude resumed on its own: af only clears the limit badge. If the
+  message and its "continuing automatically" line are still there, af checks
+  again one grace period later, a few times at most, and then resumes as usual.
+  If you pressed Esc to cancel Claude's own resume, or its process is gone, af
+  resumes the session as before. The same check runs when an automatic account
+  switch is refused and af falls back to resuming the running session. A
+  `retry-limit` you run yourself always sends.
+- **A parked session keeps its recorded reset only while its banner is in
+  view.** Once the banner has left an idle screen, the session goes back to
+  Ready and is no longer waiting on a reset.
 - **No parseable reset time** → the daemon retries on the fixed
   `limit_retry_interval` cadence. Set it to empty or `0` to leave such a session
   surface-only.

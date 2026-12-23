@@ -5,6 +5,7 @@ import (
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/x/ansi"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -114,6 +115,30 @@ func TestFirstRunWorkspaceEmptyState(t *testing.T) {
 	assert.NotContains(t, view, "Press ? for all keys")
 	assert.NotContains(t, view, "af doctor --setup")
 	assert.NotContains(t, view, "s opens the selected tab")
+}
+
+// TestFirstRunWorkspaceWhileNamingFirstSession pins #8757: the row the create
+// form is naming is not a session yet, so the first-run state stays until
+// submit instead of advertising an `s` that has nothing to open.
+func TestFirstRunWorkspaceWhileNamingFirstSession(t *testing.T) {
+	h := newTestHome(t)
+	h.repoRoot = t.TempDir()
+	resizeHome(h, 120, 30)
+	draft := newLoadingInstance(t, "")
+	h.store.AddInstance(draft)
+	h.setNamingInstance(draft)
+	h.state = stateNew
+
+	view := ansi.Strip(h.View())
+	assert.Contains(t, view, "No sessions yet")
+	assert.NotContains(t, view, "No panes")
+
+	// Submitted: the row is a session, and the workspace offers to open it.
+	h.setNamingInstance(nil)
+	h.state = stateDefault
+	view = ansi.Strip(h.View())
+	assert.Contains(t, view, "No panes")
+	assert.NotContains(t, view, "No sessions yet")
 }
 
 // TestPane_OpenHideFlow walks the core verb set: s with tree focus opens the

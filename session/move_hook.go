@@ -258,11 +258,14 @@ func MoveDestinationData(src InstanceData, cleanup *RuntimeCleanupData, rec *Mov
 func MoveSourceData(dst InstanceData, rec *MoveRecord) InstanceData {
 	d := dst
 	d.BackendType = rec.Source.BackendType
+	d.Worktree = GitWorktreeData{}
 	if rec.Source.Worktree != nil {
 		d.Worktree = *rec.Source.Worktree
 	}
 	d.TmuxName = rec.Source.TmuxName
-	d.RuntimeCleanup = nil
+	// A sandbox source (a move back to local, #8656) comes back with its
+	// cleanup identity; a local one has none.
+	d.RuntimeCleanup = rec.Source.RuntimeCleanup.clone()
 	d.Program = rec.Program
 	d.AgentConversation = cloneConversationData(rec.Conversation)
 	d.Tabs = moveTabs(dst.Tabs, rec.Source.TmuxName, rec.Conversation)
@@ -314,7 +317,9 @@ func (i *Instance) SetMove(r *MoveRecord) {
 func (i *Instance) MoveOwnsDestination() bool {
 	i.mu.RLock()
 	defer i.mu.RUnlock()
-	return i.move != nil && i.move.Phase != move.PhaseCommitted
+	// Only a sandbox destination: in a move back to local the sandbox is the
+	// source, which a restart reattaches and the rollback relaunches.
+	return i.move != nil && i.move.Phase.Base() != move.PhaseCommitted && i.move.Destination.BackendType != "local"
 }
 
 // errMoveOwnsDestination is the refusal of every path that would wake or bind

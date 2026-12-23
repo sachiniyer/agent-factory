@@ -101,6 +101,11 @@ func (g *GitWorktree) Setup() error {
 		return setupErr
 	}
 	g.markWorktreePlaced()
+	if g.beforeHooks != nil {
+		if err := g.beforeHooks(g.worktreePath); err != nil {
+			return err
+		}
+	}
 	// The setup hook's staged payload lands before post-worktree hooks so
 	// those commands see the files it prepared (#6667).
 	g.applySetupOverlay()

@@ -17,6 +17,12 @@ const (
 	// success (OK with a queue note), not the refusal that not-performed
 	// reports (#6928 review MED).
 	resumeTransferred
+	// resumeSelfResumed: the live runtime about to get the resume had already
+	// resumed by itself (#8753) — nothing was sent; the scheduler settles the
+	// park. resumeSelfResumeWait: it still promises to, so nothing was sent
+	// and the scheduler looks again one grace period later.
+	resumeSelfResumed
+	resumeSelfResumeWait
 )
 
 // The TUI and web reach this handler through apiclient/HTTP. The CLI reaches the
