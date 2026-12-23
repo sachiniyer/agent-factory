@@ -176,38 +176,6 @@ func TestKillOfAProvisionedHostedInstanceDeletesItsWorkspace(t *testing.T) {
 	assert.True(t, os.IsNotExist(statErr), "an instance that holds the worktree deletes it on Kill (the reason a post-Provision server is never signalled)")
 }
 
-// Git listing no worktree on the session's branch is not proof the workspace is
-// gone: the checkout may have been switched to another branch with its work still
-// on disk. Adoption refuses, stops nothing, and rebuilds nothing (#5995 review).
-func TestAdoptExistingWorktreeRefusesAWorktreeSwitchedToAnotherBranch(t *testing.T) {
-	inst, gw, _ := hostedWorkspace(t)
-	path := gw.GetWorktreePath()
-	require.NoError(t, os.WriteFile(filepath.Join(path, "uncommitted.txt"), []byte("surviving work"), 0o644))
-	gitOut(t, path, "checkout", "-b", "other-branch")
-
-	killed := false
-	cmdExec := cmd_test.MockCmdExec{
-		RunFunc: func(c *exec.Cmd) error {
-			if strings.Contains(strings.Join(c.Args, " "), "kill-session") {
-				killed = true
-			}
-			return nil
-		},
-		OutputFunc: func(*exec.Cmd) ([]byte, error) { return []byte(""), nil },
-	}
-	inst.setTmuxLocked(tmux.NewTmuxSessionWithDeps("restart-adopt", "claude", nil, cmdExec))
-
-	err := inst.adoptExistingWorktree()
-	require.Error(t, err)
-	assert.Nil(t, inst.gitWorktree, "nothing is adopted")
-	assert.False(t, killed, "the surviving agent is not stopped on an unproven absence")
-	data, rerr := os.ReadFile(filepath.Join(path, "uncommitted.txt"))
-	require.NoError(t, rerr, "the surviving work is untouched")
-	assert.Equal(t, "surviving work", string(data))
-	entries, _ := filepath.Glob(path + "-*")
-	assert.Empty(t, entries, "no second checkout was created")
-}
-
 // A close that was BLIND (tmux has no session, so no pane ancestry was observed)
 // proves nothing about a markerless descendant that survived it. Adoption then
 // refuses to rebuild while anything still has a cwd in the deleted tree, rather

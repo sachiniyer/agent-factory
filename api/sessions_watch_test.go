@@ -287,3 +287,42 @@ func TestClassifyWatch_UnknownInFlightOpKeepsPolling(t *testing.T) {
 		}
 	}
 }
+
+// A session whose agent-server stopped answering (#8672) used to keep a
+// watch waiting for ever behind its last-known "running". An unconfirmed blip
+// still waits; a confirmed outage stops the watch, naming it.
+func TestWatchForReady_ConfirmedOutageStopsTheWatch(t *testing.T) {
+	blip := running()
+	blip.Unreachable = &session.UnreachableData{Since: time.Unix(100, 0), Error: "connection reset by peer"}
+	confirmed := *blip
+	confirmed.UnreachableConfirmedAt = time.Unix(160, 0)
+
+	clk := newVirtualClock()
+	got, err := watchForReady(watchDeps{
+		get:      seqGetter([]*session.InstanceData{blip, blip, ready()}),
+		interval: 2 * time.Second,
+		timeout:  30 * time.Minute,
+		now:      clk.Now,
+		sleep:    clk.Sleep,
+	}, "x")
+	if err != nil || got.Liveness != session.LiveReady {
+		t.Fatalf("an unconfirmed blip must keep waiting: got %+v, %v", got, err)
+	}
+
+	clk = newVirtualClock()
+	_, err = watchForReady(watchDeps{
+		get:      seqGetter([]*session.InstanceData{blip, &confirmed}),
+		interval: 2 * time.Second,
+		timeout:  0, // wait for ever: the outage, not a timeout, must end it
+		now:      clk.Now,
+		sleep:    clk.Sleep,
+	}, "x")
+	if err == nil {
+		t.Fatal("a confirmed outage must stop the watch")
+	}
+	for _, want := range []string{"is unreachable", "1970-01-01T00:01:40Z", "connection reset by peer", "running"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error %q does not name %q", err, want)
+		}
+	}
+}

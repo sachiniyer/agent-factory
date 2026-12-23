@@ -164,6 +164,24 @@ func renderHelpSections(header string, sections []helpSection, contentWidth int,
 				Render(keyStyle.Render(r.key))
 			dashBlock := descStyle.Render("- ")
 			descBlock := lipgloss.NewStyle().Width(descWidth).Render(descStyle.Render(r.desc))
+			// A key list that wraps to more lines than its description left
+			// the last key beside a blank cell, reading as undocumented
+			// (#8613). Rewrap the description at the narrowest width that
+			// still fits the key's lines, so each key line carries text and
+			// the row grows no taller — never narrower than its longest word,
+			// which would break that word instead.
+			if keyLines := lipgloss.Height(keyBlock); lipgloss.Height(descBlock) < keyLines {
+				longest := 1
+				for _, word := range strings.Fields(r.desc) {
+					longest = max(longest, layout.Cells(word))
+				}
+				for w := longest; w < descWidth; w++ {
+					if b := lipgloss.NewStyle().Width(w).Render(descStyle.Render(r.desc)); lipgloss.Height(b) <= keyLines {
+						descBlock = b
+						break
+					}
+				}
+			}
 			lines = append(lines, lipgloss.JoinHorizontal(lipgloss.Top, keyBlock, dashBlock, descBlock))
 		}
 		lines = append(lines, "")

@@ -958,6 +958,8 @@ type Instance struct {
 	// observed. Guarded by i.mu.
 	unreachableSince time.Time
 	unreachableErr   string
+	// The confirmed outage report_to is mailed about (#8672). Guarded by i.mu.
+	outageNoticeState
 
 	// paused is the durable idle-pause marker (#5571 W11): non-nil while this
 	// session's hook-provisioned sandbox is deliberately suspended — remoteClient

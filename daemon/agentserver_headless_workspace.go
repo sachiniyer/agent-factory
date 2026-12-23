@@ -8,7 +8,6 @@ import (
 
 	"github.com/sachiniyer/agent-factory/log"
 	"github.com/sachiniyer/agent-factory/session"
-	"github.com/sachiniyer/agent-factory/session/tmux"
 )
 
 // What a stop does to the headless agent-server's workspace (#5571 W8.6). Split
@@ -68,23 +67,33 @@ type agentRelaunchResponse struct {
 // own resume verdict — the only carried/not-carried answer the driving daemon
 // can truthfully relay for a sandbox session (#6868).
 func (hs *headlessServer) Relaunch(_ struct{}, resp *agentRelaunchResponse) error {
-	if rr, ok := hs.as.(session.AgentRelaunchReporter); ok {
+	rr, reports := hs.as.(session.AgentRelaunchReporter)
+	r, relaunches := hs.as.(session.AgentRelauncher)
+	if !reports && !relaunches {
+		return session.ErrRelaunchUnsupported
+	}
+	// The relaunch's respawn can start a fresh Codex conversation just as a
+	// launch can, and this server is the only process that can name it (#8581).
+	codexSnap, codex := hs.beginCodexCapture()
+	carried := false
+	if reports {
 		report, err := rr.RelaunchReporting()
 		if err != nil {
 			return err
 		}
-		resp.OK = true
 		resp.Conversation = report
-		return nil
-	}
-	r, ok := hs.as.(session.AgentRelauncher)
-	if !ok {
-		return session.ErrRelaunchUnsupported
-	}
-	if err := r.Relaunch(); err != nil {
+		carried = report != nil && report.Conversation.HasID()
+	} else if err := r.Relaunch(); err != nil {
 		return err
 	}
 	resp.OK = true
+	// Decided by the respawn's own plan, which named the recorded conversation
+	// it resumed before anything started, never by what the row holds now. The
+	// relaunch retired the stopped agent's capture once it had stopped it, so only
+	// this capture, bound to the replacement, can record what it runs.
+	if codex && !carried {
+		hs.captureCodexConversation(codexSnap)
+	}
 	return nil
 }
 
@@ -154,6 +163,11 @@ func (hs *headlessServer) Launch(req agentLifecycleRequest, resp *agentOKRespons
 		rep := restoreSurvivingTabs(hs.inst, req.Tabs)
 		resp.TabsRestored, resp.TabsGone = rep.Restored, rep.Gone
 	}
+	// Tell the restarting daemon whether the agent it prompted is still the one
+	// running, so a reattach keeps its evidence and only a respawn drops it (#8672).
+	if req.RestartAdoption && hs.inst != nil {
+		resp.AgentKept = !hs.inst.AgentRuntimeReplaced()
+	}
 	return nil
 }
 
@@ -179,6 +193,9 @@ type agentOKResponse struct {
 	// TabsRestored / TabsGone answer a restart adoption's Tabs.
 	TabsRestored []string `json:"tabs_restored,omitempty"`
 	TabsGone     []string `json:"tabs_gone,omitempty"`
+	// AgentKept answers a restart adoption: the agent's tmux session survived
+	// and was reattached rather than respawned (#8672).
+	AgentKept bool `json:"agent_kept,omitempty"`
 	// SetupHookFailed carries the in-sandbox overlay failure the launch recorded
 	// (#6667): the daemon-side hook failure travels the ProvisionResult; this is
 	// the half only the remote worktree can see.
@@ -204,21 +221,11 @@ func (hs *headlessServer) launchWorkspace(req agentLifecycleRequest, resp *agent
 			return err
 		}
 	}
-	codex := tmux.DetectAgentFromCommand(hs.program) == tmux.ProgramCodex
-	var codexSnap session.ConversationCaptureSnapshot
-	if codex && hs.inst != nil {
-		// Before the spawn, so the capture can tell the new rollout from old ones.
-		// Correlated against the directory the launch command actually runs the
-		// agent in (an `env -C DIR codex` moves it off the worktree), not the
-		// worktree; unscoped when that is not provable (#5861). The adopted and
-		// ordinary launch paths share this arm: both can start a fresh Codex
-		// conversation (an adopt whose recorded id this host's store refuses, or a
-		// first-time setup the store would not resume), and both must let the
-		// capture name the rollout that fresh conversation mints (#5947).
-		codexSnap = session.BeginConversationCaptureAtCodexHomeAndWorkingDir(
-			codexHomeFor(hs.program, hs.inst.GetWorktreePath()),
-			session.LaunchCaptureWorkingDir(hs.program, hs.inst.GetWorktreePath()))
-	}
+	// The adopted and ordinary launch paths share this arm: both can start a
+	// fresh Codex conversation (an adopt whose recorded id this host's store
+	// refuses, or a first-time setup the store would not resume), and both must
+	// let the capture name the rollout that fresh conversation mints (#5947).
+	codexSnap, codex := hs.beginCodexCapture()
 	if hs.adopted && !req.FirstTimeSetup && hs.inst != nil {
 		// A restore-adopt can refuse the recorded conversation — this host's
 		// provider store does not hold it (for an account-scoped Codex sandbox the

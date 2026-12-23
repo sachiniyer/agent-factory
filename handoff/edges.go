@@ -83,6 +83,7 @@ var signatureParams = map[string]bool{
 	"halted_at":   true, // the halt episode timestamp (new episode = new edge)
 	"until":       true, // the refusal-backoff deadline (new backoff = new edge)
 	"carry":       true, // why require_carry refused (a new reason = new edge)
+	"transcript":  true, // what the transcript proves about the wall
 }
 
 // eventSignature renders the decision's event set canonically: order and
@@ -118,3 +119,6 @@ func eventSignature(events []Event) string {
 	}
 	return b.String()
 }
+
+// Len reports how many keys hold edge state.
+func (t *EdgeTracker) Len() int { return len(t.last) }
