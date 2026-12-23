@@ -1700,6 +1700,7 @@ it keeps working. A repo whose hook uses `launch_cmd` is refused.
   the daemon, and `af sessions get` shows it. A daemon restart in the middle finishes or rolls
   back the move from its durable record.
 - **Moving back to local is not available yet** (`--backend local` is refused).
+  A sandbox running an older af will need an upgrade before it can move back.
 - **Older daemon:** a daemon that predates moves refuses with "upgrade af and
   restart the daemon"; nothing is changed.
 

@@ -26,6 +26,7 @@
 // mirroring how the single terminal was disposed+rebuilt on every selection change.
 
 import { paneChrome } from "./components.js";
+import { voiceInput, type VoiceTarget } from "./voice-input.js";
 
 import {
   closeLeaf,
@@ -777,6 +778,12 @@ export class SplitView {
     if (!this.focus()) {
       this.blur();
     }
+  }
+
+  /** The focused pane's terminal as a voice-input target; null for a web or VS
+   *  Code pane, which has no terminal to type into. */
+  focusedVoiceTarget(): VoiceTarget | null {
+    return (this.focusedId ? this.panes.get(this.focusedId)?.term?.voiceTarget : null) ?? null;
   }
 
   /** Takes the keyboard away from every pane (back to rail nav). */
@@ -2511,6 +2518,9 @@ export class SplitView {
     // (focusPane), so this is the one funnel that sees every way the focused tab can
     // change (#1901 Codex).
     this.syncFocusedTabId();
+    // Voice input follows the active session and tab, not DOM focus (#8736): the
+    // button and the permission prompt both take focus without changing either.
+    voiceInput().shown(this.focusedVoiceTarget());
     // shown/open count the panes actually on screen (#6429): a leaf the fit
     // hid keeps its terminal but is neither shown nor answerable from its own
     // pane — its tab answers through the strip like any unpinned tab.

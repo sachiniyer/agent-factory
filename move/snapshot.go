@@ -77,12 +77,12 @@ func (s *Snapshot) OverlayCommand() string {
 	return fmt.Sprintf("git read-tree -u --reset %s && git reset -q", s.Commit)
 }
 
-// TakeSnapshot snapshots the worktree at worktree on branch into a bundle
-// written under dir. It never modifies the worktree, its index, the branch, or
-// any shared ref: the working tree is captured through a throwaway index file.
-// .gitignored files are deliberately not captured — they are the move
-// script's job.
-func TakeSnapshot(ctx context.Context, worktree, branch, sessionKey, dir string) (*Snapshot, error) {
+// DescribeSnapshot is TakeSnapshot without the bundle: the same refusals, the
+// branch's head and the working tree's tree, written nowhere — no bundle file
+// and no ref (the snapshot commit, when the tree is dirty, is a dangling
+// object). Its Commit carries the time it was made, so two descriptions of one
+// tree compare by Branch, Head and Tree. A move's recheck uses it.
+func DescribeSnapshot(ctx context.Context, worktree, branch, sessionKey string) (*Snapshot, error) {
 	if strings.TrimSpace(branch) == "" {
 		return nil, fmt.Errorf("move snapshot: session has no branch")
 	}
@@ -93,6 +93,9 @@ func TakeSnapshot(ctx context.Context, worktree, branch, sessionKey, dir string)
 	head, err := git(ctx, worktree, nil, "rev-parse", "--verify", "--quiet", "refs/heads/"+branch+"^{commit}")
 	if err != nil {
 		return nil, fmt.Errorf("move snapshot: branch %q not found in %s: %w", branch, worktree, err)
+	}
+	if err := refuseOffBranch(ctx, worktree, branch); err != nil {
+		return nil, err
 	}
 	if err := refuseShallow(ctx, worktree); err != nil {
 		return nil, err
@@ -118,6 +121,20 @@ func TakeSnapshot(ctx context.Context, worktree, branch, sessionKey, dir string)
 			return nil, fmt.Errorf("move snapshot: writing the snapshot commit failed: %w", err)
 		}
 	}
+	return &Snapshot{Branch: branch, Head: head, Tree: tree, Commit: commit, Dirty: commit != head, Ref: ref}, nil
+}
+
+// TakeSnapshot snapshots the worktree at worktree on branch into a bundle
+// written under dir. It never modifies the worktree, its index, the branch, or
+// any shared ref: the working tree is captured through a throwaway index file.
+// .gitignored files are deliberately not captured — they are the move
+// script's job.
+func TakeSnapshot(ctx context.Context, worktree, branch, sessionKey, dir string) (*Snapshot, error) {
+	snap, err := DescribeSnapshot(ctx, worktree, branch, sessionKey)
+	if err != nil {
+		return nil, err
+	}
+	ref, commit := snap.Ref, snap.Commit
 
 	// The snapshot commit is dangling; bundling needs a ref, per session, for the
 	// bundle's lifetime only. The empty old value makes creation fail rather than
@@ -142,7 +159,8 @@ func TakeSnapshot(ctx context.Context, worktree, branch, sessionKey, dir string)
 		os.Remove(f.Name())
 		return nil, fmt.Errorf("move snapshot: bundling failed: %w", err)
 	}
-	return &Snapshot{Branch: branch, Head: head, Tree: tree, Commit: commit, Dirty: commit != head, Ref: ref, BundlePath: f.Name()}, nil
+	snap.BundlePath = f.Name()
+	return snap, nil
 }
 
 // CheckMovable runs the snapshot's refusals without writing a bundle or any
@@ -152,6 +170,9 @@ func TakeSnapshot(ctx context.Context, worktree, branch, sessionKey, dir string)
 func CheckMovable(ctx context.Context, worktree, branch string) error {
 	if _, err := git(ctx, worktree, nil, "rev-parse", "--verify", "--quiet", "refs/heads/"+branch+"^{commit}"); err != nil {
 		return fmt.Errorf("move snapshot: branch %q not found in %s: %w", branch, worktree, err)
+	}
+	if err := refuseOffBranch(ctx, worktree, branch); err != nil {
+		return err
 	}
 	if err := refuseShallow(ctx, worktree); err != nil {
 		return err
@@ -333,6 +354,24 @@ func refuseDirtySubmodules(ctx context.Context, worktree string) error {
 		}
 	}
 	return nil
+}
+
+// refuseOffBranch fails unless the worktree has branch checked out. The
+// snapshot takes its head from the branch but its tree from the working tree,
+// so a worktree on another branch would carry that branch's tree as
+// uncommitted work and leave its commits out of the bundle.
+func refuseOffBranch(ctx context.Context, worktree, branch string) error {
+	head, err := git(ctx, worktree, nil, "symbolic-ref", "-q", "HEAD")
+	if err == nil && head == "refs/heads/"+branch {
+		return nil
+	}
+	what, work := "HEAD is detached", "the detached HEAD's work"
+	if err == nil {
+		what, work = strings.TrimPrefix(head, "refs/heads/")+" is checked out", "that branch's work"
+	}
+	// Committed work on the other branch does not move either: only the
+	// session's branch is bundled.
+	return fmt.Errorf("move snapshot: %s in %s, not on the session's branch %s; merge or cherry-pick %s into %s (or push it), then check out %s and try again", what, worktree, branch, work, branch, branch)
 }
 
 // refuseShallow fails for a shallow source: its bundle lacks the ancestors past

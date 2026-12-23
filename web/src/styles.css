@@ -77,6 +77,7 @@ a[href]:focus-visible,
 }
 
 button:disabled,
+.af-term-voice[aria-disabled="true"],
 .af-input:disabled {
   opacity: 1;
   cursor: default;
@@ -1289,7 +1290,8 @@ button:disabled,
   border-radius: var(--af-radius-control);
   font-size: var(--af-type-body);
 }
-:is(.af-appbar, .af-rail, .af-main-term) button:disabled {
+:is(.af-appbar, .af-rail, .af-main-term) button:disabled,
+.af-term-voice[aria-disabled="true"] {
   opacity: 1;
   color: var(--af-ink);
   border-color: var(--af-border);
@@ -1570,6 +1572,30 @@ body[data-project-color] [data-af-theme="dark"] {
  * .af-viewport > [hidden]); one rule now makes the fourth impossible. */
 .af-term-action[hidden] {
   display: none;
+}
+
+/* Voice input (#8736), in the app bar beside Keys: a microphone and a static
+ * word. Pressed is a filled state, never an animation. */
+.af-term-voice {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--af-space-1);
+}
+/* Every state's word in one cell: the widest sets the width, always. */
+.af-voice-words { display: inline-grid; justify-items: start; text-align: start; }
+.af-voice-words > span { grid-area: 1 / 1; }
+/* Only the Sessions view has a terminal to type into: never on Tasks or
+ * Config. (Without a selected session the button does not exist.) */
+.af-app:not(.af-view-sessions) .af-term-voice { display: none; }
+.af-voice-words > [data-current="false"] { visibility: hidden; }
+/* Pressed: fill and an inset outline, never a border or a weight change, which
+ * would change the width. 600 matches the global unpressed button weight. */
+.af-term-voice[aria-pressed="true"] {
+  background: var(--af-surface-raised);
+  color: var(--af-ink);
+  font-weight: 600;
+  outline: calc(var(--af-space-1) / 2) solid var(--af-accent);
+  outline-offset: calc(var(--af-space-1) * -0.5);
 }
 
 .af-term-actions[hidden] {
@@ -4431,6 +4457,27 @@ button[class], input[class], select[class], textarea[class] { font-size: var(--a
   .af-session-first .af-term-title { order: 1; flex: 1; }
   .af-session-first .af-term-attention { order: 2; flex-shrink: 0; }
   .af-session-first .af-term-attention-label { display: none; }
+  /* Voice input (#8736) beside the chip: a 44px target that never shrinks — the title gives way. */
+  .af-session-first .af-term-voice {
+    order: 2;
+    flex-shrink: 0;
+    justify-content: center;
+    width: calc(var(--af-space-4) + var(--af-space-3) + var(--af-space-1));
+    min-height: calc(var(--af-space-4) + var(--af-space-3) + var(--af-space-1));
+  }
+  /* The microphone alone, the same 44px square in every state; the pressed
+   * fill and outline carry Listening. */
+  .af-session-first .af-voice-words { display: none; }
+  .af-session-first .af-term-voice[aria-pressed="true"] {
+    outline: calc(var(--af-space-1) / 2) solid var(--af-accent);
+    outline-offset: calc(var(--af-space-1) * -0.5);
+  }
+  /* While the connection is down there is nothing to dictate into, and the
+   * Reconnecting chip needs the room. */
+  .af-session-first .af-appbar:has(> .af-term-conn:not([hidden])) .af-term-voice { display: none; }
+  /* Outside the session-first composition a phone shows no terminal to type
+   * into (a Docs tab, another view), and its app bar has no room. */
+  .af-app:not(.af-session-first) .af-term-voice { display: none; }
   /* The strip of Proposal shortcuts can be as long as the session has Proposal tabs: the group gives way
    * (its shortcuts scroll) so the app menu behind it, which holds the tab bar, never leaves the screen. */
   .af-session-first .af-term-new-group { order: 3; flex-shrink: 1; min-width: 0; }
