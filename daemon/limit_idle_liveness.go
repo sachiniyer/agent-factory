@@ -86,12 +86,6 @@ func (m *Manager) resolveIdleLiveness(instance *session.Instance, content string
 			return
 		}
 	}
-	// Unchanged since a confirmed delivery: the agent has not painted the
-	// turn yet, so keep the last-known liveness (#8317). After the limit read,
-	// so a wall still parks on this tick.
-	if instance.DeliveredTurnUnpainted(nowFunc()) {
-		return
-	}
 	if task.IsWorkingContent(content, agent) {
 		// Still mid-turn behind a still pane: hold Running so the #1766 status dot
 		// stays dark. Settling Ready here is the green flash (#1766 says green ==
