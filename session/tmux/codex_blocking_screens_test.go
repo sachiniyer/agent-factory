@@ -299,7 +299,7 @@ func TestCodexHoldTextIsBuiltFromTheClosedSet(t *testing.T) {
 	for kind := range dialogHoldSubjects {
 		if kind != DialogHoldCodexHooks && kind != DialogHoldCodexApproval {
 			require.False(t, DialogHoldAwaitsUser(kind), kind)
-			require.Equal(t, "widen the pane or window and retry", DialogHoldCreateRemedy(kind), kind)
+			require.Equal(t, "widen the pane or window if it is too small for that screen; otherwise start the agent in that folder yourself, answer the screen there, and retry", DialogHoldCreateRemedy(kind), kind)
 			require.Empty(t, DialogHoldSendHint(kind), kind)
 		}
 	}

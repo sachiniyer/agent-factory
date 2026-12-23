@@ -214,7 +214,8 @@ func claudeComposerPromptText(line string, boxed bool) (text string, ok bool) {
 // reads: the folder-trust dialogs, reworded and legacy, the 2.1.322 MCP-server
 // dialog, the multi-server picker's submit row, and the old MCP modal.
 var claudeComposerOptionLabels = []string{
-	claudeTrustAffirmativeLabel, claudeFolderTrustExitLabel, claudeLegacyTrustProceedLabel,
+	claudeTrustAffirmativeLabels[0], claudeTrustAffirmativeLabels[1], claudeTrustAffirmativeLabels[2],
+	claudeFolderTrustExitLabel, claudeLegacyTrustProceedLabel,
 	claudeMCPServerUseLabel, claudeMCPServerUseAllLabel, claudeMCPServerDeclineLabel,
 	claudeMCPServersSubmitLabel, "Yes", "No",
 }
