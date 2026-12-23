@@ -224,13 +224,13 @@ func TestRefreshWorktreeMissing_CededWriteIsRetried(t *testing.T) {
 	_, changed = inst.RefreshWorktreeMissing()
 	require.True(t, changed)
 	require.NoError(t, inst.Transition(session.BeginArchive()))
-	require.False(t, manager.persistWorktreeMissing(repoID, inst))
+	require.False(t, manager.persistWorktreesMissing(repoID, []owedWorktreeWrite{{instance: inst}})[0])
 	rec := recordFor(t, repoID, "ceded")
 	require.NotNil(t, rec)
 	assert.False(t, rec.Worktree.Missing, "a write that cedes to an op must not land")
 
 	require.NoError(t, inst.Transition(session.CancelArchive()))
-	manager.refreshWorktreeMissing(repoID, inst)
+	manager.refreshWorktreesMissing([]worktreeProbeTarget{{repoID: repoID, instance: inst}})
 	rec = recordFor(t, repoID, "ceded")
 	require.NotNil(t, rec)
 	assert.True(t, rec.Worktree.Missing, "the ceded transition is retried and lands")
@@ -277,7 +277,7 @@ func TestPersistWorktreeMissing_KilledMidWritePublishesAndQueuesNothing(t *testi
 
 	// Control: a tracked row's transition is published, so silence below is the
 	// kill gate rather than a hub that never delivers.
-	require.True(t, manager.persistWorktreeMissing(repoID, survivor))
+	require.True(t, manager.persistWorktreesMissing(repoID, []owedWorktreeWrite{{instance: survivor}})[0])
 	select {
 	case ev := <-events:
 		require.Equal(t, agentproto.EventSessionUpdated, ev.Type)
@@ -304,7 +304,7 @@ func TestPersistWorktreeMissing_KilledMidWritePublishesAndQueuesNothing(t *testi
 		manager.mu.Unlock()
 		return nil
 	}
-	assert.False(t, manager.persistWorktreeMissing(repoID, killed))
+	assert.False(t, manager.persistWorktreesMissing(repoID, []owedWorktreeWrite{{instance: killed}})[0])
 
 	select {
 	case ev := <-events:

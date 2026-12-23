@@ -198,7 +198,7 @@ func TestOwedReconnectIsRetriedWhenDueAndDroppedWithItsRow(t *testing.T) {
 	inst := fx.reloaded(t, "rebooted")
 	require.True(t, inst.HookRuntimeUnbound())
 
-	fx.m.oweHostReconnect(fx.repoID, inst)
+	fx.m.oweHostReconnect(fx.repoID, inst, nil)
 	fx.m.backgroundMutationWG.Wait()
 	require.Equal(t, 1, fx.resumes(t))
 
@@ -243,7 +243,7 @@ func TestOwedReconnectStaysArmedAcrossErrNoResumeCmd(t *testing.T) {
 	// first attempt collapses to ErrNoResumeCmd without running resume_cmd.
 	require.NoError(t, os.WriteFile(cfgPath, []byte("= not valid toml [[[[\n"), 0o644))
 
-	fx.m.oweHostReconnect(fx.repoID, inst)
+	fx.m.oweHostReconnect(fx.repoID, inst, nil)
 	fx.m.backgroundMutationWG.Wait()
 	assert.Equal(t, 0, fx.resumes(t), "resume_cmd never ran: the config was unreadable")
 

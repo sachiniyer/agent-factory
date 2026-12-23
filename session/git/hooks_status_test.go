@@ -93,3 +93,20 @@ func TestHookRunStatusNoCommandsNeverRunning(t *testing.T) {
 		t.Fatalf("status of an empty run = %+v, want not running", st)
 	}
 }
+
+// A rebuild joins the previous runner but not its status tracker, so that
+// tracker's finish can land after the next run's begin. It must leave the
+// next run reading as running (#8721).
+func TestHookRunStatusLateFinishLeavesTheNextRunRunning(t *testing.T) {
+	var s hookRunStatus
+	first := s.begin()
+	s.begin()
+	s.entryStarted("/tmp/second-run.log")
+	ended := make(chan struct{})
+	close(ended)
+	s.track(first, ended) // a closed channel finishes on this goroutine
+
+	if !s.running || s.outputLog != "/tmp/second-run.log" {
+		t.Fatalf("after the first run's late finish: running=%v outputLog=%q, want the second run still running with its log", s.running, s.outputLog)
+	}
+}
