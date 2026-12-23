@@ -233,8 +233,9 @@ func (m *Manager) wakeUnreachableHost(repoID string, inst *session.Instance) {
 // starts a hook row's first wake (an ssh/sandbox row's first attempt was that
 // reattach). Nothing else would retry it: a row with no client is
 // never probed, so a host paused or down while the daemon was down stayed lost
-// for good. Hook rows and ssh/sandbox rows (#5571 W1.6) alike.
-func (m *Manager) oweHostReconnect(repoID string, inst *session.Instance) {
+// for good. Hook rows and ssh/sandbox rows (#5571 W1.6) alike; an ssh/sandbox
+// row shows cause, the reattach's error, as ssh said it.
+func (m *Manager) oweHostReconnect(repoID string, inst *session.Instance, cause error) {
 	sandbox := inst.SandboxRuntimeUnbound()
 	if !sandbox && !inst.HookRuntimeUnbound() {
 		return
@@ -248,6 +249,9 @@ func (m *Manager) oweHostReconnect(repoID string, inst *session.Instance) {
 		st.nextAt = nowFunc().Add(hostWakeBackoffBase)
 	}
 	m.mu.Unlock()
+	if sandbox {
+		inst.SetUnreachable(cause)
+	}
 	if !sandbox {
 		m.startOwedReconnect(st)
 	}
@@ -303,15 +307,18 @@ func (m *Manager) startOwedReconnect(st *hostWakeState) {
 			// An ssh/sandbox host has no resume_cmd; it comes back by itself. The
 			// attempt is the startup reattach: it binds the workspace the row
 			// recorded, or restarts a dead agent-server in place, and never
-			// provisions, clones or reaps (#5571 W1.6). An answered reattach is
-			// transport evidence, so the outage note retires; settleHostWake then
-			// publishes the recovered row.
+			// provisions, clones or reaps (#5571 W1.6). Its outcome goes on the
+			// row's outage note, unclassified: a failure shows ssh's own words (a
+			// refused login, a changed host key), an answer retires the note.
+			// settleHostWake then publishes the row.
 			err := m.reattachRow(st.rowKey, inst)
-			if err == nil {
+			switch {
+			case err == nil:
 				inst.ClearUnreachable()
-			}
-			if errors.Is(err, session.ErrReattachIneligible) {
+			case errors.Is(err, session.ErrReattachIneligible):
 				return nil
+			default:
+				inst.SetUnreachable(err)
 			}
 			return err
 		}

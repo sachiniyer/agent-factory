@@ -39,6 +39,8 @@ type returningHost struct {
 	watch         *session.Instance
 	killAtDial    []bool
 	projectedKill []bool
+	// refusal, when set, is what ssh says instead of a timeout while the host is down.
+	refusal string
 }
 
 func newReturningHost(t *testing.T) *returningHost {
@@ -66,8 +68,12 @@ func (h *returningHost) tunnel(string) (*session.AgentServerEndpoint, error) {
 		h.killAtDial = append(h.killAtDial, h.watch.CanKill())
 		h.projectedKill = append(h.projectedKill, h.watch.ToInstanceData().CanKill)
 	}
+	refusal := h.refusal
 	h.mu.Unlock()
 	if !h.up.Load() {
+		if refusal != "" {
+			return nil, errors.New(refusal)
+		}
 		return nil, errors.New("ssh: connect to host sandbox-host port 22: Connection timed out")
 	}
 	return &session.AgentServerEndpoint{URL: h.srv.URL}, nil
@@ -261,25 +267,43 @@ func TestUnboundSandboxRowIsReattachedAutomaticallyWhenItsHostReturns(t *testing
 	manager, repoID, repoPath := newStatusTestManager(t)
 	host := newReturningHost(t)
 	inst, reaps := reloadUnboundSandboxRow(t, manager, repoID, repoPath, "auto-back", "", host)
-	inst.SetUnreachable(errors.New("ssh: connect to host sandbox-host port 22: Connection timed out"))
 	_, events := manager.events.subscribe()
+	// The host refuses af's login: the row must say so, in ssh's words, rather
+	// than read plain Lost while the retry runs (independent review on f9acbf03).
+	host.mu.Lock()
+	host.refusal = "sandbox@sandbox-host: Permission denied (publickey)."
+	host.mu.Unlock()
+	causeOnRow := func(when string) {
+		t.Helper()
+		u := inst.UnreachableSnapshot()
+		require.NotNil(t, u, "%s: the row does not show why the reattach failed", when)
+		assert.Contains(t, u.Error, "Permission denied (publickey)", when)
+		projected := inst.ToInstanceData().Unreachable
+		require.NotNil(t, projected, "%s: list, get and the clients do not see the cause", when)
+		assert.Contains(t, projected.Error, "Permission denied (publickey)", when)
+	}
 
-	// Daemon start, host down: the startup reattach fails and the row is owed.
+	// Daemon start, login refused: the startup reattach fails and the row is owed.
 	manager.reattachRestoredRuntimes()
 	manager.reattachRuns.wg.Wait()
 	manager.backgroundMutationWG.Wait()
 	require.Equal(t, 1, host.dials(), "the startup reattach dialed once")
 	require.True(t, inst.SandboxRuntimeUnbound())
+	causeOnRow("after the startup reattach")
+	// A status tick must not wipe it: the poll skips an unstarted row.
+	manager.refreshInstanceStatus(repoID, inst)
+	causeOnRow("after a status tick")
 
 	sweepOnce(manager)
 	assert.Equal(t, 1, host.dials(), "the retry waits for its backoff")
 
 	advance(hostWakeBackoffBase + time.Second)
 	sweepOnce(manager)
-	assert.Equal(t, 2, host.dials(), "the sweep retried the reattach")
-	assert.True(t, inst.SandboxRuntimeUnbound(), "a host still down leaves the row as it was")
+	assert.Equal(t, 2, host.dials(), "the sweep retried the reattach, refused login or not")
+	assert.True(t, inst.SandboxRuntimeUnbound(), "a refused host leaves the row as it was")
 	assert.False(t, inst.Started())
 	assert.Equal(t, session.LiveLost, inst.GetLiveness())
+	causeOnRow("after a failed retry")
 
 	// The host returns: the next due sweep binds the workspace the row recorded.
 	host.up.Store(true)
@@ -289,7 +313,7 @@ func TestUnboundSandboxRowIsReattachedAutomaticallyWhenItsHostReturns(t *testing
 	assert.False(t, inst.SandboxRuntimeUnbound(), "the row is bound to its agent-server again")
 	assert.True(t, inst.Started())
 	assert.NotEqual(t, session.LiveLost, inst.GetLiveness())
-	assert.Nil(t, inst.UnreachableSnapshot(), "the answered reattach retires the outage note")
+	assert.Nil(t, inst.UnreachableSnapshot(), "the answered reattach retires the outage note and its cause")
 	assert.Zero(t, reaps.Load(), "the automatic recovery reaped the workspace")
 	for _, p := range host.requested() {
 		assert.False(t, strings.Contains(p, "provision") || strings.Contains(p, "launch"),

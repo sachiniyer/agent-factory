@@ -2405,8 +2405,11 @@ What the sandbox host needs, and what af does to it:
     the row is left exactly as it was. The daemon also retries the same
     reattach on its own, in the background: after 1 minute, then doubling to
     every 30 minutes, with at most 4 such attempts running at once across all
-    sessions. So the row comes back without
-    a restore once its host answers. That retry only reattaches: it never
+    sessions. So the row comes back without a restore once its host accepts
+    the connection. Until then the row shows as unreachable with the last
+    attempt's error as ssh reported it (a refused login or a changed host key
+    included), and it keeps retrying whatever the error: af does not guess
+    which failures are permanent. That retry only reattaches: it never
     provisions, clones or reaps. Rows already in this state from an earlier af
     version take the same path. While the restore's reattach runs, the row
     shows the restore in progress and Kill is not offered. If the daemon exits
