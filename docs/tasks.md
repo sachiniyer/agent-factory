@@ -368,7 +368,8 @@ for you.** Archiving is restorable, but an archived worktree is retained whole â
 gitignored build output included. `af sessions prune` reclaims archives older than a
 cutoff, but it refuses any worktree still holding uncommitted or ignored files, since
 those may be the only copy of that output â€” so a daily task set to `archive` trades a
-session leak for a disk one that only manual cleanup or a commit clears. Killing
+session leak for a disk one that only cleanup or a commit clears (the
+[archive cleanup hook](configuration.md#archive-cleanup-hook) can run that cleanup on a schedule). Killing
 reclaims that space and prunes the session's own branch, which is the right trade when
 the run's output already lives somewhere durable: a pushed branch, or a merged PR. A run
 you might need to read afterwards wants `archive`; a run whose result is already in git

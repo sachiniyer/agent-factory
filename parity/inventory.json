@@ -2525,6 +2525,7 @@
       "af sessions prune --all": "session.prune",
       "af sessions prune --apply": "session.prune",
       "af sessions prune --forget-record": "session.prune",
+      "af sessions prune --id": "session.prune",
       "af sessions prune --yes": "session.prune",
       "af sessions prune --help": "meta.discovery",
       "af sessions prune --older-than": "session.prune",

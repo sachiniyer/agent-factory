@@ -1,0 +1,266 @@
+package daemon
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/sachiniyer/agent-factory/session"
+)
+
+func archiveCleanupTestManager(t *testing.T, command string) (*Manager, string, string) {
+	t.Helper()
+	manager, repoID, repoPath := newStatusTestManager(t)
+	setArchiveCleanupConfig(manager, command)
+	return manager, repoID, repoPath
+}
+
+func setArchiveCleanupConfig(m *Manager, command string) {
+	cfg := *m.Config()
+	cfg.ArchiveCleanupCommand = command
+	cfg.ArchiveCleanupAfter = "30d"
+	m.cfg = &cfg
+	if p := m.live.Load(); p != nil {
+		next := *p
+		next.cfg = &cfg
+		m.live.Store(&next)
+	}
+}
+
+// seedArchivedRows adds n archived rows, archived 31..31+n days ago, without
+// worktrees: the pass reads records only, so a thousand-row backlog stays cheap.
+func seedArchivedRows(t *testing.T, m *Manager, repoID string, n int) []string {
+	t.Helper()
+	ids := make([]string, n)
+	for i := range n {
+		id := fmt.Sprintf("backlog-%04d", i)
+		archivedAt := time.Now().Add(-time.Duration(31*24+n-i) * time.Hour)
+		inst, err := session.FromInstanceData(session.InstanceData{
+			ID: id, Title: id, Status: session.Archived, Liveness: session.LiveArchived,
+			CreatedAt: archivedAt.Add(-time.Hour), UpdatedAt: archivedAt, ArchivedAt: archivedAt,
+			Branch: "af/" + id,
+			Worktree: session.GitWorktreeData{RepoPath: "/repos/p", WorktreePath: "/archives/" + id,
+				SessionName: id, BranchName: "af/" + id},
+		})
+		require.NoError(t, err)
+		m.mu.Lock()
+		m.instances[daemonInstanceKey(repoID, id)] = inst
+		m.mu.Unlock()
+		ids[i] = id
+	}
+	return ids
+}
+
+func stubArchiveCleanupRun(t *testing.T, fn func(context.Context, string, session.InstanceData, []string) error) {
+	t.Helper()
+	prev := archiveCleanupRun
+	archiveCleanupRun = fn
+	t.Cleanup(func() { archiveCleanupRun = prev })
+}
+
+func TestArchiveCleanupDue(t *testing.T) {
+	now := time.Now()
+	old := now.Add(-40 * 24 * time.Hour)
+	base := session.InstanceData{Liveness: session.LiveArchived, CreatedAt: old.Add(-time.Hour), UpdatedAt: old, ArchivedAt: old}
+	after := 30 * 24 * time.Hour
+	assert.True(t, archiveCleanupDue(base, after, now))
+
+	for name, mutate := range map[string]func(*session.InstanceData){
+		"live":          func(d *session.InstanceData) { d.Liveness = session.LiveReady },
+		"pruned":        func(d *session.InstanceData) { d.PrunedAt = now },
+		"killed":        func(d *session.InstanceData) { d.UserKilled = true },
+		"in flight":     func(d *session.InstanceData) { d.InFlightOp = session.OpArchiving },
+		"too recent":    func(d *session.InstanceData) { d.ArchivedAt = now.Add(-time.Hour) },
+		"unprovable":    func(d *session.InstanceData) { d.ArchivedAt = time.Time{}; d.UpdatedAt = d.CreatedAt },
+		"legacy recent": func(d *session.InstanceData) { d.ArchivedAt = time.Time{}; d.UpdatedAt = now },
+	} {
+		d := base
+		mutate(&d)
+		assert.False(t, archiveCleanupDue(d, after, now), name)
+	}
+	legacy := base
+	legacy.ArchivedAt = time.Time{}
+	assert.True(t, archiveCleanupDue(legacy, after, now), "a legacy row falls back to updated_at, as prune does")
+}
+
+// TestArchiveCleanupPass_BacklogRestartContinuesWithoutRepeats is #6316's
+// first-run case: over a thousand archives are due the moment the keys are set.
+// A shutdown part-way through stops the pass, hands back the interrupted
+// attempt, and the next daemon finishes the rest without running any finished
+// session again.
+func TestArchiveCleanupPass_BacklogRestartContinuesWithoutRepeats(t *testing.T) {
+	manager, repoID, _ := archiveCleanupTestManager(t, "true")
+	ids := seedArchivedRows(t, manager, repoID, 1200)
+
+	var mu sync.Mutex
+	runs := map[string]int{}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	stubArchiveCleanupRun(t, func(c context.Context, _ string, d session.InstanceData, _ []string) error {
+		mu.Lock()
+		runs[d.ID]++
+		n := len(runs)
+		mu.Unlock()
+		if n == 500 {
+			cancel() // the daemon is stopping while this one runs
+			<-c.Done()
+			return c.Err()
+		}
+		return nil
+	})
+	manager.runArchiveCleanupPass(ctx)
+
+	st, err := loadArchiveCleanupState()
+	require.NoError(t, err)
+	assert.Len(t, st.Done, 499)
+	assert.Empty(t, st.Failed, "an attempt cut off by shutdown is handed back")
+	assert.Equal(t, ids[0], st.Done[0], "oldest archive first")
+
+	// A new daemon on the same AF home, with the same rows.
+	restarted := archiveCleanupTestManagerSameHome(t, manager)
+	stubArchiveCleanupRun(t, func(_ context.Context, _ string, d session.InstanceData, _ []string) error {
+		mu.Lock()
+		runs[d.ID]++
+		mu.Unlock()
+		return nil
+	})
+	restarted.runArchiveCleanupPass(context.Background())
+
+	require.Len(t, runs, len(ids))
+	for _, id := range ids {
+		want := 1
+		if id == ids[499] {
+			want = 2 // interrupted, then run again
+		}
+		assert.Equalf(t, want, runs[id], "session %s", id)
+	}
+	st, err = loadArchiveCleanupState()
+	require.NoError(t, err)
+	assert.Len(t, st.Done, len(ids))
+
+	// A further pass runs nothing.
+	before := len(runs)
+	restarted.runArchiveCleanupPass(context.Background())
+	assert.Len(t, runs, before)
+}
+
+// archiveCleanupTestManagerSameHome builds a second Manager over the first
+// one's AF home and rows: a restarted daemon.
+func archiveCleanupTestManagerSameHome(t *testing.T, prev *Manager) *Manager {
+	t.Helper()
+	next, err := NewManager(prev.Config())
+	require.NoError(t, err)
+	prev.mu.Lock()
+	for key, inst := range prev.instances {
+		next.mu.Lock()
+		next.instances[key] = inst
+		next.mu.Unlock()
+	}
+	prev.mu.Unlock()
+	return next
+}
+
+// TestArchiveCleanupPass_RetriesThenGivesUp: a failing command is retried at
+// later passes up to the limit, and the last failure names the session, the
+// reason from the command's output, and the archive path. A changed command
+// starts afresh.
+func TestArchiveCleanupPass_RetriesThenGivesUp(t *testing.T) {
+	manager, repoID, _ := archiveCleanupTestManager(t,
+		`echo "af sessions prune: session $AF_SESSION_ID was skipped: uncommitted files" >&2; exit 3`)
+	ids := seedArchivedRows(t, manager, repoID, 1)
+	warnings := captureWarnings(t)
+
+	for range archiveCleanupMaxAttempts + 2 {
+		manager.runArchiveCleanupPass(context.Background())
+	}
+	st, err := loadArchiveCleanupState()
+	require.NoError(t, err)
+	assert.Equal(t, archiveCleanupMaxAttempts, st.Failed[ids[0]])
+	assert.Empty(t, st.Done)
+	out := warnings.String()
+	assert.Contains(t, out, "giving up on session")
+	assert.Contains(t, out, ids[0])
+	assert.Contains(t, out, "uncommitted files")
+	assert.Contains(t, out, "/archives/"+ids[0])
+	assert.Contains(t, out, "full output:")
+
+	setArchiveCleanupConfig(manager, "true")
+	manager.runArchiveCleanupPass(context.Background())
+	st, err = loadArchiveCleanupState()
+	require.NoError(t, err)
+	assert.Equal(t, []string{ids[0]}, st.Done)
+	assert.Empty(t, st.Failed)
+}
+
+// TestArchiveCleanupCommandEnvironment pins what the command receives.
+func TestArchiveCleanupCommandEnvironment(t *testing.T) {
+	t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
+	out := t.TempDir() + "/env"
+	at := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	err := runArchiveCleanupCommand(context.Background(),
+		`printf '%s|%s|%s|%s|%s|%s|%s' "$AF_SESSION_ID" "$AF_SESSION_TITLE" "$AF_REPO_ROOT" "$AF_ARCHIVE_PATH" "$AF_BRANCH" "$AF_ARCHIVED_AT" "$(ls -A)" > `+out,
+		session.InstanceData{ID: "sid", Title: "t", ArchivedAt: at, Branch: "af/t",
+			Worktree: session.GitWorktreeData{RepoPath: "/r", WorktreePath: "/a"}}, nil)
+	require.NoError(t, err)
+	got, err := os.ReadFile(out)
+	require.NoError(t, err)
+	assert.Equal(t, "sid|t|/r|/a|af/t|2026-01-02T03:04:05Z|", string(got), "an empty scratch cwd")
+}
+
+// TestArchiveCleanupLoop_DoesNotBlockArchiveOrShutdown: while a cleanup command
+// runs, the manager lock is free and a session can be archived; stopping the
+// daemon kills the running command rather than waiting out its timeout.
+func TestArchiveCleanupLoop_DoesNotBlockArchiveOrShutdown(t *testing.T) {
+	manager, repoID, repoPath := archiveCleanupTestManager(t, "sleep 600")
+	seedArchivedRows(t, manager, repoID, 3)
+	prevDelay := archiveCleanupFirstDelay
+	archiveCleanupFirstDelay = time.Millisecond
+	t.Cleanup(func() { archiveCleanupFirstDelay = prevDelay })
+
+	stopCh := make(chan struct{})
+	var wg sync.WaitGroup
+	startArchiveCleanupLoop(manager, stopCh, &wg)
+
+	require.Eventually(t, func() bool {
+		st, err := loadArchiveCleanupState()
+		return err == nil && len(st.Failed) == 1
+	}, 10*time.Second, 10*time.Millisecond, "the first command never started")
+
+	require.True(t, manager.mu.TryLock(), "a running cleanup command must not hold the manager lock")
+	manager.mu.Unlock()
+
+	inst, _ := registerArchivable(t, manager, repoID, repoPath, "archived-during-cleanup")
+	inst.SetBackend(&recoverFakeBackend{FakeBackend: session.NewFakeBackend()})
+	archived := make(chan error, 1)
+	go func() {
+		_, _, err := manager.ArchiveSession(ArchiveSessionRequest{Title: "archived-during-cleanup", RepoID: repoID})
+		archived <- err
+	}()
+	select {
+	case err := <-archived:
+		require.NoError(t, err)
+	case <-time.After(30 * time.Second):
+		t.Fatal("archiving waited on a running cleanup command")
+	}
+
+	start := time.Now()
+	close(stopCh)
+	done := make(chan struct{})
+	go func() { wg.Wait(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("shutdown waited on a running cleanup command")
+	}
+	assert.Less(t, time.Since(start), 10*time.Second)
+	st, err := loadArchiveCleanupState()
+	require.NoError(t, err)
+	assert.Empty(t, st.Failed, "the attempt shutdown interrupted is handed back")
+	assert.Empty(t, st.Done)
+}

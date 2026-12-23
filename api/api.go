@@ -930,6 +930,8 @@ func init() {
 		"With --apply: skip the confirmation prompt (required when stdin is not a terminal)")
 	sessionsPruneCmd.Flags().BoolVar(&sessionsPruneAllFlag, "all", false,
 		"Span every project instead of only the current/--repo one")
+	sessionsPruneCmd.Flags().StringVar(&sessionsPruneIDFlag, "id", "",
+		"Limit the run to the session with this stable id; exits non-zero, naming the reason, when that session is skipped")
 	sessionsPruneCmd.Flags().BoolVar(&sessionsPruneForgetRecordFlag, "forget-record", false,
 		"Mark skips taken on identity grounds; with --apply, drop those rows' af records while leaving their directories in place")
 	SessionsCmd.AddCommand(sessionsPruneCmd)

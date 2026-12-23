@@ -1262,6 +1262,10 @@ Settable keys:
   on_archive_command         shell command run before a local worktree moves into the archive, or "" to disable
   move_cmd                   script run on the daemon host when moving a live session to a
                              sandbox, or "" for none (global-only)
+  archive_cleanup_after      age (e.g. 30d, 2w, 720h) after which the daemon runs archive_cleanup_command
+                             for an archived session, or "" to disable (global-only)
+  archive_cleanup_command    shell command run once per archived session past archive_cleanup_after,
+                             e.g. af sessions prune --id "$AF_SESSION_ID" --older-than 30d --apply --yes (global-only)
   worktree_root              subdirectory | sibling
   projects_root              absolute path on the daemon host where af projects add <git-url> clones (default <af home>/projects)
   detach_keys                string (e.g. ctrl-w)
@@ -3359,6 +3363,11 @@ ignored files are skipped with their reasons. A session whose origin
 repository is gone is refused too: the archived tree may be the work's last
 copy, so it is reported, not counted reclaimable.
 
+--id <session-id> limits the run to that one session, in whichever project
+holds it — the form archive_cleanup_command uses (#6316). If that session is
+skipped, the command prints the result and exits non-zero, naming the reason,
+so a hook never mistakes a refusal for a cleanup.
+
 --forget-record marks the skips taken on IDENTITY grounds — the occupant at
 the recorded archive path is not provably the session's. On a dry run it only
 marks them ("forgettable": true). With --apply those rows' af records are
@@ -3377,7 +3386,7 @@ one — a read must not write even a socket or a log. With no daemon up it
 refuses with guidance; pass --daemon-url or start af first.
 
 ```
-af sessions prune --older-than <duration> [--repo <path> | --all] [--apply [--yes]] [flags]
+af sessions prune --older-than <duration> [--repo <path> | --all | --id <session-id>] [--apply [--yes]] [flags]
 ```
 
 **Flags**
@@ -3387,6 +3396,7 @@ af sessions prune --older-than <duration> [--repo <path> | --all] [--apply [--ye
 | `--all` |  | Span every project instead of only the current/--repo one |
 | `--apply` |  | Delete the archived worktrees the dry run lists (the branch is kept; the row stays as a pruned tombstone) |
 | `--forget-record` |  | Mark skips taken on identity grounds; with --apply, drop those rows' af records while leaving their directories in place |
+| `--id` | `string` | Limit the run to the session with this stable id; exits non-zero, naming the reason, when that session is skipped |
 | `--older-than` | `string` | Report sessions archived longer than this duration ago (required, for example 30d or 720h for thirty days) |
 | `--yes` |  | With --apply: skip the confirmation prompt (required when stdin is not a terminal) |
 

@@ -36,6 +36,11 @@ type PruneSessionsRequest struct {
 	RepoID string `json:"repo_id,omitempty"`
 	// All selects every project the daemon holds records for.
 	All bool `json:"all,omitempty"`
+	// ID scopes the run to the one session with this stable id, in whichever
+	// project holds it (#6316): the archive cleanup hook prunes one session per
+	// run, and listing and sizing a whole project for each would not finish on a
+	// large archive. Exclusive with RepoID and All.
+	ID string `json:"id,omitempty"`
 	// OlderThan is a duration measured from each session's archive time —
 	// never from arbitrary record mutation. Day and week units work alongside
 	// Go's ("30d", "2w", "720h"). Required; prune has no default retention
@@ -194,11 +199,11 @@ func (m *Manager) PruneSessions(req PruneSessionsRequest) (PruneSessionsResponse
 	}
 	resp.OlderThan = olderThan
 	resp.ArchivedBefore = time.Now().Add(-duration)
-	if req.RepoID != "" && req.All {
-		return resp, fmt.Errorf("repo_id and all are mutually exclusive — the same scopes the CLI refuses to combine")
+	if req.RepoID != "" && req.All || req.ID != "" && (req.RepoID != "" || req.All) {
+		return resp, fmt.Errorf("repo_id, all and id are mutually exclusive — the same scopes the CLI refuses to combine")
 	}
-	if req.RepoID == "" && !req.All {
-		return resp, fmt.Errorf("a scope is required: pass repo_id for one project or all=true for every project")
+	if req.RepoID == "" && !req.All && req.ID == "" {
+		return resp, fmt.Errorf("a scope is required: pass repo_id for one project, all=true for every project, or id for one session")
 	}
 
 	if len(req.ForgetOnly) > 0 && !req.ForgetRecord {
@@ -238,14 +243,14 @@ func (m *Manager) pruneCandidates(req PruneSessionsRequest, cutoff time.Time) ([
 	m.mu.Lock()
 	for key, instance := range m.instances {
 		repoID, _ := splitDaemonInstanceKey(key)
-		if req.RepoID != "" && repoID != req.RepoID {
+		if req.RepoID != "" && repoID != req.RepoID || req.ID != "" && instance.ID != req.ID {
 			continue
 		}
 		rows = append(rows, candidateRow{repoID: repoID, instance: instance})
 	}
 	deleting := make(map[string]bool, len(m.projectDeletes))
 	for repoID := range m.projectDeletes {
-		if req.All || repoID == req.RepoID {
+		if req.All || req.ID != "" || repoID == req.RepoID {
 			deleting[repoID] = true
 		}
 	}
@@ -260,7 +265,7 @@ func (m *Manager) pruneCandidates(req PruneSessionsRequest, cutoff time.Time) ([
 	var pending []pendingRow
 	for key, p := range m.pendingCreates {
 		repoID, _ := splitDaemonInstanceKey(key)
-		if req.RepoID != "" && repoID != req.RepoID {
+		if req.RepoID != "" && repoID != req.RepoID || req.ID != "" {
 			continue
 		}
 		pending = append(pending, pendingRow{repoID: repoID, title: p.Title})
@@ -281,9 +286,16 @@ func (m *Manager) pruneCandidates(req PruneSessionsRequest, cutoff time.Time) ([
 	// pruned: a record that fails to load cannot be trusted to name the files
 	// deletion should remove, and the fences that would have made its claim
 	// safe only exist for materialized sessions.
-	ghosts, ghostWarns := m.pruneGhostRows(req)
-	warnings = append(warnings, ghostWarns...)
-	skipped = append(skipped, ghosts...)
+	if req.ID == "" {
+		ghosts, ghostWarns := m.pruneGhostRows(req)
+		warnings = append(warnings, ghostWarns...)
+		skipped = append(skipped, ghosts...)
+	} else if len(rows) == 0 {
+		// A one-session run that matched nothing reports it as a skip, so the
+		// caller can say so instead of reading an empty plan as a success.
+		skipped = append(skipped, PruneSkippedEntry{ID: req.ID, Title: req.ID,
+			Reason: "no session with this id is loaded in the daemon"})
+	}
 
 	for _, p := range pending {
 		if deleting[p.repoID] {

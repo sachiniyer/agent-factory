@@ -125,6 +125,7 @@ af sessions kill --forget-record <title>                  # drop ONLY af's recor
 af sessions restore <title>                               # restore an archived/lost/dead session
 af sessions prune --older-than 720h [--all]               # list disk reclaimable from old archives (dry run — af writes nothing)
 af sessions prune --older-than 720h --apply [--yes]       # delete the worktrees the plan lists (branch kept; row stays a pruned tombstone)
+af sessions prune --id <stable-id> --older-than 30d --apply --yes  # one session; exits non-zero naming the reason if it is skipped
 af sessions prune --older-than 720h --forget-record       # mark skips af takes on identity grounds; with --apply, drop those rows' records only
 ```
 

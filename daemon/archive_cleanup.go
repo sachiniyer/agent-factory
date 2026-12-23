@@ -1,0 +1,341 @@
+package daemon
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/sachiniyer/agent-factory/config"
+	"github.com/sachiniyer/agent-factory/internal/execgroup"
+	"github.com/sachiniyer/agent-factory/internal/hooklog"
+	"github.com/sachiniyer/agent-factory/internal/sessionenv"
+	"github.com/sachiniyer/agent-factory/log"
+	"github.com/sachiniyer/agent-factory/session"
+)
+
+// The archive cleanup hook (#6316). af deletes nothing on its own: once a
+// session has been archived for archive_cleanup_after, the daemon runs the
+// operator's archive_cleanup_command for it, and what that command removes is
+// the operator's choice — the documented one is
+// `af sessions prune --id "$AF_SESSION_ID" --older-than <age> --apply --yes`,
+// which keeps every prune refusal. Both keys are global-only (manifest), so a
+// repository can never make the daemon run a command.
+//
+// The pass runs on its own goroutine, one command at a time, holding no
+// manager lock while a command runs, so a long first pass over a large backlog
+// never stands between the daemon and creating, archiving or shutting down.
+
+// Package vars so tests can drive the loop without the production clock.
+var (
+	archiveCleanupFirstDelay = 5 * time.Minute
+	archiveCleanupInterval   = time.Hour
+	archiveCleanupTimeout    = 30 * time.Minute
+)
+
+// archiveCleanupMaxAttempts bounds the retries for one session: a command that
+// fails this many times is left alone until archive_cleanup_command changes.
+const archiveCleanupMaxAttempts = 3
+
+const archiveCleanupStateFile = "archive_cleanup.json"
+
+// archiveCleanupRun runs the command for one session. A var so tests can stand
+// in for the shell.
+var archiveCleanupRun = runArchiveCleanupCommand
+
+// archiveCleanupState is the durable record that keeps a restart from
+// repeating finished runs or resetting the retry budget. Failed counts belong
+// to Command: a changed command starts every failed session afresh. An attempt
+// is counted before the command starts, so a run cut off by a crash still
+// counts; one cut off by an orderly shutdown is handed back.
+type archiveCleanupState struct {
+	Command string         `json:"command"`
+	Done    []string       `json:"done,omitempty"`
+	Failed  map[string]int `json:"failed,omitempty"`
+}
+
+func archiveCleanupStatePath() (string, error) {
+	home, err := config.GetConfigDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(home, archiveCleanupStateFile), nil
+}
+
+func loadArchiveCleanupState() (archiveCleanupState, error) {
+	var st archiveCleanupState
+	path, err := archiveCleanupStatePath()
+	if err != nil {
+		return st, err
+	}
+	raw, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return st, nil
+	}
+	if err != nil {
+		return st, err
+	}
+	if err := json.Unmarshal(raw, &st); err != nil {
+		return st, fmt.Errorf("%s is corrupted: %w", path, err)
+	}
+	return st, nil
+}
+
+func saveArchiveCleanupState(st archiveCleanupState) error {
+	path, err := archiveCleanupStatePath()
+	if err != nil {
+		return err
+	}
+	sort.Strings(st.Done)
+	raw, err := json.Marshal(st)
+	if err != nil {
+		return err
+	}
+	return config.AtomicWriteFile(path, raw, 0o600)
+}
+
+// archiveCleanupDue is the daemon's whole judgment: the row is archived, not
+// already pruned or killed, has no operation in flight, and its archive time —
+// measured exactly as prune measures it — is provably older than after.
+// Everything else is the command's call.
+func archiveCleanupDue(data session.InstanceData, after time.Duration, now time.Time) bool {
+	if data.Liveness != session.LiveArchived || !data.PrunedAt.IsZero() || data.UserKilled ||
+		data.InFlightOp != session.OpNone {
+		return false
+	}
+	if data.ArchivedAt.IsZero() && (data.UpdatedAt.IsZero() || data.UpdatedAt.Equal(data.CreatedAt)) {
+		return false
+	}
+	return !session.ArchiveTimeFor(data).After(now.Add(-after))
+}
+
+func startArchiveCleanupLoop(m *Manager, stopCh <-chan struct{}, wg *sync.WaitGroup) {
+	ctx, cancel := context.WithCancel(context.Background())
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		defer cancel()
+		timer := time.NewTimer(archiveCleanupFirstDelay)
+		defer timer.Stop()
+		for {
+			select {
+			case <-stopCh:
+				return
+			case <-timer.C:
+			}
+			m.runArchiveCleanupPass(ctx)
+			timer.Reset(archiveCleanupInterval)
+		}
+	}()
+	// Shutdown cancels a running command (its process group is killed) instead
+	// of waiting out its timeout.
+	go func() {
+		select {
+		case <-stopCh:
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+}
+
+// archiveCleanupConfig reads the live keys. ok is false when the hook is off.
+func (m *Manager) archiveCleanupConfig() (cfg *config.Config, command string, after time.Duration, ok bool) {
+	cfg = m.Config()
+	command = strings.TrimSpace(cfg.ArchiveCleanupCommand)
+	after, err := cfg.ArchiveCleanupAfterDuration()
+	if err != nil {
+		if command != "" {
+			log.WarningLog.Printf("archive cleanup: not running: %v", err)
+		}
+		return cfg, command, 0, false
+	}
+	return cfg, command, after, command != "" && after > 0
+}
+
+// runArchiveCleanupPass runs the command once for each due session, oldest
+// archive first, until the list is done, the keys change, or ctx is cancelled.
+func (m *Manager) runArchiveCleanupPass(ctx context.Context) {
+	_, command, after, ok := m.archiveCleanupConfig()
+	if !ok || !m.Ready() {
+		return
+	}
+	st, err := loadArchiveCleanupState()
+	if err != nil {
+		// Never guess: without the record a pass could repeat finished runs.
+		log.WarningLog.Printf("archive cleanup: not running: cannot read its state: %v", err)
+		return
+	}
+	if st.Command != command {
+		st.Command, st.Failed = command, nil
+	}
+	if st.Failed == nil {
+		st.Failed = map[string]int{}
+	}
+	done := make(map[string]bool, len(st.Done))
+	for _, id := range st.Done {
+		done[id] = true
+	}
+
+	m.mu.Lock()
+	complete := len(m.skippedRepos) == 0
+	m.mu.Unlock()
+	instances := m.instanceList()
+	now := time.Now()
+	known := make(map[string]bool, len(instances))
+	var due []session.InstanceData
+	for _, inst := range instances {
+		data := inst.ToInstanceData()
+		known[data.ID] = true
+		if archiveCleanupDue(data, after, now) && !done[data.ID] && st.Failed[data.ID] < archiveCleanupMaxAttempts {
+			due = append(due, data)
+		}
+	}
+	// Forget sessions that no longer exist — but only when every repo loaded,
+	// or an unreadable repo's finished sessions would run again once it loads.
+	if complete {
+		st.Done = st.Done[:0]
+		for id := range done {
+			if known[id] {
+				st.Done = append(st.Done, id)
+			}
+		}
+		for id := range st.Failed {
+			if !known[id] {
+				delete(st.Failed, id)
+			}
+		}
+	}
+	if err := saveArchiveCleanupState(st); err != nil {
+		log.WarningLog.Printf("archive cleanup: not running: cannot record its state: %v", err)
+		return
+	}
+	sort.Slice(due, func(a, b int) bool {
+		return session.ArchiveTimeFor(due[a]).Before(session.ArchiveTimeFor(due[b]))
+	})
+	if len(due) > 0 {
+		log.InfoLog.Printf("archive cleanup: %d archived session(s) due", len(due))
+	}
+	for _, data := range due {
+		if ctx.Err() != nil {
+			return
+		}
+		// The keys are re-read for every session: a long pass must not keep
+		// running a command the operator has since changed or turned off.
+		cfg, current, currentAfter, ok := m.archiveCleanupConfig()
+		if !ok || current != command || currentAfter != after {
+			return
+		}
+		if !m.archiveCleanupStillDue(data.ID, after) {
+			continue
+		}
+		st.Failed[data.ID]++
+		attempt := st.Failed[data.ID]
+		if err := saveArchiveCleanupState(st); err != nil {
+			log.WarningLog.Printf("archive cleanup: stopping: cannot record an attempt: %v", err)
+			return
+		}
+		runErr := archiveCleanupRun(ctx, command, data, cfg.SessionEnvPassthrough)
+		switch {
+		case runErr != nil && ctx.Err() != nil:
+			// An orderly shutdown interrupted it: hand the attempt back.
+			st.Failed[data.ID]--
+			if st.Failed[data.ID] == 0 {
+				delete(st.Failed, data.ID)
+			}
+			_ = saveArchiveCleanupState(st)
+			return
+		case runErr == nil:
+			delete(st.Failed, data.ID)
+			st.Done = append(st.Done, data.ID)
+			log.InfoLog.Printf("archive cleanup: ran for session %q (%s)", data.Title, data.ID)
+		case attempt >= archiveCleanupMaxAttempts:
+			log.WarningLog.Printf("archive cleanup: giving up on session %q (%s) after %d attempts; its archive at %s is left as it is: %v",
+				data.Title, data.ID, attempt, data.Worktree.WorktreePath, runErr)
+		default:
+			log.WarningLog.Printf("archive cleanup: attempt %d of %d for session %q (%s) failed, retrying at a later check: %v",
+				attempt, archiveCleanupMaxAttempts, data.Title, data.ID, runErr)
+		}
+		if err := saveArchiveCleanupState(st); err != nil {
+			log.WarningLog.Printf("archive cleanup: stopping: cannot record a result: %v", err)
+			return
+		}
+	}
+}
+
+// archiveCleanupStillDue re-judges one row just before its command runs: a long
+// pass can outlive the snapshot, and a restored session must not be cleaned.
+func (m *Manager) archiveCleanupStillDue(id string, after time.Duration) bool {
+	for _, inst := range m.instanceList() {
+		if inst.ID == id {
+			return archiveCleanupDue(inst.ToInstanceData(), after, time.Now())
+		}
+	}
+	return false
+}
+
+// runArchiveCleanupCommand runs the operator's command for one session in an
+// empty scratch directory — never the archived worktree, which the command may
+// delete — with the hook environment and its output in a per-run hook log that
+// is kept on failure.
+func runArchiveCleanupCommand(parent context.Context, command string, data session.InstanceData, passthrough []string) error {
+	ctx, cancel := context.WithTimeout(parent, archiveCleanupTimeout)
+	defer cancel()
+	scratch, err := os.MkdirTemp("", "af-archive-cleanup-")
+	if err != nil {
+		return fmt.Errorf("create a working directory: %w", err)
+	}
+	defer os.RemoveAll(scratch)
+	outputFile, err := hooklog.Open(hooklog.ArchiveCleanup)
+	if err != nil {
+		return fmt.Errorf("create the output log: %w", err)
+	}
+	outputPath := outputFile.Name()
+
+	branch := data.Branch
+	if branch == "" {
+		branch = data.Worktree.BranchName
+	}
+	cmd := exec.CommandContext(ctx, "sh", "-c", command)
+	cmd.Dir = scratch
+	cmd.Env = append(
+		sessionenv.Filter(os.Environ(), "", passthrough),
+		"AF_SESSION_ID="+data.ID,
+		"AF_SESSION_TITLE="+data.Title,
+		"AF_REPO_ROOT="+data.Worktree.RepoPath,
+		"AF_ARCHIVE_PATH="+data.Worktree.WorktreePath,
+		"AF_BRANCH="+branch,
+		"AF_ARCHIVED_AT="+session.ArchiveTimeFor(data).UTC().Format(time.RFC3339),
+	)
+	cmd.Stdout = outputFile
+	cmd.Stderr = outputFile
+	cmd.WaitDelay = onArchiveHookWaitDelay
+	execgroup.Lead(cmd)
+	if err = cmd.Start(); err == nil {
+		err = cmd.Wait()
+	}
+	execgroup.Reap(cmd)
+	tail, readErr := hooklog.CloseAndReadTail(outputFile)
+	report := archiveHookReport(outputPath, tail, readErr)
+	// A deadline that lands as the shell exits 0 can still surface as an error
+	// from Wait; the shell's own clean exit is the outcome (see runOnArchiveHook).
+	if err != nil && cmd.ProcessState != nil && cmd.ProcessState.Exited() && cmd.ProcessState.ExitCode() == 0 {
+		err = nil
+	}
+	if err != nil {
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			return fmt.Errorf("timed out after %s%s", archiveCleanupTimeout, report)
+		}
+		return fmt.Errorf("%w%s", err, report)
+	}
+	if readErr == nil {
+		_ = hooklog.Remove(outputPath)
+	}
+	return nil
+}

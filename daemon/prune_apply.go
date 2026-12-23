@@ -270,7 +270,7 @@ func (m *Manager) pruneRows(req PruneSessionsRequest) []pruneRow {
 	defer m.mu.Unlock()
 	for key, instance := range m.instances {
 		repoID, _ := splitDaemonInstanceKey(key)
-		if req.RepoID != "" && repoID != req.RepoID {
+		if req.RepoID != "" && repoID != req.RepoID || req.ID != "" && instance.ID != req.ID {
 			continue
 		}
 		rows = append(rows, pruneRow{repoID: repoID, instance: instance})
