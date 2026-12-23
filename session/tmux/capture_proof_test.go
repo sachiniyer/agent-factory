@@ -56,7 +56,7 @@ func TestStatusCaptureProvesOnlyTheBoundLiveSession(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := identitySession(t, gen, tc.identity)
-			_, _, content, _, captured, _ := s.HasUpdatedObserved(nil)
+			_, _, content, _, captured, _ := s.HasUpdatedObserved(nil, false)
 			require.True(t, captured)
 			require.Equal(t, "idle pane\n", content, "the identity line is never pane content")
 			require.Equal(t, tc.proved, s.CaptureProvedLive())
@@ -76,7 +76,7 @@ func TestStatusCaptureProvesOnlyTheBoundLiveSession(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			s := identitySession(t, gen, "111 222 0 "+name)
 			s.home.incarnation, s.home.err = tc.incarnation, tc.err
-			_, _, _, _, captured, _ := s.HasUpdatedObserved(nil)
+			_, _, _, _, captured, _ := s.HasUpdatedObserved(nil, false)
 			require.True(t, captured)
 			require.False(t, s.CaptureProvedLive())
 		})
@@ -86,7 +86,7 @@ func TestStatusCaptureProvesOnlyTheBoundLiveSession(t *testing.T) {
 	// generation's death, reported on this poll rather than at the next
 	// identity probe, and its foreign pane is never handed back.
 	s := identitySession(t, gen, "999 222 0 "+name)
-	_, _, content, _, captured, _ := s.HasUpdatedObserved(nil)
+	_, _, content, _, captured, _ := s.HasUpdatedObserved(nil, false)
 	require.False(t, captured)
 	require.Empty(t, content)
 	require.False(t, s.CaptureProvedLive())
@@ -106,18 +106,18 @@ func TestStatusCaptureProofOnRealTmux(t *testing.T) {
 	t.Cleanup(func() { _, _ = s.Close() })
 
 	require.Eventually(t, func() bool {
-		_, _, content, _, captured, _ := s.HasUpdatedObserved(nil)
+		_, _, content, _, captured, _ := s.HasUpdatedObserved(nil, false)
 		return captured && strings.Contains(content, "ready") && !strings.Contains(content, captureIdentityPrefix)
 	}, 5*time.Second, 50*time.Millisecond)
 	s.home.mu.Lock()
 	s.home.incarnation, s.home.err = "", nil // as before any liveness probe
 	s.home.mu.Unlock()
-	s.HasUpdatedObserved(nil)
+	s.HasUpdatedObserved(nil, false)
 	require.False(t, s.CaptureProvedLive(), "no home verdict yet: the poll still probes")
 	exists, known, notOurs := s.ProbeSessionLiveness()
 	require.True(t, exists && known)
 	require.NoError(t, notOurs)
-	s.HasUpdatedObserved(nil)
+	s.HasUpdatedObserved(nil, false)
 	require.True(t, s.CaptureProvedLive(), "a live bound session of this home proves itself")
 
 	s.monitorMu.Lock()
@@ -127,7 +127,7 @@ func TestStatusCaptureProofOnRealTmux(t *testing.T) {
 	_, err := s.capturePaneContentTarget(context.Background(), gen.sessionID, gen, true)
 	require.Error(t, err, "display-message answers a dead $id, but the chained command must fail")
 	require.NoError(t, exec.Command("tmux", "new-session", "-d", "-s", s.sanitizedName, "sleep 300").Run())
-	_, _, _, _, captured, _ := s.HasUpdatedObserved(nil)
+	_, _, _, _, captured, _ := s.HasUpdatedObserved(nil, false)
 	require.False(t, captured, "the recreated session must not answer for the bound generation")
 	require.False(t, s.CaptureProvedLive())
 }
@@ -149,7 +149,7 @@ func TestStatusCaptureNeverProvesAnotherHomesSession(t *testing.T) {
 	s.monitor = &statusMonitor{generation: &tmuxGeneration{sessionID: f[0], serverPID: f[1], created: f[2]}, lastGenerationProbe: time.Now()}
 	_, _, notOurs := s.ProbeSessionLiveness()
 	require.Error(t, notOurs, "premise: the home check refuses another home's session")
-	_, _, _, _, captured, _ := s.HasUpdatedObserved(nil)
+	_, _, _, _, captured, _ := s.HasUpdatedObserved(nil, false)
 	require.True(t, captured)
 	require.False(t, s.CaptureProvedLive(), "another home's session never skips the probe")
 }
