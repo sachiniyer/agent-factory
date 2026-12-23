@@ -487,13 +487,8 @@ func (s *Service) Detach(sessionID string) (*DetachResult, error) {
 	return res, nil
 }
 
-// Changes returns the edits the session has not seen and moves its cursor.
-func (s *Service) Changes(sessionID string) (*Changes, error) {
-	return s.ChangesOf(sessionID, "")
-}
-
-// ChangesOf is Changes for a working copy that names its proposal
-// (Store.ChangesOf).
+// ChangesOf returns the edits the session has not seen and moves its cursor;
+// slug names the proposal the working copy holds (Store.ChangesOf).
 func (s *Service) ChangesOf(sessionID, slug string) (*Changes, error) {
 	r, err := s.sessionTarget(sessionID)
 	if err != nil {

@@ -10,14 +10,7 @@ import "github.com/mattn/go-runewidth"
 // never vanish ends its list with a short form, and one that may yield to a
 // status glyph ends it with "". The name then truncates into whatever the chosen
 // badge leaves.
-//
-// Without the share, a limit row's "[limit] resets Nov 1 9am " ate the whole
-// title cell and five limited rows read identically, and the active tab's
-// " · open" cut its own label to "Ter…".
 func fitNameAndBadge(name string, forms []string, avail int) (string, string) {
-	if len(forms) == 0 {
-		forms = []string{""}
-	}
 	nameW := runewidth.StringWidth(name)
 	share := min(nameW, max(0, (2*avail+2)/3))
 	badge := forms[len(forms)-1]

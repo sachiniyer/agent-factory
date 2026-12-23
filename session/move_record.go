@@ -79,6 +79,16 @@ func (e MoveEndpoint) identified() error {
 	return nil
 }
 
+// nothingMade reports a move that stopped before its destination: Provision
+// records what identifies the destination before it makes anything, so a
+// provisioning record with no identity at all has nothing to reap. A move
+// refused there (a local branch that diverged, say) resumes its source.
+func (r *MoveRecord) nothingMade() bool {
+	d := r.Destination
+	return r.Phase.Base() == move.PhaseProvisioning && (d.BackendType == "local" || isSandboxBackendType(d.BackendType)) &&
+		d.Worktree == nil && d.RuntimeCleanup == nil && d.TmuxName == "" && r.Branch == nil
+}
+
 // Recovery is the action a restarted daemon takes for the move, checked against
 // what the record holds. Every check runs before any effect: a rollback whose
 // source cannot be restored is held before the destination is reaped, since the
@@ -92,6 +102,9 @@ func (r *MoveRecord) Recovery() (move.Action, error) {
 	case move.ActionResumeSource, move.ActionReapThenResume:
 		if err := r.Source.identified(); err != nil {
 			return move.ActionHold, fmt.Errorf("the session cannot be restored where it was: %w", err)
+		}
+		if a == move.ActionReapThenResume && r.nothingMade() {
+			return move.ActionResumeSource, nil
 		}
 		if a == move.ActionReapThenResume {
 			if err := r.Destination.identified(); err != nil {

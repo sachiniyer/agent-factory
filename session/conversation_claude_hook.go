@@ -3,7 +3,6 @@ package session
 import (
 	"errors"
 	"fmt"
-	"regexp"
 	"strings"
 	"time"
 
@@ -80,8 +79,6 @@ var ErrClaudeHookBusy = errors.New("busy")
 // reports it while the pane stays where it was.
 var claudeHookFollowedSources = map[string]bool{"startup": true, "resume": true, "clear": true}
 
-var claudeSessionIDPattern = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
-
 // claudeHookPaneGeneration reads the AF_SESSION_GEN the agent tab's tmux
 // session was launched with. A var so tests need no tmux server.
 var claudeHookPaneGeneration = func(ts *tmux.TmuxSession) (string, bool, error) {
@@ -137,7 +134,7 @@ func (i *Instance) FollowClaudeConversation(pane ClaudeHookPane, r ClaudeHookRep
 	if !claudeHookFollowedSources[r.Source] {
 		return false, nil
 	}
-	if !claudeSessionIDPattern.MatchString(r.ConversationID) {
+	if !providerConversationIDRE.MatchString(r.ConversationID) {
 		return false, fmt.Errorf("conversation id is not a Claude session id")
 	}
 	i.mu.Lock()

@@ -464,8 +464,8 @@ func TestLocalSessionPrereqsAtResolvesRelativeOverrideInWorkdir(t *testing.T) {
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "bin", "claude"), []byte("#!/bin/sh\n"), 0o755))
 	cfg := &config.Config{ProgramOverrides: map[string]string{"claude": "bin/claude"}}
 
-	require.NoError(t, LocalSessionPrereqsAt(cfg, "claude", dir))
-	require.Error(t, LocalSessionPrereqsAt(cfg, "claude", t.TempDir()), "a directory without bin/claude must be refused")
+	require.NoError(t, LocalSessionPrereqsConfirmed(cfg, "claude", dir, nil))
+	require.Error(t, LocalSessionPrereqsConfirmed(cfg, "claude", t.TempDir(), nil), "a directory without bin/claude must be refused")
 }
 
 // TestMissingProgramErrorNamesInstalledAgents pins #6404/#6427: a create whose
@@ -478,7 +478,7 @@ func TestMissingProgramErrorNamesInstalledAgents(t *testing.T) {
 
 	_, cause := CheckProgram(cfg, tmux.ProgramClaude)
 	require.Error(t, cause)
-	require.True(t, ProgramNotFound(cfg, tmux.ProgramClaude, ""))
+	require.True(t, ProgramNotFound(cfg, tmux.ProgramClaude, "", nil))
 	msg := MissingProgramError(cfg, tmux.ProgramClaude, "", cause).Error()
 	require.Contains(t, msg, "Claude Code is not installed or not on PATH")
 	require.Contains(t, msg, "no other supported agent ("+tmux.SupportedProgramsString()+") was found")
@@ -486,7 +486,7 @@ func TestMissingProgramErrorNamesInstalledAgents(t *testing.T) {
 	for _, name := range []string{"codex", "devin"} {
 		require.NoError(t, os.WriteFile(filepath.Join(bin, name), []byte("#!/bin/sh\n"), 0o755))
 	}
-	require.False(t, ProgramNotFound(cfg, tmux.ProgramCodex, ""))
+	require.False(t, ProgramNotFound(cfg, tmux.ProgramCodex, "", nil))
 	msg = MissingProgramError(cfg, tmux.ProgramClaude, "", cause).Error()
 	require.Contains(t, msg, "Installed: codex, devin.")
 	require.Contains(t, msg, "af config set default_program codex")
@@ -502,7 +502,7 @@ func TestMissingProgramErrorNamesInstalledAgents(t *testing.T) {
 	// A failure that is not "absent" is not dressed up as a missing install.
 	notExec := filepath.Join(bin, "aider")
 	require.NoError(t, os.WriteFile(notExec, []byte("#!/bin/sh\n"), 0o644))
-	require.False(t, ProgramNotFound(cfg, tmux.ProgramAider, ""))
+	require.False(t, ProgramNotFound(cfg, tmux.ProgramAider, "", nil))
 }
 
 // TestLocalSessionPrereqsConfirmed pins the #6404 review fix: the daemon's PATH
@@ -548,5 +548,32 @@ func TestLocalSessionPrereqsConfirmed(t *testing.T) {
 	// A path-qualified command is not a PATH question: refused without a shell.
 	cfg.ProgramOverrides = map[string]string{tmux.ProgramCodex: filepath.Join(dir, "absent-codex")}
 	require.Error(t, LocalSessionPrereqsConfirmed(cfg, tmux.ProgramCodex, dir, shell(true, true)))
+	require.Empty(t, asked)
+}
+
+// TestProgramNotFoundConfirmed pins that the not-found mark asks the shell
+// exactly as a create does (#6404): the catalog must not call an agent missing
+// that a create would accept.
+func TestProgramNotFoundConfirmed(t *testing.T) {
+	t.Setenv("PATH", t.TempDir())
+	cfg := &config.Config{}
+	var asked []string
+	shell := func(found, answered bool) ShellFinds {
+		return func(name string) (bool, bool) {
+			asked = append(asked, name)
+			return found, answered
+		}
+	}
+
+	require.False(t, ProgramNotFound(cfg, tmux.ProgramClaude, "", shell(true, true)), "found by the shell: a create accepts it")
+	require.Equal(t, []string{"claude"}, asked)
+	require.False(t, ProgramNotFound(cfg, tmux.ProgramClaude, "", shell(false, false)), "the shell cannot tell: a create goes ahead")
+	require.True(t, ProgramNotFound(cfg, tmux.ProgramClaude, "", shell(false, true)), "absent in both")
+	require.True(t, ProgramNotFound(cfg, tmux.ProgramClaude, "", nil), "no confirmation: the checker's PATH alone")
+
+	// A path-qualified command is not a PATH question: no shell is asked.
+	asked = nil
+	cfg.ProgramOverrides = map[string]string{tmux.ProgramCodex: filepath.Join(t.TempDir(), "absent-codex")}
+	require.True(t, ProgramNotFound(cfg, tmux.ProgramCodex, "", shell(true, true)))
 	require.Empty(t, asked)
 }

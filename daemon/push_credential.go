@@ -175,11 +175,11 @@ func (m *Manager) pushCredentialFor(ctx context.Context, ask pushAsk) (string, e
 // pushCreateSettleWait bounds how long a credential request waits for its own
 // session's create to commit (#8673), and pushCreateSettlePoll how often it
 // looks. Within the in-session client's 30s fetch budget, leaving the rest for
-// the authorization and the token read. Vars so a test can shorten them.
-var (
-	pushCreateSettleWait = 15 * time.Second
-	pushCreateSettlePoll = 50 * time.Millisecond
-)
+// the authorization and the token read. The wait is a var so a test can
+// shorten it.
+var pushCreateSettleWait = 15 * time.Second
+
+const pushCreateSettlePoll = 50 * time.Millisecond
 
 // awaitOwnCreate waits while owner's own create is still in flight (#8673).
 // The create delivers the first prompt BEFORE it commits the row to the roster

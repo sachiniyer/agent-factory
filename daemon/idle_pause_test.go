@@ -184,7 +184,7 @@ func (fx *idlePauseFixture) seedStorage(t *testing.T, inst *session.Instance) {
 // evalOnce runs one evaluator pass over the instance (synchronously — the
 // production pass is a goroutine off the status tick; the legs are identical).
 func (fx *idlePauseFixture) evalOnce(m *Manager, inst *session.Instance) {
-	m.evaluateIdlePause(fx.repoID, inst)
+	m.evaluateIdlePause(fx.repoID, inst, inspectRepoConfigForDefault)
 }
 
 func cpuReading(seconds float64, at time.Time) map[string]any {
@@ -878,4 +878,29 @@ func TestFailedIdlePauseArmsTheReconnectSweep(t *testing.T) {
 	m.sweepHostWakes()
 	m.backgroundMutationWG.Wait()
 	assert.Equal(t, 3, resumeRuns(), "the sweep retried the row once it was due")
+}
+
+// TestIdlePausePassResolvesEachProjectOnce pins #6976: the evaluator ran a full
+// project-config resolution — three git processes plus every config layer read
+// and parsed — for every hook row on every tick. One pass now resolves each
+// project once, and the next pass resolves afresh.
+func TestIdlePausePassResolvesEachProjectOnce(t *testing.T) {
+	fx := newIdlePauseFixture(t, "1h", "exit 0", "exit 0")
+	srv := newCPUScriptServer(t, []map[string]any{cpuReading(10, time.Now())})
+	m := &Manager{cfg: &config.Config{}, instances: map[string]*session.Instance{}}
+	rows := []*session.Instance{
+		fx.hookInstance(t, srv, "hook-a"), fx.hookInstance(t, srv, "hook-b"), fx.hookInstance(t, srv, "hook-c"),
+	}
+	resolutions := 0
+	counting := func(path string) (*config.ResolvedConfig, error) {
+		resolutions++
+		return inspectRepoConfigForDefault(path)
+	}
+	for pass := 1; pass <= 2; pass++ {
+		resolve := onePerProject(counting)
+		for _, inst := range rows {
+			m.evaluateIdlePause(fx.repoID, inst, resolve)
+		}
+		require.Equal(t, pass, resolutions, "pass %d: one project's hook rows must share one resolution per pass", pass)
+	}
 }

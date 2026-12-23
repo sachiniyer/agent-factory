@@ -238,7 +238,7 @@ func launchPath(arg0 string) string {
 	if arg0 == "" || strings.ContainsRune(arg0, filepath.Separator) {
 		return arg0
 	}
-	found, err := lookPath(arg0)
+	found, err := exec.LookPath(arg0)
 	if err != nil {
 		return arg0
 	}
@@ -250,8 +250,6 @@ func launchPath(arg0 string) string {
 	}
 	return found
 }
-
-var lookPath = exec.LookPath
 
 // SuppliedAgentServerToken reads the token a W1.1 provision placed beside THIS
 // binary's session-specific launch path — <dirname(argv[0])>/af-server-token — when one exists. It returns

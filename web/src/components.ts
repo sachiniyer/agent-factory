@@ -6,6 +6,7 @@ import { VIEWS, type View } from "./nav.js";
 import { icon } from "./icon.js";
 import type { ITheme } from "@xterm/xterm";
 import { phoneMedia } from "./phone.js";
+import { voiceButton, type VoiceTarget } from "./voice-input.js";
 
 /** A disclosure owns only visibility and focus; callers own the operations.
  * Responsive callers may keep the panel inline by returning false from enabled. */
@@ -163,7 +164,7 @@ export function applyTerminalPlacement(el: Pick<HTMLElement, "textContent" | "ti
 }
 
 /** One stable title/tab row; patching it never reparents a terminal. */
-export function terminalChrome(opts: { title: string; placement?: { detail: string; remote: boolean }; copyLink(): void; handoff(): void; proposal(): void; retry(): void; markDelivered(): void; clearAttention(): void; newTab(kind: "shell" | "vscode"): void; closePane?(): void; fontSizeStep?(delta: number): void }) {
+export function terminalChrome(opts: { title: string; placement?: { detail: string; remote: boolean }; copyLink(): void; handoff(): void; proposal(): void; retry(): void; markDelivered(): void; clearAttention(): void; newTab(kind: "shell" | "vscode"): void; closePane?(): void; fontSizeStep?(delta: number): void; voiceTarget?(): VoiceTarget | null }) {
   const menu = actionsDisclosure("More session actions");
   menu.trigger.replaceChildren(icon("ellipsis"));
   menu.trigger.title = "More session actions";
@@ -235,8 +236,13 @@ export function terminalChrome(opts: { title: string; placement?: { detail: stri
   closePane.hidden = true;
   menu.panel.append(placement, tabUnavailable, copy, handoff, proposal, deliver, actions, closePane);
   const attention = attentionChip(opts.clearAttention);
+  // Voice input (#8736) targets the focused pane's terminal. The shell mounts it
+  // in the app bar, never this row: the tab strip is the row's only flexible
+  // item, so any button here would come out of the tabs.
+  const voice = voiceButton("af-ghost af-term-action af-term-voice", () => opts.voiceTarget?.() ?? null);
   const head = h("div", { class: "af-term-head" }, titleBox, tabs, newTabs, attention.el, fontDecrease, fontIncrease, retry, menu.el);
-  return { head, title, placement, tabs, attention, retry, deliver, handoff, proposal, closePane, actions, newTabs, newTerminal, newVSCode, docsShortcuts, tabUnavailable, menu, dispose: menu.dispose };
+  return { head, title, placement, tabs, attention, voice: voice.button, retry, deliver, handoff, proposal, closePane, actions, newTabs, newTerminal, newVSCode, docsShortcuts, tabUnavailable, menu,
+    dispose: () => { voice.dispose(); voice.button.parentNode?.removeChild(voice.button); menu.dispose(); } };
 }
 
 /** The agent's open request for the user. Only the × clears it, so looking at the

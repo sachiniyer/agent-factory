@@ -326,15 +326,8 @@ func (d *updateDriver) run(stopCh <-chan struct{}) {
 	// A context that ends with the daemon, so an in-flight staging download is
 	// abandoned on shutdown rather than holding RunDaemon's wg.Wait() open for
 	// the whole download budget.
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := stopContext(stopCh)
 	defer cancel()
-	go func() {
-		select {
-		case <-stopCh:
-			cancel()
-		case <-ctx.Done():
-		}
-	}()
 
 	timer := time.NewTimer(d.firstWake())
 	defer timer.Stop()
