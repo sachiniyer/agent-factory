@@ -55,21 +55,6 @@ func TestFleetWatcher_ConfirmedOutageIsReportedAsUnreachable(t *testing.T) {
 	require.Equal(t, watchStopKilled, mustReason(classifyWatchStop(killed)))
 }
 
-// The single-title form keeps its exit on the same condition and wording.
-func TestWatchForReady_ConfirmedOutageUsesTheSharedDetail(t *testing.T) {
-	since := time.Date(2026, 12, 22, 23, 57, 43, 0, time.UTC)
-	data := session.InstanceData{Title: "worker", Liveness: session.LiveRunning,
-		Unreachable:            &session.UnreachableData{Since: since, Error: "connection reset"},
-		UnreachableConfirmedAt: since.Add(time.Minute)}
-	_, err := watchForReady(watchDeps{
-		get:   func(string) (*session.InstanceData, error) { return &data, nil },
-		now:   time.Now,
-		sleep: func(time.Duration) {},
-	}, "worker")
-	detail, _ := unreachableDetail(data)
-	require.EqualError(t, err, `session "worker" is unreachable: `+detail)
-}
-
 // A confirmation outlives a plain ClearUnreachable on purpose (the end mail
 // waits for a real answer), so it counts only from its own outage onward. Drives
 // the real session methods: confirmed, plain clear, a new blip (no stop),

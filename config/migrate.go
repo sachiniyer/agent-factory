@@ -776,7 +776,7 @@ func ambiguousSpellingError(prettyPath string, alias configKeyAlias, cfg *Config
 	return fmt.Errorf("refusing to migrate %s: %q and %q are both set, to different values — "+
 		"af currently uses the grouped value (%s), and no migration should make that tie-break permanent for you; "+
 		"delete whichever line is wrong, then run `af config migrate` again. Nothing was rewritten",
-		prettyPath, alias.legacy, alias.canonical, echoMigrationValue(effective))
+		prettyPath, alias.legacy, alias.canonical, EchoValue(effective))
 }
 
 // unremovableKeyError reports a key the decoder found but the surgical edit
@@ -787,7 +787,13 @@ func unremovableKeyError(key, prettyPath string) error {
 		"so nothing was rewritten; move it under its current spelling by hand, or open an issue with the file's shape", key, prettyPath)
 }
 
-func echoMigrationValue(v string) string {
+// EchoValue renders a just-set or just-migrated value for a `<key> = <value>`
+// echo. An empty string renders as `""` rather than as nothing: `set
+// listen_addr =  in …` is ambiguous (did it clear the value, or did the echo
+// break?), and the manifest already renders an unset value as `""`, so the
+// surfaces agree. The config agent is told to mirror the `set` echo, which is
+// another reason it must be unambiguous.
+func EchoValue(v string) string {
 	if v == "" {
 		return `""`
 	}

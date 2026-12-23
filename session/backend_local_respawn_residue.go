@@ -166,12 +166,12 @@ func crashWindowResidueRebuildRefusal(i *Instance, gw *git.GitWorktree) error {
 				"or its git binding could not be read%s; inspect %s, then move it out of %s to somewhere safe "+
 				"(or remove it once you have confirmed it holds nothing you need) and retry the restore; "+
 				"do not move it into %s unless you have proven it is this session's work (see #7819)",
-			residueUnprovenDetail(unprovenComponents, danglingComponents),
+			ResidueUnprovenClause(unprovenComponents, danglingComponents),
 			strings.Join(unverified, ", "), filepath.Dir(unverified[0]), source)
 	}
 	if len(unverified) > 0 && (len(oursSource) > 0 || len(oursCopy) > 0) {
 		detail += fmt.Sprintf("; unverified residue is also present at %s", strings.Join(unverified, ", "))
-		detail += residueUnprovenDetail(unprovenComponents, danglingComponents)
+		detail += ResidueUnprovenClause(unprovenComponents, danglingComponents)
 	}
 	log.WarningLog.Printf("restore of session %q refused: its worktree path %s is gone but af relocation residue is present at %s — "+
 		"a cross-device archive move appears to have been cut off between its quarantine and publish renames; "+
@@ -548,15 +548,18 @@ func oursExtraFloor(n int) string {
 	return fmt.Sprintf("; %d more quarantines proven ours (names in the daemon log)", n)
 }
 
-// residueUnprovenDetail renders the unproven-bind clause for the daemon-log
-// detail (#7900), in the same wording the archive endpoint's refusal carries
-// so the two surfaces read alike. A retryable component — an EACCES/ENOTCONN/
-// ESTALE/EIO read that did not happen — is named so the operator knows a
-// retry may clear once it is readable; a dangling component — a symlink
-// resolving to nothing — is itself readable and no retry makes it resolve,
-// so it names the fix-or-remove remedy instead (#7900 R3). Each component
-// gets its own clause; both lists empty returns "".
-func residueUnprovenDetail(retryable, dangling []string) string {
+// ResidueUnprovenClause renders the clause a residue refusal gains when an
+// Unknown verdict came from a lookup af could not complete rather than a
+// comparison that answered (#7900): the daemon-log detail and the archive
+// endpoint's refusal both carry it. The remedy forks by unproven class: a
+// retryable component — an EACCES/ENOTCONN/ESTALE/EIO read that did not
+// happen — may answer later, so the clause says a retry may clear once it is
+// readable; a dangling component — a symlink resolving to nothing — is itself
+// readable and no retry makes it resolve, so the clause names the
+// fix-or-remove remedy instead (#7900 R3). Each component gets its own clause
+// so the literal remedy survives whatever else the message says; both lists
+// empty returns "" and the refusal keeps its generic wording.
+func ResidueUnprovenClause(retryable, dangling []string) string {
 	var clauses []string
 	for _, component := range retryable {
 		clauses = append(clauses, fmt.Sprintf(

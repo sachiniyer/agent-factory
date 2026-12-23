@@ -92,8 +92,11 @@ func (g *GitWorktree) HookRunStatus() HookRunStatus {
 	}
 	outputLog := s.outputLog
 	s.mu.Unlock()
+	// Hook output is redacted before it leaves this process: a hook that prints
+	// a token must not put it on a row (#5571 W2.6), and these lines, like the
+	// failure notes', never pass through the daemon log's redacting writer.
 	if st.Running && outputLog != "" {
-		st.Output = redactedLines(hooklog.LastLinesOf(outputLog))
+		st.Output = log.RedactLines(hooklog.LastLinesOf(outputLog))
 	}
 	return st
 }
@@ -117,19 +120,8 @@ func hookFailedNote(command, outputPath string, waitErr error, outputTail string
 		command = strings.ToValidUTF8(command[:hookFailedCommandBytes], "") + "…"
 	}
 	note := fmt.Sprintf("%s%q failed: %v (full output: %s)", HookFailedNotePrefix, command, waitErr, outputPath)
-	if lines := redactedLines(hooklog.LastLines(outputTail)); len(lines) > 0 {
+	if lines := log.RedactLines(hooklog.LastLines(outputTail)); len(lines) > 0 {
 		note += HookFailedOutputMarker + strings.Join(lines, " | ")
 	}
 	return strings.ReplaceAll(note, "; ", ", ")
-}
-
-// redactedLines runs hook output through the credential redactor before it
-// leaves this process: a hook that prints a token must not put it on a row
-// (#5571 W2.6). The daemon log's writer redacts on its own; these lines do not
-// pass through it.
-func redactedLines(lines []string) []string {
-	for n, line := range lines {
-		lines[n] = log.RedactCredentials(line)
-	}
-	return lines
 }
