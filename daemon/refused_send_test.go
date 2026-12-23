@@ -1,0 +1,157 @@
+package daemon
+
+import (
+	"encoding/json"
+	"errors"
+	"net"
+	"net/http"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/sachiniyer/agent-factory/config"
+	"github.com/sachiniyer/agent-factory/internal/testguard"
+	"github.com/sachiniyer/agent-factory/session"
+)
+
+// #8669: a send refused at the dial provably sent nothing. It is recorded not
+// delivered at once and durably, it still wakes the host, and a caller's send
+// is held for the reconnect inside its deadline.
+
+// refusedTarget is a live hook session reached through a tunnel socket that
+// does not exist yet; listen binds a fake agent-server there.
+type refusedTarget struct {
+	inst  *session.Instance
+	sock  string
+	sends atomic.Int32
+}
+
+func (fx *hostWakeFixture) trackRefused(t *testing.T, title string) *refusedTarget {
+	t.Helper()
+	rt := &refusedTarget{sock: testguard.SocketPath(t, "t.sock")}
+	restore := session.SetProvisionResultFactoryForTest(func(session.InstanceOptions, string, session.BackendKind) (session.ProvisionResult, error) {
+		return session.ProvisionResult{
+			Backend:  &session.HookBackend{},
+			Endpoint: &session.AgentServerEndpoint{URL: "http://af-tunnel.invalid", Token: "test-token", SocketPath: rt.sock},
+			Teardown: func() error { return nil },
+		}, nil
+	})
+	t.Cleanup(restore)
+	inst, err := session.NewInstance(session.InstanceOptions{Title: title, Path: fx.repo, Program: "claude", Backend: session.BackendHook})
+	require.NoError(t, err)
+	inst.SetStatusForTest(session.Ready)
+	inst.SetStartedForTest(true)
+	session.SetRuntimeTeardownForTest(inst, func() error { return nil })
+	fx.seedStorage(t, inst)
+	fx.m.mu.Lock()
+	fx.m.instances[daemonInstanceKey(fx.repoID, title)] = inst
+	fx.m.mu.Unlock()
+	rt.inst = inst
+	return rt
+}
+
+// listen brings the agent-server back: it answers alive and takes the prompt.
+func (rt *refusedTarget) listen(t *testing.T) {
+	t.Helper()
+	l, err := net.Listen("unix", rt.sock)
+	if !assert.NoError(t, err) { // assert: listen may run off the test goroutine
+		return
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/v1/agent/alive", func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"data":{"alive":true},"error":null}`))
+	})
+	mux.HandleFunc("/v1/agent/send-prompt", func(w http.ResponseWriter, _ *http.Request) {
+		rt.sends.Add(1)
+		_, _ = w.Write([]byte(`{"data":{"ok":true,"status":"delivered"},"error":null}`))
+	})
+	srv := &http.Server{Handler: mux}
+	go func() { _ = srv.Serve(l) }()
+	t.Cleanup(func() { _ = srv.Close() })
+}
+
+func withRefusedSendHold(t *testing.T, hold time.Duration) {
+	t.Helper()
+	prevHold, prevPoll := refusedSendHold, refusedSendPoll
+	refusedSendHold, refusedSendPoll = hold, 20*time.Millisecond
+	t.Cleanup(func() { refusedSendHold, refusedSendPoll = prevHold, prevPoll })
+}
+
+func storedDeliveryStatus(t *testing.T, repoID, title string) session.PromptDeliveryStatus {
+	t.Helper()
+	raw, err := config.LoadRepoInstances(repoID)
+	require.NoError(t, err)
+	var rows []session.InstanceData
+	require.NoError(t, json.Unmarshal(raw, &rows))
+	for _, row := range rows {
+		if row.Title == title {
+			return row.LastPromptDeliveryStatus
+		}
+	}
+	t.Fatalf("no stored row %q", title)
+	return ""
+}
+
+// Part 1, through the task path, which does not hold: the verdict is
+// not-delivered on the record and on disk, the error is the refundable
+// "nothing was sent" class that task runs and mail nudges retry (also after
+// net/rpc flattens it to text), and the host's wake still starts.
+func TestRefusedSendIsNotDeliveredRetryableAndWakesTheHost(t *testing.T) {
+	fx := newHostWakeFixture(t)
+	rt := fx.trackRefused(t, "cut")
+
+	status, err := fx.m.sendPromptGuarded(SendPromptRequest{Title: "cut", RepoID: fx.repoID, Prompt: "hi", TaskOrigin: true}, nil)
+	require.Error(t, err)
+	assert.Equal(t, session.PromptNotDelivered, status)
+	assert.True(t, isNotAttemptedErr(err), "a task run or mail nudge retries it: %v", err)
+	assert.True(t, isNotAttemptedErr(errors.New(err.Error())), "the classification survives the RPC hop")
+	_, recorded := rt.inst.LastPromptDelivery()
+	assert.Equal(t, session.PromptNotDelivered, recorded)
+	assert.Equal(t, session.PromptNotDelivered, storedDeliveryStatus(t, fx.repoID, "cut"), "stored at once, so a restart keeps it")
+
+	fx.m.backgroundMutationWG.Wait()
+	assert.Equal(t, 1, fx.resumes(t), "the wake a failed send triggers still starts")
+	assert.False(t, fx.unreachableSendArmed(rt.inst), "nothing is left to settle")
+	assert.Zero(t, rt.sends.Load())
+}
+
+// Part 2: a caller's send waits for the reconnect and is then sent, once.
+func TestRefusedSendIsHeldAndSentOnceTheHostIsBack(t *testing.T) {
+	withRefusedSendHold(t, 30*time.Second)
+	fx := newHostWakeFixture(t)
+	rt := fx.trackRefused(t, "back")
+	go func() {
+		time.Sleep(200 * time.Millisecond)
+		rt.listen(t)
+	}()
+
+	status, err := fx.m.sendPromptGuarded(SendPromptRequest{Title: "back", RepoID: fx.repoID, Prompt: "hi"}, nil)
+	require.NoError(t, err)
+	assert.Equal(t, session.PromptDelivered, status)
+	assert.Equal(t, int32(1), rt.sends.Load(), "held, then sent exactly once")
+	fx.m.backgroundMutationWG.Wait()
+}
+
+// On the deadline the caller is told nothing was sent, with an error.
+func TestRefusedSendHeldPastItsDeadlineIsNotDelivered(t *testing.T) {
+	withRefusedSendHold(t, 150*time.Millisecond)
+	fx := newHostWakeFixture(t)
+	rt := fx.trackRefused(t, "gone")
+
+	status, err := fx.m.sendPromptGuarded(SendPromptRequest{Title: "gone", RepoID: fx.repoID, Prompt: "hi"}, nil)
+	require.Error(t, err)
+	assert.Equal(t, session.PromptNotDelivered, status)
+	assert.Contains(t, err.Error(), "prompt not delivered, nothing was sent")
+	assert.True(t, isNotAttemptedErr(err))
+	assert.Zero(t, rt.sends.Load())
+	fx.m.backgroundMutationWG.Wait()
+}
+
+// The dispatch a refused send opened is retired with it.
+func TestRefusedSendIsAnUndeliveredDispatch(t *testing.T) {
+	err := &refusedSendError{title: "t", err: session.ErrEndpointRefused}
+	assert.True(t, dispatchUndelivered(session.PromptNotDelivered, notAttempted(err)))
+}
