@@ -38,6 +38,8 @@ type crashedHost struct {
 	failDial bool
 	// failRoute names an adoption RPC ("provision"/"launch") the server refuses.
 	failRoute string
+	// agentKept is the launch's answer that the agent's tmux session survived.
+	agentKept bool
 	// badBanner makes the restarted server report another session's credential.
 	badBanner bool
 	// hostPID is what the host's launch record (agent-server.pid) holds, and
@@ -137,13 +139,13 @@ func newCrashedHost(t *testing.T, probe string) (*Instance, *sandboxProvisioner,
 			body, _ := io.ReadAll(r.Body)
 			h.mu.Lock()
 			h.lifecycle = append(h.lifecycle, route+" "+strings.TrimSpace(string(body)))
-			refuse := h.failRoute == route
+			refuse, kept := h.failRoute == route, h.agentKept && route == "launch"
 			h.mu.Unlock()
 			if refuse {
 				http.Error(w, "refused", http.StatusInternalServerError)
 				return
 			}
-			_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]bool{"ok": true}})
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]bool{"ok": true, "agent_kept": kept}})
 		})
 	}
 	mux.HandleFunc("/v1/agent/swap-account-discard", func(w http.ResponseWriter, r *http.Request) {

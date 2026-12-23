@@ -1203,13 +1203,31 @@ mode = "shadow"
   seen, candidate chosen, draft blocking, pinned-ineligible — plus at most one
   unchanged-verdict heartbeat every 30 minutes. Rows are JSON with
   `ts`, `kind`, `session_key`, `agent`, `title`, `from`, `to`, `reason_code`,
-  `params`, `mode`; files rotate daily and prune after seven days.
+  `params`, `mode`; files rotate daily and prune after seven days. Only live
+  sessions are logged: an archived, dead or never-started session writes no
+  row until it runs again.
 - **Same evidence as live.** Shadow reads the daemon's existing status
   snapshot — no extra pane reads — the durable wall ledger, the bounded usage
   indexer, and the registered-account drift check. A candidate whose
   `config.toml` runtime settings (`model`, `model_reasoning_effort`,
   `approval_policy`, `sandbox_mode`) differ from the session's home is
   reported `config-drift` and skipped; one af cannot verify is skipped too.
+- **A Claude wall is confirmed by Claude's own refusal record.** Claude
+  writes no usage reading, so with `confirm_wall = true` a banner alone
+  never confirms its wall. When a Claude session is parked or showing a
+  limit, af reads the session's own transcript. The wall row is confirmed
+  (`reason_code` `transcript-refusal`) only when all of these hold: the
+  newest usage-limit refusal is in that session's own conversation, on the
+  account it runs on now (not bytes carried in from another account), its
+  reset is still ahead, and no turn was served after it. Five-hour and
+  weekly limits both count. The session must also be parked or provably
+  idle: a working pane may have a new prompt in flight that the transcript
+  can't show yet, so its row reads `transcript-refusal-working`. Otherwise
+  the row stays `wall-unconfirmed`.
+  Either way `params.transcript` names the verdict (`transcript-refusal`,
+  `no-refusal`, `no-transcript`, `no-conversation`, `refusal-expired`, `refusal-no-reset`,
+  `refusal-malformed`, `turn-served`, `transcript-unreadable`,
+  `carry-untrusted`, …), and a parsed record adds `limit` and `resets_at`.
 - **`require_carry = true` refuses a move that would start fresh.** Each
   tick the engine asks whether the session's conversation would carry. It
   asks in two steps, and the row tells you which step refused:

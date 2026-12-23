@@ -87,6 +87,14 @@ func watchForReady(d watchDeps, title string) (*session.InstanceData, error) {
 		}
 		seen = true
 
+		// A confirmed outage (#8672) stops the watch: no answer can come until the
+		// agent-server answers again, and its last-known status cannot be
+		// confirmed. A blip the daemon has not confirmed keeps waiting.
+		if u := data.Unreachable; u != nil && !data.UnreachableConfirmedAt.IsZero() {
+			return data, fmt.Errorf("session %q is unreachable: its agent-server has not answered since %s (%s); its last-known status, %s, cannot be confirmed",
+				title, u.Since.UTC().Format(time.RFC3339), u.Error, session.LivenessName(data.Liveness))
+		}
+
 		outcome, reason := classifyWatch(data)
 		switch outcome {
 		case watchReady:
@@ -261,7 +269,9 @@ Idle does not mean the work is complete.
 Polls the daemon's snapshot (the same read path as 'af sessions get') every
 --interval (default 2s). Exits non-zero if the session reaches a terminal state
 it can't leave on its own (lost, dead, or archived), if it disappears (killed),
-or if --timeout elapses first (default 30m). A session that is still working, a
+if af has confirmed it unreachable (its unreachable_confirmed_at is set: its
+agent-server stopped answering past the daemon's retries, so it cannot report
+idle until it answers again), or if --timeout elapses first (default 30m). A session that is still working, a
 usage-limit block that auto-resumes, or a create/archive/restore in progress all
 keep the watch waiting.
 

@@ -46,9 +46,8 @@ func (i *Instance) claudeTurnServedSinceBanner(now time.Time, banner, evidence s
 	own := conv.ID + ".jsonl"
 	phrase := claudeLimitNormText(evidence)
 
+	var refusedAt time.Time
 	i.claudeLimitScanMu.Lock()
-	defer i.claudeLimitScanMu.Unlock()
-	var refusedAt, servedAt time.Time
 	for path, entry := range i.claudeLimitScan {
 		if filepath.Base(path) != own {
 			continue
@@ -62,11 +61,7 @@ func (i *Instance) claudeTurnServedSinceBanner(now time.Time, banner, evidence s
 				refusedAt = claim.sortAt
 			}
 		}
-		for _, at := range entry.turns {
-			if !at.After(now) && at.After(servedAt) {
-				servedAt = at
-			}
-		}
 	}
-	return !refusedAt.IsZero() && servedAt.After(refusedAt)
+	i.claudeLimitScanMu.Unlock()
+	return !refusedAt.IsZero() && i.claudeTurnServedAfter(own, refusedAt, now)
 }

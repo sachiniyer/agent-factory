@@ -660,20 +660,29 @@ func (i *Instance) resumeRemote(persist func(*Instance) error) error {
 	if hooks != nil {
 		resumeCmd = hooks.ResumeCmd
 	}
-	if resumeCmd == "" {
+	// A ReconnectOwed marker is not a suspended host: it records one that was
+	// proven awake and whose transport rebind failed, so a project with no
+	// resume_cmd (a provision_cmd host af never pauses, #8672) retries the
+	// rebind alone. Any other marker still needs resume_cmd to wake its host.
+	i.mu.Lock()
+	reconnectOnly := resumeCmd == "" && i.paused != nil && i.paused.ReconnectOwed
+	i.mu.Unlock()
+	if resumeCmd == "" && !reconnectOnly {
 		return fmt.Errorf("session %q is paused but remote_hooks.resume_cmd is no longer configured — restore the key (or run delete_cmd and re-provision the session)", i.Title)
 	}
-	agent, selectors, passthrough, injected, slug := i.hookRunFacts()
-	out, resumeProc, err := runHookScriptWithResolvedEnvironment(hookResumeTimeout, true, resumeCmd,
-		agent, selectors, passthrough, injected, "--name", slug)
-	if err != nil {
-		// Same hole the failed pause_cmd quiesce closes: the script is dead
-		// but a provider CLI it spawned survives in its group, able to keep
-		// acting on the host — overlapping a retry's resume or finishing a
-		// wake after a kill deleted this row. Stop the group before the
-		// transition is released.
-		killHookScriptGroup(resumeProc)
-		return fmt.Errorf("session %q: resume_cmd failed: %w%s — the session stays paused; fix resume_cmd or the provider and retry", i.Title, err, hookOutputSuffix(out.CombinedDiagnostic(), out.injected))
+	if !reconnectOnly {
+		agent, selectors, passthrough, injected, slug := i.hookRunFacts()
+		out, resumeProc, err := runHookScriptWithResolvedEnvironment(hookResumeTimeout, true, resumeCmd,
+			agent, selectors, passthrough, injected, "--name", slug)
+		if err != nil {
+			// Same hole the failed pause_cmd quiesce closes: the script is dead
+			// but a provider CLI it spawned survives in its group, able to keep
+			// acting on the host — overlapping a retry's resume or finishing a
+			// wake after a kill deleted this row. Stop the group before the
+			// transition is released.
+			killHookScriptGroup(resumeProc)
+			return fmt.Errorf("session %q: resume_cmd failed: %w%s — the session stays paused; fix resume_cmd or the provider and retry", i.Title, err, hookOutputSuffix(out.CombinedDiagnostic(), out.injected))
+		}
 	}
 	if err := i.rebindHookTransport(persist); err != nil {
 		// Reattachment fails on a killed row by construction — the reattach
@@ -682,6 +691,9 @@ func (i *Instance) resumeRemote(persist func(*Instance) error) error {
 		// delete_cmd would leave the revived sandbox running unowned.
 		if i.compensateKilledResume() {
 			return fmt.Errorf("session %q was killed while it resumed — the revived host was torn back down", i.Title)
+		}
+		if reconnectOnly {
+			return fmt.Errorf("session %q is still unreachable: %w — it stays paused; the reconnect sweep and the next operation retry", i.Title, err)
 		}
 		return fmt.Errorf("session %q: resume_cmd succeeded but the session is still unreachable: %w — it stays paused; the next operation retries", i.Title, err)
 	}
@@ -703,7 +715,11 @@ func (i *Instance) resumeRemote(persist func(*Instance) error) error {
 			log.WarningLog.Printf("session %q: resumed but the marker clear could not be persisted: %v", i.Title, perr)
 		}
 	}
-	log.InfoLog.Printf("session %q: resumed remote sandbox via resume_cmd", i.Title)
+	if reconnectOnly {
+		log.InfoLog.Printf("session %q: reconnected to its remote sandbox", i.Title)
+	} else {
+		log.InfoLog.Printf("session %q: resumed remote sandbox via resume_cmd", i.Title)
+	}
 	// A paused scope takes no reconcile while the daemon's broker keeps
 	// refreshing its account, and it holds no refresh token of its own: the
 	// operation that woke it must find the current access token there, so the
@@ -887,12 +903,7 @@ func (i *Instance) rebindHookTransport(persist func(*Instance) error) error {
 	i.materializeRestorableTabs()
 	i.mu.Lock()
 	i.started = true
-	if len(i.Tabs) == 0 {
-		i.Tabs = []*Tab{newRemoteAgentTab()}
-		if i.reportedConversation.HasID() && i.setAgentConversationLocked(i.reportedConversation) {
-			i.conversationUnpersisted = true
-		}
-	}
+	i.seedRemoteAgentTabLocked()
 	i.appendPendingMetadataTabsLocked()
 	i.liveness = LiveRunning
 	i.touchLocked()

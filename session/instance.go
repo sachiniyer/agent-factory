@@ -634,6 +634,8 @@ type Instance struct {
 	// archivedWorkspace records where this archived off-box session's work lives
 	// (#5571 W8.5); nil for a live row or one archived before the field.
 	archivedWorkspace *ArchivedWorkspaceData
+	// move is the durable record of a backend move in progress (#8656).
+	move *MoveRecord
 	// placement is the daemon-projected place this row runs (#5571 W6.4). Set on
 	// a client row built from a snapshot, which has no runtime to derive it from.
 	placement *PlacementData
@@ -958,6 +960,8 @@ type Instance struct {
 	// observed. Guarded by i.mu.
 	unreachableSince time.Time
 	unreachableErr   string
+	// The confirmed outage report_to is mailed about (#8672). Guarded by i.mu.
+	outageNoticeState
 
 	// paused is the durable idle-pause marker (#5571 W11): non-nil while this
 	// session's hook-provisioned sandbox is deliberately suspended — remoteClient
