@@ -174,6 +174,17 @@ func (i *Instance) NotePaneCaptureObserved(at time.Time, expectedInterval time.D
 	i.paneObservationExpiresAt = at.Add(maxGap)
 }
 
+// PaneCaptured reports whether this instance's most recent status probe
+// captured its pane. The instance is built fresh at every daemon start and a
+// failed probe clears the stamp, so true also proves a capture since the
+// daemon started: the stored liveness a row was loaded with has been
+// re-derived from a real frame (#6976).
+func (i *Instance) PaneCaptured() bool {
+	i.mu.RLock()
+	defer i.mu.RUnlock()
+	return !i.lastPaneCaptureAt.IsZero()
+}
+
 // NotePaneCaptureFailed breaks the observation streak on a probe the daemon
 // attempted and lost — a confirmed failed capture, or a snapshot whose
 // transport errored before any frame could answer. Skipping the stamp is not
