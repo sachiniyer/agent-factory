@@ -182,10 +182,16 @@ func (m *Manager) wakeAfterUnprovenSend(repoID string, instance *session.Instanc
 			// is there, so the first reconnected frame always drops it. It is
 			// owed to the poll's settlement retry rather than written here:
 			// this goroutine holds no op fence, and the retry writes only
-			// under it, never over an operation in flight.
+			// under it, never over an operation in flight. Both steps hold the
+			// repository start lock settlement writes take, so a checkpoint
+			// snapshotted before the marker cannot retire the obligation
+			// registered after it.
+			startLock := m.startLockForRepo(repoID)
+			startLock.Lock()
 			if instance.NoteRecordedPromptUnproven(attemptedAt, unreachableSendAwaitingNote) {
 				m.recordSettlementWrite(repoID, daemonInstanceKey(repoID, instance.Title), instance, errAwaitingMarkerOwed)
 			}
+			startLock.Unlock()
 			m.armUnreachableSend(repoID, instance, watch, attemptedAt, sendErr == nil, dispatchID)
 			m.info().Printf("prompt to %q: delivery is unproven and its agent-server does not answer; trying to wake its host now (#8417)", instance.Title)
 		}
@@ -428,8 +434,9 @@ func (e *unreachableSend) observe(agent string, obs session.Observation, capture
 //
 // The hold lives exactly as long as its caller. Only a caller whose going away
 // af can see is held (its request context ends when the client disconnects);
-// the moment it ends, the hold sends nothing, and that is checked again under
-// the session's op lock right before the attempt. A held prompt can therefore
+// the moment it ends, the hold sends nothing, and the attempt checks it again
+// under the runtime lock immediately before transport
+// (SendPromptWithEvidenceCtx). A held prompt can therefore
 // never arrive after the caller gave up and perhaps sent it again. A
 // disconnect after the attempt began is the attempt's own verdict, as for any
 // send. Internal callers (task runs, mail nudges) are never held: they retry
@@ -516,7 +523,7 @@ hold:
 		if !m.heldSendTargetAnswers(req) {
 			continue
 		}
-		status, err := m.sendPromptGuarded(req, held)
+		status, err := m.sendPromptAttempt(ctx, req, held)
 		switch {
 		case errors.Is(err, errHeldNotYet), errors.As(err, new(*refusedSendError)):
 			continue

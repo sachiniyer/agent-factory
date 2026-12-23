@@ -55,7 +55,10 @@ func (fx *hostWakeFixture) trackRefused(t *testing.T, title string) *refusedTarg
 }
 
 // listen brings the agent-server back: it answers alive and takes the prompt.
-func (rt *refusedTarget) listen(t *testing.T) {
+func (rt *refusedTarget) listen(t *testing.T) { rt.listenWithPreview(t, nil) }
+
+// listenWithPreview is listen with a pane preview the test controls.
+func (rt *refusedTarget) listenWithPreview(t *testing.T, preview http.HandlerFunc) {
 	t.Helper()
 	l, err := net.Listen("unix", rt.sock)
 	if !assert.NoError(t, err) { // assert: listen may run off the test goroutine
@@ -69,6 +72,9 @@ func (rt *refusedTarget) listen(t *testing.T) {
 		rt.sends.Add(1)
 		_, _ = w.Write([]byte(`{"data":{"ok":true,"status":"delivered"},"error":null}`))
 	})
+	if preview != nil {
+		mux.HandleFunc("/v1/agent/preview", preview)
+	}
 	srv := &http.Server{Handler: mux}
 	go func() { _ = srv.Serve(l) }()
 	t.Cleanup(func() { _ = srv.Close() })
@@ -182,6 +188,44 @@ func TestRefusedSendHeldForACallerThatLeftSendsNothing(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, session.PromptDelivered, status)
 	assert.Equal(t, int32(1), rt.sends.Load(), "the caller's own retry is the only copy")
+	fx.m.backgroundMutationWG.Wait()
+}
+
+// Codex P1 on #8677: the caller can leave during the held attempt's pre-send
+// pane capture, after the guard passed. The attempt is withdrawn at the
+// transport boundary, and nothing is sent.
+func TestRefusedSendWhoseCallerLeavesDuringTheCaptureSendsNothing(t *testing.T) {
+	withRefusedSendHold(t, 30*time.Second)
+	fx := newHostWakeFixture(t)
+	rt := fx.trackRefused(t, "capture")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	capturing := make(chan struct{}, 1)
+	release := make(chan struct{})
+	time.AfterFunc(100*time.Millisecond, func() {
+		rt.listenWithPreview(t, func(w http.ResponseWriter, r *http.Request) {
+			select {
+			case capturing <- struct{}{}:
+			default:
+			}
+			select {
+			case <-release:
+			case <-r.Context().Done():
+			}
+			_, _ = w.Write([]byte(`{"data":{"content":""},"error":null}`))
+		})
+	})
+	go func() {
+		<-capturing
+		cancel() // the caller leaves mid-capture
+		close(release)
+	}()
+
+	status, err := fx.m.sendPromptHeld(ctx, SendPromptRequest{Title: "capture", RepoID: fx.repoID, Prompt: "hi"}, nil)
+	require.Error(t, err)
+	assert.Equal(t, session.PromptNotDelivered, status)
+	assert.Contains(t, err.Error(), "nothing was sent")
+	assert.Zero(t, rt.sends.Load(), "withdrawn at the transport boundary")
 	fx.m.backgroundMutationWG.Wait()
 }
 
