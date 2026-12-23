@@ -1435,8 +1435,10 @@ af accounts handoff reset quarantine [--path <file-or-account-home>]
   with all of the old account's. A move that started a fresh conversation
   passes these checks only under `require_carry = false`. It then waits up to
   two minutes for proof the session works on the new account. For a carried
-  conversation, the proof is that it grew with a turn the new account ran,
-  because every resume sends a prompt. For a fresh one, it is the agent
+  conversation, the proof is a reply, tool call or reasoning the new account
+  was served in it, because every resume sends a prompt. The prompt alone
+  isn't proof, and neither is an API error such as an expired login, or an
+  immediate usage-limit refusal. For a fresh one, it is the agent
   working. A pane that only looks ready, such as a login screen, isn't
   enough. A login, setup or trust screen that af holds
   fails the move at once. A usage limit or a missing agent fails it only if
