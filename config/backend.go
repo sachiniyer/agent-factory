@@ -109,8 +109,8 @@ type SSHConfig struct {
 	KnownHosts string `json:"known_hosts,omitempty" toml:"known_hosts,omitempty"`
 }
 
-// ValidateDefaultBackend accepts the empty default_backend (unset: local, as
-// before the key existed) and every name in SupportedBackends. Whether the
+// ValidateDefaultBackend accepts the empty default_backend (unset means local)
+// and every name in SupportedBackends. Whether the
 // project can USE the named backend is a create-time question
 // (session.resolveBackendKind), like ssh.host and sandbox.ssh.
 func ValidateDefaultBackend(v string) error {

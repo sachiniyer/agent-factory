@@ -464,8 +464,8 @@ func TestLocalSessionPrereqsAtResolvesRelativeOverrideInWorkdir(t *testing.T) {
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "bin", "claude"), []byte("#!/bin/sh\n"), 0o755))
 	cfg := &config.Config{ProgramOverrides: map[string]string{"claude": "bin/claude"}}
 
-	require.NoError(t, LocalSessionPrereqsAt(cfg, "claude", dir))
-	require.Error(t, LocalSessionPrereqsAt(cfg, "claude", t.TempDir()), "a directory without bin/claude must be refused")
+	require.NoError(t, LocalSessionPrereqsConfirmed(cfg, "claude", dir, nil))
+	require.Error(t, LocalSessionPrereqsConfirmed(cfg, "claude", t.TempDir(), nil), "a directory without bin/claude must be refused")
 }
 
 // TestMissingProgramErrorNamesInstalledAgents pins #6404/#6427: a create whose
