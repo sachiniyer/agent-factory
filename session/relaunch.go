@@ -330,17 +330,20 @@ func (i *Instance) relaunchLocalAgentReporting() (*RelaunchConversationReport, e
 // session would start a replacement beside that child. The respawn runs only
 // when the stop is confirmed.
 //
-// retire runs first of all, before the stop: it retires the stopping agent's
-// runtime generation, so a capture still bound to it — one already mid-poll
-// included — can record nothing it finds from here on. Without it the stopped
-// agent's rollout could land as the session's conversation between the stop
-// and the respawn's own generation advance, after the respawn planned a fresh
-// start, and the next restore would resume the abandoned conversation (#8581).
+// retire runs once the stop is confirmed and before the respawn plans: it
+// retires the stopped agent's runtime generation, so a capture still bound to
+// it — one already mid-poll included — can record nothing it finds from here
+// on. Without it the stopped agent's rollout could land as the session's
+// conversation between the stop and the respawn's own generation advance,
+// after the respawn planned a fresh start, and the next restore would resume
+// the abandoned conversation (#8581). Anything recorded before it is there
+// when the plan is made, which then resumes it. A refused stop retires
+// nothing: the agent it could not stop keeps its capture and its state.
 func stopThenRespawn(title string, ts paneStopper, wasAlive bool, retire func(), respawn func() error) error {
-	retire()
 	if err := confirmAgentStopped(title, ts, wasAlive); err != nil {
 		return err
 	}
+	retire()
 	return respawn()
 }
 

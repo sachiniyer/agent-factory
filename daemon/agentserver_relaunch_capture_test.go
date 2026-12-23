@@ -18,26 +18,26 @@ import (
 const relaunchStoppedID = "01a1cc99-99b0-7099-9909-0dec0dec0dea"
 
 // relaunchStub plays the in-sandbox relaunch (relaunchLocalAgentReporting) in
-// the order it runs: refuse before stopping anything, or retire the stopping
-// agent's generation (as stopThenRespawn does before the stop), stop it, plan,
+// the order it runs: refuse before or at the stop, or stop the agent, retire
+// its generation once the stop is confirmed (as stopThenRespawn does), plan,
 // respawn and advance the generation again for the replacement.
 type relaunchStub struct {
 	session.AgentServer
 	inst    *session.Instance
 	refuse  error
 	carried bool
-	// duringStop runs between the stop and the respawn; respawn plays the
-	// replacement coming up.
-	duringStop, respawn func()
+	// afterStop runs between the confirmed stop and the respawn; respawn
+	// plays the replacement coming up.
+	afterStop, respawn func()
 }
 
 func (s *relaunchStub) RelaunchReporting() (*session.RelaunchConversationReport, error) {
 	if s.refuse != nil {
 		return nil, s.refuse
 	}
-	s.inst.MarkAgentRuntimeReplacedForTest(true) // the retire before the stop
-	if s.duringStop != nil {
-		s.duringStop()
+	s.inst.MarkAgentRuntimeReplacedForTest(true) // the retire after the confirmed stop
+	if s.afterStop != nil {
+		s.afterStop()
 	}
 	if s.carried {
 		conv := session.AgentConversationData{Agent: tmux.ProgramCodex, ID: adoptedRecordedID}
@@ -87,7 +87,7 @@ func holdOnly(path string) func() (map[string]struct{}, error) {
 // arms its own capture for the replacement (#8581).
 func TestCodexRelaunchRecordsTheReplacementNotTheStoppedConversation(t *testing.T) {
 	hs, stub, rollout := relaunchCaptureFixture(t)
-	stub.duringStop = func() {
+	stub.afterStop = func() {
 		rollout(relaunchStoppedID)
 		// Give the launch's capture several polls at the stopped rollout.
 		time.Sleep(4 * agentServerCaptureRearm)
@@ -107,7 +107,7 @@ func TestCodexRelaunchRecordsTheReplacementNotTheStoppedConversation(t *testing.
 		"the relaunch must capture and record the replacement's fresh Codex conversation")
 }
 
-// A relaunch refused before it stopped anything leaves the live agent and its
+// A relaunch refused before or at the stop leaves the live agent and its
 // capture alone: the launch's capture still records that agent's conversation.
 func TestRefusedCodexRelaunchLeavesTheLaunchCaptureRunning(t *testing.T) {
 	hs, stub, rollout := relaunchCaptureFixture(t)

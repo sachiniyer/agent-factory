@@ -151,29 +151,49 @@ func (f *fakeStopper) CloseAndWaitForPaneExitReportingBlindness() (tmux.PaneStat
 	return f.state, f.blind, f.err
 }
 
-// A capture bound to the agent a relaunch is stopping — one already mid-poll
-// included — must record nothing once the stop begins: the stopped agent's
+// A capture bound to the agent a relaunch stopped must record nothing from
+// the confirmed stop on, one already mid-poll included: the stopped agent's
 // rollout landing after the respawn planned a fresh start would be resumed by
-// the next restore as though it were the running conversation (#8581).
+// the next restore as though it were the running conversation (#8581). A write
+// during the stop may land: it is there when the plan is made, which resumes it.
 func TestRelaunchRetiresTheStoppingAgentsCapture(t *testing.T) {
-	inst, err := NewInstance(InstanceOptions{Title: "t", Path: t.TempDir(), Program: tmux.ProgramCodex})
-	require.NoError(t, err)
-	inst.Tabs = []*Tab{newRemoteAgentTab()}
-	old := inst.AgentRuntimeToken()
+	inst, old := codexInstanceWithCapture(t)
 	stopped := AgentConversationData{Agent: tmux.ProgramCodex, ID: "stopped-conversation"}
-	require.True(t, inst.SetAgentConversationForRuntime(old, stopped), "premise: the live agent's capture records")
-	inst.Tabs[0].Conversation = AgentConversationData{}
+	later := AgentConversationData{Agent: tmux.ProgramCodex, ID: "found-after-the-stop"}
 	var duringStop, duringRespawn bool
 	stopper := &fakeStopper{state: tmux.PaneStateKnown, onClose: func() {
 		duringStop = inst.SetAgentConversationForRuntime(old, stopped)
 	}}
 	require.NoError(t, stopThenRespawn("t", stopper, true, inst.noteAgentRuntimeReplaced, func() error {
-		duringRespawn = inst.SetAgentConversationForRuntime(old, stopped)
+		duringRespawn = inst.SetAgentConversationForRuntime(old, later)
 		return nil
 	}))
-	assert.False(t, duringStop, "the stopping agent's capture recorded its conversation during the stop")
-	assert.False(t, duringRespawn, "the stopping agent's capture recorded its conversation during the respawn")
-	assert.False(t, inst.AgentConversation().HasID())
+	assert.True(t, duringStop, "a write before the stop is confirmed belongs to the agent still running")
+	assert.False(t, duringRespawn, "the stopped agent's capture recorded a conversation during the respawn")
+	assert.Equal(t, stopped.ID, inst.AgentConversation().ID)
+}
+
+// A stop that refuses leaves the agent it could not stop running, so its
+// capture must still be able to record the conversation it is in.
+func TestRefusedRelaunchStopLeavesTheCaptureRecording(t *testing.T) {
+	inst, old := codexInstanceWithCapture(t)
+	stuck := &fakeStopper{state: tmux.PaneStateUnknown, err: errors.New("kill failed")}
+	require.Error(t, stopThenRespawn("t", stuck, true, inst.noteAgentRuntimeReplaced, func() error {
+		t.Fatal("a refused stop must not respawn")
+		return nil
+	}))
+	assert.True(t, inst.SetAgentConversationForRuntime(old, AgentConversationData{Agent: tmux.ProgramCodex, ID: "live"}),
+		"a refused stop retired the surviving agent's capture")
+}
+
+// codexInstanceWithCapture is a Codex instance with an agent tab and the
+// runtime token a capture of its current agent holds.
+func codexInstanceWithCapture(t *testing.T) (*Instance, AgentRuntimeToken) {
+	t.Helper()
+	inst, err := NewInstance(InstanceOptions{Title: "t", Path: t.TempDir(), Program: tmux.ProgramCodex})
+	require.NoError(t, err)
+	inst.Tabs = []*Tab{newRemoteAgentTab()}
+	return inst, inst.AgentRuntimeToken()
 }
 
 // The agent's tmux session is gone but a child it spawned survives: the stop's

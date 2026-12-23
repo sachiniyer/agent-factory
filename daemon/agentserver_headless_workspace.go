@@ -89,7 +89,7 @@ func (hs *headlessServer) Relaunch(_ struct{}, resp *agentRelaunchResponse) erro
 	resp.OK = true
 	// Decided by the respawn's own plan, which named the recorded conversation
 	// it resumed before anything started, never by what the row holds now. The
-	// relaunch retired the stopped agent's capture before stopping it, so only
+	// relaunch retired the stopped agent's capture once it had stopped it, so only
 	// this capture, bound to the replacement, can record what it runs.
 	if codex && !carried {
 		hs.captureCodexConversation(codexSnap)
