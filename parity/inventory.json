@@ -2073,6 +2073,25 @@
       "verdict": "parity",
       "issue": "#8448",
       "notes": "Owner decision 2026-12-17: view per session, retention forever (mail/ask.go keepForQuestion keeps a structured question and its settling answer through compaction). #8668: a question records its asker's session id (mail.QuestionPayload.from_session_id) and every surface reads by it, so the history follows a session renamed to free its title and never shows on a later holder of the title. A question stored before that records only the title, so every surface also passes the title as from and the session's own created_at as since: such questions an earlier holder of the title asked are older than the session and drop out."
+    },
+    {
+      "id": "web.notifications",
+      "title": "Phone notifications and an app-icon badge when a session needs the user",
+      "tui": {
+        "status": "n/a",
+        "pointer": ""
+      },
+      "web": {
+        "status": "no",
+        "pointer": ""
+      },
+      "cli": {
+        "status": "n/a",
+        "pointer": ""
+      },
+      "verdict": "deliberate",
+      "issue": "#8796",
+      "notes": "#8796 slice 1 adds the daemon half: Web Push (internal/webpush, RFC 8291/8292 on the standard library) and POST /v1/NotificationsKey, NotificationsSubscribe, NotificationsUnsubscribe, NotificationsTest. A request is announced once, from daemon/web_notify.go, to devices that opted in. Slice 2 adds the web button, the service worker's push and notificationclick handlers and the badge, and flips web to yes. It is deliberately web-only: a push subscription belongs to a browser's service worker, and the TUI and CLI already run on the machine with the sessions, where the attention count is on screen."
     }
   ],
   "ledger": {
@@ -2267,7 +2286,11 @@
       "POST /v1/AskQuestion": "ask.question",
       "POST /v1/GetQuestion": "ask.question",
       "POST /v1/ListQuestions": "ask.answer",
-      "POST /v1/AnswerQuestion": "ask.answer"
+      "POST /v1/AnswerQuestion": "ask.answer",
+      "POST /v1/NotificationsKey": "web.notifications",
+      "POST /v1/NotificationsSubscribe": "web.notifications",
+      "POST /v1/NotificationsUnsubscribe": "web.notifications",
+      "POST /v1/NotificationsTest": "web.notifications"
     },
     "tui_bindings": {
       "answer_question": "ask.answer",

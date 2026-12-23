@@ -613,6 +613,8 @@ type Manager struct {
 	// mutate through this one Manager, so a single hub captures every change.
 	// Immutable after construction; the hub is internally synchronized.
 	events *eventsHub
+	// webNotify announces new requests to devices that opted in (#8796).
+	webNotify *webNotifier
 
 	// vscode owns the daemon-spawned VS Code editors behind TabKindVSCode tabs, one
 	// code-server per session (vscode_server.go): kill/archive/close-tab stop it and
