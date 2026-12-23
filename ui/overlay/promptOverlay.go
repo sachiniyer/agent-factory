@@ -110,10 +110,15 @@ func (p *PromptOverlay) HandleKeyPress(msg tea.KeyMsg) bool {
 	}
 	if p.selected {
 		p.selected = false
+		// Only real text replaces the selection: Alt+B/Alt+F arrive as runes
+		// with Alt set and are word motions, not input. ^H is the Backspace
+		// some terminals send.
 		switch msg.Type {
 		case tea.KeyRunes, tea.KeySpace:
-			p.textarea.Reset()
-		case tea.KeyBackspace, tea.KeyDelete:
+			if !msg.Alt {
+				p.textarea.Reset()
+			}
+		case tea.KeyBackspace, tea.KeyDelete, tea.KeyCtrlH:
 			p.textarea.Reset()
 			return false
 		}

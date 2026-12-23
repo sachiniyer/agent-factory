@@ -47,6 +47,31 @@ func TestPromptOverlaySelectAllDeleteClearsAndArrowsEdit(t *testing.T) {
 	}
 }
 
+// PR #8683 review: ^H is the Backspace some terminals send, so it must clear a
+// selected seed like DEL does; Alt+B/Alt+F are word motions that arrive as
+// runes with Alt set, so they must drop the selection without wiping the seed.
+func TestPromptOverlaySelectAllCtrlHClearsAndAltMotionKeeps(t *testing.T) {
+	p := NewPromptOverlay("Rename tab", "docs")
+	p.SelectAll()
+	press(p, tea.KeyMsg{Type: tea.KeyCtrlH})
+	if got := p.Value(); got != "" {
+		t.Fatalf("^H on a selected seed must clear it; got %q", got)
+	}
+
+	for _, r := range []rune{'b', 'f'} {
+		p = NewPromptOverlay("Rename tab", "my docs")
+		p.SelectAll()
+		press(p, tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{r}, Alt: true})
+		if got := p.Value(); got != "my docs" {
+			t.Fatalf("alt+%c must move, not replace the seed; got %q", r, got)
+		}
+		typeInto(p.HandleKeyPress, "x")
+		if got := p.Value(); got == "x" {
+			t.Fatalf("alt+%c must drop the selection, so typing edits the seed; got %q", r, got)
+		}
+	}
+}
+
 func TestPromptOverlaySelectedSeedRendersReversed(t *testing.T) {
 	forceProfile(t, termenv.TrueColor)
 	p := NewPromptOverlay("Rename tab", "docs")
