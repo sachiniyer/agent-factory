@@ -237,7 +237,19 @@ func (m *Manager) recoverMove(repoID, key string, inst *session.Instance, stop <
 	case move.ActionHold:
 		return m.holdMove(repoID, inst, rec, err)
 	case move.ActionRelease:
-		if rec.Source.Worktree != nil {
+		if rec.Source.BackendType != "local" {
+			// A move back to local committed: the sandbox it left is released by
+			// its recorded identity.
+			ctx, cancel := stopContext(stop)
+			rerr := session.ReapMoveDestination(ctx, inst.Title, rec.Source)
+			cancel()
+			if stopping(stop) {
+				return errMoveRecoveryStoodDown
+			}
+			if rerr != nil {
+				return fmt.Errorf("releasing the sandbox the session moved off: %w", rerr)
+			}
+		} else if rec.Source.Worktree != nil {
 			path, rerr := session.ReleaseMovedWorktree(*rec.Source.Worktree, inst.Title, inst.ID)
 			if rerr != nil {
 				m.warn().Printf("move: session %q: %v; the branch stays checked out there", inst.Title, rerr)
@@ -247,7 +259,7 @@ func (m *Manager) recoverMove(repoID, key string, inst *session.Instance, stop <
 		return m.settleMove(repoID, inst)
 	case move.ActionReapThenResume:
 		ctx, cancel := stopContext(stop)
-		rerr := session.ReapMoveDestination(ctx, inst.Title, rec.Destination)
+		rerr := rec.ReapDestination(ctx, inst.Title)
 		cancel()
 		if stopping(stop) {
 			return errMoveRecoveryStoodDown
@@ -311,7 +323,13 @@ func (m *Manager) settleMoveBeforeKill(repoID, key string, inst *session.Instanc
 	if move.Recover(rec.Phase) == move.ActionHold {
 		return nil, fmt.Errorf("kill of session %q was not started: its move (phase %q) was started by a newer af, which this one cannot settle; upgrade af to the version that started the move, then kill it", inst.Title, rec.Phase)
 	}
-	if rec.Phase == move.PhaseCommitted {
+	if rec.Phase.Base() == move.PhaseCommitted {
+		if rec.Source.BackendType != "local" {
+			// The session is local now; the sandbox it left would otherwise run on.
+			if err := session.ReapMoveDestination(context.Background(), inst.Title, rec.Source); err != nil {
+				return nil, fmt.Errorf("kill of session %q was not started: the sandbox it moved off could not be confirmed gone: %w", inst.Title, err)
+			}
+		}
 		m.removeMoveLeftovers(inst, rec)
 		if rec.Source.Worktree != nil {
 			m.info().Printf("kill: session %q had moved to a hook sandbox; the local worktree it left stays at %s", inst.Title, rec.Source.Worktree.WorktreePath)
@@ -320,8 +338,8 @@ func (m *Manager) settleMoveBeforeKill(repoID, key string, inst *session.Instanc
 		_ = inst.Transition(session.EndMove())
 		return inst, nil
 	}
-	if err := session.ReapMoveDestination(context.Background(), inst.Title, rec.Destination); err != nil {
-		return nil, fmt.Errorf("kill of session %q was not started: it is mid-move and its sandbox could not be confirmed gone: %w", inst.Title, err)
+	if err := rec.ReapDestination(context.Background(), inst.Title); err != nil {
+		return nil, fmt.Errorf("kill of session %q was not started: it is mid-move and the move's destination could not be confirmed gone: %w", inst.Title, err)
 	}
 	src, err := m.moveSourceRow(repoID, key, inst, rec)
 	if err != nil {
@@ -373,6 +391,8 @@ func (m *Manager) removeMoveLeftovers(inst *session.Instance, rec *session.MoveR
 	repo := ""
 	if rec != nil && rec.Source.Worktree != nil {
 		repo = rec.Source.Worktree.RepoPath
+	} else if rec != nil && rec.Destination.Worktree != nil {
+		repo = rec.Destination.Worktree.RepoPath
 	}
 	dir, err := moveTempDirPath(inst.ID)
 	if err != nil {

@@ -827,9 +827,22 @@ clock parses but no zone loads, one warning names the banner and all rejected
 candidates, and the wall records no reset rather than guessing the daemon's timezone. An unparseable
 clock does not warn or suppress a later warning. Repeated warnings are
 suppressed by a process-local cache of the last 64 distinct banner-and-candidate keys; an
-evicted banner can warn again. A banner without a zone uses the
-daemon's timezone. The sidebar displays the resulting instant in your local
-timezone; auto-resume uses that same instant plus its grace buffer.
+evicted banner can warn again.
+
+Newer Claude Code shows one wall twice: a banner that names its zone ("resets
+1pm (UTC)") and a footer that does not ("limit resets 1pm"). When both are on
+screen and state the same clock time, af reads the footer as the banner's wall,
+in the banner's zone. A zoned banner further up with a different clock is an
+older wall and does not count.
+
+A reset clock with no zone at all is read in the zone of the machine the agent
+runs on. For a local session that is the daemon's zone. For a docker, ssh,
+sandbox or hook session af does not know the sandbox's zone, so it records no
+reset from such a clock rather than guess. A session already parked on that
+wall keeps the reset it recorded, for example from the zoned banner before it
+scrolled away. A countdown ("try again in 2 hours") needs no zone and is always
+read. The sidebar displays the resulting instant in your local timezone;
+auto-resume uses that same instant plus its grace buffer.
 
 ## The `[limit]` badge
 
@@ -1204,13 +1217,23 @@ allowed to touch anything.
 mode = "shadow"
 ```
 
-- **Edge-triggered.** A session emits rows when its verdict *changes* — wall
-  seen, candidate chosen, draft blocking, pinned-ineligible — plus at most one
-  unchanged-verdict heartbeat every 30 minutes. Rows are JSON with
+- **Edge-triggered.** A session writes rows only when its verdict *changes* —
+  wall seen, candidate chosen, draft blocking, pinned-ineligible. An unchanged
+  verdict writes nothing, including after a daemon restart on the same day:
+  the daemon reads the day's file back. It is re-sent to `report_to` at most
+  every 30 minutes, without a new row. Rows are JSON with
   `ts`, `kind`, `session_key`, `agent`, `title`, `from`, `to`, `reason_code`,
-  `params`, `mode`; files rotate daily and prune after seven days. Only live
+  `params`, `mode`; files rotate daily and prune after seven days. Order rows
+  by `ts`, not by line: a retried write and the ignored-row budget can put an
+  older row after a newer one. Only live
   sessions are logged: an archived, dead or never-started session writes no
   row until it runs again.
+- **Room for decisions.** A day's file holds at most 4 MiB, and `ignored` rows
+  may fill only the first 3 MiB of it. Past that, ignored rows are skipped, and
+  every other row still has room. If the file refuses a write, the daemon keeps
+  up to 512 rows in memory and retries them on the next tick, warning once.
+  Rows still held when the day ends are dropped, with a warning that gives the
+  count.
 - **Same evidence as live.** Shadow reads the daemon's existing status
   snapshot — no extra pane reads — the durable wall ledger, the bounded usage
   indexer, and the registered-account drift check. A candidate whose

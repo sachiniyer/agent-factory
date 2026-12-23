@@ -46,7 +46,13 @@ func (m *Manager) resolveIdleLiveness(instance *session.Instance, content string
 	// forever (#6765). The sighting's banner anchor rides along so a parked row
 	// can tell a clipped re-read of its recorded banner from a wall the pane
 	// shows afterward (#6823) — the claim alone cannot make that distinction.
-	if s := m.limitDetector.Load().Sight(content, agent, nowFunc()); s.Hit {
+	// An off-box agent's zone is unknown: a reset clock with no zone is not
+	// read in the daemon's (#8753).
+	sight := m.limitDetector.Load().Sight
+	if instance.StreamsViaAgentServer() {
+		sight = m.limitDetector.Load().SightZoneUnknown
+	}
+	if s := sight(content, agent, nowFunc()); s.Hit {
 		// A Claude session's own transcript is the authoritative reset source
 		// (#6944): its refusal record carries the wall's instant in epoch
 		// seconds, so a banner whose pane parse resolved the wrong zone — or

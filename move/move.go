@@ -46,6 +46,14 @@ type Steps interface {
 	// StopSource waits for the source agent to go idle, stops it, and returns
 	// only once its exit is confirmed. The source workspace is kept.
 	StopSource(ctx context.Context, s Session) error
+	// Snapshot snapshots the stopped source into a bundle under dir: the local
+	// worktree (LocalSnapshot), or a sandbox's own snapshot fetched here. An
+	// error rolls the move back.
+	Snapshot(ctx context.Context, s Session, dir string) (*Snapshot, error)
+	// SourceUnchanged reports whether the source is still exactly what was
+	// snapshotted (SourceUnchanged for a local worktree); it runs before the
+	// destination agent starts and again just before the commit.
+	SourceUnchanged(ctx context.Context, s Session, snap *Snapshot) error
 	// SourceRestorable reports whether ResumeSource has what it needs to
 	// relaunch the source (its workspace, backend, program and conversation, as
 	// recorded). Run asks before reaping anything: a rollback that could not
@@ -182,7 +190,7 @@ func runMove(ctx context.Context, st Steps, s Session, h Host, opt Options, reap
 	if err := st.StopSource(ctx, s); err != nil {
 		return false, false, fmt.Errorf("stop the agent: %w", err)
 	}
-	snap, err := TakeSnapshot(ctx, s.Worktree, s.Branch, s.ID, opt.TempDir)
+	snap, err := st.Snapshot(ctx, s, opt.TempDir)
 	if err != nil {
 		return false, false, err
 	}
@@ -212,7 +220,7 @@ func runMove(ctx context.Context, st Steps, s Session, h Host, opt Options, reap
 	if err := st.SyncAccount(ctx, s, h); err != nil {
 		return false, false, fmt.Errorf("account sync: %w", err)
 	}
-	if err := sourceUnchanged(ctx, s.Worktree, snap); err != nil {
+	if err := st.SourceUnchanged(ctx, s, snap); err != nil {
 		return false, false, err
 	}
 	if err := st.Record(ctx, s, PhaseStarting); err != nil {
@@ -221,7 +229,7 @@ func runMove(ctx context.Context, st Steps, s Session, h Host, opt Options, reap
 	if err := st.StartAgent(ctx, s, h); err != nil {
 		return false, false, fmt.Errorf("start agent on %s: %w", h.Name, err)
 	}
-	if err := sourceUnchanged(ctx, s.Worktree, snap); err != nil {
+	if err := st.SourceUnchanged(ctx, s, snap); err != nil {
 		return false, false, err
 	}
 	if err := st.Record(ctx, s, PhaseCommitted); err != nil {
@@ -238,13 +246,18 @@ func runMove(ctx context.Context, st Steps, s Session, h Host, opt Options, reap
 	return true, false, nil
 }
 
-// sourceUnchanged answers, in one place, whether the source is still exactly
+// LocalSnapshot is Steps.Snapshot for a local worktree source.
+func LocalSnapshot(ctx context.Context, s Session, dir string) (*Snapshot, error) {
+	return TakeSnapshot(ctx, s.Worktree, s.Branch, s.ID, dir)
+}
+
+// SourceUnchanged answers, in one place, whether the source is still exactly
 // what was snapshotted: the same branch checked out, at the same tip, no dirty
 // submodule (whose edits the parent tree hash cannot see), and the same working
 // tree. The agent was stopped before the snapshot, but another process (an
 // editor, a watcher, a user's own commit) may have changed any of these since;
 // committing then would leave that work behind, so the move rolls back instead.
-func sourceUnchanged(ctx context.Context, worktree string, snap *Snapshot) error {
+func SourceUnchanged(ctx context.Context, worktree string, snap *Snapshot) error {
 	changed := func(what string) error {
 		return fmt.Errorf("the local worktree changed after the snapshot (%s), so the move was rolled back; move again once it is quiet", what)
 	}

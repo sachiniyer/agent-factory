@@ -40,6 +40,12 @@ type hookMoveSteps struct {
 	ledgered    bool
 
 	workspace, leftBehind, headSHA string
+
+	// The hook → local move (toLocalSteps) builds its own record before Run,
+	// its own destination row at move.PhaseStarting, and relaunches a sandbox
+	// on a rollback; nil means this type's own local → hook behaviour.
+	becomeDest  func() error
+	relaunchSrc func() error
 }
 
 // current is the instance that owns the row right now.
@@ -68,7 +74,9 @@ func (st *hookMoveSteps) swap(from, to *session.Instance) error {
 func (st *hookMoveSteps) Record(_ context.Context, s move.Session, p move.Phase) error {
 	switch p {
 	case move.PhaseStopping:
-		st.rec = session.NewMoveRecord(st.source.ToInstanceData(), "remote", time.Now())
+		if st.rec == nil {
+			st.rec = session.NewMoveRecord(st.source.ToInstanceData(), "remote", time.Now())
+		}
 		if err := st.source.Transition(session.BeginMove()); err != nil {
 			return err
 		}
@@ -82,9 +90,12 @@ func (st *hookMoveSteps) Record(_ context.Context, s move.Session, p move.Phase)
 	case move.PhaseStarting:
 		if st.dest != nil {
 			// The take-back of a commit write that failed (move.Run).
-			st.rec.Phase = p
+			st.rec.SetPhase(p)
 			st.dest.SetMove(st.rec)
 			return st.persist(st.dest)
+		}
+		if st.becomeDest != nil {
+			return st.becomeDest()
 		}
 		return st.becomeDestination()
 	case move.PhaseNone:
@@ -94,7 +105,7 @@ func (st *hookMoveSteps) Record(_ context.Context, s move.Session, p move.Phase)
 		return st.persist(cur)
 	default:
 		cur := st.current()
-		st.rec.Phase = p
+		st.rec.SetPhase(p)
 		if p == move.PhaseCommitted && st.mission != "" {
 			// The brief becomes an obligation in the commit's own write, so a crash
 			// after the commit cannot lose it; nothing delivers it before then.
@@ -112,7 +123,7 @@ func (st *hookMoveSteps) Record(_ context.Context, s move.Session, p move.Phase)
 // becomeDestination builds the row in the destination's shape over the live
 // sandbox and makes it the session's row, before the destination agent starts.
 func (st *hookMoveSteps) becomeDestination() error {
-	st.rec.Phase = move.PhaseStarting
+	st.rec.SetPhase(move.PhaseStarting)
 	st.rec.Destination.RuntimeCleanup = st.sandbox.Cleanup()
 	data := session.MoveDestinationData(st.source.ToInstanceData(), st.rec.Destination.RuntimeCleanup, st.rec)
 	if st.carried != nil {
@@ -153,6 +164,15 @@ func (st *hookMoveSteps) StopSource(context.Context, move.Session) error {
 	return nil
 }
 
+// Snapshot and SourceUnchanged read the local worktree, the source here.
+func (st *hookMoveSteps) Snapshot(ctx context.Context, s move.Session, dir string) (*move.Snapshot, error) {
+	return move.LocalSnapshot(ctx, s, dir)
+}
+
+func (st *hookMoveSteps) SourceUnchanged(ctx context.Context, s move.Session, snap *move.Snapshot) error {
+	return move.SourceUnchanged(ctx, s.Worktree, snap)
+}
+
 func (st *hookMoveSteps) SourceRestorable(context.Context, move.Session) error {
 	if st.rec == nil {
 		return fmt.Errorf("the move has no record")
@@ -176,7 +196,7 @@ func (st *hookMoveSteps) ResumeSource(context.Context, move.Session) error {
 		_ = st.dest.CloseAttachOnly()
 		st.dest = nil
 	}
-	st.rec.Phase = move.PhaseStopping
+	st.rec.SetPhase(move.PhaseStopping)
 	st.rec.Destination.RuntimeCleanup = nil
 	st.source.SetMove(st.rec)
 	if err := st.persist(st.source); err != nil {
@@ -185,10 +205,20 @@ func (st *hookMoveSteps) ResumeSource(context.Context, move.Session) error {
 	if !st.stopped {
 		alive, err := st.source.AgentServer().Alive()
 		if err != nil || !alive {
-			return fmt.Errorf("the local agent's stop was never confirmed and it is not confirmed running either, so it was not relaunched: %v", err)
+			which := "local" // v1.0.388's wording
+			if st.relaunchSrc != nil {
+				which = "sandbox's"
+			}
+			return fmt.Errorf("the %s agent's stop was never confirmed and it is not confirmed running either, so it was not relaunched: %v", which, err)
 		}
-	} else if err := st.source.ResumeAgentAfterMove(); err != nil {
-		return err
+	} else {
+		relaunch := st.source.ResumeAgentAfterMove
+		if st.relaunchSrc != nil {
+			relaunch = st.relaunchSrc
+		}
+		if err := relaunch(); err != nil {
+			return err
+		}
 	}
 	st.source.SetMove(nil)
 	_ = st.source.Transition(session.EndMove())
