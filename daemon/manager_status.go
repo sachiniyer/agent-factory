@@ -94,6 +94,9 @@ func (m *Manager) RefreshStatuses() {
 	// The mail pump (#8235): wake idle recipients of task mail, and raise
 	// needs-you on task mail left unread. Off the tick, one pass at a time.
 	m.startMailPump()
+	// Write the running↔ready flips that have waited long enough, one write
+	// per repo (#6976).
+	m.flushDeferredFlips(false)
 
 	lastStatusSweepNs.Store(int64(nowFunc().Sub(sweepStart)))
 }

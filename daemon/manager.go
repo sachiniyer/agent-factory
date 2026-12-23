@@ -365,6 +365,9 @@ type Manager struct {
 	// pump already spent a sandbox wake on, so a failing resume is not
 	// retried every poll. In-memory by design; guarded by m.mu.
 	mailPumpWoke map[string]string
+	// deferredFlips holds the running↔ready flips the poll published but has
+	// not yet written (poll_flip_defer.go, #6976).
+	deferredFlips deferredFlips
 	// mailFlagDisplaced records, by stable session id, that an af ask
 	// question replaced a LIVE task-mail needs-you request — the only case
 	// settleAskAttention may hand that request back. A request the user had
