@@ -1426,6 +1426,20 @@ af accounts handoff reset quarantine [--path <file-or-account-home>]
   started, because another move was in flight or the session had a VS Code
   tab, records nothing, and so does a failed retry of a move af had already
   committed, which keeps its own retry budget.
+- **A move acts only on a logged decision, and is checked afterwards.** The
+  mover acts only on a decision whose row is in the decision log: a move held
+  by a refused write waits for the write that logs it, and only goes ahead if
+  the session still needs to move then. After a move, af checks that the
+  pending swap is cleared, that the agent resumed the carried conversation,
+  and that the new account's copy of it starts with all of the old account's.
+  It then waits up to two minutes for the session to start a turn, or to stay
+  ready for that long. The check holds no lock while it waits, so your prompt
+  and attach are never kept waiting. A move that passes writes `moved` and
+  `goal-not-copied`, because af doesn't copy a goal yet. A move that fails
+  writes `move-failed` naming the failed check, and is treated like any other
+  failed move. Killing or archiving the session, restarting its agent, or
+  stopping the daemon during the wait ends the check without a verdict: it
+  writes no row and records no failure.
 - **The verbs are daemon calls on every transport.** Local runs use the
   control socket; `--daemon-url`/`AF_DAEMON_URL` targets route over the
   authenticated HTTP API (`POST /v1/HandoffStatus`, `POST /v1/HandoffReset`)
