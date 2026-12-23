@@ -42,6 +42,13 @@ func (i *Instance) reprovisionRemoteOpts(adopt *AdoptSpec, replacePreserved bool
 	if adopt == nil && !replacePreserved && i.preservedWorkspaceOwed() != nil {
 		return fmt.Errorf("session %q: its preserved workspace must be reattached, not replaced (#5571 W8.6)", i.Title)
 	}
+	// A signal keeps the workspace on its host (#8737): before a replacement
+	// reaps it, make sure nothing there is unsaved.
+	if adopt == nil && !replacePreserved {
+		if err := i.refuseReplacingUnsavedWork(); err != nil {
+			return err
+		}
+	}
 	// Bound the hook's lifetime to this attempt: clear it on every exit so a
 	// hook registered for this call cannot survive to fire on a later call.
 	// After a successful reap (below) the hook is already taken and fired, so
