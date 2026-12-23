@@ -545,6 +545,9 @@ func (m *Manager) restoreLostOrDeadSession(repoID, title string, instance *sessi
 	// really lost and healing the row delivers exactly what was asked for, without
 	// the destruction. A user who genuinely wants a new sandbox kills and
 	// recreates (#1794).
+	if err := m.reattachBeforeReplacing(repoID, key, instance, force); err != nil {
+		return "", err
+	}
 	liveness, err := m.manualRestoreLiveness(repoID, key, instance, force)
 	if err != nil {
 		return "", err
@@ -828,4 +831,30 @@ func (m *Manager) restoreLostOrDeadSession(repoID, title string, instance *sessi
 		return restoredArchiveResult(instance, instance.GetWorktreePath(), failure)
 	}
 	return restoredArchiveResult(instance, instance.GetWorktreePath())
+}
+
+// reattachBeforeReplacing is restore's first step for an ssh/sandbox row that
+// recorded a runtime on its host but holds no client, typically because the host
+// was down when the daemon started (#5571 W1.6). Nothing proves that workspace
+// gone, and replacing it would reap it with everything it never pushed. So the
+// restore reconnects first: a host that answers is bound again, and an
+// agent-server it proves dead is restarted in place (W1.4). The probe that
+// follows then finds it alive and heals the row. Any other outcome refuses and
+// leaves the row recoverable. Only --force-reap skips this. The caller holds the
+// row's operation lock and its recover fence.
+func (m *Manager) reattachBeforeReplacing(repoID, key string, inst *session.Instance, force bool) error {
+	if force || !inst.SandboxRuntimeUnbound() {
+		return nil
+	}
+	m.installReattachPersists(repoID, key, inst)
+	err := inst.ReattachSandbox()
+	inst.SettleAttentionAfterReattach()
+	m.settleInterruptedRun(repoID, inst)
+	if err == nil || errors.Is(err, session.ErrReattachIneligible) {
+		return nil
+	}
+	return fmt.Errorf(
+		"cannot restore %q: af could not reconnect to the workspace it recorded on the session's host (%w), so it cannot tell whether that workspace is gone, "+
+			"and replacing it would discard anything it has not pushed. It stays recoverable: retry the restore once the host answers. Recovery guidance: %s",
+		inst.Title, err, reapRefusalSuggestionFor(repoID, inst))
 }

@@ -74,6 +74,46 @@ func (i *Instance) ReattachSandbox() error {
 	return i.reattachSandbox()
 }
 
+// reattachEligibleLocked reports whether an unbound row may be reattached: it
+// holds a cleanup handle, is not killed, archived or of unknown cleanup state,
+// and did not start into an unknown state. A startup-unknown row is
+// ineligible, except when it carries an in-flight swap record (#7793): the
+// record is exactly what reattach exists to reconcile. Caller holds i.mu.
+func (i *Instance) reattachEligibleLocked() bool {
+	return i.remoteClient == nil && i.runtimeTeardown != nil && !i.userKilled &&
+		(!i.startupStateUnknown || i.offBoxSwapInFlight != nil) && !i.runtimeCleanupStateUnknown && i.liveness != LiveArchived
+}
+
+// SandboxRuntimeUnbound reports an ssh/sandbox row that recorded a runtime on
+// its host and could be reattached, but has no client: typically one whose host
+// was down when the daemon started (#5571 W1.6). Nothing about such a row proves
+// its workspace gone, so restore must reattach it or refuse, never replace it.
+// Hook rows have their own wake path (HookRuntimeUnbound).
+func (i *Instance) SandboxRuntimeUnbound() bool {
+	i.mu.RLock()
+	defer i.mu.RUnlock()
+	return i.sandboxRuntimeUnboundLocked()
+}
+
+// sandboxRuntimeUnboundLocked is SandboxRuntimeUnbound. Caller holds i.mu.
+func (i *Instance) sandboxRuntimeUnboundLocked() bool {
+	if _, hook := i.backend.(*HookBackend); hook || i.paused != nil {
+		return false
+	}
+	return i.reattachEligibleLocked() && reattachProvisioner(i.backend) != nil
+}
+
+// SetReattachTunnelForTest replaces the ssh tunnel a reattach opens for a row
+// with a persisted runtime identity, so a test outside this package can stand in
+// for a host without spawning ssh. A no-op for a row with no such identity.
+func SetReattachTunnelForTest(i *Instance, open func(remoteAddr string) (*AgentServerEndpoint, error)) {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	if p := reattachProvisioner(i.backend); p != nil {
+		p.startTunnelFn = open
+	}
+}
+
 // reattachSandbox is the shared reattach body: the startup sweep reaches it
 // through ReattachSandbox's eligibility check, and the idle-pause resume
 // reaches it directly — a paused row is BY DEFINITION unbound with its
@@ -81,12 +121,7 @@ func (i *Instance) ReattachSandbox() error {
 func (i *Instance) reattachSandbox() error {
 	i.mu.Lock()
 	b := i.backend
-	// A startup-unknown row is inert and ineligible — except when it carries an
-	// in-flight swap record (#7793): the record is exactly what this path
-	// exists to reconcile, and a fenced row holding one is reattached so the
-	// host can answer for it before anything is admitted.
-	eligible := i.remoteClient == nil && i.runtimeTeardown != nil && !i.userKilled &&
-		(!i.startupStateUnknown || i.offBoxSwapInFlight != nil) && !i.runtimeCleanupStateUnknown && i.liveness != LiveArchived
+	eligible := i.reattachEligibleLocked()
 	i.mu.Unlock()
 	p := reattachProvisioner(b)
 	if !eligible || p == nil {
