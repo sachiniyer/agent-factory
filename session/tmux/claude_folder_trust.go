@@ -21,6 +21,15 @@ const claudeFolderTrustExitLabel = "No, exit"
 // narrow pane wrapped onto two rows must join back into.
 const claudeFolderTrustFooter = "Enter to confirm · Esc to cancel"
 
+// claudeFolderTrustFooterLower is that footer as Claude Code 2.1.341 and later
+// paint it, all lower case (#8801).
+const claudeFolderTrustFooterLower = "enter to confirm · esc to cancel"
+
+// claudeFolderTrustTitleQuestion is the dialog's question from Claude Code
+// 2.1.353 on, a row of its own and the dialog's title. Those builds paint no
+// claudeFolderTrustQuestion (#8801).
+const claudeFolderTrustTitleQuestion = "Trust this folder?"
+
 // claudeFolderTrustMinLabelStart is the shortest first row a narrow pane can
 // leave of the affirmative label that is still read as that option: "Yes, I".
 // "Yes," alone is too common a row to mean the option.
@@ -83,7 +92,8 @@ const (
 // region and every row from there to the bottom of the pane is one the dialog
 // paints, in the dialog's order:
 //
-//	question      rows, none of them a ❯ row, holding claudeFolderTrustQuestion
+//	question      rows, none of them a ❯ row, holding claudeFolderTrustQuestion,
+//	              or from 2.1.353 the claudeFolderTrustTitleQuestion row
 //	body rows     plain text: no ❯, no frame rule, no footer
 //	option block  one unbroken run of rows holding the "Yes, I trust this
 //	              folder" row, begun by the first option row below the body
@@ -217,7 +227,7 @@ func claudeFolderTrustRegionOf(lines []string, rows []claudeTrustRow, first, las
 				return broken(i)
 			case phase == inOptions:
 				// Another option row.
-			case i == lastPainted && strings.HasPrefix(claudeTrustAffordancePrefix, row.label):
+			case i == lastPainted && claudeTrustFooterBegun(row.label):
 				// The footer, cut short mid-paint.
 				return claudeFolderTrustPartial
 			default:
@@ -337,7 +347,8 @@ func claudeFolderTrustComposerRow(lines []string, rows []claudeTrustRow, i int, 
 // wraps it across consecutive rows, which read back as the question once their
 // labels are joined by single spaces — the renderer breaks a sentence only at
 // its spaces. None of those rows may be a ❯ row: a composer draft that holds
-// the question is not the dialog.
+// the question is not the dialog. From 2.1.353 the question is the dialog's
+// title, claudeFolderTrustTitleQuestion, read as a whole row of its own.
 func claudeFolderTrustQuestionRows(rows []claudeTrustRow) (first, last int, ok bool) {
 	end := len(rows) - 1
 	for end >= 0 {
@@ -358,6 +369,11 @@ func claudeFolderTrustQuestionRows(rows []claudeTrustRow) (first, last int, ok b
 			}
 			offsets = append(offsets, joined.Len())
 			joined.WriteString(rows[i].label)
+		}
+		for i := end; i >= start; i-- {
+			if !rows[i].selected && rows[i].label == claudeFolderTrustTitleQuestion {
+				return i, i, true
+			}
 		}
 		text := joined.String()
 		for upTo := len(text); upTo > 0; {
@@ -644,7 +660,7 @@ func claudeFolderTrustFooterRead(rows []claudeTrustRow, footer int) (whole, ok b
 	for i := footer; i <= end; i++ {
 		labels = append(labels, rows[i].label)
 	}
-	return false, strings.Join(labels, " ") == claudeFolderTrustFooter
+	return false, claudeTrustFooterWhole(strings.Join(labels, " "))
 }
 
 // claudeFolderTrustUnreadablePicker says which folder-trust dialog a pane

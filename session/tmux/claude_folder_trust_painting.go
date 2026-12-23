@@ -8,8 +8,10 @@ const claudeFolderTrustTitle = "Accessing workspace:"
 
 var (
 	claudeFolderTrustTitleSquashed    = claudeSquash(claudeFolderTrustTitle)
+	claudeFolderTrustTitleQSquashed   = claudeSquash(claudeFolderTrustTitleQuestion)
 	claudeFolderTrustQuestionSquashed = claudeSquash(claudeFolderTrustQuestion)
 	claudeFolderTrustFooterSquashed   = claudeSquash(claudeFolderTrustFooter)
+	claudeFolderTrustFooterLowerSq    = claudeSquash(claudeFolderTrustFooterLower)
 	// claudeFolderTrustOptionTexts are the option rows' text as the ❯ row can
 	// begin it: with the ordinal Claude Code paints before each label, and
 	// without it, since claudeTrustRowOf drops "N. " once the label follows.
@@ -60,7 +62,8 @@ var (
 func claudeFolderTrustPaintingOf(screen visibleText) bool {
 	pane := claudeLaunchDialogPaneOf(screen)
 	head, end, ok := claudeFolderTrustHeadOf(pane)
-	if !ok || strings.Contains(pane.text[end:], claudeFolderTrustFooterSquashed) {
+	if !ok || strings.Contains(pane.text[end:], claudeFolderTrustFooterSquashed) ||
+		strings.Contains(pane.text[end:], claudeFolderTrustFooterLowerSq) {
 		return false
 	}
 	for i := pane.index[head]; i < len(pane.lines); i++ {
@@ -88,8 +91,12 @@ func claudeFolderTrustPaintingOf(screen visibleText) bool {
 // pane's squashed text.
 func claudeFolderTrustHeadOf(pane claudeLaunchDialogPane) (head, end int, ok bool) {
 	at := -1
-	if title := strings.LastIndex(pane.text, claudeFolderTrustTitleSquashed); title >= 0 {
-		titleEnd := title + len(claudeFolderTrustTitleSquashed)
+	for _, squashed := range []string{claudeFolderTrustTitleSquashed, claudeFolderTrustTitleQSquashed} {
+		title := strings.LastIndex(pane.text, squashed)
+		if title <= at {
+			continue
+		}
+		titleEnd := title + len(squashed)
 		_, starts := pane.rowStart(title)
 		_, ends := pane.rowStart(titleEnd)
 		if starts && (ends || titleEnd == len(pane.text)) {

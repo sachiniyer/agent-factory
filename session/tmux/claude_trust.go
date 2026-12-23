@@ -36,6 +36,10 @@ const claudeTrustSelectionGlyph = "❯"
 // the whole weight.
 const claudeTrustAffordancePrefix = "Enter to confirm"
 
+// claudeTrustAffordancePrefixes are claudeTrustAffordancePrefix as each build
+// paints it: 2.1.341 and later paint the footer in lower case (#8801).
+var claudeTrustAffordancePrefixes = []string{claudeTrustAffordancePrefix, strings.ToLower(claudeTrustAffordancePrefix)}
+
 const (
 	// claudeTrustSettleDelay is how long the dialog must have been on screen
 	// before af types into it.
@@ -638,7 +642,7 @@ func claudeTrustPickerStructure(rows []claudeTrustRow, cursor, affirmative int) 
 			claudeTrustAffirmativeLabel)
 	}
 	footer := claudeTrustNextContentRow(rows, last+1)
-	if footer < 0 || !strings.HasPrefix(rows[footer].label, claudeTrustAffordancePrefix) {
+	if footer < 0 || !claudeTrustIsFooter(rows[footer].label) {
 		return fmt.Errorf("the option block is not followed by the modal's %q footer", claudeTrustAffordancePrefix)
 	}
 	if claudeTrustNextContentRow(rows, footer+1) >= 0 {

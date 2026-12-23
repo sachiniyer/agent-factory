@@ -148,6 +148,7 @@ var (
 	}
 	claudeLaunchDialogFooters = []string{
 		claudeSquash(claudeFolderTrustFooter),
+		claudeSquash(claudeFolderTrustFooterLower),
 		claudeSquash(claudeLegacyTrustFooter),
 	}
 	claudeLegacyTrustQuestionSquashed = claudeSquash(claudeLegacyTrustQuestion)
