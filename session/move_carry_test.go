@@ -15,9 +15,9 @@ const moveCarryTestID = "0b6f3c9e-6d2a-4c1e-9f7a-2b8d5e4a1c3f"
 // carryFixture is a local claude store holding one conversation, and a sandbox
 // session dir with a worktree, both on this machine.
 type carryFixture struct {
-	src, sessionDir, worktree string
-	carry                     *MoveCarry
-	recorder                  *seedRecordingShell
+	src, sessionDir, worktree, program string
+	carry                              *MoveCarry
+	recorder                           *seedRecordingShell
 }
 
 func newCarryFixture(t *testing.T, agent string) carryFixture {
@@ -41,7 +41,7 @@ func newCarryFixture(t *testing.T, agent string) carryFixture {
 }
 
 func (f carryFixture) sandbox(scoped bool) *MoveSandbox {
-	return &MoveSandbox{shell: f.recorder, worktree: f.worktree, accountScoped: scoped}
+	return &MoveSandbox{shell: f.recorder, worktree: f.worktree, accountScoped: scoped, program: f.program}
 }
 
 // #8656 PR 3: a claude conversation lands in the sandbox's store under the
@@ -195,4 +195,193 @@ func TestFreshLaunchResumesNothing(t *testing.T) {
 	inst.setLaunchResumed(moveCarryTestID)
 	prepareLaunchConversation(inst, "claude", "11111111-2222-4333-8444-555555555555")
 	require.Empty(t, inst.LaunchResumedConversation())
+}
+
+// carryDestinationStore mirrors the source side's carrySourceHome: the
+// destination program's command-local assignments determine the store the
+// launched agent reads. This unit-tests the resolution logic directly.
+func TestCarryDestinationStore(t *testing.T) {
+	workDir := t.TempDir()
+	other := t.TempDir()
+
+	for _, tc := range []struct {
+		name      string
+		program   string
+		agent     string
+		wantStore string
+		wantHome  string
+		wantErr   string
+	}{
+		{name: "empty claude", program: "", agent: tmux.ProgramClaude},
+		{name: "empty codex", program: "", agent: tmux.ProgramCodex},
+		{name: "bare claude", program: "claude", agent: tmux.ProgramClaude},
+		{name: "bare codex", program: "codex", agent: tmux.ProgramCodex},
+		{name: "claude CLAUDE_CONFIG_DIR abs", program: "CLAUDE_CONFIG_DIR=" + other + " claude", agent: tmux.ProgramClaude, wantStore: other},
+		{name: "claude CLAUDE_CONFIG_DIR rel", program: "CLAUDE_CONFIG_DIR=rel-store claude", agent: tmux.ProgramClaude, wantStore: filepath.Join(workDir, "rel-store")},
+		{name: "codex CODEX_HOME abs", program: "CODEX_HOME=" + other + " codex", agent: tmux.ProgramCodex, wantStore: other},
+		{name: "env CODEX_HOME abs", program: "env CODEX_HOME=" + other + " codex", agent: tmux.ProgramCodex, wantStore: other},
+		{name: "claude HOME abs", program: "HOME=" + other + " claude", agent: tmux.ProgramClaude, wantHome: other},
+		{name: "codex HOME abs", program: "HOME=" + other + " codex", agent: tmux.ProgramCodex, wantHome: other},
+		{name: "env -i claude", program: "env -i claude", agent: tmux.ProgramClaude, wantErr: "unsets or clears"},
+		{name: "env -u CLAUDE_CONFIG_DIR claude", program: "env -u CLAUDE_CONFIG_DIR claude", agent: tmux.ProgramClaude, wantErr: "unsets or clears"},
+		{name: "env -u HOME codex", program: "env -u HOME codex", agent: tmux.ProgramCodex, wantErr: "unsets or clears"},
+		{name: "non-literal claude", program: "CLAUDE_CONFIG_DIR=$foo claude", agent: tmux.ProgramClaude, wantErr: "could not be resolved"},
+		{name: "empty value claude", program: "CLAUDE_CONFIG_DIR= claude", agent: tmux.ProgramClaude, wantErr: "unsets or clears"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store, home, err := carryDestinationStore(tc.program, workDir, tc.agent)
+			if tc.wantErr != "" {
+				require.Error(t, err)
+				require.Contains(t, err.Error(), tc.wantErr)
+				require.Empty(t, store)
+				require.Empty(t, home)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tc.wantStore, store)
+			require.Equal(t, tc.wantHome, home)
+		})
+	}
+}
+
+// A destination program that relocates the provider home via a command-local
+// CLAUDE_CONFIG_DIR assignment installs the carried conversation there — not in
+// the sandbox user's default store — matching the store the launched agent
+// reads. The source side's carrySourceHome already honoured these overrides;
+// the destination side now mirrors it.
+func TestCarryConversationInstallsInDestinationProgramStore(t *testing.T) {
+	t.Run("claude CLAUDE_CONFIG_DIR", func(t *testing.T) {
+		store := t.TempDir()
+		t.Setenv("CLAUDE_CONFIG_DIR", t.TempDir()) // would be the wrong store without the fix
+		f := newCarryFixture(t, tmux.ProgramClaude)
+		f.program = "CLAUDE_CONFIG_DIR=" + store + " claude"
+		conv, err := f.sandbox(false).CarryConversation(f.carry, t.TempDir())
+		require.NoError(t, err)
+		require.Equal(t, moveCarryTestID, conv.ID)
+		real, err := filepath.EvalSymlinks(f.worktree)
+		require.NoError(t, err)
+		require.FileExists(t, filepath.Join(store, "projects", claudeProjectName(real), moveCarryTestID+".jsonl"))
+	})
+	t.Run("codex CODEX_HOME", func(t *testing.T) {
+		store := t.TempDir()
+		f := newCarryFixture(t, tmux.ProgramCodex)
+		f.program = "CODEX_HOME=" + store + " codex"
+		conv, err := f.sandbox(false).CarryConversation(f.carry, t.TempDir())
+		require.NoError(t, err)
+		require.Equal(t, moveCarryTestID, conv.ID)
+		require.FileExists(t, filepath.Join(store, f.carry.c.transcript))
+	})
+	t.Run("env CODEX_HOME", func(t *testing.T) {
+		store := t.TempDir()
+		f := newCarryFixture(t, tmux.ProgramCodex)
+		f.program = "env CODEX_HOME=" + store + " codex"
+		conv, err := f.sandbox(false).CarryConversation(f.carry, t.TempDir())
+		require.NoError(t, err)
+		require.Equal(t, moveCarryTestID, conv.ID)
+		require.FileExists(t, filepath.Join(store, f.carry.c.transcript))
+	})
+	t.Run("claude HOME", func(t *testing.T) {
+		home := t.TempDir()
+		f := newCarryFixture(t, tmux.ProgramClaude)
+		f.program = "HOME=" + home + " claude"
+		conv, err := f.sandbox(false).CarryConversation(f.carry, t.TempDir())
+		require.NoError(t, err)
+		require.Equal(t, moveCarryTestID, conv.ID)
+		real, err := filepath.EvalSymlinks(f.worktree)
+		require.NoError(t, err)
+		require.FileExists(t, filepath.Join(home, ".claude", "projects", claudeProjectName(real), moveCarryTestID+".jsonl"))
+	})
+}
+
+// The operator's remote_env injection is sourced from af-remote.env before
+// af-identity.env, matching the launch's ordering, so an injected
+// CLAUDE_CONFIG_DIR is honoured when the destination program does not override
+// it — and a command-local override still takes precedence.
+func TestCarryConversationSourcesRemoteEnvForStore(t *testing.T) {
+	t.Run("remote_env CLAUDE_CONFIG_DIR", func(t *testing.T) {
+		store := t.TempDir()
+		t.Setenv("CLAUDE_CONFIG_DIR", t.TempDir()) // would be the wrong store without the fix
+		f := newCarryFixture(t, tmux.ProgramClaude)
+		require.NoError(t, os.WriteFile(filepath.Join(f.sessionDir, RemoteEnvFileName),
+			[]byte("CLAUDE_CONFIG_DIR="+shellQuote(store)+"\n"), 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(f.sessionDir, sshIdentityEnvName),
+			[]byte("AF_TOKEN_REF="+shellQuote("ref")+"\n"), 0o600))
+		conv, err := f.sandbox(false).CarryConversation(f.carry, t.TempDir())
+		require.NoError(t, err)
+		require.Equal(t, moveCarryTestID, conv.ID)
+		real, err := filepath.EvalSymlinks(f.worktree)
+		require.NoError(t, err)
+		require.FileExists(t, filepath.Join(store, "projects", claudeProjectName(real), moveCarryTestID+".jsonl"))
+	})
+	t.Run("program overrides remote_env", func(t *testing.T) {
+		store := t.TempDir()
+		remote := t.TempDir()
+		f := newCarryFixture(t, tmux.ProgramClaude)
+		f.program = "CLAUDE_CONFIG_DIR=" + store + " claude"
+		require.NoError(t, os.WriteFile(filepath.Join(f.sessionDir, RemoteEnvFileName),
+			[]byte("CLAUDE_CONFIG_DIR="+shellQuote(remote)+"\n"), 0o600))
+		conv, err := f.sandbox(false).CarryConversation(f.carry, t.TempDir())
+		require.NoError(t, err)
+		require.Equal(t, moveCarryTestID, conv.ID)
+		real, err := filepath.EvalSymlinks(f.worktree)
+		require.NoError(t, err)
+		require.FileExists(t, filepath.Join(store, "projects", claudeProjectName(real), moveCarryTestID+".jsonl"))
+		require.NoFileExists(t, filepath.Join(remote, "projects", claudeProjectName(real), moveCarryTestID+".jsonl"))
+	})
+	// A command-local HOME moves only the $HOME/.claude fallback: the agent
+	// still reads a CLAUDE_CONFIG_DIR its environment sets, as the launch's
+	// does from af-remote.env.
+	t.Run("program HOME under remote_env CLAUDE_CONFIG_DIR", func(t *testing.T) {
+		store, home := t.TempDir(), t.TempDir()
+		f := newCarryFixture(t, tmux.ProgramClaude)
+		f.program = "HOME=" + home + " claude"
+		require.NoError(t, os.WriteFile(filepath.Join(f.sessionDir, RemoteEnvFileName),
+			[]byte("CLAUDE_CONFIG_DIR="+shellQuote(store)+"\n"), 0o600))
+		_, err := f.sandbox(false).CarryConversation(f.carry, t.TempDir())
+		require.NoError(t, err)
+		real, err := filepath.EvalSymlinks(f.worktree)
+		require.NoError(t, err)
+		require.FileExists(t, filepath.Join(store, "projects", claudeProjectName(real), moveCarryTestID+".jsonl"))
+		require.NoDirExists(t, filepath.Join(home, ".claude"))
+	})
+	t.Run("remote_env HOME", func(t *testing.T) {
+		home := t.TempDir()
+		f := newCarryFixture(t, tmux.ProgramClaude)
+		require.NoError(t, os.WriteFile(filepath.Join(f.sessionDir, RemoteEnvFileName),
+			[]byte("HOME="+shellQuote(home)+"\n"), 0o600))
+		conv, err := f.sandbox(false).CarryConversation(f.carry, t.TempDir())
+		require.NoError(t, err)
+		require.Equal(t, moveCarryTestID, conv.ID)
+		real, err := filepath.EvalSymlinks(f.worktree)
+		require.NoError(t, err)
+		require.FileExists(t, filepath.Join(home, ".claude", "projects", claudeProjectName(real), moveCarryTestID+".jsonl"))
+	})
+}
+
+// A destination program whose store af cannot resolve statically (env -i, a
+// non-literal assignment) declines the carry rather than installing into a store
+// the agent never reads.
+func TestCarryConversationDeclinesUnresolvableDestinationProgram(t *testing.T) {
+	for name, program := range map[string]string{
+		"env -i":      "env -i claude",
+		"non-literal": "CLAUDE_CONFIG_DIR=$foo claude",
+		"env -u HOME": "env -u HOME claude",
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newCarryFixture(t, tmux.ProgramClaude)
+			f.program = program
+			_, err := f.sandbox(false).CarryConversation(f.carry, t.TempDir())
+			require.Error(t, err)
+			require.Contains(t, err.Error(), "could not be located")
+		})
+	}
+}
+
+// #8765 review: the store follows the command the sandbox's launch runs, which
+// is the hook's resolved program — a CLAUDE_CONFIG_DIR set in program_overrides
+// included — not the session's bare program.
+func TestMoveSandboxProgramIsTheLaunchedCommand(t *testing.T) {
+	hb := &HookBackend{remoteAgentBackend: remoteAgentBackend{resolvedProgram: "CLAUDE_CONFIG_DIR=/x claude"}}
+	require.Equal(t, "CLAUDE_CONFIG_DIR=/x claude", moveSandboxProgram(hb, "claude"))
+	require.Equal(t, "claude", moveSandboxProgram(&HookBackend{}, "claude"), "no resolved command: the spec's")
 }

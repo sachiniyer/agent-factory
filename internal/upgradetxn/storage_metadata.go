@@ -18,6 +18,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/sachiniyer/agent-factory/internal/hashutil"
 )
 
 func snapshotMetadata(home, txnDir string, paths []string) ([]MetadataSnapshot, error) {
@@ -61,7 +63,7 @@ func snapshotMetadata(home, txnDir string, paths []string) ([]MetadataSnapshot, 
 			Path:         relative,
 			Existed:      true,
 			Mode:         uint32(info.Mode().Perm()),
-			SHA256:       digest(data),
+			SHA256:       hashutil.SHA256Hex(data),
 			SnapshotPath: snapshotPath,
 			Parents:      parents,
 		})

@@ -152,6 +152,38 @@ func TestHandoffAccountHealthyPendingSwapRetainsResumeBackoff(t *testing.T) {
 	require.Equal(t, 2, m.limitResumeStates[key].attempts, "the doubled backoff must suppress an early retry")
 }
 
+// A committed swap that is not at a wall keeps the backoff ladder for its
+// delivery retries even with limit_retry_interval configured: the fixed
+// interval is the cadence of a reset-less wall, and there is none (#8770).
+func TestHandoffAccountHealthyPendingSwapIgnoresTheFixedInterval(t *testing.T) {
+	advance := withFrozenClock(t)
+	m, repo, inst, _ := newAutoResumeManager(t, "30m", true, "continue", nowFunc().Add(time.Hour))
+	configureLimitAccountCandidate(t, m, "personal")
+	inst.Account = "work"
+	inst.ClearLimitReached()
+	m.cfg.LimitAutoResume = false
+	require.NoError(t, inst.BeginManualAccountSwap())
+	_, err := inst.SelectAccountForHandoff("work", "personal", "claude", "claude", false, session.HandoffReasonManual, "tip", "continue")
+	require.NoError(t, err)
+	inst.EndLimitResume()
+	// Same fixture as HealthyPendingSwapRetainsResumeBackoff: preflight cannot
+	// prove the unrecognized command, so each attempt is refused.
+	inst.Program = "unrecognized-wrapper"
+	inst.SetTmuxSession(tmux.NewTmuxSession(inst.Title, "unrecognized-wrapper"))
+	inst.ReconcileAccountHandoffSnapshot("personal", "claude", false, &session.AccountSwapData{
+		From: "work", To: "personal", Manual: true, Mission: "continue",
+		AccountAgent: "claude", Program: "unrecognized-wrapper",
+	})
+	key := stableSessionKey(repo, inst)
+	m.ResumeLimitedSessions()
+	require.Equal(t, 1, m.limitResumeStates[key].attempts)
+	require.Equal(t, nowFunc().Add(limitResumeBackoffBase), m.limitResumeStates[key].nextAttempt,
+		"a committed swap with no wall retries on the ladder, not limit_retry_interval")
+	advance(limitResumeBackoffBase)
+	m.ResumeLimitedSessions()
+	require.Equal(t, 2, m.limitResumeStates[key].attempts)
+}
+
 func TestHandoffAccountCommittedCustomCommandUsesAgentNamespace(t *testing.T) {
 	_, _, inst, _ := newAutoResumeManager(t, "", true, "continue", time.Now().Add(time.Hour))
 	inst.Account = "work"

@@ -99,10 +99,30 @@ func openMoveWithCheck(t *testing.T, resp daemon.CheckSessionMoveResponse) *home
 	return h
 }
 
-// Refusals close the pending dialog: there is nothing to confirm.
+// renderWhole renders the dialog large enough that nothing scrolls away.
+func renderWhole(h *home) string {
+	h.confirmationOverlay.SetWidth(400)
+	h.confirmationOverlay.SetMaxSize(400, 400)
+	return flatten(h.confirmationOverlay.Render())
+}
+
+// Refusals stay in the dialog, whole, with nothing to confirm: a refusal's
+// remedy comes last, and a status line would cut it off and clear it.
 func TestMoveConfirmationRefused(t *testing.T) {
-	h := openMoveWithCheck(t, daemon.CheckSessionMoveResponse{Refusals: []string{"its agent is working; move it once it is idle"}})
-	require.Nil(t, h.confirmationOverlay, "a refused move offers no confirm")
+	long := "the sandbox's ref(s) refs/tags/wip point at a tree or a blob, not a commit, so af cannot tell whether a remote outside the sandbox has it, and this repository has no such ref at the same object; turn it into a commit and push it, or delete the ref in the sandbox"
+	h := openMoveWithCheck(t, daemon.CheckSessionMoveResponse{Refusals: []string{"its agent is working; move it once it is idle", long + "\x1b[2J"}})
+	require.NotNil(t, h.confirmationOverlay, "the refusals are shown in the dialog")
+	require.Equal(t, moveRefusedNote, h.confirmationOverlay.Pending(), "and nothing can be confirmed")
+	rendered := renderWhole(h)
+	require.Contains(t, rendered, `"worker" cannot move back to local`)
+	require.Contains(t, rendered, "- its agent is working; move it once it is idle")
+	require.Contains(t, rendered, "or delete the ref in the sandbox", "a long refusal keeps its remedy")
+	require.NotContains(t, rendered, "\x1b[2J", "a control sequence does not reach the terminal")
+	require.False(t, h.confirmationOverlay.HandleKeyPress(tea.KeyMsg{Type: tea.KeyEnter}), "enter confirms nothing")
+	require.False(t, h.confirmationOverlay.HandleKeyPress(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("y")}))
+	require.Nil(t, h.pendingConfirmMsg)
+	require.True(t, h.confirmationOverlay.HandleKeyPress(tea.KeyMsg{Type: tea.KeyEsc}), "esc closes it")
+	require.Nil(t, h.pendingConfirmMsg, "and moves nothing")
 }
 
 // A move back with ignored files asks the deliberate question: it lists them
@@ -129,22 +149,40 @@ func TestMoveBackDiscardConfirmation(t *testing.T) {
 	require.Nil(t, h.pendingConfirmMsg, "and moves nothing")
 }
 
-// Past the cap the dialog shows how many more, and names the command that
-// lists them all.
-func TestMoveBackDiscardConfirmationNamesTheFullList(t *testing.T) {
-	many := make([]string, moveListCap+2)
-	for i := range many {
-		many[i] = fmt.Sprintf("f%d.log", i)
+// Past what the dialog can list, it asks for no consent: it says how many
+// there are and names the commands that list them all and that move anyway.
+// At the cap, the whole list is shown and confirmed as before.
+func TestMoveBackDiscardPastTheCapIsLeftToTheCommand(t *testing.T) {
+	names := func(n int) []string {
+		out := make([]string, n)
+		for i := range out {
+			out[i] = fmt.Sprintf("f%d.log", i)
+		}
+		return out
 	}
-	h := openMoveWithCheck(t, daemon.CheckSessionMoveResponse{Refusals: []string{}, Ignored: many})
-	rendered := flatten(h.confirmationOverlay.Render())
-	require.Contains(t, rendered, "and 2 more")
-	require.Contains(t, rendered, "af sessions handoff worker --backend local --dry-run")
+	h := openMoveWithCheck(t, daemon.CheckSessionMoveResponse{Refusals: []string{}, Ignored: names(moveListCap + 2)})
+	require.Equal(t, moveTooManyNote, h.confirmationOverlay.Pending(), "nothing to confirm")
+	rendered := renderWhole(h)
+	require.Contains(t, rendered, `"worker" has 52 ignored files or folders in the sandbox`)
+	require.Contains(t, rendered, "af sessions handoff 'worker' --backend local --dry-run")
+	require.Contains(t, rendered, "af sessions handoff 'worker' --backend local --discard-ignored")
+	require.NotContains(t, rendered, "f0.log", "no partial list to consent to")
+	for _, k := range []string{"d", "y"} {
+		require.False(t, h.confirmationOverlay.HandleKeyPress(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune(k)}), k)
+	}
+	require.False(t, h.confirmationOverlay.HandleKeyPress(tea.KeyMsg{Type: tea.KeyEnter}))
+	require.Nil(t, h.pendingConfirmMsg, "nothing is sent")
+
+	h = openMoveWithCheck(t, daemon.CheckSessionMoveResponse{Refusals: []string{}, Ignored: names(moveListCap)})
+	require.Empty(t, h.confirmationOverlay.Pending())
+	require.True(t, h.confirmationOverlay.HandleKeyPress(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("d")}))
+	require.Len(t, h.pendingConfirmMsg.(startMoveMsg).request.DiscardIgnoredPaths, moveListCap)
 }
 
 // With nothing ignored the plain confirmation sends no discard list.
 func TestMoveConfirmationWithoutIgnoredFiles(t *testing.T) {
 	h := openMoveWithCheck(t, daemon.CheckSessionMoveResponse{Refusals: []string{}, Ignored: []string{}})
+	require.Contains(t, renderWhole(h), "Files outside the repository in the sandbox (its home directory, /tmp) do not move and are deleted with it.")
 	require.True(t, h.confirmationOverlay.HandleKeyPress(tea.KeyMsg{Type: tea.KeyEnter}))
 	msg := h.pendingConfirmMsg.(startMoveMsg)
 	require.False(t, msg.request.DiscardIgnored)

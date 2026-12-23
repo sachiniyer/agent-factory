@@ -51,6 +51,23 @@ func TestSnapshotKeepsAbsentSkipWorktreeFiles(t *testing.T) {
 	assert.Equal(t, "one", run(t, dir, "show", snap.Commit+":a.txt"), "not staged as a deletion")
 }
 
+// #8656: a sparse checkout with a file outside its cone is refused by name,
+// not with git's message about its own flags.
+func TestSnapshotNamesASparseCheckoutAsTheReason(t *testing.T) {
+	dir := repoWithWork(t)
+	require.NoError(t, os.MkdirAll(filepath.Join(dir, "in"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "in", "i.txt"), []byte("i"), 0o644))
+	run(t, dir, "add", "-A")
+	run(t, dir, "commit", "-q", "-m", "cone")
+	run(t, dir, "sparse-checkout", "set", "in")
+	require.NoError(t, os.MkdirAll(filepath.Join(dir, "out"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "out", "new.txt"), []byte("outside the cone"), 0o644))
+
+	_, err := TakeSnapshot(context.Background(), dir, "feat", "s", t.TempDir())
+	require.ErrorContains(t, err, "is sparse (git sparse-checkout) and has files outside its cone")
+	assert.Empty(t, snapRefs(t, dir), "a refused snapshot leaves no ref")
+}
+
 // #5979: an untracked nested repository would become a bare gitlink.
 func TestSnapshotRefusesAnUntrackedEmbeddedRepo(t *testing.T) {
 	dir := repoWithWork(t)

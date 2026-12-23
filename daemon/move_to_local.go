@@ -245,13 +245,13 @@ var startLocalMoveAgent = func(dest *session.Instance) error {
 
 // ReleaseSource tears the sandbox down through its own teardown: the synced
 // account written back and released, the callback credential revoked, then
-// delete_cmd. A failure is retried from the record at the next daemon start.
+// delete_cmd. A failure is retried from the record (RecoverMoves).
 func (st *toLocalSteps) ReleaseSource(ctx context.Context, s move.Session) error {
 	// Set before the teardown: the move has committed, so these go with the
 	// sandbox even when delete_cmd fails now and is retried later.
 	st.ignoredDeleted = st.admitted.Ignored
 	if err := st.source.TeardownRemoteForMove(); err != nil {
-		return fmt.Errorf("moved to local, but tearing the sandbox down failed (it is retried at the next daemon start): %w", err)
+		return fmt.Errorf("tearing the sandbox down failed: %w", err)
 	}
 	return nil
 }

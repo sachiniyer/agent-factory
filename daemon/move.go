@@ -233,9 +233,8 @@ func (m *Manager) moveRefusals(instance *session.Instance, key, toType string, d
 	if instance.GetInFlightOp() != session.OpNone {
 		add(fmt.Errorf("another operation is in flight on it"))
 	}
-	if instance.PendingHandoffMission() != "" {
-		add(fmt.Errorf("a handoff mission is still pending delivery"))
-	}
+	// A mission still owed from the last handoff is ValidateRuntimeAction's
+	// above, which names the verbs that resolve it: one reason, not two.
 	if instance.LimitReached() {
 		add(fmt.Errorf("it is parked at a usage limit"))
 	}

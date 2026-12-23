@@ -1,8 +1,6 @@
 package config
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -366,13 +364,6 @@ func lstatExists(path string) (bool, error) {
 		return false, fmt.Errorf("failed to stat in-repo config %s: %w", prettyHomePath(path), err)
 	}
 	return true, nil
-}
-
-// InRepoConfigHash returns the sha256 hex digest of the raw in-repo config
-// file bytes. Used to detect content changes for the one-time load log.
-func InRepoConfigHash(data []byte) string {
-	sum := sha256.Sum256(data)
-	return hex.EncodeToString(sum[:])
 }
 
 // readInRepoConfigFile locates and reads the repo's in-repo config file

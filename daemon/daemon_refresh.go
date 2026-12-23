@@ -150,6 +150,7 @@ func refreshDaemonInstances(existing map[string]*session.Instance) (map[string]*
 		// the same lie as a total one (#4812, #4876, the "read AND parsed" trim
 		// left open here).
 		materialized, failedRows := 0, 0
+		var batch *session.RestoreContext
 		for i, item := range data {
 			if row, ok := written[i]; ok {
 				item = row
@@ -196,7 +197,14 @@ func refreshDaemonInstances(existing map[string]*session.Instance) (map[string]*
 				}
 			}
 
-			instance, err := materializeRefreshRow(configTick, repoID, key, item)
+			// One load context per project per pass: every row of the repo
+			// shares its repository and config resolution, as a batch restore
+			// is meant to (#6446). A context per row ran git again for each
+			// live session at start (#6976).
+			if batch == nil {
+				batch = loadRestoreContext(repoID, nil)
+			}
+			instance, err := materializeRefreshRow(configTick, repoID, key, item, batch)
 			if err != nil {
 				failedRows++
 				// A row deferred on its project config (#7077 review) logged its

@@ -797,7 +797,11 @@ export async function handoffSession(id: string, title: string, to: string, toke
     throw e;
   }
   const requestedAccount = account.trim();
-  if (requestedAccount && result.to_account !== requestedAccount) {
+  // A response that names no swap (`to` empty) is the daemon asserting nothing:
+  // the off-box indeterminate arm, whose host state is unknown, answers so with
+  // its own committed warning. The missing account echo is not an older daemon
+  // there, and saying so would contradict that warning (#8768).
+  if (requestedAccount && result.to && result.to_account !== requestedAccount) {
     const mismatch = `daemon did not honor the requested account ${JSON.stringify(requestedAccount)} (likely an older daemon — upgrade it); the runtime was already restarted, but the resulting credential identity is unknown because the source account label may have carried across agent namespaces`;
     throw new ApiError(200, result.warning ? `${result.warning}\n${mismatch}` : mismatch, MUTATION_COMMITTED_ERROR_CODE);
   }

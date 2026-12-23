@@ -3,6 +3,7 @@ package api
 import (
 	"errors"
 	"fmt"
+	"os"
 	"time"
 
 	"github.com/sachiniyer/agent-factory/apiclient"
@@ -63,6 +64,19 @@ type watchDeps struct {
 	timeout  time.Duration
 	now      func() time.Time
 	sleep    func(time.Duration)
+	// fromDisk reports whether the record get just returned was read from
+	// disk because no daemon answered. Nil means never.
+	fromDisk func() bool
+	// notice writes a line for the user; nil means stderr.
+	notice func(string)
+}
+
+// daemonDownNotice is what a watch says, once per spell, when no daemon
+// answers: the stored status is the last one the daemon wrote, and nobody is
+// observing the session, so idle read from it is not idle (#6976).
+func daemonDownNotice(title string, d *session.InstanceData) string {
+	return fmt.Sprintf("af sessions watch: the af daemon is not running, so %q's status (last recorded: %s) cannot be confirmed; waiting for the daemon to come back",
+		title, describeWatchState(d))
 }
 
 // unreachableDetail reports a confirmed outage (#8672), which stops both forms
@@ -94,6 +108,7 @@ func unreachableDetail(d session.InstanceData) (string, bool) {
 func watchForReady(d watchDeps, title string) (*session.InstanceData, error) {
 	start := d.now()
 	seen := false
+	noticed := false
 	for {
 		data, err := d.get(title)
 		if err != nil {
@@ -113,18 +128,37 @@ func watchForReady(d watchDeps, title string) (*session.InstanceData, error) {
 		}
 
 		outcome, reason := classifyWatch(data)
-		switch outcome {
-		case watchReady:
-			return data, nil
-		case watchTerminal:
+		unobserved := d.fromDisk != nil && d.fromDisk()
+		switch {
+		case outcome == watchTerminal:
 			return data, fmt.Errorf("session %q will not become ready: %s", title, reason)
+		case unobserved:
+			// No daemon answered: a stored idle may be a session that went
+			// back to work, or one that was working when the daemon died. Keep
+			// waiting; a daemon that comes back answers the next poll.
+			if !noticed {
+				noticed = true
+				if d.notice != nil {
+					d.notice(daemonDownNotice(title, data))
+				} else {
+					fmt.Fprintln(os.Stderr, daemonDownNotice(title, data))
+				}
+			}
+		case outcome == watchReady:
+			return data, nil
 		}
+		// Once per spell: a daemon that answers ends it.
+		noticed = noticed && unobserved
 
 		// Still pending. Give up once the window has elapsed rather than blocking
 		// forever, reporting the state it was stuck in.
 		if d.timeout > 0 && !d.now().Before(start.Add(d.timeout)) {
+			state := describeWatchState(data)
+			if unobserved {
+				state = "unconfirmed: the af daemon is not running; last recorded " + state
+			}
 			return data, fmt.Errorf("timed out after %s waiting for session %q to become idle (still %s)",
-				d.timeout, title, describeWatchState(data))
+				d.timeout, title, state)
 		}
 		// Never sleep past the deadline. --interval and --timeout are validated
 		// independently, so `--timeout 5s --interval 1h` is accepted — and an
@@ -222,21 +256,29 @@ func validateWatchFlags(interval, timeout time.Duration) error {
 // not-found, mirroring the scoped disk path (loadRepoInstanceData's parse-error
 // refusal) — a session hidden behind the corrupted file is not reported absent.
 func getSessionByTitleInScope(repoID, title string) (*session.InstanceData, string, error) {
+	data, notice, _, err := lookupSessionByTitleInScope(repoID, title)
+	return data, notice, err
+}
+
+// lookupSessionByTitleInScope is getSessionByTitleInScope that also reports
+// whether the record came from the on-disk fallback taken when no daemon
+// answered (see lookupSessionByTitle).
+func lookupSessionByTitleInScope(repoID, title string) (*session.InstanceData, string, bool, error) {
 	if repoID == "" {
-		return getSessionByTitle(title)
+		return lookupSessionByTitle(title)
 	}
 	data, skipped, fallBack, err := snapshotRead(daemon.SnapshotRequest{RepoID: repoID})
 	if err == nil {
 		for i := range data {
 			if data[i].Title == title {
-				return &data[i], "", nil
+				return &data[i], "", false, nil
 			}
 		}
 		// Miss within the scope. The daemon reports only this repo's drop
 		// (SkippedRepos is scoped to RepoID), so a non-empty set means THIS repo
 		// was dropped at startup and may be hiding the title.
 		if len(skipped) > 0 {
-			return nil, "", skippedReposError(skipped)
+			return nil, "", false, skippedReposError(skipped)
 		}
 		// A persisted row can be absent from the snapshot while refresh or
 		// materialization is still catching up (#6882): check the repo's disk
@@ -250,33 +292,33 @@ func getSessionByTitleInScope(repoID, title string) (*session.InstanceData, stri
 				// The file could not be read or parsed — it may be hiding the
 				// title, so the miss is not clean (mirrors the disk-fallback
 				// branch below, which returns the same error).
-				return nil, "", derr
+				return nil, "", false, derr
 			}
 			for i := range disk {
 				if disk[i].Title == title {
 					view := unconfirmedLiveProjection(disk[i])
-					return &view, "", nil
+					return &view, "", false, nil
 				}
 			}
 		}
-		return nil, "", fmt.Errorf("session %q %w", title, errTitleNotFound)
+		return nil, "", false, fmt.Errorf("session %q %w", title, errTitleNotFound)
 	}
 	// Remote target: no local disk fallback; surface the daemon error (e.g. a
 	// 401 from a bad token) instead of masking it as "instance not found" via a
 	// same-machine disk scan (#1679).
 	if !fallBack {
-		return nil, "", err
+		return nil, "", false, err
 	}
 	data, err = diskListSessions(repoID)
 	if err != nil {
-		return nil, "", err
+		return nil, "", false, err
 	}
 	for i := range data {
 		if data[i].Title == title {
-			return &data[i], "", nil
+			return &data[i], "", true, nil
 		}
 	}
-	return nil, "", fmt.Errorf("session %q %w", title, errTitleNotFound)
+	return nil, "", false, fmt.Errorf("session %q %w", title, errTitleNotFound)
 }
 
 var sessionsWatchCmd = &cobra.Command{
@@ -297,6 +339,13 @@ keep the watch waiting.
 
 By default prints a concise line on transition; with --json emits the final
 session record. Honors --repo to scope the title lookup to one repository.
+
+If no af daemon answers, watch reads the sessions' on-disk records instead. Those
+hold the last status the daemon wrote, and nothing is observing the sessions, so
+watch never reports idle from them. The single-title form keeps waiting and
+says so once on stderr; when the daemon comes back the watch goes on as usual.
+A lost, dead or archived record still ends it. The fleet form does not report
+idle sessions while it reads from disk.
 
 With NO title (or --all) it watches every session in scope and returns on the
 first stop-state change or disappearance, printing which session and why. It is edge-triggered: the
@@ -341,6 +390,7 @@ idle, because an idle report tells a driver to act.`,
 			return jsonError(err)
 		}
 
+		fromDisk := false
 		data, err := watchForReady(watchDeps{
 			// The ambiguity-widening notice is discarded here on purpose: #3511
 			// closed this hole for `sessions get`'s payload, not `watch`'s — an
@@ -348,9 +398,11 @@ idle, because an idle report tells a driver to act.`,
 			// the default timeout), and folding a per-poll notice into a single
 			// final JSON record needs its own design, not a drive-by here.
 			get: func(t string) (*session.InstanceData, error) {
-				data, _, err := getSessionByTitleInScope(scope.RepoID, t)
+				data, _, disk, err := lookupSessionByTitleInScope(scope.RepoID, t)
+				fromDisk = disk
 				return data, err
 			},
+			fromDisk: func() bool { return fromDisk },
 			interval: watchIntervalFlag,
 			timeout:  watchTimeoutFlag,
 			now:      time.Now,

@@ -234,7 +234,7 @@ type Options struct {
 	// remoteConfig resolves the remote-hook backend to validate and the repo
 	// root it was loaded from; nil hooks mean no remote is configured and the
 	// remote checks skip cleanly. Defaults to resolving the repo of the current
-	// working directory (defaultRemoteConfig); tests inject a hermetic resolver.
+	// working directory (remoteConfigFor); tests inject a hermetic resolver.
 	remoteConfig func() (*config.RemoteHooks, string, error)
 
 	// checkHosts asks the daemon to probe the listed hosts; defaults to
