@@ -223,3 +223,71 @@ func TestTailToFitIsLinear(t *testing.T) {
 		assert.Contains(t, out, "Other: …")
 	}
 }
+
+// eightOptionQuestion is the tallest valid form: eight options plus Other.
+func eightOptionQuestion() AnswerQuestion {
+	q := AnswerQuestion{Asker: "worker", Header: "Pick", Question: "Which one?", AllowOther: true, Open: 1}
+	for i := range 8 {
+		q.Options = append(q.Options, AnswerOption{Label: "option-" + string(rune('a'+i))})
+	}
+	return q
+}
+
+// TestAnswerOverlayWindowsRowsOnAShortTerminal is #8525's first half: on an
+// 80x14 terminal eight options and Other cannot all fit, so the rows window
+// around the cursor behind "more" markers, the hint stays, moving the cursor
+// scrolls the hidden rows in, and the click zones cover only drawn rows.
+func TestAnswerOverlayWindowsRowsOnAShortTerminal(t *testing.T) {
+	a := NewAnswerOverlay(eightOptionQuestion())
+	a.SetMaxSize(80, 14)
+	check := func(stage string) []string {
+		lines := strings.Split(renderedText(a.Render()), "\n")
+		assert.LessOrEqual(t, len(lines), 14, "%s: the form fits the terminal", stage)
+		assert.Contains(t, strings.Join(lines, "\n"), "esc cancel", "%s: the hint stays on screen", stage)
+		reg := zones.NewRegistry()
+		a.RegisterZones(reg, layout.Point{})
+		for row := range a.rowCount() {
+			r, ok := reg.Find(zones.OverlaySelectRow(row))
+			if !ok {
+				continue
+			}
+			assert.Contains(t, lines[r.Y], a.rowText(row), "%s: row %d's zone sits on its own line", stage, row)
+		}
+		_, drawn := reg.Find(zones.OverlaySelectRow(a.cursor))
+		assert.True(t, drawn, "%s: the cursor's row is drawn", stage)
+		return lines
+	}
+	out := strings.Join(check("top"), "\n")
+	assert.Contains(t, out, "more below")
+	assert.NotContains(t, out, "more above")
+	assert.NotContains(t, out, "Other: ")
+
+	for range 8 {
+		a.HandleKeyPress(tea.KeyMsg{Type: tea.KeyDown})
+	}
+	out = strings.Join(check("bottom"), "\n")
+	assert.Contains(t, out, "▸ Other: ", "moving the cursor scrolls the last row into view")
+	assert.Contains(t, out, "more above")
+	assert.NotContains(t, out, "more below")
+}
+
+// TestAnswerOverlayShowsTheCursorLabelInFull is #8525's second half: labels
+// may be 80 runes, wider than an 80-column form, and two that differ only at
+// the end rendered alike. The cursor's label wraps, so the choice enter sends
+// can be read whole.
+func TestAnswerOverlayShowsTheCursorLabelInFull(t *testing.T) {
+	head := strings.Repeat("use the shared staging cluster ", 3)[:74]
+	q := AnswerQuestion{Asker: "worker", Question: "Where?", Open: 1, Options: []AnswerOption{
+		{Label: head + "-east"}, {Label: head + "-west"},
+	}}
+	a := NewAnswerOverlay(q)
+	a.SetMaxSize(80, 24)
+	words := func() string {
+		return strings.Join(strings.Fields(strings.ReplaceAll(renderedText(a.Render()), "│", " ")), " ")
+	}
+	flat := words()
+	assert.Contains(t, flat, strings.Join(strings.Fields(head+"-east"), " "), "the cursor's whole label is on screen")
+	a.HandleKeyPress(tea.KeyMsg{Type: tea.KeyDown})
+	flat = words()
+	assert.Contains(t, flat, strings.Join(strings.Fields(head+"-west"), " "), "and the next one's, once the cursor moves")
+}

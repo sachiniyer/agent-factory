@@ -2,6 +2,7 @@ package hooklog
 
 import (
 	"fmt"
+	"os"
 	"regexp"
 	"strings"
 	"unicode"
@@ -37,6 +38,21 @@ var ansiEscape = regexp.MustCompile(`\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?
 // carriage return redrew keeps only what was drawn last, which is what the
 // terminal showed. A line longer than ExcerptLineBytes keeps its end.
 func Excerpt(output string) string {
+	lines := LastLines(output)
+	if len(lines) == 0 {
+		return ""
+	}
+	label := "last output line"
+	if len(lines) > 1 {
+		label = fmt.Sprintf("last %d output lines", len(lines))
+	}
+	return "; " + label + ":\n" + ExcerptPrefix + strings.Join(lines, "\n"+ExcerptPrefix)
+}
+
+// LastLines is the cleaned last ExcerptLines non-empty lines of a hook's
+// output — the lines Excerpt quotes, without its label and prefix — for a
+// surface that lays them out itself (#5571 W2.6).
+func LastLines(output string) []string {
 	output = strings.TrimPrefix(output, truncatedMarker())
 	var lines []string
 	for _, raw := range strings.Split(output, "\n") {
@@ -44,17 +60,26 @@ func Excerpt(output string) string {
 			lines = append(lines, line)
 		}
 	}
-	if len(lines) == 0 {
-		return ""
-	}
 	if len(lines) > ExcerptLines {
 		lines = lines[len(lines)-ExcerptLines:]
 	}
-	label := "last output line"
-	if len(lines) > 1 {
-		label = fmt.Sprintf("last %d output lines", len(lines))
+	return lines
+}
+
+// LastLinesOf reads the bounded tail of the hook log at path — one a running
+// hook may still be writing — and returns its LastLines. A log that cannot be
+// read has nothing to show.
+func LastLinesOf(path string) []string {
+	file, err := os.Open(path)
+	if err != nil {
+		return nil
 	}
-	return "; " + label + ":\n" + ExcerptPrefix + strings.Join(lines, "\n"+ExcerptPrefix)
+	defer func() { _ = file.Close() }()
+	tail, err := readTail(file)
+	if err != nil {
+		return nil
+	}
+	return LastLines(tail)
 }
 
 func excerptLine(raw string) string {

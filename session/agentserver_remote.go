@@ -176,6 +176,7 @@ func (s *remoteAgentServer) Launch(firstTimeSetup bool) error {
 		if s.inst != nil && resp.SetupHookFailed != "" {
 			s.inst.noteSetupHookFailure(resp.SetupHookFailed)
 		}
+		s.watchSetup() // the sandbox's post_worktree_commands (#5571 W2.6)
 		if s.inst != nil && len(req.Tabs) > 0 {
 			s.inst.applyRestoreOutcome(req.Tabs, resp.TabsRestored, resp.TabsGone)
 		}

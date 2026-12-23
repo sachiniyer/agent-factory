@@ -37,6 +37,9 @@ func TestMain(m *testing.M) {
 	// turns the child into the real lifeline.
 	watchlifeline.HandleExec()
 	sessionenv.HandleInternalExec()
+	// #8109: mock executors script no session environment, so they model an
+	// unmarked tmux session (kept as ours); real executors keep the home check.
+	tmux.SetUnmarkedExecutorsForTest(cmd_test.IsMock)
 
 	// #837: fail the package loudly if any test touches the real config.json.
 	verifyRealConfig := testguard.ConfigTripwire()

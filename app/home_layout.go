@@ -72,7 +72,7 @@ func (m *home) relayout() {
 
 	nextVisible := m.store.VisibleOpenPanes(lay.PaneCount())
 	if hidden := newlyAutoHiddenPane(previousVisible, nextVisible, m.store.OpenPanes()); hidden != nil {
-		m.setPaneAutoHideStatus(hidden, m.store.NumOpenPanes())
+		m.setPaneAutoHideStatus(hidden, m.store.NumOpenPanes(), "too narrow; resize"+paneRecoveryStatusHint())
 	}
 	m.visiblePanes = nextVisible
 	m.clearStaleAutoHideStatus()
@@ -190,7 +190,11 @@ func newlyAutoHiddenPane(previousVisible, nextVisible, openPanes []*store.OpenPa
 // Long titles still overflow — nothing fits an unbounded title — but the
 // fragments stay ordered worst-first, so what survives is which pane went away,
 // and since #2618 the clipped tail is readable in full with `E details`.
-func (m *home) setPaneAutoHideStatus(p *store.OpenPane, paneCount int) {
+//
+// reason is the clause after the dash: why the pane is out of view and how to
+// get it back. A preview that borrows a committed pane names it the same way
+// (#8595), with its own reason.
+func (m *home) setPaneAutoHideStatus(p *store.OpenPane, paneCount int, reason string) {
 	// Suppress the auto-hide notice during a config-agent spawn (handleConfigAgent).
 	if p == nil || paneCount <= 1 || m.configAgentSpawning {
 		return
@@ -199,7 +203,7 @@ func (m *home) setPaneAutoHideStatus(p *store.OpenPane, paneCount int) {
 	if label, ok := paneStatusLabel(p); ok {
 		subject = label + " hidden"
 	}
-	msg := fmt.Sprintf("%s — too narrow; resize%s", subject, paneRecoveryStatusHint())
+	msg := fmt.Sprintf("%s — %s", subject, reason)
 	m.pendingPaneAutoHideStatus = msg
 	m.paneAutoHideNoticeID = m.setTransientNotice(errors.New(msg))
 	m.paneAutoHidePane = p
@@ -242,7 +246,8 @@ func (m *home) paneStillAutoHidden(p *store.OpenPane) bool {
 	}
 	for _, v := range m.visiblePanes {
 		if v == p {
-			return false
+			// On screen, unless a preview has borrowed its window (#8595).
+			return m.paneIsPreviewing(p)
 		}
 	}
 	for _, o := range m.store.OpenPanes() {

@@ -131,6 +131,13 @@ export interface PausedData {
   reason?: string;
 }
 
+/** An off-box session's post_worktree_commands still running in its sandbox
+ *  (#5571 W2.6): since when, and the running entry's last output lines. */
+export interface SetupRunningData {
+  since?: string;
+  output?: string[];
+}
+
 /** Durable identity transaction retained until its replacement mission settles. */
 export interface AccountSwapData {
   manual?: boolean;
@@ -286,6 +293,9 @@ export interface SessionData {
   /** Transition state only: an op is running resume_cmd for a paused session.
    *  Present while the wake is in flight; rides the snapshot, never persisted. */
   resuming?: boolean;
+  /** Daemon-projected running setup of an off-box session (#5571 W2.6).
+   *  Present while it runs; rides the snapshot, never persisted. */
+  setup_running?: SetupRunningData;
   /** RFC3339 time of the most recent actual prompt send attempt. */
   last_prompt_attempt_at?: string;
   /** Closed delivery observation. Both unverified values are uncertainty, not failure. */

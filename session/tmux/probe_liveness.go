@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"os/exec"
 	"runtime"
+	"strings"
+	"sync"
 
 	"github.com/sachiniyer/agent-factory/cmd"
 	"github.com/sachiniyer/agent-factory/internal/execgroup"
@@ -45,18 +47,25 @@ var socketClaimProofAvailable = func() bool { return runtime.GOOS == "linux" }
 
 // probeAnswer is a has-session result. socketGone marks the one unknown that is
 // about the socket rather than a deadline, so a restore caller can refuse with a
-// specific message instead of the timeout's.
+// specific message instead of the timeout's. notOurs is the other such unknown:
+// a session answered at the name that this af home cannot prove is its own
+// (#8109) — never alive and never dead to this home. incarnation is the
+// "#{session_id} #{pid} #{session_created}" of the session that answered, read
+// in the same tmux process as the has-session; empty when tmux printed none.
 type probeAnswer struct {
 	exists, known, socketGone bool
+	notOurs                   error
+	incarnation               string
 }
 
 // ProbeSessionLiveness is ProbeSession for a caller asking "is the agent behind
-// this EXISTING session still alive?" (probeLiveness).
-func (t *TmuxSession) ProbeSessionLiveness() (exists bool, known bool) {
+// this EXISTING session still alive?" (probeLiveness). A session at the name that
+// is not proven this home's reports unknown, with notOurs saying why.
+func (t *TmuxSession) ProbeSessionLiveness() (exists bool, known bool, notOurs error) {
 	ctx, cancel := tmuxTimeoutContext()
 	defer cancel()
-	a := probeSessionAs(ctx, t.cmdExec, t.sanitizedName, probeLiveness)
-	return a.exists, a.known
+	a := t.probeOwnSessionAs(ctx, probeLiveness)
+	return a.exists, a.known, a.notOurs
 }
 
 // ProbeSessionForRestore is ProbeSession for a caller deciding the fate of an
@@ -67,35 +76,80 @@ func (t *TmuxSession) ProbeSessionLiveness() (exists bool, known bool) {
 func (t *TmuxSession) ProbeSessionForRestore() (exists bool, known bool) {
 	ctx, cancel := tmuxTimeoutContext()
 	defer cancel()
-	a := probeSessionAs(ctx, t.cmdExec, t.sanitizedName, probeRestore)
+	a := t.probeOwnSessionAs(ctx, probeRestore)
 	return a.exists, a.known
 }
 
-// probeSessionAs is the has-session probe for an explicit caller kind.
+// probeOwnSessionAs is probeSessionAs for this session: a session that exists
+// at the name answers "exists" only once its home marker clears the
+// incarnation's cached home verdict; otherwise the answer is unknown (#8109).
+func (t *TmuxSession) probeOwnSessionAs(ctx context.Context, kind probeKind) probeAnswer {
+	a := probeSessionAs(ctx, t.cmdExec, t.sanitizedName, kind)
+	if !a.exists {
+		return a
+	}
+	if err := t.home.refusal(t.cmdExec, t.sanitizedName, a.incarnation); err != nil {
+		return probeAnswer{notOurs: err}
+	}
+	return a
+}
+
+// incarnationFormat names one tmux session incarnation: a reused name gets a
+// new id, and the server pid and creation stamp pin the id to its server.
+const incarnationFormat = "#{session_id} #{pid} #{session_created}"
+
+// homeVerdict caches sessionOwnershipRefusal for one tmux session incarnation
+// (#8109). The AF_HOME marker is stamped by new-session and never changes, so
+// an idle poll pays no tmux process for it; a session that takes over the name
+// is a new incarnation and is read afresh. The read targets the incarnation's
+// $id, so the verdict describes exactly the session the probe saw. A read that
+// did not answer is not cached, and neither is a probe that printed no
+// incarnation: both are asked again next time.
+type homeVerdict struct {
+	mu          sync.Mutex
+	incarnation string
+	err         error
+}
+
+func (v *homeVerdict) refusal(cmdExec cmd.Executor, name, incarnation string) error {
+	id, _, _ := strings.Cut(incarnation, " ")
+	if !strings.HasPrefix(id, "$") || len(strings.Fields(incarnation)) != 3 {
+		_, err := homeOwnershipRefusal(cmdExec, ExactTarget(name), name)
+		return err
+	}
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if v.incarnation == incarnation {
+		return v.err
+	}
+	_, err := homeOwnershipRefusal(cmdExec, id, name)
+	if !errors.Is(err, errOwnershipUnanswered) {
+		v.incarnation, v.err = incarnation, err
+	}
+	return err
+}
+
+// probeSessionAs is the name-only has-session probe for an explicit caller kind.
+// The same tmux process also prints the answering session's incarnation; if
+// that chained command fails, only a plain has-session may say the session is
+// gone, so a display-message an older tmux rejects never reads as a dead agent.
 func probeSessionAs(ctx context.Context, cmdExec cmd.Executor, name string, kind probeKind) probeAnswer {
+	incarnation, stderr, err := runHasSession(ctx, cmdExec, name, true)
+	if err != nil && ctx.Err() == nil {
+		incarnation, stderr, err = runHasSession(ctx, cmdExec, name, false)
+	}
+	if err == nil {
+		return probeAnswer{exists: true, known: true, incarnation: incarnation}
+	}
+	if ctx.Err() != nil {
+		return probeAnswer{}
+	}
 	// Liveness falls back to the legacy answer where the platform cannot prove a
 	// socket unclaimed (darwin), so it is not held unknown forever. Restore does
 	// NOT: where the live-server check is inconclusive it refuses, because the
 	// alternative is a second agent beside a running one.
 	if !kind.keepsSocketGoneUncertain() || (kind == probeLiveness && !socketClaimProofAvailable()) {
-		exists, known := probeSessionContext(ctx, cmdExec, name)
-		return probeAnswer{exists: exists, known: known}
-	}
-	// stderr is the only place tmux's reason lives; a Run-based probe otherwise
-	// sees a bare "exit status 1".
-	c := boundedTmuxCommand(ctx, "has-session", fmt.Sprintf("-t=%s", name))
-	var stderr bytes.Buffer
-	if c.Stderr == nil {
-		c.Stderr = &stderr
-	}
-	err := cmdExec.Run(c)
-	execgroup.Reap(c)
-	err = normalizeWaitDelay(err)
-	if err == nil {
-		return probeAnswer{exists: true, known: true}
-	}
-	if ctx.Err() != nil {
-		return probeAnswer{}
+		return probeAnswer{known: true}
 	}
 	if exitErr := (*exec.ExitError)(nil); errors.As(err, &exitErr) && len(exitErr.Stderr) == 0 && stderr.Len() > 0 {
 		exitErr.Stderr = stderr.Bytes()
@@ -107,6 +161,27 @@ func probeSessionAs(ctx context.Context, cmdExec cmd.Executor, name string, kind
 	return probeAnswer{known: true}
 }
 
+// runHasSession runs one bounded has-session, chained with the incarnation's
+// display-message when withIncarnation is set. stderr is the only place tmux's
+// reason lives; a Run-based probe otherwise sees a bare "exit status 1".
+func runHasSession(ctx context.Context, cmdExec cmd.Executor, name string, withIncarnation bool) (string, *bytes.Buffer, error) {
+	args := []string{"has-session", fmt.Sprintf("-t=%s", name)}
+	if withIncarnation {
+		args = append(args, ";", "display-message", "-p", "-t", ExactTarget(name), incarnationFormat)
+	}
+	c := boundedTmuxCommand(ctx, args...)
+	var stdout, stderr bytes.Buffer
+	if c.Stdout == nil {
+		c.Stdout = &stdout
+	}
+	if c.Stderr == nil {
+		c.Stderr = &stderr
+	}
+	err := cmdExec.Run(c)
+	execgroup.Reap(c)
+	return strings.TrimSpace(stdout.String()), &stderr, normalizeWaitDelay(err)
+}
+
 // restoreExistence is restoreWithResult's existence read, as probeRestore. It
 // returns the (existsOrUnknown, answered) pair sessionExistsReportingAnswer
 // does, plus an error when the socket is gone under a possibly-live server:
@@ -115,12 +190,20 @@ func (t *TmuxSession) restoreExistence() (existsOrUnknown, answered bool, err er
 	// A session present in the primed restore-pass listing (#6423) exists: skip its
 	// own has-session. Absent from the listing is NOT "gone" (it may postdate the
 	// listing), so that case still asks tmux below.
-	if currentSnapshot().has(t.sanitizedName) {
+	// It still pays the home check: the listing names sessions, not homes (#8109).
+	if gen, ok := currentSnapshot().generation(t.sanitizedName); ok {
+		incarnation := gen.sessionID + " " + gen.serverPID + " " + gen.created
+		if err := t.home.refusal(t.cmdExec, t.sanitizedName, incarnation); err != nil {
+			return true, false, restoreRefusedNotOurs(err)
+		}
 		return true, true, nil
 	}
 	ctx, cancel := tmuxTimeoutContext()
 	defer cancel()
-	a := probeSessionAs(ctx, t.cmdExec, t.sanitizedName, probeRestore)
+	a := t.probeOwnSessionAs(ctx, probeRestore)
+	if a.notOurs != nil {
+		return true, false, restoreRefusedNotOurs(a.notOurs)
+	}
 	if a.socketGone {
 		return true, false, fmt.Errorf("restore deferred: %w — not respawning session %q beside a possibly-running agent; "+
 			"the session is kept as it was. Find the tmux server (tmux ls, or af doctor) and retry "+
@@ -133,4 +216,10 @@ func (t *TmuxSession) restoreExistence() (existsOrUnknown, answered bool, err er
 		return true, false, nil
 	}
 	return a.exists, true, nil
+}
+
+// restoreRefusedNotOurs is restore's refusal for a session at the name that this
+// home cannot prove is its own: neither reattached to nor respawned over.
+func restoreRefusedNotOurs(err error) error {
+	return fmt.Errorf("restore refused: %w — af neither attaches to nor respawns over it; the session is kept as it was", err)
 }
