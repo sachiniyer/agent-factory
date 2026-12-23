@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"strconv"
+	"sync"
 )
 
 // InstanceRowKey is the part of a stored instance row a targeted writer matches
@@ -49,7 +50,13 @@ func UpdateRepoInstanceRows(repoID string, fn func(keys []InstanceRowKey) (map[i
 		if err != nil && !os.IsNotExist(err) {
 			return fmt.Errorf("failed to read repo instances: %w", err)
 		}
-		current := ProveJSONSchemaVersion(data, InstancesSchemaVersion)
+		// A file still holding exactly the bytes the last in-place write
+		// produced is current and valid by construction — its untouched rows
+		// came from a validated file and its replaced ones through json.Indent
+		// — so it skips the whole-file proof.
+		last, _ := lastInstanceRowsWrite.Load(path)
+		lastData, _ := last.([]byte)
+		current := (len(data) > 0 && bytes.Equal(data, lastData)) || ProveJSONSchemaVersion(data, InstancesSchemaVersion)
 		var array json.RawMessage
 		if current {
 			array, err = instancesArrayInCurrentEnvelope(data)
@@ -103,6 +110,7 @@ func UpdateRepoInstanceRows(repoID string, fn func(keys []InstanceRowKey) (map[i
 		if err := AtomicWriteFile(path, out, 0644); err != nil {
 			return err
 		}
+		lastInstanceRowsWrite.Store(path, out)
 		written = InstanceRowsWrite{Before: before, After: statRepoFileSignature(path), Data: out, Replaced: replacements}
 		return nil
 	})
@@ -111,6 +119,10 @@ func UpdateRepoInstanceRows(repoID string, fn func(keys []InstanceRowKey) (map[i
 	}
 	return written, nil
 }
+
+// lastInstanceRowsWrite holds, per instances file, the bytes the last in-place
+// write produced (#6976).
+var lastInstanceRowsWrite sync.Map
 
 // instancesEnvelopeFromRows writes the current envelope around rows already
 // indented for it, byte for byte what marshalInstancesEnvelope writes for the
@@ -164,11 +176,9 @@ func splitValidJSONArray(array []byte) ([]json.RawMessage, bool) {
 // members, decoding only those two values. A row without both in that exact
 // spelling — the decoder also accepts other casings — is decoded in full.
 func readInstanceRowKey(row json.RawMessage, key *InstanceRowKey) error {
-	if title, ok := lastTopLevelJSONMember(row, "title"); ok {
-		if id, ok := lastTopLevelJSONMember(row, "id"); ok &&
-			json.Unmarshal(title, &key.Title) == nil && json.Unmarshal(id, &key.ID) == nil {
-			return nil
-		}
+	if members, ok := lastTopLevelJSONMembers(row, "title", "id"); ok && members[0] != nil && members[1] != nil &&
+		json.Unmarshal(members[0], &key.Title) == nil && json.Unmarshal(members[1], &key.ID) == nil {
+		return nil
 	}
 	*key = InstanceRowKey{}
 	return json.Unmarshal(row, key)

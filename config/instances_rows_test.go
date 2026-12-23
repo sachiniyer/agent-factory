@@ -160,3 +160,22 @@ func TestRepoInstancesFileCache_NoteWriteMakesTheReadBackAHit(t *testing.T) {
 	require.NoError(t, json.Unmarshal(got.Instances["own"], &decoded))
 	require.Len(t, decoded, 1)
 }
+
+// Only the exact bytes this writer produced skip the whole-file proof: a file
+// rewritten since — here corrupted — is proved afresh and refused.
+func TestUpdateRepoInstanceRows_ForeignRewriteIsProvedAgain(t *testing.T) {
+	t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
+	saveRows(t, "foreign", rowsFixture(2))
+	replace := func([]InstanceRowKey) (map[int]json.RawMessage, error) {
+		return map[int]json.RawMessage{0: json.RawMessage(`{"id":"id-0","title":"row-0","status":4}`)}, nil
+	}
+	w := replaceRows(t, "foreign", replace)
+	require.NotNil(t, w.Data)
+
+	corrupt := append([]byte(nil), w.Data...)
+	corrupt[len(corrupt)-1] = ','
+	require.NoError(t, os.WriteFile(mustRepoPath(t, "foreign"), corrupt, 0o644))
+	_, err := UpdateRepoInstanceRows("foreign", replace)
+	require.Error(t, err, "a file this writer did not produce is validated before it is spliced")
+	require.Equal(t, corrupt, repoFileBytes(t, "foreign"), "and left as it was")
+}

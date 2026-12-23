@@ -74,21 +74,30 @@ func ProveJSONSchemaVersion(raw []byte, want int) bool {
 // wrong proof — but it would also silently lose the malformed-input error the
 // full path raises, which is why the check is not optional.
 func lastTopLevelJSONMember(raw []byte, name string) ([]byte, bool) {
+	values, ok := lastTopLevelJSONMembers(raw, name)
+	if !ok || values[0] == nil {
+		return nil, false
+	}
+	return values[0], true
+}
+
+// lastTopLevelJSONMembers is lastTopLevelJSONMember for several names in one
+// scan: values[k] is the last member named exactly names[k], nil when absent.
+// ok is false wherever lastTopLevelJSONMember would refuse for any name.
+func lastTopLevelJSONMembers(raw []byte, names ...string) (values [][]byte, ok bool) {
 	i := skipJSONSpace(raw, 0)
 	if i >= len(raw) || raw[i] != '{' {
 		return nil, false
 	}
 	i++
-	nameBytes := []byte(name)
-	var value []byte
-	found := false
+	values = make([][]byte, len(names))
 	for {
 		i = skipJSONSpace(raw, i)
 		if i >= len(raw) {
 			return nil, false
 		}
 		if raw[i] == '}' {
-			return value, found
+			return values, true
 		}
 		if raw[i] != '"' {
 			return nil, false
@@ -114,15 +123,17 @@ func lastTopLevelJSONMember(raw []byte, name string) ([]byte, bool) {
 		if !ok {
 			return nil, false
 		}
-		if string(key) == name {
-			value = raw[start:end]
-			found = true
-		} else if bytes.EqualFold(key, nameBytes) {
-			// A differently-cased spelling of the same name: encoding/json
-			// fold-matches it onto the same field and the LAST fold-match
-			// wins, so which member the decoder sees depends on ordering this
-			// scan just threw away. Refuse to prove and let the decode decide.
-			return nil, false
+		for k, name := range names {
+			if string(key) == name {
+				values[k] = raw[start:end]
+			} else if len(key) == len(name) && bytes.EqualFold(key, []byte(name)) {
+				// A differently-cased spelling of the same name: encoding/json
+				// fold-matches it onto the same field and the LAST fold-match
+				// wins, so which member the decoder sees depends on ordering
+				// this scan just threw away. Refuse to prove and let the
+				// decode decide.
+				return nil, false
+			}
 		}
 		i = skipJSONSpace(raw, end)
 		if i >= len(raw) {
@@ -132,7 +143,7 @@ func lastTopLevelJSONMember(raw []byte, name string) ([]byte, bool) {
 		case ',':
 			i++
 		case '}':
-			return value, found
+			return values, true
 		default:
 			return nil, false
 		}
