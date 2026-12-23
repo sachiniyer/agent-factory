@@ -364,6 +364,10 @@ so they are documented here. `CreateSession` returns `{ "instance": <session> }`
 `sent-unverified` means the paste and Enter were accepted while a readable pane
 did not render exact prompt content; `could-not-confirm` means the pane observer
 itself was unavailable. Neither status claims delivery.
+A send the session's host refuses at the dial is held for up to 5 minutes while
+af reconnects the host, then either goes through or fails with an error saying
+nothing was sent, so a `SendPrompt` client needs a longer timeout; nothing is
+sent once the client gives up.
 `PruneSessions` returns
 `{ "ok": true, "older_than": "<duration>", "archived_before": "<rfc3339>", "candidates": [<entry>…], "skipped"?: [<entry>…], "reclaimable_bytes": <int>, "warnings"?: [<string>…] }`:
 without `"apply"` it is the read-only dry run for the archived-session
