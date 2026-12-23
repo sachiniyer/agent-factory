@@ -7205,7 +7205,8 @@ async function createSession(input, token2) {
     title_base: input.title,
     repo_path: input.repoPath,
     program: input.program,
-    prompt: input.prompt
+    prompt: input.prompt,
+    validate_first: true
   };
   const backend = (input.backend ?? "").trim();
   const host = hostFromChoiceValue(backend);
@@ -8136,6 +8137,15 @@ function icon(name, className = "") {
   return svg;
 }
 
+// src/phone.ts
+var PHONE_MEDIA_QUERY = "(max-width: 768px), (pointer: coarse) and (max-height: 500px) and (max-width: 960px)";
+function phoneMedia() {
+  return window.matchMedia(PHONE_MEDIA_QUERY);
+}
+function isPhone() {
+  return typeof window !== "undefined" && typeof window.matchMedia === "function" && window.matchMedia(PHONE_MEDIA_QUERY).matches;
+}
+
 // src/components.ts
 function actionsDisclosure(label = "Session actions", enabled = () => true, onDismiss = () => {
 }) {
@@ -8193,7 +8203,7 @@ function placeMenu(trigger, panel) {
   const above = anchor.top - top;
   if (needed > below && above > below) panel.classList.add("af-menu-up");
 }
-function appbarControls(controls, phone = window.matchMedia("(max-width: 768px)"), beforeSync = () => {
+function appbarControls(controls, phone = phoneMedia(), beforeSync = () => {
 }, onDismiss = () => {
 }, emptyFocus = () => null) {
   const menu = actionsDisclosure("More app controls", () => phone.matches, onDismiss);
@@ -9918,7 +9928,6 @@ var TERMINAL_FONT_STEP_PHONE = 0.5;
 var TERMINAL_FONT_STEP_DESKTOP = 1;
 var TERMINAL_FONT_SIZE_PHONE_DEFAULT = 6.5;
 var TERMINAL_FONT_SIZE_DESKTOP_DEFAULT = 13;
-var PHONE_MEDIA_QUERY = "(max-width: 768px)";
 var PERSIST_DEBOUNCE_MS = 400;
 var sizes = {
   phone: TERMINAL_FONT_SIZE_PHONE_DEFAULT,
@@ -9983,7 +9992,7 @@ function setTerminalFontSizes(next) {
     }
   }
 }
-function stepTerminalFontSize(direction, phone = currentDeviceIsPhone()) {
+function stepTerminalFontSize(direction, phone = isPhone()) {
   const cls = phone ? "phone" : "desktop";
   const step = phone ? TERMINAL_FONT_STEP_PHONE : TERMINAL_FONT_STEP_DESKTOP;
   const next = clampTerminalFontSize(sizes[cls] + Math.sign(direction) * step);
@@ -9995,9 +10004,6 @@ function stepTerminalFontSize(direction, phone = currentDeviceIsPhone()) {
     listener();
   }
   schedulePersist(cls);
-}
-function currentDeviceIsPhone() {
-  return typeof window !== "undefined" && typeof window.matchMedia === "function" && window.matchMedia(PHONE_MEDIA_QUERY).matches;
 }
 function clampTerminalFontSize(size) {
   return Math.min(TERMINAL_FONT_SIZE_MAX, Math.max(TERMINAL_FONT_SIZE_MIN, Math.round(size * 100) / 100));
@@ -10840,7 +10846,7 @@ var TerminalKeybar = class {
   rows = [];
   modifiers = new StickyModifiers();
   bar = document.createElement("div");
-  phone = window.matchMedia("(max-width: 768px)");
+  phone = phoneMedia();
   viewport = window.visualViewport;
   observer;
   textarea;
@@ -11883,7 +11889,7 @@ var AttachTerminal = class {
   // The app's one phone breakpoint — ui.ts, terminal-keybar.ts, and
   // appbarControls() hold the same query. It picks the halved default pitch
   // (#5492) at construction, and its "change" listener re-fits across it.
-  phone = window.matchMedia("(max-width: 768px)");
+  phone = phoneMedia();
   ws = null;
   stopped = false;
   everOpened = false;
@@ -12075,7 +12081,7 @@ var AttachTerminal = class {
     }
   };
   // A crossing of the phone boundary re-picks the default pitch (#5492) —
-  // rotation past 768px, or a desktop window dragged narrow and back.
+  // a phone rotated, or a desktop window dragged narrow and back.
   onPhoneChange = () => {
     this.diag("sig-phone");
     this.noteActivation();
@@ -13980,17 +13986,24 @@ function directoryPicker(callbacks) {
 
 // src/programs.ts
 var PROGRAM_REPO_DEFAULT = "";
-function programChoices(catalog, keep = "") {
+function notFound(catalog, name) {
+  return catalog?.programs.some((p) => p.name === name && p.not_found === true) ?? false;
+}
+function programLabel(catalog, name) {
+  return notFound(catalog, name) ? `${name} (not on PATH)` : name;
+}
+function programChoices(catalog, keep = "", marked = false) {
+  const marks = marked ? catalog : null;
   const choices = [
     {
       value: PROGRAM_REPO_DEFAULT,
       // "Repo default" with no parenthetical when the daemon reports no default —
       // naming an agent there would be inventing one.
-      label: catalog === null || catalog.default === "" ? "Repo default" : `Repo default (${catalog.default})`
+      label: catalog === null || catalog.default === "" ? "Repo default" : `Repo default (${catalog.default}${notFound(marks, catalog.default) ? " \xB7 not on PATH" : ""})`
     }
   ];
   for (const opt of catalog?.programs ?? []) {
-    choices.push({ value: opt.name, label: opt.name });
+    choices.push({ value: opt.name, label: programLabel(marks, opt.name) });
   }
   const extra = keep.trim();
   if (extra !== "" && !choices.some((c) => c.value === extra)) {
@@ -14156,7 +14169,7 @@ function newSessionModal(projects, defaultProject2, callbacks) {
       }
       programsPending = false;
       programCatalog = catalog;
-      programs = programChoices(catalog);
+      programs = programChoices(catalog, "", true);
       renderPrograms();
     }).catch(() => {
       if (seq !== loadSeq) {
@@ -15828,9 +15841,6 @@ function isRenameableTab(kind) {
 
 // src/split.ts
 var EDGE_BAND = 0.3;
-function phoneWidth() {
-  return typeof window !== "undefined" && typeof window.matchMedia === "function" ? window.matchMedia("(max-width: 768px)").matches : false;
-}
 function el(tag, cls) {
   const node = document.createElement(tag);
   node.className = cls;
@@ -15929,7 +15939,7 @@ function probeFallbackMsg(health, host) {
   return health === "unreachable" ? `Could not reach the daemon to check ${host}.` : `No dev server is answering at ${host} yet.`;
 }
 var SplitView = class {
-  constructor(host, cb, narrow = phoneWidth) {
+  constructor(host, cb, narrow = isPhone) {
     this.host = host;
     this.cb = cb;
     this.narrow = narrow;
@@ -20395,7 +20405,7 @@ var AppShell = class {
   // stays mounted while another view shows — hidden, not destroyed — so switching
   // views never tears down the focused terminal or its scrollback.
   viewTabs;
-  phone = window.matchMedia("(max-width: 768px)");
+  phone = phoneMedia();
   header;
   viewNav;
   sessionFirst = null;

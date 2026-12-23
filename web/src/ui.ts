@@ -103,6 +103,7 @@ import {
   type TaskData,
   TabKind,
 } from "./types.js";
+import { phoneMedia } from "./phone.js";
 
 /** The daemon's stable reason codes for a skipped repo (daemon/snapshot.go). Mirror
  *  the exact strings the Go side stamps so the web never reclassifies a reason the
@@ -1101,7 +1102,7 @@ export class AppShell {
   // stays mounted while another view shows — hidden, not destroyed — so switching
   // views never tears down the focused terminal or its scrollback.
   private readonly viewTabs: Map<View, HTMLElement>;
-  private readonly phone = window.matchMedia("(max-width: 768px)");
+  private readonly phone = phoneMedia();
   private readonly header: HTMLElement;
   private readonly viewNav: HTMLElement;
   private sessionFirst: ReturnType<typeof sessionFirstComposition> | null = null;

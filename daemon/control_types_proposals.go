@@ -49,6 +49,11 @@ type AttachProposalRequest struct {
 	Slug string `json:"slug,omitempty"`
 	// DeliverRules is StartProposal's flag: the daemon briefs the agent itself.
 	DeliverRules bool `json:"deliver_rules,omitempty"`
+	// WorkingCopy says the caller keeps a working copy of the docs: the af in
+	// an off-box session's sandbox (#8654). A sandbox credential must set it,
+	// so an older in-sandbox af, which would point the agent at no docs, is
+	// refused instead.
+	WorkingCopy bool `json:"working_copy,omitempty"`
 }
 
 type AttachProposalResponse = proposal.Summary
@@ -133,6 +138,14 @@ type PullProposalChangesResponse = proposal.Changes
 
 type CheckpointProposalRequest struct {
 	SessionID string `json:"session_id"`
+	// WorkingCopy makes this an off-box session's checkpoint of its working
+	// copy (#8654): only Docs, each doc it changed with the commit it read the
+	// doc at, is committed, and an empty Docs commits nothing. Without it the
+	// daemon commits the store's files on disk, which a sandbox cannot see, so
+	// a sandbox credential must set it. A flag rather than nil-versus-empty
+	// Docs, because gob decodes an empty slice as nil.
+	WorkingCopy bool                 `json:"working_copy,omitempty"`
+	Docs        []proposal.DocUpload `json:"docs,omitempty"`
 }
 
 type CheckpointProposalResponse = proposal.Checkpoint

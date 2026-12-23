@@ -116,7 +116,7 @@ var sandboxConstrainedRoutes = map[string]string{
 	"/v1/ReorderTab":               "the session must be in the caller's project",
 	"/v1/CreateSession":            "repo is the caller's project; the child records the caller as its creator; a hook create still carries the credential licence and the creator-eligibility stamp",
 	"/v1/ListBackends":             "the repo answered for is the caller's project",
-	"/v1/ListPrograms":             "the repo answered for is the caller's project",
+	"/v1/ListPrograms":             "the repo answered for is the caller's project; its not_found marks (which agents resolve on the daemon host's PATH) are intended, since the caller may create a local session in that project",
 	"/v1/SuggestSessionName":       "none beyond the credential: the answer is a generated name, as for a local caller",
 	"/v1/ListTasks":                "tasks of the caller's own project only, sandbox-safe projection",
 	"/v1/AddTask":                  "the task is stamped to the caller's project and records the caller as its owner; the rest is the caller's record",
@@ -142,4 +142,11 @@ var sandboxConstrainedRoutes = map[string]string{
 	"/v1/GetQuestion":    "only questions the bound session asked or was asked",
 	"/v1/ListQuestions":  "only the bound session's own questions in its own project; all_projects is refused",
 	"/v1/AnswerQuestion": "only a question put to the bound session by title — never a question to human, never its own",
+	// Proposals (#8654): the five verbs an off-box session's working copy
+	// needs, each acting as the bound session in its own project.
+	"/v1/AttachProposal":      "attaches the bound session only, to a slug in its own project (any other slug gets one refusal); working_copy is required; no host path or rules come back",
+	"/v1/DetachProposal":      "detaches the bound session only",
+	"/v1/ReadProposalDoc":     "only the proposal the bound session is attached to; any other slug, here or in another project, gets one refusal",
+	"/v1/PullProposalChanges": "the bound session's own attachment and cursor only",
+	"/v1/CheckpointProposal":  "commits only the docs sent, to the bound session's attached proposal, stamped with the bound session; working_copy is required, so the store's files on disk are never committed under its name",
 }

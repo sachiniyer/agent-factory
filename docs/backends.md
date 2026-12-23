@@ -2426,10 +2426,22 @@ What the sandbox host needs, and what af does to it:
     (#5571 W1.6): a host that answers is bound again with nothing re-provisioned
     or re-cloned, and an agent-server the host proves dead is restarted in place
     as above. If the host still does not answer, the restore is **refused** and
-    the row is left exactly as it was; retry once the host is back. The daemon
-    does not yet retry this reattach on its own for `ssh`/`sandbox` rows, so the
-    restore (or a daemon restart) is what brings the row back. Rows already in
-    this state from an earlier af version take the same path. Before W1.6,
+    the row is left exactly as it was. The daemon also retries the same
+    reattach on its own, in the background: after 1 minute, then doubling to
+    every 30 minutes, with at most 4 such attempts running at once across all
+    sessions. So the row comes back without a restore once its host accepts
+    the connection. Until then the row shows as unreachable with the last
+    attempt's error as ssh reported it (a refused login or a changed host key
+    included), and it keeps retrying whatever the error: af does not guess
+    which failures are permanent. That retry only reattaches: it never
+    provisions, clones or reaps. Rows already in this state from an earlier af
+    version take the same path. While the restore's reattach runs, the row
+    shows the restore in progress and Kill is not offered. If the daemon exits
+    during it, nothing of the restore survives: the in-flight operation is
+    never written to disk, the row reloads Lost and unbound, and the startup
+    reattach and the retry above pick it up again. An agent-server the restore
+    had already restarted is recorded before it starts, so it is adopted, not
+    started twice. Before W1.6,
     restore refused these rows as "not started", `--force-reap` included.
   - **No reattachable identity** (an `ssh`/`sandbox` row written before the
     runtime identity existed). The row also loads Lost and not started, and

@@ -344,6 +344,41 @@ func (s *Service) Attach(sessionID, slug string, deliverRules bool) (*Summary, e
 	if err != nil {
 		return nil, err
 	}
+	if err := refuseOffBox(r); err != nil {
+		return nil, err
+	}
+	return s.attachCurrent(r, slug, deliverRules)
+}
+
+// AttachWorkingCopy is Attach for an off-box session whose own af keeps a
+// working copy of the docs in its sandbox (#8654), so the off-box refusal
+// does not apply. Path and Rules are left empty: they would name the daemon
+// host's layout, and the caller fills them in with its working copy's path.
+func (s *Service) AttachWorkingCopy(sessionID, slug string) (*Summary, error) {
+	r, err := s.sessionTarget(sessionID)
+	if err != nil {
+		return nil, err
+	}
+	info, err := s.attachCurrent(r, slug, false)
+	if err != nil {
+		return nil, err
+	}
+	info.Path, info.Rules = "", ""
+	return info, nil
+}
+
+// Attached returns the slug the session is attached to, or "" for none.
+func (s *Service) Attached(sessionID string) (string, error) {
+	r, err := s.sessionTarget(sessionID)
+	if err != nil {
+		return "", err
+	}
+	return r.store.Attached(r.session.ID)
+}
+
+// attachCurrent attaches r's session to slug, or with an empty slug reports
+// its current proposal again.
+func (s *Service) attachCurrent(r *resolved, slug string, deliverRules bool) (*Summary, error) {
 	if slug == "" {
 		current, err := r.store.Attached(r.session.ID)
 		if err != nil {
@@ -365,9 +400,6 @@ func refuseOffBox(r *resolved) error {
 }
 
 func (s *Service) attach(r *resolved, slug string, deliverRules bool) (*Summary, error) {
-	if err := refuseOffBox(r); err != nil {
-		return nil, err
-	}
 	previous, err := r.store.Attached(r.session.ID)
 	if errors.Is(err, errBadAttachment) {
 		previous, err = "", nil
@@ -513,7 +545,7 @@ func (s *Service) Checkpoint(sessionID string) (*Checkpoint, error) {
 
 // CheckpointUpload commits the docs an off-box session sends from its working
 // copy as its own (Store.CheckpointUpload).
-func (s *Service) CheckpointUpload(sessionID string, docs []DocUpload) (*UploadCheckpoint, error) {
+func (s *Service) CheckpointUpload(sessionID string, docs []DocUpload) (*Checkpoint, error) {
 	r, err := s.sessionTarget(sessionID)
 	if err != nil {
 		return nil, err
@@ -527,7 +559,7 @@ func (s *Service) CheckpointUpload(sessionID string, docs []DocUpload) (*UploadC
 		s.publishSnapshot(r, before, "")
 		return nil, err
 	}
-	s.checkpointed(r, before, &cp.Checkpoint)
+	s.checkpointed(r, before, cp)
 	return cp, nil
 }
 
