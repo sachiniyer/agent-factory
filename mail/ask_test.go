@@ -445,3 +445,36 @@ func TestQuestionsFilterByAskerAndTime(t *testing.T) {
 	assert.Equal(t, []string{fresh.ID}, ids(s.Questions(QuestionFilter{From: "w1", Since: base.Add(time.Minute)})))
 	assert.Equal(t, []string{fresh.ID}, ids(s.Questions(QuestionFilter{From: "w1", Since: fresh.CreatedAt})), "since is inclusive")
 }
+
+// A question stamped with its asker's session id (#8668) is matched on the
+// id: it follows its session through a rename and never shows on a later
+// holder of the title. A record stored before the id existed falls back to
+// the asker's title and time.
+func TestQuestionsFilterByAskerSession(t *testing.T) {
+	base := time.Now().Add(-time.Hour)
+	s := openAt(t, t.TempDir(), base)
+	legacy := appendQuestion(t, s, "w1", "human", testQuestionPayload())
+	s.now = func() time.Time { return base.Add(30 * time.Minute) }
+	stamped := testQuestionPayload()
+	stamped.FromSessionID = "sess-old"
+	byOld := appendQuestion(t, s, "w1", "human", stamped)
+	stamped.FromSessionID = "sess-new"
+	byNew := appendQuestion(t, s, "w1", "human", stamped)
+	ids := func(sts []QuestionState) []string {
+		out := []string{}
+		for _, st := range sts {
+			out = append(out, st.Question.ID)
+		}
+		return out
+	}
+	// The old session, archived and renamed to w1-1: its stamped question
+	// follows it; its legacy one recorded the old title and cannot.
+	assert.Equal(t, []string{byOld.ID}, ids(s.Questions(QuestionFilter{From: "w1-1", FromSessionID: "sess-old", Since: base})))
+	// The old session before the rename also gets its legacy question.
+	assert.Equal(t, []string{legacy.ID, byOld.ID}, ids(s.Questions(QuestionFilter{From: "w1", FromSessionID: "sess-old", Since: base})))
+	// The new holder of w1 sees only its own, even with no time floor.
+	assert.Equal(t, []string{byNew.ID}, ids(s.Questions(QuestionFilter{From: "w1", FromSessionID: "sess-new", Since: base.Add(20 * time.Minute)})))
+	assert.Equal(t, []string{byNew.ID}, ids(s.Questions(QuestionFilter{FromSessionID: "sess-new"})), "with no title, legacy records match nothing")
+	// Without a session id the title rule is unchanged.
+	assert.Equal(t, []string{legacy.ID, byOld.ID, byNew.ID}, ids(s.Questions(QuestionFilter{From: "w1"})))
+}
