@@ -53,7 +53,7 @@ func TestClaudeHookFollowsAClearOrResumeInTheAgentTab(t *testing.T) {
 		t.Run(source, func(t *testing.T) {
 			inst := hookTestInstance(t)
 			at := time.Now()
-			recorded, err := inst.FollowClaudeConversation(hookReport(hookNewID, source, at))
+			recorded, err := inst.FollowClaudeConversationNow(hookReport(hookNewID, source, at))
 			require.NoError(t, err)
 			require.True(t, recorded)
 			conv := inst.AgentConversation()
@@ -78,7 +78,7 @@ func TestClaudeHookRefusesWhatIsNotTheAgentTabsPane(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			inst := hookTestInstance(t)
-			recorded, err := inst.FollowClaudeConversation(tc.report)
+			recorded, err := inst.FollowClaudeConversationNow(tc.report)
 			require.Error(t, err)
 			require.False(t, errors.Is(err, ErrClaudeHookBusy), "a refusal of the report itself is final, not retried")
 			require.False(t, recorded)
@@ -90,7 +90,7 @@ func TestClaudeHookRefusesWhatIsNotTheAgentTabsPane(t *testing.T) {
 func TestClaudeHookIgnoresCompactAndFork(t *testing.T) {
 	for _, source := range []string{"compact", "fork", ""} {
 		inst := hookTestInstance(t)
-		recorded, err := inst.FollowClaudeConversation(hookReport(hookNewID, source, time.Now()))
+		recorded, err := inst.FollowClaudeConversationNow(hookReport(hookNewID, source, time.Now()))
 		require.NoError(t, err, source)
 		require.False(t, recorded, source)
 		require.Equal(t, hookOldID, inst.AgentConversation().ID, source)
@@ -103,10 +103,10 @@ func TestClaudeHookIgnoresAReportOlderThanTheRecordedOne(t *testing.T) {
 	inst := hookTestInstance(t)
 	first := time.Now()
 	second := first.Add(time.Second)
-	recorded, err := inst.FollowClaudeConversation(hookReport(hookNewerID, "clear", second))
+	recorded, err := inst.FollowClaudeConversationNow(hookReport(hookNewerID, "clear", second))
 	require.NoError(t, err)
 	require.True(t, recorded)
-	recorded, err = inst.FollowClaudeConversation(hookReport(hookNewID, "clear", first))
+	recorded, err = inst.FollowClaudeConversationNow(hookReport(hookNewID, "clear", first))
 	require.NoError(t, err)
 	require.False(t, recorded, "the earlier /clear arrived late")
 	require.Equal(t, hookNewerID, inst.AgentConversation().ID)
@@ -120,15 +120,73 @@ func TestClaudeHookReportDuringARestoreIsRetriedNotLost(t *testing.T) {
 	inst.SetInFlightOpForTest(OpRestoring)
 	report := hookReport(hookNewID, "resume", time.Now())
 
-	recorded, err := inst.FollowClaudeConversation(report)
+	recorded, err := inst.FollowClaudeConversationNow(report)
 	require.ErrorIs(t, err, ErrClaudeHookBusy)
 	require.False(t, recorded)
 	require.True(t, ClaudeHookResultOf(recorded, err).Retry, "the hook is told to report again")
 	require.Equal(t, hookOldID, inst.AgentConversation().ID)
 
 	inst.SetInFlightOpForTest(OpNone)
-	recorded, err = inst.FollowClaudeConversation(report)
+	recorded, err = inst.FollowClaudeConversationNow(report)
 	require.NoError(t, err)
 	require.True(t, recorded)
 	require.Equal(t, hookNewID, inst.AgentConversation().ID)
+}
+
+// The #8670 case itself: the row was created with an explicit resume, so its
+// stored program still says --resume <old id>. After the hook reports the
+// conversation the pane moved to, a restart resumes the reported id, never the
+// one in the program string — in an af-owned worktree, and in a directory af
+// does not own where a sibling's newer conversation also sits.
+func TestClaudeHookReportWinsOverAResumeIDInTheStoredProgram(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		inPlace bool
+	}{
+		{name: "an af-owned worktree"},
+		{name: "an in-place row beside a sibling's newer conversation", inPlace: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			configDir := t.TempDir()
+			t.Setenv("CLAUDE_CONFIG_DIR", configDir)
+			workDir, project, _ := claudeRestoreWorktree(t)
+			past := time.Now().Add(-time.Hour)
+			setModTime(t, writeCarryFile(t, configDir, project+"/"+hookOldID+".jsonl", claudeRecordLine(t, workDir)), past)
+			setModTime(t, writeCarryFile(t, configDir, project+"/"+hookNewID+".jsonl", claudeRecordLine(t, workDir)), past.Add(time.Minute))
+			if tc.inPlace {
+				setModTime(t, writeCarryFile(t, configDir, project+"/"+hookNewerID+".jsonl", claudeRecordLine(t, workDir)), past.Add(2*time.Minute))
+			}
+			stored := "claude --resume " + hookOldID
+			inst := claudeRestoreInstance(t, workDir, hookOldID)
+			inst.Program = stored
+			inst.runtimeProgram = stored
+			inst.inPlace = tc.inPlace
+			inst.Tabs[0].tmux = tmux.NewTmuxSessionFromSanitizedNameWithDeps(hookAgentTmux, stored, nil, nil)
+			t.Cleanup(SetClaudeHookPaneGenerationForTest(hookGeneration))
+
+			recorded, err := inst.FollowClaudeConversationNow(hookReport(hookNewID, "clear", time.Now()))
+			require.NoError(t, err)
+			require.True(t, recorded)
+
+			rewritten, ok, decline := prepareExactResumeConversation(inst, stored)
+			require.True(t, ok, "%+v", decline)
+			require.Equal(t, "claude --resume "+hookNewID, rewritten,
+				"the restart resumes the conversation the hook reported, not the id in the stored program")
+		})
+	}
+}
+
+func TestClaudeProgramWithoutConversationSelector(t *testing.T) {
+	for program, want := range map[string]string{
+		"claude --resume " + hookOldID:                              "claude",
+		"claude -r " + hookOldID + " --model opus":                  "claude --model opus",
+		"claude --resume=" + hookOldID:                              "claude",
+		"claude --session-id " + hookOldID + " --plugin-dir '/a b'": "claude --plugin-dir '/a b'",
+		"claude --continue --resume " + hookOldID:                   "claude",
+		"ionice -c 3 claude --resume " + hookOldID:                  "ionice -c 3 claude",
+		"claude --model opus":                                       "claude --model opus",
+		"codex resume " + hookOldID:                                 "codex resume " + hookOldID,
+	} {
+		require.Equal(t, want, tmux.ClaudeProgramWithoutConversationSelector(program), program)
+	}
 }

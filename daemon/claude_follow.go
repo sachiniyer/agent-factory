@@ -72,6 +72,13 @@ func (m *Manager) followClaudeConversation(req FollowClaudeConversationRequest, 
 		*resp, err = inst.ForwardClaudeHookReport(req.report())
 		return err
 	}
+	// The pane check asks tmux, so it runs before the locks a kill or archive
+	// waits on; the commit re-checks the tab under them.
+	pane, err := inst.VerifyClaudeHookPane(req.report())
+	if err != nil {
+		*resp = session.ClaudeHookResultOf(false, err)
+		return nil
+	}
 	key := daemonInstanceKey(repoID, inst.Title)
 	opLock := m.opLockFor(key)
 	opLock.Lock()
@@ -89,7 +96,7 @@ func (m *Manager) followClaudeConversation(req FollowClaudeConversationRequest, 
 	repoStartLock.Lock()
 	defer repoStartLock.Unlock()
 	prev := inst.AgentConversation()
-	recorded, err := inst.FollowClaudeConversation(req.report())
+	recorded, err := inst.FollowClaudeConversation(pane, req.report())
 	*resp = session.ClaudeHookResultOf(recorded, err)
 	if !recorded {
 		return nil
@@ -114,7 +121,7 @@ func (hs *headlessServer) FollowConversation(req session.ClaudeHookReport, resp 
 		*resp = session.ClaudeHookResult{Retry: true, Reason: "the workspace has no session yet"}
 		return nil
 	}
-	*resp = session.ClaudeHookResultOf(hs.inst.FollowClaudeConversation(req))
+	*resp = session.ClaudeHookResultOf(hs.inst.FollowClaudeConversationNow(req))
 	return nil
 }
 

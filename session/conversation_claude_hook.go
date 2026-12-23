@@ -88,39 +88,49 @@ var claudeHookPaneGeneration = func(ts *tmux.TmuxSession) (string, bool, error) 
 	return ts.GenerationMarker()
 }
 
+// ClaudeHookPane is a report's pane, verified by VerifyClaudeHookPane: this
+// session's agent tab, in the generation the hook ran in.
+type ClaudeHookPane struct {
+	ts *tmux.TmuxSession
+}
+
+// VerifyClaudeHookPane binds a report to this session's agent tab and to the
+// pane generation the hook ran in: a shell or process tab is its own tmux
+// session, and a report that crossed a respawn into a new tmux session carries
+// the old generation. It asks tmux under a bound, so a caller runs it before
+// taking any lock a kill or archive waits on.
+func (i *Instance) VerifyClaudeHookPane(r ClaudeHookReport) (ClaudeHookPane, error) {
+	i.mu.RLock()
+	ts := i.tmuxLocked()
+	i.mu.RUnlock()
+	if ts == nil || r.TmuxName == "" || ts.SanitizedName() != r.TmuxName {
+		return ClaudeHookPane{}, fmt.Errorf("the report did not come from session %q's agent tab", i.Title)
+	}
+	gen, present, err := claudeHookPaneGeneration(ts)
+	if err != nil {
+		return ClaudeHookPane{}, fmt.Errorf("%w: could not read the agent tab's pane generation: %v", ErrClaudeHookBusy, err)
+	}
+	if !present || r.Generation == "" || gen != r.Generation {
+		return ClaudeHookPane{}, fmt.Errorf("the report came from another generation of session %q's agent tab", i.Title)
+	}
+	return ClaudeHookPane{ts: ts}, nil
+}
+
 // FollowClaudeConversation records the conversation the agent tab's Claude
-// reported from af's SessionStart hook. It reports whether the record changed;
-// an error is a refusal, and ErrClaudeHookBusy is one worth retrying.
-//
-// The report binds to this session's agent tab and to the pane generation the
-// hook ran in: a shell or process tab is its own tmux session, and a report
-// that crossed a respawn into a new tmux session carries the old generation.
-// A report older than the hook report already recorded is ignored, so two
-// quick /clears cannot land out of order.
-func (i *Instance) FollowClaudeConversation(r ClaudeHookReport) (bool, error) {
+// reported from af's SessionStart hook, from the pane VerifyClaudeHookPane
+// verified. It reports whether the record changed; an error is a refusal, and
+// ErrClaudeHookBusy is one worth retrying. A report older than the hook report
+// already recorded is ignored, so two quick /clears cannot land out of order.
+func (i *Instance) FollowClaudeConversation(pane ClaudeHookPane, r ClaudeHookReport) (bool, error) {
 	if !claudeHookFollowedSources[r.Source] {
 		return false, nil
 	}
 	if !claudeSessionIDPattern.MatchString(r.ConversationID) {
 		return false, fmt.Errorf("conversation id is not a Claude session id")
 	}
-	i.mu.RLock()
-	ts := i.tmuxLocked()
-	i.mu.RUnlock()
-	if ts == nil || r.TmuxName == "" || ts.SanitizedName() != r.TmuxName {
-		return false, fmt.Errorf("the report did not come from session %q's agent tab", i.Title)
-	}
-	// Read outside the lock: it asks tmux, under a bound.
-	gen, present, err := claudeHookPaneGeneration(ts)
-	if err != nil {
-		return false, fmt.Errorf("%w: could not read the agent tab's pane generation: %v", ErrClaudeHookBusy, err)
-	}
-	if !present || r.Generation == "" || gen != r.Generation {
-		return false, fmt.Errorf("the report came from another generation of session %q's agent tab", i.Title)
-	}
 	i.mu.Lock()
 	defer i.mu.Unlock()
-	if i.tmuxLocked() != ts {
+	if pane.ts == nil || i.tmuxLocked() != pane.ts {
 		return false, fmt.Errorf("session %q's agent tab changed while the report was checked", i.Title)
 	}
 	if reason := i.conversationFollowFrozenLocked(); reason != "" {
@@ -128,9 +138,6 @@ func (i *Instance) FollowClaudeConversation(r ClaudeHookReport) (bool, error) {
 	}
 	if agent := i.resolvedAgentLocked(); agent != tmux.ProgramClaude {
 		return false, fmt.Errorf("session %q's agent tab runs %q, not claude", i.Title, agent)
-	}
-	if len(i.Tabs) == 0 {
-		return false, nil
 	}
 	prev := i.Tabs[0].Conversation
 	if prev.CaptureKind == ConversationCaptureClaudeHook && !r.StartedAt.After(prev.CapturedAt) {
@@ -142,6 +149,16 @@ func (i *Instance) FollowClaudeConversation(r ClaudeHookReport) (bool, error) {
 		CapturedAt:  r.StartedAt,
 		CaptureKind: ConversationCaptureClaudeHook,
 	}), nil
+}
+
+// FollowClaudeConversationNow is VerifyClaudeHookPane then
+// FollowClaudeConversation, for a caller holding no lock around them.
+func (i *Instance) FollowClaudeConversationNow(r ClaudeHookReport) (bool, error) {
+	pane, err := i.VerifyClaudeHookPane(r)
+	if err != nil {
+		return false, err
+	}
+	return i.FollowClaudeConversation(pane, r)
 }
 
 // SetClaudeHookPaneGenerationForTest pins the pane generation the follow reads,
