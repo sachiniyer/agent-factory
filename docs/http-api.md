@@ -473,6 +473,9 @@ same value, so a payload can be read without consulting Go source:
 | `liveness` | `liveness_name` | `running`, `ready`, `lost`, `dead`, `archived`, `limit-reached` |
 | `tabs[].kind` | `tabs[].kind_name` | `agent`, `shell`, `process`, `web`, `vscode`, `docs` |
 
+`liveness` alone is not "is it idle": a row being created already reads
+`ready`. See **`in_flight_op`** below for the rule.
+
 The twins are **always present** — never omitted, even when the integer beside
 them is (`liveness` carries `omitempty`) — and they are derived by whichever
 binary encodes the payload rather than stored, so a record read off disk or
@@ -625,6 +628,13 @@ mid-flight — and it can legitimately disagree with a request the client just
 sent, since the op may have been raised after the snapshot was taken. Read it
 to explain why a row is ignoring a gesture; never read its absence as proof
 that nothing is in flight.
+
+**Read `liveness` together with `in_flight_op`.** A non-zero `in_flight_op`
+means the row is in motion whatever its `liveness` says: a session still being
+created reports `liveness: 2` (`ready`) until its create confirms the agent
+live, and a row mid-restore or mid-handoff keeps its last liveness. Treat a row
+as idle only when `liveness_name` is `ready` **and** `in_flight_op` is `0` — the
+rule `af sessions watch` applies (#8317).
 
 **`pending_account_swap`** (object, omitted when absent) — an account swap
 whose replacement runtime still owes the session its notice and stored task.
