@@ -21,8 +21,7 @@ import (
 //   - the worktree git registers where create placed this session's checkout
 //     has left the recorded branch (renamed, switched or detached by its agent)
 //     → adopted there once git's own evidence proves it is this session's
-//     (BranchMovedWorktreeAt, #8514), following a rename of the session's
-//     branch and otherwise keeping the recorded one;
+//     (BranchMovedWorktreeAt, #8514), keeping the recorded branch;
 //   - git has the recorded branch checked out in a worktree that is present
 //     → adopted at THAT path once git's registration and the directory's
 //     back-binding prove it is this session's own (VerifyLandedMove);
@@ -78,20 +77,16 @@ func (i *Instance) adoptExistingWorktree() error {
 		// or switched the branch in its own checkout left it there (#8514).
 		home, moveErr := git.RestoreWorktreeBasePath(gw.GetRepoPath(), i.Title, branch)
 		if moveErr == nil {
-			var current string
 			var moved bool
-			if current, moved, moveErr = gw.BranchMovedWorktreeAt(home); moved {
-				if current == "" {
-					// Switched or detached: the checkout is the session's, the branch
-					// HEAD is on is not. The session keeps its own, which is where an
-					// archive pushes HEAD, never onto a branch the agent only checked
-					// out (#8697 review).
-					current = branch
-				}
-				if gw, err = git.NewGitWorktreeFromStorage(gw.GetRepoPath(), home, i.Title, current, "", false, false); err != nil {
+			if moved, moveErr = gw.BranchMovedWorktreeAt(home); moved {
+				// The checkout is the session's; the branch HEAD is on is not. The
+				// session keeps its recorded branch, as it does without a restart:
+				// an archive pushes HEAD there, never onto a branch the agent
+				// renamed or checked out, which af does not own (#8697 review).
+				if gw, err = git.NewGitWorktreeFromStorage(gw.GetRepoPath(), home, i.Title, branch, "", false, false); err != nil {
 					return fmt.Errorf("cannot adopt the worktree at %s: %w", home, err)
 				}
-				i.bindAdoptedWorktree(gw, current)
+				i.bindAdoptedWorktree(gw, branch)
 				return nil
 			}
 		}

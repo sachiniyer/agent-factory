@@ -139,13 +139,9 @@ func (s *remoteAgentServer) Provision(firstTimeSetup bool) error {
 		// how many other tabs the daemon's durable row records (W1.4, #6162).
 		req.SiblingTabs = s.inst.nonAgentTabCount()
 	}
-	var resp agentProvisionResp
-	err := s.rc.call("/v1/agent/provision", req, &resp)
+	err := s.rc.call("/v1/agent/provision", req, nil)
 	if err == nil {
 		s.idNative() // warm the feature advertisement (#5571 W4.5)
-		if s.restartAdoption && s.inst != nil {
-			s.inst.noteAdoptedBranch(resp.Branch)
-		}
 	}
 	return err
 }

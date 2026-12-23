@@ -173,10 +173,6 @@ func (hs *headlessServer) RestoreTabs(req agentLifecycleRequest, resp *agentOKRe
 // agentOKResponse is the acknowledgement for the no-return interface methods.
 type agentOKResponse struct {
 	OK bool `json:"ok"`
-	// Branch answers a restore Provision: the session's branch, under its new
-	// name when its agent renamed it (#8514). A branch the agent only checked
-	// out never becomes it.
-	Branch string `json:"branch,omitempty"`
 	// Conversation is the conversation a launch came up on (#5571 W7.2); the
 	// daemon records it as it does for a local session.
 	Conversation *session.AgentConversationData `json:"conversation,omitempty"`
@@ -197,9 +193,6 @@ func (hs *headlessServer) Provision(req agentLifecycleRequest, resp *agentOKResp
 		return err
 	}
 	resp.OK = true
-	if !req.FirstTimeSetup && hs.inst != nil {
-		resp.Branch = hs.inst.GetBranch()
-	}
 	return nil
 }
 

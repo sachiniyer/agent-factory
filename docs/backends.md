@@ -2329,18 +2329,12 @@ What the sandbox host needs, and what af does to it:
     placed it, even after its agent renamed, switched or detached the
     branch: git must register it there, its directory must be that
     registration's worktree, and its HEAD log must record it leaving the
-    session's branch. A rename of the session's branch (one or several,
-    recorded in that log) is followed: the row then shows the new name and
-    an archive pushes to it, unless the new name is the repository's
-    default branch (the one `origin/HEAD` names, or `main` or `master`
-    when it names none). A branch the agent only checked out (the
-    default branch, another PR's branch) never becomes the session's:
-    the row keeps its branch, as it does for a detached HEAD, and an
-    archive pushes HEAD there, so it never writes to a branch the session
-    does not own. A renamed branch is checked on origin before a later
-    replacement fetches it. Another worktree at that place, a missing one,
-    or one git cannot answer for is refused with the reason, and nothing
-    is rebuilt or deleted. When the surviving tmux session reattaches a
+    session's branch. The session keeps its recorded branch whatever the
+    agent did, as it does without a restart: the row shows it, and an
+    archive pushes HEAD to it, never to a branch the agent renamed or
+    checked out. Another worktree at that place, a missing one, or one git
+    cannot answer for is refused with the reason, and nothing is rebuilt
+    or deleted. When the surviving tmux session reattaches a
     live agent the agent is not re-run at all. When the tmux session is
     gone, a row that recorded no exact conversation id respawns the agent
     in that same workspace (re-running startup on a fresh conversation),

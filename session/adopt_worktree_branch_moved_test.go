@@ -1,9 +1,6 @@
 package session
 
 import (
-	"encoding/json"
-	"net/http"
-	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -53,21 +50,19 @@ func assertUntouched(t *testing.T, inst *Instance, path string, killed *bool) {
 var moveOffBranch = []struct {
 	name  string
 	moves [][]string
-	want  string // the session's branch after adoption
 }{
-	{"renamed with git branch -m", [][]string{{"branch", "-m", "af/restart-adopt", "af/restart-adopt-core"}}, "af/restart-adopt-core"},
-	{"renamed twice", [][]string{{"branch", "-m", "af/restart-adopt", "a"}, {"branch", "-m", "a", "b"}}, "b"},
-	{"renamed, switched away and back", [][]string{{"branch", "-m", "af/restart-adopt", "a"}, {"checkout", "-b", "c"}, {"checkout", "a"}}, "a"},
-	// A branch the agent only checked out is never the session's: an archive
-	// pushes HEAD to the session's branch, so following it would publish a
-	// snapshot commit onto someone else's branch (#8697 review).
-	{"switched with git checkout -b", [][]string{{"checkout", "-b", "other-branch"}}, "af/restart-adopt"},
-	{"renamed then switched", [][]string{{"branch", "-m", "af/restart-adopt", "renamed"}, {"checkout", "-b", "next"}}, "af/restart-adopt"},
-	{"on the default branch", [][]string{{"checkout", "main"}}, "af/restart-adopt"},
-	{"detached", [][]string{{"checkout", "--detach"}}, "af/restart-adopt"},
+	{"renamed with git branch -m", [][]string{{"branch", "-m", "af/restart-adopt", "af/restart-adopt-core"}}},
+	{"renamed twice", [][]string{{"branch", "-m", "af/restart-adopt", "a"}, {"branch", "-m", "a", "b"}}},
+	{"switched with git checkout -b", [][]string{{"checkout", "-b", "other-branch"}}},
+	{"renamed then switched", [][]string{{"branch", "-m", "af/restart-adopt", "renamed"}, {"checkout", "-b", "next"}}},
+	{"on the default branch", [][]string{{"checkout", "main"}}},
+	{"detached", [][]string{{"checkout", "--detach"}}},
 }
 
-func TestAdoptExistingWorktreeFollowsItsAgentOffTheRecordedBranch(t *testing.T) {
+// Whatever the agent did to the branch, the adopted worktree keeps the
+// session's recorded branch, as a session whose daemon never restarted does:
+// af owns that branch and no other (#8697 review).
+func TestAdoptExistingWorktreeKeepsTheRecordedBranchAfterItsAgentMovedOff(t *testing.T) {
 	for _, tc := range moveOffBranch {
 		t.Run(tc.name, func(t *testing.T) {
 			inst, gw, branch := hostedWorkspace(t)
@@ -82,8 +77,8 @@ func TestAdoptExistingWorktreeFollowsItsAgentOffTheRecordedBranch(t *testing.T) 
 			require.NoError(t, inst.adoptExistingWorktree())
 			require.NotNil(t, inst.gitWorktree)
 			assert.Equal(t, path, inst.gitWorktree.GetWorktreePath(), "adopted where the session's checkout was placed")
-			assert.Equal(t, tc.want, inst.Branch, "the row shows the session's branch")
-			assert.Equal(t, tc.want, inst.gitWorktree.GetBranchName(), "push and archive publish the session's branch")
+			assert.Equal(t, branch, inst.Branch, "the row keeps the session's branch")
+			assert.Equal(t, branch, inst.gitWorktree.GetBranchName(), "push and archive publish the session's branch")
 			assert.False(t, inst.gitWorktree.BranchCreatedByUs(), "a cleanup never deletes the agent's branch")
 			assert.False(t, *killed, "the surviving agent keeps running")
 			data, err := os.ReadFile(filepath.Join(path, "uncommitted.txt"))
@@ -92,32 +87,31 @@ func TestAdoptExistingWorktreeFollowsItsAgentOffTheRecordedBranch(t *testing.T) 
 			entries, _ := filepath.Glob(path + "-*")
 			assert.Empty(t, entries, "no second checkout was created")
 
-			// The next restart adopts it again on the same evidence: the
-			// restarted agent-server is launched with the recorded branch.
+			// The next restart adopts it again on the same evidence.
 			again := &Instance{Title: inst.Title, Path: inst.Path, branchName: branch, hostedRemotely: true}
 			require.NoError(t, again.InstallDurableRebuildTeardown(t.TempDir(), RebuildTeardownKey(inst.Path, inst.Title)))
 			require.NoError(t, again.adoptExistingWorktree())
 			require.NotNil(t, again.gitWorktree)
 			assert.Equal(t, path, again.gitWorktree.GetWorktreePath())
-			assert.Equal(t, tc.want, again.Branch)
+			assert.Equal(t, branch, again.Branch)
 		})
 	}
 }
 
 // The archive after such an adoption, through the real push to a local bare
-// origin: a branch the agent only checked out, or renamed the session's branch
-// onto when it is the default branch, stays exactly as origin has it, and the
-// work lands on the session's branch.
+// origin: whatever branch the agent checked out or renamed the session's onto,
+// every other branch on origin stays exactly as it was, no renamed name is
+// created there, and the work lands on the session's recorded branch.
 func TestArchiveAfterAdoptionNeverPushesToABranchTheAgentOnlyCheckedOut(t *testing.T) {
 	for _, tc := range []struct {
-		name       string
-		originHead string // the branch refs/remotes/origin/HEAD names; "" leaves it missing
-		move       []string
+		name string
+		move []string
 	}{
-		{"checked out the default branch", "", []string{"checkout", "main"}},
-		{"checked out another existing branch", "", []string{"checkout", "feature"}},
-		{"renamed onto main with git branch -M", "", []string{"branch", "-M", "main"}},
-		{"renamed onto the branch origin/HEAD names", "feature", []string{"branch", "-M", "feature"}},
+		{"checked out the default branch", []string{"checkout", "main"}},
+		{"checked out another existing branch", []string{"checkout", "feature"}},
+		{"renamed onto a new name", []string{"branch", "-m", "af/restart-adopt-core"}},
+		{"renamed onto main", []string{"branch", "-M", "main"}},
+		{"renamed onto a name that exists on origin", []string{"branch", "-M", "feature"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			inst, gw, branch := hostedWorkspace(t)
@@ -127,10 +121,7 @@ func TestArchiveAfterAdoptionNeverPushesToABranchTheAgentOnlyCheckedOut(t *testi
 			gitOut(t, inst.Path, "remote", "add", "origin", origin)
 			gitOut(t, inst.Path, "branch", "feature", "main")
 			gitOut(t, inst.Path, "push", "-q", "origin", "main", "feature")
-			if tc.originHead != "" {
-				gitOut(t, inst.Path, "remote", "set-head", "origin", tc.originHead)
-			}
-			before := gitOut(t, origin, "for-each-ref", "refs/heads/main", "refs/heads/feature")
+			before := gitOut(t, origin, "for-each-ref", "refs/heads/")
 			gitOut(t, inst.Path, "checkout", "--detach")
 			gitOut(t, path, tc.move...)
 			require.NoError(t, os.WriteFile(filepath.Join(path, "wip.txt"), []byte("agent wip"), 0o644))
@@ -141,8 +132,14 @@ func TestArchiveAfterAdoptionNeverPushesToABranchTheAgentOnlyCheckedOut(t *testi
 			require.NoError(t, err)
 
 			assert.Equal(t, branch, pushed, "the archive records the session's branch")
-			assert.Equal(t, before, gitOut(t, origin, "for-each-ref", "refs/heads/main", "refs/heads/feature"),
-				"the branch the agent only checked out is untouched on origin")
+			var others []string
+			for _, ref := range strings.Split(strings.TrimSpace(gitOut(t, origin, "for-each-ref", "refs/heads/")), "\n") {
+				if !strings.HasSuffix(ref, "\trefs/heads/"+branch) {
+					others = append(others, ref)
+				}
+			}
+			assert.Equal(t, strings.TrimSpace(before), strings.Join(others, "\n"),
+				"every other branch on origin is untouched, and no renamed name was created")
 			assert.Equal(t, "agent wip", gitOut(t, origin, "show", branch+":wip.txt"), "the work is on the session's branch")
 		})
 	}
@@ -214,38 +211,4 @@ func TestAdoptExistingWorktreeRefusesWhatItCannotProveIsThisSessions(t *testing.
 		assert.True(t, os.IsNotExist(serr), "an absence proves nothing, so nothing is rebuilt")
 		gitOut(t, inst.Path, "rev-parse", "--verify", "refs/heads/"+branch)
 	})
-}
-
-// The daemon side: a restart adoption's Provision answer carries the branch
-// the worktree was adopted on, and the row records it as never seen pushed, so
-// a later replacement asks origin before fetching it. A row an older
-// agent-server answers (no branch) keeps the one it has.
-func TestRestartAdoptionRecordsTheBranchTheHostAdoptedOn(t *testing.T) {
-	for _, tc := range []struct {
-		name, answer, want string
-		unpushed           bool
-	}{
-		{"renamed branch", "af/x-core", "af/x-core", true},
-		{"same branch", "af/x", "af/x", false},
-		{"older agent-server", "", "af/x", false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				data := map[string]any{"ok": true}
-				if r.URL.Path == "/v1/agent/provision" && tc.answer != "" {
-					data["branch"] = tc.answer
-				}
-				_ = json.NewEncoder(w).Encode(map[string]any{"data": data})
-			}))
-			t.Cleanup(srv.Close)
-			rc, err := newRemoteAgentClient(AgentServerEndpoint{URL: srv.URL}, "x")
-			require.NoError(t, err)
-			inst := &Instance{Title: "x", Branch: "af/x"}
-
-			require.NoError(t, (&remoteAgentServer{rc: rc, inst: inst, restartAdoption: true}).Provision(false))
-			assert.Equal(t, tc.want, inst.GetBranch())
-			_, unverified := inst.restoreCheckpointLocked()
-			assert.Equal(t, tc.unpushed, unverified)
-		})
-	}
 }

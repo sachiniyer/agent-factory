@@ -352,22 +352,6 @@ func (i *Instance) markBranchPushed() {
 	}
 }
 
-// noteAdoptedBranch records the session's branch as a restarted agent-server
-// adopted it (#8514): its agent may have renamed it, and the row and its archive
-// follow the new name. af never saw that name pushed, so a replacement asks
-// origin before fetching it.
-func (i *Instance) noteAdoptedBranch(branch string) {
-	branch = strings.TrimSpace(branch)
-	i.mu.Lock()
-	defer i.mu.Unlock()
-	if branch == "" || branch == i.Branch {
-		return
-	}
-	i.Branch = branch
-	i.branchUnpushed = true
-	i.touchLocked()
-}
-
 // branchOnOrigin answers whether origin holds refs/heads/<branch>: true when it
 // does, false only on a positive "origin lacks it", and an error for anything
 // else (no URL, unreachable, auth). A var so tests need no network.
