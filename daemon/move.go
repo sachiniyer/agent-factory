@@ -145,7 +145,7 @@ func (m *Manager) runBackendMove(req HandoffSessionRequest, target string, disca
 	switch outcome {
 	case move.Moved:
 		resp.Workspace, resp.LeftBehind, resp.HeadSHA = st.workspace, st.leftBehind, st.headSHA
-		if derr := m.deliverMoveBrief(st); derr != nil {
+		if derr := deliverMoveBrief(m, st); derr != nil {
 			runErr = errors.Join(runErr, derr)
 		}
 		m.info().Printf("move: session %q moved %s → %s (left behind: %s)", title, backendName(from), target, st.leftBehind)
@@ -264,10 +264,12 @@ func moveBlockingTabs(instance *session.Instance) []string {
 	return names
 }
 
-// deliverMoveBrief delivers the brief the committed move recorded as the
+// deliverMoveBrief (a var for tests) delivers the brief the committed move recorded as the
 // session's pending mission, through the handoff's own delivery: the fence it
 // settles, and ResumePendingHandoffs if the daemon dies before it lands.
-func (m *Manager) deliverMoveBrief(st *hookMoveSteps) error {
+var deliverMoveBrief = (*Manager).deliverMoveBriefNow
+
+func (m *Manager) deliverMoveBriefNow(st *hookMoveSteps) error {
 	dst := st.current()
 	if dst.PendingHandoffMission() == "" {
 		return nil

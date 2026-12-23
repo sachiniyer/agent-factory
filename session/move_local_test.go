@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -155,4 +156,72 @@ func TestMoveBackSourceRow(t *testing.T) {
 	require.Equal(t, cleanup, src.RuntimeCleanup)
 	require.Empty(t, src.Worktree.WorktreePath, "the local worktree is the destination's, not the sandbox's")
 	require.False(t, (&Instance{move: rec}).MoveOwnsDestination(), "the sandbox is the source here")
+}
+
+// #8656 (review of 5a, P1): a rollback after the local agent started stops it —
+// by the tmux name the record holds, so a restart can too — and only a
+// confirmed exit lets the rollback remove anything; the sandbox's agent is
+// relaunched next, and two must never run. An unconfirmed stop holds the move.
+func TestReapDestinationStopsTheLocalAgentFirst(t *testing.T) {
+	local, snap := moveBackFixture(t)
+	tip, err := PrepareLocalMoveBranch(local, "id1", snap)
+	require.NoError(t, err)
+	require.NoError(t, ApplyLocalMoveBranch(local, tip))
+	gw, data, err := (&Instance{Title: "back", Path: local}).LocalMoveWorktree("feat")
+	require.NoError(t, err)
+	_, err = SetupLocalMoveWorktree(gw, snap)
+	require.NoError(t, err)
+	rec := &MoveRecord{Program: "claude", Branch: tip,
+		Destination: MoveEndpoint{BackendType: "local", Worktree: &data, TmuxName: "af_back"}}
+
+	var order []string
+	restore := SetMoveLocalAgentStopForTest(func(_, name string) error {
+		order = append(order, "stop "+name)
+		return fmt.Errorf("the pane did not exit")
+	})
+	err = rec.ReapDestination(context.Background(), "back")
+	restore()
+	require.ErrorContains(t, err, "could not be confirmed stopped")
+	require.DirExists(t, data.WorktreePath, "nothing is removed while the agent may run")
+	require.Equal(t, snap.Head, gitIn(t, local, "rev-parse", "feat"))
+
+	defer SetMoveLocalAgentStopForTest(func(_, name string) error { order = append(order, "stop "+name); return nil })()
+	require.NoError(t, rec.ReapDestination(context.Background(), "back"))
+	require.Equal(t, []string{"stop af_back", "stop af_back"}, order)
+	require.NoDirExists(t, data.WorktreePath)
+}
+
+// Only the worktree the move made is removed: a path git does not list as this
+// repository's worktree on the move's branch is left as it is.
+func TestReapDestinationLeavesAWorktreeItDidNotMake(t *testing.T) {
+	local, _ := moveBackFixture(t)
+	other := filepath.Join(t.TempDir(), "someone-elses")
+	require.NoError(t, os.MkdirAll(other, 0o755))
+	writeFile(t, other, "keep.txt", "mine")
+	rec := &MoveRecord{Destination: MoveEndpoint{BackendType: "local",
+		Worktree: &GitWorktreeData{RepoPath: local, WorktreePath: other, BranchName: "feat"}}}
+	require.NoError(t, rec.ReapDestination(context.Background(), "back"))
+	require.FileExists(t, filepath.Join(other, "keep.txt"))
+}
+
+func TestLocalMoveBranchOnlyAheadIsNotDiverged(t *testing.T) {
+	local, snap := moveBackFixture(t)
+	gitIn(t, local, "fetch", "-q", snap.BundlePath, "refs/heads/feat:refs/heads/feat")
+	gitIn(t, local, "checkout", "-q", "feat")
+	writeFile(t, local, "more.txt", "x")
+	gitIn(t, local, "add", "-A")
+	gitIn(t, local, "commit", "-q", "-m", "local only")
+	gitIn(t, local, "checkout", "-q", "main")
+	_, err := PrepareLocalMoveBranch(local, "id1", snap)
+	require.ErrorContains(t, err, "has commits the sandbox's")
+	require.NotContains(t, err.Error(), "diverged")
+}
+
+func TestMoveSafeList(t *testing.T) {
+	require.Equal(t, "a, b[2J", MoveSafeList([]string{"a", "b\x1b[2J"}), "the escape is stripped; what is left prints as text")
+	many := make([]string, 53)
+	for i := range many {
+		many[i] = "x"
+	}
+	require.True(t, strings.HasSuffix(MoveSafeList(many), "and 3 more"))
 }

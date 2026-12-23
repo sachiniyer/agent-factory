@@ -4,10 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"slices"
 	"strings"
 
 	"github.com/sachiniyer/agent-factory/internal/printsafety"
+	"github.com/sachiniyer/agent-factory/log"
 	"github.com/sachiniyer/agent-factory/move"
 	"github.com/sachiniyer/agent-factory/session/git"
 	"github.com/sachiniyer/agent-factory/session/tmux"
@@ -55,6 +57,9 @@ func PrepareLocalMoveBranch(repo, key string, snap *move.Snapshot) (*MoveBranchT
 	before, _ := move.Git(repo, "rev-parse", "--verify", "--quiet", branchRef+"^{commit}")
 	if before != "" && before != snap.Head {
 		if _, err := move.Git(repo, "merge-base", "--is-ancestor", before, snap.Head); err != nil {
+			if _, ahead := move.Git(repo, "merge-base", "--is-ancestor", snap.Head, before); ahead == nil {
+				return nil, fmt.Errorf("the local branch %s (at %.12s) has commits the sandbox's (at %.12s) lacks; merge them into the sandbox's branch, or move the local branch back to %.12s, then move again", snap.Branch, before, snap.Head, snap.Head)
+			}
 			return nil, fmt.Errorf("the local branch %s (at %.12s) and the sandbox's (at %.12s) have diverged; merge one into the other — or push the sandbox's and pull — then move again", snap.Branch, before, snap.Head)
 		}
 	}
@@ -151,6 +156,13 @@ func (r *MoveRecord) ReapDestination(ctx context.Context, title string) error {
 	if r.Destination.BackendType != "local" {
 		return ReapMoveDestination(ctx, title, r.Destination)
 	}
+	// The local agent goes first, and only a confirmed exit lets the rollback
+	// go on: the sandbox's agent is relaunched next, and two must never run.
+	if name := r.Destination.TmuxName; name != "" {
+		if err := stopMoveLocalAgent(title, name, r.Program); err != nil {
+			return fmt.Errorf("the local agent the move started could not be confirmed stopped: %w", err)
+		}
+	}
 	if err := removeMoveWorktree(title, r.Destination.Worktree); err != nil {
 		return err
 	}
@@ -166,12 +178,53 @@ func removeMoveWorktree(title string, w *GitWorktreeData) error {
 	if w == nil {
 		return nil
 	}
+	// Only the worktree the move made: git must list that path, on the move's
+	// branch, as this repository's worktree. Anything else is left alone.
+	if listed, _ := worktreeWithBranch(w.RepoPath, "refs/heads/"+w.BranchName); !samePath(listed, w.WorktreePath) {
+		log.WarningLog.Printf("move: %q is not this repository's worktree on %s (git lists %q), so it is left as it is", w.WorktreePath, w.BranchName, listed)
+		return nil
+	}
 	gw, err := git.NewGitWorktreeFromStorage(w.RepoPath, w.WorktreePath, title, w.BranchName, w.BaseCommitSHA, false, false)
 	if err != nil {
 		return err
 	}
 	_, err = gw.Cleanup()
 	return err
+}
+
+func samePath(a, b string) bool {
+	if a == "" || b == "" {
+		return false
+	}
+	if a == b {
+		return true
+	}
+	ra, erra := filepath.EvalSymlinks(a)
+	rb, errb := filepath.EvalSymlinks(b)
+	return erra == nil && errb == nil && ra == rb
+}
+
+// stopMoveLocalAgent stops the local agent a move back started, by the tmux
+// name the record holds, so it works after a restart too; a session that is
+// gone needs no stop. A var for tests.
+var stopMoveLocalAgent = func(title, tmuxName, program string) error {
+	ts := restoreTmuxSession(tmuxName, program)
+	if !ts.ExistsOrUnknown() {
+		return nil
+	}
+	return confirmAgentStopped(title, ts, true)
+}
+
+// SetMoveLocalAgentStopForTest replaces how a rollback stops the local agent.
+func SetMoveLocalAgentStopForTest(fn func(title, tmuxName string) error) func() {
+	prev := stopMoveLocalAgent
+	stopMoveLocalAgent = func(title, name, _ string) error { return fn(title, name) }
+	return func() { stopMoveLocalAgent = prev }
+}
+
+// LocalTmuxName is the tmux session a local session titled title gets.
+func LocalTmuxName(title, program string) string {
+	return tmux.NewTmuxSession(title, program).SanitizedName()
 }
 
 // MoveLocalData is the row in a local destination's shape: the worktree the
@@ -185,7 +238,7 @@ func MoveLocalData(src InstanceData, w GitWorktreeData, rec *MoveRecord) Instanc
 	d.RuntimeCleanup = nil
 	d.AgentConversation = nil
 	d.RuntimeProgram, d.RuntimePID, d.RuntimeStartID = "", 0, 0
-	d.TmuxName = tmux.NewTmuxSession(src.Title, d.Program).SanitizedName()
+	d.TmuxName = LocalTmuxName(src.Title, d.Program)
 	d.Tabs = moveTabs(src.Tabs, d.TmuxName, nil)
 	d.Move = cloneMoveRecord(rec)
 	return d
@@ -240,10 +293,24 @@ const moveBackIgnoredCap = 50
 // other branches (they do not move, and the sandbox is deleted), and ignored
 // files unless discarding them was asked for — and then only the ones admitted:
 // an entry that appeared since is refused too.
+// MoveSafeList renders a list the sandbox chose for a terminal, a log or a
+// reply: each entry stripped of what must not reach a terminal (printsafety),
+// at most moveBackIgnoredCap of them, then how many more.
+func MoveSafeList(items []string) string {
+	shown := make([]string, 0, min(len(items), moveBackIgnoredCap)+1)
+	for _, p := range items[:min(len(items), moveBackIgnoredCap)] {
+		shown = append(shown, printsafety.Field(p))
+	}
+	if more := len(items) - moveBackIgnoredCap; more > 0 {
+		shown = append(shown, fmt.Sprintf("and %d more", more))
+	}
+	return strings.Join(shown, ", ")
+}
+
 func MoveBackRefusal(f WorkspaceFacts, discard bool, admitted *WorkspaceFacts) error {
 	var why []string
 	if len(f.Unverified) > 0 {
-		why = append(why, fmt.Sprintf("af could not measure %s in the sandbox, so it cannot say what the move would leave behind", strings.Join(f.Unverified, ", ")))
+		why = append(why, fmt.Sprintf("af could not measure %s in the sandbox, so it cannot say what the move would leave behind", MoveSafeList(f.Unverified)))
 	}
 	if !f.Exists {
 		why = append(why, "the sandbox's workspace is gone")
@@ -259,18 +326,11 @@ func MoveBackRefusal(f WorkspaceFacts, discard bool, admitted *WorkspaceFacts) e
 		lost = slices.DeleteFunc(slices.Clone(f.Ignored), func(p string) bool { return slices.Contains(admitted.Ignored, p) })
 	}
 	if len(lost) > 0 && (!discard || admitted != nil) {
-		shown := make([]string, 0, min(len(lost), moveBackIgnoredCap))
-		for _, p := range lost[:min(len(lost), moveBackIgnoredCap)] {
-			shown = append(shown, printsafety.Field(p))
-		}
-		if more := len(lost) - len(shown); more > 0 {
-			shown = append(shown, fmt.Sprintf("and %d more", more))
-		}
 		what := "ignored files would be lost with the sandbox"
 		if discard {
 			what = "ignored files appeared after admission"
 		}
-		why = append(why, fmt.Sprintf("%s: %s; copy them out, or pass --discard-ignored", what, strings.Join(shown, ", ")))
+		why = append(why, fmt.Sprintf("%s: %s; copy them out, or pass --discard-ignored", what, MoveSafeList(lost)))
 	}
 	if len(why) == 0 {
 		return nil

@@ -3,7 +3,6 @@ package daemon
 import (
 	"context"
 	"fmt"
-	"strings"
 	"time"
 
 	"github.com/sachiniyer/agent-factory/move"
@@ -110,7 +109,12 @@ func (st *toLocalSteps) VerifyDestination(context.Context, move.Session, move.Ho
 // agent starts.
 func (st *toLocalSteps) becomeLocal() error {
 	st.rec.Phase = move.PhaseStarting
-	data := session.MoveLocalData(st.source.ToInstanceData(), *st.rec.Destination.Worktree, st.rec)
+	// The local agent's tmux name is on disk before the agent can exist, so a
+	// rollback — after a restart too — can stop it before relaunching the
+	// sandbox's (session.MoveRecord.ReapDestination).
+	src := st.source.ToInstanceData()
+	st.rec.Destination.TmuxName = session.MoveLocalData(src, *st.rec.Destination.Worktree, nil).TmuxName
+	data := session.MoveLocalData(src, *st.rec.Destination.Worktree, st.rec)
 	dest, err := fromInstanceDataForRefresh(data, loadRestoreContext(st.repoID, nil))
 	if err != nil {
 		return fmt.Errorf("building the local session's row: %w", err)
@@ -135,10 +139,16 @@ func (st *toLocalSteps) StartAgent(context.Context, move.Session, move.Host) err
 	brief := st.dest.BuildMissionBrief(agent, st.brief, session.HandoffReasonManual)
 	brief.From, brief.CrossAgent = agent+" in this session's sandbox", true
 	st.mission = brief.Render()
-	if err := st.dest.ResumeAgentAfterMove(); err != nil {
+	return startLocalMoveAgent(st.dest)
+}
+
+// startLocalMoveAgent starts the local agent fresh in the new worktree and
+// confirms it runs. A var for tests.
+var startLocalMoveAgent = func(dest *session.Instance) error {
+	if err := dest.ResumeAgentAfterMove(); err != nil {
 		return err
 	}
-	if alive, err := st.dest.AgentServer().Alive(); err != nil || !alive {
+	if alive, err := dest.AgentServer().Alive(); err != nil || !alive {
 		return fmt.Errorf("cannot confirm the local agent started: %v", err)
 	}
 	return nil
@@ -151,6 +161,6 @@ func (st *toLocalSteps) ReleaseSource(ctx context.Context, s move.Session) error
 	if err := st.source.TeardownRemoteForMove(); err != nil {
 		return fmt.Errorf("moved to local, but tearing the sandbox down failed (it is retried at the next daemon start): %w", err)
 	}
-	st.leftBehind = strings.Join(st.admitted.Ignored, ", ")
+	st.leftBehind = session.MoveSafeList(st.admitted.Ignored)
 	return nil
 }
