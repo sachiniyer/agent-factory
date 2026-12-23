@@ -8478,21 +8478,29 @@ function toast(message) {
   document.body.appendChild(hint);
   setTimeout(() => hint.remove(), 2500);
 }
-var LABELS = { idle: "", starting: "Starting\u2026", listening: "Listening", finishing: "Finishing\u2026" };
+var LABELS = { idle: "Voice", starting: "Starting\u2026", listening: "Listening", finishing: "Finishing\u2026" };
 function voiceButton(className, target) {
   const voice = voiceInput();
   const button = document.createElement("button");
   button.type = "button";
   button.className = className;
-  button.setAttribute("aria-label", "Voice input");
-  const label = document.createElement("span");
-  button.append(icon("mic"), label);
+  const words = document.createElement("span");
+  words.className = "af-voice-words";
+  const word = /* @__PURE__ */ new Map();
+  for (const state of Object.keys(LABELS)) {
+    const span = document.createElement("span");
+    span.textContent = LABELS[state];
+    word.set(state, span);
+    words.append(span);
+  }
+  button.append(icon("mic"), words);
   const paint = () => {
     const t = target();
     const state = voice.state(t);
     const why = t ? voice.unavailable() : VOICE_NO_TERMINAL;
+    for (const [s, span] of word) span.setAttribute("data-current", String(s === state));
+    button.setAttribute("aria-label", state === "idle" ? "Voice input" : `Voice input \u2014 ${LABELS[state]}`);
     button.setAttribute("aria-disabled", String(!t));
-    label.textContent = LABELS[state];
     button.setAttribute("data-state", state);
     button.setAttribute("aria-pressed", String(state !== "idle"));
     if (why) button.setAttribute("aria-description", why);
@@ -8710,7 +8718,7 @@ function terminalChrome(opts) {
   menu.panel.append(placement, tabUnavailable, copy, handoff, proposal, deliver, actions2, closePane);
   const attention = attentionChip(opts.clearAttention);
   const voice = voiceButton("af-ghost af-term-action af-term-voice", () => opts.voiceTarget?.() ?? null);
-  const head = h("div", { class: "af-term-head" }, titleBox, tabs, newTabs, attention.el, voice.button, fontDecrease, fontIncrease, retry, menu.el);
+  const head = h("div", { class: "af-term-head" }, titleBox, tabs, newTabs, attention.el, fontDecrease, fontIncrease, retry, menu.el);
   return {
     head,
     title,
@@ -8732,6 +8740,7 @@ function terminalChrome(opts) {
     menu,
     dispose: () => {
       voice.dispose();
+      voice.button.parentNode?.removeChild(voice.button);
       menu.dispose();
     }
   };
@@ -21962,6 +21971,7 @@ var AppShell = class {
     this.attachTabOverflow(tabBar);
     const head = chrome.head;
     head.insertBefore(this.connNotice, chrome.attention.el);
+    this.header.insertBefore(chrome.voice, this.appControls.el);
     const warningText = sessionWarningText(selected);
     const archiveWarning = h("div", { class: "af-archive-warning", role: "status" }, warningText);
     archiveWarning.hidden = warningText === "";

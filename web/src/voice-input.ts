@@ -394,25 +394,36 @@ function toast(message: string): void {
   setTimeout(() => hint.remove(), 2500);
 }
 
-const LABELS: Record<VoiceState, string> = { idle: "", starting: "Starting…", listening: "Listening", finishing: "Finishing…" };
+const LABELS: Record<VoiceState, string> = { idle: "Voice", starting: "Starting…", listening: "Listening", finishing: "Finishing…" };
 
 /** The toggle, bound to whichever terminal `target()` names when pressed: a
- *  microphone, and a static word while it is busy. With no terminal shown it
- *  is aria-disabled, not disabled, so it stays reachable and a click says why. */
+ *  microphone and a static word. Every word sits in one grid cell, only the
+ *  current one visible, so the button is as wide as the longest in every
+ *  state and never moves its neighbours; the phone shows the microphone alone.
+ *  With no terminal shown it is aria-disabled, not disabled, so it stays
+ *  reachable and a click says why. */
 export function voiceButton(className: string, target: () => VoiceTarget | null): { button: HTMLButtonElement; dispose(): void } {
   const voice = voiceInput();
   const button = document.createElement("button");
   button.type = "button";
   button.className = className;
-  button.setAttribute("aria-label", "Voice input");
-  const label = document.createElement("span");
-  button.append(icon("mic"), label);
+  const words = document.createElement("span");
+  words.className = "af-voice-words";
+  const word = new Map<VoiceState, HTMLElement>();
+  for (const state of Object.keys(LABELS) as VoiceState[]) {
+    const span = document.createElement("span");
+    span.textContent = LABELS[state];
+    word.set(state, span);
+    words.append(span);
+  }
+  button.append(icon("mic"), words);
   const paint = (): void => {
     const t = target();
     const state = voice.state(t);
     const why = t ? voice.unavailable() : VOICE_NO_TERMINAL;
+    for (const [s, span] of word) span.setAttribute("data-current", String(s === state));
+    button.setAttribute("aria-label", state === "idle" ? "Voice input" : `Voice input — ${LABELS[state]}`);
     button.setAttribute("aria-disabled", String(!t));
-    label.textContent = LABELS[state];
     button.setAttribute("data-state", state);
     button.setAttribute("aria-pressed", String(state !== "idle"));
     if (why) button.setAttribute("aria-description", why);

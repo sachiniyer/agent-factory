@@ -236,12 +236,13 @@ export function terminalChrome(opts: { title: string; placement?: { detail: stri
   closePane.hidden = true;
   menu.panel.append(placement, tabUnavailable, copy, handoff, proposal, deliver, actions, closePane);
   const attention = attentionChip(opts.clearAttention);
-  // Voice input (#8736) targets the focused pane's terminal. It sits beside the
-  // attention chip, so the phone composition carries it into the app bar too.
+  // Voice input (#8736) targets the focused pane's terminal. The shell mounts it
+  // in the app bar, never this row: the tab strip is the row's only flexible
+  // item, so any button here would come out of the tabs.
   const voice = voiceButton("af-ghost af-term-action af-term-voice", () => opts.voiceTarget?.() ?? null);
-  const head = h("div", { class: "af-term-head" }, titleBox, tabs, newTabs, attention.el, voice.button, fontDecrease, fontIncrease, retry, menu.el);
+  const head = h("div", { class: "af-term-head" }, titleBox, tabs, newTabs, attention.el, fontDecrease, fontIncrease, retry, menu.el);
   return { head, title, placement, tabs, attention, voice: voice.button, retry, deliver, handoff, proposal, closePane, actions, newTabs, newTerminal, newVSCode, docsShortcuts, tabUnavailable, menu,
-    dispose: () => { voice.dispose(); menu.dispose(); } };
+    dispose: () => { voice.dispose(); voice.button.parentNode?.removeChild(voice.button); menu.dispose(); } };
 }
 
 /** The agent's open request for the user. Only the × clears it, so looking at the

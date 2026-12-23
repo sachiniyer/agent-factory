@@ -33,7 +33,7 @@ function fakeSpeech(mode: Mode): void {
       this.onresult?.({ resultIndex: results.length - 1, results });
     }
     // The last word arrives after the click: stop() still delivers it.
-    stop(): void { setTimeout(() => { this.say("last word"); this.onend?.(null); }, 30); }
+    stop(): void { setTimeout(() => { this.say("last word"); this.onend?.(null); }, Number(w.__voiceStopDelay ?? 30)); }
     abort(): void { /* drops everything */ }
   }
   w.webkitSpeechRecognition = FakeRecognition;
@@ -76,7 +76,7 @@ for (const dark of [false, true]) {
     try {
       await mic.click();
       await page.getByRole("dialog", { name: "Voice input" }).getByRole("button", { name: "Continue" }).click();
-      await expect(mic).toHaveText("Listening");
+      await expect(mic).toHaveAttribute("aria-label", "Voice input — Listening");
       await expect(page.locator(".af-pane-host .xterm-helper-textarea").first(), "Enter must send after a click").toBeFocused();
       const before = stream().length;
       await say(page, "hello\r\nworld");
@@ -121,7 +121,7 @@ for (const dark of [false, true]) {
 
       // The key bar's Esc while listening.
       await mic.tap();
-      await expect(mic).toHaveText("Listening");
+      await expect(mic).toHaveAttribute("aria-label", "Voice input — Listening");
       await page.locator(".af-pane-host .xterm").first().tap();
       const bar = page.locator(".af-terminal-keybar:visible");
       await expect(bar).toBeVisible();
@@ -164,6 +164,35 @@ for (const mode of ["missing", "broken", "insecure"] as const) {
       await expect.poll(() => stream().slice(before)).toContain("make it so");
       expect(stream().slice(before).replace(/\x1b\[20[01]~/g, "")).not.toMatch(/[\x00-\x1f\x7f]/);
       await expect(page.locator(".af-pane-host .xterm-helper-textarea").first()).toBeFocused();
+    } finally {
+      await done();
+    }
+  });
+}
+
+// The button never moves its neighbours: the same box at rest, starting,
+// listening and finishing, on a desktop and at 320px. Its words share one
+// grid cell, and the phone shows the microphone alone.
+for (const phone of [false, true]) {
+  test(`#8736 the voice button keeps one width in every state (${phone ? "phone 320px" : "desktop"})`, async ({ browser, request }) => {
+    const { page, mic, done } = await setup(browser, request, "works", { phone, dark: false });
+    try {
+      const size = async () => { const b = (await mic.boundingBox())!; return [Math.round(b.width * 10) / 10, Math.round(b.height * 10) / 10]; };
+      const rest = await size();
+      await mic.click();
+      const notice = page.getByRole("dialog", { name: "Voice input" });
+      await expect(notice).toBeVisible();
+      await expect(mic).toHaveAttribute("data-state", "starting");
+      expect(await size(), "starting").toEqual(rest);
+      await notice.getByRole("button", { name: "Continue" }).click();
+      await expect(mic).toHaveAttribute("data-state", "listening");
+      expect(await size(), "listening").toEqual(rest);
+      await page.evaluate(() => { (window as unknown as Record<string, unknown>).__voiceStopDelay = 2000; });
+      await mic.click();
+      await expect(mic).toHaveAttribute("data-state", "finishing");
+      expect(await size(), "finishing").toEqual(rest);
+      await expect(mic).toHaveAttribute("data-state", "idle", { timeout: 5000 });
+      expect(await size(), "back at rest").toEqual(rest);
     } finally {
       await done();
     }

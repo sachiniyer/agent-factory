@@ -2750,6 +2750,9 @@ export class AppShell {
 
     const head = chrome.head;
     head.insertBefore(this.connNotice, chrome.attention.el);
+    // Voice input lives in the app bar beside Keys (#8736); the phone
+    // composition below moves it beside the attention chip.
+    this.header.insertBefore(chrome.voice, this.appControls.el);
     const warningText = sessionWarningText(selected);
     const archiveWarning = h("div", { class: "af-archive-warning", role: "status" }, warningText);
     archiveWarning.hidden = warningText === "";

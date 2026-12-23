@@ -137,8 +137,9 @@ attached to this daemon.
 ![Session-first phone terminal](assets/design/3981/after-phone-session-390.png)
 
 **Voice input.** The microphone button types what you say into the session: in
-the terminal header on a desktop, and beside the attention chip in the phone's
-top row. Tap it, allow the microphone, and speak; it reads **Listening** until you
+the top bar beside **Keys** on a desktop, and beside the attention chip in the
+phone's top row (hidden there while **Reconnecting…** shows, and on a phone
+screen without a terminal). Tap it, allow the microphone, and speak; it reads **Listening** until you
 tap it again, press Esc, or switch session or tab. The words land in the
 session's input through the same path as **Paste** and are never submitted:
 newlines and control characters become spaces, and you press Enter yourself. A
