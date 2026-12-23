@@ -43,7 +43,8 @@ func TestHaltedRowIsDeliveredAtOnceAndOnce(t *testing.T) {
 	pending := map[string]*reportPending{}
 	manager.queueReportJob(pending, handoffReportJob{spec: "observer", key: inst.ID, rows: []handoff.EventRow{halt}})
 	require.Len(t, rec.snapshot(), 1, "the halt is delivered on arrival")
-	require.Empty(t, pending)
+	require.Empty(t, pending[inst.ID].rows, "only its sent signature stays")
+	require.Contains(t, pending[inst.ID].sent, handoff.ReportSignature(halt))
 
 	halt.TS = now.Add(30 * time.Minute) // the engine's reannouncement
 	manager.queueReportJob(pending, handoffReportJob{spec: "observer", key: inst.ID, rows: []handoff.EventRow{halt}})
