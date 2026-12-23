@@ -62,7 +62,12 @@ func TestHandoffBackendOnAnOlderDaemonSaysToUpgradeAndRestart(t *testing.T) {
 // a line saying the move started and what it waits for.
 func TestHandoffBackendOutput(t *testing.T) {
 	withBackendHandoff(t, "", "", "hook", func(req daemon.HandoffSessionRequest) (daemon.HandoffSessionResponse, error) {
-		require.Equal(t, daemon.HandoffSessionRequest{Title: "worker", Backend: "hook", Brief: "finish the tests"}, req)
+		// RepoID comes from the directory the test runs in, so it is not compared.
+		require.Equal(t, "worker", req.Title)
+		require.Equal(t, "hook", req.Backend)
+		require.Equal(t, "finish the tests", req.Brief)
+		require.Empty(t, req.To)
+		require.Empty(t, req.Account)
 		return daemon.HandoffSessionResponse{OK: true, From: "claude", To: "claude", HeadSHA: "abc123",
 			FromBackend: "local", ToBackend: "hook", Workspace: "/work/worker", LeftBehind: "/wt/.af-moved/worker-1"}, nil
 	})
