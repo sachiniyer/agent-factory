@@ -8,7 +8,7 @@ import (
 	"github.com/sachiniyer/agent-factory/session/tmux"
 )
 
-// The codex reset parser (parseCodexReset) was once an unbounded scan of the
+// The codex reset parser (codexResetParse) was once an unbounded scan of the
 // whole pane tail with absolute "try again at" tried before relative "try
 // again in". That let any post-banner prose — an agent reply, a user draft, a
 // composer draft — that happened to contain a "try again at/in <time>" phrase

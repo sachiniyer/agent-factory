@@ -11,7 +11,7 @@ import (
 // This file holds the Codex reset-time parser's banner-row bound: the codex
 // analogue of joinBannerRows (Claude's continuation-indent rejoin). It is split
 // from limit.go to keep that file under the file-length ceiling (#1145); the
-// parser itself (parseCodexReset) stays in limit.go beside its regexes and the
+// parser itself (codexResetParse) stays in limit.go beside its regexes and the
 // shared reset-time helpers, and calls codexBannerMessage to bound its scan.
 
 // codexBannerMessage rejoins the banner's own message rows from a captured

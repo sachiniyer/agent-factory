@@ -98,3 +98,54 @@ func TestClaudeLimitSiblingsShareDateParse(t *testing.T) {
 		}
 	}
 }
+
+// TestClaudeTimeOnlyResetWindowByBannerKind pins #8634's time-only case.
+// Claude prints a bare clock time for any wall less than a day from its
+// reset, so a weekly (or other non-5-hour) banner read after that clock time
+// names tomorrow's occurrence: "resets 7am" printed at 10am is a wall 21
+// hours away. The 5-hour bound #8546 gave nextTimeOfDay resolved it to
+// today's 7am, already spent, so the row parked on an expired claim and the
+// sweep resumed it at once into the dead quota. Only kinds known to be long
+// get the day; the 5-hour and session banners, the classic and native forms
+// that name no kind, and any unknown kind keep that bound.
+func TestClaudeTimeOnlyResetWindowByBannerKind(t *testing.T) {
+	la := laLoc(t)
+	tenAM := time.Date(2026, 12, 23, 10, 0, 0, 0, la)
+	today7 := time.Date(2026, 12, 23, 7, 0, 0, 0, la)
+	tomorrow7 := time.Date(2026, 12, 24, 7, 0, 0, 0, la)
+	cases := []struct {
+		name    string
+		content string
+		now     time.Time
+		want    time.Time
+	}{
+		{"weekly read after its clock time is tomorrow's wall",
+			"  ⎿  You've hit your weekly limit · resets 7am (America/Los_Angeles)\n", tenAM, tomorrow7},
+		{"Opus read after its clock time is tomorrow's wall",
+			"  ⎿  You've hit your Opus limit · resets 7am (America/Los_Angeles)\n", tenAM, tomorrow7},
+		{"weekly read before its clock time is today's wall",
+			"  ⎿  You've hit your weekly limit · resets 7am (America/Los_Angeles)\n",
+			time.Date(2026, 12, 23, 6, 0, 0, 0, la), today7},
+		{"5-hour read after its clock time keeps #8546's spent wall",
+			"  ⎿  You've hit your 5-hour limit · resets 7am (America/Los_Angeles)\n", tenAM, today7},
+		{"session limit is the short window and keeps the 5-hour bound",
+			"  ⎿  You've hit your session limit · resets 7am (America/Los_Angeles)\n", tenAM, today7},
+		{"an unknown kind keeps the 5-hour bound",
+			"  ⎿  You've hit your hourly-burst limit · resets 7am (America/Los_Angeles)\n", tenAM, today7},
+		{"Sonnet read after its clock time is tomorrow's wall",
+			"  ⎿  You've hit your Sonnet limit · resets 7am (America/Los_Angeles)\n", tenAM, tomorrow7},
+		{"classic banner names no kind and keeps the 5-hour bound",
+			"Claude usage limit reached. Your limit will reset at 7am (America/Los_Angeles)\n", tenAM, today7},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s := NewLimitDetector(nil).Sight(tc.content, tmux.ProgramClaude, tc.now)
+			if !s.Hit || !s.HasResetTime {
+				t.Fatalf("Sight = %+v, want a hit with a parsed reset", s)
+			}
+			if !s.ResetAt.Equal(tc.want) {
+				t.Errorf("ResetAt = %v, want %v", s.ResetAt.In(la), tc.want)
+			}
+		})
+	}
+}
