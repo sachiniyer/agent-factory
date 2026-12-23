@@ -318,7 +318,13 @@ not list. They fall into three groups:
   The question routes (`AskQuestion`, `GetQuestion`, `ListQuestions`,
   `AnswerQuestion`) follow the same rule: the bound session asks and answers as
   itself, so it can never answer a question to `human` (see
-  [Questions](#questions-af-ask)).
+  [Questions](#questions-af-ask)). Five proposal routes (`AttachProposal`,
+  `DetachProposal`, `ReadProposalDoc`, `PullProposalChanges`,
+  `CheckpointProposal`) are in that scope for an off-box session's working copy
+  of its proposal: the bound session attaches, reads only its attached
+  proposal, pulls and checkpoints as itself, in its own project, and gets no
+  daemon-host path back (see "Sandbox credential" in
+  `docs/dev/proposals/proposal-mode/api.md`).
 - **Non-RPC surfaces**, which speak something other than the envelope: the WebSocket
   planes `GET /v1/sessions/{id}/stream`, `GET /v1/sessions/{id}/stream-info` and
   `GET /v1/events`; the config-assistant trio on `/v1/config-assistant` and the
