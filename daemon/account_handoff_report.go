@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"errors"
+	"slices"
 	"sync"
 	"time"
 
@@ -134,28 +135,33 @@ func (m *Manager) flushHandoffRecipient(pending map[string]*reportPending, key s
 	if len(rows) > 0 && !force && nowFunc().Before(entry.nextAttempt) {
 		return // held backoff — no resolve+restore yet
 	}
-	if len(rows) > 0 {
-		rows = m.reportRowsStillAddressed(key, rows)
-	}
 	if len(rows) == 0 {
 		m.retireReports(pending, key, entry)
 		return
 	}
 	digest := make([]handoff.EventRow, len(rows))
+	var specs []string
 	for i, q := range rows {
 		digest[i] = q.row
+		if !slices.Contains(specs, q.spec) {
+			specs = append(specs, q.spec)
+		}
 	}
-	if m.deliverHandoffReport(rows[0].spec, key, handoff.ReportDigest(digest)) == reportHeld {
+	switch m.deliverHandoffReport(specs, key, handoff.ReportDigest(digest)) {
+	case reportHeld:
 		entry.rows = rows
 		m.noteReportHeld(key, entry)
 		return
-	}
-	for _, q := range rows {
-		if handoff.ImmediateReport(q.row) {
-			if entry.sent == nil {
-				entry.sent = map[string]time.Time{}
+	case reportSent, reportUnconfirmed:
+		// Only a report that may have reached the recipient counts as sent; a
+		// dropped one is queued again by the engine's reannouncement.
+		for _, q := range rows {
+			if handoff.ImmediateReport(q.row) {
+				if entry.sent == nil {
+					entry.sent = map[string]time.Time{}
+				}
+				entry.sent[handoff.ReportSignature(q.row)] = nowFunc()
 			}
-			entry.sent[handoff.ReportSignature(q.row)] = nowFunc()
 		}
 	}
 	m.retireReports(pending, key, entry)
@@ -176,29 +182,6 @@ func (m *Manager) retireReports(pending map[string]*reportPending, key string, e
 		return
 	}
 	pending[key] = &reportPending{sent: entry.sent}
-}
-
-// reportRowsStillAddressed keeps the rows whose spec still resolves uniquely
-// to recipient key at send time (#6818 review).
-func (m *Manager) reportRowsStillAddressed(key string, rows []queuedReport) []queuedReport {
-	inputs := m.accountHandoffInputs()
-	addressed := map[string]bool{}
-	var out []queuedReport
-	for _, q := range rows {
-		ok, seen := addressed[q.spec]
-		if !seen {
-			resolved, found, _ := handoffengine.ResolveRecipient(q.spec, inputs)
-			ok = found && resolved.Key == key
-			addressed[q.spec] = ok
-			if !ok {
-				m.warn().Printf("account-handoff report_to %q no longer resolves uniquely to recipient %s — dropped", q.spec, key)
-			}
-		}
-		if ok {
-			out = append(out, q)
-		}
-	}
-	return out
 }
 
 // queueReportJob adds a tick's rows to the recipient's backlog; a new
@@ -333,12 +316,13 @@ func (m *Manager) liveReportRows(entry *reportPending) []queuedReport {
 			}
 			resolved[root] = cfg
 		}
+		// PR 7 must let a live policy's rows through here, with a test.
 		return cfg != nil && cfg.AccountHandoff.Mode == config.AccountHandoffModeShadow &&
 			cfg.AccountHandoff.ReportTo == spec
 	}
 	var out []queuedReport
 	for _, q := range entry.rows {
-		if q.row.SessionKey != handoffengine.MoverRowKey {
+		if q.row.Kind != handoff.EventHalted { // a halt row is the mover's, not one session's
 			if reportsTo(roots[q.row.SessionKey], q.spec) {
 				out = append(out, q)
 			}
@@ -377,17 +361,18 @@ func (m *Manager) enqueueHandoffReport(spec, key string, rows []handoff.EventRow
 // reports reportHeld so the worker waits for detach instead of retrying
 // into a different session. After the send, only a not-delivered verdict
 // holds; an ambiguous one reports reportUnconfirmed and is never resent.
-func (m *Manager) deliverHandoffReport(spec, key, text string) reportSendOutcome {
-	// The spec must still resolve uniquely to THIS recipient at send time
-	// (#6818 review): a same-titled session created while the digest sat
-	// held makes the spec ambiguous — engine ticks stop queuing on the
-	// next pass, and the queued rows retire here rather than ride a stale
-	// resolution to whichever session it would now guess. The walk feeds
-	// persisted title claims too, so a failed restore also vetoes.
-	resolved, found, _ := handoffengine.ResolveRecipient(spec, m.accountHandoffInputs())
-	if !found || resolved.Key != key {
-		m.warn().Printf("account-handoff report_to %q no longer resolves uniquely to recipient %s — dropped", spec, key)
-		return reportDropped
+func (m *Manager) deliverHandoffReport(specs []string, key, text string) reportSendOutcome {
+	// Every spec in the digest must still resolve uniquely to THIS recipient
+	// at send time (#6818 review): a same-titled session created while the
+	// digest sat held makes a spec ambiguous, and the rows retire here rather
+	// than ride a stale resolution. The walk feeds persisted title claims too,
+	// so a failed restore also vetoes.
+	inputs := m.accountHandoffInputs()
+	for _, spec := range specs {
+		if resolved, found, _ := handoffengine.ResolveRecipient(spec, inputs); !found || resolved.Key != key {
+			m.warn().Printf("account-handoff report_to %q no longer resolves uniquely to recipient %s — dropped", spec, key)
+			return reportDropped
+		}
 	}
 	m.mu.Lock()
 	var target *session.Instance

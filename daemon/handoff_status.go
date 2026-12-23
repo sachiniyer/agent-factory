@@ -179,15 +179,8 @@ func (s *controlServer) HandoffReset(req HandoffResetRequest, resp *HandoffReset
 			return err
 		}
 		resp.Changed = n > 0
-		path := printsafety.Field(req.Path)
-		switch {
-		case n == 0 && path != "":
-			resp.Summary = fmt.Sprintf("no quarantine was recorded for %q", path)
-		case n == 0:
-			resp.Summary = "no quarantine was recorded"
-		case path != "":
-			resp.Summary = fmt.Sprintf("cleared the quarantine of %q — its usage readings count as that account's own again", path)
-		default:
+		resp.Summary = "no quarantine was recorded"
+		if n > 0 {
 			resp.Summary = fmt.Sprintf("cleared %d quarantine %s — those usage readings count as their accounts' own again",
 				n, plural(n, "record", "records"))
 		}

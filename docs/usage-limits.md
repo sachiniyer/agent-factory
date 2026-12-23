@@ -1286,9 +1286,11 @@ mode = "shadow"
   use a fixed template of reason codes and parameters (never pane text) and
   batch into a digest at most once a minute. A `halted` or `move-failed`
   row doesn't wait: it goes out as soon as it arrives, through the same
-  guards, and each recipient gets one verdict once in 24 hours, so the
-  engine's half-hourly reannouncement of an unchanged halt doesn't repeat
-  it (a daemon restart forgets what was sent, so it may repeat once). Shadow
+  guards, once per recipient while the daemon runs (within 24 hours), so
+  the engine's half-hourly reannouncement of an unchanged halt doesn't
+  repeat it; a restart may repeat a standing halt. A report the recipient
+  couldn't take, for example because it is at its own limit, isn't counted
+  as sent, so the next reannouncement tries again. Shadow
   mode never sends either: it moves nothing, so it never fails a move or
   records a halt. When two projects' `report_to` name the same recipient, both
   projects' rows reach it in one digest. Delivery never delays a tick. By

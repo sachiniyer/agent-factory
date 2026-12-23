@@ -8,7 +8,6 @@ import (
 
 	"github.com/sachiniyer/agent-factory/config"
 	"github.com/sachiniyer/agent-factory/handoff"
-	"github.com/sachiniyer/agent-factory/internal/handoffengine"
 	"github.com/sachiniyer/agent-factory/internal/testguard"
 	"github.com/sachiniyer/agent-factory/session"
 )
@@ -34,7 +33,7 @@ func TestHaltedRowIsDeliveredAtOnceAndOnce(t *testing.T) {
 	t.Cleanup(func() { nowFunc = oldNow })
 
 	halt := handoff.EventRow{TS: now, Kind: handoff.EventHalted, ReasonCode: handoff.ReasonMoverHalted,
-		SessionKey: handoffengine.MoverRowKey, Mode: "shadow",
+		SessionKey: "mover", Mode: "shadow",
 		Params: map[string]string{"halt_reason": handoff.HaltMoveFailed, "halted_at": now.Format(time.RFC3339)}}
 	pending := map[string]*reportPending{}
 	manager.queueReportJob(pending, handoffReportJob{spec: "observer", key: inst.ID, rows: []handoff.EventRow{halt}})
@@ -50,4 +49,33 @@ func TestHaltedRowIsDeliveredAtOnceAndOnce(t *testing.T) {
 	require.Len(t, rec.snapshot(), 1, "a digest row waits for the flush")
 	manager.flushHandoffReports(pending)
 	require.Len(t, rec.snapshot(), 2)
+}
+
+// A dropped immediate report is not marked sent (#6776 PR 5b review): a
+// recipient at its own usage limit refuses the halt, and once it recovers the
+// engine's reannouncement delivers it, once.
+func TestDroppedHaltIsDeliveredOnceTheRecipientRecovers(t *testing.T) {
+	t.Setenv("AGENT_FACTORY_HOME", testguard.SocketTempDir(t))
+	repoPath := setupControlRepo(t)
+	repo, err := config.RepoFromPath(repoPath)
+	require.NoError(t, err)
+	cfg := config.DefaultConfig()
+	cfg.AccountHandoff.Mode = config.AccountHandoffModeShadow
+	cfg.AccountHandoff.ReportTo = "observer"
+	manager, _ := newManagerCapturingWarnings(t, cfg)
+	inst, rec := stashReportReadyRecipient(t, manager, repo.ID, repoPath, session.PromptDelivered)
+	halt := handoff.EventRow{Kind: handoff.EventHalted, ReasonCode: handoff.ReasonMoverHalted,
+		SessionKey: "mover", Mode: "shadow", Params: map[string]string{"halt_reason": handoff.HaltMoveFailed}}
+	job := handoffReportJob{spec: "observer", key: inst.ID, rows: []handoff.EventRow{halt}}
+	pending := map[string]*reportPending{}
+
+	inst.SetLimitReached(time.Now().Add(time.Hour))
+	manager.queueReportJob(pending, job)
+	require.Empty(t, rec.snapshot(), "a recipient at its limit is not prompted")
+
+	inst.ClearLimitReached()
+	manager.queueReportJob(pending, job) // the engine's reannouncement
+	require.Len(t, rec.snapshot(), 1, "delivered once the recipient recovers")
+	manager.queueReportJob(pending, job)
+	require.Len(t, rec.snapshot(), 1, "and only once")
 }

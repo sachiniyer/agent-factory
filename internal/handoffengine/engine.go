@@ -159,10 +159,10 @@ type governed struct {
 	cfg *config.ResolvedConfig
 }
 
-// MoverRowKey is the edge-tracker/row key for mover-level events — the
+// moverRowKey is the edge-tracker/row key for mover-level events — the
 // halted announcement is the mover's own, not any one session's (#6818
 // round-2 review).
-const MoverRowKey = "mover"
+const moverRowKey = "mover"
 
 // namespace is the evidence shared by every session in one agent's account
 // registry: who is registered, who still-excluding evidence marks limited.
@@ -232,7 +232,7 @@ func (e *Engine) Tick(sessions []SessionInput) (int, error) {
 	// The mover-level row keeps its edge alive alongside the sessions'
 	// (a pruned "mover" edge would re-announce a persistent halt every
 	// tick — the N-immediate-prompts bug of #6818 round-2 review).
-	liveKeys[MoverRowKey] = true
+	liveKeys[moverRowKey] = true
 	// Pruning commits immediately — a dropped edge is the safe direction
 	// (the returning session re-announces rather than staying suppressed).
 	e.edges.Prune(liveKeys)
@@ -368,9 +368,9 @@ func (e *Engine) Tick(sessions []SessionInput) (int, error) {
 				"halted_at":   snap.State.Halted.At.UTC().Format(time.RFC3339),
 			},
 		}
-		for _, ev := range pending.Filter(MoverRowKey, []handoff.Event{ev}, now, Reannounce) {
+		for _, ev := range pending.Filter(moverRowKey, []handoff.Event{ev}, now, Reannounce) {
 			row := handoff.EventRow{
-				TS: now, Kind: ev.Kind, SessionKey: MoverRowKey,
+				TS: now, Kind: ev.Kind, SessionKey: moverRowKey,
 				ReasonCode: ev.Reason, Params: ev.Params, Mode: "shadow",
 			}
 			rows = append(rows, row)

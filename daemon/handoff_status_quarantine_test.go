@@ -6,6 +6,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -93,4 +94,32 @@ func shadowProjectWithMaxMoves(t *testing.T, maxMoves int) string {
 	require.NoError(t, os.WriteFile(personal,
 		[]byte(fmt.Sprintf("[account_handoff]\nmode = \"shadow\"\nmax_moves = %d\n", maxMoves)), 0o600))
 	return repo
+}
+
+// --path also accepts the form status prints, which caps a long path; a
+// printed form two records share is refused with both listed (#6776 PR 5b
+// review).
+func TestHandoffResetQuarantineMatchesThePrintedPath(t *testing.T) {
+	s := handoffStatusFixture(t, config.AccountHandoffModeShadow)
+	_, rails := handoffStatusStores(t)
+	long := "/home/a/" + strings.Repeat("x", 200)
+	at := time.Date(2026, 12, 23, 9, 0, 0, 0, time.UTC)
+	for _, path := range []string{long + "/one.jsonl", long + "/two.jsonl"} {
+		_, err := rails.NoteUnrecordedCarry(path, "/home/a", 40, at)
+		require.NoError(t, err)
+	}
+	var status HandoffStatusResponse
+	require.NoError(t, s.HandoffStatus(HandoffStatusRequest{}, &status))
+	require.Len(t, status.Quarantine, 2)
+	printed := status.Quarantine[0].Path
+	require.NotEqual(t, long+"/one.jsonl", printed, "fixture: status must cap the path")
+
+	var resp HandoffResetResponse
+	err := s.HandoffReset(HandoffResetRequest{Record: "quarantine", Path: printed}, &resp)
+	require.ErrorContains(t, err, "matches 2 quarantine records")
+	require.NoError(t, s.HandoffReset(HandoffResetRequest{Record: "quarantine", Path: long + "/one.jsonl"}, &resp))
+	require.NoError(t, s.HandoffReset(HandoffResetRequest{Record: "quarantine", Path: printed}, &resp))
+	require.True(t, resp.Changed, "the printed form now names one record")
+	require.NoError(t, s.HandoffStatus(HandoffStatusRequest{}, &status))
+	require.Empty(t, status.Quarantine)
 }
