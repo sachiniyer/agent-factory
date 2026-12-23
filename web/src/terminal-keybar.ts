@@ -1,4 +1,5 @@
 import { TerminalSoftInput } from "./terminal-soft-input.js";
+import { phoneMedia } from "./phone.js";
 
 export const ARROW_SUFFIXES: Record<string, string> = { "←": "D", "↑": "A", "↓": "B", "→": "C" };
 export const SPECIAL_BYTES: Record<string, string> = { Esc: "\x1b", Tab: "\t", "^C": "\x03" };
@@ -328,7 +329,7 @@ export class TerminalKeybar {
 
   private readonly modifiers = new StickyModifiers();
   private readonly bar = document.createElement("div");
-  private readonly phone = window.matchMedia("(max-width: 768px)");
+  private readonly phone = phoneMedia();
   private readonly viewport = window.visualViewport;
   private readonly observer: ResizeObserver;
   private readonly textarea: (EventTarget & { value?: string }) | null;

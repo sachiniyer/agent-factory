@@ -79,9 +79,10 @@ func TestUnreachableLifecycleActionSuppressedButKillStays(t *testing.T) {
 	require.Equal(t, LifecycleActionNone, inst.LifecycleAction())
 	require.True(t, inst.CanKill())
 
-	// A Lost row is no different: the flag rides liveness it does not own.
+	// A Lost row keeps Restore: restore routes on liveness first and reattaches
+	// it or refuses with the cause (#5571 W1.6), so the verb does not fail blind.
 	require.NoError(t, inst.Transition(ObserveLiveness(LiveLost)))
-	require.Equal(t, LifecycleActionNone, inst.LifecycleAction())
+	require.Equal(t, LifecycleActionRestore, inst.LifecycleAction())
 	require.True(t, inst.CanKill())
 
 	require.True(t, inst.ClearUnreachable())
@@ -121,7 +122,7 @@ func TestUnreachableProjectsAndRoundTrips(t *testing.T) {
 	data := inst.ToInstanceData()
 	require.NotNil(t, data.Unreachable)
 	require.Equal(t, "tunnel down", data.Unreachable.Error)
-	require.Equal(t, LifecycleActionNone, data.LifecycleAction)
+	require.Equal(t, LifecycleActionRestore, data.LifecycleAction, "a flagged Lost row keeps Restore (#5571 W1.6)")
 	data.Worktree = GitWorktreeData{
 		RepoPath: data.Path, WorktreePath: data.Path, SessionName: data.Title,
 		ExternalWorktree: true,
@@ -138,7 +139,7 @@ func TestUnreachableProjectsAndRoundTrips(t *testing.T) {
 	// disagree about the row.
 	require.NotNil(t, restored.UnreachableSnapshot())
 	require.Equal(t, data.Unreachable.Error, restored.UnreachableSnapshot().Error)
-	require.Equal(t, LifecycleActionNone, restored.LifecycleAction())
+	require.Equal(t, data.LifecycleAction, restored.LifecycleAction())
 
 	// The flag is live observation: ForStorage scrubs it so a restarted daemon
 	// re-derives the claim from its own probes rather than inheriting an outage

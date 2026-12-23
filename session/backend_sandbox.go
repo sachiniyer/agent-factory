@@ -236,6 +236,10 @@ type sandboxProvisioner struct {
 	// lastReattach is what the last successful reattach did to the runtime:
 	// re-dialed, adopted the surviving agent, or relaunched it (#8672).
 	lastReattach InPlaceRecovery
+	// spawnGuard, while an in-place restore runs, is asked once more right
+	// before a restart spawns: an agent-server is started only while the
+	// session is still the one the restore holds (#8672).
+	spawnGuard func() error
 	// persistIdentity is the daemon-installed durable write of the row a W1.4
 	// restart fires before it spawns, before it adopts and when adoption ends.
 	// In memory only; the daemon reinstalls it per reattach attempt.

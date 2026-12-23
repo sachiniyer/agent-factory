@@ -1,7 +1,9 @@
 package daemon
 
 import (
+	"bytes"
 	"encoding/json"
+	"maps"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -35,6 +37,22 @@ type repoRowsOutcome struct {
 	empty bool
 	rows  []session.InstanceData
 	keys  []string
+	// written overlays rows by index with the rows this process wrote in
+	// place since rows was decoded (noteWrite). rows is shared and never
+	// modified, so a write costs a copy of this small map, not of every row.
+	written map[int]session.InstanceData
+	// instances, set on an outcome noteWrite carried across an own write, is
+	// the array that write produced. The signature alone cannot vouch for
+	// it: an outside in-place rewrite in the same tick keeps the signature,
+	// and the file cache tells the two apart only by bytes. So such an
+	// outcome replays only while the loader serves exactly these bytes.
+	instances json.RawMessage
+}
+
+// replays reports whether the outcome describes raw, the array the loader
+// served under its signature.
+func (o repoRowsOutcome) replays(raw json.RawMessage) bool {
+	return o.instances == nil || bytes.Equal(o.instances, raw)
 }
 
 // repoRowsOutcomeCache stores one outcome per repoID, keyed by the file
@@ -77,6 +95,44 @@ func (c *repoRowsOutcomeCache) store(repoID string, outcome repoRowsOutcome) {
 	c.mu.Lock()
 	c.entries[repoID] = outcome
 	c.mu.Unlock()
+}
+
+// noteWrite carries repoID's outcome across an in-place row write this process
+// made (#6976): when the cached outcome is for exactly the bytes the write
+// replaced rows in (its signature is the write's Before), the outcome for the
+// written bytes is the same rows with the replaced ones decoded from what was
+// written — what a full decode would produce, without one. Anything else is
+// left for the next poll to decode.
+func (c *repoRowsOutcomeCache) noteWrite(repoID string, w config.InstanceRowsWrite) {
+	if w.Instances == nil || !w.Before.Known() || !w.After.Known() {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	ent, ok := c.entries[repoID]
+	// The signature alone cannot vouch that the outcome describes the bytes
+	// the write spliced into: an outside same-size rewrite in the same tick
+	// keeps it. So the outcome must also replay the array the write read.
+	if !ok || ent.sig != w.Before || ent.corruptErr != nil || ent.empty || !ent.replays(w.Read) {
+		return
+	}
+	written := maps.Clone(ent.written)
+	if written == nil {
+		written = make(map[int]session.InstanceData, len(w.Replaced))
+	}
+	for i, raw := range w.Replaced {
+		if i < 0 || i >= len(ent.rows) {
+			return
+		}
+		var row session.InstanceData
+		// A row write matches by title, so its key is unchanged; anything
+		// else is left for a full decode.
+		if err := json.Unmarshal(raw, &row); err != nil || row.Title != ent.rows[i].Title {
+			return
+		}
+		written[i] = row
+	}
+	c.entries[repoID] = repoRowsOutcome{sig: w.After, rows: ent.rows, keys: ent.keys, written: written, instances: w.Instances}
 }
 
 // prune drops outcomes for repos absent from this poll's load result — dirs

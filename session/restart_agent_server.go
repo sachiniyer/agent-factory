@@ -123,6 +123,11 @@ func (p *sandboxProvisioner) restartAgentServer(expectedToken string, persist fu
 	if err := p.agentServerProvenDead(); err != nil {
 		return err
 	}
+	if p.spawnGuard != nil {
+		if err := p.spawnGuard(); err != nil {
+			return fmt.Errorf("%w: %w", errAgentServerNotRestartable, err)
+		}
+	}
 	wasPending := p.adoptPending
 	p.adoptPending = true
 	if err := persist(); err != nil {
@@ -253,8 +258,11 @@ func (i *Instance) AgentRuntimeReplaced() bool {
 // A rebuild that fails leaves the row paused with ReconnectOwed, durably, for
 // the reconnect sweep, the same as one after resume_cmd. The outcome says
 // whether the agent itself was replaced. The caller holds the session's
-// operation lock.
-func (i *Instance) RestartDeadAgentServer(ctx context.Context, persist func(*Instance) error) (InPlaceRecovery, error) {
+// operation lock, and held names the operation fence it raised (OpNone for a
+// live row, OpRestoring for a Lost one): the rebuild runs, and a restart
+// spawns, only while that exact fence is still the row's and the row is not
+// killed. A kill or archive that superseded it in the meantime starts nothing.
+func (i *Instance) RestartDeadAgentServer(ctx context.Context, persist func(*Instance) error, held InFlightOp) (InPlaceRecovery, error) {
 	wakeCtx, wake, release, err := i.claimHostWake(ctx, false)
 	if err != nil {
 		return 0, err
@@ -278,7 +286,15 @@ func (i *Instance) RestartDeadAgentServer(ctx context.Context, persist func(*Ins
 	if err := p.agentServerProvenDead(); err != nil && !errors.Is(err, errAgentServerStillRunning) {
 		return 0, err
 	}
-	if err := i.rebuildWokenTransport(persist); err != nil {
+	i.mu.Lock()
+	p.spawnGuard = func() error { return i.heldFenceErr(held) }
+	i.mu.Unlock()
+	defer func() {
+		i.mu.Lock()
+		p.spawnGuard = nil
+		i.mu.Unlock()
+	}()
+	if err := i.rebuildWokenTransport(persist, held); err != nil {
 		return 0, err
 	}
 	return p.lastReattach, nil

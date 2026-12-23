@@ -262,3 +262,21 @@ func TestMoveStripsAConversationPinForTheDestination(t *testing.T) {
 func TestReapMoveDestinationRefusesAnUnusableIdentity(t *testing.T) {
 	require.Error(t, ReapMoveDestination("t", MoveEndpoint{BackendType: "remote", RuntimeCleanup: &RuntimeCleanupData{}}))
 }
+
+// #8656 with #8725: a moving row offers no lifecycle action whatever its
+// liveness, reachable or not — #8725 lets an unreachable Lost or Dead row keep
+// Restore, but the move fence outranks that — and Kill stays.
+func TestMovingRowOffersNoLifecycleActionReachableOrNot(t *testing.T) {
+	for _, lv := range []Liveness{LiveRunning, LiveReady, LiveLost, LiveDead} {
+		for _, unreachable := range []bool{false, true} {
+			got := lifecycleActionFor("id", lv, OpMoving, false, false, false, false, unreachable, false)
+			require.Equal(t, LifecycleActionNone, got, "liveness %v, unreachable %v", lv, unreachable)
+			if unreachable && (lv == LiveLost || lv == LiveDead) {
+				require.Equal(t, LifecycleActionRestore,
+					lifecycleActionFor("id", lv, OpNone, false, false, false, false, true, false),
+					"premise: without the fence this row would offer Restore")
+			}
+		}
+	}
+	require.True(t, canKillFor("id", OpMoving))
+}
