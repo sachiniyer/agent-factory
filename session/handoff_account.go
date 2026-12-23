@@ -698,16 +698,18 @@ func accountSwapDataEqual(a, b *AccountSwapData) bool {
 	bCopy.OriginalStartupStateUnknown = nil
 	aCopy.CrossAgent = nil
 	bCopy.CrossAgent = nil
+	aCopy.RequireCarry = nil
+	bCopy.RequireCarry = nil
 	if aCopy != bCopy {
 		return false
 	}
-	return boolPointerEqual(aOriginal, bOriginal) && boolPointerEqual(aCross, bCross)
+	return pointerEqual(aOriginal, bOriginal) && pointerEqual(aCross, bCross) && pointerEqual(a.RequireCarry, b.RequireCarry)
 }
 
-// boolPointerEqual compares two optional bools by value: presence is part of
-// the value, so a nil and a recorded false differ — the same contract the
+// pointerEqual compares two optional values by value: presence is part of
+// the value, so a nil and a recorded zero differ — the same contract the
 // fields themselves carry.
-func boolPointerEqual(a, b *bool) bool {
+func pointerEqual[T comparable](a, b *T) bool {
 	if a == nil || b == nil {
 		return a == nil && b == nil
 	}
