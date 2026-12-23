@@ -107,9 +107,8 @@ func TestRefreshStatuses_AmpIdleBecomesReady(t *testing.T) {
 	if got := inst.GetLiveness(); got != session.LiveReady {
 		t.Fatalf("in-memory liveness = %v, want LiveReady (a finished amp turn must go green)", got)
 	}
-	if got := persistedLiveness(t, repoID, "amping"); got != session.LiveReady {
-		t.Fatalf("persisted liveness = %v, want LiveReady (the transition must persist)", got)
-	}
+	// A plain running↔ready flip is published but not written (#6976);
+	// readers ask the daemon, and the row's next write carries it.
 }
 
 // TestRefreshStatuses_AmpWorkingThenIdleTransitions walks the real sequence a turn
