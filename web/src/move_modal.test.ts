@@ -5,7 +5,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 
 import { ApiError, MUTATION_COMMITTED_ERROR_CODE } from "./api.js";
-import { checkSessionMove, moveSession } from "./move_api.js";
+import { checkSessionMove, heldCause, moveSession } from "./move_api.js";
 import { moveTargetOption } from "./backends.js";
 import { MOVE_BACK_DETAIL, MOVE_LIST_CAP, moveDecision, moveDetailShown, moveListLines, shellQuote, tooManyIgnoredText } from "./move_modal.js";
 import { type MoveRun, moveFailureRoute, runMove } from "./move_run.js";
@@ -196,7 +196,7 @@ test("a move that committed is told apart: moved, moved with a warning, or held"
   assert.equal(r.log.resync, 1);
 
   for (const open of [true, false]) {
-    r = await commitWith({ ok: true, workspace: "", warning: "the sandbox could not be confirmed gone" }, open);
+    r = await commitWith({ ok: true, workspace: "", warning: HELD_WARNING }, open);
     assert.equal(r.log.done, 0, "held: never a success");
     assert.deepEqual(r.log.outcomes, ["held"], `held, dialog ${open ? "open" : "closed"}: reported as held`);
     assert.deepEqual(r.log.errors, [], "not left in the dialog");
@@ -204,8 +204,17 @@ test("a move that committed is told apart: moved, moved with a warning, or held"
     assert.equal(r.log.closed, open ? 1 : 0);
     const message = String((r.errs[0] as Error).message);
     assert.match(message, /^The move of w is held: no agent runs until its sandbox is confirmed gone; af keeps retrying, and kill still works\./);
-    assert.match(message, /could not be confirmed gone$/, "the daemon's warning is kept");
+    assert.ok(message.endsWith(" Pause_cmd exited 1; the sandbox could not be confirmed gone"), "the daemon's cause is kept");
+    assert.equal(message.match(/no agent runs/g)?.length, 1, "said once");
   }
+});
+
+// daemon/move.go's hold, word for word (move.Held).
+const HELD_WARNING = "move rollback pending: no agent runs for \"w\" until the sandbox is confirmed gone; `af sessions kill` still works: pause_cmd exited 1; the sandbox could not be confirmed gone";
+
+test("a held move's notice keeps only the daemon's cause, else the whole warning", () => {
+  assert.equal(heldCause(HELD_WARNING), "Pause_cmd exited 1; the sandbox could not be confirmed gone");
+  assert.equal(heldCause("something else went wrong"), "Something else went wrong");
 });
 
 test("a held move outranks a completed or failed one in the merged notice", () => {

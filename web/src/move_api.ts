@@ -37,13 +37,24 @@ export interface MoveResult extends HandoffResult {
   conversation?: { carried?: boolean; carry_failure?: string };
 }
 
+/** The daemon's hold says what MoveHeldError says, then the cause
+ *  (daemon/move.go, move.Held): only the cause is kept, so the notice reads
+ *  once. A warning of another shape is kept whole. */
+const HELD_PREFIX = "`af sessions kill` still works: ";
+
+export function heldCause(warning: string): string {
+  const at = warning.indexOf(HELD_PREFIX);
+  const cause = at < 0 ? warning : warning.slice(at + HELD_PREFIX.length);
+  return cause.charAt(0).toUpperCase() + cause.slice(1);
+}
+
 /** A move that committed but is held (#8656): the daemon answered with a
  *  warning and no workspace, as the TUI tells it apart (handleMoveDone). The
  *  session runs nowhere until its sandbox is confirmed gone; the daemon keeps
  *  retrying the teardown. Committed, so the row resyncs, but never a success. */
 export class MoveHeldError extends ApiError {
   constructor(title: string, warning: string) {
-    super(200, `The move of ${title} is held: no agent runs until its sandbox is confirmed gone; af keeps retrying, and kill still works. ${warning}`, MUTATION_COMMITTED_ERROR_CODE);
+    super(200, `The move of ${title} is held: no agent runs until its sandbox is confirmed gone; af keeps retrying, and kill still works. ${heldCause(warning)}`, MUTATION_COMMITTED_ERROR_CODE);
     this.name = "MoveHeldError";
   }
 }
