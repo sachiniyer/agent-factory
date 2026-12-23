@@ -54,7 +54,7 @@ func newHostWakeFixture(t *testing.T) *hostWakeFixture {
 	clock.Store(time.Now().UnixNano())
 	prevNow := nowFunc
 	nowFunc = func() time.Time { return time.Unix(0, clock.Load()) }
-	t.Cleanup(func() { nowFunc = prevNow })
+	t.Cleanup(func() { joinIdlePauseSweep(); nowFunc = prevNow })
 	return &hostWakeFixture{idlePauseFixture: fx, m: m, logs: logs, srv: &cpuScriptServer{srv: srv}, clock: clock}
 }
 
