@@ -47,12 +47,19 @@ func UpdateRepoInstanceRows(repoID string, fn func(keys []InstanceRowKey) (map[i
 			return err
 		}
 		var rows []json.RawMessage
-		if err := json.Unmarshal(array, &rows); err != nil {
-			return fmt.Errorf("%w: instances must be a JSON array: %v", errInstancesSchemaContent, err)
+		ok := false
+		if current {
+			rows, ok = splitValidJSONArray(array)
+		}
+		if !ok {
+			rows = nil
+			if err := json.Unmarshal(array, &rows); err != nil {
+				return fmt.Errorf("%w: instances must be a JSON array: %v", errInstancesSchemaContent, err)
+			}
 		}
 		keys := make([]InstanceRowKey, len(rows))
 		for i, row := range rows {
-			if err := json.Unmarshal(row, &keys[i]); err != nil {
+			if err := readInstanceRowKey(row, &keys[i]); err != nil {
 				return fmt.Errorf("%w: instance row %d: %v", errInstancesSchemaContent, i, err)
 			}
 		}
@@ -106,4 +113,41 @@ func instancesEnvelopeFromRows(rows []json.RawMessage) []byte {
 		b = append(b, "\n  "...)
 	}
 	return append(b, "]\n}"...)
+}
+
+// splitValidJSONArray returns the elements of array, which must already have
+// passed json.Valid, without decoding them: the same bracket and quote
+// counting ProveJSONSchemaVersion's member lookup uses on validated bytes.
+func splitValidJSONArray(array []byte) ([]json.RawMessage, bool) {
+	i := skipJSONSpace(array, 0)
+	if i >= len(array) || array[i] != '[' {
+		return nil, false
+	}
+	var rows []json.RawMessage
+	for i = skipJSONSpace(array, i+1); i < len(array) && array[i] != ']'; {
+		end, ok := endOfJSONValue(array, i)
+		if !ok {
+			return nil, false
+		}
+		rows = append(rows, json.RawMessage(array[i:end]))
+		i = skipJSONSpace(array, end)
+		if i < len(array) && array[i] == ',' {
+			i = skipJSONSpace(array, i+1)
+		}
+	}
+	return rows, i < len(array)
+}
+
+// readInstanceRowKey reads a row's title and id from its exact top-level
+// members, decoding only those two values. A row without both in that exact
+// spelling — the decoder also accepts other casings — is decoded in full.
+func readInstanceRowKey(row json.RawMessage, key *InstanceRowKey) error {
+	if title, ok := lastTopLevelJSONMember(row, "title"); ok {
+		if id, ok := lastTopLevelJSONMember(row, "id"); ok &&
+			json.Unmarshal(title, &key.Title) == nil && json.Unmarshal(id, &key.ID) == nil {
+			return nil
+		}
+	}
+	*key = InstanceRowKey{}
+	return json.Unmarshal(row, key)
 }
