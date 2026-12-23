@@ -1383,7 +1383,8 @@ af accounts handoff reset <halt|backoff|moves> [--session <key>]
   halt record: it is a different mechanism with its own rails.
 - **What an automatic move records.** Nothing moves today, but the rules
   are fixed: a move is counted in the recent-move ledger before its agent
-  is stopped, so a crash over-counts rather than under-counts. When every
+  is stopped, so a crash over-counts rather than under-counts, and it stays
+  counted if the move is then refused. When every
   candidate refuses, or a move goes back to its own account and
   conversation because the conversation couldn't be carried, the session
   gets a `refused_backoff` backoff. When a carried launch loses its agent
