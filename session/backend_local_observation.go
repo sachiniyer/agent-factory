@@ -34,9 +34,8 @@ func (b *LocalBackend) HasUpdatedObserved(i *Instance) (updated bool, hasPrompt 
 	return ts.HasUpdatedObserved(i.teardownExpected)
 }
 
-// CaptureProvedLive reports whether the capture HasUpdatedObserved just took
-// proved the session live, so the daemon's idle poll can skip its has-session
-// (#6976).
+// CaptureProvedLive reports whether HasUpdatedObserved's capture proved the
+// session live (#6976).
 func (b *LocalBackend) CaptureProvedLive(i *Instance) bool {
 	i.mu.RLock()
 	ts := i.tmuxLocked()

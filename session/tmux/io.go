@@ -386,27 +386,24 @@ func (t *TmuxSession) CapturePaneContentContext(ctx context.Context) (string, er
 	return t.capturePaneContentTarget(ctx, ExactTarget(t.sanitizedName), nil, false)
 }
 
-// captureIdentityPrefix opens the identity line captureObservedPane asks tmux
-// to print ahead of the pane, in the same tmux process as the capture (#6976).
+// captureIdentityFormat is the line captureObservedPane has tmux print ahead of
+// the pane, in the same process as the capture (#6976): the server pid and
+// creation stamp (the generation, as generationMatches reads it), pane_dead,
+// and the name last, so a name with spaces cannot shift the fields before it.
 const captureIdentityPrefix = "af-capture-identity "
-
-// captureIdentityFormat is that line: the answering server's pid and the
-// session's creation stamp (the bound generation, as generationMatches reads
-// it), whether its active pane is dead, and the session's name last, so a name
-// with spaces cannot shift the fields before it.
 const captureIdentityFormat = captureIdentityPrefix + "#{pid} #{session_created} #{pane_dead} #{session_name}"
 
 // captureObservedPane is the status poll's capture. A monitor bound to a
 // generation captures by $id and, in the same tmux process, reads who answered
 // at that id. proved reports that the capture came from the bound generation,
-// still at this session's exact name, with a live pane: everything an idle
-// poll's following has-session by name could answer, so the daemon need not
-// fork one (#6976). An identity naming another server lifetime is the reissued
-// id generationMatches exists for, reported the way it reports it. An unbound
-// monitor, or an answer without the identity line, captures exactly as before
-// and proves nothing.
+// at this session's exact name, with a live pane, and that the liveness probe
+// already cleared that incarnation as this home's (#8109): everything the idle
+// poll's has-session would answer, so the daemon need not fork one (#6976).
+// An identity naming another server lifetime is the reissued id
+// generationMatches exists for, reported the way it reports it. Anything else
+// captures as before and proves nothing.
 func (t *TmuxSession) captureObservedPane(target string, gen *tmuxGeneration) (content string, proved bool, err error) {
-	if gen == nil || gen.sessionID == "" || target != gen.sessionID {
+	if gen == nil || gen.sessionID == "" {
 		content, err = t.capturePaneContentTarget(context.Background(), target, gen, false)
 		return content, false, err
 	}
@@ -425,13 +422,20 @@ func (t *TmuxSession) captureObservedPane(target string, gen *tmuxGeneration) (c
 	if f[0] != gen.serverPID || f[1] != gen.created {
 		return "", false, t.sessionGoneError("identity probe", fmt.Errorf("tmux session id %s no longer resolves to the bound generation", gen.sessionID))
 	}
-	return rest, f[2] == "0" && f[3] == t.sanitizedName, nil
+	incarnation := gen.sessionID + " " + f[0] + " " + f[1]
+	return rest, f[2] == "0" && f[3] == t.sanitizedName && t.home.cleared(incarnation), nil
+}
+
+// cleared reports that the cached verdict is for exactly incarnation and found
+// it this home's. No verdict yet is not cleared.
+func (v *homeVerdict) cleared(incarnation string) bool {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	return v.incarnation == incarnation && v.err == nil
 }
 
 // CaptureProvedLive reports whether the last status-poll capture proved this
-// session live, as captureObservedPane defines it. A failed, unbound or
-// identity-less capture, a dead or replaced monitor, and a dead pane all
-// report false, which leaves the caller's own liveness probe in place.
+// session live, as captureObservedPane defines it.
 func (t *TmuxSession) CaptureProvedLive() bool {
 	t.monitorMu.Lock()
 	defer t.monitorMu.Unlock()
@@ -457,8 +461,9 @@ func (t *TmuxSession) capturePaneContentTarget(ctx context.Context, target strin
 	defer cancel()
 	args := []string{"capture-pane", "-p", "-e", "-J", "-t", target}
 	if withIdentity {
-		// display-message first: a target that no longer resolves stops the
-		// list before the capture, and fails exactly as the capture would.
+		// display-message prints even for a target that no longer resolves
+		// (server fields only, exit 0); the capture after it then fails, and
+		// so does the whole command (tmux 3.5a).
 		args = append([]string{"display-message", "-p", "-t", target, captureIdentityFormat, ";"}, args...)
 	}
 	output, err := t.outputTmuxBounded(bctx, args...)
