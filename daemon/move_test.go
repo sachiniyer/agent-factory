@@ -423,3 +423,19 @@ func TestKillRefusesAHeldMoveRecord(t *testing.T) {
 	require.Zero(t, f.reaps(t), "nothing is reaped")
 	require.NotNil(t, inst.Move(), "and the record stays")
 }
+
+// The guard is the phase alone: a record of this version that lacks an identity
+// (recovery holds it) is still killed as before — "upgrade af" would be wrong
+// advice, and the session could never be deleted.
+func TestKillGuardIsThePhaseAlone(t *testing.T) {
+	manager, repoID, repoPath := newStatusTestManager(t)
+	f := newMoveFixture(t, repoPath, 0)
+	inst := f.register(t, manager, repoID, "mover", move.PhaseStopping)
+	rec := inst.Move()
+	rec.Source.Worktree = nil // recovery would hold: the source cannot be restored
+	inst.SetMove(rec)
+	action, _ := rec.Recovery()
+	require.Equal(t, move.ActionHold, action, "premise")
+	_, err := manager.settleMoveBeforeKill(repoID, daemonInstanceKey(repoID, "mover"), inst)
+	require.NoError(t, err)
+}
