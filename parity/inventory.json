@@ -2484,6 +2484,7 @@
       "af sessions --help": "meta.discovery",
       "af sessions --json": "cli.json-envelope",
       "af sessions --repo": "project.switch",
+      "af sessions archive --force": "session.archive",
       "af sessions archive --help": "meta.discovery",
       "af sessions archive --push": "session.archive",
       "af sessions archive --self": "session.archive",
@@ -2866,6 +2867,9 @@
         "tui": {
           "push": {
             "ok": "Opt-in: the default archive preserves the workspace and publishes nothing (W8.5); publishing the branch before the sandbox is reaped is an explicit CLI choice (`sessions archive --push`). The TUI and web archive actions take the default until the restore half (W8.6) makes the pushed path a pickable choice."
+          },
+          "force": {
+            "ok": "An override, not a choice (#8654): the TUI shows the refusal that names a sandbox's uncheckpointed proposal files and never drops them; dropping them anyway is the explicit CLI `sessions archive --force`."
           }
         }
       },
@@ -3493,6 +3497,9 @@
       "ArchiveSession": {
         "push": {
           "ok": "Opt-in: the default archive preserves the workspace and publishes nothing (W8.5); publishing the branch before the sandbox is reaped is an explicit CLI choice (`sessions archive --push`). The TUI and web archive actions take the default until the restore half (W8.6) makes the pushed path a pickable choice."
+        },
+        "force": {
+          "ok": "An override, not a choice (#8654): an archive that removes a sandbox refuses while its proposal working copy holds uncheckpointed text, and every surface shows that refusal with the files it names. Dropping the text anyway is the explicit CLI `sessions archive --force`; the TUI and web archive actions never drop it, so their user checkpoints in the session first."
         }
       },
       "CreateTab": {

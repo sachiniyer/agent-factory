@@ -128,8 +128,22 @@ callback credential. The other verbs need the daemon's machine: `start`,
 - **An older daemon** answers the sandbox credential with `unauthorized` on
   these routes; af says to upgrade af on the daemon's host. **An older af in
   the sandbox** sends no `working_copy`, and the daemon tells it it is too old.
-- **Archive.** Edits not checkpointed live only in the sandbox. Archiving or
-  killing the session removes the session directory, and they go with it.
+- **Archive.** Edits not checkpointed live only in the sandbox. An archive that
+  removes the session directory (`--push`, or any docker or hook archive) first
+  asks the in-sandbox agent-server (`/v1/agent/proposal-uncheckpointed`) which
+  files of the working copy were never checkpointed, by the same rule
+  `detach` uses: an edited doc, or any file that is not a tracked doc. While
+  there are any it refuses before anything is pushed or torn down, names
+  them, and says to checkpoint or pass `--force`. `af sessions archive --self`
+  from inside the sandbox gets the same refusal. An ssh or sandbox archive
+  without `--push` keeps the directory and is never refused. An agent-server
+  that predates the route, or one that cannot be asked, archives as before;
+  an unreachable sandbox fails at the push as it always has.
+- **Other paths that remove the sandbox** do not ask. Kill drops the copy.
+  `restore --force-reap` drops it, and its help says so. Recovering a Lost
+  session whose sandbox still answers pushes the branch and then replaces the
+  sandbox, which drops the copy; the rules tell the agent so. A handoff keeps
+  the session directory and loses nothing.
 
 ## HTTP (step 2)
 

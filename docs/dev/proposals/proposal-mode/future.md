@@ -32,9 +32,10 @@ Docker, ssh and sandbox sessions cannot read the host disk.
 - Shipped (#8654): a sandbox session's own af keeps a working copy of its
   proposal in the sandbox, pulled by `changes` and merged into the store by
   `checkpoint` (api.md, "Sandbox sessions"). The store layout does not change.
-- Next: archive refuses, or names the docs, when the working copy holds edits
-  that were never checkpointed. Until then archiving the session drops them,
-  and the rules tell the agent to checkpoint after each round of edits.
+- Shipped (#8654): an archive that removes the sandbox refuses while the
+  working copy holds text that was never checkpointed; `--force` drops it.
+  Lost recovery and `restore --force-reap` still replace the sandbox without
+  asking.
 - Still refused from a sandbox: `start`, `list`, `add-doc` and `remove-doc`.
   Each can follow with the same constraint pattern as the other routes.
 

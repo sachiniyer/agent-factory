@@ -2891,7 +2891,13 @@ archived and the agent resumes its conversation; nothing is cloned, pushed or
 re-hooked. A session run under a synced account starts a fresh conversation
 on that restore instead, since that account directory is removed on archive.
 If the host proves the workspace gone, restore re-provisions onto the
-recorded branch or fails. In-place (--here) sessions cannot be archived because af does not own
+recorded branch or fails.
+
+An archive that removes the sandbox (--push, or any docker or hook archive)
+first asks it which files of the session's proposal working copy were never
+checkpointed, and refuses while there are any, naming them: run af proposal
+checkpoint in the session, or pass --force to drop them. A sandbox whose af
+predates the check, or that cannot be asked, archives as before. In-place (--here) sessions cannot be archived because af does not own
 their worktree.
 
 On success the output is the archived session's record — the same JSON
@@ -2906,6 +2912,7 @@ af sessions archive [title] [flags]
 
 | Flag | Type | Description |
 |------|------|-------------|
+| `--force` |  | Archive even though it drops proposal edits a sandbox session never checkpointed; without it such an archive is refused and names them |
 | `--push` |  | Push an ssh/sandbox session's branch to origin before archiving. Without it nothing is published: the agent stops and the workspace stays on its host (docker and hook sessions always push) |
 | `--self` |  | Archive the current session (resolved via whoami); use from inside a session when your work is done |
 
@@ -3447,8 +3454,8 @@ still does not answer, the restore refuses and the session stays as it was.
 
 --force-reap replaces the sandbox anyway, skipping the reconnect, the relaunch
 and the push. It deletes the session's workspace on its host, discarding
-everything there that is not on origin: uncommitted and untracked files, and
-commits that were never pushed. So it is for a sandbox you know is expendable.
+everything there that is not on origin: uncommitted and untracked files,
+commits that were never pushed, and proposal edits that were never checkpointed. So it is for a sandbox you know is expendable.
 It applies to this one session and this one command; there
 is no global equivalent.
 
@@ -3460,7 +3467,7 @@ af sessions restore <title> [flags]
 
 | Flag | Type | Description |
 |------|------|-------------|
-| `--force-reap` |  | replace the sandbox without reconnecting to it or pushing its work first (deletes its workspace: uncommitted files and unpushed commits are lost) |
+| `--force-reap` |  | replace the sandbox without reconnecting to it or pushing its work first (deletes its workspace: uncommitted files, unpushed commits and uncheckpointed proposal edits are lost) |
 
 **Global flags**
 

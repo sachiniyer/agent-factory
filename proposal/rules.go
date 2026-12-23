@@ -13,7 +13,7 @@ func Rules(slug, path string) string {
 // sandbox cannot add a doc.
 func WorkingCopyRules(slug, path string) string {
 	return rules(slug, path, `
-3. After each round of edits, run "af proposal checkpoint". Edits you have not checkpointed live only in this sandbox, and archiving the session drops them. If it reports a conflict, the doc holds both versions between a "<<<<<<< af: your edit" line and a ">>>>>>> af: proposal at <commit>" line: merge them, delete the marker lines, and checkpoint again.`, "ask the user to add it")
+3. After each round of edits, run "af proposal checkpoint". Edits you have not checkpointed live only in this sandbox: an archive that removes the sandbox refuses while any are left, but recovering a lost session onto a new sandbox, or killing it, drops them. If it reports a conflict, the doc holds both versions between a "<<<<<<< af: your edit" line and a ">>>>>>> af: proposal at <commit>" line: merge them, delete the marker lines, and checkpoint again.`, "ask the user to add it")
 }
 
 func rules(slug, path, checkpoint, addDoc string) string {

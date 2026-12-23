@@ -13,7 +13,7 @@ import (
 // archive fence. GitHub holds the durable branch, so unlike the local path there
 // is no worktree to move and no rollback-home on a persist failure: an archived
 // remote record is already recoverable from origin.
-func (m *Manager) archiveRemoteSession(repoID string, instance *session.Instance, title string, push bool) (string, error) {
+func (m *Manager) archiveRemoteSession(repoID string, instance *session.Instance, title string, push, force bool) (string, error) {
 	// Raise the archive fence (OpArchiving) so the status poll skips this instance
 	// while its sandbox is torn down, exactly as the local path does.
 	if err := instance.Transition(session.BeginArchive()); err != nil {
@@ -33,6 +33,15 @@ func (m *Manager) archiveRemoteSession(repoID string, instance *session.Instance
 	// keeps the push.
 	if !push && instance.CanPreserveWorkspace() {
 		return m.archiveRemotePreserving(repoID, instance, title)
+	}
+	// This archive removes the session directory, and with it any proposal
+	// working copy there (#8654): refuse while it holds uncheckpointed text,
+	// before anything is pushed or torn down, unless force says to drop it.
+	if !force {
+		if err := instance.RefuseDroppingProposalEdits(push); err != nil {
+			_ = instance.Transition(session.CancelArchive())
+			return "", err
+		}
 	}
 
 	branch, err := instance.ArchiveSandbox()
