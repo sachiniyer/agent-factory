@@ -329,7 +329,10 @@ session worktree parent (a warning under the low watermark, a failure nearly
 full), interrupted kills marked `kill needs operator` (the occupant at the
 recorded worktree path is not provably this session's, or its cleanup handle
 cannot be rebuilt; the row carries the id, archived path, occupant and refusal
-text, plus the scoped `af sessions kill` to retry once the cause is removed),
+text, plus the scoped `af sessions kill` to retry once the cause is removed and
+the `af sessions kill --forget-record` that drops only af's record; past five,
+the oldest five and one summary row with the total and how to list the rest —
+a warning that `--fix` never acts on),
 one row per host in the global `hosts` list (ready, blocked
 by a prerequisite problem, unknown, or unreachable) when the daemon can
 complete the host check — the daemon's probe can write here, pinning a newly

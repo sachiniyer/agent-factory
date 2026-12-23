@@ -795,9 +795,10 @@ func unavailableRuntimeCleanup(instance *Instance, data InstanceData, cause erro
 }
 
 // cleanupRecordManualWayOut names the steps an operator can still take when af
-// cannot rebuild a session's off-box cleanup handle (#6791). No verb covers a
-// handle that cannot be rebuilt, so the way out is the record itself, edited by
-// hand: repair the persisted handle so the next daemon start rebuilds it, or
+// cannot rebuild a session's off-box cleanup handle (#6791). af cannot rebuild
+// it itself, so the way out is the record, edited by hand (or, for a committed
+// kill, `af sessions kill --forget-record` once the operator confirms the
+// sandbox is gone, which the caller appends — #8265): repair the persisted handle so the next daemon start rebuilds it, or
 // remove the off-box resource it names and drop the row. The ordering is the
 // only one that works: every af surface respawns the daemon it cannot find
 // (the TUI's snapshot poll runs EnsureDaemon, and so does every `af` CLI call),
@@ -852,7 +853,7 @@ func cleanupRecordManualWayOut(id, title string, ws *ArchivedWorkspaceData, hand
 	// The glob stays outside the quotes so it still expands; only the home
 	// prefix is quoted, so a path containing a space still works.
 	glob := strconv.Quote(home) + "/instances/*/instances.json"
-	return fmt.Sprintf("To move on, edit the row by hand — no af verb covers a handle that cannot be rebuilt.%s\n"+
+	return fmt.Sprintf("To move on, edit the row by hand — af cannot rebuild the handle itself.%s\n"+
 		"  1. Quit every af TUI and pause anything else that runs `af` — each one restarts the daemon.\n"+
 		"  2. Send SIGTERM to the pid `af daemon status` names and wait for it to exit; the exit flushes this row over the file, so nothing af-related may run while you edit.\n"+
 		"  3. In the `instances/*/instances.json` file under %s that contains the row whose id is %q — `grep -l %q %s` names it — %s.\n"+
