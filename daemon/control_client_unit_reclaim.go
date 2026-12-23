@@ -17,6 +17,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/sachiniyer/agent-factory/config"
+	"github.com/sachiniyer/agent-factory/internal/proctree"
 	"github.com/sachiniyer/agent-factory/log"
 )
 
@@ -37,6 +38,11 @@ import (
 //     afterwards sees either a fresh start (so it waits) or the recorded one
 //     (so it does not restart it again). That makes at most one reclaim per
 //     start of the unit across every af process on the home.
+//
+// launchd has the same shape (#8667). The ensure path's plain `kickstart`
+// leaves a running job alone, and the reclaim's `kickstart -k` is the restart.
+// launchd reports no activation stamp, so a start is the job's pid from
+// `launchctl print` plus that process's start time from the kernel.
 
 // unitStartingGrace is how long after activation a unit counts as starting.
 // It matches the unit's StartLimitInterval, so reclaims alone can issue at
@@ -75,6 +81,9 @@ type unitActivation struct {
 	// Entered is ActiveEnterTimestampMonotonic: when the unit last entered the
 	// active state, on CLOCK_MONOTONIC. Zero means systemd has no stamp.
 	Entered time.Duration
+	// StartedAt is the wall-clock start of launchd's job process, which
+	// launchd itself does not report. Zero on linux.
+	StartedAt time.Time
 }
 
 // identity names this start of the unit. InvocationID is unique per start
@@ -86,6 +95,11 @@ func (a unitActivation) identity() string {
 // age is how long the unit has been active. ok is false when that cannot be
 // told, which callers treat as starting.
 func (a unitActivation) age() (time.Duration, bool) {
+	if !a.StartedAt.IsZero() {
+		// A clock stepped back makes the age negative: cannot tell.
+		age := time.Since(a.StartedAt)
+		return age, age >= 0
+	}
 	if a.Entered <= 0 {
 		return 0, false
 	}
@@ -107,10 +121,18 @@ func (a unitActivation) starting() bool {
 	return !ok || age < unitStartingGrace
 }
 
-// readUnitActivation asks systemd for the unit's state and activation stamp.
+// readUnitActivation asks the service manager for the unit's state and when
+// its current start began.
 func readUnitActivation(deadline time.Time) (unitActivation, error) {
 	ctx, cancel := context.WithDeadline(context.Background(), deadline)
 	defer cancel()
+	if autostartGOOS == "darwin" {
+		out, err := exec.CommandContext(ctx, "launchctl", "print", launchdServiceTarget()).Output()
+		if err != nil {
+			return unitActivation{}, fmt.Errorf("launchctl print %s: %w", launchdServiceTarget(), err)
+		}
+		return parseLaunchdActivation(string(out), launchdProcessLookup)
+	}
 	out, err := exec.CommandContext(ctx, "systemctl", "--user", "show",
 		"-p", "ActiveState", "-p", "ActiveEnterTimestampMonotonic", "-p", "InvocationID",
 		autostartUnitName).Output()
@@ -147,15 +169,54 @@ func parseUnitActivation(out []byte) (unitActivation, error) {
 	return a, nil
 }
 
+// launchdProcessLookup reads the job process's start time. A var so tests can
+// fake the process behind a fixture pid.
+var launchdProcessLookup = proctree.Lookup
+
+// parseLaunchdActivation reads a `launchctl print` service block. A job with
+// a pid is running, and that process's start time is when this start began.
+// A job with no pid is reported by its state (not running, spawn scheduled,
+// …), which counts as starting: the ensure path's kickstart has just asked
+// launchd to run it. Anything else is an error, which callers also treat as
+// starting.
+func parseLaunchdActivation(out string, lookup func(int) (proctree.Process, error)) (unitActivation, error) {
+	pid, ok := launchdJobPID(out)
+	if !ok {
+		// The service's own state is the first one printed; nested blocks
+		// come after it.
+		for _, line := range strings.Split(out, "\n") {
+			if state, found := strings.CutPrefix(strings.TrimSpace(line), "state = "); found {
+				if state = strings.TrimSpace(state); state != "running" && state != "" {
+					return unitActivation{State: state}, nil
+				}
+				break
+			}
+		}
+		return unitActivation{}, errors.New("launchctl print reported neither a pid nor a stopped state")
+	}
+	proc, err := lookup(pid)
+	if err != nil {
+		return unitActivation{}, fmt.Errorf("read the start time of launchd job pid %d: %w", pid, err)
+	}
+	if proc.StartedAt.IsZero() {
+		return unitActivation{}, fmt.Errorf("launchd job pid %d has no start time", pid)
+	}
+	return unitActivation{
+		State:        "active",
+		InvocationID: fmt.Sprintf("pid %d start %d", pid, proc.StartID),
+		StartedAt:    proc.StartedAt,
+	}, nil
+}
+
 // reclaimOrAwaitUnit is the readiness wait's last step once the unit is active
 // but its daemon does not answer: wait for a starting unit, reclaim a wedged
 // one, at most once per start of the unit across every client of this home.
 func reclaimOrAwaitUnit() error {
 	act, err := readUnitActivation(time.Now().Add(ensureUnitStartTimeout))
-	if err != nil {
+	switch {
+	case err != nil && autostartGOOS != "darwin":
 		return awaitStartingUnit(fmt.Sprintf("its activation time could not be read (%v)", err))
-	}
-	if act.starting() {
+	case err == nil && act.starting():
 		return awaitStartingUnit(describeStartingUnit(act))
 	}
 
@@ -178,9 +239,19 @@ func reclaimUnitLocked() (restarted bool, reason string) {
 	if waitForDaemonReady(time.Now().Add(daemonDialTimeout)) == nil {
 		return false, "it answered while this client waited to reclaim it"
 	}
+	record, recordErr := unitReclaimRecordPath()
+	if recordErr != nil {
+		return false, fmt.Sprintf("the reclaim record could not be located (%v)", recordErr)
+	}
 	act, err := readUnitActivation(time.Now().Add(ensureUnitStartTimeout))
 	if err != nil {
-		return false, fmt.Sprintf("its activation time could not be read (%v)", err)
+		if autostartGOOS != "darwin" {
+			return false, fmt.Sprintf("its activation time could not be read (%v)", err)
+		}
+		act = unreadableLaunchdStart(record, time.Now())
+		if act.starting() {
+			return false, fmt.Sprintf("its pid and start time could not be read (%v); it is restarted only once that has lasted %s", err, unitStartingGrace)
+		}
 	}
 	if act.starting() {
 		return false, describeStartingUnit(act)
@@ -194,10 +265,6 @@ func reclaimUnitLocked() (restarted bool, reason string) {
 			return false, "an upgrade is restarting the daemon"
 		}
 	}
-	record, recordErr := unitReclaimRecordPath()
-	if recordErr != nil {
-		return false, fmt.Sprintf("the reclaim record could not be located (%v)", recordErr)
-	}
 	if prev, err := os.ReadFile(record); err == nil && strings.TrimSpace(string(prev)) == act.identity() {
 		return false, "another client already restarted this start of the unit"
 	}
@@ -206,11 +273,40 @@ func reclaimUnitLocked() (restarted bool, reason string) {
 	if err := os.WriteFile(record, []byte(act.identity()+"\n"), 0o600); err != nil {
 		return false, fmt.Sprintf("the reclaim could not be recorded (%v)", err)
 	}
-	log.WarningLog.Printf("daemon unit %s has been active for a while without its daemon answering; restarting it through the service manager", autostartUnitName)
-	if err := runEnsureManagerCommand(time.Now().Add(ensureUnitStartTimeout), "systemctl", "--user", "restart", autostartUnitName); err != nil {
-		log.WarningLog.Printf("reclaiming daemon unit %s: %v", autostartUnitName, err)
+	unit, restart := autostartUnitName, []string{"systemctl", "--user", "restart", autostartUnitName}
+	if autostartGOOS == "darwin" {
+		unit, restart = launchdServiceTarget(), []string{"launchctl", "kickstart", "-k", launchdServiceTarget()}
+	}
+	log.WarningLog.Printf("daemon unit %s has been active for a while without its daemon answering; restarting it through the service manager", unit)
+	if err := runEnsureManagerCommand(time.Now().Add(ensureUnitStartTimeout), restart[0], restart[1:]...); err != nil {
+		log.WarningLog.Printf("reclaiming daemon unit %s: %v", unit, err)
 	}
 	return true, ""
+}
+
+// unreadableLaunchdStart stands in for a start launchd would not describe.
+// The record notes when the reads began failing and when they last failed;
+// once they have failed for unitStartingGrace, the stand-in counts as wedged
+// and is reclaimed once like any other start. A gap longer than the grace
+// ends the episode, so an old one cannot make a new one look long. Darwin
+// only: on linux an unreadable stamp keeps meaning wait.
+func unreadableLaunchdStart(record string, now time.Time) unitActivation {
+	var first, last int64
+	if data, err := os.ReadFile(record); err == nil {
+		_, _ = fmt.Sscanf(string(data), "unreadable %d %d", &first, &last)
+	}
+	if first == 0 || now.Sub(time.UnixMilli(last)) > unitStartingGrace {
+		first = now.UnixMilli()
+	}
+	if err := os.WriteFile(record, []byte(fmt.Sprintf("unreadable %d %d\n", first, now.UnixMilli())), 0o600); err != nil {
+		// Unrecorded, the episode cannot be timed: keep waiting.
+		first = now.UnixMilli()
+	}
+	return unitActivation{
+		State:        "active",
+		InvocationID: fmt.Sprintf("unreadable since %d", first),
+		StartedAt:    time.UnixMilli(first),
+	}
 }
 
 func describeStartingUnit(act unitActivation) string {

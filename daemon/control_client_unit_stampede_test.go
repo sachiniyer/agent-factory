@@ -65,17 +65,7 @@ type fakeSystemdUnit struct {
 func installFakeSystemdUnit(t *testing.T, bootDelay time.Duration, activatedAgo time.Duration) *fakeSystemdUnit {
 	t.Helper()
 	_, _ = installEnsureTestUnitAndManager(t, false)
-	u := &fakeSystemdUnit{
-		t:         t,
-		stateDir:  t.TempDir(),
-		bootDelay: bootDelay,
-		stop:      make(chan struct{}),
-		done:      make(chan struct{}),
-	}
-	u.writeClock()
-	u.writeState("activated", strconv.FormatInt((fakeUnitClockNow()-activatedAgo).Microseconds(), 10))
-	u.writeState("restarts", "")
-
+	u := newFakeUnit(t, bootDelay, activatedAgo)
 	st := shellQuote(u.stateDir)
 	script := "#!/bin/sh\n" +
 		"case \"$2\" in\n" +
@@ -86,15 +76,38 @@ func installFakeSystemdUnit(t *testing.T, bootDelay time.Duration, activatedAgo 
 		"  reset-failed) exit 0;;\n" +
 		"esac\n" +
 		"exit 64\n"
-	managerDir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(managerDir, "systemctl"), []byte(script), 0o700); err != nil {
-		t.Fatalf("write fake systemctl: %v", err)
-	}
-	t.Setenv("PATH", managerDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	u.installManager("systemctl", script)
+	return u
+}
 
+// newFakeUnit is the manager-independent half of a fake unit: its state files
+// and the loop that boots a daemon after each start. The caller installs the
+// manager binary that reads and writes those files.
+func newFakeUnit(t *testing.T, bootDelay time.Duration, activatedAgo time.Duration) *fakeSystemdUnit {
+	t.Helper()
+	u := &fakeSystemdUnit{
+		t:         t,
+		stateDir:  t.TempDir(),
+		bootDelay: bootDelay,
+		stop:      make(chan struct{}),
+		done:      make(chan struct{}),
+	}
+	u.writeClock()
+	u.writeState("activated", strconv.FormatInt((fakeUnitClockNow()-activatedAgo).Microseconds(), 10))
+	u.writeState("restarts", "")
 	go u.run()
 	t.Cleanup(u.close)
 	return u
+}
+
+// installManager puts script first on PATH as the manager binary name.
+func (u *fakeSystemdUnit) installManager(name, script string) {
+	u.t.Helper()
+	managerDir := u.t.TempDir()
+	if err := os.WriteFile(filepath.Join(managerDir, name), []byte(script), 0o700); err != nil {
+		u.t.Fatalf("write fake %s: %v", name, err)
+	}
+	u.t.Setenv("PATH", managerDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 }
 
 func (u *fakeSystemdUnit) writeState(name, value string) {
