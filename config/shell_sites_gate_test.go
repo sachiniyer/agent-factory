@@ -114,6 +114,12 @@ var shellSiteRegistry = map[string][]classifiedSite{
 			"warning — a repository must not choose a program af runs with the operator's credentials " +
 			"(TestInRepoConfigRejectsMoveCmd, config/inrepo_move_cmd_test.go).",
 	}},
+	"daemon/archive_cleanup.go:runArchiveCleanupCommand": {{
+		class: operatorConfig, keys: []string{"archive_cleanup_command"},
+		note: "the operator's archive cleanup hook (#6316), run as `sh -c <command>` on the daemon box for each " +
+			"session archived past archive_cleanup_after. THE USER CHOOSES IT: both keys are global-only manifest " +
+			"keys, so an in-repo or personal-project value is a load error (TestArchiveCleanupKeysAreGlobalOnly).",
+	}},
 	"internal/pushcred/tokensource.go:runTokenCommand": {{
 		class: operatorConfig, keys: []string{"hook_credentials.push_token_command"},
 		note: "the operator's token command for lent push credentials (#8655), run as `sh -c <command>` on the " +

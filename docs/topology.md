@@ -39,6 +39,18 @@ want a clean machine per session, or many at once. `backend = "sandbox"` is the
 listed-host path through your own ssh command, for jump hosts and bastions; see
 [Sandbox backend](backends.md#sandbox-backend).
 
+To make one the default, set
+[`default_backend`](configuration.md#global-config):
+`af config set default_backend hook` for every project, or
+`af config set --project <p> default_backend ssh` for one. Nothing switches by
+itself: with the key unset, sessions stay local even after you add hosts. A
+repository's own checked-in `backend` wins over it, and the create says so.
+Scheduled and watch tasks ignore it and run where the task's `host` or the
+repository's `backend` puts them, on the daemon box by default. A session you
+coordinate others from (one titled `root`, say) is an ordinary session, so start
+it with `--backend local` to keep it on the daemon box. `--backend local` is
+also the way back for any single session.
+
 ## A worked setup
 
 A daemon box called `box`, one listed host called `build`, both on a tailnet,
@@ -118,7 +130,9 @@ af sessions create fix-login --repo <path from af projects list> --host build \
 Against a remote daemon, `--repo` is a path on the daemon box and is required.
 `--host` implies `--backend ssh`. The TUI and web pickers offer the same hosts.
 To make a host the default for a repository, commit `backend = "ssh"` to its
-`.agent-factory/config.toml` and rely on `default_host`.
+`.agent-factory/config.toml` and rely on `default_host`. To make it your default
+everywhere without committing anything, run `af config set default_backend ssh`
+on `box`; see [Choosing where sessions run](#choosing-where-sessions-run).
 
 A few verbs act on files that exist only on the daemon box, so they refuse a
 remote target: `af hosts`, `af token`, `af daemon restart`/`install`,

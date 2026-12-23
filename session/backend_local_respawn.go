@@ -822,10 +822,12 @@ func respawnLaunchProgram(i *Instance, resolvedProgram, declarationBase string,
 	var refusal resumeRefusal
 	if resume {
 		rewritten, ok, decline := prepareExactResumeConversation(i, program)
+		resumed := ""
 		switch {
 		case ok:
 			program = rewritten
 			refusal.notice = decline.notice
+			resumed = i.resumableConversation().ID
 		case decline.startsOnRecorded:
 			// The recorded id holds no transcript: start Claude on it (#7215).
 			program = rewritten
@@ -836,6 +838,7 @@ func respawnLaunchProgram(i *Instance, resolvedProgram, declarationBase string,
 				program, refusal.replacement = planReplacementConversation(program)
 			}
 		}
+		i.setLaunchResumed(resumed)
 	} else {
 		// A re-spawn is never the instance's first launch, so a fresh start must
 		// not come up on the instance id (planCreateConversation, #7211).

@@ -333,6 +333,9 @@ func TestUncommittedMoveDestinationIsNeitherWokenNorReattached(t *testing.T) {
 				require.True(t, inst.MoveOwnsDestination())
 				require.ErrorIs(t, inst.ReattachSandbox(), ErrReattachIneligible)
 				require.ErrorIs(t, inst.WakeUnreachableHost(t.Context(), nil, nil), ErrHostWakeNotRun)
+				require.ErrorIs(t, inst.ReconnectWokenRuntime(nil), errMoveOwnsDestination)
+				_, rerr := inst.RestartDeadAgentServer(t.Context(), nil, OpNone)
+				require.ErrorIs(t, rerr, errMoveOwnsDestination)
 				require.False(t, fx.ran(t, "resume-ran.log"), "resume_cmd must not run for a sandbox recovery may reap")
 				require.True(t, inst.HookRuntimeUnbound(), "nothing was bound")
 				return

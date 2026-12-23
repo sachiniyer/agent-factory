@@ -1654,9 +1654,26 @@ it keeps working. A repo whose hook uses `launch_cmd` is refused.
 
 - **The agent must be idle.** A working agent is refused; move it once its
   turn is done. af stops it, and confirms the stop, before anything is copied.
-- **The conversation does not move yet.** The agent starts fresh in the sandbox
-  with a brief: `--brief`, or the session's stored prompt, plus what is on the
-  branch. The output's `conversation.carry_failure` says so.
+- **A claude or codex conversation moves with it.** Once the agent is stopped,
+  af locates the conversation the way an account handoff does, copies the
+  transcript (and claude's per-session files) into the sandbox's store over the
+  sandbox's ssh connection, and proves every file identical there before it
+  installs it. The store is the session's account scope when it has one, else
+  the sandbox user's own (`CLAUDE_CONFIG_DIR` or `~/.claude`, `CODEX_HOME` or
+  `~/.codex`). A store that already holds a different file at any of those
+  paths refuses the carry: nothing there is overwritten. The local transcript
+  stays where it is. The move counts the conversation as carried only when the
+  sandbox's launch reports it resumed it, and the agent then gets a short
+  notice that it moved (plus `--brief`, if given). Otherwise the agent starts
+  fresh, and the reason says the copy stays in the sandbox user's store under
+  its conversation id. Any other agent, a conversation that is no longer the
+  newest, or a copy that fails starts fresh with a brief instead (`--brief`, or
+  the session's stored prompt, plus what is on the branch); a copy that fails
+  its check installs nothing. A copy in the sandbox user's own store (not the
+  account scope) stays there even when the move rolls back, so a later move of
+  the same conversation to the same host finds it different and starts fresh,
+  saying why. The output's `conversation` object, and the move's entry in the
+  handoff ledger (`af sessions get`), say which.
 - **What moves.** The branch and every uncommitted and untracked file, carried
   in a git bundle and verified by tree hash in the sandbox before the agent
   starts there. Everything arrives unstaged. Files git ignores (`.env`,
@@ -2331,7 +2348,8 @@ of the session branch** — the durable workspace is the branch on GitHub
   the agent. The session resumes from the pushed branch state.
 
 **A session whose branch already exists on `origin`** (#5571 W8.7). On every
-backend, local included, a create continues a branch of the session's name that
+backend, local included, and also in a `provision_cmd` sandbox that adopts a
+`workspace_seed`, a create continues a branch of the session's name that
 already exists on `origin`, as long as it holds work that origin's default branch
 does not contain. af makes the session branch from it, so a later archive push
 is a fast-forward. Before this change it started a second branch of the same
@@ -2345,9 +2363,6 @@ remembers. `git fetch` does not prune, so a branch deleted on origin is not
 continued from its stale tracking ref, and af leaves that ref alone. af never
 deletes or rewrites a branch on your remote: kill removes only the local
 branch af created.
-The one exception is a `provision_cmd` sandbox with `workspace_seed`: it still
-starts the branch from the default branch, so choose a session name there that
-is not already a branch on `origin`.
 
 The `ssh`/`sandbox` `af sessions archive` default instead **preserves the
 workspace on its host** (W8.5): the agent stops and the session directory is kept

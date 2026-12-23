@@ -751,7 +751,7 @@
       },
       "verdict": "deliberate",
       "issue": "#6776",
-      "notes": "The durable rails (#6776 slice 5): the mover halt record (on_failure), refusal backoffs, and the recent-move ledger the switch-loop rail and anti-pile-on credits count — keyed by stable session identity, never titles. `af accounts handoff status` serves the same HandoffStatus RPC answer on every transport; `af accounts handoff reset` clears exactly the one record the operator names (halt | backoff | moves, --session scoping the latter two), never silently clearing sibling rails. A halt is never silent (R16): it rides the served mover line on QuotaReport, so the TUI and web render it in their Usage sections alongside `af quota` — partial here because a dedicated sidebar badge lands with the live-mover slice, when the badge has a mover to report on; HandoffStatus already serves the field it will read. reset stays CLI-only by design: it is the operator's repair verb over fleet rails, and POST /v1/HandoffReset|HandoffStatus are deliberately not sandboxAllowed — like QuotaReport the records name the operator's session identities and account names with no session owner to narrow to."
+      "notes": "The durable rails (#6776 slice 5): the mover halt record (on_failure), refusal backoffs, and the recent-move ledger the switch-loop rail and anti-pile-on credits count — keyed by stable session identity, never titles. `af accounts handoff status` serves the same HandoffStatus RPC answer on every transport; `af accounts handoff reset` clears exactly the one record the operator names (halt | backoff | moves | quarantine, --session scoping backoff and moves, --path scoping quarantine to one carried file or account home), never silently clearing sibling rails. Status also lists the carry quarantine. A halt is never silent (R16): it rides the served mover line on QuotaReport, so the TUI and web render it in their Usage sections alongside `af quota` — partial here because a dedicated sidebar badge lands with the live-mover slice, when the badge has a mover to report on; HandoffStatus already serves the field it will read. reset stays CLI-only by design: it is the operator's repair verb over fleet rails, and POST /v1/HandoffReset|HandoffStatus are deliberately not sandboxAllowed — like QuotaReport the records name the operator's session identities and account names with no session owner to narrow to."
     },
     {
       "id": "session.account-login",
@@ -1119,7 +1119,7 @@
       },
       "verdict": "real-gap",
       "issue": "#8656",
-      "notes": "Staged by the approved split on #8656. The CLI sets backend (`af sessions handoff --backend hook`, PR 2b) for the daemon's move (local → hook, fresh conversation). The TUI and web backend choice is a tracked gap, PR 7, sent only after hook → local (PR 5) has merged."
+      "notes": "Staged by the approved split on #8656. The CLI sets backend (`af sessions handoff --backend hook`, PR 2b) for the daemon's move (local → hook, carrying a claude or codex conversation). The TUI and web backend choice is a tracked gap, PR 7, sent only after hook → local (PR 5) has merged."
     },
     {
       "id": "session.handoff-delivery-confirm",
@@ -2398,6 +2398,7 @@
       "af accounts handoff --help": "meta.discovery",
       "af accounts handoff reset --help": "meta.discovery",
       "af accounts handoff reset --json": "cli.json-envelope",
+      "af accounts handoff reset --path": "handoff.mover-rails",
       "af accounts handoff reset --session": "handoff.mover-rails",
       "af accounts handoff status --help": "meta.discovery",
       "af accounts handoff status --json": "cli.json-envelope",
@@ -2565,6 +2566,7 @@
       "af sessions prune --all": "session.prune",
       "af sessions prune --apply": "session.prune",
       "af sessions prune --forget-record": "session.prune",
+      "af sessions prune --id": "session.prune",
       "af sessions prune --yes": "session.prune",
       "af sessions prune --help": "meta.discovery",
       "af sessions prune --older-than": "session.prune",

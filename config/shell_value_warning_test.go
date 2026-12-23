@@ -155,6 +155,12 @@ func TestWarnedShellValueKeys_EachOneActuallyWarns(t *testing.T) {
 			require.NoError(t, err)
 			return warnings.String()
 		},
+		"archive_cleanup_command": func(t *testing.T) string {
+			warnings := captureLog(t, &aflog.WarningLog)
+			_, err := parseConfigTOML([]byte("archive_cleanup_command = \"exec -- ./cleanup.sh\"\n"), "global.toml")
+			require.NoError(t, err)
+			return warnings.String()
+		},
 		"move_cmd": func(t *testing.T) string {
 			warnings := captureLog(t, &aflog.WarningLog)
 			_, err := parseConfigTOML([]byte("move_cmd = \"exec -- ./move.sh\"\n"), "global.toml")

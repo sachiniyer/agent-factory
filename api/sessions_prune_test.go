@@ -26,6 +26,7 @@ func resetPruneFlags(t *testing.T) {
 		sessionsPruneOlderThanStr = ""
 		sessionsPruneApplyFlag = false
 		sessionsPruneYesFlag = false
+		sessionsPruneIDFlag = ""
 	}
 	t.Cleanup(reset)
 	reset()

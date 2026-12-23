@@ -320,10 +320,10 @@ Inspect and reset the automatic account-handoff rails
 Inspect and reset the durable rails the automatic account handoff keeps.
 
 status shows the resolved mode, whether the daemon's engine is observing, the
-recorded halt, refusal backoffs, and the recent-move ledger the switch-loop
-rail and move credits count. reset clears the ONE record you name — halt,
-backoff, or moves — and nothing else, so clearing a halt can never silently
-take the loop history or a held report with it.
+recorded halt, refusal backoffs, the recent-move ledger the switch-loop rail
+and move credits count, and the carry quarantine. reset clears the ONE record
+you name — halt, backoff, moves, or quarantine — and nothing else, so clearing
+a halt can never silently take the loop history or a held report with it.
 
 The rails live in the daemon host's af home; both verbs go through the daemon
 API. With --daemon-url (or AF_DAEMON_URL) they act on the targeted daemon.
@@ -353,14 +353,19 @@ Clear one durable rail record, and only the one named:
   af accounts handoff reset halt                    clear the recorded mover halt
   af accounts handoff reset backoff [--session K]   clear refusal backoffs
   af accounts handoff reset moves   [--session K]   clear recent-move entries
+  af accounts handoff reset quarantine [--path P]   clear the carry quarantine
 
 --session scopes backoff and moves to one stable session key (see
 `af accounts handoff status`); halt is mover-level and takes none.
+--path scopes quarantine to one carried file or account home, as status
+prints it. Clearing a quarantine makes af count that file's or account's
+usage readings as its own again, so clear one only once you know the copied
+readings are gone or don't matter.
 A reset that matches nothing reports so — it is not an error. The change lands
 through the daemon, on the daemon the command targets.
 
 ```
-af accounts handoff reset <halt|backoff|moves> [flags]
+af accounts handoff reset <halt|backoff|moves|quarantine> [flags]
 ```
 
 **Flags**
@@ -368,6 +373,7 @@ af accounts handoff reset <halt|backoff|moves> [flags]
 | Flag | Type | Description |
 |------|------|-------------|
 | `--json` |  | Output the {data,error} JSON envelope |
+| `--path` | `string` | Scope quarantine to one carried file or account home |
 | `--session` | `string` | Scope backoff/moves to one stable session key |
 
 **Global flags**
@@ -385,8 +391,11 @@ Show the durable rails the automatic account handoff keeps:
 
 the resolved account_handoff.mode (absent table ≡ off ≡ no machinery), whether
 the daemon's engine is observing, the recorded mover halt, refusal backoffs,
-and the recent-move ledger — the records the switch-loop rail (max_moves inside
-max_moves_window) and the anti-pile-on move credits count.
+the recent-move ledger — the records the switch-loop rail (max_moves inside
+max_moves_window) and the anti-pile-on move credits count — and the carry
+quarantine: carried files whose copied span af could not record, and account
+homes with too many of them. Their usage readings never count as proof that a
+limit has lifted.
 
 The records are keyed by stable session identity, never by title; a live
 session's title is attached only as a label.
@@ -1264,6 +1273,10 @@ Settable keys:
   on_archive_command         shell command run before a local worktree moves into the archive, or "" to disable
   move_cmd                   script run on the daemon host when moving a live session to a
                              sandbox, or "" for none (global-only)
+  archive_cleanup_after      age (e.g. 30d, 2w, 720h) after which the daemon runs archive_cleanup_command
+                             for an archived session, or "" to disable (global-only)
+  archive_cleanup_command    shell command run once per archived session past archive_cleanup_after,
+                             e.g. af sessions prune --id "$AF_SESSION_ID" --older-than 30d --apply --yes (global-only)
   worktree_root              subdirectory | sibling
   projects_root              absolute path on the daemon host where af projects add <git-url> clones (default <af home>/projects)
   detach_keys                string (e.g. ctrl-w)
@@ -3188,8 +3201,12 @@ docker or hook sessions, cannot be handed off yet.
 --backend hook moves a local session to a provision_cmd hook sandbox, keeping
 its title, mailbox, parent, account and branch. It changes one thing, so it
 cannot be combined with --to or --account. The agent must be idle; it is
-stopped, and it starts fresh in the sandbox with a brief (--brief, or the
-session's stored prompt), because its conversation does not move yet.
+stopped first. A claude or codex conversation is copied to the sandbox,
+verified there, never over a different file, and counted as carried once the
+sandbox's launch resumes it; the agent gets a short notice (plus --brief). The
+local transcript stays where it is. Any other agent, or a copy that fails, starts fresh
+with a brief (--brief, or the session's stored prompt), and the output's
+conversation.carry_failure says why.
 Committed work and uncommitted and untracked files move and are verified on
 arrival; files git ignores (.env, node_modules) do not. The old local worktree
 is kept, moved aside under <worktree root>/.af-moved/ and detached, and the
@@ -3399,6 +3416,11 @@ ignored files are skipped with their reasons. A session whose origin
 repository is gone is refused too: the archived tree may be the work's last
 copy, so it is reported, not counted reclaimable.
 
+--id <session-id> limits the run to that one session, in whichever project
+holds it — the form archive_cleanup_command uses (#6316). If that session is
+skipped, the command prints the result and exits non-zero, naming the reason,
+so a hook never mistakes a refusal for a cleanup.
+
 --forget-record marks the skips taken on IDENTITY grounds — the occupant at
 the recorded archive path is not provably the session's. On a dry run it only
 marks them ("forgettable": true). With --apply those rows' af records are
@@ -3417,7 +3439,7 @@ one — a read must not write even a socket or a log. With no daemon up it
 refuses with guidance; pass --daemon-url or start af first.
 
 ```
-af sessions prune --older-than <duration> [--repo <path> | --all] [--apply [--yes]] [flags]
+af sessions prune --older-than <duration> [--repo <path> | --all | --id <session-id>] [--apply [--yes]] [flags]
 ```
 
 **Flags**
@@ -3427,6 +3449,7 @@ af sessions prune --older-than <duration> [--repo <path> | --all] [--apply [--ye
 | `--all` |  | Span every project instead of only the current/--repo one |
 | `--apply` |  | Delete the archived worktrees the dry run lists (the branch is kept; the row stays as a pruned tombstone) |
 | `--forget-record` |  | Mark skips taken on identity grounds; with --apply, drop those rows' af records while leaving their directories in place |
+| `--id` | `string` | Limit the run to the session with this stable id; exits non-zero, naming the reason, when that session is skipped |
 | `--older-than` | `string` | Report sessions archived longer than this duration ago (required, for example 30d or 720h for thirty days) |
 | `--yes` |  | With --apply: skip the confirmation prompt (required when stdin is not a terminal) |
 

@@ -3,11 +3,15 @@ package handoff
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"math"
 	"path/filepath"
+	"slices"
+	"strings"
 	"time"
 
 	"github.com/sachiniyer/agent-factory/config"
+	"github.com/sachiniyer/agent-factory/internal/printsafety"
 )
 
 // This file owns auto-handoff-rails.json — the durable records v1.0.345
@@ -771,6 +775,50 @@ func (s *RailsStore) NoteUnrecordedCarry(path, accountDir string, covered int64,
 		return nil
 	})
 	return quarantined, err
+}
+
+// ClearQuarantine drops the quarantine of the file or account home at path,
+// named raw or in the form status prints, or all of it when path is empty,
+// re-trusting their usage (an operator's call). A printed form that several
+// records share is refused. It reports how many cleared.
+func (s *RailsStore) ClearQuarantine(path string) (int, error) {
+	rails, err := s.Load()
+	if err != nil {
+		return 0, err
+	}
+	keys := slices.Concat(slices.Collect(maps.Keys(rails.UnrecordedCarries)), slices.Collect(maps.Keys(rails.QuarantinedAccounts)))
+	if path != "" {
+		var printed []string
+		for _, k := range keys {
+			if k == path || k == filepath.Clean(path) {
+				printed = []string{k}
+				break
+			} else if printsafety.Field(k) == path {
+				printed = append(printed, k)
+			}
+		}
+		if len(printed) > 1 {
+			slices.Sort(printed)
+			return 0, fmt.Errorf("--path %q matches %d quarantine records; name one by its full path: %s", path, len(printed), strings.Join(printed, ", "))
+		}
+		keys = printed
+	}
+	if len(keys) == 0 {
+		return 0, nil
+	}
+	return len(keys), s.mutate(func(rails *Rails) error {
+		for _, k := range keys {
+			delete(rails.UnrecordedCarries, k)
+			delete(rails.QuarantinedAccounts, k)
+		}
+		if len(rails.UnrecordedCarries) == 0 {
+			rails.UnrecordedCarries = nil
+		}
+		if len(rails.QuarantinedAccounts) == 0 {
+			rails.QuarantinedAccounts = nil
+		}
+		return nil
+	})
 }
 
 // noteAccountQuarantine writes the account-level overflow flag for dir.
