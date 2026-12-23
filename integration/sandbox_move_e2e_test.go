@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -30,7 +31,9 @@ import (
 //   - it logs every launch's directory and arguments to
 //     $HOME/af-move-e2e-agent.log, and its pid to $HOME/af-move-e2e-agent.pids
 //     (exec keeps it), so the test can tell which conversation each launch
-//     resumed and whether an agent still runs;
+//     resumed and whether an agent still runs; and a line for each turn it
+//     finishes to $HOME/af-move-e2e-turns.log, so the test can wait out the
+//     turn a move's brief starts;
 //   - it answers a submitted prompt the way claude does, which is what af takes
 //     as proof the prompt was submitted: its composer between two rules, and
 //     above it a status row whose timer ticks while the turn runs. A stub that
@@ -59,6 +62,7 @@ while IFS= read -r line; do
   while IFS= read -r -t 0.2 more; do :; done
   for s in 1 2 3 4 5 6; do frame "✻ Working… (${s}s)"; sleep 1; done
   frame "✻ Worked for 6s"
+  printf '%s\n' "$dir" >> "$HOME/af-move-e2e-turns.log"
 done
 `
 
@@ -175,6 +179,7 @@ printf '{"deleted":true}\n'`, stateDir, home, failOnce, failOnce, deletesLog, de
 	conv := mv.localConversationID()
 	mv.appendLocalTranscript(conv, `{"type":"user","message":"local turn"}`)
 
+	turns := mv.sandboxTurns()
 	toHook := mv.handoff(title, "--backend", "hook")
 	sbx, _ := toHook["workspace"].(string)
 	if toHook["to_backend"] != "hook" || sbx == "" || !carried(toHook) {
@@ -200,7 +205,7 @@ printf '{"deleted":true}\n'`, stateDir, home, failOnce, failOnce, deletesLog, de
 	if row := mv.row(title); row.BackendType != "remote" || row.Move != nil {
 		t.Fatalf("after the move to hook the row is %s with move %+v", row.BackendType, row.Move)
 	}
-	mv.waitBriefDelivered(title)
+	mv.waitBriefDone(title, turns)
 
 	// --- 2. work in the sandbox ---------------------------------------------
 	gitID := "git -c safe.directory='*' -c user.name=e2e -c user.email=e2e@example.com -C " + shQuote(sbx) + " "
@@ -289,13 +294,13 @@ printf '{"deleted":true}\n'`, stateDir, home, failOnce, failOnce, deletesLog, de
 	const second = "sbx-back-e2e"
 	mv.createLocal(second)
 	mv.localConversationIDFor(mv.row(second).Worktree.WorktreePath)
+	turns = mv.sandboxTurns()
 	toHook2 := mv.handoff(second, "--backend", "hook")
 	sbx2, _ := toHook2["workspace"].(string)
 	if toHook2["to_backend"] != "hook" || sbx2 == "" {
 		t.Fatalf("second move to hook = %v", toHook2)
 	}
-	mv.waitIdle(second)
-	mv.waitBriefDelivered(second)
+	mv.waitBriefDone(second, turns)
 	networkOrigin(t, host, sbx2)
 	writeFile(t, failOnce, "armed\n", 0644)
 	failed := mv.handoff(second, "--backend", "local")
@@ -445,14 +450,31 @@ func (m *moveE2E) deletes(title string) []string {
 	return out
 }
 
-// waitBriefDelivered waits for the move's brief to be confirmed delivered to
-// the sandbox's agent: until then the session owes it, and every later move
-// refuses on that (#8785).
-func (m *moveE2E) waitBriefDelivered(title string) {
+// sandboxTurns counts the turns the sandbox's agents have finished.
+func (m *moveE2E) sandboxTurns() int {
+	m.t.Helper()
+	n, err := strconv.Atoi(m.host.exec(m.t, "cat /root/af-move-e2e-turns.log 2>/dev/null | wc -l"))
+	if err != nil {
+		m.t.Fatalf("counting the sandbox agents' finished turns: %v", err)
+	}
+	return n
+}
+
+// waitBriefDone waits out the brief a move to hook delivers to the sandbox's
+// agent, given the finished turns counted before the move, in order:
+// confirmed delivered (until then the session owes it, and every later move
+// refuses on that); the turn it starts finished; and only then the row idle,
+// since a row can read idle from a capture taken before the brief landed, and
+// a move refuses a working agent.
+func (m *moveE2E) waitBriefDone(title string, turnsBefore int) {
 	m.t.Helper()
 	waitFor(m.t, "the move's brief to be confirmed delivered", 30*time.Second, func() bool {
 		return m.row(title).PendingHandoffMission == ""
 	})
+	waitFor(m.t, "the sandbox's agent to finish the brief's turn", 60*time.Second, func() bool {
+		return m.sandboxTurns() > turnsBefore
+	})
+	m.waitIdle(title)
 }
 
 // deletePhase is the move phase title's own row had when delete_cmd logged
