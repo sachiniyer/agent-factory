@@ -14,30 +14,17 @@ import (
 	"github.com/sachiniyer/agent-factory/internal/shellsuggest"
 )
 
-// defaultRemoteConfig resolves the remote-hook backend for the repository
-// containing the current working directory. It returns nil hooks — and no
-// error — whenever remote checks should skip cleanly: cwd is not inside a git
-// repo, or the repo configures no remote backend. This is the production
-// resolver; tests inject their own via Options.remoteConfig to stay hermetic.
-func defaultRemoteConfig() (*config.RemoteHooks, string, error) {
-	cwd, err := readableCurrentDir()
-	if err != nil {
-		return nil, "", err
+// remoteConfigFor resolves the remote-hook backend for the run's shared repo
+// probe (scanContext.repoProbe), so this section and the repo header read one
+// observation. Nil hooks and no error mean the remote checks skip cleanly: the
+// cwd is outside git — only ErrNotGitRepository says so — or the repo
+// configures no remote backend. Any other probe failure comes back with an
+// empty root: the repository, and so its [remote_hooks], could not be read.
+func remoteConfigFor(repo *config.RepoContext, err error) (*config.RemoteHooks, string, error) {
+	if errors.Is(err, config.ErrNotGitRepository) {
+		return nil, "", nil
 	}
-	repo, err := config.RepoFromPath(cwd)
 	if err != nil {
-		// Only ErrNotGitRepository is a verdict that the path is outside git;
-		// it alone entitles the remote checks to skip cleanly. An answered git
-		// refusal (dubious ownership, an unreadable .git, an invalid gitfile)
-		// or an unanswered probe says nothing about whether this is a
-		// repository, so the in-repo [remote_hooks] layer could not be
-		// inspected — surface the error so checkRemoteSetup warns instead of
-		// emitting a false PASS that contradicts the repo header and agent
-		// rows (config/repo.go, ErrNotGitRepository doc; #3794's twin, which
-		// fixed checkGit/checkAgentPrograms for this same class).
-		if errors.Is(err, config.ErrNotGitRepository) {
-			return nil, "", nil
-		}
 		return nil, "", err
 	}
 	cfg, err := config.ResolveConfigForRepo(repo)
@@ -58,33 +45,25 @@ func defaultRemoteConfig() (*config.RemoteHooks, string, error) {
 func checkRemoteSetup(ctx *scanContext, report *Report) {
 	resolve := ctx.opts.remoteConfig
 	if resolve == nil {
-		resolve = defaultRemoteConfig
+		resolve = func() (*config.RemoteHooks, string, error) { return remoteConfigFor(ctx.repoProbe()) }
 	}
 	hooks, repoRoot, err := resolve()
-	if err != nil {
-		if repoRoot == "" {
-			// A probe or cwd failure: the repository itself could not be
-			// inspected, so the in-repo [remote_hooks] layer could not be
-			// read. Report it the same way the repo header and agent checks
-			// do (#3794's twin), surfacing git's own diagnostic rather than
-			// the false PASS the catch-all in defaultRemoteConfig used to
-			// produce for every non-ErrNotGitRepository failure. repoRoot is
-			// empty exactly when the probe never reached a resolvable repo;
-			// a config-resolution failure carries the resolved root instead.
-			cwd := "<unknown>"
-			if wd, dirErr := readableCurrentDir(); dirErr == nil {
-				cwd = wd
-			}
-			rerunCmd := "af doctor"
-			if ctx.opts.Setup {
-				rerunCmd = "af doctor --setup"
-			}
-			detail, remediation := repoNotInspectableDetail(cwd, err, rerunCmd)
-			report.Warn(sectionRemote, "remote config", detail, remediation, false)
-			return
+	if err != nil && repoRoot == "" {
+		// The repository could not be inspected: say so as the repo header
+		// and agent rows do, not "not configured" (#8772).
+		cwd := "<unknown>"
+		if wd, dirErr := readableCurrentDir(); dirErr == nil {
+			cwd = wd
 		}
-		// Config resolution failure: the repo resolved but its in-repo config
-		// could not be loaded.
+		rerunCmd := "af doctor"
+		if ctx.opts.Setup {
+			rerunCmd = "af doctor --setup"
+		}
+		detail, remediation := repoNotInspectableDetail(cwd, err, rerunCmd)
+		report.Warn(sectionRemote, "remote config", detail, remediation, false)
+		return
+	}
+	if err != nil {
 		report.Warn(sectionRemote, "remote config", fmt.Sprintf("could not resolve remote-hook config for this repo: %v", err),
 			"fix the repo .agent-factory config and rerun `af doctor`", false)
 		return
