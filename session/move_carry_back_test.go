@@ -115,6 +115,7 @@ func TestCarryBackSavesWhatItWillNotReplace(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			rt := newRoundTrip(t, tmux.ProgramClaude)
 			require.NoError(t, os.WriteFile(filepath.Join(rt.store, rt.rel), []byte(local), 0o600))
+			require.NoError(t, os.RemoveAll(filepath.Join(rt.store, strings.TrimSuffix(rt.rel, ".jsonl"))))
 			saveDir := filepath.Join(t.TempDir(), "moved-conversations", "id")
 			saved, why, err := InstallMoveCarryBack(rt.archive, rt.conv, rt.local, ambientCarryRoot(rt.store), saveDir)
 			require.NoError(t, err)
@@ -122,6 +123,8 @@ func TestCarryBackSavesWhatItWillNotReplace(t *testing.T) {
 			require.Contains(t, why, c.why)
 			got, _ := os.ReadFile(filepath.Join(rt.store, rt.rel))
 			require.Equal(t, local, string(got), "the local copy is untouched")
+			require.NoDirExists(t, filepath.Join(rt.store, strings.TrimSuffix(rt.rel, ".jsonl")),
+				"and nothing is left behind: the per-session files are not copied")
 			st, err := os.Stat(saved)
 			require.NoError(t, err)
 			require.Equal(t, os.FileMode(0o700), st.Mode().Perm())

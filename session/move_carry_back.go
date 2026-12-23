@@ -361,6 +361,11 @@ func carryBackConflict(store carryRoot, transcript string, conv AgentConversatio
 // the conversation was not installed, or "".
 func installCarryBack(stage string, store carryRoot, transcript string, conv AgentConversationData) string {
 	const partial = "; per-session files copied before the failure stay in the local store, beside the local copy"
+	// The transcript is judged first, reading only, so a local copy that differs
+	// or is longer leaves nothing behind — not even claude's per-session files.
+	if why := judgeCarryBack(stage, store, transcript); why != "" {
+		return why
+	}
 	src := ambientCarryRoot(stage)
 	if aux := strings.TrimSuffix(transcript, ".jsonl"); conv.Agent == tmux.ProgramClaude {
 		if _, err := os.Stat(filepath.Join(stage, aux)); err == nil {
@@ -370,25 +375,52 @@ func installCarryBack(stage string, store carryRoot, transcript string, conv Age
 		}
 	}
 	outcome, err := carryConversationFileOutcome(src, store, transcript, true)
-	var ce *carryError
-	if errors.As(err, &ce) && ce.reason == carryTargetDivergesReason {
-		return "the local copy of the conversation differs from the sandbox's, so af did not replace it"
-	}
 	if err != nil {
 		return fmt.Sprintf("installing the conversation here failed (%v)%s", err, partial)
 	}
-	if outcome.installed {
-		discardCarryDisplacement(store, transcript, outcome)
-		return ""
+	discardCarryDisplacement(store, transcript, outcome)
+	return ""
+}
+
+// judgeCarryBack is the account swap's verdict on the transcript, reading
+// only: "" when the incoming copy may be installed (no local copy, a shorter
+// prefix of it, or an equal one), otherwise why not.
+func judgeCarryBack(stage string, store carryRoot, transcript string) string {
+	src, err := os.Open(filepath.Join(stage, transcript))
+	if err != nil {
+		return fmt.Sprintf("installing the conversation here failed (%v)", err)
 	}
-	// Kept: the local copy already holds every incoming byte. Equal is done;
-	// longer is a newer copy that must not be resumed in place of the sandbox's.
-	local, lerr := os.Stat(filepath.Join(store.dir(), transcript))
-	incoming, ierr := os.Stat(filepath.Join(stage, transcript))
-	if lerr == nil && ierr == nil && local.Size() == incoming.Size() {
-		return ""
+	defer src.Close()
+	srcInfo, err := src.Stat()
+	if err != nil {
+		return fmt.Sprintf("installing the conversation here failed (%v)", err)
 	}
-	return "the local copy of the conversation is longer than the sandbox's, so af did not replace it"
+	dir, name, err := openCarryOutcomeDir(store, transcript)
+	if errors.Is(err, os.ErrNotExist) {
+		return ""
+	} else if err != nil {
+		return fmt.Sprintf("af could not read the local copy of the conversation (%v)", err)
+	}
+	defer dir.Close()
+	dst, dstInfo, err := openCarryFileAt(carryPace{}, dir, name)
+	if errors.Is(err, os.ErrNotExist) {
+		return ""
+	} else if err != nil {
+		return fmt.Sprintf("af could not read the local copy of the conversation (%v)", err)
+	}
+	defer dst.Close()
+	verdict, err := judgeCarryFile(carryPace{}, src, srcInfo, dst, dstInfo, carryNewTranscript)
+	var ce *carryError
+	switch {
+	case errors.As(err, &ce) && ce.reason == carryTargetDivergesReason:
+		return "the local copy of the conversation differs from the sandbox's, so af did not replace it"
+	case err != nil:
+		return fmt.Sprintf("af could not compare the local copy of the conversation with the sandbox's (%v)", err)
+	case verdict == carryKeepVerified && dstInfo.Size() > srcInfo.Size():
+		// A newer copy here must not be resumed in place of the sandbox's.
+		return "the local copy of the conversation is longer than the sandbox's, so af did not replace it"
+	}
+	return ""
 }
 
 // extractCarryBack writes the archive's files into stage at the paths
