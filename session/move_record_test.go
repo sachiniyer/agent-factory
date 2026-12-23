@@ -18,6 +18,7 @@ func fullMoveRecord(p move.Phase) *MoveRecord {
 		Source: MoveEndpoint{
 			BackendType: "local",
 			Worktree:    &GitWorktreeData{RepoPath: "/r", WorktreePath: "/r/wt", SessionName: "t", BranchName: "feat", BaseCommitSHA: "abc"},
+			TmuxName:    "af_t",
 		},
 		Destination: MoveEndpoint{
 			BackendType:    "remote",
@@ -25,6 +26,7 @@ func fullMoveRecord(p move.Phase) *MoveRecord {
 		},
 		Program:      "claude",
 		Conversation: &AgentConversationData{Agent: "claude", ID: "conv-1"},
+		Held:         true,
 	}
 }
 
@@ -110,6 +112,8 @@ var moveRecordClientFields = map[string]bool{
 	"MoveEndpoint.BackendType":    true,
 	"MoveEndpoint.Worktree":       false,
 	"MoveEndpoint.RuntimeCleanup": false,
+	"MoveEndpoint.TmuxName":       false,
+	"MoveRecord.Held":             true,
 }
 
 // #8656 (Codex on 0ff0b16a): every client projection — the snapshot and events
@@ -128,6 +132,7 @@ func TestMoveRecordForClients(t *testing.T) {
 	full := fullMoveRecord(move.PhaseStarting)
 	full.Source.RuntimeCleanup = &RuntimeCleanupData{Hook: &HookRuntimeCleanupData{DeleteCmd: "./delete.sh", Slug: "src"}}
 	full.Destination.Worktree = &GitWorktreeData{RepoPath: "/r", WorktreePath: "/private/dest"}
+	full.Destination.TmuxName = "af_dest"
 	requireAllSet(t, reflect.ValueOf(*full))
 
 	data := InstanceData{ID: "s1", Title: "t", BackendType: "remote", Move: full}

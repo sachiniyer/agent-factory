@@ -419,6 +419,9 @@ func (p *sandboxProvisioner) provision() (ProvisionResult, error) {
 		if err := w.configureGit(sshShortStepTimeout); err != nil {
 			return ProvisionResult{}, p.sandboxWriteErr(err)
 		}
+		if err := w.overlayMoveWorktree(sshProvisionStepTimeout); err != nil {
+			return ProvisionResult{}, p.sandboxWriteErr(err)
+		}
 	}
 	// After the clone (or the adoption) and before anything can run in the
 	// workspace: the repo-local credential helper and the gh shim for push

@@ -482,6 +482,8 @@ func opLabel(op InFlightOp) string {
 		return "Replacing"
 	case OpRespawning:
 		return "Respawning"
+	case OpMoving:
+		return "Moving"
 	}
 	return fmt.Sprintf("InFlightOp(%d)", int(op))
 }

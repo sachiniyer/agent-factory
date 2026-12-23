@@ -29,6 +29,8 @@ const (
 	tkAbortHandoff
 	tkClearOp
 	tkBeginRespawn
+	tkBeginMove
+	tkEndMove
 	numTransitionKinds
 )
 
@@ -72,6 +74,10 @@ func (k transitionKind) String() string {
 		return "ClearOp"
 	case tkBeginRespawn:
 		return "BeginRespawn"
+	case tkBeginMove:
+		return "BeginMove"
+	case tkEndMove:
+		return "EndMove"
 	}
 	return fmt.Sprintf("transitionKind(%d)", int(k))
 }
@@ -122,6 +128,14 @@ func (ev TransitionEvent) AtEpoch(epoch uint64) TransitionEvent {
 // BeginRespawn raises the OpRespawning fence for a limit resume re-spawning an
 // established session's runtime (#2997). Liveness is preserved.
 func BeginRespawn() TransitionEvent { return TransitionEvent{kind: tkBeginRespawn} }
+
+// BeginMove raises the OpMoving fence for a backend move (#8656). Liveness is
+// preserved; only a settled Running or Ready row may start one.
+func BeginMove() TransitionEvent { return TransitionEvent{kind: tkBeginMove} }
+
+// EndMove lowers the OpMoving fence once the move committed or rolled back. It
+// yields to a kill that superseded the move.
+func EndMove() TransitionEvent { return TransitionEvent{kind: tkEndMove} }
 
 // BeginCreate overlays OpCreating for an optimistic create (was SetStatus(Loading)).
 func BeginCreate() TransitionEvent { return TransitionEvent{kind: tkBeginCreate} }
@@ -522,6 +536,20 @@ var transitionTable = map[transitionKind]edgeSpec{
 		allowedFrom:      func(s stateAxes) bool { return s.op == OpReplacing },
 		target:           func(s stateAxes, _ TransitionEvent) stateAxes { return stateAxes{s.liveness, OpNone} },
 		yieldWhenBlocked: true, // a terminal kill may supersede the replacement
+		run:              runKeep,
+	},
+	tkBeginMove: {
+		allowedFrom: func(s stateAxes) bool {
+			return s.op == OpNone && (s.liveness == LiveRunning || s.liveness == LiveReady)
+		},
+		target: func(s stateAxes, _ TransitionEvent) stateAxes { return stateAxes{s.liveness, OpMoving} },
+		// The same task run continues on the destination.
+		run: runKeep,
+	},
+	tkEndMove: {
+		allowedFrom:      func(s stateAxes) bool { return s.op == OpMoving },
+		target:           func(s stateAxes, _ TransitionEvent) stateAxes { return stateAxes{s.liveness, OpNone} },
+		yieldWhenBlocked: true, // a kill may supersede the move
 		run:              runKeep,
 	},
 	tkClearOp: {
