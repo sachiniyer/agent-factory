@@ -33,6 +33,12 @@ type hookMoveSteps struct {
 	mission string
 
 	workspace, leftBehind, headSHA string
+
+	// The hook → local move (toLocalSteps) builds its own record before Run,
+	// its own destination row at move.PhaseStarting, and relaunches a sandbox
+	// on a rollback; nil means this type's own local → hook behaviour.
+	becomeDest  func() error
+	relaunchSrc func() error
 }
 
 // current is the instance that owns the row right now.
@@ -61,7 +67,9 @@ func (st *hookMoveSteps) swap(from, to *session.Instance) error {
 func (st *hookMoveSteps) Record(_ context.Context, s move.Session, p move.Phase) error {
 	switch p {
 	case move.PhaseStopping:
-		st.rec = session.NewMoveRecord(st.source.ToInstanceData(), "remote", time.Now())
+		if st.rec == nil {
+			st.rec = session.NewMoveRecord(st.source.ToInstanceData(), "remote", time.Now())
+		}
 		if err := st.source.Transition(session.BeginMove()); err != nil {
 			return err
 		}
@@ -78,6 +86,9 @@ func (st *hookMoveSteps) Record(_ context.Context, s move.Session, p move.Phase)
 			st.rec.Phase = p
 			st.dest.SetMove(st.rec)
 			return st.persist(st.dest)
+		}
+		if st.becomeDest != nil {
+			return st.becomeDest()
 		}
 		return st.becomeDestination()
 	case move.PhaseNone:
@@ -178,10 +189,16 @@ func (st *hookMoveSteps) ResumeSource(context.Context, move.Session) error {
 	if !st.stopped {
 		alive, err := st.source.AgentServer().Alive()
 		if err != nil || !alive {
-			return fmt.Errorf("the local agent's stop was never confirmed and it is not confirmed running either, so it was not relaunched: %v", err)
+			return fmt.Errorf("the source agent's stop was never confirmed and it is not confirmed running either, so it was not relaunched: %v", err)
 		}
-	} else if err := st.source.ResumeAgentAfterMove(); err != nil {
-		return err
+	} else {
+		relaunch := st.source.ResumeAgentAfterMove
+		if st.relaunchSrc != nil {
+			relaunch = st.relaunchSrc
+		}
+		if err := relaunch(); err != nil {
+			return err
+		}
 	}
 	st.source.SetMove(nil)
 	_ = st.source.Transition(session.EndMove())

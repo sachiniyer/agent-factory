@@ -2,9 +2,12 @@ package session
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
+	"github.com/sachiniyer/agent-factory/internal/printsafety"
 	"github.com/sachiniyer/agent-factory/move"
 	"github.com/sachiniyer/agent-factory/session/git"
 	"github.com/sachiniyer/agent-factory/session/tmux"
@@ -186,4 +189,91 @@ func MoveLocalData(src InstanceData, w GitWorktreeData, rec *MoveRecord) Instanc
 	d.Tabs = moveTabs(src.Tabs, d.TmuxName, nil)
 	d.Move = cloneMoveRecord(rec)
 	return d
+}
+
+// StopRemoteAgentForMove stops a sandbox session's agent and keeps its
+// workspace (the W8.5 stop), returning once the agent-server confirmed it.
+func (i *Instance) StopRemoteAgentForMove() error {
+	stopper, ok := i.AgentServer().(WorkspaceStopper)
+	if !ok {
+		return fmt.Errorf("session %q has no sandbox agent-server to stop", i.Title)
+	}
+	return stopper.StopPreservingWorkspace()
+}
+
+// RelaunchRemoteAfterMove relaunches the sandbox agent a move stopped, in its
+// kept workspace (W7.1), on a fresh agent-server handle: the stop closed this
+// side's data plane, and the relaunched session must stream again.
+func (i *Instance) RelaunchRemoteAfterMove() error {
+	i.mu.Lock()
+	i.agentSrv = nil
+	i.mu.Unlock()
+	return i.RelaunchInPlace()
+}
+
+// RuntimeCleanupForMove is the row's off-box cleanup identity, as a move back to
+// local records it for its source: what reaps the sandbox after a restart.
+func (d InstanceData) RuntimeCleanupForMove() *RuntimeCleanupData { return d.runtimeCleanup.clone() }
+
+// TeardownRemoteForMove releases a sandbox the session moved off: the row's own
+// hook teardown (the synced account written back and released, delete_cmd), and
+// on success the reset that revokes its callback credential.
+func (i *Instance) TeardownRemoteForMove() error {
+	i.mu.RLock()
+	teardown := i.runtimeTeardown
+	i.mu.RUnlock()
+	if teardown == nil {
+		return fmt.Errorf("session %q holds no teardown for its sandbox", i.Title)
+	}
+	if err := teardown(); err != nil {
+		return err
+	}
+	i.resetRemoteRuntime()
+	return nil
+}
+
+// moveBackIgnoredCap bounds how much of a sandbox-chosen list is ever printed.
+const moveBackIgnoredCap = 50
+
+// MoveBackRefusal is every reason the sandbox's workspace cannot move back
+// as measured: a measurement that failed (unknown is not empty), stashes and
+// other branches (they do not move, and the sandbox is deleted), and ignored
+// files unless discarding them was asked for — and then only the ones admitted:
+// an entry that appeared since is refused too.
+func MoveBackRefusal(f WorkspaceFacts, discard bool, admitted *WorkspaceFacts) error {
+	var why []string
+	if len(f.Unverified) > 0 {
+		why = append(why, fmt.Sprintf("af could not measure %s in the sandbox, so it cannot say what the move would leave behind", strings.Join(f.Unverified, ", ")))
+	}
+	if !f.Exists {
+		why = append(why, "the sandbox's workspace is gone")
+	}
+	if f.Stashes > 0 {
+		why = append(why, fmt.Sprintf("the sandbox holds %d stash entr(ies), which do not move; apply or drop them first", f.Stashes))
+	}
+	if f.ExtraBranches > 0 {
+		why = append(why, fmt.Sprintf("the sandbox holds %d other branch(es), which do not move; push or delete them first", f.ExtraBranches))
+	}
+	lost := f.Ignored
+	if discard && admitted != nil {
+		lost = slices.DeleteFunc(slices.Clone(f.Ignored), func(p string) bool { return slices.Contains(admitted.Ignored, p) })
+	}
+	if len(lost) > 0 && (!discard || admitted != nil) {
+		shown := make([]string, 0, min(len(lost), moveBackIgnoredCap))
+		for _, p := range lost[:min(len(lost), moveBackIgnoredCap)] {
+			shown = append(shown, printsafety.Field(p))
+		}
+		if more := len(lost) - len(shown); more > 0 {
+			shown = append(shown, fmt.Sprintf("and %d more", more))
+		}
+		what := "ignored files would be lost with the sandbox"
+		if discard {
+			what = "ignored files appeared after admission"
+		}
+		why = append(why, fmt.Sprintf("%s: %s; copy them out, or pass --discard-ignored", what, strings.Join(shown, ", ")))
+	}
+	if len(why) == 0 {
+		return nil
+	}
+	return errors.New(strings.Join(why, "; "))
 }

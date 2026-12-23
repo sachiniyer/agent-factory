@@ -2,6 +2,7 @@ package session
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -101,4 +102,57 @@ func TestLocalMoveBranchRefusals(t *testing.T) {
 		require.NoError(t, RestoreLocalMoveBranch(local, tip))
 		require.Equal(t, gitIn(t, local, "rev-parse", "main"), gitIn(t, local, "rev-parse", "feat"), "a branch that moved since is not touched")
 	})
+}
+
+// #8656 PR 5a: everything the sandbox holds that would not move refuses the
+// move back — at admission and again after the stop — and an unknown is not
+// an empty: a measurement that failed refuses too. Ignored files go only with
+// --discard-ignored, and then only those admitted.
+func TestMoveBackRefusal(t *testing.T) {
+	clean := WorkspaceFacts{Exists: true}
+	require.NoError(t, MoveBackRefusal(clean, false, nil))
+
+	for name, tc := range map[string]struct {
+		f    WorkspaceFacts
+		want string
+	}{
+		"unverified":     {WorkspaceFacts{Exists: true, Unverified: []string{"stashes"}}, "could not measure stashes"},
+		"gone":           {WorkspaceFacts{}, "workspace is gone"},
+		"stash":          {WorkspaceFacts{Exists: true, Stashes: 2}, "2 stash"},
+		"other branches": {WorkspaceFacts{Exists: true, ExtraBranches: 1}, "1 other branch"},
+		"ignored":        {WorkspaceFacts{Exists: true, Ignored: []string{".env", "node_modules/"}}, ".env, node_modules/; copy them out, or pass --discard-ignored"},
+	} {
+		require.ErrorContains(t, MoveBackRefusal(tc.f, false, nil), tc.want, name)
+	}
+
+	long := WorkspaceFacts{Exists: true}
+	for i := 0; i < 60; i++ {
+		long.Ignored = append(long.Ignored, fmt.Sprintf("f%02d\x1b[31m", i))
+	}
+	err := MoveBackRefusal(long, false, nil)
+	require.ErrorContains(t, err, "and 10 more", "the list is capped")
+	require.NotContains(t, err.Error(), "\x1b", "and made safe to print")
+
+	withEnv := WorkspaceFacts{Exists: true, Ignored: []string{".env"}}
+	require.NoError(t, MoveBackRefusal(withEnv, true, nil), "--discard-ignored admits the list")
+	require.NoError(t, MoveBackRefusal(withEnv, true, &withEnv), "and the same list after the stop")
+	grown := WorkspaceFacts{Exists: true, Ignored: []string{".env", "build.log"}}
+	require.ErrorContains(t, MoveBackRefusal(grown, true, &withEnv), "appeared after admission: build.log")
+	require.ErrorContains(t, MoveBackRefusal(WorkspaceFacts{Exists: true, Unverified: []string{"ignored"}}, true, &withEnv),
+		"could not measure ignored", "discarding does not cover a list that could not be taken")
+}
+
+// The sandbox a move back leaves is its source: a rollback rebuilds its row
+// with its cleanup identity, and nothing keeps a restart from reattaching it.
+func TestMoveBackSourceRow(t *testing.T) {
+	cleanup := &RuntimeCleanupData{Hook: &HookRuntimeCleanupData{DeleteCmd: "./d", Slug: "t"}}
+	rec := &MoveRecord{Phase: move.PhaseStarting,
+		Source:      MoveEndpoint{BackendType: "remote", RuntimeCleanup: cleanup},
+		Destination: MoveEndpoint{BackendType: "local", Worktree: &GitWorktreeData{RepoPath: "/r", WorktreePath: "/r/wt", BranchName: "feat"}}}
+	dst := InstanceData{Title: "t", BackendType: "local", Worktree: *rec.Destination.Worktree, TmuxName: "af_t"}
+	src := MoveSourceData(dst, rec)
+	require.Equal(t, "remote", src.BackendType)
+	require.Equal(t, cleanup, src.RuntimeCleanup)
+	require.Empty(t, src.Worktree.WorktreePath, "the local worktree is the destination's, not the sandbox's")
+	require.False(t, (&Instance{move: rec}).MoveOwnsDestination(), "the sandbox is the source here")
 }
