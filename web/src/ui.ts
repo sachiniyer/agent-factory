@@ -24,6 +24,7 @@ import { icon } from "./icon.js";
 import { connectionInput, connectionNotice, connectionWords, isDown } from "./connection.js";
 import type { KeyboardFocus, View } from "./nav.js";
 import { h } from "./dom.js";
+import type { VoiceTarget } from "./voice-input.js";
 import { isSessionFirst, sessionFirstComposition, appbarControls, viewNavigation, terminalChrome, applyTerminalTitle, applyTerminalPlacement, actionsDisclosure, placeMenu } from "./components.js";
 import { type DragPayload, type TabDropResult, resolveDragTab, TAB_DND_MIME } from "./layout.js";
 import {
@@ -495,6 +496,8 @@ export interface Actions {
    *  (#5500): ±1 selects the direction; the step size, clamp, and the debounced
    *  config write all live in terminal-font.ts. */
   stepTerminalFontSize(delta: number): void;
+  /** The focused pane's terminal, for voice input (#8736). */
+  voiceTarget?(): VoiceTarget | null;
   /** Switches to a tab AND attaches its terminal (a tab-bar click, mirroring how a
    *  session-row click attaches). */
   openTab(index: number): void;
@@ -2698,6 +2701,7 @@ export class AppShell {
       clearAttention: () => this.actions.clearAttention(),
       closePane: () => this.actions.closePane?.(),
       fontSizeStep: (delta) => this.actions.stepTerminalFontSize(delta),
+      voiceTarget: () => this.actions.voiceTarget?.() ?? null,
     });
     this.terminalChrome = chrome;
     this.headTitle = chrome.title;
@@ -2767,7 +2771,7 @@ export class AppShell {
       [chrome.title, this.header],
       [this.viewNav, this.appControls.panel], [this.projectSwitchWrap, this.appControls.panel],
       ...Array.from(this.appControls.panel.children, node => [node as HTMLElement, this.appControls.panel] as [HTMLElement, HTMLElement]),
-      [chrome.tabs, this.appControls.panel], [chrome.newTabs, this.header], [this.connNotice, this.header], [chrome.attention.el, this.header],
+      [chrome.tabs, this.appControls.panel], [chrome.newTabs, this.header], [this.connNotice, this.header], [chrome.attention.el, this.header], [chrome.voice, this.header],
       [chrome.retry, this.appControls.panel], [chrome.menu.panel, this.appControls.panel],
     ]);
     this.renderTabBar(state);

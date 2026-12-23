@@ -37,6 +37,7 @@
 // daemon/webserve.go.)
 
 import { TerminalKeybar } from "./terminal-keybar.js";
+import { voiceInput, type VoiceTarget } from "./voice-input.js";
 import { FitAddon } from "@xterm/addon-fit";
 import { type IMarker, type ITheme, Terminal } from "@xterm/xterm";
 import "@xterm/xterm/css/xterm.css";
@@ -294,6 +295,12 @@ export class AttachTerminal {
   private readonly term: Terminal;
   private readonly fit: FitAddon;
   private readonly keybar: TerminalKeybar;
+  /** Voice input (#8736) types into this terminal through the Paste key's path. */
+  readonly voiceTarget: VoiceTarget = {
+    paste: (text) => this.keybar.sendPaste(text),
+    notice: (message) => this.flashNotice(message),
+    focus: () => this.focus(),
+  };
   private readonly enc = new TextEncoder();
   // Type-ahead: what was typed while the socket was down, replayed on open
   // (#2811). Held here rather than dropped in send().
@@ -1001,6 +1008,7 @@ export class AttachTerminal {
    *  disconnects the observer, and disposes xterm (freeing its DOM/renderer). */
   dispose(): void {
     this.stopped = true;
+    voiceInput().release(this.voiceTarget);
     this.keybar.dispose();
     // Hand the lease back before this pane stops existing (#3024).
     this.releaseMidLine();
@@ -1661,6 +1669,7 @@ export class AttachTerminal {
       this.term.write(`\r\n\x1b[38;5;244m[agent exited (code ${code})]\x1b[0m\r\n`);
       this.cb.onStatus("exited");
       this.stopped = true; // a dead PTY won't come back on this session; stop retrying
+      voiceInput().release(this.voiceTarget);
       this.closeSocket();
     }
   }
@@ -1670,6 +1679,8 @@ export class AttachTerminal {
       return;
     }
     this.ws = null;
+    // Dictation is for a live session: a lost connection stops it.
+    voiceInput().release(this.voiceTarget);
     const delay = Math.min(BACKOFF_BASE_MS * 2 ** this.retry, BACKOFF_MAX_MS);
     this.cb.onStatus("reconnecting", Date.now() + delay);
     this.retry += 1;

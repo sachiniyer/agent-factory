@@ -103,7 +103,9 @@ import {
   newSessionModal,
   rebindProjectModal,
   removeTaskModal,
+  voicePrivacyModal,
 } from "./modals.js";
+import { setVoicePrivacyPrompt } from "./voice-input.js";
 import { confirmDeleteTabModal } from "./delete_tab_modal.js";
 import { InstallAffordance } from "./install.js";
 import { decideKey, type KeyboardFocus, type View } from "./nav.js";
@@ -3748,6 +3750,10 @@ function doRemoveTask(task: TaskData): void {
   }, closeModal));
 }
 
+setVoicePrivacyPrompt((message) => new Promise<boolean>((resolve) => {
+  openModal(voicePrivacyModal(message, () => { closeModal(); resolve(true); }, () => { closeModal(); resolve(false); }));
+}));
+
 /** The action callbacks the shell + login view invoke. */
 // --- theme (redesign PR1) --------------------------------------------------
 
@@ -3831,6 +3837,7 @@ const actions = {
   switchView,
   setConfigValue: applyConfigValue,
   stepTerminalFontSize: (delta: number) => stepTerminalFontSize(delta),
+  voiceTarget: () => splitView.focusedVoiceTarget(),
   openConfigAssistant: doOpenConfigAssistant,
   openKeys: openKeysOverlay,
   explainConfig: explainConfigValue,
