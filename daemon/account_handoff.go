@@ -313,6 +313,13 @@ func (m *Manager) accountHandoffEngine() *handoffengine.Engine {
 			}
 			return log_.Append(rows)
 		},
+		SeedRows: func(day time.Time) ([]handoff.EventRow, error) {
+			log_, err := handoff.DefaultEventLog()
+			if err != nil {
+				return nil, err
+			}
+			return log_.RowsOn(day)
+		},
 		DeliverReport: func(spec string, recipient handoffengine.SessionInput, rows []handoff.EventRow) {
 			m.enqueueHandoffReport(spec, recipient.Key, rows)
 		},
