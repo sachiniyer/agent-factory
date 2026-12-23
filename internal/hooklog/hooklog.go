@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"syscall"
 	"time"
@@ -38,6 +39,9 @@ const (
 	ArchiveCleanup Kind = "archive-cleanup"
 )
 
+// kinds is every Kind, in retention order.
+var kinds = []Kind{PostWorktree, OnArchive, Setup, ArchiveCleanup}
+
 // Open creates a private per-run log under $AF_HOME/logs/hooks. The returned
 // *os.File is load-bearing: os/exec passes it straight to the child instead of
 // creating a pipe and a copying goroutine in the launcher.
@@ -46,9 +50,7 @@ func Open(kind Kind) (*os.File, error) {
 }
 
 func open(kind Kind, flock func(int, int) error) (*os.File, error) {
-	switch kind {
-	case PostWorktree, OnArchive, Setup, ArchiveCleanup:
-	default:
+	if !slices.Contains(kinds, kind) {
 		return nil, fmt.Errorf("unknown hook log kind %q", kind)
 	}
 	home, err := config.GetConfigDir()

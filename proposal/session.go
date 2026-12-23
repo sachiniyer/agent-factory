@@ -304,16 +304,11 @@ type Changes struct {
 	Edits []Edit `json:"edits"`
 }
 
-// Changes snapshots external edits, returns every commit since the session's
+// ChangesOf snapshots external edits, returns every commit since the session's
 // cursor that touches its proposal and is not its own agent commit, and moves
-// the cursor to HEAD.
-func (s *Store) Changes(sessionID string) (*Changes, error) {
-	return s.ChangesOf(sessionID, "")
-}
-
-// ChangesOf is Changes for a caller that names the proposal it holds: when the
-// session is attached to another one, nothing is snapshotted and the cursor
-// stays. An empty want is the attached proposal.
+// the cursor to HEAD. want names the proposal the caller holds (empty is the
+// attached one): when the session is attached to another, nothing is
+// snapshotted and the cursor stays.
 func (s *Store) ChangesOf(sessionID, want string) (*Changes, error) {
 	if err := validateSessionID(sessionID); err != nil {
 		return nil, err

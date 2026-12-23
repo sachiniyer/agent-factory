@@ -314,10 +314,7 @@ func (m *Manager) accountSwapOpportunityFromFactsWithEvidence(
 	}
 	current, currentAuto := instance.AccountSelection()
 	limitedAccount, _ := instance.LimitAccount()
-	root := instance.GetRepoPath()
-	if root == "" {
-		root = instance.Path
-	}
+	root := instanceConfigRoot(instance)
 	resolved, err := config.ResolveConfigForIdentityDecisionFromGlobal(root, global)
 	if err != nil {
 		return nil, fmt.Errorf("resolve limit account candidates for %q: %w", instance.Title, err)

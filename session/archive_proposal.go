@@ -25,12 +25,6 @@ type ProposalUncheckpointedResp struct {
 	Files []string `json:"files"`
 }
 
-func (s *remoteAgentServer) proposalUncheckpointed() (ProposalUncheckpointedResp, error) {
-	var resp ProposalUncheckpointedResp
-	err := s.rc.call(AgentProposalUncheckpointedPath, struct{}{}, &resp)
-	return resp, err
-}
-
 // RefuseDroppingProposalEdits refuses an archive that removes this sandbox
 // session's directory while its proposal working copy holds files that were
 // never checkpointed. pushAsked is whether the caller passed push, which names
@@ -42,8 +36,8 @@ func (i *Instance) RefuseDroppingProposalEdits(pushAsked bool) error {
 	if !ok {
 		return nil
 	}
-	got, err := rs.proposalUncheckpointed()
-	if err != nil {
+	var got ProposalUncheckpointedResp
+	if err := rs.rc.call(AgentProposalUncheckpointedPath, struct{}{}, &got); err != nil {
 		log.InfoLog.Printf("archive of %q: cannot ask the sandbox for uncheckpointed proposal edits, archiving as before: %v", i.Title, err)
 		return nil
 	}

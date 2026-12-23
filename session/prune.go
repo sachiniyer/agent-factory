@@ -25,6 +25,17 @@ func (i *Instance) ArchivedAt() time.Time {
 	return i.archivedAt
 }
 
+// ArchiveTimeProvable reports whether data can prove when it was archived. A
+// row with neither archived_at nor a genuine updated_at cannot:
+// FromInstanceData synthesizes updated_at from created_at on records that
+// predate the field, and creation time is not archive time — a session created
+// long ago but archived recently would pass a long cutoff on a fabricated age,
+// exactly the rows a prune or cleanup must NOT act on early.
+func ArchiveTimeProvable(data InstanceData) bool {
+	return !data.ArchivedAt.IsZero() ||
+		(!data.UpdatedAt.IsZero() && !data.UpdatedAt.Equal(data.CreatedAt))
+}
+
 // ArchiveTimeFor resolves the timestamp the prune cutoff measures from: the
 // recorded archive commit, or for rows written before archived_at existed the
 // record's UpdatedAt — the best surviving approximation of when the archive
@@ -118,15 +129,9 @@ func PruneSkipReason(data InstanceData, archivedBefore time.Time) string {
 	if data.Branch == "" && data.Worktree.BranchName == "" {
 		return "record carries no branch — the kept-branch recovery handle could not be named"
 	}
-	// A row with neither archived_at nor a genuine updated_at cannot prove
-	// when it was archived. FromInstanceData synthesizes updated_at from
-	// created_at on records that predate the field, and creation time is not
-	// archive time: a session created long ago but archived recently would
-	// pass a long cutoff on a fabricated age — exactly the rows a prune must
-	// NOT delete early. Skip; the record needs an archived_at-bearing rewrite
-	// (re-archive, or a daemon stamp) before it can be eligible.
-	if data.ArchivedAt.IsZero() &&
-		(data.UpdatedAt.IsZero() || data.UpdatedAt.Equal(data.CreatedAt)) {
+	// The record needs an archived_at-bearing rewrite (re-archive, or a daemon
+	// stamp) before it can be eligible.
+	if !ArchiveTimeProvable(data) {
 		return "archive time cannot be proven — record predates archived_at and updated_at"
 	}
 	if at := ArchiveTimeFor(data); at.IsZero() || !at.Before(archivedBefore) {

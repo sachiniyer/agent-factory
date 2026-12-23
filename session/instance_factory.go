@@ -466,11 +466,13 @@ func reapUnusableSandbox(title string, res ProvisionResult, cause error, retain 
 // (#5801): the backend is undeterminable, and guessing local would run the agent
 // somewhere other than the isolation the repo chose.
 func resolveBackendKind(opts InstanceOptions, absPath string) (BackendKind, error) {
-	choice, err := resolveBackendChoice(opts, absPath)
+	choice, err := ResolveBackendChoice(opts, absPath)
 	return choice.Kind, err
 }
 
-func resolveBackendChoice(opts InstanceOptions, absPath string) (BackendChoice, error) {
+// ResolveBackendChoice is resolveBackendKind with its reason, for the surfaces
+// that show which backend a new session will get and why.
+func ResolveBackendChoice(opts InstanceOptions, absPath string) (BackendChoice, error) {
 	if opts.Host != "" {
 		// A host pick is an ssh placement. An explicit backend that is not ssh
 		// contradicts it; refuse rather than guess which was meant.
@@ -553,7 +555,7 @@ func InPlaceBackendConflict(opts InstanceOptions, absPath string) error {
 	if !opts.InPlace {
 		return nil
 	}
-	choice, err := resolveBackendChoice(opts, absPath)
+	choice, err := ResolveBackendChoice(opts, absPath)
 	if err != nil || choice.Kind == BackendLocal {
 		return nil
 	}
@@ -699,7 +701,7 @@ func NewInstance(opts InstanceOptions) (*Instance, error) {
 	// Resolve once, before any gate that depends on the effective backend. Keep a
 	// resolution error until the point where backendFactory used to report it so
 	// invalid config retains its established error precedence.
-	choice, resolveBackendErr := resolveBackendChoice(opts, absPath)
+	choice, resolveBackendErr := ResolveBackendChoice(opts, absPath)
 	kind := choice.Kind
 	if resolveBackendErr == nil && opts.InPlace && kind != BackendLocal {
 		return nil, inPlaceBackendConflict(choice, opts)
