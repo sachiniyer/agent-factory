@@ -153,9 +153,8 @@ var (
 		claudeSquash(claudeLegacyInlinePairText),
 		claudeSquash(claudeLegacyInlineOrdinalPairText),
 	}
-	// claudeLaunchDialogFooters: claudeFolderTrustOptionsRead reads index 1
-	// as the legacy footer, so a new footer goes at the end (#8801).
-	claudeLaunchDialogFooters = []string{
+	claudeLegacyTrustFooterSquashed = claudeSquash(claudeLegacyTrustFooter)
+	claudeLaunchDialogFooters       = []string{
 		claudeSquash(claudeFolderTrustFooter),
 		claudeSquash(claudeLegacyTrustFooter),
 		claudeSquash(claudeFolderTrustFooterLower),
@@ -220,7 +219,7 @@ func claudeFolderTrustOptionsRead(read []int, footer int) (claudeLaunchDialogKin
 			affirmative, proceed = true, true
 		}
 	}
-	if proceed || (footer == 1 && !affirmative) {
+	if proceed || (claudeLaunchDialogFooters[footer] == claudeLegacyTrustFooterSquashed && !affirmative) {
 		return claudeLaunchDialogLegacy, affirmative
 	}
 	return claudeLaunchDialogReworded, affirmative
