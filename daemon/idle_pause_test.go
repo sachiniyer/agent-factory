@@ -837,7 +837,7 @@ func TestFailedIdlePauseArmsTheReconnectSweep(t *testing.T) {
 	clock.Store(time.Now().UnixNano())
 	prevNow := nowFunc
 	nowFunc = func() time.Time { return time.Unix(0, clock.Load()) }
-	t.Cleanup(func() { nowFunc = prevNow })
+	t.Cleanup(func() { joinIdlePauseSweep(); nowFunc = prevNow })
 	resumeRuns := func() int {
 		data, err := os.ReadFile(fx.log("resume-ran.log"))
 		if err != nil {
@@ -903,4 +903,14 @@ func TestIdlePausePassResolvesEachProjectOnce(t *testing.T) {
 		}
 		require.Equal(t, pass, resolutions, "pass %d: one project's hook rows must share one resolution per pass", pass)
 	}
+}
+
+// joinIdlePauseSweep waits for an idle-pause pass a test's status tick started
+// to finish, and orders it before the caller: RefreshStatuses runs the pass on
+// its own goroutine, which reads nowFunc, so a test restores its clock only
+// after this. Taking the pass's slot waits for its release; giving it back
+// leaves the evaluator as it was.
+func joinIdlePauseSweep() {
+	idlePauseSweep <- struct{}{}
+	<-idlePauseSweep
 }

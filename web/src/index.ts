@@ -145,7 +145,8 @@ import {
   type ThemeChoice,
 } from "./theme.js";
 import { createFencedRefetcher, createLatestRequestGate, retryWithBackoff, type LatestRequest } from "./refetch.js";
-import { addTaskModal, type AddTaskInput, buildTask, editTaskModal, patchedCronExpr, patchedTargetSession, patchedWatchCmd } from "./tasks.js";
+import { type AddTaskInput, buildTask, patchedCronExpr, patchedTargetSession, patchedWatchCmd } from "./tasks.js";
+import { TASK_FORM_FAILED, type TaskFormModule, taskFormLoader } from "./task_form_slot.js";
 import type { ProgramCatalog } from "./programs.js";
 import type { TerminalStatus } from "./terminal.js";
 import {
@@ -3285,6 +3286,16 @@ function requestProjectsResync(): void {
   }, 150);
 }
 
+const loadTaskForm = taskFormLoader();
+
+/** Runs `open` with the task form (task_form_slot.ts): once loaded, unless a
+ *  modal opened or the connection went meanwhile; a failed load says so. */
+function withTaskForm(open: (m: TaskFormModule) => void): void {
+  const tok = token;
+  const generation = modalGeneration;
+  loadTaskForm(open, () => token === tok && modalGeneration === generation && !modal, () => showTransientNotice(TASK_FORM_FAILED, false));
+}
+
 /** Opens the add-task modal, its project picker seeded from the live projects. On
  *  submit it builds a task.Task (a fresh id, exactly one trigger) and POSTs AddTask;
  *  the created task also arrives via a task.created event, and a refetch reconciles.
@@ -3294,9 +3305,8 @@ function openAddTask(): void {
   // follow-on Fix 1), so a TASK-ONLY project is selectable and the default lands on
   // the currently-scoped project — adding a task targets ITS repo, and is never
   // blocked by the absence of a session.
-  const projects = pickerProjects(store.get().sessions, store.get().tasks, projectRoots(store.get().registeredProjects));
-  openModal(
-    addTaskModal(projects, store.get().selectedProject, {
+  withTaskForm((form) => openModal(
+    form.addTaskModal(pickerProjects(store.get().sessions, store.get().tasks, projectRoots(store.get().registeredProjects)), store.get().selectedProject, {
       loadPrograms,
       loadOnComplete: () => listOnComplete(token ?? ""),
       loadHosts,
@@ -3328,7 +3338,7 @@ function openAddTask(): void {
       },
       onCancel: closeModal,
     }),
-  );
+  ));
 }
 
 /** Opens the edit-task modal seeded from the task, then submits the collected fields
@@ -3343,9 +3353,8 @@ function openAddTask(): void {
  *  must appear at this exact call site. The unused trigger is cleared to "" — safe on
  *  the HTTP/JSON path, which (unlike the CLI's gob socket) never elides "" to nil. */
 function openEditTask(task: TaskData): void {
-  const projects = pickerProjects(store.get().sessions, store.get().tasks, projectRoots(store.get().registeredProjects));
-  openModal(
-    editTaskModal(projects, task, {
+  withTaskForm((form) => openModal(
+    form.editTaskModal(pickerProjects(store.get().sessions, store.get().tasks, projectRoots(store.get().registeredProjects)), task, {
       loadPrograms,
       loadOnComplete: () => listOnComplete(token ?? ""),
       loadHosts,
@@ -3418,7 +3427,7 @@ function openEditTask(task: TaskData): void {
       },
       onCancel: closeModal,
     }),
-  );
+  ));
 }
 
 /** Enables/disables a task (UpdateTask with `enabled` flipped), then refetches. A

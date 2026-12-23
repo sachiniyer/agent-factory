@@ -10,7 +10,8 @@ import test from "node:test";
 import type { HostOption } from "./backends.js";
 import { FakeEvent, type FakeElement, installFakeDom } from "./fakedom.js";
 import type { ProgramCatalog } from "./programs.js";
-import { addTaskModal, editTaskModal, type AddTaskInput } from "./tasks.js";
+import type { AddTaskInput } from "./tasks.js";
+import { addTaskModal, editTaskModal } from "./task_form.js";
 import type { OnCompleteOption, TaskData } from "./types.js";
 
 const PROGRAMS: ProgramCatalog = {
