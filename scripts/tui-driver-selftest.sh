@@ -191,36 +191,37 @@ _expect_pane_heredoc_runs() {
     af_wait_gone 'HEREDOC_8635' 10 'pane cleared after the heredoc'
 }
 
-# _expect_close_tab_over_pending_consent — the live half of #8636. At 14 rows
-# the consent dialog spans the rail's tab rows, so with a stray `w` pending the
-# old af_close_tab counted 0 tabs as its baseline and false-failed a deletion
-# that happened. Precondition: the selected session has a deletable tab.
+# _expect_close_tab_over_pending_consent — the live half of #8636. With a stray
+# `w` pending, the consent dialog blanks the rail rows it spans, and the old
+# af_close_tab counted its baseline there and false-failed a deletion that
+# happened. At the default 100x30 the dialog spans the rows where this late
+# fixture draws the session's tabs; both premises are checked, not assumed (a
+# smaller window scrolls the tab rows out of the rail instead).
+# Precondition: the selected session has a deletable tab.
 # shellcheck disable=SC2317
 _expect_close_tab_over_pending_consent() {
-    local saved_cols="$AF_DRIVER_COLS" saved_rows="$AF_DRIVER_ROWS" rc=0 before
-    af_resize 100 14 || return 1
+    local before
     af_ensure_nav
-    af_focus_tree || rc=1
+    af_focus_tree || return 1
     before="$(_af_tab_count)"
-    if [ "$rc" -eq 0 ]; then
-        af_send w
-        _af_wait_for_screen_state _af_dialog_frame_present 1 "$AF_DRIVER_TIMEOUT" \
-            'the stray consent dialog' || rc=1
-    fi
-    if [ "$rc" -eq 0 ] && [ "$(_af_tab_count)" -ge "$before" ]; then
-        _af_fail "#8636 premise not met: the dialog hides no tab row ($before visible), so this step proves nothing"
+    if [ "$before" -lt 2 ]; then
+        _af_fail "#8636 premise not met: expected the agent tab and a deletable tab, saw $before tab rows"
         af_capture >&2
-        rc=1
+        return 1
     fi
-    if [ "$rc" -eq 0 ]; then
-        af_close_tab || rc=1
+    af_send w
+    _af_wait_for_screen_state _af_dialog_frame_present 1 "$AF_DRIVER_TIMEOUT" \
+        'the stray consent dialog' || return 1
+    if [ "$(_af_tab_count)" -ge "$before" ]; then
+        _af_fail "#8636 premise not met: the dialog hides none of the $before tab rows, so this step proves nothing"
+        af_capture >&2
+        return 1
     fi
-    if [ "$rc" -eq 0 ] && [ "$(_af_tab_count)" -ne $((before - 1)) ]; then
+    af_close_tab || return 1
+    if [ "$(_af_tab_count)" -ne $((before - 1)) ]; then
         _af_fail "expected $((before - 1)) tab rows after the delete, saw $(_af_tab_count)"
-        rc=1
+        return 1
     fi
-    af_resize "$saved_cols" "$saved_rows" || return 1
-    return "$rc"
 }
 
 # --- #6750 regression: a close helper may report "closed" only on positive ---
