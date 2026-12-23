@@ -200,19 +200,7 @@ type agentOKResponse struct {
 	SetupHookFailed string `json:"setup_hook_failed,omitempty"`
 }
 
-// agentSetupStatusResponse is the workspace's post_worktree_commands run, which
-// the daemon follows to hold the agent's readiness budget and to show the run on
-// the row (#5571 W2.6). Mirrors session.agentSetupStatusResp.
-type agentSetupStatusResponse struct {
-	Running bool `json:"running"`
-	// ElapsedMS is the run's age on this host's clock, which need not agree
-	// with the daemon's.
-	ElapsedMS int64    `json:"elapsed_ms,omitempty"`
-	Output    []string `json:"output,omitempty"`
-	Failed    []string `json:"failed,omitempty"`
-}
-
-func (hs *headlessServer) SetupStatus(_ struct{}, resp *agentSetupStatusResponse) error {
+func (hs *headlessServer) SetupStatus(_ struct{}, resp *session.AgentSetupStatusResp) error {
 	if hs.inst == nil {
 		return nil
 	}
