@@ -148,10 +148,15 @@ phone's session drawer: a microphone never stays on out of sight. Until then
 it stays on through pauses — when the browser ends recognition by itself, af
 starts it again — and Enter sends your message without turning it off. Right
 after the tap, and within about 10 seconds of the last words typed, everything
-it hears goes in, so a single "yes" works; after a longer pause a phrase needs
-three words before any of it appears, so stray noise stays out. After 10
+it hears goes in. After a longer pause a phrase needs three words before any
+of it appears, so stray noise stays out; a shorter one still goes in once the
+browser settles it, if it is confident of it (a "yes" after the agent's turn),
+and otherwise af shows what it heard instead of typing it. After 10
 minutes without words it turns off and says so, and a browser that will not
-restart recognition without a new tap stops with a notice. The words appear in the
+restart recognition without a new tap stops with a notice. Some phones play a
+sound each time recognition starts, so they may play it after every pause.
+While the microphone is on, the first Esc only turns it off and does not reach
+the agent; to interrupt the agent, press Esc a second time. The words appear in the
 session's input while you speak, through the same path as **Paste**, and are never submitted:
 newlines and control characters become spaces, and you press Enter yourself.
 When the browser revises a word it has not settled yet, af backspaces over just

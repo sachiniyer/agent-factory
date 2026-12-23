@@ -10,7 +10,7 @@ import assert from "node:assert/strict";
 import {
   FINISH_MS, type Recogniser, SILENT_MS, type SpeechHost, VOICE_EMPTY, VOICE_FAILED, VOICE_INSECURE, VOICE_PRIVACY, VOICE_SILENT, VOICE_UNSUPPORTED,
   EMPTY_END_MS, VOICE_BLOCKED, VOICE_NO_TERMINAL, VoiceInput, type VoiceTarget, sanitiseSpeech, voiceErrorReason, voiceStopMessage,
-  EDIT_MS, IDLE_MS, MIN_WORDS, QUICK_ENDS, QUIET_MS, RESTART_MS, VOICE_ENDED, VOICE_IDLE, earlyText, graphemes, runWords, speechWords, voiceEdit,
+  EDIT_MS, CONFIDENT, IDLE_MS, MIN_WORDS, voiceUnsure, QUICK_ENDS, QUIET_MS, RESTART_MS, VOICE_ENDED, VOICE_IDLE, earlyText, graphemes, runWords, speechWords, voiceEdit,
 } from "./voice-input.js";
 import type { SheetCopy } from "./terminal-keybar.js";
 
@@ -743,10 +743,12 @@ test("Android: growing versions delivered as final with confidence 0 are typed o
 
 test("runWords: settled words are the leading finals; a replaced unsettled result is dropped", () => {
   const res = (list: [string, boolean, number?][]) => list.map(([transcript, isFinal, confidence]) => Object.assign([{ transcript, confidence }], { isFinal }));
-  assert.deepEqual(runWords(res([["one two", true], ["three", false]])), { words: ["one", " two", " three"], settled: 2, final: false });
-  assert.deepEqual(runWords(res([["hi", true, 0], ["hi there", true, 0]])), { words: ["hi", " there"], settled: 0, final: false });
-  assert.deepEqual(runWords(res([["hi", true, 0], ["hi there", true, 0.8]])), { words: ["hi", " there"], settled: 2, final: true });
-  assert.deepEqual(runWords(res([["the", false], ["theatre", false]])), { words: ["the", " theatre"], settled: 0, final: false }, "a whole word, not a prefix of one");
+  const shape = (results: Parameters<typeof runWords>[0]) => { const { words, settled, final } = runWords(results); return { words, settled, final }; };
+  assert.deepEqual(runWords(res([["one two", true, 0.9], ["three", false]])).confidence, [0.9, 0.9, 0], "per word; none is 0");
+  assert.deepEqual(shape(res([["one two", true], ["three", false]])), { words: ["one", " two", " three"], settled: 2, final: false });
+  assert.deepEqual(shape(res([["hi", true, 0], ["hi there", true, 0]])), { words: ["hi", " there"], settled: 0, final: false });
+  assert.deepEqual(shape(res([["hi", true, 0], ["hi there", true, 0.8]])), { words: ["hi", " there"], settled: 2, final: true });
+  assert.deepEqual(shape(res([["the", false], ["theatre", false]])), { words: ["the", " theatre"], settled: 0, final: false }, "a whole word, not a prefix of one");
 });
 
 test("final: a final result delivered again changes nothing", async () => {
@@ -981,7 +983,8 @@ test("threshold: after a longer pause a phrase needs three words; then all of it
   s.later(); s.revise("uh huh", false);
   assert.equal(s.t.screen, "hello", "two words wait");
   s.later(); s.revise("uh huh", true);
-  assert.equal(s.t.screen, "hello", "and a two-word final is noise");
+  assert.equal(s.t.screen, "hello", "and a two-word final of no stated confidence is not typed");
+  assert.deepEqual(s.t.notices, [voiceUnsure("uh huh")], "but said");
   s.r.say("please", false);
   s.later(); s.revise("please run the", false);
   assert.equal(s.t.screen, "hello please run the", "three words: all of it");
@@ -1031,3 +1034,55 @@ for (const [stop, run] of [
     assert.equal(s.t.screen, "hello");
   });
 }
+
+/** Delivers one final result with a confidence, as the newest of the run. */
+function sayFinal(s: Awaited<ReturnType<typeof speaking>>, transcript: string, confidence?: number): void {
+  s.r.results.push({ transcript, isFinal: true });
+  const results = s.r.results.map((x, i) => Object.assign([{ transcript: x.transcript, confidence: i === s.r.results.length - 1 ? confidence : 0.9 }], { isFinal: x.isFinal }));
+  s.r.onresult?.({ resultIndex: results.length - 1, results });
+}
+
+test("threshold: after a pause, a short final the browser is confident of goes in", async () => {
+  assert.equal(CONFIDENT, 0.8);
+  const s = await speaking();
+  sayFinal(s, "please run the tests", 0.9);
+  s.clock.now += QUIET_MS + 1;
+  sayFinal(s, "yes", 0.95);
+  assert.equal(s.t.screen, "please run the tests yes");
+  assert.deepEqual(s.t.notices, []);
+});
+
+for (const [what, confidence] of [["a low confidence", 0.3], ["no confidence at all", undefined]] as const) {
+  test(`threshold: after a pause, a short final with ${what} gives a notice, once per pause, and is not typed`, async () => {
+    const s = await speaking();
+    sayFinal(s, "please run the tests", 0.9);
+    s.clock.now += QUIET_MS + 1;
+    sayFinal(s, "uh\r\n", confidence);
+    sayFinal(s, "hm", confidence);
+    assert.equal(s.t.screen, "please run the tests");
+    assert.deepEqual(s.t.notices, ['Heard "uh" · after a pause, say three words or tap the microphone again'], "cleaned, and once");
+    sayFinal(s, "deploy it now", confidence);
+    assert.equal(s.t.screen, "please run the tests deploy it now", "three words still go in");
+    s.clock.now += QUIET_MS + 1;
+    sayFinal(s, "eh", confidence);
+    assert.equal(s.t.notices.length, 2, "a new pause may say it again");
+  });
+}
+
+test("threshold: after a pause, a short final of confidence 0 is unsettled (the Android rule), so it waits: not typed, no notice", async () => {
+  const s = await speaking();
+  sayFinal(s, "please run the tests", 0.9);
+  s.clock.now += QUIET_MS + 1;
+  sayFinal(s, "uh", 0);
+  assert.equal(s.t.screen, "please run the tests");
+  assert.deepEqual(s.t.notices, []);
+});
+
+test("threshold: within QUIET_MS a short final goes in whatever its confidence", async () => {
+  const s = await speaking();
+  sayFinal(s, "ok", 0.1);
+  s.clock.now += QUIET_MS;
+  sayFinal(s, "yes", undefined);
+  assert.equal(s.t.screen, "ok yes");
+  assert.deepEqual(s.t.notices, []);
+});

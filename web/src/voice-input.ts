@@ -129,6 +129,13 @@ export const QUICK_ENDS = 3;
  *  a longer pause a phrase needs MIN_WORDS words first. */
 export const QUIET_MS = 10_000;
 export const MIN_WORDS = 3;
+/** After a pause, a final phrase shorter than MIN_WORDS is still typed when
+ *  the browser is at least this confident of it: "yes" after an agent's turn. */
+export const CONFIDENT = 0.8;
+/** After a pause, a short final phrase the browser is not sure of. */
+export function voiceUnsure(heard: string): string {
+  return `Heard "${sanitiseSpeech(heard)}" · after a pause, say three words or tap the microphone again`;
+}
 /** Without typed words for this long, the microphone turns off. */
 export const IDLE_MS = 10 * 60_000;
 /** An end by itself this soon after the start, with nothing heard, is a quick
@@ -227,25 +234,28 @@ function joinWords(words: string[]): string {
  *  reported to deliver growing versions as separate results, each marked final
  *  with confidence 0 ("hi", "hi there", "hi there how"): such a result counts
  *  as unsettled, and one that the next result starts with is replaced by it. */
-export function runWords(results: SpeechResults): { words: string[]; settled: number; final: boolean } {
-  const texts: { text: string; final: boolean }[] = [];
+export function runWords(results: SpeechResults): { words: string[]; settled: number; final: boolean; confidence: number[] } {
+  const texts: { text: string; final: boolean; confidence: number }[] = [];
   for (let i = 0; i < results.length; i++) {
     const result = results[i];
     const best = result?.[0];
     // NFC: an accented letter is then one code point wherever it can be.
-    texts.push({ text: sanitiseSpeech(best?.transcript ?? "").normalize("NFC"), final: Boolean(result?.isFinal) && best?.confidence !== 0 });
+    texts.push({ text: sanitiseSpeech(best?.transcript ?? "").normalize("NFC"), final: Boolean(result?.isFinal) && best?.confidence !== 0, confidence: best?.confidence ?? 0 });
   }
   const run: string[] = [];
+  // Each word's result's confidence: none counts as 0.
+  const confidence: number[] = [];
   let settled = 0;
   let settling = true;
-  texts.forEach(({ text, final }, i) => {
+  texts.forEach(({ text, final, confidence: sure }, i) => {
     const next = texts[i + 1];
     if (!final && text !== "" && next && (next.text === text || next.text.startsWith(text + " "))) return;
     if (!final) settling = false;
     if (text) run.push(text);
+    for (let n = speechWords(text).length; n > 0; n--) confidence.push(sure);
     if (settling) settled = speechWords(run.join(" ")).length;
   });
-  return { words: speechWords(run.join(" ")), settled, final: settling };
+  return { words: speechWords(run.join(" ")), settled, final: settling, confidence };
 }
 
 /** The start of unsettled text that may be typed early: up to the first
@@ -371,6 +381,8 @@ export class VoiceInput {
     let runs = 0;
     let quickEnds = 0;
     let lastWords = host.now();
+    // The unsure notice was shown in this pause.
+    let unsureSaid = false;
     const awake = (): void => this.arm("idle", IDLE_MS, () => { target.notice(voiceStopMessage(VOICE_IDLE, true)); this.abort(); });
     // Present but broken must not leave a dead button: unless the cause passes
     // and recognition has worked here, remember the failure, so the next tap
@@ -399,14 +411,20 @@ export class VoiceInput {
     const apply = (now: boolean): void => {
       if (!latest) return;
       sync();
-      const { words, settled, final } = runWords(latest);
+      const { words, settled, final, confidence } = runWords(latest);
       const open = words.slice(closed);
       const settles = settled > closed;
       // After a pause, a phrase needs MIN_WORDS words before any of it is
-      // typed; a shorter one that settles is noise and is never typed.
+      // typed. A shorter one that settles goes in if the browser is confident
+      // of it; otherwise it is said once per pause, not typed.
       if (typed === "" && open.length > 0 && open.length < MIN_WORDS && host.now() - lastWords > QUIET_MS) {
-        if (settled >= words.length) closed = words.length;
-        return;
+        if (settled < words.length) return;
+        if (!confidence.slice(closed).every((sure) => sure >= CONFIDENT)) {
+          if (!unsureSaid) target.notice(voiceUnsure(joinWords(open)));
+          unsureSaid = true;
+          closed = words.length;
+          return;
+        }
       }
       // An empty version erases nothing: wait for the next one, or the final.
       if (open.length === 0) {
@@ -441,6 +459,7 @@ export class VoiceInput {
         host.store.set("worked", true);
         host.store.set("failed", false);
         lastWords = host.now();
+        unsureSaid = false;
         awake();
       }
       if (settles) {
