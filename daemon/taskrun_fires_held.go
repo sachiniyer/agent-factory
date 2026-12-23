@@ -136,17 +136,14 @@ func setTaskFireRowSettles(settles func(repoID string, row *session.InstanceData
 // the row once it materializes and its own restore decides it. A repo NOT in
 // the skip set has no pending materialization, so a row absent from the map was
 // genuinely deleted (its kill completed and removed the record) and never
-// settles (#7518).
+// settles (#8771).
 func (m *Manager) lostRowSettles(repoID string, row *session.InstanceData) bool {
 	m.mu.Lock()
 	inst := m.instances[daemonInstanceKey(repoID, row.Title)]
-	notHeldButUnmaterialized := inst == nil && m.repoSkippedLocked(repoID)
+	unmaterialized := inst == nil && m.repoSkippedLocked(repoID)
 	m.mu.Unlock()
 	if inst == nil {
-		if notHeldButUnmaterialized {
-			return true
-		}
-		return false
+		return unmaterialized
 	}
 	if !stableIDCompatible(inst.ID, row.ID) {
 		return false

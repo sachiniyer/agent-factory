@@ -973,7 +973,7 @@ func TestReconcilePendingTaskFire_AdoptsASandboxRowAtOnce(t *testing.T) {
 // materialize on a later poll, and its own restore then decides the fire. A row
 // whose repo is NOT in the skip set was genuinely deleted, so nothing will
 // settle it. The skip set is what distinguishes "not yet materialized" from
-// "nothing will ever settle it" (#7518).
+// "nothing will ever settle it" (#8771).
 func TestManagerLostRowSettles_BootUnmaterializedRowInSkippedRepo(t *testing.T) {
 	t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
 	const repoID = "repo-7550"
@@ -1011,7 +1011,7 @@ func TestManagerLostRowSettles_BootUnmaterializedRowInSkippedRepo(t *testing.T) 
 // lostRowSettles would answer "not held → not settling" and the reconcile would
 // adopt the row, clearing the marker and consuming the occurrence for nothing.
 // The fix holds the fire instead, preserving the marker until the row
-// materializes and its restore settles (#7518).
+// materializes and its restore settles (#8771).
 func TestReconcilePendingTaskFire_HoldsALostRowOnDiskButAbsentFromManagerMap(t *testing.T) {
 	t.Setenv("AGENT_FACTORY_HOME", testguard.SocketTempDir(t))
 	repoPath := setupTaskRepo(t)
