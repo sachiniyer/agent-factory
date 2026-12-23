@@ -939,6 +939,19 @@ limit_retry_interval = "30m"   # fallback cadence when a banner states no reset 
 - **Parsed reset time** → the daemon resumes shortly after that time (a small
   grace buffer is added because limit windows are rolling and approximate). A
   reset time already in the past resumes promptly.
+- **A Claude session that resumes by itself** ("Continuing automatically at
+  1pm · esc to cancel") gets no second turn from af. At resume time the daemon
+  looks at the screen first. If the agent is working, or the limit message is
+  gone, Claude resumed on its own: af only clears the limit badge. If the
+  message and its "continuing automatically" line are still there, af checks
+  again one grace period later, a few times at most, and then resumes as usual.
+  If you pressed Esc to cancel Claude's own resume, or its process is gone, af
+  resumes the session as before. The same check runs when an automatic account
+  switch is refused and af falls back to resuming the running session. A
+  `retry-limit` you run yourself always sends.
+- **A parked session keeps its recorded reset only while its banner is in
+  view.** Once the banner has left an idle screen, the session goes back to
+  Ready and is no longer waiting on a reset.
 - **No parseable reset time** → the daemon retries on the fixed
   `limit_retry_interval` cadence. Set it to empty or `0` to leave such a session
   surface-only.
