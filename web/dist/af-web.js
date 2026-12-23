@@ -15093,8 +15093,18 @@ async function runMove(r) {
 }
 function moveDecision(res) {
   if ((res.refusals ?? []).length > 0) return "refused";
-  return (res.ignored ?? []).length > 0 ? "discard" : "move";
+  const ignored = (res.ignored ?? []).length;
+  if (ignored > MOVE_LIST_CAP) return "too-many";
+  return ignored > 0 ? "discard" : "move";
 }
+function shellQuote(s) {
+  return `'${s.replace(/'/g, `'\\''`)}'`;
+}
+function tooManyIgnoredText(sessionTitle, count) {
+  const command = `af sessions handoff ${shellQuote(sessionTitle)} --backend local`;
+  return `${sessionTitle} has ${count} ignored files or folders in the sandbox, more than this dialog can list for you to confirm. They do not move; a move back deletes them with the sandbox. To see them all: ${command} --dry-run. To move back once you have copied out what you need, deleting the rest: ${command} --discard-ignored.`;
+}
+var MOVE_BACK_DETAIL = "It takes a few minutes. af stops the idle agent in the sandbox, brings its work and conversation here and verifies them, then starts the agent in a local worktree on the same branch and deletes the sandbox. Files outside the repository in the sandbox (its home directory, /tmp) do not move and are deleted with it. A failure leaves the session in the sandbox.";
 function moveModal(sessionTitle, backend, destination, callbacks) {
   const back = backend === "local";
   const { handle, body, confirmBtn, cancelBtn } = modalChrome({
@@ -15104,7 +15114,7 @@ function moveModal(sessionTitle, backend, destination, callbacks) {
     onCancel: callbacks.onCancel
   });
   const status = h("p", { class: "af-modal-hint", role: "status" }, "Checking whether it can move\u2026");
-  const detail = h("p", { class: "af-modal-text" }, back ? "It takes a few minutes. af stops the idle agent in the sandbox, brings its work and conversation here and verifies them, then starts the agent in a local worktree on the same branch and deletes the sandbox. A failure leaves the session in the sandbox." : "It takes minutes. af stops the idle agent, provisions the sandbox, copies the branch, the uncommitted work and the conversation there and verifies them, then starts the agent there. The local worktree is kept, moved aside. A failure leaves the session here.");
+  const detail = h("p", { class: "af-modal-text" }, back ? MOVE_BACK_DETAIL : "It takes minutes. af stops the idle agent, provisions the sandbox, copies the branch, the uncommitted work and the conversation there and verifies them, then starts the agent there. The local worktree is kept, moved aside. A failure leaves the session here.");
   const list = h("ul", { class: "af-modal-text" });
   list.hidden = true;
   body.append(status, list, detail);
@@ -15121,9 +15131,13 @@ function moveModal(sessionTitle, backend, destination, callbacks) {
         showList(res.refusals);
         queueMicrotask(() => cancelBtn.focus());
         return;
+      case "too-many":
+        status.textContent = tooManyIgnoredText(sessionTitle, res.ignored.length);
+        queueMicrotask(() => cancelBtn.focus());
+        return;
       case "discard":
         discard = res.ignored;
-        status.textContent = "These files git ignores in the sandbox do not move; they are deleted with the sandbox. Copy out any you need first." + (res.ignored.length > MOVE_LIST_CAP ? ` For the full list: af sessions handoff ${sessionTitle} --backend local --dry-run.` : "");
+        status.textContent = "These files git ignores in the sandbox do not move; they are deleted with the sandbox. Copy out any you need first.";
         showList(res.ignored);
         confirmBtn.textContent = "Delete them and move";
         confirmBtn.className = "af-danger";

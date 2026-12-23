@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 
 import { ApiError, MUTATION_COMMITTED_ERROR_CODE, checkSessionMove, moveSession } from "./api.js";
 import { moveTargetOption } from "./backends.js";
-import { MOVE_LIST_CAP, type MoveRun, moveDecision, moveFailureRoute, moveListLines, runMove } from "./move_modal.js";
+import { MOVE_BACK_DETAIL, MOVE_LIST_CAP, type MoveRun, moveDecision, moveFailureRoute, moveListLines, runMove, shellQuote, tooManyIgnoredText } from "./move_modal.js";
 import { handoffActionVisible } from "./status.js";
 import type { SessionData } from "./types.js";
 
@@ -37,6 +37,29 @@ test("the dialog refuses on any refusal, asks about ignored files, and moves oth
   assert.equal(moveDecision({ ok: true, refusals: ["its agent is working"], ignored: [".env"] }), "refused");
   assert.equal(moveDecision({ ok: true, refusals: [], ignored: [".env"] }), "discard");
   assert.equal(moveDecision({ ok: true, refusals: [], ignored: [] }), "move");
+});
+
+test("past what the dialog lists, it asks no consent and points to the command", () => {
+  const names = (n: number) => Array.from({ length: n }, (_, i) => `f${i}.log`);
+  assert.equal(moveDecision({ ok: true, refusals: [], ignored: names(MOVE_LIST_CAP) }), "discard", "the whole list is shown");
+  assert.equal(moveDecision({ ok: true, refusals: [], ignored: names(MOVE_LIST_CAP + 1) }), "too-many");
+  const text = tooManyIgnoredText("fix auth", 51);
+  assert.match(text, /fix auth has 51 ignored files or folders in the sandbox, more than this dialog can list/);
+  assert.match(text, /af sessions handoff 'fix auth' --backend local --dry-run/);
+  assert.match(text, /af sessions handoff 'fix auth' --backend local --discard-ignored/);
+});
+
+test("the command names the title as one shell word, whatever it holds", () => {
+  assert.equal(shellQuote("it's $(x) `y`"), `'it'\\''s $(x) \`y\`'`);
+});
+
+test("a long refusal is listed whole, remedy last", () => {
+  const long = "the sandbox's ref(s) refs/tags/wip point at a tree or a blob, not a commit, so af cannot tell whether a remote outside the sandbox has it, and this repository has no such ref at the same object; turn it into a commit and push it, or delete the ref in the sandbox";
+  assert.deepEqual(moveListLines([long]), [long]);
+});
+
+test("a move back says files outside the repository go with the sandbox", () => {
+  assert.match(MOVE_BACK_DETAIL, /Files outside the repository in the sandbox \(its home directory, \/tmp\) do not move and are deleted with it\./);
 });
 
 test("a long list is capped, saying how many more", () => {

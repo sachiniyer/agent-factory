@@ -2,8 +2,10 @@
 // TUI's move row in the hand-off picker. The dialog opens at once and asks the
 // daemon's CheckSessionMove before it offers anything: refusals are listed and
 // nothing can be confirmed; a move back's ignored files get the deliberate
-// question (listed, "deleted with the sandbox", cancel focused); otherwise the
-// plain confirmation. The daemon's answers are rendered as text only.
+// question (listed, "deleted with the sandbox", cancel focused), unless there
+// are more than the dialog lists, when it points to the command instead;
+// otherwise the plain confirmation. The daemon's answers are rendered as text
+// only.
 
 import { type CheckSessionMoveResult, type MoveResult, errorText, isMutationCommittedError, isMutationOutcomeUncertain } from "./api.js";
 import { modalChrome, type ModalHandle } from "./components.js";
@@ -70,12 +72,33 @@ export async function runMove(r: MoveRun): Promise<void> {
   }
 }
 
-/** What the dialog offers for a check's answer: refused, a discard question,
- *  or the plain move. Pure, so the copy and the rule are testable without a DOM. */
-export function moveDecision(res: CheckSessionMoveResult): "refused" | "discard" | "move" {
+/** What the dialog offers for a check's answer: refused; more ignored files
+ *  than it can list for consent, left to the command; a discard question; or
+ *  the plain move. Pure, so the copy and the rule are testable without a DOM. */
+export function moveDecision(res: CheckSessionMoveResult): "refused" | "too-many" | "discard" | "move" {
   if ((res.refusals ?? []).length > 0) return "refused";
-  return (res.ignored ?? []).length > 0 ? "discard" : "move";
+  const ignored = (res.ignored ?? []).length;
+  if (ignored > MOVE_LIST_CAP) return "too-many";
+  return ignored > 0 ? "discard" : "move";
 }
+
+/** s as one POSIX shell word, so a pasted command names exactly this title. */
+export function shellQuote(s: string): string {
+  return `'${s.replace(/'/g, `'\\''`)}'`;
+}
+
+/** What the dialog says when a move back has more ignored entries than it can
+ *  list for consent: how many, and the commands that list them all and that
+ *  move anyway. */
+export function tooManyIgnoredText(sessionTitle: string, count: number): string {
+  const command = `af sessions handoff ${shellQuote(sessionTitle)} --backend local`;
+  return `${sessionTitle} has ${count} ignored files or folders in the sandbox, more than this dialog can list for you to confirm. `
+    + "They do not move; a move back deletes them with the sandbox. "
+    + `To see them all: ${command} --dry-run. To move back once you have copied out what you need, deleting the rest: ${command} --discard-ignored.`;
+}
+
+/** A move back's account of what it does, files outside the repository included. */
+export const MOVE_BACK_DETAIL = "It takes a few minutes. af stops the idle agent in the sandbox, brings its work and conversation here and verifies them, then starts the agent in a local worktree on the same branch and deletes the sandbox. Files outside the repository in the sandbox (its home directory, /tmp) do not move and are deleted with it. A failure leaves the session in the sandbox.";
 
 export function moveModal(
   sessionTitle: string,
@@ -98,7 +121,7 @@ export function moveModal(
   });
   const status = h("p", { class: "af-modal-hint", role: "status" }, "Checking whether it can move…");
   const detail = h("p", { class: "af-modal-text" }, back
-    ? "It takes a few minutes. af stops the idle agent in the sandbox, brings its work and conversation here and verifies them, then starts the agent in a local worktree on the same branch and deletes the sandbox. A failure leaves the session in the sandbox."
+    ? MOVE_BACK_DETAIL
     : "It takes minutes. af stops the idle agent, provisions the sandbox, copies the branch, the uncommitted work and the conversation there and verifies them, then starts the agent there. The local worktree is kept, moved aside. A failure leaves the session here.");
   const list = h("ul", { class: "af-modal-text" });
   list.hidden = true;
@@ -119,10 +142,14 @@ export function moveModal(
         showList(res.refusals);
         queueMicrotask(() => cancelBtn.focus());
         return;
+      case "too-many":
+        // A confirm here would consent to names the list does not show.
+        status.textContent = tooManyIgnoredText(sessionTitle, res.ignored.length);
+        queueMicrotask(() => cancelBtn.focus());
+        return;
       case "discard":
         discard = res.ignored;
-        status.textContent = "These files git ignores in the sandbox do not move; they are deleted with the sandbox. Copy out any you need first."
-          + (res.ignored.length > MOVE_LIST_CAP ? ` For the full list: af sessions handoff ${sessionTitle} --backend local --dry-run.` : "");
+        status.textContent = "These files git ignores in the sandbox do not move; they are deleted with the sandbox. Copy out any you need first.";
         showList(res.ignored);
         confirmBtn.textContent = "Delete them and move";
         confirmBtn.className = "af-danger";
