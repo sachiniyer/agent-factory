@@ -72,6 +72,9 @@ func TestMoveSessionBackendReportsEveryRefusalTogether(t *testing.T) {
 // each reap and exits with exitCode.
 type moveFixture struct {
 	repo, wt, deleteCmd, deleteLog string
+	// endpoint, when set, is recorded in the hook cleanup identity, so the row
+	// has an agent-server to reconnect to (HookRuntimeUnbound needs one).
+	endpoint *session.HookEndpointData
 }
 
 func newMoveFixture(t *testing.T, repoPath string, exitCode int) moveFixture {
@@ -114,7 +117,8 @@ func (f moveFixture) register(t *testing.T, m *Manager, repoID, title string, p 
 	rec := session.NewMoveRecord(src, "remote", time.Now())
 	rec.Phase = p
 	cleanup := &session.RuntimeCleanupData{Hook: &session.HookRuntimeCleanupData{
-		DeleteCmd: f.deleteCmd, Slug: title, AgentResolved: true, AuthSelectorsResolved: true, HasKnownHostsDir: true}}
+		DeleteCmd: f.deleteCmd, Slug: title, AgentResolved: true, AuthSelectorsResolved: true, HasKnownHostsDir: true,
+		Endpoint: f.endpoint}}
 	data := src
 	switch p {
 	case move.PhaseStopping:
@@ -385,9 +389,11 @@ func TestKillDuringAMoveRecoveryAnswersPromptly(t *testing.T) {
 // recovery owns it and may be about to reap it. A committed move's row is owed
 // like any other.
 func TestUncommittedMoveRowIsNotOwedAHostWake(t *testing.T) {
-	manager, repoID, repoPath := newStatusTestManager(t)
 	for _, phase := range []move.Phase{move.PhaseStarting, move.PhaseCommitted} {
+		// A repo per phase: the fixture's `git worktree add -b moving` runs once per repo.
+		manager, repoID, repoPath := newStatusTestManager(t)
 		f := newMoveFixture(t, repoPath, 0)
+		f.endpoint = &session.HookEndpointData{URL: "http://127.0.0.1:9", Token: "test-token"}
 		title := "mover-" + string(phase)
 		inst := f.register(t, manager, repoID, title, phase)
 		require.True(t, inst.HookRuntimeUnbound(), "premise: the restart shape of an unreachable host")
