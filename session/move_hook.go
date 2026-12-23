@@ -11,6 +11,7 @@ import (
 
 	"github.com/sachiniyer/agent-factory/config"
 	"github.com/sachiniyer/agent-factory/internal/afhome"
+	"github.com/sachiniyer/agent-factory/internal/ptrutil"
 	"github.com/sachiniyer/agent-factory/move"
 	"github.com/sachiniyer/agent-factory/session/tmux"
 )
@@ -288,18 +289,10 @@ func MoveSourceData(dst InstanceData, rec *MoveRecord) InstanceData {
 	// cleanup identity; a local one has none.
 	d.RuntimeCleanup = rec.Source.RuntimeCleanup.clone()
 	d.Program = rec.Program
-	d.AgentConversation = cloneConversationData(rec.Conversation)
+	d.AgentConversation = ptrutil.Clone(rec.Conversation)
 	d.Tabs = moveTabs(dst.Tabs, rec.Source.TmuxName, rec.Conversation)
 	d.Move = cloneMoveRecord(rec)
 	return d
-}
-
-func cloneConversationData(c *AgentConversationData) *AgentConversationData {
-	if c == nil {
-		return nil
-	}
-	v := *c
-	return &v
 }
 
 // moveTabs rebinds the agent tab to tmuxName and conv; the other tabs a move
@@ -309,7 +302,7 @@ func moveTabs(tabs []TabData, tmuxName string, conv *AgentConversationData) []Ta
 	for k := range out {
 		if out[k].Kind == TabKindAgent {
 			out[k].TmuxName = tmuxName
-			out[k].Conversation = cloneConversationData(conv)
+			out[k].Conversation = ptrutil.Clone(conv)
 		}
 	}
 	return out
@@ -426,14 +419,14 @@ func ReapMoveDestination(ctx context.Context, title string, e MoveEndpoint) erro
 // at is returned; an error means it could not even be detached.
 func ReleaseMovedWorktree(w GitWorktreeData, title, id string) (string, error) {
 	path := w.WorktreePath
+	aside := movedAsidePath(w, title, id)
 	if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
 		// A retry after a release that already moved it.
-		if aside := movedAsidePath(w, title, id); dirExists(aside) {
+		if st, err := os.Stat(aside); err == nil && st.IsDir() {
 			return aside, nil
 		}
 		return "", fmt.Errorf("the local worktree %s is gone", path)
 	}
-	aside := movedAsidePath(w, title, id)
 	if err := afhome.MkdirAll(filepath.Dir(aside), 0o755); err == nil {
 		if _, err := move.Git(w.RepoPath, "worktree", "move", path, aside); err == nil {
 			path = aside
@@ -447,9 +440,4 @@ func ReleaseMovedWorktree(w GitWorktreeData, title, id string) (string, error) {
 
 func movedAsidePath(w GitWorktreeData, title, id string) string {
 	return filepath.Join(filepath.Dir(w.WorktreePath), ".af-moved", Slugify(title)+"-"+id)
-}
-
-func dirExists(p string) bool {
-	st, err := os.Stat(p)
-	return err == nil && st.IsDir()
 }

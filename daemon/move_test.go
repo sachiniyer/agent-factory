@@ -156,6 +156,13 @@ func (f moveFixture) register(t *testing.T, m *Manager, repoID, title string, p 
 	return inst
 }
 
+// idle reports whether no recovery goroutine is running.
+func (t *moveTracker) idle() bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return len(t.recovering) == 0
+}
+
 // recoverMovesNow runs one recovery pass and waits for its goroutines.
 func recoverMovesNow(t *testing.T, m *Manager) {
 	t.Helper()

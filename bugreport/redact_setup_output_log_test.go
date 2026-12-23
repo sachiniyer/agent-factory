@@ -1,11 +1,13 @@
 package bugreport
 
 import (
+	"context"
 	"fmt"
 	"strings"
 	"testing"
 
 	"github.com/sachiniyer/agent-factory/internal/hooklog"
+	"github.com/sachiniyer/agent-factory/move"
 	"github.com/sachiniyer/agent-factory/session"
 	sessiongit "github.com/sachiniyer/agent-factory/session/git"
 	"github.com/sachiniyer/agent-factory/task"
@@ -364,5 +366,24 @@ func TestRedactsWatchGiveUpOutput(t *testing.T) {
 	short := "errored: gave up after 5 failures in 1m0s: " + privateBackupPath
 	if got := r.redactTask(task.Task{ID: "t1", LastRunStatus: short}).LastRunStatus; got != "errored: gave up after 5 failures in 1m0s: "+redactedMarker {
 		t.Errorf("LastRunStatus without (last: …) = %q", got)
+	}
+}
+
+// TestScrubLogRedactsMoveScriptOutput: a failed move_cmd's error quotes the
+// script's output tail (move.RunScript), and the daemon logs it. The real
+// error, from a real failing script, must lose every output line in a bug
+// report and keep its frame.
+func TestScrubLogRedactsMoveScriptOutput(t *testing.T) {
+	script := "echo rsync to " + internalHostname + ":" + privateStagingPath + " >&2; echo " + internalBucketName + "; exit 7"
+	err := move.RunScript(context.Background(), script, move.ScriptSpec{SourceWorktree: t.TempDir()}, move.Host{})
+	if err == nil {
+		t.Fatal("premise: the script fails")
+	}
+	line := fmt.Sprintf("2026/12/23 21:00:00 WARNING: move: session %q failed: %v", "s", err)
+
+	got := (&redactor{}).scrubLog(line)
+	assertNoHookOutputLeaks(t, got, "move script failure")
+	if !strings.Contains(got, "move script failed (the session was not moved): exit status 7; last output: "+redactedMarker) {
+		t.Errorf("the move script failure lost its frame or its marker:\n%s", got)
 	}
 }

@@ -117,8 +117,11 @@ func TestRunScriptContract(t *testing.T) {
 	e, _ = os.ReadFile(out + ".env")
 	require.Equal(t, "||ssh -J jump box", string(e))
 
-	err := RunScript(context.Background(), `echo boom >&2; exit 3`, spec, Host{})
-	require.ErrorContains(t, err, "boom")
+	err := RunScript(context.Background(), `echo boom >&2; echo again; exit 3`, spec, Host{})
+	require.EqualError(t, err, "move script failed (the session was not moved): exit status 3; last output:\n  boom\n  again",
+		"the output is labelled, every line indented, so a bug report redacts it")
+	err = RunScript(context.Background(), `exit 4`, spec, Host{})
+	require.EqualError(t, err, "move script failed (the session was not moved): exit status 4; it printed nothing")
 	require.NoError(t, RunScript(context.Background(), "  ", spec, Host{}))
 }
 
@@ -525,6 +528,13 @@ func TestScriptKillsDescendantsAndBoundsOutput(t *testing.T) {
 	err = RunScript(context.Background(), `yes x | head -c 5000000; exit 1`, ScriptSpec{SourceWorktree: dir}, Host{})
 	require.Error(t, err)
 	require.Less(t, len(err.Error()), 3000)
+
+	// One line longer than the bound keeps its end, still labelled.
+	err = RunScript(context.Background(), `head -c 5000 /dev/zero | tr '\0' x; echo y; exit 1`, ScriptSpec{SourceWorktree: dir}, Host{})
+	require.Error(t, err)
+	require.Less(t, len(err.Error()), 3000)
+	require.Contains(t, err.Error(), "; last output:\n  xxx")
+	require.True(t, strings.HasSuffix(err.Error(), "xy"), err.Error()[len(err.Error())-20:])
 }
 
 func TestSnapshotRefusesDirtySubmodule(t *testing.T) {

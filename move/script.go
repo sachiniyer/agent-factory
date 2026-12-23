@@ -89,10 +89,32 @@ func RunScript(ctx context.Context, cmdline string, spec ScriptSpec, h Host) err
 		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 	}
 	if err != nil {
-		tail := strings.TrimSpace(out.String())
-		return fmt.Errorf("move script failed (the session was not moved): %w: %s", err, tail)
+		return fmt.Errorf("move script failed (the session was not moved): %w%s", err, scriptOutput(out.String()))
 	}
 	return nil
+}
+
+// scriptOutput labels a failed move_cmd's output tail the way bugreport's
+// quotedOutputBlock recognizes it ("; last output:", then each line indented
+// two spaces), so a bug report replaces it: the user's script prints what it
+// likes, private hosts and paths included.
+// The indented block stays within scriptTailBytes: it keeps the last lines
+// that fit.
+func scriptOutput(tail string) string {
+	lines := strings.Split(strings.TrimSpace(tail), "\n")
+	if lines[len(lines)-1] == "" {
+		return "; it printed nothing"
+	}
+	size, first := 0, len(lines)
+	for first > 0 && size+len(lines[first-1])+3 <= scriptTailBytes {
+		first--
+		size += len(lines[first]) + 3
+	}
+	if first == len(lines) { // one line longer than the bound keeps its end
+		last := lines[len(lines)-1]
+		return "; last output:\n  " + last[len(last)-scriptTailBytes+3:]
+	}
+	return "; last output:\n  " + strings.Join(lines[first:], "\n  ")
 }
 
 const scriptTailBytes = 2000
