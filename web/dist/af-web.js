@@ -8749,6 +8749,13 @@ function terminalChrome(opts) {
   answered.el.className += " af-term-answered-wrap";
   answered.panel.className += " af-answered-menu";
   answered.el.hidden = true;
+  const answeredEscape = (event) => {
+    if (event.key !== "Escape" || answered.panel.hidden) return;
+    event.preventDefault();
+    event.stopPropagation();
+    answered.close();
+  };
+  document.addEventListener("keydown", answeredEscape, true);
   const head = h("div", { class: "af-term-head" }, titleBox, tabs, newTabs, attention.el, fontDecrease, fontIncrease, retry, menu.el);
   return {
     head,
@@ -8758,6 +8765,7 @@ function terminalChrome(opts) {
     attention,
     voice: voice.button,
     answered,
+    answeredEscape,
     retry,
     deliver,
     handoff,
@@ -8776,6 +8784,7 @@ function terminalChrome(opts) {
       menu.dispose();
       answered.dispose();
       answered.el.parentNode?.removeChild(answered.el);
+      document.removeEventListener("keydown", answeredEscape, true);
     }
   };
 }
@@ -20351,8 +20360,15 @@ var QuestionSlot = class {
   /** Fills `into` — the open "Answered questions (N)" list — with `history`,
    *  loading the cards chunk first if this page has not needed it yet. */
   fillHistory(into, history2) {
-    return this.chunk().then((m) => into.replaceChildren(...m.answeredList(history2)), () => {
-    });
+    return this.chunk().then(
+      (m) => into.replaceChildren(...m.answeredList(history2)),
+      () => {
+        const note = document.createElement("p");
+        note.className = "af-answered-error";
+        note.textContent = "Could not load the answers. Close and open this list to try again.";
+        into.replaceChildren(note);
+      }
+    );
   }
   /** One load serves every caller meanwhile; a failed load is retried by the
    *  next caller. */
@@ -21021,6 +21037,9 @@ var AppShell = class {
   // (#8793), and the signature of what its open list last showed.
   answeredHistory = null;
   answeredSig = "";
+  // The selected session's open question ids at the last patch, null until
+  // its first patch: a question not among them is one that just arrived.
+  openQuestionIds = null;
   retryBtn = null;
   retryKind = null;
   // The "Mark delivered" button and whether it is currently shown (#4429). Same
@@ -22062,9 +22081,21 @@ var AppShell = class {
   mountAnswered(chrome) {
     this.header.insertBefore(chrome.answered.el, this.appControls.el);
     this.answeredSig = "";
+    this.openQuestionIds = null;
     chrome.answered.trigger.addEventListener("click", () => {
       if (!chrome.answered.panel.hidden) this.fillAnswered();
     });
+  }
+  /** Closes the answered list when an open question arrives that was not open
+   *  at the last patch (#8793 review): an agent is waiting on it, and on a
+   *  phone the open list covers its card completely. Only on that arrival —
+   *  the list can still be opened while a question is pending. */
+  noteOpenQuestions(ids) {
+    const before = this.openQuestionIds;
+    this.openQuestionIds = new Set(ids);
+    if (before === null || ids.every((id) => before.has(id))) return;
+    const menu = this.terminalChrome?.answered;
+    if (menu && !menu.panel.hidden) menu.close();
   }
   /** Shows the answered-questions button exactly while the selected session
    *  has history, keeps its label current, and refreshes its list while open
@@ -22600,7 +22631,9 @@ var AppShell = class {
         this.main.insertBefore(this.archiveWarning, this.termHost);
       }
     }
-    this.questionPanel.update((state.questions ?? []).filter((e) => e.sessionId === selected.id));
+    const open = (state.questions ?? []).filter((e) => e.sessionId === selected.id);
+    this.questionPanel.update(open);
+    this.noteOpenQuestions(open.map((e) => e.view.id));
     const answered = state.answered;
     this.patchAnswered(answered && answered.sessionId === selected.id && answered.total > 0 ? answered : null);
     this.main.dataset.termStatus = state.termStatus;

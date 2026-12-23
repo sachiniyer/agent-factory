@@ -59,7 +59,17 @@ export class QuestionSlot {
   /** Fills `into` — the open "Answered questions (N)" list — with `history`,
    *  loading the cards chunk first if this page has not needed it yet. */
   fillHistory(into: HTMLElement, history: AnsweredHistory): Promise<void> {
-    return this.chunk().then((m) => into.replaceChildren(...m.answeredList(history)), () => {});
+    return this.chunk().then(
+      (m) => into.replaceChildren(...m.answeredList(history)),
+      () => {
+        // Never an empty box: say what failed and how to try again (opening the
+        // list fills it afresh).
+        const note = document.createElement("p");
+        note.className = "af-answered-error";
+        note.textContent = "Could not load the answers. Close and open this list to try again.";
+        into.replaceChildren(note);
+      },
+    );
   }
 
   /** One load serves every caller meanwhile; a failed load is retried by the

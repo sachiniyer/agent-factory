@@ -20,6 +20,8 @@ import { openAfterInitialResync } from "./initial-resync";
 //     each question, its answer and who answered, newest first, and scrolls
 //     inside its cap; pressing again or Esc closes it;
 //   - a session with no history has no button;
+//   - Esc closes it with the focus in the terminal too, and a question that
+//     arrives while it is open closes it so its card shows;
 //   - selecting the other session never shows the first one's list or button,
 //     not even for one frame (a MutationObserver watches the switch), and the
 //     list is closed when the first session is selected again.
@@ -120,6 +122,16 @@ test("a session's answered questions: a top-bar button opens them over the termi
   await expect(list).toBeVisible();
   await page.keyboard.press("Escape");
   await expect(list).toBeHidden();
+  // Esc closes it wherever the focus is — here inside the terminal, as after a
+  // click in WebKit, which does not focus the button — and the terminal keeps
+  // the focus (the key never reaches it).
+  await button.click();
+  await expect(list).toBeVisible();
+  const terminal = page.locator(".af-pane-host .xterm-helper-textarea").first();
+  await terminal.focus();
+  await page.keyboard.press("Escape");
+  await expect(list).toBeHidden();
+  await expect(terminal).toBeFocused();
 
   // Open it, then switch in-app to the empty session. Record, for every DOM
   // change during the switch, whether the button or an open list existed while
@@ -154,5 +166,18 @@ test("a session's answered questions: a top-bar button opens them over the termi
   await (await railRow(page, asker.name)).locator(".af-row-title").click();
   await expect(page.locator(".af-term-title")).toHaveText(asker.name);
   await expect(button).toHaveAttribute("aria-label", `Answered questions (${COUNT})`);
+  await expect(list).toBeHidden();
+
+  // A question that arrives while the list is open closes it, so its card is
+  // not hidden under the list.
+  await button.click();
+  await expect(list).toBeVisible();
+  const asked = await (
+    await request.post("/v1/AskQuestion", {
+      data: { session_id: session.id, question: "One more question?", options: [{ label: "Yes" }, { label: "No" }] },
+    })
+  ).json();
+  expect(asked.error, "the new question is stored").toBeFalsy();
+  await expect(page.locator(".af-question").filter({ hasText: "One more question?" })).toBeVisible();
   await expect(list).toBeHidden();
 });

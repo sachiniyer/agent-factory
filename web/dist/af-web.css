@@ -1280,6 +1280,11 @@ body[data-project-color] [data-af-theme=dark] {
   position: relative;
   flex: 0 0 auto;
 }
+.af-answered-error {
+  margin: 0;
+  color: var(--af-ink-muted);
+  font-size: var(--af-type-caption);
+}
 .af-term-answered-wrap[hidden] {
   display: none;
 }

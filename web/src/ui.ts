@@ -1222,6 +1222,9 @@ export class AppShell {
   // (#8793), and the signature of what its open list last showed.
   private answeredHistory: AnsweredHistory | null = null;
   private answeredSig = "";
+  // The selected session's open question ids at the last patch, null until
+  // its first patch: a question not among them is one that just arrived.
+  private openQuestionIds: Set<string> | null = null;
   private retryBtn: HTMLElement | null = null;
   private retryKind: RetryActionPresentation["kind"] | null = null;
   // The "Mark delivered" button and whether it is currently shown (#4429). Same
@@ -2796,9 +2799,22 @@ export class AppShell {
   private mountAnswered(chrome: Pick<ReturnType<typeof terminalChrome>, "answered">): void {
     this.header.insertBefore(chrome.answered.el, this.appControls.el);
     this.answeredSig = "";
+    this.openQuestionIds = null;
     chrome.answered.trigger.addEventListener("click", () => {
       if (!chrome.answered.panel.hidden) this.fillAnswered();
     });
+  }
+
+  /** Closes the answered list when an open question arrives that was not open
+   *  at the last patch (#8793 review): an agent is waiting on it, and on a
+   *  phone the open list covers its card completely. Only on that arrival —
+   *  the list can still be opened while a question is pending. */
+  private noteOpenQuestions(ids: readonly string[]): void {
+    const before = this.openQuestionIds;
+    this.openQuestionIds = new Set(ids);
+    if (before === null || ids.every((id) => before.has(id))) return;
+    const menu = this.terminalChrome?.answered;
+    if (menu && !menu.panel.hidden) menu.close();
   }
 
   /** Shows the answered-questions button exactly while the selected session
@@ -3483,7 +3499,9 @@ export class AppShell {
         this.main.insertBefore(this.archiveWarning, this.termHost);
       }
     }
-    this.questionPanel.update((state.questions ?? []).filter((e) => e.sessionId === selected.id));
+    const open = (state.questions ?? []).filter((e) => e.sessionId === selected.id);
+    this.questionPanel.update(open);
+    this.noteOpenQuestions(open.map((e) => e.view.id));
     const answered = state.answered;
     this.patchAnswered(answered && answered.sessionId === selected.id && answered.total > 0 ? answered : null);
     // The terminal's connection state is published without being drawn, for the same

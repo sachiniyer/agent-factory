@@ -205,9 +205,11 @@ function answeredShell(slot: QuestionSlot) {
   const shell = {
     header, appControls, questionPanel: slot, answeredHistory: null, answeredSig: "",
     terminalChrome: null as ReturnType<typeof terminalChrome> | null,
+    openQuestionIds: null as Set<string> | null,
     mountAnswered: proto.mountAnswered, patchAnswered: proto.patchAnswered, fillAnswered: proto.fillAnswered,
+    noteOpenQuestions: proto.noteOpenQuestions,
   };
-  const call = (name: "mountAnswered" | "patchAnswered", arg: unknown) => (shell[name] as (a: unknown) => void).call(shell, arg);
+  const call = (name: "mountAnswered" | "patchAnswered" | "noteOpenQuestions", arg: unknown) => (shell[name] as (a: unknown) => void).call(shell, arg);
   const select = () => {
     shell.terminalChrome?.dispose();
     const chrome = terminalChrome({ title: "worker", copyLink() {}, handoff() {}, proposal() {}, retry() {}, markDelivered() {}, clearAttention() {}, newTab() {} });
@@ -215,7 +217,11 @@ function answeredShell(slot: QuestionSlot) {
     call("mountAnswered", chrome);
     return chrome;
   };
-  return { header: fake(header), select, patch: (h: AnsweredHistory | null) => call("patchAnswered", h) };
+  return {
+    header: fake(header), select,
+    patch: (h: AnsweredHistory | null) => call("patchAnswered", h),
+    open: (ids: string[]) => call("noteOpenQuestions", ids),
+  };
 }
 
 test("the answered button: hidden with no history, never opens by itself, opens and closes on press and Esc", async () => {
@@ -288,6 +294,70 @@ test("switching session closes the list, and the new session's starts closed", a
     assert.equal(fake(second.answered.el).hidden, false);
     assert.equal(fake(second.answered.panel).hidden, true, "nothing carries the open state across a switch");
     assert.equal(ui.header.querySelectorAll(".af-term-answered-wrap").length, 1);
+  } finally {
+    restore();
+  }
+});
+
+test("a newly arrived open question closes the list; a pending one does not keep it shut (#8794 review)", async () => {
+  const { restore } = installFakeDom();
+  try {
+    const slot = new QuestionSlot({ answer: async () => null }, () => Promise.resolve({ QuestionPanel, answeredList } as never));
+    const ui = answeredShell(slot);
+    const chrome = ui.select();
+    const list = fake(chrome.answered.panel);
+    ui.patch(history(2, [answered("q2"), answered("q1")]));
+    ui.open(["pending"]);
+    fake(chrome.answered.trigger).click();
+    await flush();
+    assert.equal(list.hidden, false, "the list opens while a question is already pending");
+    ui.open(["pending"]);
+    assert.equal(list.hidden, false, "the same open questions leave it open");
+    ui.open(["pending", "new"]);
+    assert.equal(list.hidden, true, "a question that just arrived closes it, so its card is not covered");
+    fake(chrome.answered.trigger).click();
+    await flush();
+    ui.open(["new"]);
+    assert.equal(list.hidden, false, "an answered one leaving closes nothing");
+  } finally {
+    restore();
+  }
+});
+
+test("Esc closes the open list wherever the focus is, and never reaches the terminal (#8794 review)", async () => {
+  const { restore } = installFakeDom();
+  try {
+    const slot = new QuestionSlot({ answer: async () => null }, () => Promise.resolve({ QuestionPanel, answeredList } as never));
+    const ui = answeredShell(slot);
+    const chrome = ui.select();
+    ui.patch(history(1));
+    const idle = new FakeEvent("keydown", { key: "Escape" });
+    chrome.answeredEscape(idle as unknown as KeyboardEvent);
+    assert.equal(idle.defaultPrevented, false, "with the list closed, Esc is left alone");
+    fake(chrome.answered.trigger).click();
+    await flush();
+    const esc = new FakeEvent("keydown", { key: "Escape" });
+    chrome.answeredEscape(esc as unknown as KeyboardEvent);
+    assert.equal(fake(chrome.answered.panel).hidden, true, "Esc from anywhere closes it");
+    assert.equal(esc.defaultPrevented, true);
+    assert.equal(esc.stopped, true, "and the key goes no further");
+  } finally {
+    restore();
+  }
+});
+
+test("a failed chunk load says so in the list instead of leaving an empty box (#8794 review)", async () => {
+  const { restore } = installFakeDom();
+  try {
+    let fail = true;
+    const slot = new QuestionSlot({ answer: async () => null }, () =>
+      fail ? Promise.reject(new Error("offline")) : Promise.resolve({ QuestionPanel, answeredList } as never));
+    const into = fake(document.createElement("div"));
+    await slot.fillHistory(into as unknown as HTMLElement, history(1));
+    assert.equal(into.textContent, "Could not load the answers. Close and open this list to try again.");
+    fail = false;
+    await slot.fillHistory(into as unknown as HTMLElement, history(1));
+    assert.equal(into.querySelectorAll(".af-answered-entry").length, 1, "opening it again retries the load");
   } finally {
     restore();
   }

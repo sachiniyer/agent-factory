@@ -1602,6 +1602,7 @@ body[data-project-color] [data-af-theme="dark"] {
  * the phone's top bar still fits a long title. Its list opens over the
  * terminal like the other menus and scrolls inside its own cap. No motion. */
 .af-term-answered-wrap { position: relative; flex: 0 0 auto; }
+.af-answered-error { margin: 0; color: var(--af-ink-muted); font-size: var(--af-type-caption); }
 .af-term-answered-wrap[hidden] { display: none; }
 .af-app:not(.af-view-sessions) .af-term-answered-wrap { display: none; }
 .af-term-answered { display: inline-flex; align-items: center; justify-content: center; }
