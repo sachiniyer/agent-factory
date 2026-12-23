@@ -204,35 +204,39 @@ func (m *MoveSandbox) carryStore(agent string) (string, error) {
 	identityEnv := shellQuote(sessionDir + "/" + sshIdentityEnvName)
 	env := "if [ -f " + remoteEnv + " ]; then set -a; . " + remoteEnv + "; set +a; fi\n" +
 		"if [ -f " + identityEnv + " ]; then set -a; . " + identityEnv + "; set +a; fi\n"
-	store, fallback, err := carryDestinationStore(m.program, m.worktree, agent)
+	store, home, err := carryDestinationStore(m.program, m.worktree, agent)
 	if err != nil {
 		return "", err
 	}
 	if store != "" {
 		return env + "store=" + shellQuote(store) + "\n", nil
 	}
-	return env + "store=" + fallback + "\n", nil
+	if home != "" {
+		// A command-local HOME moves only the $HOME fallback: a store
+		// variable the sourced environment sets still wins, as at launch.
+		env += "HOME=" + shellQuote(home) + "\n"
+	}
+	if agent == tmux.ProgramClaude {
+		return env + `store="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"` + "\n", nil
+	}
+	return env + `store="${CODEX_HOME:-$HOME/.codex}"` + "\n", nil
 }
 
-// carryDestinationStore resolves the provider store the sandbox's agent reads
-// from the destination program's command-local assignments, mirroring the
-// source side's carrySourceHome (claudeTranscriptLaunchContext /
-// tmux.CodexHomeFromCommand). It returns the resolved store path, or when the
-// program does not override the store variable, a shell fallback expression
-// that reads from the environment the carry script sourced (af-remote.env +
-// af-identity.env + the remote login env). An unresolvable program (shell
-// expansion, an unset/clear of the store variable or HOME) is an error so the
-// carry is declined rather than installed into a store the agent never reads.
-func carryDestinationStore(program, workDir, agent string) (store string, fallback string, err error) {
-	var storeVar, subdir string
+// carryDestinationStore resolves the destination program's command-local
+// assignments, mirroring the source side's carrySourceHome
+// (claudeTranscriptLaunchContext / tmux.CodexHomeFromCommand): store is the
+// store variable the program sets, else home is a HOME it sets (which moves only
+// the $HOME fallback), else both are empty and the environment the carry script
+// sourced decides. An unresolvable program (shell expansion, an unset/clear of
+// the store variable or HOME) is an error so the carry is declined rather than
+// installed into a store the agent never reads.
+func carryDestinationStore(program, workDir, agent string) (store, home string, err error) {
+	storeVar := "CODEX_HOME"
 	if agent == tmux.ProgramClaude {
-		storeVar, subdir = "CLAUDE_CONFIG_DIR", ".claude"
-	} else {
-		storeVar, subdir = "CODEX_HOME", ".codex"
+		storeVar = "CLAUDE_CONFIG_DIR"
 	}
-	fallbackExpr := `"${` + storeVar + `:-$HOME/` + subdir + `}"`
 	if strings.TrimSpace(program) == "" {
-		return "", fallbackExpr, nil
+		return "", "", nil
 	}
 	launch, err := tmux.CommandEnvironmentFromCommand(program, workDir)
 	if err != nil {
@@ -265,9 +269,9 @@ func carryDestinationStore(program, workDir, agent string) (store string, fallba
 		if err != nil {
 			return "", "", err
 		}
-		return filepath.Join(resolved, subdir), "", nil
+		return "", resolved, nil
 	}
-	return "", fallbackExpr, nil
+	return "", "", nil
 }
 
 // carryInstallScript extracts the archive on stdin into a scratch directory of

@@ -43,9 +43,10 @@ type MoveSandbox struct {
 	creds    SandboxCredentials
 	// accountScoped: the agent reads the account scope under the session dir.
 	accountScoped bool
-	// program is the destination program (conversation selectors stripped),
-	// whose command-local assignments determine the store the launched agent
-	// reads — the same model the source side's carrySourceHome applies.
+	// program is the command the destination launch runs (program_overrides
+	// applied), whose command-local assignments determine the store the
+	// launched agent reads — the same model the source side's carrySourceHome
+	// applies.
 	program string
 }
 
@@ -151,7 +152,17 @@ func (i *Instance) ProvisionMoveSandbox(mp MoveProvision) (*MoveSandbox, error) 
 		return nil, errors.Join(fmt.Errorf("the hook runtime did not provision through provision_cmd"), ms.Reap())
 	}
 	return &MoveSandbox{res: res, shell: hb.sandbox, worktree: hb.sandbox.sessionDir + "/" + moveWorktreeSubdir, creds: creds,
-		accountScoped: spec.Account.Dir != "", program: spec.Program}, nil
+		accountScoped: spec.Account.Dir != "", program: moveSandboxProgram(hb, spec.Program)}, nil
+}
+
+// moveSandboxProgram is the command the sandbox's launch runs: the hook's
+// resolved program, with program_overrides applied, else the spec's. A store
+// relocated in program_overrides is the carry's to follow too (#8765).
+func moveSandboxProgram(hb *HookBackend, specProgram string) string {
+	if p := strings.TrimSpace(hb.resolvedProgram); p != "" {
+		return p
+	}
+	return specProgram
 }
 
 // MoveAccountRefusal is why an account-scoped session in repoRoot cannot move to
