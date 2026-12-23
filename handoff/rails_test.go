@@ -381,9 +381,7 @@ func TestUnrecordedCarriesQuarantineTheCopiedSpan(t *testing.T) {
 		t.Fatalf("marker lost to a short watermark: %d", got)
 	}
 	// An absent marker clears trivially; one the watermark REACHES retires
-	// and the recorded boundary governs again. That boundary is the marker's
-	// own span: the marker also wrote it into the shared watermark, for a
-	// reader that never sees the rails file (#6852 round 2 (c)).
+	// and the recorded boundary governs again.
 	if retired, err := rails.ClearUnrecordedCarry("/rollout-c", 10); err != nil || !retired {
 		t.Fatalf("absent marker blocked the clear: retired=%v err=%v", retired, err)
 	}
@@ -391,8 +389,8 @@ func TestUnrecordedCarriesQuarantineTheCopiedSpan(t *testing.T) {
 		t.Fatalf("covering watermark did not retire the marker: retired=%v err=%v", retired, err)
 	}
 	snap = Snapshot{State: mustLoad(t, state), Rails: mustLoadRails(t, rails)}
-	if got := snap.EffectiveCarriedPrefixes()["/rollout-a"]; got != 200 {
-		t.Fatalf("after the marker retired, the watermark says %d, want its span 200", got)
+	if got := snap.EffectiveCarriedPrefixes()["/rollout-a"]; got != 128 {
+		t.Fatalf("retired marker still quarantines: %d", got)
 	}
 	if got := mustLoadRails(t, rails).UnrecordedCarries; len(got) != 0 {
 		t.Fatalf("marker survived its clear: %+v", got)

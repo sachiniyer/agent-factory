@@ -11,7 +11,6 @@ package daemon
 import (
 	"encoding/json"
 	"errors"
-	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -149,7 +148,7 @@ func (m *Manager) accountHandoffDiscover() {
 // the whole table so status reports the rail limits the records are
 // really counted against (Codex review: a personal opt-in's max_moves is
 // not the global one). Several governed roots with differing tables
-// resolve to the first shadow root's policy in sorted order — the records are per-session
+// resolve to the FIRST shadow root's policy — the records are per-session
 // anyway; the printed limits are the legend, not the ledger. An
 // unreadable personal layer cannot silently widen the policy — a
 // resolution failure simply contributes nothing, and the global answer
@@ -174,9 +173,6 @@ func (m *Manager) resolvedHandoffPolicy() config.AccountHandoffConfig {
 		}
 	}
 	m.mu.Unlock()
-	// Sorted, so the root that wins does not depend on map order (#6852
-	// round 2 (d)): status prints the same limits on every call.
-	sort.Strings(roots)
 	seen := map[string]bool{}
 	for _, root := range roots {
 		if seen[root] {
@@ -215,10 +211,9 @@ func (m *Manager) accountHandoffTick() {
 	}
 	// The one-move-at-a-time rail (R14): when a move is in flight the tick
 	// skips rather than waits — a Lock here would let a minutes-long swap
-	// stack ticks behind it. TryLock only, from inside the tick: everything
-	// the tick reaches runs under this hold, so nothing it calls may Lock
-	// handoffMoveMu (see its field comment). Shadow mode moves nothing, so
-	// the lock is always free today.
+	// stack ticks behind it. Shadow mode moves nothing, so the lock is
+	// always free today; the live-mover slice acquires it for the duration
+	// of a swap, which is what makes this TryLock meaningful.
 	if !m.handoffMoveMu.TryLock() {
 		return
 	}

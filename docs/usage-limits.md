@@ -1349,11 +1349,7 @@ by title:
   count, held-report markers, the unrecorded-carry quarantine, and the
   account-level flags a full quarantine records. Keeping
   these out of the shared file means a downgrade's carry rewrite cannot
-  erase them. A quarantine marker also raises the shared file's watermark
-  for its file to the span it covers, so an older af that never reads the
-  rails file still excludes those bytes. If that write fails too (it may be
-  the one that failed in the first place), a downgrade loses the
-  quarantine for that file; the marker still protects this version.
+  erase them.
 
 Both files preserve fields a later version adds, refuse symlinked paths,
 and fail closed on corruption: a corrupt file is an error on every surface,
@@ -1362,7 +1358,6 @@ never an empty report. Two operator verbs read and repair the records:
 ```
 af accounts handoff status
 af accounts handoff reset <halt|backoff|moves> [--session <key>]
-af accounts handoff reset quarantine [--path <file-or-account-home>]
 ```
 
 - **status** prints the resolved `account_handoff.mode` (the absent table is
@@ -1371,21 +1366,14 @@ af accounts handoff reset quarantine [--path <file-or-account-home>]
   observing, the recorded halt with its reason and timestamp, live refusal
   backoffs — expired ones stay in the file for the next prune but never
   print — and the recent-move entries alongside the `max_moves`/`window`
-  they are counted against, and the carry quarantine: each carried file
-  whose copied span af couldn't record, with that span, and each account
-  home that took too many of them. Either file corrupt is an error, not an
-  empty report — the rails fail closed.
+  they are counted against. Either file corrupt is an error, not an empty
+  report — the rails fail closed.
 - **reset clears only the record you name.** `halt` clears the mover halt;
   `backoff` and `moves` clear refusal backoffs and recent-move entries,
   all of them or one session's with `--session`. Clearing a halt never
   silently takes the loop history or a held report with it — each rail
   protects the others from an impatient reset, and a reset that matched
   nothing says so rather than claiming a clearance it did not perform.
-  `quarantine` clears the carry quarantine, all of it or one file's or
-  account home's with `--path`. Clearing it makes af count those usage
-  readings as the account's own again, so clear one only once you know the
-  copied readings are gone or don't matter. A later carry whose watermark
-  covers the span clears a file's marker by itself.
 - **A halt stops only automatic moves.** `on_failure = "halt"` (the default)
   is for the live-mover slice; nothing moves today. The recorded halt is
   still honored on the surfaces: it appears on `af accounts handoff status`,

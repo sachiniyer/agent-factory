@@ -320,10 +320,10 @@ Inspect and reset the automatic account-handoff rails
 Inspect and reset the durable rails the automatic account handoff keeps.
 
 status shows the resolved mode, whether the daemon's engine is observing, the
-recorded halt, refusal backoffs, the recent-move ledger the switch-loop rail
-and move credits count, and the carry quarantine. reset clears the ONE record
-you name — halt, backoff, moves, or quarantine — and nothing else, so clearing
-a halt can never silently take the loop history or a held report with it.
+recorded halt, refusal backoffs, and the recent-move ledger the switch-loop
+rail and move credits count. reset clears the ONE record you name — halt,
+backoff, or moves — and nothing else, so clearing a halt can never silently
+take the loop history or a held report with it.
 
 The rails live in the daemon host's af home; both verbs go through the daemon
 API. With --daemon-url (or AF_DAEMON_URL) they act on the targeted daemon.
@@ -353,19 +353,14 @@ Clear one durable rail record, and only the one named:
   af accounts handoff reset halt                    clear the recorded mover halt
   af accounts handoff reset backoff [--session K]   clear refusal backoffs
   af accounts handoff reset moves   [--session K]   clear recent-move entries
-  af accounts handoff reset quarantine [--path P]   clear the carry quarantine
 
 --session scopes backoff and moves to one stable session key (see
 `af accounts handoff status`); halt is mover-level and takes none.
---path scopes quarantine to one carried file or account home, as status
-prints it. Clearing a quarantine makes af count that file's or account's
-usage readings as its own again, so clear one only once you know the copied
-readings are gone or don't matter.
 A reset that matches nothing reports so — it is not an error. The change lands
 through the daemon, on the daemon the command targets.
 
 ```
-af accounts handoff reset <halt|backoff|moves|quarantine> [flags]
+af accounts handoff reset <halt|backoff|moves> [flags]
 ```
 
 **Flags**
@@ -373,7 +368,6 @@ af accounts handoff reset <halt|backoff|moves|quarantine> [flags]
 | Flag | Type | Description |
 |------|------|-------------|
 | `--json` |  | Output the {data,error} JSON envelope |
-| `--path` | `string` | Scope quarantine to one carried file or account home |
 | `--session` | `string` | Scope backoff/moves to one stable session key |
 
 **Global flags**
@@ -391,11 +385,8 @@ Show the durable rails the automatic account handoff keeps:
 
 the resolved account_handoff.mode (absent table ≡ off ≡ no machinery), whether
 the daemon's engine is observing, the recorded mover halt, refusal backoffs,
-the recent-move ledger — the records the switch-loop rail (max_moves inside
-max_moves_window) and the anti-pile-on move credits count — and the carry
-quarantine: carried files whose copied span af could not record, and account
-homes with too many of them. Their usage readings never count as proof that a
-limit has lifted.
+and the recent-move ledger — the records the switch-loop rail (max_moves inside
+max_moves_window) and the anti-pile-on move credits count.
 
 The records are keyed by stable session identity, never by title; a live
 session's title is attached only as a label.

@@ -770,58 +770,7 @@ func (s *RailsStore) NoteUnrecordedCarry(path, accountDir string, covered int64,
 		}
 		return nil
 	})
-	if err == nil && s.statePath != "" {
-		// v1.0.345 never reads this file, so after a downgrade it would trust
-		// the quarantined span (#6852 round 2 (c)). The shared state file's
-		// carried prefix is the one record that version honours: raise it to
-		// the span too. Best effort — the watermark write may be what failed
-		// in the first place, and the marker alone still protects this build.
-		_ = NewStore(s.statePath).RecordCarriedPrefix(path, covered)
-	}
 	return quarantined, err
-}
-
-// ClearQuarantine drops quarantine records: the marker of the file at path
-// and the overflow flag of the account home at path, or every marker and
-// flag when path is empty. Clearing one re-trusts that file's or account's
-// usage claims, so only an operator calls it. Reports how many cleared and
-// writes nothing when nothing matched.
-func (s *RailsStore) ClearQuarantine(path string) (int, error) {
-	match := func(rails *Rails) int {
-		if path == "" {
-			return len(rails.UnrecordedCarries) + len(rails.QuarantinedAccounts)
-		}
-		n := 0
-		if _, ok := rails.UnrecordedCarries[path]; ok {
-			n++
-		}
-		if _, ok := rails.QuarantinedAccounts[filepath.Clean(path)]; ok {
-			n++
-		}
-		return n
-	}
-	rails, err := s.Load()
-	if err != nil || match(&rails) == 0 {
-		return 0, err
-	}
-	cleared := 0
-	err = s.mutate(func(rails *Rails) error {
-		cleared = match(rails)
-		if path == "" {
-			rails.UnrecordedCarries, rails.QuarantinedAccounts = nil, nil
-			return nil
-		}
-		delete(rails.UnrecordedCarries, path)
-		delete(rails.QuarantinedAccounts, filepath.Clean(path))
-		if len(rails.UnrecordedCarries) == 0 {
-			rails.UnrecordedCarries = nil
-		}
-		if len(rails.QuarantinedAccounts) == 0 {
-			rails.QuarantinedAccounts = nil
-		}
-		return nil
-	})
-	return cleared, err
 }
 
 // noteAccountQuarantine writes the account-level overflow flag for dir.

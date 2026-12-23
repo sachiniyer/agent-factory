@@ -31,10 +31,10 @@ var accountsHandoffCmd = &cobra.Command{
 	Long: `Inspect and reset the durable rails the automatic account handoff keeps.
 
 status shows the resolved mode, whether the daemon's engine is observing, the
-recorded halt, refusal backoffs, the recent-move ledger the switch-loop rail
-and move credits count, and the carry quarantine. reset clears the ONE record
-you name — halt, backoff, moves, or quarantine — and nothing else, so clearing
-a halt can never silently take the loop history or a held report with it.
+recorded halt, refusal backoffs, and the recent-move ledger the switch-loop
+rail and move credits count. reset clears the ONE record you name — halt,
+backoff, or moves — and nothing else, so clearing a halt can never silently
+take the loop history or a held report with it.
 
 The rails live in the daemon host's af home; both verbs go through the daemon
 API. With --daemon-url (or AF_DAEMON_URL) they act on the targeted daemon.`,
@@ -53,11 +53,8 @@ var accountsHandoffStatusCmd = &cobra.Command{
 
 the resolved account_handoff.mode (absent table ≡ off ≡ no machinery), whether
 the daemon's engine is observing, the recorded mover halt, refusal backoffs,
-the recent-move ledger — the records the switch-loop rail (max_moves inside
-max_moves_window) and the anti-pile-on move credits count — and the carry
-quarantine: carried files whose copied span af could not record, and account
-homes with too many of them. Their usage readings never count as proof that a
-limit has lifted.
+and the recent-move ledger — the records the switch-loop rail (max_moves inside
+max_moves_window) and the anti-pile-on move credits count.
 
 The records are keyed by stable session identity, never by title; a live
 session's title is attached only as a label.`,
@@ -82,27 +79,19 @@ session's title is attached only as a label.`,
 	},
 }
 
-var (
-	accountsHandoffResetSessionFlag string
-	accountsHandoffResetPathFlag    string
-)
+var accountsHandoffResetSessionFlag string
 
 var accountsHandoffResetCmd = &cobra.Command{
-	Use:   "reset <halt|backoff|moves|quarantine>",
+	Use:   "reset <halt|backoff|moves>",
 	Short: "Clear one named automatic handoff record",
 	Long: `Clear one durable rail record, and only the one named:
 
   af accounts handoff reset halt                    clear the recorded mover halt
   af accounts handoff reset backoff [--session K]   clear refusal backoffs
   af accounts handoff reset moves   [--session K]   clear recent-move entries
-  af accounts handoff reset quarantine [--path P]   clear the carry quarantine
 
 --session scopes backoff and moves to one stable session key (see
 ` + "`af accounts handoff status`" + `); halt is mover-level and takes none.
---path scopes quarantine to one carried file or account home, as status
-prints it. Clearing a quarantine makes af count that file's or account's
-usage readings as its own again, so clear one only once you know the copied
-readings are gone or don't matter.
 A reset that matches nothing reports so — it is not an error. The change lands
 through the daemon, on the daemon the command targets.`,
 	Args: cobra.ArbitraryArgs,
@@ -112,12 +101,11 @@ through the daemon, on the daemon the command targets.`,
 
 		if len(args) != 1 {
 			return jsonWrapError(cmd, accountsJSONFlag,
-				fmt.Errorf("af accounts handoff reset takes exactly one record — halt, backoff, moves, or quarantine (got %d)", len(args)))
+				fmt.Errorf("af accounts handoff reset takes exactly one record — halt, backoff, or moves (got %d)", len(args)))
 		}
 		resp, err := handoffResetViaDaemon(daemon.HandoffResetRequest{
 			Record:     args[0],
 			SessionKey: accountsHandoffResetSessionFlag,
-			Path:       accountsHandoffResetPathFlag,
 		})
 		if err != nil {
 			return jsonWrapError(cmd, accountsJSONFlag, err)
@@ -206,20 +194,6 @@ func printHandoffStatus(cmd *cobra.Command, resp daemon.HandoffStatusResponse) {
 				handoffSessionLabel(mv.SessionKey, mv.Title), target, mv.At.UTC().Format(time.RFC3339))
 		}
 	}
-	if len(resp.Quarantine) > 0 {
-		fmt.Fprintln(cmd.OutOrStdout(), "carry quarantine:")
-		for _, q := range resp.Quarantine {
-			what := fmt.Sprintf("first %d bytes", q.Covered)
-			switch {
-			case q.Account:
-				what = "whole account"
-			case q.Covered <= 0:
-				what = "whole file"
-			}
-			fmt.Fprintf(cmd.OutOrStdout(), "  %s  %s  since %s\n",
-				printsafety.Field(q.Path), what, q.At.UTC().Format(time.RFC3339))
-		}
-	}
 	for _, warning := range resp.Warnings {
 		fmt.Fprintf(cmd.ErrOrStderr(), "warning: %s\n", warning)
 	}
@@ -243,8 +217,6 @@ func init() {
 	accountsHandoffResetCmd.Flags().BoolVar(&accountsJSONFlag, "json", false, "Output the {data,error} JSON envelope")
 	accountsHandoffResetCmd.Flags().StringVar(&accountsHandoffResetSessionFlag, "session", "",
 		"Scope backoff/moves to one stable session key")
-	accountsHandoffResetCmd.Flags().StringVar(&accountsHandoffResetPathFlag, "path", "",
-		"Scope quarantine to one carried file or account home")
 	accountsHandoffStatusCmd.SetFlagErrorFunc(accountsFlagError)
 	accountsHandoffResetCmd.SetFlagErrorFunc(accountsFlagError)
 	accountsHandoffCmd.SetFlagErrorFunc(accountsFlagError)
