@@ -31,20 +31,3 @@ func GitSelectorDefault(name string) (string, bool) {
 	}
 	return "", false
 }
-
-// GitSelectorScopedName reports whether name is a transport/askpass
-// selector af's own git scopes (the pair members) or tunes those
-// selectors: GIT_SSH_VARIANT picks the argument grammar of whichever ssh
-// program runs, so an image value under af's pinned ssh would pass the
-// wrong flags to it — dropped unclaimed like the pair members.
-func GitSelectorScopedName(name string) bool {
-	if name == "GIT_SSH_VARIANT" {
-		return true
-	}
-	for _, pair := range GitTransportSelectorPairs {
-		if name == pair[0] || name == pair[1] {
-			return true
-		}
-	}
-	return false
-}
