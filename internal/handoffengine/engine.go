@@ -72,8 +72,13 @@ type SessionInput struct {
 	// refusal skips that candidate and the next choice is asked (requireCarry,
 	// #7282). Nil reads as handoff.CarryUnconfirmed.
 	CarryCheckTo func(target string) string
-	HomeDir      string // the runtime-bound account home (codex), "" elsewhere
-	Program      string // the recorded launch command (RuntimeProgram); the
+	// TranscriptWall reads what the session's own transcript proves about
+	// its wall (session.ClaudeTranscriptWall) — Claude's only evidence, since
+	// it writes no usage reading. It reads the transcript, so the engine asks
+	// it only for a walled Claude session. Nil reads as not read.
+	TranscriptWall func(now time.Time) handoff.TranscriptWall
+	HomeDir        string // the runtime-bound account home (codex), "" elsewhere
+	Program        string // the recorded launch command (RuntimeProgram); the
 	// drift compare asks whether its words could change the sandbox mode or
 	// profile — anything beyond af's own injected args answers "yes" (#6902)
 	LimitAccount   string    // parked-on account, from instance limit facts
@@ -663,6 +668,9 @@ func (e *Engine) factsFor(g governed, ns *namespace, occupancy map[string]int, s
 	if fresh {
 		s.WallBanner = e.deps.DetectWall(in.Content, in.Agent)
 		s.Draft, s.DraftCertain = tmux.ComposerDraftPresent(in.Content)
+	}
+	if in.Agent == tmux.ProgramClaude && in.TranscriptWall != nil && (s.Parked || s.WallBanner) {
+		s.TranscriptWall = in.TranscriptWall(now)
 	}
 	// The session's own reading: codex identity homes only — the home the
 	// runtime command bound, never the configured enum (#6817 review).

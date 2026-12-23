@@ -411,6 +411,7 @@ func (m *Manager) accountHandoffInputs() []handoffengine.SessionInput {
 				CarryRefusal:   carryRefusal,
 				CarryCheck:     inst.AccountSwapCarryRefusal,
 				CarryCheckTo:   inst.AccountSwapCarryRefusalTo,
+				TranscriptWall: inst.ClaudeTranscriptWall,
 				LimitAccount:   limitAccountFor(inst),
 				WallObservedAt: wallObservedAtFor(inst),
 				Captured:       obs.captured,
