@@ -85,3 +85,17 @@ func TestWaitForReadyKeepsAnUnprovenSendWhoseAgentStays(t *testing.T) {
 		t.Fatalf("got (%q, %v), want (%q, nil)", status, err, session.PromptSentUnverified)
 	}
 }
+
+// An agent gone before af looks again: the error shows the pane the prompt was
+// sent into, which is the screen the agent was on.
+func TestWaitForReadyNamesThePanePromptedWhenTheAgentIsGoneAtOnce(t *testing.T) {
+	compressSubmitWindows(t)
+	backend := &exitAfterSendBackend{status: session.PromptSentUnverified}
+	backend.captures.Store(1) // the first capture after the send already finds it gone
+	inst := newStartTestInstance(t, &backend.startBackend)
+	inst.SetBackend(backend)
+	_, err := WaitForReadyAndSendPromptWithStatus(context.Background(), inst, "do work", true)
+	if err == nil || !errors.Is(err, ErrAgentReadiness) || !strings.Contains(err.Error(), "pane the prompt was sent into:") {
+		t.Fatalf("error = %v, want a failed start naming the pane the prompt was sent into", err)
+	}
+}

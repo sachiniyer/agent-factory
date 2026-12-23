@@ -533,25 +533,31 @@ func expiredRecordedLimitWall(target ReadinessTarget, err error, freshRuntime bo
 // snippet of the last few lines so users see what the agent was doing instead
 // of an opaque "timed out" message. See sachiniyer/agent-factory#502.
 func formatWaitForReadyTimeoutError(timeout time.Duration, content string) error {
-	return withLastPaneContent(fmt.Sprintf("timed out waiting for program to start (%s)", timeout), content)
+	return withPaneContent(fmt.Sprintf("timed out waiting for program to start (%s)", timeout), "last pane content", content)
 }
 
 // agentExitedAfterPromptError is why a create whose agent exited as its
-// prompt was sent failed, with the last pane af captured (#8801).
-func agentExitedAfterPromptError(content string) error {
-	return withLastPaneContent("the agent exited as its prompt was sent; if it was showing a dialog, the prompt's Enter may have answered it", content)
+// prompt was sent failed (#8801), with the last pane af captured after the
+// send or, when the agent was gone before af looked again, the pane the
+// prompt was sent into.
+func agentExitedAfterPromptError(last, before string) error {
+	const base = "the agent exited as its prompt was sent; if it was showing a dialog, the prompt's Enter may have answered it"
+	if trimPaneSnippet(last) != "" {
+		return withPaneContent(base, "last pane content", last)
+	}
+	return withPaneContent(base, "pane the prompt was sent into", before)
 }
 
-// withLastPaneContent is base, then the last few lines of the captured pane
-// content when it has any.
-func withLastPaneContent(base, content string) error {
+// withPaneContent is base, then the last few lines of the captured pane
+// content under label when it has any.
+func withPaneContent(base, label, content string) error {
 	snippet := trimPaneSnippet(content)
 	if snippet == "" {
 		return errors.New(base)
 	}
 	var b strings.Builder
 	b.WriteString(base)
-	b.WriteString("\nlast pane content:")
+	b.WriteString("\n" + label + ":")
 	for _, line := range strings.Split(snippet, "\n") {
 		b.WriteString("\n  ")
 		b.WriteString(line)

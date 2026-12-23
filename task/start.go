@@ -331,6 +331,10 @@ func WaitForReadyAndSubmitPrompt(
 	}
 
 	if prompt != "" {
+		// The pane the prompt goes into, for the error of a create whose
+		// agent exits on it before af can look again (#8801). A failed
+		// capture leaves it empty, and the send goes ahead as before.
+		before, _ := instanceReadinessTarget{inst: instance}.PreviewContent(ctx)
 		var attemptedAt time.Time
 		status, err := instance.SendPromptWithEvidence(prompt, func() time.Time {
 			attemptedAt = time.Now()
@@ -378,7 +382,7 @@ func WaitForReadyAndSubmitPrompt(
 			// prompt's Enter answered a folder-trust dialog af did not know
 			// with its preselected "No, exit" (#8801).
 			if unproven && turn.gone {
-				return status, fmt.Errorf("%w: %w", ErrAgentReadiness, agentExitedAfterPromptError(turn.last))
+				return status, fmt.Errorf("%w: %w", ErrAgentReadiness, agentExitedAfterPromptError(turn.last, before))
 			}
 		}
 		return status, nil
