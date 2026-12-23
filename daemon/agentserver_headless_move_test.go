@@ -38,6 +38,8 @@ func TestHeadlessMoveSnapshotRoutesRequireTheToken(t *testing.T) {
 	} {
 		req, err := http.NewRequest(r.method, base+r.path, strings.NewReader(`{"include_ignored":true}`))
 		require.NoError(t, err)
+		// Declared, so the JSON-body rule passes and the token is what refuses.
+		req.Header.Set("Content-Type", "application/json")
 		resp, err := client.Do(req)
 		require.NoError(t, err)
 		_ = resp.Body.Close()
