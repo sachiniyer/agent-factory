@@ -91,7 +91,7 @@ func newMoveBackWorld(t *testing.T, withConv bool) *moveBackWorld {
 	data := session.InstanceData{ID: "back-id", Title: "back", Path: repo, Branch: "moving", Program: "claude",
 		Status: session.Ready, Liveness: session.LiveReady, BackendType: "remote",
 		RuntimeCleanup: &session.RuntimeCleanupData{Hook: &session.HookRuntimeCleanupData{
-			DeleteCmd: deleteCmd, Slug: "back", AgentResolved: true, AuthSelectorsResolved: true,
+			DeleteCmd: deleteCmd, Slug: "back", AgentResolved: true, AuthSelectorsResolved: true, HasKnownHostsDir: true,
 			Endpoint: &session.HookEndpointData{URL: srv.URL, Token: "test-token"}}}}
 	if withConv {
 		conv := &session.AgentConversationData{Agent: "claude", ID: moveBackConvID}

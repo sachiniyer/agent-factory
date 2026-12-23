@@ -1693,7 +1693,7 @@ af sessions handoff <title> --backend local --dry-run
 ```
 
 This moves a session running in a `provision_cmd` hook sandbox back to a local
-worktree, keeping its row as the move there does. It works for a hook session
+worktree, keeping its row as the move there does. It works for such a session
 whether it was moved there or created there, as long as its row records how to
 delete its sandbox (`delete_cmd`); the project's current hooks do not matter,
 so a project that has since dropped `remote_hooks` can still move its sessions
@@ -1702,6 +1702,12 @@ sandbox's af".
 
 `--dry-run` (either direction) checks the move without making it: the output
 lists every refusal, a move back's ignored files, and whether it would move.
+The refusals are text for people and may change between releases; there are
+no codes to match on.
+
+Only a sandbox made by `provision_cmd` can move back, decided from the row's
+own record: a `launch_cmd` sandbox is refused, because its host may be pooled,
+where `delete_cmd` is a real risk.
 
 - **The agent must be idle**, as for a move there. af stops it in the sandbox,
   confirms the stop, and keeps the sandbox's agent-server serving until the
