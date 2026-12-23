@@ -62,10 +62,7 @@ func (m *Manager) countHandoffMove(repoID string, instance *session.Instance, sw
 // did not land, under the session's own policy. started: this resume counted
 // the move (a recovery keeps its own retry budget, #8498).
 func (m *Manager) recordHandoffMoveOutcome(repoID string, instance *session.Instance, moveErr error, started bool) {
-	root := instance.GetRepoPath()
-	if root == "" {
-		root = instance.Path
-	}
+	root := instanceConfigRoot(instance)
 	policy := config.DefaultConfig().AccountHandoff // if the project's config cannot resolve
 	if cfg, err := config.ResolveConfigForIdentityDecisionFromGlobal(root, m.Config()); err == nil && cfg != nil {
 		policy = cfg.AccountHandoff

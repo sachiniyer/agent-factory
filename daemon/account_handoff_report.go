@@ -283,10 +283,7 @@ func (m *Manager) liveReportRows(entry *reportPending) []queuedReport {
 			continue
 		}
 		repoID, _ := splitDaemonInstanceKey(k)
-		root := inst.GetRepoPath()
-		if root == "" {
-			root = inst.Path
-		}
+		root := instanceConfigRoot(inst)
 		roots[stableSessionKey(repoID, inst)] = root
 		allRoots = append(allRoots, root)
 	}

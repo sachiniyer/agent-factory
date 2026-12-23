@@ -183,15 +183,8 @@ func (m *Manager) startHostWake(repoID string, inst *session.Instance, kind host
 	}
 	go func() {
 		defer m.backgroundMutationWG.Done()
-		ctx, cancel := context.WithCancel(context.Background())
+		ctx, cancel := stopContext(stop)
 		defer cancel()
-		go func() {
-			select {
-			case <-stop:
-				cancel()
-			case <-ctx.Done():
-			}
-		}()
 		m.settleHostWake(st, run(ctx))
 	}()
 }

@@ -11,9 +11,8 @@ import (
 	"github.com/sachiniyer/agent-factory/session"
 )
 
-// confirmOnLoginShell is the shell confirmation a daemon-side miss gets; a
-// package var so tests can stand in a shell.
-var confirmOnLoginShell preflight.ShellFinds = func(name string) (bool, bool) {
+// confirmOnLoginShell is the shell confirmation a daemon-side miss gets.
+func confirmOnLoginShell(name string) (bool, bool) {
 	return session.LoginShellFinds(context.Background(), name)
 }
 

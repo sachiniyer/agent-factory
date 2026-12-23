@@ -44,10 +44,7 @@ func (m *Manager) admitHandoffSwap(instance *session.Instance, global *config.Co
 	if instanceHasVSCodeTab(instance) {
 		return nil, fmt.Errorf("cannot switch accounts for %q while it has a VS Code tab: %s; close the VS Code tab so the swap can proceed", instance.Title, vscodeAccountSwapRefusalReason)
 	}
-	root := instance.GetRepoPath()
-	if root == "" {
-		root = instance.Path
-	}
+	root := instanceConfigRoot(instance)
 	resolved, err := config.ResolveConfigForIdentityDecisionFromGlobal(root, global)
 	if err != nil {
 		return nil, fmt.Errorf("resolve account handoff policy for %q: %w", instance.Title, err)
