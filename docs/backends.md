@@ -1621,9 +1621,18 @@ it keeps working. A repo whose hook uses `launch_cmd` is refused.
 
 - **The agent must be idle.** A working agent is refused; move it once its
   turn is done. af stops it, and confirms the stop, before anything is copied.
-- **The conversation does not move yet.** The agent starts fresh in the sandbox
-  with a brief: `--brief`, or the session's stored prompt, plus what is on the
-  branch. The output's `conversation.carry_failure` says so.
+- **A claude or codex conversation moves with it.** Once the agent is stopped,
+  af locates the conversation the way an account handoff does, copies the
+  transcript (and claude's per-session files) into the sandbox's store over the
+  sandbox's ssh connection, and proves every file identical there before it
+  installs it. The store is the session's account scope when it has one, else
+  the sandbox user's own (`CLAUDE_CONFIG_DIR` or `~/.claude`, `CODEX_HOME` or
+  `~/.codex`). The agent then resumes it, with a short notice that it moved
+  (plus `--brief`, if given). Any other agent, a conversation that is no longer
+  the newest, or a copy that fails starts fresh with a brief instead
+  (`--brief`, or the session's stored prompt, plus what is on the branch);
+  nothing of a failed copy is left behind. The output's `conversation` object,
+  and the move's entry in the handoff ledger (`af sessions get`), say which.
 - **What moves.** The branch and every uncommitted and untracked file, carried
   in a git bundle and verified by tree hash in the sandbox before the agent
   starts there. Everything arrives unstaged. Files git ignores (`.env`,
