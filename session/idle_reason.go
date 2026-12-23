@@ -129,6 +129,25 @@ func (i *Instance) LastPromptDelivery() (time.Time, PromptDeliveryStatus) {
 	return i.lastPromptAttemptAt, i.lastPromptDeliveryStatus
 }
 
+// deliveredTurnPaintGrace bounds DeliveredTurnUnpainted. A delivered turn
+// always repaints the pane, so the hold normally ends on the next poll; the
+// bound only keeps a churn this daemon never saw (an instant finish across a
+// restart) from holding a finished agent busy forever.
+const deliveredTurnPaintGrace = 30 * time.Second
+
+// DeliveredTurnUnpainted reports whether the last prompt was confirmed
+// delivered and the pane has not changed since (#8317). The poll compares
+// against the frame captured with Enter, so a still pane here is the agent
+// not having painted its turn yet — not a finished turn. A turn that finishes
+// before the next poll still changes the pane first, so it is not held.
+func (i *Instance) DeliveredTurnUnpainted(now time.Time) bool {
+	i.mu.RLock()
+	defer i.mu.RUnlock()
+	return i.lastPromptDeliveryStatus == PromptDelivered &&
+		!i.lastPaneChurnAt.After(i.lastPromptAttemptAt) &&
+		now.Sub(i.lastPromptAttemptAt) < deliveredTurnPaintGrace
+}
+
 // RecordPromptAttempt stores the observation made by an actual prompt send.
 // attemptedAt must be captured before delivery begins, so a pane observation
 // racing the send can still be ordered after it. Invalid local values normalize
