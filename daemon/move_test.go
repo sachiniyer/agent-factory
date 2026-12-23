@@ -417,7 +417,7 @@ func TestUncommittedMoveRowIsNotOwedAHostWake(t *testing.T) {
 func TestKillRefusesAHeldMoveRecord(t *testing.T) {
 	manager, repoID, repoPath := newStatusTestManager(t)
 	f := newMoveFixture(t, repoPath, 0)
-	inst := f.register(t, manager, repoID, "mover", move.Phase("back-starting"))
+	inst := f.register(t, manager, repoID, "mover", move.Phase("from-a-newer-af"))
 	_, err := manager.settleMoveBeforeKill(repoID, daemonInstanceKey(repoID, "mover"), inst)
 	require.ErrorContains(t, err, "upgrade af to the version that started the move, then kill it")
 	require.Zero(t, f.reaps(t), "nothing is reaped")
