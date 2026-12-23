@@ -23,15 +23,20 @@ import (
 // handoffMoveChoice marks the move row in handoffChoices.
 const handoffMoveChoice = "\x00move"
 
-// moveDiscardConfirmKey is the discard confirmation's deliberate key: with it,
-// enter does not confirm, so cancel has the focus.
-const moveDiscardConfirmKey = "d"
+// The discard confirmation's keys: a deliberate 'd' deletes, and enter — the
+// reflex — cancels, as esc does.
+const (
+	moveDiscardConfirmKey = "d"
+	moveDiscardCancelKey  = "enter"
+)
 
-func handoffMoveLabel(backend string) string {
-	if backend == "local" {
-		return "Move back to local"
-	}
-	return "Move to a hook sandbox"
+// moveCopy is each direction's wording: the picker row, where it goes, where
+// the session then runs, and what the move does.
+var moveCopy = map[string]struct{ row, where, runs, detail string }{
+	"local": {"Move back to local", "back to local", "locally",
+		"It takes a few minutes. af stops the idle agent in the sandbox, brings its work and conversation here and verifies them, then starts the agent in a local worktree on the same branch and deletes the sandbox. A failure leaves the session in the sandbox."},
+	"hook": {"Move to a hook sandbox", "to a hook sandbox", "in a hook sandbox",
+		"It takes minutes. af stops the idle agent, provisions the sandbox, copies the branch, the uncommitted work and the conversation there and verifies them, then starts the agent there. The local worktree is kept, moved aside. A failure leaves the session here."},
 }
 
 // offerHandoffMove appends the move row to the open hand-off picker, once.
@@ -41,7 +46,7 @@ func (m *home) offerHandoffMove(backend string) {
 	}
 	m.handoffMove = backend
 	m.handoffChoices = append(m.handoffChoices, handoffMoveChoice)
-	m.selectionOverlay.Append(handoffMoveLabel(backend))
+	m.selectionOverlay.Append(moveCopy[backend].row)
 }
 
 // handoffMoveCatalog reports whether the backend catalog the new-session form
@@ -75,38 +80,33 @@ type moveCheckedMsg struct {
 	dialog  *overlay.ConfirmationOverlay
 	target  handoffPickerTarget
 	backend string
+	discard *[]string // the dialog's action sends what the check fills in here
 	resp    daemon.CheckSessionMoveResponse
 	err     error
 }
 
-func moveWhere(backend string) string {
-	if backend == "local" {
-		return "back to local"
-	}
-	return "to a hook sandbox"
-}
-
-func moveConfirmDetail(backend string) string {
-	if backend == "local" {
-		return "It takes a few minutes. af stops the idle agent in the sandbox, brings its work and conversation here and verifies them, then starts the agent in a local worktree on the same branch and deletes the sandbox. A failure leaves the session in the sandbox."
-	}
-	return "It takes minutes. af stops the idle agent, provisions the sandbox, copies the branch, the uncommitted work and the conversation there and verifies them, then starts the agent there. The local worktree is kept, moved aside. A failure leaves the session here."
-}
-
 // openMoveConfirm opens the move's confirmation at once, pending until the
-// daemon's check answers, so the dialog never sits on an unconfirmable copy.
+// daemon's check answers, so the dialog never sits on an unconfirmable copy;
+// the answer then fills in this same dialog.
 func (m *home) openMoveConfirm(target handoffPickerTarget, backend string) tea.Cmd {
 	selected := m.resolveSessionActionTarget(target)
 	if selected == nil {
 		return nil
 	}
-	cmd := m.confirmActionWithDetail(fmt.Sprintf("Move %q %s?", selected.Title, moveWhere(backend)), moveConfirmDetail(backend), nil)
+	discard := new([]string)
+	cmd := m.confirmActionWithDetail(fmt.Sprintf("Move %q %s?", selected.Title, moveCopy[backend].where), moveCopy[backend].detail, func() tea.Msg {
+		// Confirmation is a retained-intent boundary: the row it named must still be there.
+		if m.resolveSessionActionTarget(target) == nil {
+			return nil
+		}
+		return startMoveMsg{request: target.moveRequest(backend, *discard)}
+	})
 	dialog := m.confirmationOverlay
 	dialog.SetPending("Checking whether it can move…")
 	check, req := checkSessionMoveThroughDaemon, target.moveRequest(backend, nil)
 	checkCmd := func() tea.Msg {
 		resp, err := check(req)
-		return moveCheckedMsg{dialog: dialog, target: target, backend: backend, resp: resp, err: err}
+		return moveCheckedMsg{dialog: dialog, target: target, backend: backend, discard: discard, resp: resp, err: err}
 	}
 	if cmd == nil {
 		return checkCmd
@@ -114,48 +114,50 @@ func (m *home) openMoveConfirm(target handoffPickerTarget, backend string) tea.C
 	return tea.Batch(cmd, checkCmd)
 }
 
-// handleMoveChecked turns the check into the real confirmation, the discard
-// confirmation, or the list of refusals.
+// handleMoveChecked fills the pending dialog in with the check's answer: the
+// plain move, the discard question, or — closing it — the list of refusals.
 func (m *home) handleMoveChecked(msg moveCheckedMsg) (tea.Model, tea.Cmd) {
 	if m.state != stateConfirm || m.confirmationOverlay != msg.dialog {
 		return m, nil
 	}
-	m.state, m.confirmationOverlay = stateDefault, nil
 	selected := m.resolveSessionActionTarget(msg.target)
-	if selected == nil {
-		return m, nil
-	}
-	title, where := selected.Title, moveWhere(msg.backend)
+	where := moveCopy[msg.backend].where
 	switch {
+	case selected == nil:
+		m.state, m.confirmationOverlay = stateDefault, nil
+		return m, nil
 	case msg.err != nil:
-		return m, m.handleError(fmt.Errorf("could not check whether '%s' can move %s: %w", title, where, msg.err))
+		m.state, m.confirmationOverlay = stateDefault, nil
+		return m, m.handleError(fmt.Errorf("could not check whether '%s' can move %s: %w", selected.Title, where, msg.err))
 	case len(msg.resp.Refusals) > 0:
+		m.state, m.confirmationOverlay = stateDefault, nil
 		lines := make([]string, len(msg.resp.Refusals))
 		for i, r := range msg.resp.Refusals {
 			lines[i] = printsafety.Field(r)
 		}
-		return m, m.handleError(fmt.Errorf("'%s' cannot move %s:\n- %s", title, where, strings.Join(lines, "\n- ")))
+		return m, m.handleError(fmt.Errorf("'%s' cannot move %s:\n- %s", selected.Title, where, strings.Join(lines, "\n- ")))
 	}
-	ignored := msg.resp.Ignored
-	action := func() tea.Msg {
-		if m.resolveSessionActionTarget(msg.target) == nil {
-			return nil
+	dialog := msg.dialog
+	if ignored := msg.resp.Ignored; len(ignored) > 0 {
+		*msg.discard = ignored
+		detail := fmt.Sprintf("These files git ignores in the sandbox do not move; they are deleted with the sandbox: %s. ", session.MoveSafeList(ignored))
+		if len(ignored) > moveListCap {
+			detail += fmt.Sprintf("For the full list: af sessions handoff %s --backend local --dry-run. ", selected.Title)
 		}
-		return startMoveMsg{request: msg.target.moveRequest(msg.backend, ignored), target: msg.target}
+		dialog.SetDetail(detail + "Copy out any you need first. " + moveCopy[msg.backend].detail)
+		dialog.SetConfirmKey(moveDiscardConfirmKey)
+		dialog.CancelKey = moveDiscardCancelKey
 	}
-	if len(ignored) == 0 {
-		return m, m.confirmActionWithDetail(fmt.Sprintf("Move %q %s?", title, where), moveConfirmDetail(msg.backend), action)
-	}
-	message := fmt.Sprintf("Move %q back to local, deleting its ignored files with the sandbox?", title)
-	detail := fmt.Sprintf("These files git ignores in the sandbox do not move; they are deleted with the sandbox: %s. Copy out any you need first. ", session.MoveSafeList(ignored)) + moveConfirmDetail(msg.backend)
-	cmd := m.confirmActionWithDetail(message, detail, action)
-	m.confirmationOverlay.SetConfirmKey(moveDiscardConfirmKey)
-	return m, cmd
+	dialog.SetPending("")
+	m.layoutConfirmationOverlay()
+	return m, nil
 }
+
+// moveListCap is how many entries session.MoveSafeList shows before "and N more".
+const moveListCap = 50
 
 type startMoveMsg struct {
 	request daemon.HandoffSessionRequest
-	target  handoffPickerTarget
 }
 
 type moveDoneMsg struct {
@@ -167,7 +169,7 @@ type moveDoneMsg struct {
 // moveCmd runs the move off the event loop; it takes minutes.
 func (m *home) moveCmd(req daemon.HandoffSessionRequest) tea.Cmd {
 	move := handoffSessionThroughDaemon
-	return tea.Batch(m.showTransientMessage(fmt.Sprintf("Moving '%s' %s… this takes minutes", req.Title, moveWhere(req.Backend))),
+	return tea.Batch(m.showTransientMessage(fmt.Sprintf("Moving '%s' %s… this takes minutes", req.Title, moveCopy[req.Backend].where)),
 		func() tea.Msg {
 			resp, err := move(req)
 			return moveDoneMsg{title: req.Title, backend: req.Backend, resp: resp, err: err}
@@ -175,19 +177,16 @@ func (m *home) moveCmd(req daemon.HandoffSessionRequest) tea.Cmd {
 }
 
 func (m *home) handleMoveDone(msg moveDoneMsg) (tea.Model, tea.Cmd) {
-	where := "locally"
-	if msg.backend != "local" {
-		where = "in a hook sandbox"
-	}
+	where, to := moveCopy[msg.backend].runs, moveCopy[msg.backend].where
 	switch {
 	case msg.err != nil && apiclient.IsMutationCommitted(msg.err) && msg.resp.Workspace == "":
 		return m, m.handleError(fmt.Errorf("the move of '%s' is held: no agent runs until its sandbox is confirmed gone; the daemon keeps retrying, and kill still works: %w", msg.title, msg.err))
 	case msg.err != nil && apiclient.IsMutationCommitted(msg.err):
 		return m, m.showTransientMessage(fmt.Sprintf("'%s' now runs %s, with warning: %v", msg.title, where, msg.err))
 	case msg.err != nil && mutationOutcomeUnknown(msg.err):
-		return m, m.handleError(mutationOutcomeError(fmt.Sprintf("moving '%s' %s", msg.title, moveWhere(msg.backend)), "where the session runs", msg.err))
+		return m, m.handleError(mutationOutcomeError(fmt.Sprintf("moving '%s' %s", msg.title, to), "where the session runs", msg.err))
 	case msg.err != nil:
-		return m, m.handleError(fmt.Errorf("moving '%s' %s failed; it runs where it was: %w", msg.title, moveWhere(msg.backend), msg.err))
+		return m, m.handleError(fmt.Errorf("moving '%s' %s failed; it runs where it was: %w", msg.title, to, msg.err))
 	}
 	text := fmt.Sprintf("'%s' now runs %s", msg.title, where)
 	if why := msg.resp.Conversation.CarryFailure; why != "" {

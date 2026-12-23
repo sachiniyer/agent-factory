@@ -1,6 +1,7 @@
 package app
 
 import (
+	"fmt"
 	"testing"
 
 	tea "github.com/charmbracelet/bubbletea"
@@ -73,56 +74,78 @@ func TestHandoffPickerAppendsTheMoveToHook(t *testing.T) {
 	require.Contains(t, flatten(h.selectionOverlay.Render()), "Move to a hook sandbox")
 }
 
-// The move row opens the confirmation at once, pending until the daemon's
-// check answers; refusals close it with the list.
-func TestMoveConfirmationWaitsForTheCheck(t *testing.T) {
-	inst := hookRowForMove(t, "local")
-	h := moveTestHome(t, inst)
+// openMoveWithCheck opens the move row's confirmation on a hook row and answers
+// its check with resp, through the check's own seam.
+func openMoveWithCheck(t *testing.T, resp daemon.CheckSessionMoveResponse) *home {
+	t.Helper()
+	prev := checkSessionMoveThroughDaemon
+	t.Cleanup(func() { checkSessionMoveThroughDaemon = prev })
+	checkSessionMoveThroughDaemon = func(req daemon.HandoffSessionRequest) (daemon.CheckSessionMoveResponse, error) {
+		require.Equal(t, "local", req.Backend)
+		require.False(t, req.DiscardIgnored, "the check never discards")
+		return resp, nil
+	}
+	h := moveTestHome(t, hookRowForMove(t, "local"))
 	h.handleHandoff()
 	_, cmd := h.handleStateSelectHandoffAgent(tea.KeyMsg{Type: tea.KeyEnter})
 	require.Equal(t, stateConfirm, h.state)
 	require.NotEmpty(t, h.confirmationOverlay.Pending(), "nothing to confirm until the check answers")
 	require.NotNil(t, cmd)
+	dialog := h.confirmationOverlay
+	h.Update(cmd())
+	if h.confirmationOverlay != nil {
+		require.Same(t, dialog, h.confirmationOverlay, "the answer fills in the same dialog")
+	}
+	return h
+}
 
-	h.handleMoveChecked(moveCheckedMsg{dialog: h.confirmationOverlay, target: captureSessionActionTarget(inst, h.repoID),
-		backend: "local", resp: daemon.CheckSessionMoveResponse{Refusals: []string{"its agent is working; move it once it is idle"}}})
+// Refusals close the pending dialog: there is nothing to confirm.
+func TestMoveConfirmationRefused(t *testing.T) {
+	h := openMoveWithCheck(t, daemon.CheckSessionMoveResponse{Refusals: []string{"its agent is working; move it once it is idle"}})
 	require.Nil(t, h.confirmationOverlay, "a refused move offers no confirm")
 }
 
-// A move back with ignored files asks a second, deliberate question: it lists
-// them, says they go with the sandbox, and enter does not confirm (cancel has
-// the focus). Its 'd' sends the list the user saw.
+// A move back with ignored files asks the deliberate question: it lists them
+// and says they go with the sandbox; enter cancels and 'd' sends the list the
+// user saw.
 func TestMoveBackDiscardConfirmation(t *testing.T) {
-	inst := hookRowForMove(t, "local")
-	h := moveTestHome(t, inst)
-	h.handleHandoff()
-	h.handleStateSelectHandoffAgent(tea.KeyMsg{Type: tea.KeyEnter})
-	target := captureSessionActionTarget(inst, h.repoID)
-	h.handleMoveChecked(moveCheckedMsg{dialog: h.confirmationOverlay, target: target, backend: "local",
-		resp: daemon.CheckSessionMoveResponse{Refusals: []string{}, Ignored: []string{".env", "node_modules/"}}})
-
+	ignored := []string{".env", "node_modules/"}
+	h := openMoveWithCheck(t, daemon.CheckSessionMoveResponse{Refusals: []string{}, Ignored: ignored})
+	require.Empty(t, h.confirmationOverlay.Pending())
 	rendered := flatten(h.confirmationOverlay.Render())
 	require.Contains(t, rendered, ".env, node_modules/")
 	require.Contains(t, rendered, "deleted with the sandbox")
-	require.False(t, h.confirmationOverlay.HandleKeyPress(tea.KeyMsg{Type: tea.KeyEnter}), "enter does not confirm")
+	require.NotContains(t, rendered, "--dry-run", "the whole list is shown")
 	require.True(t, h.confirmationOverlay.HandleKeyPress(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("d")}))
 	msg, ok := h.pendingConfirmMsg.(startMoveMsg)
 	require.True(t, ok)
 	require.Equal(t, "local", msg.request.Backend)
 	require.True(t, msg.request.DiscardIgnored)
-	require.Equal(t, []string{".env", "node_modules/"}, msg.request.DiscardIgnoredPaths)
+	require.Equal(t, ignored, msg.request.DiscardIgnoredPaths)
+
+	h = openMoveWithCheck(t, daemon.CheckSessionMoveResponse{Refusals: []string{}, Ignored: ignored})
+	require.True(t, h.confirmationOverlay.HandleKeyPress(tea.KeyMsg{Type: tea.KeyEnter}), "enter cancels")
+	require.Nil(t, h.pendingConfirmMsg, "and moves nothing")
+}
+
+// Past the cap the dialog shows how many more, and names the command that
+// lists them all.
+func TestMoveBackDiscardConfirmationNamesTheFullList(t *testing.T) {
+	many := make([]string, moveListCap+2)
+	for i := range many {
+		many[i] = fmt.Sprintf("f%d.log", i)
+	}
+	h := openMoveWithCheck(t, daemon.CheckSessionMoveResponse{Refusals: []string{}, Ignored: many})
+	rendered := flatten(h.confirmationOverlay.Render())
+	require.Contains(t, rendered, "and 2 more")
+	require.Contains(t, rendered, "af sessions handoff worker --backend local --dry-run")
 }
 
 // With nothing ignored the plain confirmation sends no discard list.
 func TestMoveConfirmationWithoutIgnoredFiles(t *testing.T) {
-	inst := hookRowForMove(t, "local")
-	h := moveTestHome(t, inst)
-	h.handleHandoff()
-	h.handleStateSelectHandoffAgent(tea.KeyMsg{Type: tea.KeyEnter})
-	h.handleMoveChecked(moveCheckedMsg{dialog: h.confirmationOverlay, target: captureSessionActionTarget(inst, h.repoID),
-		backend: "local", resp: daemon.CheckSessionMoveResponse{Refusals: []string{}, Ignored: []string{}}})
+	h := openMoveWithCheck(t, daemon.CheckSessionMoveResponse{Refusals: []string{}, Ignored: []string{}})
 	require.True(t, h.confirmationOverlay.HandleKeyPress(tea.KeyMsg{Type: tea.KeyEnter}))
 	msg := h.pendingConfirmMsg.(startMoveMsg)
 	require.False(t, msg.request.DiscardIgnored)
-	require.Nil(t, msg.request.DiscardIgnoredPaths)
+	require.Empty(t, msg.request.DiscardIgnoredPaths)
 }
