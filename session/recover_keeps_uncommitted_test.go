@@ -152,6 +152,8 @@ func TestKeptWorkScriptReadsARealWorkspace(t *testing.T) {
 	gitOut(t, sessionDir, "clone", "-q", origin, clone)
 	wt := filepath.Join(sessionDir, "s-wt")
 	gitOut(t, clone, "worktree", "add", "-q", "-b", "af/s", wt)
+	wt, err := filepath.EvalSymlinks(wt) // the script names worktrees as git lists them: resolved
+	require.NoError(t, err)
 	require.Equal(t, keptWorkMarker, strings.TrimSpace(run(sessionDir)), "a clean workspace reports nothing")
 
 	require.NoError(t, os.WriteFile(filepath.Join(wt, "new.txt"), []byte("x"), 0o644))

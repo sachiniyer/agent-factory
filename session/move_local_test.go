@@ -96,7 +96,9 @@ func TestLocalMoveBranchRefusals(t *testing.T) {
 		local, snap := moveBackFixture(t)
 		other := filepath.Join(t.TempDir(), "other")
 		gitIn(t, local, "worktree", "add", "-q", other, "feat")
-		_, err := PrepareLocalMoveBranch(local, "id1", snap)
+		other, err := filepath.EvalSymlinks(other) // git names it resolved
+		require.NoError(t, err)
+		_, err = PrepareLocalMoveBranch(local, "id1", snap)
 		require.ErrorContains(t, err, "checked out in the worktree "+other)
 	})
 	t.Run("extra ref in the bundle", func(t *testing.T) {
@@ -270,6 +272,14 @@ func TestWithin(t *testing.T) {
 	require.True(t, within(filepath.Join(dir, "sub"), dir))
 	require.False(t, within(filepath.Dir(dir), dir))
 	require.False(t, within(dir+"-other", dir))
+
+	// A missing path below a symlinked directory (macOS /var) is still inside
+	// it, whichever side is spelled through the link.
+	link := filepath.Join(t.TempDir(), "link")
+	require.NoError(t, os.Symlink(dir, link))
+	require.True(t, within(filepath.Join(link, "gone"), dir))
+	require.True(t, within(filepath.Join(dir, "gone"), link))
+	require.False(t, within(filepath.Join(link+"-other", "gone"), dir))
 }
 
 // The branch tip is read exactly: a branch feat/sub does not answer for feat.
