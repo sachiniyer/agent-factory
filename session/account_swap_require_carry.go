@@ -32,8 +32,13 @@ func (e *CarryRequiredError) Code() string {
 // consult require_carry and keep ValidateAccountSwap. A committed swap is not
 // refused here: its conversation was decided at the identity checkpoint, after
 // the outgoing runtime had stopped.
-func (i *Instance) ValidateAccountSwapRequiringCarry(name string) error {
-	return i.validateAccountSwapPlan(name, "", false, false, true, "", true)
+//
+// consumePin admits a session pinned to its account: the mover passes it only
+// when that session's project resolves include_pinned = true, so the move
+// consumes the pin (the row lands auto-selected) and is refused only for carry
+// reasons. Every other caller's pin still holds.
+func (i *Instance) ValidateAccountSwapRequiringCarry(name string, consumePin bool) error {
+	return i.validateAccountSwapPlan(name, "", false, false, consumePin, true, "", true)
 }
 
 // requiredCarryRefusal is require_carry's verdict on a swap plan: a refusal

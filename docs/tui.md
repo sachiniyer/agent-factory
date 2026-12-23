@@ -103,7 +103,7 @@ matching the 1-9 jump keys; it was removed in #3023):
   confirm or `n`/`Esc` to cancel. The agent tab stays; use Delete session for it.
   Hiding a pane leaves its tab available; deletion requests runtime cleanup.
 - **`R`** opens a rename prompt for the focused tab, seeded with its current
-  name. Only tabs that display a name can be renamed — web, process, VS Code,
+  name selected: typing replaces it, and an arrow key keeps it to edit. Only tabs that display a name can be renamed — web, process, VS Code,
   and docs tabs. The agent tab always shows "Agent" and a Terminal tab always
   shows "Terminal", so they refuse; `af sessions tab-rename` is the CLI
   equivalent.
@@ -180,7 +180,8 @@ For a named long-running command or a web preview with a URL/port, use
   matched by title, so it stays with the title through a rename.)
 - **`p`** opens the selected session's proposals: every proposal of its
   project, newest edit first, with its doc count and the sessions attached to
-  it. **New proposal…** asks for a name (lowercase letters, digits and dashes)
+  it. **New proposal…** asks for a name (lowercase letters, digits and dashes;
+  the dimmed `auth-rework` is only an example, so an empty name is refused)
   and starts one from the doc templates; a proposal's row attaches the session
   to it; **Detach** drops the session's attachment. Starting or attaching
   opens the proposal's Docs tab beside the agent and briefs the agent with the

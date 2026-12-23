@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"github.com/sachiniyer/agent-factory/ui"
+	"github.com/sachiniyer/agent-factory/ui/layout"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -95,4 +96,27 @@ func TestPaneHeaderCursorClauseFollowsTheTreeCursor(t *testing.T) {
 	assert.NotContains(t, view, "cursor:",
 		"the pane title carries no cursor clause while the cursor is on a header")
 	assert.Contains(t, view, "alpha · Agent")
+}
+
+// TestPaneHeaderCursorClauseDropsOnTheRails is #8569: `]` moved the cursor onto
+// an Automations row, and the pane header kept naming the last session row —
+// a cursor position the tree was no longer showing. The rails drop the clause
+// the way a section header does; returning to the tree brings it back.
+func TestPaneHeaderCursorClauseDropsOnTheRails(t *testing.T) {
+	h := paneTestHome(t)
+	pressKey(t, h, "s")
+	paneA := h.store.OpenPanes()[0]
+	h.sidebar.SetSelectedInstance(1)
+	_ = h.selectionChanged()
+	require.Equal(t, "beta · Agent", h.paneSelectionHint(paneA), "precondition: the tree cursor is on beta")
+
+	for _, region := range []string{layout.RegionAutomations, layout.RegionProjects} {
+		require.True(t, h.ring.Focus(region), "precondition: %s takes focus", region)
+		require.Empty(t, h.paneSelectionHint(paneA),
+			"the cursor is on a %s row, not beta — the clause must drop", region)
+		assert.NotContains(t, h.View(), "cursor:")
+	}
+
+	require.True(t, h.ring.Focus(layout.RegionTree))
+	require.Equal(t, "beta · Agent", h.paneSelectionHint(paneA), "back on the tree, the clause returns")
 }

@@ -55,6 +55,8 @@ func TestRenameTabRoutesThroughDaemon(t *testing.T) {
 	require.NotNil(t, h.promptOverlay)
 	require.Equal(t, "web", h.promptOverlay.Value(), "the prompt seeds the tab's current name for editing")
 
+	// End drops the seed's selection (#8645), so the typing edits it.
+	_, _ = h.handleStateRenameTab(tea.KeyMsg{Type: tea.KeyEnd})
 	typeIntoPrompt(h, "-preview")
 	_, _ = h.handleStateRenameTab(tea.KeyMsg{Type: tea.KeyEnter})
 
@@ -69,6 +71,26 @@ func TestRenameTabRoutesThroughDaemon(t *testing.T) {
 	require.Equal(t, "web-preview", req.NewName)
 	require.Equal(t, "preview", inst.GetTabs()[1].Name,
 		"the local projection adopts the daemon's resolved name before the next snapshot")
+}
+
+// TestRenameTabTypingReplacesTheSeededName is #8645: the seed was left with
+// the cursor at its end, so typing "specs" over a tab named "docs" renamed it
+// "docsspecs". The seed opens selected, as the web's rename input does.
+func TestRenameTabTypingReplacesTheSeededName(t *testing.T) {
+	h := newTestHome(t)
+	inst := freshLocalInstance(t, "rename-replace")
+	inst.AddWebTabForTest("docs", "https://example.com")
+	selectInstance(h, inst)
+	h.store.SetActiveTab(1)
+	calls, _ := recordRenameTab(t, "specs")
+
+	_, _ = h.showRenameTabPrompt()
+	require.Equal(t, "docs", h.promptOverlay.Value())
+	typeIntoPrompt(h, "specs")
+	_, _ = h.handleStateRenameTab(tea.KeyMsg{Type: tea.KeyEnter})
+
+	require.Len(t, *calls, 1)
+	require.Equal(t, "specs", (*calls)[0].NewName, "typing must replace the seeded name, not append to it")
 }
 
 // TestRenameTabAgentAndShellRefused: the daemon refuses kinds that never
@@ -244,7 +266,7 @@ func TestRenameTabDaemonErrorSurfaces(t *testing.T) {
 	}))
 
 	_, _ = h.showRenameTabPrompt()
-	typeIntoPrompt(h, "!!!") // appended to the seeded "web" — fine; the stub refuses regardless
+	typeIntoPrompt(h, "!!!") // replaces the selected seed — the stub refuses regardless
 	_, _ = h.handleStateRenameTab(tea.KeyMsg{Type: tea.KeyEnter})
 
 	require.Equal(t, stateDefault, h.state)

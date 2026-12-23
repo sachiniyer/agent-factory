@@ -134,6 +134,10 @@ func (m *Manager) RestoreSession(req RestoreSessionRequest) (string, session.Ins
 		// restore is neither needed nor able to verify that. Name the outage and
 		// the remedy rather than implying a state problem (#5571 W1.3).
 		if u := instance.UnreachableSnapshot(); u != nil {
+			if instance.IsHookRemote() {
+				path, restoreErr := m.restoreUnreachableInPlace(repoID, title, instance, u)
+				return path, resolved, restoreErr
+			}
 			return "", session.InstanceData{}, fmt.Errorf(
 				"cannot restore session %q: its sandbox has been unreachable for %s (%s) — the session is still marked live, and af retries the connection automatically. "+
 					"Retry when the row recovers; if its work is expendable, kill and recreate it instead",

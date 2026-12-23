@@ -193,11 +193,13 @@ func (m *home) handleStateNameProposal(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	}
 	slug := strings.TrimSpace(m.promptOverlay.Value())
 	if slug == "" {
-		m.promptOverlay.SetStatus("Name the proposal.")
+		// The placeholder is an example, not a value, as on the web: an empty
+		// submit is refused there with an error line, so it is here (#8570).
+		m.promptOverlay.SetError("Name the proposal.")
 		return m, nil
 	}
 	if err := proposal.ValidateSlug(slug); err != nil {
-		m.promptOverlay.SetStatus("Use lowercase letters, digits and dashes, starting with a letter or digit.")
+		m.promptOverlay.SetError("Use lowercase letters, digits and dashes, starting with a letter or digit.")
 		return m, nil
 	}
 	target := m.proposalTarget

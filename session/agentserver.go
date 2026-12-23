@@ -89,6 +89,9 @@ type StagedDraftChecker interface {
 func SendPromptWithStatus(server AgentServer, prompt string) (PromptDeliveryStatus, error) {
 	if reporter, ok := server.(PromptDeliveryReporter); ok {
 		status, err := reporter.SendPromptWithStatus(prompt)
+		if errors.Is(err, ErrEndpointRefused) {
+			return PromptNotDelivered, err // nothing left this machine (#8669)
+		}
 		if err != nil {
 			return PromptCouldNotConfirm, err
 		}

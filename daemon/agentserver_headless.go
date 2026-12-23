@@ -509,6 +509,7 @@ func (hs *headlessServer) newMux() *http.ServeMux {
 	mux.HandleFunc("/v1/agent/snapshot", rpcHandler(hs.Snapshot))
 	mux.HandleFunc("/v1/agent/preview", rpcHandler(hs.Preview))
 	mux.HandleFunc("/v1/agent/alive", rpcHandler(hs.Alive))
+	mux.HandleFunc(session.AgentFollowConversationPath, rpcHandler(hs.FollowConversation))
 	// Internal like the rest of /v1/agent/* — the daemon's idle-pause evaluator
 	// samples it twice over pause_after (#5571 W11).
 	mux.HandleFunc("/v1/agent/cpu", rpcHandler(hs.TreeCPU))
