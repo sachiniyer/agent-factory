@@ -66,3 +66,22 @@ func TestTranscriptReasonIsEdgeSignature(t *testing.T) {
 		t.Fatal("a new transcript reason did not re-emit the wall row")
 	}
 }
+
+// A banner-only Claude wall on a working pane: the record may predate a new
+// prompt still in flight, so it does not confirm until the pane is idle.
+func TestDecideTranscriptRefusalNeedsAnIdleSession(t *testing.T) {
+	f := claudeWallFacts(TranscriptWall{Confirmed: true, Reason: TranscriptRefusal, ResetsAt: testNow.Add(time.Hour)})
+	f.Session.Parked = false
+	f.Session.Working = true
+	if d := Decide(f); d.Kind != KindReportOnly || d.Reason != reasonTranscriptWorking {
+		t.Fatalf("working: decision = %s/%s, want report-only %s", d.Kind, d.Reason, reasonTranscriptWorking)
+	}
+	f.Session.Working = false
+	if d := Decide(f); d.Kind != KindMove {
+		t.Fatalf("idle: decision = %s/%s, want a move", d.Kind, d.Reason)
+	}
+	f.Session.Captured = false
+	if d := Decide(f); d.Kind == KindMove {
+		t.Fatalf("unproven pane: decision = %s/%s, must not move", d.Kind, d.Reason)
+	}
+}

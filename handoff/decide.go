@@ -320,6 +320,7 @@ const (
 	reasonAmbientReading      = "ambient-reading"
 	reasonBannerEgress        = "banner-only-egress"
 	reasonWallUnconfirmed     = "wall-unconfirmed"
+	reasonTranscriptWorking   = "transcript-refusal-working"
 	reasonWallRecovered       = "wall-recovered"
 	reasonAmbientNeedsReading = "ambient-working-needs-reading"
 	reasonPendingOperation    = "pending-operation"
@@ -634,7 +635,14 @@ func confirmWall(s SessionFacts, ambient bool, f Facts) (bool, string) {
 		return false, reasonWallRecovered
 	}
 	if s.TranscriptWall.Confirmed {
-		return true, TranscriptRefusal
+		// A refusal with no served turn after it can still have a new
+		// prompt in flight (sent after an in-pane /login, say), which the
+		// transcript cannot show until it is answered. Only a provably idle
+		// session lets the record stand for the wall.
+		if s.Parked || (s.Captured && !s.Working) {
+			return true, TranscriptRefusal
+		}
+		return false, reasonTranscriptWorking
 	}
 	return false, reasonWallUnconfirmed
 }

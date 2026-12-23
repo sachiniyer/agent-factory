@@ -1214,7 +1214,10 @@ mode = "shadow"
   newest usage-limit refusal is in that session's own conversation, on the
   account it runs on now (not bytes carried in from another account), its
   reset is still ahead, and no turn was served after it. Five-hour and
-  weekly limits both count. Otherwise the row stays `wall-unconfirmed`.
+  weekly limits both count. The session must also be parked or provably
+  idle: a working pane may have a new prompt in flight that the transcript
+  can't show yet, so its row reads `transcript-refusal-working`. Otherwise
+  the row stays `wall-unconfirmed`.
   Either way `params.transcript` names the verdict (`transcript-refusal`,
   `no-refusal`, `no-conversation`, `refusal-expired`, `refusal-no-reset`,
   `refusal-malformed`, `turn-served`, `transcript-unreadable`,
