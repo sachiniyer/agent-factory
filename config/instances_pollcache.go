@@ -455,6 +455,22 @@ func (c *RepoInstancesFileCache) touch(path string, ent repoInstancesPollEntry, 
 	return ent.sig
 }
 
+// NoteWrite records the bytes this process just wrote in place (#6976), so the
+// next poll's read-back verifies them by content — the racy path's re-read and
+// byte comparison — instead of migrating and extracting the file again. The
+// entry goes through store, so a file rewritten since the write is not cached,
+// and a later rewrite under the same signature fails the comparison.
+func (c *RepoInstancesFileCache) NoteWrite(repoID string, w InstanceRowsWrite) {
+	if w.Data == nil || !w.After.Known() {
+		return
+	}
+	path, err := repoInstancesPath(repoID)
+	if err != nil {
+		return
+	}
+	c.store(path, w.After, w.Data, w.Instances, c.now())
+}
+
 func (c *RepoInstancesFileCache) get(path string) (repoInstancesPollEntry, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()

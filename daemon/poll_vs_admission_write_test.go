@@ -17,7 +17,7 @@ import (
 // Writers to one instances.json row, and how each is ordered against the others
 // (#6210):
 //
-//   - polls (persistPollChangeWithIdleEvidence, persistWorktreeMissing, the
+//   - polls (persistPollChangeWithIdleEvidence, persistWorktreesMissing, the
 //     settlement retry): gate on OpNone, take the start lock, and snapshot the row;
 //   - client ops and restore/recover: hold the session op lock and raise an
 //     InFlightOp fence, which makes the polls cede;

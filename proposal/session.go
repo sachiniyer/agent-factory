@@ -345,6 +345,9 @@ type Checkpoint struct {
 	// Unseen counts edits by others that changes has not shown yet. The
 	// cursor does not move past them.
 	Unseen int `json:"unseen"`
+	// Docs is what an off-box checkpoint (CheckpointUpload) did with each doc
+	// it was sent. Empty for an on-disk checkpoint.
+	Docs []DocCheckpoint `json:"docs,omitempty"`
 }
 
 // Checkpoint commits the uncommitted edits in the session's proposal as its

@@ -157,3 +157,13 @@ func TestAdoptedLaunchJudgesTheTabsCodexRecord(t *testing.T) {
 		})
 	}
 }
+
+// prepareResumeConversation is the launch program prepareExactResumeConversation
+// leads to, for tests that only need the program.
+func prepareResumeConversation(i *Instance, program string) string {
+	// A start-on-id decline is the launch to make, as the launch paths take it.
+	if rewritten, ok, decline := prepareExactResumeConversation(i, program); ok || decline.startsOnRecorded {
+		return rewritten
+	}
+	return program
+}

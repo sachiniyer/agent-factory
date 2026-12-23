@@ -1,9 +1,11 @@
 package session
 
 import (
+	"os"
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sys/unix"
 
 	"github.com/sachiniyer/agent-factory/session/tmux"
 )
@@ -55,4 +57,38 @@ func TestCodexCarriedRelaunchKeepsEmbeddedMode(t *testing.T) {
 	require.NoError(t, inst.ValidateAccountSwap("work"))
 	require.True(t, inst.accountSwapLaunch.carry.committed)
 	require.Equal(t, embeddedCodexResume(carryTestID), inst.accountSwapLaunch.program, "committed re-launch")
+}
+
+// A require_carry swap that does not move relaunches the session's own thread
+// on its old account (#6776): refused before the checkpoint — here by the
+// orphan-turn guard — or reverted after it.
+func TestCodexRequireCarryRevertRelaunchKeepsEmbeddedMode(t *testing.T) {
+	inst, lockDir, _ := requireCarryCodexSwap(t)
+	relaunch := func(why string) {
+		t.Helper()
+		account, _ := inst.AccountSelection()
+		require.Equal(t, "old", account, why)
+		program, _, refusal, err := respawnLaunchProgram(inst, tmux.ProgramCodex, tmux.ProgramCodex, false, true, nil)
+		require.NoError(t, err, why)
+		require.Empty(t, refusal.ID, why)
+		require.Equal(t, embeddedCodexResume(carryTestID), program, why)
+	}
+
+	holder, err := os.OpenFile(writeCarryFile(t, lockDir, carryTestID+".lock", ""), os.O_RDWR, 0)
+	require.NoError(t, err)
+	require.NoError(t, unix.Flock(int(holder.Fd()), unix.LOCK_EX|unix.LOCK_NB))
+	require.ErrorAs(t, inst.CarryAccountSwapConversation(), new(*CarryRequiredError))
+	// What the daemon's restoreOriginBeforeCheckpoint does with the refusal.
+	require.NoError(t, inst.RestoreAccountSelectionUnderResumeFence("old", inst.AccountAgent(), true, inst.AgentConversation(), nil))
+	relaunch("refused before the checkpoint")
+
+	require.NoError(t, holder.Close())
+	require.NoError(t, inst.ValidateAccountSwapRequiringCarry("work", false))
+	require.NoError(t, inst.CarryAccountSwapConversation())
+	_, err = inst.SelectAccountAutomatically("old", "work")
+	require.NoError(t, err)
+	reverted, err := inst.RevertRequiredCarry()
+	require.NoError(t, err)
+	require.True(t, reverted)
+	relaunch("reverted after the checkpoint")
 }

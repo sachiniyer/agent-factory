@@ -297,7 +297,7 @@ func locateDaemonPID() (int, proctree.Process, int, string, int, error) {
 		return 0, proctree.Process{}, pidFilePID, "", len(pids), fmt.Errorf(
 			"sigterm fallback: ambiguous, found %d `--daemon` processes for this home (%s) — "+
 				"kill the right one manually then re-run `af upgrade`",
-			len(scoped), formatPIDList(scoped),
+			len(scoped), FormatPIDList(scoped),
 		)
 	}
 }
@@ -796,9 +796,9 @@ func isTestBinaryArgs(args []string) bool {
 	return false
 }
 
-// formatPIDList renders []int as a comma-separated list for user-facing
-// error messages.
-func formatPIDList(pids []int) string {
+// FormatPIDList renders []int as a comma-separated list for user-facing
+// messages.
+func FormatPIDList(pids []int) string {
 	parts := make([]string, len(pids))
 	for i, p := range pids {
 		parts[i] = strconv.Itoa(p)

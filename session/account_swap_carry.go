@@ -11,6 +11,7 @@ import (
 	"github.com/sachiniyer/agent-factory/config"
 	"github.com/sachiniyer/agent-factory/handoff"
 	"github.com/sachiniyer/agent-factory/internal/agentaccount"
+	"github.com/sachiniyer/agent-factory/internal/ptrutil"
 	"github.com/sachiniyer/agent-factory/log"
 	"github.com/sachiniyer/agent-factory/session/tmux"
 )
@@ -669,14 +670,23 @@ func (c *conversationCarry) clone() *conversationCarry {
 // checkpoint, so the pending record only ever claims a conversation the new
 // account already holds. A failed copy is not a failed swap: the launch plan is
 // rebuilt as a fresh conversation whose notice says why. The error return is
-// reserved for a fresh plan that cannot be built either. Without a plan there
-// is nothing to carry; the replacement launch reports the missing plan itself.
+// reserved for a fresh plan that cannot be built either, and for a plan made
+// under require_carry, which refuses (*CarryRequiredError) rather than start
+// fresh or carry a conversation another process may still be writing
+// (orphanTurnRefusal). Without a plan there is nothing to carry; the
+// replacement launch reports the missing plan itself.
 func (i *Instance) CarryAccountSwapConversation() error {
 	i.mu.RLock()
 	plan := cloneAccountSwapLaunchPlan(i.accountSwapLaunch)
 	i.mu.RUnlock()
 	if plan == nil {
 		return nil
+	}
+	// The probe briefly holds the writer's lock itself, so it runs only here,
+	// after af's own pane is gone: against a live Codex it could make that
+	// Codex's own lock attempt fail.
+	if err := orphanTurnRefusal(plan); err != nil {
+		return err
 	}
 	_, err := i.carryOrReplan(plan)
 	return err
@@ -693,6 +703,10 @@ func (i *Instance) carryOrReplan(plan *accountSwapLaunchPlan) (string, error) {
 		return "", nil
 	}
 	reason := carryFailureReason(copyErr)
+	if plan.requireCarry {
+		return reason, fmt.Errorf("account swap for %q could not carry %s conversation %s into account %q: %w",
+			i.Title, plan.carry.agent, plan.carry.id, plan.account, &CarryRequiredError{Reason: reason})
+	}
 	log.WarningLog.Printf("account swap for %q could not carry %s conversation %s into account %q, so the replacement starts a fresh conversation: %v",
 		i.Title, plan.carry.agent, plan.carry.id, plan.account, copyErr)
 	if err := i.validateAccountSwapPlan(plan.account, plan.agent, plan.crossAgent, plan.manual, plan.consumePin, true, reason, false); err != nil {
@@ -722,6 +736,9 @@ func (i *Instance) ensureAccountSwapConversationCarried(plan *accountSwapLaunchP
 	}
 	if strings.TrimSpace(reason) == "" {
 		reason = "the carried conversation could not be resumed"
+	}
+	if plan.requireCarry {
+		return nil, &CarryRequiredError{Reason: reason}
 	}
 	if err := i.demotePendingAccountSwapCarry(plan.account, reason); err != nil {
 		return nil, err
@@ -843,19 +860,25 @@ const abandonedCarryReason = "the replacement stopped before it was confirmed wo
 // replacement that never became ready is left inert, and every retry would
 // otherwise re-plan the same resume — so a second launch starts fresh and says
 // why. A carry that never launched (a restart between checkpoint and launch)
-// is kept.
+// is kept. A swap made under require_carry never starts fresh: see
+// requiredCarryAbandonVerdict.
 func (i *Instance) AbandonCarriedConversationAfterFailedLaunch(account string) error {
 	i.mu.RLock()
 	pending := i.pendingAccountSwap
 	abandon := pending != nil && pending.To == account &&
 		pending.CarriedConversationID != "" && pending.CarriedLaunchStarted
 	var id string
+	var origin *AccountSwapOrigin
 	if abandon {
 		id = pending.CarriedConversationID
+		origin = ptrutil.Clone(pending.RequireCarry)
 	}
 	i.mu.RUnlock()
 	if !abandon {
 		return nil
+	}
+	if origin != nil {
+		return i.requiredCarryAbandonVerdict(account, id, origin)
 	}
 	log.WarningLog.Printf("account swap for %q launched carried conversation %s under account %q and must launch again; starting a fresh conversation instead",
 		i.Title, id, account)

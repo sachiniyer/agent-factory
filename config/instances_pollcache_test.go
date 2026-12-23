@@ -397,6 +397,22 @@ func TestRepoInstancesFileCache_CaseVariantSchemaVersionRefuses(t *testing.T) {
 		"a document the full decode reads as schema_version=99 must be refused, not fast-pathed as current")
 	assert.Contains(t, err.Error(), "schema_version = 99")
 	assert.Contains(t, err.Error(), "failed to migrate instances for repo case-r")
+
+	// The same with a fold that is longer in bytes: U+017F folds onto 's' for
+	// encoding/json and bytes.EqualFold alike (#6976 review).
+	t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
+	writeRepoInstancesFileForCacheTest(t, "case-long",
+		[]byte(`{"schema_version":1,"\u017fchema_version":99,"instances":[]}`))
+	_, err = NewRepoInstancesFileCache().LoadAll()
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "schema_version = 99")
+	writeRepoInstancesFileForCacheTest(t, "case-long",
+		[]byte("{\"schema_version\":1,\"\u017fchema_version\":99,\"instances\":[]}"))
+	_, err = NewRepoInstancesFileCache().LoadAll()
+	require.Error(t, err, "the unescaped spelling must refuse the proof too")
+	assert.Contains(t, err.Error(), "schema_version = 99")
+	members, ok := lastTopLevelJSONMembers([]byte("{\"title\":\"a\",\"\u212aind\":1}"), "title", "kind")
+	assert.False(t, ok, "a multi-byte fold of a wanted name refuses: %q", members)
 }
 
 // TestRepoInstancesFileCache_CaseVariantLastFoldMatchLoads is the same

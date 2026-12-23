@@ -274,7 +274,7 @@ owns.`, tmux.SupportedProgramsString()),
 				return apiproto.WriteEnvelope(cmd.OutOrStdout(), apiproto.Success(res))
 			}
 			fmt.Fprintf(cmd.OutOrStdout(), "set %s = %s for project %s in %s\n",
-				res.Key, echoValue(res.Value), configSetProjectFlag, prettyPath(res.Path))
+				res.Key, config.EchoValue(res.Value), configSetProjectFlag, prettyPath(res.Path))
 			// Writer warnings (e.g. a stored-but-inert per-project branch_prefix,
 			// #4539) go to stderr like the global write path's, before the
 			// effect notice below.
@@ -306,7 +306,7 @@ owns.`, tmux.SupportedProgramsString()),
 				result: res, applyOutcome: resp.ApplyOutcome,
 			}))
 		}
-		fmt.Fprintf(cmd.OutOrStdout(), "set %s = %s in %s\n", res.Key, echoValue(res.Value), configWriteLocation(res.Path))
+		fmt.Fprintf(cmd.OutOrStdout(), "set %s = %s in %s\n", res.Key, config.EchoValue(res.Value), configWriteLocation(res.Path))
 		// Writer warnings (validation) before the apply note: what the value MEANS
 		// matters more than when it takes effect, and the last line is read first.
 		for _, w := range res.Warnings {
@@ -539,19 +539,6 @@ func projectConfigEffectNotice(key string) string {
 
 func projectConfigRestartNotice() string {
 	return "note: af and the daemon read config at startup — restart them to apply (same as a hand-edit)"
-}
-
-// echoValue renders a just-set value for the `set <key> = <value>` echo. An
-// empty string renders as `""` rather than as nothing: `set listen_addr =  in
-// …` is ambiguous (did it clear the value, or did the echo break?), and the
-// manifest already renders an unset value as `""`, so the two surfaces agree.
-// The config agent is told to mirror this echo, which is another reason it must
-// be unambiguous.
-func echoValue(v string) string {
-	if v == "" {
-		return `""`
-	}
-	return v
 }
 
 // prettyPath abbreviates $HOME to ~ for display, matching how the config

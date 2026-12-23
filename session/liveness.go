@@ -143,10 +143,13 @@ func opIsTeardown(op InFlightOp) bool {
 // (CanKill): a retained tombstone or startup-unknown row must remain removable
 // without becoming attachable, archivable, or restorable.
 //
-// An unreachable row (#5571 W3) also offers nothing: Archive would try to push
-// a worktree the daemon cannot reach, and Restore's live recheck would refuse
-// — both verbs fail on press exactly like the #2500 fence above, so the flag
-// hides them for the outage's duration while Kill stays available.
+// An unreachable row still marked live (#5571 W3) also offers nothing: Archive
+// would try to push a worktree the daemon cannot reach, and restore refuses a
+// live row ("af retries the connection") — both verbs fail on press exactly like
+// the #2500 fence above, so the flag hides them for the outage's duration while
+// Kill stays available. A Lost or Dead row with the flag keeps Restore: restore
+// routes on liveness first, and reattaches such a row or refuses it with the
+// cause (#5571 W1.6, an unbound ssh/sandbox row whose owed reattach failed).
 func lifecycleActionFor(id string, liveness Liveness, op InFlightOp, startupStateUnknown, userKilled, pendingAccountSwap, pendingSwapCommitted, unreachable, pruned bool) LifecycleAction {
 	// A pruned row's worktree is gone by design: restore would refuse it by naming
 	// the kept branch, so projecting the verb offers a control that can never
@@ -155,7 +158,10 @@ func lifecycleActionFor(id string, liveness Liveness, op InFlightOp, startupStat
 		return LifecycleActionNone
 	}
 	if id == "" || op == OpCreating || op == OpReplacing || op == OpRespawning || op == OpRestoring ||
-		opIsTeardown(op) || startupStateUnknown || userKilled || unreachable {
+		opIsTeardown(op) || startupStateUnknown || userKilled {
+		return LifecycleActionNone
+	}
+	if unreachable && liveness != LiveLost && liveness != LiveDead {
 		return LifecycleActionNone
 	}
 	if pendingAccountSwap {

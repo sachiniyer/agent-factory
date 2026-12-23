@@ -75,7 +75,11 @@ On a fresh project the sidebar has no sessions. From here:
 
 1. Press **`n`** to create a new session. Replace the suggested name. **Tab**
    opens **Select program**: choose an installed agent with the arrow keys and
-   Enter. From the name, **`shift+tab`** opens **Initial prompt**; describe the
+   Enter. An agent `af` cannot find on your `PATH` is marked `(not on PATH)`;
+   you can still pick it (a wrapper or another backend may run it). If your
+   default agent is not installed, the create stops before anything is made and
+   names the agents that are, so you can pick one here or make it the default
+   with `af config set default_program <agent>`. `af` never switches it for you. From the name, **`shift+tab`** opens **Initial prompt**; describe the
    work, then press Tab to keep it (Enter inside that field inserts a newline).
    Press Enter from the name to submit. `af` creates a fresh git worktree on a
    new branch and starts your agent in it. Dismiss **Session created** with

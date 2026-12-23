@@ -294,7 +294,7 @@ func TestSessionHomeMarkerDoesNotHangOnWedgedServer(t *testing.T) {
 	}
 	done := make(chan result, 1)
 	go func() {
-		home, ok, err := sessionHomeMarker(cmd.MakeExecutor(), "af_wedged")
+		home, ok, err := SessionHomeMarker(cmd.MakeExecutor(), "af_wedged")
 		done <- result{home, ok, err}
 	}()
 

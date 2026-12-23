@@ -8,7 +8,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 
 	cmdutil "github.com/sachiniyer/agent-factory/cmd"
@@ -316,15 +315,17 @@ func runReset(cmd *cobra.Command, _ []string) (err error) {
 	if orphanErr != nil {
 		fmt.Fprintf(out, "Some daemons could not be stopped (%v).\n", orphanErr)
 	}
+	// Name the PIDs rather than a count alone: this report is the only record
+	// the user has of what an irreversible command did to their process table.
 	if len(stoppedPIDs) > 0 {
 		fmt.Fprintf(out, "Stopped %d additional af daemon(s) for this AF home: %s\n",
-			len(stoppedPIDs), formatPIDs(stoppedPIDs))
+			len(stoppedPIDs), daemon.FormatPIDList(stoppedPIDs))
 	}
 	if len(unverified) > 0 {
 		// Never signaled: we could not prove these serve THIS home, and a reset
 		// must not kill another home's daemon. Name them so the user can act.
 		fmt.Fprintf(out, "Left %d af daemon process(es) running because their AF home could not be verified: %s\n",
-			len(unverified), formatPIDs(unverified))
+			len(unverified), daemon.FormatPIDList(unverified))
 	}
 
 	// 4d. Prove the field is clear. Everything above reports rather than fails;
@@ -460,17 +461,6 @@ func pauseAutostartForReset(out io.Writer, configDir string) (bool, func(*error)
 // from the daemon package rather than exported: the string is user-facing copy
 // in a recovery hint, not a contract between the packages.
 const daemonUnitName = "agent-factory-daemon.service"
-
-// formatPIDs renders PIDs for the reset's user-facing report. Reset prints the
-// PIDs it signalled rather than a count alone: it is the only record the user
-// has of what an irreversible command did to their process table.
-func formatPIDs(pids []int) string {
-	parts := make([]string, len(pids))
-	for i, p := range pids {
-		parts[i] = strconv.Itoa(p)
-	}
-	return strings.Join(parts, ", ")
-}
 
 // resetConfirmed decides whether the destructive wipe may proceed.
 //

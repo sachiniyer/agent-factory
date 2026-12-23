@@ -303,6 +303,8 @@ var startSessionThroughDaemon = func(_ *session.Instance, req sessionStartReques
 				Host:     req.Host,
 				Account:  req.Account,
 				InPlace:  req.InPlace,
+				// The remote host checks its own agent first (#5744, #6404).
+				ValidateFirst: isRemoteTarget(),
 			})
 			return e
 		})
