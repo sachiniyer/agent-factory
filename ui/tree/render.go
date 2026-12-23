@@ -354,15 +354,19 @@ func (r *InstanceRenderer) Render(i *session.Instance, _ int, selected bool, has
 	// A usage-limit-blocked row (#1146) is prefixed with a [limit] marker and its
 	// reset time when known ("[limit] resets 3pm"), so the sidebar says WHY the
 	// session is stalled and roughly when it frees up — retry now with c. The title
-	// keeps full contrast (like [lost]): the session is blocked, not gone.
+	// keeps full contrast (like [lost]): the session is blocked, not gone. The
+	// badge yields to the name below (#6424); the ◆ glyph still marks the row.
+	var limitForms []string
 	if liveness == session.LiveLimitReached && !showKill {
-		titleText = limitBadgePrefix(i, r.now()) + titleText
+		limitForms = []string{limitBadgePrefix(i, r.now()), "[limit] ", ""}
 	}
+	// The prefixes from here on wrap the badge and the name as one unit.
+	outer := ""
 	// An incomplete archive stays exceptional after automatic Lost recovery.
 	// Unlike an operation toast, this prefix and the retained-source line below
 	// are derived on every render from the live snapshot, so they cannot expire.
 	if archiveWarning != "" {
-		titleText = "[archive incomplete] " + titleText
+		outer = "[archive incomplete] " + outer
 	}
 	// An unreachable row (#5571 W1.3) keeps full contrast like [lost]: the
 	// session is expected back, and the marker — deliberately STATIC text, not
@@ -370,7 +374,7 @@ func (r *InstanceRenderer) Render(i *session.Instance, _ int, selected bool, has
 	// It sits just inside [model changed]: the outage explains why every other
 	// prefix on the row may be stale.
 	if i.UnreachableSnapshot() != nil && !showKill {
-		titleText = "[unreachable] " + titleText
+		outer = "[unreachable] " + outer
 	}
 	// A paused row (#5571 W11) reads the same way — static text, full contrast:
 	// the sandbox is deliberately suspended, not gone, and the marker says so.
@@ -378,26 +382,31 @@ func (r *InstanceRenderer) Render(i *session.Instance, _ int, selected bool, has
 	// state is moving rather than where it was.
 	if p := i.PausedSnapshot(); p != nil && !showKill {
 		if i.IsResuming() {
-			titleText = "[resuming] " + titleText
+			outer = "[resuming] " + outer
 		} else {
-			titleText = "[paused] " + titleText
+			outer = "[paused] " + outer
 		}
 	}
 	if showKill {
-		titleText = "[kill pending] " + titleText
+		outer = "[kill pending] " + outer
 	}
 	// A verified post-safety-dialog model change is orthogonal to liveness: the
 	// session can keep working and otherwise look healthy. Add it LAST so it is
 	// the outermost prefix; narrow rails retain the reason before lower-priority
 	// remote/lifecycle context or the title can be clipped (#2307).
 	if i.AgentModelChange() != nil {
-		titleText = "[model changed] " + titleText
+		outer = "[model changed] " + outer
 	}
 	prefixSepWidth := 0
 	if prefix != "" {
 		prefixSepWidth = 1
 	}
 	widthAvail := r.width - 3 - prefixWidth - prefixSepWidth
+	if limitForms != nil {
+		name, badge := fitNameAndBadge(titleText, limitForms, widthAvail-runewidth.StringWidth(outer))
+		titleText = badge + name
+	}
+	titleText = outer + titleText
 	if widthAvail <= 0 {
 		// No room for any title text at this width; render just the prefix.
 		// lipgloss.Place doesn't clip oversize content, so leaving titleText
@@ -765,16 +774,23 @@ func formatPaneChurnAge(churnAt, now time.Time) string {
 }
 
 // activeTabMarker names the tab shown in the pane even when the rail cursor
-// previews another tab. Reserve it before truncating the label.
-const activeTabMarker = " · open"
+// previews another tab. It is never truncated away (#1983): when the label
+// would lose its share of the row it steps down to activeTabMarkerShort, the
+// tmux mark for the current window (#8117).
+const (
+	activeTabMarker      = " · open"
+	activeTabMarkerShort = " *"
+)
 
 // deadTabMarker names a SHELL tab whose exit is stamped (#7944) — proven
 // absence of its tmux session, stamped by the daemon's async probe pass. It
 // replaces activeTabMarker — a dead tab open in a pane still reads dead,
 // because its session is gone and " · open" on it would repeat exactly the
-// live-looking lie the bug reported. Reserve it before truncating the label,
-// same as the live marker.
-const deadTabMarker = " · dead"
+// live-looking lie the bug reported. Its short form is the rail's dead glyph.
+const (
+	deadTabMarker      = " · dead"
+	deadTabMarkerShort = " ○"
+)
 
 // RenderTab renders one tab child row of an expanded instance: an indented
 // ├/└ connector, the 1-based slot number (matching the 1-9 jump keys), the
@@ -782,56 +798,40 @@ const deadTabMarker = " · dead"
 // showing — or the deadTabMarker on a tab whose exit is recorded, whether or
 // not a pane shows it. selected highlights the row under the tree cursor.
 //
-// When the row overflows, the LABEL is what gets truncated: the marker is
-// reserved so an active tab always reads as active. See the truncation comment
-// below.
+// When the row overflows, the label and the marker share it by the rail's
+// row-budget rule (fitNameAndBadge): the label keeps its share and the marker
+// steps down to its short form, but never disappears.
 func (r *InstanceRenderer) RenderTab(label string, oneBased int, isLast, selected, active, dead bool) string {
 	connector := "├"
 	if isLast {
 		connector = "└"
 	}
-	marker := ""
+	forms := []string{""}
 	switch {
 	case dead:
-		marker = deadTabMarker
+		forms = []string{deadTabMarker, deadTabMarkerShort}
 	case active:
-		marker = activeTabMarker
+		forms = []string{activeTabMarker, activeTabMarkerShort}
 	}
+	marker := forms[0]
 	prefix := fmt.Sprintf("%s%s %d ",
 		strings.Repeat(" ", runewidth.StringWidth(instancePrefix(expandedArrow, r.width))),
 		connector, oneBased)
 	body := prefix + label
 	if r.width > 0 && runewidth.StringWidth(body+marker) > r.width {
-		// Same narrow-width handling as the instance rows: drop the "…" tail
-		// when it would itself overflow, since the row is placed, not clipped.
-		tail := "…"
-		if r.width < runewidth.StringWidth(tail) {
-			tail = ""
-		}
 		// Spend the overflow on the NAME, not on the marker (#1983): content
-		// elides, indicators don't. Truncating the whole row right-to-left dropped
-		// the trailing " · open" first, and that marker is the only thing distinguishing
+		// elides, indicators don't. The marker is the only thing distinguishing
 		// an active tab — tabRowActiveStyle is deliberately identical to
-		// tabRowStyle — so an active tab with a long name rendered byte-identically
-		// to an inactive one while the tab bar's header still called it active. The
-		// marker is not decoration; it is the answer to "which tab am I on?".
-		//
-		// This row is the one place in the sidebar that puts an indicator to the
-		// RIGHT of elastic content, which is why it is the one that broke. Every
-		// other affordance is either left-anchored, so right-to-left truncation eats
-		// the content first (the ⎇ branch icon, the [limit] title badge, the ▲/▼
-		// "N more" arrow, the tab-kind glyph, this row's own slot number), or is
-		// right-anchored but explicitly reserved — the instance row's status glyph,
-		// which Render keeps by placing the title in width-3 and joining the glyph
-		// after. Reserve the width here for the same reason.
-		//
-		// Measured in cells, not runes: a tab name may hold double-width runes (a
-		// process tab is named after its command, a web tab after a session title;
-		// neither is guaranteed ASCII).
-		if avail := r.width - runewidth.StringWidth(prefix) - runewidth.StringWidth(marker); avail > 0 {
-			body = prefix + runewidth.Truncate(label, avail, tail)
+		// tabRowStyle — so it is right-anchored and reserved, the way the
+		// instance row reserves its status glyph. Measured in cells, not runes:
+		// a tab name may hold double-width runes.
+		short := forms[len(forms)-1]
+		if avail := r.width - runewidth.StringWidth(prefix); avail > runewidth.StringWidth(short) {
+			label, marker = fitNameAndBadge(label, forms, avail)
+			body = prefix + label
 		} else {
 			// At tight widths the connector yields before the named state cue.
+			marker = short
 			body = runewidth.Truncate(prefix, max(0, r.width-runewidth.StringWidth(marker)), "")
 		}
 	}
