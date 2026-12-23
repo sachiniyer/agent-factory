@@ -104,6 +104,7 @@ func (m MoverStatus) String() string {
 		} else {
 			base = fmt.Sprintf("halted: %s since %s", reason, m.HaltAt.UTC().Format(time.RFC3339))
 		}
+		base += " · clear with af accounts handoff reset halt"
 	case m.ModeUnknown:
 		base = "configured mode unknown"
 	case m.Mode == "":

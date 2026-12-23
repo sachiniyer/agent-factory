@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"fmt"
 	"time"
 
 	"github.com/sachiniyer/agent-factory/config"
@@ -8,71 +9,55 @@ import (
 	"github.com/sachiniyer/agent-factory/session"
 )
 
-// The rails writers for engine moves (#6776 phase 3, R6/R16). An engine move
-// is counted before its teardown, so a crash over-counts rather than
-// under-counts, and a move that did not land is recorded by
-// handoff.ClassifyMoveFailure. Nothing starts an engine move until the tick
-// acts on one, so in shadow mode these never run.
+// handoffRefusedError: admission refused every candidate; the session backs off.
+type handoffRefusedError struct{ err error }
 
-// handoffAdmissionError is admitHandoffSwap's refusal. refused marks the
-// refusals of every candidate, which back the session off; any other
-// refusal means the move never started and records nothing.
-type handoffAdmissionError struct {
-	err     error
-	refused bool
+func (e *handoffRefusedError) Error() string { return e.err.Error() }
+
+func (e *handoffRefusedError) Unwrap() error { return e.err }
+
+func (e *handoffRefusedError) HandoffMoveAction() (handoff.MoveAction, string) {
+	return handoff.MoveBackoff, ""
 }
 
-func (e *handoffAdmissionError) Error() string { return e.err.Error() }
-
-func (e *handoffAdmissionError) Unwrap() error { return e.err }
-
-// HandoffMoveAction: every candidate refused backs off; anything else waits
-// for the next tick.
-func (e *handoffAdmissionError) HandoffMoveAction() (handoff.MoveAction, string) {
-	if e.refused {
-		return handoff.MoveBackoff, ""
-	}
-	return handoff.MoveNone, ""
-}
-
-// HandoffMoveAction: a move that went back to its own account and
-// conversation backs off, so the next tick does not repeat it at once (#8714).
+// A move that went back to its own account backs off, so the next tick does
+// not repeat it at once.
 func (e *carryRevertedError) HandoffMoveAction() (handoff.MoveAction, string) {
 	return handoff.MoveBackoff, ""
 }
 
-// handoffMoveResume reports whether a resume carries an engine move: one the
-// engine admitted, or the recovery of a committed swap that recorded
-// require_carry, which only engine admission sets.
+// handoffMoveResume: an engine move, or the recovery of a swap that recorded
+// require_carry (only engine admission sets it).
 func handoffMoveResume(instance *session.Instance, swap *autoAccountSwap) bool {
-	if swap == nil {
-		return false
-	}
-	if swap.engine {
-		return true
+	if swap == nil || swap.engine {
+		return swap != nil
 	}
 	pending := instance.ToInstanceData().PendingAccountSwap
 	return pending != nil && pending.RequireCarry != nil
 }
 
-// recordHandoffMoveStart counts an admitted engine move before anything is
-// torn down. A count that cannot be written refuses the move: an uncounted
-// move would slip past the switch-loop rail.
-func (m *Manager) recordHandoffMoveStart(repoID string, instance *session.Instance, swap *autoAccountSwap) error {
-	store, err := handoff.DefaultRailsStore()
-	if err != nil {
-		return err
+// countHandoffMove records an admitted engine move before anything is torn
+// down, so a crash over-counts; the count stays even if the move is refused
+// later. A count that cannot be written refuses the move (uncounted, so the
+// rails record nothing for it).
+func (m *Manager) countHandoffMove(repoID string, instance *session.Instance, swap *autoAccountSwap) error {
+	if !swap.engine {
+		return nil
 	}
-	return store.RecordMove(stableSessionKey(repoID, instance), swap.agent, swap.to, nowFunc())
+	store, err := handoff.DefaultRailsStore()
+	if err == nil {
+		err = store.RecordMove(stableSessionKey(repoID, instance), swap.agent, swap.to, nowFunc())
+	}
+	if err != nil {
+		return fmt.Errorf("record the automatic move of %q: %w", instance.Title, err)
+	}
+	swap.counted = true
+	return nil
 }
 
-// recordHandoffMoveOutcome writes the rails action for an engine move that
-// did not land: the session's refusal backoff, or the mover halt, under the
-// session's own project policy. started says this resume counted the move;
-// a committed swap's recovery keeps its own retry budget (#8498), so it
-// records only the outcomes that fix their action. A write that fails is
-// logged: the move is already over, and the halt's absence is visible on
-// status.
+// recordHandoffMoveOutcome writes the backoff or halt for an engine move that
+// did not land, under the session's own policy. started: this resume counted
+// the move (a recovery keeps its own retry budget, #8498).
 func (m *Manager) recordHandoffMoveOutcome(repoID string, instance *session.Instance, moveErr error, started bool) {
 	root := instance.GetRepoPath()
 	if root == "" {
@@ -99,6 +84,7 @@ func (m *Manager) recordHandoffMoveOutcome(repoID string, instance *session.Inst
 		if store, err = handoff.DefaultStore(); err == nil {
 			err = store.RecordHalt(reason, nowFunc())
 		}
+		m.warn().Printf("account-handoff: %q's move failed (%v); the mover is halted (%s) · clear with af accounts handoff reset halt", instance.Title, moveErr, reason)
 	}
 	if err != nil {
 		m.warn().Printf("account-handoff: record the failed move of %q: %v", instance.Title, err)

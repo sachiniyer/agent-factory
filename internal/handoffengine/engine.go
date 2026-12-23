@@ -40,7 +40,7 @@ type SessionInput struct {
 	Title    string
 	RepoID   string // report_to resolution (slice PR3)
 	RepoRoot string // resolved-config root
-	Worktree string // the session's working directory; with RepoRoot, the folders whose codex trust the drift check compares
+	Worktree string // with RepoRoot, the folders whose codex trust rows count
 	Agent    string // accountSwapAgent's answer: configured, pinned, or ambient
 	Account  string // "" = ambient default login
 	Auto     bool   // af chose the account; false = explicit pin
@@ -119,8 +119,7 @@ type Deps struct {
 	// the agentaccount helper (incomparable=false, key="" for other agents).
 	// program is the session's recorded launch command, whose command-line
 	// overrides settle the effective mode before the configs do (#6902).
-	// folders are the session's worktree and repository root, whose trust
-	// rows alone decide the derived defaults (#8716 review).
+	// folders: the session's worktree and repository root (#8716 review).
 	DriftKey   func(agent, sourceDir, targetDir, program string, folders []string) (key string, incomparable bool)
 	DetectWall func(content, agent string) bool
 	WriteRows  func(rows []handoff.EventRow) error

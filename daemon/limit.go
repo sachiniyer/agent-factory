@@ -169,9 +169,7 @@ func (m *Manager) resumeFromLimitLockedWithAccount(repoID, key string, instance 
 // so an accepted kill's intent reads set here even though the caller never
 // released the lock.
 func (m *Manager) resumeFromLimitLockedOutcome(repoID, key string, instance *session.Instance, requestedTitle string, accountSwap *autoAccountSwap, operatorInitiated bool, ownsClaim bool) (outcome resumeFromLimitOutcome, conversation session.HandoffConversation, resultErr error) {
-	if handoffMoveResume(instance, accountSwap) {
-		// The pointer admission fills in; accountSwap itself may be cleared below.
-		swap := accountSwap
+	if swap := accountSwap; handoffMoveResume(instance, swap) { // admission fills *swap in; accountSwap may be cleared
 		defer func() { m.recordHandoffMoveOutcome(repoID, instance, resultErr, swap.counted) }()
 	}
 	// Set by the respawn arm's settlement below and reported at the very end, so a
