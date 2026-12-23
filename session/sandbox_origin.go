@@ -31,10 +31,12 @@ func (w *sandboxWorkspace) continueOriginBranch(timeout time.Duration) {
 	if branch == "" {
 		return
 	}
-	script := fmt.Sprintf("tip=$( %s ) && [ -n \"$tip\" ] && git -C %s branch -- %s \"$tip\" && echo %s",
+	// Nothing to continue exits 0; a git branch that fails exits non-zero and
+	// is logged below.
+	script := fmt.Sprintf("tip=$( %s ) || exit 1; if [ -n \"$tip\" ]; then git -C %s branch -- %s \"$tip\" && echo %s; fi",
 		originBranchToContinueScript("git -C "+shellQuote(w.WorkspacePath()), branch),
 		shellQuote(w.WorkspacePath()), shellQuote(branch), originBranchContinuedMarker)
-	out, err := w.shell.Run(timeout, script+"; exit 0", nil, true)
+	out, err := w.shell.Run(timeout, script, nil, true)
 	if err != nil {
 		log.WarningLog.Printf("sandbox provision: checking origin/%s to continue failed (the agent-server checks again): %s: %v",
 			branch, strings.TrimSpace(string(out)), err)

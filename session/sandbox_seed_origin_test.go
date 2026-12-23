@@ -1,6 +1,9 @@
 package session
 
 import (
+	"os/exec"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -55,4 +58,65 @@ func TestAdoptWorkspaceSeedContinuesAnOriginBranch(t *testing.T) {
 			assertCleanWorktree(t, seed)
 		})
 	}
+}
+
+// TestContinueOriginBranchWarnsWhenTheBranchCannotBeMade: "nothing to
+// continue" is silent, but a git branch that fails (a local branch of that
+// name already in the clone) is logged, as it was before the rule was shared.
+func TestContinueOriginBranchWarnsWhenTheBranchCannotBeMade(t *testing.T) {
+	origin, work, _ := newSeedRepo(t)
+	gitIn(t, work, "checkout", "-q", "-b", "af/open")
+	writeFile(t, work, "open.txt", "open\n")
+	gitIn(t, work, "add", "open.txt")
+	gitIn(t, work, "commit", "-q", "-m", "open work")
+	gitIn(t, work, "push", "-q", "origin", "af/open")
+
+	for _, tc := range []struct {
+		name, branch string
+		leftover     bool
+		warned       bool
+	}{
+		{"nothing to continue", "af/absent", false, false},
+		{"the branch cannot be made", "af/open", true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			warnings := captureWarningLog(t)
+			sessionDir := t.TempDir()
+			gitIn(t, sessionDir, "clone", "-q", origin, "workspace")
+			if tc.leftover {
+				gitIn(t, filepath.Join(sessionDir, "workspace"), "branch", tc.branch)
+			}
+			w := &sandboxWorkspace{shell: localShell{}, SessionDir: sessionDir, spec: ProvisionSpec{Branch: tc.branch}}
+			w.continueOriginBranch(time.Minute)
+			assert.False(t, w.continuedOriginBranch)
+			assert.Equal(t, tc.warned, strings.Contains(warnings.String(), "to continue failed"), warnings.String())
+		})
+	}
+}
+
+// TestAdoptWorkspaceSeedQuotesTheBranchName: the adopt binds the session
+// branch once, shell-quoted, so a legal name holding a quote and $(…) is
+// adopted as itself, and the restore arm's "not on origin" message prints it
+// without running anything.
+func TestAdoptWorkspaceSeedQuotesTheBranchName(t *testing.T) {
+	canary := filepath.Join(t.TempDir(), "ran")
+	branch := `af/q"x$(touch${IFS}` + canary + `)`
+	require.NoError(t, exec.Command("git", "check-ref-format", "refs/heads/"+branch).Run(), "the name must be a legal ref")
+
+	t.Run("create", func(t *testing.T) {
+		origin, _, seed := newSeedRepo(t)
+		w := &sandboxWorkspace{shell: localShell{}, spec: ProvisionSpec{CloneURL: origin, WorkspaceSeed: seed, Branch: branch}}
+		require.NoError(t, w.adoptWorkspaceSeed(time.Minute, 10*time.Second))
+		assert.Equal(t, branch, gitIn(t, seed, "symbolic-ref", "--short", "HEAD"))
+	})
+	t.Run("restore of a branch not on origin", func(t *testing.T) {
+		origin, _, seed := newSeedRepo(t)
+		w := &sandboxWorkspace{shell: localShell{}, spec: ProvisionSpec{
+			CloneURL: origin, WorkspaceSeed: seed, Branch: branch, RestoreBranch: branch,
+		}}
+		err := w.adoptWorkspaceSeed(time.Minute, 10*time.Second)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "the archived branch "+branch+" is not on origin")
+	})
+	assert.NoFileExists(t, canary, "no part of the branch name may run")
 }
