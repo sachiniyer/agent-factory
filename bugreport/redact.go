@@ -239,6 +239,8 @@ func (r *redactor) scrubLog(s string) string {
 	// the rest of the name — and matching the whole quoted token makes that
 	// impossible in either order.
 	s = r.scrubArchiveWarningPaths(s)
+	// Setup-hook output quoted into daemon-log lines gets wholesale marking (#8692).
+	s = r.scrubSetupOutputExcerpts(s)
 	// Resolve credentials, labels, contextual worktree titles, roots, usernames,
 	// and tmux shapes against the same unmodified text. Their union is redacted:
 	// longest matches choose useful role markers, but every uncovered portion of
