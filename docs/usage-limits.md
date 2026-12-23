@@ -1218,7 +1218,8 @@ mode = "shadow"
   differ, the candidate can't be verified and is skipped. A session whose
   launch command sets both itself (`--dangerously-bypass-approvals-and-sandbox`,
   or `-s`/`--sandbox` with `-a`/`--ask-for-approval`) skips the trust
-  compare. Values are
+  compare. A selected profile that sets `mcp_servers` or
+  `sandbox_workspace_write` can't be verified either. Values are
   compared as digests and never logged, since `mcp_servers` can hold tokens.
 - **A Claude wall is confirmed by Claude's own refusal record.** Claude
   writes no usage reading, so with `confirm_wall = true` a banner alone

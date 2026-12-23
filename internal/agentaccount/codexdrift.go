@@ -54,7 +54,9 @@ var codexRuntimeCompareKeys = []string{"model", "model_reasoning_effort", "appro
 //
 // Where both homes omit approval_policy or sandbox_mode, codex derives the
 // value from project trust, so the omission is equal only when the homes'
-// trust rows are; otherwise the candidate is unevaluable.
+// trust rows are; otherwise the candidate is unevaluable. A selected profile
+// that sets a compared key codex does not read from a profile (mcp_servers,
+// sandbox_workspace_write) is unevaluable too.
 //
 // No credential material, profile, or provider configuration is copied —
 // the same boundary the registration seeder holds. mcp_servers may carry
@@ -76,6 +78,12 @@ func CodexRuntimeDriftKey(sourceDir, targetDir, program string) (key string, inc
 	target, reason := codexRuntimeSource(targetDoc)
 	if reason != "" {
 		return "", true
+	}
+	if k := codexProfileUnreadKey(sourceDoc); k != "" {
+		return k, true
+	}
+	if k := codexProfileUnreadKey(targetDoc); k != "" {
+		return k, true
 	}
 	// The one question the launch program can settle for this compare: could
 	// it change the sandbox mode or the selected profile? Only a program
@@ -154,6 +162,27 @@ func CodexRuntimeDriftKey(sourceDir, targetDir, program string) (key string, inc
 		}
 	}
 	return "", false
+}
+
+// codexProfileRuntimeKeys are the compared keys codex reads from a selected
+// profile (ConfigProfile: model, reasoning effort, approval, sandbox mode).
+var codexProfileRuntimeKeys = map[string]bool{
+	"model": true, "model_reasoning_effort": true, "approval_policy": true, "sandbox_mode": true,
+}
+
+// codexProfileUnreadKey names a compared key the selected profile sets that
+// codex may not read there (mcp_servers, sandbox_workspace_write). The
+// overlay would let that profile value stand in for the root's, hiding a
+// real difference (#8716 independent review), so the caller treats it as
+// unverifiable rather than guess which one codex uses.
+func codexProfileUnreadKey(doc map[string]any) string {
+	profile, _ := codexSelectedProfile(doc)
+	for _, k := range codexRuntimeCompareKeys {
+		if _, set := profile[k]; set && !codexProfileRuntimeKeys[k] {
+			return k
+		}
+	}
+	return ""
 }
 
 // codexTrustDigest digests the home's root [projects] trust rows: folder →

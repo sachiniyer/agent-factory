@@ -180,3 +180,51 @@ func TestCodexRuntimeDriftKeyProgramFixesRuntime(t *testing.T) {
 		}
 	}
 }
+
+// TestCodexRuntimeDriftKeyProfileKeys is the independent P2 on 87e4e26f: the
+// overlay takes model, reasoning, approval and sandbox mode from the selected
+// profile, which codex reads there. Any other compared key set in the
+// profile — mcp_servers, sandbox_workspace_write — is a value af cannot say
+// codex uses, so the candidate is unverifiable on either side, never a
+// profile value standing in for the root's.
+func TestCodexRuntimeDriftKeyProfileKeys(t *testing.T) {
+	base := t.TempDir()
+	src, tgt := filepath.Join(base, "src"), filepath.Join(base, "tgt")
+	const fixed = "approval_policy = \"never\"\nsandbox_mode = \"read-only\"\n"
+
+	for _, kv := range []string{
+		"model = \"o3\"",
+		"model_reasoning_effort = \"high\"",
+		"approval_policy = \"on-request\"",
+		"sandbox_mode = \"workspace-write\"",
+	} {
+		writeCodexConfig(t, src, "profile = \"p\"\n[profiles.p]\n"+kv+"\n")
+		writeCodexConfig(t, tgt, kv+"\n")
+		if key, inc := CodexRuntimeDriftKey(src, tgt, "codex"); key != "" || inc {
+			t.Fatalf("profile %s: got (%q,%v), want (\"\",false)", kv, key, inc)
+		}
+	}
+
+	// The reviewer's case: the profile's server B would stand in for the
+	// root's server A and match a target that really runs B.
+	writeCodexConfig(t, src, fixed+"profile = \"p\"\n[mcp_servers.a]\ncommand = \"A\"\n[profiles.p.mcp_servers.b]\ncommand = \"B\"\n")
+	writeCodexConfig(t, tgt, fixed+"[mcp_servers.b]\ncommand = \"B\"\n")
+	if key, inc := CodexRuntimeDriftKey(src, tgt, "codex"); key != "mcp_servers" || !inc {
+		t.Fatalf("profile mcp_servers: got (%q,%v), want (\"mcp_servers\",true)", key, inc)
+	}
+	// The same on the target side.
+	if key, inc := CodexRuntimeDriftKey(tgt, src, "codex"); key != "mcp_servers" || !inc {
+		t.Fatalf("target profile mcp_servers: got (%q,%v), want (\"mcp_servers\",true)", key, inc)
+	}
+	writeCodexConfig(t, src, "sandbox_mode = \"workspace-write\"\napproval_policy = \"never\"\nprofile = \"p\"\n[profiles.p.sandbox_workspace_write]\nnetwork_access = false\n")
+	writeCodexConfig(t, tgt, "sandbox_mode = \"workspace-write\"\napproval_policy = \"never\"\n[sandbox_workspace_write]\nnetwork_access = false\n")
+	if key, inc := CodexRuntimeDriftKey(src, tgt, "codex"); key != "sandbox_workspace_write" || !inc {
+		t.Fatalf("profile sandbox_workspace_write: got (%q,%v), want (\"sandbox_workspace_write\",true)", key, inc)
+	}
+	// An unselected profile is not read at all.
+	writeCodexConfig(t, src, fixed+"[profiles.p.mcp_servers.b]\ncommand = \"B\"\n")
+	writeCodexConfig(t, tgt, fixed)
+	if key, inc := CodexRuntimeDriftKey(src, tgt, "codex"); key != "" || inc {
+		t.Fatalf("unselected profile: got (%q,%v), want (\"\",false)", key, inc)
+	}
+}
