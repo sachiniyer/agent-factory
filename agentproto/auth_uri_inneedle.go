@@ -1,6 +1,10 @@
 package agentproto
 
-import "strings"
+import (
+	"strings"
+
+	"github.com/sachiniyer/agent-factory/internal/redactx"
+)
 
 // scanRawAccessTokenValues is redactRawAccessTokenValue's implementation. It
 // also returns a count of the work it did — loop iterations plus value bytes
@@ -102,13 +106,13 @@ func resolvePercentEscapes(raw string) ([]percentEscape, int) {
 		if pos >= len(raw) {
 			return 0, 0, false
 		}
-		if digit, ok := hexValue(raw[pos]); ok {
+		if digit, ok := redactx.HexValue(raw[pos]); ok {
 			return digit, pos + 1, true
 		}
 		// A resolved escape never decodes to '%', so it is a digit only when
 		// its value is one.
 		if escapes[pos].end != 0 {
-			if digit, ok := hexValue(escapes[pos].value); ok {
+			if digit, ok := redactx.HexValue(escapes[pos].value); ok {
 				return digit, escapes[pos].end, true
 			}
 		}
@@ -146,19 +150,4 @@ func equalFoldASCII(got, want byte) bool {
 		got += 'a' - 'A'
 	}
 	return got == want
-}
-
-// hexValue returns the value of a single ASCII hex digit, mirroring
-// redactx's unexported helper of the same name.
-func hexValue(char byte) (byte, bool) {
-	switch {
-	case char >= '0' && char <= '9':
-		return char - '0', true
-	case char >= 'a' && char <= 'f':
-		return char - 'a' + 10, true
-	case char >= 'A' && char <= 'F':
-		return char - 'A' + 10, true
-	default:
-		return 0, false
-	}
 }

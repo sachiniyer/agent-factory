@@ -4,6 +4,8 @@ import (
 	"context"
 	"os"
 	"time"
+
+	"github.com/sachiniyer/agent-factory/internal/pushcred"
 )
 
 // loginShellFindTimeout bounds the create-time confirmation below. A create is
@@ -22,7 +24,7 @@ func LoginShellFinds(ctx context.Context, name string) (found, answered bool) {
 	return loginShellFinds(ctx, name, hostProgramProber{
 		shell:      loginShellName(os.Getenv),
 		run:        execProbeRunner,
-		canExecute: canExecuteFile,
+		canExecute: pushcred.ExecutableFile,
 		nonce:      randomProbeNonce,
 	})
 }

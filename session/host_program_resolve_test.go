@@ -8,6 +8,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/sachiniyer/agent-factory/internal/pushcred"
 )
 
 // probeReply renders what the real probe prints: whatever the login profile
@@ -40,7 +42,7 @@ func newTestProber(run hostProgramRunner) hostProgramProber {
 		host:        "sandbox.example",
 		processPATH: "/spawn/bin",
 		run:         run,
-		canExecute:  canExecuteFile,
+		canExecute:  pushcred.ExecutableFile,
 		nonce:       func() string { return "NONCE" },
 	}
 }

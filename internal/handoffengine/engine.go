@@ -480,23 +480,12 @@ func outOfScope(g governed) bool {
 		return true
 	case !in.SwapCapable:
 		return true
-	case excludedTitle(cfg.ExcludeSessions, in.Title):
+	case handoff.ExcludedSession(cfg.ExcludeSessions, in.Title):
 		return true
 	case in.Account != "" && !in.Auto && !cfg.IncludePinned:
 		return true
 	case in.Account == "" && cfg.DefaultLogin != config.AccountHandoffDefaultLoginMove:
 		return true
-	}
-	return false
-}
-
-// excludedTitle mirrors decide.go's exclude_sessions match: exact title after
-// trimming the configured entry.
-func excludedTitle(excludes []string, title string) bool {
-	for _, entry := range excludes {
-		if strings.TrimSpace(entry) == title {
-			return true
-		}
 	}
 	return false
 }

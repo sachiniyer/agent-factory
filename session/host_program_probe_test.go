@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/sachiniyer/agent-factory/internal/pushcred"
 	"github.com/sachiniyer/agent-factory/log"
 	"github.com/sachiniyer/agent-factory/log/logtest"
 	"github.com/stretchr/testify/assert"
@@ -297,7 +298,7 @@ func TestProbePathRealLoginShellAdoptsLoginPathForNonPOSIXFamilies(t *testing.T)
 			p := hostProgramProber{
 				shell: shell, host: "real-shell", processPATH: "/spawn/bin",
 				run:        execProbeRunner,
-				canExecute: canExecuteFile,
+				canExecute: pushcred.ExecutableFile,
 				nonce:      randomProbeNonce,
 			}
 			path, probed := p.probePath(context.Background())
@@ -327,7 +328,7 @@ func TestProbePathRealCshFamilyFencesAndReportsPATH(t *testing.T) {
 			p := hostProgramProber{
 				shell: shell, host: "real-shell", processPATH: "/spawn/bin",
 				run:        execProbeRunner,
-				canExecute: canExecuteFile,
+				canExecute: pushcred.ExecutableFile,
 				nonce:      randomProbeNonce,
 			}
 			path, probed := p.probePath(context.Background())

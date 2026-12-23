@@ -363,7 +363,7 @@ func Decide(f Facts) Decision {
 		return ignored(reasonUnsupportedAgent)
 	case !s.SwapCapable:
 		return ignored(reasonNotSwapCapable)
-	case excludedSession(cfg.ExcludeSessions, s.Title):
+	case ExcludedSession(cfg.ExcludeSessions, s.Title):
 		return ignored(reasonExcluded)
 	}
 	pinned := s.Account != "" && !s.AutoSelected
@@ -761,9 +761,9 @@ func ignored(reason string) Decision {
 	}
 }
 
-// excludedSession reports whether the title matches the configured opt-out —
+// ExcludedSession reports whether the title matches the configured opt-out —
 // an exact, trimmed match; no pattern language.
-func excludedSession(excludes []string, title string) bool {
+func ExcludedSession(excludes []string, title string) bool {
 	for _, entry := range excludes {
 		if strings.TrimSpace(entry) == title {
 			return true

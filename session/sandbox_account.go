@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/sachiniyer/agent-factory/config"
+	"github.com/sachiniyer/agent-factory/internal/pushcred"
 	"github.com/sachiniyer/agent-factory/internal/sessionenv"
 	"github.com/sachiniyer/agent-factory/log"
 	"github.com/sachiniyer/agent-factory/session/tmux"
@@ -569,7 +570,7 @@ func RequireAttributedAccountProgram(command, agent string) error {
 	if filepath.Base(name) != agent {
 		return fmt.Errorf("account-scoped %s: the resolved executable %q is not named %q, so af cannot attribute it", agent, name, agent)
 	}
-	if !canExecuteFile(name) {
+	if !pushcred.ExecutableFile(name) {
 		return fmt.Errorf("account-scoped %s: the resolved executable %q is not an executable file for this user", agent, name)
 	}
 	return nil
