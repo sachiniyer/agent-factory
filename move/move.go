@@ -55,7 +55,10 @@ type Steps interface {
 	// Provision creates the sandbox workspace seeded from snap (not a fresh
 	// clone) and returns its workspace dir plus a reap that removes the
 	// half-built or unwanted sandbox, and its agent, by its persisted identity.
-	Provision(ctx context.Context, s Session, h Host, snap *Snapshot) (workspace string, reap func() error, err error)
+	// reap must be non-nil whenever anything may have been created, including
+	// alongside an error. It must honour its context; Run treats a reap that
+	// outlives it as not confirmed gone.
+	Provision(ctx context.Context, s Session, h Host, snap *Snapshot) (workspace string, reap func(context.Context) error, err error)
 	// VerifyDestination runs snap.VerifyCommand in the destination workspace and
 	// returns its output; the orchestrator compares it with the snapshot's tree
 	// (Snapshot.CheckTree) before anything else happens to the move.
@@ -63,7 +66,10 @@ type Steps interface {
 	// SyncAccount syncs the session's account into the destination.
 	SyncAccount(ctx context.Context, s Session, h Host) error
 	// StartAgent starts the agent in the sandbox and returns only when the agent
-	// is confirmed up.
+	// is confirmed up. Nothing may prompt that agent before the commit — the
+	// takeover brief included, which is held until Record(PhaseCommitted)
+	// returns: a rollback reaps the destination, and with it anything the agent
+	// did there.
 	StartAgent(ctx context.Context, s Session, h Host) error
 	// ReleaseSource releases the stopped source workspace after the commit.
 	ReleaseSource(ctx context.Context, s Session) error
@@ -96,36 +102,48 @@ const (
 
 // abortTimeout bounds the rollback, which must run even when the move's own
 // context is already cancelled.
-const abortTimeout = 5 * time.Minute
+var abortTimeout = 5 * time.Minute
 
 // Run moves s to h (#8656). The order is what guarantees that no failure
 // leaves two live agents, or none with the work gone:
 //
 //  1. The source agent is stopped, and confirmed stopped, before anything is
 //     snapshotted — so the snapshot is final and only one agent can ever run.
-//  2. The destination is provisioned, verified against the snapshot, and its
-//     agent started and confirmed, while the source workspace is only read.
-//  3. The source tree is compared with the snapshot once more: a process other
-//     than the agent may have written to it since step 1.
+//  2. The destination is provisioned and verified against the snapshot while
+//     the source workspace is only read.
+//  3. The source tree is compared with the snapshot — a process other than the
+//     agent may have written to it since step 1 — before the destination agent
+//     starts, so the common case fails before that agent exists, and again
+//     after it is confirmed up, just before the commit.
 //  4. PhaseCommitted is recorded: the single commit point. Only then is the
 //     source released.
 //
 // Any failure before the commit reaps the destination and, only once the reap
-// is confirmed, relaunches the source (Resumed). A reap that fails leaves the
-// source stopped rather than risk two agents (Held).
+// is confirmed, relaunches the source (Resumed). A reap that fails or does not
+// finish within abortTimeout leaves the source stopped rather than risk two
+// agents (Held). So does a commit write that failed and could not be taken
+// back: the stored phase may then say committed, and a reap would leave the
+// session with no workspace at all.
 func Run(ctx context.Context, st Steps, s Session, h Host, opt Options) (Outcome, error) {
 	if err := st.Record(ctx, s, PhaseStopping); err != nil {
 		return Resumed, fmt.Errorf("record the move: %w", err)
 	}
-	var reap func() error
-	committed, err := runMove(ctx, st, s, h, opt, &reap)
+	var reap func(context.Context) error
+	committed, commitTried, err := runMove(ctx, st, s, h, opt, &reap)
 	if committed {
 		return Moved, err
 	}
 	actx, cancel := context.WithTimeout(context.WithoutCancel(ctx), abortTimeout)
 	defer cancel()
+	// A failed commit write may still have reached disk. Take it back before
+	// anything is reaped; if that fails too, the destination keeps the work.
+	if commitTried {
+		if rerr := st.Record(actx, s, PhaseStarting); rerr != nil {
+			return Held, fmt.Errorf("%w; the commit could not be confirmed or taken back, so the sandbox was kept and the session was not relaunched where it was (the work is in both places): %v", err, rerr)
+		}
+	}
 	if reap != nil {
-		if rerr := reap(); rerr != nil {
+		if rerr := reapWithin(actx, reap); rerr != nil {
 			return Held, fmt.Errorf("%w; the sandbox could not be confirmed gone, so the session was not relaunched where it was (its work there is untouched): %v", err, rerr)
 		}
 	}
@@ -135,63 +153,80 @@ func Run(ctx context.Context, st Steps, s Session, h Host, opt Options) (Outcome
 	return Resumed, err
 }
 
+// reapWithin runs reap bounded by ctx. A reap that is still running when ctx
+// ends is not confirmed, whether or not it honours ctx itself.
+func reapWithin(ctx context.Context, reap func(context.Context) error) error {
+	done := make(chan error, 1)
+	go func() { done <- reap(ctx) }()
+	select {
+	case err := <-done:
+		return err
+	case <-ctx.Done():
+		return fmt.Errorf("the reap did not finish in time: %w", ctx.Err())
+	}
+}
+
 // runMove is Run up to and including the release; committed reports whether the
-// commit point was recorded. *reap is set as soon as a destination may exist.
-func runMove(ctx context.Context, st Steps, s Session, h Host, opt Options, reap *func() error) (committed bool, err error) {
+// commit point was recorded, and commitTried whether its write was attempted
+// and failed. *reap is set as soon as a destination may exist.
+func runMove(ctx context.Context, st Steps, s Session, h Host, opt Options, reap *func(context.Context) error) (committed, commitTried bool, err error) {
 	if err := st.StopSource(ctx, s); err != nil {
-		return false, fmt.Errorf("stop the agent: %w", err)
+		return false, false, fmt.Errorf("stop the agent: %w", err)
 	}
 	snap, err := TakeSnapshot(ctx, s.Worktree, s.Branch, s.ID, opt.TempDir)
 	if err != nil {
-		return false, err
+		return false, false, err
 	}
 	defer snap.Cleanup()
 
 	if err := st.Record(ctx, s, PhaseProvisioning); err != nil {
-		return false, fmt.Errorf("record the move: %w", err)
+		return false, false, fmt.Errorf("record the move: %w", err)
 	}
 	workspace, r, err := st.Provision(ctx, s, h, snap)
 	*reap = r
 	if err != nil {
-		return false, fmt.Errorf("provision: %w", err)
+		return false, false, fmt.Errorf("provision: %w", err)
 	}
 	spec := ScriptSpec{SessionID: s.ID, Title: s.Title, Branch: s.Branch, SourceWorktree: s.Worktree, Host: h.Name, DestWorkspace: workspace, Account: s.Account}
 	if err := RunScript(ctx, firstNonEmpty(h.MoveCmd, opt.DefaultMoveCmd), spec, h); err != nil {
-		return false, err
+		return false, false, err
 	}
 	// The destination must hold exactly what was snapshotted before the agent
 	// starts there or the source is released.
 	got, err := st.VerifyDestination(ctx, s, h, snap)
 	if err != nil {
-		return false, fmt.Errorf("verify destination: %w", err)
+		return false, false, fmt.Errorf("verify destination: %w", err)
 	}
 	if err := snap.CheckTree(got); err != nil {
-		return false, err
+		return false, false, err
 	}
 	if err := st.SyncAccount(ctx, s, h); err != nil {
-		return false, fmt.Errorf("account sync: %w", err)
-	}
-	if err := st.Record(ctx, s, PhaseStarting); err != nil {
-		return false, fmt.Errorf("record the move: %w", err)
-	}
-	if err := st.StartAgent(ctx, s, h); err != nil {
-		return false, fmt.Errorf("start agent on %s: %w", h.Name, err)
+		return false, false, fmt.Errorf("account sync: %w", err)
 	}
 	if err := sourceUnchanged(ctx, s.Worktree, snap); err != nil {
-		return false, err
+		return false, false, err
+	}
+	if err := st.Record(ctx, s, PhaseStarting); err != nil {
+		return false, false, fmt.Errorf("record the move: %w", err)
+	}
+	if err := st.StartAgent(ctx, s, h); err != nil {
+		return false, false, fmt.Errorf("start agent on %s: %w", h.Name, err)
+	}
+	if err := sourceUnchanged(ctx, s.Worktree, snap); err != nil {
+		return false, false, err
 	}
 	if err := st.Record(ctx, s, PhaseCommitted); err != nil {
-		return false, fmt.Errorf("record the move: %w", err)
+		return false, true, fmt.Errorf("record the move: %w", err)
 	}
 	if err := st.ReleaseSource(ctx, s); err != nil {
 		// The session already runs on the sandbox; a failed release is reported,
 		// never rolled back, and the record keeps it owed (Recover: Release).
-		return true, fmt.Errorf("moved to %s, but releasing the local worktree failed (it is retried at the next daemon start): %w", h.Name, err)
+		return true, false, fmt.Errorf("moved to %s, but releasing the local worktree failed (it is retried at the next daemon start): %w", h.Name, err)
 	}
 	if err := st.Record(ctx, s, PhaseNone); err != nil {
-		return true, fmt.Errorf("moved to %s, but clearing the move record failed: %w", h.Name, err)
+		return true, false, fmt.Errorf("moved to %s, but clearing the move record failed: %w", h.Name, err)
 	}
-	return true, nil
+	return true, false, nil
 }
 
 // sourceUnchanged proves the source worktree still holds exactly the snapshot.

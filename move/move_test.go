@@ -131,8 +131,16 @@ type fakeSteps struct {
 	destTree string
 	// verify, when set, computes the destination's tree from the snapshot.
 	verify func(*Snapshot) (string, error)
-	// onStart runs when the destination agent starts (to dirty the source).
-	onStart func()
+	// onStart and onAccount run when the destination agent starts and when the
+	// account syncs (to dirty the source at either point).
+	onStart, onAccount func()
+	// failRecord fails the n-th Record of a phase (1-based), keyed by phase.
+	failRecord map[Phase]int
+	recorded   map[Phase]int
+	// reapHang makes the reap block until its context ends (or forever when
+	// ignoreCtx is set).
+	reapHang, ignoreCtx bool
+	unblock             chan struct{}
 }
 
 func (f *fakeSteps) step(name string) error {
@@ -147,12 +155,33 @@ func (f *fakeSteps) Record(_ context.Context, _ Session, p Phase) error {
 	if p == PhaseNone {
 		name = "record:none"
 	}
+	if f.recorded == nil {
+		f.recorded = map[Phase]int{}
+	}
+	f.recorded[p]++
+	if n, ok := f.failRecord[p]; ok && n == f.recorded[p] {
+		f.calls = append(f.calls, name)
+		return errors.New(name + " failed")
+	}
 	return f.step(name)
 }
 func (f *fakeSteps) StopSource(context.Context, Session) error   { return f.step("stop") }
 func (f *fakeSteps) ResumeSource(context.Context, Session) error { return f.step("resume") }
-func (f *fakeSteps) Provision(context.Context, Session, Host, *Snapshot) (string, func() error, error) {
-	return "/ws", func() error { f.calls = append(f.calls, "reap"); f.reaped++; return f.reapErr }, f.step("provision")
+func (f *fakeSteps) Provision(context.Context, Session, Host, *Snapshot) (string, func(context.Context) error, error) {
+	return "/ws", func(ctx context.Context) error {
+		// A hanging reap touches nothing: Run returns while it is still running.
+		if f.reapHang {
+			if f.ignoreCtx {
+				<-f.unblock
+				return nil
+			}
+			<-ctx.Done()
+			return ctx.Err()
+		}
+		f.calls = append(f.calls, "reap")
+		f.reaped++
+		return f.reapErr
+	}, f.step("provision")
 }
 func (f *fakeSteps) VerifyDestination(_ context.Context, _ Session, _ Host, snap *Snapshot) (string, error) {
 	if err := f.step("verify"); err != nil {
@@ -166,7 +195,12 @@ func (f *fakeSteps) VerifyDestination(_ context.Context, _ Session, _ Host, snap
 	}
 	return snap.Tree, nil
 }
-func (f *fakeSteps) SyncAccount(context.Context, Session, Host) error { return f.step("account") }
+func (f *fakeSteps) SyncAccount(context.Context, Session, Host) error {
+	if f.onAccount != nil {
+		f.onAccount()
+	}
+	return f.step("account")
+}
 func (f *fakeSteps) StartAgent(context.Context, Session, Host) error {
 	if f.onStart != nil {
 		f.onStart()
@@ -314,6 +348,75 @@ func TestRunRechecksTheSourceBeforeTheCommit(t *testing.T) {
 	out, err = Run(context.Background(), f, s, Host{Name: "h"}, Options{TempDir: t.TempDir()})
 	require.NoError(t, err)
 	require.Equal(t, Moved, out)
+}
+
+// #8656 review: a commit write that failed may still have reached disk, so the
+// phase is written back to starting before anything is reaped; when that write
+// fails too, nothing is reaped or relaunched and the destination keeps the work.
+func TestRunTakesBackAFailedCommitBeforeReaping(t *testing.T) {
+	dir := repoWithWork(t)
+	s := Session{ID: "sess-1", Title: "t", Branch: "feat", Worktree: dir}
+	opt := Options{TempDir: t.TempDir()}
+
+	f := &fakeSteps{failRecord: map[Phase]int{PhaseCommitted: 1}}
+	out, err := Run(context.Background(), f, s, Host{Name: "h"}, opt)
+	require.Equal(t, Resumed, out)
+	require.ErrorContains(t, err, "record:committed failed")
+	tail := f.calls[indexOf(t, f.calls, "record:committed"):]
+	require.Equal(t, []string{"record:committed", "record:starting", "reap", "resume"}, tail)
+
+	f = &fakeSteps{failRecord: map[Phase]int{PhaseCommitted: 1, PhaseStarting: 2}}
+	out, err = Run(context.Background(), f, s, Host{Name: "h"}, opt)
+	require.Equal(t, Held, out)
+	require.ErrorContains(t, err, "could not be confirmed or taken back")
+	require.NotContains(t, f.calls, "reap")
+	require.NotContains(t, f.calls, "resume")
+	require.NotContains(t, f.calls, "release")
+}
+
+// #8656 review: the rollback is bounded. A reap that does not finish in time is
+// not confirmed, so the source is not relaunched — whether or not the reap
+// honours its context.
+func TestRunBoundsTheReap(t *testing.T) {
+	defer func(d time.Duration) { abortTimeout = d }(abortTimeout)
+	abortTimeout = 200 * time.Millisecond
+	dir := repoWithWork(t)
+	s := Session{ID: "sess-1", Title: "t", Branch: "feat", Worktree: dir}
+	for _, ignoreCtx := range []bool{false, true} {
+		f := &fakeSteps{failAt: "start", reapHang: true, ignoreCtx: ignoreCtx, unblock: make(chan struct{})}
+		t.Cleanup(func() { close(f.unblock) })
+		done := make(chan struct{})
+		var out Outcome
+		var err error
+		go func() {
+			out, err = Run(context.Background(), f, s, Host{Name: "h"}, Options{TempDir: t.TempDir()})
+			close(done)
+		}()
+		select {
+		case <-done:
+		case <-time.After(10 * time.Second):
+			t.Fatalf("rollback not bounded (ignoreCtx=%v)", ignoreCtx)
+		}
+		require.Equal(t, Held, out, ignoreCtx)
+		require.ErrorContains(t, err, "did not finish in time")
+		require.NotContains(t, f.calls, "resume")
+	}
+}
+
+// #8656 review: a write to the source before the destination agent starts fails
+// the move before that agent exists, so no work of its own can be reaped.
+func TestRunRechecksTheSourceBeforeTheStart(t *testing.T) {
+	dir := repoWithWork(t)
+	s := Session{ID: "sess-1", Title: "t", Branch: "feat", Worktree: dir}
+	f := &fakeSteps{onAccount: func() {
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "a.txt"), []byte("edited meanwhile\n"), 0o644))
+	}}
+	out, err := Run(context.Background(), f, s, Host{Name: "h"}, Options{TempDir: t.TempDir()})
+	require.Equal(t, Resumed, out)
+	require.ErrorContains(t, err, "changed after the snapshot")
+	require.NotContains(t, f.calls, "record:starting")
+	require.NotContains(t, f.calls, "start")
+	require.Equal(t, 1, f.reaped)
 }
 
 // #8656: every recorded phase maps to the one restart action that cannot leave
