@@ -30,7 +30,14 @@ type ConfirmationOverlay struct {
 	// Message to display in the overlay
 	message string
 	// detail is optional elaboration rendered below message. Setting it (via
-	// SetDetail) opts this overlay into the critical-content guarantee (#1973):
+	// SetMessage replaces the message a pending dialog opened with, once what it
+// asks is known.
+func (c *ConfirmationOverlay) SetMessage(message string) {
+	c.message = message
+	c.scroll = 0
+}
+
+// SetDetail) opts this overlay into the critical-content guarantee (#1973):
 	// message becomes the part the user MUST read to consent. Since #5171 the
 	// whole body scrolls, so "must read" is honoured by reachability — the
 	// confirm key still refuses only when the window cannot show a single
