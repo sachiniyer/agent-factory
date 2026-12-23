@@ -601,6 +601,9 @@ type home struct {
 	handoffResolvedAgents map[string]string
 	// handoffMove is the backend move the open picker offers as its last row, or "" (#8656).
 	handoffMove string
+	// handoffOpenedAt is the cursor the picker opened with, so the accounts
+	// answer's rebuild can tell a row the user picked meanwhile and keep it.
+	handoffOpenedAt int
 	// handoffTarget is the immutable session identity that opened the picker.
 	// Background snapshots may move the sidebar cursor or replace a same-title
 	// row while the modal owns the keyboard; submit must never re-read that
