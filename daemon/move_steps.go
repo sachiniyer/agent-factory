@@ -112,7 +112,7 @@ func (st *hookMoveSteps) Record(_ context.Context, s move.Session, p move.Phase)
 			cur.SetPendingHandoffMission(st.mission)
 		}
 		if p == move.PhaseCommitted && !st.ledgered {
-			cur.RecordMoveHandoff(st.rec, "hook", st.headSHA, st.conversation())
+			cur.RecordMoveHandoff(st.rec, backendName(st.rec.Destination.BackendType), st.headSHA, st.conversation())
 			st.ledgered = true
 		}
 		cur.SetMove(st.rec)

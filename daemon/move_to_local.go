@@ -3,8 +3,11 @@ package daemon
 import (
 	"context"
 	"fmt"
+	"path/filepath"
+	"strings"
 	"time"
 
+	"github.com/sachiniyer/agent-factory/config"
 	"github.com/sachiniyer/agent-factory/move"
 	"github.com/sachiniyer/agent-factory/session"
 	sessiongit "github.com/sachiniyer/agent-factory/session/git"
@@ -22,6 +25,10 @@ type toLocalSteps struct {
 	discardIgnored bool
 	gw             *sessiongit.GitWorktree
 	tree           string
+	// conv is the row's recorded conversation (#8656 PR 6): the one carried
+	// back, and carried is its transcript as fetched, for the recheck.
+	conv      session.AgentConversationData
+	carriedAt session.MoveConversationResponse
 }
 
 func newToLocalSteps(m *Manager, repoID, key string, source *session.Instance, brief string, admitted session.WorkspaceFacts, discard bool) *toLocalSteps {
@@ -32,6 +39,7 @@ func newToLocalSteps(m *Manager, repoID, key string, source *session.Instance, b
 		Source:      session.MoveEndpoint{BackendType: data.BackendType, RuntimeCleanup: data.RuntimeCleanupForMove()},
 		Destination: session.MoveEndpoint{BackendType: "local"}}
 	st.rec.SetPhase(move.PhaseStopping)
+	st.conv = source.AgentConversation()
 	st.becomeDest = st.becomeLocal
 	st.relaunchSrc = source.RelaunchInPlace
 	return st
@@ -70,6 +78,15 @@ func (st *toLocalSteps) SourceUnchanged(_ context.Context, _ move.Session, snap 
 	if now.Branch != snap.Branch || now.Head != snap.Head || now.Tree != snap.Tree {
 		return fmt.Errorf("the sandbox's workspace changed after the snapshot, so the move was rolled back; move again once it is quiet")
 	}
+	if st.carriedAt.ID != "" {
+		again, _, err := st.source.RemoteMoveConversation(st.conv.ID, "", true)
+		if err != nil {
+			return fmt.Errorf("rechecking the sandbox's conversation: %w", err)
+		}
+		if again.TranscriptSize != st.carriedAt.TranscriptSize || again.TranscriptBlob != st.carriedAt.TranscriptBlob {
+			return fmt.Errorf("the sandbox's conversation changed after it was carried, so the move was rolled back; move again once it is quiet")
+		}
+	}
 	return session.MoveBackRefusal(facts, st.discardIgnored, &st.admitted)
 }
 
@@ -100,6 +117,47 @@ func (st *toLocalSteps) Provision(ctx context.Context, s move.Session, _ move.Ho
 	return data.WorktreePath, reap, nil
 }
 
+// SyncAccount carries the conversation back, after the stop (so its last turn
+// is in it) and before the local agent starts. The sandbox is released only
+// after the commit, so the transcript is installed here, or saved in a named
+// directory here, before anything can delete it there; failing both rolls the
+// move back.
+func (st *toLocalSteps) SyncAccount(_ context.Context, s move.Session, _ move.Host) error {
+	if !st.conv.HasID() {
+		// Asked again now the agent is stopped: only a confirmed "none" starts
+		// fresh, since the sandbox and any copy there are deleted after.
+		if _, _, err := st.source.RemoteMoveConversation("", "", true); err != nil {
+			return fmt.Errorf("carrying the conversation back: %w", err)
+		}
+		st.carryReason = "the sandbox holds no conversation for this session, so the agent starts a fresh conversation with the usual brief"
+		return nil
+	}
+	resp, archive, err := st.source.RemoteMoveConversation(st.conv.ID, st.tmp, false)
+	if err != nil {
+		return fmt.Errorf("carrying the conversation back: %w", err)
+	}
+	store, err := st.source.MoveBackStore(st.workspace)
+	if err != nil {
+		return fmt.Errorf("carrying the conversation back: %w", err)
+	}
+	saveDir, err := movedConversationDir(s.ID)
+	if err != nil {
+		return err
+	}
+	saved, why, err := session.InstallMoveCarryBack(archive, st.conv, st.workspace, store, saveDir)
+	if err != nil {
+		return fmt.Errorf("carrying the conversation back: %w", err)
+	}
+	st.carriedAt = resp
+	if saved != "" {
+		st.carryReason = fmt.Sprintf("%s: the sandbox's conversation is saved in %s, and the agent starts a fresh conversation with the usual brief", why, saved)
+		return nil
+	}
+	conv := st.conv
+	st.carried = &conv
+	return nil
+}
+
 // VerifyDestination answers with the tree verified before any setup hook ran:
 // a hook may write the tree afterwards, as in any new worktree.
 func (st *toLocalSteps) VerifyDestination(context.Context, move.Session, move.Host, *move.Snapshot) (string, error) {
@@ -116,6 +174,10 @@ func (st *toLocalSteps) becomeLocal() error {
 	src := st.source.ToInstanceData()
 	st.rec.Destination.TmuxName = session.LocalTmuxName(src.Title, src.Program)
 	data := session.MoveLocalData(src, *st.rec.Destination.Worktree, st.rec)
+	if st.carried != nil {
+		// Only a conversation proven installed here is resumed.
+		data = session.WithMoveConversation(data, *st.carried)
+	}
 	dest, err := fromInstanceDataForRefresh(data, loadRestoreContext(st.repoID, nil))
 	if err != nil {
 		return fmt.Errorf("building the local session's row: %w", err)
@@ -140,7 +202,32 @@ func (st *toLocalSteps) StartAgent(context.Context, move.Session, move.Host) err
 	brief := st.dest.BuildMissionBrief(agent, st.brief, session.HandoffReasonManual)
 	brief.From, brief.CrossAgent = agent+" in this session's sandbox", true
 	st.mission = brief.Render()
-	return startLocalMoveAgent(st.dest)
+	if err := startLocalMoveAgent(st.dest); err != nil {
+		return err
+	}
+	if st.carried != nil {
+		if !st.dest.ResumeConversationOutcome().Carried {
+			st.carryReason = fmt.Sprintf("the conversation was installed here, but the local agent did not resume it, so it starts a fresh conversation with the usual brief; the copy stays in the local store under conversation %s", st.carried.ID)
+			st.carried = nil
+		} else {
+			st.mission = "This session moved back from its hook sandbox to its local worktree, and your conversation came with it. You now work in " +
+				st.workspace + ", on the same branch, with the sandbox's work verified here."
+			if strings.TrimSpace(st.brief) != "" {
+				st.mission += "\n\n" + st.brief
+			}
+		}
+	}
+	return nil
+}
+
+// movedConversationDir is where a conversation a move back could not install
+// is kept: <af home>/moved-conversations/<id>. Nothing removes it.
+func movedConversationDir(id string) (string, error) {
+	home, err := config.GetConfigDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(home, "moved-conversations", id), nil
 }
 
 // startLocalMoveAgent starts the local agent fresh in the new worktree and

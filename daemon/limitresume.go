@@ -83,6 +83,11 @@ type limitResumeState struct {
 	// blindRefusals counts consecutive attempts the stop refused on a gone
 	// agent pane (ErrAccountSwapAgentTeardownBlind); any other outcome resets it.
 	blindRefusals int
+	// selfResumeLooks counts due-time looks at a Claude wall still promising to
+	// continue by itself, and selfResumeWall names the wall they were spent on
+	// (#8753, limit_self_resume.go).
+	selfResumeLooks int
+	selfResumeWall  string
 }
 
 // ResumeLimitedSessions runs one auto-resume pass over every LiveLimitReached
@@ -317,6 +322,13 @@ func (m *Manager) resumeLimitedSession(
 	if killing || current != inst || inst.UserKilled() || !accountSwapScheduledResumeEligible(inst) {
 		return
 	}
+	settleAnswered := func() {
+		before := inst.GetLiveness()
+		beforeReset, _ := inst.LimitResetAt()
+		beforeEvidence := inst.LimitResetEvidence()
+		inst.ClearLimitReached()
+		m.persistPollChangeWithIdleEvidence(repoID, inst, before, beforeReset, beforeEvidence, false, true)
+	}
 	if inst.LimitWallPromptSent() {
 		// The parked wall's resume prompt already landed — an explicit retry
 		// sent past it before the reset, the unchanged banner re-parked the
@@ -329,15 +341,11 @@ func (m *Manager) resumeLimitedSession(
 		// persist-and-publish path every poll transition takes: an in-memory
 		// clear alone leaves the stored row parked and clients displaying a
 		// limit block that no longer exists (#6972, Codex).
-		before := inst.GetLiveness()
-		beforeReset, _ := inst.LimitResetAt()
-		beforeEvidence := inst.LimitResetEvidence()
-		inst.ClearLimitReached()
 		// The settle is a one-shot settlement checkpoint: a transient write
 		// failure must enroll the obligation so FlushOwedSettlements retires
 		// the durable limit block instead of leaving the row parked on disk
 		// forever (#6972, Codex).
-		m.persistPollChangeWithIdleEvidence(repoID, inst, before, beforeReset, beforeEvidence, false, true)
+		settleAnswered()
 		return
 	}
 	// A TUI attached to this session holds the attach pause lease, and the resume
@@ -385,6 +393,20 @@ func (m *Manager) resumeLimitedSession(
 		st, now, hadReset || (accountSwap != nil && !committedAtWall), retryInterval, ordinaryDue, ordinaryAttempt)
 
 	outcome, _, resumeErr := m.resumeFromLimitLockedWithAccount(repoID, key, inst, inst.Title, accountSwap)
+	// A Claude that resumes by itself got nothing from af (#8753): settle the
+	// park, or look again one grace period later. Neither is an attempt, so the
+	// one just recorded is taken back and no backoff step is spent.
+	if resumeErr == nil && (outcome == resumeSelfResumed || outcome == resumeSelfResumeWait) {
+		m.mu.Lock()
+		st.attempts--
+		st.nextAttempt = now.Add(limitResumeGrace)
+		m.mu.Unlock()
+		if outcome == resumeSelfResumed {
+			m.info().Printf("limit-blocked session %q resumed by itself; af sent nothing", inst.Title)
+			settleAnswered()
+		}
+		return
+	}
 	if accountSwap != nil && accountSwap.fellBack && !hadReset && retryInterval > 0 {
 		wait = m.limitResumeFixedFallbackScheduled(st, now, retryInterval)
 	}
