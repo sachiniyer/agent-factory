@@ -237,7 +237,12 @@ func (i *Instance) rebuildWokenTransport(persist func(*Instance) error, held InF
 		i.mu.Unlock()
 		return err
 	}
-	i.paused = &PausedData{Since: time.Now(), Reason: "reconnecting to a host that was paused or stopped outside af"}
+	// ReconnectOwed from the first write: the daemon's in-memory reconnectOwed
+	// is lost on a restart, and the startup reattach refuses paused rows, so a
+	// daemon that stops during the rebind, or a rebind that fails, would leave
+	// a marker nothing retries. The flag lets owePausedReconnect re-arm the
+	// sweep from disk; it goes with the marker once the rebind lands (#8672).
+	i.paused = &PausedData{Since: time.Now(), Reason: "reconnecting to a host that was paused or stopped outside af", ReconnectOwed: true}
 	i.touchLocked()
 	i.mu.Unlock()
 	if persist != nil {
@@ -252,23 +257,7 @@ func (i *Instance) rebuildWokenTransport(persist func(*Instance) error, held InF
 			return fmt.Errorf("%w: the session was killed while it reconnected", ErrHostWakeNotRun)
 		}
 		// The host answered ssh, so it is awake; the rebind failed over a
-		// reachable host this durable marker now covers. The daemon's
-		// in-memory reconnectOwed arms on this path's failure (settleHostWake's
-		// stillPaused), but it is lost on a daemon restart and the startup
-		// reattach refuses paused rows — so nothing would re-derive the
-		// obligation from disk. Stamp ReconnectOwed so a restart re-arms the
-		// sweep, the same durable shape as the failed-pause_cmd recovery.
-		i.mu.Lock()
-		if i.paused != nil {
-			i.paused.ReconnectOwed = true
-			i.touchLocked()
-		}
-		i.mu.Unlock()
-		if persist != nil {
-			if perr := persist(i); perr != nil {
-				log.WarningLog.Printf("session %q: the reconnect-owed flag could not be persisted after the failed woken-host rebind: %v — a daemon restart may not re-arm the sweep", i.Title, perr)
-			}
-		}
+		// reachable host the durable ReconnectOwed marker already covers.
 		return fmt.Errorf("the host answers over ssh, but the session could not be reconnected: %w; it stays paused and the reconnect sweep retries", err)
 	}
 	i.unlatchHookReap()

@@ -1,6 +1,7 @@
 package session
 
 import (
+	"encoding/json"
 	"io"
 	"strings"
 	"testing"
@@ -132,5 +133,31 @@ func TestRestartWhoseRebindFailedLeavesOneRecordedServerTheNextRestoreRedials(t 
 	require.NoError(t, inst.EnsureRemoteAwake(t.Context(), persist))
 	assert.Equal(t, 1, h.count("echo relaunched"), "the recorded server is re-dialed, never joined by a second")
 	assert.False(t, p.adoptPending, "and its owed adoption is completed")
+	assert.False(t, inst.IsPaused())
+}
+
+// A daemon that stops during the rebind reloads the row from the marker written
+// before it. That marker already owes the reconnect, so owePausedReconnect
+// re-arms the sweep from disk; a landed rebind clears it with the marker.
+func TestRebuildMarkerOwesTheReconnectBeforeTheRebindRuns(t *testing.T) {
+	shrinkHostWakeWait(t)
+	fx := newPauseFixture(t, "exit 0", "exit 0")
+	inst, _ := crashedHookHost(t, fx)
+	lostUnderRestoreFence(inst)
+	var persisted []InstanceData
+	persist := func(i *Instance) error { persisted = append(persisted, i.ToInstanceData()); return nil }
+
+	_, err := inst.RestartDeadAgentServer(t.Context(), persist, OpRestoring)
+	require.NoError(t, err)
+
+	require.NotEmpty(t, persisted)
+	payload, err := json.Marshal(persisted[0].ForStorage())
+	require.NoError(t, err)
+	var reloaded InstanceData
+	require.NoError(t, json.Unmarshal(payload, &reloaded))
+	require.NotNil(t, reloaded.Paused, "the first write is the marker, before the rebind")
+	assert.True(t, reloaded.Paused.ReconnectOwed, "a daemon stopped mid-rebind reloads a row the sweep retries")
+
+	assert.Nil(t, persisted[len(persisted)-1].Paused, "the landed rebind clears the marker, and the flag with it")
 	assert.False(t, inst.IsPaused())
 }
