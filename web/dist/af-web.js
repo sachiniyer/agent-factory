@@ -15507,6 +15507,283 @@ var InstallAffordance = class {
   }
 };
 
+// src/notifications.ts
+function notifyState(env) {
+  if (env.secure && env.serviceWorker && !env.pushManager && env.standaloneProp && !env.standalone) return "home-screen";
+  if (!env.secure || !env.serviceWorker || !env.pushManager || env.permission === "unavailable") return "unsupported";
+  if (env.permission === "denied") return "blocked";
+  return env.subscribed && env.permission === "granted" ? "on" : "off";
+}
+function notifyCopy(state, secure) {
+  switch (state) {
+    case "on":
+      return { status: "On", text: "This device is notified when a session starts to need you, and the app icon shows how many do." };
+    case "off":
+      return { status: "Off", text: "Get a notification on this device when a session starts to need you, and a count on the app icon. Nothing is sent until you turn it on." };
+    case "blocked":
+      return { status: "Blocked", text: "Notifications are blocked for this site. Allow them in the browser's site settings, then come back here." };
+    case "home-screen":
+      return {
+        status: "Needs the home screen",
+        text: "On iPhone and iPad, notifications work only in the app added to your home screen:",
+        steps: ["Tap Share in the browser.", "Choose Add to Home Screen.", "Open Agent Factory from your home screen, then turn notifications on there."]
+      };
+    case "unsupported":
+      return {
+        status: "Not available",
+        text: secure ? "This browser cannot show notifications from a web app." : "Notifications need a secure connection: open Agent Factory over HTTPS (or on localhost)."
+      };
+  }
+}
+function base64UrlToBytes(s) {
+  const pad = "=".repeat((4 - s.length % 4) % 4);
+  const bin = atob((s + pad).replace(/-/g, "+").replace(/_/g, "/"));
+  const out = new Uint8Array(new ArrayBuffer(bin.length));
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+function sameKey(have, want) {
+  if (!have) return false;
+  const a = new Uint8Array(have);
+  return a.length === want.length && a.every((b, i) => b === want[i]);
+}
+async function currentSubscription() {
+  if (!("serviceWorker" in navigator)) return null;
+  const reg = await navigator.serviceWorker.getRegistration();
+  return await reg?.pushManager?.getSubscription() ?? null;
+}
+async function readNotifyEnv() {
+  const nav = navigator;
+  let subscribed = false;
+  try {
+    subscribed = await currentSubscription() !== null;
+  } catch {
+  }
+  return {
+    secure: window.isSecureContext,
+    serviceWorker: "serviceWorker" in navigator,
+    pushManager: "PushManager" in window,
+    standaloneProp: "standalone" in nav,
+    standalone: nav.standalone === true || matchMedia("(display-mode: standalone)").matches,
+    permission: typeof Notification === "undefined" ? "unavailable" : Notification.permission,
+    subscribed
+  };
+}
+var browserDevice = {
+  env: readNotifyEnv,
+  current: currentSubscription,
+  subscribe: async (key) => (await navigator.serviceWorker.ready).pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: key }),
+  requestPermission: () => Notification.requestPermission(),
+  badge: setBadge
+};
+var unconfirmedText = "Agent Factory could not confirm this device \u2014 try again.";
+var NotificationsControl = class {
+  constructor(opts) {
+    this.opts = opts;
+    this.device = opts.device ?? browserDevice;
+    this.statusEl = h("span", { class: "af-notify__status" });
+    const sep = h("span", { class: "af-notify__sep" }, " \xB7 ");
+    sep.setAttribute("aria-hidden", "true");
+    const btn = h("button", { type: "button", class: "af-ghost af-notify" }, icon("bell"), h("span", { class: "af-notify__label" }, "Notifications"), sep, this.statusEl);
+    btn.addEventListener("click", () => this.openDialog());
+    this.el = btn;
+    void this.refresh();
+  }
+  el;
+  statusEl;
+  device;
+  state = "unsupported";
+  secure = true;
+  healed = false;
+  unconfirmed = false;
+  count = 0;
+  /** The background confirmation started by refresh, if any; tests await it. */
+  healing = Promise.resolve();
+  getState() {
+    return this.state;
+  }
+  /** The number of sessions that need the user. Shown on the icon only while
+   *  notifications are on. */
+  setCount(count) {
+    this.count = count;
+    if (this.state === "on") this.device.badge(count);
+  }
+  /** Re-reads the state from the browser (local, no network). When this
+   *  browser is subscribed, the daemon is told about it once per app open, in
+   *  the background, so a daemon that lost it learns it back. */
+  async refresh() {
+    const env = await this.device.env();
+    this.secure = env.secure;
+    this.setState(notifyState(env));
+    if (this.state === "on" && !this.healed && this.opts.token() !== null) {
+      this.healed = true;
+      this.healing = this.heal().then(
+        () => {
+          this.unconfirmed = false;
+          this.paint();
+        },
+        () => {
+          this.healed = false;
+          this.unconfirmed = true;
+          this.paint();
+        }
+      );
+    }
+    return this.state;
+  }
+  setState(next) {
+    const was = this.state;
+    this.state = next;
+    if (next !== "on") this.unconfirmed = false;
+    if (was === "on" && next !== "on") this.device.badge(0);
+    if (next === "on") this.device.badge(this.count);
+    this.paint();
+  }
+  paint() {
+    const status = this.state === "on" && this.unconfirmed ? "Not confirmed" : notifyCopy(this.state, this.secure).status;
+    this.statusEl.textContent = status;
+    this.el.title = `Notifications \xB7 ${status}`;
+    this.el.setAttribute("aria-label", `Notifications: ${status}`);
+    this.el.dataset.state = this.state;
+  }
+  /** Subscribed under the daemon's current key, and the daemon told about it,
+   *  so a lost store or a replaced key heals itself. Permission is already
+   *  granted, so re-subscribing asks nothing. */
+  async heal() {
+    const sub = await this.device.current();
+    if (!sub) return;
+    await this.send(await this.underKey(sub));
+  }
+  /** The subscription, made again under the daemon's key if it differs. */
+  async underKey(sub) {
+    const { public_key: key } = await af("NotificationsKey", {}, this.opts.token() ?? "");
+    const want = base64UrlToBytes(key);
+    if (sub && sameKey(sub.options.applicationServerKey, want)) return sub;
+    if (sub) await sub.unsubscribe();
+    return this.device.subscribe(want);
+  }
+  async send(sub) {
+    const json = sub.toJSON();
+    await af("NotificationsSubscribe", { endpoint: json.endpoint, keys: { p256dh: json.keys?.p256dh, auth: json.keys?.auth } }, this.opts.token() ?? "");
+  }
+  /** Opens from the state already known: a slow daemon never delays the tap. */
+  openDialog(note = "") {
+    const state = this.state;
+    const unconfirmed = state === "on" && this.unconfirmed;
+    const copy = notifyCopy(state, this.secure);
+    const primary = state === "off" ? "Turn on" : unconfirmed ? "Try again" : state === "on" ? "Send a test notification" : "";
+    const { handle, body, confirmBtn, cancelBtn } = modalChrome({
+      title: "Notifications",
+      confirmLabel: primary || "Close",
+      confirmClass: "af-primary",
+      onCancel: () => this.opts.close()
+    });
+    handle.el.dataset.notifyState = state;
+    body.append(h("p", { class: "af-modal-text" }, unconfirmed ? unconfirmedText : copy.text));
+    if (copy.steps) body.append(h("ol", { class: "af-notify__steps" }, ...copy.steps.map((s) => h("li", {}, s))));
+    if (state === "on") {
+      if (!unconfirmed) {
+        body.append(h(
+          "p",
+          { class: "af-modal-text af-notify__note" },
+          "A request answered elsewhere lowers the count when you next open the app."
+        ));
+      }
+      const off = h("button", { type: "button", class: "af-ghost af-notify__off" }, "Turn off");
+      off.addEventListener("click", () => void this.run(handle, () => this.turnOff(), "Notifications are off for this device."));
+      cancelBtn.parentNode?.insertBefore(off, cancelBtn);
+    }
+    if (note) body.append(h("p", { class: "af-modal-text af-notify__result", role: "status" }, note));
+    cancelBtn.textContent = "Close";
+    if (!primary) {
+      confirmBtn.hidden = true;
+    }
+    confirmBtn.addEventListener("click", (e) => {
+      e.preventDefault();
+      if (state === "off") {
+        const asked = this.device.requestPermission();
+        void this.run(handle, () => this.turnOn(asked), "");
+      } else if (unconfirmed) {
+        void this.run(handle, () => this.confirm(), "This device is confirmed.");
+      } else if (state === "on") {
+        void this.run(handle, () => this.test(), "");
+      } else {
+        this.opts.close();
+      }
+    });
+    this.opts.open(handle);
+  }
+  /** Runs one action with the dialog busy; on success reopens it in the new
+   *  state (with a note), on failure shows the error in place. */
+  async run(handle, action, done) {
+    handle.setBusy(true);
+    handle.setError(null);
+    try {
+      const note = await action() || done;
+      await this.refresh();
+      handle.setBusy(false);
+      this.opts.close();
+      this.openDialog(note);
+    } catch (err) {
+      handle.setBusy(false);
+      handle.setError(err instanceof Error ? err.message : String(err));
+      await this.refresh();
+    }
+  }
+  async turnOn(asked) {
+    const permission = await asked;
+    if (permission !== "granted") {
+      throw new Error(permission === "denied" ? "Notifications were blocked. Allow them in the browser's site settings." : "Notifications were not allowed.");
+    }
+    const sub = await this.underKey(await this.device.current());
+    try {
+      await this.send(sub);
+    } catch (err) {
+      await sub.unsubscribe().catch(() => {
+      });
+      throw err;
+    }
+    this.healed = true;
+    this.unconfirmed = false;
+    return "Notifications are on. Send a test to check this device.";
+  }
+  async confirm() {
+    await this.heal();
+    this.healed = true;
+    this.unconfirmed = false;
+    return "";
+  }
+  async turnOff() {
+    const sub = await this.device.current();
+    if (sub) {
+      const endpoint = sub.endpoint;
+      await sub.unsubscribe();
+      await af("NotificationsUnsubscribe", { endpoint }, this.opts.token() ?? "");
+    }
+    return "";
+  }
+  async test() {
+    const sub = await this.device.current();
+    if (!sub) throw new Error("This device is no longer subscribed. Turn notifications on again.");
+    const r = await af("NotificationsTest", { endpoint: sub.endpoint }, this.opts.token() ?? "");
+    if (!r.sent) throw new Error(`The test was not sent: ${r.error ?? "unknown error"}.`);
+    return "Test sent. It should arrive within a few seconds.";
+  }
+};
+var lastBadge = -1;
+function setBadge(count) {
+  const nav = navigator;
+  if (count === lastBadge || !nav.setAppBadge) return;
+  lastBadge = count;
+  const done = count > 0 ? nav.setAppBadge(count) : nav.clearAppBadge?.();
+  void done?.catch(() => {
+    lastBadge = -1;
+  });
+}
+function resetBadgeMemo() {
+  lastBadge = -1;
+}
+
 // src/keys_overlay.ts
 function bindingLabels(binding) {
   return binding.display ?? binding.chords.map((chord) => chord.label ?? chord.key);
@@ -20262,11 +20539,12 @@ function keysOpenButton(phone, onPress) {
   return { el: el2, dispose: () => phone.removeEventListener("change", syncHidden) };
 }
 var AppShell = class {
-  constructor(actions2, termHost2, modalHost2, installEl) {
+  constructor(actions2, termHost2, modalHost2, installEl, notifyEl) {
     this.actions = actions2;
     this.termHost = termHost2;
     this.modalHost = modalHost2;
     this.installEl = installEl;
+    this.notifyEl = notifyEl;
     const { el: viewNav, tabs } = viewNavigation((view) => this.switchView(view));
     this.viewTabs = tabs;
     this.viewNav = viewNav;
@@ -20320,6 +20598,7 @@ var AppShell = class {
     });
     this.appControls = appbarControls([
       ...this.installEl ? [this.installEl] : [],
+      ...this.notifyEl ? [this.notifyEl] : [],
       this.keysButton.el
     ], this.phone, () => {
     }, () => {
@@ -23100,6 +23379,26 @@ var modal = null;
 var configAssistant = null;
 var accountLogin = null;
 var installAffordance = new InstallAffordance();
+var notificationsControl = new NotificationsControl({
+  token: () => token,
+  open: (m) => openModal(m, true),
+  close: () => closeModal()
+});
+store.subscribe((state) => {
+  if (state.phase === "app") notificationsControl.setCount(state.sessions.filter(hasAttention).length);
+});
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState !== "visible") return;
+  resetBadgeMemo();
+  void notificationsControl.refresh();
+});
+navigator.serviceWorker?.addEventListener("message", (event) => {
+  const data = event.data;
+  if (data?.type === "af-open-session" && typeof data.session === "string" && data.session) {
+    const hash = serializeRoute({ session: data.session });
+    if (location.hash !== hash) location.hash = hash;
+  }
+});
 trackViewportInsets(document.documentElement);
 var splitView = new SplitView(termHost, {
   onStatus: (s, retryAt) => store.set({ termStatus: s, termRetryAt: retryAt ?? null }),
@@ -23166,7 +23465,7 @@ function rerender() {
     return;
   }
   if (!shell) {
-    shell = new AppShell(actions, termHost, modalHost, installAffordance.el);
+    shell = new AppShell(actions, termHost, modalHost, installAffordance.el, notificationsControl.el);
     root.replaceChildren(shell.el);
   }
   if (!resolvingRoute && state.selectedId !== routeSelection) {

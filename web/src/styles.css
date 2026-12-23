@@ -638,6 +638,55 @@ button:disabled,
   color: var(--af-ink);
 }
 
+/* Notifications (#8796): a plain .af-ghost in the app tools, like install. The
+ * state rides after the label in muted ink; the dialog it opens holds the rest. */
+.af-notify {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--af-space-1);
+}
+
+.af-notify__sep,
+.af-notify__status {
+  color: var(--af-ink-muted);
+  white-space: pre;
+}
+
+/* The desktop bar shows the bell alone: the words would wrap the bar onto a
+ * second row at its narrowest width. The button's title and aria-label carry
+ * the name and state; the phone menu below shows the words. */
+.af-notify > :is(.af-notify__label, .af-notify__sep, .af-notify__status) {
+  display: none;
+}
+
+.af-notify__steps {
+  margin: var(--af-space-2) 0 0;
+  padding-left: var(--af-space-4);
+  color: var(--af-ink);
+  font-size: var(--af-type-body);
+  line-height: 1.5;
+}
+
+.af-notify__note,
+.af-notify__result {
+  margin-top: var(--af-space-2);
+  color: var(--af-ink-muted);
+}
+
+.af-notify__off {
+  margin-right: auto;
+}
+
+/* With Turn off, Close and the test button the foot is too wide for a phone:
+ * whole buttons move to a second row, never half a label. */
+.af-modal-foot:has(.af-notify__off) {
+  flex-wrap: wrap;
+}
+
+.af-modal-foot:has(.af-notify__off) > button {
+  white-space: nowrap;
+}
+
 /* Body: fixed-width rail + flexible main content. `position: relative` is the
  * positioning context the narrow-viewport rail drawer + its scrim absolutely position
  * against (web mobile pass); it is inert for the desktop flex row. */
@@ -3452,6 +3501,29 @@ body[data-project-color] [data-af-theme="dark"] {
   .af-appbar-tools > .af-ghost {
     width: 100%;
     min-height: calc(var(--af-space-4) + var(--af-space-3) + var(--af-space-1));
+  }
+
+  /* In the phone menu the state sits under the label, never broken across it. */
+  .af-appbar-tools .af-notify {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr);
+    justify-items: start;
+    column-gap: var(--af-space-1);
+    text-align: left;
+  }
+
+  .af-appbar-tools .af-notify > .af-notify__label {
+    display: inline;
+  }
+
+  .af-appbar-tools .af-notify > .af-notify__sep {
+    display: none;
+  }
+
+  .af-appbar-tools .af-notify > .af-notify__status {
+    display: inline;
+    grid-column: 2;
+    white-space: normal;
   }
 
   /* Navigation stays in app flow; title/ownership/actions and tabs each get a

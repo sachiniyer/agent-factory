@@ -1854,8 +1854,11 @@ test("#2458 mobile (375px): the phone appbar carries no live indicator", REAL_FI
     await openTokenless(p);
     await expect(p.locator(".af-app")).toHaveAttribute("data-live", "open");
 
-    // With no session open the More menu has nothing to hold, so it is not offered.
-    await expect(p.locator(".af-appbar-more")).toBeHidden();
+    // The More menu always holds Notifications (#8796), the phone's only way to
+    // it, so it is offered with no session open; what it must not carry, here or
+    // in the bar, is a live indicator.
+    await expect(p.locator(".af-appbar-more")).toBeVisible();
+    await expect(p.locator(".af-appbar-tools .af-notify")).toHaveCount(1);
     await expect(p.locator(".af-appbar .af-live")).toHaveCount(0);
     await expect(p.locator(".af-appbar")).not.toContainText("Live");
     await expect(p.locator(".af-appbar")).not.toContainText("Connecting…");
@@ -11401,10 +11404,11 @@ test("#3681 a zero box over a QUIET window is reported as a product defect, nami
     expect(survivors, "only the icons built outside the replaced containers keep a box").toEqual([
       "folder-git",
       "chevron-down",
+      "bell", // the app bar's Notifications button (#8796)
       "funnel",
       "plus",
     ]);
-    // 4 is the count master reported. The audit must still refuse it…
+    // 4 is the count master reported (5 with the bell). The audit must still refuse it…
     expect(survivors.length).toBeLessThanOrEqual(5);
     // …and the message must name the icons and the clause, so the next occurrence
     // costs a glance rather than a trace excavation.
@@ -13459,7 +13463,9 @@ test("#2227 mobile appbar: project context wins scarce width at 320px and 375px"
         await expect(brand, "decoration yields before project context").toBeHidden();
         await expect(toggle).toBeVisible();
         await expect(project).toBeVisible();
-        await expect(more, "an empty More menu is not offered").toBeHidden();
+        // The More menu always holds Notifications (#8796), so it is offered; the
+        // project name must still win the width beside it.
+        await expect(more, "More holds Notifications, the phone's only way to it").toBeVisible();
         await expect(tools).toBeHidden();
 
         const primary = await p.evaluate(() => {
@@ -13471,6 +13477,7 @@ test("#2227 mobile appbar: project context wins scarce width at 320px and 375px"
             toggle: rect(".af-nav-toggle"),
             views: rect(".af-viewnav"),
             project: rect(".af-project-switch"),
+            more: rect(".af-appbar-more"),
           };
         });
         for (const [name, box] of Object.entries(primary)) {
@@ -13479,6 +13486,8 @@ test("#2227 mobile appbar: project context wins scarce width at 320px and 375px"
           expect(box.height, `${name} keeps a comfortable tap height`).toBeGreaterThanOrEqual(44);
         }
         expect(primary.project.width, "project context owns nearly the whole second row").toBeGreaterThan(200);
+        expect(primary.project.width, "the project name, not More, wins the width").toBeGreaterThan(primary.more.width * 4);
+        expect(primary.more.top, "More shares the project row").toBeGreaterThanOrEqual(primary.project.top - 1);
         expect(Math.abs(primary.toggle.top - primary.views.top), "top-level navigation shares one top edge").toBeLessThanOrEqual(1);
         expect(primary.project.top, "the project row follows the top-level navigation row").toBeGreaterThan(
           primary.toggle.top + primary.toggle.height,

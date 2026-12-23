@@ -1317,6 +1317,8 @@ export class AppShell {
      *  rebuilt on every logout/login. Optional so a caller that does not care about
      *  install (a harness) can leave it out. */
     private readonly installEl?: HTMLElement,
+    /** The notifications control (#8796), owned by index.ts for the same reason. */
+    private readonly notifyEl?: HTMLElement,
   ) {
     // The view switcher: one tab per top-level view, left-to-right in the [ / ] cycle
     // order (nav.ts VIEWS), the active one highlighted in update(). A click routes
@@ -1394,6 +1396,7 @@ export class AppShell {
     // syncPhone reparents the session controls.
     this.appControls = appbarControls([
       ...(this.installEl ? [this.installEl] : []),
+      ...(this.notifyEl ? [this.notifyEl] : []),
       this.keysButton.el,
     ], this.phone, () => {}, () => {
       // The phone disclosure owns the carried session actions. A user dismissal
