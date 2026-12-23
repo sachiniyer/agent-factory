@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"net"
@@ -128,7 +129,9 @@ func TestRefusedSendIsHeldAndSentOnceTheHostIsBack(t *testing.T) {
 		rt.listen(t)
 	}()
 
-	status, err := fx.m.sendPromptGuarded(SendPromptRequest{Title: "back", RepoID: fx.repoID, Prompt: "hi"}, nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	status, err := fx.m.sendPromptHeld(ctx, SendPromptRequest{Title: "back", RepoID: fx.repoID, Prompt: "hi"}, nil)
 	require.NoError(t, err)
 	assert.Equal(t, session.PromptDelivered, status)
 	assert.Equal(t, int32(1), rt.sends.Load(), "held, then sent exactly once")
@@ -141,11 +144,63 @@ func TestRefusedSendHeldPastItsDeadlineIsNotDelivered(t *testing.T) {
 	fx := newHostWakeFixture(t)
 	rt := fx.trackRefused(t, "gone")
 
-	status, err := fx.m.sendPromptGuarded(SendPromptRequest{Title: "gone", RepoID: fx.repoID, Prompt: "hi"}, nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	status, err := fx.m.sendPromptHeld(ctx, SendPromptRequest{Title: "gone", RepoID: fx.repoID, Prompt: "hi"}, nil)
 	require.Error(t, err)
 	assert.Equal(t, session.PromptNotDelivered, status)
 	assert.Contains(t, err.Error(), "prompt not delivered, nothing was sent")
 	assert.True(t, isNotAttemptedErr(err))
+	assert.Zero(t, rt.sends.Load())
+	fx.m.backgroundMutationWG.Wait()
+}
+
+// The P1 on #8677: a held send lives exactly as long as its caller. A caller
+// that goes away during the hold gets nothing sent after the reconnect, and the
+// send it makes again is delivered exactly once.
+func TestRefusedSendHeldForACallerThatLeftSendsNothing(t *testing.T) {
+	withRefusedSendHold(t, 30*time.Second)
+	fx := newHostWakeFixture(t)
+	rt := fx.trackRefused(t, "left")
+	req := SendPromptRequest{Title: "left", RepoID: fx.repoID, Prompt: "hi"}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	time.AfterFunc(150*time.Millisecond, cancel)
+	status, err := fx.m.sendPromptHeld(ctx, req, nil)
+	require.Error(t, err)
+	assert.Equal(t, session.PromptNotDelivered, status)
+	assert.Contains(t, err.Error(), "the caller stopped waiting")
+	assert.Contains(t, err.Error(), "nothing was sent")
+
+	rt.listen(t)
+	time.Sleep(10 * refusedSendPoll)
+	assert.Zero(t, rt.sends.Load(), "nothing is sent after its caller left")
+
+	again, cancelAgain := context.WithCancel(context.Background())
+	defer cancelAgain()
+	status, err = fx.m.sendPromptHeld(again, req, nil)
+	require.NoError(t, err)
+	assert.Equal(t, session.PromptDelivered, status)
+	assert.Equal(t, int32(1), rt.sends.Load(), "the caller's own retry is the only copy")
+	fx.m.backgroundMutationWG.Wait()
+}
+
+// The local CLI reaches SendPrompt over net/rpc, which has no request context:
+// the control connection's end is the caller leaving.
+func TestRefusedSendOverTheControlSocketEndsWithItsConnection(t *testing.T) {
+	withRefusedSendHold(t, 30*time.Second)
+	fx := newHostWakeFixture(t)
+	rt := fx.trackRefused(t, "rpc")
+	conn := &pendingUntracks{}
+	cs := &controlServer{manager: fx.m, pendingReplies: conn}
+	time.AfterFunc(150*time.Millisecond, conn.drain) // the CLI process was killed
+
+	var resp SendPromptResponse
+	err := cs.SendPrompt(SendPromptRequest{Title: "rpc", RepoID: fx.repoID, Prompt: "hi"}, &resp)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "the caller stopped waiting")
+	rt.listen(t)
+	time.Sleep(10 * refusedSendPoll)
 	assert.Zero(t, rt.sends.Load())
 	fx.m.backgroundMutationWG.Wait()
 }

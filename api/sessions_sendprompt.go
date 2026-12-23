@@ -120,10 +120,12 @@ delivery and nothing in the composer changed; every other staged shape is
 reported sent-unverified. It is never re-pasted.
 
 If a remote session's agent-server refuses the connection, nothing was sent:
-af wakes its host and holds the prompt for up to 5 minutes, then sends it once
-the session answers again. If the host does not come back in time, the command
-fails with "prompt not delivered, nothing was sent" and a non-zero exit, so
-sending it again is safe.
+af wakes its host and the command waits up to 5 minutes, then sends the prompt
+once the session answers again. If the host does not come back in time, the
+command fails with "prompt not delivered, nothing was sent" and a non-zero exit,
+so sending it again is safe. Stopping the command during that wait (Ctrl-C, or
+a caller's timeout shorter than 5 minutes) is safe too: once the command is
+gone, af sends nothing.
 
 If --create made the session but could not confirm its start, the command still
 exits 0: the JSON carries a warning, the status stays could-not-confirm, and

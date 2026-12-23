@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"time"
@@ -85,6 +86,10 @@ const (
 	unreachableSendAwaitingNote = "the session's host stopped answering right after this prompt was sent; " +
 		"af settles whether it arrived once the host reconnects. Do not resend it yet"
 )
+
+// errAwaitingMarkerOwed registers the marker's checkpoint with the settlement
+// retry (recordSettlementWrite takes a failed write's error).
+var errAwaitingMarkerOwed = errors.New("the awaiting-reconnect marker is owed to the settlement retry")
 
 // awaitingReconnect reports whether a delivery note is the awaiting marker.
 func awaitingReconnect(note string) bool {
@@ -174,10 +179,11 @@ func (m *Manager) wakeAfterUnprovenSend(repoID string, instance *session.Instanc
 			m.armUnreachableSend(repoID, instance, watch, attemptedAt, sendErr == nil, dispatchID)
 			// The durable marker, so a restart before the reconnect re-arms
 			// this settlement and nothing else (#8560).
+			// It is owed to the poll's settlement retry rather than written
+			// here: this goroutine holds no op fence, and the retry writes
+			// only under it, never over an operation in flight.
 			if instance.NoteRecordedPromptUnproven(attemptedAt, unreachableSendAwaitingNote) {
-				if err := m.persistSettlement(repoID, daemonInstanceKey(repoID, instance.Title), instance); err != nil {
-					m.warn().Printf("prompt to %q: %v", instance.Title, err)
-				}
+				m.recordSettlementWrite(repoID, daemonInstanceKey(repoID, instance.Title), instance, errAwaitingMarkerOwed)
 			}
 			m.info().Printf("prompt to %q: delivery is unproven and its agent-server does not answer; trying to wake its host now (#8417)", instance.Title)
 		}
@@ -408,22 +414,37 @@ func (e *unreachableSend) observe(agent string, obs session.Observation, capture
 // A caller's send refused at the dial is held for the reconnect (#8669).
 //
 // Nothing was sent, so sending again is safe, and the send has already started
-// the host's wake (wakeAfterUnprovenSend). Rather than fail at once — an agent
-// that sends to another agent rarely reads the exit code — the send waits for
+// the host's wake (wakeAfterUnprovenSend). Rather than fail at once (an agent
+// that sends to another agent rarely reads the exit code), the send waits for
 // the agent-server to answer again and is then attempted once more, inside the
 // caller's deadline: the CLI's daemon request allows resume_cmd's budget plus a
-// minute (apiclient resumeAwareFloor), and the hold plus one send fits under
-// it. Each attempt is a whole send: it resolves the session again by its id,
-// re-runs every liveness and teardown check, and refuses a row parked at a
-// usage limit while it waited. Any attempt that reached a connection ends the
-// hold with that attempt's own verdict, so a send that may have arrived is
-// never sent twice.
+// minute (apiclient resumeAwareFloor). Each attempt is a whole send: it
+// resolves the session again by its id, re-runs every liveness and teardown
+// check, and refuses a row parked at a usage limit while it waited. Any attempt
+// that reached a connection ends the hold with that attempt's own verdict, so a
+// send that may have arrived is never sent twice.
+//
+// The hold lives exactly as long as its caller. Only a caller whose going away
+// af can see is held (its request context ends when the client disconnects);
+// the moment it ends, the hold sends nothing, and that is checked again under
+// the session's op lock right before the attempt. A held prompt can therefore
+// never arrive after the caller gave up and perhaps sent it again. A
+// disconnect after the attempt began is the attempt's own verdict, as for any
+// send. Internal callers (task runs, mail nudges) are never held: they retry
+// a send that provably sent nothing on their own schedule.
 var (
 	// refusedSendHold covers a resume_cmd wake and reconnect: about 80s in
-	// #8669's report.
+	// #8669's report. A held attempt never runs resume_cmd itself (a paused
+	// row keeps holding), so the hold plus one send's transport budget stays
+	// under the client's floor.
 	refusedSendHold = 5 * time.Minute
 	refusedSendPoll = 2 * time.Second
 )
+
+// errHeldNotYet is the held attempt's guard deferring to the next poll: the
+// row is paused or mid-transition, and waking it here could run resume_cmd
+// past the caller's deadline.
+var errHeldNotYet = errors.New("the held send's session is pausing or paused")
 
 // refusedSendError is a send refused at the dial: nothing was sent. It names
 // the session it reached, so a held send lands there or nowhere.
@@ -437,50 +458,83 @@ func (e *refusedSendError) Error() string {
 }
 func (e *refusedSendError) Unwrap() error { return e.err }
 
+// sendPromptHeld is sendPromptGuarded for a caller whose request ends with
+// ctx: a send refused at the dial is held for the reconnect while ctx lives. A
+// context that can never end (net/rpc carries none) is not held.
+func (m *Manager) sendPromptHeld(ctx context.Context, req SendPromptRequest, guard func(*session.Instance, string) error) (session.PromptDeliveryStatus, error) {
+	status, err := m.sendPromptGuarded(req, guard)
+	var refused *refusedSendError
+	if req.TaskOrigin || ctx.Done() == nil || !errors.As(err, &refused) {
+		return status, err
+	}
+	return m.holdRefusedSend(ctx, req, guard, refused)
+}
+
 // holdRefusedSend waits for the refused send's agent-server to answer, then
-// sends again, until refusedSendHold passes or the daemon stops admitting work.
-func (m *Manager) holdRefusedSend(req SendPromptRequest, guard func(*session.Instance, string) error, refused *refusedSendError) (session.PromptDeliveryStatus, error) {
+// sends again, until refusedSendHold passes, the caller goes away, or the
+// daemon stops admitting work.
+func (m *Manager) holdRefusedSend(ctx context.Context, req SendPromptRequest, guard func(*session.Instance, string) error, refused *refusedSendError) (session.PromptDeliveryStatus, error) {
 	m.info().Printf("prompt to %q: nothing was sent; holding it up to %s for its host to reconnect (#8669)", refused.title, refusedSendHold)
 	if refused.id != "" {
 		req.ID = refused.id
 	}
 	held := func(inst *session.Instance, repoID string) error {
-		if inst.GetLiveness() == session.LiveLimitReached {
+		switch {
+		case ctx.Err() != nil:
+			return ctx.Err() // the caller is gone: send nothing
+		case inst.IsPaused() || inst.PauseTransitioning():
+			return errHeldNotYet
+		case inst.GetLiveness() == session.LiveLimitReached:
 			return fmt.Errorf("target session %q reached a usage limit while the prompt waited for its host", inst.Title)
-		}
-		if guard != nil {
+		case guard != nil:
 			return guard(inst, repoID)
 		}
 		return nil
 	}
 	reason := fmt.Sprintf("its host did not reconnect within %s", refusedSendHold)
-	for deadline := time.Now().Add(refusedSendHold); time.Now().Before(deadline); {
-		time.Sleep(refusedSendPoll)
+	timer := time.NewTimer(refusedSendHold)
+	defer timer.Stop()
+	tick := time.NewTicker(refusedSendPoll)
+	defer tick.Stop()
+hold:
+	for {
+		select {
+		case <-ctx.Done():
+			reason = "the caller stopped waiting"
+			break hold
+		case <-timer.C:
+			break hold
+		case <-tick.C:
+		}
 		if m.lifecycle != nil && m.lifecycle.mutationAdmissionError() != nil {
 			reason = "the daemon is stopping"
-			break
+			break hold
 		}
 		if !m.heldSendTargetAnswers(req) {
 			continue
 		}
-		status, err := m.sendPromptOnce(req, held)
-		if !errors.As(err, new(*refusedSendError)) {
-			return status, err
+		status, err := m.sendPromptGuarded(req, held)
+		switch {
+		case errors.Is(err, errHeldNotYet), errors.As(err, new(*refusedSendError)):
+			continue
+		case ctx.Err() != nil && errors.Is(err, ctx.Err()):
+			reason = "the caller stopped waiting"
+			break hold
 		}
+		return status, err
 	}
 	return session.PromptNotDelivered, notAttempted(fmt.Errorf(
 		"target session %q: %s; %s, nothing was sent, so sending it again is safe", refused.title, reason, notDeliveredMarker))
 }
 
 // heldSendTargetAnswers reports whether a held send should be attempted now:
-// its agent-server answers, or the session is in a state the send itself
-// refuses or wakes.
+// its agent-server answers, or the send itself refuses the row for what it is.
 func (m *Manager) heldSendTargetAnswers(req SendPromptRequest) bool {
 	inst, _, _, _, _, err := m.resolveActionSession(req.ID, req.Title, req.RepoID)
-	if err != nil || inst == nil || inst.IsPaused() {
+	if err != nil || inst == nil {
 		return true
 	}
-	if inst.PauseTransitioning() {
+	if inst.IsPaused() || inst.PauseTransitioning() {
 		return false // the wake owns the row
 	}
 	switch aliveWithin(inst.AgentServer(), unreachableSendProbeTimeout) {

@@ -509,21 +509,8 @@ func (m *Manager) SendPromptWithStatus(req SendPromptRequest) (session.PromptDel
 // reach and may refuse it; a sandbox-created task uses it to pin the delivery to
 // the session it authorized (#5571 W3.5). It is an argument, not a request
 // field: the request is wire data and stays comparable.
-//
-// A caller's send refused at the dial is held for its host's reconnect
-// (holdRefusedSend, #8669). Task deliveries are not: they retry a send that
-// provably sent nothing on their own.
+// A caller's send refused at the dial is held through sendPromptHeld (#8669).
 func (m *Manager) sendPromptGuarded(req SendPromptRequest, guard func(inst *session.Instance, repoID string) error) (session.PromptDeliveryStatus, error) {
-	status, err := m.sendPromptOnce(req, guard)
-	var refused *refusedSendError
-	if req.TaskOrigin || !errors.As(err, &refused) {
-		return status, err
-	}
-	return m.holdRefusedSend(req, guard, refused)
-}
-
-// sendPromptOnce is one attempt of sendPromptGuarded.
-func (m *Manager) sendPromptOnce(req SendPromptRequest, guard func(inst *session.Instance, repoID string) error) (session.PromptDeliveryStatus, error) {
 	if req.Prompt == "" {
 		return session.PromptCouldNotConfirm, fmt.Errorf("prompt is required")
 	}

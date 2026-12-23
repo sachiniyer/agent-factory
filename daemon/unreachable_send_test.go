@@ -398,6 +398,9 @@ func TestRestartDuringTheOutageReArmsFromTheMarker(t *testing.T) {
 	fx.m.backgroundMutationWG.Wait()
 	require.True(t, fx.unreachableSendArmed(inst))
 	require.True(t, awaitingReconnect(inst.LastPromptDeliveryNote()), "arming writes the durable marker")
+	// Owed to the settlement retry, which writes under the session's op fence
+	// (Codex on #8677), and stored by the poll's next flush.
+	fx.m.FlushOwedSettlements()
 	raw, err := config.LoadRepoInstances(fx.repoID)
 	require.NoError(t, err)
 	assert.Contains(t, string(raw), "Do not resend it yet", "and stores it")
