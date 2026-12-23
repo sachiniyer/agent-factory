@@ -231,6 +231,44 @@ af tasks add --name "gh-issues" --watch-cmd "./watch-issues.sh" \
   - **Committed auto-create (not replayed)**: when a delivery's auto-create commits durable state but cannot confirm its startup outcome (the "unsure" session [What happens to a run's session](#what-happens-to-a-runs-session) keeps for inspection), it is logged with a warning instead of being queued for replay — replaying it could create a second session or paste the prompt twice. Inspect the target session the warning names rather than waiting for a replay.
   - **Disabled vs deleted**: a disabled task keeps its backlog and replays it on re-enable; a deleted task's queue is removed.
 
+### Restarts run the command again
+
+af starts every enabled watch command again on every daemon start, including
+after `af upgrade` and crash recovery, and including one that had stopped or
+errored. The new run starts from nothing, and af
+does not drop lines that look like ones it delivered before, because it can't
+tell a repeated line from a repeated event. A command that prints current state
+when it starts ("the open PRs", `tail -n 1`, a poller's first pass) therefore
+delivers that state again on each restart. Print only new events, and keep your
+own cursor so a restart resumes where the last run stopped.
+
+The command stops when the daemon stops, so nothing runs while af is down. On a
+clean stop, af still delivers the lines already written to the pipe. If the
+daemon dies abruptly, lines it had not read yet are lost. Events that happen
+while af is down are picked up by the next run, from its cursor.
+
+This command prints each new line of `app.log` once, across restarts:
+
+```bash
+log=app.log; cur="${XDG_STATE_HOME:-$HOME/.local/state}/af-watch-$AF_TASK_ID"
+mkdir -p "$(dirname "$cur")"
+[ -f "$cur" ] || echo $(($(wc -l < "$log"))) > "$cur"  # first run: start at the end
+while :; do
+  n=$(cat "$cur"); total=$(($(wc -l < "$log")))
+  [ "$total" -lt "$n" ] && n=0                         # truncated or rotated
+  if [ "$total" -gt "$n" ]; then
+    sed -n "$((n + 1)),${total}p" "$log" || exit 1     # af's end is gone: keep the cursor
+  fi
+  echo "$total" > "$cur"                               # saved only after printing
+  sleep 10
+done
+```
+
+The cursor is saved only after the lines are printed, so a crash between the two
+can repeat a line but never skips one. A cursor that counts lines can't see a
+rotation, though: lines rotated away between two checks are skipped.
+`examples/tasks/gh-issue-poll.sh` applies the same idea to the GitHub API.
+
 ### Re-arming a stopped watcher
 
 Both terminal states — `stopped` (exit 0) and `errored` (crash-loop breaker) — are **durable**. Exactly these re-arm one:
