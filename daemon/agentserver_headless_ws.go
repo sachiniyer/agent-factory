@@ -95,10 +95,12 @@ func (hs *headlessServer) eventsHandler(w http.ResponseWriter, r *http.Request) 
 
 // WorkspaceFacts measures this server's workspace for the daemon's kill
 // confirmation (#5571 W8.2). Read-only: git status/rev-list/for-each-ref/reflog.
-func (hs *headlessServer) WorkspaceFacts(_ struct{}, resp *session.WorkspaceFacts) error {
+// A request that asks for nothing more gets exactly the answer it always got;
+// include_ignored adds the ignored list a move back to local checks (#8656).
+func (hs *headlessServer) WorkspaceFacts(req session.WorkspaceFactsRequest, resp *session.WorkspaceFacts) error {
 	if hs.inst == nil {
 		return fmt.Errorf("this agent-server has no workspace")
 	}
-	*resp = session.MeasureWorkspaceAt(hs.inst.GetWorktreePath(), hs.inst.Path)
+	*resp = session.MeasureWorkspaceFor(hs.inst.GetWorktreePath(), hs.inst.Path, req)
 	return nil
 }

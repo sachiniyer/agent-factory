@@ -40,8 +40,13 @@ type WorkspaceFacts struct {
 	ExtraBranches int `json:"extra_branches"`
 	// Stashes counts stash entries.
 	Stashes int `json:"stashes"`
+	// Ignored lists the ignored, untracked paths a move would lose, a wholly
+	// ignored directory as one entry ending in "/" (#8656). Measured only when
+	// the request asks (WorkspaceFactsRequest.IncludeIgnored).
+	Ignored []string `json:"ignored,omitempty"`
 	// Unverified names each measurement that could not be taken ("dirty_files",
-	// "unpushed_commits", "extra_branches", "stashes"). Empty when all succeeded.
+	// "unpushed_commits", "extra_branches", "stashes", "ignored"). Empty when all
+	// succeeded.
 	Unverified []string `json:"unverified,omitempty"`
 }
 

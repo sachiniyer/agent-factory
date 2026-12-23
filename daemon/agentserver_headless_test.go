@@ -477,7 +477,7 @@ func (r *killOnlyServer) Kill(bool) error { r.killed++; return nil }
 func TestHeadlessWorkspaceFactsMissingWorkspace(t *testing.T) {
 	hs := &headlessServer{inst: &session.Instance{Path: filepath.Join(t.TempDir(), "gone")}}
 	var facts session.WorkspaceFacts
-	if err := hs.WorkspaceFacts(struct{}{}, &facts); err != nil {
+	if err := hs.WorkspaceFacts(session.WorkspaceFactsRequest{}, &facts); err != nil {
 		t.Fatal(err)
 	}
 	if facts.Exists {
@@ -505,7 +505,7 @@ func TestHeadlessWorkspaceFactsMeasuresLinkedWorktree(t *testing.T) {
 	}
 	hs := &headlessServer{inst: inst}
 	var facts session.WorkspaceFacts
-	if err := hs.WorkspaceFacts(struct{}{}, &facts); err != nil {
+	if err := hs.WorkspaceFacts(session.WorkspaceFactsRequest{}, &facts); err != nil {
 		t.Fatal(err)
 	}
 	// A fresh repo has no upstream, so the unpushed count is honestly unverified;

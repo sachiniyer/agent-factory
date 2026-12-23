@@ -248,7 +248,7 @@ func sourceUnchanged(ctx context.Context, worktree string, snap *Snapshot) error
 	changed := func(what string) error {
 		return fmt.Errorf("the local worktree changed after the snapshot (%s), so the move was rolled back; move again once it is quiet", what)
 	}
-	if head, err := git(ctx, worktree, nil, "symbolic-ref", "-q", "HEAD"); err != nil || head != "refs/heads/"+snap.Branch {
+	if refuseOffBranch(ctx, worktree, snap.Branch) != nil {
 		return changed(fmt.Sprintf("%s is no longer checked out", snap.Branch))
 	}
 	if tip, err := git(ctx, worktree, nil, "rev-parse", "--verify", "--quiet", "refs/heads/"+snap.Branch+"^{commit}"); err != nil || tip != snap.Head {
