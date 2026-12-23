@@ -199,6 +199,13 @@ const unfiledRecordedClaudeReason = "its store holds no transcript for it " +
 const blindResumeUnverifiedReason = "its transcript store could not be listed"
 const blindUnnameableResumeReason = "its transcript store could not be named"
 
+// newerUnattributedClaudeReason is why a resume of the recorded id in a
+// directory af does not own is unverified: Claude has no follow, so a
+// conversation the pane moved to is never recorded, and there a newer one may
+// equally be a sibling's (#8670). A clause, as the reasons above are.
+const newerUnattributedClaudeReason = "a newer Claude conversation in its working directory may be the one its pane was last in, " +
+	"and af cannot tell whether it is this session's or another process's in that shared directory"
+
 // recordedClaudeVerdict is judgeRecordedClaude's answer about launching a
 // recorded Claude id.
 type recordedClaudeVerdict int
