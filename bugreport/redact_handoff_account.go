@@ -1,6 +1,9 @@
 package bugreport
 
-import "github.com/sachiniyer/agent-factory/session"
+import (
+	"github.com/sachiniyer/agent-factory/session"
+	"github.com/sachiniyer/agent-factory/session/tmux"
+)
 
 // clearConversationIDs clears every provider conversation id a recorded
 // conversation holds: its own, and the thread an operator repair's stamp
@@ -54,4 +57,25 @@ func redactAccountSwapMission(pending *session.AccountSwapData) {
 	if pending.CarryFallback != "" {
 		pending.CarryFallback = redactedMarker
 	}
+}
+
+// redactRequireCarryOrigin redacts the origin a require_carry swap returns to
+// (#6776). It holds the same facts as its neighbours and takes their trade:
+// the account label is marked like From, the namespace kept only when it is an
+// agent af writes, and the conversation's resumable ids cleared as
+// AgentConversation's are. It redacts a copy, so the caller's record is
+// untouched. The JSON fallback drops pending_account_swap wholesale.
+func redactRequireCarryOrigin(pending *session.AccountSwapData) {
+	if pending.RequireCarry == nil {
+		return
+	}
+	redacted := *pending.RequireCarry
+	if redacted.Account != "" {
+		redacted.Account = redactedMarker
+	}
+	if agent := redacted.AccountAgent; agent != "" && !tmux.IsSupportedProgram(agent) {
+		redacted.AccountAgent = redactedMarker
+	}
+	clearConversationIDs(&redacted.Conversation)
+	pending.RequireCarry = &redacted
 }

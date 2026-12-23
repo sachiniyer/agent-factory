@@ -44,26 +44,29 @@ func orphanTurnUnestablished(format string, args ...any) OrphanTurnCheck {
 	return OrphanTurnCheck{State: OrphanTurnUnestablished, Reason: fmt.Sprintf(format, args...)}
 }
 
-// AccountSwapOrphanTurn reports whether another process still holds the
-// writer lock of the conversation the recorded account-swap plan carries. Call
-// it after the outgoing agent is torn down and before
-// CarryAccountSwapConversation: af's own pane is gone by then, so a held lock
-// is a turn running outside it.
-func (i *Instance) AccountSwapOrphanTurn() OrphanTurnCheck {
-	i.mu.RLock()
-	plan := i.accountSwapLaunch
-	var carry *conversationCarry
-	if plan != nil {
-		carry = plan.carry
+// orphanTurnRefusal is require_carry's orphan-turn guard (#6776, amendment
+// after #6774): before a Codex conversation is carried, af proves that no
+// other process still writes the thread under the outgoing home. A turn that
+// runs in Codex's per-home shared daemon outlives af's pane, so carrying it
+// would leave two writers of one conversation. When the writer lock is held,
+// or af cannot tell, the move is refused (*CarryRequiredError), nothing is
+// copied, and the caller sends the session back to its own account and
+// conversation. Only a plan made under require_carry is guarded: the limit
+// watcher's swaps keep carrying as before. A Claude carry needs no guard: its
+// turn runs inside the pane's process tree, which teardown has stopped.
+func orphanTurnRefusal(plan *accountSwapLaunchPlan) error {
+	carry := plan.carry
+	if !plan.requireCarry || carry == nil || carry.committed || carry.agent != tmux.ProgramCodex {
+		return nil
 	}
-	i.mu.RUnlock()
-	if carry == nil {
-		return orphanTurnUnestablished("no conversation is carried")
+	switch check := probeCodexWriterLock(carry.srcHome, carry.id); check.State {
+	case OrphanTurnFree:
+		return nil
+	case OrphanTurnHeld:
+		return &CarryRequiredError{Reason: "a turn is still running on it outside af's pane (" + check.Reason + ")"}
+	default:
+		return &CarryRequiredError{Reason: "af could not establish that nothing else is still writing it (" + check.Reason + ")"}
 	}
-	if carry.agent != tmux.ProgramCodex {
-		return orphanTurnUnestablished("%s keeps no writer lock", carry.agent)
-	}
-	return probeCodexWriterLock(carry.srcHome, carry.id)
 }
 
 // probeCodexWriterLock asks whether any process holds the writer lock of

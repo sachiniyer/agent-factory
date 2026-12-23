@@ -80,6 +80,14 @@ type AccountSwapData struct {
 	// to be launched again gives up on the resume rather than retrying it
 	// forever: the new account may be unable to run it.
 	CarriedLaunchStarted bool `json:"carried_launch_started,omitempty"`
+	// RequireCarry marks a swap made under require_carry (#6776) and records
+	// the identity and conversation it left. Every path after the checkpoint
+	// that would start the replacement on a fresh conversation — a copy that
+	// can no longer land, a carried launch that died — returns the session to
+	// this origin instead (RevertRequiredCarry). Durable, so a daemon restart
+	// honours it. Nil on every other swap and on records older than the
+	// field, which keep the stated fresh start.
+	RequireCarry *AccountSwapOrigin `json:"require_carry,omitempty"`
 	// LaunchedConversationID binds the replacement's started-panes proof to
 	// the id the panes started on: markAccountSwapReplacementPanesStarted
 	// stamps ConversationID there when they spawn (CarriedConversationID for

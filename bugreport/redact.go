@@ -514,6 +514,7 @@ func (r *redactor) redactInstanceData(d *session.InstanceData) {
 		if d.PendingAccountSwap.CarrySourceAccount != "" {
 			d.PendingAccountSwap.CarrySourceAccount = redactedMarker
 		}
+		redactRequireCarryOrigin(d.PendingAccountSwap)
 		// The same provider conversation id AgentConversation.ID is cleared for,
 		// and cleared the same way rather than marked: it is a resumable handle,
 		// so its VALUE is the sensitive part and its presence is not worth

@@ -516,7 +516,7 @@ func (m *Manager) commitNewAccountSwapIdentity(
 		// the checkpoint, so the pending record only ever claims a conversation
 		// the new account already holds (#4367). A failed copy re-plans a
 		// stated fresh start; only an unplannable fallback is an error here.
-		err = instance.CarryAccountSwapConversation()
+		err = restoreOriginBeforeCheckpoint(instance, scheduled, instance.CarryAccountSwapConversation())
 	}
 	if err != nil {
 		if errors.Is(err, session.ErrAccountSwapAgentTeardownBlind) {
@@ -606,7 +606,7 @@ func (m *Manager) commitNewAccountSwapIdentity(
 // revalidateGoneAccountSwap re-plans a committed replacement whose runtime is
 // gone. If it had already been launched on a carried conversation, the new
 // account may be unable to run that resume, so this launch starts fresh and
-// its notice says why (#4367).
+// its notice says why (#4367) — unless the swap requires carry (#6776).
 func revalidateGoneAccountSwap(instance *session.Instance, to string) error {
 	if err := instance.AbandonCarriedConversationAfterFailedLaunch(to); err != nil {
 		return err

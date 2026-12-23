@@ -129,8 +129,10 @@ var verbatimInstanceFields = map[string]string{
 	"ModelChange.Before": "model identifier reported by the agent, not user text",
 	"ModelChange.After":  "model identifier reported by the agent, not user text",
 
-	"AgentConversation.Agent":       "agent enum name; the resumable ID beside it is cleared",
-	"AgentConversation.CaptureKind": "bounded capture-kind enum",
+	"AgentConversation.Agent":                                  "agent enum name; the resumable ID beside it is cleared",
+	"AgentConversation.CaptureKind":                            "bounded capture-kind enum",
+	"PendingAccountSwap.RequireCarry.Conversation.Agent":       "agent enum name; the resumable ID beside it is cleared",
+	"PendingAccountSwap.RequireCarry.Conversation.CaptureKind": "bounded capture-kind enum",
 
 	"AccountLimitObservations[].Agent": "agent enum name (tmux.SupportedPrograms); the account label beside it is redacted",
 	"LastLimitWall.Agent":              "agent enum name (tmux.SupportedPrograms); the account label beside it is redacted",

@@ -298,6 +298,10 @@ func (m *Manager) resumeFromLimitLockedOutcome(repoID, key string, instance *ses
 	}()
 
 	forceRespawn := false
+	// carryReverted is set when a swap that requires carry went back to its
+	// own account and conversation (#6776): the respawn below relaunches that
+	// conversation there and re-parks the wall, then the resume reports it.
+	var carryReverted error
 	configFenceHeld := false
 	accountLimitFenceHeld := false
 	releaseAccountSwapFences := func() {
@@ -435,7 +439,9 @@ func (m *Manager) resumeFromLimitLockedOutcome(repoID, key string, instance *ses
 			}
 		}
 		if swapErr != nil {
-			if !fallbackEligible || !fallBackFromUncommittedAccountSwap(requestedTitle, accountSwap, swapErr) {
+			if errors.As(swapErr, new(*carryRevertedError)) {
+				carryReverted, forceRespawn = swapErr, true
+			} else if !fallbackEligible || !fallBackFromUncommittedAccountSwap(requestedTitle, accountSwap, swapErr) {
 				return resumeNotPerformed, conversation, swapErr
 			}
 			accountSwap = nil
@@ -520,7 +526,16 @@ func (m *Manager) resumeFromLimitLockedOutcome(repoID, key string, instance *ses
 				// to a stated fresh start inside the revalidation; answer
 				// with the record as it now stands (#6768).
 				conversation = instance.PendingAccountSwapConversation()
-				if revalidateErr != nil {
+				if errors.As(revalidateErr, new(*session.CarriedConversationGrewError)) {
+					// Charged in resumeGrownCarry, so the deferred settle must not charge again.
+					goneProven = false
+					revalidateErr = m.resumeGrownCarry(repoID, key, requestedTitle, instance, accountSwap, revalidateErr)
+				}
+				if reverted, err := m.revertRequiredCarry(repoID, key, instance, revalidateErr); err != nil {
+					return resumeNotPerformed, conversation, err
+				} else if reverted {
+					carryReverted, accountSwap = &carryRevertedError{err: revalidateErr}, nil
+				} else if revalidateErr != nil {
 					return resumeNotPerformed, conversation, revalidateErr
 				}
 			}
@@ -555,7 +570,7 @@ func (m *Manager) resumeFromLimitLockedOutcome(repoID, key string, instance *ses
 		// sibling still produces an untouched refusal; the scheduler TryLocks so
 		// a contended repo is a skipped pass, not a stall.
 		var releaseAdmission func()
-		if operatorInitiated {
+		if operatorInitiated || carryReverted != nil {
 			lock, admissionErr := m.lockLocalWorktreeAdmissionWithin(repoID, requestedTitle, "resume", instance)
 			if admissionErr != nil {
 				return resumeNotPerformed, conversation, admissionErr
@@ -611,6 +626,16 @@ func (m *Manager) resumeFromLimitLockedOutcome(repoID, key string, instance *ses
 			// the launched plan's, read after it.
 			accountConversationCapture, rerr = instance.RespawnForAccountSwapWithLiveBoundary(beforeLive)
 			conversation = instance.PendingAccountSwapConversation()
+			reverted, err := m.revertRequiredCarry(repoID, key, instance, rerr)
+			if reverted {
+				carryReverted, accountSwap = &carryRevertedError{err: rerr}, nil
+			}
+			if err != nil {
+				rerr = err
+			} else if reverted {
+				conversation = instance.ResumeConversationOutcome()
+				rerr = instance.RespawnWithLiveBoundary(beforeLive)
+			}
 		} else if instance.Capabilities().Workspace == session.WorkspaceRemote {
 			// A sandbox's relaunch-vs-re-provision decision is made inside the
 			// respawn, and the in-place relaunch reports its own resume verdict
@@ -748,6 +773,11 @@ func (m *Manager) resumeFromLimitLockedOutcome(repoID, key string, instance *ses
 		// The agent kept the runtime it was already in — and so the
 		// conversation; only its prompt needed re-delivering.
 		conversation = session.HandoffConversation{Carried: true}
+	}
+	if carryReverted != nil {
+		// Relaunched on its own account and re-parked at its wall: nothing to
+		// deliver, and the move did not happen.
+		return resumeNotPerformed, conversation, fmt.Errorf("account swap for %q did not move: %w", requestedTitle, carryReverted)
 	}
 	if accountSwap != nil {
 		// The launch and readiness work above can demote a committed carry —
