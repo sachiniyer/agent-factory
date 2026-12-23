@@ -178,13 +178,17 @@ _expect_send_to_pane_verbatim() {
 # _expect_pane_heredoc_runs — the live half of #8635: a heredoc typed line by
 # line through af_send_to_pane must close and run. HEREDOC_8635 is computed by
 # the heredoc's body, so only the command's output can show it; before the fix
-# the pane sat at `>` with every later line swallowed as body text.
+# the pane sat at `>` with every later line swallowed as body text. It clears
+# the pane afterwards: the heredoc's own `>` rows would otherwise trip the
+# #2147 step's refute of a continuation prompt in this same shell.
 # shellcheck disable=SC2317,SC2016
 _expect_pane_heredoc_runs() {
     af_send_to_pane "cat <<'EOF' | bash" || return 1
     af_send_to_pane 'echo HEREDOC_$((8000+635))' || return 1
     af_send_to_pane 'EOF' || return 1
-    af_wait_for 'HEREDOC_8635([^0-9]|$)' 10 'heredoc closed and ran (#8635)'
+    af_wait_for 'HEREDOC_8635([^0-9]|$)' 10 'heredoc closed and ran (#8635)' || return 1
+    af_send_to_pane clear || return 1
+    af_wait_gone 'HEREDOC_8635' 10 'pane cleared after the heredoc'
 }
 
 # _expect_close_tab_over_pending_consent — the live half of #8636. At 14 rows
