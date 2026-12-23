@@ -31,7 +31,8 @@ const (
 	// destination exists.
 	PhaseStopping Phase = "stopping"
 	// PhaseProvisioning: a destination may exist, identified by the cleanup
-	// identity recorded with this phase; its agent has not been started.
+	// identity recorded with this phase before anything is made (none recorded:
+	// nothing was made); its agent has not been started.
 	PhaseProvisioning Phase = "provisioning"
 	// PhaseStarting: the destination is verified and its agent may be running;
 	// the move has not committed.
