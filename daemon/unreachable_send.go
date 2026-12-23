@@ -480,10 +480,16 @@ func (m *Manager) holdRefusedSend(ctx context.Context, req SendPromptRequest, gu
 	if refused.id != "" {
 		req.ID = refused.id
 	}
+	// The deadline rides the caller's context, so the guard's check under the
+	// op lock enforces it too: an attempt that waited for the lock past the
+	// hold sends nothing.
+	caller := ctx
+	ctx, cancel := context.WithTimeout(ctx, refusedSendHold)
+	defer cancel()
 	held := func(inst *session.Instance, repoID string) error {
 		switch {
 		case ctx.Err() != nil:
-			return ctx.Err() // the caller is gone: send nothing
+			return ctx.Err() // the caller is gone or the hold is over: send nothing
 		case inst.IsPaused() || inst.PauseTransitioning():
 			return errHeldNotYet
 		case inst.GetLiveness() == session.LiveLimitReached:
@@ -493,18 +499,13 @@ func (m *Manager) holdRefusedSend(ctx context.Context, req SendPromptRequest, gu
 		}
 		return nil
 	}
-	reason := fmt.Sprintf("its host did not reconnect within %s", refusedSendHold)
-	timer := time.NewTimer(refusedSendHold)
-	defer timer.Stop()
+	reason := ""
 	tick := time.NewTicker(refusedSendPoll)
 	defer tick.Stop()
 hold:
 	for {
 		select {
 		case <-ctx.Done():
-			reason = "the caller stopped waiting"
-			break hold
-		case <-timer.C:
 			break hold
 		case <-tick.C:
 		}
@@ -520,10 +521,16 @@ hold:
 		case errors.Is(err, errHeldNotYet), errors.As(err, new(*refusedSendError)):
 			continue
 		case ctx.Err() != nil && errors.Is(err, ctx.Err()):
-			reason = "the caller stopped waiting"
 			break hold
 		}
 		return status, err
+	}
+	switch {
+	case reason != "":
+	case caller.Err() != nil:
+		reason = "the caller stopped waiting"
+	default:
+		reason = fmt.Sprintf("its host did not reconnect within %s", refusedSendHold)
 	}
 	return session.PromptNotDelivered, notAttempted(fmt.Errorf(
 		"target session %q: %s; %s, nothing was sent, so sending it again is safe", refused.title, reason, notDeliveredMarker))
