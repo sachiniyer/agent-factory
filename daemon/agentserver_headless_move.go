@@ -28,3 +28,18 @@ func (hs *headlessServer) MoveSnapshot(ctx context.Context, req session.MoveSnap
 	*resp = r
 	return nil
 }
+
+// MoveStop stops the agent for a move back to local and keeps this server up
+// (session.localAgentServer.StopAgentForMove); POST /v1/agent/stop is the
+// archive's stop, after which the process exits.
+func (hs *headlessServer) MoveStop(_ struct{}, resp *agentOKResponse) error {
+	stopper, ok := hs.as.(session.MoveAgentStopper)
+	if !ok {
+		return fmt.Errorf("this agent-server cannot stop its agent for a move")
+	}
+	if err := stopper.StopAgentForMove(); err != nil {
+		return err
+	}
+	resp.OK = true
+	return nil
+}
