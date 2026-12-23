@@ -878,8 +878,8 @@ upgraded, or the quota came back early): then the wall has ended and the banner
 stays leftover. When af cannot read that transcript, it parks on the date. A
 dated banner whose date has passed stays leftover. A time-only
 (*"resets 5am"*), weekday or relative banner never counts by itself, because its
-reset is read against the current clock and would move forward a day each time
-it was re-read.
+reset is read against the current clock: only a calendar date is the banner's
+own fact.
 
 ## The usage report
 
@@ -1119,10 +1119,11 @@ tried to carry the conversation and why it could not, when:
   than the carried one or that the carried one does not extend (af's log names
   the file; move it aside before the next swap);
 - the conversation af recorded is no longer the newest one in this worktree,
-  because a new one was started with a Claude `/clear`, or the session moved
-  to a thread af didn't see, whether a new one from a Codex `/new` or an older
-  one it resumed (af follows a Codex session to a thread it starts with `/new`
-  or resumes with `/resume`, so the swap carries the thread it followed). This
+  because the session moved to a conversation af didn't see, whether a new one
+  from a Claude `/clear` or a Codex `/new`, or an older one it resumed (af
+  follows a Codex session to a thread it starts with `/new` or resumes with
+  `/resume`, and a Claude session to a `/clear` or `/resume` its `SessionStart`
+  hook reported, so the swap carries the thread it followed). This
   applies only in a worktree af created for the session: in your own checkout
   (`--here` or an adopted worktree) your own agent files
   conversations there too, so a newer one says nothing about the session and
