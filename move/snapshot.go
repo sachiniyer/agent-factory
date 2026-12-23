@@ -281,9 +281,6 @@ func refuseShallow(ctx context.Context, worktree string) error {
 	return nil
 }
 
-// CheckShallow is refuseShallow for callers outside a snapshot (the dry run).
-func CheckShallow(ctx context.Context, worktree string) error { return refuseShallow(ctx, worktree) }
-
 // clearHidingFlags clears assume-unchanged and skip-worktree on every index
 // entry whose file exists on disk, in the temporary index only. Those flags make
 // `git add -A` skip a modified file, so the snapshot would silently hold its old

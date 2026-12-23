@@ -98,7 +98,10 @@ var verbatimInstanceFields = map[string]string{
 	// verbatim — and WHEN the obligation was filed; no user text reaches it.
 	"PendingOnComplete.TaskID": "minted task id (#1892), the same value TaskID above already carries verbatim",
 
-	"BackendType":  "bounded backend discriminator (\"local\", \"remote\", \"\")",
+	"BackendType": "bounded backend discriminator (\"local\", \"remote\", \"\")",
+	// A backend move in progress (#8656): where to, and how far it got.
+	"Move.To":      "bounded backend discriminator, the same values as BackendType",
+	"Move.Phase":   "bounded move.Phase enum, af-authored",
 	"CurrentAgent": "agent enum name (tmux.SupportedPrograms), not user text",
 	"LimitAgent":   "agent enum name (tmux.SupportedPrograms), constrained on live writes and persisted restore; the account label beside it is redacted",
 
