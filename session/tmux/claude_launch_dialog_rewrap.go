@@ -153,10 +153,12 @@ var (
 		claudeSquash(claudeLegacyInlinePairText),
 		claudeSquash(claudeLegacyInlineOrdinalPairText),
 	}
+	// claudeLaunchDialogFooters: claudeFolderTrustOptionsRead reads index 1
+	// as the legacy footer, so a new footer goes at the end (#8801).
 	claudeLaunchDialogFooters = []string{
 		claudeSquash(claudeFolderTrustFooter),
-		claudeSquash(claudeFolderTrustFooterLower),
 		claudeSquash(claudeLegacyTrustFooter),
+		claudeSquash(claudeFolderTrustFooterLower),
 	}
 	claudeLegacyTrustQuestionSquashed = claudeSquash(claudeLegacyTrustQuestion)
 	// The old MCP modal's question as it paints it: "Do you trust this new
