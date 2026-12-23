@@ -5,6 +5,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
+
 	"github.com/stretchr/testify/require"
 )
 
@@ -41,4 +43,47 @@ func TestContinueOriginBranch(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestUnreachableOriginHint is #5571 W2.12 (LG-20): a clone failure names what
+// in origin the remote host cannot reach — a path on the daemon's machine, a
+// loopback name, or a dotless host that may be a daemon-side ssh_config alias.
+func TestUnreachableOriginHint(t *testing.T) {
+	for _, tc := range []struct{ url, want string }{
+		{"/srv/repo", "is a path on the daemon's machine"},
+		{"file:///srv/repo.git", "is a path on the daemon's machine"},
+		{"../repo", "is a path on the daemon's machine"},
+		{"~/repo", "is a path on the daemon's machine"},
+		{"repo", "is a path on the daemon's machine"},
+		{"some/dir:with-colon", "is a path on the daemon's machine"},
+		{"work-gh:org/repo.git", `host "work-gh" has no domain`},
+		{"git@work-gh:org/repo.git", `host "work-gh" has no domain`},
+		{"ssh://git@buildbox:2222/org/repo.git", `host "buildbox" has no domain`},
+		{"ssh://localhost/srv/repo.git", `host "localhost" is a loopback name`},
+		{"http://127.0.0.1:3000/org/repo.git", `host "127.0.0.1" is a loopback name`},
+		{"ssh://[::1]/srv/repo.git", `host "::1" is a loopback name`},
+		{"https://github.com/org/repo.git", ""},
+		{"git@github.com:org/repo.git", ""},
+		{"ssh://git@git.example.com:2222/org/repo.git", ""},
+		{"ssh://[2001:db8::1]/repo.git", ""},
+	} {
+		got := unreachableOriginHint(tc.url)
+		if tc.want == "" {
+			assert.Empty(t, got, tc.url)
+		} else {
+			assert.Contains(t, got, tc.want, tc.url)
+		}
+	}
+}
+
+// TestCloneWorkspaceNamesUnreachableOrigin pins the hint on a real failed
+// clone: the error names the path origin as the daemon's and keeps git's own
+// output.
+func TestCloneWorkspaceNamesUnreachableOrigin(t *testing.T) {
+	missing := filepath.Join(t.TempDir(), "not-on-this-host")
+	w := &sandboxWorkspace{shell: localShell{}, SessionDir: t.TempDir(), spec: ProvisionSpec{CloneURL: missing}}
+	err := w.cloneWorkspace(time.Minute, time.Minute)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "is a path on the daemon's machine, which the remote host cannot read")
+	assert.Contains(t, err.Error(), "does not exist", "git's own diagnostic is kept")
 }

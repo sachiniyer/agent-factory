@@ -1072,6 +1072,14 @@ built-in, opinionated version of what a `hook` `launch_cmd` did by hand:
 2. It creates a fresh per-session directory under `~/.af-sessions` on the remote
    (or under the picked host's `workspace_root`, see [configuration.md](configuration.md))
    and clones the repo (from the repo's `origin` remote) into `workspace/` there.
+   The host clones `origin` itself, so the workspace sees what `origin` holds. It
+   does not see branches or commits that exist only in the daemon's checkout,
+   so push them first. The
+   origin URL must also resolve on the host. When the clone fails, the error says
+   which part could not be reached: an origin that is a path on the daemon's
+   machine (`/srv/repo`, `file://…`, `../repo`), a loopback host such as
+   `localhost`, or a host name without a domain, which may be an `ssh_config`
+   alias defined only on the daemon's machine (#5571 W2.12).
 3. It probes the remote's platform (`uname -s`/`uname -m`), picks an `af` binary
    the host can run — `sandbox.binary` if set, else the daemon's own binary on a
    matching platform, else the sha256-verified release artifact for the remote's

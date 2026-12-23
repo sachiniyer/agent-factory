@@ -280,6 +280,10 @@ func (w *sandboxWorkspace) cloneWorkspace(cloneTimeout, shortTimeout time.Durati
 	}
 	out, err := w.runCredentialedGit(cloneTimeout, clone)
 	if err != nil {
+		if hint := unreachableOriginHint(w.spec.CloneURL); hint != "" {
+			return fmt.Errorf("cloning %q on the remote failed: %s: %s: %w",
+				w.spec.CloneURL, hint, strings.TrimSpace(string(out)), err)
+		}
 		return fmt.Errorf("cloning %q on the remote failed (is git installed, and the URL reachable from the remote host?): %s: %w",
 			w.spec.CloneURL, strings.TrimSpace(string(out)), err)
 	}

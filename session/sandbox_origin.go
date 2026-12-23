@@ -44,3 +44,49 @@ func (w *sandboxWorkspace) continueOriginBranch(timeout time.Duration) {
 	}
 	w.continuedOriginBranch = strings.Contains(string(out), originBranchContinuedMarker)
 }
+
+// unreachableOriginHint names what a remote host cannot reach in the daemon
+// checkout's origin, for a clone that already failed (#5571 W2.12, LG-20). It
+// is added only after a real failure, so a path that also exists on the host
+// (a shared mount) or an alias the host also defines keeps working. "" when the
+// URL shows nothing the host is likely unable to resolve.
+func unreachableOriginHint(cloneURL string) string {
+	u := strings.TrimSpace(cloneURL)
+	pathHint := fmt.Sprintf("origin %q is a path on the daemon's machine, which the remote host cannot read; "+
+		"point origin at a URL the host can reach (https or ssh)", u)
+	host := ""
+	switch {
+	case strings.HasPrefix(u, "file://"), strings.HasPrefix(u, "/"), strings.HasPrefix(u, "."), strings.HasPrefix(u, "~"):
+		return pathHint
+	case strings.Contains(u, "://"):
+		rest := u[strings.Index(u, "://")+3:]
+		if i := strings.IndexByte(rest, '/'); i >= 0 {
+			rest = rest[:i]
+		}
+		host = rest
+	default:
+		// git's scp form, [user@]host:path, has a colon before any slash;
+		// anything else is a local path.
+		colon, slash := strings.IndexByte(u, ':'), strings.IndexByte(u, '/')
+		if colon < 0 || (slash >= 0 && slash < colon) {
+			return pathHint
+		}
+		host = u[:colon]
+	}
+	if i := strings.LastIndexByte(host, '@'); i >= 0 {
+		host = host[i+1:]
+	}
+	if end := strings.IndexByte(host, ']'); strings.HasPrefix(host, "[") && end > 0 {
+		host = host[1:end] // [IPv6]:port
+	} else if i := strings.IndexByte(host, ':'); i >= 0 {
+		host = host[:i] // host:port
+	}
+	switch {
+	case host == "localhost" || strings.HasPrefix(host, "127.") || host == "::1":
+		return fmt.Sprintf("origin's host %q is a loopback name: on the remote host it names that host, not the daemon's machine", host)
+	case host != "" && !strings.Contains(host, ".") && !strings.Contains(host, ":"):
+		return fmt.Sprintf("origin's host %q has no domain, so it may be an ssh_config alias on the daemon's machine; "+
+			"the remote host resolves it with its own ssh config — use the real host name in origin, or define the alias on the host", host)
+	}
+	return ""
+}
