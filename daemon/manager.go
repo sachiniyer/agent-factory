@@ -347,6 +347,11 @@ type Manager struct {
 	// second concurrent teardown, duplicate operations are rejected, and project
 	// deletion can see a restore claim before the row changes lifecycle state.
 	killsInFlight map[string]struct{}
+	// archiveCleanupClaims marks the killsInFlight entries an archive cleanup
+	// command holds (#6316): lifecycle operations refuse with a message naming
+	// it, while prune of that session is admitted under it. Guarded by m.mu and
+	// never persisted.
+	archiveCleanupClaims map[string]*archiveCleanupClaim
 	// dispatchIdleSince times each OPEN dispatch's current idle streak, keyed
 	// by dispatch id — the in-memory half of the "idle without done" notice
 	// clock (#8235 PR 4). Deliberately in-memory: a restart re-arms the 20m
@@ -587,10 +592,13 @@ type Manager struct {
 	// that began before a newer config apply cannot win the store with a
 	// stale answer — whoever computes under the lock sees the newest config.
 	handoffDiscoverMu sync.Mutex
-	// handoffMoveMu is the one-move-at-a-time rail (design R14): the live
-	// mover (slice 6) must hold it for the WHOLE move — swap, verification,
-	// recovery — and the tick must only ever TryLock, never Lock, so a busy
-	// mover skips the tick instead of queueing behind a minutes-long move.
+	// handoffMoveMu is the one-move-at-a-time rail (design R14). The tick
+	// takes it with TryLock and holds it for the WHOLE move — swap,
+	// verification, recovery — so a busy mover skips the next tick instead of
+	// queueing behind a minutes-long move. TryLock only, from inside the tick:
+	// code the tick reaches already runs under its hold and must never Lock
+	// it (sync.Mutex is not re-entrant, so that deadlocks the tick), and no
+	// other caller may Lock it either.
 	handoffMoveMu sync.Mutex
 	// sendReverifyRearmOnce runs the boot re-arm once on the first sweep: the
 	// watches are memory-only while their verdict rows are durable (#6590).

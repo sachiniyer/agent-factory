@@ -604,10 +604,10 @@ func remoteRecordedPIDKillScript(pidFile, recordedPID, afPath, tokenRef string) 
 }
 
 // remotePIDIdentityForceKillScript is the SIGKILL-only identity kill the
-// in-place agent-server upgrade uses (#5571 W1.4). The server it stops HAS
-// adopted its workspace, so the SIGTERM half of remotePIDIdentityKillBody —
-// which an agent-server answers by destroying that workspace — must never run:
-// the kill must be exactly what a crash is. Same prelude, same identity gates,
+// in-place agent-server upgrade uses (#5571 W1.4). The kill must be exactly
+// what a crash is, so the agent's tmux session survives for the relaunch; the
+// SIGTERM half of remotePIDIdentityKillBody would keep the workspace (#8737)
+// but stop the agent. Same prelude, same identity gates,
 // same refusal exits (75 unknown, 77/78 kill failures); only the grace period
 // and the post-SIGTERM re-probe are absent.
 func remotePIDIdentityForceKillScript(remotePID, afPath, tokenRef string) string {

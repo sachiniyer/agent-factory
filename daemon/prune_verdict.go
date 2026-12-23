@@ -27,8 +27,9 @@ func (m *Manager) pruneVerdict(repoID string, instance *session.Instance, cutoff
 	busyNow := func() (bool, int) {
 		m.mu.Lock()
 		defer m.mu.Unlock()
-		_, busy := m.killsInFlight[daemonInstanceKey(repoID, data.Title)]
-		return busy && !ownClaim, m.pendingConversationCaptures[instance]
+		key := daemonInstanceKey(repoID, data.Title)
+		_, busy := m.killsInFlight[key]
+		return busy && !ownClaim && m.archiveCleanupClaims[key] == nil, m.pendingConversationCaptures[instance]
 	}
 	if busy, captures := busyNow(); busy {
 		return skip("an operation is already in progress for this session")
