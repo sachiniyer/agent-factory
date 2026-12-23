@@ -372,24 +372,32 @@ func (s *Store) Checkpoint(sessionID string) (*Checkpoint, error) {
 		if err != nil {
 			return err
 		}
-		head, err := s.head()
+		cursor, unseen, err := s.advanceCursor(slug, sessionID, cursor)
 		if err != nil {
 			return err
 		}
-		edits, err := s.unseen(slug, sessionID, cursor, head, false)
-		if err != nil {
-			return err
-		}
-		if len(edits) == 0 {
-			if _, err := s.git(nil, "update-ref", cursorRefPrefix+sessionID, head); err != nil {
-				return err
-			}
-			cursor = head
-		}
-		res = &Checkpoint{Slug: slug, Commit: commit, Cursor: cursor, Unseen: len(edits)}
+		res = &Checkpoint{Slug: slug, Commit: commit, Cursor: cursor, Unseen: unseen}
 		return nil
 	})
 	return res, err
+}
+
+// advanceCursor moves the session's cursor from cursor to HEAD after its
+// checkpoint, but only when that skips no edit by someone else. It returns
+// the cursor and how many such edits are unseen.
+func (s *Store) advanceCursor(slug, sessionID, cursor string) (string, int, error) {
+	head, err := s.head()
+	if err != nil {
+		return "", 0, err
+	}
+	edits, err := s.unseen(slug, sessionID, cursor, head, false)
+	if err != nil || len(edits) > 0 {
+		return cursor, len(edits), err
+	}
+	if _, err := s.git(nil, "update-ref", cursorRefPrefix+sessionID, head); err != nil {
+		return "", 0, err
+	}
+	return head, 0, nil
 }
 
 func (s *Store) sessionState(sessionID string) (slug, cursor string, err error) {
