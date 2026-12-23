@@ -8226,27 +8226,53 @@ function voiceEdit(typed, want) {
   while (same < a.length && same < b.length && a[same] === b[same]) same += 1;
   return { erase: a.length - same, insert: b.slice(same).join("") };
 }
-function wordCount(text) {
-  return text.split(" ").filter(Boolean).length;
+var UNSPACED = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Thai}\p{Script=Lao}\p{Script=Khmer}\p{Script=Myanmar}]/u;
+var wordSegmenter;
+function speechWords(text) {
+  const words = [];
+  for (const chunk of text.split(" ")) {
+    if (!chunk) continue;
+    let parts = [chunk];
+    if (UNSPACED.test(chunk)) {
+      if (wordSegmenter === void 0) {
+        const Segmenter = Intl.Segmenter;
+        wordSegmenter = Segmenter ? new Segmenter(void 0, { granularity: "word" }) : null;
+      }
+      parts = wordSegmenter ? Array.from(wordSegmenter.segment(chunk), (s) => s.segment) : Array.from(chunk);
+    }
+    parts.forEach((part, i) => words.push(i === 0 && words.length > 0 ? ` ${part}` : part));
+  }
+  return words;
+}
+function joinWords(words) {
+  return words.join("").replace(/^ /, "");
 }
 function runWords(results) {
   const texts = [];
   for (let i = 0; i < results.length; i++) {
     const result = results[i];
     const best = result?.[0];
-    texts.push({ text: sanitiseSpeech(best?.transcript ?? ""), final: Boolean(result?.isFinal) && best?.confidence !== 0 });
+    texts.push({ text: sanitiseSpeech(best?.transcript ?? "").normalize("NFC"), final: Boolean(result?.isFinal) && best?.confidence !== 0 });
   }
-  const words = [];
+  const run = [];
   let settled = 0;
   let settling = true;
   texts.forEach(({ text, final }, i) => {
     const next = texts[i + 1];
     if (!final && text !== "" && next && (next.text === text || next.text.startsWith(text + " "))) return;
     if (!final) settling = false;
-    for (const word of text.split(" ")) if (word) words.push(word);
-    if (settling) settled = words.length;
+    if (text) run.push(text);
+    if (settling) settled = speechWords(run.join(" ")).length;
   });
-  return { words, settled };
+  return { words: speechWords(run.join(" ")), settled, final: settling };
+}
+function earlyText(text) {
+  let out = "";
+  for (const g of graphemes(text)) {
+    if (Array.from(g).length > 1) break;
+    out += g;
+  }
+  return out;
 }
 var VoiceInput = class {
   constructor(host) {
@@ -8363,7 +8389,7 @@ var VoiceInput = class {
     const sync = () => {
       if (target.mark() === mark) return;
       mark = target.mark();
-      closed += wordCount(typed);
+      closed += speechWords(typed.replace(/^ /, "")).length;
       typed = "";
       if (target.lineStart()) wrote = false;
     };
@@ -8371,27 +8397,29 @@ var VoiceInput = class {
     const apply = (now) => {
       if (!latest) return;
       sync();
-      const { words, settled } = runWords(latest);
+      const { words, settled, final } = runWords(latest);
       const open = words.slice(closed);
       const settles = settled > closed;
       if (open.length === 0) {
-        if (settled >= words.length && typed !== "") {
-          closed += wordCount(typed);
-          typed = "";
-        }
+        if (final && typed !== "") typed = "";
         return;
       }
       if (!settles && !now && host.now() - lastEdit < EDIT_MS) {
         this.armEdit(lastEdit + EDIT_MS - host.now(), () => apply(true));
         return;
       }
-      if (typed === "") lead = wrote ? " " : "";
-      const want = lead + open.join(" ");
+      if (typed === "") lead = wrote && (closed === 0 || open[0].startsWith(" ")) ? " " : "";
+      const fixed = Math.max(0, Math.min(settled, words.length) - closed);
+      const head = fixed > 0 ? lead + joinWords(open.slice(0, fixed)) : "";
+      const rest = earlyText(fixed > 0 ? open.slice(fixed).join("") : joinWords(open));
+      const want = (fixed > 0 ? head + rest : lead + rest).replace(/ +$/, "");
+      if (want === "" && typed === "") return;
       const { erase, insert } = voiceEdit(typed, want);
       if (erase > 0) target.erase(erase);
       if (insert !== "") target.paste(insert);
       if (erase > 0 || insert !== "") {
         typed = want;
+        if (want === "") lead = "";
         wrote = true;
         lastEdit = host.now();
         mark = target.mark();
@@ -8400,11 +8428,9 @@ var VoiceInput = class {
         this.emptyEnds = 0;
       }
       if (settles) {
-        const done = Math.min(settled, words.length) - closed;
-        const head = lead + open.slice(0, done).join(" ");
-        closed += done;
+        closed += fixed;
         typed = typed.slice(head.length);
-        lead = typed === "" ? "" : " ";
+        lead = typed.startsWith(" ") ? " " : "";
       }
     };
     recogniser.onresult = (event) => {

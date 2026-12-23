@@ -10,7 +10,7 @@ import assert from "node:assert/strict";
 import {
   FINISH_MS, type Recogniser, SILENT_MS, type SpeechHost, VOICE_EMPTY, VOICE_FAILED, VOICE_INSECURE, VOICE_PRIVACY, VOICE_SILENT, VOICE_UNSUPPORTED,
   EMPTY_END_MS, VOICE_BLOCKED, VOICE_NO_TERMINAL, VoiceInput, type VoiceTarget, sanitiseSpeech, voiceErrorReason, voiceStopMessage,
-  EDIT_MS, graphemes, runWords, voiceEdit,
+  EDIT_MS, earlyText, graphemes, runWords, speechWords, voiceEdit,
 } from "./voice-input.js";
 import type { SheetCopy } from "./terminal-keybar.js";
 
@@ -71,13 +71,15 @@ function rig(opts: { create?: boolean; secure?: boolean; available?: string; rem
   const voice = new VoiceInput(host);
   /** A terminal's input line as seen from here: pastes append, an erase
    *  removes that many graphemes, and type() is the user's own key or paste. */
-  const target = (): VoiceTarget & { pasted: string[]; erased: number[]; screen: string; seq: number; lineStarts: boolean; notices: string[]; focused: number; sheets: SheetCopy[]; dictated: boolean; type(text: string): void; sent: string[] } => {
+  const target = (deleteBy: "codepoint" | "grapheme" = "codepoint"): VoiceTarget & { pasted: string[]; erased: number[]; screen: string; seq: number; lineStarts: boolean; notices: string[]; focused: number; sheets: SheetCopy[]; dictated: boolean; type(text: string): void; sent: string[] } => {
     const t = { pasted: [] as string[], erased: [] as number[], screen: "", seq: 0, sent: [] as string[], notices: [] as string[], focused: 0, sheets: [] as SheetCopy[], dictated: false,
       lineStarts: false,
       paste(text: string) { t.pasted.push(text); t.sent.push(text); t.screen += text; t.dictated = true; },
       erase(count: number) {
         t.erased.push(count); t.sent.push("\x7f".repeat(count));
-        const g = graphemes(t.screen);
+        // One backspace is one code point, as in bash's readline; the
+        // grapheme variant is a program that deletes whole clusters.
+        const g = deleteBy === "grapheme" ? graphemes(t.screen) : Array.from(t.screen);
         t.screen = g.slice(0, Math.max(0, g.length - count)).join("");
         t.dictated = true;
       },
@@ -723,10 +725,10 @@ test("Android: growing versions delivered as final with confidence 0 are typed o
 
 test("runWords: settled words are the leading finals; a replaced unsettled result is dropped", () => {
   const res = (list: [string, boolean, number?][]) => list.map(([transcript, isFinal, confidence]) => Object.assign([{ transcript, confidence }], { isFinal }));
-  assert.deepEqual(runWords(res([["one two", true], ["three", false]])), { words: ["one", "two", "three"], settled: 2 });
-  assert.deepEqual(runWords(res([["hi", true, 0], ["hi there", true, 0]])), { words: ["hi", "there"], settled: 0 });
-  assert.deepEqual(runWords(res([["hi", true, 0], ["hi there", true, 0.8]])), { words: ["hi", "there"], settled: 2 });
-  assert.deepEqual(runWords(res([["the", false], ["theatre", false]])), { words: ["the", "theatre"], settled: 0 }, "a whole word, not a prefix of one");
+  assert.deepEqual(runWords(res([["one two", true], ["three", false]])), { words: ["one", " two", " three"], settled: 2, final: false });
+  assert.deepEqual(runWords(res([["hi", true, 0], ["hi there", true, 0]])), { words: ["hi", " there"], settled: 0, final: false });
+  assert.deepEqual(runWords(res([["hi", true, 0], ["hi there", true, 0.8]])), { words: ["hi", " there"], settled: 2, final: true });
+  assert.deepEqual(runWords(res([["the", false], ["theatre", false]])), { words: ["the", " theatre"], settled: 0, final: false }, "a whole word, not a prefix of one");
 });
 
 test("final: a final result delivered again changes nothing", async () => {
@@ -789,13 +791,39 @@ test("graphemes: a backspace removes a whole accented letter, combining mark or 
   }
 });
 
-test("graphemes: interim corrections over combining characters and emoji leave exactly the final text", async () => {
-  const { t, r, revise, later } = await speaking();
-  r.say("cafe", false);
-  later(); revise("cafe\u0301 👨‍👩‍👧");
-  later(); revise("cafe\u0301 👍", true);
-  assert.equal(t.screen, "cafe\u0301 👍");
-  assert.deepEqual(t.erased, [1, 1]);
+for (const deleteBy of ["codepoint", "grapheme"] as const) {
+  test(`graphemes: corrections over combining characters, emoji and Indic text end as exactly the final text (backspace deletes a ${deleteBy})`, async () => {
+    for (const versions of [
+      ["cafe", "cafe\u0301 👨‍👩‍👧", "cafe\u0301 👍"],
+      ["नम", "नमस्ते", "नमस्कार दोस्त"],
+      ["hi 👋🏽", "hi 👋🏿 there", "hi 👋🏿 there"],
+      ["ok क", "ok कि", "ok किताब"],
+    ]) {
+      const s = rig();
+      const t = s.target(deleteBy);
+      await s.voice.start(t);
+      const r = s.recognisers[0];
+      r.results.push({ transcript: versions[0], isFinal: false });
+      r.emit(0);
+      for (const [i, v] of versions.slice(1).entries()) {
+        s.clock.now += EDIT_MS;
+        r.results[0] = { transcript: v, isFinal: i === versions.length - 2 };
+        r.emit(0);
+      }
+      assert.equal(t.screen, versions.at(-1)!.normalize("NFC"), versions.join(" → "));
+      // Every backspace removed a single-code-point grapheme typed early.
+      for (const typed of t.pasted.slice(0, -1)) for (const g of graphemes(typed)) assert.equal(Array.from(g).length, 1, `${JSON.stringify(typed)} typed early`);
+    }
+  });
+}
+
+test("earlyText: unsettled text stops before the first grapheme of several code points", () => {
+  assert.equal(earlyText("café ok"), "café ok");
+  assert.equal(earlyText("cafe\u0301"), "caf", "not NFC: the whole decomposed é waits");
+  assert.equal(earlyText("नमस्ते"), "नम");
+  assert.equal(earlyText("hi 👍 there"), "hi 👍 there", "one code point");
+  assert.equal(earlyText("hi 👨‍👩‍👧 there"), "hi ");
+  assert.equal(earlyText("👋🏽"), "");
 });
 
 test("rate: interim edits come at most every EDIT_MS, end on the newest version, and nothing unchanged is sent", async () => {
@@ -811,4 +839,44 @@ test("rate: interim edits come at most every EDIT_MS, end on the newest version,
   clock.now += EDIT_MS;
   revise("one two three four");
   assert.equal(t.sent.length, 2, "an unchanged version sends nothing");
+});
+
+test("speechWords: text without spaces is counted in words, and the words give the text back", () => {
+  assert.deepEqual(speechWords("hello big world"), ["hello", " big", " world"]);
+  const zh = speechWords("我们明天去北京");
+  assert.ok(zh.length > 1, "Chinese is more than one word");
+  assert.equal(zh.join(""), "我们明天去北京");
+  const th = speechWords("ok สวัสดีครับ");
+  assert.ok(th.length > 2);
+  assert.equal(th.join(""), "ok สวัสดีครับ");
+});
+
+test("empty final: an open phrase that ends as an empty final keeps its text, and the next words still follow", async () => {
+  const { t, r, revise, later } = await speaking();
+  r.say("hello");
+  later(); r.say("uh", false);
+  later(); revise("", true);
+  assert.equal(t.screen, "hello uh", "nothing deleted");
+  later(); r.say("what now", false);
+  later(); revise("what now", true);
+  assert.equal(t.screen, "hello uh what now");
+  assert.deepEqual(t.erased, []);
+});
+
+test("freeze in text without spaces: after Enter, the rest of an ever-growing result still follows", async () => {
+  const { t, r, revise, later } = await speaking();
+  r.say("我们明天", false);
+  t.type("\r");
+  later(); revise("我们明天去北京", false);
+  later(); revise("我们明天去北京吧", true);
+  assert.equal(t.screen, "去北京吧", "only the words typed before Enter are skipped, and no space starts the line");
+  assert.deepEqual(t.erased, []);
+});
+
+test("freeze in text without spaces: after a key, the rest follows with no space put inside the sentence", async () => {
+  const { t, r, revise, later } = await speaking();
+  r.say("我们明天", false);
+  t.type("，");
+  later(); revise("我们明天去北京", true);
+  assert.equal(t.screen, "我们明天，去北京");
 });

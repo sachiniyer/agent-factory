@@ -14,7 +14,9 @@
 // line. What the terminal sends by itself (query replies, focus and wheel
 // reports) freezes nothing. A final result closes its text for good. Backspaces count
 // graphemes, the backspace is the only control byte this ever sends, and edits
-// come at most every EDIT_MS, always ending on the newest version.
+// come at most every EDIT_MS, always ending on the newest version. Unsettled
+// text is typed only up to its first grapheme of several code points (earlyText),
+// so one backspace removes exactly one code point in every program.
 //
 // The terminal is fixed when listening starts. The button stops gracefully: the
 // last word, which usually arrives just after the click, is still inserted while
@@ -167,34 +169,76 @@ export function voiceEdit(typed: string, want: string): { erase: number; insert:
 
 type SpeechResults = ArrayLike<ArrayLike<{ transcript: string; confidence?: number }> & { isFinal: boolean }>;
 
-/** Words in cleaned text, as voice types them: one space apart. */
-function wordCount(text: string): number {
-  return text.split(" ").filter(Boolean).length;
+// Scripts written without spaces between words.
+const UNSPACED = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Thai}\p{Script=Lao}\p{Script=Khmer}\p{Script=Myanmar}]/u;
+type WordSegmenter = { segment(text: string): Iterable<{ segment: string }> };
+let wordSegmenter: WordSegmenter | null | undefined;
+
+/** Cleaned text as the words voice counts, each but the first carrying the
+ *  space before it, if any: joined, they give the text back exactly. Text in
+ *  a script without spaces is split with Intl.Segmenter's words, or into code
+ *  points where the browser has no segmenter. */
+export function speechWords(text: string): string[] {
+  const words: string[] = [];
+  for (const chunk of text.split(" ")) {
+    if (!chunk) continue;
+    let parts = [chunk];
+    if (UNSPACED.test(chunk)) {
+      if (wordSegmenter === undefined) {
+        const Segmenter = (Intl as unknown as { Segmenter?: new (locale: undefined, options: { granularity: "word" }) => WordSegmenter }).Segmenter;
+        wordSegmenter = Segmenter ? new Segmenter(undefined, { granularity: "word" }) : null;
+      }
+      parts = wordSegmenter ? Array.from(wordSegmenter.segment(chunk), (s) => s.segment) : Array.from(chunk);
+    }
+    parts.forEach((part, i) => words.push(i === 0 && words.length > 0 ? ` ${part}` : part));
+  }
+  return words;
 }
 
-/** A recogniser's results as one run of words, and how many of them are
- *  settled: the leading results that are final. Chrome on Android is reported
- *  to deliver growing versions as separate results, each marked final with
- *  confidence 0 ("hi", "hi there", "hi there how"): such a result counts as
- *  unsettled, and one that the next result starts with is replaced by it. */
-export function runWords(results: SpeechResults): { words: string[]; settled: number } {
+/** The words as typed, from the first: its own space dropped. */
+function joinWords(words: string[]): string {
+  return words.join("").replace(/^ /, "");
+}
+
+/** A recogniser's results as one run of words (speechWords), and how many of
+ *  them are settled: the leading results that are final. Chrome on Android is
+ *  reported to deliver growing versions as separate results, each marked final
+ *  with confidence 0 ("hi", "hi there", "hi there how"): such a result counts
+ *  as unsettled, and one that the next result starts with is replaced by it. */
+export function runWords(results: SpeechResults): { words: string[]; settled: number; final: boolean } {
   const texts: { text: string; final: boolean }[] = [];
   for (let i = 0; i < results.length; i++) {
     const result = results[i];
     const best = result?.[0];
-    texts.push({ text: sanitiseSpeech(best?.transcript ?? ""), final: Boolean(result?.isFinal) && best?.confidence !== 0 });
+    // NFC: an accented letter is then one code point wherever it can be.
+    texts.push({ text: sanitiseSpeech(best?.transcript ?? "").normalize("NFC"), final: Boolean(result?.isFinal) && best?.confidence !== 0 });
   }
-  const words: string[] = [];
+  const run: string[] = [];
   let settled = 0;
   let settling = true;
   texts.forEach(({ text, final }, i) => {
     const next = texts[i + 1];
     if (!final && text !== "" && next && (next.text === text || next.text.startsWith(text + " "))) return;
     if (!final) settling = false;
-    for (const word of text.split(" ")) if (word) words.push(word);
-    if (settling) settled = words.length;
+    if (text) run.push(text);
+    if (settling) settled = speechWords(run.join(" ")).length;
   });
-  return { words, settled };
+  return { words: speechWords(run.join(" ")), settled, final: settling };
+}
+
+/** The start of unsettled text that may be typed early: up to the first
+ *  grapheme of more than one code point (an emoji sequence, an Indic
+ *  conjunct). Programs disagree on whether one backspace removes such a
+ *  grapheme or one code point of it, so what follows waits for the final
+ *  result, which is never corrected. Every backspace then removes one code
+ *  point, however the program counts. */
+export function earlyText(text: string): string {
+  let out = "";
+  for (const g of graphemes(text)) {
+    if (Array.from(g).length > 1) break;
+    out += g;
+  }
+  return out;
 }
 
 export class VoiceInput {
@@ -320,7 +364,7 @@ export class VoiceInput {
     const sync = (): void => {
       if (target.mark() === mark) return;
       mark = target.mark();
-      closed += wordCount(typed);
+      closed += speechWords(typed.replace(/^ /, "")).length;
       typed = "";
       if (target.lineStart()) wrote = false;
     };
@@ -330,25 +374,36 @@ export class VoiceInput {
     const apply = (now: boolean): void => {
       if (!latest) return;
       sync();
-      const { words, settled } = runWords(latest);
+      const { words, settled, final } = runWords(latest);
       const open = words.slice(closed);
       const settles = settled > closed;
       // An empty version erases nothing: wait for the next one, or the final.
       if (open.length === 0) {
-        if (settled >= words.length && typed !== "") { closed += wordCount(typed); typed = ""; }
+        // An empty final leaves what was typed for it, as typed; the run's
+        // words, and so `closed`, do not include it.
+        if (final && typed !== "") typed = "";
         return;
       }
       if (!settles && !now && host.now() - lastEdit < EDIT_MS) {
         this.armEdit(lastEdit + EDIT_MS - host.now(), () => apply(true));
         return;
       }
-      if (typed === "") lead = wrote ? " " : "";
-      const want = lead + open.join(" ");
+      // A new start gets a space after earlier text, unless it continues a
+      // word run without spaces (a freeze inside Chinese, say).
+      if (typed === "") lead = wrote && (closed === 0 || open[0].startsWith(" ")) ? " " : "";
+      // Settled words are typed whole; the unsettled rest only as far as it
+      // can be taken back exactly (earlyText).
+      const fixed = Math.max(0, Math.min(settled, words.length) - closed);
+      const head = fixed > 0 ? lead + joinWords(open.slice(0, fixed)) : "";
+      const rest = earlyText(fixed > 0 ? open.slice(fixed).join("") : joinWords(open));
+      const want = (fixed > 0 ? head + rest : lead + rest).replace(/ +$/, "");
+      if (want === "" && typed === "") return;
       const { erase, insert } = voiceEdit(typed, want);
       if (erase > 0) target.erase(erase);
       if (insert !== "") target.paste(insert);
       if (erase > 0 || insert !== "") {
         typed = want;
+        if (want === "") lead = "";
         wrote = true;
         lastEdit = host.now();
         mark = target.mark();
@@ -357,11 +412,9 @@ export class VoiceInput {
         this.emptyEnds = 0;
       }
       if (settles) {
-        const done = Math.min(settled, words.length) - closed;
-        const head = lead + open.slice(0, done).join(" ");
-        closed += done;
+        closed += fixed;
         typed = typed.slice(head.length);
-        lead = typed === "" ? "" : " ";
+        lead = typed.startsWith(" ") ? " " : "";
       }
     };
     recogniser.onresult = (event) => {

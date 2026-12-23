@@ -153,7 +153,11 @@ final text. af only ever backspaces over words it typed itself and the browser
 has not settled: if you type, paste, click or press any key while you speak,
 what is already there stays as it is, nothing of it is deleted, and af carries
 on with the words that follow — after Enter, at the start of the new line.
-At that seam a word may be repeated or dropped when the browser revises it. A tap to stop keeps the words already typed and still takes the
+At that seam a word may be repeated or dropped when the browser revises it.
+Only input from this browser tab counts: keys typed into the same session from
+another client do not stop af correcting. Words with a letter or emoji made of
+several code points (Devanagari, a family or skin-tone emoji) appear once the
+browser settles them, as they did before. A tap to stop keeps the words already typed and still takes the
 browser's last correction, which usually arrives just after the tap; Esc, a
 switch, a lost connection or a hidden page keep the words already typed and
 change nothing more. Esc while listening (on a
