@@ -158,6 +158,14 @@ func (t instanceReadinessTarget) HooksDone() <-chan struct{} {
 	return postWorktreeHooksDoneForWait(t.inst)
 }
 
+// agentZoneTarget is the optional capability a ReadinessTarget exposes to say
+// whether its agent shares the daemon's time zone (#8753): an off-box agent's
+// does not, and a reset clock with no zone is then not read in the daemon's.
+type agentZoneTarget interface{ AgentZoneKnown() bool }
+
+// AgentZoneKnown reports whether the agent runs on the daemon's machine.
+func (t instanceReadinessTarget) AgentZoneKnown() bool { return !t.inst.StreamsViaAgentServer() }
+
 // LimitSightingIsResidue forwards the session row's residue verdict: the
 // pane still showing the row's own recorded wall after its claimed reset
 // passed is not a wall the wait may refuse (#6959), unless the transcript
@@ -384,6 +392,11 @@ type contextPreviewer interface {
 	PreviewContext(ctx context.Context, tab int, full bool) (string, error)
 }
 
+// CaptureAgentPane is capturePreview for the daemon's due-time checks (#8753).
+func CaptureAgentPane(ctx context.Context, instance *session.Instance) (string, error) {
+	return capturePreview(ctx, instance)
+}
+
 // capturePreview captures the agent pane but abandons the wait the moment ctx is
 // done OR the capture exceeds waitForReadyCaptureTimeout, so a cancelled/timed-out
 // create returns — and releases the per-repo start lock — within a bounded window
@@ -438,7 +451,11 @@ func capturePreview(ctx context.Context, instance *session.Instance) (string, er
 // next poll tell a clipped re-read of it from a banner printed after (#6823).
 func limitParkError(detector LimitDetector, content, agent string, target ReadinessTarget) error {
 	now := waitLimitNow()
-	if s := detector.Sight(content, agent, now); s.Hit {
+	sight := detector.Sight
+	if z, ok := target.(agentZoneTarget); ok && !z.AgentZoneKnown() {
+		sight = detector.SightZoneUnknown // #8753: not the daemon's zone
+	}
+	if s := sight(content, agent, now); s.Hit {
 		err := &LimitReachedError{
 			ResetAt:      s.ResetAt,
 			Evidence:     s.Evidence,

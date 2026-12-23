@@ -26,6 +26,8 @@ Sessions (one agent per isolated worktree):
   af sessions restore <title>                          Restore an archived, lost, or dead session
   af sessions prune --older-than <dur> [--all] [--apply [--yes]]  List reclaimable archived worktrees (dry run); --apply deletes them, keeping the branch
 
+With no af daemon running, "af sessions watch" never reports idle: the status on disk is not being observed, so it waits until --timeout.
+
 Never rebind an af worktree to another lane's branch with "git checkout -B", "git switch -C", or a direct ref/HEAD write. Those commands bypass Git's ordinary worktree collision refusal and can turn the other lane's unchanged index into a staged revert when the branch moves. Use "af sessions handoff --to <agent> -- <title>" to continue in the existing worktree, or create a session on a different branch.
 
 Tabs (extra processes and views in your instance's worktree; no limit on how many). Shell and process tabs work on a remote session only when its agent-server advertises `tab-api` (a current build does; an older one keeps the refusal); web and VS Code tabs work on remote sessions too — an external HTTPS URL is framed directly, a loopback target (--port is loopback) shows whatever listens on that port inside the session's own workspace, and a VS Code tab opens the editor running on the session's host (code-server or openvscode-server must be installed there). The <title> is the target session — for your own, get it from "af sessions whoami". Tabs are how you put something in front of the user; use them instead of an external browser, editor, or global tool.

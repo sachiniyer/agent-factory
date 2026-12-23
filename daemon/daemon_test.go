@@ -90,6 +90,10 @@ func TestMain(m *testing.M) {
 	// each return restores the inert defaults instead; the latch's own tests
 	// turn it back off (latchStoppedDaemonForTest).
 	daemonReturnRestoresProcessDefaults = true
+	// #8753: the limit resume's due-time screen read has no pane in a fixture;
+	// an unreadable screen resumes as before. Tests that drive the self-resume
+	// rule install a screen (withLimitResumeScreen).
+	limitResumeScreen = func(*session.Instance) (string, error) { return "", errNoLimitResumeScreen }
 	log.Initialize(false)
 	code := m.Run()
 	log.Close()

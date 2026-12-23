@@ -29,6 +29,14 @@ func (t *TmuxSession) CheckAndHandleTrustPrompt() (held bool) {
 	if err != nil {
 		return true
 	}
+	return t.handleTrustPromptLocked(content)
+}
+
+// handleTrustPromptLocked is CheckAndHandleTrustPrompt's decision on a pane
+// already captured under inputMu, which the caller holds: the status poll
+// hands it the capture it observes the pane with, so one tick reads one screen
+// (#6976).
+func (t *TmuxSession) handleTrustPromptLocked(content string) (held bool) {
 	// Once the decision below is made, time the hold it left behind (#7635).
 	// The recorder runs after every return, changes none of them, and sends
 	// no key: a dialog held on an unchanged pane past the settle time becomes

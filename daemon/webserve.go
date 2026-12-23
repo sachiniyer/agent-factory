@@ -2,8 +2,6 @@ package daemon
 
 import (
 	"bytes"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -15,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/sachiniyer/agent-factory/internal/hashutil"
 	"github.com/sachiniyer/agent-factory/web"
 )
 
@@ -286,8 +285,7 @@ var mermaidFrameETag = sync.OnceValue(func() string {
 	if err != nil {
 		panic("webserve: embedded " + mermaidFrameAsset + " missing (run `make web-build`): " + err.Error())
 	}
-	sum := sha256.Sum256(data)
-	return `"` + hex.EncodeToString(sum[:]) + `"`
+	return `"` + hashutil.SHA256Hex(data) + `"`
 })
 
 // etagMatches reports whether an If-None-Match header selects etag — the

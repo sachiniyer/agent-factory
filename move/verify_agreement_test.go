@@ -63,3 +63,18 @@ func TestCheckMovableRefusesWithoutWriting(t *testing.T) {
 	run(t, nested, "commit", "-q", "-m", "x")
 	require.ErrorContains(t, CheckMovable(context.Background(), dir, "feat"), "vendored")
 }
+
+// #8656 (hook → local): on this machine the destination is overlaid and
+// verified in Go — VerifyLocal — and lands on exactly the
+// snapshot's tree, as the shell forms do in a sandbox.
+func TestOverlayInGoArrivesAtTheSnapshotTree(t *testing.T) {
+	dir := repoWithWork(t)
+	snap, err := TakeSnapshot(context.Background(), dir, "feat", "s", t.TempDir())
+	require.NoError(t, err)
+	t.Cleanup(snap.Cleanup)
+	dst, _ := destinationOf(t, snap)
+	got, err := snap.VerifyLocal(context.Background(), dst)
+	require.NoError(t, err)
+	require.Equal(t, snap.Tree, got)
+	require.Empty(t, run(t, dst, "diff", "--cached", "--name-only"), "nothing arrives staged")
+}

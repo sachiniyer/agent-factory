@@ -1,13 +1,13 @@
 package agentaccount
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io/fs"
 	"os"
 	"path/filepath"
+
+	"github.com/sachiniyer/agent-factory/internal/hashutil"
 )
 
 // codexRuntimeCompareKeys are the effective settings a moved session must not
@@ -254,6 +254,5 @@ func codexSettingDigest(v any) (digest string, ok bool) {
 	if err != nil {
 		return "", false
 	}
-	sum := sha256.Sum256(b)
-	return hex.EncodeToString(sum[:]), true
+	return hashutil.SHA256Hex(b), true
 }

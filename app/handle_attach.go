@@ -169,11 +169,14 @@ func interactiveGuard(inst *session.Instance) error {
 		// unconfirmed startup fall through to the liveness probe below.
 		return fmt.Errorf("session '%s' %s", inst.Title, reason)
 	}
-	if inst.GetInFlightOp() == session.OpRestoring {
-		// Restore in flight (#1210/#1300): archived rows are re-homed into
-		// Instances while the daemon moves/spawns, and Lost/Dead rows keep their
-		// unavailable liveness until recovery completes.
-		return fmt.Errorf("session '%s' is being restored", inst.Title)
+	if err := inFlightOpNotice(inst); err != nil {
+		// Every other in-flight op owns the runtime Enter/attach would bind
+		// (#8766): a restore re-homes the row (#1210/#1300); a handoff, resume or
+		// move stops and starts it. The web fences all of them; refuse with the
+		// copy the other row verbs use. OpCreating and the teardown ops are
+		// answered above. A new op must be added to inFlightOpNotice, which
+		// returns nil for an op it does not name.
+		return err
 	}
 	if inst.GetLiveness() == session.LiveLost {
 		// Lost (#1108): the backing tmux session vanished with no kill on

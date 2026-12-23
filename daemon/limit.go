@@ -170,7 +170,12 @@ func (m *Manager) resumeFromLimitLockedWithAccount(repoID, key string, instance 
 // released the lock.
 func (m *Manager) resumeFromLimitLockedOutcome(repoID, key string, instance *session.Instance, requestedTitle string, accountSwap *autoAccountSwap, operatorInitiated bool, ownsClaim bool) (outcome resumeFromLimitOutcome, conversation session.HandoffConversation, resultErr error) {
 	if swap := accountSwap; handoffMoveResume(instance, swap) { // admission fills *swap in; accountSwap may be cleared
-		defer func() { m.recordHandoffMoveOutcome(repoID, instance, resultErr, swap.counted) }()
+		defer func() {
+			m.recordHandoffMoveOutcome(repoID, instance, resultErr, swap.counted)
+			if resultErr == nil && outcome == resumePerformed && swap.engine {
+				m.verifyHandoffMove(repoID, instance, swap, conversation) // #6776 PR 6
+			}
+		}()
 	}
 	// Set by the respawn arm's settlement below and reported at the very end, so a
 	// failed durable write neither aborts the resume nor disappears from it.
@@ -547,6 +552,18 @@ func (m *Manager) resumeFromLimitLockedOutcome(repoID, key string, instance *ses
 			}
 		}
 		shouldRespawn = true
+	}
+	// The one place af is about to send a resume to a live runtime — a plain
+	// resume, or a swap refused before its commit that fell back to one (#8753).
+	// The scheduler's resume yields to a Claude that resumes by itself; an
+	// operator's retry is their decision and sends.
+	if !shouldRespawn && accountSwap == nil && probe == probeAlive && !operatorInitiated {
+		switch m.selfResumeCheck(repoID, instance, nowFunc()) {
+		case selfResumeSettle:
+			return resumeSelfResumed, conversation, nil
+		case selfResumeWait:
+			return resumeSelfResumeWait, conversation, nil
+		}
 	}
 	var accountConversationCapture session.ConversationCaptureSnapshot
 	captureAccountConversationAfterDelivery := false

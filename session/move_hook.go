@@ -43,6 +43,11 @@ type MoveSandbox struct {
 	creds    SandboxCredentials
 	// accountScoped: the agent reads the account scope under the session dir.
 	accountScoped bool
+	// program is the command the destination launch runs (program_overrides
+	// applied), whose command-local assignments determine the store the
+	// launched agent reads — the same model the source side's carrySourceHome
+	// applies.
+	program string
 }
 
 // Reap removes the sandbox and anything running in it through delete_cmd, and
@@ -147,7 +152,17 @@ func (i *Instance) ProvisionMoveSandbox(mp MoveProvision) (*MoveSandbox, error) 
 		return nil, errors.Join(fmt.Errorf("the hook runtime did not provision through provision_cmd"), ms.Reap())
 	}
 	return &MoveSandbox{res: res, shell: hb.sandbox, worktree: hb.sandbox.sessionDir + "/" + moveWorktreeSubdir, creds: creds,
-		accountScoped: spec.Account.Dir != ""}, nil
+		accountScoped: spec.Account.Dir != "", program: moveSandboxProgram(hb, spec.Program)}, nil
+}
+
+// moveSandboxProgram is the command the sandbox's launch runs: the hook's
+// resolved program, with program_overrides applied, else the spec's. A store
+// relocated in program_overrides is the carry's to follow too (#8765).
+func moveSandboxProgram(hb *HookBackend, specProgram string) string {
+	if p := strings.TrimSpace(hb.resolvedProgram); p != "" {
+		return p
+	}
+	return specProgram
 }
 
 // MoveAccountRefusal is why an account-scoped session in repoRoot cannot move to
@@ -258,11 +273,14 @@ func MoveDestinationData(src InstanceData, cleanup *RuntimeCleanupData, rec *Mov
 func MoveSourceData(dst InstanceData, rec *MoveRecord) InstanceData {
 	d := dst
 	d.BackendType = rec.Source.BackendType
+	d.Worktree = GitWorktreeData{}
 	if rec.Source.Worktree != nil {
 		d.Worktree = *rec.Source.Worktree
 	}
 	d.TmuxName = rec.Source.TmuxName
-	d.RuntimeCleanup = nil
+	// A sandbox source (a move back to local, #8656) comes back with its
+	// cleanup identity; a local one has none.
+	d.RuntimeCleanup = rec.Source.RuntimeCleanup.clone()
 	d.Program = rec.Program
 	d.AgentConversation = cloneConversationData(rec.Conversation)
 	d.Tabs = moveTabs(dst.Tabs, rec.Source.TmuxName, rec.Conversation)
@@ -314,7 +332,9 @@ func (i *Instance) SetMove(r *MoveRecord) {
 func (i *Instance) MoveOwnsDestination() bool {
 	i.mu.RLock()
 	defer i.mu.RUnlock()
-	return i.move != nil && i.move.Phase != move.PhaseCommitted
+	// Only a sandbox destination: in a move back to local the sandbox is the
+	// source, which a restart reattaches and the rollback relaunches.
+	return i.move != nil && i.move.Phase.Base() != move.PhaseCommitted && i.move.Destination.BackendType != "local"
 }
 
 // errMoveOwnsDestination is the refusal of every path that would wake or bind
