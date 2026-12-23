@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/sachiniyer/agent-factory/internal/hashutil"
 	"github.com/sachiniyer/agent-factory/internal/systemdunit"
 
 	"github.com/sachiniyer/agent-factory/log"
@@ -370,11 +371,11 @@ func (t *Transaction) installCandidate() error {
 	if err != nil {
 		return fmt.Errorf("read installed executable: %w", err)
 	}
-	switch digest(current) {
+	switch hashutil.SHA256Hex(current) {
 	case t.journal.CandidateSHA256:
 		// Resume after the atomic rename but before phase persistence.
 	case t.journal.PreviousBinarySHA256:
-		if digest(previous) != t.journal.PreviousBinarySHA256 {
+		if hashutil.SHA256Hex(previous) != t.journal.PreviousBinarySHA256 {
 			return errors.New("previous binary snapshot changed during install")
 		}
 		if err := durableAtomicWriteFile(
@@ -505,7 +506,7 @@ func (t *Transaction) restoreLocked() error {
 			log.WarningLog.Printf(
 				"could not read %s to confirm whether the candidate had been installed before restoring it; the rollback will proceed and the candidate may not be disqualified: %v",
 				t.journal.ExecutablePath, readErr)
-		case digest(installed) == t.journal.CandidateSHA256:
+		case hashutil.SHA256Hex(installed) == t.journal.CandidateSHA256:
 			journal := t.journal
 			journal.CandidateInstalled = true
 			if err := t.persistJournalLocked(journal); err != nil {

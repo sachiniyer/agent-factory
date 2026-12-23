@@ -270,6 +270,18 @@ func (m *Manager) seedStartupRowsFailedRepos(skipped []SkippedRepo) {
 	}
 }
 
+// repoSkippedLocked reports whether the boot's skip set names repoID — a repo
+// whose instances.json was corrupted/unreadable, or parsed but whose rows
+// failed to load, at startup or on a poll. The caller MUST hold m.mu.
+func (m *Manager) repoSkippedLocked(repoID string) bool {
+	for _, s := range m.skippedRepos {
+		if s.RepoID == repoID {
+			return true
+		}
+	}
+	return false
+}
+
 // skippedReposScopedLocked returns a defensive copy of m.skippedRepos scoped to
 // repoID (all repos when empty), with a fresh startup rows-failure withheld from
 // the wire (startupRowsFailedRepos). The caller MUST hold m.mu: it is the read

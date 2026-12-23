@@ -601,7 +601,7 @@ func (i *Instance) resumableConversation() AgentConversationData {
 // sandbox, an archive restored into one), and a first launch records what it
 // starts on the same way (prepareLaunchConversation). Without it only the
 // agent's own report could record the conversation its pane runs, and a
-// sandbox that never got that report answered that it had none (#8785).
+// sandbox that never got that report answered that it had none.
 func (i *Instance) recordPinnedConversation() {
 	i.mu.Lock()
 	defer i.mu.Unlock()

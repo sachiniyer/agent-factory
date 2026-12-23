@@ -26,8 +26,6 @@ package credbroker
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -40,6 +38,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/sachiniyer/agent-factory/internal/hashutil"
 	"github.com/sachiniyer/agent-factory/log"
 )
 
@@ -205,7 +204,7 @@ func (b *Broker) Tick(ctx context.Context, acct Account) Result {
 		}
 		return b.record(acct, prev, b.failure(prev, now, "", "af could not read the account's credential file: "+describeReadError(err)), OutcomeFailed)
 	}
-	version := digest(data)
+	version := hashutil.SHA256Hex(data)
 	// A terminal verdict holds until the file changes: a dead login stays dead
 	// until someone logs in again, and an unknown format stays unknown until
 	// the agent rewrites it.
@@ -250,7 +249,7 @@ func (b *Broker) refresh(ctx context.Context, acct Account, prev Status, path, v
 	// and the lock has already done the work, and its refresh token is the
 	// only live one.
 	data, err := readCredential(path)
-	if err != nil || digest(data) != version {
+	if err != nil || hashutil.SHA256Hex(data) != version {
 		return Result{Outcome: OutcomeSkipped, Status: prev}
 	}
 	cred, err := parseCredential(acct.Agent, data)
@@ -284,7 +283,7 @@ func (b *Broker) refresh(ctx context.Context, acct Account, prev Status, path, v
 	if err := commitCredential(acct, path, version, next); err != nil {
 		return b.record(acct, prev, b.failure(prev, now, version, err.Error()), OutcomeFailed)
 	}
-	st := Status{State: StateOK, LastSuccessAt: b.now(), AccessExpiresAt: expiry, CredentialVersion: digest(next)}
+	st := Status{State: StateOK, LastSuccessAt: b.now(), AccessExpiresAt: expiry, CredentialVersion: hashutil.SHA256Hex(next)}
 	return b.record(acct, prev, st, OutcomeRefreshed)
 }
 
@@ -312,7 +311,7 @@ func commitCredential(acct Account, path, version string, next []byte) error {
 	if err != nil {
 		return fmt.Errorf("af refreshed the login but could not re-read the credential file to commit it: %s", describeReadError(err))
 	}
-	if digest(cur) != version {
+	if hashutil.SHA256Hex(cur) != version {
 		return errCredentialMoved
 	}
 	if err := writeFileAtomic0600(path, next); err != nil {
@@ -451,11 +450,6 @@ func describeReadError(err error) string {
 		return pe.Op + " " + pe.Path + ": " + pe.Err.Error()
 	}
 	return err.Error()
-}
-
-func digest(data []byte) string {
-	sum := sha256.Sum256(data)
-	return hex.EncodeToString(sum[:])
 }
 
 func writeFileAtomic0600(path string, data []byte) error {

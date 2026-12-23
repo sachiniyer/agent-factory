@@ -19,6 +19,7 @@ type accountReadinessBackend struct {
 	once      sync.Once
 	trust     bool
 	limited   bool
+	banner    string
 }
 
 type accountReadinessGoneBackend struct{ *limitResumeBackend }
@@ -102,6 +103,9 @@ func (b *accountReadinessBackend) Preview(*session.Instance) (string, error) {
 	b.once.Do(func() { close(b.previewed) })
 	<-b.release
 	if b.limited {
+		if b.banner != "" {
+			return b.banner, nil
+		}
 		return "Claude usage limit reached. Your limit will reset at 2pm (UTC)", nil
 	}
 	return "ready\n❯\n›\n> \n╰", nil

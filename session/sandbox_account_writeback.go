@@ -3,8 +3,6 @@ package session
 import (
 	"archive/tar"
 	"bytes"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -17,6 +15,7 @@ import (
 
 	"github.com/sachiniyer/agent-factory/config"
 	"github.com/sachiniyer/agent-factory/internal/credbroker"
+	"github.com/sachiniyer/agent-factory/internal/hashutil"
 	"github.com/sachiniyer/agent-factory/log"
 )
 
@@ -48,8 +47,7 @@ type accountWriteBack struct {
 // cannot be spoofed by a clock, and two sessions that synced the same file hold
 // the same version.
 func accountVersion(data []byte) string {
-	sum := sha256.Sum256(data)
-	return hex.EncodeToString(sum[:])
+	return hashutil.SHA256Hex(data)
 }
 
 // tarBlock and tarRecord are tar's real arithmetic: an archive is a sequence of

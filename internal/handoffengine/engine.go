@@ -151,7 +151,26 @@ type Engine struct {
 	// heldRowsCap and never past their own day (#6776).
 	held []handoff.EventRow
 	lost int // rows a refused-write episode dropped, reported once
+	// unwritten names sessions whose current verdict's row is not on disk: a
+	// refused write holds it, or the cap or the day's end dropped it. Such a
+	// session's move is never offered until a write carries its verdict.
+	unwritten map[string]bool
+	moves     []Move
 }
+
+// Move is a move the last tick decided whose decision row is on disk: the
+// only kind a live mover may act on, because the log is how an operator
+// learns why a session changed accounts (#6776 PR 6).
+type Move struct {
+	Key        string
+	To         string
+	Candidates []string
+}
+
+// Moves returns the last tick's moves whose decision rows were written. A
+// refused write yields none; a held move is offered once a retry writes it,
+// and only if that tick still decides to move; a dropped one never is.
+func (e *Engine) Moves() []Move { return e.moves }
 
 // heldRowsCap bounds the rows a refused write keeps in memory for retry.
 const heldRowsCap = 512
@@ -195,6 +214,7 @@ type namespace struct {
 // lane's tests pin.
 func (e *Engine) Tick(sessions []SessionInput) (int, error) {
 	now := e.deps.Now()
+	e.moves = nil
 	e.dropPastDays(now)
 
 	// Resolve config once per repo root; keep only sessions opting into
@@ -249,6 +269,11 @@ func (e *Engine) Tick(sessions []SessionInput) (int, error) {
 	// Pruning commits immediately — a dropped edge is the safe direction
 	// (the returning session re-announces rather than staying suppressed).
 	e.edges.Prune(liveKeys)
+	for key := range e.unwritten {
+		if !liveKeys[key] {
+			delete(e.unwritten, key)
+		}
+	}
 	if len(gov) == 0 {
 		return 0, nil
 	}
@@ -370,6 +395,7 @@ func (e *Engine) Tick(sessions []SessionInput) (int, error) {
 	pending := e.edges.Clone()
 
 	var rows []handoff.EventRow
+	var decided []Move
 	reportRows := map[string][]handoff.EventRow{} // report_to spec → emitted rows
 	specByKey := map[string]string{}
 	for _, g := range gov {
@@ -421,6 +447,9 @@ func (e *Engine) Tick(sessions []SessionInput) (int, error) {
 			facts = e.factsFor(g, ns, occupancy, snap, now, readUsage)
 		}
 		decision := requireCarry(g.in, facts, handoff.Decide(facts))
+		if decision.Kind == handoff.KindMove {
+			decided = append(decided, Move{Key: g.in.Key, To: decision.To, Candidates: decision.Candidates})
+		}
 		// The log records changes; a heartbeat re-announcement of an unchanged
 		// verdict goes to report_to only (#6776).
 		events, changed := pending.FilterEdge(g.in.Key, decision.Events, now, Reannounce)
@@ -440,6 +469,11 @@ func (e *Engine) Tick(sessions []SessionInput) (int, error) {
 	}
 	writeErr := e.writeRows(rows, pending)
 	e.edges = pending
+	for _, m := range decided {
+		if !e.unwritten[m.Key] {
+			e.moves = append(e.moves, m)
+		}
+	}
 	// report_to delivery happens after the log write — the durable record is
 	// the primary artifact — and on the wiring's own async path (R15).
 	if e.deps.DeliverReport == nil {
@@ -543,6 +577,16 @@ func (e *Engine) writeRows(rows []handoff.EventRow, pending *handoff.EdgeTracker
 		return nil
 	}
 	err := e.deps.WriteRows(batch)
+	if e.unwritten == nil {
+		e.unwritten = map[string]bool{}
+	}
+	for _, r := range batch {
+		if err == nil {
+			delete(e.unwritten, r.SessionKey)
+		} else {
+			e.unwritten[r.SessionKey] = true
+		}
+	}
 	if err == nil {
 		if e.lost > 0 {
 			e.warnf("decision log: %d row(s) past the %d held for retry were dropped", e.lost, heldRowsCap)
