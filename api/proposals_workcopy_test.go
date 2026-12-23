@@ -674,7 +674,7 @@ func TestProposalSandboxRemoveTrackedKeepsBookkeepingForEditedDocs(t *testing.T)
 		t.Fatalf("the edited doc's pristine copy must stay: %v", err)
 	}
 	path, files, err := proposal.UncheckpointedIn(dir)
-	if err != nil || path != filepath.Join(wcDir, "p") || len(files) != 1 || files[0] != "b.md" {
+	if err != nil || path != wcDir || len(files) != 1 || files[0] != "p/b.md" {
 		t.Fatalf("the archive check must still see the edit under its proposal, got %q %v %v", path, files, err)
 	}
 }

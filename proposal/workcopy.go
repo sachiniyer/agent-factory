@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 )
 
 // A sandbox session's proposal working copy (#8654):
@@ -93,23 +94,28 @@ func (wc *WorkingCopy) EditedDocs() []string {
 	return docs
 }
 
-// Untracked lists the regular files under the working copy that are not docs
-// af syncs: files the agent created, and docs others removed. A checkpoint
-// never sends them, so they exist nowhere else.
-func (wc *WorkingCopy) Untracked() ([]string, error) {
+// files walks root, which is Dir or under it, and lists the regular files
+// outside .af for which keep is true, relative to root. keep gets each file's
+// doc name when it sits in the attached proposal's folder, "" otherwise.
+func (wc *WorkingCopy) files(root string, keep func(doc string) bool) ([]string, error) {
 	var files []string
-	if wc.Slug == "" {
-		return nil, nil
-	}
-	err := filepath.WalkDir(wc.Path(), func(p string, e os.DirEntry, err error) error {
-		if errors.Is(err, os.ErrNotExist) && p == wc.Path() {
+	err := filepath.WalkDir(root, func(p string, e os.DirEntry, err error) error {
+		switch {
+		case errors.Is(err, os.ErrNotExist) && p == root:
 			return filepath.SkipDir
-		}
-		if err != nil || !e.Type().IsRegular() {
+		case err != nil:
 			return err
+		case e.IsDir() && p == wc.Meta(""):
+			return filepath.SkipDir
+		case !e.Type().IsRegular():
+			return nil
 		}
-		rel, err := filepath.Rel(wc.Path(), p)
-		if _, tracked := wc.Bases[rel]; err == nil && !tracked {
+		doc, err := filepath.Rel(wc.Path(), p)
+		if err != nil || wc.Slug == "" || strings.HasPrefix(doc, "..") {
+			doc = ""
+		}
+		rel, err := filepath.Rel(root, p)
+		if err == nil && keep(doc) {
 			files = append(files, filepath.ToSlash(rel))
 		}
 		return err
@@ -117,39 +123,41 @@ func (wc *WorkingCopy) Untracked() ([]string, error) {
 	return files, err
 }
 
-// Uncheckpointed lists every file whose text a removal would lose: edited
-// docs and untracked files. It is the one rule for "not checkpointed".
-func (wc *WorkingCopy) Uncheckpointed() ([]string, error) {
-	files, err := wc.Untracked()
-	files = append(files, wc.EditedDocs()...)
-	sort.Strings(files)
-	return files, err
+// checkpointed is the one rule: a file is checkpointed when it is a doc af
+// syncs and the agent has not edited it since.
+func (wc *WorkingCopy) checkpointed(doc string) bool {
+	_, tracked := wc.Bases[doc]
+	return doc != "" && tracked && !wc.Edited(doc)
 }
 
-// UncheckpointedIn answers for the working copy in sessionDir: its directory
-// and the files a removal would lose, relative to it. When af cannot read the
-// working copy, no file can be shown to be checkpointed, so every regular file
-// under it outside .af counts.
-func UncheckpointedIn(sessionDir string) (path string, files []string, err error) {
-	if wc, oerr := OpenWorkingCopy(sessionDir); oerr == nil {
-		files, err = wc.Uncheckpointed()
-		return wc.Path(), files, err
+// Untracked lists the files in the attached proposal's folder that are not
+// docs af syncs: files the agent created, and docs others removed. A
+// checkpoint never sends them, so they exist nowhere else.
+func (wc *WorkingCopy) Untracked() ([]string, error) {
+	if wc.Slug == "" {
+		return nil, nil
 	}
-	dir := filepath.Join(sessionDir, WorkingCopyDir)
-	err = filepath.WalkDir(dir, func(p string, e os.DirEntry, err error) error {
-		switch {
-		case errors.Is(err, os.ErrNotExist) && p == dir:
-			return filepath.SkipDir
-		case err != nil:
-			return err
-		case e.IsDir() && p == filepath.Join(dir, ".af"):
-			return filepath.SkipDir
-		case e.Type().IsRegular():
-			rel, err := filepath.Rel(dir, p)
-			files = append(files, filepath.ToSlash(rel))
-			return err
-		}
-		return nil
-	})
-	return dir, files, err
+	return wc.files(wc.Path(), func(doc string) bool { _, tracked := wc.Bases[doc]; return !tracked })
+}
+
+// Uncheckpointed lists the files in the attached proposal's folder that are
+// not checkpointed: what attach and detach refuse to remove.
+func (wc *WorkingCopy) Uncheckpointed() ([]string, error) {
+	if wc.Slug == "" {
+		return nil, nil
+	}
+	return wc.files(wc.Path(), func(doc string) bool { return !wc.checkpointed(doc) })
+}
+
+// UncheckpointedIn answers, for the working copy in sessionDir, what removing
+// its whole directory would lose: every file under it outside .af that is not
+// checkpointed, relative to the directory it returns. When af cannot read the
+// working copy, no file can be shown to be checkpointed, so all of them count.
+func UncheckpointedIn(sessionDir string) (path string, files []string, err error) {
+	wc, oerr := OpenWorkingCopy(sessionDir)
+	if oerr != nil {
+		wc = &WorkingCopy{Dir: filepath.Join(sessionDir, WorkingCopyDir)}
+	}
+	files, err = wc.files(wc.Dir, func(doc string) bool { return !wc.checkpointed(doc) })
+	return wc.Dir, files, err
 }

@@ -138,11 +138,12 @@ callback credential. The other verbs need the daemon's machine: `start`,
 - **Archive.** Edits not checkpointed live only in the sandbox. An archive that
   removes the session directory (`--push`, or any docker or hook archive) first
   asks the in-sandbox agent-server (`/v1/agent/proposal-uncheckpointed`) which
-  files of the working copy were never checkpointed, by the same rule
-  `detach` uses: an edited doc, or any file that is not a tracked doc. A copy
-  left in place after the session was attached elsewhere is checked under the
-  proposal its `state.json` names; when af cannot read `state.json`, every
-  file under `proposal/` outside `.af/` counts. While
+  files of the working copy were never checkpointed: every file under
+  `proposal/` outside `.af/` except a doc of the attached proposal that af
+  syncs and the agent has not edited (`detach` applies the same test to the
+  attached proposal's folder). When af cannot read `state.json`, every file
+  counts. The agent keeps running until the teardown, so a save after the
+  check is lost; the help says to stop it first. While
   there are any it refuses before anything is pushed or torn down, names
   them, and says to checkpoint or pass `--force`. `af sessions archive --self`
   from inside the sandbox gets the same refusal. An ssh or sandbox archive

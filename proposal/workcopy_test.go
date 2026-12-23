@@ -80,3 +80,31 @@ func TestUncheckpointedInDamagedState(t *testing.T) {
 		t.Fatalf("got %v, want every file outside .af", files)
 	}
 }
+
+// The archive deletes all of proposal/, so it counts every file there that is
+// not a checkpointed doc, not only the attached proposal's folder (#8729
+// review): the reviewer's scratch case.
+func TestUncheckpointedInWholeDirectory(t *testing.T) {
+	session := t.TempDir()
+	dir := filepath.Join(session, WorkingCopyDir)
+	writeTestFile(t, filepath.Join(dir, ".af", "state.json"), `{"slug":"p","bases":{"a.md":"c1"}}`)
+	writeTestFile(t, filepath.Join(dir, ".af", "pristine", "a.md"), "base\n")
+	writeTestFile(t, filepath.Join(dir, "p", "a.md"), "base\n")
+	writeTestFile(t, filepath.Join(dir, "notes.md"), "agent text\n")
+	writeTestFile(t, filepath.Join(dir, "old", "goals.md"), "agent text\n")
+	path, files, err := UncheckpointedIn(session)
+	if err != nil || path != dir {
+		t.Fatalf("got %q, %v", path, err)
+	}
+	if len(files) != 2 || files[0] != "notes.md" || files[1] != "old/goals.md" {
+		t.Fatalf("got %v, want the files outside the proposal's folder and not its unedited doc", files)
+	}
+	// attach and detach look at the attached proposal's folder only.
+	wc, err := OpenWorkingCopy(session)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := wc.Uncheckpointed(); err != nil || len(got) != 0 {
+		t.Fatalf("Uncheckpointed = %v, %v; want none in p/", got, err)
+	}
+}

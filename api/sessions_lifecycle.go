@@ -201,7 +201,8 @@ An archive that removes the sandbox (--push, or any docker or hook archive)
 first asks it which files of the session's proposal working copy were never
 checkpointed, and refuses while there are any, naming them: run af proposal
 checkpoint in the session, or pass --force to drop them. A sandbox whose af
-predates the check, or that cannot be asked, archives as before. In-place (--here) sessions cannot be archived because af does not own
+predates the check, or that cannot be asked, archives as before. The agent keeps
+running until the teardown, so stop it first if it is still editing the proposal. In-place (--here) sessions cannot be archived because af does not own
 their worktree.
 
 On success the output is the archived session's record — the same JSON
