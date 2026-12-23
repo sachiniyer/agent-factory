@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -124,10 +125,15 @@ func RestoreLocalMoveBranch(repo string, b *MoveBranchTip) error {
 	return undoBranchTip(repo, b)
 }
 
-// branchTip is ref's commit, or "" when it does not exist; an error is a git
-// failure, never read as absence.
+// branchTip is ref's commit, or "" when it does not exist — rev-parse's exit 1
+// under --quiet, exact to the ref (no "foo/bar" answering for "foo"); any other
+// failure is an error, never read as absence.
 func branchTip(repo, ref string) (string, error) {
-	out, err := move.Git(repo, "for-each-ref", "--format=%(objectname)", ref)
+	out, err := move.Git(repo, "rev-parse", "--verify", "--quiet", ref+"^{commit}")
+	var exit *exec.ExitError
+	if errors.As(err, &exit) && exit.ExitCode() == 1 {
+		return "", nil
+	}
 	if err != nil {
 		return "", fmt.Errorf("reading %s: %w", ref, err)
 	}

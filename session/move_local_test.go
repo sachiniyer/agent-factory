@@ -258,3 +258,15 @@ func TestWithin(t *testing.T) {
 	require.False(t, within(filepath.Dir(dir), dir))
 	require.False(t, within(dir+"-other", dir))
 }
+
+// The branch tip is read exactly: a branch feat/sub does not answer for feat.
+func TestBranchTipIsExact(t *testing.T) {
+	local, _ := moveBackFixture(t)
+	gitIn(t, local, "branch", "-m", "feat", "feat/sub")
+	tip, err := branchTip(local, "refs/heads/feat")
+	require.NoError(t, err)
+	require.Empty(t, tip)
+	tip, err = branchTip(local, "refs/heads/feat/sub")
+	require.NoError(t, err)
+	require.NotEmpty(t, tip)
+}
