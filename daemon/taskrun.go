@@ -196,8 +196,9 @@ func deliverTaskPromptRun(t *task.Task, prompt string, deferWhileAttached bool, 
 		// attached to the target so it never pastes into and submits the user's
 		// in-progress input (#1586). The caller decides how a hold is handled.
 		DeferWhileAttached: deferWhileAttached,
-		// Mail mode stores the prompt as af mail from task:<id> instead of
-		// typing it (daemon/task_mail.go); prompt — the default — types.
+		// The stored choice: mail stores the prompt as af mail from task:<id>
+		// (daemon/task_mail.go), prompt types it, and no choice is resolved
+		// against the target under the delivery lock (resolveTaskDelivery).
 		Deliver:     t.DeliveryMode(),
 		MailSubject: task.MailSubject(*t),
 	})

@@ -1,12 +1,12 @@
 package daemon
 
-// Task mail delivery (owner request 2026-12-17, #8235): a task whose deliver
-// mode is "mail" stores its rendered prompt in the target session's af
-// mailbox instead of typing it into the composer. The store's append is the
-// whole receipt, so the run records TaskStatusMailed — never "sent", which
-// claims pane evidence this path never gathers. The mail pump
-// (mail_pump.go) wakes the recipient with one fixed line once it is idle
-// with a provably empty composer.
+// Task mail delivery (#8235): a task run that resolves to "mail" — chosen,
+// or the default for a target the pump can wake — stores its rendered prompt
+// in the target session's af mailbox instead of typing it into the composer.
+// The store's append is the whole receipt, so the run records
+// TaskStatusMailed — never "sent", which claims pane evidence this path never
+// gathers. The mail pump (mail_pump.go) wakes the recipient with one fixed
+// line once it is idle with a provably empty composer.
 
 import (
 	"errors"
@@ -16,6 +16,8 @@ import (
 	"github.com/sachiniyer/agent-factory/log"
 	"github.com/sachiniyer/agent-factory/mail"
 	"github.com/sachiniyer/agent-factory/session"
+	"github.com/sachiniyer/agent-factory/session/tmux"
+	"github.com/sachiniyer/agent-factory/task"
 )
 
 // TaskStatusMailed is the run status of a mail-mode delivery: the prompt is
@@ -27,6 +29,37 @@ const TaskStatusMailed = "mailed"
 // control socket flattens errors to text, so deliverTaskPromptRun keys on
 // this lead to record a watch event's refusal as a failed run.
 const taskMailRefusedLead = "task mail not stored"
+
+// resolveTaskDelivery settles a task run's mode under the per-target lock
+// (task.ResolveDelivery): the stored choice, or — with none — mail only when
+// the target's agent is one the pump can wake. The agent is the live target's,
+// or for a missing target the one its auto-create would launch. Anything
+// unknown resolves to prompt, the path that needs no wake.
+func (m *Manager) resolveTaskDelivery(repoID string, req DeliverPromptRequest, exists bool) string {
+	if req.Deliver != "" {
+		return task.CanonicalDeliver(req.Deliver)
+	}
+	agent := ""
+	if exists {
+		m.mu.Lock()
+		inst := m.instances[daemonInstanceKey(repoID, req.Title)]
+		m.mu.Unlock()
+		if inst != nil {
+			agent = inst.CurrentAgentName()
+		}
+	} else {
+		program := req.Program
+		if strings.TrimSpace(program) == "" {
+			program, _ = defaultProgramFor(m.Config().DefaultProgram, req.RepoPath)
+		}
+		agent = tmux.DetectAgentFromCommand(program)
+	}
+	return resolveDefaultDelivery("", req.Title, agent, len(req.Prompt))
+}
+
+// resolveDefaultDelivery is task.ResolveDelivery, a var so the daemon's older
+// paste-path suites can keep their no-choice fixtures typing.
+var resolveDefaultDelivery = task.ResolveDelivery
 
 // deliverTaskMail is DeliverPrompt's mail branch, run under the per-target
 // delivery lock. A missing target is auto-created first, the same way a

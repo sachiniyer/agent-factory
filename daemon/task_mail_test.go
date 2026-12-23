@@ -2,8 +2,11 @@ package daemon
 
 // Task mail delivery (task_mail.go), pinned:
 //
-//   - prompt stays the default: a legacy or explicit-prompt task asks the
-//     daemon to type (TestDeliverTaskPromptRun_PassesTheDeliveryMode);
+//   - the stored choice reaches the daemon as stored, no choice as ""
+//     (TestDeliverTaskPromptRun_PassesTheDeliveryMode), and no choice
+//     resolves to mail only for a target the pump can wake, to prompt for
+//     every other target (TestResolveTaskDelivery_PerTarget,
+//     TestDeliverTaskDefault_MailsAWakeableTargetAndTypesTheRest);
 //   - mail mode stores the rendered prompt from task:<id> with the task name
 //     as subject, records "mailed", and never reaches the paste path — even
 //     for a busy, attached, or usage-limited target
@@ -119,7 +122,14 @@ func TestDeliverTaskPromptRun_PassesTheDeliveryMode(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "sent", status)
 	require.Len(t, seen, 1)
-	assert.Equal(t, task.DeliverPrompt, seen[0].Deliver, "a task with no mode on disk types its prompt")
+	assert.Empty(t, seen[0].Deliver, "no choice on disk is resolved by the daemon, under the target lock")
+
+	chosen := &task.Task{ID: "pr01", TargetSession: "me", ProjectPath: f.repoPath, Deliver: task.DeliverPrompt, Enabled: true}
+	_, _, err = deliverTaskPromptRun(chosen, "p", true, new(task.RunKey))
+	require.NoError(t, err)
+	require.Len(t, seen, 2)
+	assert.Equal(t, task.DeliverPrompt, seen[1].Deliver)
+	seen = seen[:1]
 
 	mailed := &task.Task{ID: "mail1", Name: "nightly", TargetSession: "me", ProjectPath: f.repoPath, Deliver: task.DeliverMail, Enabled: true}
 	_, _, err = deliverTaskPromptRun(mailed, "p", true, new(task.RunKey))
@@ -127,6 +137,91 @@ func TestDeliverTaskPromptRun_PassesTheDeliveryMode(t *testing.T) {
 	require.Len(t, seen, 2)
 	assert.Equal(t, task.DeliverMail, seen[1].Deliver)
 	assert.Equal(t, "nightly", seen[1].MailSubject)
+}
+
+// useRealDeliveryDefault undoes TestMain's pin for one test.
+func useRealDeliveryDefault(t *testing.T) {
+	orig := resolveDefaultDelivery
+	resolveDefaultDelivery = task.ResolveDelivery
+	t.Cleanup(func() { resolveDefaultDelivery = orig })
+}
+
+// mkAgentSession registers a live session running agent (a program enum or
+// command) — mkSession's twin for targets other than claude.
+func (f *mailFixture) mkAgentSession(t *testing.T, title, program string) *session.Instance {
+	t.Helper()
+	inst, err := session.NewInstance(session.InstanceOptions{Title: title, Path: f.repoPath, Program: program})
+	require.NoError(t, err)
+	inst.SetStartedForTest(true)
+	inst.SetStatusForTest(session.Ready)
+	f.mgr.mu.Lock()
+	f.mgr.instances[daemonInstanceKey(f.repoA, title)] = inst
+	f.mgr.mu.Unlock()
+	return inst
+}
+
+// TestResolveTaskDelivery_PerTarget is the daemon half of the mail default:
+// every target the pump cannot wake — an agent without a composer proof, an
+// unknown program, an address no session can own, a prompt over the body
+// limit — is typed into, and an explicit choice is never second-guessed.
+func TestResolveTaskDelivery_PerTarget(t *testing.T) {
+	useRealDeliveryDefault(t)
+	f := newMailFixture(t) // "me" runs claude
+	for _, program := range []string{"codex", "gemini", "aider", "amp", "opencode", "devin", "my-wrapper --flag"} {
+		f.mkAgentSession(t, "on-"+strings.Fields(program)[0], program)
+	}
+	req := func(title, deliver, program, prompt string) DeliverPromptRequest {
+		r := f.mailReq(title, prompt)
+		r.Deliver, r.Program = deliver, program
+		return r
+	}
+	for _, tc := range []struct {
+		name   string
+		req    DeliverPromptRequest
+		exists bool
+		want   string
+	}{
+		{"existing claude target", req("me", "", "", "p"), true, task.DeliverMail},
+		{"existing codex target", req("on-codex", "", "", "p"), true, task.DeliverMail},
+		{"existing gemini target", req("on-gemini", "", "", "p"), true, task.DeliverPrompt},
+		{"existing aider target", req("on-aider", "", "", "p"), true, task.DeliverPrompt},
+		{"existing amp target", req("on-amp", "", "", "p"), true, task.DeliverPrompt},
+		{"existing opencode target", req("on-opencode", "", "", "p"), true, task.DeliverPrompt},
+		{"existing devin target", req("on-devin", "", "", "p"), true, task.DeliverPrompt},
+		{"existing custom-program target", req("on-my-wrapper", "", "", "p"), true, task.DeliverPrompt},
+		{"on record but not loaded", req("ghost", "", "claude", "p"), true, task.DeliverPrompt},
+		{"missing target auto-created as codex", req("new-lane", "", "codex", "p"), false, task.DeliverMail},
+		{"missing target auto-created as gemini", req("new-lane", "", "gemini", "p"), false, task.DeliverPrompt},
+		{"target is the operator's address", req("human", "", "claude", "p"), false, task.DeliverPrompt},
+		{"prompt over the mail body limit", req("me", "", "", strings.Repeat("x", mail.MaxBodyBytes+1)), true, task.DeliverPrompt},
+		{"explicit prompt to claude", req("me", "prompt", "", "p"), true, task.DeliverPrompt},
+		{"explicit mail to gemini", req("on-gemini", "mail", "", "p"), true, task.DeliverMail},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, f.mgr.resolveTaskDelivery(f.repoA, tc.req, tc.exists))
+		})
+	}
+}
+
+// TestDeliverTaskDefault_MailsAWakeableTargetAndTypesTheRest drives the
+// default through DeliverPrompt: a claude target gets mail and nothing typed;
+// a gemini target gets no mail — its run takes the paste path, which in this
+// pane-less fixture fails loudly rather than storing anything.
+func TestDeliverTaskDefault_MailsAWakeableTargetAndTypesTheRest(t *testing.T) {
+	useRealDeliveryDefault(t)
+	f := newMailFixture(t)
+	f.mkAgentSession(t, "on-gemini", "gemini")
+	def := f.mailReq("me", "review the diff")
+	def.Deliver = ""
+	status, _, _, _, err := f.mgr.deliverPromptWithOutcome(def)
+	require.NoError(t, err)
+	assert.Equal(t, TaskStatusMailed, status)
+	require.Len(t, f.mailTo(t, f.repoA, "me"), 1)
+
+	def.Title = "on-gemini"
+	status, _, _, _, _ = f.mgr.deliverPromptWithOutcome(def)
+	assert.NotEqual(t, TaskStatusMailed, status)
+	assert.Empty(t, f.mailTo(t, f.repoA, "on-gemini"), "a target the pump cannot wake is never mailed by default")
 }
 
 func TestDeliverTaskPromptRun_WatchMailRefusalRecordsErrored(t *testing.T) {

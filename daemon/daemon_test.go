@@ -18,6 +18,7 @@ import (
 	"github.com/sachiniyer/agent-factory/log"
 	"github.com/sachiniyer/agent-factory/session"
 	sessiontmux "github.com/sachiniyer/agent-factory/session/tmux"
+	"github.com/sachiniyer/agent-factory/task"
 )
 
 func TestMain(m *testing.M) {
@@ -86,6 +87,11 @@ func TestMain(m *testing.M) {
 	// each return restores the inert defaults instead; the latch's own tests
 	// turn it back off (latchStoppedDaemonForTest).
 	daemonReturnRestoresProcessDefaults = true
+	// #8235: a task with no stored deliver choice is mailed to a claude or
+	// codex target. The package's delivery suites predate that default and
+	// pin the paste path into claude fixtures, so they keep typing; the
+	// default's own tests restore the real rule (useRealDeliveryDefault).
+	resolveDefaultDelivery = func(_, _, _ string, _ int) string { return task.DeliverPrompt }
 	log.Initialize(false)
 	code := m.Run()
 	log.Close()
