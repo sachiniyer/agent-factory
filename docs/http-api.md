@@ -838,6 +838,14 @@ any API or stored row is allowed to show, and `af sessions get` prints it
 unchanged. See
 [configuration.md → Session environment isolation](configuration.md#session-environment-isolation).
 
+**`continued_origin_branch`** (boolean, omitted when false) — set at create
+when the session's branch already existed on `origin` with work its default
+branch does not contain, so the session continues that work instead of
+starting from the default branch (#5571 W8.7). `af sessions create` also prints
+a note on stderr. A merged leftover of the same name (contained in the default
+branch, or squash-merged so merging it changes nothing) is not continued, nor
+is a branch already deleted on `origin`, and the field stays omitted.
+
 ### Config reads
 
 `POST /v1/GetConfig` returns every user-facing config key as a `ConfigEntry`

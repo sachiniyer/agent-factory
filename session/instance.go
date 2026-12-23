@@ -470,7 +470,8 @@ type Instance struct {
 	// carries no value field by construction, so the row, `af sessions get`
 	// and every JSON surface are safe by shape. Persisted like
 	// agentConfigSkipped and refreshed by every reprovision.
-	remoteEnvEntries []remoteenv.Entry
+	remoteEnvEntries      []remoteenv.Entry
+	continuedOriginBranch bool // see InstanceData.ContinuedOriginBranch (#5571 W8.7)
 	// hostedRemotely marks an instance running INSIDE a sandbox, where the daemon
 	// holds the session as a remote workspace (guidance.go, #5571 W3.3).
 	hostedRemotely       bool

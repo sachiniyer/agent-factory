@@ -755,6 +755,12 @@ type InstanceData struct {
 	// failure is still true after a restart, so the row keeps saying so until
 	// a later provision replaces the note. Additive + omitempty.
 	SetupHookFailed string `json:"setup_hook_failed,omitempty"`
+	// ContinuedOriginBranch is true when create made the session branch from
+	// an existing origin/<branch> holding work origin's default branch does
+	// not contain, instead of from the default branch (#5571 W8.7). It is set
+	// once at create, so the create output and `af sessions get` can say the
+	// session continues work already on origin. Additive + omitempty.
+	ContinuedOriginBranch bool `json:"continued_origin_branch,omitempty"`
 	// SetupRunning projects an off-box session's in-sandbox
 	// post_worktree_commands while they run (#5571 W2.6): since when, and the
 	// running entry's last output lines. Projection-only like Unreachable:
