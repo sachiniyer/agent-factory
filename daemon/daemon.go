@@ -747,6 +747,9 @@ func runDaemon(cfg *config.Config, upgradeTransactionID string) (retErr error) {
 	wg := &sync.WaitGroup{}
 	stopCh := make(chan struct{})
 	startInstancePollLoop(manager, time.Duration(cfg.DaemonPollInterval)*time.Millisecond, stopCh, wg)
+	// Web notifications (#8796) send from their own worker, never the poll
+	// goroutine; nothing is contacted until a device opts in.
+	startWebNotifyLoop(manager, stopCh, wg)
 	startHostReadinessRefresh(manager, stopCh)
 	// The account-limit proof reconcile owns a durable scan far too heavy for
 	// the 1 Hz poll goroutine; it runs on its own ticker (#6776 1d).

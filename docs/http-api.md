@@ -1002,6 +1002,60 @@ that did not settle a question, compact like any other mail. Kept questions
 and answers that every recipient has handled do not count against the
 10,000 unhandled-message cap.
 
+### Web notifications
+
+A device that opts in from the web app gets a notification when a session
+starts to need the user, and the app's icon shows how many do (#8796). The
+daemon sends them itself with Web Push (RFC 8291 encryption, RFC 8292 VAPID):
+the push service (Apple, Google, Mozilla) carries the message encrypted for
+the device and sees neither the title nor the text. Nothing is contacted until
+a device opts in.
+
+| Route | Request | Response `data` |
+|-------|---------|-----------------|
+| `POST /v1/NotificationsKey` | `{}` | `{public_key}`: the VAPID key a browser subscribes with, base64url. Made on first use. |
+| `POST /v1/NotificationsSubscribe` | `endpoint`, `keys: {p256dh, auth}` (a browser's `PushSubscription.toJSON()`) | `{}`. Repeating it for the same endpoint refreshes the keys and keeps the opt-in time. At most 20 devices. |
+| `POST /v1/NotificationsUnsubscribe` | `endpoint` | `{}`. An unknown endpoint is ignored. |
+| `POST /v1/NotificationsTest` | `endpoint` | `{sent, error?}`: one test notification, to that device only. `error` is a fixed class such as `timeout` or `refused address`. |
+
+These take the same authentication as every other mutation and are refused to
+a sandbox's callback credential.
+
+**When one is sent.** A request is what the web marks as needing you: an
+attention request on a live session, which includes an open `af ask` question
+to the human. It is announced when it is raised, once:
+
+- A request is a session's `attention.set_at`. The daemon records each one it
+  announces, in its state file, before sending, and never announces a
+  recorded one again — not after a restart, an upgrade or a restore. The
+  record is kept for as long as the request is open.
+- Requests already open when a device opts in are not sent to it.
+- Requests within three seconds of each other become one notification
+  ("2 sessions need you"); one answered within those seconds is left out.
+- A session is announced at most once a minute; a newer request is held, not
+  dropped. A request af raises itself (a held launch dialog, unread task
+  mail) that is re-stamped while still open is the same request and is not
+  announced again.
+
+The notification carries the session's id, its title and the reason or the
+question's summary, cut to fit and with control characters removed, plus
+the badge count. Every push must show a notification, so a request answered
+elsewhere cannot lower the badge on its own: it is corrected when the app is
+opened or becomes visible, and with the next notification.
+
+**Sending.** A worker sends, never the request that raised it, the poll loop
+or anything holding a lock: a 10 s timeout, at most two retries honouring
+`Retry-After`, and a device the push service reports gone (404/410) is
+removed. The endpoint comes from the client, so the daemon only calls an
+`https` URL, follows no redirect, uses no proxy, and refuses at dial time —
+after DNS — a loopback, private, link-local, CGNAT or tailnet address,
+including an IPv6 form that embeds one (mapped, NAT64, 6to4).
+
+**State.** `<AF home>/web-notifications.json`, mode 0600: the VAPID private
+key, the devices and the record. The key, endpoints and device keys are
+secrets. Logs name a device only by a short hash, errors never quote an
+endpoint, and `af bug-report` does not collect the file.
+
 ## Examples
 
 Health check:

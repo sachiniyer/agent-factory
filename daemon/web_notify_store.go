@@ -1,0 +1,114 @@
+package daemon
+
+import (
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"time"
+
+	"github.com/sachiniyer/agent-factory/config"
+	"github.com/sachiniyer/agent-factory/internal/webpush"
+)
+
+// webNotifyFileName holds the web-notification state (#8796) under the AF
+// home, mode 0600: the VAPID private key, the devices that opted in, and which
+// request each session was last announced for. Every field but the times is a
+// secret. af bug-report collects a fixed list of files and never this one.
+const webNotifyFileName = "web-notifications.json"
+
+// maxWebNotifyDevices bounds the devices that may opt in.
+const maxWebNotifyDevices = 20
+
+var errWebNotifyStateUnreadable = errors.New("the web notification state could not be read")
+
+type webNotifyDevice struct {
+	webpush.Subscription
+	CreatedAt time.Time `json:"created_at"`
+}
+
+type webNotifyState struct {
+	VAPIDKey string            `json:"vapid_private_key,omitempty"`
+	Devices  []webNotifyDevice `json:"devices,omitempty"`
+	// Notified maps a session id to the request last announced for it. An
+	// entry lives as long as that session has a request open, however long.
+	Notified map[string]webNotified `json:"notified,omitempty"`
+}
+
+// webNotified identifies an announced request: its SetAt, and its Origin so a
+// re-stamp of the same automatic request is recognised as the same thing.
+type webNotified struct {
+	SetAt  time.Time `json:"set_at"`
+	Origin string    `json:"origin,omitempty"`
+}
+
+type webNotifyStore struct {
+	path string // tests; "" means <AF home>/web-notifications.json
+}
+
+func (s *webNotifyStore) filePath() (string, error) {
+	if s.path != "" {
+		return s.path, nil
+	}
+	dir, err := config.GetConfigDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(dir, webNotifyFileName), nil
+}
+
+// locked runs fn on the state read fresh under its file lock and writes it
+// back atomically, 0600, when fn says so. Errors never quote the file.
+func (s *webNotifyStore) locked(fn func(st *webNotifyState) (write bool, err error)) error {
+	path, err := s.filePath()
+	if err != nil {
+		return err
+	}
+	return config.WithFileLock(path, func() error {
+		var st webNotifyState
+		data, err := os.ReadFile(path)
+		switch {
+		case os.IsNotExist(err):
+		case err != nil:
+			return errWebNotifyStateUnreadable
+		default:
+			if json.Unmarshal(data, &st) != nil {
+				return errWebNotifyStateUnreadable
+			}
+		}
+		write, err := fn(&st)
+		if err != nil || !write {
+			return err
+		}
+		out, err := json.Marshal(st)
+		if err != nil {
+			return err
+		}
+		return config.AtomicWriteFileRefusingLink(path, out, 0o600)
+	})
+}
+
+// keys returns the VAPID key pair, generating and storing it on first use.
+// Generating a key contacts nothing.
+func (s *webNotifyStore) keys() (*webpush.Keys, error) {
+	var keys *webpush.Keys
+	err := s.locked(func(st *webNotifyState) (bool, error) {
+		if st.VAPIDKey != "" {
+			raw, err := base64.RawURLEncoding.DecodeString(st.VAPIDKey)
+			if err == nil {
+				if keys, err = webpush.ParseKeys(raw); err == nil {
+					return false, nil
+				}
+			}
+		}
+		k, err := webpush.NewKeys()
+		if err != nil {
+			return false, err
+		}
+		keys = k
+		st.VAPIDKey = base64.RawURLEncoding.EncodeToString(k.PrivateBytes())
+		return true, nil
+	})
+	return keys, err
+}
