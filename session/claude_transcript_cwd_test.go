@@ -129,7 +129,7 @@ func TestClaudeOwnershipIsTheTranscriptsCwdNotItsProjectName(t *testing.T) {
 			setModTime(t, writeCarryFile(t, source, filepath.Join(resolved, otherID+".jsonl"), content), past.Add(time.Minute))
 
 			require.Equal(t, tc.verdict,
-				judgeClaudeRecorded(source, claudeProjectCandidates(worktree), worktree, carryTestID, ""))
+				judgeClaudeRecorded(source, claudeProjectCandidates(worktree), worktree, carryTestID, "", time.Time{}))
 
 			require.NoError(t, inst.ValidateAccountSwap("work"))
 			switch tc.verdict {
@@ -174,12 +174,12 @@ func TestJudgeClaudeRecordedLooksForTheIDBesideAnUnlistableSpelling(t *testing.T
 	t.Cleanup(func() { _ = os.Chmod(unlistable, 0o755) })
 	writeCarryFile(t, configDir, filepath.Join(projects[0], carryTestID+".jsonl"), claudeRecordLine(t, link))
 
-	require.Equal(t, claudeRecordedFiledUnlisted, judgeClaudeRecorded(configDir, projects, link, carryTestID, ""))
-	require.Equal(t, claudeRecordedUnlisted, judgeClaudeRecorded(configDir, projects, link, newerConversationID, ""))
+	require.Equal(t, claudeRecordedFiledUnlisted, judgeClaudeRecorded(configDir, projects, link, carryTestID, "", time.Time{}))
+	require.Equal(t, claudeRecordedUnlisted, judgeClaudeRecorded(configDir, projects, link, newerConversationID, "", time.Time{}))
 	for _, newerCounts := range []bool{true, false} {
 		// About the id itself, so it refuses wherever the session runs (#7227).
 		require.Equal(t, carryTranscriptsUnlistedReason,
-			claudeCarryStaleness(configDir, projects, link, filepath.Join(projects[0], carryTestID+".jsonl"), carryTestID, func() bool { return newerCounts }),
+			claudeCarryStaleness(configDir, projects, link, filepath.Join(projects[0], carryTestID+".jsonl"), carryTestID, time.Time{}, func() bool { return newerCounts }),
 			"the swap still cannot confirm the carried copy is current")
 	}
 }

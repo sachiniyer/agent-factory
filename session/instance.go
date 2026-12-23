@@ -453,6 +453,9 @@ type Instance struct {
 	// onto client projections by ReconcileSetupHookFailed; surfaces render it
 	// under SetupHookFailedPrefix. Mutex-protected; see setup_hook_failed.go.
 	setupHookFailed string
+	// remoteSetup follows an off-box session's in-sandbox post_worktree_commands
+	// (#5571 W2.6). Mutex-protected; see setup_running.go.
+	remoteSetup remoteSetupState
 	// accountRefresh is the daemon credential broker's verdict on this
 	// session's synced claude or codex account, when it needs attention
 	// (#8340): "refresh failed: …", "login required: …" or "refresh
@@ -634,6 +637,8 @@ type Instance struct {
 	// archivedWorkspace records where this archived off-box session's work lives
 	// (#5571 W8.5); nil for a live row or one archived before the field.
 	archivedWorkspace *ArchivedWorkspaceData
+	// move is the durable record of a backend move in progress (#8656).
+	move *MoveRecord
 	// placement is the daemon-projected place this row runs (#5571 W6.4). Set on
 	// a client row built from a snapshot, which has no runtime to derive it from.
 	placement *PlacementData

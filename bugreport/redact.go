@@ -395,6 +395,8 @@ func (r *redactor) redactInstanceData(d *session.InstanceData) {
 	// redacting it field by field, keeps a second copy of those locators out of the
 	// bundle.
 	d.Placement = nil
+	// A move (#8656) keeps only what clients see: its phase and backends.
+	d.Move = d.Move.ForClients()
 	if d.Title != "" {
 		d.Title = redactedMarker
 	}
@@ -512,6 +514,7 @@ func (r *redactor) redactInstanceData(d *session.InstanceData) {
 		if d.PendingAccountSwap.CarrySourceAccount != "" {
 			d.PendingAccountSwap.CarrySourceAccount = redactedMarker
 		}
+		redactRequireCarryOrigin(d.PendingAccountSwap)
 		// The same provider conversation id AgentConversation.ID is cleared for,
 		// and cleared the same way rather than marked: it is a resumable handle,
 		// so its VALUE is the sensitive part and its presence is not worth
@@ -610,6 +613,7 @@ func (r *redactor) redactInstanceData(d *session.InstanceData) {
 	if d.SetupHookFailed != "" {
 		d.SetupHookFailed = redactedMarker
 	}
+	d.SetupRunning = redactSetupRunning(d.SetupRunning) // same class as the note above (#5571 W2.6)
 	// AccountRefresh is the credential broker's verdict (#8340): it names the
 	// account and can quote a credential path under the AF home or the token
 	// endpoint's error text. Never token material, but user-chosen text.

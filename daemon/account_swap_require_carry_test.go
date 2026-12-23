@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"errors"
+	"os"
 	"testing"
 	"time"
 
@@ -19,6 +20,13 @@ import (
 // TestResumeFromLimitAbandonsACarryWhoseLaunchDidNotSurvive's fresh start.
 func TestResumeFromLimitReturnsARequireCarrySwapToItsOwnConversation(t *testing.T) {
 	m, repo, inst, backend := newAutoResumeManager(t, "", false, "continue", time.Now().Add(time.Hour))
+	// An ambient Claude home, as carryHandoffFixture gives one: the verdict
+	// re-plans the committed carry, and with no home to resolve af cannot
+	// place either copy, so it would rightly launch nothing. Here neither
+	// home holds the conversation, so nothing ran on "work" to lose.
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("CLAUDE_CONFIG_DIR", "")
+	require.NoError(t, os.Unsetenv("CLAUDE_CONFIG_DIR"))
 	configureLimitAccountCandidate(t, m, "work")
 	own := session.AgentConversationData{Agent: tmux.ProgramClaude, ID: carryHandoffConversationID,
 		CaptureKind: session.ConversationCaptureInjected}

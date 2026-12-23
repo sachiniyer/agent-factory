@@ -118,8 +118,17 @@ func (s *Sidebar) SetRailStatesShown(shown map[tree.RailState]bool) {
 		s.railPin = nil
 	}
 
+	// The row the cursor rests on decides, not the store binding: with the
+	// cursor on a pin that stays, a live binding whose state the change hid is
+	// stale, so it loses its exemption and the cursor stays put (#8580).
 	sel := s.proj.GetSelectedInstance()
-	if (sel != nil && s.filter.hides(s.railStateOf(sel))) || pinHidden {
+	s.railReleased = nil
+	selHidden := sel != nil && s.filter.hides(s.railStateOf(sel))
+	if selHidden && !pinHidden && s.railPin != nil && s.cursorArchivedInstance() == s.railPin {
+		s.railReleased = sel
+		selHidden = false
+	}
+	if selHidden || pinHidden {
 		// Re-home the cursor before the rebuild: the row it rests on is going
 		// (an exempt selection the change hid, or a released archived pin), so
 		// move it to the first shown row before the flatter list clamps the
@@ -168,13 +177,17 @@ func (s *Sidebar) selectInstanceRowAt(idx int) {
 // would pull the cursor off a row whose state merely changed under it (an agent
 // finishing its turn while Working is switched off), and leave a search pick or
 // a new session with nowhere to land. SetRailStatesShown moves the selection
-// off a row the user's own change hides, so the exemption only ever holds a row
-// the user went to.
+// off a row the user's own change hides, or releases a stale binding the
+// cursor is not on (railReleased), so the exemption only ever holds a row the
+// user went to.
 func (s *Sidebar) railExempt(inst *session.Instance) bool {
 	if inst == nil {
 		return false
 	}
-	return inst == s.proj.Naming() || inst == s.proj.GetSelectedInstance() || inst == s.railPin
+	if inst == s.proj.Naming() || inst == s.railPin {
+		return true
+	}
+	return inst == s.proj.GetSelectedInstance() && inst != s.railReleased
 }
 
 // cursorArchivedInstance is the archived session under the cursor, or nil when

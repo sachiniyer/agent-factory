@@ -272,7 +272,10 @@ type Manager struct {
 	// reservedArchiveDestinations holds active archive moves by (repoID, path).
 	// The owning instance identifies both the refusal and the release authority.
 	reservedArchiveDestinations map[string]*session.Instance
-	worktreeMissingUndurable    map[string]struct{} // owed flag writes (#5102); guarded by mu — see worktree_missing_poll.go
+	worktreeMissingUndurable    map[string]bool // owed flag writes (#5102), true once announced; guarded by mu — see worktree_missing_poll.go
+	// worktreeMissingWriteBackoff holds, per repo, when a worktree-missing pass
+	// may next try a write that failed for the whole file (#6976); guarded by mu.
+	worktreeMissingWriteBackoff map[string]time.Time
 	// reservedRemoteNames holds in-flight remote-hook slug reservations, keyed by
 	// the BARE slug — deliberately global, unlike every other name a session owns.
 	//
