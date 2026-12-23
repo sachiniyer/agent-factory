@@ -492,8 +492,11 @@ user's real home and mounts it only if it exists, so:
         SSH runtime's login key — nothing hands it to git inside a
         docker container).
       - An image `ENV` proxy (`ENV HTTPS_PROXY=…`) no longer reaches
-        af's provisioning git — only a `session_env_passthrough`
-        forward does.
+        af's provisioning git, nor the agent-server's own fetch and
+        archive push — only a `session_env_passthrough` forward with a
+        host value does. A forwarded spelling also sets its case twin
+        (`HTTPS_PROXY` ↔ `https_proxy`) to the operator's value for af's
+        own git, so an image twin cannot outrank it.
 
       The agent's panes still receive the image's environment
       verbatim. The scripts
@@ -508,10 +511,15 @@ user's real home and mounts it only if it exists, so:
       templates); an `AF_GIT_CONFIG` marker env carries the same roots
       to the agent-server's own fetch/push/worktree git, plus an
       `AF_GIT_FORWARDED` marker listing the bare names the operator
-      forwarded WITH a host value — af's git admits a trust name only
-      through that set, so a claimed-but-hostless passthrough entry
-      cannot deliver the image's own `GIT_SSL_NO_VERIFY` to the
-      credentialed fetch and push; af-blanked `-e NAME=` entries are
+      forwarded WITH a host value. Af's git admits a name only through
+      that set or a short allowlist — `PATH`, `HOME` and the
+      `GIT_AUTHOR_*`/`GIT_COMMITTER_*` identity for the archive snapshot
+      commit — the same rule as the provisioning wall (#8193). So a
+      claimed-but-hostless passthrough entry cannot deliver the image's
+      own `GIT_SSL_NO_VERIFY`, `GIT_TRACE*`/`GIT_CURL_VERBOSE` sinks,
+      `GIT_ALLOW_PROTOCOL`, `LD_PRELOAD`/`LD_LIBRARY_PATH`,
+      `OPENSSL_*`/`SSLKEYLOGFILE` or `KRB5_*` to the credentialed fetch
+      and push; af-blanked `-e NAME=` entries are
       admitted by their bare name (the empty value is af's, not the
       image's), and a `GIT_CONFIG_COUNT` whose required pairs did not
       all arrive usable is neutralized empty after the filter, the same

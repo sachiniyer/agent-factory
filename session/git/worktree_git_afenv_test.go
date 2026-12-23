@@ -8,8 +8,8 @@ import (
 // #7891 R1/N2: when the docker runtime marks the session (AF_GIT_CONFIG set
 // to the af-owned file), the agent-server's own git — the setup fetch, the
 // archive push, worktree_push — reads only config files af created, and
-// admits a trust-family name ONLY when the operator forwarded it with a
-// host value (the AF_GIT_FORWARDED set). A claimed-but-hostless passthrough
+// admits a trust-family name, like every name off the ambient allowlist,
+// ONLY when the operator forwarded it with a host value (the AF_GIT_FORWARDED set). A claimed-but-hostless passthrough
 // name would otherwise deliver the image's own value — GIT_SSL_NO_VERIFY=1
 // measured against the archive push — so it is dropped outright. Without
 // the marker the environment passes through byte-for-byte.
