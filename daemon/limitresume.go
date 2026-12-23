@@ -365,9 +365,16 @@ func (m *Manager) resumeLimitedSession(
 	// Record the attempt and set the backoff/interval gate BEFORE firing, so a
 	// resume that re-hits the wall on the very next tick is already throttled —
 	// never a hot re-limit loop.
+	//
+	// A candidate's preflight retries are throttled independently of the
+	// original wall, and a committed swap that is not at a wall retries its
+	// delivery on the ladder. A committed swap parked at a wall is retrying the
+	// identity that wall belongs to, so a reset-less wall keeps the configured
+	// interval (#8770).
 	ordinaryAttempt := ordinarySchedulable && !now.Before(ordinaryDue)
+	committedAtWall := accountSwap != nil && accountSwap.alreadySet && inst.LimitReached()
 	attempts, wait := m.limitResumeAttempted(
-		st, now, hadReset, retryInterval, ordinaryDue, ordinaryAttempt)
+		st, now, hadReset || (accountSwap != nil && !committedAtWall), retryInterval, ordinaryDue, ordinaryAttempt)
 
 	outcome, _, resumeErr := m.resumeFromLimitLockedWithAccount(repoID, key, inst, inst.Title, accountSwap)
 	if accountSwap != nil && accountSwap.fellBack && !hadReset && retryInterval > 0 {
