@@ -382,7 +382,7 @@ func (h helpTypeGeneral) toContentWidth(contentWidth int) string {
 			// 80x24 has no spare line once the naming form's checkout key (#8449)
 			// wraps its row to three.
 			{helpKey(keys.KeyKill), "Delete session · af-owned worktree and branch go too"},
-			{helpKey(keys.KeyHandoff), "Hand off to another agent"},
+			{helpKey(keys.KeyHandoff), "Hand off to another agent or backend"},
 			{helpKey(keys.KeySearch), "Search sessions"},
 			{helpKey(keys.KeyFilterRail), "Filter the rail by state · counts per state"},
 			{helpKey(keys.KeyArchive), "Archive locally · sandboxes publish work first"},

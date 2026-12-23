@@ -315,8 +315,6 @@ func (m *home) Update(msg tea.Msg) (_ tea.Model, titled tea.Cmd) {
 		return m, m.handoffCmd(msg.request)
 	case handoffDoneMsg:
 		return m.handleHandoffDone(msg)
-	case handoffMoveCatalogMsg:
-		return m.handleHandoffMoveCatalog(msg)
 	case moveCheckedMsg:
 		return m.handleMoveChecked(msg)
 	case startMoveMsg:

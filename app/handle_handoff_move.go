@@ -44,32 +44,20 @@ func (m *home) offerHandoffMove(backend string) {
 	m.selectionOverlay.Append(handoffMoveLabel(backend))
 }
 
-// handoffMoveCatalogMsg is the backend catalog's answer for a local row: hook
-// is a backend its sessions can move to.
-type handoffMoveCatalogMsg struct {
-	target handoffPickerTarget
-	hook   bool
-}
-
-// loadHandoffMoveCatalog asks the catalog whether the project offers a hook
-// sandbox a local session can move to. A failed read offers nothing.
-func (m *home) loadHandoffMoveCatalog(repoPath string) tea.Cmd {
-	target, fetch := m.handoffTarget, listBackendsThroughDaemon
-	return func() tea.Msg {
-		resp, err := fetch(repoPath)
-		hook := false
-		for _, b := range resp.Backends {
-			hook = hook || (err == nil && b.MoveTarget && b.Status == daemon.BackendAvailable)
+// handoffMoveCatalog reports whether the backend catalog the new-session form
+// loads offers a hook sandbox a local session of the project at repoPath can
+// move to. A failed read offers nothing. A var so tests answer without a daemon.
+var handoffMoveCatalog = func(repoPath string) bool {
+	resp, err := listBackendsThroughDaemon(repoPath)
+	if err != nil {
+		return false
+	}
+	for _, b := range resp.Backends {
+		if b.MoveTarget && b.Status == daemon.BackendAvailable {
+			return true
 		}
-		return handoffMoveCatalogMsg{target: target, hook: hook}
 	}
-}
-
-func (m *home) handleHandoffMoveCatalog(msg handoffMoveCatalogMsg) (tea.Model, tea.Cmd) {
-	if msg.hook && m.handoffTarget == msg.target {
-		m.offerHandoffMove("hook")
-	}
-	return m, nil
+	return false
 }
 
 // checkSessionMoveThroughDaemon is the check's seam: a read, so withDaemonHTTP.
@@ -116,10 +104,14 @@ func (m *home) openMoveConfirm(target handoffPickerTarget, backend string) tea.C
 	dialog := m.confirmationOverlay
 	dialog.SetPending("Checking whether it can move…")
 	check, req := checkSessionMoveThroughDaemon, target.moveRequest(backend, nil)
-	return tea.Batch(cmd, func() tea.Msg {
+	checkCmd := func() tea.Msg {
 		resp, err := check(req)
 		return moveCheckedMsg{dialog: dialog, target: target, backend: backend, resp: resp, err: err}
-	})
+	}
+	if cmd == nil {
+		return checkCmd
+	}
+	return tea.Batch(cmd, checkCmd)
 }
 
 // handleMoveChecked turns the check into the real confirmation, the discard

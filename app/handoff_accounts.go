@@ -14,19 +14,29 @@ type handoffAccountsLoadedMsg struct {
 	agent    string
 	response daemon.ListAccountsResponse
 	err      error
+	// moveHook is the backend catalog's answer, asked with the accounts for a
+	// local row: the project offers a hook sandbox to move to (#8656).
+	moveHook bool
 }
 
-func (m *home) loadHandoffAccounts(agent, path string) tea.Cmd {
-	target, fetch := m.handoffTarget, listAccountsThroughDaemon
+// loadHandoffAccounts loads the picker's accounts and, with askMove, whether
+// the row can move to a hook sandbox — one command, so the picker opens at
+// once and the answers land together.
+func (m *home) loadHandoffAccounts(agent, path string, askMove bool) tea.Cmd {
+	target, fetch, catalog := m.handoffTarget, listAccountsThroughDaemon, handoffMoveCatalog
 	return func() tea.Msg {
 		resp, err := fetch("", path)
-		return handoffAccountsLoadedMsg{target: target, agent: agent, response: resp, err: err}
+		return handoffAccountsLoadedMsg{target: target, agent: agent, response: resp, err: err,
+			moveHook: askMove && catalog(path)}
 	}
 }
 
 func (m *home) handleHandoffAccountsLoaded(msg handoffAccountsLoadedMsg) (tea.Model, tea.Cmd) {
 	if m.state != stateSelectHandoffAgent || m.handoffTarget != msg.target {
 		return m, nil
+	}
+	if msg.moveHook {
+		m.offerHandoffMove("hook") // a rebuild below carries it again
 	}
 	selected := m.resolveSessionActionTarget(msg.target)
 	if selected == nil || selected.CurrentAgentName() != msg.agent {

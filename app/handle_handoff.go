@@ -186,12 +186,8 @@ func (m *home) handleHandoff() (tea.Model, tea.Cmd) {
 	m.handoffTarget = captureSessionActionTarget(selected, m.repoID)
 	m.selectionOverlay = overlay.NewSelectionOverlay("Hand off to", choices)
 	m.state = stateSelectHandoffAgent
-	cmds := []tea.Cmd{m.loadHandoffAccounts(current, selected.GetRepoPath())}
-	if !selected.StreamsViaAgentServer() {
-		// A local row may move to a hook sandbox: the catalog says (#8656).
-		cmds = append(cmds, m.loadHandoffMoveCatalog(selected.GetRepoPath()))
-	}
-	return m, tea.Batch(cmds...)
+	// A local row may move to a hook sandbox: the backend catalog says (#8656).
+	return m, m.loadHandoffAccounts(current, selected.GetRepoPath(), !selected.StreamsViaAgentServer())
 }
 
 // handleStateSelectHandoffAgent handles key events while the handoff agent

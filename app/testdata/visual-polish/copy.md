@@ -78,7 +78,7 @@
 | api/sessions_lifecycle.go | Archive is the default way to finish with a session: tear down its tmux ⏎ and move its git worktree out to the global archive directory | 133 | Archive keeps a session restorable. Locally, stop its terminals ⏎ and move its owned git worktree to the global archive directory | 127 |
 | app/handle_tabs.go | VS Code | 7 | VS Code (web UI) | 16 |
 | app/account_picker.go | Ambient identity (the agent's own login) | 40 | Use the agent's own login (no default configured) | 49 |
-| app/help.go |  | 0 | Hand off to another agent | 25 |
+| app/help.go |  | 0 | Hand off to another agent or backend | 36 |
 | app/help.go |  | 0 | Search sessions | 15 |
 | app/handle_actions.go | [!] Archive session '%s'? ⏎  ⏎ Its tmux is torn down and its worktree is moved out to the archive directory (branch + uncommitted changes preserved). Restore later with %s. | 168 | Archive session '%s'? ⏎  ⏎ Local: stop terminals and move the worktree to the archive. ⏎ Sandboxes: publish work, then remove the sandbox. ⏎ Restore with %s. | 149 |
 | app/restore_confirm.go | [!] Restore remote session '%s'? ⏎  ⏎ If its sandbox can't be reached, restore refuses to replace it because unreachability is not proof that it is gone. If the sandbox answers that its agent is gone, restore provisions a fresh one from the last pushed commit and discards any changes on the old sandbox that were never pushed. A reachable live sandbox just reconnects, losing nothing. | 381 | Restore sandbox session '%s'? ⏎  ⏎ Reconnects if live. A dead agent's sandbox is pushed first. ⏎ An absent sandbox is restored from its last pushed state — never-pushed changes are lost. ⏎ Restore refuses when reachability is uncertain. | 228 |
