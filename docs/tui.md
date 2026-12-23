@@ -178,7 +178,8 @@ For a named long-running command or a web preview with a URL/port, use
   show up under a new session that reuses its title.
 - **`p`** opens the selected session's proposals: every proposal of its
   project, newest edit first, with its doc count and the sessions attached to
-  it. **New proposal…** asks for a name (lowercase letters, digits and dashes)
+  it. **New proposal…** asks for a name (lowercase letters, digits and dashes;
+  the dimmed `auth-rework` is only an example, so an empty name is refused)
   and starts one from the doc templates; a proposal's row attaches the session
   to it; **Detach** drops the session's attachment. Starting or attaching
   opens the proposal's Docs tab beside the agent and briefs the agent with the

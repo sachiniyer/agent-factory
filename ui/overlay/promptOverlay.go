@@ -62,6 +62,8 @@ type PromptOverlay struct {
 	// for the jump field, the tab it would land on or "no match" (#5587).
 	// Rendered between the field and the hint, only when set.
 	status string
+	// statusIsError renders status as a refusal (SetError), not a hint.
+	statusIsError bool
 	// selected marks the seeded value as selected, the web's input.select()
 	// (#8645): the first typed character replaces it, a delete clears it, and
 	// any other key just drops the selection and edits from the end.
@@ -202,6 +204,9 @@ func (p *PromptOverlay) Render() string {
 	}
 	if p.status != "" {
 		statusStyle := lipgloss.NewStyle().Foreground(t.InkMuted)
+		if p.statusIsError {
+			statusStyle = lipgloss.NewStyle().Foreground(t.Dead).Bold(true)
+		}
 		lines = append(lines, truncateOverlayLine(statusStyle.Render(p.status), textRect.W))
 	}
 	lines = append(lines, "")
@@ -255,5 +260,12 @@ func (p *PromptOverlay) SetCompact() {
 // (#5587). The caller owns the text — for the jump field it is the tab the
 // current query would land on, or why it lands nowhere. Empty clears it.
 func (p *PromptOverlay) SetStatus(status string) {
-	p.status = status
+	p.status, p.statusIsError = status, false
+}
+
+// SetError sets the status line to a refused submit, in the error colour the
+// task form's own refusals use, so it reads as the web modal's error line
+// rather than another muted hint (#8570).
+func (p *PromptOverlay) SetError(msg string) {
+	p.status, p.statusIsError = msg, true
 }
