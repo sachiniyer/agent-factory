@@ -205,6 +205,47 @@ func sessionHomeMarker(cmdExec cmd.Executor, sanitizedName string) (home string,
 	return sessionEnvMarker(cmdExec, sanitizedName, EnvMarkerHome, "")
 }
 
+// errSessionNotThisHomes marks a tmux session af refuses to treat as its own
+// (#8109): session names carry no af home, so two homes under one uid can hold
+// the same name, and only the AF_HOME marker tells them apart.
+var errSessionNotThisHomes = errors.New("tmux session is not proven to belong to this af home")
+
+// sessionOwnershipRefusal is the home check every probe that answers "exists"
+// and every close() makes before acting on a session by name. It returns nil
+// when the session's AF_HOME marker names this home, or when the session
+// carries no marker at all: a pre-marker build or tmux < 3.2 stamps none, and
+// refusing those would strand every pre-upgrade session; unmarked reports that
+// case so close() can log the guess it acts on. Everything else wraps
+// errSessionNotThisHomes: a marker naming another home is a refusal, and a
+// marker that cannot be read or proven is unknown — never ours, never dead.
+// A read that timed out keeps ErrTmuxTimeout reachable.
+func sessionOwnershipRefusal(cmdExec cmd.Executor, sanitizedName string) (unmarked bool, err error) {
+	home, present, err := sessionHomeMarker(cmdExec, sanitizedName)
+	if err != nil {
+		return false, fmt.Errorf("%w: cannot read tmux session %s's %s marker: %w", errSessionNotThisHomes, sanitizedName, EnvMarkerHome, err)
+	}
+	if !present {
+		return true, nil
+	}
+	ownHome, err := afHomeDir()
+	if err != nil {
+		return false, fmt.Errorf("%w: cannot resolve this af home to compare with tmux session %s's marker %q: %w", errSessionNotThisHomes, sanitizedName, home, err)
+	}
+	switch classifyHomeDir(home, ownHome) {
+	case homeSame:
+		return false, nil
+	case homeForeign:
+		return false, fmt.Errorf("%w: tmux session %s belongs to af home %s, not this one (%s); af leaves it alone",
+			errSessionNotThisHomes, sanitizedName, home, ownHome)
+	default:
+		// Relative or unstat-able: classifyHomeDir explains why a relative
+		// path proves nothing (#7433).
+		return false, fmt.Errorf("%w: tmux session %s's home marker %q cannot be proven to name this af home (%s), so af leaves it alone; "+
+			"if AGENT_FACTORY_HOME is a relative path, set it to an absolute one",
+			errSessionNotThisHomes, sanitizedName, home, ownHome)
+	}
+}
+
 // sessionEnvMarker binds the query, response parser, and absence classifier to
 // one marker name so readers cannot accidentally classify a different variable.
 // socket pins the show-environment reads to a specific tmux server (empty =
