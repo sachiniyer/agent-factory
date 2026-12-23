@@ -102,7 +102,11 @@ func (m *MoveSandbox) CarryConversation(mc *MoveCarry, stageDir string) (AgentCo
 		return AgentConversationData{}, err
 	}
 	defer f.Close()
-	if out, err := m.shell.Run(sshProvisionStepTimeout, m.carryStore(c.agent)+carryInstallScript, f, true); err != nil {
+	storeScript, err := m.carryStore(c.agent)
+	if err != nil {
+		return AgentConversationData{}, fmt.Errorf("the sandbox's %s store could not be located, so the conversation could not be carried: %w", c.agent, err)
+	}
+	if out, err := m.shell.Run(sshProvisionStepTimeout, storeScript+carryInstallScript, f, true); err != nil {
 		return AgentConversationData{}, fmt.Errorf("it could not be installed in the sandbox: %s: %w", strings.TrimSpace(string(out)), err)
 	}
 	return mc.conv, nil
@@ -184,17 +188,86 @@ func addCarryFile(tw *tar.Writer, path, name string) (string, error) {
 }
 
 // carryStore sets $store to the provider store the sandbox's agent reads.
-func (m *MoveSandbox) carryStore(agent string) string {
+func (m *MoveSandbox) carryStore(agent string) (string, error) {
 	if m.accountScoped {
-		return "store=" + shellQuote(path.Dir(m.worktree)+"/"+sshAccountSubdir) + "\n"
+		return "store=" + shellQuote(path.Dir(m.worktree)+"/"+sshAccountSubdir) + "\n", nil
 	}
-	// The agent-server's own environment: the identity file it sources.
-	p := shellQuote(path.Dir(m.worktree) + "/" + sshIdentityEnvName)
-	env := "if [ -f " + p + " ]; then set -a; . " + p + "; set +a; fi\n"
+	// The agent-server's own environment: af-remote.env (when the operator
+	// configured an injection) is sourced before af-identity.env, matching the
+	// launch's ordering in startAgentServer, so an operator remote_env injection
+	// of CLAUDE_CONFIG_DIR/CODEX_HOME/HOME is honoured. The destination
+	// program's command-local assignments are resolved with the same model the
+	// source side's carrySourceHome applies, so the install store matches the
+	// store the launched agent reads.
+	sessionDir := path.Dir(m.worktree)
+	remoteEnv := shellQuote(sessionDir + "/" + RemoteEnvFileName)
+	identityEnv := shellQuote(sessionDir + "/" + sshIdentityEnvName)
+	env := "if [ -f " + remoteEnv + " ]; then set -a; . " + remoteEnv + "; set +a; fi\n" +
+		"if [ -f " + identityEnv + " ]; then set -a; . " + identityEnv + "; set +a; fi\n"
+	store, fallback, err := carryDestinationStore(m.program, m.worktree, agent)
+	if err != nil {
+		return "", err
+	}
+	if store != "" {
+		return env + "store=" + shellQuote(store) + "\n", nil
+	}
+	return env + "store=" + fallback + "\n", nil
+}
+
+// carryDestinationStore resolves the provider store the sandbox's agent reads
+// from the destination program's command-local assignments, mirroring the
+// source side's carrySourceHome (claudeTranscriptLaunchContext /
+// tmux.CodexHomeFromCommand). It returns the resolved store path, or when the
+// program does not override the store variable, a shell fallback expression
+// that reads from the environment the carry script sourced (af-remote.env +
+// af-identity.env + the remote login env). An unresolvable program (shell
+// expansion, an unset/clear of the store variable or HOME) is an error so the
+// carry is declined rather than installed into a store the agent never reads.
+func carryDestinationStore(program, workDir, agent string) (store string, fallback string, err error) {
+	var storeVar, subdir string
 	if agent == tmux.ProgramClaude {
-		return env + `store="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"` + "\n"
+		storeVar, subdir = "CLAUDE_CONFIG_DIR", ".claude"
+	} else {
+		storeVar, subdir = "CODEX_HOME", ".codex"
 	}
-	return env + `store="${CODEX_HOME:-$HOME/.codex}"` + "\n"
+	fallbackExpr := `"${` + storeVar + `:-$HOME/` + subdir + `}"`
+	if strings.TrimSpace(program) == "" {
+		return "", fallbackExpr, nil
+	}
+	launch, err := tmux.CommandEnvironmentFromCommand(program, workDir)
+	if err != nil {
+		return "", "", fmt.Errorf("the destination program's environment could not be resolved: %w", err)
+	}
+	resolve := func(name, p string) (string, error) {
+		if filepath.IsAbs(p) {
+			return filepath.Clean(p), nil
+		}
+		if !launch.LaunchDirKnown() {
+			return "", fmt.Errorf("%s is the relative path %q and af cannot tell which directory the destination command runs in; use an absolute path so af can follow where the agent reads its config", name, p)
+		}
+		return filepath.Clean(filepath.Join(launch.WorkingDir, p)), nil
+	}
+	if override := launch.Override(storeVar); override.Present {
+		if !override.Set || strings.TrimSpace(override.Value) == "" {
+			return "", "", fmt.Errorf("the destination program unsets or clears %s, so the store the agent reads cannot be located", storeVar)
+		}
+		resolved, err := resolve(storeVar, override.Value)
+		if err != nil {
+			return "", "", err
+		}
+		return resolved, "", nil
+	}
+	if override := launch.Override("HOME"); override.Present {
+		if !override.Set || strings.TrimSpace(override.Value) == "" {
+			return "", "", fmt.Errorf("the destination program unsets or clears HOME, so the store the agent reads cannot be located")
+		}
+		resolved, err := resolve("HOME", override.Value)
+		if err != nil {
+			return "", "", err
+		}
+		return filepath.Join(resolved, subdir), "", nil
+	}
+	return "", fallbackExpr, nil
 }
 
 // carryInstallScript extracts the archive on stdin into a scratch directory of
