@@ -32,13 +32,13 @@ import (
 // (accounts, config, the project registry, proposals, daemon state).
 func TestSandboxScopeTableIsPinned(t *testing.T) {
 	want := []string{
-		"/v1/AddTask", "/v1/AnswerQuestion", "/v1/ArchiveSession", "/v1/AskQuestion", "/v1/CheckMail",
-		"/v1/CloseTab", "/v1/ConfirmHandoffDelivery",
-		"/v1/CreateSession", "/v1/CreateTab", "/v1/DeliverPrompt", "/v1/FinishDispatch", "/v1/FollowClaudeConversation", "/v1/GetMail",
+		"/v1/AddTask", "/v1/AnswerQuestion", "/v1/ArchiveSession", "/v1/AskQuestion", "/v1/AttachProposal", "/v1/CheckMail",
+		"/v1/CheckpointProposal", "/v1/CloseTab", "/v1/ConfirmHandoffDelivery",
+		"/v1/CreateSession", "/v1/CreateTab", "/v1/DeliverPrompt", "/v1/DetachProposal", "/v1/FinishDispatch", "/v1/FollowClaudeConversation", "/v1/GetMail",
 		"/v1/GetQuestion",
 		"/v1/GitCredential", "/v1/HandoffSession", "/v1/HandoffSessionV2", "/v1/KillSession", "/v1/ListBackends",
 		"/v1/ListMail", "/v1/ListOnComplete", "/v1/ListPrograms", "/v1/ListQuestions", "/v1/ListTasks", "/v1/PreviewSession",
-		"/v1/PruneSessions", "/v1/RemoveTask", "/v1/RenameTab", "/v1/ReorderTab", "/v1/RestartTask",
+		"/v1/PruneSessions", "/v1/PullProposalChanges", "/v1/ReadProposalDoc", "/v1/RemoveTask", "/v1/RenameTab", "/v1/ReorderTab", "/v1/RestartTask",
 		"/v1/RestoreArchived", "/v1/RestoreSession", "/v1/ResumeFromLimit", "/v1/SendMail", "/v1/SendPrompt",
 		"/v1/SetAttention", "/v1/SetConversation", "/v1/Snapshot", "/v1/SuggestSessionName", "/v1/TriggerTask",
 		"/v1/UpdateTask",
@@ -48,9 +48,9 @@ func TestSandboxScopeTableIsPinned(t *testing.T) {
 		got = append(got, path)
 	}
 	sort.Strings(got)
-	// The agent guidance relies on this table too: a sandbox session is not
-	// taught the proposal verbs because none of their routes is here
-	// (session.guidanceCaps.HostStores). Admitting one means teaching it there.
+	// The agent guidance relies on this table too: a sandbox session is taught
+	// only the proposal verbs its working copy uses (#8654), because only their
+	// routes are here (session.guidanceCaps.WorkingCopy).
 	assert.Equal(t, want, got, "the sandbox scope changed: every entry needs its own handler-side owner constraint")
 
 	for _, path := range []string{
@@ -62,11 +62,11 @@ func TestSandboxScopeTableIsPinned(t *testing.T) {
 		"/v1/ListProjects", "/v1/ListDirectory", "/v1/RegisterProject", "/v1/DeleteProject",
 		"/v1/RebindProject", "/v1/RebindProjectGuarded", "/v1/SetProjectColor",
 		"/v1/CheckHost", "/v1/ResetPushTrust",
-		// Proposals: a different authority family, never part of a session's af.
-		"/v1/ListProposals", "/v1/GetProposal", "/v1/StartProposal", "/v1/AttachProposal",
-		"/v1/DetachProposal", "/v1/AddProposalDoc", "/v1/RemoveProposalDoc",
-		"/v1/ReadProposalDoc", "/v1/SaveProposalDoc", "/v1/WriteProposalDoc",
-		"/v1/PullProposalChanges", "/v1/CheckpointProposal",
+		// Proposals beyond the working copy's five verbs (#8654): listing the
+		// project's proposals, writing the store's files, and the editor's save.
+		"/v1/ListProposals", "/v1/GetProposal", "/v1/StartProposal",
+		"/v1/AddProposalDoc", "/v1/RemoveProposalDoc",
+		"/v1/SaveProposalDoc", "/v1/WriteProposalDoc",
 		// Handoff admin, streaming previews, daemon lifecycle and poll leases.
 		"/v1/HandoffStatus", "/v1/HandoffReset", "/v1/Preview", "/v1/WorkspaceFacts",
 		"/v1/PauseStatusPoll", "/v1/ResumeStatusPoll", "/v1/health",
@@ -271,6 +271,11 @@ func TestSandboxScope_SnapshotResolvesPendingCallerAndFlagsGone(t *testing.T) {
 		"get a question":    {"/v1/GetQuestion", `{"id":"x"}`},
 		"list questions":    {"/v1/ListQuestions", `{}`},
 		"answer a question": {"/v1/AnswerQuestion", `{"id":"x","text":"t"}`},
+		"attach a proposal": {"/v1/AttachProposal", `{"slug":"p","working_copy":true}`},
+		"detach":            {"/v1/DetachProposal", `{}`},
+		"read a doc":        {"/v1/ReadProposalDoc", `{"slug":"p","doc":"goals"}`},
+		"pull changes":      {"/v1/PullProposalChanges", `{}`},
+		"checkpoint":        {"/v1/CheckpointProposal", `{"working_copy":true}`},
 	} {
 		code, out := f.call(t, pendingSecret, tc[0], tc[1])
 		assert.Containsf(t, out, scopeRefusal,

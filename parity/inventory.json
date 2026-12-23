@@ -1902,7 +1902,7 @@
       },
       "verdict": "parity",
       "issue": "#6753",
-      "notes": "The web's Proposal modal (the session Actions menu) and the TUI's proposal picker (`p`, #8449 TP-8, owner decision 2026-12-17) start a proposal, attach the session to an existing one over ListProposals, or detach it — the same daemon routes the CLI verbs call, so the surfaces cannot disagree (#6753 closed the step-2b web gap). PullProposalChanges and CheckpointProposal stay off both UIs on purpose: they are the agent's cursor verbs (`af proposal changes|checkpoint` run inside the session), and the agent reads the user's edits itself with `af proposal changes`. The web and the TUI address the project by session_id for every proposal route they call (field_coverage). goals.md's non-goal ('The TUI does not get an editor') scopes out editing docs, not these verbs: the TUI starts, attaches and detaches, and the docs are edited by agents and through the web. The web's and the TUI's start/attach opt into daemon delivery of the rules contract (deliver_rules, #6755): the daemon pastes Rules() into the agent's pane once, only into a pane that can take it, so both surfaces leave the agent briefed — the CLI instead prints the rules field for the agent to read."
+      "notes": "The web's Proposal modal (the session Actions menu) and the TUI's proposal picker (`p`, #8449 TP-8, owner decision 2026-12-17) start a proposal, attach the session to an existing one over ListProposals, or detach it — the same daemon routes the CLI verbs call, so the surfaces cannot disagree (#6753 closed the step-2b web gap). PullProposalChanges and CheckpointProposal stay off both UIs on purpose: they are the agent's cursor verbs (`af proposal changes|checkpoint` run inside the session), and the agent reads the user's edits itself with `af proposal changes`. The web and the TUI address the project by session_id for every proposal route they call (field_coverage). goals.md's non-goal ('The TUI does not get an editor') scopes out editing docs, not these verbs: the TUI starts, attaches and detaches, and the docs are edited by agents and through the web. The web's and the TUI's start/attach opt into daemon delivery of the rules contract (deliver_rules, #6755): the daemon pastes Rules() into the agent's pane once, only into a pane that can take it, so both surfaces leave the agent briefed — the CLI instead prints the rules field for the agent to read. An off-box session's own af reaches AttachProposal, DetachProposal, ReadProposalDoc, PullProposalChanges and CheckpointProposal through its sandbox callback credential, bound to that session (#8654): AttachProposal and CheckpointProposal take working_copy (and the checkpoint docs) for the in-sandbox working copy, which only that af keeps, so the web and the TUI never send them."
     },
     {
       "id": "proposal.docs",
@@ -2876,6 +2876,14 @@
         "cli": {
           "deliver_rules": {
             "ok": "Web-only (#6755). `af proposal attach` runs INSIDE the agent's pane and prints the rules to its stdout — that print IS the delivery, so asking the daemon to also paste them would brief the agent twice. The web's attach never runs af in the pane, so it sets the flag and the daemon owes the delivery instead."
+          },
+          "working_copy": {
+            "ok": "Sandbox-only (#8654). It marks the in-sandbox af that keeps a working copy of the docs, and a sandbox credential's attach is refused without it. This surface attaches a session whose agent opens the store's docs directly, so it never keeps a working copy. The in-sandbox `af proposal attach` that sets it is the follow-up to this route change."
+          }
+        },
+        "tui": {
+          "working_copy": {
+            "ok": "Sandbox-only (#8654). It marks the in-sandbox af that keeps a working copy of the docs, and a sandbox credential's attach is refused without it. This surface attaches a session whose agent opens the store's docs directly, so it never keeps a working copy."
           }
         }
       },
@@ -3373,6 +3381,16 @@
             "ok": "The TUI addresses every proposal route by the selected session's id, as the web does: the daemon resolves the project from the session, so a repo_id or repo_path would add nothing."
           }
         }
+      },
+      "CheckpointProposalRequest": {
+        "cli": {
+          "docs": {
+            "ok": "Sandbox-only (#8654): an off-box session's working copy sends the docs it changed. The CLI on the daemon's machine checkpoints the store's files on disk, which needs no docs. The in-sandbox `af proposal checkpoint` that sends them is the follow-up to this route change."
+          },
+          "working_copy": {
+            "ok": "Sandbox-only (#8654): it marks a working copy's checkpoint, and a sandbox credential's checkpoint is refused without it. The CLI on the daemon's machine checkpoints the store's files on disk. The in-sandbox `af proposal checkpoint` that sets it is the follow-up to this route change."
+          }
+        }
       }
     },
     "web_rpcs": {
@@ -3660,6 +3678,11 @@
       "StartProposal": {
         "docs": {
           "ok": "The web start form takes only the slug: the daemon's empty docs IS the CLI's no-flag default (the full built-in template set), and no route serves the template enum for a picker to offer subsets — hardcoding a doc list in the client is exactly the drift the enum derivations exist to prevent."
+        }
+      },
+      "AttachProposal": {
+        "working_copy": {
+          "ok": "Sandbox-only (#8654). It marks the in-sandbox af that keeps a working copy of the docs, and a sandbox credential's attach is refused without it. This surface attaches a session whose agent opens the store's docs directly, so it never keeps a working copy."
         }
       }
     }

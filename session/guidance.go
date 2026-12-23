@@ -37,9 +37,9 @@ type guidanceCaps struct {
 	// HostStores: the session's af calls reach the daemon host's proposal
 	// store. A local worktree's agent calls af over the host's own
 	// socket; an agent in a remote workspace calls it with the scoped sandbox
-	// credential, and no proposal route admits that credential
-	// (daemon/httproutes.go: none is sandboxAllowed). False drops the proposal
-	// verbs, and the proposal skill, from the guidance.
+	// credential, which reaches only the five routes a working copy of the
+	// docs needs (#8654), and its af does not keep that copy yet. False drops
+	// the proposal verbs, and the proposal skill, from the guidance.
 	HostStores bool
 }
 

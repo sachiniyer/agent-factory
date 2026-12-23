@@ -75,7 +75,10 @@ An empty `edits` array means that nobody else changed the proposal.
 - Unknown slug: the error lists the slugs that exist.
 - Off-box session (docker, ssh, sandbox): `start` and `attach` fail, because
   the agent cannot open the docs on the daemon host. The error asks for a
-  session with a local worktree. See future.md for remote agents.
+  session with a local worktree. The daemon routes an off-box session's own af
+  will use to keep a working copy are open to its sandbox credential (see
+  [Sandbox credential](#sandbox-credential)); the CLI flow that uses them is
+  not built yet (future.md).
 
 ## HTTP (step 2)
 
@@ -83,7 +86,8 @@ The CLI and the Docs tab use these routes. They follow the conventions of
 `daemon/httproutes.go`:
 
 - Every route is `POST /v1/<Verb>` with a JSON body, under the existing daemon
-  auth. No route is open to the sandbox credential.
+  auth. Five routes are open to an off-box session's sandbox credential; see
+  [Sandbox credential](#sandbox-credential).
 - Every reply is the shared envelope `{"data": …, "error": null}`. A failure is
   `{"data": null, "error": {"message": "…", "code": "…"}}` with status 500,
   except the save conflict below (409).
@@ -113,7 +117,7 @@ or `api.md`). Replies always use the file name (`api.md`).
 | `POST /v1/ListProposals` | target | `{proposals: [proposal]}`, newest edit first |
 | `POST /v1/GetProposal` | target, `slug` | `proposal detail` |
 | `POST /v1/StartProposal` | `session_id`, `slug`, `docs`, `deliver_rules` (optional) | `attached proposal` |
-| `POST /v1/AttachProposal` | `session_id`, `slug` (optional), `deliver_rules` (optional) | `attached proposal` |
+| `POST /v1/AttachProposal` | `session_id`, `slug` (optional), `deliver_rules` (optional), `working_copy` (optional) | `attached proposal` |
 | `POST /v1/DetachProposal` | `session_id` | `{slug, detached, tab}` |
 | `POST /v1/AddProposalDoc` | target, `slug`, `name`, `author` | `{slug, doc, path, commit}` |
 | `POST /v1/RemoveProposalDoc` | target, `slug`, `doc`, `author` | `{slug, doc, path, commit}`; the doc stays in history |
@@ -121,7 +125,7 @@ or `api.md`). Replies always use the file name (`api.md`).
 | `POST /v1/SaveProposalDoc` | target, `slug`, `doc`, `text`, `base`, `writer`, `seq` | `{slug, doc, text, commit, merged}`, or 409 |
 | `POST /v1/WriteProposalDoc` | target, `slug`, `doc`, `text`, `author` | `{slug, doc, path, commit, author}` |
 | `POST /v1/PullProposalChanges` | `session_id` | the `changes` output above |
-| `POST /v1/CheckpointProposal` | `session_id` | `{slug, commit, cursor, unseen}` |
+| `POST /v1/CheckpointProposal` | `session_id`, `working_copy` (optional), `docs` (optional) | `{slug, commit, cursor, unseen, docs}`; `docs` only for a working copy |
 
 Shapes:
 
@@ -177,9 +181,49 @@ Shapes:
   fields are absent.
 - `author` is `human`, `agent` or `external`. `agent` needs `session_id`, and
   the commit records that session. The Docs tab sends `human`.
+- `working_copy` on `CheckpointProposal` makes it an off-box session's
+  checkpoint of its working copy (#8654), and `docs` is then `[{doc, text,
+  base}]`, one entry for each doc it changed, with `base` the commit it read that doc at. The daemon merges each
+  doc with the edits others made since `base`, the same three-way merge the
+  Docs tab's save uses, and commits the docs that merge as one agent commit for
+  the session. Each reply entry is `{doc, status, text, theirs, base}`, where
+  `status` is `saved`, `merged` (`text` is the result), `conflict` (not
+  committed; `text` holds both versions between `<<<<<<< af: your edit` and
+  `>>>>>>> af: proposal at <commit>`, `theirs` the doc at `base`), `removed`
+  (someone else removed the doc; nothing committed), or `unresolved` (the text
+  still holds af's own conflict markers; nothing committed). `base` is the
+  commit the working copy now holds the doc at. Without `working_copy` the
+  checkpoint commits the store's files on disk, as before; with it, an empty
+  `docs` commits nothing.
 - `ReadProposalDoc` first commits uncommitted edits of that doc as `external`,
   and publishes that commit as a `proposal.changed` event. Then `text` is the doc at `commit`, and the tab can send that `commit` as
   the `base` of its next save.
+
+### Sandbox credential
+
+An off-box session's agent cannot open the docs in the daemon's store, so its
+own af keeps a working copy in the sandbox and syncs it over the session's
+callback credential (`AF_DAEMON_URL`/`AF_DAEMON_TOKEN`, #8654). That
+credential reaches five routes, each acting as the credential's own session in
+its own project. A `session_id`, `repo_id` or `repo_path` in the request is
+ignored, and the daemon stamps commits with the credential's session.
+
+| Route | For the sandbox credential |
+|---|---|
+| `AttachProposal` | `working_copy: true` is required. The reply has no `path` and no `rules`, because both name the daemon host's layout. |
+| `DetachProposal` | Detaches the credential's session. |
+| `ReadProposalDoc` | Only the proposal the session is attached to. |
+| `PullProposalChanges` | The session's own cursor. |
+| `CheckpointProposal` | `working_copy: true` is required, with `docs` empty when nothing changed. The store's files on disk are never committed under the session's name. |
+
+A slug in another project, one the session is not attached to, and one that
+does not exist get the same refusal, so the routes reveal nothing about other
+proposals. An older in-sandbox af, which sends no `working_copy`, is
+told it is too old. A request body over the daemon's 16 MiB limit is refused
+before anything is done, with a message that says so; the store's own limit is
+8 MiB per doc. Starting a proposal, listing proposals and adding or removing
+docs stay closed to the sandbox credential, and so do attach and start for an
+off-box session from the web, the TUI or the operator's CLI.
 
 ### Save and merge
 
