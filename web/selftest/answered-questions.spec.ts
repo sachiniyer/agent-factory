@@ -92,6 +92,7 @@ test("a session's answered questions: a top-bar button opens them over the termi
 
   await button.click();
   await expect(list).toBeVisible();
+  await expect(list.locator(".af-answered-heading")).toHaveText(`Answered questions (${COUNT})`);
   const entries = list.locator(".af-answered-entry");
   await expect(entries).toHaveCount(COUNT);
   // Newest first, each with its question, its answer and who answered.

@@ -7986,6 +7986,17 @@ var Menu = [
   ["path", { d: "M4 19h16" }]
 ];
 
+// node_modules/lucide/dist/esm/icons/message-square-check.mjs
+var MessageSquareCheck = [
+  [
+    "path",
+    {
+      d: "M22 17a2 2 0 0 1-2 2H6.828a2 2 0 0 0-1.414.586l-2.202 2.202A.7.7 0 0 1 2 21.286V5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2z"
+    }
+  ],
+  ["path", { d: "m9 11 2 2 4-4" }]
+];
+
 // node_modules/lucide/dist/esm/icons/mic.mjs
 var Mic = [
   ["path", { d: "M12 19v3" }],
@@ -8117,6 +8128,7 @@ var ICONS = {
   "git-branch": GitBranch,
   link: Link,
   menu: Menu,
+  "message-check": MessageSquareCheck,
   mic: Mic,
   "octagon-x": OctagonX,
   panels: PanelsTopLeft,
@@ -8733,7 +8745,7 @@ function terminalChrome(opts) {
   const voice = voiceButton("af-ghost af-term-action af-term-voice", () => opts.voiceTarget?.() ?? null);
   const answered = actionsDisclosure(answeredLabel(0));
   answered.trigger.className = "af-ghost af-term-action af-term-answered";
-  answered.trigger.replaceChildren(icon("circle-question"));
+  answered.trigger.replaceChildren(icon("message-check"));
   answered.el.className += " af-term-answered-wrap";
   answered.panel.className += " af-answered-menu";
   answered.el.hidden = true;
@@ -26151,6 +26163,7 @@ lucide/dist/esm/icons/git-branch.mjs:
 lucide/dist/esm/icons/link.mjs:
 lucide/dist/esm/icons/loader-circle.mjs:
 lucide/dist/esm/icons/menu.mjs:
+lucide/dist/esm/icons/message-square-check.mjs:
 lucide/dist/esm/icons/mic.mjs:
 lucide/dist/esm/icons/octagon-x.mjs:
 lucide/dist/esm/icons/panels-top-left.mjs:

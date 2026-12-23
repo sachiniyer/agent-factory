@@ -248,7 +248,9 @@ export function terminalChrome(opts: { title: string; placement?: { detail: stri
   // it, and nothing remembers it open.
   const answered = actionsDisclosure(answeredLabel(0));
   answered.trigger.className = "af-ghost af-term-action af-term-answered";
-  answered.trigger.replaceChildren(icon("circle-question"));
+  // A speech bubble with a check — answered questions — and not a circled
+  // question mark, which reads as help next to "? Keys".
+  answered.trigger.replaceChildren(icon("message-check"));
   answered.el.className += " af-term-answered-wrap";
   answered.panel.className += " af-answered-menu";
   answered.el.hidden = true;

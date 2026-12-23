@@ -145,10 +145,12 @@ test("the list holds the entries newest first, and says when only the newest are
   const { restore } = installFakeDom();
   try {
     const nodes = answeredList(history(2, [answered("q2"), answered("q1")])).map(fake);
-    assert.equal(nodes.length, 1);
-    assert.deepEqual(nodes[0].querySelectorAll(".af-answered-entry").map((e) => e.dataset.questionId), ["q2", "q1"]);
+    assert.equal(nodes.length, 2);
+    assert.equal(nodes[0].textContent, "Answered questions (2)", "a heading says what the list is (no tooltip on a phone)");
+    assert.deepEqual(nodes[1].querySelectorAll(".af-answered-entry").map((e) => e.dataset.questionId), ["q2", "q1"]);
     const capped = answeredList(history(60, [answered("q3")])).map(fake);
-    assert.match(capped[1]?.textContent ?? "", /^Showing the newest 1 · /);
+    assert.equal(capped[0].textContent, "Answered questions (60)");
+    assert.match(capped[2]?.textContent ?? "", /^Showing the newest 1 · /);
   } finally {
     restore();
   }
@@ -247,6 +249,7 @@ test("the answered button: hidden with no history, never opens by itself, opens 
     await flush();
     assert.equal(button.title, "Answered questions (3)");
     assert.equal(list.querySelectorAll(".af-answered-entry").length, 3, "an open list follows the history");
+    assert.equal(list.querySelector(".af-answered-heading")?.textContent, "Answered questions (3)", "and so does its heading");
 
     button.click();
     assert.equal(list.hidden, true, "pressing again closes it");

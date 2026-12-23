@@ -54,6 +54,7 @@ const CSS = `
 .af-question-sending{color:var(--af-ink-muted);font-size:var(--af-type-caption)}
 .af-question-error{margin:0;color:var(--af-dead);font-size:var(--af-type-caption)}
 .af-question-error[hidden]{display:none}
+.af-answered-heading{margin:0;color:var(--af-ink);font-size:var(--af-type-body);font-weight:600}
 .af-answered-list{display:flex;flex-direction:column;gap:var(--af-space-2);margin:0;padding:0;list-style:none;color:var(--af-ink);font-size:var(--af-type-body)}
 .af-answered-entry{display:flex;flex-direction:column;gap:var(--af-space-1);padding:var(--af-space-2) var(--af-space-3);border:calc(var(--af-space-1) * 0.25) solid var(--af-border);border-radius:var(--af-radius-control);background:var(--af-surface-raised);line-height:1.5}
 .af-answered-entry .af-question-chip{border-color:var(--af-border);color:var(--af-ink-muted)}
@@ -193,13 +194,16 @@ export function answeredEntry(q: QuestionView, now: Date = new Date()): HTMLElem
   return li;
 }
 
-/** The answered history the top bar's button opens (#8793): the entries,
- *  newest first, and a note when the daemon returned only the newest of them. */
+/** The answered history the top bar's button opens (#8793): a heading with
+ *  the count, the entries, newest first, and a note when the daemon returned
+ *  only the newest of them. */
 export function answeredList(history: AnsweredHistory): HTMLElement[] {
   installQuestionCSS();
+  // Says what the list is on a phone, which has no tooltip.
+  const heading = h("h2", { class: "af-answered-heading" }, `Answered questions (${history.total})`);
   const list = h("ul", { class: "af-answered-list" });
   for (const q of history.questions) list.append(answeredEntry(q));
-  const out: HTMLElement[] = [list];
+  const out: HTMLElement[] = [heading, list];
   if (history.total > history.questions.length) {
     out.push(h("p", { class: "af-answered-more" }, `Showing the newest ${history.questions.length} · af ask list --state answered lists the rest`));
   }
