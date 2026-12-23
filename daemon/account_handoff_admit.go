@@ -25,7 +25,8 @@ import (
 //     that candidate, and if all refuse nothing is touched.
 //
 // It never requires limit_auto_resume: the engine, not the limit scheduler,
-// is the mover for the sessions it governs.
+// is the mover for the sessions it governs. A refusal of every candidate is a
+// *handoffRefusedError, which backs the session off.
 func (m *Manager) admitHandoffSwap(instance *session.Instance, global *config.Config, order []string) (*autoAccountSwap, error) {
 	if instance == nil || !accountSwapResumeEligible(instance) || !instance.SupportsAutomaticAccountSwap() {
 		return nil, errors.New("the session is not at a limit an automatic account move can replace")
@@ -68,10 +69,10 @@ func (m *Manager) admitHandoffSwap(instance *session.Instance, global *config.Co
 		return nil, err
 	}
 	if len(candidates) == 0 {
-		return nil, errors.New("no account the engine chose is still configured, registered and without current limit evidence")
+		return nil, &handoffRefusedError{errors.New("no account the engine chose is still configured, registered and without current limit evidence")}
 	}
 	limitedAccount, _ := instance.LimitAccount()
-	return preflightAccountSwapCandidates(&autoAccountSwap{
+	admitted, err := preflightAccountSwapCandidates(&autoAccountSwap{
 		engine:               true,
 		from:                 limitedAccount,
 		previousAccount:      current,
@@ -84,6 +85,10 @@ func (m *Manager) admitHandoffSwap(instance *session.Instance, global *config.Co
 	}, func(name string) error {
 		return instance.ValidateAccountSwapRequiringCarry(name, consumePin)
 	})
+	if err != nil {
+		return nil, &handoffRefusedError{err}
+	}
+	return admitted, nil
 }
 
 // accountMoveInFlight names a session whose account move is unfinished — a

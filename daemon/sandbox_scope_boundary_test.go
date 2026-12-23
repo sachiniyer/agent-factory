@@ -896,14 +896,15 @@ func TestSandboxCreateResponseIsProjected(t *testing.T) {
 		ID: "sess-1", Title: "child", Path: "/home/op/proj", TmuxName: "af_child",
 		Host:     "box1",
 		Worktree: session.GitWorktreeData{WorktreePath: "/home/op/wt/child", RepoPath: "/home/op/proj"},
-	}}
+	}, BackendNote: "this repo's /home/op/proj/.agent-factory/config.toml sets backend = \"local\""}
 	projectSandboxCreateResponse(&resp)
+	assert.Empty(t, resp.BackendNote, "the host user's default_backend note is withheld from a sandbox")
 	raw, err := json.Marshal(resp)
 	require.NoError(t, err)
 	assert.Equal(t, "sess-1", resp.Instance.ID)
 	assert.Equal(t, "child", resp.Instance.Title)
 	assert.Equal(t, "box1", resp.Instance.Host, "the picked host survives the projection so the CLI guard does not misread it as version skew")
-	for _, leaked := range []string{"/home/op", "af_child"} {
+	for _, leaked := range []string{"/home/op", "af_child", "default_backend", "config.toml"} {
 		assert.NotContains(t, string(raw), leaked)
 	}
 }

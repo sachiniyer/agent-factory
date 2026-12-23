@@ -490,6 +490,15 @@ func (i *Instance) reapRemoteRuntimeForReplacement() error {
 // provisioned sandbox whose agent failed to start: clear it after a known
 // teardown outcome, but retain an unknown cleanup handle for the next retry.
 func (i *Instance) teardownAfterStartFailure() error {
+	i.mu.RLock()
+	rc := i.remoteClient
+	i.mu.RUnlock()
+	if rc != nil {
+		// A signal no longer deletes the workspace (#8737), so the reap's stop of
+		// the agent-server would leave a worktree placed outside the session dir:
+		// ask for the Kill explicitly first. Best effort; the reap follows.
+		_ = rc.call("/v1/agent/kill", struct{}{}, nil)
+	}
 	return i.reapRemoteRuntimeForReplacement()
 }
 
