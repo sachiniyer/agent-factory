@@ -575,3 +575,26 @@ func TestWebNotify_AFailedWriteRollsBack(t *testing.T) {
 	h.flush()
 	assert.Len(t, h.push.sends(), 1)
 }
+
+// TestWebNotify_ARemovalNeverTurnsOffANewerSubscribe: a subscribe that waits
+// on the store's lock while a gone device is being removed must leave
+// notifications on. The device count is mirrored under that lock by every
+// writer, so the later writer's count is the one that stays.
+func TestWebNotify_ARemovalNeverTurnsOffANewerSubscribe(t *testing.T) {
+	for i := 0; i < 20; i++ {
+		h := newNotifyHarness(t)
+		gone := h.device("gone")
+		next := webpush.Subscription{Endpoint: "https://push.example.net/next", P256dh: gone.P256dh, Auth: gone.Auth}
+		done := make(chan error, 1)
+		h.n.store.duringWrite = func() {
+			h.n.store.duringWrite = nil
+			go func() { done <- h.n.subscribe(next) }()
+		}
+		h.n.removeDevice(gone.Endpoint)
+		require.NoError(t, <-done)
+		h.n.mu.Lock()
+		active := h.n.active
+		h.n.mu.Unlock()
+		require.True(t, active, "iteration %d: a device is subscribed", i)
+	}
+}

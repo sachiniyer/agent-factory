@@ -68,6 +68,14 @@ func (s *webNotifyStore) filePath() (string, error) {
 // locked runs fn on the state read fresh under its file lock and writes it
 // back atomically, 0600, when fn says so. Errors never quote the file.
 func (s *webNotifyStore) locked(fn func(st *webNotifyState) (write bool, err error)) error {
+	return s.lockedThen(fn, nil)
+}
+
+// lockedThen is locked with then run under the same lock once the state is
+// durable (written, or unchanged): a caller that mirrors the state in memory
+// does it there, so a concurrent writer cannot interleave between the write
+// and the mirror.
+func (s *webNotifyStore) lockedThen(fn func(st *webNotifyState) (write bool, err error), then func(st *webNotifyState)) error {
 	path, err := s.filePath()
 	if err != nil {
 		return err
@@ -85,17 +93,25 @@ func (s *webNotifyStore) locked(fn func(st *webNotifyState) (write bool, err err
 			}
 		}
 		write, err := fn(&st)
-		if err != nil || !write {
-			return err
-		}
-		if s.duringWrite != nil {
-			s.duringWrite()
-		}
-		out, err := json.Marshal(st)
 		if err != nil {
 			return err
 		}
-		return config.AtomicWriteFileRefusingLink(path, out, 0o600)
+		if write {
+			if s.duringWrite != nil {
+				s.duringWrite()
+			}
+			out, err := json.Marshal(st)
+			if err != nil {
+				return err
+			}
+			if err := config.AtomicWriteFileRefusingLink(path, out, 0o600); err != nil {
+				return err
+			}
+		}
+		if then != nil {
+			then(&st)
+		}
+		return nil
 	})
 }
 
@@ -103,8 +119,8 @@ func (s *webNotifyStore) locked(fn func(st *webNotifyState) (write bool, err err
 // Generating a key contacts nothing. A stored key that cannot be parsed is
 // replaced, and the devices subscribed with it are dropped (dropped is true):
 // a push service refuses them under any other key.
-func (s *webNotifyStore) keys() (keys *webpush.Keys, dropped bool, err error) {
-	err = s.locked(func(st *webNotifyState) (bool, error) {
+func (s *webNotifyStore) keys(then func(st *webNotifyState)) (keys *webpush.Keys, dropped bool, err error) {
+	err = s.lockedThen(func(st *webNotifyState) (bool, error) {
 		if st.VAPIDKey != "" {
 			raw, err := base64.RawURLEncoding.DecodeString(st.VAPIDKey)
 			if err == nil {
@@ -122,6 +138,6 @@ func (s *webNotifyStore) keys() (keys *webpush.Keys, dropped bool, err error) {
 		keys = k
 		st.VAPIDKey = base64.RawURLEncoding.EncodeToString(k.PrivateBytes())
 		return true, nil
-	})
+	}, then)
 	return keys, dropped, err
 }

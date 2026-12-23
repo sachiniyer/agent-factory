@@ -101,7 +101,7 @@ func startWebNotifyLoop(m *Manager, stop <-chan struct{}, wg *sync.WaitGroup) {
 // succeeded the notifier stays off; subscribe retries it.
 func (n *webNotifier) load() (int, error) {
 	var devices int
-	err := n.store.locked(func(st *webNotifyState) (bool, error) {
+	err := n.store.lockedThen(func(st *webNotifyState) (bool, error) {
 		devices = len(st.Devices)
 		n.mu.Lock()
 		for id, rec := range st.Notified {
@@ -112,24 +112,24 @@ func (n *webNotifier) load() (int, error) {
 		n.loaded = true
 		n.mu.Unlock()
 		return false, nil
-	})
+	}, func(st *webNotifyState) { n.setActive(len(st.Devices)) })
 	if err != nil {
 		return 0, err
 	}
-	n.setActive(devices)
 	return devices, nil
 }
 
 // keys is the store's key pair; a replaced key turns the notifier off with
 // the devices it dropped.
 func (n *webNotifier) keys() (*webpush.Keys, error) {
-	keys, dropped, err := n.store.keys()
+	// The device count is mirrored under the store's lock, like every writer
+	// of it, so a concurrent subscribe cannot be overtaken.
+	keys, dropped, err := n.store.keys(func(st *webNotifyState) { n.setActive(len(st.Devices)) })
 	if err != nil {
 		return nil, err
 	}
 	if dropped {
 		log.WarningLog.Printf("web notifications: the stored key could not be read; made a new one and turned notifications off for every device, which must turn them on again")
-		n.setActive(0)
 	}
 	return keys, nil
 }

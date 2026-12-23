@@ -426,8 +426,7 @@ func (n *webNotifier) deliverTries(sender webNotifySender, dev webNotifyDevice, 
 }
 
 func (n *webNotifier) removeDevice(endpoint string) {
-	var left int
-	_ = n.store.locked(func(st *webNotifyState) (bool, error) {
+	_ = n.store.lockedThen(func(st *webNotifyState) (bool, error) {
 		kept := st.Devices[:0]
 		for _, d := range st.Devices {
 			if d.Endpoint != endpoint {
@@ -436,10 +435,8 @@ func (n *webNotifier) removeDevice(endpoint string) {
 		}
 		changed := len(kept) != len(st.Devices)
 		st.Devices = kept
-		left = len(kept)
 		return changed, nil
-	})
-	n.setActive(left)
+	}, func(st *webNotifyState) { n.setActive(len(st.Devices)) })
 }
 
 // webNotifyPayload is what the service worker receives, decrypted. Session is

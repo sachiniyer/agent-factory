@@ -131,16 +131,13 @@ func (n *webNotifier) subscribe(sub webpush.Subscription) error {
 			return err
 		}
 	}
-	var devices int
-	err := n.store.locked(func(st *webNotifyState) (bool, error) {
+	return n.store.lockedThen(func(st *webNotifyState) (bool, error) {
 		for i := range st.Devices {
 			if st.Devices[i].Endpoint == sub.Endpoint {
 				if st.Devices[i].Subscription == sub {
-					devices = len(st.Devices)
 					return false, nil
 				}
 				st.Devices[i].Subscription = sub
-				devices = len(st.Devices)
 				return true, nil
 			}
 		}
@@ -148,14 +145,8 @@ func (n *webNotifier) subscribe(sub webpush.Subscription) error {
 			return false, errNotificationsTooMany
 		}
 		st.Devices = append(st.Devices, webNotifyDevice{Subscription: sub, CreatedAt: n.now().UTC()})
-		devices = len(st.Devices)
 		return true, nil
-	})
-	if err != nil {
-		return err
-	}
-	n.setActive(devices)
-	return nil
+	}, func(st *webNotifyState) { n.setActive(len(st.Devices)) })
 }
 
 // sendTest sends one test notification to the asking device only, once, from
