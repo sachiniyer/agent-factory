@@ -2308,9 +2308,7 @@ of the session branch** — the durable workspace is the branch on GitHub
 **A session whose branch already exists on `origin`** (#5571 W8.7). On every
 backend, local included, a create continues a branch of the session's name that
 already exists on `origin`, as long as it holds work that origin's default branch
-does not contain. The one exception is a `provision_cmd` sandbox with
-`workspace_seed`: it still starts the branch from the default branch, so choose
-a session name that is not a branch on `origin` there. af makes the session branch from it, so a later archive push
+does not contain. af makes the session branch from it, so a later archive push
 is a fast-forward. Before this change it started a second branch of the same
 name from the default branch, and the push was rejected. `af sessions create`
 then prints a note naming the branch, and the session row carries
@@ -2322,6 +2320,9 @@ remembers. `git fetch` does not prune, so a branch deleted on origin is not
 continued from its stale tracking ref, and af leaves that ref alone. af never
 deletes or rewrites a branch on your remote: kill removes only the local
 branch af created.
+The one exception is a `provision_cmd` sandbox with `workspace_seed`: it still
+starts the branch from the default branch, so choose a session name there that
+is not already a branch on `origin`.
 
 The `ssh`/`sandbox` `af sessions archive` default instead **preserves the
 workspace on its host** (W8.5): the agent stops and the session directory is kept
