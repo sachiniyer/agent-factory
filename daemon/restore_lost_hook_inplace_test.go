@@ -51,7 +51,7 @@ func TestRestoreOfALostHookRowThatCannotBeRecoveredInPlaceRefusesAndKeepsIt(t *t
 	assert.Contains(t, err.Error(), "af could not recover session \"lost-asleep\" in place")
 	assert.Contains(t, err.Error(), "resume_cmd failed")
 	assert.Contains(t, err.Error(), "replacing it would discard anything it has not pushed")
-	assert.Contains(t, err.Error(), "force-reap", "the refusal still names the discard it would take")
+	assert.Contains(t, err.Error(), "Recovery guidance:", "the indeterminate arm's own guidance follows")
 	assert.Equal(t, 1, fx.resumes(t))
 	assert.Equal(t, session.LiveLost, inst.GetLiveness())
 	assert.Equal(t, session.OpNone, inst.GetInFlightOp(), "the restore's fence is released")
