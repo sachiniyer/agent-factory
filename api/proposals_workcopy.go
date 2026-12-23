@@ -185,19 +185,82 @@ func (wc *workingCopy) editedDocs() []string {
 	return docs
 }
 
+// untracked lists the regular files under the working copy that are not docs
+// af syncs: files the agent created, and docs others removed. A checkpoint
+// never sends them, so they exist nowhere else.
+func (wc *workingCopy) untracked() ([]string, error) {
+	var files []string
+	if wc.Slug == "" {
+		return nil, nil
+	}
+	err := filepath.WalkDir(wc.path(), func(p string, e os.DirEntry, err error) error {
+		if errors.Is(err, os.ErrNotExist) && p == wc.path() {
+			return filepath.SkipDir
+		}
+		if err != nil || !e.Type().IsRegular() {
+			return err
+		}
+		rel, err := filepath.Rel(wc.path(), p)
+		if _, tracked := wc.Bases[rel]; err == nil && !tracked {
+			files = append(files, filepath.ToSlash(rel))
+		}
+		return err
+	})
+	return files, err
+}
+
+// uncheckpointed lists every file whose text a removal would lose: edited
+// docs and untracked files.
+func (wc *workingCopy) uncheckpointed() ([]string, error) {
+	files, err := wc.untracked()
+	files = append(files, wc.editedDocs()...)
+	sort.Strings(files)
+	return files, err
+}
+
 func (wc *workingCopy) requireNoEdits(verb string) error {
-	if docs := wc.editedDocs(); len(docs) > 0 {
-		return fmt.Errorf("%s in %s has edits that are not checkpointed: run af proposal checkpoint before you %s", strings.Join(docs, ", "), wc.path(), verb)
+	files, err := wc.uncheckpointed()
+	if err != nil {
+		return err
+	}
+	if len(files) > 0 {
+		return fmt.Errorf("%s in %s holds text that was never checkpointed: run af proposal checkpoint, and move out any file that is not a doc of the proposal, before you %s", strings.Join(files, ", "), wc.path(), verb)
 	}
 	return nil
+}
+
+// removeTracked deletes the docs af syncs and its bookkeeping, then the
+// working copy's directory if nothing else is left in it.
+func (wc *workingCopy) removeTracked() error {
+	for f := range wc.Bases {
+		if err := os.Remove(wc.file(f)); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
+	if err := os.RemoveAll(wc.meta("")); err != nil {
+		return err
+	}
+	if left, err := os.ReadDir(wc.path()); err == nil && len(left) == 0 {
+		return os.Remove(wc.path())
+	}
+	return nil
+}
+
+func keptField(kept []string) map[string]any {
+	if len(kept) == 0 {
+		return nil
+	}
+	return map[string]any{"kept": kept}
 }
 
 // refresh brings the working copy to the proposal's doc list: a new doc and a
 // doc others changed are downloaded, and a doc others removed is deleted,
 // unless the agent edited it, in which case it is kept for the next checkpoint
-// to merge. Every download finishes before anything is written, so a failed
-// one leaves the working copy as it was. It returns the docs it kept.
-func (wc *workingCopy) refresh(docs []string) ([]string, error) {
+// to merge. With repair, every doc counts as changed, so a doc the agent
+// deleted, or one a lost changes reply left old, is downloaded again. Every
+// download finishes before anything is written, so a failed one leaves the
+// working copy as it was. It returns the docs it kept.
+func (wc *workingCopy) refresh(docs []string, repair bool) ([]string, error) {
 	type download struct{ file, text, commit string }
 	var got []download
 	var kept []string
@@ -209,7 +272,7 @@ func (wc *workingCopy) refresh(docs []string) ([]string, error) {
 		}
 		current[f] = true
 		_, known := wc.Bases[f]
-		if known && !wc.Stale[f] {
+		if known && !repair && !wc.Stale[f] {
 			continue
 		}
 		if known && wc.edited(f) {
@@ -248,9 +311,9 @@ func (wc *workingCopy) refresh(docs []string) ([]string, error) {
 	return kept, wc.save()
 }
 
-// withKept adds the docs refresh kept to a reply, when there are any.
-func withKept(resp any, kept []string) (any, error) {
-	if len(kept) == 0 {
+// withFields adds fields to a reply, when there are any.
+func withFields(resp any, fields map[string]any) (any, error) {
+	if len(fields) == 0 {
 		return resp, nil
 	}
 	raw, err := json.Marshal(resp)
@@ -258,8 +321,10 @@ func withKept(resp any, kept []string) (any, error) {
 	if err == nil {
 		err = json.Unmarshal(raw, &out)
 	}
-	if out != nil {
-		out["kept"] = kept
+	for k, v := range fields {
+		if out != nil {
+			out[k] = v
+		}
 	}
 	return out, err
 }
@@ -281,24 +346,26 @@ func wcAttach(slug string) (any, error) {
 	}
 	if info.Slug != wc.Slug {
 		// A working copy holds one proposal. The old one's files go only when
-		// none of them is edited; edited ones stay where they are.
-		if wc.Slug != "" && len(wc.editedDocs()) == 0 {
-			if err := os.RemoveAll(wc.path()); err != nil {
+		// none of them holds text that was never checkpointed; otherwise they
+		// all stay where they are.
+		if left, err := wc.uncheckpointed(); err != nil {
+			return nil, err
+		} else if wc.Slug != "" && len(left) == 0 {
+			if err := wc.removeTracked(); err != nil {
 				return nil, err
 			}
-		}
-		if err := os.RemoveAll(wc.meta("")); err != nil {
+		} else if err := os.RemoveAll(wc.meta("")); err != nil {
 			return nil, err
 		}
 		wc.wcState = wcState{Slug: info.Slug, Bases: map[string]string{}, Stale: map[string]bool{}}
 	}
-	kept, err := wc.refresh(info.Docs)
+	kept, err := wc.refresh(info.Docs, true)
 	if err != nil {
 		return nil, err
 	}
 	info.Path = wc.path()
 	info.Rules = proposal.WorkingCopyRules(info.Slug, info.Path)
-	return withKept(info, kept)
+	return withFields(info, keptField(kept))
 }
 
 // wcDetach detaches the session and removes its working copy, which holds no
@@ -315,12 +382,7 @@ func wcDetach() (any, error) {
 	if err := wcCall("DetachProposal", daemon.DetachProposalRequest{}, &resp); err != nil {
 		return nil, err
 	}
-	if wc.Slug != "" {
-		if err := os.RemoveAll(wc.path()); err != nil {
-			return nil, err
-		}
-	}
-	if err := os.RemoveAll(wc.meta("")); err != nil {
+	if err := wc.removeTracked(); err != nil {
 		return nil, err
 	}
 	return map[string]any{"slug": resp.Slug, "detached": resp.Detached}, nil
@@ -361,11 +423,11 @@ func wcChanges() (any, error) {
 	if err := wcCall("AttachProposal", daemon.AttachProposalRequest{Slug: wc.Slug, WorkingCopy: true}, &info); err != nil {
 		return nil, err
 	}
-	kept, err := wc.refresh(info.Docs)
+	kept, err := wc.refresh(info.Docs, false)
 	if err != nil {
 		return nil, err
 	}
-	return withKept(resp, kept)
+	return withFields(resp, keptField(kept))
 }
 
 // wcCheckpoint sends every edited doc with its base and applies the result.
@@ -435,10 +497,19 @@ func wcCheckpoint() (any, error) {
 	if err := wc.save(); err != nil {
 		return nil, err
 	}
-	if len(failed) == 0 {
-		return resp, nil
+	// A file the agent created is never sent: say so, or the agent takes the
+	// success for its new doc too.
+	var note map[string]any
+	if files, err := wc.untracked(); err != nil {
+		return nil, err
+	} else if len(files) > 0 {
+		note = map[string]any{"untracked": files, "untracked_note": "not sent: these files are not docs of the proposal, and a sandbox session cannot add a doc; ask the user to add it, then move your text into the new doc"}
 	}
-	if err := jsonOut(resp); err != nil {
+	out, err := withFields(resp, note)
+	if err != nil || len(failed) == 0 {
+		return out, err
+	}
+	if err := jsonOut(out); err != nil {
 		return nil, err
 	}
 	msg := fmt.Sprintf("not checkpointed: %s; any other edited doc was", strings.Join(failed, ", "))

@@ -398,3 +398,108 @@ func TestProposalLocalSessionOutputUnchanged(t *testing.T) {
 		}
 	}
 }
+
+// Text that exists only in the working copy is never deleted: a file the agent
+// created and a doc others removed block detach and a slug change, and the
+// slug change without a slug keeps the old directory.
+func TestProposalSandboxDetachKeepsUntrackedFiles(t *testing.T) {
+	d := stubSandboxProposalDaemon(t)
+	if _, err := attachP(t); err != nil {
+		t.Fatal(err)
+	}
+	d.write("notes", "the agent's own notes\n")
+	d.write("api", "api edited\n")
+	if err := d.operator("RemoveProposalDoc", daemon.RemoveProposalDocRequest{RepoID: d.repoID, Slug: "p", Doc: "api", Author: "human"}, &daemon.RemoveProposalDocResponse{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := checkpointP(t); err == nil {
+		t.Fatal("the removed doc must be reported")
+	}
+	for _, run := range []func() ([]byte, error){
+		func() ([]byte, error) { return runCmdCaptureStdout(t, proposalDetachCmd, nil) },
+		func() ([]byte, error) { return runCmdCaptureStdout(t, proposalAttachCmd, []string{"q"}) },
+	} {
+		if _, err := run(); err == nil || !strings.Contains(err.Error(), "api.md, notes.md") {
+			t.Fatalf("detach or a slug change = %v, want api.md and notes.md named", err)
+		}
+	}
+	if d.read("notes") != "the agent's own notes\n" || d.read("api") != "api edited\n" {
+		t.Fatal("a refused detach lost a file")
+	}
+
+	// The session is attached elsewhere; attach without a slug follows it and
+	// leaves the old directory, with both files, in place.
+	if err := d.operator("StartProposal", daemon.StartProposalRequest{SessionID: proposalTestSessionID, Slug: "q", Docs: []string{"goals"}}, &daemon.StartProposalResponse{}); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := runCmdCaptureStdout(t, proposalAttachCmd, nil); err != nil || !strings.Contains(string(out), filepath.Join(d.dir, "proposal", "q")) {
+		t.Fatalf("attach = %s, %v; want the q working copy", out, err)
+	}
+	if d.read("notes") != "the agent's own notes\n" || d.read("api") != "api edited\n" {
+		t.Fatal("following the attachment deleted the old proposal's files")
+	}
+	if _, err := os.Stat(d.doc("goals")); err != nil {
+		t.Fatalf("p's untouched goals.md must stay with the files it sits beside: %v", err)
+	}
+
+	// With nothing uncheckpointed, detach removes only what af tracks, then
+	// the empty directory.
+	runProposalJSON(t, func() ([]byte, error) { return runCmdCaptureStdout(t, proposalDetachCmd, nil) })
+	if _, err := os.Stat(filepath.Join(d.dir, "proposal", "q")); !os.IsNotExist(err) {
+		t.Fatalf("detach left q behind: %v", err)
+	}
+	if d.read("notes") != "the agent's own notes\n" {
+		t.Fatal("detach of q touched p's files")
+	}
+}
+
+// A file the agent created is named in the checkpoint reply, with what to do.
+func TestProposalSandboxCheckpointNamesNewFiles(t *testing.T) {
+	d := stubSandboxProposalDaemon(t)
+	if _, err := attachP(t); err != nil {
+		t.Fatal(err)
+	}
+	d.write("notes", "a new doc\n")
+	got := runProposalJSON(t, func() ([]byte, error) { return checkpointP(t) })
+	if files, _ := got["untracked"].([]any); len(files) != 1 || files[0] != "notes.md" {
+		t.Fatalf("checkpoint = %v, want notes.md named as untracked", got)
+	}
+	if note, _ := got["untracked_note"].(string); !strings.Contains(note, "cannot add a doc") || !strings.Contains(note, "ask the user") {
+		t.Fatalf("untracked_note = %q", note)
+	}
+	if docs := d.last("CheckpointProposal")["docs"]; docs != nil {
+		t.Fatalf("an untracked file was sent: %v", docs)
+	}
+}
+
+// A repeated attach repairs the copy: a doc the agent deleted, and a doc a
+// lost changes reply left old, come back; an edited doc is still kept.
+func TestProposalSandboxAttachRepairs(t *testing.T) {
+	d := stubSandboxProposalDaemon(t)
+	if _, err := attachP(t); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(d.doc("goals")); err != nil {
+		t.Fatal(err)
+	}
+	d.peerWrite("api", "api two\n")
+	// The reply to this pull is lost: the cursor moves, the CLI never sees it.
+	if err := d.operator("PullProposalChanges", daemon.PullProposalChangesRequest{SessionID: proposalTestSessionID}, &daemon.PullProposalChangesResponse{}); err != nil {
+		t.Fatal(err)
+	}
+	if got := runProposalJSON(t, func() ([]byte, error) { return changesP(t) }); len(got["edits"].([]any)) != 0 || d.read("api") != "api one\n" {
+		t.Fatalf("precondition: changes = %v, api %q", got, d.read("api"))
+	}
+	if _, err := attachP(t); err != nil {
+		t.Fatal(err)
+	}
+	if d.read("goals") != "line one\nline two\nline three\n" || d.read("api") != "api two\n" {
+		t.Fatalf("attach did not repair: goals %q, api %q", d.read("goals"), d.read("api"))
+	}
+	d.write("api", "mine\n")
+	d.peerWrite("api", "theirs\n")
+	got := runProposalJSON(t, func() ([]byte, error) { return attachP(t) })
+	if kept, _ := got["kept"].([]any); len(kept) != 1 || d.read("api") != "mine\n" {
+		t.Fatalf("attach = %v, api %q; want the edited doc kept", got, d.read("api"))
+	}
+}

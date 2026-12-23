@@ -2575,7 +2575,7 @@ af proposal changes [flags]
 
 Commit this session's edits to its proposal and move its cursor
 
-Commit the uncommitted edits in this session's proposal as the session's own, so "af proposal changes" does not show them back to it. The cursor does not move past edits by others that changes has not shown yet; unseen counts them. In a sandbox session it sends each doc edited in the working copy, and "docs" says what happened to each: saved, merged, or not committed (conflict, removed, unresolved). A conflict leaves both versions in the doc between af's marker lines and exits non-zero.
+Commit the uncommitted edits in this session's proposal as the session's own, so "af proposal changes" does not show them back to it. The cursor does not move past edits by others that changes has not shown yet; unseen counts them. In a sandbox session it sends each doc edited in the working copy, and "docs" says what happened to each: saved, merged, or not committed (conflict, removed, unresolved). A conflict leaves both versions in the doc between af's marker lines and exits non-zero. A file there that is not a doc of the proposal is not sent, and "untracked" names it.
 
 ```
 af proposal checkpoint [flags]
