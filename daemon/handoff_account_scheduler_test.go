@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"strconv"
 	"testing"
 	"time"
 
@@ -176,4 +177,43 @@ func TestResumeLimitedSessions_CommittedSwapResetlessWallKeepsConfiguredCadence(
 	want := base.Add(60 * time.Minute)
 	require.True(t, nextAttempt.Equal(want),
 		"next retry after fixed-interval attempt = %v, want configured cadence at %v", nextAttempt, want)
+}
+
+// A committed swap whose row is re-parked on the OUTGOING identity's reset-less
+// wall (a failed post-commit respawn restores that wall under its own
+// attribution) is not at the incoming identity's wall: its healthy replacement
+// keeps the backoff ladder, not limit_retry_interval (#8778 review). The wall
+// shadow is stamped with the committed account, so only the live attribution
+// tells the two apart. "" is the ambient default login.
+func TestResumeLimitedSessions_CommittedSwapOnOutgoingWallKeepsTheLadder(t *testing.T) {
+	for _, from := range []string{"", "old"} {
+		t.Run("from "+strconv.Quote(from), func(t *testing.T) {
+			withFrozenClock(t)
+			m, repo, inst, _ := newAutoResumeManager(t, "30m", true, "continue", time.Time{})
+			configureLimitAccountCandidate(t, m, "work")
+			inst.ClearLimitReached()
+			inst.Account = from
+			inst.SetLimitReached(time.Time{})
+			require.NoError(t, inst.BeginLimitResume())
+			_, err := inst.SelectAccountAutomatically(from, "work")
+			require.NoError(t, err)
+			inst.EndLimitResume()
+			_, limitedAccount, limited := inst.LimitIdentity()
+			require.True(t, limited)
+			require.Equal(t, from, limitedAccount, "the wall stays the outgoing identity's")
+			_, to, pending := inst.PendingAccountSwap()
+			require.True(t, pending)
+			require.Equal(t, "work", to)
+
+			m.ResumeLimitedSessions()
+			key := stableSessionKey(repo, inst)
+			m.mu.Lock()
+			st := m.limitResumeStates[key]
+			m.mu.Unlock()
+			require.NotNil(t, st)
+			require.Equal(t, 1, st.attempts)
+			require.Equal(t, nowFunc().Add(limitResumeBackoffBase), st.nextAttempt,
+				"a committed swap on the outgoing wall retries on the ladder")
+		})
+	}
 }
