@@ -265,7 +265,7 @@ func TestRemoteMoveRecheckIsMetadataOnly(t *testing.T) {
 	require.Equal(t, first.Tree, again.Tree)
 	require.Empty(t, again.BundleID, "no bundle is written for a recheck")
 	require.Equal(t, []string{".env", "node_modules/"}, again.Facts.Ignored)
-	require.NoError(t, rc.fetchMoveBundle(local, first.BundleID, first.BundleSize, first.BundleSHA256, filepath.Join(t.TempDir(), "b")),
+	require.NoError(t, rc.fetchMoveFile(moveBundleRoute, first.BundleID, first.BundleSize, first.BundleSHA256, filepath.Join(t.TempDir(), "b"), func(string) error { return nil }),
 		"the first bundle is still there to fetch")
 
 	writeFile(t, src, "late.txt", "written after the snapshot\n")
