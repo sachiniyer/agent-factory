@@ -282,11 +282,11 @@ var accountLimitProofWorthScanning = func(m *Manager) bool {
 			}
 		}
 	}
-	rows, skipped, err := config.LoadAllRepoInstancesReportingSkips()
+	rows, sigs, skipped, err := loadInstancesForReaders()
 	if err != nil || len(skipped) > 0 {
 		return true
 	}
-	for _, raw := range rows {
+	for repoID, raw := range rows {
 		// Wall evidence serializes only under limit_* field names or a
 		// parked liveness — "limit-reached" covers the derived
 		// liveness_name every SaveInstances row carries, and the
@@ -296,17 +296,14 @@ var accountLimitProofWorthScanning = func(m *Manager) bool {
 		if !accountLimitRowMightWall(raw) {
 			continue
 		}
-		var data []session.InstanceData
-		if err := json.Unmarshal(raw, &data); err != nil {
-			return true // an unreadable row may hold the wall — the pass surfaces it
-		}
-		for _, row := range data {
+		walls := false
+		if err := decodeInstanceRows(repoID, raw, sigs[repoID], func(row session.InstanceData) {
 			_, observations := session.AccountLimitEvidenceFromData(row)
 			for _, observation := range observations {
-				if stillWalls(observation) {
-					return true
-				}
+				walls = walls || stillWalls(observation)
 			}
+		}); err != nil || walls {
+			return true // an unreadable row may hold the wall — the pass surfaces it
 		}
 	}
 	return false

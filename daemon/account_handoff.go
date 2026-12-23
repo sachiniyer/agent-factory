@@ -9,7 +9,6 @@ package daemon
 // [account_handoff] mode is "shadow".
 
 import (
-	"encoding/json"
 	"sort"
 	"strings"
 	"sync"
@@ -461,7 +460,7 @@ func (m *Manager) accountHandoffInputs() []handoffengine.SessionInput {
 	// collectTitleRepoPathsOnDisk exists for in findSession. Feed each
 	// non-materialized row as a Persisted input: it counts toward "is this
 	// title unique", is never governed, and resolves only as not-live.
-	claims, unreadable, err := config.LoadAllRepoInstancesReportingSkipDetails()
+	claims, sigs, unreadable, err := loadInstancesForReaders()
 	if err != nil {
 		m.warn().Printf("account-handoff: load persisted sessions for title claims: %v", err)
 		return inputs
@@ -471,13 +470,14 @@ func (m *Manager) accountHandoffInputs() []handoffengine.SessionInput {
 	}
 	for rid, raw := range claims {
 		var data []session.InstanceData
-		if uerr := json.Unmarshal(raw, &data); uerr != nil {
+		if uerr := decodeInstanceRows(rid, raw, sigs[rid], func(row session.InstanceData) {
+			if row.Title != "" {
+				data = append(data, row)
+			}
+		}); uerr != nil {
 			continue // corrupted row — mirrors findInstanceDataByTitle's skip
 		}
 		for i := range data {
-			if data[i].Title == "" {
-				continue
-			}
 			key := data[i].ID
 			if key == "" {
 				key = daemonInstanceKey(rid, data[i].Title)

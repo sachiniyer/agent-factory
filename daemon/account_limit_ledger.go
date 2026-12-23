@@ -99,11 +99,15 @@ func loadAccountLimitEvidenceSnapshot(
 // so an unloadable session cannot make a known-limited identity eligible after
 // restart. Any unreadable repo fails closed at the automatic-swap decision.
 func loadPersistedAccountLimitObservations() ([]session.AccountLimitObservationData, error) {
-	allInstances, skipped, err := config.LoadAllRepoInstancesReportingSkips()
+	allInstances, sigs, skips, err := loadInstancesForReaders()
 	if err != nil {
 		return nil, err
 	}
-	if len(skipped) > 0 {
+	if len(skips) > 0 {
+		skipped := make([]string, 0, len(skips))
+		for _, skip := range skips {
+			skipped = append(skipped, skip.RepoID)
+		}
 		return nil, fmt.Errorf("account-limit evidence may be present in unreadable repo state: %s",
 			strings.Join(skipped, ", "))
 	}
@@ -112,13 +116,11 @@ func loadPersistedAccountLimitObservations() ([]session.AccountLimitObservationD
 		if raw == nil || string(raw) == "[]" || string(raw) == "null" {
 			continue
 		}
-		var rows []session.InstanceData
-		if err := json.Unmarshal(raw, &rows); err != nil {
-			return nil, fmt.Errorf("decode account-limit observations for repo %s: %w", repoID, err)
-		}
-		for _, row := range rows {
+		if err := decodeInstanceRows(repoID, raw, sigs[repoID], func(row session.InstanceData) {
 			_, rowObservations := session.AccountLimitEvidenceFromData(row)
 			observations = append(observations, rowObservations...)
+		}); err != nil {
+			return nil, fmt.Errorf("decode account-limit observations for repo %s: %w", repoID, err)
 		}
 	}
 	return observations, nil
