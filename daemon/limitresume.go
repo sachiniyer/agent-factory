@@ -83,6 +83,9 @@ type limitResumeState struct {
 	// blindRefusals counts consecutive attempts the stop refused on a gone
 	// agent pane (ErrAccountSwapAgentTeardownBlind); any other outcome resets it.
 	blindRefusals int
+	// selfResumeLooks counts due-time looks at a Claude wall still promising to
+	// continue by itself (#8753, limit_self_resume.go).
+	selfResumeLooks int
 }
 
 // ResumeLimitedSessions runs one auto-resume pass over every LiveLimitReached
@@ -317,6 +320,13 @@ func (m *Manager) resumeLimitedSession(
 	if killing || current != inst || inst.UserKilled() || !accountSwapScheduledResumeEligible(inst) {
 		return
 	}
+	settleAnswered := func() {
+		before := inst.GetLiveness()
+		beforeReset, _ := inst.LimitResetAt()
+		beforeEvidence := inst.LimitResetEvidence()
+		inst.ClearLimitReached()
+		m.persistPollChangeWithIdleEvidence(repoID, inst, before, beforeReset, beforeEvidence, false, true)
+	}
 	if inst.LimitWallPromptSent() {
 		// The parked wall's resume prompt already landed — an explicit retry
 		// sent past it before the reset, the unchanged banner re-parked the
@@ -329,15 +339,11 @@ func (m *Manager) resumeLimitedSession(
 		// persist-and-publish path every poll transition takes: an in-memory
 		// clear alone leaves the stored row parked and clients displaying a
 		// limit block that no longer exists (#6972, Codex).
-		before := inst.GetLiveness()
-		beforeReset, _ := inst.LimitResetAt()
-		beforeEvidence := inst.LimitResetEvidence()
-		inst.ClearLimitReached()
 		// The settle is a one-shot settlement checkpoint: a transient write
 		// failure must enroll the obligation so FlushOwedSettlements retires
 		// the durable limit block instead of leaving the row parked on disk
 		// forever (#6972, Codex).
-		m.persistPollChangeWithIdleEvidence(repoID, inst, before, beforeReset, beforeEvidence, false, true)
+		settleAnswered()
 		return
 	}
 	// A TUI attached to this session holds the attach pause lease, and the resume
@@ -349,6 +355,20 @@ func (m *Manager) resumeLimitedSession(
 	// ResumeFromLimit RPC is an operator action and stays exempt.
 	if m.isPollPaused(repoID, inst.Title, inst.ID) {
 		return
+	}
+	// A Claude session that resumes by itself must not get a second turn from
+	// af (#8753): decided from a fresh screen, before an attempt is recorded,
+	// so a wait burns no backoff step. Only the plain resume: a swap replaces
+	// the runtime, and its promise with it.
+	if accountSwap == nil {
+		switch m.selfResumeCheck(inst, st, now) {
+		case selfResumeSettle:
+			m.info().Printf("limit-blocked session %q resumed by itself; af sends nothing", inst.Title)
+			settleAnswered()
+			return
+		case selfResumeWait:
+			return
+		}
 	}
 	if accountSwap != nil {
 		// This value only schedules the attempt. admitAccountSwap rebuilds all facts
