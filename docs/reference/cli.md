@@ -3439,9 +3439,15 @@ running, only af's connection to it is broken, so af re-dials it and starts
 nothing beside it. If ssh does not answer or the check is not conclusive, the
 restore is refused and says why.
 
---force-reap replaces the sandbox anyway, skipping the relaunch and the push.
-It discards whatever that sandbox has not pushed, so it is for a sandbox you
-know is expendable. It applies to this one session and this one command; there
+An ssh or sandbox session whose host did not answer when the daemon started is
+reconnected to the workspace it already has, never replaced; while that host
+still does not answer, the restore refuses and the session stays as it was.
+
+--force-reap replaces the sandbox anyway, skipping the reconnect, the relaunch
+and the push. It deletes the session's workspace on its host, discarding
+everything there that is not on origin: uncommitted and untracked files, and
+commits that were never pushed. So it is for a sandbox you know is expendable.
+It applies to this one session and this one command; there
 is no global equivalent.
 
 ```
@@ -3452,7 +3458,7 @@ af sessions restore <title> [flags]
 
 | Flag | Type | Description |
 |------|------|-------------|
-| `--force-reap` |  | replace a reachable sandbox WITHOUT pushing its work first (discards anything it has not pushed) |
+| `--force-reap` |  | replace the sandbox without reconnecting to it or pushing its work first (deletes its workspace: uncommitted files and unpushed commits are lost) |
 
 **Global flags**
 
