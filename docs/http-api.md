@@ -356,7 +356,7 @@ never empty text. For other tabs, scrollback, or raw escapes, use
 `af sessions preview`.
 
 **Response shapes.** These are not part of the generated request-field catalog,
-so they are documented here. `CreateSession` returns `{ "instance": <session> }`;
+so they are documented here. `CreateSession` returns `{ "instance": <session>, "backend_note"?: "…" }` — `backend_note` is present when the repo's checked-in `backend` overrode the caller's `default_backend`, and says where the session actually runs; `ListBackends` reports the same as `default_note`, beside `default_source` (why `default` is the default);
 `Snapshot` returns `{ "instances": [<session>…] }`;
 `ArchiveSession` returns `{ "ok": true, "archived_path": "…", "instance": <session> }` — `instance` is the committed post-archive row (the same projection `Snapshot` serves), so `status_name`/`liveness_name` read `archived` without a second read; `archived_workspace` names where an off-box session's work went, absent for a local archive.
 `RestoreArchived` returns `{ "ok": true, "worktree_path": "…" }`;

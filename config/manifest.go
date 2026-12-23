@@ -636,6 +636,18 @@ var configManifest = []ManifestEntry{
 		Formats:    formatTOMLJSON,
 	},
 	{
+		Key:        "default_backend",
+		Type:       "string",
+		Default:    `""`,
+		Purpose:    "The backend a session runs on when the create names none and the repo's checked-in config sets no backend (one of: local, docker, ssh, sandbox, hook) · empty means local · explicit only: adding hosts or sandbox.ssh never sets it · a value the project cannot use fails the create, never falls back to local · scheduled and watch tasks do not follow it · global, or per project with --project.",
+		Tier:       TierAdvanced,
+		Settable:   true,
+		Sources:    sourceGlobalPersonal,
+		Precedence: precedenceGlobalPersonal,
+		Merge:      MergeReplace,
+		Formats:    formatTOMLJSON,
+	},
+	{
 		Key:        "limit_retry_interval",
 		Type:       "string",
 		Default:    "30m",

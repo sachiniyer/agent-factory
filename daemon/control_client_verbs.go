@@ -18,6 +18,16 @@ import (
 
 // CreateSession asks the daemon to create, start, and persist a session.
 func CreateSession(req CreateSessionRequest) (*session.InstanceData, error) {
+	resp, err := CreateSessionWithResponse(req)
+	if resp == nil {
+		return nil, err
+	}
+	return &resp.Instance, err
+}
+
+// CreateSessionWithResponse is CreateSession returning the whole response, for
+// the caller that reports its BackendNote (#5571 W10.6).
+func CreateSessionWithResponse(req CreateSessionRequest) (*CreateSessionResponse, error) {
 	var resp CreateSessionResponse
 	err := callDaemon("CreateSession", req, &resp)
 	// callDaemon classifies the committed outcome generically; keep the payload
@@ -26,7 +36,7 @@ func CreateSession(req CreateSessionRequest) (*session.InstanceData, error) {
 	if err != nil && !isMutationCommitted(err) {
 		return nil, err
 	}
-	return &resp.Instance, err
+	return &resp, err
 }
 
 // PingCapabilities asks the daemon for its Ping reply, ensuring one is running

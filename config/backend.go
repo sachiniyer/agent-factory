@@ -1,6 +1,10 @@
 package config
 
-import "strings"
+import (
+	"fmt"
+	"slices"
+	"strings"
+)
 
 // Backend selection (#1592 Phase 4 PR3). A repo declares which runtime its
 // sessions run on via the in-repo `backend` key, alongside the docker/ssh
@@ -103,4 +107,15 @@ type SSHConfig struct {
 	// Point this at a dedicated file for ephemeral/CI hosts whose keys you seed
 	// out of band.
 	KnownHosts string `json:"known_hosts,omitempty" toml:"known_hosts,omitempty"`
+}
+
+// ValidateDefaultBackend accepts the empty default_backend (unset: local, as
+// before the key existed) and every name in SupportedBackends. Whether the
+// project can USE the named backend is a create-time question
+// (session.resolveBackendKind), like ssh.host and sandbox.ssh.
+func ValidateDefaultBackend(v string) error {
+	if v == "" || slices.Contains(SupportedBackends, v) {
+		return nil
+	}
+	return fmt.Errorf("default_backend must be one of [%s] or empty, got %q", SupportedBackendsString(), v)
 }
