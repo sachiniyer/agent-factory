@@ -234,7 +234,8 @@ af tasks add --name "gh-issues" --watch-cmd "./watch-issues.sh" \
 ### Restarts run the command again
 
 af starts every enabled watch command again on every daemon start, including
-after `af upgrade` and crash recovery. The new run starts from nothing, and af
+after `af upgrade` and crash recovery, and including one that had stopped or
+errored. The new run starts from nothing, and af
 does not drop lines that look like ones it delivered before, because it can't
 tell a repeated line from a repeated event. A command that prints current state
 when it starts ("the open PRs", `tail -n 1`, a poller's first pass) therefore
@@ -254,16 +255,19 @@ mkdir -p "$(dirname "$cur")"
 [ -f "$cur" ] || echo $(($(wc -l < "$log"))) > "$cur"  # first run: start at the end
 while :; do
   n=$(cat "$cur"); total=$(($(wc -l < "$log")))
-  [ "$total" -lt "$n" ] && n=0                         # the log was truncated
-  [ "$total" -gt "$n" ] && tail -n +"$((n + 1))" "$log" | head -n "$((total - n))"
-  echo "$total" > "$cur"                               # saved after printing
+  [ "$total" -lt "$n" ] && n=0                         # truncated or rotated
+  if [ "$total" -gt "$n" ]; then
+    sed -n "$((n + 1)),${total}p" "$log" || exit 1     # af's end is gone: keep the cursor
+  fi
+  echo "$total" > "$cur"                               # saved only after printing
   sleep 10
 done
 ```
 
-The cursor is saved after the lines are printed, so a crash between the two can
-repeat a line but never skips one. `examples/tasks/gh-issue-poll.sh` applies the
-same idea to the GitHub API.
+The cursor is saved only after the lines are printed, so a crash between the two
+can repeat a line but never skips one. A cursor that counts lines can't see a
+rotation, though: lines rotated away between two checks are skipped.
+`examples/tasks/gh-issue-poll.sh` applies the same idea to the GitHub API.
 
 ### Re-arming a stopped watcher
 
