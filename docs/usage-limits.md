@@ -933,7 +933,12 @@ limit_retry_interval = "30m"   # fallback cadence when a banner states no reset 
   message and its "continuing automatically" line are still there, af checks
   again one grace period later, a few times at most, and then resumes as usual.
   If you pressed Esc to cancel Claude's own resume, or its process is gone, af
-  resumes the session as before.
+  resumes the session as before. The same check runs when an automatic account
+  switch is refused and af falls back to resuming the running session. A
+  `retry-limit` you run yourself always sends.
+- **A parked session keeps its recorded reset only while its banner is in
+  view.** Once the banner has left an idle screen, the session goes back to
+  Ready and is no longer waiting on a reset.
 - **No parseable reset time** → the daemon retries on the fixed
   `limit_retry_interval` cadence. Set it to empty or `0` to leave such a session
   surface-only.

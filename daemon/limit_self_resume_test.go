@@ -7,7 +7,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/sachiniyer/agent-factory/config"
+	"github.com/sachiniyer/agent-factory/internal/agentaccount"
 	"github.com/sachiniyer/agent-factory/session"
+	"github.com/sachiniyer/agent-factory/session/tmux"
 )
 
 var errNoLimitResumeScreen = errors.New("no pane in this fixture")
@@ -134,5 +137,76 @@ func TestSelfResumeWallGoneSettles(t *testing.T) {
 	manager.ResumeLimitedSessions()
 	if _, _, prompts := backend.snapshot(); len(prompts) != 0 || inst.LimitReached() {
 		t.Fatalf("a gone wall settles without a send: prompts=%v parked=%v", prompts, inst.LimitReached())
+	}
+}
+
+// refusedSwapFallback parks a session whose account-swap candidates are all
+// refused at admission while its ordinary reset is already due, so the swap
+// falls back to the plain resume of the live runtime — the same Claude that
+// printed its promise (#8753 review P2).
+func refusedSwapFallback(t *testing.T) (*Manager, *session.Instance, *limitResumeBackend) {
+	t.Helper()
+	base := nowFunc()
+	manager, _, inst, backend := newAutoResumeManager(
+		t, "", true, "continue the original task", base.Add(-limitResumeGrace-time.Second))
+	home, err := config.GetConfigDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"broken", "work"} {
+		if _, err := agentaccount.Register(home, tmux.ProgramClaude, name); err != nil {
+			t.Fatalf("register %s: %v", name, err)
+		}
+	}
+	writeLimitAccountCandidates(t, "limit_account_candidates = [\"broken\", \"work\"]\n"+
+		"[program_overrides]\nclaude = \"claude --continue\"\n")
+	manager.Config().LimitAccountCandidates = []string{"broken", "work"}
+	inst.SetTmuxSession(tmux.NewTmuxSession(inst.Title, "claude --continue"))
+	return manager, inst, backend
+}
+
+// A refused swap's fallback is a resume to the live runtime, so it runs the
+// same check: the promise still on screen waits, nothing is sent.
+func TestSelfResumeRefusedSwapFallbackWaits(t *testing.T) {
+	manager, inst, backend := refusedSwapFallback(t)
+	withLimitResumeScreen(t, true, selfResumeWall)
+	manager.ResumeLimitedSessions()
+	if _, respawns, prompts := backend.snapshot(); respawns != 0 || len(prompts) != 0 {
+		t.Fatalf("the fallback typed into a session that promised to resume: respawns=%d prompts=%v", respawns, prompts)
+	}
+	if !inst.LimitReached() {
+		t.Fatal("while the promise stands the park stays")
+	}
+}
+
+// And an agent already working settles the park with nothing sent.
+func TestSelfResumeRefusedSwapFallbackWorking(t *testing.T) {
+	manager, inst, backend := refusedSwapFallback(t)
+	withLimitResumeScreen(t, true, recordedPane(t, "claude_working_thinking.ansi"))
+	manager.ResumeLimitedSessions()
+	if _, _, prompts := backend.snapshot(); len(prompts) != 0 {
+		t.Fatalf("the fallback typed into a working session: %v", prompts)
+	}
+	if inst.LimitReached() {
+		t.Fatal("the park must settle")
+	}
+}
+
+// The look budget belongs to one wall: a new wall recorded on the row starts
+// it again (#8753 review P3).
+func TestSelfResumeLooksStartAgainForANewWall(t *testing.T) {
+	manager, inst, backend, advance := dueSelfResume(t)
+	withLimitResumeScreen(t, true, selfResumeWall)
+	for i := 0; i < selfResumeLooks; i++ {
+		manager.ResumeLimitedSessions()
+		advance(limitResumeGrace + time.Second)
+	}
+	if _, _, prompts := backend.snapshot(); len(prompts) != 0 {
+		t.Fatalf("still waiting: %v", prompts)
+	}
+	inst.SetLimitReached(nowFunc().Add(-limitResumeGrace - time.Second)) // a new wall, already due
+	manager.ResumeLimitedSessions()
+	if _, _, prompts := backend.snapshot(); len(prompts) != 0 {
+		t.Fatalf("a new wall gets its own looks; af sent at once: %v", prompts)
 	}
 }

@@ -84,8 +84,10 @@ type limitResumeState struct {
 	// agent pane (ErrAccountSwapAgentTeardownBlind); any other outcome resets it.
 	blindRefusals int
 	// selfResumeLooks counts due-time looks at a Claude wall still promising to
-	// continue by itself (#8753, limit_self_resume.go).
+	// continue by itself, and selfResumeWall names the wall they were spent on
+	// (#8753, limit_self_resume.go).
 	selfResumeLooks int
+	selfResumeWall  string
 }
 
 // ResumeLimitedSessions runs one auto-resume pass over every LiveLimitReached
@@ -356,20 +358,6 @@ func (m *Manager) resumeLimitedSession(
 	if m.isPollPaused(repoID, inst.Title, inst.ID) {
 		return
 	}
-	// A Claude session that resumes by itself must not get a second turn from
-	// af (#8753): decided from a fresh screen, before an attempt is recorded,
-	// so a wait burns no backoff step. Only the plain resume: a swap replaces
-	// the runtime, and its promise with it.
-	if accountSwap == nil {
-		switch m.selfResumeCheck(inst, st, now) {
-		case selfResumeSettle:
-			m.info().Printf("limit-blocked session %q resumed by itself; af sends nothing", inst.Title)
-			settleAnswered()
-			return
-		case selfResumeWait:
-			return
-		}
-	}
 	if accountSwap != nil {
 		// This value only schedules the attempt. admitAccountSwap rebuilds all facts
 		// after the limit-resume fence is raised and is the only result allowed to
@@ -390,6 +378,20 @@ func (m *Manager) resumeLimitedSession(
 		st, now, hadReset || accountSwap != nil, retryInterval, ordinaryDue, ordinaryAttempt)
 
 	outcome, _, resumeErr := m.resumeFromLimitLockedWithAccount(repoID, key, inst, inst.Title, accountSwap)
+	// A Claude that resumes by itself got nothing from af (#8753): settle the
+	// park, or look again one grace period later. Neither is an attempt, so the
+	// one just recorded is taken back and no backoff step is spent.
+	if resumeErr == nil && (outcome == resumeSelfResumed || outcome == resumeSelfResumeWait) {
+		m.mu.Lock()
+		st.attempts--
+		st.nextAttempt = now.Add(limitResumeGrace)
+		m.mu.Unlock()
+		if outcome == resumeSelfResumed {
+			m.info().Printf("limit-blocked session %q resumed by itself; af sent nothing", inst.Title)
+			settleAnswered()
+		}
+		return
+	}
 	if accountSwap != nil && accountSwap.fellBack && !hadReset && retryInterval > 0 {
 		wait = m.limitResumeFixedFallbackScheduled(st, now, retryInterval)
 	}

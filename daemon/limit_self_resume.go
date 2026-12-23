@@ -59,10 +59,11 @@ var limitResumeAgentAlive = func(inst *session.Instance) bool {
 	return err == nil && alive
 }
 
-// selfResumeCheck decides, from a fresh screen, whether a Claude session due
-// for af's resume resumed (or will resume) by itself. st's look count is
-// guarded by m.mu, like the rest of st.
-func (m *Manager) selfResumeCheck(inst *session.Instance, st *limitResumeState, now time.Time) selfResumeVerdict {
+// selfResumeCheck decides, from a fresh screen, whether a Claude session about
+// to get af's resume resumed (or will resume) by itself. The look budget lives
+// in the session's resume state: it starts again when the recorded wall
+// changes, and after any look that does not wait (the park then ends).
+func (m *Manager) selfResumeCheck(repoID string, inst *session.Instance, now time.Time) selfResumeVerdict {
 	agent := inst.ResolvedAgent()
 	if agent != tmux.ProgramClaude || !limitResumeAgentAlive(inst) {
 		return selfResumeSend
@@ -71,19 +72,32 @@ func (m *Manager) selfResumeCheck(inst *session.Instance, st *limitResumeState, 
 	if err != nil {
 		return selfResumeSend
 	}
-	if task.IsWorkingContent(screen, agent) {
-		return selfResumeSettle
-	}
+	verdict := selfResumeSend
 	s := m.limitDetector.Load().Sight(screen, agent, now)
-	if !s.Hit {
-		return selfResumeSettle
+	switch {
+	case task.IsWorkingContent(screen, agent) || !s.Hit:
+		verdict = selfResumeSettle
+	case claudeSelfResume.MatchString(screen[len(s.BannerPrefix):]):
+		verdict = selfResumeWait
 	}
+	resetAt, _ := inst.LimitResetAt()
+	wall := inst.LimitResetEvidence() + "@" + resetAt.UTC().Format(time.RFC3339)
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if claudeSelfResume.MatchString(screen[len(s.BannerPrefix):]) && st.selfResumeLooks < selfResumeLooks {
+	st := m.limitResumeStates[stableSessionKey(repoID, inst)]
+	if st == nil {
+		return verdict
+	}
+	if st.selfResumeWall != wall {
+		st.selfResumeWall, st.selfResumeLooks = wall, 0
+	}
+	if verdict == selfResumeWait && st.selfResumeLooks < selfResumeLooks {
 		st.selfResumeLooks++
-		st.nextAttempt = now.Add(limitResumeGrace)
 		return selfResumeWait
 	}
-	return selfResumeSend
+	st.selfResumeLooks = 0
+	if verdict == selfResumeWait {
+		return selfResumeSend // the promise was not kept within the looks
+	}
+	return verdict
 }
