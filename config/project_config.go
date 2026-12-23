@@ -638,17 +638,18 @@ func checkoutIDProbeAttempt(ctx, parent context.Context, root string) (string, b
 	return awaitCheckoutMarkerRead(parent, root, flight)
 }
 
-// awaitCheckoutMarkerRead waits on one parked marker read under waitCtx. The
-// read is uncancellable, so the deadline ends only the WAIT — the returned
-// error still carries the flight's completion, the caller's handle for
-// listening longer. A read finishing as the deadline lands wins: its result
-// is preferred over reporting the tie as a timeout.
 // checkoutCommonDir is `git rev-parse --git-common-dir` for root, answered
 // without git for a remembered main working tree, whose common dir is its own
 // .git (isCachedMainRepoRoot, #6976).
 func checkoutCommonDir(ctx context.Context, root string) (string, error) {
-	if filepath.IsAbs(root) && isCachedMainRepoRoot(root) {
-		return filepath.Join(filepath.Clean(root), ".git"), nil
+	if filepath.IsAbs(root) {
+		hit, err := isCachedMainRepoRoot(ctx, root)
+		if err != nil {
+			return "", err
+		}
+		if hit {
+			return filepath.Join(filepath.Clean(root), ".git"), nil
+		}
 	}
 	cmd := exec.CommandContext(ctx, "git", "-C", root, "rev-parse", "--git-common-dir")
 	// This probe runs under registeredProjectProbeTimeout inside the caller's
@@ -662,6 +663,11 @@ func checkoutCommonDir(ctx context.Context, root string) (string, error) {
 	return trimGitOutputLine(out), nil
 }
 
+// awaitCheckoutMarkerRead waits on one parked marker read under waitCtx. The
+// read is uncancellable, so the deadline ends only the WAIT — the returned
+// error still carries the flight's completion, the caller's handle for
+// listening longer. A read finishing as the deadline lands wins: its result
+// is preferred over reporting the tie as a timeout.
 func awaitCheckoutMarkerRead(waitCtx context.Context, root string, flight *checkoutMarkerReadFlight) (string, bool, error) {
 	select {
 	case <-flight.done:
