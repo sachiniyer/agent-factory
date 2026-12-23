@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"errors"
 	"fmt"
 	"sync"
 	"time"
@@ -68,6 +69,14 @@ func (t *moveTracker) claim(key string, now time.Time) bool {
 	}
 	t.recovering[key] = true
 	return true
+}
+
+// release drops a claim that made no attempt — not admitted, the row busy or
+// replaced, or a stop that closed first — so it costs no backoff.
+func (t *moveTracker) release(key string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	delete(t.recovering, key)
 }
 
 // settle releases the claim: a settled move drops its retry state, an
@@ -139,15 +148,31 @@ func (m *Manager) RecoverMoves() {
 		if !m.moves.claim(e.key, now) {
 			continue
 		}
-		go m.recoverMoveEntry(e.repoID, e.key, e.inst)
+		e := e
+		if !m.launchBackgroundMutation(func(stop <-chan struct{}) { m.recoverMoveEntry(e.repoID, e.key, e.inst, stop) }) {
+			// The daemon is stopping: start nothing; the next daemon recovers it.
+			m.moves.release(e.key)
+		}
 	}
 }
 
-func (m *Manager) recoverMoveEntry(repoID, key string, inst *session.Instance) {
-	settled := false
-	defer func() { m.moves.settle(key, settled, time.Now()) }()
+// errMoveRecoveryStoodDown is a recovery that stood down because the daemon
+// began stopping before its next durable effect.
+var errMoveRecoveryStoodDown = errors.New("the daemon is stopping")
+
+func stopping(stop <-chan struct{}) bool {
+	select {
+	case <-stop:
+		return true
+	default:
+		return false
+	}
+}
+
+func (m *Manager) recoverMoveEntry(repoID, key string, inst *session.Instance, stop <-chan struct{}) {
 	opLock := m.opLockFor(key)
 	if !opLock.TryLock() {
+		m.moves.release(key)
 		return
 	}
 	defer opLock.Unlock()
@@ -155,21 +180,35 @@ func (m *Manager) recoverMoveEntry(repoID, key string, inst *session.Instance) {
 	current := m.instances[key]
 	m.mu.Unlock()
 	if current != inst {
+		m.moves.release(key)
 		return
 	}
-	if err := m.recoverMove(repoID, key, inst); err != nil {
+	err := m.recoverMove(repoID, key, inst, stop)
+	switch {
+	case errors.Is(err, errMoveRecoveryStoodDown):
+		m.moves.release(key)
+	case err != nil:
 		m.warn().Printf("move: session %q: %v", inst.Title, err)
-		return
+		m.moves.settle(key, false, time.Now())
+	default:
+		m.moves.settle(key, true, time.Now())
 	}
-	settled = true
 }
 
 // recoverMove carries out the record's recovery for one row. The caller holds
-// the session's op lock.
-func (m *Manager) recoverMove(repoID, key string, inst *session.Instance) error {
+// the session's op lock. It runs as a background mutation, so a daemon stop
+// joins it — and since that join allows seconds while delete_cmd may take up
+// to its 60s bound, it stands down instead of starting any durable effect once
+// stop closes: no reap begins, and a reap that already ran is not followed by
+// a write. Either way the record stays for the next daemon, whose reap of a
+// gone sandbox is a no-op by delete_cmd's contract.
+func (m *Manager) recoverMove(repoID, key string, inst *session.Instance, stop <-chan struct{}) error {
 	rec := inst.Move()
 	if rec == nil {
 		return nil
+	}
+	if stopping(stop) {
+		return errMoveRecoveryStoodDown
 	}
 	action, err := rec.Recovery()
 	switch action {
@@ -185,7 +224,11 @@ func (m *Manager) recoverMove(repoID, key string, inst *session.Instance) error 
 		}
 		return m.settleMove(repoID, inst)
 	case move.ActionReapThenResume:
-		if rerr := session.ReapMoveDestination(inst.Title, rec.Destination); rerr != nil {
+		rerr := session.ReapMoveDestination(inst.Title, rec.Destination)
+		if stopping(stop) {
+			return errMoveRecoveryStoodDown
+		}
+		if rerr != nil {
 			return m.holdMove(repoID, inst, rec, fmt.Errorf("the sandbox could not be confirmed gone, so the local agent was not relaunched: %w", rerr))
 		}
 	}

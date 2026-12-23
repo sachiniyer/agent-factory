@@ -318,3 +318,23 @@ func TestKillDuringARunningMoveAnswersPromptly(t *testing.T) {
 	require.Less(t, time.Since(start), 5*time.Second)
 	require.False(t, inst.UserKilled(), "nothing was torn down")
 }
+
+// #8656: recovery is a background mutation, joined by a daemon stop. Once the
+// stop has closed admission, RecoverMoves starts nothing — no reap, no write —
+// and the attempt costs no backoff; the next daemon recovers the row.
+func TestRecoverMovesStartsNothingAfterShutdown(t *testing.T) {
+	manager, repoID, repoPath := newStatusTestManager(t)
+	f := newMoveFixture(t, repoPath, 0)
+	f.register(t, manager, repoID, "mover", move.PhaseStarting)
+	manager.stopAndWaitBackgroundMutationsForShutdown()
+
+	recoverMovesNow(t, manager)
+
+	require.Zero(t, f.reaps(t), "no reap may start after the stop")
+	got := current(manager, repoID, "mover")
+	require.NotNil(t, got.Move(), "the record stays for the next daemon")
+	require.Equal(t, "remote", got.ToInstanceData().BackendType)
+	manager.moves.mu.Lock()
+	require.Nil(t, manager.moves.retries[daemonInstanceKey(repoID, "mover")], "an attempt that never ran is not a failed one")
+	manager.moves.mu.Unlock()
+}

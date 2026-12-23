@@ -87,20 +87,26 @@ func (m *Manager) MoveSessionBackend(req HandoffSessionRequest) (HandoffSessionR
 	if !opLock.TryLock() {
 		return HandoffSessionResponse{}, fmt.Errorf("session %q is busy with another operation", title)
 	}
-	defer opLock.Unlock()
 	m.mu.Lock()
 	current := m.instances[key]
 	m.mu.Unlock()
 	if current != instance {
+		opLock.Unlock()
 		return HandoffSessionResponse{}, fmt.Errorf("session %q is no longer available to move", title)
 	}
 	if err := m.moveAdmission(instance, key, moveBackendTargets[target]); err != nil {
+		opLock.Unlock()
 		return HandoffSessionResponse{}, err
 	}
 	if !m.moves.begin(key) {
+		opLock.Unlock()
 		return HandoffSessionResponse{}, fmt.Errorf("session %q is already moving", title)
 	}
+	// Deferred in this order so the op lock is released first: a recovery
+	// that looks in between still sees the move running and skips the row,
+	// rather than failing the lock and backing off a held move.
 	defer m.moves.end(key)
+	defer opLock.Unlock()
 
 	st := &hookMoveSteps{m: m, repoID: repoID, key: key, source: instance, brief: req.Brief}
 	ms := move.Session{ID: instance.ID, Title: title, Branch: instance.GetBranch(), Worktree: instance.GetWorktreePath(), Account: instance.Account}
