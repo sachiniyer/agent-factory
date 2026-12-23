@@ -6,7 +6,6 @@ import (
 	"path/filepath"
 	"testing"
 
-	sessiongit "github.com/sachiniyer/agent-factory/session/git"
 	"github.com/sachiniyer/agent-factory/session/tmux"
 	"github.com/stretchr/testify/require"
 )
@@ -42,7 +41,7 @@ func newCarryFixture(t *testing.T, agent string) carryFixture {
 }
 
 func (f carryFixture) sandbox(scoped bool) *MoveSandbox {
-	return &MoveSandbox{shell: f.recorder, worktree: f.worktree, sessionDir: f.sessionDir, accountScoped: scoped}
+	return &MoveSandbox{shell: f.recorder, worktree: f.worktree, accountScoped: scoped}
 }
 
 // #8656 PR 3: a claude conversation lands in the sandbox's store under the
@@ -168,18 +167,22 @@ func TestCarryConversationWithManyFiles(t *testing.T) {
 	}
 }
 
-// #8656 PR 3 review: the agent-server's verdict for a move's launch is whether
-// its own store holds the conversation — here a codex rollout by id.
-func TestConversationResumableForLaunch(t *testing.T) {
-	home := t.TempDir()
-	t.Setenv("CODEX_HOME", home)
-	inst, err := NewInstance(InstanceOptions{Title: "c", Path: t.TempDir(), Program: "codex"})
+// #8656 PR 3 review: blob ids are of raw bytes on both sides, so a sandbox git
+// config that converts line endings does not refuse a carry of a CRLF file.
+func TestCarryConversationKeepsCRLFFiles(t *testing.T) {
+	store := t.TempDir()
+	t.Setenv("CLAUDE_CONFIG_DIR", store)
+	cfg := filepath.Join(t.TempDir(), "gitconfig")
+	require.NoError(t, os.WriteFile(cfg, []byte("[core]\n\tautocrlf = input\n"), 0o600))
+	t.Setenv("GIT_CONFIG_GLOBAL", cfg)
+	f := newCarryFixture(t, tmux.ProgramClaude)
+	require.NoError(t, os.WriteFile(filepath.Join(f.src, f.carry.c.aux, "file-history.txt"), []byte("line1\r\nline2\r\n"), 0o600))
+
+	_, err := f.sandbox(false).CarryConversation(f.carry, t.TempDir())
 	require.NoError(t, err)
-	gw, err := sessiongit.NewGitWorktreeFromStorage(inst.Path, inst.Path, inst.Title, "main", "", false, true)
+	real, err := filepath.EvalSymlinks(f.worktree)
 	require.NoError(t, err)
-	inst.SetGitWorktreeForTest(gw)
-	conv := AgentConversationData{Agent: tmux.ProgramCodex, ID: moveCarryTestID}
-	require.False(t, inst.ConversationResumableForLaunch(conv))
-	writeCodexRolloutFile(t, home, "rollout-2026-12-23T01-02-03-"+moveCarryTestID+".jsonl")
-	require.True(t, inst.ConversationResumableForLaunch(conv))
+	got, err := os.ReadFile(filepath.Join(store, "projects", claudeProjectName(real), moveCarryTestID, "file-history.txt"))
+	require.NoError(t, err)
+	require.Equal(t, "line1\r\nline2\r\n", string(got))
 }

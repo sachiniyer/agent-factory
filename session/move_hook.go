@@ -41,9 +41,7 @@ type MoveSandbox struct {
 	shell    sandboxShell
 	worktree string
 	creds    SandboxCredentials
-	// sessionDir is the sandbox's session dir; accountScoped says the agent
-	// reads the account scope under it rather than the sandbox user's store.
-	sessionDir    string
+	// accountScoped: the agent reads the account scope under the session dir.
 	accountScoped bool
 }
 
@@ -149,7 +147,7 @@ func (i *Instance) ProvisionMoveSandbox(mp MoveProvision) (*MoveSandbox, error) 
 		return nil, errors.Join(fmt.Errorf("the hook runtime did not provision through provision_cmd"), ms.Reap())
 	}
 	return &MoveSandbox{res: res, shell: hb.sandbox, worktree: hb.sandbox.sessionDir + "/" + moveWorktreeSubdir, creds: creds,
-		sessionDir: hb.sandbox.sessionDir, accountScoped: spec.Account.Dir != ""}, nil
+		accountScoped: spec.Account.Dir != ""}, nil
 }
 
 // MoveAccountRefusal is why an account-scoped session in repoRoot cannot move to

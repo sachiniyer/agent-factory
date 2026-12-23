@@ -3170,8 +3170,8 @@ docker or hook sessions, cannot be handed off yet.
 its title, mailbox, parent, account and branch. It changes one thing, so it
 cannot be combined with --to or --account. The agent must be idle; it is
 stopped first. A claude or codex conversation is copied to the sandbox,
-verified there, never over a different file, and resumed once the sandbox
-confirms it can; the agent gets a short notice (plus --brief, if given). The
+verified there, never over a different file, and counted as carried once the
+sandbox's launch resumes it; the agent gets a short notice (plus --brief). The
 local transcript stays where it is. Any other agent, or a copy that fails, starts fresh
 with a brief (--brief, or the session's stored prompt), and the output's
 conversation.carry_failure says why.

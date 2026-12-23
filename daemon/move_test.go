@@ -441,20 +441,27 @@ func TestMoveCommitLedgersTheConversationOutcome(t *testing.T) {
 }
 
 // #8656 PR 3 review: a copied conversation counts as carried only when the
-// launch's reply says the sandbox's store could resume it; only then does the
-// agent get the short notice. Otherwise it starts fresh with the full brief, and
-// the reason says the copy stays in the sandbox's store under its id.
-func TestMoveCarryCountsOnlyWhatTheLaunchConfirms(t *testing.T) {
-	yes, no := true, false
-	for name, verdict := range map[string]*bool{"resumable": &yes, "unresumable": &no, "no verdict": nil} {
+// launch reports it came up on that conversation and resumed it; only then does
+// the agent get the short notice. Otherwise — another conversation, or a start
+// on the carried id because no store held it — it starts fresh with the full
+// brief, and the reason says the copy stays in the sandbox user's store.
+func TestMoveCarryCountsOnlyWhatTheLaunchDid(t *testing.T) {
+	carried := session.AgentConversationData{Agent: "claude", ID: "conv-outgoing-42"}
+	for name, tc := range map[string]struct {
+		reported session.AgentConversationData
+		started  bool
+		want     bool
+	}{
+		"resumed":            {carried, false, true},
+		"started on the id":  {carried, true, false},
+		"other conversation": {session.AgentConversationData{Agent: "claude", ID: "conv-new"}, false, false},
+		"no report":          {session.AgentConversationData{}, false, false},
+	} {
 		t.Run(name, func(t *testing.T) {
-			manager, repoID, repoPath := newStatusTestManager(t)
-			inst := registerHandoffSubject(t, manager, repoID, repoPath, "mover", &handoffBackend{FakeBackend: session.NewFakeBackend()})
-			inst.SetLaunchResumableForTest(verdict)
-			st := &hookMoveSteps{m: manager, source: inst, dest: inst, mission: "the full brief", workspace: "/sandbox/wt",
-				carried: &session.AgentConversationData{Agent: "claude", ID: "conv-outgoing-42"}}
-			st.settleCarry()
-			if verdict != nil && *verdict {
+			c := carried
+			st := &hookMoveSteps{mission: "the full brief", workspace: "/sandbox/wt", carried: &c}
+			st.settleCarry(tc.reported, tc.started)
+			if tc.want {
 				require.Equal(t, session.HandoffConversation{Carried: true}, st.conversation())
 				require.Contains(t, st.mission, "your conversation came with it")
 				return
@@ -462,7 +469,7 @@ func TestMoveCarryCountsOnlyWhatTheLaunchConfirms(t *testing.T) {
 			require.Nil(t, st.carried)
 			require.Equal(t, "the full brief", st.mission)
 			require.False(t, st.conversation().Carried)
-			require.Contains(t, st.conversation().CarryFailure, "stays in the sandbox's store under conversation conv-outgoing-42")
+			require.Contains(t, st.conversation().CarryFailure, "stays in the sandbox user's store under conversation conv-outgoing-42")
 		})
 	}
 }

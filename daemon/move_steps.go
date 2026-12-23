@@ -32,9 +32,7 @@ type hookMoveSteps struct {
 	sandbox *session.MoveSandbox
 	stopped bool
 	mission string
-	// tmp is the move's scratch dir; carry the conversation PlanMoveCarry
-	// located after the stop, carried the copy proven installed in the sandbox,
-	// and carryReason why there is none.
+	// The conversation carry (see SyncAccount and settleCarry); tmp is the scratch dir.
 	tmp         string
 	carry       *session.MoveCarry
 	carried     *session.AgentConversationData
@@ -234,8 +232,8 @@ func (st *hookMoveSteps) VerifyDestination(_ context.Context, _ move.Session, _ 
 // SyncAccount carries the conversation; the account itself is part of the
 // provision (hook_credentials.agent, before the agent-server starts). A carry
 // that fails never fails the move: the agent starts fresh with the brief, and
-// the response and the ledger say why. A rollback reaps the copy with the
-// sandbox.
+// the response and the ledger say why. A rollback reaps the session dir; a copy
+// in the sandbox user's own store stays there.
 func (st *hookMoveSteps) SyncAccount(context.Context, move.Session, move.Host) error {
 	if st.carry == nil {
 		return nil
@@ -249,19 +247,15 @@ func (st *hookMoveSteps) SyncAccount(context.Context, move.Session, move.Host) e
 	return nil
 }
 
-// settleCarry counts the carry only when the launch's reply says the sandbox's
-// store could resume it, and picks the mission to match: a short notice for a
-// resumed conversation, the full brief for a fresh one.
-func (st *hookMoveSteps) settleCarry() {
+// settleCarry counts the carry only when the launch reports it came up on the
+// carried conversation and resumed it, rather than starting fresh on its id, and
+// picks the mission to match: a short notice, or the full brief.
+func (st *hookMoveSteps) settleCarry(reported session.AgentConversationData, startedOnCarried bool) {
 	if st.carried == nil {
 		return
 	}
-	if ok, answered := st.dest.LaunchConversationResumable(); !ok {
-		why := "the sandbox's agent-server found it unresumable"
-		if !answered {
-			why = "the sandbox's agent-server gave no verdict on it"
-		}
-		st.carryReason = fmt.Sprintf("the conversation was copied to the sandbox, but %s, so the agent starts a fresh conversation with the usual brief; the copy stays in the sandbox's store under conversation %s", why, st.carried.ID)
+	if reported.ID != st.carried.ID || startedOnCarried {
+		st.carryReason = fmt.Sprintf("the conversation was copied to the sandbox, but the sandbox's agent did not resume it, so the agent starts a fresh conversation with the usual brief; the copy stays in the sandbox user's store under conversation %s", st.carried.ID)
 		st.carried = nil
 		return
 	}
@@ -294,7 +288,7 @@ func (st *hookMoveSteps) StartAgent(context.Context, move.Session, move.Host) er
 	if !alive {
 		return fmt.Errorf("the sandbox's agent is not running after its launch")
 	}
-	st.settleCarry()
+	st.settleCarry(st.dest.LaunchReportedConversation(), st.dest.LaunchStartedOnCarried())
 	return nil
 }
 

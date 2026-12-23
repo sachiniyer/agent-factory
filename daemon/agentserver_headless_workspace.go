@@ -130,14 +130,11 @@ func (hs *headlessServer) SwapAgent(req agentSwapRequest, resp *agentSwapRespons
 // wiring around it in launchWorkspace can be exercised without the local runtime
 // a real adopted launch respawns through.
 var launchAdopted = func(hs *headlessServer, req agentLifecycleRequest, resp *agentOKResponse) error {
-	if req.Conversation != nil && req.Conversation.HasID() {
-		ok := hs.inst.ConversationResumableForLaunch(*req.Conversation)
-		resp.ConversationResumable = &ok
-	}
 	if err := hs.inst.LaunchAdopted(req.Conversation); err != nil {
 		return err
 	}
 	resp.OK = true
+	resp.StartedOnCarried = hs.inst.LaunchStartedOnCarried()
 	if conv := hs.inst.AgentConversation(); conv.HasID() {
 		resp.Conversation = &conv
 	}
@@ -193,11 +190,8 @@ type agentOKResponse struct {
 	OK bool `json:"ok"`
 	// Conversation is the conversation a launch came up on (#5571 W7.2); the
 	// daemon records it as it does for a local session.
-	Conversation *session.AgentConversationData `json:"conversation,omitempty"`
-	// ConversationResumable is an adopted launch's verdict, before it starts the
-	// agent, on whether this host's store holds the conversation it was sent:
-	// a backend move counts its carry only on true (#8656).
-	ConversationResumable *bool `json:"conversation_resumable,omitempty"`
+	Conversation     *session.AgentConversationData `json:"conversation,omitempty"`
+	StartedOnCarried bool                           `json:"started_on_carried,omitempty"` // see session.agentLaunchResp
 	// TabsRestored / TabsGone answer a restart adoption's Tabs.
 	TabsRestored []string `json:"tabs_restored,omitempty"`
 	TabsGone     []string `json:"tabs_gone,omitempty"`

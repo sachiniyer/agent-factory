@@ -67,6 +67,7 @@ func TestRecoverStartsClaudeOnARecordedIDNoTranscriptHolds(t *testing.T) {
 	require.NotContains(t, spawn, "--resume", "--resume of an unfiled id exits at launch")
 	require.Contains(t, spawn, "--session-id "+carryTestID, "the launch starts Claude on the recorded id")
 	require.Equal(t, carryTestID, restored.AgentConversation().ID, "the recorded id stays the record")
+	require.True(t, restored.LaunchStartedOnCarried(), "#8656: the respawn reports it started on the id, not resumed it")
 }
 
 // A handoff made its incoming record durable before the spawn, and the daemon

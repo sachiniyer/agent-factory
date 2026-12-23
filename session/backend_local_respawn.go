@@ -836,6 +836,7 @@ func respawnLaunchProgram(i *Instance, resolvedProgram, declarationBase string,
 				program, refusal.replacement = planReplacementConversation(program)
 			}
 		}
+		i.setLaunchStartedOnCarried(!ok && decline.startsOnRecorded)
 	} else {
 		// A re-spawn is never the instance's first launch, so a fresh start must
 		// not come up on the instance id (planCreateConversation, #7211).

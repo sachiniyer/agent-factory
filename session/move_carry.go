@@ -8,6 +8,7 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 	"time"
@@ -184,10 +185,10 @@ func addCarryFile(tw *tar.Writer, path, name string) (string, error) {
 // carryStore sets $store to the provider store the sandbox's agent reads.
 func (m *MoveSandbox) carryStore(agent string) string {
 	if m.accountScoped {
-		return "store=" + shellQuote(m.sessionDir+"/"+sshAccountSubdir) + "\n"
+		return "store=" + shellQuote(path.Dir(m.worktree)+"/"+sshAccountSubdir) + "\n"
 	}
 	// The agent-server's own environment: the identity file it sources.
-	p := shellQuote(m.sessionDir + "/" + sshIdentityEnvName)
+	p := shellQuote(path.Dir(m.worktree) + "/" + sshIdentityEnvName)
 	env := "if [ -f " + p + " ]; then set -a; . " + p + "; set +a; fi\n"
 	if agent == tmux.ProgramClaude {
 		return env + `store="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"` + "\n"
@@ -197,9 +198,9 @@ func (m *MoveSandbox) carryStore(agent string) string {
 
 // carryInstallScript extracts the archive on stdin into a scratch directory of
 // its own inside $store, proves every file identical there against the
-// manifest, refuses if the store already holds a different file at any path,
-// then copies the rest in without replacing anything, the transcript last, and
-// proves the installed transcript again. Its text is fixed whatever is carried: the paths
+// manifest (raw bytes: --no-filters), refuses if the store already holds a
+// different file at any path, then copies the rest in (anything already there
+// is proven identical) and moves the transcript in last. Its text is fixed whatever is carried: the paths
 // and blob ids travel in the manifest, the conversation in the archive.
 const carryInstallScript = `set -e; umask 077
 mkdir -p "$store"
@@ -207,19 +208,17 @@ tmp=$(mktemp -d "$store/.af-move-carry.XXXXXX"); trap 'rm -rf "$tmp"' EXIT
 tar -xf - -C "$tmp"
 m="$tmp/manifest"
 cut -d' ' -f1 "$m" > "$tmp/want"
-(cd "$tmp/files" && cut -d' ' -f2- "$m" | git hash-object --stdin-paths) > "$tmp/got"
+(cd "$tmp/files" && cut -d' ' -f2- "$m" | git hash-object --no-filters --stdin-paths) > "$tmp/got"
 cmp -s "$tmp/want" "$tmp/got" || { echo "a carried file differs on arrival; nothing was installed" >&2; exit 1; }
 while read -r blob path; do
-  if [ -e "$store/$path" ] && [ "$(git hash-object -- "$store/$path")" != "$blob" ]; then
+  if [ -e "$store/$path" ] && [ "$(git hash-object --no-filters -- "$store/$path")" != "$blob" ]; then
     echo "the sandbox's store already holds a different $path; nothing was overwritten or installed" >&2; exit 1
   fi
 done < "$m"
 last=$(tail -n 1 "$m"); t=${last#* }
 mv "$tmp/files/$t" "$tmp/transcript"
-cp -Rpn "$tmp/files/." "$store/"
-mkdir -p "$(dirname "$store/$t")"
-[ -e "$store/$t" ] || mv -n "$tmp/transcript" "$store/$t"
-[ "$(git hash-object -- "$store/$t")" = "${last%% *}" ] || { echo "the installed transcript does not match" >&2; exit 1; }
+cp -Rp "$tmp/files/." "$store/"
+[ -e "$store/$t" ] || mv "$tmp/transcript" "$store/$t"
 `
 
 // WithMoveConversation is the destination row with conv pinned on its agent
@@ -255,33 +254,18 @@ func (i *Instance) RecordMoveHandoff(rec *MoveRecord, toBackend, headSHA string,
 	i.touchLocked()
 }
 
-// ConversationResumableForLaunch is this host's verdict on whether its store
-// can resume conv for this instance's launch: the in-sandbox agent-server's
-// answer to a move that carried it (#8656).
-func (i *Instance) ConversationResumableForLaunch(conv AgentConversationData) bool {
-	i.mu.RLock()
-	program := i.Program
-	i.mu.RUnlock()
-	return i.conversationResumableHere(program, i.GetWorktreePath(), conv)
-}
-
-func (i *Instance) noteLaunchResumable(v *bool) {
-	i.mu.Lock()
-	defer i.mu.Unlock()
-	i.launchResumable = v
-}
-
-// LaunchConversationResumable reports the last remote launch's verdict on the
-// conversation it was sent; answered is false when the server gave none.
-func (i *Instance) LaunchConversationResumable() (resumable, answered bool) {
+// LaunchStartedOnCarried reports whether the last launch started on the
+// conversation it was handed rather than resuming it: no store held it.
+func (i *Instance) LaunchStartedOnCarried() bool {
 	i.mu.RLock()
 	defer i.mu.RUnlock()
-	if i.launchResumable == nil {
-		return false, false
-	}
-	return *i.launchResumable, true
+	return i.launchStartedOnCarried
 }
 
-// SetLaunchResumableForTest sets the last launch's verdict, for daemon tests
-// that cannot run an in-sandbox launch.
-func (i *Instance) SetLaunchResumableForTest(v *bool) { i.noteLaunchResumable(v) }
+// LaunchReportedConversation is the conversation the remote launch reported it
+// came up on; empty when it reported none.
+func (i *Instance) LaunchReportedConversation() AgentConversationData {
+	i.mu.RLock()
+	defer i.mu.RUnlock()
+	return i.reportedConversation
+}
