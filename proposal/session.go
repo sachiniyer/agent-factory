@@ -35,6 +35,11 @@ const (
 // ErrNotAttached means the session has no proposal.
 var ErrNotAttached = errors.New("this session is not attached to a proposal: run af proposal start <slug> or af proposal attach <slug>")
 
+// ErrOtherProposal means a working copy's request names a proposal the
+// session is no longer attached to (#8654): it changes nothing, so one
+// proposal's text never lands in another.
+var ErrOtherProposal = errors.New("this session is attached to another proposal")
+
 // Attached returns the slug that session sessionID is attached to, or "" when
 // it has none.
 func (s *Store) Attached(sessionID string) (string, error) {
@@ -303,6 +308,13 @@ type Changes struct {
 // cursor that touches its proposal and is not its own agent commit, and moves
 // the cursor to HEAD.
 func (s *Store) Changes(sessionID string) (*Changes, error) {
+	return s.ChangesOf(sessionID, "")
+}
+
+// ChangesOf is Changes for a caller that names the proposal it holds: when the
+// session is attached to another one, nothing is snapshotted and the cursor
+// stays. An empty want is the attached proposal.
+func (s *Store) ChangesOf(sessionID, want string) (*Changes, error) {
 	if err := validateSessionID(sessionID); err != nil {
 		return nil, err
 	}
@@ -313,7 +325,7 @@ func (s *Store) Changes(sessionID string) (*Changes, error) {
 	}
 	var res *Changes
 	err := s.withLock(func() error {
-		slug, cursor, err := s.sessionState(sessionID)
+		slug, cursor, err := s.sessionStateOf(sessionID, want)
 		if err != nil {
 			return err
 		}
@@ -401,6 +413,16 @@ func (s *Store) advanceCursor(slug, sessionID, cursor string) (string, int, erro
 		return "", 0, err
 	}
 	return head, 0, nil
+}
+
+// sessionStateOf is sessionState that refuses with ErrOtherProposal when want
+// is set and the session is attached to another proposal.
+func (s *Store) sessionStateOf(sessionID, want string) (slug, cursor string, err error) {
+	slug, cursor, err = s.sessionState(sessionID)
+	if err == nil && want != "" && slug != want {
+		return "", "", fmt.Errorf("%w: it is attached to %s, not %s; nothing was changed", ErrOtherProposal, slug, want)
+	}
+	return slug, cursor, err
 }
 
 func (s *Store) sessionState(sessionID string) (slug, cursor string, err error) {

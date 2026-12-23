@@ -25,6 +25,8 @@ type sandboxProposalDaemon struct {
 	calls    []sandboxCall
 	// refuse, when set, answers a call in place of the daemon.
 	refuse func(method string, n int) error
+	// reply, when set, may change the daemon's reply.
+	reply func(method string, resp any)
 }
 
 type sandboxCall struct {
@@ -65,7 +67,11 @@ func stubSandboxProposalDaemon(t *testing.T) *sandboxProposalDaemon {
 			return errors.New("the af in this sandbox is too old to keep a proposal working copy")
 		}
 		m["session_id"] = proposalTestSessionID
-		return d.operator(method, m, resp)
+		err = d.operator(method, m, resp)
+		if err == nil && d.reply != nil {
+			d.reply(method, resp)
+		}
+		return err
 	}
 	t.Cleanup(func() { callProposalRoute = prev })
 	// The proposal, created by a local session and edited by the user.
@@ -427,29 +433,38 @@ func TestProposalSandboxDetachKeepsUntrackedFiles(t *testing.T) {
 		t.Fatal("a refused detach lost a file")
 	}
 
-	// The session is attached elsewhere; attach without a slug follows it and
-	// leaves the old directory, with both files, in place.
+	// The session is attached elsewhere: attach without a slug refuses, and
+	// the copy and its bookkeeping stay as they were.
 	if err := d.operator("StartProposal", daemon.StartProposalRequest{SessionID: proposalTestSessionID, Slug: "q", Docs: []string{"goals"}}, &daemon.StartProposalResponse{}); err != nil {
 		t.Fatal(err)
+	}
+	state, _ := os.ReadFile(filepath.Join(d.dir, "proposal", ".af", "state.json"))
+	if _, err := runCmdCaptureStdout(t, proposalAttachCmd, nil); err == nil || !strings.Contains(err.Error(), "proposal q") || !strings.Contains(err.Error(), "af proposal attach p") {
+		t.Fatalf("bare attach over uncheckpointed text = %v, want both proposals named", err)
+	}
+	if after, _ := os.ReadFile(filepath.Join(d.dir, "proposal", ".af", "state.json")); string(after) != string(state) {
+		t.Fatal("the refused attach changed the bookkeeping")
+	}
+	if d.read("notes") != "the agent's own notes\n" || d.read("api") != "api edited\n" {
+		t.Fatal("the refused attach lost a file")
+	}
+
+	// Moved out, the bare attach follows the session: only what af tracks is
+	// removed, then the empty folder.
+	for _, f := range []string{"notes", "api"} {
+		if err := os.Rename(d.doc(f), filepath.Join(d.dir, f+".md")); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if out, err := runCmdCaptureStdout(t, proposalAttachCmd, nil); err != nil || !strings.Contains(string(out), filepath.Join(d.dir, "proposal", "q")) {
 		t.Fatalf("attach = %s, %v; want the q working copy", out, err)
 	}
-	if d.read("notes") != "the agent's own notes\n" || d.read("api") != "api edited\n" {
-		t.Fatal("following the attachment deleted the old proposal's files")
+	if _, err := os.Stat(filepath.Join(d.dir, "proposal", "p")); !os.IsNotExist(err) {
+		t.Fatalf("the old copy's folder stayed: %v", err)
 	}
-	if _, err := os.Stat(d.doc("goals")); err != nil {
-		t.Fatalf("p's untouched goals.md must stay with the files it sits beside: %v", err)
-	}
-
-	// With nothing uncheckpointed, detach removes only what af tracks, then
-	// the empty directory.
 	runProposalJSON(t, func() ([]byte, error) { return runCmdCaptureStdout(t, proposalDetachCmd, nil) })
 	if _, err := os.Stat(filepath.Join(d.dir, "proposal", "q")); !os.IsNotExist(err) {
 		t.Fatalf("detach left q behind: %v", err)
-	}
-	if d.read("notes") != "the agent's own notes\n" {
-		t.Fatal("detach of q touched p's files")
 	}
 }
 
@@ -501,5 +516,126 @@ func TestProposalSandboxAttachRepairs(t *testing.T) {
 	got := runProposalJSON(t, func() ([]byte, error) { return attachP(t) })
 	if kept, _ := got["kept"].([]any); len(kept) != 1 || d.read("api") != "mine\n" {
 		t.Fatalf("attach = %v, api %q; want the edited doc kept", got, d.read("api"))
+	}
+}
+
+// P1: a working copy of p never checkpoints into, or pulls from, the proposal
+// the session was attached to elsewhere since. The message names both.
+func TestProposalSandboxNeverWritesIntoAnotherProposal(t *testing.T) {
+	d := stubSandboxProposalDaemon(t)
+	if _, err := attachP(t); err != nil {
+		t.Fatal(err)
+	}
+	d.write("goals", "p's text\n")
+	if err := d.operator("StartProposal", daemon.StartProposalRequest{SessionID: proposalTestSessionID, Slug: "q", Docs: []string{"goals"}}, &daemon.StartProposalResponse{}); err != nil {
+		t.Fatal(err)
+	}
+	var qBefore daemon.ReadProposalDocResponse
+	if err := d.operator("ReadProposalDoc", daemon.ReadProposalDocRequest{RepoID: d.repoID, Slug: "q", Doc: "goals"}, &qBefore); err != nil {
+		t.Fatal(err)
+	}
+	for name, run := range map[string]func() ([]byte, error){
+		"checkpoint": func() ([]byte, error) { return checkpointP(t) },
+		"changes":    func() ([]byte, error) { return changesP(t) },
+	} {
+		if _, err := run(); err == nil || !strings.Contains(err.Error(), "proposal q") || !strings.Contains(err.Error(), "holds proposal p") {
+			t.Fatalf("%s while attached to q = %v, want both named", name, err)
+		}
+		if req := d.last(map[string]string{"checkpoint": "CheckpointProposal", "changes": "PullProposalChanges"}[name]); req["slug"] != "p" {
+			t.Fatalf("%s sent %v, want slug p", name, req)
+		}
+	}
+	var qAfter daemon.ReadProposalDocResponse
+	if err := d.operator("ReadProposalDoc", daemon.ReadProposalDocRequest{RepoID: d.repoID, Slug: "q", Doc: "goals"}, &qAfter); err != nil {
+		t.Fatal(err)
+	}
+	if qAfter.Text != qBefore.Text || qAfter.Commit != qBefore.Commit || d.storeText("goals") != "line one\nline two\nline three\n" {
+		t.Fatal("a checkpoint for p changed q or p")
+	}
+	if d.read("goals") != "p's text\n" {
+		t.Fatal("the working copy's text changed")
+	}
+}
+
+// An edit saved while changes downloads other docs is not replaced.
+func TestProposalSandboxEditDuringDownloadIsKept(t *testing.T) {
+	d := stubSandboxProposalDaemon(t)
+	if _, err := attachP(t); err != nil {
+		t.Fatal(err)
+	}
+	d.peerWrite("goals", "peer goals\n")
+	d.peerWrite("api", "peer api\n")
+	d.refuse = func(method string, _ int) error {
+		if method == "ReadProposalDoc" && d.last(method)["doc"] == "api.md" {
+			d.write("goals", "agent edit\n")
+		}
+		return nil
+	}
+	got := runProposalJSON(t, func() ([]byte, error) { return changesP(t) })
+	if d.read("goals") != "agent edit\n" || d.read("api") != "peer api\n" {
+		t.Fatalf("goals %q, api %q: the agent's edit must survive the download", d.read("goals"), d.read("api"))
+	}
+	if kept, _ := got["kept"].([]any); len(kept) != 1 || kept[0] != "goals.md" {
+		t.Fatalf("changes = %v, want goals.md kept", got)
+	}
+
+	// The same during detach: the doc stays and the command says so.
+	// Undo the edit, so nothing is uncheckpointed, and attach to sync.
+	d.refuse = nil
+	d.write("goals", "line one\nline two\nline three\n")
+	if _, err := attachP(t); err != nil {
+		t.Fatal(err)
+	}
+	d.refuse = func(method string, _ int) error {
+		if method == "DetachProposal" {
+			d.write("api", "edited while detaching\n")
+		}
+		return nil
+	}
+	if _, err := runCmdCaptureStdout(t, proposalDetachCmd, nil); err == nil || !strings.Contains(err.Error(), "api.md changed while af detached") {
+		t.Fatalf("detach = %v, want the late edit named", err)
+	}
+	if d.read("api") != "edited while detaching\n" {
+		t.Fatal("detach deleted a doc edited during it")
+	}
+}
+
+// A reply that names an invalid proposal, or leaves out a doc that was sent,
+// is never taken as success.
+func TestProposalSandboxDistrustsAMalformedReply(t *testing.T) {
+	d := stubSandboxProposalDaemon(t)
+	d.reply = func(method string, resp any) {
+		if r, ok := resp.(*daemon.AttachProposalResponse); ok {
+			r.Slug = ".."
+		}
+	}
+	if _, err := attachP(t); err == nil || !strings.Contains(err.Error(), "invalid proposal") {
+		t.Fatalf("attach with a bad slug = %v", err)
+	}
+	if entries, _ := os.ReadDir(d.dir); len(entries) != 0 {
+		t.Fatalf("a bad slug wrote into the session directory: %v", entries)
+	}
+	d.reply = nil
+	if _, err := attachP(t); err != nil {
+		t.Fatal(err)
+	}
+	d.write("goals", "mine\n")
+	d.reply = func(method string, resp any) {
+		if r, ok := resp.(*daemon.CheckpointProposalResponse); ok {
+			r.Docs = nil
+		}
+	}
+	if _, err := checkpointP(t); err == nil || !strings.Contains(err.Error(), "goals.md (not confirmed") {
+		t.Fatalf("checkpoint with goals missing from the reply = %v", err)
+	}
+}
+
+// The session directory is the one runtimetoken.SessionDir names; without the
+// callback credential in it, af refuses rather than keep a copy there (a
+// directory every session on a host shares would share the copy).
+func TestProposalSessionDirNeedsTheCallbackCredential(t *testing.T) {
+	_, err := proposalSessionDir()
+	if err == nil || !strings.Contains(err.Error(), "has no af-callback.env") {
+		t.Fatalf("proposalSessionDir from the test binary's directory = %v, want the refusal", err)
 	}
 }

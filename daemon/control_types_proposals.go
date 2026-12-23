@@ -132,6 +132,10 @@ type WriteProposalDocResponse = proposal.DocResult
 
 type PullProposalChangesRequest struct {
 	SessionID string `json:"session_id"`
+	// Slug names the proposal a working copy holds (#8654): when the session
+	// is attached to another one, nothing changes and the cursor stays. A
+	// sandbox credential must send it; empty otherwise means the attached one.
+	Slug string `json:"slug,omitempty"`
 }
 
 type PullProposalChangesResponse = proposal.Changes
@@ -146,6 +150,11 @@ type CheckpointProposalRequest struct {
 	// Docs, because gob decodes an empty slice as nil.
 	WorkingCopy bool                 `json:"working_copy,omitempty"`
 	Docs        []proposal.DocUpload `json:"docs,omitempty"`
+	// Slug names the proposal the working copy's docs belong to: when the
+	// session is attached to another one, nothing is written, so one
+	// proposal's text never lands in another. A sandbox credential must send
+	// it with working_copy.
+	Slug string `json:"slug,omitempty"`
 }
 
 type CheckpointProposalResponse = proposal.Checkpoint

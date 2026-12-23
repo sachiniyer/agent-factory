@@ -99,14 +99,21 @@ callback credential. The other verbs need the daemon's machine: `start`,
   attach repairs the copy: it downloads every doc again, so a doc the agent
   deleted or one a lost `changes` reply left old comes back, but it never
   replaces a doc with uncheckpointed edits (`kept` lists those). attach also
-  refuses to replace a doc file af did not write.
+  refuses to replace a doc file af did not write. Each doc is checked again
+  right before it is written, so an edit saved while the downloads run is
+  kept too; the same holds for `changes`.
 - **detach**, and attaching to another slug, refuse while the copy holds text
   that was never checkpointed: an edited doc, or any other file in the
   proposal's folder, such as one the agent created or a doc someone else
-  removed. They name the files. They then delete only the docs af syncs, and
-  the folder once it is empty. When the session was attached to another slug
-  elsewhere, a bare `attach` follows it and leaves the old folder in place if
-  it holds such text.
+  removed. They name the files. They then delete only the docs af syncs, each
+  checked again right before it goes, and the folder once it is empty.
+- **Attached elsewhere.** When the session was attached to another proposal
+  from the web or the TUI, `changes` and `checkpoint` send the working copy's
+  slug, so the daemon refuses them and nothing reaches the other proposal. A
+  bare `attach` follows the new attachment only when the copy holds no
+  uncheckpointed text. Otherwise it changes nothing and exits non-zero. All
+  three name both proposals and say how to keep the text: attach the old
+  proposal, checkpoint, then attach the new one; or move the files out.
 - **changes** prints the same `edits` as on the daemon's machine, then
   downloads the docs they touched. A doc with uncheckpointed edits is left as
   it is and listed in `kept`; the next checkpoint merges it. The docs to
@@ -175,8 +182,8 @@ or `api.md`). Replies always use the file name (`api.md`).
 | `POST /v1/ReadProposalDoc` | target, `slug`, `doc` | `{slug, doc, text, commit}` |
 | `POST /v1/SaveProposalDoc` | target, `slug`, `doc`, `text`, `base`, `writer`, `seq` | `{slug, doc, text, commit, merged}`, or 409 |
 | `POST /v1/WriteProposalDoc` | target, `slug`, `doc`, `text`, `author` | `{slug, doc, path, commit, author}` |
-| `POST /v1/PullProposalChanges` | `session_id` | the `changes` output above |
-| `POST /v1/CheckpointProposal` | `session_id`, `working_copy` (optional), `docs` (optional) | `{slug, commit, cursor, unseen, docs}`; `docs` only for a working copy |
+| `POST /v1/PullProposalChanges` | `session_id`, `slug` (optional) | the `changes` output above |
+| `POST /v1/CheckpointProposal` | `session_id`, `working_copy` (optional), `docs` (optional), `slug` (optional) | `{slug, commit, cursor, unseen, docs}`; `docs` only for a working copy |
 
 Shapes:
 
@@ -246,6 +253,11 @@ Shapes:
   commit the working copy now holds the doc at. Without `working_copy` the
   checkpoint commits the store's files on disk, as before; with it, an empty
   `docs` commits nothing.
+- `slug` on `PullProposalChanges` and a working-copy `CheckpointProposal` names
+  the proposal the working copy holds. When the session is attached to another
+  proposal, the request fails before anything is committed or the cursor
+  moves, so one proposal's text never lands in another. Empty means the
+  attached proposal.
 - `ReadProposalDoc` first commits uncommitted edits of that doc as `external`,
   and publishes that commit as a `proposal.changed` event. Then `text` is the doc at `commit`, and the tab can send that `commit` as
   the `base` of its next save.
@@ -264,13 +276,15 @@ ignored, and the daemon stamps commits with the credential's session.
 | `AttachProposal` | `working_copy: true` is required. The reply has no `path` and no `rules`, because both name the daemon host's layout. |
 | `DetachProposal` | Detaches the credential's session. |
 | `ReadProposalDoc` | Only the proposal the session is attached to. |
-| `PullProposalChanges` | The session's own cursor. |
-| `CheckpointProposal` | `working_copy: true` is required, with `docs` empty when nothing changed. The store's files on disk are never committed under the session's name. |
+| `PullProposalChanges` | The session's own cursor. `slug` is required. |
+| `CheckpointProposal` | `working_copy: true` and `slug` are required, with `docs` empty when nothing changed. The store's files on disk are never committed under the session's name. |
 
 A slug in another project, one the session is not attached to, and one that
 does not exist get the same refusal, so the routes reveal nothing about other
 proposals. An older in-sandbox af, which sends no `working_copy`, is
-told it is too old. A request body over the daemon's 16 MiB limit is refused
+told it is too old, and so is one that sends no `slug` on a pull or a
+checkpoint. A `slug` other than the session's current proposal gets one
+constant refusal and changes nothing. A request body over the daemon's 16 MiB limit is refused
 before anything is done, with a message that says so; the store's own limit is
 8 MiB per doc. Starting a proposal, listing proposals and adding or removing
 docs stay closed to the sandbox credential, and so do attach and start for an

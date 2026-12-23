@@ -13,6 +13,7 @@ import (
 	"github.com/sachiniyer/agent-factory/config"
 	"github.com/sachiniyer/agent-factory/daemon"
 	"github.com/sachiniyer/agent-factory/internal/pushcred"
+	"github.com/sachiniyer/agent-factory/internal/runtimetoken"
 	"github.com/sachiniyer/agent-factory/proposal"
 )
 
@@ -42,16 +43,19 @@ type workingCopy struct {
 	wcState
 }
 
-// proposalSessionDir is the sandbox's session directory: the one holding this
-// af binary and its callback credential.
+// proposalSessionDir is the sandbox's session directory, which holds the
+// callback credential: the one the agent-server and the archive check use
+// (runtimetoken.SessionDir), which sees through <session dir>/af being a link
+// into the per-host binary cache. A directory without the credential is never
+// used: on a host whose cache every session shares, a copy there would be
+// shared too.
 var proposalSessionDir = func() (string, error) {
-	exe, err := os.Executable()
+	dir, err := runtimetoken.SessionDir()
 	if err != nil {
 		return "", err
 	}
-	dir := filepath.Dir(exe)
 	if _, err := os.Stat(filepath.Join(dir, pushcred.CallbackEnvFile)); err != nil {
-		return "", fmt.Errorf("af proposal keeps a sandbox session's docs in its session directory, but %s has no %s: run the af binary af installed in the session directory", dir, pushcred.CallbackEnvFile)
+		return "", fmt.Errorf("af proposal keeps a sandbox session's docs in its session directory, but %s has no %s: run the af in the session directory, from the session's own pane or by its full path", dir, pushcred.CallbackEnvFile)
 	}
 	return dir, nil
 }
@@ -230,20 +234,49 @@ func (wc *workingCopy) requireNoEdits(verb string) error {
 }
 
 // removeTracked deletes the docs af syncs and its bookkeeping, then the
-// working copy's directory if nothing else is left in it.
-func (wc *workingCopy) removeTracked() error {
+// working copy's directory if nothing else is left in it. A doc edited since
+// the caller checked is left in place, and removeTracked returns it.
+func (wc *workingCopy) removeTracked() (edited []string, err error) {
 	for f := range wc.Bases {
-		if err := os.Remove(wc.file(f)); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return err
+		if wc.edited(f) {
+			edited = append(edited, f)
+		} else if err := os.Remove(wc.file(f)); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return nil, err
 		}
 	}
+	sort.Strings(edited)
 	if err := os.RemoveAll(wc.meta("")); err != nil {
-		return err
+		return nil, err
 	}
 	if left, err := os.ReadDir(wc.path()); err == nil && len(left) == 0 {
-		return os.Remove(wc.path())
+		return edited, os.Remove(wc.path())
 	}
-	return nil
+	return edited, nil
+}
+
+// errAttachedElsewhere explains a working copy of slug held by a session now
+// attached to current ("" when unknown): nothing was changed, and the way out
+// keeps the copy's text.
+func (wc *workingCopy) errAttachedElsewhere(current string) error {
+	now := "another proposal"
+	if current != "" {
+		now = "proposal " + current
+	}
+	return fmt.Errorf("this session is now attached to %s, but the working copy in %s holds proposal %s with text that was never checkpointed: nothing was changed. To keep it, run af proposal attach %s, then af proposal checkpoint, then attach the other proposal again; or move the files out of %s and run af proposal attach", now, wc.path(), wc.Slug, wc.Slug, wc.path())
+}
+
+// attachedElsewhere turns the daemon's refusal of a request for another
+// proposal than the session's into errAttachedElsewhere, naming both.
+func (wc *workingCopy) attachedElsewhere(err error) error {
+	if err == nil || !strings.Contains(err.Error(), "attached to another proposal") {
+		return err
+	}
+	// Attaching with no slug reports the current proposal and changes nothing.
+	var info daemon.AttachProposalResponse
+	if wcCall("AttachProposal", daemon.AttachProposalRequest{WorkingCopy: true}, &info) != nil {
+		info.Slug = ""
+	}
+	return wc.errAttachedElsewhere(info.Slug)
 }
 
 func keptField(kept []string) map[string]any {
@@ -289,6 +322,12 @@ func (wc *workingCopy) refresh(docs []string, repair bool) ([]string, error) {
 		got = append(got, download{f, doc.Text, doc.Commit})
 	}
 	for _, d := range got {
+		// The agent may have saved the doc while the downloads ran: look again
+		// right before replacing it.
+		if w, ok := wc.local(d.file); ok && w != d.text && wc.edited(d.file) {
+			kept = append(kept, d.file)
+			continue
+		}
 		if err := wc.set(d.file, d.text, d.commit, true); err != nil {
 			return nil, err
 		}
@@ -344,17 +383,28 @@ func wcAttach(slug string) (any, error) {
 	if err := wcCall("AttachProposal", daemon.AttachProposalRequest{Slug: slug, WorkingCopy: true}, &info); err != nil {
 		return nil, err
 	}
+	if err := proposal.ValidateSlug(info.Slug); err != nil {
+		return nil, fmt.Errorf("the daemon answered attach with an invalid proposal: %w", err)
+	}
 	if info.Slug != wc.Slug {
-		// A working copy holds one proposal. The old one's files go only when
-		// none of them holds text that was never checkpointed; otherwise they
-		// all stay where they are.
+		// A working copy holds one proposal. The old one goes only when none
+		// of its files holds text that was never checkpointed. Otherwise the
+		// copy and its bookkeeping stay untouched (the daemon attached the
+		// session first, so an explicit slug was checked above and this is a
+		// bare attach following an attachment made elsewhere).
 		if left, err := wc.uncheckpointed(); err != nil {
 			return nil, err
-		} else if wc.Slug != "" && len(left) == 0 {
-			if err := wc.removeTracked(); err != nil {
+		} else if len(left) > 0 {
+			return nil, wc.errAttachedElsewhere(info.Slug)
+		}
+		if wc.Slug != "" {
+			if edited, err := wc.removeTracked(); err != nil {
 				return nil, err
+			} else if len(edited) > 0 {
+				return nil, wc.errAttachedElsewhere(info.Slug)
 			}
-		} else if err := os.RemoveAll(wc.meta("")); err != nil {
+		}
+		if err := os.RemoveAll(wc.meta("")); err != nil {
 			return nil, err
 		}
 		wc.wcState = wcState{Slug: info.Slug, Bases: map[string]string{}, Stale: map[string]bool{}}
@@ -382,8 +432,10 @@ func wcDetach() (any, error) {
 	if err := wcCall("DetachProposal", daemon.DetachProposalRequest{}, &resp); err != nil {
 		return nil, err
 	}
-	if err := wc.removeTracked(); err != nil {
+	if edited, err := wc.removeTracked(); err != nil {
 		return nil, err
+	} else if len(edited) > 0 {
+		return nil, fmt.Errorf("detached from %s, but %s changed while af detached and stays in %s, no longer synced: attach the proposal again and checkpoint it, or move it out", resp.Slug, strings.Join(edited, ", "), wc.path())
 	}
 	return map[string]any{"slug": resp.Slug, "detached": resp.Detached}, nil
 }
@@ -396,8 +448,8 @@ func wcChanges() (any, error) {
 		return nil, err
 	}
 	var resp daemon.PullProposalChangesResponse
-	if err := wcCall("PullProposalChanges", daemon.PullProposalChangesRequest{}, &resp); err != nil {
-		return nil, err
+	if err := wcCall("PullProposalChanges", daemon.PullProposalChangesRequest{Slug: wc.Slug}, &resp); err != nil {
+		return nil, wc.attachedElsewhere(err)
 	}
 	if resp.Edits == nil {
 		resp.Edits = []proposal.Edit{}
@@ -443,7 +495,7 @@ func wcCheckpoint() (any, error) {
 		docs = append(docs, proposal.DocUpload{Doc: f, Text: text, Base: wc.Bases[f]})
 		sent[f] = text
 	}
-	req := daemon.CheckpointProposalRequest{WorkingCopy: true, Docs: docs}
+	req := daemon.CheckpointProposalRequest{WorkingCopy: true, Docs: docs, Slug: wc.Slug}
 	if raw, err := json.Marshal(req); err != nil {
 		return nil, err
 	} else if len(raw) > proposalRequestLimit {
@@ -451,6 +503,9 @@ func wcCheckpoint() (any, error) {
 	}
 	var resp daemon.CheckpointProposalResponse
 	if err := wcCall("CheckpointProposal", req, &resp); err != nil {
+		if other := wc.attachedElsewhere(err); other != err {
+			return nil, other
+		}
 		return nil, fmt.Errorf("%w; your edits are still in %s, and running af proposal checkpoint again is safe: a retry never repeats an edit that landed", err, wc.path())
 	}
 	var failed []string
@@ -461,6 +516,7 @@ func wcCheckpoint() (any, error) {
 		if err != nil || !ok {
 			continue
 		}
+		delete(sent, f)
 		// A doc the agent changed again while the checkpoint ran keeps its
 		// file and its old base, so the next checkpoint merges it again.
 		w, _ := wc.local(f)
@@ -493,6 +549,13 @@ func wcCheckpoint() (any, error) {
 			failed = append(failed, f+" ("+string(d.Status)+")")
 		}
 		resp.Docs[i].Text, resp.Docs[i].Theirs = "", ""
+	}
+	// A doc the reply does not mention may not have landed; it stays edited,
+	// so the next checkpoint sends it again.
+	for _, f := range wc.editedDocs() {
+		if _, missing := sent[f]; missing {
+			failed = append(failed, f+" (not confirmed: not in the daemon's reply)")
+		}
 	}
 	if err := wc.save(); err != nil {
 		return nil, err
