@@ -34,3 +34,28 @@ func TestIgnoredPathsCollapseWholeDirectories(t *testing.T) {
 	require.NoError(t, err)
 	require.Contains(t, again, ".env.local", "a second call sees what was written since")
 }
+
+// #8656 (independent review of PR 4): a worktree checked out on another branch —
+// or detached — would be snapshotted as the session's branch with the other
+// branch's working tree as "uncommitted work", and that branch's commits left
+// out of the bundle. The snapshot and the admission probe refuse it, naming
+// what is checked out.
+func TestSnapshotRefusesAWorktreeOffTheSessionBranch(t *testing.T) {
+	for name, leave := range map[string]func(t *testing.T, dir string){
+		"another branch": func(t *testing.T, dir string) {
+			run(t, dir, "checkout", "-q", "-b", "other")
+			run(t, dir, "commit", "-q", "-am", "work only on other")
+		},
+		"detached": func(t *testing.T, dir string) {
+			run(t, dir, "checkout", "-q", "--detach")
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := repoWithWork(t)
+			leave(t, dir)
+			_, err := TakeSnapshot(context.Background(), dir, "feat", "s", t.TempDir())
+			require.ErrorContains(t, err, "not on the session's branch feat")
+			require.ErrorContains(t, CheckMovable(context.Background(), dir, "feat"), "not on the session's branch feat")
+		})
+	}
+}

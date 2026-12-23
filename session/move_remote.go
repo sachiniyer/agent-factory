@@ -35,9 +35,12 @@ var ErrMoveSnapshotUnsupported = errors.New("the sandbox's agent-server cannot s
 // binaries that are better pushed than streamed over ssh.
 var MoveBundleMaxBytes int64 = 2 << 30
 
-// moveBundleFetchTimeout bounds the transfer like the seed bundle's
-// (sshProvisionStepTimeout).
-var moveBundleFetchTimeout = sshProvisionStepTimeout
+// moveBundleFetchTimeout bounds the transfer: at least the seed bundle's
+// budget (sshProvisionStepTimeout), and enough for size bytes at 2 MB/s, the
+// slowest link af allows.
+func moveBundleFetchTimeout(size int64) time.Duration {
+	return max(sshProvisionStepTimeout, time.Duration(size/(2<<20)+1)*time.Second)
+}
 
 // moveSnapshotKey names the snapshot ref in the sandbox's repository, which
 // holds one session; the client expects exactly move.SnapshotRef(moveSnapshotKey).
@@ -162,7 +165,7 @@ func (c *remoteAgentClient) moveFacts() (WorkspaceFacts, error) {
 	}
 	var facts WorkspaceFacts
 	err := c.call("/v1/agent/workspace-facts", WorkspaceFactsRequest{IncludeIgnored: true}, &facts)
-	return facts, unsupportedIfRouteMissing(err)
+	return facts, err
 }
 
 // moveSnapshot takes the sandbox's snapshot of branch and fetches its bundle
@@ -175,7 +178,7 @@ func (c *remoteAgentClient) moveSnapshot(repo, branch, dir string) (*move.Snapsh
 	}
 	var resp MoveSnapshotResponse
 	if err := c.callWithin("/v1/agent/move-snapshot", struct{}{}, &resp, sshProvisionStepTimeout); err != nil {
-		return nil, nil, unsupportedIfRouteMissing(err)
+		return nil, nil, err
 	}
 	if err := checkMoveSnapshotReply(resp, branch); err != nil {
 		return nil, nil, err
@@ -206,11 +209,11 @@ func checkMoveSnapshotReply(r MoveSnapshotResponse, branch string) error {
 		return bad(fmt.Sprintf("branch %q, not the session's %q", r.Branch, branch))
 	case r.Ref != move.SnapshotRef(moveSnapshotKey):
 		return bad(fmt.Sprintf("ref %q", r.Ref))
-	case !isObjectID(r.Head) || !isObjectID(r.Tree) || !isObjectID(r.Commit):
+	case !isObjectID(r.Head, 40, 64) || !isObjectID(r.Tree, 40, 64) || !isObjectID(r.Commit, 40, 64):
 		return bad("an object id that is not a full hex id")
-	case len(r.BundleID) != 32 || !isHex(r.BundleID):
+	case !isObjectID(r.BundleID, 32):
 		return bad("a bundle id that is not the server's own")
-	case len(r.BundleSHA256) != 64 || !isHex(r.BundleSHA256):
+	case !isObjectID(r.BundleSHA256, 64):
 		return bad("a digest that is not a SHA-256")
 	case r.BundleSize <= 0:
 		return bad(fmt.Sprintf("bundle size %d", r.BundleSize))
@@ -220,19 +223,25 @@ func checkMoveSnapshotReply(r MoveSnapshotResponse, branch string) error {
 	return nil
 }
 
-// isObjectID reports a full SHA-1 or SHA-256 git object id.
-func isObjectID(s string) bool { return (len(s) == 40 || len(s) == 64) && isHex(s) }
-
-func isHex(s string) bool {
-	_, err := hex.DecodeString(s)
-	return err == nil && strings.ToLower(s) == s
+// isObjectID reports whether s is lowercase hex of one of the lengths: a full
+// SHA-1 or SHA-256 object id (40, 64), a digest (64), a bundle id (32).
+func isObjectID(s string, lengths ...int) bool {
+	if !slices.Contains(lengths, len(s)) {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if c := s[i]; (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
 }
 
 // fetchMoveBundle streams the bundle to a temporary name and renames it to dst
 // only once it is complete: exactly size bytes, the digest the sandbox
 // reported, and a bundle git verifies.
 func (c *remoteAgentClient) fetchMoveBundle(repo, id string, size int64, digest, dst string) error {
-	ctx, cancel := context.WithTimeout(context.Background(), moveBundleFetchTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), moveBundleFetchTimeout(size))
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.httpBase+"/v1/agent/move-bundle?id="+url.QueryEscape(id), nil)
 	if err != nil {
@@ -275,13 +284,6 @@ func (c *remoteAgentClient) fetchMoveBundle(repo, id string, size int64, digest,
 		return fmt.Errorf("fetching the move bundle: %w", err)
 	}
 	return os.Rename(part, dst)
-}
-
-func unsupportedIfRouteMissing(err error) error {
-	if errors.Is(err, errAgentRouteMissing) {
-		return fmt.Errorf("%w (%v)", ErrMoveSnapshotUnsupported, err)
-	}
-	return err
 }
 
 // RemoteMoveFacts measures this sandbox session's workspace with its ignored

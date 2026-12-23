@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 )
@@ -135,11 +136,6 @@ func TestRemoteMoveSnapshotTellsAnOlderServerFromAFailure(t *testing.T) {
 	_, err = old.moveFacts()
 	require.ErrorIs(t, err, ErrMoveSnapshotUnsupported)
 
-	// Advertises the feature but has no route: version skew, still unsupported.
-	skewed := fakeMoveAgentServer(t, "", []string{MoveSnapshotFeature}, nil)
-	_, _, err = skewed.moveSnapshot(t.TempDir(), "feat", t.TempDir())
-	require.ErrorIs(t, err, ErrMoveSnapshotUnsupported)
-
 	failing := fakeMoveAgentServer(t, t.TempDir(), []string{MoveSnapshotFeature}, nil) // not a repository
 	_, _, err = failing.moveSnapshot(t.TempDir(), "feat", t.TempDir())
 	require.Error(t, err)
@@ -238,4 +234,12 @@ func TestRemoteMoveSnapshotRefusesAHostileReply(t *testing.T) {
 			}
 		})
 	}
+}
+
+// #8656: the bundle's transfer budget grows with its size — the seed bundle's
+// five minutes at least, and 2 MB/s as the slowest link allowed — so a large
+// bundle over a slow link is not cut off by a fixed timeout.
+func TestMoveBundleFetchTimeoutScalesWithSize(t *testing.T) {
+	require.Equal(t, sshProvisionStepTimeout, moveBundleFetchTimeout(1<<20))
+	require.Equal(t, 1025*time.Second, moveBundleFetchTimeout(2<<30), "2 GiB at 2 MB/s")
 }

@@ -94,6 +94,9 @@ func TakeSnapshot(ctx context.Context, worktree, branch, sessionKey, dir string)
 	if err != nil {
 		return nil, fmt.Errorf("move snapshot: branch %q not found in %s: %w", branch, worktree, err)
 	}
+	if err := refuseOffBranch(ctx, worktree, branch); err != nil {
+		return nil, err
+	}
 	if err := refuseShallow(ctx, worktree); err != nil {
 		return nil, err
 	}
@@ -152,6 +155,9 @@ func TakeSnapshot(ctx context.Context, worktree, branch, sessionKey, dir string)
 func CheckMovable(ctx context.Context, worktree, branch string) error {
 	if _, err := git(ctx, worktree, nil, "rev-parse", "--verify", "--quiet", "refs/heads/"+branch+"^{commit}"); err != nil {
 		return fmt.Errorf("move snapshot: branch %q not found in %s: %w", branch, worktree, err)
+	}
+	if err := refuseOffBranch(ctx, worktree, branch); err != nil {
+		return err
 	}
 	if err := refuseShallow(ctx, worktree); err != nil {
 		return err
@@ -333,6 +339,22 @@ func refuseDirtySubmodules(ctx context.Context, worktree string) error {
 		}
 	}
 	return nil
+}
+
+// refuseOffBranch fails unless the worktree has branch checked out. The
+// snapshot takes its head from the branch but its tree from the working tree,
+// so a worktree on another branch would carry that branch's tree as
+// uncommitted work and leave its commits out of the bundle.
+func refuseOffBranch(ctx context.Context, worktree, branch string) error {
+	head, err := git(ctx, worktree, nil, "symbolic-ref", "-q", "HEAD")
+	if err == nil && head == "refs/heads/"+branch {
+		return nil
+	}
+	what := "HEAD is detached"
+	if err == nil {
+		what = strings.TrimPrefix(head, "refs/heads/") + " is checked out"
+	}
+	return fmt.Errorf("move snapshot: %s in %s, not on the session's branch %s; check out %s there (commit the other branch's work first, or it will not move) and try again", what, worktree, branch, branch)
 }
 
 // refuseShallow fails for a shallow source: its bundle lacks the ancestors past
