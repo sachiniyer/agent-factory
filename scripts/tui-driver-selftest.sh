@@ -54,13 +54,21 @@ step() {
 _expect_tab_delete_consent() {
     local AF_DRIVER_TIMEOUT=1 AF_DRIVER_POLL=0.02
     (
-        local tabs=3 dialog=0 confirms=0 escapes=0 show_dialog=1 y_closes=1 output
+        local tabs=3 dialog=0 confirms=0 escapes=0 show_dialog=1 y_closes=1 output torn
         af_ensure_nav() { :; }
         af_focus_tree() { :; }
         af_capture() {
             local i
             printf '%s\n' ' Agent Factory' ' ▼ Sessions (1)' '  ▾  stub               ●'
-            if [ "$dialog" -eq 1 ]; then
+            # A torn capture (af_capture reading mid-repaint) alternates with
+            # whole ones while $torn holds 1: the top border row is rewritten,
+            # the rows the dialog blanked are not. The toggle lives in a file
+            # because af_capture runs in a command substitution.
+            if [ "$dialog" -eq 1 ] && [ "$(cat "$torn")" = 1 ]; then
+                printf '%s\n' 2 >"$torn"
+                printf '%s\n' '' '' ''
+            elif [ "$dialog" -eq 1 ]; then
+                [ "$(cat "$torn")" = 2 ] && printf '%s\n' 1 >"$torn"
                 printf '%s\n' \
 '                        ╭──────────────────────────────────────────────────╮' \
 '                        │  Delete tab "shell" from session "stub"?         │' \
@@ -84,8 +92,8 @@ _expect_tab_delete_consent() {
                     tabs=$((tabs - 1)); dialog=0 ;;
             esac
         }
-        output="$(mktemp)"
-        trap 'rm -f "$output"' EXIT
+        output="$(mktemp)" torn="$(mktemp)"
+        trap 'rm -f "$output" "$torn"' EXIT
         af_send w
         if [ "$tabs" -ne 3 ] || [ "$dialog" -ne 1 ]; then
             _af_fail 'bare w must open consent without reducing the tab count'; return 1
@@ -113,12 +121,21 @@ _expect_tab_delete_consent() {
         if af_close_tab >"$output" 2>&1; then
             _af_fail 'a dialog still up after y must not count as the tab deleted'; return 1
         fi
+        # Nor may a torn frame: its border row already repainted, so no dialog
+        # is recognized, while the rows the dialog blanked still read no tabs.
+        # Only two agreeing dialog-free captures count as the deletion.
+        af_send Escape
+        printf '%s\n' 1 >"$torn"
+        if af_close_tab >"$output" 2>&1; then
+            _af_fail 'a torn frame with the dialog still up must not count as the tab deleted'; return 1
+        fi
+        printf '%s\n' 0 >"$torn"
         af_send Escape
         tabs=2 y_closes=1 show_dialog=0
         if af_close_tab >"$output" 2>&1; then
             _af_fail 'missing deletion dialog must fail'; return 1
         fi
-        if [ "$confirms" -ne 3 ] || [ "$tabs" -ne 2 ]; then
+        if [ "$confirms" -ne 4 ] || [ "$tabs" -ne 2 ]; then
             _af_fail 'missing dialog must never send consent or delete a tab'; return 1
         fi
         grep -q 'delete-tab confirmation did not appear' "$output" || {

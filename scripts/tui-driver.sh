@@ -1698,17 +1698,23 @@ af_close_tab() {
 }
 
 # _af_wait_tab_deleted <before> — wait until the tab-child count is below
-# <before>, counting only frames with no dialog up. The consent dialog hides
+# <before> on TWO consecutive captures with no dialog up that agree on it (the
+# two-clean-frame rule _af_dismiss_overlays follows). The consent dialog hides
 # the rail rows it spans, so a frame captured before `y` repaints reads fewer
-# tabs than exist and would vouch for a deletion that has not happened.
+# tabs than exist and would vouch for a deletion that has not happened. So does
+# a torn frame, read mid-repaint: the dialog's border row already rewritten, so
+# no dialog is recognized, while the rows it blanked are still blank.
 _af_wait_tab_deleted() {
-    local before="$1" screen now='?'
+    local before="$1" screen now='?' last=''
     local deadline; deadline=$(( $(_af_now) + AF_DRIVER_TIMEOUT ))
     while :; do
         screen="$(af_capture)"
-        if ! _af_dialog_frame_present <<<"$screen"; then
+        if _af_dialog_frame_present <<<"$screen"; then
+            last=''
+        else
             now="$(_af_count_tab_rows <<<"$screen")"
-            [ "$now" -lt "$before" ] && return 0
+            [ "$now" -lt "$before" ] && [ "$now" = "$last" ] && return 0
+            last="$now"
         fi
         if [ "$(_af_now)" -ge "$deadline" ]; then
             _af_fail "confirmed tab deletion did not reduce the count (was $before, now $now)"
