@@ -7,6 +7,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/sachiniyer/agent-factory/internal/hashutil"
+
 	"github.com/stretchr/testify/require"
 	"syscall"
 )
@@ -24,7 +26,7 @@ func TestCandidateRejected_SurvivesARestart(t *testing.T) {
 	require.NoError(t, err, "a home that has never rolled anything back has no ledger, which is not an error")
 	require.False(t, rejected, "premise: nothing is rejected yet")
 
-	require.NoError(t, RecordRejectedCandidate(executable, digest(candidate), "1.0.207", "rolled back"))
+	require.NoError(t, RecordRejectedCandidate(executable, hashutil.SHA256Hex(candidate), "1.0.207", "rolled back"))
 
 	// No shared handle, no cache: this is what a later boot sees.
 	rejected, entry, err := CandidateRejected(executable, candidate)
@@ -45,7 +47,7 @@ func TestCandidateRejected_AdmitsARecutTagWithDifferentBytes(t *testing.T) {
 	broken := []byte("1.0.207 as first published — broken")
 	fixed := []byte("1.0.207 re-cut with the fix")
 
-	require.NoError(t, RecordRejectedCandidate(executable, digest(broken), "1.0.207", "rolled back"))
+	require.NoError(t, RecordRejectedCandidate(executable, hashutil.SHA256Hex(broken), "1.0.207", "rolled back"))
 
 	rejected, _, err := CandidateRejected(executable, broken)
 	require.NoError(t, err)
@@ -64,7 +66,7 @@ func TestCandidateRejected_AdmitsARecutTagWithDifferentBytes(t *testing.T) {
 func TestCandidateRejected_UnreadableLedgerErrorsRatherThanAdmitting(t *testing.T) {
 	t.Run("corrupt bytes", func(t *testing.T) {
 		executable := filepath.Join(t.TempDir(), "af")
-		require.NoError(t, RecordRejectedCandidate(executable, digest([]byte("bad")), "1.0.207", "rolled back"))
+		require.NoError(t, RecordRejectedCandidate(executable, hashutil.SHA256Hex([]byte("bad")), "1.0.207", "rolled back"))
 		require.NoError(t, os.WriteFile(rejectedLedgerPath(executable), []byte("{not json"), 0o600))
 
 		_, _, err := CandidateRejected(executable, []byte("anything"))
@@ -73,7 +75,7 @@ func TestCandidateRejected_UnreadableLedgerErrorsRatherThanAdmitting(t *testing.
 
 	t.Run("newer schema", func(t *testing.T) {
 		executable := filepath.Join(t.TempDir(), "af")
-		require.NoError(t, RecordRejectedCandidate(executable, digest([]byte("bad")), "1.0.207", "rolled back"))
+		require.NoError(t, RecordRejectedCandidate(executable, hashutil.SHA256Hex([]byte("bad")), "1.0.207", "rolled back"))
 		require.NoError(t, os.WriteFile(rejectedLedgerPath(executable),
 			[]byte(`{"schema_version":9999,"candidates":[]}`), 0o600))
 
@@ -91,8 +93,8 @@ func TestRecordRejectedCandidate_IsIdempotentAndBounded(t *testing.T) {
 	executable := filepath.Join(t.TempDir(), "af")
 	candidate := []byte("rolled back twice")
 
-	require.NoError(t, RecordRejectedCandidate(executable, digest(candidate), "1.0.207", "rolled back"))
-	require.NoError(t, RecordRejectedCandidate(executable, digest(candidate), "1.0.207", "rolled back again"))
+	require.NoError(t, RecordRejectedCandidate(executable, hashutil.SHA256Hex(candidate), "1.0.207", "rolled back"))
+	require.NoError(t, RecordRejectedCandidate(executable, hashutil.SHA256Hex(candidate), "1.0.207", "rolled back again"))
 
 	ledger, err := readRejectedLedger(executable)
 	require.NoError(t, err)
@@ -101,7 +103,7 @@ func TestRecordRejectedCandidate_IsIdempotentAndBounded(t *testing.T) {
 
 	for i := 0; i < maxRejectedCandidates+5; i++ {
 		require.NoError(t, RecordRejectedCandidate(
-			executable, digest([]byte{byte(i), 'x'}), "1.0.2", "rolled back"))
+			executable, hashutil.SHA256Hex([]byte{byte(i), 'x'}), "1.0.2", "rolled back"))
 	}
 	ledger, err = readRejectedLedger(executable)
 	require.NoError(t, err)
@@ -131,7 +133,7 @@ func TestRejectedLedger_IsOwnerOnly(t *testing.T) {
 	_, shared := directoryWriterGroup(filepath.Dir(executable))
 	require.False(t, shared, "precondition: a privately-owned install directory")
 
-	require.NoError(t, RecordRejectedCandidate(executable, digest([]byte("bad")), "1.0.207", "rolled back"))
+	require.NoError(t, RecordRejectedCandidate(executable, hashutil.SHA256Hex([]byte("bad")), "1.0.207", "rolled back"))
 
 	info, err := os.Stat(rejectedLedgerPath(executable))
 	require.NoError(t, err)
@@ -164,7 +166,7 @@ func TestRejectedLedger_WidensOnAGroupInstallableDirectory(t *testing.T) {
 		t.Skip("this filesystem/uid does not present the directory as group-installable")
 	}
 
-	require.NoError(t, RecordRejectedCandidate(executable, digest([]byte("bad")), "1.0.207", "rolled back"))
+	require.NoError(t, RecordRejectedCandidate(executable, hashutil.SHA256Hex([]byte("bad")), "1.0.207", "rolled back"))
 
 	info, err := os.Stat(rejectedLedgerPath(executable))
 	require.NoError(t, err)
@@ -188,7 +190,7 @@ func TestCandidateRejected_StructurallyInvalidLedgerErrors(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			executable := filepath.Join(t.TempDir(), "af")
-			require.NoError(t, RecordRejectedCandidate(executable, digest([]byte("bad")), "1.0.207", "rolled back"))
+			require.NoError(t, RecordRejectedCandidate(executable, hashutil.SHA256Hex([]byte("bad")), "1.0.207", "rolled back"))
 			require.NoError(t, os.WriteFile(rejectedLedgerPath(executable), []byte(tc.body), 0o600))
 
 			_, _, err := CandidateRejected(executable, []byte("anything"))
@@ -208,7 +210,7 @@ func TestCandidateRejected_IsSharedAcrossHomesOnOneExecutable(t *testing.T) {
 	candidate := []byte("the build that failed validation")
 
 	// Home A rolls it back. Homes are not even named here — that is the point.
-	require.NoError(t, RecordRejectedCandidate(executable, digest(candidate), "1.0.207", "rolled back"))
+	require.NoError(t, RecordRejectedCandidate(executable, hashutil.SHA256Hex(candidate), "1.0.207", "rolled back"))
 
 	// Home B, a different AGENT_FACTORY_HOME, asks about the same installation.
 	rejected, entry, err := CandidateRejected(executable, candidate)
@@ -234,7 +236,7 @@ func TestCandidateRejected_IsSharedAcrossHomesOnOneExecutable(t *testing.T) {
 func TestRecordRejectedCandidate_KeepsInsertionOrderUnderABackwardClock(t *testing.T) {
 	executable := filepath.Join(t.TempDir(), "af")
 	for i := 0; i < maxRejectedCandidates; i++ {
-		require.NoError(t, RecordRejectedCandidate(executable, digest([]byte{byte(i), 'a'}), "1.0.1", "rolled back"))
+		require.NoError(t, RecordRejectedCandidate(executable, hashutil.SHA256Hex([]byte{byte(i), 'a'}), "1.0.1", "rolled back"))
 	}
 	// Backdate every stored entry so the next append is the OLDEST by wall clock.
 	ledger, err := readRejectedLedger(executable)
@@ -247,7 +249,7 @@ func TestRecordRejectedCandidate_KeepsInsertionOrderUnderABackwardClock(t *testi
 	require.NoError(t, os.WriteFile(rejectedLedgerPath(executable), encoded, 0o600))
 
 	latest := []byte("the one that just failed")
-	require.NoError(t, RecordRejectedCandidate(executable, digest(latest), "1.0.207", "rolled back"))
+	require.NoError(t, RecordRejectedCandidate(executable, hashutil.SHA256Hex(latest), "1.0.207", "rolled back"))
 
 	rejected, _, err := CandidateRejected(executable, latest)
 	require.NoError(t, err)
@@ -350,7 +352,7 @@ func TestPrepareRefusesACandidateRejectedAfterTheCallersCheck(t *testing.T) {
 	require.False(t, rejected, "precondition: nothing is disqualified yet")
 
 	// The window: a peer transaction disqualifies exactly these bytes and cleans up.
-	require.NoError(t, RecordRejectedCandidate(executable, digest(candidate), "v9.9.9",
+	require.NoError(t, RecordRejectedCandidate(executable, hashutil.SHA256Hex(candidate), "v9.9.9",
 		"the candidate failed validation and was rolled back"))
 
 	txn, err := Prepare(plan)
@@ -389,7 +391,7 @@ func TestRejectedLedgerRefusesToFollowASymlink(t *testing.T) {
 	executable := filepath.Join(dir, "af")
 	require.NoError(t, os.WriteFile(executable, []byte("bin"), 0o755))
 	candidate := []byte("bad candidate")
-	require.NoError(t, RecordRejectedCandidate(executable, digest(candidate), "v9.9.9", "rolled back"))
+	require.NoError(t, RecordRejectedCandidate(executable, hashutil.SHA256Hex(candidate), "v9.9.9", "rolled back"))
 
 	rejected, _, err := CandidateRejected(executable, candidate)
 	require.NoError(t, err)
@@ -442,7 +444,7 @@ func TestRejectedLedgerRefusesAHardLinkedInode(t *testing.T) {
 	executable := filepath.Join(dir, "af")
 	require.NoError(t, os.WriteFile(executable, []byte("bin"), 0o755))
 	candidate := []byte("bad candidate")
-	require.NoError(t, RecordRejectedCandidate(executable, digest(candidate), "v9.9.9", "rolled back"))
+	require.NoError(t, RecordRejectedCandidate(executable, hashutil.SHA256Hex(candidate), "v9.9.9", "rolled back"))
 
 	path := rejectedLedgerPath(executable)
 	require.NoError(t, os.Link(path, filepath.Join(dir, "attacker-handle.json")),

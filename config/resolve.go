@@ -12,6 +12,7 @@ import (
 
 	"github.com/pelletier/go-toml/v2"
 
+	"github.com/sachiniyer/agent-factory/internal/hashutil"
 	"github.com/sachiniyer/agent-factory/log"
 )
 
@@ -801,7 +802,7 @@ func logInRepoConfigLoaded(repoID, repoRoot string, inRepo *InRepoConfig, raw []
 	if len(fields) == 0 {
 		return
 	}
-	hash := InRepoConfigHash(raw)
+	hash := hashutil.SHA256Hex(raw)
 	dir, err := repoStateDir(repoID)
 	if err != nil {
 		log.WarningLog.Printf("failed to resolve state dir for repo %s: %v", repoID, err)

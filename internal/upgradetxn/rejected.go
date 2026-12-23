@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/sachiniyer/agent-factory/internal/hashutil"
 	"github.com/sachiniyer/agent-factory/log"
 	"io"
 	"syscall"
@@ -133,7 +134,7 @@ func CandidateRejected(executable string, candidate []byte) (bool, RejectedCandi
 	if err != nil {
 		return false, RejectedCandidate{}, err
 	}
-	wanted := digest(candidate)
+	wanted := hashutil.SHA256Hex(candidate)
 	for _, entry := range ledger.Candidates {
 		if entry.SHA256 == wanted {
 			return true, entry, nil
