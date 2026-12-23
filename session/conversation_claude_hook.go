@@ -143,3 +143,12 @@ func (i *Instance) FollowClaudeConversation(r ClaudeHookReport) (bool, error) {
 		CaptureKind: ConversationCaptureClaudeHook,
 	}), nil
 }
+
+// SetClaudeHookPaneGenerationForTest pins the pane generation the follow reads,
+// for tests whose agent tab is a name-only handle. The returned func restores
+// the real read.
+func SetClaudeHookPaneGenerationForTest(generation string) func() {
+	prev := claudeHookPaneGeneration
+	claudeHookPaneGeneration = func(*tmux.TmuxSession) (string, bool, error) { return generation, true, nil }
+	return func() { claudeHookPaneGeneration = prev }
+}

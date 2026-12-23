@@ -39,13 +39,14 @@ func (req FollowClaudeConversationRequest) report() session.ClaudeHookReport {
 // followClaudeConversationScoped is the route's handler. A sandbox credential
 // may report only for its own bound session.
 func (s *controlServer) followClaudeConversationScoped(ctx context.Context, req FollowClaudeConversationRequest, resp *FollowClaudeConversationResponse) error {
+	owner, sandboxed := sandboxOwner(ctx)
+	if sandboxed && req.ID != owner {
+		return fmt.Errorf("a sandbox credential reports only for its own session")
+	}
 	if err := s.requireStateMutationAdmission(); err != nil {
 		return err
 	}
-	if owner, ok := sandboxOwner(ctx); ok {
-		if req.ID != owner {
-			return fmt.Errorf("a sandbox credential reports only for its own session")
-		}
+	if sandboxed {
 		if _, _, err := s.manager.authorizeSandboxSession(owner, req.ID, ""); err != nil {
 			return err
 		}

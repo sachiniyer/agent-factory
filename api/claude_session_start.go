@@ -43,7 +43,11 @@ type claudeSessionStartInput struct {
 	AgentID       string `json:"agent_id"`
 }
 
-var followClaudeConversationVia = routedFollowClaudeConversation
+// Seams for the command's tests.
+var (
+	followClaudeConversationVia = routedFollowClaudeConversation
+	claudeSessionStartSelf      = resolveSelfSession
+)
 
 // NewClaudeSessionStartCmd is `af internal claude-session-start`.
 func NewClaudeSessionStartCmd() *cobra.Command {
@@ -102,7 +106,7 @@ func reportClaudeSessionStart(stdin io.Reader, startedAt time.Time) {
 // a daemon that answered without asking for a retry, or one too old to know
 // the route.
 func claudeSessionStartSettled(tmuxName, generation string, in claudeSessionStartInput, startedAt time.Time) bool {
-	self, err := resolveSelfSession()
+	self, err := claudeSessionStartSelf()
 	if err != nil || self == nil || self.ID == "" {
 		return false
 	}
