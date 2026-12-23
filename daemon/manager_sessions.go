@@ -509,7 +509,21 @@ func (m *Manager) SendPromptWithStatus(req SendPromptRequest) (session.PromptDel
 // reach and may refuse it; a sandbox-created task uses it to pin the delivery to
 // the session it authorized (#5571 W3.5). It is an argument, not a request
 // field: the request is wire data and stays comparable.
+//
+// A caller's send refused at the dial is held for its host's reconnect
+// (holdRefusedSend, #8669). Task deliveries are not: they retry a send that
+// provably sent nothing on their own.
 func (m *Manager) sendPromptGuarded(req SendPromptRequest, guard func(inst *session.Instance, repoID string) error) (session.PromptDeliveryStatus, error) {
+	status, err := m.sendPromptOnce(req, guard)
+	var refused *refusedSendError
+	if req.TaskOrigin || !errors.As(err, &refused) {
+		return status, err
+	}
+	return m.holdRefusedSend(req, guard, refused)
+}
+
+// sendPromptOnce is one attempt of sendPromptGuarded.
+func (m *Manager) sendPromptOnce(req SendPromptRequest, guard func(inst *session.Instance, repoID string) error) (session.PromptDeliveryStatus, error) {
 	if req.Prompt == "" {
 		return session.PromptCouldNotConfirm, fmt.Errorf("prompt is required")
 	}
@@ -685,6 +699,11 @@ func (m *Manager) sendPromptGuarded(req SendPromptRequest, guard func(inst *sess
 		// is the named not-running refusal rather than tmux's raw exit status.
 		if errors.Is(err, tmux.ErrSessionGone) {
 			return status, notAttempted(sessionNotRunningPromptRefusal(req.Title))
+		}
+		// A refused or missing endpoint at the dial: no byte left this
+		// machine, and the record already reads not delivered (#8669).
+		if errors.Is(err, session.ErrEndpointRefused) {
+			return status, notAttempted(&refusedSendError{title: req.Title, id: instance.ID, err: err})
 		}
 		return status, fmt.Errorf("failed to send prompt: %w", err)
 	}

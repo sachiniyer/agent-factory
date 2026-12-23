@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"errors"
+	"fmt"
 	"time"
 
 	"github.com/sachiniyer/agent-factory/session"
@@ -74,7 +75,20 @@ const (
 		"and once it reconnected the prompt was still sitting unsubmitted in the agent's input box. " +
 		"Submit it from the pane, or clear the input box and send it again"
 	unreachableSendUnprovenNote = "af could not confirm delivery; check the pane before resending"
+	// unreachableSendAwaitingNote is the durable marker that a send is awaiting
+	// its host's reconnect (#8560): written when the settlement is armed, and
+	// replaced by every settlement or cleared by the next send. It is the only
+	// state that survives a daemon restart, so it is read back through
+	// awaitingReconnect alone. Records written by released versions carry this
+	// exact sentence: rewording it must keep accepting the old one there.
+	unreachableSendAwaitingNote = "the session's host stopped answering right after this prompt was sent; " +
+		"af settles whether it arrived once the host reconnects. Do not resend it yet"
 )
+
+// awaitingReconnect reports whether a delivery note is the awaiting marker.
+func awaitingReconnect(note string) bool {
+	return note == unreachableSendAwaitingNote
+}
 
 // unreachableSend is one session's unproven send awaiting its host's return,
 // keyed by stableSessionKey. Guarded by pausedMu, like the send watches beside it.
@@ -110,9 +124,12 @@ func unprovenSendStatus(status session.PromptDeliveryStatus) bool {
 
 // wakeAfterUnprovenSend is point 1: probe a remote whose send ended unproven,
 // and wake it through the existing path if it does not answer. attemptedAt is
-// the send's own attempt instant; zero means nothing reached the transport.
+// the send's own attempt instant; zero means nothing reached the transport. A
+// send refused at the dial wakes the host the same way, but is not armed: it
+// is already recorded not delivered, with nothing left to settle (#8669).
 func (m *Manager) wakeAfterUnprovenSend(repoID string, instance *session.Instance, status session.PromptDeliveryStatus, sendErr error, c *task.SendConfirmation, attemptedAt time.Time, dispatchID string) {
-	if attemptedAt.IsZero() || !unprovenSendStatus(status) || !isRemoteWorkspace(instance) {
+	refused := errors.Is(sendErr, session.ErrEndpointRefused)
+	if attemptedAt.IsZero() || !(refused || unprovenSendStatus(status)) || !isRemoteWorkspace(instance) {
 		return
 	}
 	// These two refusals are not ambiguous: the pane provably took nothing.
@@ -150,8 +167,19 @@ func (m *Manager) wakeAfterUnprovenSend(repoID string, instance *session.Instanc
 		if instance.PauseTransitioning() || instance.UserKilled() {
 			return
 		}
-		m.armUnreachableSend(repoID, instance, watch, attemptedAt, sendErr == nil, dispatchID)
-		m.info().Printf("prompt to %q: delivery is unproven and its agent-server does not answer; trying to wake its host now (#8417)", instance.Title)
+		if refused {
+			m.info().Printf("prompt to %q: its agent-server refused the connection, so nothing was sent; trying to wake its host now (#8669)", instance.Title)
+		} else {
+			m.armUnreachableSend(repoID, instance, watch, attemptedAt, sendErr == nil, dispatchID)
+			// The durable marker, so a restart before the reconnect re-arms
+			// this settlement and nothing else (#8560).
+			if instance.NoteRecordedPromptUnproven(attemptedAt, unreachableSendAwaitingNote) {
+				if err := m.persistSettlement(repoID, stableSessionKey(repoID, instance), instance); err != nil {
+					m.warn().Printf("prompt to %q: %v", instance.Title, err)
+				}
+			}
+			m.info().Printf("prompt to %q: delivery is unproven and its agent-server does not answer; trying to wake its host now (#8417)", instance.Title)
+		}
 		m.wakeUnreachableHost(repoID, instance)
 	}()
 }
@@ -187,10 +215,44 @@ func (m *Manager) armUnreachableSend(repoID string, instance *session.Instance, 
 	}
 }
 
+// rearmUnreachableSend rebuilds the settlement of a send whose durable record
+// still carries the awaiting marker, after a restart dropped the in-memory
+// entry (#8560). Only the marker re-arms: a host that answered the probe never
+// wrote it, and every settlement replaces it, so a settled send cannot re-arm
+// and run its evidence window again. armedAt is the attempt instant: the
+// marker was written after the probe failed, so any capture this daemon takes
+// is after it, and the first reconnected frame is the watch's baseline.
+// Whether the send's RPC returned is not durable, so answered stays false and
+// the rebuilt entry forgoes only the staged-draft read. No dispatch is tied to
+// it. Takes the instance's reads before pausedMu, never nested.
+func (m *Manager) rearmUnreachableSend(key string, instance *session.Instance) {
+	recordedAt, recorded := instance.LastPromptDelivery()
+	if recordedAt.IsZero() || !unprovenSendStatus(recorded) || !awaitingReconnect(instance.LastPromptDeliveryNote()) {
+		return
+	}
+	agent := instance.ResolvedAgent()
+	m.pausedMu.Lock()
+	defer m.pausedMu.Unlock()
+	if m.unreachableSends[key] != nil {
+		return
+	}
+	if m.unreachableSends == nil {
+		m.unreachableSends = map[string]*unreachableSend{}
+	}
+	m.unreachableSends[key] = &unreachableSend{
+		attemptedAt: recordedAt,
+		armedAt:     recordedAt,
+		agent:       agent,
+		watch:       task.NewTurnWatch(agent, recordedAt),
+	}
+}
+
 // unreachableSendPending reports whether the session has an unproven send
-// waiting for its host's frames. The attached-session backstop admits it like a
-// task send's re-verification, or an attach would starve it of frames.
-func (m *Manager) unreachableSendPending(key string) bool {
+// waiting for its host's frames, re-arming one a restart dropped. The
+// attached-session backstop admits it like a task send's re-verification, or
+// an attach would starve it of frames.
+func (m *Manager) unreachableSendPending(key string, instance *session.Instance) bool {
+	m.rearmUnreachableSend(key, instance)
 	m.pausedMu.Lock()
 	defer m.pausedMu.Unlock()
 	return m.unreachableSends[key] != nil
@@ -215,6 +277,7 @@ func (m *Manager) noteUnreachableSendEvidence(key string, instance *session.Inst
 	if !obs.Captured {
 		return false
 	}
+	m.rearmUnreachableSend(key, instance)
 	// Both reads take i.mu, so they come BEFORE pausedMu, never nested in it.
 	agent := instance.ResolvedAgent()
 	recordedAt, recorded := instance.LastPromptDelivery()
@@ -331,4 +394,89 @@ func (e *unreachableSend) observe(agent string, obs session.Observation, capture
 		return unreachableSendAskDraft
 	}
 	return unreachableSendPending
+}
+
+// A caller's send refused at the dial is held for the reconnect (#8669).
+//
+// Nothing was sent, so sending again is safe, and the send has already started
+// the host's wake (wakeAfterUnprovenSend). Rather than fail at once — an agent
+// that sends to another agent rarely reads the exit code — the send waits for
+// the agent-server to answer again and is then attempted once more, inside the
+// caller's deadline: the CLI's daemon request allows resume_cmd's budget plus a
+// minute (apiclient resumeAwareFloor), and the hold plus one send fits under
+// it. Each attempt is a whole send: it resolves the session again by its id,
+// re-runs every liveness and teardown check, and refuses a row parked at a
+// usage limit while it waited. Any attempt that reached a connection ends the
+// hold with that attempt's own verdict, so a send that may have arrived is
+// never sent twice.
+var (
+	// refusedSendHold covers a resume_cmd wake and reconnect: about 80s in
+	// #8669's report.
+	refusedSendHold = 5 * time.Minute
+	refusedSendPoll = 2 * time.Second
+)
+
+// refusedSendError is a send refused at the dial: nothing was sent. It names
+// the session it reached, so a held send lands there or nowhere.
+type refusedSendError struct {
+	title, id string
+	err       error
+}
+
+func (e *refusedSendError) Error() string {
+	return fmt.Sprintf("target session %q refused the connection, so nothing was sent; %s: %v", e.title, notDeliveredMarker, e.err)
+}
+func (e *refusedSendError) Unwrap() error { return e.err }
+
+// holdRefusedSend waits for the refused send's agent-server to answer, then
+// sends again, until refusedSendHold passes or the daemon stops admitting work.
+func (m *Manager) holdRefusedSend(req SendPromptRequest, guard func(*session.Instance, string) error, refused *refusedSendError) (session.PromptDeliveryStatus, error) {
+	m.info().Printf("prompt to %q: nothing was sent; holding it up to %s for its host to reconnect (#8669)", refused.title, refusedSendHold)
+	if refused.id != "" {
+		req.ID = refused.id
+	}
+	held := func(inst *session.Instance, repoID string) error {
+		if inst.GetLiveness() == session.LiveLimitReached {
+			return fmt.Errorf("target session %q reached a usage limit while the prompt waited for its host", inst.Title)
+		}
+		if guard != nil {
+			return guard(inst, repoID)
+		}
+		return nil
+	}
+	reason := fmt.Sprintf("its host did not reconnect within %s", refusedSendHold)
+	for deadline := time.Now().Add(refusedSendHold); time.Now().Before(deadline); {
+		time.Sleep(refusedSendPoll)
+		if m.lifecycle != nil && m.lifecycle.mutationAdmissionError() != nil {
+			reason = "the daemon is stopping"
+			break
+		}
+		if !m.heldSendTargetAnswers(req) {
+			continue
+		}
+		status, err := m.sendPromptOnce(req, held)
+		if !errors.As(err, new(*refusedSendError)) {
+			return status, err
+		}
+	}
+	return session.PromptNotDelivered, notAttempted(fmt.Errorf(
+		"target session %q: %s; %s, nothing was sent, so sending it again is safe", refused.title, reason, notDeliveredMarker))
+}
+
+// heldSendTargetAnswers reports whether a held send should be attempted now:
+// its agent-server answers, or the session is in a state the send itself
+// refuses or wakes.
+func (m *Manager) heldSendTargetAnswers(req SendPromptRequest) bool {
+	inst, _, _, _, _, err := m.resolveActionSession(req.ID, req.Title, req.RepoID)
+	if err != nil || inst == nil || inst.IsPaused() {
+		return true
+	}
+	if inst.PauseTransitioning() {
+		return false // the wake owns the row
+	}
+	switch aliveWithin(inst.AgentServer(), unreachableSendProbeTimeout) {
+	case probeAlive, probeAnsweredDead:
+		return true
+	}
+	return false
 }
