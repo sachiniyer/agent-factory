@@ -10,6 +10,7 @@ import (
 	xansi "github.com/charmbracelet/x/ansi"
 
 	"github.com/sachiniyer/agent-factory/log"
+	"github.com/sachiniyer/agent-factory/session"
 	"github.com/sachiniyer/agent-factory/session/tmux"
 )
 
@@ -737,16 +738,17 @@ func claudeResetParse(rowLead, content string, now time.Time) (time.Time, string
 	return nextTimeOfDay(now, loc, hour, minute, claudeTimeOnlyWindow(content)).UTC(), evidence, false, true
 }
 
-// claudeBannerKind captures <kind> from the banner lead "You've hit your <kind> limit".
-var claudeBannerKind = regexp.MustCompile(`^You['’]ve\s+hit\s+your\s+([\w-]+)\s+limit`)
+// claudeBannerLead is "You've hit your <kind> limit"; content opens at it.
+var claudeBannerLead = regexp.MustCompile(`^You['’]ve\s+hit\s+your\s+[\w-]+\s+limit`)
 
-// claudeTimeOnlyWindow is the stale window for a time-only reset clause,
-// keyed on the banner's kind (#8634). Claude prints a bare clock time for any
-// wall under a day from its reset, so a weekly or Opus banner names a reset up
-// to 24h ahead. The 5-hour banner, and the classic and native-wait forms that
-// name no kind, keep fiveHourLimitWindow (#8546).
+// claudeTimeOnlyWindow is a time-only reset clause's stale window, keyed on
+// the banner's session.ClaudeLimitKindOf (#8634). Claude prints a bare clock
+// time for any wall under a day out, so a kind known to be long names a reset
+// up to 24h ahead. Every other kind, or none, keeps fiveHourLimitWindow
+// (#8546): wrong that way costs one early retry, the other way an idle day.
 func claudeTimeOnlyWindow(content string) time.Duration {
-	if m := claudeBannerKind.FindStringSubmatch(content); m != nil && !strings.EqualFold(m[1], "5-hour") {
+	switch session.ClaudeLimitKindOf(claudeBannerLead.FindString(content)) {
+	case "seven_day", "opus", "sonnet":
 		return 24 * time.Hour
 	}
 	return fiveHourLimitWindow
