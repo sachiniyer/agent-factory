@@ -32,7 +32,7 @@ func TestNestedRepoInProposalIsNeverRunOrCommitted(t *testing.T) {
 	if _, _, err := s.Write("p", "technical", "human edit\n", Committer{Author: AuthorHuman}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.Changes(sessB); err != nil {
+	if _, err := s.ChangesOf(sessB, ""); err != nil {
 		t.Fatal(err)
 	}
 	assertAbsent(t, filepath.Join(out, "sub"), filepath.Join(out, "nested-md"), filepath.Join(out, "slug"))
@@ -85,7 +85,7 @@ func TestAttributesCannotHidePatches(t *testing.T) {
 		t.Fatal(err)
 	}
 	editOnDisk(t, s, "p", "goals.md", "visible edit\n")
-	c, err := s.Changes(sessB)
+	c, err := s.ChangesOf(sessB, "")
 	if err != nil {
 		t.Fatal(err)
 	}

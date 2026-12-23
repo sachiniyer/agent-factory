@@ -18,20 +18,14 @@ type BackendChoice struct {
 }
 
 // BuiltinBackendSource is BackendChoice.Source when nothing chose the backend:
-// no --backend, no repo `backend` key and no default_backend. Pickers show
-// master's plain label for it rather than naming a source nobody set.
+// no --backend, no repo `backend` key and no default_backend. Pickers show a
+// plain label for it rather than naming a source nobody set.
 const BuiltinBackendSource = "built-in default"
 
 // ErrDefaultBackendUnusable marks a create refused because the configured
 // default_backend cannot run in this project. Callers that classify the
 // default (ListBackends) tell it apart from a bad in-repo `backend`.
 var ErrDefaultBackendUnusable = errors.New("default_backend cannot be used here")
-
-// ResolveBackendChoice is resolveBackendKind with its reason, for the surfaces
-// that show which backend a new session will get and why.
-func ResolveBackendChoice(opts InstanceOptions, absPath string) (BackendChoice, error) {
-	return resolveBackendChoice(opts, absPath)
-}
 
 // configuredBackendChoice applies the config half of the precedence, below any
 // explicit selection: the repo's checked-in `backend` when the file sets it,

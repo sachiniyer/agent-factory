@@ -343,26 +343,20 @@ func resolveExecutable(exe string) (string, error) {
 // LocalSessionPrereqs verifies the prerequisites needed before creating a
 // local tmux-backed session. Remote hook sessions intentionally skip this.
 func LocalSessionPrereqs(cfg *config.Config, agent string) error {
-	return LocalSessionPrereqsAt(cfg, agent, "")
-}
-
-// LocalSessionPrereqsAt is LocalSessionPrereqs for a caller that is not the
-// process the session launches from — the daemon validating a remote create. A
-// relative program_overrides path resolves against the directory the launch
-// uses (the session's repo or workspace), never the checking process's own
-// working directory (#5779). An empty workingDir checks from this process's
-// own working directory.
-func LocalSessionPrereqsAt(cfg *config.Config, agent, workingDir string) error {
-	return LocalSessionPrereqsConfirmed(cfg, agent, workingDir, nil)
+	return LocalSessionPrereqsConfirmed(cfg, agent, "", nil)
 }
 
 // ShellFinds reports whether the shell the pane runs under finds an executable
 // by name; answered is false when it could not tell.
 type ShellFinds func(name string) (found, answered bool)
 
-// LocalSessionPrereqsConfirmed is LocalSessionPrereqsAt for a checker whose own
-// PATH may be older than the pane's — the daemon, whose PATH was captured at
-// `af daemon install` (#6404). A not-found bare name is confirmed with confirm
+// LocalSessionPrereqsConfirmed is LocalSessionPrereqs for a checker that is not
+// the process the session launches from — the daemon validating a create. A
+// relative program_overrides path resolves against workingDir, the directory
+// the launch uses, never the checker's own working directory (#5779); an empty
+// workingDir checks from this process's own working directory. The checker's
+// PATH may be older than the pane's — the daemon's was captured at
+// `af daemon install` (#6404) — so a not-found bare name is confirmed with confirm
 // before it refuses: the create goes ahead unless the shell also answers
 // absent. A found agent never starts a shell. A nil confirm refuses on the
 // checker's PATH alone.
@@ -375,11 +369,7 @@ func LocalSessionPrereqsConfirmed(cfg *config.Config, agent, workingDir string, 
 		return nil
 	}
 	if confirm != nil && isNotFound(err) {
-		name := check.Executable
-		if check.ShellExecutable != "" && check.ShellPath == "" {
-			name = check.ShellExecutable // the wrapper is what was missing
-		}
-		if name != "" && !strings.ContainsRune(name, filepath.Separator) && !strings.HasPrefix(name, "~") {
+		if name := shellConfirmable(check); name != "" {
 			if found, answered := confirm(name); found || !answered {
 				return nil
 			}
@@ -388,6 +378,19 @@ func LocalSessionPrereqsConfirmed(cfg *config.Config, agent, workingDir string, 
 		}
 	}
 	return MissingProgramError(cfg, agent, workingDir, err)
+}
+
+// shellConfirmable is the bare name a not-found check may ask the shell about,
+// or "" when the miss is not a PATH question (a path-qualified command).
+func shellConfirmable(check *ProgramCheck) string {
+	name := check.Executable
+	if check.ShellExecutable != "" && check.ShellPath == "" {
+		name = check.ShellExecutable // the wrapper is what was missing
+	}
+	if name == "" || strings.ContainsRune(name, filepath.Separator) || strings.HasPrefix(name, "~") {
+		return ""
+	}
+	return name
 }
 
 // checkProgramAt runs the program check a local create runs for agent.
@@ -402,10 +405,18 @@ func checkProgramAt(cfg *config.Config, agent, workingDir string) (*ProgramCheck
 // ProgramNotFound reports whether a local create of agent would be refused
 // because its executable is absent — only that. Any other failure (a launch
 // directory that did not answer, an unparsable override) is not proof the agent
-// is missing, so it reports false (#6427).
-func ProgramNotFound(cfg *config.Config, agent, workingDir string) bool {
-	_, err := checkProgramAt(cfg, agent, workingDir)
-	return isNotFound(err)
+// is missing, so it reports false (#6427). confirm is applied to a miss exactly
+// as LocalSessionPrereqsConfirmed applies it, so the answer matches the create's.
+func ProgramNotFound(cfg *config.Config, agent, workingDir string, confirm ShellFinds) bool {
+	check, err := checkProgramAt(cfg, agent, workingDir)
+	if !isNotFound(err) {
+		return false
+	}
+	if name := shellConfirmable(check); confirm != nil && name != "" {
+		found, answered := confirm(name)
+		return !found && answered
+	}
+	return true
 }
 
 // MissingProgramError is ProgramError for a local create whose check failed

@@ -381,13 +381,13 @@ func (g *GitWorktree) setupFromExistingBranch() error {
 // it made a later archive push a non-fast-forward.
 //
 // A merged leftover is not work to continue: it returns "" and the session
-// starts from the default branch as before. Merged means the default branch
+// starts from the default branch. Merged means the default branch
 // contains the tip, or — for a squash merge, whose tip is never an ancestor —
 // merging the tip into it would leave its tree unchanged. A merge-tree
 // conflict or error (git before 2.38) counts as work, and the create's note
-// tells the user. Any other probe that fails keeps today's base, which mutates
-// nothing beyond what the create did before this rule existed. The ref is
-// fully qualified so git's DWIM cannot resolve the name to something else.
+// tells the user. Any other probe that fails falls back to the default base and
+// mutates nothing. The ref is fully qualified so git's DWIM cannot resolve the
+// name to something else.
 //
 // `git fetch` does not prune, so a tracking ref can outlive a branch deleted on
 // origin: before continuing, ls-remote must confirm origin still holds the

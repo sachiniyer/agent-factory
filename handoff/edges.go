@@ -16,6 +16,9 @@ import (
 // true edge (a fresh process's first sight of the session).
 type EdgeTracker struct {
 	last map[string]edgeState
+	// seeded holds verdicts read back from the log under the key as stored
+	// there (sanitized); a raw key is matched to its stored form (#8752).
+	seeded map[string]edgeState
 }
 
 type edgeState struct {
@@ -33,7 +36,7 @@ func NewEdgeTracker() *EdgeTracker {
 // written, so a failed write never suppresses the verdict's retry (#6817
 // review).
 func (t *EdgeTracker) Clone() *EdgeTracker {
-	c := &EdgeTracker{last: make(map[string]edgeState, len(t.last))}
+	c := &EdgeTracker{last: make(map[string]edgeState, len(t.last)), seeded: t.seeded}
 	for k, v := range t.last {
 		c.last[k] = v
 	}
@@ -46,13 +49,65 @@ func (t *EdgeTracker) Clone() *EdgeTracker {
 // signature — the noop verdict — and silence is never re-announced; the
 // transition INTO silence still records, so a later signal fires a real edge.
 func (t *EdgeTracker) Filter(sessionKey string, events []Event, now time.Time, reannounce time.Duration) []Event {
+	events, _ = t.FilterEdge(sessionKey, events, now, reannounce)
+	return events
+}
+
+// FilterEdge is Filter, also reporting whether the verdict changed: a change
+// belongs in the decision log, while a heartbeat re-announcement of an
+// unchanged verdict goes only to report_to (#6776: the log records changes,
+// not ticks).
+func (t *EdgeTracker) FilterEdge(sessionKey string, events []Event, now time.Time, reannounce time.Duration) ([]Event, bool) {
 	sig := eventSignature(events)
 	prev, seen := t.last[sessionKey]
-	if seen && prev.sig == sig && (sig == "" || now.Sub(prev.at) < reannounce) {
-		return nil
+	if !seen {
+		prev, seen = t.seeded[sanitizeEventLabel(sessionKey)]
+	}
+	changed := !seen || prev.sig != sig
+	if !changed && (sig == "" || now.Sub(prev.at) < reannounce) {
+		return nil, false
 	}
 	t.last[sessionKey] = edgeState{sig: sig, at: now}
-	return events
+	return events, changed
+}
+
+// Seed restores each session's last logged verdict from rows in file order, so
+// a restart within the day writes nothing for a verdict that has not changed
+// (#6776). A session's verdict is its latest group of rows sharing one
+// timestamp. Seeding never replaces state this process already holds.
+func (t *EdgeTracker) Seed(rows []EventRow) {
+	type group struct {
+		at     time.Time
+		events []Event
+	}
+	last := map[string]*group{}
+	for _, r := range rows {
+		g := last[r.SessionKey]
+		if g == nil || r.TS.After(g.at) {
+			g = &group{at: r.TS}
+			last[r.SessionKey] = g
+		}
+		if r.TS.Equal(g.at) {
+			g.events = append(g.events, Event{Kind: r.Kind, Reason: r.ReasonCode, From: r.From, To: r.To, Params: r.Params})
+		}
+	}
+	if t.seeded == nil {
+		t.seeded = map[string]edgeState{}
+	}
+	for key, g := range last {
+		if _, held := t.seeded[key]; !held && key != "" {
+			t.seeded[key] = edgeState{sig: eventSignature(g.events), at: g.at}
+		}
+	}
+}
+
+// Forget drops a session's edge and its seed, so its next verdict is written
+// as a change: a row that never reached the log must not stay suppressed.
+func (t *EdgeTracker) Forget(sessionKey string) {
+	delete(t.last, sessionKey)
+	if t.seeded != nil {
+		delete(t.seeded, sanitizeEventLabel(sessionKey))
+	}
 }
 
 // Prune drops edge state for sessions no longer in the governed set, so a

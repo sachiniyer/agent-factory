@@ -1023,9 +1023,9 @@ func TestTickPercentJitterDoesNotReemit(t *testing.T) {
 }
 
 // TestTickHeartbeatReannouncesWithCurrentPercent verifies the heartbeat
-// re-announce fires past the interval and the emitted row carries the
-// current (drifted) percent — the operator sees fresh numbers on the
-// heartbeat, not the stale ones from the first emission.
+// re-announce fires past the interval to report_to only — the decision log
+// records changes, not ticks (#6776) — and carries the current (drifted)
+// percent, not the stale one from the first emission.
 func TestTickHeartbeatReannouncesWithCurrentPercent(t *testing.T) {
 	d := &depCounts{mode: "shadow", reportTo: "observer"}
 	in := shadowSession()
@@ -1076,18 +1076,19 @@ func TestTickHeartbeatReannouncesWithCurrentPercent(t *testing.T) {
 	if _, err := e.Tick([]SessionInput{in, obs}); err != nil {
 		t.Fatalf("tick 3: %v", err)
 	}
-	if d.writes != 2 {
-		t.Fatalf("tick 3: writes=%d, want 2 (heartbeat)", d.writes)
+	if d.writes != 1 || len(d.rows) != 0 {
+		t.Fatalf("tick 3: writes=%d rows=%d, want the heartbeat kept out of the log", d.writes, len(d.rows))
 	}
 	var wallRow *handoff.EventRow
-	for i := range d.rows {
-		if d.rows[i].Kind == handoff.EventWall {
-			wallRow = &d.rows[i]
-			break
+	for _, r := range d.reports {
+		for i := range r.rows {
+			if r.rows[i].Kind == handoff.EventWall {
+				wallRow = &r.rows[i]
+			}
 		}
 	}
 	if wallRow == nil {
-		t.Fatalf("heartbeat tick emitted no wall row: %+v", d.rows)
+		t.Fatalf("heartbeat tick reported no wall row: %+v", d.reports)
 	}
 	if wallRow.Params["percent"] != "98.8" {
 		t.Fatalf("heartbeat row carried stale percent %q, want 98.8", wallRow.Params["percent"])

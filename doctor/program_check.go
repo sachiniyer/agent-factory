@@ -17,7 +17,7 @@ import (
 
 // checkProgramCommand resolves command the way the session launch will,
 // anchored to repoWorkspace when the doctor runs inside a git repository,
-// mirroring the daemon-side #5779 fix (preflight.LocalSessionPrereqsAt takes
+// mirroring the daemon-side #5779 fix (preflight.LocalSessionPrereqsConfirmed takes
 // repo.WorkspacePath()): a relative program_overrides path resolves against the
 // session's launch directory, never the doctor's incidental cwd. The returned
 // outsideRepo flag is true only when the doctor is genuinely outside any git
