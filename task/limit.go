@@ -10,6 +10,7 @@ import (
 	xansi "github.com/charmbracelet/x/ansi"
 
 	"github.com/sachiniyer/agent-factory/log"
+	"github.com/sachiniyer/agent-factory/session"
 	"github.com/sachiniyer/agent-factory/session/tmux"
 )
 
@@ -99,7 +100,7 @@ var (
 	// session. Codex has rendered the contraction's apostrophe as both ASCII '
 	// and typographic U+2019, so only that rune is flexible. The reset phrase
 	// ("try again at <ts>" / "try again in <duration>") is often on a later line,
-	// so reset extraction is a separate scan (parseCodexReset) over the whole
+	// so reset extraction is a separate scan (codexResetParse) over the whole
 	// capture. The trailing punctuation varies — "…usage limit." (weekly) vs
 	// "…usage limit, try again in…" (relative, openai/codex#3031) — so it is
 	// intentionally not anchored here. Healthy prose containing the shorter
@@ -733,8 +734,24 @@ func claudeResetParse(rowLead, content string, now time.Time) (time.Time, string
 		return nextWeekday(now, loc, target, hour, minute).UTC(), evidence, false, true
 	}
 
-	// Time-only (5h window): next occurrence of the clock time after now.
-	return nextTimeOfDay(now, loc, hour, minute).UTC(), evidence, false, true
+	// Time-only: the banner's kind bounds how far ahead its reset can be.
+	return nextTimeOfDay(now, loc, hour, minute, claudeTimeOnlyWindow(content)).UTC(), evidence, false, true
+}
+
+// claudeBannerLead is "You've hit your <kind> limit"; content opens at it.
+var claudeBannerLead = regexp.MustCompile(`^You['’]ve\s+hit\s+your\s+[\w-]+\s+limit`)
+
+// claudeTimeOnlyWindow is a time-only reset clause's stale window, keyed on
+// the banner's session.ClaudeLimitKindOf (#8634). Claude prints a bare clock
+// time for any wall under a day out, so a kind known to be long names a reset
+// up to 24h ahead. Every other kind, or none, keeps fiveHourLimitWindow
+// (#8546): wrong that way costs one early retry, the other way an idle day.
+func claudeTimeOnlyWindow(content string) time.Duration {
+	switch session.ClaudeLimitKindOf(claudeBannerLead.FindString(content)) {
+	case "seven_day", "opus", "sonnet":
+		return 24 * time.Hour
+	}
+	return fiveHourLimitWindow
 }
 
 var (
@@ -755,7 +772,7 @@ var (
 	ordinalSuffix = regexp.MustCompile(`(?i)(\d{1,2})(st|nd|rd|th)`)
 )
 
-// parseCodexReset scans the banner's own message rows for Codex's reset
+// codexResetParse scans the banner's own message rows for Codex's reset
 // phrase. It bounds the scan to the banner's own rows (codexBannerMessage) so
 // post-banner prose — an agent reply, a user draft, a composer draft — that
 // happens to contain a "try again at/in <time>" phrase can never supply or
@@ -770,14 +787,8 @@ var (
 // returned evidence is the matched reset phrase itself — identical whenever
 // the banner is re-read unchanged (#6765). Returns ok=false when neither
 // form is found or parses, so a reworded banner degrades to hit=true,
-// hasResetTime=false.
-func parseCodexReset(rowLead, content string, now time.Time) (time.Time, string, bool) {
-	reset, evidence, _, ok := codexResetParse(rowLead, content, now)
-	return reset, evidence, ok
-}
-
-// codexResetParse is parseCodexReset plus whether the phrase carried an
-// explicit date — only the weekly "Jul 25th, 2026 5:55 PM" layout does.
+// hasResetTime=false. dated reports whether the phrase carried an explicit
+// date — only the weekly "Jul 25th, 2026 5:55 PM" layout does.
 func codexResetParse(rowLead, content string, now time.Time) (time.Time, string, bool, bool) {
 	joined := codexBannerMessage(rowLead, content)
 	at := codexResetAt.FindStringSubmatchIndex(joined)
@@ -831,7 +842,7 @@ func parseCodexAbsolute(ts string, now time.Time) (time.Time, bool, bool) {
 	// 5h window: "6:34 AM" — a clock time with no date. Mint the next
 	// occurrence after now.
 	if hour, minute, ok := parseClockTime(cleaned); ok {
-		return nextTimeOfDay(now, loc, hour, minute), false, true
+		return nextTimeOfDay(now, loc, hour, minute, fiveHourLimitWindow), false, true
 	}
 	return time.Time{}, false, false
 }
@@ -892,20 +903,21 @@ func parseClockTime(s string) (hour, minute int, ok bool) {
 //
 // When today's clock time has not yet passed it is today's occurrence. When it
 // has passed, the banner on screen is the spent wall named unless tomorrow's
-// occurrence could itself be a fresh banner's reset — a 5h-window banner names
-// a reset within fiveHourLimitWindow, so tomorrow is only a candidate once it
-// falls within that window of now; before then the spent wall stands. This
-// mirrors the stale-banner handling of yearlessResetDate (the yearless-date
-// form): the time-only form previously rolled unconditionally to tomorrow,
-// minting a wall ~24h in the future from a banner already past its reset.
-func nextTimeOfDay(now time.Time, loc *time.Location, hour, minute int) time.Time {
+// occurrence could itself be a fresh banner's reset — a banner names a reset
+// within window (fiveHourLimitWindow for a 5h banner, 24h for a weekly one,
+// claudeTimeOnlyWindow), so tomorrow is only a candidate once it falls within window of
+// now; before then the spent wall stands. This mirrors the stale-banner
+// handling of yearlessResetDate (the yearless-date form). A re-read of a banner
+// already recorded keeps its first instant whatever this resolves to: the
+// session's evidence dedupe owns that (#6765).
+func nextTimeOfDay(now time.Time, loc *time.Location, hour, minute int, window time.Duration) time.Time {
 	base := now.In(loc)
 	candidate := time.Date(base.Year(), base.Month(), base.Day(), hour, minute, 0, 0, loc)
 	if !candidate.After(now) {
 		// Today's clock time already passed. Tomorrow's occurrence cannot be a
-		// fresh 5h-window banner's reset until it is within fiveHourLimitWindow
-		// of now; until then the banner still on screen is today's spent wall.
-		if candidate.AddDate(0, 0, 1).Sub(now) > fiveHourLimitWindow {
+		// fresh banner's reset until it is within window of now; until then
+		// the banner still on screen is today's spent wall.
+		if candidate.AddDate(0, 0, 1).Sub(now) > window {
 			return candidate
 		}
 		candidate = candidate.AddDate(0, 0, 1)
