@@ -665,7 +665,10 @@ func claudeFolderTrustFooterRead(rows []claudeTrustRow, footer int) (whole, ok b
 	for i := footer; i <= end; i++ {
 		labels = append(labels, rows[i].label)
 	}
-	return false, claudeTrustFooterWhole(strings.Join(labels, " "))
+	// The reworded dialog's own footer only, in either case: the legacy
+	// footer is no wrap of it (#8801).
+	joined := strings.Join(labels, " ")
+	return false, joined == claudeFolderTrustFooter || joined == claudeFolderTrustFooterLower
 }
 
 // claudeFolderTrustUnreadablePicker says which folder-trust dialog a pane
