@@ -83,7 +83,7 @@ func (st *hookMoveSteps) Record(_ context.Context, s move.Session, p move.Phase)
 	case move.PhaseStarting:
 		if st.dest != nil {
 			// The take-back of a commit write that failed (move.Run).
-			st.rec.Phase = p
+			st.rec.SetPhase(p)
 			st.dest.SetMove(st.rec)
 			return st.persist(st.dest)
 		}
@@ -98,7 +98,7 @@ func (st *hookMoveSteps) Record(_ context.Context, s move.Session, p move.Phase)
 		return st.persist(cur)
 	default:
 		cur := st.current()
-		st.rec.Phase = p
+		st.rec.SetPhase(p)
 		if p == move.PhaseCommitted && st.mission != "" {
 			// The brief becomes an obligation in the commit's own write, so a crash
 			// after the commit cannot lose it; nothing delivers it before then.
@@ -112,7 +112,7 @@ func (st *hookMoveSteps) Record(_ context.Context, s move.Session, p move.Phase)
 // becomeDestination builds the row in the destination's shape over the live
 // sandbox and makes it the session's row, before the destination agent starts.
 func (st *hookMoveSteps) becomeDestination() error {
-	st.rec.Phase = move.PhaseStarting
+	st.rec.SetPhase(move.PhaseStarting)
 	st.rec.Destination.RuntimeCleanup = st.sandbox.Cleanup()
 	data := session.MoveDestinationData(st.source.ToInstanceData(), st.rec.Destination.RuntimeCleanup, st.rec)
 	dest, err := fromInstanceDataForRefresh(data, loadRestoreContext(st.repoID, nil))
@@ -180,7 +180,7 @@ func (st *hookMoveSteps) ResumeSource(context.Context, move.Session) error {
 		_ = st.dest.CloseAttachOnly()
 		st.dest = nil
 	}
-	st.rec.Phase = move.PhaseStopping
+	st.rec.SetPhase(move.PhaseStopping)
 	st.rec.Destination.RuntimeCleanup = nil
 	st.source.SetMove(st.rec)
 	if err := st.persist(st.source); err != nil {
@@ -189,7 +189,11 @@ func (st *hookMoveSteps) ResumeSource(context.Context, move.Session) error {
 	if !st.stopped {
 		alive, err := st.source.AgentServer().Alive()
 		if err != nil || !alive {
-			return fmt.Errorf("the source agent's stop was never confirmed and it is not confirmed running either, so it was not relaunched: %v", err)
+			which := "local" // v1.0.388's wording
+			if st.relaunchSrc != nil {
+				which = "sandbox's"
+			}
+			return fmt.Errorf("the %s agent's stop was never confirmed and it is not confirmed running either, so it was not relaunched: %v", which, err)
 		}
 	} else {
 		relaunch := st.source.ResumeAgentAfterMove

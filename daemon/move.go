@@ -130,7 +130,11 @@ func (m *Manager) runBackendMove(req HandoffSessionRequest, target string, disca
 	if err != nil {
 		return HandoffSessionResponse{}, err
 	}
-	outcome, runErr := move.Run(context.Background(), steps, ms, move.Host{Name: target}, move.Options{TempDir: tmp})
+	host := "hook sandbox" // v1.0.388's wording in "start agent on …"
+	if target == "local" {
+		host = "local"
+	}
+	outcome, runErr := move.Run(context.Background(), steps, ms, move.Host{Name: host}, move.Options{TempDir: tmp})
 	_ = os.RemoveAll(tmp) // the bundle is the snapshot's; recovery needs only the record
 	if outcome != move.Held {
 		// A move back fetched into private refs; a held move keeps them for its
@@ -181,9 +185,13 @@ func (m *Manager) moveAdmission(instance *session.Instance, key, toType string, 
 	}
 	from := instance.ToInstanceData().BackendType
 	toLocal := toType == "local"
+	where := "a hook sandbox" // v1.0.388's wording
+	if toLocal {
+		where = "local"
+	}
 	switch {
 	case backendName(from) == backendName(toType):
-		add(fmt.Errorf("it already runs on the %s backend", backendName(toType)))
+		add(fmt.Errorf("it already runs on %s", where))
 	case toLocal && from != "remote":
 		add(fmt.Errorf("it runs on the %s backend, and only a hook sandbox session can move back to local", backendName(from)))
 	case !toLocal && from != "local" && from != "":
@@ -233,7 +241,7 @@ func (m *Manager) moveAdmission(instance *session.Instance, key, toType string, 
 	if len(refusals) == 0 {
 		return facts, nil
 	}
-	return facts, fmt.Errorf("session %q cannot move to the %s backend: %s", instance.Title, backendName(toType), strings.Join(refusals, "; "))
+	return facts, fmt.Errorf("session %q cannot move to %s: %s", instance.Title, where, strings.Join(refusals, "; "))
 }
 
 // backendName is the --backend spelling of a row's backend type.

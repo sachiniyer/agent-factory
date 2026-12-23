@@ -29,6 +29,7 @@ type moveBackWorld struct {
 	m                     *Manager
 	repoID, repo, sandbox string
 	deleteLog             string
+	srv                   *httptest.Server
 
 	mu           sync.Mutex
 	sandboxAlive bool
@@ -71,6 +72,7 @@ func newMoveBackWorld(t *testing.T) *moveBackWorld {
 	require.NoError(t, os.WriteFile(deleteCmd, []byte("#!/bin/sh\necho \"$*\" >> '"+w.deleteLog+"'\n"), 0o755))
 
 	srv := httptest.NewServer(w.agentServer(t.TempDir()))
+	w.srv = srv
 	t.Cleanup(srv.Close)
 	data := session.InstanceData{ID: "back-id", Title: "back", Path: repo, Branch: "moving", Program: "claude",
 		Status: session.Ready, Liveness: session.LiveReady, BackendType: "remote",
@@ -121,14 +123,23 @@ func (w *moveBackWorld) agentServer(bundleDir string) http.Handler {
 		defer w.mu.Unlock()
 		envelope(rw, map[string]any{"alive": w.sandboxAlive})
 	})
-	mux.HandleFunc("/v1/agent/stop", func(rw http.ResponseWriter, _ *http.Request) {
+	mux.HandleFunc("/v1/agent/move-stop", func(rw http.ResponseWriter, _ *http.Request) {
 		w.mu.Lock()
 		w.sandboxAlive = false
 		w.mu.Unlock()
 		if w.onStop != nil {
 			w.onStop()
 		}
-		envelope(rw, map[string]any{})
+		envelope(rw, map[string]any{"ok": true})
+	})
+	// The archive's stop, as the real server does it: the agent stops and the
+	// server exits. A move that used it could do nothing afterwards.
+	mux.HandleFunc("/v1/agent/stop", func(rw http.ResponseWriter, _ *http.Request) {
+		w.mu.Lock()
+		w.sandboxAlive = false
+		w.mu.Unlock()
+		envelope(rw, map[string]any{"ok": true})
+		go w.srv.Close()
 	})
 	mux.HandleFunc("/v1/agent/relaunch", func(rw http.ResponseWriter, _ *http.Request) {
 		w.mu.Lock()

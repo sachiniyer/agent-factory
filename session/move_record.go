@@ -52,6 +52,15 @@ type MoveEndpoint struct {
 	RuntimeCleanup *RuntimeCleanupData `json:"runtime_cleanup,omitempty"`
 }
 
+// SetPhase records p, under the move-back name when the destination is local
+// (move.Phase.Back), so an af that predates the move back holds the record.
+func (r *MoveRecord) SetPhase(p move.Phase) {
+	if r.Destination.BackendType == "local" {
+		p = p.Back()
+	}
+	r.Phase = p
+}
+
 // identified reports why e cannot be acted on — restored as a source or reaped
 // as a destination — or nil when it can.
 func (e MoveEndpoint) identified() error {

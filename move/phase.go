@@ -1,5 +1,7 @@
 package move
 
+import "strings"
+
 // Phase is how far a move has got, as recorded on the session row before the
 // effect it guards (#8656). It is the whole of what a daemon restart needs to
 // finish or undo a move: Recover maps it to the one action that cannot leave
@@ -39,6 +41,24 @@ const (
 	PhaseCommitted Phase = "committed"
 )
 
+// A move back from a sandbox to local (#8656) records the same four steps under
+// names of its own. v1.0.388 and older know only the names above, so they hold
+// a move-back record rather than act on it as a move to a sandbox — whose
+// recovery would neither stop the local agent nor keep the sandbox's cleanup
+// identity.
+const backPrefix = "back-"
+
+// Back is p's name in a move back to local.
+func (p Phase) Back() Phase {
+	if p == PhaseNone || strings.HasPrefix(string(p), backPrefix) {
+		return p
+	}
+	return backPrefix + p
+}
+
+// Base is p's step, whichever direction recorded it.
+func (p Phase) Base() Phase { return Phase(strings.TrimPrefix(string(p), backPrefix)) }
+
 // Action is what a restarted daemon does with a recorded phase.
 type Action string
 
@@ -61,6 +81,9 @@ const (
 
 // Recover returns the action a daemon restart takes for a recorded phase.
 func Recover(p Phase) Action {
+	if b := p.Base(); b != p && b != PhaseNone && b.Back() == p {
+		p = b
+	}
 	switch p {
 	case PhaseNone:
 		return ActionNone

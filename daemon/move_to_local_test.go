@@ -24,9 +24,10 @@ func (f moveFixture) registerBack(t *testing.T, m *Manager, repoID, title string
 	src := session.InstanceData{ID: title + "-id", Title: title, Path: f.repo, Status: session.Running, BackendType: "remote",
 		Program: "claude", RuntimeCleanup: cleanup, Branch: "moving"}
 	w := session.GitWorktreeData{RepoPath: f.repo, WorktreePath: f.wt, SessionName: title, BranchName: "moving"}
-	rec := &session.MoveRecord{Phase: p, StartedAt: time.Now(), Program: "claude",
+	rec := &session.MoveRecord{StartedAt: time.Now(), Program: "claude",
 		Source:      session.MoveEndpoint{BackendType: "remote", RuntimeCleanup: cleanup},
 		Destination: session.MoveEndpoint{BackendType: "local"}}
+	rec.SetPhase(p)
 	data := src
 	if p != move.PhaseStopping {
 		rec.Destination.Worktree = &w

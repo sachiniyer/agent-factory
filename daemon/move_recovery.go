@@ -316,7 +316,7 @@ func (m *Manager) settleMoveBeforeKill(repoID, key string, inst *session.Instanc
 	if rec == nil {
 		return inst, nil
 	}
-	if rec.Phase == move.PhaseCommitted {
+	if rec.Phase.Base() == move.PhaseCommitted {
 		if rec.Source.BackendType != "local" {
 			// The session is local now; the sandbox it left would otherwise run on.
 			if err := session.ReapMoveDestination(context.Background(), inst.Title, rec.Source); err != nil {
