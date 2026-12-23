@@ -55,6 +55,8 @@ type WorkspaceFactsRequest struct {
 
 // MeasureWorkspaceFor is MeasureWorkspaceAt plus what req asks for. A list that
 // could not be taken is named in Unverified ("ignored"), never reported empty.
+// The ignored list is a move back's request, so it brings what the rest of the
+// repository holds (Beyond) with it.
 func MeasureWorkspaceFor(checkout, clone string, req WorkspaceFactsRequest) WorkspaceFacts {
 	facts := MeasureWorkspaceAt(checkout, clone)
 	if req.IncludeIgnored {
@@ -63,6 +65,7 @@ func MeasureWorkspaceFor(checkout, clone string, req WorkspaceFactsRequest) Work
 			facts.Unverified = append(facts.Unverified, "ignored")
 		}
 		facts.Ignored = ignored
+		facts.Beyond = measureMoveBackBeyond(checkout)
 	}
 	return facts
 }

@@ -378,8 +378,9 @@ func MoveSafeList(items []string) string {
 }
 
 // MoveBackRefusal is every reason the sandbox's workspace cannot move back
-// as measured: a measurement that failed (unknown is not empty), stashes and
-// other branches (they do not move, and the sandbox is deleted), and ignored
+// as measured: a measurement that failed (unknown is not empty), stashes,
+// anything outside the session's checkout (MoveBackBeyond: none of it moves,
+// and the sandbox is deleted, and its absence refuses), and ignored
 // files unless discarding them was asked for — and then, when admitted names
 // the list that was confirmed, only those: an entry that appeared since is
 // refused too, with the whole new list.
@@ -394,9 +395,9 @@ func MoveBackRefusal(f WorkspaceFacts, discard bool, admitted *WorkspaceFacts) e
 	if f.Stashes > 0 {
 		why = append(why, fmt.Sprintf("the sandbox holds %d stash entr(ies), which do not move; apply or drop them first", f.Stashes))
 	}
-	if f.ExtraBranches > 0 {
-		why = append(why, fmt.Sprintf("the sandbox holds %d other branch(es), which do not move; push or delete them first", f.ExtraBranches))
-	}
+	// Everything outside the session's checkout: --discard-ignored never
+	// covers it.
+	why = append(why, moveBackBeyondRefusals(f.Beyond)...)
 	lost := f.Ignored
 	if discard && admitted != nil {
 		lost = slices.DeleteFunc(slices.Clone(f.Ignored), func(p string) bool { return slices.Contains(admitted.Ignored, p) })

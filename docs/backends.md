@@ -1748,8 +1748,17 @@ where `delete_cmd` is a real risk.
   one line), because the sandbox and everything in it is deleted after the
   move. `--discard-ignored` leaves them to be deleted with it; the output's
   `ignored_deleted` lists them, complete. (`left_behind` is set only by a move
-  to hook, where it is the kept local worktree's path.) Stashes and extra branches in the sandbox refuse
-  the move too: push or drop them first.
+  to hook, where it is the kept local worktree's path.) Stashes refuse the
+  move too: apply or drop them first.
+- **Everything outside the session's checkout refuses the move**, listed,
+  because only the checkout comes back and the whole sandbox is deleted:
+  another worktree's commits, changed, untracked and ignored files (the
+  clone's own directory included, named by path), commits that neither the
+  session's branch nor a pushed branch holds and the branches that hold them,
+  and submodule commits no remote has. `--discard-ignored` never covers these:
+  deal with them in the sandbox, or push them. A worktree af cannot read (one
+  that is locked, or registered with its directory gone) refuses too, and so
+  does a sandbox whose af is too old to measure any of this: upgrade it.
 - **The conversation comes back.** Only claude and codex conversations can;
   any other agent is refused, naming it. af asks the sandbox's agent-server for
   the conversation af recorded for the session, after the stop, and accepts
@@ -1776,9 +1785,9 @@ where `delete_cmd` is a real risk.
   was, stops the local agent if it started (confirmed by the pane's directory),
   and relaunches the sandbox's agent. Only one agent ever runs.
 - **Refused up front**, all reasons at once, one per line: the conditions of a
-  move there that apply here, the sandbox's ignored files, stashes and extra
-  branches, work the sandbox could not verify, and a conversation that cannot
-  come back.
+  move there that apply here, the sandbox's ignored files, stashes, anything
+  outside the session's checkout, work the sandbox could not verify, and a
+  conversation that cannot come back.
 
 Limits of the conversation's return:
 
