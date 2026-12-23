@@ -286,13 +286,13 @@ func (i *Instance) canHandoffLocked() bool {
 }
 
 // moveToLocked is InstanceData.MoveTo: the backend move this row admits now,
-// read from memory only. A hook row moves back when it holds its sandbox's
-// teardown (the move's own gate, MoveBackTeardownRefusal). Caller holds i.mu.
+// read from memory only. A hook row moves back when the move's own gate on
+// its cleanup record admits it (MoveBackTeardownRefusal). Caller holds i.mu.
 func (i *Instance) moveToLocked() string {
 	if !i.lifecycleViewLocked().AdmitsRuntimeAction(RuntimeActionHandoff) {
 		return ""
 	}
-	if _, hook := i.backend.(*HookBackend); hook && i.runtimeTeardown != nil {
+	if _, hook := i.backend.(*HookBackend); hook && i.moveBackTeardownRefusalLocked() == nil {
 		return "local"
 	}
 	return ""

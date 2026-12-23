@@ -155,7 +155,7 @@ func (m *home) handleHandoffAccountsLoaded(msg handoffAccountsLoadedMsg) (tea.Mo
 			warnings = append(warnings, warning)
 		}
 	}
-	if len(labels) == 0 {
+	if len(labels) == 0 && m.handoffMove == "" {
 		m.selectionOverlay = nil
 		m.state = stateDefault
 		return m, m.handleNotice(fmt.Errorf("no registered target account is available to hand %q off to", selected.Title))
@@ -163,7 +163,7 @@ func (m *home) handleHandoffAccountsLoaded(msg handoffAccountsLoadedMsg) (tea.Mo
 	if preselected < 0 {
 		preselected = ambientFallback
 	}
-	if preselected < 0 {
+	if preselected < 0 && len(labels) > 0 {
 		agents = append([]string{""}, agents...)
 		accounts = append([]string{""}, accounts...)
 		labels = append([]string{"Choose an account"}, labels...)
@@ -176,5 +176,9 @@ func (m *home) handleHandoffAccountsLoaded(msg handoffAccountsLoadedMsg) (tea.Mo
 	m.selectionOverlay = overlay.NewSelectionOverlay("Hand off to", labels)
 	m.selectionOverlay.SetWidth(64)
 	m.selectionOverlay.SetSelectedIndex(preselected)
+	if move := m.handoffMove; move != "" {
+		m.handoffMove = "" // the rebuilt list carries the move row again, at its end
+		m.offerHandoffMove(move)
+	}
 	return m, nil
 }
