@@ -326,6 +326,10 @@ var sensitiveJSONKeys = map[string]bool{
 	// so "this row had a placement / an archived workspace / a prune intent"
 	// survives for triage while the locators and nonces inside do not.
 	"placement": true, "archived_workspace": true, "prune_intent": true,
+	// move (#8656) is dropped wholesale for the same reason: the typed path keeps
+	// only its phase and backends, and the worktrees and cleanup handles inside
+	// it are the same locators as runtime_cleanup and worktree.
+	"move": true,
 	// host is the listed host a session was placed on (#5571 W6.3). The operator
 	// names it, and the name can carry an internal hostname, so it never reaches
 	// a shared bundle verbatim. The typed path digests it to a stable

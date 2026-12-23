@@ -165,7 +165,10 @@ func (f *fakeSteps) Record(_ context.Context, _ Session, p Phase) error {
 	}
 	return f.step(name)
 }
-func (f *fakeSteps) StopSource(context.Context, Session) error   { return f.step("stop") }
+func (f *fakeSteps) StopSource(context.Context, Session) error { return f.step("stop") }
+func (f *fakeSteps) SourceRestorable(context.Context, Session) error {
+	return f.step("restorable")
+}
 func (f *fakeSteps) ResumeSource(context.Context, Session) error { return f.step("resume") }
 func (f *fakeSteps) Provision(context.Context, Session, Host, *Snapshot) (string, func(context.Context) error, error) {
 	return "/ws", func(ctx context.Context) error {
@@ -272,6 +275,7 @@ func TestRunAbort(t *testing.T) {
 		require.Equal(t, "resume", f.calls[len(f.calls)-1], tc.failAt)
 		if tc.reaps {
 			require.Equal(t, 1, f.reaped, tc.failAt)
+			require.Less(t, indexOf(t, f.calls, "restorable"), indexOf(t, f.calls, "reap"), tc.failAt)
 			require.Less(t, indexOf(t, f.calls, "reap"), indexOf(t, f.calls, "resume"), tc.failAt)
 		} else {
 			require.Zero(t, f.reaped, tc.failAt)
@@ -306,6 +310,15 @@ func TestRunAbort(t *testing.T) {
 	require.Equal(t, Held, out)
 	require.ErrorContains(t, err, "relaunching the session where it was failed")
 
+	// A source that cannot be restored is held before anything is reaped.
+	f = &fakeSteps{failAt: "restorable"}
+	f3 := &failTwiceAt{fakeSteps: f, first: "start"}
+	out, err = Run(context.Background(), f3, s, h, opt)
+	require.Equal(t, Held, out)
+	require.ErrorContains(t, err, "cannot be restored where it was")
+	require.NotContains(t, f.calls, "reap")
+	require.NotContains(t, f.calls, "resume")
+
 	// After the commit, a release failure is reported and never rolled back.
 	f = &fakeSteps{failAt: "release"}
 	out, err = Run(context.Background(), f, s, h, opt)
@@ -314,6 +327,20 @@ func TestRunAbort(t *testing.T) {
 	require.Zero(t, f.reaped)
 	require.NotContains(t, f.calls, "resume")
 	require.NotContains(t, f.calls, "record:none", "the record keeps the release owed")
+}
+
+// failTwiceAt fails the step named first and the one named by failAt.
+type failTwiceAt struct {
+	*fakeSteps
+	first string
+}
+
+func (f *failTwiceAt) StartAgent(ctx context.Context, s Session, h Host) error {
+	if f.first == "start" {
+		f.calls = append(f.calls, "start")
+		return errors.New("start failed")
+	}
+	return f.fakeSteps.StartAgent(ctx, s, h)
 }
 
 // failTwice fails both the step named by failAt and the source relaunch.
@@ -363,7 +390,7 @@ func TestRunTakesBackAFailedCommitBeforeReaping(t *testing.T) {
 	require.Equal(t, Resumed, out)
 	require.ErrorContains(t, err, "record:committed failed")
 	tail := f.calls[indexOf(t, f.calls, "record:committed"):]
-	require.Equal(t, []string{"record:committed", "record:starting", "reap", "resume"}, tail)
+	require.Equal(t, []string{"record:committed", "record:starting", "restorable", "reap", "resume"}, tail)
 
 	f = &fakeSteps{failRecord: map[Phase]int{PhaseCommitted: 1, PhaseStarting: 2}}
 	out, err = Run(context.Background(), f, s, Host{Name: "h"}, opt)

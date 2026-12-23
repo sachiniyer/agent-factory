@@ -47,10 +47,17 @@ type Steps interface {
 	// StopSource waits for the source agent to go idle, stops it, and returns
 	// only once its exit is confirmed. The source workspace is kept.
 	StopSource(ctx context.Context, s Session) error
-	// ResumeSource relaunches the source agent in its untouched workspace (with
-	// its conversation), restores the row's source shape and clears the record.
-	// Called only when no destination agent can be running; a source that is
-	// still running (a StopSource that failed early) is left as it is.
+	// SourceRestorable reports whether ResumeSource has what it needs to
+	// relaunch the source (its workspace, backend, program and conversation, as
+	// recorded). Run asks before reaping anything: a rollback that could not
+	// restore the source must not first destroy the destination.
+	SourceRestorable(ctx context.Context, s Session) error
+	// ResumeSource restores the row's source shape, clears the record, and
+	// leaves the source agent running in its untouched workspace (with its
+	// conversation). It launches only on a source confirmed stopped; a source
+	// confirmed still running (a StopSource that failed early) is left as it is.
+	// A source in neither state is an error, which Run reports as Held. Called
+	// only when no destination agent can be running.
 	ResumeSource(ctx context.Context, s Session) error
 	// Provision creates the sandbox workspace seeded from snap (not a fresh
 	// clone) and returns its workspace dir plus a reap that removes the
@@ -141,6 +148,9 @@ func Run(ctx context.Context, st Steps, s Session, h Host, opt Options) (Outcome
 		if rerr := st.Record(actx, s, PhaseStarting); rerr != nil {
 			return Held, fmt.Errorf("%w; the commit could not be confirmed or taken back, so the sandbox was kept and the session was not relaunched where it was (the work is in both places): %v", err, rerr)
 		}
+	}
+	if rerr := st.SourceRestorable(actx, s); rerr != nil {
+		return Held, fmt.Errorf("%w; the session cannot be restored where it was, so the sandbox was kept and nothing was relaunched: %v", err, rerr)
 	}
 	if reap != nil {
 		if rerr := reapWithin(actx, reap); rerr != nil {
