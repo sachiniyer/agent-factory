@@ -1,10 +1,12 @@
 package daemon
 
 import (
+	"errors"
 	"sort"
 	"time"
 
 	"github.com/sachiniyer/agent-factory/config"
+	"github.com/sachiniyer/agent-factory/internal/shellsuggest"
 	"github.com/sachiniyer/agent-factory/session"
 )
 
@@ -45,6 +47,12 @@ var (
 	limitResumeBackoffMax  = 5 * time.Minute
 )
 
+// limitResumeBlindRefusalBudget is how many consecutive attempts may refuse on
+// a gone agent pane whose worktree could not be proven empty before automatic
+// resume stops (#8567). One reading is not enough: the occupant may be a child
+// that exits seconds later, or the process table may be briefly unreadable.
+const limitResumeBlindRefusalBudget = 3
+
 // limitResumeState is the per-session auto-resume retry state, keyed by
 // stableSessionKey — the stable instance id, NOT the repo/title daemon key
 // (#2876) — and guarded by Manager.mu (the loop runs on the poll goroutine;
@@ -72,6 +80,9 @@ type limitResumeState struct {
 	nextAttempt          time.Time
 	ordinaryAttemptedFor time.Time
 	parkedAt             time.Time
+	// blindRefusals counts consecutive attempts the stop refused on a gone
+	// agent pane (ErrAccountSwapAgentTeardownBlind); any other outcome resets it.
+	blindRefusals int
 }
 
 // ResumeLimitedSessions runs one auto-resume pass over every LiveLimitReached
@@ -362,6 +373,11 @@ func (m *Manager) resumeLimitedSession(
 	if accountSwap != nil && accountSwap.fellBack && !hadReset && retryInterval > 0 {
 		wait = m.limitResumeFixedFallbackScheduled(st, now, retryInterval)
 	}
+	blind := errors.Is(resumeErr, session.ErrAccountSwapAgentTeardownBlind) && !inst.StartupStateUnknown()
+	if refusals := m.limitResumeBlindRefused(st, blind); refusals >= limitResumeBlindRefusalBudget {
+		m.fenceBlindLimitResume(repoID, key, inst, refusals, resumeErr)
+		return
+	}
 	if resumeErr != nil {
 		m.warn().Printf("auto-resume of limit-blocked session %q failed (attempt %d), backing off %s: %v", inst.Title, attempts, wait, resumeErr)
 		return
@@ -386,6 +402,38 @@ func (m *Manager) resumeLimitedSession(
 			trigger = "after its parsed usage-limit reset time passed"
 		}
 		m.info().Printf("auto-resumed limit-blocked session %q (repo %s) %s (attempt %d)", inst.Title, repoID, trigger, attempts)
+	}
+}
+
+// limitResumeBlindRefused records whether this attempt was a blind refusal and
+// returns the consecutive count. Guarded by m.mu, like the rest of st.
+func (m *Manager) limitResumeBlindRefused(st *limitResumeState, blind bool) int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if !blind {
+		st.blindRefusals = 0
+		return 0
+	}
+	st.blindRefusals++
+	return st.blindRefusals
+}
+
+// fenceBlindLimitResume ends automatic resume for a session whose agent pane
+// is gone while af cannot prove nothing else is still working in its worktree
+// (#8567). The stop step re-checks that on every attempt and refuses the same
+// way while an occupant stays, so after limitResumeBlindRefusalBudget
+// consecutive refusals retrying would only loop at the backoff cap forever.
+// The row takes the startup-unknown fence the account handoff's own
+// blind teardown already uses: the scheduler skips it, the row says its
+// runtime could not be confirmed, and an explicit retry — the operator's
+// statement that the worktree was inspected — runs the same check again.
+func (m *Manager) fenceBlindLimitResume(repoID, key string, inst *session.Instance, refusals int, resumeErr error) {
+	inst.MarkStartupStateUnknown()
+	retry := shellsuggest.PositionalCommand("af", append([]string{"sessions", "retry-limit"}, sessionRepoScope(inst)...), inst.Title)
+	m.warn().Printf("auto-resume of limit-blocked session %q stopped after %d attempts in a row: its agent pane is gone and af could not prove nothing is still working in worktree %q, so it will not start a second agent beside one that may still be running; inspect the worktree, stop anything left there, then run `%s`, or remove the session: %v",
+		inst.Title, refusals, inst.GetWorktreePath(), retry, resumeErr)
+	if err := m.persistSettlement(repoID, key, inst); err != nil {
+		m.warn().Printf("auto-resume of limit-blocked session %q could not persist its stop: %v", inst.Title, err)
 	}
 }
 
