@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/sachiniyer/agent-factory/agentproto"
+	"github.com/sachiniyer/agent-factory/log"
 	"github.com/sachiniyer/agent-factory/session"
 )
 
@@ -34,6 +35,12 @@ func (req FollowClaudeConversationRequest) report() session.ClaudeHookReport {
 		Source:         req.Source,
 		StartedAt:      req.StartedAt,
 	}
+}
+
+// FollowClaudeConversation is the control-socket method a local session's
+// hook calls; the HTTP route below serves remote and sandbox callers.
+func (s *controlServer) FollowClaudeConversation(req FollowClaudeConversationRequest, resp *FollowClaudeConversationResponse) error {
+	return s.followClaudeConversationScoped(context.Background(), req, resp)
 }
 
 // followClaudeConversationScoped is the route's handler. A sandbox credential
@@ -69,6 +76,12 @@ func (m *Manager) followClaudeConversation(req FollowClaudeConversationRequest, 
 		return fmt.Errorf("session %q not found", title)
 	}
 	if inst.Capabilities().Workspace == session.WorkspaceRemote {
+		// The daemon's own row holds the record a swap or handoff carries, so
+		// its freeze holds here as it does on the sandbox's own row.
+		if reason := inst.ConversationFollowFrozen(); reason != "" {
+			*resp = session.ClaudeHookResult{Retry: true, Reason: reason}
+			return nil
+		}
 		*resp, err = inst.ForwardClaudeHookReport(req.report())
 		return err
 	}
@@ -130,8 +143,10 @@ func (hs *headlessServer) FollowConversation(req session.ClaudeHookReport, resp 
 // answer: it never asks for a retry.
 func FollowClaudeConversation(req FollowClaudeConversationRequest) (FollowClaudeConversationResponse, error) {
 	var resp FollowClaudeConversationResponse
-	err := callDaemon("FollowClaudeConversation", req, &resp)
+	// NoEnsure: a hook never starts a daemon.
+	err := callDaemonNoEnsure("FollowClaudeConversation", req, &resp)
 	if isRPCMethodMissing(err) {
+		log.DebugLog.Printf("claude conversation follow: the daemon does not serve FollowClaudeConversation; nothing recorded: %v", err)
 		return FollowClaudeConversationResponse{}, nil
 	}
 	return resp, err

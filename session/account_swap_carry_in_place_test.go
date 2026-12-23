@@ -105,7 +105,7 @@ func TestJudgeClaudeRecordedPutsACopyFailureBeforeANewerConversation(t *testing.
 			setModTime(t, writeCarryFile(t, configDir, filepath.Join(newerDir, newerConversationID+".jsonl"), record), past.Add(2*time.Minute))
 			projects := claudeProjectCandidates(workDir)
 
-			require.Equal(t, claudeRecordedCopies, judgeClaudeRecorded(configDir, projects, workDir, carryTestID, bound))
+			require.Equal(t, claudeRecordedCopies, judgeClaudeRecorded(configDir, projects, workDir, carryTestID, bound, time.Time{}))
 			transcript := filepath.Join(bound, carryTestID+".jsonl")
 			for _, newerCounts := range []bool{true, false} {
 				require.Equal(t, carryTranscriptCopiesReason,

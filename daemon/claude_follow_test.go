@@ -85,3 +85,21 @@ func TestFollowClaudeConversationRefusesASandboxReportForAnotherSession(t *testi
 	require.ErrorContains(t, err, "only for its own session")
 	require.Equal(t, claudeFollowOldID, inst.AgentConversation().ID)
 }
+
+// The local hook's whole path: the client call over the real control socket
+// reaches the socket method and changes the record. A handler or HTTP-route
+// test alone passed while the socket answered "method missing", which the
+// client reads as an older daemon and settles in silence.
+func TestFollowClaudeConversationOverTheControlSocket(t *testing.T) {
+	manager, inst, repoID := claudeFollowFixture(t)
+	manager.finishInstanceRestore()
+	closeServer, err := startControlServer(manager, nil, nil, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = closeServer() })
+
+	resp, err := FollowClaudeConversation(claudeFollowReq(inst))
+	require.NoError(t, err)
+	require.True(t, resp.Recorded, "%+v", resp)
+	require.Equal(t, claudeFollowNewID, inst.AgentConversation().ID)
+	require.Equal(t, claudeFollowNewID, persistedConversationID(t, repoID))
+}

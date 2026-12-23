@@ -10,6 +10,7 @@ import (
 
 	"github.com/sachiniyer/agent-factory/apiclient"
 	"github.com/sachiniyer/agent-factory/daemon"
+	"github.com/sachiniyer/agent-factory/log"
 	"github.com/sachiniyer/agent-factory/session/tmux"
 )
 
@@ -23,14 +24,17 @@ import (
 // exits 0 with no output, and the whole run is bounded. Nothing from the
 // transcript is read.
 
-// claudeSessionStartDeadline bounds one run, retries included. SessionStart
-// often fires while the create, restore or account move that launched Claude
-// still owns the record; the daemon answers retry then, and the hook asks
-// again until the deadline.
+// claudeSessionStartDeadline bounds a run while the daemon cannot be reached
+// or cannot resolve the caller. claudeSessionStartBusyDeadline bounds it while
+// the daemon answers busy: SessionStart often fires while the create, restore,
+// account move or handoff that launched Claude still owns the record, and a
+// handoff waiting on delivery can pass a minute, so that answer keeps the hook
+// asking longer. Both are bounded.
 var (
-	claudeSessionStartDeadline   = 60 * time.Second
-	claudeSessionStartRetryEvery = 2 * time.Second
-	claudeSessionStartSleep      = time.Sleep
+	claudeSessionStartDeadline     = 60 * time.Second
+	claudeSessionStartBusyDeadline = 10 * time.Minute
+	claudeSessionStartRetryEvery   = 2 * time.Second
+	claudeSessionStartSleep        = time.Sleep
 )
 
 // claudeSessionStartInput is the part of Claude's SessionStart hook input af
@@ -66,7 +70,7 @@ func NewClaudeSessionStartCmd() *cobra.Command {
 			}()
 			select {
 			case <-done:
-			case <-time.After(claudeSessionStartDeadline):
+			case <-time.After(claudeSessionStartBusyDeadline):
 			}
 		},
 	}
@@ -92,8 +96,12 @@ func reportClaudeSessionStart(stdin io.Reader, startedAt time.Time) {
 	}
 	deadline := startedAt.Add(claudeSessionStartDeadline)
 	for {
-		if claudeSessionStartSettled(tmuxName, generation, in, startedAt) {
+		settled, busy := claudeSessionStartAttempt(tmuxName, generation, in, startedAt)
+		if settled {
 			return
+		}
+		if busy {
+			deadline = startedAt.Add(claudeSessionStartBusyDeadline)
 		}
 		if time.Now().Add(claudeSessionStartRetryEvery).After(deadline) {
 			return
@@ -102,13 +110,13 @@ func reportClaudeSessionStart(stdin io.Reader, startedAt time.Time) {
 	}
 }
 
-// claudeSessionStartSettled makes one attempt and reports whether it is final:
-// a daemon that answered without asking for a retry, or one too old to know
-// the route.
-func claudeSessionStartSettled(tmuxName, generation string, in claudeSessionStartInput, startedAt time.Time) bool {
+// claudeSessionStartAttempt makes one attempt. settled: the daemon answered
+// without asking for a retry, or is too old to know the route. busy: it asked
+// for a retry because an operation owns the record.
+func claudeSessionStartAttempt(tmuxName, generation string, in claudeSessionStartInput, startedAt time.Time) (settled, busy bool) {
 	self, err := claudeSessionStartSelf()
 	if err != nil || self == nil || self.ID == "" {
-		return false
+		return false, false
 	}
 	resp, err := followClaudeConversationVia(daemon.FollowClaudeConversationRequest{
 		ID:             self.ID,
@@ -118,10 +126,14 @@ func claudeSessionStartSettled(tmuxName, generation string, in claudeSessionStar
 		Source:         in.Source,
 		StartedAt:      startedAt,
 	})
-	if err != nil {
-		return apiclient.IsRouteNotServed(err)
+	if apiclient.IsRouteNotServed(err) {
+		log.DebugLog.Printf("claude conversation follow: the daemon does not serve FollowClaudeConversation; nothing recorded: %v", err)
+		return true, false
 	}
-	return !resp.Retry
+	if err != nil {
+		return false, false
+	}
+	return !resp.Retry, resp.Retry
 }
 
 func routedFollowClaudeConversation(req daemon.FollowClaudeConversationRequest) (daemon.FollowClaudeConversationResponse, error) {

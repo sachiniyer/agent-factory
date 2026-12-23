@@ -60,7 +60,11 @@ const (
 // conversation the caller would use, as a carry copies one file. "" judges
 // the newest copy under any spelling, which is the one a resume by id
 // continues.
-func judgeClaudeRecorded(configDir string, projects []string, launchDir, id, bound string) claudeRecordedVerdict {
+//
+// since, when set, is when Claude itself reported from the pane that it is on
+// id (#8670): another conversation last written no later than that is the one
+// the pane left, not one it moved to, so only a later write counts against id.
+func judgeClaudeRecorded(configDir string, projects []string, launchDir, id, bound string, since time.Time) claudeRecordedVerdict {
 	transcripts, err := claudeWorktreeTranscripts(configDir, projects)
 	if err != nil {
 		// What an unlistable spelling holds is unknown, but the recorded
@@ -115,9 +119,10 @@ func judgeClaudeRecorded(configDir string, projects []string, launchDir, id, bou
 			}
 			continue
 		}
-		if stale {
-			// Settled for another conversation; only a copy, above, can still
-			// change the answer, so no further transcript is read for it.
+		if stale || !other.modTime.After(since) {
+			// Settled for another conversation, or written before Claude
+			// reported the pane on id; only a copy, above, can still change
+			// the answer, so no further transcript is read for it.
 			continue
 		}
 		// Newer is never the recorded file itself, so a newer file in its own
@@ -162,7 +167,7 @@ func judgeClaudeRecorded(configDir string, projects []string, launchDir, id, bou
 // evidence: answering it resolves the worktree, so a check with nothing newer
 // to judge does not spend a bound on it (#7278 review R2).
 func claudeCarryStaleness(configDir string, projects []string, launchDir, transcript, id string, newerCounts func() bool) string {
-	switch judgeClaudeRecorded(configDir, projects, launchDir, id, filepath.Dir(transcript)) {
+	switch judgeClaudeRecorded(configDir, projects, launchDir, id, filepath.Dir(transcript), time.Time{}) {
 	case claudeRecordedUnlisted, claudeRecordedFiledUnlisted:
 		return carryTranscriptsUnlistedReason
 	case claudeRecordedUncorrelated:
@@ -235,7 +240,7 @@ func (i *Instance) judgeRecordedClaude(program, workDir, id string) (recordedCla
 		return recordedClaudeBlind, 0
 	}
 	projects, complete := claudeProjectSpellings(launchDir)
-	verdict := judgeClaudeRecorded(configDir, projects, launchDir, id, "")
+	verdict := judgeClaudeRecorded(configDir, projects, launchDir, id, "", i.claudeHookObservedAt(id))
 	if !complete && verdict == claudeRecordedStale {
 		// A listing that missed a spelling can hide a newer copy of the id
 		// itself, so a newer conversation it found is no evidence the session
@@ -252,6 +257,16 @@ func (i *Instance) judgeRecordedClaude(program, workDir, id string) (recordedCla
 		log.ErrorLog.Printf("session %q: recorded claude conversation %s: verdict %d maps to no launch; resuming it", i.Title, id, verdict)
 	}
 	return launch, len(projects)
+}
+
+// claudeHookObservedAt is when Claude reported the pane on id, if the tab's
+// record is that report (#8670), and the zero time otherwise.
+func (i *Instance) claudeHookObservedAt(id string) time.Time {
+	conv := i.AgentConversation()
+	if conv.CaptureKind != ConversationCaptureClaudeHook || !strings.EqualFold(conv.ID, id) {
+		return time.Time{}
+	}
+	return conv.CapturedAt
 }
 
 // recordedClaudeLaunchFor maps each judgeClaudeRecorded verdict to the launch

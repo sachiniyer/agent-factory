@@ -190,3 +190,47 @@ func TestClaudeProgramWithoutConversationSelector(t *testing.T) {
 		require.Equal(t, want, tmux.ClaudeProgramWithoutConversationSelector(program), program)
 	}
 }
+
+// A /resume back to an older conversation in an af-owned worktree: the one the
+// pane left has the newer transcript, but it was last written before Claude
+// reported the move, so it is no evidence the pane moved on again. The restore
+// resumes what the hook reported, not a fresh start; a write after the report
+// still counts.
+func TestClaudeHookResumeOfAnOlderConversationSurvivesTheRestoreGuard(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		laterWrite bool
+	}{
+		{name: "the left conversation was last written before the report"},
+		{name: "control: a conversation written after the report still counts", laterWrite: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			configDir := t.TempDir()
+			t.Setenv("CLAUDE_CONFIG_DIR", configDir)
+			workDir, project, _ := claudeRestoreWorktree(t)
+			past := time.Now().Add(-time.Hour)
+			setModTime(t, writeCarryFile(t, configDir, project+"/"+hookOldID+".jsonl", claudeRecordLine(t, workDir)), past)
+			setModTime(t, writeCarryFile(t, configDir, project+"/"+hookNewID+".jsonl", claudeRecordLine(t, workDir)), past.Add(time.Minute))
+			reportedAt := past.Add(2 * time.Minute)
+			if tc.laterWrite {
+				setModTime(t, writeCarryFile(t, configDir, project+"/"+hookNewerID+".jsonl", claudeRecordLine(t, workDir)), past.Add(3*time.Minute))
+			}
+			inst := claudeRestoreInstance(t, workDir, hookNewID)
+			inst.Tabs[0].tmux = tmux.NewTmuxSessionFromSanitizedNameWithDeps(hookAgentTmux, "claude", nil, nil)
+			t.Cleanup(SetClaudeHookPaneGenerationForTest(hookGeneration))
+
+			recorded, err := inst.FollowClaudeConversationNow(hookReport(hookOldID, "resume", reportedAt))
+			require.NoError(t, err)
+			require.True(t, recorded)
+
+			rewritten, ok, decline := prepareExactResumeConversation(inst, "claude")
+			if tc.laterWrite {
+				require.False(t, ok, "a conversation written after the report is still a move")
+				require.NotEmpty(t, decline.reason)
+				return
+			}
+			require.True(t, ok, "%+v", decline)
+			require.Equal(t, "claude --resume "+hookOldID, rewritten)
+		})
+	}
+}

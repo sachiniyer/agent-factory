@@ -1,6 +1,7 @@
 package api
 
 import (
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -81,10 +82,27 @@ func TestClaudeSessionStartStopsAtADaemonWithoutTheRoute(t *testing.T) {
 	require.Len(t, *sent, 1)
 }
 
-func TestClaudeSessionStartGivesUpAtTheDeadline(t *testing.T) {
+// An unreachable daemon is given a minute; a busy one keeps the hook asking
+// past that, up to its own longer bound.
+func TestClaudeSessionStartGivesABusyDaemonALongerBudget(t *testing.T) {
 	sent := stubClaudeSessionStart(t, func(int) (daemon.FollowClaudeConversationResponse, error) {
-		return daemon.FollowClaudeConversationResponse{Retry: true}, nil
+		return daemon.FollowClaudeConversationResponse{}, errors.New("dial: connection refused")
 	})
 	reportClaudeSessionStart(strings.NewReader(hookInput), time.Now().Add(-claudeSessionStartDeadline))
-	require.Len(t, *sent, 1)
+	require.Len(t, *sent, 1, "an unreachable daemon past its minute: one try")
+
+	sent = stubClaudeSessionStart(t, func(n int) (daemon.FollowClaudeConversationResponse, error) {
+		if n < 4 {
+			return daemon.FollowClaudeConversationResponse{Retry: true}, nil
+		}
+		return daemon.FollowClaudeConversationResponse{Recorded: true}, nil
+	})
+	reportClaudeSessionStart(strings.NewReader(hookInput), time.Now().Add(-2*claudeSessionStartDeadline))
+	require.Len(t, *sent, 4, "a busy daemon past the unreachable minute is still asked again")
+
+	sent = stubClaudeSessionStart(t, func(int) (daemon.FollowClaudeConversationResponse, error) {
+		return daemon.FollowClaudeConversationResponse{Retry: true}, nil
+	})
+	reportClaudeSessionStart(strings.NewReader(hookInput), time.Now().Add(-claudeSessionStartBusyDeadline))
+	require.Len(t, *sent, 1, "the busy budget is bounded too")
 }

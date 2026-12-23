@@ -810,12 +810,9 @@ var internalHTTPRoutes = []HTTPRoute{
 	// to the sandbox scope, and its handler answers only the caller's own session,
 	// only over the dedicated sandbox endpoint, and only for that session's own
 	// origin (push_credential.go).
-	// af's SessionStart hook in a Claude session's agent tab reports the
-	// conversation Claude is on, so the record follows a /clear or /resume
-	// (#8670). Internal: af's own hook is the only caller, so it is no public
-	// contract. Admitted to the sandbox scope under parity: a sandbox's hook reports for its own
-	// bound session only, and the daemon forwards it to that sandbox's
-	// agent-server, which owns the pane.
+	// af's Claude SessionStart hook reports the conversation the agent tab is
+	// on (#8670); internal, as af's own hook is the only caller. A sandbox
+	// reports for its own session, forwarded to the agent-server owning the pane.
 	{
 		Method:         http.MethodPost,
 		sandboxAllowed: true,
