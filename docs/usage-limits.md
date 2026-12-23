@@ -839,8 +839,13 @@ shows a `[limit]` badge, and — when the banner carried a parseable reset time 
 `devin`, which carries none) — when the limit resets:
 
 ```
-▸ fix-auth-bug   [limit] resets 2:00 PM
+▸ [limit] resets 2pm fix-auth-bug ◆
 ```
+
+The session's name always keeps its share of the row. On a narrow sidebar the
+reset time gives way first, then the `[limit]` word, so two limited sessions
+still read as two different names. The `◆` glyph marks the row either way, and a
+wider terminal shows the reset time again.
 
 `[limit]` means "parked at a usage-limit wall", distinct from working, idle
 (ready), or dead. The badge clears automatically once the session resumes work
@@ -1210,8 +1215,17 @@ mode = "shadow"
   snapshot — no extra pane reads — the durable wall ledger, the bounded usage
   indexer, and the registered-account drift check. A candidate whose
   `config.toml` runtime settings (`model`, `model_reasoning_effort`,
-  `approval_policy`, `sandbox_mode`) differ from the session's home is
-  reported `config-drift` and skipped; one af cannot verify is skipped too.
+  `approval_policy`, `sandbox_mode`, `sandbox_workspace_write`,
+  `mcp_servers`) differ from the session's home is reported `config-drift`
+  and skipped; one af cannot verify is skipped too. When both homes leave
+  `approval_policy` or `sandbox_mode` unset, Codex derives it from project
+  trust, so their `[projects]` trust rows must match as well; if they
+  differ, the candidate can't be verified and is skipped. A session whose
+  launch command sets both itself (`--dangerously-bypass-approvals-and-sandbox`,
+  or `-s`/`--sandbox` with `-a`/`--ask-for-approval`) skips the trust
+  compare. A selected profile that sets `mcp_servers` or
+  `sandbox_workspace_write` can't be verified either. Values are
+  compared as digests and never logged, since `mcp_servers` can hold tokens.
 - **A Claude wall is confirmed by Claude's own refusal record.** Claude
   writes no usage reading, so with `confirm_wall = true` a banner alone
   never confirms its wall. When a Claude session is parked or showing a

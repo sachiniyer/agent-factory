@@ -208,8 +208,10 @@ var sensitiveJSONKeys = map[string]bool{
 	//     path marks it, so the field drops wholesale here.
 	//   - account_refresh names the account and can quote a credential path or
 	//     the token endpoint's error text (#8340); the typed path marks it.
+	//   - setup_running quotes a running setup entry's output (#5571 W2.6);
+	//     the typed path marks each line, so the object drops wholesale here.
 	"alternate_path": true, "archive_warning": true, "agent_config_skipped": true, "setup_hook_failed": true, "account_refresh": true,
-	"name": true, "account": true, "account_scope": true, "program": true, "runtime_program": true, "error": true,
+	"setup_running": true, "name": true, "account": true, "account_scope": true, "program": true, "runtime_program": true, "error": true,
 	// The usage-limit swap's account labels (#3127), mirrored here for the reason
 	// every entry above is: a record the typed decode REJECTS must never be less
 	// private than one it accepts. "account" already covers the label nested in

@@ -172,6 +172,10 @@ type statusMonitor struct {
 	// (generationProbeInterval). Zero means never, so a freshly bound monitor
 	// always probes on its first poll. Guarded by monitorMu.
 	lastGenerationProbe time.Time
+	// captureProvedLive records that the latest status-poll capture proved
+	// this session live (captureObservedPane, #6976); every poll clears it
+	// before capturing. Guarded by monitorMu.
+	captureProvedLive bool
 	// resizeEpoch counts daemon-driven window-size changes applied through
 	// ResizeWindow — stamped only when the apply actually changed the pane's
 	// dimensions, because a same-size resize reflows nothing and must not

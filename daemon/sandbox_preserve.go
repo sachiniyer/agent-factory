@@ -87,7 +87,8 @@ func reapRefusalSuggestionFor(repoID string, instance *session.Instance) string 
 	if err := requireDurableSandboxBranch(repoID, instance); err != nil {
 		return err.Error()
 	}
-	return forceReapSuggestionFor(instance)
+	return forceReapSuggestionFor(instance) + " replaces the sandbox without pushing it, which deletes its workspace on the host " +
+		"and discards everything there that is not on origin: uncommitted and untracked files, and commits that were never pushed"
 }
 
 // preserveSandboxBeforeReap runs the push that makes a reachable sandbox's work

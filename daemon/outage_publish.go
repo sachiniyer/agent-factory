@@ -30,6 +30,12 @@ func (m *Manager) refreshInstanceStatusPublishingOutage(repoID string, instance 
 	// this is where its reachability is already being probed (#5955, #5957).
 	instance.ReconcileAgentTabID()
 	tabsChanged := instance.ReconcileOffBoxTabs()
+	// The sandbox's post_worktree_commands are followed off the poll; their
+	// projection and failure notes publish here (#5571 W2.6).
+	var setupChanged, setupPersist bool
+	if instance.GetInFlightOp() == session.OpNone {
+		setupChanged, setupPersist = instance.TakeSetupRunningChange()
+	}
 	after := instance.UnreachableSnapshot()
 	// A confirmed outage, or the answer that ended one, is mailed to report_to
 	// and its mark persisted below (#8672).
@@ -37,7 +43,7 @@ func (m *Manager) refreshInstanceStatusPublishingOutage(repoID string, instance 
 	if notice != nil {
 		m.mailOutageNotice(repoID, instance, *notice)
 	}
-	if (unreachableDataEqual(before, after) && !tabsChanged && notice == nil) || instance.GetInFlightOp() != session.OpNone {
+	if (unreachableDataEqual(before, after) && !tabsChanged && !setupChanged && notice == nil) || instance.GetInFlightOp() != session.OpNone {
 		return
 	}
 	repoStartLock := m.startLockForRepo(repoID)
@@ -69,7 +75,7 @@ func (m *Manager) refreshInstanceStatusPublishingOutage(repoID string, instance 
 		rowLock.Unlock()
 		return
 	}
-	if tabsChanged || notice != nil {
+	if tabsChanged || setupPersist || notice != nil {
 		// A reconciled tab change (an adopted create, a retired close, a recorded
 		// exit) has no other writer: persist it with the publish so a stable
 		// session neither shows stale tabs to event-driven clients nor loses the

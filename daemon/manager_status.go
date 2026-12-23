@@ -527,7 +527,14 @@ func (m *Manager) refreshInstanceStatus(repoID string, instance *session.Instanc
 		// intent on record, so the session vanished out from under a live
 		// record — an outage/reboot casualty that is recovery-eligible, not a
 		// corpse the user wanted gone.
-		switch probe := probeLiveness(instance, as); probe {
+		//
+		// A local capture that itself proved the session live already
+		// answered what that probe asks, so it is not forked again (#6976).
+		probe := probeAlive
+		if !obs.AliveByCapture || isRemoteWorkspace(instance) {
+			probe = probeLiveness(instance, as)
+		}
+		switch probe {
 		case probeAbsent, probeAnsweredDead:
 			// AUTHORITATIVE: the agent-server (or local tmux) was asked and
 			// reports the agent gone. No debounce — the evidence is present and

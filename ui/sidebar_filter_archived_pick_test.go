@@ -216,3 +216,45 @@ func TestRailFilterKeepsArchivedPinAcrossUnrelatedStateChange(t *testing.T) {
 		"the pinned archived row survives a change to a different state")
 	assert.Same(t, putAway, s.GetSelectedInstance(), "the cursor stays on the pinned row")
 }
+
+// TestRailFilterKeepsArchivedPinWhenStaleBindingStateHidden is #8580, taken
+// from PR #8593: the store binding still names the prior LIVE row
+// (pushSelection never binds an archived row), so the re-home must decide on
+// the row the cursor rests on, not the stale binding. Switching off the state
+// that stale binding carries — not the pin's own — must keep the pin and the
+// cursor on the picked archived row, and the binding's row must leave the rail
+// (the header counts it) while the binding itself stays for the workspace.
+func TestRailFilterKeepsArchivedPinWhenStaleBindingStateHidden(t *testing.T) {
+	s := newFilterSidebar(t)
+	s.SetRailStatesShown(onlyHide(tree.RailStateArchived))
+	require.Equal(t, []string{"busy", "idle-one", "idle-two"}, railRowTitles(s),
+		"precondition: Archived off hides the archived row")
+
+	putAway := findInstanceByTitle(s, t, "put-away")
+	busy := findInstanceByTitle(s, t, "busy")
+	require.Same(t, busy, s.proj.GetSelectedInstance(),
+		"precondition: the store binding names the prior live selection (Running/Working)")
+
+	s.SelectInstance(putAway)
+	require.Same(t, putAway, s.GetSelectedInstance(), "the pick landed on the hidden archived row")
+	require.Contains(t, railRowTitles(s), "put-away", "the pinned row stays on the rail")
+
+	s.SetRailStatesShown(onlyHide(tree.RailStateArchived, tree.RailStateWorking))
+
+	assert.Contains(t, railRowTitles(s), "put-away",
+		"the pinned archived row survives a change to the stale binding's state")
+	assert.Same(t, putAway, s.GetSelectedInstance(), "the cursor stays on the pinned row")
+	assert.NotContains(t, railRowTitles(s), "busy",
+		"the stale store binding's row leaves the rail once its state is switched off")
+	assert.Same(t, busy, s.proj.GetSelectedInstance(),
+		"the store binding keeps the prior live row for the workspace panes")
+
+	// Syncs and a cursor move off the pin do not bring the row back; picking
+	// it again does.
+	s.syncFromStore()
+	assert.NotContains(t, railRowTitles(s), "busy", "a sync does not re-exempt the released binding")
+	s.SelectInstance(busy)
+	s.syncFromStore()
+	assert.Same(t, busy, s.GetSelectedInstance(), "picking the released row lands on it")
+	assert.Contains(t, railRowTitles(s), "busy", "a picked row is exempt again")
+}

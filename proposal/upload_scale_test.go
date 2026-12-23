@@ -74,7 +74,7 @@ func TestUploadAtProposalScale(t *testing.T) {
 		return strings.Join(ls, "")
 	}
 
-	results := make([]*UploadCheckpoint, sessions)
+	results := make([]*Checkpoint, sessions)
 	var wg sync.WaitGroup
 	for i := range ids {
 		wg.Add(1)

@@ -3439,9 +3439,15 @@ running, only af's connection to it is broken, so af re-dials it and starts
 nothing beside it. If ssh does not answer or the check is not conclusive, the
 restore is refused and says why.
 
---force-reap replaces the sandbox anyway, skipping the relaunch and the push.
-It discards whatever that sandbox has not pushed, so it is for a sandbox you
-know is expendable. It applies to this one session and this one command; there
+An ssh or sandbox session whose host did not answer when the daemon started is
+reconnected to the workspace it already has, never replaced; while that host
+still does not answer, the restore refuses and the session stays as it was.
+
+--force-reap replaces the sandbox anyway, skipping the reconnect, the relaunch
+and the push. It deletes the session's workspace on its host, discarding
+everything there that is not on origin: uncommitted and untracked files, and
+commits that were never pushed. So it is for a sandbox you know is expendable.
+It applies to this one session and this one command; there
 is no global equivalent.
 
 ```
@@ -3452,7 +3458,7 @@ af sessions restore <title> [flags]
 
 | Flag | Type | Description |
 |------|------|-------------|
-| `--force-reap` |  | replace a reachable sandbox WITHOUT pushing its work first (discards anything it has not pushed) |
+| `--force-reap` |  | replace the sandbox without reconnecting to it or pushing its work first (deletes its workspace: uncommitted files and unpushed commits are lost) |
 
 **Global flags**
 
@@ -4012,9 +4018,10 @@ Idle does not mean the work is complete.
 Polls the daemon's snapshot (the same read path as 'af sessions get') every
 --interval (default 2s). Exits non-zero if the session reaches a terminal state
 it can't leave on its own (lost, dead, or archived), if it disappears (killed),
-if af has confirmed it unreachable (its unreachable_confirmed_at is set: its
-agent-server stopped answering past the daemon's retries, so it cannot report
-idle until it answers again), or if --timeout elapses first (default 30m). A session that is still working, a
+if af has confirmed it unreachable (it carries unreachable.since and an
+unreachable_confirmed_at no earlier than that: its agent-server stopped
+answering past the daemon's retries, so it cannot report idle until it answers
+again; a lost, dead or archived row reports that state instead), or if --timeout elapses first (default 30m). A session that is still working, a
 usage-limit block that auto-resumes, or a create/archive/restore in progress all
 keep the watch waiting.
 
@@ -4031,7 +4038,9 @@ archived sessions, which are inert by construction and cannot change on their ow
 
 Each reported session carries a reason a driver can act on: idle, usage-limited
 (af resumes it automatically — do not prompt it), lost, dead, archived, killed,
-gone, or unknown. "idle" covers both "finished its work" and "waiting on input":
+gone, unreachable (af confirmed an outage, on the same condition that ends the
+single-title form; reported again only after the session answers and stops
+anew), or unknown. "idle" covers both "finished its work" and "waiting on input":
 af records both as the same state and does not distinguish them, so neither does
 this. A session af cannot classify reports "unknown" and is never reported as
 idle, because an idle report tells a driver to act.

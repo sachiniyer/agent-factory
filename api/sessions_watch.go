@@ -65,6 +65,27 @@ type watchDeps struct {
 	sleep    func(time.Duration)
 }
 
+// unreachableDetail reports a confirmed outage (#8672), which stops both forms
+// of the watch: no answer can come until the agent-server answers again, and
+// its last-known status cannot be confirmed. A blip the daemon has not
+// confirmed keeps waiting, and so does one beside a confirmation older than its
+// own Since: that mark outlived a plain clear of an earlier flag (it is kept
+// for the end-of-outage mail), and ConfirmUnreachable moves it once this flag
+// is confirmed. A Lost, Dead or Archived row reports that verdict instead: it
+// is af's own finding, not a stale observation.
+func unreachableDetail(d session.InstanceData) (string, bool) {
+	u := d.Unreachable
+	if u == nil || d.UnreachableConfirmedAt.IsZero() || d.UnreachableConfirmedAt.Before(u.Since) {
+		return "", false
+	}
+	switch d.Liveness {
+	case session.LiveLost, session.LiveDead, session.LiveArchived:
+		return "", false
+	}
+	return fmt.Sprintf("its agent-server has not answered since %s (%s); its last-known status, %s, cannot be confirmed",
+		u.Since.UTC().Format(time.RFC3339), u.Error, session.LivenessName(d.Liveness)), true
+}
+
 // watchForReady polls until the session reaches a ready-for-review state,
 // reaches a terminal state, disappears, or the timeout elapses. On success it
 // returns the final snapshot and a nil error; every other outcome returns a
@@ -87,12 +108,8 @@ func watchForReady(d watchDeps, title string) (*session.InstanceData, error) {
 		}
 		seen = true
 
-		// A confirmed outage (#8672) stops the watch: no answer can come until the
-		// agent-server answers again, and its last-known status cannot be
-		// confirmed. A blip the daemon has not confirmed keeps waiting.
-		if u := data.Unreachable; u != nil && !data.UnreachableConfirmedAt.IsZero() {
-			return data, fmt.Errorf("session %q is unreachable: its agent-server has not answered since %s (%s); its last-known status, %s, cannot be confirmed",
-				title, u.Since.UTC().Format(time.RFC3339), u.Error, session.LivenessName(data.Liveness))
+		if detail, ok := unreachableDetail(*data); ok {
+			return data, fmt.Errorf("session %q is unreachable: %s", title, detail)
 		}
 
 		outcome, reason := classifyWatch(data)
@@ -271,9 +288,10 @@ Idle does not mean the work is complete.
 Polls the daemon's snapshot (the same read path as 'af sessions get') every
 --interval (default 2s). Exits non-zero if the session reaches a terminal state
 it can't leave on its own (lost, dead, or archived), if it disappears (killed),
-if af has confirmed it unreachable (its unreachable_confirmed_at is set: its
-agent-server stopped answering past the daemon's retries, so it cannot report
-idle until it answers again), or if --timeout elapses first (default 30m). A session that is still working, a
+if af has confirmed it unreachable (it carries unreachable.since and an
+unreachable_confirmed_at no earlier than that: its agent-server stopped
+answering past the daemon's retries, so it cannot report idle until it answers
+again; a lost, dead or archived row reports that state instead), or if --timeout elapses first (default 30m). A session that is still working, a
 usage-limit block that auto-resumes, or a create/archive/restore in progress all
 keep the watch waiting.
 
@@ -290,7 +308,9 @@ archived sessions, which are inert by construction and cannot change on their ow
 
 Each reported session carries a reason a driver can act on: idle, usage-limited
 (af resumes it automatically — do not prompt it), lost, dead, archived, killed,
-gone, or unknown. "idle" covers both "finished its work" and "waiting on input":
+gone, unreachable (af confirmed an outage, on the same condition that ends the
+single-title form; reported again only after the session answers and stops
+anew), or unknown. "idle" covers both "finished its work" and "waiting on input":
 af records both as the same state and does not distinguish them, so neither does
 this. A session af cannot classify reports "unknown" and is never reported as
 idle, because an idle report tells a driver to act.`,

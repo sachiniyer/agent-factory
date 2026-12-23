@@ -291,6 +291,9 @@ func skipCodexConfigOptions(tokens []string, i int) int {
 
 // TmuxSession represents a managed tmux session
 type TmuxSession struct {
+	// home caches the #8109 home verdict per tmux session incarnation.
+	home homeVerdict
+
 	// closeReapDone is a test seam, set before Close and never mutated during
 	// teardown. It runs after the asynchronous reap, including all its logs.
 	closeReapDone func()
