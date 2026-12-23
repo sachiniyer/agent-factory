@@ -321,6 +321,14 @@ func (r *redactor) noteSession(d *session.InstanceData) {
 	// sessions carry one token (#3588).
 	r.noteRepoRoot(d.Worktree.RepoPath)
 	r.noteWorktreeRoot(d.Worktree.WorktreePath)
+	// The session's project path, for a record that names its repository. It
+	// is usually RepoPath, already registered; for a bare repository's
+	// linked-worktree project it is the checkout, a different directory that
+	// every log line naming the project prints (#6976). A record with no
+	// repository keeps the unknown-path policy for its path.
+	if d.Worktree.RepoPath != "" {
+		r.noteRepoRoot(d.Path)
+	}
 	for _, tab := range d.Tabs {
 		r.noteTmuxName(tab.TmuxName)
 		r.noteTmuxName(tab.SandboxTmux)
