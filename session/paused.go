@@ -887,12 +887,7 @@ func (i *Instance) rebindHookTransport(persist func(*Instance) error) error {
 	i.materializeRestorableTabs()
 	i.mu.Lock()
 	i.started = true
-	if len(i.Tabs) == 0 {
-		i.Tabs = []*Tab{newRemoteAgentTab()}
-		if i.reportedConversation.HasID() && i.setAgentConversationLocked(i.reportedConversation) {
-			i.conversationUnpersisted = true
-		}
-	}
+	i.seedRemoteAgentTabLocked()
 	i.appendPendingMetadataTabsLocked()
 	i.liveness = LiveRunning
 	i.touchLocked()
