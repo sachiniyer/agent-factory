@@ -16,7 +16,7 @@ func newManagerWebNotifier(m *Manager) *webNotifier {
 	n.lookup = m.webNotifyLookup
 	n.badge = m.webNotifyBadge
 	n.sender = func() (webNotifySender, error) {
-		keys, err := n.store.keys()
+		keys, err := n.keys()
 		if err != nil {
 			return nil, err
 		}
@@ -80,22 +80,14 @@ func startWebNotifyLoop(m *Manager, stop <-chan struct{}, wg *sync.WaitGroup) {
 	if n == nil {
 		return
 	}
-	var devices int
-	err := n.store.locked(func(st *webNotifyState) (bool, error) {
-		devices = len(st.Devices)
-		n.mu.Lock()
-		for id, rec := range st.Notified {
-			n.notified[id] = rec
-		}
-		n.mu.Unlock()
-		return false, nil
-	})
-	if err != nil {
-		log.WarningLog.Printf("web notifications: %v; none will be sent", err)
-		return
-	}
-	n.setActive(devices)
-	if devices > 0 {
+	n.mu.Lock()
+	n.stop = stop
+	n.mu.Unlock()
+	// Started whatever load says: a subscribe after the file is repaired loads
+	// it again and turns this on, with no restart.
+	if devices, err := n.load(); err != nil {
+		log.WarningLog.Printf("%v", err)
+	} else if devices > 0 {
 		n.sweep(m.webNotifyInstances())
 	}
 	wg.Add(1)
@@ -103,6 +95,43 @@ func startWebNotifyLoop(m *Manager, stop <-chan struct{}, wg *sync.WaitGroup) {
 		defer wg.Done()
 		n.run(stop)
 	}()
+}
+
+// load reads the record and the device count into memory once. Until it has
+// succeeded the notifier stays off; subscribe retries it.
+func (n *webNotifier) load() (int, error) {
+	var devices int
+	err := n.store.lockedThen(func(st *webNotifyState) (bool, error) {
+		devices = len(st.Devices)
+		n.mu.Lock()
+		for id, rec := range st.Notified {
+			if _, newer := n.notified[id]; !newer {
+				n.notified[id] = rec // what this run already decided wins
+			}
+		}
+		n.loaded = true
+		n.mu.Unlock()
+		return false, nil
+	}, func(st *webNotifyState) { n.setActive(len(st.Devices)) })
+	if err != nil {
+		return 0, err
+	}
+	return devices, nil
+}
+
+// keys is the store's key pair; a replaced key turns the notifier off with
+// the devices it dropped.
+func (n *webNotifier) keys() (*webpush.Keys, error) {
+	// The device count is mirrored under the store's lock, like every writer
+	// of it, so a concurrent subscribe cannot be overtaken.
+	keys, dropped, err := n.store.keys(func(st *webNotifyState) { n.setActive(len(st.Devices)) })
+	if err != nil {
+		return nil, err
+	}
+	if dropped {
+		log.WarningLog.Printf("web notifications: the stored key could not be read; made a new one and turned notifications off for every device, which must turn them on again")
+	}
+	return keys, nil
 }
 
 // sweep observes every row and prunes record entries for sessions that no

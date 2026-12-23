@@ -1044,15 +1044,25 @@ elsewhere cannot lower the badge on its own: it is corrected when the app is
 opened or becomes visible, and with the next notification.
 
 **Sending.** A worker sends, never the request that raised it, the poll loop
-or anything holding a lock: a 10 s timeout, at most two retries honouring
-`Retry-After`, and a device the push service reports gone (404/410) is
-removed. The endpoint comes from the client, so the daemon only calls an
-`https` URL, follows no redirect, uses no proxy, and refuses at dial time —
-after DNS — a loopback, private, link-local, CGNAT or tailnet address,
-including an IPv6 form that embeds one (mapped, NAT64, 6to4).
+or anything holding a lock. Each device is sent to on its own, so one whose
+push service is unreachable delays neither the others nor the next request:
+a 10 s timeout, at most two retries honouring `Retry-After` and only while a
+request in the notification is still open, and a device the push service
+reports gone (404/410) is removed. A send in flight ends when the daemon
+stops. The endpoint comes from the client, so the daemon only calls an
+`https` URL, follows no redirect, uses no proxy, and judges the address it
+dials, after DNS: an IPv4 address must not be loopback, private,
+link-local, CGNAT or the tailnet's; an IPv6 address must be global unicast
+(`2000::/3`, less Teredo and documentation ranges), and a form that carries an
+IPv4 address (mapped, NAT64 `64:ff9b::/96`, 6to4) is judged by that address.
+The token's `aud` is the endpoint's exact origin.
 
 **State.** `<AF home>/web-notifications.json`, mode 0600: the VAPID private
-key, the devices and the record. The key, endpoints and device keys are
+key, the devices and the record. If the file cannot be read, notifications
+stay off and the log and the routes name the file; turning notifications on
+after repairing or removing it works without a restart. If the stored key
+cannot be read, a new one is made and every device must turn notifications
+on again. The key, endpoints and device keys are
 secrets. Logs name a device only by a short hash, errors never quote an
 endpoint, and `af bug-report` does not collect the file.
 

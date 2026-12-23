@@ -18,15 +18,16 @@ import (
 // starts to need the user. observe sees every published row; the worker
 // coalesces, rechecks, records and sends, off every lock and the poll loop.
 var (
-	webNotifyWindow    = 3 * time.Second  // requests this close become one notification
-	webNotifyQuiet     = time.Minute      // one notification per session per this long
-	webNotifyTTL       = 4 * time.Hour    // how long a push service keeps an undelivered one
-	webNotifyRetryCap  = 60 * time.Second // the longest Retry-After honoured
-	webNotifyRetries   = 2                // attempts after the first, per device
-	webNotifyBackoff   = 2 * time.Second  // the wait before a retry with no Retry-After
-	webNotifyMaxQueued = 256              // sessions waiting for the window at once
-	webNotifyTitleMax  = 80               // runes
-	webNotifyBodyMax   = 240              // runes
+	webNotifyWindow      = 3 * time.Second  // requests this close become one notification
+	webNotifyQuiet       = time.Minute      // one notification per session per this long
+	webNotifyTTL         = 4 * time.Hour    // how long a push service keeps an undelivered one
+	webNotifyRetryCap    = 60 * time.Second // the longest Retry-After honoured
+	webNotifyRetries     = 2                // attempts after the first, per device
+	webNotifyBackoff     = 2 * time.Second  // the wait before a retry with no Retry-After
+	webNotifyMaxInFlight = 64               // delivery goroutines at once
+	webNotifyMaxQueued   = 256              // sessions waiting for the window at once
+	webNotifyTitleMax    = 80               // runes
+	webNotifyBodyMax     = 240              // runes
 )
 
 // webNotifySender delivers one payload to one device. Production is a
@@ -53,11 +54,15 @@ type webNotifier struct {
 
 	mu       sync.Mutex
 	active   bool                   // a device has opted in
+	loaded   bool                   // the persisted record is in memory
 	notified map[string]webNotified // mirror of the persisted record
 	pending  map[string]webNotified // requests waiting for the window
 	lastSent map[string]time.Time   // per-session quiet period
 	pruned   map[string]bool        // record entries to drop at the next write
 	wake     chan struct{}
+	sends    sync.WaitGroup // delivery goroutines, joined by run at shutdown
+	inFlight int
+	stop     <-chan struct{} // the daemon's, once the worker starts
 	now      func() time.Time
 }
 
@@ -135,7 +140,9 @@ func (n *webNotifier) signal() {
 // setActive is called with the device count whenever it may have changed.
 func (n *webNotifier) setActive(devices int) {
 	n.mu.Lock()
-	n.active = devices > 0
+	// Never on before the record is loaded: observe would then judge requests
+	// against an empty record and announce ones already announced.
+	n.active = devices > 0 && n.loaded
 	if !n.active {
 		n.pending = map[string]webNotified{}
 	}
@@ -145,6 +152,7 @@ func (n *webNotifier) setActive(devices int) {
 // run is the worker: wait for a request, let the window gather others, then
 // flush. It exits when stop closes.
 func (n *webNotifier) run(stop <-chan struct{}) {
+	defer n.sends.Wait()       // every send's context ends with stop, so this is prompt
 	var later <-chan time.Time // a session's quiet period ending
 	for {
 		select {
@@ -179,7 +187,18 @@ func (n *webNotifier) flush(stop <-chan struct{}) time.Duration {
 	now := n.now()
 	n.mu.Lock()
 	var held time.Duration
+	// Taken requests are marked notified here, under the lock that takes them,
+	// so a republish or a clear observed while the record is being written is
+	// judged against the truth: a republish is not queued again, and a clear
+	// is not undone by a write that finishes after it. prev holds what to put
+	// back if the write fails.
 	take := map[string]webNotified{}
+	silent := map[string]webNotified{}
+	type before struct {
+		rec webNotified
+		had bool
+	}
+	prev := map[string]before{}
 	for id, req := range n.pending {
 		if last, ok := n.lastSent[id]; ok && !req.SetAt.IsZero() && now.Sub(last) < webNotifyQuiet {
 			if wait := webNotifyQuiet - now.Sub(last); held == 0 || wait < held {
@@ -187,31 +206,56 @@ func (n *webNotifier) flush(stop <-chan struct{}) time.Duration {
 			}
 			continue
 		}
-		take[id] = req
 		delete(n.pending, id)
+		if req.SetAt.IsZero() {
+			// A re-stamped automatic request: observe already moved the
+			// record; persist what it holds now, if anything.
+			if rec, ok := n.notified[id]; ok {
+				silent[id] = rec
+			}
+			continue
+		}
+		rec, had := n.notified[id]
+		prev[id] = before{rec, had}
+		n.notified[id] = req
+		take[id] = req
 	}
 	pruned := n.pruned
 	n.pruned = map[string]bool{}
 	n.mu.Unlock()
-	if len(take) == 0 && len(pruned) == 0 {
+	if len(take) == 0 && len(silent) == 0 && len(pruned) == 0 {
 		return held
+	}
+	// putBack undoes a mark that is still ours: an entry observe has since
+	// changed or removed belongs to observe.
+	putBack := func(id string) {
+		if cur, ok := n.notified[id]; !ok || !cur.SetAt.Equal(take[id].SetAt) || cur.Origin != take[id].Origin {
+			return
+		}
+		if p := prev[id]; p.had {
+			n.notified[id] = p.rec
+		} else {
+			delete(n.notified, id)
+		}
 	}
 
 	// Recheck: leave out what was answered or replaced within the window.
 	var items []webNotifyItem
-	silent := map[string]webNotified{}
+	var gone []string
 	for id, req := range take {
-		if req.SetAt.IsZero() {
-			if row, ok := n.lookup(id); ok && row.att != nil {
-				silent[id] = webNotified{SetAt: row.att.SetAt, Origin: row.att.Origin}
-			}
-			continue
-		}
 		row, ok := n.lookup(id)
 		if !ok || row.att == nil || !row.att.SetAt.Equal(req.SetAt) {
+			gone = append(gone, id)
 			continue
 		}
 		items = append(items, webNotifyItem{id: id, title: row.title, text: row.att.Reason, setAt: req.SetAt})
+	}
+	if len(gone) > 0 {
+		n.mu.Lock()
+		for _, id := range gone {
+			putBack(id)
+		}
+		n.mu.Unlock()
 	}
 
 	// Record before sending: a crash in between costs one notification, never
@@ -224,8 +268,8 @@ func (n *webNotifier) flush(stop <-chan struct{}) time.Duration {
 		for id := range pruned {
 			delete(st.Notified, id)
 		}
-		for id, req := range silent {
-			st.Notified[id] = req
+		for id, rec := range silent {
+			st.Notified[id] = rec
 		}
 		for _, it := range items {
 			st.Notified[it.id] = take[it.id]
@@ -233,16 +277,21 @@ func (n *webNotifier) flush(stop <-chan struct{}) time.Duration {
 		devices = append(devices, st.Devices...)
 		return len(pruned)+len(silent)+len(items) > 0, nil
 	})
+	n.mu.Lock()
 	if err != nil {
+		for _, it := range items {
+			putBack(it.id)
+		}
+		for id := range pruned {
+			if _, back := n.notified[id]; !back {
+				n.pruned[id] = true // retried with the next write
+			}
+		}
+		n.mu.Unlock()
 		log.WarningLog.Printf("web notifications: %v; %d request(s) not announced", err, len(items))
 		return held
 	}
-	n.mu.Lock()
-	for id, req := range silent {
-		n.notified[id] = req
-	}
 	for _, it := range items {
-		n.notified[it.id] = take[it.id]
 		n.lastSent[it.id] = now
 	}
 	n.mu.Unlock()
@@ -256,6 +305,18 @@ func (n *webNotifier) flush(stop <-chan struct{}) time.Duration {
 		return held
 	}
 	badge := n.badge()
+	// Requests still open, rechecked before any retry: a notification that
+	// arrives after the answer is worse than none.
+	stillOpen := func(of []webNotifyItem) func() bool {
+		return func() bool {
+			for _, it := range of {
+				if row, ok := n.lookup(it.id); ok && row.att != nil && row.att.SetAt.Equal(it.setAt) {
+					return true
+				}
+			}
+			return false
+		}
+	}
 	for _, dev := range devices {
 		// A request already open when this device opted in is not its news.
 		var mine []webNotifyItem
@@ -267,29 +328,78 @@ func (n *webNotifier) flush(stop <-chan struct{}) time.Duration {
 		if len(mine) == 0 {
 			continue
 		}
-		n.deliver(sender, dev, webNotifyPayloadFor(mine, badge), stop)
+		// Each device on its own goroutine: an unreachable one delays neither
+		// the others nor the next request. run joins them at shutdown.
+		if !n.startSend() {
+			log.WarningLog.Printf("web notifications: %d sends already in flight; %s is skipped this time", webNotifyMaxInFlight, dev.Label())
+			continue
+		}
+		go func(dev webNotifyDevice, payload []byte, open func() bool) {
+			defer n.sends.Done()
+			n.deliver(sender, dev, payload, stop, open)
+		}(dev, webNotifyPayloadFor(mine, badge), stillOpen(mine))
 	}
 	return held
 }
 
+// startSend reserves a slot for one delivery goroutine, or reports none free.
+func (n *webNotifier) startSend() bool {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.inFlight >= webNotifyMaxInFlight {
+		return false
+	}
+	n.inFlight++
+	n.sends.Add(1)
+	return true
+}
+
+func (n *webNotifier) endSend() {
+	n.mu.Lock()
+	n.inFlight--
+	n.mu.Unlock()
+}
+
 // deliver sends with the bounded retries, honouring Retry-After, and drops a
 // device the push service says is gone. It logs the device's label only.
-func (n *webNotifier) deliver(sender webNotifySender, dev webNotifyDevice, payload []byte, stop <-chan struct{}) webpush.Result {
-	return n.deliverTries(sender, dev, payload, stop, webNotifyRetries)
+func (n *webNotifier) deliver(sender webNotifySender, dev webNotifyDevice, payload []byte, stop <-chan struct{}, open func() bool) webpush.Result {
+	defer n.endSend()
+	return n.deliverTries(sender, dev, payload, stop, webNotifyRetries, open)
 }
 
 // deliverOnce is the test notification: one attempt, no retry.
-func (n *webNotifier) deliverOnce(sender webNotifySender, dev webNotifyDevice, payload []byte) webpush.Result {
-	return n.deliverTries(sender, dev, payload, nil, 0)
+func (n *webNotifier) deliverOnce(sender webNotifySender, dev webNotifyDevice, payload []byte, stop <-chan struct{}) webpush.Result {
+	return n.deliverTries(sender, dev, payload, stop, 0, nil)
 }
 
-func (n *webNotifier) deliverTries(sender webNotifySender, dev webNotifyDevice, payload []byte, stop <-chan struct{}, retries int) webpush.Result {
+// webNotifyStopContext is cancelled when stop closes, so a hung push service never
+// holds the daemon's shutdown.
+func webNotifyStopContext(stop <-chan struct{}) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(context.Background())
+	if stop != nil {
+		go func() {
+			select {
+			case <-stop:
+				cancel()
+			case <-ctx.Done():
+			}
+		}()
+	}
+	return ctx, cancel
+}
+
+func (n *webNotifier) deliverTries(sender webNotifySender, dev webNotifyDevice, payload []byte, stop <-chan struct{}, retries int, open func() bool) webpush.Result {
+	base, cancelBase := webNotifyStopContext(stop)
+	defer cancelBase()
 	var res webpush.Result
 	for attempt := 0; attempt <= retries; attempt++ {
-		ctx, cancel := context.WithTimeout(context.Background(), webpush.SendTimeout)
+		if attempt > 0 && open != nil && !open() {
+			return res // answered while we waited: say nothing
+		}
+		ctx, cancel := context.WithTimeout(base, webpush.SendTimeout)
 		res = sender.Send(ctx, dev.Subscription, payload, webNotifyTTL)
 		cancel()
-		if res.Err == nil || !res.Retry || attempt == retries {
+		if res.Err == nil || !res.Retry || attempt == retries || base.Err() != nil {
 			break
 		}
 		wait := res.RetryAfter
@@ -300,7 +410,7 @@ func (n *webNotifier) deliverTries(sender webNotifySender, dev webNotifyDevice, 
 			wait = webNotifyRetryCap
 		}
 		select {
-		case <-stop:
+		case <-base.Done():
 			return res
 		case <-time.After(wait):
 		}
@@ -316,8 +426,7 @@ func (n *webNotifier) deliverTries(sender webNotifySender, dev webNotifyDevice, 
 }
 
 func (n *webNotifier) removeDevice(endpoint string) {
-	var left int
-	_ = n.store.locked(func(st *webNotifyState) (bool, error) {
+	_ = n.store.lockedThen(func(st *webNotifyState) (bool, error) {
 		kept := st.Devices[:0]
 		for _, d := range st.Devices {
 			if d.Endpoint != endpoint {
@@ -326,10 +435,8 @@ func (n *webNotifier) removeDevice(endpoint string) {
 		}
 		changed := len(kept) != len(st.Devices)
 		st.Devices = kept
-		left = len(kept)
 		return changed, nil
-	})
-	n.setActive(left)
+	}, func(st *webNotifyState) { n.setActive(len(st.Devices)) })
 }
 
 // webNotifyPayload is what the service worker receives, decrypted. Session is
