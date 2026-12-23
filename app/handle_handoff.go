@@ -157,6 +157,7 @@ func (m *home) handleHandoff() (tea.Model, tea.Cmd) {
 		m.selectionOverlay = overlay.NewSelectionOverlay("Hand off to", nil)
 		m.state = stateSelectHandoffAgent
 		m.offerHandoffMove(moveTo)
+		m.handoffOpenedAt = m.selectionOverlay.GetSelectedIndex()
 		return m, nil
 	}
 
@@ -166,8 +167,9 @@ func (m *home) handleHandoff() (tea.Model, tea.Cmd) {
 		// A scoped session's rows are rebuilt wholesale from the daemon's
 		// account answer — a synchronous repo-config read here would block
 		// Update only to be discarded (#4430 review).
+		// handoffChoices stays empty: the placeholder is not a row enter can
+		// submit, and the move row waits for the rebuild.
 		choices = []string{"Loading accounts…"}
-		m.handoffChoices = []string{""} // the placeholder row, so a move row appended meanwhile keeps its index
 	} else {
 		// Unscoped sessions get an optimistic first frame from the local
 		// inspection-scope read — the same predicate the daemon's picker
@@ -185,6 +187,7 @@ func (m *home) handleHandoff() (tea.Model, tea.Cmd) {
 	}
 	m.handoffTarget = captureSessionActionTarget(selected, m.repoID)
 	m.selectionOverlay = overlay.NewSelectionOverlay("Hand off to", choices)
+	m.handoffOpenedAt = m.selectionOverlay.GetSelectedIndex()
 	m.state = stateSelectHandoffAgent
 	// A local row may move to a hook sandbox: the backend catalog says (#8656).
 	return m, m.loadHandoffAccounts(current, selected.GetRepoPath(), !selected.StreamsViaAgentServer())

@@ -35,14 +35,26 @@ func (m *home) handleHandoffAccountsLoaded(msg handoffAccountsLoadedMsg) (tea.Mo
 	if m.state != stateSelectHandoffAgent || m.handoffTarget != msg.target {
 		return m, nil
 	}
-	if msg.moveHook {
-		m.offerHandoffMove("hook") // a rebuild below carries it again
+	move := m.handoffMove
+	if move == "" && msg.moveHook {
+		move = "hook"
+	}
+	// A row the user picked while the answer was loading stays picked, when
+	// the rebuilt list still offers it.
+	picked, pickedAgent, pickedAccount := false, "", ""
+	if idx := m.selectionOverlay.GetSelectedIndex(); idx != m.handoffOpenedAt && idx >= 0 && idx < len(m.handoffChoices) {
+		picked, pickedAgent = true, m.handoffChoices[idx]
+		if idx < len(m.handoffAccounts) {
+			pickedAccount = m.handoffAccounts[idx]
+		}
 	}
 	selected := m.resolveSessionActionTarget(msg.target)
 	if selected == nil || selected.CurrentAgentName() != msg.agent {
 		return m, nil
 	}
 	if msg.err != nil {
+		// The first frame stays, and may still offer the move.
+		m.offerHandoffMove(move)
 		return m, m.handleNotice(fmt.Errorf("load handoff accounts: %w", msg.err))
 	}
 	current, _ := selected.AccountSelection()
@@ -165,7 +177,7 @@ func (m *home) handleHandoffAccountsLoaded(msg handoffAccountsLoadedMsg) (tea.Mo
 			warnings = append(warnings, warning)
 		}
 	}
-	if len(labels) == 0 && m.handoffMove == "" {
+	if len(labels) == 0 && move == "" {
 		m.selectionOverlay = nil
 		m.state = stateDefault
 		return m, m.handleNotice(fmt.Errorf("no registered target account is available to hand %q off to", selected.Title))
@@ -186,9 +198,16 @@ func (m *home) handleHandoffAccountsLoaded(msg handoffAccountsLoadedMsg) (tea.Mo
 	m.selectionOverlay = overlay.NewSelectionOverlay("Hand off to", labels)
 	m.selectionOverlay.SetWidth(64)
 	m.selectionOverlay.SetSelectedIndex(preselected)
-	if move := m.handoffMove; move != "" {
-		m.handoffMove = "" // the rebuilt list carries the move row again, at its end
-		m.offerHandoffMove(move)
+	m.handoffMove = "" // the rebuilt list carries the move row again, at its end
+	m.offerHandoffMove(move)
+	if picked {
+		for i, agent := range m.handoffChoices {
+			if agent == pickedAgent && (i >= len(accounts) || accounts[i] == pickedAccount) {
+				m.selectionOverlay.SetSelectedIndex(i)
+				break
+			}
+		}
 	}
+	m.handoffOpenedAt = m.selectionOverlay.GetSelectedIndex()
 	return m, nil
 }

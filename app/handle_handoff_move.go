@@ -46,6 +46,11 @@ func (m *home) offerHandoffMove(backend string) {
 	if backend == "" || m.selectionOverlay == nil || m.state != stateSelectHandoffAgent || m.handoffMove != "" {
 		return
 	}
+	// The row's index must name the same choice in the list and the picker; a
+	// picker that shows a placeholder its choices do not hold gets no row.
+	if m.selectionOverlay.Len() != len(m.handoffChoices) {
+		return
+	}
 	m.handoffMove = backend
 	m.handoffChoices = append(m.handoffChoices, handoffMoveChoice)
 	m.selectionOverlay.Append(moveCopy[backend].row)

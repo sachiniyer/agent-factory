@@ -89,13 +89,16 @@ swaps its tile and mark colors every second, so you can see it from another tab.
 When your system asks for reduced motion, neither the circle nor the favicon blinks,
 the circle has a ring around it, the working spinner does not turn, and the chip's bell is still.
 
-Once you answer a session's `af ask` question, its card goes away, and the
-answer joins a collapsed **Answered questions (N)** list in the same place,
-between the session header and its terminal. Open it to see each answered
-question, newest first: the question, the options you picked and any text you
-wrote, who answered, and when. The list shows the newest 50 and is absent
-while the session has none. Answered questions and their answers are kept
-forever. A session lists only the questions it asked, even after it is
+Once you answer a session's `af ask` question, its card goes away completely:
+nothing stays between the session header and its terminal. The answer is kept
+behind the **Answered questions (N)** button in the top bar, next to the
+microphone, shown only while the session has answered at least one question.
+Press it to open the list over the terminal: each answered question, newest
+first, with the question, the options you picked and any text you wrote, who
+answered, and when. The list shows the newest 50 and scrolls when it is long.
+Press the button again, press Esc, or select another session to close it; it
+never opens by itself and is closed again after a reload. Answered questions
+and their answers are kept forever. A session lists only the questions it asked, even after it is
 renamed, and never those of an earlier session with the same title. (A
 question asked before af recorded the asking session's id is matched by title,
 so it stays with the title through a rename.)
@@ -141,11 +144,23 @@ the top bar beside **Keys** on a desktop, and beside the attention chip in the
 phone's top row (hidden there while **Reconnecting…** shows, and on a phone
 screen without a terminal). Tap it, allow the microphone, and speak; it reads **Listening** until you
 tap it again, press Esc, switch session, tab or view, or open a dialog or the
-phone's session drawer: a microphone never stays on out of sight. The words land in the
-session's input through the same path as **Paste** and are never submitted:
-newlines and control characters become spaces, and you press Enter yourself. A
-tap to stop keeps the last word, which usually arrives just after the tap; Esc,
-a switch, a lost connection or a hidden page drop it. Esc while listening (on a
+phone's session drawer: a microphone never stays on out of sight. The words appear in the
+session's input while you speak, through the same path as **Paste**, and are never submitted:
+newlines and control characters become spaces, and you press Enter yourself.
+When the browser revises a word it has not settled yet, af backspaces over just
+the part that changed and types the new end, so the input ends up as exactly the
+final text. af only ever backspaces over words it typed itself and the browser
+has not settled: if you type, paste, click or press any key while you speak,
+what is already there stays as it is, nothing of it is deleted, and af carries
+on with the words that follow — after Enter, at the start of the new line.
+At that seam a word may be repeated or dropped when the browser revises it.
+Only input from this browser tab counts: keys typed into the same session from
+another client do not stop af correcting. Words with a letter or emoji made of
+several code points (Devanagari, a family or skin-tone emoji) appear once the
+browser settles them, as they did before. A tap to stop keeps the words already typed and still takes the
+browser's last correction, which usually arrives just after the tap; Esc, a
+switch, a lost connection or a hidden page keep the words already typed and
+change nothing more. Esc while listening (on a
 phone, the key bar's **Esc**) only stops listening and never reaches the agent.
 Dictating again right after a dictation, with no key in between, puts one space
 between the two. On a phone, starting leaves the on-screen keyboard down; the

@@ -27,6 +27,13 @@ func briefedManager(t *testing.T, title string, status session.Status, delivery 
 	return manager, repoID, inst
 }
 
+// briefTick is one poll tick as far as a brief is concerned: the status pass
+// that captures the pane, then the owed-brief pass, in poll_loop's order.
+func briefTick(m *Manager) {
+	m.RefreshStatuses()
+	m.deliverOwedProposalBriefs()
+}
+
 func lastPromptAttempt(t *testing.T, m *Manager, id string) time.Time {
 	t.Helper()
 	inst, _, _, _, _, err := m.resolveActionSession(id, "", "")
@@ -38,6 +45,9 @@ func lastPromptAttempt(t *testing.T, m *Manager, id string) time.Time {
 func TestProposalRoutes_DeliverRulesBriefsTheAgentOnce(t *testing.T) {
 	manager, _, inst := briefedManager(t, "briefed", session.Ready, session.PromptDelivered)
 	cs := &controlServer{manager: manager}
+	// A brief waits for this daemon's own capture of the pane (#6976).
+	manager.RefreshStatuses()
+	require.True(t, proposalBriefReady(inst), "anti-vacuous: the captured pane must read idle")
 
 	code, env := postProposalRoute(t, cs, "StartProposal", StartProposalRequest{SessionID: inst.ID, Slug: "auth", Docs: []string{"goals"}, DeliverRules: true})
 	require.Equal(t, http.StatusOK, code, env)
@@ -82,11 +92,33 @@ func TestProposalRoutes_DeliverRulesHoldsForAPaneInUse(t *testing.T) {
 		"the contract must not paste over the user's in-progress input")
 
 	manager.ResumeStatusPollFor(repoID, inst.Title, inst.ID, "tui")
-	manager.deliverOwedProposalBriefs()
+	// The first clear tick is one that also captures the pane (#6976).
+	briefTick(manager)
 	require.Eventually(t, func() bool {
 		return !lastPromptAttempt(t, manager, inst.ID).IsZero()
 	}, 5*time.Second, 10*time.Millisecond,
 		"the owed contract must land on the first clear tick")
+}
+
+// TestProposalRoutes_DeliverRulesBeforeTheFirstCaptureGoesOutNextTick (#6976):
+// an attach before this daemon has captured the pane holds the contract, with
+// the busy reply, and the next tick, which captures, delivers it.
+func TestProposalRoutes_DeliverRulesBeforeTheFirstCaptureGoesOutNextTick(t *testing.T) {
+	manager, _, inst := briefedManager(t, "uncaptured", session.Ready, session.PromptDelivered)
+	cs := &controlServer{manager: manager}
+
+	code, env := postProposalRoute(t, cs, "StartProposal", StartProposalRequest{SessionID: inst.ID, Slug: "auth", Docs: []string{"goals"}, DeliverRules: true})
+	require.Equal(t, http.StatusOK, code, env)
+	started := env["data"].(map[string]any)
+	require.Equal(t, "held", started["rules_delivery"], "no capture yet, so the contract is owed: %v", started)
+	require.Equal(t, "the agent is busy: the contract is owed and will be delivered once it is idle", started["rules_error"])
+	require.True(t, lastPromptAttempt(t, manager, inst.ID).IsZero(), "nothing is pasted before a capture")
+
+	briefTick(manager)
+	require.Eventually(t, func() bool {
+		return !lastPromptAttempt(t, manager, inst.ID).IsZero()
+	}, 5*time.Second, 10*time.Millisecond,
+		"the owed contract must go out on the next tick, which captures the pane")
 }
 
 func TestProposalRoutes_DeliverRulesDeadSessionSaysHeld(t *testing.T) {

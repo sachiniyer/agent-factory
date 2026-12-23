@@ -8031,6 +8031,17 @@ var Menu = [
   ["path", { d: "M4 19h16" }]
 ];
 
+// node_modules/lucide/dist/esm/icons/message-square-check.mjs
+var MessageSquareCheck = [
+  [
+    "path",
+    {
+      d: "M22 17a2 2 0 0 1-2 2H6.828a2 2 0 0 0-1.414.586l-2.202 2.202A.7.7 0 0 1 2 21.286V5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2z"
+    }
+  ],
+  ["path", { d: "m9 11 2 2 4-4" }]
+];
+
 // node_modules/lucide/dist/esm/icons/mic.mjs
 var Mic = [
   ["path", { d: "M12 19v3" }],
@@ -8162,6 +8173,7 @@ var ICONS = {
   "git-branch": GitBranch,
   link: Link,
   menu: Menu,
+  "message-check": MessageSquareCheck,
   mic: Mic,
   "octagon-x": OctagonX,
   panels: PanelsTopLeft,
@@ -8218,6 +8230,7 @@ var VOICE_NO_TERMINAL = "Voice input types into a terminal \u2014 select a sessi
 var VOICE_BLOCKED = "Microphone blocked \u2014 allow it for this site in the browser's settings, or tap the microphone again to dictate with the keyboard instead.";
 var VOICE_SILENT = "Voice input stopped answering";
 var VOICE_EMPTY = "Voice input ended without hearing anything";
+var EDIT_MS = 250;
 var FINISH_MS = 3e3;
 var SILENT_MS = 3e4;
 var EMPTY_END_MS = 2e3;
@@ -8243,6 +8256,69 @@ function voiceStopMessage(reason, soft) {
 function sanitiseSpeech(text) {
   return text.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, " ").replace(/\s+/g, " ").trim();
 }
+var segmenter;
+function graphemes(text) {
+  if (segmenter === void 0) {
+    const Segmenter = Intl.Segmenter;
+    segmenter = Segmenter ? new Segmenter(void 0, { granularity: "grapheme" }) : null;
+  }
+  return segmenter ? Array.from(segmenter.segment(text), (s) => s.segment) : Array.from(text);
+}
+function voiceEdit(typed, want) {
+  const a = graphemes(typed);
+  const b = graphemes(want);
+  let same = 0;
+  while (same < a.length && same < b.length && a[same] === b[same]) same += 1;
+  return { erase: a.length - same, insert: b.slice(same).join("") };
+}
+var UNSPACED = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Thai}\p{Script=Lao}\p{Script=Khmer}\p{Script=Myanmar}]/u;
+var wordSegmenter;
+function speechWords(text) {
+  const words = [];
+  for (const chunk of text.split(" ")) {
+    if (!chunk) continue;
+    let parts = [chunk];
+    if (UNSPACED.test(chunk)) {
+      if (wordSegmenter === void 0) {
+        const Segmenter = Intl.Segmenter;
+        wordSegmenter = Segmenter ? new Segmenter(void 0, { granularity: "word" }) : null;
+      }
+      parts = wordSegmenter ? Array.from(wordSegmenter.segment(chunk), (s) => s.segment) : Array.from(chunk);
+    }
+    parts.forEach((part, i) => words.push(i === 0 && words.length > 0 ? ` ${part}` : part));
+  }
+  return words;
+}
+function joinWords(words) {
+  return words.join("").replace(/^ /, "");
+}
+function runWords(results) {
+  const texts = [];
+  for (let i = 0; i < results.length; i++) {
+    const result = results[i];
+    const best = result?.[0];
+    texts.push({ text: sanitiseSpeech(best?.transcript ?? "").normalize("NFC"), final: Boolean(result?.isFinal) && best?.confidence !== 0 });
+  }
+  const run = [];
+  let settled = 0;
+  let settling = true;
+  texts.forEach(({ text, final }, i) => {
+    const next = texts[i + 1];
+    if (!final && text !== "" && next && (next.text === text || next.text.startsWith(text + " "))) return;
+    if (!final) settling = false;
+    if (text) run.push(text);
+    if (settling) settled = speechWords(run.join(" ")).length;
+  });
+  return { words: speechWords(run.join(" ")), settled, final: settling };
+}
+function earlyText(text) {
+  let out = "";
+  for (const g of graphemes(text)) {
+    if (Array.from(g).length > 1) break;
+    out += g;
+  }
+  return out;
+}
 var VoiceInput = class {
   constructor(host) {
     this.host = host;
@@ -8252,6 +8328,8 @@ var VoiceInput = class {
   current = "idle";
   generation = 0;
   timer = null;
+  /** The pending interim edit (#8797), dropped by every stop. */
+  editTimer = null;
   closePrompt = null;
   /** Consecutive quick empty ends, this page. */
   emptyEnds = 0;
@@ -8337,9 +8415,13 @@ var VoiceInput = class {
     this.recogniser = recogniser;
     recogniser.lang = host.lang;
     recogniser.continuous = true;
-    recogniser.interimResults = false;
+    recogniser.interimResults = true;
     if (local) recogniser.processLocally = true;
-    const inserted = /* @__PURE__ */ new Set();
+    let closed = 0;
+    let typed = "";
+    let lead = "";
+    let mark = target.mark();
+    let lastEdit = -Infinity;
     let wrote = target.continues();
     let heard = false;
     let startedAt = 0;
@@ -8349,21 +8431,58 @@ var VoiceInput = class {
       target.notice(voiceStopMessage(reason, soft));
       this.abort();
     };
-    recogniser.onresult = (event) => {
-      if (generation !== this.generation) return;
-      heard = true;
-      for (let i = event.resultIndex; i < event.results.length; i++) {
-        const result = event.results[i];
-        if (!result?.isFinal || inserted.has(i)) continue;
-        inserted.add(i);
-        const text = sanitiseSpeech(result[0]?.transcript ?? "");
-        if (!text) continue;
+    const sync = () => {
+      if (target.mark() === mark) return;
+      mark = target.mark();
+      closed += speechWords(typed.replace(/^ /, "")).length;
+      typed = "";
+      if (target.lineStart()) wrote = false;
+    };
+    let latest = null;
+    const apply = (now) => {
+      if (!latest) return;
+      sync();
+      const { words, settled, final } = runWords(latest);
+      const open = words.slice(closed);
+      const settles = settled > closed;
+      if (open.length === 0) {
+        if (final && typed !== "") typed = "";
+        return;
+      }
+      if (!settles && !now && host.now() - lastEdit < EDIT_MS) {
+        this.armEdit(lastEdit + EDIT_MS - host.now(), () => apply(true));
+        return;
+      }
+      if (typed === "") lead = wrote && (closed === 0 || open[0].startsWith(" ")) ? " " : "";
+      const fixed = Math.max(0, Math.min(settled, words.length) - closed);
+      const head = fixed > 0 ? lead + joinWords(open.slice(0, fixed)) : "";
+      const rest = earlyText(fixed > 0 ? open.slice(fixed).join("") : joinWords(open));
+      const want = (fixed > 0 ? head + rest : lead + rest).replace(/ +$/, "");
+      if (want === "" && typed === "") return;
+      const { erase, insert } = voiceEdit(typed, want);
+      if (erase > 0) target.erase(erase);
+      if (insert !== "") target.paste(insert);
+      if (erase > 0 || insert !== "") {
+        typed = want;
+        if (want === "") lead = "";
+        wrote = true;
+        lastEdit = host.now();
+        mark = target.mark();
         host.store.set("worked", true);
         host.store.set("failed", false);
         this.emptyEnds = 0;
-        target.paste(wrote ? ` ${text}` : text);
-        wrote = true;
       }
+      if (settles) {
+        closed += fixed;
+        typed = typed.slice(head.length);
+        lead = typed.startsWith(" ") ? " " : "";
+      }
+    };
+    recogniser.onresult = (event) => {
+      if (generation !== this.generation) return;
+      heard = true;
+      latest = event.results;
+      apply(false);
       if (this.current === "listening") this.arm(SILENT_MS, () => fail(VOICE_SILENT, true));
     };
     recogniser.onerror = (event) => {
@@ -8416,6 +8535,8 @@ var VoiceInput = class {
     this.generation += 1;
     if (this.timer !== null) this.host.clearTimer(this.timer);
     this.timer = null;
+    if (this.editTimer !== null) this.host.clearTimer(this.editTimer);
+    this.editTimer = null;
     const close = this.closePrompt;
     this.closePrompt = null;
     close?.();
@@ -8461,6 +8582,16 @@ var VoiceInput = class {
     this.timer = this.host.setTimer(() => {
       if (generation === this.generation) run();
     }, ms);
+  }
+  /** One pending interim edit at a time; the newest results are read when it
+   *  runs. */
+  armEdit(ms, run) {
+    if (this.editTimer !== null) return;
+    const generation = this.generation;
+    this.editTimer = this.host.setTimer(() => {
+      this.editTimer = null;
+      if (generation === this.generation) run();
+    }, Math.max(0, ms));
   }
   set(state) {
     if (this.current === state) return;
@@ -8776,6 +8907,19 @@ function terminalChrome(opts) {
   menu.panel.append(placement, tabUnavailable, copy, handoff, proposal, deliver, actions2, closePane);
   const attention = attentionChip(opts.clearAttention);
   const voice = voiceButton("af-ghost af-term-action af-term-voice", () => opts.voiceTarget?.() ?? null);
+  const answered = actionsDisclosure(answeredLabel(0));
+  answered.trigger.className = "af-ghost af-term-action af-term-answered";
+  answered.trigger.replaceChildren(icon("message-check"));
+  answered.el.className += " af-term-answered-wrap";
+  answered.panel.className += " af-answered-menu";
+  answered.el.hidden = true;
+  const answeredEscape = (event) => {
+    if (event.key !== "Escape" || answered.panel.hidden) return;
+    event.preventDefault();
+    event.stopPropagation();
+    answered.close();
+  };
+  document.addEventListener("keydown", answeredEscape, true);
   const head = h("div", { class: "af-term-head" }, titleBox, tabs, newTabs, attention.el, fontDecrease, fontIncrease, retry, menu.el);
   return {
     head,
@@ -8784,6 +8928,8 @@ function terminalChrome(opts) {
     tabs,
     attention,
     voice: voice.button,
+    answered,
+    answeredEscape,
     retry,
     deliver,
     handoff,
@@ -8800,8 +8946,14 @@ function terminalChrome(opts) {
       voice.dispose();
       voice.button.parentNode?.removeChild(voice.button);
       menu.dispose();
+      answered.dispose();
+      answered.el.parentNode?.removeChild(answered.el);
+      document.removeEventListener("keydown", answeredEscape, true);
     }
   };
+}
+function answeredLabel(total) {
+  return `Answered questions (${total})`;
 }
 function attentionChip(onDismiss) {
   const label = h("span", { class: "af-term-attention-label" }, "Attention");
@@ -10678,6 +10830,27 @@ function accountLoginStreamEndpoint(agent, name) {
   };
 }
 
+// src/user-input.ts
+var REPLY = /^\x1b\[(?:[\d;?>=]*[Rcnt]|\?[\d;]*\$y|[IO])$/;
+var STRING_REPLY = /^\x1b[\]P][\s\S]*(?:\x07|\x1b\\)$/;
+var SGR_MOUSE = /^\x1b\[<(\d+);\d+;\d+[Mm]$/;
+var URXVT_MOUSE = /^\x1b\[(\d+);\d+;\d+M$/;
+var X10_MOUSE = /^\x1b\[M([\s\S])[\s\S]{2}$/;
+function click(button) {
+  return (button & 64) === 0 && (button & 32) === 0;
+}
+function isUserInput(data, marked) {
+  if (marked) return true;
+  if (REPLY.test(data) || STRING_REPLY.test(data)) return false;
+  const sgr = SGR_MOUSE.exec(data);
+  if (sgr) return click(Number(sgr[1]));
+  const urxvt = URXVT_MOUSE.exec(data);
+  if (urxvt) return click(Number(urxvt[1]) - 32);
+  const x10 = X10_MOUSE.exec(data);
+  if (x10) return click(x10[1].charCodeAt(0) - 32);
+  return true;
+}
+
 // src/terminal-soft-input.ts
 function insertedTextareaText(before, after) {
   let prefix = 0;
@@ -11357,7 +11530,7 @@ var TerminalKeybar = class {
     const source = marker || this.takeDeferred229(text) ? "user" : "terminal";
     this.userInput = void 0;
     this.userInputGeneration += 1;
-    const output = this.softInput.transform(text, (value, compositionTrailing) => this.focused && this.phone.matches && marker?.source !== "keybar" ? this.modifiers.input(
+    const output = this.softInput.transform(text, (value, compositionTrailing) => this.focused && this.phone.matches && marker?.source !== "keybar" && marker?.source !== "voice" ? this.modifiers.input(
       value,
       compositionTrailing ? "user" : source,
       compositionTrailing ? void 0 : marker?.physical
@@ -11366,10 +11539,10 @@ var TerminalKeybar = class {
     return output;
   }
   /** Mark xterm's synchronous onKey emission with its unaliased DOM identity. */
-  markUserInput(physical, keybar = false) {
+  markUserInput(physical, keybar = false, voice = false) {
     const generation = ++this.userInputGeneration;
     this.userInput = {
-      source: keybar ? "keybar" : "user",
+      source: voice ? "voice" : keybar ? "keybar" : "user",
       physical: physical ? {
         key: physical.key,
         shiftKey: physical.shiftKey,
@@ -11382,6 +11555,11 @@ var TerminalKeybar = class {
       if (this.userInputGeneration === generation) this.userInput = void 0;
     };
     queueMicrotask(clear);
+  }
+  /** Who marked the emission now leaving (read before transform consumes
+   *  it): undefined when nothing did. */
+  inputSource() {
+    return this.userInput?.source;
   }
   /** Match xterm's deferred 229 textarea diff without marking an intervening reply. */
   markDeferredUserInput() {
@@ -11468,14 +11646,30 @@ var TerminalKeybar = class {
    * other positional input it keeps its place behind a just-committed IME
    * composition (#4151).
    */
-  sendPaste(text) {
+  sendPaste(text, voice = false) {
     if (this.disposed) return;
-    if (this.softInput.deferAfterPendingComposition(() => this.emitPaste(text))) return;
-    this.emitPaste(text);
+    if (this.softInput.deferAfterPendingComposition(() => this.emitPaste(text, voice))) return;
+    this.emitPaste(text, voice);
   }
-  emitPaste(text) {
-    this.markUserInput(void 0, true);
+  emitPaste(text, voice) {
+    this.markUserInput(void 0, true, voice);
     this.paste(text);
+  }
+  /**
+   * Voice input's corrections (#8797): `count` backspaces (DEL, what the
+   * Backspace key sends). Keybar-sourced like sendPaste, so an armed sticky
+   * Ctrl/Alt neither rewrites them nor is consumed by them, and queued behind a
+   * pending IME commit the same way, so they keep their order with the pastes
+   * around them. The only control byte voice input ever sends.
+   */
+  sendErase(count) {
+    if (this.disposed || count <= 0) return;
+    const run = () => {
+      this.markUserInput(void 0, true, true);
+      this.input("\x7F".repeat(count));
+    };
+    if (this.softInput.deferAfterPendingComposition(run)) return;
+    run();
   }
   /**
    * The never-silent fallback for requestPaste: a small sheet with a focused
@@ -12304,10 +12498,14 @@ var AttachTerminal = class {
     }
     this.term.onKey(({ domEvent }) => this.keybar.markUserInput(domEvent));
     this.term.onData((data) => {
-      this.dictated = false;
+      const source = this.keybar.inputSource();
+      if (source !== "voice" && isUserInput(data, source !== void 0)) this.userInputSent(data);
       this.sendInput(this.keybar.transform(data));
     });
-    this.term.onBinary((data) => this.sendBinary(data));
+    this.term.onBinary((data) => {
+      if (isUserInput(data, false)) this.userInputSent(data);
+      this.sendBinary(data);
+    });
     this.term.buffer.onBufferChange(() => this.stopCoast());
     this.term.attachCustomKeyEventHandler((ev) => {
       if (ev.type === "keydown") {
@@ -12371,11 +12569,27 @@ var AttachTerminal = class {
   /** The last input was dictation (#8736): set after its paste, whose onData
    *  fires synchronously, and cleared by any later input. */
   dictated = false;
+  /** Counts the user's own input to the terminal (#8797, isUserInput): voice
+   *  input freezes the words it is still correcting when this moves. */
+  inputSeq = 0;
+  /** The user's last input ended a line: voice's next words get no leading space. */
+  lineStart = false;
+  userInputSent(data) {
+    this.dictated = false;
+    this.inputSeq += 1;
+    this.lineStart = /[\r\n]$/.test(data);
+  }
   voiceTarget = {
     paste: (text) => {
-      this.keybar.sendPaste(text);
+      this.keybar.sendPaste(text, true);
       this.dictated = true;
     },
+    erase: (count) => {
+      this.keybar.sendErase(count);
+      this.dictated = true;
+    },
+    mark: () => this.inputSeq,
+    lineStart: () => this.lineStart,
     continues: () => this.dictated,
     notice: (message) => this.flashNotice(message),
     focus: () => this.focus(),
@@ -20466,41 +20680,57 @@ var QuestionSlot = class {
   }
   el = document.createElement("div");
   panel = null;
-  loading = false;
+  module = null;
   latest = [];
-  history = null;
   anchor = null;
   mountBefore(anchor) {
     this.anchor = anchor;
     this.place();
   }
-  update(entries, history2 = null) {
+  /** Shows the selected session's open questions; none keeps the panel out of
+   *  the DOM. */
+  update(entries) {
     this.latest = entries;
-    this.history = history2 && history2.total > 0 ? history2 : null;
     if (this.panel) {
-      this.panel.update(entries, this.history);
+      this.panel.update(entries);
       return this.place();
     }
     this.el.hidden = true;
     this.place();
-    if (!this.showing() || this.loading) return;
-    this.loading = true;
-    void this.load().then(
-      (m) => {
-        this.panel = new m.QuestionPanel(this.el, this.actions);
-        this.panel.update(this.latest, this.history);
-        this.place();
-      },
-      () => {
-      }
-    ).finally(() => this.loading = false);
+    if (entries.length === 0) return;
+    void this.chunk().then((m) => {
+      if (this.panel) return;
+      this.panel = new m.QuestionPanel(this.el, this.actions);
+      this.panel.update(this.latest);
+      this.place();
+    }, () => {
+    });
   }
-  showing() {
-    return this.latest.length > 0 || this.history !== null;
+  /** Fills `into` — the open "Answered questions (N)" list — with `history`,
+   *  loading the cards chunk first if this page has not needed it yet. */
+  fillHistory(into, history2) {
+    return this.chunk().then(
+      (m) => into.replaceChildren(...m.answeredList(history2)),
+      () => {
+        const note = document.createElement("p");
+        note.className = "af-answered-error";
+        note.textContent = "Could not load the answers. Close and open this list to try again.";
+        into.replaceChildren(note);
+      }
+    );
+  }
+  /** One load serves every caller meanwhile; a failed load is retried by the
+   *  next caller. */
+  chunk() {
+    if (!this.module) {
+      this.module = this.load();
+      this.module.catch(() => this.module = null);
+    }
+    return this.module;
   }
   place() {
     const parent = this.anchor?.parentNode;
-    if (!this.anchor || !parent || this.el.hidden || !this.showing()) {
+    if (!this.anchor || !parent || this.el.hidden || this.latest.length === 0) {
       this.el.remove();
       return;
     }
@@ -21152,6 +21382,13 @@ var AppShell = class {
   questionPanel = new QuestionSlot({
     answer: (entry, input) => this.actions.answerQuestion?.(entry, input) ?? Promise.resolve("This client cannot answer questions.")
   });
+  // The selected session's answered history behind the top bar's button
+  // (#8793), and the signature of what its open list last showed.
+  answeredHistory = null;
+  answeredSig = "";
+  // The selected session's open question ids at the last patch, null until
+  // its first patch: a question not among them is one that just arrived.
+  openQuestionIds = null;
   retryBtn = null;
   retryKind = null;
   // The "Mark delivered" button and whether it is currently shown (#4429). Same
@@ -22154,6 +22391,7 @@ var AppShell = class {
     const head = chrome.head;
     head.insertBefore(this.connNotice, chrome.attention.el);
     this.header.insertBefore(chrome.voice, this.appControls.el);
+    this.mountAnswered(chrome);
     const warningText = sessionWarningText(selected);
     const archiveWarning = h("div", { class: "af-archive-warning", role: "status" }, warningText);
     archiveWarning.hidden = warningText === "";
@@ -22178,11 +22416,64 @@ var AppShell = class {
       [this.connNotice, this.header],
       [chrome.attention.el, this.header],
       [chrome.voice, this.header],
+      [chrome.answered.el, this.header],
       [chrome.retry, this.appControls.panel],
       [chrome.menu.panel, this.appControls.panel]
     ]);
     this.renderTabBar(state);
     this.patchMainHead(state);
+  }
+  /** Mounts the answered-questions button right after voice input, in both
+   *  compositions (#8793). The disclosure's own click handler has toggled the
+   *  list by the time this one runs; an opened list is filled then, never
+   *  before. */
+  mountAnswered(chrome) {
+    this.header.insertBefore(chrome.answered.el, this.appControls.el);
+    this.answeredSig = "";
+    this.openQuestionIds = null;
+    chrome.answered.trigger.addEventListener("click", () => {
+      if (!chrome.answered.panel.hidden) this.fillAnswered();
+    });
+  }
+  /** Closes the answered list when an open question arrives that was not open
+   *  at the last patch (#8793 review): an agent is waiting on it, and on a
+   *  phone the open list covers its card completely. Only on that arrival —
+   *  the list can still be opened while a question is pending. */
+  noteOpenQuestions(ids) {
+    const before = this.openQuestionIds;
+    this.openQuestionIds = new Set(ids);
+    if (before === null || ids.every((id) => before.has(id))) return;
+    const menu = this.terminalChrome?.answered;
+    if (menu && !menu.panel.hidden) menu.close();
+  }
+  /** Shows the answered-questions button exactly while the selected session
+   *  has history, keeps its label current, and refreshes its list while open
+   *  when the history changed (#8793). It never opens the list itself. */
+  patchAnswered(history2) {
+    this.answeredHistory = history2;
+    const menu = this.terminalChrome?.answered;
+    if (!menu) return;
+    menu.el.hidden = history2 === null;
+    if (history2 === null) {
+      menu.close();
+      menu.panel.replaceChildren();
+      this.answeredSig = "";
+      return;
+    }
+    const label = answeredLabel(history2.total);
+    if (menu.trigger.title !== label) {
+      menu.trigger.title = label;
+      menu.trigger.setAttribute("aria-label", label);
+      menu.panel.setAttribute("aria-label", label);
+    }
+    if (!menu.panel.hidden && answeredSignature(history2) !== this.answeredSig) this.fillAnswered();
+  }
+  fillAnswered() {
+    const menu = this.terminalChrome?.answered;
+    const history2 = this.answeredHistory;
+    if (!menu || !history2) return;
+    this.answeredSig = answeredSignature(history2);
+    void this.questionPanel.fillHistory(menu.panel, history2);
   }
   /**
    * Ends an inline tab rename that is open in the bar, through the edit's OWN blur
@@ -22689,10 +22980,11 @@ var AppShell = class {
         this.main.insertBefore(this.archiveWarning, this.termHost);
       }
     }
-    this.questionPanel.update(
-      (state.questions ?? []).filter((e) => e.sessionId === selected.id),
-      state.answered?.sessionId === selected.id ? state.answered : null
-    );
+    const open = (state.questions ?? []).filter((e) => e.sessionId === selected.id);
+    this.questionPanel.update(open);
+    this.noteOpenQuestions(open.map((e) => e.view.id));
+    const answered = state.answered;
+    this.patchAnswered(answered && answered.sessionId === selected.id && answered.total > 0 ? answered : null);
     this.main.dataset.termStatus = state.termStatus;
     this.patchHeadActions(state, selected);
     const nowAction = selected.lifecycle_action ?? null;
@@ -23081,6 +23373,9 @@ function repaintIdleDetail(idle, detail) {
       `${row.dataset.idleTitleBase ?? ""}${reason}${row.dataset.idleTitleModel ?? ""}${row.dataset.idleTitleArchive ?? ""}${row.dataset.idleTitleCallback ?? ""}${row.dataset.idleTitleAgentConfig ?? ""}${row.dataset.idleTitleInert ?? ""}`
     );
   }
+}
+function answeredSignature(history2) {
+  return `${history2.sessionId}:${history2.total}:${history2.questions.map((q) => `${q.id}@${q.answer?.created_at ?? ""}`).join(",")}`;
 }
 
 // src/project_color_writes.ts
@@ -26292,6 +26587,7 @@ lucide/dist/esm/icons/git-branch.mjs:
 lucide/dist/esm/icons/link.mjs:
 lucide/dist/esm/icons/loader-circle.mjs:
 lucide/dist/esm/icons/menu.mjs:
+lucide/dist/esm/icons/message-square-check.mjs:
 lucide/dist/esm/icons/mic.mjs:
 lucide/dist/esm/icons/octagon-x.mjs:
 lucide/dist/esm/icons/panels-top-left.mjs:
