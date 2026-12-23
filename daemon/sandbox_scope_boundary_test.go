@@ -190,6 +190,15 @@ func TestSandboxScope_NoResponseCarriesTheDaemonHostLayout(t *testing.T) {
 		"/v1/GetQuestion":    {`{"id":"no-such-id"}`, `{"id":"no-such-id","session_id":"` + f.other.ID + `"}`},
 		"/v1/ListQuestions":  {`{}`, `{"state":"all"}`, `{"all_projects":true}`, `{"state":"` + otherPath + `"}`},
 		"/v1/AnswerQuestion": {`{"id":"no-such-id","text":"t"}`, `{"id":"no-such-id","choices":["a"],"session_id":"` + f.other.ID + `"}`},
+		// Proposals (#8654): the owner replaces every session and project claim.
+		"/v1/AttachProposal": {
+			`{"slug":"p","working_copy":true}`, `{"slug":"p"}`, `{"working_copy":true}`,
+			`{"slug":"p","working_copy":true,"session_id":"` + f.other.ID + `"}`,
+		},
+		"/v1/DetachProposal":      {`{}`, `{"session_id":"` + f.other.ID + `"}`},
+		"/v1/ReadProposalDoc":     {`{"slug":"p","doc":"goals"}`, `{"slug":"p","doc":"goals","repo_path":"` + otherPath + `"}`},
+		"/v1/PullProposalChanges": {`{}`, `{"session_id":"` + f.other.ID + `"}`},
+		"/v1/CheckpointProposal":  {`{"docs":[]}`, `{}`, `{"docs":[{"doc":"goals","text":"x","base":"` + strings.Repeat("e", 40) + `"}]}`},
 	}
 
 	// Completeness: a route admitted to the scope without a row here fails, so the
@@ -363,6 +372,11 @@ var requestTypes = map[string]reflect.Type{
 	"/v1/GetQuestion":            reflect.TypeFor[GetQuestionRequest](),
 	"/v1/ListQuestions":          reflect.TypeFor[ListQuestionsRequest](),
 	"/v1/AnswerQuestion":         reflect.TypeFor[AnswerQuestionRequest](),
+	"/v1/AttachProposal":         reflect.TypeFor[AttachProposalRequest](),
+	"/v1/DetachProposal":         reflect.TypeFor[DetachProposalRequest](),
+	"/v1/ReadProposalDoc":        reflect.TypeFor[ReadProposalDocRequest](),
+	"/v1/PullProposalChanges":    reflect.TypeFor[PullProposalChangesRequest](),
+	"/v1/CheckpointProposal":     reflect.TypeFor[CheckpointProposalRequest](),
 }
 
 // stringFieldPaths lists the JSON path of every settable string field of t,
@@ -491,6 +505,12 @@ func TestSandboxScope_ResponsesDoNotDependOnCallerInputMembership(t *testing.T) 
 		"/v1/GetQuestion":    {{"missing id", map[string]any{"id": "no-such-id"}}},
 		"/v1/ListQuestions":  {{"empty", map[string]any{}}},
 		"/v1/AnswerQuestion": {{"missing id", map[string]any{"id": "no-such-id", "text": "t"}}},
+		"/v1/AttachProposal": {{"a slug", map[string]any{"slug": "p", "working_copy": true}},
+			{"the current one", map[string]any{"working_copy": true}}},
+		"/v1/DetachProposal":      {{"empty", map[string]any{}}},
+		"/v1/ReadProposalDoc":     {{"a doc", map[string]any{"slug": "p", "doc": "goals"}}},
+		"/v1/PullProposalChanges": {{"empty", map[string]any{}}},
+		"/v1/CheckpointProposal":  {{"no edits", map[string]any{"docs": []any{}}}},
 	}
 	for _, host := range []string{"", "h1"} {
 		for _, backend := range []string{"", "ssh", "local", "docker", "sandbox"} {

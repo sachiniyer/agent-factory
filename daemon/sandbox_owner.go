@@ -141,4 +141,11 @@ var sandboxConstrainedRoutes = map[string]string{
 	"/v1/GetQuestion":    "only questions the bound session asked or was asked",
 	"/v1/ListQuestions":  "only the bound session's own questions in its own project; all_projects is refused",
 	"/v1/AnswerQuestion": "only a question put to the bound session by title — never a question to human, never its own",
+	// Proposals (#8654): the five verbs an off-box session's working copy
+	// needs, each acting as the bound session in its own project.
+	"/v1/AttachProposal":      "attaches the bound session only, to a slug in its own project (any other slug gets one refusal); working_copy is required; no host path or rules come back",
+	"/v1/DetachProposal":      "detaches the bound session only",
+	"/v1/ReadProposalDoc":     "only the proposal the bound session is attached to; any other slug, here or in another project, gets one refusal",
+	"/v1/PullProposalChanges": "the bound session's own attachment and cursor only",
+	"/v1/CheckpointProposal":  "commits only the docs sent, to the bound session's attached proposal, stamped with the bound session; docs is required, so the store's files on disk are never committed under its name",
 }

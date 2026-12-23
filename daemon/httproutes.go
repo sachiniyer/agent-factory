@@ -57,8 +57,9 @@ type HTTPRoute struct {
 	// config writes (GetConfig, SetConfigValue, UnsetConfigValue), host trust
 	// administration (ResetPushTrust), project registry mutations
 	// (RegisterProject, RebindProject, DeleteProject, SetProjectColor), the
-	// proposal surface, the mailbox (local only by contract), and the
-	// attach-coordination internals parked in internalHTTPRoutes.
+	// proposal surface beyond the five verbs an off-box session's working copy
+	// needs (#8654), and the attach-coordination internals parked in
+	// internalHTTPRoutes.
 	//
 	// THE CONTRACT is two conditions, not one:
 	//
@@ -539,18 +540,20 @@ var httpRoutes = []HTTPRoute{
 		handler:     func(cs *controlServer) http.HandlerFunc { return rpcHandler(cs.StartProposal) },
 	},
 	{
-		Method:      http.MethodPost,
-		Path:        "/v1/AttachProposal",
-		Description: "Attach the session to a proposal (or, with no slug, report its current one), open its Proposal tab, and return the rules. deliver_rules additionally delivers the rules to the agent as a prompt (reported in rules_delivery).",
-		requestType: reflect.TypeOf(AttachProposalRequest{}),
-		handler:     func(cs *controlServer) http.HandlerFunc { return rpcHandler(cs.AttachProposal) },
+		Method:         http.MethodPost,
+		sandboxAllowed: true,
+		Path:           "/v1/AttachProposal",
+		Description:    "Attach the session to a proposal (or, with no slug, report its current one), open its Proposal tab, and return the rules. deliver_rules additionally delivers the rules to the agent as a prompt (reported in rules_delivery). A sandbox credential must set working_copy, and gets no path or rules back.",
+		requestType:    reflect.TypeOf(AttachProposalRequest{}),
+		handler:        func(cs *controlServer) http.HandlerFunc { return rpcHandlerCtx(cs.attachProposalScoped) },
 	},
 	{
-		Method:      http.MethodPost,
-		Path:        "/v1/DetachProposal",
-		Description: "Remove the session's proposal attachment and cursor, and close its Proposal tab.",
-		requestType: reflect.TypeOf(DetachProposalRequest{}),
-		handler:     func(cs *controlServer) http.HandlerFunc { return rpcHandler(cs.DetachProposal) },
+		Method:         http.MethodPost,
+		sandboxAllowed: true,
+		Path:           "/v1/DetachProposal",
+		Description:    "Remove the session's proposal attachment and cursor, and close its Proposal tab.",
+		requestType:    reflect.TypeOf(DetachProposalRequest{}),
+		handler:        func(cs *controlServer) http.HandlerFunc { return rpcHandlerCtx(cs.detachProposalScoped) },
 	},
 	{
 		Method:      http.MethodPost,
@@ -567,11 +570,12 @@ var httpRoutes = []HTTPRoute{
 		handler:     func(cs *controlServer) http.HandlerFunc { return rpcHandler(cs.RemoveProposalDoc) },
 	},
 	{
-		Method:      http.MethodPost,
-		Path:        "/v1/ReadProposalDoc",
-		Description: "Read a proposal doc and the commit it is at, after committing its uncommitted edits as external.",
-		requestType: reflect.TypeOf(ReadProposalDocRequest{}),
-		handler:     func(cs *controlServer) http.HandlerFunc { return rpcHandler(cs.ReadProposalDoc) },
+		Method:         http.MethodPost,
+		sandboxAllowed: true,
+		Path:           "/v1/ReadProposalDoc",
+		Description:    "Read a proposal doc and the commit it is at, after committing its uncommitted edits as external.",
+		requestType:    reflect.TypeOf(ReadProposalDocRequest{}),
+		handler:        func(cs *controlServer) http.HandlerFunc { return rpcHandlerCtx(cs.readProposalDocScoped) },
 	},
 	{
 		Method:      http.MethodPost,
@@ -588,18 +592,20 @@ var httpRoutes = []HTTPRoute{
 		handler:     func(cs *controlServer) http.HandlerFunc { return rpcHandler(cs.WriteProposalDoc) },
 	},
 	{
-		Method:      http.MethodPost,
-		Path:        "/v1/PullProposalChanges",
-		Description: "Return the edits to the session's proposal that it has not seen, then move its cursor.",
-		requestType: reflect.TypeOf(PullProposalChangesRequest{}),
-		handler:     func(cs *controlServer) http.HandlerFunc { return rpcHandler(cs.PullProposalChanges) },
+		Method:         http.MethodPost,
+		sandboxAllowed: true,
+		Path:           "/v1/PullProposalChanges",
+		Description:    "Return the edits to the session's proposal that it has not seen, then move its cursor.",
+		requestType:    reflect.TypeOf(PullProposalChangesRequest{}),
+		handler:        func(cs *controlServer) http.HandlerFunc { return rpcHandlerCtx(cs.pullProposalChangesScoped) },
 	},
 	{
-		Method:      http.MethodPost,
-		Path:        "/v1/CheckpointProposal",
-		Description: "Commit the session's edits to its proposal as its own and move its cursor past them.",
-		requestType: reflect.TypeOf(CheckpointProposalRequest{}),
-		handler:     func(cs *controlServer) http.HandlerFunc { return rpcHandler(cs.CheckpointProposal) },
+		Method:         http.MethodPost,
+		sandboxAllowed: true,
+		Path:           "/v1/CheckpointProposal",
+		Description:    "Commit the session's edits to its proposal as its own and move its cursor past them. With docs, an off-box session's working copy is checkpointed instead: each doc is merged with others' edits since its base commit, and one whose edits overlap comes back as a conflict and is not committed. A sandbox credential must send docs.",
+		requestType:    reflect.TypeOf(CheckpointProposalRequest{}),
+		handler:        func(cs *controlServer) http.HandlerFunc { return rpcHandlerCtx(cs.checkpointProposalScoped) },
 	},
 	// Agent mailbox (epic #8235 PR 2; design docs in the agent-mailbox
 	// proposal). Admitted to the sandbox scope in PR 7: a sandbox credential
