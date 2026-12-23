@@ -29,9 +29,9 @@ type panePreviewSuppression struct {
 	target   paneBindingIdentity
 	// tickOnly marks a suppression recorded by a focus move (Tab / Shift-Tab /
 	// LEFT / RIGHT) that dismisses a live preview and lands focus on a
-	// DIFFERENT pane. The idle preview tick (inPreviewTick) respects it so the
-	// dismissed preview is not re-created on the destination pane within one
-	// 100ms tick; a user-driven selectionChanged ignores it so re-selecting the
+	// DIFFERENT pane. The idle preview tick (inPreviewTick) respects it on any
+	// owner pane, so the dismissed preview is not re-created wherever the focus
+	// goes next (there and back included); a user-driven selectionChanged ignores it so re-selecting the
 	// same target still creates a fresh preview (the browsing behavior).
 	// hidePane and the Esc / split-commit paths leave this false: their
 	// suppressions must hold across user-driven selectionChanged too.
@@ -394,18 +394,15 @@ func (m *home) isPanePreviewSuppressed(original, target paneBinding) bool {
 		m.panePreviewSuppression = nil
 		return false
 	}
-	if !suppressionIdentityMatches(suppressed.original, paneBindingIdentityOf(original)) {
-		return false
+	if suppressed.tickOnly {
+		// A focus-move dismissal holds the target off on every pane the focus
+		// reaches, not only the one it landed on: Tab A→B then Shift-Tab B→A
+		// would otherwise repaint it on A (one slot, re-keyed to B). It gates only
+		// the background tick, so a user-driven re-selection of the same target
+		// still creates a fresh preview.
+		return m.inPreviewTick
 	}
-	// A focus-move dismissal (tickOnly) re-keyed the suppression on the
-	// destination pane so the idle preview tick does not re-create the
-	// just-dismissed preview there. A user-driven selectionChanged must still
-	// be free to (re)create that preview — the user actively re-anchored the
-	// cursor — so a tickOnly suppression only gates the background tick.
-	if suppressed.tickOnly && !m.inPreviewTick {
-		return false
-	}
-	return true
+	return suppressionIdentityMatches(suppressed.original, paneBindingIdentityOf(original))
 }
 
 func (m *home) commitPanePreviewReplace() (*store.OpenPane, tea.Cmd) {

@@ -240,3 +240,81 @@ func TestPreviewDismiss_TabToSecondPane_EnterDoesNotCommitWrongTarget(t *testing
 	assert.Same(t, alpha, pane1.Instance(), "pane1 keeps its alpha binding")
 	_ = gamma
 }
+
+// TestPreviewDismiss_ThereAndBack_StaysDismissed is the round trip the single
+// suppression slot lost: Tab A→B re-keys it to B, so Shift-Tab B→A used to let
+// the next tick repaint the dismissed preview on A, where Enter committed it.
+func TestPreviewDismiss_ThereAndBack_StaysDismissed(t *testing.T) {
+	h, pane1, pane2, _ := twoPanePreviewOn(t, true)
+	alpha := h.store.GetInstanceByTitle("alpha")
+	beta := h.store.GetInstanceByTitle("beta")
+
+	_ = h.cycleFocus(false)
+	fireIdlePreviewTick(h)
+	require.Equal(t, layout.PaneRegion(pane2.ID()), h.ring.Active())
+	require.Nil(t, h.panePreviewTxn, "Tab A→B: no preview on B")
+
+	_ = h.cycleFocus(true)
+	fireIdlePreviewTick(h)
+	require.Equal(t, layout.PaneRegion(pane1.ID()), h.ring.Active())
+	assert.Nil(t, h.panePreviewTxn, "Shift-Tab B→A: the dismissed preview must not come back on A")
+
+	committed, _ := h.commitPanePreviewReplace()
+	assert.Nil(t, committed, "Enter on A has no preview to commit")
+	assert.Same(t, alpha, pane1.Instance())
+	assert.Same(t, beta, pane2.Instance())
+}
+
+// TestPreviewDismiss_ThreePanes_StaysDismissedAcrossTheRing walks a dismissed
+// preview A→B→C and back C→B→A with a tick at every stop, by Tab and by arrow.
+func TestPreviewDismiss_ThreePanes_StaysDismissedAcrossTheRing(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		move func(h *home, back bool)
+	}{
+		{"tab", func(h *home, back bool) { _ = h.cycleFocus(back) }},
+		{"arrow", func(h *home, back bool) {
+			d := 1
+			if back {
+				d = -1
+			}
+			_ = h.focusAdjacentPane(d)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := paneTestHome(t)
+			delta := instanceWithFakeBackend(t, "delta")
+			delta.AddTabForTest("agent", session.TabKindAgent)
+			h.store.AddInstance(delta)
+
+			var panes []*store.OpenPane
+			for i := 0; i < 3; i++ {
+				h.sidebar.SetSelectedInstance(i)
+				_ = h.selectionChanged()
+				pressKey(t, h, "s")
+				panes = append(panes, h.store.OpenPanes()[i])
+			}
+			require.Equal(t, []string{"alpha", "beta", "gamma"}, visibleTitles(h))
+			bound := []*session.Instance{panes[0].Instance(), panes[1].Instance(), panes[2].Instance()}
+
+			h.focusRegion(layout.PaneRegion(panes[0].ID()))
+			h.sidebar.SetSelectedInstance(3)
+			_ = h.selectionChanged()
+			require.NotNil(t, h.panePreviewTxn, "precondition: delta previews on A")
+			require.Same(t, delta, h.panePreviewTxn.target.instance)
+
+			for _, step := range []struct {
+				back bool
+				at   int
+			}{{false, 1}, {false, 2}, {true, 1}, {true, 0}} {
+				tc.move(h, step.back)
+				fireIdlePreviewTick(h)
+				require.Equal(t, layout.PaneRegion(panes[step.at].ID()), h.ring.Active())
+				require.Nil(t, h.panePreviewTxn, "the dismissed preview stays off pane %d", step.at)
+			}
+			for i, p := range panes {
+				assert.Same(t, bound[i], p.Instance(), "pane %d keeps its binding", i)
+			}
+		})
+	}
+}
