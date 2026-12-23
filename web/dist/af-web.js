@@ -8184,10 +8184,17 @@ var VOICE_PRIVACY = "Your browser may send audio to its maker to turn it into te
 var VOICE_NO_TERMINAL = "Voice input types into a terminal \u2014 select a session's terminal tab to use it.";
 var VOICE_BLOCKED = "Microphone blocked \u2014 allow it for this site in the browser's settings, or tap the microphone again to dictate with the keyboard instead.";
 var VOICE_SILENT = "Voice input stopped answering";
+var VOICE_ENDED = "This browser ended voice input";
+var VOICE_IDLE = "Voice input turned off after 10 minutes without words";
 var VOICE_EMPTY = "Voice input ended without hearing anything";
 var EDIT_MS = 250;
 var FINISH_MS = 3e3;
 var SILENT_MS = 3e4;
+var RESTART_MS = 250;
+var QUICK_ENDS = 3;
+var QUIET_MS = 1e4;
+var MIN_WORDS = 3;
+var IDLE_MS = 10 * 6e4;
 var EMPTY_END_MS = 2e3;
 function voiceErrorReason(error) {
   switch (error) {
@@ -8282,12 +8289,11 @@ var VoiceInput = class {
   recogniser = null;
   current = "idle";
   generation = 0;
-  timer = null;
-  /** The pending interim edit (#8797), dropped by every stop. */
-  editTimer = null;
+  /** finish: the graceful stop's limit. watch: a new browser's first event.
+   *  edit: the pending interim edit. restart: the next run. idle: no words for
+   *  IDLE_MS. Every stop clears them all. */
+  timers = {};
   closePrompt = null;
-  /** Consecutive quick empty ends, this page. */
-  emptyEnds = 0;
   listeners = /* @__PURE__ */ new Set();
   /** "" when recognition can start here, else why the button opens the text
    *  sheet instead, in one sentence. */
@@ -8380,6 +8386,13 @@ var VoiceInput = class {
     let wrote = target.continues();
     let heard = false;
     let startedAt = 0;
+    let runs = 0;
+    let quickEnds = 0;
+    let lastWords = host.now();
+    const awake = () => this.arm("idle", IDLE_MS, () => {
+      target.notice(voiceStopMessage(VOICE_IDLE, true));
+      this.abort();
+    });
     const fail = (reason, passing) => {
       const soft = passing && host.store.get("worked");
       if (!soft) host.store.set("failed", true);
@@ -8400,6 +8413,10 @@ var VoiceInput = class {
       const { words, settled, final } = runWords(latest);
       const open = words.slice(closed);
       const settles = settled > closed;
+      if (typed === "" && open.length > 0 && open.length < MIN_WORDS && host.now() - lastWords > QUIET_MS) {
+        if (settled >= words.length) closed = words.length;
+        return;
+      }
       if (open.length === 0) {
         if (final && typed !== "") typed = "";
         return;
@@ -8425,7 +8442,8 @@ var VoiceInput = class {
         mark = target.mark();
         host.store.set("worked", true);
         host.store.set("failed", false);
-        this.emptyEnds = 0;
+        lastWords = host.now();
+        awake();
       }
       if (settles) {
         closed += fixed;
@@ -8435,46 +8453,75 @@ var VoiceInput = class {
     };
     recogniser.onresult = (event) => {
       if (generation !== this.generation) return;
+      this.clear("watch");
       heard = true;
       latest = event.results;
       apply(false);
-      if (this.current === "listening") this.arm(SILENT_MS, () => fail(VOICE_SILENT, true));
     };
     recogniser.onerror = (event) => {
       if (generation !== this.generation) return;
-      heard = true;
+      this.clear("watch");
       const { reason, passing } = voiceErrorReason(event.error);
-      if (reason) fail(reason, passing);
-      else this.abort();
-    };
-    recogniser.onend = () => {
-      if (generation !== this.generation) return;
-      const empty = !heard && this.current === "listening" && host.now() - startedAt < EMPTY_END_MS;
-      if (!empty) {
+      if (!reason) return;
+      if (runs > 0 && (event.error === "not-allowed" || event.error === "service-not-allowed")) {
+        target.notice(voiceStopMessage(VOICE_ENDED, true));
         this.abort();
         return;
       }
-      this.emptyEnds += 1;
-      if (this.emptyEnds >= 2) {
+      fail(reason, passing);
+    };
+    const begin = () => {
+      try {
+        recogniser.start();
+      } catch {
+        return false;
+      }
+      startedAt = host.now();
+      heard = false;
+      return true;
+    };
+    recogniser.onend = () => {
+      if (generation !== this.generation) return;
+      this.clear("watch");
+      if (this.current !== "listening") {
+        this.abort();
+        return;
+      }
+      if (this.timers.edit !== void 0) {
+        this.clear("edit");
+        apply(true);
+      }
+      closed = 0;
+      typed = "";
+      latest = null;
+      quickEnds = !heard && host.now() - startedAt < EMPTY_END_MS ? quickEnds + 1 : 0;
+      if (quickEnds >= QUICK_ENDS) {
         fail(VOICE_EMPTY, host.store.get("worked"));
         return;
       }
-      target.notice(voiceStopMessage(VOICE_EMPTY, true));
-      this.abort();
+      this.arm("restart", RESTART_MS * 2 ** quickEnds, () => {
+        runs += 1;
+        if (!begin()) {
+          target.notice(voiceStopMessage(VOICE_ENDED, true));
+          this.abort();
+        }
+      });
     };
-    try {
-      recogniser.start();
-    } catch {
+    if (!begin()) {
       fail(voiceErrorReason("audio-capture").reason, false);
       return;
     }
-    startedAt = host.now();
     this.set("listening");
-    this.arm(SILENT_MS, () => fail(VOICE_SILENT, true));
+    awake();
+    if (!host.store.get("worked")) this.arm("watch", SILENT_MS, () => fail(VOICE_SILENT, false));
   }
   /** The graceful stop: results already spoken still arrive, then idle. */
   finish() {
     if (this.current !== "listening" || !this.recogniser) return;
+    if (this.timers.restart !== void 0) {
+      this.abort();
+      return;
+    }
     this.set("finishing");
     try {
       this.recogniser.stop();
@@ -8482,16 +8529,15 @@ var VoiceInput = class {
       this.abort();
       return;
     }
-    this.arm(FINISH_MS, () => this.abort());
+    this.clear("idle");
+    this.arm("finish", FINISH_MS, () => this.abort());
   }
   /** Stops at once and drops anything still in flight, the privacy question
    *  included. */
   abort() {
     this.generation += 1;
-    if (this.timer !== null) this.host.clearTimer(this.timer);
-    this.timer = null;
-    if (this.editTimer !== null) this.host.clearTimer(this.editTimer);
-    this.editTimer = null;
+    for (const timer of Object.values(this.timers)) this.host.clearTimer(timer);
+    this.timers = {};
     const close = this.closePrompt;
     this.closePrompt = null;
     close?.();
@@ -8531,22 +8577,24 @@ var VoiceInput = class {
     this.abort();
     return true;
   }
-  arm(ms, run) {
-    if (this.timer !== null) this.host.clearTimer(this.timer);
+  arm(slot, ms, run) {
+    this.clear(slot);
     const generation = this.generation;
-    this.timer = this.host.setTimer(() => {
+    this.timers[slot] = this.host.setTimer(() => {
+      delete this.timers[slot];
       if (generation === this.generation) run();
-    }, ms);
+    }, Math.max(0, ms));
+  }
+  clear(slot) {
+    const timer = this.timers[slot];
+    if (timer === void 0) return;
+    this.host.clearTimer(timer);
+    delete this.timers[slot];
   }
   /** One pending interim edit at a time; the newest results are read when it
    *  runs. */
   armEdit(ms, run) {
-    if (this.editTimer !== null) return;
-    const generation = this.generation;
-    this.editTimer = this.host.setTimer(() => {
-      this.editTimer = null;
-      if (generation === this.generation) run();
-    }, Math.max(0, ms));
+    if (this.timers.edit === void 0) this.arm("edit", ms, run);
   }
   set(state) {
     if (this.current === state) return;

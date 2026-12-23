@@ -10,7 +10,7 @@ import assert from "node:assert/strict";
 import {
   FINISH_MS, type Recogniser, SILENT_MS, type SpeechHost, VOICE_EMPTY, VOICE_FAILED, VOICE_INSECURE, VOICE_PRIVACY, VOICE_SILENT, VOICE_UNSUPPORTED,
   EMPTY_END_MS, VOICE_BLOCKED, VOICE_NO_TERMINAL, VoiceInput, type VoiceTarget, sanitiseSpeech, voiceErrorReason, voiceStopMessage,
-  EDIT_MS, earlyText, graphemes, runWords, speechWords, voiceEdit,
+  EDIT_MS, IDLE_MS, MIN_WORDS, QUICK_ENDS, QUIET_MS, RESTART_MS, VOICE_ENDED, VOICE_IDLE, earlyText, graphemes, runWords, speechWords, voiceEdit,
 } from "./voice-input.js";
 import type { SheetCopy } from "./terminal-keybar.js";
 
@@ -31,7 +31,14 @@ class FakeRecogniser implements Recogniser {
   /** The results list as the browser accumulates it. */
   results: { transcript: string; isFinal: boolean }[] = [];
   static throwOnStart = false;
-  start(): void { this.started++; if (FakeRecogniser.throwOnStart) throw new Error("InvalidStateError"); }
+  /** A browser that wants a new tap for each start. */
+  throwOnRestart = false;
+  /** A new run counts its results from 0, like a real restarted recogniser. */
+  start(): void {
+    this.started++;
+    if (FakeRecogniser.throwOnStart || (this.throwOnRestart && this.started > 1)) throw new Error("InvalidStateError");
+    this.results = [];
+  }
   stop(): void { this.stopped++; }
   abort(): void { this.aborted++; }
   /** Delivers the list from `resultIndex`, like a real SpeechRecognitionEvent. */
@@ -361,14 +368,20 @@ test("errors: one actionable sentence, then idle; no-speech and aborted stay qui
   assert.equal(quiet.hasFailed(), false, "a user who said nothing is not a broken browser");
 });
 
-test("an end without a click returns to idle (Chrome Android ends after each utterance)", async () => {
-  const { voice, target, recognisers } = rig();
+test("an end without a click restarts listening (Chrome Android ends after each utterance) (#8798)", async () => {
+  const { voice, target, recognisers, fire, clock } = rig();
   const t = target();
   await voice.start(t);
-  recognisers[0].say("done");
-  recognisers[0].onend?.();
-  assert.equal(voice.state(), "idle");
-  assert.deepEqual(t.pasted, ["done"]);
+  const r = recognisers[0];
+  r.say("done");
+  clock.now += EMPTY_END_MS;
+  r.onend?.();
+  assert.equal(voice.state(t), "listening", "the button shows listening the whole time");
+  fire(RESTART_MS);
+  assert.equal(r.started, 2, "the same recogniser starts again");
+  assert.deepEqual(t.notices, [], "with no notice");
+  r.say("and more");
+  assert.deepEqual(t.pasted, ["done", " and more"], "its results count from 0 again; the words follow after a space");
 });
 
 test("a silent recogniser that never worked here (no events, no end) falls back to the sheet", async () => {
@@ -384,21 +397,18 @@ test("a silent recogniser that never worked here (no events, no end) falls back 
   assert.equal(t.sheets.length, 1, "the next tap does something useful");
 });
 
-test("a pause is not a failure: after a result, the silence limit only returns to idle", async () => {
-  const { voice, target, recognisers, fire, hasFailed, hasWorked } = rig();
+test("a pause is not a failure: once anything was heard, silence never stops listening", async () => {
+  const { voice, target, recognisers, clock } = rig();
   const t = target();
   await voice.start(t);
   recognisers[0].say("still here");
-  assert.equal(hasWorked(), true);
-  fire(SILENT_MS);
-  assert.equal(voice.state(), "idle");
-  assert.deepEqual(t.notices, [voiceStopMessage(VOICE_SILENT, true)]);
-  assert.match(t.notices[0], /tap the microphone to start again\.$/);
-  assert.equal(hasFailed(), false);
-  voice.toggle(t);
-  await Promise.resolve();
-  assert.deepEqual(t.sheets, [], "the next tap listens again");
+  clock.now += 5 * 60_000;
   assert.equal(voice.state(t), "listening");
+  assert.deepEqual(t.notices, []);
+  const worked = rig({ worked: true });
+  const w = worked.target();
+  await worked.voice.start(w);
+  assert.throws(() => worked.fire(SILENT_MS), /a live 30000ms timer/, "no silence limit where recognition has worked");
 });
 
 test("one network error while offline, in a browser where recognition worked, is not remembered", async () => {
@@ -476,29 +486,35 @@ test("a blocked or missing microphone, or a refusing browser, leads to the sheet
   assert.match(VOICE_BLOCKED, /allow it for this site in the browser's settings/);
 });
 
-test("an empty end: a quick one by itself is a hiccup, two in a row are broken; a slow one or a cancel is nothing", async () => {
-  const { voice, target, recognisers, hasFailed, clock } = rig();
+test("a recogniser that ends at once every time is retried, spaced out, then stopped; a slow end is a pause", async () => {
+  const { voice, target, recognisers, hasFailed, fire } = rig();
   const t = target();
   await voice.start(t);
-  clock.now += EMPTY_END_MS - 1;
-  recognisers[0].onend?.();
-  assert.equal(hasFailed(), false, "one quick empty end");
-  assert.deepEqual(t.notices, [voiceStopMessage(VOICE_EMPTY, true)]);
-  await voice.start(t);
-  recognisers[1].onend?.();
-  assert.equal(hasFailed(), true, "the second in a row");
+  const r = recognisers[0];
+  r.onend?.();
+  fire(RESTART_MS * 2);
+  r.onend?.();
+  fire(RESTART_MS * 4);
+  assert.equal(r.started, 3, "two restarts, each later than the one before");
+  assert.deepEqual(t.notices, []);
+  r.onend?.();
+  assert.equal(QUICK_ENDS, 3);
+  assert.equal(voice.state(), "idle", "the third quick empty end in a row stops");
+  assert.deepEqual(t.notices, [voiceStopMessage(VOICE_EMPTY, false)]);
+  assert.equal(hasFailed(), true, "remembered where recognition never worked");
   voice.toggle(t);
   assert.equal(t.sheets.length, 1);
 
   const slow = rig();
   const s1 = slow.target();
   await slow.voice.start(s1);
-  slow.clock.now += EMPTY_END_MS;
-  slow.recognisers[0].onend?.();
-  await slow.voice.start(s1);
-  slow.clock.now += EMPTY_END_MS;
-  slow.recognisers[1].onend?.();
-  assert.equal(slow.hasFailed(), false, "ends after two seconds are not the iOS failure");
+  for (let i = 0; i < 5; i++) {
+    slow.clock.now += EMPTY_END_MS;
+    slow.recognisers[0].onend?.();
+    slow.fire(RESTART_MS);
+  }
+  assert.equal(slow.recognisers[0].started, 6, "ends after two seconds are pauses, restarted every time");
+  assert.equal(slow.hasFailed(), false);
   assert.deepEqual(s1.notices, []);
 
   const cancel = rig();
@@ -560,15 +576,17 @@ test("on a phone, starting leaves the on-screen keyboard down; the stop tap brin
   assert.equal(t.focused, 1, "Enter is there after the stop");
 });
 
-test("once recognition has worked here, two quick empty ends are a passing cause", async () => {
-  const { voice, target, recognisers, hasFailed } = rig({ worked: true });
+test("once recognition has worked here, quick empty ends in a row are a passing cause", async () => {
+  const { voice, target, recognisers, hasFailed, fire } = rig({ worked: true });
   const t = target();
-  for (let i = 0; i < 2; i++) {
-    await voice.start(t);
-    recognisers[i].onend?.();
-  }
+  await voice.start(t);
+  recognisers[0].onend?.();
+  fire(RESTART_MS * 2);
+  recognisers[0].onend?.();
+  fire(RESTART_MS * 4);
+  recognisers[0].onend?.();
   assert.equal(hasFailed(), false);
-  assert.deepEqual(t.notices, [voiceStopMessage(VOICE_EMPTY, true), voiceStopMessage(VOICE_EMPTY, true)]);
+  assert.deepEqual(t.notices, [voiceStopMessage(VOICE_EMPTY, true)]);
   voice.toggle(t);
   assert.deepEqual(t.sheets, [], "the next tap listens again");
 });
@@ -749,8 +767,7 @@ for (const [stop, run] of [
   ["a closed terminal", (s: Awaited<ReturnType<typeof speaking>>) => s.voice.release(s.t)],
   ["a dialog over the terminal", (s: Awaited<ReturnType<typeof speaking>>) => s.voice.covered()],
   ["a recogniser error", (s: Awaited<ReturnType<typeof speaking>>) => s.r.onerror?.({ error: "network" })],
-  ["a silent recogniser", (s: Awaited<ReturnType<typeof speaking>>) => s.fire(SILENT_MS)],
-  ["the recogniser ending", (s: Awaited<ReturnType<typeof speaking>>) => s.r.onend?.()],
+  ["ten minutes without words", (s: Awaited<ReturnType<typeof speaking>>) => { s.clock.now += IDLE_MS; s.fire(IDLE_MS); }],
 ] as const) {
   test(`stop: ${stop} leaves the words already typed and sends no more`, async () => {
     const s = await speaking({ worked: true });
@@ -880,3 +897,137 @@ test("freeze in text without spaces: after a key, the rest follows with no space
   later(); revise("我们明天去北京", true);
   assert.equal(t.screen, "我们明天，去北京");
 });
+
+// --- the microphone stays on (#8798) ------------------------------------------
+
+/** Ends the current run as the browser does after a pause, and restarts it. */
+function pause(s: Awaited<ReturnType<typeof speaking>>): void {
+  s.clock.now += EMPTY_END_MS;
+  s.r.onend?.();
+  s.fire(RESTART_MS);
+}
+
+test("stays on: ends and restarts carry on typing, a pending correction is applied at the end, Enter leaves it on", async () => {
+  const s = await speaking();
+  s.r.say("first thing", false);
+  s.revise("first things"); // within the edit limit: pending
+  s.clock.now += EMPTY_END_MS;
+  s.r.onend?.();
+  assert.equal(s.t.screen, "first things", "the newest version is typed when the run ends");
+  s.fire(RESTART_MS);
+  assert.equal(s.r.started, 2);
+  s.r.say("second", false);
+  s.later(); s.revise("second thing", true);
+  assert.equal(s.t.screen, "first things second thing");
+  s.t.type("\r");
+  pause(s);
+  s.r.say("third");
+  assert.equal(s.voice.state(s.t), "listening", "Enter sends and leaves the microphone on");
+  assert.equal(s.t.screen, "third", "a new line starts without a space");
+  assert.deepEqual(s.t.erased, []);
+});
+
+test("stays on: a restart that throws stops with a notice, and is no failure", async () => {
+  const s = await speaking();
+  s.r.throwOnRestart = true;
+  s.r.say("hello");
+  s.clock.now += EMPTY_END_MS;
+  s.r.onend?.();
+  s.fire(RESTART_MS);
+  assert.equal(s.voice.state(), "idle");
+  assert.deepEqual(s.t.notices, [voiceStopMessage(VOICE_ENDED, true)]);
+  assert.match(s.t.notices[0], /tap the microphone to start again\.$/);
+  assert.equal(s.hasFailed(), false);
+  assert.equal(s.t.screen, "hello");
+});
+
+test("stays on: a restart refused for want of a tap stops softly; the same error on the first start is a blocked microphone", async () => {
+  const s = await speaking();
+  pause(s);
+  s.r.onerror?.({ error: "not-allowed" });
+  assert.equal(s.voice.state(), "idle");
+  assert.deepEqual(s.t.notices, [voiceStopMessage(VOICE_ENDED, true)]);
+  assert.equal(s.hasFailed(), false);
+  const first = await speaking();
+  first.r.onerror?.({ error: "not-allowed" });
+  assert.deepEqual(first.t.notices, [VOICE_BLOCKED]);
+});
+
+test("stays on: no-speech and aborted errors do not stop; the end that follows restarts", async () => {
+  const s = await speaking();
+  s.r.onerror?.({ error: "no-speech" });
+  assert.equal(s.voice.state(s.t), "listening");
+  pause(s);
+  assert.equal(s.r.started, 2);
+  assert.deepEqual(s.t.notices, []);
+});
+
+test("threshold: right after the tap and within QUIET_MS of the last words, everything goes in", async () => {
+  const s = await speaking();
+  s.r.say("yes");
+  s.clock.now += QUIET_MS;
+  s.r.say("ok");
+  pause(s);
+  s.r.say("sure");
+  assert.equal(s.t.screen, "yes ok sure");
+});
+
+test("threshold: after a longer pause a phrase needs three words; then all of it appears, and short noise never does", async () => {
+  assert.equal(MIN_WORDS, 3);
+  const s = await speaking();
+  s.r.say("hello");
+  s.clock.now += QUIET_MS + 1;
+  s.r.say("uh", false);
+  s.later(); s.revise("uh huh", false);
+  assert.equal(s.t.screen, "hello", "two words wait");
+  s.later(); s.revise("uh huh", true);
+  assert.equal(s.t.screen, "hello", "and a two-word final is noise");
+  s.r.say("please", false);
+  s.later(); s.revise("please run the", false);
+  assert.equal(s.t.screen, "hello please run the", "three words: all of it");
+  s.later(); s.revise("please run the tests", true);
+  assert.equal(s.t.screen, "hello please run the tests");
+  assert.deepEqual(s.t.erased, []);
+});
+
+test("threshold: text without spaces is counted in words", async () => {
+  const s = await speaking();
+  s.r.say("好");
+  s.clock.now += QUIET_MS + 1;
+  s.r.say("我们明天去北京");
+  assert.equal(s.t.screen, "好 我们明天去北京");
+});
+
+test("ten minutes without words turn the microphone off and say so; words keep it on", async () => {
+  const s = await speaking();
+  s.clock.now += IDLE_MS - 1000;
+  s.r.say("I am still here");
+  assert.throws(() => s.fire(IDLE_MS + 1), /a live/);
+  assert.equal(s.voice.state(s.t), "listening");
+  pause(s);
+  s.fire(IDLE_MS); // the newest idle timer, armed by those words
+  assert.equal(s.voice.state(), "idle");
+  assert.deepEqual(s.t.notices, [voiceStopMessage(VOICE_IDLE, true)]);
+  assert.equal(s.t.screen, "I am still here");
+});
+
+for (const [stop, run] of [
+  ["the button", (s: Awaited<ReturnType<typeof speaking>>) => s.voice.toggle(s.t)],
+  ["Esc", (s: Awaited<ReturnType<typeof speaking>>) => { assert.ok(s.voice.escape()); }],
+  ["a session or tab switch", (s: Awaited<ReturnType<typeof speaking>>) => s.voice.shown(s.target())],
+  ["a closed terminal", (s: Awaited<ReturnType<typeof speaking>>) => s.voice.release(s.t)],
+  ["a dialog, the drawer or a hidden page", (s: Awaited<ReturnType<typeof speaking>>) => s.voice.covered()],
+  ["a page that goes away", (s: Awaited<ReturnType<typeof speaking>>) => s.voice.abort()],
+] as const) {
+  test(`stays on: ${stop} also cancels a pending restart`, async () => {
+    const s = await speaking();
+    s.r.say("hello");
+    s.clock.now += EMPTY_END_MS;
+    s.r.onend?.();
+    run(s);
+    assert.equal(s.voice.state(), "idle", "at once, not after a Finishing wait");
+    assert.throws(() => s.fire(RESTART_MS), /a live/, "the restart is gone");
+    assert.equal(s.r.started, 1);
+    assert.equal(s.t.screen, "hello");
+  });
+}

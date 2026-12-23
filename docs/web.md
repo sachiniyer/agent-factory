@@ -144,7 +144,14 @@ the top bar beside **Keys** on a desktop, and beside the attention chip in the
 phone's top row (hidden there while **Reconnecting…** shows, and on a phone
 screen without a terminal). Tap it, allow the microphone, and speak; it reads **Listening** until you
 tap it again, press Esc, switch session, tab or view, or open a dialog or the
-phone's session drawer: a microphone never stays on out of sight. The words appear in the
+phone's session drawer: a microphone never stays on out of sight. Until then
+it stays on through pauses — when the browser ends recognition by itself, af
+starts it again — and Enter sends your message without turning it off. Right
+after the tap, and within about 10 seconds of the last words typed, everything
+it hears goes in, so a single "yes" works; after a longer pause a phrase needs
+three words before any of it appears, so stray noise stays out. After 10
+minutes without words it turns off and says so, and a browser that will not
+restart recognition without a new tap stops with a notice. The words appear in the
 session's input while you speak, through the same path as **Paste**, and are never submitted:
 newlines and control characters become spaces, and you press Enter yourself.
 When the browser revises a word it has not settled yet, af backspaces over just
@@ -178,7 +185,7 @@ dictation), speak, and tap **Insert**. That needs no
 microphone permission from the page and no `https`, and it is the route for
 Brave on an iPhone if its recognition fails. **Try voice again** in the sheet
 retries the browser's recognition. Once recognition has worked in a browser, a
-pause or a network outage only stops listening, and the next tap listens again.
+network outage only stops listening, and the next tap listens again.
 A blocked or missing microphone, or a browser that refuses to recognise speech,
 leads to the sheet on the next tap; for a blocked microphone the notice says to
 allow it in the browser's settings.
