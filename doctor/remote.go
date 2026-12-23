@@ -26,9 +26,19 @@ func defaultRemoteConfig() (*config.RemoteHooks, string, error) {
 	}
 	repo, err := config.RepoFromPath(cwd)
 	if err != nil {
-		// Not a git repo (or git unavailable): there is no repo whose
-		// remote_hooks we could validate. Skip cleanly rather than fail.
-		return nil, "", nil
+		// Only ErrNotGitRepository is a verdict that the path is outside git;
+		// it alone entitles the remote checks to skip cleanly. An answered git
+		// refusal (dubious ownership, an unreadable .git, an invalid gitfile)
+		// or an unanswered probe says nothing about whether this is a
+		// repository, so the in-repo [remote_hooks] layer could not be
+		// inspected — surface the error so checkRemoteSetup warns instead of
+		// emitting a false PASS that contradicts the repo header and agent
+		// rows (config/repo.go, ErrNotGitRepository doc; #3794's twin, which
+		// fixed checkGit/checkAgentPrograms for this same class).
+		if errors.Is(err, config.ErrNotGitRepository) {
+			return nil, "", nil
+		}
+		return nil, "", err
 	}
 	cfg, err := config.ResolveConfigForRepo(repo)
 	if err != nil {
@@ -52,6 +62,29 @@ func checkRemoteSetup(ctx *scanContext, report *Report) {
 	}
 	hooks, repoRoot, err := resolve()
 	if err != nil {
+		if repoRoot == "" {
+			// A probe or cwd failure: the repository itself could not be
+			// inspected, so the in-repo [remote_hooks] layer could not be
+			// read. Report it the same way the repo header and agent checks
+			// do (#3794's twin), surfacing git's own diagnostic rather than
+			// the false PASS the catch-all in defaultRemoteConfig used to
+			// produce for every non-ErrNotGitRepository failure. repoRoot is
+			// empty exactly when the probe never reached a resolvable repo;
+			// a config-resolution failure carries the resolved root instead.
+			cwd := "<unknown>"
+			if wd, dirErr := readableCurrentDir(); dirErr == nil {
+				cwd = wd
+			}
+			rerunCmd := "af doctor"
+			if ctx.opts.Setup {
+				rerunCmd = "af doctor --setup"
+			}
+			detail, remediation := repoNotInspectableDetail(cwd, err, rerunCmd)
+			report.Warn(sectionRemote, "remote config", detail, remediation, false)
+			return
+		}
+		// Config resolution failure: the repo resolved but its in-repo config
+		// could not be loaded.
 		report.Warn(sectionRemote, "remote config", fmt.Sprintf("could not resolve remote-hook config for this repo: %v", err),
 			"fix the repo .agent-factory config and rerun `af doctor`", false)
 		return
