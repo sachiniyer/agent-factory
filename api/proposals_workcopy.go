@@ -162,7 +162,7 @@ func (wc *workingCopy) forget(f string) error {
 }
 
 func writeWC(path, text string) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+	if err := config.MkdirAllUnderAFHome(filepath.Dir(path), 0o700); err != nil {
 		return err
 	}
 	return config.AtomicWriteFile(path, []byte(text), 0o600)
