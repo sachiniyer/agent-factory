@@ -54,8 +54,12 @@ func TestMoveSessionBackendReportsEveryRefusalTogether(t *testing.T) {
 	inst := registerHandoffSubject(t, manager, repoID, repoPath, "mover", &handoffBackend{FakeBackend: session.NewFakeBackend()})
 	inst.SetLimitReached(time.Time{})
 
+	// A local session asked back to local: refused, with every reason together.
 	_, err := manager.MoveSessionBackend(HandoffSessionRequest{Title: "mover", RepoID: repoID, Backend: "local"})
-	require.ErrorContains(t, err, "back to local is not available yet")
+	require.Error(t, err)
+	for _, want := range []string{"it already runs on local", "usage limit"} {
+		require.ErrorContains(t, err, want)
+	}
 	_, err = manager.MoveSessionBackend(HandoffSessionRequest{Title: "mover", RepoID: repoID, Backend: "hook", To: "codex"})
 	require.ErrorContains(t, err, "cannot be combined")
 
