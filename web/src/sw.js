@@ -254,13 +254,32 @@ self.addEventListener("push", (event) => {
   event.waitUntil(Promise.allSettled(work));
 });
 
+/** Whether a window shows the app itself: this origin, on a path the daemon
+ *  answers with the app shell (serveSPA: any extensionless route outside /v1,
+ *  or /index.html). A raw /v1/… page — a web tab's preview, an API response —
+ *  is on this origin too, and is never the one to navigate. */
+function isAppWindow(href) {
+  let url;
+  try {
+    url = new URL(href);
+  } catch {
+    return false;
+  }
+  if (url.origin !== self.location.origin) return false;
+  const path = url.pathname;
+  if (path === "/v1" || path.startsWith("/v1/")) return false;
+  const last = path.slice(path.lastIndexOf("/") + 1);
+  return !last.includes(".") || path === "/index.html";
+}
+
 self.addEventListener("notificationclick", (event) => {
   event.notification.close();
   const session = typeof event.notification.data?.session === "string" ? event.notification.data.session : "";
   event.waitUntil((async () => {
     // An app already open is focused and shown the session, not opened twice.
     const windows = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
-    const open = windows.find((c) => new URL(c.url).origin === self.location.origin);
+    const apps = windows.filter((c) => isAppWindow(c.url));
+    const open = apps.find((c) => c.focused) ?? apps[0];
     if (open) {
       // The message goes first, so a focus() the browser refuses (it may,
       // outside a user gesture it still counts) cannot lose the navigation.

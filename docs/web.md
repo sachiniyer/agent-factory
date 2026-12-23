@@ -563,7 +563,8 @@ screen and opened from there, over HTTPS:
 3. Open Agent Factory from the home screen, then turn notifications on there.
 
 The app on the home screen may ask you to sign in again: iOS can keep its
-storage apart from the browser's.
+storage apart from the browser's. Signing out or in again does not change
+notifications: a device stays subscribed until it is turned off there.
 
 Whether another iOS browser's **Add to Home Screen** gives a full web app
 depends on the browser; the button reads **Needs the home screen** until it

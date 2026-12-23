@@ -115,3 +115,26 @@ test("when both the message and focus() fail, the session opens in a new window"
   assert.equal(w.opened.length, 1);
   assert.equal(new URL(w.opened[0]!).hash, "#/session/s-1");
 });
+
+test("a tap picks the app's window, the focused one first, never a /v1 page", async () => {
+  const seen: string[] = [];
+  const win = (url: string, focused: boolean) => ({
+    url, focused, focus: async () => {}, postMessage: () => { seen.push(url); },
+  });
+  const w = loadWorker([
+    win("https://af.example.ts.net/v1/webtab/s-1/dev/", true), // a preview, focused
+    win("https://af.example.ts.net/app.js", false),
+    win("https://other.example/#/session/x", true),
+    win("https://af.example.ts.net/#/session/a", false),
+    win("https://af.example.ts.net/tasks", true),
+  ]);
+  await w.fire("notificationclick", { notification: { close: () => {}, data: { session: "s-1" } } });
+  assert.deepEqual(seen, ["https://af.example.ts.net/tasks"]);
+  assert.equal(w.opened.length, 0);
+});
+
+test("with only /v1 pages open, a tap opens the app", async () => {
+  const w = loadWorker([{ url: "https://af.example.ts.net/v1/webtab/s-1/dev/", focused: true, focus: async () => {}, postMessage: () => {} }]);
+  await w.fire("notificationclick", { notification: { close: () => {}, data: { session: "s-1" } } });
+  assert.equal(w.opened.length, 1);
+});

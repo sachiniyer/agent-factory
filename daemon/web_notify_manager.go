@@ -57,19 +57,6 @@ func (m *Manager) webNotifyLookup(id string) (webNotifyRow, bool) {
 	return webNotifyRow{}, false
 }
 
-// webNotifyBadge counts the sessions that need the user, over all projects.
-// A request exists only on a live row: it is refused on, and dropped from,
-// one that is lost, dead, archived or at a limit.
-func (m *Manager) webNotifyBadge() int {
-	n := 0
-	for _, inst := range m.webNotifyInstances() {
-		if inst.Attention() != nil {
-			n++
-		}
-	}
-	return n
-}
-
 // startWebNotifyLoop loads the record, then sweeps every restored row once,
 // so a request raised just before a restart is still announced and a record
 // entry for a session that is gone or no longer waiting is pruned. The

@@ -1,0 +1,96 @@
+{
+  "_comment": "Who needs the user, by one rule for the app (web/src/status.ts hasAttention) and the daemon's badge (daemon/web_notify_count.go). Both test suites read these cases. Liveness: 0 unset, 1 running, 2 ready, 3 lost, 4 dead, 5 archived, 6 limit. in_flight_op: 0 none, 1 creating.",
+  "cases": [
+    {
+      "name": "attention on ready and working rows counts",
+      "sessions": [
+        {"repo": "r1", "id": "a", "title": "a", "liveness": 2, "attention": true},
+        {"repo": "r1", "id": "b", "title": "b", "liveness": 1, "attention": true},
+        {"repo": "r1", "id": "c", "title": "c", "liveness": 0, "attention": true},
+        {"repo": "r1", "id": "d", "title": "d", "liveness": 2}
+      ],
+      "questions": [],
+      "want": 3
+    },
+    {
+      "name": "an open question to the human counts without attention",
+      "sessions": [
+        {"repo": "r1", "id": "a", "title": "alpha", "liveness": 2},
+        {"repo": "r1", "id": "b", "title": "beta", "liveness": 2}
+      ],
+      "questions": [
+        {"repo": "r1", "from": "alpha", "to": "human"},
+        {"repo": "r1", "from": "beta", "to": "alpha"},
+        {"repo": "r1", "from": "human", "to": "beta"}
+      ],
+      "want": 1
+    },
+    {
+      "name": "attention and a question on one session count once",
+      "sessions": [
+        {"repo": "r1", "id": "a", "title": "alpha", "liveness": 1, "attention": true}
+      ],
+      "questions": [
+        {"repo": "r1", "from": "alpha", "to": "human"},
+        {"repo": "r1", "from": "alpha", "to": "human"}
+      ],
+      "want": 1
+    },
+    {
+      "name": "a stamped question follows the session id, not the title",
+      "sessions": [
+        {"repo": "r1", "id": "s-new", "title": "renamed", "liveness": 2},
+        {"repo": "r1", "id": "s-other", "title": "alpha", "liveness": 2}
+      ],
+      "questions": [
+        {"repo": "r1", "from": "alpha", "from_session_id": "s-new", "to": "human"}
+      ],
+      "want": 1
+    },
+    {
+      "name": "a question matches only in its own project",
+      "sessions": [
+        {"repo": "r2", "id": "a", "title": "alpha", "liveness": 2}
+      ],
+      "questions": [
+        {"repo": "r1", "from": "alpha", "to": "human"}
+      ],
+      "want": 0
+    },
+    {
+      "name": "lost, dead, archived and limit rows never count",
+      "sessions": [
+        {"repo": "r1", "id": "l", "title": "l", "liveness": 3, "attention": true},
+        {"repo": "r1", "id": "d", "title": "d", "liveness": 4, "attention": true},
+        {"repo": "r1", "id": "x", "title": "x", "liveness": 5, "attention": true},
+        {"repo": "r1", "id": "m", "title": "m", "liveness": 6, "attention": true}
+      ],
+      "questions": [
+        {"repo": "r1", "from": "l", "to": "human"},
+        {"repo": "r1", "from": "x", "to": "human"},
+        {"repo": "r1", "from": "m", "to": "human"}
+      ],
+      "want": 0
+    },
+    {
+      "name": "an operation in flight reads working; a pending kill reads dead",
+      "sessions": [
+        {"repo": "r1", "id": "o", "title": "o", "liveness": 3, "in_flight_op": 1, "attention": true},
+        {"repo": "r1", "id": "k", "title": "k", "liveness": 2, "user_killed": true, "attention": true}
+      ],
+      "questions": [],
+      "want": 1
+    },
+    {
+      "name": "an archived row does not take the question from a live one with its title",
+      "sessions": [
+        {"repo": "r1", "id": "old", "title": "alpha", "liveness": 5},
+        {"repo": "r1", "id": "new", "title": "alpha", "liveness": 2}
+      ],
+      "questions": [
+        {"repo": "r1", "from": "alpha", "to": "human"}
+      ],
+      "want": 1
+    }
+  ]
+}
