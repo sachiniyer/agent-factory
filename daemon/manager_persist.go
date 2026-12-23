@@ -74,18 +74,24 @@ var testHookPersistInstanceData = func(string, session.InstanceData) error { ret
 var errStorageIdentityChanged = errors.New("identity changed in storage")
 
 func persistInstanceData(repoID string, data session.InstanceData) error {
-	return persistInstancesData(repoID, []session.InstanceData{data})[0]
+	errs, fileErr := persistInstancesData(repoID, []session.InstanceData{data})
+	if fileErr != nil {
+		return fileErr
+	}
+	return errs[0]
 }
 
 // persistInstancesData is persistInstanceData for several rows of one repo in
-// ONE read-modify-write of its instances file, returning each row's outcome in
-// order. Every row is matched and refused exactly as persistInstanceData
-// matches and refuses it, and a refused or hook-failed row leaves the others
-// to land. One write matters on a large home: a write re-reads and
-// re-serializes every stored row, so a pass that flags thousands of rows one
-// write at a time cost thousands of whole-file rewrites (#6976).
-func persistInstancesData(repoID string, rows []session.InstanceData) []error {
-	errs := make([]error, len(rows))
+// ONE read-modify-write of its instances file. errs holds each row's own
+// outcome, in order; fileErr is a failure of the file itself, which no row
+// reached, and is returned with errs nil. Every row is matched and refused
+// exactly as persistInstanceData matches and refuses it, and a refused or
+// hook-failed row leaves the others to land. One write matters on a large
+// home: a write re-reads and re-serializes every stored row, so a pass that
+// flags thousands of rows one write at a time cost thousands of whole-file
+// rewrites (#6976).
+func persistInstancesData(repoID string, rows []session.InstanceData) (errs []error, fileErr error) {
+	errs = make([]error, len(rows))
 	pending := make(map[int]session.InstanceData, len(rows))
 	for i, data := range rows {
 		data = data.ForStorage()
@@ -96,7 +102,7 @@ func persistInstancesData(repoID string, rows []session.InstanceData) []error {
 		pending[i] = data
 	}
 	if len(pending) == 0 {
-		return errs
+		return errs, nil
 	}
 	found := make(map[int]bool, len(pending))
 	sameTitleDifferentID := make(map[int]bool)
@@ -105,17 +111,18 @@ func persistInstancesData(repoID string, rows []session.InstanceData) []error {
 		if err := json.Unmarshal(raw, &existing); err != nil {
 			return nil, fmt.Errorf("failed to parse existing instances: %w", err)
 		}
+		byTitle := make(map[string][]int, len(existing))
+		for j := range existing {
+			byTitle[existing[j].Title] = append(byTitle[existing[j].Title], j)
+		}
 		for i, data := range pending {
 			// Prefer the row whose stable id matches; only if NO same-titled row
-			// shares this id do we treat it as an identity change. Scanning the
-			// whole slice (rather than deciding on the first title hit) keeps a
-			// stray duplicate-title row — a foreign id ordered before the real
-			// one — from masking the legitimate write and failing a live caller
+			// shares this id do we treat it as an identity change. Scanning every
+			// same-titled row (rather than deciding on the first) keeps a stray
+			// duplicate-title row — a foreign id ordered before the real one —
+			// from masking the legitimate write and failing a live caller
 			// (Greptile P1).
-			for j := range existing {
-				if existing[j].Title != data.Title {
-					continue
-				}
+			for _, j := range byTitle[data.Title] {
 				if stableIDCompatible(existing[j].ID, data.ID) {
 					existing[j] = data
 					found[i] = true
@@ -133,10 +140,7 @@ func persistInstancesData(repoID string, rows []session.InstanceData) []error {
 		}
 		return json.MarshalIndent(existing, "", "  ")
 	}); err != nil {
-		for i := range pending {
-			errs[i] = err
-		}
-		return errs
+		return nil, err
 	}
 	for i, data := range pending {
 		switch {
@@ -147,7 +151,7 @@ func persistInstancesData(repoID string, rows []session.InstanceData) []error {
 			errs[i] = fmt.Errorf("instance %q not found in storage", data.Title)
 		}
 	}
-	return errs
+	return errs, nil
 }
 
 // renameInstanceDataTitle rewrites the on-disk record currently stored under
