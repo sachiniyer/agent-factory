@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"testing"
 	"time"
 
@@ -295,4 +296,35 @@ func TestAskList_FromSessionReachesTheDaemon(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "worker-1", got.From)
 	assert.Equal(t, "sess-old", got.FromSessionID)
+}
+
+// An older daemon ignores from_session_id and returns every asker's questions,
+// none stamped. The CLI re-applies the asker rule, so --from-session alone
+// lists nothing it cannot vouch for, and a stamped question from a current
+// daemon passes through.
+func TestAskList_FromSessionAgainstAnOlderDaemon(t *testing.T) {
+	setupRepoForCmd(t)
+	t.Setenv("TMUX", "")
+	resetAskFlags(t)
+	prevFrom, prevSession := askListFromFlag, askListFromSessionFlag
+	askListFromFlag, askListFromSessionFlag = "", "sess-old"
+	t.Cleanup(func() { askListFromFlag, askListFromSessionFlag = prevFrom, prevSession })
+
+	views := []daemon.QuestionView{{ID: "q-legacy", From: "worker"}, {ID: "q-other", From: "peer"}}
+	stubMailRoute(t, func(_ string, _, resp any) error {
+		resp.(*daemon.ListQuestionsResponse).Questions = slices.Clone(views)
+		return nil
+	})
+	out, err := runCmdCaptureStdout(t, askListCmd, nil)
+	require.NoError(t, err)
+	assert.JSONEq(t, `[]`, string(out))
+
+	views = append(views, daemon.QuestionView{ID: "q-mine", From: "worker-1", FromSessionID: "sess-old"},
+		daemon.QuestionView{ID: "q-theirs", From: "worker", FromSessionID: "sess-new"})
+	out, err = runCmdCaptureStdout(t, askListCmd, nil)
+	require.NoError(t, err)
+	var got []daemon.QuestionView
+	require.NoError(t, json.Unmarshal(out, &got))
+	require.Len(t, got, 1)
+	assert.Equal(t, "q-mine", got[0].ID)
 }

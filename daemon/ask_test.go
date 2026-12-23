@@ -12,6 +12,7 @@ package daemon
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"strings"
 	"sync"
@@ -516,4 +517,19 @@ func TestAsk_ListMatchesTheAskersSessionID(t *testing.T) {
 		RepoID: f.repoA, State: QuestionStateAnswered, From: "me", FromSessionID: "a-later-me",
 	}, &list))
 	assert.Empty(t, list.Questions, "a later holder of the title does not inherit it")
+}
+
+// A plain send cannot forge a question's asker id (#8668): histories match on
+// it alone, so a question naming another session's id would land in that
+// session's history. Only AskQuestion stamps it.
+func TestMailSend_RefusesAQuestionNamingAnAskerID(t *testing.T) {
+	f := newMailFixture(t)
+	forged := json.RawMessage(`{"question":"Which?","options":[{"label":"a"}],"from_session_id":"` + f.peer.ID + `"}`)
+	err := f.sendErr(t, SendMailRequest{SessionID: f.me.ID, To: "human", Type: string(mail.TypeQuestion), Payload: forged})
+	require.Error(t, err)
+	assert.Equal(t, http.StatusBadRequest, mailHTTPStatus(t, err))
+
+	var list ListQuestionsResponse
+	require.NoError(t, f.cs.listQuestions(ListQuestionsRequest{RepoID: f.repoA, State: "all", FromSessionID: f.peer.ID}, &list))
+	assert.Empty(t, list.Questions, "nothing was stored under the peer's id")
 }

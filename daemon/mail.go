@@ -577,6 +577,13 @@ func (s *controlServer) sendMail(req SendMailRequest, resp *SendMailResponse) er
 				"unknown mail type %q (want one of %v)", req.Type, mail.AllTypes)}
 		}
 	}
+	// A question's from_session_id is the asker's id, which only AskQuestion
+	// stamps; histories match on it alone, so a plain send carrying one could
+	// plant a question in another session's history (#8668).
+	if q, _ := mail.DecodeQuestion(mail.Message{Type: msgType, Payload: req.Payload}); q.FromSessionID != "" {
+		return &mailError{http.StatusBadRequest, fmt.Sprintf(
+			"%s: from_session_id is stamped by the daemon — ask with `af ask` instead of sending it in a payload", MailBadRequestLead)}
+	}
 	// reply_to is a message id (the dispatch this closes, the question this
 	// answers), stored as sent — the send verb does not resolve it.
 	recipients, err := s.expandMailAddress(req.To, caller.repoID)

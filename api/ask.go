@@ -2,6 +2,7 @@ package api
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -312,7 +313,13 @@ var askListCmd = &cobra.Command{
 			if err := callMailRoute("ListQuestions", req, &resp); err != nil {
 				return nil, err
 			}
-			out := mailListOrEmpty(resp.Questions)
+			// A daemon older than #8668 ignores from_session_id and would hand
+			// back every asker's questions, so the asker rule is re-applied
+			// here; against a current daemon it drops nothing.
+			asker := mail.QuestionFilter{From: req.From, Since: req.Since, FromSessionID: req.FromSessionID}
+			out := mailListOrEmpty(slices.DeleteFunc(resp.Questions, func(q daemon.QuestionView) bool {
+				return !asker.MatchesAsker(q.From, q.FromSessionID, q.CreatedAt)
+			}))
 			for i := range out {
 				out[i] = askViewOrEmpty(out[i])
 			}
