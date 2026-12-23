@@ -44,7 +44,9 @@ that accumulate silently rather than failing loudly:
   `af sessions kill --forget-record` that drops only af's record and leaves the
   workspace, branch and git registration in place. A warning, never a failure,
   and `--fix` forgets nothing. Past five marked sessions, doctor lists the oldest
-  five and one summary row with the total and how to list the rest.
+  five and one summary row with the total and how to list the rest with each
+  one's project; when any of the rest is an ssh, sandbox or hook session, it
+  says to forget those only after confirming the sandbox is gone.
 
 `af doctor` exits 1 when unresolved actionable issues remain **or** any check
 stopped before finishing, and 0 when neither is present. An incomplete-only run

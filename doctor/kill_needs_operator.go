@@ -82,14 +82,29 @@ func checkKillNeedsOperator(ctx *scanContext, report *Report, health daemon.Heal
 			session.KillForgetRemedy(inst), false)
 	}
 	// A real install can carry more than a hundred (#8265): name the first few
-	// above, then one row with the total and the way to list the rest.
+	// above, then one row with the total and the way to list the rest. The
+	// unlisted rows get only this row's remedy, so it keeps the off-box
+	// condition KillForgetRemedy puts on each listed one: af takes the
+	// operator's word that such a sandbox is gone.
 	if len(marked) > killNeedsOperatorShown {
+		offBox := 0
+		for _, inst := range marked[killNeedsOperatorShown:] {
+			if session.OffBoxForgettable(inst.BackendType) {
+				offBox++
+			}
+		}
+		remedy := "list every one, with its project, using `af sessions list --all | jq -r '.[] | select(.kill_needs_operator) | \"\\(.worktree.repo_path)\\t\\(.title)\"'`. " +
+			"Each takes the remedy shown above, `af sessions kill --repo <project> --forget-record <title>` (leave out `--repo` when the project column is empty): " +
+			"it drops only af's record and deletes, moves and deregisters nothing — the workspace, its branch and its git registration stay for you to inspect and remove by hand"
+		switch {
+		case offBox == 1:
+			remedy += ". 1 of them is an ssh, sandbox or hook session: forget it only after you have confirmed its sandbox is gone, because af takes your word for it"
+		case offBox > 1:
+			remedy += fmt.Sprintf(". %d of them are ssh, sandbox or hook sessions: forget each only after you have confirmed its sandbox is gone, because af takes your word for it", offBox)
+		}
 		report.Warn(sectionDaemon, "kill needs operator",
 			fmt.Sprintf("%d sessions need operator action; the oldest %d are listed above and %d more are not shown",
 				len(marked), killNeedsOperatorShown, len(marked)-killNeedsOperatorShown),
-			"list every one with `af sessions list --all | jq -r '.[] | select(.kill_needs_operator) | .title'`. "+
-				"Each takes the remedy shown above, `af sessions kill --forget-record <title>` (with `--repo` when the title is not in the current project): "+
-				"it drops only af's record and deletes, moves and deregisters nothing — the workspace, its branch and its git registration stay for you to inspect and remove by hand",
-			false)
+			remedy, false)
 	}
 }

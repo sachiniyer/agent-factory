@@ -188,3 +188,37 @@ func TestCheckKillNeedsOperatorSummarizesALargeFleet(t *testing.T) {
 		"says what the command does not touch")
 	require.Empty(t, report.Findings, "no fixable finding, so --fix forgets nothing")
 }
+
+// An off-box row past the cap gets only the summary's remedy, and the forget
+// path takes the operator's word that its sandbox is gone — so the summary must
+// carry that condition whenever an unlisted row is off-box (#8707 review).
+func TestCheckKillNeedsOperatorSummaryKeepsTheOffBoxCondition(t *testing.T) {
+	mark := func(title, backend string, age time.Duration) session.InstanceData {
+		return session.InstanceData{ID: "rec-" + title, Title: title, UserKilled: true, BackendType: backend,
+			Worktree: session.GitWorktreeData{RepoPath: "/srv/repo"},
+			KillNeedsOperator: &session.KillNeedsOperatorData{
+				Kind: session.KillNeedsOperatorHandle, Refusal: "refusing", At: time.Now().Add(-age)}}
+	}
+	run := func(lastBackend string) CheckResult {
+		var instances []session.InstanceData
+		for i := range killNeedsOperatorShown {
+			instances = append(instances, mark(fmt.Sprintf("local-%d", i), "", time.Duration(10-i)*time.Hour))
+		}
+		instances = append(instances, mark("unlisted", lastBackend, time.Minute))
+		report := runKillNeedsOperatorCheck(func() ([]session.InstanceData, error) {
+			return instances, nil
+		}, daemon.HealthStatus{})
+		rows := findCheckRows(report, "kill needs operator")
+		require.Len(t, rows, killNeedsOperatorShown+1)
+		require.NotContains(t, rows[killNeedsOperatorShown-1].Detail, "unlisted", "the newest mark is past the cap")
+		return rows[killNeedsOperatorShown]
+	}
+
+	summary := run("ssh")
+	require.Contains(t, summary.Remediation, "1 of them is an ssh, sandbox or hook session")
+	require.Contains(t, summary.Remediation, "only after you have confirmed its sandbox is gone")
+	require.Contains(t, summary.Remediation, `.worktree.repo_path`, "the listing names each row's repo for --repo")
+
+	require.NotContains(t, run("").Remediation, "confirmed its sandbox is gone",
+		"an all-local remainder needs no off-box condition")
+}
