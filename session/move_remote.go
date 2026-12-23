@@ -228,7 +228,7 @@ func (c *remoteAgentClient) moveSnapshot(repo, branch, dir string) (*move.Snapsh
 		}
 		return nil
 	}
-	if err := c.fetchMoveFile("/v1/agent/move-bundle", resp.BundleID, resp.BundleSize, resp.BundleSHA256, final, verify); err != nil {
+	if err := c.fetchMoveFile(moveBundleRoute, resp.BundleID, resp.BundleSize, resp.BundleSHA256, final, verify); err != nil {
 		_ = os.Remove(final)
 		return nil, WorkspaceFacts{}, err
 	}
@@ -286,13 +286,22 @@ func isObjectID(s string, lengths ...int) bool {
 	return true
 }
 
+// moveFileRoute is a route an agent-server serves a kept file from, and how an
+// error names that file.
+type moveFileRoute struct{ path, what string }
+
+var (
+	moveBundleRoute              = moveFileRoute{"/v1/agent/move-bundle", "the move bundle"}
+	moveConversationArchiveRoute = moveFileRoute{"/v1/agent/move-conversation-archive", "the conversation archive"}
+)
+
 // fetchMoveFile streams the file the agent-server keeps under id from route to
 // a temporary name, and renames it to dst only once it is complete: exactly
 // size bytes, the digest the sandbox reported, and whatever verify checks.
-func (c *remoteAgentClient) fetchMoveFile(route, id string, size int64, digest, dst string, verify func(part string) error) error {
+func (c *remoteAgentClient) fetchMoveFile(route moveFileRoute, id string, size int64, digest, dst string, verify func(part string) error) error {
 	ctx, cancel := context.WithTimeout(context.Background(), moveBundleFetchTimeout(size))
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.httpBase+route+"?id="+url.QueryEscape(id), nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.httpBase+route.path+"?id="+url.QueryEscape(id), nil)
 	if err != nil {
 		return err
 	}
@@ -300,12 +309,12 @@ func (c *remoteAgentClient) fetchMoveFile(route, id string, size int64, digest, 
 	req.Header.Set(agentproto.ClientVersionHeader, remoteAgentClientVersion())
 	httpResp, err := c.httpClient.Do(req)
 	if err != nil {
-		return fmt.Errorf("fetching %s: %w", route, c.scrubEndpointURL(err))
+		return fmt.Errorf("fetching %s: %w", route.what, c.scrubEndpointURL(err))
 	}
 	defer httpResp.Body.Close()
 	if httpResp.StatusCode != http.StatusOK {
 		msg, _ := io.ReadAll(io.LimitReader(httpResp.Body, 512))
-		return fmt.Errorf("fetching %s: %s: %s", route, httpResp.Status, strings.TrimSpace(string(msg)))
+		return fmt.Errorf("fetching %s: %s: %s", route.what, httpResp.Status, strings.TrimSpace(string(msg)))
 	}
 	part := dst + ".part"
 	out, err := os.OpenFile(part, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
@@ -328,7 +337,7 @@ func (c *remoteAgentClient) fetchMoveFile(route, id string, size int64, digest, 
 	}
 	if err != nil {
 		_ = os.Remove(part)
-		return fmt.Errorf("fetching %s: %w", route, err)
+		return fmt.Errorf("fetching %s: %w", route.what, err)
 	}
 	return os.Rename(part, dst)
 }

@@ -47,6 +47,7 @@ type moveBackWorld struct {
 	convTranscript string
 	convFail       bool
 	convGrows      bool
+	unrecorded     bool // the sandbox holds a conversation the row never recorded
 	onStop         func()
 	onMeta         func(n int)
 	startErr       error
@@ -201,6 +202,15 @@ func (w *moveBackWorld) agentServer(bundleDir string) http.Handler {
 	mux.HandleFunc("/v1/agent/move-conversation", func(rw http.ResponseWriter, r *http.Request) {
 		var req session.MoveConversationRequest
 		_ = json.NewDecoder(r.Body).Decode(&req)
+		if req.ID == "" {
+			if w.unrecorded {
+				rw.WriteHeader(http.StatusInternalServerError)
+				_ = json.NewEncoder(rw).Encode(map[string]any{"error": map[string]any{"message": "the sandbox holds claude's conversation abc for this workspace, but af did not record it"}})
+				return
+			}
+			envelope(rw, session.MoveConversationResponse{Agent: "claude"})
+			return
+		}
 		transcript := w.convTranscript
 		w.mu.Lock()
 		rechecked := w.metaCalls > 0
@@ -354,6 +364,18 @@ func TestMoveBackCarriesTheConversation(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, w.convTranscript, string(body))
 		require.Equal(t, 1, w.reaps(), "and only then is the sandbox released")
+	})
+	t.Run("a conversation af never recorded refuses before the stop", func(t *testing.T) {
+		w := newMoveBackWorld(t, false)
+		w.unrecorded = true
+		before := w.tip()
+		_, err := w.m.runBackendMove(HandoffSessionRequest{Title: "back", RepoID: w.repoID}, "local", false)
+		require.ErrorContains(t, err, "did not record it")
+		sandbox, local := w.agents()
+		require.True(t, sandbox, "the sandbox's agent was never stopped")
+		require.False(t, local)
+		require.Zero(t, w.reaps())
+		require.Equal(t, before, w.tip())
 	})
 	for name, fail := range map[string]func(*moveBackWorld){
 		"the archive cannot be fetched":          func(w *moveBackWorld) { w.convFail = true },

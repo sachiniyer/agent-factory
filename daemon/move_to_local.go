@@ -124,7 +124,12 @@ func (st *toLocalSteps) Provision(ctx context.Context, s move.Session, _ move.Ho
 // move back.
 func (st *toLocalSteps) SyncAccount(_ context.Context, s move.Session, _ move.Host) error {
 	if !st.conv.HasID() {
-		st.carryReason = "the session recorded no conversation in the sandbox, so the agent starts a fresh conversation with the usual brief"
+		// Asked again now the agent is stopped: only a confirmed "none" starts
+		// fresh, since the sandbox and any copy there are deleted after.
+		if _, _, err := st.source.RemoteMoveConversation("", "", true); err != nil {
+			return fmt.Errorf("carrying the conversation back: %w", err)
+		}
+		st.carryReason = "the sandbox holds no conversation for this session, so the agent starts a fresh conversation with the usual brief"
 		return nil
 	}
 	resp, archive, err := st.source.RemoteMoveConversation(st.conv.ID, st.tmp, false)
@@ -139,13 +144,13 @@ func (st *toLocalSteps) SyncAccount(_ context.Context, s move.Session, _ move.Ho
 	if err != nil {
 		return err
 	}
-	saved, err := session.InstallMoveCarryBack(archive, st.conv, st.workspace, store, saveDir)
+	saved, why, err := session.InstallMoveCarryBack(archive, st.conv, st.workspace, store, saveDir)
 	if err != nil {
 		return fmt.Errorf("carrying the conversation back: %w", err)
 	}
 	st.carriedAt = resp
 	if saved != "" {
-		st.carryReason = fmt.Sprintf("the local copy of the conversation is not an older copy of the sandbox's, so af did not replace it: the sandbox's conversation is saved in %s, and the agent starts a fresh conversation with the usual brief", saved)
+		st.carryReason = fmt.Sprintf("%s: the sandbox's conversation is saved in %s, and the agent starts a fresh conversation with the usual brief", why, saved)
 		return nil
 	}
 	conv := st.conv

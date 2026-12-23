@@ -2,8 +2,7 @@ package session
 
 import (
 	"archive/tar"
-	"bytes"
-	"crypto/sha1" //nolint:gosec // git's blob id, the manifest's own
+	"crypto/sha1" //nolint:gosec // git's blob id
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -13,7 +12,9 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
+	"time"
 
 	"github.com/sachiniyer/agent-factory/config"
 	"github.com/sachiniyer/agent-factory/internal/afhome"
@@ -55,6 +56,10 @@ type MoveConversationResponse struct {
 // which must be id — and, unless metadataOnly, archives it under dir for one
 // fetch from s.
 func (i *Instance) TakeMoveConversation(s *MoveSnapshotServer, id, dir string, metadataOnly bool) (MoveConversationResponse, error) {
+	if id == "" {
+		// No conversation recorded for the row: answer only a confirmed none.
+		return MoveConversationResponse{Agent: i.CurrentAgentName()}, i.noConversationHere()
+	}
 	mc, reason := i.PlanMoveCarry()
 	if mc == nil {
 		return MoveConversationResponse{}, errors.New(reason)
@@ -79,6 +84,73 @@ func (i *Instance) TakeMoveConversation(s *MoveSnapshotServer, id, dir string, m
 	}
 	resp.ArchiveID, err = s.keep(tarPath)
 	return resp, err
+}
+
+// noConversationHere is nil only when the sandbox's store provably holds no
+// conversation for this workspace. af sometimes fails to record a session's
+// conversation id; a move back that started fresh would then delete the only
+// copy with the sandbox. Any conversation found, or a store af cannot read
+// through, is an error: "can't tell" counts as "there is one".
+func (i *Instance) noConversationHere() error {
+	home, err := config.GetConfigDir()
+	if err != nil {
+		return err
+	}
+	i.mu.RLock()
+	agent, account, program := i.currentAgentNameLocked(), i.Account, i.Program
+	i.mu.RUnlock()
+	work := i.GetWorktreePath()
+	root, reason := carrySourceHome(home, agent, account, program, work)
+	if reason != "" {
+		return fmt.Errorf("af cannot tell whether the sandbox holds a conversation for this session: %s", reason)
+	}
+	var found []string
+	switch agent {
+	case tmux.ProgramClaude:
+		launch, err := tmux.CommandEnvironmentFromCommand(program, work)
+		if err != nil || !launch.WorkingDirKnown() {
+			return fmt.Errorf("af cannot tell whether the sandbox holds a conversation for this session: %s", carryNoClaudeDirReason)
+		}
+		projects, complete := claudeProjectSpellings(launch.WorkingDir)
+		if !complete {
+			return fmt.Errorf("af cannot tell whether the sandbox holds a conversation for this session: %s", carrySpellingsUnresolvedReason)
+		}
+		for _, project := range projects {
+			entries, err := os.ReadDir(filepath.Join(root.dir(), project)) // "projects/<name>"
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			} else if err != nil {
+				return fmt.Errorf("af cannot tell whether the sandbox holds a conversation for this session: %w", err)
+			}
+			for _, e := range entries {
+				if id, ok := strings.CutSuffix(e.Name(), ".jsonl"); ok {
+					found = append(found, id)
+				}
+			}
+		}
+	case tmux.ProgramCodex:
+		files, err := codexRolloutFiles(root.dir())
+		if err != nil {
+			return fmt.Errorf("af cannot tell whether the sandbox holds a conversation for this session: %w", err)
+		}
+		paths := make([]string, 0, len(files))
+		for p := range files {
+			paths = append(paths, p)
+		}
+		matches, uncorrelated, _, _ := classifyCodexRolloutFiles(paths, work)
+		if uncorrelated > 0 {
+			return fmt.Errorf("af cannot tell whether the sandbox holds a conversation for this session: %d of its codex rollouts could not be matched to a workspace", uncorrelated)
+		}
+		for _, m := range matches {
+			found = append(found, codexConversationIDFromPath(m))
+		}
+	default:
+		return fmt.Errorf(moveCarryUnsupportedFormat, agent)
+	}
+	if len(found) == 0 {
+		return nil
+	}
+	return fmt.Errorf("the sandbox holds %s's conversation %s for this workspace, but af did not record it as this session's, so it cannot carry it back and it would be lost with the sandbox; keep the session where it is, or copy the conversation out of the sandbox and remove it there, then move again", agent, MoveSafeList(found))
 }
 
 func blobOf(p string) (int64, string, error) {
@@ -128,11 +200,18 @@ func (c *remoteAgentClient) moveConversation(id, dir string, metadataOnly bool) 
 	if err != nil {
 		return resp, "", err
 	}
-	if !slicesContains(h.Features, MoveConversationFeature) {
+	if !slices.Contains(h.Features, MoveConversationFeature) {
 		return resp, "", fmt.Errorf("the sandbox's agent-server cannot hand its conversation back; upgrade the sandbox's af and try again")
 	}
 	if err := c.callWithin("/v1/agent/move-conversation", MoveConversationRequest{ID: id, MetadataOnly: metadataOnly}, &resp, sshProvisionStepTimeout); err != nil {
 		return resp, "", err
+	}
+	if id == "" {
+		// The survey's only good answer is an empty one: no conversation here.
+		if resp.ID != "" || resp.TranscriptBlob != "" || resp.TranscriptSize != 0 || resp.ArchiveID != "" {
+			return resp, "", fmt.Errorf("the sandbox's conversation reply is malformed; refusing it")
+		}
+		return resp, "", nil
 	}
 	switch {
 	case resp.ID != id || !carrySupportedAgent(resp.Agent):
@@ -152,20 +231,11 @@ func (c *remoteAgentClient) moveConversation(id, dir string, metadataOnly bool) 
 	}
 	archive := f.Name()
 	f.Close()
-	if err := c.fetchMoveFile("/v1/agent/move-conversation-archive", resp.ArchiveID, resp.ArchiveSize, resp.ArchiveSHA256, archive, func(string) error { return nil }); err != nil {
+	if err := c.fetchMoveFile(moveConversationArchiveRoute, resp.ArchiveID, resp.ArchiveSize, resp.ArchiveSHA256, archive, func(string) error { return nil }); err != nil {
 		_ = os.Remove(archive)
 		return resp, "", err
 	}
 	return resp, archive, nil
-}
-
-func slicesContains(xs []string, x string) bool {
-	for _, v := range xs {
-		if v == x {
-			return true
-		}
-	}
-	return false
 }
 
 // RemoteMoveConversation measures (metadata only) or fetches into dir the
@@ -191,118 +261,141 @@ var codexRolloutRE = regexp.MustCompile(`^sessions/[0-9]{4}/[0-9]{2}/[0-9]{2}/ro
 // installed at here, built from the row's own agent and id: for claude the
 // transcript <id>.jsonl and files below <id>/ in the one project directory this
 // worktree names; for codex one rollout file whose name ends in the id. Any
-// other name is refused.
-func carryBackPath(agent, id, project, name string) (string, error) {
+// other name is refused, and so is a claude per-session file named like a
+// transcript at the top of <id>/. transcript reports the conversation itself.
+func carryBackPath(agent, id, project, name string) (dst string, transcript bool, err error) {
 	if name == "" || path.IsAbs(name) || path.Clean(name) != name || strings.HasPrefix(name, "../") || name == ".." {
-		return "", fmt.Errorf("the archive names %q", name)
+		return "", false, fmt.Errorf("the archive names %q", name)
 	}
 	switch agent {
 	case tmux.ProgramClaude:
 		parts := strings.SplitN(name, "/", 3)
 		if len(parts) == 3 && parts[0] == "projects" {
 			if parts[2] == id+".jsonl" {
-				return path.Join("projects", project, id+".jsonl"), nil
+				return path.Join("projects", project, id+".jsonl"), true, nil
 			}
-			if rest, ok := strings.CutPrefix(parts[2], id+"/"); ok && rest != "" {
-				return path.Join("projects", project, id, rest), nil
+			if rest, ok := strings.CutPrefix(parts[2], id+"/"); ok && rest != "" && (strings.Contains(rest, "/") || !strings.HasSuffix(rest, ".jsonl")) {
+				return path.Join("projects", project, id, rest), false, nil
 			}
 		}
 	case tmux.ProgramCodex:
 		if codexRolloutRE.MatchString(name) && strings.HasSuffix(name, "-"+id+".jsonl") {
-			return name, nil
+			return name, true, nil
 		}
 	}
-	return "", fmt.Errorf("the archive names %q, which is not this session's conversation", name)
+	return "", false, fmt.Errorf("the archive names %q, which is not this session's conversation", name)
 }
 
 // InstallMoveCarryBack installs the archive's conversation into store (the
-// session's local provider store) for conv, filing claude's under worktree. A
-// transcript already here is replaced only when it is an exact byte prefix of
-// the incoming one — the round trip's older copy; any other case, and any
-// install that fails, saves the files in saveDir (0700, kept) instead. It
-// returns the saved directory, or "" when installed; an error means neither.
-func InstallMoveCarryBack(archive string, conv AgentConversationData, worktree string, store carryRoot, saveDir string) (string, error) {
+// session's local provider store) for conv, filing claude's under worktree,
+// with the account swap's copy: a local transcript is replaced only when it is
+// shorter and a prefix of the incoming one — the round trip's older copy.
+// Otherwise — a longer or different local copy, a codex rollout for the id at
+// another path, or an install that fails — the files are saved instead, in a
+// directory of their own below saveDir (0700, kept; each move back gets its
+// own), and why says which. It returns the saved directory, or "" when
+// installed; an error means neither.
+func InstallMoveCarryBack(archive string, conv AgentConversationData, worktree string, store carryRoot, saveDir string) (saved, why string, err error) {
 	project := ""
 	if conv.Agent == tmux.ProgramClaude {
 		real, err := filepath.EvalSymlinks(worktree)
 		if err != nil {
-			return "", err
+			return "", "", err
 		}
 		project = claudeProjectName(real)
 	}
 	stage, err := os.MkdirTemp(filepath.Dir(archive), "af-carry-back-")
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	defer os.RemoveAll(stage)
 	transcript, err := extractCarryBack(archive, conv, project, stage)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
-	if prefix, perr := isPrefixOf(filepath.Join(store.dir(), transcript), filepath.Join(stage, transcript)); perr == nil && prefix {
-		if ierr := installCarryBack(stage, store, transcript, conv); ierr == nil {
-			return "", nil
+	if why = carryBackConflict(store, transcript, conv); why == "" {
+		if why = installCarryBack(stage, store, transcript, conv); why == "" {
+			return "", "", nil
 		}
 	}
-	if err := afhome.MkdirAll(filepath.Dir(saveDir), 0o700); err != nil {
-		return "", err
+	if err := afhome.MkdirAll(saveDir, 0o700); err != nil {
+		return "", "", err
 	}
-	if err := os.Rename(stage, saveDir); err != nil {
-		return "", fmt.Errorf("saving the conversation in %s: %w", saveDir, err)
+	// A directory of its own: an earlier move back's save stays as it is.
+	dst, err := os.MkdirTemp(saveDir, time.Now().UTC().Format("20060102T150405Z")+"-")
+	if err != nil {
+		return "", "", err
 	}
-	return saveDir, os.Chmod(saveDir, 0o700)
+	// os.Rename will not replace a directory: free the unique name, then take it.
+	if err := os.Remove(dst); err != nil {
+		return "", "", err
+	}
+	if err := os.Rename(stage, dst); err != nil {
+		return "", "", fmt.Errorf("saving the conversation in %s: %w", dst, err)
+	}
+	return dst, why, os.Chmod(dst, 0o700)
+}
+
+// carryBackConflict is why a codex rollout cannot be installed at transcript:
+// the local store holds this id's rollout elsewhere (another date), and a
+// second one would leave codex resume to choose. "" when there is none.
+func carryBackConflict(store carryRoot, transcript string, conv AgentConversationData) string {
+	if conv.Agent != tmux.ProgramCodex {
+		return ""
+	}
+	files, err := codexRolloutFiles(store.dir())
+	if err != nil {
+		return fmt.Sprintf("af could not list the local codex store (%v)", err)
+	}
+	want := filepath.Join(store.dir(), filepath.FromSlash(transcript))
+	for f := range files {
+		if strings.EqualFold(codexConversationIDFromPath(f), conv.ID) && f != want {
+			return fmt.Sprintf("the local codex store already holds this conversation at %s, so af did not add a second copy", f)
+		}
+	}
+	return ""
 }
 
 // installCarryBack copies the staged files into store with the account swap's
-// copy — the per-session files first, the transcript last.
-func installCarryBack(stage string, store carryRoot, transcript string, conv AgentConversationData) error {
+// copy — the per-session files first, the transcript last — and returns why
+// the conversation was not installed, or "".
+func installCarryBack(stage string, store carryRoot, transcript string, conv AgentConversationData) string {
+	const partial = "; per-session files copied before the failure stay in the local store, beside the local copy"
 	src := ambientCarryRoot(stage)
 	if aux := strings.TrimSuffix(transcript, ".jsonl"); conv.Agent == tmux.ProgramClaude {
 		if _, err := os.Stat(filepath.Join(stage, aux)); err == nil {
 			if err := carryConversationTree(src, store, aux); err != nil {
-				return err
+				return fmt.Sprintf("installing the conversation here failed (%v)%s", err, partial)
 			}
 		}
 	}
-	_, err := carryConversationFileOutcome(src, store, transcript, true)
-	return err
-}
-
-// isPrefixOf reports whether the file at local is absent or an exact byte
-// prefix of the one at incoming.
-func isPrefixOf(local, incoming string) (bool, error) {
-	a, err := os.Open(local)
-	if errors.Is(err, os.ErrNotExist) {
-		return true, nil
-	} else if err != nil {
-		return false, err
+	outcome, err := carryConversationFileOutcome(src, store, transcript, true)
+	var ce *carryError
+	if errors.As(err, &ce) && ce.reason == carryTargetDivergesReason {
+		return "the local copy of the conversation differs from the sandbox's, so af did not replace it"
 	}
-	defer a.Close()
-	b, err := os.Open(incoming)
 	if err != nil {
-		return false, err
+		return fmt.Sprintf("installing the conversation here failed (%v)%s", err, partial)
 	}
-	defer b.Close()
-	bufA, bufB := make([]byte, 64<<10), make([]byte, 64<<10)
-	for {
-		n, rerr := io.ReadFull(a, bufA)
-		if n > 0 {
-			if m, _ := io.ReadFull(b, bufB[:n]); m != n || !bytes.Equal(bufA[:n], bufB[:n]) {
-				return false, nil
-			}
-		}
-		if rerr == io.EOF || rerr == io.ErrUnexpectedEOF {
-			return true, nil
-		} else if rerr != nil {
-			return false, rerr
-		}
+	if outcome.installed {
+		discardCarryDisplacement(store, transcript, outcome)
+		return ""
 	}
+	// Kept: the local copy already holds every incoming byte. Equal is done;
+	// longer is a newer copy that must not be resumed in place of the sandbox's.
+	local, lerr := os.Stat(filepath.Join(store.dir(), transcript))
+	incoming, ierr := os.Stat(filepath.Join(stage, transcript))
+	if lerr == nil && ierr == nil && local.Size() == incoming.Size() {
+		return ""
+	}
+	return "the local copy of the conversation is longer than the sandbox's, so af did not replace it"
 }
 
 // extractCarryBack writes the archive's files into stage at the paths
 // carryBackPath builds — regular files only, 0600, each name once, within the
-// caps — and proves each against the manifest's blob id. It returns the
-// transcript's path.
+// caps — and returns the transcript's path. The transcript is the one entry at
+// the path this side expects, exactly once; the archive's manifest, as
+// untrusted as its files, is not read.
 func extractCarryBack(archive string, conv AgentConversationData, project, stage string) (string, error) {
 	f, err := os.Open(archive)
 	if err != nil {
@@ -310,9 +403,8 @@ func extractCarryBack(archive string, conv AgentConversationData, project, stage
 	}
 	defer f.Close()
 	tr := tar.NewReader(f)
-	got := map[string]string{} // archive name → blob
-	where := map[string]string{}
-	var manifest []byte
+	seen := map[string]bool{}
+	transcript := ""
 	var total int64
 	for {
 		h, err := tr.Next()
@@ -325,64 +417,53 @@ func extractCarryBack(archive string, conv AgentConversationData, project, stage
 		if h.Typeflag != tar.TypeReg {
 			return "", fmt.Errorf("the archive holds %q, which is not a regular file", h.Name)
 		}
-		if h.Size < 0 || h.Size > carryBackMaxFileBytes || len(got) >= carryBackMaxEntries {
+		if h.Size < 0 || h.Size > carryBackMaxFileBytes || len(seen) >= carryBackMaxEntries {
 			return "", fmt.Errorf("the archive exceeds af's bounds at %q", h.Name)
 		}
 		if total += h.Size; total > MoveBundleMaxBytes {
 			return "", fmt.Errorf("the archive exceeds af's bounds")
 		}
-		if h.Name == "manifest" && manifest == nil {
-			if manifest, err = io.ReadAll(io.LimitReader(tr, 1<<20)); err != nil {
-				return "", err
-			}
+		if h.Name == "manifest" {
 			continue
 		}
 		name, ok := strings.CutPrefix(h.Name, "files/")
-		if !ok || got[name] != "" || manifest != nil {
+		if !ok || seen[name] {
 			return "", fmt.Errorf("the archive holds %q out of place", h.Name)
 		}
-		dst, err := carryBackPath(conv.Agent, conv.ID, project, name)
+		seen[name] = true
+		dst, isTranscript, err := carryBackPath(conv.Agent, conv.ID, project, name)
 		if err != nil {
 			return "", err
 		}
-		if got[name], err = writeStaged(filepath.Join(stage, filepath.FromSlash(dst)), tr, h.Size); err != nil {
+		if isTranscript {
+			if transcript != "" {
+				return "", fmt.Errorf("the archive holds more than one transcript for this conversation")
+			}
+			transcript = dst
+		}
+		if err := writeStaged(filepath.Join(stage, filepath.FromSlash(dst)), tr, h.Size); err != nil {
 			return "", err
 		}
-		where[name] = dst
 	}
-	lines := strings.Split(strings.TrimSuffix(string(manifest), "\n"), "\n")
-	if len(manifest) == 0 || len(lines) != len(got) {
-		return "", fmt.Errorf("the archive's manifest does not match its files")
-	}
-	transcript := ""
-	for _, l := range lines {
-		blob, name, ok := strings.Cut(l, " ")
-		if !ok || got[name] != blob {
-			return "", fmt.Errorf("a carried file differs from the manifest; nothing was installed")
-		}
-		transcript = where[name] // the manifest lists the transcript last
-	}
-	if !strings.HasSuffix(transcript, conv.ID+".jsonl") {
-		return "", fmt.Errorf("the archive's transcript is not this session's conversation")
+	if transcript == "" {
+		return "", fmt.Errorf("the archive holds no transcript for this session's conversation")
 	}
 	return transcript, nil
 }
 
-func writeStaged(p string, r io.Reader, size int64) (string, error) {
+func writeStaged(p string, r io.Reader, size int64) error {
 	if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
-		return "", err
+		return err
 	}
 	out, err := os.OpenFile(p, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 	if err != nil {
-		return "", err
+		return err
 	}
-	h := sha1.New() //nolint:gosec // git's blob id
-	fmt.Fprintf(h, "blob %d\x00", size)
-	_, err = io.Copy(io.MultiWriter(out, h), io.LimitReader(r, size))
+	_, err = io.Copy(out, io.LimitReader(r, size))
 	if cerr := out.Close(); err == nil {
 		err = cerr
 	}
-	return hex.EncodeToString(h.Sum(nil)), err
+	return err
 }
 
 // MoveBackStore is the local provider store i's conversation is installed in:
