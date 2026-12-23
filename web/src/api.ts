@@ -816,7 +816,7 @@ export interface CheckSessionMoveResult {
 }
 
 const BACKEND_MOVE_UNSUPPORTED =
-  "daemon does not serve moving a session between backends (likely an older daemon — upgrade it); nothing was changed";
+  "Daemon does not serve moving a session between backends (likely an older daemon — upgrade it); nothing was changed";
 
 /** A route an older daemon does not serve, said as such: nothing ran. */
 function moveRouteMissing(e: unknown): unknown {

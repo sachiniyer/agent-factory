@@ -20,6 +20,17 @@ export function moveListLines(items: string[]): string[] {
   return more > 0 ? [...shown, `and ${more} more`] : shown;
 }
 
+/** Where a failed move is reported (#8656 7b review). The move takes minutes,
+ *  so its dialog may be gone (Esc, a backdrop tap) by the time it fails: a
+ *  committed move is a confirmed outcome; a reply that never came (a dropped
+ *  connection, a backgrounded phone) is an uncertain one, never a failure; a
+ *  real failure goes to its dialog while it is open, else to the notices. */
+export function moveFailureRoute(committed: boolean, uncertain: boolean, dialogOpen: boolean): "confirmed" | "uncertain" | "dialog" | "failed" {
+  if (committed) return "confirmed";
+  if (uncertain) return "uncertain";
+  return dialogOpen ? "dialog" : "failed";
+}
+
 /** What the dialog offers for a check's answer: refused, a discard question,
  *  or the plain move. Pure, so the copy and the rule are testable without a DOM. */
 export function moveDecision(res: CheckSessionMoveResult): "refused" | "discard" | "move" {
@@ -57,7 +68,9 @@ export function moveModal(
   let discard: string[] = [];
 
   const showList = (items: string[]): void => {
-    list.replaceChildren(...moveListLines(items).map((line) => h("li", {}, line)));
+    // <bdi>: a sandbox-chosen name with bidi controls stays inside its own entry,
+    // so one file cannot read as another in the list being consented to.
+    list.replaceChildren(...moveListLines(items).map((line) => h("li", {}, h("bdi", {}, line))));
     list.hidden = false;
   };
   void callbacks.check().then((res) => {

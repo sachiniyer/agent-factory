@@ -7327,7 +7327,7 @@ ${mismatch}` : mismatch, MUTATION_COMMITTED_ERROR_CODE);
   }
   return result;
 }
-var BACKEND_MOVE_UNSUPPORTED = "daemon does not serve moving a session between backends (likely an older daemon \u2014 upgrade it); nothing was changed";
+var BACKEND_MOVE_UNSUPPORTED = "Daemon does not serve moving a session between backends (likely an older daemon \u2014 upgrade it); nothing was changed";
 function moveRouteMissing(e) {
   return e instanceof ApiError && e.status === 404 && e.daemonRejected ? new ApiError(404, BACKEND_MOVE_UNSUPPORTED, e.code, true) : e;
 }
@@ -14599,6 +14599,11 @@ function moveListLines(items) {
   const more = items.length - shown.length;
   return more > 0 ? [...shown, `and ${more} more`] : shown;
 }
+function moveFailureRoute(committed, uncertain, dialogOpen) {
+  if (committed) return "confirmed";
+  if (uncertain) return "uncertain";
+  return dialogOpen ? "dialog" : "failed";
+}
 function moveDecision(res) {
   if ((res.refusals ?? []).length > 0) return "refused";
   return (res.ignored ?? []).length > 0 ? "discard" : "move";
@@ -14619,7 +14624,7 @@ function moveModal(sessionTitle, backend, destination, callbacks) {
   confirmBtn.disabled = true;
   let discard = [];
   const showList = (items) => {
-    list.replaceChildren(...moveListLines(items).map((line) => h("li", {}, line)));
+    list.replaceChildren(...moveListLines(items).map((line) => h("li", {}, h("bdi", {}, line))));
     list.hidden = false;
   };
   void callbacks.check().then((res) => {
@@ -25026,8 +25031,9 @@ function doHandoff() {
     return;
   }
   const target = { id: sel.id, title: sel.title };
+  const invoker = captureModalInvoker();
   if (!canHandoff(sel)) {
-    if (sel.move_to === "local") openMoveModal(target, "local", "local");
+    if (sel.move_to === "local") openMoveModal(target, "local", "local", invoker);
     return;
   }
   const repoPath = sel.worktree?.repo_path ?? "";
@@ -25040,7 +25046,7 @@ function doHandoff() {
       // A local session may move to a hook sandbox: the catalog the new-session
       // form loads says so (#8656).
       loadMoveTarget: () => token === null || repoPath === "" ? Promise.resolve(null) : listBackends(repoPath, token).then((catalog) => moveTargetOption(catalog.backends ?? [])),
-      onMove: (dest) => openMoveModal(target, dest.name, dest.label),
+      onMove: (dest) => openMoveModal(target, dest.name, dest.label, invoker),
       onSubmit: (to, account) => {
         const tok = token;
         if (tok === null || !modal) {
@@ -25051,21 +25057,28 @@ function doHandoff() {
         void handoffSession(target.id, target.title, to, tok, account).then(() => {
           if (modal === m) closeModal();
         }).catch((e) => {
-          if (isMutationCommittedError(e)) {
-            if (modal === m) closeModal();
-            requestResync();
-            surfaceMutationError(e, "confirmed");
+          const route = moveFailureRoute(isMutationCommittedError(e), isMutationOutcomeUncertain(e), modal === m);
+          if (route === "dialog") {
+            m.setBusy(false);
+            m.setError(errorText(e));
             return;
           }
-          m.setBusy(false);
-          m.setError(errorText(e));
+          if (modal === m) closeModal();
+          if (route === "failed") {
+            surfaceMutationError(e, "failed");
+            return;
+          }
+          requestResync();
+          surfaceMutationError(route === "uncertain" ? new Error(`The move response could not confirm the outcome; the session's row shows where it runs. ${errorText(e)}`) : e, route);
         });
       },
       onCancel: closeModal
-    })
+    }),
+    false,
+    invoker
   );
 }
-function openMoveModal(target, backend, destination) {
+function openMoveModal(target, backend, destination, invoker) {
   openModal(
     moveModal(target.title, backend, destination, {
       check: () => token === null ? Promise.reject(new Error("not authorized")) : checkSessionMove(target.id, target.title, backend, token),
@@ -25092,7 +25105,9 @@ function openMoveModal(target, backend, destination) {
         });
       },
       onCancel: closeModal
-    })
+    }),
+    false,
+    invoker
   );
 }
 function doProposal() {

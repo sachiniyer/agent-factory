@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 
 import { ApiError, checkSessionMove, moveSession } from "./api.js";
 import { moveTargetOption } from "./backends.js";
-import { MOVE_LIST_CAP, moveDecision, moveListLines } from "./move_modal.js";
+import { MOVE_LIST_CAP, moveDecision, moveFailureRoute, moveListLines } from "./move_modal.js";
 import { handoffActionVisible } from "./status.js";
 import type { SessionData } from "./types.js";
 
@@ -77,4 +77,12 @@ test("an older daemon without the move routes says so; nothing was changed", asy
   assert.ok(err instanceof ApiError);
   assert.match(err.message, /upgrade it/);
   assert.match(err.message, /nothing was changed/);
+});
+
+test("a failed move is reported where the user will see it, and an unconfirmed one is never called failed", () => {
+  assert.equal(moveFailureRoute(true, false, true), "confirmed", "committed: the session moved");
+  assert.equal(moveFailureRoute(false, true, true), "uncertain", "a dropped reply is not a failure");
+  assert.equal(moveFailureRoute(false, true, false), "uncertain");
+  assert.equal(moveFailureRoute(false, false, true), "dialog", "a failure with its dialog open stays in it");
+  assert.equal(moveFailureRoute(false, false, false), "failed", "after Esc, the notices carry it");
 });

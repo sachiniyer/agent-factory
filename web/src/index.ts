@@ -93,7 +93,7 @@ import { accountSkewMessage } from "./account_scope.js";
 import { type AccountLoginController, loginWithoutPaneCopy, openAccountLogin } from "./account_login_overlay.js";
 import { type ConfigAssistantController, openConfigAssistant } from "./config_assistant.js";
 import { type HostOption, moveTargetOption } from "./backends.js";
-import { moveModal } from "./move_modal.js";
+import { moveFailureRoute, moveModal } from "./move_modal.js";
 import { EventStream, type EventStreamStatus } from "./events.js";
 import {
   addProjectModal,
@@ -3583,10 +3583,13 @@ function doHandoff(): void {
     return;
   }
   const target = { id: sel.id, title: sel.title };
+  // The Handoff action is the invoker of whichever dialog follows, so focus
+  // returns to it even when the move dialog replaces the handoff modal.
+  const invoker = captureModalInvoker();
   if (!canHandoff(sel)) {
     // A hook session cannot swap its agent, but the daemon may offer the move
     // back (#8656): the action then opens the move directly.
-    if (sel.move_to === "local") openMoveModal(target, "local", "local");
+    if (sel.move_to === "local") openMoveModal(target, "local", "local", invoker);
     return;
   }
   const repoPath = sel.worktree?.repo_path ?? "";
@@ -3601,7 +3604,7 @@ function doHandoff(): void {
       loadMoveTarget: () => (token === null || repoPath === ""
         ? Promise.resolve(null)
         : listBackends(repoPath, token).then((catalog) => moveTargetOption(catalog.backends ?? []))),
-      onMove: (dest) => openMoveModal(target, dest.name, dest.label),
+      onMove: (dest) => openMoveModal(target, dest.name, dest.label, invoker),
       onSubmit: (to: string, account?: string) => {
         const tok = token;
         // `=== null` not `!tok`: "" is the authorized-tokenless credential (#1696).
@@ -3615,25 +3618,34 @@ function doHandoff(): void {
             if (modal === m) closeModal();
           })
           .catch((e) => {
-            if (isMutationCommittedError(e)) {
-              if (modal === m) closeModal();
-              requestResync();
-              surfaceMutationError(e, "confirmed");
+            const route = moveFailureRoute(isMutationCommittedError(e), isMutationOutcomeUncertain(e), modal === m);
+            if (route === "dialog") {
+              m.setBusy(false);
+              m.setError(errorText(e));
               return;
             }
-            m.setBusy(false);
-            m.setError(errorText(e));
+            if (modal === m) closeModal();
+            if (route === "failed") {
+              surfaceMutationError(e, "failed");
+              return;
+            }
+            requestResync();
+            surfaceMutationError(route === "uncertain"
+              ? new Error(`The move response could not confirm the outcome; the session's row shows where it runs. ${errorText(e)}`)
+              : e, route);
           });
       },
       onCancel: closeModal,
     }),
+    false,
+    invoker,
   );
 }
 
 /** Opens the move dialog for `target` (#8656): it checks with the daemon, then
  *  moves on confirm. The move takes minutes; the dialog stays busy meanwhile, and
  *  the session's updates repaint the rail as it goes. */
-function openMoveModal(target: { id: string; title: string }, backend: string, destination: string): void {
+function openMoveModal(target: { id: string; title: string }, backend: string, destination: string, invoker: ModalInvoker): void {
   openModal(
     moveModal(target.title, backend, destination, {
       check: () => (token === null ? Promise.reject(new Error("not authorized")) : checkSessionMove(target.id, target.title, backend, token)),
@@ -3663,6 +3675,8 @@ function openMoveModal(target: { id: string; title: string }, backend: string, d
       },
       onCancel: closeModal,
     }),
+    false,
+    invoker,
   );
 }
 
