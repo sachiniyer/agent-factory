@@ -1095,11 +1095,12 @@
         "status": "no"
       },
       "cli": {
-        "status": "no"
+        "status": "yes",
+        "pointer": "api/sessions_handoff.go handoffBackend — `af sessions handoff <title> --backend hook` -> daemon.HandoffSession -> the version-bound HandoffSessionBackend method"
       },
       "verdict": "real-gap",
       "issue": "#8656",
-      "notes": "Staged by the approved split on #8656. The daemon's move (local → hook, fresh conversation) lands first behind the version-bound HandoffSessionBackend method, which no surface calls yet. `af sessions handoff --backend` is PR 2b; the TUI and web backend choice is PR 7, sent only after hook → local (PR 5) has merged."
+      "notes": "Staged by the approved split on #8656. The CLI sets backend (`af sessions handoff --backend hook`, PR 2b) for the daemon's move (local → hook, fresh conversation). The TUI and web backend choice is a tracked gap, PR 7, sent only after hook → local (PR 5) has merged."
     },
     {
       "id": "session.handoff-delivery-confirm",
@@ -2521,6 +2522,7 @@
       "af sessions create --report-to": "session.create.opt.report_to",
       "af sessions get --help": "meta.discovery",
       "af sessions handoff --account": "session.handoff",
+      "af sessions handoff --backend": "session.handoff.backend",
       "af sessions handoff --brief": "session.handoff",
       "af sessions handoff --help": "meta.discovery",
       "af sessions handoff --to": "session.handoff",
@@ -3290,9 +3292,6 @@
         "cli": {
           "id": {
             "ok": "The CLI resolves sessions by title under --repo scoping, exactly as kill/archive/send-prompt do; the stable id is the web client's collision-proof key. Adding it here would be a new CLI concept, not a parity fix."
-          },
-          "backend": {
-            "gap": "session.handoff.backend"
           }
         },
         "tui": {

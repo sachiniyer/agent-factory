@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"sync"
@@ -51,6 +52,14 @@ func (t *moveTracker) isRunning(key string) bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	return t.running[key]
+}
+
+// isRecovering reports whether a recovery is settling key's move now; it holds
+// the op lock through a reap, so a kill answers at once instead of waiting.
+func (t *moveTracker) isRecovering(key string) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.recovering[key]
 }
 
 // claim reserves key for one recovery attempt when none is in flight, its move
@@ -148,7 +157,6 @@ func (m *Manager) RecoverMoves() {
 		if !m.moves.claim(e.key, now) {
 			continue
 		}
-		e := e
 		if !m.launchBackgroundMutation(func(stop <-chan struct{}) { m.recoverMoveEntry(e.repoID, e.key, e.inst, stop) }) {
 			// The daemon is stopping: start nothing; the next daemon recovers it.
 			m.moves.release(e.key)
@@ -159,6 +167,20 @@ func (m *Manager) RecoverMoves() {
 // errMoveRecoveryStoodDown is a recovery that stood down because the daemon
 // began stopping before its next durable effect.
 var errMoveRecoveryStoodDown = errors.New("the daemon is stopping")
+
+// stopContext is a context done when stop closes, so a reap's delete_cmd ends
+// with the daemon rather than outliving it or running out the stop's join.
+func stopContext(stop <-chan struct{}) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		select {
+		case <-stop:
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+	return ctx, cancel
+}
 
 func stopping(stop <-chan struct{}) bool {
 	select {
@@ -199,8 +221,8 @@ func (m *Manager) recoverMoveEntry(repoID, key string, inst *session.Instance, s
 // the session's op lock. It runs as a background mutation, so a daemon stop
 // joins it — and since that join allows seconds while delete_cmd may take up
 // to its 60s bound, it stands down instead of starting any durable effect once
-// stop closes: no reap begins, and a reap that already ran is not followed by
-// a write. Either way the record stays for the next daemon, whose reap of a
+// stop closes: no reap begins, a running reap's delete_cmd is cancelled, and a
+// reap is not followed by a write. Either way the record stays for the next daemon, whose reap of a
 // gone sandbox is a no-op by delete_cmd's contract.
 func (m *Manager) recoverMove(repoID, key string, inst *session.Instance, stop <-chan struct{}) error {
 	rec := inst.Move()
@@ -224,7 +246,9 @@ func (m *Manager) recoverMove(repoID, key string, inst *session.Instance, stop <
 		}
 		return m.settleMove(repoID, inst)
 	case move.ActionReapThenResume:
-		rerr := session.ReapMoveDestination(inst.Title, rec.Destination)
+		ctx, cancel := stopContext(stop)
+		rerr := session.ReapMoveDestination(ctx, inst.Title, rec.Destination)
+		cancel()
 		if stopping(stop) {
 			return errMoveRecoveryStoodDown
 		}
@@ -289,7 +313,7 @@ func (m *Manager) settleMoveBeforeKill(repoID, key string, inst *session.Instanc
 		_ = inst.Transition(session.EndMove())
 		return inst, nil
 	}
-	if err := session.ReapMoveDestination(inst.Title, rec.Destination); err != nil {
+	if err := session.ReapMoveDestination(context.Background(), inst.Title, rec.Destination); err != nil {
 		return nil, fmt.Errorf("kill of session %q was not started: it is mid-move and its sandbox could not be confirmed gone: %w", inst.Title, err)
 	}
 	src, err := m.moveSourceRow(repoID, key, inst, rec)

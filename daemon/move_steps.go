@@ -184,7 +184,7 @@ func (st *hookMoveSteps) Provision(_ context.Context, s move.Session, _ move.Hos
 		if st.sandbox != nil {
 			return st.sandbox.Reap()
 		}
-		return session.ReapMoveDestination(s.Title, st.rec.Destination)
+		return session.ReapMoveDestination(context.Background(), s.Title, st.rec.Destination)
 	}
 	sb, err := st.source.ProvisionMoveSandbox(session.MoveProvision{
 		Snapshot: snap,

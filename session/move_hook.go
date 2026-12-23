@@ -1,6 +1,7 @@
 package session
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -351,14 +352,17 @@ func (i *Instance) ResumeAgentAfterMove() error {
 
 // ReapMoveDestination reaps a move's destination by its recorded cleanup
 // identity alone — the restart's rollback, and a kill's, when no live handle
-// exists.
-func ReapMoveDestination(title string, e MoveEndpoint) error {
+// exists. delete_cmd stops when ctx is done, and the reap is then unconfirmed.
+func ReapMoveDestination(ctx context.Context, title string, e MoveEndpoint) error {
 	if e.RuntimeCleanup == nil {
 		return nil
 	}
-	_, teardown, err := restoreRuntimeCleanup(title, e.BackendType, e.RuntimeCleanup)
+	backend, teardown, err := restoreRuntimeCleanup(title, e.BackendType, e.RuntimeCleanup)
 	if err != nil {
 		return err
+	}
+	if hb, ok := backend.(*HookBackend); ok && hb.provisioner != nil {
+		hb.provisioner.reapCtx = ctx
 	}
 	if teardown == nil {
 		// An identity is on record, so something may exist; no way to reap it

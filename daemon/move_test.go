@@ -338,3 +338,43 @@ func TestRecoverMovesStartsNothingAfterShutdown(t *testing.T) {
 	require.Nil(t, manager.moves.retries[daemonInstanceKey(repoID, "mover")], "an attempt that never ran is not a failed one")
 	manager.moves.mu.Unlock()
 }
+
+// #8656: a daemon stop cancels a recovery's running reap, so the stop's join
+// does not wait out delete_cmd's bound and no delete_cmd outlives the daemon.
+// The cancelled reap is unconfirmed: no write follows, and the record stays.
+func TestRecoverMovesStopCancelsARunningReap(t *testing.T) {
+	manager, repoID, repoPath := newStatusTestManager(t)
+	f := newMoveFixture(t, repoPath, 0)
+	script := "#!/bin/sh\necho \"$*\" >> '" + f.deleteLog + "'\nsleep 50\n"
+	require.NoError(t, os.WriteFile(f.deleteCmd, []byte(script), 0o755))
+	f.register(t, manager, repoID, "mover", move.PhaseStarting)
+
+	manager.RecoverMoves()
+	require.Eventually(t, func() bool { return f.reaps(t) == 1 }, 30*time.Second, 10*time.Millisecond)
+	start := time.Now()
+	manager.stopAndWaitBackgroundMutationsForShutdown()
+	require.Less(t, time.Since(start), 20*time.Second, "the stop waited out delete_cmd")
+
+	got := current(manager, repoID, "mover")
+	require.NotNil(t, got.Move(), "the record stays for the next daemon")
+	require.Equal(t, "remote", got.ToInstanceData().BackendType)
+}
+
+// #8656: a kill while a recovery settles the move (holding the op lock through
+// a reap) answers at once that the move is being settled.
+func TestKillDuringAMoveRecoveryAnswersPromptly(t *testing.T) {
+	manager, repoID, repoPath := newStatusTestManager(t)
+	inst := registerHandoffSubject(t, manager, repoID, repoPath, "mover", &handoffBackend{FakeBackend: session.NewFakeBackend()})
+	key := daemonInstanceKey(repoID, "mover")
+	require.True(t, manager.moves.claim(key, time.Now()))
+	defer manager.moves.release(key)
+	opLock := manager.opLockFor(key)
+	opLock.Lock() // the recovery holds it through its reap
+	defer opLock.Unlock()
+
+	start := time.Now()
+	_, err := manager.KillSession(KillSessionRequest{Title: "mover", RepoID: repoID, ID: inst.ID})
+	require.ErrorContains(t, err, "settling it now")
+	require.Less(t, time.Since(start), 5*time.Second)
+	require.False(t, inst.UserKilled(), "nothing was torn down")
+}

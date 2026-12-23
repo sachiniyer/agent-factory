@@ -127,6 +127,9 @@ func (m *Manager) killSessionRequestedBy(req KillSessionRequest, requester strin
 	if m.moves.isRunning(key) {
 		return session.InstanceData{}, fmt.Errorf("session %q is moving to another backend; the move finishes or rolls back on its own — kill it after that", req.Title)
 	}
+	if m.moves.isRecovering(key) {
+		return session.InstanceData{}, fmt.Errorf("session %q is mid-move and the daemon is settling it now; kill it again in a minute", req.Title)
+	}
 	opLock := m.opLockFor(key)
 	if acquired, _ := lockWithin(opLock, opLockTimeout); !acquired {
 		m.warn().Printf("kill of session %q could not acquire its operation lock within %s; another operation on this session is not releasing it", req.Title, opLockTimeout)

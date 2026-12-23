@@ -71,7 +71,7 @@ func SetConversation(req SetConversationRequest) error {
 
 // ErrBackendMoveUnsupported is the refusal of a daemon that predates backend
 // moves (#8656): it does not serve BackendMoveHandoffMethod, so nothing ran.
-var ErrBackendMoveUnsupported = errors.New("this daemon cannot move a session between backends (upgrade the daemon); nothing was changed")
+var ErrBackendMoveUnsupported = errors.New("this daemon predates moving a session between backends: upgrade af and restart the daemon (af daemon restart), then retry; nothing was changed")
 
 // HandoffSession asks the daemon to continue a session under a different agent,
 // in place (#2013): swap the agent program, keep the worktree and branch, and

@@ -205,7 +205,7 @@ func TestReapMoveDestinationByRecordedIdentity(t *testing.T) {
 			h := newHookState(t, "", tc.body)
 			e := MoveEndpoint{BackendType: "remote", RuntimeCleanup: &RuntimeCleanupData{Hook: &HookRuntimeCleanupData{
 				DeleteCmd: h.delete, Slug: "moved-task", AgentResolved: true, AuthSelectorsResolved: true, HasKnownHostsDir: true}}}
-			err := ReapMoveDestination("moved-task", e)
+			err := ReapMoveDestination(context.Background(), "moved-task", e)
 			if tc.wantErr {
 				require.Error(t, err)
 			} else {
@@ -216,7 +216,29 @@ func TestReapMoveDestinationByRecordedIdentity(t *testing.T) {
 			require.Contains(t, string(ran), "moved-task")
 		})
 	}
-	require.NoError(t, ReapMoveDestination("t", MoveEndpoint{BackendType: "remote"}), "no identity recorded: nothing was created")
+	require.NoError(t, ReapMoveDestination(context.Background(), "t", MoveEndpoint{BackendType: "remote"}), "no identity recorded: nothing was created")
+}
+
+// #8656: a reap whose context ends stops its delete_cmd there, so a daemon
+// stop never waits out delete_cmd's bound and leaves none running behind it.
+// The cancelled reap is unconfirmed: the record must stay.
+func TestReapMoveDestinationStopsWithItsContext(t *testing.T) {
+	t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
+	h := newHookState(t, "", "sleep 30")
+	e := MoveEndpoint{BackendType: "remote", RuntimeCleanup: &RuntimeCleanupData{Hook: &HookRuntimeCleanupData{
+		DeleteCmd: h.delete, Slug: "moved-task", AgentResolved: true, AuthSelectorsResolved: true, HasKnownHostsDir: true}}}
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		require.Eventually(t, func() bool {
+			_, err := os.Stat(filepath.Join(h.dir, "delete-ran.log"))
+			return err == nil
+		}, 10*time.Second, 10*time.Millisecond)
+		cancel()
+	}()
+	start := time.Now()
+	err := ReapMoveDestination(ctx, "moved-task", e)
+	require.Error(t, err, "a cancelled delete_cmd is not a confirmed reap")
+	require.Less(t, time.Since(start), 15*time.Second, "delete_cmd ran out its sleep instead of stopping with the context")
 }
 
 // #8656 (review point 9): the move's stop closes the source agent's tmux
@@ -260,5 +282,5 @@ func TestMoveStripsAConversationPinForTheDestination(t *testing.T) {
 // succeeded is "confirmed gone" — an identity that cannot be turned into a
 // teardown is an error, never nil.
 func TestReapMoveDestinationRefusesAnUnusableIdentity(t *testing.T) {
-	require.Error(t, ReapMoveDestination("t", MoveEndpoint{BackendType: "remote", RuntimeCleanup: &RuntimeCleanupData{}}))
+	require.Error(t, ReapMoveDestination(context.Background(), "t", MoveEndpoint{BackendType: "remote", RuntimeCleanup: &RuntimeCleanupData{}}))
 }
