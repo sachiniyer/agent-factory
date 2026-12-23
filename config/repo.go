@@ -302,7 +302,7 @@ func resolveRepoRoots(pathArgs ...string) (repoRootResolution, error) {
 	return resolveRepoRootsContext(context.Background(), pathArgs...)
 }
 
-func resolveRepoRootsContext(ctx context.Context, pathArgs ...string) (repoRootResolution, error) {
+func resolveRepoRootsUncached(ctx context.Context, pathArgs ...string) (repoRootResolution, error) {
 	// Get the toplevel for the current location
 	topCmd := exec.CommandContext(ctx, "git", append(pathArgs, "rev-parse", "--show-toplevel")...)
 	topCmd.WaitDelay = repoProbeWaitDelay(ctx)

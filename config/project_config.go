@@ -611,16 +611,10 @@ func observeWorkspaceGitEntry(root string) *workspaceGitEntryObservation {
 }
 
 func checkoutIDProbeAttempt(ctx, parent context.Context, root string) (string, bool, error) {
-	cmd := exec.CommandContext(ctx, "git", "-C", root, "rev-parse", "--git-common-dir")
-	// This probe runs under registeredProjectProbeTimeout inside the caller's
-	// own budget, so its drain allowance is derived from that deadline rather
-	// than from the unbounded default (#3503).
-	cmd.WaitDelay = repoProbeWaitDelay(ctx)
-	out, err := cmd.Output()
+	commonDir, err := checkoutCommonDir(ctx, root)
 	if err != nil {
 		return "", false, checkoutMarkerProbeFailure(ctx, root, err)
 	}
-	commonDir := trimGitOutputLine(out)
 	if commonDir == "" || strings.Contains(commonDir, "\n") {
 		return "", false, nil
 	}
@@ -649,6 +643,25 @@ func checkoutIDProbeAttempt(ctx, parent context.Context, root string) (string, b
 // error still carries the flight's completion, the caller's handle for
 // listening longer. A read finishing as the deadline lands wins: its result
 // is preferred over reporting the tie as a timeout.
+// checkoutCommonDir is `git rev-parse --git-common-dir` for root, answered
+// without git for a remembered main working tree, whose common dir is its own
+// .git (isCachedMainRepoRoot, #6976).
+func checkoutCommonDir(ctx context.Context, root string) (string, error) {
+	if filepath.IsAbs(root) && isCachedMainRepoRoot(root) {
+		return filepath.Join(filepath.Clean(root), ".git"), nil
+	}
+	cmd := exec.CommandContext(ctx, "git", "-C", root, "rev-parse", "--git-common-dir")
+	// This probe runs under registeredProjectProbeTimeout inside the caller's
+	// own budget, so its drain allowance is derived from that deadline rather
+	// than from the unbounded default (#3503).
+	cmd.WaitDelay = repoProbeWaitDelay(ctx)
+	out, err := cmd.Output()
+	if err != nil {
+		return "", err
+	}
+	return trimGitOutputLine(out), nil
+}
+
 func awaitCheckoutMarkerRead(waitCtx context.Context, root string, flight *checkoutMarkerReadFlight) (string, bool, error) {
 	select {
 	case <-flight.done:
