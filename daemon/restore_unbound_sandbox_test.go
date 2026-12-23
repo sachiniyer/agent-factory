@@ -19,11 +19,11 @@ import (
 )
 
 // #5571 W1.6: a listed host that is down when the daemon starts leaves its
-// ssh/sandbox rows unbound and Lost. Restoring one once the host is back must
-// reattach the workspace it already has. Before the fix the clientless row
-// answered "not provisioned", restore read that as probeAbsent, and the
-// replacement reaped the session dir (workspace, uncommitted files, unpushed
-// commits) on the host that had just come back.
+// ssh/sandbox rows unbound, Lost and unstarted. On master restore refused such a
+// row outright ("is not started"), --force-reap included, so the session came
+// back only through a daemon restart after its host returned. Restore now
+// reattaches the workspace the row already has, never reaps it unasked, and
+// --force-reap replaces it as its help says.
 
 type returningHost struct {
 	srv   *httptest.Server
@@ -68,14 +68,14 @@ func (h *returningHost) requested() []string {
 // one that wrote the W1.1 identity) loads from instances.json for a session whose
 // host did not answer at startup. Its reap only counts: the host is reachable
 // by the time it would run, so a call is a deleted workspace.
-func reloadUnboundSandboxRow(t *testing.T, m *Manager, repoID, repoPath, title string, h *returningHost) (*session.Instance, *atomic.Int32) {
+func reloadUnboundSandboxRow(t *testing.T, m *Manager, repoID, repoPath, title, branch string, h *returningHost) (*session.Instance, *atomic.Int32) {
 	t.Helper()
 	_, err := runtimetoken.EnsureKey()
 	require.NoError(t, err)
 	ref, err := runtimetoken.NewTokenRef()
 	require.NoError(t, err)
 	data := session.InstanceData{
-		ID: "id-" + title, Title: title, Path: repoPath, Program: "claude",
+		ID: "id-" + title, Title: title, Path: repoPath, Program: "claude", Branch: branch,
 		Status: session.Running, Liveness: session.LiveRunning, BackendType: "sandbox",
 		RuntimeCleanup: &session.RuntimeCleanupData{Sandbox: &session.SandboxRuntimeCleanupData{
 			SSHCommand: "ssh sandbox-host", SessionDir: "/home/af/.af-sessions/" + title, RemotePID: "4242",
@@ -94,6 +94,7 @@ func reloadUnboundSandboxRow(t *testing.T, m *Manager, repoID, repoPath, title s
 		return nil
 	})
 	require.True(t, inst.SandboxRuntimeUnbound(), "setup: the row must be the unbound shape under test")
+	require.False(t, inst.Started(), "setup: the loader leaves an unbound row unstarted")
 	m.mu.Lock()
 	m.instances[daemonInstanceKey(repoID, title)] = inst
 	m.mu.Unlock()
@@ -103,7 +104,7 @@ func reloadUnboundSandboxRow(t *testing.T, m *Manager, repoID, repoPath, title s
 func TestRestoreReattachesAnUnboundSandboxRowInsteadOfReplacingIt(t *testing.T) {
 	manager, repoID, repoPath := newStatusTestManager(t)
 	host := newReturningHost(t)
-	inst, reaps := reloadUnboundSandboxRow(t, manager, repoID, repoPath, "host-was-down", host)
+	inst, reaps := reloadUnboundSandboxRow(t, manager, repoID, repoPath, "host-was-down", "", host)
 
 	// The host is still down: nothing proves the workspace gone, so restore refuses.
 	_, _, err := manager.RestoreSession(RestoreSessionRequest{Title: "host-was-down", RepoID: repoID})
@@ -113,6 +114,7 @@ func TestRestoreReattachesAnUnboundSandboxRowInsteadOfReplacingIt(t *testing.T) 
 	assert.Zero(t, reaps.Load(), "the workspace was reaped while its host was down")
 	assert.Equal(t, session.LiveLost, inst.GetLiveness())
 	assert.True(t, inst.SandboxRuntimeUnbound(), "a refused restore leaves the row reattachable")
+	assert.False(t, inst.Started(), "a refused restore leaves the row as the loader gave it")
 
 	// The host returns: restore reattaches the workspace it already has.
 	host.up.Store(true)
@@ -127,17 +129,34 @@ func TestRestoreReattachesAnUnboundSandboxRowInsteadOfReplacingIt(t *testing.T) 
 	}
 }
 
-func TestForceReapOfAnUnboundSandboxRowSkipsTheReattachAndNeedsADurableBranch(t *testing.T) {
+func TestForceReapOfAnUnboundSandboxRowWithoutADurableBranchRefusesAndUnadmits(t *testing.T) {
 	manager, repoID, repoPath := newStatusTestManager(t)
 	host := newReturningHost(t)
 	host.up.Store(true)
-	_, reaps := reloadUnboundSandboxRow(t, manager, repoID, repoPath, "force-unbound", host)
+	inst, reaps := reloadUnboundSandboxRow(t, manager, repoID, repoPath, "force-no-branch", "", host)
 
-	// --force-reap no longer rides the absence arm, which replaced unconditionally:
-	// it takes the indeterminate one, whose durable-branch guard refuses a row
-	// with no recorded branch instead of cloning the default branch.
-	_, _, err := manager.RestoreSession(RestoreSessionRequest{Title: "force-unbound", RepoID: repoID, ForceReap: true})
+	// --force-reap is admitted past the started rule, skips the reattach, and
+	// reaches the indeterminate arm, whose durable-branch guard refuses a row with
+	// no recorded branch rather than cloning the default branch.
+	_, _, err := manager.RestoreSession(RestoreSessionRequest{Title: "force-no-branch", RepoID: repoID, ForceReap: true})
 	require.Error(t, err)
+	assert.NotContains(t, err.Error(), "is not started", "--force-reap must reach the replacement path")
+	assert.Contains(t, err.Error(), "cannot replace the sandbox")
 	assert.Zero(t, reaps.Load())
+	assert.Empty(t, host.requested(), "--force-reap skips the reattach")
+	assert.False(t, inst.Started(), "a forced restore that replaced nothing un-admits the row")
+	assert.True(t, inst.SandboxRuntimeUnbound())
+}
+
+func TestForceReapOfAnUnboundSandboxRowReapsItsWorkspace(t *testing.T) {
+	manager, repoID, repoPath := newStatusTestManager(t)
+	host := newReturningHost(t)
+	host.up.Store(true)
+	_, reaps := reloadUnboundSandboxRow(t, manager, repoID, repoPath, "force-branch", "af/force-branch", host)
+
+	// With the branch durable, the flag does what its help says: the recorded
+	// workspace is reaped for a replacement (which this fixture cannot provision).
+	_, _, _ = manager.RestoreSession(RestoreSessionRequest{Title: "force-branch", RepoID: repoID, ForceReap: true})
+	assert.Equal(t, int32(1), reaps.Load(), "--force-reap did not replace the unbound sandbox")
 	assert.Empty(t, host.requested(), "--force-reap skips the reattach")
 }

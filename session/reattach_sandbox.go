@@ -107,10 +107,35 @@ func (i *Instance) sandboxRuntimeUnboundLocked() bool {
 // with a persisted runtime identity, so a test outside this package can stand in
 // for a host without spawning ssh. A no-op for a row with no such identity.
 func SetReattachTunnelForTest(i *Instance, open func(remoteAddr string) (*AgentServerEndpoint, error)) {
+	if p := reattachProvisioner(i.currentBackend()); p != nil {
+		p.startTunnelFn = open
+	}
+}
+
+// AdmitUnboundForForcedRestore marks an unbound ssh/sandbox row started, so a
+// restore with --force-reap can replace it through the ordinary Lost path: the
+// loader leaves such a row unstarted, and every recover action refuses that.
+// It reports whether the row was admitted; the caller retracts the admission
+// with RetractUnboundAdmission when the restore leaves the row unbound.
+func (i *Instance) AdmitUnboundForForcedRestore() bool {
 	i.mu.Lock()
 	defer i.mu.Unlock()
-	if p := reattachProvisioner(i.backend); p != nil {
-		p.startTunnelFn = open
+	if i.started || !i.sandboxRuntimeUnboundLocked() {
+		return false
+	}
+	i.started = true
+	return true
+}
+
+// RetractUnboundAdmission undoes AdmitUnboundForForcedRestore for a restore that
+// replaced nothing: a row still unbound goes back to the unstarted shape the
+// loader gave it, which keeps the automatic Lost loop away from it. A row the
+// restore reaped or rebound is no longer unbound and is left as it is.
+func (i *Instance) RetractUnboundAdmission() {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	if i.sandboxRuntimeUnboundLocked() {
+		i.started = false
 	}
 }
 

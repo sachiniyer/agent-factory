@@ -248,7 +248,7 @@ func (m *Manager) restoreLostOrDeadSession(repoID, title string, instance *sessi
 		// The startup-unknown refusal is not decided by this cheap pre-check:
 		// the locked validation below owns that row's probe-backed door
 		// (#8022) — the marker waits for an inspection only a probe supplies.
-		if !startupUnknownRestoreCandidate(instance.LifecycleView()) {
+		if view := instance.LifecycleView(); !startupUnknownRestoreCandidate(view) && !unboundSandboxRestoreCandidate(instance, view) {
 			return "", fmt.Errorf("cannot restore: %w", err)
 		}
 	}
@@ -360,6 +360,17 @@ func (m *Manager) restoreLostOrDeadSession(repoID, title string, instance *sessi
 	}
 	view := instance.LifecycleView()
 	afterRestoreLivenessSnapshot()
+	if unboundSandboxRestoreCandidate(instance, view) {
+		if !force {
+			return m.reattachUnboundSandbox(repoID, key, title, instance, releaseAdmission)
+		}
+		// --force-reap replaces it through the ordinary Lost path below, which
+		// needs a started row. A restore that replaces nothing un-admits it.
+		if instance.AdmitUnboundForForcedRestore() {
+			defer instance.RetractUnboundAdmission()
+		}
+		view = instance.LifecycleView()
+	}
 	// Set when the startup-unknown arm below routes a teardown-pending row into
 	// the ordinary recovery, so a failure there can say what happens next.
 	teardownRecovery := false
@@ -545,9 +556,6 @@ func (m *Manager) restoreLostOrDeadSession(repoID, title string, instance *sessi
 	// really lost and healing the row delivers exactly what was asked for, without
 	// the destruction. A user who genuinely wants a new sandbox kills and
 	// recreates (#1794).
-	if err := m.reattachBeforeReplacing(repoID, key, instance, force); err != nil {
-		return "", err
-	}
 	liveness, err := m.manualRestoreLiveness(repoID, key, instance, force)
 	if err != nil {
 		return "", err
@@ -833,28 +841,53 @@ func (m *Manager) restoreLostOrDeadSession(repoID, title string, instance *sessi
 	return restoredArchiveResult(instance, instance.GetWorktreePath())
 }
 
-// reattachBeforeReplacing is restore's first step for an ssh/sandbox row that
-// recorded a runtime on its host but holds no client, typically because the host
-// was down when the daemon started (#5571 W1.6). Nothing proves that workspace
-// gone, and replacing it would reap it with everything it never pushed. So the
-// restore reconnects first: a host that answers is bound again, and an
-// agent-server it proves dead is restarted in place (W1.4). The probe that
-// follows then finds it alive and heals the row. Any other outcome refuses and
-// leaves the row recoverable. Only --force-reap skips this. The caller holds the
-// row's operation lock and its recover fence.
-func (m *Manager) reattachBeforeReplacing(repoID, key string, inst *session.Instance, force bool) error {
-	if force || !inst.SandboxRuntimeUnbound() {
-		return nil
+// unboundSandboxRestoreCandidate is the one exception restore makes to its
+// started rule besides startup-unknown: an ssh/sandbox row whose host did not
+// answer the startup reattach (#5571 W1.6). The loader leaves it unstarted, so
+// without this its only exits were a daemon restart or a kill. It must pass every
+// other check a started row would (Lost or Dead, no op in flight, no pending
+// swap). Killed, archived, paused, startup-unknown and cleanup-unknown rows are
+// not unbound, and the automatic Lost loop still never sees an unstarted row.
+func unboundSandboxRestoreCandidate(inst *session.Instance, v session.LifecycleView) bool {
+	if v.Started || !inst.SandboxRuntimeUnbound() {
+		return false
 	}
+	v.Started = true
+	return v.ValidateRuntimeAction(session.RuntimeActionRestoreLostOrDead) == nil
+}
+
+// reattachUnboundSandbox restores an unbound ssh/sandbox row by reattaching the
+// workspace it already has: a host that answers is bound again, and an
+// agent-server it proves dead is restarted in place (W1.4). Nothing is reaped,
+// cloned or re-provisioned. A reattach that fails refuses and leaves the row as
+// it was. The caller holds the row's operation lock and restore claim.
+func (m *Manager) reattachUnboundSandbox(repoID, key, title string, inst *session.Instance, releaseAdmission func()) (string, error) {
 	m.installReattachPersists(repoID, key, inst)
 	err := inst.ReattachSandbox()
 	inst.SettleAttentionAfterReattach()
 	m.settleInterruptedRun(repoID, inst)
-	if err == nil || errors.Is(err, session.ErrReattachIneligible) {
-		return nil
+	switch {
+	case errors.Is(err, session.ErrReattachIneligible):
+		return "", fmt.Errorf("session %q changed state before restore could start", title)
+	case err != nil:
+		return "", fmt.Errorf(
+			"cannot restore %q: af could not reconnect to the workspace it recorded on the session's host (%w), so it cannot tell whether that workspace is gone, "+
+				"and replacing it would discard anything it has not pushed. It stays recoverable: retry the restore once the host answers. Recovery guidance: %s",
+			title, err, reapRefusalSuggestionFor(repoID, inst))
 	}
-	return fmt.Errorf(
-		"cannot restore %q: af could not reconnect to the workspace it recorded on the session's host (%w), so it cannot tell whether that workspace is gone, "+
-			"and replacing it would discard anything it has not pushed. It stays recoverable: retry the restore once the host answers. Recovery guidance: %s",
-		inst.Title, err, reapRefusalSuggestionFor(repoID, inst))
+	inst.ClearLostRestoreFailure()
+	inst.ClearLostRestoreWait()
+	inst.ClearUnreachable()
+	stateKey := stableSessionKey(repoID, inst)
+	m.clearRemoteLoss(stateKey)
+	m.clearLostRestoreEpisode(stateKey)
+	// persistSettlement takes the repo start lock; admission must not be held
+	// across it (#6197).
+	releaseAdmission()
+	if settleErr := m.persistSettlement(repoID, key, inst); settleErr != nil {
+		return restoredArchiveResult(inst, inst.GetWorktreePath(),
+			fmt.Errorf("session %q was reattached, but its restored state could not be written to disk: %w", title, settleErr))
+	}
+	m.publishEvent(agentproto.EventSessionUpdated, inst.ToInstanceData())
+	return restoredArchiveResult(inst, inst.GetWorktreePath())
 }
