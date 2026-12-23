@@ -555,21 +555,53 @@ func codexGlobalBooleanOption(arg string) bool {
 }
 
 func claudeConversationSelectorArgs(args []string) []string {
+	idx, n := claudeConversationSelectorAt(args)
+	if idx < 0 {
+		return nil
+	}
+	return append([]string(nil), args[idx:idx+n]...)
+}
+
+// claudeConversationSelectorAt is the first conversation selector in args: its
+// index and how many words it spans, or -1.
+func claudeConversationSelectorAt(args []string) (idx, n int) {
 	for idx, arg := range args {
 		switch {
 		case arg == "-c" || arg == "--continue":
-			return []string{arg}
+			return idx, 1
 		case arg == "-r" || arg == "--resume" || arg == "--session-id":
 			if idx+1 < len(args) {
-				return append([]string(nil), args[idx:idx+2]...)
+				return idx, 2
 			}
-			return []string{arg}
+			return idx, 1
 		case strings.HasPrefix(arg, "--resume=") || strings.HasPrefix(arg, "-r=") ||
 			isShortResumeWithAttachedValue(arg) || strings.HasPrefix(arg, "--session-id="):
-			return []string{arg}
+			return idx, 1
 		}
 	}
-	return nil
+	return -1, 0
+}
+
+// ClaudeProgramWithoutConversationSelector removes every conversation
+// selector (--resume/-r, --session-id, --continue, attached forms included)
+// from a claude command, leaving the rest of it byte for byte. It is for a
+// record Claude itself reported from the pane (#8670): that names the
+// conversation the pane was last on, whatever the command was created with,
+// so the selector the command carries is the one that went stale.
+func ClaudeProgramWithoutConversationSelector(program string) string {
+	for {
+		tokens, ends := SplitShellTokens(program)
+		agentIdx, agent := findAgentToken(tokens)
+		if agent != ProgramClaude {
+			return program
+		}
+		idx, n := claudeConversationSelectorAt(tokens[agentIdx+1:])
+		if idx < 0 {
+			return program
+		}
+		first := agentIdx + 1 + idx
+		program = program[:ends[first-1]] + program[ends[first+n-1]:]
+	}
 }
 
 // DetectAgentFromCommand returns the canonical agent name (one of
