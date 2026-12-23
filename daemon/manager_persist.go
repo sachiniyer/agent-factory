@@ -107,8 +107,7 @@ func persistInstancesData(repoID string, rows []session.InstanceData) (errs []er
 	found := make(map[int]bool, len(pending))
 	sameTitleDifferentID := make(map[int]bool)
 	// Only the matched rows are encoded; every other stored row keeps its bytes
-	// (config.UpdateRepoInstanceRows), so a write no longer costs a decode and
-	// re-encode of the whole home (#6976).
+	// (config.UpdateRepoInstanceRows, #6976).
 	written, err := config.UpdateRepoInstanceRows(repoID, func(keys []config.InstanceRowKey) (map[int]json.RawMessage, error) {
 		byTitle := make(map[string][]int, len(keys))
 		for j, key := range keys {
