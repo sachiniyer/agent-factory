@@ -100,7 +100,9 @@ is kept, moved aside under <worktree root>/.af-moved/ and detached, and the
 output's left_behind names it. A move takes minutes. If it fails, the session
 goes on where it was. If the sandbox cannot be confirmed gone after a failure,
 the move is held: no agent runs until a retry confirms it gone, and
-'af sessions kill' still works. Moving back to local is not available yet.
+'af sessions kill' still works; a held move exits non-zero. Ctrl-C while it
+waits stops only the waiting: the move goes on in the daemon, and
+'af sessions get' shows where it is. Moving back to local is not available yet.
 See docs/backends.md for the limits.
 
 Examples:
@@ -188,9 +190,13 @@ func handoffBackend(title string) error {
 		Title: title, RepoID: scope.RepoID, Brief: sessionsHandoffBrief, Backend: sessionsHandoffBackend,
 	})
 	warning := ""
-	if err != nil && apiclient.IsMutationCommitted(err) {
-		warning = err.Error()
-	} else if err != nil {
+	switch {
+	case err != nil && apiclient.IsMutationCommitted(err) && resp.Workspace == "":
+		// Committed but not moved: the move is held, and no agent runs anywhere.
+		return jsonError(fmt.Errorf("the move of %q is held: no agent runs until its sandbox is confirmed gone; the daemon keeps retrying the reap, and 'af sessions kill' still works: %w", title, err))
+	case err != nil && apiclient.IsMutationCommitted(err):
+		warning = err.Error() // moved; only the brief's delivery is unconfirmed
+	case err != nil:
 		return jsonError(scope.nameMiss(title, err))
 	}
 	output := map[string]any{

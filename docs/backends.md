@@ -1643,9 +1643,11 @@ it keeps working. A repo whose hook uses `launch_cmd` is refused.
   provider is down), the move is **held**: no agent runs, so two can never run
   at once, and the row's move record says `held`. The daemon retries the reap
   with backoff. `af sessions kill` works on a held or mid-move session: it reaps
-  the sandbox first, then removes the session as an ordinary kill would.
+  the sandbox first, then removes the session as an ordinary kill would. A held
+  move exits non-zero.
 - **It takes minutes**, mostly `provision_cmd`. The command says when it starts
-  and waits for the result. A daemon restart in the middle finishes or rolls
+  and waits for the result. Ctrl-C stops only the waiting: the move goes on in
+  the daemon, and `af sessions get` shows it. A daemon restart in the middle finishes or rolls
   back the move from its durable record.
 - **Moving back to local is not available yet** (`--backend local` is refused).
 - **Older daemon:** a daemon that predates moves refuses with "upgrade af and

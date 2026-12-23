@@ -3177,7 +3177,9 @@ is kept, moved aside under <worktree root>/.af-moved/ and detached, and the
 output's left_behind names it. A move takes minutes. If it fails, the session
 goes on where it was. If the sandbox cannot be confirmed gone after a failure,
 the move is held: no agent runs until a retry confirms it gone, and
-'af sessions kill' still works. Moving back to local is not available yet.
+'af sessions kill' still works; a held move exits non-zero. Ctrl-C while it
+waits stops only the waiting: the move goes on in the daemon, and
+'af sessions get' shows where it is. Moving back to local is not available yet.
 See docs/backends.md for the limits.
 
 Examples:

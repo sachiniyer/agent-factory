@@ -79,3 +79,36 @@ func TestHandoffBackendOutput(t *testing.T) {
 	require.Contains(t, stderr, "waits for provision_cmd")
 	require.Contains(t, stderr, `"worker" now runs in the hook sandbox at /work/worker · the old local worktree was left at /wt/.af-moved/worker-1`)
 }
+
+// #8656: a committed error without a workspace is a held move — no agent runs
+// anywhere — so it is an error with no "ok": true; with a workspace the session
+// moved and only the brief's delivery is unconfirmed, which is a warning.
+func TestHandoffBackendCommittedErrors(t *testing.T) {
+	t.Run("held", func(t *testing.T) {
+		withBackendHandoff(t, "", "", "hook", func(daemon.HandoffSessionRequest) (daemon.HandoffSessionResponse, error) {
+			return daemon.HandoffSessionResponse{}, committedHandoffError{}
+		})
+		var err error
+		var out string
+		captureStderr(t, func() {
+			out = captureStdout(t, func() { err = sessionsHandoffCmd.RunE(sessionsHandoffCmd, []string{"worker"}) })
+		})
+		require.ErrorContains(t, err, "is held")
+		require.ErrorContains(t, err, "af sessions kill")
+		require.NotContains(t, out, `"ok"`)
+	})
+	t.Run("moved, brief unconfirmed", func(t *testing.T) {
+		withBackendHandoff(t, "", "", "hook", func(daemon.HandoffSessionRequest) (daemon.HandoffSessionResponse, error) {
+			return daemon.HandoffSessionResponse{OK: true, FromBackend: "local", ToBackend: "hook", Workspace: "/work/worker", LeftBehind: "/wt/aside"}, committedHandoffError{}
+		})
+		var out string
+		captureStderr(t, func() {
+			out = captureStdout(t, func() { require.NoError(t, sessionsHandoffCmd.RunE(sessionsHandoffCmd, []string{"worker"})) })
+		})
+		var payload map[string]any
+		require.NoError(t, json.Unmarshal([]byte(out), &payload))
+		require.Equal(t, true, payload["ok"])
+		require.Equal(t, "/work/worker", payload["workspace"])
+		require.Contains(t, payload, "warning")
+	})
+}
