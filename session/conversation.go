@@ -595,6 +595,22 @@ func (i *Instance) resumableConversation() AgentConversationData {
 	return i.carriedConversation
 }
 
+// recordPinnedConversation makes a pin the agent tab's record when the tab
+// holds none, for a relaunch about to come up on it: an adopted workspace's
+// tab arrives empty and its conversation as a pin (a session moved to a
+// sandbox, an archive restored into one), and a first launch records what it
+// starts on the same way (prepareLaunchConversation). Without it only the
+// agent's own report could record the conversation its pane runs, and a
+// sandbox that never got that report answered that it had none.
+func (i *Instance) recordPinnedConversation() {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	if len(i.Tabs) == 0 || i.Tabs[0].Conversation.HasID() || !i.carriedConversation.HasID() {
+		return
+	}
+	i.setAgentConversationLocked(i.carriedConversation)
+}
+
 // codexHomeForLaunch resolves the rollout store this session writes to the way
 // the pane sees it. An account-scoped session's CODEX_HOME rides in through the
 // session environment — never the command text — so the command model alone
