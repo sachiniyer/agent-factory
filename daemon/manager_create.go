@@ -402,7 +402,9 @@ func (m *Manager) createSession(ctx context.Context, req CreateSessionRequest) (
 	// InPlace only changes WHICH worktree that is — the repo's own working tree,
 	// marked external — not the flow itself. finishCreateStart marks the instance
 	// live, PARKS it at a usage-limit wall (#1146 PR4), or returns a fatal error.
+	stopSetupMirror := m.mirrorSetupIntoPendingCreate(key, instance) // #5571 W2.6
 	conversationCapture, startErr := task.StartAndSendPromptWithConversationCapture(ctx, instance, req.Prompt)
+	stopSetupMirror()
 	// Off-box: the remote work is done; the bookkeeping below needs the lock,
 	// taken here, before the account-limit fence it must precede.
 	startLock.hold()

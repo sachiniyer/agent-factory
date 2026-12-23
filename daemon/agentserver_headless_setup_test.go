@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"net/http"
 	"testing"
-	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -25,7 +24,7 @@ func TestHeadlessSetupStatusRoute(t *testing.T) {
 
 // The wire names the daemon decodes (session.agentSetupStatusResp).
 func TestHeadlessSetupStatusWireNames(t *testing.T) {
-	raw, err := json.Marshal(agentSetupStatusResponse{Running: true, Since: time.Unix(1, 0).UTC(), Output: []string{"a"}, Failed: []string{"b"}})
+	raw, err := json.Marshal(agentSetupStatusResponse{Running: true, ElapsedMS: 1500, Output: []string{"a"}, Failed: []string{"b"}})
 	require.NoError(t, err)
-	assert.JSONEq(t, `{"running":true,"since":"1970-01-01T00:00:01Z","output":["a"],"failed":["b"]}`, string(raw))
+	assert.JSONEq(t, `{"running":true,"elapsed_ms":1500,"output":["a"],"failed":["b"]}`, string(raw))
 }

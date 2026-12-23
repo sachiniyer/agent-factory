@@ -12,6 +12,8 @@ import (
 	"github.com/sachiniyer/agent-factory/config"
 )
 
+const testPAT = "ghp_" + "0123456789abcdefghijABCDEFGHIJ012345"
+
 // A run reports itself running with the running entry's last output, and once
 // it ends, not running with one note per failed entry (#5571 W2.6). This is
 // what an off-box agent-server hands the daemon in place of a log on the host.
@@ -22,7 +24,7 @@ func TestHookRunStatusReportsRunningOutputAndFailures(t *testing.T) {
 	writeLegacyRepoConfig(t, config.RepoIDFromRoot(repoPath), &config.RepoConfig{
 		PostWorktreeCommands: []string{
 			fmt.Sprintf("echo installing deps; while [ ! -e %q ]; do sleep 0.05; done", release),
-			"echo; echo linker said no; exit 3",
+			"echo token " + testPAT + "; echo linker said no; exit 3",
 		},
 	})
 	g := &GitWorktree{repoPath: repoPath, worktreePath: t.TempDir(), hooksCtx: context.Background()}
@@ -69,10 +71,13 @@ func TestHookRunStatusReportsRunningOutputAndFailures(t *testing.T) {
 		t.Fatalf("failures = %q, want exactly the second entry", st.Failed)
 	}
 	note := st.Failed[0]
-	for _, want := range []string{HookFailedNotePrefix, "exit status 3", "full output: ", "last output: linker said no"} {
+	for _, want := range []string{HookFailedNotePrefix, "exit status 3", "full output: ", "| linker said no", "[redacted-secret]"} {
 		if !strings.Contains(note, want) {
 			t.Fatalf("failure note %q lacks %q", note, want)
 		}
+	}
+	if strings.Contains(note, testPAT) {
+		t.Fatalf("failure note %q carries the credential the hook printed; it must be redacted before it leaves the sandbox", note)
 	}
 	if strings.Contains(note, "; ") || strings.Contains(note, "\n") {
 		t.Fatalf("failure note %q must be one line without the row's note separator", note)

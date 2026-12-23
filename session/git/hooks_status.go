@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/sachiniyer/agent-factory/internal/hooklog"
+	"github.com/sachiniyer/agent-factory/log"
 )
 
 // HookRunStatus is the live state of a worktree's post_worktree_commands run.
@@ -84,7 +85,7 @@ func (g *GitWorktree) HookRunStatus() HookRunStatus {
 	outputLog := s.outputLog
 	s.mu.Unlock()
 	if st.Running && outputLog != "" {
-		st.Output = hooklog.LastLinesOf(outputLog)
+		st.Output = redactedLines(hooklog.LastLinesOf(outputLog))
 	}
 	return st
 }
@@ -93,12 +94,34 @@ func (g *GitWorktree) HookRunStatus() HookRunStatus {
 // failed.
 const HookFailedNotePrefix = "post_worktree_commands entry "
 
+// HookFailedOutputMarker separates a failure note's head — the entry, its
+// status and its log — from the quoted output, which a size-capped surface
+// may drop while keeping the head.
+const HookFailedOutputMarker = " — last output: "
+
+// hookFailedCommandBytes bounds the command a note quotes.
+const hookFailedCommandBytes = 200
+
 // hookFailedNote is one line, and never contains the "; " a row joins its
 // notes with: the log's last lines are joined by " | ".
 func hookFailedNote(command, outputPath string, waitErr error, outputTail string) string {
+	if len(command) > hookFailedCommandBytes {
+		command = strings.ToValidUTF8(command[:hookFailedCommandBytes], "") + "…"
+	}
 	note := fmt.Sprintf("%s%q failed: %v (full output: %s)", HookFailedNotePrefix, command, waitErr, outputPath)
-	if lines := hooklog.LastLines(outputTail); len(lines) > 0 {
-		note += " — last output: " + strings.Join(lines, " | ")
+	if lines := redactedLines(hooklog.LastLines(outputTail)); len(lines) > 0 {
+		note += HookFailedOutputMarker + strings.Join(lines, " | ")
 	}
 	return strings.ReplaceAll(note, "; ", ", ")
+}
+
+// redactedLines runs hook output through the credential redactor before it
+// leaves this process: a hook that prints a token must not put it on a row
+// (#5571 W2.6). The daemon log's writer redacts on its own; these lines do not
+// pass through it.
+func redactedLines(lines []string) []string {
+	for n, line := range lines {
+		lines[n] = log.RedactCredentials(line)
+	}
+	return lines
 }

@@ -1481,18 +1481,24 @@ over the agent-server (#5571 W2.6), so it behaves like a local one:
   fail the create: the readiness timeout starts when the run ends, and it waits for at most ten
   minutes. A run still going then is logged in the daemon log with its last output, and the
   budget starts anyway.
-- **The row shows it.** While it runs, the TUI and web rails show
-  `setup running <age>` and the running entry's last output line, and
-  `af sessions get` carries `setup_running` (see
-  [http-api.md](http-api.md#setup-running)).
+- **The row shows it.** While it runs, including while the create still waits
+  for the agent, the TUI and web rails show `setup running <age>` and the
+  running entry's last output line, and `af sessions get` carries
+  `setup_running` (see [http-api.md](http-api.md#setup-running)).
 - **A failure is reported without ssh.** Each failed entry is noted on the row
   as `af setup hook failed: post_worktree_commands entry "<command>" failed: …`.
   The note gives the exit status, the log's path on the host and the log's last
-  lines. The same note goes to the daemon log. The full output stays in the
-  host's `~/.agent-factory/logs/hooks/`.
+  lines. The same note goes to the daemon log. Once the notes fill about 4 KiB, a
+  further note keeps its log path and drops the quoted lines. The full output
+  stays in the host's `~/.agent-factory/logs/hooks/`.
+- **Output is treated as private.** Recognised credentials are redacted on the
+  host and again on the daemon, but redaction only catches known shapes. Avoid
+  printing secrets from setup. Neither the running output nor the failure note is
+  readable with a sandbox credential, and bug reports mark both.
 
 The daemon stops following a run when the agent-server stops answering for
-about thirty seconds, and it does not resume following after a daemon restart.
+about thirty seconds, and each check gives up after five. It does not resume
+following after a daemon restart, or after the session's sandbox is replaced.
 In both cases the start budget starts at once, which is how it behaved before this
 change. An agent-server older than the daemon reports nothing, and the session
 behaves the same way.

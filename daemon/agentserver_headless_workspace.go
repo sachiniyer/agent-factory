@@ -189,10 +189,12 @@ type agentOKResponse struct {
 // the daemon follows to hold the agent's readiness budget and to show the run on
 // the row (#5571 W2.6). Mirrors session.agentSetupStatusResp.
 type agentSetupStatusResponse struct {
-	Running bool      `json:"running"`
-	Since   time.Time `json:"since,omitzero"`
-	Output  []string  `json:"output,omitempty"`
-	Failed  []string  `json:"failed,omitempty"`
+	Running bool `json:"running"`
+	// ElapsedMS is the run's age on this host's clock, which need not agree
+	// with the daemon's.
+	ElapsedMS int64    `json:"elapsed_ms,omitempty"`
+	Output    []string `json:"output,omitempty"`
+	Failed    []string `json:"failed,omitempty"`
 }
 
 func (hs *headlessServer) SetupStatus(_ struct{}, resp *agentSetupStatusResponse) error {
@@ -200,7 +202,10 @@ func (hs *headlessServer) SetupStatus(_ struct{}, resp *agentSetupStatusResponse
 		return nil
 	}
 	st := hs.inst.PostWorktreeHookStatus()
-	resp.Running, resp.Since, resp.Output, resp.Failed = st.Running, st.StartedAt, st.Output, st.Failed
+	resp.Running, resp.Output, resp.Failed = st.Running, st.Output, st.Failed
+	if st.Running && !st.StartedAt.IsZero() {
+		resp.ElapsedMS = time.Since(st.StartedAt).Milliseconds()
+	}
 	return nil
 }
 

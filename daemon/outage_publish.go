@@ -32,7 +32,10 @@ func (m *Manager) refreshInstanceStatusPublishingOutage(repoID string, instance 
 	tabsChanged := instance.ReconcileOffBoxTabs()
 	// The sandbox's post_worktree_commands are followed off the poll; their
 	// projection and failure notes publish here (#5571 W2.6).
-	setupChanged := instance.GetInFlightOp() == session.OpNone && instance.TakeSetupRunningChange()
+	var setupChanged, setupPersist bool
+	if instance.GetInFlightOp() == session.OpNone {
+		setupChanged, setupPersist = instance.TakeSetupRunningChange()
+	}
 	after := instance.UnreachableSnapshot()
 	if (unreachableDataEqual(before, after) && !tabsChanged && !setupChanged) || instance.GetInFlightOp() != session.OpNone {
 		return
@@ -66,7 +69,7 @@ func (m *Manager) refreshInstanceStatusPublishingOutage(repoID string, instance 
 		rowLock.Unlock()
 		return
 	}
-	if tabsChanged || setupChanged {
+	if tabsChanged || setupPersist {
 		// A reconciled tab change (an adopted create, a retired close, a recorded
 		// exit) has no other writer: persist it with the publish so a stable
 		// session neither shows stale tabs to event-driven clients nor loses the
