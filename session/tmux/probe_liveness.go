@@ -83,7 +83,7 @@ func probeSessionAs(ctx context.Context, cmdExec cmd.Executor, name string, kind
 	if !a.exists {
 		return a
 	}
-	if _, err := sessionOwnershipRefusal(cmdExec, name); err != nil {
+	if _, err := homeOwnershipRefusal(cmdExec, name); err != nil {
 		return probeAnswer{notOurs: err}
 	}
 	return a
@@ -135,7 +135,7 @@ func (t *TmuxSession) restoreExistence() (existsOrUnknown, answered bool, err er
 	// listing), so that case still asks tmux below.
 	// It still pays the home check: the listing names sessions, not homes (#8109).
 	if currentSnapshot().has(t.sanitizedName) {
-		if _, err := sessionOwnershipRefusal(t.cmdExec, t.sanitizedName); err != nil {
+		if _, err := homeOwnershipRefusal(t.cmdExec, t.sanitizedName); err != nil {
 			return true, false, restoreRefusedNotOurs(err)
 		}
 		return true, true, nil

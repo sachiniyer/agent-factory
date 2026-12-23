@@ -49,6 +49,9 @@ func TestMain(m *testing.M) {
 	// developer's real server. CleanupSessions runs in this package's tests —
 	// exactly the sweep that killed every production session in outage #3.
 	restoreTmux := testguard.SandboxTmux()
+	// #8109: a mock executor scripts no session environment, so it models an
+	// unmarked session (kept as ours). Real executors keep the real check.
+	SetUnmarkedExecutorsForTest(cmd_test.IsMock)
 	aflog.Initialize(false)
 	code := m.Run()
 	aflog.Close()

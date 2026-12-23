@@ -246,6 +246,25 @@ func sessionOwnershipRefusal(cmdExec cmd.Executor, sanitizedName string) (unmark
 	}
 }
 
+// homeOwnershipRefusal is the seam callers use; see SetUnmarkedExecutorsForTest.
+var homeOwnershipRefusal = sessionOwnershipRefusal
+
+// SetUnmarkedExecutorsForTest makes the #8109 home check treat every session
+// reached through an executor isScripted accepts as unmarked (kept as ours),
+// without asking it. Test packages pass their mock-executor type: a mock scripts
+// no session environment, so it models an unmarked session, while a real
+// executor keeps the real check. The returned restore function must be called.
+func SetUnmarkedExecutorsForTest(isScripted func(cmd.Executor) bool) func() {
+	previous := homeOwnershipRefusal
+	homeOwnershipRefusal = func(cmdExec cmd.Executor, sanitizedName string) (bool, error) {
+		if isScripted(cmdExec) {
+			return true, nil
+		}
+		return sessionOwnershipRefusal(cmdExec, sanitizedName)
+	}
+	return func() { homeOwnershipRefusal = previous }
+}
+
 // sessionEnvMarker binds the query, response parser, and absence classifier to
 // one marker name so readers cannot accidentally classify a different variable.
 // socket pins the show-environment reads to a specific tmux server (empty =
