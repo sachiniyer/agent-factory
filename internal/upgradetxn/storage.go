@@ -13,6 +13,7 @@ import (
 	"runtime"
 	"strings"
 
+	"github.com/sachiniyer/agent-factory/internal/hashutil"
 	"golang.org/x/sys/unix"
 )
 
@@ -633,11 +634,6 @@ func readJournal(path string) (Journal, error) {
 	return journal, nil
 }
 
-func digest(data []byte) string {
-	sum := sha256.Sum256(data)
-	return hex.EncodeToString(sum[:])
-}
-
 func validDigest(value string) bool {
 	if len(value) != sha256.Size*2 {
 		return false
@@ -651,7 +647,7 @@ func readAndVerify(path, expectedDigest string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	if digest(data) != expectedDigest {
+	if hashutil.SHA256Hex(data) != expectedDigest {
 		return nil, fmt.Errorf("digest mismatch for %s", path)
 	}
 	return data, nil
