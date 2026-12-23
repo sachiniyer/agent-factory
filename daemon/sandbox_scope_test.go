@@ -274,8 +274,8 @@ func TestSandboxScope_SnapshotResolvesPendingCallerAndFlagsGone(t *testing.T) {
 		"attach a proposal": {"/v1/AttachProposal", `{"slug":"p","working_copy":true}`},
 		"detach":            {"/v1/DetachProposal", `{}`},
 		"read a doc":        {"/v1/ReadProposalDoc", `{"slug":"p","doc":"goals"}`},
-		"pull changes":      {"/v1/PullProposalChanges", `{}`},
-		"checkpoint":        {"/v1/CheckpointProposal", `{"working_copy":true}`},
+		"pull changes":      {"/v1/PullProposalChanges", `{"slug":"p"}`},
+		"checkpoint":        {"/v1/CheckpointProposal", `{"working_copy":true,"slug":"p"}`},
 	} {
 		code, out := f.call(t, pendingSecret, tc[0], tc[1])
 		assert.Containsf(t, out, scopeRefusal,

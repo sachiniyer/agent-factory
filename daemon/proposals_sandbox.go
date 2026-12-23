@@ -20,13 +20,17 @@ const (
 	refuseProposalUnavailable = "that proposal is not available to this credential"
 	refuseProposalNotAttached = "this session is not attached to a proposal: run af proposal attach <slug>"
 	refuseProposalOldClient   = "the af in this sandbox is too old to keep a proposal working copy; it needs the daemon's af version"
+	refuseProposalOtherSlug   = "this session is attached to another proposal than the working copy's: nothing was changed"
 )
 
 // proposalScopedError keeps the one failure a bound caller must be able to
 // read. Any other error goes through the response boundary's generic text.
 func proposalScopedError(err error) error {
-	if errors.Is(err, proposal.ErrNotAttached) {
+	switch {
+	case errors.Is(err, proposal.ErrNotAttached):
 		return sandboxRefusal(refuseProposalNotAttached)
+	case errors.Is(err, proposal.ErrOtherProposal):
+		return sandboxRefusal(refuseProposalOtherSlug)
 	}
 	return err
 }
@@ -103,7 +107,12 @@ func (s *controlServer) pullProposalChangesScoped(ctx context.Context, req PullP
 	} else if err != nil {
 		return err
 	}
-	return proposalScopedError(s.PullProposalChanges(PullProposalChangesRequest{SessionID: owner}, resp))
+	// The working copy names its proposal, so a session attached elsewhere
+	// since never pulls another proposal's edits into it.
+	if req.Slug == "" {
+		return sandboxRefusal(refuseProposalOldClient)
+	}
+	return proposalScopedError(s.PullProposalChanges(PullProposalChangesRequest{SessionID: owner, Slug: req.Slug}, resp))
 }
 
 func (s *controlServer) checkpointProposalScoped(ctx context.Context, req CheckpointProposalRequest, resp *CheckpointProposalResponse) error {
@@ -116,8 +125,10 @@ func (s *controlServer) checkpointProposalScoped(ctx context.Context, req Checkp
 	// Without working_copy this is an older af's on-disk checkpoint, which
 	// would commit the store's files, edited by local sessions, under this
 	// session's name.
-	if !req.WorkingCopy {
+	// Without slug the docs could land in a proposal the session was attached
+	// to after the working copy was made.
+	if !req.WorkingCopy || req.Slug == "" {
 		return sandboxRefusal(refuseProposalOldClient)
 	}
-	return proposalScopedError(s.CheckpointProposal(CheckpointProposalRequest{SessionID: owner, WorkingCopy: true, Docs: req.Docs}, resp))
+	return proposalScopedError(s.CheckpointProposal(CheckpointProposalRequest{SessionID: owner, WorkingCopy: true, Docs: req.Docs, Slug: req.Slug}, resp))
 }

@@ -1,6 +1,7 @@
 package proposal
 
 import (
+	"errors"
 	"strings"
 	"testing"
 )
@@ -20,7 +21,7 @@ func mustHead(t *testing.T, s *Store) string {
 
 func mustUpload(t *testing.T, s *Store, id string, docs ...DocUpload) *Checkpoint {
 	t.Helper()
-	cp, err := s.CheckpointUpload(id, docs)
+	cp, err := s.CheckpointUpload(id, "", docs)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -225,11 +226,11 @@ func TestUploadRefusesBadRequestsBeforeWriting(t *testing.T) {
 		"unknown base": {{Doc: "goals", Text: "a", Base: strings.Repeat("e", 40)}},
 		"too large":    {{Doc: "goals", Text: big, Base: base}},
 	} {
-		if _, err := s.CheckpointUpload(sessA, docs); err == nil {
+		if _, err := s.CheckpointUpload(sessA, "", docs); err == nil {
 			t.Errorf("%s: want an error", name)
 		}
 	}
-	if _, err := s.CheckpointUpload(sessB, []DocUpload{{Doc: "goals", Text: "a", Base: base}}); err == nil {
+	if _, err := s.CheckpointUpload(sessB, "", []DocUpload{{Doc: "goals", Text: "a", Base: base}}); err == nil {
 		t.Error("an unattached session must be refused")
 	}
 	if mustHead(t, s) != base {
@@ -258,12 +259,48 @@ func TestServiceUploadPublishesTheAgentCommit(t *testing.T) {
 		t.Fatal(err)
 	}
 	host.takeEvents()
-	cp, err := svc.CheckpointUpload(sessA, []DocUpload{{Doc: "goals", Text: "A\n", Base: mustHead(t, store)}})
+	cp, err := svc.CheckpointUpload(sessA, "", []DocUpload{{Doc: "goals", Text: "A\n", Base: mustHead(t, store)}})
 	if err != nil {
 		t.Fatal(err)
 	}
 	ev := host.takeEvents()
 	if len(ev) != 1 || ev[0].Doc != "goals.md" || ev[0].Commit == nil || *ev[0].Commit != cp.Commit || ev[0].Author != AuthorAgent {
 		t.Fatalf("an upload commit must publish its doc, got %+v", ev)
+	}
+}
+
+// A working copy of p never writes into q (#8654): a session attached to q
+// that checkpoints or pulls for p changes nothing in either proposal, and its
+// cursor stays.
+func TestServiceWorkingCopyForAnotherProposalChangesNothing(t *testing.T) {
+	svc, _, store := newTestService(t)
+	if _, err := svc.Start(sessA, "p", []string{"goals"}, false); err != nil {
+		t.Fatal(err)
+	}
+	base := mustHead(t, store)
+	if _, err := svc.Start(sessA, "q", []string{"goals"}, false); err != nil {
+		t.Fatal(err)
+	}
+	head := mustHead(t, store)
+	cursor := func() string {
+		c, err := store.gitTrim("rev-parse", cursorRefPrefix+sessA)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return c
+	}
+	before := cursor()
+	if _, err := svc.CheckpointUpload(sessA, "p", []DocUpload{{Doc: "goals", Text: "p's text\n", Base: base}}); !errors.Is(err, ErrOtherProposal) ||
+		!strings.Contains(err.Error(), "attached to q, not p") {
+		t.Fatalf("checkpoint for p while attached to q = %v", err)
+	}
+	if _, err := svc.ChangesOf(sessA, "p"); !errors.Is(err, ErrOtherProposal) {
+		t.Fatalf("changes for p while attached to q = %v", err)
+	}
+	if mustHead(t, store) != head || cursor() != before {
+		t.Fatal("a request for another proposal committed or moved the cursor")
+	}
+	if _, err := svc.CheckpointUpload(sessA, "q", nil); err != nil {
+		t.Fatalf("the attached proposal still checkpoints: %v", err)
 	}
 }

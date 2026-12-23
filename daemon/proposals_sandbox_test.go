@@ -120,7 +120,7 @@ func TestProposalWorkingCopyRoutes_EveryTransport(t *testing.T) {
 			_, err = svc.Write(proposal.Target{SessionID: f.peer.ID}, "p", "goals", "A\nb\nc\nd\ne\n", proposal.AuthorAgent)
 			require.NoError(t, err)
 			var changes PullProposalChangesResponse
-			require.NoError(t, tr.call(t, f, "PullProposalChanges", PullProposalChangesRequest{SessionID: me}, &changes))
+			require.NoError(t, tr.call(t, f, "PullProposalChanges", PullProposalChangesRequest{SessionID: me, Slug: "p"}, &changes))
 			require.Len(t, changes.Edits, 1)
 			assert.Equal(t, f.peer.ID, changes.Edits[0].Session)
 			assert.Equal(t, []string{"goals.md"}, changes.Edits[0].Files)
@@ -129,7 +129,7 @@ func TestProposalWorkingCopyRoutes_EveryTransport(t *testing.T) {
 			// separate edits merge, and the commit is the caller's.
 			var cp CheckpointProposalResponse
 			require.NoError(t, tr.call(t, f, "CheckpointProposal", CheckpointProposalRequest{
-				SessionID: me, WorkingCopy: true, Docs: []proposal.DocUpload{{Doc: "goals", Text: "a\nb\nc\nd\nE\n", Base: doc.Commit}},
+				SessionID: me, WorkingCopy: true, Slug: "p", Docs: []proposal.DocUpload{{Doc: "goals", Text: "a\nb\nc\nd\nE\n", Base: doc.Commit}},
 			}, &cp))
 			require.Len(t, cp.Docs, 1)
 			assert.Equal(t, proposal.UploadMerged, cp.Docs[0].Status)
@@ -175,7 +175,7 @@ func TestSandboxProposals_TheCredentialIsTheCaller(t *testing.T) {
 	require.Equal(t, http.StatusOK, code, out)
 
 	var cp CheckpointProposalResponse
-	code, out = f.mailCall(t, f.secret, "/v1/CheckpointProposal", `{"session_id":"`+f.peer.ID+`","working_copy":true,"docs":[{"doc":"goals","text":"mine\n","base":"`+doc.Commit+`"}]}`, &cp)
+	code, out = f.mailCall(t, f.secret, "/v1/CheckpointProposal", `{"session_id":"`+f.peer.ID+`","working_copy":true,"slug":"p","docs":[{"doc":"goals","text":"mine\n","base":"`+doc.Commit+`"}]}`, &cp)
 	require.Equal(t, http.StatusOK, code, out)
 	require.NotEmpty(t, cp.Commit)
 	peerSees, err := svc.Changes(f.peer.ID)
@@ -210,7 +210,7 @@ func TestSandboxProposals_OneRefusalForEverythingOutOfScope(t *testing.T) {
 
 	// Before any attachment, no doc can be read, even in the session's own project.
 	assert.Equal(t, unavailable, refusal("/v1/ReadProposalDoc", `{"slug":"p","doc":"goals"}`))
-	assert.Equal(t, errSandboxOutOfScope.Error()+": "+refuseProposalNotAttached, refusal("/v1/PullProposalChanges", `{}`))
+	assert.Equal(t, errSandboxOutOfScope.Error()+": "+refuseProposalNotAttached, refusal("/v1/PullProposalChanges", `{"slug":"p"}`))
 
 	for _, slug := range []string{"foreign", "nope", "Bad/../x", ""} {
 		if slug == "" {
@@ -244,20 +244,24 @@ func TestSandboxProposals_OneRefusalForEverythingOutOfScope(t *testing.T) {
 }
 
 // An older in-sandbox af gets a message that says so: an attach without
-// working_copy would point its agent at docs it cannot open, and a checkpoint
-// without it would commit the store's files on disk under its name.
+// working_copy would point its agent at docs it cannot open, a checkpoint
+// without it would commit the store's files on disk under its name, and a
+// pull or checkpoint without slug could reach a proposal the session was
+// attached to after its working copy was made.
 func TestSandboxProposals_AnOlderClientIsToldWhy(t *testing.T) {
 	f := newScopeFixture(t)
 	store := seedProposal(t, f.repoA, "p")
 	head, err := store.Head()
 	require.NoError(t, err)
 	oldClient := errSandboxOutOfScope.Error() + ": " + refuseProposalOldClient
-	for path, body := range map[string]string{
-		"/v1/AttachProposal":     `{"slug":"p"}`,
-		"/v1/CheckpointProposal": `{"docs":[]}`,
+	for _, tc := range [][2]string{
+		{"/v1/AttachProposal", `{"slug":"p"}`},
+		{"/v1/CheckpointProposal", `{"docs":[]}`},
+		{"/v1/CheckpointProposal", `{"working_copy":true,"docs":[]}`},
+		{"/v1/PullProposalChanges", `{}`},
 	} {
-		_, out := f.call(t, f.secret, path, body)
-		assert.Containsf(t, out, oldClient, "%s %s", path, body)
+		_, out := f.call(t, f.secret, tc[0], tc[1])
+		assert.Containsf(t, out, oldClient, "%s %s", tc[0], tc[1])
 	}
 	slug, err := f.mgr.proposalService().Attached(f.me.ID)
 	require.NoError(t, err)
@@ -302,4 +306,42 @@ func TestProposalWorkingCopyCheckpoint_EmptyOverGobCommitsNothingAsTheSession(t 
 	require.Len(t, peerSees.Edits, 1)
 	assert.Equal(t, proposal.AuthorExternal, peerSees.Edits[0].Author, "the host edit is the store's external snapshot")
 	assert.Empty(t, peerSees.Edits[0].Session)
+}
+
+// A working copy of p never writes into, or pulls from, q (#8654): a session
+// attached to q since its copy was made is refused for p with one constant
+// text, before anything is committed or its cursor moves.
+func TestSandboxProposals_AnotherProposalsCopyChangesNothing(t *testing.T) {
+	f := newScopeFixture(t)
+	store := seedProposal(t, f.repoA, "p")
+	seedProposal(t, f.repoA, "q")
+	var doc ReadProposalDocResponse
+	code, out := f.call(t, f.secret, "/v1/AttachProposal", `{"working_copy":true,"slug":"p"}`)
+	require.Equal(t, http.StatusOK, code, out)
+	code, out = f.mailCall(t, f.secret, "/v1/ReadProposalDoc", `{"slug":"p","doc":"goals"}`, &doc)
+	require.Equal(t, http.StatusOK, code, out)
+	_, err := f.mgr.proposalService().AttachWorkingCopy(f.me.ID, "q")
+	require.NoError(t, err)
+	head, err := store.Head()
+	require.NoError(t, err)
+
+	other := errSandboxOutOfScope.Error() + ": " + refuseProposalOtherSlug
+	for _, tc := range [][2]string{
+		{"/v1/CheckpointProposal", `{"working_copy":true,"slug":"p","docs":[{"doc":"goals","text":"p's text\n","base":"` + doc.Commit + `"}]}`},
+		{"/v1/PullProposalChanges", `{"slug":"p"}`},
+	} {
+		code, out := f.call(t, f.secret, tc[0], tc[1])
+		require.NotEqualf(t, http.StatusOK, code, "%s: %s", tc[0], out)
+		assert.Containsf(t, out, other, "%s", tc[0])
+	}
+	after, err := store.Head()
+	require.NoError(t, err)
+	assert.Equal(t, head, after, "nothing is committed to either proposal")
+	// The cursor did not move: q's own pull still sees nothing new and succeeds.
+	var changes PullProposalChangesResponse
+	code, out = f.mailCall(t, f.secret, "/v1/PullProposalChanges", `{"slug":"q"}`, &changes)
+	require.Equal(t, http.StatusOK, code, out)
+	text, _, err := store.Read("q", "goals")
+	require.NoError(t, err)
+	assert.Equal(t, seededGoals, text, "q's doc is untouched")
 }

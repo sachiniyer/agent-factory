@@ -489,6 +489,12 @@ func (s *Service) Detach(sessionID string) (*DetachResult, error) {
 
 // Changes returns the edits the session has not seen and moves its cursor.
 func (s *Service) Changes(sessionID string) (*Changes, error) {
+	return s.ChangesOf(sessionID, "")
+}
+
+// ChangesOf is Changes for a working copy that names its proposal
+// (Store.ChangesOf).
+func (s *Service) ChangesOf(sessionID, slug string) (*Changes, error) {
 	r, err := s.sessionTarget(sessionID)
 	if err != nil {
 		return nil, err
@@ -497,7 +503,7 @@ func (s *Service) Changes(sessionID string) (*Changes, error) {
 	if err != nil {
 		return nil, err
 	}
-	c, err := r.store.Changes(r.session.ID)
+	c, err := r.store.ChangesOf(r.session.ID, slug)
 	if err != nil {
 		return c, err
 	}
@@ -544,8 +550,9 @@ func (s *Service) Checkpoint(sessionID string) (*Checkpoint, error) {
 }
 
 // CheckpointUpload commits the docs an off-box session sends from its working
-// copy as its own (Store.CheckpointUpload).
-func (s *Service) CheckpointUpload(sessionID string, docs []DocUpload) (*Checkpoint, error) {
+// copy as its own (Store.CheckpointUpload). slug, when set, is the proposal
+// the docs belong to.
+func (s *Service) CheckpointUpload(sessionID, slug string, docs []DocUpload) (*Checkpoint, error) {
 	r, err := s.sessionTarget(sessionID)
 	if err != nil {
 		return nil, err
@@ -554,7 +561,7 @@ func (s *Service) CheckpointUpload(sessionID string, docs []DocUpload) (*Checkpo
 	if err != nil {
 		return nil, err
 	}
-	cp, err := r.store.CheckpointUpload(r.session.ID, docs)
+	cp, err := r.store.CheckpointUpload(r.session.ID, slug, docs)
 	if err != nil {
 		s.publishSnapshot(r, before, "")
 		return nil, err

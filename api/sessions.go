@@ -50,6 +50,7 @@ var (
 	}
 	sessionsArchiveSelf     bool
 	sessionsArchivePush     bool
+	sessionsArchiveForce    bool
 	sendPromptViaDaemon     = routedSendPrompt
 	deliverPromptViaDaemon  = daemon.DeliverPromptWithStatus
 	createTabViaDaemon      = routedCreateTab

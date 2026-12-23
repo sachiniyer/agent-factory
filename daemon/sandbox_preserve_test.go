@@ -22,6 +22,10 @@ type sandboxProbeServer struct {
 	archiveFails atomic.Bool
 	branch       atomic.Value // string
 	unreachable  atomic.Bool
+	// uncheckpointed, when set, is what the agent-server reports from the
+	// session's proposal working copy (#8654); unset, the route is unknown, as
+	// on an agent-server that predates it.
+	uncheckpointed atomic.Value // []string
 }
 
 func newSandboxProbeServer(t *testing.T, branch string) *sandboxProbeServer {
@@ -63,6 +67,13 @@ func newSandboxProbeServer(t *testing.T, branch string) *sandboxProbeServer {
 			// driving a half-failed one (#3037).
 			s.killCalls.Add(1)
 			writeSandboxProbeEnvelope(w, struct{}{})
+		case session.AgentProposalUncheckpointedPath:
+			files, ok := s.uncheckpointed.Load().([]string)
+			if !ok {
+				http.Error(w, "unexpected path "+r.URL.Path, http.StatusNotFound)
+				return
+			}
+			writeSandboxProbeEnvelope(w, session.ProposalUncheckpointedResp{Path: "/sd/proposal/p", Files: files})
 		case "/v1/agent/archive":
 			s.archiveCalls.Add(1)
 			if s.archiveFails.Load() {

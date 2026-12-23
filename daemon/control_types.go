@@ -256,6 +256,10 @@ type ArchiveSessionRequest struct {
 	// docker and hook sessions keep no host directory to leave in place, so they
 	// push whatever this says.
 	Push bool `json:"push,omitempty"`
+	// Force archives a session whose sandbox is removed even though its
+	// proposal working copy holds text that was never checkpointed (#8654),
+	// which the archive otherwise refuses.
+	Force bool `json:"force,omitempty"`
 }
 
 type ArchiveSessionResponse struct {
