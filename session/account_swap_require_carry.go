@@ -32,7 +32,7 @@ func (e *CarryRequiredError) Code() string {
 // consult require_carry and keep ValidateAccountSwap. A committed swap is not
 // refused here: its conversation was decided at the identity checkpoint, after
 // the outgoing runtime had stopped.
-func (i *Instance) ValidateAccountSwapRequiringCarry(name string) error {
+func (i *Instance) ValidateAccountSwapRequiringCarry(name string, consumePin bool) error {
 	return i.validateAccountSwapPlan(name, "", false, false, true, "", true)
 }
 

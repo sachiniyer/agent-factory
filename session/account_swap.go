@@ -39,6 +39,10 @@ type accountSwapLaunchPlan struct {
 	agent      string
 	crossAgent bool
 	manual     bool
+	// consumePin records that admission was allowed to replace an explicit
+	// pin (the live mover under include_pinned, #6776), so a re-plan of this
+	// plan is allowed the same.
+	consumePin bool
 	// carry is the same-agent conversation copy this plan resumes (#4367);
 	// carryFallback says why a carry that applied launches fresh instead.
 	carry         *conversationCarry
