@@ -106,15 +106,15 @@ func persistInstancesData(repoID string, rows []session.InstanceData) (errs []er
 	}
 	found := make(map[int]bool, len(pending))
 	sameTitleDifferentID := make(map[int]bool)
-	if err := config.UpdateRepoInstances(repoID, func(raw json.RawMessage) (json.RawMessage, error) {
-		var existing []session.InstanceData
-		if err := json.Unmarshal(raw, &existing); err != nil {
-			return nil, fmt.Errorf("failed to parse existing instances: %w", err)
+	// Only the matched rows are encoded; every other stored row keeps its bytes
+	// (config.UpdateRepoInstanceRows), so a write no longer costs a decode and
+	// re-encode of the whole home (#6976).
+	if err := config.UpdateRepoInstanceRows(repoID, func(keys []config.InstanceRowKey) (map[int]json.RawMessage, error) {
+		byTitle := make(map[string][]int, len(keys))
+		for j, key := range keys {
+			byTitle[key.Title] = append(byTitle[key.Title], j)
 		}
-		byTitle := make(map[string][]int, len(existing))
-		for j := range existing {
-			byTitle[existing[j].Title] = append(byTitle[existing[j].Title], j)
-		}
+		replacements := make(map[int]json.RawMessage, len(pending))
 		for i, data := range pending {
 			// Prefer the row whose stable id matches; only if NO same-titled row
 			// shares this id do we treat it as an identity change. Scanning every
@@ -123,8 +123,13 @@ func persistInstancesData(repoID string, rows []session.InstanceData) (errs []er
 			// from masking the legitimate write and failing a live caller
 			// (Greptile P1).
 			for _, j := range byTitle[data.Title] {
-				if stableIDCompatible(existing[j].ID, data.ID) {
-					existing[j] = data
+				if stableIDCompatible(keys[j].ID, data.ID) {
+					row, err := json.Marshal(data)
+					if err != nil {
+						return nil, fmt.Errorf("failed to encode instance %q: %w", data.Title, err)
+					}
+					replacements[j] = row
+					keys[j].ID = data.ID
 					found[i] = true
 					break
 				}
@@ -133,12 +138,9 @@ func persistInstancesData(repoID string, rows []session.InstanceData) (errs []er
 				sameTitleDifferentID[i] = true
 			}
 		}
-		if len(found) == 0 {
-			// Leave the file unchanged when no matching-id record exists; the
-			// caller turns !found / sameTitleDifferentID into an error below.
-			return raw, nil
-		}
-		return json.MarshalIndent(existing, "", "  ")
+		// No replacement leaves the file unchanged; the caller turns !found /
+		// sameTitleDifferentID into an error below.
+		return replacements, nil
 	}); err != nil {
 		return nil, err
 	}
