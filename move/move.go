@@ -236,9 +236,11 @@ func runMove(ctx context.Context, st Steps, s Session, h Host, opt Options, reap
 		return false, true, fmt.Errorf("record the move: %w", err)
 	}
 	if err := st.ReleaseSource(ctx, s); err != nil {
-		// The session already runs on the sandbox; a failed release is reported,
-		// never rolled back, and the record keeps it owed (Recover: Release).
-		return true, false, fmt.Errorf("moved to %s, but releasing the local worktree failed (it is retried at the next daemon start): %w", h.Name, err)
+		// The session already runs on the destination; a failed release is
+		// reported, never rolled back, and the record keeps it owed (Recover:
+		// Release), which the daemon retries with backoff. The step's error
+		// names what it could not release.
+		return true, false, fmt.Errorf("moved to %s, but %w; af retries it in the background", h.Name, err)
 	}
 	if err := st.Record(ctx, s, PhaseNone); err != nil {
 		return true, false, fmt.Errorf("moved to %s, but clearing the move record failed: %w", h.Name, err)

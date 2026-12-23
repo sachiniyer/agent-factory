@@ -299,7 +299,7 @@ printf '{"deleted":true}\n'`, stateDir, home, failOnce, failOnce, deletesLog, de
 	networkOrigin(t, host, sbx2)
 	writeFile(t, failOnce, "armed\n", 0644)
 	failed := mv.handoff(second, "--backend", "local")
-	if failed["to_backend"] != "local" || !strings.Contains(fmt.Sprint(failed["warning"]), "tearing the sandbox down failed") {
+	if w := fmt.Sprint(failed["warning"]); failed["to_backend"] != "local" || !strings.Contains(w, "tearing the sandbox down failed") || !strings.Contains(w, "retries it in the background") {
 		t.Fatalf("move back with a failing delete_cmd = %v, want moved to local with the teardown's warning", failed)
 	}
 	if row := mv.row(second); row.BackendType == "remote" {
@@ -310,8 +310,10 @@ printf '{"deleted":true}\n'`, stateDir, home, failOnce, failOnce, deletesLog, de
 		d := mv.deletes(second)
 		return len(d) == 2 && strings.HasSuffix(d[0], " failed") && !strings.HasSuffix(d[1], " failed")
 	})
-	if p := mv.deletePhase(second, mv.deletes(second)[1]); p != string(move.PhaseCommitted) {
-		t.Fatalf("the retried delete_cmd ran with %s's move at phase %q, want %q", second, p, move.PhaseCommitted)
+	// A move back records its phases under names of its own (Phase.Back), so
+	// that an older af holds the record rather than act on it as a move out.
+	if p := mv.deletePhase(second, mv.deletes(second)[1]); p != string(move.PhaseCommitted.Back()) {
+		t.Fatalf("the retried delete_cmd ran with %s's move at phase %q, want %q", second, p, move.PhaseCommitted.Back())
 	}
 	waitFor(t, "the move record to clear once the sandbox is gone", 30*time.Second, func() bool {
 		r := mv.row(second)
@@ -505,15 +507,16 @@ func findRowPhase(v any, title string) (string, bool) {
 }
 
 // assertDeletedOnceAfterCommit checks delete_cmd ran exactly once for title's
-// sandbox, with its own row's move committed.
+// sandbox, with its own row's move back committed: "back-committed", the name
+// an older af holds rather than acts on (Phase.Back).
 func (m *moveE2E) assertDeletedOnceAfterCommit(title string) {
 	m.t.Helper()
 	d := m.deletes(title)
 	if len(d) != 1 || strings.HasSuffix(d[0], " failed") {
 		m.t.Fatalf("delete_cmd calls for %s = %q, want exactly one", title, d)
 	}
-	if p := m.deletePhase(title, d[0]); p != string(move.PhaseCommitted) {
-		m.t.Fatalf("delete_cmd ran with %s's move at phase %q, want %q", title, p, move.PhaseCommitted)
+	if p := m.deletePhase(title, d[0]); p != string(move.PhaseCommitted.Back()) {
+		m.t.Fatalf("delete_cmd ran with %s's move at phase %q, want %q", title, p, move.PhaseCommitted.Back())
 	}
 }
 
