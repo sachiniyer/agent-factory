@@ -2340,7 +2340,16 @@ What the sandbox host needs, and what af does to it:
     re-dials to the new port, and re-adopts the surviving workspace
     through the ordinary restore path — the existing worktree is kept,
     not re-cloned, so uncommitted and unpushed work on the host is
-    preserved either way. When the surviving tmux session reattaches a
+    preserved either way. The worktree is found where the session's create
+    placed it, even after its agent renamed, switched or detached the
+    branch: git must register it there, its directory must be that
+    registration's worktree, and its HEAD log must record it leaving the
+    session's branch. The session keeps its recorded branch whatever the
+    agent did, as it does without a restart: the row shows it, and an
+    archive pushes HEAD to it, never to a branch the agent renamed or
+    checked out. Another worktree at that place, a missing one, or one git
+    cannot answer for is refused with the reason, and nothing is rebuilt
+    or deleted. When the surviving tmux session reattaches a
     live agent the agent is not re-run at all. When the tmux session is
     gone, a row that recorded no exact conversation id respawns the agent
     in that same workspace (re-running startup on a fresh conversation),

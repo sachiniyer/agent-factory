@@ -98,18 +98,12 @@ afterEach(() => {
 // this header a newer SPA against an older daemon fails on every Snapshot that carries
 // `lazy_archive`/`statuses`/`ids` — the additive fallback the rest of this file's
 // comments presuppose. The header's PRESENCE is the discriminator; the value is
-// diagnostics only. Under tsx the source literal placeholder ("__AF_CLIENT_VERSION__")
-// is what af() reads, since build.mjs stamps the real content hash into dist/af-web.js
-// only at build time; the literal is non-empty so the daemon's presence check still
-// accepts it, exactly as the Go apiclient's "unknown" sentinel does apiclient-side.
+// a constant.
 
 test("af() marks every request as an af client via X-AF-Client-Version", async () => {
   const cap = stubFetch();
   await fetchSnapshot("tok");
-  // Under tsx the source literal placeholder is the value af() reads (build.mjs stamps
-  // the real content hash into dist/af-web.js); the literal is non-empty, which is the
-  // whole point — the daemon's presence check accepts it pre- or post-stamp.
-  assert.equal(cap.clientVersion, "__AF_CLIENT_VERSION__",
+  assert.equal(cap.clientVersion, "web",
     "af() must send X-AF-Client-Version so the daemon uses its tolerant decoder, not DisallowUnknownFields");
   assert.equal(cap.url, "/v1/Snapshot");
   assert.equal(cap.auth, "Bearer tok");
@@ -126,12 +120,12 @@ test("af() sends X-AF-Client-Version on the additive Snapshot-family calls that 
   ]) {
     const cap = stubFetch();
     await call();
-    assert.equal(cap.clientVersion, "__AF_CLIENT_VERSION__",
+    assert.equal(cap.clientVersion, "web",
       `${cap.url} must send X-AF-Client-Version so its additive fields degrade, not 400`);
   }
   const cap = stubFetch();
   await fetchSessionsById("tok", ["id-1", "id-2"]);
-  assert.equal(cap.clientVersion, "__AF_CLIENT_VERSION__",
+  assert.equal(cap.clientVersion, "web",
     "/v1/Snapshot (by id) must send X-AF-Client-Version so `ids` is tolerated by an older daemon");
   assert.deepEqual(cap.body.ids, ["id-1", "id-2"]);
 });
@@ -143,7 +137,7 @@ test("af() sends X-AF-Client-Version even when no token is set (loopback sentine
   // much as an authed one.
   const cap = stubFetch();
   await fetchSnapshot("");
-  assert.equal(cap.clientVersion, "__AF_CLIENT_VERSION__",
+  assert.equal(cap.clientVersion, "web",
     "af() must send X-AF-Client-Version on the no-token path too");
   assert.equal(cap.auth, undefined, "the empty-token sentinel still sends no Authorization");
 });

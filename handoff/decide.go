@@ -128,7 +128,28 @@ type SessionFacts struct {
 	// — the account's store for a named session, the ambient home under
 	// default_login = "move". StatusNone for agents with no usage record.
 	Reading ReadingFacts
+	// TranscriptWall is the agent's own refusal record for the wall, for an
+	// agent that keeps no usage reading (Claude). The zero value is "not
+	// read" — the engine reads it only for a walled session.
+	TranscriptWall TranscriptWall
 }
+
+// TranscriptWall is what a session's own transcript proves about its wall
+// (#6776 phase 3): Confirmed when a current refusal record from this
+// conversation and this account names a reset still ahead and no turn was
+// served after it. Reason is a stable code either way — why it is unconfirmed
+// (no record, expired, a turn served since, an untrusted carry, …) or
+// TranscriptRefusal. Kind and ResetsAt describe a parsed record.
+type TranscriptWall struct {
+	Confirmed bool
+	Reason    string
+	Kind      string // the record's limit type ("five_hour", "seven_day", …)
+	ResetsAt  time.Time
+}
+
+// TranscriptRefusal is TranscriptWall.Reason for a confirmed wall, and the
+// wall row's reason when that confirmation is what proved it.
+const TranscriptRefusal = "transcript-refusal"
 
 // AccountFacts is one resolved candidate account, in configured
 // limit_account_candidates order. Accounts outside the resolved list are
@@ -299,6 +320,7 @@ const (
 	reasonAmbientReading      = "ambient-reading"
 	reasonBannerEgress        = "banner-only-egress"
 	reasonWallUnconfirmed     = "wall-unconfirmed"
+	reasonTranscriptWorking   = "transcript-refusal-working"
 	reasonWallRecovered       = "wall-recovered"
 	reasonAmbientNeedsReading = "ambient-working-needs-reading"
 	reasonPendingOperation    = "pending-operation"
@@ -384,6 +406,15 @@ func Decide(f Facts) Decision {
 		if w, ok := worstWindow(s.Reading); ok && s.Reading.Status == ReadingObserved {
 			params["window"] = w.Name
 			params["percent"] = strconv.FormatFloat(w.UsedPercent, 'f', -1, 64)
+		}
+		if tw := s.TranscriptWall; tw.Reason != "" {
+			params["transcript"] = tw.Reason
+			if tw.Kind != "" {
+				params["limit"] = tw.Kind
+			}
+			if !tw.ResetsAt.IsZero() {
+				params["resets_at"] = tw.ResetsAt.UTC().Format(time.RFC3339)
+			}
 		}
 		events = append(events, Event{Kind: EventWall, Reason: creason, From: from, Params: params})
 		if !confirmed {
@@ -569,8 +600,10 @@ func classifyCandidate(f Facts, a AccountFacts) (skip, drift string) {
 
 // confirmWall decides whether a walled session's wall is proven well enough
 // to move on. Without a live probe (removed from v1), confirmation is the
-// session's banner/park plus a usage reading on the identity's own home —
-// plus the one deliberate asymmetry: a non-working ambient session may egress
+// session's banner/park plus a usage reading on the identity's own home, or
+// — for an agent with no reading — its own transcript's refusal record (a
+// banner alone never confirms a named session's wall) — plus the one
+// deliberate asymmetry: a non-working ambient session may egress
 // on the banner alone, because the cost of a false positive is a healthy
 // session on a named account, never a destroyed turn.
 func confirmWall(s SessionFacts, ambient bool, f Facts) (bool, string) {
@@ -600,6 +633,16 @@ func confirmWall(s SessionFacts, ambient bool, f Facts) (bool, string) {
 	}
 	if readingBelowAllFresh(s.Reading, wallPct, s.WallObservedAt, f.Now, f.ProofMargin) {
 		return false, reasonWallRecovered
+	}
+	if s.TranscriptWall.Confirmed {
+		// A refusal with no served turn after it can still have a new
+		// prompt in flight (sent after an in-pane /login, say), which the
+		// transcript cannot show until it is answered. Only a provably idle
+		// session lets the record stand for the wall.
+		if s.Parked || (s.Captured && !s.Working) {
+			return true, TranscriptRefusal
+		}
+		return false, reasonTranscriptWorking
 	}
 	return false, reasonWallUnconfirmed
 }
