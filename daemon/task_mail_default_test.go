@@ -66,7 +66,11 @@ func TestTaskMailUnreadable_OffBoxNeedsALiveRecordedCallback(t *testing.T) {
 			if tc.readable {
 				want = task.DeliverMail
 			}
-			assert.Equal(t, want, f.mgr.resolveTaskDelivery(f.repoA, f.repoPath, f.mailReq("me", "p"), true))
+			// No stored choice: mailReq's explicit mail would win over any
+			// target fact (that case is TestExplicitTaskMailToAnUnreadableTargetIsRefused).
+			def := f.mailReq("me", "p")
+			def.Deliver = ""
+			assert.Equal(t, want, f.mgr.resolveTaskDelivery(f.repoA, f.repoPath, def, true))
 		})
 	}
 }
