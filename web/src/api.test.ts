@@ -921,6 +921,78 @@ for (const echoed of ["", "work"]) {
   });
 }
 
+test("handoffSession surfaces an off-box indeterminate swap's warning without the older-daemon mismatch", async () => {
+  // The daemon's committed off-box indeterminate shape (#5945): the swap's
+  // host response was lost, so the daemon asserts NEITHER account, leaves the
+  // row fenced, and reports its own accurate warning. The client must surface
+  // that warning alone — not append the "older daemon did not honor the
+  // requested account" diagnosis, which is false here (the daemon served
+  // HandoffSessionV2 and tried the account; the outcome is unknown, not
+  // refused) and contradicts the daemon's warning in the same message.
+  const warning = 'handing "worker" off to account "personal": the host\'s account could not be established after the swap: the account scope on the host is in an unknown state (the call failed: context deadline exceeded) — the row stays fenced until a daemon restart reconciles the swap or `af sessions kill worker` removes it; no other verb lifts this fence (#7797)';
+  stubFetchResponse({
+    ok: true,
+    status: 200,
+    statusText: "OK",
+    json: async () => ({
+      data: {
+        ok: true,
+        from: "claude",
+        to: "claude",
+        code: "mutation_committed",
+        warning,
+      },
+      error: null,
+    }),
+  });
+
+  const err = await handoffSession("id", "worker", "claude", "tok", "personal").then(
+    () => null,
+    (e: unknown) => e,
+  );
+  assert.ok(err instanceof ApiError);
+  assert.equal(err.status, 200);
+  assert.equal(err.code, "mutation_committed");
+  assert.equal(isMutationCommittedError(err), true);
+  assert.equal(err.message, warning);
+  assert.doesNotMatch(err.message, /did not honor the requested account/);
+  assert.doesNotMatch(err.message, /older daemon/);
+  assert.doesNotMatch(err.message, /resulting credential identity is unknown/);
+  assert.doesNotMatch(err.message, /runtime was already restarted/);
+});
+
+test("handoffSession surfaces a committed warning alone even when to_account echoes a different account", async () => {
+  // No current path produces a committed+warning response that echoes a
+  // DIFFERENT account, but the exemption must surface the daemon's warning
+  // alone rather than the mismatch join for that shape too — safe, and the
+  // daemon's warning is always the truer statement on a committed outcome.
+  stubFetchResponse({
+    ok: true,
+    status: 200,
+    statusText: "OK",
+    json: async () => ({
+      data: {
+        ok: true,
+        from: "claude",
+        to: "claude",
+        to_account: "work",
+        code: "mutation_committed",
+        warning: "the swap committed but its follow-up could not be confirmed",
+      },
+      error: null,
+    }),
+  });
+
+  const err = await handoffSession("id", "worker", "claude", "tok", "personal").then(
+    () => null,
+    (e: unknown) => e,
+  );
+  assert.ok(err instanceof ApiError);
+  assert.equal(err.code, "mutation_committed");
+  assert.equal(err.message, "the swap committed but its follow-up could not be confirmed");
+  assert.doesNotMatch(err.message, /did not honor the requested account/);
+});
+
 test("restoreSession surfaces a successful response's durable archive warning", async () => {
   stubFetchResponse({
     ok: true,

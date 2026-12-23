@@ -196,16 +196,32 @@ func TestControlRoundTrips(t *testing.T) {
 		}
 	})
 
-	t.Run("HandoffSession preserves committed warning with account mismatch", func(t *testing.T) {
+	t.Run("HandoffSession surfaces an off-box indeterminate swap's warning without an account mismatch", func(t *testing.T) {
+		// The daemon's committed off-box indeterminate shape (#5945): the swap's
+		// host response was lost, so the daemon asserts NEITHER account, leaves
+		// the row fenced, and reports its own accurate warning. The client must
+		// surface that warning alone — not append the "older daemon did not
+		// honor the requested account" diagnosis, which is false here (the
+		// daemon served HandoffSessionV2 and tried the account) and contradicts
+		// the daemon's warning in the same message.
 		c := routeServer(t, daemon.AccountAwareHandoffMethod, func([]byte) apiproto.Envelope {
 			return apiproto.Success(daemon.HandoffSessionResponse{
 				OK: true, From: "claude", To: "claude",
-				MutationOutcome: daemon.MutationOutcome{Code: apiproto.ErrorCodeMutationCommitted, Warning: "pending settlement"},
+				MutationOutcome: daemon.MutationOutcome{
+					Code:    apiproto.ErrorCodeMutationCommitted,
+					Warning: "the host's account could not be established after the swap; the row stays fenced until a daemon restart reconciles the swap or `af sessions kill` removes it",
+				},
 			})
 		})
 		resp, err := c.HandoffSession(daemon.HandoffSessionRequest{Account: "personal"})
-		if resp.To != "claude" || !IsMutationCommitted(err) || !strings.Contains(err.Error(), "pending settlement") || !strings.Contains(err.Error(), "did not honor") {
-			t.Fatalf("HandoffSession = %+v, %v; want payload plus both committed and mismatch errors", resp, err)
+		if resp.To != "claude" || !IsMutationCommitted(err) ||
+			!strings.Contains(err.Error(), "host's account could not be established") {
+			t.Fatalf("HandoffSession = %+v, %v; want payload plus the daemon's committed warning alone", resp, err)
+		}
+		if strings.Contains(err.Error(), "did not honor") ||
+			strings.Contains(err.Error(), "older daemon") ||
+			strings.Contains(err.Error(), "credential identity is unknown") {
+			t.Fatalf("HandoffSession must not append the older-daemon mismatch to a committed indeterminate warning: %v", err)
 		}
 	})
 
