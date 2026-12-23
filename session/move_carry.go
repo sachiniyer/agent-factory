@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/sachiniyer/agent-factory/internal/afhome"
 	"github.com/sachiniyer/agent-factory/session/tmux"
 )
 
@@ -70,7 +71,7 @@ func (i *Instance) PlanMoveCarry() (*MoveCarry, string) {
 func (m *MoveSandbox) CarryConversation(mc *MoveCarry, stageDir string) (AgentConversationData, error) {
 	c := mc.c
 	stage := filepath.Join(stageDir, "store")
-	if err := os.MkdirAll(stage, 0o700); err != nil {
+	if err := afhome.MkdirAll(stage, 0o700); err != nil { // under <af home>/moves/<id>
 		return AgentConversationData{}, err
 	}
 	if _, err := carryConversationFileOutcome(c.srcRoot, ambientCarryRoot(stage), c.transcript, true); err != nil {
