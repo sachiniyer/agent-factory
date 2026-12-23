@@ -8,6 +8,25 @@ Read [Release process](release-process.md) first for channels and versioning.
 Use the [release testing plan](release-testing-plan.md) for validation, then
 consult the relevant notes below when preparing the announcement.
 
+## Targeted tasks are delivered as af mail by default (#8235)
+
+- A task with a `target_session` used to type its prompt into that session's
+  composer and press Enter on every run. A task that has not chosen a
+  `deliver` mode is now stored as af mail from `task:<id>` when the target
+  runs claude or codex. Once the agent is idle with an empty composer, af types
+  one line telling it to run `af mail check`. This applies to existing tasks
+  too.
+- Every other target keeps having the prompt typed into it, as before. That
+  covers gemini, aider, amp, opencode and devin, whose composers af cannot
+  prove empty, custom programs, titles that cannot own a mailbox, and prompts
+  over af mail's 64 KiB limit. Tasks without a target are unchanged. The full
+  table is in [Delivering as mail](../tasks.md#delivering-as-mail).
+- **Upgrade effect:** a task that should keep typing needs
+  `af tasks update <id> --deliver prompt`. An explicit `prompt` is now stored
+  as `prompt` rather than as no choice, and `af` refuses to send it to a daemon
+  older than this release, which would store it as no choice. Restart the
+  daemon after upgrading (`af daemon restart`).
+
 ## Account-scoped sessions accept a closed set of unattended-mode flags (#8382)
 
 - A session running as an account refused every argument in the agent's command

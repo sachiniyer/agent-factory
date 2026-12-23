@@ -1,6 +1,7 @@
 package task
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -195,4 +196,17 @@ func TestUpdateTaskPatchesDeliver(t *testing.T) {
 func TestMailSubject(t *testing.T) {
 	assert.Equal(t, "nightly review", MailSubject(Task{ID: "a1", Name: " nightly\nreview "}))
 	assert.Equal(t, "task a1", MailSubject(Task{ID: "a1"}))
+}
+
+// TestLegacyRowFollowsTheDefault: a row written before this default — by a
+// daemon from before delivery modes, or sent by a client that never sends the
+// field — has no deliver key, and is mailed to a claude target from now on,
+// which is the owner's "existing tasks included". A row that chose prompt
+// keeps typing.
+func TestLegacyRowFollowsTheDefault(t *testing.T) {
+	var legacy, chosen Task
+	require.NoError(t, json.Unmarshal([]byte(`{"id":"l1","target_session":"lane","prompt":"p"}`), &legacy))
+	require.NoError(t, json.Unmarshal([]byte(`{"id":"c1","target_session":"lane","prompt":"p","deliver":"prompt"}`), &chosen))
+	assert.Equal(t, DeliverMail, ResolveDelivery(legacy.Deliver, legacy.TargetSession, tmux.ProgramClaude, len(legacy.Prompt)))
+	assert.Equal(t, DeliverPrompt, ResolveDelivery(chosen.Deliver, chosen.TargetSession, tmux.ProgramClaude, len(chosen.Prompt)))
 }

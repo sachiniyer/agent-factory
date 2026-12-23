@@ -273,13 +273,14 @@ func gateHostPick(c *apiclient.Client, surface daemon.HostPickSurface, host stri
 	return send()
 }
 
-// gateTaskDeliver runs send only when the daemon affirmed it keeps the
-// explicit deliver mode the write carries. An older daemon drops "mail", or
-// stores "prompt" as no choice, so the TUI refuses as the CLI does
-// (daemon.RequireTaskDeliver). A write that makes no choice is never gated,
-// and costs no health round trip.
-func gateTaskDeliver(c *apiclient.Client, mode string, send func() error) error {
-	mode = task.CanonicalDeliver(mode)
+// gateTaskDeliver runs send only when the daemon affirmed it keeps the explicit
+// deliver mode the write carries, refusing as the CLI does (daemon.RequireTaskDeliver).
+// A write that makes no choice (nil or "") costs no health round trip.
+func gateTaskDeliver(c *apiclient.Client, choice *string, send func() error) error {
+	mode := ""
+	if choice != nil {
+		mode = task.CanonicalDeliver(*choice)
+	}
 	if mode == "" {
 		return send()
 	}
@@ -575,7 +576,7 @@ var (
 		taskAck = taskMutationAck{}
 		return withDaemonHTTPMutation(func(c *apiclient.Client) error {
 			return gateHostPick(c, daemon.HostPickOnTask, t.Host, func() error {
-				return gateTaskDeliver(c, t.Deliver, func() error {
+				return gateTaskDeliver(c, &t.Deliver, func() error {
 					rec, err := c.AddTaskResult(t, task.ActorTUI)
 					taskAck.record = rec
 					return err
@@ -590,12 +591,8 @@ var (
 			host = *update.Host
 		}
 		return withDaemonHTTPMutation(func(c *apiclient.Client) error {
-			mode := ""
-			if update.Deliver != nil {
-				mode = *update.Deliver
-			}
 			return gateHostPick(c, daemon.HostPickOnTask, host, func() error {
-				return gateTaskDeliver(c, mode, func() error {
+				return gateTaskDeliver(c, update.Deliver, func() error {
 					rec, err := c.UpdateTask(id, update, expect, task.ActorTUI)
 					if err == nil {
 						taskAck.record = &rec

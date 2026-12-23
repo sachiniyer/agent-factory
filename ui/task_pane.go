@@ -123,9 +123,9 @@ type TaskPane struct {
 	editOnCompleteIdx     int
 	// editDeliver is the delivery mode in its stored form: "" (the default,
 	// resolved per run), task.DeliverMail or task.DeliverPrompt.
-	editDeliver string
-	editError       string // last validation error shown to the user
-	editErrorField  int    // focus stop the error is rendered under (-1 = none)
+	editDeliver    string
+	editError      string // last validation error shown to the user
+	editErrorField int    // focus stop the error is rendered under (-1 = none)
 	// listNotice is the list-mode counterpart of editError: edit mode hangs a
 	// validation message under the offending field, but list mode has no
 	// fields, so a refused action (r on a watch task) reported nothing and the

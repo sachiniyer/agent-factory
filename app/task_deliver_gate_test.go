@@ -27,7 +27,7 @@ func TestGateTaskDeliverRefusesADaemonWithoutTheCapability(t *testing.T) {
 	} {
 		stubDaemonHealth(t, tc.resp, nil)
 		sent := false
-		err := gateTaskDeliver(nil, tc.mode, func() error { sent = true; return nil })
+		err := gateTaskDeliver(nil, &tc.mode, func() error { sent = true; return nil })
 		require.Error(t, err, tc.mode)
 		assert.False(t, sent, "%s must not reach a daemon that would lose it", tc.mode)
 		assert.Contains(t, err.Error(), "daemon (v"+tc.resp.Version+")")
@@ -40,7 +40,7 @@ func TestGateTaskDeliverFailsClosedWhenUnverifiable(t *testing.T) {
 	for _, mode := range []string{"mail", "prompt"} {
 		stubDaemonHealth(t, daemon.PingResponse{}, errors.New("connection refused"))
 		sent := false
-		require.Error(t, gateTaskDeliver(nil, mode, func() error { sent = true; return nil }))
+		require.Error(t, gateTaskDeliver(nil, &mode, func() error { sent = true; return nil }))
 		assert.False(t, sent, mode)
 	}
 }
@@ -48,14 +48,14 @@ func TestGateTaskDeliverFailsClosedWhenUnverifiable(t *testing.T) {
 func TestGateTaskDeliverIsInertWithoutAChoice(t *testing.T) {
 	calls := stubDaemonHealth(t, daemon.PingResponse{}, nil)
 	sent := false
-	require.NoError(t, gateTaskDeliver(nil, "", func() error { sent = true; return nil }))
+	require.NoError(t, gateTaskDeliver(nil, nil, func() error { sent = true; return nil }))
 	assert.True(t, sent)
 	assert.Zero(t, *calls, "a write that makes no choice costs no health round trip")
 
 	stubDaemonHealth(t, daemon.PingResponse{TaskDeliverMail: true, TaskDeliverPrompt: true}, nil)
 	for _, mode := range []string{"mail", "prompt"} {
 		sent = false
-		require.NoError(t, gateTaskDeliver(nil, mode, func() error { sent = true; return nil }))
+		require.NoError(t, gateTaskDeliver(nil, &mode, func() error { sent = true; return nil }))
 		assert.True(t, sent, "a capable daemon receives %s", mode)
 	}
 }
