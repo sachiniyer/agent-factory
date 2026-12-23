@@ -1301,6 +1301,9 @@ Settable keys:
   sandbox.push_credentials   true | false  (let sessions on the sandbox.ssh target push and run gh as you; global-only)
   hosts                      compact JSON object of host name to {host,user,port,identity_file,workspace_root,host_key_verification,use_ssh_config,push_credentials} (global-only)
   default_host               name of the listed host used when a session does not pick one (global-only)
+  default_backend            local | docker | ssh | sandbox | hook, or "" for local: where a session runs when
+                             the create names no backend and the repo sets no backend. Explicit only; an
+                             unusable value fails the create. Tasks never follow it. Also per project (--project).
 
 Legacy CLI aliases listen_addr, preview_listen_addr, editor_origin_ports,
 require_token, require_loopback_token, allow_unauthenticated_network,
@@ -1318,7 +1321,7 @@ With --project <id-or-path> the value is written to a registered project's
 machine-local config instead of the global file, as a personal override that
 beats the checked-in in-repo value on this machine and is never committed. Only
 the preference keys the manifest admits per project are accepted there
-(default_program, program_overrides, program_overrides.<agent>, default_accounts, default_accounts.<agent>, branch_prefix, on_archive_command, limit_account_candidates, account_handoff, account_handoff.<leaf>, hook_credentials, hook_credentials.agent, hook_credentials.push, hook_credentials.push_token_file, hook_credentials.push_token_command); a global-only key
+(default_program, program_overrides, program_overrides.<agent>, default_accounts, default_accounts.<agent>, branch_prefix, on_archive_command, default_backend, limit_account_candidates, account_handoff, account_handoff.<leaf>, hook_credentials, hook_credentials.agent, hook_credentials.push, hook_credentials.push_token_file, hook_credentials.push_token_command); a global-only key
 is rejected with the location it actually belongs to. One caveat: a
 per-project branch_prefix is accepted and stored but ignored for now — the
 global prefix applies to every project until #4539 lands the real feature.
@@ -2993,10 +2996,15 @@ preconditions against the project's config and answers one of three things:
 "unknown" is deliberately not folded into either of the other two: reporting an
 unchecked backend as available is a promise nobody verified.
 
-"default" is the backend a create with no --backend resolves to here. It is
-EMPTY when the project's 'backend' config key names something unrecognized, or
-its effective configuration cannot be resolved — such a create fails rather
-than quietly running local, and "default_reason" names the cause.
+"default" is the backend a create with no --backend resolves to here: the
+repo's checked-in 'backend' when it sets one, then your default_backend setting
+(personal project, then global), then local. "default_source" says which of
+those chose it, and "default_note" is set when the repo's 'backend' overrides a
+default_backend you set. "default" is EMPTY when the project's 'backend' config
+key names something unrecognized, its effective configuration cannot be
+resolved, or default_backend names a backend this project cannot use — such a
+create fails rather than quietly running local, and "default_reason" names the
+cause and the key to fix.
 
 The reasons are the same text a create prints when it refuses, because both come
 from the same precondition checks.
@@ -3051,7 +3059,7 @@ af sessions create [title] [flags]
 | Flag | Type | Description |
 |------|------|-------------|
 | `--account` | `string` | Credential account `name` to run the agent as (register it with af accounts add; defaults to this project's default_accounts entry for the agent, else the ambient identity) |
-| `--backend` | `string` | Runtime to run the session on (one of: local, docker, ssh, sandbox, hook; defaults to the repo's backend config, or local). docker runs the session in a container (set docker.image in the repo config); ssh runs it on a remote host (set ssh.host in the repo config). Run "af sessions backends" for which of these this project can actually use, and why not |
+| `--backend` | `string` | Runtime to run the session on (one of: local, docker, ssh, sandbox, hook; defaults to the repo's backend config, then your default_backend setting, then local). docker runs the session in a container (set docker.image in the repo config); ssh runs it on a remote host (set ssh.host in the repo config). Run "af sessions backends" for which of these this project can actually use, and why not |
 | `--here` |  | Run in the repo's existing working tree at its current branch (no new worktree/branch; kill preserves both) |
 | `--host` | `string` | Listed host to run the session on, by name from the global host list (af config set hosts …); implies --backend ssh. Run "af sessions backends" to see each host and whether it is usable |
 | `--in-place` |  | Alias for --here |
@@ -3559,7 +3567,7 @@ af sessions send-prompt <title> <prompt> [flags]
 | `--all` |  | Broadcast the prompt to every live session in scope (current repo by default) |
 | `--all-repos` |  | With --all, broadcast across every repo instead of only the current/--repo one |
 | `--create` |  | Auto-create the session if it doesn't exist (run from inside another session, the new session is placed under it in the tree) |
-| `--host` | `string` | With --create: place a NEWLY created session on a host from your global `hosts` list, over ssh (see `af sessions backends`). If the session already exists the prompt is sent to it unchanged |
+| `--host` | `string` | With --create: place a NEWLY created session on a host from your global `hosts` list, over ssh (see `af sessions backends`). If the session already exists the prompt is sent to it unchanged. Without it a new session follows the repo's backend, then your default_backend |
 | `--include-root` |  | Deprecated no-op, accepted for compatibility: every session is included |
 | `--program` | `string` | Program to run when creating a new session (one of: claude, codex, aider, gemini, amp, opencode, devin; defaults to config default) |
 | `--prompt` | `string` | The prompt to send (alias for the positional <prompt>, matching 'sessions create --prompt') |
@@ -4204,7 +4212,7 @@ af tasks add [flags]
 |------|------|-------------|
 | `--cron` | `string` | Cron expression (exactly one of --cron / --watch-cmd) |
 | `--deliver` | `string` | How each run reaches --target-session: prompt (default, types the prompt into the session) or mail (stores it as af mail from task:<id>; the session is told to run af mail check once it is idle). mail requires --target-session |
-| `--host` | `string` | Place each session this task creates on a host from your global `hosts` list, over ssh (see `af sessions backends`); empty uses the repo's backend. A name that is not in the list is refused |
+| `--host` | `string` | Place each session this task creates on a host from your global `hosts` list, over ssh (see `af sessions backends`); empty uses the repo's backend, then local — task sessions never follow default_backend. A name that is not in the list is refused |
 | `--max-concurrent-runs` | `int` | Cap how many sessions this watch task may have in flight at once; excess events are queued in order instead of spawning runs, subject to the durable queue's retention limits (0 = unlimited; --watch-cmd tasks without --target-session only) (default `0`) |
 | `--name` | `string` | Task name (required) |
 | `--on-complete` | `string` | What happens to the session a run spawns once it finishes: keep (default, leaves it in place), archive (restorable, but retains its whole worktree), or kill (reclaims the worktree and prunes the session's branch). Not for --target-session tasks, whose session is meant to be reused |

@@ -48,8 +48,33 @@ surface — each overrides the repo config for that one session:
 - **TUI** — press `ctrl+r` while naming the new session and pick from the list.
   Its rows come from the daemon, so each one says whether *this* repo can use that
   backend; picking one it cannot names the config key to fix. Leaving the field
-  alone (or choosing **Repo default**) keeps the repo's own setting.
+  alone (or choosing the **Default** row) keeps the default described below.
 - **Web** — the backend select in the new-session modal, same list, same rule.
+
+To make a backend **your** default, set
+[`default_backend`](configuration.md): globally
+(`af config set default_backend sandbox`) or for one project
+(`af config set --project <path> default_backend local`). It is explicit only —
+adding `hosts` or `sandbox.ssh` never sets it, and unset means local as before.
+The daemon resolves every create the same way, highest first:
+
+1. `--host` / `--backend` (including `--backend local`), or a picker choice;
+2. the repo's checked-in `backend`, when its config sets one — the repo's
+   isolation choice outranks your preference, and when it overrides a
+   `default_backend` you set, the create (CLI) and the default row in the TUI
+   and web pickers say so;
+3. `default_backend`, from your personal project config, then the global one;
+4. local.
+
+A `default_backend` the project cannot use — an unknown name, `hook` with no
+`remote_hooks`, `docker` with no `docker.image`, `sandbox` with no
+`sandbox.ssh`, `ssh` with no `ssh.host` or `default_host` — fails the create
+naming the key, never falls back to local. `af sessions backends` reports the
+effective `default`, `default_source` (why it is the default) and
+`default_note`; the TUI and web label the default row the same way.
+`af sessions send-prompt --create` follows it; scheduled and watch tasks do
+not (see [Tasks](tasks.md)). The setting takes effect once the daemon is
+upgraded: an older daemon ignores it and keeps creating local sessions.
 
 A host from your global [`hosts` list](configuration.md) is picked the same way and
 places the session on that host over ssh: `af sessions create --host <name>` (or

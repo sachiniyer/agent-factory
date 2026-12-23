@@ -547,6 +547,20 @@ func TestBackendChoicesFromDescribesTheDefaultHonestly(t *testing.T) {
 		assert.Equal(t, label, choices[1].label, "the hook row must read as the launcher the repo configured")
 		assert.Equal(t, config.BackendHook, choices[1].value, "…while still sending the literal wire key")
 	})
+
+	// #5571 W10.6: a daemon that names the default's source gets it in the
+	// label, and the repo-overrode-your-default note rides the row's notice.
+	t.Run("names the default's source and carries the override note", func(t *testing.T) {
+		catalog := twoUsableBackends()
+		catalog.Default = config.BackendLocal
+		catalog.DefaultSource = "this repo's `backend` key"
+		catalog.DefaultNote = `this repo's .agent-factory/config.toml sets backend = "local", which overrides your default_backend = "sandbox"`
+		choices := backendChoicesFrom(catalog)
+		require.NotEmpty(t, choices)
+		assert.Equal(t, "Default (local · this repo's `backend` key)", choices[0].label)
+		assert.Equal(t, daemon.BackendAvailable, choices[0].status, "the note is advisory, not a refusal")
+		assert.Contains(t, choices[0].reason, "overrides your default_backend")
+	})
 }
 
 // TestBackendPickerCallbacklessBackendStaysSelectable is the W3.1 advisory
