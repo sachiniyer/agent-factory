@@ -59,3 +59,24 @@ func TestWorkingCopyUncheckpointed(t *testing.T) {
 		}
 	}
 }
+
+// A state.json af cannot read leaves no rule to apply, so the sandbox, which
+// did answer, lists every file of the working copy outside .af (#8654 review).
+func TestUncheckpointedInDamagedState(t *testing.T) {
+	session := t.TempDir()
+	if path, files, err := UncheckpointedIn(session); err != nil || len(files) != 0 || path != filepath.Join(session, WorkingCopyDir) {
+		t.Fatalf("no working copy: got %q %v %v", path, files, err)
+	}
+	dir := filepath.Join(session, WorkingCopyDir)
+	writeTestFile(t, filepath.Join(dir, ".af", "state.json"), `{not json`)
+	writeTestFile(t, filepath.Join(dir, ".af", "pristine", "a.md"), "base\n")
+	writeTestFile(t, filepath.Join(dir, "p", "a.md"), "base\n")
+	writeTestFile(t, filepath.Join(dir, "old", "b.md"), "x\n")
+	path, files, err := UncheckpointedIn(session)
+	if err != nil || path != dir {
+		t.Fatalf("got %q, %v", path, err)
+	}
+	if len(files) != 2 || files[0] != "old/b.md" || files[1] != "p/a.md" {
+		t.Fatalf("got %v, want every file outside .af", files)
+	}
+}

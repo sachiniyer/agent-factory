@@ -125,3 +125,31 @@ func (wc *WorkingCopy) Uncheckpointed() ([]string, error) {
 	sort.Strings(files)
 	return files, err
 }
+
+// UncheckpointedIn answers for the working copy in sessionDir: its directory
+// and the files a removal would lose, relative to it. When af cannot read the
+// working copy, no file can be shown to be checkpointed, so every regular file
+// under it outside .af counts.
+func UncheckpointedIn(sessionDir string) (path string, files []string, err error) {
+	if wc, oerr := OpenWorkingCopy(sessionDir); oerr == nil {
+		files, err = wc.Uncheckpointed()
+		return wc.Path(), files, err
+	}
+	dir := filepath.Join(sessionDir, WorkingCopyDir)
+	err = filepath.WalkDir(dir, func(p string, e os.DirEntry, err error) error {
+		switch {
+		case errors.Is(err, os.ErrNotExist) && p == dir:
+			return filepath.SkipDir
+		case err != nil:
+			return err
+		case e.IsDir() && p == filepath.Join(dir, ".af"):
+			return filepath.SkipDir
+		case e.Type().IsRegular():
+			rel, err := filepath.Rel(dir, p)
+			files = append(files, filepath.ToSlash(rel))
+			return err
+		}
+		return nil
+	})
+	return dir, files, err
+}
