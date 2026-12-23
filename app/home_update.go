@@ -318,9 +318,7 @@ func (m *home) Update(msg tea.Msg) (_ tea.Model, titled tea.Cmd) {
 	case moveCheckedMsg:
 		return m.handleMoveChecked(msg)
 	case startMoveMsg:
-		if m.resolveSessionActionTarget(msg.target) == nil {
-			return m, nil
-		}
+		// The confirm action resolved the target on this same tick.
 		return m, m.moveCmd(msg.request)
 	case moveDoneMsg:
 		return m.handleMoveDone(msg)

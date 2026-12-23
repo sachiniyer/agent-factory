@@ -149,9 +149,6 @@ func (target sessionActionTarget) handoffRequest(to string, accounts ...string) 
 // a move back's ignored files the user confirmed deleting, exactly as shown:
 // if it changed since, the daemon refuses again with the new one.
 func (target sessionActionTarget) moveRequest(backend string, discard []string) daemon.HandoffSessionRequest {
-	if len(discard) == 0 {
-		discard = nil
-	}
 	return daemon.HandoffSessionRequest{ID: target.id, Title: target.title, RepoID: target.repoID, Backend: backend,
 		DiscardIgnored: len(discard) > 0, DiscardIgnoredPaths: discard}
 }
