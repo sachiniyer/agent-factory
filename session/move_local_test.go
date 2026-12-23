@@ -68,6 +68,19 @@ func TestLocalMoveBranchAndWorktree(t *testing.T) {
 	require.Equal(t, before, gitIn(t, local, "rev-parse", "feat"), "the rollback restores the tip the move replaced")
 }
 
+// Scratch refs an interrupted earlier move left behind do not fail the next one
+// (#8656): they are replaced, even by commits that do not descend from them.
+func TestLocalMoveBranchReplacesLeftoverScratchRefs(t *testing.T) {
+	local, snap := moveBackFixture(t)
+	stale := gitIn(t, local, "commit-tree", "-m", "stale", "main^{tree}")
+	gitIn(t, local, "update-ref", move.FetchedHeadRef("id1"), stale)
+	gitIn(t, local, "update-ref", move.SnapshotRef("id1"), stale)
+	_, err := PrepareLocalMoveBranch(local, "id1", snap)
+	require.NoError(t, err)
+	require.Equal(t, snap.Head, gitIn(t, local, "rev-parse", move.FetchedHeadRef("id1")))
+	require.Equal(t, snap.Commit, gitIn(t, local, "rev-parse", move.SnapshotRef("id1")))
+}
+
 func TestLocalMoveBranchRefusals(t *testing.T) {
 	t.Run("diverged", func(t *testing.T) {
 		local, snap := moveBackFixture(t)
