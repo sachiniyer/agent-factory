@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"net/url"
 	"strings"
 	"sync"
 	"syscall"
@@ -179,29 +180,39 @@ func TestGuardRefusesLoopbackEndpoint(t *testing.T) {
 
 func TestPublicAddress(t *testing.T) {
 	for addr, want := range map[string]bool{
-		"8.8.8.8":            true,
-		"2606:4700::1111":    true,
-		"127.0.0.1":          false,
-		"10.1.2.3":           false,
-		"172.16.0.1":         false,
-		"192.168.1.1":        false,
-		"169.254.169.254":    false,
-		"100.100.100.100":    false, // tailnet
-		"0.0.0.0":            false,
-		"224.0.0.1":          false,
-		"::1":                false,
-		"::":                 false,
-		"fe80::1":            false,
-		"fd7a:115c:a1e0::1":  false, // tailnet IPv6
-		"::ffff:127.0.0.1":   false,
-		"::ffff:8.8.8.8":     true,
-		"64:ff9b::a9fe:a9fe": false, // NAT64 of 169.254.169.254
-		"64:ff9b::808:808":   true,
-		"2002:7f00:1::":      false, // 6to4 of 127.0.0.1
-		"2002:a00:1::":       false, // 6to4 of 10.0.0.1
-		"2002:808:808::":     true,
-		"::7f00:1":           false, // IPv4-compatible 127.0.0.1
-		"fe80::1%eth0":       false,
+		"8.8.8.8":             true,
+		"2606:4700::1111":     true,
+		"127.0.0.1":           false,
+		"10.1.2.3":            false,
+		"172.16.0.1":          false,
+		"192.168.1.1":         false,
+		"169.254.169.254":     false,
+		"100.100.100.100":     false, // tailnet
+		"0.0.0.0":             false,
+		"224.0.0.1":           false,
+		"::1":                 false,
+		"::":                  false,
+		"fe80::1":             false,
+		"fe80::1%eth0":        false,
+		"fec0::1":             false, // site-local
+		"fd7a:115c:a1e0::1":   false, // tailnet IPv6
+		"ff02::1":             false,
+		"::ffff:127.0.0.1":    false,
+		"::ffff:8.8.8.8":      true,
+		"::ffff:0:a9fe:a9fe":  false, // SIIT of 169.254.169.254
+		"::ffff:0:808:808":    false, // SIIT is never global
+		"64:ff9b::a9fe:a9fe":  false, // NAT64 of 169.254.169.254
+		"64:ff9b::808:808":    true,  // NAT64 of 8.8.8.8: IPv6-only networks
+		"64:ff9b:1::808:808":  false, // local-use NAT64
+		"2002:7f00:1::":       false, // 6to4 of 127.0.0.1
+		"2002:a00:1::":        false, // 6to4 of 10.0.0.1
+		"2002:808:808::":      true,
+		"2001:0:4136:e378::1": false, // Teredo
+		"2001:db8::1":         false, // documentation
+		"2001:20::1":          false, // ORCHIDv2
+		"::7f00:1":            false, // IPv4-compatible 127.0.0.1
+		"::808:808":           false, // IPv4-compatible, never global
+		"4000::1":             false, // outside 2000::/3
 	} {
 		if got := publicAddress(netip.MustParseAddr(addr)); got != want {
 			t.Errorf("publicAddress(%s) = %v, want %v", addr, got, want)
@@ -233,6 +244,24 @@ func TestValidate(t *testing.T) {
 			t.Errorf("%s: accepted", name)
 		} else if strings.Contains(err.Error(), "push.example.net") {
 			t.Errorf("%s: error names the endpoint: %v", name, err)
+		}
+	}
+}
+
+func TestAudienceIsTheExactOrigin(t *testing.T) {
+	for in, want := range map[string]string{
+		"https://Push.Example.NET/p/abc":     "https://push.example.net",
+		"https://push.example.net:443/p":     "https://push.example.net",
+		"https://push.example.net:8443/p":    "https://push.example.net:8443",
+		"https://[2606:4700::1111]/p":        "https://[2606:4700::1111]",
+		"https://[2606:4700::1111]:8443/p?q": "https://[2606:4700::1111]:8443",
+	} {
+		u, err := url.Parse(in)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := audience(u); got != want {
+			t.Errorf("audience(%s) = %s, want %s", in, got, want)
 		}
 	}
 }

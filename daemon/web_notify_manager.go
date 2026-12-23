@@ -105,7 +105,9 @@ func (n *webNotifier) load() (int, error) {
 		devices = len(st.Devices)
 		n.mu.Lock()
 		for id, rec := range st.Notified {
-			n.notified[id] = rec
+			if _, newer := n.notified[id]; !newer {
+				n.notified[id] = rec // what this run already decided wins
+			}
 		}
 		n.loaded = true
 		n.mu.Unlock()

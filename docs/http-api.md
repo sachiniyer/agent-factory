@@ -1050,9 +1050,12 @@ a 10 s timeout, at most two retries honouring `Retry-After` and only while a
 request in the notification is still open, and a device the push service
 reports gone (404/410) is removed. A send in flight ends when the daemon
 stops. The endpoint comes from the client, so the daemon only calls an
-`https` URL, follows no redirect, uses no proxy, and refuses at dial time —
-after DNS — a loopback, private, link-local, CGNAT or tailnet address,
-including an IPv6 form that embeds one (mapped, NAT64, 6to4).
+`https` URL, follows no redirect, uses no proxy, and judges the address it
+dials, after DNS: an IPv4 address must not be loopback, private,
+link-local, CGNAT or the tailnet's; an IPv6 address must be global unicast
+(`2000::/3`, less Teredo and documentation ranges), and a form that carries an
+IPv4 address (mapped, NAT64 `64:ff9b::/96`, 6to4) is judged by that address.
+The token's `aud` is the endpoint's exact origin.
 
 **State.** `<AF home>/web-notifications.json`, mode 0600: the VAPID private
 key, the devices and the record. If the file cannot be read, notifications

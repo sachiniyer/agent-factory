@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/url"
+	"strings"
 	"time"
 )
 
@@ -57,6 +58,19 @@ func (k *Keys) PublicKey() string {
 	return base64.RawURLEncoding.EncodeToString(b)
 }
 
+// audience is the endpoint's origin, serialized exactly (RFC 6454 §6.2): the
+// scheme and host in lower case, the port only when it is not 443.
+func audience(endpoint *url.URL) string {
+	host := strings.ToLower(endpoint.Hostname())
+	if strings.Contains(host, ":") {
+		host = "[" + host + "]"
+	}
+	if port := endpoint.Port(); port != "" && port != "443" {
+		host += ":" + port
+	}
+	return strings.ToLower(endpoint.Scheme) + "://" + host
+}
+
 // authorization is the RFC 8292 §3 header value for one endpoint's origin.
 func (k *Keys) authorization(endpoint *url.URL, now time.Time) (string, error) {
 	header := base64.RawURLEncoding.EncodeToString([]byte(`{"typ":"JWT","alg":"ES256"}`))
@@ -64,7 +78,7 @@ func (k *Keys) authorization(endpoint *url.URL, now time.Time) (string, error) {
 		Aud string `json:"aud"`
 		Exp int64  `json:"exp"`
 		Sub string `json:"sub"`
-	}{endpoint.Scheme + "://" + endpoint.Host, now.Add(tokenLifetime).Unix(), Subject})
+	}{audience(endpoint), now.Add(tokenLifetime).Unix(), Subject})
 	if err != nil {
 		return "", err
 	}

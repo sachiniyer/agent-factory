@@ -516,3 +516,62 @@ func TestWebNotify_UnparseableKeyDropsTheDevices(t *testing.T) {
 	assert.False(t, h.n.active)
 	h.n.mu.Unlock()
 }
+
+// TestWebNotify_ARepublishDuringTheWriteIsNotAnnouncedAgain: a status update
+// republishes the row while the record is being written; the request is
+// already marked notified, so it is not queued a second time.
+func TestWebNotify_ARepublishDuringTheWriteIsNotAnnouncedAgain(t *testing.T) {
+	h := newNotifyHarness(t)
+	h.device("phone")
+	h.now = h.now.Add(time.Minute)
+	att := h.raise("s1", "alpha", "look", "")
+	h.n.store.duringWrite = func() { h.n.observe("s1", att) }
+	h.flush()
+	h.n.store.duringWrite = nil
+	h.now = h.now.Add(time.Hour)
+	h.flush()
+	assert.Len(t, h.push.sends(), 1)
+}
+
+// TestWebNotify_AClearDuringTheWriteIsNotUndone: an automatic request is
+// re-stamped, then cleared while that stamp is being written; the next
+// automatic request is new and is announced, not taken for the old one.
+func TestWebNotify_AClearDuringTheWriteIsNotUndone(t *testing.T) {
+	h := newNotifyHarness(t)
+	h.device("phone")
+	h.now = h.now.Add(time.Minute)
+	h.raise("s1", "alpha", "dialog", session.AttentionOriginDialogHold)
+	h.flush()
+	h.now = h.now.Add(5 * time.Minute)
+	h.raise("s1", "alpha", "dialog (2)", session.AttentionOriginDialogHold) // re-stamp: silent
+	h.n.store.duringWrite = func() { h.clear("s1") }
+	h.flush()
+	h.n.store.duringWrite = nil
+	h.now = h.now.Add(5 * time.Minute)
+	h.raise("s1", "alpha", "a new dialog", session.AttentionOriginDialogHold)
+	h.flush()
+	sends := h.push.sends()
+	require.Len(t, sends, 2, "after a clear, the next automatic request is news")
+	assert.Equal(t, "a new dialog", sends[1].payload.Body)
+}
+
+// TestWebNotify_AFailedWriteRollsBack: nothing is sent, and the request is
+// announced once the record can be written.
+func TestWebNotify_AFailedWriteRollsBack(t *testing.T) {
+	h := newNotifyHarness(t)
+	h.device("phone")
+	h.now = h.now.Add(time.Minute)
+	att := h.raise("s1", "alpha", "look", "")
+	good := h.n.store.path
+	h.n.store.path = filepath.Join(h.path, "not-a-dir", "x.json") // the state file is not a directory
+	h.flush()
+	assert.Empty(t, h.push.sends())
+	h.n.mu.Lock()
+	_, marked := h.n.notified["s1"]
+	h.n.mu.Unlock()
+	assert.False(t, marked, "an unrecorded request is not marked")
+	h.n.store.path = good
+	h.n.observe("s1", att) // the next republish
+	h.flush()
+	assert.Len(t, h.push.sends(), 1)
+}

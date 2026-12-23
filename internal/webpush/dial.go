@@ -18,19 +18,44 @@ var refusedPrefixes = []netip.Prefix{
 	netip.MustParsePrefix("240.0.0.0/4"),
 }
 
-// publicAddress reports whether a push may be sent to addr: not loopback,
-// private (fc00::/7 includes Tailscale's fd7a:115c:a1e0::/48), link-local,
-// unspecified, multicast or one of refusedPrefixes. An IPv6 form that embeds an
-// IPv4 address (mapped, compatible, NAT64 64:ff9b::/96, 6to4 2002::/16) is
-// judged by the address it embeds.
+// publicAddress reports whether a push may be sent to addr.
+//
+// IPv4: not loopback, private, link-local, unspecified, multicast or one of
+// refusedPrefixes (CGNAT and the tailnet among them).
+//
+// IPv6: only global unicast, 2000::/3, minus refusedV6 — an allowlist, so
+// site-local fec0::/10, ULA (the tailnet's fd7a:115c:a1e0::/48), SIIT
+// ::ffff:0:0:0/96, local-use NAT64 64:ff9b:1::/48 and IPv4-compatible forms
+// all fall outside it. Two forms that embed an IPv4 address are judged by
+// that address: IPv4-mapped and the well-known NAT64 prefix 64:ff9b::/96 (an
+// IPv6-only network reaches IPv4 push services through it), and 6to4.
 func publicAddress(addr netip.Addr) bool {
 	addr = addr.WithZone("")
-	if v4, ok := embeddedIPv4(addr); ok {
-		addr = v4
+	if addr.Is4In6() || nat64.Contains(addr) {
+		v4, _ := embeddedIPv4(addr)
+		return publicIPv4(v4)
 	}
-	if !addr.IsValid() || addr.IsLoopback() || addr.IsPrivate() || addr.IsUnspecified() ||
-		addr.IsMulticast() || addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() ||
-		addr.IsInterfaceLocalMulticast() {
+	if addr.Is4() {
+		return publicIPv4(addr)
+	}
+	if !addr.IsValid() || !globalUnicast6.Contains(addr) {
+		return false
+	}
+	for _, p := range refusedV6 {
+		if p.Contains(addr) {
+			return false
+		}
+	}
+	if sixTo4.Contains(addr) {
+		v4, _ := embeddedIPv4(addr)
+		return publicIPv4(v4)
+	}
+	return true
+}
+
+func publicIPv4(addr netip.Addr) bool {
+	if !addr.Is4() || addr.IsLoopback() || addr.IsPrivate() || addr.IsUnspecified() ||
+		addr.IsMulticast() || addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() {
 		return false
 	}
 	for _, p := range refusedPrefixes {
@@ -42,21 +67,24 @@ func publicAddress(addr netip.Addr) bool {
 }
 
 var (
-	nat64   = netip.MustParsePrefix("64:ff9b::/96")
-	sixTo4  = netip.MustParsePrefix("2002::/16")
-	compat4 = netip.MustParsePrefix("::/96")
+	nat64          = netip.MustParsePrefix("64:ff9b::/96")
+	sixTo4         = netip.MustParsePrefix("2002::/16")
+	globalUnicast6 = netip.MustParsePrefix("2000::/3")
+	refusedV6      = []netip.Prefix{
+		netip.MustParsePrefix("2001::/32"),     // Teredo: an IPv4 address in disguise
+		netip.MustParsePrefix("2001:db8::/32"), // documentation
+		netip.MustParsePrefix("2001:10::/28"),  // ORCHID
+		netip.MustParsePrefix("2001:20::/28"),  // ORCHIDv2
+	}
 )
 
 func embeddedIPv4(addr netip.Addr) (netip.Addr, bool) {
 	if addr.Is4In6() {
 		return addr.Unmap(), true
 	}
-	if !addr.Is6() {
-		return netip.Addr{}, false
-	}
 	b := addr.As16()
 	switch {
-	case nat64.Contains(addr), compat4.Contains(addr):
+	case nat64.Contains(addr):
 		return netip.AddrFrom4([4]byte{b[12], b[13], b[14], b[15]}), true
 	case sixTo4.Contains(addr):
 		return netip.AddrFrom4([4]byte{b[2], b[3], b[4], b[5]}), true

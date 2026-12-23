@@ -49,6 +49,9 @@ type webNotified struct {
 
 type webNotifyStore struct {
 	path string // tests; "" means <AF home>/web-notifications.json
+	// duringWrite runs inside locked, after fn and before the write: tests
+	// use it to observe while the record is being written.
+	duringWrite func()
 }
 
 func (s *webNotifyStore) filePath() (string, error) {
@@ -84,6 +87,9 @@ func (s *webNotifyStore) locked(fn func(st *webNotifyState) (write bool, err err
 		write, err := fn(&st)
 		if err != nil || !write {
 			return err
+		}
+		if s.duringWrite != nil {
+			s.duringWrite()
 		}
 		out, err := json.Marshal(st)
 		if err != nil {
