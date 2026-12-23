@@ -366,7 +366,10 @@ func (m *Manager) deliverOwedProposalBriefs() {
 // proposalBriefReady reports whether a brief may be pasted now. Liveness alone
 // is not enough: a row mid-operation (creating, restoring, replacing) can carry
 // a stale Ready, and a brief sent into it comes back unconfirmed and is never
-// resent (#8317).
+// resent (#8317). Nor is a Ready the row was loaded with: until the poll has
+// captured the pane in this daemon, that is the stored status, which can be a
+// flip old (#6976), so the latest probe must have captured.
 func proposalBriefReady(instance *session.Instance) bool {
-	return instance.GetLiveness() == session.LiveReady && instance.GetInFlightOp() == session.OpNone
+	return instance.GetLiveness() == session.LiveReady && instance.GetInFlightOp() == session.OpNone &&
+		instance.PaneCaptured()
 }
