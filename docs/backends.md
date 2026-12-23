@@ -1777,11 +1777,17 @@ where `delete_cmd` is a real risk.
     tag; otherwise push it or delete it in the sandbox. A submodule's tags are
     not compared this way: one holding commits on no remote branch refuses.
     If a commit is only on a tag there, delete the tag in the sandbox's
-    submodule.
+    submodule;
+  - **a ref at a tree or a blob** rather than a commit (`git tag wip
+    $(git write-tree)` saves work that way), tags included, named in full,
+    unless this repository has the same ref at the same object: no commit
+    walk can say a remote has it. In a submodule, such a ref refuses
+    without that comparison.
 
   A remote-tracking ref is the last state af knows of: af does not ask the
   remote whether it still holds the branch. A remote's URL is reported
-  without its user and password. Anything af cannot read refuses,
+  without its user, password, query and fragment, and a `<helper>::` URL as
+  its helper alone (`gcrypt::`), since what follows is the helper's to read. Anything af cannot read refuses,
   and so does a sandbox whose af is too old to measure any of this: upgrade
   it. The clone directory's ignored files are not refused separately: they
   join the one list `--discard-ignored` confirms, by their full path in the

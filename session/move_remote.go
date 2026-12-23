@@ -357,7 +357,7 @@ func (i *Instance) RemoteMoveFacts() (WorkspaceFacts, error) {
 		return WorkspaceFacts{}, err
 	}
 	facts, err := rc.moveFacts()
-	DropKnownTags(&facts, i.Path)
+	DropKnownRefs(&facts, i.Path)
 	return facts, err
 }
 
@@ -401,7 +401,7 @@ func (i *Instance) RemoteMoveSnapshot(dir string) (*move.Snapshot, WorkspaceFact
 		return nil, WorkspaceFacts{}, err
 	}
 	snap, facts, err := rc.moveSnapshot(i.Path, i.GetBranch(), dir)
-	DropKnownTags(&facts, i.Path)
+	DropKnownRefs(&facts, i.Path)
 	return snap, facts, err
 }
 
@@ -419,7 +419,7 @@ func (i *Instance) RemoteMoveRecheck() (*move.Snapshot, WorkspaceFacts, error) {
 		return nil, WorkspaceFacts{}, err
 	}
 	facts := resp.Facts
-	DropKnownTags(&facts, i.Path)
+	DropKnownRefs(&facts, i.Path)
 	return resp.snapshot(), facts, nil
 }
 

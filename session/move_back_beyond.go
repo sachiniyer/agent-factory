@@ -61,7 +61,12 @@ type MoveBackBeyond struct {
 	Refs []string `json:"refs,omitempty"`
 	// Tags are the tags that hold commits no network remote holds, each with
 	// the object it points at, so the receiving side can tell a tag it has.
-	Tags []BeyondTag `json:"tags,omitempty"`
+	Tags []BeyondRef `json:"tags,omitempty"`
+	// NonCommits are the refs, tags included, that point at something other
+	// than a commit (a tree or a blob, as `git tag wip $(git write-tree)`
+	// saves work), in full with the object: no rev-list weighs them, so each
+	// refuses unless the receiving side has it at the same object.
+	NonCommits []BeyondRef `json:"non_commits,omitempty"`
 	// Submodules are submodules with a non-network remote, or with commits on
 	// any ref (stash and branches included) that no network remote holds.
 	Submodules []string `json:"submodules,omitempty"`
@@ -84,8 +89,8 @@ type BeyondRemote struct {
 	URL  string `json:"url,omitempty"`
 }
 
-// BeyondTag is a tag and the object it points at.
-type BeyondTag struct {
+// BeyondRef is a ref (a tag by its short name) and the object it points at.
+type BeyondRef struct {
 	Name   string `json:"name"`
 	Object string `json:"object"`
 }
@@ -163,10 +168,8 @@ func measureMoveBackBeyond(checkout string) (*MoveBackBeyond, []string) {
 // after the first slash, or none) and a loopback or this host's own name are
 // inside it.
 func isNetworkURL(u string) bool {
-	if helper, _, found := strings.Cut(u, "::"); found && helper != "" && strings.IndexFunc(helper, func(r rune) bool {
-		return !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '+' || r == '-' || r == '.')
-	}) < 0 {
-		return false // <helper>::<address>, by git's rule: URL-scheme characters before the first ::
+	if _, ok := remoteHelper(u); ok {
+		return false
 	}
 	var host string
 	if scheme, _, found := strings.Cut(u, "://"); found {
@@ -184,6 +187,18 @@ func isNetworkURL(u string) bool {
 		host = scpHost(u)
 	}
 	return host != "" && !isLocalHost(host)
+}
+
+// remoteHelper is the helper of a <helper>::<address> URL, by git's rule:
+// URL-scheme characters before the first ::.
+func remoteHelper(u string) (string, bool) {
+	helper, _, found := strings.Cut(u, "::")
+	if !found || helper == "" || strings.IndexFunc(helper, func(r rune) bool {
+		return !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '+' || r == '-' || r == '.')
+	}) >= 0 {
+		return "", false
+	}
+	return helper, true
 }
 
 // scpHost is the host of git's scp form [user@]host:path, or [user@][host]:path
@@ -253,19 +268,27 @@ func splitRemotes(dir string) (network []string, local []BeyondRemote, err error
 	return network, local, nil
 }
 
-// withoutUserinfo is a remote URL with its user and password removed, so a
-// token never leaves the sandbox; "" when a URL form cannot be parsed.
+// withoutUserinfo is a remote URL with nothing in it that could be a secret,
+// so a token never leaves the sandbox: a <helper>:: URL is its helper alone,
+// since what follows is the helper's to read (a URL, or ext::'s whole command
+// line); a parsed URL loses its user, password, query and fragment; and ""
+// when a URL form cannot be parsed.
 func withoutUserinfo(u string) string {
+	if helper, ok := remoteHelper(u); ok {
+		return helper + "::"
+	}
 	if strings.Contains(u, "://") {
 		parsed, err := url.Parse(u)
 		if err != nil {
 			return ""
 		}
 		parsed.User = nil
+		parsed.RawQuery, parsed.ForceQuery = "", false
+		parsed.Fragment, parsed.RawFragment = "", ""
 		return parsed.String()
 	}
-	// A path, a <helper>:: address or the scp form: drop anything up to an @
-	// that comes before the first slash.
+	// A path or the scp form: drop anything up to an @ that comes before the
+	// first slash.
 	head, _, _ := strings.Cut(u, "/")
 	if at := strings.LastIndex(head, "@"); at >= 0 {
 		return u[at+1:]
@@ -295,7 +318,8 @@ var moveBackRefExcludes = []string{"refs/tags/", "refs/stash", "refs/af-move/"}
 
 // measureRefs adds, as read from the worktree at dir, the commits every ref
 // and HEAD holds that neither the session's HEAD nor a network remote holds,
-// and names each ref and tag that holds one. Its cost does not grow with the
+// and names each ref and tag that holds one, and each that points at no
+// commit (NonCommits). Its cost does not grow with the
 // number of refs: two rev-lists and one for-each-ref, whose peeled tips are
 // looked up in the set of unpushed commits — a tip a pushed commit reaches
 // has every ancestor reached too. Per-worktree refs (refs/worktree/*, HEAD)
@@ -332,27 +356,40 @@ func (b *MoveBackBeyond) measureRefs(dir, sessionHead, sessionBranch string, net
 	for c := range counted {
 		commits[c] = true
 	}
-	refs, err := runWorkspaceGit(dir, "for-each-ref", "--format=%(refname) %(objectname) %(*objectname)")
+	// Tab-separated: a ref name cannot hold one. The peeled fields are empty
+	// unless the ref is an annotated tag, so only newlines are trimmed.
+	refs, err := runWorkspaceGit(dir, "for-each-ref", "--format=%(refname)%09%(objectname)%09%(objecttype)%09%(*objectname)%09%(*objecttype)")
 	if err != nil {
 		fail()
 		return
 	}
-	for _, line := range strings.Split(strings.TrimSpace(string(refs)), "\n") {
-		f := strings.Fields(line)
-		if len(f) < 2 {
+	for _, line := range strings.Split(strings.TrimRight(string(refs), "\n"), "\n") {
+		f := strings.Split(line, "\t")
+		if len(f) != 5 {
 			continue
 		}
-		ref, object, tip := f[0], f[1], f[len(f)-1] // tip: peeled when the ref is an annotated tag
+		ref, object, tip, kind := f[0], f[1], f[1], f[2]
+		if f[3] != "" {
+			tip, kind = f[3], f[4] // an annotated tag, peeled once
+		}
+		if slices.ContainsFunc(moveBackRefExcludes[1:], func(ex string) bool { return strings.HasPrefix(ref, ex) }) {
+			continue
+		}
+		if kind != "commit" {
+			// A tree or a blob (or a tag of a tag): no rev-list lists it, so
+			// nothing says a remote has it.
+			if !slices.ContainsFunc(b.NonCommits, func(r BeyondRef) bool { return r.Name == ref }) {
+				b.NonCommits = append(b.NonCommits, BeyondRef{Name: ref, Object: object})
+			}
+			continue
+		}
 		if !held[tip] || ref == "refs/heads/"+sessionBranch {
 			continue
 		}
 		if tag, ok := strings.CutPrefix(ref, "refs/tags/"); ok {
-			if !slices.ContainsFunc(b.Tags, func(t BeyondTag) bool { return t.Name == tag }) {
-				b.Tags = append(b.Tags, BeyondTag{Name: tag, Object: object})
+			if !slices.ContainsFunc(b.Tags, func(t BeyondRef) bool { return t.Name == tag }) {
+				b.Tags = append(b.Tags, BeyondRef{Name: tag, Object: object})
 			}
-			continue
-		}
-		if slices.ContainsFunc(moveBackRefExcludes[1:], func(ex string) bool { return strings.HasPrefix(ref, ex) }) {
 			continue
 		}
 		if name := strings.TrimPrefix(ref, "refs/heads/"); !slices.Contains(b.Refs, name) {
@@ -361,18 +398,31 @@ func (b *MoveBackBeyond) measureRefs(dir, sessionHead, sessionBranch string, net
 	}
 }
 
-// DropKnownTags removes from f's sandbox tags each one the repository at repo
-// has at the same object: a tag fetched from the same place on both sides, a
-// release tag on no remote branch, loses nothing with the sandbox. A tag repo
-// lacks, or has elsewhere, stays and refuses.
-func DropKnownTags(f *WorkspaceFacts, repo string) {
-	if f.Beyond == nil || len(f.Beyond.Tags) == 0 {
+// DropKnownRefs removes from f's sandbox tags and non-commit refs each one the
+// repository at repo has under the same name at the same object: a tag
+// fetched from the same place on both sides, a release tag on no remote
+// branch, loses nothing with the sandbox. One that repo lacks, or has
+// elsewhere, stays and refuses; so does every one when repo's refs cannot be
+// read. One git process, however many refs.
+func DropKnownRefs(f *WorkspaceFacts, repo string) {
+	if f.Beyond == nil || len(f.Beyond.Tags)+len(f.Beyond.NonCommits) == 0 {
 		return
 	}
-	f.Beyond.Tags = slices.DeleteFunc(slices.Clone(f.Beyond.Tags), func(t BeyondTag) bool {
-		got, err := runWorkspaceGit(repo, "rev-parse", "--verify", "--quiet", "refs/tags/"+t.Name)
-		return err == nil && strings.TrimSpace(string(got)) == t.Object
-	})
+	out, err := runWorkspaceGit(repo, "for-each-ref", "--format=%(refname)%09%(objectname)")
+	if err != nil {
+		return
+	}
+	here := map[string]string{}
+	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+		if ref, object, ok := strings.Cut(line, "\t"); ok {
+			here[ref] = object
+		}
+	}
+	known := func(ref string) func(BeyondRef) bool {
+		return func(r BeyondRef) bool { return here[ref+r.Name] == r.Object }
+	}
+	f.Beyond.Tags = slices.DeleteFunc(slices.Clone(f.Beyond.Tags), known("refs/tags/"))
+	f.Beyond.NonCommits = slices.DeleteFunc(slices.Clone(f.Beyond.NonCommits), known(""))
 }
 
 // measureClone reads what the clone's own directory at dir holds, and its
@@ -484,11 +534,27 @@ func (b *MoveBackBeyond) measureSubmodules(dir string) {
 		// Every ref: a network remote's tracking refs cancel out in notPushed,
 		// and any other's is work. Tags count too: see the limit in the docs.
 		held, err := runWorkspaceGit(path, append([]string{"rev-list", "-n1", "--all"}, notPushed("", network)...)...)
-		switch {
-		case err != nil:
+		if err != nil {
 			b.Unreadable = append(b.Unreadable, "the submodule "+name)
-		case strings.TrimSpace(string(held)) != "":
+			continue
+		}
+		if strings.TrimSpace(string(held)) != "" {
 			b.Submodules = append(b.Submodules, name)
+			continue
+		}
+		// A ref at a tree or a blob, which no rev-list weighs. Like a tag, it
+		// is not compared with this side here: see the limit in the docs.
+		refs, err := runWorkspaceGit(path, "for-each-ref", "--format=%(refname)%09%(objecttype)%09%(*objecttype)")
+		if err != nil {
+			b.Unreadable = append(b.Unreadable, "the submodule "+name)
+			continue
+		}
+		for _, line := range strings.Split(strings.TrimRight(string(refs), "\n"), "\n") {
+			f := strings.Split(line, "\t")
+			if len(f) == 3 && f[1] != "commit" && f[2] != "commit" {
+				b.Submodules = append(b.Submodules, fmt.Sprintf("%s (its ref %s points at a tree or a blob, not a commit)", name, f[0]))
+				break
+			}
 		}
 	}
 }
@@ -571,6 +637,13 @@ func moveBackBeyondRefusals(b *MoveBackBeyond) []string {
 			names = append(names, t.Name)
 		}
 		why = append(why, fmt.Sprintf("the sandbox's tag(s) %s hold commits no remote outside the sandbox has, and this repository has no such tag at the same object; run git fetch --tags here if it is a published tag, otherwise push it or delete it in the sandbox", MoveSafeList(names)))
+	}
+	if len(b.NonCommits) > 0 {
+		names := make([]string, 0, len(b.NonCommits))
+		for _, r := range b.NonCommits {
+			names = append(names, r.Name)
+		}
+		why = append(why, fmt.Sprintf("the sandbox's ref(s) %s point at a tree or a blob, not a commit, so af cannot tell whether a remote outside the sandbox has it, and this repository has no such ref at the same object; turn it into a commit and push it, or delete the ref in the sandbox", MoveSafeList(names)))
 	}
 	if len(b.Submodules) > 0 {
 		why = append(why, fmt.Sprintf("submodule(s) %s hold commits no remote outside the sandbox has, which do not move; push them first, or, if a commit is only on a tag, delete the tag in the sandbox's submodule", MoveSafeList(b.Submodules)))

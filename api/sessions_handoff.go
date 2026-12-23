@@ -132,8 +132,9 @@ hook). Whatever the flags, the move is refused by another worktree, a remote
 that is not a network URL (origin included), changed, untracked or flagged
 files in the clone's own directory, stashes, and commits on any ref or
 submodule that no network remote holds (a tag only when this repository lacks
-it at the same object); a remote-tracking ref counts as the last state af knows
-of. A sandbox whose af is too old to measure this is refused; upgrade it. Files
+it at the same object), and refs at a tree or a blob, which this repository
+does not have at the same object; a remote-tracking ref counts as the last
+state af knows of. A sandbox whose af is too old to measure this is refused; upgrade it. Files
 outside the repository (the sandbox's home directory, /tmp) are not measured
 and are deleted with the sandbox.
 

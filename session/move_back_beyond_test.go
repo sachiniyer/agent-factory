@@ -225,14 +225,14 @@ func TestMoveBackRefusesWhatLiesOutsideTheCheckout(t *testing.T) {
 		obj := gitIn(t, clone, "rev-parse", "refs/tags/v1")
 
 		f := moveBackFacts(t, clone, checkout)
-		require.Equal(t, []BeyondTag{{Name: "v1", Object: obj}}, f.Beyond.Tags)
+		require.Equal(t, []BeyondRef{{Name: "v1", Object: obj}}, f.Beyond.Tags)
 		require.Zero(t, f.Beyond.Commits, "a tag is weighed on its own")
 
 		local := filepath.Join(d, "local")
 		gitIn(t, d, "clone", "-q", origin, local)
 		without := f
 		without.Beyond = &MoveBackBeyond{Clone: f.Beyond.Clone, Tags: f.Beyond.Tags}
-		DropKnownTags(&without, local)
+		DropKnownRefs(&without, local)
 		require.NoError(t, MoveBackRefusal(without, true, confirmed(without)), "this side has v1 at the same object")
 
 		// The same name at another object, or none here: refused, by name.
@@ -240,7 +240,7 @@ func TestMoveBackRefusesWhatLiesOutsideTheCheckout(t *testing.T) {
 		gitIn(t, local, "tag", "v1", "HEAD")
 		kept := f
 		kept.Beyond = &MoveBackBeyond{Clone: f.Beyond.Clone, Tags: f.Beyond.Tags}
-		DropKnownTags(&kept, local)
+		DropKnownRefs(&kept, local)
 		require.Len(t, kept.Beyond.Tags, 1)
 		require.ErrorContains(t, MoveBackRefusal(kept, true, confirmed(kept)),
 			"the sandbox's tag(s) v1 hold commits no remote outside the sandbox has, and this repository has no such tag at the same object; run git fetch --tags here if it is a published tag, otherwise push it or delete it in the sandbox")
@@ -264,6 +264,9 @@ func TestMoveBackRefusesWhatLiesOutsideTheCheckout(t *testing.T) {
 		for name, u := range map[string]string{
 			"parsed":      "https://user:s3cret@localhost/r.git",
 			"unparseable": "https://user:s3cret@local host/r.git",
+			"helper":      "gcrypt::https://user:s3cret@host.example/r.git",
+			"ext":         `ext::sh -c "git-upload-pack https://u:s3cret@h.example/x"`,
+			"query":       "http://localhost/r.git?token=s3cret#s3cret",
 		} {
 			t.Run(name, func(t *testing.T) {
 				clone, checkout := sandboxRepoFixture(t)
@@ -281,6 +284,44 @@ func TestMoveBackRefusesWhatLiesOutsideTheCheckout(t *testing.T) {
 		require.Equal(t, "https://localhost/r.git", withoutUserinfo("https://user:s3cret@localhost/r.git"))
 		require.Equal(t, "", withoutUserinfo("https://user:s3cret@local host/r.git"))
 		require.Equal(t, "/srv/r.git", withoutUserinfo("/srv/r.git"))
+		require.Equal(t, "gcrypt::", withoutUserinfo("gcrypt::https://user:s3cret@host.example/r.git"))
+		require.Equal(t, "ext::", withoutUserinfo(`ext::sh -c "git-upload-pack https://u:s3cret@h.example/x"`))
+		require.Equal(t, "http://localhost/r.git", withoutUserinfo("http://localhost/r.git?token=s3cret#s3cret"))
+	})
+
+	t.Run("a ref at a tree or a blob refuses by name unless this side has it", func(t *testing.T) {
+		clone, checkout := sandboxRepoFixture(t)
+		require.NoError(t, os.WriteFile(filepath.Join(checkout, "wip.txt"), []byte("work in progress\n"), 0o644))
+		gitIn(t, checkout, "add", "wip.txt")
+		tree := gitIn(t, checkout, "write-tree") // saved work, on no commit
+		gitIn(t, checkout, "reset", "-q")
+		require.NoError(t, os.Remove(filepath.Join(checkout, "wip.txt")))
+		blob := gitIn(t, clone, "hash-object", "-w", "--stdin")
+		gitIn(t, clone, "tag", "wip", tree)
+		gitIn(t, clone, "tag", "-a", "-m", "saved", "wip-annotated", tree)
+		gitIn(t, clone, "update-ref", "refs/keep/blob", blob)
+		annotated := gitIn(t, clone, "rev-parse", "refs/tags/wip-annotated")
+
+		f := moveBackFacts(t, clone, checkout)
+		require.ElementsMatch(t, []BeyondRef{
+			{Name: "refs/keep/blob", Object: blob},
+			{Name: "refs/tags/wip", Object: tree},
+			{Name: "refs/tags/wip-annotated", Object: annotated},
+		}, f.Beyond.NonCommits)
+		require.Empty(t, f.Beyond.Tags, "a tag at a tree is weighed as a non-commit, not as a tag")
+		err := MoveBackRefusal(f, true, confirmed(f))
+		require.ErrorContains(t, err, "the sandbox's ref(s) ")
+		require.ErrorContains(t, err, "refs/tags/wip")
+		require.ErrorContains(t, err, "point at a tree or a blob, not a commit")
+
+		// This side has two of them at the same object: only the third refuses.
+		local := filepath.Join(filepath.Dir(clone), "local")
+		gitIn(t, filepath.Dir(clone), "clone", "-q", clone, local)
+		gitIn(t, local, "tag", "-f", "wip", tree)
+		gitIn(t, local, "update-ref", "refs/keep/blob", blob)
+		gitIn(t, local, "tag", "-d", "wip-annotated")
+		DropKnownRefs(&f, local)
+		require.Equal(t, []BeyondRef{{Name: "refs/tags/wip-annotated", Object: annotated}}, f.Beyond.NonCommits)
 	})
 
 	t.Run("submodules: a local remote, unpushed commits, a stash, an unreadable ref", func(t *testing.T) {
@@ -310,6 +351,12 @@ func TestMoveBackRefusesWhatLiesOutsideTheCheckout(t *testing.T) {
 		// A fetched tag cannot be pushed either, so the refusal names the other way out.
 		require.ErrorContains(t, MoveBackRefusal(f, true, confirmed(f)), "if a commit is only on a tag, delete the tag in the sandbox's submodule")
 		gitIn(t, sub, "stash", "drop", "-q")
+
+		subTree := gitIn(t, sub, "write-tree")
+		gitIn(t, sub, "tag", "wip", subTree)
+		f = moveBackFacts(t, clone, checkout)
+		require.Equal(t, []string{checkout + ": sub (its ref refs/tags/wip points at a tree or a blob, not a commit)"}, f.Beyond.Submodules)
+		gitIn(t, sub, "tag", "-d", "wip")
 
 		gitIn(t, sub, "commit", "-q", "--allow-empty", "-m", "unpushed in sub")
 		require.Equal(t, []string{checkout + ": sub"}, moveBackFacts(t, clone, checkout).Beyond.Submodules)
@@ -463,4 +510,15 @@ func TestMoveBackMeasurementDoesNotScaleWithRefs(t *testing.T) {
 	require.Equal(t, none, count(), "git processes with 3000 tags, as with none")
 	f := moveBackFacts(t, clone, checkout)
 	require.Len(t, f.Beyond.Tags, 1500, "each tag on the unpushed commit, once")
+
+	// This side holds all 1500: dropped with one git, not one per tag.
+	local := filepath.Join(filepath.Dir(clone), "local")
+	gitIn(t, filepath.Dir(clone), "clone", "-q", "--mirror", clone, local)
+	require.NoError(t, os.WriteFile(calls, nil, 0o644))
+	t.Setenv("PATH", wrap+string(os.PathListSeparator)+os.Getenv("PATH"))
+	DropKnownRefs(&f, local)
+	raw, err := os.ReadFile(calls)
+	require.NoError(t, err)
+	require.Equal(t, 1, strings.Count(string(raw), "x\n"), "one git on this side for 1500 tags")
+	require.Empty(t, f.Beyond.Tags)
 }
