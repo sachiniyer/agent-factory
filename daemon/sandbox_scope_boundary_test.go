@@ -861,6 +861,11 @@ func TestSandboxScope_NoAdmittedRouteStreams(t *testing.T) {
 		if rt.sandboxAllowed {
 			assert.Equalf(t, http.MethodPost, rt.Method, "%s is admitted to the sandbox scope but is not a request/response POST RPC", rt.Path)
 			for _, streaming := range []string{"stream", "attach", "events"} {
+				// AttachProposal attaches a session to a proposal: a bounded
+				// request/response RPC (#8654), not a terminal attach.
+				if streaming == "attach" && rt.Path == "/v1/AttachProposal" {
+					continue
+				}
 				assert.NotContainsf(t, strings.ToLower(rt.Path), streaming, "%s looks like a streaming route", rt.Path)
 			}
 			// A "ws" check must compare path SEGMENTS: "previewsession" carries

@@ -97,7 +97,7 @@ func TestProposalWorkingCopyRoutes_EveryTransport(t *testing.T) {
 			var info AttachProposalResponse
 			require.NoError(t, tr.call(t, f, "AttachProposal", AttachProposalRequest{SessionID: me, Slug: "p", WorkingCopy: true}, &info))
 			assert.Equal(t, "p", info.Slug)
-			assert.Equal(t, []string{"goals"}, info.Docs)
+			assert.Equal(t, []string{"goals.md"}, info.Docs)
 			if bound {
 				assert.Empty(t, info.Path, "no daemon-host path reaches a sandbox")
 				assert.Empty(t, info.Rules, "the rules name the host path, so the in-sandbox af writes its own")
@@ -173,8 +173,7 @@ func TestSandboxProposals_TheCredentialIsTheCaller(t *testing.T) {
 	require.Equal(t, http.StatusOK, code, out)
 
 	var cp CheckpointProposalResponse
-	code, out = f.mailCall(t, f.secret, "/v1/CheckpointProposal", `{"session_id":"`+f.peer.ID+`","repo_id":"`+f.repoB+
-		`","docs":[{"doc":"goals","text":"mine\n","base":"`+doc.Commit+`"}]}`, &cp)
+	code, out = f.mailCall(t, f.secret, "/v1/CheckpointProposal", `{"session_id":"`+f.peer.ID+`","docs":[{"doc":"goals","text":"mine\n","base":"`+doc.Commit+`"}]}`, &cp)
 	require.Equal(t, http.StatusOK, code, out)
 	require.NotEmpty(t, cp.Commit)
 	peerSees, err := svc.Changes(f.peer.ID)
