@@ -3,7 +3,6 @@ package tmux
 import (
 	"errors"
 	"fmt"
-	"slices"
 	"strings"
 	"time"
 
@@ -16,66 +15,6 @@ import (
 // 2.1.257 made "No, exit" the preselected row, so af's own dismissal quit the
 // agent and the create failed with "capture-pane: exit status 1".
 const claudeTrustAffirmativeLabel = "Yes, I trust this folder"
-
-// claudeTrustAffirmativeLabels are the affirmative row as each form of the
-// dialog paints it. In a git worktree, which is where af starts a session,
-// 2.1.341 paints "Yes, I trust this folder and its repository", and 2.1.353 on
-// paint "Yes, I trust this repository" under a "Trust this repository?" title
-// (#8801).
-var claudeTrustAffirmativeLabels = []string{
-	claudeTrustAffirmativeLabel,
-	"Yes, I trust this folder and its repository",
-	"Yes, I trust this repository",
-}
-
-// claudeTrustIsAffirmative reports whether label is one of
-// claudeTrustAffirmativeLabels exactly.
-func claudeTrustIsAffirmative(label string) bool {
-	return slices.Contains(claudeTrustAffirmativeLabels, label)
-}
-
-// claudeTrustAffirmativeBegunBy reports whether some affirmative label begins
-// with label: the row as far as a paint or a narrow pane left it.
-func claudeTrustAffirmativeBegunBy(label string) bool {
-	for _, affirmative := range claudeTrustAffirmativeLabels {
-		if strings.HasPrefix(affirmative, label) {
-			return true
-		}
-	}
-	return false
-}
-
-// claudeTrustAffirmativeEndedBy reports whether some affirmative label ends
-// with tail.
-func claudeTrustAffirmativeEndedBy(tail string) bool {
-	for _, affirmative := range claudeTrustAffirmativeLabels {
-		if strings.HasSuffix(affirmative, tail) {
-			return true
-		}
-	}
-	return false
-}
-
-// claudeTrustAffirmativeSquashedIn reports whether squashed text, as
-// claudeSquash leaves it, holds an affirmative label.
-func claudeTrustAffirmativeSquashedIn(text string) bool {
-	for _, affirmative := range claudeTrustAffirmativeLabels {
-		if strings.Contains(text, claudeSquash(affirmative)) {
-			return true
-		}
-	}
-	return false
-}
-
-// claudeTrustAffirmativeIn reports whether text holds an affirmative label.
-func claudeTrustAffirmativeIn(text string) bool {
-	for _, affirmative := range claudeTrustAffirmativeLabels {
-		if strings.Contains(text, affirmative) {
-			return true
-		}
-	}
-	return false
-}
 
 // claudeTrustSelectionGlyph is the cursor Claude Code draws on the selected row
 // of a launch-time picker (U+276F). Its composer prompt uses the SAME glyph, so
@@ -96,10 +35,6 @@ const claudeTrustSelectionGlyph = "❯"
 // two apart for this agent. Structure is the only discriminator, so it carries
 // the whole weight.
 const claudeTrustAffordancePrefix = "Enter to confirm"
-
-// claudeTrustAffordancePrefixes are claudeTrustAffordancePrefix as each build
-// paints it: 2.1.341 and later paint the footer in lower case (#8801).
-var claudeTrustAffordancePrefixes = []string{claudeTrustAffordancePrefix, strings.ToLower(claudeTrustAffordancePrefix)}
 
 const (
 	// claudeTrustSettleDelay is how long the dialog must have been on screen
@@ -156,6 +91,13 @@ var (
 // Access only while inputMu is held.
 type claudeTrustState struct {
 	refusalLogged bool
+	// launching: af started this pane's agent (Start) and has not yet seen
+	// its input box drawn last on the pane. Only then does the gate hold a
+	// dialog no reader knows (claudeUnknownDialogOf, #8801): launch dialogs
+	// come before the input box, and the pickers a working agent shows — its
+	// questions, /model, /config — come after it, where a hold would refuse
+	// sends and raise attention for a menu the user opened.
+	launching bool
 	// pendingFrom is the label the cursor sat on when af last sent a movement
 	// key whose redraw it did not get to observe. While it is set af sends NO
 	// further movement key: `send-keys` returning is not proof the key landed,
@@ -947,11 +889,12 @@ func (t *TmuxSession) holdPendingTrustMove(p trustPicker) {
 // resetClaudeTrustState drops this handler's cross-poll memory at a proven
 // runtime boundary. A movement key af sent to the PREVIOUS pane process cannot
 // be pending against a new one, and a refusal reported for the old pane must not
-// silence the same refusal for its replacement.
+// silence the same refusal for its replacement. Its one caller is Start, so the
+// new pane process is one af launched: its launch gate is open.
 func (t *TmuxSession) resetClaudeTrustState() {
 	t.inputMu.Lock()
 	defer t.inputMu.Unlock()
-	t.claudeTrust = claudeTrustState{}
+	t.claudeTrust = claudeTrustState{launching: true}
 }
 
 // awaitTrustPickerRepaint waits for the pane to show the cursor on a different

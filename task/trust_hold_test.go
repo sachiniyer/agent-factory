@@ -58,7 +58,7 @@ func TestIssue7635SpentTrustBudgetNamesTheHeldDialog(t *testing.T) {
 	if target.checks != MaxTrustPromptAttempts {
 		t.Fatalf("checks = %d, want the unchanged budget of %d", target.checks, MaxTrustPromptAttempts)
 	}
-	const want = "trust prompt did not dismiss after 20 attempts: af was waiting on a folder-trust dialog it can't read (pane 60×12) — widen the pane or window if it is too small for that screen; otherwise start the agent in that folder yourself, answer the screen there, and retry"
+	const want = "trust prompt did not dismiss after 20 attempts: af was waiting on a folder-trust dialog it can't read (pane 60×12) — start the agent once in the repository yourself, answer the screen there, and retry"
 	if err.Error() != want {
 		t.Fatalf("error = %q\n want   %q", err, want)
 	}
@@ -134,8 +134,29 @@ func TestIssue8341OtherHoldsStillSpendTheBudgetWithoutAPrompt(t *testing.T) {
 		if err == nil || target.checks != MaxTrustPromptAttempts {
 			t.Fatalf("kind %q: err = %v after %d checks, want the budget spent and a failure", kind, err, target.checks)
 		}
-		if !strings.HasSuffix(err.Error(), "— widen the pane or window if it is too small for that screen; otherwise start the agent in that folder yourself, answer the screen there, and retry") {
+		if !strings.HasSuffix(err.Error(), "— "+tmux.DialogHoldCreateRemedy(kind, "")) {
 			t.Fatalf("kind %q keeps master's advice: %q", kind, err)
 		}
+	}
+}
+
+// repoKindTrustTarget is kindTrustTarget that also names its repository.
+type repoKindTrustTarget struct {
+	kindTrustTarget
+	repo string
+}
+
+func (t repoKindTrustTarget) TrustPromptRepoPath() string { return t.repo }
+
+// #8801 review, P3: a create that spent its budget on a folder-trust dialog
+// says how to get past it in the repository it names, not in "that folder",
+// the worktree the failed create already removed.
+func TestIssue8801SpentBudgetOnAFolderDialogNamesTheRepository(t *testing.T) {
+	compressTrustTiming(t)
+	target := repoKindTrustTarget{kindTrustTarget{&heldTrustTarget{held: "a folder-trust dialog it can't read (pane 120×40)"}, tmux.DialogHoldFolderUnreadable}, "/home/u/repo"}
+	err := DismissTrustPrompt(context.Background(), target)
+	const want = "trust prompt did not dismiss after 20 attempts: af was waiting on a folder-trust dialog it can't read (pane 120×40) — widen the pane or window if it cuts the dialog off; otherwise run claude once in /home/u/repo, trust it there, and retry"
+	if err == nil || err.Error() != want {
+		t.Fatalf("error = %v\n want   %q", err, want)
 	}
 }

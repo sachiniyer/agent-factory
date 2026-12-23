@@ -2,6 +2,7 @@ package task
 
 import (
 	"context"
+	"errors"
 	"regexp"
 	"strconv"
 	"strings"
@@ -53,9 +54,25 @@ var (
 // nothing — an agent with no working signature, or chrome that has not painted
 // yet, keeps the ambiguous verdict.
 func submittedTurnVisible(ctx context.Context, target ReadinessTarget) bool {
+	return watchSubmittedTurn(ctx, target).visible
+}
+
+// submittedTurn is what watchSubmittedTurn saw after a send.
+type submittedTurn struct {
+	// visible: the agent's turn chrome proved the submission started.
+	visible bool
+	// gone: the agent's session disappeared during the watch, so the agent
+	// exited (#8801). last is the last pane the watch captured before that.
+	gone bool
+	last string
+}
+
+// watchSubmittedTurn is submittedTurnVisible, and whether the session
+// disappeared while it watched, with the last pane it captured.
+func watchSubmittedTurn(ctx context.Context, target ReadinessTarget) (seen submittedTurn) {
 	agent := target.ResolvedAgent()
 	if agent == "" {
-		return false
+		return seen
 	}
 	// Claude, devin and codex print an elapsed timer on their in-turn row, and
 	// that is the only part of this pane a running turn is guaranteed to
@@ -81,29 +98,36 @@ func submittedTurnVisible(ctx context.Context, target ReadinessTarget) bool {
 	deadline := time.Now().Add(postSubmitDeliveredBudget)
 	for {
 		if ctx.Err() != nil {
-			return false
+			return seen
 		}
 		content, err := target.PreviewContent(ctx)
 		switch {
+		case errors.Is(err, tmux.ErrSessionGone):
+			seen.gone = true
+			return seen
 		case err != nil:
 		case !timed:
+			seen.last = content
 			if submittedTurnContent(content, agent) {
-				return true
+				seen.visible = true
+				return seen
 			}
 		default:
+			seen.last = content
 			cur := timedRowsFor(content, agent)
 			if timedRowTicked(prev, cur) ||
 				(agent == tmux.ProgramCodex && codexInterruptHintBelowComposer(content)) {
-				return true
+				seen.visible = true
+				return seen
 			}
 			prev = cur
 		}
 		if !time.Now().Before(deadline) {
-			return false
+			return seen
 		}
 		select {
 		case <-ctx.Done():
-			return false
+			return seen
 		case <-time.After(postSubmitDeliveredPoll):
 		}
 	}

@@ -216,7 +216,7 @@ func claudeLegacyTrustDialogOf(screen visibleText) claudeLegacyTrustVerdict {
 //
 // The one other text that row takes, "Press Ctrl-C again to exit" while an
 // exit key press is pending, is a row neither grammar reads as the dialog's.
-var claudeTrustFooters = []string{claudeLegacyTrustFooter, claudeFolderTrustFooter, claudeFolderTrustFooterLower}
+var claudeTrustFooters = []string{claudeLegacyTrustFooter, claudeFolderTrustFooter}
 
 // claudeTrustFooterWhole reports whether a footer row is a whole
 // claudeTrustFooters entry rather than one still being painted.
@@ -291,26 +291,9 @@ func claudeLegacyPickerOrdinal(s string) bool {
 	return true
 }
 
-// claudeTrustIsFooter reports whether label is the modal's footer, in either
-// case Claude Code paints it.
+// claudeTrustIsFooter reports whether label is the modal's footer.
 func claudeTrustIsFooter(label string) bool {
-	for _, prefix := range claudeTrustAffordancePrefixes {
-		if strings.HasPrefix(label, prefix) {
-			return true
-		}
-	}
-	return false
-}
-
-// claudeTrustFooterBegun reports whether label is the footer's start, cut
-// short mid-paint.
-func claudeTrustFooterBegun(label string) bool {
-	for _, prefix := range claudeTrustAffordancePrefixes {
-		if strings.HasPrefix(prefix, label) {
-			return true
-		}
-	}
-	return false
+	return strings.HasPrefix(label, claudeTrustAffordancePrefix)
 }
 
 // claudeTrustFrameRule reports whether line is a horizontal frame edge — a box's

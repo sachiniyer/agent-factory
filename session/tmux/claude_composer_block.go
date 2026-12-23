@@ -9,9 +9,11 @@ import (
 
 // claudeScreenOf is one capture as every Claude launch-gate clause reads it:
 // its visible text (visibleTextOf), with a whole composer drawn last on it read
-// as the empty composer of its kind (claudeComposersCanonical, #7464).
+// as the empty composer of its kind (claudeComposersCanonical, #7464), and a
+// footer in a newer build's spelling read as the spelling the readers know
+// (claudeFootersCanonical, #8801).
 func claudeScreenOf(capture string) visibleText {
-	return claudeComposersCanonical(visibleTextOf(capture))
+	return claudeComposersCanonical(claudeFootersCanonical(visibleTextOf(capture)))
 }
 
 // claudeComposersCanonical returns screen with the composer drawn last on it,
@@ -67,6 +69,23 @@ func claudeComposersCanonical(screen visibleText) visibleText {
 	out := make([]string, 0, len(lines)-(closing-open-2))
 	out = append(append(append(out, lines[:open+1]...), prompt), lines[closing:]...)
 	return visibleText(strings.Join(out, "\n"))
+}
+
+// claudeComposerIsLast reports whether screen ends with a whole composer, as
+// claudeComposersCanonical finds one: the agent at its input box.
+func claudeComposerIsLast(screen visibleText) bool {
+	if !strings.ContainsAny(string(screen), "─") {
+		return false
+	}
+	lines := screen.lines()
+	closing := -1
+	for i := 0; i < len(lines); i++ {
+		if c, _, ok := claudeComposerBlockAt(lines, i); ok {
+			closing = c
+			i = c
+		}
+	}
+	return closing >= 0 && claudeComposerDrawnLast(lines[closing+1:])
 }
 
 // claudeComposerDrawnLast reports whether below, the lines under a composer's

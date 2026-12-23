@@ -54,6 +54,10 @@ func (t *TmuxSession) handleTrustPromptLocked(content string) (held bool) {
 		// the empty composer of its kind, so its draft rows are never a
 		// dialog's (claudeScreenOf, #7464).
 		screen := claudeScreenOf(content)
+		if t.claudeTrust.launching && claudeComposerIsLast(screen) {
+			// The agent reached its input box: the launch is over.
+			t.claudeTrust.launching = false
+		}
 		// First-run screens hold before every answerable dialog: a fresh config
 		// dir's theme/login/security screens and the bypass-permissions
 		// acceptance are all screens af never answers — "No, exit" is the
@@ -229,6 +233,23 @@ func (t *TmuxSession) handleTrustPromptLocked(content string) (held bool) {
 		// them — keeps that clause's own kind and refusal (#7876 review, R2).
 		// Held silently, as painting, the way the begun-footer read is.
 		if tail == claudeMCPServersTailSubmit {
+			return true
+		}
+		// Any other dialog with a picker footer under a ❯ option block, while
+		// af launches the agent: a rewording no reader above knows (#8801).
+		// It holds and sends no key. Asked last of all: it only turns a clear
+		// pane into a hold. Never once the agent's input box has been seen,
+		// or on a pane af did not launch: there the same shape is the
+		// agent's own question or a menu the user opened.
+		if title, held := claudeUnknownDialogOf(screen); held && t.claudeTrust.launching {
+			t.refuseClaudeUnknownDialog(title)
+			return true
+		}
+		// The folder-trust dialog on a pane too small for more than its
+		// footer's end and the "Trusting:" row under it, which only 2.1.353
+		// and later paint there. Read from the pane as painted, before that
+		// row is set aside for the footer readers.
+		if claudeTrustingUnderFooterEnd(visibleTextOf(content)) {
 			return true
 		}
 		// A pane with no dialog on it retires the refusal notice, so a later

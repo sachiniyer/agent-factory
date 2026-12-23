@@ -61,7 +61,6 @@ var claudeFolderTrustTailLabels = [][]string{
 // claudeFolderTrustTailFooters are the footers those dialogs paint, as words.
 var claudeFolderTrustTailFooters = [][]string{
 	strings.Fields(claudeFolderTrustFooter),
-	strings.Fields(claudeFolderTrustFooterLower),
 	strings.Fields(claudeLegacyTrustFooter),
 }
 

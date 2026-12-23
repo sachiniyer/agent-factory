@@ -157,7 +157,6 @@ var (
 	claudeLaunchDialogFooters       = []string{
 		claudeSquash(claudeFolderTrustFooter),
 		claudeSquash(claudeLegacyTrustFooter),
-		claudeSquash(claudeFolderTrustFooterLower),
 	}
 	claudeLegacyTrustQuestionSquashed = claudeSquash(claudeLegacyTrustQuestion)
 	// The old MCP modal's question as it paints it: "Do you trust this new

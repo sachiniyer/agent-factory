@@ -793,8 +793,8 @@ func TestStart_ResetsClaudeTrustStateAtTheProvenRuntimeBoundary(t *testing.T) {
 	// the name being proven absent, not the launch succeeding.
 	_ = session.Start(t.TempDir())
 
-	require.Equal(t, claudeTrustState{}, session.claudeTrust,
-		"a new pane process inherits no pending movement and no silenced refusal")
+	require.Equal(t, claudeTrustState{launching: true}, session.claudeTrust,
+		"a new pane process inherits no pending movement and no silenced refusal, and its launch gate is open (#8801)")
 }
 
 // A frame af cannot parse at all is not evidence that a pending movement key
