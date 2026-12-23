@@ -302,3 +302,47 @@ func TestMovingRowOffersNoLifecycleActionReachableOrNot(t *testing.T) {
 	}
 	require.True(t, canKillFor("id", OpMoving))
 }
+
+// #8656 (independent review of 2743d419): after a restart, a hook row left in
+// the destination's shape by an uncommitted move belongs to the move's
+// recovery, which may already have decided to reap it. Neither the reattach
+// (startup, sweep, manual restore) nor a host wake may revive it — resume_cmd
+// never runs. A committed move's destination is the session's runtime and is
+// woken and reattached like any other.
+func TestUncommittedMoveDestinationIsNeitherWokenNorReattached(t *testing.T) {
+	for _, phase := range []move.Phase{move.PhaseProvisioning, move.PhaseStarting, move.Phase("a-newer-phase"), move.PhaseCommitted} {
+		t.Run(string(phase), func(t *testing.T) {
+			fx := newPauseFixture(t, "exit 0", "exit 0")
+			srv := sleepingServer(t, func() bool { return fx.ran(t, "resume-ran.log") })
+			cleanup := &RuntimeCleanupData{Hook: &HookRuntimeCleanupData{
+				DeleteCmd: fx.del, Slug: "mover",
+				Endpoint: &HookEndpointData{URL: srv.URL, Token: "test-token"},
+			}}
+			rec := &MoveRecord{Phase: phase,
+				Source:      MoveEndpoint{BackendType: "local", Worktree: &GitWorktreeData{RepoPath: fx.repo, WorktreePath: fx.repo + "/wt", BranchName: "b"}},
+				Destination: MoveEndpoint{BackendType: "remote", RuntimeCleanup: cleanup}}
+			inst, err := FromInstanceData(InstanceData{
+				ID: "id-1", Title: "mover", Path: fx.repo, Program: "claude",
+				Status: Ready, Liveness: LiveReady, BackendType: "remote",
+				RuntimeCleanup: cleanup, Move: rec,
+			})
+			require.NoError(t, err)
+			require.True(t, inst.HookRuntimeUnbound(), "premise: the restart shape of an unreachable host")
+
+			if phase != move.PhaseCommitted {
+				require.True(t, inst.MoveOwnsDestination())
+				require.ErrorIs(t, inst.ReattachSandbox(), ErrReattachIneligible)
+				require.ErrorIs(t, inst.WakeUnreachableHost(t.Context(), nil, nil), ErrHostWakeNotRun)
+				require.False(t, fx.ran(t, "resume-ran.log"), "resume_cmd must not run for a sandbox recovery may reap")
+				require.True(t, inst.HookRuntimeUnbound(), "nothing was bound")
+				return
+			}
+			require.False(t, inst.MoveOwnsDestination())
+			require.NoError(t, inst.WakeUnreachableHost(t.Context(), nil, nil))
+			require.True(t, fx.ran(t, "resume-ran.log"))
+			require.NoError(t, inst.ReattachSandbox(), "a committed move's destination is reattached once its host answers")
+			require.False(t, inst.HookRuntimeUnbound())
+			require.False(t, fx.ran(t, "delete-ran.log"))
+		})
+	}
+}

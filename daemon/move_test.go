@@ -378,3 +378,28 @@ func TestKillDuringAMoveRecoveryAnswersPromptly(t *testing.T) {
 	require.Less(t, time.Since(start), 5*time.Second)
 	require.False(t, inst.UserKilled(), "nothing was torn down")
 }
+
+// #8656 (independent review of 2743d419): the startup reattach could not bind a
+// hook row left by an uncommitted move, and its host does not answer. The row
+// is not owed a reconnect — no wake is armed, so no resume_cmd runs — because
+// recovery owns it and may be about to reap it. A committed move's row is owed
+// like any other.
+func TestUncommittedMoveRowIsNotOwedAHostWake(t *testing.T) {
+	manager, repoID, repoPath := newStatusTestManager(t)
+	for _, phase := range []move.Phase{move.PhaseStarting, move.PhaseCommitted} {
+		f := newMoveFixture(t, repoPath, 0)
+		title := "mover-" + string(phase)
+		inst := f.register(t, manager, repoID, title, phase)
+		require.True(t, inst.HookRuntimeUnbound(), "premise: the restart shape of an unreachable host")
+
+		manager.oweHostReconnect(repoID, inst, os.ErrDeadlineExceeded)
+
+		// The wake state exists only once a reconnect was owed; the committed
+		// row's wake then runs in the background, so its outcome is not asserted.
+		manager.mu.Lock()
+		st := manager.hostWakes[stableSessionKey(repoID, inst)]
+		manager.mu.Unlock()
+		require.Equal(t, phase == move.PhaseCommitted, st != nil, "phase %s", phase)
+		require.Zero(t, f.reaps(t))
+	}
+}
