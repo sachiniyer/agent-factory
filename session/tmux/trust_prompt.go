@@ -231,6 +231,20 @@ func (t *TmuxSession) handleTrustPromptLocked(content string) (held bool) {
 		if tail == claudeMCPServersTailSubmit {
 			return true
 		}
+		// Any other dialog with a picker footer under a ❯ option block: a
+		// rewording no reader above knows (#8801). It holds and sends no
+		// key. Asked last of all: it only turns a clear pane into a hold.
+		if title, held := claudeUnknownDialogOf(screen); held {
+			t.refuseClaudeUnknownDialog(title)
+			return true
+		}
+		// The folder-trust dialog on a pane too small for more than its
+		// footer's end and the "Trusting:" row under it, which only 2.1.353
+		// and later paint there. Read from the pane as painted, before that
+		// row is set aside for the footer readers.
+		if claudeTrustingUnderFooterEnd(visibleTextOf(content)) {
+			return true
+		}
 		// A pane with no dialog on it retires the refusal notice, so a later
 		// dialog af cannot read is reported again rather than swallowed.
 		//

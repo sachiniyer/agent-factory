@@ -144,19 +144,36 @@ func DialogHoldReason(kind DialogHoldKind, width, height int) string {
 }
 
 // DialogHoldCreateRemedy is the advice a create gives when its dismissal
-// budget ran out on a hold of kind. The pane is torn down on that error, so
-// it never says to answer the screen there. A wider pane is the remedy only
-// when the pane cut the screen off: a screen of a shape af does not know yet,
-// such as Claude Code 2.1.341's folder-trust dialog in a pane of 120×40, holds
-// at any size (#8801), and answering it once by hand is what clears it.
-func DialogHoldCreateRemedy(kind DialogHoldKind) string {
+// budget ran out on a hold of kind, in the repository repo ("" when unknown).
+// The pane is torn down on that error, so it never says to answer the screen
+// there. A wider pane is the remedy only when the pane cut the screen off: a
+// screen of a shape af does not know yet holds at any size (#8801), and the
+// worktree the create made is gone with the pane, so the way past it is the
+// repository itself.
+//
+//   - A folder-trust dialog: trusting the repository once by hand clears it
+//     for every worktree of it, as Claude Code 2.1.341 and later ask about
+//     the repository from a worktree.
+//   - An MCP server dialog: Claude Code records that answer for the folder it
+//     was given in, which a later create's worktree is not, so only a pane
+//     that cut the dialog off has a remedy.
+//   - Any other screen: answer it once in the repository.
+func DialogHoldCreateRemedy(kind DialogHoldKind, repo string) string {
+	where := "the repository"
+	if repo != "" {
+		where = repo
+	}
 	switch KnownDialogHoldKind(kind) {
 	case DialogHoldCodexHooks:
 		return "create the session without a prompt and answer the review in its agent tab, or start codex with --dangerously-bypass-hook-trust, and retry"
 	case DialogHoldCodexApproval:
 		return "answer it in the session's agent tab and retry"
+	case DialogHoldFolderPartial, DialogHoldFolderUnreadable:
+		return "widen the pane or window if it cuts the dialog off; otherwise run claude once in " + where + ", trust it there, and retry"
+	case DialogHoldMCPPartial, DialogHoldMCPUnreadable, DialogHoldCodexTrust:
+		return "widen the pane or window if it cuts the dialog off, and retry"
 	}
-	return "widen the pane or window if it is too small for that screen; otherwise start the agent in that folder yourself, answer the screen there, and retry"
+	return "start the agent once in " + where + " yourself, answer the screen there, and retry"
 }
 
 // DialogHoldSendHint is what a send refused into a hold of kind adds to "answer

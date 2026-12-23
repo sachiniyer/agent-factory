@@ -299,11 +299,26 @@ func TestCodexHoldTextIsBuiltFromTheClosedSet(t *testing.T) {
 	for kind := range dialogHoldSubjects {
 		if kind != DialogHoldCodexHooks && kind != DialogHoldCodexApproval {
 			require.False(t, DialogHoldAwaitsUser(kind), kind)
-			require.Equal(t, "widen the pane or window if it is too small for that screen; otherwise start the agent in that folder yourself, answer the screen there, and retry", DialogHoldCreateRemedy(kind), kind)
+			require.NotContains(t, DialogHoldCreateRemedy(kind, "/home/u/repo"), "that folder", kind)
 			require.Empty(t, DialogHoldSendHint(kind), kind)
 		}
 	}
-	require.Contains(t, DialogHoldCreateRemedy(DialogHoldCodexHooks), "--dangerously-bypass-hook-trust")
+	require.Contains(t, DialogHoldCreateRemedy(DialogHoldCodexHooks, ""), "--dangerously-bypass-hook-trust")
+	// #8801 review, P3: the advice names the repository, and says what clears
+	// each kind of screen rather than one sentence for all of them.
+	for kind, want := range map[DialogHoldKind]string{
+		DialogHoldFolderUnreadable: "widen the pane or window if it cuts the dialog off; otherwise run claude once in /home/u/repo, trust it there, and retry",
+		DialogHoldFolderPartial:    "widen the pane or window if it cuts the dialog off; otherwise run claude once in /home/u/repo, trust it there, and retry",
+		DialogHoldMCPUnreadable:    "widen the pane or window if it cuts the dialog off, and retry",
+		DialogHoldMCPPartial:       "widen the pane or window if it cuts the dialog off, and retry",
+		DialogHoldCodexTrust:       "widen the pane or window if it cuts the dialog off, and retry",
+		DialogHoldOther:            "start the agent once in /home/u/repo yourself, answer the screen there, and retry",
+		DialogHoldFirstRun:         "start the agent once in /home/u/repo yourself, answer the screen there, and retry",
+		DialogHoldBypass:           "start the agent once in /home/u/repo yourself, answer the screen there, and retry",
+	} {
+		require.Equal(t, want, DialogHoldCreateRemedy(kind, "/home/u/repo"), kind)
+	}
+	require.Equal(t, "start the agent once in the repository yourself, answer the screen there, and retry", DialogHoldCreateRemedy(DialogHoldOther, ""))
 	require.Contains(t, DialogHoldSendHint(DialogHoldCodexHooks), "--dangerously-bypass-hook-trust")
 	require.Empty(t, DialogHoldSendHint(DialogHoldCodexApproval), "af never points at an approval bypass for a prompt mid-run")
 	require.False(t, dialogHoldRaisesNotice(DialogHoldCodexApproval))

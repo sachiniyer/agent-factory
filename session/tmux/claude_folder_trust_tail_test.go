@@ -79,8 +79,6 @@ func TestCheckAndHandleTrustPrompt_FolderTrustTailAmongOtherRowsStaysClear(t *te
 		{"legacy, the composer below", "❯ 1. Yes, proceed\n  2. No, exit\n\nEnter to confirm · Esc to exit" + ruledComposerBelow},
 		{"legacy, the boxed composer below", "❯ 1. Yes, proceed\n  2. No, exit\n\nEnter to confirm · Esc to exit" + boxedComposerBelow},
 		{"narrow, the composer below", "❯ 2. No, exit\n\nEnter to\nconfirm · Esc\nto cancel" + ruledComposerBelow},
-		{"another picker's row in the block", "❯ Resume previous conversation\n  No, exit\n\nEnter to\nconfirm · Esc\nto cancel"},
-		{"a draft row above, narrow", "❯ fix it\n  No, exit\n\nEnter to\nconfirm · Esc\nto cancel"},
 		{"prose above, narrow", "That is the dialog.\n  No, exit\n\nEnter to\nconfirm · Esc\nto cancel"},
 		{"a hint row below the footer, narrow", "❯ 2. No, exit\n\nEnter to\nconfirm · Esc\nto cancel\n? for shortcuts"},
 		{"the footer is another dialog's", "❯ 1. Yes, proceed\n  2. No, exit\n\nPress Enter to continue"},
@@ -88,6 +86,27 @@ func TestCheckAndHandleTrustPrompt_FolderTrustTailAmongOtherRowsStaysClear(t *te
 		t.Run(tt.name, func(t *testing.T) {
 			handled, cmds := pollStaticPane(t, tt.content, 4)
 			require.False(t, handled, "%s", tt.content)
+			require.Empty(t, sentKeystrokes(cmds))
+		})
+	}
+}
+
+// Another picker's rows over a picker footer at the bottom of the pane, with no
+// composer anywhere, are no folder-trust dialog, and the folder-trust readers
+// leave them alone as before. Since #8801 they hold all the same, without a
+// key and under the generic subject: they are a dialog af does not know, and
+// the create's prompt and Enter would choose its preselected row.
+func TestCheckAndHandleTrustPrompt_FolderTrustTailUnderAnotherPickerHoldsAsUnknown(t *testing.T) {
+	for _, tt := range []struct{ name, content string }{
+		{"another picker's row in the block", "❯ Resume previous conversation\n  No, exit\n\nEnter to\nconfirm · Esc\nto cancel"},
+		{"a ❯ row of its own over the exit row, narrow", "❯ fix it\n  No, exit\n\nEnter to\nconfirm · Esc\nto cancel"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			screen := claudeScreenOf(tt.content)
+			require.Equal(t, claudeFolderTrustNone, claudeFolderTrustDialogOf(screen), "no folder-trust reader takes it")
+			require.Equal(t, DialogHoldOther, claudeDialogHoldKind(screen))
+			handled, cmds := pollStaticPane(t, tt.content, 4)
+			require.True(t, handled, "%s", tt.content)
 			require.Empty(t, sentKeystrokes(cmds))
 		})
 	}

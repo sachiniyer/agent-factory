@@ -86,7 +86,7 @@ func TestIssue8801QuotedTitleDialogInjectsNothing(t *testing.T) {
 	dialog := claudeFolderTrustTitleQuestion + "\n\n /home/u/proj\n\n" +
 		"Files here can run code without asking.\n\n" +
 		"❯ " + claudeTrustNoLabel + "\n  " + claudeTrustYesLabel + "\n\n" +
-		claudeFolderTrustFooterLower + "\n"
+		"enter to confirm · esc to cancel\n"
 	content := dialog + "\n╭────────────────────────────────────╮\n" +
 		"│ > Type your message here           │\n╰────────────────────────────────────╯\n? for shortcuts\n"
 	handled, cmds := pollStaticPane(t, content, 4)

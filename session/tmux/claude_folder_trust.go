@@ -22,10 +22,6 @@ const claudeFolderTrustExitLabel = "No, exit"
 // narrow pane wrapped onto two rows must join back into.
 const claudeFolderTrustFooter = "Enter to confirm · Esc to cancel"
 
-// claudeFolderTrustFooterLower is that footer as Claude Code 2.1.341 and later
-// paint it, all lower case (#8801).
-const claudeFolderTrustFooterLower = "enter to confirm · esc to cancel"
-
 // claudeFolderTrustTitleQuestion is the dialog's question from Claude Code
 // 2.1.353 on, a row of its own and the dialog's title. Those builds paint no
 // claudeFolderTrustQuestion (#8801).
@@ -232,7 +228,7 @@ func claudeFolderTrustRegionOf(lines []string, rows []claudeTrustRow, first, las
 				return broken(i)
 			case phase == inOptions:
 				// Another option row.
-			case i == lastPainted && claudeTrustFooterBegun(row.label):
+			case i == lastPainted && strings.HasPrefix(claudeTrustAffordancePrefix, row.label):
 				// The footer, cut short mid-paint.
 				return claudeFolderTrustPartial
 			default:
@@ -665,10 +661,7 @@ func claudeFolderTrustFooterRead(rows []claudeTrustRow, footer int) (whole, ok b
 	for i := footer; i <= end; i++ {
 		labels = append(labels, rows[i].label)
 	}
-	// The reworded dialog's own footer only, in either case: the legacy
-	// footer is no wrap of it (#8801).
-	joined := strings.Join(labels, " ")
-	return false, joined == claudeFolderTrustFooter || joined == claudeFolderTrustFooterLower
+	return false, strings.Join(labels, " ") == claudeFolderTrustFooter
 }
 
 // claudeFolderTrustUnreadablePicker says which folder-trust dialog a pane

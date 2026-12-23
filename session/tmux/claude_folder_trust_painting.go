@@ -12,7 +12,6 @@ var (
 	claudeFolderTrustTitleRSquashed   = claudeSquash(claudeFolderTrustTitleQuestions[1])
 	claudeFolderTrustQuestionSquashed = claudeSquash(claudeFolderTrustQuestion)
 	claudeFolderTrustFooterSquashed   = claudeSquash(claudeFolderTrustFooter)
-	claudeFolderTrustFooterLowerSq    = claudeSquash(claudeFolderTrustFooterLower)
 	// claudeFolderTrustOptionTexts are the option rows' text as the ❯ row can
 	// begin it: with the ordinal Claude Code paints before each label, and
 	// without it, since claudeTrustRowOf drops "N. " once the label follows.
@@ -65,8 +64,7 @@ var (
 func claudeFolderTrustPaintingOf(screen visibleText) bool {
 	pane := claudeLaunchDialogPaneOf(screen)
 	head, end, ok := claudeFolderTrustHeadOf(pane)
-	if !ok || strings.Contains(pane.text[end:], claudeFolderTrustFooterSquashed) ||
-		strings.Contains(pane.text[end:], claudeFolderTrustFooterLowerSq) {
+	if !ok || strings.Contains(pane.text[end:], claudeFolderTrustFooterSquashed) {
 		return false
 	}
 	for i := pane.index[head]; i < len(pane.lines); i++ {

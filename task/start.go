@@ -146,6 +146,12 @@ type TrustPromptHoldKindReporter interface {
 	TrustPromptHoldKind() tmux.DialogHoldKind
 }
 
+// TrustPromptRepoReporter is a TrustPromptTarget that can name the repository
+// its session works in, for a spent budget's advice to name (#8801).
+type TrustPromptRepoReporter interface {
+	TrustPromptRepoPath() string
+}
+
 // trustPromptBudgetError is the error for a spent dismissal budget. When the
 // target's gate reports a settled hold, the error names it. The caller tears
 // the pane down on this error, so the advice is to retry in a wider pane, or
@@ -158,8 +164,12 @@ func trustPromptBudgetError(target TrustPromptTarget) error {
 			if kinds, ok := target.(TrustPromptHoldKindReporter); ok {
 				kind = kinds.TrustPromptHoldKind()
 			}
+			var repo string
+			if repos, ok := target.(TrustPromptRepoReporter); ok {
+				repo = repos.TrustPromptRepoPath()
+			}
 			return fmt.Errorf("trust prompt did not dismiss after %d attempts: af was waiting on %s — %s",
-				MaxTrustPromptAttempts, held, tmux.DialogHoldCreateRemedy(kind))
+				MaxTrustPromptAttempts, held, tmux.DialogHoldCreateRemedy(kind, repo))
 		}
 	}
 	return fmt.Errorf("trust prompt did not dismiss after %d attempts", MaxTrustPromptAttempts)
@@ -183,6 +193,10 @@ func (t instanceTrustTarget) TrustPromptHold() string {
 
 func (t instanceTrustTarget) TrustPromptHoldKind() tmux.DialogHoldKind {
 	return t.inst.HeldDialogKind()
+}
+
+func (t instanceTrustTarget) TrustPromptRepoPath() string {
+	return t.inst.GetRepoPath()
 }
 
 // StartAndSendPromptWithConversationCapture is the canonical way to start an
@@ -349,12 +363,22 @@ func WaitForReadyAndSubmitPrompt(
 		// warns from and `whoami` reports.
 		unproven := status == session.PromptSentUnverified || status == session.PromptCouldNotConfirm
 		if turnSignaturedAgent(instance.ResolvedAgent()) &&
-			(unproven || (status == session.PromptDelivered && instance.RunGateActive())) &&
-			submittedTurnVisible(ctx, instanceReadinessTarget{inst: instance}) {
-			instance.RecordTaskRunTurn(time.Now())
-			if unproven {
-				instance.PromoteRecordedPromptDelivered(attemptedAt)
-				return session.PromptDelivered, nil
+			(unproven || (status == session.PromptDelivered && instance.RunGateActive())) {
+			turn := watchSubmittedTurn(ctx, instanceReadinessTarget{inst: instance})
+			if turn.visible {
+				instance.RecordTaskRunTurn(time.Now())
+				if unproven {
+					instance.PromoteRecordedPromptDelivered(attemptedAt)
+					return session.PromptDelivered, nil
+				}
+			}
+			// The agent exited as its prompt was sent: no turn to wait for,
+			// and nothing to warn about a create that has no agent. It is a
+			// failed start, with the agent's last lines — on 2.1.353 the
+			// prompt's Enter answered a folder-trust dialog af did not know
+			// with its preselected "No, exit" (#8801).
+			if unproven && turn.gone {
+				return status, fmt.Errorf("%w: %w", ErrAgentReadiness, agentExitedAfterPromptError(turn.last))
 			}
 		}
 		return status, nil

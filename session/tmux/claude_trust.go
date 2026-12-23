@@ -97,10 +97,6 @@ const claudeTrustSelectionGlyph = "❯"
 // the whole weight.
 const claudeTrustAffordancePrefix = "Enter to confirm"
 
-// claudeTrustAffordancePrefixes are claudeTrustAffordancePrefix as each build
-// paints it: 2.1.341 and later paint the footer in lower case (#8801).
-var claudeTrustAffordancePrefixes = []string{claudeTrustAffordancePrefix, strings.ToLower(claudeTrustAffordancePrefix)}
-
 const (
 	// claudeTrustSettleDelay is how long the dialog must have been on screen
 	// before af types into it.
