@@ -20,17 +20,23 @@ import (
 	"github.com/sachiniyer/agent-factory/session"
 )
 
-// moveE2EAgentScript is the stand-in claude for the move round trip. Like the
-// other stubs it prints the ready prompt and echoes stdin, and it does the two
-// things of a real claude a move depends on: it files its conversation where
-// claude does — <store>/projects/<cwd with every non-alphanumeric as ->/<id>.jsonl,
-// one record per launch naming the directory, appended — for the id af gives
-// it (--session-id for a new conversation, --resume to go on with one), and it
-// logs every launch's directory and arguments to $HOME/af-move-e2e-agent.log,
-// so the test can tell which conversation each launch resumed, and its pid to
-// $HOME/af-move-e2e-agent.pids (exec keeps it), so the test can tell whether
-// an agent is still running.
-const moveE2EAgentScript = `#!/bin/sh
+// moveE2EAgentScript is the stand-in claude for the move round trip. It does
+// the three things of a real claude a move depends on:
+//
+//   - it files its conversation where claude does —
+//     <store>/projects/<cwd with every non-alphanumeric as ->/<id>.jsonl, one
+//     record per launch naming the directory, appended — for the id af gives it
+//     (--session-id for a new conversation, --resume to go on with one);
+//   - it logs every launch's directory and arguments to
+//     $HOME/af-move-e2e-agent.log, and its pid to $HOME/af-move-e2e-agent.pids
+//     (exec keeps it), so the test can tell which conversation each launch
+//     resumed and whether an agent still runs;
+//   - it answers a submitted prompt the way claude does, which is what af takes
+//     as proof the prompt was submitted: its composer between two rules, and
+//     above it a status row whose timer ticks while the turn runs. A stub that
+//     only echoes (exec cat) shows a prompt that never leaves the composer, so
+//     af rightly keeps a handoff's mission owed (#8785).
+const moveE2EAgentScript = `#!/bin/bash
 id=""; prev=""
 for a in "$@"; do
   case "$prev" in --session-id|--resume|-r) id="$a";; esac
@@ -44,8 +50,16 @@ if [ -n "$id" ]; then
   mkdir -p "$store"
   printf '{"type":"system","sessionId":"%s","cwd":"%s","note":"launch"}\n' "$id" "$dir" >> "$store/$id.jsonl"
 fi
-printf '❯ '
-exec cat
+rule='────────────────────────────────────────'
+frame() { printf '\n%s\n%s\n❯ \n%s\n' "$1" "$rule" "$rule"; }
+frame ''
+while IFS= read -r line; do
+  # A pasted prompt arrives as a burst of lines and ends with its Enter: take
+  # the burst whole, then run one turn.
+  while IFS= read -r -t 0.2 more; do :; done
+  for s in 1 2 3 4 5 6; do frame "✻ Working… (${s}s)"; sleep 1; done
+  frame "✻ Worked for 6s"
+done
 `
 
 var moveE2ESessionIDRe = regexp.MustCompile(`--session-id ([0-9a-f-]{36})`)
@@ -186,6 +200,7 @@ printf '{"deleted":true}\n'`, stateDir, home, failOnce, failOnce, deletesLog, de
 	if row := mv.row(title); row.BackendType != "remote" || row.Move != nil {
 		t.Fatalf("after the move to hook the row is %s with move %+v", row.BackendType, row.Move)
 	}
+	mv.waitBriefDelivered(title)
 
 	// --- 2. work in the sandbox ---------------------------------------------
 	gitID := "git -c safe.directory='*' -c user.name=e2e -c user.email=e2e@example.com -C " + shQuote(sbx) + " "
@@ -280,6 +295,7 @@ printf '{"deleted":true}\n'`, stateDir, home, failOnce, failOnce, deletesLog, de
 		t.Fatalf("second move to hook = %v", toHook2)
 	}
 	mv.waitIdle(second)
+	mv.waitBriefDelivered(second)
 	networkOrigin(t, host, sbx2)
 	writeFile(t, failOnce, "armed\n", 0644)
 	failed := mv.handoff(second, "--backend", "local")
@@ -425,6 +441,16 @@ func (m *moveE2E) deletes(title string) []string {
 		}
 	}
 	return out
+}
+
+// waitBriefDelivered waits for the move's brief to be confirmed delivered to
+// the sandbox's agent: until then the session owes it, and every later move
+// refuses on that (#8785).
+func (m *moveE2E) waitBriefDelivered(title string) {
+	m.t.Helper()
+	waitFor(m.t, "the move's brief to be confirmed delivered", 30*time.Second, func() bool {
+		return m.row(title).PendingHandoffMission == ""
+	})
 }
 
 // deletePhase is the move phase title's own row had when delete_cmd logged

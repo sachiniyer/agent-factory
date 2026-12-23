@@ -68,6 +68,19 @@ func TestMoveSessionBackendReportsEveryRefusalTogether(t *testing.T) {
 	require.Equal(t, session.OpNone, inst.GetInFlightOp())
 }
 
+// #8785: a mission still owed from the last handoff is one reason, the one
+// that names the verbs resolving it, not that and a second line about it.
+func TestMoveRefusesAnOwedMissionOnce(t *testing.T) {
+	manager, repoID, repoPath := newStatusTestManager(t)
+	inst := registerHandoffSubject(t, manager, repoID, repoPath, "owes", &handoffBackend{FakeBackend: session.NewFakeBackend()})
+	inst.SetPendingHandoffMission("the brief")
+
+	_, err := manager.MoveSessionBackend(HandoffSessionRequest{Title: "owes", RepoID: repoID, Backend: "hook"})
+	require.Error(t, err)
+	require.Equal(t, 1, strings.Count(err.Error(), "still owes the mission from its last handoff"), err.Error())
+	require.NotContains(t, err.Error(), "still pending delivery")
+}
+
 // moveFixture is a local session's real worktree plus a delete_cmd that logs
 // each reap and exits with exitCode.
 type moveFixture struct {
