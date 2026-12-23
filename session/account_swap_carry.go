@@ -669,14 +669,23 @@ func (c *conversationCarry) clone() *conversationCarry {
 // checkpoint, so the pending record only ever claims a conversation the new
 // account already holds. A failed copy is not a failed swap: the launch plan is
 // rebuilt as a fresh conversation whose notice says why. The error return is
-// reserved for a fresh plan that cannot be built either. Without a plan there
-// is nothing to carry; the replacement launch reports the missing plan itself.
+// reserved for a fresh plan that cannot be built either, and for a plan made
+// under require_carry, which refuses (*CarryRequiredError) rather than start
+// fresh or carry a conversation another process may still be writing
+// (orphanTurnRefusal). Without a plan there is nothing to carry; the
+// replacement launch reports the missing plan itself.
 func (i *Instance) CarryAccountSwapConversation() error {
 	i.mu.RLock()
 	plan := cloneAccountSwapLaunchPlan(i.accountSwapLaunch)
 	i.mu.RUnlock()
 	if plan == nil {
 		return nil
+	}
+	// The probe briefly holds the writer's lock itself, so it runs only here,
+	// after af's own pane is gone: against a live Codex it could make that
+	// Codex's own lock attempt fail.
+	if err := orphanTurnRefusal(plan); err != nil {
+		return err
 	}
 	_, err := i.carryOrReplan(plan)
 	return err

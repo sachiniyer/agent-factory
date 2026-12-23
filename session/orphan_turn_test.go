@@ -165,39 +165,56 @@ func TestProbeCodexWriterLockChangesNothing(t *testing.T) {
 		"the holder still holds the lock after a probe")
 }
 
-// AccountSwapOrphanTurn probes the outgoing home of the carry the swap plan
-// recorded — the source account's, never the target's.
-func TestAccountSwapOrphanTurnProbesTheOutgoingHome(t *testing.T) {
-	carryAmbientProviderHomes(t)
-	inst, target := carrySwapInstance(t, tmux.ProgramCodex)
-	source := registerAccount(t, tmux.ProgramCodex, "old")
-	inst.Account, inst.accountAutoSelected = "old", true
-	recordOutgoingConversation(t, inst, tmux.ProgramCodex, carryTestID)
-	writeCarryFile(t, source, codexRolloutRel(carryTestID), codexRollout(inst.GetWorktreePath()))
-	require.NoError(t, inst.ValidateAccountSwap("work"))
+// requireCarryCodexSwap is requireCarryInstance admitted under require_carry,
+// the pre-copy state the orphan-turn guard runs in, with its source home's
+// writer-lock directory and its target home.
+func requireCarryCodexSwap(t *testing.T) (inst *Instance, lockDir, target string) {
+	t.Helper()
+	inst, target = requireCarryInstance(t)
+	require.NoError(t, inst.ValidateAccountSwapRequiringCarry("work", false))
 	require.NotNil(t, inst.accountSwapLaunch.carry, "fallback %q", inst.accountSwapLaunch.carryFallback)
-
-	require.Equal(t, OrphanTurnUnestablished, inst.AccountSwapOrphanTurn().State,
-		"a source home without the lock directory cannot be established")
-
-	sourceLock := writeCarryFile(t, source, filepath.Join(codexWriterLockDir, carryTestID+".lock"), "")
-	targetLock := writeCarryFile(t, target, filepath.Join(codexWriterLockDir, carryTestID+".lock"), "")
-	holdWriterLock(t, targetLock, unix.LOCK_EX)
-	require.Equal(t, OrphanTurnFree, inst.AccountSwapOrphanTurn().State,
-		"a lock in the target home says nothing about the outgoing turn")
-
-	holdWriterLock(t, sourceLock, unix.LOCK_EX)
-	got := inst.AccountSwapOrphanTurn()
-	require.Equal(t, OrphanTurnHeld, got.State, got.Reason)
+	return inst, filepath.Join(inst.accountSwapLaunch.carry.srcHome, codexWriterLockDir), target
 }
 
-func TestAccountSwapOrphanTurnWithoutACodexCarry(t *testing.T) {
-	require.Equal(t, OrphanTurnUnestablished, (&Instance{}).AccountSwapOrphanTurn().State,
-		"no plan carries nothing")
-	claude := &Instance{accountSwapLaunch: &accountSwapLaunchPlan{
-		carry: &conversationCarry{agent: tmux.ProgramClaude, id: carryTestID, srcHome: t.TempDir()},
-	}}
-	got := claude.AccountSwapOrphanTurn()
-	require.Equal(t, OrphanTurnUnestablished, got.State)
-	require.Contains(t, got.Reason, "claude")
+// Under require_carry the carry is refused while the outgoing home's writer
+// lock is held or cannot be read, and nothing is copied; a lock in the target
+// home says nothing about the outgoing turn. Only a free lock carries.
+func TestOrphanTurnGuardRefusesTheCarry(t *testing.T) {
+	inst, lockDir, target := requireCarryCodexSwap(t)
+	copied := filepath.Join(target, codexRolloutRel(carryTestID))
+	refused := func(why string) {
+		t.Helper()
+		var required *CarryRequiredError
+		require.ErrorAs(t, inst.CarryAccountSwapConversation(), &required, why)
+		require.NoFileExists(t, copied, why+": nothing is copied")
+		require.NotNil(t, inst.accountSwapLaunch.carry, why+": no fresh plan replaced the carry")
+	}
+
+	require.NoError(t, os.Remove(lockDir))
+	refused("a source home without the lock directory cannot be established")
+
+	sourceLock := writeCarryFile(t, lockDir, carryTestID+".lock", "")
+	holder, err := os.OpenFile(sourceLock, os.O_RDWR, 0)
+	require.NoError(t, err)
+	require.NoError(t, unix.Flock(int(holder.Fd()), unix.LOCK_EX|unix.LOCK_NB))
+	refused("a turn still holds the outgoing thread")
+
+	require.NoError(t, holder.Close())
+	targetLock := writeCarryFile(t, target, filepath.Join(codexWriterLockDir, carryTestID+".lock"), "")
+	holdWriterLock(t, targetLock, unix.LOCK_EX)
+	require.NoError(t, inst.CarryAccountSwapConversation())
+	require.FileExists(t, copied)
+}
+
+// The limit watcher's swaps, made without require_carry, carry as before.
+func TestOrphanTurnGuardOnlyGuardsRequireCarry(t *testing.T) {
+	inst, lockDir, target := requireCarryCodexSwap(t)
+	holdWriterLock(t, writeCarryFile(t, lockDir, carryTestID+".lock", ""), unix.LOCK_EX)
+	require.NoError(t, inst.ValidateAccountSwap("work"))
+	require.NoError(t, inst.CarryAccountSwapConversation())
+	require.FileExists(t, filepath.Join(target, codexRolloutRel(carryTestID)))
+
+	claude := &accountSwapLaunchPlan{requireCarry: true,
+		carry: &conversationCarry{agent: tmux.ProgramClaude, id: carryTestID, srcHome: t.TempDir()}}
+	require.NoError(t, orphanTurnRefusal(claude), "a Claude turn dies with its pane")
 }
