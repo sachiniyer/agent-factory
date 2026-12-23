@@ -5,20 +5,23 @@ import (
 	"strings"
 
 	"github.com/sachiniyer/agent-factory/mail"
+	"github.com/sachiniyer/agent-factory/session/tmux"
 )
 
-// Task delivery mode (owner request 2026-12-17, #8235).
+// Task delivery mode (#8235). A targeted task reaches its session one of two
+// ways: typing the rendered prompt into the composer and pressing Enter, or
+// storing it in the session's af mailbox, from task:<id>, for the session to
+// pull with `af mail check`. The daemon's mail pump (daemon/mail_pump.go)
+// types one fixed wake line when the recipient is idle with a provably empty
+// composer; the prompt itself is never typed.
 //
-// A targeted task has always delivered by typing its rendered prompt into the
-// target session's composer and pressing Enter. Task.Deliver lets a task
-// instead store the prompt in the target's af mailbox, from task:<id>, and
-// leave the session to pull it with `af mail check`. The daemon's mail pump
-// (daemon/mail_pump.go) types one fixed wake line when the recipient is idle
-// with a provably empty composer; the prompt itself is never typed.
+// Task.Deliver is stored as the user chose it: "prompt", "mail", or "" for no
+// choice. No choice resolves at each run (ResolveDelivery): mail where af can
+// wake the target, otherwise prompt — the owner's default (2026-12-22),
+// which covers tasks written before the field existed.
 
 const (
-	// DeliverPrompt types the rendered prompt into the target session. The
-	// historical behavior and the default: empty on disk means this.
+	// DeliverPrompt types the rendered prompt into the target session.
 	DeliverPrompt = "prompt"
 	// DeliverMail stores the rendered prompt as mail to the target session.
 	// Requires a target session — a per-run session has no mailbox to wait in
@@ -26,56 +29,74 @@ const (
 	DeliverMail = "mail"
 )
 
-// DeliverValues lists the accepted modes, default first.
+// DeliverValues lists the accepted explicit modes.
 func DeliverValues() []string {
 	return []string{DeliverPrompt, DeliverMail}
 }
 
-// CanonicalDeliver puts a stored or user-supplied mode into canonical form:
-// empty and whitespace mean prompt, so a legacy row and an explicit "prompt"
-// are the same policy.
+// CanonicalDeliver puts a stored or user-supplied mode into canonical form.
+// Empty and whitespace stay "": no choice, resolved per run.
 func CanonicalDeliver(v string) string {
-	trimmed := strings.ToLower(strings.TrimSpace(v))
-	if trimmed == "" {
-		return DeliverPrompt
-	}
-	return trimmed
+	return strings.ToLower(strings.TrimSpace(v))
 }
 
-// canonicalizeDeliver stores "" for prompt, so an untouched task's JSON is
-// byte-identical to what it was before the field existed.
 func (t *Task) canonicalizeDeliver() {
-	if CanonicalDeliver(t.Deliver) == DeliverPrompt {
-		t.Deliver = ""
-		return
-	}
 	t.Deliver = CanonicalDeliver(t.Deliver)
 }
 
-// DeliveryMode reports the task's delivery mode: always DeliverPrompt or
-// DeliverMail for a record that passed validation.
+// DeliveryMode reports the task's stored mode: DeliverPrompt, DeliverMail, or
+// "" when the user made no choice (see ResolveDelivery).
 func (t Task) DeliveryMode() string {
 	return CanonicalDeliver(t.Deliver)
 }
 
-// DeliversMail reports whether a run of this task stores mail instead of
-// typing its prompt.
+// DeliversMail reports whether the task explicitly chose mail.
 func (t Task) DeliversMail() bool {
 	return t.DeliveryMode() == DeliverMail
 }
 
+// MailNudgeProven reports whether the mail pump can wake a session running
+// agent: its wake line is typed only into a composer af can prove empty
+// (tmux.ComposerDraftPresent), and that proof holds on captured idle panes of
+// these agents only (TestMailNudgeProvenMatchesTheComposerProof). Gemini's
+// empty composer reads as a draft, and aider, amp, opencode and devin have no
+// captured composer, so mail to them would never be nudged.
+func MailNudgeProven(agent string) bool {
+	return agent == tmux.ProgramClaude || agent == tmux.ProgramCodex
+}
+
+// ResolveDelivery is the mode a run uses. An explicit choice always wins. With
+// no choice, a run is mailed only when every part of mail delivery can work —
+// a target that can own a mailbox, a prompt within the body limit, and an
+// agent the pump can wake — and typed otherwise, so no default run lands in
+// a mailbox nothing will announce. agent is the target's resolved agent
+// ("" when unknown); promptBytes is the rendered prompt's length.
+func ResolveDelivery(stored, target, agent string, promptBytes int) string {
+	if mode := CanonicalDeliver(stored); mode != "" {
+		return mode
+	}
+	target = CanonicalTargetSession(target)
+	if target == "" || ValidateMailTarget(target) != nil || promptBytes > mail.MaxBodyBytes || !MailNudgeProven(agent) {
+		return DeliverPrompt
+	}
+	return DeliverMail
+}
+
 // DeliverHint describes a mode's consequence beside UI pickers.
 func DeliverHint(value string) string {
-	if CanonicalDeliver(value) == DeliverMail {
+	switch CanonicalDeliver(value) {
+	case DeliverMail:
 		return "stores the prompt as af mail; the session is told to run af mail check once it is idle"
+	case DeliverPrompt:
+		return "types the prompt into the target session"
 	}
-	return "types the prompt into the target session"
+	return "af mail when the target runs claude or codex, otherwise typed into it"
 }
 
 // validateDeliver is ValidateTrigger's delivery-mode rule.
 func (t Task) validateDeliver() error {
 	switch t.DeliveryMode() {
-	case DeliverPrompt:
+	case "", DeliverPrompt:
 		return nil
 	case DeliverMail:
 	default:

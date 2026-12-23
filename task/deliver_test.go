@@ -10,21 +10,82 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/sachiniyer/agent-factory/mail"
+	"github.com/sachiniyer/agent-factory/session/tmux"
 )
 
-// The delivery mode (task/deliver.go): prompt stays the default for new and
-// existing tasks, mail needs a deliverable target, and the field rides every
-// write path canonically.
+// The delivery mode (task/deliver.go): no choice resolves per run to mail
+// where af can wake the target and to prompt everywhere else, an explicit
+// choice is stored and always wins, mail needs a deliverable target, and the
+// field rides every write path canonically.
 
 func TestCanonicalDeliver(t *testing.T) {
 	for in, want := range map[string]string{
-		"": DeliverPrompt, "  ": DeliverPrompt, "prompt": DeliverPrompt,
+		"": "", "  ": "", "prompt": DeliverPrompt, " Prompt ": DeliverPrompt,
 		"Mail": DeliverMail, " mail ": DeliverMail, "pigeon": "pigeon",
 	} {
 		assert.Equal(t, want, CanonicalDeliver(in), "CanonicalDeliver(%q)", in)
 	}
-	assert.Equal(t, DeliverPrompt, Task{}.DeliveryMode(), "a legacy row reads as prompt")
+	assert.Empty(t, Task{}.DeliveryMode(), "a legacy row is no choice, not prompt")
 	assert.False(t, Task{}.DeliversMail())
+}
+
+// TestResolveDelivery is the list of targets the mail default cannot serve:
+// each one is typed into instead, so no run waits in a mailbox nothing will
+// announce. An explicit choice is never second-guessed.
+func TestResolveDelivery(t *testing.T) {
+	big := mail.MaxBodyBytes + 1
+	for _, tc := range []struct {
+		name, stored, target, agent string
+		bytes                       int
+		want                        string
+	}{
+		{name: "no choice, claude target", target: "lane", agent: "claude", want: DeliverMail},
+		{name: "no choice, codex target", target: "lane", agent: "codex", want: DeliverMail},
+		{name: "no choice, no target", agent: "claude", want: DeliverPrompt},
+		{name: "no choice, whitespace target", target: "  ", agent: "claude", want: DeliverPrompt},
+		{name: "no choice, target is human", target: "human", agent: "claude", want: DeliverPrompt},
+		{name: "no choice, target is a group address", target: "@idle", agent: "claude", want: DeliverPrompt},
+		{name: "no choice, target is a sender-only address", target: "task:x", agent: "claude", want: DeliverPrompt},
+		{name: "no choice, prompt over the mail body limit", target: "lane", agent: "claude", bytes: big, want: DeliverPrompt},
+		{name: "no choice, gemini target", target: "lane", agent: "gemini", want: DeliverPrompt},
+		{name: "no choice, aider target", target: "lane", agent: "aider", want: DeliverPrompt},
+		{name: "no choice, amp target", target: "lane", agent: "amp", want: DeliverPrompt},
+		{name: "no choice, opencode target", target: "lane", agent: "opencode", want: DeliverPrompt},
+		{name: "no choice, devin target", target: "lane", agent: "devin", want: DeliverPrompt},
+		{name: "no choice, unknown program", target: "lane", agent: "", want: DeliverPrompt},
+		{name: "explicit prompt to claude", stored: "prompt", target: "lane", agent: "claude", want: DeliverPrompt},
+		{name: "explicit mail to gemini", stored: " Mail ", target: "lane", agent: "gemini", want: DeliverMail},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, ResolveDelivery(tc.stored, tc.target, tc.agent, tc.bytes))
+		})
+	}
+}
+
+// TestMailNudgeProvenMatchesTheComposerProof holds MailNudgeProven to the
+// proof the pump's wake actually runs, on captured idle panes: an agent is in
+// the set only if its empty composer is provably empty, and every agent af
+// supports is classified here, so a new one has to be decided, not defaulted.
+func TestMailNudgeProvenMatchesTheComposerProof(t *testing.T) {
+	idle := map[string]string{ // agent -> a captured idle, empty composer
+		tmux.ProgramClaude: "claude_2_1_328_idle_composer_80x24.ansi",
+		tmux.ProgramCodex:  "codex_0_174_0_composer.ansi",
+		tmux.ProgramGemini: "gemini_0_51_0_trusted_folder_composer.ansi",
+		// No captured composer, so nothing proves af can wake them:
+		tmux.ProgramAider: "", tmux.ProgramAmp: "", tmux.ProgramOpencode: "", tmux.ProgramDevin: "",
+	}
+	for _, agent := range tmux.SupportedPrograms {
+		fixture, classified := idle[agent]
+		require.True(t, classified, "agent %q is not classified for the mail default", agent)
+		proven := false
+		if fixture != "" {
+			raw, err := os.ReadFile(filepath.Join("..", "session", "tmux", "testdata", fixture))
+			require.NoError(t, err)
+			draft, provable := tmux.ComposerDraftPresent(string(raw))
+			proven = !draft && provable
+		}
+		assert.Equal(t, proven, MailNudgeProven(agent), "agent %q: the mail default must follow the composer proof", agent)
+	}
 }
 
 func TestValidateTriggerDeliver(t *testing.T) {
@@ -60,7 +121,7 @@ func TestValidateTriggerDeliver(t *testing.T) {
 	}
 }
 
-func TestAddTaskStoresPromptAsAbsentAndMailCanonically(t *testing.T) {
+func TestAddTaskStoresTheChoiceCanonically(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("AGENT_FACTORY_HOME", dir)
 
@@ -69,10 +130,17 @@ func TestAddTaskStoresPromptAsAbsentAndMailCanonically(t *testing.T) {
 		Program: "claude", TargetSession: "lane", Deliver: "prompt",
 	}, ActorCLI, nil, "", "")
 	require.NoError(t, err)
+	assert.Equal(t, DeliverPrompt, created.Deliver, "an explicit prompt is kept, so it is never read as no choice")
+
+	created, err = AddTaskChecked(Task{
+		ID: "d1", CronExpr: "0 3 * * *", Prompt: "p", ProjectPath: dir,
+		Program: "claude", TargetSession: "lane", Deliver: "  ",
+	}, ActorCLI, nil, "", "")
+	require.NoError(t, err)
 	assert.Empty(t, created.Deliver)
 	raw, err := os.ReadFile(filepath.Join(dir, "tasks.json"))
 	require.NoError(t, err)
-	assert.NotContains(t, string(raw), `"deliver"`, "a prompt task gains no new key on disk")
+	assert.Equal(t, 1, strings.Count(string(raw), `"deliver"`), "only the explicit choice is on disk")
 
 	created, err = AddTaskChecked(Task{
 		ID: "m1", CronExpr: "0 3 * * *", Prompt: "p", ProjectPath: dir,
@@ -113,7 +181,12 @@ func TestUpdateTaskPatchesDeliver(t *testing.T) {
 	p := DeliverPrompt
 	updated, err = UpdateTask("abc", TaskUpdate{Deliver: &p}, ProjectExpectation{})
 	require.NoError(t, err)
-	assert.Empty(t, updated.Deliver, "reverting returns the row to its default shape")
+	assert.Equal(t, DeliverPrompt, updated.Deliver, "an explicit prompt is stored")
+
+	updated, err = UpdateTask("abc", TaskUpdate{Deliver: &empty}, ProjectExpectation{})
+	require.NoError(t, err)
+	assert.Empty(t, updated.Deliver, "an empty value clears the choice back to the default")
+	assert.Contains(t, updated.Audit[len(updated.Audit)-1].Fields, "deliver")
 
 	assert.False(t, TaskUpdate{Deliver: &p}.IsEmpty())
 	assert.Equal(t, &m, DiffTask(Task{}, Task{Deliver: m}).Deliver)
