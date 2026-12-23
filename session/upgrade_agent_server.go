@@ -21,9 +21,9 @@ import (
 // converges the row's live servers to the daemon's older build exactly the
 // same way, which is as destructive to them as an upgrade. The mechanics:
 // stage the daemon's binary, record the adoption debt,
-// stop the old process the way a crash would (SIGKILL, never SIGTERM — a
-// server that has adopted its workspace answers SIGTERM by destroying the
-// worktree, the tmux server and the agent's own process), then let the
+// stop the old process the way a crash would (SIGKILL: the agent's tmux
+// session survives it, where a SIGTERM's preserving stop would end the agent
+// too, #8737), then let the
 // ordinary restart path relaunch and re-adopt. The agent's tmux session, its
 // pane and its conversation are the surviving side's — they never belonged to
 // the process being replaced.
@@ -123,8 +123,8 @@ func (w *sandboxWorkspace) restoreSessionBinaryLink(timeout time.Duration, befor
 
 // forceKillAgentServer stops the live agent-server the upgrade replaces — the
 // crash-side counterpart of stopUnadoptedServer: identical identity proof,
-// SIGKILL only, because this server HAS adopted its workspace and a SIGTERM
-// would take the worktree, the tmux server and the agent with it. The host's
+// SIGKILL only, so the agent's tmux session survives for the relaunch to adopt;
+// a SIGTERM would keep the worktree (#8737) but stop the agent. The host's
 // own launch record is killed under the same check too: an agent-server the
 // row's pid field missed still owns the workspace either way.
 //
