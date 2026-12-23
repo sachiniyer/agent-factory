@@ -11,6 +11,7 @@ import (
 	"github.com/sachiniyer/agent-factory/config"
 	"github.com/sachiniyer/agent-factory/handoff"
 	"github.com/sachiniyer/agent-factory/internal/agentaccount"
+	"github.com/sachiniyer/agent-factory/internal/ptrutil"
 	"github.com/sachiniyer/agent-factory/log"
 	"github.com/sachiniyer/agent-factory/session/tmux"
 )
@@ -849,26 +850,25 @@ const abandonedCarryReason = "the replacement stopped before it was confirmed wo
 // replacement that never became ready is left inert, and every retry would
 // otherwise re-plan the same resume — so a second launch starts fresh and says
 // why. A carry that never launched (a restart between checkpoint and launch)
-// is kept. A swap made under require_carry never starts fresh: it is refused
-// with a *CarryRequiredError, and the caller returns the session to its origin
-// (RevertRequiredCarry).
+// is kept. A swap made under require_carry never starts fresh: see
+// requiredCarryAbandonVerdict.
 func (i *Instance) AbandonCarriedConversationAfterFailedLaunch(account string) error {
 	i.mu.RLock()
 	pending := i.pendingAccountSwap
 	abandon := pending != nil && pending.To == account &&
 		pending.CarriedConversationID != "" && pending.CarriedLaunchStarted
 	var id string
-	required := false
+	var origin *AccountSwapOrigin
 	if abandon {
 		id = pending.CarriedConversationID
-		required = pending.RequireCarry != nil
+		origin = ptrutil.Clone(pending.RequireCarry)
 	}
 	i.mu.RUnlock()
 	if !abandon {
 		return nil
 	}
-	if required {
-		return &CarryRequiredError{Reason: abandonedCarryReason}
+	if origin != nil {
+		return i.requiredCarryAbandonVerdict(account, id, origin)
 	}
 	log.WarningLog.Printf("account swap for %q launched carried conversation %s under account %q and must launch again; starting a fresh conversation instead",
 		i.Title, id, account)

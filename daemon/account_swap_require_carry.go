@@ -41,13 +41,18 @@ func restoreOriginBeforeCheckpoint(instance *session.Instance, swap *autoAccount
 // land at the respawn: it returns the session to the origin its pending record
 // names and makes that durable before anything is launched. It reports false
 // for any other error, or a swap that did not record require_carry; the
-// caller then handles cause as before.
+// caller then handles cause as before. A revert that cannot be applied is
+// returned joined with cause.
 func (m *Manager) revertRequiredCarry(repoID, key string, instance *session.Instance, cause error) (bool, error) {
 	var required *session.CarryRequiredError
 	if !errors.As(cause, &required) {
 		return false, nil
 	}
-	if reverted, err := instance.RevertRequiredCarry(); err != nil || !reverted {
+	reverted, err := instance.RevertRequiredCarry()
+	if err != nil {
+		return false, errors.Join(cause, err)
+	}
+	if !reverted {
 		return false, nil
 	}
 	m.warn().Printf("account swap for %q requires carry and cannot carry its conversation (%v); returning it to its own account and conversation", instance.Title, cause)
@@ -55,4 +60,27 @@ func (m *Manager) revertRequiredCarry(repoID, key string, instance *session.Inst
 		return true, fmt.Errorf("account swap for %q went back to its own account but could not record that, so nothing was relaunched: %w", instance.Title, err)
 	}
 	return true, nil
+}
+
+// resumeGrownCarry keeps a require_carry swap whose carried launch did work on
+// the new account (*session.CarriedConversationGrewError): going back would
+// lose those turns, so it resumes them there by exact id. Each such resume is
+// charged durably against the committed swap's recovery budget (#8498) before
+// anything launches, so a conversation that cannot start does not loop: at the
+// budget the swap fails terminally, keeping the new account and its turns,
+// with a message that says how to resume them.
+func (m *Manager) resumeGrownCarry(repoID, key, title string, instance *session.Instance, swap *autoAccountSwap, grew error) error {
+	failures, ok := instance.NoteCommittedAccountSwapRecoveryFailure(swap.from, swap.to)
+	if !ok {
+		return grew
+	}
+	if failures >= committedSwapRecoveryBudget {
+		err := fmt.Errorf("account swap for %q: %w, but its runtime keeps stopping", title, grew)
+		m.failCommittedAccountSwap(repoID, key, instance, title, swap, failures, &err)
+		return err
+	}
+	if err := m.persistSettlement(repoID, key, instance); err != nil {
+		return fmt.Errorf("account swap for %q could not record its resume attempt, so nothing was relaunched: %w", title, err)
+	}
+	return instance.ValidateAccountSwap(swap.to)
 }

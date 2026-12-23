@@ -66,3 +66,50 @@ func TestRestoreOriginBeforeCheckpoint(t *testing.T) {
 	account, _ := inst.AccountSelection()
 	require.Equal(t, "", account)
 }
+
+// A carried launch that did work resumes on the new account, but each resume
+// is charged against the committed swap's recovery budget before it launches:
+// at the budget the swap stops with the turns kept on the new account rather
+// than looping or going back (#8714 review).
+func TestResumeGrownCarryIsBoundedByTheRecoveryBudget(t *testing.T) {
+	m, repo, inst, _ := newAutoResumeManager(t, "", false, "continue", time.Now().Add(time.Hour))
+	configureLimitAccountCandidate(t, m, "work")
+	inst.ReconcileAccountHandoffSnapshot("work", "claude", true, &session.AccountSwapData{
+		To:                    "work",
+		CarriedConversationID: carryHandoffConversationID,
+		CarriedLaunchStarted:  true,
+		RecoveryFailures:      committedSwapRecoveryBudget - 1,
+		RequireCarry:          &session.AccountSwapOrigin{Auto: true},
+	})
+	require.NoError(t, inst.BeginLimitResume())
+	t.Cleanup(func() { inst.EndLimitResume() })
+	swap := committedAccountSwap(inst)
+	require.NotNil(t, swap)
+	grew := &session.CarriedConversationGrewError{ID: carryHandoffConversationID, Account: "work"}
+
+	err := m.resumeGrownCarry(repo, daemonInstanceKey(repo, inst.Title), inst.Title, inst, swap, grew)
+	require.ErrorAs(t, err, new(*session.CarriedConversationGrewError))
+	require.ErrorContains(t, err, "keeps stopping")
+	_, _, pending := inst.PendingAccountSwap()
+	require.False(t, pending, "at the budget the swap stops")
+	account, _ := inst.AccountSelection()
+	require.Equal(t, "work", account, "keeping the new account, where the turns are")
+}
+
+// A revert that cannot be applied is reported with the refusal, never
+// swallowed (#8714 review).
+func TestRevertRequiredCarryReportsAFailedRevert(t *testing.T) {
+	m, repo, inst, _ := newAutoResumeManager(t, "", false, "continue", time.Now().Add(time.Hour))
+	inst.ReconcileAccountHandoffSnapshot("work", "claude", true, &session.AccountSwapData{
+		To: "work", CarriedConversationID: carryHandoffConversationID,
+		RequireCarry: &session.AccountSwapOrigin{Auto: true},
+	})
+	cause := &session.CarryRequiredError{Reason: "copy failed"}
+	// No limit-resume fence is held, so the revert itself is refused.
+	reverted, err := m.revertRequiredCarry(repo, daemonInstanceKey(repo, inst.Title), inst, cause)
+	require.False(t, reverted)
+	require.ErrorAs(t, err, new(*session.CarryRequiredError))
+	require.ErrorContains(t, err, "requires the limit-resume fence")
+	_, _, pending := inst.PendingAccountSwap()
+	require.True(t, pending)
+}

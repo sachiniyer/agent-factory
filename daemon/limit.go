@@ -526,6 +526,11 @@ func (m *Manager) resumeFromLimitLockedOutcome(repoID, key string, instance *ses
 				// to a stated fresh start inside the revalidation; answer
 				// with the record as it now stands (#6768).
 				conversation = instance.PendingAccountSwapConversation()
+				if errors.As(revalidateErr, new(*session.CarriedConversationGrewError)) {
+					// Charged in resumeGrownCarry, so the deferred settle must not charge again.
+					goneProven = false
+					revalidateErr = m.resumeGrownCarry(repoID, key, requestedTitle, instance, accountSwap, revalidateErr)
+				}
 				if reverted, err := m.revertRequiredCarry(repoID, key, instance, revalidateErr); err != nil {
 					return resumeNotPerformed, conversation, err
 				} else if reverted {
@@ -621,12 +626,15 @@ func (m *Manager) resumeFromLimitLockedOutcome(repoID, key string, instance *ses
 			// the launched plan's, read after it.
 			accountConversationCapture, rerr = instance.RespawnForAccountSwapWithLiveBoundary(beforeLive)
 			conversation = instance.PendingAccountSwapConversation()
-			if reverted, err := m.revertRequiredCarry(repoID, key, instance, rerr); reverted {
-				carryReverted, accountSwap, rerr = &carryRevertedError{err: rerr}, nil, err
-				if rerr == nil {
-					conversation = instance.ResumeConversationOutcome()
-					rerr = instance.RespawnWithLiveBoundary(beforeLive)
-				}
+			reverted, err := m.revertRequiredCarry(repoID, key, instance, rerr)
+			if reverted {
+				carryReverted, accountSwap = &carryRevertedError{err: rerr}, nil
+			}
+			if err != nil {
+				rerr = err
+			} else if reverted {
+				conversation = instance.ResumeConversationOutcome()
+				rerr = instance.RespawnWithLiveBoundary(beforeLive)
 			}
 		} else if instance.Capabilities().Workspace == session.WorkspaceRemote {
 			// A sandbox's relaunch-vs-re-provision decision is made inside the
