@@ -635,8 +635,9 @@ runtime, `6` a limit resume re-spawning the runtime, `7` a backend move between
 its source and destination runtimes. It is process-local by design — disk
 writers scrub it before persistence, so a record read off disk or a row after a
 daemon restart reports none even when a recovery is genuinely mid-flight (the
-exception is a backend move, `7`: rebuilt from the row's durable move record on
-load, so a restarted row mid-move still reports it) — and it can legitimately
+exceptions are rebuilt from the row's durable records on load, so a restarted
+row still reports them: `7`, from its move record, and `5`, from a pending
+handoff mission whose delivery the daemon still owns) — and it can legitimately
 disagree with a request the client just
 sent, since the op may have been raised after the snapshot was taken. Read it
 to explain why a row is ignoring a gesture; never read its absence as proof
