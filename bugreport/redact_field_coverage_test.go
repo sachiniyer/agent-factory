@@ -104,6 +104,7 @@ var verbatimInstanceFields = map[string]string{
 	"Move.Source.BackendType":      "bounded backend discriminator, the same values as BackendType",
 	"Move.Destination.BackendType": "bounded backend discriminator, the same values as BackendType",
 	"CurrentAgent":                 "agent enum name (tmux.SupportedPrograms), not user text",
+	"MoveTo":                       "projection-only move enum the daemon sets (session.moveToLocked): \"local\" or empty, not user text (#8656)",
 	"LimitAgent":                   "agent enum name (tmux.SupportedPrograms), constrained on live writes and persisted restore; the account label beside it is redacted",
 
 	"Branch":                 "the username segment collapses via scrub; the branch SUFFIX is deliberately retained — see TestScrubRedactsUsernameEndingInNonWordChar, which asserts \"[user]/fix-login-bug\"",

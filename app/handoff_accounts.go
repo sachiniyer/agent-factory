@@ -14,13 +14,20 @@ type handoffAccountsLoadedMsg struct {
 	agent    string
 	response daemon.ListAccountsResponse
 	err      error
+	// moveHook is the backend catalog's answer, asked with the accounts for a
+	// local row: the project offers a hook sandbox to move to (#8656).
+	moveHook bool
 }
 
-func (m *home) loadHandoffAccounts(agent, path string) tea.Cmd {
-	target, fetch := m.handoffTarget, listAccountsThroughDaemon
+// loadHandoffAccounts loads the picker's accounts and, with askMove, whether
+// the row can move to a hook sandbox — one command, so the picker opens at
+// once and the answers land together.
+func (m *home) loadHandoffAccounts(agent, path string, askMove bool) tea.Cmd {
+	target, fetch, catalog := m.handoffTarget, listAccountsThroughDaemon, handoffMoveCatalog
 	return func() tea.Msg {
 		resp, err := fetch("", path)
-		return handoffAccountsLoadedMsg{target: target, agent: agent, response: resp, err: err}
+		return handoffAccountsLoadedMsg{target: target, agent: agent, response: resp, err: err,
+			moveHook: askMove && catalog(path)}
 	}
 }
 
@@ -28,11 +35,26 @@ func (m *home) handleHandoffAccountsLoaded(msg handoffAccountsLoadedMsg) (tea.Mo
 	if m.state != stateSelectHandoffAgent || m.handoffTarget != msg.target {
 		return m, nil
 	}
+	move := m.handoffMove
+	if move == "" && msg.moveHook {
+		move = "hook"
+	}
+	// A row the user picked while the answer was loading stays picked, when
+	// the rebuilt list still offers it.
+	picked, pickedAgent, pickedAccount := false, "", ""
+	if idx := m.selectionOverlay.GetSelectedIndex(); idx != m.handoffOpenedAt && idx >= 0 && idx < len(m.handoffChoices) {
+		picked, pickedAgent = true, m.handoffChoices[idx]
+		if idx < len(m.handoffAccounts) {
+			pickedAccount = m.handoffAccounts[idx]
+		}
+	}
 	selected := m.resolveSessionActionTarget(msg.target)
 	if selected == nil || selected.CurrentAgentName() != msg.agent {
 		return m, nil
 	}
 	if msg.err != nil {
+		// The first frame stays, and may still offer the move.
+		m.offerHandoffMove(move)
 		return m, m.handleNotice(fmt.Errorf("load handoff accounts: %w", msg.err))
 	}
 	current, _ := selected.AccountSelection()
@@ -155,7 +177,7 @@ func (m *home) handleHandoffAccountsLoaded(msg handoffAccountsLoadedMsg) (tea.Mo
 			warnings = append(warnings, warning)
 		}
 	}
-	if len(labels) == 0 {
+	if len(labels) == 0 && move == "" {
 		m.selectionOverlay = nil
 		m.state = stateDefault
 		return m, m.handleNotice(fmt.Errorf("no registered target account is available to hand %q off to", selected.Title))
@@ -163,7 +185,7 @@ func (m *home) handleHandoffAccountsLoaded(msg handoffAccountsLoadedMsg) (tea.Mo
 	if preselected < 0 {
 		preselected = ambientFallback
 	}
-	if preselected < 0 {
+	if preselected < 0 && len(labels) > 0 {
 		agents = append([]string{""}, agents...)
 		accounts = append([]string{""}, accounts...)
 		labels = append([]string{"Choose an account"}, labels...)
@@ -176,5 +198,16 @@ func (m *home) handleHandoffAccountsLoaded(msg handoffAccountsLoadedMsg) (tea.Mo
 	m.selectionOverlay = overlay.NewSelectionOverlay("Hand off to", labels)
 	m.selectionOverlay.SetWidth(64)
 	m.selectionOverlay.SetSelectedIndex(preselected)
+	m.handoffMove = "" // the rebuilt list carries the move row again, at its end
+	m.offerHandoffMove(move)
+	if picked {
+		for i, agent := range m.handoffChoices {
+			if agent == pickedAgent && (i >= len(accounts) || accounts[i] == pickedAccount) {
+				m.selectionOverlay.SetSelectedIndex(i)
+				break
+			}
+		}
+	}
+	m.handoffOpenedAt = m.selectionOverlay.GetSelectedIndex()
 	return m, nil
 }

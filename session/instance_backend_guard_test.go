@@ -116,6 +116,10 @@ var backendReadersUnderLock = map[string]bool{
 	// (MoveBackTeardownRefusal's RLock, and toInstanceDataLocked's through
 	// moveToLocked), so the record and the teardown answer for one runtime.
 	"moveBackTeardownRefusalLocked": true,
+	// moveToLocked (#8656) is InstanceData.MoveTo's projection: it reads
+	// i.backend inside toInstanceDataLocked, under the i.mu that caller holds,
+	// beside the lifecycle view it is judged with.
+	"moveToLocked": true,
 }
 
 // TestBackendFieldIsOnlyReadUnderLock is a source-level guard for #2096/#2165.

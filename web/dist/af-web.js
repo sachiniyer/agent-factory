@@ -8185,6 +8185,7 @@ var VOICE_NO_TERMINAL = "Voice input types into a terminal \u2014 select a sessi
 var VOICE_BLOCKED = "Microphone blocked \u2014 allow it for this site in the browser's settings, or tap the microphone again to dictate with the keyboard instead.";
 var VOICE_SILENT = "Voice input stopped answering";
 var VOICE_EMPTY = "Voice input ended without hearing anything";
+var EDIT_MS = 250;
 var FINISH_MS = 3e3;
 var SILENT_MS = 3e4;
 var EMPTY_END_MS = 2e3;
@@ -8210,6 +8211,69 @@ function voiceStopMessage(reason, soft) {
 function sanitiseSpeech(text) {
   return text.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, " ").replace(/\s+/g, " ").trim();
 }
+var segmenter;
+function graphemes(text) {
+  if (segmenter === void 0) {
+    const Segmenter = Intl.Segmenter;
+    segmenter = Segmenter ? new Segmenter(void 0, { granularity: "grapheme" }) : null;
+  }
+  return segmenter ? Array.from(segmenter.segment(text), (s) => s.segment) : Array.from(text);
+}
+function voiceEdit(typed, want) {
+  const a = graphemes(typed);
+  const b = graphemes(want);
+  let same = 0;
+  while (same < a.length && same < b.length && a[same] === b[same]) same += 1;
+  return { erase: a.length - same, insert: b.slice(same).join("") };
+}
+var UNSPACED = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Thai}\p{Script=Lao}\p{Script=Khmer}\p{Script=Myanmar}]/u;
+var wordSegmenter;
+function speechWords(text) {
+  const words = [];
+  for (const chunk of text.split(" ")) {
+    if (!chunk) continue;
+    let parts = [chunk];
+    if (UNSPACED.test(chunk)) {
+      if (wordSegmenter === void 0) {
+        const Segmenter = Intl.Segmenter;
+        wordSegmenter = Segmenter ? new Segmenter(void 0, { granularity: "word" }) : null;
+      }
+      parts = wordSegmenter ? Array.from(wordSegmenter.segment(chunk), (s) => s.segment) : Array.from(chunk);
+    }
+    parts.forEach((part, i) => words.push(i === 0 && words.length > 0 ? ` ${part}` : part));
+  }
+  return words;
+}
+function joinWords(words) {
+  return words.join("").replace(/^ /, "");
+}
+function runWords(results) {
+  const texts = [];
+  for (let i = 0; i < results.length; i++) {
+    const result = results[i];
+    const best = result?.[0];
+    texts.push({ text: sanitiseSpeech(best?.transcript ?? "").normalize("NFC"), final: Boolean(result?.isFinal) && best?.confidence !== 0 });
+  }
+  const run = [];
+  let settled = 0;
+  let settling = true;
+  texts.forEach(({ text, final }, i) => {
+    const next = texts[i + 1];
+    if (!final && text !== "" && next && (next.text === text || next.text.startsWith(text + " "))) return;
+    if (!final) settling = false;
+    if (text) run.push(text);
+    if (settling) settled = speechWords(run.join(" ")).length;
+  });
+  return { words: speechWords(run.join(" ")), settled, final: settling };
+}
+function earlyText(text) {
+  let out = "";
+  for (const g of graphemes(text)) {
+    if (Array.from(g).length > 1) break;
+    out += g;
+  }
+  return out;
+}
 var VoiceInput = class {
   constructor(host) {
     this.host = host;
@@ -8219,6 +8283,8 @@ var VoiceInput = class {
   current = "idle";
   generation = 0;
   timer = null;
+  /** The pending interim edit (#8797), dropped by every stop. */
+  editTimer = null;
   closePrompt = null;
   /** Consecutive quick empty ends, this page. */
   emptyEnds = 0;
@@ -8304,9 +8370,13 @@ var VoiceInput = class {
     this.recogniser = recogniser;
     recogniser.lang = host.lang;
     recogniser.continuous = true;
-    recogniser.interimResults = false;
+    recogniser.interimResults = true;
     if (local) recogniser.processLocally = true;
-    const inserted = /* @__PURE__ */ new Set();
+    let closed = 0;
+    let typed = "";
+    let lead = "";
+    let mark = target.mark();
+    let lastEdit = -Infinity;
     let wrote = target.continues();
     let heard = false;
     let startedAt = 0;
@@ -8316,21 +8386,58 @@ var VoiceInput = class {
       target.notice(voiceStopMessage(reason, soft));
       this.abort();
     };
-    recogniser.onresult = (event) => {
-      if (generation !== this.generation) return;
-      heard = true;
-      for (let i = event.resultIndex; i < event.results.length; i++) {
-        const result = event.results[i];
-        if (!result?.isFinal || inserted.has(i)) continue;
-        inserted.add(i);
-        const text = sanitiseSpeech(result[0]?.transcript ?? "");
-        if (!text) continue;
+    const sync = () => {
+      if (target.mark() === mark) return;
+      mark = target.mark();
+      closed += speechWords(typed.replace(/^ /, "")).length;
+      typed = "";
+      if (target.lineStart()) wrote = false;
+    };
+    let latest = null;
+    const apply = (now) => {
+      if (!latest) return;
+      sync();
+      const { words, settled, final } = runWords(latest);
+      const open = words.slice(closed);
+      const settles = settled > closed;
+      if (open.length === 0) {
+        if (final && typed !== "") typed = "";
+        return;
+      }
+      if (!settles && !now && host.now() - lastEdit < EDIT_MS) {
+        this.armEdit(lastEdit + EDIT_MS - host.now(), () => apply(true));
+        return;
+      }
+      if (typed === "") lead = wrote && (closed === 0 || open[0].startsWith(" ")) ? " " : "";
+      const fixed = Math.max(0, Math.min(settled, words.length) - closed);
+      const head = fixed > 0 ? lead + joinWords(open.slice(0, fixed)) : "";
+      const rest = earlyText(fixed > 0 ? open.slice(fixed).join("") : joinWords(open));
+      const want = (fixed > 0 ? head + rest : lead + rest).replace(/ +$/, "");
+      if (want === "" && typed === "") return;
+      const { erase, insert } = voiceEdit(typed, want);
+      if (erase > 0) target.erase(erase);
+      if (insert !== "") target.paste(insert);
+      if (erase > 0 || insert !== "") {
+        typed = want;
+        if (want === "") lead = "";
+        wrote = true;
+        lastEdit = host.now();
+        mark = target.mark();
         host.store.set("worked", true);
         host.store.set("failed", false);
         this.emptyEnds = 0;
-        target.paste(wrote ? ` ${text}` : text);
-        wrote = true;
       }
+      if (settles) {
+        closed += fixed;
+        typed = typed.slice(head.length);
+        lead = typed.startsWith(" ") ? " " : "";
+      }
+    };
+    recogniser.onresult = (event) => {
+      if (generation !== this.generation) return;
+      heard = true;
+      latest = event.results;
+      apply(false);
       if (this.current === "listening") this.arm(SILENT_MS, () => fail(VOICE_SILENT, true));
     };
     recogniser.onerror = (event) => {
@@ -8383,6 +8490,8 @@ var VoiceInput = class {
     this.generation += 1;
     if (this.timer !== null) this.host.clearTimer(this.timer);
     this.timer = null;
+    if (this.editTimer !== null) this.host.clearTimer(this.editTimer);
+    this.editTimer = null;
     const close = this.closePrompt;
     this.closePrompt = null;
     close?.();
@@ -8428,6 +8537,16 @@ var VoiceInput = class {
     this.timer = this.host.setTimer(() => {
       if (generation === this.generation) run();
     }, ms);
+  }
+  /** One pending interim edit at a time; the newest results are read when it
+   *  runs. */
+  armEdit(ms, run) {
+    if (this.editTimer !== null) return;
+    const generation = this.generation;
+    this.editTimer = this.host.setTimer(() => {
+      this.editTimer = null;
+      if (generation === this.generation) run();
+    }, Math.max(0, ms));
   }
   set(state) {
     if (this.current === state) return;
@@ -10666,6 +10785,27 @@ function accountLoginStreamEndpoint(agent, name) {
   };
 }
 
+// src/user-input.ts
+var REPLY = /^\x1b\[(?:[\d;?>=]*[Rcnt]|\?[\d;]*\$y|[IO])$/;
+var STRING_REPLY = /^\x1b[\]P][\s\S]*(?:\x07|\x1b\\)$/;
+var SGR_MOUSE = /^\x1b\[<(\d+);\d+;\d+[Mm]$/;
+var URXVT_MOUSE = /^\x1b\[(\d+);\d+;\d+M$/;
+var X10_MOUSE = /^\x1b\[M([\s\S])[\s\S]{2}$/;
+function click(button) {
+  return (button & 64) === 0 && (button & 32) === 0;
+}
+function isUserInput(data, marked) {
+  if (marked) return true;
+  if (REPLY.test(data) || STRING_REPLY.test(data)) return false;
+  const sgr = SGR_MOUSE.exec(data);
+  if (sgr) return click(Number(sgr[1]));
+  const urxvt = URXVT_MOUSE.exec(data);
+  if (urxvt) return click(Number(urxvt[1]) - 32);
+  const x10 = X10_MOUSE.exec(data);
+  if (x10) return click(x10[1].charCodeAt(0) - 32);
+  return true;
+}
+
 // src/terminal-soft-input.ts
 function insertedTextareaText(before, after) {
   let prefix = 0;
@@ -11345,7 +11485,7 @@ var TerminalKeybar = class {
     const source = marker || this.takeDeferred229(text) ? "user" : "terminal";
     this.userInput = void 0;
     this.userInputGeneration += 1;
-    const output = this.softInput.transform(text, (value, compositionTrailing) => this.focused && this.phone.matches && marker?.source !== "keybar" ? this.modifiers.input(
+    const output = this.softInput.transform(text, (value, compositionTrailing) => this.focused && this.phone.matches && marker?.source !== "keybar" && marker?.source !== "voice" ? this.modifiers.input(
       value,
       compositionTrailing ? "user" : source,
       compositionTrailing ? void 0 : marker?.physical
@@ -11354,10 +11494,10 @@ var TerminalKeybar = class {
     return output;
   }
   /** Mark xterm's synchronous onKey emission with its unaliased DOM identity. */
-  markUserInput(physical, keybar = false) {
+  markUserInput(physical, keybar = false, voice = false) {
     const generation = ++this.userInputGeneration;
     this.userInput = {
-      source: keybar ? "keybar" : "user",
+      source: voice ? "voice" : keybar ? "keybar" : "user",
       physical: physical ? {
         key: physical.key,
         shiftKey: physical.shiftKey,
@@ -11370,6 +11510,11 @@ var TerminalKeybar = class {
       if (this.userInputGeneration === generation) this.userInput = void 0;
     };
     queueMicrotask(clear);
+  }
+  /** Who marked the emission now leaving (read before transform consumes
+   *  it): undefined when nothing did. */
+  inputSource() {
+    return this.userInput?.source;
   }
   /** Match xterm's deferred 229 textarea diff without marking an intervening reply. */
   markDeferredUserInput() {
@@ -11456,14 +11601,30 @@ var TerminalKeybar = class {
    * other positional input it keeps its place behind a just-committed IME
    * composition (#4151).
    */
-  sendPaste(text) {
+  sendPaste(text, voice = false) {
     if (this.disposed) return;
-    if (this.softInput.deferAfterPendingComposition(() => this.emitPaste(text))) return;
-    this.emitPaste(text);
+    if (this.softInput.deferAfterPendingComposition(() => this.emitPaste(text, voice))) return;
+    this.emitPaste(text, voice);
   }
-  emitPaste(text) {
-    this.markUserInput(void 0, true);
+  emitPaste(text, voice) {
+    this.markUserInput(void 0, true, voice);
     this.paste(text);
+  }
+  /**
+   * Voice input's corrections (#8797): `count` backspaces (DEL, what the
+   * Backspace key sends). Keybar-sourced like sendPaste, so an armed sticky
+   * Ctrl/Alt neither rewrites them nor is consumed by them, and queued behind a
+   * pending IME commit the same way, so they keep their order with the pastes
+   * around them. The only control byte voice input ever sends.
+   */
+  sendErase(count) {
+    if (this.disposed || count <= 0) return;
+    const run = () => {
+      this.markUserInput(void 0, true, true);
+      this.input("\x7F".repeat(count));
+    };
+    if (this.softInput.deferAfterPendingComposition(run)) return;
+    run();
   }
   /**
    * The never-silent fallback for requestPaste: a small sheet with a focused
@@ -12292,10 +12453,14 @@ var AttachTerminal = class {
     }
     this.term.onKey(({ domEvent }) => this.keybar.markUserInput(domEvent));
     this.term.onData((data) => {
-      this.dictated = false;
+      const source = this.keybar.inputSource();
+      if (source !== "voice" && isUserInput(data, source !== void 0)) this.userInputSent(data);
       this.sendInput(this.keybar.transform(data));
     });
-    this.term.onBinary((data) => this.sendBinary(data));
+    this.term.onBinary((data) => {
+      if (isUserInput(data, false)) this.userInputSent(data);
+      this.sendBinary(data);
+    });
     this.term.buffer.onBufferChange(() => this.stopCoast());
     this.term.attachCustomKeyEventHandler((ev) => {
       if (ev.type === "keydown") {
@@ -12359,11 +12524,27 @@ var AttachTerminal = class {
   /** The last input was dictation (#8736): set after its paste, whose onData
    *  fires synchronously, and cleared by any later input. */
   dictated = false;
+  /** Counts the user's own input to the terminal (#8797, isUserInput): voice
+   *  input freezes the words it is still correcting when this moves. */
+  inputSeq = 0;
+  /** The user's last input ended a line: voice's next words get no leading space. */
+  lineStart = false;
+  userInputSent(data) {
+    this.dictated = false;
+    this.inputSeq += 1;
+    this.lineStart = /[\r\n]$/.test(data);
+  }
   voiceTarget = {
     paste: (text) => {
-      this.keybar.sendPaste(text);
+      this.keybar.sendPaste(text, true);
       this.dictated = true;
     },
+    erase: (count) => {
+      this.keybar.sendErase(count);
+      this.dictated = true;
+    },
+    mark: () => this.inputSeq,
+    lineStart: () => this.lineStart,
     continues: () => this.dictated,
     notice: (message) => this.flashNotice(message),
     focus: () => this.focus(),

@@ -1108,7 +1108,8 @@
       "id": "session.handoff.backend",
       "title": "Move a session to another backend (local to a provision_cmd hook sandbox and back), keeping its row",
       "tui": {
-        "status": "no"
+        "status": "yes",
+        "pointer": "app/handle_handoff_move.go — the hand-off picker's last row, \"Move back to local\" (InstanceData.MoveTo) or \"Move to a hook sandbox\" (the backend catalog's move_target) -> CheckSessionMove when the confirmation opens -> HandoffSessionBackend"
       },
       "web": {
         "status": "no"
@@ -1119,7 +1120,7 @@
       },
       "verdict": "real-gap",
       "issue": "#8656",
-      "notes": "Staged by the approved split on #8656. The CLI sets backend (`af sessions handoff --backend hook|local`, PRs 2b and 5b) for the daemon's move either way, carrying a claude or codex conversation. The TUI and web backend choice is a tracked gap, PR 7."
+      "notes": "Staged by the approved split on #8656. The CLI sets backend (`af sessions handoff --backend hook|local`, PRs 2b and 5b) for the daemon's move either way, carrying a claude or codex conversation. The TUI offers it in the hand-off picker (PR 7a); the web is the remaining gap, PR 7b."
     },
     {
       "id": "session.handoff-delivery-confirm",
@@ -3349,15 +3350,6 @@
           }
         },
         "tui": {
-          "backend": {
-            "gap": "session.handoff.backend"
-          },
-          "discard_ignored": {
-            "gap": "session.handoff.backend"
-          },
-          "discard_ignored_paths": {
-            "gap": "session.handoff.backend"
-          },
           "brief": {
             "ok": "Deliberate. The TUI handoff is pick-agent-then-confirm; the mission defaults to the session's stored prompt, which the TUI can now set at create time (session.create.opt.prompt, shipped in #2075) and change any time via send-prompt. Putting a free-text field inside a confirmation dialog is a different interaction from a form field, and the confirm is deliberately one decision. `af sessions handoff --brief` is the surface for overriding the mission inline."
           }

@@ -36,6 +36,7 @@
 // 'unsafe-inline'` to permit them while keeping every FETCH same-origin — see
 // daemon/webserve.go.)
 
+import { isUserInput } from "./user-input.js";
 import { TerminalKeybar } from "./terminal-keybar.js";
 import { voiceInput, type VoiceTarget } from "./voice-input.js";
 import { FitAddon } from "@xterm/addon-fit";
@@ -299,8 +300,21 @@ export class AttachTerminal {
   /** The last input was dictation (#8736): set after its paste, whose onData
    *  fires synchronously, and cleared by any later input. */
   private dictated = false;
+  /** Counts the user's own input to the terminal (#8797, isUserInput): voice
+   *  input freezes the words it is still correcting when this moves. */
+  private inputSeq = 0;
+  /** The user's last input ended a line: voice's next words get no leading space. */
+  private lineStart = false;
+  private userInputSent(data: string): void {
+    this.dictated = false;
+    this.inputSeq += 1;
+    this.lineStart = /[\r\n]$/.test(data);
+  }
   readonly voiceTarget: VoiceTarget = {
-    paste: (text) => { this.keybar.sendPaste(text); this.dictated = true; },
+    paste: (text) => { this.keybar.sendPaste(text, true); this.dictated = true; },
+    erase: (count) => { this.keybar.sendErase(count); this.dictated = true; },
+    mark: () => this.inputSeq,
+    lineStart: () => this.lineStart,
     continues: () => this.dictated,
     notice: (message) => this.flashNotice(message),
     focus: () => this.focus(),
@@ -908,10 +922,17 @@ export class AttachTerminal {
     // (regular chars and key escape sequences alike); UTF-8 encode it so a typed
     // multibyte char reaches the PTY as the same bytes a real terminal would send.
     this.term.onKey(({ domEvent }) => this.keybar.markUserInput(domEvent));
-    this.term.onData((data) => { this.dictated = false; this.sendInput(this.keybar.transform(data)); });
+    this.term.onData((data) => {
+      const source = this.keybar.inputSource();
+      if (source !== "voice" && isUserInput(data, source !== undefined)) this.userInputSent(data);
+      this.sendInput(this.keybar.transform(data));
+    });
     // Mouse reports in xterm's DEFAULT encoding (wheel/click without SGR 1006)
     // leave on the binary channel — a byte string, one char per byte.
-    this.term.onBinary((data) => this.sendBinary(data));
+    this.term.onBinary((data) => {
+      if (isUserInput(data, false)) this.userInputSent(data);
+      this.sendBinary(data);
+    });
     // An app can leave the alternate screen mid-coast — possibly ANSWERING our
     // own wheel reports: the ?1049l parses inside a write() frame whenever it
     // does, and the momentum must die with the buffer it was emitted on rather
