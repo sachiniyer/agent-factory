@@ -10,7 +10,7 @@ import assert from "node:assert/strict";
 import {
   FINISH_MS, type Recogniser, SILENT_MS, type SpeechHost, VOICE_EMPTY, VOICE_FAILED, VOICE_INSECURE, VOICE_PRIVACY, VOICE_SILENT, VOICE_UNSUPPORTED,
   EMPTY_END_MS, VOICE_BLOCKED, VOICE_NO_TERMINAL, VoiceInput, type VoiceTarget, sanitiseSpeech, voiceErrorReason, voiceStopMessage,
-  EDIT_MS, graphemes, voiceEdit,
+  EDIT_MS, graphemes, runWords, voiceEdit,
 } from "./voice-input.js";
 import type { SheetCopy } from "./terminal-keybar.js";
 
@@ -71,17 +71,20 @@ function rig(opts: { create?: boolean; secure?: boolean; available?: string; rem
   const voice = new VoiceInput(host);
   /** A terminal's input line as seen from here: pastes append, an erase
    *  removes that many graphemes, and type() is the user's own key or paste. */
-  const target = (): VoiceTarget & { pasted: string[]; erased: number[]; screen: string; seq: number; notices: string[]; focused: number; sheets: SheetCopy[]; dictated: boolean; type(text: string): void; sent: string[] } => {
+  const target = (): VoiceTarget & { pasted: string[]; erased: number[]; screen: string; seq: number; lineStarts: boolean; notices: string[]; focused: number; sheets: SheetCopy[]; dictated: boolean; type(text: string): void; sent: string[] } => {
     const t = { pasted: [] as string[], erased: [] as number[], screen: "", seq: 0, sent: [] as string[], notices: [] as string[], focused: 0, sheets: [] as SheetCopy[], dictated: false,
-      paste(text: string) { t.pasted.push(text); t.sent.push(text); t.screen += text; t.seq++; t.dictated = true; },
+      lineStarts: false,
+      paste(text: string) { t.pasted.push(text); t.sent.push(text); t.screen += text; t.dictated = true; },
       erase(count: number) {
         t.erased.push(count); t.sent.push("\x7f".repeat(count));
         const g = graphemes(t.screen);
         t.screen = g.slice(0, Math.max(0, g.length - count)).join("");
-        t.seq++; t.dictated = true;
+        t.dictated = true;
       },
       mark() { return t.seq; },
-      type(text: string) { t.screen += text; t.sent.push(text); t.seq++; t.dictated = false; },
+      lineStart() { return t.lineStarts; },
+      /** The user's own key or paste; Enter submits the line, like an agent's input box. */
+      type(text: string) { t.sent.push(text); t.seq++; t.dictated = false; t.lineStarts = /[\r\n]$/.test(text); t.screen = t.lineStarts ? "" : t.screen + text; },
       notice(m: string) { t.notices.push(m); }, focus() { t.focused++; },
       sheet(copy: SheetCopy) { t.sheets.push(copy); }, continues() { return t.dictated; } };
     return t;
@@ -636,23 +639,95 @@ test("interim: a correction in the middle keeps the common start and retypes the
   assert.equal(t.screen, "send a file to bob");
 });
 
-for (const [what, input] of [["a key", "x"], ["a paste", " pasted text"], ["Enter", "\r"]] as const) {
-  test(`freeze: ${what} between two versions keeps what is typed and deletes nothing afterwards`, async () => {
-    const { t, r, revise, later } = await speaking();
-    r.say("hello wor", false);
-    t.type(input);
-    const sent = t.sent.length;
-    later(); revise("hello wo");
-    later(); revise("hello world", true);
-    assert.equal(t.sent.length, sent, "nothing of the frozen result is sent again, no backspace");
-    assert.equal(t.screen, `hello wor${input}`);
-    // The next result starts fresh, after a space.
-    r.say("next", false);
-    later(); revise("next one", true);
-    assert.deepEqual(t.erased, []);
-    assert.equal(t.screen, `hello wor${input} next one`);
-  });
-}
+test("freeze: a paste between two versions keeps what is typed, deletes nothing, and the rest still follows", async () => {
+  const { t, r, revise, later } = await speaking();
+  r.say("hello wor", false);
+  t.type(" [pasted]");
+  later(); revise("hello wo");
+  assert.deepEqual(t.erased, [], "the frozen words are never backspaced");
+  later(); revise("hello world how are you", true);
+  assert.deepEqual(t.erased, []);
+  assert.equal(t.screen, "hello wor [pasted] how are you");
+});
+
+test("freeze: one ever-growing result with Enter in the middle types the words after it, on a fresh line", async () => {
+  const { t, r, revise, later } = await speaking();
+  r.say("fix the tests", false);
+  t.type("\r");
+  assert.equal(t.screen, "", "Enter sent the line");
+  later(); revise("fix the tests and then");
+  later(); revise("fix the tests and then push");
+  assert.equal(t.screen, "and then push", "no leading space after Enter");
+  t.type("\r");
+  later(); revise("fix the tests and then push and open a PR");
+  later(); revise("fix the tests and then push and open a PR", true);
+  assert.equal(t.screen, "and open a PR");
+  assert.deepEqual(t.erased, []);
+  assert.deepEqual(t.sent, ["fix the tests", "\r", "and then", " push", "\r", "and open a PR"]);
+});
+
+test("freeze: a key in the middle of a word keeps it, and the next words follow after a space", async () => {
+  const { t, r, revise, later } = await speaking();
+  r.say("deploy the stag", false);
+  t.type("X");
+  later(); revise("deploy the staging server", true);
+  assert.equal(t.screen, "deploy the stagX server", "the word at the seam may be dropped");
+  assert.deepEqual(t.erased, []);
+});
+
+test("freeze: a revision before the seam changes nothing already typed", async () => {
+  const { t, r, revise, later } = await speaking();
+  r.say("send the file", false);
+  t.type(",");
+  later(); revise("send a file to Bob", true);
+  assert.equal(t.screen, "send the file, to Bob", "the frozen words stay; the word count decides the seam");
+  assert.deepEqual(t.erased, []);
+});
+
+test("freeze: voice input's own edits never freeze", async () => {
+  const { t, r, revise, later } = await speaking();
+  r.say("hello wor", false);
+  later(); revise("hello world", false);
+  later(); revise("hello word");
+  assert.deepEqual(t.erased, [2], "its own correction still applies: voice's pastes moved no mark");
+  assert.equal(t.screen, "hello word");
+});
+
+test("empty: an empty interim version erases nothing and the next version carries on", async () => {
+  const { t, r, revise, later } = await speaking();
+  r.say("hello there", false);
+  later(); revise("", false);
+  assert.equal(t.screen, "hello there");
+  later(); revise("hello there friend", true);
+  assert.equal(t.screen, "hello there friend");
+  assert.deepEqual(t.erased, []);
+});
+
+test("Android: growing versions delivered as final with confidence 0 are typed once, as one phrase", async () => {
+  const { t, r, later } = await speaking();
+  const deliver = (list: [string, boolean, number?][]): void => {
+    r.onresult?.({ resultIndex: 0, results: list.map(([transcript, isFinal, confidence]) => Object.assign([{ transcript, confidence }], { isFinal })) });
+  };
+  // The sequence reported for Chrome on Android with continuous and interim results on.
+  deliver([["hi", true, 0]]);
+  later(); deliver([["hi", true, 0], ["hi there", true, 0]]);
+  later(); deliver([["hi", true, 0], ["hi there", true, 0], ["hi there how", true, 0]]);
+  later(); deliver([["hi", true, 0], ["hi there", true, 0], ["hi there how", true, 0], ["hi there how are you", true, 0.92]]);
+  assert.equal(t.screen, "hi there how are you");
+  assert.deepEqual(t.erased, []);
+  assert.deepEqual(t.pasted, ["hi", " there", " how", " are you"]);
+  // Settled: a later phrase follows after a space and leaves it alone.
+  later(); deliver([["hi", true, 0], ["hi there", true, 0], ["hi there how", true, 0], ["hi there how are you", true, 0.92], ["fine", false]]);
+  assert.equal(t.screen, "hi there how are you fine");
+});
+
+test("runWords: settled words are the leading finals; a replaced unsettled result is dropped", () => {
+  const res = (list: [string, boolean, number?][]) => list.map(([transcript, isFinal, confidence]) => Object.assign([{ transcript, confidence }], { isFinal }));
+  assert.deepEqual(runWords(res([["one two", true], ["three", false]])), { words: ["one", "two", "three"], settled: 2 });
+  assert.deepEqual(runWords(res([["hi", true, 0], ["hi there", true, 0]])), { words: ["hi", "there"], settled: 0 });
+  assert.deepEqual(runWords(res([["hi", true, 0], ["hi there", true, 0.8]])), { words: ["hi", "there"], settled: 2 });
+  assert.deepEqual(runWords(res([["the", false], ["theatre", false]])), { words: ["the", "theatre"], settled: 0 }, "a whole word, not a prefix of one");
+});
 
 test("final: a final result delivered again changes nothing", async () => {
   const { t, r } = await speaking();

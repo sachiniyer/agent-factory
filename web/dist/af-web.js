@@ -8226,6 +8226,28 @@ function voiceEdit(typed, want) {
   while (same < a.length && same < b.length && a[same] === b[same]) same += 1;
   return { erase: a.length - same, insert: b.slice(same).join("") };
 }
+function wordCount(text) {
+  return text.split(" ").filter(Boolean).length;
+}
+function runWords(results) {
+  const texts = [];
+  for (let i = 0; i < results.length; i++) {
+    const result = results[i];
+    const best = result?.[0];
+    texts.push({ text: sanitiseSpeech(best?.transcript ?? ""), final: Boolean(result?.isFinal) && best?.confidence !== 0 });
+  }
+  const words = [];
+  let settled = 0;
+  let settling = true;
+  texts.forEach(({ text, final }, i) => {
+    const next = texts[i + 1];
+    if (!final && text !== "" && next && (next.text === text || next.text.startsWith(text + " "))) return;
+    if (!final) settling = false;
+    for (const word of text.split(" ")) if (word) words.push(word);
+    if (settling) settled = words.length;
+  });
+  return { words, settled };
+}
 var VoiceInput = class {
   constructor(host) {
     this.host = host;
@@ -8325,8 +8347,8 @@ var VoiceInput = class {
     recogniser.interimResults = true;
     if (local) recogniser.processLocally = true;
     let closed = 0;
-    let through = 0;
     let typed = "";
+    let lead = "";
     let mark = target.mark();
     let lastEdit = -Infinity;
     let wrote = target.continues();
@@ -8338,63 +8360,51 @@ var VoiceInput = class {
       target.notice(voiceStopMessage(reason, soft));
       this.abort();
     };
-    const edit = (want, upTo) => {
-      if (target.mark() !== mark) {
-        mark = target.mark();
-        if (typed !== "") {
-          closed = through;
+    const sync = () => {
+      if (target.mark() === mark) return;
+      mark = target.mark();
+      closed += wordCount(typed);
+      typed = "";
+      if (target.lineStart()) wrote = false;
+    };
+    let latest = null;
+    const apply = (now) => {
+      if (!latest) return;
+      sync();
+      const { words, settled } = runWords(latest);
+      const open = words.slice(closed);
+      const settles = settled > closed;
+      if (open.length === 0) {
+        if (settled >= words.length && typed !== "") {
+          closed += wordCount(typed);
           typed = "";
-          wrote = true;
-          return false;
         }
+        return;
       }
+      if (!settles && !now && host.now() - lastEdit < EDIT_MS) {
+        this.armEdit(lastEdit + EDIT_MS - host.now(), () => apply(true));
+        return;
+      }
+      if (typed === "") lead = wrote ? " " : "";
+      const want = lead + open.join(" ");
       const { erase, insert } = voiceEdit(typed, want);
-      if (erase === 0 && insert === "") {
-        through = upTo;
-        return true;
-      }
       if (erase > 0) target.erase(erase);
       if (insert !== "") target.paste(insert);
-      typed = want;
-      through = upTo;
-      mark = target.mark();
-      lastEdit = host.now();
-      if (insert !== "") {
+      if (erase > 0 || insert !== "") {
+        typed = want;
+        wrote = true;
+        lastEdit = host.now();
+        mark = target.mark();
         host.store.set("worked", true);
         host.store.set("failed", false);
         this.emptyEnds = 0;
       }
-      return true;
-    };
-    let latest = null;
-    const apply = (now) => {
-      const results = latest;
-      if (!results) return;
-      const text = (i) => sanitiseSpeech(results[i]?.[0]?.transcript ?? "");
-      for (let attempt = 0; attempt < 2; attempt++) {
-        let finals = closed;
-        while (finals < results.length && results[finals]?.isFinal) finals += 1;
-        const join = (from, to) => {
-          const words = [];
-          for (let i = from; i < to; i++) {
-            const t = text(i);
-            if (t) words.push(t);
-          }
-          return words.length === 0 ? "" : (wrote ? " " : "") + words.join(" ");
-        };
-        const done = join(closed, finals);
-        const want = join(closed, results.length);
-        if (finals === closed && !now && host.now() - lastEdit < EDIT_MS) {
-          this.armEdit(lastEdit + EDIT_MS - host.now(), () => apply(true));
-          return;
-        }
-        if (!edit(want, results.length)) continue;
-        if (finals > closed) {
-          closed = finals;
-          if (done !== "") wrote = true;
-          typed = typed.slice(done.length);
-        }
-        return;
+      if (settles) {
+        const done = Math.min(settled, words.length) - closed;
+        const head = lead + open.slice(0, done).join(" ");
+        closed += done;
+        typed = typed.slice(head.length);
+        lead = typed === "" ? "" : " ";
       }
     };
     recogniser.onresult = (event) => {
@@ -10749,6 +10759,27 @@ function accountLoginStreamEndpoint(agent, name) {
   };
 }
 
+// src/user-input.ts
+var REPLY = /^\x1b\[(?:[\d;?>=]*[Rcnt]|\?[\d;]*\$y|[IO])$/;
+var STRING_REPLY = /^\x1b[\]P][\s\S]*(?:\x07|\x1b\\)$/;
+var SGR_MOUSE = /^\x1b\[<(\d+);\d+;\d+[Mm]$/;
+var URXVT_MOUSE = /^\x1b\[(\d+);\d+;\d+M$/;
+var X10_MOUSE = /^\x1b\[M([\s\S])[\s\S]{2}$/;
+function click(button) {
+  return (button & 64) === 0 && (button & 32) === 0;
+}
+function isUserInput(data, marked) {
+  if (marked) return true;
+  if (REPLY.test(data) || STRING_REPLY.test(data)) return false;
+  const sgr = SGR_MOUSE.exec(data);
+  if (sgr) return click(Number(sgr[1]));
+  const urxvt = URXVT_MOUSE.exec(data);
+  if (urxvt) return click(Number(urxvt[1]) - 32);
+  const x10 = X10_MOUSE.exec(data);
+  if (x10) return click(x10[1].charCodeAt(0) - 32);
+  return true;
+}
+
 // src/terminal-soft-input.ts
 function insertedTextareaText(before, after) {
   let prefix = 0;
@@ -11428,7 +11459,7 @@ var TerminalKeybar = class {
     const source = marker || this.takeDeferred229(text) ? "user" : "terminal";
     this.userInput = void 0;
     this.userInputGeneration += 1;
-    const output = this.softInput.transform(text, (value, compositionTrailing) => this.focused && this.phone.matches && marker?.source !== "keybar" ? this.modifiers.input(
+    const output = this.softInput.transform(text, (value, compositionTrailing) => this.focused && this.phone.matches && marker?.source !== "keybar" && marker?.source !== "voice" ? this.modifiers.input(
       value,
       compositionTrailing ? "user" : source,
       compositionTrailing ? void 0 : marker?.physical
@@ -11437,10 +11468,10 @@ var TerminalKeybar = class {
     return output;
   }
   /** Mark xterm's synchronous onKey emission with its unaliased DOM identity. */
-  markUserInput(physical, keybar = false) {
+  markUserInput(physical, keybar = false, voice = false) {
     const generation = ++this.userInputGeneration;
     this.userInput = {
-      source: keybar ? "keybar" : "user",
+      source: voice ? "voice" : keybar ? "keybar" : "user",
       physical: physical ? {
         key: physical.key,
         shiftKey: physical.shiftKey,
@@ -11453,6 +11484,11 @@ var TerminalKeybar = class {
       if (this.userInputGeneration === generation) this.userInput = void 0;
     };
     queueMicrotask(clear);
+  }
+  /** Who marked the emission now leaving (read before transform consumes
+   *  it): undefined when nothing did. */
+  inputSource() {
+    return this.userInput?.source;
   }
   /** Match xterm's deferred 229 textarea diff without marking an intervening reply. */
   markDeferredUserInput() {
@@ -11539,13 +11575,13 @@ var TerminalKeybar = class {
    * other positional input it keeps its place behind a just-committed IME
    * composition (#4151).
    */
-  sendPaste(text) {
+  sendPaste(text, voice = false) {
     if (this.disposed) return;
-    if (this.softInput.deferAfterPendingComposition(() => this.emitPaste(text))) return;
-    this.emitPaste(text);
+    if (this.softInput.deferAfterPendingComposition(() => this.emitPaste(text, voice))) return;
+    this.emitPaste(text, voice);
   }
-  emitPaste(text) {
-    this.markUserInput(void 0, true);
+  emitPaste(text, voice) {
+    this.markUserInput(void 0, true, voice);
     this.paste(text);
   }
   /**
@@ -11558,7 +11594,7 @@ var TerminalKeybar = class {
   sendErase(count) {
     if (this.disposed || count <= 0) return;
     const run = () => {
-      this.markUserInput(void 0, true);
+      this.markUserInput(void 0, true, true);
       this.input("\x7F".repeat(count));
     };
     if (this.softInput.deferAfterPendingComposition(run)) return;
@@ -12391,11 +12427,14 @@ var AttachTerminal = class {
     }
     this.term.onKey(({ domEvent }) => this.keybar.markUserInput(domEvent));
     this.term.onData((data) => {
-      this.dictated = false;
-      this.inputSeq += 1;
+      const source = this.keybar.inputSource();
+      if (source !== "voice" && isUserInput(data, source !== void 0)) this.userInputSent(data);
       this.sendInput(this.keybar.transform(data));
     });
-    this.term.onBinary((data) => this.sendBinary(data));
+    this.term.onBinary((data) => {
+      if (isUserInput(data, false)) this.userInputSent(data);
+      this.sendBinary(data);
+    });
     this.term.buffer.onBufferChange(() => this.stopCoast());
     this.term.attachCustomKeyEventHandler((ev) => {
       if (ev.type === "keydown") {
@@ -12459,13 +12498,19 @@ var AttachTerminal = class {
   /** The last input was dictation (#8736): set after its paste, whose onData
    *  fires synchronously, and cleared by any later input. */
   dictated = false;
-  /** Counts every input this page sent to the terminal (#8797): voice input
-   *  compares it with what it saw after its own last edit, and freezes its text
-   *  when anything else was sent in between. */
+  /** Counts the user's own input to the terminal (#8797, isUserInput): voice
+   *  input freezes the words it is still correcting when this moves. */
   inputSeq = 0;
+  /** The user's last input ended a line: voice's next words get no leading space. */
+  lineStart = false;
+  userInputSent(data) {
+    this.dictated = false;
+    this.inputSeq += 1;
+    this.lineStart = /[\r\n]$/.test(data);
+  }
   voiceTarget = {
     paste: (text) => {
-      this.keybar.sendPaste(text);
+      this.keybar.sendPaste(text, true);
       this.dictated = true;
     },
     erase: (count) => {
@@ -12473,6 +12518,7 @@ var AttachTerminal = class {
       this.dictated = true;
     },
     mark: () => this.inputSeq,
+    lineStart: () => this.lineStart,
     continues: () => this.dictated,
     notice: (message) => this.flashNotice(message),
     focus: () => this.focus(),

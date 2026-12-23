@@ -7,10 +7,12 @@
 // they have not finalised, so each new version is applied as the smallest edit:
 // keep the common start, backspace over the rest, paste the new end. The rule
 // that keeps this safe: af only ever deletes characters voice input itself typed
-// for text that is not final yet. Anything else sent to the terminal from this
-// page — a key, a paste, Enter, the phone's key bar — freezes that text: it
-// stays as typed, nothing of it is deleted any more, and later versions of it
-// are ignored. A final result closes its text for good. Backspaces count
+// for text that is not final yet. The user's own input to that terminal — a
+// key, a paste, Enter, the phone's key bar, a click — freezes that text: it
+// stays as typed and nothing of it is deleted any more. Later versions skip as
+// many words as were typed and go on with the rest, after Enter on a fresh
+// line. What the terminal sends by itself (query replies, focus and wheel
+// reports) freezes nothing. A final result closes its text for good. Backspaces count
 // graphemes, the backspace is the only control byte this ever sends, and edits
 // come at most every EDIT_MS, always ending on the newest version.
 //
@@ -35,7 +37,7 @@ export interface Recogniser {
   continuous: boolean;
   interimResults: boolean;
   processLocally?: boolean;
-  onresult: ((event: { resultIndex: number; results: ArrayLike<ArrayLike<{ transcript: string }> & { isFinal: boolean }> }) => void) | null;
+  onresult: ((event: { resultIndex: number; results: ArrayLike<ArrayLike<{ transcript: string; confidence?: number }> & { isFinal: boolean }> }) => void) | null;
   onerror: ((event: { error: string }) => void) | null;
   onend: (() => void) | null;
   start(): void;
@@ -71,10 +73,12 @@ export interface VoiceTarget {
   paste(text: string): void;
   /** Sends `count` backspaces: voice input's own corrections (#8797). */
   erase(count: number): void;
-  /** Changes whenever this page sends the terminal any input, voice input's
-   *  own included: compared after voice's own last edit, it tells whether
-   *  anything else was sent since. */
+  /** Counts the user's own input to this terminal: keys, pastes, the key
+   *  bar, mouse clicks. Not voice input's own, and not what the terminal
+   *  sends by itself (replies to queries, focus and wheel reports). */
   mark(): number;
+  /** The user's last input ended a line (Enter): the next words start it. */
+  lineStart(): boolean;
   notice(message: string): void;
   focus(): void;
   /** Opens the text sheet, synchronously (iOS raises the keyboard only then). */
@@ -159,6 +163,38 @@ export function voiceEdit(typed: string, want: string): { erase: number; insert:
   let same = 0;
   while (same < a.length && same < b.length && a[same] === b[same]) same += 1;
   return { erase: a.length - same, insert: b.slice(same).join("") };
+}
+
+type SpeechResults = ArrayLike<ArrayLike<{ transcript: string; confidence?: number }> & { isFinal: boolean }>;
+
+/** Words in cleaned text, as voice types them: one space apart. */
+function wordCount(text: string): number {
+  return text.split(" ").filter(Boolean).length;
+}
+
+/** A recogniser's results as one run of words, and how many of them are
+ *  settled: the leading results that are final. Chrome on Android is reported
+ *  to deliver growing versions as separate results, each marked final with
+ *  confidence 0 ("hi", "hi there", "hi there how"): such a result counts as
+ *  unsettled, and one that the next result starts with is replaced by it. */
+export function runWords(results: SpeechResults): { words: string[]; settled: number } {
+  const texts: { text: string; final: boolean }[] = [];
+  for (let i = 0; i < results.length; i++) {
+    const result = results[i];
+    const best = result?.[0];
+    texts.push({ text: sanitiseSpeech(best?.transcript ?? ""), final: Boolean(result?.isFinal) && best?.confidence !== 0 });
+  }
+  const words: string[] = [];
+  let settled = 0;
+  let settling = true;
+  texts.forEach(({ text, final }, i) => {
+    const next = texts[i + 1];
+    if (!final && text !== "" && next && (next.text === text || next.text.startsWith(text + " "))) return;
+    if (!final) settling = false;
+    for (const word of text.split(" ")) if (word) words.push(word);
+    if (settling) settled = words.length;
+  });
+  return { words, settled };
 }
 
 export class VoiceInput {
@@ -254,14 +290,14 @@ export class VoiceInput {
     recogniser.continuous = true;
     recogniser.interimResults = true;
     if (local) recogniser.processLocally = true;
-    // Results before `closed` are done with: final and typed, or frozen. A
-    // final result delivered again in a later event, as some Android browsers
-    // do, sits below it and changes nothing. `typed` is what voice typed for
-    // the results from `closed` up to `through`, not final yet; `mark` is the
-    // terminal's input mark after voice's own last edit.
+    // The run's text as words, across all its results. Words before `closed`
+    // are done with: final and typed, or frozen. `typed` is what voice typed
+    // for the open words after them, `lead` its leading space. `mark` is the
+    // terminal's count of the user's own input when voice last looked.
+    // `wrote` says the next new text needs a leading space.
     let closed = 0;
-    let through = 0;
     let typed = "";
+    let lead = "";
     let mark = target.mark();
     let lastEdit = -Infinity;
     let wrote = target.continues();
@@ -277,64 +313,55 @@ export class VoiceInput {
       target.notice(voiceStopMessage(reason, soft));
       this.abort();
     };
-    // Types `want` for the open results up to `upTo`, as the smallest edit from
-    // what is typed. False when something else was sent to the terminal since
-    // voice's own last edit: that text is then frozen — closed as it stands,
-    // nothing of it deleted — and the caller starts afresh after it.
-    const edit = (want: string, upTo: number): boolean => {
-      if (target.mark() !== mark) {
-        mark = target.mark();
-        if (typed !== "") {
-          closed = through;
-          typed = "";
-          wrote = true;
-          return false;
-        }
+    // The user's own input since voice last looked freezes the open text: it
+    // stays as typed and nothing of it is deleted. Later versions skip as many
+    // words as were typed and go on with the rest; after Enter, with no
+    // leading space.
+    const sync = (): void => {
+      if (target.mark() === mark) return;
+      mark = target.mark();
+      closed += wordCount(typed);
+      typed = "";
+      if (target.lineStart()) wrote = false;
+    };
+    let latest: SpeechResults | null = null;
+    // Brings the terminal to the newest results: settled words at once,
+    // other versions at most every EDIT_MS, the newest always last.
+    const apply = (now: boolean): void => {
+      if (!latest) return;
+      sync();
+      const { words, settled } = runWords(latest);
+      const open = words.slice(closed);
+      const settles = settled > closed;
+      // An empty version erases nothing: wait for the next one, or the final.
+      if (open.length === 0) {
+        if (settled >= words.length && typed !== "") { closed += wordCount(typed); typed = ""; }
+        return;
       }
+      if (!settles && !now && host.now() - lastEdit < EDIT_MS) {
+        this.armEdit(lastEdit + EDIT_MS - host.now(), () => apply(true));
+        return;
+      }
+      if (typed === "") lead = wrote ? " " : "";
+      const want = lead + open.join(" ");
       const { erase, insert } = voiceEdit(typed, want);
-      if (erase === 0 && insert === "") { through = upTo; return true; }
       if (erase > 0) target.erase(erase);
       if (insert !== "") target.paste(insert);
-      typed = want;
-      through = upTo;
-      mark = target.mark();
-      lastEdit = host.now();
-      if (insert !== "") {
+      if (erase > 0 || insert !== "") {
+        typed = want;
+        wrote = true;
+        lastEdit = host.now();
+        mark = target.mark();
         host.store.set("worked", true);
         host.store.set("failed", false);
         this.emptyEnds = 0;
       }
-      return true;
-    };
-    let latest: ArrayLike<ArrayLike<{ transcript: string }> & { isFinal: boolean }> | null = null;
-    // Brings the terminal to the newest results: finals at once, interim
-    // versions at most every EDIT_MS, the newest always last.
-    const apply = (now: boolean): void => {
-      const results = latest;
-      if (!results) return;
-      const text = (i: number): string => sanitiseSpeech(results[i]?.[0]?.transcript ?? "");
-      for (let attempt = 0; attempt < 2; attempt++) {
-        let finals = closed;
-        while (finals < results.length && results[finals]?.isFinal) finals += 1;
-        const join = (from: number, to: number): string => {
-          const words: string[] = [];
-          for (let i = from; i < to; i++) { const t = text(i); if (t) words.push(t); }
-          return words.length === 0 ? "" : (wrote ? " " : "") + words.join(" ");
-        };
-        // The finals' text is a prefix of the whole: same lead, same separator.
-        const done = join(closed, finals);
-        const want = join(closed, results.length);
-        if (finals === closed && !now && host.now() - lastEdit < EDIT_MS) {
-          this.armEdit(lastEdit + EDIT_MS - host.now(), () => apply(true));
-          return;
-        }
-        if (!edit(want, results.length)) continue;
-        if (finals > closed) {
-          closed = finals;
-          if (done !== "") wrote = true;
-          typed = typed.slice(done.length);
-        }
-        return;
+      if (settles) {
+        const done = Math.min(settled, words.length) - closed;
+        const head = lead + open.slice(0, done).join(" ");
+        closed += done;
+        typed = typed.slice(head.length);
+        lead = typed === "" ? "" : " ";
       }
     };
     recogniser.onresult = (event) => {

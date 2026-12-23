@@ -150,9 +150,10 @@ newlines and control characters become spaces, and you press Enter yourself.
 When the browser revises a word it has not settled yet, af backspaces over just
 the part that changed and types the new end, so the input ends up as exactly the
 final text. af only ever backspaces over words it typed itself and the browser
-has not settled: if you type, paste or press any key while you speak, what is
-already there stays as it is, nothing of it is deleted, and af carries on with
-your next words. A tap to stop keeps the words already typed and still takes the
+has not settled: if you type, paste, click or press any key while you speak,
+what is already there stays as it is, nothing of it is deleted, and af carries
+on with the words that follow — after Enter, at the start of the new line.
+At that seam a word may be repeated or dropped when the browser revises it. A tap to stop keeps the words already typed and still takes the
 browser's last correction, which usually arrives just after the tap; Esc, a
 switch, a lost connection or a hidden page keep the words already typed and
 change nothing more. Esc while listening (on a

@@ -916,7 +916,7 @@ test("#8736 the bar's Esc only stops voice input while it listens; nothing reach
     const voice = voiceInput();
     const { keybar, writes } = pastingKeybar();
     Object.assign(keybar, { applicationCursor: () => false });
-    const target = { paste() {}, erase() {}, mark: () => 0, notice() {}, focus() {}, sheet() {}, continues: () => false };
+    const target = { paste() {}, erase() {}, mark: () => 0, lineStart: () => false, notice() {}, focus() {}, sheet() {}, continues: () => false };
     await voice.start(target);
     assert.equal(voice.state(), "listening");
     keybar.sendBarKey("Esc");
@@ -927,4 +927,20 @@ test("#8736 the bar's Esc only stops voice input while it listens; nothing reach
   } finally {
     delete g.webkitSpeechRecognition;
   }
+});
+
+test("voice input's own text and backspaces are marked as voice, the Paste key's as the user's (#8797)", () => {
+  const { keybar } = pastingKeybar();
+  const sources: (string | undefined)[] = [];
+  Object.assign(keybar, {
+    applicationCursor: () => false,
+    input: (text: string) => { sources.push(keybar.inputSource()); keybar.transform(text); },
+    paste: (text: string) => { sources.push(keybar.inputSource()); keybar.transform(text); },
+  });
+  keybar.sendPaste("dictated", true);
+  keybar.sendErase(2);
+  keybar.sendPaste("clipboard");
+  keybar.sendBarKey("Tab");
+  assert.deepEqual(sources, ["voice", "voice", "keybar", "keybar"]);
+  assert.equal(keybar.inputSource(), undefined, "a terminal reply after them is unmarked");
 });

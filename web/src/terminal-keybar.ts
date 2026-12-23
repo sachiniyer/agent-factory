@@ -62,7 +62,8 @@ interface PhysicalKeyInput {
 }
 
 interface UserInputMarker {
-  source: "user" | "keybar";
+  /** "voice": voice input's own text and corrections (#8797), keybar-like. */
+  source: "user" | "keybar" | "voice";
   physical?: PhysicalKeyInput;
 }
 
@@ -497,17 +498,17 @@ export class TerminalKeybar {
     this.userInput = undefined;
     this.userInputGeneration += 1;
     const output = this.softInput.transform(text, (value, compositionTrailing) =>
-      this.focused && this.phone.matches && marker?.source !== "keybar"
+      this.focused && this.phone.matches && marker?.source !== "keybar" && marker?.source !== "voice"
         ? this.modifiers.input(value, compositionTrailing ? "user" : source,
           compositionTrailing ? undefined : marker?.physical) : value);
     this.paint();
     return output;
   }
   /** Mark xterm's synchronous onKey emission with its unaliased DOM identity. */
-  markUserInput(physical?: PhysicalKeyInput, keybar = false): void {
+  markUserInput(physical?: PhysicalKeyInput, keybar = false, voice = false): void {
     const generation = ++this.userInputGeneration;
     this.userInput = {
-      source: keybar ? "keybar" : "user",
+      source: voice ? "voice" : keybar ? "keybar" : "user",
       physical: physical ? {
         key: physical.key, shiftKey: physical.shiftKey, altKey: physical.altKey,
         ctrlKey: physical.ctrlKey, metaKey: physical.metaKey,
@@ -518,6 +519,11 @@ export class TerminalKeybar {
     };
     // Synchronous onKey and term.input paths own only the current event turn.
     queueMicrotask(clear);
+  }
+  /** Who marked the emission now leaving (read before transform consumes
+   *  it): undefined when nothing did. */
+  inputSource(): UserInputMarker["source"] | undefined {
+    return this.userInput?.source;
   }
   /** Match xterm's deferred 229 textarea diff without marking an intervening reply. */
   markDeferredUserInput(): void {
@@ -612,13 +618,13 @@ export class TerminalKeybar {
    * other positional input it keeps its place behind a just-committed IME
    * composition (#4151).
    */
-  sendPaste(text: string): void {
+  sendPaste(text: string, voice = false): void {
     if (this.disposed) return;
-    if (this.softInput.deferAfterPendingComposition(() => this.emitPaste(text))) return;
-    this.emitPaste(text);
+    if (this.softInput.deferAfterPendingComposition(() => this.emitPaste(text, voice))) return;
+    this.emitPaste(text, voice);
   }
-  private emitPaste(text: string): void {
-    this.markUserInput(undefined, true);
+  private emitPaste(text: string, voice: boolean): void {
+    this.markUserInput(undefined, true, voice);
     this.paste(text);
   }
   /**
@@ -631,7 +637,7 @@ export class TerminalKeybar {
   sendErase(count: number): void {
     if (this.disposed || count <= 0) return;
     const run = (): void => {
-      this.markUserInput(undefined, true);
+      this.markUserInput(undefined, true, true);
       this.input("\x7f".repeat(count));
     };
     if (this.softInput.deferAfterPendingComposition(run)) return;
