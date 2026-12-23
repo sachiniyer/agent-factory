@@ -440,6 +440,48 @@ func (m *Manager) manualRestoreLiveness(repoID, key string, inst *session.Instan
 	return m.remoteSandboxLivenessForOperator(inst), nil
 }
 
+// restartAgentServerInPlace is the in-place recovery both restore doors share
+// (#8672): session.RestartDeadAgentServer under the host-wake gate, with held
+// the operation fence the caller raised (OpNone for a live row, OpRestoring
+// for a Lost one). The caller holds the session's operation lock.
+func (m *Manager) restartAgentServerInPlace(repoID, key string, inst *session.Instance, held session.InFlightOp) error {
+	var outcome session.InPlaceRecovery
+	err := m.runHostWake(context.Background(), repoID, inst, hostWakeOperator, func(ctx context.Context) error {
+		m.installReattachPersists(repoID, key, inst)
+		var rerr error
+		outcome, rerr = inst.RestartDeadAgentServer(ctx, m.pauseMarkerPersist(repoID), held)
+		return rerr
+	})
+	if err != nil {
+		return err
+	}
+	// Only a relaunched agent is a replaced runtime. An answer, a re-dial or an
+	// adopted tmux session keeps the agent that was prompted, and with it the
+	// prompt evidence and task-run boundary a replacement would retire: a task
+	// must not be finished before its turn is seen.
+	if outcome == session.RecoveryAgentRelaunched {
+		m.noteRuntimeReplaced(repoID, inst)
+	} else {
+		m.clearRemoteLoss(stableSessionKey(repoID, inst))
+	}
+	return nil
+}
+
+// restoreLostHookInPlace is the Lost arm's door to the same recovery, for a
+// hook row whose probe went unanswered and no --force-reap (#8672): it runs
+// under the OpRestoring fence that arm raised, then the probe is asked again,
+// and only an answer proceeds (to the arm's alive heal). Anything else
+// refuses, as the indeterminate arm always has, and nothing is replaced.
+func (m *Manager) restoreLostHookInPlace(repoID, key string, inst *session.Instance) (livenessProbe, error) {
+	if err := m.restartAgentServerInPlace(repoID, key, inst, session.OpRestoring); err != nil {
+		return probeUnknown, fmt.Errorf("af could not recover session %q in place (%v); %w", inst.Title, err, refuseIndeterminateReap(repoID, inst))
+	}
+	if liveness := m.remoteSandboxLivenessForOperator(inst); liveness != probeAlive {
+		return liveness, fmt.Errorf("af recovered session %q in place, but it still does not answer; %w", inst.Title, refuseIndeterminateReap(repoID, inst))
+	}
+	return probeAlive, nil
+}
+
 // restoreUnreachableInPlace is `af sessions restore` for a hook session that is
 // still marked live but whose agent-server has stopped answering (#8672). When
 // the host answers over ssh, it proves the recorded agent-server gone (and it is
@@ -466,14 +508,7 @@ func (m *Manager) restoreUnreachableInPlace(repoID, title string, inst *session.
 	if !current {
 		return "", fmt.Errorf("session %q changed state before restore could start", title)
 	}
-	var outcome session.InPlaceRecovery
-	err = m.runHostWake(context.Background(), repoID, inst, hostWakeOperator, func(ctx context.Context) error {
-		m.installReattachPersists(repoID, key, inst)
-		var rerr error
-		outcome, rerr = inst.RestartDeadAgentServer(ctx, m.pauseMarkerPersist(repoID))
-		return rerr
-	})
-	if err != nil {
+	if err := m.restartAgentServerInPlace(repoID, key, inst, session.OpNone); err != nil {
 		// A duration under a second is a flag just raised, not an outage's span.
 		silence := "is not answering"
 		if time.Since(u.Since) >= time.Second {
@@ -484,15 +519,6 @@ func (m *Manager) restoreUnreachableInPlace(repoID, title string, inst *session.
 				"The session is still marked live, and af retries the connection automatically. "+
 				"Replacing its sandbox would discard everything it has not pushed; if that is expendable, kill and recreate it: %s",
 			title, silence, u.Error, err, killSuggestionFor(inst))
-	}
-	// Only a relaunched agent is a replaced runtime. An answer, a re-dial or an
-	// adopted tmux session keeps the agent that was prompted, and with it the
-	// prompt evidence and task-run boundary a replacement would retire: a task
-	// must not be finished before its turn is seen.
-	if outcome == session.RecoveryAgentRelaunched {
-		m.noteRuntimeReplaced(repoID, inst)
-	} else {
-		m.clearRemoteLoss(stableSessionKey(repoID, inst))
 	}
 	if err := m.persistSettlement(repoID, key, inst); err != nil {
 		return restoredArchiveResult(inst, inst.GetWorktreePath(),
