@@ -3,7 +3,9 @@ package daemon
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -144,4 +146,60 @@ func TestConfirmedOutageEndsWhileAClientIsAttached(t *testing.T) {
 	assert.Equal(t, "session attached is reachable again", msgs[1].Subject)
 	assert.True(t, inst.ToInstanceData().UnreachableConfirmedAt.IsZero())
 	assert.True(t, fx.storedRow(t, "attached").UnreachableConfirmedAt.IsZero())
+}
+
+// withoutResumeCmd rewrites the fixture project's hooks to the reporter's
+// setup in #8672: a provision host af never pauses, so no pause_cmd and no
+// resume_cmd.
+func (fx *hostWakeFixture) withoutResumeCmd(t *testing.T) {
+	t.Helper()
+	body := fmt.Sprintf("backend = \"hook\"\n\n[remote_hooks]\nlaunch_cmd = %q\ndelete_cmd = %q\n",
+		filepath.Join(fx.dir, "launch.sh"), filepath.Join(fx.dir, "delete.sh"))
+	require.NoError(t, os.WriteFile(filepath.Join(fx.repo, config.InRepoConfigDirName, config.TomlConfigFileName), []byte(body), 0o644))
+}
+
+// A rebuild whose rebind failed leaves the row paused with ReconnectOwed. With
+// no resume_cmd configured, the owed reconnect retries the rebind alone, after
+// a daemon restart too, and the session comes back once its host answers,
+// without anyone acting (#8672, Codex on #8679).
+func TestOwedReconnectWithoutResumeCmdBringsTheSessionBackByItself(t *testing.T) {
+	fx := newHostWakeFixture(t)
+	fx.withoutResumeCmd(t)
+	inst, err := session.FromInstanceData(session.InstanceData{
+		ID: "id-stranded", Title: "stranded", Path: fx.repo, Program: "claude",
+		BackendType: "remote", Liveness: session.LiveReady,
+		Paused: &session.PausedData{
+			Since: time.Now(), Reason: "reconnecting to a host that was paused or stopped outside af",
+			ReconnectOwed: true,
+		},
+		RuntimeCleanup: &session.RuntimeCleanupData{Hook: &session.HookRuntimeCleanupData{
+			DeleteCmd: filepath.Join(fx.dir, "delete.sh"), Slug: "stranded", Agent: "claude",
+			Endpoint: &session.HookEndpointData{URL: fx.srv.srv.URL, Token: "test-token"},
+		}},
+	})
+	require.NoError(t, err)
+	fx.seedStorage(t, inst)
+	fx.m.mu.Lock()
+	fx.m.instances[daemonInstanceKey(fx.repoID, "stranded")] = inst
+	fx.m.mu.Unlock()
+
+	// The daemon restarts while the host is still down: the owed reconnect is
+	// re-armed from the durable flag, and its attempt fails on the transport,
+	// not on the missing resume_cmd.
+	fx.m.reattachRestoredRuntimes()
+	fx.m.reattachRuns.wg.Wait()
+	fx.m.backgroundMutationWG.Wait()
+	require.True(t, inst.IsPaused(), "premise: the host is not answering yet")
+	assert.NotContains(t, fx.logs.warnings.String(), "resume_cmd is no longer configured")
+	assert.Contains(t, fx.logs.warnings.String(), "is still unreachable")
+
+	require.NoError(t, os.WriteFile(fx.log("awake"), nil, 0o644))
+	fx.advance(hostWakeBackoffCap + time.Second)
+	fx.m.sweepHostWakes()
+	fx.m.backgroundMutationWG.Wait()
+
+	assert.False(t, inst.IsPaused(), "the reconnect sweep brought it back")
+	assert.Nil(t, fx.storedRow(t, "stranded").Paused, "and the marker clear is durable")
+	assert.Zero(t, fx.resumes(t), "no resume_cmd exists to run")
+	assert.False(t, fx.ran(t, "delete-ran.log"))
 }

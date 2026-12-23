@@ -3,7 +3,10 @@ package session
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -11,6 +14,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/sachiniyer/agent-factory/config"
 )
 
 // A confirmed outage owes report_to one mail when it is confirmed and one when
@@ -291,4 +296,59 @@ func TestRestartDeadAgentServerNeedsATransportOfAfsOwn(t *testing.T) {
 
 	require.ErrorIs(t, err, errAgentServerNotRestartable)
 	assert.Equal(t, 1, fx.runCount(t, "resume-ran.log"), "resume_cmd may still bring it back; only then is a transport needed")
+}
+
+// The reporter's setup in #8672: a provision hook with no resume_cmd. A restore
+// whose first rebind fails leaves the row paused with ReconnectOwed; the retry
+// the sweep makes (EnsureRemoteAwake) reconnects alone once the host answers,
+// rather than refusing for a command the host does not need.
+func TestOwedReconnectWithoutResumeCmdRetriesTheRebindAlone(t *testing.T) {
+	shrinkHostWakeWait(t)
+	fx := newPauseFixture(t, "exit 0", "exit 0")
+	body := fmt.Sprintf("backend = \"hook\"\n\n[remote_hooks]\nlaunch_cmd = %q\ndelete_cmd = %q\n", fx.launch, fx.del)
+	require.NoError(t, os.WriteFile(filepath.Join(fx.repo, config.InRepoConfigDirName, "config.toml"), []byte(body), 0o644))
+	inst, sp := wokenProvisionInstance(t, fx)
+	var probes, launches atomic.Int32
+	identityProbeAnswers(sp, agentServerAliveMark, &probes, &launches)
+	dial := sp.startTunnelFn
+	var hostBack atomic.Bool
+	sp.startTunnelFn = func(addr string) (*AgentServerEndpoint, error) {
+		if !hostBack.Load() {
+			return nil, errors.New("the tunnel could not be re-established")
+		}
+		return dial(addr)
+	}
+
+	_, err := inst.RestartDeadAgentServer(t.Context(), func(*Instance) error { return nil })
+	require.Error(t, err)
+	require.True(t, inst.IsPaused())
+	require.True(t, inst.PausedSnapshot().ReconnectOwed)
+
+	hostBack.Store(true)
+	require.NoError(t, inst.EnsureRemoteAwake(t.Context(), func(*Instance) error { return nil }))
+
+	assert.False(t, inst.IsPaused())
+	assert.False(t, fx.ran(t, "resume-ran.log"), "there is no resume_cmd to run")
+	assert.Zero(t, launches.Load())
+	inst.mu.RLock()
+	defer inst.mu.RUnlock()
+	assert.NotNil(t, inst.remoteClient)
+}
+
+// A deliberate idle pause is a suspended host: without resume_cmd it is still
+// refused, never dialed.
+func TestIdlePauseWithoutResumeCmdIsStillRefused(t *testing.T) {
+	fx := newPauseFixture(t, "exit 0", "exit 0")
+	body := fmt.Sprintf("backend = \"hook\"\n\n[remote_hooks]\nlaunch_cmd = %q\ndelete_cmd = %q\n", fx.launch, fx.del)
+	require.NoError(t, os.WriteFile(filepath.Join(fx.repo, config.InRepoConfigDirName, "config.toml"), []byte(body), 0o644))
+	inst, _ := wokenProvisionInstance(t, fx)
+	inst.mu.Lock()
+	inst.paused = &PausedData{Since: time.Now(), Reason: "idle for 15m"}
+	inst.mu.Unlock()
+
+	err := inst.EnsureRemoteAwake(t.Context(), nil)
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "resume_cmd is no longer configured")
+	assert.True(t, inst.IsPaused())
 }
