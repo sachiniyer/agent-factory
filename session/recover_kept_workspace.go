@@ -88,7 +88,7 @@ func (i *Instance) refuseReplacingUnsavedWork() error {
 		p = be.sandbox
 	}
 	var dp *dockerProvisioner
-	if be, ok := i.backend.(*dockerBackend); ok {
+	if be, ok := b.(*dockerBackend); ok {
 		dp = be.provisioner
 	}
 	root := i.Path
