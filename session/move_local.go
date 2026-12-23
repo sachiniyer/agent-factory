@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/sachiniyer/agent-factory/internal/pathutil"
 	"github.com/sachiniyer/agent-factory/log"
 	"github.com/sachiniyer/agent-factory/move"
 	"github.com/sachiniyer/agent-factory/session/git"
@@ -270,16 +271,10 @@ var stopMoveLocalAgent = func(title, tmuxName, program, worktree string) error {
 	return confirmAgentStopped(title, ts, true)
 }
 
-// within reports whether p is dir or below it, through symlinks.
+// within reports whether p is dir or below it, through symlinks, including a
+// path that no longer exists under a symlinked ancestor (macOS /var).
 func within(p, dir string) bool {
-	if rp, err := filepath.EvalSymlinks(p); err == nil {
-		p = rp
-	}
-	if rd, err := filepath.EvalSymlinks(dir); err == nil {
-		dir = rd
-	}
-	rel, err := filepath.Rel(dir, p)
-	return err == nil && rel != ".." && !strings.HasPrefix(rel, "../")
+	return pathutil.IsAtOrInside(pathutil.ResolveForCompare(p), pathutil.ResolveForCompare(dir))
 }
 
 // SetMoveLocalAgentStopForTest replaces how a rollback stops the local agent.
