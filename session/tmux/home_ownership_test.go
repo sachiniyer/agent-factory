@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -161,5 +162,32 @@ func TestOwnAndUnmarkedSessionsStillProbeAndClose(t *testing.T) {
 		// and the close stays idempotent (#967).
 		_, err = s.Close()
 		require.NoError(t, err, name)
+	}
+}
+
+// A tmux that rejects the chained display-message (an older release, a target
+// form it does not take) must not turn a live session into a dead one: only a
+// plain has-session may say the session is gone, and with no incarnation the
+// ownership is read by name (#8686 review).
+func TestFailedIncarnationReadFallsBackToAPlainHasSession(t *testing.T) {
+	own := t.TempDir()
+	t.Setenv("AGENT_FACTORY_HOME", own)
+	const name = "af_8109_olddisplay"
+	plain := filepath.Join(t.TempDir(), "plain-has-session")
+	scriptedTmuxOnPath(t, `
+has-session)
+  case "$*" in *display-message*) echo "unknown command: display-message" >&2; exit 1 ;; esac
+  : > `+plain+`; exit 0 ;;
+show-environment)
+  [ "$3" = "=`+name+`:" ] && [ "$4" = AF_HOME ] && { echo "AF_HOME=`+own+`"; exit 0; }
+  echo "ownership read by anything but the name" >&2; exit 1 ;;`)
+
+	for _, kind := range []probeKind{probeLiveness, probeRestore} {
+		ctx, cancel := tmuxTimeoutContext()
+		a := NewTmuxSessionFromSanitizedName(name, "sh").probeOwnSessionAs(ctx, kind)
+		cancel()
+		require.True(t, a.known && a.exists, "a failed display-message must not read a live session as gone (kind %d): %+v", kind, a)
+		require.NoError(t, a.notOurs)
+		require.FileExists(t, plain, "the failure must be re-asked with a plain has-session")
 	}
 }

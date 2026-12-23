@@ -130,25 +130,16 @@ func (v *homeVerdict) refusal(cmdExec cmd.Executor, name, incarnation string) er
 }
 
 // probeSessionAs is the name-only has-session probe for an explicit caller kind.
-// The same tmux process also prints the answering session's incarnation.
+// The same tmux process also prints the answering session's incarnation; if
+// that chained command fails, only a plain has-session may say the session is
+// gone, so a display-message an older tmux rejects never reads as a dead agent.
 func probeSessionAs(ctx context.Context, cmdExec cmd.Executor, name string, kind probeKind) probeAnswer {
-	// stderr is the only place tmux's reason lives; a Run-based probe otherwise
-	// sees a bare "exit status 1". tmux stops a command list at its first
-	// failure, so a missing session fails exactly as a bare has-session does.
-	c := boundedTmuxCommand(ctx, "has-session", fmt.Sprintf("-t=%s", name),
-		";", "display-message", "-p", "-t", ExactTarget(name), incarnationFormat)
-	var stdout, stderr bytes.Buffer
-	if c.Stdout == nil {
-		c.Stdout = &stdout
+	incarnation, stderr, err := runHasSession(ctx, cmdExec, name, true)
+	if err != nil && ctx.Err() == nil {
+		incarnation, stderr, err = runHasSession(ctx, cmdExec, name, false)
 	}
-	if c.Stderr == nil {
-		c.Stderr = &stderr
-	}
-	err := cmdExec.Run(c)
-	execgroup.Reap(c)
-	err = normalizeWaitDelay(err)
 	if err == nil {
-		return probeAnswer{exists: true, known: true, incarnation: strings.TrimSpace(stdout.String())}
+		return probeAnswer{exists: true, known: true, incarnation: incarnation}
 	}
 	if ctx.Err() != nil {
 		return probeAnswer{}
@@ -168,6 +159,27 @@ func probeSessionAs(ctx context.Context, cmdExec cmd.Executor, name string, kind
 		return probeAnswer{socketGone: true}
 	}
 	return probeAnswer{known: true}
+}
+
+// runHasSession runs one bounded has-session, chained with the incarnation's
+// display-message when withIncarnation is set. stderr is the only place tmux's
+// reason lives; a Run-based probe otherwise sees a bare "exit status 1".
+func runHasSession(ctx context.Context, cmdExec cmd.Executor, name string, withIncarnation bool) (string, *bytes.Buffer, error) {
+	args := []string{"has-session", fmt.Sprintf("-t=%s", name)}
+	if withIncarnation {
+		args = append(args, ";", "display-message", "-p", "-t", ExactTarget(name), incarnationFormat)
+	}
+	c := boundedTmuxCommand(ctx, args...)
+	var stdout, stderr bytes.Buffer
+	if c.Stdout == nil {
+		c.Stdout = &stdout
+	}
+	if c.Stderr == nil {
+		c.Stderr = &stderr
+	}
+	err := cmdExec.Run(c)
+	execgroup.Reap(c)
+	return strings.TrimSpace(stdout.String()), &stderr, normalizeWaitDelay(err)
 }
 
 // restoreExistence is restoreWithResult's existence read, as probeRestore. It

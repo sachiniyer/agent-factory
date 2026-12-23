@@ -206,6 +206,14 @@ func TestRestoreRespawnsWhenSessionMissing(t *testing.T) {
 	cmdExec := cmd_test.MockCmdExec{
 		RunFunc: func(cmd *exec.Cmd) error {
 			if strings.Contains(cmd.String(), "has-session") {
+				if strings.Contains(cmd.String(), "display-message") {
+					// A probe's chained form fails as its plain re-ask will:
+					// together they are one has-session answer.
+					if hasSessionCalls < 2 {
+						return fmt.Errorf("can't find session")
+					}
+					return nil
+				}
 				hasSessionCalls++
 				if hasSessionCalls <= 2 {
 					return fmt.Errorf("can't find session")
