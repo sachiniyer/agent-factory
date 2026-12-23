@@ -6964,12 +6964,14 @@ function backendChoices(catalog) {
       // "Repo default" with no parenthetical when the daemon reports no default:
       // that is the misconfigured case, where naming a backend would be inventing
       // one. The reason says what is wrong with the key.
-      label: catalog.default === "" ? "Repo default" : `Repo default (${resolvedDefault?.label ?? catalog.default})`,
+      label: catalog.default === "" ? "Repo default" : catalog.default_source ? `Default (${resolvedDefault?.label ?? catalog.default} \xB7 ${catalog.default_source})` : `Repo default (${resolvedDefault?.label ?? catalog.default})`,
       // Taken from the daemon, not inferred here. A repo whose declared default is
       // broken resolves to that broken backend and FAILS — it does not quietly run
       // local — so the default is not automatically a safe harbour.
       status: catalog.default_status,
-      reason: catalog.default_status === "available" ? callbackAdvisory(resolvedDefault) : catalog.default_reason ?? ""
+      // A repo `backend` that overrode the user's default_backend is said here,
+      // before the create, so nobody learns afterwards where the session ran.
+      reason: catalog.default_status === "available" ? [catalog.default_note ?? "", callbackAdvisory(resolvedDefault)].filter((p) => p !== "").join(" \xB7 ") : catalog.default_reason ?? ""
     }
   ];
   for (const opt of catalog.backends) {
@@ -7101,7 +7103,7 @@ function isMutationOutcomeUncertain(e) {
   return isMutationCommittedError(e) || !(e instanceof ApiError) || !e.daemonRejected;
 }
 var CLIENT_VERSION_HEADER = "X-AF-Client-Version";
-var CLIENT_VERSION = "1800e788c208";
+var CLIENT_VERSION = "0747ffaa8145";
 async function af(method, body, token2, signal) {
   const headers = {
     "Content-Type": "application/json",

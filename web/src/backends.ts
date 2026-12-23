@@ -68,6 +68,12 @@ export interface BackendCatalog {
   default_status: BackendAvailability;
   /** Why the default is not usable, naming the offending value and its file. */
   default_reason?: string;
+  /** Why `default` is the default (#5571 W10.6): "built-in default", "this
+   *  repo's `backend` key", or "default_backend (global config)" / "(personal
+   *  project config)". Absent from an older daemon. */
+  default_source?: string;
+  /** Set when the repo's `backend` overrides a default_backend the user set. */
+  default_note?: string;
   /** Every host in the operator's global list, with whether a create picking it
    *  would work right now. Absent when none are configured. */
   hosts?: HostOption[];
@@ -150,13 +156,17 @@ export function backendChoices(catalog: BackendCatalog | null): BackendChoice[] 
       // one. The reason says what is wrong with the key.
       label: catalog.default === ""
         ? "Repo default"
-        : `Repo default (${resolvedDefault?.label ?? catalog.default})`,
+        : catalog.default_source
+          ? `Default (${resolvedDefault?.label ?? catalog.default} · ${catalog.default_source})`
+          : `Repo default (${resolvedDefault?.label ?? catalog.default})`,
       // Taken from the daemon, not inferred here. A repo whose declared default is
       // broken resolves to that broken backend and FAILS — it does not quietly run
       // local — so the default is not automatically a safe harbour.
       status: catalog.default_status,
+      // A repo `backend` that overrode the user's default_backend is said here,
+      // before the create, so nobody learns afterwards where the session ran.
       reason: catalog.default_status === "available"
-        ? callbackAdvisory(resolvedDefault)
+        ? [catalog.default_note ?? "", callbackAdvisory(resolvedDefault)].filter((p) => p !== "").join(" · ")
         : (catalog.default_reason ?? ""),
     },
   ];

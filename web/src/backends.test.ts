@@ -273,3 +273,22 @@ test("no hosts configured adds no rows", () => {
   const base = backendChoices(catalog());
   assert.equal(base.some((c) => c.value.startsWith(HOST_VALUE_PREFIX)), false);
 });
+
+// #5571 W10.6: the default row says WHY it is the default, and a repo `backend`
+// that overrode the user's default_backend is said before the create.
+test("the default row names its source and carries the override note", () => {
+  const plain = backendChoices(catalog({ default_source: "default_backend (global config)" }))[0];
+  assert.equal(plain.label, "Default (local · default_backend (global config))");
+  assert.equal(plain.reason, "");
+
+  const overridden = backendChoices(catalog({
+    default_source: "this repo's `backend` key",
+    default_note: "this repo's .agent-factory/config.toml sets backend = \"local\", which overrides your default_backend = \"sandbox\"",
+  }))[0];
+  assert.equal(overridden.label, "Default (local · this repo's `backend` key)");
+  assert.match(overridden.reason, /overrides your default_backend/);
+  assert.equal(overridden.status, "available", "the note is advisory, not a block");
+
+  // An older daemon sends no source: the old label stays.
+  assert.equal(backendChoices(catalog())[0].label, "Repo default (local)");
+});

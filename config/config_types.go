@@ -277,6 +277,15 @@ type Config struct {
 	// destination. Global-only — af executes against these and sends credentials
 	// to them, so no repo layer can set or extend it. See HostConfig.
 	Hosts map[string]HostConfig `json:"hosts,omitempty" toml:"hosts,omitempty"`
+	// DefaultBackend is the backend a create runs on when it names none and the
+	// repo's checked-in config sets no `backend` (#5571 W10.6). Empty means
+	// local, exactly as before the key existed: it is explicit only, and no
+	// other key (hosts, default_host, sandbox.ssh) ever sets it. Admitted
+	// globally and in the personal per-project layer, never in-repo — the repo
+	// already chooses with `backend`, which outranks this. The value is checked
+	// where it is used (session.resolveBackendKind), and an unusable one fails
+	// the create rather than falling back to local.
+	DefaultBackend string `json:"default_backend,omitempty" toml:"default_backend,omitempty"`
 	// DefaultHost names the Hosts entry used when a session does not pick one.
 	// Empty means no default. Global-only, like Hosts.
 	DefaultHost string `json:"default_host,omitempty" toml:"default_host,omitempty"`
