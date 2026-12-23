@@ -1582,8 +1582,11 @@ body[data-project-color] [data-af-theme="dark"] {
   gap: var(--af-space-1);
 }
 /* Every state's word in one cell: the widest sets the width, always. */
-.af-voice-words { display: inline-grid; }
+.af-voice-words { display: inline-grid; justify-items: start; text-align: start; }
 .af-voice-words > span { grid-area: 1 / 1; }
+/* Only the Sessions view has a terminal to type into: never on Tasks or
+ * Config. (Without a selected session the button does not exist.) */
+.af-app:not(.af-view-sessions) .af-term-voice { display: none; }
 .af-voice-words > [data-current="false"] { visibility: hidden; }
 /* Pressed: fill and an inset outline, never a border or a weight change, which
  * would change the width. 600 matches the global unpressed button weight. */

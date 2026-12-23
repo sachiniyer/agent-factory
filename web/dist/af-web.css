@@ -1257,9 +1257,14 @@ body[data-project-color] [data-af-theme=dark] {
 }
 .af-voice-words {
   display: inline-grid;
+  justify-items: start;
+  text-align: start;
 }
 .af-voice-words > span {
   grid-area: 1 / 1;
+}
+.af-app:not(.af-view-sessions) .af-term-voice {
+  display: none;
 }
 .af-voice-words > [data-current=false] {
   visibility: hidden;

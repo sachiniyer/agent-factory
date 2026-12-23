@@ -198,3 +198,19 @@ for (const phone of [false, true]) {
     }
   });
 }
+
+// Only the Sessions view has a terminal: the app-bar button is not on Tasks or
+// Config, and comes back with the session.
+test("#8736 desktop: the voice button shows only in the Sessions view", async ({ browser, request }) => {
+  const { page, mic, done } = await setup(browser, request, "works", { phone: false, dark: false });
+  try {
+    for (const view of ["Tasks", "Config"]) {
+      await page.getByRole("tab", { name: view, exact: true }).click();
+      await expect(page.locator(".af-term-voice"), `hidden on ${view}`).toBeHidden();
+    }
+    await page.getByRole("tab", { name: "Sessions", exact: true }).click();
+    await expect(mic, "back with the session").toBeVisible();
+  } finally {
+    await done();
+  }
+});
