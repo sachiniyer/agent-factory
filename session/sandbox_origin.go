@@ -31,22 +31,34 @@ func (w *sandboxWorkspace) continueOriginBranch(timeout time.Duration) {
 	if branch == "" {
 		return
 	}
-	script := fmt.Sprintf(
-		"tip=$(git -C %[1]s rev-parse -q --verify %[2]s) || exit 0; "+
-			"git -C %[1]s merge-base --is-ancestor \"$tip\" refs/remotes/origin/HEAD; rc=$?; "+
-			"[ \"$rc\" -eq 1 ] || exit 0; "+
-			"mt=$(git -C %[1]s merge-tree --write-tree refs/remotes/origin/HEAD \"$tip\" 2>/dev/null) && "+
-			"[ \"${mt%%%%[!0-9a-f]*}\" = \"$(git -C %[1]s rev-parse 'refs/remotes/origin/HEAD^{tree}')\" ] && exit 0; "+
-			"git -C %[1]s branch -- %[3]s \"$tip\" && echo %[4]s",
-		shellQuote(w.WorkspacePath()), shellQuote("refs/remotes/origin/"+branch+"^{commit}"),
-		shellQuote(branch), originBranchContinuedMarker)
-	out, err := w.shell.Run(timeout, script, nil, true)
+	script := fmt.Sprintf("tip=$( %s ) && [ -n \"$tip\" ] && git -C %s branch -- %s \"$tip\" && echo %s",
+		originBranchToContinueScript("git -C "+shellQuote(w.WorkspacePath()), branch),
+		shellQuote(w.WorkspacePath()), shellQuote(branch), originBranchContinuedMarker)
+	out, err := w.shell.Run(timeout, script+"; exit 0", nil, true)
 	if err != nil {
 		log.WarningLog.Printf("sandbox provision: checking origin/%s to continue failed (the agent-server checks again): %s: %v",
 			branch, strings.TrimSpace(string(out)), err)
 		return
 	}
 	w.continuedOriginBranch = strings.Contains(string(out), originBranchContinuedMarker)
+}
+
+// originBranchToContinueScript is the W8.7 rule as one shell command, shared
+// by the clone path above and the workspace_seed adopt (sandbox_seed.go): it
+// prints the commit of origin/<branch> when that branch holds work
+// origin/HEAD does not contain, and nothing for an absent branch or a merged
+// leftover (already in origin/HEAD, or squash-merged so merging it would not
+// change origin/HEAD's tree). It runs in a subshell, so its exits never end
+// the caller's script, and it is safe under the adopt script's set -e. git is the invocation to use, e.g. "git -C <dir>".
+func originBranchToContinueScript(git, branch string) string {
+	return fmt.Sprintf("("+
+		"tip=$(%[1]s rev-parse -q --verify %[2]s) || exit 0; "+
+		"rc=0; %[1]s merge-base --is-ancestor \"$tip\" refs/remotes/origin/HEAD || rc=$?; "+
+		"[ \"$rc\" -eq 1 ] || exit 0; "+
+		"mt=$(%[1]s merge-tree --write-tree refs/remotes/origin/HEAD \"$tip\" 2>/dev/null) && "+
+		"[ \"${mt%%%%[!0-9a-f]*}\" = \"$(%[1]s rev-parse 'refs/remotes/origin/HEAD^{tree}')\" ] && exit 0; "+
+		"echo \"$tip\")",
+		git, shellQuote("refs/remotes/origin/"+branch+"^{commit}"))
 }
 
 // unreachableOriginHint names what a remote host cannot reach in the daemon

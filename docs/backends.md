@@ -2306,7 +2306,8 @@ of the session branch** — the durable workspace is the branch on GitHub
   the agent. The session resumes from the pushed branch state.
 
 **A session whose branch already exists on `origin`** (#5571 W8.7). On every
-backend, local included, a create continues a branch of the session's name that
+backend, local included, and also in a `provision_cmd` sandbox that adopts a
+`workspace_seed`, a create continues a branch of the session's name that
 already exists on `origin`, as long as it holds work that origin's default branch
 does not contain. af makes the session branch from it, so a later archive push
 is a fast-forward. Before this change it started a second branch of the same

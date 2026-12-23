@@ -654,7 +654,8 @@ func (w *sandboxWorkspace) workspaceSeedCheckVerdict(seed, out string) error {
 // strictly behind — but a local tip containing work origin does not is
 // refused, because deleting a commit the snapshot claims is the session's
 // would lose work af cannot see. On a fresh create the branch is created at
-// the default-branch head, and a leftover local branch of that name makes
+// the default-branch head (or origin's branch of that name with unmerged work,
+// #5571 W8.7), and a leftover local branch of that name makes
 // checkout fail loudly rather than attach to state from a different session.
 //
 // sessionRoot is the shell word sessionRootDir gives, as for the check.
@@ -912,12 +913,19 @@ if [ -z "$base" ]; then
   echo "the seed's origin has no default branch to create %s from" >&2
   exit 1
 fi
-# The fetched default tip may carry submodule state the seed's HEAD did not
+# #5571 W8.7: continue origin's branch of this name (originBranchToContinueScript),
+# only after an explicit fetch of it, never from a snapshot's stale tracking ref.
+if gitc fetch --no-recurse-submodules origin %s 2>/dev/null; then
+  ctip=$( %s ) || ctip=
+  if [ -n "$ctip" ]; then base=$ctip; echo %s; fi
+fi
+# The fetched tip may carry submodule state the seed's HEAD did not
 # — decline into the clone fallback before any checkout lands it.
 submod_why=$(rev_submod_why "$base") || true
 if [ -n "$submod_why" ]; then seed_decline "$submod_why"; fi
 gitc checkout -q -b %s "$base"`,
-		branch, b) + epilogue
+		branch, shellQuote("+refs/heads/"+branch+":refs/remotes/origin/"+branch),
+		originBranchToContinueScript("gitc", branch), originBranchContinuedMarker, b) + epilogue
 }
 
 // adoptWorkspaceSeed verifies the record's pre-seeded checkout on the
@@ -986,5 +994,7 @@ func (w *sandboxWorkspace) adoptWorkspaceSeed(cloneTimeout, shortTimeout time.Du
 	}
 	w.seedLeaseHeld = true
 	w.seedPath = seed
+	// The create arm continued origin's branch of this name (#5571 W8.7).
+	w.continuedOriginBranch = w.spec.RestoreBranch == "" && strings.Contains(string(out), originBranchContinuedMarker)
 	return nil
 }
