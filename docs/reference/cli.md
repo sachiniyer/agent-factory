@@ -2447,6 +2447,8 @@ A proposal is a folder of markdown docs that belongs to the project. The user an
 
 Commands that need a session use the calling af session, or --session <title>. The others follow the shared project contract: --repo names a project, otherwise the current directory's project is used.
 
+In a sandbox session, attach, detach, changes and checkpoint keep a working copy of the proposal in the session directory, outside the workspace, and send only changed docs to the daemon over the session's callback. checkpoint merges each doc with others' edits, and an edited doc in the working copy is never replaced. The other verbs need the daemon's machine.
+
 ```
 af proposal
 ```
@@ -2506,7 +2508,7 @@ af proposal add-doc <slug> <name> [flags]
 
 Attach this session to a proposal and print the rules
 
-Attach the session to an existing proposal and print the rules. A session holds one proposal at a time, so this detaches it from any other. With no slug, print the current proposal and the rules again. The session gets a Proposal tab when it has none, and "tab" names it.
+Attach the session to an existing proposal and print the rules. A session holds one proposal at a time, so this detaches it from any other. With no slug, print the current proposal and the rules again. The session gets a Proposal tab when it has none, and "tab" names it. In a sandbox session, "path" is the working copy in the session directory; a doc there that has uncheckpointed edits is kept, and "kept" lists it.
 
 ```
 af proposal attach [<slug>] [flags]
@@ -2548,7 +2550,7 @@ af proposal cat <slug> <doc>
 
 Print what others changed since this session's cursor, then move the cursor
 
-Print every edit to this session's proposal since its cursor that the session did not checkpoint itself — edits by the user, by other editors, and by other sessions — then move the cursor. An empty edits array means nobody else changed the proposal.
+Print every edit to this session's proposal since its cursor that the session did not checkpoint itself — edits by the user, by other editors, and by other sessions — then move the cursor. An empty edits array means nobody else changed the proposal. In a sandbox session the edits are also pulled into the working copy, except into a doc with uncheckpointed edits: "kept" lists those, and the next checkpoint merges them.
 
 ```
 af proposal changes [flags]
@@ -2573,7 +2575,7 @@ af proposal changes [flags]
 
 Commit this session's edits to its proposal and move its cursor
 
-Commit the uncommitted edits in this session's proposal as the session's own, so "af proposal changes" does not show them back to it. The cursor does not move past edits by others that changes has not shown yet; unseen counts them.
+Commit the uncommitted edits in this session's proposal as the session's own, so "af proposal changes" does not show them back to it. The cursor does not move past edits by others that changes has not shown yet; unseen counts them. In a sandbox session it sends each doc edited in the working copy, and "docs" says what happened to each: saved, merged, or not committed (conflict, removed, unresolved). A conflict leaves both versions in the doc between af's marker lines and exits non-zero.
 
 ```
 af proposal checkpoint [flags]

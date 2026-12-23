@@ -374,13 +374,14 @@ func wcCheckpoint() (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	req := daemon.CheckpointProposalRequest{WorkingCopy: true}
+	var docs []proposal.DocUpload
 	sent := map[string]string{}
 	for _, f := range wc.editedDocs() {
 		text, _ := wc.local(f)
-		req.Docs = append(req.Docs, proposal.DocUpload{Doc: f, Text: text, Base: wc.Bases[f]})
+		docs = append(docs, proposal.DocUpload{Doc: f, Text: text, Base: wc.Bases[f]})
 		sent[f] = text
 	}
+	req := daemon.CheckpointProposalRequest{WorkingCopy: true, Docs: docs}
 	if raw, err := json.Marshal(req); err != nil {
 		return nil, err
 	} else if len(raw) > proposalRequestLimit {

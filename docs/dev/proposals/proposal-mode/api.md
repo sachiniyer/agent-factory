@@ -73,12 +73,52 @@ An empty `edits` array means that nobody else changed the proposal.
   and no session, the error asks for `--repo`, because the current directory
   does not name a project on the remote host.
 - Unknown slug: the error lists the slugs that exist.
-- Off-box session (docker, ssh, sandbox): `start` and `attach` fail, because
+- Off-box session without a sandbox credential (docker, or any of them from
+  the web, the TUI or the operator's CLI): `start` and `attach` fail, because
   the agent cannot open the docs on the daemon host. The error asks for a
-  session with a local worktree. The daemon routes an off-box session's own af
-  will use to keep a working copy are open to its sandbox credential (see
-  [Sandbox credential](#sandbox-credential)); the CLI flow that uses them is
-  not built yet (future.md).
+  session with a local worktree. A sandbox session's own af keeps a working
+  copy instead; see [Sandbox sessions](#sandbox-sessions).
+
+### Sandbox sessions
+
+Inside a sandbox session, the session's own af (`<session dir>/af`, with
+`af-callback.env` next to it) runs `attach`, `detach`, `changes` and
+`checkpoint` against a working copy of the proposal, over the session's
+callback credential. The other verbs need the daemon's machine: `start`,
+`list`, `add-doc` and the rest are refused by the daemon.
+
+- **Where.** `<session dir>/proposal/<slug>/<doc>.md` holds the docs the agent
+  edits. `<session dir>/proposal/.af/` holds af's bookkeeping: a pristine copy
+  of each doc as last synced and `state.json` with the commit each was read at.
+  The session directory holds the workspace clone, so the working copy is next
+  to the repository, never in it, and the sandbox teardown removes it.
+- **attach** downloads every doc and prints the same reply as on the daemon's
+  machine, with `path` set to the working copy and `rules` worded for it (a
+  conflict, and "ask the user to add a doc"). Every download finishes before
+  anything is written, so a failed attach leaves no half copy. A repeated
+  attach never replaces a doc with uncheckpointed edits, and attach refuses to
+  replace a doc file af did not write. Attaching to another slug, and
+  `detach`, refuse while a doc has uncheckpointed edits.
+- **changes** prints the same `edits` as on the daemon's machine, then
+  downloads the docs they touched. A doc with uncheckpointed edits is left as
+  it is and listed in `kept`; the next checkpoint merges it. The docs to
+  download are recorded before downloading, so a failed download is retried by
+  the next `changes`.
+- **checkpoint** sends each doc that differs from its pristine copy, with its
+  base, and `working_copy: true` (also when nothing changed). The reply is the
+  local one plus `docs`, one `{doc, status, base}` per doc sent. `merged`
+  replaces the local file with the merged text. `conflict` writes both
+  versions into the local file between `<<<<<<< af: your edit` and
+  `>>>>>>> af: proposal at <commit>`, `removed` keeps the local file and stops
+  syncing it, and `unresolved` (af's markers are still there) changes nothing;
+  each of the three exits non-zero, naming the doc and what to do. A request
+  over the daemon's 16 MiB body limit is refused before it is sent. A failed
+  checkpoint changes no local file, and running it again is safe.
+- **An older daemon** answers the sandbox credential with `unauthorized` on
+  these routes; af says to upgrade af on the daemon's host. **An older af in
+  the sandbox** sends no `working_copy`, and the daemon tells it it is too old.
+- **Archive.** Edits not checkpointed live only in the sandbox. Archiving or
+  killing the session removes the session directory, and they go with it.
 
 ## HTTP (step 2)
 

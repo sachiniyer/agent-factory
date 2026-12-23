@@ -35,12 +35,15 @@ type guidanceCaps struct {
 	// loopback target (--port) is refused, as it is on a remote workspace.
 	WebHTTPSOnly bool
 	// HostStores: the session's af calls reach the daemon host's proposal
-	// store. A local worktree's agent calls af over the host's own
-	// socket; an agent in a remote workspace calls it with the scoped sandbox
-	// credential, which reaches only the five routes a working copy of the
-	// docs needs (#8654), and its af does not keep that copy yet. False drops
-	// the proposal verbs, and the proposal skill, from the guidance.
+	// store. A local worktree's agent calls af over the host's own socket.
+	// False drops the proposal verbs, and the proposal skill, from the
+	// guidance, unless ProposalCopy brings back the ones a sandbox has.
 	HostStores bool
+	// ProposalCopy: the session's own af keeps a working copy of its proposal
+	// in the sandbox (#8654), over the scoped sandbox credential, which
+	// reaches only attach, detach, changes and checkpoint. The agent is taught
+	// those, and not start or list.
+	ProposalCopy bool
 }
 
 // fullGuidanceCaps is what a local session with a callback is shown — the
@@ -87,7 +90,9 @@ func (i *Instance) guidanceCaps() guidanceCaps {
 		if slices.Contains(advertised, tabAPIFeature) {
 			caps.TabManagement = true
 		}
-		return guidanceCapsFor(callbackUnavailable, caps)
+		g := guidanceCapsFor(callbackUnavailable, caps)
+		g.ProposalCopy = g.Callback
+		return g
 	}
 	return guidanceCapsFor(callbackUnavailable, i.Capabilities())
 }
@@ -112,7 +117,23 @@ func (g guidanceCaps) String() string {
 		}
 		return "0"
 	}
-	return "cb" + b(g.Callback) + "sa" + b(g.SelfArchive) + "sh" + b(g.Shell) + "w" + b(g.Web) + "ws" + b(g.WebHTTPSOnly) + "vs" + b(g.VSCode) + "hs" + b(g.HostStores)
+	s := "cb" + b(g.Callback) + "sa" + b(g.SelfArchive) + "sh" + b(g.Shell) + "w" + b(g.Web) + "ws" + b(g.WebHTTPSOnly) + "vs" + b(g.VSCode) + "hs" + b(g.HostStores)
+	if g.ProposalCopy {
+		// Only when set, so every variant from before it keeps its key.
+		s += "pc1"
+	}
+	return s
+}
+
+// proposalsSection is the proposal guidance these capabilities admit, or "".
+func (g guidanceCaps) proposalsSection() string {
+	switch {
+	case g.HostStores:
+		return afUsageProposalsInside
+	case g.ProposalCopy:
+		return afUsageProposalsSandbox
+	}
+	return ""
 }
 
 // afSelfArchiveLine and afUsageOutroInsideNoSelfArchive are the two places the
@@ -134,11 +155,13 @@ func (g guidanceCaps) Reference() string {
 		out = strings.Replace(out, afUsageOutroInside, afUsageOutroInsideNoSelfArchive, 1)
 	}
 	if !g.HostStores {
-		// Each section is its own paragraph, so it goes with the blank line
+		// The section is its own paragraph, so it goes with the blank line
 		// that separates it from the next one.
-		for _, section := range []string{afUsageProposalsInside} {
-			out = strings.Replace(out, section+"\n\n", "", 1)
+		with := ""
+		if section := g.proposalsSection(); section != "" {
+			with = section + "\n\n"
 		}
+		out = strings.Replace(out, afUsageProposalsInside+"\n\n", with, 1)
 	}
 	if g.Shell && g.Web && g.VSCode {
 		return out

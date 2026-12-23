@@ -104,7 +104,8 @@ const afProposalSkillName = "proposal"
 // (#5571 W3.1). The one skill is the proposal entry point, so a session whose
 // credential cannot reach the proposal store gets none either.
 func pluginSkills(caps guidanceCaps) map[string]string {
-	if !caps.Callback || !caps.HostStores {
+	section := caps.proposalsSection()
+	if !caps.Callback || section == "" {
 		return nil
 	}
 	return map[string]string{
@@ -114,7 +115,7 @@ func pluginSkills(caps guidanceCaps) map[string]string {
 			"allowed-tools: Bash(af:*)\n" +
 			"---\n" +
 			"\n" +
-			afUsageProposalsInside + "\n",
+			section + "\n",
 	}
 }
 

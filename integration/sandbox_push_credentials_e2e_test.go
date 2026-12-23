@@ -23,6 +23,7 @@ import (
 	"github.com/sachiniyer/agent-factory/config"
 	"github.com/sachiniyer/agent-factory/daemon"
 	"github.com/sachiniyer/agent-factory/internal/testguard"
+	"github.com/sachiniyer/agent-factory/proposal"
 	"github.com/sachiniyer/agent-factory/session"
 )
 
@@ -206,6 +207,30 @@ func TestSandboxPushCredentialsE2E(t *testing.T) {
 	}
 	if log := host.exec(t, "cat /tmp/fakeghe.log"); !strings.Contains(log, "api authorized POST /api/v3/repos/owner/repo/pulls") {
 		t.Fatalf("the pull request was not created with the operator's token:\n%s", log)
+	}
+
+	// --- a proposal through the session's own af, over the same callback (#8654) ---
+	store, err := proposal.Open(config.RepoIDForPath(repoA))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Create("e2e", []string{"goals"}, proposal.Committer{Author: proposal.AuthorExternal}); err != nil {
+		t.Fatal(err)
+	}
+	afProposal := "set -a && . " + dirA + "/af-callback.env && set +a && cd " + wsA + " && " + dirA + "/af proposal "
+	copyDir := dirA + "/proposal/e2e"
+	if out := host.execOK(t, afProposal+"attach e2e"); !strings.Contains(out, `"path": "`+copyDir+`"`) {
+		t.Fatalf("attach in the sandbox did not print the working copy %s:\n%s", copyDir, out)
+	}
+	host.execOK(t, "printf 'written in the sandbox\\n' > "+copyDir+"/goals.md")
+	host.execOK(t, afProposal+"checkpoint")
+	var doc daemon.ReadProposalDocResponse
+	post("/v1/ReadProposalDoc", daemon.ReadProposalDocRequest{RepoID: config.RepoIDForPath(repoA), Slug: "e2e", Doc: "goals"}, &doc)
+	if doc.Text != "written in the sandbox\n" {
+		t.Fatalf("the sandbox's checkpoint did not reach the store: %q", doc.Text)
+	}
+	if st := host.execOK(t, "git -C "+wsA+" status --porcelain --ignored"); strings.Contains(st, "proposal") {
+		t.Fatalf("the working copy is inside the workspace:\n%s", st)
 	}
 
 	// --- a second session is never answered for the first's origin -----------------

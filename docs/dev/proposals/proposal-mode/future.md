@@ -25,18 +25,18 @@ For example, one session for each step in `goals.md`.
 
 ## Remote and sandboxed agents
 
-Docker, ssh and sandbox sessions cannot read the host disk. For now, `start`
-and `attach` refuse these sessions, because the rules tell the agent to edit
-files at a host path.
+Docker, ssh and sandbox sessions cannot read the host disk.
 
-- `cat` and `write` already give them access through the CLI.
+- `cat` and `write` give them access through the CLI.
 - The CLI runs over the daemon routes (step 2), so `--daemon-url` works too.
-- In progress (#8654): an off-box session's own af keeps a working copy of
-  its proposal in the sandbox, pulled by `changes` and merged into the store
-  by `checkpoint`. The store layout does not change. The daemon routes it uses
-  are open to the session's callback credential (api.md, "Sandbox
-  credential"); the CLI flow comes next, and the docs will point agents at it
-  once archive refuses to drop uncheckpointed edits.
+- Shipped (#8654): a sandbox session's own af keeps a working copy of its
+  proposal in the sandbox, pulled by `changes` and merged into the store by
+  `checkpoint` (api.md, "Sandbox sessions"). The store layout does not change.
+- Next: archive refuses, or names the docs, when the working copy holds edits
+  that were never checkpointed. Until then archiving the session drops them,
+  and the rules tell the agent to checkpoint after each round of edits.
+- Still refused from a sandbox: `start`, `list`, `add-doc` and `remove-doc`.
+  Each can follow with the same constraint pattern as the other routes.
 
 ## Read-only view in the TUI (shipped)
 
