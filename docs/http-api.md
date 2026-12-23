@@ -1039,7 +1039,9 @@ to the human. It is announced when it is raised, once:
 
 The notification carries the session's id, its title and the reason or the
 question's summary, cut to fit and with control characters removed, plus
-the badge count. Every push must show a notification, so a request answered
+the badge count: the sessions that need the user, by the app's rule (an
+attention request or an open question to the human, on a ready or working
+row). Every push must show a notification, so a request answered
 elsewhere cannot lower the badge on its own: it is corrected when the app is
 opened or becomes visible, and with the next notification.
 
