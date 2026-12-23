@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/sachiniyer/agent-factory/internal/afhome"
+	"github.com/sachiniyer/agent-factory/internal/ptrutil"
 	"github.com/sachiniyer/agent-factory/session/tmux"
 )
 
@@ -315,7 +316,7 @@ cp -Rp "$tmp/files/." "$store/"
 // WithMoveConversation is the destination row with conv pinned on its agent
 // tab, so the launch resumes it: only a carry proven installed is pinned.
 func WithMoveConversation(d InstanceData, conv AgentConversationData) InstanceData {
-	d.AgentConversation = cloneConversationData(&conv)
+	d.AgentConversation = ptrutil.Clone(&conv)
 	d.Tabs = moveTabs(d.Tabs, d.TmuxName, &conv) // "" for a sandbox row
 	return d
 }

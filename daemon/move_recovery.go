@@ -121,13 +121,6 @@ func (t *moveTracker) prune(moving map[string]bool) {
 	}
 }
 
-// idle reports whether no recovery goroutine is running (for tests).
-func (t *moveTracker) idle() bool {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	return len(t.recovering) == 0
-}
-
 // RecoverMoves settles every row left mid-move (#8656) from its record alone,
 // as the restart table on move.Phase says. It runs from the poll loop but does
 // the work off it: a recovery may run delete_cmd (bounded by the hook runtime's
@@ -178,20 +171,6 @@ func (m *Manager) RecoverMoves() {
 // errMoveRecoveryStoodDown is a recovery that stood down because the daemon
 // began stopping before its next durable effect.
 var errMoveRecoveryStoodDown = errors.New("the daemon is stopping")
-
-// stopContext is a context done when stop closes, so a reap's delete_cmd ends
-// with the daemon rather than outliving it or running out the stop's join.
-func stopContext(stop <-chan struct{}) (context.Context, context.CancelFunc) {
-	ctx, cancel := context.WithCancel(context.Background())
-	go func() {
-		select {
-		case <-stop:
-			cancel()
-		case <-ctx.Done():
-		}
-	}()
-	return ctx, cancel
-}
 
 func stopping(stop <-chan struct{}) bool {
 	select {
