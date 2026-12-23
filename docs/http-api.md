@@ -709,6 +709,22 @@ Any operation that needs the remote — attach, preview, send-prompt, tab ops,
 task or mail delivery, handoff, restore, archive — waits for a resumed row
 before proceeding; `kill` is the exception and never resumes first.
 
+### Setup running
+
+**`setup_running`** (object, omitted when nothing is running) — an off-box
+session's `post_worktree_commands` are still running in its sandbox (#5571
+W2.6): `{ "since": "<RFC 3339>", "output": ["<line>", …] }`. `since` is on
+the daemon's clock, derived from the elapsed time the host reports, so a host
+clock that disagrees does not skew it. `output` holds the last lines (at most
+five) of the running entry's output log, with recognised credentials redacted.
+The field is present from the moment the run is seen, including on the pending
+row of a create still waiting for its agent. While it is present, the agent's
+readiness budget waits for the run, as it does for a local session, for up to
+ten minutes. Like `resuming`, it is process-local: a row read off disk or after
+a daemon restart omits it. A sandbox credential never reads it, for any session
+including its own, and a bug report replaces each line with a marker. An entry
+that fails puts its note on `setup_hook_failed` (below).
+
 ### Pending kill
 
 A kill that af has recorded but not finished keeps its row, and the daemon
@@ -761,7 +777,12 @@ a session's non-blocking daemon-side setup did not fully run: a
 because the project config could not be resolved (a read that timed out
 (#7079) or a config the repo answered as invalid (#7084)), or because the
 durable run list for the post-worktree hooks could not be persisted before
-starting. For the `setup_commands` case, the note is produced once the setup
+starting, or — for an off-box session — a `post_worktree_commands` entry that
+failed in the sandbox: `post_worktree_commands entry "<command>" failed:
+<status> (full output: <log on the host>) — last output: <lines joined by
+" | ">`, with recognised credentials redacted. Once these notes fill about
+4 KiB, a further note keeps its entry, status and log path and drops the quoted
+output. For the `setup_commands` case, the note is produced once the setup
 pipeline is running: when the staging root is unusable, when a staging
 directory cannot be created, when a Docker payload transfer or
 worktree-overlay step fails, or when an entry fails, times out, cannot

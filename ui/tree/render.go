@@ -529,7 +529,22 @@ func (r *InstanceRenderer) Render(i *session.Instance, _ int, selected bool, has
 		unreachableRow = true
 		descS = descS.Foreground(archiveWarningColor)
 	}
-	if reason, restoreFailure, restoreWait, churnAt := i.IdleReasonDetailSnapshot(); !unreachableRow && !pausedRow && reason != session.IdleReasonNone {
+	setupRow := false
+	if setup := i.SetupRunningSnapshot(); setup != nil && !unreachableRow && !pausedRow {
+		// An off-box session's post_worktree_commands still running (#5571
+		// W2.6): it is why the agent may be slow to come up, so it leads like
+		// the pause does, and the running entry's last output line trails.
+		parts := []string{"setup running " + formatPaneChurnAge(setup.Since, r.now())}
+		if branch != "" {
+			parts = append(parts, branch)
+		}
+		if n := len(setup.Output); n > 0 {
+			parts = append(parts, setup.Output[n-1])
+		}
+		description = strings.Join(parts, idleDetailSeparator)
+		setupRow = true
+	}
+	if reason, restoreFailure, restoreWait, churnAt := i.IdleReasonDetailSnapshot(); !unreachableRow && !pausedRow && !setupRow && reason != session.IdleReasonNone {
 		detail := idleReasonDetail(reason, churnAt, r.now())
 		if reason == session.IdleReasonRestoreGaveUp && restoreFailure != nil {
 			detail = restoreFailure.Detail()
@@ -607,7 +622,7 @@ func (r *InstanceRenderer) Render(i *session.Instance, _ int, selected bool, has
 	// code subtracted 3 to reserve the ASCII "..." tail — now that the tail is
 	// a single cell, that over-reserved 2 cells and mis-truncated at narrow
 	// widths (#1772 review).
-	if !selected && !expanded && archiveWarning == "" && callbackWarning == "" && len(agentConfigSkipped) == 0 && !restoreFailed && !restoreWaiting && !unreachableRow && !pausedRow && !showKill {
+	if !selected && !expanded && archiveWarning == "" && callbackWarning == "" && len(agentConfigSkipped) == 0 && !restoreFailed && !restoreWaiting && !unreachableRow && !pausedRow && !setupRow && !showKill {
 		description = ""
 	}
 	branchWidth := runewidth.StringWidth(description)

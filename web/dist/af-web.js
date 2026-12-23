@@ -6614,6 +6614,15 @@ function pausedDetail(s, now = /* @__PURE__ */ new Date()) {
   const reason = p.reason?.trim() ?? "";
   return reason === "" ? `paused ${formatPaneChurnAge(since, now)} ago` : `paused ${formatPaneChurnAge(since, now)} ago \xB7 ${reason}`;
 }
+function setupRunningDetail(s, now = /* @__PURE__ */ new Date()) {
+  const since = s.setup_running?.since ? new Date(s.setup_running.since) : null;
+  if (!since || Number.isNaN(since.getTime())) {
+    return "";
+  }
+  const last = s.setup_running?.output?.at(-1) ?? "";
+  const lead = `setup running ${formatPaneChurnAge(since, now)}`;
+  return last === "" ? lead : `${lead} \xB7 ${last}`;
+}
 function isKillPending(s) {
   return s.user_killed === true && !hasInFlightOp(s);
 }
@@ -22258,7 +22267,9 @@ function sessionRow(s, selected, openSession, buildActions, previous) {
   const title = h("div", { class: "af-row-title" }, rowTitle(s));
   const killDetailText = killPendingDetail(s);
   const pauseDetailText = killDetailText === "" ? pausedDetail(s) : "";
-  const outageDetail = killDetailText || pauseDetailText || unreachableDetail(s);
+  const unreachableText = unreachableDetail(s);
+  const setupDetailText = killDetailText || pauseDetailText || unreachableText ? "" : setupRunningDetail(s);
+  const outageDetail = killDetailText || pauseDetailText || unreachableText || setupDetailText;
   const idleDetail = outageDetail === "" ? idleReasonDetail(s) : outageDetail;
   const branchParts = [];
   if ((selected || outageDetail !== "") && idleDetail) {
@@ -22269,6 +22280,9 @@ function sessionRow(s, selected, openSession, buildActions, previous) {
     } else if (pauseDetailText !== "" && s.paused?.since && !s.resuming) {
       idle.dataset.pausedSince = s.paused.since;
       idle.dataset.pausedReason = s.paused.reason ?? "";
+    } else if (setupDetailText !== "" && s.setup_running?.since) {
+      idle.dataset.setupSince = s.setup_running.since;
+      idle.dataset.setupOutput = s.setup_running.output?.at(-1) ?? "";
     } else if (outageDetail !== "" && s.unreachable) {
       idle.dataset.unreachableSince = s.unreachable.since ?? "";
       idle.dataset.unreachableError = s.unreachable.error ?? "";
@@ -22363,6 +22377,10 @@ function refreshIdleReasonAges(root2, now = /* @__PURE__ */ new Date()) {
     if (detail !== "") {
       idle.textContent = detail;
     }
+  }
+  for (const idle of root2.querySelectorAll(".af-idle-reason[data-setup-since]")) {
+    const output = idle.dataset.setupOutput ? [idle.dataset.setupOutput] : [];
+    repaintIdleDetail(idle, setupRunningDetail({ setup_running: { since: idle.dataset.setupSince, output } }, now));
   }
   for (const idle of root2.querySelectorAll(".af-idle-reason[data-unreachable-since]")) {
     const detail = unreachableDetail(

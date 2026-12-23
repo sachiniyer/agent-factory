@@ -56,6 +56,7 @@ import {
   isRestoringLiveSession,
   idleReasonDetail,
   pausedDetail,
+  setupRunningDetail,
   killPendingDetail,
   unreachableDetail,
   isLimitReached,
@@ -3948,10 +3949,13 @@ export function sessionRow(
   // TUI keeps it for the same reason (#5571 W1.3). The pause detail sits in
   // the same slot (#5571 W11): a suspended row's stillness is its story.
   // A pending kill outranks both (#8381): the session is going away whichever
-  // way the sandbox is.
+  // way the sandbox is. An off-box setup still running (#5571 W2.6) takes the
+  // slot last: it is why the agent may be slow to come up.
   const killDetailText = killPendingDetail(s);
   const pauseDetailText = killDetailText === "" ? pausedDetail(s) : "";
-  const outageDetail = killDetailText || pauseDetailText || unreachableDetail(s);
+  const unreachableText = unreachableDetail(s);
+  const setupDetailText = killDetailText || pauseDetailText || unreachableText ? "" : setupRunningDetail(s);
+  const outageDetail = killDetailText || pauseDetailText || unreachableText || setupDetailText;
   const idleDetail = outageDetail === "" ? idleReasonDetail(s) : outageDetail;
   const branchParts: Array<Node | string> = [];
   if ((selected || outageDetail !== "") && idleDetail) {
@@ -3964,6 +3968,10 @@ export function sessionRow(
       // Repaint hook: refreshIdleReasonAges re-ages the pause like the outage.
       idle.dataset.pausedSince = s.paused.since;
       idle.dataset.pausedReason = s.paused.reason ?? "";
+    } else if (setupDetailText !== "" && s.setup_running?.since) {
+      // Repaint hook: refreshIdleReasonAges re-ages the running setup.
+      idle.dataset.setupSince = s.setup_running.since;
+      idle.dataset.setupOutput = s.setup_running.output?.at(-1) ?? "";
     } else if (outageDetail !== "" && s.unreachable) {
       // Repaint hook: refreshIdleReasonAges re-ages the outage without a
       // session event, exactly like the pane-churn arm below.
@@ -4087,6 +4095,10 @@ export function refreshIdleReasonAges(root: ParentNode, now: Date = new Date()):
     if (detail !== "") {
       idle.textContent = detail;
     }
+  }
+  for (const idle of root.querySelectorAll<HTMLElement>(".af-idle-reason[data-setup-since]")) {
+    const output = idle.dataset.setupOutput ? [idle.dataset.setupOutput] : [];
+    repaintIdleDetail(idle, setupRunningDetail({ setup_running: { since: idle.dataset.setupSince, output } } as SessionData, now));
   }
   for (const idle of root.querySelectorAll<HTMLElement>(".af-idle-reason[data-unreachable-since]")) {
     const detail = unreachableDetail(
