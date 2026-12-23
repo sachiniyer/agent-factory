@@ -71,9 +71,10 @@ func (i *Instance) refuseReplacingUnsavedWork() error {
 	if i.forceSandboxReplacement.Load() {
 		return nil
 	}
+	b := i.currentBackend()
 	i.mu.RLock()
 	var p *sandboxProvisioner
-	switch be := i.backend.(type) {
+	switch be := b.(type) {
 	case *sandboxBackend:
 		p = be.provisioner
 	case *sshBackend:
