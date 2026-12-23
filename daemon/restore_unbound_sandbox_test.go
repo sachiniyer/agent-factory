@@ -9,10 +9,12 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/sachiniyer/agent-factory/agentproto"
 	"github.com/sachiniyer/agent-factory/config"
 	"github.com/sachiniyer/agent-factory/internal/runtimetoken"
 	"github.com/sachiniyer/agent-factory/session"
@@ -223,4 +225,122 @@ func TestRestoreOfAnUnboundRowWhoseAgentDiedTakesTheRecoveryNotTheHeal(t *testin
 	assert.Equal(t, session.LiveLost, inst.GetLiveness(), "a dead agent must not be left marked Running")
 	assert.Zero(t, reaps.Load())
 	assert.Contains(t, host.requested(), "/v1/agent/archive", "the preserve-first recovery ran")
+}
+
+// autoReattachClock pins nowFunc so a test can step over the owed-reconnect
+// backoff.
+func autoReattachClock(t *testing.T) func(time.Duration) {
+	t.Helper()
+	clock := &atomic.Int64{}
+	clock.Store(time.Now().UnixNano())
+	prev := nowFunc
+	nowFunc = func() time.Time { return time.Unix(0, clock.Load()) }
+	t.Cleanup(func() { nowFunc = prev })
+	return func(d time.Duration) { clock.Add(int64(d)) }
+}
+
+func (h *returningHost) dials() int {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return len(h.killAtDial)
+}
+
+// sweepOnce runs one status-sweep pass over the owed reconnects and waits for
+// the attempts it started.
+func sweepOnce(m *Manager) {
+	m.sweepHostWakes()
+	m.backgroundMutationWG.Wait()
+}
+
+func TestUnboundSandboxRowIsReattachedAutomaticallyWhenItsHostReturns(t *testing.T) {
+	// #5571 W1.6 follow-up: on master nothing ever dialed this row again after the
+	// startup reattach failed, so it came back only through a manual restore or a
+	// daemon restart. The owed-reconnect sweep now retries the same reattach, with
+	// backoff, and never provisions, reaps or launches anything.
+	advance := autoReattachClock(t)
+	manager, repoID, repoPath := newStatusTestManager(t)
+	host := newReturningHost(t)
+	inst, reaps := reloadUnboundSandboxRow(t, manager, repoID, repoPath, "auto-back", "", host)
+	inst.SetUnreachable(errors.New("ssh: connect to host sandbox-host port 22: Connection timed out"))
+	_, events := manager.events.subscribe()
+
+	// Daemon start, host down: the startup reattach fails and the row is owed.
+	manager.reattachRestoredRuntimes()
+	manager.reattachRuns.wg.Wait()
+	manager.backgroundMutationWG.Wait()
+	require.Equal(t, 1, host.dials(), "the startup reattach dialed once")
+	require.True(t, inst.SandboxRuntimeUnbound())
+
+	sweepOnce(manager)
+	assert.Equal(t, 1, host.dials(), "the retry waits for its backoff")
+
+	advance(hostWakeBackoffBase + time.Second)
+	sweepOnce(manager)
+	assert.Equal(t, 2, host.dials(), "the sweep retried the reattach")
+	assert.True(t, inst.SandboxRuntimeUnbound(), "a host still down leaves the row as it was")
+	assert.False(t, inst.Started())
+	assert.Equal(t, session.LiveLost, inst.GetLiveness())
+
+	// The host returns: the next due sweep binds the workspace the row recorded.
+	host.up.Store(true)
+	advance(hostWakeBackoffCap)
+	sweepOnce(manager)
+	assert.Equal(t, 3, host.dials())
+	assert.False(t, inst.SandboxRuntimeUnbound(), "the row is bound to its agent-server again")
+	assert.True(t, inst.Started())
+	assert.NotEqual(t, session.LiveLost, inst.GetLiveness())
+	assert.Nil(t, inst.UnreachableSnapshot(), "the answered reattach retires the outage note")
+	assert.Zero(t, reaps.Load(), "the automatic recovery reaped the workspace")
+	for _, p := range host.requested() {
+		assert.False(t, strings.Contains(p, "provision") || strings.Contains(p, "launch"),
+			"a reattach sends no provision or launch, got %s", p)
+	}
+
+	// Clients see the session return without a refresh: the recovered row is published.
+	published := false
+	for !published {
+		select {
+		case ev := <-events:
+			var data session.InstanceData
+			if ev.Type != agentproto.EventSessionUpdated || json.Unmarshal(ev.Data, &data) != nil || data.Title != "auto-back" {
+				continue
+			}
+			published = data.Liveness != session.LiveLost && data.Unreachable == nil
+		case <-time.After(3 * time.Second):
+			t.Fatal("the recovered row was never published")
+		}
+	}
+
+	// The obligation is settled: nothing dials a bound row again.
+	advance(time.Hour)
+	sweepOnce(manager)
+	assert.Equal(t, 3, host.dials())
+}
+
+func TestOwedSandboxReattachIsDroppedOnceARestoreBoundTheRow(t *testing.T) {
+	advance := autoReattachClock(t)
+	manager, repoID, repoPath := newStatusTestManager(t)
+	host := newReturningHost(t)
+	inst, reaps := reloadUnboundSandboxRow(t, manager, repoID, repoPath, "restored-first", "", host)
+
+	manager.reattachRestoredRuntimes()
+	manager.reattachRuns.wg.Wait()
+	manager.backgroundMutationWG.Wait()
+	require.Equal(t, 1, host.dials())
+
+	host.up.Store(true)
+	_, _, err := manager.RestoreSession(RestoreSessionRequest{Title: "restored-first", RepoID: repoID})
+	require.NoError(t, err)
+	require.Equal(t, 2, host.dials())
+	require.False(t, inst.SandboxRuntimeUnbound())
+
+	advance(hostWakeBackoffBase + time.Second)
+	sweepOnce(manager)
+	assert.Equal(t, 2, host.dials(), "the sweep re-dialed a row the restore had already bound")
+	assert.Zero(t, reaps.Load())
+	manager.mu.Lock()
+	st := manager.hostWakes[stableSessionKey(repoID, inst)]
+	manager.mu.Unlock()
+	require.NotNil(t, st)
+	assert.False(t, st.reconnectOwed, "the settled row is no longer owed")
 }
