@@ -1,5 +1,7 @@
 package session
 
+import "github.com/sachiniyer/agent-factory/internal/ptrutil"
+
 // CarryRequiredError is ValidateAccountSwapRequiringCarry's refusal: the swap's
 // own plan would start the replacement on a fresh conversation, which
 // require_carry refuses ("refuses a move when the conversation cannot be
@@ -51,4 +53,35 @@ func requiredCarryRefusal(requireCarry, committed bool, carry *conversationCarry
 		fallback = carryNothingAppliesReason
 	}
 	return &CarryRequiredError{Reason: fallback}
+}
+
+// AccountSwapOrigin is the identity and conversation a require_carry swap
+// left (AccountSwapData.RequireCarry): the selection to restore, as
+// RestoreAccountSelectionUnderResumeFence takes it, and the source
+// conversation the session resumes there by exact id.
+type AccountSwapOrigin struct {
+	Account      string                `json:"account,omitempty"`
+	AccountAgent string                `json:"account_agent,omitempty"`
+	Auto         bool                  `json:"auto,omitempty"`
+	Conversation AgentConversationData `json:"conversation"`
+}
+
+// RevertRequiredCarry returns a committed require_carry swap to its origin
+// (#6776): the old account in its old selection mode, the pending swap and its
+// launch plan retired, and the source conversation back on the agent tab, so
+// the next ordinary launch resumes the session's own conversation on the
+// account it came from. It reports false, and changes nothing, when no
+// pending swap recorded require_carry. The caller holds the limit-resume
+// fence and persists the result before launching anything.
+func (i *Instance) RevertRequiredCarry() (bool, error) {
+	i.mu.RLock()
+	var origin *AccountSwapOrigin
+	if i.pendingAccountSwap != nil {
+		origin = ptrutil.Clone(i.pendingAccountSwap.RequireCarry)
+	}
+	i.mu.RUnlock()
+	if origin == nil {
+		return false, nil
+	}
+	return true, i.RestoreAccountSelectionUnderResumeFence(origin.Account, origin.AccountAgent, origin.Auto, origin.Conversation, nil)
 }

@@ -692,6 +692,10 @@ func (i *Instance) carryOrReplan(plan *accountSwapLaunchPlan) (string, error) {
 		return "", nil
 	}
 	reason := carryFailureReason(copyErr)
+	if plan.requireCarry {
+		return reason, fmt.Errorf("account swap for %q could not carry %s conversation %s into account %q: %w",
+			i.Title, plan.carry.agent, plan.carry.id, plan.account, &CarryRequiredError{Reason: reason})
+	}
 	log.WarningLog.Printf("account swap for %q could not carry %s conversation %s into account %q, so the replacement starts a fresh conversation: %v",
 		i.Title, plan.carry.agent, plan.carry.id, plan.account, copyErr)
 	if err := i.validateAccountSwapPlan(plan.account, plan.agent, plan.crossAgent, plan.manual, plan.consumePin, true, reason, false); err != nil {
@@ -721,6 +725,9 @@ func (i *Instance) ensureAccountSwapConversationCarried(plan *accountSwapLaunchP
 	}
 	if strings.TrimSpace(reason) == "" {
 		reason = "the carried conversation could not be resumed"
+	}
+	if plan.requireCarry {
+		return nil, &CarryRequiredError{Reason: reason}
 	}
 	if err := i.demotePendingAccountSwapCarry(plan.account, reason); err != nil {
 		return nil, err
@@ -842,19 +849,26 @@ const abandonedCarryReason = "the replacement stopped before it was confirmed wo
 // replacement that never became ready is left inert, and every retry would
 // otherwise re-plan the same resume — so a second launch starts fresh and says
 // why. A carry that never launched (a restart between checkpoint and launch)
-// is kept.
+// is kept. A swap made under require_carry never starts fresh: it is refused
+// with a *CarryRequiredError, and the caller returns the session to its origin
+// (RevertRequiredCarry).
 func (i *Instance) AbandonCarriedConversationAfterFailedLaunch(account string) error {
 	i.mu.RLock()
 	pending := i.pendingAccountSwap
 	abandon := pending != nil && pending.To == account &&
 		pending.CarriedConversationID != "" && pending.CarriedLaunchStarted
 	var id string
+	required := false
 	if abandon {
 		id = pending.CarriedConversationID
+		required = pending.RequireCarry != nil
 	}
 	i.mu.RUnlock()
 	if !abandon {
 		return nil
+	}
+	if required {
+		return &CarryRequiredError{Reason: abandonedCarryReason}
 	}
 	log.WarningLog.Printf("account swap for %q launched carried conversation %s under account %q and must launch again; starting a fresh conversation instead",
 		i.Title, id, account)
