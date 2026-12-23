@@ -2265,10 +2265,14 @@ does not contain. af makes the session branch from it, so a later archive push
 is a fast-forward. Before this change it started a second branch of the same
 name from the default branch, and the push was rejected. `af sessions create`
 then prints a note naming the branch, and the session row carries
-`continued_origin_branch`. If the default branch already contains the existing
-branch (a merged leftover), the session starts from the default branch as
-before. af never deletes or rewrites a branch on your remote: kill removes only
-the local branch af created.
+`continued_origin_branch`. A merged leftover starts from the default branch as
+before: one the default branch already contains, or one squash-merged so that
+merging it would change nothing. On a local create af also confirms with
+`git ls-remote` that origin still has the branch at the commit your checkout
+remembers. `git fetch` does not prune, so a branch deleted on origin is not
+continued from its stale tracking ref, and af leaves that ref alone. af never
+deletes or rewrites a branch on your remote: kill removes only the local
+branch af created.
 
 The `ssh`/`sandbox` `af sessions archive` default instead **preserves the
 workspace on its host** (W8.5): the agent stops and the session directory is kept

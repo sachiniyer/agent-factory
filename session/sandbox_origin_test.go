@@ -1,6 +1,7 @@
 package session
 
 import (
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -18,16 +19,26 @@ func TestContinueOriginBranch(t *testing.T) {
 	origin := t.TempDir()
 	gitIn(t, origin, "init", "-q", "-b", "main")
 	gitIn(t, origin, "commit", "-q", "--allow-empty", "-m", "base")
+	commit := func(name string) {
+		require.NoError(t, os.WriteFile(filepath.Join(origin, name), []byte(name), 0o644))
+		gitIn(t, origin, "add", name)
+		gitIn(t, origin, "commit", "-q", "-m", name)
+	}
 	gitIn(t, origin, "checkout", "-q", "-b", "af/open")
-	gitIn(t, origin, "commit", "-q", "--allow-empty", "-m", "open work")
+	commit("open.txt")
 	open := gitIn(t, origin, "rev-parse", "HEAD")
+	gitIn(t, origin, "checkout", "-q", "-b", "af/squashed", "main")
+	commit("squashed.txt")
 	gitIn(t, origin, "checkout", "-q", "main")
 	gitIn(t, origin, "branch", "af/merged", "main")
+	gitIn(t, origin, "merge", "-q", "--squash", "af/squashed")
+	gitIn(t, origin, "commit", "-q", "-m", "squash")
+	commit("later.txt")
 
 	for _, tc := range []struct {
 		branch    string
 		continued bool
-	}{{"af/open", true}, {"af/merged", false}, {"af/absent", false}} {
+	}{{"af/open", true}, {"af/merged", false}, {"af/squashed", false}, {"af/absent", false}} {
 		t.Run(tc.branch, func(t *testing.T) {
 			sessionDir := t.TempDir()
 			gitIn(t, sessionDir, "clone", "-q", origin, "workspace")

@@ -375,11 +375,18 @@ func (g *GitWorktree) setupFromExistingBranch() error {
 // only as a remote-tracking ref; starting a new branch of the same name beside
 // it made a later archive push a non-fast-forward.
 //
-// A branch origin's default branch already contains is a merged leftover, not
-// work to continue: it returns "" and the session starts from the default
-// branch as before. So does any probe that fails, which mutates nothing beyond
-// what the create did before this rule existed. The ref is fully qualified so
-// git's DWIM cannot resolve the name to something else.
+// A merged leftover is not work to continue: it returns "" and the session
+// starts from the default branch as before. Merged means the default branch
+// contains the tip, or — for a squash merge, whose tip is never an ancestor —
+// merging the tip into it would leave its tree unchanged. A merge-tree
+// conflict or error (git before 2.38) counts as work, and the create's note
+// tells the user. Any other probe that fails keeps today's base, which mutates
+// nothing beyond what the create did before this rule existed. The ref is
+// fully qualified so git's DWIM cannot resolve the name to something else.
+//
+// `git fetch` does not prune, so a tracking ref can outlive a branch deleted on
+// origin: before continuing, ls-remote must confirm origin still holds the
+// branch at the same commit. The user's refs are never pruned.
 func (g *GitWorktree) originBranchToContinue(originHead string) string {
 	out, err := g.runGitLocalCommand(g.repoPath, "rev-parse", "--verify", "--quiet",
 		"refs/remotes/origin/"+g.branchName+"^{commit}")
@@ -387,15 +394,39 @@ func (g *GitWorktree) originBranchToContinue(originHead string) string {
 		return ""
 	}
 	tip := strings.TrimSpace(out)
-	if originHead == "" {
-		return tip
+	if originHead != "" {
+		_, err = g.runGitLocalCommand(g.repoPath, "merge-base", "--is-ancestor", tip, originHead)
+		var exitErr *exec.ExitError
+		if err == nil || errors.Is(err, context.DeadlineExceeded) || !errors.As(err, &exitErr) || exitErr.ExitCode() != 1 {
+			return ""
+		}
+		if g.squashMerged(originHead, tip) {
+			return ""
+		}
 	}
-	_, err = g.runGitLocalCommand(g.repoPath, "merge-base", "--is-ancestor", tip, originHead)
-	var exitErr *exec.ExitError
-	if err != nil && !errors.Is(err, context.DeadlineExceeded) && errors.As(err, &exitErr) && exitErr.ExitCode() == 1 {
-		return tip
+	remote, err := g.runGitNetworkCommand(g.repoPath, "ls-remote", "--exit-code", "origin", "refs/heads/"+g.branchName)
+	if err != nil {
+		return ""
 	}
-	return ""
+	if fields := strings.Fields(remote); len(fields) == 0 || fields[0] != tip {
+		return ""
+	}
+	return tip
+}
+
+// squashMerged reports whether merging tip into originHead would leave
+// originHead's tree unchanged — the branch's changes are already there.
+func (g *GitWorktree) squashMerged(originHead, tip string) bool {
+	merged, err := g.runGitLocalCommand(g.repoPath, "merge-tree", "--write-tree", originHead, tip)
+	if err != nil {
+		return false
+	}
+	head, err := g.runGitLocalCommand(g.repoPath, "rev-parse", originHead+"^{tree}")
+	if err != nil {
+		return false
+	}
+	lines := strings.Fields(merged)
+	return len(lines) > 0 && lines[0] == strings.TrimSpace(head)
 }
 
 // ContinuedOriginBranch reports whether Setup made the session branch from an

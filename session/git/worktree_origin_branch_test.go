@@ -38,7 +38,7 @@ func TestSetup_ContinuesBranchThatExistsOnlyOnOrigin(t *testing.T) {
 	pusher := filepath.Join(root, "pusher")
 	runGit(t, root, "clone", "-q", bare, pusher)
 	runGit(t, pusher, "checkout", "-q", "-b", branch)
-	runGit(t, pusher, "commit", "--allow-empty", "-m", "earlier work")
+	commitFile(t, pusher, "earlier.txt", "earlier work")
 	runGit(t, pusher, "push", "-q", "origin", branch)
 	earlier := branchTip(t, pusher, "HEAD")
 
@@ -101,7 +101,7 @@ func TestSetup_MergedOriginBranchStartsFromOriginHead(t *testing.T) {
 	runGit(t, root, "clone", "-q", bare, pusher)
 	defaultBranch := strings.TrimSpace(runGitOut(t, pusher, "rev-parse", "--abbrev-ref", "HEAD"))
 	runGit(t, pusher, "checkout", "-q", "-b", branch)
-	runGit(t, pusher, "commit", "--allow-empty", "-m", "merged work")
+	commitFile(t, pusher, "merged.txt", "merged work")
 	runGit(t, pusher, "push", "-q", "origin", branch)
 	runGit(t, pusher, "checkout", "-q", defaultBranch)
 	runGit(t, pusher, "merge", "-q", "--ff-only", branch)
@@ -113,4 +113,64 @@ func TestSetup_MergedOriginBranchStartsFromOriginHead(t *testing.T) {
 	assert.Equal(t, mainTip, branchTip(t, gw.GetWorktreePath(), "HEAD"),
 		"a merged origin/%s must not become the base", branch)
 	assert.False(t, gw.ContinuedOriginBranch())
+}
+
+// originBranchFixture is a bare origin, a daemon checkout cloned from it, the
+// session's GitWorktree in that checkout, and a second clone ("pusher") that
+// has put <branch> with one file change on origin and fetched into checkout.
+func originBranchFixture(t *testing.T, title string) (gw *GitWorktree, bare, checkout, pusher, branch, defaultBranch string) {
+	t.Helper()
+	sandboxHome(t)
+	root := testguard.CanonicalTempDir(t)
+	source := createGitRepo(t)
+	runGit(t, source, "commit", "--allow-empty", "-m", "init")
+	bare = filepath.Join(root, "origin.git")
+	runGit(t, root, "clone", "-q", "--bare", source, bare)
+	checkout = filepath.Join(root, "checkout")
+	runGit(t, root, "clone", "-q", bare, checkout)
+	gw, _, err := NewGitWorktree(checkout, title, branchPrefixForTest(t))
+	require.NoError(t, err)
+	branch = gw.GetBranchName()
+	pusher = filepath.Join(root, "pusher")
+	runGit(t, root, "clone", "-q", bare, pusher)
+	defaultBranch = strings.TrimSpace(runGitOut(t, pusher, "rev-parse", "--abbrev-ref", "HEAD"))
+	runGit(t, pusher, "checkout", "-q", "-b", branch)
+	commitFile(t, pusher, "feature.txt", "feature")
+	runGit(t, pusher, "push", "-q", "origin", branch)
+	runGit(t, pusher, "checkout", "-q", defaultBranch)
+	return gw, bare, checkout, pusher, branch, defaultBranch
+}
+
+// TestSetup_SquashMergedOriginBranchStartsFromOriginHead: a squash-merged
+// branch's tip is never an ancestor of the default branch, but merging it
+// would change nothing — it is a leftover, not work to continue.
+func TestSetup_SquashMergedOriginBranchStartsFromOriginHead(t *testing.T) {
+	gw, _, _, pusher, branch, defaultBranch := originBranchFixture(t, "squashed")
+	runGit(t, pusher, "merge", "-q", "--squash", branch)
+	runGit(t, pusher, "commit", "-q", "-m", "squash")
+	commitFile(t, pusher, "later.txt", "later on main")
+	runGit(t, pusher, "push", "-q", "origin", defaultBranch)
+	mainTip := branchTip(t, pusher, "HEAD")
+
+	require.NoError(t, gw.Setup())
+	assert.Equal(t, mainTip, branchTip(t, gw.GetWorktreePath(), "HEAD"),
+		"a squash-merged origin/%s must not become the base", branch)
+	assert.False(t, gw.ContinuedOriginBranch())
+}
+
+// TestSetup_OriginBranchDeletedOnOriginStartsFromOriginHead: fetch does not
+// prune, so the daemon checkout's tracking ref outlives a branch deleted on
+// origin. ls-remote must confirm it before the session continues it, and the
+// user's stale ref is left alone.
+func TestSetup_OriginBranchDeletedOnOriginStartsFromOriginHead(t *testing.T) {
+	gw, _, checkout, pusher, branch, _ := originBranchFixture(t, "deleted")
+	runGit(t, checkout, "fetch", "-q", "origin")
+	runGit(t, pusher, "push", "-q", "origin", "--delete", branch)
+	head := branchTip(t, checkout, "origin/HEAD")
+
+	require.NoError(t, gw.Setup())
+	assert.Equal(t, head, branchTip(t, gw.GetWorktreePath(), "HEAD"),
+		"a branch deleted on origin must not be continued from its stale tracking ref")
+	assert.False(t, gw.ContinuedOriginBranch())
+	branchTip(t, checkout, "refs/remotes/origin/"+branch) // still there: never pruned
 }

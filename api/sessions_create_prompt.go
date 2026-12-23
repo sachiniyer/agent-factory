@@ -7,10 +7,6 @@ import (
 	"github.com/sachiniyer/agent-factory/session"
 )
 
-// reportCreatedSession keeps creation and prompt observation distinct. The
-// sender already records its verdict on the returned row, but its error-only
-// startup wrapper accepts unverified sends. A created runtime is not evidence
-// that --prompt started work (#4200). Never retry an ambiguous submission here.
 // continuedOriginBranchNote is the create's notice that the session continues
 // an existing origin branch rather than starting from the default branch.
 func continuedOriginBranchNote(branch string) string {
@@ -18,6 +14,10 @@ func continuedOriginBranchNote(branch string) string {
 		"this session continues that work rather than starting from the default branch.", branch)
 }
 
+// reportCreatedSession keeps creation and prompt observation distinct. The
+// sender already records its verdict on the returned row, but its error-only
+// startup wrapper accepts unverified sends. A created runtime is not evidence
+// that --prompt started work (#4200). Never retry an ambiguous submission here.
 func reportCreatedSession(data *session.InstanceData, prompt string) error {
 	// A new session with an old name could otherwise start from old work
 	// without anyone noticing (#5571 W8.7). The JSON row carries the same fact
