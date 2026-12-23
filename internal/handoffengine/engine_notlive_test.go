@@ -39,14 +39,17 @@ func TestTickArchivedFleetWritesOnlyLiveRows(t *testing.T) {
 
 	now := testNow
 	e.deps.Now = func() time.Time { return now }
-	for tick := range 4 { // the first sighting plus three heartbeats
+	for tick := range 4 { // the first sighting plus three heartbeats, which report but do not log
 		before := len(d.rows)
 		if _, err := e.Tick(sessions); err != nil {
 			t.Fatalf("tick %d: %v", tick, err)
 		}
 		written := d.rows[before:]
-		if len(written) == 0 {
+		if tick == 0 && len(written) == 0 {
 			t.Fatalf("tick %d: live sessions were not announced", tick)
+		}
+		if tick > 0 && len(written) != 0 {
+			t.Fatalf("tick %d: an unchanged verdict was logged again: %+v", tick, written)
 		}
 		for _, row := range written {
 			if row.SessionKey != live.Key && row.SessionKey != obs.Key {
