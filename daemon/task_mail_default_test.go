@@ -1,0 +1,131 @@
+package daemon
+
+// The mail default's two facts about the receiving session (#8235 review on
+// PR #8685): it can read its mail — a local session, or one off this machine
+// holding a live callback af recorded — and the agent it runs, with
+// program_overrides applied, is one the pump can wake. Each is pinned for an
+// existing target and a missing one, and an explicit mail choice to a session
+// that cannot read is refused at run time and at write time.
+
+import (
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/sachiniyer/agent-factory/config"
+	"github.com/sachiniyer/agent-factory/session"
+	"github.com/sachiniyer/agent-factory/task"
+)
+
+// offBox moves a fixture session off this machine. ref is the callback ref af
+// recorded for its runtime ("" records none, as docker and launch_cmd hooks
+// do); registered says whether the daemon's credential registry still holds
+// it; endpoint whether the callback endpoint is up.
+func (f *mailFixture) offBox(t *testing.T, inst *session.Instance, ref string, registered, endpoint bool) {
+	t.Helper()
+	inst.SetBackend(remoteTypeBackend{&session.FakeBackend{}})
+	orig := instancePushPlacement
+	instancePushPlacement = func(i *session.Instance) (session.PushPlacement, bool) {
+		if i == inst {
+			return session.PushPlacement{FreeFormSandbox: true, CallbackRef: ref}, ref != ""
+		}
+		return orig(i)
+	}
+	t.Cleanup(func() { instancePushPlacement = orig })
+	if registered {
+		f.mgr.sandboxTokens.setRefForTest(inst.ID, ref)
+	}
+	if endpoint {
+		f.mgr.setSandboxEndpointSocket("/af-home/sandbox-callback.sock")
+		t.Cleanup(func() { f.mgr.setSandboxEndpointSocket("") })
+	}
+}
+
+func TestTaskMailUnreadable_OffBoxNeedsALiveRecordedCallback(t *testing.T) {
+	for _, tc := range []struct {
+		name                 string
+		ref                  string
+		registered, endpoint bool
+		readable             bool
+	}{
+		{"sandbox with a live callback", "ref-1", true, true, true},
+		{"sandbox with no callback recorded (docker, launch_cmd hook, refused mint)", "", false, true, false},
+		{"sandbox whose callback the daemon no longer holds", "ref-1", false, true, false},
+		{"sandbox whose callback endpoint is down", "ref-1", true, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			useRealDeliveryDefault(t)
+			f := newMailFixture(t)
+			assert.Empty(t, f.mgr.taskMailUnreadable(f.me), "a local session reads through the daemon's socket")
+			f.offBox(t, f.me, tc.ref, tc.registered, tc.endpoint)
+			why := f.mgr.taskMailUnreadable(f.me)
+			assert.Equal(t, tc.readable, why == "", why)
+
+			want := task.DeliverPrompt
+			if tc.readable {
+				want = task.DeliverMail
+			}
+			assert.Equal(t, want, f.mgr.resolveTaskDelivery(f.repoA, f.repoPath, f.mailReq("me", "p"), true))
+		})
+	}
+}
+
+// TestResolveTaskDelivery_OverrideDecidesTheAgent: the agent is the one the
+// launch command really starts. An override that turns claude into gemini is
+// typed into, for an existing target and a missing one; an override that
+// keeps codex codex is still mailed.
+func TestResolveTaskDelivery_OverrideDecidesTheAgent(t *testing.T) {
+	useRealDeliveryDefault(t)
+	f := newMailFixture(t) // "me" runs claude
+	f.mkAgentSession(t, "on-codex", "codex")
+	cfg := config.DefaultConfig()
+	cfg.ProgramOverrides = map[string]string{"claude": "gemini", "codex": "codex --full-auto"}
+	require.NoError(t, config.SaveConfig(cfg))
+
+	req := func(title, program string) DeliverPromptRequest {
+		r := f.mailReq(title, "p")
+		r.Deliver, r.Program = "", program
+		return r
+	}
+	assert.Equal(t, task.DeliverPrompt, f.mgr.resolveTaskDelivery(f.repoA, f.repoPath, req("me", ""), true),
+		"a claude session whose relaunch would start gemini is not mailed")
+	assert.Equal(t, task.DeliverPrompt, f.mgr.resolveTaskDelivery(f.repoA, f.repoPath, req("new-lane", "claude"), false),
+		"a missing target created through the override runs gemini")
+	assert.Equal(t, task.DeliverMail, f.mgr.resolveTaskDelivery(f.repoA, f.repoPath, req("on-codex", ""), true))
+	assert.Equal(t, task.DeliverMail, f.mgr.resolveTaskDelivery(f.repoA, f.repoPath, req("new-lane", "codex"), false))
+}
+
+// TestResolveTaskDelivery_MissingOffBoxTargetIsTyped: a create that would land
+// on a host cannot be known to get a callback before it exists, so it is
+// typed into, never mailed on a guess.
+func TestResolveTaskDelivery_MissingOffBoxTargetIsTyped(t *testing.T) {
+	useRealDeliveryDefault(t)
+	f := newMailFixture(t)
+	r := f.mailReq("new-lane", "p")
+	r.Deliver, r.Program = "", "claude"
+	assert.Equal(t, task.DeliverMail, f.mgr.resolveTaskDelivery(f.repoA, f.repoPath, r, false), "a local create is mailed")
+	r.Host = "build-box"
+	assert.Equal(t, task.DeliverPrompt, f.mgr.resolveTaskDelivery(f.repoA, f.repoPath, r, false))
+}
+
+// An explicit mail choice to a session that cannot read it is refused with
+// the reason: at run time nothing is stored and the run fails visibly, and a
+// task write naming such a target is refused before it is stored.
+func TestExplicitTaskMailToAnUnreadableTargetIsRefused(t *testing.T) {
+	f := newMailFixture(t)
+	f.offBox(t, f.me, "", false, true)
+
+	_, _, _, _, err := f.mgr.deliverPromptWithOutcome(f.mailReq("me", "p"))
+	require.Error(t, err)
+	assert.True(t, isTaskMailRefusal(err), "the refusal carries its wire lead: %v", err)
+	assert.Contains(t, err.Error(), "cannot read af mail")
+	assert.Empty(t, f.mailTo(t, f.repoA, "me"))
+
+	write := task.Task{ID: "w1", Enabled: true, TargetSession: "me", RepoID: f.repoA, Deliver: task.DeliverMail}
+	err = f.mgr.validateEnabledTaskTarget(write)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "cannot read af mail")
+	write.Deliver = task.DeliverPrompt
+	assert.NoError(t, f.mgr.validateEnabledTaskTarget(write), "prompt needs no callback")
+}

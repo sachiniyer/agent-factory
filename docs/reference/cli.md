@@ -4190,7 +4190,7 @@ Add a new task bound to the current project.
 
 A task is bound to exactly one project, and every run's worktree is created inside it. The binding comes from --repo when given, otherwise from the current directory's git repository (a linked worktree resolves to its main repository). The resolved project is echoed back as `project_path` so the binding is visible at creation rather than inferred later.
 
-With --target-session, each run reaches that session as af mail by default when it runs claude or codex: the prompt is stored from task:<id>, and the session is told to run af mail check once it is idle. A run to any other target is typed into it. --deliver prompt or --deliver mail fixes the mode; tasks added before this default follow it too unless they chose one.
+With --target-session, each run reaches that session as af mail by default when it runs claude or codex (after program_overrides) on this machine or with a live af callback: the prompt is stored from task:<id>, and the session is told to run af mail check once it is idle. A run to any other target is typed into it. --deliver prompt or --deliver mail fixes the mode; tasks added before this default follow it too unless they chose one.
 
 Outside a git repository, --repo is required — the binding is never guessed. A current directory that resolves to a clone inside af's own home is refused as a stray checkout (#1891); pass --repo to name the intended project.
 
@@ -4205,7 +4205,7 @@ af tasks add [flags]
 | Flag | Type | Description |
 |------|------|-------------|
 | `--cron` | `string` | Cron expression (exactly one of --cron / --watch-cmd) |
-| `--deliver` | `string` | How each run reaches --target-session: mail (stores the prompt as af mail from task:<id>; the session is told to run af mail check once it is idle) or prompt (types the prompt into the session). Omitted, each run is mailed when the target runs claude or codex and typed into any other target. mail requires --target-session |
+| `--deliver` | `string` | How each run reaches --target-session: mail (stores the prompt as af mail from task:<id>; the session is told to run af mail check once it is idle) or prompt (types the prompt into the session). Omitted, each run is mailed when the target runs claude or codex on this machine or with a live af callback, and typed into any other target. mail requires --target-session |
 | `--host` | `string` | Place each session this task creates on a host from your global `hosts` list, over ssh (see `af sessions backends`); empty uses the repo's backend. A name that is not in the list is refused |
 | `--max-concurrent-runs` | `int` | Cap how many sessions this watch task may have in flight at once; excess events are queued in order instead of spawning runs, subject to the durable queue's retention limits (0 = unlimited; --watch-cmd tasks without --target-session only) (default `0`) |
 | `--name` | `string` | Task name (required) |

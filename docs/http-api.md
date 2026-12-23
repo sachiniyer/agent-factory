@@ -1022,8 +1022,10 @@ A task's `deliver` field is `"mail"`, `"prompt"`, or absent (empty) for the defa
 it on the task in `AddTask`, or on `update` in `UpdateTask`, where `""` returns a task to
 the default. The store keeps each value as sent, refuses an unknown mode, and refuses
 `"mail"` on a task without a `target_session` that can receive mail. The default resolves
-at each run: mail when the target runs claude or codex, can own a mailbox and the prompt
-fits the 64 KiB body limit, and a typed prompt otherwise. A mailed run stores its prompt
+at each run: mail when the target's launch command (with `program_overrides`) runs claude
+or codex, the session is on the daemon's machine or holds a live af callback, it can own a
+mailbox and the prompt fits the 64 KiB body limit, and a typed prompt otherwise. An
+explicit `"mail"` to an existing target that cannot call back is refused. A mailed run stores its prompt
 as mail from `task:<id>` to the target session and records `last_run_status: "mailed"`;
 see [Delivering as mail](tasks.md#delivering-as-mail) for the full list of targets, the
 wake and the needs-you flag.

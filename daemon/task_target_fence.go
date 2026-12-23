@@ -116,7 +116,13 @@ func (m *Manager) validateEnabledTaskTarget(t task.Task) error {
 		return fmt.Errorf("cannot enable task %q: target session %q is archived; restore it or choose a different target", t.ID, target)
 	case !loaded:
 		return fmt.Errorf("cannot enable task %q: could not determine whether target session %q can receive prompts; it is recorded on disk but unavailable in the daemon — repair or remove that session, or choose a different target; nothing was changed", t.ID, target)
-	default:
-		return nil
 	}
+	// An explicit mail choice to a session that cannot call this daemon would
+	// record "mailed" on every run while nothing reads it (#8235).
+	if t.DeliversMail() {
+		if why := m.taskMailUnreadable(instance); why != "" {
+			return fmt.Errorf("task %q sets deliver=mail, but target session %q cannot read af mail: %s; use --deliver prompt; nothing was changed", t.ID, target, why)
+		}
+	}
+	return nil
 }

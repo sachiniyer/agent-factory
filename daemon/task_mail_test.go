@@ -198,7 +198,7 @@ func TestResolveTaskDelivery_PerTarget(t *testing.T) {
 		{"explicit mail to gemini", req("on-gemini", "mail", "", "p"), true, task.DeliverMail},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			assert.Equal(t, tc.want, f.mgr.resolveTaskDelivery(f.repoA, tc.req, tc.exists))
+			assert.Equal(t, tc.want, f.mgr.resolveTaskDelivery(f.repoA, f.repoPath, tc.req, tc.exists))
 		})
 	}
 }

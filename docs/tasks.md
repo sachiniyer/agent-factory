@@ -284,15 +284,19 @@ af tasks add --name "Nightly review" --cron "0 2 * * *" --target-session captain
   --prompt "Review yesterday's merged PRs and file issues for regressions"
 ```
 
-**Mail is the default for a target af can wake.** A task with no `deliver` set —
-including every task written before the field existed — resolves at each run:
+**Mail is the default for a target that can read it and be woken.** A task with no
+`deliver` set — including every task written before the field existed — resolves at each
+run. The agent is the one the session's launch command really starts, with
+`program_overrides` applied: an override that points `claude` at another agent counts as
+that agent, and a session whose running agent and relaunch command disagree is typed into.
 
 | Target | What the run does |
 |---|---|
-| A session running claude or codex | Mailed, then woken as below |
+| A session on this machine running claude or codex | Mailed, then woken as below |
+| A session on another machine (ssh, sandbox, hook, docker) running claude or codex | Mailed only while it holds a live af callback af recorded for it, so its agent can run `af mail check`. Otherwise — docker and `launch_cmd` hook sessions, which get no callback, and a sandbox whose callback was refused or has lapsed — typed into |
 | A session running gemini, aider, amp, opencode or devin | Typed into, as before. af cannot prove these composers empty (gemini's empty composer reads as a draft; the others have no captured composer), so the wake line could never be typed and the mail would wait for the 30-minute flag |
 | A session running any other program (a custom command) | Typed into |
-| A missing target | Auto-created; mailed if the agent it is created with is claude or codex, otherwise created with the prompt as before |
+| A missing target | Auto-created. Mailed only when it is created on this machine and its launch command starts claude or codex; otherwise created with the prompt, as before. A create on another machine is typed into because af cannot know it will get a callback until it exists |
 | A title that cannot own a mailbox (`human`, a group, a `task:` address) | Typed into |
 | A rendered prompt over af mail's 64 KiB body limit | Typed into |
 | Lost, Dead, Archived or being deleted | Refused exactly as prompt mode refuses it, and counted toward `target-lost` |
@@ -300,7 +304,9 @@ including every task written before the field existed — resolves at each run:
 
 `--deliver mail` or `--deliver prompt` fixes the mode for every run instead. An explicit
 `mail` works for any agent: a target that cannot be woken keeps the mail and is flagged
-after 30 minutes, as below.
+after 30 minutes, as below. An explicit `mail` to a session that cannot call back is
+refused with the reason: `tasks add` and `tasks update` refuse it when the target exists,
+and a run refuses to store it (`errored: task mail not stored … cannot read af mail`).
 
 - **Nothing is typed into a busy session.** The mail is stored whatever the target is
   doing — working, attached in a TUI, or parked at a usage limit — and the run records
@@ -339,7 +345,7 @@ after 30 minutes, as below.
 - A watch burst stores one message per line, and one nudge covers the batch.
 - Only task mail wakes or flags a session. Ordinary `af mail send` traffic between agents
   behaves exactly as before.
-- **Off-box sessions** (hook, docker) take the same guarded send and the same composer
+- **Off-box sessions** with a live callback take the same guarded send and the same composer
   check, which reads the pane through the session's agent-server. When that read fails or
   cannot prove the composer empty, nothing is typed, the mail stays stored, and the
   session is flagged after 30 minutes.

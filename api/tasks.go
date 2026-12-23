@@ -142,7 +142,8 @@ var tasksAddCmd = &cobra.Command{
 		"repository). The resolved project is echoed back as `project_path` so the " +
 		"binding is visible at creation rather than inferred later.\n\n" +
 		"With --target-session, each run reaches that session as af mail by default " +
-		"when it runs claude or codex: the prompt is stored from task:<id>, and the " +
+		"when it runs claude or codex (after program_overrides) on this machine or " +
+		"with a live af callback: the prompt is stored from task:<id>, and the " +
 		"session is told to run af mail check once it is idle. A run to any other " +
 		"target is typed into it. --deliver prompt or --deliver mail fixes the mode; " +
 		"tasks added before this default follow it too unless they chose one.\n\n" +

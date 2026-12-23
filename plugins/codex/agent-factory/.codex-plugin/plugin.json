@@ -1,6 +1,6 @@
 {
   "name": "agent-factory",
-  "version": "3.39.173794600+sha256.0a5be528346eef71",
+  "version": "3.39.3414244519+sha256.cb813ca749d4b7aa",
   "description": "Run and schedule AI coding agents in isolated git worktrees with the Agent Factory (af) CLI",
   "author": {
     "name": "Agent Factory",

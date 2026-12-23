@@ -18,14 +18,19 @@ consult the relevant notes below when preparing the announcement.
   too.
 - Every other target keeps having the prompt typed into it, as before. That
   covers gemini, aider, amp, opencode and devin, whose composers af cannot
-  prove empty, custom programs, titles that cannot own a mailbox, and prompts
-  over af mail's 64 KiB limit. Tasks without a target are unchanged. The full
+  prove empty (judged by the command `program_overrides` really launches),
+  custom programs, sessions on another machine without a live af callback
+  (docker, `launch_cmd` hooks, a refused or lapsed callback), titles that
+  cannot own a mailbox, and prompts over af mail's 64 KiB limit. Tasks without a target are unchanged. The full
   table is in [Delivering as mail](../tasks.md#delivering-as-mail).
 - **Upgrade effect:** a task that should keep typing needs
   `af tasks update <id> --deliver prompt`. An explicit `prompt` is now stored
   as `prompt` rather than as no choice, and `af` refuses to send it to a daemon
   older than this release, which would store it as no choice. Restart the
   daemon after upgrading (`af daemon restart`).
+- **From the previous release:** that release stored `--deliver prompt` as no
+  choice. If you passed it there, set `--deliver prompt` again after upgrading
+  to keep the task typing.
 
 ## Account-scoped sessions accept a closed set of unattended-mode flags (#8382)
 

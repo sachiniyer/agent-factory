@@ -16,7 +16,6 @@ import (
 	"github.com/sachiniyer/agent-factory/log"
 	"github.com/sachiniyer/agent-factory/mail"
 	"github.com/sachiniyer/agent-factory/session"
-	"github.com/sachiniyer/agent-factory/session/tmux"
 	"github.com/sachiniyer/agent-factory/task"
 )
 
@@ -31,11 +30,18 @@ const TaskStatusMailed = "mailed"
 const taskMailRefusedLead = "task mail not stored"
 
 // resolveTaskDelivery settles a task run's mode under the per-target lock
-// (task.ResolveDelivery): the stored choice, or — with none — mail only when
-// the target's agent is one the pump can wake. The agent is the live target's,
-// or for a missing target the one its auto-create would launch. Anything
-// unknown resolves to prompt, the path that needs no wake.
-func (m *Manager) resolveTaskDelivery(repoID string, req DeliverPromptRequest, exists bool) string {
+// (task.ResolveDelivery). The stored choice wins. With none, a run is mailed
+// only when af knows the session that will receive it can both read its mail
+// and be woken: it can call this daemon (taskMailUnreadable), and the agent it
+// runs — the launch command with program_overrides applied — is one the pump
+// can wake. Anything unknown resolves to prompt, the path that needs neither.
+//
+// A missing target is decided before its create, not after: deciding on the
+// created session would mean creating it with no prompt and typing later, and
+// a crash in between would leave a session that never got its run. A create
+// that lands off this machine cannot be known to get a callback before it
+// exists, so it is typed into.
+func (m *Manager) resolveTaskDelivery(repoID, workspace string, req DeliverPromptRequest, exists bool) string {
 	if req.Deliver != "" {
 		return task.CanonicalDeliver(req.Deliver)
 	}
@@ -44,17 +50,70 @@ func (m *Manager) resolveTaskDelivery(repoID string, req DeliverPromptRequest, e
 		m.mu.Lock()
 		inst := m.instances[daemonInstanceKey(repoID, req.Title)]
 		m.mu.Unlock()
-		if inst != nil {
-			agent = inst.CurrentAgentName()
+		if inst == nil || m.taskMailUnreadable(inst) != "" {
+			return task.DeliverPrompt
+		}
+		// The running agent, and the one a relaunch would start: both must
+		// agree, so an override changed since launch is never guessed at.
+		agent = inst.CurrentAgentName()
+		if launchAgent(inst.Path, inst.Program) != agent {
+			agent = ""
 		}
 	} else {
+		kind, err := createBackendKind(CreateSessionRequest{Host: req.Host}, workspace)
+		if err != nil || kind != session.BackendLocal {
+			return task.DeliverPrompt
+		}
 		program := req.Program
 		if strings.TrimSpace(program) == "" {
 			program, _ = defaultProgramFor(m.Config().DefaultProgram, req.RepoPath)
 		}
-		agent = tmux.DetectAgentFromCommand(program)
+		agent = launchAgent(req.RepoPath, program)
 	}
 	return resolveDefaultDelivery("", req.Title, agent, len(req.Prompt))
+}
+
+// launchAgent is the agent program launches in path's project once
+// program_overrides is applied, or "" when the command is not a provable
+// agent invocation. The inspection read records no config-load marker, so a
+// per-run decision leaves no trace; a launch re-reads strictly.
+func launchAgent(path, program string) string {
+	program = trimProgramEnumIfBare(program)
+	if program == "" {
+		return ""
+	}
+	return session.HandoffEffectiveAgentsForPathInspection(path, []string{program})[program]
+}
+
+// taskMailUnreadable says why inst's agent cannot run af mail check against
+// this daemon, or "" when it can. A local session reaches the daemon's socket.
+// A session off this machine can only through the callback af recorded for
+// it, so it needs a recorded callback ref the daemon still holds, and a live
+// callback endpoint; docker and launch_cmd hook sessions record none.
+func (m *Manager) taskMailUnreadable(inst *session.Instance) string {
+	if inst.Capabilities().Workspace != session.WorkspaceRemote {
+		return ""
+	}
+	if why := inst.CallbackUnavailable(); why != "" {
+		return "it runs off this machine with no af callback (" + why + ")"
+	}
+	placement, ok := instancePushPlacement(inst)
+	if !ok || placement.CallbackRef == "" {
+		return "it runs off this machine and af recorded no callback for it"
+	}
+	if m.sandboxTokens.refFor(inst.ID) != placement.CallbackRef {
+		return "its af callback is not registered with this daemon"
+	}
+	if why := m.callbackUnavailableReason(); why != "" {
+		return "the daemon's callback endpoint is down (" + why + ")"
+	}
+	return ""
+}
+
+// taskMailUnreadableError is the refusal an explicit mail delivery gets for a
+// target that cannot read it.
+func taskMailUnreadableError(title, why string) error {
+	return notAttempted(fmt.Errorf("%s: target session %q cannot read af mail: %s; use --deliver prompt for this task", taskMailRefusedLead, title, why))
 }
 
 // resolveDefaultDelivery is task.ResolveDelivery, a var so the daemon's older
@@ -97,6 +156,14 @@ func (m *Manager) deliverTaskMail(repoID string, req DeliverPromptRequest, exist
 			return createdTaskStatus(created), created, err
 		default:
 			return "", session.InstanceData{}, fmt.Errorf("failed to auto-create target session %q: %w", req.Title, err)
+		}
+	}
+	m.mu.Lock()
+	inst := m.instances[daemonInstanceKey(repoID, req.Title)]
+	m.mu.Unlock()
+	if inst != nil {
+		if why := m.taskMailUnreadable(inst); why != "" {
+			return "", created, taskMailUnreadableError(req.Title, why)
 		}
 	}
 	if err := m.storeTaskMail(repoID, req); err != nil {
