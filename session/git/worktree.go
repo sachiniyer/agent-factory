@@ -278,10 +278,7 @@ type GitWorktree struct {
 	// in right after the worktree is placed and before hooks run. Empty means
 	// no overlay — the common case.
 	setupOverlayDir string
-	// beforeHooks, when set, runs once the worktree is placed and before the
-	// setup overlay and post-worktree hooks: a moved session's work is laid
-	// over and verified there before anything else writes the tree (#8656).
-	beforeHooks func(worktreePath string) error
+	beforeHooks     func(worktreePath string) error // see SetBeforeHooks (#8656)
 	// setupOverlayErr records a payload copy failure. It is surfaced on the
 	// session row rather than propagated: an overlay failure, like the hook
 	// failure that produced the payload, must not block the worktree create.
