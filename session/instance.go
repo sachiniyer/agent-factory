@@ -785,7 +785,8 @@ type Instance struct {
 	// survive; see appendPendingMetadataTabsLocked for why they are staged (#3062).
 	pendingMetadataTabs []TabData
 
-	attention *Attention
+	attention            *Attention
+	attentionUnpersisted bool // see AttentionUnpersisted (attention.go); guarded by mu
 	// dialogHoldFlagged: see DialogHoldFlagged (dialog_hold.go). Persisted.
 	dialogHoldFlagged string
 

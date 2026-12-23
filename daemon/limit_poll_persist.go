@@ -57,7 +57,10 @@ func (m *Manager) persistPollChangeWithIdleEvidence(
 	// A liveness change is durable too, unless it is a plain running↔ready
 	// flip statusOnlyFlip admits: that is decided under the locks below,
 	// against the re-read projection (#6976).
-	otherDurable := resetChanged || evidenceChanged || settlementCheckpoint || conversationNeedsWrite(instance) || obsChanged || wallChanged
+	// A flip can also advance or clear the attention request, which is
+	// durable and not re-derived after a restart.
+	attentionChanged := instance.AttentionUnpersisted()
+	otherDurable := resetChanged || evidenceChanged || settlementCheckpoint || conversationNeedsWrite(instance) || obsChanged || wallChanged || attentionChanged
 	publishChanged := livenessChanged || otherDurable || projectionChanged
 	if !publishChanged {
 		return
@@ -112,6 +115,7 @@ func (m *Manager) persistPollChangeWithIdleEvidence(
 		if err == nil {
 			instance.MarkAccountLimitObservationsPersisted(data.AccountLimitObservations)
 			instance.MarkLimitWallPersisted(data.LastLimitWall)
+			instance.MarkAttentionPersisted(data.Attention)
 		}
 	} else {
 		rowLock.Unlock()

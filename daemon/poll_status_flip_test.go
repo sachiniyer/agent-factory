@@ -148,3 +148,61 @@ func TestStatusOnlyFlipCoversEveryPendingField(t *testing.T) {
 	}
 	require.GreaterOrEqual(t, checked, 15, "anti-vacuous: the pending fields were found")
 }
+
+func storedAttention(t *testing.T, repoID, title string) *session.Attention {
+	t.Helper()
+	raw, err := config.LoadRepoInstances(repoID)
+	require.NoError(t, err)
+	var rows []session.InstanceData
+	require.NoError(t, json.Unmarshal(raw, &rows))
+	for _, r := range rows {
+		if r.Title == title {
+			return r.Attention
+		}
+	}
+	t.Fatalf("row %q not stored", title)
+	return nil
+}
+
+// TestPollFlipThatMovesAttentionIsWritten (#8756 review, P2): a running↔ready
+// flip advances an open attention request (it records the idle spell) or
+// clears it (work after a long enough idle spell answered it). The request is
+// not re-derived from the pane after a restart, so such a flip is written:
+// the stored row must hold what memory holds.
+func TestPollFlipThatMovesAttentionIsWritten(t *testing.T) {
+	t.Run("a Ready edge advances the request", func(t *testing.T) {
+		manager, repoID, repoPath := newStatusTestManager(t)
+		inst := flipTestRows(t, manager, repoID, repoPath, 1)[0]
+		inst.SetStatusForTest(session.Running)
+		inst.ReconcileAttention(&session.Attention{Reason: "which branch?", SetAt: time.Now().UTC()})
+		require.NoError(t, persistInstanceData(repoID, inst.ToInstanceData()))
+		require.False(t, storedAttention(t, repoID, inst.Title).SeenIdle, "anti-vacuous")
+
+		pollFlip(manager, repoID, inst, session.Ready)
+		stored := storedAttention(t, repoID, inst.Title)
+		require.NotNil(t, stored)
+		require.True(t, stored.SeenIdle, "the idle spell the flip recorded was not written")
+		require.False(t, inst.AttentionUnpersisted())
+	})
+	t.Run("a Running edge clears the answered request", func(t *testing.T) {
+		manager, repoID, repoPath := newStatusTestManager(t)
+		inst := flipTestRows(t, manager, repoID, repoPath, 1)[0]
+		// Seen idle with no IdleSince: a record that predates the field, which
+		// counts as idle long enough, so the next Running edge answers it.
+		inst.ReconcileAttention(&session.Attention{Reason: "which branch?", SetAt: time.Now().UTC(), SeenIdle: true})
+		require.NoError(t, persistInstanceData(repoID, inst.ToInstanceData()))
+		require.NotNil(t, storedAttention(t, repoID, inst.Title), "anti-vacuous")
+
+		pollFlip(manager, repoID, inst, session.Running)
+		require.False(t, inst.HasAttention(), "anti-vacuous: the flip answered the request in memory")
+		require.Nil(t, storedAttention(t, repoID, inst.Title), "the answered request is still open on disk")
+	})
+	t.Run("with no request a flip still costs no write", func(t *testing.T) {
+		manager, repoID, repoPath := newStatusTestManager(t)
+		inst := flipTestRows(t, manager, repoID, repoPath, 1)[0]
+		writes := countRowWrites(t)
+		pollFlip(manager, repoID, inst, session.Running)
+		pollFlip(manager, repoID, inst, session.Ready)
+		require.Zero(t, writes.Load())
+	})
+}
