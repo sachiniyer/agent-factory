@@ -203,6 +203,9 @@ var settableKeySpecs = map[string]settableKeySpec{
 	"default_host": {kind: cfgString, validate: func(_, v string) error {
 		return validateOptionalHostName(v)
 	}},
+	"default_backend": {kind: cfgString, validate: func(_, v string) error {
+		return ValidateDefaultBackend(v)
+	}},
 	"session_env_passthrough": {structured: true},
 	"sandbox_agent_config":    {structured: true},
 	// The operator's off-box injection set (#8236): names is a POSIX-name list

@@ -200,6 +200,9 @@ Settable keys:
   sandbox.push_credentials   true | false  (let sessions on the sandbox.ssh target push and run gh as you; global-only)
   hosts                      compact JSON object of host name to {host,user,port,identity_file,workspace_root,host_key_verification,use_ssh_config,push_credentials} (global-only)
   default_host               name of the listed host used when a session does not pick one (global-only)
+  default_backend            local | docker | ssh | sandbox | hook, or "" for local: where a session runs when
+                             the create names no backend and the repo sets no backend. Explicit only; an
+                             unusable value fails the create. Tasks never follow it. Also per project (--project).
 
 Legacy CLI aliases listen_addr, preview_listen_addr, editor_origin_ports,
 require_token, require_loopback_token, allow_unauthenticated_network,
@@ -217,7 +220,7 @@ With --project <id-or-path> the value is written to a registered project's
 machine-local config instead of the global file, as a personal override that
 beats the checked-in in-repo value on this machine and is never committed. Only
 the preference keys the manifest admits per project are accepted there
-(default_program, program_overrides, program_overrides.<agent>, default_accounts, default_accounts.<agent>, branch_prefix, on_archive_command, limit_account_candidates, account_handoff, account_handoff.<leaf>, hook_credentials, hook_credentials.agent, hook_credentials.push, hook_credentials.push_token_file, hook_credentials.push_token_command); a global-only key
+(default_program, program_overrides, program_overrides.<agent>, default_accounts, default_accounts.<agent>, branch_prefix, on_archive_command, default_backend, limit_account_candidates, account_handoff, account_handoff.<leaf>, hook_credentials, hook_credentials.agent, hook_credentials.push, hook_credentials.push_token_file, hook_credentials.push_token_command); a global-only key
 is rejected with the location it actually belongs to. One caveat: a
 per-project branch_prefix is accepted and stored but ignored for now — the
 global prefix applies to every project until #4539 lands the real feature.

@@ -26,6 +26,16 @@ import (
 
 // CreateSession asks the daemon to create, start, and persist a session.
 func (c *Client) CreateSession(req daemon.CreateSessionRequest) (*session.InstanceData, error) {
+	resp, err := c.CreateSessionWithResponse(req)
+	if resp == nil {
+		return nil, err
+	}
+	return &resp.Instance, err
+}
+
+// CreateSessionWithResponse is CreateSession returning the whole response, for
+// the caller that reports its BackendNote (#5571 W10.6).
+func (c *Client) CreateSessionWithResponse(req daemon.CreateSessionRequest) (*daemon.CreateSessionResponse, error) {
 	var resp daemon.CreateSessionResponse
 	err := c.call("CreateSession", req, &resp)
 	// call() classifies a committed outcome generically; keep the payload on
@@ -34,7 +44,7 @@ func (c *Client) CreateSession(req daemon.CreateSessionRequest) (*session.Instan
 	if err != nil && !IsMutationCommitted(err) {
 		return nil, err
 	}
-	return &resp.Instance, err
+	return &resp, err
 }
 
 // KillSession asks the daemon to kill a session and remove it from storage.

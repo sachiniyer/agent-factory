@@ -13,16 +13,13 @@ import (
 // What a stop does to the headless agent-server's workspace (#5571 W8.6). Split
 // out of agentserver_headless.go for the file-length limit.
 
-// shutdownWorkspace is what a SIGTERM does to the workspace. An ordinary server
-// kills it. A server that adopted a preserved workspace (#5571 W8.6) never does:
-// the work in it belongs to the archive, so every stop of that server — a failed
-// adoption, an aborted restore, a rollback — stops the agent and tabs and leaves
-// the tree where it is. An explicit Kill RPC (the user's kill) is a different
-// path and still destroys it.
+// shutdownWorkspace is what a SIGTERM or SIGINT does to the workspace: it stops
+// the agent and tabs and leaves the tree, its uncommitted work and its branch
+// where they are (#8737). A signal is a reboot, docker stop, a service manager's
+// stop after an OOM kill or an administrator's kill as often as a teardown, and
+// the daemon's restart adopts the workspace it left. Only the explicit Kill RPC
+// (the user's kill, a failed create's clean-up) deletes it.
 func (hs *headlessServer) shutdownWorkspace() error {
-	if !hs.adopted {
-		return hs.as.Kill(false)
-	}
 	stopper, ok := hs.as.(session.WorkspaceStopper)
 	if !ok {
 		// No safe stop is available, and Kill is the unsafe one: leave everything.
@@ -33,8 +30,7 @@ func (hs *headlessServer) shutdownWorkspace() error {
 
 // StopPreserving stops the agent and its tabs and leaves the workspace on disk
 // (#5571 W8.5): archive without publishing. The process then exits, since nothing
-// is left for it to serve; its shutdown path kills a workspace it no longer holds,
-// which is a no-op.
+// is left for it to serve.
 func (hs *headlessServer) StopPreserving(_ struct{}, resp *agentOKResponse) error {
 	stopper, ok := hs.as.(session.WorkspaceStopper)
 	if !ok {

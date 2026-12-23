@@ -24,6 +24,7 @@ var testNow = time.Date(2026, 11, 3, 12, 0, 0, 0, time.UTC)
 // depCounts is a fully fake environment: counters prove the "does nothing"
 // contract, and every injected dep is a function the test steers.
 type depCounts struct {
+	driftFolders                                             [][]string // the folders each DriftKey call was told
 	resolve, state, registered, limited, dirs, reads, writes int
 	writeErr                                                 error
 	limitedErr                                               error
@@ -101,7 +102,10 @@ func (d *depCounts) deps() Deps {
 			d.reads++
 			return handoff.ReadingFacts{Status: handoff.ReadingNone}
 		},
-		DriftKey: func(agent, src, tgt, program string) (string, bool) { return "", false },
+		DriftKey: func(agent, src, tgt, program string, folders []string) (string, bool) {
+			d.driftFolders = append(d.driftFolders, folders)
+			return "", false
+		},
 		DetectWall: func(content, agent string) bool {
 			return strings.Contains(content, "You've hit your usage limit")
 		},
@@ -1145,5 +1149,24 @@ func TestTickWallClearsEmitsNewVerdict(t *testing.T) {
 	}
 	if d.writes != 2 {
 		t.Fatalf("tick 3: writes=%d, want 2 (verdict change)", d.writes)
+	}
+}
+
+// The drift check is told the session's worktree and its repository root,
+// so trust compares only those folders' rows (#6776 phase 3, #8716 review).
+func TestTickTellsTheDriftCheckTheSessionsFolders(t *testing.T) {
+	d := &depCounts{mode: "shadow"}
+	in := shadowSession()
+	in.Worktree = "/repo/.worktrees/worker"
+	if _, err := New(d.deps()).Tick([]SessionInput{in}); err != nil {
+		t.Fatalf("tick: %v", err)
+	}
+	if len(d.driftFolders) == 0 {
+		t.Fatal("the drift check never ran")
+	}
+	for _, got := range d.driftFolders {
+		if len(got) != 2 || got[0] != in.Worktree || got[1] != in.RepoRoot {
+			t.Fatalf("drift folders = %q, want [%q %q]", got, in.Worktree, in.RepoRoot)
+		}
 	}
 }

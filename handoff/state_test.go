@@ -153,7 +153,7 @@ func TestRecordCarriedPrefixNeverShrinks(t *testing.T) {
 func TestRecordAndClearHalt(t *testing.T) {
 	store := NewStore(filepath.Join(t.TempDir(), "instances", StateFileName))
 	at := time.Date(2026, 11, 6, 8, 0, 0, 0, time.UTC)
-	if err := store.RecordHalt("move-failed", at); err != nil {
+	if err := store.RecordHalt("move-failed", "", "", at); err != nil {
 		t.Fatalf("RecordHalt: %v", err)
 	}
 	halt, err := store.HaltedAt()
@@ -173,10 +173,10 @@ func TestRecordAndClearHalt(t *testing.T) {
 	if halt, err := store.HaltedAt(); err != nil || halt != nil {
 		t.Fatalf("cleared halt still recorded: %+v, %v", halt, err)
 	}
-	if err := store.RecordHalt("", at); err == nil {
+	if err := store.RecordHalt("", "", "", at); err == nil {
 		t.Fatal("a reasonless halt was accepted — a halt must never be silent about why")
 	}
-	if err := store.RecordHalt("x", time.Time{}); err == nil {
+	if err := store.RecordHalt("x", "", "", time.Time{}); err == nil {
 		t.Fatal("a timeless halt was accepted")
 	}
 }
@@ -238,7 +238,7 @@ func TestMutatePreservesUnknownFields(t *testing.T) {
 	}
 	// And a field the mutation CLEARED must not resurrect through the
 	// preserved copy: ClearHalt writes no halted key at all.
-	if err := store.RecordHalt("why", time.Date(2026, 11, 6, 8, 0, 0, 0, time.UTC)); err != nil {
+	if err := store.RecordHalt("why", "", "", time.Date(2026, 11, 6, 8, 0, 0, 0, time.UTC)); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := store.ClearHalt(); err != nil {
