@@ -225,6 +225,11 @@ const (
 	// recordedClaudeAbandoned: a newer conversation is evidence this session
 	// moved on (a /clear), and resuming would continue a thread the user left.
 	recordedClaudeAbandoned
+	// recordedClaudeResumeUnattributed: the id is filed and resumed, but a
+	// newer conversation in the launch directory may be the one the pane moved
+	// to; in a directory af does not own it may equally be a sibling's, so af
+	// cannot tell and says so (#8670).
+	recordedClaudeResumeUnattributed
 )
 
 // judgeRecordedClaude is the one rule for launching a recorded Claude id
@@ -286,7 +291,7 @@ func recordedClaudeLaunchFor(verdict claudeRecordedVerdict, evidence func() bool
 		if evidence() {
 			return recordedClaudeAbandoned, true
 		}
-		return recordedClaudeResume, true
+		return recordedClaudeResumeUnattributed, true
 	}
 	return recordedClaudeResume, false
 }
@@ -413,6 +418,8 @@ func (i *Instance) recordedClaudeDecline(program string, conv AgentConversationD
 		return resumeDecline{reason: unfiledRecordedClaudeReason, startsOnRecorded: true}
 	case recordedClaudeAbandoned:
 		return declineResume(staleCarryReason)
+	case recordedClaudeResumeUnattributed:
+		return resumeDecline{notice: newerUnattributedClaudeReason}
 	case recordedClaudeBlind:
 		// A resume af could not verify still resumes — the launch command is
 		// today's, and a store that says nothing about the id refuses nothing
