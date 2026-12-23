@@ -1,0 +1,109 @@
+package config
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"os"
+	"strconv"
+)
+
+// InstanceRowKey is the part of a stored instance row a targeted writer matches
+// on, decoded without the rest of the row.
+type InstanceRowKey struct {
+	Title string `json:"title"`
+	ID    string `json:"id"`
+}
+
+// UpdateRepoInstanceRows replaces whole rows of one repo's instances file, under
+// the same lock and atomic write as UpdateRepoInstances (#6976). fn receives
+// every stored row's key, in stored order, and returns the replacement rows by
+// index; returning none writes nothing.
+//
+// Only the replaced rows are encoded. Every other row keeps its stored bytes,
+// so a write costs one scan of the file rather than a decode and re-encode of
+// every row in it: on a home with thousands of archived rows that is the
+// difference between milliseconds and most of a second per row change. A file
+// that is not provably at the current schema takes the ordinary migrating read
+// and is written back through SaveRepoInstances, exactly as before.
+func UpdateRepoInstanceRows(repoID string, fn func(keys []InstanceRowKey) (map[int]json.RawMessage, error)) error {
+	path, err := repoInstancesPath(repoID)
+	if err != nil {
+		return err
+	}
+	return WithFileLockTimeout(path, RepoInstancesLockTimeout, func() error {
+		data, err := os.ReadFile(path)
+		if err != nil && !os.IsNotExist(err) {
+			return fmt.Errorf("failed to read repo instances: %w", err)
+		}
+		current := ProveJSONSchemaVersion(data, InstancesSchemaVersion)
+		var array json.RawMessage
+		if current {
+			array, err = instancesArrayInCurrentEnvelope(data)
+		} else {
+			array, err = LoadRepoInstances(repoID)
+		}
+		if err != nil {
+			return err
+		}
+		var rows []json.RawMessage
+		if err := json.Unmarshal(array, &rows); err != nil {
+			return fmt.Errorf("%w: instances must be a JSON array: %v", errInstancesSchemaContent, err)
+		}
+		keys := make([]InstanceRowKey, len(rows))
+		for i, row := range rows {
+			if err := json.Unmarshal(row, &keys[i]); err != nil {
+				return fmt.Errorf("%w: instance row %d: %v", errInstancesSchemaContent, i, err)
+			}
+		}
+		replacements, err := fn(keys)
+		if err != nil || len(replacements) == 0 {
+			return err
+		}
+		for i, row := range replacements {
+			if i < 0 || i >= len(rows) {
+				return fmt.Errorf("instance row %d out of range (%d rows)", i, len(rows))
+			}
+			// The indentation MarshalIndent gives a row inside the envelope, so
+			// a file written either way reads the same.
+			var indented bytes.Buffer
+			if err := json.Indent(&indented, row, "    ", "  "); err != nil {
+				return fmt.Errorf("instance row %d: %w", i, err)
+			}
+			rows[i] = indented.Bytes()
+		}
+		if !current {
+			out, err := json.Marshal(rows)
+			if err != nil {
+				return err
+			}
+			return SaveRepoInstances(repoID, out)
+		}
+		return AtomicWriteFile(path, instancesEnvelopeFromRows(rows), 0644)
+	})
+}
+
+// instancesEnvelopeFromRows writes the current envelope around rows already
+// indented for it, byte for byte what marshalInstancesEnvelope writes for the
+// same rows.
+func instancesEnvelopeFromRows(rows []json.RawMessage) []byte {
+	size := 64
+	for _, row := range rows {
+		size += len(row) + 6
+	}
+	b := make([]byte, 0, size)
+	b = append(b, "{\n  \"schema_version\": "...)
+	b = strconv.AppendInt(b, InstancesSchemaVersion, 10)
+	b = append(b, ",\n  \"instances\": ["...)
+	for i, row := range rows {
+		if i > 0 {
+			b = append(b, ',')
+		}
+		b = append(b, "\n    "...)
+		b = append(b, row...)
+	}
+	if len(rows) > 0 {
+		b = append(b, "\n  "...)
+	}
+	return append(b, "]\n}"...)
+}
