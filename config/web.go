@@ -20,7 +20,7 @@ import (
 // personal project layer.
 type WebConfig struct {
 	// TerminalFontSizePhone is the xterm font size at the phone breakpoint
-	// (max-width: 768px). Defaults to 6.5 — half the desktop pitch (#5492).
+	// (web/src/phone.ts: narrow, or touch and short). Defaults to 6.5 — half the desktop pitch (#5492).
 	TerminalFontSizePhone float64 `json:"terminal_font_size_phone" toml:"terminal_font_size_phone"`
 	// TerminalFontSizeDesktop is the xterm font size at desktop width.
 	TerminalFontSizeDesktop float64 `json:"terminal_font_size_desktop" toml:"terminal_font_size_desktop"`

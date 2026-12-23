@@ -88,16 +88,11 @@ import { sessionStreamEndpoint } from "./stream_endpoint.js";
 import { AttachTerminal, type TerminalStatus } from "./terminal.js";
 import { currentXtermTheme } from "./theme.js";
 import { TabKind } from "./types.js";
+import { isPhone } from "./phone.js";
 
 /** How close (as a fraction of the pane) to an edge the pointer must be for the drop
  *  to split rather than replace — the outer 30% band on each side is an edge zone. */
 const EDGE_BAND = 0.3;
-
-function phoneWidth(): boolean {
-  return typeof window !== "undefined" && typeof window.matchMedia === "function"
-    ? window.matchMedia("(max-width: 768px)").matches
-    : false;
-}
 
 export interface SplitCallbacks {
   /** The FOCUSED pane's connection state, for the pane-header status line. */
@@ -496,7 +491,7 @@ export class SplitView {
   constructor(
     private readonly host: HTMLElement,
     private readonly cb: SplitCallbacks,
-    private readonly narrow: () => boolean = phoneWidth,
+    private readonly narrow: () => boolean = isPhone,
   ) {
     // A host resize is the only fit input that never arrives through a commit or
     // a session update — the window shrinking under a fixed layout is exactly
