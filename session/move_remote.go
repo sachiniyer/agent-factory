@@ -11,24 +11,20 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/sachiniyer/agent-factory/agentproto"
 	"github.com/sachiniyer/agent-factory/move"
 )
 
-// The sandbox side of a move back to local (#8656 PR 4): the agent-server
-// snapshots its own workspace with move.TakeSnapshot and streams the bundle to
-// the driving daemon, which overlays and verifies it locally with the same move
-// code a move to a sandbox uses. The ignored files a move would lose are listed
-// by the workspace-facts route, on request.
-
 // MoveSnapshotFeature is the /v1/health token of an agent-server that serves the
-// move snapshot: POST /v1/agent/move-snapshot, GET /v1/agent/move-bundle, and
-// include_ignored on /v1/agent/workspace-facts. Its absence is how an older
-// agent-server is told apart from one that failed.
+// sandbox side of a move back to local (#8656): POST /v1/agent/move-snapshot,
+// GET /v1/agent/move-bundle, and include_ignored on /v1/agent/workspace-facts.
+// Its absence tells an older agent-server apart from one that failed.
 const MoveSnapshotFeature = "move-snapshot"
 
 // ErrMoveSnapshotUnsupported reports an agent-server that predates the move
@@ -40,18 +36,13 @@ var ErrMoveSnapshotUnsupported = errors.New("the sandbox's agent-server cannot s
 // binaries that are better pushed than streamed over ssh.
 var MoveBundleMaxBytes int64 = 2 << 30
 
-// moveBundleFetchTimeout bounds the bundle's transfer, like the seed bundle a
-// move to a sandbox streams (sshProvisionStepTimeout). A var for tests.
+// moveBundleFetchTimeout bounds the transfer like the seed bundle's
+// (sshProvisionStepTimeout).
 var moveBundleFetchTimeout = sshProvisionStepTimeout
 
-// moveSnapshotKey names the snapshot ref in the sandbox's own repository, which
-// holds one session.
-const moveSnapshotKey = "sandbox"
-
-// WorkspaceFactsRequest is /v1/agent/workspace-facts' request. Every field is
-// optional, so a caller that sends none gets exactly the answer it always got.
+// WorkspaceFactsRequest is /v1/agent/workspace-facts' request; a caller that
+// sets nothing gets exactly the answer it always got.
 type WorkspaceFactsRequest struct {
-	// IncludeIgnored asks for WorkspaceFacts.Ignored (#8656).
 	IncludeIgnored bool `json:"include_ignored,omitempty"`
 }
 
@@ -69,9 +60,8 @@ func MeasureWorkspaceFor(checkout, clone string, req WorkspaceFactsRequest) Work
 	return facts
 }
 
-// MoveSnapshotResponse is /v1/agent/move-snapshot's answer: the snapshot's
-// identity, the bundle to fetch, and the ignored list taken after the agent
-// stopped.
+// MoveSnapshotResponse is /v1/agent/move-snapshot's answer, with the ignored
+// list taken again now that the agent has stopped.
 type MoveSnapshotResponse struct {
 	Branch     string `json:"branch"`
 	Head       string `json:"head"`
@@ -97,25 +87,33 @@ type MoveSnapshotServer struct {
 }
 
 // Take snapshots worktree on branch into dir and keeps the bundle for one fetch.
-func (s *MoveSnapshotServer) Take(ctx context.Context, worktree, branch, dir string) (MoveSnapshotResponse, error) {
-	snap, err := move.TakeSnapshot(ctx, worktree, branch, moveSnapshotKey, dir)
+func (s *MoveSnapshotServer) Take(ctx context.Context, worktree, branch, dir string) (resp MoveSnapshotResponse, err error) {
+	snap, err := move.TakeSnapshot(ctx, worktree, branch, "sandbox", dir)
 	if err != nil {
-		return MoveSnapshotResponse{}, err
+		return resp, err
 	}
-	size, digest, err := fileDigest(snap.BundlePath)
+	defer func() {
+		if err != nil {
+			snap.Cleanup()
+		}
+	}()
+	f, err := os.Open(snap.BundlePath)
 	if err != nil {
-		snap.Cleanup()
-		return MoveSnapshotResponse{}, err
+		return resp, err
+	}
+	h := sha256.New()
+	size, err := io.Copy(h, f)
+	f.Close()
+	if err != nil {
+		return resp, err
 	}
 	ignored, err := move.IgnoredPaths(ctx, worktree)
 	if err != nil {
-		snap.Cleanup()
-		return MoveSnapshotResponse{}, fmt.Errorf("listing the ignored files: %w", err)
+		return resp, fmt.Errorf("listing the ignored files: %w", err)
 	}
 	var raw [16]byte
-	if _, err := rand.Read(raw[:]); err != nil {
-		snap.Cleanup()
-		return MoveSnapshotResponse{}, err
+	if _, err = rand.Read(raw[:]); err != nil {
+		return resp, err
 	}
 	id := hex.EncodeToString(raw[:])
 	s.mu.Lock()
@@ -124,23 +122,8 @@ func (s *MoveSnapshotServer) Take(ctx context.Context, worktree, branch, dir str
 	}
 	s.id, s.path = id, snap.BundlePath
 	s.mu.Unlock()
-	return MoveSnapshotResponse{Branch: snap.Branch, Head: snap.Head, Tree: snap.Tree, Commit: snap.Commit,
-		Dirty: snap.Dirty, Ref: snap.Ref, BundleID: id, BundleSize: size, BundleSHA256: digest, Ignored: ignored}, nil
-}
-
-// fileDigest streams path through SHA-256.
-func fileDigest(path string) (int64, string, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return 0, "", err
-	}
-	defer f.Close()
-	h := sha256.New()
-	n, err := io.Copy(h, f)
-	if err != nil {
-		return 0, "", err
-	}
-	return n, hex.EncodeToString(h.Sum(nil)), nil
+	return MoveSnapshotResponse{Branch: snap.Branch, Head: snap.Head, Tree: snap.Tree, Commit: snap.Commit, Dirty: snap.Dirty,
+		Ref: snap.Ref, BundleID: id, BundleSize: size, BundleSHA256: hex.EncodeToString(h.Sum(nil)), Ignored: ignored}, nil
 }
 
 // ServeBundle streams the bundle named by ?id=, never holding it in memory.
@@ -148,24 +131,13 @@ func (s *MoveSnapshotServer) ServeBundle(w http.ResponseWriter, r *http.Request)
 	s.mu.Lock()
 	id, path := s.id, s.path
 	s.mu.Unlock()
-	if id == "" || r.URL.Query().Get("id") != id {
+	f, err := os.Open(path)
+	if id == "" || r.URL.Query().Get("id") != id || err != nil {
 		http.Error(w, "no such move bundle; take a new snapshot", http.StatusNotFound)
 		return
 	}
-	f, err := os.Open(path)
-	if err != nil {
-		http.Error(w, "the move bundle is gone; take a new snapshot", http.StatusNotFound)
-		return
-	}
 	defer f.Close()
-	st, err := f.Stat()
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
-		return
-	}
-	w.Header().Set("Content-Type", "application/octet-stream")
-	w.Header().Set("Content-Length", fmt.Sprint(st.Size()))
-	_, _ = io.Copy(w, f)
+	http.ServeContent(w, r, "", time.Time{}, f)
 }
 
 // moveSnapshotSupported asks the agent-server's /v1/health for the feature.
@@ -190,9 +162,7 @@ func (c *remoteAgentClient) moveFacts() (WorkspaceFacts, error) {
 	return facts, unsupportedIfRouteMissing(err)
 }
 
-// moveSnapshot takes the sandbox's snapshot and fetches its bundle into dir,
-// verified complete: the snapshot returned is the move code's own type, with
-// BundlePath local.
+// moveSnapshot takes the sandbox's snapshot and fetches its bundle into dir.
 func (c *remoteAgentClient) moveSnapshot(repo, dir string) (*move.Snapshot, []string, error) {
 	if err := c.moveSnapshotSupported(); err != nil {
 		return nil, nil, err
@@ -204,14 +174,8 @@ func (c *remoteAgentClient) moveSnapshot(repo, dir string) (*move.Snapshot, []st
 	if resp.BundleSize > MoveBundleMaxBytes {
 		return nil, nil, fmt.Errorf("the sandbox's move bundle is %d bytes, over af's limit of %d; commit and push the large files (or copy them by hand) and move again", resp.BundleSize, MoveBundleMaxBytes)
 	}
-	f, err := os.CreateTemp(dir, "af-move-*.bundle")
-	if err != nil {
-		return nil, nil, err
-	}
-	final := f.Name()
-	f.Close()
+	final := filepath.Join(dir, "af-move-"+resp.BundleID+".bundle")
 	if err := c.fetchMoveBundle(repo, resp.BundleID, resp.BundleSize, resp.BundleSHA256, final); err != nil {
-		_ = os.Remove(final)
 		return nil, nil, err
 	}
 	return &move.Snapshot{Branch: resp.Branch, Head: resp.Head, Tree: resp.Tree, Commit: resp.Commit,
