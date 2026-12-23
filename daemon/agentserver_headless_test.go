@@ -423,13 +423,34 @@ func TestShutdownOfAnAdoptingServerPreservesTheWorkspace(t *testing.T) {
 		t.Fatalf("adopting server stop: killed=%d preserved=%d, want 0 and 1", adopted.killed, adopted.preserved)
 	}
 
+	// #8737: an ordinary server keeps its workspace on a signal too — a reboot,
+	// docker stop or an OOM stop of its unit must not delete uncommitted work.
 	ordinary := &shutdownRecorder{}
 	hs = &headlessServer{as: ordinary}
 	if err := hs.shutdownWorkspace(); err != nil {
 		t.Fatal(err)
 	}
-	if ordinary.killed != 1 || ordinary.preserved != 0 {
-		t.Fatalf("ordinary server stop: killed=%d preserved=%d, want 1 and 0", ordinary.killed, ordinary.preserved)
+	if ordinary.killed != 0 || ordinary.preserved != 1 {
+		t.Fatalf("ordinary server stop: killed=%d preserved=%d, want 0 and 1", ordinary.killed, ordinary.preserved)
+	}
+
+	// Only the explicit Kill RPC deletes.
+	var resp agentOKResponse
+	if err := hs.Kill(struct{}{}, &resp); err != nil || ordinary.killed != 1 {
+		t.Fatalf("Kill RPC: err=%v killed=%d, want nil and 1", err, ordinary.killed)
+	}
+}
+
+// A server whose runtime has no safe stop leaves the workspace alone on a
+// signal, adopted or not (#8737).
+func TestShutdownWithoutASafeStopKillsNothing(t *testing.T) {
+	killOnly := &killOnlyServer{}
+	hs := &headlessServer{as: killOnly}
+	if err := hs.shutdownWorkspace(); err == nil {
+		t.Fatal("expected a refusal: no workspace-preserving stop is available")
+	}
+	if killOnly.killed != 0 {
+		t.Fatalf("a signal fell back to Kill (%d calls)", killOnly.killed)
 	}
 }
 

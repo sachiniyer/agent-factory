@@ -538,9 +538,10 @@ over a private network or a tunnel (the docker/ssh runtimes forward a loopback
 port). Its token is mandatory for every peer, whatever the global network.require_token
 key says: that key governs only the daemon's own web listener. On startup
 it prints one JSON line to stdout carrying the bound address and the bearer
-token. On SIGINT/SIGTERM it tears the workspace down (kills tmux, removes the
-worktree) — durability of in-progress work is the driving daemon's job (push the
-branch before shutdown), not this server's.
+token. On SIGINT/SIGTERM it stops the agent and its tabs and keeps the
+workspace: the worktree, its uncommitted work and its branch stay on disk for
+the daemon's restart to adopt. Only the daemon's explicit kill request deletes
+the workspace.
 
 ```
 af agent-server [flags]
