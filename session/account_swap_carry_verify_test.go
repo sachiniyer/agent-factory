@@ -15,8 +15,9 @@ func TestCarriedTranscriptHolds(t *testing.T) {
 		name   string
 		target func(src string) string // "" writes no target copy
 		holds  bool
+		grew   bool
 	}{
-		{name: "the copy plus the new account's own turn", target: func(src string) string { return src + `{"type":"event_msg"}` + "\n" }, holds: true},
+		{name: "the copy plus the new account's own turn", target: func(src string) string { return src + `{"type":"event_msg"}` + "\n" }, holds: true, grew: true},
 		{name: "the copy exactly", target: func(src string) string { return src }, holds: true},
 		{name: "a copy shorter than the source", target: func(src string) string { return src[:len(src)/2] }},
 		{name: "a copy that diverges", target: func(src string) string { return "X" + src[1:] }},
@@ -32,8 +33,9 @@ func TestCarriedTranscriptHolds(t *testing.T) {
 			if dst = tc.target(src); dst != "" {
 				dstPath = writeCarryFile(t, targetHome, codexRolloutRel(carryTestID), dst)
 			}
-			reason := inst.CarriedTranscriptHolds("old", "work", carryTestID)
+			reason, grew := inst.CarriedTranscriptHolds("old", "work", carryTestID)
 			require.Equal(t, tc.holds, reason == "", "reason %q", reason)
+			require.Equal(t, tc.grew, grew, "only a copy past the source's bytes shows a turn on the new account")
 			if dstPath != "" {
 				require.Equal(t, dst, readCarryFile(t, dstPath), "the check never writes")
 			}

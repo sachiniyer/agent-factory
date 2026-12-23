@@ -25,6 +25,13 @@ var (
 	handoffVerifyWait = 2 * time.Minute
 	// handoffVerifyPoll is how often that check samples the session.
 	handoffVerifyPoll = 2 * time.Second
+	// handoffVerifyBadFor is how long a bad state must hold, sample after
+	// sample, before it fails the move: right after the swap the poll can
+	// still see the old wall in the resumed history, or a pane mid-start
+	// (#8758 review).
+	handoffVerifyBadFor = 30 * time.Second
+	// handoffVerifyGrowthEvery spaces the transcript reads of the wait.
+	handoffVerifyGrowthEvery = 10 * time.Second
 )
 
 // Reason codes of a move-failed row the verify pass writes.
@@ -33,6 +40,7 @@ const (
 	verifyNotCarried  = "verify-not-carried"
 	verifyTranscript  = "verify-transcript"
 	verifyNoTurn      = "verify-no-turn"
+	verifyDialog      = "verify-dialog"
 )
 
 // handoffVerifyError is a move that did not verify. It classifies like any
@@ -59,9 +67,16 @@ func (m *Manager) verifyHandoffMove(repoID string, instance *session.Instance, s
 		m.finishHandoffVerify(repoID, instance, swap, failure)
 		return
 	}
-	gen := agentTabGen(instance)
+	probe := handoffTurnProbe{
+		gen:  agentTabGen(instance),
+		held: func() bool { return handoffDialogHeld(instance) },
+		grew: func() bool {
+			_, grew := instance.CarriedTranscriptHolds(swap.previousAccount, swap.to, swap.previousConversation.ID)
+			return grew
+		},
+	}
 	go func() {
-		outcome, failure := m.awaitHandoffTurn(m.advisoryContext(), instance, gen)
+		outcome, failure := m.awaitHandoffTurn(m.advisoryContext(), instance, probe)
 		m.settleHandoffWait(repoID, instance, swap, outcome, failure)
 	}()
 }
@@ -89,7 +104,7 @@ func handoffInstantChecks(instance *session.Instance, swap *autoAccountSwap, con
 		tabs[0].Conversation.ID != id || tabs[0].Conversation.CaptureKind != session.ConversationCaptureCarried {
 		return &handoffVerifyError{verifyNotCarried, "the agent tab did not resume the carried conversation"}
 	}
-	if reason := instance.CarriedTranscriptHolds(swap.previousAccount, swap.to, id); reason != "" {
+	if reason, _ := instance.CarriedTranscriptHolds(swap.previousAccount, swap.to, id); reason != "" {
 		return &handoffVerifyError{verifyTranscript, reason}
 	}
 	return nil
@@ -103,38 +118,87 @@ func agentTabGen(instance *session.Instance) string {
 	return ""
 }
 
-// awaitHandoffTurn waits up to handoffVerifyWait for the moved session to take
-// up work: a working sample verifies at once, and a session that stays ready
-// for the whole wait verifies at its end. Any other state fails the move. It
-// takes no lock; see the file comment.
-func (m *Manager) awaitHandoffTurn(ctx context.Context, instance *session.Instance, gen string) (handoffVerifyOutcome, *handoffVerifyError) {
+// handoffDialogHeld reports that the pane waits on a screen af will not
+// answer: a settled hold of the launch-dialog gate (a login, theme or trust
+// screen, an MCP or hooks review), or the dialog-hold attention request the
+// daemon raised for a gate that runs elsewhere.
+func handoffDialogHeld(instance *session.Instance) bool {
+	if instance.DialogHold() != nil {
+		return true
+	}
+	a := instance.Attention()
+	return a != nil && a.Origin == session.AttentionOriginDialogHold
+}
+
+// handoffTurnProbe is what the waiting check reads besides liveness: the
+// agent tab's incarnation, whether a dialog holds the pane, and whether the
+// new account's copy of the conversation grew.
+type handoffTurnProbe struct {
+	gen  string
+	held func() bool
+	grew func() bool
+}
+
+// awaitHandoffTurn waits up to handoffVerifyWait for evidence that the moved
+// session works on the new account: a working or ready pane, held by no
+// dialog, whose copy of the conversation grew past the carried bytes. Every
+// resume delivers a prompt, so a session that worked has written its turn;
+// a pane that only reads as ready (a login screen af cannot read) has not.
+// A dialog hold fails the move at once, since the gate reports one only once
+// it has settled. A limit or a missing agent fails it only once it has held
+// for handoffVerifyBadFor. It takes no lock; see the file comment.
+func (m *Manager) awaitHandoffTurn(ctx context.Context, instance *session.Instance, probe handoffTurnProbe) (handoffVerifyOutcome, *handoffVerifyError) {
 	deadline := time.NewTimer(handoffVerifyWait)
 	defer deadline.Stop()
 	poll := time.NewTicker(handoffVerifyPoll)
 	defer poll.Stop()
+	var badSince, lastGrowth time.Time
+	var bad *handoffVerifyError
 	for {
 		switch {
 		case instance.UserKilled() || instance.IsTearingDown():
 			return handoffVerifyEnded, &handoffVerifyError{verifyNoTurn, "the session was killed or archived during verification"}
 		case instance.IsArchived():
 			return handoffVerifyEnded, &handoffVerifyError{verifyNoTurn, "the session was archived during verification"}
-		case agentTabGen(instance) != gen:
+		case agentTabGen(instance) != probe.gen:
 			return handoffVerifyEnded, &handoffVerifyError{verifyNoTurn, "the agent was restarted during verification"}
+		case probe.held():
+			return handoffVerifyFailed, &handoffVerifyError{verifyDialog, "the new account's agent waits on a login, setup or trust screen"}
 		}
+		now := time.Now()
 		switch instance.GetLiveness() {
-		case session.LiveRunning:
-			return handoffVerified, nil
-		case session.LiveReady:
+		case session.LiveRunning, session.LiveReady:
+			badSince, bad = time.Time{}, nil
+			if now.Sub(lastGrowth) >= handoffVerifyGrowthEvery {
+				lastGrowth = now
+				if probe.grew() {
+					return handoffVerified, nil
+				}
+			}
 		case session.LiveLimitReached:
-			return handoffVerifyFailed, &handoffVerifyError{verifyNoTurn, "the session hit a usage limit on the new account"}
+			bad = &handoffVerifyError{verifyNoTurn, "the session hit a usage limit on the new account"}
 		default:
-			return handoffVerifyFailed, &handoffVerifyError{verifyNoTurn, "the session's agent is not running on the new account"}
+			bad = &handoffVerifyError{verifyNoTurn, "the session's agent is not running on the new account"}
+		}
+		if bad != nil {
+			if badSince.IsZero() {
+				badSince = now
+			}
+			if now.Sub(badSince) >= handoffVerifyBadFor {
+				return handoffVerifyFailed, bad
+			}
 		}
 		select {
 		case <-ctx.Done():
 			return handoffVerifyEnded, &handoffVerifyError{verifyNoTurn, "the daemon stopped during verification"}
 		case <-deadline.C:
-			return handoffVerified, nil // ready for the whole wait
+			if bad == nil && probe.grew() {
+				return handoffVerified, nil
+			}
+			if bad == nil {
+				bad = &handoffVerifyError{verifyNoTurn, "the new account ran no turn in the carried conversation"}
+			}
+			return handoffVerifyFailed, bad
 		case <-poll.C:
 		}
 	}

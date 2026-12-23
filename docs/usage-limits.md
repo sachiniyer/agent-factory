@@ -1432,9 +1432,14 @@ af accounts handoff reset quarantine [--path <file-or-account-home>]
   the session still needs to move then. After a move, af checks that the
   pending swap is cleared, that the agent resumed the carried conversation,
   and that the new account's copy of it starts with all of the old account's.
-  It then waits up to two minutes for the session to start a turn, or to stay
-  ready for that long. The check holds no lock while it waits, so your prompt
-  and attach are never kept waiting. A move that passes writes `moved` and
+  It then waits up to two minutes for proof the session works on the new
+  account: the conversation must grow with a turn the new account ran,
+  because every resume sends a prompt. A pane that only looks ready, such as
+  a login screen, isn't enough. A login, setup or trust screen that af holds
+  fails the move at once. A usage limit or a missing agent fails it only if
+  it lasts 30 seconds, because a stale reading can show up right after the
+  swap. The check holds no lock while it waits, so your prompt and attach are
+  never kept waiting. A move that passes writes `moved` and
   `goal-not-copied`, because af doesn't copy a goal yet. A move that fails
   writes `move-failed` naming the failed check, and is treated like any other
   failed move. Killing or archiving the session, restarting its agent, or

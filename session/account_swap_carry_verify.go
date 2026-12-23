@@ -19,8 +19,10 @@ const (
 // after a move, the target account's copy of the carried conversation id must
 // start with every byte of the source account's copy. It re-plans the carry
 // as a committed one, as recovery does, and asks the copy's own decision
-// (judgeCarryFile), writing nothing. "" means it holds; otherwise the reason.
-func (i *Instance) CarriedTranscriptHolds(sourceAccount, targetAccount, id string) string {
+// (judgeCarryFile), writing nothing. reason is "" when it holds. grew reports
+// that the target's copy is longer than the source's: the new account ran a
+// turn in the conversation (#8758 review).
+func (i *Instance) CarriedTranscriptHolds(sourceAccount, targetAccount, id string) (reason string, grew bool) {
 	i.mu.RLock()
 	program := strings.TrimSpace(i.runtimeProgram)
 	ts := i.tmuxLocked()
@@ -41,18 +43,22 @@ func (i *Instance) CarriedTranscriptHolds(sourceAccount, targetAccount, id strin
 		if reason == "" {
 			reason = carryVerifyUnplannedReason
 		}
-		return reason
+		return reason, false
 	}
 	srcRoot, dstRoot, rel := carry.srcRoot, carry.dstRoot, carry.transcript
-	verdict, err := fsprobe.Paced("carry verify judgement", srcRoot.key()+"\x00"+dstRoot.key()+"\x00"+rel,
-		func(step func(), stat fsprobe.RegularStatFunc) (carryVerdict, error) {
+	type judged struct {
+		verdict carryVerdict
+		grew    bool
+	}
+	got, err := fsprobe.Paced("carry verify judgement", srcRoot.key()+"\x00"+dstRoot.key()+"\x00"+rel,
+		func(step func(), stat fsprobe.RegularStatFunc) (judged, error) {
 			p := pacedCarryWalk(step, stat)
 			src, srcInfo, err := openCarryArtifact(p, srcRoot, rel)
 			switch {
 			case errors.Is(err, fs.ErrNotExist):
 				src = nil
 			case err != nil:
-				return carryInstallSource, err
+				return judged{}, err
 			default:
 				defer src.Close()
 			}
@@ -61,17 +67,18 @@ func (i *Instance) CarriedTranscriptHolds(sourceAccount, targetAccount, id strin
 			case errors.Is(err, fs.ErrNotExist):
 				dst = nil
 			case err != nil:
-				return carryInstallSource, err
+				return judged{}, err
 			default:
 				defer dst.Close()
 			}
-			return judgeCarryFile(p, src, srcInfo, dst, dstInfo, carryNewTranscript)
+			verdict, err := judgeCarryFile(p, src, srcInfo, dst, dstInfo, carryNewTranscript)
+			return judged{verdict, verdict == carryKeepVerified && dstInfo.Size() > srcInfo.Size()}, err
 		})
 	switch {
 	case err != nil:
-		return carry.copyRefusal(err)
-	case verdict != carryKeepVerified && verdict != carryKeepSameFile:
-		return carryVerifyShortReason
+		return carry.copyRefusal(err), false
+	case got.verdict != carryKeepVerified && got.verdict != carryKeepSameFile:
+		return carryVerifyShortReason, false
 	}
-	return ""
+	return "", got.grew
 }
