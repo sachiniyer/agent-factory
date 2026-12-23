@@ -347,6 +347,11 @@ type Manager struct {
 	// second concurrent teardown, duplicate operations are rejected, and project
 	// deletion can see a restore claim before the row changes lifecycle state.
 	killsInFlight map[string]struct{}
+	// archiveCleanupClaims marks the killsInFlight entries an archive cleanup
+	// command holds (#6316): lifecycle operations refuse with a message naming
+	// it, while prune of that session is admitted under it. Guarded by m.mu and
+	// never persisted.
+	archiveCleanupClaims map[string]*archiveCleanupClaim
 	// dispatchIdleSince times each OPEN dispatch's current idle streak, keyed
 	// by dispatch id — the in-memory half of the "idle without done" notice
 	// clock (#8235 PR 4). Deliberately in-memory: a restart re-arms the 20m

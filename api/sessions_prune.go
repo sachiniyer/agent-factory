@@ -22,6 +22,7 @@ var (
 	sessionsPruneApplyFlag        bool
 	sessionsPruneYesFlag          bool
 	sessionsPruneForgetRecordFlag bool
+	sessionsPruneIDFlag           string
 
 	// pruneStdinIsTTY and pruneConfirmIn are seams for the confirmation prompt.
 	pruneStdinIsTTY           = func() bool { return term.IsTerminal(int(os.Stdin.Fd())) }
@@ -38,7 +39,7 @@ var (
 // and the daemon deletes each worktree, leaving a tombstone record that keeps
 // the row listed (#5189).
 var sessionsPruneCmd = &cobra.Command{
-	Use:   "prune --older-than <duration> [--repo <path> | --all] [--apply [--yes]]",
+	Use:   "prune --older-than <duration> [--repo <path> | --all | --id <session-id>] [--apply [--yes]]",
 	Short: "List (or with --apply, delete) old archived worktrees",
 	Long: `Report archived sessions older than --older-than, measured from each
 session's archive time.
@@ -62,6 +63,11 @@ archives whose move is incomplete, and worktrees still holding uncommitted or
 ignored files are skipped with their reasons. A session whose origin
 repository is gone is refused too: the archived tree may be the work's last
 copy, so it is reported, not counted reclaimable.
+
+--id <session-id> limits the run to that one session, in whichever project
+holds it — the form archive_cleanup_command uses (#6316). If that session is
+skipped, the command prints the result and exits non-zero, naming the reason,
+so a hook never mistakes a refusal for a cleanup.
 
 --forget-record marks the skips taken on IDENTITY grounds — the occupant at
 the recorded archive path is not provably the session's. On a dry run it only
@@ -88,12 +94,16 @@ refuses with guidance; pass --daemon-url or start af first.`,
 		if sessionsPruneAllFlag && repoFlag != "" {
 			return jsonError(fmt.Errorf("--repo and --all are mutually exclusive: --repo names one project, --all spans every project"))
 		}
+		pruneID := strings.TrimSpace(sessionsPruneIDFlag)
+		if pruneID != "" && (sessionsPruneAllFlag || repoFlag != "") {
+			return jsonError(fmt.Errorf("--id names one session in any project, so it cannot be combined with --repo or --all"))
+		}
 		if strings.TrimSpace(sessionsPruneOlderThanStr) == "" {
 			return jsonError(fmt.Errorf("--older-than is required: prune is deliberately opt-in and has no default retention period"))
 		}
 
 		var repoID string
-		if !sessionsPruneAllFlag {
+		if !sessionsPruneAllFlag && pruneID == "" {
 			if apiclient.IsRemoteTarget() {
 				// A repo scope is resolved by hashing a checkout path on THIS
 				// machine — against a remote daemon it can name a different
@@ -114,6 +124,7 @@ refuses with guidance; pass --daemon-url or start af first.`,
 		req := daemon.PruneSessionsRequest{
 			RepoID:       repoID,
 			All:          sessionsPruneAllFlag,
+			ID:           pruneID,
 			OlderThan:    sessionsPruneOlderThanStr,
 			ForgetRecord: sessionsPruneForgetRecordFlag,
 		}
@@ -138,6 +149,18 @@ refuses with guidance; pass --daemon-url or start af first.`,
 			// that some sessions are only partly pruned (re-run to finish them).
 			silenceCobraOutput()
 			return fmt.Errorf("%d session(s) were only partly pruned; re-run `af sessions prune --apply` to finish them", n)
+		}
+		if pruneID != "" {
+			for _, sk := range resp.Skipped {
+				if sk.ID == pruneID && !prunedOrForgotten(resp, pruneID) {
+					// The JSON above is the answer; stderr carries the one line a
+					// hook's log excerpt needs, and the exit status says "refused".
+					silenceCobraOutput()
+					err := fmt.Errorf("session %s was skipped: %s", pruneID, sk.Reason)
+					_, _ = fmt.Fprintln(cmd.ErrOrStderr(), "af sessions prune:", err)
+					return err
+				}
+			}
 		}
 		return nil
 	},
@@ -204,7 +227,25 @@ func applyPrunePlan(cmd *cobra.Command, req daemon.PruneSessionsRequest, plan da
 		forgetOnly = append(forgetOnly, sk.ID)
 	}
 	return pruneSessionsViaDaemon(daemon.PruneSessionsRequest{
-		RepoID: req.RepoID, All: req.All, OlderThan: req.OlderThan,
+		RepoID: req.RepoID, All: req.All, ID: req.ID, OlderThan: req.OlderThan,
 		Apply: true, Only: only, ForgetOnly: forgetOnly, ForgetRecord: req.ForgetRecord,
 	})
+}
+
+// prunedOrForgotten reports whether this run finished id: an apply that
+// resumed an interrupted prune lists the row as pruned and then, re-judging the
+// tombstone, as skipped ("already pruned"); --forget-record lists a dropped
+// record as skipped for its worktree. Neither is a refusal.
+func prunedOrForgotten(resp daemon.PruneSessionsResponse, id string) bool {
+	for _, p := range resp.Pruned {
+		if p.ID == id {
+			return true
+		}
+	}
+	for _, f := range resp.Forgotten {
+		if f.ID == id {
+			return true
+		}
+	}
+	return false
 }
