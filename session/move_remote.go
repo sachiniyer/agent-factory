@@ -133,19 +133,29 @@ func (s *MoveSnapshotServer) Take(ctx context.Context, worktree, clone, branch, 
 	if err != nil {
 		return resp, err
 	}
-	var raw [16]byte
-	if _, err = rand.Read(raw[:]); err != nil {
+	id, err := s.keep(snap.BundlePath)
+	if err != nil {
 		return resp, err
+	}
+	return MoveSnapshotResponse{Branch: snap.Branch, Head: snap.Head, Tree: snap.Tree, Commit: snap.Commit, Dirty: snap.Dirty,
+		Ref: snap.Ref, BundleID: id, BundleSize: size, BundleSHA256: hex.EncodeToString(h.Sum(nil)), Facts: facts}, nil
+}
+
+// keep makes path the one file this server hands out, replacing the last, and
+// names it with a fresh id for the fetch.
+func (s *MoveSnapshotServer) keep(path string) (string, error) {
+	var raw [16]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return "", err
 	}
 	id := hex.EncodeToString(raw[:])
 	s.mu.Lock()
-	if s.path != "" {
+	defer s.mu.Unlock()
+	if s.path != "" && s.path != path {
 		_ = os.Remove(s.path)
 	}
-	s.id, s.path = id, snap.BundlePath
-	s.mu.Unlock()
-	return MoveSnapshotResponse{Branch: snap.Branch, Head: snap.Head, Tree: snap.Tree, Commit: snap.Commit, Dirty: snap.Dirty,
-		Ref: snap.Ref, BundleID: id, BundleSize: size, BundleSHA256: hex.EncodeToString(h.Sum(nil)), Facts: facts}, nil
+	s.id, s.path = id, path
+	return id, nil
 }
 
 // ServeBundle streams the bundle named by ?id=, never holding it in memory.
@@ -211,7 +221,13 @@ func (c *remoteAgentClient) moveSnapshot(repo, branch, dir string) (*move.Snapsh
 	}
 	final := f.Name()
 	f.Close()
-	if err := c.fetchMoveBundle(repo, resp.BundleID, resp.BundleSize, resp.BundleSHA256, final); err != nil {
+	verify := func(part string) error {
+		if _, err := move.Git(repo, "bundle", "verify", "-q", part); err != nil {
+			return fmt.Errorf("the bundle does not verify: %w", err)
+		}
+		return nil
+	}
+	if err := c.fetchMoveFile("/v1/agent/move-bundle", resp.BundleID, resp.BundleSize, resp.BundleSHA256, final, verify); err != nil {
 		_ = os.Remove(final)
 		return nil, WorkspaceFacts{}, err
 	}
@@ -269,13 +285,13 @@ func isObjectID(s string, lengths ...int) bool {
 	return true
 }
 
-// fetchMoveBundle streams the bundle to a temporary name and renames it to dst
-// only once it is complete: exactly size bytes, the digest the sandbox
-// reported, and a bundle git verifies.
-func (c *remoteAgentClient) fetchMoveBundle(repo, id string, size int64, digest, dst string) error {
+// fetchMoveFile streams the file the agent-server keeps under id from route to
+// a temporary name, and renames it to dst only once it is complete: exactly
+// size bytes, the digest the sandbox reported, and whatever verify checks.
+func (c *remoteAgentClient) fetchMoveFile(route, id string, size int64, digest, dst string, verify func(part string) error) error {
 	ctx, cancel := context.WithTimeout(context.Background(), moveBundleFetchTimeout(size))
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.httpBase+"/v1/agent/move-bundle?id="+url.QueryEscape(id), nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.httpBase+route+"?id="+url.QueryEscape(id), nil)
 	if err != nil {
 		return err
 	}
@@ -283,12 +299,12 @@ func (c *remoteAgentClient) fetchMoveBundle(repo, id string, size int64, digest,
 	req.Header.Set(agentproto.ClientVersionHeader, remoteAgentClientVersion())
 	httpResp, err := c.httpClient.Do(req)
 	if err != nil {
-		return fmt.Errorf("fetching the move bundle: %w", c.scrubEndpointURL(err))
+		return fmt.Errorf("fetching %s: %w", route, c.scrubEndpointURL(err))
 	}
 	defer httpResp.Body.Close()
 	if httpResp.StatusCode != http.StatusOK {
 		msg, _ := io.ReadAll(io.LimitReader(httpResp.Body, 512))
-		return fmt.Errorf("fetching the move bundle: %s: %s", httpResp.Status, strings.TrimSpace(string(msg)))
+		return fmt.Errorf("fetching %s: %s: %s", route, httpResp.Status, strings.TrimSpace(string(msg)))
 	}
 	part := dst + ".part"
 	out, err := os.OpenFile(part, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
@@ -304,16 +320,14 @@ func (c *remoteAgentClient) fetchMoveBundle(repo, id string, size int64, digest,
 		err = fmt.Errorf("the stream carried %d bytes, not the %d the sandbox reported", n, size)
 	}
 	if err == nil && hex.EncodeToString(h.Sum(nil)) != digest {
-		err = fmt.Errorf("the bundle arrived damaged: its digest is not the one the sandbox reported")
+		err = fmt.Errorf("it arrived damaged: its digest is not the one the sandbox reported")
 	}
 	if err == nil {
-		if _, verr := move.Git(repo, "bundle", "verify", "-q", part); verr != nil {
-			err = fmt.Errorf("the bundle does not verify: %w", verr)
-		}
+		err = verify(part)
 	}
 	if err != nil {
 		_ = os.Remove(part)
-		return fmt.Errorf("fetching the move bundle: %w", err)
+		return fmt.Errorf("fetching %s: %w", route, err)
 	}
 	return os.Rename(part, dst)
 }
