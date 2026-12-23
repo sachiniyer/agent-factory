@@ -476,3 +476,17 @@ func TestMoveCarryCountsOnlyWhatTheLaunchDid(t *testing.T) {
 		})
 	}
 }
+
+// #8656 (independent review of 9e46ef14): a kill must not settle a move record
+// this af cannot act on — a phase a newer af wrote, such as a move back to
+// local — any more than recovery does. It refuses, naming the remedy, and
+// touches nothing.
+func TestKillRefusesAHeldMoveRecord(t *testing.T) {
+	manager, repoID, repoPath := newStatusTestManager(t)
+	f := newMoveFixture(t, repoPath, 0)
+	inst := f.register(t, manager, repoID, "mover", move.Phase("from-a-newer-af"))
+	_, err := manager.settleMoveBeforeKill(repoID, daemonInstanceKey(repoID, "mover"), inst)
+	require.ErrorContains(t, err, "upgrade af to the version that started the move, then kill it")
+	require.Zero(t, f.reaps(t), "nothing is reaped")
+	require.NotNil(t, inst.Move(), "and the record stays")
+}

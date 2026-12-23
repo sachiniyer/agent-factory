@@ -316,6 +316,12 @@ func (m *Manager) settleMoveBeforeKill(repoID, key string, inst *session.Instanc
 	if rec == nil {
 		return inst, nil
 	}
+	// A record this af cannot act on — a phase a newer af wrote, or one that
+	// lacks what its action needs — is held by recovery, and a kill must not
+	// guess at it either: it could leave an agent running or a sandbox unreaped.
+	if action, why := rec.Recovery(); action == move.ActionHold {
+		return nil, fmt.Errorf("kill of session %q was not started: its move cannot be settled by this af (%v); upgrade af to the version that started the move, then kill it", inst.Title, why)
+	}
 	if rec.Phase.Base() == move.PhaseCommitted {
 		if rec.Source.BackendType != "local" {
 			// The session is local now; the sandbox it left would otherwise run on.
