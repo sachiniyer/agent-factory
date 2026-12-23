@@ -254,7 +254,7 @@ func (i *Instance) judgeRecordedClaude(program, workDir, id string) (recordedCla
 		return recordedClaudeBlind, 0
 	}
 	projects, complete := claudeProjectSpellings(launchDir)
-	verdict := judgeClaudeRecorded(configDir, projects, launchDir, id, "", i.claudeHookObservedAt(id))
+	verdict := judgeClaudeRecorded(configDir, projects, launchDir, id, "", claudeHookObservedSince(i.AgentConversation(), id))
 	if !complete && verdict == claudeRecordedStale {
 		// A listing that missed a spelling can hide a newer copy of the id
 		// itself, so a newer conversation it found is no evidence the session
@@ -270,7 +270,7 @@ func (i *Instance) judgeRecordedClaude(program, workDir, id string) (recordedCla
 	if !ok {
 		log.ErrorLog.Printf("session %q: recorded claude conversation %s: verdict %d maps to no launch; resuming it", i.Title, id, verdict)
 	}
-	if launch == recordedClaudeResumeUnattributed && !i.claudeHookObservedAt(id).IsZero() {
+	if launch == recordedClaudeResumeUnattributed && !claudeHookObservedSince(i.AgentConversation(), id).IsZero() {
 		// The pane's own Claude reported it is on id (#8670), and a move of
 		// that pane would have been reported too: the newer conversation in
 		// this shared directory is another process's, so the resume is the
@@ -278,12 +278,6 @@ func (i *Instance) judgeRecordedClaude(program, workDir, id string) (recordedCla
 		launch = recordedClaudeResume
 	}
 	return launch, len(projects)
-}
-
-// claudeHookObservedAt is when Claude reported the pane on id, if the tab's
-// record is that report (#8670), and the zero time otherwise.
-func (i *Instance) claudeHookObservedAt(id string) time.Time {
-	return claudeHookObservedSince(i.AgentConversation(), id)
 }
 
 // claudeHookObservedSince is when Claude reported the pane on id, if conv is

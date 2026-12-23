@@ -339,12 +339,5 @@ func (a *AnsweredOverlay) RegisterZones(reg *zones.Registry, origin layout.Point
 		return
 	}
 	rendered := a.Render()
-	width := renderedWidth(rendered)
-	style := ui.DialogStyle()
-	top := style.GetBorderTopSize() + style.GetPaddingTop()
-	for line, row := range a.rowLines {
-		reg.Register(zones.OverlaySelectRow(row), layout.Rect{
-			X: origin.X, Y: origin.Y + top + line, W: width, H: 1,
-		})
-	}
+	registerRowZones(reg, origin, rendered, a.rowLines)
 }

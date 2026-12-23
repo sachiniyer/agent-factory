@@ -204,13 +204,6 @@ func SessionEnvVar(cmdExec cmd.Executor, sanitizedName, varName string) (value s
 	return sessionEnvMarker(cmdExec, sanitizedName, varName, "")
 }
 
-// sessionHomeMarker is the internal ambient form of SessionHomeMarker for
-// same-package callers (the teardown sweep) that drive their own daemon's
-// sessions and so resolve the right socket from their own environment.
-func sessionHomeMarker(cmdExec cmd.Executor, sanitizedName string) (home string, present bool, err error) {
-	return sessionEnvMarker(cmdExec, sanitizedName, EnvMarkerHome, "")
-}
-
 // errSessionNotThisHomes marks a tmux session af refuses to treat as its own
 // (#8109): session names carry no af home, so two homes under one uid can hold
 // the same name, and only the AF_HOME marker tells them apart.

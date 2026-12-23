@@ -5,6 +5,7 @@ import (
 
 	xansi "github.com/charmbracelet/x/ansi"
 
+	"github.com/sachiniyer/agent-factory/ui"
 	"github.com/sachiniyer/agent-factory/ui/layout"
 	"github.com/sachiniyer/agent-factory/ui/layout/zones"
 )
@@ -165,4 +166,18 @@ func (s *SearchOverlay) SetSelectedIndex(idx int) {
 func renderedWidth(rendered string) int {
 	_, w := getLines(rendered)
 	return w
+}
+
+// registerRowZones lays one full-width click target over each content line
+// rowLines maps to a row, inside a ui.DialogStyle frame's top border and
+// padding. rendered and rowLines must come from the same render pass.
+func registerRowZones(reg *zones.Registry, origin layout.Point, rendered string, rowLines map[int]int) {
+	width := renderedWidth(rendered)
+	style := ui.DialogStyle()
+	top := style.GetBorderTopSize() + style.GetPaddingTop()
+	for line, row := range rowLines {
+		reg.Register(zones.OverlaySelectRow(row), layout.Rect{
+			X: origin.X, Y: origin.Y + top + line, W: width, H: 1,
+		})
+	}
 }

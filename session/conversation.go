@@ -521,14 +521,6 @@ func planReplacementConversation(program string) (string, AgentConversationData)
 	return planLaunchConversation("", program)
 }
 
-func prepareResumeConversation(i *Instance, program string) string {
-	// A start-on-id decline is the launch to make, as the launch paths take it.
-	if rewritten, ok, decline := prepareExactResumeConversation(i, program); ok || decline.startsOnRecorded {
-		return rewritten
-	}
-	return program
-}
-
 // prepareExactResumeConversation rewrites program to resume this session's own
 // recorded conversation, or refuses: a recorded Codex id that is missing,
 // provably stale (a newer top-level rollout for the same working directory

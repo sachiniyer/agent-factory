@@ -201,7 +201,7 @@ func AssertNoLiveDaemon(configDir string) error {
 	return nil
 }
 
-// pidArgs renders PIDs as command arguments. Separate from formatPIDList, which
+// pidArgs renders PIDs as command arguments. Separate from FormatPIDList, which
 // renders them as prose ("41234, 41255") — a comma is fine in a sentence and
 // wrong in an argv.
 func pidArgs(pids []int) []string {
@@ -223,7 +223,7 @@ func pidArgs(pids []int) []string {
 // (#1978).
 func ownDaemonRefusal(pids []int) error {
 	return fmt.Errorf("af daemon(s) still running for this AF home: %s; stop them and re-run — %s",
-		formatPIDList(pids), shellsuggest.Command("kill", pidArgs(pids)...))
+		FormatPIDList(pids), shellsuggest.Command("kill", pidArgs(pids)...))
 }
 
 // unverifiedDaemonRefusal is the refusal for daemons whose AF home could NOT be
@@ -247,7 +247,7 @@ func unverifiedDaemonRefusal(pids []int) error {
 	return fmt.Errorf("af daemon process(es) whose AF home could not be verified are still running: %s; "+
 		"af did not stop them because it could not prove which home they serve, and stopping the wrong "+
 		"one takes down another home's daemon — %s, then stop whichever serves this AF home and re-run",
-		formatPIDList(pids), inspectDaemonHomeAdvice(pids))
+		FormatPIDList(pids), inspectDaemonHomeAdvice(pids))
 }
 
 // inspectDaemonHomeAdvice names a way to see which AF home each daemon serves.

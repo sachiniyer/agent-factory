@@ -11,7 +11,7 @@ import (
 // TestPIDArgsAreArgvNotProse guards the split that makes AssertNoLiveDaemon's
 // refusal pasteable (#2917).
 //
-// formatPIDList renders PIDs for a SENTENCE ("41234, 41255"); pidArgs renders
+// FormatPIDList renders PIDs for a SENTENCE ("41234, 41255"); pidArgs renders
 // them for an ARGV. Reusing the prose form in the suggested command would print
 // `kill '41234,' 41255`, which is worse than printing nothing: it looks like a
 // command, and the user pastes it into a shell that is already the last thing
@@ -19,8 +19,8 @@ import (
 func TestPIDArgsAreArgvNotProse(t *testing.T) {
 	pids := []int{41234, 41255}
 
-	if got, want := formatPIDList(pids), "41234, 41255"; got != want {
-		t.Errorf("formatPIDList = %q, want %q (prose form)", got, want)
+	if got, want := FormatPIDList(pids), "41234, 41255"; got != want {
+		t.Errorf("FormatPIDList = %q, want %q (prose form)", got, want)
 	}
 
 	args := pidArgs(pids)

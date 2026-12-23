@@ -216,23 +216,14 @@ func (i *Instance) ObserveSetupRunning(fn func(*SetupRunningData)) (stop func())
 }
 
 // redactSetupStatus runs hook output and failure notes through the credential
-// redactor. The sandbox does the same before they leave it; this pass covers
-// an agent-server built before it did.
+// redactor before they reach the row or the daemon log. The agent-server
+// redacts them before they leave the sandbox as well, but the daemon does not
+// rely on what a remote process sends: this pass is its own redaction, not a
+// shim for an older agent-server, so it stays.
 func redactSetupStatus(st agentSetupStatusResp) agentSetupStatusResp {
-	st.Output = redactLines(st.Output)
-	st.Failed = redactLines(st.Failed)
+	st.Output = log.RedactLines(st.Output)
+	st.Failed = log.RedactLines(st.Failed)
 	return st
-}
-
-func redactLines(lines []string) []string {
-	if lines == nil {
-		return nil
-	}
-	out := make([]string, len(lines))
-	for n, line := range lines {
-		out[n] = log.RedactCredentials(line)
-	}
-	return out
 }
 
 // noteRemoteSetupFailuresLocked puts each failed entry's note on the row and in

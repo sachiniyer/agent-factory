@@ -36,7 +36,10 @@ matrix, including Light · Dark · System. Empty/error web specimens link to the
 
 ## Phone layout
 
-At widths up to 768px, a selected terminal is the screen. Keep this composition
+On a phone, a selected terminal is the screen. A phone is a viewport at most
+768px wide, or a touch screen at most 500px tall and 960px wide — a phone on its
+side, where the terminal needs the room most (#6406). Tablets and short desktop
+windows keep the desktop layout; a soft keyboard never flips it. Keep this composition
 active while the drawer overlays it, without moving or resizing the terminal.
 Use one 48px top row: drawer toggle, truncating session title, the Terminal and
 VS Code new-tab buttons and one … disclosure. The focused pane's accent outline
@@ -59,11 +62,11 @@ insets and caption-size labels (the one exception to the body-type button
 rule), with More shown for More keys — so the row still fits a 320px phone.
 Under 320px (pinch-zoomed) the target is capped at the row's fair share so the
 row still fits rather than clipping Arrows. The 44px height never changes.
-Hide the bar when ownership leaves the terminal or the viewport exceeds
-768px. Refit the terminal so its last row remains above the bar.
+Hide the bar when ownership leaves the terminal or the viewport stops being a
+phone. Refit the terminal so its last row remains above the bar.
 
 With the soft keyboard closed, the terminal element must occupy at least 85% of
-the visual viewport at 360, 390 and 430px. Browser assertions enforce this in both
+the visual viewport at 360, 390 and 430px, and on a phone on its side. Browser assertions enforce this in both
 themes. Preserve the pane padding so the inset focus border cannot paint over
 column one; the screen must stay inside the host with no horizontal scroll.
 Keep all targets at least 44px, truncate instead of wrapping, use existing

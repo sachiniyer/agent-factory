@@ -52,3 +52,16 @@ func RedactCredentials(s string) string {
 func redactedLogSink(writer io.Writer) io.Writer {
 	return credentialRedactingWriter{writer: writer}
 }
+
+// RedactLines returns a copy of lines with each one passed through
+// RedactCredentials; nil stays nil.
+func RedactLines(lines []string) []string {
+	if lines == nil {
+		return nil
+	}
+	out := make([]string, len(lines))
+	for n, line := range lines {
+		out[n] = RedactCredentials(line)
+	}
+	return out
+}
