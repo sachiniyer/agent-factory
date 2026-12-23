@@ -321,7 +321,7 @@ type Config struct {
 	// cannot list may receive their GitHub authority.
 	SandboxPushCredentials bool `json:"sandbox_push_credentials,omitempty" toml:"sandbox_push_credentials,omitempty"`
 	// MoveCmd is the operator-written script af runs on the daemon box when it
-	// moves a live local session to a sandbox (`af sessions move`, W7.9): JSON spec
+	// moves a live local session to a sandbox (`af sessions handoff --backend hook`, W7.9): JSON spec
 	// on stdin, AF_SSH / AF_SSH_DEST / AF_SSH_FULL in the environment. It is
 	// deliberately global-only: af EXECUTES it with the session's environment and
 	// the operator's credentials in reach, so a repository must never choose it —

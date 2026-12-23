@@ -548,6 +548,18 @@ func (m *Manager) resumeFromLimitLockedOutcome(repoID, key string, instance *ses
 		}
 		shouldRespawn = true
 	}
+	// The one place af is about to send a resume to a live runtime — a plain
+	// resume, or a swap refused before its commit that fell back to one (#8753).
+	// The scheduler's resume yields to a Claude that resumes by itself; an
+	// operator's retry is their decision and sends.
+	if !shouldRespawn && accountSwap == nil && probe == probeAlive && !operatorInitiated {
+		switch m.selfResumeCheck(repoID, instance, nowFunc()) {
+		case selfResumeSettle:
+			return resumeSelfResumed, conversation, nil
+		case selfResumeWait:
+			return resumeSelfResumeWait, conversation, nil
+		}
+	}
 	var accountConversationCapture session.ConversationCaptureSnapshot
 	captureAccountConversationAfterDelivery := false
 	if shouldRespawn {

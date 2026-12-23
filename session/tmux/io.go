@@ -91,7 +91,7 @@ func (t *TmuxSession) HasUpdatedWithBaseline() (updated bool, hasPrompt bool, co
 // HasUpdatedWithBaselineExpectingTeardown is HasUpdatedWithBaseline plus the
 // af-initiated-teardown predicate described at HasUpdatedExpectingTeardown.
 func (t *TmuxSession) HasUpdatedWithBaselineExpectingTeardown(expectGone func() bool) (updated bool, hasPrompt bool, content string, baseline bool) {
-	updated, hasPrompt, content, baseline, _, _ = t.HasUpdatedObserved(expectGone)
+	updated, hasPrompt, content, baseline, _, _ = t.HasUpdatedObserved(expectGone, false)
 	return updated, hasPrompt, content, baseline
 }
 
@@ -106,7 +106,14 @@ func (t *TmuxSession) HasUpdatedWithBaselineExpectingTeardown(expectGone func() 
 // is churn, not work, so the daemon must not let it answer an attention
 // request. Liveness still reports the frame as updated; only the
 // work-evidence classification changes.
-func (t *TmuxSession) HasUpdatedObserved(expectGone func() bool) (updated bool, hasPrompt bool, content string, baseline bool, captured bool, reflow bool) {
+//
+// With dismissTrust, the trust/permission dialog check (CheckAndHandleTrustPrompt)
+// runs on this same capture, under inputMu exactly as it does on its own, and
+// the pane is captured a second time only when that check typed a key — the
+// observation must see the screen after a dismissal. Before #6976 the poll ran
+// the check first with its own capture, so every agent pane was captured twice
+// a tick.
+func (t *TmuxSession) HasUpdatedObserved(expectGone func() bool, dismissTrust bool) (updated bool, hasPrompt bool, content string, baseline bool, captured bool, reflow bool) {
 	// A nil monitor means Restore never ran for this session: a persisted Dead
 	// instance is loaded with started=true but LocalBackend.Start returns before
 	// Restore (which is the only place monitor is initialized) so the corpse is
@@ -209,7 +216,20 @@ func (t *TmuxSession) HasUpdatedObserved(expectGone func() bool) (updated bool, 
 	}
 	proved := false
 	if err == nil {
+		if dismissTrust {
+			t.inputMu.Lock()
+		}
 		content, proved, err = t.captureObservedPane(target, gen)
+		if dismissTrust {
+			if err == nil {
+				keysBefore := t.dialogKeysSent()
+				t.handleTrustPromptLocked(content)
+				if t.dialogKeysSent() != keysBefore {
+					content, proved, err = t.captureObservedPane(target, gen)
+				}
+			}
+			t.inputMu.Unlock()
+		}
 	}
 	if err != nil {
 		// If the tmux session no longer exists, log once and latch the
