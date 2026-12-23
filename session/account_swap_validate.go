@@ -454,8 +454,9 @@ func (i *Instance) validateAccountSwapPlan(name, agent string, crossAgent, manua
 		return nil
 	}
 	// A committed swap's re-plan inherits the record's require_carry, so it can
-	// never launch fresh either.
-	requireCarry = requireCarry || (pending != nil && pending.To == name && pending.RequireCarry != nil)
+	// never launch fresh either. A manual admission never does: manual
+	// handoff keeps its own fallback.
+	requireCarry = requireCarry || (!manual && pending != nil && pending.To == name && pending.RequireCarry != nil)
 	i.mu.Lock()
 	if i.inFlightOp != OpRespawning {
 		i.mu.Unlock()
