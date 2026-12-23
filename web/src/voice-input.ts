@@ -250,13 +250,15 @@ export class VoiceInput {
       else this.abort();
     };
     // An end by itself, at once and with nothing heard, is the reported iOS
-    // failure. Once is a hiccup; twice in a row, the browser is broken.
+    // failure. Once is a hiccup; twice in a row, in a browser where
+    // recognition never worked, it is broken.
     recogniser.onend = () => {
       if (generation !== this.generation) return;
       const empty = !heard && this.current === "listening" && host.now() - startedAt < EMPTY_END_MS;
       if (!empty) { this.abort(); return; }
       this.emptyEnds += 1;
-      if (this.emptyEnds >= 2) { fail(VOICE_EMPTY, false); return; }
+      // Once recognition has worked here, even repeated hiccups pass.
+      if (this.emptyEnds >= 2) { fail(VOICE_EMPTY, host.store.get("worked")); return; }
       target.notice(voiceStopMessage(VOICE_EMPTY, true));
       this.abort();
     };

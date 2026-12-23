@@ -8337,7 +8337,7 @@ var VoiceInput = class {
       }
       this.emptyEnds += 1;
       if (this.emptyEnds >= 2) {
-        fail(VOICE_EMPTY, false);
+        fail(VOICE_EMPTY, host.store.get("worked"));
         return;
       }
       target.notice(voiceStopMessage(VOICE_EMPTY, true));

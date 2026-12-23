@@ -540,3 +540,16 @@ test("on a phone, starting leaves the on-screen keyboard down; the stop tap brin
   voice.toggle(t);
   assert.equal(t.focused, 1, "Enter is there after the stop");
 });
+
+test("once recognition has worked here, two quick empty ends are a passing cause", async () => {
+  const { voice, target, recognisers, hasFailed } = rig({ worked: true });
+  const t = target();
+  for (let i = 0; i < 2; i++) {
+    await voice.start(t);
+    recognisers[i].onend?.();
+  }
+  assert.equal(hasFailed(), false);
+  assert.deepEqual(t.notices, [voiceStopMessage(VOICE_EMPTY, true), voiceStopMessage(VOICE_EMPTY, true)]);
+  voice.toggle(t);
+  assert.deepEqual(t.sheets, [], "the next tap listens again");
+});
