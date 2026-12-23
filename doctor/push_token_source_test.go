@@ -89,3 +89,45 @@ func TestReportPushTokenSources(t *testing.T) {
 	assert.True(t, warned, "the loose token file is a warning")
 	assert.True(t, project, "the project's own source is shown")
 }
+
+// A project whose personal config does not load is a config problem, shown
+// once under Config & Storage. It makes doctor exit non-zero only while push
+// credentials or a token source are set, because only then does it withhold
+// anything; otherwise an unrelated project must not turn doctor red (#8671).
+func TestReportPushTokenSources_UnloadableProjectConfig(t *testing.T) {
+	t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
+	p := registerPushTokenProject(t)
+	path, err := config.ProjectConfigTomlPath(p.ID)
+	require.NoError(t, err)
+	require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o700))
+	require.NoError(t, os.WriteFile(path, []byte("not = [valid toml"), 0o600))
+
+	configRows := func(r *Report) []CheckResult {
+		var out []CheckResult
+		for _, c := range r.Checks {
+			if c.Section == sectionConfig {
+				out = append(out, c)
+			}
+		}
+		return out
+	}
+
+	r := &Report{}
+	reportPushTokenSources(r, &config.Config{})
+	assert.Empty(t, pushTokenRows(r), "push is off and no source is named")
+	rows := configRows(r)
+	require.Len(t, rows, 1)
+	assert.Equal(t, StatusWarn, rows[0].Status)
+	assert.Contains(t, rows[0].Name, p.Root)
+	assert.False(t, rows[0].Problem, "nothing is withheld, so it does not fail doctor")
+
+	r = &Report{}
+	reportPushTokenSources(r, &config.Config{HookCredentials: config.HookCredentialsConfig{Push: true}})
+	rows = configRows(r)
+	require.Len(t, rows, 1)
+	assert.True(t, rows[0].Problem, "with push on it withholds push credentials")
+	assert.Contains(t, rows[0].Detail, "withheld")
+	for _, row := range pushTokenRows(r) {
+		assert.NotContains(t, row.Name, p.Root, "reported once, not again as a push token row")
+	}
+}

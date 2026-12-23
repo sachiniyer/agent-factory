@@ -87,6 +87,9 @@ are running; let `af` manage its lifecycle. `af daemon restart` restarts only
 the daemon process and re-adopts existing local tmux sessions from persisted
 state; ssh, sandbox and hook sessions reattach to their running agent-server, and
 docker sessions recover by re-provisioning.
+`af daemon restart` and `af upgrade` wait up to 30 seconds for the new daemon to
+answer; if it has not, they print a note on stderr in place of `daemon restarted`
+and still exit 0.
 `af daemon status` is the right tool when you want to know whether it's up,
 whether the installed unit actually owns the responder, whether config edits
 have reached it, and where its sockets are. Those checks are read-only; an
