@@ -169,11 +169,27 @@ func interactiveGuard(inst *session.Instance) error {
 		// unconfirmed startup fall through to the liveness probe below.
 		return fmt.Errorf("session '%s' %s", inst.Title, reason)
 	}
-	if inst.GetInFlightOp() == session.OpRestoring {
-		// Restore in flight (#1210/#1300): archived rows are re-homed into
-		// Instances while the daemon moves/spawns, and Lost/Dead rows keep their
-		// unavailable liveness until recovery completes.
-		return fmt.Errorf("session '%s' is being restored", inst.Title)
+	if inst.HasInFlightOp() {
+		// A non-teardown in-flight op owns the runtime Enter/attach is about to
+		// bind. Restore re-homes archived rows while the daemon moves/spawns
+		// (#1210/#1300); handoff, limit-resume, and backend-move each fence a
+		// runtime their own stop/start owns, and the session domain requires
+		// clients to honor these ops. The web UI fences every op by default
+		// (#6104), and the TUI's own adjacent paths (handleOpenPane, preview
+		// commit, tab close) refuse via HasInFlightOp — only this guard fenced
+		// OpRestoring alone, so the three runtime-replacement ops (OpReplacing/
+		// OpRespawning/OpMoving) fell through to TmuxAlive and attached into a
+		// runtime mid-teardown/replacement. Route through inFlightOpNotice so the
+		// user sees the designed refusal copy the TUI already has for these states
+		// (and a new op is fenced by default too) rather than a misclassified
+		// livenessDiscovery ERROR from the TmuxAlive probe below.
+		//
+		// OpCreating and the teardown ops (OpKilling/OpArchiving) are handled by
+		// the IsCreating and IsTearingDown fences above, so the only ops reaching
+		// here are the runtime-replacement ones inFlightOpNotice names.
+		if msg := inFlightOpNotice(inst); msg != nil {
+			return msg
+		}
 	}
 	if inst.GetLiveness() == session.LiveLost {
 		// Lost (#1108): the backing tmux session vanished with no kill on
