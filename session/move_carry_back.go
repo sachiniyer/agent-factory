@@ -3,7 +3,6 @@ package session
 import (
 	"archive/tar"
 	"bytes"
-	"context"
 	"crypto/sha1" //nolint:gosec // git's blob id, the manifest's own
 	"crypto/sha256"
 	"encoding/hex"
@@ -388,7 +387,7 @@ func writeStaged(p string, r io.Reader, size int64) (string, error) {
 
 // MoveBackStore is the local provider store i's conversation is installed in:
 // its account's home when scoped, the ambient one otherwise.
-func (i *Instance) MoveBackStore() (carryRoot, error) {
+func (i *Instance) MoveBackStore(workDir string) (carryRoot, error) {
 	home, err := config.GetConfigDir()
 	if err != nil {
 		return carryRoot{}, err
@@ -396,11 +395,9 @@ func (i *Instance) MoveBackStore() (carryRoot, error) {
 	i.mu.RLock()
 	agent, account, program := i.currentAgentNameLocked(), i.Account, i.Program
 	i.mu.RUnlock()
-	root, reason := carrySourceHome(home, agent, account, program, i.GetWorktreePath())
+	root, reason := carrySourceHome(home, agent, account, program, workDir)
 	if reason != "" {
 		return carryRoot{}, errors.New(reason)
 	}
 	return root, nil
 }
-
-var _ = context.Background

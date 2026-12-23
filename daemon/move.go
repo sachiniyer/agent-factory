@@ -230,6 +230,15 @@ func (m *Manager) moveAdmission(instance *session.Instance, key, toType string, 
 		} else {
 			add(session.MoveBackRefusal(facts, discardIgnored, nil))
 		}
+		// The conversation must be able to come back (#8656 PR 6): its agent one
+		// af carries, and the sandbox's agent on the conversation recorded for
+		// this row — asked now, before anything is stopped.
+		add(session.MoveBackConversationRefusal(instance))
+		if conv := instance.AgentConversation(); conv.HasID() {
+			if _, _, err := instance.RemoteMoveConversation(conv.ID, "", true); err != nil {
+				add(fmt.Errorf("its conversation cannot be carried back: %w", err))
+			}
+		}
 	} else if from == "local" || from == "" {
 		ctx, cancel := context.WithTimeout(context.Background(), moveAdmissionTimeout)
 		add(move.CheckMovable(ctx, instance.GetWorktreePath(), instance.GetBranch()))

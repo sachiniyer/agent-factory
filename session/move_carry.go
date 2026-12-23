@@ -239,7 +239,7 @@ cp -Rp "$tmp/files/." "$store/"
 // tab, so the launch resumes it: only a carry proven installed is pinned.
 func WithMoveConversation(d InstanceData, conv AgentConversationData) InstanceData {
 	d.AgentConversation = cloneConversationData(&conv)
-	d.Tabs = moveTabs(d.Tabs, "", &conv)
+	d.Tabs = moveTabs(d.Tabs, d.TmuxName, &conv) // "" for a sandbox row
 	return d
 }
 
