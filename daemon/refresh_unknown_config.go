@@ -153,7 +153,7 @@ func endDeferredConfigTick(tick uint64, readRepos map[string]bool) {
 // honoring the row's deferral: a deferred row is skipped without I/O until a
 // probe primed its project's config off the lock, then loaded from that
 // snapshot.
-func materializeRefreshRow(tick uint64, repoID, key string, item session.InstanceData) (*session.Instance, error) {
+func materializeRefreshRow(tick uint64, repoID, key string, item session.InstanceData, batch *session.RestoreContext) (*session.Instance, error) {
 	deferredConfigRows.Lock()
 	row := deferredConfigRows.rows[key]
 	var primed *session.RestoreContext
@@ -193,7 +193,7 @@ func materializeRefreshRow(tick uint64, repoID, key string, item session.Instanc
 	if primed != nil {
 		instance, err = fromInstanceDataWithContextForRefresh(item, loadRestoreContext(repoID, primed))
 	} else {
-		instance, err = fromInstanceDataForRefresh(item, loadRestoreContext(repoID, nil))
+		instance, err = fromInstanceDataForRefresh(item, batch)
 	}
 	noteRefreshRowOutcome(tick, repoID, key, item, err)
 	return instance, err
