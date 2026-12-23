@@ -3,6 +3,7 @@ package daemon
 import (
 	"encoding/json"
 	"fmt"
+	"os"
 	"testing"
 	"time"
 
@@ -63,7 +64,9 @@ func TestAccountLimitEvidenceReusesThePollsParse(t *testing.T) {
 	require.Equal(t, int64(1), freshInstanceRowDecodes.Load())
 
 	// A corrupt file fails the reader exactly as a fresh decode does.
-	require.NoError(t, config.LoadState().SaveInstances(repoID, json.RawMessage(`{"not":"an array"}`)))
+	path, err := config.RepoInstancesPath(repoID)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(path, []byte(`[{"title": "torn`), 0o600))
 	clock = clock.Add(time.Second)
 	_, err = loadPersistedAccountLimitObservations()
 	require.ErrorContains(t, err, "decode account-limit observations for repo "+repoID)
