@@ -3,7 +3,7 @@ package daemon
 import (
 	"encoding/base64"
 	"encoding/json"
-	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"time"
@@ -21,7 +21,11 @@ const webNotifyFileName = "web-notifications.json"
 // maxWebNotifyDevices bounds the devices that may opt in.
 const maxWebNotifyDevices = 20
 
-var errWebNotifyStateUnreadable = errors.New("the web notification state could not be read")
+// errWebNotifyUnreadable names the file, never its content, so whoever reads
+// the log or the route's error knows what to repair.
+func errWebNotifyUnreadable(path string) error {
+	return fmt.Errorf("web notifications are off: %s could not be read; repair or remove it, then turn notifications on again", path)
+}
 
 type webNotifyDevice struct {
 	webpush.Subscription
@@ -71,10 +75,10 @@ func (s *webNotifyStore) locked(fn func(st *webNotifyState) (write bool, err err
 		switch {
 		case os.IsNotExist(err):
 		case err != nil:
-			return errWebNotifyStateUnreadable
+			return errWebNotifyUnreadable(path)
 		default:
 			if json.Unmarshal(data, &st) != nil {
-				return errWebNotifyStateUnreadable
+				return errWebNotifyUnreadable(path)
 			}
 		}
 		write, err := fn(&st)
@@ -90,10 +94,11 @@ func (s *webNotifyStore) locked(fn func(st *webNotifyState) (write bool, err err
 }
 
 // keys returns the VAPID key pair, generating and storing it on first use.
-// Generating a key contacts nothing.
-func (s *webNotifyStore) keys() (*webpush.Keys, error) {
-	var keys *webpush.Keys
-	err := s.locked(func(st *webNotifyState) (bool, error) {
+// Generating a key contacts nothing. A stored key that cannot be parsed is
+// replaced, and the devices subscribed with it are dropped (dropped is true):
+// a push service refuses them under any other key.
+func (s *webNotifyStore) keys() (keys *webpush.Keys, dropped bool, err error) {
+	err = s.locked(func(st *webNotifyState) (bool, error) {
 		if st.VAPIDKey != "" {
 			raw, err := base64.RawURLEncoding.DecodeString(st.VAPIDKey)
 			if err == nil {
@@ -101,6 +106,8 @@ func (s *webNotifyStore) keys() (*webpush.Keys, error) {
 					return false, nil
 				}
 			}
+			dropped = len(st.Devices) > 0
+			st.Devices = nil
 		}
 		k, err := webpush.NewKeys()
 		if err != nil {
@@ -110,5 +117,5 @@ func (s *webNotifyStore) keys() (*webpush.Keys, error) {
 		st.VAPIDKey = base64.RawURLEncoding.EncodeToString(k.PrivateBytes())
 		return true, nil
 	})
-	return keys, err
+	return keys, dropped, err
 }

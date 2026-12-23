@@ -66,7 +66,7 @@ func (s *controlServer) notificationsKey(_ context.Context, _ NotificationsKeyRe
 	if err != nil {
 		return err
 	}
-	keys, err := n.store.keys()
+	keys, err := n.keys()
 	if err != nil {
 		return err
 	}
@@ -123,6 +123,14 @@ func (s *controlServer) notificationsTest(_ context.Context, req NotificationsTe
 // subscribe adds a device, or refreshes its keys keeping its created_at, so an
 // app that re-subscribes on every open does not reset what counts as news.
 func (n *webNotifier) subscribe(sub webpush.Subscription) error {
+	n.mu.Lock()
+	loaded := n.loaded
+	n.mu.Unlock()
+	if !loaded {
+		if _, err := n.load(); err != nil {
+			return err
+		}
+	}
 	var devices int
 	err := n.store.locked(func(st *webNotifyState) (bool, error) {
 		for i := range st.Devices {
@@ -173,6 +181,9 @@ func (n *webNotifier) sendTest(endpoint string) (webpush.Result, error) {
 		return webpush.Result{}, err
 	}
 	payload := webNotifyPayload{V: 1, Test: true, Title: "Agent Factory", Body: "Notifications are on for this device.", Badge: n.badge()}
-	res := n.deliverOnce(sender, *dev, mustJSON(payload))
+	n.mu.Lock()
+	stop := n.stop
+	n.mu.Unlock()
+	res := n.deliverOnce(sender, *dev, mustJSON(payload), stop)
 	return res, nil
 }

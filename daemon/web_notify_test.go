@@ -22,8 +22,11 @@ import (
 type fakePush struct {
 	mu      sync.Mutex
 	sent    []fakePushSend
-	results []webpush.Result
+	results map[string][]webpush.Result // per endpoint, in order; then 201
 	onSend  func()
+	// hang makes a device's push service never answer: the send waits for its
+	// context, as a real one waits for the timeout or the daemon's stop.
+	hang map[string]bool
 }
 
 type fakePushSend struct {
@@ -32,19 +35,26 @@ type fakePushSend struct {
 	ttl      time.Duration
 }
 
-func (f *fakePush) Send(_ context.Context, sub webpush.Subscription, payload []byte, ttl time.Duration) webpush.Result {
+func (f *fakePush) Send(ctx context.Context, sub webpush.Subscription, payload []byte, ttl time.Duration) webpush.Result {
 	if f.onSend != nil {
 		f.onSend()
 	}
 	f.mu.Lock()
+	if f.hang[sub.Endpoint] {
+		f.mu.Unlock()
+		<-ctx.Done()
+		f.mu.Lock()
+		f.sent = append(f.sent, fakePushSend{endpoint: sub.Endpoint})
+		f.mu.Unlock()
+		return webpush.Result{Retry: true, Err: notifyErr("timeout")}
+	}
 	defer f.mu.Unlock()
 	var p webNotifyPayload
 	_ = json.Unmarshal(payload, &p)
 	f.sent = append(f.sent, fakePushSend{endpoint: sub.Endpoint, payload: p, ttl: ttl})
-	if len(f.results) > 0 {
-		r := f.results[0]
-		f.results = f.results[1:]
-		return r
+	if rs := f.results[sub.Endpoint]; len(rs) > 0 {
+		f.results[sub.Endpoint] = rs[1:]
+		return rs[0]
 	}
 	return webpush.Result{Status: 201}
 }
@@ -58,12 +68,13 @@ func (f *fakePush) sends() []fakePushSend {
 // notifyHarness is a notifier over a temp store, a fake session table and a
 // clock the test moves.
 type notifyHarness struct {
-	t    *testing.T
-	n    *webNotifier
-	push *fakePush
-	now  time.Time
-	rows map[string]webNotifyRow
-	path string
+	t      *testing.T
+	n      *webNotifier
+	push   *fakePush
+	now    time.Time
+	rows   map[string]webNotifyRow
+	rowsMu sync.Mutex // delivery goroutines read rows
+	path   string
 }
 
 func newNotifyHarness(t *testing.T) *notifyHarness {
@@ -84,8 +95,15 @@ func newNotifyHarness(t *testing.T) *notifyHarness {
 func (h *notifyHarness) fresh() *webNotifier {
 	n := newWebNotifier(&webNotifyStore{path: h.path})
 	n.now = func() time.Time { return h.now }
-	n.lookup = func(id string) (webNotifyRow, bool) { r, ok := h.rows[id]; return r, ok }
+	n.lookup = func(id string) (webNotifyRow, bool) {
+		h.rowsMu.Lock()
+		defer h.rowsMu.Unlock()
+		r, ok := h.rows[id]
+		return r, ok
+	}
 	n.badge = func() int {
+		h.rowsMu.Lock()
+		defer h.rowsMu.Unlock()
 		c := 0
 		for _, r := range h.rows {
 			if r.att != nil {
@@ -95,15 +113,8 @@ func (h *notifyHarness) fresh() *webNotifier {
 		return c
 	}
 	n.sender = func() (webNotifySender, error) { return h.push, nil }
-	var devices int
-	require.NoError(h.t, n.store.locked(func(st *webNotifyState) (bool, error) {
-		devices = len(st.Devices)
-		for id, rec := range st.Notified {
-			n.notified[id] = rec
-		}
-		return false, nil
-	}))
-	n.setActive(devices)
+	_, err := n.load()
+	require.NoError(h.t, err)
 	return n
 }
 
@@ -121,20 +132,28 @@ func (h *notifyHarness) device(name string) webpush.Subscription {
 // raise sets a request on a session and publishes it, as a setter would.
 func (h *notifyHarness) raise(id, title, reason, origin string) *session.Attention {
 	att := &session.Attention{Reason: reason, SetAt: h.now, Origin: origin}
+	h.rowsMu.Lock()
 	h.rows[id] = webNotifyRow{title: title, att: att}
+	h.rowsMu.Unlock()
 	h.n.observe(id, att)
 	return att
 }
 
 func (h *notifyHarness) clear(id string) {
+	h.rowsMu.Lock()
 	r := h.rows[id]
 	r.att = nil
 	h.rows[id] = r
+	h.rowsMu.Unlock()
 	h.n.observe(id, nil)
 }
 
+// flush runs one window's flush and waits for its deliveries, which run on
+// their own goroutines.
 func (h *notifyHarness) flush() time.Duration {
-	return h.n.flush(make(chan struct{}))
+	held := h.n.flush(make(chan struct{}))
+	h.n.sends.Wait()
+	return held
 }
 
 func (h *notifyHarness) state() webNotifyState {
@@ -312,11 +331,13 @@ func TestWebNotify_GoneDeviceIsRemoved_RetriesHonourRetryAfter(t *testing.T) {
 	h := newNotifyHarness(t)
 	h.device("flaky")
 	h.device("gone")
-	h.push.results = []webpush.Result{
-		{Status: 503, Retry: true, Err: notifyErr("push service error")},
-		{Status: 429, Retry: true, RetryAfter: 20 * time.Millisecond, Err: notifyErr("rate limited")},
-		{Status: 201},
-		{Status: 410, Gone: true, Err: notifyErr("rejected")},
+	h.push.results = map[string][]webpush.Result{
+		"https://push.example.net/flaky": {
+			{Status: 503, Retry: true, Err: notifyErr("push service error")},
+			{Status: 429, Retry: true, RetryAfter: 20 * time.Millisecond, Err: notifyErr("rate limited")},
+			{Status: 201},
+		},
+		"https://push.example.net/gone": {{Status: 410, Gone: true, Err: notifyErr("rejected")}},
 	}
 	warn := captureWarnings(t)
 	info := captureInfo(t)
@@ -362,7 +383,7 @@ func TestWebNotify_PayloadIsClippedAndClean(t *testing.T) {
 func TestWebNotify_StateFileIsPrivate(t *testing.T) {
 	h := newNotifyHarness(t)
 	h.device("phone")
-	_, err := h.n.store.keys()
+	_, err := h.n.keys()
 	require.NoError(t, err)
 	info, err := os.Stat(h.path)
 	require.NoError(t, err)
@@ -380,4 +401,118 @@ func TestWebNotify_ObserveIsCheapAndBounded(t *testing.T) {
 	h.n.mu.Lock()
 	defer h.n.mu.Unlock()
 	assert.Len(t, h.n.pending, webNotifyMaxQueued)
+}
+
+// TestWebNotify_SendsEndWhenTheDaemonStops: a push service that never answers
+// does not hold the daemon's shutdown.
+func TestWebNotify_SendsEndWhenTheDaemonStops(t *testing.T) {
+	h := newNotifyHarness(t)
+	h.device("hung")
+	h.push.hang = map[string]bool{"https://push.example.net/hung": true}
+	h.now = h.now.Add(time.Minute)
+	h.raise("s1", "alpha", "look", "")
+	stop := make(chan struct{})
+	h.n.flush(stop)
+	close(stop)
+	done := make(chan struct{})
+	go func() { h.n.sends.Wait(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("a hung send outlived the daemon's stop")
+	}
+	assert.Len(t, h.push.sends(), 1, "stopped: no retry")
+}
+
+// TestWebNotify_AnUnreachableDeviceDelaysNoOne: the phone hears at once while
+// the tablet's push service hangs, and the next request is not held up.
+func TestWebNotify_AnUnreachableDeviceDelaysNoOne(t *testing.T) {
+	h := newNotifyHarness(t)
+	h.device("tablet")
+	h.device("phone")
+	h.push.hang = map[string]bool{"https://push.example.net/tablet": true}
+	stop := make(chan struct{})
+	t.Cleanup(func() { close(stop); h.n.sends.Wait() })
+	sentTo := func(endpoint string, n int) func() bool {
+		return func() bool {
+			c := 0
+			for _, s := range h.push.sends() {
+				if s.endpoint == endpoint {
+					c++
+				}
+			}
+			return c >= n
+		}
+	}
+	h.now = h.now.Add(time.Minute)
+	h.raise("s1", "alpha", "first", "")
+	start := time.Now()
+	h.n.flush(stop)
+	assert.Less(t, time.Since(start), time.Second, "flush hands sends off; it does not wait for them")
+	require.Eventually(t, sentTo("https://push.example.net/phone", 1), 2*time.Second, 10*time.Millisecond)
+
+	h.raise("s2", "beta", "second", "")
+	h.n.flush(stop)
+	require.Eventually(t, sentTo("https://push.example.net/phone", 2), 2*time.Second, 10*time.Millisecond,
+		"a later request is not held up behind the hung device")
+}
+
+// TestWebNotify_NoRetryOnceAnswered: a request answered while a retry waits
+// is not sent late.
+func TestWebNotify_NoRetryOnceAnswered(t *testing.T) {
+	orig := webNotifyBackoff
+	webNotifyBackoff = time.Millisecond
+	t.Cleanup(func() { webNotifyBackoff = orig })
+	h := newNotifyHarness(t)
+	h.device("phone")
+	h.push.results = map[string][]webpush.Result{"https://push.example.net/phone": {{Status: 503, Retry: true, Err: notifyErr("push service error")}}}
+	h.now = h.now.Add(time.Minute)
+	h.raise("s1", "alpha", "look", "")
+	h.push.onSend = func() { h.rowsMu.Lock(); r := h.rows["s1"]; r.att = nil; h.rows["s1"] = r; h.rowsMu.Unlock() }
+	h.flush()
+	assert.Len(t, h.push.sends(), 1, "answered before the retry: no second attempt")
+}
+
+// TestWebNotify_UnreadableStateNamesTheFileAndRecovers: the log and the
+// route say which file; a subscribe after the repair works without a restart.
+func TestWebNotify_UnreadableStateNamesTheFileAndRecovers(t *testing.T) {
+	h := newNotifyHarness(t)
+	require.NoError(t, os.WriteFile(h.path, []byte("{not json"), 0o600))
+	n := newWebNotifier(&webNotifyStore{path: h.path})
+	n.now = func() time.Time { return h.now }
+	_, err := n.load()
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), h.path)
+	assert.NotContains(t, err.Error(), "not json", "never the content")
+
+	sub := webpush.Subscription{Endpoint: "https://push.example.net/phone", P256dh: testP256dh, Auth: testAuth}
+	err = n.subscribe(sub)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), h.path)
+
+	require.NoError(t, os.Remove(h.path)) // the repair
+	require.NoError(t, n.subscribe(sub))
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	assert.True(t, n.active && n.loaded)
+}
+
+// TestWebNotify_UnparseableKeyDropsTheDevices: a new key makes every old
+// subscription useless, so they go with it.
+func TestWebNotify_UnparseableKeyDropsTheDevices(t *testing.T) {
+	h := newNotifyHarness(t)
+	h.device("phone")
+	require.NoError(t, h.n.store.locked(func(st *webNotifyState) (bool, error) {
+		st.VAPIDKey = "AA"
+		return true, nil
+	}))
+	keys, err := h.n.keys()
+	require.NoError(t, err)
+	require.NotNil(t, keys)
+	st := h.state()
+	assert.Empty(t, st.Devices)
+	assert.NotEqual(t, "AA", st.VAPIDKey)
+	h.n.mu.Lock()
+	assert.False(t, h.n.active)
+	h.n.mu.Unlock()
 }
