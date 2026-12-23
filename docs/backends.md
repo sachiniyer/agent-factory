@@ -2326,15 +2326,19 @@ What the sandbox host needs, and what af does to it:
     through the ordinary restore path — the existing worktree is kept,
     not re-cloned, so uncommitted and unpushed work on the host is
     preserved either way. The worktree is found where the session's create
-    placed it, on whatever branch its agent renamed, switched or detached
-    it to: git must register it there, its directory must be that
+    placed it, even after its agent renamed, switched or detached the
+    branch: git must register it there, its directory must be that
     registration's worktree, and its HEAD log must record it leaving the
-    session's branch. The row then shows the branch the work is on, the
-    one its agent's pull request is opened from (a detached HEAD keeps the
-    session's), an archive pushes that branch, and a later replacement
-    checks origin before fetching it. Another worktree at that place, a
-    missing one, or one git cannot answer for is refused with the reason,
-    and nothing is rebuilt or deleted. When the surviving tmux session reattaches a
+    session's branch. A rename of the session's branch (one or several,
+    recorded in that log) is followed: the row then shows the new name and
+    an archive pushes to it. A branch the agent only checked out (the
+    default branch, another PR's branch) never becomes the session's:
+    the row keeps its branch, as it does for a detached HEAD, and an
+    archive pushes HEAD there, so it never writes to a branch the session
+    does not own. A renamed branch is checked on origin before a later
+    replacement fetches it. Another worktree at that place, a missing one,
+    or one git cannot answer for is refused with the reason, and nothing
+    is rebuilt or deleted. When the surviving tmux session reattaches a
     live agent the agent is not re-run at all. When the tmux session is
     gone, a row that recorded no exact conversation id respawns the agent
     in that same workspace (re-running startup on a fresh conversation),

@@ -72,8 +72,15 @@ func (g *GitWorktree) registeredBranchAt(dest string) (string, bool, error) {
 // repository, its directory is the worktree that registration describes, and the
 // registration's HEAD log records this checkout leaving the recorded branch. That
 // last part is what tells this session's checkout from another worktree created
-// at the same path later. current is the branch it is on now, "" when detached.
-func (g *GitWorktree) BranchMovedWorktreeAt(dest string) (current string, moved bool, err error) {
+// at the same path later.
+//
+// renamed is the session's own branch under a new name: set only when HEAD is
+// on the end of a chain of renames of the recorded branch that the same log
+// records. A branch the agent merely checked out (the default branch, someone
+// else's PR) is never the session's, because an archive commits the worktree's
+// uncommitted work and pushes HEAD to the session's branch: renamed is then ""
+// and the session keeps its recorded branch, as it does when HEAD is detached.
+func (g *GitWorktree) BranchMovedWorktreeAt(dest string) (renamed string, moved bool, err error) {
 	branch := strings.TrimSpace(g.GetBranchName())
 	if branch == "" {
 		return "", false, nil
@@ -93,26 +100,44 @@ func (g *GitWorktree) BranchMovedWorktreeAt(dest string) (current string, moved 
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return "", false, fmt.Errorf("cannot read the branch history of %s: %w", dest, err)
 	}
-	if !headLogLeftBranch(string(history), branch) {
+	left, renamedTo := readHeadLog(string(history), branch)
+	if !left {
 		return "", false, fmt.Errorf("git registers %s on %q, and its HEAD log does not record it leaving this session's branch %q, "+
 			"so it is not proven to be this session's checkout", dest, listed, branch)
 	}
-	return strings.TrimPrefix(listed, "refs/heads/"), true, nil
+	if listed == "refs/heads/"+renamedTo {
+		return renamedTo, true, nil
+	}
+	return "", true, nil
 }
 
-// headLogLeftBranch reports whether a worktree's HEAD reflog records it moving
-// off branch: a checkout or switch from it (to another branch or a detached
-// commit), or a rename of it. A branch name cannot contain a space, so the
-// prefixes match it exactly.
-func headLogLeftBranch(log, branch string) bool {
+// readHeadLog reads a worktree's HEAD reflog for branch. left reports a record
+// of the checkout moving off it: a checkout or switch from it (to another branch
+// or a detached commit), or a rename of it. renamedTo follows the renames of
+// branch in order, so it ends on the session's branch's latest name (branch
+// itself when it was never renamed). A branch name cannot contain a space, so
+// the prefixes match it exactly.
+func readHeadLog(log, branch string) (left bool, renamedTo string) {
+	renamedTo = branch
 	for _, line := range strings.Split(log, "\n") {
 		_, msg, ok := strings.Cut(line, "\t")
-		if ok && (strings.HasPrefix(msg, "checkout: moving from "+branch+" to ") ||
-			strings.HasPrefix(msg, "Branch: renamed refs/heads/"+branch+" to ")) {
-			return true
+		if !ok {
+			continue
+		}
+		if strings.HasPrefix(msg, "checkout: moving from "+branch+" to ") {
+			left = true
+		}
+		if rest, ok := strings.CutPrefix(msg, "Branch: renamed refs/heads/"); ok {
+			from, to, _ := strings.Cut(rest, " to refs/heads/")
+			if from == branch {
+				left = true
+			}
+			if from == renamedTo && to != "" {
+				renamedTo = to
+			}
 		}
 	}
-	return false
+	return left, renamedTo
 }
 
 // RegisteredPathForBranch reports where git registers this session's branch as

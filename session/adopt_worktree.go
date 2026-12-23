@@ -20,8 +20,9 @@ import (
 // handle is derived exactly as at create, then
 //   - the worktree git registers where create placed this session's checkout
 //     has left the recorded branch (renamed, switched or detached by its agent)
-//     → adopted there on the branch it is on now, once git's own evidence
-//     proves it is this session's (BranchMovedWorktreeAt, #8514);
+//     → adopted there once git's own evidence proves it is this session's
+//     (BranchMovedWorktreeAt, #8514), following a rename of the session's
+//     branch and otherwise keeping the recorded one;
 //   - git has the recorded branch checked out in a worktree that is present
 //     → adopted at THAT path once git's registration and the directory's
 //     back-binding prove it is this session's own (VerifyLandedMove);
@@ -81,8 +82,10 @@ func (i *Instance) adoptExistingWorktree() error {
 			var moved bool
 			if current, moved, moveErr = gw.BranchMovedWorktreeAt(home); moved {
 				if current == "" {
-					// Detached HEAD names no branch, so the work keeps the session's:
-					// it is the name an archive publishes HEAD under.
+					// Switched or detached: the checkout is the session's, the branch
+					// HEAD is on is not. The session keeps its own, which is where an
+					// archive pushes HEAD, never onto a branch the agent only checked
+					// out (#8697 review).
 					current = branch
 				}
 				if gw, err = git.NewGitWorktreeFromStorage(gw.GetRepoPath(), home, i.Title, current, "", false, false); err != nil {

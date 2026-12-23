@@ -352,10 +352,10 @@ func (i *Instance) markBranchPushed() {
 	}
 }
 
-// noteAdoptedBranch records the branch a restarted agent-server found the
-// session's worktree on (#8514): its agent may have renamed or switched it, and
-// the row, its PR link and its archive follow the branch the work is on. af
-// never saw that name pushed, so a replacement asks origin before fetching it.
+// noteAdoptedBranch records the session's branch as a restarted agent-server
+// adopted it (#8514): its agent may have renamed it, and the row and its archive
+// follow the new name. af never saw that name pushed, so a replacement asks
+// origin before fetching it.
 func (i *Instance) noteAdoptedBranch(branch string) {
 	branch = strings.TrimSpace(branch)
 	i.mu.Lock()
