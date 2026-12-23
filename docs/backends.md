@@ -1627,8 +1627,13 @@ it keeps working. A repo whose hook uses `launch_cmd` is refused.
   sandbox's ssh connection, and proves every file identical there before it
   installs it. The store is the session's account scope when it has one, else
   the sandbox user's own (`CLAUDE_CONFIG_DIR` or `~/.claude`, `CODEX_HOME` or
-  `~/.codex`). The agent then resumes it, with a short notice that it moved
-  (plus `--brief`, if given). Any other agent, a conversation that is no longer
+  `~/.codex`). A store that already holds a different file at any of those
+  paths refuses the carry: nothing there is overwritten. The local transcript
+  stays where it is. The agent resumes the copy only when the sandbox's
+  agent-server confirms at launch that its store can, and then gets a short
+  notice that it moved (plus `--brief`, if given). If it cannot, the agent
+  starts fresh, and the reason says the copy stays in the sandbox's store under
+  its conversation id. Any other agent, a conversation that is no longer
   the newest, or a copy that fails starts fresh with a brief instead
   (`--brief`, or the session's stored prompt, plus what is on the branch);
   nothing of a failed copy is left behind. The output's `conversation` object,

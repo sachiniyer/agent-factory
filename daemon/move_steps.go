@@ -35,11 +35,11 @@ type hookMoveSteps struct {
 	// tmp is the move's scratch dir; carry the conversation PlanMoveCarry
 	// located after the stop, carried the copy proven installed in the sandbox,
 	// and carryReason why there is none.
-	tmp                       string
-	carry                     *session.MoveCarry
-	carried                   *session.AgentConversationData
-	carryReason, freshMission string
-	ledgered                  bool
+	tmp         string
+	carry       *session.MoveCarry
+	carried     *session.AgentConversationData
+	carryReason string
+	ledgered    bool
 
 	workspace, leftBehind, headSHA string
 }
@@ -149,7 +149,7 @@ func (st *hookMoveSteps) StopSource(context.Context, move.Session) error {
 	brief := st.source.BuildMissionBrief(st.source.CurrentAgentName(), st.brief, session.HandoffReasonManual)
 	brief.From = st.source.CurrentAgentName() + " on this session's local worktree"
 	brief.CrossAgent = true
-	st.freshMission, st.mission, st.headSHA = brief.Render(), brief.Render(), brief.Work.HeadSHA
+	st.mission, st.headSHA = brief.Render(), brief.Work.HeadSHA
 	// Located now that the agent is stopped: nothing appends to it any more.
 	st.carry, st.carryReason = st.source.PlanMoveCarry()
 	return nil
@@ -246,13 +246,31 @@ func (st *hookMoveSteps) SyncAccount(context.Context, move.Session, move.Host) e
 		return nil
 	}
 	st.carried = &conv
+	return nil
+}
+
+// settleCarry counts the carry only when the launch's reply says the sandbox's
+// store could resume it, and picks the mission to match: a short notice for a
+// resumed conversation, the full brief for a fresh one.
+func (st *hookMoveSteps) settleCarry() {
+	if st.carried == nil {
+		return
+	}
+	if ok, answered := st.dest.LaunchConversationResumable(); !ok {
+		why := "the sandbox's agent-server found it unresumable"
+		if !answered {
+			why = "the sandbox's agent-server gave no verdict on it"
+		}
+		st.carryReason = fmt.Sprintf("the conversation was copied to the sandbox, but %s, so the agent starts a fresh conversation with the usual brief; the copy stays in the sandbox's store under conversation %s", why, st.carried.ID)
+		st.carried = nil
+		return
+	}
 	st.mission = "This session moved from its local worktree to a hook sandbox, and your conversation came with it. " +
 		"You now work in " + st.workspace + ", on the same branch, with the uncommitted work verified there. " +
 		"The local worktree was moved aside; leave it alone."
 	if strings.TrimSpace(st.brief) != "" {
 		st.mission += "\n\n" + st.brief
 	}
-	return nil
 }
 
 // conversation is what the moved agent can read of its conversation.
@@ -276,6 +294,7 @@ func (st *hookMoveSteps) StartAgent(context.Context, move.Session, move.Host) er
 	if !alive {
 		return fmt.Errorf("the sandbox's agent is not running after its launch")
 	}
+	st.settleCarry()
 	return nil
 }
 

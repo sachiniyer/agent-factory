@@ -751,6 +751,7 @@ type Instance struct {
 	// store held a transcript for it, rather than resuming it: the id survived
 	// and its history did not.
 	launchStartedOnCarried bool
+	launchResumable        *bool // the last remote launch's verdict on the conversation it sent (#8656); mu
 
 	// reportedConversation is the last conversation a remote agent-server reported
 	// (recordReportedConversationFrom), held until the daemon-side agent tab exists to

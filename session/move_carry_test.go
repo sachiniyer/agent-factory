@@ -1,10 +1,12 @@
 package session
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
 
+	sessiongit "github.com/sachiniyer/agent-factory/session/git"
 	"github.com/sachiniyer/agent-factory/session/tmux"
 	"github.com/stretchr/testify/require"
 )
@@ -113,4 +115,71 @@ func TestMoveConversationPinAndUnsupportedAgent(t *testing.T) {
 	carry, reason := inst.PlanMoveCarry()
 	require.Nil(t, carry)
 	require.Contains(t, reason, "cannot be carried")
+}
+
+// #8656 PR 3 review: a store that already holds a different file at a carried
+// path — the transcript or any per-session file — refuses the whole carry
+// before anything is installed; an identical file is left as it is.
+func TestCarryConversationNeverOverwrites(t *testing.T) {
+	for name, rel := range map[string]string{"transcript": moveCarryTestID + ".jsonl", "aux": moveCarryTestID + "/tool-results/r1.txt"} {
+		t.Run(name, func(t *testing.T) {
+			store := t.TempDir()
+			t.Setenv("CLAUDE_CONFIG_DIR", store)
+			f := newCarryFixture(t, tmux.ProgramClaude)
+			real, err := filepath.EvalSymlinks(f.worktree)
+			require.NoError(t, err)
+			project := filepath.Join(store, "projects", claudeProjectName(real))
+			require.NoError(t, os.MkdirAll(filepath.Dir(filepath.Join(project, rel)), 0o700))
+			require.NoError(t, os.WriteFile(filepath.Join(project, rel), []byte("another conversation"), 0o600))
+
+			_, err = f.sandbox(false).CarryConversation(f.carry, t.TempDir())
+			require.ErrorContains(t, err, "already holds a different")
+			got, rerr := os.ReadFile(filepath.Join(project, rel))
+			require.NoError(t, rerr)
+			require.Equal(t, "another conversation", string(got), "nothing is overwritten")
+			if name == "aux" {
+				require.NoFileExists(t, filepath.Join(project, moveCarryTestID+".jsonl"), "nothing is installed")
+			}
+		})
+	}
+}
+
+// #8656 PR 3 review: the install script's text is fixed — paths travel in the
+// archive's manifest — so a long conversation with thousands of per-session
+// files carries like a short one, and no argument grows with it.
+func TestCarryConversationWithManyFiles(t *testing.T) {
+	store := t.TempDir()
+	t.Setenv("CLAUDE_CONFIG_DIR", store)
+	f := newCarryFixture(t, tmux.ProgramClaude)
+	dir := filepath.Join(f.src, f.carry.c.aux, "subagents")
+	require.NoError(t, os.MkdirAll(dir, 0o700))
+	for n := range 2000 {
+		require.NoError(t, os.WriteFile(filepath.Join(dir, fmt.Sprintf("agent %04d.jsonl", n)), []byte(fmt.Sprint(n)), 0o600))
+	}
+	_, err := f.sandbox(false).CarryConversation(f.carry, t.TempDir())
+	require.NoError(t, err)
+	real, err := filepath.EvalSymlinks(f.worktree)
+	require.NoError(t, err)
+	entries, err := os.ReadDir(filepath.Join(store, "projects", claudeProjectName(real), moveCarryTestID, "subagents"))
+	require.NoError(t, err)
+	require.Len(t, entries, 2000)
+	for _, s := range f.recorder.scripts {
+		require.Less(t, len(s), 4096, "the script does not grow with the conversation")
+	}
+}
+
+// #8656 PR 3 review: the agent-server's verdict for a move's launch is whether
+// its own store holds the conversation — here a codex rollout by id.
+func TestConversationResumableForLaunch(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("CODEX_HOME", home)
+	inst, err := NewInstance(InstanceOptions{Title: "c", Path: t.TempDir(), Program: "codex"})
+	require.NoError(t, err)
+	gw, err := sessiongit.NewGitWorktreeFromStorage(inst.Path, inst.Path, inst.Title, "main", "", false, true)
+	require.NoError(t, err)
+	inst.SetGitWorktreeForTest(gw)
+	conv := AgentConversationData{Agent: tmux.ProgramCodex, ID: moveCarryTestID}
+	require.False(t, inst.ConversationResumableForLaunch(conv))
+	writeCodexRolloutFile(t, home, "rollout-2026-12-23T01-02-03-"+moveCarryTestID+".jsonl")
+	require.True(t, inst.ConversationResumableForLaunch(conv))
 }

@@ -173,6 +173,9 @@ func (s *remoteAgentServer) Launch(firstTimeSetup bool) error {
 		if s.inst != nil && resp.Conversation != nil {
 			s.inst.recordReportedConversationFrom(s.rc, *resp.Conversation)
 		}
+		if s.inst != nil {
+			s.inst.noteLaunchResumable(resp.ConversationResumable)
+		}
 		if s.inst != nil && resp.SetupHookFailed != "" {
 			s.inst.noteSetupHookFailure(resp.SetupHookFailed)
 		}

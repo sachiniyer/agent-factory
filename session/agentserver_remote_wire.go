@@ -35,6 +35,10 @@ type agentLifecycleReq struct {
 // agentLaunchResp carries back the conversation the server launched or resumed.
 type agentLaunchResp struct {
 	Conversation *AgentConversationData `json:"conversation,omitempty"`
+	// ConversationResumable is the server's verdict, before an adopted launch,
+	// on whether this host's store could resume the recorded conversation it
+	// was sent (#8656). Absent when none was sent or the server predates it.
+	ConversationResumable *bool `json:"conversation_resumable,omitempty"`
 	// TabsRestored and TabsGone answer a restart adoption's Tabs: the ids rebound
 	// to a live session, and the ids whose session tmux confirmed absent.
 	TabsRestored []string `json:"tabs_restored,omitempty"`

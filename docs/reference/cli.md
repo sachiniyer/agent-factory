@@ -3169,9 +3169,10 @@ docker or hook sessions, cannot be handed off yet.
 --backend hook moves a local session to a provision_cmd hook sandbox, keeping
 its title, mailbox, parent, account and branch. It changes one thing, so it
 cannot be combined with --to or --account. The agent must be idle; it is
-stopped first. A claude or codex conversation moves with it and is resumed in
-the sandbox, once the copy there is verified; the agent gets a short notice
-(plus --brief, if given). Any other agent, or a copy that fails, starts fresh
+stopped first. A claude or codex conversation is copied to the sandbox,
+verified there, never over a different file, and resumed once the sandbox
+confirms it can; the agent gets a short notice (plus --brief, if given). The
+local transcript stays where it is. Any other agent, or a copy that fails, starts fresh
 with a brief (--brief, or the session's stored prompt), and the output's
 conversation.carry_failure says why.
 Committed work and uncommitted and untracked files move and are verified on

@@ -439,3 +439,30 @@ func TestMoveCommitLedgersTheConversationOutcome(t *testing.T) {
 		})
 	}
 }
+
+// #8656 PR 3 review: a copied conversation counts as carried only when the
+// launch's reply says the sandbox's store could resume it; only then does the
+// agent get the short notice. Otherwise it starts fresh with the full brief, and
+// the reason says the copy stays in the sandbox's store under its id.
+func TestMoveCarryCountsOnlyWhatTheLaunchConfirms(t *testing.T) {
+	yes, no := true, false
+	for name, verdict := range map[string]*bool{"resumable": &yes, "unresumable": &no, "no verdict": nil} {
+		t.Run(name, func(t *testing.T) {
+			manager, repoID, repoPath := newStatusTestManager(t)
+			inst := registerHandoffSubject(t, manager, repoID, repoPath, "mover", &handoffBackend{FakeBackend: session.NewFakeBackend()})
+			inst.SetLaunchResumableForTest(verdict)
+			st := &hookMoveSteps{m: manager, source: inst, dest: inst, mission: "the full brief", workspace: "/sandbox/wt",
+				carried: &session.AgentConversationData{Agent: "claude", ID: "conv-outgoing-42"}}
+			st.settleCarry()
+			if verdict != nil && *verdict {
+				require.Equal(t, session.HandoffConversation{Carried: true}, st.conversation())
+				require.Contains(t, st.mission, "your conversation came with it")
+				return
+			}
+			require.Nil(t, st.carried)
+			require.Equal(t, "the full brief", st.mission)
+			require.False(t, st.conversation().Carried)
+			require.Contains(t, st.conversation().CarryFailure, "stays in the sandbox's store under conversation conv-outgoing-42")
+		})
+	}
+}
