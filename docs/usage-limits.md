@@ -1393,6 +1393,19 @@ af accounts handoff reset quarantine [--path <file-or-account-home>]
   stopped mover is never silent. Ordinary wait-for-reset resume —
   including a `limit_account_candidates` auto-swap — is *not* gated by the
   halt record: it is a different mechanism with its own rails.
+- **What an automatic move records.** Nothing moves today, but the rules
+  are fixed: a move is counted in the recent-move ledger before its agent
+  is stopped, so a crash over-counts rather than under-counts. When every
+  candidate refuses, or a move goes back to its own account and
+  conversation because the conversation couldn't be carried, the session
+  gets a `refused_backoff` backoff. When a carried launch loses its agent
+  and af can't tell whether it did work on the new account, af launches
+  nothing and halts the mover (`carried-launch-unverifiable`) whatever
+  `on_failure` says, because only a person can tell where the session's
+  turns are. Any other failed move follows `on_failure`: the halt
+  (`move-failed`) under `halt`, a backoff under `skip`. A move that never
+  started, because another move was in flight or the session had a VS Code
+  tab, records nothing.
 - **The verbs are daemon calls on every transport.** Local runs use the
   control socket; `--daemon-url`/`AF_DAEMON_URL` targets route over the
   authenticated HTTP API (`POST /v1/HandoffStatus`, `POST /v1/HandoffReset`)

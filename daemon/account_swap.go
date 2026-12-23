@@ -489,6 +489,12 @@ func (m *Manager) commitNewAccountSwapIdentity(
 	if err != nil {
 		return true, nil, fmt.Errorf("no configured account can replace the limited identity for %q: %w", requestedTitle, err)
 	}
+	if scheduled.engine {
+		// Counted before teardown (R6): a crash over-counts, never under.
+		if err := m.recordHandoffMoveStart(repoID, instance, admitted); err != nil {
+			return true, nil, &handoffAdmissionError{err: fmt.Errorf("record the automatic move of %q before teardown: %w", requestedTitle, err)}
+		}
+	}
 	admitted.fallbackDue = fallbackDue
 	// Update the scheduler-owned opportunity too: the first candidate can be
 	// unprovable while a later explicitly configured one is admitted, and the

@@ -25,8 +25,16 @@ import (
 //     that candidate, and if all refuse nothing is touched.
 //
 // It never requires limit_auto_resume: the engine, not the limit scheduler,
-// is the mover for the sessions it governs.
-func (m *Manager) admitHandoffSwap(instance *session.Instance, global *config.Config, order []string) (*autoAccountSwap, error) {
+// is the mover for the sessions it governs. Every refusal is a
+// *handoffAdmissionError, so the rails can tell a refused move from one
+// that never started.
+func (m *Manager) admitHandoffSwap(instance *session.Instance, global *config.Config, order []string) (admitted *autoAccountSwap, err error) {
+	defer func() {
+		var typed *handoffAdmissionError
+		if err != nil && !errors.As(err, &typed) {
+			err = &handoffAdmissionError{err: err}
+		}
+	}()
 	if instance == nil || !accountSwapResumeEligible(instance) || !instance.SupportsAutomaticAccountSwap() {
 		return nil, errors.New("the session is not at a limit an automatic account move can replace")
 	}
@@ -68,10 +76,11 @@ func (m *Manager) admitHandoffSwap(instance *session.Instance, global *config.Co
 		return nil, err
 	}
 	if len(candidates) == 0 {
-		return nil, errors.New("no account the engine chose is still configured, registered and without current limit evidence")
+		return nil, &handoffAdmissionError{refused: true,
+			err: errors.New("no account the engine chose is still configured, registered and without current limit evidence")}
 	}
 	limitedAccount, _ := instance.LimitAccount()
-	return preflightAccountSwapCandidates(&autoAccountSwap{
+	admitted, err = preflightAccountSwapCandidates(&autoAccountSwap{
 		engine:               true,
 		from:                 limitedAccount,
 		previousAccount:      current,
@@ -84,6 +93,11 @@ func (m *Manager) admitHandoffSwap(instance *session.Instance, global *config.Co
 	}, func(name string) error {
 		return instance.ValidateAccountSwapRequiringCarry(name, consumePin)
 	})
+	if err != nil {
+		// Every candidate refused to carry the conversation.
+		return nil, &handoffAdmissionError{err: err, refused: true}
+	}
+	return admitted, nil
 }
 
 // accountMoveInFlight names a session whose account move is unfinished — a
