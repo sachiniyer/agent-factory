@@ -188,7 +188,7 @@ func (m *Manager) PruneSessions(req PruneSessionsRequest) (PruneSessionsResponse
 	if olderThan == "" {
 		return resp, fmt.Errorf("older_than is required — prune is deliberately opt-in and never guesses a retention period")
 	}
-	duration, err := session.ParseAgeDuration(olderThan)
+	duration, err := config.ParseAgeDuration(olderThan)
 	if err != nil || duration <= 0 {
 		return resp, fmt.Errorf("older_than %q is not a positive duration (for example \"30d\" or \"720h\" for thirty days)", req.OlderThan)
 	}

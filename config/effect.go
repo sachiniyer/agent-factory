@@ -71,6 +71,8 @@ var keyEffectClasses = map[string]EffectClass{
 	"remote_env":                     EffectAppliedLive,
 	"on_archive_command":             EffectAppliedLive,
 	"move_cmd":                       EffectAppliedLive,
+	"archive_cleanup_command":        EffectAppliedLive,
+	"archive_cleanup_after":          EffectAppliedLive,
 	"sandbox_agent_config":           EffectAppliedLive,
 	"worktree_root":                  EffectAppliedLive,
 	"projects_root":                  EffectAppliedLive,

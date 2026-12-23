@@ -161,6 +161,10 @@ Settable keys:
   on_archive_command         shell command run before a local worktree moves into the archive, or "" to disable
   move_cmd                   script run on the daemon host when moving a live session to a
                              sandbox, or "" for none (global-only)
+  archive_cleanup_after      age (e.g. 30d, 2w, 720h) after which the daemon runs archive_cleanup_command
+                             for an archived session, or "" to disable (global-only)
+  archive_cleanup_command    shell command run once per archived session past archive_cleanup_after,
+                             e.g. af sessions prune --id "$AF_SESSION_ID" --older-than 30d --apply --yes (global-only)
   worktree_root              subdirectory | sibling
   projects_root              absolute path on the daemon host where af projects add <git-url> clones (default <af home>/projects)
   detach_keys                string (e.g. ctrl-w)

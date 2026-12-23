@@ -73,6 +73,8 @@ var globalConfigReadOrder = []string{
 	"branch_prefix",
 	"on_archive_command",
 	"move_cmd",
+	"archive_cleanup_command",
+	"archive_cleanup_after",
 	"worktree_root",
 	"projects_root",
 	"detach_keys",

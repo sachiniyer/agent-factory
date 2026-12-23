@@ -159,16 +159,20 @@ var keyDiff = map[string]func(a, b *config.Config) bool{
 	"remote_env": func(a, b *config.Config) bool {
 		return !reflect.DeepEqual(a.RemoteEnv, b.RemoteEnv)
 	},
-	"on_archive_command":   func(a, b *config.Config) bool { return a.OnArchiveCommand != b.OnArchiveCommand },
-	"move_cmd":             func(a, b *config.Config) bool { return a.MoveCmd != b.MoveCmd },
-	"sandbox_agent_config": func(a, b *config.Config) bool { return !reflect.DeepEqual(a.SandboxAgentConfig, b.SandboxAgentConfig) },
-	"worktree_root":        func(a, b *config.Config) bool { return a.WorktreeRoot != b.WorktreeRoot },
-	"projects_root":        func(a, b *config.Config) bool { return a.ProjectsRoot != b.ProjectsRoot },
-	"vscode_server_binary": func(a, b *config.Config) bool { return a.VSCodeServerBinary != b.VSCodeServerBinary },
-	"daemon_poll_interval": func(a, b *config.Config) bool { return a.DaemonPollInterval != b.DaemonPollInterval },
-	"log_max_size_mb":      func(a, b *config.Config) bool { return a.LogMaxSizeMB != b.LogMaxSizeMB },
-	"log_max_backups":      func(a, b *config.Config) bool { return a.LogMaxBackups != b.LogMaxBackups },
-	"limit_auto_resume":    func(a, b *config.Config) bool { return a.LimitAutoResume != b.LimitAutoResume },
+	"on_archive_command": func(a, b *config.Config) bool { return a.OnArchiveCommand != b.OnArchiveCommand },
+	"move_cmd":           func(a, b *config.Config) bool { return a.MoveCmd != b.MoveCmd },
+	"archive_cleanup_command": func(a, b *config.Config) bool {
+		return a.ArchiveCleanupCommand != b.ArchiveCleanupCommand
+	},
+	"archive_cleanup_after": func(a, b *config.Config) bool { return a.ArchiveCleanupAfter != b.ArchiveCleanupAfter },
+	"sandbox_agent_config":  func(a, b *config.Config) bool { return !reflect.DeepEqual(a.SandboxAgentConfig, b.SandboxAgentConfig) },
+	"worktree_root":         func(a, b *config.Config) bool { return a.WorktreeRoot != b.WorktreeRoot },
+	"projects_root":         func(a, b *config.Config) bool { return a.ProjectsRoot != b.ProjectsRoot },
+	"vscode_server_binary":  func(a, b *config.Config) bool { return a.VSCodeServerBinary != b.VSCodeServerBinary },
+	"daemon_poll_interval":  func(a, b *config.Config) bool { return a.DaemonPollInterval != b.DaemonPollInterval },
+	"log_max_size_mb":       func(a, b *config.Config) bool { return a.LogMaxSizeMB != b.LogMaxSizeMB },
+	"log_max_backups":       func(a, b *config.Config) bool { return a.LogMaxBackups != b.LogMaxBackups },
+	"limit_auto_resume":     func(a, b *config.Config) bool { return a.LimitAutoResume != b.LimitAutoResume },
 	"limit_account_candidates": func(a, b *config.Config) bool {
 		return !reflect.DeepEqual(a.LimitAccountCandidates, b.LimitAccountCandidates)
 	},
