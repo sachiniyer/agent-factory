@@ -126,7 +126,7 @@ func lastTopLevelJSONMembers(raw []byte, names ...string) (values [][]byte, ok b
 		for k, name := range names {
 			if string(key) == name {
 				values[k] = raw[start:end]
-			} else if len(key) == len(name) && bytes.EqualFold(key, []byte(name)) {
+			} else if bytes.EqualFold(key, []byte(name)) {
 				// A differently-cased spelling of the same name: encoding/json
 				// fold-matches it onto the same field and the LAST fold-match
 				// wins, so which member the decoder sees depends on ordering

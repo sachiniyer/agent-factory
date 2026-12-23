@@ -56,7 +56,14 @@ func UpdateRepoInstanceRows(repoID string, fn func(keys []InstanceRowKey) (map[i
 		// — so it skips the whole-file proof.
 		last, _ := lastInstanceRowsWrite.Load(path)
 		lastData, _ := last.([]byte)
-		current := (len(data) > 0 && bytes.Equal(data, lastData)) || ProveJSONSchemaVersion(data, InstancesSchemaVersion)
+		ownBytes := len(data) > 0 && bytes.Equal(data, lastData)
+		if !ownBytes {
+			// Gone or rewritten since: the remembered bytes prove nothing
+			// any more, and holding a whole file for a repo that may never
+			// be written again is a leak.
+			lastInstanceRowsWrite.Delete(path)
+		}
+		current := ownBytes || ProveJSONSchemaVersion(data, InstancesSchemaVersion)
 		var array json.RawMessage
 		if current {
 			array, err = instancesArrayInCurrentEnvelope(data)

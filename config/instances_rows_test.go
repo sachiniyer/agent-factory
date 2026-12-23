@@ -199,3 +199,21 @@ func TestUpdateRepoInstanceRows_ForeignRewriteIsProvedAgain(t *testing.T) {
 		require.Contains(t, string(repoFileBytes(t, "foreign")), `"note": "by hand"`)
 	})
 }
+
+// The bytes remembered from the last in-place write go when the file does: a
+// repo whose instances file vanished does not keep a whole file in memory.
+func TestUpdateRepoInstanceRows_ForgetsAVanishedFile(t *testing.T) {
+	t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
+	saveRows(t, "gone", rowsFixture(2))
+	replaceRows(t, "gone", func([]InstanceRowKey) (map[int]json.RawMessage, error) {
+		return map[int]json.RawMessage{0: json.RawMessage(`{"id":"id-0","title":"row-0","status":4}`)}, nil
+	})
+	path := mustRepoPath(t, "gone")
+	_, held := lastInstanceRowsWrite.Load(path)
+	require.True(t, held, "premise: the write is remembered")
+
+	require.NoError(t, os.Remove(path))
+	replaceRows(t, "gone", func([]InstanceRowKey) (map[int]json.RawMessage, error) { return nil, nil })
+	_, held = lastInstanceRowsWrite.Load(path)
+	require.False(t, held)
+}
