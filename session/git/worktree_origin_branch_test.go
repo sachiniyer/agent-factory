@@ -174,3 +174,33 @@ func TestSetup_OriginBranchDeletedOnOriginStartsFromOriginHead(t *testing.T) {
 	assert.False(t, gw.ContinuedOriginBranch())
 	branchTip(t, checkout, "refs/remotes/origin/"+branch) // still there: never pruned
 }
+
+// TestSetup_NoOriginDefaultBranchDoesNotContinue: without a resolvable origin
+// default branch (no origin/HEAD, main or master), af cannot tell work from a
+// leftover, so the create keeps today's base (local HEAD).
+func TestSetup_NoOriginDefaultBranchDoesNotContinue(t *testing.T) {
+	sandboxHome(t)
+	root := testguard.CanonicalTempDir(t)
+	source := createGitRepo(t)
+	runGit(t, source, "checkout", "-q", "-b", "trunk")
+	runGit(t, source, "commit", "--allow-empty", "-m", "init")
+	bare := filepath.Join(root, "origin.git")
+	runGit(t, root, "clone", "-q", "--bare", source, bare)
+	checkout := filepath.Join(root, "checkout")
+	runGit(t, root, "clone", "-q", bare, checkout)
+	runGit(t, checkout, "remote", "set-head", "origin", "-d")
+
+	gw, _, err := NewGitWorktree(checkout, "headless", branchPrefixForTest(t))
+	require.NoError(t, err)
+	branch := gw.GetBranchName()
+	pusher := filepath.Join(root, "pusher")
+	runGit(t, root, "clone", "-q", bare, pusher)
+	runGit(t, pusher, "checkout", "-q", "-b", branch)
+	commitFile(t, pusher, "work.txt", "work")
+	runGit(t, pusher, "push", "-q", "origin", branch)
+	localHead := branchTip(t, checkout, "HEAD")
+
+	require.NoError(t, gw.Setup())
+	assert.Equal(t, localHead, branchTip(t, gw.GetWorktreePath(), "HEAD"))
+	assert.False(t, gw.ContinuedOriginBranch())
+}

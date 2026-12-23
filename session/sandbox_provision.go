@@ -12,6 +12,7 @@ import (
 	"github.com/sachiniyer/agent-factory/internal/runtimetoken"
 	"github.com/sachiniyer/agent-factory/internal/sessionenv"
 	"github.com/sachiniyer/agent-factory/internal/unixurl"
+	"github.com/sachiniyer/agent-factory/log"
 	"github.com/sachiniyer/agent-factory/session/tmux"
 )
 
@@ -280,12 +281,14 @@ func (w *sandboxWorkspace) cloneWorkspace(cloneTimeout, shortTimeout time.Durati
 	}
 	out, err := w.runCredentialedGit(cloneTimeout, clone)
 	if err != nil {
+		// The origin URL and git's output can carry an embedded credential
+		// (https://user:secret@host/…), so the message is redacted.
+		msg := fmt.Sprintf("cloning %q on the remote failed (is git installed, and the URL reachable from the remote host?): %s",
+			w.spec.CloneURL, strings.TrimSpace(string(out)))
 		if hint := unreachableOriginHint(w.spec.CloneURL); hint != "" {
-			return fmt.Errorf("cloning %q on the remote failed: %s: %s: %w",
-				w.spec.CloneURL, hint, strings.TrimSpace(string(out)), err)
+			msg = fmt.Sprintf("cloning %q on the remote failed: %s: %s", w.spec.CloneURL, hint, strings.TrimSpace(string(out)))
 		}
-		return fmt.Errorf("cloning %q on the remote failed (is git installed, and the URL reachable from the remote host?): %s: %w",
-			w.spec.CloneURL, strings.TrimSpace(string(out)), err)
+		return fmt.Errorf("%s: %w", log.RedactCredentials(msg), err)
 	}
 	if credentialCommand := w.persistCredentialCommand(); credentialCommand != "" {
 		out, err = w.shell.Run(shortTimeout, credentialCommand, nil, true)

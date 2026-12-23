@@ -1,6 +1,8 @@
 package session
 
 import (
+	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"testing"
@@ -97,4 +99,30 @@ func TestCloneWorkspaceNamesUnreachableOrigin(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "is a path on the daemon's machine, which the remote host cannot read")
 	assert.Contains(t, err.Error(), "does not exist", "git's own diagnostic is kept")
+}
+
+// echoingFailShell fails every command with output that echoes a URL, as git
+// does when a clone cannot reach its origin.
+type echoingFailShell struct{ out string }
+
+func (s echoingFailShell) Run(time.Duration, string, io.Reader, bool) ([]byte, error) {
+	return []byte(s.out), errors.New("exit status 128")
+}
+
+// TestCloneWorkspaceRedactsOriginCredential: an origin URL carrying a password
+// must not reach the clone-failure error, neither from the URL af prints nor
+// from git's echoed output.
+func TestCloneWorkspaceRedactsOriginCredential(t *testing.T) {
+	// The brief's URL (a dotless host, so the hinted message) and one with a
+	// domain, which gets the generic message.
+	for _, url := range []string{"https://user:secret@host/x.git", "https://user:secret@git.example.com/x.git"} {
+		w := &sandboxWorkspace{
+			shell:      echoingFailShell{out: "fatal: unable to access '" + url + "/': Could not resolve host"},
+			SessionDir: t.TempDir(), spec: ProvisionSpec{CloneURL: url},
+		}
+		err := w.cloneWorkspace(time.Minute, time.Minute)
+		require.Error(t, err)
+		assert.NotContains(t, err.Error(), ":secret@", url)
+		assert.Contains(t, err.Error(), "user:[redacted-secret]@", url)
+	}
 }

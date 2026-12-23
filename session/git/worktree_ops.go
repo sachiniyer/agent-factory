@@ -388,21 +388,23 @@ func (g *GitWorktree) setupFromExistingBranch() error {
 // origin: before continuing, ls-remote must confirm origin still holds the
 // branch at the same commit. The user's refs are never pruned.
 func (g *GitWorktree) originBranchToContinue(originHead string) string {
+	// Without origin's default branch, af cannot tell work from a leftover.
+	if originHead == "" {
+		return ""
+	}
 	out, err := g.runGitLocalCommand(g.repoPath, "rev-parse", "--verify", "--quiet",
 		"refs/remotes/origin/"+g.branchName+"^{commit}")
 	if err != nil {
 		return ""
 	}
 	tip := strings.TrimSpace(out)
-	if originHead != "" {
-		_, err = g.runGitLocalCommand(g.repoPath, "merge-base", "--is-ancestor", tip, originHead)
-		var exitErr *exec.ExitError
-		if err == nil || errors.Is(err, context.DeadlineExceeded) || !errors.As(err, &exitErr) || exitErr.ExitCode() != 1 {
-			return ""
-		}
-		if g.squashMerged(originHead, tip) {
-			return ""
-		}
+	_, err = g.runGitLocalCommand(g.repoPath, "merge-base", "--is-ancestor", tip, originHead)
+	var exitErr *exec.ExitError
+	if err == nil || errors.Is(err, context.DeadlineExceeded) || !errors.As(err, &exitErr) || exitErr.ExitCode() != 1 {
+		return ""
+	}
+	if g.squashMerged(originHead, tip) {
+		return ""
 	}
 	remote, err := g.runGitNetworkCommand(g.repoPath, "ls-remote", "--exit-code", "origin", "refs/heads/"+g.branchName)
 	if err != nil {
@@ -493,10 +495,8 @@ func (g *GitWorktree) setupNewWorktree() error {
 		// The diff base of a continued branch is its merge-base with origin's
 		// default branch, as setupFromExistingBranch computes for a local one,
 		// so the session's diff shows the history it continues.
-		if originHead != "" {
-			if mb, err := g.runGitCommand(g.repoPath, "merge-base", originHead, tip); err == nil {
-				diffBase = strings.TrimSpace(mb)
-			}
+		if mb, err := g.runGitCommand(g.repoPath, "merge-base", originHead, tip); err == nil {
+			diffBase = strings.TrimSpace(mb)
 		}
 	}
 	if baseCommit == "" {
