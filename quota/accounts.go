@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/sachiniyer/agent-factory/handoff"
 	"github.com/sachiniyer/agent-factory/internal/printsafety"
 )
 
@@ -74,8 +75,9 @@ type MoverStatus struct {
 	// Halted is a recorded mover halt (on_failure = "halt").
 	Halted bool
 	// HaltReason and HaltAt are the recorded halt's fields.
-	HaltReason string
-	HaltAt     time.Time
+	HaltReason  string
+	HaltSession string // the title (or key) of the session the halt names
+	HaltAt      time.Time
 	// ModeUnknown means the config could not be read, so the configured mode
 	// is unknowable — reporting "off" would be a guess. A recorded halt still
 	// wins: the halt is a fact on disk, not a config claim.
@@ -99,12 +101,20 @@ func (m MoverStatus) String() string {
 	case m.StateUnreadable:
 		base = "state file unreadable"
 	case m.Halted:
-		if reason := printsafety.Field(m.HaltReason); reason == "" {
-			base = fmt.Sprintf("halted since %s", m.HaltAt.UTC().Format(time.RFC3339))
-		} else {
-			base = fmt.Sprintf("halted: %s since %s", reason, m.HaltAt.UTC().Format(time.RFC3339))
+		base = "halted"
+		if reason := printsafety.Field(m.HaltReason); reason != "" {
+			base += ": " + reason
 		}
-		base += " · clear with af accounts handoff reset halt"
+		session := printsafety.Field(m.HaltSession)
+		if session != "" {
+			base += " (session " + session + ")"
+		}
+		base += " since " + m.HaltAt.UTC().Format(time.RFC3339)
+		remedy := "clear with af accounts handoff reset halt"
+		if session != "" && m.HaltReason == handoff.HaltCarriedLaunchUnverifiable {
+			remedy = "settle " + session + " first (hand it off or kill it), then " + remedy
+		}
+		base += " · " + remedy
 	case m.ModeUnknown:
 		base = "configured mode unknown"
 	case m.Mode == "":

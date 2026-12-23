@@ -219,6 +219,10 @@ type GitWorktree struct {
 	// itself (via setupNewWorktree). When false, Cleanup() must NOT delete the
 	// branch because it pre-existed and likely contains user work.
 	branchCreatedByUs bool
+	// continuedOriginBranch is set when setupNewWorktree made the branch from
+	// an existing origin/<branch> with unmerged work (#5571 W8.7). In memory
+	// only: the instance copies it onto its row right after Setup.
+	continuedOriginBranch bool
 	// seededWorkspace is true when this worktree is a pre-seeded checkout a
 	// remote provision adopted (provision_cmd's "workspace_seed", #5571 W11,
 	// NewGitWorktreeSeeded). The checkout and its branch belong to the

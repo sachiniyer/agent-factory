@@ -80,7 +80,7 @@ func TestHandoffStatus_ReportsModeRecordsAndEngagement(t *testing.T) {
 	haltAt := time.Date(2026, 11, 6, 8, 0, 0, 0, time.UTC)
 	until := time.Now().Add(time.Hour)
 	moveAt := time.Date(2026, 11, 6, 9, 30, 0, 0, time.UTC)
-	require.NoError(t, store.RecordHalt("move-failed", haltAt))
+	require.NoError(t, store.RecordHalt("move-failed", "", "", haltAt))
 	require.NoError(t, rails.SetRefusedUntil("sess-gone", until))
 	// A dead backoff is dead history — the engine no longer honors it, so
 	// status must not report it (#6776 review).
@@ -159,7 +159,7 @@ func TestHandoffStatus_ReportsResolvedPersonalProjectMode(t *testing.T) {
 func TestHandoffStatus_FailsClosedOnCorruptState(t *testing.T) {
 	s := handoffStatusFixture(t, config.AccountHandoffModeOff)
 	store, rails := handoffStatusStores(t)
-	require.NoError(t, store.RecordHalt("move-failed", time.Now()))
+	require.NoError(t, store.RecordHalt("move-failed", "", "", time.Now()))
 	require.NoError(t, os.WriteFile(store.Path(), []byte("{not json"), 0o600))
 
 	var resp HandoffStatusResponse
@@ -183,7 +183,7 @@ func TestHandoffStatus_FailsClosedOnCorruptState(t *testing.T) {
 func TestHandoffReset_ClearsOnlyTheNamedRecord(t *testing.T) {
 	s := handoffStatusFixture(t, config.AccountHandoffModeShadow)
 	store, rails := handoffStatusStores(t)
-	require.NoError(t, store.RecordHalt("move-failed", time.Now()))
+	require.NoError(t, store.RecordHalt("move-failed", "", "", time.Now()))
 	require.NoError(t, rails.SetRefusedUntil("sess-1", time.Now().Add(time.Hour)))
 	require.NoError(t, rails.RecordMove("sess-1", "codex", "account-b", time.Now()))
 
@@ -264,7 +264,7 @@ func TestResumeLimitedSessions_IgnoresRecordedHandoffHalt(t *testing.T) {
 	// newAutoResumeManager's newStatusTestManager pins AGENT_FACTORY_HOME.
 	store, err := handoff.DefaultStore()
 	require.NoError(t, err)
-	require.NoError(t, store.RecordHalt("move-failed", base))
+	require.NoError(t, store.RecordHalt("move-failed", "", "", base))
 
 	advance(time.Hour + limitResumeGrace + time.Second)
 	manager.ResumeLimitedSessions()

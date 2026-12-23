@@ -1398,15 +1398,18 @@ af accounts handoff reset quarantine [--path <file-or-account-home>]
   halt record: it is a different mechanism with its own rails.
 - **What an automatic move records.** Nothing moves today, but the rules
   are fixed: a move is counted in the recent-move ledger before its agent
-  is stopped, so a crash over-counts rather than under-counts, and it stays
-  counted if the move is then refused. When every
+  is stopped, so a crash over-counts rather than under-counts. Every
+  admitted move counts, including one refused or failed later. When every
   candidate refuses, or a move goes back to its own account and
   conversation because the conversation couldn't be carried, the session
   gets a `refused_backoff` backoff. When a carried launch loses its agent
   and af can't tell whether it did work on the new account, af launches
   nothing and halts the mover (`carried-launch-unverifiable`) whatever
   `on_failure` says, because only a person can tell where the session's
-  turns are. Any other failed move follows `on_failure`: the halt
+  turns are. The halt names its session, and the `mover:` line says to
+  settle it (hand it off or kill it) before `af accounts handoff reset
+  halt`; clearing first just halts again on the next retry. The same halt
+  recorded again keeps its first time. Any other failed move follows `on_failure`: the halt
   (`move-failed`) under `halt`, a backoff under `skip`. A move that never
   started, because another move was in flight or the session had a VS Code
   tab, records nothing, and so does a failed retry of a move af had already

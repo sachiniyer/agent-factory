@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"cmp"
 	"fmt"
 	"sort"
 	"time"
@@ -66,6 +67,7 @@ func (s *controlServer) HandoffStatus(_ HandoffStatusRequest, resp *HandoffStatu
 	if state.Halted != nil {
 		resp.Halted = true
 		resp.HaltReason = printsafety.Field(state.Halted.Reason)
+		resp.HaltSession = printsafety.Field(cmp.Or(state.Halted.Title, state.Halted.SessionKey))
 		at := state.Halted.At
 		resp.HaltAt = &at
 	}
