@@ -1,16 +1,18 @@
 // Tests for the selected session's answered `af ask` history (#8448 follow-up):
 // the read and its fallback for an older daemon, the sync's fencing, and the
-// collapsed "Answered questions (N)" list in the question panel and slot.
+// "Answered questions (N)" button in the session's top bar and its list (#8793).
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
 
 import { AnsweredSync } from "./answered_sync.js";
-import { installFakeDom, type FakeElement } from "./fakedom.js";
-import { answeredEntry, answeredSummary, answeredWords, QuestionPanel } from "./question_card.js";
+import { FakeEvent, installFakeDom, type FakeElement } from "./fakedom.js";
+import { answeredLabel, terminalChrome } from "./components.js";
+import { answeredEntry, answeredList, answeredWords, QuestionPanel } from "./question_card.js";
 import { QuestionSlot } from "./question_slot.js";
 import { listAnsweredQuestions, type AnsweredHistory, type QuestionView } from "./questions.js";
 import { Liveness, type SessionData } from "./types.js";
+import { AppShell } from "./ui.js";
 
 const fake = (el: HTMLElement): FakeElement => el as unknown as FakeElement;
 const flush = () => new Promise((r) => setTimeout(r, 0));
@@ -133,64 +135,156 @@ test("an answered entry shows the question, the answer, who answered and when", 
     assert.equal(li.querySelector(".af-answered-answer")?.textContent, "Postgres · “and keep SQLite for tests”");
     assert.equal(li.querySelector(".af-question-from")?.textContent, "Answered by human · 10m ago");
     assert.equal(answeredWords(answered("t", { answer: { id: "a", from: "human", created_at: "", text: "neither" } })), "“neither”");
-    assert.equal(answeredSummary(3), "Answered questions (3)");
+    assert.equal(answeredLabel(3), "Answered questions (3)");
   } finally {
     restore();
   }
 });
 
-test("the panel shows a collapsed list after the cards, keeps it open across updates, and drops it at zero", () => {
+test("the list holds the entries newest first, and says when only the newest are shown", () => {
+  const { restore } = installFakeDom();
+  try {
+    const nodes = answeredList(history(2, [answered("q2"), answered("q1")])).map(fake);
+    assert.equal(nodes.length, 1);
+    assert.deepEqual(nodes[0].querySelectorAll(".af-answered-entry").map((e) => e.dataset.questionId), ["q2", "q1"]);
+    const capped = answeredList(history(60, [answered("q3")])).map(fake);
+    assert.match(capped[1]?.textContent ?? "", /^Showing the newest 1 · /);
+  } finally {
+    restore();
+  }
+});
+
+test("the panel shows only open questions: no answered line at rest (#8793)", () => {
   const { restore } = installFakeDom();
   try {
     const host = document.createElement("div");
     const panel = new QuestionPanel(host, { answer: async () => null });
-    const el = fake(host);
-    panel.update([], history(2, [answered("q2"), answered("q1")]));
-    assert.equal(el.hidden, false, "history alone shows the panel");
-    const d = el.querySelector(".af-answered")!;
-    assert.equal(d.open, false, "collapsed by default");
-    assert.equal(d.querySelector(".af-answered-summary")?.textContent, "Answered questions (2)");
-    assert.deepEqual(d.querySelectorAll(".af-answered-entry").map((e) => e.dataset.questionId), ["q2", "q1"]);
-    d.open = true;
-    panel.update([], history(3, [answered("q3"), answered("q2"), answered("q1")]));
-    assert.equal(el.querySelector(".af-answered"), d);
-    assert.equal(d.open, true, "the user's expand survives a refresh");
-    assert.equal(d.querySelector(".af-answered-summary")?.textContent, "Answered questions (3)");
-    panel.update([], history(60, [answered("q3")]));
-    assert.match(d.querySelector(".af-answered-more")?.textContent ?? "", /^Showing the newest 1 · /);
-    panel.update([], null);
-    assert.equal(el.querySelector(".af-answered"), null);
-    assert.equal(el.hidden, true, "nothing open and no history: hidden");
+    panel.update([]);
+    assert.equal(fake(host).hidden, true);
+    assert.equal(fake(host).querySelector(".af-answered-list"), null);
   } finally {
     restore();
   }
 });
 
-test("the slot mounts for history alone and leaves the DOM when there is none (#8523)", async () => {
+test("the slot stays out of the DOM without open questions, and fills the history list from the chunk", async () => {
   const { restore } = installFakeDom();
   try {
     let loads = 0;
     const slot = new QuestionSlot({ answer: async () => null }, () => {
       loads++;
-      return Promise.resolve({ QuestionPanel } as never);
+      return Promise.resolve({ QuestionPanel, answeredList } as never);
     });
-    const el = fake(slot.el);
     const main = fake(document.createElement("div"));
     const head = fake(document.createElement("div"));
     const host = fake(document.createElement("div"));
     main.append(head, host);
     slot.mountBefore(host as unknown as HTMLElement);
-    slot.update([], history(0, []));
-    assert.equal(loads, 0, "zero answered: no fetch, no panel");
-    assert.equal(host.previousElementSibling, head);
-    slot.update([], history(1));
+    slot.update([]);
     await flush();
+    assert.equal(loads, 0, "nothing to show: no fetch");
+    assert.equal(host.previousElementSibling, head, "nothing between the header and the terminal");
+    const into = document.createElement("div");
+    await slot.fillHistory(into, history(2, [answered("q2"), answered("q1")]));
     assert.equal(loads, 1);
-    assert.equal(host.previousElementSibling, el);
-    assert.ok(el.querySelector(".af-answered"));
-    slot.update([], null);
-    assert.equal(el.parentNode, null);
-    assert.equal(host.previousElementSibling, head);
+    assert.deepEqual(fake(into).querySelectorAll(".af-answered-entry").map((e) => e.dataset.questionId), ["q2", "q1"]);
+    assert.equal(host.previousElementSibling, head, "the history never mounts the panel");
+  } finally {
+    restore();
+  }
+});
+
+/** A shell with just what the answered button's methods touch. */
+function answeredShell(slot: QuestionSlot) {
+  const header = document.createElement("div");
+  const appControls = { el: document.createElement("div") };
+  header.append(appControls.el);
+  const proto = AppShell.prototype as unknown as Record<string, unknown>;
+  const shell = {
+    header, appControls, questionPanel: slot, answeredHistory: null, answeredSig: "",
+    terminalChrome: null as ReturnType<typeof terminalChrome> | null,
+    mountAnswered: proto.mountAnswered, patchAnswered: proto.patchAnswered, fillAnswered: proto.fillAnswered,
+  };
+  const call = (name: "mountAnswered" | "patchAnswered", arg: unknown) => (shell[name] as (a: unknown) => void).call(shell, arg);
+  const select = () => {
+    shell.terminalChrome?.dispose();
+    const chrome = terminalChrome({ title: "worker", copyLink() {}, handoff() {}, proposal() {}, retry() {}, markDelivered() {}, clearAttention() {}, newTab() {} });
+    shell.terminalChrome = chrome;
+    call("mountAnswered", chrome);
+    return chrome;
+  };
+  return { header: fake(header), select, patch: (h: AnsweredHistory | null) => call("patchAnswered", h) };
+}
+
+test("the answered button: hidden with no history, never opens by itself, opens and closes on press and Esc", async () => {
+  const { restore } = installFakeDom();
+  try {
+    const slot = new QuestionSlot({ answer: async () => null }, () => Promise.resolve({ QuestionPanel, answeredList } as never));
+    const ui = answeredShell(slot);
+    const chrome = ui.select();
+    const button = fake(chrome.answered.trigger);
+    const wrap = fake(chrome.answered.el);
+    const list = fake(chrome.answered.panel);
+
+    ui.patch(null);
+    assert.equal(wrap.hidden, true, "no answered questions: no button");
+    assert.equal(wrap.parentNode, ui.header, "it sits in the top bar");
+
+    ui.patch(history(2, [answered("q2"), answered("q1")]));
+    assert.equal(wrap.hidden, false);
+    assert.equal(button.title, "Answered questions (2)");
+    assert.equal(button.getAttribute("aria-label"), "Answered questions (2)");
+    assert.equal(list.hidden, true, "an update never opens the list");
+    assert.equal(list.querySelector(".af-answered-entry"), null, "nothing is built before the press");
+
+    button.click();
+    await flush();
+    assert.equal(list.hidden, false, "the press opens it");
+    assert.equal(button.getAttribute("aria-expanded"), "true");
+    assert.deepEqual(list.querySelectorAll(".af-answered-entry").map((e) => e.dataset.questionId), ["q2", "q1"]);
+
+    ui.patch(history(3, [answered("q3"), answered("q2"), answered("q1")]));
+    await flush();
+    assert.equal(button.title, "Answered questions (3)");
+    assert.equal(list.querySelectorAll(".af-answered-entry").length, 3, "an open list follows the history");
+
+    button.click();
+    assert.equal(list.hidden, true, "pressing again closes it");
+
+    button.click();
+    await flush();
+    assert.equal(list.hidden, false);
+    button.dispatchEvent(new FakeEvent("keydown", { key: "Escape" }));
+    assert.equal(list.hidden, true, "Esc closes it");
+
+    button.click();
+    await flush();
+    ui.patch(null);
+    assert.equal(wrap.hidden, true, "the history went away: the button and its list go");
+    assert.equal(list.hidden, true);
+  } finally {
+    restore();
+  }
+});
+
+test("switching session closes the list, and the new session's starts closed", async () => {
+  const { restore } = installFakeDom();
+  try {
+    const slot = new QuestionSlot({ answer: async () => null }, () => Promise.resolve({ QuestionPanel, answeredList } as never));
+    const ui = answeredShell(slot);
+    const first = ui.select();
+    ui.patch(history(2, [answered("q2"), answered("q1")]));
+    fake(first.answered.trigger).click();
+    await flush();
+    assert.equal(fake(first.answered.panel).hidden, false);
+
+    const second = ui.select();
+    assert.equal(fake(first.answered.el).parentNode, null, "the old session's button and list leave the bar");
+    assert.equal(fake(first.answered.panel).hidden, true, "and its list is closed");
+    ui.patch({ sessionId: "s-other", total: 1, questions: [answered("o1")] });
+    assert.equal(fake(second.answered.el).hidden, false);
+    assert.equal(fake(second.answered.panel).hidden, true, "nothing carries the open state across a switch");
+    assert.equal(ui.header.querySelectorAll(".af-term-answered-wrap").length, 1);
   } finally {
     restore();
   }

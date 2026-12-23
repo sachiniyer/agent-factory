@@ -1598,6 +1598,25 @@ body[data-project-color] [data-af-theme="dark"] {
   outline-offset: calc(var(--af-space-1) * -0.5);
 }
 
+/* The answered-questions button (#8793), beside voice input: an icon only, so
+ * the phone's top bar still fits a long title. Its list opens over the
+ * terminal like the other menus and scrolls inside its own cap. No motion. */
+.af-term-answered-wrap { position: relative; flex: 0 0 auto; }
+.af-term-answered-wrap[hidden] { display: none; }
+.af-app:not(.af-view-sessions) .af-term-answered-wrap { display: none; }
+.af-term-answered { display: inline-flex; align-items: center; justify-content: center; }
+.af-term-answered[aria-expanded="true"] {
+  background: var(--af-surface-raised);
+  color: var(--af-ink);
+  outline: calc(var(--af-space-1) / 2) solid var(--af-accent);
+  outline-offset: calc(var(--af-space-1) * -0.5);
+}
+.af-term-menu.af-answered-menu {
+  width: min(calc(var(--af-space-4) * 28), calc(100vw - var(--af-space-3) * 2));
+  max-height: min(70vh, calc(100dvh - var(--af-space-4) * 6));
+  overflow: auto;
+}
+
 .af-term-actions[hidden] {
   display: none;
 }
@@ -4475,6 +4494,22 @@ button[class], input[class], select[class], textarea[class] { font-size: var(--a
   /* While the connection is down there is nothing to dictate into, and the
    * Reconnecting chip needs the room. */
   .af-session-first .af-appbar:has(> .af-term-conn:not([hidden])) .af-term-voice { display: none; }
+  /* Answered questions (#8793) right after the microphone, the same 44px
+   * square that never shrinks; its list spans the screen below the chrome row
+   * instead of hanging off the button. */
+  .af-session-first .af-term-answered-wrap { order: 2; flex-shrink: 0; }
+  .af-session-first .af-term-answered {
+    width: calc(var(--af-space-4) + var(--af-space-3) + var(--af-space-1));
+    min-height: calc(var(--af-space-4) + var(--af-space-3) + var(--af-space-1));
+  }
+  .af-session-first .af-term-menu.af-answered-menu {
+    position: fixed;
+    top: calc(var(--af-space-4) * 2 + env(safe-area-inset-top));
+    left: max(var(--af-space-2), env(safe-area-inset-left));
+    right: max(var(--af-space-2), env(safe-area-inset-right));
+    width: auto;
+    max-height: calc(100dvh - var(--af-space-4) * 4);
+  }
   /* Outside the session-first composition a phone shows no terminal to type
    * into (a Docs tab, another view), and its app bar has no room. */
   .af-app:not(.af-session-first) .af-term-voice { display: none; }

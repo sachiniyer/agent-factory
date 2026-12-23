@@ -240,9 +240,29 @@ export function terminalChrome(opts: { title: string; placement?: { detail: stri
   // in the app bar, never this row: the tab strip is the row's only flexible
   // item, so any button here would come out of the tabs.
   const voice = voiceButton("af-ghost af-term-action af-term-voice", () => opts.voiceTarget?.() ?? null);
+  // The session's answered `af ask` history (#8793): a button the shell mounts
+  // beside the voice button, shown only while the session has answered a
+  // question. Its list opens over the terminal like this row's other menus —
+  // the press, Esc or a click elsewhere closes it — and the shell fills it. It
+  // belongs to this chrome, so a session switch, which builds a new one, closes
+  // it, and nothing remembers it open.
+  const answered = actionsDisclosure(answeredLabel(0));
+  answered.trigger.className = "af-ghost af-term-action af-term-answered";
+  answered.trigger.replaceChildren(icon("circle-question"));
+  answered.el.className += " af-term-answered-wrap";
+  answered.panel.className += " af-answered-menu";
+  answered.el.hidden = true;
   const head = h("div", { class: "af-term-head" }, titleBox, tabs, newTabs, attention.el, fontDecrease, fontIncrease, retry, menu.el);
-  return { head, title, placement, tabs, attention, voice: voice.button, retry, deliver, handoff, proposal, closePane, actions, newTabs, newTerminal, newVSCode, docsShortcuts, tabUnavailable, menu,
-    dispose: () => { voice.dispose(); voice.button.parentNode?.removeChild(voice.button); menu.dispose(); } };
+  return { head, title, placement, tabs, attention, voice: voice.button, answered, retry, deliver, handoff, proposal, closePane, actions, newTabs, newTerminal, newVSCode, docsShortcuts, tabUnavailable, menu,
+    dispose: () => {
+      voice.dispose(); voice.button.parentNode?.removeChild(voice.button); menu.dispose();
+      answered.dispose(); answered.el.parentNode?.removeChild(answered.el);
+    } };
+}
+
+/** The answered-history button's tooltip and accessible name (#8793). */
+export function answeredLabel(total: number): string {
+  return `Answered questions (${total})`;
 }
 
 /** The agent's open request for the user. Only the × clears it, so looking at the

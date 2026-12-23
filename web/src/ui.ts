@@ -25,7 +25,7 @@ import { connectionInput, connectionNotice, connectionWords, isDown } from "./co
 import type { KeyboardFocus, View } from "./nav.js";
 import { h } from "./dom.js";
 import { voiceInput, type VoiceTarget } from "./voice-input.js";
-import { isSessionFirst, sessionFirstComposition, appbarControls, viewNavigation, terminalChrome, applyTerminalTitle, applyTerminalPlacement, actionsDisclosure, placeMenu } from "./components.js";
+import { isSessionFirst, sessionFirstComposition, appbarControls, viewNavigation, terminalChrome, applyTerminalTitle, applyTerminalPlacement, actionsDisclosure, placeMenu, answeredLabel } from "./components.js";
 import { type DragPayload, type TabDropResult, resolveDragTab, TAB_DND_MIME } from "./layout.js";
 import {
   FILTER_KINDS,
@@ -369,7 +369,8 @@ export interface AppState {
    *  and the user has not dismissed. Absent until the first read lands. */
   questions?: QuestionEntry[];
   /** The selected session's answered `af ask` questions, newest first, for the
-   *  collapsed "Answered questions (N)" list; absent while there are none. */
+   *  top bar's "Answered questions (N)" button and its list (#8793); absent
+   *  while there are none. */
   answered?: AnsweredHistory;
   tabNotice?: boolean;
   /** An optimistic mutation outcome remains explained until explicitly dismissed. */
@@ -1217,6 +1218,10 @@ export class AppShell {
   private readonly questionPanel = new QuestionSlot({
     answer: (entry, input) => this.actions.answerQuestion?.(entry, input) ?? Promise.resolve("This client cannot answer questions."),
   });
+  // The selected session's answered history behind the top bar's button
+  // (#8793), and the signature of what its open list last showed.
+  private answeredHistory: AnsweredHistory | null = null;
+  private answeredSig = "";
   private retryBtn: HTMLElement | null = null;
   private retryKind: RetryActionPresentation["kind"] | null = null;
   // The "Mark delivered" button and whether it is currently shown (#4429). Same
@@ -2755,6 +2760,7 @@ export class AppShell {
     // Voice input lives in the app bar beside Keys (#8736); the phone
     // composition below moves it beside the attention chip.
     this.header.insertBefore(chrome.voice, this.appControls.el);
+    this.mountAnswered(chrome);
     const warningText = sessionWarningText(selected);
     const archiveWarning = h("div", { class: "af-archive-warning", role: "status" }, warningText);
     archiveWarning.hidden = warningText === "";
@@ -2776,11 +2782,54 @@ export class AppShell {
       [chrome.title, this.header],
       [this.viewNav, this.appControls.panel], [this.projectSwitchWrap, this.appControls.panel],
       ...Array.from(this.appControls.panel.children, node => [node as HTMLElement, this.appControls.panel] as [HTMLElement, HTMLElement]),
-      [chrome.tabs, this.appControls.panel], [chrome.newTabs, this.header], [this.connNotice, this.header], [chrome.attention.el, this.header], [chrome.voice, this.header],
+      [chrome.tabs, this.appControls.panel], [chrome.newTabs, this.header], [this.connNotice, this.header], [chrome.attention.el, this.header], [chrome.voice, this.header], [chrome.answered.el, this.header],
       [chrome.retry, this.appControls.panel], [chrome.menu.panel, this.appControls.panel],
     ]);
     this.renderTabBar(state);
     this.patchMainHead(state);
+  }
+
+  /** Mounts the answered-questions button right after voice input, in both
+   *  compositions (#8793). The disclosure's own click handler has toggled the
+   *  list by the time this one runs; an opened list is filled then, never
+   *  before. */
+  private mountAnswered(chrome: Pick<ReturnType<typeof terminalChrome>, "answered">): void {
+    this.header.insertBefore(chrome.answered.el, this.appControls.el);
+    this.answeredSig = "";
+    chrome.answered.trigger.addEventListener("click", () => {
+      if (!chrome.answered.panel.hidden) this.fillAnswered();
+    });
+  }
+
+  /** Shows the answered-questions button exactly while the selected session
+   *  has history, keeps its label current, and refreshes its list while open
+   *  when the history changed (#8793). It never opens the list itself. */
+  private patchAnswered(history: AnsweredHistory | null): void {
+    this.answeredHistory = history;
+    const menu = this.terminalChrome?.answered;
+    if (!menu) return;
+    menu.el.hidden = history === null;
+    if (history === null) {
+      menu.close();
+      menu.panel.replaceChildren();
+      this.answeredSig = "";
+      return;
+    }
+    const label = answeredLabel(history.total);
+    if (menu.trigger.title !== label) {
+      menu.trigger.title = label;
+      menu.trigger.setAttribute("aria-label", label);
+      menu.panel.setAttribute("aria-label", label);
+    }
+    if (!menu.panel.hidden && answeredSignature(history) !== this.answeredSig) this.fillAnswered();
+  }
+
+  private fillAnswered(): void {
+    const menu = this.terminalChrome?.answered;
+    const history = this.answeredHistory;
+    if (!menu || !history) return;
+    this.answeredSig = answeredSignature(history);
+    void this.questionPanel.fillHistory(menu.panel, history);
   }
 
   /**
@@ -3434,10 +3483,9 @@ export class AppShell {
         this.main.insertBefore(this.archiveWarning, this.termHost);
       }
     }
-    this.questionPanel.update(
-      (state.questions ?? []).filter((e) => e.sessionId === selected.id),
-      state.answered?.sessionId === selected.id ? state.answered : null,
-    );
+    this.questionPanel.update((state.questions ?? []).filter((e) => e.sessionId === selected.id));
+    const answered = state.answered;
+    this.patchAnswered(answered && answered.sessionId === selected.id && answered.total > 0 ? answered : null);
     // The terminal's connection state is published without being drawn, for the same
     // reason as the event stream above (#2458): the pane header no longer shows
     // "Live · master", but the status still has to be observable for the selftests
@@ -4157,3 +4205,8 @@ function repaintIdleDetail(idle: HTMLElement, detail: string): void {
   }
 }
 
+/** What the open answered list shows: rebuilt only when this changes, so an
+ *  unrelated update never resets its scroll (#8793). */
+function answeredSignature(history: AnsweredHistory): string {
+  return `${history.sessionId}:${history.total}:${history.questions.map((q) => `${q.id}@${q.answer?.created_at ?? ""}`).join(",")}`;
+}

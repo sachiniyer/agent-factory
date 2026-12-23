@@ -11,9 +11,9 @@
 // load is retried on the next update with something to show. mountBefore()
 // names the node the panel goes before (the terminal host); place() keeps it
 // there, directly above the host, exactly while a card is showing. The
-// session's answered history (a collapsed "Answered questions (N)" list) rides
-// in the same panel and chunk, so a session with history but no open question
-// shows the panel too, and one with neither keeps it out of the DOM.
+// session's answered history is not in the panel (#8793): it opens from the top
+// bar's "Answered questions (N)" button, and fillHistory() fills that button's
+// list from the same lazy chunk, only when it is opened.
 
 import type { QuestionCardActions } from "./question_card.js";
 import type { AnsweredHistory, QuestionEntry } from "./questions.js";
@@ -22,10 +22,9 @@ type CardModule = typeof import("./question_card.js");
 
 export class QuestionSlot {
   readonly el = document.createElement("div");
-  private panel: { update(e: readonly QuestionEntry[], h: AnsweredHistory | null): void } | null = null;
-  private loading = false;
+  private panel: { update(e: readonly QuestionEntry[]): void } | null = null;
+  private module: Promise<CardModule> | null = null;
   private latest: readonly QuestionEntry[] = [];
-  private history: AnsweredHistory | null = null;
   private anchor: HTMLElement | null = null;
 
   constructor(private readonly actions: QuestionCardActions, private readonly load: () => Promise<CardModule> = loadCardModule) {
@@ -38,34 +37,44 @@ export class QuestionSlot {
     this.place();
   }
 
-  update(entries: readonly QuestionEntry[], history: AnsweredHistory | null = null): void {
+  /** Shows the selected session's open questions; none keeps the panel out of
+   *  the DOM. */
+  update(entries: readonly QuestionEntry[]): void {
     this.latest = entries;
-    this.history = history && history.total > 0 ? history : null;
     if (this.panel) {
-      this.panel.update(entries, this.history);
+      this.panel.update(entries);
       return this.place();
     }
     this.el.hidden = true;
     this.place();
-    if (!this.showing() || this.loading) return;
-    this.loading = true;
-    void this.load().then(
-      (m) => {
-        this.panel = new m.QuestionPanel(this.el, this.actions);
-        this.panel.update(this.latest, this.history);
-        this.place();
-      },
-      () => {},
-    ).finally(() => (this.loading = false));
+    if (entries.length === 0) return;
+    void this.chunk().then((m) => {
+      if (this.panel) return;
+      this.panel = new m.QuestionPanel(this.el, this.actions);
+      this.panel.update(this.latest);
+      this.place();
+    }, () => {});
   }
 
-  private showing(): boolean {
-    return this.latest.length > 0 || this.history !== null;
+  /** Fills `into` — the open "Answered questions (N)" list — with `history`,
+   *  loading the cards chunk first if this page has not needed it yet. */
+  fillHistory(into: HTMLElement, history: AnsweredHistory): Promise<void> {
+    return this.chunk().then((m) => into.replaceChildren(...m.answeredList(history)), () => {});
+  }
+
+  /** One load serves every caller meanwhile; a failed load is retried by the
+   *  next caller. */
+  private chunk(): Promise<CardModule> {
+    if (!this.module) {
+      this.module = this.load();
+      this.module.catch(() => (this.module = null));
+    }
+    return this.module;
   }
 
   private place(): void {
     const parent = this.anchor?.parentNode;
-    if (!this.anchor || !parent || this.el.hidden || !this.showing()) {
+    if (!this.anchor || !parent || this.el.hidden || this.latest.length === 0) {
       this.el.remove();
       return;
     }
