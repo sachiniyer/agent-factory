@@ -119,3 +119,6 @@ func eventSignature(events []Event) string {
 	}
 	return b.String()
 }
+
+// Len reports how many keys hold edge state.
+func (t *EdgeTracker) Len() int { return len(t.last) }

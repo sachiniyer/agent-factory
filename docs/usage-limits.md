@@ -1203,7 +1203,9 @@ mode = "shadow"
   seen, candidate chosen, draft blocking, pinned-ineligible — plus at most one
   unchanged-verdict heartbeat every 30 minutes. Rows are JSON with
   `ts`, `kind`, `session_key`, `agent`, `title`, `from`, `to`, `reason_code`,
-  `params`, `mode`; files rotate daily and prune after seven days.
+  `params`, `mode`; files rotate daily and prune after seven days. Only live
+  sessions are logged: an archived, dead or never-started session writes no
+  row until it runs again.
 - **Same evidence as live.** Shadow reads the daemon's existing status
   snapshot — no extra pane reads — the durable wall ledger, the bounded usage
   indexer, and the registered-account drift check. A candidate whose
