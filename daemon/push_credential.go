@@ -73,6 +73,7 @@ const pushCredentialUsername = "x-access-token"
 const (
 	refusePushOverMainListener = "push credentials are answered only over the session's own af callback socket"
 	refusePushNotLive          = "push credentials are answered only for a live off-box session"
+	refusePushStillStarting    = "this session is still starting, and push credentials are answered once af has finished creating it: try again in a moment"
 	refusePushNotLicensed      = "push credentials are not enabled for this session's placement: the operator sets push_credentials = true on the listed host, sandbox.push_credentials = true for the sandbox.ssh target, or hook_credentials.push = true in the project's config for a provision_cmd hook sandbox"
 	refusePushNoOrigin         = "push credentials cover an https GitHub origin, and this session's origin is not one"
 	refusePushOtherRepo        = "push credentials cover only this session's own origin repository"
@@ -142,6 +143,9 @@ type pushAsk struct {
 // meant to stop. A LAST liveness check follows, and only then is the answer
 // logged, so the audit line records what was actually sent.
 func (m *Manager) pushCredentialFor(ctx context.Context, ask pushAsk) (string, error) {
+	if err := m.awaitOwnCreate(ctx, ask.owner); err != nil {
+		return "", err
+	}
 	origin, pass, err := m.authorizePushCredential(ctx, ask)
 	if err != nil {
 		return "", err
@@ -166,6 +170,56 @@ func (m *Manager) pushCredentialFor(ctx context.Context, ask pushAsk) (string, e
 	}
 	m.info().Printf("push credential: answered session %s for https://%s/%s", ask.owner, origin.Host, origin.Path)
 	return token, nil
+}
+
+// pushCreateSettleWait bounds how long a credential request waits for its own
+// session's create to commit (#8673), and pushCreateSettlePoll how often it
+// looks. Within the in-session client's 30s fetch budget, leaving the rest for
+// the authorization and the token read. Vars so a test can shorten them.
+var (
+	pushCreateSettleWait = 15 * time.Second
+	pushCreateSettlePoll = 50 * time.Millisecond
+)
+
+// awaitOwnCreate waits while owner's own create is still in flight (#8673).
+// The create delivers the first prompt BEFORE it commits the row to the roster
+// (manager_create.go: StartAndSendPrompt, then the persist section), so an
+// agent that runs gh or git at once asks while only the pending projection
+// exists, and the row lookup below would refuse it as not live. This only
+// WAITS: it authorizes nothing, and returns nil once the row is committed or
+// the create is gone, after which every rule runs on the committed row
+// exactly as for a later request. A create that is still pending after the
+// bound is refused with a text that says it may pass by itself.
+func (m *Manager) awaitOwnCreate(ctx context.Context, owner string) error {
+	deadline := time.Now().Add(pushCreateSettleWait)
+	for m.createPending(owner) {
+		if !time.Now().Before(deadline) {
+			return sandboxRefusal(refusePushStillStarting)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(pushCreateSettlePoll):
+		}
+	}
+	return nil
+}
+
+// createPending reports whether owner has no tracked row but a create in
+// flight. The create inserts the row before it drops the pending entry, under
+// m.mu both, so a successful create never reads as neither.
+func (m *Manager) createPending(owner string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if inst, _ := m.trackedSessionByIDLocked(owner); inst != nil {
+		return false
+	}
+	for _, p := range m.pendingCreates {
+		if p.ID == owner {
+			return true
+		}
+	}
+	return false
 }
 
 // authorizePushCredential applies every rule but the token read, and returns the
@@ -390,6 +444,12 @@ func hookPushLicenceForRoot(ctx context.Context, root string) bool {
 	if err == nil {
 		return resolved != nil && resolved.HookCredentials.Push
 	}
+	if ctx.Err() != nil {
+		// The caller hung up (#8673): the route's request context ends only
+		// when its client closes the connection. Nobody is left to refuse.
+		log.InfoLog.Printf("hook push credential: stopped confirming the push licence for %q: the request was abandoned by its caller (%v)", root, ctx.Err())
+		return false
+	}
 	log.WarningLog.Printf("hook push credential: could not resolve the project config for %q to confirm its push licence after %d attempts — refusing until it can be read: %v", root, attempts, err)
 	return false
 }
@@ -404,6 +464,11 @@ func resolvePushProjectConfig(ctx context.Context, root string) (*config.Resolve
 	}
 	var lastErr error
 	for attempt := 1; attempt <= attempts; attempt++ {
+		if attempt > 1 && ctx.Err() != nil {
+			// A caller that went away is not a transient failure: another
+			// attempt would only fail the same way.
+			return nil, attempt - 1, lastErr
+		}
 		if attempt > 1 && hookPushLicenceRetryPause > 0 {
 			time.Sleep(hookPushLicenceRetryPause)
 		}
