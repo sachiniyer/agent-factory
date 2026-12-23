@@ -304,6 +304,13 @@ func (m *Manager) settleMoveBeforeKill(repoID, key string, inst *session.Instanc
 	if rec == nil {
 		return inst, nil
 	}
+	// A phase a newer af wrote (a move back to local) is one this af cannot
+	// settle: a kill must not guess at it — it could leave an agent running or a
+	// sandbox unreaped. Only the phase decides: a record of this version that
+	// lacks an identity keeps the kill it always had.
+	if move.Recover(rec.Phase) == move.ActionHold {
+		return nil, fmt.Errorf("kill of session %q was not started: its move (phase %q) was started by a newer af, which this one cannot settle; upgrade af to the version that started the move, then kill it", inst.Title, rec.Phase)
+	}
 	if rec.Phase == move.PhaseCommitted {
 		m.removeMoveLeftovers(inst, rec)
 		if rec.Source.Worktree != nil {

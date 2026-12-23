@@ -29,13 +29,16 @@ type SetupRunningData struct {
 	Output []string  `json:"output,omitempty"`
 }
 
-const agentSetupStatusPath = "/v1/agent/setup-status"
+// AgentSetupStatusPath is the agent-server route that reports the workspace's
+// post_worktree_commands run.
+const AgentSetupStatusPath = "/v1/agent/setup-status"
 
-// agentSetupStatusResp mirrors daemon/agentserver_headless_workspace.go's
-// agentSetupStatusResponse. The run's age crosses as elapsed time measured on
-// the host, never as a host timestamp: the two clocks need not agree.
-type agentSetupStatusResp struct {
-	Running   bool     `json:"running"`
+// AgentSetupStatusResp is that route's reply, which the daemon follows to hold
+// the agent's readiness budget and to show the run on the row.
+type AgentSetupStatusResp struct {
+	Running bool `json:"running"`
+	// ElapsedMS is the run's age on the host's clock, never a host timestamp:
+	// the two clocks need not agree.
 	ElapsedMS int64    `json:"elapsed_ms,omitempty"`
 	Output    []string `json:"output,omitempty"`
 	Failed    []string `json:"failed,omitempty"`
@@ -51,7 +54,7 @@ var (
 	// remoteSetupCheckTimeout bounds one status check, and
 	// remoteSetupGiveUpAfter how long the checks may go unanswered in all.
 	// Past it the daemon stops following the run and the readiness wait arms
-	// its budget, which is what it did before it could follow one.
+	// its budget.
 	remoteSetupCheckTimeout = 5 * time.Second
 	remoteSetupGiveUpAfter  = 30 * time.Second
 )
@@ -79,8 +82,8 @@ func (s *remoteAgentServer) watchSetup() {
 	if s.inst == nil {
 		return
 	}
-	var st agentSetupStatusResp
-	if err := s.rc.callWithin(agentSetupStatusPath, struct{}{}, &st, remoteSetupCheckTimeout); err != nil {
+	var st AgentSetupStatusResp
+	if err := s.rc.callWithin(AgentSetupStatusPath, struct{}{}, &st, remoteSetupCheckTimeout); err != nil {
 		if !errors.Is(err, errAgentRouteMissing) {
 			log.WarningLog.Printf("session %q: could not read its setup status: %v", s.inst.Title, err)
 		}
@@ -94,7 +97,7 @@ func (s *remoteAgentServer) watchSetup() {
 // beginRemoteSetup records st and, when the run is still going, starts a new
 // watch and returns its done channel. It records nothing unless rc is the
 // row's bound runtime. A watch it replaces stops on its next look.
-func (i *Instance) beginRemoteSetup(rc *remoteAgentClient, st agentSetupStatusResp) chan struct{} {
+func (i *Instance) beginRemoteSetup(rc *remoteAgentClient, st AgentSetupStatusResp) chan struct{} {
 	i.mu.Lock()
 	if i.remoteClient != rc {
 		i.mu.Unlock()
@@ -123,8 +126,8 @@ func (i *Instance) followRemoteSetup(rc *remoteAgentClient, done chan struct{}) 
 	defer i.endRemoteSetup(done)
 	for lastAnswer := time.Now(); time.Since(lastAnswer) < remoteSetupGiveUpAfter; {
 		time.Sleep(remoteSetupPollInterval)
-		var st agentSetupStatusResp
-		if err := rc.callWithin(agentSetupStatusPath, struct{}{}, &st, remoteSetupCheckTimeout); err != nil {
+		var st AgentSetupStatusResp
+		if err := rc.callWithin(AgentSetupStatusPath, struct{}{}, &st, remoteSetupCheckTimeout); err != nil {
 			continue
 		}
 		lastAnswer = time.Now()
@@ -136,7 +139,7 @@ func (i *Instance) followRemoteSetup(rc *remoteAgentClient, done chan struct{}) 
 }
 
 // applyRemoteSetup records one status and reports whether to keep following.
-func (i *Instance) applyRemoteSetup(done chan struct{}, st agentSetupStatusResp) bool {
+func (i *Instance) applyRemoteSetup(done chan struct{}, st AgentSetupStatusResp) bool {
 	i.mu.Lock()
 	if i.remoteSetup.done != done || i.remoteClient != i.remoteSetup.rc {
 		i.mu.Unlock()
@@ -220,7 +223,7 @@ func (i *Instance) ObserveSetupRunning(fn func(*SetupRunningData)) (stop func())
 // redacts them before they leave the sandbox as well, but the daemon does not
 // rely on what a remote process sends: this pass is its own redaction, not a
 // shim for an older agent-server, so it stays.
-func redactSetupStatus(st agentSetupStatusResp) agentSetupStatusResp {
+func redactSetupStatus(st AgentSetupStatusResp) AgentSetupStatusResp {
 	st.Output = log.RedactLines(st.Output)
 	st.Failed = log.RedactLines(st.Failed)
 	return st
@@ -258,9 +261,6 @@ func (i *Instance) noteRemoteSetupFailuresLocked(notes []string) (changed bool) 
 func (i *Instance) remoteSetupDone() <-chan struct{} {
 	i.mu.RLock()
 	defer i.mu.RUnlock()
-	if i.remoteSetup.done == nil {
-		return nil
-	}
 	return i.remoteSetup.done
 }
 
@@ -319,6 +319,6 @@ func (i *Instance) BeginSetupRunningForTest(output []string) (end func()) {
 	i.mu.RLock()
 	rc := i.remoteClient
 	i.mu.RUnlock()
-	done := i.beginRemoteSetup(rc, agentSetupStatusResp{Running: true, Output: output})
+	done := i.beginRemoteSetup(rc, AgentSetupStatusResp{Running: true, Output: output})
 	return func() { i.endRemoteSetup(done) }
 }

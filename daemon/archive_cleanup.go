@@ -33,11 +33,13 @@ import (
 // manager lock while a command runs, so a long first pass over a large backlog
 // never stands between the daemon and creating, archiving or shutting down.
 
-// Package vars so tests can drive the loop without the production clock.
-var (
-	archiveCleanupFirstDelay = 5 * time.Minute
-	archiveCleanupInterval   = time.Hour
-	archiveCleanupTimeout    = 30 * time.Minute
+// archiveCleanupFirstDelay is a package var so tests can drive the loop
+// without the production clock.
+var archiveCleanupFirstDelay = 5 * time.Minute
+
+const (
+	archiveCleanupInterval = time.Hour
+	archiveCleanupTimeout  = 30 * time.Minute
 )
 
 // archiveCleanupMaxAttempts bounds the retries for one session: a command that
@@ -154,14 +156,13 @@ func archiveCleanupDue(data session.InstanceData, after time.Duration, now time.
 		data.InFlightOp != session.OpNone || !data.UsesLocalTmux() {
 		return false // a remote or sandbox archive has no local worktree to clean up
 	}
-	if data.ArchivedAt.IsZero() && (data.UpdatedAt.IsZero() || data.UpdatedAt.Equal(data.CreatedAt)) {
-		return false
-	}
-	return !session.ArchiveTimeFor(data).After(now.Add(-after))
+	return session.ArchiveTimeProvable(data) && !session.ArchiveTimeFor(data).After(now.Add(-after))
 }
 
 func startArchiveCleanupLoop(m *Manager, stopCh <-chan struct{}, wg *sync.WaitGroup) {
-	ctx, cancel := context.WithCancel(context.Background())
+	// Shutdown cancels a running command (its process group is killed) instead
+	// of waiting out its timeout.
+	ctx, cancel := stopContext(stopCh)
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
@@ -176,15 +177,6 @@ func startArchiveCleanupLoop(m *Manager, stopCh <-chan struct{}, wg *sync.WaitGr
 			}
 			m.runArchiveCleanupPass(ctx)
 			timer.Reset(archiveCleanupInterval)
-		}
-	}()
-	// Shutdown cancels a running command (its process group is killed) instead
-	// of waiting out its timeout.
-	go func() {
-		select {
-		case <-stopCh:
-			cancel()
-		case <-ctx.Done():
 		}
 	}()
 }

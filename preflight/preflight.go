@@ -343,26 +343,20 @@ func resolveExecutable(exe string) (string, error) {
 // LocalSessionPrereqs verifies the prerequisites needed before creating a
 // local tmux-backed session. Remote hook sessions intentionally skip this.
 func LocalSessionPrereqs(cfg *config.Config, agent string) error {
-	return LocalSessionPrereqsAt(cfg, agent, "")
-}
-
-// LocalSessionPrereqsAt is LocalSessionPrereqs for a caller that is not the
-// process the session launches from — the daemon validating a remote create. A
-// relative program_overrides path resolves against the directory the launch
-// uses (the session's repo or workspace), never the checking process's own
-// working directory (#5779). An empty workingDir checks from this process's
-// own working directory.
-func LocalSessionPrereqsAt(cfg *config.Config, agent, workingDir string) error {
-	return LocalSessionPrereqsConfirmed(cfg, agent, workingDir, nil)
+	return LocalSessionPrereqsConfirmed(cfg, agent, "", nil)
 }
 
 // ShellFinds reports whether the shell the pane runs under finds an executable
 // by name; answered is false when it could not tell.
 type ShellFinds func(name string) (found, answered bool)
 
-// LocalSessionPrereqsConfirmed is LocalSessionPrereqsAt for a checker whose own
-// PATH may be older than the pane's — the daemon, whose PATH was captured at
-// `af daemon install` (#6404). A not-found bare name is confirmed with confirm
+// LocalSessionPrereqsConfirmed is LocalSessionPrereqs for a checker that is not
+// the process the session launches from — the daemon validating a create. A
+// relative program_overrides path resolves against workingDir, the directory
+// the launch uses, never the checker's own working directory (#5779); an empty
+// workingDir checks from this process's own working directory. The checker's
+// PATH may be older than the pane's — the daemon's was captured at
+// `af daemon install` (#6404) — so a not-found bare name is confirmed with confirm
 // before it refuses: the create goes ahead unless the shell also answers
 // absent. A found agent never starts a shell. A nil confirm refuses on the
 // checker's PATH alone.
