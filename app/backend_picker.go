@@ -81,6 +81,13 @@ func backendChoicesFrom(catalog daemon.ListBackendsResponse) []backendChoice {
 			}
 		}
 		label = fmt.Sprintf("Repo default (%s)", resolved)
+		if catalog.DefaultSource != "" && catalog.DefaultSource != session.BuiltinBackendSource {
+			// Say WHY it is the default (#5571 W10.6) when something chose it: a
+			// default_backend the user set, or the repo's own `backend`. The
+			// built-in local, and an older daemon that sends no source, keep the
+			// old label, so nobody who never set the key sees "default" twice.
+			label = fmt.Sprintf("Default (%s · %s)", resolved, catalog.DefaultSource)
+		}
 	}
 	// A repo whose `backend` key names something unrecognized has NO default: such a
 	// create fails rather than falling back to local, so the row stays "Repo default"
@@ -117,6 +124,15 @@ func backendChoicesFrom(catalog daemon.ListBackendsResponse) []backendChoice {
 				choices[0].reason = advisory(opt)
 				choices[0].callbackless = opt.CallbackUnavailableReason != ""
 				break
+			}
+		}
+		// The repo's `backend` overrode the user's default_backend: the notice
+		// shown on choosing the default says so before the create (#5571 W10.6).
+		if catalog.DefaultNote != "" {
+			if choices[0].reason != "" {
+				choices[0].reason = catalog.DefaultNote + " · " + choices[0].reason
+			} else {
+				choices[0].reason = catalog.DefaultNote
 			}
 		}
 	}

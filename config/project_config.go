@@ -63,6 +63,10 @@ type ProjectConfig struct {
 	// OnArchiveCommand overrides the operator-authored archive hook for this
 	// project. This file is machine-local under the AF home, never checked in.
 	OnArchiveCommand string `toml:"on_archive_command,omitempty"`
+	// DefaultBackend overrides the global default_backend for this project
+	// (#5571 W10.6); `local` here keeps one project local under a remote global
+	// default. The repo's checked-in `backend` still outranks it.
+	DefaultBackend string `toml:"default_backend,omitempty"`
 	// LimitAccountCandidates replaces the global account-swap candidate list for
 	// this project. It is machine-local identity policy, never checked in.
 	LimitAccountCandidates []string `toml:"limit_account_candidates,omitempty"`

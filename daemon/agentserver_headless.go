@@ -456,9 +456,9 @@ func RunAgentServer(opts AgentServerOptions, stdout io.Writer) error {
 	signal.Notify(sigChan, syscall.SIGINT, syscall.SIGTERM)
 	<-sigChan
 
-	// Clean teardown: stop accepting connections, then kill the workspace so no
-	// tmux session or worktree is orphaned. Durability of in-progress work is the
-	// driving daemon's job (archive = push branch, epic §5), not the agent-server's.
+	// Stop accepting connections, then stop the agent and tabs. The workspace
+	// stays (#8737): a signal is as often a reboot or an OOM stop as a teardown,
+	// and only the explicit Kill RPC deletes.
 	_ = closeTCP.close()
 	hs.stopConversationCaptures()
 	if err := hs.stopEditor(); err != nil {

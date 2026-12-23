@@ -104,6 +104,7 @@ var verbatimInstanceFields = map[string]string{
 	"Move.Source.BackendType":      "bounded backend discriminator, the same values as BackendType",
 	"Move.Destination.BackendType": "bounded backend discriminator, the same values as BackendType",
 	"CurrentAgent":                 "agent enum name (tmux.SupportedPrograms), not user text",
+	"MoveTo":                       "projection-only move enum the daemon sets (session.moveToLocked): \"local\" or empty, not user text (#8656)",
 	"LimitAgent":                   "agent enum name (tmux.SupportedPrograms), constrained on live writes and persisted restore; the account label beside it is redacted",
 
 	"Branch":                 "the username segment collapses via scrub; the branch SUFFIX is deliberately retained — see TestScrubRedactsUsernameEndingInNonWordChar, which asserts \"[user]/fix-login-bug\"",
@@ -151,10 +152,14 @@ var verbatimInstanceFields = map[string]string{
 	"Tabs[].RestoreState":           "fixed enum (empty, \"unknown\", \"gone\") — never user text",
 	"PendingTabs[].RestoreState":    "fixed enum (empty, \"unknown\", \"gone\") — never user text",
 
-	"Tabs[].ID":                          "minted tab id (#1738)",
-	"Tabs[].Conversation.Agent":          "agent enum name; the resumable ID beside it is cleared",
-	"Tabs[].Conversation.CaptureKind":    "bounded capture-kind enum",
-	"Tabs[].Handoffs[].To":               "incoming agent name (tmux.SupportedPrograms)",
+	"Tabs[].ID":                       "minted tab id (#1738)",
+	"Tabs[].Conversation.Agent":       "agent enum name; the resumable ID beside it is cleared",
+	"Tabs[].Conversation.CaptureKind": "bounded capture-kind enum",
+	"Tabs[].Handoffs[].To":            "incoming agent name (tmux.SupportedPrograms)",
+	// A backend move's two sides (#8656): af's own backend names, written from the
+	// source record's BackendType and the validated --backend target only.
+	"Tabs[].Handoffs[].FromBackend":      "bounded backend discriminator, the same values as Move.Source.BackendType",
+	"Tabs[].Handoffs[].ToBackend":        "bounded backend discriminator, the same values as Move.Destination.BackendType",
 	"Tabs[].Handoffs[].HeadSHA":          "git SHA, machine-minted",
 	"Tabs[].Handoffs[].Reason":           "bounded HandoffReason* constant",
 	"Tabs[].Handoffs[].From.Agent":       "outgoing agent enum name; the resumable ID beside it is cleared (#3405)",
@@ -165,10 +170,14 @@ var verbatimInstanceFields = map[string]string{
 	"Tabs[].Handoffs[].Conversation.ResumeUnverified": "af-authored constant clause (session's blindCommittedResumeReason), never user text or an account name (#7602 review)",
 	"Tabs[].Exit.StoppedBy":                           "bounded TabStoppedBy* constant (#4506)",
 
-	"PendingTabs[].ID":                          "minted tab id (#1738)",
-	"PendingTabs[].Conversation.Agent":          "agent enum name; the resumable ID beside it is cleared",
-	"PendingTabs[].Conversation.CaptureKind":    "bounded capture-kind enum",
-	"PendingTabs[].Handoffs[].To":               "incoming agent name (tmux.SupportedPrograms)",
+	"PendingTabs[].ID":                       "minted tab id (#1738)",
+	"PendingTabs[].Conversation.Agent":       "agent enum name; the resumable ID beside it is cleared",
+	"PendingTabs[].Conversation.CaptureKind": "bounded capture-kind enum",
+	"PendingTabs[].Handoffs[].To":            "incoming agent name (tmux.SupportedPrograms)",
+	// A backend move's two sides (#8656): af's own backend names, written from the
+	// source record's BackendType and the validated --backend target only.
+	"PendingTabs[].Handoffs[].FromBackend":      "bounded backend discriminator, the same values as Move.Source.BackendType",
+	"PendingTabs[].Handoffs[].ToBackend":        "bounded backend discriminator, the same values as Move.Destination.BackendType",
 	"PendingTabs[].Handoffs[].HeadSHA":          "git SHA, machine-minted",
 	"PendingTabs[].Handoffs[].Reason":           "bounded HandoffReason* constant",
 	"PendingTabs[].Handoffs[].From.Agent":       "outgoing agent enum name; the resumable ID beside it is cleared (#3405)",

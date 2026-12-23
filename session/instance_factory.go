@@ -147,6 +147,10 @@ type InstanceOptions struct {
 	// `backend` config key. Empty means "resolve from config" — which defaults
 	// to local, so an unset Backend keeps the local default byte-identical.
 	Backend BackendKind
+	// IgnoreDefaultBackend resolves as if default_backend were unset (#5571
+	// W10.6): task-started creates set it, so a task never moves because the
+	// key was added after it.
+	IgnoreDefaultBackend bool
 	// Host names the listed host (global `hosts`, #5571 W6.3) the session runs on.
 	// It selects the ssh runtime: with Backend empty the kind resolves to ssh, and
 	// with any other explicit Backend the create is refused. Empty means "no pick"
@@ -451,9 +455,10 @@ func reapUnusableSandbox(title string, res ProvisionResult, cause error, retain 
 }
 
 // resolveBackendKind decides which runtime a new session uses, in precedence
-// order: an explicit --backend flag (opts.Backend) wins; then the legacy
-// ForceRemote hook selector; otherwise the repo's `backend` config key, which
-// defaults to local.
+// order: a listed --host or an explicit --backend flag (opts.Backend) wins;
+// then the legacy ForceRemote hook selector; then the repo's checked-in
+// `backend` key when the file sets it; then default_backend (personal project
+// over global, #5571 W10.6); otherwise local. See configuredBackendChoice.
 //
 // On the DEFAULT (no explicit selection) path a path that is not a git repo, or
 // a repo with no in-repo config or no `backend` key, resolves to local. A repo
@@ -461,19 +466,25 @@ func reapUnusableSandbox(title string, res ProvisionResult, cause error, retain 
 // (#5801): the backend is undeterminable, and guessing local would run the agent
 // somewhere other than the isolation the repo chose.
 func resolveBackendKind(opts InstanceOptions, absPath string) (BackendKind, error) {
+	choice, err := resolveBackendChoice(opts, absPath)
+	return choice.Kind, err
+}
+
+func resolveBackendChoice(opts InstanceOptions, absPath string) (BackendChoice, error) {
 	if opts.Host != "" {
 		// A host pick is an ssh placement. An explicit backend that is not ssh
 		// contradicts it; refuse rather than guess which was meant.
 		if opts.Backend != "" && opts.Backend != BackendSSH {
-			return "", fmt.Errorf("--host %q places a session on a listed host over ssh, which contradicts --backend %s; drop one of them", opts.Host, opts.Backend)
+			return BackendChoice{}, fmt.Errorf("--host %q places a session on a listed host over ssh, which contradicts --backend %s; drop one of them", opts.Host, opts.Backend)
 		}
-		return BackendSSH, nil
+		return BackendChoice{Kind: BackendSSH, Source: "--host " + opts.Host}, nil
 	}
 	if opts.Backend != "" {
-		return ParseBackendKind(string(opts.Backend))
+		kind, err := ParseBackendKind(string(opts.Backend))
+		return BackendChoice{Kind: kind, Source: "requested"}, err
 	}
 	if opts.ForceRemote {
-		return BackendHook, nil
+		return BackendChoice{Kind: BackendHook, Source: "requested"}, nil
 	}
 	// The create path's first launch-class resolve, so it shares the launch's
 	// absent/unknown split (resolveProjectConfig) and its retry budget:
@@ -489,14 +500,14 @@ func resolveBackendKind(opts InstanceOptions, absPath string) (BackendKind, erro
 	cfg, err := resolveProjectConfig(absPath, runtimeProjectConfig())
 	if err != nil {
 		if isProjectConfigUnknown(err) {
-			return "", fmt.Errorf("cannot determine the backend for %s, and creating the session on the local machine instead could bypass the isolation the repo asks for: %w", absPath, err)
+			return BackendChoice{}, fmt.Errorf("cannot determine the backend for %s, and creating the session on the local machine instead could bypass the isolation the repo asks for: %w", absPath, err)
 		}
-		return "", fmt.Errorf("cannot determine the backend for %s: its configuration could not be resolved, and creating the session on the local machine instead could bypass the isolation the repo asks for — fix the config and retry: %w", absPath, err)
+		return BackendChoice{}, fmt.Errorf("cannot determine the backend for %s: its configuration could not be resolved, and creating the session on the local machine instead could bypass the isolation the repo asks for — fix the config and retry: %w", absPath, err)
 	}
 	if cfg == nil {
-		return BackendLocal, nil
+		return BackendChoice{Kind: BackendLocal, Source: BuiltinBackendSource}, nil
 	}
-	return ParseBackendKind(cfg.Backend)
+	return configuredBackendChoice(cfg, opts.IgnoreDefaultBackend)
 }
 
 // ErrInPlaceRemoteBackend marks the refusal of an in-place create whose session
@@ -542,19 +553,20 @@ func InPlaceBackendConflict(opts InstanceOptions, absPath string) error {
 	if !opts.InPlace {
 		return nil
 	}
-	kind, err := resolveBackendKind(opts, absPath)
-	if err != nil || kind == BackendLocal {
+	choice, err := resolveBackendChoice(opts, absPath)
+	if err != nil || choice.Kind == BackendLocal {
 		return nil
 	}
-	return inPlaceBackendConflict(kind, opts)
+	return inPlaceBackendConflict(choice, opts)
 }
 
 // inPlaceBackendConflict builds that refusal, naming both the resolved backend
 // and WHERE it was selected. The source matters for the case #2778 is about: a
 // user who passed no backend flag at all has nothing to correlate the error
 // with unless it points at the repo's `backend` key.
-func inPlaceBackendConflict(kind BackendKind, opts InstanceOptions) error {
-	source := "this repo's `backend` config key"
+func inPlaceBackendConflict(choice BackendChoice, opts InstanceOptions) error {
+	kind := choice.Kind
+	source := choice.Source
 	switch {
 	case opts.Backend != "":
 		source = "the requested backend"
@@ -687,9 +699,10 @@ func NewInstance(opts InstanceOptions) (*Instance, error) {
 	// Resolve once, before any gate that depends on the effective backend. Keep a
 	// resolution error until the point where backendFactory used to report it so
 	// invalid config retains its established error precedence.
-	kind, resolveBackendErr := resolveBackendKind(opts, absPath)
+	choice, resolveBackendErr := resolveBackendChoice(opts, absPath)
+	kind := choice.Kind
 	if resolveBackendErr == nil && opts.InPlace && kind != BackendLocal {
-		return nil, inPlaceBackendConflict(kind, opts)
+		return nil, inPlaceBackendConflict(choice, opts)
 	}
 	normalizedSessionEnv, err := sessionenv.NormalizeExtraNames(opts.SessionEnvPassthrough)
 	if err != nil {

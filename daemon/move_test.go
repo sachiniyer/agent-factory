@@ -410,6 +410,36 @@ func TestUncommittedMoveRowIsNotOwedAHostWake(t *testing.T) {
 	}
 }
 
+// #8656 (independent review of 9e46ef14): a kill must not settle a move record
+// this af cannot act on — a phase a newer af wrote, such as a move back to
+// local — any more than recovery does. It refuses, naming the remedy, and
+// touches nothing.
+func TestKillRefusesAHeldMoveRecord(t *testing.T) {
+	manager, repoID, repoPath := newStatusTestManager(t)
+	f := newMoveFixture(t, repoPath, 0)
+	inst := f.register(t, manager, repoID, "mover", move.Phase("from-a-newer-af"))
+	_, err := manager.settleMoveBeforeKill(repoID, daemonInstanceKey(repoID, "mover"), inst)
+	require.ErrorContains(t, err, "upgrade af to the version that started the move, then kill it")
+	require.Zero(t, f.reaps(t), "nothing is reaped")
+	require.NotNil(t, inst.Move(), "and the record stays")
+}
+
+// The guard is the phase alone: a record of this version that lacks an identity
+// (recovery holds it) is still killed as before — "upgrade af" would be wrong
+// advice, and the session could never be deleted.
+func TestKillGuardIsThePhaseAlone(t *testing.T) {
+	manager, repoID, repoPath := newStatusTestManager(t)
+	f := newMoveFixture(t, repoPath, 0)
+	inst := f.register(t, manager, repoID, "mover", move.PhaseStopping)
+	rec := inst.Move()
+	rec.Source.Worktree = nil // recovery would hold: the source cannot be restored
+	inst.SetMove(rec)
+	action, _ := rec.Recovery()
+	require.Equal(t, move.ActionHold, action, "premise")
+	_, err := manager.settleMoveBeforeKill(repoID, daemonInstanceKey(repoID, "mover"), inst)
+	require.NoError(t, err)
+}
+
 // #8656 PR 3: the commit records the move in the agent tab's handoff ledger,
 // once, with what became of the conversation — the answer the response gives —
 // so 'af sessions get' shows it afterwards: carried, or why it starts fresh.
@@ -475,34 +505,4 @@ func TestMoveCarryCountsOnlyWhatTheLaunchDid(t *testing.T) {
 			require.Contains(t, st.conversation().CarryFailure, "stays in the sandbox user's store under conversation conv-outgoing-42")
 		})
 	}
-}
-
-// #8656 (independent review of 9e46ef14): a kill must not settle a move record
-// this af cannot act on — a phase a newer af wrote, such as a move back to
-// local — any more than recovery does. It refuses, naming the remedy, and
-// touches nothing.
-func TestKillRefusesAHeldMoveRecord(t *testing.T) {
-	manager, repoID, repoPath := newStatusTestManager(t)
-	f := newMoveFixture(t, repoPath, 0)
-	inst := f.register(t, manager, repoID, "mover", move.Phase("from-a-newer-af"))
-	_, err := manager.settleMoveBeforeKill(repoID, daemonInstanceKey(repoID, "mover"), inst)
-	require.ErrorContains(t, err, "upgrade af to the version that started the move, then kill it")
-	require.Zero(t, f.reaps(t), "nothing is reaped")
-	require.NotNil(t, inst.Move(), "and the record stays")
-}
-
-// The guard is the phase alone: a record of this version that lacks an identity
-// (recovery holds it) is still killed as before — "upgrade af" would be wrong
-// advice, and the session could never be deleted.
-func TestKillGuardIsThePhaseAlone(t *testing.T) {
-	manager, repoID, repoPath := newStatusTestManager(t)
-	f := newMoveFixture(t, repoPath, 0)
-	inst := f.register(t, manager, repoID, "mover", move.PhaseStopping)
-	rec := inst.Move()
-	rec.Source.Worktree = nil // recovery would hold: the source cannot be restored
-	inst.SetMove(rec)
-	action, _ := rec.Recovery()
-	require.Equal(t, move.ActionHold, action, "premise")
-	_, err := manager.settleMoveBeforeKill(repoID, daemonInstanceKey(repoID, "mover"), inst)
-	require.NoError(t, err)
 }
