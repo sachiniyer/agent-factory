@@ -8396,6 +8396,12 @@ var VoiceInput = class {
     let quickEnds = 0;
     let lastWords = host.now();
     let unsureSaid = false;
+    let held = "";
+    const sayHeld = () => {
+      if (held !== "" && !unsureSaid) target.notice(voiceUnsure(held));
+      if (held !== "") unsureSaid = true;
+      held = "";
+    };
     const awake = () => this.arm("idle", IDLE_MS, () => {
       target.notice(voiceStopMessage(VOICE_IDLE, true));
       this.abort();
@@ -8416,12 +8422,16 @@ var VoiceInput = class {
     let latest = null;
     const apply = (now) => {
       if (!latest) return;
+      held = "";
       sync();
       const { words, settled, final, confidence } = runWords(latest);
       const open = words.slice(closed);
       const settles = settled > closed;
       if (typed === "" && open.length > 0 && open.length < MIN_WORDS && host.now() - lastWords > QUIET_MS) {
-        if (settled < words.length) return;
+        if (settled < words.length) {
+          held = joinWords(open);
+          return;
+        }
         if (!confidence.slice(closed).every((sure) => sure >= CONFIDENT)) {
           if (!unsureSaid) target.notice(voiceUnsure(joinWords(open)));
           unsureSaid = true;
@@ -8496,13 +8506,14 @@ var VoiceInput = class {
     recogniser.onend = () => {
       if (generation !== this.generation) return;
       this.clear("watch");
-      if (this.current !== "listening") {
-        this.abort();
-        return;
-      }
       if (this.timers.edit !== void 0) {
         this.clear("edit");
         apply(true);
+      }
+      sayHeld();
+      if (this.current !== "listening") {
+        this.abort();
+        return;
       }
       closed = 0;
       typed = "";

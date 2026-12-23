@@ -383,6 +383,14 @@ export class VoiceInput {
     let lastWords = host.now();
     // The unsure notice was shown in this pause.
     let unsureSaid = false;
+    // Words heard after a pause and still held back by the threshold: said
+    // when the run ends or the microphone is turned off, never lost silently.
+    let held = "";
+    const sayHeld = (): void => {
+      if (held !== "" && !unsureSaid) target.notice(voiceUnsure(held));
+      if (held !== "") unsureSaid = true;
+      held = "";
+    };
     const awake = (): void => this.arm("idle", IDLE_MS, () => { target.notice(voiceStopMessage(VOICE_IDLE, true)); this.abort(); });
     // Present but broken must not leave a dead button: unless the cause passes
     // and recognition has worked here, remember the failure, so the next tap
@@ -410,6 +418,7 @@ export class VoiceInput {
     // other versions at most every EDIT_MS, the newest always last.
     const apply = (now: boolean): void => {
       if (!latest) return;
+      held = "";
       sync();
       const { words, settled, final, confidence } = runWords(latest);
       const open = words.slice(closed);
@@ -418,7 +427,7 @@ export class VoiceInput {
       // typed. A shorter one that settles goes in if the browser is confident
       // of it; otherwise it is said once per pause, not typed.
       if (typed === "" && open.length > 0 && open.length < MIN_WORDS && host.now() - lastWords > QUIET_MS) {
-        if (settled < words.length) return;
+        if (settled < words.length) { held = joinWords(open); return; }
         if (!confidence.slice(closed).every((sure) => sure >= CONFIDENT)) {
           if (!unsureSaid) target.notice(voiceUnsure(joinWords(open)));
           unsureSaid = true;
@@ -502,8 +511,9 @@ export class VoiceInput {
     recogniser.onend = () => {
       if (generation !== this.generation) return;
       this.clear("watch");
-      if (this.current !== "listening") { this.abort(); return; }
       if (this.timers.edit !== undefined) { this.clear("edit"); apply(true); }
+      sayHeld();
+      if (this.current !== "listening") { this.abort(); return; }
       // Words left open stay as typed; the next run counts its results from 0.
       closed = 0;
       typed = "";

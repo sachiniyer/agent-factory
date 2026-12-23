@@ -1069,12 +1069,34 @@ for (const [what, confidence] of [["a low confidence", 0.3], ["no confidence at 
   });
 }
 
-test("threshold: after a pause, a short final of confidence 0 is unsettled (the Android rule), so it waits: not typed, no notice", async () => {
+for (const [ending, end] of [
+  ["the run ends", (s: Awaited<ReturnType<typeof speaking>>) => { s.r.onend?.(); }],
+  ["the button turns the microphone off", (s: Awaited<ReturnType<typeof speaking>>) => { s.voice.toggle(s.t); s.r.onend?.(); }],
+] as const) {
+  test(`threshold: a short final of confidence 0 after a pause waits, and is said when ${ending}`, async () => {
+    const s = await speaking();
+    sayFinal(s, "please run the tests", 0.9);
+    s.clock.now += QUIET_MS + 1;
+    sayFinal(s, "yes", 0);
+    assert.deepEqual(s.t.notices, [], "unsettled (the Android rule): it waits");
+    end(s);
+    assert.equal(s.t.screen, "please run the tests", "nothing typed");
+    assert.deepEqual(s.t.notices, [voiceUnsure("yes")]);
+  });
+}
+
+test("threshold: no notice at the end when the words did go in", async () => {
   const s = await speaking();
   sayFinal(s, "please run the tests", 0.9);
   s.clock.now += QUIET_MS + 1;
-  sayFinal(s, "uh", 0);
-  assert.equal(s.t.screen, "please run the tests");
+  sayFinal(s, "yes", 0);
+  // The browser's next version replaces it (Android): settled, and typed.
+  const results = [["please run the tests", 0.9], ["yes", 0], ["yes go ahead", 0.9]].map(([transcript, confidence]) => Object.assign([{ transcript: transcript as string, confidence: confidence as number }], { isFinal: true }));
+  s.r.onresult?.({ resultIndex: 2, results });
+  s.r.onend?.();
+  assert.deepEqual(s.t.notices, []);
+  assert.equal(s.t.screen, "please run the tests yes go ahead");
+  s.voice.toggle(s.t);
   assert.deepEqual(s.t.notices, []);
 });
 
