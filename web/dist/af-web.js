@@ -8194,6 +8194,10 @@ var RESTART_MS = 250;
 var QUICK_ENDS = 3;
 var QUIET_MS = 1e4;
 var MIN_WORDS = 3;
+var CONFIDENT = 0.8;
+function voiceUnsure(heard) {
+  return `Heard "${sanitiseSpeech(heard)}" \xB7 after a pause, say three words or tap the microphone again`;
+}
 var IDLE_MS = 10 * 6e4;
 var EMPTY_END_MS = 2e3;
 function voiceErrorReason(error) {
@@ -8259,19 +8263,21 @@ function runWords(results) {
   for (let i = 0; i < results.length; i++) {
     const result = results[i];
     const best = result?.[0];
-    texts.push({ text: sanitiseSpeech(best?.transcript ?? "").normalize("NFC"), final: Boolean(result?.isFinal) && best?.confidence !== 0 });
+    texts.push({ text: sanitiseSpeech(best?.transcript ?? "").normalize("NFC"), final: Boolean(result?.isFinal) && best?.confidence !== 0, confidence: best?.confidence ?? 0 });
   }
   const run = [];
+  const confidence = [];
   let settled = 0;
   let settling = true;
-  texts.forEach(({ text, final }, i) => {
+  texts.forEach(({ text, final, confidence: sure }, i) => {
     const next = texts[i + 1];
     if (!final && text !== "" && next && (next.text === text || next.text.startsWith(text + " "))) return;
     if (!final) settling = false;
     if (text) run.push(text);
+    for (let n = speechWords(text).length; n > 0; n--) confidence.push(sure);
     if (settling) settled = speechWords(run.join(" ")).length;
   });
-  return { words: speechWords(run.join(" ")), settled, final: settling };
+  return { words: speechWords(run.join(" ")), settled, final: settling, confidence };
 }
 function earlyText(text) {
   let out = "";
@@ -8389,6 +8395,7 @@ var VoiceInput = class {
     let runs = 0;
     let quickEnds = 0;
     let lastWords = host.now();
+    let unsureSaid = false;
     const awake = () => this.arm("idle", IDLE_MS, () => {
       target.notice(voiceStopMessage(VOICE_IDLE, true));
       this.abort();
@@ -8410,12 +8417,17 @@ var VoiceInput = class {
     const apply = (now) => {
       if (!latest) return;
       sync();
-      const { words, settled, final } = runWords(latest);
+      const { words, settled, final, confidence } = runWords(latest);
       const open = words.slice(closed);
       const settles = settled > closed;
       if (typed === "" && open.length > 0 && open.length < MIN_WORDS && host.now() - lastWords > QUIET_MS) {
-        if (settled >= words.length) closed = words.length;
-        return;
+        if (settled < words.length) return;
+        if (!confidence.slice(closed).every((sure) => sure >= CONFIDENT)) {
+          if (!unsureSaid) target.notice(voiceUnsure(joinWords(open)));
+          unsureSaid = true;
+          closed = words.length;
+          return;
+        }
       }
       if (open.length === 0) {
         if (final && typed !== "") typed = "";
@@ -8443,6 +8455,7 @@ var VoiceInput = class {
         host.store.set("worked", true);
         host.store.set("failed", false);
         lastWords = host.now();
+        unsureSaid = false;
         awake();
       }
       if (settles) {
