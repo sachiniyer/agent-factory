@@ -234,3 +234,41 @@ func TestClaudeHookResumeOfAnOlderConversationSurvivesTheRestoreGuard(t *testing
 		})
 	}
 }
+
+// The restore half (#8670 PR 2 over #8675): in a directory af does not own, a
+// newer conversation there makes a resume of the record "unattributed" — unless
+// the pane's own Claude reported the record, which says which conversation is
+// the pane's. A sibling writing after the report changes nothing.
+func TestClaudeHookRecordResumesWithoutTheUnattributedNoticeInPlace(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		hook   bool
+		notice string
+	}{
+		{name: "a hook-confirmed record", hook: true},
+		{name: "control: an injected record still says so", notice: newerUnattributedClaudeReason},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			configDir := t.TempDir()
+			t.Setenv("CLAUDE_CONFIG_DIR", configDir)
+			workDir, project, _ := claudeRestoreWorktree(t)
+			past := time.Now().Add(-time.Hour)
+			reportedAt := past.Add(time.Minute)
+			setModTime(t, writeCarryFile(t, configDir, project+"/"+hookNewID+".jsonl", claudeRecordLine(t, workDir)), past)
+			// A sibling's conversation, written after the report.
+			setModTime(t, writeCarryFile(t, configDir, project+"/"+hookNewerID+".jsonl", claudeRecordLine(t, workDir)), past.Add(2*time.Minute))
+			inst := claudeRestoreInstance(t, workDir, hookNewID)
+			inst.inPlace = true
+			if tc.hook {
+				inst.Tabs[0].Conversation = AgentConversationData{
+					Agent: tmux.ProgramClaude, ID: hookNewID, CapturedAt: reportedAt, CaptureKind: ConversationCaptureClaudeHook,
+				}
+			}
+
+			rewritten, ok, decline := prepareExactResumeConversation(inst, "claude")
+			require.True(t, ok, "%+v", decline)
+			require.Equal(t, "claude --resume "+hookNewID, rewritten)
+			require.Equal(t, tc.notice, decline.notice)
+		})
+	}
+}

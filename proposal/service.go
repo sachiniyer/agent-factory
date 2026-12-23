@@ -507,18 +507,43 @@ func (s *Service) Checkpoint(sessionID string) (*Checkpoint, error) {
 	if err != nil {
 		return cp, err
 	}
+	s.checkpointed(r, before, cp)
+	return cp, nil
+}
+
+// CheckpointUpload commits the docs an off-box session sends from its working
+// copy as its own (Store.CheckpointUpload).
+func (s *Service) CheckpointUpload(sessionID string, docs []DocUpload) (*UploadCheckpoint, error) {
+	r, err := s.sessionTarget(sessionID)
+	if err != nil {
+		return nil, err
+	}
+	before, err := r.store.Head()
+	if err != nil {
+		return nil, err
+	}
+	cp, err := r.store.CheckpointUpload(r.session.ID, docs)
+	if err != nil {
+		s.publishSnapshot(r, before, "")
+		return nil, err
+	}
+	s.checkpointed(r, before, &cp.Checkpoint)
+	return cp, nil
+}
+
+// checkpointed publishes what a checkpoint snapshotted and then committed.
+func (s *Service) checkpointed(r *resolved, before string, cp *Checkpoint) {
 	s.publishSnapshot(r, before, cp.Commit)
 	if cp.Commit == "" {
-		return cp, nil
+		return
 	}
 	files, _, err := r.store.commitDiff(cp.Commit, cp.Slug)
 	if err != nil {
-		return cp, nil
+		return
 	}
 	for _, f := range files {
 		s.committed(r, cp.Slug, f, cp.Commit, AuthorAgent)
 	}
-	return cp, nil
 }
 
 func agentCommitter(r *resolved) Committer {
