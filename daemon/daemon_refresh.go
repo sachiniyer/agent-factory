@@ -83,6 +83,7 @@ func refreshDaemonInstances(existing map[string]*session.Instance) (map[string]*
 		sig := sigs[repoID]
 		var data []session.InstanceData
 		var keys []string
+		var written map[int]session.InstanceData
 		if outcome, ok := refreshRowOutcomes.get(repoID, sig); ok {
 			// The file's signature is unchanged, so its parse verdict and row
 			// set are the ones recorded when it was read — replay them and let
@@ -97,7 +98,10 @@ func refreshDaemonInstances(existing map[string]*session.Instance) (map[string]*
 				listedRepos[repoID] = !missing[repoID]
 				continue
 			default:
-				data, keys = outcome.rows, outcome.keys
+				// written overlays the rows this process wrote since the
+				// decode (noteWrite), so the replay sees what a decode of
+				// the file would.
+				data, keys, written = outcome.rows, outcome.keys, outcome.written
 				reread[repoID] = true
 				listedRepos[repoID] = true
 			}
@@ -147,6 +151,9 @@ func refreshDaemonInstances(existing map[string]*session.Instance) (map[string]*
 		// left open here).
 		materialized, failedRows := 0, 0
 		for i, item := range data {
+			if row, ok := written[i]; ok {
+				item = row
+			}
 			key := keys[i]
 			if item.ID == "" && !isLegacyTransientGhost(item) {
 				item.ID = session.NewInstanceID()

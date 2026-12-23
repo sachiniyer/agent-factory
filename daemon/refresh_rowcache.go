@@ -2,7 +2,7 @@ package daemon
 
 import (
 	"encoding/json"
-	"slices"
+	"maps"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -36,6 +36,10 @@ type repoRowsOutcome struct {
 	empty bool
 	rows  []session.InstanceData
 	keys  []string
+	// written overlays rows by index with the rows this process wrote in
+	// place since rows was decoded (noteWrite). rows is shared and never
+	// modified, so a write costs a copy of this small map, not of every row.
+	written map[int]session.InstanceData
 }
 
 // repoRowsOutcomeCache stores one outcome per repoID, keyed by the file
@@ -96,19 +100,23 @@ func (c *repoRowsOutcomeCache) noteWrite(repoID string, w config.InstanceRowsWri
 	if !ok || ent.sig != w.Before || ent.corruptErr != nil || ent.empty {
 		return
 	}
-	rows := slices.Clone(ent.rows)
-	keys := slices.Clone(ent.keys)
+	written := maps.Clone(ent.written)
+	if written == nil {
+		written = make(map[int]session.InstanceData, len(w.Replaced))
+	}
 	for i, raw := range w.Replaced {
-		if i < 0 || i >= len(rows) {
+		if i < 0 || i >= len(ent.rows) {
 			return
 		}
 		var row session.InstanceData
-		if err := json.Unmarshal(raw, &row); err != nil {
+		// A row write matches by title, so its key is unchanged; anything
+		// else is left for a full decode.
+		if err := json.Unmarshal(raw, &row); err != nil || row.Title != ent.rows[i].Title {
 			return
 		}
-		rows[i], keys[i] = row, daemonInstanceKey(repoID, row.Title)
+		written[i] = row
 	}
-	c.entries[repoID] = repoRowsOutcome{sig: w.After, rows: rows, keys: keys}
+	c.entries[repoID] = repoRowsOutcome{sig: w.After, rows: ent.rows, keys: ent.keys, written: written}
 }
 
 // prune drops outcomes for repos absent from this poll's load result — dirs
