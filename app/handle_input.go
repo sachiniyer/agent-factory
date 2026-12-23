@@ -702,6 +702,15 @@ func (m *home) setNamingInstance(inst *session.Instance) {
 	m.store.SetNaming(inst)
 }
 
+// namingRows is 1 while the create form's naming row is in the store, else 0:
+// the rail's draft row, which is not yet a session.
+func (m *home) namingRows() int {
+	if draft := m.store.Naming(); draft != nil && m.store.ContainsInstance(draft) {
+		return 1
+	}
+	return 0
+}
+
 // clearNamingPlaceholder drops the autocreate-name shadow text (#2470) from both
 // the model and the sidebar renderer when a naming session ends by any route.
 func (m *home) clearNamingPlaceholder() {

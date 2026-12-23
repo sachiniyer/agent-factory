@@ -25,21 +25,21 @@ func testFindProber(run hostProgramRunner, executable string) hostProgramProber 
 	}
 }
 
-// TestLoginShellFinds pins the #6404 confirmation: a name the shell's PATH has
+// TestLoginShellFinder pins the #6404 confirmation: a name the shell's PATH has
 // is found, one it lacks is answered absent, and a shell that hangs or answers
 // with a relative entry first is no answer at all.
-func TestLoginShellFinds(t *testing.T) {
+func TestLoginShellFinder(t *testing.T) {
 	ctx := context.Background()
 
-	found, answered := loginShellFinds(ctx, "claude", testFindProber(fakeLoginPATH("/usr/bin:/home/u/.local/bin"), "/home/u/.local/bin/claude"))
+	found, answered := loginShellFinder(ctx, testFindProber(fakeLoginPATH("/usr/bin:/home/u/.local/bin"), "/home/u/.local/bin/claude"))("claude")
 	assert.True(t, found)
 	assert.True(t, answered)
 
-	found, answered = loginShellFinds(ctx, "claude", testFindProber(fakeLoginPATH("/usr/bin:/bin"), ""))
+	found, answered = loginShellFinder(ctx, testFindProber(fakeLoginPATH("/usr/bin:/bin"), ""))("claude")
 	assert.False(t, found)
 	assert.True(t, answered, "a PATH walked to its end without the name is proof of absence")
 
-	found, answered = loginShellFinds(ctx, "claude", testFindProber(fakeLoginPATH("bin:/usr/bin"), ""))
+	found, answered = loginShellFinder(ctx, testFindProber(fakeLoginPATH("bin:/usr/bin"), ""))("claude")
 	assert.False(t, found)
 	assert.False(t, answered, "a relative entry is the pane's cwd: not decidable here")
 
@@ -48,8 +48,25 @@ func TestLoginShellFinds(t *testing.T) {
 		return nil, ctx.Err()
 	}
 	start := time.Now()
-	found, answered = loginShellFinds(ctx, "claude", testFindProber(hang, ""))
+	found, answered = loginShellFinder(ctx, testFindProber(hang, ""))("claude")
 	assert.False(t, found)
 	assert.False(t, answered, "a shell that hangs is no answer")
 	assert.Less(t, time.Since(start), loginShellFindTimeout+2*time.Second)
+}
+
+// TestLoginShellFinderStartsOneShell pins the catalog's cost bound: however
+// many names are looked up, the shell is started once.
+func TestLoginShellFinderStartsOneShell(t *testing.T) {
+	starts := 0
+	run := func(ctx context.Context, execPath string, argv []string, stdin string) ([]byte, error) {
+		starts++
+		return fakeLoginPATH("/usr/bin:/home/u/.local/bin")(ctx, execPath, argv, stdin)
+	}
+	find := loginShellFinder(context.Background(), testFindProber(run, "/home/u/.local/bin/codex"))
+	for _, name := range []string{"claude", "codex", "gemini", "aider", "amp", "opencode"} {
+		found, answered := find(name)
+		assert.Equal(t, name == "codex", found, name)
+		assert.True(t, answered, name)
+	}
+	assert.Equal(t, 1, starts)
 }

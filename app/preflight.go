@@ -12,7 +12,9 @@ import (
 var (
 	localSessionPreflight = preflight.LocalSessionPrereqs
 	localPrereqsRequired  = session.LocalPrereqsRequired
-	programNotFound       = preflight.ProgramNotFound
+	programNotFound       = func(cfg *config.Config, agent, dir string) bool {
+		return preflight.ProgramNotFound(cfg, agent, dir, nil)
+	}
 )
 
 func (m *home) preflightSessionCreate() error {
