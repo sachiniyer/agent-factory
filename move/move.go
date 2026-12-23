@@ -239,19 +239,33 @@ func runMove(ctx context.Context, st Steps, s Session, h Host, opt Options, reap
 	return true, false, nil
 }
 
-// sourceUnchanged proves the source worktree still holds exactly the snapshot.
-// The agent was stopped before the snapshot, but another process (an editor, a
-// watcher) may have written to the worktree since; committing then would leave
-// that edit behind, so the move rolls back instead.
+// sourceUnchanged answers, in one place, whether the source is still exactly
+// what was snapshotted: the same branch checked out, at the same tip, no dirty
+// submodule (whose edits the parent tree hash cannot see), and the same working
+// tree. The agent was stopped before the snapshot, but another process (an
+// editor, a watcher, a user's own commit) may have changed any of these since;
+// committing then would leave that work behind, so the move rolls back instead.
 func sourceUnchanged(ctx context.Context, worktree string, snap *Snapshot) error {
+	changed := func(what string) error {
+		return fmt.Errorf("the local worktree changed after the snapshot (%s), so the move was rolled back; move again once it is quiet", what)
+	}
+	if head, err := git(ctx, worktree, nil, "symbolic-ref", "-q", "HEAD"); err != nil || head != "refs/heads/"+snap.Branch {
+		return changed(fmt.Sprintf("%s is no longer checked out", snap.Branch))
+	}
+	if tip, err := git(ctx, worktree, nil, "rev-parse", "--verify", "--quiet", "refs/heads/"+snap.Branch+"^{commit}"); err != nil || tip != snap.Head {
+		return changed(fmt.Sprintf("%s moved from %.12s", snap.Branch, snap.Head))
+	}
+	if err := refuseDirtySubmodules(ctx, worktree); err != nil {
+		return changed("a submodule has uncommitted changes")
+	}
 	cmd := exec.CommandContext(ctx, "sh", "-c", snap.VerifyCommand())
 	cmd.Dir = worktree
 	out, err := cmd.Output()
 	if err != nil {
 		return fmt.Errorf("recheck the local worktree: %w", err)
 	}
-	if got := strings.TrimSpace(string(out)); got != snap.Tree {
-		return fmt.Errorf("the local worktree changed after the snapshot (something other than the agent wrote to it), so the move was rolled back; move again once it is quiet")
+	if strings.TrimSpace(string(out)) != snap.Tree {
+		return changed("something other than the agent wrote to it")
 	}
 	return nil
 }

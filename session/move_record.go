@@ -88,6 +88,21 @@ func (r *MoveRecord) Recovery() (move.Action, error) {
 	return a, nil
 }
 
+// ForClients is the record as clients may see it (#8656): that a move is in
+// progress, how far it got, and between which backends. The worktrees, cleanup
+// identities (ssh commands, key paths, hook handles), program and conversation
+// stay in storage, like InstanceData.RuntimeCleanup.
+func (r *MoveRecord) ForClients() *MoveRecord {
+	if r == nil {
+		return nil
+	}
+	return &MoveRecord{
+		Phase: r.Phase, StartedAt: r.StartedAt,
+		Source:      MoveEndpoint{BackendType: r.Source.BackendType},
+		Destination: MoveEndpoint{BackendType: r.Destination.BackendType},
+	}
+}
+
 func cloneMoveEndpoint(e MoveEndpoint) MoveEndpoint {
 	if e.Worktree != nil {
 		w := *e.Worktree

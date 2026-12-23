@@ -382,5 +382,6 @@ func (d InstanceData) ForClients() InstanceData {
 	d.LimitPromptSent = false
 	d.AgentRuntimeGeneration = 0
 	d.LastLimitWall = nil
+	d.Move = d.Move.ForClients()
 	return d
 }

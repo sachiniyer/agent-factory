@@ -377,6 +377,51 @@ func TestRunRechecksTheSourceBeforeTheCommit(t *testing.T) {
 	require.Equal(t, Moved, out)
 }
 
+// #8656 (Codex on 0ff0b16a): the one source check also sees what the tree hash
+// cannot — a commit of the snapshotted files (same tree, new tip), a different
+// branch checked out, and an edit inside a submodule.
+func TestRunRechecksBranchTipAndSubmodules(t *testing.T) {
+	withSub := func(t *testing.T) string {
+		sub := t.TempDir()
+		run(t, sub, "init", "-q", "-b", "main")
+		run(t, sub, "commit", "-q", "--allow-empty", "-m", "s")
+		dir := t.TempDir()
+		run(t, dir, "init", "-q", "-b", "feat")
+		run(t, dir, "-c", "protocol.file.allow=always", "submodule", "add", "-q", sub, "sm")
+		run(t, dir, "commit", "-q", "-m", "add sub")
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "a.txt"), []byte("dirty\n"), 0o644))
+		return dir
+	}
+	for name, tc := range map[string]struct {
+		repo   func(*testing.T) string
+		change func(t *testing.T, dir string)
+		want   string
+	}{
+		"committed": {repoWithWork, func(t *testing.T, dir string) {
+			run(t, dir, "add", "-A")
+			run(t, dir, "commit", "-q", "-m", "user commit")
+		}, "feat moved"},
+		"other branch": {repoWithWork, func(t *testing.T, dir string) {
+			run(t, dir, "checkout", "-q", "-b", "other")
+		}, "no longer checked out"},
+		"submodule edit": {withSub, func(t *testing.T, dir string) {
+			require.NoError(t, os.WriteFile(filepath.Join(dir, "sm", "x"), []byte("x"), 0o644))
+		}, "submodule"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := tc.repo(t)
+			s := Session{ID: "sess-1", Title: "t", Branch: "feat", Worktree: dir}
+			f := &fakeSteps{onStart: func() { tc.change(t, dir) }}
+			out, err := Run(context.Background(), f, s, Host{Name: "h"}, Options{TempDir: t.TempDir()})
+			require.Equal(t, Resumed, out)
+			require.ErrorContains(t, err, "changed after the snapshot")
+			require.ErrorContains(t, err, tc.want)
+			require.NotContains(t, f.calls, "record:committed")
+			require.Equal(t, 1, f.reaped)
+		})
+	}
+}
+
 // #8656 review: a commit write that failed may still have reached disk, so the
 // phase is written back to starting before anything is reaped; when that write
 // fails too, nothing is reaped or relaunched and the destination keeps the work.

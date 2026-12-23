@@ -395,10 +395,8 @@ func (r *redactor) redactInstanceData(d *session.InstanceData) {
 	// redacting it field by field, keeps a second copy of those locators out of the
 	// bundle.
 	d.Placement = nil
-	// A move (#8656) keeps only its phase and backends; the rest are locators.
-	if m := d.Move; m != nil {
-		d.Move = &session.MoveRecord{Phase: m.Phase, StartedAt: m.StartedAt, Source: session.MoveEndpoint{BackendType: m.Source.BackendType}, Destination: session.MoveEndpoint{BackendType: m.Destination.BackendType}}
-	}
+	// A move (#8656) keeps only what clients see: its phase and backends.
+	d.Move = d.Move.ForClients()
 	if d.Title != "" {
 		d.Title = redactedMarker
 	}
