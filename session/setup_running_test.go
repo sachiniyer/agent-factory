@@ -20,11 +20,11 @@ import (
 // setup-status answer the test moves.
 type setupStatusServer struct {
 	mu     sync.Mutex
-	status *agentSetupStatusResp // nil: the route does not exist (an older server)
+	status *AgentSetupStatusResp // nil: the route does not exist (an older server)
 	hang   chan struct{}         // non-nil: every check blocks until it closes
 }
 
-func (s *setupStatusServer) set(st agentSetupStatusResp) {
+func (s *setupStatusServer) set(st AgentSetupStatusResp) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.status = &st
@@ -39,7 +39,7 @@ func (s *setupStatusServer) start(t *testing.T) (*remoteAgentServer, *Instance) 
 	}
 	mux.HandleFunc("/v1/health", func(w http.ResponseWriter, _ *http.Request) { reply(w, map[string]any{"ok": true}) })
 	mux.HandleFunc("/v1/agent/launch", func(w http.ResponseWriter, _ *http.Request) { reply(w, map[string]any{"ok": true}) })
-	mux.HandleFunc(agentSetupStatusPath, func(w http.ResponseWriter, _ *http.Request) {
+	mux.HandleFunc(AgentSetupStatusPath, func(w http.ResponseWriter, _ *http.Request) {
 		s.mu.Lock()
 		st, hang := s.status, s.hang
 		s.mu.Unlock()
@@ -78,7 +78,7 @@ func TestRemoteSetupHoldsReadinessAndReportsTheRun(t *testing.T) {
 	fastRemoteSetupPoll(t)
 	srv := &setupStatusServer{}
 	elapsed := int64((3 * time.Minute).Milliseconds())
-	srv.set(agentSetupStatusResp{Running: true, ElapsedMS: elapsed, Output: []string{"npm install"}})
+	srv.set(AgentSetupStatusResp{Running: true, ElapsedMS: elapsed, Output: []string{"npm install"}})
 	s, inst := srv.start(t)
 
 	require.NoError(t, s.Launch(true))
@@ -95,7 +95,7 @@ func TestRemoteSetupHoldsReadinessAndReportsTheRun(t *testing.T) {
 	assert.False(t, persist, "a running setup alone writes nothing to disk")
 	assert.Nil(t, inst.ToInstanceData().ForStorage().SetupRunning, "a running setup is never persisted")
 
-	srv.set(agentSetupStatusResp{Running: true, ElapsedMS: elapsed, Output: []string{"building", "linking"}})
+	srv.set(AgentSetupStatusResp{Running: true, ElapsedMS: elapsed, Output: []string{"building", "linking"}})
 	require.Eventually(t, func() bool {
 		r := inst.SetupRunningSnapshot()
 		return r != nil && len(r.Output) == 2
@@ -110,7 +110,7 @@ func TestRemoteSetupHoldsReadinessAndReportsTheRun(t *testing.T) {
 	assert.False(t, persist, "but not persisted: storage drops setup_running")
 
 	note := `post_worktree_commands entry "make" failed: exit status 2 (full output: /h/logs/hooks/post-worktree-1.log) — last output: boom`
-	srv.set(agentSetupStatusResp{Running: false, Failed: []string{note}})
+	srv.set(AgentSetupStatusResp{Running: false, Failed: []string{note}})
 	select {
 	case <-done:
 	case <-time.After(5 * time.Second):
@@ -138,7 +138,7 @@ func TestRemoteSetupNothingToFollow(t *testing.T) {
 	assert.Nil(t, inst.ToInstanceData().SetupRunning)
 
 	finished := &setupStatusServer{}
-	finished.set(agentSetupStatusResp{})
+	finished.set(AgentSetupStatusResp{})
 	s, inst = finished.start(t)
 	require.NoError(t, s.Launch(true))
 	assert.Nil(t, inst.PostWorktreeHooksDone())
@@ -149,7 +149,7 @@ func TestRemoteSetupNothingToFollow(t *testing.T) {
 func TestRemoteSetupStopsFollowingAnUnansweringServer(t *testing.T) {
 	fastRemoteSetupPoll(t)
 	srv := &setupStatusServer{}
-	srv.set(agentSetupStatusResp{Running: true})
+	srv.set(AgentSetupStatusResp{Running: true})
 	s, inst := srv.start(t)
 	require.NoError(t, s.Launch(true))
 	done := inst.PostWorktreeHooksDone()
@@ -166,19 +166,18 @@ func TestRemoteSetupStopsFollowingAnUnansweringServer(t *testing.T) {
 	assert.Nil(t, inst.SetupRunningSnapshot())
 }
 
-// The wire names daemon/agentserver_headless_workspace.go's
-// agentSetupStatusResponse serves.
+// The wire names the agent server's SetupStatus serves.
 func TestRemoteSetupStatusWireNames(t *testing.T) {
-	var st agentSetupStatusResp
+	var st AgentSetupStatusResp
 	require.NoError(t, json.Unmarshal([]byte(`{"running":true,"elapsed_ms":1500,"output":["a"],"failed":["b"]}`), &st))
-	assert.Equal(t, agentSetupStatusResp{Running: true, ElapsedMS: 1500, Output: []string{"a"}, Failed: []string{"b"}}, st)
+	assert.Equal(t, AgentSetupStatusResp{Running: true, ElapsedMS: 1500, Output: []string{"a"}, Failed: []string{"b"}}, st)
 }
 
 // A host whose clock is far off the daemon's still gets a sane age: the age
 // crosses as elapsed time, so neither an hour behind nor ahead skews it.
 func TestRemoteSetupAgeIgnoresHostClock(t *testing.T) {
 	inst := &Instance{Title: "sb"}
-	require.NotNil(t, inst.beginRemoteSetup(nil, agentSetupStatusResp{Running: true, ElapsedMS: 90_000}))
+	require.NotNil(t, inst.beginRemoteSetup(nil, AgentSetupStatusResp{Running: true, ElapsedMS: 90_000}))
 	since := inst.SetupRunningSnapshot().Since
 	assert.WithinDuration(t, time.Now().Add(-90*time.Second), since, 5*time.Second)
 	assert.False(t, since.After(time.Now()), "never a negative age")
@@ -194,8 +193,8 @@ func TestRemoteSetupNoteIsBoundedButKeepsTheLogPath(t *testing.T) {
 		head := fmt.Sprintf(`post_worktree_commands entry "step %d" failed: exit status 1 (full output: /h/logs/hooks/post-worktree-%d.log)`, n, n)
 		notes = append(notes, head+git.HookFailedOutputMarker+strings.Repeat("x", 1000))
 	}
-	inst.beginRemoteSetup(nil, agentSetupStatusResp{Failed: notes})
-	inst.beginRemoteSetup(nil, agentSetupStatusResp{Failed: notes}) // seen again
+	inst.beginRemoteSetup(nil, AgentSetupStatusResp{Failed: notes})
+	inst.beginRemoteSetup(nil, AgentSetupStatusResp{Failed: notes}) // seen again
 	got := inst.SetupHookFailed()
 	assert.LessOrEqual(t, len(got), remoteSetupNoteBudget+12*200, "the note stays bounded")
 	for n := range 12 {
@@ -208,7 +207,7 @@ func TestRemoteSetupNoteIsBoundedButKeepsTheLogPath(t *testing.T) {
 func TestRemoteSetupRedactsCredentials(t *testing.T) {
 	const pat = "ghp_" + "0123456789abcdefghijABCDEFGHIJ012345"
 	inst := &Instance{Title: "sb"}
-	inst.beginRemoteSetup(nil, agentSetupStatusResp{
+	inst.beginRemoteSetup(nil, AgentSetupStatusResp{
 		Running: true,
 		Output:  []string{"cloning https://x:" + pat + "@github.com/o/r"},
 		Failed:  []string{`post_worktree_commands entry "a" failed: exit status 1 (full output: /l)` + git.HookFailedOutputMarker + "token " + pat},
@@ -225,7 +224,7 @@ func TestRemoteSetupRedactsCredentials(t *testing.T) {
 func TestRemoteSetupIgnoresAReplacedRuntime(t *testing.T) {
 	fastRemoteSetupPoll(t)
 	srv := &setupStatusServer{}
-	srv.set(agentSetupStatusResp{Running: true})
+	srv.set(AgentSetupStatusResp{Running: true})
 	s, inst := srv.start(t)
 	require.NoError(t, s.Launch(true))
 	done := inst.PostWorktreeHooksDone()
@@ -235,7 +234,7 @@ func TestRemoteSetupIgnoresAReplacedRuntime(t *testing.T) {
 	inst.remoteClient = nil // what resetRemoteRuntime does
 	inst.retireRemoteSetupLocked()
 	inst.mu.Unlock()
-	srv.set(agentSetupStatusResp{Failed: []string{"post_worktree_commands entry \"old\" failed"}})
+	srv.set(AgentSetupStatusResp{Failed: []string{"post_worktree_commands entry \"old\" failed"}})
 	select {
 	case <-done:
 	case <-time.After(5 * time.Second):
@@ -243,7 +242,7 @@ func TestRemoteSetupIgnoresAReplacedRuntime(t *testing.T) {
 	}
 	assert.Nil(t, inst.SetupRunningSnapshot())
 	assert.Empty(t, inst.SetupHookFailed(), "the old sandbox's report wrote on the new row")
-	assert.Nil(t, inst.beginRemoteSetup(s.rc, agentSetupStatusResp{Running: true}), "nor can it start a watch")
+	assert.Nil(t, inst.beginRemoteSetup(s.rc, AgentSetupStatusResp{Running: true}), "nor can it start a watch")
 }
 
 // A sandbox that hangs rather than refusing is bounded by the overall
@@ -251,7 +250,7 @@ func TestRemoteSetupIgnoresAReplacedRuntime(t *testing.T) {
 func TestRemoteSetupHungServerIsBoundedByTime(t *testing.T) {
 	fastRemoteSetupPoll(t)
 	srv := &setupStatusServer{}
-	srv.set(agentSetupStatusResp{Running: true})
+	srv.set(AgentSetupStatusResp{Running: true})
 	s, inst := srv.start(t)
 	require.NoError(t, s.Launch(true))
 	done := inst.PostWorktreeHooksDone()
@@ -275,7 +274,7 @@ func TestRemoteSetupHungServerIsBoundedByTime(t *testing.T) {
 func TestRemoteSetupObserverHearsEachChange(t *testing.T) {
 	fastRemoteSetupPoll(t)
 	srv := &setupStatusServer{}
-	srv.set(agentSetupStatusResp{Running: true, Output: []string{"one"}})
+	srv.set(AgentSetupStatusResp{Running: true, Output: []string{"one"}})
 	s, inst := srv.start(t)
 	var mu sync.Mutex
 	var heard []*SetupRunningData
@@ -286,14 +285,14 @@ func TestRemoteSetupObserverHearsEachChange(t *testing.T) {
 	})
 	defer stop()
 	require.NoError(t, s.Launch(true))
-	srv.set(agentSetupStatusResp{Running: true, Output: []string{"two"}})
+	srv.set(AgentSetupStatusResp{Running: true, Output: []string{"two"}})
 	require.Eventually(t, func() bool {
 		mu.Lock()
 		defer mu.Unlock()
 		return len(heard) >= 2
 	}, 5*time.Second, 5*time.Millisecond)
 	time.Sleep(50 * time.Millisecond) // unchanged polls must not re-notify
-	srv.set(agentSetupStatusResp{})
+	srv.set(AgentSetupStatusResp{})
 	<-inst.PostWorktreeHooksDone()
 	mu.Lock()
 	defer mu.Unlock()
