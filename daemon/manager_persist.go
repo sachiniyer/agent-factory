@@ -74,53 +74,80 @@ var testHookPersistInstanceData = func(string, session.InstanceData) error { ret
 var errStorageIdentityChanged = errors.New("identity changed in storage")
 
 func persistInstanceData(repoID string, data session.InstanceData) error {
-	data = data.ForStorage()
-	if err := testHookPersistInstanceData(repoID, data); err != nil {
-		return err
+	return persistInstancesData(repoID, []session.InstanceData{data})[0]
+}
+
+// persistInstancesData is persistInstanceData for several rows of one repo in
+// ONE read-modify-write of its instances file, returning each row's outcome in
+// order. Every row is matched and refused exactly as persistInstanceData
+// matches and refuses it, and a refused or hook-failed row leaves the others
+// to land. One write matters on a large home: a write re-reads and
+// re-serializes every stored row, so a pass that flags thousands of rows one
+// write at a time cost thousands of whole-file rewrites (#6976).
+func persistInstancesData(repoID string, rows []session.InstanceData) []error {
+	errs := make([]error, len(rows))
+	pending := make(map[int]session.InstanceData, len(rows))
+	for i, data := range rows {
+		data = data.ForStorage()
+		if err := testHookPersistInstanceData(repoID, data); err != nil {
+			errs[i] = err
+			continue
+		}
+		pending[i] = data
 	}
-	found := false
-	sameTitleDifferentID := false
+	if len(pending) == 0 {
+		return errs
+	}
+	found := make(map[int]bool, len(pending))
+	sameTitleDifferentID := make(map[int]bool)
 	if err := config.UpdateRepoInstances(repoID, func(raw json.RawMessage) (json.RawMessage, error) {
 		var existing []session.InstanceData
 		if err := json.Unmarshal(raw, &existing); err != nil {
 			return nil, fmt.Errorf("failed to parse existing instances: %w", err)
 		}
-		// Prefer the row whose stable id matches; only if NO same-titled row
-		// shares this id do we treat it as an identity change. Scanning the whole
-		// slice (rather than deciding on the first title hit) keeps a stray
-		// duplicate-title row — a foreign id ordered before the real one — from
-		// masking the legitimate write and failing a live caller (Greptile P1).
-		match := -1
-		for i := range existing {
-			if existing[i].Title != data.Title {
-				continue
+		for i, data := range pending {
+			// Prefer the row whose stable id matches; only if NO same-titled row
+			// shares this id do we treat it as an identity change. Scanning the
+			// whole slice (rather than deciding on the first title hit) keeps a
+			// stray duplicate-title row — a foreign id ordered before the real
+			// one — from masking the legitimate write and failing a live caller
+			// (Greptile P1).
+			for j := range existing {
+				if existing[j].Title != data.Title {
+					continue
+				}
+				if stableIDCompatible(existing[j].ID, data.ID) {
+					existing[j] = data
+					found[i] = true
+					break
+				}
+				// A same-titled record with a different stable id belongs to a
+				// different (newer) session; never overwrite its identity.
+				sameTitleDifferentID[i] = true
 			}
-			if stableIDCompatible(existing[i].ID, data.ID) {
-				match = i
-				break
-			}
-			// A same-titled record with a different stable id belongs to a
-			// different (newer) session; never overwrite its identity.
-			sameTitleDifferentID = true
 		}
-		if match >= 0 {
-			existing[match] = data
-			found = true
-			return json.MarshalIndent(existing, "", "  ")
+		if len(found) == 0 {
+			// Leave the file unchanged when no matching-id record exists; the
+			// caller turns !found / sameTitleDifferentID into an error below.
+			return raw, nil
 		}
-		// Leave the file unchanged when no matching-id record exists; the caller
-		// turns !found / sameTitleDifferentID into an error below.
-		return raw, nil
+		return json.MarshalIndent(existing, "", "  ")
 	}); err != nil {
-		return err
+		for i := range pending {
+			errs[i] = err
+		}
+		return errs
 	}
-	if !found && sameTitleDifferentID {
-		return fmt.Errorf("instance %q %w", data.Title, errStorageIdentityChanged)
+	for i, data := range pending {
+		switch {
+		case found[i]:
+		case sameTitleDifferentID[i]:
+			errs[i] = fmt.Errorf("instance %q %w", data.Title, errStorageIdentityChanged)
+		default:
+			errs[i] = fmt.Errorf("instance %q not found in storage", data.Title)
+		}
 	}
-	if !found {
-		return fmt.Errorf("instance %q not found in storage", data.Title)
-	}
-	return nil
+	return errs
 }
 
 // renameInstanceDataTitle rewrites the on-disk record currently stored under
