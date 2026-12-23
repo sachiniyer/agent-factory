@@ -151,8 +151,8 @@ func saveArchiveCleanupState(st archiveCleanupState) error {
 // Everything else is the command's call.
 func archiveCleanupDue(data session.InstanceData, after time.Duration, now time.Time) bool {
 	if data.Liveness != session.LiveArchived || !data.PrunedAt.IsZero() || data.UserKilled ||
-		data.InFlightOp != session.OpNone {
-		return false
+		data.InFlightOp != session.OpNone || !data.UsesLocalTmux() {
+		return false // a remote or sandbox archive has no local worktree to clean up
 	}
 	if data.ArchivedAt.IsZero() && (data.UpdatedAt.IsZero() || data.UpdatedAt.Equal(data.CreatedAt)) {
 		return false

@@ -79,11 +79,18 @@ func TestArchiveCleanupDue(t *testing.T) {
 		"too recent":    func(d *session.InstanceData) { d.ArchivedAt = now.Add(-time.Hour) },
 		"unprovable":    func(d *session.InstanceData) { d.ArchivedAt = time.Time{}; d.UpdatedAt = d.CreatedAt },
 		"legacy recent": func(d *session.InstanceData) { d.ArchivedAt = time.Time{}; d.UpdatedAt = now },
+		"sandbox":       func(d *session.InstanceData) { d.BackendType = "sandbox" },
+		"ssh":           func(d *session.InstanceData) { d.BackendType = "ssh" },
+		"hook":          func(d *session.InstanceData) { d.BackendType = "hook" },
+		"docker":        func(d *session.InstanceData) { d.BackendType = "docker" },
 	} {
 		d := base
 		mutate(&d)
 		assert.False(t, archiveCleanupDue(d, after, now), name)
 	}
+	local := base
+	local.BackendType = "local"
+	assert.True(t, archiveCleanupDue(local, after, now), "an old local archive is still selected")
 	legacy := base
 	legacy.ArchivedAt = time.Time{}
 	assert.True(t, archiveCleanupDue(legacy, after, now), "a legacy row falls back to updated_at, as prune does")
