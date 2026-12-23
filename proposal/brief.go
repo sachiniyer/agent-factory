@@ -273,6 +273,23 @@ func (s *Service) briefOwedLocked(store *Store, sessionID, slug string) bool {
 	return be.markerSlug == slug && be.markerState == BriefOwed
 }
 
+// briefProject is one project's proposal store and its session attachments,
+// looked up once per BriefTick.
+type briefProject struct {
+	store *Store
+	slugs map[string]string
+}
+
+// briefProjectFor looks repoID's project up: nil when it has no initialized
+// proposal store. Caller holds s.mu. A var so a test can count the lookups.
+var briefProjectFor = func(s *Service, repoID string) *briefProject {
+	store, err := Open(repoID)
+	if err != nil || !store.initialized() {
+		return nil
+	}
+	return &briefProject{store: store, slugs: s.attachmentsLocked(store, repoID)}
+}
+
 // BriefTick runs one round of owed-contract delivery for the sessions the
 // daemon reports. The poll loop calls it after ScanProposals on every tick.
 // Each claimed send runs on its own goroutine so a slow pane write never
@@ -284,15 +301,24 @@ func (s *Service) BriefTick(targets []BriefTarget) {
 	var sends []string
 	s.mu.Lock()
 	live := map[string]bool{}
+	projects := map[string]*briefProject{}
 	for _, t := range targets {
 		if t.SessionID == "" {
 			continue
 		}
-		store, err := Open(t.RepoID)
-		if err != nil || !store.initialized() {
+		// One lookup per project per tick: the store and its attachments are
+		// the project's, and a home with thousands of archived rows paid an
+		// open, an lstat and two stats for each of them (#6976).
+		proj, seen := projects[t.RepoID]
+		if !seen {
+			proj = briefProjectFor(s, t.RepoID)
+			projects[t.RepoID] = proj
+		}
+		if proj == nil {
 			continue
 		}
-		slug := s.attachmentsLocked(store, t.RepoID)[t.SessionID]
+		store := proj.store
+		slug := proj.slugs[t.SessionID]
 		if slug == "" {
 			continue
 		}
