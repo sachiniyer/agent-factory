@@ -11,18 +11,18 @@ import (
 	"github.com/sachiniyer/agent-factory/session"
 )
 
-// validateCreateFirst runs the host-owned checks the local CLI runs client-side
-// (api/sessions.go localCreateInputs), on the host that owns the answers, BEFORE
-// the title reservation: reserveCreate can rename an existing archive and
-// relocate its worktree to free the title, so a create destined to fail must
-// fail first (#5744). Opt-in via ValidateFirst — the remote CLI sets it; clients
-// that validated on their own host do not repeat it here.
 // confirmOnLoginShell is the shell confirmation a daemon-side miss gets; a
 // package var so tests can stand in a shell.
 var confirmOnLoginShell preflight.ShellFinds = func(name string) (bool, bool) {
 	return session.LoginShellFinds(context.Background(), name)
 }
 
+// validateCreateFirst runs the host-owned checks the local CLI runs client-side
+// (api/sessions.go localCreateInputs), on the host that owns the answers, BEFORE
+// the title reservation: reserveCreate can rename an existing archive and
+// relocate its worktree to free the title, so a create destined to fail must
+// fail first (#5744). Opt-in via ValidateFirst — the remote CLI sets it; clients
+// that validated on their own host do not repeat it here.
 func validateCreateFirst(req CreateSessionRequest) error {
 	repo, err := config.RepoFromPath(req.RepoPath)
 	if err != nil {
