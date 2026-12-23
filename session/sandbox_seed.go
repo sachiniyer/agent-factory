@@ -471,6 +471,24 @@ func (w *sandboxWorkspace) seedFromBundle(timeout time.Duration) error {
 	return nil
 }
 
+// overlayMoveWorktree creates a moved session's linked worktree on its branch
+// and lays the snapshot's uncommitted work over it (#8656), then marks it
+// adopted so the agent-server binds it and starts no agent of its own. A no-op
+// unless the spec carries a move overlay.
+func (w *sandboxWorkspace) overlayMoveWorktree(timeout time.Duration) error {
+	if w.spec.MoveOverlay == "" {
+		return nil
+	}
+	wt := w.SessionDir + "/" + moveWorktreeSubdir
+	script := fmt.Sprintf("git -C %s worktree add -q %s %s && cd %s && { %s\n}",
+		shellQuote(w.WorkspacePath()), shellQuote(wt), shellQuote(w.spec.Branch), shellQuote(wt), w.spec.MoveOverlay)
+	if out, err := w.shell.Run(timeout, script, nil, true); err != nil {
+		return fmt.Errorf("creating the moved session's worktree on the sandbox failed: %s: %w", strings.TrimSpace(string(out)), err)
+	}
+	w.adoptedWorktree = wt
+	return nil
+}
+
 // SeedBundlePath is where the seed bundle is staged inside the session dir.
 func (w *sandboxWorkspace) SeedBundlePath() string { return w.SessionDir + "/seed.bundle" }
 

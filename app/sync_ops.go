@@ -58,6 +58,11 @@ func (m *home) reconcileSnapshotOp(inst *session.Instance, op session.InFlightOp
 		_ = inst.Transition(session.ClearOp())
 		m.adoptedSnapshotOps.forget(inst)
 		return true
+	case session.OpMoving:
+		// A backend move's fence (#8656) settles like the handoff's.
+		_ = inst.Transition(session.ClearOp())
+		m.adoptedSnapshotOps.forget(inst)
+		return true
 	case session.OpRespawning:
 		// Same contract for the limit-resume fence (#2997), and for the same reason:
 		// a respawn settles to running, back to limit-parked, or to lost, so keying
@@ -107,6 +112,8 @@ func (m *home) adoptSnapshotOp(inst *session.Instance, op session.InFlightOp, lv
 		err = inst.Transition(session.MarkRestoring())
 	case session.OpReplacing:
 		err = inst.Transition(session.BeginHandoff())
+	case session.OpMoving:
+		err = inst.Transition(session.BeginMove())
 	case session.OpRespawning:
 		// A limit resume re-spawning the runtime (#2997). Adopted so this TUI's action
 		// gating agrees with the daemon that owns the fence. It DOES also change how

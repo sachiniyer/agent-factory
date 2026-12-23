@@ -150,6 +150,8 @@ func setConversationOpName(op session.InFlightOp) string {
 		return "handoff"
 	case session.OpRespawning:
 		return "respawn"
+	case session.OpMoving:
+		return "backend move"
 	}
 	return fmt.Sprintf("operation %d", int(op))
 }

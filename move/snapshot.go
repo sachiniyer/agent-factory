@@ -9,6 +9,7 @@ package move
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -144,6 +145,43 @@ func TakeSnapshot(ctx context.Context, worktree, branch, sessionKey, dir string)
 	return &Snapshot{Branch: branch, Head: head, Tree: tree, Commit: commit, Dirty: commit != head, Ref: ref, BundlePath: f.Name()}, nil
 }
 
+// CheckMovable runs the snapshot's refusals without writing a bundle or any
+// ref — the dry probe a move's admission asks before it stops the agent, so the
+// common refusals (a missing branch, a shallow clone, a dirty submodule, a nested
+// repository, an uncovered path) cost nothing.
+func CheckMovable(ctx context.Context, worktree, branch string) error {
+	if _, err := git(ctx, worktree, nil, "rev-parse", "--verify", "--quiet", "refs/heads/"+branch+"^{commit}"); err != nil {
+		return fmt.Errorf("move snapshot: branch %q not found in %s: %w", branch, worktree, err)
+	}
+	if err := refuseShallow(ctx, worktree); err != nil {
+		return err
+	}
+	if err := refuseDirtySubmodules(ctx, worktree); err != nil {
+		return err
+	}
+	_, err := workingTree(ctx, worktree)
+	return err
+}
+
+// RemoveLeftovers removes what a move of sessionKey may have left behind when
+// its process died: the snapshot ref in the user's repository (normally removed
+// as soon as the bundle is written) and the bundle directory, which holds the
+// session's uncommitted work. Run once the move is settled.
+func RemoveLeftovers(repo, sessionKey, dir string) error {
+	var errs []error
+	if repo != "" && validSessionKey(sessionKey) {
+		if _, err := Git(repo, "update-ref", "-d", SnapshotRef(sessionKey)); err != nil {
+			if _, verr := Git(repo, "rev-parse", "--verify", "--quiet", SnapshotRef(sessionKey)); verr == nil {
+				errs = append(errs, err)
+			}
+		}
+	}
+	if dir != "" {
+		errs = append(errs, os.RemoveAll(dir))
+	}
+	return errors.Join(errs...)
+}
+
 // workingTree hashes the worktree's whole working tree — tracked, uncommitted
 // and untracked, ignored files excluded — through a throwaway index, leaving the
 // real index and the worktree untouched. It is the snapshot's tree, and the
@@ -173,6 +211,15 @@ func workingTree(ctx context.Context, worktree string) (string, error) {
 		if werr := os.WriteFile(tmpIdx.Name(), data, 0o600); werr != nil {
 			return "", werr
 		}
+		// The copy keeps the real index's mtime: git treats an entry whose file
+		// is not older than the index as racily clean and re-reads its content.
+		// A copy stamped "now" would make a same-size edit made in the second the
+		// index was written look unchanged, and the snapshot would drop it.
+		if st, serr := os.Stat(realIdx); serr == nil {
+			if cerr := os.Chtimes(tmpIdx.Name(), st.ModTime(), st.ModTime()); cerr != nil {
+				return "", cerr
+			}
+		}
 	} else if rerr := os.Remove(tmpIdx.Name()); rerr != nil {
 		return "", rerr
 	}
@@ -199,6 +246,14 @@ func workingTree(ctx context.Context, worktree string) (string, error) {
 		return "", fmt.Errorf("move snapshot: writing the tree failed: %w", err)
 	}
 	return tree, nil
+}
+
+// Git runs git in dir for a caller outside the package (the release of a moved
+// worktree), with the same environment and error shape as the snapshot's own.
+func Git(dir string, args ...string) (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), cleanupTimeout)
+	defer cancel()
+	return git(ctx, dir, nil, args...)
 }
 
 func git(ctx context.Context, dir string, env []string, args ...string) (string, error) {
@@ -403,7 +458,9 @@ func verifyStaged(ctx context.Context, worktree string, env []string) error {
 // prints the tree its working tree hashes to (untracked ignored files excluded,
 // tracked ones kept, as in the snapshot). CheckTree compares the output.
 func (s *Snapshot) VerifyCommand() string {
-	// Built the way the snapshot was: start from the destination's own index (so
+	// Built the way the snapshot was: start from a copy of the destination's own
+	// index that keeps its mtime (cp -p, as workingTree does, so git's racy-entry
+	// check still re-reads a same-size edit made in the index's second) (so
 	// tracked files stay in the set even when they match an ignore rule), clear the
 	// assume-unchanged and skip-worktree flags it carries for files present on disk
 	// (they make add -A skip a file the move script changed, so a stale destination
@@ -413,7 +470,7 @@ func (s *Snapshot) VerifyCommand() string {
 	// xargs -0, update-index -z), so quoting never reaches the shell and the
 	// existence test and the clear see exactly the same list.
 	return `d=$(mktemp -d) && idx=$(git rev-parse --path-format=absolute --git-path index) && top=$(git rev-parse --show-toplevel) && ` +
-		`{ [ ! -f "$idx" ] || cp "$idx" "$d/index"; } && ` +
+		`{ [ ! -f "$idx" ] || cp -p "$idx" "$d/index"; } && ` +
 		`{ cd "$top" && git ls-files -v -z | xargs -0 sh -c 'for l in "$@"; do case "$l" in [a-zS]\ *) p=${l#??}; if [ -e "$p" ] || [ -L "$p" ]; then printf "%s\0" "$p"; fi;; esac; done' sh > "$d/hidden"; } && ` +
 		`export GIT_INDEX_FILE="$d/index" && git update-index --no-assume-unchanged -z --stdin < "$d/hidden" && git update-index --no-skip-worktree -z --stdin < "$d/hidden" && ` +
 		`git add -A && git write-tree; rc=$?; rm -rf "$d"; exit $rc`

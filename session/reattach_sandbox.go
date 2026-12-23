@@ -53,6 +53,11 @@ func reattachProvisioner(b Backend) *sandboxProvisioner {
 // token its script printed. If that endpoint still answers it is bound again
 // (#8339).
 func (i *Instance) ReattachSandbox() error {
+	if i.MoveOwnsDestination() {
+		// The startup reattach, the reconnect sweep and a manual restore all pass
+		// here: an uncommitted move's destination is recovery's alone (#8656).
+		return ErrReattachIneligible
+	}
 	i.mu.Lock()
 	paused := i.paused != nil || i.pausing || i.resuming
 	i.mu.Unlock()

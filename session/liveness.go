@@ -97,6 +97,12 @@ const (
 	// expected on an established row would strand it as Loading with its lifecycle
 	// actions disabled until restart. There is nothing here for a client to mirror.
 	OpRespawning
+	// OpMoving: a backend move (`af sessions handoff --backend`, #8656) owns the
+	// session between its source and destination runtimes. It holds prompt,
+	// task and mail delivery and refuses every lifecycle verb except kill. It is
+	// rebuilt on load from the row's move record (InstanceData.Move), so it
+	// survives a restart until the recovery settles the move.
+	OpMoving
 )
 
 // LifecycleAction is the session domain's answer to which reversible lifecycle
@@ -157,7 +163,7 @@ func lifecycleActionFor(id string, liveness Liveness, op InFlightOp, startupStat
 	if pruned {
 		return LifecycleActionNone
 	}
-	if id == "" || op == OpCreating || op == OpReplacing || op == OpRespawning || op == OpRestoring ||
+	if id == "" || op == OpCreating || op == OpReplacing || op == OpRespawning || op == OpRestoring || op == OpMoving ||
 		opIsTeardown(op) || startupStateUnknown || userKilled {
 		return LifecycleActionNone
 	}
@@ -223,6 +229,9 @@ func lifecycleActionFor(id string, liveness Liveness, op InFlightOp, startupStat
 // (handleRestore shows an "already being restored" notice rather than
 // dispatching), closing the asymmetry where Restore was guarded and Kill fell
 // through to the daemon's misleading refusal.
+//
+// A moving row (#8656) keeps Kill: it is the one verb the move fence lets
+// through, so a move held on an unconfirmed reap always has a way out.
 func canKillFor(id string, op InFlightOp) bool {
 	return id != "" && op != OpCreating && op != OpReplacing && op != OpRespawning &&
 		op != OpRestoring && !opIsTeardown(op)

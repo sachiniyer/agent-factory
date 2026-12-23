@@ -133,6 +133,7 @@ Sessions (one agent per isolated worktree):
   af sessions archive --self                            Archive your OWN session (resolved via whoami); no title needed
   af sessions attention --self [--reason <text>]        Tell the user you need them (a blinking dot on your row in the web UI); clears when they reply
   af sessions handoff <title> [--to <agent>] [--account <name>]  Continue under another agent, account, or both
+  af sessions handoff <title> --backend hook           Move an idle local session to a provision_cmd sandbox (fresh conversation, takes minutes)
   af sessions retry-limit <title>                      Retry a usage-limit resume or an inspected, unconfirmed handoff
   af sessions retry-limit <title> --delivered           Mark an inspected handoff mission delivered (no resend); only after confirming it landed
   af sessions restore <title>                          Restore an archived, lost, or dead session

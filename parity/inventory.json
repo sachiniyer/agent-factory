@@ -1086,6 +1086,23 @@
       "notes": "Closed across all three surfaces. #1934 promoted ResumeFromLimit into the public catalog and added the web Retry action; `af sessions retry-limit <title>` closes the remaining CLI half using the same daemon controlServer and Manager.resumeFromLimit action. The CLI follows the established repo-scoped title contract and leaves stable-id addressing to the all-project web client (wire.id-addressing). Every surface therefore shares the daemon-owned respawn, pending-prompt delivery, and durable liveness transition instead of implementing recovery client-side."
     },
     {
+      "id": "session.handoff.backend",
+      "title": "Move a session to another backend (local to a provision_cmd hook sandbox and back), keeping its row",
+      "tui": {
+        "status": "no"
+      },
+      "web": {
+        "status": "no"
+      },
+      "cli": {
+        "status": "yes",
+        "pointer": "api/sessions_handoff.go handoffBackend — `af sessions handoff <title> --backend hook` -> daemon.HandoffSession -> the version-bound HandoffSessionBackend method"
+      },
+      "verdict": "real-gap",
+      "issue": "#8656",
+      "notes": "Staged by the approved split on #8656. The CLI sets backend (`af sessions handoff --backend hook`, PR 2b) for the daemon's move (local → hook, fresh conversation). The TUI and web backend choice is a tracked gap, PR 7, sent only after hook → local (PR 5) has merged."
+    },
+    {
       "id": "session.handoff-delivery-confirm",
       "title": "Retire an ambiguous pending handoff mission on the operator's attestation that it already landed, without resending",
       "tui": {
@@ -2506,6 +2523,7 @@
       "af sessions create --report-to": "session.create.opt.report_to",
       "af sessions get --help": "meta.discovery",
       "af sessions handoff --account": "session.handoff",
+      "af sessions handoff --backend": "session.handoff.backend",
       "af sessions handoff --brief": "session.handoff",
       "af sessions handoff --help": "meta.discovery",
       "af sessions handoff --to": "session.handoff",
@@ -3278,6 +3296,9 @@
           }
         },
         "tui": {
+          "backend": {
+            "gap": "session.handoff.backend"
+          },
           "brief": {
             "ok": "Deliberate. The TUI handoff is pick-agent-then-confirm; the mission defaults to the session's stored prompt, which the TUI can now set at create time (session.create.opt.prompt, shipped in #2075) and change any time via send-prompt. Putting a free-text field inside a confirmation dialog is a different interaction from a form field, and the confirm is deliberately one decision. `af sessions handoff --brief` is the surface for overriding the mission inline."
           }
