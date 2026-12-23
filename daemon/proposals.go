@@ -368,8 +368,13 @@ func (m *Manager) deliverOwedProposalBriefs() {
 // a stale Ready, and a brief sent into it comes back unconfirmed and is never
 // resent (#8317). Nor is a Ready the row was loaded with: until the poll has
 // captured the pane in this daemon, that is the stored status, which can be a
-// flip old (#6976), so the latest probe must have captured.
+// flip old (#6976), so the latest probe must have captured. A sandbox paused
+// for idleness is the exception: the poll never probes a paused row, so it
+// would wait forever, and its Ready is proven by the pause itself, which
+// happens only on a provable awaiting-input frame. The send resumes it
+// (ensureRemoteAwake) before any byte crosses, and the paste checks the
+// composer like any other.
 func proposalBriefReady(instance *session.Instance) bool {
 	return instance.GetLiveness() == session.LiveReady && instance.GetInFlightOp() == session.OpNone &&
-		instance.PaneCaptured()
+		(instance.PaneCaptured() || instance.IsPaused())
 }

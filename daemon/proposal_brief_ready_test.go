@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"testing"
+	"time"
 
 	"github.com/sachiniyer/agent-factory/session"
 )
@@ -49,5 +50,26 @@ func TestProposalBriefReadyNeedsACaptureSinceStart(t *testing.T) {
 	}
 	if !proposalBriefReady(inst) {
 		t.Fatal("a capture showing the pane idle must let the brief in")
+	}
+}
+
+// TestProposalBriefReadyTakesAPausedRowWithoutACapture (#6976): a sandbox
+// paused for idleness is never probed after a restart, so a capture gate alone
+// would hold its brief forever. Its pause is the idle proof; the send resumes
+// it before pasting.
+func TestProposalBriefReadyTakesAPausedRowWithoutACapture(t *testing.T) {
+	manager, repoID, repoPath := newStatusTestManager(t)
+	backend := &flakyCaptureBackend{FakeBackend: session.NewFakeBackend()}
+	inst := registerStarted(t, manager, repoID, repoPath, "paused", backend, true, session.Ready)
+	if proposalBriefReady(inst) {
+		t.Fatal("anti-vacuous: an unpaused row with no capture takes no brief")
+	}
+	inst.ReconcilePaused(&session.PausedData{Since: time.Now(), Reason: "idle"})
+	if !proposalBriefReady(inst) {
+		t.Fatal("a row paused for idleness must take its brief without a capture")
+	}
+	inst.SetInFlightOpForTest(session.OpRestoring)
+	if proposalBriefReady(inst) {
+		t.Fatal("an operation in flight still holds the brief on a paused row")
 	}
 }
