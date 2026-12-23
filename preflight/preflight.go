@@ -375,11 +375,7 @@ func LocalSessionPrereqsConfirmed(cfg *config.Config, agent, workingDir string, 
 		return nil
 	}
 	if confirm != nil && isNotFound(err) {
-		name := check.Executable
-		if check.ShellExecutable != "" && check.ShellPath == "" {
-			name = check.ShellExecutable // the wrapper is what was missing
-		}
-		if name != "" && !strings.ContainsRune(name, filepath.Separator) && !strings.HasPrefix(name, "~") {
+		if name := shellConfirmable(check); name != "" {
 			if found, answered := confirm(name); found || !answered {
 				return nil
 			}
@@ -388,6 +384,19 @@ func LocalSessionPrereqsConfirmed(cfg *config.Config, agent, workingDir string, 
 		}
 	}
 	return MissingProgramError(cfg, agent, workingDir, err)
+}
+
+// shellConfirmable is the bare name a not-found check may ask the shell about,
+// or "" when the miss is not a PATH question (a path-qualified command).
+func shellConfirmable(check *ProgramCheck) string {
+	name := check.Executable
+	if check.ShellExecutable != "" && check.ShellPath == "" {
+		name = check.ShellExecutable // the wrapper is what was missing
+	}
+	if name == "" || strings.ContainsRune(name, filepath.Separator) || strings.HasPrefix(name, "~") {
+		return ""
+	}
+	return name
 }
 
 // checkProgramAt runs the program check a local create runs for agent.
@@ -402,10 +411,18 @@ func checkProgramAt(cfg *config.Config, agent, workingDir string) (*ProgramCheck
 // ProgramNotFound reports whether a local create of agent would be refused
 // because its executable is absent — only that. Any other failure (a launch
 // directory that did not answer, an unparsable override) is not proof the agent
-// is missing, so it reports false (#6427).
-func ProgramNotFound(cfg *config.Config, agent, workingDir string) bool {
-	_, err := checkProgramAt(cfg, agent, workingDir)
-	return isNotFound(err)
+// is missing, so it reports false (#6427). confirm is applied to a miss exactly
+// as LocalSessionPrereqsConfirmed applies it, so the answer matches the create's.
+func ProgramNotFound(cfg *config.Config, agent, workingDir string, confirm ShellFinds) bool {
+	check, err := checkProgramAt(cfg, agent, workingDir)
+	if !isNotFound(err) {
+		return false
+	}
+	if name := shellConfirmable(check); confirm != nil && name != "" {
+		found, answered := confirm(name)
+		return !found && answered
+	}
+	return true
 }
 
 // MissingProgramError is ProgramError for a local create whose check failed

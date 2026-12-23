@@ -273,3 +273,24 @@ func TestDefaultProgramFor_FallsBackWhenTheRepoCannotBeResolved(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, tmux.ProgramAider, program, "a path that is not a repo falls back to the global default")
 }
+
+// TestProgramNotFoundConfirmsOnLoginShell pins that the catalog's not-found
+// mark asks the login shell as a create does (#6404): an agent only the shell
+// finds is one a create accepts, so the catalog must not call it missing.
+func TestProgramNotFoundConfirmsOnLoginShell(t *testing.T) {
+	t.Setenv("PATH", t.TempDir())
+	cfg := &config.Config{}
+	prev := confirmOnLoginShell
+	t.Cleanup(func() { confirmOnLoginShell = prev })
+
+	var asked []string
+	confirmOnLoginShell = func(name string) (bool, bool) {
+		asked = append(asked, name)
+		return true, true
+	}
+	assert.False(t, programNotFound(cfg, tmux.ProgramClaude, ""), "found by the login shell: a create accepts it")
+	assert.Equal(t, []string{"claude"}, asked)
+
+	confirmOnLoginShell = func(string) (bool, bool) { return false, true }
+	assert.True(t, programNotFound(cfg, tmux.ProgramClaude, ""), "absent on both PATHs")
+}

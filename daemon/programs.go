@@ -57,9 +57,10 @@ type ProgramOption struct {
 	// Name is the wire value: what a client sends back as CreateSessionRequest.Program,
 	// and — absent a label to render — what it shows the user verbatim.
 	Name string `json:"name"`
-	// NotFound marks a program whose executable is absent on the daemon's host,
-	// for a repo whose sessions run there (see the note above). False means
-	// found, or not checked.
+	// NotFound marks a program whose executable is absent on the daemon's host
+	// — on the daemon's PATH and its login shell's, as a create checks — for a
+	// repo whose sessions run there (see the note above). False means found, or
+	// not checked.
 	NotFound bool `json:"not_found,omitempty"`
 }
 
@@ -133,9 +134,12 @@ func markProgramsNotFound(programs []ProgramOption, cfg *config.Config, repoPath
 	}
 }
 
-// programNotFound is the install check the marks use; a package var so tests
-// answer it without the test machine's PATH.
-var programNotFound = preflight.ProgramNotFound
+// programNotFound is the install check the marks use: the one a create runs,
+// with the same login-shell confirmation (#6404). A package var so tests answer
+// it without the test machine's PATH.
+var programNotFound = func(cfg *config.Config, agent, workspace string) bool {
+	return preflight.ProgramNotFound(cfg, agent, workspace, confirmOnLoginShell)
+}
 
 // programCatalog turns a list of agent names into the options a client renders,
 // preserving order and adding, removing and rewriting nothing.
