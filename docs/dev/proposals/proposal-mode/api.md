@@ -96,9 +96,17 @@ callback credential. The other verbs need the daemon's machine: `start`,
   machine, with `path` set to the working copy and `rules` worded for it (a
   conflict, and "ask the user to add a doc"). Every download finishes before
   anything is written, so a failed attach leaves no half copy. A repeated
-  attach never replaces a doc with uncheckpointed edits, and attach refuses to
-  replace a doc file af did not write. Attaching to another slug, and
-  `detach`, refuse while a doc has uncheckpointed edits.
+  attach repairs the copy: it downloads every doc again, so a doc the agent
+  deleted or one a lost `changes` reply left old comes back, but it never
+  replaces a doc with uncheckpointed edits (`kept` lists those). attach also
+  refuses to replace a doc file af did not write.
+- **detach**, and attaching to another slug, refuse while the copy holds text
+  that was never checkpointed: an edited doc, or any other file in the
+  proposal's folder, such as one the agent created or a doc someone else
+  removed. They name the files. They then delete only the docs af syncs, and
+  the folder once it is empty. When the session was attached to another slug
+  elsewhere, a bare `attach` follows it and leaves the old folder in place if
+  it holds such text.
 - **changes** prints the same `edits` as on the daemon's machine, then
   downloads the docs they touched. A doc with uncheckpointed edits is left as
   it is and listed in `kept`; the next checkpoint merges it. The docs to
@@ -111,7 +119,10 @@ callback credential. The other verbs need the daemon's machine: `start`,
   versions into the local file between `<<<<<<< af: your edit` and
   `>>>>>>> af: proposal at <commit>`, `removed` keeps the local file and stops
   syncing it, and `unresolved` (af's markers are still there) changes nothing;
-  each of the three exits non-zero, naming the doc and what to do. A request
+  each of the three exits non-zero, naming the doc and what to do. A file in
+  the folder that is not a doc of the proposal is never sent: the reply names
+  it in `untracked`, and `untracked_note` says that a sandbox cannot add a doc
+  and the user has to. A request
   over the daemon's 16 MiB body limit is refused before it is sent. A failed
   checkpoint changes no local file, and running it again is safe.
 - **An older daemon** answers the sandbox credential with `unauthorized` on

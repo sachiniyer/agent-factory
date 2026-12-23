@@ -248,7 +248,8 @@ var proposalCheckpointCmd = &cobra.Command{
 		"edits by others that changes has not shown yet; unseen counts them. In a sandbox session " +
 		"it sends each doc edited in the working copy, and \"docs\" says what happened to each: " +
 		"saved, merged, or not committed (conflict, removed, unresolved). A conflict leaves both " +
-		"versions in the doc between af's marker lines and exits non-zero.",
+		"versions in the doc between af's marker lines and exits non-zero. A file there that is not " +
+		"a doc of the proposal is not sent, and \"untracked\" names it.",
 	Args: cobra.NoArgs,
 	RunE: func(cmd *cobra.Command, args []string) error {
 		return runProposal(func() (any, error) {
