@@ -2,7 +2,7 @@ package session
 
 import (
 	"context"
-	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -28,7 +28,8 @@ var dockerKeptCleanupTimeout = 30 * time.Second
 const dockerKeptEnvPath = "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 
 type dockerKeptState struct {
-	Running bool `json:"running"`
+	Running bool              `json:"running"`
+	Labels  map[string]string `json:"labels"`
 	Mounts  []struct {
 		Destination string `json:"Destination"`
 	} `json:"mounts"`
@@ -46,15 +47,19 @@ func (p *dockerProvisioner) refuseReplacingUnsavedWork(title, force string) erro
 	if reaped || p.containerID == "" {
 		return nil
 	}
-	out, err := p.docker(dockerShortStepTimeout, "inspect", "--format", `{"running":{{.State.Running}},"mounts":{{json .Mounts}}}`, p.containerID)
+	out, err := p.docker(dockerShortStepTimeout, "inspect", "--format",
+		`{"running":{{.State.Running}},"labels":{{json .Config.Labels}},"mounts":{{json .Mounts}}}`, p.containerID)
 	if err != nil {
-		if strings.Contains(string(out), "No such container") || strings.Contains(string(out), "No such object") {
+		lower := strings.ToLower(string(out)) // podman words it in lower case
+		if strings.Contains(lower, "no such container") || strings.Contains(lower, "no such object") {
 			return nil
 		}
 		return keptWorkVerdict(title, nil, err, force)
 	}
+	// The answer is the last line: a CLI warning before it is not JSON.
+	lines := strings.Split(strings.TrimSpace(string(out)), "\n")
 	var state dockerKeptState
-	if jerr := json.Unmarshal([]byte(strings.TrimSpace(string(out))), &state); jerr != nil {
+	if jerr := json.Unmarshal([]byte(strings.TrimSpace(lines[len(lines)-1])), &state); jerr != nil {
 		return keptWorkVerdict(title, nil, jerr, force)
 	}
 	script := keptWorkScriptAt(dockerWorkspaceDir)
@@ -70,27 +75,58 @@ func (p *dockerProvisioner) refuseReplacingUnsavedWork(title, force string) erro
 			return keptWorkVerdict(title, []byte("UNREADABLE "+dst+" (a mount a snapshot cannot read)\n"+keptWorkMarker+"\n"), nil, force)
 		}
 	}
-	return p.checkStoppedContainer(title, script, force)
+	return p.checkStoppedContainer(title, script, force, state.Labels[dockerSessionLabel], state.Labels[dockerHomeLabel])
+}
+
+// dockerKeptName is the one image tag and container name a session's check
+// uses on its af home, so an attempt replaces the last one's leftovers rather
+// than adding to them.
+func dockerKeptName(slug, home string) string {
+	sum := sha256.Sum256([]byte(home))
+	tag := strings.Trim(Slugify(slug), ".-")
+	if len(tag) > 100 {
+		tag = tag[:100]
+	}
+	return tag + "-" + hex.EncodeToString(sum[:4])
+}
+
+// removeKeptLeftovers removes the session's check container and every image
+// labelled as its check, found by label rather than by an ID the CLI may never
+// have printed. It reports whether all of them are gone.
+func (p *dockerProvisioner) removeKeptLeftovers(name, slug, home string) bool {
+	if _, err := p.docker(dockerKeptCleanupTimeout, "rm", "-f", name); err != nil {
+		if out, _ := p.docker(dockerShortStepTimeout, "ps", "-aq", "--filter", "name=^"+name+"$"); strings.TrimSpace(string(out)) != "" {
+			return false
+		}
+	}
+	out, err := p.docker(dockerShortStepTimeout, "images", "-q", "--filter", "label="+dockerKeptCheckLabel,
+		"--filter", "label="+dockerSessionLabel+"="+slug, "--filter", "label="+dockerHomeLabel+"="+home)
+	if err != nil {
+		return false
+	}
+	for _, id := range strings.Fields(string(out)) {
+		if _, err := p.docker(dockerKeptCleanupTimeout, "rmi", "-f", id); err != nil {
+			return false
+		}
+	}
+	return true
 }
 
 // checkStoppedContainer runs the check in a throwaway copy of the stopped
-// container, and removes the copy and its image whatever happens.
-func (p *dockerProvisioner) checkStoppedContainer(title, script, force string) error {
-	suffix := make([]byte, 6)
-	_, _ = rand.Read(suffix)
-	name := "af-kept-check-" + hex.EncodeToString(suffix)
-	out, err := p.docker(keptWorkCheckTimeout, "commit", "--change", "LABEL "+dockerKeptCheckLabel+"=1", p.containerID)
-	image := strings.TrimSpace(string(out))
-	if err != nil || image == "" {
-		// An image a timed-out commit still made carries the label, so the
-		// orphan sweep removes it.
+// container, under one fixed name per session, and removes the copy and its
+// image whatever happens. The copy holds what the container held (its layer
+// and its config) until then; nothing of the session is passed in.
+func (p *dockerProvisioner) checkStoppedContainer(title, script, force, slug, home string) error {
+	name := "af-kept-check-" + dockerKeptName(slug, home)
+	image := "af-kept-check:" + dockerKeptName(slug, home)
+	if !p.removeKeptLeftovers(name, slug, home) {
+		return keptWorkVerdict(title, nil, fmt.Errorf("the last check's copy of the container could not be removed"), force)
+	}
+	defer p.removeKeptLeftovers(name, slug, home)
+	if _, err := p.docker(keptWorkCheckTimeout, "commit", "--change", "LABEL "+dockerKeptCheckLabel+"=1", p.containerID, image); err != nil {
 		return keptWorkVerdict(title, nil, fmt.Errorf("snapshot of the stopped container: %w", err), force)
 	}
-	defer func() {
-		_, _ = p.docker(dockerKeptCleanupTimeout, "rm", "-f", name)
-		_, _ = p.docker(dockerKeptCleanupTimeout, "rmi", "-f", image)
-	}()
-	out, err = p.docker(keptWorkCheckTimeout, "run", "--rm", "--name", name, "--label", dockerKeptCheckLabel+"=1",
+	out, err := p.docker(keptWorkCheckTimeout, "run", "--rm", "--name", name, "--label", dockerSessionLabel+"=",
 		"--network", "none", "--entrypoint", "sh", image, "-c", `exec env -i `+dockerKeptEnvPath+` sh -c "$0"`, script)
 	return keptWorkVerdict(title, out, err, force)
 }
