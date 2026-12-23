@@ -208,8 +208,10 @@ var sensitiveJSONKeys = map[string]bool{
 	//     path marks it, so the field drops wholesale here.
 	//   - account_refresh names the account and can quote a credential path or
 	//     the token endpoint's error text (#8340); the typed path marks it.
+	//   - setup_running quotes a running setup entry's output (#5571 W2.6);
+	//     the typed path marks each line, so the object drops wholesale here.
 	"alternate_path": true, "archive_warning": true, "agent_config_skipped": true, "setup_hook_failed": true, "account_refresh": true,
-	"name": true, "account": true, "account_scope": true, "program": true, "runtime_program": true, "error": true,
+	"setup_running": true, "name": true, "account": true, "account_scope": true, "program": true, "runtime_program": true, "error": true,
 	// The usage-limit swap's account labels (#3127), mirrored here for the reason
 	// every entry above is: a record the typed decode REJECTS must never be less
 	// private than one it accepts. "account" already covers the label nested in
@@ -326,6 +328,10 @@ var sensitiveJSONKeys = map[string]bool{
 	// so "this row had a placement / an archived workspace / a prune intent"
 	// survives for triage while the locators and nonces inside do not.
 	"placement": true, "archived_workspace": true, "prune_intent": true,
+	// move (#8656) is dropped wholesale for the same reason: the typed path keeps
+	// only its phase and backends, and the worktrees and cleanup handles inside
+	// it are the same locators as runtime_cleanup and worktree.
+	"move": true,
 	// host is the listed host a session was placed on (#5571 W6.3). The operator
 	// names it, and the name can carry an internal hostname, so it never reaches
 	// a shared bundle verbatim. The typed path digests it to a stable

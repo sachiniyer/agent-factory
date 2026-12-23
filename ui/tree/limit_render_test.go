@@ -70,3 +70,32 @@ func TestFormatLimitReset(t *testing.T) {
 		})
 	}
 }
+
+// TestRender_LimitRowKeepsItsName is #6424: at the rail widths an 80, 100 and
+// 120 column terminal give (content 20, 23 and 28 cells), a limited row must
+// still say which session it is. The badge and reset time give way first, so
+// two limited sessions stay tellable apart, and the ◆ glyph still marks both.
+func TestRender_LimitRowKeepsItsName(t *testing.T) {
+	now := time.Date(2026, time.July, 5, 10, 0, 0, 0, time.Local)
+	reset := time.Date(2026, time.July, 12, 14, 0, 0, 0, time.Local) // "Jul 12 2pm": the long form
+	row := func(title string, width int) string {
+		inst, err := session.NewInstance(session.InstanceOptions{Title: title, Path: t.TempDir(), Program: "claude"})
+		require.NoError(t, err)
+		inst.SetLimitReached(reset)
+		r := NewInstanceRenderer()
+		r.SetNowForTest(func() time.Time { return now })
+		r.SetWidth(width)
+		return ansiEscape.ReplaceAllString(r.Render(inst, 1, false, false, false), "")
+	}
+	for term, width := range map[int]int{80: 20, 100: 23, 120: 28} {
+		a, b := row("fix-auth-bug", width), row("fix-login-page", width)
+		require.NotEqual(t, a, b, "%d cols: two limited rows must not read identically", term)
+		require.Contains(t, a, "fix-auth-bug", "%d cols: a short name stays whole", term)
+		require.Contains(t, b, "fix-login", "%d cols: a long name keeps its share", term)
+		require.Contains(t, a, strings.TrimSpace(limitIcon), "%d cols: the limit glyph stays", term)
+	}
+	// Room to spare: the badge comes back in full.
+	require.Contains(t, row("fix-auth-bug", 60), "[limit] resets Jul 12 2pm fix-auth-bug")
+	// Between the two, the badge steps down to the bare qualifier.
+	require.Contains(t, row("fix", 23), "[limit] fix")
+}

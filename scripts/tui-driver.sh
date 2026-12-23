@@ -215,8 +215,8 @@ af_wait_gone() {
 # cell between its box's two vertical borders (the second-to-last
 # border-delimited field). Rows with fewer than two borders — sidebar-only
 # rows, the box's ─/═ top/bottom, an unframed full-screen capture — contribute
-# nothing. Joined across rows (via _af_join_lines_*), this reconstructs a line
-# that wrapped INSIDE the pane.
+# nothing. Joined across rows (by _af_wait_for_pane_echo), this reconstructs a
+# line that wrapped INSIDE the pane.
 #
 # Taking $(NF - 1) — rather than stripping the first and last border — is what
 # makes the extra borders on a row harmless: the sidebar's own tree-guide │
@@ -236,53 +236,31 @@ _af_pane_column() {
         }'
 }
 
-_af_join_lines_tight() {
-    tr -d '\n'
-}
-
-_af_join_lines_spaced() {
-    awk 'NR > 1 { printf " " } { printf "%s", $0 }'
-}
-
-_af_squash_ws() {
-    tr '\n\r\t' '   ' | sed -E 's/[[:space:]]+/ /g; s/^ //; s/ $//'
-}
-
 # _af_wait_for_pane_echo <literal> [timeout_s] [label] — wait for pane input
-# echo without assuming the marker remains on one captured row. The embedded
-# pane is framed by the TUI, so reconstruct the pane's own column and normalize
-# both "wrap inside a word" (tight join) and "wrap at whitespace" (spaced join)
-# before falling back to a whitespace-squashed comparison.
+# echo without assuming it stays on one captured row. The embedded pane is
+# framed by the TUI, so reconstruct the pane's own column (_af_pane_column),
+# join its rows, and compare with ALL whitespace stripped from both sides: that
+# one comparison covers a wrap inside a word and a wrap at a space (capture-pane
+# right-trims the row, so the space is simply gone) — the same reasoning as
+# _af_line_echo_count below.
 #
 # The reconstruction splits on _AF_PANE_BORDER_FS: the caller is usually
 # af_send_to_pane, which by definition runs against the INTERACTIVE pane, whose
 # frame is the same │ as every other pane (#4787).
 _af_wait_for_pane_echo() {
-    local text="$1" timeout="${2:-8}" label="${3:-pane echo}" screen
-    local tight spaced spaced_ws text_ws
+    local text="$1" timeout="${2:-8}" label="${3:-pane echo}" screen text_ws
     local deadline; deadline=$(( $(_af_now) + timeout ))
-    text_ws="$(printf '%s' "$text" | _af_squash_ws)"
+    text_ws="$(printf '%s' "$text" | tr -d '[:space:]')"
+    [ -n "$text_ws" ] || return 0
     while :; do
         screen="$(af_capture)"
         if printf '%s\n' "$screen" | grep -Fq -- "$text"; then
             return 0
         fi
-
-        tight="$(printf '%s\n' "$screen" | _af_pane_column | _af_join_lines_tight)"
-        if printf '%s' "$tight" | grep -Fq -- "$text"; then
+        if printf '%s\n' "$screen" | _af_pane_column | tr -d '[:space:]' \
+            | grep -Fq -- "$text_ws"; then
             return 0
         fi
-
-        spaced="$(printf '%s\n' "$screen" | _af_pane_column | _af_join_lines_spaced)"
-        if printf '%s' "$spaced" | grep -Fq -- "$text"; then
-            return 0
-        fi
-
-        spaced_ws="$(printf '%s' "$spaced" | _af_squash_ws)"
-        if [ -n "$text_ws" ] && printf '%s' "$spaced_ws" | grep -Fq -- "$text_ws"; then
-            return 0
-        fi
-
         if [ "$(_af_now)" -ge "$deadline" ]; then
             _af_log "TIMEOUT ${timeout}s waiting for: $label"
             _af_log "----- last screen -----"
@@ -1527,17 +1505,24 @@ af_exit_interactive() {
 }
 
 # af_send_to_pane <text> — type <text> + Enter into the pane. Precondition:
-# interactive mode is active (af_enter_interactive). Best-effort syncs on a
-# short no-op delivery marker, not the full command text, so confirmation stays
-# wrap-tolerant while the caller's command remains the final command executed.
-# The CALLER should af_wait_for the command's output.
+# interactive mode is active (af_enter_interactive). <text> is typed VERBATIM,
+# one line per call, so it is safe wherever the pane is reading a line: a shell
+# prompt, a heredoc or other `>` continuation, a REPL. It used to prefix every
+# line with a `: "AF…";` delivery marker, which is a no-op only to a shell at
+# its primary prompt: inside a heredoc the marker became body text and the
+# closing `EOF` arrived as `: "AF…"; EOF`, so the heredoc never ended (#8635).
+#
+# Best-effort sync on <text>'s own echo (wrap-tolerant, _af_wait_for_pane_echo).
+# A line already on screen from an earlier send confirms at once, so this paces
+# the sends rather than proving each landed: the CALLER should af_wait_for the
+# command's output, ideally a value the command computes so the echo of the
+# input line cannot satisfy it.
 af_send_to_pane() {
-    local text="$1" marker
-    printf -v marker 'AF%04X%04X' "$RANDOM" "$RANDOM"
-    af_send_literal ": \"$marker\"; $text"
+    local text="$1"
+    af_send_literal "$text" || return 1
     af_send Enter
-    _af_wait_for_pane_echo "$marker" 8 "pane echoed delivery marker for '$text'" \
-        || _af_log "note: delivery marker for '$text' not seen echoed (may have scrolled off)"
+    _af_wait_for_pane_echo "$text" 8 "pane echoed '$text'" \
+        || _af_log "note: '$text' not seen echoed (may have scrolled off)"
 }
 
 # af_send_line <text> [timeout_s] — paste <text> into a FULL-SCREEN attach and
@@ -1698,16 +1683,42 @@ _af_confirm_tab_delete() {
 # af_close_tab — delete the active non-agent tab: w, wait for consent, then y.
 # Precondition: a deletable tab is active. This requests deletion, unlike hiding
 # a pane. Sync on the tab-child count falling only after accepting the dialog.
+#
+# A dialog already open on entry (a stray `w`) is cancelled first. A modal
+# blanks every row it spans, rail included (#5297), so a baseline counted under
+# it can read 0 tabs, and no deletion can then fall below it (#8636).
 af_close_tab() {
     af_ensure_nav
+    _af_dismiss_overlays _af_dialog_frame_present 'dialog open before w' || return 1
     af_focus_tree || return 1
     local before; before="$(_af_tab_count)"
     af_send w || return 1
     _af_confirm_tab_delete || return 1
+    _af_wait_tab_deleted "$before"
+}
+
+# _af_wait_tab_deleted <before> — wait until the tab-child count is below
+# <before> on TWO consecutive captures with no dialog up that agree on it (the
+# two-clean-frame rule _af_dismiss_overlays follows). The consent dialog hides
+# the rail rows it spans, so a frame captured before `y` repaints reads fewer
+# tabs than exist and would vouch for a deletion that has not happened. So does
+# a torn frame, read mid-repaint: the dialog's border row already rewritten, so
+# no dialog is recognized, while the rows it blanked are still blank.
+_af_wait_tab_deleted() {
+    local before="$1" screen now='?' last=''
     local deadline; deadline=$(( $(_af_now) + AF_DRIVER_TIMEOUT ))
-    while [ "$(_af_tab_count)" -ge "$before" ]; do
+    while :; do
+        screen="$(af_capture)"
+        if _af_dialog_frame_present <<<"$screen"; then
+            last=''
+        else
+            now="$(_af_count_tab_rows <<<"$screen")"
+            [ "$now" -lt "$before" ] && [ "$now" = "$last" ] && return 0
+            last="$now"
+        fi
         if [ "$(_af_now)" -ge "$deadline" ]; then
-            _af_fail "confirmed tab deletion did not reduce the count (still $before)"; return 1
+            _af_fail "confirmed tab deletion did not reduce the count (was $before, now $now)"
+            return 1
         fi
         sleep "$AF_DRIVER_POLL"
     done
@@ -1739,8 +1750,9 @@ af_close_tab() {
 # the first byte of the 3-byte glyph and the following `[[:space:]]` could
 # never line up — the count silently stayed 0. Alternation matches each
 # connector's literal byte sequence regardless of locale.
-_af_tab_count() {
-    af_capture | grep -cE '^[[:space:]]*(├|└)[[:space:]]+[0-9]+[[:space:]]+[^[:space:]]' || true
+_af_tab_count() { af_capture | _af_count_tab_rows; }
+_af_count_tab_rows() {
+    grep -cE '^[[:space:]]*(├|└)[[:space:]]+[0-9]+[[:space:]]+[^[:space:]]' || true
 }
 
 # _AF_TASKS_RUN_HINT remains the edit-mode assertion marker. It is deliberately

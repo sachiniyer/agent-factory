@@ -277,11 +277,15 @@ func TestSandboxSafeInstanceData_WithholdsEverythingNotExplicitlyAllowed(t *test
 		LastPromptAttemptAt:      time.Unix(100, 0).UTC(),
 		LastPromptDeliveryStatus: session.PromptCouldNotConfirm,
 		LastPaneChurnAt:          time.Unix(90, 0).UTC(),
-		Path:                     "/home/operator/private/repo",
-		TmuxName:                 "af-mine",
-		Prompt:                   "the operator's prompt text",
-		PendingHandoffMission:    "mission",
-		Tabs:                     []session.TabData{{Name: "shell"}},
+		// Hook output can hold tokens and private paths (#5571 W2.6): no
+		// sandbox credential reads another session's — or its own — via the row.
+		SetupRunning:          &session.SetupRunningData{Since: time.Unix(95, 0).UTC(), Output: []string{"TOKEN=x"}},
+		SetupHookFailed:       "post_worktree_commands entry \"make\" failed",
+		Path:                  "/home/operator/private/repo",
+		TmuxName:              "af-mine",
+		Prompt:                "the operator's prompt text",
+		PendingHandoffMission: "mission",
+		Tabs:                  []session.TabData{{Name: "shell"}},
 		Attention: &session.Attention{
 			Reason: "pick A or B", SetAt: time.Unix(80, 0).UTC(), Origin: session.AttentionOriginDialogHold,
 			SeenIdle: true, IdleSince: time.Unix(85, 0).UTC(),
@@ -325,6 +329,8 @@ func TestSandboxSafeInstanceData_WithholdsEverythingNotExplicitlyAllowed(t *test
 	assert.Empty(t, got.Path, "the host's absolute repo root is the field this projection exists for")
 	assert.Empty(t, got.Worktree.WorktreePath, "the worktree carries host paths too, so the whole struct is withheld")
 	assert.Nil(t, got.Attention, "the SHARED projection also serves sibling rows: another session's attention request is never readable through a sandbox credential")
+	assert.Nil(t, got.SetupRunning, "setup output is withheld from sandbox snapshots (#5571 W2.6)")
+	assert.Empty(t, got.SetupHookFailed, "and so is the failure note that quotes it")
 
 	// The credential's OWN row is the one exception, and only for Attention.
 	// Deliberate, per the owner decision in effect since 2026-12-10: sandboxes get

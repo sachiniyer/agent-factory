@@ -4218,6 +4218,8 @@ Outside a git repository, --repo is required — the binding is never guessed. A
 
 With --daemon-url/AF_DAEMON_URL set, the task is added to that daemon and --repo is required, naming a path on the DAEMON's host: it is sent as typed and resolved there, since a path on this machine says nothing about the daemon's filesystem. The success line names the daemon URL beside the path. An omitted --program is left to the daemon's own default_program rather than resolved from this machine's config.
 
+A --watch-cmd command is started again on every daemon start, including af upgrade and crash recovery, and af does not drop lines it has seen before. Print only new events, and keep a cursor in a file so a restart resumes where the last run stopped. The command does not run while the daemon is down. See docs/tasks.md, "Restarts run the command again", for an example.
+
 ```
 af tasks add [flags]
 ```

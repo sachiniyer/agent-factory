@@ -367,14 +367,15 @@ const staleCarryReason = "the conversation af recorded is no longer the newest o
 // conversation it is in. A Claude worktree's conversations are every one
 // filed under any spelling of its path locateClaude searched
 // (claudeCarryStaleness).
-// outgoing is the record being carried; only a Codex operator repair is
-// judged differently, and the kind buys a Claude record nothing — no repair
-// ever writes one.
+// outgoing is the record being carried. A Codex operator repair is judged
+// differently; a Claude record the pane's own hook reported (#8670) dates when
+// the pane was seen on it, and a conversation last written before then is no
+// evidence of a move.
 func (c *conversationCarry) staleReason(program, workDir string, outgoing AgentConversationData) string {
 	switch c.agent {
 	case tmux.ProgramClaude:
 		return claudeCarryStaleness(c.srcHome, c.claudeProjects, c.claudeLaunchDir, c.transcript, c.id,
-			func() bool { return c.newerCounts(c.claudeLaunchDir) })
+			claudeHookObservedSince(outgoing, c.id), func() bool { return c.newerCounts(c.claudeLaunchDir) })
 	case tmux.ProgramCodex:
 		return c.staleCodexReason(program, workDir, outgoing)
 	}
