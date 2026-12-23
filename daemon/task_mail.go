@@ -60,7 +60,9 @@ func (m *Manager) resolveTaskDelivery(repoID, workspace string, req DeliverPromp
 			agent = ""
 		}
 	} else {
-		kind, err := createBackendKind(CreateSessionRequest{Host: req.Host}, workspace)
+		// TaskOrigin: the task's real create ignores a personal default
+		// backend, so this prediction must too (#8698).
+		kind, err := createBackendKind(CreateSessionRequest{Host: req.Host, TaskOrigin: true}, workspace)
 		if err != nil || kind != session.BackendLocal {
 			return task.DeliverPrompt
 		}
@@ -140,7 +142,7 @@ func (m *Manager) deliverTaskMail(repoID, workspace string, req DeliverPromptReq
 		// A session created off this machine cannot be known to get a callback
 		// until it exists; creating it first would leave a prompt-less session
 		// every later run refuses. Refuse before anything is made.
-		if kind, err := createBackendKind(CreateSessionRequest{Host: req.Host}, workspace); err != nil || kind != session.BackendLocal {
+		if kind, err := createBackendKind(CreateSessionRequest{Host: req.Host, TaskOrigin: true}, workspace); err != nil || kind != session.BackendLocal {
 			return "", session.InstanceData{}, taskMailUnreadableError(req.Title, "it would be created off this machine, where af cannot know it will get an af callback before it exists")
 		}
 		createReq := req
