@@ -368,9 +368,8 @@ func TestRefreshStatuses_OrdinaryPollUnaffectedByEpochGuard(t *testing.T) {
 	if got := inst.GetLiveness(); got != session.LiveReady {
 		t.Fatalf("in-memory liveness = %v, want LiveReady", got)
 	}
-	if got := persistedLiveness(t, repoID, "idle"); got != session.LiveReady {
-		t.Fatalf("persisted liveness = %v, want LiveReady", got)
-	}
+	// A plain running↔ready flip is published but not written (#6976);
+	// readers ask the daemon, and the row's next write carries it.
 }
 
 // TestPersistPollChange_HandoffSwapFailureDuringWriteWindowIsNotPersistedAsSettled

@@ -98,6 +98,53 @@ func TestPollNonFlipLivenessChangeStillWritesAtOnce(t *testing.T) {
 	require.Equal(t, session.LiveLost, storedLiveness(t, repoID, inst.Title))
 }
 
+// TestPollUnwrittenFlipIsCarriedByTheRowsNextWrite: a flip that is not
+// written reaches disk with the row's next durable write for any other reason
+// — here a settlement checkpoint on an unchanged liveness (#6976).
+func TestPollUnwrittenFlipIsCarriedByTheRowsNextWrite(t *testing.T) {
+	manager, repoID, repoPath := newStatusTestManager(t)
+	inst := flipTestRows(t, manager, repoID, repoPath, 1)[0]
+	pollFlip(manager, repoID, inst, session.Running)
+	require.NotEqual(t, session.LiveRunning, storedLiveness(t, repoID, inst.Title), "anti-vacuous: the flip was not written")
+
+	manager.persistPollChangeWithIdleEvidence(repoID, inst, inst.GetLiveness(), time.Time{}, "", false, true)
+	require.Equal(t, session.LiveRunning, storedLiveness(t, repoID, inst.Title),
+		"the checkpoint's write must carry the liveness the flip left in memory")
+}
+
+// TestPollExcludedLivenessChangesAreOnDiskAfterOnePoll: a change into or out
+// of a state the rule excludes — usage-limited, lost — is written on the poll
+// that observes it, as before (#6976).
+func TestPollExcludedLivenessChangesAreOnDiskAfterOnePoll(t *testing.T) {
+	t.Run("into usage-limited", func(t *testing.T) {
+		manager, repoID, repoPath := newStatusTestManager(t)
+		inst := flipTestRows(t, manager, repoID, repoPath, 1)[0]
+		before := inst.GetLiveness()
+		inst.SetLimitReached(time.Time{})
+		manager.persistPollChangeWithIdleEvidence(repoID, inst, before, time.Time{}, "", false, false)
+		require.Equal(t, session.LiveLimitReached, storedLiveness(t, repoID, inst.Title))
+	})
+	t.Run("out of usage-limited", func(t *testing.T) {
+		manager, repoID, repoPath := newStatusTestManager(t)
+		inst := flipTestRows(t, manager, repoID, repoPath, 1)[0]
+		before := inst.GetLiveness()
+		inst.SetLimitReached(time.Time{})
+		manager.persistPollChangeWithIdleEvidence(repoID, inst, before, time.Time{}, "", false, false)
+		inst.ClearLimitReached()
+		require.NotEqual(t, session.LiveLimitReached, inst.GetLiveness(), "anti-vacuous")
+		manager.persistPollChangeWithIdleEvidence(repoID, inst, session.LiveLimitReached, time.Time{}, "", false, false)
+		require.Equal(t, inst.GetLiveness(), storedLiveness(t, repoID, inst.Title))
+	})
+	t.Run("into lost", func(t *testing.T) {
+		manager, repoID, repoPath := newStatusTestManager(t)
+		inst := flipTestRows(t, manager, repoID, repoPath, 1)[0]
+		before := inst.GetLiveness()
+		require.NoError(t, inst.Transition(session.ObserveLiveness(session.LiveLost)))
+		manager.persistPollChangeWithIdleEvidence(repoID, inst, before, time.Time{}, "", false, false)
+		require.Equal(t, session.LiveLost, storedLiveness(t, repoID, inst.Title))
+	})
+}
+
 // TestStatusOnlyFlipCoversEveryPendingField: every InstanceData field that
 // records a task run or pending work keeps its row's flips written. A new
 // field whose name says it is pending work fails here until statusOnlyFlip
