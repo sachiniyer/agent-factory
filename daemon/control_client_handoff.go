@@ -73,6 +73,17 @@ func SetConversation(req SetConversationRequest) error {
 // moves (#8656): it does not serve BackendMoveHandoffMethod, so nothing ran.
 var ErrBackendMoveUnsupported = errors.New("this daemon predates moving a session between backends: upgrade af and restart the daemon (af daemon restart), then retry; nothing was changed")
 
+// CheckSessionMove asks the daemon whether a session can move to req.Backend
+// now, moving nothing (#8656).
+func CheckSessionMove(req HandoffSessionRequest) (CheckSessionMoveResponse, error) {
+	var resp CheckSessionMoveResponse
+	err := callDaemon(CheckSessionMoveMethod, req, &resp)
+	if isRPCMethodMissing(err) {
+		return CheckSessionMoveResponse{}, ErrBackendMoveUnsupported
+	}
+	return resp, err
+}
+
 // HandoffSession asks the daemon to continue a session under a different agent,
 // in place (#2013): swap the agent program, keep the worktree and branch, and
 // deliver a mission brief to the incoming agent.

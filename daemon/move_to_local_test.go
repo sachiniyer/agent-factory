@@ -111,11 +111,21 @@ func TestKillSettlesAMoveBack(t *testing.T) {
 	}
 }
 
-// The move back is built but not reachable: --backend local stays refused
-// until the conversation can come back too (PR 6).
-func TestMoveBackStaysRefusedForClients(t *testing.T) {
+// #8656 5b: --backend local reaches the move; an unknown backend, and
+// --discard-ignored on a move to hook, are refused before anything is looked up.
+func TestMoveBackRequestValidation(t *testing.T) {
 	manager, repoID, repoPath := newStatusTestManager(t)
 	registerHandoffSubject(t, manager, repoID, repoPath, "mover", &handoffBackend{FakeBackend: session.NewFakeBackend()})
-	_, err := manager.MoveSessionBackend(HandoffSessionRequest{Title: "mover", RepoID: repoID, Backend: "local"})
-	require.ErrorContains(t, err, "not available yet")
+	for _, tc := range []struct {
+		req  HandoffSessionRequest
+		want string
+	}{
+		{HandoffSessionRequest{Title: "mover", RepoID: repoID, Backend: "docker"}, "must be hook or local"},
+		{HandoffSessionRequest{Title: "mover", RepoID: repoID, Backend: "hook", DiscardIgnored: true}, "applies only to --backend local"},
+		// A local row reaches admission, which says why it cannot move back.
+		{HandoffSessionRequest{Title: "mover", RepoID: repoID, Backend: "local"}, "already runs on local"},
+	} {
+		_, err := manager.MoveSessionBackend(tc.req)
+		require.ErrorContains(t, err, tc.want)
+	}
 }

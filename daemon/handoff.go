@@ -27,10 +27,21 @@ type HandoffSessionRequest struct {
 	// more specific and more current than a prompt stored at create time.
 	Brief string `json:"brief"`
 	// Backend moves the session to another backend instead (#8656): "hook" (a
-	// provision_cmd sandbox). Only BackendMoveHandoffMethod honours it; every
-	// other handoff method refuses a request that sets it, so an older daemon
-	// can never drop it and run an ordinary handoff.
+	// provision_cmd sandbox) or "local" (back from one). Only
+	// BackendMoveHandoffMethod honours it; every other handoff method refuses a
+	// request that sets it, so an older daemon can never drop it and run an
+	// ordinary handoff.
 	Backend string `json:"backend,omitempty"`
+	// DiscardIgnored lets a move back to local leave the sandbox's ignored files
+	// behind, to be deleted with it; without it they refuse the move. Only a
+	// move to local honours it.
+	DiscardIgnored bool `json:"discard_ignored,omitempty"`
+	// DiscardIgnoredPaths is the list of ignored files a user confirmed
+	// discarding, exactly as they were shown it (the TUI and web always send
+	// it; the CLI may omit it). It implies DiscardIgnored, and covers only
+	// those files: if the sandbox's list changed since, the move is refused
+	// again with the new list.
+	DiscardIgnoredPaths []string `json:"discard_ignored_paths,omitempty"`
 }
 
 // AccountAwareHandoffMethod is the version-bound mutation endpoint used by
@@ -64,12 +75,16 @@ type HandoffSessionResponse struct {
 	// is still there to be read afterwards.
 	Conversation session.HandoffConversation `json:"conversation"`
 	// FromBackend and ToBackend name a backend move's two sides (#8656);
-	// Workspace is where the session now lives, and LeftBehind the local
-	// worktree it left, moved aside and kept.
+	// Workspace is where the session now lives, and LeftBehind, on a move to
+	// hook, the local worktree it left, moved aside and kept.
 	FromBackend string `json:"from_backend,omitempty"`
 	ToBackend   string `json:"to_backend,omitempty"`
 	Workspace   string `json:"workspace,omitempty"`
 	LeftBehind  string `json:"left_behind,omitempty"`
+	// IgnoredDeleted is a move back's ignored files, discarded with the
+	// sandbox (--discard-ignored): the complete list, as data. Empty on a move
+	// to hook, as LeftBehind is on a move back.
+	IgnoredDeleted []string `json:"ignored_deleted,omitempty"`
 	MutationOutcome
 }
 
@@ -80,7 +95,7 @@ func (s *controlServer) HandoffSession(req HandoffSessionRequest, resp *HandoffS
 	if err := validateRPCRepoID(req.RepoID); err != nil {
 		return err
 	}
-	if strings.TrimSpace(req.Backend) != "" {
+	if strings.TrimSpace(req.Backend) != "" || req.DiscardIgnored || len(req.DiscardIgnoredPaths) > 0 {
 		return errBackendNeedsMoveMethod
 	}
 	result, err := s.manager.HandoffSession(req)

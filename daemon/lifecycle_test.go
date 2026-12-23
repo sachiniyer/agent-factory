@@ -347,6 +347,8 @@ var controlMethodPolicies = map[string]probationPolicy{
 	// same class as GetConfig, whose rows it explains.
 	"ExplainConfig": allowedDuringProbation,
 	"ListBackends":  allowedDuringProbation,
+	// CheckSessionMove reads a move's admission and writes nothing (#8656).
+	"CheckSessionMove": allowedDuringProbation,
 	// A read of the daemon host's directory names (#2788): no manager, no daemon
 	// state, nothing an upgrade window is protecting. It sits with ListProjects
 	// for the same reason — the Add-project view a client builds out of the two

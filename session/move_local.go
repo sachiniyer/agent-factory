@@ -10,7 +10,6 @@ import (
 	"strings"
 
 	"github.com/sachiniyer/agent-factory/internal/pathutil"
-	"github.com/sachiniyer/agent-factory/internal/printsafety"
 	"github.com/sachiniyer/agent-factory/log"
 	"github.com/sachiniyer/agent-factory/move"
 	"github.com/sachiniyer/agent-factory/session/git"
@@ -315,6 +314,32 @@ func (d InstanceData) RuntimeCleanupForMove() *RuntimeCleanupData { return d.run
 // TeardownRemoteForMove releases a sandbox the session moved off: the row's own
 // hook teardown (the synced account written back and released, delete_cmd), and
 // on success the reset that revokes its callback credential.
+// MoveBackTeardownRefusal is why i cannot move back from its sandbox, judged
+// from the row's own cleanup record — the project's current hooks do not
+// matter: the row must hold its sandbox's teardown, and the sandbox must be a
+// provision_cmd one. A move there needs provision_cmd, and the way back covers
+// the same sandboxes; a launch_cmd host may be pooled, where delete_cmd is a
+// real risk.
+func (i *Instance) MoveBackTeardownRefusal() error {
+	i.mu.RLock()
+	defer i.mu.RUnlock()
+	return i.moveBackTeardownRefusalLocked()
+}
+
+func (i *Instance) moveBackTeardownRefusalLocked() error {
+	if i.runtimeTeardown == nil {
+		return fmt.Errorf("af holds no way to delete its sandbox (the row records no delete_cmd for it), so a move back would leave the sandbox running")
+	}
+	var data *RuntimeCleanupData
+	if provider, ok := i.backend.(runtimeCleanupProvider); ok {
+		data = provider.runtimeCleanupData()
+	}
+	if data == nil || data.Hook == nil || !data.Hook.HasKnownHostsDir {
+		return fmt.Errorf("its sandbox was not made by provision_cmd (a launch_cmd one, or a record too old to say), and a move back covers only provision_cmd sandboxes")
+	}
+	return nil
+}
+
 func (i *Instance) TeardownRemoteForMove() error {
 	i.mu.RLock()
 	teardown := i.runtimeTeardown
@@ -333,12 +358,13 @@ func (i *Instance) TeardownRemoteForMove() error {
 const moveBackIgnoredCap = 50
 
 // MoveSafeList renders a list the sandbox chose for a terminal, a log or a
-// reply: each entry stripped of what must not reach a terminal (printsafety),
+// reply: each entry quoted and escaped when it holds what must not reach a
+// terminal (moveSafeName),
 // at most moveBackIgnoredCap of them, then how many more.
 func MoveSafeList(items []string) string {
 	shown := make([]string, 0, min(len(items), moveBackIgnoredCap)+1)
 	for _, p := range items[:min(len(items), moveBackIgnoredCap)] {
-		shown = append(shown, printsafety.Field(p))
+		shown = append(shown, moveSafeName(p))
 	}
 	if more := len(items) - moveBackIgnoredCap; more > 0 {
 		shown = append(shown, fmt.Sprintf("and %d more", more))
@@ -347,10 +373,12 @@ func MoveSafeList(items []string) string {
 }
 
 // MoveBackRefusal is every reason the sandbox's workspace cannot move back
-// as measured: a measurement that failed (unknown is not empty), stashes and
-// other branches (they do not move, and the sandbox is deleted), and ignored
-// files unless discarding them was asked for — and then only the ones admitted:
-// an entry that appeared since is refused too.
+// as measured: a measurement that failed (unknown is not empty), stashes,
+// anything outside the session's checkout (MoveBackBeyond: none of it moves,
+// and the sandbox is deleted, and its absence refuses), and ignored
+// files unless discarding them was asked for — and then, when admitted names
+// the list that was confirmed, only those: an entry that appeared since is
+// refused too, with the whole new list.
 func MoveBackRefusal(f WorkspaceFacts, discard bool, admitted *WorkspaceFacts) error {
 	var why []string
 	if len(f.Unverified) > 0 {
@@ -362,19 +390,20 @@ func MoveBackRefusal(f WorkspaceFacts, discard bool, admitted *WorkspaceFacts) e
 	if f.Stashes > 0 {
 		why = append(why, fmt.Sprintf("the sandbox holds %d stash entr(ies), which do not move; apply or drop them first", f.Stashes))
 	}
-	if f.ExtraBranches > 0 {
-		why = append(why, fmt.Sprintf("the sandbox holds %d other branch(es), which do not move; push or delete them first", f.ExtraBranches))
-	}
+	// Everything outside the session's checkout: --discard-ignored never
+	// covers it.
+	why = append(why, moveBackBeyondRefusals(f.Beyond)...)
 	lost := f.Ignored
 	if discard && admitted != nil {
 		lost = slices.DeleteFunc(slices.Clone(f.Ignored), func(p string) bool { return slices.Contains(admitted.Ignored, p) })
 	}
-	if len(lost) > 0 && (!discard || admitted != nil) {
-		what := "ignored files would be lost with the sandbox"
-		if discard {
-			what = "ignored files appeared after admission"
-		}
-		why = append(why, fmt.Sprintf("%s: %s; copy them out, or pass --discard-ignored", what, MoveSafeList(lost)))
+	switch {
+	case len(lost) > 0 && !discard:
+		why = append(why, fmt.Sprintf("ignored files would be lost with the sandbox: %s; copy them out, or pass --discard-ignored", MoveSafeList(lost)))
+	case len(lost) > 0 && admitted != nil:
+		// Discarding covers only the list that was confirmed: a file that
+		// appeared since refuses, and the refusal shows the whole new list.
+		why = append(why, fmt.Sprintf("the sandbox's ignored files changed since they were confirmed (new: %s); they are now: %s", MoveSafeList(lost), MoveSafeList(f.Ignored)))
 	}
 	if len(why) == 0 {
 		return nil

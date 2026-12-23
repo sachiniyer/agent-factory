@@ -105,6 +105,7 @@ var pluginReleaseDigests = []string{
 	"ff017d12b3a288d433e1b880e9066c5a3ecbcab68c9e87a8031ed46c0085f0a9", // 3.40 — af sessions handoff --backend hook: move a local session to a sandbox (#8656)
 	"95fa36b5477db11aa3bfd82345507b2814b7f8607983d62013b7a78bf80a3bd2", // 3.41 — handoff --backend hook carries a claude or codex conversation (#8656)
 	"1e33a6e9f3118269cbeb0aa31a1c77012cddda49dd818c239f78573094c4178a", // 3.42 — af sessions watch never reports idle when no daemon is running (#6976)
+	"f2b359b2e61e1dd514263f1cb082bc18a375f8377ae09e0c4db4ef29c81d3fbd", // 3.43 — handoff --backend local (#8656)
 }
 
 // pluginGenBanner marks a generated Markdown/shell artifact. Like genBanner it

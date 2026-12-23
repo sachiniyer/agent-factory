@@ -69,6 +69,9 @@ func newMoveBackWorld(t *testing.T, withConv bool) *moveBackWorld {
 	git(repo, "branch", "moving")
 	w.sandbox = filepath.Join(t.TempDir(), "sandbox")
 	git(filepath.Dir(w.sandbox), "clone", "-q", "-b", "moving", repo, w.sandbox)
+	// A real sandbox clones from a network origin; a path one is inside the
+	// sandbox and refuses a move back by its presence (#8656).
+	git(w.sandbox, "remote", "set-url", "origin", "https://git.example.invalid/repo.git")
 	require.NoError(t, os.WriteFile(filepath.Join(w.sandbox, ".gitignore"), []byte("*.log\n"), 0o644))
 	require.NoError(t, os.WriteFile(filepath.Join(w.sandbox, "done.txt"), []byte("committed in the sandbox\n"), 0o644))
 	git(w.sandbox, "add", "-A")
@@ -91,7 +94,7 @@ func newMoveBackWorld(t *testing.T, withConv bool) *moveBackWorld {
 	data := session.InstanceData{ID: "back-id", Title: "back", Path: repo, Branch: "moving", Program: "claude",
 		Status: session.Ready, Liveness: session.LiveReady, BackendType: "remote",
 		RuntimeCleanup: &session.RuntimeCleanupData{Hook: &session.HookRuntimeCleanupData{
-			DeleteCmd: deleteCmd, Slug: "back", AgentResolved: true, AuthSelectorsResolved: true,
+			DeleteCmd: deleteCmd, Slug: "back", AgentResolved: true, AuthSelectorsResolved: true, HasKnownHostsDir: true,
 			Endpoint: &session.HookEndpointData{URL: srv.URL, Token: "test-token"}}}}
 	if withConv {
 		conv := &session.AgentConversationData{Agent: "claude", ID: moveBackConvID}
@@ -395,4 +398,53 @@ func TestMoveBackCarriesTheConversation(t *testing.T) {
 			require.Equal(t, before, w.tip())
 		})
 	}
+}
+
+// #8656 PR 7 point 2: a dialog sends the ignored files the user confirmed
+// discarding. The same list moves; a list that changed since is refused, before
+// anything is stopped, with the whole new list.
+func TestMoveBackDiscardsOnlyTheConfirmedIgnoredFiles(t *testing.T) {
+	t.Run("the list changed since it was confirmed", func(t *testing.T) {
+		w := newMoveBackWorld(t, false)
+		require.NoError(t, os.WriteFile(filepath.Join(w.sandbox, "a.log"), []byte("x"), 0o644))
+		require.NoError(t, os.WriteFile(filepath.Join(w.sandbox, "b.log"), []byte("x"), 0o644))
+		_, err := w.m.MoveSessionBackend(HandoffSessionRequest{Title: "back", RepoID: w.repoID, Backend: "local",
+			DiscardIgnoredPaths: []string{"a.log"}})
+		require.ErrorContains(t, err, "changed since they were confirmed (new: b.log)")
+		require.ErrorContains(t, err, "they are now: a.log, b.log")
+		sandbox, local := w.agents()
+		require.True(t, sandbox, "nothing was stopped")
+		require.False(t, local)
+		require.Zero(t, w.reaps())
+	})
+	t.Run("the same list moves", func(t *testing.T) {
+		w := newMoveBackWorld(t, false)
+		require.NoError(t, os.WriteFile(filepath.Join(w.sandbox, "a.log"), []byte("x"), 0o644))
+		resp, err := w.m.MoveSessionBackend(HandoffSessionRequest{Title: "back", RepoID: w.repoID, Backend: "local",
+			DiscardIgnoredPaths: []string{"a.log"}})
+		require.NoError(t, err)
+		require.Equal(t, []string{"a.log"}, resp.IgnoredDeleted)
+		require.Empty(t, resp.LeftBehind, "left_behind is the hook direction's path only")
+		require.Equal(t, 1, w.reaps())
+	})
+}
+
+// #8656 5b: the check answers what the move would refuse, and a move back's
+// ignored files as data, and moves nothing.
+func TestCheckSessionMove(t *testing.T) {
+	w := newMoveBackWorld(t, false)
+	require.NoError(t, os.WriteFile(filepath.Join(w.sandbox, "a.log"), []byte("x"), 0o644))
+	got, err := w.m.CheckSessionMove(HandoffSessionRequest{Title: "back", RepoID: w.repoID, Backend: "local"})
+	require.NoError(t, err)
+	require.Empty(t, got.Refusals)
+	require.Equal(t, []string{"a.log"}, got.Ignored)
+	sandbox, local := w.agents()
+	require.True(t, sandbox, "nothing was stopped")
+	require.False(t, local)
+	require.Zero(t, w.reaps())
+
+	got, err = w.m.CheckSessionMove(HandoffSessionRequest{Title: "back", RepoID: w.repoID, Backend: "hook"})
+	require.NoError(t, err)
+	require.Contains(t, strings.Join(got.Refusals, "\n"), "already runs on a hook sandbox")
+	require.Empty(t, got.Ignored, "ignored files are a move back's")
 }

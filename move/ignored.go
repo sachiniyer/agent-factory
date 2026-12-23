@@ -24,5 +24,18 @@ func IgnoredPaths(ctx context.Context, worktree string) ([]string, error) {
 		}
 	}
 	sort.Strings(paths)
-	return paths, nil
+	// git can list a wholly ignored directory and a file in it both
+	// (node_modules/ and node_modules/x.log): keep the directory only. Sorted,
+	// what a directory covers follows it ('/' sorts after '-' and '.').
+	kept, dir := paths[:0], ""
+	for _, p := range paths {
+		if dir != "" && strings.HasPrefix(p, dir) {
+			continue
+		}
+		kept = append(kept, p)
+		if strings.HasSuffix(p, "/") {
+			dir = p
+		}
+	}
+	return kept, nil
 }

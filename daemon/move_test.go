@@ -54,8 +54,12 @@ func TestMoveSessionBackendReportsEveryRefusalTogether(t *testing.T) {
 	inst := registerHandoffSubject(t, manager, repoID, repoPath, "mover", &handoffBackend{FakeBackend: session.NewFakeBackend()})
 	inst.SetLimitReached(time.Time{})
 
+	// A local session asked back to local: refused, with every reason together.
 	_, err := manager.MoveSessionBackend(HandoffSessionRequest{Title: "mover", RepoID: repoID, Backend: "local"})
-	require.ErrorContains(t, err, "back to local is not available yet")
+	require.Error(t, err)
+	for _, want := range []string{"it already runs on local", "usage limit"} {
+		require.ErrorContains(t, err, want)
+	}
 	_, err = manager.MoveSessionBackend(HandoffSessionRequest{Title: "mover", RepoID: repoID, Backend: "hook", To: "codex"})
 	require.ErrorContains(t, err, "cannot be combined")
 
@@ -66,6 +70,19 @@ func TestMoveSessionBackendReportsEveryRefusalTogether(t *testing.T) {
 	}
 	require.Nil(t, inst.Move())
 	require.Equal(t, session.OpNone, inst.GetInFlightOp())
+}
+
+// #8785: a mission still owed from the last handoff is one reason, the one
+// that names the verbs resolving it, not that and a second line about it.
+func TestMoveRefusesAnOwedMissionOnce(t *testing.T) {
+	manager, repoID, repoPath := newStatusTestManager(t)
+	inst := registerHandoffSubject(t, manager, repoID, repoPath, "owes", &handoffBackend{FakeBackend: session.NewFakeBackend()})
+	inst.SetPendingHandoffMission("the brief")
+
+	_, err := manager.MoveSessionBackend(HandoffSessionRequest{Title: "owes", RepoID: repoID, Backend: "hook"})
+	require.Error(t, err)
+	require.Equal(t, 1, strings.Count(err.Error(), "still owes the mission from its last handoff"), err.Error())
+	require.NotContains(t, err.Error(), "still pending delivery")
 }
 
 // moveFixture is a local session's real worktree plus a delete_cmd that logs

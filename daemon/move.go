@@ -51,26 +51,35 @@ const MoveCallBudget = 20 * time.Minute
 // moveAdmissionTimeout bounds the dry snapshot probe at admission.
 const moveAdmissionTimeout = 2 * time.Minute
 
-// MoveSessionBackend moves a session to another backend, keeping its row (#8656).
-// Only local → provision_cmd hook exists yet; the move itself is move.Run over
-// hookMoveSteps.
+// MoveSessionBackend moves a session to another backend, keeping its row
+// (#8656): local → provision_cmd hook, or back. The move itself is move.Run
+// over the steps that face that way.
 func (m *Manager) MoveSessionBackend(req HandoffSessionRequest) (HandoffSessionResponse, error) {
+	target, err := moveRequestTarget(req)
+	if err != nil {
+		return HandoffSessionResponse{}, err
+	}
+	return m.runBackendMove(req, target, req.DiscardIgnored || len(req.DiscardIgnoredPaths) > 0)
+}
+
+// moveRequestTarget is the --backend a move request names, or why the request
+// is refused before anything is looked up.
+func moveRequestTarget(req HandoffSessionRequest) (string, error) {
 	target := strings.TrimSpace(req.Backend)
 	switch {
-	case target == "local":
-		return HandoffSessionResponse{}, fmt.Errorf("moving a hook session back to local is not available yet (#8656); only --backend hook is")
 	case moveBackendTargets[target] == "":
-		return HandoffSessionResponse{}, fmt.Errorf("unknown backend %q: --backend must be hook", req.Backend)
+		return "", fmt.Errorf("unknown backend %q: --backend must be hook or local", req.Backend)
 	case strings.TrimSpace(req.To) != "" || strings.TrimSpace(req.Account) != "":
-		return HandoffSessionResponse{}, fmt.Errorf("--backend cannot be combined with --to or --account: a handoff changes one thing at a time")
+		return "", fmt.Errorf("--backend cannot be combined with --to or --account: a handoff changes one thing at a time")
+	case (req.DiscardIgnored || len(req.DiscardIgnoredPaths) > 0) && target != "local":
+		return "", fmt.Errorf("--discard-ignored applies only to --backend local: a move to a hook sandbox keeps ignored files in the local worktree")
 	}
-	return m.runBackendMove(req, target, false)
+	return target, nil
 }
 
 // runBackendMove moves the session to target ("hook" or "local") under its
-// locks, through move.Run over the steps that face that way. A move back to
-// local (#8656 PR 5a) is not reachable from a client until its conversation
-// can come back too (PR 6); discardIgnored is its --discard-ignored.
+// locks, through move.Run over the steps that face that way; discardIgnored is
+// a move back's --discard-ignored.
 func (m *Manager) runBackendMove(req HandoffSessionRequest, target string, discardIgnored bool) (HandoffSessionResponse, error) {
 	instance, repoID, title, _, _, err := m.resolveActionSession(req.ID, req.Title, req.RepoID)
 	if err != nil {
@@ -98,7 +107,7 @@ func (m *Manager) runBackendMove(req HandoffSessionRequest, target string, disca
 		opLock.Unlock()
 		return HandoffSessionResponse{}, fmt.Errorf("session %q is no longer available to move", title)
 	}
-	admitted, err := m.moveAdmission(instance, key, moveBackendTargets[target], discardIgnored)
+	admitted, err := m.moveAdmission(instance, key, moveBackendTargets[target], discardIgnored, req.DiscardIgnoredPaths)
 	if err != nil {
 		opLock.Unlock()
 		return HandoffSessionResponse{}, err
@@ -146,10 +155,11 @@ func (m *Manager) runBackendMove(req HandoffSessionRequest, target string, disca
 	switch outcome {
 	case move.Moved:
 		resp.Workspace, resp.LeftBehind, resp.HeadSHA = st.workspace, st.leftBehind, st.headSHA
+		resp.IgnoredDeleted = st.ignoredDeleted
 		if derr := deliverMoveBrief(m, st); derr != nil {
 			runErr = errors.Join(runErr, derr)
 		}
-		m.info().Printf("move: session %q moved %s → %s (left behind: %s)", title, backendName(from), target, st.leftBehind)
+		m.info().Printf("move: session %q moved %s → %s (left behind: %s; ignored files deleted: %s)", title, backendName(from), target, st.leftBehind, session.MoveSafeList(st.ignoredDeleted))
 		if runErr != nil {
 			return resp, &mutationCommittedError{err: runErr}
 		}
@@ -172,7 +182,26 @@ func (m *Manager) runBackendMove(req HandoffSessionRequest, target string, disca
 
 // moveAdmission reports every refusal that applies, together, before anything
 // changes — so nobody fixes them one at a time.
-func (m *Manager) moveAdmission(instance *session.Instance, key, toType string, discardIgnored bool) (session.WorkspaceFacts, error) {
+func (m *Manager) moveAdmission(instance *session.Instance, key, toType string, discardIgnored bool, confirmed []string) (session.WorkspaceFacts, error) {
+	facts, refusals := m.moveRefusals(instance, key, toType, discardIgnored, confirmed)
+	where := "a hook sandbox" // v1.0.388's wording
+	if toType == "local" {
+		where = "local"
+	}
+	switch len(refusals) {
+	case 0:
+		return facts, nil
+	case 1:
+		return facts, fmt.Errorf("session %q cannot move to %s: %s", instance.Title, where, refusals[0])
+	}
+	// Every reason at once, one per line, so all can be fixed before a retry.
+	return facts, fmt.Errorf("session %q cannot move to %s, for %d reasons:\n- %s", instance.Title, where, len(refusals), strings.Join(refusals, "\n- "))
+}
+
+// moveRefusals is every reason instance cannot move to toType now, read
+// without a lock or a write: the move's admission, and CheckSessionMove's
+// answer. It asks a sandbox, which bounds each of its calls.
+func (m *Manager) moveRefusals(instance *session.Instance, key, toType string, discardIgnored bool, confirmed []string) (session.WorkspaceFacts, []string) {
 	var facts session.WorkspaceFacts
 	var refusals []string
 	add := func(err error) {
@@ -204,9 +233,8 @@ func (m *Manager) moveAdmission(instance *session.Instance, key, toType string, 
 	if instance.GetInFlightOp() != session.OpNone {
 		add(fmt.Errorf("another operation is in flight on it"))
 	}
-	if instance.PendingHandoffMission() != "" {
-		add(fmt.Errorf("a handoff mission is still pending delivery"))
-	}
+	// A mission still owed from the last handoff is ValidateRuntimeAction's
+	// above, which names the verbs that resolve it: one reason, not two.
 	if instance.LimitReached() {
 		add(fmt.Errorf("it is parked at a usage limit"))
 	}
@@ -216,7 +244,13 @@ func (m *Manager) moveAdmission(instance *session.Instance, key, toType string, 
 	if killing {
 		add(fmt.Errorf("it is being killed"))
 	}
-	add(session.HookMoveRefusal(instance.Path))
+	if toLocal {
+		// A move back needs only what deletes the sandbox, which the row itself
+		// records — so a project that dropped remote_hooks can still move back.
+		add(instance.MoveBackTeardownRefusal())
+	} else {
+		add(session.HookMoveRefusal(instance.Path))
+	}
 	if account := strings.TrimSpace(instance.Account); account != "" && !toLocal {
 		add(session.MoveAccountRefusal(instance.Path, account))
 	}
@@ -228,7 +262,11 @@ func (m *Manager) moveAdmission(instance *session.Instance, key, toType string, 
 		if facts, err = instance.RemoteMoveFacts(); err != nil {
 			add(err)
 		} else {
-			add(session.MoveBackRefusal(facts, discardIgnored, nil))
+			var seen *session.WorkspaceFacts // the list a dialog confirmed, if it sent one
+			if len(confirmed) > 0 {
+				seen = &session.WorkspaceFacts{Ignored: confirmed}
+			}
+			add(session.MoveBackRefusal(facts, discardIgnored, seen))
 		}
 		// The conversation must be able to come back (#8656 PR 6): its agent one
 		// af carries, and the sandbox's agent on the conversation recorded for
@@ -247,7 +285,7 @@ func (m *Manager) moveAdmission(instance *session.Instance, key, toType string, 
 	if len(refusals) == 0 {
 		return facts, nil
 	}
-	return facts, fmt.Errorf("session %q cannot move to %s: %s", instance.Title, where, strings.Join(refusals, "; "))
+	return facts, refusals
 }
 
 // backendName is the --backend spelling of a row's backend type.
