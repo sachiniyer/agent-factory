@@ -74,6 +74,10 @@ func (m *Manager) ForgetSessionRecord(req ForgetSessionRecordRequest) (session.I
 
 	key := daemonInstanceKey(repoID, title)
 	m.mu.Lock()
+	if err := m.archiveCleanupBusyLocked(key, title); err != nil {
+		m.mu.Unlock()
+		return session.InstanceData{}, nil, err
+	}
 	if _, busy := m.killsInFlight[key]; busy {
 		m.mu.Unlock()
 		return session.InstanceData{}, nil, fmt.Errorf("kill already in progress for session %q", title)
