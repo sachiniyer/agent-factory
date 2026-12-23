@@ -407,3 +407,27 @@ func tuiStateTestInstance(t *testing.T, title string) *session.Instance {
 	inst.AddTabForTest("shell", session.TabKindShell)
 	return inst
 }
+
+// TestTUIViewStateRestoredPaneSaysReconnecting is #8596: a restored pane's
+// window is new, and it painted blank for seconds until its first capture
+// landed. It now shows a static "Reconnecting…" hint until then.
+func TestTUIViewStateRestoredPaneSaysReconnecting(t *testing.T) {
+	h := newTestHome(t)
+	h.initialPaneOpened = false
+	alpha := tuiStateTestInstance(t, "alpha")
+	h.store.AddInstance(alpha)
+	require.NoError(t, config.SaveTUIRepoViewState(h.repoID, config.TUIRepoViewState{
+		OpenPanes: []config.TUIStateOpenPane{{
+			Key:        tuiPaneKeyForInstance(alpha, "agent"),
+			InstanceID: alpha.ID,
+			Title:      alpha.Title,
+			TabName:    "agent",
+			FocusRank:  1,
+		}},
+	}))
+
+	require.Equal(t, 1, h.restoreTUIViewStateOnLaunch())
+	resizeHome(h, 200, 40)
+	assert.Contains(t, h.View(), "Reconnecting…",
+		"a restored pane says it is reconnecting until its first capture lands")
+}
