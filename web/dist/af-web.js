@@ -14604,6 +14604,28 @@ function moveFailureRoute(committed, uncertain, dialogOpen) {
   if (uncertain) return "uncertain";
   return dialogOpen ? "dialog" : "failed";
 }
+async function runMove(r) {
+  r.setBusy(true);
+  try {
+    const res = await r.move();
+    if (r.dialogOpen()) r.closeDialog();
+    r.done(res);
+  } catch (e) {
+    const route = moveFailureRoute(isMutationCommittedError(e), isMutationOutcomeUncertain(e), r.dialogOpen());
+    if (route === "dialog") {
+      r.setBusy(false);
+      r.setError(errorText(e));
+      return;
+    }
+    if (r.dialogOpen()) r.closeDialog();
+    if (route === "failed") {
+      r.outcome(e, "failed");
+      return;
+    }
+    r.resync();
+    r.outcome(route === "uncertain" ? new Error(`The move response could not confirm the outcome; the session's row shows where it runs. ${errorText(e)}`) : e, route);
+  }
+}
 function moveDecision(res) {
   if ((res.refusals ?? []).length > 0) return "refused";
   return (res.ignored ?? []).length > 0 ? "discard" : "move";
@@ -25057,19 +25079,14 @@ function doHandoff() {
         void handoffSession(target.id, target.title, to, tok, account).then(() => {
           if (modal === m) closeModal();
         }).catch((e) => {
-          const route = moveFailureRoute(isMutationCommittedError(e), isMutationOutcomeUncertain(e), modal === m);
-          if (route === "dialog") {
-            m.setBusy(false);
-            m.setError(errorText(e));
+          if (isMutationCommittedError(e)) {
+            if (modal === m) closeModal();
+            requestResync();
+            surfaceMutationError(e, "confirmed");
             return;
           }
-          if (modal === m) closeModal();
-          if (route === "failed") {
-            surfaceMutationError(e, "failed");
-            return;
-          }
-          requestResync();
-          surfaceMutationError(route === "uncertain" ? new Error(`The move response could not confirm the outcome; the session's row shows where it runs. ${errorText(e)}`) : e, route);
+          m.setBusy(false);
+          m.setError(errorText(e));
         });
       },
       onCancel: closeModal
@@ -25088,20 +25105,18 @@ function openMoveModal(target, backend, destination, invoker) {
           return;
         }
         const m = modal;
-        m.setBusy(true);
-        void moveSession(target.id, target.title, backend, discard, tok).then((res) => {
-          if (modal === m) closeModal();
-          const why = res.conversation?.carry_failure;
-          surfaceNotice(`${target.title} now runs ${backend === "local" ? "locally" : `in ${destination}`}${why ? ` \xB7 its conversation did not resume: ${why}` : ""}`);
-        }).catch((e) => {
-          if (isMutationCommittedError(e)) {
-            if (modal === m) closeModal();
-            requestResync();
-            surfaceMutationError(e, "confirmed");
-            return;
+        void runMove({
+          move: () => moveSession(target.id, target.title, backend, discard, tok),
+          dialogOpen: () => modal === m,
+          closeDialog: closeModal,
+          setBusy: (busy) => m.setBusy(busy),
+          setError: (message) => m.setError(message),
+          resync: requestResync,
+          outcome: (e, kind) => surfaceMutationError(e, kind),
+          done: (res) => {
+            const why = res.conversation?.carry_failure;
+            surfaceNotice(`${target.title} now runs ${backend === "local" ? "locally" : `in ${destination}`}${why ? ` \xB7 its conversation did not resume: ${why}` : ""}`);
           }
-          m.setBusy(false);
-          m.setError(errorText(e));
         });
       },
       onCancel: closeModal

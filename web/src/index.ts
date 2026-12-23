@@ -93,7 +93,7 @@ import { accountSkewMessage } from "./account_scope.js";
 import { type AccountLoginController, loginWithoutPaneCopy, openAccountLogin } from "./account_login_overlay.js";
 import { type ConfigAssistantController, openConfigAssistant } from "./config_assistant.js";
 import { type HostOption, moveTargetOption } from "./backends.js";
-import { moveFailureRoute, moveModal } from "./move_modal.js";
+import { moveModal, runMove } from "./move_modal.js";
 import { EventStream, type EventStreamStatus } from "./events.js";
 import {
   addProjectModal,
@@ -3618,21 +3618,14 @@ function doHandoff(): void {
             if (modal === m) closeModal();
           })
           .catch((e) => {
-            const route = moveFailureRoute(isMutationCommittedError(e), isMutationOutcomeUncertain(e), modal === m);
-            if (route === "dialog") {
-              m.setBusy(false);
-              m.setError(errorText(e));
+            if (isMutationCommittedError(e)) {
+              if (modal === m) closeModal();
+              requestResync();
+              surfaceMutationError(e, "confirmed");
               return;
             }
-            if (modal === m) closeModal();
-            if (route === "failed") {
-              surfaceMutationError(e, "failed");
-              return;
-            }
-            requestResync();
-            surfaceMutationError(route === "uncertain"
-              ? new Error(`The move response could not confirm the outcome; the session's row shows where it runs. ${errorText(e)}`)
-              : e, route);
+            m.setBusy(false);
+            m.setError(errorText(e));
           });
       },
       onCancel: closeModal,
@@ -3655,23 +3648,19 @@ function openMoveModal(target: { id: string; title: string }, backend: string, d
           return;
         }
         const m = modal;
-        m.setBusy(true);
-        void moveSession(target.id, target.title, backend, discard, tok)
-          .then((res) => {
-            if (modal === m) closeModal();
+        void runMove({
+          move: () => moveSession(target.id, target.title, backend, discard, tok),
+          dialogOpen: () => modal === m,
+          closeDialog: closeModal,
+          setBusy: (busy) => m.setBusy(busy),
+          setError: (message) => m.setError(message),
+          resync: requestResync,
+          outcome: (e, kind) => surfaceMutationError(e, kind),
+          done: (res) => {
             const why = res.conversation?.carry_failure;
             surfaceNotice(`${target.title} now runs ${backend === "local" ? "locally" : `in ${destination}`}${why ? ` · its conversation did not resume: ${why}` : ""}`);
-          })
-          .catch((e) => {
-            if (isMutationCommittedError(e)) {
-              if (modal === m) closeModal();
-              requestResync();
-              surfaceMutationError(e, "confirmed");
-              return;
-            }
-            m.setBusy(false);
-            m.setError(errorText(e));
-          });
+          },
+        });
       },
       onCancel: closeModal,
     }),

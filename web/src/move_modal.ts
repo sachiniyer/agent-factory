@@ -5,7 +5,7 @@
 // question (listed, "deleted with the sandbox", cancel focused); otherwise the
 // plain confirmation. The daemon's answers are rendered as text only.
 
-import type { CheckSessionMoveResult } from "./api.js";
+import { type CheckSessionMoveResult, type MoveResult, errorText, isMutationCommittedError, isMutationOutcomeUncertain } from "./api.js";
 import { modalChrome, type ModalHandle } from "./components.js";
 import { h } from "./dom.js";
 import { asForm } from "./modals.js";
@@ -29,6 +29,45 @@ export function moveFailureRoute(committed: boolean, uncertain: boolean, dialogO
   if (committed) return "confirmed";
   if (uncertain) return "uncertain";
   return dialogOpen ? "dialog" : "failed";
+}
+
+/** What running a confirmed move touches, so the path index.ts takes is the
+ *  path a test drives. */
+export interface MoveRun {
+  move: () => Promise<MoveResult>;
+  dialogOpen: () => boolean;
+  closeDialog: () => void;
+  setBusy: (busy: boolean) => void;
+  setError: (message: string) => void;
+  resync: () => void;
+  outcome: (e: unknown, kind: "confirmed" | "uncertain" | "failed") => void;
+  done: (res: MoveResult) => void;
+}
+
+/** Runs a confirmed move and reports how it ended, wherever the user is by then. */
+export async function runMove(r: MoveRun): Promise<void> {
+  r.setBusy(true);
+  try {
+    const res = await r.move();
+    if (r.dialogOpen()) r.closeDialog();
+    r.done(res);
+  } catch (e) {
+    const route = moveFailureRoute(isMutationCommittedError(e), isMutationOutcomeUncertain(e), r.dialogOpen());
+    if (route === "dialog") {
+      r.setBusy(false);
+      r.setError(errorText(e));
+      return;
+    }
+    if (r.dialogOpen()) r.closeDialog();
+    if (route === "failed") {
+      r.outcome(e, "failed");
+      return;
+    }
+    r.resync();
+    r.outcome(route === "uncertain"
+      ? new Error(`The move response could not confirm the outcome; the session's row shows where it runs. ${errorText(e)}`)
+      : e, route);
+  }
 }
 
 /** What the dialog offers for a check's answer: refused, a discard question,

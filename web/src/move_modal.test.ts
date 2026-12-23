@@ -4,9 +4,9 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 
-import { ApiError, checkSessionMove, moveSession } from "./api.js";
+import { ApiError, MUTATION_COMMITTED_ERROR_CODE, checkSessionMove, moveSession } from "./api.js";
 import { moveTargetOption } from "./backends.js";
-import { MOVE_LIST_CAP, moveDecision, moveFailureRoute, moveListLines } from "./move_modal.js";
+import { MOVE_LIST_CAP, type MoveRun, moveDecision, moveFailureRoute, moveListLines, runMove } from "./move_modal.js";
 import { handoffActionVisible } from "./status.js";
 import type { SessionData } from "./types.js";
 
@@ -85,4 +85,56 @@ test("a failed move is reported where the user will see it, and an unconfirmed o
   assert.equal(moveFailureRoute(false, true, false), "uncertain");
   assert.equal(moveFailureRoute(false, false, true), "dialog", "a failure with its dialog open stays in it");
   assert.equal(moveFailureRoute(false, false, false), "failed", "after Esc, the notices carry it");
+});
+
+// The path openMoveModal runs once the move is confirmed (#8656 7b review): the
+// dialog can be gone by the time a minutes-long move answers.
+function recordRun(move: () => Promise<never | { ok: boolean }>, open: boolean) {
+  const log = { closed: 0, resync: 0, busy: [] as boolean[], errors: [] as string[], outcomes: [] as string[], done: 0 };
+  const run: MoveRun = {
+    move: move as unknown as MoveRun["move"],
+    dialogOpen: () => open,
+    closeDialog: () => { log.closed++; open = false; },
+    setBusy: (b) => log.busy.push(b),
+    setError: (m) => log.errors.push(m),
+    resync: () => log.resync++,
+    outcome: (_e, kind) => log.outcomes.push(kind),
+    done: () => log.done++,
+  };
+  return { run, log };
+}
+
+test("a move that fails after its dialog closed is reported in the notices, not the detached dialog", async () => {
+  const refused = new ApiError(409, "session \"w\" is busy with another operation", undefined, true);
+  const { run, log } = recordRun(() => Promise.reject(refused), false);
+  await runMove(run);
+  assert.deepEqual(log.outcomes, ["failed"]);
+  assert.deepEqual(log.errors, [], "nothing is written into a dialog nobody sees");
+});
+
+test("a move whose reply never came is an unconfirmed outcome with a resync, even with the dialog open", async () => {
+  const { run, log } = recordRun(() => Promise.reject(new TypeError("Failed to fetch")), true);
+  await runMove(run);
+  assert.deepEqual(log.outcomes, ["uncertain"]);
+  assert.equal(log.resync, 1);
+  assert.equal(log.closed, 1);
+  assert.deepEqual(log.errors, [], "never reported as a failure");
+});
+
+test("a refused move with its dialog open stays in the dialog; a committed one is confirmed", async () => {
+  let r = recordRun(() => Promise.reject(new ApiError(400, "refused", undefined, true)), true);
+  await runMove(r.run);
+  assert.deepEqual(r.log.errors, ["refused"]);
+  assert.deepEqual(r.log.busy, [true, false]);
+  assert.deepEqual(r.log.outcomes, []);
+
+  r = recordRun(() => Promise.reject(new ApiError(200, "moved; the brief was not confirmed", MUTATION_COMMITTED_ERROR_CODE)), true);
+  await runMove(r.run);
+  assert.deepEqual(r.log.outcomes, ["confirmed"]);
+  assert.equal(r.log.resync, 1);
+
+  r = recordRun(() => Promise.resolve({ ok: true }), true);
+  await runMove(r.run);
+  assert.equal(r.log.done, 1);
+  assert.equal(r.log.closed, 1);
 });
