@@ -14,18 +14,19 @@
 //     rows carry (worktree.repo_path). Titles can repeat across projects; the
 //     repo root is what tells their questions apart.
 //   - listAnsweredQuestions reads one session's answered history: the questions
-//     it asked (`from` is its title) since it was created, newest first, at most
-//     `limit` of them; `total` counts them all. The title is the session's mail
-//     identity and a killed session's title can be reused, but a stored question
-//     records only the title, so `since` (the session's created_at) is what
-//     keeps a previous holder's questions out of this one's history.
+//     it asked, newest first, at most `limit` of them; `total` counts them all.
+//     A question records its asker's session id (#8668) and the daemon matches
+//     on `from_session_id`, so the history survives a rename and never reaches
+//     a later holder of the title. One stored before that records only the
+//     title (`from`), and a killed session's title can be reused, so for those
+//     `since` (the session's created_at) keeps a previous holder's out.
 //   - isAlreadyAnswered is the daemon's "the first answer stands" refusal (409).
 //   - questionSummary is the header chip, else the question's first line.
 //   - answerWords is a stored answer in words — its choices, then the quoted
 //     free text — for the notice that confirms it.
 //   - matchQuestions ties a question addressed to the human, asked by a session
-//     (`from` is its title), to that session in the same project; an archived
-//     row never carries one. Oldest first.
+//     (its `from_session_id`, else its title `from`), to that session in the
+//     same project; an archived row never carries one. Oldest first.
 //   - markOpenQuestions marks each row with its newest open question, so every
 //     "needs you" surface (the rail glyph, the filter, the counts, the header
 //     chip) treats it like the agent's own attention request. The daemon raises
@@ -58,6 +59,7 @@ export interface QuestionView {
   id: string;
   repo_id: string;
   from: string;
+  from_session_id?: string;
   to: string;
   created_at: string;
   question: string;
@@ -101,8 +103,8 @@ export interface AnsweredHistory {
 
 export const ANSWERED_LIMIT = 50;
 
-export async function listAnsweredQuestions(repoPath: string, from: string, since: string | undefined, token: string, limit = ANSWERED_LIMIT): Promise<{ questions: QuestionView[]; total: number }> {
-  const r = await af<{ questions?: QuestionView[]; total?: number }>("ListQuestions", { repo_path: repoPath, state: "answered", from, since: since || undefined, limit, order: "newest" }, token);
+export async function listAnsweredQuestions(repoPath: string, from: string, sessionId: string, since: string | undefined, token: string, limit = ANSWERED_LIMIT): Promise<{ questions: QuestionView[]; total: number }> {
+  const r = await af<{ questions?: QuestionView[]; total?: number }>("ListQuestions", { repo_path: repoPath, state: "answered", from, from_session_id: sessionId, since: since || undefined, limit, order: "newest" }, token);
   const got = (r?.questions ?? []).filter((q) => q.state === "answered" && q.answer);
   if (typeof r?.total === "number") return { questions: got, total: Math.max(r.total, got.length) };
   // A daemon that predates the filter ignores from/since/limit/order and sends
@@ -139,7 +141,7 @@ export function matchQuestions(sessions: readonly SessionData[], byRepo: Readonl
   for (const [repo, views] of byRepo) {
     for (const view of views) {
       if (view.to !== "human" || view.from === "human" || view.state !== "open") continue;
-      const s = sessions.find((s) => s.id && s.title === view.from && s.worktree?.repo_path === repo && !isArchived(s));
+      const s = sessions.find((s) => s.id && (view.from_session_id ? s.id === view.from_session_id : s.title === view.from) && s.worktree?.repo_path === repo && !isArchived(s));
       if (s?.id) out.push({ sessionId: s.id, view });
     }
   }

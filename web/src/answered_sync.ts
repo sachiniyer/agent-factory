@@ -63,7 +63,7 @@ export class AnsweredSync {
     const conn = this.conn;
     let got: { questions: AnsweredHistory["questions"]; total: number };
     try {
-      got = await (this.deps.list ?? listAnsweredQuestions)(sel.worktree!.repo_path!, sel.title, sel.created_at, tok);
+      got = await (this.deps.list ?? listAnsweredQuestions)(sel.worktree!.repo_path!, sel.title, sel.id, sel.created_at, tok);
     } catch {
       return;
     }
