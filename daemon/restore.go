@@ -361,12 +361,12 @@ func (m *Manager) restoreLostOrDeadSession(repoID, title string, instance *sessi
 	view := instance.LifecycleView()
 	afterRestoreLivenessSnapshot()
 	if unboundSandboxRestoreCandidate(instance, view) {
-		if !force {
-			return m.reattachUnboundSandbox(repoID, key, title, instance, releaseAdmission)
-		}
-		// --force-reap replaces it through the ordinary Lost path below, which
-		// needs a started row. A restore that replaces nothing un-admits it.
-		if instance.AdmitUnboundForForcedRestore() {
+		// Admitted to the ordinary fenced Lost path below, which needs a started
+		// row: there a restore reattaches the recorded workspace first
+		// (reattachBeforeReplacing), and only --force-reap replaces it. A restore
+		// that leaves the row unbound un-admits it; this defer runs before the
+		// fence's release, so the released row is announced as it was.
+		if instance.AdmitUnboundForRestore() {
 			defer instance.RetractUnboundAdmission()
 		}
 		view = instance.LifecycleView()
@@ -556,6 +556,9 @@ func (m *Manager) restoreLostOrDeadSession(repoID, title string, instance *sessi
 	// really lost and healing the row delivers exactly what was asked for, without
 	// the destruction. A user who genuinely wants a new sandbox kills and
 	// recreates (#1794).
+	if err := m.reattachBeforeReplacing(repoID, key, instance, force); err != nil {
+		return "", err
+	}
 	liveness, err := m.manualRestoreLiveness(repoID, key, instance, force)
 	if err != nil {
 		return "", err
@@ -856,38 +859,26 @@ func unboundSandboxRestoreCandidate(inst *session.Instance, v session.LifecycleV
 	return v.ValidateRuntimeAction(session.RuntimeActionRestoreLostOrDead) == nil
 }
 
-// reattachUnboundSandbox restores an unbound ssh/sandbox row by reattaching the
-// workspace it already has: a host that answers is bound again, and an
-// agent-server it proves dead is restarted in place (W1.4). Nothing is reaped,
-// cloned or re-provisioned. A reattach that fails refuses and leaves the row as
-// it was. The caller holds the row's operation lock and restore claim.
-func (m *Manager) reattachUnboundSandbox(repoID, key, title string, inst *session.Instance, releaseAdmission func()) (string, error) {
+// reattachBeforeReplacing is the restore's first step for an unbound ssh/sandbox
+// row (unboundSandboxRestoreCandidate), under the operation lock and the recover
+// fence. Nothing proves that row's workspace gone, so it reconnects first: a host
+// that answers is bound again, and an agent-server it proves dead is restarted in
+// place (W1.4); the probe that follows then finds it alive and heals the row.
+// Nothing is reaped, cloned or re-provisioned. A failed reattach refuses and the
+// row stays recoverable. Only --force-reap skips this.
+func (m *Manager) reattachBeforeReplacing(repoID, key string, inst *session.Instance, force bool) error {
+	if force || !inst.SandboxRuntimeUnbound() {
+		return nil
+	}
 	m.installReattachPersists(repoID, key, inst)
 	err := inst.ReattachSandbox()
 	inst.SettleAttentionAfterReattach()
 	m.settleInterruptedRun(repoID, inst)
-	switch {
-	case errors.Is(err, session.ErrReattachIneligible):
-		return "", fmt.Errorf("session %q changed state before restore could start", title)
-	case err != nil:
-		return "", fmt.Errorf(
-			"cannot restore %q: af could not reconnect to the workspace it recorded on the session's host (%w), so it cannot tell whether that workspace is gone, "+
-				"and replacing it would discard anything it has not pushed. It stays recoverable: retry the restore once the host answers. Recovery guidance: %s",
-			title, err, reapRefusalSuggestionFor(repoID, inst))
+	if err == nil || errors.Is(err, session.ErrReattachIneligible) {
+		return nil
 	}
-	inst.ClearLostRestoreFailure()
-	inst.ClearLostRestoreWait()
-	inst.ClearUnreachable()
-	stateKey := stableSessionKey(repoID, inst)
-	m.clearRemoteLoss(stateKey)
-	m.clearLostRestoreEpisode(stateKey)
-	// persistSettlement takes the repo start lock; admission must not be held
-	// across it (#6197).
-	releaseAdmission()
-	if settleErr := m.persistSettlement(repoID, key, inst); settleErr != nil {
-		return restoredArchiveResult(inst, inst.GetWorktreePath(),
-			fmt.Errorf("session %q was reattached, but its restored state could not be written to disk: %w", title, settleErr))
-	}
-	m.publishEvent(agentproto.EventSessionUpdated, inst.ToInstanceData())
-	return restoredArchiveResult(inst, inst.GetWorktreePath())
+	return fmt.Errorf(
+		"cannot restore %q: af could not reconnect to the workspace it recorded on the session's host (%w), so it cannot tell whether that workspace is gone, "+
+			"and replacing it would discard anything it has not pushed. It stays recoverable: retry the restore once the host answers. Recovery guidance: %s",
+		inst.Title, err, reapRefusalSuggestionFor(repoID, inst))
 }

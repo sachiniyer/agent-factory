@@ -62,3 +62,20 @@ func TestReloadedSandboxRowWithoutIdentityKeepsTheAbsenceSentinel(t *testing.T) 
 	_, err := inst.AgentServer().Alive()
 	assert.True(t, errors.Is(err, ErrRemoteSandboxNotProvisioned), "got %v", err)
 }
+
+func TestRowOwingAPreservedWorkspaceIsNotUnbound(t *testing.T) {
+	// A failed adoption (rollbackAdoption) leaves a started, clientless row that
+	// still owes its preserved workspace. Its restore retries the adoption through
+	// the absence sentinel, which keeps that workspace; unbound would refuse it.
+	inst := reloadedSandboxRow(t, "sandbox", &RuntimeCleanupData{Sandbox: &SandboxRuntimeCleanupData{
+		SSHCommand: "ssh fake-target", SessionDir: "/remote/af-sessions/x", RemotePID: "4242",
+		RemoteAddr: "127.0.0.1:1", AgentServerVersion: "1.0.0", TokenRef: "ref",
+	}})
+	inst.mu.Lock()
+	inst.started = true
+	inst.archivedWorkspace = &ArchivedWorkspaceData{Host: "fake-target", Dir: "/remote/af-sessions/x"}
+	inst.mu.Unlock()
+	assert.False(t, inst.SandboxRuntimeUnbound())
+	_, err := inst.AgentServer().Alive()
+	assert.True(t, errors.Is(err, ErrRemoteSandboxNotProvisioned), "got %v", err)
+}

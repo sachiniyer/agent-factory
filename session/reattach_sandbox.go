@@ -95,9 +95,14 @@ func (i *Instance) SandboxRuntimeUnbound() bool {
 	return i.sandboxRuntimeUnboundLocked()
 }
 
-// sandboxRuntimeUnboundLocked is SandboxRuntimeUnbound. Caller holds i.mu.
+// sandboxRuntimeUnboundLocked is SandboxRuntimeUnbound. Caller holds i.mu. A row
+// that still owes a preserved workspace (a failed adoption, rollbackAdoption) is
+// not unbound: its restore retries the adoption, which keeps that workspace.
 func (i *Instance) sandboxRuntimeUnboundLocked() bool {
 	if _, hook := i.backend.(*HookBackend); hook || i.paused != nil {
+		return false
+	}
+	if w := i.archivedWorkspace; w != nil && !w.Pushed && w.Dir != "" {
 		return false
 	}
 	return i.reattachEligibleLocked() && reattachProvisioner(i.backend) != nil
@@ -112,12 +117,12 @@ func SetReattachTunnelForTest(i *Instance, open func(remoteAddr string) (*AgentS
 	}
 }
 
-// AdmitUnboundForForcedRestore marks an unbound ssh/sandbox row started, so a
-// restore with --force-reap can replace it through the ordinary Lost path: the
-// loader leaves such a row unstarted, and every recover action refuses that.
-// It reports whether the row was admitted; the caller retracts the admission
-// with RetractUnboundAdmission when the restore leaves the row unbound.
-func (i *Instance) AdmitUnboundForForcedRestore() bool {
+// AdmitUnboundForRestore marks an unbound ssh/sandbox row started, so a manual
+// restore can take it through the ordinary fenced Lost path: the loader leaves
+// such a row unstarted, and every recover action refuses that. It reports
+// whether the row was admitted; the caller retracts the admission with
+// RetractUnboundAdmission when the restore leaves the row unbound.
+func (i *Instance) AdmitUnboundForRestore() bool {
 	i.mu.Lock()
 	defer i.mu.Unlock()
 	if i.started || !i.sandboxRuntimeUnboundLocked() {
@@ -127,7 +132,7 @@ func (i *Instance) AdmitUnboundForForcedRestore() bool {
 	return true
 }
 
-// RetractUnboundAdmission undoes AdmitUnboundForForcedRestore for a restore that
+// RetractUnboundAdmission undoes AdmitUnboundForRestore for a restore that
 // replaced nothing: a row still unbound goes back to the unstarted shape the
 // loader gave it, which keeps the automatic Lost loop away from it. A row the
 // restore reaped or rebound is no longer unbound and is left as it is.

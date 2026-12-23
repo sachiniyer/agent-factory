@@ -30,6 +30,11 @@ type returningHost struct {
 	up    atomic.Bool
 	mu    sync.Mutex
 	paths []string
+	// watch is the row whose Kill affordance each dial records: the restore's
+	// fence must hide Kill for the whole reconnect, as on the ordinary path.
+	watch         *session.Instance
+	killAtDial    []bool
+	projectedKill []bool
 }
 
 func newReturningHost(t *testing.T) *returningHost {
@@ -52,6 +57,12 @@ func newReturningHost(t *testing.T) *returningHost {
 
 // tunnel stands in for the ssh -L reattach opens: it fails while the host is down.
 func (h *returningHost) tunnel(string) (*session.AgentServerEndpoint, error) {
+	h.mu.Lock()
+	if h.watch != nil {
+		h.killAtDial = append(h.killAtDial, h.watch.CanKill())
+		h.projectedKill = append(h.projectedKill, h.watch.ToInstanceData().CanKill)
+	}
+	h.mu.Unlock()
 	if !h.up.Load() {
 		return nil, errors.New("ssh: connect to host sandbox-host port 22: Connection timed out")
 	}
@@ -95,6 +106,9 @@ func reloadUnboundSandboxRow(t *testing.T, m *Manager, repoID, repoPath, title, 
 	})
 	require.True(t, inst.SandboxRuntimeUnbound(), "setup: the row must be the unbound shape under test")
 	require.False(t, inst.Started(), "setup: the loader leaves an unbound row unstarted")
+	h.mu.Lock()
+	h.watch = inst
+	h.mu.Unlock()
 	m.mu.Lock()
 	m.instances[daemonInstanceKey(repoID, title)] = inst
 	m.mu.Unlock()
@@ -123,6 +137,15 @@ func TestRestoreReattachesAnUnboundSandboxRowInsteadOfReplacingIt(t *testing.T) 
 	assert.Zero(t, reaps.Load(), "restore reaped the workspace (and its unpushed work) on a host that came back")
 	assert.NotEqual(t, session.LiveLost, inst.GetLiveness())
 	assert.False(t, inst.SandboxRuntimeUnbound(), "the row is bound to its agent-server again")
+	host.mu.Lock()
+	killAtDial, projected := append([]bool(nil), host.killAtDial...), append([]bool(nil), host.projectedKill...)
+	host.mu.Unlock()
+	require.Len(t, killAtDial, 2, "each restore dialled the host once")
+	for i := range killAtDial {
+		assert.False(t, killAtDial[i], "Kill was offered while the restore's reconnect held the claim (dial %d)", i)
+		assert.False(t, projected[i], "the projected can_kill offered Kill during the reconnect (dial %d)", i)
+	}
+	assert.True(t, inst.CanKill(), "the fence is released once the restore returns")
 	for _, p := range host.requested() {
 		assert.False(t, strings.Contains(p, "provision") || strings.Contains(p, "launch"),
 			"a reattach sends no provision or launch, got %s", p)
