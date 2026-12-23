@@ -239,6 +239,8 @@ func (r *redactor) scrubLog(s string) string {
 	// the rest of the name — and matching the whole quoted token makes that
 	// impossible in either order.
 	s = r.scrubArchiveWarningPaths(s)
+	// Command output quoted into daemon-log lines is marked wholesale (#8769).
+	s = markQuotedOutput(s)
 	// Resolve credentials, labels, contextual worktree titles, roots, usernames,
 	// and tmux shapes against the same unmodified text. Their union is redacted:
 	// longest matches choose useful role markers, but every uncovered portion of
@@ -945,7 +947,7 @@ func (r *redactor) redactTask(t task.Task) redactedTask {
 		ProjectPath:   r.collapsePathField(t.ProjectPath),
 		Program:       redactProgram(t.Program),
 		Enabled:       t.Enabled,
-		LastRunStatus: r.scrubUnstructured(t.LastRunStatus),
+		LastRunStatus: r.scrubUnstructured(markQuotedOutput(t.LastRunStatus)),
 		DroppedEvents: t.DroppedEvents,
 	}
 	if t.TargetSession != "" {
