@@ -79,6 +79,7 @@ import {
   subscribeTerminalFontSizes,
   terminalFontSizeFor,
 } from "./terminal-font.js";
+import { phoneMedia } from "./phone.js";
 
 // ── #6964 stray-writer trace (opt-in diagnostics) ─────────────────────────────
 // The shared PTY is last-resize-wins, so ONE stray OpResize — from any client's
@@ -183,8 +184,8 @@ const TOUCH_PRESS_MAX_ROWS = 32;
 // The default cell pitch halves at the phone breakpoint (#5492): 13px gives a
 // ~390px viewport only ~50 columns, so agent TUIs wrap or truncate; at phone
 // pixel densities 6.5px stays legible. The breakpoint is the ONE the mobile
-// layout already uses — (max-width: 768px), the same media query ui.ts,
-// terminal-keybar.ts, and appbarControls() hold — so the terminal crosses
+// layout already uses — phone.ts's PHONE_MEDIA_QUERY, which ui.ts,
+// terminal-keybar.ts, and appbarControls() hold too — so the terminal crosses
 // with the rest of the shell rather than on a width of its own.
 //
 // Since #5500 those defaults are only the fallback: the persisted
@@ -307,7 +308,7 @@ export class AttachTerminal {
   // The app's one phone breakpoint — ui.ts, terminal-keybar.ts, and
   // appbarControls() hold the same query. It picks the halved default pitch
   // (#5492) at construction, and its "change" listener re-fits across it.
-  private readonly phone = window.matchMedia("(max-width: 768px)");
+  private readonly phone = phoneMedia();
 
   private ws: WebSocket | null = null;
   private stopped = false;
@@ -505,7 +506,7 @@ export class AttachTerminal {
     }
   };
   // A crossing of the phone boundary re-picks the default pitch (#5492) —
-  // rotation past 768px, or a desktop window dragged narrow and back.
+  // a phone rotated, or a desktop window dragged narrow and back.
   private readonly onPhoneChange = (): void => {
     this.diag("sig-phone");
     // A media-query change cannot evaluate without layout — the page is awake,
