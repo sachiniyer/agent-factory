@@ -8163,29 +8163,34 @@ function isPhone() {
 }
 
 // src/voice-input.ts
-var INSTEAD = "tap the microphone again to dictate with the keyboard instead.";
+var INSTEAD = " \u2014 tap the microphone again to dictate with the keyboard instead.";
+var AGAIN = " \u2014 tap the microphone to start again.";
 var VOICE_INSECURE = "Speech recognition needs https or localhost \u2014 tap to dictate with the keyboard instead.";
 var VOICE_UNSUPPORTED = "This browser has no speech recognition \u2014 tap to dictate with the keyboard instead.";
 var VOICE_FAILED = "Speech recognition failed in this browser \u2014 tap to dictate with the keyboard, or try voice again from there.";
 var VOICE_PRIVACY = "Your browser may send audio to its maker to turn it into text.";
-var VOICE_SILENT = `Voice input stopped answering \u2014 ${INSTEAD}`;
-var VOICE_EMPTY = `Voice input ended without hearing anything \u2014 ${INSTEAD}`;
+var VOICE_SILENT = "Voice input stopped answering";
+var VOICE_EMPTY = "Voice input ended without hearing anything";
+var VOICE_NO_TERMINAL = "Voice input types into a terminal \u2014 select a session's terminal tab to use it.";
 var FINISH_MS = 3e3;
 var SILENT_MS = 3e4;
-function voiceErrorMessage(error) {
+function voiceErrorReason(error) {
   switch (error) {
     case "not-allowed":
-      return `Microphone blocked for this site \u2014 ${INSTEAD}`;
+      return "Microphone blocked for this site";
     case "audio-capture":
-      return `No microphone found \u2014 ${INSTEAD}`;
+      return "No microphone found";
     case "network":
-      return `This browser's speech service is unreachable \u2014 ${INSTEAD}`;
+      return "This browser's speech service is unreachable";
     case "service-not-allowed":
     case "language-not-supported":
-      return `This browser won't recognise speech here \u2014 ${INSTEAD}`;
+      return "This browser won't recognise speech here";
     default:
       return "";
   }
+}
+function voiceStopMessage(reason, workedBefore) {
+  return reason + (workedBefore ? AGAIN : INSTEAD);
 }
 function sanitiseSpeech(text) {
   return text.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, " ").replace(/\s+/g, " ").trim();
@@ -8234,11 +8239,12 @@ var VoiceInput = class {
     this.abort();
     target.sheet({
       title: "Dictate",
-      hint: "Tap the microphone on your keyboard and speak, then tap Insert \u2014 nothing is sent until you press Enter.",
+      hint: this.host.touch ? "Tap the microphone on your keyboard and speak, then tap Insert \u2014 nothing is sent until you press Enter." : "Start your system's dictation (Windows key+H, or the Dictation shortcut on a Mac) and speak, then click Insert \u2014 nothing is sent until you press Enter.",
       label: "Text to insert",
       placeholder: "Speak or type here",
       send: "Insert",
       clean: sanitiseSpeech,
+      prose: true,
       retry: this.host.create ? { label: "Try voice again", run: () => {
         this.host.rememberFailure(false);
         void this.start(target);
@@ -8279,9 +8285,10 @@ var VoiceInput = class {
     const inserted = /* @__PURE__ */ new Set();
     let wrote = false;
     let heard = false;
-    const fail = (message) => {
-      this.host.rememberFailure(true);
-      target.notice(message);
+    const fail = (reason) => {
+      const worked = this.host.workedBefore();
+      if (!worked) this.host.rememberFailure(true);
+      target.notice(voiceStopMessage(reason, worked));
       this.abort();
     };
     recogniser.onresult = (event) => {
@@ -8293,6 +8300,7 @@ var VoiceInput = class {
         inserted.add(i);
         const text = sanitiseSpeech(result[0]?.transcript ?? "");
         if (!text) continue;
+        if (!wrote) this.host.rememberWorked();
         target.paste(wrote ? ` ${text}` : text);
         wrote = true;
       }
@@ -8301,8 +8309,8 @@ var VoiceInput = class {
     recogniser.onerror = (event) => {
       if (generation !== this.generation) return;
       heard = true;
-      const message = voiceErrorMessage(event.error);
-      if (message) fail(message);
+      const reason = voiceErrorReason(event.error);
+      if (reason) fail(reason);
       else this.abort();
     };
     recogniser.onend = () => {
@@ -8313,7 +8321,7 @@ var VoiceInput = class {
     try {
       recogniser.start();
     } catch {
-      fail(voiceErrorMessage("audio-capture"));
+      fail(voiceErrorReason("audio-capture"));
       return;
     }
     this.set("listening");
@@ -8352,6 +8360,7 @@ var VoiceInput = class {
    *  for any other terminal stops. */
   shown(target) {
     if (this.target && this.target !== target) this.abort();
+    for (const listener of this.listeners) listener();
   }
   /** Its terminal closed or disconnected. */
   release(target) {
@@ -8380,6 +8389,7 @@ var VoiceInput = class {
 };
 var PRIVACY_KEY = "af.voice.privacy-noted";
 var FAILED_KEY = "af.voice.failed";
+var WORKED_KEY = "af.voice.worked";
 var privacyPrompt = async () => false;
 var shared;
 function setVoicePrivacyPrompt(prompt) {
@@ -8411,6 +8421,15 @@ function voiceInput() {
       }
     },
     failedBefore: () => storage()?.getItem(FAILED_KEY) === "1",
+    workedBefore: () => storage()?.getItem(WORKED_KEY) === "1",
+    rememberWorked: () => {
+      try {
+        storage()?.setItem(WORKED_KEY, "1");
+        storage()?.removeItem(FAILED_KEY);
+      } catch {
+      }
+    },
+    touch: sw.matchMedia?.("(pointer: coarse)").matches ?? false,
     rememberFailure: (failed) => {
       try {
         if (failed) storage()?.setItem(FAILED_KEY, "1");
@@ -8444,8 +8463,10 @@ function voiceButton(className, target) {
   const label = document.createElement("span");
   button.append(icon("mic"), label);
   const paint = () => {
-    const state = voice.state(target());
-    const why = voice.unavailable();
+    const t = target();
+    const state = voice.state(t);
+    const why = t ? voice.unavailable() : VOICE_NO_TERMINAL;
+    button.disabled = !t;
     label.textContent = LABELS[state];
     button.setAttribute("data-state", state);
     button.setAttribute("aria-pressed", String(state !== "idle"));
@@ -11385,9 +11406,9 @@ var TerminalKeybar = class {
     area.className = "af-input af-textarea";
     area.setAttribute("aria-label", copy.label);
     area.placeholder = copy.placeholder;
-    area.setAttribute("autocapitalize", "none");
-    area.setAttribute("autocorrect", "off");
-    area.spellcheck = false;
+    area.setAttribute("autocapitalize", copy.prose ? "sentences" : "none");
+    area.setAttribute("autocorrect", copy.prose ? "on" : "off");
+    area.spellcheck = Boolean(copy.prose);
     const body = document.createElement("div");
     body.className = "af-modal-body";
     body.append(hint, area);

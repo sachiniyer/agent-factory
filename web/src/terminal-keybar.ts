@@ -312,6 +312,8 @@ export interface SheetCopy {
   placeholder: string;
   send: string;
   clean?: (text: string) => string;
+  /** Spoken sentences, not commands: keep the keyboard's capitals and correction. */
+  prose?: boolean;
   retry?: { label: string; run(): void };
 }
 
@@ -646,12 +648,12 @@ export class TerminalKeybar {
     area.className = "af-input af-textarea";
     area.setAttribute("aria-label", copy.label);
     area.placeholder = copy.placeholder;
-    // This field carries terminal text — disable the mobile keyboard's
+    // A pasted field carries terminal text — disable the mobile keyboard's
     // capitalization/correction/spellcheck, the same way xterm's helper
-    // textarea does, so `ls` doesn't arrive as `Ls`.
-    area.setAttribute("autocapitalize", "none");
-    area.setAttribute("autocorrect", "off");
-    area.spellcheck = false;
+    // textarea does, so `ls` doesn't arrive as `Ls`. Dictated prose keeps them.
+    area.setAttribute("autocapitalize", copy.prose ? "sentences" : "none");
+    area.setAttribute("autocorrect", copy.prose ? "on" : "off");
+    area.spellcheck = Boolean(copy.prose);
     const body = document.createElement("div");
     body.className = "af-modal-body";
     body.append(hint, area);

@@ -7,9 +7,12 @@ import assert from "node:assert/strict";
 
 import {
   FINISH_MS, type Recogniser, SILENT_MS, type SpeechHost, VOICE_EMPTY, VOICE_FAILED, VOICE_INSECURE, VOICE_PRIVACY, VOICE_SILENT, VOICE_UNSUPPORTED,
-  VoiceInput, type VoiceTarget, sanitiseSpeech, voiceErrorMessage,
+  VOICE_NO_TERMINAL, VoiceInput, type VoiceTarget, sanitiseSpeech, voiceErrorReason, voiceStopMessage,
 } from "./voice-input.js";
 import type { SheetCopy } from "./terminal-keybar.js";
+
+/** The notice for an error in a browser where recognition never worked. */
+const broken = (error: string): string => voiceStopMessage(voiceErrorReason(error), false);
 
 class FakeRecogniser implements Recogniser {
   lang = "";
@@ -39,12 +42,13 @@ class FakeRecogniser implements Recogniser {
   }
 }
 
-function rig(opts: { create?: boolean; secure?: boolean; available?: string; remembered?: boolean; confirm?: boolean; failed?: boolean } = {}) {
+function rig(opts: { create?: boolean; secure?: boolean; available?: string; remembered?: boolean; confirm?: boolean; failed?: boolean; worked?: boolean; touch?: boolean } = {}) {
   const recognisers: FakeRecogniser[] = [];
   const timers: { run: () => void; ms: number; live: boolean }[] = [];
   const prompts: string[] = [];
   let remembered = opts.remembered ?? true;
   let failed = opts.failed ?? false;
+  let worked = opts.worked ?? false;
   const host: SpeechHost = {
     create: opts.create === false ? undefined : () => { const r = new FakeRecogniser(); recognisers.push(r); return r; },
     available: opts.available ? async () => opts.available! : undefined,
@@ -55,6 +59,9 @@ function rig(opts: { create?: boolean; secure?: boolean; available?: string; rem
     remember: () => { remembered = true; },
     failedBefore: () => failed,
     rememberFailure: (f) => { failed = f; },
+    workedBefore: () => worked,
+    rememberWorked: () => { worked = true; failed = false; },
+    touch: opts.touch ?? true,
     setTimer: (run, ms) => { const t = { run, ms, live: true }; timers.push(t); return t; },
     clearTimer: (t) => { (t as { live: boolean }).live = false; },
   };
@@ -72,7 +79,7 @@ function rig(opts: { create?: boolean; secure?: boolean; available?: string; rem
     t.live = false;
     t.run();
   };
-  return { voice, target, recognisers, prompts, fire, isRemembered: () => remembered, hasFailed: () => failed };
+  return { voice, target, recognisers, prompts, fire, isRemembered: () => remembered, hasFailed: () => failed, hasWorked: () => worked };
 }
 
 test("sanitiseSpeech: controls and newlines become single spaces; nothing can submit", () => {
@@ -125,9 +132,9 @@ test("fallback: Try voice again forgets the failure and starts recognition", asy
 
 test("present but broken: a run-time failure is remembered, so the next tap opens the sheet", async () => {
   for (const [why, breakIt, message] of [
-    ["network (Brave desktop)", (r: FakeRecogniser) => r.onerror?.({ error: "network" }), voiceErrorMessage("network")],
-    ["service-not-allowed (an iOS browser without Apple's speech permission)", (r: FakeRecogniser) => r.onerror?.({ error: "service-not-allowed" }), voiceErrorMessage("service-not-allowed")],
-    ["an end with nothing heard", (r: FakeRecogniser) => r.onend?.(), VOICE_EMPTY],
+    ["network (Brave desktop)", (r: FakeRecogniser) => r.onerror?.({ error: "network" }), broken("network")],
+    ["service-not-allowed (an iOS browser without Apple's speech permission)", (r: FakeRecogniser) => r.onerror?.({ error: "service-not-allowed" }), broken("service-not-allowed")],
+    ["an end with nothing heard", (r: FakeRecogniser) => r.onend?.(), voiceStopMessage(VOICE_EMPTY, false)],
   ] as const) {
     const { voice, target, recognisers, hasFailed } = rig();
     const t = target();
@@ -149,7 +156,7 @@ test("a start() that throws falls back the same way", async () => {
   const t = target();
   FakeRecogniser.throwOnStart = true;
   try { await voice.start(t); } finally { FakeRecogniser.throwOnStart = false; }
-  assert.deepEqual(t.notices, [voiceErrorMessage("audio-capture")]);
+  assert.deepEqual(t.notices, [broken("audio-capture")]);
   assert.equal(hasFailed(), true);
   assert.equal(voice.state(), "idle");
 });
@@ -323,12 +330,12 @@ test("errors: one actionable sentence, then idle; no-speech and aborted stay qui
     const t = target();
     await voice.start(t);
     recognisers[0].onerror?.({ error });
-    assert.deepEqual(t.notices, [voiceErrorMessage(error)]);
+    assert.deepEqual(t.notices, [broken(error)]);
     assert.match(t.notices[0], /^[A-Z][^.]* — [^.]*\.$/);
     assert.equal(voice.state(), "idle");
   }
-  assert.equal(voiceErrorMessage("no-speech"), "");
-  assert.equal(voiceErrorMessage("aborted"), "");
+  assert.equal(voiceErrorReason("no-speech"), "");
+  assert.equal(voiceErrorReason("aborted"), "");
   const quiet = rig();
   await quiet.voice.start(quiet.target());
   quiet.recognisers[0].onerror?.({ error: "no-speech" });
@@ -346,15 +353,91 @@ test("an end without a click returns to idle (Chrome Android ends after each utt
   assert.deepEqual(t.pasted, ["done"]);
 });
 
-test("a silent recogniser (no events, no end) does not claim to listen forever", async () => {
-  const { voice, target, recognisers, fire } = rig();
+test("a silent recogniser that never worked here (no events, no end) falls back to the sheet", async () => {
+  const { voice, target, recognisers, fire, hasFailed } = rig();
+  const t = target();
+  await voice.start(t);
+  fire(SILENT_MS);
+  assert.equal(voice.state(), "idle");
+  assert.deepEqual(t.notices, [voiceStopMessage(VOICE_SILENT, false)]);
+  assert.equal(recognisers[0].aborted, 1);
+  assert.equal(hasFailed(), true);
+  voice.toggle(t);
+  assert.equal(t.sheets.length, 1, "the next tap does something useful");
+});
+
+test("a pause is not a failure: after a result, the silence limit only returns to idle", async () => {
+  const { voice, target, recognisers, fire, hasFailed, hasWorked } = rig();
   const t = target();
   await voice.start(t);
   recognisers[0].say("still here");
+  assert.equal(hasWorked(), true);
   fire(SILENT_MS);
   assert.equal(voice.state(), "idle");
-  assert.deepEqual(t.notices, [VOICE_SILENT]);
-  assert.equal(recognisers[0].aborted, 1);
+  assert.deepEqual(t.notices, [voiceStopMessage(VOICE_SILENT, true)]);
+  assert.match(t.notices[0], /tap the microphone to start again\.$/);
+  assert.equal(hasFailed(), false);
   voice.toggle(t);
-  assert.equal(t.sheets.length, 1, "the next tap does something useful");
+  await Promise.resolve();
+  assert.deepEqual(t.sheets, [], "the next tap listens again");
+  assert.equal(voice.state(t), "listening");
+});
+
+test("one network error while offline, in a browser where recognition worked, is not remembered", async () => {
+  const { voice, target, recognisers, hasFailed } = rig({ worked: true });
+  const t = target();
+  await voice.start(t);
+  recognisers[0].onerror?.({ error: "network" });
+  assert.deepEqual(t.notices, [voiceStopMessage(voiceErrorReason("network"), true)]);
+  assert.equal(hasFailed(), false);
+  voice.toggle(t);
+  assert.deepEqual(t.sheets, []);
+});
+
+test("a result clears an earlier failure, so Try voice again that works sticks", async () => {
+  const { voice, target, recognisers, hasFailed } = rig({ failed: true });
+  const t = target();
+  voice.toggle(t);
+  t.sheets[0].retry!.run();
+  await Promise.resolve();
+  recognisers[0].say("works now");
+  assert.equal(hasFailed(), false);
+  assert.equal(voice.unavailable(), "");
+});
+
+test("the sheet: prose settings for spoken sentences; a desktop points to the system's dictation", () => {
+  const phone = rig({ create: false });
+  const p = phone.target();
+  phone.voice.toggle(p);
+  assert.equal(p.sheets[0].prose, true);
+  assert.match(p.sheets[0].hint, /^Tap the microphone on your keyboard/);
+  const desk = rig({ create: false, touch: false });
+  const d = desk.target();
+  desk.voice.toggle(d);
+  assert.match(d.sheets[0].hint, /^Start your system's dictation \(Windows key\+H, or the Dictation shortcut on a Mac\)/);
+  assert.match(d.sheets[0].hint, /click Insert/);
+});
+
+test("no terminal shown: the reason is one sentence", () => {
+  assert.match(VOICE_NO_TERMINAL, /^[A-Z][^.]* — [^.]*\.$/);
+});
+
+test("the button is disabled, with its reason, while no terminal is shown, and repaints on a switch", async () => {
+  const { installFakeDom } = await import("./fakedom.js");
+  const dom = installFakeDom();
+  try {
+    const { voiceButton, voiceInput } = await import("./voice-input.js");
+    let shown: VoiceTarget | null = null;
+    const { button, dispose } = voiceButton("af-term-voice", () => shown);
+    assert.equal(button.disabled, true);
+    assert.equal(button.getAttribute("aria-description"), VOICE_NO_TERMINAL);
+    assert.equal(button.getAttribute("aria-label"), "Voice input");
+    shown = rig().target();
+    voiceInput().shown(shown);
+    assert.equal(button.disabled, false);
+    assert.equal(button.getAttribute("aria-pressed"), "false");
+    dispose();
+  } finally {
+    dom.restore();
+  }
 });
