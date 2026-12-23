@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { PHONE_MEDIA_QUERY } from "./phone.js";
+import { escapeRegExp } from "./regexp_escape.js";
 
 import type { RegisteredProject } from "./api.js";
 import {
@@ -180,7 +181,7 @@ test("the phone tools popover restores theme ink over the colored app bar's ink"
   const css = readFileSync(fileURLToPath(new URL("./styles.css", import.meta.url)), "utf8");
   assert.match(
     css,
-    new RegExp(`@media ${PHONE_MEDIA_QUERY.replace(/[()]/g, "\\$&")} \\{\\s*\\.af-app\\[data-project-color\\] \\.af-appbar-tools \\{\\s*color: var\\(--af-ink\\);`),
+    new RegExp(`@media ${escapeRegExp(PHONE_MEDIA_QUERY)} \\{\\s*\\.af-app\\[data-project-color\\] \\.af-appbar-tools \\{\\s*color: var\\(--af-ink\\);`),
   );
 });
 

@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 
 import { docsShortcuts, docsTabIndexes } from "./docs_shortcut.js";
 import { PHONE_MEDIA_QUERY } from "./phone.js";
+import { escapeRegExp } from "./regexp_escape.js";
 import { TabKind } from "./types.js";
 
 class Element extends EventTarget {
@@ -76,7 +77,7 @@ function rules(selector: string): string[] {
 
 /** The body of the first phone `@media` block holding `selector`. */
 function phoneRules(selector: string): string {
-  const phoneBlock = new RegExp(`@media ${PHONE_MEDIA_QUERY.replace(/[()]/g, "\\$&")} \\{`, "g");
+  const phoneBlock = new RegExp(`@media ${escapeRegExp(PHONE_MEDIA_QUERY)} \\{`, "g");
   for (const m of css.matchAll(phoneBlock)) {
     let depth = 1;
     let i = m.index + m[0].length;
@@ -87,7 +88,7 @@ function phoneRules(selector: string): string {
       i++;
     }
     const body = css.slice(start, i - 1);
-    const rule = body.match(new RegExp(`(?:^|\\})\\s*${selector.replace(/[\\.[\]():]/g, "\\$&")}\\s*\\{([^}]*)\\}`));
+    const rule = body.match(new RegExp(`(?:^|\\})\\s*${escapeRegExp(selector)}\\s*\\{([^}]*)\\}`));
     if (rule) return rule[1];
   }
   return "";
