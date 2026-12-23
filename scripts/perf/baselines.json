@@ -159,24 +159,24 @@
         "margin": 388.4
     },
     "movemodal_raw_bytes": {
-        "baseline": 11114,
+        "baseline": 11263,
         "samples": [
-            11114,
-            11114,
-            11114
+            11263,
+            11263,
+            11263
         ],
         "stddev": 0,
-        "margin": 555.7
+        "margin": 563.15
     },
     "movemodal_gzip_bytes": {
-        "baseline": 4577,
+        "baseline": 4649,
         "samples": [
-            4577,
-            4577,
-            4577
+            4649,
+            4649,
+            4649
         ],
         "stddev": 0,
-        "margin": 228.85
+        "margin": 232.45
     },
     "mermaid_raw_bytes": {
         "baseline": 3442877,

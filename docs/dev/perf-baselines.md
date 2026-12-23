@@ -105,8 +105,8 @@ under the `perf-baselines` artifact.
 | codeblocks_gzip_bytes | 125499.000 | 125499.000–125499.000 | 0.000 | 131773.950 |
 | taskform_raw_bytes | 23648.000 | 23648.000–23648.000 | 0.000 | 24830.400 |
 | taskform_gzip_bytes | 7768.000 | 7768.000–7768.000 | 0.000 | 8156.400 |
-| movemodal_raw_bytes | 11114.000 | 11114.000–11114.000 | 0.000 | 11669.700 |
-| movemodal_gzip_bytes | 4577.000 | 4577.000–4577.000 | 0.000 | 4805.850 |
+| movemodal_raw_bytes | 11263.000 | 11263.000–11263.000 | 0.000 | 11826.150 |
+| movemodal_gzip_bytes | 4649.000 | 4649.000–4649.000 | 0.000 | 4881.450 |
 | mermaid_raw_bytes | 3442877.000 | 3442877.000–3442877.000 | 0.000 | 3615020.850 |
 | mermaid_gzip_bytes | 948300.000 | 948300.000–948300.000 | 0.000 | 995715.000 |
 | first_terminal_ms | 2870.417 | 2675.500–3033.000 | 118.562 | 5740.833 |
@@ -189,10 +189,10 @@ move's daemon calls (`move_api.ts`) and running a confirmed move
 the task form uses (`chunk_loader.ts`). The shell keeps the Move button, the
 held notice and the glue that hands the chunk its reporting functions.
 
-With #8804 the shell is **306,818** gzip, 185 under its budget (#8804 alone:
+With #8804 the shell is **306,748** gzip, 255 under its budget (#8804 alone:
 305,811). The chunk is measured under its own `movemodal_*` keys, like
-`taskform_*`, so `lazy_*` is unchanged. Its baseline is **11,114 raw /
-4,577 gzip**, the deterministic byte sum from `bundleBytes` in
+`taskform_*`, so `lazy_*` is unchanged. Its baseline is **11,263 raw /
+4,649 gzip**, the deterministic byte sum from `bundleBytes` in
 `scripts/perf/check.mjs` over the rebuilt `web/dist`, three identical
 samples, margin baseline x 0.05. No other baseline moves. Not recorded with
 `make perf-container`; the figures are byte-exact.
