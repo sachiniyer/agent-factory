@@ -1204,13 +1204,21 @@ allowed to touch anything.
 mode = "shadow"
 ```
 
-- **Edge-triggered.** A session emits rows when its verdict *changes* — wall
-  seen, candidate chosen, draft blocking, pinned-ineligible — plus at most one
-  unchanged-verdict heartbeat every 30 minutes. Rows are JSON with
+- **Edge-triggered.** A session writes rows only when its verdict *changes* —
+  wall seen, candidate chosen, draft blocking, pinned-ineligible. An unchanged
+  verdict writes nothing, including after a daemon restart on the same day:
+  the daemon reads the day's file back. It is re-sent to `report_to` at most
+  every 30 minutes, without a new row. Rows are JSON with
   `ts`, `kind`, `session_key`, `agent`, `title`, `from`, `to`, `reason_code`,
   `params`, `mode`; files rotate daily and prune after seven days. Only live
   sessions are logged: an archived, dead or never-started session writes no
   row until it runs again.
+- **Room for decisions.** A day's file holds at most 4 MiB, and `ignored` rows
+  may fill only the first 3 MiB of it. Past that, ignored rows are skipped, and
+  every other row still has room. If the file refuses a write, the daemon keeps
+  up to 512 rows in memory and retries them on the next tick, warning once.
+  Rows still held when the day ends are dropped, with a warning that gives the
+  count.
 - **Same evidence as live.** Shadow reads the daemon's existing status
   snapshot — no extra pane reads — the durable wall ledger, the bounded usage
   indexer, and the registered-account drift check. A candidate whose

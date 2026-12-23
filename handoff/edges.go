@@ -46,13 +46,50 @@ func (t *EdgeTracker) Clone() *EdgeTracker {
 // signature — the noop verdict — and silence is never re-announced; the
 // transition INTO silence still records, so a later signal fires a real edge.
 func (t *EdgeTracker) Filter(sessionKey string, events []Event, now time.Time, reannounce time.Duration) []Event {
+	events, _ = t.FilterEdge(sessionKey, events, now, reannounce)
+	return events
+}
+
+// FilterEdge is Filter, also reporting whether the verdict changed: a change
+// belongs in the decision log, while a heartbeat re-announcement of an
+// unchanged verdict goes only to report_to (#6776: the log records changes,
+// not ticks).
+func (t *EdgeTracker) FilterEdge(sessionKey string, events []Event, now time.Time, reannounce time.Duration) ([]Event, bool) {
 	sig := eventSignature(events)
 	prev, seen := t.last[sessionKey]
-	if seen && prev.sig == sig && (sig == "" || now.Sub(prev.at) < reannounce) {
-		return nil
+	changed := !seen || prev.sig != sig
+	if !changed && (sig == "" || now.Sub(prev.at) < reannounce) {
+		return nil, false
 	}
 	t.last[sessionKey] = edgeState{sig: sig, at: now}
-	return events
+	return events, changed
+}
+
+// Seed restores each session's last logged verdict from rows in file order, so
+// a restart within the day writes nothing for a verdict that has not changed
+// (#6776). A session's verdict is its latest group of rows sharing one
+// timestamp. Seeding never replaces state this process already holds.
+func (t *EdgeTracker) Seed(rows []EventRow) {
+	type group struct {
+		at     time.Time
+		events []Event
+	}
+	last := map[string]*group{}
+	for _, r := range rows {
+		g := last[r.SessionKey]
+		if g == nil || r.TS.After(g.at) {
+			g = &group{at: r.TS}
+			last[r.SessionKey] = g
+		}
+		if r.TS.Equal(g.at) {
+			g.events = append(g.events, Event{Kind: r.Kind, Reason: r.ReasonCode, From: r.From, To: r.To, Params: r.Params})
+		}
+	}
+	for key, g := range last {
+		if _, held := t.last[key]; !held && key != "" {
+			t.last[key] = edgeState{sig: eventSignature(g.events), at: g.at}
+		}
+	}
 }
 
 // Prune drops edge state for sessions no longer in the governed set, so a

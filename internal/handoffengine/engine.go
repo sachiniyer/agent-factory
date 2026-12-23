@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"log"
 	"slices"
+	"sort"
 	"strings"
 	"time"
 
@@ -123,6 +124,9 @@ type Deps struct {
 	DriftKey   func(agent, sourceDir, targetDir, program string, folders []string) (key string, incomparable bool)
 	DetectWall func(content, agent string) bool
 	WriteRows  func(rows []handoff.EventRow) error
+	// SeedRows reads back today's logged rows once, so a restart within the
+	// day writes nothing for a verdict that has not changed (#6776). Optional.
+	SeedRows func(day time.Time) ([]handoff.EventRow, error)
 	// DeliverReport hands one report_to recipient's emitted rows to the
 	// delivery path — spec included so the worker can drop digests whose
 	// mode or target changed since emission (#6818 review). It must never
@@ -139,10 +143,18 @@ type Deps struct {
 // Engine holds the per-daemon wiring: injected deps, the edge tracker, and
 // nothing else — Facts are rebuilt fresh every tick.
 type Engine struct {
-	deps  Deps
-	edges *handoff.EdgeTracker
-	warnf func(format string, args ...any)
+	deps   Deps
+	edges  *handoff.EdgeTracker
+	warnf  func(format string, args ...any)
+	seeded bool
+	// held is a refused write's rows, retried first on the next tick, at most
+	// heldRowsCap and never past their own day (#6776).
+	held []handoff.EventRow
+	lost int // rows a refused-write episode dropped, reported once
 }
+
+// heldRowsCap bounds the rows a refused write keeps in memory for retry.
+const heldRowsCap = 512
 
 // New returns an engine; a nil LogWarn falls back to the package logger.
 func New(deps Deps) *Engine {
@@ -346,6 +358,14 @@ func (e *Engine) Tick(sessions []SessionInput) (int, error) {
 	// Edges filter on a pending clone and commit only after the log write
 	// succeeds — a failed append must not suppress the verdict's retry on
 	// the next tick (#6817 review).
+	if !e.seeded && e.deps.SeedRows != nil {
+		seed, err := e.deps.SeedRows(now)
+		if err != nil {
+			e.warnf("read back today's decision log: %v (unchanged verdicts may be logged again)", err)
+		}
+		e.edges.Seed(seed)
+	}
+	e.seeded = true
 	pending := e.edges.Clone()
 
 	var rows []handoff.EventRow
@@ -368,12 +388,15 @@ func (e *Engine) Tick(sessions []SessionInput) (int, error) {
 				"halted_at":   snap.State.Halted.At.UTC().Format(time.RFC3339),
 			},
 		}
-		for _, ev := range pending.Filter(moverRowKey, []handoff.Event{ev}, now, Reannounce) {
+		events, changed := pending.FilterEdge(moverRowKey, []handoff.Event{ev}, now, Reannounce)
+		for _, ev := range events {
 			row := handoff.EventRow{
 				TS: now, Kind: ev.Kind, SessionKey: moverRowKey,
 				ReasonCode: ev.Reason, Params: ev.Params, Mode: "shadow",
 			}
-			rows = append(rows, row)
+			if changed {
+				rows = append(rows, row)
+			}
 			for spec := range specs {
 				reportRows[spec] = append(reportRows[spec], row)
 			}
@@ -397,29 +420,29 @@ func (e *Engine) Tick(sessions []SessionInput) (int, error) {
 			facts = e.factsFor(g, ns, occupancy, snap, now, readUsage)
 		}
 		decision := requireCarry(g.in, facts, handoff.Decide(facts))
-		events := pending.Filter(g.in.Key, decision.Events, now, Reannounce)
+		// The log records changes; a heartbeat re-announcement of an unchanged
+		// verdict goes to report_to only (#6776).
+		events, changed := pending.FilterEdge(g.in.Key, decision.Events, now, Reannounce)
 		for _, ev := range events {
 			row := handoff.EventRow{
 				TS: now, Kind: ev.Kind, SessionKey: g.in.Key, Agent: g.in.Agent,
 				Title: g.in.Title, From: ev.From, To: ev.To,
 				ReasonCode: ev.Reason, Params: ev.Params, Mode: "shadow",
 			}
-			rows = append(rows, row)
+			if changed {
+				rows = append(rows, row)
+			}
 			if spec := specByKey[g.in.Key]; spec != "" {
 				reportRows[spec] = append(reportRows[spec], row)
 			}
 		}
 	}
-	if len(rows) > 0 {
-		if err := e.deps.WriteRows(rows); err != nil {
-			return len(gov), fmt.Errorf("write shadow rows: %w", err)
-		}
-	}
+	writeErr := e.writeRows(rows, now)
 	e.edges = pending
 	// report_to delivery happens after the log write — the durable record is
 	// the primary artifact — and on the wiring's own async path (R15).
 	if e.deps.DeliverReport == nil {
-		return len(gov), nil
+		return len(gov), writeErr
 	}
 	// Every resolved recipient is excluded from EVERY payload, not only its
 	// own spec's (#6818 round-2 review): with two projects pointed at each
@@ -465,7 +488,56 @@ func (e *Engine) Tick(sessions []SessionInput) (int, error) {
 			}
 		}
 	}
-	return len(gov), nil
+	return len(gov), writeErr
+}
+
+// writeRows writes a tick's rows after any rows a refused write held. A
+// refused write holds the batch for the next tick, at most heldRowsCap rows
+// with decisions first, instead of re-deriving every verdict each tick, and
+// reports only an episode's first refusal. What the episode lost (rows past
+// the cap, rows held past their own day) is counted and reported once, when a
+// write succeeds or the day turns (#6776).
+func (e *Engine) writeRows(rows []handoff.EventRow, now time.Time) error {
+	today := now.UTC().Format("20060102")
+	episode := len(e.held) > 0
+	var batch []handoff.EventRow
+	for _, r := range e.held {
+		if r.TS.UTC().Format("20060102") == today {
+			batch = append(batch, r)
+		} else {
+			e.lost++
+		}
+	}
+	if len(batch) == 0 && e.lost > 0 {
+		e.warnf("decision log: %d row(s) the day's file refused were dropped at the day's end", e.lost)
+		e.lost = 0
+	}
+	batch = append(batch, rows...)
+	e.held = nil
+	if len(batch) == 0 {
+		return nil
+	}
+	err := e.deps.WriteRows(batch)
+	if err == nil {
+		if e.lost > 0 {
+			e.warnf("decision log: %d row(s) past the %d held for retry were dropped", e.lost, heldRowsCap)
+			e.lost = 0
+		}
+		return nil
+	}
+	// Decisions first, so ignored rows never take a held decision's place.
+	sort.SliceStable(batch, func(i, j int) bool {
+		return batch[i].Kind != handoff.EventIgnored && batch[j].Kind == handoff.EventIgnored
+	})
+	if over := len(batch) - heldRowsCap; over > 0 {
+		e.lost += over
+		batch = batch[:heldRowsCap]
+	}
+	e.held = batch
+	if episode {
+		return nil
+	}
+	return fmt.Errorf("write shadow rows (held for retry): %w", err)
 }
 
 // outOfScope reproduces the leaf's Phase-A scope gates — the cheap checks
