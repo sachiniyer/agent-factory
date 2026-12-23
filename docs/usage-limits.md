@@ -1219,11 +1219,15 @@ mode = "shadow"
   `mcp_servers`) differ from the session's home is reported `config-drift`
   and skipped; one af cannot verify is skipped too. When both homes leave
   `approval_policy` or `sandbox_mode` unset, Codex derives it from project
-  trust, so their `[projects]` trust rows must match as well; if they
-  differ, the candidate can't be verified and is skipped. A session whose
-  launch command sets both itself (`--dangerously-bypass-approvals-and-sandbox`,
-  or `-s`/`--sandbox` with `-a`/`--ask-for-approval`) skips the trust
-  compare. A selected profile that sets `mcp_servers` or
+  trust, so their `[projects]` trust rows for the session's worktree and
+  its repository root must match as well; if they differ, the candidate
+  can't be verified and is skipped. Rows for other folders don't count. A
+  session whose launch command sets both itself
+  (`--dangerously-bypass-approvals-and-sandbox`, or `-s`/`--sandbox` with
+  `-a`/`--ask-for-approval`) skips the trust compare, unless the worktree
+  or the repository root has its own `.codex/config.toml`: Codex loads that
+  file only for a trusted folder, so trust is compared whenever it exists,
+  whatever the runtime keys say. A selected profile that sets `mcp_servers` or
   `sandbox_workspace_write` can't be verified either. Values are
   compared as digests and never logged, since `mcp_servers` can hold tokens.
 - **A Claude wall is confirmed by Claude's own refusal record.** Claude

@@ -40,6 +40,7 @@ type SessionInput struct {
 	Title    string
 	RepoID   string // report_to resolution (slice PR3)
 	RepoRoot string // resolved-config root
+	Worktree string // the session's working directory; with RepoRoot, the folders whose codex trust the drift check compares
 	Agent    string // accountSwapAgent's answer: configured, pinned, or ambient
 	Account  string // "" = ambient default login
 	Auto     bool   // af chose the account; false = explicit pin
@@ -118,7 +119,9 @@ type Deps struct {
 	// the agentaccount helper (incomparable=false, key="" for other agents).
 	// program is the session's recorded launch command, whose command-line
 	// overrides settle the effective mode before the configs do (#6902).
-	DriftKey   func(agent, sourceDir, targetDir, program string) (key string, incomparable bool)
+	// folders are the session's worktree and repository root, whose trust
+	// rows alone decide the derived defaults (#8716 review).
+	DriftKey   func(agent, sourceDir, targetDir, program string, folders []string) (key string, incomparable bool)
 	DetectWall func(content, agent string) bool
 	WriteRows  func(rows []handoff.EventRow) error
 	// DeliverReport hands one report_to recipient's emitted rows to the
@@ -745,7 +748,7 @@ func (e *Engine) factsFor(g governed, ns *namespace, occupancy map[string]int, s
 			af.Reading = readUsage(dir, carried)
 			if srcDir == "" {
 				af.Drift = driftUnverifiable
-			} else if key, incomparable := e.deps.DriftKey(in.Agent, srcDir, dir, in.Program); incomparable {
+			} else if key, incomparable := e.deps.DriftKey(in.Agent, srcDir, dir, in.Program, []string{in.Worktree, in.RepoRoot}); incomparable {
 				af.Drift = driftUnverifiable
 			} else {
 				af.Drift = key

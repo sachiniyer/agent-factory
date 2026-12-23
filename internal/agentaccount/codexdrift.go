@@ -4,6 +4,9 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
+	"io/fs"
+	"os"
 	"path/filepath"
 )
 
@@ -54,7 +57,11 @@ var codexRuntimeCompareKeys = []string{"model", "model_reasoning_effort", "appro
 //
 // Where both homes omit approval_policy or sandbox_mode, codex derives the
 // value from project trust, so the omission is equal only when the homes'
-// trust rows are; otherwise the candidate is unevaluable. A selected profile
+// trust rows are; otherwise the candidate is unevaluable. folders are the
+// session's worktree and its repository root: given, only their trust rows
+// are compared, and a .codex/config.toml in either makes trust count even
+// with both keys set, because newer Codex loads that file only for a trusted
+// folder. Without folders every row is compared. A selected profile
 // that sets a compared key codex does not read from a profile (mcp_servers,
 // sandbox_workspace_write) is unevaluable too.
 //
@@ -62,7 +69,7 @@ var codexRuntimeCompareKeys = []string{"model", "model_reasoning_effort", "appro
 // the same boundary the registration seeder holds. mcp_servers may carry
 // tokens, so every value is compared only as a sha256 digest and none is
 // returned: the key names the drift, never its value.
-func CodexRuntimeDriftKey(sourceDir, targetDir, program string) (key string, incomparable bool) {
+func CodexRuntimeDriftKey(sourceDir, targetDir, program string, folders ...string) (key string, incomparable bool) {
 	_, sourceDoc, err := readCodexSettings(filepath.Join(sourceDir, "config.toml"))
 	if err != nil || sourceDoc == nil {
 		return "", true
@@ -144,19 +151,24 @@ func CodexRuntimeDriftKey(sourceDir, targetDir, program string) (key string, inc
 	}
 	// Both homes agree on every key above, presence included. Where both omit
 	// approval_policy or sandbox_mode, codex derives that value from the
-	// home's own project trust rows for the session's folder, so the omission
-	// is only equal if the trust rows are. This function is not told the
-	// worktree (and codex also consults the repository root for a linked
-	// worktree), so it compares every row: equal rows derive equal defaults
-	// for any folder; differing rows may or may not touch this session's, and
-	// that is unverifiable — the candidate is ineligible, never presumed equal.
+	// home's own project trust rows for the session's folders, so the
+	// omission is only equal if those rows are. A launch program that itself
+	// fixes both settings leaves trust nothing to derive, and the same program
+	// runs on either account (#8716 review) — unless a folder holds its own
+	// .codex/config.toml, which codex loads only when the folder is trusted.
 	_, sandboxSet := source["sandbox_mode"]
 	_, approvalSet := source["approval_policy"]
-	// A launch program that itself fixes both settings leaves trust nothing
-	// to derive, and the same program runs on either account (#8716 review).
-	if (!sandboxSet || !approvalSet) && !programFixesRuntime {
-		sd, sOK := codexTrustDigest(sourceDoc)
-		td, tOK := codexTrustDigest(targetDoc)
+	compareTrust := (!sandboxSet || !approvalSet) && !programFixesRuntime
+	if !compareTrust {
+		local, err := codexProjectConfigPresent(folders)
+		if err != nil {
+			return "", true
+		}
+		compareTrust = local
+	}
+	if compareTrust {
+		sd, sOK := codexTrustDigest(sourceDoc, folders)
+		td, tOK := codexTrustDigest(targetDoc, folders)
 		if !sOK || !tOK || sd != td {
 			return "", true
 		}
@@ -185,12 +197,48 @@ func codexProfileUnreadKey(doc map[string]any) string {
 	return ""
 }
 
+// codexProjectConfigPresent reports whether any of folders holds a
+// project-local .codex/config.toml. A stat that cannot answer is an error.
+func codexProjectConfigPresent(folders []string) (bool, error) {
+	for _, folder := range folders {
+		if folder == "" {
+			continue
+		}
+		_, err := os.Stat(filepath.Join(folder, ".codex", "config.toml"))
+		switch {
+		case err == nil:
+			return true, nil
+		case !errors.Is(err, fs.ErrNotExist):
+			return false, err
+		}
+	}
+	return false, nil
+}
+
+// codexTrustFolderKeys is the set of [projects] keys that can name one of
+// folders: each folder as given and with its symlinks resolved, cleaned.
+func codexTrustFolderKeys(folders []string) map[string]bool {
+	keys := map[string]bool{}
+	for _, folder := range folders {
+		if folder == "" {
+			continue
+		}
+		keys[filepath.Clean(folder)] = true
+		if resolved, err := filepath.EvalSymlinks(folder); err == nil {
+			keys[filepath.Clean(resolved)] = true
+		}
+	}
+	return keys
+}
+
 // codexTrustDigest digests the home's root [projects] trust rows: folder →
-// trust_level, nothing else from each row. Profiles cannot set trust. ok is
+// trust_level, nothing else from each row — only the rows naming one of
+// folders when any are given. Profiles cannot set trust. ok is
 // false when the table has a shape codex's own schema would not accept
 // (projects or an entry that is not a table, a trust_level that is not a
 // string), because then af cannot say what codex derives from it.
-func codexTrustDigest(doc map[string]any) (digest string, ok bool) {
+func codexTrustDigest(doc map[string]any, folders []string) (digest string, ok bool) {
+	only := codexTrustFolderKeys(folders)
 	rows := map[string]string{}
 	if raw, exists := doc["projects"]; exists {
 		projects, isTable := raw.(map[string]any)
@@ -201,6 +249,9 @@ func codexTrustDigest(doc map[string]any) (digest string, ok bool) {
 			row, isTable := entry.(map[string]any)
 			if !isTable {
 				return "", false
+			}
+			if len(only) > 0 && !only[filepath.Clean(folder)] {
+				continue
 			}
 			level, exists := row["trust_level"]
 			if !exists {
