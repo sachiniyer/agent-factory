@@ -2,7 +2,9 @@ package git
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"os/exec"
 	"strings"
 	"time"
 
@@ -366,6 +368,41 @@ func (g *GitWorktree) setupFromExistingBranch() error {
 	return nil
 }
 
+// originBranchToContinue returns the commit of refs/remotes/origin/<branch>
+// when a new session should continue it rather than start the branch afresh
+// from origin's default HEAD (#5571 W8.7, LG-10/LG-23). An off-box workspace is
+// a fresh clone, so a session branch that already exists on origin is there
+// only as a remote-tracking ref; starting a new branch of the same name beside
+// it made a later archive push a non-fast-forward.
+//
+// A branch origin's default branch already contains is a merged leftover, not
+// work to continue: it returns "" and the session starts from the default
+// branch as before. So does any probe that fails, which mutates nothing beyond
+// what the create did before this rule existed. The ref is fully qualified so
+// git's DWIM cannot resolve the name to something else.
+func (g *GitWorktree) originBranchToContinue(originHead string) string {
+	out, err := g.runGitLocalCommand(g.repoPath, "rev-parse", "--verify", "--quiet",
+		"refs/remotes/origin/"+g.branchName+"^{commit}")
+	if err != nil {
+		return ""
+	}
+	tip := strings.TrimSpace(out)
+	if originHead == "" {
+		return tip
+	}
+	_, err = g.runGitLocalCommand(g.repoPath, "merge-base", "--is-ancestor", tip, originHead)
+	var exitErr *exec.ExitError
+	if err != nil && !errors.Is(err, context.DeadlineExceeded) && errors.As(err, &exitErr) && exitErr.ExitCode() == 1 {
+		return tip
+	}
+	return ""
+}
+
+// ContinuedOriginBranch reports whether Setup made the session branch from an
+// existing origin/<branch> holding unmerged work (#5571 W8.7), so the create
+// can say the session continues work already on origin.
+func (g *GitWorktree) ContinuedOriginBranch() bool { return g.continuedOriginBranch }
+
 // resolveOriginHead tries to resolve the latest commit from origin's default branch.
 // It fetches from origin first, then tries origin/HEAD, origin/main, and origin/master.
 // Returns the commit SHA if successful, or empty string if no remote ref is available.
@@ -414,8 +451,23 @@ func (g *GitWorktree) setupNewWorktree() error {
 	// a branch af never created.
 
 	// Try to base the new branch off origin's default branch for a fresh starting point.
-	// Fall back to HEAD if no remote is available.
-	baseCommit := g.resolveOriginHead()
+	// Fall back to HEAD if no remote is available. A branch of this name that
+	// origin already holds with unmerged work is continued instead (#5571
+	// W8.7): see originBranchToContinue.
+	originHead := g.resolveOriginHead()
+	baseCommit, diffBase := originHead, originHead
+	continued := false
+	if tip := g.originBranchToContinue(originHead); tip != "" {
+		baseCommit, diffBase, continued = tip, tip, true
+		// The diff base of a continued branch is its merge-base with origin's
+		// default branch, as setupFromExistingBranch computes for a local one,
+		// so the session's diff shows the history it continues.
+		if originHead != "" {
+			if mb, err := g.runGitCommand(g.repoPath, "merge-base", originHead, tip); err == nil {
+				diffBase = strings.TrimSpace(mb)
+			}
+		}
+	}
 	if baseCommit == "" {
 		output, err := g.runGitCommand(g.repoPath, "rev-parse", "HEAD")
 		if err != nil {
@@ -427,9 +479,10 @@ func (g *GitWorktree) setupNewWorktree() error {
 			return fmt.Errorf("failed to get HEAD commit hash: %w", err)
 		}
 		baseCommit = strings.TrimSpace(string(output))
+		diffBase = baseCommit
 		log.InfoLog.Printf("no origin remote found, falling back to HEAD for new worktree")
 	}
-	g.baseCommitSHA = baseCommit
+	g.baseCommitSHA = diffBase
 
 	// Create the ref FIRST, as its own command. `git branch` either makes the
 	// ref or refuses — it performs no work after the ref exists that could
@@ -454,6 +507,7 @@ func (g *GitWorktree) setupNewWorktree() error {
 	// af created the branch with the command above — Cleanup() may delete it,
 	// including when the add below fails after the ref exists.
 	g.branchCreatedByUs = true
+	g.continuedOriginBranch = continued
 	// Arm the ownership fact durably BEFORE the unbounded `worktree add` opens
 	// its crash window — and roll the ref back if the arm cannot land
 	// (armCreatedBranchOwnership carries the full #8075 rationale). NO create

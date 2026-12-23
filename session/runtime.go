@@ -328,6 +328,10 @@ type ProvisionResult struct {
 	// The in-sandbox overlay half reports its own failures through the launch
 	// response and joins this note on the instance.
 	SetupHookFailed string
+	// ContinuedOriginBranch is set by a runtime whose post-clone step made the
+	// session branch from an existing origin/<branch> with unmerged work
+	// (#5571 W8.7), so the row can say the session continues it.
+	ContinuedOriginBranch bool
 	// RemoteEnv is the name+source projection of the operator env variables
 	// this provision injected (#8236) — which names af resolved and whether
 	// each came from the daemon environment or the env file, never a value.

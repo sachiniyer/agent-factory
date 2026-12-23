@@ -51,6 +51,10 @@ type sandboxWorkspace struct {
 	spec    ProvisionSpec
 	program string
 
+	// continuedOriginBranch is set when the post-clone step made the session
+	// branch from an existing origin/<branch> (#5571 W8.7).
+	continuedOriginBranch bool
+
 	// syncedVersion is, per credential file, the version this session synced into
 	// its scope (W7.3): the baseline a write-back is judged against. In memory
 	// only — a process with no baseline writes nothing back.
@@ -288,6 +292,9 @@ func (w *sandboxWorkspace) cloneWorkspace(cloneTimeout, shortTimeout time.Durati
 	}
 	if branch := strings.TrimSpace(w.spec.RestoreBranch); branch != "" {
 		return w.fetchRestoreBranch(branch, cloneTimeout)
+	}
+	if w.spec.SeedBundlePath == "" {
+		w.continueOriginBranch(shortTimeout)
 	}
 	return w.seedFromBundle(cloneTimeout)
 }

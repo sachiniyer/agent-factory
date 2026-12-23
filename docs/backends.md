@@ -2250,6 +2250,18 @@ of the session branch** — the durable workspace is the branch on GitHub
   clones the pushed branch back, restarts the `af agent-server`, and relaunches
   the agent. The session resumes from the pushed branch state.
 
+**A session whose branch already exists on `origin`** (#5571 W8.7). On every
+backend, local included, a create continues a branch of the session's name that
+already exists on `origin`, as long as it holds work that origin's default branch
+does not contain. af makes the session branch from it, so a later archive push
+is a fast-forward. Before this change it started a second branch of the same
+name from the default branch, and the push was rejected. `af sessions create`
+then prints a note naming the branch, and the session row carries
+`continued_origin_branch`. If the default branch already contains the existing
+branch (a merged leftover), the session starts from the default branch as
+before. af never deletes or rewrites a branch on your remote: kill removes only
+the local branch af created.
+
 The `ssh`/`sandbox` `af sessions archive` default instead **preserves the
 workspace on its host** (W8.5): the agent stops and the session directory is kept
 where it is — nothing is pushed, committed or reaped — and restore **reattaches**

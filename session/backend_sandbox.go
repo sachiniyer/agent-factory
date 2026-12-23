@@ -598,7 +598,8 @@ func (p *sandboxProvisioner) provision() (ProvisionResult, error) {
 		CallbackUnavailable: callbackLost,
 		// Every agent-config file the account-scope placement refused, so the
 		// session row can warn rather than appear fully provisioned (#6337).
-		AgentConfigSkipped: agentConfigSkipped,
+		AgentConfigSkipped:    agentConfigSkipped,
+		ContinuedOriginBranch: w.continuedOriginBranch,
 	}, nil
 }
 
