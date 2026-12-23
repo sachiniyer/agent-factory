@@ -28,6 +28,16 @@ type HandoffMoveEntry struct {
 	At         time.Time `json:"at"`
 }
 
+// HandoffQuarantineEntry is one carry-quarantine record: a carried file whose
+// first Covered bytes never count as its account's usage, or (Account) a home
+// none of whose usage counts.
+type HandoffQuarantineEntry struct {
+	Path    string    `json:"path"`
+	Account bool      `json:"account,omitempty"`
+	Covered int64     `json:"covered,omitempty"`
+	At      time.Time `json:"at"`
+}
+
 // HandoffStatusResponse is the rails state, server-side rendered into the
 // vocabulary the status surface prints so the CLI, a remote client, and a
 // web caller cannot disagree about what the file says.
@@ -56,23 +66,27 @@ type HandoffStatusResponse struct {
 	// The configured MaxMoves/MaxMovesWindow/RefusedBackoff/OnFailure ride
 	// along so the reader can interpret the records against the same rules
 	// the engine applies.
-	RecentMoves    []HandoffMoveEntry `json:"recent_moves,omitempty"`
-	MaxMoves       int                `json:"max_moves"`
-	MaxMovesWindow string             `json:"max_moves_window,omitempty"`
-	RefusedBackoff string             `json:"refused_backoff,omitempty"`
-	OnFailure      string             `json:"on_failure,omitempty"`
-	Warnings       []string           `json:"warnings,omitempty"`
+	RecentMoves []HandoffMoveEntry `json:"recent_moves,omitempty"`
+	// Quarantine: files by path, then account homes.
+	Quarantine     []HandoffQuarantineEntry `json:"quarantine,omitempty"`
+	MaxMoves       int                      `json:"max_moves"`
+	MaxMovesWindow string                   `json:"max_moves_window,omitempty"`
+	RefusedBackoff string                   `json:"refused_backoff,omitempty"`
+	OnFailure      string                   `json:"on_failure,omitempty"`
+	Warnings       []string                 `json:"warnings,omitempty"`
 }
 
 // HandoffResetRequest clears one named rail record. Record names what to
-// clear — "halt", "backoff", or "moves"; SessionKey scopes "backoff"/"moves"
-// to one stable session identity (empty = every session's entries). The
+// clear — "halt", "backoff", "moves", or "quarantine"; SessionKey scopes
+// "backoff"/"moves" to one stable session identity (empty = every session's
+// entries), and Path scopes "quarantine" to one file or account home. The
 // grammar is deliberately narrow: a reset clears ONLY what the operator
 // names, so clearing a halt can never silently take the loop counters or a
 // held report with it.
 type HandoffResetRequest struct {
 	Record     string `json:"record"`
 	SessionKey string `json:"session_key,omitempty"`
+	Path       string `json:"path,omitempty"`
 }
 
 // HandoffResetResponse reports what the reset actually did. Changed is false
