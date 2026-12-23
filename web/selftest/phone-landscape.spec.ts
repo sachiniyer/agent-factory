@@ -20,7 +20,7 @@ test.afterAll(async ({ request }) => {
   if (id) expect((await (await request.post("/v1/KillSession", { data: { id } })).json()).error).toBeFalsy();
 });
 
-/** The focused terminal's share of the visible height, with the keyboard shut. */
+/** The focused terminal's share of the visible height. */
 function terminalShare(page: Page): Promise<number> {
   return page.locator(".af-pane-focused .xterm").evaluate((el) => el.getBoundingClientRect().height / visualViewport!.height);
 }
@@ -44,9 +44,15 @@ for (const c of cases) {
       await page.goto(`/#/session/${encodeURIComponent(id)}`);
       const app = page.locator(".af-app");
       await expect(page.locator(".af-pane-focused .xterm")).toBeVisible();
+      const keybar = page.locator(".af-terminal-keybar");
       if (c.phone) {
         await expect(app).toHaveClass(/af-session-first/);
         await expect(page.locator(".af-rail")).toBeHidden();
+        // The route focuses the terminal, which brings up the keybar meant to
+        // sit above a soft keyboard. The 85% rule is the keyboard-closed
+        // screen (style guide, phone layout), so release the terminal first.
+        await page.keyboard.press("Control+]");
+        await expect(keybar).toHaveCount(0);
         await expect.poll(() => terminalShare(page), { message: "the terminal is the screen" }).toBeGreaterThanOrEqual(0.85);
       } else {
         await expect(app).not.toHaveClass(/af-session-first/);
@@ -57,8 +63,11 @@ for (const c of cases) {
 
       // The keybar comes with the phone layout, and only with it.
       await page.locator(".af-pane-host .xterm").first().click();
-      await expect(page.locator(".af-terminal-keybar")).toHaveCount(c.phone ? 1 : 0);
-      if (c.phone) await expect(page.locator(".af-terminal-keybar")).toBeVisible();
+      await expect(keybar).toHaveCount(c.phone ? 1 : 0);
+      if (c.phone) {
+        await expect(keybar).toBeVisible();
+        console.log(`#6406 ${c.name}: terminal ${(await terminalShare(page) * 100).toFixed(1)}% with the keybar up`);
+      }
 
       // A soft keyboard must not flip the layout. Chrome and iOS Safari shrink
       // only the visual viewport, which no media query reads; a browser that
