@@ -512,6 +512,37 @@ button:disabled,
 .af-install__dismiss:hover {
   color: var(--af-ink);
 }
+.af-notify {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--af-space-1);
+}
+.af-notify__sep,
+.af-notify__status {
+  color: var(--af-ink-muted);
+  white-space: pre;
+}
+.af-notify__steps {
+  margin: var(--af-space-2) 0 0;
+  padding-left: var(--af-space-4);
+  color: var(--af-ink);
+  font-size: var(--af-type-body);
+  line-height: 1.5;
+}
+.af-notify__note,
+.af-notify__result {
+  margin-top: var(--af-space-2);
+  color: var(--af-ink-muted);
+}
+.af-notify__off {
+  margin-right: auto;
+}
+.af-modal-foot:has(.af-notify__off) {
+  flex-wrap: wrap;
+}
+.af-modal-foot:has(.af-notify__off) > button {
+  white-space: nowrap;
+}
 .af-body {
   flex: 1;
   display: flex;
@@ -2690,6 +2721,20 @@ body[data-project-color] [data-af-theme=dark] {
   .af-appbar-tools > .af-ghost {
     width: 100%;
     min-height: calc(var(--af-space-4) + var(--af-space-3) + var(--af-space-1));
+  }
+  .af-appbar-tools .af-notify {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr);
+    justify-items: start;
+    column-gap: var(--af-space-1);
+    text-align: left;
+  }
+  .af-appbar-tools .af-notify__sep {
+    display: none;
+  }
+  .af-appbar-tools .af-notify__status {
+    grid-column: 2;
+    white-space: normal;
   }
   .af-term-head {
     display: grid;

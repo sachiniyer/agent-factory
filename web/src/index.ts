@@ -14,7 +14,7 @@ import "./styles.css";
 import "./tokens.css";
 import "./recovery.css";
 import { appendMutationOutcome, type MutationOutcomeNotice } from "./recovery.js";
-import { parseRoute, parseProjectRoute, replaceRoute, restoreLoginRoute, stashLoginRoute, clearLoginRoute, sessionURL } from "./route.js";
+import { parseRoute, serializeRoute, parseProjectRoute, replaceRoute, restoreLoginRoute, stashLoginRoute, clearLoginRoute, sessionURL } from "./route.js";
 import { copyText } from "./clipboard.js";
 import {
   addTask,
@@ -108,6 +108,7 @@ import {
 import { setVoicePrivacyPrompt, voiceInput } from "./voice-input.js";
 import { confirmDeleteTabModal } from "./delete_tab_modal.js";
 import { InstallAffordance } from "./install.js";
+import { NotificationsControl, resetBadgeMemo, setBadge } from "./notifications.js";
 import { decideKey, type KeyboardFocus, type View } from "./nav.js";
 import { keysOverlay } from "./keys_overlay.js";
 import { shortcutRepeatGuard, tabCreateKey } from "./tab_create.js";
@@ -127,7 +128,7 @@ import { SplitView } from "./split.js";
 import { archiveKey, archiveFromSnapshot, archiveNeedsFirstPage, emptyArchive } from "./archive.js";
 import { settleLookup } from "./route_lookup.js";
 import { reconcileWindow } from "./archive_window.js";
-import { canHandoff, canProposal, isArchived, operatorKind, type OperatorKind } from "./status.js";
+import { canHandoff, canProposal, hasAttention, isArchived, operatorKind, type OperatorKind } from "./status.js";
 import { isRenameableTab, tabDisplayLabel } from "./tablabel.js";
 import { PendingRestores, type RestoreEvidence } from "./pending_restores.js";
 import { CreateSelectionIntent, OptimisticSessions } from "./optimistic.js";
@@ -371,6 +372,36 @@ let accountLogin: AccountLoginController | null = null;
 // the app is installable; see install.ts.
 const installAffordance = new InstallAffordance();
 
+// Phone notifications and the app-icon badge (#8796), built once for the same
+// reason. The badge is the count of sessions that need the user over every
+// project, written whenever the sessions change and again when the page comes
+// back into view: a push can only raise it, so a request answered elsewhere is
+// corrected here.
+const notificationsControl = new NotificationsControl({
+  token: () => token,
+  open: (m) => openModal(m, true),
+  close: () => closeModal(),
+});
+store.subscribe((state) => {
+  if (state.phase === "app") setBadge(state.sessions.filter(hasAttention).length);
+});
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState !== "visible") return;
+  resetBadgeMemo();
+  const state = store.get();
+  if (state.phase === "app") setBadge(state.sessions.filter(hasAttention).length);
+  void notificationsControl.refresh();
+});
+// The service worker asks an open app to show a session rather than opening a
+// second window (sw.js notificationclick).
+navigator.serviceWorker?.addEventListener("message", (event: MessageEvent) => {
+  const data = event.data as { type?: string; session?: string } | null;
+  if (data?.type === "af-open-session" && typeof data.session === "string" && data.session) {
+    const hash = serializeRoute({ session: data.session });
+    if (location.hash !== hash) location.hash = hash;
+  }
+});
+
 // Overlays lay out against the visible area above a soft keyboard, not the layout
 // viewport the keyboard does not shrink (#6431).
 trackViewportInsets(document.documentElement);
@@ -471,7 +502,7 @@ function rerender(): void {
     return;
   }
   if (!shell) {
-    shell = new AppShell(actions, termHost, modalHost, installAffordance.el);
+    shell = new AppShell(actions, termHost, modalHost, installAffordance.el, notificationsControl.el);
     root.replaceChildren(shell.el);
   }
   // Unrelated event paints must not overwrite a hashchange queued by the browser.

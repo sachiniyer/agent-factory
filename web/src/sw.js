@@ -214,3 +214,58 @@ self.addEventListener("fetch", (event) => {
   }
   event.respondWith(networkFirst(event, request));
 });
+
+// ---------------------------------------------------------------------------
+// Notifications (#8796). Two handlers, and neither is a fetch handler: they
+// change nothing above, and /v1 is still never handled. The daemon encrypts
+// each push for this device; the browser decrypts it before `push` fires.
+
+/** The same-origin path that opens one session (route.ts serializeRoute), built
+ *  here from the id the push carries: the push never supplies a URL. */
+function sessionPath(session) {
+  return session ? `/#/session/${encodeURIComponent(session)}` : "/";
+}
+
+self.addEventListener("push", (event) => {
+  let data = {};
+  try {
+    data = event.data ? event.data.json() : {};
+  } catch {
+    data = {};
+  }
+  const str = (v) => (typeof v === "string" ? v : "");
+  const session = str(data.session);
+  const title = str(data.title) || "Agent Factory";
+  const badge = Number.isInteger(data.badge) && data.badge >= 0 ? data.badge : null;
+  const shown = self.registration.showNotification(title, {
+    body: str(data.body),
+    // One notification per session: a newer one replaces it rather than
+    // stacking, and several sessions share one.
+    tag: data.test ? "af-test" : session ? `af-session-${session}` : "af-sessions",
+    icon: "/icons/icon-192.png",
+    data: { session },
+  });
+  const work = [shown];
+  // Every push shows a notification (userVisibleOnly), so the count can only
+  // go up from here; the open app corrects it.
+  if (badge !== null && "setAppBadge" in navigator) {
+    work.push(badge > 0 ? navigator.setAppBadge(badge) : navigator.clearAppBadge());
+  }
+  event.waitUntil(Promise.allSettled(work));
+});
+
+self.addEventListener("notificationclick", (event) => {
+  event.notification.close();
+  const session = typeof event.notification.data?.session === "string" ? event.notification.data.session : "";
+  event.waitUntil((async () => {
+    // An app already open is focused and shown the session, not opened twice.
+    const windows = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
+    const open = windows.find((c) => new URL(c.url).origin === self.location.origin);
+    if (open) {
+      await open.focus();
+      if (session) open.postMessage({ type: "af-open-session", session });
+      return;
+    }
+    await self.clients.openWindow(new URL(sessionPath(session), self.registration.scope).href);
+  })());
+});

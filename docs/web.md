@@ -525,6 +525,56 @@ static shell, using the network first, so an unreachable daemon can show the
 app's connection-error screen. It does not cache API requests, event streams,
 terminal streams, or previews. Installing is optional.
 
+### Notifications on your phone
+
+A device can be notified when a session starts to need you: an attention
+request or an open `af ask` question, the same rows the app marks. The
+notification's title is the session's title and its text is the reason or the
+question; tapping it opens that session (or the app, when several arrived
+together). The app's icon shows how many sessions need you, over all projects.
+It works with the app closed, and the phone does not need to be on your
+tailnet to receive one, only to open the session.
+
+Turn it on per device: **Notifications** in the app bar (under **⋯** on a
+phone), then **Turn on**, and allow notifications when the browser asks. The
+same dialog sends a test notification and turns them off. Nothing is sent
+anywhere until a device turns them on. Each request is announced once; a
+request already open when you turn notifications on is not.
+
+The button shows one of these states:
+
+| State | What it means |
+|---|---|
+| **Off** | Available; turn it on from the dialog. |
+| **On** | This device is notified. |
+| **Blocked** | You denied permission. Allow notifications for the site in the browser's settings. |
+| **Needs the home screen** | An iPhone or iPad browser tab; see below. |
+| **Not available** | The browser has no web push, or the page is not on HTTPS or localhost. |
+
+#### On iPhone and iPad
+
+iOS 16.4 or later delivers notifications only to a web app added to the home
+screen and opened from there, over HTTPS:
+
+1. Open Agent Factory in the browser over HTTPS.
+2. Tap **Share**, then **Add to Home Screen**.
+3. Open Agent Factory from the home screen, then turn notifications on there.
+
+Whether another iOS browser's **Add to Home Screen** gives a full web app
+depends on the browser; the button reads **Needs the home screen** until it
+does.
+
+#### Why the count can be one too high
+
+Every push must show a notification, so a request answered somewhere else
+cannot lower the icon's count on its own. The count is corrected when you open
+the app or bring it back into view, and with the next notification.
+
+The daemon sends through the browser's push service (Apple, Google or
+Mozilla), encrypted for your device: the service sees neither the title nor
+the text. See [Web notifications](http-api.md#web-notifications) for what is
+sent, when, and how the daemon keeps it safe.
+
 ### Web tabs
 
 The preview toolbar's **Reload** refreshes the frame; **Open** opens its target
