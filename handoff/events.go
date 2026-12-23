@@ -31,6 +31,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/sachiniyer/agent-factory/config"
+	aflog "github.com/sachiniyer/agent-factory/log"
 )
 
 // EventFilePrefix names the day-rotated files under <af-home>/instances/.
@@ -44,6 +45,10 @@ const eventRetentionDays = 7
 // past the cap — never a silent drop — so the caller's edge stays uncommitted
 // and the row retries instead of vanishing.
 const eventDayMaxBytes = 4 << 20
+
+// eventIgnoredMaxBytes is how much of a day's file ignored rows may fill
+// (#6776): past it they are skipped, not held, so a decision always has room.
+const eventIgnoredMaxBytes = 3 << 20
 
 // eventTailWindow bounds the backward scan for a newline when repairing a
 // crash-torn tail. A legit row is a few hundred bytes; a tail with no newline
@@ -149,7 +154,8 @@ func (l *EventLog) Append(rows []EventRow) error {
 	}
 	sort.Strings(files)
 	for _, file := range files {
-		var payload strings.Builder
+		// Decisions first, so a batch the budget cuts keeps them.
+		var decisions, ignored strings.Builder
 		for _, row := range byDay[file] {
 			row.Title = sanitizeEventLabel(row.Title)
 			row.SessionKey = sanitizeEventLabel(row.SessionKey)
@@ -157,8 +163,12 @@ func (l *EventLog) Append(rows []EventRow) error {
 			if err != nil {
 				return fmt.Errorf("encode %s row: %w", file, err)
 			}
-			payload.Write(raw)
-			payload.WriteByte('\n')
+			out := &decisions
+			if row.Kind == EventIgnored {
+				out = &ignored
+			}
+			out.Write(raw)
+			out.WriteByte('\n')
 		}
 		if err := config.WithFileLockTimeout(file, config.RepoInstancesLockTimeout, func() error {
 			// A symlinked day file is never ours to write through (#6817
@@ -170,11 +180,24 @@ func (l *EventLog) Append(rows []EventRow) error {
 			if statErr == nil && before.Mode()&os.ModeSymlink != 0 {
 				return fmt.Errorf("refusing to append through symlink %s", file)
 			}
-			if statErr == nil && before.Size() >= eventDayMaxBytes {
+			var size int64
+			if statErr == nil {
+				size = before.Size()
+			}
+			if size >= eventDayMaxBytes && decisions.Len() > 0 {
 				// An error, not a silent drop (#6817 round-2 review): the
-				// caller's edge must stay uncommitted so the suppressed row
-				// re-announces on a later tick instead of vanishing.
+				// caller holds the decision and retries it.
 				return fmt.Errorf("event file %s at %d-byte day cap: row held for retry", file, eventDayMaxBytes)
+			}
+			payload := decisions.String()
+			// Ignored rows fill only their own budget, whole lines only.
+			for _, line := range strings.SplitAfter(ignored.String(), "\n") {
+				if line != "" && size+int64(len(payload)+len(line)) <= eventIgnoredMaxBytes {
+					payload += line
+				}
+			}
+			if payload == "" {
+				return nil
 			}
 			f, err := os.OpenFile(file, os.O_RDWR|os.O_CREATE|os.O_APPEND|syscall.O_NOFOLLOW, 0o600)
 			if err != nil {
@@ -201,7 +224,7 @@ func (l *EventLog) Append(rows []EventRow) error {
 				f.Close()
 				return rerr
 			}
-			_, werr := f.WriteString(payload.String())
+			_, werr := f.WriteString(payload)
 			cerr := f.Close()
 			if werr != nil {
 				return werr
@@ -211,7 +234,32 @@ func (l *EventLog) Append(rows []EventRow) error {
 			return fmt.Errorf("append %s: %w", file, err)
 		}
 	}
-	return l.prune()
+	// The rows are durable by now: a failed prune is a warning, never a
+	// refusal that would make the caller write them again (#8752 review).
+	if err := l.prune(); err != nil {
+		aflog.WarningLog.Printf("shadow decision log: prune old day files: %v", err)
+	}
+	return nil
+}
+
+// RowsOn reads back the rows of day's file, skipping any line that does not
+// decode (a torn tail). A missing file is no rows.
+func (l *EventLog) RowsOn(day time.Time) ([]EventRow, error) {
+	raw, err := os.ReadFile(l.eventDayFile(day))
+	if os.IsNotExist(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var rows []EventRow
+	for _, line := range bytes.Split(raw, []byte("\n")) {
+		var row EventRow
+		if len(line) > 0 && json.Unmarshal(line, &row) == nil {
+			rows = append(rows, row)
+		}
+	}
+	return rows, nil
 }
 
 // prune removes event files older than the retention window. It runs inside

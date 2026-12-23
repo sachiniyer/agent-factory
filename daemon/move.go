@@ -21,7 +21,7 @@ import (
 const BackendMoveHandoffMethod = "HandoffSessionBackend"
 
 // moveBackendTargets maps a --backend value to the row's backend type.
-var moveBackendTargets = map[string]string{"hook": "remote"}
+var moveBackendTargets = map[string]string{"hook": "remote", "local": "local"}
 
 // HandoffSessionBackend serves BackendMoveHandoffMethod.
 func (s *controlServer) HandoffSessionBackend(req HandoffSessionRequest, resp *HandoffSessionResponse) error {
@@ -64,6 +64,14 @@ func (m *Manager) MoveSessionBackend(req HandoffSessionRequest) (HandoffSessionR
 	case strings.TrimSpace(req.To) != "" || strings.TrimSpace(req.Account) != "":
 		return HandoffSessionResponse{}, fmt.Errorf("--backend cannot be combined with --to or --account: a handoff changes one thing at a time")
 	}
+	return m.runBackendMove(req, target, false)
+}
+
+// runBackendMove moves the session to target ("hook" or "local") under its
+// locks, through move.Run over the steps that face that way. A move back to
+// local (#8656 PR 5a) is not reachable from a client until its conversation
+// can come back too (PR 6); discardIgnored is its --discard-ignored.
+func (m *Manager) runBackendMove(req HandoffSessionRequest, target string, discardIgnored bool) (HandoffSessionResponse, error) {
 	instance, repoID, title, _, _, err := m.resolveActionSession(req.ID, req.Title, req.RepoID)
 	if err != nil {
 		return HandoffSessionResponse{}, err
@@ -90,7 +98,8 @@ func (m *Manager) MoveSessionBackend(req HandoffSessionRequest) (HandoffSessionR
 		opLock.Unlock()
 		return HandoffSessionResponse{}, fmt.Errorf("session %q is no longer available to move", title)
 	}
-	if err := m.moveAdmission(instance, key, moveBackendTargets[target]); err != nil {
+	admitted, err := m.moveAdmission(instance, key, moveBackendTargets[target], discardIgnored)
+	if err != nil {
 		opLock.Unlock()
 		return HandoffSessionResponse{}, err
 	}
@@ -104,27 +113,43 @@ func (m *Manager) MoveSessionBackend(req HandoffSessionRequest) (HandoffSessionR
 	defer m.moves.end(key)
 	defer opLock.Unlock()
 
+	from := instance.ToInstanceData().BackendType
+	var steps move.Steps
 	st := &hookMoveSteps{m: m, repoID: repoID, key: key, source: instance, brief: req.Brief}
+	steps = st
+	if target == "local" {
+		back := newToLocalSteps(m, repoID, key, instance, req.Brief, admitted, discardIgnored)
+		steps, st = back, back.hookMoveSteps
+	}
 	ms := move.Session{ID: instance.ID, Title: title, Branch: instance.GetBranch(), Worktree: instance.GetWorktreePath(), Account: instance.Account}
 	tmp, err := moveTempDir(instance.ID)
 	if err != nil {
 		return HandoffSessionResponse{}, err
 	}
 	st.tmp = tmp
-	outcome, runErr := move.Run(context.Background(), st, ms, move.Host{Name: "hook sandbox"}, move.Options{TempDir: tmp})
+	host := "hook sandbox" // v1.0.388's wording in "start agent on …"
+	if target == "local" {
+		host = "local"
+	}
+	outcome, runErr := move.Run(context.Background(), steps, ms, move.Host{Name: host}, move.Options{TempDir: tmp})
 	_ = os.RemoveAll(tmp) // the bundle is the snapshot's; recovery needs only the record
+	if outcome != move.Held {
+		// A move back fetched into private refs; a held move keeps them for its
+		// recovery, which removes them when it settles.
+		_ = move.RemoveLeftovers(instance.Path, instance.ID, "")
+	}
 	agent := instance.CurrentAgentName()
 	resp := HandoffSessionResponse{
-		From: agent, To: agent, FromBackend: "local", ToBackend: target,
+		From: agent, To: agent, FromBackend: backendName(from), ToBackend: target,
 		Conversation: st.conversation(),
 	}
 	switch outcome {
 	case move.Moved:
 		resp.Workspace, resp.LeftBehind, resp.HeadSHA = st.workspace, st.leftBehind, st.headSHA
-		if derr := m.deliverMoveBrief(st); derr != nil {
+		if derr := deliverMoveBrief(m, st); derr != nil {
 			runErr = errors.Join(runErr, derr)
 		}
-		m.info().Printf("move: session %q moved local → %s (local worktree left at %s)", title, target, st.leftBehind)
+		m.info().Printf("move: session %q moved %s → %s (left behind: %s)", title, backendName(from), target, st.leftBehind)
 		if runErr != nil {
 			return resp, &mutationCommittedError{err: runErr}
 		}
@@ -147,7 +172,8 @@ func (m *Manager) MoveSessionBackend(req HandoffSessionRequest) (HandoffSessionR
 
 // moveAdmission reports every refusal that applies, together, before anything
 // changes — so nobody fixes them one at a time.
-func (m *Manager) moveAdmission(instance *session.Instance, key, toType string) error {
+func (m *Manager) moveAdmission(instance *session.Instance, key, toType string, discardIgnored bool) (session.WorkspaceFacts, error) {
+	var facts session.WorkspaceFacts
 	var refusals []string
 	add := func(err error) {
 		if err != nil {
@@ -155,9 +181,17 @@ func (m *Manager) moveAdmission(instance *session.Instance, key, toType string) 
 		}
 	}
 	from := instance.ToInstanceData().BackendType
-	if from == toType {
-		add(fmt.Errorf("it already runs on a hook sandbox"))
-	} else if from != "local" && from != "" {
+	toLocal := toType == "local"
+	where := "a hook sandbox" // v1.0.388's wording
+	if toLocal {
+		where = "local"
+	}
+	switch {
+	case backendName(from) == backendName(toType):
+		add(fmt.Errorf("it already runs on %s", where))
+	case toLocal && from != "remote":
+		add(fmt.Errorf("it runs on the %s backend, and only a hook sandbox session can move back to local", backendName(from)))
+	case !toLocal && from != "local" && from != "":
 		add(fmt.Errorf("it runs on the %s backend, and only a local session can move to a hook sandbox", from))
 	}
 	add(instance.ValidateRuntimeAction(session.RuntimeActionHandoff))
@@ -183,21 +217,48 @@ func (m *Manager) moveAdmission(instance *session.Instance, key, toType string) 
 		add(fmt.Errorf("it is being killed"))
 	}
 	add(session.HookMoveRefusal(instance.Path))
-	if account := strings.TrimSpace(instance.Account); account != "" {
+	if account := strings.TrimSpace(instance.Account); account != "" && !toLocal {
 		add(session.MoveAccountRefusal(instance.Path, account))
 	}
 	if tabs := moveBlockingTabs(instance); len(tabs) > 0 {
 		add(fmt.Errorf("tab(s) %s run in or point at this machine — close them first", strings.Join(tabs, ", ")))
 	}
-	if from == "local" || from == "" {
+	if toLocal && from == "remote" {
+		var err error
+		if facts, err = instance.RemoteMoveFacts(); err != nil {
+			add(err)
+		} else {
+			add(session.MoveBackRefusal(facts, discardIgnored, nil))
+		}
+		// The conversation must be able to come back (#8656 PR 6): its agent one
+		// af carries, and the sandbox's agent on the conversation recorded for
+		// this row — asked now, before anything is stopped.
+		if err := session.MoveBackConversationRefusal(instance); err != nil {
+			add(err)
+		} else if _, _, err := instance.RemoteMoveConversation(instance.AgentConversation().ID, "", true); err != nil {
+			// With no conversation recorded, the sandbox must confirm it holds none.
+			add(fmt.Errorf("its conversation cannot be carried back: %w", err))
+		}
+	} else if from == "local" || from == "" {
 		ctx, cancel := context.WithTimeout(context.Background(), moveAdmissionTimeout)
 		add(move.CheckMovable(ctx, instance.GetWorktreePath(), instance.GetBranch()))
 		cancel()
 	}
 	if len(refusals) == 0 {
-		return nil
+		return facts, nil
 	}
-	return fmt.Errorf("session %q cannot move to a hook sandbox: %s", instance.Title, strings.Join(refusals, "; "))
+	return facts, fmt.Errorf("session %q cannot move to %s: %s", instance.Title, where, strings.Join(refusals, "; "))
+}
+
+// backendName is the --backend spelling of a row's backend type.
+func backendName(backendType string) string {
+	if backendType == "remote" {
+		return "hook"
+	}
+	if backendType == "" {
+		return "local"
+	}
+	return backendType
 }
 
 // moveBlockingTabs names the tabs a move cannot carry: anything with a process
@@ -217,10 +278,12 @@ func moveBlockingTabs(instance *session.Instance) []string {
 	return names
 }
 
-// deliverMoveBrief delivers the brief the committed move recorded as the
+// deliverMoveBrief (a var for tests) delivers the brief the committed move recorded as the
 // session's pending mission, through the handoff's own delivery: the fence it
 // settles, and ResumePendingHandoffs if the daemon dies before it lands.
-func (m *Manager) deliverMoveBrief(st *hookMoveSteps) error {
+var deliverMoveBrief = (*Manager).deliverMoveBriefNow
+
+func (m *Manager) deliverMoveBriefNow(st *hookMoveSteps) error {
 	dst := st.current()
 	if dst.PendingHandoffMission() == "" {
 		return nil

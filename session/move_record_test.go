@@ -27,6 +27,7 @@ func fullMoveRecord(p move.Phase) *MoveRecord {
 		Program:      "claude",
 		Conversation: &AgentConversationData{Agent: "claude", ID: "conv-1"},
 		Held:         true,
+		Branch:       &MoveBranchTip{Name: "feat", Before: "abc", Set: "def"},
 	}
 }
 
@@ -75,8 +76,11 @@ func TestMoveRecordRecoveryHoldsWhatItCannotAct(t *testing.T) {
 	}{
 		"no source worktree": {move.PhaseStarting, func(r *MoveRecord) { r.Source.Worktree = nil }, "cannot be restored where it was"},
 		"no source branch":   {move.PhaseStopping, func(r *MoveRecord) { r.Source.Worktree.BranchName = "" }, "cannot be restored where it was"},
-		"no cleanup identity": {move.PhaseProvisioning, func(r *MoveRecord) {
-			r.Destination.RuntimeCleanup = nil
+		"no cleanup identity": {move.PhaseStarting, func(r *MoveRecord) {
+			r.Destination.RuntimeCleanup, r.Branch = nil, nil
+		}, "destination cannot be reaped"},
+		"a branch tip but no worktree": {move.PhaseProvisioning.Back(), func(r *MoveRecord) {
+			r.Source, r.Destination = r.Destination, MoveEndpoint{BackendType: "local"}
 		}, "destination cannot be reaped"},
 		"unknown backend":   {move.PhaseStarting, func(r *MoveRecord) { r.Source.BackendType = "" }, "no known backend"},
 		"release no source": {move.PhaseCommitted, func(r *MoveRecord) { r.Source.Worktree = nil }, "cannot be released"},
@@ -98,6 +102,25 @@ func TestMoveRecordRecoveryHoldsWhatItCannotAct(t *testing.T) {
 	require.Equal(t, move.ActionReapThenResume, a)
 }
 
+// #8656: a move refused after its provisioning phase was recorded but before the
+// destination's identity was has made nothing, in either direction: the source
+// resumes, and is never held with its agent stopped.
+func TestMoveRecordResumesWhenNothingWasMade(t *testing.T) {
+	out := fullMoveRecord(move.PhaseProvisioning)
+	out.Destination.RuntimeCleanup, out.Branch = nil, nil
+	back := fullMoveRecord(move.PhaseProvisioning.Back())
+	back.Source, back.Destination, back.Branch = back.Destination, MoveEndpoint{BackendType: "local"}, nil
+	for name, r := range map[string]*MoveRecord{"to a sandbox": out, "back to local": back} {
+		a, err := r.Recovery()
+		require.NoError(t, err, name)
+		require.Equal(t, move.ActionResumeSource, a, name)
+	}
+	back.Source.RuntimeCleanup = nil
+	a, err := back.Recovery()
+	require.Equal(t, move.ActionHold, a, "a source that cannot be restored still holds")
+	require.ErrorContains(t, err, "cannot be restored where it was")
+}
+
 // moveRecordClientFields is the decision, per field of the move record, on
 // whether clients may see it (#8656). Everything else stays in storage: a field
 // added to MoveRecord or MoveEndpoint fails TestMoveRecordForClients until it is
@@ -114,6 +137,7 @@ var moveRecordClientFields = map[string]bool{
 	"MoveEndpoint.RuntimeCleanup": false,
 	"MoveEndpoint.TmuxName":       false,
 	"MoveRecord.Held":             true,
+	"MoveRecord.Branch":           false,
 }
 
 // #8656 (Codex on 0ff0b16a): every client projection — the snapshot and events

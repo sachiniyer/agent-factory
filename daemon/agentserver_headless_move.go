@@ -3,6 +3,7 @@ package daemon
 import (
 	"context"
 	"fmt"
+	"os"
 
 	"github.com/sachiniyer/agent-factory/internal/runtimetoken"
 	"github.com/sachiniyer/agent-factory/session"
@@ -41,5 +42,31 @@ func (hs *headlessServer) MoveStop(_ struct{}, resp *agentOKResponse) error {
 		return err
 	}
 	resp.OK = true
+	return nil
+}
+
+// MoveConversation locates this workspace's conversation for a move back to
+// local and, unless metadata only, archives it for one fetch from
+// /v1/agent/move-conversation-archive (#8656 PR 6). The archive is staged in
+// the session dir, so it goes with the sandbox.
+func (hs *headlessServer) MoveConversation(req session.MoveConversationRequest, resp *session.MoveConversationResponse) error {
+	if hs.inst == nil {
+		return fmt.Errorf("this agent-server has no workspace")
+	}
+	dir, err := runtimetoken.SessionDir()
+	if err != nil {
+		return err
+	}
+	stage := ""
+	if !req.MetadataOnly {
+		if stage, err = os.MkdirTemp(dir, "move-carry-"); err != nil {
+			return err
+		}
+	}
+	r, err := hs.inst.TakeMoveConversation(&hs.moveConvs, req.ID, stage, req.MetadataOnly)
+	if err != nil {
+		return err
+	}
+	*resp = r
 	return nil
 }

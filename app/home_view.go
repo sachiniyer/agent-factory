@@ -236,7 +236,10 @@ func (m *home) View() string {
 		// that. Advertising `s` for a row that would no-op is a real problem, but
 		// a PROJECTION one — those rows should not be in the store — and
 		// re-prioritizing this message would paper over it in the wrong layer.
-		case m.store.NumInstances() > 0:
+		//
+		// The row the create form is naming is not a session until submit
+		// (#8757), so it does not turn the first run into "No panes".
+		case m.store.NumInstances() > m.namingRows():
 			cols = append(cols, ui.EmptyWorkspace(m.lastLayout.Workspace))
 		case m.repoRoot == "" && m.projects.Degraded():
 			cols = append(cols, ui.RecoveryScreen(m.lastLayout.Workspace, "Cannot load projects", "The project registry is unavailable.", "Check the project registry.", true))

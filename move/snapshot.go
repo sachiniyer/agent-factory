@@ -34,6 +34,13 @@ func SnapshotRef(sessionKey string) string {
 	return "refs/af-move/" + sessionKey + "/snapshot"
 }
 
+// FetchedHeadRef is where a move back to local fetches the sandbox's branch
+// before it may move the local one (#8656): private and per session, like
+// SnapshotRef, and removed with it by RemoveLeftovers.
+func FetchedHeadRef(sessionKey string) string {
+	return "refs/af-move/" + sessionKey + "/head"
+}
+
 const snapshotMessage = "af: move snapshot (uncommitted + untracked work)"
 
 // Snapshot is a self-contained, transferable copy of a worktree: the branch
@@ -64,6 +71,25 @@ func (s *Snapshot) Cleanup() {
 	if s != nil && s.BundlePath != "" {
 		_ = os.Remove(s.BundlePath)
 	}
+}
+
+// VerifyLocal makes worktree — a checkout of the snapshot's branch at Head, on
+// this machine — hold the snapshot's working tree with nothing staged, and
+// proves it: OverlayCommand and VerifyCommand in Go. It returns the tree.
+func (s *Snapshot) VerifyLocal(ctx context.Context, worktree string) (string, error) {
+	if s.Dirty {
+		if _, err := git(ctx, worktree, nil, "read-tree", "-u", "--reset", s.Commit); err != nil {
+			return "", err
+		}
+		if _, err := git(ctx, worktree, nil, "reset", "-q"); err != nil {
+			return "", err
+		}
+	}
+	tree, err := workingTree(ctx, worktree)
+	if err != nil {
+		return "", err
+	}
+	return tree, s.CheckTree(tree)
 }
 
 // OverlayCommand is the shell snippet that, run inside the seeded sandbox
@@ -191,9 +217,11 @@ func CheckMovable(ctx context.Context, worktree, branch string) error {
 func RemoveLeftovers(repo, sessionKey, dir string) error {
 	var errs []error
 	if repo != "" && validSessionKey(sessionKey) {
-		if _, err := Git(repo, "update-ref", "-d", SnapshotRef(sessionKey)); err != nil {
-			if _, verr := Git(repo, "rev-parse", "--verify", "--quiet", SnapshotRef(sessionKey)); verr == nil {
-				errs = append(errs, err)
+		for _, ref := range []string{SnapshotRef(sessionKey), FetchedHeadRef(sessionKey)} {
+			if _, err := Git(repo, "update-ref", "-d", ref); err != nil {
+				if _, verr := Git(repo, "rev-parse", "--verify", "--quiet", ref); verr == nil {
+					errs = append(errs, err)
+				}
 			}
 		}
 	}
@@ -206,7 +234,7 @@ func RemoveLeftovers(repo, sessionKey, dir string) error {
 // workingTree hashes the worktree's whole working tree — tracked, uncommitted
 // and untracked, ignored files excluded — through a throwaway index, leaving the
 // real index and the worktree untouched. It is the snapshot's tree, and the
-// source recheck's (sourceUnchanged), so the two can never disagree on what
+// source recheck's (SourceUnchanged), so the two can never disagree on what
 // "unchanged" means.
 func workingTree(ctx context.Context, worktree string) (string, error) {
 	gitDir, err := git(ctx, worktree, nil, "rev-parse", "--git-dir")

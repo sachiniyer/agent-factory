@@ -29,6 +29,9 @@ type MoveRecord struct {
 	Program string `json:"program,omitempty"`
 	// Conversation is the source agent's conversation, resumed on a rollback.
 	Conversation *AgentConversationData `json:"conversation,omitempty"`
+	// Branch is the local branch a move back to local set (#8656), so a
+	// rollback restores it — only while it still points where the move set it.
+	Branch *MoveBranchTip `json:"branch,omitempty"`
 	// Held marks a rollback that could not confirm the destination gone: no
 	// agent runs, and the daemon retries the reap at its next start. Clients
 	// see it; the reason is in the daemon log and the caller's error.
@@ -49,6 +52,15 @@ type MoveEndpoint struct {
 	RuntimeCleanup *RuntimeCleanupData `json:"runtime_cleanup,omitempty"`
 }
 
+// SetPhase records p, under the move-back name when the destination is local
+// (move.Phase.Back), so an af that predates the move back holds the record.
+func (r *MoveRecord) SetPhase(p move.Phase) {
+	if r.Destination.BackendType == "local" {
+		p = p.Back()
+	}
+	r.Phase = p
+}
+
 // identified reports why e cannot be acted on — restored as a source or reaped
 // as a destination — or nil when it can.
 func (e MoveEndpoint) identified() error {
@@ -67,6 +79,16 @@ func (e MoveEndpoint) identified() error {
 	return nil
 }
 
+// nothingMade reports a move that stopped before its destination: Provision
+// records what identifies the destination before it makes anything, so a
+// provisioning record with no identity at all has nothing to reap. A move
+// refused there (a local branch that diverged, say) resumes its source.
+func (r *MoveRecord) nothingMade() bool {
+	d := r.Destination
+	return r.Phase.Base() == move.PhaseProvisioning && (d.BackendType == "local" || isSandboxBackendType(d.BackendType)) &&
+		d.Worktree == nil && d.RuntimeCleanup == nil && d.TmuxName == "" && r.Branch == nil
+}
+
 // Recovery is the action a restarted daemon takes for the move, checked against
 // what the record holds. Every check runs before any effect: a rollback whose
 // source cannot be restored is held before the destination is reaped, since the
@@ -80,6 +102,9 @@ func (r *MoveRecord) Recovery() (move.Action, error) {
 	case move.ActionResumeSource, move.ActionReapThenResume:
 		if err := r.Source.identified(); err != nil {
 			return move.ActionHold, fmt.Errorf("the session cannot be restored where it was: %w", err)
+		}
+		if a == move.ActionReapThenResume && r.nothingMade() {
+			return move.ActionResumeSource, nil
 		}
 		if a == move.ActionReapThenResume {
 			if err := r.Destination.identified(); err != nil {
@@ -109,6 +134,14 @@ func (r *MoveRecord) ForClients() *MoveRecord {
 	}
 }
 
+// MoveBranchTip is a local branch a move set: its tip before (empty when the
+// move created it) and the tip the move set.
+type MoveBranchTip struct {
+	Name   string `json:"name"`
+	Before string `json:"before,omitempty"`
+	Set    string `json:"set"`
+}
+
 func cloneMoveEndpoint(e MoveEndpoint) MoveEndpoint {
 	if e.Worktree != nil {
 		w := *e.Worktree
@@ -136,6 +169,10 @@ func cloneMoveRecord(r *MoveRecord) *MoveRecord {
 	if r.Conversation != nil {
 		v := *r.Conversation
 		c.Conversation = &v
+	}
+	if r.Branch != nil {
+		v := *r.Branch
+		c.Branch = &v
 	}
 	return &c
 }
