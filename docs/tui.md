@@ -42,6 +42,10 @@ produced.
 - **Agent tab.** A snapshot of the selected agent's terminal, updated as it
   works — so you can follow progress across several agents without attaching to
   any of them. Toggle it with `s` (open) and `x` (hide).
+- **Tab rows.** An expanded session lists its tabs under it. The tab a pane
+  shows ends in ` · open`, and a terminal tab that has exited ends in ` · dead`.
+  On a narrow sidebar these shorten to ` *` and ` ○` so the tab's name still
+  fits.
 
 <figure markdown>
 ![The TUI showing a selected session and its Agent pane](assets/tui/pane-dark.png)
