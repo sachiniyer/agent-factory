@@ -68,10 +68,18 @@ type watchDeps struct {
 // unreachableDetail reports a confirmed outage (#8672), which stops both forms
 // of the watch: no answer can come until the agent-server answers again, and
 // its last-known status cannot be confirmed. A blip the daemon has not
-// confirmed keeps waiting.
+// confirmed keeps waiting, and so does one beside a confirmation older than its
+// own Since: that mark outlived a plain clear of an earlier flag (it is kept
+// for the end-of-outage mail), and ConfirmUnreachable moves it once this flag
+// is confirmed. A Lost, Dead or Archived row reports that verdict instead: it
+// is af's own finding, not a stale observation.
 func unreachableDetail(d session.InstanceData) (string, bool) {
 	u := d.Unreachable
-	if u == nil || d.UnreachableConfirmedAt.IsZero() {
+	if u == nil || d.UnreachableConfirmedAt.IsZero() || d.UnreachableConfirmedAt.Before(u.Since) {
+		return "", false
+	}
+	switch d.Liveness {
+	case session.LiveLost, session.LiveDead, session.LiveArchived:
 		return "", false
 	}
 	return fmt.Sprintf("its agent-server has not answered since %s (%s); its last-known status, %s, cannot be confirmed",
@@ -278,9 +286,10 @@ Idle does not mean the work is complete.
 Polls the daemon's snapshot (the same read path as 'af sessions get') every
 --interval (default 2s). Exits non-zero if the session reaches a terminal state
 it can't leave on its own (lost, dead, or archived), if it disappears (killed),
-if af has confirmed it unreachable (its unreachable_confirmed_at is set: its
-agent-server stopped answering past the daemon's retries, so it cannot report
-idle until it answers again), or if --timeout elapses first (default 30m). A session that is still working, a
+if af has confirmed it unreachable (it carries unreachable.since and an
+unreachable_confirmed_at no earlier than that: its agent-server stopped
+answering past the daemon's retries, so it cannot report idle until it answers
+again; a lost, dead or archived row reports that state instead), or if --timeout elapses first (default 30m). A session that is still working, a
 usage-limit block that auto-resumes, or a create/archive/restore in progress all
 keep the watch waiting.
 

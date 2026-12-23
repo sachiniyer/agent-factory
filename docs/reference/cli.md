@@ -4012,9 +4012,10 @@ Idle does not mean the work is complete.
 Polls the daemon's snapshot (the same read path as 'af sessions get') every
 --interval (default 2s). Exits non-zero if the session reaches a terminal state
 it can't leave on its own (lost, dead, or archived), if it disappears (killed),
-if af has confirmed it unreachable (its unreachable_confirmed_at is set: its
-agent-server stopped answering past the daemon's retries, so it cannot report
-idle until it answers again), or if --timeout elapses first (default 30m). A session that is still working, a
+if af has confirmed it unreachable (it carries unreachable.since and an
+unreachable_confirmed_at no earlier than that: its agent-server stopped
+answering past the daemon's retries, so it cannot report idle until it answers
+again; a lost, dead or archived row reports that state instead), or if --timeout elapses first (default 30m). A session that is still working, a
 usage-limit block that auto-resumes, or a create/archive/restore in progress all
 keep the watch waiting.
 

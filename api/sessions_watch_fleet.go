@@ -112,8 +112,9 @@ func classifyWatchStop(d session.InstanceData) (watchStopReason, string) {
 	if d.UserKilled {
 		return watchStopKilled, "killed; its teardown may still be running"
 	}
-	// A confirmed outage outranks every other axis, as in the single-title form:
-	// whatever the row last showed cannot be confirmed while it goes unanswered.
+	// A confirmed outage outranks every other axis but kill intent and af's own
+	// Lost/Dead/Archived verdicts (see unreachableDetail), as in the single-title
+	// form: whatever the row last showed cannot be confirmed while unanswered.
 	if detail, ok := unreachableDetail(d); ok {
 		return watchStopUnreachable, detail
 	}
