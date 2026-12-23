@@ -118,11 +118,11 @@ func TestArchiveCleanupPass_BacklogRestartContinuesWithoutRepeats(t *testing.T) 
 
 	st, err := loadArchiveCleanupState()
 	require.NoError(t, err)
-	assert.Len(t, st.Done, 499)
-	assert.Empty(t, st.Failed, "an attempt cut off by shutdown is handed back")
-	assert.Contains(t, st.Done, ids[0], "oldest archive first")
-	assert.Contains(t, st.Done, ids[498])
-	assert.NotContains(t, st.Done, ids[499], "the interrupted run is not done")
+	assert.Len(t, cleanupDone(st), 499)
+	assert.Empty(t, cleanupAttempts(st), "an attempt cut off by shutdown is handed back")
+	assert.Contains(t, cleanupDone(st), ids[0], "oldest archive first")
+	assert.Contains(t, cleanupDone(st), ids[498])
+	assert.NotContains(t, st.Sessions, ids[499], "the interrupted run is not done")
 
 	// A new daemon on the same AF home, with the same rows.
 	restarted := archiveCleanupTestManagerSameHome(t, manager)
@@ -144,7 +144,7 @@ func TestArchiveCleanupPass_BacklogRestartContinuesWithoutRepeats(t *testing.T) 
 	}
 	st, err = loadArchiveCleanupState()
 	require.NoError(t, err)
-	assert.Len(t, st.Done, len(ids))
+	assert.Len(t, cleanupDone(st), len(ids))
 
 	// A further pass runs nothing.
 	before := len(runs)
@@ -183,8 +183,8 @@ func TestArchiveCleanupPass_RetriesThenGivesUp(t *testing.T) {
 	}
 	st, err := loadArchiveCleanupState()
 	require.NoError(t, err)
-	assert.Equal(t, archiveCleanupMaxAttempts, st.Failed[ids[0]])
-	assert.Empty(t, st.Done)
+	assert.Equal(t, archiveCleanupMaxAttempts, st.Sessions[ids[0]].Attempts)
+	assert.Empty(t, cleanupDone(st))
 	out := warnings.String()
 	assert.Contains(t, out, "giving up on session")
 	assert.Contains(t, out, ids[0])
@@ -196,9 +196,8 @@ func TestArchiveCleanupPass_RetriesThenGivesUp(t *testing.T) {
 	manager.runArchiveCleanupPass(context.Background())
 	st, err = loadArchiveCleanupState()
 	require.NoError(t, err)
-	assert.Len(t, st.Done, 1)
-	assert.Contains(t, st.Done, ids[0])
-	assert.Empty(t, st.Failed)
+	assert.Equal(t, []string{ids[0]}, cleanupDone(st))
+	assert.Empty(t, cleanupAttempts(st))
 }
 
 // TestArchiveCleanupCommandEnvironment pins what the command receives.
@@ -232,7 +231,7 @@ func TestArchiveCleanupLoop_DoesNotBlockArchiveOrShutdown(t *testing.T) {
 
 	require.Eventually(t, func() bool {
 		st, err := loadArchiveCleanupState()
-		return err == nil && len(st.Failed) == 1
+		return err == nil && len(cleanupAttempts(st)) == 1
 	}, 10*time.Second, 10*time.Millisecond, "the first command never started")
 
 	require.True(t, manager.mu.TryLock(), "a running cleanup command must not hold the manager lock")
@@ -264,19 +263,77 @@ func TestArchiveCleanupLoop_DoesNotBlockArchiveOrShutdown(t *testing.T) {
 	assert.Less(t, time.Since(start), 10*time.Second)
 	st, err := loadArchiveCleanupState()
 	require.NoError(t, err)
-	assert.Empty(t, st.Failed, "the attempt shutdown interrupted is handed back")
-	assert.Empty(t, st.Done)
+	assert.Empty(t, st.Sessions, "the attempt shutdown interrupted is handed back")
 }
 
-// TestArchiveCleanupFinished_IsPerArchive: a finished run covers the archive it
-// ran for. A session restored and archived again has a new archive time, so it
-// is due again; the same archive is not.
-func TestArchiveCleanupFinished_IsPerArchive(t *testing.T) {
+// cleanupDone lists the sessions whose current archive the command finished.
+func cleanupDone(st archiveCleanupState) []string {
+	var ids []string
+	for id, e := range st.Sessions {
+		if e.Done {
+			ids = append(ids, id)
+		}
+	}
+	return ids
+}
+
+// cleanupAttempts maps each unfinished session to its failed-attempt count.
+func cleanupAttempts(st archiveCleanupState) map[string]int {
+	out := map[string]int{}
+	for id, e := range st.Sessions {
+		if !e.Done {
+			out[id] = e.Attempts
+		}
+	}
+	return out
+}
+
+// TestArchiveCleanupState_IsPerArchive is the independent review's first P3: a
+// record covers the archive it judged. A session restored and archived again
+// has a new archive time, so neither a finished run nor spent attempts carry
+// over to the new archive.
+func TestArchiveCleanupState_IsPerArchive(t *testing.T) {
 	first := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	data := session.InstanceData{ID: "s", ArchivedAt: first}
-	st := archiveCleanupState{Done: map[string]string{"s": archiveCleanupStamp(data)}}
-	assert.True(t, archiveCleanupFinished(st, data))
+	st := archiveCleanupState{Sessions: map[string]archiveCleanupEntry{"s": {Archive: archiveCleanupStamp(data), Done: true}}}
+	assert.False(t, st.pending(data))
+	st.Sessions["s"] = archiveCleanupEntry{Archive: archiveCleanupStamp(data), Attempts: archiveCleanupMaxAttempts}
+	assert.False(t, st.pending(data))
+
 	data.ArchivedAt = first.Add(48 * time.Hour)
-	assert.False(t, archiveCleanupFinished(st, data))
-	assert.False(t, archiveCleanupFinished(archiveCleanupState{}, data))
+	assert.True(t, st.pending(data), "a new archive of the same session is owed a run")
+	assert.Zero(t, st.entry(data).Attempts)
+}
+
+// TestArchiveCleanupPass_DropsRecordsOfPrunedAndRestoredRows: the state holds
+// only what is still owed or judged the current archive — an entry whose row
+// was pruned, restored or archived again is dropped, so the file stops growing
+// with every cleaned session.
+func TestArchiveCleanupPass_DropsRecordsOfPrunedAndRestoredRows(t *testing.T) {
+	manager, repoID, _ := archiveCleanupTestManager(t, "true")
+	ids := seedArchivedRows(t, manager, repoID, 3)
+	stubArchiveCleanupRun(t, func(context.Context, string, session.InstanceData, []string) error { return nil })
+	manager.runArchiveCleanupPass(context.Background())
+	st, err := loadArchiveCleanupState()
+	require.NoError(t, err)
+	require.Len(t, cleanupDone(st), 3)
+
+	replace := func(id string, mutate func(*session.InstanceData)) {
+		manager.mu.Lock()
+		defer manager.mu.Unlock()
+		key := daemonInstanceKey(repoID, id)
+		data := manager.instances[key].ToInstanceData()
+		mutate(&data)
+		inst, err := session.FromInstanceData(data)
+		require.NoError(t, err)
+		manager.instances[key] = inst
+	}
+	replace(ids[0], func(d *session.InstanceData) { d.PrunedAt = time.Now() })
+	replace(ids[1], func(d *session.InstanceData) {
+		d.Liveness, d.Status, d.ArchivedAt = session.LiveReady, session.Ready, time.Time{}
+	})
+	manager.runArchiveCleanupPass(context.Background())
+	st, err = loadArchiveCleanupState()
+	require.NoError(t, err)
+	assert.Equal(t, []string{ids[2]}, cleanupDone(st), "only the untouched archive keeps its record")
 }

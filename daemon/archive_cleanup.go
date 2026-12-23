@@ -51,11 +51,30 @@ func archiveCleanupStamp(data session.InstanceData) string {
 	return session.ArchiveTimeFor(data).UTC().Format(time.RFC3339Nano)
 }
 
-// archiveCleanupFinished reports whether the command already finished for this
-// archive of the session.
-func archiveCleanupFinished(st archiveCleanupState, data session.InstanceData) bool {
-	stamp, ok := st.Done[data.ID]
-	return ok && stamp == archiveCleanupStamp(data)
+// entry returns the record for this archive of the session. A record left by
+// an earlier archive of the same session (restored, then archived again) does
+// not carry over: the new archive starts with no attempts and is not done.
+func (st *archiveCleanupState) entry(data session.InstanceData) archiveCleanupEntry {
+	stamp := archiveCleanupStamp(data)
+	if e, ok := st.Sessions[data.ID]; ok && e.Archive == stamp {
+		return e
+	}
+	return archiveCleanupEntry{Archive: stamp}
+}
+
+// pending reports whether the command still owes this archive a run.
+func (st *archiveCleanupState) pending(data session.InstanceData) bool {
+	e := st.entry(data)
+	return !e.Done && e.Attempts < archiveCleanupMaxAttempts
+}
+
+// set records e, dropping an entry that holds nothing.
+func (st *archiveCleanupState) set(id string, e archiveCleanupEntry) {
+	if !e.Done && e.Attempts == 0 {
+		delete(st.Sessions, id)
+		return
+	}
+	st.Sessions[id] = e
 }
 
 // archiveCleanupBeforeClaim is a test seam fired between the pass's snapshot and
@@ -67,16 +86,24 @@ var archiveCleanupBeforeClaim func(id string)
 var archiveCleanupRun = runArchiveCleanupCommand
 
 // archiveCleanupState is the durable record that keeps a restart from
-// repeating finished runs or resetting the retry budget. Failed counts belong
-// to Command: a changed command starts every failed session afresh. An attempt
-// is counted before the command starts, so a run cut off by a crash still
-// counts; one cut off by an orderly shutdown is handed back. Done maps a
-// session id to the archive time of the archive the command finished, so a
-// session restored and archived again is due again.
+// repeating finished runs or resetting the retry budget. It holds one entry per
+// session the command has run for, for the archive it judged; an entry is
+// dropped once its row is pruned, restored or gone, so the file stays the size
+// of the work still owed or recently finished. Attempts belong to Command: a
+// changed command starts every unfinished archive afresh. An attempt is counted
+// before the command starts, so a run cut off by a crash still counts; one cut
+// off by an orderly shutdown is handed back.
 type archiveCleanupState struct {
-	Command string            `json:"command"`
-	Done    map[string]string `json:"done,omitempty"`
-	Failed  map[string]int    `json:"failed,omitempty"`
+	Command  string                         `json:"command"`
+	Sessions map[string]archiveCleanupEntry `json:"sessions,omitempty"`
+}
+
+// archiveCleanupEntry is one session's record: Archive is the archive time it
+// was made for (archiveCleanupStamp).
+type archiveCleanupEntry struct {
+	Archive  string `json:"archive"`
+	Attempts int    `json:"attempts,omitempty"`
+	Done     bool   `json:"done,omitempty"`
 }
 
 func archiveCleanupStatePath() (string, error) {
@@ -189,14 +216,15 @@ func (m *Manager) runArchiveCleanupPass(ctx context.Context) {
 		log.WarningLog.Printf("archive cleanup: not running: cannot read its state: %v", err)
 		return
 	}
+	if st.Sessions == nil {
+		st.Sessions = map[string]archiveCleanupEntry{}
+	}
 	if st.Command != command {
-		st.Command, st.Failed = command, nil
-	}
-	if st.Failed == nil {
-		st.Failed = map[string]int{}
-	}
-	if st.Done == nil {
-		st.Done = map[string]string{}
+		st.Command = command
+		for id, e := range st.Sessions {
+			e.Attempts = 0
+			st.set(id, e)
+		}
 	}
 
 	m.mu.Lock()
@@ -209,21 +237,23 @@ func (m *Manager) runArchiveCleanupPass(ctx context.Context) {
 	for _, inst := range instances {
 		data := inst.ToInstanceData()
 		known[data.ID] = true
-		if archiveCleanupDue(data, after, now) && !archiveCleanupFinished(st, data) && st.Failed[data.ID] < archiveCleanupMaxAttempts {
+		if _, ok := st.Sessions[data.ID]; ok &&
+			(data.Liveness != session.LiveArchived || !data.PrunedAt.IsZero() ||
+				st.Sessions[data.ID].Archive != archiveCleanupStamp(data)) {
+			// Pruned, restored, or archived again: the record judged an archive
+			// that is gone, and is never consulted again.
+			delete(st.Sessions, data.ID)
+		}
+		if archiveCleanupDue(data, after, now) && st.pending(data) {
 			due = append(due, data)
 		}
 	}
 	// Forget sessions that no longer exist — but only when every repo loaded,
 	// or an unreadable repo's finished sessions would run again once it loads.
 	if complete {
-		for id := range st.Done {
+		for id := range st.Sessions {
 			if !known[id] {
-				delete(st.Done, id)
-			}
-		}
-		for id := range st.Failed {
-			if !known[id] {
-				delete(st.Failed, id)
+				delete(st.Sessions, id)
 			}
 		}
 	}
@@ -258,12 +288,13 @@ func (m *Manager) runArchiveCleanupPass(ctx context.Context) {
 		if !ok {
 			continue
 		}
-		if archiveCleanupFinished(st, data) {
+		if !st.pending(data) {
 			m.releaseArchiveCleanup(key)
 			continue
 		}
-		st.Failed[data.ID]++
-		attempt := st.Failed[data.ID]
+		e := st.entry(data)
+		e.Attempts++
+		st.set(data.ID, e)
 		if err := saveArchiveCleanupState(st); err != nil {
 			m.releaseArchiveCleanup(key)
 			log.WarningLog.Printf("archive cleanup: stopping: cannot record an attempt: %v", err)
@@ -274,22 +305,20 @@ func (m *Manager) runArchiveCleanupPass(ctx context.Context) {
 		switch {
 		case runErr != nil && ctx.Err() != nil:
 			// An orderly shutdown interrupted it: hand the attempt back.
-			st.Failed[data.ID]--
-			if st.Failed[data.ID] == 0 {
-				delete(st.Failed, data.ID)
-			}
+			e.Attempts--
+			st.set(data.ID, e)
 			_ = saveArchiveCleanupState(st)
 			return
 		case runErr == nil:
-			delete(st.Failed, data.ID)
-			st.Done[data.ID] = archiveCleanupStamp(data)
+			st.set(data.ID, archiveCleanupEntry{Archive: e.Archive, Done: true})
 			log.InfoLog.Printf("archive cleanup: ran for session %q (%s)", data.Title, data.ID)
-		case attempt >= archiveCleanupMaxAttempts:
-			log.WarningLog.Printf("archive cleanup: giving up on session %q (%s) after %d attempts; its archive at %s is left as it is: %v",
-				data.Title, data.ID, attempt, data.Worktree.WorktreePath, runErr)
+		case e.Attempts >= archiveCleanupMaxAttempts:
+			log.WarningLog.Printf("archive cleanup: giving up on session %q (%s) after %d attempts; its archive at %s is left as it is "+
+				"(while the command runs, only af sessions prune may act on this session — other af lifecycle commands on it are refused): %v",
+				data.Title, data.ID, e.Attempts, data.Worktree.WorktreePath, runErr)
 		default:
 			log.WarningLog.Printf("archive cleanup: attempt %d of %d for session %q (%s) failed, retrying at a later check: %v",
-				attempt, archiveCleanupMaxAttempts, data.Title, data.ID, runErr)
+				e.Attempts, archiveCleanupMaxAttempts, data.Title, data.ID, runErr)
 		}
 		if err := saveArchiveCleanupState(st); err != nil {
 			log.WarningLog.Printf("archive cleanup: stopping: cannot record a result: %v", err)
