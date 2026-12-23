@@ -52,7 +52,9 @@ step() {
 # row it spans, rail included (#5297), so no tab row shows while it is up.
 # shellcheck disable=SC2317
 _expect_tab_delete_consent() {
-    local AF_DRIVER_TIMEOUT=1 AF_DRIVER_POLL=0.02
+    # 2s, not 1: _af_now counts whole seconds, so a 1s budget can expire
+    # between the two agreeing frames _af_wait_tab_deleted needs.
+    local AF_DRIVER_TIMEOUT=2 AF_DRIVER_POLL=0.02
     (
         local tabs=3 dialog=0 confirms=0 escapes=0 show_dialog=1 y_closes=1 output torn
         af_ensure_nav() { :; }
