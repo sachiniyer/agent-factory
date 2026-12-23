@@ -123,12 +123,6 @@ func TestListBackends_UnansweredReprobeIsUnknownNotUnavailable(t *testing.T) {
 	t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
 	repo := setupControlRepo(t)
 	writeRepoBackendConfig(t, repo, map[string]any{"backend": "local"})
-	// Move the git dir out so .git is a file: config never remembers such a
-	// root (#6976), so the re-read below still asks git, and a resolution is
-	// still the same 2 calls.
-	if out, err := exec.Command("git", "-C", repo, "init", "--quiet", "--separate-git-dir", filepath.Join(t.TempDir(), "gitdir")).CombinedOutput(); err != nil {
-		t.Fatalf("separate the git dir: %v: %s", err, out)
-	}
 
 	// Let the daemon's own resolve (2 git calls for a simple repo) pass through
 	// to real git, and kill every git invocation thereafter. The killed calls

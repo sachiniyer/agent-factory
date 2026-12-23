@@ -183,10 +183,7 @@ func slowCheckoutProbeRepo(t *testing.T) string {
 	globalAiderHome(t)
 	repo := filepath.Join(t.TempDir(), "repo")
 	require.NoError(t, os.MkdirAll(repo, 0o755))
-	// A separate git dir leaves .git a file, so config never remembers this
-	// root (#6976) and every resolution keeps asking git — the probe this
-	// fixture slows has to run for the read to time out.
-	initCmd := exec.Command("git", "init", "--quiet", "--separate-git-dir", filepath.Join(t.TempDir(), "gitdir"))
+	initCmd := exec.Command("git", "init", "--quiet")
 	initCmd.Dir = repo
 	initCmd.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL=/dev/null")
 	out, err := initCmd.CombinedOutput()

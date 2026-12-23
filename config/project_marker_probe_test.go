@@ -152,12 +152,10 @@ func TestResolveProjectBindingContextBoundsAWedgedIdentityReCheck(t *testing.T) 
 	reapShimChildren(t, pidFile)
 	countFile := filepath.Join(t.TempDir(), "toplevel.count")
 	installFakeGit(t, fmt.Sprintf(`#!/bin/sh
-# Pass every probe through to the real git except a pure
-# 'rev-parse --show-toplevel' (no --git-common-dir), the context-carrying
-# toplevel inside resolveMainRepoRootContext. The identity re-check inside
-# RepoFromPathContext asks the same question of the same root and is answered
-# from the first probe's remembered resolution (#6976), so the first probe is
-# the one to wedge; a remembered root has no second git to bound.
+# Pass every probe through to the real git except the SECOND pure
+# 'rev-parse --show-toplevel' (no --git-common-dir): occurrence 1 is the
+# context-carrying toplevel inside resolveMainRepoRootContext, occurrence 2 is
+# the identity re-check's identical toplevel inside RepoFromPathContext.
 has_toplevel=0
 has_common=0
 for a in "$@"; do
@@ -168,7 +166,7 @@ if [ "$has_toplevel" = 1 ] && [ "$has_common" = 0 ]; then
   n=$(cat '%s' 2>/dev/null || echo 0)
   n=$((n + 1))
   echo "$n" > '%s'
-  if [ "$n" -ge 1 ]; then
+  if [ "$n" -ge 2 ]; then
     sleep 30 &
     echo $! >> '%s'
     wait

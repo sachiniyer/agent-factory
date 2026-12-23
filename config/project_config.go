@@ -611,10 +611,16 @@ func observeWorkspaceGitEntry(root string) *workspaceGitEntryObservation {
 }
 
 func checkoutIDProbeAttempt(ctx, parent context.Context, root string) (string, bool, error) {
-	commonDir, err := checkoutCommonDir(ctx, root)
+	cmd := exec.CommandContext(ctx, "git", "-C", root, "rev-parse", "--git-common-dir")
+	// This probe runs under registeredProjectProbeTimeout inside the caller's
+	// own budget, so its drain allowance is derived from that deadline rather
+	// than from the unbounded default (#3503).
+	cmd.WaitDelay = repoProbeWaitDelay(ctx)
+	out, err := cmd.Output()
 	if err != nil {
 		return "", false, checkoutMarkerProbeFailure(ctx, root, err)
 	}
+	commonDir := trimGitOutputLine(out)
 	if commonDir == "" || strings.Contains(commonDir, "\n") {
 		return "", false, nil
 	}
@@ -636,31 +642,6 @@ func checkoutIDProbeAttempt(ctx, parent context.Context, root string) (string, b
 	// it dead and leaving the next probe to wait on the same read anyway
 	// (#6746).
 	return awaitCheckoutMarkerRead(parent, root, flight)
-}
-
-// checkoutCommonDir is `git rev-parse --git-common-dir` for root, answered
-// without git for a remembered main working tree, whose common dir is its own
-// .git (isCachedMainRepoRoot, #6976).
-func checkoutCommonDir(ctx context.Context, root string) (string, error) {
-	if filepath.IsAbs(root) {
-		hit, err := isCachedMainRepoRoot(ctx, root)
-		if err != nil {
-			return "", err
-		}
-		if hit {
-			return filepath.Join(filepath.Clean(root), ".git"), nil
-		}
-	}
-	cmd := exec.CommandContext(ctx, "git", "-C", root, "rev-parse", "--git-common-dir")
-	// This probe runs under registeredProjectProbeTimeout inside the caller's
-	// own budget, so its drain allowance is derived from that deadline rather
-	// than from the unbounded default (#3503).
-	cmd.WaitDelay = repoProbeWaitDelay(ctx)
-	out, err := cmd.Output()
-	if err != nil {
-		return "", err
-	}
-	return trimGitOutputLine(out), nil
 }
 
 // awaitCheckoutMarkerRead waits on one parked marker read under waitCtx. The
