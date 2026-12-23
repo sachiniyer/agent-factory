@@ -43,6 +43,9 @@ func TestMain(m *testing.M) {
 	// developer's real server.
 	restoreTmux := testguard.SandboxTmux()
 	log.Initialize(false)
+	// #8656: the hand-off picker asks the backend catalog for a local row; a
+	// test that wants the move row stubs it, the rest get no hook.
+	handoffMoveCatalog = func(string) bool { return false }
 
 	// Run all tests
 	exitCode := m.Run()

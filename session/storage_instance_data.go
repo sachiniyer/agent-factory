@@ -114,6 +114,14 @@ type InstanceData struct {
 	// renders the daemon's decision instead of re-deriving the rule. Scrubbed before
 	// disk persistence like LifecycleAction/CanKill.
 	CanHandoff bool `json:"can_handoff,omitempty"`
+	// MoveTo is the projection-only move back this session admits now (#8656):
+	// "local" for a hook sandbox row the move-back gate admits on its own
+	// cleanup record, in a runtime state that admits a handoff; else empty. It
+	// is never "hook": a local row's move to a hook sandbox is the backend
+	// catalog's answer (BackendOption.MoveTarget), asked when a dialog opens.
+	// The move's own admission (and CheckSessionMove) still decides. Derived
+	// from memory only, and scrubbed before disk persistence like CanHandoff.
+	MoveTo string `json:"move_to,omitempty"`
 	// CurrentAgent is the agent enum this session is treated AS
 	// (session.CurrentAgentName). Projection-only, carried so a client's handoff
 	// picker can exclude the running agent exactly as the daemon's same-agent guard
