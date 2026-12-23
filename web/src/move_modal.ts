@@ -105,7 +105,6 @@ export function tooManyIgnoredText(sessionTitle: string, count: number): string 
     + `To see them all: ${command} --dry-run. To move back once you have copied out what you need, deleting the rest: ${command} --discard-ignored.`;
 }
 
-/** A move back's account of what it does, files outside the repository included. */
 /** Whether the dialog keeps its paragraph on how the move works. Not when
  *  nothing will move from the dialog — refused, or left to the command: the
  *  paragraph describes a move that will not happen, and on a phone it pushes
@@ -114,6 +113,7 @@ export function moveDetailShown(decision: ReturnType<typeof moveDecision>): bool
   return decision === "discard" || decision === "move";
 }
 
+/** A move back's account of what it does, files outside the repository included. */
 export const MOVE_BACK_DETAIL = "It takes a few minutes. af stops the idle agent in the sandbox, brings its work and conversation here and verifies them, then starts the agent in a local worktree on the same branch and deletes the sandbox. Files outside the repository in the sandbox (its home directory, /tmp) do not move and are deleted with it. A failure leaves the session in the sandbox.";
 
 export function moveModal(
