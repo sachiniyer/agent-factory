@@ -1,6 +1,7 @@
 package config
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -161,21 +162,40 @@ func TestRepoInstancesFileCache_NoteWriteMakesTheReadBackAHit(t *testing.T) {
 	require.Len(t, decoded, 1)
 }
 
-// Only the exact bytes this writer produced skip the whole-file proof: a file
-// rewritten since — here corrupted — is proved afresh and refused.
+// Only the exact bytes this writer last produced skip the whole-file proof
+// (#6976). Anything else — a torn write, a hand edit, valid or not — is proved
+// afresh: a file that fails is refused and left as it was, and a valid edit is
+// spliced like any other file, keeping what the hand put there.
 func TestUpdateRepoInstanceRows_ForeignRewriteIsProvedAgain(t *testing.T) {
-	t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
-	saveRows(t, "foreign", rowsFixture(2))
 	replace := func([]InstanceRowKey) (map[int]json.RawMessage, error) {
 		return map[int]json.RawMessage{0: json.RawMessage(`{"id":"id-0","title":"row-0","status":4}`)}, nil
 	}
-	w := replaceRows(t, "foreign", replace)
-	require.NotNil(t, w.Data)
+	for name, mangle := range map[string]func([]byte) []byte{
+		"torn":                func(b []byte) []byte { return b[:len(b)/2] },
+		"hand-edited, broken": func(b []byte) []byte { c := append([]byte(nil), b...); c[len(c)-1] = ','; return c },
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
+			saveRows(t, "foreign", rowsFixture(2))
+			w := replaceRows(t, "foreign", replace)
+			require.NotNil(t, w.Data)
 
-	corrupt := append([]byte(nil), w.Data...)
-	corrupt[len(corrupt)-1] = ','
-	require.NoError(t, os.WriteFile(mustRepoPath(t, "foreign"), corrupt, 0o644))
-	_, err := UpdateRepoInstanceRows("foreign", replace)
-	require.Error(t, err, "a file this writer did not produce is validated before it is spliced")
-	require.Equal(t, corrupt, repoFileBytes(t, "foreign"), "and left as it was")
+			bad := mangle(w.Data)
+			require.NoError(t, os.WriteFile(mustRepoPath(t, "foreign"), bad, 0o644))
+			_, err := UpdateRepoInstanceRows("foreign", replace)
+			require.Error(t, err, "a file this writer did not produce is validated before it is spliced")
+			require.Equal(t, bad, repoFileBytes(t, "foreign"), "and left as it was")
+		})
+	}
+
+	t.Run("hand-edited, valid", func(t *testing.T) {
+		t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
+		saveRows(t, "foreign", rowsFixture(2))
+		w := replaceRows(t, "foreign", replace)
+		edited := bytes.Replace(w.Data, []byte(`"title": "row-1"`), []byte(`"title": "row-1", "note": "by hand"`), 1)
+		require.NotEqual(t, w.Data, edited)
+		require.NoError(t, os.WriteFile(mustRepoPath(t, "foreign"), edited, 0o644))
+		replaceRows(t, "foreign", replace)
+		require.Contains(t, string(repoFileBytes(t, "foreign")), `"note": "by hand"`)
+	})
 }
