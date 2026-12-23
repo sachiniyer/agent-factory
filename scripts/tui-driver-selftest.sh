@@ -194,9 +194,9 @@ _expect_pane_heredoc_runs() {
 # _expect_close_tab_over_pending_consent — the live half of #8636. With a stray
 # `w` pending, the consent dialog blanks the rail rows it spans, and the old
 # af_close_tab counted its baseline there and false-failed a deletion that
-# happened. At the default 100x30 the dialog spans the rows where this late
-# fixture draws the session's tabs; both premises are checked, not assumed (a
-# smaller window scrolls the tab rows out of the rail instead).
+# happened. At the default 100x30 the dialog spans the rows where the fixture
+# draws cycle's tabs; both premises are checked, not assumed (a smaller window
+# scrolls the tab rows out of the rail instead).
 # Precondition: the selected session has a deletable tab.
 # shellcheck disable=SC2317
 _expect_close_tab_over_pending_consent() {
@@ -2879,9 +2879,10 @@ step "a pane opened on a finished one-shot tab shows its output and the dead mar
 step "a dead shell tab reads dead everywhere and Enter refuses with the respawn hint (#7944)" _expect_dead_shell_tab_renders
 
 # --- #8636: af_close_tab with a delete-tab consent already pending ---
-step "consent: create a two-tab instance"                   af_new_instance consent
-step "consent: select it"                                   af_select consent
-step "consent: add a shell tab (t)"                         af_new_tab
+# On 'cycle', with a throwaway tab the step deletes again: a new session would
+# add a rail row and push a later step's tab rows under the rail's ▼ N more.
+step "consent: select cycle"                                af_select cycle
+step "consent: add a throwaway tab to cycle (t)"            af_new_tab
 step "af_close_tab over a pending consent deletes the tab (#8636)" _expect_close_tab_over_pending_consent
 
 # --- #7485 regression: the rail ellipsizes a title past its cell ---
