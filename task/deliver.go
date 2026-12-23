@@ -90,7 +90,7 @@ func DeliverHint(value string) string {
 	case DeliverPrompt:
 		return "types the prompt into the target session"
 	}
-	return "af mail when the target runs claude or codex, otherwise typed into it"
+	return "mailed when the target runs claude or codex, otherwise typed into it"
 }
 
 // validateDeliver is ValidateTrigger's delivery-mode rule.

@@ -55,7 +55,8 @@ export interface AddTaskInput {
    *  directly via buildTask. */
   targetSessionRaw?: string;
   onComplete?: string;
-  /** "" (prompt, the default) or "mail" — how a run reaches the target. */
+  /** "" (the default, resolved per run), "mail" or "prompt" — how a run
+   *  reaches the target. */
   deliver?: string;
   /** The watch-task concurrency cap, already parsed to the stored int: 0 for
    *  unlimited, and 0 when the submitted shape cannot carry one (#4180). */
@@ -127,9 +128,13 @@ export function buildTask(input: AddTaskInput): TaskData {
 /** The consequence line beside the delivery picker — the twin of
  *  task.DeliverHint. */
 export function deliverHint(value: string): string {
-  return value === "mail"
-    ? "Stores the prompt as af mail; the session is told to run af mail check once it is idle."
-    : "Types the prompt into the target session.";
+  switch (value) {
+    case "mail":
+      return "Stores the prompt as af mail; the session is told to run af mail check once it is idle.";
+    case "prompt":
+      return "Types the prompt into the target session.";
+  }
+  return "Mailed when the target runs claude or codex, otherwise typed into it.";
 }
 
 /** Why a delivery choice cannot be saved, or null. Mail needs a session to
@@ -1323,8 +1328,9 @@ function taskFormModal(opts: {
   // visible for a seeded mail task so clearing the target is refused, not
   // silently reverted to typing.
   const deliverSelect = h("select", { class: "af-input" },
-    h("option", { value: "" }, "Type into the session"),
-    h("option", { value: "mail" }, "Send as af mail"));
+    h("option", { value: "" }, "Default"),
+    h("option", { value: "mail" }, "Send as af mail"),
+    h("option", { value: "prompt" }, "Type into the session"));
   deliverSelect.setAttribute("aria-label", "Delivery");
   const deliverHintEl = h("span", { class: "af-modal-hint", id: "af-task-deliver-hint" });
   deliverSelect.setAttribute("aria-describedby", deliverHintEl.id);
@@ -1502,7 +1508,7 @@ function taskFormModal(opts: {
     syncTriggerFields();
     promptArea.value = s.prompt ?? "";
     targetInput.value = s.target_session ?? "";
-    deliverSelect.value = s.deliver === "mail" ? "mail" : "";
+    deliverSelect.value = s.deliver === "mail" || s.deliver === "prompt" ? s.deliver : "";
     // 0/absent stores as unlimited and seeds an empty field — the same
     // empty-means-default convention the target field uses — so only a positive
     // cap is shown as a value.

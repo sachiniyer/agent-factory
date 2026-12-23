@@ -7101,7 +7101,7 @@ function isMutationOutcomeUncertain(e) {
   return isMutationCommittedError(e) || !(e instanceof ApiError) || !e.daemonRejected;
 }
 var CLIENT_VERSION_HEADER = "X-AF-Client-Version";
-var CLIENT_VERSION = "1800e788c208";
+var CLIENT_VERSION = "744fb869f32e";
 async function af(method, body, token2, signal) {
   const headers = {
     "Content-Type": "application/json",
@@ -18349,7 +18349,13 @@ function buildTask(input) {
   };
 }
 function deliverHint(value) {
-  return value === "mail" ? "Stores the prompt as af mail; the session is told to run af mail check once it is idle." : "Types the prompt into the target session.";
+  switch (value) {
+    case "mail":
+      return "Stores the prompt as af mail; the session is told to run af mail check once it is idle.";
+    case "prompt":
+      return "Types the prompt into the target session.";
+  }
+  return "Mailed when the target runs claude or codex, otherwise typed into it.";
 }
 function deliverRefusal(deliver, targetSession) {
   return deliver === "mail" && targetSession.trim() === "" ? "Mail delivery needs a target session." : null;
@@ -19122,8 +19128,9 @@ function taskFormModal(opts) {
   const deliverSelect = h(
     "select",
     { class: "af-input" },
-    h("option", { value: "" }, "Type into the session"),
-    h("option", { value: "mail" }, "Send as af mail")
+    h("option", { value: "" }, "Default"),
+    h("option", { value: "mail" }, "Send as af mail"),
+    h("option", { value: "prompt" }, "Type into the session")
   );
   deliverSelect.setAttribute("aria-label", "Delivery");
   const deliverHintEl = h("span", { class: "af-modal-hint", id: "af-task-deliver-hint" });
@@ -19260,7 +19267,7 @@ function taskFormModal(opts) {
     syncTriggerFields();
     promptArea.value = s.prompt ?? "";
     targetInput.value = s.target_session ?? "";
-    deliverSelect.value = s.deliver === "mail" ? "mail" : "";
+    deliverSelect.value = s.deliver === "mail" || s.deliver === "prompt" ? s.deliver : "";
     capInput.value = s.max_concurrent_runs ? String(s.max_concurrent_runs) : "";
     programSelect.value = s.program ?? "";
   }

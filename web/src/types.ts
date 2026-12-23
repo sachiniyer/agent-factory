@@ -476,8 +476,9 @@ export interface OnCompleteOption {
  */
 export interface TaskData {
   on_complete?: string;
-  /** How a run reaches target_session: absent/"prompt" types the prompt into
-   *  it; "mail" stores it as af mail from task:<id> (task/deliver.go). */
+  /** How a run reaches target_session: "prompt" types the prompt into it;
+   *  "mail" stores it as af mail from task:<id>; absent is the default — mail
+   *  when the target runs claude or codex, otherwise typed (task/deliver.go). */
   deliver?: string;
   /** Listed host (global `hosts`) the sessions this task creates are placed on;
    *  absent means the repo's backend decides (#5571 W6.3). */
@@ -559,7 +560,7 @@ export interface TaskData {
  */
 export interface TaskUpdate {
   on_complete?: string;
-  /** "prompt" or "mail"; absent leaves it alone. */
+  /** "prompt", "mail", or "" for the default; absent leaves it alone. */
   deliver?: string;
   /** "" clears the pick; absent leaves it alone. */
   host?: string;
