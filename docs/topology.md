@@ -190,7 +190,7 @@ is refused.
 | **The ssh connection to a host drops** | The daemon reconnects with no action from you. |
 | **The agent-server dies but the host is up** | Once the host shows the old process is gone, the daemon restarts it from its recorded launch and adopts the existing workspace, so uncommitted work stays. |
 | **A host is unreachable while the daemon runs** | The session can't be reached. af doesn't treat unreachable as dead, so it won't replace the workspace. It reconnects when the host answers. |
-| **A listed host is unreachable when the daemon starts** | The session stays Lost. Don't restore it yet: a restore now provisions a fresh workspace from `origin`, and anything not pushed is gone. Once the host answers, `af daemon restart` reattaches it. A hook session instead retries on its own, and wakes a paused machine with `resume_cmd`. |
+| **A listed host is unreachable when the daemon starts** | The session stays Lost. Once the host answers, `af sessions restore` reattaches it to its running agent-server; while the host is down, restore refuses and leaves the session as it is. Only `af sessions restore --force-reap` replaces the workspace with a fresh one from `origin`, discarding uncommitted files and unpushed commits. A hook session instead retries on its own, and wakes a paused machine with `resume_cmd`. |
 | **A hook machine is deleted** | Restore provisions a new one from the session's branch on `origin`. Only pushed work comes back. |
 | **The daemon box is lost** | Session records live only there, and a new daemon does not adopt workspaces left on hosts. Push work you care about. |
 
