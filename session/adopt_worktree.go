@@ -18,6 +18,10 @@ import (
 // its persisted handle. The workspace must be proven consistent BEFORE anything
 // is adopted onto it, on the same proof model as the rest of recovery: the
 // handle is derived exactly as at create, then
+//   - the worktree git registers where create placed this session's checkout
+//     has left the recorded branch (renamed, switched or detached by its agent)
+//     → adopted there on the branch it is on now, once git's own evidence
+//     proves it is this session's (BranchMovedWorktreeAt, #8514);
 //   - git has the recorded branch checked out in a worktree that is present
 //     → adopted at THAT path once git's registration and the directory's
 //     back-binding prove it is this session's own (VerifyLandedMove);
@@ -25,8 +29,9 @@ import (
 //     replacement) → rebuilt from the recorded branch, which RebuildFromExistingBranch
 //     never creates fresh, so a branch that is gone refuses instead of silently
 //     starting empty work;
-//   - anything else (present on another branch, an unreadable branch, a stat
-//     that cannot answer) → refused, because uncertainty keeps the work.
+//   - anything else (another worktree at that place, an unreadable branch or
+//     registration, a stat that cannot answer) → refused, because uncertainty
+//     keeps the work.
 func (i *Instance) adoptExistingWorktree() error {
 	i.mu.RLock()
 	hosted, have, inPlace := i.hostedRemotely, i.gitWorktree != nil, i.inPlace
@@ -63,18 +68,31 @@ func (i *Instance) adoptExistingWorktree() error {
 			return fmt.Errorf("cannot adopt the seeded workspace at %s: it is gone or unreadable — the seed belongs to the provisioner and is never rebuilt by af",
 				gw.GetWorktreePath())
 		}
-		i.mu.Lock()
-		i.setGitWorktreeLocked(gw)
-		if i.Branch != branch {
-			i.Branch = branch
-			i.touchLocked()
-		}
-		i.mu.Unlock()
+		i.bindAdoptedWorktree(gw, branch)
 		return nil
 	}
 	if !inPlace {
-		// The worktree is wherever git has the session's branch, not wherever
-		// placement would put a new one: the derivation avoids an occupied path.
+		// First by identity: the place create put this session's checkout, which
+		// the derivation above skips because it is occupied. An agent that renamed
+		// or switched the branch in its own checkout left it there (#8514).
+		home, moveErr := git.RestoreWorktreeBasePath(gw.GetRepoPath(), i.Title, branch)
+		if moveErr == nil {
+			var current string
+			var moved bool
+			if current, moved, moveErr = gw.BranchMovedWorktreeAt(home); moved {
+				if current == "" {
+					// Detached HEAD names no branch, so the work keeps the session's:
+					// it is the name an archive publishes HEAD under.
+					current = branch
+				}
+				if gw, err = git.NewGitWorktreeFromStorage(gw.GetRepoPath(), home, i.Title, current, "", false, false); err != nil {
+					return fmt.Errorf("cannot adopt the worktree at %s: %w", home, err)
+				}
+				i.bindAdoptedWorktree(gw, current)
+				return nil
+			}
+		}
+		// Then wherever git has the session's branch, which follows a move.
 		registered, listed, rerr := gw.RegisteredPathForBranch()
 		if rerr != nil {
 			return fmt.Errorf("cannot adopt the existing workspace: git could not list its worktrees: %w", rerr)
@@ -92,9 +110,13 @@ func (i *Instance) adoptExistingWorktree() error {
 			// "absent" for a workspace that is present elsewhere. Rebuilding on that
 			// would stop the surviving agent and start empty work. Refuse, and leave
 			// everything alone: the session needs attention, not a rebuild.
-			return fmt.Errorf("cannot adopt the existing workspace: git lists no worktree on branch %q, "+
-				"so whether this session's checkout is gone or merely on another branch is not established; "+
-				"leaving it untouched", branch)
+			if moveErr != nil {
+				return fmt.Errorf("cannot adopt the existing workspace: git lists no worktree on branch %q, "+
+					"and the checkout where it was placed is not proven to be this session's: %w; leaving it untouched", branch, moveErr)
+			}
+			return fmt.Errorf("cannot adopt the existing workspace: git lists no worktree on branch %q nor at %s, where it was placed, "+
+				"so whether this session's checkout is gone or was moved elsewhere is not established; "+
+				"leaving it untouched", branch, home)
 		}
 	}
 	switch gw.ProbeWorktreePresence() {
@@ -166,12 +188,17 @@ func (i *Instance) adoptExistingWorktree() error {
 	default:
 		return fmt.Errorf("cannot adopt the worktree at %s: whether it is present could not be established", gw.GetWorktreePath())
 	}
+	i.bindAdoptedWorktree(gw, branch)
+	return nil
+}
+
+// bindAdoptedWorktree installs the proven handle and records the branch it is on.
+func (i *Instance) bindAdoptedWorktree(gw *git.GitWorktree, branch string) {
 	i.mu.Lock()
+	defer i.mu.Unlock()
 	i.setGitWorktreeLocked(gw)
 	if i.Branch != branch {
 		i.Branch = branch
 		i.touchLocked()
 	}
-	i.mu.Unlock()
-	return nil
 }

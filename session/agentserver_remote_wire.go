@@ -32,6 +32,12 @@ type agentLifecycleReq struct {
 	Tabs []TabData `json:"tabs,omitempty"`
 }
 
+// agentProvisionResp answers a restore Provision with the branch the adopted
+// worktree is on (#8514). A server built before the field omits it.
+type agentProvisionResp struct {
+	Branch string `json:"branch,omitempty"`
+}
+
 // agentLaunchResp carries back the conversation the server launched or resumed.
 type agentLaunchResp struct {
 	Conversation *AgentConversationData `json:"conversation,omitempty"`
