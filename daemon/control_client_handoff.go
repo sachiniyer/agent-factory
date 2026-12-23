@@ -93,14 +93,11 @@ func HandoffSession(req HandoffSessionRequest) (HandoffSessionResponse, error) {
 		return HandoffSessionResponse{}, err
 	}
 	requestedAccount := strings.TrimSpace(req.Account)
-	// A committed outcome with no to_account echo is the off-box indeterminate
-	// swap (#5945): the daemon tried the requested account but could not
-	// establish the host's state, so it asserts neither account and reports its
-	// own accurate warning. Only a daemon that ignored the account field
-	// entirely (no committed outcome) is the older-daemon mismatch this check
-	// was written for, so gate on isMutationCommitted and let the daemon's
-	// warning stand alone otherwise.
-	if requestedAccount != "" && resp.ToAccount != requestedAccount && !isMutationCommitted(err) {
+	// A response that names no swap (To empty) is the daemon asserting nothing:
+	// the off-box indeterminate arm, whose host state is unknown, answers so
+	// with its own committed warning. The missing account echo is not an older
+	// daemon there, and saying so would contradict that warning (#8768).
+	if requestedAccount != "" && resp.To != "" && resp.ToAccount != requestedAccount {
 		mismatch := &rpcMutationCommittedError{err: fmt.Errorf("daemon did not honor the requested account %q (likely an older daemon — upgrade it); the runtime was already restarted, but the resulting credential identity is unknown because the source account label may have carried across agent namespaces", requestedAccount)}
 		return resp, errors.Join(err, mismatch)
 	}

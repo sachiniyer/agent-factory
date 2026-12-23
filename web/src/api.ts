@@ -797,16 +797,13 @@ export async function handoffSession(id: string, title: string, to: string, toke
     throw e;
   }
   const requestedAccount = account.trim();
-  // An absent to_account on a committed+warning outcome is the off-box
-  // indeterminate swap (#5945): the daemon tried the requested account but
-  // could not establish the host's state, so it asserts neither account and
-  // reports its own accurate warning. Only a daemon that ignored the account
-  // field entirely (no warning, no committed code) is the older-daemon
-  // mismatch this check was written for — gate on both so the indeterminate
-  // shape falls through to the warning branch below.
-  if (requestedAccount && result.to_account !== requestedAccount && !result.warning && result.code !== MUTATION_COMMITTED_ERROR_CODE) {
+  // A response that names no swap (`to` empty) is the daemon asserting nothing:
+  // the off-box indeterminate arm, whose host state is unknown, answers so with
+  // its own committed warning. The missing account echo is not an older daemon
+  // there, and saying so would contradict that warning (#8768).
+  if (requestedAccount && result.to && result.to_account !== requestedAccount) {
     const mismatch = `daemon did not honor the requested account ${JSON.stringify(requestedAccount)} (likely an older daemon — upgrade it); the runtime was already restarted, but the resulting credential identity is unknown because the source account label may have carried across agent namespaces`;
-    throw new ApiError(200, mismatch, MUTATION_COMMITTED_ERROR_CODE);
+    throw new ApiError(200, result.warning ? `${result.warning}\n${mismatch}` : mismatch, MUTATION_COMMITTED_ERROR_CODE);
   }
   if (result.warning) {
     throw new ApiError(200, result.warning, result.code || MUTATION_COMMITTED_ERROR_CODE);

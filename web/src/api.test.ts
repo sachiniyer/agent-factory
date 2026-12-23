@@ -935,13 +935,8 @@ test("handoffSession surfaces an off-box indeterminate swap's warning without th
     status: 200,
     statusText: "OK",
     json: async () => ({
-      data: {
-        ok: true,
-        from: "claude",
-        to: "claude",
-        code: "mutation_committed",
-        warning,
-      },
+      // handoffAccountOffBox returns a zero response: no from, to or to_account.
+      data: { ok: true, code: "mutation_committed", warning },
       error: null,
     }),
   });
@@ -961,24 +956,15 @@ test("handoffSession surfaces an off-box indeterminate swap's warning without th
   assert.doesNotMatch(err.message, /runtime was already restarted/);
 });
 
-test("handoffSession surfaces a committed warning alone even when to_account echoes a different account", async () => {
-  // No current path produces a committed+warning response that echoes a
-  // DIFFERENT account, but the exemption must surface the daemon's warning
-  // alone rather than the mismatch join for that shape too — safe, and the
-  // daemon's warning is always the truer statement on a committed outcome.
+test("handoffSession keeps the account mismatch on a committed warning that names a swap", async () => {
+  // A response that names a swap but not the requested account is still the
+  // mismatch, warning or not; only a response naming no swap asserts nothing.
   stubFetchResponse({
     ok: true,
     status: 200,
     statusText: "OK",
     json: async () => ({
-      data: {
-        ok: true,
-        from: "claude",
-        to: "claude",
-        to_account: "work",
-        code: "mutation_committed",
-        warning: "the swap committed but its follow-up could not be confirmed",
-      },
+      data: { ok: true, from: "claude", to: "claude", code: "mutation_committed", warning: "pending settlement" },
       error: null,
     }),
   });
@@ -989,8 +975,8 @@ test("handoffSession surfaces a committed warning alone even when to_account ech
   );
   assert.ok(err instanceof ApiError);
   assert.equal(err.code, "mutation_committed");
-  assert.equal(err.message, "the swap committed but its follow-up could not be confirmed");
-  assert.doesNotMatch(err.message, /did not honor the requested account/);
+  assert.match(err.message, /pending settlement/);
+  assert.match(err.message, /did not honor the requested account/);
 });
 
 test("restoreSession surfaces a successful response's durable archive warning", async () => {
