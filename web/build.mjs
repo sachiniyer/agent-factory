@@ -66,11 +66,13 @@ await build({
 });
 
 // The `af ask` question card (#8448, question_card.ts) is its own small lazy
-// chunk, loaded by question_slot.ts the first time a question is on screen. A
-// separate build, not an entry of the Docs build above: it shares nothing with
-// CodeMirror, and an entry there would perturb that build's split chunks.
+// chunk, loaded by question_slot.ts the first time a question is on screen,
+// and so is the task form (task_form.ts, loaded by task_form_slot.ts the first
+// time a task form opens). Separate entries without splitting, not entries of
+// the Docs build above: they share nothing with CodeMirror, and an entry there
+// would perturb that build's split chunks.
 await build({
-  entryPoints: { "question-card": "src/question_card.ts" },
+  entryPoints: { "question-card": "src/question_card.ts", "task-form": "src/task_form.ts" },
   bundle: true,
   format: "esm",
   platform: "browser",

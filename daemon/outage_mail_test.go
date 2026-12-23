@@ -121,7 +121,9 @@ func TestRestoreOfALiveUnreachableLaunchRowNamesTheMissingTransport(t *testing.T
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "af could not recover it in place")
 	assert.Contains(t, err.Error(), "no ssh transport of its own")
-	assert.Contains(t, err.Error(), "has not answered for 2m0s")
+	// The span is read off the wall clock after the setup above, so a slow run
+	// can print 2m1s or more: any whole second within the third minute is right.
+	assert.Regexp(t, `has not answered for 2m([0-9]|[1-5][0-9])s`, err.Error())
 	assert.Zero(t, fx.resumes(t), "there is no resume_cmd to run")
 	assert.Equal(t, session.LiveReady, inst.GetLiveness())
 	assert.Zero(t, reaps.Load())

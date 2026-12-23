@@ -354,7 +354,7 @@
       },
       "web": {
         "status": "yes",
-        "pointer": "web/src/programs.ts renders the served ListPrograms catalog (modals.ts + tasks.ts pickers)"
+        "pointer": "web/src/programs.ts renders the served ListPrograms catalog (modals.ts + task_form.ts pickers)"
       },
       "cli": {
         "status": "yes",
@@ -1108,7 +1108,8 @@
       "id": "session.handoff.backend",
       "title": "Move a session to another backend (local to a provision_cmd hook sandbox and back), keeping its row",
       "tui": {
-        "status": "no"
+        "status": "yes",
+        "pointer": "app/handle_handoff_move.go — the hand-off picker's last row, \"Move back to local\" (InstanceData.MoveTo) or \"Move to a hook sandbox\" (the backend catalog's move_target) -> CheckSessionMove when the confirmation opens -> HandoffSessionBackend"
       },
       "web": {
         "status": "no"
@@ -1119,7 +1120,7 @@
       },
       "verdict": "real-gap",
       "issue": "#8656",
-      "notes": "Staged by the approved split on #8656. The CLI sets backend (`af sessions handoff --backend hook|local`, PRs 2b and 5b) for the daemon's move either way, carrying a claude or codex conversation. The TUI and web backend choice is a tracked gap, PR 7."
+      "notes": "Staged by the approved split on #8656. The CLI sets backend (`af sessions handoff --backend hook|local`, PRs 2b and 5b) for the daemon's move either way, carrying a claude or codex conversation. The TUI offers it in the hand-off picker (PR 7a); the web is the remaining gap, PR 7b."
     },
     {
       "id": "session.handoff-delivery-confirm",
@@ -1567,7 +1568,7 @@
       },
       "web": {
         "status": "yes",
-        "pointer": "web/src/tasks.ts:1515 addTaskModal -> web/src/api.ts:1432 addTask"
+        "pointer": "web/src/task_form.ts addTaskModal -> web/src/api.ts:1432 addTask"
       },
       "cli": {
         "status": "yes",
@@ -1585,7 +1586,7 @@
       },
       "web": {
         "status": "yes",
-        "pointer": "web/src/tasks.ts editTaskModal (seeded from the task) -> web/src/index.ts openEditTask sends a field-level TaskUpdate patch via api.ts updateTask"
+        "pointer": "web/src/task_form.ts editTaskModal (seeded from the task) -> web/src/index.ts openEditTask sends a field-level TaskUpdate patch via api.ts updateTask"
       },
       "cli": {
         "status": "yes",
@@ -1603,7 +1604,7 @@
       },
       "web": {
         "status": "n/a",
-        "pointer": "web/src/tasks.ts editTaskModal edits prompt text directly"
+        "pointer": "web/src/task_form.ts editTaskModal edits prompt text directly"
       },
       "cli": {
         "status": "yes",
@@ -1621,7 +1622,7 @@
       },
       "web": {
         "status": "yes",
-        "pointer": "web/src/tasks.ts editTaskModal project picker (seeded, editable) -> web/src/index.ts openEditTask sends update.project_path"
+        "pointer": "web/src/task_form.ts editTaskModal project picker (seeded, editable) -> web/src/index.ts openEditTask sends update.project_path"
       },
       "cli": {
         "status": "yes",
@@ -2072,6 +2073,25 @@
       "verdict": "parity",
       "issue": "#8448",
       "notes": "Owner decision 2026-12-17: view per session, retention forever (mail/ask.go keepForQuestion keeps a structured question and its settling answer through compaction). #8668: a question records its asker's session id (mail.QuestionPayload.from_session_id) and every surface reads by it, so the history follows a session renamed to free its title and never shows on a later holder of the title. A question stored before that records only the title, so every surface also passes the title as from and the session's own created_at as since: such questions an earlier holder of the title asked are older than the session and drop out."
+    },
+    {
+      "id": "web.notifications",
+      "title": "Phone notifications and an app-icon badge when a session needs the user",
+      "tui": {
+        "status": "n/a",
+        "pointer": ""
+      },
+      "web": {
+        "status": "no",
+        "pointer": ""
+      },
+      "cli": {
+        "status": "n/a",
+        "pointer": ""
+      },
+      "verdict": "deliberate",
+      "issue": "#8796",
+      "notes": "#8796 slice 1 adds the daemon half: Web Push (internal/webpush, RFC 8291/8292 on the standard library) and POST /v1/NotificationsKey, NotificationsSubscribe, NotificationsUnsubscribe, NotificationsTest. A request is announced once, from daemon/web_notify.go, to devices that opted in. Slice 2 adds the web button, the service worker's push and notificationclick handlers and the badge, and flips web to yes. It is deliberately web-only: a push subscription belongs to a browser's service worker, and the TUI and CLI already run on the machine with the sessions, where the attention count is on screen."
     }
   ],
   "ledger": {
@@ -2266,7 +2286,11 @@
       "POST /v1/AskQuestion": "ask.question",
       "POST /v1/GetQuestion": "ask.question",
       "POST /v1/ListQuestions": "ask.answer",
-      "POST /v1/AnswerQuestion": "ask.answer"
+      "POST /v1/AnswerQuestion": "ask.answer",
+      "POST /v1/NotificationsKey": "web.notifications",
+      "POST /v1/NotificationsSubscribe": "web.notifications",
+      "POST /v1/NotificationsUnsubscribe": "web.notifications",
+      "POST /v1/NotificationsTest": "web.notifications"
     },
     "tui_bindings": {
       "answer_question": "ask.answer",
@@ -3322,15 +3346,6 @@
           }
         },
         "tui": {
-          "backend": {
-            "gap": "session.handoff.backend"
-          },
-          "discard_ignored": {
-            "gap": "session.handoff.backend"
-          },
-          "discard_ignored_paths": {
-            "gap": "session.handoff.backend"
-          },
           "brief": {
             "ok": "Deliberate. The TUI handoff is pick-agent-then-confirm; the mission defaults to the session's stored prompt, which the TUI can now set at create time (session.create.opt.prompt, shipped in #2075) and change any time via send-prompt. Putting a free-text field inside a confirmation dialog is a different interaction from a form field, and the confirm is deliberately one decision. `af sessions handoff --brief` is the surface for overriding the mission inline."
           }

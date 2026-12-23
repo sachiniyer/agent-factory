@@ -92,6 +92,11 @@ type BackendOption struct {
 	// host.
 	Readiness string `json:"readiness,omitempty"`
 	Note      string `json:"note,omitempty"`
+	// MoveTarget says a local session of this project can be moved to this
+	// backend (#8656): the hook backend, available, with provision_cmd rather
+	// than launch_cmd. The hand-off dialogs offer "Move to a hook sandbox" on
+	// it; the move's own admission still decides.
+	MoveTarget bool `json:"move_target,omitempty"`
 }
 
 // ListBackendsResponse is the catalog for one repo.
@@ -325,6 +330,7 @@ func backendOptionFor(kind session.BackendKind, cfg *config.ResolvedConfig, cfgE
 	}
 	opt.Status = BackendAvailable
 	applyHostReadiness(&opt, kind, cfg)
+	opt.MoveTarget = kind == session.BackendHook && session.HookMoveConfigRefusal(cfg) == nil
 	return opt
 }
 

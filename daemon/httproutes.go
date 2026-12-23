@@ -688,6 +688,36 @@ var httpRoutes = []HTTPRoute{
 		requestType:    reflect.TypeOf(AnswerQuestionRequest{}),
 		handler:        func(cs *controlServer) http.HandlerFunc { return rpcHandlerCtx(cs.answerQuestionScoped) },
 	},
+	// Web notifications (#8796). Not sandboxAllowed: a sandbox's callback
+	// credential never reaches them.
+	{
+		Method:      http.MethodPost,
+		Path:        "/v1/NotificationsKey",
+		Description: "Return the daemon's VAPID public key (base64url) for a browser to subscribe to web notifications with. Generates the key on first use; contacts nothing.",
+		requestType: reflect.TypeOf(NotificationsKeyRequest{}),
+		handler:     func(cs *controlServer) http.HandlerFunc { return rpcHandlerCtx(cs.notificationsKey) },
+	},
+	{
+		Method:      http.MethodPost,
+		Path:        "/v1/NotificationsSubscribe",
+		Description: "Turn web notifications on for one device: its PushSubscription endpoint (https, public address) and keys. Repeating it for the same endpoint refreshes the keys and keeps the opt-in time; requests already open then are not announced to it.",
+		requestType: reflect.TypeOf(NotificationsSubscribeRequest{}),
+		handler:     func(cs *controlServer) http.HandlerFunc { return rpcHandlerCtx(cs.notificationsSubscribe) },
+	},
+	{
+		Method:      http.MethodPost,
+		Path:        "/v1/NotificationsUnsubscribe",
+		Description: "Turn web notifications off for the device with this endpoint. Unknown endpoints are ignored.",
+		requestType: reflect.TypeOf(NotificationsUnsubscribeRequest{}),
+		handler:     func(cs *controlServer) http.HandlerFunc { return rpcHandlerCtx(cs.notificationsUnsubscribe) },
+	},
+	{
+		Method:      http.MethodPost,
+		Path:        "/v1/NotificationsTest",
+		Description: "Send one test notification to the device with this endpoint, and only to it. Reports whether the push service accepted it, and if not, a fixed error class.",
+		requestType: reflect.TypeOf(NotificationsTestRequest{}),
+		handler:     func(cs *controlServer) http.HandlerFunc { return rpcHandlerCtx(cs.notificationsTest) },
+	},
 	// Tasks.
 	{
 		Method:         http.MethodPost,

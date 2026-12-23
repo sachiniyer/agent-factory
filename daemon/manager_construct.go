@@ -187,5 +187,6 @@ func newManagerShellWithOptions(cfg *config.Config, transactionID string, opts m
 		return ""
 	}
 	mgr.configAssistants = newConfigAssistantHub(mgr)
+	mgr.webNotify = newManagerWebNotifier(mgr)
 	return mgr, nil
 }

@@ -8184,9 +8184,21 @@ var VOICE_PRIVACY = "Your browser may send audio to its maker to turn it into te
 var VOICE_NO_TERMINAL = "Voice input types into a terminal \u2014 select a session's terminal tab to use it.";
 var VOICE_BLOCKED = "Microphone blocked \u2014 allow it for this site in the browser's settings, or tap the microphone again to dictate with the keyboard instead.";
 var VOICE_SILENT = "Voice input stopped answering";
+var VOICE_ENDED = "This browser ended voice input";
+var VOICE_IDLE = "Voice input turned off after 10 minutes without words";
 var VOICE_EMPTY = "Voice input ended without hearing anything";
+var EDIT_MS = 250;
 var FINISH_MS = 3e3;
 var SILENT_MS = 3e4;
+var RESTART_MS = 250;
+var QUICK_ENDS = 3;
+var QUIET_MS = 1e4;
+var MIN_WORDS = 3;
+var CONFIDENT = 0.8;
+function voiceUnsure(heard) {
+  return `Heard "${sanitiseSpeech(heard)}" \xB7 after a pause, say three words or tap the microphone again`;
+}
+var IDLE_MS = 10 * 6e4;
 var EMPTY_END_MS = 2e3;
 function voiceErrorReason(error) {
   switch (error) {
@@ -8210,6 +8222,71 @@ function voiceStopMessage(reason, soft) {
 function sanitiseSpeech(text) {
   return text.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, " ").replace(/\s+/g, " ").trim();
 }
+var segmenter;
+function graphemes(text) {
+  if (segmenter === void 0) {
+    const Segmenter = Intl.Segmenter;
+    segmenter = Segmenter ? new Segmenter(void 0, { granularity: "grapheme" }) : null;
+  }
+  return segmenter ? Array.from(segmenter.segment(text), (s) => s.segment) : Array.from(text);
+}
+function voiceEdit(typed, want) {
+  const a = graphemes(typed);
+  const b = graphemes(want);
+  let same = 0;
+  while (same < a.length && same < b.length && a[same] === b[same]) same += 1;
+  return { erase: a.length - same, insert: b.slice(same).join("") };
+}
+var UNSPACED = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Thai}\p{Script=Lao}\p{Script=Khmer}\p{Script=Myanmar}]/u;
+var wordSegmenter;
+function speechWords(text) {
+  const words = [];
+  for (const chunk of text.split(" ")) {
+    if (!chunk) continue;
+    let parts = [chunk];
+    if (UNSPACED.test(chunk)) {
+      if (wordSegmenter === void 0) {
+        const Segmenter = Intl.Segmenter;
+        wordSegmenter = Segmenter ? new Segmenter(void 0, { granularity: "word" }) : null;
+      }
+      parts = wordSegmenter ? Array.from(wordSegmenter.segment(chunk), (s) => s.segment) : Array.from(chunk);
+    }
+    parts.forEach((part, i) => words.push(i === 0 && words.length > 0 ? ` ${part}` : part));
+  }
+  return words;
+}
+function joinWords(words) {
+  return words.join("").replace(/^ /, "");
+}
+function runWords(results) {
+  const texts = [];
+  for (let i = 0; i < results.length; i++) {
+    const result = results[i];
+    const best = result?.[0];
+    texts.push({ text: sanitiseSpeech(best?.transcript ?? "").normalize("NFC"), final: Boolean(result?.isFinal) && best?.confidence !== 0, confidence: best?.confidence ?? 0 });
+  }
+  const run = [];
+  const confidence = [];
+  let settled = 0;
+  let settling = true;
+  texts.forEach(({ text, final, confidence: sure }, i) => {
+    const next = texts[i + 1];
+    if (!final && text !== "" && next && (next.text === text || next.text.startsWith(text + " "))) return;
+    if (!final) settling = false;
+    if (text) run.push(text);
+    for (let n = speechWords(text).length; n > 0; n--) confidence.push(sure);
+    if (settling) settled = speechWords(run.join(" ")).length;
+  });
+  return { words: speechWords(run.join(" ")), settled, final: settling, confidence };
+}
+function earlyText(text) {
+  let out = "";
+  for (const g of graphemes(text)) {
+    if (Array.from(g).length > 1) break;
+    out += g;
+  }
+  return out;
+}
 var VoiceInput = class {
   constructor(host) {
     this.host = host;
@@ -8218,10 +8295,11 @@ var VoiceInput = class {
   recogniser = null;
   current = "idle";
   generation = 0;
-  timer = null;
+  /** finish: the graceful stop's limit. watch: a new browser's first event.
+   *  edit: the pending interim edit. restart: the next run. idle: no words for
+   *  IDLE_MS. Every stop clears them all. */
+  timers = {};
   closePrompt = null;
-  /** Consecutive quick empty ends, this page. */
-  emptyEnds = 0;
   listeners = /* @__PURE__ */ new Set();
   /** "" when recognition can start here, else why the button opens the text
    *  sheet instead, in one sentence. */
@@ -8304,70 +8382,170 @@ var VoiceInput = class {
     this.recogniser = recogniser;
     recogniser.lang = host.lang;
     recogniser.continuous = true;
-    recogniser.interimResults = false;
+    recogniser.interimResults = true;
     if (local) recogniser.processLocally = true;
-    const inserted = /* @__PURE__ */ new Set();
+    let closed = 0;
+    let typed = "";
+    let lead = "";
+    let mark = target.mark();
+    let lastEdit = -Infinity;
     let wrote = target.continues();
     let heard = false;
     let startedAt = 0;
+    let runs = 0;
+    let quickEnds = 0;
+    let lastWords = host.now();
+    let unsureSaid = false;
+    let held = "";
+    const sayHeld = () => {
+      if (held !== "" && !unsureSaid) target.notice(voiceUnsure(held));
+      if (held !== "") unsureSaid = true;
+      held = "";
+    };
+    const awake = () => this.arm("idle", IDLE_MS, () => {
+      target.notice(voiceStopMessage(VOICE_IDLE, true));
+      this.abort();
+    });
     const fail = (reason, passing) => {
       const soft = passing && host.store.get("worked");
       if (!soft) host.store.set("failed", true);
       target.notice(voiceStopMessage(reason, soft));
       this.abort();
     };
-    recogniser.onresult = (event) => {
-      if (generation !== this.generation) return;
-      heard = true;
-      for (let i = event.resultIndex; i < event.results.length; i++) {
-        const result = event.results[i];
-        if (!result?.isFinal || inserted.has(i)) continue;
-        inserted.add(i);
-        const text = sanitiseSpeech(result[0]?.transcript ?? "");
-        if (!text) continue;
+    const sync = () => {
+      if (target.mark() === mark) return;
+      mark = target.mark();
+      closed += speechWords(typed.replace(/^ /, "")).length;
+      typed = "";
+      if (target.lineStart()) wrote = false;
+    };
+    let latest = null;
+    const apply = (now) => {
+      if (!latest) return;
+      held = "";
+      sync();
+      const { words, settled, final, confidence } = runWords(latest);
+      const open = words.slice(closed);
+      const settles = settled > closed;
+      if (typed === "" && open.length > 0 && open.length < MIN_WORDS && host.now() - lastWords > QUIET_MS) {
+        if (settled < words.length) {
+          held = joinWords(open);
+          return;
+        }
+        if (!confidence.slice(closed).every((sure) => sure >= CONFIDENT)) {
+          if (!unsureSaid) target.notice(voiceUnsure(joinWords(open)));
+          unsureSaid = true;
+          closed = words.length;
+          return;
+        }
+      }
+      if (open.length === 0) {
+        if (final && typed !== "") typed = "";
+        return;
+      }
+      if (!settles && !now && host.now() - lastEdit < EDIT_MS) {
+        this.armEdit(lastEdit + EDIT_MS - host.now(), () => apply(true));
+        return;
+      }
+      if (typed === "") lead = wrote && (closed === 0 || open[0].startsWith(" ")) ? " " : "";
+      const fixed = Math.max(0, Math.min(settled, words.length) - closed);
+      const head = fixed > 0 ? lead + joinWords(open.slice(0, fixed)) : "";
+      const rest = earlyText(fixed > 0 ? open.slice(fixed).join("") : joinWords(open));
+      const want = (fixed > 0 ? head + rest : lead + rest).replace(/ +$/, "");
+      if (want === "" && typed === "") return;
+      const { erase, insert } = voiceEdit(typed, want);
+      if (erase > 0) target.erase(erase);
+      if (insert !== "") target.paste(insert);
+      if (erase > 0 || insert !== "") {
+        typed = want;
+        if (want === "") lead = "";
+        wrote = true;
+        lastEdit = host.now();
+        mark = target.mark();
         host.store.set("worked", true);
         host.store.set("failed", false);
-        this.emptyEnds = 0;
-        target.paste(wrote ? ` ${text}` : text);
-        wrote = true;
+        lastWords = host.now();
+        unsureSaid = false;
+        awake();
       }
-      if (this.current === "listening") this.arm(SILENT_MS, () => fail(VOICE_SILENT, true));
+      if (settles) {
+        closed += fixed;
+        typed = typed.slice(head.length);
+        lead = typed.startsWith(" ") ? " " : "";
+      }
+    };
+    recogniser.onresult = (event) => {
+      if (generation !== this.generation) return;
+      this.clear("watch");
+      heard = true;
+      latest = event.results;
+      apply(false);
     };
     recogniser.onerror = (event) => {
       if (generation !== this.generation) return;
-      heard = true;
+      this.clear("watch");
       const { reason, passing } = voiceErrorReason(event.error);
-      if (reason) fail(reason, passing);
-      else this.abort();
-    };
-    recogniser.onend = () => {
-      if (generation !== this.generation) return;
-      const empty = !heard && this.current === "listening" && host.now() - startedAt < EMPTY_END_MS;
-      if (!empty) {
+      if (!reason) return;
+      if (runs > 0 && (event.error === "not-allowed" || event.error === "service-not-allowed")) {
+        target.notice(voiceStopMessage(VOICE_ENDED, true));
         this.abort();
         return;
       }
-      this.emptyEnds += 1;
-      if (this.emptyEnds >= 2) {
+      fail(reason, passing);
+    };
+    const begin = () => {
+      try {
+        recogniser.start();
+      } catch {
+        return false;
+      }
+      startedAt = host.now();
+      heard = false;
+      return true;
+    };
+    recogniser.onend = () => {
+      if (generation !== this.generation) return;
+      this.clear("watch");
+      if (this.timers.edit !== void 0) {
+        this.clear("edit");
+        apply(true);
+      }
+      sayHeld();
+      if (this.current !== "listening") {
+        this.abort();
+        return;
+      }
+      closed = 0;
+      typed = "";
+      latest = null;
+      quickEnds = !heard && host.now() - startedAt < EMPTY_END_MS ? quickEnds + 1 : 0;
+      if (quickEnds >= QUICK_ENDS) {
         fail(VOICE_EMPTY, host.store.get("worked"));
         return;
       }
-      target.notice(voiceStopMessage(VOICE_EMPTY, true));
-      this.abort();
+      this.arm("restart", RESTART_MS * 2 ** quickEnds, () => {
+        runs += 1;
+        if (!begin()) {
+          target.notice(voiceStopMessage(VOICE_ENDED, true));
+          this.abort();
+        }
+      });
     };
-    try {
-      recogniser.start();
-    } catch {
+    if (!begin()) {
       fail(voiceErrorReason("audio-capture").reason, false);
       return;
     }
-    startedAt = host.now();
     this.set("listening");
-    this.arm(SILENT_MS, () => fail(VOICE_SILENT, true));
+    awake();
+    if (!host.store.get("worked")) this.arm("watch", SILENT_MS, () => fail(VOICE_SILENT, false));
   }
   /** The graceful stop: results already spoken still arrive, then idle. */
   finish() {
     if (this.current !== "listening" || !this.recogniser) return;
+    if (this.timers.restart !== void 0) {
+      this.abort();
+      return;
+    }
     this.set("finishing");
     try {
       this.recogniser.stop();
@@ -8375,14 +8553,15 @@ var VoiceInput = class {
       this.abort();
       return;
     }
-    this.arm(FINISH_MS, () => this.abort());
+    this.clear("idle");
+    this.arm("finish", FINISH_MS, () => this.abort());
   }
   /** Stops at once and drops anything still in flight, the privacy question
    *  included. */
   abort() {
     this.generation += 1;
-    if (this.timer !== null) this.host.clearTimer(this.timer);
-    this.timer = null;
+    for (const timer of Object.values(this.timers)) this.host.clearTimer(timer);
+    this.timers = {};
     const close = this.closePrompt;
     this.closePrompt = null;
     close?.();
@@ -8422,12 +8601,24 @@ var VoiceInput = class {
     this.abort();
     return true;
   }
-  arm(ms, run) {
-    if (this.timer !== null) this.host.clearTimer(this.timer);
+  arm(slot, ms, run) {
+    this.clear(slot);
     const generation = this.generation;
-    this.timer = this.host.setTimer(() => {
+    this.timers[slot] = this.host.setTimer(() => {
+      delete this.timers[slot];
       if (generation === this.generation) run();
-    }, ms);
+    }, Math.max(0, ms));
+  }
+  clear(slot) {
+    const timer = this.timers[slot];
+    if (timer === void 0) return;
+    this.host.clearTimer(timer);
+    delete this.timers[slot];
+  }
+  /** One pending interim edit at a time; the newest results are read when it
+   *  runs. */
+  armEdit(ms, run) {
+    if (this.timers.edit === void 0) this.arm("edit", ms, run);
   }
   set(state) {
     if (this.current === state) return;
@@ -9876,10 +10067,10 @@ var ConfigPane = class {
     } else if (accountSummaryFocused) {
       this.el.querySelector(".af-account-disclosure summary")?.focus({ preventScroll: true });
     } else if (focusedAccount !== null) {
-      const field2 = this.accountInput(focusedAccount);
-      field2?.focus({ preventScroll: true });
-      if (field2 && accountCaret?.start != null) {
-        field2.setSelectionRange(accountCaret.start, accountCaret.end ?? accountCaret.start);
+      const field3 = this.accountInput(focusedAccount);
+      field3?.focus({ preventScroll: true });
+      if (field3 && accountCaret?.start != null) {
+        field3.setSelectionRange(accountCaret.start, accountCaret.end ?? accountCaret.start);
       }
     } else if (accountsLoginFocusedKey !== null) {
       this.el.querySelector(
@@ -9890,10 +10081,10 @@ var ConfigPane = class {
     } else if (hostSummaryFocused) {
       this.el.querySelector(".af-host-disclosure summary")?.focus({ preventScroll: true });
     } else if (focusedHostField !== null) {
-      const field2 = this.hostInput(focusedHostField);
-      field2?.focus({ preventScroll: true });
-      if (field2 instanceof HTMLInputElement && hostCaret?.start != null && (field2.type === "text" || field2.type === "number")) {
-        field2.setSelectionRange(hostCaret.start, hostCaret.end ?? hostCaret.start);
+      const field3 = this.hostInput(focusedHostField);
+      field3?.focus({ preventScroll: true });
+      if (field3 instanceof HTMLInputElement && hostCaret?.start != null && (field3.type === "text" || field3.type === "number")) {
+        field3.setSelectionRange(hostCaret.start, hostCaret.end ?? hostCaret.start);
       }
     } else if (focusedHostButton !== null) {
       const scope = focusedHostButton.host !== null ? `[data-host="${CSS.escape(focusedHostButton.host)}"] ` : "";
@@ -9903,10 +10094,10 @@ var ConfigPane = class {
   /** Every register field's current text, keyed by agent. */
   readAccountDrafts() {
     const drafts = /* @__PURE__ */ new Map();
-    for (const field2 of this.el.querySelectorAll(`input[${ACCOUNT_INPUT_ATTR}]`)) {
-      const agent = field2.getAttribute(ACCOUNT_INPUT_ATTR);
-      if (agent !== null && field2.value !== "") {
-        drafts.set(agent, field2.value);
+    for (const field3 of this.el.querySelectorAll(`input[${ACCOUNT_INPUT_ATTR}]`)) {
+      const agent = field3.getAttribute(ACCOUNT_INPUT_ATTR);
+      if (agent !== null && field3.value !== "") {
+        drafts.set(agent, field3.value);
       }
     }
     return drafts;
@@ -9916,9 +10107,9 @@ var ConfigPane = class {
    *  field left to hold it. */
   restoreAccountDrafts(drafts) {
     for (const [agent, value] of drafts) {
-      const field2 = this.accountInput(agent);
-      if (field2) {
-        field2.value = value;
+      const field3 = this.accountInput(agent);
+      if (field3) {
+        field3.value = value;
       }
     }
   }
@@ -9933,11 +10124,11 @@ var ConfigPane = class {
    *  are recorded unconditionally — the restore re-applies "" harmlessly. */
   readHostDrafts() {
     const drafts = /* @__PURE__ */ new Map();
-    for (const field2 of this.el.querySelectorAll(`[${HOST_INPUT_ATTR}]`)) {
-      const key = field2.getAttribute(HOST_INPUT_ATTR);
+    for (const field3 of this.el.querySelectorAll(`[${HOST_INPUT_ATTR}]`)) {
+      const key = field3.getAttribute(HOST_INPUT_ATTR);
       if (key === null) continue;
-      const checked = field2 instanceof HTMLInputElement && field2.type === "checkbox" ? field2.checked : false;
-      drafts.set(key, { value: field2.value, checked });
+      const checked = field3 instanceof HTMLInputElement && field3.type === "checkbox" ? field3.checked : false;
+      drafts.set(key, { value: field3.value, checked });
     }
     return drafts;
   }
@@ -9945,12 +10136,12 @@ var ConfigPane = class {
    *  capability gate closed the form mid-draft — simply drops its draft. */
   restoreHostDrafts(drafts) {
     for (const [key, draft] of drafts) {
-      const field2 = this.hostInput(key);
-      if (field2 === null) continue;
-      if (field2 instanceof HTMLInputElement && field2.type === "checkbox") {
-        field2.checked = draft.checked;
+      const field3 = this.hostInput(key);
+      if (field3 === null) continue;
+      if (field3 instanceof HTMLInputElement && field3.type === "checkbox") {
+        field3.checked = draft.checked;
       } else {
-        field2.value = draft.value;
+        field3.value = draft.value;
       }
     }
   }
@@ -9974,8 +10165,8 @@ var ConfigPane = class {
     }
     const committed = this.committedHostAdds.get(key);
     this.committedHostAdds.delete(key);
-    for (const [field2, sent] of committed) {
-      const input = this.hostInput(field2);
+    for (const [field3, sent] of committed) {
+      const input = this.hostInput(field3);
       if (input === null) {
         continue;
       }
@@ -10666,6 +10857,27 @@ function accountLoginStreamEndpoint(agent, name) {
   };
 }
 
+// src/user-input.ts
+var REPLY = /^\x1b\[(?:[\d;?>=]*[Rcnt]|\?[\d;]*\$y|[IO])$/;
+var STRING_REPLY = /^\x1b[\]P][\s\S]*(?:\x07|\x1b\\)$/;
+var SGR_MOUSE = /^\x1b\[<(\d+);\d+;\d+[Mm]$/;
+var URXVT_MOUSE = /^\x1b\[(\d+);\d+;\d+M$/;
+var X10_MOUSE = /^\x1b\[M([\s\S])[\s\S]{2}$/;
+function click(button) {
+  return (button & 64) === 0 && (button & 32) === 0;
+}
+function isUserInput(data, marked) {
+  if (marked) return true;
+  if (REPLY.test(data) || STRING_REPLY.test(data)) return false;
+  const sgr = SGR_MOUSE.exec(data);
+  if (sgr) return click(Number(sgr[1]));
+  const urxvt = URXVT_MOUSE.exec(data);
+  if (urxvt) return click(Number(urxvt[1]) - 32);
+  const x10 = X10_MOUSE.exec(data);
+  if (x10) return click(x10[1].charCodeAt(0) - 32);
+  return true;
+}
+
 // src/terminal-soft-input.ts
 function insertedTextareaText(before, after) {
   let prefix = 0;
@@ -11345,7 +11557,7 @@ var TerminalKeybar = class {
     const source = marker || this.takeDeferred229(text) ? "user" : "terminal";
     this.userInput = void 0;
     this.userInputGeneration += 1;
-    const output = this.softInput.transform(text, (value, compositionTrailing) => this.focused && this.phone.matches && marker?.source !== "keybar" ? this.modifiers.input(
+    const output = this.softInput.transform(text, (value, compositionTrailing) => this.focused && this.phone.matches && marker?.source !== "keybar" && marker?.source !== "voice" ? this.modifiers.input(
       value,
       compositionTrailing ? "user" : source,
       compositionTrailing ? void 0 : marker?.physical
@@ -11354,10 +11566,10 @@ var TerminalKeybar = class {
     return output;
   }
   /** Mark xterm's synchronous onKey emission with its unaliased DOM identity. */
-  markUserInput(physical, keybar = false) {
+  markUserInput(physical, keybar = false, voice = false) {
     const generation = ++this.userInputGeneration;
     this.userInput = {
-      source: keybar ? "keybar" : "user",
+      source: voice ? "voice" : keybar ? "keybar" : "user",
       physical: physical ? {
         key: physical.key,
         shiftKey: physical.shiftKey,
@@ -11370,6 +11582,11 @@ var TerminalKeybar = class {
       if (this.userInputGeneration === generation) this.userInput = void 0;
     };
     queueMicrotask(clear);
+  }
+  /** Who marked the emission now leaving (read before transform consumes
+   *  it): undefined when nothing did. */
+  inputSource() {
+    return this.userInput?.source;
   }
   /** Match xterm's deferred 229 textarea diff without marking an intervening reply. */
   markDeferredUserInput() {
@@ -11456,14 +11673,30 @@ var TerminalKeybar = class {
    * other positional input it keeps its place behind a just-committed IME
    * composition (#4151).
    */
-  sendPaste(text) {
+  sendPaste(text, voice = false) {
     if (this.disposed) return;
-    if (this.softInput.deferAfterPendingComposition(() => this.emitPaste(text))) return;
-    this.emitPaste(text);
+    if (this.softInput.deferAfterPendingComposition(() => this.emitPaste(text, voice))) return;
+    this.emitPaste(text, voice);
   }
-  emitPaste(text) {
-    this.markUserInput(void 0, true);
+  emitPaste(text, voice) {
+    this.markUserInput(void 0, true, voice);
     this.paste(text);
+  }
+  /**
+   * Voice input's corrections (#8797): `count` backspaces (DEL, what the
+   * Backspace key sends). Keybar-sourced like sendPaste, so an armed sticky
+   * Ctrl/Alt neither rewrites them nor is consumed by them, and queued behind a
+   * pending IME commit the same way, so they keep their order with the pastes
+   * around them. The only control byte voice input ever sends.
+   */
+  sendErase(count) {
+    if (this.disposed || count <= 0) return;
+    const run = () => {
+      this.markUserInput(void 0, true, true);
+      this.input("\x7F".repeat(count));
+    };
+    if (this.softInput.deferAfterPendingComposition(run)) return;
+    run();
   }
   /**
    * The never-silent fallback for requestPaste: a small sheet with a focused
@@ -12292,10 +12525,14 @@ var AttachTerminal = class {
     }
     this.term.onKey(({ domEvent }) => this.keybar.markUserInput(domEvent));
     this.term.onData((data) => {
-      this.dictated = false;
+      const source = this.keybar.inputSource();
+      if (source !== "voice" && isUserInput(data, source !== void 0)) this.userInputSent(data);
       this.sendInput(this.keybar.transform(data));
     });
-    this.term.onBinary((data) => this.sendBinary(data));
+    this.term.onBinary((data) => {
+      if (isUserInput(data, false)) this.userInputSent(data);
+      this.sendBinary(data);
+    });
     this.term.buffer.onBufferChange(() => this.stopCoast());
     this.term.attachCustomKeyEventHandler((ev) => {
       if (ev.type === "keydown") {
@@ -12359,11 +12596,27 @@ var AttachTerminal = class {
   /** The last input was dictation (#8736): set after its paste, whose onData
    *  fires synchronously, and cleared by any later input. */
   dictated = false;
+  /** Counts the user's own input to the terminal (#8797, isUserInput): voice
+   *  input freezes the words it is still correcting when this moves. */
+  inputSeq = 0;
+  /** The user's last input ended a line: voice's next words get no leading space. */
+  lineStart = false;
+  userInputSent(data) {
+    this.dictated = false;
+    this.inputSeq += 1;
+    this.lineStart = /[\r\n]$/.test(data);
+  }
   voiceTarget = {
     paste: (text) => {
-      this.keybar.sendPaste(text);
+      this.keybar.sendPaste(text, true);
       this.dictated = true;
     },
+    erase: (count) => {
+      this.keybar.sendErase(count);
+      this.dictated = true;
+    },
+    mark: () => this.inputSeq,
+    lineStart: () => this.lineStart,
     continues: () => this.dictated,
     notice: (message) => this.flashNotice(message),
     focus: () => this.focus(),
@@ -18604,60 +18857,24 @@ function createFencedRefetcher(spec) {
   };
 }
 
+// src/task_rules.ts
+function capUnavailableReason(trigger, targetSession) {
+  if (trigger === "none") {
+    return "The task has no trigger.";
+  }
+  if (trigger !== "watch") {
+    return "Cron fires already coalesce.";
+  }
+  if (targetSession.trim() !== "") {
+    return "Deliveries into one session already serialize.";
+  }
+  return null;
+}
+function pad2(n) {
+  return String(n).padStart(2, "0");
+}
+
 // src/schedule.ts
-var SCHEDULE_TYPE_OPTIONS = [
-  { type: "everyNMinutes", label: "Every N minutes" },
-  { type: "everyNHours", label: "Every N hours" },
-  { type: "hourly", label: "Hourly" },
-  { type: "daily", label: "Daily" },
-  { type: "weekly", label: "Weekly" },
-  { type: "monthly", label: "Monthly" },
-  { type: "custom", label: "Custom (cron)" }
-];
-var WEEKDAY_ABBREV = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
-function cron(s) {
-  switch (s.type) {
-    case "everyNMinutes":
-      return `*/${s.interval ?? 0} * * * *`;
-    case "everyNHours":
-      return `0 */${s.interval ?? 0} * * *`;
-    case "hourly":
-      return `${s.minute ?? 0} * * * *`;
-    case "daily":
-      return `${s.minute ?? 0} ${s.hour ?? 0} * * *`;
-    case "weekly":
-      return `${s.minute ?? 0} ${s.hour ?? 0} * * ${weekdayField(s.weekdays)}`;
-    case "monthly":
-      return `${s.minute ?? 0} ${s.hour ?? 0} ${s.dayOfMonth ?? 0} * *`;
-    default:
-      return s.raw ?? "";
-  }
-}
-function describe(s) {
-  switch (s.type) {
-    case "everyNMinutes":
-      return (s.interval ?? 0) === 1 ? "Every minute" : `Every ${s.interval ?? 0} minutes`;
-    case "everyNHours":
-      return (s.interval ?? 0) === 1 ? "Every hour" : `Every ${s.interval ?? 0} hours`;
-    case "hourly":
-      return `Every hour at :${pad2(s.minute ?? 0)}`;
-    case "daily":
-      return `Every day at ${clockTime(s.hour ?? 0, s.minute ?? 0)}`;
-    case "weekly":
-      return `Every week on ${weekdayNames(s.weekdays)} at ${clockTime(s.hour ?? 0, s.minute ?? 0)}`;
-    case "monthly":
-      return `Every month on the ${ordinal(s.dayOfMonth ?? 0)} at ${clockTime(s.hour ?? 0, s.minute ?? 0)}`;
-    default:
-      return `Custom: ${s.raw ?? ""}`;
-  }
-}
-function previewIsRedundant(s) {
-  const generated = cron(s).trim();
-  if (generated === "") {
-    return true;
-  }
-  return generated === (s.raw ?? "").trim() && describe(s).trim().endsWith(generated);
-}
 function parseCron(expr) {
   const f = fields(expr);
   if (f.length !== 5) {
@@ -18755,77 +18972,29 @@ function sameNumbers(a, b) {
 function fields(expr) {
   return expr.split(/\s+/).filter((part) => part !== "");
 }
-function weekdayField(days) {
-  const nums = normalizeWeekdays(days);
-  return nums.length === 0 ? "*" : nums.join(",");
-}
-function weekdayNames(days) {
-  return normalizeWeekdays(days).map((n) => WEEKDAY_ABBREV[n]).join(", ");
-}
-function normalizeWeekdays(days) {
-  const seen = /* @__PURE__ */ new Set();
-  for (const d of days ?? []) {
-    const n = (Math.trunc(d) % 7 + 7) % 7;
-    seen.add(n);
-  }
-  return [...seen].sort((a, b) => a - b);
-}
-function clockTime(hour, minute) {
-  let suffix = "AM";
-  let h2 = hour;
-  if (h2 === 0) {
-    h2 = 12;
-  } else if (h2 === 12) {
-    suffix = "PM";
-  } else if (h2 > 12) {
-    h2 -= 12;
-    suffix = "PM";
-  }
-  return `${h2}:${pad2(minute)} ${suffix}`;
-}
-function pad2(n) {
-  return String(n).padStart(2, "0");
-}
-function ordinal(n) {
-  let suffix = "th";
-  if (n % 100 < 11 || n % 100 > 13) {
-    switch (n % 10) {
-      case 1:
-        suffix = "st";
-        break;
-      case 2:
-        suffix = "nd";
-        break;
-      case 3:
-        suffix = "rd";
-        break;
-    }
-  }
-  return `${n}${suffix}`;
-}
-function stepOfStar(field2, max) {
-  if (!field2.startsWith("*/")) {
+function stepOfStar(field3, max) {
+  if (!field3.startsWith("*/")) {
     return null;
   }
-  const n = atoi(field2.slice(2));
+  const n = atoi(field3.slice(2));
   if (n === null || n < 1 || n > max) {
     return null;
   }
   return n;
 }
-function singleInt(field2, min, max) {
-  const n = atoi(field2);
+function singleInt(field3, min, max) {
+  const n = atoi(field3);
   if (n === null || n < min || n > max) {
     return null;
   }
   return n;
 }
-function weekdayList(field2) {
-  if (field2 === "*") {
+function weekdayList(field3) {
+  if (field3 === "*") {
     return null;
   }
   const seen = /* @__PURE__ */ new Set();
-  for (const part of field2.split(",")) {
+  for (const part of field3.split(",")) {
     const n = atoi(part);
     if (n === null || n < 0 || n > 7) {
       return null;
@@ -18876,15 +19045,6 @@ function buildTask(input) {
     created_at: (/* @__PURE__ */ new Date()).toISOString()
   };
 }
-function deliverHint(value) {
-  return value === "mail" ? "Stores the prompt as af mail; the session is told to run af mail check once it is idle." : "Types the prompt into the target session.";
-}
-function deliverRefusal(deliver, targetSession) {
-  return deliver === "mail" && targetSession.trim() === "" ? "Mail delivery needs a target session." : null;
-}
-function onCompleteUnavailableReason(targetSession) {
-  return targetSession.trim() ? "Target session will be reused." : null;
-}
 function patchedCronExpr(trigger, generated, stored) {
   if (trigger !== "cron") {
     return stored.trim() === "" ? void 0 : "";
@@ -18911,32 +19071,6 @@ function patchedTargetSession(generated, stored) {
     return void 0;
   }
   return generated.trim();
-}
-function capUnavailableReason(trigger, targetSession) {
-  if (trigger === "none") {
-    return "The task has no trigger.";
-  }
-  if (trigger !== "watch") {
-    return "Cron fires already coalesce.";
-  }
-  if (targetSession.trim() !== "") {
-    return "Deliveries into one session already serialize.";
-  }
-  return null;
-}
-function parseCapInput(raw) {
-  const v = raw.trim();
-  if (v === "") {
-    return 0;
-  }
-  if (!/^[+-]?\d+$/.test(v)) {
-    return null;
-  }
-  const n = Number(v);
-  if (n < 0 || !Number.isSafeInteger(n)) {
-    return null;
-  }
-  return n === 0 ? 0 : n;
 }
 function triggerSummary(t) {
   if (t.watch_cmd && t.watch_cmd.trim() !== "") {
@@ -19005,7 +19139,7 @@ function farOutNote(nextRunAt, now = /* @__PURE__ */ new Date()) {
   const nextClock = next.getHours() * 36e5 + next.getMinutes() * 6e4 + next.getSeconds() * 1e3 + next.getMilliseconds();
   const nowClock = now.getHours() * 36e5 + now.getMinutes() * 6e4 + now.getSeconds() * 1e3 + now.getMilliseconds();
   if (next.getDate() < now.getDate() || next.getDate() === now.getDate() && nextClock < nowClock) months--;
-  const date = `${next.getFullYear()}-${pad22(next.getMonth() + 1)}-${pad22(next.getDate())}`;
+  const date = `${next.getFullYear()}-${pad2(next.getMonth() + 1)}-${pad2(next.getDate())}`;
   return `${date} (in ${months} ${months === 1 ? "month" : "months"})`;
 }
 function taskArmingSummary(t, now = /* @__PURE__ */ new Date()) {
@@ -19275,640 +19409,30 @@ var TasksPane = class {
     return row;
   }
 };
-var WEEKDAY_DISPLAY = [
-  { weekday: 1, letter: "M", name: "Monday" },
-  { weekday: 2, letter: "T", name: "Tuesday" },
-  { weekday: 3, letter: "W", name: "Wednesday" },
-  { weekday: 4, letter: "T", name: "Thursday" },
-  { weekday: 5, letter: "F", name: "Friday" },
-  { weekday: 6, letter: "S", name: "Saturday" },
-  { weekday: 0, letter: "S", name: "Sunday" }
-];
-function fieldGroup(label, control) {
-  return h("div", { class: "af-modal-field" }, h("span", { class: "af-modal-label" }, label), control);
+
+// src/task_form_slot.ts
+var TASK_FORM_FAILED = "Couldn't load the task form \u2014 check the connection and click again to retry.";
+function importTaskForm() {
+  return import(new URL("./lazy/task-form.js", import.meta.url).href);
 }
-function clampField(raw, min, max, def) {
-  const n = Number.parseInt(raw.trim(), 10);
-  if (!Number.isFinite(n)) {
-    return def;
-  }
-  return Math.min(Math.max(n, min), max);
-}
-var SchedulePicker = class {
-  /** The rows to append into the modal body, in visual order. */
-  rows;
-  typeSelect;
-  intervalInput;
-  intervalUnit;
-  hourInput;
-  minuteInput;
-  meridiemSelect;
-  domInput;
-  rawInput;
-  humanLine;
-  cronOut;
-  intervalRow;
-  timeRow;
-  timeLabel;
-  hourGroup;
-  weekdayRow;
-  domRow;
-  rawRow;
-  previewRow;
-  weekdayButtons = [];
-  weekdaysOn = /* @__PURE__ */ new Set();
-  constructor() {
-    this.typeSelect = h("select", { class: "af-input" });
-    this.typeSelect.setAttribute("aria-label", "Schedule type");
-    for (const opt of SCHEDULE_TYPE_OPTIONS) {
-      this.typeSelect.append(h("option", { value: opt.type }, opt.label));
-    }
-    this.typeSelect.addEventListener("change", () => this.onTypeChange());
-    this.intervalInput = this.numberInput("Interval", "1", "59");
-    this.intervalUnit = h("span", { class: "af-schedule-unit" }, "minutes");
-    this.intervalRow = fieldGroup(
-      "Run every",
-      h("div", { class: "af-schedule-row" }, this.intervalInput, this.intervalUnit)
-    );
-    this.hourInput = this.numberInput("Hour", "1", "12");
-    this.minuteInput = this.numberInput("Minute", "0", "59");
-    this.meridiemSelect = h("select", { class: "af-input af-schedule-meridiem" });
-    this.meridiemSelect.setAttribute("aria-label", "AM/PM");
-    this.meridiemSelect.append(h("option", { value: "AM" }, "AM"), h("option", { value: "PM" }, "PM"));
-    this.meridiemSelect.addEventListener("change", () => this.sync());
-    this.hourGroup = h(
-      "span",
-      { class: "af-schedule-clock" },
-      this.hourInput,
-      h("span", { class: "af-schedule-sep" }, ":")
-    );
-    this.timeRow = fieldGroup("Time", h("div", { class: "af-schedule-row" }, this.hourGroup, this.minuteInput, this.meridiemSelect));
-    this.timeLabel = this.timeRow.firstElementChild;
-    const weekdayGroup = h("div", { class: "af-weekdays" });
-    weekdayGroup.setAttribute("role", "group");
-    weekdayGroup.setAttribute("aria-label", "Days of the week");
-    for (const day of WEEKDAY_DISPLAY) {
-      const btn = h("button", { type: "button", class: "af-weekday" }, day.letter);
-      btn.setAttribute("aria-label", day.name);
-      btn.setAttribute("aria-pressed", "false");
-      btn.addEventListener("click", () => this.toggleWeekday(day.weekday));
-      this.weekdayButtons.push(btn);
-      weekdayGroup.append(btn);
-    }
-    this.weekdayRow = fieldGroup("Days", weekdayGroup);
-    this.domInput = this.numberInput("Day of month", "1", "31");
-    this.domRow = field("Day of month", this.domInput);
-    this.rawInput = h("input", { type: "text", class: "af-input", placeholder: "0 9 * * 1-5", autocomplete: "off" });
-    this.rawInput.setAttribute("aria-label", "Cron expression");
-    this.rawInput.addEventListener("input", () => this.sync());
-    this.rawRow = field("Cron expression", this.rawInput);
-    this.humanLine = h("p", { class: "af-schedule-human" });
-    this.humanLine.setAttribute("aria-live", "polite");
-    this.cronOut = h("input", { type: "text", class: "af-input af-schedule-cron", readOnly: true, tabIndex: -1 });
-    this.cronOut.setAttribute("aria-label", "Generated cron");
-    this.previewRow = h("div", { class: "af-schedule-preview" }, this.humanLine, this.cronOut);
-    this.rows = [
-      field("Schedule", this.typeSelect),
-      this.intervalRow,
-      this.timeRow,
-      this.weekdayRow,
-      this.domRow,
-      this.rawRow,
-      this.previewRow
-    ];
-    this.reset();
-  }
-  numberInput(label, min, max) {
-    const el2 = h("input", { type: "number", class: "af-input af-schedule-num", min, max, autocomplete: "off" });
-    el2.setAttribute("aria-label", label);
-    el2.addEventListener("input", () => this.sync());
-    return el2;
-  }
-  /** Seeds a brand-new task: daily at 9:00 AM, with every other type's fields
-   *  carrying valid defaults so switching type never lands on an empty input. The
-   *  same defaults the TUI picker resets to. */
-  reset() {
-    this.typeSelect.value = "daily";
-    this.intervalInput.value = "15";
-    this.hourInput.value = "9";
-    this.minuteInput.value = "00";
-    this.meridiemSelect.value = "AM";
-    this.domInput.value = "1";
-    this.rawInput.value = "";
-    this.weekdaysOn.clear();
-    this.weekdaysOn.add(1);
-    this.sync();
-  }
-  /**
-   * Seeds the picker from an existing task's cron: the matching preset if the
-   * expression is one of the shapes the model emits, otherwise Custom holding the
-   * original text verbatim. An empty expression (e.g. a watch task being switched to
-   * a cron trigger) keeps the new-task defaults rather than dropping into an empty
-   * Custom field.
-   */
-  seed(cronExpr) {
-    this.reset();
-    if (cronExpr.trim() === "") {
+function taskFormLoader(load = importTaskForm) {
+  let loaded = null;
+  let loading = null;
+  return (open, stillWanted, failed) => {
+    if (loaded) {
+      open(loaded);
       return;
     }
-    const { schedule: s } = parseCron(cronExpr);
-    this.typeSelect.value = s.type;
-    switch (s.type) {
-      case "everyNMinutes":
-      case "everyNHours":
-        if (s.interval !== void 0 && s.interval > 0) {
-          this.intervalInput.value = String(s.interval);
-        }
-        break;
-      case "hourly":
-        this.minuteInput.value = pad22(s.minute ?? 0);
-        break;
-      case "daily":
-        this.setClock(s.hour ?? 0, s.minute ?? 0);
-        break;
-      case "weekly":
-        this.setClock(s.hour ?? 0, s.minute ?? 0);
-        this.weekdaysOn.clear();
-        for (const d of s.weekdays ?? []) {
-          this.weekdaysOn.add(d);
-        }
-        break;
-      case "monthly":
-        this.setClock(s.hour ?? 0, s.minute ?? 0);
-        if (s.dayOfMonth !== void 0 && s.dayOfMonth > 0) {
-          this.domInput.value = String(s.dayOfMonth);
-        }
-        break;
-      default:
-        this.rawInput.value = s.raw ?? cronExpr;
-        break;
+    if (!loading) {
+      loading = load().then((m) => loaded = m, (e) => {
+        loading = null;
+        throw e;
+      });
     }
-    this.sync();
-  }
-  /** Splits a 24-hour time into the 12-hour hour + AM/PM cells (to12Hour). */
-  setClock(hour24, minute) {
-    let h12 = hour24;
-    let pm = false;
-    if (hour24 === 0) {
-      h12 = 12;
-    } else if (hour24 === 12) {
-      pm = true;
-    } else if (hour24 > 12) {
-      h12 = hour24 - 12;
-      pm = true;
-    }
-    this.hourInput.value = String(h12);
-    this.minuteInput.value = pad22(minute);
-    this.meridiemSelect.value = pm ? "PM" : "AM";
-  }
-  toggleWeekday(weekday) {
-    if (this.weekdaysOn.has(weekday)) {
-      this.weekdaysOn.delete(weekday);
-    } else {
-      this.weekdaysOn.add(weekday);
-    }
-    this.sync();
-  }
-  get type() {
-    return this.typeSelect.value;
-  }
-  /** Switching INTO Custom prefills the raw field with the cron the previous preset
-   *  generated (when it is empty), so the escape hatch starts from a working
-   *  expression rather than blank — the TUI does the same. */
-  onTypeChange() {
-    if (this.type === "custom" && this.rawInput.value.trim() === "") {
-      this.rawInput.value = this.cronOut.value;
-    }
-    this.sync();
-  }
-  /** Materializes the current cell state into a canonical Schedule, clamping the
-   *  numeric cells so the generated cron is always well-formed (Custom's raw text
-   *  excepted — the daemon validates that). */
-  schedule() {
-    switch (this.type) {
-      case "everyNMinutes":
-        return { type: "everyNMinutes", interval: clampField(this.intervalInput.value, 1, 59, 15) };
-      case "everyNHours":
-        return { type: "everyNHours", interval: clampField(this.intervalInput.value, 1, 23, 1) };
-      case "hourly":
-        return { type: "hourly", minute: clampField(this.minuteInput.value, 0, 59, 0) };
-      case "daily":
-        return { type: "daily", hour: this.hour24(), minute: clampField(this.minuteInput.value, 0, 59, 0) };
-      case "weekly":
-        return {
-          type: "weekly",
-          hour: this.hour24(),
-          minute: clampField(this.minuteInput.value, 0, 59, 0),
-          weekdays: [...this.weekdaysOn]
-        };
-      case "monthly":
-        return {
-          type: "monthly",
-          hour: this.hour24(),
-          minute: clampField(this.minuteInput.value, 0, 59, 0),
-          dayOfMonth: clampField(this.domInput.value, 1, 31, 1)
-        };
-      default:
-        return { type: "custom", raw: this.rawInput.value.trim() };
-    }
-  }
-  hour24() {
-    const h2 = clampField(this.hourInput.value, 1, 12, 12);
-    const pm = this.meridiemSelect.value === "PM";
-    if (pm) {
-      return h2 === 12 ? 12 : h2 + 12;
-    }
-    return h2 === 12 ? 0 : h2;
-  }
-  /** The cron expression the form submits — always live off the current state. */
-  cron() {
-    return cron(this.schedule());
-  }
-  /** Re-applies the per-type row visibility and preview. The task form calls this
-   *  after showing the picker again (switching the trigger back to cron), which
-   *  unhides every row wholesale. */
-  refresh() {
-    this.sync();
-  }
-  /** A user-facing message for an unsavable schedule, or null when it is good to
-   *  save. The daemon re-validates the expression itself (it always has); these are
-   *  the picker-level constraints that would otherwise generate a nonsense cron. */
-  validate() {
-    if (this.type === "custom" && this.rawInput.value.trim() === "") {
-      return "Enter a cron expression.";
-    }
-    if (this.type === "weekly" && this.weekdaysOn.size === 0) {
-      return "Select at least one day.";
-    }
-    return null;
-  }
-  /** Shows only the cells the selected type needs, and refreshes the preview + the
-   *  read-only generated cron. Runs on every edit, so what the user reads is always
-   *  what a submit would store. */
-  sync() {
-    const type = this.type;
-    const isClock = type === "daily" || type === "weekly" || type === "monthly";
-    this.intervalRow.hidden = type !== "everyNMinutes" && type !== "everyNHours";
-    this.intervalUnit.textContent = type === "everyNHours" ? "hours" : "minutes";
-    this.intervalInput.max = type === "everyNHours" ? "23" : "59";
-    this.timeRow.hidden = !isClock && type !== "hourly";
-    this.hourGroup.hidden = !isClock;
-    this.meridiemSelect.hidden = !isClock;
-    this.timeLabel.textContent = isClock ? "Time" : "Minute past the hour";
-    this.weekdayRow.hidden = type !== "weekly";
-    this.domRow.hidden = type !== "monthly";
-    this.rawRow.hidden = type !== "custom";
-    for (let i = 0; i < this.weekdayButtons.length; i++) {
-      const on = this.weekdaysOn.has(WEEKDAY_DISPLAY[i].weekday);
-      this.weekdayButtons[i].setAttribute("aria-pressed", on ? "true" : "false");
-      this.weekdayButtons[i].classList.toggle("af-weekday-on", on);
-    }
-    const s = this.schedule();
-    this.humanLine.textContent = describe(s);
-    this.cronOut.value = cron(s);
-    this.previewRow.hidden = previewIsRedundant(s);
-  }
-};
-function pad22(n) {
-  return String(n).padStart(2, "0");
-}
-function taskFormModal(opts) {
-  const { handle, body, confirmBtn } = modalChrome({
-    title: opts.title,
-    confirmLabel: opts.confirmLabel,
-    confirmClass: "af-primary",
-    onCancel: opts.onCancel
-  });
-  const nameInput = h("input", { type: "text", class: "af-input", placeholder: "Task name", autocomplete: "off" });
-  nameInput.setAttribute("aria-label", "Task name");
-  const projectSelect = h("select", { class: "af-input" });
-  projectSelect.setAttribute("aria-label", "Project");
-  if (opts.projects.length === 0) {
-    const opt = h("option", { value: "" }, "Add a project first.");
-    opt.disabled = true;
-    opt.selected = true;
-    projectSelect.append(opt);
-    confirmBtn.disabled = true;
-  } else {
-    for (const p of opts.projects) {
-      projectSelect.append(h("option", { value: p }, projectLabel(p)));
-    }
-    if (opts.defaultProject && opts.projects.includes(opts.defaultProject)) {
-      projectSelect.value = opts.defaultProject;
-    }
-  }
-  const triggerSelect = h("select", { class: "af-input" });
-  triggerSelect.setAttribute("aria-label", "Trigger type");
-  triggerSelect.append(h("option", { value: "cron" }, "Cron schedule"));
-  triggerSelect.append(h("option", { value: "watch" }, "Watch command"));
-  if (opts.seed) {
-    triggerSelect.append(h("option", { value: "none" }, "No trigger"));
-  }
-  const picker = new SchedulePicker();
-  const watchInput = h("input", { type: "text", class: "af-input", placeholder: "tail -F events.log", autocomplete: "off" });
-  watchInput.setAttribute("aria-label", "Watch command");
-  const watchField = field("Watch command", watchInput);
-  watchField.hidden = true;
-  const noTriggerReason = h("p", { class: "af-muted" });
-  noTriggerReason.textContent = "The task saves with no trigger.";
-  const noTriggerField = fieldGroup("Trigger", noTriggerReason);
-  noTriggerField.hidden = true;
-  const syncTriggerFields = () => {
-    const isWatch = triggerSelect.value === "watch";
-    const isNone = triggerSelect.value === "none";
-    for (const row of picker.rows) {
-      row.hidden = isWatch || isNone;
-    }
-    watchField.hidden = !isWatch;
-    noTriggerField.hidden = !isNone;
-    if (!isWatch && !isNone) {
-      picker.refresh();
-    }
+    loading.then((m) => {
+      if (stillWanted()) open(m);
+    }, failed);
   };
-  triggerSelect.addEventListener("change", syncTriggerFields);
-  const promptArea = h("textarea", { class: "af-input af-textarea", placeholder: "Prompt to deliver ({{line}} for the watch line)", rows: 3 });
-  promptArea.setAttribute("aria-label", "Prompt");
-  const targetInput = h("input", { type: "text", class: "af-input", placeholder: "Target session (optional)", autocomplete: "off" });
-  targetInput.setAttribute("aria-label", "Target session");
-  const onCompleteSelect = h("select", { class: "af-input", disabled: true });
-  onCompleteSelect.setAttribute("aria-label", "On done");
-  const seedOnComplete = opts.seed?.on_complete ?? "";
-  onCompleteSelect.append(h("option", { value: seedOnComplete }, seedOnComplete ? seedOnComplete[0].toUpperCase() + seedOnComplete.slice(1) : "Default"));
-  const onCompleteHint = h("span", { class: "af-modal-hint af-on-complete-hint", id: "af-task-on-complete-hint" });
-  onCompleteSelect.setAttribute("aria-describedby", onCompleteHint.id);
-  const onCompleteField = field("On done", onCompleteSelect);
-  onCompleteField.append(onCompleteHint);
-  const onCompleteReason = h("p", { class: "af-muted" });
-  const onCompleteReasonField = fieldGroup("On done", onCompleteReason);
-  const syncOnComplete = () => {
-    const reason = onCompleteUnavailableReason(targetInput.value);
-    onCompleteField.hidden = reason !== null;
-    onCompleteReasonField.hidden = reason === null;
-    onCompleteReason.textContent = reason ?? "";
-  };
-  targetInput.addEventListener("input", syncOnComplete);
-  const deliverSelect = h(
-    "select",
-    { class: "af-input" },
-    h("option", { value: "" }, "Type into the session"),
-    h("option", { value: "mail" }, "Send as af mail")
-  );
-  deliverSelect.setAttribute("aria-label", "Delivery");
-  const deliverHintEl = h("span", { class: "af-modal-hint", id: "af-task-deliver-hint" });
-  deliverSelect.setAttribute("aria-describedby", deliverHintEl.id);
-  const deliverField = field("Delivery", deliverSelect);
-  deliverField.append(deliverHintEl);
-  const syncDeliver = () => {
-    deliverField.hidden = targetInput.value.trim() === "" && deliverSelect.value !== "mail";
-    deliverHintEl.textContent = deliverHint(deliverSelect.value);
-  };
-  targetInput.addEventListener("input", syncDeliver);
-  deliverSelect.addEventListener("change", syncDeliver);
-  const capInput = h("input", { type: "text", inputMode: "numeric", class: "af-input", placeholder: "0 \xB7 unlimited", autocomplete: "off" });
-  capInput.setAttribute("aria-label", "Max concurrent runs");
-  const capField = field("Max concurrent runs", capInput);
-  const capReason = h("p", { class: "af-muted" });
-  const capReasonField = fieldGroup("Max concurrent runs", capReason);
-  const syncCap = () => {
-    const reason = capUnavailableReason(
-      triggerSelect.value === "watch" ? "watch" : triggerSelect.value === "none" ? "none" : "cron",
-      targetInput.value
-    );
-    capField.hidden = reason !== null;
-    capReasonField.hidden = reason === null;
-    capReason.textContent = reason ?? "";
-  };
-  targetInput.addEventListener("input", syncCap);
-  triggerSelect.addEventListener("change", syncCap);
-  let onCompleteOptions = [];
-  const renderOnCompleteHint = () => {
-    onCompleteHint.textContent = onCompleteOptions.find((option) => option.value === onCompleteSelect.value)?.hint ?? "";
-  };
-  onCompleteSelect.addEventListener("change", renderOnCompleteHint);
-  void opts.loadOnComplete().then((options) => {
-    onCompleteOptions = options;
-    const choices = [...options];
-    if (seedOnComplete && !choices.some((option) => option.value === seedOnComplete)) {
-      choices.push({ value: seedOnComplete, hint: "" });
-    }
-    onCompleteSelect.replaceChildren();
-    for (const { value } of choices) {
-      onCompleteSelect.append(h("option", { value }, value[0].toUpperCase() + value.slice(1)));
-    }
-    onCompleteSelect.value = seedOnComplete || choices[0]?.value || "";
-    onCompleteSelect.disabled = false;
-    renderOnCompleteHint();
-  }).catch(() => {
-    onCompleteHint.textContent = "Choices unavailable \xB7 current value kept.";
-  });
-  const hostSelect = h("select", { class: "af-input" });
-  hostSelect.setAttribute("aria-label", "Host");
-  const hostHint = h("span", { class: "af-modal-hint", id: "af-task-host-hint" });
-  hostSelect.setAttribute("aria-describedby", hostHint.id);
-  const keepHost = opts.seed?.host ?? "";
-  let hostOptions = [];
-  let hostTouched = false;
-  const renderHosts = () => {
-    const previous = hostSelection(hostTouched, hostSelect.value, keepHost);
-    hostSelect.replaceChildren(h("option", { value: "" }, "Repo backend"));
-    for (const o of hostOptions) {
-      const opt = h("option", { value: o.name }, o.status === "available" ? o.name : `${o.name} \u2014 unavailable`);
-      if (o.status !== "available") opt.disabled = true;
-      hostSelect.append(opt);
-    }
-    if (keepHost !== "" && !hostOptions.some((o) => o.name === keepHost)) {
-      hostSelect.append(h("option", { value: keepHost }, keepHost));
-    }
-    hostSelect.value = previous;
-    if (hostSelect.value !== previous) hostSelect.value = "";
-    const chosen = hostOptions.find((o) => o.name === hostSelect.value);
-    hostHint.textContent = chosen && chosen.status !== "available" ? chosen.reason ?? "" : "";
-  };
-  const hostField = field("Host", hostSelect);
-  hostField.append(hostHint);
-  renderHosts();
-  hostSelect.addEventListener("change", () => {
-    hostTouched = true;
-    renderHosts();
-  });
-  let hostSeq = 0;
-  const loadHostsFor = (repoPath) => {
-    const seq = ++hostSeq;
-    void opts.loadHosts(repoPath).then((hosts) => {
-      if (seq !== hostSeq) return;
-      hostOptions = hosts;
-      renderHosts();
-    }).catch(() => {
-      if (seq !== hostSeq) return;
-      hostOptions = [];
-      renderHosts();
-      hostHint.textContent = "Hosts unavailable \xB7 current value kept.";
-    });
-  };
-  projectSelect.addEventListener("change", () => loadHostsFor(projectSelect.value));
-  const programSelect = h("select", { class: "af-input" });
-  programSelect.setAttribute("aria-label", "Program");
-  const keepProgram = opts.seed?.program ?? "";
-  let programs = programChoices(null, keepProgram);
-  const renderPrograms = () => {
-    const previous = programSelect.value;
-    programSelect.replaceChildren();
-    for (const choice of programs) {
-      programSelect.append(h("option", { value: choice.value }, choice.label));
-    }
-    programSelect.value = programs.some((c) => c.value === previous) ? previous : PROGRAM_REPO_DEFAULT;
-  };
-  renderPrograms();
-  let programSeq = 0;
-  const loadProgramsFor = (repoPath) => {
-    const seq = ++programSeq;
-    void opts.loadPrograms(repoPath).then((catalog) => {
-      if (seq !== programSeq) {
-        return;
-      }
-      programs = programChoices(catalog, keepProgram);
-      renderPrograms();
-    }).catch(() => {
-      if (seq !== programSeq) {
-        return;
-      }
-      programs = programChoices(null, keepProgram);
-      renderPrograms();
-    });
-  };
-  projectSelect.addEventListener("change", () => loadProgramsFor(projectSelect.value));
-  if (opts.seed) {
-    const s = opts.seed;
-    nameInput.value = s.name ?? "";
-    const isWatch = !!(s.watch_cmd && s.watch_cmd.trim() !== "");
-    const isCron = !!(s.cron_expr && s.cron_expr.trim() !== "");
-    triggerSelect.value = isWatch ? "watch" : isCron ? "cron" : "none";
-    picker.seed(s.cron_expr ?? "");
-    watchInput.value = s.watch_cmd ?? "";
-    syncTriggerFields();
-    promptArea.value = s.prompt ?? "";
-    targetInput.value = s.target_session ?? "";
-    deliverSelect.value = s.deliver === "mail" ? "mail" : "";
-    capInput.value = s.max_concurrent_runs ? String(s.max_concurrent_runs) : "";
-    programSelect.value = s.program ?? "";
-  }
-  loadProgramsFor(projectSelect.value);
-  loadHostsFor(projectSelect.value);
-  syncOnComplete();
-  syncDeliver();
-  syncCap();
-  body.append(
-    field("Name", nameInput),
-    field("Project", projectSelect),
-    field("Trigger", triggerSelect),
-    ...picker.rows,
-    watchField,
-    noTriggerField,
-    field("Prompt", promptArea),
-    field("Target session", targetInput),
-    deliverField,
-    onCompleteField,
-    onCompleteReasonField,
-    capField,
-    capReasonField,
-    hostField,
-    field("Program", programSelect)
-  );
-  const card = handle.el.firstElementChild;
-  asForm(card, () => {
-    const trigger = triggerSelect.value === "watch" ? "watch" : triggerSelect.value === "none" ? "none" : "cron";
-    const name = nameInput.value.trim();
-    const watchCmd = watchInput.value.trim();
-    const prompt = promptArea.value.trim();
-    if (name === "" || projectSelect.value === "") {
-      handle.setError("Enter a name and choose a project.");
-      return;
-    }
-    if (trigger === "none" && (opts.seed === void 0 || opts.seed.enabled)) {
-      handle.setError("An enabled task needs a trigger \u2014 pick cron or watch, or disable the task first.");
-      return;
-    }
-    const scheduleErr = trigger === "cron" ? picker.validate() : null;
-    if (scheduleErr !== null) {
-      handle.setError(scheduleErr);
-      return;
-    }
-    const cron2 = trigger === "cron" ? picker.cron() : "";
-    if (trigger === "cron" && prompt === "") {
-      handle.setError("Enter a prompt.");
-      return;
-    }
-    if (trigger === "watch" && watchCmd === "") {
-      handle.setError("Enter a watch command.");
-      return;
-    }
-    let maxConcurrentRuns = 0;
-    if (capUnavailableReason(trigger, targetInput.value) === null) {
-      const parsed = parseCapInput(capInput.value);
-      if (parsed === null) {
-        handle.setError("Max concurrent runs must be a non-negative integer.");
-        return;
-      }
-      maxConcurrentRuns = parsed;
-    }
-    const deliverErr = deliverRefusal(deliverSelect.value, targetInput.value);
-    if (deliverErr !== null) {
-      handle.setError(deliverErr);
-      return;
-    }
-    handle.setError(null);
-    opts.onSubmit({
-      name,
-      projectPath: projectSelect.value,
-      trigger,
-      cron: cron2,
-      watchCmd,
-      prompt: promptArea.value,
-      targetSession: targetInput.value.trim(),
-      // The RAW (untrimmed) field value so patchedTargetSession's byte
-      // comparison can tell an untouched verbatim-seeded save from an explicit
-      // whitespace retarget (the field is seeded VERBATIM but submit trims).
-      // buildTask / the add flow ignore this field.
-      targetSessionRaw: targetInput.value,
-      onComplete: onCompleteSelect.value,
-      deliver: deliverSelect.value,
-      maxConcurrentRuns,
-      host: hostSelect.value,
-      program: programSelect.value
-    });
-  });
-  queueMicrotask(() => nameInput.focus());
-  return handle;
-}
-function addTaskModal(projects, defaultProject2, callbacks) {
-  return taskFormModal({
-    title: "Add task",
-    confirmLabel: "Add",
-    projects,
-    defaultProject: defaultProject2,
-    loadPrograms: callbacks.loadPrograms,
-    loadOnComplete: callbacks.loadOnComplete,
-    loadHosts: callbacks.loadHosts,
-    onSubmit: callbacks.onSubmit,
-    onCancel: callbacks.onCancel
-  });
-}
-function editTaskModal(projects, task, callbacks) {
-  return taskFormModal({
-    title: "Edit task",
-    confirmLabel: "Save",
-    projects,
-    defaultProject: task.project_path,
-    seed: task,
-    loadPrograms: callbacks.loadPrograms,
-    loadOnComplete: callbacks.loadOnComplete,
-    loadHosts: callbacks.loadHosts,
-    onSubmit: callbacks.onSubmit,
-    onCancel: callbacks.onCancel
-  });
-}
-function hostSelection(touched, current, seed) {
-  return touched ? current : seed;
 }
 
 // src/connection.ts
@@ -25335,10 +24859,15 @@ function requestProjectsResync() {
     refreshRegisteredProjects();
   }, 150);
 }
+var loadTaskForm = taskFormLoader();
+function withTaskForm(open) {
+  const tok = token;
+  const generation = modalGeneration;
+  loadTaskForm(open, () => token === tok && modalGeneration === generation && !modal, () => showTransientNotice(TASK_FORM_FAILED, false));
+}
 function openAddTask() {
-  const projects = pickerProjects(store.get().sessions, store.get().tasks, projectRoots(store.get().registeredProjects));
-  openModal(
-    addTaskModal(projects, store.get().selectedProject, {
+  withTaskForm((form) => openModal(
+    form.addTaskModal(pickerProjects(store.get().sessions, store.get().tasks, projectRoots(store.get().registeredProjects)), store.get().selectedProject, {
       loadPrograms,
       loadOnComplete: () => listOnComplete(token ?? ""),
       loadHosts,
@@ -25365,12 +24894,11 @@ function openAddTask() {
       },
       onCancel: closeModal
     })
-  );
+  ));
 }
 function openEditTask(task) {
-  const projects = pickerProjects(store.get().sessions, store.get().tasks, projectRoots(store.get().registeredProjects));
-  openModal(
-    editTaskModal(projects, task, {
+  withTaskForm((form) => openModal(
+    form.editTaskModal(pickerProjects(store.get().sessions, store.get().tasks, projectRoots(store.get().registeredProjects)), task, {
       loadPrograms,
       loadOnComplete: () => listOnComplete(token ?? ""),
       loadHosts,
@@ -25414,7 +24942,7 @@ function openEditTask(task) {
       },
       onCancel: closeModal
     })
-  );
+  ));
 }
 async function toggleTask(task) {
   const tok = token;
@@ -25547,7 +25075,7 @@ function doProposal() {
   }
   const sessionId = sel.id;
   const attached = sessionTabs(sel).filter((t) => t.kind === TabKind.Docs && typeof t.proposal === "string" && t.proposal !== "").map((t) => t.proposal);
-  const run = (verb, describe2) => {
+  const run = (verb, describe) => {
     const tok = token;
     if (tok === null || !modal) {
       return;
@@ -25557,7 +25085,7 @@ function doProposal() {
     void verb(tok).then((r) => {
       if (modal === m) closeModal();
       requestResync();
-      const note = describe2(r);
+      const note = describe(r);
       if (note !== null) surfaceNotice(note);
     }).catch((e) => {
       if (isMutationCommittedError(e)) {

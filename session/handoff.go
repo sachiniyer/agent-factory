@@ -285,6 +285,39 @@ func (i *Instance) canHandoffLocked() bool {
 		i.lifecycleViewLocked().AdmitsRuntimeAction(RuntimeActionHandoff)
 }
 
+// moveToLocked is InstanceData.MoveTo: the backend move this row admits now,
+// read from memory only. A hook row moves back when the move's own gate on
+// its cleanup record admits it (MoveBackTeardownRefusal). Caller holds i.mu.
+func (i *Instance) moveToLocked() string {
+	if !i.lifecycleViewLocked().AdmitsRuntimeAction(RuntimeActionHandoff) {
+		return ""
+	}
+	if _, hook := i.backend.(*HookBackend); hook && i.moveBackTeardownRefusalLocked() == nil {
+		return "local"
+	}
+	return ""
+}
+
+// MoveTo is, on a client row, the daemon's projected InstanceData.MoveTo:
+// "local" when the row admits a move back from its hook sandbox, else "".
+func (i *Instance) MoveTo() string {
+	i.mu.RLock()
+	defer i.mu.RUnlock()
+	return i.projectedMoveTo
+}
+
+// ReconcileMoveTo mirrors the daemon's MoveTo onto a client row updated in
+// place, reporting whether it changed.
+func (i *Instance) ReconcileMoveTo(v string) bool {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	if i.projectedMoveTo == v {
+		return false
+	}
+	i.projectedMoveTo = v
+	return true
+}
+
 // currentAgentNameLocked is CurrentAgentName's already-locked half, for callers
 // holding i.mu (SwapAgentProgram builds the ledger entry inside its write lock,
 // and sync.RWMutex is not reentrant). TmuxSession.Program takes only the tmux

@@ -1,14 +1,35 @@
 // Voice input (#8736): the browser's own SpeechRecognition types what the user
 // says into one terminal, through the same paste path as the Paste key, and never
-// submits it. Only final results are inserted, stripped of every control
-// character and newline, so recognised text can neither press Enter nor drive the
-// terminal.
+// submits it. Recognised text is stripped of every control character and
+// newline, so it can neither press Enter nor drive the terminal.
+//
+// Words are typed while the user speaks (#8797). Recognisers revise the words
+// they have not finalised, so each new version is applied as the smallest edit:
+// keep the common start, backspace over the rest, paste the new end. The rule
+// that keeps this safe: af only ever deletes characters voice input itself typed
+// for text that is not final yet. The user's own input to that terminal — a
+// key, a paste, Enter, the phone's key bar, a click — freezes that text: it
+// stays as typed and nothing of it is deleted any more. Later versions skip as
+// many words as were typed and go on with the rest, after Enter on a fresh
+// line. What the terminal sends by itself (query replies, focus and wheel
+// reports) freezes nothing. A final result closes its text for good. Backspaces count
+// graphemes, the backspace is the only control byte this ever sends, and edits
+// come at most every EDIT_MS, always ending on the newest version. Unsettled
+// text is typed only up to its first grapheme of several code points (earlyText),
+// so one backspace removes exactly one code point in every program.
+//
+// The microphone stays on until it is turned off (#8798): when the browser ends
+// recognition by itself, after a pause, af starts it again, so silence is not a
+// failure. Restarts are spaced out, and a recogniser that keeps ending at once,
+// or will not start again without a tap, stops with a notice. After a pause of
+// QUIET_MS a phrase needs MIN_WORDS words before any of it is typed, so noise
+// stays out; after IDLE_MS without words the microphone turns off.
 //
 // The terminal is fixed when listening starts. The button stops gracefully: the
 // last word, which usually arrives just after the click, is still inserted while
 // the button reads "Finishing". Every other stop — Esc, a session or tab switch,
-// a disconnect, a hidden page, a silent recogniser — aborts and drops what is
-// pending.
+// a disconnect, a hidden page — aborts, keeps the words already typed, and
+// cancels a pending restart.
 //
 // Where recognition is missing (no constructor, or a plain-http page), or has
 // failed here before (Brave's desktop API has no service behind it; an iOS
@@ -25,7 +46,7 @@ export interface Recogniser {
   continuous: boolean;
   interimResults: boolean;
   processLocally?: boolean;
-  onresult: ((event: { resultIndex: number; results: ArrayLike<ArrayLike<{ transcript: string }> & { isFinal: boolean }> }) => void) | null;
+  onresult: ((event: { resultIndex: number; results: ArrayLike<ArrayLike<{ transcript: string; confidence?: number }> & { isFinal: boolean }> }) => void) | null;
   onerror: ((event: { error: string }) => void) | null;
   onend: (() => void) | null;
   start(): void;
@@ -59,6 +80,14 @@ export interface SpeechHost {
 /** Where recognised text goes: one terminal, fixed at start. */
 export interface VoiceTarget {
   paste(text: string): void;
+  /** Sends `count` backspaces: voice input's own corrections (#8797). */
+  erase(count: number): void;
+  /** Counts the user's own input to this terminal: keys, pastes, the key
+   *  bar, mouse clicks. Not voice input's own, and not what the terminal
+   *  sends by itself (replies to queries, focus and wheel reports). */
+  mark(): number;
+  /** The user's last input ended a line (Enter): the next words start it. */
+  lineStart(): boolean;
   notice(message: string): void;
   focus(): void;
   /** Opens the text sheet, synchronously (iOS raises the keyboard only then). */
@@ -79,13 +108,38 @@ export const VOICE_PRIVACY = "Your browser may send audio to its maker to turn i
 export const VOICE_NO_TERMINAL = "Voice input types into a terminal — select a session's terminal tab to use it.";
 export const VOICE_BLOCKED = "Microphone blocked — allow it for this site in the browser's settings, or tap the microphone again to dictate with the keyboard instead.";
 export const VOICE_SILENT = "Voice input stopped answering";
+export const VOICE_ENDED = "This browser ended voice input";
+export const VOICE_IDLE = "Voice input turned off after 10 minutes without words";
 export const VOICE_EMPTY = "Voice input ended without hearing anything";
+/** The least time between two interim edits (#8797): a few a second, the
+ *  newest version always last. A final result is typed at once. */
+export const EDIT_MS = 250;
 /** How long "Finishing" waits for the last result after the button is clicked. */
 export const FINISH_MS = 3000;
-/** How long a recogniser may go without any event before af stops trusting it. */
+/** How long a recogniser, in a browser where recognition never worked, may go
+ *  without any event at all before af stops trusting it. */
 export const SILENT_MS = 30000;
-/** An end by itself this soon after the start, with nothing heard, is the
- *  reported iOS failure; two in a row count as broken. */
+/** The wait before restarting a recogniser that ended by itself; doubled for
+ *  each quick empty end in a row. */
+export const RESTART_MS = 250;
+/** Quick empty ends in a row that stop listening: a recogniser that keeps
+ *  ending at once must not loop. */
+export const QUICK_ENDS = 3;
+/** Within this long of the last typed words everything heard goes in; after
+ *  a longer pause a phrase needs MIN_WORDS words first. */
+export const QUIET_MS = 10_000;
+export const MIN_WORDS = 3;
+/** After a pause, a final phrase shorter than MIN_WORDS is still typed when
+ *  the browser is at least this confident of it: "yes" after an agent's turn. */
+export const CONFIDENT = 0.8;
+/** After a pause, a short final phrase the browser is not sure of. */
+export function voiceUnsure(heard: string): string {
+  return `Heard "${sanitiseSpeech(heard)}" · after a pause, say three words or tap the microphone again`;
+}
+/** Without typed words for this long, the microphone turns off. */
+export const IDLE_MS = 10 * 60_000;
+/** An end by itself this soon after the start, with nothing heard, is a quick
+ *  empty end (the reported iOS failure); QUICK_ENDS in a row count as broken. */
 export const EMPTY_END_MS = 2000;
 
 /** Why recognition stopped, and whether the cause passes (a pause, a network
@@ -118,15 +172,117 @@ export function sanitiseSpeech(text: string): string {
   return text.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, " ").replace(/\s+/g, " ").trim();
 }
 
+type GraphemeSegmenter = { segment(text: string): Iterable<{ segment: string }> };
+let segmenter: GraphemeSegmenter | null | undefined;
+
+/** What one backspace removes, in order: grapheme clusters where the browser
+ *  can segment them, so an accented letter, a combining mark or an emoji
+ *  sequence is one; code points otherwise. */
+export function graphemes(text: string): string[] {
+  if (segmenter === undefined) {
+    const Segmenter = (Intl as unknown as { Segmenter?: new (locale: undefined, options: { granularity: "grapheme" }) => GraphemeSegmenter }).Segmenter;
+    segmenter = Segmenter ? new Segmenter(undefined, { granularity: "grapheme" }) : null;
+  }
+  return segmenter ? Array.from(segmenter.segment(text), (s) => s.segment) : Array.from(text);
+}
+
+/** The smallest edit from `typed` to `want`: keep the common start, erase the
+ *  rest of `typed`, insert the rest of `want`. */
+export function voiceEdit(typed: string, want: string): { erase: number; insert: string } {
+  const a = graphemes(typed);
+  const b = graphemes(want);
+  let same = 0;
+  while (same < a.length && same < b.length && a[same] === b[same]) same += 1;
+  return { erase: a.length - same, insert: b.slice(same).join("") };
+}
+
+type SpeechResults = ArrayLike<ArrayLike<{ transcript: string; confidence?: number }> & { isFinal: boolean }>;
+
+// Scripts written without spaces between words.
+const UNSPACED = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Thai}\p{Script=Lao}\p{Script=Khmer}\p{Script=Myanmar}]/u;
+type WordSegmenter = { segment(text: string): Iterable<{ segment: string }> };
+let wordSegmenter: WordSegmenter | null | undefined;
+
+/** Cleaned text as the words voice counts, each but the first carrying the
+ *  space before it, if any: joined, they give the text back exactly. Text in
+ *  a script without spaces is split with Intl.Segmenter's words, or into code
+ *  points where the browser has no segmenter. */
+export function speechWords(text: string): string[] {
+  const words: string[] = [];
+  for (const chunk of text.split(" ")) {
+    if (!chunk) continue;
+    let parts = [chunk];
+    if (UNSPACED.test(chunk)) {
+      if (wordSegmenter === undefined) {
+        const Segmenter = (Intl as unknown as { Segmenter?: new (locale: undefined, options: { granularity: "word" }) => WordSegmenter }).Segmenter;
+        wordSegmenter = Segmenter ? new Segmenter(undefined, { granularity: "word" }) : null;
+      }
+      parts = wordSegmenter ? Array.from(wordSegmenter.segment(chunk), (s) => s.segment) : Array.from(chunk);
+    }
+    parts.forEach((part, i) => words.push(i === 0 && words.length > 0 ? ` ${part}` : part));
+  }
+  return words;
+}
+
+/** The words as typed, from the first: its own space dropped. */
+function joinWords(words: string[]): string {
+  return words.join("").replace(/^ /, "");
+}
+
+/** A recogniser's results as one run of words (speechWords), and how many of
+ *  them are settled: the leading results that are final. Chrome on Android is
+ *  reported to deliver growing versions as separate results, each marked final
+ *  with confidence 0 ("hi", "hi there", "hi there how"): such a result counts
+ *  as unsettled, and one that the next result starts with is replaced by it. */
+export function runWords(results: SpeechResults): { words: string[]; settled: number; final: boolean; confidence: number[] } {
+  const texts: { text: string; final: boolean; confidence: number }[] = [];
+  for (let i = 0; i < results.length; i++) {
+    const result = results[i];
+    const best = result?.[0];
+    // NFC: an accented letter is then one code point wherever it can be.
+    texts.push({ text: sanitiseSpeech(best?.transcript ?? "").normalize("NFC"), final: Boolean(result?.isFinal) && best?.confidence !== 0, confidence: best?.confidence ?? 0 });
+  }
+  const run: string[] = [];
+  // Each word's result's confidence: none counts as 0.
+  const confidence: number[] = [];
+  let settled = 0;
+  let settling = true;
+  texts.forEach(({ text, final, confidence: sure }, i) => {
+    const next = texts[i + 1];
+    if (!final && text !== "" && next && (next.text === text || next.text.startsWith(text + " "))) return;
+    if (!final) settling = false;
+    if (text) run.push(text);
+    for (let n = speechWords(text).length; n > 0; n--) confidence.push(sure);
+    if (settling) settled = speechWords(run.join(" ")).length;
+  });
+  return { words: speechWords(run.join(" ")), settled, final: settling, confidence };
+}
+
+/** The start of unsettled text that may be typed early: up to the first
+ *  grapheme of more than one code point (an emoji sequence, an Indic
+ *  conjunct). Programs disagree on whether one backspace removes such a
+ *  grapheme or one code point of it, so what follows waits for the final
+ *  result, which is never corrected. Every backspace then removes one code
+ *  point, however the program counts. */
+export function earlyText(text: string): string {
+  let out = "";
+  for (const g of graphemes(text)) {
+    if (Array.from(g).length > 1) break;
+    out += g;
+  }
+  return out;
+}
+
 export class VoiceInput {
   private target: VoiceTarget | null = null;
   private recogniser: Recogniser | null = null;
   private current: VoiceState = "idle";
   private generation = 0;
-  private timer: unknown = null;
+  /** finish: the graceful stop's limit. watch: a new browser's first event.
+   *  edit: the pending interim edit. restart: the next run. idle: no words for
+   *  IDLE_MS. Every stop clears them all. */
+  private timers: Partial<Record<"finish" | "watch" | "edit" | "restart" | "idle", unknown>> = {};
   private closePrompt: (() => void) | null = null;
-  /** Consecutive quick empty ends, this page. */
-  private emptyEnds = 0;
   private readonly listeners = new Set<() => void>();
 
   constructor(private readonly host: SpeechHost) {}
@@ -207,14 +363,35 @@ export class VoiceInput {
     this.recogniser = recogniser;
     recogniser.lang = host.lang;
     recogniser.continuous = true;
-    recogniser.interimResults = false;
+    recogniser.interimResults = true;
     if (local) recogniser.processLocally = true;
-    // Each final result is inserted once, by index: some Android browsers
-    // deliver the same final result again in a later event.
-    const inserted = new Set<number>();
+    // The run's text as words, across all its results. Words before `closed`
+    // are done with: final and typed, or frozen. `typed` is what voice typed
+    // for the open words after them, `lead` its leading space. `mark` is the
+    // terminal's count of the user's own input when voice last looked.
+    // `wrote` says the next new text needs a leading space.
+    let closed = 0;
+    let typed = "";
+    let lead = "";
+    let mark = target.mark();
+    let lastEdit = -Infinity;
     let wrote = target.continues();
     let heard = false;
     let startedAt = 0;
+    let runs = 0;
+    let quickEnds = 0;
+    let lastWords = host.now();
+    // The unsure notice was shown in this pause.
+    let unsureSaid = false;
+    // Words heard after a pause and still held back by the threshold: said
+    // when the run ends or the microphone is turned off, never lost silently.
+    let held = "";
+    const sayHeld = (): void => {
+      if (held !== "" && !unsureSaid) target.notice(voiceUnsure(held));
+      if (held !== "") unsureSaid = true;
+      held = "";
+    };
+    const awake = (): void => this.arm("idle", IDLE_MS, () => { target.notice(voiceStopMessage(VOICE_IDLE, true)); this.abort(); });
     // Present but broken must not leave a dead button: unless the cause passes
     // and recognition has worked here, remember the failure, so the next tap
     // opens the sheet (it cannot open from here, outside a tap, and still
@@ -225,68 +402,159 @@ export class VoiceInput {
       target.notice(voiceStopMessage(reason, soft));
       this.abort();
     };
-    recogniser.onresult = (event) => {
-      if (generation !== this.generation) return;
-      heard = true;
-      for (let i = event.resultIndex; i < event.results.length; i++) {
-        const result = event.results[i];
-        if (!result?.isFinal || inserted.has(i)) continue;
-        inserted.add(i);
-        const text = sanitiseSpeech(result[0]?.transcript ?? "");
-        if (!text) continue;
+    // The user's own input since voice last looked freezes the open text: it
+    // stays as typed and nothing of it is deleted. Later versions skip as many
+    // words as were typed and go on with the rest; after Enter, with no
+    // leading space.
+    const sync = (): void => {
+      if (target.mark() === mark) return;
+      mark = target.mark();
+      closed += speechWords(typed.replace(/^ /, "")).length;
+      typed = "";
+      if (target.lineStart()) wrote = false;
+    };
+    let latest: SpeechResults | null = null;
+    // Brings the terminal to the newest results: settled words at once,
+    // other versions at most every EDIT_MS, the newest always last.
+    const apply = (now: boolean): void => {
+      if (!latest) return;
+      held = "";
+      sync();
+      const { words, settled, final, confidence } = runWords(latest);
+      const open = words.slice(closed);
+      const settles = settled > closed;
+      // After a pause, a phrase needs MIN_WORDS words before any of it is
+      // typed. A shorter one that settles goes in if the browser is confident
+      // of it; otherwise it is said once per pause, not typed.
+      if (typed === "" && open.length > 0 && open.length < MIN_WORDS && host.now() - lastWords > QUIET_MS) {
+        if (settled < words.length) { held = joinWords(open); return; }
+        if (!confidence.slice(closed).every((sure) => sure >= CONFIDENT)) {
+          if (!unsureSaid) target.notice(voiceUnsure(joinWords(open)));
+          unsureSaid = true;
+          closed = words.length;
+          return;
+        }
+      }
+      // An empty version erases nothing: wait for the next one, or the final.
+      if (open.length === 0) {
+        // An empty final leaves what was typed for it, as typed; the run's
+        // words, and so `closed`, do not include it.
+        if (final && typed !== "") typed = "";
+        return;
+      }
+      if (!settles && !now && host.now() - lastEdit < EDIT_MS) {
+        this.armEdit(lastEdit + EDIT_MS - host.now(), () => apply(true));
+        return;
+      }
+      // A new start gets a space after earlier text, unless it continues a
+      // word run without spaces (a freeze inside Chinese, say).
+      if (typed === "") lead = wrote && (closed === 0 || open[0].startsWith(" ")) ? " " : "";
+      // Settled words are typed whole; the unsettled rest only as far as it
+      // can be taken back exactly (earlyText).
+      const fixed = Math.max(0, Math.min(settled, words.length) - closed);
+      const head = fixed > 0 ? lead + joinWords(open.slice(0, fixed)) : "";
+      const rest = earlyText(fixed > 0 ? open.slice(fixed).join("") : joinWords(open));
+      const want = (fixed > 0 ? head + rest : lead + rest).replace(/ +$/, "");
+      if (want === "" && typed === "") return;
+      const { erase, insert } = voiceEdit(typed, want);
+      if (erase > 0) target.erase(erase);
+      if (insert !== "") target.paste(insert);
+      if (erase > 0 || insert !== "") {
+        typed = want;
+        if (want === "") lead = "";
+        wrote = true;
+        lastEdit = host.now();
+        mark = target.mark();
         host.store.set("worked", true);
         host.store.set("failed", false);
-        this.emptyEnds = 0;
-        target.paste(wrote ? ` ${text}` : text);
-        wrote = true;
+        lastWords = host.now();
+        unsureSaid = false;
+        awake();
       }
-      if (this.current === "listening") this.arm(SILENT_MS, () => fail(VOICE_SILENT, true));
+      if (settles) {
+        closed += fixed;
+        typed = typed.slice(head.length);
+        lead = typed.startsWith(" ") ? " " : "";
+      }
+    };
+    recogniser.onresult = (event) => {
+      if (generation !== this.generation) return;
+      this.clear("watch");
+      heard = true;
+      latest = event.results;
+      apply(false);
     };
     recogniser.onerror = (event) => {
       if (generation !== this.generation) return;
-      heard = true;
+      this.clear("watch");
       const { reason, passing } = voiceErrorReason(event.error);
-      if (reason) fail(reason, passing);
-      else this.abort();
+      // no-speech, aborted: the end follows, and listening goes on.
+      if (!reason) return;
+      // A browser that wants a new tap for each start refuses a restart.
+      if (runs > 0 && (event.error === "not-allowed" || event.error === "service-not-allowed")) {
+        target.notice(voiceStopMessage(VOICE_ENDED, true));
+        this.abort();
+        return;
+      }
+      fail(reason, passing);
     };
-    // An end by itself, at once and with nothing heard, is the reported iOS
-    // failure. Once is a hiccup; twice in a row, in a browser where
-    // recognition never worked, it is broken.
+    const begin = (): boolean => {
+      try { recogniser.start(); } catch { return false; }
+      startedAt = host.now();
+      heard = false;
+      return true;
+    };
+    // The browser ended recognition by itself, after a pause: start it again.
+    // A quick empty end, the reported iOS failure, is retried later each time;
+    // QUICK_ENDS in a row stop, remembered as broken where recognition never
+    // worked.
     recogniser.onend = () => {
       if (generation !== this.generation) return;
-      const empty = !heard && this.current === "listening" && host.now() - startedAt < EMPTY_END_MS;
-      if (!empty) { this.abort(); return; }
-      this.emptyEnds += 1;
-      // Once recognition has worked here, even repeated hiccups pass.
-      if (this.emptyEnds >= 2) { fail(VOICE_EMPTY, host.store.get("worked")); return; }
-      target.notice(voiceStopMessage(VOICE_EMPTY, true));
-      this.abort();
+      this.clear("watch");
+      if (this.timers.edit !== undefined) { this.clear("edit"); apply(true); }
+      sayHeld();
+      if (this.current !== "listening") { this.abort(); return; }
+      // Words left open stay as typed; the next run counts its results from 0.
+      closed = 0;
+      typed = "";
+      latest = null;
+      quickEnds = !heard && host.now() - startedAt < EMPTY_END_MS ? quickEnds + 1 : 0;
+      if (quickEnds >= QUICK_ENDS) { fail(VOICE_EMPTY, host.store.get("worked")); return; }
+      this.arm("restart", RESTART_MS * 2 ** quickEnds, () => {
+        runs += 1;
+        if (!begin()) { target.notice(voiceStopMessage(VOICE_ENDED, true)); this.abort(); }
+      });
     };
-    try {
-      recogniser.start();
-    } catch {
+    if (!begin()) {
       fail(voiceErrorReason("audio-capture").reason, false);
       return;
     }
-    startedAt = host.now();
     this.set("listening");
-    this.arm(SILENT_MS, () => fail(VOICE_SILENT, true));
+    awake();
+    // Where recognition never worked, a recogniser that never answers at all
+    // is broken. Silence after any answer is only a pause.
+    if (!host.store.get("worked")) this.arm("watch", SILENT_MS, () => fail(VOICE_SILENT, false));
   }
 
   /** The graceful stop: results already spoken still arrive, then idle. */
   finish(): void {
     if (this.current !== "listening" || !this.recogniser) return;
+    // Between two runs there is nothing left to wait for.
+    if (this.timers.restart !== undefined) { this.abort(); return; }
     this.set("finishing");
     try { this.recogniser.stop(); } catch { this.abort(); return; }
-    this.arm(FINISH_MS, () => this.abort());
+    this.clear("idle");
+    this.arm("finish", FINISH_MS, () => this.abort());
   }
 
   /** Stops at once and drops anything still in flight, the privacy question
    *  included. */
   abort(): void {
     this.generation += 1;
-    if (this.timer !== null) this.host.clearTimer(this.timer);
-    this.timer = null;
+    // Every stop leaves the words already typed: a pending correction and a
+    // pending restart go.
+    for (const timer of Object.values(this.timers)) this.host.clearTimer(timer);
+    this.timers = {};
     const close = this.closePrompt;
     this.closePrompt = null;
     close?.();
@@ -329,10 +597,26 @@ export class VoiceInput {
     return true;
   }
 
-  private arm(ms: number, run: () => void): void {
-    if (this.timer !== null) this.host.clearTimer(this.timer);
+  private arm(slot: keyof VoiceInput["timers"], ms: number, run: () => void): void {
+    this.clear(slot);
     const generation = this.generation;
-    this.timer = this.host.setTimer(() => { if (generation === this.generation) run(); }, ms);
+    this.timers[slot] = this.host.setTimer(() => {
+      delete this.timers[slot];
+      if (generation === this.generation) run();
+    }, Math.max(0, ms));
+  }
+
+  private clear(slot: keyof VoiceInput["timers"]): void {
+    const timer = this.timers[slot];
+    if (timer === undefined) return;
+    this.host.clearTimer(timer);
+    delete this.timers[slot];
+  }
+
+  /** One pending interim edit at a time; the newest results are read when it
+   *  runs. */
+  private armEdit(ms: number, run: () => void): void {
+    if (this.timers.edit === undefined) this.arm("edit", ms, run);
   }
 
   private set(state: VoiceState): void {

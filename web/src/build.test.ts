@@ -72,6 +72,19 @@ test("the Docs editor is a separate lazy bundle that the shell does not import",
   assert.match(lazy, /export\s*\{[^}]*DocsPane/, "the Docs bundle must export DocsPane");
 });
 
+// The task form is a lazy chunk (#8798's bundle budget): needed only after a
+// click on Add task or Edit, so the shell names it and does not carry it.
+test("the task form is a separate lazy chunk that the shell does not carry", () => {
+  execFileSync("node", ["build.mjs"], { cwd: webRoot, stdio: "pipe" });
+  const shell = readFileSync(join(webRoot, "dist", "af-web.js"), "utf8");
+  const chunk = readFileSync(join(webRoot, "dist", "lazy", "task-form.js"), "utf8");
+  assert.ok(shell.includes('"./lazy/task-form.js"'), "the shell must load the task form by its path");
+  assert.ok(!shell.includes("af-weekday-on"), "the schedule picker must not be in the shell");
+  assert.ok(chunk.includes("af-weekday-on"), "the schedule picker must be in the chunk");
+  assert.match(chunk, /export\s*\{[^}]*addTaskModal/, "the chunk must export addTaskModal");
+  assert.match(chunk, /export\s*\{[^}]*editTaskModal/, "the chunk must export editTaskModal");
+});
+
 // #6642 + #6669: a ```mermaid fence renders through mermaid 12, which is far
 // too big for either the shell or the Docs bundle — so it ships as its own
 // lazy DOCUMENT, dist/lazy/mermaid-frame.html, the whole library inlined into

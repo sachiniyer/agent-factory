@@ -110,9 +110,11 @@ func (m *Manager) publishEvent(t agentproto.EventType, payload any) {
 	// inherits it.
 	switch p := payload.(type) {
 	case session.InstanceData:
+		m.observeWebNotify(t, &p)
 		payload = p.ForClients()
 	case *session.InstanceData:
 		if p != nil {
+			m.observeWebNotify(t, p)
 			payload = p.ForClients()
 		}
 	}
