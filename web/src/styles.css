@@ -1592,7 +1592,7 @@ body[data-project-color] [data-af-theme="dark"] {
   color: var(--af-ink);
   font-weight: 600;
   outline: calc(var(--af-space-1) / 2) solid var(--af-accent);
-  outline-offset: calc(0 - var(--af-space-1) / 2);
+  outline-offset: calc(var(--af-space-1) * -0.5);
 }
 
 .af-term-actions[hidden] {
@@ -4467,7 +4467,7 @@ button[class], input[class], select[class], textarea[class] { font-size: var(--a
   .af-session-first .af-voice-words { display: none; }
   .af-session-first .af-term-voice[aria-pressed="true"] {
     outline: calc(var(--af-space-1) / 2) solid var(--af-accent);
-    outline-offset: calc(0 - var(--af-space-1) / 2);
+    outline-offset: calc(var(--af-space-1) * -0.5);
   }
   /* While the connection is down there is nothing to dictate into, and the
    * Reconnecting chip needs the room. */

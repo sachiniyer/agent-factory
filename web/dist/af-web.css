@@ -1269,7 +1269,7 @@ body[data-project-color] [data-af-theme=dark] {
   color: var(--af-ink);
   font-weight: 600;
   outline: calc(var(--af-space-1) / 2) solid var(--af-accent);
-  outline-offset: calc(0 - var(--af-space-1) / 2);
+  outline-offset: calc(var(--af-space-1) * -0.5);
 }
 .af-term-actions[hidden] {
   display: none;
@@ -3785,7 +3785,7 @@ textarea[class] {
   }
   .af-session-first .af-term-voice[aria-pressed=true] {
     outline: calc(var(--af-space-1) / 2) solid var(--af-accent);
-    outline-offset: calc(0 - var(--af-space-1) / 2);
+    outline-offset: calc(var(--af-space-1) * -0.5);
   }
   .af-session-first .af-appbar:has(> .af-term-conn:not([hidden])) .af-term-voice {
     display: none;
