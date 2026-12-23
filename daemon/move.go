@@ -59,7 +59,7 @@ func (m *Manager) MoveSessionBackend(req HandoffSessionRequest) (HandoffSessionR
 	if err != nil {
 		return HandoffSessionResponse{}, err
 	}
-	return m.runBackendMove(req, target, req.DiscardIgnored || req.DiscardIgnoredPaths != nil)
+	return m.runBackendMove(req, target, req.DiscardIgnored || len(req.DiscardIgnoredPaths) > 0)
 }
 
 // moveRequestTarget is the --backend a move request names, or why the request
@@ -71,7 +71,7 @@ func moveRequestTarget(req HandoffSessionRequest) (string, error) {
 		return "", fmt.Errorf("unknown backend %q: --backend must be hook or local", req.Backend)
 	case strings.TrimSpace(req.To) != "" || strings.TrimSpace(req.Account) != "":
 		return "", fmt.Errorf("--backend cannot be combined with --to or --account: a handoff changes one thing at a time")
-	case (req.DiscardIgnored || req.DiscardIgnoredPaths != nil) && target != "local":
+	case (req.DiscardIgnored || len(req.DiscardIgnoredPaths) > 0) && target != "local":
 		return "", fmt.Errorf("--discard-ignored applies only to --backend local: a move to a hook sandbox keeps ignored files in the local worktree")
 	}
 	return target, nil
@@ -264,7 +264,7 @@ func (m *Manager) moveRefusals(instance *session.Instance, key, toType string, d
 			add(err)
 		} else {
 			var seen *session.WorkspaceFacts // the list a dialog confirmed, if it sent one
-			if confirmed != nil {
+			if len(confirmed) > 0 {
 				seen = &session.WorkspaceFacts{Ignored: confirmed}
 			}
 			add(session.MoveBackRefusal(facts, discardIgnored, seen))
