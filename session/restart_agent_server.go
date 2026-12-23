@@ -263,6 +263,9 @@ func (i *Instance) AgentRuntimeReplaced() bool {
 // spawns, only while that exact fence is still the row's and the row is not
 // killed. A kill or archive that superseded it in the meantime starts nothing.
 func (i *Instance) RestartDeadAgentServer(ctx context.Context, persist func(*Instance) error, held InFlightOp) (InPlaceRecovery, error) {
+	if i.MoveOwnsDestination() {
+		return 0, errMoveOwnsDestination // only the move's recovery wakes it (#8656)
+	}
 	wakeCtx, wake, release, err := i.claimHostWake(ctx, false)
 	if err != nil {
 		return 0, err

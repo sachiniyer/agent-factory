@@ -130,6 +130,7 @@ var launchAdopted = func(hs *headlessServer, req agentLifecycleRequest, resp *ag
 		return err
 	}
 	resp.OK = true
+	resp.ResumedConversation = hs.inst.LaunchResumedConversation()
 	if conv := hs.inst.AgentConversation(); conv.HasID() {
 		resp.Conversation = &conv
 	}
@@ -185,7 +186,8 @@ type agentOKResponse struct {
 	OK bool `json:"ok"`
 	// Conversation is the conversation a launch came up on (#5571 W7.2); the
 	// daemon records it as it does for a local session.
-	Conversation *session.AgentConversationData `json:"conversation,omitempty"`
+	Conversation        *session.AgentConversationData `json:"conversation,omitempty"`
+	ResumedConversation string                         `json:"resumed_conversation,omitempty"` // see session.agentLaunchResp
 	// TabsRestored / TabsGone answer a restart adoption's Tabs.
 	TabsRestored []string `json:"tabs_restored,omitempty"`
 	TabsGone     []string `json:"tabs_gone,omitempty"`

@@ -60,6 +60,7 @@ func TestRecoverStartsClaudeOnARecordedIDNoTranscriptHolds(t *testing.T) {
 	restored, err := FromInstanceData(data)
 	require.NoError(t, err)
 	require.Equal(t, Lost, restored.GetStatus())
+	restored.setLaunchResumed(carryTestID) // an earlier launch had resumed
 	require.NoError(t, restored.Recover())
 
 	spawn := agentSpawnOf(*spawns, agentName)
@@ -67,6 +68,7 @@ func TestRecoverStartsClaudeOnARecordedIDNoTranscriptHolds(t *testing.T) {
 	require.NotContains(t, spawn, "--resume", "--resume of an unfiled id exits at launch")
 	require.Contains(t, spawn, "--session-id "+carryTestID, "the launch starts Claude on the recorded id")
 	require.Equal(t, carryTestID, restored.AgentConversation().ID, "the recorded id stays the record")
+	require.Empty(t, restored.LaunchResumedConversation(), "#8656: a start on the recorded id resumed nothing")
 }
 
 // A handoff made its incoming record durable before the spawn, and the daemon
