@@ -168,6 +168,8 @@ af tasks remove <id-or-name>
 
 Exactly one of `--cron` / `--watch-cmd` per task. On `update`, setting one trigger clears the other. `--target-session ""` explicitly reverts to create-a-session-per-run; omitting the flag leaves it untouched. `--project-path` moves the task to that repository; `--repo` still names the task's current project for authorization. `--program` accepts the same agent enum as `tasks add`; omitting it keeps the task's current program.
 
+A watch command is started again on every daemon start, upgrade and crash recovery, and af does not drop repeated lines. It should print only new events and keep its own cursor, or it repeats whatever it prints on startup — see [Restarts run the command again](tasks.md#restarts-run-the-command-again).
+
 ### Project binding
 
 A task is bound to exactly one project when it is created, and every run's worktree is created inside it. The binding comes from `--repo`, or from the current directory's project. The two flags on `update` do different jobs: `--repo` scopes *which* task may be edited and never re-binds one, while `--project-path <repo>` moves the task to another existing git repository — that path becomes both its new working directory and its project binding. So `af tasks update <id-or-name> --repo /repos/alpha --project-path /repos/beta` authorizes the task in alpha and moves it to beta.

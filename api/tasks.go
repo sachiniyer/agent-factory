@@ -149,7 +149,12 @@ var tasksAddCmd = &cobra.Command{
 		"and resolved there, since a path on this machine says nothing about the " +
 		"daemon's filesystem. The success line names the daemon URL beside the path. " +
 		"An omitted --program is left to the daemon's own default_program rather " +
-		"than resolved from this machine's config.",
+		"than resolved from this machine's config.\n\n" +
+		"A --watch-cmd command is started again on every daemon start, including " +
+		"af upgrade and crash recovery, and af does not drop lines it has seen before. " +
+		"Print only new events, and keep a cursor in a file so a restart resumes " +
+		"where the last run stopped. The command does not run while the daemon is down. See " +
+		"docs/tasks.md, \"Restarts run the command again\", for an example.",
 	RunE: func(cmd *cobra.Command, args []string) error {
 		log.Initialize(false)
 		defer log.Close()
