@@ -157,3 +157,24 @@ func TestResolveTaskDelivery_StoredProgramWithFlags(t *testing.T) {
 	assert.Equal(t, task.DeliverMail, f.mgr.resolveTaskDelivery(f.repoA, f.repoPath, req("resumed-claude"), true),
 		"a flagged command launches as stored; the claude override names the bare enum only")
 }
+
+// TestExplicitTaskMailToAMissingOffBoxTargetCreatesNothing: an explicit mail
+// task whose missing target would be created off this machine is refused
+// before the create, so no prompt-less session is left behind for every later
+// run to refuse (#8685 independent review, P3).
+func TestExplicitTaskMailToAMissingOffBoxTargetCreatesNothing(t *testing.T) {
+	f := newMailFixture(t)
+	r := f.mailReq("new-lane", "p") // explicit mail
+	r.Program, r.Host = "claude", "build-box"
+	_, _, _, created, err := f.mgr.deliverPromptWithOutcome(r)
+	require.Error(t, err)
+	assert.True(t, isTaskMailRefusal(err), "the refusal carries its wire lead: %v", err)
+	assert.True(t, isNotAttemptedErr(err), "nothing was attempted")
+	assert.Contains(t, err.Error(), "created off this machine")
+	assert.Empty(t, created.ID, "no session was created")
+	f.mgr.mu.Lock()
+	_, tracked := f.mgr.instances[daemonInstanceKey(f.repoA, "new-lane")]
+	f.mgr.mu.Unlock()
+	assert.False(t, tracked, "no session was created")
+	assert.Empty(t, f.mailTo(t, f.repoA, "new-lane"))
+}

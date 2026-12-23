@@ -306,7 +306,9 @@ that agent, and a session whose running agent and relaunch command disagree is t
 `mail` works for any agent: a target that cannot be woken keeps the mail and is flagged
 after 30 minutes, as below. An explicit `mail` to a session that cannot call back is
 refused with the reason: `tasks add` and `tasks update` refuse it when the target exists,
-and a run refuses to store it (`errored: task mail not stored … cannot read af mail`).
+and a run refuses to store it (`errored: task mail not stored … cannot read af mail`). A
+missing target that would be created off this machine is refused the same way, before
+anything is created.
 
 - **Nothing is typed into a busy session.** The mail is stored whatever the target is
   doing — working, attached in a TUI, or parked at a usage limit — and the run records

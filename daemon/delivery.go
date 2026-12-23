@@ -358,7 +358,7 @@ func (m *Manager) deliverPromptWithOutcome(req DeliverPromptRequest) (string, se
 	if req.Deliver == task.DeliverMail {
 		// Mail mode never types: no attach deferral and no limit park apply,
 		// because storing mail disturbs nothing (daemon/task_mail.go).
-		status, created, err := m.deliverTaskMail(repo.ID, req, exists)
+		status, created, err := m.deliverTaskMail(repo.ID, repo.WorkspacePath(), req, exists)
 		return status, session.PromptCouldNotConfirm, false, created, err
 	}
 	if exists {

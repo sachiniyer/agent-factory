@@ -129,7 +129,7 @@ var resolveDefaultDelivery = task.ResolveDelivery
 //
 // A busy, attached or usage-limited target still gets its mail — storing
 // disturbs nothing, and the pump decides when, or whether, to wake it.
-func (m *Manager) deliverTaskMail(repoID string, req DeliverPromptRequest, exists bool) (string, session.InstanceData, error) {
+func (m *Manager) deliverTaskMail(repoID, workspace string, req DeliverPromptRequest, exists bool) (string, session.InstanceData, error) {
 	var created session.InstanceData
 	if exists {
 		if err := m.taskMailTargetRefusal(repoID, req.Title); err != nil {
@@ -137,6 +137,12 @@ func (m *Manager) deliverTaskMail(repoID string, req DeliverPromptRequest, exist
 		}
 	}
 	if !exists {
+		// A session created off this machine cannot be known to get a callback
+		// until it exists; creating it first would leave a prompt-less session
+		// every later run refuses. Refuse before anything is made.
+		if kind, err := createBackendKind(CreateSessionRequest{Host: req.Host}, workspace); err != nil || kind != session.BackendLocal {
+			return "", session.InstanceData{}, taskMailUnreadableError(req.Title, "it would be created off this machine, where af cannot know it will get an af callback before it exists")
+		}
 		createReq := req
 		createReq.Prompt = ""
 		var err error
