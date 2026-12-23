@@ -70,18 +70,6 @@ func (i *Instance) PlanMoveCarry() (*MoveCarry, string) {
 // scratch directory the caller removes. On error nothing is installed.
 func (m *MoveSandbox) CarryConversation(mc *MoveCarry, stageDir string) (AgentConversationData, error) {
 	c := mc.c
-	stage := filepath.Join(stageDir, "store")
-	if err := afhome.MkdirAll(stage, 0o700); err != nil { // under <af home>/moves/<id>
-		return AgentConversationData{}, err
-	}
-	if _, err := carryConversationFileOutcome(c.srcRoot, ambientCarryRoot(stage), c.transcript, true); err != nil {
-		return AgentConversationData{}, fmt.Errorf("the transcript could not be read: %w", err)
-	}
-	if c.aux != "" {
-		if err := carryConversationTree(c.srcRoot, ambientCarryRoot(stage), c.aux); err != nil {
-			return AgentConversationData{}, fmt.Errorf("its per-session files could not be read: %w", err)
-		}
-	}
 	rename := func(rel string) string { return rel }
 	if c.agent == tmux.ProgramClaude {
 		// Claude files a conversation under its working directory, which the move
@@ -93,8 +81,8 @@ func (m *MoveSandbox) CarryConversation(mc *MoveCarry, stageDir string) (AgentCo
 		from, to := filepath.Dir(c.transcript), filepath.Join("projects", claudeProjectName(strings.TrimSpace(out)))
 		rename = func(rel string) string { return to + strings.TrimPrefix(rel, from) }
 	}
-	tarPath := filepath.Join(stageDir, "carry.tar")
-	if err := writeCarryTar(stage, tarPath, rename, rename(c.transcript)); err != nil {
+	tarPath, err := mc.stage(stageDir, rename)
+	if err != nil {
 		return AgentConversationData{}, err
 	}
 	f, err := os.Open(tarPath)
@@ -110,6 +98,31 @@ func (m *MoveSandbox) CarryConversation(mc *MoveCarry, stageDir string) (AgentCo
 		return AgentConversationData{}, fmt.Errorf("it could not be installed in the sandbox: %s: %w", strings.TrimSpace(string(out)), err)
 	}
 	return mc.conv, nil
+}
+
+// stage copies the located conversation into stageDir/store — the transcript
+// read whole, its per-session files with it — and archives it as
+// stageDir/carry.tar, names passed through rename. Both directions of a move
+// carry it this way (#8656 PR 3, PR 6).
+func (mc *MoveCarry) stage(stageDir string, rename func(string) string) (string, error) {
+	c := mc.c
+	stage := filepath.Join(stageDir, "store")
+	if err := afhome.MkdirAll(stage, 0o700); err != nil { // under <af home>/moves/<id>
+		return "", err
+	}
+	if _, err := carryConversationFileOutcome(c.srcRoot, ambientCarryRoot(stage), c.transcript, true); err != nil {
+		return "", fmt.Errorf("the transcript could not be read: %w", err)
+	}
+	if c.aux != "" {
+		if err := carryConversationTree(c.srcRoot, ambientCarryRoot(stage), c.aux); err != nil {
+			return "", fmt.Errorf("its per-session files could not be read: %w", err)
+		}
+	}
+	tarPath := filepath.Join(stageDir, "carry.tar")
+	if err := writeCarryTar(stage, tarPath, rename, rename(c.transcript)); err != nil {
+		return "", err
+	}
+	return tarPath, nil
 }
 
 // writeCarryTar streams every regular file under stage into the archive as
@@ -303,7 +316,7 @@ cp -Rp "$tmp/files/." "$store/"
 // tab, so the launch resumes it: only a carry proven installed is pinned.
 func WithMoveConversation(d InstanceData, conv AgentConversationData) InstanceData {
 	d.AgentConversation = cloneConversationData(&conv)
-	d.Tabs = moveTabs(d.Tabs, "", &conv)
+	d.Tabs = moveTabs(d.Tabs, d.TmuxName, &conv) // "" for a sandbox row
 	return d
 }
 

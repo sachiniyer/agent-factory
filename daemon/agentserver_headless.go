@@ -50,6 +50,7 @@ import (
 type headlessServer struct {
 	// moveSnaps holds the one move bundle this server took (#8656).
 	moveSnaps session.MoveSnapshotServer
+	moveConvs session.MoveSnapshotServer // the conversation archive (#8656 PR 6)
 	// adopted is set when this server was started over a preserved worktree
 	// (#5571 W8.6); its non-first-time launch respawns the agent there.
 	adopted bool
@@ -530,6 +531,8 @@ func (hs *headlessServer) newMux() *http.ServeMux {
 	mux.HandleFunc("/v1/agent/workspace-facts", rpcHandler(hs.WorkspaceFacts))
 	mux.HandleFunc("/v1/agent/move-snapshot", rpcHandlerCtx(hs.MoveSnapshot))
 	mux.HandleFunc("/v1/agent/move-stop", rpcHandler(hs.MoveStop))
+	mux.HandleFunc("/v1/agent/move-conversation", rpcHandler(hs.MoveConversation))
+	mux.HandleFunc("GET /v1/agent/move-conversation-archive", hs.moveConvs.ServeBundle)
 	mux.HandleFunc("GET /v1/agent/move-bundle", hs.moveSnaps.ServeBundle)
 	mux.HandleFunc("/v1/agent/stop", rpcHandler(hs.StopPreserving))
 	// W7.1: stop the agent and start it again in this workspace, resuming the
@@ -595,6 +598,7 @@ var agentServerWireFeatures = []string{
 	// and include_ignored on /v1/agent/workspace-facts — the sandbox side of a
 	// move back to local (#8656).
 	session.MoveSnapshotFeature,
+	session.MoveConversationFeature, // #8656 PR 6: see headlessServer.MoveConversation
 	// "editor": POST /v1/agent/editor and /v1/agent/relay?target=editor — the
 	// workspace's own code-server, relayed to the daemon (#5571 W5.4).
 	agentproto.EditorFeature,
