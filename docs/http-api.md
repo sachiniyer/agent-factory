@@ -631,10 +631,13 @@ row, not a state to filter or branch lifecycle decisions on.
 **`in_flight_op`** (integer, omitted when `0`) — the client/executor operation
 overlaid on the row's liveness right now: `1` creating, `2` killing,
 `3` archiving, `4` restoring, `5` a handoff between its outgoing and incoming
-runtime, `6` a limit resume re-spawning the runtime. It is process-local by
-design — disk writers scrub it before persistence, so a record read off disk or
-a row after a daemon restart reports none even when a recovery is genuinely
-mid-flight — and it can legitimately disagree with a request the client just
+runtime, `6` a limit resume re-spawning the runtime, `7` a backend move between
+its source and destination runtimes. It is process-local by design — disk
+writers scrub it before persistence, so a record read off disk or a row after a
+daemon restart reports none even when a recovery is genuinely mid-flight (the
+exception is a backend move, `7`: rebuilt from the row's durable move record on
+load, so a restarted row mid-move still reports it) — and it can legitimately
+disagree with a request the client just
 sent, since the op may have been raised after the snapshot was taken. Read it
 to explain why a row is ignoring a gesture; never read its absence as proof
 that nothing is in flight.
