@@ -189,6 +189,9 @@ func TestSetup_NoOriginDefaultBranchDoesNotContinue(t *testing.T) {
 	checkout := filepath.Join(root, "checkout")
 	runGit(t, root, "clone", "-q", bare, checkout)
 	runGit(t, checkout, "remote", "set-head", "origin", "-d")
+	// git >= 2.48 recreates origin/HEAD on fetch unless told not to; older
+	// versions ignore the key.
+	runGit(t, checkout, "config", "remote.origin.followRemoteHEAD", "never")
 
 	gw, _, err := NewGitWorktree(checkout, "headless", branchPrefixForTest(t))
 	require.NoError(t, err)
