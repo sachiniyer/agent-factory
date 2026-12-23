@@ -70,6 +70,11 @@ func carriedTailWork(agent, path string, offset int64) string {
 	return ""
 }
 
+// carriedWorkTook is carriedRecordWork's verdict on a record the agent was
+// served: a reply, a tool call or reasoning. Its other verdicts are records
+// af cannot place.
+const carriedWorkTook = "the agent took a turn there"
+
 // carriedRecordWork is carriedTailWork's verdict on one record.
 func carriedRecordWork(agent string, line []byte) string {
 	var rec struct {
@@ -88,7 +93,7 @@ func carriedRecordWork(agent string, line []byte) string {
 	if err := json.Unmarshal(line, &rec); err != nil {
 		return "it holds a record af cannot read"
 	}
-	const took = "the agent took a turn there"
+	const took = carriedWorkTook
 	switch agent {
 	case tmux.ProgramClaude:
 		switch {

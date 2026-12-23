@@ -1452,6 +1452,31 @@ af accounts handoff reset quarantine [--path <file-or-account-home>]
   started, because another move was in flight or the session had a VS Code
   tab, records nothing, and so does a failed retry of a move af had already
   committed, which keeps its own retry budget.
+- **A move acts only on a logged decision, and is checked afterwards.** The
+  mover acts only on a decision whose row is in the decision log: a move held
+  by a refused write waits for the write that logs it, and only goes ahead if
+  the session still needs to move then. After a move, af checks that the
+  pending swap is cleared. If the move carried its conversation, af also
+  checks that the agent resumed it and that the new account's copy starts
+  with all of the old account's. A move that started a fresh conversation
+  passes these checks only under `require_carry = false`. It then waits up to
+  two minutes for proof the session works on the new account. For a carried
+  conversation, the proof is a reply, tool call or reasoning the new account
+  was served in it, because every resume sends a prompt. The prompt alone
+  isn't proof, and neither is an API error such as an expired login, or an
+  immediate usage-limit refusal. For a fresh one, it is the agent
+  working. A pane that only looks ready, such as a login screen, isn't
+  enough. A login, setup or trust screen that af holds
+  fails the move at once. A usage limit or a missing agent fails it only if
+  it lasts 30 seconds, because a stale reading can show up right after the
+  swap. The check holds no lock while it waits, so your prompt and attach are
+  never kept waiting. A move that passes writes `moved`, saying whether the
+  conversation was carried or started fresh, and `goal-not-copied`, because
+  af doesn't copy a goal yet. A move that fails
+  writes `move-failed` naming the failed check, and is treated like any other
+  failed move. Killing or archiving the session, restarting its agent, or
+  stopping the daemon during the wait ends the check without a verdict: it
+  writes no row and records no failure.
 - **The verbs are daemon calls on every transport.** Local runs use the
   control socket; `--daemon-url`/`AF_DAEMON_URL` targets route over the
   authenticated HTTP API (`POST /v1/HandoffStatus`, `POST /v1/HandoffReset`)
