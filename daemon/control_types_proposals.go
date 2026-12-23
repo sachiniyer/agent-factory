@@ -138,13 +138,14 @@ type PullProposalChangesResponse = proposal.Changes
 
 type CheckpointProposalRequest struct {
 	SessionID string `json:"session_id"`
-	// Docs is an off-box session's checkpoint: each doc its working copy
-	// changed, with the commit it read the doc at (#8654). A sandbox
-	// credential must send it, empty when nothing changed; without it the
-	// daemon would commit the store's files on disk, which a sandbox cannot
-	// see. Not omitempty: an empty list and a missing one mean different
-	// things.
-	Docs []proposal.DocUpload `json:"docs"`
+	// WorkingCopy makes this an off-box session's checkpoint of its working
+	// copy (#8654): only Docs, each doc it changed with the commit it read the
+	// doc at, is committed, and an empty Docs commits nothing. Without it the
+	// daemon commits the store's files on disk, which a sandbox cannot see, so
+	// a sandbox credential must set it. A flag rather than nil-versus-empty
+	// Docs, because gob decodes an empty slice as nil.
+	WorkingCopy bool                 `json:"working_copy,omitempty"`
+	Docs        []proposal.DocUpload `json:"docs,omitempty"`
 }
 
 type CheckpointProposalResponse = proposal.Checkpoint

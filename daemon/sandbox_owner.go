@@ -147,5 +147,5 @@ var sandboxConstrainedRoutes = map[string]string{
 	"/v1/DetachProposal":      "detaches the bound session only",
 	"/v1/ReadProposalDoc":     "only the proposal the bound session is attached to; any other slug, here or in another project, gets one refusal",
 	"/v1/PullProposalChanges": "the bound session's own attachment and cursor only",
-	"/v1/CheckpointProposal":  "commits only the docs sent, to the bound session's attached proposal, stamped with the bound session; docs is required, so the store's files on disk are never committed under its name",
+	"/v1/CheckpointProposal":  "commits only the docs sent, to the bound session's attached proposal, stamped with the bound session; working_copy is required, so the store's files on disk are never committed under its name",
 }

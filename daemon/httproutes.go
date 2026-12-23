@@ -603,7 +603,7 @@ var httpRoutes = []HTTPRoute{
 		Method:         http.MethodPost,
 		sandboxAllowed: true,
 		Path:           "/v1/CheckpointProposal",
-		Description:    "Commit the session's edits to its proposal as its own and move its cursor past them. With docs, an off-box session's working copy is checkpointed instead: each doc is merged with others' edits since its base commit, and one whose edits overlap comes back as a conflict and is not committed. A sandbox credential must send docs.",
+		Description:    "Commit the session's edits to its proposal as its own and move its cursor past them. With working_copy, an off-box session's working copy is checkpointed instead: only the docs sent are committed, each merged with others' edits since its base commit, and one whose edits overlap comes back as a conflict and is not committed. A sandbox credential must set working_copy.",
 		requestType:    reflect.TypeOf(CheckpointProposalRequest{}),
 		handler:        func(cs *controlServer) http.HandlerFunc { return rpcHandlerCtx(cs.checkpointProposalScoped) },
 	},

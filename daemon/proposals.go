@@ -304,7 +304,7 @@ func (s *controlServer) CheckpointProposal(req CheckpointProposalRequest, resp *
 	svc := s.manager.proposalService()
 	var out *proposal.Checkpoint
 	var err error
-	if req.Docs != nil {
+	if req.WorkingCopy {
 		// A working copy's checkpoint (#8654): the docs it sends, merged.
 		out, err = svc.CheckpointUpload(req.SessionID, req.Docs)
 	} else {

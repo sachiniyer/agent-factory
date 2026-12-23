@@ -5,6 +5,8 @@ import (
 	"net"
 	"net/http"
 	"net/rpc"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -127,7 +129,7 @@ func TestProposalWorkingCopyRoutes_EveryTransport(t *testing.T) {
 			// separate edits merge, and the commit is the caller's.
 			var cp CheckpointProposalResponse
 			require.NoError(t, tr.call(t, f, "CheckpointProposal", CheckpointProposalRequest{
-				SessionID: me, Docs: []proposal.DocUpload{{Doc: "goals", Text: "a\nb\nc\nd\nE\n", Base: doc.Commit}},
+				SessionID: me, WorkingCopy: true, Docs: []proposal.DocUpload{{Doc: "goals", Text: "a\nb\nc\nd\nE\n", Base: doc.Commit}},
 			}, &cp))
 			require.Len(t, cp.Docs, 1)
 			assert.Equal(t, proposal.UploadMerged, cp.Docs[0].Status)
@@ -173,7 +175,7 @@ func TestSandboxProposals_TheCredentialIsTheCaller(t *testing.T) {
 	require.Equal(t, http.StatusOK, code, out)
 
 	var cp CheckpointProposalResponse
-	code, out = f.mailCall(t, f.secret, "/v1/CheckpointProposal", `{"session_id":"`+f.peer.ID+`","docs":[{"doc":"goals","text":"mine\n","base":"`+doc.Commit+`"}]}`, &cp)
+	code, out = f.mailCall(t, f.secret, "/v1/CheckpointProposal", `{"session_id":"`+f.peer.ID+`","working_copy":true,"docs":[{"doc":"goals","text":"mine\n","base":"`+doc.Commit+`"}]}`, &cp)
 	require.Equal(t, http.StatusOK, code, out)
 	require.NotEmpty(t, cp.Commit)
 	peerSees, err := svc.Changes(f.peer.ID)
@@ -243,7 +245,7 @@ func TestSandboxProposals_OneRefusalForEverythingOutOfScope(t *testing.T) {
 
 // An older in-sandbox af gets a message that says so: an attach without
 // working_copy would point its agent at docs it cannot open, and a checkpoint
-// without docs would commit the store's files on disk under its name.
+// without it would commit the store's files on disk under its name.
 func TestSandboxProposals_AnOlderClientIsToldWhy(t *testing.T) {
 	f := newScopeFixture(t)
 	store := seedProposal(t, f.repoA, "p")
@@ -252,7 +254,7 @@ func TestSandboxProposals_AnOlderClientIsToldWhy(t *testing.T) {
 	oldClient := errSandboxOutOfScope.Error() + ": " + refuseProposalOldClient
 	for path, body := range map[string]string{
 		"/v1/AttachProposal":     `{"slug":"p"}`,
-		"/v1/CheckpointProposal": `{}`,
+		"/v1/CheckpointProposal": `{"docs":[]}`,
 	} {
 		_, out := f.call(t, f.secret, path, body)
 		assert.Containsf(t, out, oldClient, "%s %s", path, body)
@@ -272,8 +274,32 @@ func TestSandboxProposals_AnOversizeCheckpointSaysSo(t *testing.T) {
 	orig := maxHTTPBodyBytes
 	maxHTTPBodyBytes = 1 << 10
 	t.Cleanup(func() { maxHTTPBodyBytes = orig })
-	body := `{"docs":[{"doc":"goals","text":"` + strings.Repeat("x", 2<<10) + `","base":"` + strings.Repeat("e", 40) + `"}]}`
+	body := `{"working_copy":true,"docs":[{"doc":"goals","text":"` + strings.Repeat("x", 2<<10) + `","base":"` + strings.Repeat("e", 40) + `"}]}`
 	code, out := f.call(t, f.secret, "/v1/CheckpointProposal", body)
 	assert.Equal(t, http.StatusRequestEntityTooLarge, code, out)
 	assert.Contains(t, out, sandboxTooLargeMsg)
+}
+
+// An empty working-copy checkpoint over the control socket, where gob decodes
+// an empty list as nil, commits nothing under the session's name: a doc edited
+// on the host is committed as external, never as this session's edit.
+func TestProposalWorkingCopyCheckpoint_EmptyOverGobCommitsNothingAsTheSession(t *testing.T) {
+	f := newScopeFixture(t)
+	store := seedProposal(t, f.repoA, "p")
+	svc := f.mgr.proposalService()
+	for _, id := range []string{f.me.ID, f.peer.ID} {
+		_, err := svc.Attach(id, "p", false)
+		require.NoError(t, err)
+	}
+	require.NoError(t, os.WriteFile(filepath.Join(store.SlugPath("p"), "goals.md"), []byte("edited on the host\n"), 0o644))
+
+	var cp CheckpointProposalResponse
+	require.NoError(t, proposalTransports[0].call(t, f, "CheckpointProposal",
+		CheckpointProposalRequest{SessionID: f.me.ID, WorkingCopy: true, Docs: []proposal.DocUpload{}}, &cp))
+	assert.Empty(t, cp.Commit, "nothing was sent, so nothing is committed as the session")
+	peerSees, err := svc.Changes(f.peer.ID)
+	require.NoError(t, err)
+	require.Len(t, peerSees.Edits, 1)
+	assert.Equal(t, proposal.AuthorExternal, peerSees.Edits[0].Author, "the host edit is the store's external snapshot")
+	assert.Empty(t, peerSees.Edits[0].Session)
 }

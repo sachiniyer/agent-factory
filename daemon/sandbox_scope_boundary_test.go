@@ -198,7 +198,7 @@ func TestSandboxScope_NoResponseCarriesTheDaemonHostLayout(t *testing.T) {
 		"/v1/DetachProposal":      {`{}`, `{"session_id":"` + f.other.ID + `"}`},
 		"/v1/ReadProposalDoc":     {`{"slug":"p","doc":"goals"}`, `{"slug":"p","doc":"goals","repo_path":"` + otherPath + `"}`},
 		"/v1/PullProposalChanges": {`{}`, `{"session_id":"` + f.other.ID + `"}`},
-		"/v1/CheckpointProposal":  {`{"docs":[]}`, `{}`, `{"docs":[{"doc":"goals","text":"x","base":"` + strings.Repeat("e", 40) + `"}]}`},
+		"/v1/CheckpointProposal":  {`{"working_copy":true}`, `{}`, `{"working_copy":true,"docs":[{"doc":"goals","text":"x","base":"` + strings.Repeat("e", 40) + `"}]}`},
 	}
 
 	// Completeness: a route admitted to the scope without a row here fails, so the
@@ -511,7 +511,7 @@ func TestSandboxScope_ResponsesDoNotDependOnCallerInputMembership(t *testing.T) 
 		"/v1/DetachProposal":      {{"empty", map[string]any{}}},
 		"/v1/ReadProposalDoc":     {{"a doc", map[string]any{"slug": "p", "doc": "goals"}}},
 		"/v1/PullProposalChanges": {{"empty", map[string]any{}}},
-		"/v1/CheckpointProposal":  {{"no edits", map[string]any{"docs": []any{}}}},
+		"/v1/CheckpointProposal":  {{"no edits", map[string]any{"working_copy": true}}},
 	}
 	for _, host := range []string{"", "h1"} {
 		for _, backend := range []string{"", "ssh", "local", "docker", "sandbox"} {

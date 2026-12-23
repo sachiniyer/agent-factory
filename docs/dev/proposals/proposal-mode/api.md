@@ -125,7 +125,7 @@ or `api.md`). Replies always use the file name (`api.md`).
 | `POST /v1/SaveProposalDoc` | target, `slug`, `doc`, `text`, `base`, `writer`, `seq` | `{slug, doc, text, commit, merged}`, or 409 |
 | `POST /v1/WriteProposalDoc` | target, `slug`, `doc`, `text`, `author` | `{slug, doc, path, commit, author}` |
 | `POST /v1/PullProposalChanges` | `session_id` | the `changes` output above |
-| `POST /v1/CheckpointProposal` | `session_id`, `docs` (optional) | `{slug, commit, cursor, unseen, docs}`; `docs` only when sent |
+| `POST /v1/CheckpointProposal` | `session_id`, `working_copy` (optional), `docs` (optional) | `{slug, commit, cursor, unseen, docs}`; `docs` only for a working copy |
 
 Shapes:
 
@@ -181,9 +181,9 @@ Shapes:
   fields are absent.
 - `author` is `human`, `agent` or `external`. `agent` needs `session_id`, and
   the commit records that session. The Docs tab sends `human`.
-- `docs` on `CheckpointProposal` is an off-box session's checkpoint of its
-  working copy (#8654): `[{doc, text, base}]`, one entry for each doc it
-  changed, with `base` the commit it read that doc at. The daemon merges each
+- `working_copy` on `CheckpointProposal` makes it an off-box session's
+  checkpoint of its working copy (#8654), and `docs` is then `[{doc, text,
+  base}]`, one entry for each doc it changed, with `base` the commit it read that doc at. The daemon merges each
   doc with the edits others made since `base`, the same three-way merge the
   Docs tab's save uses, and commits the docs that merge as one agent commit for
   the session. Each reply entry is `{doc, status, text, theirs, base}`, where
@@ -192,8 +192,9 @@ Shapes:
   `>>>>>>> af: proposal at <commit>`, `theirs` the doc at `base`), `removed`
   (someone else removed the doc; nothing committed), or `unresolved` (the text
   still holds af's own conflict markers; nothing committed). `base` is the
-  commit the working copy now holds the doc at. Without `docs` the checkpoint
-  commits the store's files on disk, as before. An empty list commits nothing.
+  commit the working copy now holds the doc at. Without `working_copy` the
+  checkpoint commits the store's files on disk, as before; with it, an empty
+  `docs` commits nothing.
 - `ReadProposalDoc` first commits uncommitted edits of that doc as `external`,
   and publishes that commit as a `proposal.changed` event. Then `text` is the doc at `commit`, and the tab can send that `commit` as
   the `base` of its next save.
@@ -213,11 +214,11 @@ ignored, and the daemon stamps commits with the credential's session.
 | `DetachProposal` | Detaches the credential's session. |
 | `ReadProposalDoc` | Only the proposal the session is attached to. |
 | `PullProposalChanges` | The session's own cursor. |
-| `CheckpointProposal` | `docs` is required (an empty list when nothing changed). The store's files on disk are never committed under the session's name. |
+| `CheckpointProposal` | `working_copy: true` is required, with `docs` empty when nothing changed. The store's files on disk are never committed under the session's name. |
 
 A slug in another project, one the session is not attached to, and one that
 does not exist get the same refusal, so the routes reveal nothing about other
-proposals. An older in-sandbox af, which sends no `working_copy` or `docs`, is
+proposals. An older in-sandbox af, which sends no `working_copy`, is
 told it is too old. A request body over the daemon's 16 MiB limit is refused
 before anything is done, with a message that says so; the store's own limit is
 8 MiB per doc. Starting a proposal, listing proposals and adding or removing

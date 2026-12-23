@@ -113,10 +113,11 @@ func (s *controlServer) checkpointProposalScoped(ctx context.Context, req Checkp
 	} else if err != nil {
 		return err
 	}
-	// Without docs this is an older af's on-disk checkpoint, which would commit
-	// the store's files, edited by local sessions, under this session's name.
-	if req.Docs == nil {
+	// Without working_copy this is an older af's on-disk checkpoint, which
+	// would commit the store's files, edited by local sessions, under this
+	// session's name.
+	if !req.WorkingCopy {
 		return sandboxRefusal(refuseProposalOldClient)
 	}
-	return proposalScopedError(s.CheckpointProposal(CheckpointProposalRequest{SessionID: owner, Docs: req.Docs}, resp))
+	return proposalScopedError(s.CheckpointProposal(CheckpointProposalRequest{SessionID: owner, WorkingCopy: true, Docs: req.Docs}, resp))
 }
