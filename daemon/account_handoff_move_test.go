@@ -60,6 +60,8 @@ func TestHandoffMoveRailsWriters(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, halted)
 	require.Equal(t, handoff.HaltMoveFailed, halted.Reason)
+	require.Equal(t, key, halted.SessionKey, "the halt names the session to settle")
+	require.Equal(t, inst.Title, halted.Title)
 }
 
 // Only an engine move, or the recovery of a swap that recorded require_carry,

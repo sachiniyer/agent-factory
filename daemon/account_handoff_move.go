@@ -29,8 +29,11 @@ func (e *carryRevertedError) HandoffMoveAction() (handoff.MoveAction, string) {
 // handoffMoveResume: an engine move, or the recovery of a swap that recorded
 // require_carry (only engine admission sets it).
 func handoffMoveResume(instance *session.Instance, swap *autoAccountSwap) bool {
-	if swap == nil || swap.engine {
-		return swap != nil
+	if swap == nil {
+		return false
+	}
+	if swap.engine {
+		return true
 	}
 	pending := instance.ToInstanceData().PendingAccountSwap
 	return pending != nil && pending.RequireCarry != nil
@@ -82,9 +85,9 @@ func (m *Manager) recordHandoffMoveOutcome(repoID string, instance *session.Inst
 	case handoff.MoveHalt:
 		var store *handoff.Store
 		if store, err = handoff.DefaultStore(); err == nil {
-			err = store.RecordHalt(reason, nowFunc())
+			err = store.RecordHalt(reason, stableSessionKey(repoID, instance), instance.Title, nowFunc())
 		}
-		m.warn().Printf("account-handoff: %q's move failed (%v); the mover is halted (%s) · clear with af accounts handoff reset halt", instance.Title, moveErr, reason)
+		m.warn().Printf("account-handoff: %q's move failed (%v); the mover is halted (%s) · settle %q, then clear with af accounts handoff reset halt", instance.Title, moveErr, reason, instance.Title)
 	}
 	if err != nil {
 		m.warn().Printf("account-handoff: record the failed move of %q: %v", instance.Title, err)

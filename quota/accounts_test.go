@@ -49,6 +49,14 @@ func TestMoverStatus_String(t *testing.T) {
 		// configured mode, so the line says so. A recorded halt still wins:
 		// the halt is a fact on disk, not a config claim.
 		{"unknown mode", MoverStatus{ModeUnknown: true}, "configured mode unknown"},
+		// A halt that names a session says which one, and for a carried launch
+		// af cannot place, to settle that session before clearing (#8733).
+		{"halted for a session", MoverStatus{
+			Mode: "live", Halted: true, HaltReason: "move-failed", HaltSession: "worker", HaltAt: haltAt,
+		}, "halted: move-failed (session worker) since 2026-10-31T05:00:00Z · clear with af accounts handoff reset halt"},
+		{"halted on an unverifiable launch", MoverStatus{
+			Mode: "live", Halted: true, HaltReason: "carried-launch-unverifiable", HaltSession: "worker", HaltAt: haltAt,
+		}, "halted: carried-launch-unverifiable (session worker) since 2026-10-31T05:00:00Z · settle worker first (hand it off or kill it), then clear with af accounts handoff reset halt"},
 		{"halted beats unknown mode", MoverStatus{
 			ModeUnknown: true, Halted: true, HaltReason: "x", HaltAt: haltAt,
 		}, "halted: x since 2026-10-31T05:00:00Z · clear with af accounts handoff reset halt"},
