@@ -28,7 +28,10 @@ type InstanceRowsWrite struct {
 	// file serves, so a cache primed from this write can check it is
 	// replaying exactly them.
 	Instances json.RawMessage
-	Replaced  map[int]json.RawMessage
+	// Read is the instances array the write read and spliced into, so a
+	// cache can tell whether it described exactly those bytes.
+	Read     json.RawMessage
+	Replaced map[int]json.RawMessage
 }
 
 // UpdateRepoInstanceRows replaces whole rows of one repo's instances file, under
@@ -117,12 +120,12 @@ func UpdateRepoInstanceRows(repoID string, fn func(keys []InstanceRowKey) (map[i
 			}
 			return SaveRepoInstances(repoID, out)
 		}
-		out, array := instancesEnvelopeFromRows(rows)
+		out, spliced := instancesEnvelopeFromRows(rows)
 		if err := AtomicWriteFile(path, out, 0644); err != nil {
 			return err
 		}
 		lastInstanceRowsWrite.Store(path, out)
-		written = InstanceRowsWrite{Before: before, After: statRepoFileSignature(path), Data: out, Instances: array, Replaced: replacements}
+		written = InstanceRowsWrite{Before: before, After: statRepoFileSignature(path), Data: out, Instances: spliced, Read: array, Replaced: replacements}
 		return nil
 	})
 	if err != nil {

@@ -110,7 +110,10 @@ func (c *repoRowsOutcomeCache) noteWrite(repoID string, w config.InstanceRowsWri
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	ent, ok := c.entries[repoID]
-	if !ok || ent.sig != w.Before || ent.corruptErr != nil || ent.empty {
+	// The signature alone cannot vouch that the outcome describes the bytes
+	// the write spliced into: an outside same-size rewrite in the same tick
+	// keeps it. So the outcome must also replay the array the write read.
+	if !ok || ent.sig != w.Before || ent.corruptErr != nil || ent.empty || !ent.replays(w.Read) {
 		return
 	}
 	written := maps.Clone(ent.written)

@@ -68,6 +68,8 @@ func TestUpdateRepoInstanceRows_MatchesTheWholeFileWriter(t *testing.T) {
 	require.Equal(t, before, w.Before)
 	require.Equal(t, statRepoFileSignature(mustRepoPath(t, "splice")), w.After)
 	require.Len(t, w.Replaced, 2)
+	require.Contains(t, string(w.Read), `"status": 1,`, "Read is the array the write spliced into")
+	require.NotContains(t, string(w.Read), `"status": 3`)
 
 	rows[1] = map[string]any{"id": "id-1", "title": "row-1", "status": 2}
 	rows[4] = map[string]any{"id": "id-4", "title": "row-4", "status": 3}

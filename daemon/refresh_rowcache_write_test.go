@@ -97,9 +97,10 @@ func TestOwnRowWriteOutcomeIsNotReplayedOverDifferentBytes(t *testing.T) {
 	t.Cleanup(refreshRepoFileCache.SetRacyClockForTest(func() time.Time { return clock }))
 	load, err := refreshRepoFileCache.LoadAll()
 	require.NoError(t, err)
+	firstSig := load.Signatures[repoID]
 	var decoded []session.InstanceData
 	require.NoError(t, json.Unmarshal(load.Instances[repoID], &decoded))
-	refreshRowOutcomes.store(repoID, repoRowsOutcome{sig: load.Signatures[repoID], rows: decoded,
+	refreshRowOutcomes.store(repoID, repoRowsOutcome{sig: firstSig, rows: decoded,
 		keys: []string{daemonInstanceKey(repoID, "a"), daemonInstanceKey(repoID, "b")}})
 
 	changed := rows[1]
@@ -115,6 +116,20 @@ func TestOwnRowWriteOutcomeIsNotReplayedOverDifferentBytes(t *testing.T) {
 	// The same-size rewrite, served under the very same signature.
 	foreign := bytes.Replace(load.Instances[repoID], []byte("af/b-renamed"), []byte("af/b-RENAMED"), 1)
 	require.Len(t, foreign, len(load.Instances[repoID]))
+
+	// A second own write that spliced into those foreign bytes before any poll
+	// read them must not carry the first write's rows forward: they describe
+	// bytes the file no longer holds.
+	// (Row a is rewritten unchanged, so the spliced array is the foreign one.)
+	refreshRowOutcomes.noteWrite(repoID, config.InstanceRowsWrite{
+		Before: pinned, After: firstSig, Data: foreign, Instances: foreign, Read: foreign,
+		Replaced: map[int]json.RawMessage{0: json.RawMessage(`{"id":"` + rows[0].ID + `","title":"a"}`)},
+	})
+	_, carried := refreshRowOutcomes.get(repoID, firstSig)
+	require.False(t, carried, "an outcome is carried only over the bytes it describes")
+	outcome, ok := refreshRowOutcomes.get(repoID, pinned)
+	require.True(t, ok)
+	require.True(t, outcome.replays(load.Instances[repoID]), "control: the first write's outcome is left as it was")
 	prev := loadAllRepoInstancesForRefresh
 	t.Cleanup(func() { loadAllRepoInstancesForRefresh = prev })
 	loadAllRepoInstancesForRefresh = func() (config.RepoInstancesPollResult, error) {
@@ -127,7 +142,7 @@ func TestOwnRowWriteOutcomeIsNotReplayedOverDifferentBytes(t *testing.T) {
 	_, _, _, _, err = refreshDaemonInstances(map[string]*session.Instance{})
 	require.NoError(t, err)
 
-	outcome, ok := refreshRowOutcomes.get(repoID, pinned)
+	outcome, ok = refreshRowOutcomes.get(repoID, pinned)
 	require.True(t, ok)
 	require.Nil(t, outcome.written, "the carried outcome was dropped for the file's own decode")
 	require.Equal(t, "af/b-RENAMED", outcome.rows[1].Branch, "the poll sees the bytes the file holds")
