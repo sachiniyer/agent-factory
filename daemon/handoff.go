@@ -36,6 +36,11 @@ type HandoffSessionRequest struct {
 	// behind, to be deleted with it; without it they refuse the move. Only a
 	// move to local honours it.
 	DiscardIgnored bool `json:"discard_ignored,omitempty"`
+	// DiscardIgnoredPaths is the list of ignored files a user confirmed
+	// discarding, exactly as a refusal showed it. With it, discarding covers
+	// only those: if the sandbox's list changed since, the move is refused
+	// again with the new list. It implies DiscardIgnored.
+	DiscardIgnoredPaths []string `json:"discard_ignored_paths,omitempty"`
 }
 
 // AccountAwareHandoffMethod is the version-bound mutation endpoint used by
@@ -85,7 +90,7 @@ func (s *controlServer) HandoffSession(req HandoffSessionRequest, resp *HandoffS
 	if err := validateRPCRepoID(req.RepoID); err != nil {
 		return err
 	}
-	if strings.TrimSpace(req.Backend) != "" || req.DiscardIgnored {
+	if strings.TrimSpace(req.Backend) != "" || req.DiscardIgnored || len(req.DiscardIgnoredPaths) > 0 {
 		return errBackendNeedsMoveMethod
 	}
 	result, err := s.manager.HandoffSession(req)

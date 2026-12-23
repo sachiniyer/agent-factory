@@ -138,7 +138,9 @@ func TestMoveBackRefusal(t *testing.T) {
 	require.NoError(t, MoveBackRefusal(withEnv, true, nil), "--discard-ignored admits the list")
 	require.NoError(t, MoveBackRefusal(withEnv, true, &withEnv), "and the same list after the stop")
 	grown := WorkspaceFacts{Exists: true, Ignored: []string{".env", "build.log"}}
-	require.ErrorContains(t, MoveBackRefusal(grown, true, &withEnv), "appeared after admission: build.log")
+	err = MoveBackRefusal(grown, true, &withEnv)
+	require.ErrorContains(t, err, "changed since they were confirmed (new: build.log)")
+	require.ErrorContains(t, err, "they are now: "+MoveSafeList(grown.Ignored))
 	require.ErrorContains(t, MoveBackRefusal(WorkspaceFacts{Exists: true, Unverified: []string{"ignored"}}, true, &withEnv),
 		"could not measure ignored", "discarding does not cover a list that could not be taken")
 }

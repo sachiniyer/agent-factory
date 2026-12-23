@@ -352,8 +352,9 @@ func MoveSafeList(items []string) string {
 // MoveBackRefusal is every reason the sandbox's workspace cannot move back
 // as measured: a measurement that failed (unknown is not empty), stashes and
 // other branches (they do not move, and the sandbox is deleted), and ignored
-// files unless discarding them was asked for — and then only the ones admitted:
-// an entry that appeared since is refused too.
+// files unless discarding them was asked for — and then, when admitted names
+// the list that was confirmed, only those: an entry that appeared since is
+// refused too, with the whole new list.
 func MoveBackRefusal(f WorkspaceFacts, discard bool, admitted *WorkspaceFacts) error {
 	var why []string
 	if len(f.Unverified) > 0 {
@@ -372,12 +373,13 @@ func MoveBackRefusal(f WorkspaceFacts, discard bool, admitted *WorkspaceFacts) e
 	if discard && admitted != nil {
 		lost = slices.DeleteFunc(slices.Clone(f.Ignored), func(p string) bool { return slices.Contains(admitted.Ignored, p) })
 	}
-	if len(lost) > 0 && (!discard || admitted != nil) {
-		what := "ignored files would be lost with the sandbox"
-		if discard {
-			what = "ignored files appeared after admission"
-		}
-		why = append(why, fmt.Sprintf("%s: %s; copy them out, or pass --discard-ignored", what, MoveSafeList(lost)))
+	switch {
+	case len(lost) > 0 && !discard:
+		why = append(why, fmt.Sprintf("ignored files would be lost with the sandbox: %s; copy them out, or pass --discard-ignored", MoveSafeList(lost)))
+	case len(lost) > 0 && admitted != nil:
+		// Discarding covers only the list that was confirmed: a file that
+		// appeared since refuses, and the refusal shows the whole new list.
+		why = append(why, fmt.Sprintf("the sandbox's ignored files changed since they were confirmed (new: %s); they are now: %s", MoveSafeList(lost), MoveSafeList(f.Ignored)))
 	}
 	if len(why) == 0 {
 		return nil

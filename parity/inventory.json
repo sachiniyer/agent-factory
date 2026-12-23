@@ -3292,6 +3292,9 @@
       },
       "HandoffSessionRequest": {
         "cli": {
+          "discard_ignored_paths": {
+            "ok": "The CLI has no confirmation step to bind a list to: the refusal prints the list, and the user who then passes --discard-ignored (discard_ignored) decides with it in front of them. The confirmed list is for the TUI and web dialogs, which show the list and send it back (#8656 PR 7)."
+          },
           "id": {
             "ok": "The CLI resolves sessions by title under --repo scoping, exactly as kill/archive/send-prompt do; the stable id is the web client's collision-proof key. Adding it here would be a new CLI concept, not a parity fix."
           }
@@ -3301,6 +3304,9 @@
             "gap": "session.handoff.backend"
           },
           "discard_ignored": {
+            "gap": "session.handoff.backend"
+          },
+          "discard_ignored_paths": {
             "gap": "session.handoff.backend"
           },
           "brief": {

@@ -61,10 +61,10 @@ func (m *Manager) MoveSessionBackend(req HandoffSessionRequest) (HandoffSessionR
 		return HandoffSessionResponse{}, fmt.Errorf("unknown backend %q: --backend must be hook or local", req.Backend)
 	case strings.TrimSpace(req.To) != "" || strings.TrimSpace(req.Account) != "":
 		return HandoffSessionResponse{}, fmt.Errorf("--backend cannot be combined with --to or --account: a handoff changes one thing at a time")
-	case req.DiscardIgnored && target != "local":
+	case (req.DiscardIgnored || len(req.DiscardIgnoredPaths) > 0) && target != "local":
 		return HandoffSessionResponse{}, fmt.Errorf("--discard-ignored applies only to --backend local: a move to a hook sandbox keeps ignored files in the local worktree")
 	}
-	return m.runBackendMove(req, target, req.DiscardIgnored)
+	return m.runBackendMove(req, target, req.DiscardIgnored || len(req.DiscardIgnoredPaths) > 0)
 }
 
 // runBackendMove moves the session to target ("hook" or "local") under its
@@ -97,7 +97,7 @@ func (m *Manager) runBackendMove(req HandoffSessionRequest, target string, disca
 		opLock.Unlock()
 		return HandoffSessionResponse{}, fmt.Errorf("session %q is no longer available to move", title)
 	}
-	admitted, err := m.moveAdmission(instance, key, moveBackendTargets[target], discardIgnored)
+	admitted, err := m.moveAdmission(instance, key, moveBackendTargets[target], discardIgnored, req.DiscardIgnoredPaths)
 	if err != nil {
 		opLock.Unlock()
 		return HandoffSessionResponse{}, err
@@ -171,7 +171,7 @@ func (m *Manager) runBackendMove(req HandoffSessionRequest, target string, disca
 
 // moveAdmission reports every refusal that applies, together, before anything
 // changes — so nobody fixes them one at a time.
-func (m *Manager) moveAdmission(instance *session.Instance, key, toType string, discardIgnored bool) (session.WorkspaceFacts, error) {
+func (m *Manager) moveAdmission(instance *session.Instance, key, toType string, discardIgnored bool, confirmed []string) (session.WorkspaceFacts, error) {
 	var facts session.WorkspaceFacts
 	var refusals []string
 	add := func(err error) {
@@ -227,7 +227,11 @@ func (m *Manager) moveAdmission(instance *session.Instance, key, toType string, 
 		if facts, err = instance.RemoteMoveFacts(); err != nil {
 			add(err)
 		} else {
-			add(session.MoveBackRefusal(facts, discardIgnored, nil))
+			var seen *session.WorkspaceFacts // the list a dialog confirmed, if it sent one
+			if confirmed != nil {
+				seen = &session.WorkspaceFacts{Ignored: confirmed}
+			}
+			add(session.MoveBackRefusal(facts, discardIgnored, seen))
 		}
 		// The conversation must be able to come back (#8656 PR 6): its agent one
 		// af carries, and the sandbox's agent on the conversation recorded for

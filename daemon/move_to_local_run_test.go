@@ -396,3 +396,31 @@ func TestMoveBackCarriesTheConversation(t *testing.T) {
 		})
 	}
 }
+
+// #8656 PR 7 point 2: a dialog sends the ignored files the user confirmed
+// discarding. The same list moves; a list that changed since is refused, before
+// anything is stopped, with the whole new list.
+func TestMoveBackDiscardsOnlyTheConfirmedIgnoredFiles(t *testing.T) {
+	t.Run("the list changed since it was confirmed", func(t *testing.T) {
+		w := newMoveBackWorld(t, false)
+		require.NoError(t, os.WriteFile(filepath.Join(w.sandbox, "a.log"), []byte("x"), 0o644))
+		require.NoError(t, os.WriteFile(filepath.Join(w.sandbox, "b.log"), []byte("x"), 0o644))
+		_, err := w.m.MoveSessionBackend(HandoffSessionRequest{Title: "back", RepoID: w.repoID, Backend: "local",
+			DiscardIgnoredPaths: []string{"a.log"}})
+		require.ErrorContains(t, err, "changed since they were confirmed (new: b.log)")
+		require.ErrorContains(t, err, "they are now: a.log, b.log")
+		sandbox, local := w.agents()
+		require.True(t, sandbox, "nothing was stopped")
+		require.False(t, local)
+		require.Zero(t, w.reaps())
+	})
+	t.Run("the same list moves", func(t *testing.T) {
+		w := newMoveBackWorld(t, false)
+		require.NoError(t, os.WriteFile(filepath.Join(w.sandbox, "a.log"), []byte("x"), 0o644))
+		resp, err := w.m.MoveSessionBackend(HandoffSessionRequest{Title: "back", RepoID: w.repoID, Backend: "local",
+			DiscardIgnoredPaths: []string{"a.log"}})
+		require.NoError(t, err)
+		require.Equal(t, "a.log", resp.LeftBehind)
+		require.Equal(t, 1, w.reaps())
+	})
+}
