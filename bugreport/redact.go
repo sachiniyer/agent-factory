@@ -512,6 +512,22 @@ func (r *redactor) redactInstanceData(d *session.InstanceData) {
 		if d.PendingAccountSwap.CarrySourceAccount != "" {
 			d.PendingAccountSwap.CarrySourceAccount = redactedMarker
 		}
+		// The origin a require_carry swap returns to (#6776) holds the same
+		// facts as its neighbours, and takes their trade: the account label is
+		// marked like From, the namespace kept only when it is an agent af
+		// writes, and the conversation's resumable ids cleared as
+		// AgentConversation's are. A copy, so the caller's record is untouched.
+		if origin := d.PendingAccountSwap.RequireCarry; origin != nil {
+			redacted := *origin
+			if redacted.Account != "" {
+				redacted.Account = redactedMarker
+			}
+			if agent := redacted.AccountAgent; agent != "" && !tmux.IsSupportedProgram(agent) {
+				redacted.AccountAgent = redactedMarker
+			}
+			clearConversationIDs(&redacted.Conversation)
+			d.PendingAccountSwap.RequireCarry = &redacted
+		}
 		// The same provider conversation id AgentConversation.ID is cleared for,
 		// and cleared the same way rather than marked: it is a resumable handle,
 		// so its VALUE is the sensitive part and its presence is not worth
