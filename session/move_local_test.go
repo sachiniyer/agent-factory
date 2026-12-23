@@ -225,3 +225,12 @@ func TestMoveSafeList(t *testing.T) {
 	}
 	require.True(t, strings.HasSuffix(MoveSafeList(many), "and 3 more"))
 }
+
+// A worktree listing that failed is not "not ours": the reap errors, so the
+// move holds, rather than leave the worktree and move its branch under it.
+func TestReapDestinationHoldsWhenWorktreesCannotBeListed(t *testing.T) {
+	missing := filepath.Join(t.TempDir(), "no-repo")
+	rec := &MoveRecord{Destination: MoveEndpoint{BackendType: "local",
+		Worktree: &GitWorktreeData{RepoPath: missing, WorktreePath: filepath.Join(missing, "wt"), BranchName: "feat"}}}
+	require.ErrorContains(t, rec.ReapDestination(context.Background(), "back"), "listing the repository's worktrees")
+}

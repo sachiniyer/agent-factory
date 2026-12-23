@@ -180,7 +180,13 @@ func removeMoveWorktree(title string, w *GitWorktreeData) error {
 	}
 	// Only the worktree the move made: git must list that path, on the move's
 	// branch, as this repository's worktree. Anything else is left alone.
-	if listed, _ := worktreeWithBranch(w.RepoPath, "refs/heads/"+w.BranchName); !samePath(listed, w.WorktreePath) {
+	listed, err := worktreeWithBranch(w.RepoPath, "refs/heads/"+w.BranchName)
+	if err != nil {
+		// Unknown is not "not ours": the move holds rather than leave a
+		// worktree whose branch the rollback would then move under it.
+		return fmt.Errorf("listing the repository's worktrees: %w", err)
+	}
+	if !samePath(listed, w.WorktreePath) {
 		log.WarningLog.Printf("move: %q is not this repository's worktree on %s (git lists %q), so it is left as it is", w.WorktreePath, w.BranchName, listed)
 		return nil
 	}
@@ -288,11 +294,6 @@ func (i *Instance) TeardownRemoteForMove() error {
 // moveBackIgnoredCap bounds how much of a sandbox-chosen list is ever printed.
 const moveBackIgnoredCap = 50
 
-// MoveBackRefusal is every reason the sandbox's workspace cannot move back
-// as measured: a measurement that failed (unknown is not empty), stashes and
-// other branches (they do not move, and the sandbox is deleted), and ignored
-// files unless discarding them was asked for — and then only the ones admitted:
-// an entry that appeared since is refused too.
 // MoveSafeList renders a list the sandbox chose for a terminal, a log or a
 // reply: each entry stripped of what must not reach a terminal (printsafety),
 // at most moveBackIgnoredCap of them, then how many more.
@@ -307,6 +308,11 @@ func MoveSafeList(items []string) string {
 	return strings.Join(shown, ", ")
 }
 
+// MoveBackRefusal is every reason the sandbox's workspace cannot move back
+// as measured: a measurement that failed (unknown is not empty), stashes and
+// other branches (they do not move, and the sandbox is deleted), and ignored
+// files unless discarding them was asked for — and then only the ones admitted:
+// an entry that appeared since is refused too.
 func MoveBackRefusal(f WorkspaceFacts, discard bool, admitted *WorkspaceFacts) error {
 	var why []string
 	if len(f.Unverified) > 0 {
