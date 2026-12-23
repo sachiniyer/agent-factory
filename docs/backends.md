@@ -1761,7 +1761,9 @@ where `delete_cmd` is a real risk.
     push URL (after `insteadOf`) is a path, a `file://` URL, `localhost`, a
     loopback address, the sandbox's own hostname, or a `<helper>::` transport.
     That includes `origin`, so a sandbox cloned from a local mirror cannot move
-    back for now;
+    back for now. Hosts are compared by spelling, not resolved: a loopback
+    address written another way (`127.1`), a name `/etc/hosts` maps to one, or
+    the sandbox's own non-loopback address reads as network;
   - **the clone's own directory**: its changed and untracked files, and files
     flagged `assume-unchanged` or `skip-worktree` that are present on disk (an
     absent `skip-worktree` entry is a sparse exclusion, and holds nothing);

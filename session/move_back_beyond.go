@@ -163,8 +163,10 @@ func measureMoveBackBeyond(checkout string) (*MoveBackBeyond, []string) {
 // after the first slash, or none) and a loopback or this host's own name are
 // inside it.
 func isNetworkURL(u string) bool {
-	if strings.Contains(u, "::") && !strings.Contains(u, "://") {
-		return false // <helper>::<address>
+	if helper, _, found := strings.Cut(u, "::"); found && helper != "" && strings.IndexFunc(helper, func(r rune) bool {
+		return !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '+' || r == '-' || r == '.')
+	}) < 0 {
+		return false // <helper>::<address>, by git's rule: URL-scheme characters before the first ::
 	}
 	var host string
 	if scheme, _, found := strings.Cut(u, "://"); found {
@@ -279,80 +281,84 @@ func notPushed(sessionHead string, network []string) []string {
 		args = append(args, sessionHead)
 	}
 	for _, r := range network {
-		args = append(args, "--remotes="+r+"/*")
+		// git maintenance's prefetch keeps the same remote's state apart.
+		args = append(args, "--remotes="+r+"/*", "--glob=refs/prefetch/remotes/"+r+"/*")
 	}
 	return args
 }
 
 // moveBackRefExcludes are the refs a move back weighs apart from the rest, by
-// exact prefix: tags (Tags), the stash (refused on its own) and af's own move
-// refs. Remote-tracking refs are not among them: a network remote's own cancel
+// exact prefix: tags (Tags; first, so [1:] is the rest), the stash (refused
+// on its own) and af's own move refs. Remote-tracking refs are not among them: a network remote's own cancel
 // out in notPushed, and any other's — a remote that is gone included — is work.
 var moveBackRefExcludes = []string{"refs/tags/", "refs/stash", "refs/af-move/"}
 
 // measureRefs adds, as read from the worktree at dir, the commits every ref
 // and HEAD holds that neither the session's HEAD nor a network remote holds,
-// and names each ref that holds one.
+// and names each ref and tag that holds one. Its cost does not grow with the
+// number of refs: two rev-lists and one for-each-ref, whose peeled tips are
+// looked up in the set of unpushed commits — a tip a pushed commit reaches
+// has every ancestor reached too. Per-worktree refs (refs/worktree/*, HEAD)
+// are why it runs from each directory; the shared ones dedupe by name.
 func (b *MoveBackBeyond) measureRefs(dir, sessionHead, sessionBranch string, network []string, commits map[string]bool) {
-	args := []string{"rev-list"}
-	for _, ex := range moveBackRefExcludes {
-		args = append(args, "--exclude="+ex+"*")
+	fail := func() { b.Unreadable = append(b.Unreadable, "the refs seen from "+dir) }
+	revList := func(excludes []string) (map[string]bool, bool) {
+		args := []string{"rev-list"}
+		for _, ex := range excludes {
+			args = append(args, "--exclude="+ex+"*")
+		}
+		out, err := runWorkspaceGit(dir, append(append(args, "--all"), notPushed(sessionHead, network)...)...)
+		if err != nil {
+			return nil, false
+		}
+		set := map[string]bool{}
+		for _, c := range strings.Fields(string(out)) {
+			set[c] = true
+		}
+		return set, true
 	}
-	out, err := runWorkspaceGit(dir, append(append(args, "--all"), notPushed(sessionHead, network)...)...)
-	if err != nil {
-		b.Unreadable = append(b.Unreadable, "the commits seen from "+dir)
+	// Every unpushed commit any weighed ref reaches, tags included, for the
+	// lookups; and the count, which leaves tags to Tags.
+	held, ok := revList(moveBackRefExcludes[1:])
+	if !ok {
+		fail()
 		return
 	}
-	for _, c := range strings.Fields(string(out)) {
+	counted, ok := revList(moveBackRefExcludes)
+	if !ok {
+		fail()
+		return
+	}
+	for c := range counted {
 		commits[c] = true
 	}
-	refs, err := runWorkspaceGit(dir, "for-each-ref", "--format=%(refname)")
+	refs, err := runWorkspaceGit(dir, "for-each-ref", "--format=%(refname) %(objectname) %(*objectname)")
 	if err != nil {
-		b.Unreadable = append(b.Unreadable, "the refs seen from "+dir)
+		fail()
 		return
 	}
-	for _, ref := range strings.Fields(string(refs)) {
+	for _, line := range strings.Split(strings.TrimSpace(string(refs)), "\n") {
+		f := strings.Fields(line)
+		if len(f) < 2 {
+			continue
+		}
+		ref, object, tip := f[0], f[1], f[len(f)-1] // tip: peeled when the ref is an annotated tag
+		if !held[tip] || ref == "refs/heads/"+sessionBranch {
+			continue
+		}
 		if tag, ok := strings.CutPrefix(ref, "refs/tags/"); ok {
-			b.measureTag(dir, ref, tag, sessionHead, network)
+			if !slices.ContainsFunc(b.Tags, func(t BeyondTag) bool { return t.Name == tag }) {
+				b.Tags = append(b.Tags, BeyondTag{Name: tag, Object: object})
+			}
 			continue
 		}
-		if ref == "refs/heads/"+sessionBranch || slices.ContainsFunc(moveBackRefExcludes, func(ex string) bool { return strings.HasPrefix(ref, ex) }) {
+		if slices.ContainsFunc(moveBackRefExcludes[1:], func(ex string) bool { return strings.HasPrefix(ref, ex) }) {
 			continue
 		}
-		name := strings.TrimPrefix(ref, "refs/heads/")
-		if slices.Contains(b.Refs, name) {
-			continue
-		}
-		held, err := runWorkspaceGit(dir, append([]string{"rev-list", "-n1", ref}, notPushed(sessionHead, network)...)...)
-		switch {
-		case err != nil:
-			b.Unreadable = append(b.Unreadable, "the ref "+name)
-		case strings.TrimSpace(string(held)) != "":
+		if name := strings.TrimPrefix(ref, "refs/heads/"); !slices.Contains(b.Refs, name) {
 			b.Refs = append(b.Refs, name)
 		}
 	}
-}
-
-// measureTag adds the tag at ref when it holds a commit no network remote
-// holds, with the object it points at.
-func (b *MoveBackBeyond) measureTag(dir, ref, name, sessionHead string, network []string) {
-	if slices.ContainsFunc(b.Tags, func(t BeyondTag) bool { return t.Name == name }) {
-		return
-	}
-	held, err := runWorkspaceGit(dir, append([]string{"rev-list", "-n1", ref}, notPushed(sessionHead, network)...)...)
-	if err != nil {
-		b.Unreadable = append(b.Unreadable, "the tag "+name)
-		return
-	}
-	if strings.TrimSpace(string(held)) == "" {
-		return
-	}
-	obj, err := runWorkspaceGit(dir, "rev-parse", "--verify", ref)
-	if err != nil {
-		b.Unreadable = append(b.Unreadable, "the tag "+name)
-		return
-	}
-	b.Tags = append(b.Tags, BeyondTag{Name: name, Object: strings.TrimSpace(string(obj))})
 }
 
 // DropKnownTags removes from f's sandbox tags each one the repository at repo

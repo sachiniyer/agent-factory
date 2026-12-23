@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -33,6 +34,31 @@ func TestIgnoredPathsCollapseWholeDirectories(t *testing.T) {
 	again, err := IgnoredPaths(context.Background(), dir)
 	require.NoError(t, err)
 	require.Contains(t, again, ".env.local", "a second call sees what was written since")
+}
+
+// #8785 P3-4: git lists a directory holding only ignored files and the file
+// in it both (node_modules/ and node_modules/x.log under *.log); the list
+// names each once, by the directory.
+func TestIgnoredPathsNameEachFileOnce(t *testing.T) {
+	dir := repoWithWork(t)
+	require.NoError(t, os.WriteFile(filepath.Join(dir, ".gitignore"), []byte("ignored.txt\n*.log\n"), 0o644))
+	run(t, dir, "add", ".gitignore")
+	run(t, dir, "commit", "-q", "-m", "ignores")
+	for _, f := range []string{"node_modules/x.log", "node_modules/deep/y.log", "node_modules-x.log", "a.log"} {
+		require.NoError(t, os.MkdirAll(filepath.Dir(filepath.Join(dir, f)), 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, f), []byte("x"), 0o644))
+	}
+	got, err := IgnoredPaths(context.Background(), dir)
+	require.NoError(t, err)
+	for i, p := range got {
+		for j, q := range got {
+			if i != j && strings.HasSuffix(q, "/") {
+				require.False(t, strings.HasPrefix(p, q), "%s is listed beside %s, which covers it: %q", p, q, got)
+			}
+		}
+	}
+	require.Contains(t, got, "node_modules-x.log", "a sibling that sorts before the directory stays")
+	require.Contains(t, got, "a.log")
 }
 
 // #8656 (independent review of PR 4): a worktree checked out on another branch —

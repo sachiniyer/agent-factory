@@ -2,8 +2,11 @@ package session
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -243,6 +246,20 @@ func TestMoveBackRefusesWhatLiesOutsideTheCheckout(t *testing.T) {
 			"the sandbox's tag(s) v1 hold commits no remote outside the sandbox has, and this repository has no such tag at the same object; run git fetch --tags here if it is a published tag, otherwise push it or delete it in the sandbox")
 	})
 
+	t.Run("git maintenance's prefetch refs are the remote's state", func(t *testing.T) {
+		clone, checkout := sandboxRepoFixture(t)
+		upstream := gitIn(t, clone, "commit-tree", "-p", "refs/remotes/origin/main", "-m", "upstream moved on", "HEAD^{tree}")
+		gitIn(t, clone, "update-ref", "refs/prefetch/remotes/origin/main", upstream)
+		f := moveBackFacts(t, clone, checkout)
+		require.NoError(t, MoveBackRefusal(f, true, confirmed(f)), "fetched from origin: nothing to push")
+
+		// A prefetch ref of a remote that is no longer configured is work.
+		gitIn(t, clone, "update-ref", "-d", "refs/prefetch/remotes/origin/main")
+		gitIn(t, clone, "update-ref", "refs/prefetch/remotes/old/main", upstream)
+		f = moveBackFacts(t, clone, checkout)
+		require.Equal(t, []string{"refs/prefetch/remotes/old/main"}, f.Beyond.Refs)
+	})
+
 	t.Run("a remote's password never leaves the sandbox", func(t *testing.T) {
 		for name, u := range map[string]string{
 			"parsed":      "https://user:s3cret@localhost/r.git",
@@ -376,6 +393,8 @@ func TestIsNetworkURL(t *testing.T) {
 		"ssh://[::1]/r.git":           false,
 		"git@localhost:r.git":         false,
 		"ext::ssh -i key host %S r":   false,
+		"git@[2001:db8::1]:o/r.git":   true,
+		"[2001:db8::1]:o/r.git":       true,
 		"fd::3":                       false,
 		"custom-helper://host/r.git":  false,
 		"ssh://0.0.0.0/r.git":         false,
@@ -399,4 +418,47 @@ func TestMoveBackRefusesAnUnmeasuredSandbox(t *testing.T) {
 	}
 	measured := MeasureWorkspaceFor(t.TempDir(), "", WorkspaceFactsRequest{})
 	require.Nil(t, measured.Beyond, "only a move back's request measures it")
+}
+
+// The measurement runs no git process per ref (#8785 P2-1): a sandbox with
+// thousands of tags is measured with as many git processes as one with none,
+// counted rather than timed, so this cannot flake.
+func TestMoveBackMeasurementDoesNotScaleWithRefs(t *testing.T) {
+	realGit, err := exec.LookPath("git")
+	require.NoError(t, err)
+	wrap := t.TempDir()
+	calls := filepath.Join(wrap, "calls")
+	require.NoError(t, os.WriteFile(filepath.Join(wrap, "git"),
+		[]byte("#!/bin/sh\necho x >> "+calls+"\nexec "+realGit+" \"$@\"\n"), 0o755))
+	clone, checkout := sandboxRepoFixture(t)
+	count := func() int {
+		require.NoError(t, os.WriteFile(calls, nil, 0o644))
+		t.Setenv("PATH", wrap+string(os.PathListSeparator)+os.Getenv("PATH"))
+		moveBackFacts(t, clone, checkout)
+		raw, err := os.ReadFile(calls)
+		require.NoError(t, err)
+		return strings.Count(string(raw), "x\n")
+	}
+	none := count()
+	require.Positive(t, none, "the wrapper sees the measurement's git")
+
+	// 3000 tags at once, half on a pushed commit, half on an unpushed one.
+	pushed := gitIn(t, clone, "rev-parse", "refs/remotes/origin/main")
+	unpushed := gitIn(t, checkout, "commit-tree", "-p", "HEAD", "-m", "tagged only", "HEAD^{tree}")
+	var refs strings.Builder
+	for i := 0; i < 3000; i++ {
+		at := pushed
+		if i%2 == 1 {
+			at = unpushed
+		}
+		fmt.Fprintf(&refs, "create refs/tags/t%04d %s\n", i, at)
+	}
+	cmd := exec.Command("git", "-C", clone, "update-ref", "--stdin")
+	cmd.Stdin = strings.NewReader(refs.String())
+	out, err := cmd.CombinedOutput()
+	require.NoError(t, err, string(out))
+
+	require.Equal(t, none, count(), "git processes with 3000 tags, as with none")
+	f := moveBackFacts(t, clone, checkout)
+	require.Len(t, f.Beyond.Tags, 1500, "each tag on the unpushed commit, once")
 }

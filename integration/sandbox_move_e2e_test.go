@@ -495,11 +495,14 @@ func (m *moveE2E) assertDeletedOnceAfterCommit(title string) {
 // once the local agent runs, the sandbox's must have stopped.
 func (m *moveE2E) assertNoSandboxAgent() {
 	m.t.Helper()
-	var alive string
 	waitFor(m.t, "the sandbox's agent to have stopped", 15*time.Second, func() bool {
-		alive = m.host.exec(m.t, `for p in $(cat /root/af-move-e2e-agent.pids 2>/dev/null); do kill -0 "$p" 2>/dev/null && echo "$p"; done; true`)
-		return strings.TrimSpace(alive) == ""
+		return m.sandboxAgentsAlive() == ""
 	})
+}
+
+// sandboxAgentsAlive lists the recorded sandbox agent pids still running.
+func (m *moveE2E) sandboxAgentsAlive() string {
+	return strings.TrimSpace(m.host.exec(m.t, `for p in $(cat /root/af-move-e2e-agent.pids 2>/dev/null); do kill -0 "$p" 2>/dev/null && echo "$p"; done; true`))
 }
 
 // networkOrigin repoints a sandbox clone's origin, a path on the host in this
@@ -518,6 +521,12 @@ func (m *moveE2E) assertUnmoved(title string) {
 	}
 	if sshdAgentServerProcs(m.t, m.host.container) == 0 {
 		m.t.Fatal("a refused move stopped the sandbox's agent-server")
+	}
+	// The positive control for assertNoSandboxAgent: the stub writes its pid
+	// where that check reads, and the sandbox's agent is alive now.
+	if alive := m.sandboxAgentsAlive(); alive == "" {
+		m.t.Fatalf("a refused move left no live agent in the sandbox (pids recorded: %q)",
+			m.host.exec(m.t, "cat /root/af-move-e2e-agent.pids 2>&1"))
 	}
 	if d := m.deletes(title); len(d) != 0 {
 		m.t.Fatalf("a refused move ran delete_cmd: %q", d)
