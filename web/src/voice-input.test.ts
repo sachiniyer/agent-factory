@@ -6,9 +6,10 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 
 import {
-  FINISH_MS, type Recogniser, SILENT_MS, type SpeechHost, VOICE_INSECURE, VOICE_PRIVACY, VOICE_SILENT, VOICE_UNSUPPORTED,
+  FINISH_MS, type Recogniser, SILENT_MS, type SpeechHost, VOICE_EMPTY, VOICE_FAILED, VOICE_INSECURE, VOICE_PRIVACY, VOICE_SILENT, VOICE_UNSUPPORTED,
   VoiceInput, type VoiceTarget, sanitiseSpeech, voiceErrorMessage,
 } from "./voice-input.js";
+import type { SheetCopy } from "./terminal-keybar.js";
 
 class FakeRecogniser implements Recogniser {
   lang = "";
@@ -23,7 +24,8 @@ class FakeRecogniser implements Recogniser {
   aborted = 0;
   /** The results list as the browser accumulates it. */
   results: { transcript: string; isFinal: boolean }[] = [];
-  start(): void { this.started++; }
+  static throwOnStart = false;
+  start(): void { this.started++; if (FakeRecogniser.throwOnStart) throw new Error("InvalidStateError"); }
   stop(): void { this.stopped++; }
   abort(): void { this.aborted++; }
   /** Delivers the list from `resultIndex`, like a real SpeechRecognitionEvent. */
@@ -37,11 +39,12 @@ class FakeRecogniser implements Recogniser {
   }
 }
 
-function rig(opts: { create?: boolean; secure?: boolean; available?: string; remembered?: boolean; confirm?: boolean } = {}) {
+function rig(opts: { create?: boolean; secure?: boolean; available?: string; remembered?: boolean; confirm?: boolean; failed?: boolean } = {}) {
   const recognisers: FakeRecogniser[] = [];
   const timers: { run: () => void; ms: number; live: boolean }[] = [];
   const prompts: string[] = [];
   let remembered = opts.remembered ?? true;
+  let failed = opts.failed ?? false;
   const host: SpeechHost = {
     create: opts.create === false ? undefined : () => { const r = new FakeRecogniser(); recognisers.push(r); return r; },
     available: opts.available ? async () => opts.available! : undefined,
@@ -50,13 +53,16 @@ function rig(opts: { create?: boolean; secure?: boolean; available?: string; rem
     confirmPrivacy: async (message) => { prompts.push(message); return opts.confirm ?? true; },
     remembered: () => remembered,
     remember: () => { remembered = true; },
+    failedBefore: () => failed,
+    rememberFailure: (f) => { failed = f; },
     setTimer: (run, ms) => { const t = { run, ms, live: true }; timers.push(t); return t; },
     clearTimer: (t) => { (t as { live: boolean }).live = false; },
   };
   const voice = new VoiceInput(host);
-  const target = (): VoiceTarget & { pasted: string[]; notices: string[]; focused: number } => {
-    const t = { pasted: [] as string[], notices: [] as string[], focused: 0,
-      paste(text: string) { t.pasted.push(text); }, notice(m: string) { t.notices.push(m); }, focus() { t.focused++; } };
+  const target = (): VoiceTarget & { pasted: string[]; notices: string[]; focused: number; sheets: SheetCopy[] } => {
+    const t = { pasted: [] as string[], notices: [] as string[], focused: 0, sheets: [] as SheetCopy[],
+      paste(text: string) { t.pasted.push(text); }, notice(m: string) { t.notices.push(m); }, focus() { t.focused++; },
+      sheet(copy: SheetCopy) { t.sheets.push(copy); } };
     return t;
   };
   /** Fires the newest live timer of `ms`. */
@@ -66,7 +72,7 @@ function rig(opts: { create?: boolean; secure?: boolean; available?: string; rem
     t.live = false;
     t.run();
   };
-  return { voice, target, recognisers, prompts, fire, isRemembered: () => remembered };
+  return { voice, target, recognisers, prompts, fire, isRemembered: () => remembered, hasFailed: () => failed };
 }
 
 test("sanitiseSpeech: controls and newlines become single spaces; nothing can submit", () => {
@@ -75,14 +81,76 @@ test("sanitiseSpeech: controls and newlines become single spaces; nothing can su
   for (let c = 0; c < 0x20; c++) assert.doesNotMatch(sanitiseSpeech(`a${String.fromCharCode(c)}b`), /[\x00-\x1f]/);
 });
 
-test("unavailable: an insecure page and an unsupported browser each say why", () => {
+test("unavailable: an insecure page, an unsupported browser and an earlier failure each say why", () => {
   assert.equal(rig({ create: false, secure: false }).voice.unavailable(), VOICE_INSECURE);
   assert.equal(rig({ create: false, secure: true }).voice.unavailable(), VOICE_UNSUPPORTED);
+  assert.equal(rig({ failed: true }).voice.unavailable(), VOICE_FAILED);
   assert.equal(rig().voice.unavailable(), "");
-  const { voice, target } = rig({ create: false, secure: false });
+});
+
+// The tap opens the sheet synchronously: iOS raises the keyboard only for a
+// focus inside the tap itself.
+for (const [name, opts, retry] of [
+  ["no constructor (a browser without the API)", { create: false }, false],
+  ["a plain-http page", { create: false, secure: false }, false],
+  ["a browser where it failed before", { failed: true }, true],
+] as const) {
+  test(`fallback: ${name} opens the dictation sheet within the tap, needing no microphone`, () => {
+    const { voice, target, recognisers, prompts } = rig(opts);
+    const t = target();
+    voice.toggle(t);
+    assert.equal(t.sheets.length, 1, "opened synchronously");
+    const sheet = t.sheets[0];
+    assert.equal(sheet.title, "Dictate");
+    assert.equal(sheet.send, "Insert");
+    assert.match(sheet.hint, /^[A-Z][^.]*\.$/, "one sentence");
+    assert.equal(sheet.clean?.("go\r\nrm -rf\x1b[A\x03"), "go rm -rf [A");
+    assert.equal(Boolean(sheet.retry), retry);
+    assert.deepEqual(recognisers, []);
+    assert.deepEqual(prompts, []);
+    assert.equal(voice.state(), "idle");
+  });
+}
+
+test("fallback: Try voice again forgets the failure and starts recognition", async () => {
+  const { voice, target, recognisers, hasFailed } = rig({ failed: true });
   const t = target();
   voice.toggle(t);
-  assert.deepEqual(t.notices, [VOICE_INSECURE]);
+  t.sheets[0].retry!.run();
+  await Promise.resolve();
+  assert.equal(hasFailed(), false);
+  assert.equal(recognisers[0].started, 1);
+  assert.equal(voice.state(t), "listening");
+});
+
+test("present but broken: a run-time failure is remembered, so the next tap opens the sheet", async () => {
+  for (const [why, breakIt, message] of [
+    ["network (Brave desktop)", (r: FakeRecogniser) => r.onerror?.({ error: "network" }), voiceErrorMessage("network")],
+    ["service-not-allowed (an iOS browser without Apple's speech permission)", (r: FakeRecogniser) => r.onerror?.({ error: "service-not-allowed" }), voiceErrorMessage("service-not-allowed")],
+    ["an end with nothing heard", (r: FakeRecogniser) => r.onend?.(), VOICE_EMPTY],
+  ] as const) {
+    const { voice, target, recognisers, hasFailed } = rig();
+    const t = target();
+    voice.toggle(t);
+    await Promise.resolve();
+    breakIt(recognisers[0]);
+    assert.deepEqual(t.notices, [message], why);
+    assert.match(message, /tap the microphone again/);
+    assert.equal(hasFailed(), true, why);
+    assert.equal(voice.state(), "idle");
+    voice.toggle(t);
+    assert.equal(t.sheets.length, 1, why);
+    assert.equal(recognisers.length, 1, why);
+  }
+});
+
+test("a start() that throws falls back the same way", async () => {
+  const { voice, target, hasFailed } = rig();
+  const t = target();
+  FakeRecogniser.throwOnStart = true;
+  try { await voice.start(t); } finally { FakeRecogniser.throwOnStart = false; }
+  assert.deepEqual(t.notices, [voiceErrorMessage("audio-capture")]);
+  assert.equal(hasFailed(), true);
   assert.equal(voice.state(), "idle");
 });
 
@@ -256,11 +324,16 @@ test("errors: one actionable sentence, then idle; no-speech and aborted stay qui
     await voice.start(t);
     recognisers[0].onerror?.({ error });
     assert.deepEqual(t.notices, [voiceErrorMessage(error)]);
-    assert.match(t.notices[0], /^[A-Z].* — .*\.$/);
+    assert.match(t.notices[0], /^[A-Z][^.]* — [^.]*\.$/);
     assert.equal(voice.state(), "idle");
   }
   assert.equal(voiceErrorMessage("no-speech"), "");
   assert.equal(voiceErrorMessage("aborted"), "");
+  const quiet = rig();
+  await quiet.voice.start(quiet.target());
+  quiet.recognisers[0].onerror?.({ error: "no-speech" });
+  quiet.recognisers[0].onend?.();
+  assert.equal(quiet.hasFailed(), false, "a user who said nothing is not a broken browser");
 });
 
 test("an end without a click returns to idle (Chrome Android ends after each utterance)", async () => {
@@ -282,4 +355,6 @@ test("a silent recogniser (no events, no end) does not claim to listen forever",
   assert.equal(voice.state(), "idle");
   assert.deepEqual(t.notices, [VOICE_SILENT]);
   assert.equal(recognisers[0].aborted, 1);
+  voice.toggle(t);
+  assert.equal(t.sheets.length, 1, "the next tap does something useful");
 });

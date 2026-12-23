@@ -300,6 +300,7 @@ export class AttachTerminal {
     paste: (text) => this.keybar.sendPaste(text),
     notice: (message) => this.flashNotice(message),
     focus: () => this.focus(),
+    sheet: (copy) => this.keybar.openDictationSheet(copy),
   };
   private readonly enc = new TextEncoder();
   // Type-ahead: what was typed while the socket was down, replayed on open

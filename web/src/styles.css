@@ -1572,6 +1572,20 @@ body[data-project-color] [data-af-theme="dark"] {
   display: none;
 }
 
+/* Voice input (#8736): a microphone, plus a static word while busy. Pressed is
+ * a filled state, never an animation. */
+.af-term-voice {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--af-space-1);
+}
+.af-term-voice span:empty { display: none; }
+.af-term-voice[aria-pressed="true"] {
+  background: var(--af-surface-raised);
+  box-shadow: inset 0 0 0 1px var(--af-accent);
+  color: var(--af-ink);
+}
+
 .af-term-actions[hidden] {
   display: none;
 }

@@ -9,6 +9,15 @@
 // the button reads "Finishing". Every other stop — Esc, a session or tab switch,
 // a disconnect, a hidden page, a silent recogniser — aborts and drops what is
 // pending.
+//
+// Where recognition is missing (no constructor, or a plain-http page), or has
+// failed here before (Brave's desktop API has no service behind it; an iOS
+// browser may lack Apple's speech permission), the button opens a text sheet
+// instead: the phone keyboard's own dictation key works there with no page
+// microphone and no https, and Insert takes the same cleaned paste path.
+
+import type { SheetCopy } from "./terminal-keybar.js";
+import { icon } from "./icon.js";
 
 /** The slice of SpeechRecognition this module uses, so tests can fake it. */
 export interface Recogniser {
@@ -36,6 +45,9 @@ export interface SpeechHost {
   confirmPrivacy: (message: string) => Promise<boolean>;
   remembered: () => boolean;
   remember: () => void;
+  /** Whether recognition failed at run time in this browser before. */
+  failedBefore: () => boolean;
+  rememberFailure: (failed: boolean) => void;
   setTimer: (run: () => void, ms: number) => unknown;
   clearTimer: (timer: unknown) => void;
 }
@@ -45,14 +57,19 @@ export interface VoiceTarget {
   paste(text: string): void;
   notice(message: string): void;
   focus(): void;
+  /** Opens the text sheet, synchronously (iOS raises the keyboard only then). */
+  sheet(copy: SheetCopy): void;
 }
 
 export type VoiceState = "idle" | "starting" | "listening" | "finishing";
 
-export const VOICE_INSECURE = "Voice input needs https or localhost — open af over https to use the microphone.";
-export const VOICE_UNSUPPORTED = "This browser has no speech recognition — use Chrome, Edge or Safari for voice input.";
+const INSTEAD = "tap the microphone again to dictate with the keyboard instead.";
+export const VOICE_INSECURE = "Speech recognition needs https or localhost — tap to dictate with the keyboard instead.";
+export const VOICE_UNSUPPORTED = "This browser has no speech recognition — tap to dictate with the keyboard instead.";
+export const VOICE_FAILED = "Speech recognition failed in this browser — tap to dictate with the keyboard, or try voice again from there.";
 export const VOICE_PRIVACY = "Your browser may send audio to its maker to turn it into text.";
-export const VOICE_SILENT = "Voice input stopped — the browser stopped answering.";
+export const VOICE_SILENT = `Voice input stopped answering — ${INSTEAD}`;
+export const VOICE_EMPTY = `Voice input ended without hearing anything — ${INSTEAD}`;
 /** How long "Finishing" waits for the last result after the button is clicked. */
 export const FINISH_MS = 3000;
 /** How long a recogniser may go without any event before af stops trusting it. */
@@ -61,11 +78,11 @@ export const SILENT_MS = 30000;
 /** The one actionable sentence for a recognition error, or "" for an ordinary stop. */
 export function voiceErrorMessage(error: string): string {
   switch (error) {
-    case "not-allowed": return "Microphone blocked — allow it for this site in the browser's settings, then try again.";
-    case "audio-capture": return "No microphone found — connect one and try again.";
-    case "network": return "Speech service unreachable — this browser needs a network connection for voice input.";
+    case "not-allowed": return `Microphone blocked for this site — ${INSTEAD}`;
+    case "audio-capture": return `No microphone found — ${INSTEAD}`;
+    case "network": return `This browser's speech service is unreachable — ${INSTEAD}`;
     case "service-not-allowed":
-    case "language-not-supported": return "This browser cannot recognise speech in this language — try another browser.";
+    case "language-not-supported": return `This browser won't recognise speech here — ${INSTEAD}`;
     default: return "";
   }
 }
@@ -88,10 +105,11 @@ export class VoiceInput {
 
   constructor(private readonly host: SpeechHost) {}
 
-  /** "" when voice input can start here, else why not, in one sentence. */
+  /** "" when recognition can start here, else why the button opens the text
+   *  sheet instead, in one sentence. */
   unavailable(): string {
-    if (this.host.create) return "";
-    return this.host.secure ? VOICE_UNSUPPORTED : VOICE_INSECURE;
+    if (!this.host.create) return this.host.secure ? VOICE_UNSUPPORTED : VOICE_INSECURE;
+    return this.host.failedBefore() ? VOICE_FAILED : "";
   }
 
   /** The state as seen from `target`'s button: idle unless it is the one listening. */
@@ -108,16 +126,30 @@ export class VoiceInput {
    *  keyboard goes back to the terminal either way, so Enter sends. */
   toggle(target: VoiceTarget): void {
     const state = this.state(target);
+    if (state === "idle" && this.unavailable()) { this.openSheet(target); return; }
     if (state === "listening") this.finish();
     else if (state === "idle") void this.start(target);
     else this.abort();
     target.focus();
   }
 
+  /** The fallback: the keyboard's own dictation into a text sheet. */
+  openSheet(target: VoiceTarget): void {
+    this.abort();
+    target.sheet({
+      title: "Dictate",
+      hint: "Tap the microphone on your keyboard and speak, then tap Insert — nothing is sent until you press Enter.",
+      label: "Text to insert",
+      placeholder: "Speak or type here",
+      send: "Insert",
+      clean: sanitiseSpeech,
+      retry: this.host.create ? { label: "Try voice again", run: () => { this.host.rememberFailure(false); void this.start(target); } } : undefined,
+    });
+  }
+
   async start(target: VoiceTarget): Promise<void> {
     this.abort();
-    const why = this.unavailable();
-    if (why) { target.notice(why); return; }
+    if (!this.host.create) { this.openSheet(target); return; }
     const generation = this.generation;
     this.target = target;
     this.set("starting");
@@ -146,8 +178,18 @@ export class VoiceInput {
     // deliver the same final result again in a later event.
     const inserted = new Set<number>();
     let wrote = false;
+    let heard = false;
+    // Present but broken must not leave a dead button: remember the failure,
+    // so the next tap opens the sheet directly (it cannot open from here,
+    // outside a tap, and still raise the iOS keyboard).
+    const fail = (message: string): void => {
+      this.host.rememberFailure(true);
+      target.notice(message);
+      this.abort();
+    };
     recogniser.onresult = (event) => {
       if (generation !== this.generation) return;
+      heard = true;
       for (let i = event.resultIndex; i < event.results.length; i++) {
         const result = event.results[i];
         if (!result?.isFinal || inserted.has(i)) continue;
@@ -157,24 +199,30 @@ export class VoiceInput {
         target.paste(wrote ? ` ${text}` : text);
         wrote = true;
       }
-      if (this.current === "listening") this.arm(SILENT_MS, () => { target.notice(VOICE_SILENT); this.abort(); });
+      if (this.current === "listening") this.arm(SILENT_MS, () => fail(VOICE_SILENT));
     };
     recogniser.onerror = (event) => {
       if (generation !== this.generation) return;
+      heard = true;
       const message = voiceErrorMessage(event.error);
-      if (message) target.notice(message);
-      this.abort();
+      if (message) fail(message);
+      else this.abort();
     };
-    recogniser.onend = () => { if (generation === this.generation) this.abort(); };
+    // An end with no result and no error, before any stop was asked for, is
+    // the reported iOS failure (the session ends at once and hears nothing).
+    recogniser.onend = () => {
+      if (generation !== this.generation) return;
+      if (!heard && this.current === "listening") fail(VOICE_EMPTY);
+      else this.abort();
+    };
     try {
       recogniser.start();
     } catch {
-      target.notice(voiceErrorMessage("audio-capture"));
-      this.abort();
+      fail(voiceErrorMessage("audio-capture"));
       return;
     }
     this.set("listening");
-    this.arm(SILENT_MS, () => { target.notice(VOICE_SILENT); this.abort(); });
+    this.arm(SILENT_MS, () => fail(VOICE_SILENT));
   }
 
   /** The graceful stop: results already spoken still arrive, then idle. */
@@ -236,6 +284,7 @@ export class VoiceInput {
 // --- browser glue -------------------------------------------------------------
 
 const PRIVACY_KEY = "af.voice.privacy-noted";
+const FAILED_KEY = "af.voice.failed";
 let privacyPrompt: (message: string) => Promise<boolean> = async () => false;
 let shared: VoiceInput | undefined;
 
@@ -261,6 +310,10 @@ export function voiceInput(): VoiceInput {
     confirmPrivacy: (message) => privacyPrompt(message),
     remembered: () => storage()?.getItem(PRIVACY_KEY) === "1",
     remember: () => { try { storage()?.setItem(PRIVACY_KEY, "1"); } catch { /* asked again next time */ } },
+    failedBefore: () => storage()?.getItem(FAILED_KEY) === "1",
+    rememberFailure: (failed) => {
+      try { if (failed) storage()?.setItem(FAILED_KEY, "1"); else storage()?.removeItem(FAILED_KEY); } catch { /* tries voice again next time */ }
+    },
     setTimer: (run, ms) => window.setTimeout(run, ms),
     clearTimer: (timer) => window.clearTimeout(timer as number),
   });
@@ -274,29 +327,34 @@ export function voiceInput(): VoiceInput {
   return voice;
 }
 
-const LABELS: Record<VoiceState, string> = { idle: "Dictate", starting: "Starting…", listening: "Listening", finishing: "Finishing…" };
+const LABELS: Record<VoiceState, string> = { idle: "", starting: "Starting…", listening: "Listening", finishing: "Finishing…" };
 
-/** The toggle, bound to whichever terminal `target()` names when pressed. */
+/** The toggle, bound to whichever terminal `target()` names when pressed: a
+ *  microphone, and a static word while it is busy. */
 export function voiceButton(className: string, target: () => VoiceTarget | null): { button: HTMLButtonElement; dispose(): void } {
   const voice = voiceInput();
   const button = document.createElement("button");
   button.type = "button";
   button.className = className;
   button.setAttribute("aria-label", "Voice input");
-  const why = voice.unavailable();
-  if (why) button.setAttribute("aria-description", why);
+  const label = document.createElement("span");
+  button.append(icon("mic"), label);
   const paint = (): void => {
     const state = voice.state(target());
-    button.textContent = LABELS[state];
+    const why = voice.unavailable();
+    label.textContent = LABELS[state];
     button.dataset.state = state;
     button.setAttribute("aria-pressed", String(state !== "idle"));
-    button.title = why || (state === "idle" ? "Type what you say into this session · Never submitted" : "Stop voice input · Esc");
+    if (why) button.setAttribute("aria-description", why);
+    else button.removeAttribute("aria-description");
+    button.title = state !== "idle" ? "Stop voice input · Esc" : why || "Type what you say into this session · Never submitted";
   };
   // A pressed mouse button must not take the keyboard from the terminal.
   button.addEventListener("mousedown", (event) => event.preventDefault());
   button.addEventListener("click", () => {
     const t = target();
     if (t) voice.toggle(t);
+    paint();
   });
   const unsubscribe = voice.subscribe(paint);
   paint();
