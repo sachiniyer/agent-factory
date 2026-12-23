@@ -2346,6 +2346,9 @@ remembers. `git fetch` does not prune, so a branch deleted on origin is not
 continued from its stale tracking ref, and af leaves that ref alone. af never
 deletes or rewrites a branch on your remote: kill removes only the local
 branch af created.
+The one exception is a `provision_cmd` sandbox with `workspace_seed`: it still
+starts the branch from the default branch, so choose a session name there that
+is not already a branch on `origin`.
 
 The `ssh`/`sandbox` `af sessions archive` default instead **preserves the
 workspace on its host** (W8.5): the agent stops and the session directory is kept

@@ -291,7 +291,7 @@ func TestCollect_StateFileAloneEngagesSection(t *testing.T) {
 	if result.Mover == nil || !result.Mover.Halted {
 		t.Fatalf("Mover = %+v, want halted", result.Mover)
 	}
-	if got := result.Mover.String(); got != "halted: refused every target since 2026-10-31T05:00:00Z" {
+	if got := result.Mover.String(); got != "halted: refused every target since 2026-10-31T05:00:00Z · clear with af accounts handoff reset halt" {
 		t.Fatalf("mover line = %q", got)
 	}
 	if len(result.Accounts) != 1 {
