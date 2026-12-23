@@ -493,3 +493,27 @@ func TestAsk_ListFiltersOneSessionsHistory(t *testing.T) {
 		assert.Equal(t, http.StatusBadRequest, mailHTTPStatus(t, err))
 	}
 }
+
+// #8668: a question records its asker's session id, stamped by the daemon,
+// and a history read by that id finds it under any title — the archived
+// session renamed to free its title — while a later holder of the title,
+// with another id, sees none of it even without a time floor.
+func TestAsk_ListMatchesTheAskersSessionID(t *testing.T) {
+	f := newMailFixture(t)
+	q := f.ask(t, AskQuestionRequest{SessionID: f.me.ID})
+	_, err := f.answer(AnswerQuestionRequest{RepoID: f.repoA, ID: q.ID, Choices: []string{"SQLite"}})
+	require.NoError(t, err)
+
+	var list ListQuestionsResponse
+	require.NoError(t, f.cs.listQuestions(ListQuestionsRequest{
+		RepoID: f.repoA, State: QuestionStateAnswered, From: "me-1", FromSessionID: f.me.ID,
+	}, &list))
+	require.Len(t, list.Questions, 1, "the renamed session keeps its history")
+	assert.Equal(t, q.ID, list.Questions[0].ID)
+	assert.Equal(t, f.me.ID, list.Questions[0].FromSessionID)
+
+	require.NoError(t, f.cs.listQuestions(ListQuestionsRequest{
+		RepoID: f.repoA, State: QuestionStateAnswered, From: "me", FromSessionID: "a-later-me",
+	}, &list))
+	assert.Empty(t, list.Questions, "a later holder of the title does not inherit it")
+}

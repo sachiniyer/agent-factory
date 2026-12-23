@@ -241,10 +241,12 @@ func (m *Manager) mailSignal(repoID string) {
 // --- caller resolution -------------------------------------------------------
 
 // mailCaller is who a mail request acts as: addr is the concrete mail address
-// (the session's canonical title, or "human"), repoID its project.
+// (the session's canonical title, or "human"), repoID its project, and
+// sessionID the session's stable id ("" for human).
 type mailCaller struct {
-	addr   string
-	repoID string
+	addr      string
+	repoID    string
+	sessionID string
 }
 
 // mailAddressableTitle reports whether a session title may own a mailbox
@@ -271,7 +273,7 @@ func (s *controlServer) resolveMailCaller(sessionID, repoID, repoPath string) (m
 	if sessionID != "" {
 		// The id path resolves to a live instance or a named miss — never a
 		// bare row — so the resolved title is the session's own.
-		_, sessRepoID, title, _, _, err := s.manager.resolveActionSession(sessionID, "", "")
+		_, sessRepoID, title, id, _, err := s.manager.resolveActionSession(sessionID, "", "")
 		if err != nil {
 			return mailCaller{}, &mailError{http.StatusNotFound, fmt.Sprintf(
 				"the calling session %q is not tracked by the daemon — it may have been killed or archived; run outside a session to act as human (%v)", sessionID, err)}
@@ -299,7 +301,7 @@ func (s *controlServer) resolveMailCaller(sessionID, repoID, repoPath string) (m
 					MailCrossProjectLead, title, sessRepoID, want)}
 			}
 		}
-		return mailCaller{addr: title, repoID: sessRepoID}, nil
+		return mailCaller{addr: title, repoID: sessRepoID, sessionID: id}, nil
 	}
 
 	// Sessionless caller: the unbound local CLI or a terminal outside any af

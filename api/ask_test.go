@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/sachiniyer/agent-factory/daemon"
 	"github.com/sachiniyer/agent-factory/mail"
+	"github.com/sachiniyer/agent-factory/session"
 )
 
 // stubMailRoute replaces the daemon call for one test.
@@ -246,4 +248,51 @@ func TestAskVerbsRegistered(t *testing.T) {
 	for _, flag := range []string{"question", "option", "multi", "header", "no-other", "to"} {
 		assert.NotNilf(t, AskCmd.Flags().Lookup(flag), "af ask must take --%s", flag)
 	}
+}
+
+// #8519: `af ask list --all` against a remote daemon resolves only whether the
+// credential is bound. Unbound, it needs no --repo — the daemon's all-projects
+// listing takes no scope; bound, it claims the session, and the daemon refuses
+// --all for it.
+func TestAskListCaller_AllAgainstARemoteDaemon(t *testing.T) {
+	t.Setenv("AF_DAEMON_URL", "http://box.example:8443")
+	prevAll, prevRepo, prevFn := askListAllFlag, repoFlag, callerSessionFn
+	askListAllFlag, repoFlag = true, ""
+	t.Cleanup(func() { askListAllFlag, repoFlag, callerSessionFn = prevAll, prevRepo, prevFn })
+
+	callerSessionFn = func(context.Context) (session.InstanceData, bool, error) {
+		return session.InstanceData{}, false, nil
+	}
+	got, err := askListCaller()
+	require.NoError(t, err, "an unbound credential lists every project without --repo")
+	assert.Equal(t, mailIdentity{}, got)
+
+	callerSessionFn = func(context.Context) (session.InstanceData, bool, error) {
+		return session.InstanceData{ID: "sess-bound"}, true, nil
+	}
+	got, err = askListCaller()
+	require.NoError(t, err)
+	assert.Equal(t, mailIdentity{sessionID: "sess-bound"}, got, "a bound credential claims its session")
+}
+
+// `af ask list --from-session` sends the session id the daemon matches a
+// stamped question on (#8668), next to --from for older, unstamped ones.
+func TestAskList_FromSessionReachesTheDaemon(t *testing.T) {
+	setupRepoForCmd(t)
+	t.Setenv("TMUX", "")
+	resetAskFlags(t)
+	prevFrom, prevSession := askListFromFlag, askListFromSessionFlag
+	askListFromFlag, askListFromSessionFlag = "worker-1", "sess-old"
+	t.Cleanup(func() { askListFromFlag, askListFromSessionFlag = prevFrom, prevSession })
+
+	var got daemon.ListQuestionsRequest
+	stubMailRoute(t, func(method string, req, resp any) error {
+		require.Equal(t, "ListQuestions", method)
+		got = req.(daemon.ListQuestionsRequest)
+		return nil
+	})
+	_, err := runCmdCaptureStdout(t, askListCmd, nil)
+	require.NoError(t, err)
+	assert.Equal(t, "worker-1", got.From)
+	assert.Equal(t, "sess-old", got.FromSessionID)
 }

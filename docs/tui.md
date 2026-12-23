@@ -174,8 +174,10 @@ For a named long-running command or a web preview with a URL/port, use
   expands the highlighted one to the whole question, the chosen options and
   any free text. `Esc` closes the list. A session with no answered questions
   gets a notice instead. Answered questions are kept forever, and the list
-  shows only what this session asked: a killed session's questions do not
-  show up under a new session that reuses its title.
+  shows only what this session asked, even after it is renamed: a killed or
+  archived session's questions do not show up under a new session that reuses
+  its title. (A question asked before af recorded the asking session's id is
+  matched by title, so it stays with the title through a rename.)
 - **`p`** opens the selected session's proposals: every proposal of its
   project, newest edit first, with its doc count and the sessions attached to
   it. **New proposal…** asks for a name (lowercase letters, digits and dashes)
