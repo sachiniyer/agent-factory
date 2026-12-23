@@ -55,7 +55,32 @@ func TestSnapshotRefusesAWorktreeOffTheSessionBranch(t *testing.T) {
 			leave(t, dir)
 			_, err := TakeSnapshot(context.Background(), dir, "feat", "s", t.TempDir())
 			require.ErrorContains(t, err, "not on the session's branch feat")
+			require.ErrorContains(t, err, "into feat (or push it), then check out feat", "committed work elsewhere does not move either")
 			require.ErrorContains(t, CheckMovable(context.Background(), dir, "feat"), "not on the session's branch feat")
 		})
 	}
+}
+
+// #8656 PR 5's recheck: the snapshot described without a bundle — the same
+// checks, head and tree as TakeSnapshot, and no bundle file or ref written.
+func TestDescribeSnapshotWritesNothing(t *testing.T) {
+	dir := repoWithWork(t)
+	refs := run(t, dir, "for-each-ref")
+	desc, err := DescribeSnapshot(context.Background(), dir, "feat", "s")
+	require.NoError(t, err)
+	require.Empty(t, desc.BundlePath)
+	require.Equal(t, refs, run(t, dir, "for-each-ref"), "no ref is left behind")
+
+	full, err := TakeSnapshot(context.Background(), dir, "feat", "s", t.TempDir())
+	require.NoError(t, err)
+	t.Cleanup(full.Cleanup)
+	require.Equal(t, full.Branch, desc.Branch)
+	require.Equal(t, full.Head, desc.Head)
+	require.Equal(t, full.Tree, desc.Tree)
+	require.Equal(t, full.Ref, desc.Ref)
+	require.True(t, desc.Dirty)
+
+	run(t, dir, "checkout", "-q", "--detach")
+	_, err = DescribeSnapshot(context.Background(), dir, "feat", "s")
+	require.ErrorContains(t, err, "not on the session's branch", "the same refusals as the snapshot")
 }

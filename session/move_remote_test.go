@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -65,7 +66,9 @@ func fakeMoveAgentServer(t *testing.T, worktree string, features []string, bundl
 		return rc
 	}
 	mux.HandleFunc("/v1/agent/move-snapshot", func(w http.ResponseWriter, r *http.Request) {
-		resp, err := snaps.Take(context.Background(), worktree, "feat", dir)
+		var req MoveSnapshotRequest
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		resp, err := snaps.Take(context.Background(), worktree, "", "feat", dir, req.MetadataOnly)
 		if err == nil && hostileReply != nil {
 			hostileReply(&resp)
 		}
@@ -99,9 +102,9 @@ func TestRemoteMoveSnapshotRoundTrip(t *testing.T) {
 	gitIn(t, local, "init", "-q", "-b", "main")
 	dir := t.TempDir()
 
-	snap, ignored, err := rc.moveSnapshot(local, "feat", dir)
+	snap, facts, err := rc.moveSnapshot(local, "feat", dir)
 	require.NoError(t, err)
-	require.Equal(t, []string{".env", "node_modules/"}, ignored)
+	require.Equal(t, []string{".env", "node_modules/"}, facts.Ignored, "the facts come back with the snapshot, measured after the stop")
 	require.FileExists(t, snap.BundlePath)
 	matches, _ := filepath.Glob(filepath.Join(dir, "*.part"))
 	require.Empty(t, matches, "no partial file is left behind")
@@ -118,9 +121,9 @@ func TestRemoteMoveSnapshotRoundTrip(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, snap.CheckTree(string(tree)))
 
-	facts, err := rc.moveFacts()
+	admitted, err := rc.moveFacts()
 	require.NoError(t, err)
-	require.Equal(t, []string{".env", "node_modules/"}, facts.Ignored)
+	require.Equal(t, []string{".env", "node_modules/"}, admitted.Ignored)
 	require.Equal(t, MeasureWorkspaceAt(src, ""), MeasureWorkspaceFor(src, "", WorkspaceFactsRequest{}),
 		"a caller that does not ask for the ignored list gets exactly what it always got")
 }
@@ -242,4 +245,36 @@ func TestRemoteMoveSnapshotRefusesAHostileReply(t *testing.T) {
 func TestMoveBundleFetchTimeoutScalesWithSize(t *testing.T) {
 	require.Equal(t, sshProvisionStepTimeout, moveBundleFetchTimeout(1<<20))
 	require.Equal(t, 1025*time.Second, moveBundleFetchTimeout(2<<30), "2 GiB at 2 MB/s")
+}
+
+// #8656 PR 5's recheck before anything is reaped: metadata_only describes the
+// sandbox again — the same branch, head and tree while nothing changed, its
+// facts measured again — writes no bundle, and keeps the first bundle
+// fetchable. A metadata-only answer that carries a bundle is refused.
+func TestRemoteMoveRecheckIsMetadataOnly(t *testing.T) {
+	src := sandboxWorkspaceRepo(t)
+	rc := fakeMoveAgentServer(t, src, []string{MoveSnapshotFeature}, nil)
+	local := t.TempDir()
+	gitIn(t, local, "init", "-q")
+
+	first, err := rc.moveSnapshotCall("feat", false)
+	require.NoError(t, err)
+	again, err := rc.moveSnapshotCall("feat", true)
+	require.NoError(t, err)
+	require.Equal(t, first.Head, again.Head)
+	require.Equal(t, first.Tree, again.Tree)
+	require.Empty(t, again.BundleID, "no bundle is written for a recheck")
+	require.Equal(t, []string{".env", "node_modules/"}, again.Facts.Ignored)
+	require.NoError(t, rc.fetchMoveBundle(local, first.BundleID, first.BundleSize, first.BundleSHA256, filepath.Join(t.TempDir(), "b")),
+		"the first bundle is still there to fetch")
+
+	writeFile(t, src, "late.txt", "written after the snapshot\n")
+	changed, err := rc.moveSnapshotCall("feat", true)
+	require.NoError(t, err)
+	require.NotEqual(t, first.Tree, changed.Tree, "a write after the snapshot shows in the recheck")
+
+	hostileReply = func(r *MoveSnapshotResponse) { r.BundleID = strings.Repeat("a", 32) }
+	t.Cleanup(func() { hostileReply = nil })
+	_, err = rc.moveSnapshotCall("feat", true)
+	require.ErrorContains(t, err, "a bundle on a metadata-only answer")
 }

@@ -66,8 +66,16 @@ func MeasureWorkspaceFor(checkout, clone string, req WorkspaceFactsRequest) Work
 	return facts
 }
 
-// MoveSnapshotResponse is /v1/agent/move-snapshot's answer, with the ignored
-// list taken again now that the agent has stopped.
+// MoveSnapshotRequest is /v1/agent/move-snapshot's request. MetadataOnly is the
+// recheck before the commit: the snapshot's ids and the workspace facts, no
+// bundle written, and the bundle already taken kept for its fetch.
+type MoveSnapshotRequest struct {
+	MetadataOnly bool `json:"metadata_only,omitempty"`
+}
+
+// MoveSnapshotResponse is /v1/agent/move-snapshot's answer, with the workspace
+// facts (ignored list included) taken again now that the agent has stopped.
+// A metadata-only answer has no bundle fields.
 type MoveSnapshotResponse struct {
 	Branch     string `json:"branch"`
 	Head       string `json:"head"`
@@ -75,13 +83,13 @@ type MoveSnapshotResponse struct {
 	Commit     string `json:"commit"`
 	Dirty      bool   `json:"dirty"`
 	Ref        string `json:"ref"`
-	BundleID   string `json:"bundle_id"`
-	BundleSize int64  `json:"bundle_size"`
+	BundleID   string `json:"bundle_id,omitempty"`
+	BundleSize int64  `json:"bundle_size,omitempty"`
 	// BundleSHA256 is the bundle's digest: `git bundle verify` checks a
 	// bundle's header and prerequisites, not its pack bytes, so a damaged
 	// transfer is caught by this instead.
-	BundleSHA256 string   `json:"bundle_sha256"`
-	Ignored      []string `json:"ignored,omitempty"`
+	BundleSHA256 string         `json:"bundle_sha256,omitempty"`
+	Facts        WorkspaceFacts `json:"facts"`
 }
 
 // MoveSnapshotServer is an agent-server's one move bundle: a new snapshot
@@ -92,8 +100,20 @@ type MoveSnapshotServer struct {
 	path string
 }
 
-// Take snapshots worktree on branch into dir and keeps the bundle for one fetch.
-func (s *MoveSnapshotServer) Take(ctx context.Context, worktree, branch, dir string) (resp MoveSnapshotResponse, err error) {
+// Take snapshots worktree (a linked checkout of clone) on branch into dir and
+// keeps the bundle for one fetch; metadataOnly describes it instead, writing no
+// bundle and keeping the one already taken. Either way the workspace facts are
+// measured again, ignored list included.
+func (s *MoveSnapshotServer) Take(ctx context.Context, worktree, clone, branch, dir string, metadataOnly bool) (resp MoveSnapshotResponse, err error) {
+	facts := MeasureWorkspaceFor(worktree, clone, WorkspaceFactsRequest{IncludeIgnored: true})
+	if metadataOnly {
+		snap, err := move.DescribeSnapshot(ctx, worktree, branch, moveSnapshotKey)
+		if err != nil {
+			return resp, err
+		}
+		return MoveSnapshotResponse{Branch: snap.Branch, Head: snap.Head, Tree: snap.Tree, Commit: snap.Commit,
+			Dirty: snap.Dirty, Ref: snap.Ref, Facts: facts}, nil
+	}
 	snap, err := move.TakeSnapshot(ctx, worktree, branch, moveSnapshotKey, dir)
 	if err != nil {
 		return resp, err
@@ -113,10 +133,6 @@ func (s *MoveSnapshotServer) Take(ctx context.Context, worktree, branch, dir str
 	if err != nil {
 		return resp, err
 	}
-	ignored, err := move.IgnoredPaths(ctx, worktree)
-	if err != nil {
-		return resp, fmt.Errorf("listing the ignored files: %w", err)
-	}
 	var raw [16]byte
 	if _, err = rand.Read(raw[:]); err != nil {
 		return resp, err
@@ -129,7 +145,7 @@ func (s *MoveSnapshotServer) Take(ctx context.Context, worktree, branch, dir str
 	s.id, s.path = id, snap.BundlePath
 	s.mu.Unlock()
 	return MoveSnapshotResponse{Branch: snap.Branch, Head: snap.Head, Tree: snap.Tree, Commit: snap.Commit, Dirty: snap.Dirty,
-		Ref: snap.Ref, BundleID: id, BundleSize: size, BundleSHA256: hex.EncodeToString(h.Sum(nil)), Ignored: ignored}, nil
+		Ref: snap.Ref, BundleID: id, BundleSize: size, BundleSHA256: hex.EncodeToString(h.Sum(nil)), Facts: facts}, nil
 }
 
 // ServeBundle streams the bundle named by ?id=, never holding it in memory.
@@ -168,39 +184,51 @@ func (c *remoteAgentClient) moveFacts() (WorkspaceFacts, error) {
 	return facts, err
 }
 
-// moveSnapshot takes the sandbox's snapshot of branch and fetches its bundle
-// into dir. Nothing the sandbox replied reaches a local path or a git argument
-// unchecked: the local file is named here, and the reply must describe exactly
-// the snapshot asked for (checkMoveSnapshotReply).
-func (c *remoteAgentClient) moveSnapshot(repo, branch, dir string) (*move.Snapshot, []string, error) {
-	if err := c.moveSnapshotSupported(); err != nil {
-		return nil, nil, err
-	}
+// moveSnapshotCall asks the sandbox for its snapshot of branch and checks the
+// reply: nothing the sandbox replied reaches a local path or a git argument
+// unless it describes exactly the snapshot asked for (checkMoveSnapshotReply).
+func (c *remoteAgentClient) moveSnapshotCall(branch string, metadataOnly bool) (MoveSnapshotResponse, error) {
 	var resp MoveSnapshotResponse
-	if err := c.callWithin("/v1/agent/move-snapshot", struct{}{}, &resp, sshProvisionStepTimeout); err != nil {
-		return nil, nil, err
+	if err := c.moveSnapshotSupported(); err != nil {
+		return resp, err
 	}
-	if err := checkMoveSnapshotReply(resp, branch); err != nil {
-		return nil, nil, err
+	if err := c.callWithin("/v1/agent/move-snapshot", MoveSnapshotRequest{MetadataOnly: metadataOnly}, &resp, sshProvisionStepTimeout); err != nil {
+		return resp, err
+	}
+	return resp, checkMoveSnapshotReply(resp, branch, metadataOnly)
+}
+
+// moveSnapshot takes the sandbox's snapshot of branch and fetches its bundle
+// into a file named here, in dir.
+func (c *remoteAgentClient) moveSnapshot(repo, branch, dir string) (*move.Snapshot, WorkspaceFacts, error) {
+	resp, err := c.moveSnapshotCall(branch, false)
+	if err != nil {
+		return nil, WorkspaceFacts{}, err
 	}
 	f, err := os.CreateTemp(dir, "af-move-*.bundle")
 	if err != nil {
-		return nil, nil, err
+		return nil, WorkspaceFacts{}, err
 	}
 	final := f.Name()
 	f.Close()
 	if err := c.fetchMoveBundle(repo, resp.BundleID, resp.BundleSize, resp.BundleSHA256, final); err != nil {
 		_ = os.Remove(final)
-		return nil, nil, err
+		return nil, WorkspaceFacts{}, err
 	}
-	return &move.Snapshot{Branch: resp.Branch, Head: resp.Head, Tree: resp.Tree, Commit: resp.Commit,
-		Dirty: resp.Dirty, Ref: resp.Ref, BundlePath: final}, resp.Ignored, nil
+	snap := resp.snapshot()
+	snap.BundlePath = final
+	return snap, resp.Facts, nil
+}
+
+func (r MoveSnapshotResponse) snapshot() *move.Snapshot {
+	return &move.Snapshot{Branch: r.Branch, Head: r.Head, Tree: r.Tree, Commit: r.Commit, Dirty: r.Dirty, Ref: r.Ref}
 }
 
 // checkMoveSnapshotReply refuses a reply that does not describe the snapshot
 // asked for: the row's own branch, the ref TakeSnapshot writes, full hex object
-// ids, bundle id and digest, and a size within the cap.
-func checkMoveSnapshotReply(r MoveSnapshotResponse, branch string) error {
+// ids, and — unless metadata only, which carries no bundle — the bundle's id,
+// digest, and a size within the cap.
+func checkMoveSnapshotReply(r MoveSnapshotResponse, branch string, metadataOnly bool) error {
 	bad := func(what string) error {
 		return fmt.Errorf("the sandbox's snapshot reply has %s; refusing it", what)
 	}
@@ -211,6 +239,10 @@ func checkMoveSnapshotReply(r MoveSnapshotResponse, branch string) error {
 		return bad(fmt.Sprintf("ref %q", r.Ref))
 	case !isObjectID(r.Head, 40, 64) || !isObjectID(r.Tree, 40, 64) || !isObjectID(r.Commit, 40, 64):
 		return bad("an object id that is not a full hex id")
+	case metadataOnly && (r.BundleID != "" || r.BundleSize != 0 || r.BundleSHA256 != ""):
+		return bad("a bundle on a metadata-only answer")
+	case metadataOnly:
+		return nil
 	case !isObjectID(r.BundleID, 32):
 		return bad("a bundle id that is not the server's own")
 	case !isObjectID(r.BundleSHA256, 64):
@@ -298,14 +330,31 @@ func (i *Instance) RemoteMoveFacts() (WorkspaceFacts, error) {
 }
 
 // RemoteMoveSnapshot snapshots this sandbox session's workspace — its agent
-// stopped — and fetches the bundle into dir, verified against repo. It returns
-// the snapshot (the type move.Run consumes) and the ignored list taken now.
-func (i *Instance) RemoteMoveSnapshot(dir string) (*move.Snapshot, []string, error) {
+// stopped — and fetches the bundle into dir, verified against the local repo.
+// It returns the snapshot (the type move.Run consumes) and the workspace facts
+// measured again now, ignored list included.
+func (i *Instance) RemoteMoveSnapshot(dir string) (*move.Snapshot, WorkspaceFacts, error) {
 	rc, err := i.moveRemoteClient()
 	if err != nil {
-		return nil, nil, err
+		return nil, WorkspaceFacts{}, err
 	}
 	return rc.moveSnapshot(i.Path, i.GetBranch(), dir)
+}
+
+// RemoteMoveRecheck describes the sandbox's workspace again without a bundle,
+// for the recheck before anything is reaped: compare its Branch, Head and Tree
+// with the snapshot's (its Commit carries the time it was made), and its facts
+// with the ones the move admitted.
+func (i *Instance) RemoteMoveRecheck() (*move.Snapshot, WorkspaceFacts, error) {
+	rc, err := i.moveRemoteClient()
+	if err != nil {
+		return nil, WorkspaceFacts{}, err
+	}
+	resp, err := rc.moveSnapshotCall(i.GetBranch(), true)
+	if err != nil {
+		return nil, WorkspaceFacts{}, err
+	}
+	return resp.snapshot(), resp.Facts, nil
 }
 
 func (i *Instance) moveRemoteClient() (*remoteAgentClient, error) {
