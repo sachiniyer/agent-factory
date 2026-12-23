@@ -133,6 +133,37 @@ func TestClaudeHookReportDuringARestoreIsRetriedNotLost(t *testing.T) {
 	require.Equal(t, hookNewID, inst.AgentConversation().ID)
 }
 
+// An account swap respawns the agent on the same tmux handle. A report checked
+// against the outgoing runtime, then held behind the swap, is refused at commit
+// rather than landing on the replacement's record (Codex on #8688).
+func TestClaudeHookReportFromAReplacedRuntimeIsRefused(t *testing.T) {
+	inst := hookTestInstance(t)
+	report := hookReport(hookNewID, "clear", time.Now())
+	pane, err := inst.VerifyClaudeHookPane(report)
+	require.NoError(t, err)
+
+	inst.noteAgentRuntimeReplaced()
+	recorded, err := inst.FollowClaudeConversation(pane, report)
+	require.Error(t, err)
+	require.False(t, errors.Is(err, ErrClaudeHookBusy), "the old runtime's report is final, not retried")
+	require.False(t, recorded)
+	require.Equal(t, hookOldID, inst.AgentConversation().ID)
+
+	// Control: the same report checked against the live runtime still lands.
+	recorded, err = inst.FollowClaudeConversationNow(report)
+	require.NoError(t, err)
+	require.True(t, recorded)
+}
+
+// A check made while a replacement is under way answers busy, so the token it
+// would carry can never name the replacement for the outgoing pane's report.
+func TestClaudeHookCheckDuringAnAccountSwapIsBusy(t *testing.T) {
+	inst := hookTestInstance(t)
+	inst.SetInFlightOpForTest(OpRespawning)
+	_, err := inst.VerifyClaudeHookPane(hookReport(hookNewID, "clear", time.Now()))
+	require.ErrorIs(t, err, ErrClaudeHookBusy)
+}
+
 // The #8670 case itself: the row was created with an explicit resume, so its
 // stored program still says --resume <old id>. After the hook reports the
 // conversation the pane moved to, a restart resumes the reported id, never the
@@ -269,6 +300,41 @@ func TestClaudeHookRecordResumesWithoutTheUnattributedNoticeInPlace(t *testing.T
 			require.True(t, ok, "%+v", decline)
 			require.Equal(t, "claude --resume "+hookNewID, rewritten)
 			require.Equal(t, tc.notice, decline.notice)
+		})
+	}
+}
+
+// The account-swap carry asks the same question as the restore (Codex on
+// #8688): after a /resume back to an older conversation, the one the pane left
+// was last written before the report, so the carry takes the reported
+// conversation. Without the report, or after a later write, it is still stale.
+func TestClaudeHookResumeOfAnOlderConversationSurvivesTheCarryGuard(t *testing.T) {
+	past := time.Now().Add(-time.Hour)
+	reportedAt := past.Add(2 * time.Minute)
+	hookRecord := AgentConversationData{Agent: tmux.ProgramClaude, ID: hookOldID, CapturedAt: reportedAt, CaptureKind: ConversationCaptureClaudeHook}
+	for _, tc := range []struct {
+		name       string
+		outgoing   AgentConversationData
+		laterWrite bool
+		want       string
+	}{
+		{name: "the hook reported the move", outgoing: hookRecord},
+		{name: "control: no report", outgoing: AgentConversationData{Agent: tmux.ProgramClaude, ID: hookOldID, CaptureKind: ConversationCaptureInjected}, want: staleCarryReason},
+		{name: "control: a write after the report", outgoing: hookRecord, laterWrite: true, want: staleCarryReason},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			configDir := t.TempDir()
+			workDir, project, _ := claudeRestoreWorktree(t)
+			setModTime(t, writeCarryFile(t, configDir, project+"/"+hookOldID+".jsonl", claudeRecordLine(t, workDir)), past)
+			setModTime(t, writeCarryFile(t, configDir, project+"/"+hookNewID+".jsonl", claudeRecordLine(t, workDir)), past.Add(time.Minute))
+			if tc.laterWrite {
+				setModTime(t, writeCarryFile(t, configDir, project+"/"+hookNewerID+".jsonl", claudeRecordLine(t, workDir)), past.Add(3*time.Minute))
+			}
+			carry := &conversationCarry{
+				agent: tmux.ProgramClaude, id: hookOldID, srcHome: configDir,
+				transcript: project + "/" + hookOldID + ".jsonl", claudeProjects: claudeProjectCandidates(workDir), claudeLaunchDir: workDir,
+			}
+			require.Equal(t, tc.want, carry.staleReason("claude", workDir, tc.outgoing))
 		})
 	}
 }

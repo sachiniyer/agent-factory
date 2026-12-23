@@ -165,9 +165,11 @@ func judgeClaudeRecorded(configDir string, projects []string, launchDir, id, bou
 // verdicts about the id itself (missing, copies, unlisted) do. It is asked
 // only for a verdict that reads it, as recordedClaudeLaunchFor asks its
 // evidence: answering it resolves the worktree, so a check with nothing newer
-// to judge does not spend a bound on it (#7278 review R2).
-func claudeCarryStaleness(configDir string, projects []string, launchDir, transcript, id string, newerCounts func() bool) string {
-	switch judgeClaudeRecorded(configDir, projects, launchDir, id, filepath.Dir(transcript), time.Time{}) {
+// to judge does not spend a bound on it (#7278 review R2). since is when the
+// pane's own Claude reported it is on id (claudeHookObservedSince), or zero:
+// a conversation last written before then is no evidence of a move.
+func claudeCarryStaleness(configDir string, projects []string, launchDir, transcript, id string, since time.Time, newerCounts func() bool) string {
+	switch judgeClaudeRecorded(configDir, projects, launchDir, id, filepath.Dir(transcript), since) {
 	case claudeRecordedUnlisted, claudeRecordedFiledUnlisted:
 		return carryTranscriptsUnlistedReason
 	case claudeRecordedUncorrelated:
@@ -281,7 +283,12 @@ func (i *Instance) judgeRecordedClaude(program, workDir, id string) (recordedCla
 // claudeHookObservedAt is when Claude reported the pane on id, if the tab's
 // record is that report (#8670), and the zero time otherwise.
 func (i *Instance) claudeHookObservedAt(id string) time.Time {
-	conv := i.AgentConversation()
+	return claudeHookObservedSince(i.AgentConversation(), id)
+}
+
+// claudeHookObservedSince is when Claude reported the pane on id, if conv is
+// that report (#8670), and the zero time otherwise.
+func claudeHookObservedSince(conv AgentConversationData, id string) time.Time {
 	if conv.CaptureKind != ConversationCaptureClaudeHook || !strings.EqualFold(conv.ID, id) {
 		return time.Time{}
 	}

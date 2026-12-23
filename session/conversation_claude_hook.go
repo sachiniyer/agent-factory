@@ -89,9 +89,11 @@ var claudeHookPaneGeneration = func(ts *tmux.TmuxSession) (string, bool, error) 
 }
 
 // ClaudeHookPane is a report's pane, verified by VerifyClaudeHookPane: this
-// session's agent tab, in the generation the hook ran in.
+// session's agent tab, in the generation the hook ran in, and the agent
+// runtime that pane belonged to when it was checked.
 type ClaudeHookPane struct {
-	ts *tmux.TmuxSession
+	ts      *tmux.TmuxSession
+	runtime AgentRuntimeToken
 }
 
 // VerifyClaudeHookPane binds a report to this session's agent tab and to the
@@ -99,12 +101,22 @@ type ClaudeHookPane struct {
 // session, and a report that crossed a respawn into a new tmux session carries
 // the old generation. It asks tmux under a bound, so a caller runs it before
 // taking any lock a kill or archive waits on.
+//
+// An account swap or handoff respawns the agent on the same tmux handle, so the
+// runtime token is taken with the frozen check under one lock: a check during
+// a replacement is busy, and one before it fails the token at commit. Either
+// way an old runtime's report never lands on its replacement's record.
 func (i *Instance) VerifyClaudeHookPane(r ClaudeHookReport) (ClaudeHookPane, error) {
 	i.mu.RLock()
 	ts := i.tmuxLocked()
+	runtime := AgentRuntimeToken{agent: i.resolvedAgentLocked(), generation: i.agentRuntimeGeneration}
+	frozen := i.conversationFollowFrozenLocked()
 	i.mu.RUnlock()
 	if ts == nil || r.TmuxName == "" || ts.SanitizedName() != r.TmuxName {
 		return ClaudeHookPane{}, fmt.Errorf("the report did not come from session %q's agent tab", i.Title)
+	}
+	if frozen != "" {
+		return ClaudeHookPane{}, fmt.Errorf("%w: %s", ErrClaudeHookBusy, frozen)
 	}
 	gen, present, err := claudeHookPaneGeneration(ts)
 	if err != nil {
@@ -113,7 +125,7 @@ func (i *Instance) VerifyClaudeHookPane(r ClaudeHookReport) (ClaudeHookPane, err
 	if !present || r.Generation == "" || gen != r.Generation {
 		return ClaudeHookPane{}, fmt.Errorf("the report came from another generation of session %q's agent tab", i.Title)
 	}
-	return ClaudeHookPane{ts: ts}, nil
+	return ClaudeHookPane{ts: ts, runtime: runtime}, nil
 }
 
 // FollowClaudeConversation records the conversation the agent tab's Claude
@@ -138,6 +150,9 @@ func (i *Instance) FollowClaudeConversation(pane ClaudeHookPane, r ClaudeHookRep
 	}
 	if agent := i.resolvedAgentLocked(); agent != tmux.ProgramClaude {
 		return false, fmt.Errorf("session %q's agent tab runs %q, not claude", i.Title, agent)
+	}
+	if !i.runtimeTokenLiveLocked(pane.runtime) {
+		return false, fmt.Errorf("session %q's agent was replaced while the report was checked", i.Title)
 	}
 	prev := i.Tabs[0].Conversation
 	if prev.CaptureKind == ConversationCaptureClaudeHook && !r.StartedAt.After(prev.CapturedAt) {
