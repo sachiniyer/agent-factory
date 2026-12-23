@@ -3750,8 +3750,11 @@ function doRemoveTask(task: TaskData): void {
   }, closeModal));
 }
 
-setVoicePrivacyPrompt((message) => new Promise<boolean>((resolve) => {
-  openModal(voicePrivacyModal(message, () => { closeModal(); resolve(true); }, () => { closeModal(); resolve(false); }));
+// A stop while the question is open (a switch, a hidden page) closes it too.
+setVoicePrivacyPrompt((message, signal) => new Promise<boolean>((resolve) => {
+  const notice = voicePrivacyModal(message, () => { closeModal(); resolve(true); }, () => { closeModal(); resolve(false); });
+  openModal(notice);
+  signal.addEventListener("abort", () => { if (modal === notice) closeModal(); resolve(false); }, { once: true });
 }));
 
 /** The action callbacks the shell + login view invoke. */

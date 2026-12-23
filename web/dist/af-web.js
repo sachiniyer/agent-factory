@@ -8169,28 +8169,31 @@ var VOICE_INSECURE = "Speech recognition needs https or localhost \u2014 tap to 
 var VOICE_UNSUPPORTED = "This browser has no speech recognition \u2014 tap to dictate with the keyboard instead.";
 var VOICE_FAILED = "Speech recognition failed in this browser \u2014 tap to dictate with the keyboard, or try voice again from there.";
 var VOICE_PRIVACY = "Your browser may send audio to its maker to turn it into text.";
+var VOICE_NO_TERMINAL = "Voice input types into a terminal \u2014 select a session's terminal tab to use it.";
+var VOICE_BLOCKED = "Microphone blocked \u2014 allow it for this site in the browser's settings, or tap the microphone again to dictate with the keyboard instead.";
 var VOICE_SILENT = "Voice input stopped answering";
 var VOICE_EMPTY = "Voice input ended without hearing anything";
-var VOICE_NO_TERMINAL = "Voice input types into a terminal \u2014 select a session's terminal tab to use it.";
 var FINISH_MS = 3e3;
 var SILENT_MS = 3e4;
+var EMPTY_END_MS = 2e3;
 function voiceErrorReason(error) {
   switch (error) {
-    case "not-allowed":
-      return "Microphone blocked for this site";
-    case "audio-capture":
-      return "No microphone found";
     case "network":
-      return "This browser's speech service is unreachable";
+      return { reason: "This browser's speech service is unreachable", passing: true };
+    case "not-allowed":
+      return { reason: VOICE_BLOCKED, passing: false };
+    case "audio-capture":
+      return { reason: "No microphone found", passing: false };
     case "service-not-allowed":
     case "language-not-supported":
-      return "This browser won't recognise speech here";
+      return { reason: "This browser won't recognise speech here", passing: false };
     default:
-      return "";
+      return { reason: "", passing: true };
   }
 }
-function voiceStopMessage(reason, workedBefore) {
-  return reason + (workedBefore ? AGAIN : INSTEAD);
+function voiceStopMessage(reason, soft) {
+  if (reason === VOICE_BLOCKED) return reason;
+  return reason + (soft ? AGAIN : INSTEAD);
 }
 function sanitiseSpeech(text) {
   return text.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, " ").replace(/\s+/g, " ").trim();
@@ -8204,12 +8207,15 @@ var VoiceInput = class {
   current = "idle";
   generation = 0;
   timer = null;
+  closePrompt = null;
+  /** Consecutive quick empty ends, this page. */
+  emptyEnds = 0;
   listeners = /* @__PURE__ */ new Set();
   /** "" when recognition can start here, else why the button opens the text
    *  sheet instead, in one sentence. */
   unavailable() {
     if (!this.host.create) return this.host.secure ? VOICE_UNSUPPORTED : VOICE_INSECURE;
-    return this.host.failedBefore() ? VOICE_FAILED : "";
+    return this.host.store.get("failed") ? VOICE_FAILED : "";
   }
   /** The state as seen from `target`'s button: idle unless it is the one listening. */
   state(target) {
@@ -8221,8 +8227,10 @@ var VoiceInput = class {
       this.listeners.delete(listener);
     };
   }
-  /** The button: start, or stop gracefully when this target is listening. The
-   *  keyboard goes back to the terminal either way, so Enter sends. */
+  /** The button: start, or stop gracefully when this target is listening. A
+   *  stop hands the keyboard back to the terminal, so Enter is there; a start
+   *  does so only off a phone, where it would raise the on-screen keyboard
+   *  over the screen. */
   toggle(target) {
     const state = this.state(target);
     if (state === "idle" && this.unavailable()) {
@@ -8232,7 +8240,7 @@ var VoiceInput = class {
     if (state === "listening") this.finish();
     else if (state === "idle") void this.start(target);
     else this.abort();
-    target.focus();
+    if (state !== "idle" || !this.host.touch) target.focus();
   }
   /** The fallback: the keyboard's own dictation into a text sheet. */
   openSheet(target) {
@@ -8246,7 +8254,7 @@ var VoiceInput = class {
       clean: sanitiseSpeech,
       prose: true,
       retry: this.host.create ? { label: "Try voice again", run: () => {
-        this.host.rememberFailure(false);
+        this.host.store.set("failed", false);
         void this.start(target);
       } } : void 0
     });
@@ -8257,38 +8265,43 @@ var VoiceInput = class {
       this.openSheet(target);
       return;
     }
+    const { host } = this;
     const generation = this.generation;
     this.target = target;
     this.set("starting");
     let local = false;
     try {
-      local = await this.host.available?.({ langs: [this.host.lang], processLocally: true }) === "available";
+      local = await host.available?.({ langs: [host.lang], processLocally: true }) === "available";
     } catch {
     }
     if (generation !== this.generation) return;
-    if (!local && !this.host.remembered()) {
-      const ok = await this.host.confirmPrivacy(VOICE_PRIVACY);
+    if (!local && !host.store.get("privacy-noted")) {
+      const asked = new AbortController();
+      this.closePrompt = () => asked.abort();
+      const ok = await host.confirmPrivacy(VOICE_PRIVACY, asked.signal);
       if (generation !== this.generation) return;
+      this.closePrompt = null;
       if (!ok) {
         this.abort();
         return;
       }
-      this.host.remember();
-      target.focus();
+      host.store.set("privacy-noted", true);
+      if (!host.touch) target.focus();
     }
-    const recogniser = this.host.create();
+    const recogniser = host.create();
     this.recogniser = recogniser;
-    recogniser.lang = this.host.lang;
+    recogniser.lang = host.lang;
     recogniser.continuous = true;
     recogniser.interimResults = false;
     if (local) recogniser.processLocally = true;
     const inserted = /* @__PURE__ */ new Set();
-    let wrote = false;
+    let wrote = target.continues();
     let heard = false;
-    const fail = (reason) => {
-      const worked = this.host.workedBefore();
-      if (!worked) this.host.rememberFailure(true);
-      target.notice(voiceStopMessage(reason, worked));
+    let startedAt = 0;
+    const fail = (reason, passing) => {
+      const soft = passing && host.store.get("worked");
+      if (!soft) host.store.set("failed", true);
+      target.notice(voiceStopMessage(reason, soft));
       this.abort();
     };
     recogniser.onresult = (event) => {
@@ -8300,32 +8313,45 @@ var VoiceInput = class {
         inserted.add(i);
         const text = sanitiseSpeech(result[0]?.transcript ?? "");
         if (!text) continue;
-        if (!wrote) this.host.rememberWorked();
+        host.store.set("worked", true);
+        host.store.set("failed", false);
+        this.emptyEnds = 0;
         target.paste(wrote ? ` ${text}` : text);
         wrote = true;
       }
-      if (this.current === "listening") this.arm(SILENT_MS, () => fail(VOICE_SILENT));
+      if (this.current === "listening") this.arm(SILENT_MS, () => fail(VOICE_SILENT, true));
     };
     recogniser.onerror = (event) => {
       if (generation !== this.generation) return;
       heard = true;
-      const reason = voiceErrorReason(event.error);
-      if (reason) fail(reason);
+      const { reason, passing } = voiceErrorReason(event.error);
+      if (reason) fail(reason, passing);
       else this.abort();
     };
     recogniser.onend = () => {
       if (generation !== this.generation) return;
-      if (!heard && this.current === "listening") fail(VOICE_EMPTY);
-      else this.abort();
+      const empty = !heard && this.current === "listening" && host.now() - startedAt < EMPTY_END_MS;
+      if (!empty) {
+        this.abort();
+        return;
+      }
+      this.emptyEnds += 1;
+      if (this.emptyEnds >= 2) {
+        fail(VOICE_EMPTY, false);
+        return;
+      }
+      target.notice(voiceStopMessage(VOICE_EMPTY, true));
+      this.abort();
     };
     try {
       recogniser.start();
     } catch {
-      fail(voiceErrorReason("audio-capture"));
+      fail(voiceErrorReason("audio-capture").reason, false);
       return;
     }
+    startedAt = host.now();
     this.set("listening");
-    this.arm(SILENT_MS, () => fail(VOICE_SILENT));
+    this.arm(SILENT_MS, () => fail(VOICE_SILENT, true));
   }
   /** The graceful stop: results already spoken still arrive, then idle. */
   finish() {
@@ -8339,11 +8365,15 @@ var VoiceInput = class {
     }
     this.arm(FINISH_MS, () => this.abort());
   }
-  /** Stops at once and drops anything still in flight. */
+  /** Stops at once and drops anything still in flight, the privacy question
+   *  included. */
   abort() {
     this.generation += 1;
     if (this.timer !== null) this.host.clearTimer(this.timer);
     this.timer = null;
+    const close = this.closePrompt;
+    this.closePrompt = null;
+    close?.();
     const recogniser = this.recogniser;
     this.recogniser = null;
     this.target = null;
@@ -8367,10 +8397,10 @@ var VoiceInput = class {
     if (this.target === target) this.abort();
   }
   /** Esc while listening only stops listening; the caller swallows the key so
-   *  it never reaches the agent as an interrupt. Not while the privacy notice is
-   *  open: that is the notice's own Esc. */
-  escape() {
-    if (this.current !== "listening" && this.current !== "finishing") return false;
+   *  it never reaches the agent as an interrupt. Not inside an open dialog:
+   *  that Esc belongs to the dialog. */
+  escape(inDialog = false) {
+    if (inDialog || this.current !== "listening" && this.current !== "finishing") return false;
     this.abort();
     return true;
   }
@@ -8387,9 +8417,6 @@ var VoiceInput = class {
     for (const listener of this.listeners) listener();
   }
 };
-var PRIVACY_KEY = "af.voice.privacy-noted";
-var FAILED_KEY = "af.voice.failed";
-var WORKED_KEY = "af.voice.worked";
 var privacyPrompt = async () => false;
 var shared;
 function setVoicePrivacyPrompt(prompt) {
@@ -8412,31 +8439,20 @@ function voiceInput() {
     available: available ? (options) => available.call(sw.SpeechRecognition, options) : void 0,
     secure: sw.isSecureContext ?? false,
     lang: sw.navigator?.language || "en-US",
-    confirmPrivacy: (message) => privacyPrompt(message),
-    remembered: () => storage()?.getItem(PRIVACY_KEY) === "1",
-    remember: () => {
-      try {
-        storage()?.setItem(PRIVACY_KEY, "1");
-      } catch {
-      }
-    },
-    failedBefore: () => storage()?.getItem(FAILED_KEY) === "1",
-    workedBefore: () => storage()?.getItem(WORKED_KEY) === "1",
-    rememberWorked: () => {
-      try {
-        storage()?.setItem(WORKED_KEY, "1");
-        storage()?.removeItem(FAILED_KEY);
-      } catch {
-      }
-    },
     touch: sw.matchMedia?.("(pointer: coarse)").matches ?? false,
-    rememberFailure: (failed) => {
-      try {
-        if (failed) storage()?.setItem(FAILED_KEY, "1");
-        else storage()?.removeItem(FAILED_KEY);
-      } catch {
+    confirmPrivacy: (message, signal) => privacyPrompt(message, signal),
+    store: {
+      get: (fact) => storage()?.getItem(`af.voice.${fact}`) === "1",
+      // Unsaved facts are only asked or tried again next time.
+      set: (fact, on) => {
+        try {
+          if (on) storage()?.setItem(`af.voice.${fact}`, "1");
+          else storage()?.removeItem(`af.voice.${fact}`);
+        } catch {
+        }
       }
     },
+    now: () => Date.now(),
     setTimer: (run, ms) => setTimeout(run, ms),
     clearTimer: (timer) => clearTimeout(timer)
   });
@@ -8446,12 +8462,21 @@ function voiceInput() {
     if (document.hidden) voice.abort();
   });
   window.addEventListener("keydown", (event) => {
-    if (event.key === "Escape" && voice.escape()) {
+    const inDialog = Boolean(event.target?.closest?.('[aria-modal="true"]'));
+    if (event.key === "Escape" && voice.escape(inDialog)) {
       event.preventDefault();
       event.stopImmediatePropagation();
     }
   }, true);
   return voice;
+}
+function toast(message) {
+  const hint = document.createElement("div");
+  hint.className = "af-copy-hint";
+  hint.textContent = message;
+  hint.setAttribute("role", "alert");
+  document.body.appendChild(hint);
+  setTimeout(() => hint.remove(), 2500);
 }
 var LABELS = { idle: "", starting: "Starting\u2026", listening: "Listening", finishing: "Finishing\u2026" };
 function voiceButton(className, target) {
@@ -8466,7 +8491,7 @@ function voiceButton(className, target) {
     const t = target();
     const state = voice.state(t);
     const why = t ? voice.unavailable() : VOICE_NO_TERMINAL;
-    button.disabled = !t;
+    button.setAttribute("aria-disabled", String(!t));
     label.textContent = LABELS[state];
     button.setAttribute("data-state", state);
     button.setAttribute("aria-pressed", String(state !== "idle"));
@@ -8478,6 +8503,7 @@ function voiceButton(className, target) {
   button.addEventListener("click", () => {
     const t = target();
     if (t) voice.toggle(t);
+    else toast(VOICE_NO_TERMINAL);
     paint();
   });
   const unsubscribe = voice.subscribe(paint);
@@ -11161,7 +11187,7 @@ var TerminalKeybar = class {
           else if (key === "Paste") void this.requestPaste(
             event?.pointerType ? { pointerId: event.pointerId, pointerType: event.pointerType } : void 0
           );
-          else this.sendUserInput(this.modifiers.key(key, this.applicationCursor()), { keybar: true });
+          else this.sendBarKey(key);
           this.paint();
         };
         const onRelease = key === "Paste";
@@ -11327,6 +11353,13 @@ var TerminalKeybar = class {
   emitUserInput(data, options) {
     this.markUserInput(options.physical, options.keybar);
     this.input(data);
+  }
+  /** A byte key's bytes, resolved and consumed at source. A phone's Esc is this
+   *  key, not a keydown: while voice input listens it only stops listening,
+   *  and nothing reaches the agent (#8736). */
+  sendBarKey(key) {
+    if (key === "Esc" && voiceInput().escape()) return;
+    this.sendUserInput(this.modifiers.key(key, this.applicationCursor()), { keybar: true });
   }
   /**
    * The Paste bar key (#5380). `navigator.clipboard.readText` is invoked on the
@@ -12203,7 +12236,10 @@ var AttachTerminal = class {
       textarea.addEventListener("beforeinput", () => this.stopCoast());
     }
     this.term.onKey(({ domEvent }) => this.keybar.markUserInput(domEvent));
-    this.term.onData((data) => this.sendInput(this.keybar.transform(data)));
+    this.term.onData((data) => {
+      this.dictated = false;
+      this.sendInput(this.keybar.transform(data));
+    });
     this.term.onBinary((data) => this.sendBinary(data));
     this.term.buffer.onBufferChange(() => this.stopCoast());
     this.term.attachCustomKeyEventHandler((ev) => {
@@ -12265,8 +12301,15 @@ var AttachTerminal = class {
   fit;
   keybar;
   /** Voice input (#8736) types into this terminal through the Paste key's path. */
+  /** The last input was dictation (#8736): set after its paste, whose onData
+   *  fires synchronously, and cleared by any later input. */
+  dictated = false;
   voiceTarget = {
-    paste: (text) => this.keybar.sendPaste(text),
+    paste: (text) => {
+      this.keybar.sendPaste(text);
+      this.dictated = true;
+    },
+    continues: () => this.dictated,
     notice: (message) => this.flashNotice(message),
     focus: () => this.focus(),
     sheet: (copy) => this.keybar.openDictationSheet(copy)
@@ -25449,14 +25492,19 @@ function doRemoveTask(task) {
     });
   }, closeModal));
 }
-setVoicePrivacyPrompt((message) => new Promise((resolve) => {
-  openModal(voicePrivacyModal(message, () => {
+setVoicePrivacyPrompt((message, signal) => new Promise((resolve) => {
+  const notice = voicePrivacyModal(message, () => {
     closeModal();
     resolve(true);
   }, () => {
     closeModal();
     resolve(false);
-  }));
+  });
+  openModal(notice);
+  signal.addEventListener("abort", () => {
+    if (modal === notice) closeModal();
+    resolve(false);
+  }, { once: true });
 }));
 function setTheme(choice) {
   if (store.get().themeChoice === choice) {

@@ -1,5 +1,6 @@
 import { TerminalSoftInput } from "./terminal-soft-input.js";
 import { phoneMedia } from "./phone.js";
+import { voiceInput } from "./voice-input.js";
 
 export const ARROW_SUFFIXES: Record<string, string> = { "←": "D", "↑": "A", "↓": "B", "→": "C" };
 export const SPECIAL_BYTES: Record<string, string> = { Esc: "\x1b", Tab: "\t", "^C": "\x03" };
@@ -413,7 +414,7 @@ export class TerminalKeybar {
             event?.pointerType ? { pointerId: event.pointerId, pointerType: event.pointerType } : undefined);
           // Resolve and consume at source. The marker preserves these bytes
           // without sending a keybar emission through the user decoder again.
-          else this.sendUserInput(this.modifiers.key(key, this.applicationCursor()), { keybar: true });
+          else this.sendBarKey(key);
           this.paint();
         };
         // #5426: pointerdown is activation-triggering only for a mouse; on the
@@ -561,6 +562,13 @@ export class TerminalKeybar {
   private emitUserInput(data: string, options: UserInputOptions): void {
     this.markUserInput(options.physical, options.keybar);
     this.input(data);
+  }
+  /** A byte key's bytes, resolved and consumed at source. A phone's Esc is this
+   *  key, not a keydown: while voice input listens it only stops listening,
+   *  and nothing reaches the agent (#8736). */
+  sendBarKey(key: string): void {
+    if (key === "Esc" && voiceInput().escape()) return;
+    this.sendUserInput(this.modifiers.key(key, this.applicationCursor()), { keybar: true });
   }
   /**
    * The Paste bar key (#5380). `navigator.clipboard.readText` is invoked on the

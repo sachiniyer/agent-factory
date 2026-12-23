@@ -143,9 +143,13 @@ tap it again, press Esc, or switch session or tab. The words land in the
 session's input through the same path as **Paste** and are never submitted:
 newlines and control characters become spaces, and you press Enter yourself. A
 tap to stop keeps the last word, which usually arrives just after the tap; Esc,
-a switch, a lost connection or a hidden page drop it. Esc while listening only
-stops listening and never reaches the agent. The button is disabled while a web
-or VS Code tab is in front: it types only into a terminal.
+a switch, a lost connection or a hidden page drop it. Esc while listening (on a
+phone, the key bar's **Esc**) only stops listening and never reaches the agent.
+Dictating again right after a dictation, with no key in between, puts one space
+between the two. On a phone, starting leaves the on-screen keyboard down; the
+tap that stops brings the terminal back, so Enter is there. The button is
+unavailable while a web or VS Code tab is in front, and says so: it types only
+into a terminal.
 
 It uses the browser's own speech recognition (Chrome, Edge, Safari, and Firefox
 160 or later on the desktop). Where that is missing, or the page is plain `http://` on
@@ -157,7 +161,10 @@ dictation), speak, and tap **Insert**. That needs no
 microphone permission from the page and no `https`, and it is the route for
 Brave on an iPhone if its recognition fails. **Try voice again** in the sheet
 retries the browser's recognition. Once recognition has worked in a browser, a
-pause or a passing outage only stops listening; the next tap listens again.
+pause or a network outage only stops listening, and the next tap listens again.
+A blocked or missing microphone, or a browser that refuses to recognise speech,
+leads to the sheet on the next tap; for a blocked microphone the notice says to
+allow it in the browser's settings.
 
 **Privacy.** Some browsers send the audio to their maker's servers to turn it
 into text. Where the browser offers recognition on the device for your language

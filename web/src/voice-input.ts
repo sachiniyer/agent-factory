@@ -33,6 +33,9 @@ export interface Recogniser {
   abort(): void;
 }
 
+/** The facts voice input keeps per browser. */
+export type VoiceFact = "privacy-noted" | "failed" | "worked";
+
 export interface SpeechHost {
   /** SpeechRecognition or webkitSpeechRecognition; absent when unsupported or
    *  outside a secure context (the interface is [SecureContext]). */
@@ -41,19 +44,14 @@ export interface SpeechHost {
   available?: (options: { langs: string[]; processLocally: boolean }) => Promise<string>;
   secure: boolean;
   lang: string;
-  /** Asks once per browser before audio may leave the device. */
-  confirmPrivacy: (message: string) => Promise<boolean>;
-  remembered: () => boolean;
-  remember: () => void;
-  /** Whether recognition failed at run time in this browser before. */
-  failedBefore: () => boolean;
-  rememberFailure: (failed: boolean) => void;
-  /** Whether recognition ever gave a result in this browser: once it has, a
-   *  later stop is a pause or an outage, never a broken browser. */
-  workedBefore: () => boolean;
-  rememberWorked: () => void;
-  /** A touch device, whose on-screen keyboard has a dictation key. */
+  /** A touch device: its on-screen keyboard has a dictation key, and focusing
+   *  the terminal raises that keyboard over the screen. */
   touch: boolean;
+  /** Asks once per browser before audio may leave the device; `signal` closes
+   *  the question unanswered. */
+  confirmPrivacy: (message: string, signal: AbortSignal) => Promise<boolean>;
+  store: { get(fact: VoiceFact): boolean; set(fact: VoiceFact, on: boolean): void };
+  now: () => number;
   setTimer: (run: () => void, ms: number) => unknown;
   clearTimer: (timer: unknown) => void;
 }
@@ -65,6 +63,9 @@ export interface VoiceTarget {
   focus(): void;
   /** Opens the text sheet, synchronously (iOS raises the keyboard only then). */
   sheet(copy: SheetCopy): void;
+  /** The last thing this terminal received was dictation, with no key since:
+   *  the next dictation starts with a space. */
+  continues(): boolean;
 }
 
 export type VoiceState = "idle" | "starting" | "listening" | "finishing";
@@ -75,32 +76,38 @@ export const VOICE_INSECURE = "Speech recognition needs https or localhost — t
 export const VOICE_UNSUPPORTED = "This browser has no speech recognition — tap to dictate with the keyboard instead.";
 export const VOICE_FAILED = "Speech recognition failed in this browser — tap to dictate with the keyboard, or try voice again from there.";
 export const VOICE_PRIVACY = "Your browser may send audio to its maker to turn it into text.";
+export const VOICE_NO_TERMINAL = "Voice input types into a terminal — select a session's terminal tab to use it.";
+export const VOICE_BLOCKED = "Microphone blocked — allow it for this site in the browser's settings, or tap the microphone again to dictate with the keyboard instead.";
 export const VOICE_SILENT = "Voice input stopped answering";
 export const VOICE_EMPTY = "Voice input ended without hearing anything";
-export const VOICE_NO_TERMINAL = "Voice input types into a terminal — select a session's terminal tab to use it.";
 /** How long "Finishing" waits for the last result after the button is clicked. */
 export const FINISH_MS = 3000;
 /** How long a recogniser may go without any event before af stops trusting it. */
 export const SILENT_MS = 30000;
+/** An end by itself this soon after the start, with nothing heard, is the
+ *  reported iOS failure; two in a row count as broken. */
+export const EMPTY_END_MS = 2000;
 
-/** What went wrong with recognition, or "" for an ordinary stop (no-speech,
- *  aborted). */
-export function voiceErrorReason(error: string): string {
+/** Why recognition stopped, and whether the cause passes (a pause, a network
+ *  outage) or will repeat on the next tap (a blocked or missing microphone, a
+ *  browser that will not recognise). "" for an ordinary stop. */
+export function voiceErrorReason(error: string): { reason: string; passing: boolean } {
   switch (error) {
-    case "not-allowed": return "Microphone blocked for this site";
-    case "audio-capture": return "No microphone found";
-    case "network": return "This browser's speech service is unreachable";
+    case "network": return { reason: "This browser's speech service is unreachable", passing: true };
+    case "not-allowed": return { reason: VOICE_BLOCKED, passing: false };
+    case "audio-capture": return { reason: "No microphone found", passing: false };
     case "service-not-allowed":
-    case "language-not-supported": return "This browser won't recognise speech here";
-    default: return "";
+    case "language-not-supported": return { reason: "This browser won't recognise speech here", passing: false };
+    default: return { reason: "", passing: true };
   }
 }
 
-/** The one actionable sentence for a stop with `reason`. Where recognition has
- *  never worked, the next tap opens the dictation sheet; where it has, this was
- *  a pause or a passing outage, and the next tap simply listens again. */
-export function voiceStopMessage(reason: string, workedBefore: boolean): string {
-  return reason + (workedBefore ? AGAIN : INSTEAD);
+/** The one actionable sentence for a stop. A passing cause, once recognition
+ *  has worked here, only asks for another tap; anything else leads to the
+ *  dictation sheet on the next tap. */
+export function voiceStopMessage(reason: string, soft: boolean): string {
+  if (reason === VOICE_BLOCKED) return reason;
+  return reason + (soft ? AGAIN : INSTEAD);
 }
 
 /** Recognised text as plain words: every C0/C1 control, DEL and line or
@@ -117,6 +124,9 @@ export class VoiceInput {
   private current: VoiceState = "idle";
   private generation = 0;
   private timer: unknown = null;
+  private closePrompt: (() => void) | null = null;
+  /** Consecutive quick empty ends, this page. */
+  private emptyEnds = 0;
   private readonly listeners = new Set<() => void>();
 
   constructor(private readonly host: SpeechHost) {}
@@ -125,7 +135,7 @@ export class VoiceInput {
    *  sheet instead, in one sentence. */
   unavailable(): string {
     if (!this.host.create) return this.host.secure ? VOICE_UNSUPPORTED : VOICE_INSECURE;
-    return this.host.failedBefore() ? VOICE_FAILED : "";
+    return this.host.store.get("failed") ? VOICE_FAILED : "";
   }
 
   /** The state as seen from `target`'s button: idle unless it is the one listening. */
@@ -138,15 +148,17 @@ export class VoiceInput {
     return () => { this.listeners.delete(listener); };
   }
 
-  /** The button: start, or stop gracefully when this target is listening. The
-   *  keyboard goes back to the terminal either way, so Enter sends. */
+  /** The button: start, or stop gracefully when this target is listening. A
+   *  stop hands the keyboard back to the terminal, so Enter is there; a start
+   *  does so only off a phone, where it would raise the on-screen keyboard
+   *  over the screen. */
   toggle(target: VoiceTarget): void {
     const state = this.state(target);
     if (state === "idle" && this.unavailable()) { this.openSheet(target); return; }
     if (state === "listening") this.finish();
     else if (state === "idle") void this.start(target);
     else this.abort();
-    target.focus();
+    if (state !== "idle" || !this.host.touch) target.focus();
   }
 
   /** The fallback: the keyboard's own dictation into a text sheet. */
@@ -162,13 +174,14 @@ export class VoiceInput {
       send: "Insert",
       clean: sanitiseSpeech,
       prose: true,
-      retry: this.host.create ? { label: "Try voice again", run: () => { this.host.rememberFailure(false); void this.start(target); } } : undefined,
+      retry: this.host.create ? { label: "Try voice again", run: () => { this.host.store.set("failed", false); void this.start(target); } } : undefined,
     });
   }
 
   async start(target: VoiceTarget): Promise<void> {
     this.abort();
     if (!this.host.create) { this.openSheet(target); return; }
+    const { host } = this;
     const generation = this.generation;
     this.target = target;
     this.set("starting");
@@ -177,34 +190,39 @@ export class VoiceInput {
     // with service-not-allowed.
     let local = false;
     try {
-      local = await this.host.available?.({ langs: [this.host.lang], processLocally: true }) === "available";
+      local = await host.available?.({ langs: [host.lang], processLocally: true }) === "available";
     } catch { /* the browser's default, behind the notice below */ }
     if (generation !== this.generation) return;
-    if (!local && !this.host.remembered()) {
-      const ok = await this.host.confirmPrivacy(VOICE_PRIVACY);
+    if (!local && !host.store.get("privacy-noted")) {
+      const asked = new AbortController();
+      this.closePrompt = () => asked.abort();
+      const ok = await host.confirmPrivacy(VOICE_PRIVACY, asked.signal);
       if (generation !== this.generation) return;
+      this.closePrompt = null;
       if (!ok) { this.abort(); return; }
-      this.host.remember();
-      target.focus();
+      host.store.set("privacy-noted", true);
+      if (!host.touch) target.focus();
     }
-    const recogniser = this.host.create!();
+    const recogniser = host.create!();
     this.recogniser = recogniser;
-    recogniser.lang = this.host.lang;
+    recogniser.lang = host.lang;
     recogniser.continuous = true;
     recogniser.interimResults = false;
     if (local) recogniser.processLocally = true;
     // Each final result is inserted once, by index: some Android browsers
     // deliver the same final result again in a later event.
     const inserted = new Set<number>();
-    let wrote = false;
+    let wrote = target.continues();
     let heard = false;
-    // Present but broken must not leave a dead button: remember the failure,
-    // so the next tap opens the sheet directly (it cannot open from here,
-    // outside a tap, and still raise the iOS keyboard).
-    const fail = (reason: string): void => {
-      const worked = this.host.workedBefore();
-      if (!worked) this.host.rememberFailure(true);
-      target.notice(voiceStopMessage(reason, worked));
+    let startedAt = 0;
+    // Present but broken must not leave a dead button: unless the cause passes
+    // and recognition has worked here, remember the failure, so the next tap
+    // opens the sheet (it cannot open from here, outside a tap, and still
+    // raise the iOS keyboard).
+    const fail = (reason: string, passing: boolean): void => {
+      const soft = passing && host.store.get("worked");
+      if (!soft) host.store.set("failed", true);
+      target.notice(voiceStopMessage(reason, soft));
       this.abort();
     };
     recogniser.onresult = (event) => {
@@ -216,34 +234,41 @@ export class VoiceInput {
         inserted.add(i);
         const text = sanitiseSpeech(result[0]?.transcript ?? "");
         if (!text) continue;
-        if (!wrote) this.host.rememberWorked();
+        host.store.set("worked", true);
+        host.store.set("failed", false);
+        this.emptyEnds = 0;
         target.paste(wrote ? ` ${text}` : text);
         wrote = true;
       }
-      if (this.current === "listening") this.arm(SILENT_MS, () => fail(VOICE_SILENT));
+      if (this.current === "listening") this.arm(SILENT_MS, () => fail(VOICE_SILENT, true));
     };
     recogniser.onerror = (event) => {
       if (generation !== this.generation) return;
       heard = true;
-      const reason = voiceErrorReason(event.error);
-      if (reason) fail(reason);
+      const { reason, passing } = voiceErrorReason(event.error);
+      if (reason) fail(reason, passing);
       else this.abort();
     };
-    // An end with no result and no error, before any stop was asked for, is
-    // the reported iOS failure (the session ends at once and hears nothing).
+    // An end by itself, at once and with nothing heard, is the reported iOS
+    // failure. Once is a hiccup; twice in a row, the browser is broken.
     recogniser.onend = () => {
       if (generation !== this.generation) return;
-      if (!heard && this.current === "listening") fail(VOICE_EMPTY);
-      else this.abort();
+      const empty = !heard && this.current === "listening" && host.now() - startedAt < EMPTY_END_MS;
+      if (!empty) { this.abort(); return; }
+      this.emptyEnds += 1;
+      if (this.emptyEnds >= 2) { fail(VOICE_EMPTY, false); return; }
+      target.notice(voiceStopMessage(VOICE_EMPTY, true));
+      this.abort();
     };
     try {
       recogniser.start();
     } catch {
-      fail(voiceErrorReason("audio-capture"));
+      fail(voiceErrorReason("audio-capture").reason, false);
       return;
     }
+    startedAt = host.now();
     this.set("listening");
-    this.arm(SILENT_MS, () => fail(VOICE_SILENT));
+    this.arm(SILENT_MS, () => fail(VOICE_SILENT, true));
   }
 
   /** The graceful stop: results already spoken still arrive, then idle. */
@@ -254,11 +279,15 @@ export class VoiceInput {
     this.arm(FINISH_MS, () => this.abort());
   }
 
-  /** Stops at once and drops anything still in flight. */
+  /** Stops at once and drops anything still in flight, the privacy question
+   *  included. */
   abort(): void {
     this.generation += 1;
     if (this.timer !== null) this.host.clearTimer(this.timer);
     this.timer = null;
+    const close = this.closePrompt;
+    this.closePrompt = null;
+    close?.();
     const recogniser = this.recogniser;
     this.recogniser = null;
     this.target = null;
@@ -273,7 +302,7 @@ export class VoiceInput {
    *  for any other terminal stops. */
   shown(target: VoiceTarget | null): void {
     if (this.target && this.target !== target) this.abort();
-    // Repaint either way: the button is disabled while no terminal is shown.
+    // Repaint either way: the button is unavailable while no terminal is shown.
     for (const listener of this.listeners) listener();
   }
 
@@ -283,10 +312,10 @@ export class VoiceInput {
   }
 
   /** Esc while listening only stops listening; the caller swallows the key so
-   *  it never reaches the agent as an interrupt. Not while the privacy notice is
-   *  open: that is the notice's own Esc. */
-  escape(): boolean {
-    if (this.current !== "listening" && this.current !== "finishing") return false;
+   *  it never reaches the agent as an interrupt. Not inside an open dialog:
+   *  that Esc belongs to the dialog. */
+  escape(inDialog = false): boolean {
+    if (inDialog || (this.current !== "listening" && this.current !== "finishing")) return false;
     this.abort();
     return true;
   }
@@ -306,14 +335,11 @@ export class VoiceInput {
 
 // --- browser glue -------------------------------------------------------------
 
-const PRIVACY_KEY = "af.voice.privacy-noted";
-const FAILED_KEY = "af.voice.failed";
-const WORKED_KEY = "af.voice.worked";
-let privacyPrompt: (message: string) => Promise<boolean> = async () => false;
+let privacyPrompt: (message: string, signal: AbortSignal) => Promise<boolean> = async () => false;
 let shared: VoiceInput | undefined;
 
 /** index.ts supplies the modal that asks before audio may leave the device. */
-export function setVoicePrivacyPrompt(prompt: (message: string) => Promise<boolean>): void {
+export function setVoicePrivacyPrompt(prompt: (message: string, signal: AbortSignal) => Promise<boolean>): void {
   privacyPrompt = prompt;
 }
 
@@ -333,16 +359,14 @@ export function voiceInput(): VoiceInput {
     available: available ? (options) => available.call(sw.SpeechRecognition, options) : undefined,
     secure: sw.isSecureContext ?? false,
     lang: sw.navigator?.language || "en-US",
-    confirmPrivacy: (message) => privacyPrompt(message),
-    remembered: () => storage()?.getItem(PRIVACY_KEY) === "1",
-    remember: () => { try { storage()?.setItem(PRIVACY_KEY, "1"); } catch { /* asked again next time */ } },
-    failedBefore: () => storage()?.getItem(FAILED_KEY) === "1",
-    workedBefore: () => storage()?.getItem(WORKED_KEY) === "1",
-    rememberWorked: () => { try { storage()?.setItem(WORKED_KEY, "1"); storage()?.removeItem(FAILED_KEY); } catch { /* treated as new next time */ } },
     touch: sw.matchMedia?.("(pointer: coarse)").matches ?? false,
-    rememberFailure: (failed) => {
-      try { if (failed) storage()?.setItem(FAILED_KEY, "1"); else storage()?.removeItem(FAILED_KEY); } catch { /* tries voice again next time */ }
+    confirmPrivacy: (message, signal) => privacyPrompt(message, signal),
+    store: {
+      get: (fact) => storage()?.getItem(`af.voice.${fact}`) === "1",
+      // Unsaved facts are only asked or tried again next time.
+      set: (fact, on) => { try { if (on) storage()?.setItem(`af.voice.${fact}`, "1"); else storage()?.removeItem(`af.voice.${fact}`); } catch { /* see above */ } },
     },
+    now: () => Date.now(),
     setTimer: (run, ms) => setTimeout(run, ms),
     clearTimer: (timer) => clearTimeout(timer as ReturnType<typeof setTimeout>),
   });
@@ -352,15 +376,27 @@ export function voiceInput(): VoiceInput {
   // Window capture runs before the app's document-level key handling and
   // xterm's textarea, so this Esc never reaches the agent.
   window.addEventListener("keydown", (event) => {
-    if (event.key === "Escape" && voice.escape()) { event.preventDefault(); event.stopImmediatePropagation(); }
+    const inDialog = Boolean((event.target as Element | null)?.closest?.('[aria-modal="true"]'));
+    if (event.key === "Escape" && voice.escape(inDialog)) { event.preventDefault(); event.stopImmediatePropagation(); }
   }, true);
   return voice;
+}
+
+/** A short notice where there is no terminal to carry it. */
+function toast(message: string): void {
+  const hint = document.createElement("div");
+  hint.className = "af-copy-hint";
+  hint.textContent = message;
+  hint.setAttribute("role", "alert");
+  document.body.appendChild(hint);
+  setTimeout(() => hint.remove(), 2500);
 }
 
 const LABELS: Record<VoiceState, string> = { idle: "", starting: "Starting…", listening: "Listening", finishing: "Finishing…" };
 
 /** The toggle, bound to whichever terminal `target()` names when pressed: a
- *  microphone, and a static word while it is busy. */
+ *  microphone, and a static word while it is busy. With no terminal shown it
+ *  is aria-disabled, not disabled, so it stays reachable and a click says why. */
 export function voiceButton(className: string, target: () => VoiceTarget | null): { button: HTMLButtonElement; dispose(): void } {
   const voice = voiceInput();
   const button = document.createElement("button");
@@ -373,7 +409,7 @@ export function voiceButton(className: string, target: () => VoiceTarget | null)
     const t = target();
     const state = voice.state(t);
     const why = t ? voice.unavailable() : VOICE_NO_TERMINAL;
-    button.disabled = !t;
+    button.setAttribute("aria-disabled", String(!t));
     label.textContent = LABELS[state];
     button.setAttribute("data-state", state);
     button.setAttribute("aria-pressed", String(state !== "idle"));
@@ -386,6 +422,7 @@ export function voiceButton(className: string, target: () => VoiceTarget | null)
   button.addEventListener("click", () => {
     const t = target();
     if (t) voice.toggle(t);
+    else toast(VOICE_NO_TERMINAL);
     paint();
   });
   const unsubscribe = voice.subscribe(paint);

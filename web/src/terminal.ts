@@ -296,8 +296,12 @@ export class AttachTerminal {
   private readonly fit: FitAddon;
   private readonly keybar: TerminalKeybar;
   /** Voice input (#8736) types into this terminal through the Paste key's path. */
+  /** The last input was dictation (#8736): set after its paste, whose onData
+   *  fires synchronously, and cleared by any later input. */
+  private dictated = false;
   readonly voiceTarget: VoiceTarget = {
-    paste: (text) => this.keybar.sendPaste(text),
+    paste: (text) => { this.keybar.sendPaste(text); this.dictated = true; },
+    continues: () => this.dictated,
     notice: (message) => this.flashNotice(message),
     focus: () => this.focus(),
     sheet: (copy) => this.keybar.openDictationSheet(copy),
@@ -904,7 +908,7 @@ export class AttachTerminal {
     // (regular chars and key escape sequences alike); UTF-8 encode it so a typed
     // multibyte char reaches the PTY as the same bytes a real terminal would send.
     this.term.onKey(({ domEvent }) => this.keybar.markUserInput(domEvent));
-    this.term.onData((data) => this.sendInput(this.keybar.transform(data)));
+    this.term.onData((data) => { this.dictated = false; this.sendInput(this.keybar.transform(data)); });
     // Mouse reports in xterm's DEFAULT encoding (wheel/click without SGR 1006)
     // leave on the binary channel — a byte string, one char per byte.
     this.term.onBinary((data) => this.sendBinary(data));

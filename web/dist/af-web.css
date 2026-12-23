@@ -67,6 +67,7 @@ a[href]:focus-visible,
   outline-offset: calc(var(--af-space-1) * 0.5);
 }
 button:disabled,
+.af-term-voice[aria-disabled=true],
 .af-input:disabled {
   opacity: 1;
   cursor: default;
@@ -1010,7 +1011,8 @@ button:disabled,
   border-radius: var(--af-radius-control);
   font-size: var(--af-type-body);
 }
-:is(.af-appbar, .af-rail, .af-main-term) button:disabled {
+:is(.af-appbar, .af-rail, .af-main-term) button:disabled,
+.af-term-voice[aria-disabled=true] {
   opacity: 1;
   color: var(--af-ink);
   border-color: var(--af-border);

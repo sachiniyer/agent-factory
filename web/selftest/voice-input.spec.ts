@@ -68,49 +68,70 @@ async function setup(browser: Browser, request: APIRequestContext, mode: Mode, o
 
 const say = (page: Page, text: string) => page.evaluate((t) => (window as unknown as { __voiceRec: { say(t: string): void } }).__voiceRec.say(t), text);
 
-for (const [phone, dark] of [[false, false], [false, true], [true, false], [true, true]] as const) {
-  const where = `${phone ? "phone 320px" : "desktop"} ${dark ? "dark" : "light"}`;
-  test(`#8736 voice input types final words, never Enter, and Esc stops without reaching the agent (${where})`, async ({ browser, request }, testInfo) => {
-    const { page, stream, mic, done } = await setup(browser, request, "works", { phone, dark });
+// Desktop: what only a browser shows — the hardware Esc swallowed at window
+// capture before xterm — plus the screenshots. The rest is unit-tested.
+for (const dark of [false, true]) {
+  test(`#8736 desktop: Esc while listening never reaches the agent (${dark ? "dark" : "light"})`, async ({ browser, request }, testInfo) => {
+    const { page, stream, mic, done } = await setup(browser, request, "works", { phone: false, dark });
     try {
-      await expect(mic).toHaveAttribute("aria-pressed", "false");
-      if (phone) {
-        const box = (await mic.boundingBox())!;
-        expect(box.height, "the phone button is a 44px target").toBeGreaterThanOrEqual(43.99);
-        expect(box.x + box.width, "the button stays on screen at 320px").toBeLessThanOrEqual(320.01);
-      }
       await mic.click();
-      // First use, off the device: one sentence, before any listening.
-      const notice = page.getByRole("dialog", { name: "Voice input" });
-      await expect(notice).toContainText("Your browser may send audio to its maker to turn it into text.");
-      await notice.getByRole("button", { name: "Continue" }).click();
-      await expect(mic).toHaveAttribute("aria-pressed", "true");
+      await page.getByRole("dialog", { name: "Voice input" }).getByRole("button", { name: "Continue" }).click();
       await expect(mic).toHaveText("Listening");
       await expect(page.locator(".af-pane-host .xterm-helper-textarea").first(), "Enter must send after a click").toBeFocused();
-      await page.screenshot({ path: testInfo.outputPath(`voice-listening-${phone ? "phone" : "desktop"}-${dark ? "dark" : "light"}.png`) });
-
       const before = stream().length;
-      await say(page, "hello\r\nworld\x1b[A\x03");
-      await say(page, "again");
-      await expect.poll(() => stream().slice(before)).toContain("hello world [A");
-      await expect.poll(() => stream().slice(before)).toContain(" again");
-      const typed = stream().slice(before).replace(/\x1b\[20[01]~/g, "");
-      expect(typed, "nothing recognised can submit or drive the terminal").not.toMatch(/[\x00-\x1f\x7f]/);
-
+      await say(page, "hello\r\nworld");
+      await expect.poll(() => stream().slice(before)).toContain("hello world");
+      await page.screenshot({ path: testInfo.outputPath(`voice-listening-desktop-${dark ? "dark" : "light"}.png`) });
       const beforeEsc = stream().length;
       await page.keyboard.press("Escape");
       await expect(mic).toHaveAttribute("aria-pressed", "false");
       await page.waitForTimeout(200);
       expect(stream().slice(beforeEsc), "Esc while listening never reaches the agent").toBe("");
+    } finally {
+      await done();
+    }
+  });
+}
 
-      // A click stops gracefully: the last word, arriving after it, is kept.
-      await mic.click();
-      await expect(mic).toHaveText("Listening");
-      await mic.click();
+// Phone: the owner's main case. The words arrive unsubmitted, a stop tap keeps
+// the last word, and the key bar's Esc — a phone's only Esc — stops listening
+// without sending ESC to the agent.
+for (const dark of [false, true]) {
+  test(`#8736 phone 320px: dictation, the stop tap, and the key bar's Esc (${dark ? "dark" : "light"})`, async ({ browser, request }, testInfo) => {
+    const { page, stream, mic, done } = await setup(browser, request, "works", { phone: true, dark });
+    try {
+      const box = (await mic.boundingBox())!;
+      expect(box.height, "a 44px target").toBeGreaterThanOrEqual(43.99);
+      expect(box.width, "a 44px target").toBeGreaterThanOrEqual(43.99);
+      expect(box.x + box.width, "on screen at 320px").toBeLessThanOrEqual(320.01);
+      await mic.tap();
+      await page.getByRole("dialog", { name: "Voice input" }).getByRole("button", { name: "Continue" }).tap();
+      await expect(mic).toHaveAttribute("aria-pressed", "true");
+      await page.screenshot({ path: testInfo.outputPath(`voice-listening-phone-${dark ? "dark" : "light"}.png`) });
+      const before = stream().length;
+      await say(page, "hello\r\nworld\x1b[A\x03");
+      await expect.poll(() => stream().slice(before)).toContain("hello world [A");
+      expect(stream().slice(before).replace(/\x1b\[20[01]~/g, ""), "nothing recognised can submit or drive the terminal").not.toMatch(/[\x00-\x1f\x7f]/);
+
+      // A stop tap keeps the word that arrives after it.
+      await mic.tap();
       await expect.poll(() => stream()).toContain(" last word");
       await expect(mic).toHaveAttribute("aria-pressed", "false");
-      expect(stream(), "voice input never sends Enter").not.toMatch(/again\r|word\r/);
-      if (!phone && !dark) await page.screenshot({ path: testInfo.outputPath("voice-idle-desktop-light.png") });
+      expect(stream(), "voice input never sends Enter").not.toMatch(/word\r/);
+
+      // The key bar's Esc while listening.
+      await mic.tap();
+      await expect(mic).toHaveText("Listening");
+      await page.locator(".af-pane-host .xterm").first().tap();
+      const bar = page.locator(".af-terminal-keybar:visible");
+      await expect(bar).toBeVisible();
+      const beforeEsc = stream().length;
+      await bar.getByRole("button", { name: "Esc", exact: true }).tap();
+      await expect(mic).toHaveAttribute("aria-pressed", "false");
+      await page.waitForTimeout(200);
+      expect(stream().slice(beforeEsc), "the bar's Esc only stopped listening").toBe("");
+      await bar.getByRole("button", { name: "Esc", exact: true }).tap();
+      await expect.poll(() => stream().slice(beforeEsc), "and is Esc again afterwards").toBe("\x1b");
     } finally {
       await done();
     }

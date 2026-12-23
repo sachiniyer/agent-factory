@@ -7,12 +7,12 @@ import assert from "node:assert/strict";
 
 import {
   FINISH_MS, type Recogniser, SILENT_MS, type SpeechHost, VOICE_EMPTY, VOICE_FAILED, VOICE_INSECURE, VOICE_PRIVACY, VOICE_SILENT, VOICE_UNSUPPORTED,
-  VOICE_NO_TERMINAL, VoiceInput, type VoiceTarget, sanitiseSpeech, voiceErrorReason, voiceStopMessage,
+  EMPTY_END_MS, VOICE_BLOCKED, VOICE_NO_TERMINAL, VoiceInput, type VoiceTarget, sanitiseSpeech, voiceErrorReason, voiceStopMessage,
 } from "./voice-input.js";
 import type { SheetCopy } from "./terminal-keybar.js";
 
 /** The notice for an error in a browser where recognition never worked. */
-const broken = (error: string): string => voiceStopMessage(voiceErrorReason(error), false);
+const broken = (error: string): string => voiceStopMessage(voiceErrorReason(error).reason, false);
 
 class FakeRecogniser implements Recogniser {
   lang = "";
@@ -46,30 +46,30 @@ function rig(opts: { create?: boolean; secure?: boolean; available?: string; rem
   const recognisers: FakeRecogniser[] = [];
   const timers: { run: () => void; ms: number; live: boolean }[] = [];
   const prompts: string[] = [];
-  let remembered = opts.remembered ?? true;
-  let failed = opts.failed ?? false;
-  let worked = opts.worked ?? false;
+  const facts = { "privacy-noted": opts.remembered ?? true, failed: opts.failed ?? false, worked: opts.worked ?? false };
+  const clock = { now: 0 };
+  const closed: number[] = [];
   const host: SpeechHost = {
     create: opts.create === false ? undefined : () => { const r = new FakeRecogniser(); recognisers.push(r); return r; },
     available: opts.available ? async () => opts.available! : undefined,
     secure: opts.secure ?? true,
     lang: "en-GB",
-    confirmPrivacy: async (message) => { prompts.push(message); return opts.confirm ?? true; },
-    remembered: () => remembered,
-    remember: () => { remembered = true; },
-    failedBefore: () => failed,
-    rememberFailure: (f) => { failed = f; },
-    workedBefore: () => worked,
-    rememberWorked: () => { worked = true; failed = false; },
-    touch: opts.touch ?? true,
+    confirmPrivacy: async (message, signal) => {
+      prompts.push(message);
+      signal.addEventListener("abort", () => closed.push(prompts.length));
+      return opts.confirm ?? true;
+    },
+    store: { get: (fact) => facts[fact], set: (fact, on) => { facts[fact] = on; } },
+    now: () => clock.now,
+    touch: opts.touch ?? false,
     setTimer: (run, ms) => { const t = { run, ms, live: true }; timers.push(t); return t; },
     clearTimer: (t) => { (t as { live: boolean }).live = false; },
   };
   const voice = new VoiceInput(host);
-  const target = (): VoiceTarget & { pasted: string[]; notices: string[]; focused: number; sheets: SheetCopy[] } => {
-    const t = { pasted: [] as string[], notices: [] as string[], focused: 0, sheets: [] as SheetCopy[],
-      paste(text: string) { t.pasted.push(text); }, notice(m: string) { t.notices.push(m); }, focus() { t.focused++; },
-      sheet(copy: SheetCopy) { t.sheets.push(copy); } };
+  const target = (): VoiceTarget & { pasted: string[]; notices: string[]; focused: number; sheets: SheetCopy[]; dictated: boolean } => {
+    const t = { pasted: [] as string[], notices: [] as string[], focused: 0, sheets: [] as SheetCopy[], dictated: false,
+      paste(text: string) { t.pasted.push(text); t.dictated = true; }, notice(m: string) { t.notices.push(m); }, focus() { t.focused++; },
+      sheet(copy: SheetCopy) { t.sheets.push(copy); }, continues() { return t.dictated; } };
     return t;
   };
   /** Fires the newest live timer of `ms`. */
@@ -79,7 +79,7 @@ function rig(opts: { create?: boolean; secure?: boolean; available?: string; rem
     t.live = false;
     t.run();
   };
-  return { voice, target, recognisers, prompts, fire, isRemembered: () => remembered, hasFailed: () => failed, hasWorked: () => worked };
+  return { voice, target, recognisers, prompts, fire, hasFailed: () => facts.failed, hasWorked: () => facts.worked, isRemembered: () => facts["privacy-noted"], clock, closed };
 }
 
 test("sanitiseSpeech: controls and newlines become single spaces; nothing can submit", () => {
@@ -134,7 +134,6 @@ test("present but broken: a run-time failure is remembered, so the next tap open
   for (const [why, breakIt, message] of [
     ["network (Brave desktop)", (r: FakeRecogniser) => r.onerror?.({ error: "network" }), broken("network")],
     ["service-not-allowed (an iOS browser without Apple's speech permission)", (r: FakeRecogniser) => r.onerror?.({ error: "service-not-allowed" }), broken("service-not-allowed")],
-    ["an end with nothing heard", (r: FakeRecogniser) => r.onend?.(), voiceStopMessage(VOICE_EMPTY, false)],
   ] as const) {
     const { voice, target, recognisers, hasFailed } = rig();
     const t = target();
@@ -334,8 +333,8 @@ test("errors: one actionable sentence, then idle; no-speech and aborted stay qui
     assert.match(t.notices[0], /^[A-Z][^.]* — [^.]*\.$/);
     assert.equal(voice.state(), "idle");
   }
-  assert.equal(voiceErrorReason("no-speech"), "");
-  assert.equal(voiceErrorReason("aborted"), "");
+  assert.equal(voiceErrorReason("no-speech").reason, "");
+  assert.equal(voiceErrorReason("aborted").reason, "");
   const quiet = rig();
   await quiet.voice.start(quiet.target());
   quiet.recognisers[0].onerror?.({ error: "no-speech" });
@@ -388,7 +387,7 @@ test("one network error while offline, in a browser where recognition worked, is
   const t = target();
   await voice.start(t);
   recognisers[0].onerror?.({ error: "network" });
-  assert.deepEqual(t.notices, [voiceStopMessage(voiceErrorReason("network"), true)]);
+  assert.deepEqual(t.notices, [voiceStopMessage(voiceErrorReason("network").reason, true)]);
   assert.equal(hasFailed(), false);
   voice.toggle(t);
   assert.deepEqual(t.sheets, []);
@@ -406,7 +405,7 @@ test("a result clears an earlier failure, so Try voice again that works sticks",
 });
 
 test("the sheet: prose settings for spoken sentences; a desktop points to the system's dictation", () => {
-  const phone = rig({ create: false });
+  const phone = rig({ create: false, touch: true });
   const p = phone.target();
   phone.voice.toggle(p);
   assert.equal(p.sheets[0].prose, true);
@@ -422,22 +421,122 @@ test("no terminal shown: the reason is one sentence", () => {
   assert.match(VOICE_NO_TERMINAL, /^[A-Z][^.]* — [^.]*\.$/);
 });
 
-test("the button is disabled, with its reason, while no terminal is shown, and repaints on a switch", async () => {
+test("the button is aria-disabled, with its reason, while no terminal is shown, and repaints on a switch", async () => {
   const { installFakeDom } = await import("./fakedom.js");
   const dom = installFakeDom();
   try {
     const { voiceButton, voiceInput } = await import("./voice-input.js");
     let shown: VoiceTarget | null = null;
     const { button, dispose } = voiceButton("af-term-voice", () => shown);
-    assert.equal(button.disabled, true);
+    assert.equal(button.disabled, false, "aria-disabled keeps it reachable");
+    assert.equal(button.getAttribute("aria-disabled"), "true");
     assert.equal(button.getAttribute("aria-description"), VOICE_NO_TERMINAL);
     assert.equal(button.getAttribute("aria-label"), "Voice input");
     shown = rig().target();
     voiceInput().shown(shown);
-    assert.equal(button.disabled, false);
+    assert.equal(button.getAttribute("aria-disabled"), "false");
     assert.equal(button.getAttribute("aria-pressed"), "false");
     dispose();
   } finally {
     dom.restore();
   }
+});
+
+test("a blocked or missing microphone, or a refusing browser, leads to the sheet even after voice has worked", async () => {
+  for (const error of ["not-allowed", "audio-capture", "service-not-allowed"]) {
+    const { voice, target, recognisers, hasFailed } = rig({ worked: true });
+    const t = target();
+    await voice.start(t);
+    recognisers[0].onerror?.({ error });
+    assert.equal(hasFailed(), true, error);
+    if (error === "not-allowed") assert.deepEqual(t.notices, [VOICE_BLOCKED], "says where to allow it");
+    else assert.match(t.notices[0], /tap the microphone again to dictate with the keyboard instead\.$/);
+    voice.toggle(t);
+    assert.equal(t.sheets.length, 1, `${error}: the next tap is not a loop`);
+  }
+  assert.match(VOICE_BLOCKED, /allow it for this site in the browser's settings/);
+});
+
+test("an empty end: a quick one by itself is a hiccup, two in a row are broken; a slow one or a cancel is nothing", async () => {
+  const { voice, target, recognisers, hasFailed, clock } = rig();
+  const t = target();
+  await voice.start(t);
+  clock.now += EMPTY_END_MS - 1;
+  recognisers[0].onend?.();
+  assert.equal(hasFailed(), false, "one quick empty end");
+  assert.deepEqual(t.notices, [voiceStopMessage(VOICE_EMPTY, true)]);
+  await voice.start(t);
+  recognisers[1].onend?.();
+  assert.equal(hasFailed(), true, "the second in a row");
+  voice.toggle(t);
+  assert.equal(t.sheets.length, 1);
+
+  const slow = rig();
+  const s1 = slow.target();
+  await slow.voice.start(s1);
+  slow.clock.now += EMPTY_END_MS;
+  slow.recognisers[0].onend?.();
+  await slow.voice.start(s1);
+  slow.clock.now += EMPTY_END_MS;
+  slow.recognisers[1].onend?.();
+  assert.equal(slow.hasFailed(), false, "ends after two seconds are not the iOS failure");
+  assert.deepEqual(s1.notices, []);
+
+  const cancel = rig();
+  const c = cancel.target();
+  for (let i = 0; i < 2; i++) {
+    cancel.voice.toggle(c);
+    await Promise.resolve();
+    cancel.voice.toggle(c);
+    cancel.recognisers[i].onend?.();
+  }
+  assert.equal(cancel.hasFailed(), false, "a first-time user's quick tap-and-cancel is no failure");
+  assert.deepEqual(c.notices, []);
+});
+
+test("spacing between two dictations: one space when the last input was dictation, none after a key", async () => {
+  const { voice, target, recognisers } = rig();
+  const t = target();
+  await voice.start(t);
+  recognisers[0].say("hello there");
+  voice.abort();
+  await voice.start(t);
+  recognisers[1].say("general kenobi");
+  assert.deepEqual(t.pasted, ["hello there", " general kenobi"]);
+  t.dictated = false; // a key in between
+  await voice.start(t);
+  recognisers[2].say("next");
+  assert.equal(t.pasted.at(-1), "next");
+});
+
+test("Esc inside an open dialog belongs to the dialog", async () => {
+  const { voice, target } = rig();
+  await voice.start(target());
+  assert.equal(voice.escape(true), false);
+  assert.equal(voice.state(), "listening");
+  assert.equal(voice.escape(), true);
+});
+
+test("a stop while the privacy question is open closes it", async () => {
+  const { voice, target, closed } = rig({ remembered: false });
+  const host = (voice as unknown as { host: SpeechHost }).host;
+  const ask = host.confirmPrivacy;
+  host.confirmPrivacy = (message, signal) => { void ask(message, signal); return new Promise(() => {}); };
+  const t = target();
+  void voice.start(t);
+  await Promise.resolve();
+  voice.shown(null);
+  assert.deepEqual(closed, [1]);
+  assert.equal(voice.state(), "idle");
+});
+
+test("on a phone, starting leaves the on-screen keyboard down; the stop tap brings the terminal back", async () => {
+  const { voice, target } = rig({ touch: true });
+  const t = target();
+  voice.toggle(t);
+  await Promise.resolve();
+  assert.equal(voice.state(t), "listening");
+  assert.equal(t.focused, 0);
+  voice.toggle(t);
+  assert.equal(t.focused, 1, "Enter is there after the stop");
 });
