@@ -50,8 +50,6 @@ import {
   daemonHealth,
   editHosts,
   handoffSession,
-  checkSessionMove,
-  moveSession,
   listBackends,
   listDirectory,
   listOnComplete,
@@ -93,7 +91,7 @@ import { accountSkewMessage } from "./account_scope.js";
 import { type AccountLoginController, loginWithoutPaneCopy, openAccountLogin } from "./account_login_overlay.js";
 import { type ConfigAssistantController, openConfigAssistant } from "./config_assistant.js";
 import { type HostOption, moveTargetOption } from "./backends.js";
-import { moveModal, runMove } from "./move_modal.js";
+import { MOVE_DIALOG_FAILED, type MoveModalModule, moveModalLoader } from "./move_modal_slot.js";
 import { EventStream, type EventStreamStatus } from "./events.js";
 import {
   addProjectModal,
@@ -3648,10 +3646,30 @@ function doHandoff(): void {
   );
 }
 
+const loadMoveModal = moveModalLoader();
+
 /** Opens the move dialog for `target` (#8656): it checks with the daemon, then
  *  moves on confirm. The move takes minutes; the dialog stays busy meanwhile, and
  *  the session's updates repaint the rail as it goes. */
 function openMoveModal(target: { id: string; title: string }, backend: string, destination: string, invoker: ModalInvoker): void {
+  // The dialog is a lazy chunk (move_modal_slot.ts). The hand-off modal may be
+  // the one open when Move is pressed, so "still wanted" is: the same modal and
+  // connection as at the click.
+  const tok = token;
+  const generation = modalGeneration;
+  const was = modal;
+  loadMoveModal(
+    (m) => openMoveModalNow(m, target, backend, destination, invoker),
+    () => token === tok && modalGeneration === generation && modal === was,
+    () => showTransientNotice(MOVE_DIALOG_FAILED, false),
+  );
+}
+
+/** openMoveModal once the dialog's chunk is loaded. */
+function openMoveModalNow(
+  { moveModal, checkSessionMove, moveSession, runMove }: MoveModalModule,
+  target: { id: string; title: string }, backend: string, destination: string, invoker: ModalInvoker,
+): void {
   openModal(
     moveModal(target.title, backend, destination, {
       check: () => (token === null ? Promise.reject(new Error("not authorized")) : checkSessionMove(target.id, target.title, backend, token)),

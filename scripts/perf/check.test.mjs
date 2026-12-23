@@ -60,3 +60,11 @@ test("the task form chunk is measured apart from the Docs lazy bundle and the sh
   assert.equal(sum.taskform_raw_bytes, 4);
   assert.ok(sum.taskform_gzip_bytes > 0);
 });
+
+test("the move dialog chunk is measured apart from the Docs lazy bundle and the shell (#8656)", () => {
+  const sum = bundleBytes([["af-web.js", Buffer.from("a")], ["lazy/docs-editor.js", Buffer.from("aa")], ["lazy/move-modal.js", Buffer.from("bbbb")]]);
+  assert.equal(sum.raw_bytes, 1);
+  assert.equal(sum.lazy_raw_bytes, 2);
+  assert.equal(sum.movemodal_raw_bytes, 4);
+  assert.ok(sum.movemodal_gzip_bytes > 0);
+});

@@ -7333,42 +7333,6 @@ ${mismatch}` : mismatch, MUTATION_COMMITTED_ERROR_CODE);
   }
   return result;
 }
-var BACKEND_MOVE_UNSUPPORTED = "Daemon does not serve moving a session between backends (likely an older daemon \u2014 upgrade it); nothing was changed";
-function moveRouteMissing(e) {
-  return e instanceof ApiError && e.status === 404 && e.daemonRejected ? new ApiError(404, BACKEND_MOVE_UNSUPPORTED, e.code, true) : e;
-}
-async function checkSessionMove(id, title, backend, token2) {
-  try {
-    return await af("CheckSessionMove", { id, title, repo_id: "", backend }, token2);
-  } catch (e) {
-    throw moveRouteMissing(e);
-  }
-}
-var MoveHeldError = class extends ApiError {
-  constructor(title, warning) {
-    super(200, `The move of ${title} is held: no agent runs until its sandbox is confirmed gone; af keeps retrying, and kill still works. ${warning}`, MUTATION_COMMITTED_ERROR_CODE);
-    this.name = "MoveHeldError";
-  }
-};
-async function moveSession(id, title, backend, discard, token2) {
-  let result;
-  try {
-    result = await af("HandoffSessionBackend", {
-      id,
-      title,
-      repo_id: "",
-      backend,
-      ...discard.length > 0 ? { discard_ignored: true, discard_ignored_paths: discard } : {}
-    }, token2);
-  } catch (e) {
-    throw moveRouteMissing(e);
-  }
-  if (result.warning) {
-    if (!result.workspace) throw new MoveHeldError(title, result.warning);
-    throw new ApiError(200, result.warning, result.code || MUTATION_COMMITTED_ERROR_CODE);
-  }
-  return result;
-}
 async function deleteProject(root2, token2) {
   const result = await af("DeleteProject", { repo_path: root2, repo_id: "" }, token2);
   if (result.warning) {
@@ -14434,6 +14398,150 @@ function openConfigAssistant(opts) {
   return { close };
 }
 
+// src/chunk_loader.ts
+function chunkLoader(load) {
+  let loaded = null;
+  let loading = null;
+  return (open, stillWanted, failed) => {
+    if (loaded) {
+      open(loaded);
+      return;
+    }
+    if (!loading) {
+      loading = load().then((m) => loaded = m, (e) => {
+        loading = null;
+        throw e;
+      });
+    }
+    loading.then((m) => {
+      if (stillWanted()) open(m);
+    }, failed);
+  };
+}
+
+// src/move_modal_slot.ts
+var MOVE_DIALOG_FAILED = "Couldn't load the move dialog \u2014 check the connection and click again to retry.";
+function importMoveModal() {
+  return import(new URL("./lazy/move-modal.js", import.meta.url).href);
+}
+function moveModalLoader(load = importMoveModal) {
+  return chunkLoader(load);
+}
+
+// src/events.ts
+var BACKOFF_BASE_MS2 = 500;
+var BACKOFF_MAX_MS2 = 1e4;
+var AUTH_FAILURE_THRESHOLD = 3;
+function wsScheme2() {
+  return window.location.protocol === "https:" ? "wss:" : "ws:";
+}
+var EventStream = class {
+  constructor(token2, cb) {
+    this.token = token2;
+    this.cb = cb;
+  }
+  ws = null;
+  stopped = false;
+  everOpened = false;
+  retry = 0;
+  reconnectTimer = null;
+  // Streak of attempts closed before onopen, and the streak length at which
+  // onAuthFailure next fires (see AUTH_FAILURE_THRESHOLD).
+  consecutiveCloseBeforeOpen = 0;
+  nextAuthEscalationAt = AUTH_FAILURE_THRESHOLD;
+  /** Opens the socket and begins delivering events. Idempotent-ish: call once. */
+  start() {
+    this.stopped = false;
+    this.open();
+  }
+  /** Permanently closes the stream and cancels any pending reconnect. */
+  stop() {
+    this.stopped = true;
+    if (this.reconnectTimer !== null) {
+      window.clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    if (this.ws) {
+      this.ws.onopen = null;
+      this.ws.onmessage = null;
+      this.ws.onclose = null;
+      this.ws.onerror = null;
+      this.ws.close();
+      this.ws = null;
+    }
+  }
+  open() {
+    this.cb.onStatus(this.everOpened ? "reconnecting" : "connecting");
+    const url = `${wsScheme2()}//${window.location.host}/v1/events?access_token=${encodeURIComponent(this.token)}`;
+    let ws;
+    try {
+      ws = new WebSocket(url);
+    } catch {
+      this.handleClose(false);
+      return;
+    }
+    this.ws = ws;
+    let opened = false;
+    ws.onopen = () => {
+      opened = true;
+      this.retry = 0;
+      this.everOpened = true;
+      this.consecutiveCloseBeforeOpen = 0;
+      this.nextAuthEscalationAt = AUTH_FAILURE_THRESHOLD;
+      this.cb.onStatus("open");
+      this.cb.onResync();
+    };
+    ws.onmessage = (e) => {
+      if (typeof e.data !== "string") {
+        return;
+      }
+      let ev;
+      try {
+        ev = JSON.parse(e.data);
+      } catch {
+        return;
+      }
+      if (ev && typeof ev.type === "string") {
+        this.cb.onEvent(ev);
+      }
+    };
+    ws.onclose = () => this.handleClose(opened);
+    ws.onerror = () => {
+      try {
+        ws.close();
+      } catch {
+      }
+    };
+  }
+  /** Single funnel for every socket end; only a close-before-open extends
+   *  the streak. */
+  handleClose(opened) {
+    if (!opened) {
+      this.consecutiveCloseBeforeOpen += 1;
+    }
+    this.scheduleReconnect();
+  }
+  scheduleReconnect() {
+    if (this.stopped || this.reconnectTimer !== null) {
+      return;
+    }
+    this.ws = null;
+    const delay2 = Math.min(BACKOFF_BASE_MS2 * 2 ** this.retry, BACKOFF_MAX_MS2);
+    this.cb.onStatus("reconnecting", Date.now() + delay2);
+    this.retry += 1;
+    this.reconnectTimer = window.setTimeout(() => {
+      this.reconnectTimer = null;
+      if (!this.stopped) {
+        this.open();
+      }
+    }, delay2);
+    if (this.consecutiveCloseBeforeOpen >= this.nextAuthEscalationAt) {
+      this.nextAuthEscalationAt = this.consecutiveCloseBeforeOpen + AUTH_FAILURE_THRESHOLD;
+      this.cb.onAuthFailure();
+    }
+  }
+};
+
 // src/handoff_accounts.ts
 function handoffAccountChoices(accounts, agent, currentAccount = "") {
   const rows = accountChoices(accounts, agent);
@@ -15352,233 +15460,6 @@ function voicePrivacyModal(message, onContinue, onCancel) {
   asForm(handle.el.firstElementChild, onContinue);
   return handle;
 }
-
-// src/move_modal.ts
-var MOVE_LIST_CAP = 50;
-function moveListLines(items) {
-  const shown = items.slice(0, MOVE_LIST_CAP);
-  const more = items.length - shown.length;
-  return more > 0 ? [...shown, `and ${more} more`] : shown;
-}
-function moveFailureRoute(committed, uncertain, dialogOpen) {
-  if (committed) return "confirmed";
-  if (uncertain) return "uncertain";
-  return dialogOpen ? "dialog" : "failed";
-}
-async function runMove(r) {
-  r.setBusy(true);
-  try {
-    const res = await r.move();
-    if (r.dialogOpen()) r.closeDialog();
-    r.done(res);
-  } catch (e) {
-    if (e instanceof MoveHeldError) {
-      if (r.dialogOpen()) r.closeDialog();
-      r.resync();
-      r.outcome(e, "held");
-      return;
-    }
-    const route = moveFailureRoute(isMutationCommittedError(e), isMutationOutcomeUncertain(e), r.dialogOpen());
-    if (route === "dialog") {
-      r.setBusy(false);
-      r.setError(errorText(e));
-      return;
-    }
-    if (r.dialogOpen()) r.closeDialog();
-    if (route === "failed") {
-      r.outcome(e, "failed");
-      return;
-    }
-    r.resync();
-    r.outcome(route === "uncertain" ? new Error(`The move response could not confirm the outcome; the session's row shows where it runs. ${errorText(e)}`) : e, route);
-  }
-}
-function moveDecision(res) {
-  if ((res.refusals ?? []).length > 0) return "refused";
-  const ignored = (res.ignored ?? []).length;
-  if (ignored > MOVE_LIST_CAP) return "too-many";
-  return ignored > 0 ? "discard" : "move";
-}
-function shellQuote(s) {
-  return `'${s.replace(/'/g, `'\\''`)}'`;
-}
-function tooManyIgnoredText(sessionTitle, count) {
-  const command = `af sessions handoff ${shellQuote(sessionTitle)} --backend local`;
-  return `${sessionTitle} has ${count} ignored files or folders in the sandbox, more than this dialog can list for you to confirm. They do not move; a move back deletes them with the sandbox. To see them all: ${command} --dry-run. To move back once you have copied out what you need, deleting the rest: ${command} --discard-ignored.`;
-}
-function moveDetailShown(decision) {
-  return decision === "discard" || decision === "move";
-}
-var MOVE_BACK_DETAIL = "It takes a few minutes. af stops the idle agent in the sandbox, brings its work and conversation here and verifies them, then starts the agent in a local worktree on the same branch and deletes the sandbox. Files outside the repository in the sandbox (its home directory, /tmp) do not move and are deleted with it. A failure leaves the session in the sandbox.";
-function moveModal(sessionTitle, backend, destination, callbacks) {
-  const back = backend === "local";
-  const { handle, body, confirmBtn, cancelBtn } = modalChrome({
-    title: back ? `Move ${sessionTitle} back to local` : `Move ${sessionTitle} to ${destination}`,
-    confirmLabel: "Move",
-    confirmClass: "af-primary",
-    onCancel: callbacks.onCancel
-  });
-  const status = h("p", { class: "af-modal-hint", role: "status" }, "Checking whether it can move\u2026");
-  const detail = h("p", { class: "af-modal-text" }, back ? MOVE_BACK_DETAIL : "It takes minutes. af stops the idle agent, provisions the sandbox, copies the branch, the uncommitted work and the conversation there and verifies them, then starts the agent there. The local worktree is kept, moved aside. A failure leaves the session here.");
-  const list = h("ul", { class: "af-modal-text" });
-  list.hidden = true;
-  body.append(status, list, detail);
-  confirmBtn.disabled = true;
-  let discard = [];
-  const showList = (items) => {
-    list.replaceChildren(...moveListLines(items).map((line) => h("li", {}, h("bdi", {}, line))));
-    list.hidden = false;
-  };
-  void callbacks.check().then((res) => {
-    const decision = moveDecision(res);
-    detail.hidden = !moveDetailShown(decision);
-    switch (decision) {
-      case "refused":
-        status.textContent = `${sessionTitle} cannot move ${back ? "back to local" : `to ${destination}`}:`;
-        showList(res.refusals);
-        queueMicrotask(() => cancelBtn.focus());
-        return;
-      case "too-many":
-        status.textContent = tooManyIgnoredText(sessionTitle, res.ignored.length);
-        queueMicrotask(() => cancelBtn.focus());
-        return;
-      case "discard":
-        discard = res.ignored;
-        status.textContent = "These files git ignores in the sandbox do not move; they are deleted with the sandbox. Copy out any you need first.";
-        showList(res.ignored);
-        confirmBtn.textContent = "Delete them and move";
-        confirmBtn.className = "af-danger";
-        confirmBtn.disabled = false;
-        queueMicrotask(() => cancelBtn.focus());
-        return;
-      case "move":
-        status.textContent = "It can move.";
-        confirmBtn.disabled = false;
-        queueMicrotask(() => confirmBtn.focus());
-    }
-  }).catch((e) => {
-    status.textContent = "";
-    handle.setError(`Could not check whether it can move: ${e instanceof Error ? e.message : String(e)}`);
-  });
-  asForm(handle.el.firstElementChild, () => {
-    if (!confirmBtn.disabled) callbacks.onSubmit(discard);
-  });
-  return handle;
-}
-
-// src/events.ts
-var BACKOFF_BASE_MS2 = 500;
-var BACKOFF_MAX_MS2 = 1e4;
-var AUTH_FAILURE_THRESHOLD = 3;
-function wsScheme2() {
-  return window.location.protocol === "https:" ? "wss:" : "ws:";
-}
-var EventStream = class {
-  constructor(token2, cb) {
-    this.token = token2;
-    this.cb = cb;
-  }
-  ws = null;
-  stopped = false;
-  everOpened = false;
-  retry = 0;
-  reconnectTimer = null;
-  // Streak of attempts closed before onopen, and the streak length at which
-  // onAuthFailure next fires (see AUTH_FAILURE_THRESHOLD).
-  consecutiveCloseBeforeOpen = 0;
-  nextAuthEscalationAt = AUTH_FAILURE_THRESHOLD;
-  /** Opens the socket and begins delivering events. Idempotent-ish: call once. */
-  start() {
-    this.stopped = false;
-    this.open();
-  }
-  /** Permanently closes the stream and cancels any pending reconnect. */
-  stop() {
-    this.stopped = true;
-    if (this.reconnectTimer !== null) {
-      window.clearTimeout(this.reconnectTimer);
-      this.reconnectTimer = null;
-    }
-    if (this.ws) {
-      this.ws.onopen = null;
-      this.ws.onmessage = null;
-      this.ws.onclose = null;
-      this.ws.onerror = null;
-      this.ws.close();
-      this.ws = null;
-    }
-  }
-  open() {
-    this.cb.onStatus(this.everOpened ? "reconnecting" : "connecting");
-    const url = `${wsScheme2()}//${window.location.host}/v1/events?access_token=${encodeURIComponent(this.token)}`;
-    let ws;
-    try {
-      ws = new WebSocket(url);
-    } catch {
-      this.handleClose(false);
-      return;
-    }
-    this.ws = ws;
-    let opened = false;
-    ws.onopen = () => {
-      opened = true;
-      this.retry = 0;
-      this.everOpened = true;
-      this.consecutiveCloseBeforeOpen = 0;
-      this.nextAuthEscalationAt = AUTH_FAILURE_THRESHOLD;
-      this.cb.onStatus("open");
-      this.cb.onResync();
-    };
-    ws.onmessage = (e) => {
-      if (typeof e.data !== "string") {
-        return;
-      }
-      let ev;
-      try {
-        ev = JSON.parse(e.data);
-      } catch {
-        return;
-      }
-      if (ev && typeof ev.type === "string") {
-        this.cb.onEvent(ev);
-      }
-    };
-    ws.onclose = () => this.handleClose(opened);
-    ws.onerror = () => {
-      try {
-        ws.close();
-      } catch {
-      }
-    };
-  }
-  /** Single funnel for every socket end; only a close-before-open extends
-   *  the streak. */
-  handleClose(opened) {
-    if (!opened) {
-      this.consecutiveCloseBeforeOpen += 1;
-    }
-    this.scheduleReconnect();
-  }
-  scheduleReconnect() {
-    if (this.stopped || this.reconnectTimer !== null) {
-      return;
-    }
-    this.ws = null;
-    const delay2 = Math.min(BACKOFF_BASE_MS2 * 2 ** this.retry, BACKOFF_MAX_MS2);
-    this.cb.onStatus("reconnecting", Date.now() + delay2);
-    this.retry += 1;
-    this.reconnectTimer = window.setTimeout(() => {
-      this.reconnectTimer = null;
-      if (!this.stopped) {
-        this.open();
-      }
-    }, delay2);
-    if (this.consecutiveCloseBeforeOpen >= this.nextAuthEscalationAt) {
-      this.nextAuthEscalationAt = this.consecutiveCloseBeforeOpen + AUTH_FAILURE_THRESHOLD;
-      this.cb.onAuthFailure();
-    }
-  }
-};
 
 // src/delete_tab_modal.ts
 function confirmDeleteTabModal(opts) {
@@ -19584,23 +19465,7 @@ function importTaskForm() {
   return import(new URL("./lazy/task-form.js", import.meta.url).href);
 }
 function taskFormLoader(load = importTaskForm) {
-  let loaded = null;
-  let loading = null;
-  return (open, stillWanted, failed) => {
-    if (loaded) {
-      open(loaded);
-      return;
-    }
-    if (!loading) {
-      loading = load().then((m) => loaded = m, (e) => {
-        loading = null;
-        throw e;
-      });
-    }
-    loading.then((m) => {
-      if (stillWanted()) open(m);
-    }, failed);
-  };
+  return chunkLoader(load);
 }
 
 // src/connection.ts
@@ -25248,7 +25113,18 @@ function doHandoff() {
     invoker
   );
 }
+var loadMoveModal = moveModalLoader();
 function openMoveModal(target, backend, destination, invoker) {
+  const tok = token;
+  const generation = modalGeneration;
+  const was = modal;
+  loadMoveModal(
+    (m) => openMoveModalNow(m, target, backend, destination, invoker),
+    () => token === tok && modalGeneration === generation && modal === was,
+    () => showTransientNotice(MOVE_DIALOG_FAILED, false)
+  );
+}
+function openMoveModalNow({ moveModal, checkSessionMove, moveSession, runMove }, target, backend, destination, invoker) {
   openModal(
     moveModal(target.title, backend, destination, {
       check: () => token === null ? Promise.reject(new Error("not authorized")) : checkSessionMove(target.id, target.title, backend, token),

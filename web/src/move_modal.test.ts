@@ -4,9 +4,11 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 
-import { ApiError, MUTATION_COMMITTED_ERROR_CODE, checkSessionMove, moveSession } from "./api.js";
+import { ApiError, MUTATION_COMMITTED_ERROR_CODE } from "./api.js";
+import { checkSessionMove, moveSession } from "./move_api.js";
 import { moveTargetOption } from "./backends.js";
-import { MOVE_BACK_DETAIL, MOVE_LIST_CAP, type MoveRun, moveDecision, moveDetailShown, moveFailureRoute, moveListLines, runMove, shellQuote, tooManyIgnoredText } from "./move_modal.js";
+import { MOVE_BACK_DETAIL, MOVE_LIST_CAP, moveDecision, moveDetailShown, moveListLines, shellQuote, tooManyIgnoredText } from "./move_modal.js";
+import { type MoveRun, moveFailureRoute, runMove } from "./move_run.js";
 import { appendMutationOutcome } from "./recovery.js";
 import { handoffActionVisible } from "./status.js";
 import type { SessionData } from "./types.js";
