@@ -356,3 +356,32 @@ func TestPane_AutoHideStatusKeepsTheRecoveryHintAtEightyColumns(t *testing.T) {
 		})
 	}
 }
+
+// TestPane_PreviewBorrowNamesTheCoveredPane is #8595: with two committed panes
+// on screen, selecting a third session previews it in the focused pane, which
+// covers that pane's committed binding. The auto-hide notice names the covered
+// pane, as it does for a pane the layout drops, and clears when the preview
+// gives the pane back.
+func TestPane_PreviewBorrowNamesTheCoveredPane(t *testing.T) {
+	h := paneTestHome(t)
+	for i := 0; i < 2; i++ {
+		h.sidebar.SetSelectedInstance(i)
+		_ = h.selectionChanged()
+		pressKey(t, h, "s")
+	}
+	require.Equal(t, []string{"alpha", "beta"}, visibleTitles(h), "precondition: both panes fit")
+	require.Equal(t, "", h.errBox.FullError(), "precondition: no notice while every pane is on screen")
+
+	h.sidebar.SetSelectedInstance(2)
+	_ = h.selectionChanged()
+	require.NotNil(t, h.panePreviewTxn, "precondition: gamma previews in a committed pane")
+	owner := h.openPaneByID(h.panePreviewTxn.ownerPaneID)
+	require.NotNil(t, owner)
+	label, ok := paneStatusLabel(owner)
+	require.True(t, ok)
+	assert.Equal(t, label+" hidden — behind a preview; esc returns it", h.errBox.FullError(),
+		"the notice names the committed pane the preview covers")
+
+	h.cancelPanePreview(true)
+	assert.Equal(t, "", h.errBox.FullError(), "the notice clears once the pane is back")
+}

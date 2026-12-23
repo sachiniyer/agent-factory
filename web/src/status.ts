@@ -167,6 +167,19 @@ export function pausedDetail(s: SessionData, now: Date = new Date()): string {
     : `paused ${formatPaneChurnAge(since, now)} ago · ${reason}`;
 }
 
+/** Row detail for an off-box session whose post_worktree_commands are still
+ *  running (#5571 W2.6), mirroring the TUI's "setup running <age> · <last
+ *  output line>" (render.go). Returns "" when absent or malformed. */
+export function setupRunningDetail(s: SessionData, now: Date = new Date()): string {
+  const since = s.setup_running?.since ? new Date(s.setup_running.since) : null;
+  if (!since || Number.isNaN(since.getTime())) {
+    return "";
+  }
+  const last = s.setup_running?.output?.at(-1) ?? "";
+  const lead = `setup running ${formatPaneChurnAge(since, now)}`;
+  return last === "" ? lead : `${lead} · ${last}`;
+}
+
 /** True for a committed kill that has not finished and has no op running on it. Its
  *  own state stands in for the liveness it outdates (#8381), as in render.go. */
 export function isKillPending(s: SessionData): boolean {

@@ -548,6 +548,11 @@ func prepareExactResumeConversation(i *Instance, program string) (string, bool, 
 	if !conv.HasID() {
 		return program, false, resumeDecline{}
 	}
+	if conv.Agent == tmux.ProgramClaude && conv.CaptureKind == ConversationCaptureClaudeHook {
+		// Claude reported this id from the pane, so a selector the command
+		// was created with names the conversation the pane left (#8670).
+		program = tmux.ClaudeProgramWithoutConversationSelector(program)
+	}
 	rewritten, ok := tmux.ResumeProgramWithConversationID(program, conv.Agent, conv.ID)
 	if !ok {
 		return program, false, resumeDecline{}

@@ -34,6 +34,7 @@ import {
   rowStatus,
   rowTitleParts,
   pausedDetail,
+  setupRunningDetail,
   killPendingDetail,
   unreachableDetail,
   sessionWarningText,
@@ -349,6 +350,13 @@ test("paused/resuming markers and detail mirror the TUI pause line", () => {
     "the transition detail never shows the stale reason",
   );
   assert.equal(pausedDetail(sess({}), now), "");
+  assert.equal(
+    setupRunningDetail(sess({ setup_running: { since: "2026-12-10T14:53:00Z", output: ["npm ci", "added 812 packages"] } }), now),
+    "setup running 7m · added 812 packages",
+    "an off-box setup still running names its age and last output line (#5571 W2.6)",
+  );
+  assert.equal(setupRunningDetail(sess({ setup_running: { since: "2026-12-10T14:53:00Z" } }), now), "setup running 7m");
+  assert.equal(setupRunningDetail(sess({}), now), "");
   assert.equal(
     pausedDetail(sess({ paused: { since: "bad" } }), now),
     "",

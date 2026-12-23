@@ -5,6 +5,7 @@ import { mutationNotice } from "./recovery.js";
 import { VIEWS, type View } from "./nav.js";
 import { icon } from "./icon.js";
 import type { ITheme } from "@xterm/xterm";
+import { phoneMedia } from "./phone.js";
 
 /** A disclosure owns only visibility and focus; callers own the operations.
  * Responsive callers may keep the panel inline by returning false from enabled. */
@@ -72,7 +73,7 @@ export function placeMenu(trigger: HTMLElement, panel: HTMLElement): void {
  * Desktop displays the same nodes inline; resizing closes any phone disclosure. */
 export function appbarControls(
   controls: HTMLElement[],
-  phone = window.matchMedia("(max-width: 768px)"),
+  phone = phoneMedia(),
   beforeSync: () => void = () => {},
   onDismiss: () => void = () => {},
   emptyFocus: () => HTMLElement | null = () => null,

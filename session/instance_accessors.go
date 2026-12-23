@@ -375,7 +375,8 @@ func (i *Instance) GetRepoIdentityPath() string {
 // PostWorktreeHooksDone returns a channel that is closed once the instance's
 // post-worktree hooks (post_worktree_commands) have finished running, or nil
 // when no hook run is in flight — no worktree yet, an external worktree that
-// skips hooks, or a repo with no hooks configured. The readiness wait uses it
+// skips hooks, or a repo with no hooks configured. For an off-box row it is
+// the run the daemon is following in the sandbox. The readiness wait uses it
 // so a slow build hook running concurrently with the agent is not charged
 // against the agent's startup budget (see task.WaitForReady).
 func (i *Instance) PostWorktreeHooksDone() <-chan struct{} {
@@ -383,7 +384,9 @@ func (i *Instance) PostWorktreeHooksDone() <-chan struct{} {
 	gw := i.gitWorktree
 	i.mu.RUnlock()
 	if gw == nil {
-		return nil
+		// An off-box row's hooks run in its sandbox; the daemon follows them
+		// over the agent-server (#5571 W2.6).
+		return i.remoteSetupDone()
 	}
 	return gw.HooksDone()
 }

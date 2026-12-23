@@ -232,7 +232,7 @@ func KillForgetRemedy(data InstanceData) string {
 	}
 	kill := shellsuggest.PositionalCommand("af", scoped, data.Title)
 	forget := shellsuggest.PositionalCommand("af", append(append([]string{}, scoped...), "--forget-record"), data.Title)
-	if offBoxForgettable(data.BackendType) {
+	if OffBoxForgettable(data.BackendType) {
 		return fmt.Sprintf("once you have confirmed its sandbox is gone, run `%s` to drop af's record", forget)
 	}
 	return fmt.Sprintf("inspect the path and resolve the refusal, then retry once with `%s`; to leave the workspace in place and drop only af's record, run `%s`", kill, forget)

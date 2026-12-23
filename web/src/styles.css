@@ -1416,7 +1416,7 @@ body[data-project-color] [data-af-theme="dark"] {
 .af-app[data-project-color] .af-viewtab-active {
   text-decoration-color: currentColor;
 }
-@media (min-width: 769px) {
+@media not ((max-width: 768px) or ((pointer: coarse) and (max-height: 500px) and (max-width: 960px))) {
   .af-app[data-project-color] .af-theme-toggle,
   .af-app[data-project-color] .af-theme-opt,
   .af-app[data-project-color] .af-theme-opt:hover {
@@ -1429,7 +1429,7 @@ body[data-project-color] [data-af-theme="dark"] {
   }
 }
 /* On a phone the tools are a raised popover, not part of the colored bar. */
-@media (max-width: 768px) {
+@media (max-width: 768px), (pointer: coarse) and (max-height: 500px) and (max-width: 960px) {
   .af-app[data-project-color] .af-appbar-tools {
     color: var(--af-ink);
   }
@@ -3209,8 +3209,9 @@ body[data-project-color] [data-af-theme="dark"] {
 }
 
 /* ---- Narrow viewport: the session rail becomes an off-canvas drawer -------
- * Sachin's mobile pass: below ~768px (a phone, and a small tablet in portrait) the
- * rail slides off-canvas so the terminal gets the full width, and the .af-nav-toggle
+ * Sachin's mobile pass: on a phone (phone.ts's query — at most 768px wide, or a touch
+ * screen at most 500px tall, i.e. a phone on its side, #6406) and a small tablet in
+ * portrait, the rail slides off-canvas so the terminal gets the full width, and the .af-nav-toggle
  * hamburger slides it back over the terminal as an overlay. Everything here is CSS on a
  * single root class (.af-nav-open, set by ui.ts) — no JS layout math — and none of it
  * exists above the breakpoint, so the desktop rail + main row is untouched.
@@ -3218,7 +3219,7 @@ body[data-project-color] [data-af-theme="dark"] {
  * The drawer overlays rather than reflows: it is absolutely positioned inside .af-body,
  * so the main pane keeps the full body width whether the drawer is open or shut, and the
  * terminal's own ResizeObserver never sees a width change when it toggles. */
-@media (max-width: 768px) {
+@media (max-width: 768px), (pointer: coarse) and (max-height: 500px) and (max-width: 960px) {
   /* The head's zoom pair gives way to the keybar's own A−/A+ keys at phone
    * width — one control set per device class, not two stacked (#5500). */
   .af-term-zoom { display: none; }
@@ -4234,7 +4235,7 @@ body[data-project-color] [data-af-theme="dark"] {
 .af-term-more-compact { display: none; }
 .af-term-menu { z-index: var(--af-z-popover); }
 .af-tab-close { min-width: calc(var(--af-space-4) + var(--af-space-3) + var(--af-space-1)); min-height: calc(var(--af-space-4) + var(--af-space-3) + var(--af-space-1)); }
-@media (max-width: 768px) {
+@media (max-width: 768px), (pointer: coarse) and (max-height: 500px) and (max-width: 960px) {
   .af-term-more-label { display: none; }
   .af-term-more-compact { display: inline; }
   .af-term-more { min-width: calc(var(--af-space-4) + var(--af-space-3) + var(--af-space-1)); }
@@ -4316,7 +4317,7 @@ button[class], input[class], select[class], textarea[class] { font-size: var(--a
 .af-modal-form, .af-modal-body { padding: var(--af-space-1); margin: calc(-1 * var(--af-space-1)); }
 .af-modal-title, .af-modal-foot, .af-modal-error { flex-shrink: 0; }
 .af-login-form input { background: var(--af-surface-raised); min-height: calc(var(--af-space-4) + var(--af-space-3) + var(--af-space-1)); }
-@media (max-width: 768px) {
+@media (max-width: 768px), (pointer: coarse) and (max-height: 500px) and (max-width: 960px) {
   .af-config-head { flex-wrap: wrap; }
   .af-config-path { order: 3; flex-basis: 100%; max-width: 100%; margin-left: 0; }
   .af-config-assistant-btn { margin-left: auto; }
@@ -4335,7 +4336,7 @@ button[class], input[class], select[class], textarea[class] { font-size: var(--a
 
 /* The shared disclosure controls visibility; desktop keeps its panel inline. */
 .af-appbar-more[hidden] { display: none; }
-@media (max-width: 768px) {
+@media (max-width: 768px), (pointer: coarse) and (max-height: 500px) and (max-width: 960px) {
   .af-appbar-tools[hidden] { display: none; }
   .af-term-head .af-tab,
   .af-term-head .af-term-action,
@@ -4346,7 +4347,7 @@ button[class], input[class], select[class], textarea[class] { font-size: var(--a
 
 /* Phone terminal keys: six primary controls or More keys plus four arrows. */
 .af-terminal-keybar { display: none; }
-@media (max-width: 768px) {
+@media (max-width: 768px), (pointer: coarse) and (max-height: 500px) and (max-width: 960px) {
   .af-terminal-keybar {
     display: grid;
     position: fixed;
@@ -4416,7 +4417,7 @@ button[class], input[class], select[class], textarea[class] { font-size: var(--a
 }
 
 /* Focused phone sessions reserve one 48px chrome row and one 44px key row. */
-@media (max-width: 768px) {
+@media (max-width: 768px), (pointer: coarse) and (max-height: 500px) and (max-width: 960px) {
   .af-session-first .af-appbar {
     display: flex;
     flex-wrap: nowrap;
@@ -4452,7 +4453,7 @@ button[class], input[class], select[class], textarea[class] { font-size: var(--a
 /* Docs shortcuts: the phone header's one-tap way to a Docs tab while the tab bar
  * sits in the app menu. Desktop keeps the tab bar. */
 .af-term-docs-group { display: none; }
-@media (max-width: 768px) {
+@media (max-width: 768px), (pointer: coarse) and (max-height: 500px) and (max-width: 960px) {
   .af-session-first .af-term-docs-group:not(:empty) {
     display: flex;
     align-items: center;
@@ -4470,7 +4471,7 @@ button[class], input[class], select[class], textarea[class] { font-size: var(--a
 }
 
 .af-phone-pane-close { display: none; }
-@media (max-width: 768px) {
+@media (max-width: 768px), (pointer: coarse) and (max-height: 500px) and (max-width: 960px) {
   .af-session-first .af-phone-pane-close:not([hidden]) { display: block; }
   .af-session-first :is(.af-split, .af-pane) { flex-grow: 1 !important; }
   .af-session-first .af-pane-head,
@@ -4555,7 +4556,7 @@ button[class], input[class], select[class], textarea[class] { font-size: var(--a
 .af-task-switch[aria-disabled="true"] { cursor: default; opacity: 0.6; }
 .af-task-switch:focus-visible { outline: none; }
 .af-task-switch:focus-visible .af-task-switch-track { outline: calc(var(--af-space-1) / 2) solid var(--af-accent); outline-offset: calc(var(--af-space-1) / 2); }
-@media (max-width: 768px) {
+@media (max-width: 768px), (pointer: coarse) and (max-height: 500px) and (max-width: 960px) {
   .af-appbar:has(.af-appbar-more[hidden]) .af-project-switch-wrap { grid-column: 1 / -1; }
   .af-appbar:has(.af-appbar-more[hidden]) .af-project-menu { right: 0; }
   .af-task-icons { display: none; }
@@ -5160,7 +5161,7 @@ button[class], input[class], select[class], textarea[class] { font-size: var(--a
   text-decoration: line-through;
 }
 
-@media (max-width: 768px) {
+@media (max-width: 768px), (pointer: coarse) and (max-height: 500px) and (max-width: 960px) {
   .af-docs-head {
     flex-wrap: wrap;
   }
@@ -5206,7 +5207,7 @@ button[class], input[class], select[class], textarea[class] { font-size: var(--a
   font-size: var(--af-type-body);
 }
 .af-rail-conn[hidden] { display: none; }
-@media (max-width: 768px) {
+@media (max-width: 768px), (pointer: coarse) and (max-height: 500px) and (max-width: 960px) {
   /* The compact row has no spare width, so while the chip shows it takes the
    * title's slot (same order, same flex) instead of squeezing the title to "p…"
    * or growing the header, which would shift the terminal and the keybar. */

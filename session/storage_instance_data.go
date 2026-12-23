@@ -531,6 +531,9 @@ type InstanceData struct {
 	// (#5571 W8.5): the preserved directory on its host, or the pushed branch.
 	// Absent on every row archived before the field, and on live rows.
 	ArchivedWorkspace *ArchivedWorkspaceData `json:"archived_workspace,omitempty"`
+	// Move is a backend move in progress (#8656); absent on every other row.
+	// move.Phase documents what an older af, which drops it, does with the row.
+	Move *MoveRecord `json:"move,omitempty"`
 	// AccountAutoSelected is true only when af's opt-in limit scheduler chose the
 	// account. Missing/false preserves every pre-#3127 account as an explicit pin.
 	AccountAutoSelected bool `json:"account_auto_selected,omitempty"`
@@ -752,6 +755,11 @@ type InstanceData struct {
 	// failure is still true after a restart, so the row keeps saying so until
 	// a later provision replaces the note. Additive + omitempty.
 	SetupHookFailed string `json:"setup_hook_failed,omitempty"`
+	// SetupRunning projects an off-box session's in-sandbox
+	// post_worktree_commands while they run (#5571 W2.6): since when, and the
+	// running entry's last output lines. Projection-only like Unreachable:
+	// ForStorage scrubs it, and a restarted daemon follows no run.
+	SetupRunning *SetupRunningData `json:"setup_running,omitempty"`
 	// AccountRefresh is the daemon credential broker's verdict on the
 	// session's synced claude or codex account when it needs attention
 	// (#8340) — "refresh failed: …", "login required: …" or "refresh

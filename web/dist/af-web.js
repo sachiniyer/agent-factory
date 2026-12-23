@@ -6614,6 +6614,15 @@ function pausedDetail(s, now = /* @__PURE__ */ new Date()) {
   const reason = p.reason?.trim() ?? "";
   return reason === "" ? `paused ${formatPaneChurnAge(since, now)} ago` : `paused ${formatPaneChurnAge(since, now)} ago \xB7 ${reason}`;
 }
+function setupRunningDetail(s, now = /* @__PURE__ */ new Date()) {
+  const since = s.setup_running?.since ? new Date(s.setup_running.since) : null;
+  if (!since || Number.isNaN(since.getTime())) {
+    return "";
+  }
+  const last = s.setup_running?.output?.at(-1) ?? "";
+  const lead = `setup running ${formatPaneChurnAge(since, now)}`;
+  return last === "" ? lead : `${lead} \xB7 ${last}`;
+}
 function isKillPending(s) {
   return s.user_killed === true && !hasInFlightOp(s);
 }
@@ -8132,6 +8141,15 @@ function icon(name, className = "") {
   return svg;
 }
 
+// src/phone.ts
+var PHONE_MEDIA_QUERY = "(max-width: 768px), (pointer: coarse) and (max-height: 500px) and (max-width: 960px)";
+function phoneMedia() {
+  return window.matchMedia(PHONE_MEDIA_QUERY);
+}
+function isPhone() {
+  return typeof window !== "undefined" && typeof window.matchMedia === "function" && window.matchMedia(PHONE_MEDIA_QUERY).matches;
+}
+
 // src/components.ts
 function actionsDisclosure(label = "Session actions", enabled = () => true, onDismiss = () => {
 }) {
@@ -8189,7 +8207,7 @@ function placeMenu(trigger, panel) {
   const above = anchor.top - top;
   if (needed > below && above > below) panel.classList.add("af-menu-up");
 }
-function appbarControls(controls, phone = window.matchMedia("(max-width: 768px)"), beforeSync = () => {
+function appbarControls(controls, phone = phoneMedia(), beforeSync = () => {
 }, onDismiss = () => {
 }, emptyFocus = () => null) {
   const menu = actionsDisclosure("More app controls", () => phone.matches, onDismiss);
@@ -9914,7 +9932,6 @@ var TERMINAL_FONT_STEP_PHONE = 0.5;
 var TERMINAL_FONT_STEP_DESKTOP = 1;
 var TERMINAL_FONT_SIZE_PHONE_DEFAULT = 6.5;
 var TERMINAL_FONT_SIZE_DESKTOP_DEFAULT = 13;
-var PHONE_MEDIA_QUERY = "(max-width: 768px)";
 var PERSIST_DEBOUNCE_MS = 400;
 var sizes = {
   phone: TERMINAL_FONT_SIZE_PHONE_DEFAULT,
@@ -9979,7 +9996,7 @@ function setTerminalFontSizes(next) {
     }
   }
 }
-function stepTerminalFontSize(direction, phone = currentDeviceIsPhone()) {
+function stepTerminalFontSize(direction, phone = isPhone()) {
   const cls = phone ? "phone" : "desktop";
   const step = phone ? TERMINAL_FONT_STEP_PHONE : TERMINAL_FONT_STEP_DESKTOP;
   const next = clampTerminalFontSize(sizes[cls] + Math.sign(direction) * step);
@@ -9991,9 +10008,6 @@ function stepTerminalFontSize(direction, phone = currentDeviceIsPhone()) {
     listener();
   }
   schedulePersist(cls);
-}
-function currentDeviceIsPhone() {
-  return typeof window !== "undefined" && typeof window.matchMedia === "function" && window.matchMedia(PHONE_MEDIA_QUERY).matches;
 }
 function clampTerminalFontSize(size) {
   return Math.min(TERMINAL_FONT_SIZE_MAX, Math.max(TERMINAL_FONT_SIZE_MIN, Math.round(size * 100) / 100));
@@ -10836,7 +10850,7 @@ var TerminalKeybar = class {
   rows = [];
   modifiers = new StickyModifiers();
   bar = document.createElement("div");
-  phone = window.matchMedia("(max-width: 768px)");
+  phone = phoneMedia();
   viewport = window.visualViewport;
   observer;
   textarea;
@@ -11879,7 +11893,7 @@ var AttachTerminal = class {
   // The app's one phone breakpoint — ui.ts, terminal-keybar.ts, and
   // appbarControls() hold the same query. It picks the halved default pitch
   // (#5492) at construction, and its "change" listener re-fits across it.
-  phone = window.matchMedia("(max-width: 768px)");
+  phone = phoneMedia();
   ws = null;
   stopped = false;
   everOpened = false;
@@ -12071,7 +12085,7 @@ var AttachTerminal = class {
     }
   };
   // A crossing of the phone boundary re-picks the default pitch (#5492) —
-  // rotation past 768px, or a desktop window dragged narrow and back.
+  // a phone rotated, or a desktop window dragged narrow and back.
   onPhoneChange = () => {
     this.diag("sig-phone");
     this.noteActivation();
@@ -15824,9 +15838,6 @@ function isRenameableTab(kind) {
 
 // src/split.ts
 var EDGE_BAND = 0.3;
-function phoneWidth() {
-  return typeof window !== "undefined" && typeof window.matchMedia === "function" ? window.matchMedia("(max-width: 768px)").matches : false;
-}
 function el(tag, cls) {
   const node = document.createElement(tag);
   node.className = cls;
@@ -15925,7 +15936,7 @@ function probeFallbackMsg(health, host) {
   return health === "unreachable" ? `Could not reach the daemon to check ${host}.` : `No dev server is answering at ${host} yet.`;
 }
 var SplitView = class {
-  constructor(host, cb, narrow = phoneWidth) {
+  constructor(host, cb, narrow = isPhone) {
     this.host = host;
     this.cb = cb;
     this.narrow = narrow;
@@ -20391,7 +20402,7 @@ var AppShell = class {
   // stays mounted while another view shows — hidden, not destroyed — so switching
   // views never tears down the focused terminal or its scrollback.
   viewTabs;
-  phone = window.matchMedia("(max-width: 768px)");
+  phone = phoneMedia();
   header;
   viewNav;
   sessionFirst = null;
@@ -22274,7 +22285,9 @@ function sessionRow(s, selected, openSession, buildActions, previous) {
   title.append(h("span", { class: "af-row-name" }, parts.name));
   const killDetailText = killPendingDetail(s);
   const pauseDetailText = killDetailText === "" ? pausedDetail(s) : "";
-  const outageDetail = killDetailText || pauseDetailText || unreachableDetail(s);
+  const unreachableText = unreachableDetail(s);
+  const setupDetailText = killDetailText || pauseDetailText || unreachableText ? "" : setupRunningDetail(s);
+  const outageDetail = killDetailText || pauseDetailText || unreachableText || setupDetailText;
   const idleDetail = outageDetail === "" ? idleReasonDetail(s) : outageDetail;
   const branchParts = [];
   if ((selected || outageDetail !== "") && idleDetail) {
@@ -22285,6 +22298,9 @@ function sessionRow(s, selected, openSession, buildActions, previous) {
     } else if (pauseDetailText !== "" && s.paused?.since && !s.resuming) {
       idle.dataset.pausedSince = s.paused.since;
       idle.dataset.pausedReason = s.paused.reason ?? "";
+    } else if (setupDetailText !== "" && s.setup_running?.since) {
+      idle.dataset.setupSince = s.setup_running.since;
+      idle.dataset.setupOutput = s.setup_running.output?.at(-1) ?? "";
     } else if (outageDetail !== "" && s.unreachable) {
       idle.dataset.unreachableSince = s.unreachable.since ?? "";
       idle.dataset.unreachableError = s.unreachable.error ?? "";
@@ -22379,6 +22395,10 @@ function refreshIdleReasonAges(root2, now = /* @__PURE__ */ new Date()) {
     if (detail !== "") {
       idle.textContent = detail;
     }
+  }
+  for (const idle of root2.querySelectorAll(".af-idle-reason[data-setup-since]")) {
+    const output = idle.dataset.setupOutput ? [idle.dataset.setupOutput] : [];
+    repaintIdleDetail(idle, setupRunningDetail({ setup_running: { since: idle.dataset.setupSince, output } }, now));
   }
   for (const idle of root2.querySelectorAll(".af-idle-reason[data-unreachable-since]")) {
     const detail = unreachableDetail(

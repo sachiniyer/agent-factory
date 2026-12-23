@@ -166,10 +166,22 @@ type outageNoticeState struct {
 // ConfirmUnreachable records that an outage outlived the remote-loss debounce
 // and its confirmation probe. Only the first confirmation of an outage owes a
 // mail; later ones, and the ones after a daemon restart, find it marked.
+//
+// A mark older than the flag's Since was left by a plain ClearUnreachable,
+// which is no answer, so report_to has had the start and is still owed the
+// end. It moves to now, tying it to the current flag, and owes no second mail
+// (#8672): a reader counts a confirmation only from its own outage onward.
 func (i *Instance) ConfirmUnreachable() {
 	i.mu.Lock()
 	defer i.mu.Unlock()
-	if i.unreachableSince.IsZero() || !i.unreachableConfirmedAt.IsZero() {
+	if i.unreachableSince.IsZero() {
+		return
+	}
+	if c := i.unreachableConfirmedAt; !c.IsZero() {
+		if c.Before(i.unreachableSince) {
+			i.unreachableConfirmedAt = time.Now()
+			i.touchLocked()
+		}
 		return
 	}
 	i.unreachableConfirmedAt = time.Now()

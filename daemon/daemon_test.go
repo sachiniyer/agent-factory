@@ -3,6 +3,7 @@ package daemon
 import (
 	"encoding/json"
 	"fmt"
+	"github.com/sachiniyer/agent-factory/cmd/cmd_test"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -27,6 +28,9 @@ func TestMain(m *testing.M) {
 	// exactly as production starts it under af. First, like main: the shell
 	// must inherit the environment the test set, untouched.
 	watchlifeline.HandleExec()
+	// #8109: mock executors script no session environment, so they model an
+	// unmarked tmux session (kept as ours); real executors keep the home check.
+	sessiontmux.SetUnmarkedExecutorsForTest(cmd_test.IsMock)
 	sessionenv.HandleInternalExec()
 	sessiontmux.HandleDedicatedServerExec()
 	// A re-exec of this test binary standing in for code-server (see

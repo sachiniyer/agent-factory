@@ -29,13 +29,15 @@ var (
 	// in a dim escape, both sitting *between* the box-drawing glyphs — which is
 	// exactly why the old box regex never matched in the wild and amp creates spun
 	// the full readiness timeout. Covers CSI (ESC [ … final byte) and OSC (ESC ] …
-	// ST/BEL); amp's banner uses an OSC-8 hyperlink.
+	// ST/BEL); amp's banner uses an OSC-8 hyperlink. CSI parameters are the
+	// whole ECMA-48 range 0x30-0x3F, not just digits and ";": tmux writes
+	// underline styles and overline in colon form ("4:3", "5:3", #8317).
 	//
 	// Shared by amp and opencode: opencode colorizes its status bar word-by-word
 	// ("ctrl+p \x1b[38;2;128;128;128mcommands", "esc \x1b[…minterrupt"), so its
 	// indicator strings are NOT contiguous in a raw capture either and must be
 	// matched on the stripped skeleton for the same reason.
-	paneAnsiEscape = regexp.MustCompile("\x1b\\[[0-9;?]*[ -/]*[@-~]|\x1b\\][^\x07\x1b]*(?:\x07|\x1b\\\\)")
+	paneAnsiEscape = regexp.MustCompile("\x1b\\[[0-?]*[ -/]*[@-~]|\x1b\\][^\x07\x1b]*(?:\x07|\x1b\\\\)")
 	// ampPromptFrameTop matches the invariant rendered prefix of amp's
 	// input-prompt frame (after ANSI stripping): a top-left corner immediately
 	// followed by its horizontal rule. Text embedded later in that rule is owned

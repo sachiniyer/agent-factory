@@ -180,6 +180,7 @@ func (s *Sidebar) pushSelection() {
 	inst := instances[sel.ItemIndex]
 	prev := s.proj.GetSelectedInstance()
 	s.proj.SetSelectedInstance(inst)
+	s.railReleased = nil
 	s.lastCursorInstanceID = inst.ID
 	if sel.IsTab {
 		s.proj.SetActiveTab(sel.TabIndex)
