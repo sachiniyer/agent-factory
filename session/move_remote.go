@@ -356,7 +356,9 @@ func (i *Instance) RemoteMoveFacts() (WorkspaceFacts, error) {
 	if err != nil {
 		return WorkspaceFacts{}, err
 	}
-	return rc.moveFacts()
+	facts, err := rc.moveFacts()
+	DropKnownTags(&facts, i.Path)
+	return facts, err
 }
 
 // MoveAgentStopper is the agent-server side of POST /v1/agent/move-stop.
@@ -398,7 +400,9 @@ func (i *Instance) RemoteMoveSnapshot(dir string) (*move.Snapshot, WorkspaceFact
 	if err != nil {
 		return nil, WorkspaceFacts{}, err
 	}
-	return rc.moveSnapshot(i.Path, i.GetBranch(), dir)
+	snap, facts, err := rc.moveSnapshot(i.Path, i.GetBranch(), dir)
+	DropKnownTags(&facts, i.Path)
+	return snap, facts, err
 }
 
 // RemoteMoveRecheck describes the sandbox's workspace again without a bundle,
@@ -414,7 +418,9 @@ func (i *Instance) RemoteMoveRecheck() (*move.Snapshot, WorkspaceFacts, error) {
 	if err != nil {
 		return nil, WorkspaceFacts{}, err
 	}
-	return resp.snapshot(), resp.Facts, nil
+	facts := resp.Facts
+	DropKnownTags(&facts, i.Path)
+	return resp.snapshot(), facts, nil
 }
 
 func (i *Instance) moveRemoteClient() (*remoteAgentClient, error) {

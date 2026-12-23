@@ -30,7 +30,11 @@ import (
 //     to. Its ignored files join the checkout's on the one confirmed discard
 //     list (WorkspaceFacts.Ignored), by full path;
 //   - a commit counts as pushed only on a remote-tracking ref of a network
-//     remote, the last state af knows of — no network call checks it.
+//     remote, the last state af knows of — no network call checks it; a
+//     tracking ref of any other remote, or of one that is gone, is work;
+//   - a tag holding such commits is reported with its object, and the side
+//     moving it back drops each tag its own repository has at that object (a
+//     release tag fetched from origin), so only the sandbox's own refuse.
 //
 // It is measured with a move back's ignored list (IncludeIgnored), and its
 // presence on WorkspaceFacts is the marker that it was: an agent-server that
@@ -48,13 +52,16 @@ type MoveBackBeyond struct {
 	// empty when the session's checkout is that directory.
 	Clone BeyondClone `json:"clone"`
 	// Commits counts the distinct commits reachable from any ref or HEAD of the
-	// session's checkout or the clone — except remote-tracking refs, the stash
-	// and af's move refs — that neither the session's HEAD nor a network
-	// remote's tracking refs hold.
+	// session's checkout or the clone — except tags (Tags), the stash and af's
+	// move refs — that neither the session's HEAD nor a network remote's
+	// tracking refs hold.
 	Commits int `json:"commits,omitempty"`
 	// Refs are the refs other than the session's branch that hold such
 	// commits: a branch by its short name, any other ref in full.
 	Refs []string `json:"refs,omitempty"`
+	// Tags are the tags that hold commits no network remote holds, each with
+	// the object it points at, so the receiving side can tell a tag it has.
+	Tags []BeyondTag `json:"tags,omitempty"`
 	// Submodules are submodules with a non-network remote, or with commits on
 	// any ref (stash and branches included) that no network remote holds.
 	Submodules []string `json:"submodules,omitempty"`
@@ -70,10 +77,17 @@ type BeyondWorktree struct {
 	Locked bool   `json:"locked,omitempty"`
 }
 
-// BeyondRemote is a remote inside the sandbox, with the URL that makes it so.
+// BeyondRemote is a remote inside the sandbox, with the URL that makes it so,
+// its user and password removed; empty when that URL could not be parsed.
 type BeyondRemote struct {
 	Name string `json:"name"`
-	URL  string `json:"url"`
+	URL  string `json:"url,omitempty"`
+}
+
+// BeyondTag is a tag and the object it points at.
+type BeyondTag struct {
+	Name   string `json:"name"`
+	Object string `json:"object"`
 }
 
 // BeyondClone is what the clone's own directory holds that a move back loses
@@ -229,12 +243,32 @@ func splitRemotes(dir string) (network []string, local []BeyondRemote, err error
 			urls = append(urls, strings.Split(strings.TrimSpace(string(got)), "\n")...) // one per line; a URL may hold a space
 		}
 		if i := slices.IndexFunc(urls, func(u string) bool { return !isNetworkURL(u) }); i >= 0 {
-			local = append(local, BeyondRemote{Name: name, URL: urls[i]})
+			local = append(local, BeyondRemote{Name: name, URL: withoutUserinfo(urls[i])})
 		} else {
 			network = append(network, name)
 		}
 	}
 	return network, local, nil
+}
+
+// withoutUserinfo is a remote URL with its user and password removed, so a
+// token never leaves the sandbox; "" when a URL form cannot be parsed.
+func withoutUserinfo(u string) string {
+	if strings.Contains(u, "://") {
+		parsed, err := url.Parse(u)
+		if err != nil {
+			return ""
+		}
+		parsed.User = nil
+		return parsed.String()
+	}
+	// A path, a <helper>:: address or the scp form: drop anything up to an @
+	// that comes before the first slash.
+	head, _, _ := strings.Cut(u, "/")
+	if at := strings.LastIndex(head, "@"); at >= 0 {
+		return u[at+1:]
+	}
+	return u
 }
 
 // notPushed is the rev-list tail excluding what the session's HEAD (when
@@ -250,10 +284,11 @@ func notPushed(sessionHead string, network []string) []string {
 	return args
 }
 
-// moveBackRefExcludes are the refs whose commits a move back does not weigh:
-// remote-tracking refs (a non-network remote refuses on its own), the stash
-// (refused on its own) and af's own move refs, each by its exact prefix.
-var moveBackRefExcludes = []string{"refs/remotes/", "refs/stash", "refs/af-move/"}
+// moveBackRefExcludes are the refs a move back weighs apart from the rest, by
+// exact prefix: tags (Tags), the stash (refused on its own) and af's own move
+// refs. Remote-tracking refs are not among them: a network remote's own cancel
+// out in notPushed, and any other's — a remote that is gone included — is work.
+var moveBackRefExcludes = []string{"refs/tags/", "refs/stash", "refs/af-move/"}
 
 // measureRefs adds, as read from the worktree at dir, the commits every ref
 // and HEAD holds that neither the session's HEAD nor a network remote holds,
@@ -277,6 +312,10 @@ func (b *MoveBackBeyond) measureRefs(dir, sessionHead, sessionBranch string, net
 		return
 	}
 	for _, ref := range strings.Fields(string(refs)) {
+		if tag, ok := strings.CutPrefix(ref, "refs/tags/"); ok {
+			b.measureTag(dir, ref, tag, sessionHead, network)
+			continue
+		}
 		if ref == "refs/heads/"+sessionBranch || slices.ContainsFunc(moveBackRefExcludes, func(ex string) bool { return strings.HasPrefix(ref, ex) }) {
 			continue
 		}
@@ -292,6 +331,42 @@ func (b *MoveBackBeyond) measureRefs(dir, sessionHead, sessionBranch string, net
 			b.Refs = append(b.Refs, name)
 		}
 	}
+}
+
+// measureTag adds the tag at ref when it holds a commit no network remote
+// holds, with the object it points at.
+func (b *MoveBackBeyond) measureTag(dir, ref, name, sessionHead string, network []string) {
+	if slices.ContainsFunc(b.Tags, func(t BeyondTag) bool { return t.Name == name }) {
+		return
+	}
+	held, err := runWorkspaceGit(dir, append([]string{"rev-list", "-n1", ref}, notPushed(sessionHead, network)...)...)
+	if err != nil {
+		b.Unreadable = append(b.Unreadable, "the tag "+name)
+		return
+	}
+	if strings.TrimSpace(string(held)) == "" {
+		return
+	}
+	obj, err := runWorkspaceGit(dir, "rev-parse", "--verify", ref)
+	if err != nil {
+		b.Unreadable = append(b.Unreadable, "the tag "+name)
+		return
+	}
+	b.Tags = append(b.Tags, BeyondTag{Name: name, Object: strings.TrimSpace(string(obj))})
+}
+
+// DropKnownTags removes from f's sandbox tags each one the repository at repo
+// has at the same object: a tag fetched from the same place on both sides, a
+// release tag on no remote branch, loses nothing with the sandbox. A tag repo
+// lacks, or has elsewhere, stays and refuses.
+func DropKnownTags(f *WorkspaceFacts, repo string) {
+	if f.Beyond == nil || len(f.Beyond.Tags) == 0 {
+		return
+	}
+	f.Beyond.Tags = slices.DeleteFunc(slices.Clone(f.Beyond.Tags), func(t BeyondTag) bool {
+		got, err := runWorkspaceGit(repo, "rev-parse", "--verify", "--quiet", "refs/tags/"+t.Name)
+		return err == nil && strings.TrimSpace(string(got)) == t.Object
+	})
 }
 
 // measureClone reads what the clone's own directory at dir holds, and its
@@ -400,7 +475,9 @@ func (b *MoveBackBeyond) measureSubmodules(dir string) {
 			b.Submodules = append(b.Submodules, fmt.Sprintf("%s (its remote %s is inside the sandbox)", name, local[0].Name))
 			continue
 		}
-		held, err := runWorkspaceGit(path, append([]string{"rev-list", "-n1", "--exclude=refs/remotes/*", "--all"}, notPushed("", network)...)...)
+		// Every ref: a network remote's tracking refs cancel out in notPushed,
+		// and any other's is work. Tags count too: see the limit in the docs.
+		held, err := runWorkspaceGit(path, append([]string{"rev-list", "-n1", "--all"}, notPushed("", network)...)...)
 		switch {
 		case err != nil:
 			b.Unreadable = append(b.Unreadable, "the submodule "+name)
@@ -458,7 +535,11 @@ func moveBackBeyondRefusals(b *MoveBackBeyond) []string {
 		}
 	}
 	for _, r := range b.LocalRemotes {
-		why = append(why, fmt.Sprintf("the sandbox's remote %s (%s) is not outside the sandbox, so what is pushed there is deleted with it; remove the remote, or push its branches somewhere outside the sandbox", moveSafeName(r.Name), moveSafeName(r.URL)))
+		at := ""
+		if r.URL != "" {
+			at = " (" + moveSafeName(r.URL) + ")"
+		}
+		why = append(why, fmt.Sprintf("the sandbox's remote %s%s is not outside the sandbox, so what is pushed there is deleted with it; remove the remote, or push its branches somewhere outside the sandbox", moveSafeName(r.Name), at))
 	}
 	var held []string
 	if len(b.Clone.Changed) > 0 {
@@ -477,6 +558,13 @@ func moveBackBeyondRefusals(b *MoveBackBeyond) []string {
 			where = ", on " + MoveSafeList(b.Refs)
 		}
 		why = append(why, fmt.Sprintf("the sandbox holds %d commit(s) neither on the session's branch nor pushed to a remote outside the sandbox%s; push them first", b.Commits, where))
+	}
+	if len(b.Tags) > 0 {
+		names := make([]string, 0, len(b.Tags))
+		for _, t := range b.Tags {
+			names = append(names, t.Name)
+		}
+		why = append(why, fmt.Sprintf("the sandbox's tag(s) %s hold commits no remote outside the sandbox has, and this repository has no such tag at the same object; run git fetch --tags here if it is a published tag, otherwise push it or delete it in the sandbox", MoveSafeList(names)))
 	}
 	if len(b.Submodules) > 0 {
 		why = append(why, fmt.Sprintf("submodule(s) %s hold commits no remote outside the sandbox has, which do not move; push them first", MoveSafeList(b.Submodules)))

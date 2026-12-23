@@ -1765,13 +1765,19 @@ where `delete_cmd` is a real risk.
   - **the clone's own directory**: its changed and untracked files, and files
     flagged `assume-unchanged` or `skip-worktree` that are present on disk (an
     absent `skip-worktree` entry is a sparse exclusion, and holds nothing);
-  - **commits no network remote holds**, on any ref but the remote-tracking
-    ones, the stash and af's own `refs/af-move/` — branches, tags,
-    `refs/worktree/*` — named by ref, and the same for each submodule, whose
-    stash and branches count too.
+  - **commits no network remote holds**, on any ref but the stash and af's own
+    `refs/af-move/` — branches, `refs/worktree/*`, and the tracking refs of a
+    remote that is not a network one or no longer exists — named by ref, and
+    the same for each submodule, whose stash, branches and tags count too;
+  - **a tag holding such commits**, unless this repository has the same tag
+    at the same object: a release tag fetched from origin on both sides
+    moves. For any other, run `git fetch --tags` here if it is a published
+    tag; otherwise push it or delete it in the sandbox. A submodule's tags are
+    not compared this way: one holding commits on no remote branch refuses.
 
   A remote-tracking ref is the last state af knows of: af does not ask the
-  remote whether it still holds the branch. Anything af cannot read refuses,
+  remote whether it still holds the branch. A remote's URL is reported
+  without its user and password. Anything af cannot read refuses,
   and so does a sandbox whose af is too old to measure any of this: upgrade
   it. The clone directory's ignored files are not refused separately: they
   join the one list `--discard-ignored` confirms, by their full path in the

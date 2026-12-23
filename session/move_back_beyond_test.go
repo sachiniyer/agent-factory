@@ -193,6 +193,79 @@ func TestMoveBackRefusesWhatLiesOutsideTheCheckout(t *testing.T) {
 		require.NoError(t, MoveBackRefusal(f, true, confirmed(f)))
 	})
 
+	t.Run("a tracking ref whose remote is gone is work", func(t *testing.T) {
+		clone, checkout := sandboxRepoFixture(t)
+		orphan := gitIn(t, clone, "commit-tree", "-p", "HEAD", "-m", "only under a gone remote", "HEAD^{tree}")
+		gitIn(t, clone, "update-ref", "refs/remotes/old/x", orphan)
+		f := moveBackFacts(t, clone, checkout)
+		require.Equal(t, 1, f.Beyond.Commits)
+		require.Equal(t, []string{"refs/remotes/old/x"}, f.Beyond.Refs)
+		require.ErrorContains(t, MoveBackRefusal(f, true, confirmed(f)), "on refs/remotes/old/x")
+
+		// A network remote's own tracking refs are what pushed means.
+		gitIn(t, clone, "update-ref", "-d", "refs/remotes/old/x")
+		gitIn(t, clone, "update-ref", "refs/remotes/origin/x", orphan)
+		f = moveBackFacts(t, clone, checkout)
+		require.NoError(t, MoveBackRefusal(f, true, confirmed(f)))
+	})
+
+	t.Run("a fetched release tag on no branch moves when this side has it", func(t *testing.T) {
+		clone, checkout := sandboxRepoFixture(t)
+		d := filepath.Dir(clone)
+		origin := filepath.Join(d, "origin.git")
+		seed := filepath.Join(d, "seed")
+		gitIn(t, seed, "checkout", "-q", "-b", "release")
+		gitIn(t, seed, "commit", "-q", "--allow-empty", "-m", "release 1")
+		gitIn(t, seed, "tag", "-a", "-m", "v1", "v1")
+		gitIn(t, seed, "push", "-q", origin, "v1") // the tag, not its branch
+		gitIn(t, clone, "fetch", "-q", origin, "refs/tags/*:refs/tags/*")
+		obj := gitIn(t, clone, "rev-parse", "refs/tags/v1")
+
+		f := moveBackFacts(t, clone, checkout)
+		require.Equal(t, []BeyondTag{{Name: "v1", Object: obj}}, f.Beyond.Tags)
+		require.Zero(t, f.Beyond.Commits, "a tag is weighed on its own")
+
+		local := filepath.Join(d, "local")
+		gitIn(t, d, "clone", "-q", origin, local)
+		without := f
+		without.Beyond = &MoveBackBeyond{Clone: f.Beyond.Clone, Tags: f.Beyond.Tags}
+		DropKnownTags(&without, local)
+		require.NoError(t, MoveBackRefusal(without, true, confirmed(without)), "this side has v1 at the same object")
+
+		// The same name at another object, or none here: refused, by name.
+		gitIn(t, local, "tag", "-d", "v1")
+		gitIn(t, local, "tag", "v1", "HEAD")
+		kept := f
+		kept.Beyond = &MoveBackBeyond{Clone: f.Beyond.Clone, Tags: f.Beyond.Tags}
+		DropKnownTags(&kept, local)
+		require.Len(t, kept.Beyond.Tags, 1)
+		require.ErrorContains(t, MoveBackRefusal(kept, true, confirmed(kept)),
+			"the sandbox's tag(s) v1 hold commits no remote outside the sandbox has, and this repository has no such tag at the same object; run git fetch --tags here if it is a published tag, otherwise push it or delete it in the sandbox")
+	})
+
+	t.Run("a remote's password never leaves the sandbox", func(t *testing.T) {
+		for name, u := range map[string]string{
+			"parsed":      "https://user:s3cret@localhost/r.git",
+			"unparseable": "https://user:s3cret@local host/r.git",
+		} {
+			t.Run(name, func(t *testing.T) {
+				clone, checkout := sandboxRepoFixture(t)
+				gitIn(t, clone, "remote", "add", "mirror", u)
+				f := moveBackFacts(t, clone, checkout)
+				require.Len(t, f.Beyond.LocalRemotes, 1)
+				raw, err := json.Marshal(f)
+				require.NoError(t, err)
+				require.NotContains(t, string(raw), "s3cret")
+				err = MoveBackRefusal(f, true, confirmed(f))
+				require.ErrorContains(t, err, "the sandbox's remote mirror")
+				require.NotContains(t, err.Error(), "s3cret")
+			})
+		}
+		require.Equal(t, "https://localhost/r.git", withoutUserinfo("https://user:s3cret@localhost/r.git"))
+		require.Equal(t, "", withoutUserinfo("https://user:s3cret@local host/r.git"))
+		require.Equal(t, "/srv/r.git", withoutUserinfo("/srv/r.git"))
+	})
+
 	t.Run("submodules: a local remote, unpushed commits, a stash, an unreadable ref", func(t *testing.T) {
 		clone, checkout := sandboxRepoFixture(t)
 		subOrigin := filepath.Join(filepath.Dir(clone), "sub.git")
@@ -223,6 +296,12 @@ func TestMoveBackRefusesWhatLiesOutsideTheCheckout(t *testing.T) {
 		require.Equal(t, []string{checkout + ": sub"}, moveBackFacts(t, clone, checkout).Beyond.Submodules)
 		gitIn(t, sub, "reset", "-q", "--hard", "HEAD^")
 		gitIn(t, sub, "reflog", "expire", "--expire=now", "--all")
+
+		// A tracking ref of a remote the submodule no longer has is work too.
+		orphan := gitIn(t, sub, "commit-tree", "-p", "HEAD", "-m", "orphan", "HEAD^{tree}")
+		gitIn(t, sub, "update-ref", "refs/remotes/old/x", orphan)
+		require.Equal(t, []string{checkout + ": sub"}, moveBackFacts(t, clone, checkout).Beyond.Submodules)
+		gitIn(t, sub, "update-ref", "-d", "refs/remotes/old/x")
 
 		gitDir := gitIn(t, sub, "rev-parse", "--absolute-git-dir")
 		require.NoError(t, os.WriteFile(filepath.Join(gitDir, "refs", "heads", "broken"), []byte("0123456789012345678901234567890123456789\n"), 0o644))
