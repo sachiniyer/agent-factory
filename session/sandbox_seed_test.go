@@ -1219,9 +1219,11 @@ func TestHookProvisionRestoreChecksOutTheArchivedBranchInTheSeed(t *testing.T) {
 		}
 	}
 	require.NotEmpty(t, adopt, "the adopt must run for a restore too")
-	assert.Contains(t, adopt, "refs/remotes/origin/siyer/w11-archived",
+	assert.Contains(t, adopt, "br='siyer/w11-archived'",
+		"the archived branch is bound once, shell-quoted")
+	assert.Contains(t, adopt, `"+refs/heads/$br:refs/remotes/origin/$br"`,
 		"the restore arm verifies the archived ref exists on origin")
-	assert.Contains(t, adopt, "'siyer/w11-archived'",
+	assert.Contains(t, adopt, `gitc checkout -q -b "$br" "refs/remotes/origin/$br"`,
 		"and checks the archived branch out in the seed")
 	assert.Contains(t, adopt, "--no-recurse-submodules",
 		"no af git call during adoption ever recurses into submodules")
