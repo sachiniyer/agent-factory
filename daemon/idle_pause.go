@@ -85,13 +85,14 @@ func (m *Manager) evaluateIdlePauses(targets []worktreeProbeTarget) {
 	go func() {
 		defer idlePauseSweepInFlight.Store(false)
 		live := make(map[*session.Instance]bool, len(targets))
+		resolve := onePerProject(inspectRepoConfigForDefault)
 		for _, t := range targets {
 			inst := t.instance
 			if inst == nil {
 				continue
 			}
 			live[inst] = true
-			m.evaluateIdlePause(t.repoID, inst)
+			m.evaluateIdlePause(t.repoID, inst, resolve)
 		}
 		// Reap evidence for rows that left the roster (killed, archived,
 		// re-created): a stale key would otherwise live until process end and,
@@ -105,11 +106,31 @@ func (m *Manager) evaluateIdlePauses(targets []worktreeProbeTarget) {
 	}()
 }
 
+// onePerProject memoizes inspect for one evaluator pass: rows of one project
+// share their config, and each resolution reads and parses every layer, so a
+// pass resolves each project once instead of once per hook row (#6976). A new
+// pass resolves afresh, so the policy is never older than one tick.
+func onePerProject(inspect func(string) (*config.ResolvedConfig, error)) func(string) (*config.ResolvedConfig, error) {
+	type resolution struct {
+		rc  *config.ResolvedConfig
+		err error
+	}
+	resolved := make(map[string]resolution)
+	return func(path string) (*config.ResolvedConfig, error) {
+		r, ok := resolved[path]
+		if !ok {
+			r.rc, r.err = inspect(path)
+			resolved[path] = r
+		}
+		return r.rc, r.err
+	}
+}
+
 // evaluateIdlePause is one session's leg of the pass. Every early return is a
 // window reset: failing any leg deletes the evidence entry, which is exactly
 // "the conditions must hold continuously" — a leg that flickers restarts the
 // measurement rather than pausing on a stale verdict.
-func (m *Manager) evaluateIdlePause(repoID string, inst *session.Instance) {
+func (m *Manager) evaluateIdlePause(repoID string, inst *session.Instance, resolve func(string) (*config.ResolvedConfig, error)) {
 	// reset deletes the open window, logging WHICH leg killed it when one was
 	// actually open: a session whose conditions flicker gets one line per
 	// reset naming the leg, and a session that never opens a window stays
@@ -132,7 +153,7 @@ func (m *Manager) evaluateIdlePause(repoID string, inst *session.Instance) {
 		reset("not a remote-hook session")
 		return
 	}
-	rc, err := inspectRepoConfigForDefault(inst.Path)
+	rc, err := resolve(inst.Path)
 	if err != nil || rc == nil || rc.RemoteHooks == nil {
 		reset("remote_hooks not resolvable")
 		return

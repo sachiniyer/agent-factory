@@ -191,6 +191,13 @@ type captureAwareUpdateBackend interface {
 	HasUpdatedObserved(*Instance) (updated bool, hasPrompt bool, content string, baseline bool, captured bool, reflow bool)
 }
 
+// trustInObservationBackend marks a backend whose HasUpdatedObserved runs the
+// trust/permission gate (CheckAndHandleTrustPrompt) on the capture it observes
+// the pane with, so Snapshot must not run the gate, and capture, a second time.
+type trustInObservationBackend interface {
+	trustInObservation()
+}
+
 // captureLivenessBackend reports whether the capture HasUpdatedObserved just
 // took proved the session live (Observation.AliveByCapture, #6976).
 type captureLivenessBackend interface {
@@ -220,7 +227,11 @@ func (s *localAgentServer) Snapshot() (Observation, error) {
 	// restore's rebind and dismiss a prompt on one backend while reading the pane
 	// of another (#2096).
 	b := s.inst.currentBackend()
-	b.CheckAndHandleTrustPrompt(s.inst)
+	// The local backend runs the gate inside HasUpdatedObserved, on the
+	// observation's own capture: one capture per pane per tick (#6976).
+	if _, inObservation := b.(trustInObservationBackend); !inObservation {
+		b.CheckAndHandleTrustPrompt(s.inst)
+	}
 	var updated, hasPrompt, baseline bool
 	var content string
 	// Capture success defaults to true: a backend without the distinction

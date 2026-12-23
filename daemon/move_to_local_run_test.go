@@ -1,7 +1,11 @@
 package daemon
 
 import (
+	"archive/tar"
 	"context"
+	"crypto/sha1" //nolint:gosec // git's blob id
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -37,12 +41,22 @@ type moveBackWorld struct {
 	metaCalls    int
 
 	failSnapshot bool
-	onStop       func()
-	onMeta       func(n int)
-	startErr     error
+	// The conversation carried back (#8656 PR 6): its archive as the sandbox's
+	// agent-server serves it, and the faults a case injects.
+	convArchive    string
+	convTranscript string
+	convFail       bool
+	convGrows      bool
+	unrecorded     bool // the sandbox holds a conversation the row never recorded
+	onStop         func()
+	onMeta         func(n int)
+	startErr       error
 }
 
-func newMoveBackWorld(t *testing.T) *moveBackWorld {
+const moveBackConvID = "0b6f3c9e-6d2a-4c1e-9f7a-2b8d5e4a1c3f"
+const moveBackArchiveID = "0123456789abcdef0123456789abcdef"
+
+func newMoveBackWorld(t *testing.T, withConv bool) *moveBackWorld {
 	t.Helper()
 	manager, repoID, repo := newStatusTestManager(t)
 	w := &moveBackWorld{t: t, m: manager, repoID: repoID, repo: repo, sandboxAlive: true}
@@ -79,6 +93,14 @@ func newMoveBackWorld(t *testing.T) *moveBackWorld {
 		RuntimeCleanup: &session.RuntimeCleanupData{Hook: &session.HookRuntimeCleanupData{
 			DeleteCmd: deleteCmd, Slug: "back", AgentResolved: true, AuthSelectorsResolved: true,
 			Endpoint: &session.HookEndpointData{URL: srv.URL, Token: "test-token"}}}}
+	if withConv {
+		conv := &session.AgentConversationData{Agent: "claude", ID: moveBackConvID}
+		data.AgentConversation = conv
+		data.Tabs = []session.TabData{{Name: "agent", Kind: session.TabKindAgent, Conversation: conv}}
+		t.Setenv("CLAUDE_CONFIG_DIR", t.TempDir())
+		w.convTranscript = "turn 1\nturn 2 in the sandbox\n"
+		w.convArchive = carryArchive(t, "projects/-sandbox-wt/"+moveBackConvID+".jsonl", w.convTranscript)
+	}
 	inst, err := session.FromInstanceData(data)
 	require.NoError(t, err)
 	require.NoError(t, inst.ReconnectWokenRuntime(nil))
@@ -116,7 +138,7 @@ func (w *moveBackWorld) agentServer(bundleDir string) http.Handler {
 	var snaps session.MoveSnapshotServer
 	mux := http.NewServeMux()
 	mux.HandleFunc("/v1/health", func(rw http.ResponseWriter, _ *http.Request) {
-		envelope(rw, map[string]any{"ok": true, "features": []string{session.MoveSnapshotFeature, session.RelaunchFeature}})
+		envelope(rw, map[string]any{"ok": true, "features": []string{session.MoveSnapshotFeature, session.MoveConversationFeature, session.RelaunchFeature}})
 	})
 	mux.HandleFunc("/v1/agent/alive", func(rw http.ResponseWriter, _ *http.Request) {
 		w.mu.Lock()
@@ -177,6 +199,40 @@ func (w *moveBackWorld) agentServer(bundleDir string) http.Handler {
 		envelope(rw, resp)
 	})
 	mux.HandleFunc("GET /v1/agent/move-bundle", snaps.ServeBundle)
+	mux.HandleFunc("/v1/agent/move-conversation", func(rw http.ResponseWriter, r *http.Request) {
+		var req session.MoveConversationRequest
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		if req.ID == "" {
+			if w.unrecorded {
+				rw.WriteHeader(http.StatusInternalServerError)
+				_ = json.NewEncoder(rw).Encode(map[string]any{"error": map[string]any{"message": "the sandbox holds claude's conversation abc for this workspace, but af did not record it"}})
+				return
+			}
+			envelope(rw, session.MoveConversationResponse{Agent: "claude"})
+			return
+		}
+		transcript := w.convTranscript
+		w.mu.Lock()
+		rechecked := w.metaCalls > 0
+		w.mu.Unlock()
+		if req.MetadataOnly && w.convGrows && rechecked {
+			transcript += "turn 3, written after the carry\n"
+		}
+		resp := session.MoveConversationResponse{Agent: "claude", ID: req.ID, TranscriptSize: int64(len(transcript)), TranscriptBlob: blobID(transcript)}
+		if !req.MetadataOnly {
+			b, _ := os.ReadFile(w.convArchive)
+			sum := sha256.Sum256(b)
+			resp.ArchiveID, resp.ArchiveSize, resp.ArchiveSHA256 = moveBackArchiveID, int64(len(b)), hex.EncodeToString(sum[:])
+		}
+		envelope(rw, resp)
+	})
+	mux.HandleFunc("GET /v1/agent/move-conversation-archive", func(rw http.ResponseWriter, r *http.Request) {
+		if w.convFail || r.URL.Query().Get("id") != moveBackArchiveID {
+			http.Error(rw, "gone", http.StatusInternalServerError)
+			return
+		}
+		http.ServeFile(rw, r, w.convArchive)
+	})
 	mux.HandleFunc("/", func(rw http.ResponseWriter, _ *http.Request) { envelope(rw, map[string]any{}) })
 	return mux
 }
@@ -204,7 +260,7 @@ func (w *moveBackWorld) agents() (sandbox, local bool) {
 // worktree behind.
 func TestMoveBackInProcess(t *testing.T) {
 	t.Run("the whole move", func(t *testing.T) {
-		w := newMoveBackWorld(t)
+		w := newMoveBackWorld(t, false)
 		resp, err := w.m.runBackendMove(HandoffSessionRequest{Title: "back", RepoID: w.repoID}, "local", false)
 		require.NoError(t, err)
 		require.Equal(t, "hook", resp.FromBackend)
@@ -248,7 +304,7 @@ func TestMoveBackInProcess(t *testing.T) {
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
-			w := newMoveBackWorld(t)
+			w := newMoveBackWorld(t, false)
 			fail(w)
 			before := w.tip()
 			_, wt, err := current(w.m, w.repoID, "back").LocalMoveWorktree("moving")
@@ -266,6 +322,77 @@ func TestMoveBackInProcess(t *testing.T) {
 			require.Zero(t, w.reaps(), "nothing runs delete_cmd before the commit")
 			require.Equal(t, before, w.tip(), "the local branch is back where it was")
 			require.NoDirExists(t, wt.WorktreePath, "no worktree is left behind")
+		})
+	}
+}
+
+func blobID(body string) string {
+	h := sha1.New() //nolint:gosec // git's blob id
+	fmt.Fprintf(h, "blob %d\x00%s", len(body), body)
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+// carryArchive is the carry's archive format with one transcript at name.
+func carryArchive(t *testing.T, name, body string) string {
+	t.Helper()
+	p := filepath.Join(t.TempDir(), "carry.tar")
+	f, err := os.Create(p)
+	require.NoError(t, err)
+	tw := tar.NewWriter(f)
+	require.NoError(t, tw.WriteHeader(&tar.Header{Name: "files/" + name, Mode: 0o600, Size: int64(len(body)), Typeflag: tar.TypeReg}))
+	_, _ = tw.Write([]byte(body))
+	manifest := blobID(body) + " " + name + "\n"
+	require.NoError(t, tw.WriteHeader(&tar.Header{Name: "manifest", Mode: 0o600, Size: int64(len(manifest)), Typeflag: tar.TypeReg}))
+	_, _ = tw.Write([]byte(manifest))
+	require.NoError(t, tw.Close())
+	require.NoError(t, f.Close())
+	return p
+}
+
+// #8656 PR 6: the conversation comes back with the move. Installed here before
+// the sandbox is released; an archive that cannot be fetched, or a
+// conversation that changed after it was carried, rolls the move back with
+// the sandbox — and the only copy — kept, and one agent alive.
+func TestMoveBackCarriesTheConversation(t *testing.T) {
+	t.Run("installed", func(t *testing.T) {
+		w := newMoveBackWorld(t, true)
+		_, err := w.m.runBackendMove(HandoffSessionRequest{Title: "back", RepoID: w.repoID}, "local", false)
+		require.NoError(t, err)
+		got, _ := filepath.Glob(filepath.Join(os.Getenv("CLAUDE_CONFIG_DIR"), "projects", "*", moveBackConvID+".jsonl"))
+		require.Len(t, got, 1, "the transcript is installed in the local store")
+		body, err := os.ReadFile(got[0])
+		require.NoError(t, err)
+		require.Equal(t, w.convTranscript, string(body))
+		require.Equal(t, 1, w.reaps(), "and only then is the sandbox released")
+	})
+	t.Run("a conversation af never recorded refuses before the stop", func(t *testing.T) {
+		w := newMoveBackWorld(t, false)
+		w.unrecorded = true
+		before := w.tip()
+		_, err := w.m.runBackendMove(HandoffSessionRequest{Title: "back", RepoID: w.repoID}, "local", false)
+		require.ErrorContains(t, err, "did not record it")
+		sandbox, local := w.agents()
+		require.True(t, sandbox, "the sandbox's agent was never stopped")
+		require.False(t, local)
+		require.Zero(t, w.reaps())
+		require.Equal(t, before, w.tip())
+	})
+	for name, fail := range map[string]func(*moveBackWorld){
+		"the archive cannot be fetched":          func(w *moveBackWorld) { w.convFail = true },
+		"the conversation grows after the carry": func(w *moveBackWorld) { w.convGrows = true },
+	} {
+		t.Run(name, func(t *testing.T) {
+			w := newMoveBackWorld(t, true)
+			fail(w)
+			before := w.tip()
+			_, err := w.m.runBackendMove(HandoffSessionRequest{Title: "back", RepoID: w.repoID}, "local", false)
+			require.Error(t, err)
+			require.Equal(t, "remote", current(w.m, w.repoID, "back").ToInstanceData().BackendType)
+			sandbox, local := w.agents()
+			require.True(t, sandbox)
+			require.False(t, local)
+			require.Zero(t, w.reaps(), "the sandbox, with the only copy, is kept")
+			require.Equal(t, before, w.tip())
 		})
 	}
 }
