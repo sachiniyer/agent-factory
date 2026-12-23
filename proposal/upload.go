@@ -1,7 +1,6 @@
 package proposal
 
 import (
-	"errors"
 	"fmt"
 	"regexp"
 )
@@ -57,12 +56,6 @@ type DocCheckpoint struct {
 	Base string `json:"base,omitempty"`
 }
 
-// UploadCheckpoint is the result of Store.CheckpointUpload.
-type UploadCheckpoint struct {
-	Checkpoint
-	Docs []DocCheckpoint `json:"docs"`
-}
-
 // The labels af gives a conflict it writes into a working copy. Only these
 // exact marker lines are refused on the way back in: a doc may quote other
 // conflict markers.
@@ -76,9 +69,9 @@ var afMarkerLine = regexp.MustCompile(`(?m)^(<<<<<<< ` + regexp.QuoteMeta(upload
 // one commit. Uncommitted edits on disk are snapshotted as external first, so
 // a local writer's work is never committed under this session's name. A
 // request that names a doc twice, an invalid name or base, or an oversize
-// text is refused before anything is written. The cursor moves as for
-// Checkpoint.
-func (s *Store) CheckpointUpload(sessionID string, docs []DocUpload) (*UploadCheckpoint, error) {
+// text is refused before anything is written. With no docs nothing is
+// committed, and the cursor moves as for a Checkpoint with no edits.
+func (s *Store) CheckpointUpload(sessionID string, docs []DocUpload) (*Checkpoint, error) {
 	if err := validateSessionID(sessionID); err != nil {
 		return nil, err
 	}
@@ -91,7 +84,7 @@ func (s *Store) CheckpointUpload(sessionID string, docs []DocUpload) (*UploadChe
 	} else if !ok {
 		return nil, ErrNotAttached
 	}
-	var res *UploadCheckpoint
+	var res *Checkpoint
 	err = s.withLock(func() error {
 		slug, cursor, err := s.sessionState(sessionID)
 		if err != nil {
@@ -110,7 +103,7 @@ func (s *Store) CheckpointUpload(sessionID string, docs []DocUpload) (*UploadChe
 		if err != nil {
 			return err
 		}
-		res = &UploadCheckpoint{Docs: make([]DocCheckpoint, len(docs))}
+		res = &Checkpoint{Docs: make([]DocCheckpoint, len(docs))}
 		var writes []uploadWrite
 		for i, d := range docs {
 			rel := slug + "/" + files[i]
@@ -194,9 +187,6 @@ func (s *Store) restoreDocs(slug string, files []string, written []uploadWrite, 
 }
 
 func validateUploads(docs []DocUpload) ([]string, error) {
-	if len(docs) == 0 {
-		return nil, errors.New("no docs to checkpoint")
-	}
 	files := make([]string, len(docs))
 	seen := map[string]bool{}
 	for i, d := range docs {

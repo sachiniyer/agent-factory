@@ -431,9 +431,17 @@ type deadRemoteAgentServer struct {
 	// identity was restored from storage. There is still no agent-server client,
 	// but finishUserKill must be able to reap the sandbox itself after restart.
 	teardown func() error
+	// unbound marks a row that recorded a runtime on its host but has no client:
+	// its Alive answers ErrRemoteSandboxUnbound, never the absence sentinel.
+	unbound bool
 }
 
 var _ AgentServer = (*deadRemoteAgentServer)(nil)
+
+// ErrRemoteSandboxUnbound marks a clientless row that still records a runtime on
+// its host (#5571 W1.6). The workspace may be there with unpushed work, so this is
+// not absence evidence: restore must reattach or refuse, never replace.
+var ErrRemoteSandboxUnbound = errors.New("af has not reconnected to this session's sandbox since the daemon started")
 
 // ErrRemoteSandboxNotProvisioned marks the clientless AgentServer sentinel used
 // when af knows this session has no provisioned runtime to contact. It is
@@ -457,9 +465,15 @@ func (s *deadRemoteAgentServer) PreviewByID(string, bool) (PreviewSnapshot, erro
 }
 
 // Alive returns the typed not-provisioned error rather than an ordinary transport
-// error. Restore must re-provision an inert record after restart or a failed
-// recovery, while a real endpoint that merely cannot answer remains unknown.
-func (s *deadRemoteAgentServer) Alive() (bool, error) { return false, s.err() }
+// error. Restore may re-provision a record with no runtime to reattach, while a
+// real endpoint that merely cannot answer remains unknown, and so does a row whose
+// recorded runtime has not been reattached yet (unbound).
+func (s *deadRemoteAgentServer) Alive() (bool, error) {
+	if s.unbound {
+		return false, fmt.Errorf("%w (session %q)", ErrRemoteSandboxUnbound, s.title)
+	}
+	return false, s.err()
+}
 
 func (s *deadRemoteAgentServer) SendPrompt(string) error { return s.err() }
 

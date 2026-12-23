@@ -526,11 +526,16 @@ export async function suggestSessionName(token: string): Promise<string> {
 /** Creates a session and returns the daemon's authoritative projection of it (the
  *  resolved title + stable id). The created row also arrives via /v1/events. */
 export async function createSession(input: CreateSessionInput, token: string): Promise<SessionData> {
+  // validate_first: the daemon runs the create's host checks before anything is
+  // created, as it does for a remote af sessions create. An agent that is not
+  // installed is refused with the reason, and the form reopens to pick another
+  // (#6404).
   const body: Record<string, unknown> = {
     title_base: input.title,
     repo_path: input.repoPath,
     program: input.program,
     prompt: input.prompt,
+    validate_first: true,
   };
   // `backend` is sent ONLY when the user picked one. Sending "local" for an
   // unspecified choice would look equivalent and is not: an explicit backend wins

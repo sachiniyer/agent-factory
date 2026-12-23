@@ -1,11 +1,8 @@
 package daemon
 
 import (
-	"encoding/json"
 	"net/http"
 	"reflect"
-	"strings"
-	"time"
 )
 
 // The HTTP surface catalog (#1029 PR 5). httpRoutes is the SINGLE SOURCE OF
@@ -57,8 +54,9 @@ type HTTPRoute struct {
 	// config writes (GetConfig, SetConfigValue, UnsetConfigValue), host trust
 	// administration (ResetPushTrust), project registry mutations
 	// (RegisterProject, RebindProject, DeleteProject, SetProjectColor), the
-	// proposal surface, the mailbox (local only by contract), and the
-	// attach-coordination internals parked in internalHTTPRoutes.
+	// proposal surface beyond the five verbs an off-box session's working copy
+	// needs (#8654), and the attach-coordination internals parked in
+	// internalHTTPRoutes.
 	//
 	// THE CONTRACT is two conditions, not one:
 	//
@@ -539,18 +537,20 @@ var httpRoutes = []HTTPRoute{
 		handler:     func(cs *controlServer) http.HandlerFunc { return rpcHandler(cs.StartProposal) },
 	},
 	{
-		Method:      http.MethodPost,
-		Path:        "/v1/AttachProposal",
-		Description: "Attach the session to a proposal (or, with no slug, report its current one), open its Proposal tab, and return the rules. deliver_rules additionally delivers the rules to the agent as a prompt (reported in rules_delivery).",
-		requestType: reflect.TypeOf(AttachProposalRequest{}),
-		handler:     func(cs *controlServer) http.HandlerFunc { return rpcHandler(cs.AttachProposal) },
+		Method:         http.MethodPost,
+		sandboxAllowed: true,
+		Path:           "/v1/AttachProposal",
+		Description:    "Attach the session to a proposal (or, with no slug, report its current one), open its Proposal tab, and return the rules. deliver_rules additionally delivers the rules to the agent as a prompt (reported in rules_delivery). A sandbox credential must set working_copy, and gets no path or rules back.",
+		requestType:    reflect.TypeOf(AttachProposalRequest{}),
+		handler:        func(cs *controlServer) http.HandlerFunc { return rpcHandlerCtx(cs.attachProposalScoped) },
 	},
 	{
-		Method:      http.MethodPost,
-		Path:        "/v1/DetachProposal",
-		Description: "Remove the session's proposal attachment and cursor, and close its Proposal tab.",
-		requestType: reflect.TypeOf(DetachProposalRequest{}),
-		handler:     func(cs *controlServer) http.HandlerFunc { return rpcHandler(cs.DetachProposal) },
+		Method:         http.MethodPost,
+		sandboxAllowed: true,
+		Path:           "/v1/DetachProposal",
+		Description:    "Remove the session's proposal attachment and cursor, and close its Proposal tab.",
+		requestType:    reflect.TypeOf(DetachProposalRequest{}),
+		handler:        func(cs *controlServer) http.HandlerFunc { return rpcHandlerCtx(cs.detachProposalScoped) },
 	},
 	{
 		Method:      http.MethodPost,
@@ -567,11 +567,12 @@ var httpRoutes = []HTTPRoute{
 		handler:     func(cs *controlServer) http.HandlerFunc { return rpcHandler(cs.RemoveProposalDoc) },
 	},
 	{
-		Method:      http.MethodPost,
-		Path:        "/v1/ReadProposalDoc",
-		Description: "Read a proposal doc and the commit it is at, after committing its uncommitted edits as external.",
-		requestType: reflect.TypeOf(ReadProposalDocRequest{}),
-		handler:     func(cs *controlServer) http.HandlerFunc { return rpcHandler(cs.ReadProposalDoc) },
+		Method:         http.MethodPost,
+		sandboxAllowed: true,
+		Path:           "/v1/ReadProposalDoc",
+		Description:    "Read a proposal doc and the commit it is at, after committing its uncommitted edits as external.",
+		requestType:    reflect.TypeOf(ReadProposalDocRequest{}),
+		handler:        func(cs *controlServer) http.HandlerFunc { return rpcHandlerCtx(cs.readProposalDocScoped) },
 	},
 	{
 		Method:      http.MethodPost,
@@ -588,18 +589,20 @@ var httpRoutes = []HTTPRoute{
 		handler:     func(cs *controlServer) http.HandlerFunc { return rpcHandler(cs.WriteProposalDoc) },
 	},
 	{
-		Method:      http.MethodPost,
-		Path:        "/v1/PullProposalChanges",
-		Description: "Return the edits to the session's proposal that it has not seen, then move its cursor.",
-		requestType: reflect.TypeOf(PullProposalChangesRequest{}),
-		handler:     func(cs *controlServer) http.HandlerFunc { return rpcHandler(cs.PullProposalChanges) },
+		Method:         http.MethodPost,
+		sandboxAllowed: true,
+		Path:           "/v1/PullProposalChanges",
+		Description:    "Return the edits to the session's proposal that it has not seen, then move its cursor.",
+		requestType:    reflect.TypeOf(PullProposalChangesRequest{}),
+		handler:        func(cs *controlServer) http.HandlerFunc { return rpcHandlerCtx(cs.pullProposalChangesScoped) },
 	},
 	{
-		Method:      http.MethodPost,
-		Path:        "/v1/CheckpointProposal",
-		Description: "Commit the session's edits to its proposal as its own and move its cursor past them.",
-		requestType: reflect.TypeOf(CheckpointProposalRequest{}),
-		handler:     func(cs *controlServer) http.HandlerFunc { return rpcHandler(cs.CheckpointProposal) },
+		Method:         http.MethodPost,
+		sandboxAllowed: true,
+		Path:           "/v1/CheckpointProposal",
+		Description:    "Commit the session's edits to its proposal as its own and move its cursor past them. With working_copy, an off-box session's working copy is checkpointed instead: only the docs sent are committed, each merged with others' edits since its base commit, and one whose edits overlap comes back as a conflict and is not committed. A sandbox credential must set working_copy.",
+		requestType:    reflect.TypeOf(CheckpointProposalRequest{}),
+		handler:        func(cs *controlServer) http.HandlerFunc { return rpcHandlerCtx(cs.checkpointProposalScoped) },
 	},
 	// Agent mailbox (epic #8235 PR 2; design docs in the agent-mailbox
 	// proposal). Admitted to the sandbox scope in PR 7: a sandbox credential
@@ -909,90 +912,4 @@ func HTTPRoutes() []HTTPRoute {
 	out := make([]HTTPRoute, len(httpRoutes))
 	copy(out, httpRoutes)
 	return out
-}
-
-// maxRequestNestDepth bounds the recursive walk. Request payloads are shallow;
-// this only stops a self-referential type from looping.
-const maxRequestNestDepth = 3
-
-// jsonFieldPaths returns a request struct's JSON field paths in declaration
-// order, descending into struct-typed fields and joining with ".".
-//
-// Slices and maps are NOT descended: their element shape is a separate question
-// from "what keys does this body take", and rendering `tasks[].id` in a
-// reference that has no array syntax elsewhere would invent notation. Pointers
-// are followed, since a *T body field is the same object shape as T.
-func jsonFieldPaths(t reflect.Type, depth int) []string {
-	for t != nil && t.Kind() == reflect.Pointer {
-		t = t.Elem()
-	}
-	if t == nil || t.Kind() != reflect.Struct || depth > maxRequestNestDepth {
-		return nil
-	}
-	var paths []string
-	for i := 0; i < t.NumField(); i++ {
-		f := t.Field(i)
-		if f.PkgPath != "" { // unexported
-			continue
-		}
-		name := strings.Split(f.Tag.Get("json"), ",")[0]
-		if name == "-" {
-			continue
-		}
-		if name == "" {
-			name = f.Name
-		}
-		paths = append(paths, name)
-
-		ft := f.Type
-		for ft.Kind() == reflect.Pointer {
-			ft = ft.Elem()
-		}
-		if ft.Kind() != reflect.Struct || isOpaqueJSONStruct(ft) {
-			continue
-		}
-		for _, nested := range jsonFieldPaths(ft, depth+1) {
-			paths = append(paths, name+"."+nested)
-		}
-	}
-	return paths
-}
-
-// isOpaqueJSONStruct reports structs that marshal as a single value despite being
-// structs, so their internals are not keys a caller sets. time.Time is the one
-// that matters here; anything implementing json.Marshaler is treated the same,
-// because whatever it emits is not its field layout.
-func isOpaqueJSONStruct(t reflect.Type) bool {
-	if t == reflect.TypeOf(time.Time{}) {
-		return true
-	}
-	marshaler := reflect.TypeOf((*json.Marshaler)(nil)).Elem()
-	return t.Implements(marshaler) || reflect.PointerTo(t).Implements(marshaler)
-}
-
-// jsonFields returns the JSON body field names of an RPC request struct in
-// declaration order, deriving the catalog's request_fields straight from the
-// wire structs so they can never drift from what the server decodes. Unexported
-// fields (net/rpc's gob and encoding/json both skip them) and json:"-" fields
-// are omitted.
-func jsonFields(t reflect.Type) []string {
-	if t == nil {
-		return nil
-	}
-	var fields []string
-	for i := 0; i < t.NumField(); i++ {
-		f := t.Field(i)
-		if f.PkgPath != "" { // unexported
-			continue
-		}
-		name := strings.Split(f.Tag.Get("json"), ",")[0]
-		if name == "-" {
-			continue
-		}
-		if name == "" {
-			name = f.Name
-		}
-		fields = append(fields, name)
-	}
-	return fields
 }

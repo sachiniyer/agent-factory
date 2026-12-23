@@ -18,17 +18,19 @@
 // to this file — the property web/src/programs.test.ts pins. A label map would look
 // harmless and would silently render a new agent as blank.
 //
-// Note what is deliberately absent: availability. backends.ts carries a tri-state
-// status because a backend's preconditions are repo-config facts the daemon can
-// check. Whether an agent binary is installed is a fact about the machine the agent
-// will run on, which for a docker or ssh backend is not the daemon's machine — so
-// the daemon does not claim it and this module has nothing to render (see
-// daemon/programs.go). Programs are therefore a plain list, never blocked.
+// Availability is a mark, never a block, in the new-session form only (#6427). Whether an agent binary is
+// installed is a fact about the machine the agent will run on, so the daemon
+// reports `not_found` only for a repo whose sessions run on its own host (see
+// daemon/programs.go). The picker labels such a program and still offers it: a
+// backend picked below, or a PATH the check cannot see, may run it anyway, and
+// the create itself gives the full answer.
 
 /** One agent as the daemon reports it (daemon.ProgramOption). */
 export interface ProgramOption {
   /** The wire value sent back as CreateSession's / AddTask's `program`. */
   name: string;
+  /** The daemon found no executable for it on its host (#6427). */
+  not_found?: boolean;
 }
 
 /** The daemon's agent catalog (daemon.ListProgramsResponse). */
@@ -46,6 +48,16 @@ export interface ProgramCatalog {
  *  same defaulting the CLI gets by leaving `--program` off. Any non-empty sentinel
  *  here would eventually be sent as a literal program name. */
 export const PROGRAM_REPO_DEFAULT = "";
+
+/** Whether the daemon found no executable for `name` on its host (#6427). */
+function notFound(catalog: ProgramCatalog | null, name: string): boolean {
+  return catalog?.programs.some((p) => p.name === name && p.not_found === true) ?? false;
+}
+
+/** A program's label: its name, marked when the daemon found it missing. */
+function programLabel(catalog: ProgramCatalog | null, name: string): string {
+  return notFound(catalog, name) ? `${name} (not on PATH)` : name;
+}
 
 /** An agent choice, ready to render as an <option>. */
 export interface ProgramChoice {
@@ -73,19 +85,24 @@ export interface ProgramChoice {
  * unrecognized selection: the daemon is the authority on what it accepts, and a
  * client that vetoed a value it merely does not recognize would be the hardcoded-enum
  * bug wearing a different hat.
+ *
+ * `marked` labels the programs the daemon found missing. Only the new-session form
+ * sets it: the marks describe an interactive create in this repo, and a task or a
+ * handoff can run somewhere else.
  */
-export function programChoices(catalog: ProgramCatalog | null, keep = ""): ProgramChoice[] {
+export function programChoices(catalog: ProgramCatalog | null, keep = "", marked = false): ProgramChoice[] {
+  const marks = marked ? catalog : null;
   const choices: ProgramChoice[] = [
     {
       value: PROGRAM_REPO_DEFAULT,
       // "Repo default" with no parenthetical when the daemon reports no default —
       // naming an agent there would be inventing one.
-      label: catalog === null || catalog.default === "" ? "Repo default" : `Repo default (${catalog.default})`,
+      label: catalog === null || catalog.default === "" ? "Repo default" : `Repo default (${catalog.default}${notFound(marks, catalog.default) ? " · not on PATH" : ""})`,
     },
   ];
 
   for (const opt of catalog?.programs ?? []) {
-    choices.push({ value: opt.name, label: opt.name });
+    choices.push({ value: opt.name, label: programLabel(marks, opt.name) });
   }
 
   const extra = keep.trim();
