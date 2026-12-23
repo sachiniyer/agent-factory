@@ -115,6 +115,8 @@ func TestKillNeedsOperator_ExplicitKillRetriesOnce(t *testing.T) {
 	// one-more-attempt schedule.
 	_, err := manager.KillSession(KillSessionRequest{Title: "retry-me", RepoID: repoID})
 	require.Error(t, err)
+	assert.Contains(t, err.Error(), "af sessions kill --forget-record retry-me",
+		"the refusal names the same way out as the row and `af doctor` (#8265)")
 	manager.mu.Lock()
 	cleared := manager.killRetries[daemonInstanceKey(repoID, "retry-me")]
 	manager.mu.Unlock()

@@ -2,11 +2,16 @@ package doctor
 
 import (
 	"fmt"
+	"sort"
 	"strings"
 
 	"github.com/sachiniyer/agent-factory/daemon"
 	"github.com/sachiniyer/agent-factory/session"
 )
+
+// killNeedsOperatorShown is how many marked sessions get a row of their own;
+// the rest are counted in one summary row.
+const killNeedsOperatorShown = 5
 
 // checkKillNeedsOperator surfaces sessions whose interrupted kill hit a refusal
 // that cannot complete without operator action (#8265): the occupant at the
@@ -47,11 +52,21 @@ func checkKillNeedsOperator(ctx *scanContext, report *Report, health daemon.Heal
 		report.markIncomplete("kill needs operator")
 		return
 	}
+	var marked []session.InstanceData
 	for _, inst := range instances {
-		mark := inst.KillNeedsOperator
-		if mark == nil {
-			continue
+		if inst.KillNeedsOperator != nil {
+			marked = append(marked, inst)
 		}
+	}
+	// Oldest mark first, so a rerun names the same few.
+	sort.SliceStable(marked, func(a, b int) bool {
+		return marked[a].KillNeedsOperator.At.Before(marked[b].KillNeedsOperator.At)
+	})
+	for i, inst := range marked {
+		if i == killNeedsOperatorShown {
+			break
+		}
+		mark := inst.KillNeedsOperator
 		path := mark.Path
 		if path == "" {
 			path = sessionDisplayPath(inst)
@@ -65,5 +80,16 @@ func checkKillNeedsOperator(ctx *scanContext, report *Report, health daemon.Heal
 		fmt.Fprintf(&detail, "; refusal: %s", mark.Refusal)
 		report.Warn(sectionDaemon, "kill needs operator", detail.String(),
 			session.KillForgetRemedy(inst), false)
+	}
+	// A real install can carry more than a hundred (#8265): name the first few
+	// above, then one row with the total and the way to list the rest.
+	if len(marked) > killNeedsOperatorShown {
+		report.Warn(sectionDaemon, "kill needs operator",
+			fmt.Sprintf("%d sessions need operator action; the oldest %d are listed above and %d more are not shown",
+				len(marked), killNeedsOperatorShown, len(marked)-killNeedsOperatorShown),
+			"list every one with `af sessions list --all | jq -r '.[] | select(.kill_needs_operator) | .title'`. "+
+				"Each takes the remedy shown above, `af sessions kill --forget-record <title>` (with `--repo` when the title is not in the current project): "+
+				"it drops only af's record and deletes, moves and deregisters nothing — the workspace, its branch and its git registration stay for you to inspect and remove by hand",
+			false)
 	}
 }

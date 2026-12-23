@@ -309,10 +309,11 @@ func (m *Manager) killSessionRequestedBy(req KillSessionRequest, requester strin
 		teardownErr = m.retryKillAfterWake(repoID, instance, stage, teardownErr)
 		restoreCheckpoint()
 		if session.TeardownStateUnknown(teardownErr) {
-			if _, perr := m.recordKillFailure(repoID, instance, teardownErr); perr != nil {
+			pending, perr := m.recordKillFailure(repoID, instance, teardownErr)
+			if perr != nil {
 				m.warn().Printf("session %q: could not persist the state of its pending kill (the daemon's next attempt writes it again): %v", req.Title, perr)
 			}
-			return resolved, m.retainedKillTeardownError(req.Title, teardownErr)
+			return resolved, m.retainedKillTeardownError(req.Title, teardownErr, pending)
 		}
 		// Checkpoint the settled live teardown BEFORE either fallible tail step.
 		// CleanupClaimedRepoGone consumes its in-memory recovery record after the
@@ -416,7 +417,11 @@ func (m *Manager) killSessionRequestedBy(req KillSessionRequest, requester strin
 					teardownErr = errors.Join(teardownErr, fmt.Errorf("persist the needs-operator mark: %w", persistErr))
 				}
 				m.warn().Printf("kill of session %q could not complete its ghost teardown; the record is kept and marked needs-operator — run the kill again once the cause clears: %v", req.Title, teardownErr)
-				return resolved, &mutationCommittedError{err: fmt.Errorf("kill of session %q could not finish tearing it down safely, so its workspace was left intact and its record kept; it is marked needs-operator — inspect the refusal, then kill the session again once af can prove it: %w", req.Title, teardownErr)}
+				wayOut := ""
+				if verdict, _, _ := session.ForgetKillVerdictData(data); verdict == session.ForgetKillEligible {
+					wayOut = ". To end it, " + session.KillForgetRemedy(*data)
+				}
+				return resolved, &mutationCommittedError{err: fmt.Errorf("kill of session %q could not finish tearing it down safely, so its workspace was left intact and its record kept; it is marked needs-operator — inspect the refusal, then kill the session again once af can prove it: %w%s", req.Title, teardownErr, wayOut)}
 			}
 			if data.KillNeedsOperator != nil {
 				data.KillNeedsOperator = nil
