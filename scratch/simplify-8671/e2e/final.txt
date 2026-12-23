@@ -1,0 +1,37 @@
+######## final-357
+delivery=sent-unverified
+rc=0
+   Yes, I trust this repository
+  ⎿  Not logged in · Please run /login
+ Trust this repository?
+dead=0 status= cmd=sh
+trust: /tmp/afe.rQYO/repo True 
+leftover non-daemon: 0
+######## final-357-here
+delivery=sent-unverified
+rc=0
+   Yes, I trust this folder
+  Yes, I trust this folder
+  ⎿  Not logged in · Please run /login
+ Trust this folder?
+dead=0 status= cmd=sh
+trust: /tmp/afe.HJ4t/repo True 
+leftover non-daemon: 0
+######## final-341
+delivery=sent-unverified
+rc=0
+   Yes, I trust this folder and its repository
+  ⎿  Not logged in · Please run /login
+ Accessing workspace:
+dead=0 status= cmd=sh
+trust: /tmp/afe.5sK0/repo True 
+leftover non-daemon: 0
+######## final-341-here
+delivery=sent-unverified
+rc=0
+   Yes, I trust this folder
+  ⎿  Not logged in · Please run /login
+ Accessing workspace:
+dead=0 status= cmd=sh
+trust: /tmp/afe.2XU6/repo True 
+leftover non-daemon: 0

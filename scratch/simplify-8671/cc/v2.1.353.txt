@@ -1,0 +1,40 @@
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ Trust this folder?
+
+ │ /tmp/claude-0/-root--af-sessions-simplify-8671-4G0Obl-workspace-simplify-8671/13320412-c526-4ef7-ac5a-7d1b7c5dc84e/s
+ │ cratchpad/cc/repo.CBmz
+
+ Files here can run code without asking. Learn more: https://code.claude.com/docs/en/permissions
+
+ ❯ No, exit
+   Yes, I trust this folder
+
+ enter to confirm · esc to cancel
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
