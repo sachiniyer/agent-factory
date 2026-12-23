@@ -298,7 +298,10 @@ not list. They fall into three groups:
   `POST /v1/HandoffSessionV2` (the version-bound account-aware handoff transport),
   `POST /v1/WorkspaceFacts` (reads a session's workspace for kill
   confirmations: the off-box TUI's remote measurement of what a kill destroys,
-  and the web client's local kept-branch lookup), and `POST /v1/GitCredential`
+  and the web client's local kept-branch lookup), `POST /v1/FollowClaudeConversation`
+  (the report af's Claude `SessionStart` hook sends when a Claude session's agent
+  tab starts or moves to a conversation; a sandbox credential reports only for its
+  own session), and `POST /v1/GitCredential`
   (the push credential a sandbox session's own git credential helper asks for).
   `GitCredential` answers only a sandbox
   session's own callback credential, only on the dedicated sandbox callback

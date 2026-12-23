@@ -99,53 +99,9 @@ func TakeSnapshot(ctx context.Context, worktree, branch, sessionKey, dir string)
 	if err := refuseDirtySubmodules(ctx, worktree); err != nil {
 		return nil, err
 	}
-	gitDir, err := git(ctx, worktree, nil, "rev-parse", "--git-dir")
+	tree, err := workingTree(ctx, worktree)
 	if err != nil {
 		return nil, err
-	}
-	if !filepath.IsAbs(gitDir) {
-		gitDir = filepath.Join(worktree, gitDir)
-	}
-	tmpIdx, err := os.CreateTemp(gitDir, "af-move-index-*")
-	if err != nil {
-		return nil, fmt.Errorf("move snapshot: cannot create temporary index: %w", err)
-	}
-	tmpIdx.Close()
-	defer os.Remove(tmpIdx.Name())
-	// An empty file is not a valid index; start from the real one so unchanged
-	// paths are not re-hashed, then fold the whole working tree in.
-	realIdx, err := git(ctx, worktree, nil, "rev-parse", "--path-format=absolute", "--git-path", "index")
-	if err != nil {
-		return nil, err
-	}
-	if data, rerr := os.ReadFile(realIdx); rerr == nil {
-		if werr := os.WriteFile(tmpIdx.Name(), data, 0o600); werr != nil {
-			return nil, werr
-		}
-	} else if rerr := os.Remove(tmpIdx.Name()); rerr != nil {
-		return nil, rerr
-	}
-	env := []string{"GIT_INDEX_FILE=" + tmpIdx.Name()}
-	realGitlinks, err := gitlinks(ctx, worktree, nil)
-	if err != nil {
-		return nil, err
-	}
-	// Flags that hide a modified file from `git add -A` live in the copied index.
-	if err := clearHidingFlags(ctx, worktree, env); err != nil {
-		return nil, err
-	}
-	if _, err := git(ctx, worktree, env, "add", "-A"); err != nil {
-		return nil, fmt.Errorf("move snapshot: staging the working tree failed: %w", err)
-	}
-	if err := refuseEmbeddedRepos(ctx, worktree, env, realGitlinks); err != nil {
-		return nil, err
-	}
-	if err := verifyStaged(ctx, worktree, env); err != nil {
-		return nil, err
-	}
-	tree, err := git(ctx, worktree, env, "write-tree")
-	if err != nil {
-		return nil, fmt.Errorf("move snapshot: writing the tree failed: %w", err)
 	}
 	headTree, err := git(ctx, worktree, nil, "rev-parse", head+"^{tree}")
 	if err != nil {
@@ -186,6 +142,63 @@ func TakeSnapshot(ctx context.Context, worktree, branch, sessionKey, dir string)
 		return nil, fmt.Errorf("move snapshot: bundling failed: %w", err)
 	}
 	return &Snapshot{Branch: branch, Head: head, Tree: tree, Commit: commit, Dirty: commit != head, Ref: ref, BundlePath: f.Name()}, nil
+}
+
+// workingTree hashes the worktree's whole working tree — tracked, uncommitted
+// and untracked, ignored files excluded — through a throwaway index, leaving the
+// real index and the worktree untouched. It is the snapshot's tree, and the
+// source recheck's (sourceUnchanged), so the two can never disagree on what
+// "unchanged" means.
+func workingTree(ctx context.Context, worktree string) (string, error) {
+	gitDir, err := git(ctx, worktree, nil, "rev-parse", "--git-dir")
+	if err != nil {
+		return "", err
+	}
+	if !filepath.IsAbs(gitDir) {
+		gitDir = filepath.Join(worktree, gitDir)
+	}
+	tmpIdx, err := os.CreateTemp(gitDir, "af-move-index-*")
+	if err != nil {
+		return "", fmt.Errorf("move snapshot: cannot create temporary index: %w", err)
+	}
+	tmpIdx.Close()
+	defer os.Remove(tmpIdx.Name())
+	// An empty file is not a valid index; start from the real one so unchanged
+	// paths are not re-hashed, then fold the whole working tree in.
+	realIdx, err := git(ctx, worktree, nil, "rev-parse", "--path-format=absolute", "--git-path", "index")
+	if err != nil {
+		return "", err
+	}
+	if data, rerr := os.ReadFile(realIdx); rerr == nil {
+		if werr := os.WriteFile(tmpIdx.Name(), data, 0o600); werr != nil {
+			return "", werr
+		}
+	} else if rerr := os.Remove(tmpIdx.Name()); rerr != nil {
+		return "", rerr
+	}
+	env := []string{"GIT_INDEX_FILE=" + tmpIdx.Name()}
+	realGitlinks, err := gitlinks(ctx, worktree, nil)
+	if err != nil {
+		return "", err
+	}
+	// Flags that hide a modified file from `git add -A` live in the copied index.
+	if err := clearHidingFlags(ctx, worktree, env); err != nil {
+		return "", err
+	}
+	if _, err := git(ctx, worktree, env, "add", "-A"); err != nil {
+		return "", fmt.Errorf("move snapshot: staging the working tree failed: %w", err)
+	}
+	if err := refuseEmbeddedRepos(ctx, worktree, env, realGitlinks); err != nil {
+		return "", err
+	}
+	if err := verifyStaged(ctx, worktree, env); err != nil {
+		return "", err
+	}
+	tree, err := git(ctx, worktree, env, "write-tree")
+	if err != nil {
+		return "", fmt.Errorf("move snapshot: writing the tree failed: %w", err)
+	}
+	return tree, nil
 }
 
 func git(ctx context.Context, dir string, env []string, args ...string) (string, error) {
@@ -280,9 +293,6 @@ func refuseShallow(ctx context.Context, worktree string) error {
 	}
 	return nil
 }
-
-// CheckShallow is refuseShallow for callers outside a snapshot (the dry run).
-func CheckShallow(ctx context.Context, worktree string) error { return refuseShallow(ctx, worktree) }
 
 // clearHidingFlags clears assume-unchanged and skip-worktree on every index
 // entry whose file exists on disk, in the temporary index only. Those flags make

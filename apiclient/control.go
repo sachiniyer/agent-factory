@@ -725,3 +725,10 @@ func (c *Client) ListProjectsContext(ctx context.Context) ([]config.Project, err
 	}
 	return resp.Projects, nil
 }
+
+// FollowClaudeConversation sends af's Claude SessionStart hook report (#8670).
+func (c *Client) FollowClaudeConversation(req daemon.FollowClaudeConversationRequest) (daemon.FollowClaudeConversationResponse, error) {
+	var resp daemon.FollowClaudeConversationResponse
+	err := c.call("FollowClaudeConversation", req, &resp)
+	return resp, err
+}

@@ -148,8 +148,9 @@ var verbTargetClass = map[string]string{
 	"af hook-guard-tmux": classLocal,
 	// W7.8: run on the SANDBOX host by git and the gh shim; each dials its own
 	// session's callback socket, never a --daemon-url target.
-	"af internal git-credential": classLocal,
-	"af internal gh-shim":        classLocal,
+	"af internal git-credential":       classLocal,
+	"af internal gh-shim":              classLocal,
+	"af internal claude-session-start": classLocal,
 }
 
 func collectLeaves(c *cobra.Command, out *[]string) {

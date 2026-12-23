@@ -186,6 +186,12 @@ func SessionGenerationMarker(cmdExec cmd.Executor, sanitizedName string) (genera
 	return sessionEnvMarker(cmdExec, sanitizedName, EnvMarkerGeneration, "")
 }
 
+// GenerationMarker is SessionGenerationMarker for this session: the
+// AF_SESSION_GEN its tmux session was launched with.
+func (t *TmuxSession) GenerationMarker() (generation string, present bool, err error) {
+	return sessionEnvMarker(t.cmdExec, t.sanitizedName, EnvMarkerGeneration, "")
+}
+
 // SessionEnvVar reads a named variable from a tmux session's environment with
 // the same three-valued contract as SessionHomeMarker: (value, true, nil) when
 // tmux answered and the session carries the variable, ("", false, nil) when tmux
