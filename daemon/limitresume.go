@@ -367,7 +367,7 @@ func (m *Manager) resumeLimitedSession(
 	// never a hot re-limit loop.
 	ordinaryAttempt := ordinarySchedulable && !now.Before(ordinaryDue)
 	attempts, wait := m.limitResumeAttempted(
-		st, now, hadReset || accountSwap != nil, retryInterval, ordinaryDue, ordinaryAttempt)
+		st, now, hadReset, retryInterval, ordinaryDue, ordinaryAttempt)
 
 	outcome, _, resumeErr := m.resumeFromLimitLockedWithAccount(repoID, key, inst, inst.Title, accountSwap)
 	if accountSwap != nil && accountSwap.fellBack && !hadReset && retryInterval > 0 {

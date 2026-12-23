@@ -44,6 +44,46 @@ func parkManualHandoffOnIncomingLimit(
 	return m, repo, inst, b, advance
 }
 
+// parkManualHandoffOnResetlessIncomingLimit is the reset-less-banner twin of
+// parkManualHandoffOnIncomingLimit: the replacement runtime's readiness wait
+// hits a usage-limit banner with NO parseable reset time, so every park — the
+// initial handoff's and every committedSwapAccountWall refusal's — carries a
+// zero reset. This is the fixture shape the cadence bug hides behind: a
+// committed swap parked at a wall whose banner parsed no reset, with
+// limit_retry_interval configured.
+func parkManualHandoffOnResetlessIncomingLimit(
+	t *testing.T, retryInterval string,
+) (*Manager, string, *session.Instance, *accountReadinessBackend, func(time.Duration)) {
+	t.Helper()
+	t.Cleanup(task.SetTrustPromptTimingForTest(time.Millisecond))
+	advance := withFrozenClock(t)
+	m, repo, inst, base := newAutoResumeManager(t, retryInterval, true, "continue", nowFunc().Add(time.Hour))
+	configureLimitAccountCandidate(t, m, "personal")
+	inst.ClearLimitReached()
+	b := &accountReadinessBackend{
+		limitResumeBackend: base,
+		previewed:          make(chan struct{}),
+		release:            make(chan struct{}),
+		limited:            true,
+		banner:             "Claude usage limit reached. Try again later.",
+	}
+	close(b.release)
+	inst.SetBackend(b)
+
+	resp, err := m.HandoffSession(HandoffSessionRequest{Title: inst.Title, RepoID: repo, Account: "personal"})
+	require.Error(t, err)
+	require.True(t, isMutationCommitted(err))
+	require.Equal(t, "personal", resp.ToAccount)
+	require.True(t, inst.LimitReached())
+	limitedAccount, limited := inst.LimitAccount()
+	require.True(t, limited)
+	require.Equal(t, "personal", limitedAccount)
+	_, hasReset := inst.LimitResetAt()
+	require.False(t, hasReset, "the reset-less banner must leave a zero reset time")
+	m.cfg.LimitAutoResume = false
+	return m, repo, inst, b, advance
+}
+
 func TestResumeLimitedSessions_ParkedManualIncomingResetWaits(t *testing.T) {
 	m, repo, inst, backend, _ := parkManualHandoffOnIncomingLimit(t, time.Hour)
 	stateKey := stableSessionKey(repo, inst)
@@ -88,4 +128,52 @@ func TestResumeFromLimit_ParkedManualIncomingResetAllowsExplicitRetry(t *testing
 	require.Len(t, prompts, 1)
 	_, _, pending := inst.PendingAccountSwap()
 	require.False(t, pending)
+}
+
+// TestResumeLimitedSessions_CommittedSwapResetlessWallKeepsConfiguredCadence is
+// the committed-swap twin of FixedRetryFallbackKeepsConfiguredCadence for a wall
+// whose banner carried no parseable reset time. A committed account swap parked
+// at a zero-reset wall with limit_retry_interval configured must repeat on the
+// fixed interval — not the exponential backoff ladder (10s doubling to a 5m
+// cap). Before the fix the attempt recorder was told a reset existed whenever
+// any swap candidate was present (hadReset || accountSwap != nil), and the only
+// correction back to the fixed interval was gated on fellBack, which committed
+// swaps can never set (fallBackFromUncommittedAccountSwap hard-returns on
+// alreadySet). The first candidate attempt still fires immediately (due = now),
+// preserving PendingSwapWithoutResetRetriesImmediately.
+func TestResumeLimitedSessions_CommittedSwapResetlessWallKeepsConfiguredCadence(t *testing.T) {
+	m, repo, inst, backend, advance := parkManualHandoffOnResetlessIncomingLimit(t, "30m")
+	base := nowFunc()
+	stateKey := stableSessionKey(repo, inst)
+
+	// The first scheduler pass fires the committed swap's delivery obligation
+	// immediately (due = now for a committed swap at a no-reset wall).
+	_, beforeRespawns, beforePrompts := backend.snapshot()
+	m.ResumeLimitedSessions()
+	require.Equal(t, 1, m.limitResumeStates[stateKey].attempts,
+		"the first committed-swap attempt must fire immediately")
+	_, afterRespawns, afterPrompts := backend.snapshot()
+	require.Equal(t, beforeRespawns, afterRespawns, "the wall refusal must not respawn")
+	require.Equal(t, beforePrompts, afterPrompts, "the wall refusal must not deliver a prompt")
+
+	// With the bug the next attempt would fire on exponential backoff (10s).
+	// With the fix it waits for the configured fixed interval (30m).
+	advance(10 * time.Second)
+	m.ResumeLimitedSessions()
+	require.Equal(t, 1, m.limitResumeStates[stateKey].attempts,
+		"a committed swap at a no-reset wall must not retry on exponential backoff; the configured fixed interval governs")
+
+	// The configured fixed interval (30m) is when the next attempt fires.
+	advance(30*time.Minute - 10*time.Second)
+	m.ResumeLimitedSessions()
+	require.Equal(t, 2, m.limitResumeStates[stateKey].attempts,
+		"the committed swap must retry on the configured fixed interval, not exponential backoff")
+
+	// The next retry is another fixed interval later, not another backoff step.
+	m.mu.Lock()
+	nextAttempt := m.limitResumeStates[stateKey].nextAttempt
+	m.mu.Unlock()
+	want := base.Add(60 * time.Minute)
+	require.True(t, nextAttempt.Equal(want),
+		"next retry after fixed-interval attempt = %v, want configured cadence at %v", nextAttempt, want)
 }
