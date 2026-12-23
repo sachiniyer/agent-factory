@@ -7986,6 +7986,17 @@ var Menu = [
   ["path", { d: "M4 19h16" }]
 ];
 
+// node_modules/lucide/dist/esm/icons/message-square-check.mjs
+var MessageSquareCheck = [
+  [
+    "path",
+    {
+      d: "M22 17a2 2 0 0 1-2 2H6.828a2 2 0 0 0-1.414.586l-2.202 2.202A.7.7 0 0 1 2 21.286V5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2z"
+    }
+  ],
+  ["path", { d: "m9 11 2 2 4-4" }]
+];
+
 // node_modules/lucide/dist/esm/icons/mic.mjs
 var Mic = [
   ["path", { d: "M12 19v3" }],
@@ -8117,6 +8128,7 @@ var ICONS = {
   "git-branch": GitBranch,
   link: Link,
   menu: Menu,
+  "message-check": MessageSquareCheck,
   mic: Mic,
   "octagon-x": OctagonX,
   panels: PanelsTopLeft,
@@ -8731,6 +8743,19 @@ function terminalChrome(opts) {
   menu.panel.append(placement, tabUnavailable, copy, handoff, proposal, deliver, actions2, closePane);
   const attention = attentionChip(opts.clearAttention);
   const voice = voiceButton("af-ghost af-term-action af-term-voice", () => opts.voiceTarget?.() ?? null);
+  const answered = actionsDisclosure(answeredLabel(0));
+  answered.trigger.className = "af-ghost af-term-action af-term-answered";
+  answered.trigger.replaceChildren(icon("message-check"));
+  answered.el.className += " af-term-answered-wrap";
+  answered.panel.className += " af-answered-menu";
+  answered.el.hidden = true;
+  const answeredEscape = (event) => {
+    if (event.key !== "Escape" || answered.panel.hidden) return;
+    event.preventDefault();
+    event.stopPropagation();
+    answered.close();
+  };
+  document.addEventListener("keydown", answeredEscape, true);
   const head = h("div", { class: "af-term-head" }, titleBox, tabs, newTabs, attention.el, fontDecrease, fontIncrease, retry, menu.el);
   return {
     head,
@@ -8739,6 +8764,8 @@ function terminalChrome(opts) {
     tabs,
     attention,
     voice: voice.button,
+    answered,
+    answeredEscape,
     retry,
     deliver,
     handoff,
@@ -8755,8 +8782,14 @@ function terminalChrome(opts) {
       voice.dispose();
       voice.button.parentNode?.removeChild(voice.button);
       menu.dispose();
+      answered.dispose();
+      answered.el.parentNode?.removeChild(answered.el);
+      document.removeEventListener("keydown", answeredEscape, true);
     }
   };
+}
+function answeredLabel(total) {
+  return `Answered questions (${total})`;
 }
 function attentionChip(onDismiss) {
   const label = h("span", { class: "af-term-attention-label" }, "Attention");
@@ -20298,41 +20331,57 @@ var QuestionSlot = class {
   }
   el = document.createElement("div");
   panel = null;
-  loading = false;
+  module = null;
   latest = [];
-  history = null;
   anchor = null;
   mountBefore(anchor) {
     this.anchor = anchor;
     this.place();
   }
-  update(entries, history2 = null) {
+  /** Shows the selected session's open questions; none keeps the panel out of
+   *  the DOM. */
+  update(entries) {
     this.latest = entries;
-    this.history = history2 && history2.total > 0 ? history2 : null;
     if (this.panel) {
-      this.panel.update(entries, this.history);
+      this.panel.update(entries);
       return this.place();
     }
     this.el.hidden = true;
     this.place();
-    if (!this.showing() || this.loading) return;
-    this.loading = true;
-    void this.load().then(
-      (m) => {
-        this.panel = new m.QuestionPanel(this.el, this.actions);
-        this.panel.update(this.latest, this.history);
-        this.place();
-      },
-      () => {
-      }
-    ).finally(() => this.loading = false);
+    if (entries.length === 0) return;
+    void this.chunk().then((m) => {
+      if (this.panel) return;
+      this.panel = new m.QuestionPanel(this.el, this.actions);
+      this.panel.update(this.latest);
+      this.place();
+    }, () => {
+    });
   }
-  showing() {
-    return this.latest.length > 0 || this.history !== null;
+  /** Fills `into` — the open "Answered questions (N)" list — with `history`,
+   *  loading the cards chunk first if this page has not needed it yet. */
+  fillHistory(into, history2) {
+    return this.chunk().then(
+      (m) => into.replaceChildren(...m.answeredList(history2)),
+      () => {
+        const note = document.createElement("p");
+        note.className = "af-answered-error";
+        note.textContent = "Could not load the answers. Close and open this list to try again.";
+        into.replaceChildren(note);
+      }
+    );
+  }
+  /** One load serves every caller meanwhile; a failed load is retried by the
+   *  next caller. */
+  chunk() {
+    if (!this.module) {
+      this.module = this.load();
+      this.module.catch(() => this.module = null);
+    }
+    return this.module;
   }
   place() {
     const parent = this.anchor?.parentNode;
-    if (!this.anchor || !parent || this.el.hidden || !this.showing()) {
+    if (!this.anchor || !parent || this.el.hidden || this.latest.length === 0) {
       this.el.remove();
       return;
     }
@@ -20984,6 +21033,13 @@ var AppShell = class {
   questionPanel = new QuestionSlot({
     answer: (entry, input) => this.actions.answerQuestion?.(entry, input) ?? Promise.resolve("This client cannot answer questions.")
   });
+  // The selected session's answered history behind the top bar's button
+  // (#8793), and the signature of what its open list last showed.
+  answeredHistory = null;
+  answeredSig = "";
+  // The selected session's open question ids at the last patch, null until
+  // its first patch: a question not among them is one that just arrived.
+  openQuestionIds = null;
   retryBtn = null;
   retryKind = null;
   // The "Mark delivered" button and whether it is currently shown (#4429). Same
@@ -21986,6 +22042,7 @@ var AppShell = class {
     const head = chrome.head;
     head.insertBefore(this.connNotice, chrome.attention.el);
     this.header.insertBefore(chrome.voice, this.appControls.el);
+    this.mountAnswered(chrome);
     const warningText = sessionWarningText(selected);
     const archiveWarning = h("div", { class: "af-archive-warning", role: "status" }, warningText);
     archiveWarning.hidden = warningText === "";
@@ -22010,11 +22067,64 @@ var AppShell = class {
       [this.connNotice, this.header],
       [chrome.attention.el, this.header],
       [chrome.voice, this.header],
+      [chrome.answered.el, this.header],
       [chrome.retry, this.appControls.panel],
       [chrome.menu.panel, this.appControls.panel]
     ]);
     this.renderTabBar(state);
     this.patchMainHead(state);
+  }
+  /** Mounts the answered-questions button right after voice input, in both
+   *  compositions (#8793). The disclosure's own click handler has toggled the
+   *  list by the time this one runs; an opened list is filled then, never
+   *  before. */
+  mountAnswered(chrome) {
+    this.header.insertBefore(chrome.answered.el, this.appControls.el);
+    this.answeredSig = "";
+    this.openQuestionIds = null;
+    chrome.answered.trigger.addEventListener("click", () => {
+      if (!chrome.answered.panel.hidden) this.fillAnswered();
+    });
+  }
+  /** Closes the answered list when an open question arrives that was not open
+   *  at the last patch (#8793 review): an agent is waiting on it, and on a
+   *  phone the open list covers its card completely. Only on that arrival —
+   *  the list can still be opened while a question is pending. */
+  noteOpenQuestions(ids) {
+    const before = this.openQuestionIds;
+    this.openQuestionIds = new Set(ids);
+    if (before === null || ids.every((id) => before.has(id))) return;
+    const menu = this.terminalChrome?.answered;
+    if (menu && !menu.panel.hidden) menu.close();
+  }
+  /** Shows the answered-questions button exactly while the selected session
+   *  has history, keeps its label current, and refreshes its list while open
+   *  when the history changed (#8793). It never opens the list itself. */
+  patchAnswered(history2) {
+    this.answeredHistory = history2;
+    const menu = this.terminalChrome?.answered;
+    if (!menu) return;
+    menu.el.hidden = history2 === null;
+    if (history2 === null) {
+      menu.close();
+      menu.panel.replaceChildren();
+      this.answeredSig = "";
+      return;
+    }
+    const label = answeredLabel(history2.total);
+    if (menu.trigger.title !== label) {
+      menu.trigger.title = label;
+      menu.trigger.setAttribute("aria-label", label);
+      menu.panel.setAttribute("aria-label", label);
+    }
+    if (!menu.panel.hidden && answeredSignature(history2) !== this.answeredSig) this.fillAnswered();
+  }
+  fillAnswered() {
+    const menu = this.terminalChrome?.answered;
+    const history2 = this.answeredHistory;
+    if (!menu || !history2) return;
+    this.answeredSig = answeredSignature(history2);
+    void this.questionPanel.fillHistory(menu.panel, history2);
   }
   /**
    * Ends an inline tab rename that is open in the bar, through the edit's OWN blur
@@ -22521,10 +22631,11 @@ var AppShell = class {
         this.main.insertBefore(this.archiveWarning, this.termHost);
       }
     }
-    this.questionPanel.update(
-      (state.questions ?? []).filter((e) => e.sessionId === selected.id),
-      state.answered?.sessionId === selected.id ? state.answered : null
-    );
+    const open = (state.questions ?? []).filter((e) => e.sessionId === selected.id);
+    this.questionPanel.update(open);
+    this.noteOpenQuestions(open.map((e) => e.view.id));
+    const answered = state.answered;
+    this.patchAnswered(answered && answered.sessionId === selected.id && answered.total > 0 ? answered : null);
     this.main.dataset.termStatus = state.termStatus;
     this.patchHeadActions(state, selected);
     const nowAction = selected.lifecycle_action ?? null;
@@ -22913,6 +23024,9 @@ function repaintIdleDetail(idle, detail) {
       `${row.dataset.idleTitleBase ?? ""}${reason}${row.dataset.idleTitleModel ?? ""}${row.dataset.idleTitleArchive ?? ""}${row.dataset.idleTitleCallback ?? ""}${row.dataset.idleTitleAgentConfig ?? ""}${row.dataset.idleTitleInert ?? ""}`
     );
   }
+}
+function answeredSignature(history2) {
+  return `${history2.sessionId}:${history2.total}:${history2.questions.map((q) => `${q.id}@${q.answer?.created_at ?? ""}`).join(",")}`;
 }
 
 // src/project_color_writes.ts
@@ -26082,6 +26196,7 @@ lucide/dist/esm/icons/git-branch.mjs:
 lucide/dist/esm/icons/link.mjs:
 lucide/dist/esm/icons/loader-circle.mjs:
 lucide/dist/esm/icons/menu.mjs:
+lucide/dist/esm/icons/message-square-check.mjs:
 lucide/dist/esm/icons/mic.mjs:
 lucide/dist/esm/icons/octagon-x.mjs:
 lucide/dist/esm/icons/panels-top-left.mjs:

@@ -42,7 +42,6 @@ func TestHandoffStatusShowsAndResetClearsTheQuarantine(t *testing.T) {
 		"--path scopes only the quarantine")
 	require.NoError(t, s.HandoffReset(HandoffResetRequest{Record: "quarantine", Path: "/home/a/r1.jsonl"}, &resp))
 	require.True(t, resp.Changed)
-	status = HandoffStatusResponse{}
 	require.NoError(t, s.HandoffStatus(HandoffStatusRequest{}, &status))
 	require.Len(t, status.Quarantine, 1)
 	require.Equal(t, "/home/a/r2.jsonl", status.Quarantine[0].Path)
@@ -121,7 +120,6 @@ func TestHandoffResetQuarantineMatchesThePrintedPath(t *testing.T) {
 	require.NoError(t, s.HandoffReset(HandoffResetRequest{Record: "quarantine", Path: long + "/one.jsonl"}, &resp))
 	require.NoError(t, s.HandoffReset(HandoffResetRequest{Record: "quarantine", Path: printed}, &resp))
 	require.True(t, resp.Changed, "the printed form now names one record")
-	status = HandoffStatusResponse{}
 	require.NoError(t, s.HandoffStatus(HandoffStatusRequest{}, &status))
 	require.Empty(t, status.Quarantine)
 }
