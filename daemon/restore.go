@@ -567,6 +567,14 @@ func (m *Manager) restoreLostOrDeadSession(repoID, title string, instance *sessi
 	if err != nil {
 		return "", err
 	}
+	// A hook row whose probe went unanswered gets the in-place recovery first
+	// (#8672): the host must prove its agent-server gone before it is restarted
+	// in the existing workspace. --force-reap keeps the indeterminate arm.
+	if liveness == probeUnknown && !force && instance.IsHookRemote() {
+		if liveness, err = m.restoreLostHookInPlace(repoID, key, instance); err != nil {
+			return "", err
+		}
+	}
 	switch liveness {
 	case probeAlive:
 		m.info().Printf("not re-provisioning session %q: its sandbox answers as alive, so it was never lost — clearing the Lost mark instead (re-provisioning would orphan it and discard unpushed work)", title)

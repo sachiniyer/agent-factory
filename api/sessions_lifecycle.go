@@ -483,8 +483,9 @@ unpushed would be destroyed. If that push fails, or if af cannot tell whether
 the sandbox is gone or merely unreachable, the restore REFUSES and the session
 stays recoverable.
 
-A hook session that is still marked live but whose agent-server has stopped
-answering (its row carries unreachable) is restored in place, never replaced:
+A hook session whose agent-server has stopped answering, whether it is still
+marked live (its row carries unreachable) or already marked lost and its probe
+goes unanswered, is restored in place, never replaced:
 af runs remote_hooks.resume_cmd if one is configured, and asks the host over ssh
 whether the agent-server it recorded for the session is still running. If
 the host proves it gone, af starts the agent-server again in the existing
