@@ -25,8 +25,10 @@ func StatusGlyphs() []StatusGlyph {
 		{strings.TrimSpace(blankIcon), "working · no glyph"},
 		{strings.TrimSpace(readyIcon), "ready · waiting for input"},
 		{strings.TrimSpace(lostIcon), "lost · process vanished · expected back"},
-		{strings.TrimSpace(deadIcon), "dead · process exited or kill pending"},
-		{strings.TrimSpace(deadIcon), "broken · prompt not delivered"},
+		// One row, not two: dead and broken share ○ on both rails by design
+		// (docs/design/interface-design.md), so the row's detail line, not the
+		// glyph, tells them apart (#8568).
+		{strings.TrimSpace(deadIcon), "dead or broken · process exited, kill pending or prompt not delivered — the detail line says which"},
 		{strings.TrimSpace(archivedIcon), "archived · put away · restartable"},
 		{strings.TrimSpace(limitIcon), "usage limit reached"},
 		{strings.TrimSpace(AttentionIcon), "needs attention"},

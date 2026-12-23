@@ -109,7 +109,7 @@ func TestClaudeCarryStalenessACopySwappedAfterTheListingIsUnlooked(t *testing.T)
 			t.Cleanup(func() { carryLookupStandIn.Store(prev) })
 
 			reason := claudeCarryStaleness(configDir, projects, "/work/repo",
-				filepath.Join(projects[0], carryTestID+".jsonl"), carryTestID, func() bool { return true })
+				filepath.Join(projects[0], carryTestID+".jsonl"), carryTestID, time.Time{}, func() bool { return true })
 			require.Equal(t, carryUnlookedReason, reason,
 				"an open refused after the listing is a look that did not happen, never evidence about the copies")
 		})

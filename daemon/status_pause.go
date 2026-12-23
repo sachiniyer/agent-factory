@@ -363,6 +363,9 @@ func (m *Manager) observeTaskRunWhilePaused(repoID, key string, instance *sessio
 		markUnreachableIfCurrent(instance, backstopGeneration, err)
 		return
 	}
+	// It answered: a confirmed outage ends here too, under the same generation
+	// gate as the plain poll's answer (#8672).
+	instance.ClearUnreachableAtObservation(backstopGeneration)
 	// A probe that cannot answer is dropped whole — the doc above's own rule.
 	// A local capture-pane failure returns inside SnapshotAgent as an
 	// all-false observation with no error; settling it would read the pane

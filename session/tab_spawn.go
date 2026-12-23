@@ -605,8 +605,8 @@ func (i *Instance) appendReconciledTab(matchID, name string, tab *Tab) bool {
 // agentTabReadyLocked reports whether the agent tab occupies the reserved slot 0.
 // Index 0 is unclosable everywhere and is what PTY streams target; a failed
 // off-box restore deliberately leaves started=true with an empty roster until
-// remote Launch seeds the agent tab, so no other admission path may fill that
-// empty slot and suppress agent seeding on the retry. Caller holds i.mu.
+// the row goes live again and seedRemoteAgentTabLocked fills it (#8561), so no
+// other admission path may fill that empty slot first. Caller holds i.mu.
 func (i *Instance) agentTabReadyLocked() bool {
 	return len(i.Tabs) > 0 && i.Tabs[0] != nil && i.Tabs[0].Kind == TabKindAgent
 }

@@ -9,6 +9,7 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 
 	"github.com/sachiniyer/agent-factory/daemon"
+	"github.com/sachiniyer/agent-factory/mail"
 	"github.com/sachiniyer/agent-factory/ui"
 	"github.com/sachiniyer/agent-factory/ui/overlay"
 )
@@ -24,20 +25,23 @@ import (
 // the title still counts every answered question (the response's total).
 const answeredQuestionsLimit = 50
 
-// answeredQuestionsRequest is the read for one session's history. A stored
-// question records only its asker's title, and a killed session's title can be
-// reused, so Since is the session's own creation time: a previous holder's
-// questions are older than this session and stay out of its list. It is cut to
-// the whole second so a creation time that crossed a coarser clock or format
-// can never hide a question the session asked in its first second.
+// answeredQuestionsRequest is the read for one session's history, by the
+// session's id (#8668), so it survives a rename and never reaches a later
+// holder of the title. A question stored before the id existed records only
+// its asker's title, and a killed session's title can be reused, so for those
+// Since is the session's own creation time: a previous holder's questions are
+// older than this session and stay out of its list. It is cut to the whole
+// second so a creation time that crossed a coarser clock or format can never
+// hide a question the session asked in its first second.
 func answeredQuestionsRequest(target sessionActionTarget) daemon.ListQuestionsRequest {
 	return daemon.ListQuestionsRequest{
-		RepoID: target.repoID,
-		State:  daemon.QuestionStateAnswered,
-		From:   target.title,
-		Since:  target.createdAt.Truncate(time.Second),
-		Limit:  answeredQuestionsLimit,
-		Order:  daemon.QuestionOrderNewest,
+		RepoID:        target.repoID,
+		State:         daemon.QuestionStateAnswered,
+		From:          target.title,
+		FromSessionID: target.id,
+		Since:         target.createdAt.Truncate(time.Second),
+		Limit:         answeredQuestionsLimit,
+		Order:         daemon.QuestionOrderNewest,
 	}
 }
 
@@ -93,8 +97,9 @@ func (m *home) handleAnsweredQuestionsLoaded(msg answeredQuestionsLoadedMsg) (te
 // the cut; a current one's total is kept.
 func answeredEntries(resp daemon.ListQuestionsResponse, req daemon.ListQuestionsRequest) ([]overlay.AnsweredEntry, int) {
 	views := make([]daemon.QuestionView, 0, len(resp.Questions))
+	asker := mail.QuestionFilter{From: req.From, Since: req.Since, FromSessionID: req.FromSessionID}
 	for _, q := range resp.Questions {
-		if q.From != req.From || q.To != askHuman || q.Answer == nil || q.CreatedAt.Before(req.Since) {
+		if !asker.MatchesAsker(q.From, q.FromSessionID, q.CreatedAt) || q.To != askHuman || q.Answer == nil {
 			continue
 		}
 		views = append(views, q)

@@ -34,7 +34,7 @@ func TestSandboxScopeTableIsPinned(t *testing.T) {
 	want := []string{
 		"/v1/AddTask", "/v1/AnswerQuestion", "/v1/ArchiveSession", "/v1/AskQuestion", "/v1/AttachProposal", "/v1/CheckMail",
 		"/v1/CheckpointProposal", "/v1/CloseTab", "/v1/ConfirmHandoffDelivery",
-		"/v1/CreateSession", "/v1/CreateTab", "/v1/DeliverPrompt", "/v1/DetachProposal", "/v1/FinishDispatch", "/v1/GetMail",
+		"/v1/CreateSession", "/v1/CreateTab", "/v1/DeliverPrompt", "/v1/DetachProposal", "/v1/FinishDispatch", "/v1/FollowClaudeConversation", "/v1/GetMail",
 		"/v1/GetQuestion",
 		"/v1/GitCredential", "/v1/HandoffSession", "/v1/HandoffSessionV2", "/v1/KillSession", "/v1/ListBackends",
 		"/v1/ListMail", "/v1/ListOnComplete", "/v1/ListPrograms", "/v1/ListQuestions", "/v1/ListTasks", "/v1/PreviewSession",

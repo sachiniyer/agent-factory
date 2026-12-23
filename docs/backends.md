@@ -492,8 +492,18 @@ user's real home and mounts it only if it exists, so:
         SSH runtime's login key — nothing hands it to git inside a
         docker container).
       - An image `ENV` proxy (`ENV HTTPS_PROXY=…`) no longer reaches
-        af's provisioning git — only a `session_env_passthrough`
-        forward does.
+        af's provisioning git, nor the agent-server's own fetch and
+        archive push — only a `session_env_passthrough` forward with a
+        host value does. A forwarded spelling also sets its case twin
+        (`HTTPS_PROXY` ↔ `https_proxy`) to the operator's value for af's
+        own git, so an image twin cannot outrank it.
+      - A value set with `docker.run_args -e` (a proxy, a token, a
+        trace or library variable) no longer reaches the agent-server's
+        own fetch and archive push either, matching the provisioning
+        clone: a repository can choose `run_args`, so only a
+        `session_env_passthrough` forward with a host value counts. Set
+        a proxy for af's git that way, not through `run_args`. The
+        agent's panes still see the `run_args` value.
 
       The agent's panes still receive the image's environment
       verbatim. The scripts
@@ -508,10 +518,15 @@ user's real home and mounts it only if it exists, so:
       templates); an `AF_GIT_CONFIG` marker env carries the same roots
       to the agent-server's own fetch/push/worktree git, plus an
       `AF_GIT_FORWARDED` marker listing the bare names the operator
-      forwarded WITH a host value — af's git admits a trust name only
-      through that set, so a claimed-but-hostless passthrough entry
-      cannot deliver the image's own `GIT_SSL_NO_VERIFY` to the
-      credentialed fetch and push; af-blanked `-e NAME=` entries are
+      forwarded WITH a host value. Af's git admits a name only through
+      that set or a short allowlist — `PATH`, `HOME` and the
+      `GIT_AUTHOR_*`/`GIT_COMMITTER_*` identity for the archive snapshot
+      commit — the same rule as the provisioning wall (#8193). So a
+      claimed-but-hostless passthrough entry cannot deliver the image's
+      own `GIT_SSL_NO_VERIFY`, `GIT_TRACE*`/`GIT_CURL_VERBOSE` sinks,
+      `GIT_ALLOW_PROTOCOL`, `LD_PRELOAD`/`LD_LIBRARY_PATH`,
+      `OPENSSL_*`/`SSLKEYLOGFILE` or `KRB5_*` to the credentialed fetch
+      and push; af-blanked `-e NAME=` entries are
       admitted by their bare name (the empty value is af's, not the
       image's), and a `GIT_CONFIG_COUNT` whose required pairs did not
       all arrive usable is neutralized empty after the filter, the same
@@ -2325,7 +2340,16 @@ What the sandbox host needs, and what af does to it:
     re-dials to the new port, and re-adopts the surviving workspace
     through the ordinary restore path — the existing worktree is kept,
     not re-cloned, so uncommitted and unpushed work on the host is
-    preserved either way. When the surviving tmux session reattaches a
+    preserved either way. The worktree is found where the session's create
+    placed it, even after its agent renamed, switched or detached the
+    branch: git must register it there, its directory must be that
+    registration's worktree, and its HEAD log must record it leaving the
+    session's branch. The session keeps its recorded branch whatever the
+    agent did, as it does without a restart: the row shows it, and an
+    archive pushes HEAD to it, never to a branch the agent renamed or
+    checked out. Another worktree at that place, a missing one, or one git
+    cannot answer for is refused with the reason, and nothing is rebuilt
+    or deleted. When the surviving tmux session reattaches a
     live agent the agent is not re-run at all. When the tmux session is
     gone, a row that recorded no exact conversation id respawns the agent
     in that same workspace (re-running startup on a fresh conversation),

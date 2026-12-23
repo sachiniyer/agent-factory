@@ -81,13 +81,17 @@ type ListQuestionsRequest struct {
 	// From keeps only questions this address asked — a session title, the
 	// per-session history the web and TUI show. Empty keeps every asker.
 	From string `json:"from,omitempty"`
-	// Since keeps only questions created at or after this time. A session's
-	// title is its mail identity and a killed session's title can be reused,
-	// and a stored question records only the title, so a view of one
-	// session's history passes the session's own created_at here: questions a
-	// previous holder of the title asked are older than the session and drop
-	// out. Zero keeps every question.
+	// Since keeps only questions created at or after this time. Zero keeps
+	// every question.
 	Since time.Time `json:"since,omitzero"`
+	// FromSessionID keeps only questions that session (by id) asked (#8668).
+	// A question records its asker's id from this release on and matches on
+	// it alone, so it follows its session through a rename and never shows on
+	// a later holder of the title. A question stored before then records only
+	// the title, so it falls back to From and Since — a view of one session's
+	// history sends all three, with the session's created_at as Since, so an
+	// earlier holder's unstamped questions, all older, drop out.
+	FromSessionID string `json:"from_session_id,omitempty"`
 	// Limit keeps only the newest Limit matching questions; 0 keeps them all.
 	// Total in the response still counts every match.
 	Limit int `json:"limit,omitempty"`
@@ -144,14 +148,17 @@ type QuestionView struct {
 	// to answer a question found by an all-projects list.
 	RepoID string `json:"repo_id"`
 	// From is the asker: a session title, or human.
-	From       string                `json:"from"`
-	To         string                `json:"to"`
-	CreatedAt  time.Time             `json:"created_at"`
-	Question   string                `json:"question"`
-	Header     string                `json:"header,omitempty"`
-	Options    []mail.QuestionOption `json:"options"`
-	Multi      bool                  `json:"multi"`
-	AllowOther bool                  `json:"allow_other"`
+	From string `json:"from"`
+	// FromSessionID is the asking session's id; empty for human and for a
+	// question stored before #8668.
+	FromSessionID string                `json:"from_session_id,omitempty"`
+	To            string                `json:"to"`
+	CreatedAt     time.Time             `json:"created_at"`
+	Question      string                `json:"question"`
+	Header        string                `json:"header,omitempty"`
+	Options       []mail.QuestionOption `json:"options"`
+	Multi         bool                  `json:"multi"`
+	AllowOther    bool                  `json:"allow_other"`
 	// State is "open" or "answered".
 	State string `json:"state"`
 	// Answer is null while the question is open.
