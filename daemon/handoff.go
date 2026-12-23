@@ -95,7 +95,7 @@ func (s *controlServer) HandoffSession(req HandoffSessionRequest, resp *HandoffS
 	if err := validateRPCRepoID(req.RepoID); err != nil {
 		return err
 	}
-	if strings.TrimSpace(req.Backend) != "" || req.DiscardIgnored || req.DiscardIgnoredPaths != nil {
+	if strings.TrimSpace(req.Backend) != "" || req.DiscardIgnored || len(req.DiscardIgnoredPaths) > 0 {
 		return errBackendNeedsMoveMethod
 	}
 	result, err := s.manager.HandoffSession(req)
