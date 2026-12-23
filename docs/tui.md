@@ -200,7 +200,9 @@ For a named long-running command or a web preview with a URL/port, use
   scroll, `r` reads the proposal again (the view does not follow edits live),
   and `Esc` closes it. Nothing here edits a doc.
 - **`s`** opens the selected tab as a workspace pane; **`S`** commits an
-  active preview as another pane.
+  active preview as another pane. With more than one pane open, a preview
+  borrows the focused pane, and the status bar names the pane it covers;
+  `Esc` gives it back.
 - **`Left`** / **`Right`** move focus between open workspace panes when a pane
   has focus.
 - **`ctrl+u`** / **`ctrl+d`** scroll the selected tab's pane. In a full-screen attach the child program owns input and scrolling; these only work in AF's navigation mode.
