@@ -176,15 +176,17 @@ func (m *Manager) wakeAfterUnprovenSend(repoID string, instance *session.Instanc
 		if refused {
 			m.info().Printf("prompt to %q: its agent-server refused the connection, so nothing was sent; trying to wake its host now (#8669)", instance.Title)
 		} else {
-			m.armUnreachableSend(repoID, instance, watch, attemptedAt, sendErr == nil, dispatchID)
 			// The durable marker, so a restart before the reconnect re-arms
-			// this settlement and nothing else (#8560).
-			// It is owed to the poll's settlement retry rather than written
-			// here: this goroutine holds no op fence, and the retry writes
-			// only under it, never over an operation in flight.
+			// this settlement and nothing else (#8560). It goes on BEFORE the
+			// entry is armed: the poll can only see the entry once the marker
+			// is there, so the first reconnected frame always drops it. It is
+			// owed to the poll's settlement retry rather than written here:
+			// this goroutine holds no op fence, and the retry writes only
+			// under it, never over an operation in flight.
 			if instance.NoteRecordedPromptUnproven(attemptedAt, unreachableSendAwaitingNote) {
 				m.recordSettlementWrite(repoID, daemonInstanceKey(repoID, instance.Title), instance, errAwaitingMarkerOwed)
 			}
+			m.armUnreachableSend(repoID, instance, watch, attemptedAt, sendErr == nil, dispatchID)
 			m.info().Printf("prompt to %q: delivery is unproven and its agent-server does not answer; trying to wake its host now (#8417)", instance.Title)
 		}
 		m.wakeUnreachableHost(repoID, instance)
