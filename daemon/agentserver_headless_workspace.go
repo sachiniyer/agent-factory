@@ -75,17 +75,23 @@ func (hs *headlessServer) Relaunch(_ struct{}, resp *agentRelaunchResponse) erro
 	// The relaunch's respawn can start a fresh Codex conversation just as a
 	// launch can, and this server is the only process that can name it (#8581).
 	codexSnap, codex := hs.beginCodexCapture()
+	carried := false
 	if reports {
 		report, err := rr.RelaunchReporting()
 		if err != nil {
 			return err
 		}
 		resp.Conversation = report
+		carried = report != nil && report.Conversation.HasID()
 	} else if err := r.Relaunch(); err != nil {
 		return err
 	}
 	resp.OK = true
-	if codex && !hs.inst.AgentConversation().HasID() {
+	// Decided by the respawn's own plan, which named the recorded conversation
+	// it resumed before anything started, never by what the row holds now. The
+	// relaunch retired the stopped agent's capture before stopping it, so only
+	// this capture, bound to the replacement, can record what it runs.
+	if codex && !carried {
 		hs.captureCodexConversation(codexSnap)
 	}
 	return nil
