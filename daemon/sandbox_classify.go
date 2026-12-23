@@ -231,6 +231,8 @@ var sandboxStringClasses = map[reflect.Type]map[string]fieldSpec{
 		"default":        closedVocab("backend enum"),
 		"default_status": closedVocab("backend availability enum"),
 		"default_reason": withheld,
+		"default_source": withheld,
+		"default_note":   withheld,
 		"default_host":   callerText,
 	},
 	reflect.TypeFor[BackendOption](): {
