@@ -237,6 +237,12 @@ func (i *Instance) noteAttentionLivenessLocked() {
 	if i.attention == nil {
 		return
 	}
+	before := *i.attention
+	defer func() {
+		if i.attention == nil || *i.attention != before {
+			i.attentionUnpersisted = true
+		}
+	}()
 	switch i.liveness {
 	case LiveReady:
 		if !i.attention.SeenIdle {
@@ -250,6 +256,27 @@ func (i *Instance) noteAttentionLivenessLocked() {
 	case LivenessUnset:
 	default:
 		i.attention = nil
+	}
+}
+
+// AttentionUnpersisted reports that a liveness change advanced or cleared the
+// attention request and no whole-row write has carried it yet. The status poll
+// writes such a change even when the flip itself would not be written (#6976):
+// the request is not re-derived from the pane after a restart.
+func (i *Instance) AttentionUnpersisted() bool {
+	i.mu.RLock()
+	defer i.mu.RUnlock()
+	return i.attentionUnpersisted
+}
+
+// MarkAttentionPersisted records that a whole-row write carrying written has
+// landed. It clears the flag only when written is the request now held, so a
+// change that landed after the written snapshot is written on the next tick.
+func (i *Instance) MarkAttentionPersisted(written *Attention) {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	if (written == nil && i.attention == nil) || (written != nil && i.attention != nil && *written == *i.attention) {
+		i.attentionUnpersisted = false
 	}
 }
 
