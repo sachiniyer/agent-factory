@@ -878,8 +878,8 @@ upgraded, or the quota came back early): then the wall has ended and the banner
 stays leftover. When af cannot read that transcript, it parks on the date. A
 dated banner whose date has passed stays leftover. A time-only
 (*"resets 5am"*), weekday or relative banner never counts by itself, because its
-reset is read against the current clock and would move forward a day each time
-it was re-read.
+reset is read against the current clock: only a calendar date is the banner's
+own fact.
 
 ## The usage report
 
