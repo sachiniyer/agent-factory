@@ -102,6 +102,9 @@ func TestAdmitHandoffSwapConsumesAPinOnlyUnderIncludePinned(t *testing.T) {
 func TestAdmitHandoffSwapRefusesWhileAnotherMoveIsInFlight(t *testing.T) {
 	manager, repoID, inst := handoffAdmitFixture(t, "", "work")
 	other := registerStarted(t, manager, repoID, inst.Path, "other", session.NewFakeBackend(), true, session.Running)
+	// BeginLimitResume admits only a session parked at a limit — park it the
+	// way the main fixture does, so it can take the respawn fence.
+	other.SetLimitReached(time.Now().Add(time.Hour))
 	if err := other.BeginLimitResume(); err != nil {
 		t.Fatal(err)
 	}
