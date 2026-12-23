@@ -305,7 +305,7 @@ func (g *GitWorktree) startHooks() {
 // stays on the persisted spelling too, as #8127's fix established for the record.
 func (g *GitWorktree) runHooks() <-chan struct{} {
 	g.hookConfigNote = ""
-	g.hookStatus.begin()
+	run := g.hookStatus.begin()
 	done := runPostWorktreeHooks(g.hooksCtx, hookRun{
 		repoPath:            g.repoPath,
 		worktreePath:        g.worktreePath,
@@ -317,7 +317,7 @@ func (g *GitWorktree) runHooks() <-chan struct{} {
 		onEntryStarted:      g.hookStatus.entryStarted,
 		onEntryFailed:       g.hookStatus.entryFailed,
 	})
-	g.hookStatus.track(done)
+	g.hookStatus.track(run, done)
 	return done
 }
 
