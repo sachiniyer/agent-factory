@@ -126,7 +126,7 @@ Sessions (one agent per isolated worktree):
   af sessions create --name <title> [--prompt <p>] [--program claude|codex|aider|gemini|amp|opencode|devin]
   af sessions send-prompt <title> <prompt> [--create]  Send a prompt (--create makes the session first if missing)
   af sessions preview <title>                          Snapshot another session's terminal output
-  af sessions watch <title>                            Wait for agent idle (awaiting input, not work completion); exits 0 on idle, non-zero on lost/dead/archived or --timeout (default 30m); with no daemon running it waits until --timeout
+  af sessions watch <title>                            Wait for agent idle (awaiting input, not work completion); exits 0 on idle, non-zero on lost/dead/archived or --timeout (default 30m)
   af sessions attach <title>                           Attach interactively (foreground)
   af sessions kill <title>                             Delete a session; work in af-owned workspaces can be lost
   af sessions archive <title>                          Archive (tmux down, worktree moved out; restartable)
@@ -138,6 +138,8 @@ Sessions (one agent per isolated worktree):
   af sessions retry-limit <title> --delivered           Mark an inspected handoff mission delivered (no resend); only after confirming it landed
   af sessions restore <title>                          Restore an archived, lost, or dead session
   af sessions prune --older-than <dur> [--all] [--apply [--yes]]  List reclaimable archived worktrees (dry run); --apply deletes them, keeping the branch
+
+With no af daemon running, "af sessions watch" never reports idle: the status on disk is not being observed, so it waits until --timeout.
 
 Never rebind an af worktree to another lane's branch with "git checkout -B", "git switch -C", or a direct ref/HEAD write. Those commands bypass Git's ordinary worktree collision refusal and can turn the other lane's unchanged index into a staged revert when the branch moves. Use "af sessions handoff --to <agent> -- <title>" to continue in the existing worktree, or create a session on a different branch.
 
