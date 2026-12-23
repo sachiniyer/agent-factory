@@ -22,7 +22,10 @@ type fakeDockerKeptCLI struct {
 	answer     string
 	answerErr  error
 	rmiErr     error
-	images     []string
+	images     []string           // tags, in commit order
+	labelOf    map[string]string  // tag → its af.kept-check value
+	runHook    func(image string) // runs inside a check's run, for interleaving
+	answerFor  map[string]string  // image → answer, when set
 	calls      [][]string
 }
 
@@ -34,17 +37,57 @@ func (f *fakeDockerKeptCLI) exec(_ context.Context, _ []string, args ...string) 
 	case "commit":
 		// The engine finishes the commit even when the CLI's wait timed out,
 		// and podman prints progress before the ID: neither is read.
-		f.images = append(f.images, args[len(args)-1])
+		tag := args[len(args)-1]
+		f.images = append(f.images, tag)
+		if f.labelOf == nil {
+			f.labelOf = map[string]string{}
+		}
+		for i, a := range args {
+			if a == "--change" {
+				_, f.labelOf[tag], _ = strings.Cut(args[i+1], "=")
+			}
+		}
 		return []byte("Getting image source signatures\nWriting manifest to image destination\n"), f.commitErr
 	case "images":
-		return []byte(strings.Join(f.images, "\n")), nil
+		want := ""
+		for _, a := range args {
+			if v, ok := strings.CutPrefix(a, "label="+dockerKeptCheckLabel+"="); ok {
+				want = v
+			}
+		}
+		var out []string
+		for _, tag := range f.images {
+			if f.labelOf[tag] == want {
+				out = append(out, tag)
+			}
+		}
+		return []byte(strings.Join(out, "\n")), nil
 	case "rmi":
 		if f.rmiErr != nil {
 			return nil, f.rmiErr
 		}
 		f.images = slices.DeleteFunc(f.images, func(id string) bool { return id == args[len(args)-1] })
 		return nil, nil
-	case "exec", "run":
+	case "run":
+		image := ""
+		for i, a := range args {
+			if a == "sh" && args[i-1] == "--entrypoint" {
+				image = args[i+1]
+			}
+		}
+		if f.runHook != nil {
+			hook := f.runHook
+			f.runHook = nil
+			hook(image)
+		}
+		if !slices.Contains(f.images, image) {
+			return []byte("Error: No such image: " + image), errors.New("exit status 125")
+		}
+		if a, ok := f.answerFor[image]; ok {
+			return []byte(a), nil
+		}
+		return []byte(f.answer), f.answerErr
+	case "exec":
 		return []byte(f.answer), f.answerErr
 	case "rm", "ps":
 		return nil, nil
@@ -63,9 +106,14 @@ func (f *fakeDockerKeptCLI) call(verb string) []string {
 
 func dockerKeptRow(t *testing.T, f *fakeDockerKeptCLI) *Instance {
 	t.Helper()
+	return dockerKeptRowFor(t, f, "c0ffee")
+}
+
+func dockerKeptRowFor(t *testing.T, f *fakeDockerKeptCLI, id string) *Instance {
+	t.Helper()
 	t.Cleanup(SetDockerExecForTest(f.exec))
-	dp := &dockerProvisioner{spec: ProvisionSpec{Title: "s"}, containerID: "c0ffee"}
-	return &Instance{Title: "s", Path: "/repo", backend: &dockerBackend{containerID: "c0ffee", provisioner: dp}}
+	dp := &dockerProvisioner{spec: ProvisionSpec{Title: "s"}, containerID: id}
+	return &Instance{Title: "s", Path: "/repo", backend: &dockerBackend{containerID: id, provisioner: dp}}
 }
 
 // A container stopped by docker stop keeps /workspace in its writable layer,
@@ -77,7 +125,7 @@ func TestDockerKeptWorkspaceCheck(t *testing.T) {
 	const labels = `"labels":{"af.session":"s","af.home":"/home/af"}`
 	running := `{"running":true,` + labels + `,"mounts":[]}`
 	stopped := "WARNING: a CLI notice on stderr\n" + `{"running":false,` + labels + `,"mounts":[]}`
-	tag := "af-kept-check:" + dockerKeptName("s", "/home/af")
+	tag := "af-kept-check:c0ffee"
 
 	f := &fakeDockerKeptCLI{inspect: running, answer: "UNCOMMITTED /af-s\n" + keptWorkMarker + "\n"}
 	err := dockerKeptRow(t, f).refuseReplacingUnsavedWork()
@@ -88,7 +136,7 @@ func TestDockerKeptWorkspaceCheck(t *testing.T) {
 
 	f = &fakeDockerKeptCLI{inspect: stopped, answer: "** WARNING: something\n" + keptWorkMarker + "\n"}
 	require.NoError(t, dockerKeptRow(t, f).refuseReplacingUnsavedWork(), "a clean stopped container is replaced")
-	assert.Equal(t, []string{"commit", "--change", "LABEL " + dockerKeptCheckLabel + "=1", "c0ffee", tag}, f.call("commit"))
+	assert.Equal(t, []string{"commit", "--change", "LABEL " + dockerKeptCheckLabel + "=c0ffee", "c0ffee", tag}, f.call("commit"))
 	run := strings.Join(f.call("run"), " ")
 	for _, want := range []string{"--network none", "--entrypoint sh", "--label " + dockerSessionLabel + "= ", " " + tag + " ", "exec env -i " + dockerKeptEnvPath} {
 		assert.Contains(t, run, want)
@@ -97,12 +145,12 @@ func TestDockerKeptWorkspaceCheck(t *testing.T) {
 		assert.NotContains(t, run, never, "nothing of the session is passed in")
 	}
 	assert.Empty(t, f.images, "the copy is removed afterwards")
-	assert.Contains(t, f.call("images"), "label="+dockerSessionLabel+"=s", "leftovers are found by the session's labels")
+	assert.Contains(t, f.call("images"), "label="+dockerKeptCheckLabel+"=c0ffee", "leftovers are found by the container's own label")
 
 	// A commit the CLI gave up on still leaves an image; the next attempt
 	// removes it before committing again, under the same name.
 	f = &fakeDockerKeptCLI{inspect: stopped, commitErr: fmt.Errorf("docker timed out: %w", context.DeadlineExceeded)}
-	f.exec(context.Background(), nil, "commit", "c0ffee", tag) // the earlier attempt's leftover
+	f.exec(context.Background(), nil, "commit", "--change", "LABEL "+dockerKeptCheckLabel+"=c0ffee", "c0ffee", tag) // the earlier attempt's leftover
 	f.rmiErr = errors.New("conflict")
 	f.calls = nil
 	err = dockerKeptRow(t, f).refuseReplacingUnsavedWork()
@@ -129,6 +177,25 @@ func TestDockerKeptWorkspaceCheck(t *testing.T) {
 	i.backend.(*dockerBackend).provisioner.reaped = true
 	require.NoError(t, i.refuseReplacingUnsavedWork())
 	assert.Empty(t, f.calls, "an already reaped container is gone")
+}
+
+// Two same-titled sessions of different repositories share a slug and a home,
+// but never a copy (#8743 review): B's whole check, cleanup and commit
+// included, runs between A's commit and A's run, and A still answers for A.
+func TestDockerKeptChecksOfTwoContainersNeverShareACopy(t *testing.T) {
+	f := &fakeDockerKeptCLI{inspect: `{"running":false,"mounts":[]}`, answerFor: map[string]string{
+		"af-kept-check:aaaaaaaaaaaa": "UNCOMMITTED /af-s\n" + keptWorkMarker + "\n",
+		"af-kept-check:bbbbbbbbbbbb": keptWorkMarker + "\n",
+	}}
+	a := dockerKeptRowFor(t, f, "aaaaaaaaaaaa1111")
+	b := dockerKeptRowFor(t, f, "bbbbbbbbbbbb2222")
+	var bErr error
+	f.runHook = func(string) { bErr = b.refuseReplacingUnsavedWork() }
+	aErr := a.refuseReplacingUnsavedWork()
+	require.NoError(t, bErr, "B's own copy is clean")
+	require.Error(t, aErr, "A still answers for A, though B's check ran in between")
+	assert.Contains(t, aErr.Error(), "uncommitted /af-s")
+	assert.Empty(t, f.images, "both copies are removed")
 }
 
 // The orphan sweep removes the check's throwaways a crash left on this home.

@@ -2,8 +2,6 @@ package session
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"path"
@@ -28,8 +26,7 @@ var dockerKeptCleanupTimeout = 30 * time.Second
 const dockerKeptEnvPath = "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 
 type dockerKeptState struct {
-	Running bool              `json:"running"`
-	Labels  map[string]string `json:"labels"`
+	Running bool `json:"running"`
 	Mounts  []struct {
 		Destination string `json:"Destination"`
 	} `json:"mounts"`
@@ -48,7 +45,7 @@ func (p *dockerProvisioner) refuseReplacingUnsavedWork(title, force string) erro
 		return nil
 	}
 	out, err := p.docker(dockerShortStepTimeout, "inspect", "--format",
-		`{"running":{{.State.Running}},"labels":{{json .Config.Labels}},"mounts":{{json .Mounts}}}`, p.containerID)
+		`{"running":{{.State.Running}},"mounts":{{json .Mounts}}}`, p.containerID)
 	if err != nil {
 		lower := strings.ToLower(string(out)) // podman words it in lower case
 		if strings.Contains(lower, "no such container") || strings.Contains(lower, "no such object") {
@@ -75,37 +72,34 @@ func (p *dockerProvisioner) refuseReplacingUnsavedWork(title, force string) erro
 			return keptWorkVerdict(title, []byte("UNREADABLE "+dst+" (a mount a snapshot cannot read)\n"+keptWorkMarker+"\n"), nil, force)
 		}
 	}
-	return p.checkStoppedContainer(title, script, force, state.Labels[dockerSessionLabel], state.Labels[dockerHomeLabel])
+	return p.checkStoppedContainer(title, script, force)
 }
 
-// dockerKeptName is the one image tag and container name a session's check
-// uses on its af home, so an attempt replaces the last one's leftovers rather
-// than adding to them.
-func dockerKeptName(slug, home string) string {
-	sum := sha256.Sum256([]byte(home))
-	tag := strings.Trim(Slugify(slug), ".-")
-	if len(tag) > 100 {
-		tag = tag[:100]
+// dockerKeptName is the one image tag and container name the check of
+// container id uses, so an attempt replaces the last one's leftovers rather
+// than adding to them, and two sessions never share a copy.
+func dockerKeptName(id string) string {
+	if len(id) > 12 {
+		id = id[:12]
 	}
-	return tag + "-" + hex.EncodeToString(sum[:4])
+	return "af-kept-check-" + strings.ToLower(id)
 }
 
-// removeKeptLeftovers removes the session's check container and every image
-// labelled as its check, found by label rather than by an ID the CLI may never
-// have printed. It reports whether all of them are gone.
-func (p *dockerProvisioner) removeKeptLeftovers(name, slug, home string) bool {
+// removeKeptLeftovers removes the check container of container id and every
+// image labelled as its check, found by label rather than by an ID the CLI may
+// never have printed. It reports whether all of them are gone.
+func (p *dockerProvisioner) removeKeptLeftovers(name, id string) bool {
 	if _, err := p.docker(dockerKeptCleanupTimeout, "rm", "-f", name); err != nil {
 		if out, _ := p.docker(dockerShortStepTimeout, "ps", "-aq", "--filter", "name=^"+name+"$"); strings.TrimSpace(string(out)) != "" {
 			return false
 		}
 	}
-	out, err := p.docker(dockerShortStepTimeout, "images", "-q", "--filter", "label="+dockerKeptCheckLabel,
-		"--filter", "label="+dockerSessionLabel+"="+slug, "--filter", "label="+dockerHomeLabel+"="+home)
+	out, err := p.docker(dockerShortStepTimeout, "images", "-q", "--filter", "label="+dockerKeptCheckLabel+"="+id)
 	if err != nil {
 		return false
 	}
-	for _, id := range strings.Fields(string(out)) {
-		if _, err := p.docker(dockerKeptCleanupTimeout, "rmi", "-f", id); err != nil {
+	for _, img := range strings.Fields(string(out)) {
+		if _, err := p.docker(dockerKeptCleanupTimeout, "rmi", "-f", img); err != nil {
 			return false
 		}
 	}
@@ -113,17 +107,17 @@ func (p *dockerProvisioner) removeKeptLeftovers(name, slug, home string) bool {
 }
 
 // checkStoppedContainer runs the check in a throwaway copy of the stopped
-// container, under one fixed name per session, and removes the copy and its
-// image whatever happens. The copy holds what the container held (its layer
-// and its config) until then; nothing of the session is passed in.
-func (p *dockerProvisioner) checkStoppedContainer(title, script, force, slug, home string) error {
-	name := "af-kept-check-" + dockerKeptName(slug, home)
-	image := "af-kept-check:" + dockerKeptName(slug, home)
-	if !p.removeKeptLeftovers(name, slug, home) {
+// container, named and labelled for that container alone, and removes the
+// copy and its image whatever happens. The copy holds what the container held
+// (its layer and its config) until then; nothing of the session is passed in.
+func (p *dockerProvisioner) checkStoppedContainer(title, script, force string) error {
+	name := dockerKeptName(p.containerID)
+	image := strings.Replace(name, "af-kept-check-", "af-kept-check:", 1)
+	if !p.removeKeptLeftovers(name, p.containerID) {
 		return keptWorkVerdict(title, nil, fmt.Errorf("the last check's copy of the container could not be removed"), force)
 	}
-	defer p.removeKeptLeftovers(name, slug, home)
-	if _, err := p.docker(keptWorkCheckTimeout, "commit", "--change", "LABEL "+dockerKeptCheckLabel+"=1", p.containerID, image); err != nil {
+	defer p.removeKeptLeftovers(name, p.containerID)
+	if _, err := p.docker(keptWorkCheckTimeout, "commit", "--change", "LABEL "+dockerKeptCheckLabel+"="+p.containerID, p.containerID, image); err != nil {
 		return keptWorkVerdict(title, nil, fmt.Errorf("snapshot of the stopped container: %w", err), force)
 	}
 	out, err := p.docker(keptWorkCheckTimeout, "run", "--rm", "--name", name, "--label", dockerSessionLabel+"=",
