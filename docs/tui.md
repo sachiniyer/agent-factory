@@ -103,7 +103,7 @@ matching the 1-9 jump keys; it was removed in #3023):
   confirm or `n`/`Esc` to cancel. The agent tab stays; use Delete session for it.
   Hiding a pane leaves its tab available; deletion requests runtime cleanup.
 - **`R`** opens a rename prompt for the focused tab, seeded with its current
-  name. Only tabs that display a name can be renamed — web, process, VS Code,
+  name selected: typing replaces it, and an arrow key keeps it to edit. Only tabs that display a name can be renamed — web, process, VS Code,
   and docs tabs. The agent tab always shows "Agent" and a Terminal tab always
   shows "Terminal", so they refuse; `af sessions tab-rename` is the CLI
   equivalent.

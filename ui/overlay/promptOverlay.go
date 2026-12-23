@@ -62,6 +62,10 @@ type PromptOverlay struct {
 	// for the jump field, the tab it would land on or "no match" (#5587).
 	// Rendered between the field and the hint, only when set.
 	status string
+	// selected marks the seeded value as selected, the web's input.select()
+	// (#8645): the first typed character replaces it, a delete clears it, and
+	// any other key just drops the selection and edits from the end.
+	selected bool
 }
 
 // NewPromptOverlay creates a prompt overlay seeded with value, so reopening it
@@ -101,6 +105,16 @@ func (p *PromptOverlay) HandleKeyPress(msg tea.KeyMsg) bool {
 		return true
 	case tea.KeyTab, tea.KeyEsc:
 		return true
+	}
+	if p.selected {
+		p.selected = false
+		switch msg.Type {
+		case tea.KeyRunes, tea.KeySpace:
+			p.textarea.Reset()
+		case tea.KeyBackspace, tea.KeyDelete:
+			p.textarea.Reset()
+			return false
+		}
 	}
 	// Everything else — including Enter — is text. The blink cmd is dropped
 	// deliberately: this repo has no animated indicators (#1766).
@@ -179,7 +193,13 @@ func (p *PromptOverlay) Render() string {
 	p.textarea.SetHeight(rows)
 
 	lines := []string{truncateOverlayLine(titleStyle.Render(p.title), textRect.W), ""}
-	lines = append(lines, strings.Split(p.textarea.View(), "\n")...)
+	if p.selected {
+		for _, line := range strings.Split(p.textarea.Value(), "\n") {
+			lines = append(lines, truncateOverlayLine(lipgloss.NewStyle().Reverse(true).Render(line), textRect.W))
+		}
+	} else {
+		lines = append(lines, strings.Split(p.textarea.View(), "\n")...)
+	}
 	if p.status != "" {
 		statusStyle := lipgloss.NewStyle().Foreground(t.InkMuted)
 		lines = append(lines, truncateOverlayLine(statusStyle.Render(p.status), textRect.W))
@@ -214,6 +234,13 @@ func (p *PromptOverlay) SetPlaceholder(placeholder string) {
 // describes the naming form's semantics, not its own.
 func (p *PromptOverlay) SetHints(full, short string) {
 	p.hint, p.shortHint = full, short
+}
+
+// SelectAll selects the seeded value, so typing replaces it rather than
+// appending to it (#8645). For a field whose usual edit is a retype — the
+// rename prompt — where the naming form's resume-at-the-end seed is wrong.
+func (p *PromptOverlay) SelectAll() {
+	p.selected = p.textarea.Value() != ""
 }
 
 // SetCompact makes the textarea take only the rows its content needs, so the
