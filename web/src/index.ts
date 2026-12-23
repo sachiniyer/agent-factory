@@ -108,7 +108,7 @@ import {
 import { setVoicePrivacyPrompt, voiceInput } from "./voice-input.js";
 import { confirmDeleteTabModal } from "./delete_tab_modal.js";
 import { InstallAffordance } from "./install.js";
-import { NotificationsControl, resetBadgeMemo, setBadge } from "./notifications.js";
+import { NotificationsControl, resetBadgeMemo } from "./notifications.js";
 import { decideKey, type KeyboardFocus, type View } from "./nav.js";
 import { keysOverlay } from "./keys_overlay.js";
 import { shortcutRepeatGuard, tabCreateKey } from "./tab_create.js";
@@ -374,8 +374,9 @@ const installAffordance = new InstallAffordance();
 
 // Phone notifications and the app-icon badge (#8796), built once for the same
 // reason. The badge is the count of sessions that need the user over every
-// project, written whenever the sessions change and again when the page comes
-// back into view: a push can only raise it, so a request answered elsewhere is
+// project, kept by the control and shown only while notifications are on. It
+// is written whenever the sessions change and again when the page comes back
+// into view: a push can only raise it, so a request answered elsewhere is
 // corrected here.
 const notificationsControl = new NotificationsControl({
   token: () => token,
@@ -383,13 +384,11 @@ const notificationsControl = new NotificationsControl({
   close: () => closeModal(),
 });
 store.subscribe((state) => {
-  if (state.phase === "app") setBadge(state.sessions.filter(hasAttention).length);
+  if (state.phase === "app") notificationsControl.setCount(state.sessions.filter(hasAttention).length);
 });
 document.addEventListener("visibilitychange", () => {
   if (document.visibilityState !== "visible") return;
   resetBadgeMemo();
-  const state = store.get();
-  if (state.phase === "app") setBadge(state.sessions.filter(hasAttention).length);
   void notificationsControl.refresh();
 });
 // The service worker asks an open app to show a session rather than opening a

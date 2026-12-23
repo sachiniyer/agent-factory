@@ -90,3 +90,28 @@ test("a tap with the app open focuses it and asks it to show the session", async
   assert.equal(JSON.stringify(messages), JSON.stringify([{ type: "af-open-session", session: "s-1" }]));
   assert.equal(w.opened.length, 0, "never a second window");
 });
+
+test("a rejected focus() still shows the session: the message goes first", async () => {
+  const order: string[] = [];
+  const win = {
+    url: "https://af.example.ts.net/",
+    focus: async () => { order.push("focus"); throw new Error("not allowed to focus"); },
+    postMessage: (m: { session: string }) => { order.push(`post:${m.session}`); },
+  };
+  const w = loadWorker([win]);
+  await w.fire("notificationclick", { notification: { close: () => {}, data: { session: "s-1" } } });
+  assert.deepEqual(order, ["post:s-1", "focus"]);
+  assert.equal(w.opened.length, 0);
+});
+
+test("when both the message and focus() fail, the session opens in a new window", async () => {
+  const win = {
+    url: "https://af.example.ts.net/",
+    focus: async () => { throw new Error("no"); },
+    postMessage: () => { throw new Error("gone"); },
+  };
+  const w = loadWorker([win]);
+  await w.fire("notificationclick", { notification: { close: () => {}, data: { session: "s-1" } } });
+  assert.equal(w.opened.length, 1);
+  assert.equal(new URL(w.opened[0]!).hash, "#/session/s-1");
+});

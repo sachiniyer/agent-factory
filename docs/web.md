@@ -531,7 +531,8 @@ A device can be notified when a session starts to need you: an attention
 request or an open `af ask` question, the same rows the app marks. The
 notification's title is the session's title and its text is the reason or the
 question; tapping it opens that session (or the app, when several arrived
-together). The app's icon shows how many sessions need you, over all projects.
+together). While notifications are on, the app's icon shows how many sessions
+need you, over all projects; turning them off clears it.
 It works with the app closed, and the phone does not need to be on your
 tailnet to receive one, only to open the session.
 
@@ -547,6 +548,7 @@ The button shows one of these states:
 |---|---|
 | **Off** | Available; turn it on from the dialog. |
 | **On** | This device is notified. |
+| **Not confirmed** | This device is subscribed, but Agent Factory could not confirm it with the daemon; **Try again** in the dialog. |
 | **Blocked** | You denied permission. Allow notifications for the site in the browser's settings. |
 | **Needs the home screen** | An iPhone or iPad browser tab; see below. |
 | **Not available** | The browser has no web push, or the page is not on HTTPS or localhost. |
@@ -559,6 +561,9 @@ screen and opened from there, over HTTPS:
 1. Open Agent Factory in the browser over HTTPS.
 2. Tap **Share**, then **Add to Home Screen**.
 3. Open Agent Factory from the home screen, then turn notifications on there.
+
+The app on the home screen may ask you to sign in again: iOS can keep its
+storage apart from the browser's.
 
 Whether another iOS browser's **Add to Home Screen** gives a full web app
 depends on the browser; the button reads **Needs the home screen** until it

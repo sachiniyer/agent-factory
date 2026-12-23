@@ -262,9 +262,23 @@ self.addEventListener("notificationclick", (event) => {
     const windows = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
     const open = windows.find((c) => new URL(c.url).origin === self.location.origin);
     if (open) {
-      await open.focus();
-      if (session) open.postMessage({ type: "af-open-session", session });
-      return;
+      // The message goes first, so a focus() the browser refuses (it may,
+      // outside a user gesture it still counts) cannot lose the navigation.
+      let posted = !session;
+      try {
+        if (session) open.postMessage({ type: "af-open-session", session });
+        posted = true;
+      } catch {
+        // fall through
+      }
+      let focused = false;
+      try {
+        await open.focus();
+        focused = true;
+      } catch {
+        // fall through
+      }
+      if (posted || focused) return;
     }
     await self.clients.openWindow(new URL(sessionPath(session), self.registration.scope).href);
   })());

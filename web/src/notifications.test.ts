@@ -4,7 +4,9 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 
-import { base64UrlToBytes, notifyCopy, notifyState, sameKey, type NotifyEnv } from "./notifications.js";
+import type { ModalHandle } from "./components.js";
+import { installFakeDom, type FakeElement } from "./fakedom.js";
+import { base64UrlToBytes, NotificationsControl, notifyCopy, notifyState, sameKey, type NotifyDevice, type NotifyEnv } from "./notifications.js";
 
 const ready: NotifyEnv = {
   secure: true, serviceWorker: true, pushManager: true, standaloneProp: false, standalone: false,
@@ -58,4 +60,124 @@ test("base64UrlToBytes and sameKey round-trip a VAPID key", () => {
   other[64] ^= 1;
   assert.ok(!sameKey(other.buffer, bytes));
   assert.ok(!sameKey(null, bytes));
+});
+
+// ---- The control (#8804 review): On means the daemon knows the device, the
+// badge is written only while On, and the dialog never waits on the network.
+
+
+const KEY = "BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4";
+const tick = () => new Promise((r) => setTimeout(r, 0));
+
+function fakeDevice(start: { permission?: NotificationPermission | "unavailable"; subscribed?: boolean } = {}) {
+  const d = {
+    permission: start.permission ?? "default",
+    sub: null as null | { endpoint: string; options: { applicationServerKey: ArrayBuffer }; toJSON(): unknown; unsubscribe(): Promise<boolean> },
+    badges: [] as number[],
+  };
+  const make = (key: Uint8Array) => {
+    const sub = {
+      endpoint: "https://push.example.net/me",
+      options: { applicationServerKey: key.slice().buffer },
+      toJSON: () => ({ endpoint: "https://push.example.net/me", keys: { p256dh: "p", auth: "a" } }),
+      unsubscribe: async () => { d.sub = null; return true; },
+    };
+    d.sub = sub;
+    return sub;
+  };
+  if (start.subscribed) make(base64UrlToBytes(KEY));
+  const device: NotifyDevice = {
+    env: async () => ({ ...ready, permission: d.permission, subscribed: d.sub !== null }),
+    current: async () => d.sub as unknown as PushSubscription | null,
+    subscribe: async (key) => make(key) as unknown as PushSubscription,
+    requestPermission: async () => { d.permission = "granted"; return "granted"; },
+    badge: (n) => { d.badges.push(n); },
+  };
+  return { d, device };
+}
+
+/** Answers each RPC from routes; a route that is a function's promise may never settle. */
+function withDaemon(routes: Record<string, () => Promise<Response>>) {
+  const orig = globalThis.fetch;
+  globalThis.fetch = (async (url: string) => {
+    const method = String(url).split("/").pop()!;
+    const r = routes[method];
+    if (!r) throw new Error(`unexpected ${method}`);
+    return r();
+  }) as typeof fetch;
+  return () => { globalThis.fetch = orig; };
+}
+const ok = (data: unknown) => async () => new Response(JSON.stringify({ data }), { status: 200, headers: { "content-type": "application/json" } });
+const fail = async () => new Response(JSON.stringify({ error: { message: "store unreadable" } }), { status: 500, headers: { "content-type": "application/json" } });
+const never = () => new Promise<Response>(() => {});
+
+function control(device: NotifyDevice) {
+  const opened: ModalHandle[] = [];
+  const c = new NotificationsControl({ token: () => "t", open: (m) => opened.push(m), close: () => {}, device });
+  return { c, opened, last: () => opened[opened.length - 1]!.el as unknown as FakeElement };
+}
+
+test("a subscribe the daemon refuses is undone: the state stays Off", async () => {
+  const dom = installFakeDom();
+  const restore = withDaemon({ NotificationsKey: ok({ public_key: KEY }), NotificationsSubscribe: fail });
+  try {
+    const { d, device } = fakeDevice();
+    const { c, last } = control(device);
+    await c.refresh();
+    c.openDialog();
+    last().querySelector(".af-primary")!.click();
+    for (let i = 0; i < 10; i++) await tick();
+    assert.equal(d.sub, null, "the browser's subscription was removed again");
+    assert.equal(c.getState(), "off");
+    assert.match(last().textContent, /store unreadable/);
+  } finally { restore(); dom.restore(); }
+});
+
+test("the badge is written only while On, and cleared once on leaving On", async () => {
+  const dom = installFakeDom();
+  const restore = withDaemon({ NotificationsKey: ok({ public_key: KEY }), NotificationsSubscribe: ok({}), NotificationsUnsubscribe: ok({}) });
+  try {
+    const { d, device } = fakeDevice({ permission: "granted" });
+    const { c } = control(device);
+    await c.refresh();
+    c.setCount(3);
+    c.setCount(4);
+    assert.deepEqual(d.badges, [], "never written while Off");
+    const on = fakeDevice({ permission: "granted", subscribed: true });
+    const second = control(on.device);
+    await second.c.refresh();
+    second.c.setCount(2);
+    assert.deepEqual(on.d.badges.slice(-1), [2]);
+    on.d.sub = null; // turned off elsewhere
+    await second.c.refresh();
+    second.c.setCount(5);
+    assert.deepEqual(on.d.badges.slice(-1), [0], "cleared once, then left alone");
+  } finally { restore(); dom.restore(); }
+});
+
+test("a tap opens the dialog while the daemon never answers", async () => {
+  const dom = installFakeDom();
+  const restore = withDaemon({ NotificationsKey: never, NotificationsSubscribe: never });
+  try {
+    const { device } = fakeDevice({ permission: "granted", subscribed: true });
+    const { c, opened } = control(device);
+    await c.refresh(); // starts the confirmation, which never ends
+    (c.el as unknown as FakeElement).click();
+    assert.equal(opened.length, 1, "opened at once, from the local state");
+    assert.equal(c.getState(), "on");
+  } finally { restore(); dom.restore(); }
+});
+
+test("a device the daemon could not confirm says so, not a plain On", async () => {
+  const dom = installFakeDom();
+  const restore = withDaemon({ NotificationsKey: ok({ public_key: KEY }), NotificationsSubscribe: fail });
+  try {
+    const { device } = fakeDevice({ permission: "granted", subscribed: true });
+    const { c, last } = control(device);
+    await c.refresh();
+    await c.healing;
+    c.openDialog();
+    assert.match(last().textContent, /could not confirm this device — try again/);
+    assert.match((c.el as unknown as FakeElement).textContent, /Not confirmed/);
+  } finally { restore(); dom.restore(); }
 });

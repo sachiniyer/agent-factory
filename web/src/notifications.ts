@@ -112,62 +112,117 @@ export async function readNotifyEnv(): Promise<NotifyEnv> {
 
 interface SubscriptionJSON { endpoint?: string; keys?: Record<string, string> }
 
+/** The browser's push and badge features, as the control uses them: a seam,
+ *  so tests drive the control without a service worker. */
+export interface NotifyDevice {
+  env(): Promise<NotifyEnv>;
+  current(): Promise<PushSubscription | null>;
+  subscribe(key: Uint8Array<ArrayBuffer>): Promise<PushSubscription>;
+  requestPermission(): Promise<NotificationPermission>;
+  badge(count: number): void;
+}
+
+export const browserDevice: NotifyDevice = {
+  env: readNotifyEnv,
+  current: currentSubscription,
+  subscribe: async (key) => (await navigator.serviceWorker.ready).pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: key }),
+  requestPermission: () => Notification.requestPermission(),
+  badge: setBadge,
+};
+
+const unconfirmedText = "Agent Factory could not confirm this device — try again.";
+
 /** The control in the app bar's tools, and the dialog it opens. Built once, at
- *  the composition root, like the install affordance: it outlives the shell. */
+ *  the composition root, like the install affordance: it outlives the shell.
+ *
+ *  "On" means the daemon knows this device: a subscription the daemon refused
+ *  is undone, and one it could not confirm says so. The badge is written only
+ *  while on, and cleared once on leaving on. Nothing here waits on the network
+ *  before the dialog opens. */
 export class NotificationsControl {
   readonly el: HTMLElement;
   private readonly statusEl: HTMLElement;
+  private readonly device: NotifyDevice;
   private state: NotifyState = "unsupported";
   private secure = true;
   private healed = false;
+  private unconfirmed = false;
+  private count = 0;
+  /** The background confirmation started by refresh, if any; tests await it. */
+  healing: Promise<void> = Promise.resolve();
 
   constructor(private readonly opts: {
     token: () => string | null;
     open: (modal: ModalHandle) => void;
     close: () => void;
-    env?: () => Promise<NotifyEnv>;
+    device?: NotifyDevice;
   }) {
+    this.device = opts.device ?? browserDevice;
     this.statusEl = h("span", { class: "af-notify__status" });
     const sep = h("span", { class: "af-notify__sep" }, " · ");
     sep.setAttribute("aria-hidden", "true");
     const btn = h("button", { type: "button", class: "af-ghost af-notify" }, icon("bell"), h("span", {}, "Notifications"), sep, this.statusEl);
-    btn.addEventListener("click", () => void this.openDialog());
+    btn.addEventListener("click", () => this.openDialog());
     this.el = btn;
     void this.refresh();
   }
 
   getState(): NotifyState { return this.state; }
 
-  /** Re-reads the state. When this browser is subscribed, the subscription is
-   *  sent again once per app open, so a daemon that lost it learns it back. */
+  /** The number of sessions that need the user. Shown on the icon only while
+   *  notifications are on. */
+  setCount(count: number): void {
+    this.count = count;
+    if (this.state === "on") this.device.badge(count);
+  }
+
+  /** Re-reads the state from the browser (local, no network). When this
+   *  browser is subscribed, the daemon is told about it once per app open, in
+   *  the background, so a daemon that lost it learns it back. */
   async refresh(): Promise<NotifyState> {
-    const env = await (this.opts.env ?? readNotifyEnv)();
+    const env = await this.device.env();
     this.secure = env.secure;
-    this.state = notifyState(env);
-    const copy = notifyCopy(this.state, this.secure);
-    this.statusEl.textContent = copy.status;
-    this.el.dataset.state = this.state;
+    this.setState(notifyState(env));
     if (this.state === "on" && !this.healed && this.opts.token() !== null) {
       this.healed = true;
-      await this.heal().catch(() => { this.healed = false; });
+      this.healing = this.heal().then(
+        () => { this.unconfirmed = false; this.paint(); },
+        () => { this.healed = false; this.unconfirmed = true; this.paint(); },
+      );
     }
     return this.state;
   }
 
-  /** Once per app open: subscribed under the daemon's current key, and the
-   *  daemon told about it, so a lost store or a replaced key heals itself.
-   *  Permission is already granted, so re-subscribing asks nothing. */
+  private setState(next: NotifyState): void {
+    const was = this.state;
+    this.state = next;
+    if (next !== "on") this.unconfirmed = false;
+    if (was === "on" && next !== "on") this.device.badge(0);
+    if (next === "on") this.device.badge(this.count);
+    this.paint();
+  }
+
+  private paint(): void {
+    this.statusEl.textContent = this.state === "on" && this.unconfirmed ? "Not confirmed" : notifyCopy(this.state, this.secure).status;
+    this.el.dataset.state = this.state;
+  }
+
+  /** Subscribed under the daemon's current key, and the daemon told about it,
+   *  so a lost store or a replaced key heals itself. Permission is already
+   *  granted, so re-subscribing asks nothing. */
   private async heal(): Promise<void> {
-    let sub = await currentSubscription();
+    const sub = await this.device.current();
     if (!sub) return;
+    await this.send(await this.underKey(sub));
+  }
+
+  /** The subscription, made again under the daemon's key if it differs. */
+  private async underKey(sub: PushSubscription | null): Promise<PushSubscription> {
     const { public_key: key } = await af<{ public_key: string }>("NotificationsKey", {}, this.opts.token() ?? "");
     const want = base64UrlToBytes(key);
-    if (!sameKey(sub.options.applicationServerKey, want)) {
-      await sub.unsubscribe();
-      const reg = await navigator.serviceWorker.ready;
-      sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: want });
-    }
-    await this.send(sub);
+    if (sub && sameKey(sub.options.applicationServerKey, want)) return sub;
+    if (sub) await sub.unsubscribe();
+    return this.device.subscribe(want);
   }
 
   private async send(sub: PushSubscription): Promise<void> {
@@ -175,11 +230,12 @@ export class NotificationsControl {
     await af("NotificationsSubscribe", { endpoint: json.endpoint, keys: { p256dh: json.keys?.p256dh, auth: json.keys?.auth } }, this.opts.token() ?? "");
   }
 
-  private async openDialog(): Promise<void> {
-    await this.refresh();
+  /** Opens from the state already known: a slow daemon never delays the tap. */
+  openDialog(note = ""): void {
     const state = this.state;
+    const unconfirmed = state === "on" && this.unconfirmed;
     const copy = notifyCopy(state, this.secure);
-    const primary = state === "off" ? "Turn on" : state === "on" ? "Send a test notification" : "";
+    const primary = state === "off" ? "Turn on" : unconfirmed ? "Try again" : state === "on" ? "Send a test notification" : "";
     const { handle, body, confirmBtn, cancelBtn } = modalChrome({
       title: "Notifications",
       confirmLabel: primary || "Close",
@@ -187,15 +243,18 @@ export class NotificationsControl {
       onCancel: () => this.opts.close(),
     });
     handle.el.dataset.notifyState = state;
-    body.append(h("p", { class: "af-modal-text" }, copy.text));
+    body.append(h("p", { class: "af-modal-text" }, unconfirmed ? unconfirmedText : copy.text));
     if (copy.steps) body.append(h("ol", { class: "af-notify__steps" }, ...copy.steps.map((s) => h("li", {}, s))));
     if (state === "on") {
-      body.append(h("p", { class: "af-modal-text af-notify__note" },
-        "A request answered elsewhere lowers the count when you next open the app."));
+      if (!unconfirmed) {
+        body.append(h("p", { class: "af-modal-text af-notify__note" },
+          "A request answered elsewhere lowers the count when you next open the app."));
+      }
       const off = h("button", { type: "button", class: "af-ghost af-notify__off" }, "Turn off");
       off.addEventListener("click", () => void this.run(handle, () => this.turnOff(), "Notifications are off for this device."));
-      cancelBtn.before(off);
+      cancelBtn.parentNode?.insertBefore(off, cancelBtn);
     }
+    if (note) body.append(h("p", { class: "af-modal-text af-notify__result", role: "status" }, note));
     cancelBtn.textContent = "Close";
     if (!primary) {
       confirmBtn.hidden = true;
@@ -204,8 +263,10 @@ export class NotificationsControl {
       e.preventDefault();
       if (state === "off") {
         // Ask from the tap itself, before any await: iOS refuses otherwise.
-        const asked = Notification.requestPermission();
+        const asked = this.device.requestPermission();
         void this.run(handle, () => this.turnOn(asked), "");
+      } else if (unconfirmed) {
+        void this.run(handle, () => this.confirm(), "This device is confirmed.");
       } else if (state === "on") {
         void this.run(handle, () => this.test(), "");
       } else {
@@ -222,10 +283,10 @@ export class NotificationsControl {
     handle.setError(null);
     try {
       const note = (await action()) || done;
+      await this.refresh();
       handle.setBusy(false);
       this.opts.close();
-      await this.openDialog();
-      if (note) document.querySelector<HTMLElement>(".af-modal-card .af-modal-body")?.append(h("p", { class: "af-modal-text af-notify__result", role: "status" }, note));
+      this.openDialog(note);
     } catch (err) {
       handle.setBusy(false);
       handle.setError(err instanceof Error ? err.message : String(err));
@@ -236,32 +297,41 @@ export class NotificationsControl {
   private async turnOn(asked: Promise<NotificationPermission>): Promise<string> {
     const permission = await asked;
     if (permission !== "granted") {
-      await this.refresh();
       throw new Error(permission === "denied" ? "Notifications were blocked. Allow them in the browser's site settings." : "Notifications were not allowed.");
     }
-    const token = this.opts.token() ?? "";
-    const { public_key: key } = await af<{ public_key: string }>("NotificationsKey", {}, token);
-    const reg = await navigator.serviceWorker.ready;
-    let sub = await reg.pushManager.getSubscription();
-    if (!sub) sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: base64UrlToBytes(key) });
-    await this.send(sub);
+    const sub = await this.underKey(await this.device.current());
+    try {
+      await this.send(sub);
+    } catch (err) {
+      // The daemon does not know this device: a subscription left in place
+      // would read On while nothing ever arrives.
+      await sub.unsubscribe().catch(() => {});
+      throw err;
+    }
     this.healed = true;
+    this.unconfirmed = false;
     return "Notifications are on. Send a test to check this device.";
   }
 
+  private async confirm(): Promise<string> {
+    await this.heal();
+    this.healed = true;
+    this.unconfirmed = false;
+    return "";
+  }
+
   private async turnOff(): Promise<string> {
-    const sub = await currentSubscription();
+    const sub = await this.device.current();
     if (sub) {
       const endpoint = sub.endpoint;
       await sub.unsubscribe();
       await af("NotificationsUnsubscribe", { endpoint }, this.opts.token() ?? "");
     }
-    setBadge(0);
     return "";
   }
 
   private async test(): Promise<string> {
-    const sub = await currentSubscription();
+    const sub = await this.device.current();
     if (!sub) throw new Error("This device is no longer subscribed. Turn notifications on again.");
     const r = await af<{ sent: boolean; error?: string }>("NotificationsTest", { endpoint: sub.endpoint }, this.opts.token() ?? "");
     if (!r.sent) throw new Error(`The test was not sent: ${r.error ?? "unknown error"}.`);
@@ -271,9 +341,7 @@ export class NotificationsControl {
 
 let lastBadge = -1;
 
-/** Sets the app-icon badge where the browser has one. Called with the count of
- *  sessions that need the user whenever the sessions change and when the page
- *  becomes visible, so a request answered elsewhere lowers it on the next open. */
+/** Writes the app-icon badge where the browser has one, skipping a repeat. */
 export function setBadge(count: number): void {
   const nav = navigator as Navigator & { setAppBadge?: (n?: number) => Promise<void>; clearAppBadge?: () => Promise<void> };
   if (count === lastBadge || !nav.setAppBadge) return;
@@ -282,8 +350,8 @@ export function setBadge(count: number): void {
   void done?.catch(() => { lastBadge = -1; });
 }
 
-/** Forgets the last badge written, so the next setBadge writes it again: the
- *  worker may have changed it while the page was hidden. */
+/** Forgets the last badge written, so the next write happens: the worker may
+ *  have changed it while the page was hidden. */
 export function resetBadgeMemo(): void {
   lastBadge = -1;
 }
