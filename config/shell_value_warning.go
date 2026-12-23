@@ -42,6 +42,7 @@ import (
 var warnedShellValueKeys = []string{
 	"hook_credentials.push_token_command",
 	"move_cmd",
+	"archive_cleanup_command",
 	"on_archive_command",
 	"post_worktree_commands",
 	"program_overrides",
@@ -169,6 +170,7 @@ func warnGlobalShellValues(config *Config, prettyConfigPath string) {
 	values.addMap("program_overrides", config.ProgramOverrides, overrideDefaults, detectedClaudeNote)
 	values.add("on_archive_command", config.OnArchiveCommand)
 	values.add("move_cmd", config.MoveCmd)
+	values.add("archive_cleanup_command", config.ArchiveCleanupCommand)
 	values.add("sandbox.ssh", config.SandboxSSH)
 	values.add("hook_credentials.push_token_command", config.HookCredentials.PushTokenCommand)
 	values.warnExecSeparator(prettyConfigPath)

@@ -328,6 +328,13 @@ type Config struct {
 	// a checked-in value is a load error, not a warning. The user writes the
 	// script; the repo only ever has a session worth moving.
 	MoveCmd string `json:"move_cmd,omitempty" toml:"move_cmd,omitempty"`
+	// ArchiveCleanupCommand and ArchiveCleanupAfter are the archive cleanup hook
+	// (#6316): once an archived session has been archived for ArchiveCleanupAfter,
+	// the daemon runs ArchiveCleanupCommand for it. af itself deletes nothing;
+	// what the command removes is the operator's choice. Global-only, like
+	// MoveCmd, because af executes it; both must be set or nothing runs.
+	ArchiveCleanupCommand string `json:"archive_cleanup_command,omitempty" toml:"archive_cleanup_command,omitempty"`
+	ArchiveCleanupAfter   string `json:"archive_cleanup_after,omitempty" toml:"archive_cleanup_after,omitempty"`
 	// AutoUpdate controls the startup self-update check. It defaults to true:
 	// af checks the configured release channel on launch and applies newer
 	// releases automatically. Set false to opt out on this machine.
