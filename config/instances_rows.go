@@ -44,7 +44,7 @@ type InstanceRowsWrite struct {
 // every row in it: on a home with thousands of archived rows that is the
 // difference between milliseconds and most of a second per row change. A file
 // that is not provably at the current schema takes the ordinary migrating read
-// and is written back through SaveRepoInstances, exactly as before.
+// and is written back whole through SaveRepoInstances.
 func UpdateRepoInstanceRows(repoID string, fn func(keys []InstanceRowKey) (map[int]json.RawMessage, error)) (InstanceRowsWrite, error) {
 	path, err := repoInstancesPath(repoID)
 	if err != nil {

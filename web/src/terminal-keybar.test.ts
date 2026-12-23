@@ -900,3 +900,31 @@ test("a paste waits behind a pending composition commit like other positional in
   t.mock.timers.tick(0);
   assert.deepEqual(writes, ["字", "\x1b[200~tail\x1b[201~"]);
 });
+
+test("#8736 the bar's Esc only stops voice input while it listens; nothing reaches the agent", async () => {
+  // A phone has no hardware Esc: this key is its Esc, and it sends bytes, not a keydown.
+  class Listening {
+    lang = ""; continuous = false; interimResults = false;
+    onresult = null; onerror = null; onend = null;
+    start(): void {} stop(): void {} abort(): void {}
+  }
+  const g = globalThis as Record<string, unknown>;
+  g.webkitSpeechRecognition = Listening;
+  try {
+    const { setVoicePrivacyPrompt, voiceInput } = await import("./voice-input.js");
+    setVoicePrivacyPrompt(async () => true);
+    const voice = voiceInput();
+    const { keybar, writes } = pastingKeybar();
+    Object.assign(keybar, { applicationCursor: () => false });
+    const target = { paste() {}, notice() {}, focus() {}, sheet() {}, continues: () => false };
+    await voice.start(target);
+    assert.equal(voice.state(), "listening");
+    keybar.sendBarKey("Esc");
+    assert.equal(voice.state(), "idle", "Esc stopped listening");
+    assert.deepEqual(writes, [], "and sent nothing to the agent");
+    keybar.sendBarKey("Esc");
+    assert.deepEqual(writes, ["\x1b"], "when idle, Esc is Esc again");
+  } finally {
+    delete g.webkitSpeechRecognition;
+  }
+});

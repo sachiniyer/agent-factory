@@ -3,7 +3,6 @@ package session
 import (
 	"errors"
 	"fmt"
-	"regexp"
 	"strings"
 	"time"
 
@@ -11,10 +10,6 @@ import (
 	"github.com/sachiniyer/agent-factory/internal/pathutil"
 	"github.com/sachiniyer/agent-factory/session/tmux"
 )
-
-// codexConversationIDRe is the shape a Codex rollout UUID takes — the same
-// spelling codexConversationIDFromPath extracts from a rollout filename.
-var codexConversationIDRe = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
 
 // ValidateSettableConversation proves an operator-supplied provider
 // conversation id belongs to THIS session's live store and launch, and returns
@@ -68,7 +63,7 @@ func ValidateSettableConversation(i *Instance, id string) (AgentConversationData
 			"session %q uses %s: af can only inspect a Codex rollout store, so its conversation id cannot be set this way",
 			i.Title, shown)
 	}
-	if !codexConversationIDRe.MatchString(id) {
+	if !providerConversationIDRE.MatchString(id) {
 		return AgentConversationData{}, fmt.Errorf(
 			"%q is not a Codex conversation id (a UUID, as it appears in a rollout-…-<uuid>.jsonl filename)", id)
 	}

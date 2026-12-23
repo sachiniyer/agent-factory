@@ -263,7 +263,7 @@ func TestServiceAuthors(t *testing.T) {
 	if err != nil || add.Doc != "risks.md" || add.Commit == "" {
 		t.Fatalf("add-doc = %+v, %v", add, err)
 	}
-	c, err := svc.Changes(sessA)
+	c, err := svc.ChangesOf(sessA, "")
 	if err != nil {
 		t.Fatal(err)
 	}

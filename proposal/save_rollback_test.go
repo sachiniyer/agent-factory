@@ -38,7 +38,7 @@ func TestChangesPublishesTheSnapshotItTakes(t *testing.T) {
 
 	editOnDisk(t, store, "p", "goals.md", "disk edit\n")
 	bumpMtime(t, filepath.Join(store.SlugPath("p"), "goals.md"))
-	if _, err := svc.Changes(sessA); err != nil {
+	if _, err := svc.ChangesOf(sessA, ""); err != nil {
 		t.Fatal(err)
 	}
 	head, _ := store.Head()

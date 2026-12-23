@@ -32,10 +32,7 @@ func sweepStartupTabCleanup(manager *Manager) {
 		// Persist through the targeted per-repo writer, the single-writer direction
 		// of #960 — a whole-list SaveInstances here would rewrite every sibling
 		// record to retire one session's handles.
-		root := instance.GetRepoPath()
-		if root == "" {
-			root = instance.Path
-		}
+		root := instanceConfigRoot(instance)
 		data := instance.ToInstanceData()
 		if err := persistInstanceData(config.RepoIDFromRoot(root), data); err != nil {
 			log.WarningLog.Printf(
