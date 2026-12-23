@@ -321,6 +321,9 @@ func (m *Manager) findArchivedOnlyCollisionLocked(repoID, repoPath, title string
 	// availability error would say the title is taken without saying that
 	// something is actively doing something about it. Naming the in-flight
 	// operation is what makes "retry in a moment" the obvious next step.
+	if err := m.archiveCleanupBusyLocked(archivedKey, archived.Title); err != nil {
+		return nil, "", fmt.Errorf("cannot reuse session name %q: %w", title, err)
+	}
 	if _, busy := m.killsInFlight[archivedKey]; busy {
 		return nil, "", fmt.Errorf("cannot reuse session name %q: an operation is already in progress for the archived session %q; retry once it finishes",
 			title, archived.Title)

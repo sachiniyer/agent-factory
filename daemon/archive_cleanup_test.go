@@ -120,7 +120,9 @@ func TestArchiveCleanupPass_BacklogRestartContinuesWithoutRepeats(t *testing.T) 
 	require.NoError(t, err)
 	assert.Len(t, st.Done, 499)
 	assert.Empty(t, st.Failed, "an attempt cut off by shutdown is handed back")
-	assert.Equal(t, ids[0], st.Done[0], "oldest archive first")
+	assert.Contains(t, st.Done, ids[0], "oldest archive first")
+	assert.Contains(t, st.Done, ids[498])
+	assert.NotContains(t, st.Done, ids[499], "the interrupted run is not done")
 
 	// A new daemon on the same AF home, with the same rows.
 	restarted := archiveCleanupTestManagerSameHome(t, manager)
@@ -194,7 +196,8 @@ func TestArchiveCleanupPass_RetriesThenGivesUp(t *testing.T) {
 	manager.runArchiveCleanupPass(context.Background())
 	st, err = loadArchiveCleanupState()
 	require.NoError(t, err)
-	assert.Equal(t, []string{ids[0]}, st.Done)
+	assert.Len(t, st.Done, 1)
+	assert.Contains(t, st.Done, ids[0])
 	assert.Empty(t, st.Failed)
 }
 
@@ -263,4 +266,17 @@ func TestArchiveCleanupLoop_DoesNotBlockArchiveOrShutdown(t *testing.T) {
 	require.NoError(t, err)
 	assert.Empty(t, st.Failed, "the attempt shutdown interrupted is handed back")
 	assert.Empty(t, st.Done)
+}
+
+// TestArchiveCleanupFinished_IsPerArchive: a finished run covers the archive it
+// ran for. A session restored and archived again has a new archive time, so it
+// is due again; the same archive is not.
+func TestArchiveCleanupFinished_IsPerArchive(t *testing.T) {
+	first := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	data := session.InstanceData{ID: "s", ArchivedAt: first}
+	st := archiveCleanupState{Done: map[string]string{"s": archiveCleanupStamp(data)}}
+	assert.True(t, archiveCleanupFinished(st, data))
+	data.ArchivedAt = first.Add(48 * time.Hour)
+	assert.False(t, archiveCleanupFinished(st, data))
+	assert.False(t, archiveCleanupFinished(archiveCleanupState{}, data))
 }

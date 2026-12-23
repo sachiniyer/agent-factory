@@ -87,3 +87,30 @@ func TestSessionsPrune_IDExcludesOtherScopes(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "--id")
 }
+
+// TestSessionsPrune_IDResumedPruneIsNotARefusal: an apply that finishes an
+// interrupted prune lists the row as pruned and then, re-judging the tombstone,
+// as skipped "already pruned". The run did what was asked, so it exits 0.
+func TestSessionsPrune_IDResumedPruneIsNotARefusal(t *testing.T) {
+	setupRepoForCmd(t)
+	resetPruneFlags(t)
+	repoFlag = ""
+	sessionsPruneOlderThanStr = "30d"
+	sessionsPruneIDFlag = "id-resumed"
+	sessionsPruneApplyFlag = true
+	sessionsPruneYesFlag = true
+
+	stubPruneDaemon(t, func(req daemon.PruneSessionsRequest) (daemon.PruneSessionsResponse, error) {
+		resp := daemon.PruneSessionsResponse{OK: true, Candidates: []daemon.PruneCandidate{},
+			Skipped: []daemon.PruneSkippedEntry{{ID: "id-resumed", Title: "resumed",
+				Interrupted: !req.Apply, Reason: "a prune of this archive was interrupted"}}}
+		if req.Apply {
+			resp.Applied = true
+			resp.Pruned = []daemon.PrunedEntry{{ID: "id-resumed", Title: "resumed"}}
+			resp.Skipped[0].Reason = "already pruned"
+		}
+		return resp, nil
+	})
+	_, err := runCmdCaptureStdout(t, sessionsPruneCmd, nil)
+	require.NoError(t, err)
+}

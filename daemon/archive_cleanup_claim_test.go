@@ -9,6 +9,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/sachiniyer/agent-factory/session"
 )
 
 // TestArchiveCleanup_ClaimFencesRestoreButAdmitsPrune is the #6316 Codex P1:
@@ -74,7 +76,7 @@ func TestArchiveCleanup_ClaimFencesRestoreButAdmitsPrune(t *testing.T) {
 func TestArchiveCleanup_ClaimOutlivesTheCommandWhilePruneRuns(t *testing.T) {
 	manager, repoID, _ := newStatusTestManager(t)
 	ids := seedArchivedRows(t, manager, repoID, 1)
-	key, ok := manager.claimArchiveCleanup(ids[0], time.Millisecond)
+	key, _, ok := manager.claimArchiveCleanup(ids[0], time.Millisecond)
 	require.True(t, ok)
 	require.NoError(t, manager.claimPruneOperation(repoID, key, ids[0], 0, 0))
 	manager.releaseArchiveCleanup(key)
@@ -100,6 +102,48 @@ func TestArchiveCleanup_ClaimRefusesABusySession(t *testing.T) {
 	manager.mu.Lock()
 	manager.killsInFlight[key] = struct{}{}
 	manager.mu.Unlock()
-	_, ok := manager.claimArchiveCleanup(ids[0], time.Millisecond)
+	_, _, ok := manager.claimArchiveCleanup(ids[0], time.Millisecond)
 	assert.False(t, ok)
+}
+
+// TestArchiveCleanup_CommandGetsTheRowReadUnderTheClaim is the second #6316
+// Codex P1: a due session renamed for reuse after the pass took its snapshot
+// moves to a new archive path, and the command must be handed that path — the
+// old one may by then hold another session's work.
+func TestArchiveCleanup_CommandGetsTheRowReadUnderTheClaim(t *testing.T) {
+	manager, repoID, _ := archiveCleanupTestManager(t, "true")
+	ids := seedArchivedRows(t, manager, repoID, 1)
+	id := ids[0]
+
+	prev := archiveCleanupBeforeClaim
+	t.Cleanup(func() { archiveCleanupBeforeClaim = prev })
+	archiveCleanupBeforeClaim = func(claimID string) {
+		// What renameArchivedForReuseLocked does to the row: same id and archive
+		// age, new title, branch and archive path, re-keyed under the new title.
+		manager.mu.Lock()
+		defer manager.mu.Unlock()
+		oldKey := daemonInstanceKey(repoID, claimID)
+		data := manager.instances[oldKey].ToInstanceData()
+		data.Title = claimID + " (archived)"
+		data.Branch = "af/renamed"
+		data.Worktree.WorktreePath = "/archives/renamed"
+		data.Worktree.SessionName = data.Title
+		renamed, err := session.FromInstanceData(data)
+		require.NoError(t, err)
+		delete(manager.instances, oldKey)
+		manager.instances[daemonInstanceKey(repoID, data.Title)] = renamed
+	}
+
+	var got []session.InstanceData
+	stubArchiveCleanupRun(t, func(_ context.Context, _ string, d session.InstanceData, _ []string) error {
+		got = append(got, d)
+		return nil
+	})
+	manager.runArchiveCleanupPass(context.Background())
+
+	require.Len(t, got, 1)
+	assert.Equal(t, id, got[0].ID)
+	assert.Equal(t, "/archives/renamed", got[0].Worktree.WorktreePath)
+	assert.Equal(t, "af/renamed", got[0].Branch)
+	assert.Equal(t, id+" (archived)", got[0].Title)
 }

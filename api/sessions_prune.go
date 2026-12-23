@@ -152,7 +152,7 @@ refuses with guidance; pass --daemon-url or start af first.`,
 		}
 		if pruneID != "" {
 			for _, sk := range resp.Skipped {
-				if sk.ID == pruneID && !prunedForgotten(resp, pruneID) {
+				if sk.ID == pruneID && !prunedOrForgotten(resp, pruneID) {
 					// The JSON above is the answer; stderr carries the one line a
 					// hook's log excerpt needs, and the exit status says "refused".
 					silenceCobraOutput()
@@ -232,10 +232,16 @@ func applyPrunePlan(cmd *cobra.Command, req daemon.PruneSessionsRequest, plan da
 	})
 }
 
-// prunedForgotten reports whether --forget-record dropped id's record: the row
-// is listed as skipped for its worktree, but the operator asked for exactly
-// that outcome, so it is not a refusal.
-func prunedForgotten(resp daemon.PruneSessionsResponse, id string) bool {
+// prunedOrForgotten reports whether this run finished id: an apply that
+// resumed an interrupted prune lists the row as pruned and then, re-judging the
+// tombstone, as skipped ("already pruned"); --forget-record lists a dropped
+// record as skipped for its worktree. Neither is a refusal.
+func prunedOrForgotten(resp daemon.PruneSessionsResponse, id string) bool {
+	for _, p := range resp.Pruned {
+		if p.ID == id {
+			return true
+		}
+	}
 	for _, f := range resp.Forgotten {
 		if f.ID == id {
 			return true

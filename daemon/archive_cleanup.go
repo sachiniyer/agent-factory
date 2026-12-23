@@ -46,6 +46,22 @@ const archiveCleanupMaxAttempts = 3
 
 const archiveCleanupStateFile = "archive_cleanup.json"
 
+// archiveCleanupStamp names one archive of a session: its archive time.
+func archiveCleanupStamp(data session.InstanceData) string {
+	return session.ArchiveTimeFor(data).UTC().Format(time.RFC3339Nano)
+}
+
+// archiveCleanupFinished reports whether the command already finished for this
+// archive of the session.
+func archiveCleanupFinished(st archiveCleanupState, data session.InstanceData) bool {
+	stamp, ok := st.Done[data.ID]
+	return ok && stamp == archiveCleanupStamp(data)
+}
+
+// archiveCleanupBeforeClaim is a test seam fired between the pass's snapshot and
+// each claim. Nil in production.
+var archiveCleanupBeforeClaim func(id string)
+
 // archiveCleanupRun runs the command for one session. A var so tests can stand
 // in for the shell.
 var archiveCleanupRun = runArchiveCleanupCommand
@@ -54,11 +70,13 @@ var archiveCleanupRun = runArchiveCleanupCommand
 // repeating finished runs or resetting the retry budget. Failed counts belong
 // to Command: a changed command starts every failed session afresh. An attempt
 // is counted before the command starts, so a run cut off by a crash still
-// counts; one cut off by an orderly shutdown is handed back.
+// counts; one cut off by an orderly shutdown is handed back. Done maps a
+// session id to the archive time of the archive the command finished, so a
+// session restored and archived again is due again.
 type archiveCleanupState struct {
-	Command string         `json:"command"`
-	Done    []string       `json:"done,omitempty"`
-	Failed  map[string]int `json:"failed,omitempty"`
+	Command string            `json:"command"`
+	Done    map[string]string `json:"done,omitempty"`
+	Failed  map[string]int    `json:"failed,omitempty"`
 }
 
 func archiveCleanupStatePath() (string, error) {
@@ -93,7 +111,6 @@ func saveArchiveCleanupState(st archiveCleanupState) error {
 	if err != nil {
 		return err
 	}
-	sort.Strings(st.Done)
 	raw, err := json.Marshal(st)
 	if err != nil {
 		return err
@@ -178,9 +195,8 @@ func (m *Manager) runArchiveCleanupPass(ctx context.Context) {
 	if st.Failed == nil {
 		st.Failed = map[string]int{}
 	}
-	done := make(map[string]bool, len(st.Done))
-	for _, id := range st.Done {
-		done[id] = true
+	if st.Done == nil {
+		st.Done = map[string]string{}
 	}
 
 	m.mu.Lock()
@@ -193,17 +209,16 @@ func (m *Manager) runArchiveCleanupPass(ctx context.Context) {
 	for _, inst := range instances {
 		data := inst.ToInstanceData()
 		known[data.ID] = true
-		if archiveCleanupDue(data, after, now) && !done[data.ID] && st.Failed[data.ID] < archiveCleanupMaxAttempts {
+		if archiveCleanupDue(data, after, now) && !archiveCleanupFinished(st, data) && st.Failed[data.ID] < archiveCleanupMaxAttempts {
 			due = append(due, data)
 		}
 	}
 	// Forget sessions that no longer exist — but only when every repo loaded,
 	// or an unreadable repo's finished sessions would run again once it loads.
 	if complete {
-		st.Done = st.Done[:0]
-		for id := range done {
-			if known[id] {
-				st.Done = append(st.Done, id)
+		for id := range st.Done {
+			if !known[id] {
+				delete(st.Done, id)
 			}
 		}
 		for id := range st.Failed {
@@ -222,7 +237,7 @@ func (m *Manager) runArchiveCleanupPass(ctx context.Context) {
 	if len(due) > 0 {
 		log.InfoLog.Printf("archive cleanup: %d archived session(s) due", len(due))
 	}
-	for _, data := range due {
+	for _, snapshot := range due {
 		if ctx.Err() != nil {
 			return
 		}
@@ -232,8 +247,19 @@ func (m *Manager) runArchiveCleanupPass(ctx context.Context) {
 		if !ok || current != command || currentAfter != after {
 			return
 		}
-		key, ok := m.claimArchiveCleanup(data.ID, after)
+		if archiveCleanupBeforeClaim != nil {
+			archiveCleanupBeforeClaim(snapshot.ID)
+		}
+		// Only the stable id carries over from the snapshot. Everything the
+		// command and the log see comes from the row as read under the claim: a
+		// rename-for-reuse since the snapshot moves the archive and changes the
+		// title and branch, and the old path may now hold another session's work.
+		key, data, ok := m.claimArchiveCleanup(snapshot.ID, after)
 		if !ok {
+			continue
+		}
+		if archiveCleanupFinished(st, data) {
+			m.releaseArchiveCleanup(key)
 			continue
 		}
 		st.Failed[data.ID]++
@@ -256,7 +282,7 @@ func (m *Manager) runArchiveCleanupPass(ctx context.Context) {
 			return
 		case runErr == nil:
 			delete(st.Failed, data.ID)
-			st.Done = append(st.Done, data.ID)
+			st.Done[data.ID] = archiveCleanupStamp(data)
 			log.InfoLog.Printf("archive cleanup: ran for session %q (%s)", data.Title, data.ID)
 		case attempt >= archiveCleanupMaxAttempts:
 			log.WarningLog.Printf("archive cleanup: giving up on session %q (%s) after %d attempts; its archive at %s is left as it is: %v",
@@ -283,11 +309,13 @@ type archiveCleanupClaim struct {
 	released bool
 }
 
-// claimArchiveCleanup claims the session, then re-judges it with the claim
-// held: an operation that started earlier holds killsInFlight and is refused
-// here, and one that finished since the snapshot is seen by the re-read — so a
-// restored session is never handed to the command.
-func (m *Manager) claimArchiveCleanup(id string, after time.Duration) (string, bool) {
+// claimArchiveCleanup claims the session, then reads and re-judges it with the
+// claim held: an operation that started earlier holds killsInFlight and is
+// refused here, and one that finished since the snapshot is seen by the re-read
+// — so a restored session is never handed to the command. The data it returns
+// is the only data the command may be given: nothing can move the row while
+// the claim is held (rename-for-reuse refuses a claimed row too).
+func (m *Manager) claimArchiveCleanup(id string, after time.Duration) (string, session.InstanceData, bool) {
 	var key string
 	var inst *session.Instance
 	m.mu.Lock()
@@ -299,20 +327,21 @@ func (m *Manager) claimArchiveCleanup(id string, after time.Duration) (string, b
 	}
 	if inst == nil {
 		m.mu.Unlock()
-		return "", false
+		return "", session.InstanceData{}, false
 	}
 	if _, busy := m.killsInFlight[key]; busy {
 		m.mu.Unlock()
-		return "", false
+		return "", session.InstanceData{}, false
 	}
 	m.killsInFlight[key] = struct{}{}
 	m.archiveCleanupClaims[key] = &archiveCleanupClaim{started: time.Now()}
 	m.mu.Unlock()
-	if !archiveCleanupDue(inst.ToInstanceData(), after, time.Now()) {
+	data := inst.ToInstanceData()
+	if !archiveCleanupDue(data, after, time.Now()) {
 		m.releaseArchiveCleanup(key)
-		return "", false
+		return "", session.InstanceData{}, false
 	}
-	return key, true
+	return key, data, true
 }
 
 // releaseArchiveCleanup ends the command's hold on the claim — on success,
