@@ -1471,6 +1471,32 @@ the host. The file carries `global_agent_skills`, `worktree_root`, `branch_prefi
 edits and hooks saved in the TUI included. It never carries `sandbox.ssh`, `hosts`,
 `move_cmd` or accounts.
 
+### Setup hooks on the sandbox
+
+`post_worktree_commands` run inside the sandbox, in the session's worktree,
+while the agent starts, as they do beside a local session. The daemon follows the run
+over the agent-server (#5571 W2.6), so it behaves like a local one:
+
+- **The agent's start budget waits for it.** A slow but working setup does not
+  fail the create: the readiness timeout starts when the run ends, and it waits for at most ten
+  minutes. A run still going then is logged in the daemon log with its last output, and the
+  budget starts anyway.
+- **The row shows it.** While it runs, the TUI and web rails show
+  `setup running <age>` and the running entry's last output line, and
+  `af sessions get` carries `setup_running` (see
+  [http-api.md](http-api.md#setup-running)).
+- **A failure is reported without ssh.** Each failed entry is noted on the row
+  as `af setup hook failed: post_worktree_commands entry "<command>" failed: …`.
+  The note gives the exit status, the log's path on the host and the log's last
+  lines. The same note goes to the daemon log. The full output stays in the
+  host's `~/.agent-factory/logs/hooks/`.
+
+The daemon stops following a run when the agent-server stops answering for
+about thirty seconds, and it does not resume following after a daemon restart.
+In both cases the start budget starts at once, which is how it behaved before this
+change. An agent-server older than the daemon reports nothing, and the session
+behaves the same way.
+
 Operator-chosen `[remote_env]` values (#8236) travel by a separate channel —
 never through the policy file: the resolved pairs stream over the session's
 connection stdin into a `0600` env file in the session directory, which the

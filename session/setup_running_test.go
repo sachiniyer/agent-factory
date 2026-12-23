@@ -148,3 +148,11 @@ func TestRemoteSetupStopsFollowingAnUnansweringServer(t *testing.T) {
 	}
 	assert.Nil(t, inst.SetupRunningSnapshot())
 }
+
+// The wire names daemon/agentserver_headless_workspace.go's
+// agentSetupStatusResponse serves.
+func TestRemoteSetupStatusWireNames(t *testing.T) {
+	var st agentSetupStatusResp
+	require.NoError(t, json.Unmarshal([]byte(`{"running":true,"since":"1970-01-01T00:00:01Z","output":["a"],"failed":["b"]}`), &st))
+	assert.Equal(t, agentSetupStatusResp{Running: true, Since: time.Unix(1, 0).UTC(), Output: []string{"a"}, Failed: []string{"b"}}, st)
+}
