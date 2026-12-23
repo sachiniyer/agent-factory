@@ -272,3 +272,12 @@ func TestBranchTipIsExact(t *testing.T) {
 	require.NoError(t, err)
 	require.NotEmpty(t, tip)
 }
+
+// #8656 5b review: a move back needs only what deletes the sandbox, which the
+// row records — not the project's current hooks.
+func TestMoveBackTeardownRefusal(t *testing.T) {
+	inst := &Instance{Title: "back"}
+	require.ErrorContains(t, inst.MoveBackTeardownRefusal(), "records no delete_cmd")
+	inst.runtimeTeardown = func() error { return nil }
+	require.NoError(t, inst.MoveBackTeardownRefusal())
+}

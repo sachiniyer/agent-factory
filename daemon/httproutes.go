@@ -797,6 +797,14 @@ var internalHTTPRoutes = []HTTPRoute{
 		handler:     func(cs *controlServer) http.HandlerFunc { return rpcHandler(cs.HandoffSessionBackend) },
 	},
 	{
+		// Not sandbox-allowed, like the move it previews (#8656).
+		Method:      http.MethodPost,
+		Path:        "/v1/" + CheckSessionMoveMethod,
+		Description: "Check whether a session can move to a backend now, moving nothing: every refusal, and a move back's ignored files. Not served to sandbox callers.",
+		requestType: reflect.TypeOf(HandoffSessionRequest{}),
+		handler:     func(cs *controlServer) http.HandlerFunc { return rpcHandler(cs.CheckSessionMove) },
+	},
+	{
 		Method:      http.MethodPost,
 		Path:        "/v1/Preview",
 		Description: "Capture a session tab's content (daemon-sole-capturer render path for the TUI: remote/scroll/preview).",

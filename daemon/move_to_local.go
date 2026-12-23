@@ -129,7 +129,8 @@ func (st *toLocalSteps) SyncAccount(_ context.Context, s move.Session, _ move.Ho
 		if _, _, err := st.source.RemoteMoveConversation("", "", true); err != nil {
 			return fmt.Errorf("carrying the conversation back: %w", err)
 		}
-		st.carryReason = "the sandbox holds no conversation for this session, so the agent starts a fresh conversation with the usual brief"
+		// Nothing failed: the reply's carry_failure stays empty, and the CLI
+		// says in its text that there was no conversation.
 		return nil
 	}
 	resp, archive, err := st.source.RemoteMoveConversation(st.conv.ID, st.tmp, false)
@@ -249,6 +250,6 @@ func (st *toLocalSteps) ReleaseSource(ctx context.Context, s move.Session) error
 	if err := st.source.TeardownRemoteForMove(); err != nil {
 		return fmt.Errorf("moved to local, but tearing the sandbox down failed (it is retried at the next daemon start): %w", err)
 	}
-	st.leftBehind = session.MoveSafeList(st.admitted.Ignored)
+	st.ignoredDeleted = st.admitted.Ignored
 	return nil
 }

@@ -9,6 +9,7 @@ import (
 	"github.com/sachiniyer/agent-factory/apiclient"
 	"github.com/sachiniyer/agent-factory/daemon"
 	"github.com/sachiniyer/agent-factory/log"
+	"github.com/sachiniyer/agent-factory/session"
 	"github.com/sachiniyer/agent-factory/session/tmux"
 )
 
@@ -18,11 +19,15 @@ var (
 	sessionsHandoffAccount string
 	sessionsHandoffBackend string
 	sessionsHandoffDiscard bool
+	sessionsHandoffDryRun  bool
 )
 
 // handoffSessionViaDaemon is the daemon seam, matching the other session verbs
 // in api/sessions.go so tests can substitute it.
 var handoffSessionViaDaemon = routedHandoffSession
+
+// checkSessionMoveViaDaemon is --dry-run's daemon seam.
+var checkSessionMoveViaDaemon = routedCheckSessionMove
 
 var sessionsHandoffCmd = &cobra.Command{
 	Use:   "handoff <title>",
@@ -121,7 +126,11 @@ can do neither refuses or rolls back the move, so the sandbox is deleted only
 once its conversation is here. Only claude and codex conversations come back;
 other agents are refused. Files the sandbox's git ignores refuse the move,
 listed, unless --discard-ignored leaves them to be deleted with the sandbox
-(left_behind names them).
+(the output's ignored_deleted lists them; left_behind is set only by a move to
+hook).
+
+--dry-run, with --backend, checks a move without making it: the output lists
+every refusal, a move back's ignored files, and whether it would move.
 See docs/backends.md for the limits.
 
 Examples:
@@ -136,7 +145,7 @@ Examples:
 		defer log.Close()
 
 		title := args[0]
-		if sessionsHandoffBackend != "" || sessionsHandoffDiscard {
+		if sessionsHandoffBackend != "" || sessionsHandoffDiscard || sessionsHandoffDryRun {
 			return handoffBackend(title)
 		}
 		if sessionsHandoffTo == "" && sessionsHandoffAccount == "" {
@@ -206,6 +215,18 @@ func handoffBackend(title string) error {
 	if err != nil {
 		return jsonError(err)
 	}
+	req := daemon.HandoffSessionRequest{
+		Title: title, RepoID: scope.RepoID, Brief: sessionsHandoffBrief, Backend: target, DiscardIgnored: sessionsHandoffDiscard,
+	}
+	if sessionsHandoffDryRun {
+		check, err := checkSessionMoveViaDaemon(req)
+		if err != nil {
+			return jsonError(scope.nameMiss(title, err))
+		}
+		movable := len(check.Refusals) == 0 && (len(check.Ignored) == 0 || sessionsHandoffDiscard)
+		return jsonOut(map[string]any{"ok": true, "title": title, "backend": target, "movable": movable,
+			"refusals": check.Refusals, "ignored": check.Ignored})
+	}
 	if !envelopeOutput {
 		if target == "local" {
 			fmt.Fprintf(os.Stderr, "moving %q back to local: af stops the idle agent in the sandbox, brings its work and conversation here and verifies them, then starts the agent locally and deletes the sandbox\n", title)
@@ -213,9 +234,7 @@ func handoffBackend(title string) error {
 			fmt.Fprintf(os.Stderr, "moving %q to a hook sandbox: this takes minutes — af stops the idle agent, waits for provision_cmd, then verifies the work in the sandbox before the agent starts there\n", title)
 		}
 	}
-	resp, err := handoffSessionViaDaemon(daemon.HandoffSessionRequest{
-		Title: title, RepoID: scope.RepoID, Brief: sessionsHandoffBrief, Backend: target, DiscardIgnored: sessionsHandoffDiscard,
-	})
+	resp, err := handoffSessionViaDaemon(req)
 	warning := ""
 	switch {
 	case err != nil && apiclient.IsMutationCommitted(err) && resp.Workspace == "":
@@ -229,7 +248,7 @@ func handoffBackend(title string) error {
 	output := map[string]any{
 		"ok": true, "title": title, "from": resp.From, "to": resp.To, "head_sha": resp.HeadSHA,
 		"conversation": resp.Conversation, "from_backend": resp.FromBackend, "to_backend": resp.ToBackend,
-		"workspace": resp.Workspace, "left_behind": resp.LeftBehind,
+		"workspace": resp.Workspace, "left_behind": resp.LeftBehind, "ignored_deleted": resp.IgnoredDeleted,
 	}
 	if warning != "" {
 		output["warning"] = warning
@@ -237,8 +256,14 @@ func handoffBackend(title string) error {
 	if !envelopeOutput && resp.Workspace != "" {
 		if target == "local" {
 			fmt.Fprintf(os.Stderr, "%q now runs locally at %s\n", title, resp.Workspace)
-			if why := resp.Conversation.CarryFailure; why != "" {
+			switch why := resp.Conversation.CarryFailure; {
+			case why != "":
 				fmt.Fprintf(os.Stderr, "its conversation did not resume: %s\n", why)
+			case !resp.Conversation.Carried:
+				fmt.Fprintln(os.Stderr, "the sandbox held no conversation for it, so the agent starts a fresh one with the usual brief")
+			}
+			if len(resp.IgnoredDeleted) > 0 {
+				fmt.Fprintf(os.Stderr, "ignored files deleted with the sandbox: %s\n", session.MoveSafeList(resp.IgnoredDeleted))
 			}
 		} else {
 			fmt.Fprintf(os.Stderr, "%q now runs in the %s sandbox at %s · the old local worktree was left at %s\n", title, resp.ToBackend, resp.Workspace, resp.LeftBehind)
@@ -251,5 +276,6 @@ func init() {
 	sessionsHandoffCmd.Flags().StringVar(&sessionsHandoffAccount, "account", "", "Registered target account; omit --to to keep the same agent")
 	sessionsHandoffCmd.Flags().StringVar(&sessionsHandoffBackend, "backend", "", "Move the session to another backend: hook (a provision_cmd sandbox) or local (back from one); not with --to or --account")
 	sessionsHandoffCmd.Flags().BoolVar(&sessionsHandoffDiscard, "discard-ignored", false, "With --backend local: leave the sandbox's git-ignored files to be deleted with it instead of refusing the move")
+	sessionsHandoffCmd.Flags().BoolVar(&sessionsHandoffDryRun, "dry-run", false, "With --backend: check whether the move would be refused, and list a move back's ignored files, without moving anything")
 	_ = sessionsHandoffCmd.RegisterFlagCompletionFunc("backend", cobra.FixedCompletions([]string{"hook", "local"}, cobra.ShellCompDirectiveNoFileComp))
 }

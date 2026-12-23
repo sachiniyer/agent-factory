@@ -40,6 +40,7 @@ type hookMoveSteps struct {
 	ledgered    bool
 
 	workspace, leftBehind, headSHA string
+	ignoredDeleted                 []string // a move back's discarded ignored files
 
 	// The hook → local move (toLocalSteps) builds its own record before Run,
 	// its own destination row at move.PhaseStarting, and relaunches a sandbox

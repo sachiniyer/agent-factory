@@ -214,6 +214,17 @@ func (c *Client) ConfirmHandoffDelivery(req daemon.ConfirmHandoffDeliveryRequest
 	return resp, nil
 }
 
+// CheckSessionMove asks whether a session can move to req.Backend now, moving
+// nothing (#8656): every refusal, and a move back's ignored files, as data.
+func (c *Client) CheckSessionMove(req daemon.HandoffSessionRequest) (daemon.CheckSessionMoveResponse, error) {
+	var resp daemon.CheckSessionMoveResponse
+	err := c.callCtxMin(context.Background(), daemon.MoveCheckBudget, daemon.CheckSessionMoveMethod, req, &resp)
+	if IsRouteNotServed(err) {
+		return daemon.CheckSessionMoveResponse{}, daemon.ErrBackendMoveUnsupported
+	}
+	return resp, err
+}
+
 // HandoffSession asks the daemon to continue a session under a different agent,
 // in place (#2013) — the TUI's handoff action. Returns the swap the daemon
 // actually performed (outgoing agent, incoming agent, attribution boundary).

@@ -420,7 +420,28 @@ func TestMoveBackDiscardsOnlyTheConfirmedIgnoredFiles(t *testing.T) {
 		resp, err := w.m.MoveSessionBackend(HandoffSessionRequest{Title: "back", RepoID: w.repoID, Backend: "local",
 			DiscardIgnoredPaths: []string{"a.log"}})
 		require.NoError(t, err)
-		require.Equal(t, "a.log", resp.LeftBehind)
+		require.Equal(t, []string{"a.log"}, resp.IgnoredDeleted)
+		require.Empty(t, resp.LeftBehind, "left_behind is the hook direction's path only")
 		require.Equal(t, 1, w.reaps())
 	})
+}
+
+// #8656 5b: the check answers what the move would refuse, and a move back's
+// ignored files as data, and moves nothing.
+func TestCheckSessionMove(t *testing.T) {
+	w := newMoveBackWorld(t, false)
+	require.NoError(t, os.WriteFile(filepath.Join(w.sandbox, "a.log"), []byte("x"), 0o644))
+	got, err := w.m.CheckSessionMove(HandoffSessionRequest{Title: "back", RepoID: w.repoID, Backend: "local"})
+	require.NoError(t, err)
+	require.Empty(t, got.Refusals)
+	require.Equal(t, []string{"a.log"}, got.Ignored)
+	sandbox, local := w.agents()
+	require.True(t, sandbox, "nothing was stopped")
+	require.False(t, local)
+	require.Zero(t, w.reaps())
+
+	got, err = w.m.CheckSessionMove(HandoffSessionRequest{Title: "back", RepoID: w.repoID, Backend: "hook"})
+	require.NoError(t, err)
+	require.Contains(t, strings.Join(got.Refusals, "\n"), "already runs on a hook sandbox")
+	require.Empty(t, got.Ignored, "ignored files are a move back's")
 }

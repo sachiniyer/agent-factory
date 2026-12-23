@@ -318,6 +318,19 @@ func (d InstanceData) RuntimeCleanupForMove() *RuntimeCleanupData { return d.run
 // TeardownRemoteForMove releases a sandbox the session moved off: the row's own
 // hook teardown (the synced account written back and released, delete_cmd), and
 // on success the reset that revokes its callback credential.
+// MoveBackTeardownRefusal is why the sandbox of i cannot be deleted after a
+// move back, or nil. The row records its own teardown (delete_cmd and the
+// sandbox's slug), so the project's current hooks do not matter.
+func (i *Instance) MoveBackTeardownRefusal() error {
+	i.mu.RLock()
+	teardown := i.runtimeTeardown
+	i.mu.RUnlock()
+	if teardown == nil {
+		return fmt.Errorf("af holds no way to delete its sandbox (the row records no delete_cmd for it), so a move back would leave the sandbox running")
+	}
+	return nil
+}
+
 func (i *Instance) TeardownRemoteForMove() error {
 	i.mu.RLock()
 	teardown := i.runtimeTeardown

@@ -3207,7 +3207,11 @@ can do neither refuses or rolls back the move, so the sandbox is deleted only
 once its conversation is here. Only claude and codex conversations come back;
 other agents are refused. Files the sandbox's git ignores refuse the move,
 listed, unless --discard-ignored leaves them to be deleted with the sandbox
-(left_behind names them).
+(the output's ignored_deleted lists them; left_behind is set only by a move to
+hook).
+
+--dry-run, with --backend, checks a move without making it: the output lists
+every refusal, a move back's ignored files, and whether it would move.
 See docs/backends.md for the limits.
 
 Examples:
@@ -3229,6 +3233,7 @@ af sessions handoff <title> [flags]
 | `--backend` | `string` | Move the session to another backend: hook (a provision_cmd sandbox) or local (back from one); not with --to or --account |
 | `--brief` | `string` | Mission for the incoming agent, replacing the session's stored prompt |
 | `--discard-ignored` |  | With --backend local: leave the sandbox's git-ignored files to be deleted with it instead of refusing the move |
+| `--dry-run` |  | With --backend: check whether the move would be refused, and list a move back's ignored files, without moving anything |
 | `--to` | `string` | Agent to hand the session off to (one of claude, codex, aider, gemini, amp, opencode, devin) |
 
 **Global flags**

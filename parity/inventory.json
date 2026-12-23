@@ -2526,6 +2526,7 @@
       "af sessions handoff --backend": "session.handoff.backend",
       "af sessions handoff --brief": "session.handoff",
       "af sessions handoff --discard-ignored": "session.handoff.backend",
+      "af sessions handoff --dry-run": "session.handoff.backend",
       "af sessions handoff --help": "meta.discovery",
       "af sessions handoff --to": "session.handoff",
       "af sessions kill --force": "session.kill",

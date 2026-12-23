@@ -163,6 +163,18 @@ func routedHandoffSession(req daemon.HandoffSessionRequest) (daemon.HandoffSessi
 	return resp, remoteMutationError("handoff", err)
 }
 
+func routedCheckSessionMove(req daemon.HandoffSessionRequest) (daemon.CheckSessionMoveResponse, error) {
+	if !apiclient.IsRemoteTarget() {
+		return daemon.CheckSessionMove(req)
+	}
+	c, err := remoteSessionClient()
+	if err != nil {
+		return daemon.CheckSessionMoveResponse{}, err
+	}
+	defer c.CloseIdleConnections()
+	return c.CheckSessionMove(req)
+}
+
 func routedListBackends(req daemon.ListBackendsRequest) (daemon.ListBackendsResponse, error) {
 	if !apiclient.IsRemoteTarget() {
 		return daemon.ListBackends(req)

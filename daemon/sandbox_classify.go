@@ -208,7 +208,7 @@ var sandboxStringClasses = map[reflect.Type]map[string]fieldSpec{
 		// A backend move's fields (#8656): the scoped route refuses a move, so
 		// they are always empty there; withheld, the projection drops them.
 		"from_backend": withheld, "to_backend": withheld,
-		"workspace": withheld, "left_behind": withheld,
+		"workspace": withheld, "left_behind": withheld, "ignored_deleted": withheld,
 	},
 	reflect.TypeFor[DeliverPromptResponse](): {
 		"status":          closedVocab("deliver status enum"),
