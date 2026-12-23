@@ -144,6 +144,7 @@ func (m *home) handleMoveChecked(msg moveCheckedMsg) (tea.Model, tea.Cmd) {
 		if len(ignored) > moveListCap {
 			detail += fmt.Sprintf("For the full list: af sessions handoff %s --backend local --dry-run. ", selected.Title)
 		}
+		dialog.SetMessage(fmt.Sprintf("Move %q back to local, deleting its ignored files with the sandbox?", selected.Title))
 		dialog.SetDetail(detail + "Copy out any you need first. " + moveCopy[msg.backend].detail)
 		dialog.SetConfirmKey(moveDiscardConfirmKey)
 		dialog.CancelKey = moveDiscardCancelKey

@@ -213,6 +213,13 @@ func (c *ConfirmationOverlay) Pending() string {
 	return c.pending
 }
 
+// SetMessage replaces the message a pending dialog opened with, once what it
+// asks is known.
+func (c *ConfirmationOverlay) SetMessage(message string) {
+	c.message = message
+	c.scroll = 0
+}
+
 // SetDetail sets elaboration rendered below the message, and opts this overlay
 // into the critical-content guarantee (#1973). Split the copy so the message
 // carries the consequences the user is consenting to and the detail carries the

@@ -113,6 +113,7 @@ func TestMoveBackDiscardConfirmation(t *testing.T) {
 	h := openMoveWithCheck(t, daemon.CheckSessionMoveResponse{Refusals: []string{}, Ignored: ignored})
 	require.Empty(t, h.confirmationOverlay.Pending())
 	rendered := flatten(h.confirmationOverlay.Render())
+	require.Contains(t, rendered, "deleting its ignored files with the sandbox?", "the title asks the real question")
 	require.Contains(t, rendered, ".env, node_modules/")
 	require.Contains(t, rendered, "deleted with the sandbox")
 	require.NotContains(t, rendered, "--dry-run", "the whole list is shown")
