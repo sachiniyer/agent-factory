@@ -851,12 +851,36 @@ button:disabled,
   color: var(--af-ink);
 }
 .af-row-title {
+  display: flex;
+  column-gap: var(--af-space-1);
   font-size: var(--af-type-body);
   font-weight: 400;
   white-space: nowrap;
   overflow: hidden;
-  text-overflow: ellipsis;
   color: var(--af-ink);
+}
+.af-row-prefixes {
+  display: flex;
+  column-gap: inherit;
+  flex: 1 0 calc(100% / 3 - var(--af-space-1));
+  min-width: 0;
+  max-width: max-content;
+  overflow: hidden;
+}
+.af-row-badge,
+.af-row-reset,
+.af-row-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.af-row-badge,
+.af-row-name {
+  flex: 0 1 auto;
+}
+.af-row-reset {
+  flex: 1 1 0;
+  max-width: max-content;
 }
 .af-row-branch {
   margin-top: 0;

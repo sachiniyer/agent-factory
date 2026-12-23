@@ -1095,12 +1095,49 @@ button:disabled,
 }
 
 .af-row-title {
+  display: flex;
+  /* The space between words; each part's own trailing space collapses at its
+   * edge, so a cut part's ellipsis never butts against the next (#8712). */
+  column-gap: var(--af-space-1);
   font-size: var(--af-type-body);
   font-weight: 400;
   white-space: nowrap;
   overflow: hidden;
-  text-overflow: ellipsis;
   color: var(--af-ink);
+}
+
+/* The name keeps its share of the row, as the TUI's fitNameAndBadge does
+ * (#8712): all of it when it fits, at least two thirds when it does not. The
+ * prefixes get what the name leaves, never less than a third of the row and
+ * never more than their own text. Inside them the reset time gives way before
+ * the bracketed badges; the status mark still shows the state when the badge
+ * text is cut. */
+.af-row-prefixes {
+  display: flex;
+  column-gap: inherit;
+  /* A third of the row, less the gap after it, which is the prefixes' too. */
+  flex: 1 0 calc(100% / 3 - var(--af-space-1));
+  min-width: 0;
+  max-width: max-content;
+  overflow: hidden;
+}
+
+.af-row-badge,
+.af-row-reset,
+.af-row-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.af-row-badge,
+.af-row-name {
+  flex: 0 1 auto;
+}
+
+.af-row-reset {
+  flex: 1 1 0;
+  max-width: max-content;
 }
 
 .af-row-branch {
