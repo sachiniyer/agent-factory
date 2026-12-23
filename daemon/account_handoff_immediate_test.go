@@ -1,6 +1,10 @@
 package daemon
 
 import (
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -78,4 +82,57 @@ func TestDroppedHaltIsDeliveredOnceTheRecipientRecovers(t *testing.T) {
 	require.Len(t, rec.snapshot(), 1, "delivered once the recipient recovers")
 	manager.queueReportJob(pending, job)
 	require.Len(t, rec.snapshot(), 1, "and only once")
+}
+
+// outcomeOf is deliverHandoffReport's outcome alone.
+func outcomeOf(outcome reportSendOutcome, _ []queuedReport) reportSendOutcome { return outcome }
+
+// One stale spec drops only its own rows (#6776 PR 5b review): two projects
+// reach one recipient, by its bare title and by its full path; a same-titled
+// session makes the bare title ambiguous, so the full-path project's row
+// still arrives and the bare one's is neither sent nor marked sent.
+func TestStaleSpecDropsOnlyItsOwnRows(t *testing.T) {
+	t.Setenv("AGENT_FACTORY_HOME", testguard.SocketTempDir(t))
+	repoPath := setupControlRepo(t)
+	repo, err := config.RepoFromPath(repoPath)
+	require.NoError(t, err)
+	cfg := config.DefaultConfig()
+	cfg.AccountHandoff.Mode = config.AccountHandoffModeShadow
+	cfg.AccountHandoff.ReportTo = "observer"
+	manager, _ := newManagerCapturingWarnings(t, cfg)
+	inst, rec := stashReportReadyRecipient(t, manager, repo.ID, repoPath, session.PromptDelivered)
+
+	qualified := repoPath + "/observer"
+	other := testguard.SocketTempDir(t)
+	gitInit := exec.Command("git", "init", "--quiet")
+	gitInit.Dir, gitInit.Env = other, append(os.Environ(), "GIT_CONFIG_GLOBAL=/dev/null")
+	out, err := gitInit.CombinedOutput()
+	require.NoError(t, err, "git init: %s", out)
+	project, err := config.RegisterProject(other)
+	require.NoError(t, err)
+	personal, err := config.ProjectConfigTomlPath(project.ID)
+	require.NoError(t, err)
+	require.NoError(t, os.MkdirAll(filepath.Dir(personal), 0o700))
+	require.NoError(t, os.WriteFile(personal,
+		[]byte(fmt.Sprintf("[account_handoff]\nmode = \"shadow\"\nreport_to = %q\n", qualified)), 0o600))
+	manager.mu.Lock()
+	manager.instances[daemonInstanceKey("other", "observer")] = &session.Instance{ID: "other-observer", Title: "observer", Path: other}
+	manager.mu.Unlock()
+
+	halt := func(reason string) handoff.EventRow {
+		return handoff.EventRow{Kind: handoff.EventHalted, ReasonCode: handoff.ReasonMoverHalted,
+			SessionKey: "mover", Mode: "shadow", Params: map[string]string{"halt_reason": reason}}
+	}
+	stale, fresh := halt("from-bare-title"), halt("from-full-path")
+	pending := map[string]*reportPending{inst.ID: {rows: []queuedReport{
+		{spec: "observer", row: stale}, {spec: qualified, row: fresh},
+	}}}
+	manager.flushHandoffRecipient(pending, inst.ID, true)
+
+	sends := rec.snapshot()
+	require.Len(t, sends, 1)
+	require.Contains(t, sends[0], "from-full-path")
+	require.NotContains(t, sends[0], "from-bare-title", "the stale spec's row is not sent")
+	require.Contains(t, pending[inst.ID].sent, handoff.ReportSignature(fresh))
+	require.NotContains(t, pending[inst.ID].sent, handoff.ReportSignature(stale), "nor marked sent")
 }

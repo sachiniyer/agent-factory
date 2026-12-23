@@ -122,7 +122,7 @@ func TestDeliverHandoffReportHoldsWhileAttached(t *testing.T) {
 			statusPollIDKey("sess-1"): {"tui": nowFunc().Add(time.Hour)},
 		},
 	}
-	if got := m.deliverHandoffReport([]string{"observer"}, "sess-1", "[af handoff] kind=x"); got != reportHeld {
+	if got := outcomeOf(m.deliverHandoffReport("sess-1", []queuedReport{{spec: "observer"}})); got != reportHeld {
 		t.Fatalf("attached recipient outcome = %v, want reportHeld", got)
 	}
 }
@@ -134,7 +134,7 @@ func TestReportPendingDropsOnVanishAndKeepsEverySpec(t *testing.T) {
 	t.Setenv("AGENT_FACTORY_HOME", testguard.SocketTempDir(t))
 	require.NoError(t, config.SaveConfig(config.DefaultConfig()))
 	m := &Manager{cfg: &config.Config{}, instances: map[string]*session.Instance{}}
-	if got := m.deliverHandoffReport([]string{"observer"}, "sess-gone", "x"); got != reportDropped {
+	if got := outcomeOf(m.deliverHandoffReport("sess-gone", []queuedReport{{spec: "observer"}})); got != reportDropped {
 		t.Fatalf("missing recipient outcome = %v, want reportDropped", got)
 	}
 	pending := map[string]*reportPending{}
@@ -206,7 +206,7 @@ func TestDeliverHandoffReportHoldsOnUnprovableComposer(t *testing.T) {
 		cfg:       &config.Config{},
 		instances: map[string]*session.Instance{"r/observer": inst},
 	}
-	if got := m.deliverHandoffReport([]string{"observer"}, "sess-2", "[af handoff] kind=x"); got != reportHeld {
+	if got := outcomeOf(m.deliverHandoffReport("sess-2", []queuedReport{{spec: "observer"}})); got != reportHeld {
 		t.Fatalf("unprovable-composer recipient outcome = %v, want reportHeld", got)
 	}
 }
@@ -474,21 +474,21 @@ func TestDeliverHandoffReportRevalidatesSpecAtSendTime(t *testing.T) {
 
 	// Two live "observer" claims: the spec is now ambiguous — drop, never
 	// send on the stale resolution.
-	if got := m.deliverHandoffReport([]string{"observer"}, keyA, "digest"); got != reportDropped {
+	if got := outcomeOf(m.deliverHandoffReport(keyA, []queuedReport{{spec: "observer"}})); got != reportDropped {
 		t.Fatalf("ambiguous spec sent: outcome %v", got)
 	}
 	// A spec resolving to a DIFFERENT session also drops.
-	if got := m.deliverHandoffReport([]string{"monitor"}, keyA, "digest"); got != reportDropped {
+	if got := outcomeOf(m.deliverHandoffReport(keyA, []queuedReport{{spec: "monitor"}})); got != reportDropped {
 		t.Fatalf("retargeted spec sent to the queued recipient: outcome %v", got)
 	}
 	// Absent spec drops too.
-	if got := m.deliverHandoffReport([]string{"nobody"}, keyA, "digest"); got != reportDropped {
+	if got := outcomeOf(m.deliverHandoffReport(keyA, []queuedReport{{spec: "nobody"}})); got != reportDropped {
 		t.Fatalf("absent spec sent: outcome %v", got)
 	}
 	// Restore uniqueness: the spec resolves to keyA again and delivery
 	// reaches the send gates — the unstarted target holds.
 	delete(m.instances, daemonInstanceKey("repoB", "observer"))
-	if got := m.deliverHandoffReport([]string{"observer"}, keyA, "digest"); got != reportHeld {
+	if got := outcomeOf(m.deliverHandoffReport(keyA, []queuedReport{{spec: "observer"}})); got != reportHeld {
 		t.Fatalf("uniquely-resolved recipient never reached the send gates: %v", got)
 	}
 }
@@ -632,7 +632,7 @@ func TestDeliverHandoffReportOutcomeByNonDeliveredStatus(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			manager, inst, rec := reportReadyRecipientHands(t, tc.status)
-			got := manager.deliverHandoffReport([]string{"observer"}, inst.ID, "[af handoff] kind=wall")
+			got := outcomeOf(manager.deliverHandoffReport(inst.ID, []queuedReport{{spec: "observer"}}))
 			require.Equal(t, tc.want, got, "status %s", tc.status)
 			require.Len(t, rec.snapshot(), 1,
 				"the digest send must still have been attempted past the guard")
@@ -645,7 +645,7 @@ func TestDeliverHandoffReportOutcomeByNonDeliveredStatus(t *testing.T) {
 // the runtime confirmed landed.
 func TestDeliverHandoffReportSentOnPromptDelivered(t *testing.T) {
 	manager, inst, rec := reportReadyRecipientHands(t, session.PromptDelivered)
-	got := manager.deliverHandoffReport([]string{"observer"}, inst.ID, "[af handoff] kind=wall")
+	got := outcomeOf(manager.deliverHandoffReport(inst.ID, []queuedReport{{spec: "observer"}}))
 	require.Equal(t, reportSent, got,
 		"a proven delivery must retire the backlog as reportSent")
 	require.Len(t, rec.snapshot(), 1,

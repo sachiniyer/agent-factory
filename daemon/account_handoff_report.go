@@ -2,7 +2,6 @@ package daemon
 
 import (
 	"errors"
-	"slices"
 	"sync"
 	"time"
 
@@ -139,21 +138,14 @@ func (m *Manager) flushHandoffRecipient(pending map[string]*reportPending, key s
 		m.retireReports(pending, key, entry)
 		return
 	}
-	digest := make([]handoff.EventRow, len(rows))
-	var specs []string
-	for i, q := range rows {
-		digest[i] = q.row
-		if !slices.Contains(specs, q.spec) {
-			specs = append(specs, q.spec)
-		}
-	}
-	switch m.deliverHandoffReport(specs, key, handoff.ReportDigest(digest)) {
+	outcome, rows := m.deliverHandoffReport(key, rows)
+	switch outcome {
 	case reportHeld:
 		entry.rows = rows
 		m.noteReportHeld(key, entry)
 		return
 	case reportSent, reportUnconfirmed:
-		// Only a report that may have reached the recipient counts as sent; a
+		// Only rows that may have reached the recipient count as sent; a
 		// dropped one is queued again by the engine's reannouncement.
 		for _, q := range rows {
 			if handoff.ImmediateReport(q.row) {
@@ -357,23 +349,39 @@ func (m *Manager) enqueueHandoffReport(spec, key string, rows []handoff.EventRow
 // sendPromptGuarded carries the operation lock, teardown and pending-swap
 // checks, the automated liveness gate — which parks a limit-reached
 // recipient instead of answering its picker — and the send-confirmation
-// record. A vanished or re-resolved-away recipient drops; a held one
+// record. It sends the rows whose spec still resolves to key and returns
+// them. A vanished or re-resolved-away recipient drops; a held one
 // reports reportHeld so the worker waits for detach instead of retrying
 // into a different session. After the send, only a not-delivered verdict
 // holds; an ambiguous one reports reportUnconfirmed and is never resent.
-func (m *Manager) deliverHandoffReport(specs []string, key, text string) reportSendOutcome {
-	// Every spec in the digest must still resolve uniquely to THIS recipient
-	// at send time (#6818 review): a same-titled session created while the
-	// digest sat held makes a spec ambiguous, and the rows retire here rather
+func (m *Manager) deliverHandoffReport(key string, queued []queuedReport) (reportSendOutcome, []queuedReport) {
+	// A row's spec must still resolve uniquely to THIS recipient at send time
+	// (#6818 review): a same-titled session created while the digest sat held
+	// makes a spec ambiguous, and only that spec's rows retire here rather
 	// than ride a stale resolution. The walk feeds persisted title claims too,
 	// so a failed restore also vetoes.
 	inputs := m.accountHandoffInputs()
-	for _, spec := range specs {
-		if resolved, found, _ := handoffengine.ResolveRecipient(spec, inputs); !found || resolved.Key != key {
-			m.warn().Printf("account-handoff report_to %q no longer resolves uniquely to recipient %s — dropped", spec, key)
-			return reportDropped
+	addressed := map[string]bool{}
+	var rows []queuedReport
+	var digest []handoff.EventRow
+	for _, q := range queued {
+		ok, seen := addressed[q.spec]
+		if !seen {
+			resolved, found, _ := handoffengine.ResolveRecipient(q.spec, inputs)
+			ok = found && resolved.Key == key
+			addressed[q.spec] = ok
+			if !ok {
+				m.warn().Printf("account-handoff report_to %q no longer resolves uniquely to recipient %s — dropped", q.spec, key)
+			}
+		}
+		if ok {
+			rows, digest = append(rows, q), append(digest, q.row)
 		}
 	}
+	if len(rows) == 0 {
+		return reportDropped, nil
+	}
+	text := handoff.ReportDigest(digest)
 	m.mu.Lock()
 	var target *session.Instance
 	var repoID string
@@ -387,7 +395,7 @@ func (m *Manager) deliverHandoffReport(specs []string, key, text string) reportS
 	m.mu.Unlock()
 	if target == nil {
 		m.warn().Printf("account-handoff report recipient %s is gone — dropped", key)
-		return reportDropped
+		return reportDropped, rows
 	}
 	// The attach/composer revalidation runs INSIDE sendPromptGuarded's
 	// guard — i.e. under the recipient's operation lock, immediately
@@ -397,10 +405,10 @@ func (m *Manager) deliverHandoffReport(specs []string, key, text string) reportS
 	// first so a recipient that never frees up returns held without
 	// queueing on the lock at all.
 	if m.isPollPaused(repoID, target.Title, target.ID) {
-		return reportHeld
+		return reportHeld, rows
 	}
 	if !target.Started() {
-		return reportHeld // no runtime ⇒ no provable-empty composer
+		return reportHeld, rows // no runtime ⇒ no provable-empty composer
 	}
 	guard := func(inst *session.Instance, rid string) error {
 		if m.isPollPaused(rid, inst.Title, inst.ID) {
@@ -420,22 +428,22 @@ func (m *Manager) deliverHandoffReport(specs []string, key, text string) reportS
 	}, guard)
 	if err != nil {
 		if errors.Is(err, errReportHeld) {
-			return reportHeld
+			return reportHeld, rows
 		}
 		m.warn().Printf("account-handoff report to %q: %v", target.Title, err)
-		return reportDropped
+		return reportDropped, rows
 	}
 	// A nil error means the submission call returned, not that the digest
 	// landed; the status says which of three things happened.
 	switch status {
 	case session.PromptDelivered:
-		return reportSent
+		return reportSent, rows
 	case session.PromptNotDelivered:
 		// Proof the digest did not arrive, so sending it again cannot
 		// duplicate it: keep the rows for the next flush (#7309).
 		m.warn().Printf("account-handoff report to %q (recipient %s): delivery status %s — the digest did not arrive; holding its rows for the next flush",
 			target.Title, key, status)
-		return reportHeld
+		return reportHeld, rows
 	default:
 		// sent-unverified, could-not-confirm, or a status this code does not
 		// know: the digest was submitted and may already have landed.
@@ -447,7 +455,7 @@ func (m *Manager) deliverHandoffReport(specs []string, key, text string) reportS
 		// retire the rows and say so, once, for the user to check.
 		m.warn().Printf("account-handoff report to %q (recipient %s): delivery status %s — the digest was submitted but its arrival could not be confirmed; not resending it, check that session for the digest",
 			target.Title, key, status)
-		return reportUnconfirmed
+		return reportUnconfirmed, rows
 	}
 }
 
