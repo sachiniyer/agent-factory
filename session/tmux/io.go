@@ -132,6 +132,10 @@ func (t *TmuxSession) HasUpdatedObserved(expectGone func() bool) (updated bool, 
 	t.monitorMu.Lock()
 	mon := t.monitor
 	alive := mon != nil && !mon.dead
+	if mon != nil {
+		// Only this poll's own successful capture may prove the session live.
+		mon.captureProvedLive = false
+	}
 	var gen *tmuxGeneration
 	var probeDue bool
 	target := ExactTarget(t.sanitizedName)
@@ -203,8 +207,9 @@ func (t *TmuxSession) HasUpdatedObserved(expectGone func() bool) (updated bool, 
 			probeUnanswered = true
 		}
 	}
+	proved := false
 	if err == nil {
-		content, err = t.capturePaneContentTarget(context.Background(), target, gen)
+		content, proved, err = t.captureObservedPane(target, gen)
 	}
 	if err != nil {
 		// If the tmux session no longer exists, log once and latch the
@@ -267,6 +272,9 @@ func (t *TmuxSession) HasUpdatedObserved(expectGone func() bool) (updated bool, 
 		}
 		return false, false, "", false, false, false
 	}
+	t.monitorMu.Lock()
+	mon.captureProvedLive = proved
+	t.monitorMu.Unlock()
 
 	// A capture that BEGAN after the asking close() returned and still
 	// succeeded proves the session outlived the request — the mark is stale,
@@ -375,7 +383,59 @@ func (t *TmuxSession) CapturePaneContent() (string, error) {
 // ErrSessionGone — callers tear sessions down on "gone"). The parent is checked
 // first so a cancel racing the deadline is attributed to the caller.
 func (t *TmuxSession) CapturePaneContentContext(ctx context.Context) (string, error) {
-	return t.capturePaneContentTarget(ctx, ExactTarget(t.sanitizedName), nil)
+	return t.capturePaneContentTarget(ctx, ExactTarget(t.sanitizedName), nil, false)
+}
+
+// captureIdentityPrefix opens the identity line captureObservedPane asks tmux
+// to print ahead of the pane, in the same tmux process as the capture (#6976).
+const captureIdentityPrefix = "af-capture-identity "
+
+// captureIdentityFormat is that line: the answering server's pid and the
+// session's creation stamp (the bound generation, as generationMatches reads
+// it), whether its active pane is dead, and the session's name last, so a name
+// with spaces cannot shift the fields before it.
+const captureIdentityFormat = captureIdentityPrefix + "#{pid} #{session_created} #{pane_dead} #{session_name}"
+
+// captureObservedPane is the status poll's capture. A monitor bound to a
+// generation captures by $id and, in the same tmux process, reads who answered
+// at that id. proved reports that the capture came from the bound generation,
+// still at this session's exact name, with a live pane: everything an idle
+// poll's following has-session by name could answer, so the daemon need not
+// fork one (#6976). An identity naming another server lifetime is the reissued
+// id generationMatches exists for, reported the way it reports it. An unbound
+// monitor, or an answer without the identity line, captures exactly as before
+// and proves nothing.
+func (t *TmuxSession) captureObservedPane(target string, gen *tmuxGeneration) (content string, proved bool, err error) {
+	if gen == nil || gen.sessionID == "" || target != gen.sessionID {
+		content, err = t.capturePaneContentTarget(context.Background(), target, gen, false)
+		return content, false, err
+	}
+	out, err := t.capturePaneContentTarget(context.Background(), target, gen, true)
+	if err != nil {
+		return "", false, err
+	}
+	head, rest, ok := strings.Cut(out, "\n")
+	if !ok || !strings.HasPrefix(head, captureIdentityPrefix) {
+		return out, false, nil
+	}
+	f := strings.SplitN(strings.TrimPrefix(head, captureIdentityPrefix), " ", 4)
+	if len(f) != 4 {
+		return rest, false, nil
+	}
+	if f[0] != gen.serverPID || f[1] != gen.created {
+		return "", false, t.sessionGoneError("identity probe", fmt.Errorf("tmux session id %s no longer resolves to the bound generation", gen.sessionID))
+	}
+	return rest, f[2] == "0" && f[3] == t.sanitizedName, nil
+}
+
+// CaptureProvedLive reports whether the last status-poll capture proved this
+// session live, as captureObservedPane defines it. A failed, unbound or
+// identity-less capture, a dead or replaced monitor, and a dead pane all
+// report false, which leaves the caller's own liveness probe in place.
+func (t *TmuxSession) CaptureProvedLive() bool {
+	t.monitorMu.Lock()
+	defer t.monitorMu.Unlock()
+	return t.monitor != nil && !t.monitor.dead && t.monitor.captureProvedLive
 }
 
 // capturePaneContentTarget is CapturePaneContentContext addressed to an
@@ -388,14 +448,20 @@ func (t *TmuxSession) CapturePaneContentContext(ctx context.Context) (string, er
 // proves the POLLED generation stands behind it, because tmux reissues ids
 // per server lifetime — so a bound generation's probe verifies the server
 // pid and creation stamp, not just the id.
-func (t *TmuxSession) capturePaneContentTarget(ctx context.Context, target string, gen *tmuxGeneration) (string, error) {
+func (t *TmuxSession) capturePaneContentTarget(ctx context.Context, target string, gen *tmuxGeneration, withIdentity bool) (string, error) {
 	// Add -e flag to preserve escape sequences (ANSI color codes). `=` forces
 	// an exact session match: without it tmux would prefix-match a surviving
 	// sibling session (e.g. the `__shell` tab) when the agent session has
 	// died, capturing the wrong pane and masking the dead agent (#1006).
 	bctx, cancel := context.WithTimeout(ctx, tmuxCommandTimeout)
 	defer cancel()
-	output, err := t.outputTmuxBounded(bctx, "capture-pane", "-p", "-e", "-J", "-t", target)
+	args := []string{"capture-pane", "-p", "-e", "-J", "-t", target}
+	if withIdentity {
+		// display-message first: a target that no longer resolves stops the
+		// list before the capture, and fails exactly as the capture would.
+		args = append([]string{"display-message", "-p", "-t", target, captureIdentityFormat, ";"}, args...)
+	}
+	output, err := t.outputTmuxBounded(bctx, args...)
 	if err != nil {
 		if ctx.Err() != nil {
 			return "", ctx.Err()

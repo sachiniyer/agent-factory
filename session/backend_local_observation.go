@@ -34,6 +34,16 @@ func (b *LocalBackend) HasUpdatedObserved(i *Instance) (updated bool, hasPrompt 
 	return ts.HasUpdatedObserved(i.teardownExpected)
 }
 
+// CaptureProvedLive reports whether the capture HasUpdatedObserved just took
+// proved the session live, so the daemon's idle poll can skip its has-session
+// (#6976).
+func (b *LocalBackend) CaptureProvedLive(i *Instance) bool {
+	i.mu.RLock()
+	ts := i.tmuxLocked()
+	i.mu.RUnlock()
+	return ts != nil && ts.CaptureProvedLive()
+}
+
 // resetAgentBrokerCaptures is the single post-replacement hook for every local
 // pane respawn. A handoff and a recovery both replace the process behind the
 // same stable tab; retaining a broker capture from either old pane strands every

@@ -313,6 +313,12 @@ type Observation struct {
 	// narrower contract already asserts the observation ran — and a remote
 	// observation resolves the wire field's compat default before here.
 	Captured bool
+	// AliveByCapture reports that this snapshot's own capture proved the
+	// session live: the bound tmux generation answered at the session's exact
+	// name with a live pane, everything Alive would ask tmux (#6976). Only the
+	// local tmux backend can set it; false asks nothing of the caller beyond
+	// probing Alive as before.
+	AliveByCapture bool
 	// Reflow marks an Updated observation whose change is attributed to a
 	// daemon-driven viewer resize — the pane reflowed or repainted under a
 	// size-changing resize-window apply (#7434). It is churn, not the agent's
