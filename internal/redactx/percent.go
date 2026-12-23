@@ -39,8 +39,8 @@ func PercentDecode(raw string, plusAsSpace bool) (View, bool) {
 			if stack[start].value != '%' {
 				break
 			}
-			high, highOK := hexValue(stack[start+1].value)
-			low, lowOK := hexValue(stack[start+2].value)
+			high, highOK := HexValue(stack[start+1].value)
+			low, lowOK := HexValue(stack[start+2].value)
 			if !highOK || !lowOK {
 				break
 			}
@@ -61,11 +61,12 @@ func PercentDecode(raw string, plusAsSpace bool) (View, bool) {
 }
 
 func isHex(char byte) bool {
-	_, ok := hexValue(char)
+	_, ok := HexValue(char)
 	return ok
 }
 
-func hexValue(char byte) (byte, bool) {
+// HexValue returns the value of a single ASCII hex digit.
+func HexValue(char byte) (byte, bool) {
 	switch {
 	case char >= '0' && char <= '9':
 		return char - '0', true

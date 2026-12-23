@@ -364,6 +364,10 @@ so they are documented here. `CreateSession` returns `{ "instance": <session> }`
 `sent-unverified` means the paste and Enter were accepted while a readable pane
 did not render exact prompt content; `could-not-confirm` means the pane observer
 itself was unavailable. Neither status claims delivery.
+A send the session's host refuses at the dial is held for up to 5 minutes while
+af reconnects the host, then either goes through or fails with an error saying
+nothing was sent, so a `SendPrompt` client needs a longer timeout; nothing is
+sent once the client gives up.
 `PruneSessions` returns
 `{ "ok": true, "older_than": "<duration>", "archived_before": "<rfc3339>", "candidates": [<entry>…], "skipped"?: [<entry>…], "reclaimable_bytes": <int>, "warnings"?: [<string>…] }`:
 without `"apply"` it is the read-only dry run for the archived-session
@@ -837,6 +841,14 @@ no value by construction — the field is the only form of a resolved variable
 any API or stored row is allowed to show, and `af sessions get` prints it
 unchanged. See
 [configuration.md → Session environment isolation](configuration.md#session-environment-isolation).
+
+**`continued_origin_branch`** (boolean, omitted when false) — set at create
+when the session's branch already existed on `origin` with work its default
+branch does not contain, so the session continues that work instead of
+starting from the default branch (#5571 W8.7). `af sessions create` also prints
+a note on stderr. A merged leftover of the same name (contained in the default
+branch, or squash-merged so merging it changes nothing) is not continued, nor
+is a branch already deleted on `origin`, and the field stays omitted.
 
 ### Config reads
 

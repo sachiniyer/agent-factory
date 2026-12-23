@@ -854,6 +854,7 @@ func init() {
 	sessionsKillCmd.Flags().Bool("forget-record", false, "Drop ONLY af's session record for a session af cannot otherwise kill — nothing on disk is deleted, moved or deregistered; the workspace is left in place to inspect and remove by hand")
 	sessionsArchiveCmd.Flags().BoolVar(&sessionsArchiveSelf, "self", false, "Archive the current session (resolved via whoami); use from inside a session when your work is done")
 	sessionsArchiveCmd.Flags().BoolVar(&sessionsArchivePush, "push", false, "Push an ssh/sandbox session's branch to origin before archiving. Without it nothing is published: the agent stops and the workspace stays on its host (docker and hook sessions always push)")
+	sessionsArchiveCmd.Flags().BoolVar(&sessionsArchiveForce, "force", false, "Archive even though it drops proposal edits a sandbox session never checkpointed; without it such an archive is refused and names them")
 
 	sessionsHandoffCmd.Flags().StringVar(&sessionsHandoffTo, "to", "", "Agent to hand the session off to (one of "+tmux.SupportedProgramsString()+")")
 	sessionsHandoffCmd.Flags().StringVar(&sessionsHandoffBrief, "brief", "", "Mission for the incoming agent, replacing the session's stored prompt")
@@ -919,7 +920,7 @@ func init() {
 	// refusal names this exact invocation, and no config key restores the
 	// data-losing behaviour globally.
 	sessionsRestoreCmd.Flags().Bool("force-reap", false,
-		"replace the sandbox without reconnecting to it or pushing its work first (deletes its workspace: uncommitted files and unpushed commits are lost)")
+		"replace the sandbox without reconnecting to it or pushing its work first (deletes its workspace: uncommitted files, unpushed commits and uncheckpointed proposal edits are lost)")
 	SessionsCmd.AddCommand(sessionsRestoreCmd)
 
 	sessionsPruneCmd.Flags().StringVar(&sessionsPruneOlderThanStr, "older-than", "",

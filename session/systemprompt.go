@@ -160,6 +160,11 @@ Creating or prompting a session: the prompt is the entire contract, because the 
 // skill update. Proposal commands need a session, so plugins do not get it.
 const afUsageProposalsInside = `Proposals: when the user asks to make a proposal (a plan or design written as docs you edit together), run "af proposal start <slug>" with a short lowercase-dashed slug. When the user asks you to work on an existing proposal, run "af proposal list" to find it and "af proposal attach <slug>". Both print the proposal's path and a "rules" field: follow those rules for the rest of the work. Do not write proposal docs into the repository yourself; af keeps them outside the worktree.`
 
+// afUsageProposalsSandbox replaces afUsageProposalsInside in a sandbox
+// session (#8654): its af keeps a working copy of the proposal, and its
+// credential cannot start or list proposals.
+const afUsageProposalsSandbox = `Proposals: when the user asks you to work on an existing proposal, run "af proposal attach <slug>" with the slug the user gives you; this sandbox cannot start or list proposals, so ask the user to start one if it does not exist. attach copies the docs into this sandbox and prints their path and a "rules" field: follow those rules for the rest of the work. Do not write proposal docs into the repository yourself; af keeps them outside the worktree.`
+
 // afSkillDescriptionInside is AfSkillDescription for an agent inside an af
 // session, where proposal commands work.
 const afSkillDescriptionInside = "Manage Agent Factory (af) sessions, tabs, scheduled tasks, proposals, and the daemon via the af CLI"

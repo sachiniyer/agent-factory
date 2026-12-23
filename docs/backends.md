@@ -1072,6 +1072,14 @@ built-in, opinionated version of what a `hook` `launch_cmd` did by hand:
 2. It creates a fresh per-session directory under `~/.af-sessions` on the remote
    (or under the picked host's `workspace_root`, see [configuration.md](configuration.md))
    and clones the repo (from the repo's `origin` remote) into `workspace/` there.
+   The host clones `origin` itself, so the workspace sees what `origin` holds. It
+   does not see branches or commits that exist only in the daemon's checkout,
+   so push them first. The
+   origin URL must also resolve on the host. When the clone fails, the error says
+   which part could not be reached: an origin that is a path on the daemon's
+   machine (`/srv/repo`, `file://…`, `../repo`), a loopback host such as
+   `localhost`, or a host name without a domain, which may be an `ssh_config`
+   alias defined only on the daemon's machine (#5571 W2.12).
 3. It probes the remote's platform (`uname -s`/`uname -m`), picks an `af` binary
    the host can run — `sandbox.binary` if set, else the daemon's own binary on a
    matching platform, else the sha256-verified release artifact for the remote's
@@ -2313,6 +2321,22 @@ of the session branch** — the durable workspace is the branch on GitHub
 - **Restore** (`af sessions restore`) re-provisions a **fresh** sandbox that
   clones the pushed branch back, restarts the `af agent-server`, and relaunches
   the agent. The session resumes from the pushed branch state.
+
+**A session whose branch already exists on `origin`** (#5571 W8.7). On every
+backend, local included, a create continues a branch of the session's name that
+already exists on `origin`, as long as it holds work that origin's default branch
+does not contain. af makes the session branch from it, so a later archive push
+is a fast-forward. Before this change it started a second branch of the same
+name from the default branch, and the push was rejected. `af sessions create`
+then prints a note naming the branch, and the session row carries
+`continued_origin_branch`. A merged leftover starts from the default branch as
+before: one the default branch already contains, or one squash-merged so that
+merging it would change nothing. On a local create af also confirms with
+`git ls-remote` that origin still has the branch at the commit your checkout
+remembers. `git fetch` does not prune, so a branch deleted on origin is not
+continued from its stale tracking ref, and af leaves that ref alone. af never
+deletes or rewrites a branch on your remote: kill removes only the local
+branch af created.
 
 The `ssh`/`sandbox` `af sessions archive` default instead **preserves the
 workspace on its host** (W8.5): the agent stops and the session directory is kept

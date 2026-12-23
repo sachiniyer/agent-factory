@@ -2,6 +2,8 @@ package session
 
 import (
 	"errors"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -13,6 +15,8 @@ import (
 
 // requireCarryInstance is a limit-blocked Codex session on the registered
 // "old" account whose recorded thread is filed there, swapping into "work".
+// Its writer-lock directory holds no lock, so the orphan-turn guard finds the
+// thread free.
 func requireCarryInstance(t *testing.T) (*Instance, string) {
 	t.Helper()
 	carryAmbientProviderHomes(t)
@@ -21,6 +25,7 @@ func requireCarryInstance(t *testing.T) (*Instance, string) {
 	inst.Account, inst.accountAutoSelected = "old", true
 	recordOutgoingConversation(t, inst, tmux.ProgramCodex, carryTestID)
 	writeCarryFile(t, source, codexRolloutRel(carryTestID), codexRollout(inst.GetWorktreePath()))
+	require.NoError(t, os.Mkdir(filepath.Join(source, codexWriterLockDir), 0o700))
 	return inst, target
 }
 

@@ -523,6 +523,7 @@ func (hs *headlessServer) newMux() *http.ServeMux {
 	// old caller gets migration guidance instead of a successful no-op.
 	mux.HandleFunc("/v1/agent/tap-enter", rpcHandler(hs.RemovedAutoYes))
 	mux.HandleFunc("/v1/agent/archive", rpcHandler(hs.Archive))
+	mux.HandleFunc(session.AgentProposalUncheckpointedPath, rpcHandler(hs.ProposalUncheckpointed))
 	mux.HandleFunc("/v1/agent/kill", rpcHandler(hs.Kill))
 	mux.HandleFunc("/v1/agent/workspace-facts", rpcHandler(hs.WorkspaceFacts))
 	mux.HandleFunc("/v1/agent/stop", rpcHandler(hs.StopPreserving))

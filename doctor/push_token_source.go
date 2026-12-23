@@ -45,20 +45,37 @@ func reportPushTokenSources(report *Report, cfg *config.Config) {
 				"fix the project registry under the AF home, then rerun `af doctor`", false)
 		}
 	}
+	// A personal config that does not load is reported once, as a config
+	// problem. It withholds push credentials only while push or a source is
+	// set somewhere, so only then does it fail doctor (#8671).
+	type unloadable struct {
+		p   config.Project
+		err error
+	}
+	var broken []unloadable
+	pushAnywhere := globalOK || cfg.HookCredentials.Push
 	for _, p := range projects {
 		personal, err := config.LoadProjectConfig(p.ID)
 		if err != nil {
-			path, _ := config.ProjectConfigTomlPath(p.ID)
-			report.Warn(sectionRemote, "push token source "+p.Root, fmt.Sprintf("the project's personal config does not load, so af can't tell which push token source it names, and push credentials are withheld while any source is configured: %v", err),
-				"fix "+path+", then rerun `af doctor`", true)
+			broken = append(broken, unloadable{p, err})
 			continue
 		}
 		if personal == nil {
 			continue
 		}
+		pushAnywhere = pushAnywhere || personal.HookCredentials.Push
 		if setting, value, ok := personal.HookCredentials.PushTokenSource(); ok {
 			projectSources = append(projectSources, named{name: p.Root, setting: setting, value: value})
+			pushAnywhere = true
 		}
+	}
+	for _, b := range broken {
+		path, _ := config.ProjectConfigTomlPath(b.p.ID)
+		detail := fmt.Sprintf("the project's personal config does not load: %v", b.err)
+		if pushAnywhere {
+			detail = fmt.Sprintf("the project's personal config does not load, so af can't tell which push token source it names, and push credentials are withheld while any source is configured: %v", b.err)
+		}
+		report.Warn(sectionConfig, "project config "+b.p.Root, detail, "fix "+path+", then rerun `af doctor`", pushAnywhere)
 	}
 	if !globalOK && len(projectSources) == 0 {
 		if cfg.HookCredentials.Push {

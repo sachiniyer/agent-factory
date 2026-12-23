@@ -4,6 +4,8 @@ import (
 	"math/rand"
 	"strings"
 	"testing"
+
+	"github.com/sachiniyer/agent-factory/internal/redactx"
 )
 
 // TestScanRawAccessTokenValuesIsLinear pins the #4702 review finding: matching
@@ -103,8 +105,8 @@ func reducingStackEscape(raw string, pos int) (int, byte) {
 		stack = append(stack, raw[i])
 		for len(stack) >= 3 {
 			start := len(stack) - 3
-			high, highOK := hexValue(stack[start+1])
-			low, lowOK := hexValue(stack[start+2])
+			high, highOK := redactx.HexValue(stack[start+1])
+			low, lowOK := redactx.HexValue(stack[start+2])
 			if stack[start] != '%' || !highOK || !lowOK {
 				break
 			}

@@ -104,6 +104,9 @@ func stubProposalDaemon(t *testing.T) (*proposalTestHost, *[]string) {
 			if err != nil {
 				return nil, err
 			}
+			if r.WorkingCopy {
+				return svc.AttachWorkingCopy(r.SessionID, r.Slug)
+			}
 			return svc.Attach(r.SessionID, r.Slug, r.DeliverRules)
 		},
 		"DetachProposal": func(raw []byte) (any, error) {
@@ -146,12 +149,15 @@ func stubProposalDaemon(t *testing.T) (*proposalTestHost, *[]string) {
 			if err != nil {
 				return nil, err
 			}
-			return svc.Changes(r.SessionID)
+			return svc.ChangesOf(r.SessionID, r.Slug)
 		},
 		"CheckpointProposal": func(raw []byte) (any, error) {
 			r, err := decodeInto[daemon.CheckpointProposalRequest](raw)
 			if err != nil {
 				return nil, err
+			}
+			if r.WorkingCopy {
+				return svc.CheckpointUpload(r.SessionID, r.Slug, r.Docs)
 			}
 			return svc.Checkpoint(r.SessionID)
 		},

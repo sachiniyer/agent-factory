@@ -43,6 +43,10 @@ type accountSwapLaunchPlan struct {
 	// pin (the live mover under include_pinned, #6776), so a re-plan of this
 	// plan is allowed the same.
 	consumePin bool
+	// requireCarry records that this plan may never launch a fresh
+	// conversation: admission ran under require_carry, or the committed
+	// swap it re-plans recorded RequireCarry.
+	requireCarry bool
 	// carry is the same-agent conversation copy this plan resumes (#4367);
 	// carryFallback says why a carry that applied launches fresh instead.
 	carry         *conversationCarry
@@ -105,6 +109,7 @@ func cloneAccountSwapData(data *AccountSwapData) *AccountSwapData {
 	copy := *data
 	copy.OriginalStartupStateUnknown = ptrutil.Clone(data.OriginalStartupStateUnknown)
 	copy.CrossAgent = ptrutil.Clone(data.CrossAgent)
+	copy.RequireCarry = ptrutil.Clone(data.RequireCarry)
 	return &copy
 }
 
@@ -236,8 +241,10 @@ func (i *Instance) selectAccountLocked(from, name, accountAgent string, automati
 			accountAgent = agent
 		}
 	}
+	origin := AccountSwapOrigin{Account: i.Account, AccountAgent: i.accountNamespaceLocked(),
+		Auto: i.accountAutoSelected, Conversation: previous}
 	if accountAgent == "" {
-		accountAgent = i.accountNamespaceLocked()
+		accountAgent = origin.AccountAgent
 	}
 	if i.accountAgent != accountAgent {
 		i.accountAgent = accountAgent
@@ -267,6 +274,9 @@ func (i *Instance) selectAccountLocked(from, name, accountAgent string, automati
 			pending.ConversationID = plan.conversation.ID
 		}
 		pending.CarryFallback = plan.carryFallback
+		if plan.requireCarry {
+			pending.RequireCarry = &origin
+		}
 	}
 	i.pendingAccountSwap = pending
 	i.pendingAccountSwapUnwritten = false

@@ -47,7 +47,7 @@ func LookGH(pathList string, skip ...string) (string, error) {
 			continue
 		}
 		candidate := filepath.Join(dir, GHProgramName)
-		if executableFile(candidate) {
+		if ExecutableFile(candidate) {
 			return candidate, nil
 		}
 	}
@@ -65,9 +65,9 @@ func resolvedDir(dir string) string {
 	return dir
 }
 
-// executableFile reports whether path is a regular file this process may
-// execute, judged with the effective ids as exec would.
-func executableFile(path string) bool {
+// ExecutableFile reports whether path is a regular file (symlinks followed)
+// this process may execute, judged with the effective ids as execve would.
+func ExecutableFile(path string) bool {
 	info, err := os.Stat(path)
 	if err != nil || !info.Mode().IsRegular() {
 		return false

@@ -6842,39 +6842,44 @@ var OFF_BOX_BACKENDS = /* @__PURE__ */ new Set(["docker", "ssh", "sandbox", "rem
 function isOffBoxWorkspace(s) {
   return OFF_BOX_BACKENDS.has(s.backend_type ?? "local");
 }
-function rowTitle(s) {
+function rowTitleParts(s) {
   const lv = livenessOf(s);
   const op = s.in_flight_op ?? InFlightOp.None;
   const killPending = isKillPending(s);
-  let title = s.title;
+  const prefixes = [];
+  const add = (text, reset = false) => prefixes.unshift(reset ? { text, reset } : { text });
   if (isOffBoxWorkspace(s)) {
-    title = "[remote] " + title;
+    add("[remote] ");
   }
   if (lv === Liveness.Lost && !killPending) {
-    title = "[lost] " + title;
+    add("[lost] ");
   }
   if (op === InFlightOp.Killing || op === InFlightOp.Archiving) {
-    title = "[deleting] " + title;
+    add("[deleting] ");
   }
   if (lv === Liveness.LimitReached && !killPending) {
-    title = limitBadgePrefix(s) + title;
+    const reset = limitResetText(s);
+    if (reset !== "") {
+      add(`resets ${reset} `, true);
+    }
+    add("[limit] ");
   }
   if (archiveWarningText(s) !== "") {
-    title = "[archive incomplete] " + title;
+    add("[archive incomplete] ");
   }
   if (s.unreachable?.since && s.unreachable?.error && !killPending) {
-    title = "[unreachable] " + title;
+    add("[unreachable] ");
   }
   if (s.paused && !killPending) {
-    title = (s.resuming ? "[resuming] " : "[paused] ") + title;
+    add(s.resuming ? "[resuming] " : "[paused] ");
   }
   if (killPending) {
-    title = "[kill pending] " + title;
+    add("[kill pending] ");
   }
   if (s.model_change) {
-    title = "[model changed] " + title;
+    add("[model changed] ");
   }
-  return title;
+  return { prefixes, name: s.title };
 }
 function archiveWarningText(s) {
   return s.archive_warning?.trim() ?? "";
@@ -6908,15 +6913,15 @@ function sessionWarningText(s) {
     accountRefreshText(s)
   ].filter((t) => t !== "").join(" \xB7 ");
 }
-function limitBadgePrefix(s) {
+function limitResetText(s) {
   if (!s.limit_reset_at) {
-    return "[limit] ";
+    return "";
   }
   const reset = new Date(s.limit_reset_at);
   if (Number.isNaN(reset.getTime())) {
-    return "[limit] ";
+    return "";
   }
-  return `[limit] resets ${formatLimitReset(reset, /* @__PURE__ */ new Date())} `;
+  return formatLimitReset(reset, /* @__PURE__ */ new Date());
 }
 function formatLimitReset(reset, now) {
   const h12 = (reset.getHours() + 11) % 12 + 1;
@@ -22274,7 +22279,18 @@ function sessionRow(s, selected, openSession, buildActions, previous) {
   const actionable = isOpenableSession(s);
   const killable = isKillableSession(s);
   const managed = isActionableSession(s) || killable;
-  const title = h("div", { class: "af-row-title" }, rowTitle(s));
+  const parts = rowTitleParts(s);
+  const title = h("div", { class: "af-row-title" });
+  if (parts.prefixes.length > 0) {
+    title.append(
+      h(
+        "span",
+        { class: "af-row-prefixes" },
+        ...parts.prefixes.map((p) => h("span", { class: p.reset ? "af-row-reset" : "af-row-badge" }, p.text))
+      )
+    );
+  }
+  title.append(h("span", { class: "af-row-name" }, parts.name));
   const killDetailText = killPendingDetail(s);
   const pauseDetailText = killDetailText === "" ? pausedDetail(s) : "";
   const unreachableText = unreachableDetail(s);

@@ -160,8 +160,8 @@ const RAIL_STEP_SETTLE_MS = 5_000;
  *  `index` is the row's POSITION in the rail, and that choice is load-bearing (#2893).
  *  Two earlier attempts were both wrong:
  *
- *    * the TITLE churns — rowTitle (web/src/status.ts) prepends `[lost] `,
- *      `[deleting] `, `[model changed] `, so a repaint under the Lost -> Ready churn of
+ *    * the TITLE churns — rowTitleParts (web/src/status.ts) adds `[lost] `,
+ *      `[deleting] `, `[model changed] ` before the name, so a repaint under the Lost -> Ready churn of
  *      #2813 looks like a step with the selection never moving;
  *    * the BRANCH collides — sessionRow renders `s.branch || "—"`, so every row without
  *      a branch shares one identity, and a real move between two of them looks like no

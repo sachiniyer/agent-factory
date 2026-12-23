@@ -2447,6 +2447,8 @@ A proposal is a folder of markdown docs that belongs to the project. The user an
 
 Commands that need a session use the calling af session, or --session <title>. The others follow the shared project contract: --repo names a project, otherwise the current directory's project is used.
 
+In a sandbox session, attach, detach, changes and checkpoint keep a working copy of the proposal in the session directory, outside the workspace, and send only changed docs to the daemon over the session's callback. checkpoint merges each doc with others' edits, and an edited doc in the working copy is never replaced. The other verbs need the daemon's machine.
+
 ```
 af proposal
 ```
@@ -2506,7 +2508,7 @@ af proposal add-doc <slug> <name> [flags]
 
 Attach this session to a proposal and print the rules
 
-Attach the session to an existing proposal and print the rules. A session holds one proposal at a time, so this detaches it from any other. With no slug, print the current proposal and the rules again. The session gets a Proposal tab when it has none, and "tab" names it.
+Attach the session to an existing proposal and print the rules. A session holds one proposal at a time, so this detaches it from any other. With no slug, print the current proposal and the rules again. The session gets a Proposal tab when it has none, and "tab" names it. In a sandbox session, "path" is the working copy in the session directory; a doc there that has uncheckpointed edits is kept, and "kept" lists it.
 
 ```
 af proposal attach [<slug>] [flags]
@@ -2548,7 +2550,7 @@ af proposal cat <slug> <doc>
 
 Print what others changed since this session's cursor, then move the cursor
 
-Print every edit to this session's proposal since its cursor that the session did not checkpoint itself — edits by the user, by other editors, and by other sessions — then move the cursor. An empty edits array means nobody else changed the proposal.
+Print every edit to this session's proposal since its cursor that the session did not checkpoint itself — edits by the user, by other editors, and by other sessions — then move the cursor. An empty edits array means nobody else changed the proposal. In a sandbox session the edits are also pulled into the working copy, except into a doc with uncheckpointed edits: "kept" lists those, and the next checkpoint merges them.
 
 ```
 af proposal changes [flags]
@@ -2573,7 +2575,7 @@ af proposal changes [flags]
 
 Commit this session's edits to its proposal and move its cursor
 
-Commit the uncommitted edits in this session's proposal as the session's own, so "af proposal changes" does not show them back to it. The cursor does not move past edits by others that changes has not shown yet; unseen counts them.
+Commit the uncommitted edits in this session's proposal as the session's own, so "af proposal changes" does not show them back to it. The cursor does not move past edits by others that changes has not shown yet; unseen counts them. In a sandbox session it sends each doc edited in the working copy, and "docs" says what happened to each: saved, merged, or not committed (conflict, removed, unresolved). A conflict leaves both versions in the doc between af's marker lines and exits non-zero. A file there that is not a doc of the proposal is not sent, and "untracked" names it.
 
 ```
 af proposal checkpoint [flags]
@@ -2889,7 +2891,14 @@ archived and the agent resumes its conversation; nothing is cloned, pushed or
 re-hooked. A session run under a synced account starts a fresh conversation
 on that restore instead, since that account directory is removed on archive.
 If the host proves the workspace gone, restore re-provisions onto the
-recorded branch or fails. In-place (--here) sessions cannot be archived because af does not own
+recorded branch or fails.
+
+An archive that removes the sandbox (--push, or any docker or hook archive)
+first asks it which files of the session's proposal working copy were never
+checkpointed, and refuses while there are any, naming them: run af proposal
+checkpoint in the session, or pass --force to drop them. A sandbox whose af
+predates the check, or that cannot be asked, archives as before. The agent keeps
+running until the teardown, so stop it first if it is still editing the proposal. In-place (--here) sessions cannot be archived because af does not own
 their worktree.
 
 On success the output is the archived session's record — the same JSON
@@ -2904,6 +2913,7 @@ af sessions archive [title] [flags]
 
 | Flag | Type | Description |
 |------|------|-------------|
+| `--force` |  | Archive even though it drops proposal edits a sandbox session never checkpointed; without it such an archive is refused and names them |
 | `--push` |  | Push an ssh/sandbox session's branch to origin before archiving. Without it nothing is published: the agent stops and the workspace stays on its host (docker and hook sessions always push) |
 | `--self` |  | Archive the current session (resolved via whoami); use from inside a session when your work is done |
 
@@ -3471,8 +3481,8 @@ shows as unreachable with ssh's error from the last attempt.
 
 --force-reap replaces the sandbox anyway, skipping the reconnect, the relaunch
 and the push. It deletes the session's workspace on its host, discarding
-everything there that is not on origin: uncommitted and untracked files, and
-commits that were never pushed. So it is for a sandbox you know is expendable.
+everything there that is not on origin: uncommitted and untracked files,
+commits that were never pushed, and proposal edits that were never checkpointed. So it is for a sandbox you know is expendable.
 It applies to this one session and this one command; there
 is no global equivalent.
 
@@ -3484,7 +3494,7 @@ af sessions restore <title> [flags]
 
 | Flag | Type | Description |
 |------|------|-------------|
-| `--force-reap` |  | replace the sandbox without reconnecting to it or pushing its work first (deletes its workspace: uncommitted files and unpushed commits are lost) |
+| `--force-reap` |  | replace the sandbox without reconnecting to it or pushing its work first (deletes its workspace: uncommitted files, unpushed commits and uncheckpointed proposal edits are lost) |
 
 **Global flags**
 
