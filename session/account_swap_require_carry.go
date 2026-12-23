@@ -118,8 +118,8 @@ func (e *CarriedConversationGrewError) Error() string {
 // no record of is a plain error, and the caller launches nothing.
 func (i *Instance) requiredCarryAbandonVerdict(account, carriedID string, origin *AccountSwapOrigin) error {
 	cannotTell := func(why string) error {
-		return fmt.Errorf("account swap for %q launched carried conversation %s under account %q and lost its runtime, and af cannot tell whether it did work there (%s), so it launches nothing — neither resuming it there nor going back to the conversation it left; inspect the session before restoring it",
-			i.Title, carriedID, account, why)
+		return &CarriedLaunchUnverifiableError{msg: fmt.Sprintf("account swap for %q launched carried conversation %s under account %q and lost its runtime, and af cannot tell whether it did work there (%s), so it launches nothing — neither resuming it there nor going back to the conversation it left; inspect the session before restoring it",
+			i.Title, carriedID, account, why)}
 	}
 	notWork := &CarryRequiredError{Reason: abandonedCarryReason}
 	if err := i.validateAccountSwapPlan(account, "", false, false, false, true, "", false); err != nil {
