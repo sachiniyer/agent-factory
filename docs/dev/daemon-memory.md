@@ -539,11 +539,9 @@ from it.
 It is churn, not a cost. No CPU time was measured here — sampling `cgroup.procs`
 counts processes, and the heap profile counts allocations — and what these
 children burn is child CPU rather than daemon CPU in any case. Nor does the count
-decompose into one capture per session per poll: on the local path a single poll
-captures the pane **twice** (`CheckAndHandleTrustPrompt` in
-`session/tmux/trust_prompt.go`, then `HasUpdatedWithBaseline` in `session/tmux/io.go`),
-and other contexts skip polling altogether. Take the count over its window as
-measured and leave it there.
+decompose into one capture per session per poll: on the local path a poll's
+capture count varies with the dialogs it dismisses, and other contexts skip
+polling altogether. Take the count over its window as measured and leave it there.
 
 It is **not** an established cause of the cgroup's `file` figure, and this page
 will not claim it is. Page cache is charged on first touch and shared
