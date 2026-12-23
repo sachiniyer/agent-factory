@@ -16,6 +16,9 @@ import (
 // true edge (a fresh process's first sight of the session).
 type EdgeTracker struct {
 	last map[string]edgeState
+	// seeded holds verdicts read back from the log under the key as stored
+	// there (sanitized); a raw key is matched to its stored form (#8752).
+	seeded map[string]edgeState
 }
 
 type edgeState struct {
@@ -33,7 +36,7 @@ func NewEdgeTracker() *EdgeTracker {
 // written, so a failed write never suppresses the verdict's retry (#6817
 // review).
 func (t *EdgeTracker) Clone() *EdgeTracker {
-	c := &EdgeTracker{last: make(map[string]edgeState, len(t.last))}
+	c := &EdgeTracker{last: make(map[string]edgeState, len(t.last)), seeded: t.seeded}
 	for k, v := range t.last {
 		c.last[k] = v
 	}
@@ -57,6 +60,9 @@ func (t *EdgeTracker) Filter(sessionKey string, events []Event, now time.Time, r
 func (t *EdgeTracker) FilterEdge(sessionKey string, events []Event, now time.Time, reannounce time.Duration) ([]Event, bool) {
 	sig := eventSignature(events)
 	prev, seen := t.last[sessionKey]
+	if !seen {
+		prev, seen = t.seeded[sanitizeEventLabel(sessionKey)]
+	}
 	changed := !seen || prev.sig != sig
 	if !changed && (sig == "" || now.Sub(prev.at) < reannounce) {
 		return nil, false
@@ -85,10 +91,22 @@ func (t *EdgeTracker) Seed(rows []EventRow) {
 			g.events = append(g.events, Event{Kind: r.Kind, Reason: r.ReasonCode, From: r.From, To: r.To, Params: r.Params})
 		}
 	}
+	if t.seeded == nil {
+		t.seeded = map[string]edgeState{}
+	}
 	for key, g := range last {
-		if _, held := t.last[key]; !held && key != "" {
-			t.last[key] = edgeState{sig: eventSignature(g.events), at: g.at}
+		if _, held := t.seeded[key]; !held && key != "" {
+			t.seeded[key] = edgeState{sig: eventSignature(g.events), at: g.at}
 		}
+	}
+}
+
+// Forget drops a session's edge and its seed, so its next verdict is written
+// as a change: a row that never reached the log must not stay suppressed.
+func (t *EdgeTracker) Forget(sessionKey string) {
+	delete(t.last, sessionKey)
+	if t.seeded != nil {
+		delete(t.seeded, sanitizeEventLabel(sessionKey))
 	}
 }
 

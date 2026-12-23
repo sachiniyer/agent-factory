@@ -172,3 +172,36 @@ func TestShadowHeldRowsAreBoundedAndDroppedAtDayEnd(t *testing.T) {
 		t.Fatalf("no count of rows dropped at the day's end: %q", d.warns)
 	}
 }
+
+// A decision whose held row is dropped at the day's end is logged again on the
+// new day (#8752 review P2): the drop forgets its edge, so the next tick sees
+// a change and writes the standing verdict to the new day's file.
+func TestShadowDroppedHeldRowIsLoggedOnTheNewDay(t *testing.T) {
+	d := &depCounts{mode: "shadow", writeErr: errors.New("no space left on device")}
+	now := time.Date(2026, 12, 23, 23, 59, 0, 0, time.UTC)
+	deps := d.deps()
+	deps.Now = func() time.Time { return now }
+	e := New(deps)
+	walled := shadowSession()
+	if _, err := e.Tick([]SessionInput{walled}); err == nil {
+		t.Fatal("the refused write must report")
+	}
+	d.writeErr = nil
+	var written []handoff.EventRow
+	for _, at := range []string{"00:01", "00:02", "00:39", "01:59"} {
+		now, _ = time.Parse(time.RFC3339, "2026-12-24T"+at+":00Z")
+		before := len(d.rows)
+		if _, err := e.Tick([]SessionInput{walled}); err != nil {
+			t.Fatal(err)
+		}
+		written = append(written, d.rows[before:]...)
+	}
+	if len(written) == 0 {
+		t.Fatal("the standing wall decision was never logged on the new day")
+	}
+	for _, r := range written {
+		if r.TS.Day() != 24 || r.TS.Hour() != 0 || r.TS.Minute() != 1 {
+			t.Fatalf("want the verdict once, on the new day's first tick (00:01): %+v", written)
+		}
+	}
+}

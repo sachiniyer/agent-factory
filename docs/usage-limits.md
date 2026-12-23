@@ -1210,7 +1210,9 @@ mode = "shadow"
   the daemon reads the day's file back. It is re-sent to `report_to` at most
   every 30 minutes, without a new row. Rows are JSON with
   `ts`, `kind`, `session_key`, `agent`, `title`, `from`, `to`, `reason_code`,
-  `params`, `mode`; files rotate daily and prune after seven days. Only live
+  `params`, `mode`; files rotate daily and prune after seven days. Order rows
+  by `ts`, not by line: a retried write and the ignored-row budget can put an
+  older row after a newer one. Only live
   sessions are logged: an archived, dead or never-started session writes no
   row until it runs again.
 - **Room for decisions.** A day's file holds at most 4 MiB, and `ignored` rows
