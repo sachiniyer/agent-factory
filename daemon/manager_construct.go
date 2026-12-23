@@ -145,6 +145,7 @@ func newManagerShellWithOptions(cfg *config.Config, transactionID string, opts m
 		aliveObservations:        make(map[string]uint64),
 		targetLocks:              make(map[string]*sync.Mutex),
 		killsInFlight:            make(map[string]struct{}),
+		archiveCleanupClaims:     make(map[string]*archiveCleanupClaim),
 		killRetries:              make(map[string]*session.CleanupRetry),
 		ghostCleanupStalls:       make(map[string]string),
 		backgroundMutationStop:   make(chan struct{}),

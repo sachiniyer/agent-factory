@@ -232,16 +232,19 @@ func (m *Manager) runArchiveCleanupPass(ctx context.Context) {
 		if !ok || current != command || currentAfter != after {
 			return
 		}
-		if !m.archiveCleanupStillDue(data.ID, after) {
+		key, ok := m.claimArchiveCleanup(data.ID, after)
+		if !ok {
 			continue
 		}
 		st.Failed[data.ID]++
 		attempt := st.Failed[data.ID]
 		if err := saveArchiveCleanupState(st); err != nil {
+			m.releaseArchiveCleanup(key)
 			log.WarningLog.Printf("archive cleanup: stopping: cannot record an attempt: %v", err)
 			return
 		}
 		runErr := archiveCleanupRun(ctx, command, data, cfg.SessionEnvPassthrough)
+		m.releaseArchiveCleanup(key)
 		switch {
 		case runErr != nil && ctx.Err() != nil:
 			// An orderly shutdown interrupted it: hand the attempt back.
@@ -269,15 +272,77 @@ func (m *Manager) runArchiveCleanupPass(ctx context.Context) {
 	}
 }
 
-// archiveCleanupStillDue re-judges one row just before its command runs: a long
-// pass can outlive the snapshot, and a restored session must not be cleaned.
-func (m *Manager) archiveCleanupStillDue(id string, after time.Duration) bool {
-	for _, inst := range m.instanceList() {
-		if inst.ID == id {
-			return archiveCleanupDue(inst.ToInstanceData(), after, time.Now())
+// archiveCleanupClaim is the lifecycle claim a running cleanup command holds
+// on its session (#6316): its killsInFlight entry fences restore, kill and
+// archive for the command's whole run, so the path handed to the command stays
+// that session's archive. prunes counts the `prune --id` runs admitted under it;
+// the claim outlives the command until the last of them ends.
+type archiveCleanupClaim struct {
+	started  time.Time
+	prunes   int
+	released bool
+}
+
+// claimArchiveCleanup claims the session, then re-judges it with the claim
+// held: an operation that started earlier holds killsInFlight and is refused
+// here, and one that finished since the snapshot is seen by the re-read — so a
+// restored session is never handed to the command.
+func (m *Manager) claimArchiveCleanup(id string, after time.Duration) (string, bool) {
+	var key string
+	var inst *session.Instance
+	m.mu.Lock()
+	for k, candidate := range m.instances {
+		if candidate.ID == id {
+			key, inst = k, candidate
+			break
 		}
 	}
-	return false
+	if inst == nil {
+		m.mu.Unlock()
+		return "", false
+	}
+	if _, busy := m.killsInFlight[key]; busy {
+		m.mu.Unlock()
+		return "", false
+	}
+	m.killsInFlight[key] = struct{}{}
+	m.archiveCleanupClaims[key] = &archiveCleanupClaim{started: time.Now()}
+	m.mu.Unlock()
+	if !archiveCleanupDue(inst.ToInstanceData(), after, time.Now()) {
+		m.releaseArchiveCleanup(key)
+		return "", false
+	}
+	return key, true
+}
+
+// releaseArchiveCleanup ends the command's hold on the claim — on success,
+// failure, timeout and shutdown alike.
+func (m *Manager) releaseArchiveCleanup(key string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if c := m.archiveCleanupClaims[key]; c != nil {
+		c.released = true
+		m.dropArchiveCleanupClaimLocked(key, c)
+	}
+}
+
+func (m *Manager) dropArchiveCleanupClaimLocked(key string, c *archiveCleanupClaim) {
+	if c.released && c.prunes == 0 {
+		delete(m.archiveCleanupClaims, key)
+		delete(m.killsInFlight, key)
+	}
+}
+
+// archiveCleanupBusyLocked is the refusal restore, kill and archive give while
+// a cleanup command holds the session: immediate and specific, since the
+// command may run for up to archiveCleanupTimeout. Caller holds m.mu.
+func (m *Manager) archiveCleanupBusyLocked(key, title string) error {
+	c := m.archiveCleanupClaims[key]
+	if c == nil {
+		return nil
+	}
+	return fmt.Errorf("session %q: archive cleanup is running for this session (started %s); try again when it ends",
+		title, c.started.Format(time.RFC3339))
 }
 
 // runArchiveCleanupCommand runs the operator's command for one session in an

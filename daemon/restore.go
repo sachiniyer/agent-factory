@@ -67,6 +67,9 @@ func (m *Manager) claimRestoreOperation(repoID, key, title string, waited time.D
 	if m.projectDeleteMovedLocked(repoID, sinceDeleteSeq) {
 		return fmt.Errorf("cannot restore session %q%s: project %s was deleted while this restore was waiting to start; nothing was restored — retry if the project still exists", title, afterOpLockWait(waited), repoID)
 	}
+	if err := m.archiveCleanupBusyLocked(key, title); err != nil {
+		return err
+	}
 	if _, busy := m.killsInFlight[key]; busy {
 		return fmt.Errorf("an operation is already in progress for session %q%s", title, afterOpLockWait(waited))
 	}

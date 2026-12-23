@@ -17,14 +17,14 @@ import (
 func archiveCleanupTestManager(t *testing.T, command string) (*Manager, string, string) {
 	t.Helper()
 	manager, repoID, repoPath := newStatusTestManager(t)
-	setArchiveCleanupConfig(manager, command)
+	setArchiveCleanupConfig(manager, command, "30d")
 	return manager, repoID, repoPath
 }
 
-func setArchiveCleanupConfig(m *Manager, command string) {
+func setArchiveCleanupConfig(m *Manager, command, after string) {
 	cfg := *m.Config()
 	cfg.ArchiveCleanupCommand = command
-	cfg.ArchiveCleanupAfter = "30d"
+	cfg.ArchiveCleanupAfter = after
 	m.cfg = &cfg
 	if p := m.live.Load(); p != nil {
 		next := *p
@@ -190,7 +190,7 @@ func TestArchiveCleanupPass_RetriesThenGivesUp(t *testing.T) {
 	assert.Contains(t, out, "/archives/"+ids[0])
 	assert.Contains(t, out, "full output:")
 
-	setArchiveCleanupConfig(manager, "true")
+	setArchiveCleanupConfig(manager, "true", "30d")
 	manager.runArchiveCleanupPass(context.Background())
 	st, err = loadArchiveCleanupState()
 	require.NoError(t, err)

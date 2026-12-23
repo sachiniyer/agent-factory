@@ -310,6 +310,13 @@ func (m *Manager) pruneCandidates(req PruneSessionsRequest, cutoff time.Time) ([
 	candidates := []PruneCandidate{}
 	for _, row := range rows {
 		if deleting[row.repoID] {
+			if req.ID != "" {
+				// The project warning alone would leave a one-session run with
+				// no skip to exit non-zero on, and a cleanup hook would record
+				// the session as done.
+				skipped = append(skipped, PruneSkippedEntry{ID: row.instance.ID, Title: row.instance.Title,
+					RepoID: row.repoID, Reason: fmt.Sprintf("project %s is being deleted", row.repoID)})
+			}
 			continue
 		}
 		entry, skip, warns := m.pruneVerdict(row.repoID, row.instance, cutoff, false)

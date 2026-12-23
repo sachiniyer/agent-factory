@@ -81,6 +81,10 @@ func (m *Manager) killSessionRequestedBy(req KillSessionRequest, requester strin
 
 	key := daemonInstanceKey(repoID, req.Title)
 	m.mu.Lock()
+	if err := m.archiveCleanupBusyLocked(key, req.Title); err != nil {
+		m.mu.Unlock()
+		return session.InstanceData{}, err
+	}
 	if _, busy := m.killsInFlight[key]; busy {
 		m.mu.Unlock()
 		return session.InstanceData{}, fmt.Errorf("kill already in progress for session %q", req.Title)

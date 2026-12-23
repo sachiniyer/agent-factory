@@ -44,3 +44,20 @@ func TestPruneSessions_IDScopesToOneSession(t *testing.T) {
 	_, err = manager.PruneSessions(PruneSessionsRequest{ID: target.ID, All: true, OlderThan: "1ms"})
 	require.Error(t, err)
 }
+
+// TestPruneSessions_IDSkipsDuringProjectDeletion is the #6316 Codex P2: a
+// targeted session whose project is being deleted is a skip naming its id, so
+// `prune --id` exits non-zero and a cleanup hook does not record it as done.
+func TestPruneSessions_IDSkipsDuringProjectDeletion(t *testing.T) {
+	manager, repoID, _, inst, _ := seedPrunableArchive(t, "deleting-row")
+	manager.mu.Lock()
+	manager.projectDeletes[repoID] = struct{}{}
+	manager.mu.Unlock()
+
+	resp, err := manager.PruneSessions(PruneSessionsRequest{ID: inst.ID, OlderThan: "1ms"})
+	require.NoError(t, err)
+	assert.Empty(t, resp.Candidates)
+	require.Len(t, resp.Skipped, 1)
+	assert.Equal(t, inst.ID, resp.Skipped[0].ID)
+	assert.Contains(t, resp.Skipped[0].Reason, "being deleted")
+}
