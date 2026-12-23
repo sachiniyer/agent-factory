@@ -1,6 +1,7 @@
 package app
 
 import (
+	"errors"
 	"testing"
 
 	tea "github.com/charmbracelet/bubbletea"
@@ -326,7 +327,7 @@ func TestInteractiveGuardSeverity(t *testing.T) {
 
 		_, _ = h.handleEnter()
 
-		require.Contains(t, info.String(), "is being restored",
+		require.Contains(t, info.String(), "is already being restored",
 			"a fence the user ran into is feedback")
 		require.Empty(t, errorLogs.String(),
 			"a designed refusal must not be indistinguishable from an operation failure")
@@ -360,4 +361,111 @@ func TestInteractiveGuardSeverity(t *testing.T) {
 		require.Contains(t, h.errBox.FullError(), "'vanished' is no longer running",
 			"the user still gets the specific message")
 	})
+}
+
+// TestInteractiveGuard_InFlightOpsFence is the regression test for the guard
+// hole introduced in d205f4ae5: interactiveGuard fenced only OpRestoring among
+// the runtime-replacement in-flight ops, so OpReplacing/OpRespawning/OpMoving
+// with a LIVE runtime (TmuxAlive()==true, liveness preserved across the op)
+// passed the guard with nil and Enter/attach proceeded into a runtime an
+// in-flight operation owned. The web UI fences every op by default (#6104) and
+// the TUI's own adjacent paths (handleOpenPane, preview commit, tab close)
+// refuse via HasInFlightOp — only this guard was narrower.
+//
+// Each op must now be fenced by the designed refusal copy inFlightOpNotice
+// already provides, NOT by the livenessDiscovery ERROR the TmuxAlive probe
+// below emits when the runtime has already stopped (which is how this bug hid:
+// stopped-phase attempts were misclassified as liveness noise rather than the
+// designed notice the TUI already had for these states).
+func TestInteractiveGuard_InFlightOpsFence(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		op      session.InFlightOp
+		wantMsg string
+	}{
+		{"replacing", session.OpReplacing, "is mid-handoff"},
+		{"respawning", session.OpRespawning, "is resuming"},
+		{"moving", session.OpMoving, "is moving to another backend"},
+		// OpRestoring was already fenced; keep it as a no-regression guard for
+		// the routing change — it now reaches the user via inFlightOpNotice's
+		// "is already being restored" rather than the old hand-written branch.
+		{"restoring", session.OpRestoring, "is already being restored"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// A live runtime the op owns: FakeBackend.IsAlive==(true,nil) so
+			// TmuxAlive()==true, and liveness is the preserved LiveRunning the
+			// transition table keeps across these ops. Before the fix this
+			// combination passed the guard with nil.
+			inst := instanceWithFakeBackend(t, "guarded-op")
+			inst.SetInFlightOpForTest(tc.op)
+
+			err := interactiveGuard(inst)
+			require.Error(t, err, "an in-flight op that owns the runtime must fence Enter/attach")
+			require.Contains(t, err.Error(), tc.wantMsg,
+				"the guard surfaces the designed refusal copy, not a generic liveness probe")
+			require.Contains(t, err.Error(), "guarded-op",
+				"the refusal names the offending session")
+			// The fence must NOT be a livenessDiscovery (ERROR-severity). A
+			// mid-op row the projection knows about is a designed notice, so it
+			// must not carry the errSessionLivenessUnexpected marker that
+			// routes to handleError.
+			require.False(t, errors.Is(err, errSessionLivenessUnexpected),
+				"an in-flight-op fence is a designed notice, not a discovered liveness failure")
+		})
+	}
+}
+
+// TestHandleEnterAttach_InFlightOpsSurfaceNotice is the end-to-end twin of
+// TestInteractiveGuard_InFlightOpsFence: pressing Enter or `o` on a row
+// mid-handoff/respawn/move must surface the designed NOTICE (INFO) the guard
+// composes, not start an attach and not file the refusal as an ERROR-severity
+// liveness discovery. Before the fix these ops fell through to TmuxAlive and
+// Enter/attach proceeded into the runtime the operation owned — keystrokes
+// racing the operation's own stop/start.
+func TestHandleEnterAttach_InFlightOpsSurfaceNotice(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		op      session.InFlightOp
+		wantMsg string
+		act     func(*home) (tea.Model, tea.Cmd)
+	}{
+		{name: "enter_replacing", op: session.OpReplacing, wantMsg: "mid-handoff", act: func(h *home) (tea.Model, tea.Cmd) { return h.handleEnter() }},
+		{name: "enter_respawning", op: session.OpRespawning, wantMsg: "resuming", act: func(h *home) (tea.Model, tea.Cmd) { return h.handleEnter() }},
+		{name: "enter_moving", op: session.OpMoving, wantMsg: "moving to another backend", act: func(h *home) (tea.Model, tea.Cmd) { return h.handleEnter() }},
+		{name: "attach_replacing", op: session.OpReplacing, wantMsg: "mid-handoff", act: func(h *home) (tea.Model, tea.Cmd) { return h.handleAttach() }},
+		{name: "attach_respawning", op: session.OpRespawning, wantMsg: "resuming", act: func(h *home) (tea.Model, tea.Cmd) { return h.handleAttach() }},
+		{name: "attach_moving", op: session.OpMoving, wantMsg: "moving to another backend", act: func(h *home) (tea.Model, tea.Cmd) { return h.handleAttach() }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newTestHome(t)
+			info, errorLogs := captureHomeMessageLogs(t)
+
+			inst := instanceWithFakeBackend(t, "guarded-op")
+			inst.SetInFlightOpForTest(tc.op)
+			h.store.AddInstance(inst)
+			h.sidebar.SetSelectedInstance(0)
+
+			model, cmd := tc.act(h)
+			h = model.(*home)
+
+			// No attach proceeds: no help/attach overlay, state stays default.
+			require.Equal(t, stateDefault, h.state,
+				"an in-flight-op row must not open the attach help overlay")
+			require.Nil(t, h.textOverlay,
+				"no help overlay should be installed for an in-flight-op row")
+			require.False(t, h.attached.Load(),
+				"an in-flight-op row must not start an attach")
+
+			// The refusal is the designed NOTICE copy, routed as INFO feedback —
+			// not the ERROR-severity livenessDiscovery the TmuxAlive probe below
+			// the guard would emit for a stopped runtime (the misclassification
+			// that hid this bug).
+			require.Contains(t, info.String(), tc.wantMsg,
+				"the in-flight-op fence is user feedback")
+			require.Empty(t, errorLogs.String(),
+				"a designed in-flight-op refusal must not be indistinguishable from an operation failure")
+
+			require.NotNil(t, cmd, "the refused interaction must surface a transient message")
+		})
+	}
 }
