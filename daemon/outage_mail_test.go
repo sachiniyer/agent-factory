@@ -99,3 +99,49 @@ func TestRestoreOfALiveUnreachableHookRowSaysWhyItWasNotRecoveredInPlace(t *test
 	assert.Zero(t, reaps.Load())
 	assert.False(t, fx.ran(t, "delete-ran.log"))
 }
+
+// A restore whose host answers once resume_cmd has run only reconnected: the
+// agent that was prompted is still running, so its prompt evidence stands. A
+// replacement's reset here would let an idle tick finish a task run whose turn
+// was never seen (#8672, Codex on #8679).
+func TestRestoreThatOnlyReconnectsKeepsThePromptedAgentsEvidence(t *testing.T) {
+	fx := newHostWakeFixture(t)
+	inst, reaps := fx.track(t, "back-again")
+	fx.allow(t)
+	inst.SetUnreachable(errors.New("connection reset by peer"))
+	sentAt := time.Now().Add(-time.Minute).UTC().Truncate(time.Second)
+	require.True(t, inst.RecordPromptAttempt(session.PromptDelivered, sentAt))
+
+	_, _, err := fx.m.RestoreSession(RestoreSessionRequest{Title: "back-again", RepoID: fx.repoID})
+
+	require.NoError(t, err)
+	assert.Equal(t, 1, fx.resumes(t))
+	assert.Nil(t, inst.UnreachableSnapshot())
+	data := inst.ToInstanceData()
+	assert.True(t, data.LastPromptAttemptAt.Equal(sentAt), "a reconnect is not a replacement")
+	assert.Equal(t, session.PromptDelivered, data.LastPromptDeliveryStatus)
+	assert.Zero(t, reaps.Load())
+}
+
+// An outage that ends while a client holds the status-poll pause is still an
+// answered probe: the recovery mail goes out then, not at detach, and the
+// confirmed mark is retired so a later outage is confirmed afresh.
+func TestConfirmedOutageEndsWhileAClientIsAttached(t *testing.T) {
+	withRemoteLossThresholds(t, 2, time.Second, time.Second)
+	fx := newHostWakeFixture(t)
+	inst, _ := fx.track(t, "attached")
+	driveDurableRemoteLoss(fx.m, fx.advance)
+	fx.m.backgroundMutationWG.Wait()
+	require.Len(t, fx.daemonMail(t), 1, "premise: the outage was confirmed and mailed")
+
+	fx.m.PauseStatusPollFor(fx.repoID, inst.Title, inst.ID, "tui")
+	require.True(t, fx.m.isPollPaused(fx.repoID, inst.Title, inst.ID))
+	require.NoError(t, os.WriteFile(fx.log("awake"), nil, 0o644))
+	fx.m.RefreshStatuses()
+
+	msgs := fx.daemonMail(t)
+	require.Len(t, msgs, 2)
+	assert.Equal(t, "session attached is reachable again", msgs[1].Subject)
+	assert.True(t, inst.ToInstanceData().UnreachableConfirmedAt.IsZero())
+	assert.True(t, fx.storedRow(t, "attached").UnreachableConfirmedAt.IsZero())
+}

@@ -122,7 +122,7 @@ func TestRestartDeadAgentServerRefusesAnUnclearAnswerAndTouchesNothing(t *testin
 	before := inst.remoteClient
 	inst.mu.RUnlock()
 
-	err := inst.RestartDeadAgentServer(t.Context(), func(*Instance) error {
+	_, err := inst.RestartDeadAgentServer(t.Context(), func(*Instance) error {
 		t.Error("a refusal persists nothing")
 		return nil
 	})
@@ -140,31 +140,58 @@ func TestRestartDeadAgentServerRefusesAnUnclearAnswerAndTouchesNothing(t *testin
 	assert.False(t, fx.ran(t, "delete-ran.log"), "nothing is ever replaced")
 }
 
-func TestRestartDeadAgentServerRebuildsInPlaceOnceTheHostProvesItGone(t *testing.T) {
+// crashedHookHost is the crashed provision_cmd host of restart_agent_server_test
+// behind a live hook row: its agent-server is dead until the restart runs, and
+// the row's bound client gets no answer.
+func crashedHookHost(t *testing.T, fx *pauseFixture) (*Instance, *crashedHost) {
+	t.Helper()
+	_, p, h := newCrashedHost(t, agentServerProvedDead)
+	p.launchScript = "echo relaunched & echo $!"
+	inst := fx.launchStyleInstance(t, sleepingServer(t, func() bool { return false }))
+	inst.runtimeTeardown = func() error { return nil }
+	inst.backend.(*HookBackend).sandbox = p
+	inst.SetUnreachable(errors.New("connection reset by peer"))
+	inst.mu.Lock()
+	inst.taskRunActive = true
+	inst.mu.Unlock()
+	return inst, h
+}
+
+// The incident's shape when the agent's tmux session outlived its server: the
+// restarted server reattaches it, so it is the agent that was prompted and its
+// task run stands.
+func TestRestartDeadAgentServerAdoptsASurvivingAgentAndKeepsItsRun(t *testing.T) {
 	shrinkHostWakeWait(t)
 	fx := newPauseFixture(t, "exit 0", "exit 0")
-	inst, sp := wokenProvisionInstance(t, fx)
-	var probes, launches atomic.Int32
-	identityProbeAnswers(sp, agentServerProvedDead, &probes, &launches)
-	inst.SetUnreachable(errors.New("connection reset by peer"))
-	inst.mu.RLock()
-	before := inst.remoteClient
-	inst.mu.RUnlock()
-	var markers []bool
-	persist := func(i *Instance) error { markers = append(markers, i.ToInstanceData().Paused != nil); return nil }
+	inst, h := crashedHookHost(t, fx)
+	h.agentKept = true
 
-	require.NoError(t, inst.RestartDeadAgentServer(t.Context(), persist))
+	outcome, err := inst.RestartDeadAgentServer(t.Context(), func(*Instance) error { return nil })
 
-	assert.Positive(t, probes.Load(), "the restart is licensed by the host's proof")
-	require.NotEmpty(t, markers)
-	assert.True(t, markers[0], "the marker is durable before the client is dropped")
+	require.NoError(t, err)
+	assert.Equal(t, RecoveryAgentAdopted, outcome)
+	assert.True(t, h.ran("echo relaunched"), "the proven-dead server is restarted")
+	assert.True(t, inst.TaskRunActive(), "the surviving agent's run is not ended by the reconnect")
+	assert.False(t, inst.TaskRunInterrupted())
 	assert.False(t, inst.IsPaused())
 	assert.Nil(t, inst.UnreachableSnapshot())
-	inst.mu.RLock()
-	defer inst.mu.RUnlock()
-	assert.NotNil(t, inst.remoteClient)
-	assert.NotSame(t, before, inst.remoteClient)
 	assert.False(t, fx.ran(t, "delete-ran.log"), "nothing is ever replaced")
+}
+
+// A server that does not say the agent survived (it respawned it, or predates
+// the answer) is the conservative relaunch: the old run ends interrupted.
+func TestRestartDeadAgentServerRelaunchesAnAgentThatDidNotSurvive(t *testing.T) {
+	shrinkHostWakeWait(t)
+	fx := newPauseFixture(t, "exit 0", "exit 0")
+	inst, h := crashedHookHost(t, fx)
+
+	outcome, err := inst.RestartDeadAgentServer(t.Context(), func(*Instance) error { return nil })
+
+	require.NoError(t, err)
+	assert.Equal(t, RecoveryAgentRelaunched, outcome)
+	assert.True(t, h.ran("echo relaunched"))
+	assert.False(t, inst.TaskRunActive())
+	assert.True(t, inst.TaskRunInterrupted())
 }
 
 // An agent-server the host proves still running sits behind a broken tunnel
@@ -180,8 +207,15 @@ func TestRestartDeadAgentServerRedialsAServerTheHostProvesRunning(t *testing.T) 
 	before := inst.remoteClient
 	inst.mu.RUnlock()
 
-	require.NoError(t, inst.RestartDeadAgentServer(t.Context(), func(*Instance) error { return nil }))
+	inst.mu.Lock()
+	inst.taskRunActive = true
+	inst.mu.Unlock()
 
+	outcome, err := inst.RestartDeadAgentServer(t.Context(), func(*Instance) error { return nil })
+
+	require.NoError(t, err)
+	assert.Equal(t, RecoveryRedialed, outcome)
+	assert.True(t, inst.TaskRunActive(), "a re-dial keeps the agent that was prompted, and its run")
 	assert.Positive(t, probes.Load())
 	assert.Zero(t, launches.Load(), "a running server is never restarted")
 	assert.False(t, inst.IsPaused())
@@ -207,7 +241,7 @@ func TestRestartDeadAgentServerSaysARunningServerStillDoesNotAnswerAndStaysOwed(
 	var persisted []InstanceData
 	persist := func(i *Instance) error { persisted = append(persisted, i.ToInstanceData()); return nil }
 
-	err := inst.RestartDeadAgentServer(t.Context(), persist)
+	_, err := inst.RestartDeadAgentServer(t.Context(), persist)
 
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "the agent-server did not answer")
@@ -229,12 +263,32 @@ func TestRestartDeadAgentServerSaysARunningServerStillDoesNotAnswerAndStaysOwed(
 	assert.False(t, fx.ran(t, "delete-ran.log"))
 }
 
+// An agent-server that answers once resume_cmd has run needs nothing rebuilt.
+func TestRestartDeadAgentServerThatAnswersRebuildsNothing(t *testing.T) {
+	shrinkHostWakeWait(t)
+	fx := newPauseFixture(t, "exit 0", "exit 0")
+	_, sp := reattachFixture(t, "")
+	inst := fx.launchStyleInstance(t, sleepingServer(t, func() bool { return fx.ran(t, "resume-ran.log") }))
+	inst.backend.(*HookBackend).sandbox = sp
+	inst.SetUnreachable(errors.New("connection reset by peer"))
+
+	outcome, err := inst.RestartDeadAgentServer(t.Context(), func(*Instance) error {
+		t.Error("nothing was rebuilt, so nothing is persisted")
+		return nil
+	})
+
+	require.NoError(t, err)
+	assert.Equal(t, RecoveryAnswered, outcome)
+	assert.Nil(t, inst.UnreachableSnapshot())
+	assert.False(t, inst.IsPaused())
+}
+
 func TestRestartDeadAgentServerNeedsATransportOfAfsOwn(t *testing.T) {
 	fx := newPauseFixture(t, "exit 0", "exit 0")
 	inst := fx.launchStyleInstance(t, sleepingServer(t, func() bool { return false }))
 
-	err := inst.RestartDeadAgentServer(t.Context(), nil)
+	_, err := inst.RestartDeadAgentServer(t.Context(), nil)
 
 	require.ErrorIs(t, err, errAgentServerNotRestartable)
-	assert.False(t, fx.ran(t, "resume-ran.log"))
+	assert.Equal(t, 1, fx.runCount(t, "resume-ran.log"), "resume_cmd may still bring it back; only then is a transport needed")
 }

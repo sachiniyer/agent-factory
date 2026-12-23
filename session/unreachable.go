@@ -193,6 +193,14 @@ func (i *Instance) endConfirmedOutageLocked() {
 	i.touchLocked()
 }
 
+// AgentServerAtObservation returns the agent-server a liveness probe should ask,
+// with the generation an answer from it settles: the attached-session path
+// probes outside SnapshotAgent and still ends a confirmed outage (#8672).
+func (i *Instance) AgentServerAtObservation() (AgentServer, AgentObservationGeneration) {
+	t := i.agentObservationTarget()
+	return t.server, t.runtime.generation
+}
+
 // TakeOutageNotice returns the edge the daemon has yet to mail, once.
 func (i *Instance) TakeOutageNotice() *OutageNotice {
 	i.mu.Lock()

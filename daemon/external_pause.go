@@ -466,9 +466,12 @@ func (m *Manager) restoreUnreachableInPlace(repoID, title string, inst *session.
 	if !current {
 		return "", fmt.Errorf("session %q changed state before restore could start", title)
 	}
+	var outcome session.InPlaceRecovery
 	err = m.runHostWake(context.Background(), repoID, inst, hostWakeOperator, func(ctx context.Context) error {
 		m.installReattachPersists(repoID, key, inst)
-		return inst.RestartDeadAgentServer(ctx, m.pauseMarkerPersist(repoID))
+		var rerr error
+		outcome, rerr = inst.RestartDeadAgentServer(ctx, m.pauseMarkerPersist(repoID))
+		return rerr
 	})
 	if err != nil {
 		return "", fmt.Errorf(
@@ -477,7 +480,15 @@ func (m *Manager) restoreUnreachableInPlace(repoID, title string, inst *session.
 				"Replacing its sandbox would discard everything it has not pushed; if that is expendable, kill and recreate it: %s",
 			title, unreachableAge(u), u.Error, err, killSuggestionFor(inst))
 	}
-	m.noteRuntimeReplaced(repoID, inst)
+	// Only a relaunched agent is a replaced runtime. An answer, a re-dial or an
+	// adopted tmux session keeps the agent that was prompted, and with it the
+	// prompt evidence and task-run boundary a replacement would retire: a task
+	// must not be finished before its turn is seen.
+	if outcome == session.RecoveryAgentRelaunched {
+		m.noteRuntimeReplaced(repoID, inst)
+	} else {
+		m.clearRemoteLoss(stableSessionKey(repoID, inst))
+	}
 	if err := m.persistSettlement(repoID, key, inst); err != nil {
 		return restoredArchiveResult(inst, inst.GetWorktreePath(),
 			fmt.Errorf("session %q's agent-server was restarted, but the session could not be written to disk: %w", title, err))
