@@ -243,7 +243,11 @@ func (m *Manager) refreshInstanceStatus(repoID string, instance *session.Instanc
 	}
 	if !instance.Started() {
 		// An archived row is unstarted; its outage flag must not outlive the archive.
-		instance.ClearUnreachable()
+		// An unbound ssh/sandbox row keeps it: it names why the owed reattach
+		// last failed, until one succeeds (#5571 W1.6).
+		if !instance.SandboxRuntimeUnbound() {
+			instance.ClearUnreachable()
+		}
 		return
 	}
 	if instance.GetInFlightOp() != session.OpNone {

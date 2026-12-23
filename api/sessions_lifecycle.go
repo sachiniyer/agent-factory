@@ -498,6 +498,9 @@ restore is refused and says why.
 An ssh or sandbox session whose host did not answer when the daemon started is
 reconnected to the workspace it already has, never replaced; while that host
 still does not answer, the restore refuses and the session stays as it was.
+The daemon also retries that reconnect by itself, so the session comes back
+without a restore once its host accepts the connection; until then the session
+shows as unreachable with ssh's error from the last attempt.
 
 --force-reap replaces the sandbox anyway, skipping the reconnect, the relaunch
 and the push. It deletes the session's workspace on its host, discarding

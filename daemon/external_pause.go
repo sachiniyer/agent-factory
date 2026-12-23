@@ -229,18 +229,32 @@ func (m *Manager) wakeUnreachableHost(repoID string, inst *session.Instance) {
 	})
 }
 
-// oweHostReconnect records a hook row the startup reattach could not bind, and
-// starts the first attempt. Nothing else would retry it: a row with no client is
-// never probed, so a host paused while the daemon was down stayed lost for good.
-func (m *Manager) oweHostReconnect(repoID string, inst *session.Instance) {
-	if !inst.HookRuntimeUnbound() {
+// oweHostReconnect records a row the startup reattach could not bind, and
+// starts a hook row's first wake (an ssh/sandbox row's first attempt was that
+// reattach). Nothing else would retry it: a row with no client is
+// never probed, so a host paused or down while the daemon was down stayed lost
+// for good. Hook rows and ssh/sandbox rows (#5571 W1.6) alike; an ssh/sandbox
+// row shows cause, the reattach's error, as ssh said it.
+func (m *Manager) oweHostReconnect(repoID string, inst *session.Instance, cause error) {
+	sandbox := inst.SandboxRuntimeUnbound()
+	if !sandbox && !inst.HookRuntimeUnbound() {
 		return
 	}
 	m.mu.Lock()
 	st := m.hostWakeStateLocked(repoID, inst)
 	st.reconnectOwed = true
+	if sandbox {
+		// The failed reattach was this row's first attempt: the sweep retries it
+		// once the backoff has passed.
+		st.nextAt = nowFunc().Add(hostWakeBackoffBase)
+	}
 	m.mu.Unlock()
-	m.startOwedReconnect(st)
+	if sandbox {
+		inst.SetUnreachable(cause)
+	}
+	if !sandbox {
+		m.startOwedReconnect(st)
+	}
 }
 
 // owePausedReconnect arms the reconnect sweep for a paused row whose durable
@@ -288,6 +302,25 @@ func (m *Manager) startOwedReconnect(st *hostWakeState) {
 				return nil
 			}
 			return m.ensureRemoteAwake(repoID, inst)
+		}
+		if inst.SandboxRuntimeUnbound() {
+			// An ssh/sandbox host has no resume_cmd; it comes back by itself. The
+			// attempt is the startup reattach: it binds the workspace the row
+			// recorded, or restarts a dead agent-server in place, and never
+			// provisions, clones or reaps (#5571 W1.6). Its outcome goes on the
+			// row's outage note, unclassified: a failure shows ssh's own words (a
+			// refused login, a changed host key), an answer retires the note.
+			// settleHostWake then publishes the row.
+			err := m.reattachRow(st.rowKey, inst)
+			switch {
+			case err == nil:
+				inst.ClearUnreachable()
+			case errors.Is(err, session.ErrReattachIneligible):
+				return nil
+			default:
+				inst.SetUnreachable(err)
+			}
+			return err
 		}
 		if !inst.HookRuntimeUnbound() {
 			return nil // a restore, a kill or a replacement settled the row first
