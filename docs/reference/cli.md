@@ -697,10 +697,10 @@ List open questions asked of you (or by you)
 
 List questions the caller asked or must answer, oldest first, with the asking session in "from". Outside an af session that is every question to human in this project; --all spans every project (human only). --state picks open (the default), answered, or all.
 
---from keeps the questions one session asked, and --since keeps those asked at or after an RFC 3339 time. A killed session's title can be reused, so pass the session's own created_at as --since to see only its history. --limit keeps the newest n, and --newest prints newest first.
+--from keeps the questions one session asked, by title, and --since keeps those asked at or after an RFC 3339 time. --from-session keeps the questions one session asked, by its id: a question records its asker's id, so this finds them after the session is renamed, and never those of an earlier or later session with the same title. A question stored before af recorded the id is matched by --from and --since instead, so for one session's whole history pass all three, with the session's own created_at as --since. --limit keeps the newest n, and --newest prints newest first.
 
 ```
-af ask list [--all] [--state open|answered|all] [--from <session>] [--since <time>] [--limit <n>] [--newest] [flags]
+af ask list [--all] [--state open|answered|all] [--from <session>] [--from-session <id>] [--since <time>] [--limit <n>] [--newest] [flags]
 ```
 
 **Flags**
@@ -709,6 +709,7 @@ af ask list [--all] [--state open|answered|all] [--from <session>] [--since <tim
 |------|------|-------------|
 | `--all` |  | List across every project instead of only the current one (human only) |
 | `--from` | `string` | Only questions this session (title) asked |
+| `--from-session` | `string` | Only questions this session (id) asked; questions stored before ids were recorded match --from and --since |
 | `--limit` | `int` | Keep only the newest n questions (0 keeps all) (default `0`) |
 | `--newest` |  | Print newest first instead of oldest first |
 | `--since` | `string` | Only questions asked at or after this RFC 3339 time |
@@ -3256,6 +3257,8 @@ Scope follows the shared project-context contract: --repo names a project, other
 
 Every row names its own integers. liveness_name is the one --status matches, and it round-trips exactly; status_name only names the legacy status integer and is not a filter value. tabs[].kind_name uses the tab_kinds[].kind words.
 
+A remote session whose agent-server has stopped answering keeps its last-known liveness and also carries unreachable.since (its first unanswered probe) and unreachable.error. unreachable_confirmed_at is set once the outage outlasts the daemon's retries and the session's report_to has been mailed about it.
+
 ```
 af sessions list [flags]
 ```
@@ -3425,14 +3428,26 @@ unpushed would be destroyed. If that push fails, or if af cannot tell whether
 the sandbox is gone or merely unreachable, the restore REFUSES and the session
 stays recoverable.
 
+A hook session that is still marked live but whose agent-server has stopped
+answering (its row carries unreachable) is restored in place, never replaced:
+af runs remote_hooks.resume_cmd if one is configured, and asks the host over ssh
+whether the agent-server it recorded for the session is still running. If
+the host proves it gone, af starts the agent-server again in the existing
+workspace. That re-adopts the agent's tmux session if it survived, or
+relaunches the agent on the same conversation. If the host proves it still
+running, only af's connection to it is broken, so af re-dials it and starts
+nothing beside it. If ssh does not answer or the check is not conclusive, the
+restore is refused and says why.
+
 An ssh or sandbox session whose host did not answer when the daemon started is
 reconnected to the workspace it already has, never replaced; while that host
-still does not answer, the restore REFUSES.
+still does not answer, the restore refuses and the session stays as it was.
 
 --force-reap replaces the sandbox anyway, skipping the reconnect, the relaunch
 and the push. It deletes the session's workspace on its host, discarding
 everything there that is not on origin: uncommitted and untracked files, and
-commits that were never pushed. So it is for a sandbox you know is expendable. It applies to this one session and this one command; there
+commits that were never pushed. So it is for a sandbox you know is expendable.
+It applies to this one session and this one command; there
 is no global equivalent.
 
 ```
@@ -3995,7 +4010,9 @@ Idle does not mean the work is complete.
 Polls the daemon's snapshot (the same read path as 'af sessions get') every
 --interval (default 2s). Exits non-zero if the session reaches a terminal state
 it can't leave on its own (lost, dead, or archived), if it disappears (killed),
-or if --timeout elapses first (default 30m). A session that is still working, a
+if af has confirmed it unreachable (its unreachable_confirmed_at is set: its
+agent-server stopped answering past the daemon's retries, so it cannot report
+idle until it answers again), or if --timeout elapses first (default 30m). A session that is still working, a
 usage-limit block that auto-resumes, or a create/archive/restore in progress all
 keep the watch waiting.
 

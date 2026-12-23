@@ -101,16 +101,9 @@ func (i *Instance) materializeRestorableTabs() {
 			keep = append(keep, td)
 			continue
 		}
-		if len(i.Tabs) == 0 {
-			i.Tabs = []*Tab{newRemoteAgentTab()}
-			// Carry the reload's recorded resume handle onto the seeded tab so
-			// both the adoption launch (AgentConversation) and the checkpoint
-			// write (toInstanceDataLocked) keep it — mirroring the seeding in
-			// remoteAgentBackend.Launch (#5826).
-			if i.reportedConversation.HasID() && i.setAgentConversationLocked(i.reportedConversation) {
-				i.conversationUnpersisted = true
-			}
-		}
+		// The seeded tab carries the reload's resume handle, so both the
+		// adoption launch and the checkpoint write keep it (#5826).
+		i.seedRemoteAgentTabLocked()
 		if _, have := i.tabIndexByIDLocked(td.ID); have {
 			continue
 		}

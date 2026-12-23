@@ -199,6 +199,13 @@ const unfiledRecordedClaudeReason = "its store holds no transcript for it " +
 const blindResumeUnverifiedReason = "its transcript store could not be listed"
 const blindUnnameableResumeReason = "its transcript store could not be named"
 
+// newerUnattributedClaudeReason is why a resume of the recorded id in a
+// directory af does not own is unverified: Claude has no follow, so a
+// conversation the pane moved to is never recorded, and there a newer one may
+// equally be a sibling's (#8670). A clause, as the reasons above are.
+const newerUnattributedClaudeReason = "a newer Claude conversation in its working directory may be the one its pane was last in, " +
+	"and af cannot tell whether it is this session's or another process's in that shared directory"
+
 // recordedClaudeVerdict is judgeRecordedClaude's answer about launching a
 // recorded Claude id.
 type recordedClaudeVerdict int
@@ -218,6 +225,11 @@ const (
 	// recordedClaudeAbandoned: a newer conversation is evidence this session
 	// moved on (a /clear), and resuming would continue a thread the user left.
 	recordedClaudeAbandoned
+	// recordedClaudeResumeUnattributed: the id is filed and resumed, but a
+	// newer conversation in the launch directory may be the one the pane moved
+	// to; in a directory af does not own it may equally be a sibling's, so af
+	// cannot tell and says so (#8670).
+	recordedClaudeResumeUnattributed
 )
 
 // judgeRecordedClaude is the one rule for launching a recorded Claude id
@@ -279,7 +291,7 @@ func recordedClaudeLaunchFor(verdict claudeRecordedVerdict, evidence func() bool
 		if evidence() {
 			return recordedClaudeAbandoned, true
 		}
-		return recordedClaudeResume, true
+		return recordedClaudeResumeUnattributed, true
 	}
 	return recordedClaudeResume, false
 }
@@ -406,6 +418,8 @@ func (i *Instance) recordedClaudeDecline(program string, conv AgentConversationD
 		return resumeDecline{reason: unfiledRecordedClaudeReason, startsOnRecorded: true}
 	case recordedClaudeAbandoned:
 		return declineResume(staleCarryReason)
+	case recordedClaudeResumeUnattributed:
+		return resumeDecline{notice: newerUnattributedClaudeReason}
 	case recordedClaudeBlind:
 		// A resume af could not verify still resumes — the launch command is
 		// today's, and a store that says nothing about the id refuses nothing

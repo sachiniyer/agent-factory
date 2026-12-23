@@ -255,6 +255,7 @@ func (i *Instance) reattachSandbox() error {
 	// restart would launch another beside it.
 	persistIdentity := func() error { return i.persistRuntimeIdentity(b, p) }
 	adopt := p.adoptPending // a restarted server a previous attempt left unadopted
+	p.lastReattach = RecoveryRedialed
 	if aliveErr != nil {
 		// The host answered over a working transport but the agent-server did not:
 		// relaunch it if — and only if — the host proves it dead (W1.4).
@@ -339,8 +340,15 @@ func (i *Instance) reattachSandbox() error {
 			return fmt.Errorf("reattach %q: adopting the restarted agent-server failed (it is left running with its workspace; the next reattach retries): %w", i.Title, aerr)
 		}
 		// The agent may have been respawned rather than reattached: settle that
-		// before the endpoint is bound, so no observation precedes it.
-		i.noteAdoptedRestart()
+		// before the endpoint is bound, so no observation precedes it. Only the
+		// server's own answer that it reattached the surviving tmux session keeps
+		// the agent's evidence; no answer is the conservative respawn (#8672).
+		if srv.agentKept {
+			p.lastReattach = RecoveryAgentAdopted
+		} else {
+			p.lastReattach = RecoveryAgentRelaunched
+			i.noteAdoptedRestart()
+		}
 		p.adoptPending = false
 		if perr := persistIdentity(); perr != nil {
 			log.WarningLog.Printf("sandbox runtime: session %q adopted its restarted agent-server but could not record that: %v", i.Title, perr)
@@ -423,14 +431,7 @@ func (i *Instance) reattachSandbox() error {
 	if !i.started {
 		i.started = true
 	}
-	if len(i.Tabs) == 0 {
-		i.Tabs = []*Tab{newRemoteAgentTab()}
-		// Carry the reload's recorded resume handle onto the seeded tab, as
-		// materializeRestorableTabs and remoteAgentBackend.Launch do (#5826).
-		if i.reportedConversation.HasID() && i.setAgentConversationLocked(i.reportedConversation) {
-			i.conversationUnpersisted = true
-		}
-	}
+	i.seedRemoteAgentTabLocked()
 	i.appendPendingMetadataTabsLocked()
 	// The loader rewrote a live row to Lost because nothing was bound. The
 	// runtime answered, which proves reachability and nothing about what the

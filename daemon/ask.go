@@ -88,7 +88,7 @@ func questionView(repoID string, st mail.QuestionState) (QuestionView, error) {
 	}
 	v := QuestionView{
 		ID: st.Question.ID, RepoID: repoID,
-		From: st.Question.From, To: st.Question.To, CreatedAt: st.Question.CreatedAt,
+		From: st.Question.From, FromSessionID: q.FromSessionID, To: st.Question.To, CreatedAt: st.Question.CreatedAt,
 		Question: q.Question, Header: q.Header, Options: q.Options,
 		Multi: q.Multi, AllowOther: q.AllowOther,
 		State: QuestionStateOpen,
@@ -183,6 +183,7 @@ func (s *controlServer) askQuestion(req AskQuestionRequest, resp *AskQuestionRes
 	q := mail.QuestionPayload{
 		Question: req.Question, Header: req.Header, Options: req.Options,
 		Multi: req.Multi, AllowOther: req.AllowOther,
+		FromSessionID: caller.sessionID, // stamped, never request-supplied
 	}
 	if err := mail.ValidateQuestion(&q); err != nil {
 		return askStoreError(err)
@@ -337,7 +338,7 @@ func (s *controlServer) listQuestions(req ListQuestionsRequest, resp *ListQuesti
 	if err := s.requireManagerReady(); err != nil {
 		return err
 	}
-	filter := mail.QuestionFilter{From: req.From, Since: req.Since}
+	filter := mail.QuestionFilter{From: req.From, Since: req.Since, FromSessionID: req.FromSessionID}
 	switch req.Order {
 	case "", QuestionOrderOldest, QuestionOrderNewest:
 	default:

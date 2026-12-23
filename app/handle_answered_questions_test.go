@@ -45,6 +45,7 @@ func TestAnsweredQuestionsListsTheSessionsHistory(t *testing.T) {
 
 	assert.Equal(t, daemon.QuestionStateAnswered, listed.State)
 	assert.Equal(t, "worker", listed.From)
+	assert.Equal(t, inst.ID, listed.FromSessionID, "the history is read by the session's id (#8668)")
 	assert.Equal(t, daemon.QuestionOrderNewest, listed.Order)
 	assert.Equal(t, answeredQuestionsLimit, listed.Limit)
 	assert.Empty(t, listed.SessionID, "the TUI reads as the sessionless operator")
@@ -110,6 +111,24 @@ func TestAnsweredEntriesApplyTheFilterForAnOlderDaemon(t *testing.T) {
 	// A current daemon's total is kept.
 	_, total = answeredEntries(daemon.ListQuestionsResponse{Total: 40, Questions: []daemon.QuestionView{newest}}, req)
 	assert.Equal(t, 40, total)
+}
+
+// #8668: a question stamped with its asker's id is kept by the id alone — the
+// session renamed to free its title keeps it, a later holder never gets it.
+func TestAnsweredEntriesMatchTheAskersSessionID(t *testing.T) {
+	born := time.Now()
+	mine := answeredQuestion("q-1", "worker", born.Add(-time.Hour)) // asked as "worker", before a rename
+	mine.FromSessionID = "sess-old"
+	mine.Header = "Mine"
+	theirs := answeredQuestion("q-2", "worker-1", born.Add(time.Minute))
+	theirs.FromSessionID = "sess-new"
+	resp := daemon.ListQuestionsResponse{Questions: []daemon.QuestionView{mine, theirs}}
+
+	got, _ := answeredEntries(resp, daemon.ListQuestionsRequest{From: "worker-1", FromSessionID: "sess-old", Since: born})
+	require.Len(t, got, 1)
+	assert.Equal(t, "Mine", got[0].Summary)
+	got, _ = answeredEntries(resp, daemon.ListQuestionsRequest{From: "worker", FromSessionID: "sess-other"})
+	assert.Empty(t, got)
 }
 
 func TestAnsweredQuestionsLoadIsFencedBySelection(t *testing.T) {

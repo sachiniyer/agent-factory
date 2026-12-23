@@ -5,11 +5,14 @@ import (
 	"testing"
 
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/lipgloss"
+	"github.com/muesli/termenv"
 	"github.com/stretchr/testify/require"
 
 	"github.com/sachiniyer/agent-factory/daemon"
 	"github.com/sachiniyer/agent-factory/proposal"
 	"github.com/sachiniyer/agent-factory/session"
+	"github.com/sachiniyer/agent-factory/ui"
 )
 
 func proposalRowInstance(t *testing.T, title string) *session.Instance {
@@ -101,6 +104,32 @@ func TestProposalPickerAttachesBySessionAndBriefsTheAgent(t *testing.T) {
 	require.Equal(t, []daemon.AttachProposalRequest{{SessionID: inst.ID, Slug: "auth", DeliverRules: true}}, seams.attached)
 	require.Equal(t, "Attached · 'worker' on proposal auth — the working rules are still owed to the agent: the agent is busy",
 		statusNoticeText(h), "a briefing short of delivered is named, never implied")
+}
+
+// TestProposalNameEmptySubmitIsALoudRefusal is #8570: Enter on the field's
+// "auth-rework" example swapped one muted status line for another, which read
+// as nothing happening. The example stays an example — the web refuses an
+// empty name too — but the refusal renders as an error.
+func TestProposalNameEmptySubmitIsALoudRefusal(t *testing.T) {
+	prev := lipgloss.ColorProfile()
+	lipgloss.SetColorProfile(termenv.TrueColor)
+	t.Cleanup(func() { lipgloss.SetColorProfile(prev) })
+	h := newTestHome(t)
+	resizeHome(h, 160, 48)
+	h.store.AddInstance(proposalRowInstance(t, "worker"))
+	h.sidebar.SetSelectedInstance(0)
+	seams := stubProposalSeams(t, nil)
+
+	openProposalPicker(t, h)
+	_, _ = h.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	require.Equal(t, stateNameProposal, h.state)
+	_, cmd := h.Update(tea.KeyMsg{Type: tea.KeyEnter})
+
+	require.Nil(t, cmd)
+	require.Equal(t, stateNameProposal, h.state, "an empty name keeps the field open")
+	require.Empty(t, seams.started, "the example placeholder is never submitted")
+	errLine := lipgloss.NewStyle().Foreground(ui.CurrentTheme().Dead).Bold(true).Render("Name the proposal.")
+	require.Contains(t, h.promptOverlay.Render(), errLine, "the refusal renders as an error, not a muted hint")
 }
 
 func TestProposalPickerStartsANamedProposal(t *testing.T) {

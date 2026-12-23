@@ -87,10 +87,13 @@ type questionAnsweredMsg struct {
 // pickQuestion chooses which of the asker's open questions to human the
 // overlay shows: the one whose attention request the row shows, else the
 // newest — the one the daemon re-raises attention for once an older one is
-// answered. open is how many the asker has.
-func pickQuestion(questions []daemon.QuestionView, asker, rowQID string) (view daemon.QuestionView, open int, ok bool) {
+// answered. open is how many the asker has. A question stamped with its
+// asker's session id must carry this session's (#8668): a reused title's new
+// holder never answers for the session that had it before.
+func pickQuestion(questions []daemon.QuestionView, title, sessionID, rowQID string) (view daemon.QuestionView, open int, ok bool) {
+	asker := mail.QuestionFilter{From: title, FromSessionID: sessionID}
 	for _, q := range questions {
-		if q.From != asker || q.To != askHuman || q.State != daemon.QuestionStateOpen {
+		if !asker.MatchesAsker(q.From, q.FromSessionID, q.CreatedAt) || q.To != askHuman || q.State != daemon.QuestionStateOpen {
 			continue
 		}
 		open++
@@ -123,7 +126,7 @@ func (m *home) handleAnswerQuestion() (tea.Model, tea.Cmd) {
 		if err != nil {
 			return questionLoadedMsg{target: target, err: err}
 		}
-		view, open, ok := pickQuestion(resp.Questions, target.title, rowQID)
+		view, open, ok := pickQuestion(resp.Questions, target.title, target.id, rowQID)
 		return questionLoadedMsg{target: target, view: view, open: open, found: ok}
 	}
 }

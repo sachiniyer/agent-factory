@@ -147,7 +147,7 @@ func TestGitCommandEnvironmentScopesSelectors(t *testing.T) {
 		"GIT_TERMINAL_PROMPT=0", "LC_ALL=C",
 	} {
 		if !slices.Contains(got, want) {
-			t.Fatalf("gitCommandEnvironment must pin the unclaimed selector to af's default — missing %q: %v", want, got)
+			t.Fatalf("gitCommandEnvironment must pin the unclaimed selector to af's default — missing %q: %v", want, envNames(got))
 		}
 	}
 	for _, bad := range []string{
@@ -155,7 +155,7 @@ func TestGitCommandEnvironmentScopesSelectors(t *testing.T) {
 		"GIT_ASKPASS=/image/askpass", "SSH_ASKPASS=/image/ssh-askpass",
 	} {
 		if slices.Contains(got, bad) {
-			t.Fatalf("an image selector value must never reach af-run git through gitCommandEnvironment: %v", got)
+			t.Fatalf("an image selector value must never reach af-run git through gitCommandEnvironment: %v", envNames(got))
 		}
 	}
 
@@ -166,13 +166,13 @@ func TestGitCommandEnvironmentScopesSelectors(t *testing.T) {
 	t.Setenv("GIT_SSH", "/operator/ssh")
 	got = g.gitCommandEnvironment()
 	if !slices.Contains(got, "GIT_SSH=/operator/ssh") {
-		t.Fatalf("the forwarded selector must keep the operator's value: %v", got)
+		t.Fatalf("the forwarded selector must keep the operator's value: %v", envNames(got))
 	}
 	for _, bad := range []string{
 		"GIT_SSH_COMMAND=sh /image/.x", "GIT_SSH_COMMAND=ssh", "GIT_SSH=ssh",
 	} {
 		if slices.Contains(got, bad) {
-			t.Fatalf("the unclaimed sibling must be dropped, not re-pinned over the claim: %v", got)
+			t.Fatalf("the unclaimed sibling must be dropped, not re-pinned over the claim: %v", envNames(got))
 		}
 	}
 }

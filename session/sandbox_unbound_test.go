@@ -79,3 +79,22 @@ func TestRowOwingAPreservedWorkspaceIsNotUnbound(t *testing.T) {
 	_, err := inst.AgentServer().Alive()
 	assert.True(t, errors.Is(err, ErrRemoteSandboxNotProvisioned), "got %v", err)
 }
+
+func TestReloadedHookRowIsNeverSandboxUnbound(t *testing.T) {
+	// A provision_cmd hook row persists the same reattach identity, but hook rows
+	// recover through their own wake and restart paths (oweHostReconnect, #8672's
+	// in-place restore). Neither W1.6 path may claim one.
+	inst, err := FromInstanceData(InstanceData{
+		ID: "id-hook", Title: "hook", Path: t.TempDir(), Program: "claude",
+		Branch: "af/hook", Status: Running, Liveness: LiveRunning, BackendType: "remote",
+		RuntimeCleanup: &RuntimeCleanupData{Hook: &HookRuntimeCleanupData{
+			DeleteCmd: "/bin/false", Slug: "hook", Host: "hook.example.test", Port: 22, User: "af",
+			SessionDir: "/remote/af-sessions/hook", RemotePID: "4242",
+			RemoteAddr: "127.0.0.1:1", AgentServerVersion: "1.0.0", TokenRef: "ref",
+		}},
+	})
+	require.NoError(t, err)
+	assert.False(t, inst.SandboxRuntimeUnbound())
+	_, err = inst.AgentServer().Alive()
+	assert.False(t, errors.Is(err, ErrRemoteSandboxUnbound), "got %v", err)
+}

@@ -183,3 +183,22 @@ func TestForceReapOfAnUnboundSandboxRowReapsItsWorkspace(t *testing.T) {
 	assert.Equal(t, int32(1), reaps.Load(), "--force-reap did not replace the unbound sandbox")
 	assert.Empty(t, host.requested(), "--force-reap skips the reattach")
 }
+
+func TestUnboundSandboxRowCarryingTheOutageFlagTakesTheReattachPath(t *testing.T) {
+	// The one state both restore paths could seem to claim: an unbound
+	// ssh/sandbox row that also carries the W1.3 outage flag. #8672's in-place
+	// restore serves live hook rows; this row is Lost and ssh/sandbox, so it is
+	// reattached here and is never refused as "still marked live".
+	manager, repoID, repoPath := newStatusTestManager(t)
+	host := newReturningHost(t)
+	host.up.Store(true)
+	inst, reaps := reloadUnboundSandboxRow(t, manager, repoID, repoPath, "flagged-unbound", "", host)
+	inst.SetUnreachable(errors.New("ssh: connect to host sandbox-host port 22: Connection timed out"))
+	require.NotNil(t, inst.UnreachableSnapshot())
+
+	_, _, err := manager.RestoreSession(RestoreSessionRequest{Title: "flagged-unbound", RepoID: repoID})
+	require.NoError(t, err)
+	assert.Zero(t, reaps.Load())
+	assert.False(t, inst.SandboxRuntimeUnbound(), "the row is bound to its agent-server again")
+	assert.Nil(t, inst.UnreachableSnapshot(), "the answered reattach retires the outage flag")
+}

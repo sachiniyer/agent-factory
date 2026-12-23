@@ -483,14 +483,26 @@ unpushed would be destroyed. If that push fails, or if af cannot tell whether
 the sandbox is gone or merely unreachable, the restore REFUSES and the session
 stays recoverable.
 
+A hook session that is still marked live but whose agent-server has stopped
+answering (its row carries unreachable) is restored in place, never replaced:
+af runs remote_hooks.resume_cmd if one is configured, and asks the host over ssh
+whether the agent-server it recorded for the session is still running. If
+the host proves it gone, af starts the agent-server again in the existing
+workspace. That re-adopts the agent's tmux session if it survived, or
+relaunches the agent on the same conversation. If the host proves it still
+running, only af's connection to it is broken, so af re-dials it and starts
+nothing beside it. If ssh does not answer or the check is not conclusive, the
+restore is refused and says why.
+
 An ssh or sandbox session whose host did not answer when the daemon started is
 reconnected to the workspace it already has, never replaced; while that host
-still does not answer, the restore REFUSES.
+still does not answer, the restore refuses and the session stays as it was.
 
 --force-reap replaces the sandbox anyway, skipping the reconnect, the relaunch
 and the push. It deletes the session's workspace on its host, discarding
 everything there that is not on origin: uncommitted and untracked files, and
-commits that were never pushed. So it is for a sandbox you know is expendable. It applies to this one session and this one command; there
+commits that were never pushed. So it is for a sandbox you know is expendable.
+It applies to this one session and this one command; there
 is no global equivalent.`,
 	Args: cobra.ExactArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {

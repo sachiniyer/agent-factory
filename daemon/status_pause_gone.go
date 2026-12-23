@@ -45,7 +45,14 @@ func (m *Manager) notePausedRuntimeGone(repoID, key string, instance *session.In
 	if op != session.OpNone || !instance.Started() {
 		return false
 	}
-	switch probeLiveness(instance, instance.AgentServer()) {
+	as, generation := instance.AgentServerAtObservation()
+	probe := probeLiveness(instance, as)
+	if probe == probeAlive || probe == probeAnsweredDead {
+		// An answer from the host ends a confirmed outage while a client is
+		// attached, as it does on the plain poll (#8672).
+		instance.ClearUnreachableAtObservation(generation)
+	}
+	switch probe {
 	case probeAbsent, probeAnsweredDead:
 	default:
 		return false
