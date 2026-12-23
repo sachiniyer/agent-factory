@@ -49,6 +49,8 @@ on:
       - 'internal/proctree/**'
       - 'integration/sandbox_hook_pause_*'
       - 'examples/remote-hooks/**'
+      # #8654: the in-sandbox af's proposal working copy.
+      - 'api/proposals*'
       - '.github/workflows/sandbox-e2e.yml'
 
 permissions:

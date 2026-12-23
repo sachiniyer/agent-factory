@@ -90,6 +90,7 @@ var keyEffectClasses = map[string]EffectClass{
 	"sandbox.push_credentials":       EffectAppliedLive,
 	"hosts":                          EffectAppliedLive,
 	"default_host":                   EffectAppliedLive,
+	"default_backend":                EffectAppliedLive,
 	// The network listener keys apply live since #2480 PR2: require_token /
 	// require_loopback_token / cors_allowed_origins are read per request
 	// (livePosture), and listen_addr / preview_listen_addr rebind in place

@@ -26,6 +26,11 @@ type HandoffSessionRequest struct {
 	// to the incoming agent. It is what a user typed at handoff time, so it wins:
 	// more specific and more current than a prompt stored at create time.
 	Brief string `json:"brief"`
+	// Backend moves the session to another backend instead (#8656): "hook" (a
+	// provision_cmd sandbox). Only BackendMoveHandoffMethod honours it; every
+	// other handoff method refuses a request that sets it, so an older daemon
+	// can never drop it and run an ordinary handoff.
+	Backend string `json:"backend,omitempty"`
 }
 
 // AccountAwareHandoffMethod is the version-bound mutation endpoint used by
@@ -58,6 +63,13 @@ type HandoffSessionResponse struct {
 	// retirement writes the same answer onto the handoff ledger entry, so it
 	// is still there to be read afterwards.
 	Conversation session.HandoffConversation `json:"conversation"`
+	// FromBackend and ToBackend name a backend move's two sides (#8656);
+	// Workspace is where the session now lives, and LeftBehind the local
+	// worktree it left, moved aside and kept.
+	FromBackend string `json:"from_backend,omitempty"`
+	ToBackend   string `json:"to_backend,omitempty"`
+	Workspace   string `json:"workspace,omitempty"`
+	LeftBehind  string `json:"left_behind,omitempty"`
 	MutationOutcome
 }
 
@@ -67,6 +79,9 @@ func (s *controlServer) HandoffSession(req HandoffSessionRequest, resp *HandoffS
 	}
 	if err := validateRPCRepoID(req.RepoID); err != nil {
 		return err
+	}
+	if strings.TrimSpace(req.Backend) != "" {
+		return errBackendNeedsMoveMethod
 	}
 	result, err := s.manager.HandoffSession(req)
 	*resp = result

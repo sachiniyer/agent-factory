@@ -263,6 +263,7 @@ var controlMethodPolicies = map[string]probationPolicy{
 	"ForgetSessionRecord":      blockedDuringProbation,
 	"HandoffSession":           blockedDuringProbation,
 	"HandoffSessionV2":         blockedDuringProbation,
+	"HandoffSessionBackend":    blockedDuringProbation,
 	"KillSession":              blockedDuringProbation,
 	"PauseStatusPoll":          blockedDuringProbation,
 	"ReapConfigAgent":          blockedDuringProbation,

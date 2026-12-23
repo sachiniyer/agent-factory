@@ -133,6 +133,7 @@ Sessions (one agent per isolated worktree):
   af sessions archive --self                            Archive your OWN session (resolved via whoami); no title needed
   af sessions attention --self [--reason <text>]        Tell the user you need them (a blinking dot on your row in the web UI); clears when they reply
   af sessions handoff <title> [--to <agent>] [--account <name>]  Continue under another agent, account, or both
+  af sessions handoff <title> --backend hook           Move an idle local session to a provision_cmd sandbox (fresh conversation, takes minutes)
   af sessions retry-limit <title>                      Retry a usage-limit resume or an inspected, unconfirmed handoff
   af sessions retry-limit <title> --delivered           Mark an inspected handoff mission delivered (no resend); only after confirming it landed
   af sessions restore <title>                          Restore an archived, lost, or dead session
@@ -158,6 +159,11 @@ Creating or prompting a session: the prompt is the entire contract, because the 
 // printed by af proposal start and attach, so they can change without a
 // skill update. Proposal commands need a session, so plugins do not get it.
 const afUsageProposalsInside = `Proposals: when the user asks to make a proposal (a plan or design written as docs you edit together), run "af proposal start <slug>" with a short lowercase-dashed slug. When the user asks you to work on an existing proposal, run "af proposal list" to find it and "af proposal attach <slug>". Both print the proposal's path and a "rules" field: follow those rules for the rest of the work. Do not write proposal docs into the repository yourself; af keeps them outside the worktree.`
+
+// afUsageProposalsSandbox replaces afUsageProposalsInside in a sandbox
+// session (#8654): its af keeps a working copy of the proposal, and its
+// credential cannot start or list proposals.
+const afUsageProposalsSandbox = `Proposals: when the user asks you to work on an existing proposal, run "af proposal attach <slug>" with the slug the user gives you; this sandbox cannot start or list proposals, so ask the user to start one if it does not exist. attach copies the docs into this sandbox and prints their path and a "rules" field: follow those rules for the rest of the work. Do not write proposal docs into the repository yourself; af keeps them outside the worktree.`
 
 // afSkillDescriptionInside is AfSkillDescription for an agent inside an af
 // session, where proposal commands work.

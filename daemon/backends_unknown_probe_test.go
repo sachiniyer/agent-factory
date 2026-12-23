@@ -88,9 +88,9 @@ func TestDefaultFor_UnansweredReprobeIsUnknownNotUnavailable(t *testing.T) {
 	// so this shim affects only the re-read.
 	installKillingGitShim(t)
 
-	name, status, reason := defaultFor(backends, cfg, cfgErr, repo)
+	choice, status, reason := defaultFor(backends, cfg, cfgErr, repo)
 
-	assert.Equal(t, "", name, "there is no default to name when the re-read could not complete")
+	assert.Equal(t, "", string(choice.Kind), "there is no default to name when the re-read could not complete")
 	assert.Equal(t, BackendUnknown, status,
 		"a config that could not be READ is unknown (retry), not unavailable (fix the key)")
 	// The reason must NOT fabricate a claim about the backend VALUE — the config

@@ -176,6 +176,10 @@ func (i *Instance) runHostResume(ctx context.Context, wake *hostWake, resumeCmd 
 // with the pause gate held, so it must not wait for an operation that may itself
 // be waiting on the gate.
 func (i *Instance) WakeUnreachableHost(ctx context.Context, persist func(*Instance) error, exclusive func(rebuild func() error) error) error {
+	if i.MoveOwnsDestination() {
+		// Every caller that can run resume_cmd passes here (#8656).
+		return fmt.Errorf("%w: %w", ErrHostWakeNotRun, errMoveOwnsDestination)
+	}
 	resumeCmd, err := i.resumeCommand()
 	if err != nil {
 		return err

@@ -2,6 +2,7 @@ package api
 
 import (
 	"fmt"
+	"os"
 
 	"github.com/spf13/cobra"
 
@@ -15,6 +16,7 @@ var (
 	sessionsHandoffTo      string
 	sessionsHandoffBrief   string
 	sessionsHandoffAccount string
+	sessionsHandoffBackend string
 )
 
 // handoffSessionViaDaemon is the daemon seam, matching the other session verbs
@@ -87,18 +89,38 @@ agent in the same workspace and resolves the new agent's program on its own host
 A cross-agent --to on an account-scoped sandbox session, and any handoff on
 docker or hook sessions, cannot be handed off yet.
 
+--backend hook moves a local session to a provision_cmd hook sandbox, keeping
+its title, mailbox, parent, account and branch. It changes one thing, so it
+cannot be combined with --to or --account. The agent must be idle; it is
+stopped, and it starts fresh in the sandbox with a brief (--brief, or the
+session's stored prompt), because its conversation does not move yet.
+Committed work and uncommitted and untracked files move and are verified on
+arrival; files git ignores (.env, node_modules) do not. The old local worktree
+is kept, moved aside under <worktree root>/.af-moved/ and detached, and the
+output's left_behind names it. A move takes minutes. If it fails, the session
+goes on where it was. If the sandbox cannot be confirmed gone after a failure,
+the move is held: no agent runs until a retry confirms it gone, and
+'af sessions kill' still works; a held move exits non-zero. Ctrl-C while it
+waits stops only the waiting: the move goes on in the daemon, and
+'af sessions get' shows where it is. Moving back to local is not available yet.
+See docs/backends.md for the limits.
+
 Examples:
   af sessions handoff fix-auth --account personal
   af sessions handoff fix-auth --to claude
-  af sessions handoff fix-auth --to gemini --brief "finish the retry test, skip the docs"`,
+  af sessions handoff fix-auth --to gemini --brief "finish the retry test, skip the docs"
+  af sessions handoff fix-auth --backend hook`,
 	Args: cobra.ExactArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
 		log.Initialize(false)
 		defer log.Close()
 
 		title := args[0]
+		if sessionsHandoffBackend != "" {
+			return handoffBackend(title)
+		}
 		if sessionsHandoffTo == "" && sessionsHandoffAccount == "" {
-			return jsonError(fmt.Errorf("--to or --account is required: name the agent to hand off to (one of %s)", tmux.SupportedProgramsString()))
+			return jsonError(fmt.Errorf("--to, --account or --backend is required: name the agent to hand off to (one of %s)", tmux.SupportedProgramsString()))
 		}
 		if sessionsHandoffTo != "" && !tmux.IsSupportedProgram(sessionsHandoffTo) {
 			return jsonError(fmt.Errorf("unknown agent %q: --to must be one of %s", sessionsHandoffTo, tmux.SupportedProgramsString()))
@@ -147,6 +169,51 @@ Examples:
 	},
 }
 
+// handoffBackend is `handoff --backend` (#8656): a move to another backend,
+// which changes nothing else, so --to and --account are refused before the
+// daemon is asked.
+func handoffBackend(title string) error {
+	if sessionsHandoffTo != "" || sessionsHandoffAccount != "" {
+		return jsonError(fmt.Errorf("--backend cannot be combined with --to or --account: a handoff changes one thing at a time; nothing was changed"))
+	}
+	if sessionsHandoffBackend != "hook" {
+		return jsonError(fmt.Errorf("unknown backend %q: --backend must be hook (moving back to local is not available yet)", sessionsHandoffBackend))
+	}
+	scope, err := resolveLookupScope()
+	if err != nil {
+		return jsonError(err)
+	}
+	if !envelopeOutput {
+		fmt.Fprintf(os.Stderr, "moving %q to a hook sandbox: this takes minutes — af stops the idle agent, waits for provision_cmd, then verifies the work in the sandbox before the agent starts there\n", title)
+	}
+	resp, err := handoffSessionViaDaemon(daemon.HandoffSessionRequest{
+		Title: title, RepoID: scope.RepoID, Brief: sessionsHandoffBrief, Backend: sessionsHandoffBackend,
+	})
+	warning := ""
+	switch {
+	case err != nil && apiclient.IsMutationCommitted(err) && resp.Workspace == "":
+		// Committed but not moved: the move is held, and no agent runs anywhere.
+		return jsonError(fmt.Errorf("the move of %q is held: no agent runs until its sandbox is confirmed gone; the daemon keeps retrying the reap, and 'af sessions kill' still works: %w", title, err))
+	case err != nil && apiclient.IsMutationCommitted(err):
+		warning = err.Error() // moved; only the brief's delivery is unconfirmed
+	case err != nil:
+		return jsonError(scope.nameMiss(title, err))
+	}
+	output := map[string]any{
+		"ok": true, "title": title, "from": resp.From, "to": resp.To, "head_sha": resp.HeadSHA,
+		"conversation": resp.Conversation, "from_backend": resp.FromBackend, "to_backend": resp.ToBackend,
+		"workspace": resp.Workspace, "left_behind": resp.LeftBehind,
+	}
+	if warning != "" {
+		output["warning"] = warning
+	}
+	if !envelopeOutput && resp.Workspace != "" {
+		fmt.Fprintf(os.Stderr, "%q now runs in the %s sandbox at %s · the old local worktree was left at %s\n", title, resp.ToBackend, resp.Workspace, resp.LeftBehind)
+	}
+	return jsonOut(output)
+}
+
 func init() {
 	sessionsHandoffCmd.Flags().StringVar(&sessionsHandoffAccount, "account", "", "Registered target account; omit --to to keep the same agent")
+	sessionsHandoffCmd.Flags().StringVar(&sessionsHandoffBackend, "backend", "", "Move the session to another backend: hook (a provision_cmd sandbox); not with --to or --account")
 }

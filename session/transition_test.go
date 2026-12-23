@@ -85,6 +85,9 @@ func TestTransitionTable_RunEffectsAreTheAgreedTable(t *testing.T) {
 		tkCommitHandoff: runKeep,
 		tkParkHandoff:   runKeep,
 		tkAbortHandoff:  runKeep,
+		// A backend move (#8656) continues the same run on the destination.
+		tkBeginMove: runKeep,
+		tkEndMove:   runKeep,
 		// Dropping an overlay reveals liveness; it does not change the agent's work.
 		tkClearOp: runKeep,
 	}

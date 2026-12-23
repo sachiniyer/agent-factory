@@ -282,6 +282,10 @@ type hookProvisioner struct {
 	hooks config.RemoteHooks
 	spec  ProvisionSpec
 	slug  string
+	// reapCtx, when set, also stops delete_cmd when it is done: a move's
+	// recovery ties it to the daemon's stop, so no delete_cmd outlives the
+	// daemon (#8656). Nil is the ordinary reap, bounded by hookDeleteTimeout only.
+	reapCtx context.Context
 	// sandboxBinary is the operator's sandbox.binary override, forwarded to the
 	// sandboxProvisioner that provision_cmd's ssh transport builds (#5571 W2.2).
 	sandboxBinary string
@@ -515,7 +519,14 @@ func (p *hookProvisioner) reap() error {
 	// WithTimeout derived from a dead parent is born expired: delete_cmd would never
 	// spawn and the sandbox would leak in silence. That is the exact failure #1955 is
 	// about, reintroduced by the cleanup.
-	out, cmd, err := runHookScriptWithResolvedEnvironment(hookDeleteTimeout, true, p.hooks.DeleteCmd,
+	//
+	// reapCtx is the one exception, and only a caller that wants delete_cmd
+	// abandoned sets it: a cancelled reap reads as state unknown below.
+	parent := p.reapCtx
+	if parent == nil {
+		parent = context.Background()
+	}
+	out, cmd, err := runHookScriptUnder(parent, hookDeleteTimeout, true, p.hooks.DeleteCmd,
 		p.environmentAgent(), p.authSelectors, p.spec.SessionEnvPassthrough, injectedEnv, "--name", p.slug)
 	if err == nil {
 		p.reaped = true

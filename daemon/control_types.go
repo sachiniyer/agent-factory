@@ -145,6 +145,11 @@ type CreateSessionRequest struct {
 
 type CreateSessionResponse struct {
 	Instance session.InstanceData `json:"instance"`
+	// BackendNote says the repo's checked-in `backend` overrode the caller's
+	// default_backend (#5571 W10.6), so every create surface can tell the user
+	// where the session actually runs. Empty otherwise; an older daemon never
+	// sets it.
+	BackendNote string `json:"backend_note,omitempty"`
 	// The response stays successful on a committed failure — a create that
 	// retained and durably recorded its session/workspace (#3233) — so every
 	// transport keeps Instance and clients can address the retained row
@@ -256,6 +261,10 @@ type ArchiveSessionRequest struct {
 	// docker and hook sessions keep no host directory to leave in place, so they
 	// push whatever this says.
 	Push bool `json:"push,omitempty"`
+	// Force archives a session whose sandbox is removed even though its
+	// proposal working copy holds text that was never checkpointed (#8654),
+	// which the archive otherwise refuses.
+	Force bool `json:"force,omitempty"`
 }
 
 type ArchiveSessionResponse struct {

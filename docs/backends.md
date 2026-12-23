@@ -50,8 +50,33 @@ surface — each overrides the repo config for that one session:
 - **TUI** — press `ctrl+r` while naming the new session and pick from the list.
   Its rows come from the daemon, so each one says whether *this* repo can use that
   backend; picking one it cannot names the config key to fix. Leaving the field
-  alone (or choosing **Repo default**) keeps the repo's own setting.
+  alone (or choosing the **Default** row) keeps the default described below.
 - **Web** — the backend select in the new-session modal, same list, same rule.
+
+To make a backend **your** default, set
+[`default_backend`](configuration.md): globally
+(`af config set default_backend sandbox`) or for one project
+(`af config set --project <path> default_backend local`). It is explicit only —
+adding `hosts` or `sandbox.ssh` never sets it, and unset means local as before.
+The daemon resolves every create the same way, highest first:
+
+1. `--host` / `--backend` (including `--backend local`), or a picker choice;
+2. the repo's checked-in `backend`, when its config sets one — the repo's
+   isolation choice outranks your preference, and when it overrides a
+   `default_backend` you set, the create (CLI) and the default row in the TUI
+   and web pickers say so;
+3. `default_backend`, from your personal project config, then the global one;
+4. local.
+
+A `default_backend` the project cannot use — an unknown name, `hook` with no
+`remote_hooks`, `docker` with no `docker.image`, `sandbox` with no
+`sandbox.ssh`, `ssh` with no `ssh.host` or `default_host` — fails the create
+naming the key, never falls back to local. `af sessions backends` reports the
+effective `default`, `default_source` (why it is the default) and
+`default_note`; the TUI and web label the default row the same way.
+`af sessions send-prompt --create` follows it; scheduled and watch tasks do
+not (see [Tasks](tasks.md)). The setting takes effect once the daemon is
+upgraded: an older daemon ignores it and keeps creating local sessions.
 
 A host from your global [`hosts` list](configuration.md) is picked the same way and
 places the session on that host over ssh: `af sessions create --host <name>` (or
@@ -1616,19 +1641,66 @@ recipe in
 
 ---
 
-## Moving a live session to a sandbox (move script)
+## Moving a local session to a hook sandbox
 
-> **Status:** the building blocks (worktree snapshot, move-script contract,
-> all-or-nothing orchestration) live in the `move` package. The
-> `af sessions move <title> --to <host>` command is not wired yet. The global-only
-> `move_cmd` setting exists (a checked-in value is a load error) but nothing reads
-> it yet, so nothing here is user-invokable today; this
-> section is the contract the script will run under.
+```bash
+af sessions handoff <title> --backend hook [--brief "<mission>"]
+```
 
-A move seeds the sandbox workspace from a snapshot of the local worktree — the
-branch history plus every uncommitted and untracked file — rather than a fresh
-clone. `.gitignore`d files are not carried; the operator's **move script** copies
-them. The script runs on the daemon box, never from repository config.
+This moves a running local session to a sandbox of the repo's
+`provision_cmd` hook (#8656). The session keeps its row: title, mailbox,
+parent, account, tasks and branch stay the same, so everything that addresses
+it keeps working. A repo whose hook uses `launch_cmd` is refused.
+
+- **The agent must be idle.** A working agent is refused; move it once its
+  turn is done. af stops it, and confirms the stop, before anything is copied.
+- **The conversation does not move yet.** The agent starts fresh in the sandbox
+  with a brief: `--brief`, or the session's stored prompt, plus what is on the
+  branch. The output's `conversation.carry_failure` says so.
+- **What moves.** The branch and every uncommitted and untracked file, carried
+  in a git bundle and verified by tree hash in the sandbox before the agent
+  starts there. Everything arrives unstaged. Files git ignores (`.env`,
+  `node_modules`) do not move, and stashes stay in the local repository.
+- **The old worktree is kept.** After the move it is moved aside to
+  `<worktree root>/.af-moved/<title>-<id>` and detached, so its branch is free.
+  Nothing in it is deleted; the output's `left_behind` names it, and you remove
+  it with `git worktree remove <path>` once you no longer need its ignored files.
+- **Refused up front**, all reasons at once: a session that is not running and
+  ready, an operation or handoff mission in flight, a usage limit, an account
+  pin without `hook_credentials.agent`, open shell, process, VS Code or loopback
+  web tabs (close them first), and work the snapshot cannot carry (a shallow
+  repo, a dirty submodule, an embedded repository).
+- **A failure leaves the session where it was.** Until the commit, a failed
+  move reaps the sandbox and relaunches the local agent on its untouched
+  worktree. If the sandbox cannot be confirmed gone (`delete_cmd` failed or the
+  provider is down), the move is **held**: no agent runs, so two can never run
+  at once, and the row's move record says `held`. The daemon retries the reap
+  with backoff. `af sessions kill` works on a held or mid-move session: it reaps
+  the sandbox first, then removes the session as an ordinary kill would. A held
+  move exits non-zero.
+- **It takes minutes**, mostly `provision_cmd`. The command says when it starts
+  and waits for the result. Ctrl-C stops only the waiting: the move goes on in
+  the daemon, and `af sessions get` shows it. A daemon restart in the middle finishes or rolls
+  back the move from its durable record.
+- **Moving back to local is not available yet** (`--backend local` is refused).
+- **Older daemon:** a daemon that predates moves refuses with "upgrade af and
+  restart the daemon"; nothing is changed.
+
+> **Downgrade limit.** An older af started while a move is in flight drops the
+> move record. If provisioning had begun, it forgets the sandbox, which may hold
+> the session's synced account credentials and its uncommitted work, and
+> nothing reaps it. The daemon log names that sandbox and the exact
+> `delete_cmd --name <slug>` that removes it when provisioning starts. An older
+> af never starts a second agent and never deletes the local worktree.
+
+### The move script (`move_cmd`)
+
+> **Status:** `handoff --backend hook` does not run `move_cmd` yet, so ignored
+> files stay in the kept local worktree. The global-only `move_cmd` setting
+> exists (a checked-in value is a load error); this is the contract it will run
+> under, to copy ignored files into the sandbox.
+
+The script runs on the daemon box, never from repository config.
 
 - **stdin:** a JSON object with `session_id`, `title`, `branch`,
   `source_worktree`, `host`, `dest_workspace` and (when scoped) `account`.
