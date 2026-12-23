@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { buildTask, hostSelection, type AddTaskInput } from "./tasks.js";
+import { buildTask, type AddTaskInput } from "./tasks.js";
+import { hostSelection } from "./task_form.js";
 
 const input: AddTaskInput = {
   name: "Nightly", projectPath: "/repo", trigger: "cron", cron: "0 9 * * *",

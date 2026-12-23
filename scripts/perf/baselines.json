@@ -138,6 +138,26 @@
         "stddev": 0,
         "margin": 6274.95
     },
+    "taskform_raw_bytes": {
+        "baseline": 23648,
+        "samples": [
+            23648,
+            23648,
+            23648
+        ],
+        "stddev": 0,
+        "margin": 1182.4
+    },
+    "taskform_gzip_bytes": {
+        "baseline": 7768,
+        "samples": [
+            7768,
+            7768,
+            7768
+        ],
+        "stddev": 0,
+        "margin": 388.4
+    },
     "mermaid_raw_bytes": {
         "baseline": 3442877,
         "samples": [

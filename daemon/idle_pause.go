@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/sachiniyer/agent-factory/agentproto"
@@ -69,21 +68,25 @@ type idlePauseEvidence struct {
 // tracked so a killed row cannot leak one.
 var idlePauseEvidenceMap sync.Map
 
-// idlePauseSweepInFlight bounds the evaluator to one pass at a time: its CPU
-// sampling blocks on the remote transport, so a wedged host must not stack a
-// second pass behind the first. A skipped tick just evaluates one tick later —
-// the windows are measured in minutes, never ticks.
-var idlePauseSweepInFlight atomic.Bool
+// idlePauseSweep is the one slot a pass holds, bounding the evaluator to one
+// pass at a time: its CPU sampling blocks on the remote transport, so a wedged
+// host must not stack a second pass behind the first. A skipped tick just
+// evaluates one tick later — the windows are measured in minutes, never ticks.
+// A channel rather than a flag so a test can join the pass in flight (taking
+// the slot waits for its release) before it restores what the pass reads.
+var idlePauseSweep = make(chan struct{}, 1)
 
 // evaluateIdlePauses runs one evaluator pass over the sweep's targets, on a
 // background goroutine — remote CPU calls must not hold the status tick. A
 // pass already in flight absorbs this tick; RefreshStatuses is the only caller.
 func (m *Manager) evaluateIdlePauses(targets []worktreeProbeTarget) {
-	if !idlePauseSweepInFlight.CompareAndSwap(false, true) {
+	select {
+	case idlePauseSweep <- struct{}{}:
+	default:
 		return
 	}
 	go func() {
-		defer idlePauseSweepInFlight.Store(false)
+		defer func() { <-idlePauseSweep }()
 		live := make(map[*session.Instance]bool, len(targets))
 		resolve := onePerProject(inspectRepoConfigForDefault)
 		for _, t := range targets {
