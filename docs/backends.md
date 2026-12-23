@@ -1776,6 +1776,8 @@ where `delete_cmd` is a real risk.
     moves. For any other, run `git fetch --tags` here if it is a published
     tag; otherwise push it or delete it in the sandbox. A submodule's tags are
     not compared this way: one holding commits on no remote branch refuses.
+    If a commit is only on a tag there, delete the tag in the sandbox's
+    submodule.
 
   A remote-tracking ref is the last state af knows of: af does not ask the
   remote whether it still holds the branch. A remote's URL is reported

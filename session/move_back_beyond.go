@@ -573,7 +573,7 @@ func moveBackBeyondRefusals(b *MoveBackBeyond) []string {
 		why = append(why, fmt.Sprintf("the sandbox's tag(s) %s hold commits no remote outside the sandbox has, and this repository has no such tag at the same object; run git fetch --tags here if it is a published tag, otherwise push it or delete it in the sandbox", MoveSafeList(names)))
 	}
 	if len(b.Submodules) > 0 {
-		why = append(why, fmt.Sprintf("submodule(s) %s hold commits no remote outside the sandbox has, which do not move; push them first", MoveSafeList(b.Submodules)))
+		why = append(why, fmt.Sprintf("submodule(s) %s hold commits no remote outside the sandbox has, which do not move; push them first, or, if a commit is only on a tag, delete the tag in the sandbox's submodule", MoveSafeList(b.Submodules)))
 	}
 	return why
 }

@@ -307,6 +307,8 @@ func TestMoveBackRefusesWhatLiesOutsideTheCheckout(t *testing.T) {
 		f = moveBackFacts(t, clone, checkout)
 		require.Equal(t, []string{checkout + ": sub"}, f.Beyond.Submodules, "a stash in a submodule")
 		require.ErrorContains(t, MoveBackRefusal(f, true, confirmed(f)), "submodule(s) "+checkout+": sub hold commits no remote outside the sandbox has")
+		// A fetched tag cannot be pushed either, so the refusal names the other way out.
+		require.ErrorContains(t, MoveBackRefusal(f, true, confirmed(f)), "if a commit is only on a tag, delete the tag in the sandbox's submodule")
 		gitIn(t, sub, "stash", "drop", "-q")
 
 		gitIn(t, sub, "commit", "-q", "--allow-empty", "-m", "unpushed in sub")
