@@ -33,6 +33,7 @@ func claudeFollowFixture(t *testing.T) (*Manager, *session.Instance, string) {
 	inst, err := session.NewInstance(session.InstanceOptions{Title: "claude-worker", Path: repoPath, Program: tmux.ProgramClaude})
 	require.NoError(t, err)
 	inst.SetTmuxSession(tmux.NewTmuxSession("claude-worker", tmux.ProgramClaude))
+	inst.SetStartedForTest(true)
 	inst.SetAgentConversation(session.AgentConversationData{Agent: tmux.ProgramClaude, ID: claudeFollowOldID, CaptureKind: session.ConversationCaptureInjected})
 	manager.mu.Lock()
 	manager.instances[daemonInstanceKey(repo.ID, inst.Title)] = inst
