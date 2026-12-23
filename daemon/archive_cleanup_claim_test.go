@@ -17,10 +17,11 @@ import (
 // while the command runs, the path it was handed must stay that session's
 // archive. Restore refuses at once with a message naming the cleanup; prune of
 // the same session — what the documented command runs — is admitted under the
-// claim; and restore works once the command ends.
+// claim, and still refuses an archive holding uncommitted work; and restore
+// works once the command ends.
 func TestArchiveCleanup_ClaimFencesRestoreButAdmitsPrune(t *testing.T) {
 	manager, repoID, repoPath := newStatusTestManager(t)
-	_, id := seedArchivedSession(t, manager, repoID, repoPath, "fenced", "fenced")
+	inst, id := seedArchivedSession(t, manager, repoID, repoPath, "fenced", "fenced")
 	time.Sleep(5 * time.Millisecond)
 
 	dir := t.TempDir()
@@ -43,9 +44,21 @@ func TestArchiveCleanup_ClaimFencesRestoreButAdmitsPrune(t *testing.T) {
 	assert.Contains(t, err.Error(), "try again when it ends")
 	assert.Less(t, time.Since(begin), 5*time.Second, "restore must refuse at once, not wait")
 
-	// Prune of this session gets through: its verdict does not read the claim as
-	// busy, and its admission joins the claim instead of refusing.
+	// The claim admits prune, but prune keeps its own judgment: the archive
+	// still holds seedArchivedSession's uncommitted dirty.txt, and the
+	// documented cleanup command depends on that refusal.
 	resp, err := manager.PruneSessions(PruneSessionsRequest{ID: id, OlderThan: "1ms"})
+	require.NoError(t, err)
+	require.Empty(t, resp.Candidates)
+	require.Len(t, resp.Skipped, 1)
+	assert.Equal(t, id, resp.Skipped[0].ID)
+	assert.Contains(t, resp.Skipped[0].Reason, "worktree holds content the kept branch does not contain")
+
+	// With that work committed, prune of this session gets through: its verdict
+	// does not read the claim as busy, and its admission joins the claim
+	// instead of refusing.
+	commitFixtureDirty(t, inst.GetWorktreePath())
+	resp, err = manager.PruneSessions(PruneSessionsRequest{ID: id, OlderThan: "1ms"})
 	require.NoError(t, err)
 	require.Len(t, resp.Candidates, 1, "skipped: %+v", resp.Skipped)
 	key := daemonInstanceKey(repoID, "fenced")
