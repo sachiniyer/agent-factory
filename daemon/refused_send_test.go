@@ -229,6 +229,45 @@ func TestRefusedSendWhoseCallerLeavesDuringTheCaptureSendsNothing(t *testing.T) 
 	fx.m.backgroundMutationWG.Wait()
 }
 
+// Codex P1 on #8677: a send that reached the transport and timed out there
+// shares the hold's context.DeadlineExceeded, but it may have arrived. It keeps
+// its own unproven verdict and is never reported as nothing-sent.
+func TestHeldSendThatTimesOutInTransportAfterTheDeadlineStaysUnproven(t *testing.T) {
+	withRefusedSendHold(t, 400*time.Millisecond)
+	fx := newHostWakeFixture(t)
+	rt := fx.trackRefused(t, "slow")
+	start := time.Now()
+	time.AfterFunc(50*time.Millisecond, func() {
+		l, err := net.Listen("unix", rt.sock)
+		if !assert.NoError(t, err) {
+			return
+		}
+		mux := http.NewServeMux()
+		mux.HandleFunc("/v1/agent/alive", func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = w.Write([]byte(`{"data":{"alive":true},"error":null}`))
+		})
+		mux.HandleFunc("/v1/agent/send-prompt", func(w http.ResponseWriter, _ *http.Request) {
+			rt.sends.Add(1)
+			time.Sleep(time.Until(start.Add(600 * time.Millisecond))) // past the hold
+			_, _ = w.Write([]byte(`{"data":null,"error":{"message":"the submit timed out","code":"deadline_exceeded"}}`))
+		})
+		srv := &http.Server{Handler: mux}
+		go func() { _ = srv.Serve(l) }()
+		t.Cleanup(func() { _ = srv.Close() })
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	status, err := fx.m.sendPromptHeld(ctx, SendPromptRequest{Title: "slow", RepoID: fx.repoID, Prompt: "hi"}, nil)
+	require.Error(t, err)
+	require.ErrorIs(t, err, context.DeadlineExceeded, "the transport's own timeout, the same error the hold's deadline is")
+	assert.Equal(t, session.PromptCouldNotConfirm, status)
+	assert.NotContains(t, err.Error(), "nothing was sent")
+	assert.False(t, isNotAttemptedErr(err), "a send that reached the transport stays charged")
+	assert.Equal(t, int32(1), rt.sends.Load())
+	fx.m.backgroundMutationWG.Wait()
+}
+
 // The local CLI reaches SendPrompt over net/rpc, which has no request context:
 // the control connection's end is the caller leaving.
 func TestRefusedSendOverTheControlSocketEndsWithItsConnection(t *testing.T) {

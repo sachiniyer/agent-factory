@@ -455,6 +455,13 @@ var (
 // past the caller's deadline.
 var errHeldNotYet = errors.New("the held send's session is pausing or paused")
 
+// errSendWithdrawn marks a held attempt withdrawn before transport because its
+// caller left or its hold ended: nothing was sent. Only the held guard and
+// sendPromptAttempt's transport-boundary check set it, and the hold trusts
+// nothing else, never a context error's identity, which a transport timeout
+// shares.
+var errSendWithdrawn = errors.New("the send was withdrawn before transport")
+
 // refusedSendError is a send refused at the dial: nothing was sent. It names
 // the session it reached, so a held send lands there or nowhere.
 type refusedSendError struct {
@@ -496,7 +503,8 @@ func (m *Manager) holdRefusedSend(ctx context.Context, req SendPromptRequest, gu
 	held := func(inst *session.Instance, repoID string) error {
 		switch {
 		case ctx.Err() != nil:
-			return ctx.Err() // the caller is gone or the hold is over: send nothing
+			// The caller is gone or the hold is over: send nothing.
+			return fmt.Errorf("%w: %w", errSendWithdrawn, ctx.Err())
 		case inst.IsPaused() || inst.PauseTransitioning():
 			return errHeldNotYet
 		case inst.GetLiveness() == session.LiveLimitReached:
@@ -527,10 +535,10 @@ hold:
 		switch {
 		case errors.Is(err, errHeldNotYet), errors.As(err, new(*refusedSendError)):
 			continue
-		case ctx.Err() != nil && errors.Is(err, ctx.Err()) && isNotAttemptedErr(err):
+		case errors.Is(err, errSendWithdrawn):
 			// Withdrawn by the guard or at the transport boundary. A transport
-			// timeout can match the same deadline, but it is not the
-			// not-attempted class: it keeps its own, unproven verdict.
+			// timeout can match the same deadline, but it never carries this
+			// mark: it keeps its own, unproven verdict.
 			break hold
 		}
 		return status, err

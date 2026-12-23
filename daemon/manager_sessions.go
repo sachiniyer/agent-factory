@@ -662,7 +662,7 @@ func (m *Manager) sendPromptAttempt(ctx context.Context, req SendPromptRequest, 
 		if dispatchOpened {
 			m.closeUndeliveredDispatch(repoID, dispatch.ID)
 		}
-		return session.PromptNotDelivered, notAttempted(fmt.Errorf("%w; %s", err, notDeliveredMarker))
+		return session.PromptNotDelivered, notAttempted(fmt.Errorf("%w: %w; %s", errSendWithdrawn, err, notDeliveredMarker))
 	}
 	status = m.promoteUnverifiedSend(instance, status, err, confirmation)
 	m.armUnverifiedSendAfter(repoID, instance, req.TaskID, status, err, confirmation, attemptedAt)
