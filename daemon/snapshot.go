@@ -94,10 +94,11 @@ type SnapshotCursor struct {
 // is itself the proof, since scoped credentials are minted only by daemons that
 // already honor every field listed here.
 type SnapshotCapabilities struct {
-	HostPick        bool `json:"host_pick,omitempty"`
-	DeliverHostPick bool `json:"deliver_host_pick,omitempty"`
-	TaskHost        bool `json:"task_host,omitempty"`
-	TaskDeliverMail bool `json:"task_deliver_mail,omitempty"`
+	HostPick          bool `json:"host_pick,omitempty"`
+	DeliverHostPick   bool `json:"deliver_host_pick,omitempty"`
+	TaskHost          bool `json:"task_host,omitempty"`
+	TaskDeliverMail   bool `json:"task_deliver_mail,omitempty"`
+	TaskDeliverPrompt bool `json:"task_deliver_prompt,omitempty"`
 }
 
 type SnapshotResponse struct {
@@ -632,7 +633,7 @@ func (s *controlServer) snapshot(ctx context.Context, req SnapshotRequest, resp 
 		// surface the bits gate is admitted and the field passes through:
 		// HostPick on create, Task.Host on AddTask, and DeliverPromptRequest.Host
 		// on the admitted /v1/DeliverPrompt, so the full triple is advertised.
-		resp.Capabilities = &SnapshotCapabilities{HostPick: true, DeliverHostPick: true, TaskHost: true, TaskDeliverMail: true}
+		resp.Capabilities = &SnapshotCapabilities{HostPick: true, DeliverHostPick: true, TaskHost: true, TaskDeliverMail: true, TaskDeliverPrompt: true}
 		alarms = nil
 		// A repo ID is operator identity a sandbox must not learn — the
 		// sandboxSafeInstanceData projection already withholds Path/Worktree/

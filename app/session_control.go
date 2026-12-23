@@ -273,17 +273,18 @@ func gateHostPick(c *apiclient.Client, surface daemon.HostPickSurface, host stri
 	return send()
 }
 
-// gateTaskDeliverMail runs send only when the daemon affirmed it stores a
-// task's deliver mode. An older daemon drops "mail" silently and every run
-// keeps typing into the session the user chose to reach only by mail, so the
-// TUI refuses as the CLI does (daemon.RequireTaskDeliverMail). A write that
-// does not choose mail is never gated, and costs no health round trip.
-func gateTaskDeliverMail(c *apiclient.Client, mail bool, send func() error) error {
-	if !mail {
+// gateTaskDeliver runs send only when the daemon affirmed it keeps the
+// explicit deliver mode the write carries. An older daemon drops "mail", or
+// stores "prompt" as no choice, so the TUI refuses as the CLI does
+// (daemon.RequireTaskDeliver). A write that makes no choice is never gated,
+// and costs no health round trip.
+func gateTaskDeliver(c *apiclient.Client, mode string, send func() error) error {
+	mode = task.CanonicalDeliver(mode)
+	if mode == "" {
 		return send()
 	}
 	resp, err := daemonHealth(c)
-	if err := daemon.RequireTaskDeliverMail("mail delivery", resp, err); err != nil {
+	if err := daemon.RequireTaskDeliver("delivery", mode, resp, err); err != nil {
 		return err
 	}
 	return send()
@@ -574,7 +575,7 @@ var (
 		taskAck = taskMutationAck{}
 		return withDaemonHTTPMutation(func(c *apiclient.Client) error {
 			return gateHostPick(c, daemon.HostPickOnTask, t.Host, func() error {
-				return gateTaskDeliverMail(c, t.DeliversMail(), func() error {
+				return gateTaskDeliver(c, t.Deliver, func() error {
 					rec, err := c.AddTaskResult(t, task.ActorTUI)
 					taskAck.record = rec
 					return err
@@ -589,9 +590,12 @@ var (
 			host = *update.Host
 		}
 		return withDaemonHTTPMutation(func(c *apiclient.Client) error {
-			mail := update.Deliver != nil && task.CanonicalDeliver(*update.Deliver) == task.DeliverMail
+			mode := ""
+			if update.Deliver != nil {
+				mode = *update.Deliver
+			}
 			return gateHostPick(c, daemon.HostPickOnTask, host, func() error {
-				return gateTaskDeliverMail(c, mail, func() error {
+				return gateTaskDeliver(c, mode, func() error {
 					rec, err := c.UpdateTask(id, update, expect, task.ActorTUI)
 					if err == nil {
 						taskAck.record = &rec
