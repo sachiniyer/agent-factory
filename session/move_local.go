@@ -250,26 +250,6 @@ func MoveLocalData(src InstanceData, w GitWorktreeData, rec *MoveRecord) Instanc
 	return d
 }
 
-// StopRemoteAgentForMove stops a sandbox session's agent and keeps its
-// workspace (the W8.5 stop), returning once the agent-server confirmed it.
-func (i *Instance) StopRemoteAgentForMove() error {
-	stopper, ok := i.AgentServer().(WorkspaceStopper)
-	if !ok {
-		return fmt.Errorf("session %q has no sandbox agent-server to stop", i.Title)
-	}
-	return stopper.StopPreservingWorkspace()
-}
-
-// RelaunchRemoteAfterMove relaunches the sandbox agent a move stopped, in its
-// kept workspace (W7.1), on a fresh agent-server handle: the stop closed this
-// side's data plane, and the relaunched session must stream again.
-func (i *Instance) RelaunchRemoteAfterMove() error {
-	i.mu.Lock()
-	i.agentSrv = nil
-	i.mu.Unlock()
-	return i.RelaunchInPlace()
-}
-
 // RuntimeCleanupForMove is the row's off-box cleanup identity, as a move back to
 // local records it for its source: what reaps the sandbox after a restart.
 func (d InstanceData) RuntimeCleanupForMove() *RuntimeCleanupData { return d.runtimeCleanup.clone() }

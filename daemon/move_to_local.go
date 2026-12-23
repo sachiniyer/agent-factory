@@ -32,7 +32,7 @@ func newToLocalSteps(m *Manager, repoID, key string, source *session.Instance, b
 		Source:      session.MoveEndpoint{BackendType: data.BackendType, RuntimeCleanup: data.RuntimeCleanupForMove()},
 		Destination: session.MoveEndpoint{BackendType: "local"}}
 	st.becomeDest = st.becomeLocal
-	st.relaunchSrc = source.RelaunchRemoteAfterMove
+	st.relaunchSrc = source.RelaunchInPlace
 	return st
 }
 
