@@ -1,10 +1,12 @@
 package daemon
 
 import (
+	"errors"
 	"sort"
 	"time"
 
 	"github.com/sachiniyer/agent-factory/config"
+	"github.com/sachiniyer/agent-factory/internal/shellsuggest"
 	"github.com/sachiniyer/agent-factory/session"
 )
 
@@ -363,6 +365,10 @@ func (m *Manager) resumeLimitedSession(
 		wait = m.limitResumeFixedFallbackScheduled(st, now, retryInterval)
 	}
 	if resumeErr != nil {
+		if errors.Is(resumeErr, session.ErrAccountSwapAgentTeardownBlind) && !inst.StartupStateUnknown() {
+			m.fenceBlindLimitResume(repoID, key, inst, resumeErr)
+			return
+		}
 		m.warn().Printf("auto-resume of limit-blocked session %q failed (attempt %d), backing off %s: %v", inst.Title, attempts, wait, resumeErr)
 		return
 	}
@@ -386,6 +392,24 @@ func (m *Manager) resumeLimitedSession(
 			trigger = "after its parsed usage-limit reset time passed"
 		}
 		m.info().Printf("auto-resumed limit-blocked session %q (repo %s) %s (attempt %d)", inst.Title, repoID, trigger, attempts)
+	}
+}
+
+// fenceBlindLimitResume ends automatic resume for a session whose agent pane
+// is gone while af cannot prove nothing else is still working in its worktree
+// (#8567). The stop step re-checks that on every attempt and refuses the same
+// way while an occupant stays, so retrying would only loop at the backoff cap
+// forever. The row takes the startup-unknown fence the account handoff's own
+// blind teardown already uses: the scheduler skips it, the row says its
+// runtime could not be confirmed, and an explicit retry — the operator's
+// statement that the worktree was inspected — runs the same check again.
+func (m *Manager) fenceBlindLimitResume(repoID, key string, inst *session.Instance, resumeErr error) {
+	inst.MarkStartupStateUnknown()
+	retry := shellsuggest.PositionalCommand("af", []string{"sessions", "retry-limit"}, inst.Title)
+	m.warn().Printf("auto-resume of limit-blocked session %q stopped: its agent pane is gone and af could not prove nothing is still working in worktree %q, so it will not start a second agent beside one that may still be running; inspect the worktree, stop anything left there, then run `%s`, or remove the session: %v",
+		inst.Title, inst.GetWorktreePath(), retry, resumeErr)
+	if err := m.persistSettlement(repoID, key, inst); err != nil {
+		m.warn().Printf("auto-resume of limit-blocked session %q could not persist its stop: %v", inst.Title, err)
 	}
 }
 

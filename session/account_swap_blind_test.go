@@ -54,12 +54,15 @@ func TestAccountSwapBlindTeardownIdentifiesOnlyAgent(t *testing.T) {
 				// inert, and the swap passes it (#4506 review).
 				{ID: "shell", Name: "shell", Kind: TabKindShell, tmux: tmux.NewTmuxSessionFromSanitizedNameWithDeps(names[1], "/bin/sh", nil, executor)},
 			}
-			// The marker sweep cannot see a markerless writer, so the swap
-			// proceeds only once the worktree is proven empty (#8567).
+			// The marker sweep cannot see a markerless writer, so a gone agent
+			// pane lets the swap proceed only once the worktree is proven empty
+			// (#8567). A blind sibling refuses regardless (#4506).
 			occupant := occupyDir(t, repo)
 			err = inst.StopForAccountSwap()
 			require.ErrorContains(t, err, "detached child")
-			require.ErrorContains(t, err, fmt.Sprint(occupant), "the refusal names what is still in the worktree")
+			if agentBlind {
+				require.ErrorContains(t, err, fmt.Sprint(occupant), "the refusal names what is still in the worktree")
+			}
 			require.True(t, errors.Is(fmt.Errorf("wrapped teardown: %w", err), ErrAccountSwapAgentTeardownBlind), "every blind credential-bearing tab must classify the teardown as unsafe")
 		})
 	}
