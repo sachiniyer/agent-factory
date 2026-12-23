@@ -1,0 +1,80 @@
+// #8656 PR 7b: the web's backend move. No DOM, as in the rest of web/src/*.test.ts:
+// the dialog's rule and the API calls are pinned through their pure halves and a
+// stubbed fetch.
+import { test } from "node:test";
+import assert from "node:assert/strict";
+
+import { ApiError, checkSessionMove, moveSession } from "./api.js";
+import { moveTargetOption } from "./backends.js";
+import { MOVE_LIST_CAP, moveDecision, moveListLines } from "./move_modal.js";
+import { handoffActionVisible } from "./status.js";
+import type { SessionData } from "./types.js";
+
+function capture(data: unknown = { ok: true, refusals: [], ignored: [] }): { url: string; body: Record<string, unknown> } {
+  const cap = { url: "", body: {} as Record<string, unknown> };
+  (globalThis as { fetch: unknown }).fetch = async (url: string, init: RequestInit): Promise<Response> => {
+    cap.url = url;
+    cap.body = JSON.parse(String(init.body));
+    return { ok: true, status: 200, statusText: "OK", json: async () => ({ data, error: null }) } as unknown as Response;
+  };
+  return cap;
+}
+
+test("a hook session the daemon marks move_to=local shows the action; nothing else changes", () => {
+  const base = { title: "w" } as SessionData;
+  assert.equal(handoffActionVisible({ ...base, move_to: "local" }), true);
+  assert.equal(handoffActionVisible({ ...base, can_handoff: true }), true);
+  assert.equal(handoffActionVisible(base), false, "no move and no swap: no action");
+});
+
+test("the move target comes from the catalog: an available option it marks, by its own name", () => {
+  assert.equal(moveTargetOption([{ name: "hook", label: "Remote sandbox (hook)", status: "available" }]), null);
+  assert.equal(moveTargetOption([{ name: "hook", label: "L", status: "unavailable", move_target: true }]), null);
+  assert.equal(moveTargetOption([{ name: "hook", label: "L", status: "available", move_target: true }])?.name, "hook");
+});
+
+test("the dialog refuses on any refusal, asks about ignored files, and moves otherwise", () => {
+  assert.equal(moveDecision({ ok: true, refusals: ["its agent is working"], ignored: [".env"] }), "refused");
+  assert.equal(moveDecision({ ok: true, refusals: [], ignored: [".env"] }), "discard");
+  assert.equal(moveDecision({ ok: true, refusals: [], ignored: [] }), "move");
+});
+
+test("a long list is capped, saying how many more", () => {
+  const many = Array.from({ length: MOVE_LIST_CAP + 3 }, (_, i) => `f${i}`);
+  const lines = moveListLines(many);
+  assert.equal(lines.length, MOVE_LIST_CAP + 1);
+  assert.equal(lines[lines.length - 1], "and 3 more");
+  assert.deepEqual(moveListLines(["a"]), ["a"]);
+});
+
+test("checkSessionMove asks the read-only check by stable id", async () => {
+  const cap = capture({ ok: true, refusals: [], ignored: [".env"] });
+  const res = await checkSessionMove("id-1", "w", "local", "tok");
+  assert.equal(cap.url, "/v1/CheckSessionMove");
+  assert.deepEqual(cap.body, { id: "id-1", title: "w", repo_id: "", backend: "local" });
+  assert.deepEqual(res.ignored, [".env"]);
+});
+
+test("moveSession sends the list the user confirmed, and no discard without one", async () => {
+  let cap = capture({ ok: true, workspace: "/wt/w" });
+  await moveSession("id-1", "w", "local", [".env", "node_modules/"], "tok");
+  assert.equal(cap.url, "/v1/HandoffSessionBackend");
+  assert.equal(cap.body.discard_ignored, true);
+  assert.deepEqual(cap.body.discard_ignored_paths, [".env", "node_modules/"]);
+
+  cap = capture({ ok: true, workspace: "/wt/w" });
+  await moveSession("id-1", "w", "hook", [], "tok");
+  assert.equal("discard_ignored" in cap.body, false);
+  assert.equal("discard_ignored_paths" in cap.body, false);
+});
+
+test("an older daemon without the move routes says so; nothing was changed", async () => {
+  (globalThis as { fetch: unknown }).fetch = async (): Promise<Response> => ({
+    ok: false, status: 404, statusText: "Not Found",
+    json: async () => ({ data: null, error: { message: 'unknown route "/v1/CheckSessionMove"', daemon_rejected: true } }),
+  }) as unknown as Response;
+  const err = await checkSessionMove("id-1", "w", "local", "tok").then(() => null, (e: unknown) => e);
+  assert.ok(err instanceof ApiError);
+  assert.match(err.message, /upgrade it/);
+  assert.match(err.message, /nothing was changed/);
+});

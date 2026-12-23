@@ -50,6 +50,8 @@ import {
   daemonHealth,
   editHosts,
   handoffSession,
+  checkSessionMove,
+  moveSession,
   listBackends,
   listDirectory,
   listOnComplete,
@@ -90,7 +92,8 @@ import { emptyQuotaState } from "./quota.js";
 import { accountSkewMessage } from "./account_scope.js";
 import { type AccountLoginController, loginWithoutPaneCopy, openAccountLogin } from "./account_login_overlay.js";
 import { type ConfigAssistantController, openConfigAssistant } from "./config_assistant.js";
-import type { HostOption } from "./backends.js";
+import { type HostOption, moveTargetOption } from "./backends.js";
+import { moveModal } from "./move_modal.js";
 import { EventStream, type EventStreamStatus } from "./events.js";
 import {
   addProjectModal,
@@ -3576,16 +3579,29 @@ function doMarkDelivered(): void {
  * agent), which the id/title-only selectedSession() omits. */
 function doHandoff(): void {
   const sel = selectedSessionData();
-  if (!sel || !sel.id || !canHandoff(sel)) {
+  if (!sel || !sel.id) {
     return;
   }
   const target = { id: sel.id, title: sel.title };
+  if (!canHandoff(sel)) {
+    // A hook session cannot swap its agent, but the daemon may offer the move
+    // back (#8656): the action then opens the move directly.
+    if (sel.move_to === "local") openMoveModal(target, "local", "local");
+    return;
+  }
+  const repoPath = sel.worktree?.repo_path ?? "";
   openModal(
     handoffModal(sel.title, sel.current_agent ?? "", sel.program ?? "", {
       // The agent enum is global (#1970), so the picker asks with no repo scope.
       loadPrograms: () => loadPrograms(""),
       loadAccounts: () => loadCreateAccounts(sel.worktree?.repo_path ?? ""),
       currentAccount: sel.account,
+      // A local session may move to a hook sandbox: the catalog the new-session
+      // form loads says so (#8656).
+      loadMoveTarget: () => (token === null || repoPath === ""
+        ? Promise.resolve(null)
+        : listBackends(repoPath, token).then((catalog) => moveTargetOption(catalog.backends ?? []))),
+      onMove: (dest) => openMoveModal(target, dest.name, dest.label),
       onSubmit: (to: string, account?: string) => {
         const tok = token;
         // `=== null` not `!tok`: "" is the authorized-tokenless credential (#1696).
@@ -3597,6 +3613,42 @@ function doHandoff(): void {
         void handoffSession(target.id, target.title, to, tok, account)
           .then(() => {
             if (modal === m) closeModal();
+          })
+          .catch((e) => {
+            if (isMutationCommittedError(e)) {
+              if (modal === m) closeModal();
+              requestResync();
+              surfaceMutationError(e, "confirmed");
+              return;
+            }
+            m.setBusy(false);
+            m.setError(errorText(e));
+          });
+      },
+      onCancel: closeModal,
+    }),
+  );
+}
+
+/** Opens the move dialog for `target` (#8656): it checks with the daemon, then
+ *  moves on confirm. The move takes minutes; the dialog stays busy meanwhile, and
+ *  the session's updates repaint the rail as it goes. */
+function openMoveModal(target: { id: string; title: string }, backend: string, destination: string): void {
+  openModal(
+    moveModal(target.title, backend, destination, {
+      check: () => (token === null ? Promise.reject(new Error("not authorized")) : checkSessionMove(target.id, target.title, backend, token)),
+      onSubmit: (discard: string[]) => {
+        const tok = token;
+        if (tok === null || !modal) {
+          return;
+        }
+        const m = modal;
+        m.setBusy(true);
+        void moveSession(target.id, target.title, backend, discard, tok)
+          .then((res) => {
+            if (modal === m) closeModal();
+            const why = res.conversation?.carry_failure;
+            surfaceNotice(`${target.title} now runs ${backend === "local" ? "locally" : `in ${destination}`}${why ? ` · its conversation did not resume: ${why}` : ""}`);
           })
           .catch((e) => {
             if (isMutationCommittedError(e)) {

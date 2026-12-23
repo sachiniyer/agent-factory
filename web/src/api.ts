@@ -807,6 +807,60 @@ export async function handoffSession(id: string, title: string, to: string, toke
   return result;
 }
 
+/** The daemon's CheckSessionMove answer (#8656): every reason the move would be
+ *  refused — text for people, not codes — and a move back's ignored files. */
+export interface CheckSessionMoveResult {
+  ok: boolean;
+  refusals: string[];
+  ignored: string[];
+}
+
+const BACKEND_MOVE_UNSUPPORTED =
+  "daemon does not serve moving a session between backends (likely an older daemon — upgrade it); nothing was changed";
+
+/** A route an older daemon does not serve, said as such: nothing ran. */
+function moveRouteMissing(e: unknown): unknown {
+  return e instanceof ApiError && e.status === 404 && e.daemonRejected
+    ? new ApiError(404, BACKEND_MOVE_UNSUPPORTED, e.code, true)
+    : e;
+}
+
+/** Asks whether a session can move to `backend` now, moving nothing (#8656). */
+export async function checkSessionMove(id: string, title: string, backend: string, token: string): Promise<CheckSessionMoveResult> {
+  try {
+    return await af<CheckSessionMoveResult>("CheckSessionMove", { id, title, repo_id: "", backend }, token);
+  } catch (e) {
+    throw moveRouteMissing(e);
+  }
+}
+
+/** A backend move's reply (#8656): where the session runs now. */
+export interface MoveResult extends HandoffResult {
+  workspace?: string;
+  conversation?: { carried?: boolean; carry_failure?: string };
+}
+
+/** Moves a session to `backend` (#8656), keeping its row; it takes minutes.
+ *  `discard` is a move back's ignored files the user confirmed deleting, exactly
+ *  as the check listed them: if they changed since, the daemon refuses again. A
+ *  move that committed with a warning (the session moved; a follow-up failed)
+ *  throws the committed error, as handoffSession does. */
+export async function moveSession(id: string, title: string, backend: string, discard: string[], token: string): Promise<MoveResult> {
+  let result: MoveResult;
+  try {
+    result = await af<MoveResult>("HandoffSessionBackend", {
+      id, title, repo_id: "", backend,
+      ...(discard.length > 0 ? { discard_ignored: true, discard_ignored_paths: discard } : {}),
+    }, token);
+  } catch (e) {
+    throw moveRouteMissing(e);
+  }
+  if (result.warning) {
+    throw new ApiError(200, result.warning, result.code || MUTATION_COMMITTED_ERROR_CODE);
+  }
+  return result;
+}
+
 /** The daemon's DeleteProject response: how many sessions it archived vs tore
  *  down (in-place ones that can't be archived), and whether it removed the
  *  durable project registration. */

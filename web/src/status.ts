@@ -604,6 +604,13 @@ export function canHandoff(s: SessionData): boolean {
   return s.can_handoff === true;
 }
 
+/** True when the Handoff action is offered at all: an agent swap, or the move
+ *  back from a hook sandbox the daemon projects (#8656) — a hook session cannot
+ *  swap its agent, but it can move. */
+export function handoffActionVisible(s: SessionData): boolean {
+  return canHandoff(s) || s.move_to === "local";
+}
+
 /** True when the session's Proposal action is reachable — the gate for the
  *  start/attach/detach modal (#6753). The daemon owns the verb-level rules and
  *  states them in one place: start/attach refuse a session whose workspace is

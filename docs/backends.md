@@ -1625,7 +1625,8 @@ af sessions handoff <title> --backend hook [--brief "<mission>"]
 This moves a running local session to a sandbox of the repo's
 `provision_cmd` hook (#8656). In the TUI, the hand-off picker (`F`) offers
 "Move to a hook sandbox" as its last row once the project's backend list says
-a hook sandbox is available. The session keeps its row: title, mailbox,
+a hook sandbox is available; in the web, the handoff dialog offers a "Move to …"
+button on the same answer. The session keeps its row: title, mailbox,
 parent, account, tasks and branch stay the same, so everything that addresses
 it keeps working. A repo whose hook uses `launch_cmd` is refused.
 
@@ -1705,7 +1706,9 @@ sandbox's af".
 In the TUI, the hand-off picker (`F`) on such a session offers "Move back to
 local". Its confirmation waits for the same check as `--dry-run`; ignored files
 get a second confirmation that lists them, where enter cancels and `d` deletes
-them with the sandbox.
+them with the sandbox. In the web, the session's Handoff action opens the same
+check as a dialog; ignored files turn its button into "Delete them and move",
+with Cancel focused.
 
 `--dry-run` (either direction) checks the move without making it: the output
 lists every refusal, a move back's ignored files, and whether it would move.

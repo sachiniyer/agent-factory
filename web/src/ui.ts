@@ -48,7 +48,7 @@ import {
   otherAttentionCount,
   hasAttention,
   callbackUnavailableText,
-  canHandoff,
+  handoffActionVisible,
   canProposal,
   compareSessionsForRail,
   isArchived,
@@ -2710,7 +2710,7 @@ export class AppShell {
     this.deliverVisible = markDeliveredActionForSession(selected) !== null;
     chrome.deliver.hidden = !this.deliverVisible;
     this.handoffBtn = chrome.handoff;
-    this.handoffVisible = canHandoff(selected);
+    this.handoffVisible = handoffActionVisible(selected);
     chrome.handoff.hidden = !this.handoffVisible;
     this.proposalBtn = chrome.proposal;
     this.proposalVisible = canProposal(selected);
@@ -3470,7 +3470,7 @@ export class AppShell {
     // handoff-capable without a selection change (#2013): a fresh session finishing
     // startup, or one archived/killed from another client, flips can_handoff while it
     // stays selected — the same in-place path Retry above uses, for the same reason.
-    const nowHandoff = canHandoff(selected);
+    const nowHandoff = handoffActionVisible(selected);
     if (this.handoffBtn && nowHandoff !== this.handoffVisible) {
       this.handoffVisible = nowHandoff;
       this.handoffBtn.hidden = !nowHandoff;
