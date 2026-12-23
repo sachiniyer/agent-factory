@@ -390,10 +390,7 @@ func (m *Manager) resumeFromLimitLockedOutcome(repoID, key string, instance *ses
 			return resumeNotPerformed, conversation, nil
 		}
 
-		root := instance.GetRepoPath()
-		if root == "" {
-			root = instance.Path
-		}
+		root := instanceConfigRoot(instance)
 		fallbackEligible := true
 		var precheckErr error
 		if accountSwap.manual {

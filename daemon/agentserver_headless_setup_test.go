@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"testing"
 
+	"github.com/sachiniyer/agent-factory/session"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -13,7 +14,7 @@ import (
 // run (#5571 W2.6).
 func TestHeadlessSetupStatusRoute(t *testing.T) {
 	hs := &headlessServer{as: newFakeHeadlessAgentServer(), title: "probe", events: newEventsHub()}
-	rec := headlessPost(t, hs, "/v1/agent/setup-status", ``)
+	rec := headlessPost(t, hs, session.AgentSetupStatusPath, ``)
 	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 	var env struct {
 		Data map[string]any `json:"data"`
@@ -22,9 +23,9 @@ func TestHeadlessSetupStatusRoute(t *testing.T) {
 	assert.Equal(t, map[string]any{"running": false}, env.Data)
 }
 
-// The wire names the daemon decodes (session.agentSetupStatusResp).
+// The wire names the daemon decodes.
 func TestHeadlessSetupStatusWireNames(t *testing.T) {
-	raw, err := json.Marshal(agentSetupStatusResponse{Running: true, ElapsedMS: 1500, Output: []string{"a"}, Failed: []string{"b"}})
+	raw, err := json.Marshal(session.AgentSetupStatusResp{Running: true, ElapsedMS: 1500, Output: []string{"a"}, Failed: []string{"b"}})
 	require.NoError(t, err)
 	assert.JSONEq(t, `{"running":true,"elapsed_ms":1500,"output":["a"],"failed":["b"]}`, string(raw))
 }

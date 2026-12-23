@@ -61,10 +61,7 @@ func (m *Manager) countHandoffMove(repoID string, instance *session.Instance, sw
 // handoffPolicy is the session's account_handoff policy, or the default when
 // its project's config cannot resolve.
 func (m *Manager) handoffPolicy(instance *session.Instance) config.AccountHandoffConfig {
-	root := instance.GetRepoPath()
-	if root == "" {
-		root = instance.Path
-	}
+	root := instanceConfigRoot(instance)
 	if cfg, err := config.ResolveConfigForIdentityDecisionFromGlobal(root, m.Config()); err == nil && cfg != nil {
 		return cfg.AccountHandoff
 	}

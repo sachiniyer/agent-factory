@@ -31,15 +31,9 @@ func jsonFieldPaths(t reflect.Type, depth int) []string {
 	var paths []string
 	for i := 0; i < t.NumField(); i++ {
 		f := t.Field(i)
-		if f.PkgPath != "" { // unexported
+		name, ok := jsonFieldName(f)
+		if !ok {
 			continue
-		}
-		name := strings.Split(f.Tag.Get("json"), ",")[0]
-		if name == "-" {
-			continue
-		}
-		if name == "" {
-			name = f.Name
 		}
 		paths = append(paths, name)
 
@@ -55,6 +49,22 @@ func jsonFieldPaths(t reflect.Type, depth int) []string {
 		}
 	}
 	return paths
+}
+
+// jsonFieldName is f's JSON key; ok is false for a field encoding/json skips
+// (unexported, or tagged "-").
+func jsonFieldName(f reflect.StructField) (name string, ok bool) {
+	if f.PkgPath != "" {
+		return "", false
+	}
+	name = strings.Split(f.Tag.Get("json"), ",")[0]
+	if name == "-" {
+		return "", false
+	}
+	if name == "" {
+		name = f.Name
+	}
+	return name, true
 }
 
 // isOpaqueJSONStruct reports structs that marshal as a single value despite being
@@ -81,15 +91,9 @@ func jsonFields(t reflect.Type) []string {
 	var fields []string
 	for i := 0; i < t.NumField(); i++ {
 		f := t.Field(i)
-		if f.PkgPath != "" { // unexported
+		name, ok := jsonFieldName(f)
+		if !ok {
 			continue
-		}
-		name := strings.Split(f.Tag.Get("json"), ",")[0]
-		if name == "-" {
-			continue
-		}
-		if name == "" {
-			name = f.Name
 		}
 		fields = append(fields, name)
 	}

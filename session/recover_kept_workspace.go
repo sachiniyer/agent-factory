@@ -39,7 +39,12 @@ const keptWorkFoundCap = 8
 // stash. A missing workspace prints GONE. Git takes no optional locks and runs
 // no fsmonitor, so the check changes nothing.
 func keptWorkScript(sessionDir string) string {
-	repo := shellQuote(sessionDir + "/" + sshWorkspaceSubdir)
+	return keptWorkScriptAt(sessionDir + "/" + sshWorkspaceSubdir)
+}
+
+// keptWorkScriptAt is keptWorkScript for the workspace clone at repoPath.
+func keptWorkScriptAt(repoPath string) string {
+	repo := shellQuote(repoPath)
 	return `export GIT_OPTIONAL_LOCKS=0; g() { git -c core.fsmonitor=false "$@"; }; repo=` + repo + `; ` +
 		`if [ ! -d "$repo" ]; then echo GONE; echo ` + keptWorkMarker + `; exit 0; fi; ` +
 		`wts=$(g -C "$repo" worktree list --porcelain) || { echo "UNREADABLE $repo"; echo ` + keptWorkMarker + `; exit 0; }; ` +
@@ -82,11 +87,19 @@ func (i *Instance) refuseReplacingUnsavedWork() error {
 	case *HookBackend:
 		p = be.sandbox
 	}
+	var dp *dockerProvisioner
+	if be, ok := b.(*dockerBackend); ok {
+		dp = be.provisioner
+	}
 	root := i.Path
 	if i.gitWorktree != nil && i.gitWorktree.GetRepoPath() != "" {
 		root = i.gitWorktree.GetRepoPath()
 	}
 	i.mu.RUnlock()
+	force := shellsuggest.PositionalCommand("af", []string{"sessions", "restore", "--repo", root, "--force-reap"}, i.Title)
+	if dp != nil {
+		return dp.refuseReplacingUnsavedWork(i.Title, force)
+	}
 	if p == nil || p.sessionDir == "" {
 		return nil
 	}
@@ -96,10 +109,16 @@ func (i *Instance) refuseReplacingUnsavedWork() error {
 	if reaped {
 		return nil
 	}
-	force := shellsuggest.PositionalCommand("af", []string{"sessions", "restore", "--repo", root, "--force-reap"}, i.Title)
 	// Stdout only: ssh's own warnings, a login banner or a noisy rc file
 	// write to stderr and are not answers.
 	out, err := p.Run(keptWorkCheckTimeout, keptWorkScript(p.sessionDir), nil, false)
+	return keptWorkVerdict(i.Title, out, err, force)
+}
+
+// keptWorkVerdict turns the host check's output into the replacement's
+// answer: nil to replace, ErrKeptWorkspaceUnanswered when the check did not
+// run to its end, or a refusal naming what was found.
+func keptWorkVerdict(title string, out []byte, err error, force string) error {
 	if !strings.Contains(string(out), keptWorkMarker) {
 		why := "its host did not answer"
 		if errors.Is(err, context.DeadlineExceeded) {
@@ -110,7 +129,7 @@ func (i *Instance) refuseReplacingUnsavedWork() error {
 			why += ": " + printsafety.Field(string(exitErr.Stderr))
 		}
 		return fmt.Errorf("refusing to replace the sandbox for %q: %s, and the workspace it keeps may hold unsaved work that replacing it would delete (%w). This may pass once the host answers; af retries. To discard the workspace instead: %s",
-			i.Title, why, ErrKeptWorkspaceUnanswered, force)
+			title, why, ErrKeptWorkspaceUnanswered, force)
 	}
 	var found, advice []string
 	for _, line := range strings.Split(string(out), "\n") {
@@ -132,5 +151,5 @@ func (i *Instance) refuseReplacingUnsavedWork() error {
 		return nil
 	}
 	return fmt.Errorf("refusing to replace the sandbox for %q: its host still holds work that is not on origin (%s), and replacing it would delete that work. On the host: %s, then restore again. To discard it instead: %s",
-		i.Title, strings.Join(found, "; "), strings.Join(advice, "; "), force)
+		title, strings.Join(found, "; "), strings.Join(advice, "; "), force)
 }
