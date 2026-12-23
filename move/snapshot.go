@@ -73,24 +73,23 @@ func (s *Snapshot) Cleanup() {
 	}
 }
 
-// Overlay makes worktree — a checkout of the snapshot's branch at Head —
-// hold the snapshot's working tree, nothing staged: OverlayCommand in Go, for a
-// destination on this machine.
-func (s *Snapshot) Overlay(ctx context.Context, worktree string) error {
-	if !s.Dirty {
-		return nil
+// VerifyLocal makes worktree — a checkout of the snapshot's branch at Head, on
+// this machine — hold the snapshot's working tree with nothing staged, and
+// proves it: OverlayCommand and VerifyCommand in Go. It returns the tree.
+func (s *Snapshot) VerifyLocal(ctx context.Context, worktree string) (string, error) {
+	if s.Dirty {
+		if _, err := git(ctx, worktree, nil, "read-tree", "-u", "--reset", s.Commit); err != nil {
+			return "", err
+		}
+		if _, err := git(ctx, worktree, nil, "reset", "-q"); err != nil {
+			return "", err
+		}
 	}
-	if _, err := git(ctx, worktree, nil, "read-tree", "-u", "--reset", s.Commit); err != nil {
-		return err
+	tree, err := workingTree(ctx, worktree)
+	if err != nil {
+		return "", err
 	}
-	_, err := git(ctx, worktree, nil, "reset", "-q")
-	return err
-}
-
-// WorkingTree is the tree worktree's working tree hashes to, as the snapshot
-// computes it: VerifyCommand in Go, for a destination on this machine.
-func WorkingTree(ctx context.Context, worktree string) (string, error) {
-	return workingTree(ctx, worktree)
+	return tree, s.CheckTree(tree)
 }
 
 // OverlayCommand is the shell snippet that, run inside the seeded sandbox

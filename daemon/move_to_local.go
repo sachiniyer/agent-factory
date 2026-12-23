@@ -28,11 +28,12 @@ func newToLocalSteps(m *Manager, repoID, key string, source *session.Instance, b
 	st := &toLocalSteps{hookMoveSteps: &hookMoveSteps{m: m, repoID: repoID, key: key, source: source, brief: brief},
 		admitted: admitted, discardIgnored: discard}
 	data := source.ToInstanceData()
-	st.rec = &session.MoveRecord{Phase: move.PhaseStopping, StartedAt: time.Now(), Program: data.Program,
+	st.rec = &session.MoveRecord{StartedAt: time.Now(), Program: data.Program,
 		Source:      session.MoveEndpoint{BackendType: data.BackendType, RuntimeCleanup: data.RuntimeCleanupForMove()},
 		Destination: session.MoveEndpoint{BackendType: "local"}}
+	st.rec.SetPhase(move.PhaseStopping)
 	st.becomeDest = st.becomeLocal
-	st.relaunchSrc = source.RelaunchRemoteAfterMove
+	st.relaunchSrc = source.RelaunchInPlace
 	return st
 }
 
@@ -108,12 +109,12 @@ func (st *toLocalSteps) VerifyDestination(context.Context, move.Session, move.Ho
 // becomeLocal makes the row the local session's, in the local shape, before its
 // agent starts.
 func (st *toLocalSteps) becomeLocal() error {
-	st.rec.Phase = move.PhaseStarting
+	st.rec.SetPhase(move.PhaseStarting)
 	// The local agent's tmux name is on disk before the agent can exist, so a
 	// rollback — after a restart too — can stop it before relaunching the
 	// sandbox's (session.MoveRecord.ReapDestination).
 	src := st.source.ToInstanceData()
-	st.rec.Destination.TmuxName = session.MoveLocalData(src, *st.rec.Destination.Worktree, nil).TmuxName
+	st.rec.Destination.TmuxName = session.LocalTmuxName(src.Title, src.Program)
 	data := session.MoveLocalData(src, *st.rec.Destination.Worktree, st.rec)
 	dest, err := fromInstanceDataForRefresh(data, loadRestoreContext(st.repoID, nil))
 	if err != nil {

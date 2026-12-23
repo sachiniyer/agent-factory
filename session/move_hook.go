@@ -319,7 +319,7 @@ func (i *Instance) MoveOwnsDestination() bool {
 	defer i.mu.RUnlock()
 	// Only a sandbox destination: in a move back to local the sandbox is the
 	// source, which a restart reattaches and the rollback relaunches.
-	return i.move != nil && i.move.Phase != move.PhaseCommitted && i.move.Destination.BackendType != "local"
+	return i.move != nil && i.move.Phase.Base() != move.PhaseCommitted && i.move.Destination.BackendType != "local"
 }
 
 // errMoveOwnsDestination is the refusal of every path that would wake or bind

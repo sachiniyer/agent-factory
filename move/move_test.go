@@ -539,3 +539,35 @@ func TestSnapshotRefusesDirtySubmodule(t *testing.T) {
 	_, err := TakeSnapshot(context.Background(), dir, "feat", "s", t.TempDir())
 	require.ErrorContains(t, err, "submodule")
 }
+
+// recoverV1_0_388 is v1.0.388's Recover, copied as it shipped: the build a
+// downgrade lands on. It must not be updated with this package.
+func recoverV1_0_388(p string) Action {
+	switch p {
+	case "":
+		return ActionNone
+	case "stopping":
+		return ActionResumeSource
+	case "provisioning", "starting":
+		return ActionReapThenResume
+	case "committed":
+		return ActionRelease
+	default:
+		return ActionHold
+	}
+}
+
+// #8656 (independent review of 23dda529, P2): a move back to local records its
+// steps under names v1.0.388 does not know, so a downgrade holds the record —
+// that build would otherwise leave the local agent running and drop the
+// sandbox's cleanup identity — while this build recovers each step as its own.
+func TestMoveBackPhasesHoldOnAnOlderAF(t *testing.T) {
+	for _, p := range []Phase{PhaseStopping, PhaseProvisioning, PhaseStarting, PhaseCommitted} {
+		back := p.Back()
+		require.Equal(t, ActionHold, recoverV1_0_388(string(back)), "v1.0.388 must hold %q", back)
+		require.Equal(t, Recover(p), Recover(back), "this build recovers %q as %q", back, p)
+		require.Equal(t, p, back.Base())
+		require.Equal(t, back, back.Back())
+	}
+	require.Equal(t, ActionHold, Recover("back-unknown"))
+}

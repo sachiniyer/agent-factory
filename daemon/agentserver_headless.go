@@ -529,6 +529,7 @@ func (hs *headlessServer) newMux() *http.ServeMux {
 	mux.HandleFunc("/v1/agent/kill", rpcHandler(hs.Kill))
 	mux.HandleFunc("/v1/agent/workspace-facts", rpcHandler(hs.WorkspaceFacts))
 	mux.HandleFunc("/v1/agent/move-snapshot", rpcHandlerCtx(hs.MoveSnapshot))
+	mux.HandleFunc("/v1/agent/move-stop", rpcHandler(hs.MoveStop))
 	mux.HandleFunc("GET /v1/agent/move-bundle", hs.moveSnaps.ServeBundle)
 	mux.HandleFunc("/v1/agent/stop", rpcHandler(hs.StopPreserving))
 	// W7.1: stop the agent and start it again in this workspace, resuming the
@@ -590,7 +591,7 @@ var agentServerWireFeatures = []string{
 	// "relaunch": POST /v1/agent/relaunch — stop the agent and start it again
 	// in this workspace with the provider's resume (#5571 W7.1).
 	session.RelaunchFeature,
-	// "move-snapshot": POST /v1/agent/move-snapshot, GET /v1/agent/move-bundle
+	// "move-snapshot": POST /v1/agent/move-stop and /v1/agent/move-snapshot, GET /v1/agent/move-bundle
 	// and include_ignored on /v1/agent/workspace-facts — the sandbox side of a
 	// move back to local (#8656).
 	session.MoveSnapshotFeature,

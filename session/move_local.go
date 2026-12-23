@@ -75,6 +75,17 @@ func ApplyLocalMoveBranch(repo string, b *MoveBranchTip) error {
 	if _, err := move.Git(repo, "update-ref", "refs/heads/"+b.Name, b.Set, b.Before); err != nil {
 		return fmt.Errorf("setting the local branch %s: %w", b.Name, err)
 	}
+	// Checked again now that it moved: a worktree that checked the branch out
+	// since the plan would have its checkout moved under it.
+	if wt, err := worktreeWithBranch(repo, "refs/heads/"+b.Name); err != nil || wt != "" {
+		if uerr := undoBranchTip(repo, b); uerr != nil {
+			return fmt.Errorf("the branch %s was checked out elsewhere while the move set it, and putting it back failed: %w", b.Name, uerr)
+		}
+		if err != nil {
+			return err
+		}
+		return fmt.Errorf("the branch %s was checked out in the worktree %s while the move set it; it was put back, and the move refused", b.Name, wt)
+	}
 	return nil
 }
 
@@ -103,9 +114,30 @@ func RestoreLocalMoveBranch(repo string, b *MoveBranchTip) error {
 		return nil
 	}
 	ref := "refs/heads/" + b.Name
-	if cur, _ := move.Git(repo, "rev-parse", "--verify", "--quiet", ref+"^{commit}"); cur != b.Set {
+	cur, err := branchTip(repo, ref)
+	if err != nil {
+		return err // unknown is not "moved since": hold
+	}
+	if cur != b.Set {
 		return nil
 	}
+	return undoBranchTip(repo, b)
+}
+
+// branchTip is ref's commit, or "" when it does not exist; an error is a git
+// failure, never read as absence.
+func branchTip(repo, ref string) (string, error) {
+	out, err := move.Git(repo, "for-each-ref", "--format=%(objectname)", ref)
+	if err != nil {
+		return "", fmt.Errorf("reading %s: %w", ref, err)
+	}
+	return out, nil
+}
+
+// undoBranchTip puts b's branch back from b.Set: deleted when the move created
+// it, at b.Before otherwise.
+func undoBranchTip(repo string, b *MoveBranchTip) error {
+	ref := "refs/heads/" + b.Name
 	if b.Before == "" {
 		_, err := move.Git(repo, "update-ref", "-d", ref, b.Set)
 		return err
@@ -135,15 +167,12 @@ func (i *Instance) LocalMoveWorktree(branch string) (*git.GitWorktree, GitWorktr
 func SetupLocalMoveWorktree(gw *git.GitWorktree, snap *move.Snapshot) (string, error) {
 	var tree string
 	gw.SetBeforeHooks(func(wt string) error {
-		ctx := context.Background()
-		if err := snap.Overlay(ctx, wt); err != nil {
+		var err error
+		tree, err = snap.VerifyLocal(context.Background(), wt)
+		if err != nil {
 			return fmt.Errorf("laying the sandbox's work over the local worktree: %w", err)
 		}
-		var err error
-		if tree, err = move.WorkingTree(ctx, wt); err != nil {
-			return err
-		}
-		return snap.CheckTree(tree)
+		return nil
 	})
 	err := gw.Setup()
 	return tree, err
@@ -159,7 +188,11 @@ func (r *MoveRecord) ReapDestination(ctx context.Context, title string) error {
 	// The local agent goes first, and only a confirmed exit lets the rollback
 	// go on: the sandbox's agent is relaunched next, and two must never run.
 	if name := r.Destination.TmuxName; name != "" {
-		if err := stopMoveLocalAgent(title, name, r.Program); err != nil {
+		wt := ""
+		if r.Destination.Worktree != nil {
+			wt = r.Destination.Worktree.WorktreePath
+		}
+		if err := stopMoveLocalAgent(title, name, r.Program, wt); err != nil {
 			return fmt.Errorf("the local agent the move started could not be confirmed stopped: %w", err)
 		}
 	}
@@ -213,22 +246,44 @@ func samePath(a, b string) bool {
 // stopMoveLocalAgent stops the local agent a move back started, by the tmux
 // name the record holds, so it works after a restart too; a session that is
 // gone needs no stop. A var for tests.
-var stopMoveLocalAgent = func(title, tmuxName, program string) error {
+var stopMoveLocalAgent = func(title, tmuxName, program, worktree string) error {
 	ts := restoreTmuxSession(tmuxName, program)
 	if !ts.ExistsOrUnknown() {
 		return nil
 	}
+	// The name is the title's, which another repository's session can share:
+	// only a pane in the move's own worktree is the move's agent.
+	cwd, err := ts.PaneCurrentPath()
+	if err != nil {
+		return err
+	}
+	if !within(cwd, worktree) {
+		return fmt.Errorf("the tmux session %s is not in the move's worktree (its pane is in %s), so it was left running", tmuxName, cwd)
+	}
 	return confirmAgentStopped(title, ts, true)
+}
+
+// within reports whether p is dir or below it, through symlinks.
+func within(p, dir string) bool {
+	if rp, err := filepath.EvalSymlinks(p); err == nil {
+		p = rp
+	}
+	if rd, err := filepath.EvalSymlinks(dir); err == nil {
+		dir = rd
+	}
+	rel, err := filepath.Rel(dir, p)
+	return err == nil && rel != ".." && !strings.HasPrefix(rel, "../")
 }
 
 // SetMoveLocalAgentStopForTest replaces how a rollback stops the local agent.
 func SetMoveLocalAgentStopForTest(fn func(title, tmuxName string) error) func() {
 	prev := stopMoveLocalAgent
-	stopMoveLocalAgent = func(title, name, _ string) error { return fn(title, name) }
+	stopMoveLocalAgent = func(title, name, _, _ string) error { return fn(title, name) }
 	return func() { stopMoveLocalAgent = prev }
 }
 
-// LocalTmuxName is the tmux session a local session titled title gets.
+// LocalTmuxName is the tmux session a local session titled title gets; the
+// name follows the title alone.
 func LocalTmuxName(title, program string) string {
 	return tmux.NewTmuxSession(title, program).SanitizedName()
 }
@@ -244,30 +299,10 @@ func MoveLocalData(src InstanceData, w GitWorktreeData, rec *MoveRecord) Instanc
 	d.RuntimeCleanup = nil
 	d.AgentConversation = nil
 	d.RuntimeProgram, d.RuntimePID, d.RuntimeStartID = "", 0, 0
-	d.TmuxName = LocalTmuxName(src.Title, d.Program)
+	d.TmuxName = LocalTmuxName(src.Title, src.Program)
 	d.Tabs = moveTabs(src.Tabs, d.TmuxName, nil)
 	d.Move = cloneMoveRecord(rec)
 	return d
-}
-
-// StopRemoteAgentForMove stops a sandbox session's agent and keeps its
-// workspace (the W8.5 stop), returning once the agent-server confirmed it.
-func (i *Instance) StopRemoteAgentForMove() error {
-	stopper, ok := i.AgentServer().(WorkspaceStopper)
-	if !ok {
-		return fmt.Errorf("session %q has no sandbox agent-server to stop", i.Title)
-	}
-	return stopper.StopPreservingWorkspace()
-}
-
-// RelaunchRemoteAfterMove relaunches the sandbox agent a move stopped, in its
-// kept workspace (W7.1), on a fresh agent-server handle: the stop closed this
-// side's data plane, and the relaunched session must stream again.
-func (i *Instance) RelaunchRemoteAfterMove() error {
-	i.mu.Lock()
-	i.agentSrv = nil
-	i.mu.Unlock()
-	return i.RelaunchInPlace()
 }
 
 // RuntimeCleanupForMove is the row's off-box cleanup identity, as a move back to

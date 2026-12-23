@@ -65,7 +65,7 @@ func TestCheckMovableRefusesWithoutWriting(t *testing.T) {
 }
 
 // #8656 (hook → local): on this machine the destination is overlaid and
-// verified in Go — Overlay and WorkingTree — and lands on exactly the
+// verified in Go — VerifyLocal — and lands on exactly the
 // snapshot's tree, as the shell forms do in a sandbox.
 func TestOverlayInGoArrivesAtTheSnapshotTree(t *testing.T) {
 	dir := repoWithWork(t)
@@ -73,9 +73,8 @@ func TestOverlayInGoArrivesAtTheSnapshotTree(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(snap.Cleanup)
 	dst, _ := destinationOf(t, snap)
-	require.NoError(t, snap.Overlay(context.Background(), dst))
-	got, err := WorkingTree(context.Background(), dst)
+	got, err := snap.VerifyLocal(context.Background(), dst)
 	require.NoError(t, err)
-	require.NoError(t, snap.CheckTree(got))
+	require.Equal(t, snap.Tree, got)
 	require.Empty(t, run(t, dst, "diff", "--cached", "--name-only"), "nothing arrives staged")
 }

@@ -278,3 +278,33 @@ func TestRemoteMoveRecheckIsMetadataOnly(t *testing.T) {
 	_, err = rc.moveSnapshotCall("feat", true)
 	require.ErrorContains(t, err, "a bundle on a metadata-only answer")
 }
+
+// #8656: the move's stop is its own route, behind the move-snapshot token: an
+// older agent-server — whose only stop is the archive's, which exits — is
+// refused before anything is stopped.
+func TestStopRemoteAgentForMove(t *testing.T) {
+	for _, tc := range []struct {
+		features []string
+		wantErr  error
+		stops    int
+	}{{[]string{MoveSnapshotFeature}, nil, 1}, {nil, ErrMoveSnapshotUnsupported, 0}} {
+		stops := 0
+		mux := http.NewServeMux()
+		mux.HandleFunc("/v1/health", func(w http.ResponseWriter, _ *http.Request) {
+			writeEnvelope(w, agentHealthResp{OK: true, Features: tc.features})
+		})
+		mux.HandleFunc("/v1/agent/move-stop", func(w http.ResponseWriter, _ *http.Request) { stops++; writeEnvelope(w, map[string]bool{"ok": true}) })
+		srv := httptest.NewServer(mux)
+		inst, err := NewInstance(InstanceOptions{Title: "t", Path: t.TempDir(), Program: "claude",
+			RemoteAgentServer: &AgentServerEndpoint{URL: srv.URL, Token: "tok"}})
+		require.NoError(t, err)
+		err = inst.StopRemoteAgentForMove()
+		srv.Close()
+		if tc.wantErr != nil {
+			require.ErrorIs(t, err, tc.wantErr)
+		} else {
+			require.NoError(t, err)
+		}
+		require.Equal(t, tc.stops, stops)
+	}
+}

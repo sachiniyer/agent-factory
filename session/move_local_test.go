@@ -234,3 +234,27 @@ func TestReapDestinationHoldsWhenWorktreesCannotBeListed(t *testing.T) {
 		Worktree: &GitWorktreeData{RepoPath: missing, WorktreePath: filepath.Join(missing, "wt"), BranchName: "feat"}}}
 	require.ErrorContains(t, rec.ReapDestination(context.Background(), "back"), "listing the repository's worktrees")
 }
+
+// #8656 (independent review of 23dda529): a branch checked out between the plan
+// and the update is put back and the move refused; a branch that cannot be read
+// holds the rollback rather than read as "moved since"; and the local agent is
+// stopped only when its pane is in the move's worktree.
+func TestLocalMoveBranchRechecksAfterTheUpdate(t *testing.T) {
+	local, snap := moveBackFixture(t)
+	before := gitIn(t, local, "rev-parse", "feat")
+	tip, err := PrepareLocalMoveBranch(local, "id1", snap)
+	require.NoError(t, err)
+	gitIn(t, local, "worktree", "add", "-q", filepath.Join(t.TempDir(), "late"), "feat") // checked out since the plan
+	require.ErrorContains(t, ApplyLocalMoveBranch(local, tip), "was put back")
+	require.Equal(t, before, gitIn(t, local, "rev-parse", "feat"))
+
+	require.Error(t, RestoreLocalMoveBranch(filepath.Join(t.TempDir(), "no-repo"), tip), "an unreadable branch holds")
+}
+
+func TestWithin(t *testing.T) {
+	dir := t.TempDir()
+	require.True(t, within(dir, dir))
+	require.True(t, within(filepath.Join(dir, "sub"), dir))
+	require.False(t, within(filepath.Dir(dir), dir))
+	require.False(t, within(dir+"-other", dir))
+}
