@@ -26,20 +26,23 @@ import (
 // answer.
 
 // lookupWedge blocks every lookup of a path match accepts until the test
-// ends, and bounds af's probes at 50ms.
+// ends. The blocked lookup decides the timeout, not the runner's speed: it
+// moves the test's manual flight clock past af's probe bound before it holds
+// (wedgeFlightClock), so its flight times out by declaration, while every
+// lookup that answers is never raced against a clock at all.
 func lookupWedge(t *testing.T, match func(string) bool) func(string) {
 	t.Helper()
 	release := make(chan struct{})
-	restoreTimeout := fsprobe.SetProbeTimeoutForTest(50 * time.Millisecond)
+	clock := wedgeFlightClock(t)
 	t.Cleanup(func() {
 		close(release)
 		// Let any flight still blocked in a seam finish before the real
 		// lookups come back.
 		time.Sleep(50 * time.Millisecond)
-		restoreTimeout()
 	})
 	return func(path string) {
 		if match(path) {
+			clock.Advance(wedgeHeldOut)
 			<-release
 		}
 	}
@@ -458,9 +461,10 @@ func TestCodexPromptReceiptNeverConfirmsFromAPoolWithAMemberItCouldNotTrack(t *t
 	// A's stat does not answer while the pool is tracked, and answers again
 	// once its stuck flight has returned, so every later read answers.
 	release := make(chan struct{})
-	restoreTimeout := fsprobe.SetProbeTimeoutForTest(50 * time.Millisecond)
+	clock := wedgeFlightClock(t)
 	restoreStat := fsprobe.SetStatPathForTest(func(p string) (os.FileInfo, error) {
 		if p == a {
+			clock.Advance(wedgeHeldOut)
 			<-release
 		}
 		return os.Stat(p)
@@ -470,7 +474,6 @@ func TestCodexPromptReceiptNeverConfirmsFromAPoolWithAMemberItCouldNotTrack(t *t
 	close(release)
 	time.Sleep(50 * time.Millisecond)
 	restoreStat()
-	restoreTimeout()
 	var tracked []string
 	for _, member := range pool.receiptPaths {
 		tracked = append(tracked, member.path)
@@ -519,15 +522,17 @@ func TestCodexPromptReceiptPollStopsAtTheFirstScanThatDoesNotAnswer(t *testing.T
 }
 
 // releasableLookupStall installs a seam stand-in, through install, that blocks
-// every lookup match accepts until release, and bounds af's probes at 50ms.
-// release lets the stuck flights return and waits for them to unpublish, so
-// every later lookup answers.
+// every lookup match accepts until release, spending af's probe bound on the
+// test's manual flight clock first (lookupWedge). release lets the stuck
+// flights return and waits for them to unpublish, so every later lookup
+// answers.
 func releasableLookupStall(t *testing.T, install func(wait func(string)) (restore func()), match func(string) bool) (release func()) {
 	t.Helper()
 	gate := make(chan struct{})
-	restoreTimeout := fsprobe.SetProbeTimeoutForTest(50 * time.Millisecond)
+	clock := wedgeFlightClock(t)
 	restoreSeam := install(func(p string) {
 		if match(p) {
+			clock.Advance(wedgeHeldOut)
 			<-gate
 		}
 	})
@@ -537,7 +542,6 @@ func releasableLookupStall(t *testing.T, install func(wait func(string)) (restor
 			close(gate)
 			time.Sleep(50 * time.Millisecond)
 			restoreSeam()
-			restoreTimeout()
 		})
 	}
 	t.Cleanup(release)
