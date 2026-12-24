@@ -46,6 +46,11 @@ import (
 // "needs you". The epic's 30 minutes (#8235, Waking).
 var taskMailAttentionAfter = 30 * time.Minute
 
+// taskMailHeldLogAfter is how long a nudge may stay held before the pump logs
+// why (#8821). Short holds are routine — a busy agent finishes its turn — and
+// logging them would be a line per poll; a hold this long is worth a line.
+var taskMailHeldLogAfter = 5 * time.Minute
+
 // mailPumpComposerEmpty proves the recipient's composer is empty through a
 // non-consuming preview. A var so tests can stand in for a pane.
 var mailPumpComposerEmpty = reportComposerProvableEmpty
@@ -156,12 +161,14 @@ func (m *Manager) pumpTaskMailUntil(stop <-chan struct{}) {
 	}
 	m.mu.Unlock()
 	boxes := map[string]*mailBox{}
+	visited := make(map[string]bool, len(targets))
 	for _, tg := range targets {
 		select {
 		case <-stop: // nil in the synchronous form: never ready
 			return
 		default:
 		}
+		visited[daemonInstanceKey(tg.repoID, tg.inst.Title)] = true
 		box, seen := boxes[tg.repoID]
 		if !seen {
 			box = m.existingMailBox(tg.repoID)
@@ -172,6 +179,7 @@ func (m *Manager) pumpTaskMailUntil(stop <-chan struct{}) {
 		}
 		m.pumpSessionMail(tg.repoID, box, tg.inst)
 	}
+	m.pruneTaskMailHolds(visited)
 }
 
 // existingMailBox returns the project's mailbox only when one exists — open
@@ -218,10 +226,14 @@ func (m *Manager) pumpSessionMail(repoID string, box *mailBox, inst *session.Ins
 			pending = append(pending, msg)
 		}
 	}
+	held := ""
 	if len(pending) > 0 {
 		if inst.IsPaused() || inst.PauseTransitioning() {
+			held = taskMailHeldPaused
 			m.wakePausedForTaskMail(repoID, inst, pending[len(pending)-1].ID)
-		} else if m.nudgeTaskMail(repoID, box, inst, len(all), pending) {
+		} else if marked, why := m.nudgeTaskMail(repoID, box, inst, len(all), pending); !marked {
+			held = why
+		} else {
 			// Re-read after a nudge: the snapshot above predates the
 			// NudgedAt marks just written, and judging the batch on its
 			// arrival time would flag a session the moment it came back
@@ -234,31 +246,47 @@ func (m *Manager) pumpSessionMail(repoID string, box *mailBox, inst *session.Ins
 			}
 		}
 	}
-	m.flagTaskMail(repoID, box, inst, taskMail)
+	m.noteTaskMailHold(repoID, inst, held)
+	m.flagTaskMail(repoID, box, inst, taskMail, held)
 	m.settleTaskMailAttention(repoID, box, inst)
 }
+
+// The reasons a nudge is held, in the plain words the log and the needs-you
+// text both use: each reads after "not nudged because".
+const (
+	taskMailHeldNoRuntime = "the session is not running"
+	taskMailHeldPaused    = "its sandbox is idle-paused"
+	taskMailHeldLimit     = "it is at a usage limit"
+	taskMailHeldBusy      = "the agent is busy"
+	taskMailHeldTerminal  = "a terminal is attached to it or typing into it"
+	taskMailHeldAttention = "it is waiting on another needs-you request"
+	taskMailHeldComposer  = "its input box holds text (a draft, or something af cannot read)"
+)
 
 // taskMailNudgeHeld names the first condition that forbids typing into the
 // recipient right now, or "" when every condition holds. It runs once as a
 // cheap pre-check and again as the send guard, under the op lock.
 func (m *Manager) taskMailNudgeHeld(repoID string, inst *session.Instance) string {
 	if !inst.Started() {
-		return "no runtime"
+		return taskMailHeldNoRuntime
 	}
 	// A paused sandbox has no pane to read: the preview would fail against
 	// it on every poll. wakePausedForTaskMail owns that case.
 	if inst.IsPaused() || inst.PauseTransitioning() {
-		return "its sandbox is idle-paused"
+		return taskMailHeldPaused
 	}
 	view := inst.LifecycleView()
 	if view.Liveness == session.LiveLimitReached {
-		return "at a usage limit"
+		return taskMailHeldLimit
 	}
 	if view.Activity() != session.ActivityIdle {
-		return "not idle"
+		return taskMailHeldBusy
 	}
+	// The pause lease: a full-screen TUI attach, a TUI pane in interactive
+	// mode, or a web terminal with a half-typed line. Each lapses within
+	// statusPollLease once its client stops renewing it.
 	if m.isPollPaused(repoID, inst.Title, inst.ID) {
-		return "a TUI is attached or focused"
+		return taskMailHeldTerminal
 	}
 	// An open af ask question does not hold the nudge: it is non-blocking by
 	// design, so the agent keeps working — and goes idle — while it waits,
@@ -267,10 +295,10 @@ func (m *Manager) taskMailNudgeHeld(repoID string, inst *session.Instance) strin
 	// hold or the agent's own request is a session waiting on the user in its
 	// pane: typing there would answer it, so those still hold.
 	if a := inst.Attention(); a != nil && a.Origin != session.AttentionOriginTaskMail && a.QuestionID() == "" {
-		return "it is waiting on another attention request"
+		return taskMailHeldAttention
 	}
 	if !mailPumpComposerEmpty(inst) {
-		return "its composer is not provably empty"
+		return taskMailHeldComposer
 	}
 	return ""
 }
@@ -313,15 +341,16 @@ func (m *Manager) wakePausedForTaskMail(repoID string, inst *session.Instance, n
 }
 
 // nudgeTaskMail types the wake line when every condition holds, then marks
-// the pending mail nudged, and reports whether it marked any. total is all of
-// the recipient's unhandled mail — what `af mail check` will return — so the
-// line's count is honest.
-func (m *Manager) nudgeTaskMail(repoID string, box *mailBox, inst *session.Instance, total int, pending []mail.Message) bool {
-	if m.taskMailNudgeHeld(repoID, inst) != "" {
-		return false
+// the pending mail nudged, and reports whether it marked any — or, when a
+// condition held it, which one. total is all of the recipient's unhandled
+// mail — what `af mail check` will return — so the line's count is honest.
+func (m *Manager) nudgeTaskMail(repoID string, box *mailBox, inst *session.Instance, total int, pending []mail.Message) (marked bool, held string) {
+	if why := m.taskMailNudgeHeld(repoID, inst); why != "" {
+		return false, why
 	}
 	guard := func(cur *session.Instance, rid string) error {
 		if why := m.taskMailNudgeHeld(rid, cur); why != "" {
+			held = why
 			return fmt.Errorf("%w: %s", errMailPumpHeld, why)
 		}
 		return nil
@@ -332,9 +361,9 @@ func (m *Manager) nudgeTaskMail(repoID string, box *mailBox, inst *session.Insta
 	}, guard)
 	switch {
 	case err != nil && (errors.Is(err, errNotAttempted) || isNotAttemptedErr(err)):
-		return false // nothing was typed: a later poll tries again
+		return false, held // nothing was typed: a later poll tries again
 	case err == nil && status == session.PromptNotDelivered:
-		return false // proven not to have arrived: safe to try again
+		return false, "" // proven not to have arrived: safe to try again
 	}
 	if err != nil {
 		// Ambiguous: the line may have landed. Mark it nudged anyway — a
@@ -349,7 +378,7 @@ func (m *Manager) nudgeTaskMail(repoID string, box *mailBox, inst *session.Insta
 			log.WarningLog.Printf("mail pump: cannot record the nudge for %s to %q: %v", msg.ID, inst.Title, merr)
 		}
 	}
-	return true
+	return true, ""
 }
 
 // taskMailOverdue reports whether a message has waited past the attention
@@ -367,7 +396,10 @@ func taskMailOverdue(msg mail.Message, recipient string, now time.Time) bool {
 // window, once per batch: the messages it covers are marked flagged, so a
 // dismissed request or a restart never raises them again, while later mail
 // that goes overdue is a new batch.
-func (m *Manager) flagTaskMail(repoID string, box *mailBox, inst *session.Instance, taskMail []mail.Message) {
+//
+// held is why this pass could not nudge the recipient's un-nudged mail, ""
+// when nothing held it; the needs-you text names it.
+func (m *Manager) flagTaskMail(repoID string, box *mailBox, inst *session.Instance, taskMail []mail.Message, held string) {
 	title := inst.Title
 	now := nowFunc()
 	var overdue []mail.Message
@@ -408,7 +440,7 @@ func (m *Manager) flagTaskMail(repoID string, box *mailBox, inst *session.Instan
 		// settle hands the flag over itself (settleAskAttention).
 		return
 	}
-	reason := taskMailAttentionReason(len(taskMail))
+	reason := taskMailAttentionReason(len(taskMail), held)
 	undo, err := inst.SetOwnedAttention(reason, session.AttentionOriginTaskMail, now)
 	if err != nil {
 		return // not live: lost, dead, archived, or at a usage limit
@@ -416,7 +448,11 @@ func (m *Manager) flagTaskMail(repoID string, box *mailBox, inst *session.Instan
 	if !m.persistAttention(repoID, inst, undo, "raise") {
 		return
 	}
-	log.InfoLog.Printf("mail pump: %q has %d af message(s) from tasks unread past %s; raised needs-you", title, len(overdue), taskMailAttentionAfter)
+	if held != "" {
+		log.InfoLog.Printf("mail pump: %q has %d af message(s) from tasks unread past %s, not nudged because %s; raised needs-you", title, len(overdue), taskMailAttentionAfter, held)
+	} else {
+		log.InfoLog.Printf("mail pump: %q has %d af message(s) from tasks unread past %s; raised needs-you", title, len(overdue), taskMailAttentionAfter)
+	}
 	for _, msg := range overdue {
 		if merr := box.store.MarkFlagged(msg.ID, title); merr != nil && !errors.Is(merr, mail.ErrDurabilityUnconfirmed) {
 			log.WarningLog.Printf("mail pump: cannot record the flag for %s to %q: %v", msg.ID, title, merr)
@@ -442,8 +478,9 @@ func (m *Manager) noteMailFlagDisplaced(sessionID string, displaced bool) bool {
 }
 
 // flaggedTaskMailReason reports whether recipient still has unhandled task
-// mail the pump flagged, with the reason its needs-you request carries.
-func flaggedTaskMailReason(box *mailBox, recipient string) (string, bool) {
+// mail the pump flagged, with the reason its needs-you request carries; held
+// is why its nudge is held, "" when nothing holds it.
+func flaggedTaskMailReason(box *mailBox, recipient, held string) (string, bool) {
 	taskMail, flagged := 0, false
 	for _, msg := range box.store.Unhandled(recipient, mail.UnhandledFilter{}) {
 		if !isTaskMail(msg) {
@@ -454,11 +491,15 @@ func flaggedTaskMailReason(box *mailBox, recipient string) (string, bool) {
 			flagged = true
 		}
 	}
-	return taskMailAttentionReason(taskMail), flagged
+	return taskMailAttentionReason(taskMail, held), flagged
 }
 
-// taskMailAttentionReason is the needs-you text for n unread task messages.
-func taskMailAttentionReason(n int) string {
+// taskMailAttentionReason is the needs-you text for n unread task messages,
+// naming why the nudge is held when it is, so the user knows what to clear.
+func taskMailAttentionReason(n int, held string) string {
+	if held != "" {
+		return fmt.Sprintf("%d af message(s) from tasks unread for %s, not nudged because %s — run af mail check", n, taskMailAttentionAfter, held)
+	}
 	return fmt.Sprintf("%d af message(s) from tasks unread for %s — run af mail check", n, taskMailAttentionAfter)
 }
 
@@ -489,5 +530,84 @@ func (m *Manager) settleTaskMailAttention(repoID string, box *mailBox, inst *ses
 	}
 	if undo, cleared := inst.ClearAttention(existing.SetAt); cleared {
 		m.persistAttention(repoID, inst, undo, "clear")
+	}
+}
+
+// taskMailHold is one session's current nudge hold (#8821): why the nudge is
+// held, since when, and the reason last logged.
+type taskMailHold struct {
+	inst   *session.Instance
+	reason string
+	since  time.Time
+	logged string
+}
+
+// noteTaskMailHold records why this pass held inst's nudge — held "" ends the
+// hold. It logs once the hold has lasted taskMailHeldLogAfter, again whenever
+// the reason changes after that, and once more when a logged hold ends, so a
+// session held all afternoon costs a few lines, never one per poll. It only
+// touches a small map: the tick stays cheap.
+func (m *Manager) noteTaskMailHold(repoID string, inst *session.Instance, held string) {
+	key := daemonInstanceKey(repoID, inst.Title)
+	now := nowFunc()
+	m.mu.Lock()
+	h := m.mailPumpHeld[key]
+	if h != nil && h.inst != inst {
+		h = nil // a same-title successor starts its own hold
+	}
+	if held == "" {
+		delete(m.mailPumpHeld, key)
+		m.mu.Unlock()
+		if h != nil && h.logged != "" {
+			log.InfoLog.Printf("mail pump: nudge to %q no longer held, after %s (last held because %s)",
+				inst.Title, now.Sub(h.since).Round(time.Second), h.reason)
+		}
+		return
+	}
+	if h == nil {
+		h = &taskMailHold{inst: inst, since: now}
+		if m.mailPumpHeld == nil {
+			m.mailPumpHeld = map[string]*taskMailHold{}
+		}
+		m.mailPumpHeld[key] = h
+	}
+	h.reason = held
+	heldFor := now.Sub(h.since)
+	if heldFor < taskMailHeldLogAfter || h.logged == held {
+		m.mu.Unlock()
+		return
+	}
+	first := h.logged == ""
+	h.logged = held
+	m.mu.Unlock()
+	if first {
+		log.InfoLog.Printf("mail pump: nudge to %q about af mail from tasks held for %s, because %s",
+			inst.Title, heldFor.Round(time.Second), held)
+	} else {
+		log.InfoLog.Printf("mail pump: nudge to %q still held after %s, now because %s",
+			inst.Title, heldFor.Round(time.Second), held)
+	}
+}
+
+// taskMailHeldReason is why inst's nudge is held right now, "" when nothing
+// holds it.
+func (m *Manager) taskMailHeldReason(repoID string, inst *session.Instance) string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if h := m.mailPumpHeld[daemonInstanceKey(repoID, inst.Title)]; h != nil && h.inst == inst {
+		return h.reason
+	}
+	return ""
+}
+
+// pruneTaskMailHolds drops the holds of sessions a full pass did not visit —
+// deleted or renamed — so the map never outgrows the live session set.
+func (m *Manager) pruneTaskMailHolds(visited map[string]bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for key := range m.mailPumpHeld {
+		if !visited[key] {
+			delete(m.mailPumpHeld, key)
+		}
 	}
 }
