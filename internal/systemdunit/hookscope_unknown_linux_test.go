@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"runtime"
 	"strconv"
 	"strings"
 	"syscall"
@@ -134,6 +135,43 @@ func TestStopHookScopesDoesNotRefuseOverAnOrdinaryExit(t *testing.T) {
 	installSystemctlShim(t, "exit 0\n")
 	shortenLauncherSettle(t, 30*time.Second, 20*time.Millisecond)
 
+	// Catching the exit window is the fixture's job, not the product's, and it is
+	// a race against the kernel: under CPU contention the teardown can finish
+	// before this goroutine runs again, which turned master red twice (#4217).
+	// Missing it says nothing about the sweep, so a miss retries with a fresh
+	// helper, one at a time (never more than one 1 GiB process alive), and after
+	// exitWindowAttempts misses the test skips. The property is not lost when it
+	// does: TestStopHookScopesWaitsOutAnUnclassifiableProcess drives the same
+	// branch (a live process of ours whose argv reads as nothing, so the oracle
+	// returns *proctree.ArgvUnreadableError and the sweep must wait it out) with
+	// a process that stays argv-less for as long as the test wants. A refusal
+	// inside an observed window still fails at once.
+	for attempt := 1; attempt <= exitWindowAttempts; attempt++ {
+		if sweepDuringLargeExit(t, python) {
+			if attempt > 1 {
+				t.Logf("observed the exit window on attempt %d of %d", attempt, exitWindowAttempts)
+			}
+			return
+		}
+		t.Logf("attempt %d of %d: the helper left /proc before its exit window could be observed", attempt, exitWindowAttempts)
+	}
+	t.Skipf("the exit window of a 1 GiB single-threaded helper was missed %d times in a row, which says "+
+		"nothing about the product (a loaded machine can finish the teardown before this goroutine runs); "+
+		"TestStopHookScopesWaitsOutAnUnclassifiableProcess covers the same property deterministically (#4217)",
+		exitWindowAttempts)
+}
+
+// exitWindowAttempts is how many fresh helpers the large-exit test tries before
+// it gives up on catching an exit window (#4217).
+const exitWindowAttempts = 3
+
+// sweepDuringLargeExit runs one attempt: a fresh single-threaded helper holding
+// about 1 GiB is SIGKILLed, and once the sweep can see it inside its exit window
+// (still present, same start stamp, argv already gone) the sweep runs, and the
+// test fails if it refuses. It reports false, having reaped the helper, when the
+// helper left /proc before the window could be observed.
+func sweepDuringLargeExit(t *testing.T, python string) bool {
+	t.Helper()
 	helper := exec.Command(python, "-c", "import sys, time\n"+
 		"held = b'\\x01' * (1024 << 20)\n"+ // 1 GiB, written, so resident
 		"sys.stdout.write('ready\\n'); sys.stdout.flush()\n"+
@@ -146,11 +184,20 @@ func TestStopHookScopesDoesNotRefuseOverAnOrdinaryExit(t *testing.T) {
 		t.Fatal(err)
 	}
 	pid := helper.Process.Pid
-	t.Cleanup(func() {
-		// The helper this test started and recorded, and nothing else.
+	// Reaped before the next attempt starts, so attempts never hold 1 GiB each at
+	// once; the cleanup covers a t.Fatal on the way.
+	reaped := false
+	reap := func() {
+		if reaped {
+			return
+		}
+		reaped = true
+		// The helper this attempt started and recorded, and nothing else.
 		_ = helper.Process.Kill()
 		_ = helper.Wait()
-	})
+	}
+	t.Cleanup(reap)
+	defer reap()
 	ready := make(chan error, 1)
 	go func() {
 		line, readErr := bufio.NewReader(stdout).ReadString('\n')
@@ -177,14 +224,15 @@ func TestStopHookScopesDoesNotRefuseOverAnOrdinaryExit(t *testing.T) {
 	}
 	// The precondition this test is about: the sweep starts INSIDE the exit
 	// window, with the process still present and already argv-less. Without
-	// this the test could pass by racing a process that was already gone.
+	// this the test could pass by racing a process that was already gone. Polled
+	// without sleeping: the window is about 100 ms, and every wake-up delay
+	// spent asleep is window lost on a busy machine.
 	deadline := time.Now().Add(5 * time.Second)
 	for !(proctree.Argv(pid) == nil && proctree.AliveSame(process)) {
 		if time.Now().After(deadline) || !proctree.AliveSame(process) {
-			t.Fatalf("fixture: the helper left /proc before its exit window could be observed; " +
-				"it needs more resident memory to model a real exit here")
+			return false
 		}
-		time.Sleep(100 * time.Microsecond)
+		runtime.Gosched()
 	}
 
 	if err := StopHookScopes(HookScopeUnitPrefix("s7239")); err != nil {
@@ -192,6 +240,7 @@ func TestStopHookScopesDoesNotRefuseOverAnOrdinaryExit(t *testing.T) {
 			"Every archive runs this sweep while the session's own processes are exiting, "+
 			"so this fails archive after its panes are already gone (#7239 review R1)", err)
 	}
+	return true
 }
 
 // R2. The FAIL-OPEN read (the restored session's probe and its adopted
