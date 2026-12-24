@@ -127,10 +127,8 @@ func TestMCPServerDialogRowsMatchTheNarrowCaptures(t *testing.T) {
 // reported clear, and sent no key.
 func requireMCPServerDialogHeld(t *testing.T, name string, rows []string) {
 	t.Helper()
-	content := strings.Join(rows, "\n")
-	handled, cmds := pollStaticPane(t, content, 2)
-	require.True(t, handled, "%s read clear; the create would type its prompt into the dialog (#7364):\n%s", name, content)
-	require.Empty(t, sentKeystrokes(cmds), "%s: af presses no key into a dialog it cannot read whole:\n%s", name, content)
+	requireDecidedHold(t, strings.Join(rows, "\n"),
+		name+": a clear read would type the create's prompt into the dialog (#7364), and af presses no key into a dialog it cannot read whole")
 }
 
 // The whole dialog, with the cursor on any row, holds at every width below the

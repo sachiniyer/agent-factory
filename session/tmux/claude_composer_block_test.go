@@ -86,11 +86,10 @@ func liveDialogs(t *testing.T) map[string][]string {
 }
 
 // requireClearWithoutAKey asserts the pane reads clear and af sends it nothing.
+// Swept through the handler's decision (claude_trust_sweep_test.go).
 func requireClearWithoutAKey(t *testing.T, content, why string) {
 	t.Helper()
-	handled, cmds := pollStaticPane(t, content, 4)
-	require.False(t, handled, "%s:\n%s", why, content)
-	require.Empty(t, sentKeystrokes(cmds), "%s:\n%s", why, content)
+	requireDecidedClear(t, content, why)
 }
 
 // The issue's frame, the old MCP modal quoted over a "!" composer drawn last,
