@@ -73,12 +73,6 @@ const (
 	DefaultRetention = 30 * 24 * time.Hour
 )
 
-// UnhandledCapPhrase is the part of ErrUnhandledCap's text that every
-// release has used ("mail store is at the …" before #8833, "mailbox is at
-// the …" since), so a client matching text keeps recognizing an older
-// daemon's refusal.
-const UnhandledCapPhrase = "at the 10,000 unhandled-message cap"
-
 // Typed errors callers match with errors.Is. The wrapped message adds the
 // measured value (sizes, counts) so the refusal can name its fix.
 var (
@@ -86,11 +80,14 @@ var (
 	ErrPayloadTooLarge      = errors.New("mail payload exceeds the 8 KiB limit")
 	ErrPayloadNotObject     = errors.New("mail payload is not a JSON object")
 	ErrSubjectNotSingleLine = errors.New("mail subject must be a single line — put the detail in --body")
-	ErrUnhandledCap         = errors.New("mailbox is " + UnhandledCapPhrase)
-	ErrUnknownType          = errors.New("unknown mail message type")
-	ErrNotFound             = errors.New("mail message not found")
-	ErrNotRecipient         = errors.New("address is not a recipient of this mail message")
-	ErrInvalidAddress       = errors.New("invalid mail address")
+	// ErrUnhandledCap keeps its released text: a released af on the gob socket
+	// maps exit code 3 by matching it. The wrapped sentence names the full
+	// mailbox (#8833).
+	ErrUnhandledCap   = errors.New("mail store is at the 10,000 unhandled-message cap")
+	ErrUnknownType    = errors.New("unknown mail message type")
+	ErrNotFound       = errors.New("mail message not found")
+	ErrNotRecipient   = errors.New("address is not a recipient of this mail message")
+	ErrInvalidAddress = errors.New("invalid mail address")
 	// ErrDurabilityUnconfirmed marks an event whose bytes landed in full but
 	// whose fsync/close failed — the record IS indexed (the store keeps index
 	// and file consistent on a landed line), so callers must not treat it as

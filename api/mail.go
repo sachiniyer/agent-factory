@@ -340,7 +340,7 @@ func mailExitCode(err error) int {
 		return 2
 	}
 	msg := err.Error()
-	if strings.Contains(msg, mail.UnhandledCapPhrase) {
+	if strings.Contains(msg, mail.ErrUnhandledCap.Error()) {
 		return 3
 	}
 	for _, lead := range mailRefusalLeads {

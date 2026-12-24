@@ -48,7 +48,7 @@ func TestUnhandledCapIsPerMailbox(t *testing.T) {
 	require.ErrorIs(t, err, ErrUnhandledCap)
 	assert.Contains(t, err.Error(), `mailbox "w1" holds 10000 unhandled message(s)`, "the refusal names the full mailbox")
 	assert.Contains(t, err.Error(), "`af mail check`", "and what clears it")
-	assert.Contains(t, err.Error(), UnhandledCapPhrase, "text clients of older releases still recognize it")
+	assert.Contains(t, err.Error(), "mail store is at the 10,000 unhandled-message cap: ", "a released af on the gob socket matches this text for exit code 3")
 	assert.NotContains(t, err.Error(), "mail list", "no advice the sender cannot act on")
 
 	// Several recipients: refused whole if any one mailbox is full, by name,
@@ -142,4 +142,10 @@ func TestUnhandledCapLeavesNoHalfWrittenCompound(t *testing.T) {
 	state, err := s.Question(q.ID)
 	require.NoError(t, err)
 	assert.Nil(t, state.Answer, "and the question stays open")
+}
+
+// A released af on the gob socket maps exit code 3 by matching this exact
+// text, so it must not change (#8835 review, P2).
+func TestUnhandledCapKeepsItsReleasedText(t *testing.T) {
+	assert.Equal(t, "mail store is at the 10,000 unhandled-message cap", ErrUnhandledCap.Error())
 }
