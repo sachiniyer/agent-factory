@@ -103,7 +103,7 @@ func TestCheckAndHandleTrustPrompt_Issue7870BegunFooterHoldsSilently(t *testing.
 	_, _, errLog := captureTrustPromptLogs(t)
 	rows, header := mcpServersPickerRowsOf(t, mcpServersTwoFixture)
 	begun := strings.Join(append(append([]string{}, rows[:len(rows)-1]...), " Space to"), "\n")
-	requireHeldWithoutAKey(t, begun, "the whole two-server capture over \" Space to\"")
+	requireHeldSilently(t, begun, "the whole two-server capture over \" Space to\"")
 	require.Zero(t, strings.Count(errLog.String(), "refusing to answer"),
 		"a begun footer holds silently; the refusal is reserved for the whole-footer read")
 	require.Equal(t, DialogHoldMCPPartial, claudeDialogHoldKind(claudeScreenOf(begun)),
@@ -111,13 +111,13 @@ func TestCheckAndHandleTrustPrompt_Issue7870BegunFooterHoldsSilently(t *testing.
 
 	// The same begun footer with the header scrolled off holds silently too.
 	cut := strings.Join(append(append([]string{}, rows[header+1:len(rows)-1]...), " Space to"), "\n")
-	requireHeldWithoutAKey(t, cut, "the picker below its header over \" Space to\"")
+	requireHeldSilently(t, cut, "the picker below its header over \" Space to\"")
 	require.Zero(t, strings.Count(errLog.String(), "refusing to answer"))
 	require.Equal(t, DialogHoldMCPPartial, claudeDialogHoldKind(claudeScreenOf(cut)))
 
 	// And the whole-footer frame keeps the refusal and the unreadable kind.
 	whole := strings.Join(rows[header+1:], "\n")
-	requireHeldWithoutAKey(t, whole, "the picker below its header with its footer whole")
+	requireHandlerHeld(t, whole, "the picker below its header with its footer whole")
 	require.Equal(t, 1, strings.Count(errLog.String(), "refusing to answer"))
 	require.Equal(t, DialogHoldMCPUnreadable, claudeDialogHoldKind(claudeScreenOf(whole)))
 }

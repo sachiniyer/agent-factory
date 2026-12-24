@@ -47,16 +47,12 @@ var remnantFooterTailFixtures = []string{
 
 func requireRemnantHold(t *testing.T, name, content string) {
 	t.Helper()
-	handled, cmds := pollStaticPane(t, content, 4)
-	require.True(t, handled, "%s: the pane shows part of a folder-trust dialog and read clear (#7618):\n%s", name, visibleTextOf(content))
-	require.Empty(t, sentKeystrokes(cmds), "%s: a hold sends no key; got %v", name, cmds)
+	requireDecidedHold(t, content, name+": the pane shows part of a folder-trust dialog, so a clear read is wrong (#7618)")
 }
 
 func requireRemnantClear(t *testing.T, name, content string) {
 	t.Helper()
-	handled, cmds := pollStaticPane(t, content, 4)
-	require.False(t, handled, "%s: no dialog is on this pane, and a hold stalls the create or flags the session:\n%s", name, visibleTextOf(content))
-	require.Empty(t, sentKeystrokes(cmds), "%s", name)
+	requireDecidedClear(t, content, name+": no dialog is on this pane, and a hold stalls the create or flags the session")
 }
 
 func TestIssue7618NarrowPaneDialogNeverReadsClear(t *testing.T) {

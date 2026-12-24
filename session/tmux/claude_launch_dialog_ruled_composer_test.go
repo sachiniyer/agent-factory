@@ -41,12 +41,11 @@ func ruleTopDialog(width int, dialog []string) []string {
 }
 
 // requireHeldWithoutAKey asserts the pane holds: a live dialog is in the way and
-// af sends it no key.
+// af sends it no key. Swept through the handler's decision
+// (claude_trust_sweep_test.go).
 func requireHeldWithoutAKey(t *testing.T, content, why string) {
 	t.Helper()
-	handled, cmds := pollStaticPane(t, content, 4)
-	require.True(t, handled, "%s:\n%s", why, content)
-	require.Empty(t, sentKeystrokes(cmds), "%s:\n%s", why, content)
+	requireDecidedHold(t, content, why)
 }
 
 // The frames #7388 pins in both directions. c7 and s3 hold: a stale composer

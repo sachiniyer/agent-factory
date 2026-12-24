@@ -59,28 +59,28 @@ func TestCheckAndHandleTrustPrompt_Issue7873PickerBeforeItsFooterBeginsHolds(t *
 		if claudeTrustRowOf(last).selected {
 			frame = strings.Join(append(mcpServersUncursored(pane), last), "\n")
 		}
-		requireHeldWithoutAKey(t, frame, fmt.Sprintf(
+		requireHeldSilently(t, frame, fmt.Sprintf(
 			"rows 4-14 of the 40-column capture over %q (#7873)", last))
 		require.Equal(t, DialogHoldMCPPartial, claudeDialogHoldKind(claudeScreenOf(frame)),
 			"a pre-footer frame is a partial hold, the begun-footer read's kind")
 		// The footer painted only as far as its leading space is no row at
 		// all: blank rows are not content.
-		requireHeldWithoutAKey(t, frame+"\n ",
+		requireHeldSilently(t, frame+"\n ",
 			"the same frame with the footer's leading space painted")
 	}
 	// The same cursor-only instant, with the escapes a capture carries and
 	// under the composer an earlier Claude left: the checkbox rows directly
 	// above the bare ❯ are still the picker's (#7876 review, R1).
-	requireHeldWithoutAKey(t, strings.Join(append(mcpServersUncursored(pane),
+	requireHeldSilently(t, strings.Join(append(mcpServersUncursored(pane),
 		"  \x1b[1m   ❯\x1b[0m"), "\n"),
 		"the cursor-only row painted with SGR styling")
 	composer := []string{strings.Repeat("─", 40), "❯ fix the drift first", strings.Repeat("─", 40)}
-	requireHeldWithoutAKey(t, strings.Join(append(append(
+	requireHeldSilently(t, strings.Join(append(append(
 		composer, mcpServersUncursored(pane)...), "     ❯"), "\n"),
 		"checkbox rows over a bare ❯ under a stale composer")
 	// And under the wrapped rest of a server name a checkbox row owns — the
 	// long-name capture's shape.
-	requireHeldWithoutAKey(t,
+	requireHeldSilently(t,
 		"    [✔] a-really-long-server-name-a-really-long-server-name-a-really-long-serv\n        er-name-en…\n     ❯",
 		"the wrapped rest of a server name over a bare ❯")
 	require.Zero(t, strings.Count(errLog.String(), "refusing to answer"),
@@ -228,7 +228,7 @@ func TestCheckAndHandleTrustPrompt_Issue7873PickerBelowItsHeaderHoldsBeforeTheFo
 								cut.last))
 							continue
 						}
-						requireHeldWithoutAKey(t, content, fmt.Sprintf(
+						requireHeldSilently(t, content, fmt.Sprintf(
 							"its submit row painted as %q, %d blank rows below: the pane holds over the footer's paint the instant after, and this is the instant before (#7873)",
 							cut.last, trail))
 						require.Equal(t, DialogHoldMCPPartial, claudeDialogHoldKind(claudeScreenOf(content)),

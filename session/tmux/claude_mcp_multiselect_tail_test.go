@@ -33,7 +33,7 @@ func TestCheckAndHandleTrustPrompt_Issue7463PickerWithItsHeaderScrolledOffHolds(
 		"       Enable selected",
 		" Space to select · Esc to reject all",
 	}, "\n")
-	requireHeldWithoutAKey(t, frame, "the six-server picker on a pane 12 rows tall")
+	requireHandlerHeld(t, frame, "the six-server picker on a pane 12 rows tall")
 	require.Equal(t, 1, strings.Count(errLog.String(), "refusing to answer"), "the hold is reported once, not once per poll")
 	require.Contains(t, errLog.String(), "header off", "the refusal says what af saw")
 }
