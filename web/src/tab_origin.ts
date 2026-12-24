@@ -277,11 +277,8 @@ export const PREVIEW_PROBE_MESSAGE = "af-preview-origin-ok";
 export const EDITOR_PROBE_MESSAGE = "af-editor-origin-ok";
 const EDITOR_PROBE_PATH = "/_af/editor-probe";
 
-/** How long to wait for the probe frame to report. Overridable for tests. */
-function previewProbeMs(): number {
-  const override = (globalThis as { __afPreviewProbeMs?: number }).__afPreviewProbeMs;
-  return typeof override === "number" ? override : 2500;
-}
+/** How long to wait for the probe frame to report. */
+const PREVIEW_PROBE_MS = 2500;
 
 /** Memoized per preview PORT, not per tab: reachability is a property of the port
  *  and the browser, identical for every tab on it, so one probe answers for the
@@ -387,7 +384,7 @@ function framedReachable(port: string, probeSrc: string, probeMessage: string, f
         finish(true);
       }
     };
-    const timer = window.setTimeout(() => finish(false), previewProbeMs());
+    const timer = window.setTimeout(() => finish(false), PREVIEW_PROBE_MS);
     window.addEventListener("message", onMessage);
     // No `load` handler: a browser that cannot resolve the name still fires load on
     // its own error page, so the POSTED MESSAGE is the only trustworthy signal.

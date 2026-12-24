@@ -82,9 +82,9 @@ func TestIsoProofServer(t *testing.T) {
 	}))
 	t.Cleanup(attackerSrv.Close)
 
-	port, err := manager.editorPortFor(cs, inst.ID)
+	port, err := manager.tabPortFor(cs, inst.ID)
 	if err != nil {
-		t.Fatalf("editorPortFor: %v", err)
+		t.Fatalf("tabPortFor: %v", err)
 	}
 	tok, err := manager.editorPorts.mintBootstrap(inst.ID)
 	if err != nil {

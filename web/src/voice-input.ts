@@ -38,6 +38,7 @@
 // microphone and no https, and Insert takes the same cleaned paste path.
 
 import type { SheetCopy } from "./terminal-keybar.js";
+import { flashNotice } from "./flash_notice.js";
 import { icon } from "./icon.js";
 
 /** The slice of SpeechRecognition this module uses, so tests can fake it. */
@@ -684,16 +685,6 @@ export function voiceInput(): VoiceInput {
   return voice;
 }
 
-/** A short notice where there is no terminal to carry it. */
-function toast(message: string): void {
-  const hint = document.createElement("div");
-  hint.className = "af-copy-hint";
-  hint.textContent = message;
-  hint.setAttribute("role", "alert");
-  document.body.appendChild(hint);
-  setTimeout(() => hint.remove(), 2500);
-}
-
 const LABELS: Record<VoiceState, string> = { idle: "Voice", starting: "Starting…", listening: "Listening", finishing: "Finishing…" };
 
 /** The toggle, bound to whichever terminal `target()` names when pressed: a
@@ -735,7 +726,7 @@ export function voiceButton(className: string, target: () => VoiceTarget | null)
   button.addEventListener("click", () => {
     const t = target();
     if (t) voice.toggle(t);
-    else toast(VOICE_NO_TERMINAL);
+    else flashNotice(VOICE_NO_TERMINAL);
     paint();
   });
   const unsubscribe = voice.subscribe(paint);
