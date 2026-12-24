@@ -221,8 +221,13 @@ test("#8816: a tab on its own port cannot read another tab, af's API or the web 
       expect(entry.query).not.toMatch(/(^|&)(t|af_webtab_token|af_preview_token)=/);
     }
     // … nor the daemon's log files.
-    const keys = (await context.cookies()).filter((c) => c.name.startsWith("af_editor_")).map((c) => c.value);
+    // Only the key and epoch cookies are secrets. The probe's throwaway cookie
+    // (af_editor_probe_<port>=1) is not, and a one-character value is in any log,
+    // which once made this check fail for nothing (#8819). Each secret must be
+    // long, so no short value can ever make the absence checks below meaningless.
+    const keys = (await context.cookies()).filter((c) => /^af_editor_(epoch_)?\d+$/.test(c.name)).map((c) => c.value);
     expect(keys.length).toBeGreaterThan(0);
+    for (const k of keys) expect(k.length, "a pool key or epoch is a long random value").toBeGreaterThanOrEqual(20);
     if (afHome) {
       const logs: string[] = [];
       const walk = (dir: string, depth: number): void => {
