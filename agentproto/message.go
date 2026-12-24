@@ -163,6 +163,12 @@ const (
 	// Data is a marshaled proposal.Change; Commit is null for an edit seen on
 	// disk that is not committed yet.
 	EventProposalChanged EventType = "proposal.changed"
+	// EventWebTabBlocked says a web tab's page on the /v1/webtab/ mirror made a
+	// CORS request of its own that was answered without a grant admitting its
+	// opaque origin, so it failed (#8816). Its Data is {session_id, tab_id, pool}:
+	// ids and the network.tab_origin_ports setting, never a URL. Published at most
+	// once per tab every 20 seconds.
+	EventWebTabBlocked EventType = "webtab.blocked"
 )
 
 // Event is one message on the events plane. Data carries the same projection the

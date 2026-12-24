@@ -23,11 +23,10 @@ import assert from "node:assert/strict";
 import { register } from "node:module";
 
 register("./browser_stub_loader.mjs", import.meta.url);
-const { previewOriginReachable, editorOriginReachable, editorOriginUnreachableMessage, PREVIEW_PROBE_MESSAGE, EDITOR_PROBE_MESSAGE } =
-  (await import("./split.js")) as {
+const { previewOriginReachable, editorOriginReachable, PREVIEW_PROBE_MESSAGE, EDITOR_PROBE_MESSAGE } =
+  (await import("./tab_origin.js")) as {
     previewOriginReachable: (origin: string, fresh?: boolean) => Promise<boolean>;
     editorOriginReachable: (origin: string, fresh?: boolean) => Promise<boolean>;
-    editorOriginUnreachableMessage: (origin: string) => string;
     PREVIEW_PROBE_MESSAGE: string;
     EDITOR_PROBE_MESSAGE: string;
   };
@@ -351,10 +350,4 @@ test("editor origin: a malformed origin is unreachable without probing", async (
   const dom = stubDom(t);
   assert.equal(await editorOriginReachable("not a url"), false);
   assert.equal(dom.iframeCount(), 0);
-});
-
-test("editor origin: the unreachable message names the port and the tailscale serve step", () => {
-  const msg = editorOriginUnreachableMessage("https://box.tailnet.ts.net:9303");
-  assert.match(msg, /port 9303/);
-  assert.match(msg, /tailscale serve/);
 });

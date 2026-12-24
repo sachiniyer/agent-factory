@@ -4133,6 +4133,13 @@ function stopStream(): void {
  * terminal down for.
  */
 function onEvent(ev: WireEvent): void {
+  // A web tab's page had a request of its own refused on the mirror (#8816);
+  // its pane says why. Not a session delta.
+  if (ev.type === "webtab.blocked") {
+    const d = ev.data as unknown as { session_id?: string; tab_id?: string; pool?: string } | undefined;
+    splitView.webTabBlocked(d?.session_id ?? "", d?.tab_id ?? "", d?.pool ?? "");
+    return;
+  }
   if (ev.type === "proposal.changed") {
     const change = parseProposalChange(ev);
     if (change) publishProposalChange(change);

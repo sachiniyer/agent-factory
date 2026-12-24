@@ -1,0 +1,293 @@
+import { execFileSync } from "node:child_process";
+import { readdirSync, readFileSync, statSync } from "node:fs";
+import { join } from "node:path";
+import { expect, test, type Frame, type Page, type TestInfo } from "@playwright/test";
+
+// #8816: a plain local site works in a web tab, from another device too, without
+// changing its server. Each web tab gets a port of its own from
+// network.tab_origin_ports, so its page has a real origin: its own fetch() calls,
+// localStorage, absolute asset paths and WebSockets all work. Where the pool is
+// off, the tab stays on the shared mirror, and a pane notice names the next step
+// when the page's own requests are refused.
+//
+// Runs in Chromium AND WebKit (playwright.config.ts): the owner views af from
+// Brave on an iPhone behind tailscale serve, where *.localhost origins are no
+// help, so the pool — and the key cookie it rides on inside the tab's iframe —
+// has to work in WebKit. The web UI here is http://127.0.0.1:<ui port> and the
+// pool ports are other ports of the same host, which is the same-site shape a
+// tailscale serve front door has.
+//
+// Tabs are created per browser project and deleted afterwards, so the two passes
+// never share a tab, an allocation or the daemon's per-tab event rate limit.
+
+const afBin = process.env.AF_BIN;
+const pool = process.env.AF_POOL_PORTS;
+const appPort = process.env.AF_POOL_APP_PORT;
+const sessionTitle = process.env.AF_WEB_SESSION_POOL ?? "probe-pool";
+const repo = process.env.AF_MOCK_REPO;
+const afHome = process.env.AGENT_FACTORY_HOME;
+
+test.skip(!afBin || !pool || !appPort || !repo, "AF_BIN/AF_POOL_PORTS/AF_POOL_APP_PORT are set only by web-selftest-entry.sh");
+
+function af(...args: string[]): string {
+  return execFileSync(afBin as string, args, { stdio: "pipe", encoding: "utf8" });
+}
+
+function setPool(value: string): void {
+  if (value === "") af("config", "unset", "network.tab_origin_ports");
+  else af("config", "set", "network.tab_origin_ports", value);
+}
+
+/** A tab name unique to this browser project. */
+function tabName(info: TestInfo, base: string): string {
+  return `${base}-${info.project.name}`;
+}
+
+function createTab(name: string, path: string): void {
+  af("sessions", "tab-create", "--repo", repo as string, sessionTitle, "--kind", "web", "--url", `http://127.0.0.1:${appPort}/${path}/`, "--name", name);
+}
+
+function deleteTab(name: string): void {
+  try {
+    af("sessions", "tab-delete", "--repo", repo as string, sessionTitle, "--name", name);
+  } catch {
+    // already gone
+  }
+}
+
+async function openSession(page: Page): Promise<string> {
+  const snap = await (await page.request.post("/v1/Snapshot", { data: { repo_id: "" } })).json();
+  const selected = snap.data.instances.find((s: { title: string }) => s.title === sessionTitle);
+  expect(selected?.id).toBeTruthy();
+  await page.goto(`/#/session/${encodeURIComponent(selected.id)}`);
+  await page.locator("#app[data-af-resync-settled]").waitFor();
+  return selected.id as string;
+}
+
+/** Opens the tab named `name` and returns its frame once the frame has loaded
+ *  something other than about:blank. */
+async function openTab(page: Page, name: string): Promise<Frame> {
+  await page.locator(".af-tabbar .af-tab", { hasText: name }).click();
+  const iframe = page.locator(".af-term-host iframe.af-webframe");
+  await expect(iframe).toHaveCount(1);
+  await expect(iframe).toHaveAttribute("src", /./);
+  const handle = await iframe.elementHandle();
+  const frame = await handle!.contentFrame();
+  expect(frame).toBeTruthy();
+  await expect.poll(() => frame!.url()).not.toBe("about:blank");
+  return frame!;
+}
+
+function poolPortOf(url: string): number {
+  return Number(new URL(url).port);
+}
+
+function poolRange(): [number, number] {
+  const [lo, hi] = (pool as string).split("-").map(Number);
+  return [lo, hi];
+}
+
+test.describe.configure({ mode: "serial" });
+
+test("#8816: a plain static site works on its tab's own port — fetch, localStorage, absolute paths, WebSocket", async ({ page, context }, info) => {
+  const a = tabName(info, "pa");
+  createTab(a, "a");
+  setPool(pool as string);
+  try {
+    await openSession(page);
+    const frame = await openTab(page, a);
+    // The tab is on its own origin: a pool port of the UI's own host, at the
+    // target's own path.
+    await expect.poll(() => frame.url()).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/a\/$/);
+    const port = poolPortOf(frame.url());
+    const [lo, hi] = poolRange();
+    expect(port).toBeGreaterThanOrEqual(lo);
+    expect(port).toBeLessThanOrEqual(hi);
+
+    await expect(frame.locator("#fetch")).toHaveText("data:a");
+    await expect(frame.locator("#abs")).toHaveText("abs-ok");
+    await expect(frame.locator("#ws")).toHaveText("pong");
+    await expect(frame.locator("#store")).toHaveText("visits=1");
+
+    // The key cookie the iframe's requests rode on: HttpOnly, SameSite=Strict,
+    // named for this port, and set inside the frame (WebKit included).
+    const key = (await context.cookies(`http://127.0.0.1:${port}/`)).find((c) => c.name === `af_editor_${port}`);
+    expect(key, "the tab's key cookie is stored for its origin").toBeTruthy();
+    expect(key!.httpOnly).toBe(true);
+    expect(key!.sameSite).toBe("Strict");
+
+    // A reload re-bootstraps and keeps the origin's storage.
+    await page.locator(".af-webpane-reload").click();
+    await expect(frame.locator("#store")).toHaveText("visits=2");
+
+    // "Open" hands the user the tab's own origin at its own path.
+    await expect(page.locator(".af-webpane-open")).toHaveAttribute("href", `http://127.0.0.1:${port}/a/`);
+    // No notice: nothing is wrong.
+    await expect(page.locator(".af-webpane-notice")).toHaveCount(0);
+  } finally {
+    setPool("");
+    deleteTab(a);
+  }
+});
+
+test("#8816: a tab on its own port cannot read another tab, af's API or the web UI's token", async ({ page, context, baseURL }, info) => {
+  const a = tabName(info, "ia");
+  const b = tabName(info, "ib");
+  createTab(a, "a");
+  createTab(b, "b");
+  setPool(pool as string);
+  try {
+    await openSession(page);
+    const frameB = await openTab(page, b);
+    await expect(frameB.locator("#fetch")).toHaveText("data:b");
+    const portB = poolPortOf(frameB.url());
+    const frameA = await openTab(page, a);
+    await expect(frameA.locator("#fetch")).toHaveText("data:a");
+    const portA = poolPortOf(frameA.url());
+    expect(portA).not.toBe(portB);
+
+    const probes = await frameA.evaluate(async ({ portB, ui }) => {
+      const attempt = async (f: () => Promise<unknown>): Promise<string> => {
+        try {
+          const v = await f();
+          return `read:${String(v).slice(0, 40)}`;
+        } catch (e) {
+          return `refused:${(e as Error).name}`;
+        }
+      };
+      return {
+        otherTab: await attempt(() => fetch(`http://127.0.0.1:${portB}/b/data.txt`, { credentials: "include" }).then((r) => r.text())),
+        afApi: await attempt(() => fetch(`${ui}/v1/auth-info`, { credentials: "include" }).then((r) => r.text())),
+        afSnapshot: await attempt(() => fetch(`${ui}/v1/Snapshot`, { method: "POST", credentials: "include", headers: { "content-type": "application/json" }, body: "{}" }).then((r) => r.text())),
+        parentDocument: await attempt(async () => window.parent.document.title),
+        parentStorage: await attempt(async () => window.parent.localStorage.length),
+      };
+    }, { portB, ui: baseURL as string });
+    expect(probes.otherTab).toMatch(/^refused:/);
+    expect(probes.afApi).toMatch(/^refused:/);
+    expect(probes.afSnapshot).toMatch(/^refused:/);
+    expect(probes.parentDocument).toMatch(/^refused:/);
+    expect(probes.parentStorage).toMatch(/^refused:/);
+
+    // The keys never reached a dev server: no af cookie and no bootstrap token in
+    // anything the app served.
+    const log = (await (await page.request.get(`http://127.0.0.1:${appPort}/__log`)).json()) as { cookie: string; query: string }[];
+    expect(log.length).toBeGreaterThan(0);
+    for (const entry of log) {
+      expect(entry.cookie).not.toMatch(/af_(editor|webtab|preview)/);
+      expect(entry.query).not.toMatch(/(^|&)(t|af_webtab_token|af_preview_token)=/);
+    }
+    // … nor the daemon's log files.
+    const keys = (await context.cookies()).filter((c) => c.name.startsWith("af_editor_")).map((c) => c.value);
+    expect(keys.length).toBeGreaterThan(0);
+    if (afHome) {
+      const logs: string[] = [];
+      const walk = (dir: string, depth: number): void => {
+        for (const n of readdirSync(dir)) {
+          const p = join(dir, n);
+          const st = statSync(p);
+          if (st.isDirectory() && depth < 2) walk(p, depth + 1);
+          else if (st.isFile() && /\.log(\.\d+)?$/.test(n)) logs.push(readFileSync(p, "utf8"));
+        }
+      };
+      walk(afHome, 0);
+      for (const text of logs) for (const k of keys) expect(text.includes(k), "a pool key reached a daemon log").toBe(false);
+      // … nor a bug report bundle.
+      const out = af("bug-report", "--json");
+      for (const k of keys) expect(out.includes(k), "a pool key reached af bug-report").toBe(false);
+    }
+  } finally {
+    setPool("");
+    deleteTab(a);
+    deleteTab(b);
+  }
+});
+
+test("#8816: a reassigned port shows nothing of its former tab, and a full pool says so", async ({ page }, info) => {
+  const [lo] = poolRange();
+  const small = `${lo + 4}-${lo + 5}`; // two ports no other test in this file uses
+  const first = tabName(info, "ra");
+  const keep = tabName(info, "rb");
+  const next = tabName(info, "rc");
+  const extra = tabName(info, "rd");
+  createTab(first, "a");
+  createTab(keep, "b");
+  setPool(small);
+  try {
+    await openSession(page);
+    let frame = await openTab(page, first);
+    await expect(frame.locator("#store")).toHaveText("visits=1");
+    const firstPort = poolPortOf(frame.url());
+    frame = await openTab(page, keep);
+    await expect(frame.locator("#fetch")).toHaveText("data:b");
+
+    // The first tab goes away; a new tab on the same page path takes its port.
+    deleteTab(first);
+    createTab(next, "a");
+    await page.reload();
+    await page.locator("#app[data-af-resync-settled]").waitFor();
+    frame = await openTab(page, next);
+    await expect.poll(() => poolPortOf(frame.url())).toBe(firstPort);
+    // Same origin, same page, same storage key — but the reassignment cleared it.
+    await expect(frame.locator("#store")).toHaveText("visits=1");
+
+    // Every port now belongs to a live tab: the next tab stays on the mirror and
+    // the pane says why.
+    createTab(extra, "a");
+    await page.reload();
+    await page.locator("#app[data-af-resync-settled]").waitFor();
+    await openTab(page, extra);
+    const notice = page.locator(".af-webpane-notice[data-kind='pool-full']");
+    await expect(notice).toBeVisible();
+    await expect(notice).toContainText("network.tab_origin_ports");
+    await expect(page.locator(".af-term-host iframe.af-webframe")).toHaveAttribute("src", /\/v1\/webtab\//);
+  } finally {
+    setPool("");
+    for (const n of [first, keep, next, extra]) deleteTab(n);
+  }
+});
+
+test("#8816: on the mirror, a page whose own requests are refused gets a hint; a working site does not", async ({ page }, info) => {
+  test.setTimeout(90_000);
+  const broken = tabName(info, "hb");
+  const working = tabName(info, "hw");
+  createTab(broken, "a");
+  createTab(working, "ok");
+  setPool("");
+  try {
+    await openSession(page);
+    // A site that answers Access-Control-Allow-Origin: null works on the mirror:
+    // its data arrives and no hint appears.
+    let frame = await openTab(page, working);
+    await expect(frame.locator("#fetch")).toHaveText("data:ok");
+    await page.waitForTimeout(1500);
+    await expect(page.locator(".af-webpane-notice")).toHaveCount(0);
+
+    // A plain static server's answer carries no grant: the fetch fails and the
+    // pane names the cause and the fix.
+    frame = await openTab(page, broken);
+    await expect(frame.locator("#fetch")).toHaveText("fetch-failed");
+    const hint = page.locator(".af-webpane-notice[data-kind='blocked']");
+    await expect(hint).toBeVisible();
+    await expect(hint).toContainText("own requests");
+    await expect(hint.locator("code").first()).toHaveText("af config set network.tab_origin_ports 9100-9119");
+    await expect(hint.locator("code").nth(1)).toContainText("tailscale serve");
+    await expect(hint).not.toContainText(String(appPort), { useInnerText: true });
+
+    // Dismissed, it stays gone for this tab, across a reload of the page. The
+    // daemon publishes a tab's event at most every 20 seconds, so wait that out:
+    // the reload below DOES bring the event again, and the dismissal is what
+    // keeps the hint away.
+    await hint.locator(".af-webpane-notice-dismiss").click();
+    await expect(page.locator(".af-webpane-notice")).toHaveCount(0);
+    await page.waitForTimeout(21_000);
+    await page.reload();
+    await page.locator("#app[data-af-resync-settled]").waitFor();
+    frame = await openTab(page, broken);
+    await expect(frame.locator("#fetch")).toHaveText("fetch-failed");
+    await page.waitForTimeout(1500);
+    await expect(page.locator(".af-webpane-notice")).toHaveCount(0);
+  } finally {
+    for (const n of [broken, working]) deleteTab(n);
+  }
+});

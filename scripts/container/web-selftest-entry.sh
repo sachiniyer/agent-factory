@@ -133,6 +133,15 @@ VITE_ABS_TITLE=AF_ABS_ASSET_EXECUTED
 # needs per-tab origins turns the key on through `af config set` (which rebinds the
 # listener live, #2480) and turns it back off when it is done.
 PREVIEW_PORT=8893
+# The per-tab port pool (#8816, network.tab_origin_ports). Like PREVIEW_PORT it is
+# NOT written into the config: off by default keeps every other test on the
+# mirror, and tab-origin-pool.spec.ts turns it on through `af config set` for the
+# tests that need it and back off afterwards. POOL_APP_PORT is a plain static dev
+# server that sends no CORS headers, with a WebSocket, an absolute-path asset and
+# a request log; SESSION_POOL holds the web tabs that spec creates.
+POOL_PORTS=8900-8905
+POOL_APP_PORT=8894
+SESSION_POOL=probe-pool
 # The web-tab session for the mirror-path / asset tests, kept SEPARATE from
 # SESSION_WEB so it is immune to the tab-consuming order of the tests there.
 # Substring caveat as above: no name may contain another session's name.
@@ -447,6 +456,7 @@ echo ">>> starting af daemon (listen_addr=$LISTEN) ..."
 start_daemon
 WEBTAB_SERVER_PID=""
 VITE_SERVER_PID=""
+POOL_APP_PID=""
 
 cleanup() {
     rc=$?
@@ -463,6 +473,7 @@ cleanup() {
     "$BIN" sessions kill "$SESSION_ORDER" >/dev/null 2>&1 || true
     "$BIN" sessions kill "$SESSION_GEOM" >/dev/null 2>&1 || true
     "$BIN" sessions kill "$SESSION_ARCH" >/dev/null 2>&1 || true
+    "$BIN" sessions kill "$SESSION_POOL" >/dev/null 2>&1 || true
     # Sweep hook-provisioned sessions the named list cannot know: the serial
     # create test submits through the modal, so if an assertion fails the row
     # outlives its test and its detached agent-server contaminates every later
@@ -476,6 +487,7 @@ cleanup() {
     done
     kill "$WEBTAB_SERVER_PID" >/dev/null 2>&1 || true
     kill "$VITE_SERVER_PID" >/dev/null 2>&1 || true
+    kill "$POOL_APP_PID" >/dev/null 2>&1 || true
     kill "$DAEMON_PID" >/dev/null 2>&1 || true
     # Give the daemon its SIGTERM shutdown before reading its logs. RunDaemon exits
     # through a graceful teardown, so snapshotting immediately after `kill` races its
@@ -730,6 +742,83 @@ EOF
 node /work/vite-server.js &
 VITE_SERVER_PID=$!
 
+# A PLAIN static dev server for the per-tab port pool (#8816): no CORS headers at
+# all, like `python3 -m http.server`. Its page uses everything the shared mirror
+# breaks: a fetch of its own data, localStorage, an absolute-path script and a
+# WebSocket. /ok/ is the one site that answers Access-Control-Allow-Origin: null,
+# so it works on the mirror too and must never get the hint. /__log lists the
+# Cookie header and query of every request it served, so the spec can prove no
+# af credential ever reached it.
+echo ">>> starting plain pool-app server on 127.0.0.1:$POOL_APP_PORT ..."
+cat >/work/pool-app.js <<'POOLEOF'
+const http = require("http");
+const crypto = require("crypto");
+const seen = [];
+const page = (label) => [
+  "<!doctype html><html><head><title>pool " + label + "</title>",
+  '<script src="/abs.js"></script></head><body>',
+  '<h1 id="label">' + label + '</h1><p id="abs">abs-missing</p><p id="fetch">pending</p><p id="store">pending</p><p id="ws">pending</p>',
+  "<script>",
+  "if (window.__abs) document.getElementById('abs').textContent = window.__abs;",
+  "fetch('data.txt').then(function (r) { return r.text(); }).then(function (t) { document.getElementById('fetch').textContent = t; },",
+  "  function () { document.getElementById('fetch').textContent = 'fetch-failed'; });",
+  "try { var n = Number(localStorage.getItem('visits') || '0') + 1; localStorage.setItem('visits', String(n));",
+  "  document.getElementById('store').textContent = 'visits=' + n; } catch (e) { document.getElementById('store').textContent = 'storage-throws'; }",
+  "try { var ws = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws');",
+  "  ws.onopen = function () { ws.send('ping'); };",
+  "  ws.onmessage = function (e) { document.getElementById('ws').textContent = e.data; ws.close(); };",
+  "  ws.onerror = function () { document.getElementById('ws').textContent = 'ws-failed'; };",
+  "} catch (e) { document.getElementById('ws').textContent = 'ws-throws'; }",
+  "</script></body></html>",
+].join("");
+const server = http.createServer((req, res) => {
+  const [path, query] = req.url.split("?");
+  if (path === "/__log") {
+    res.setHeader("content-type", "application/json");
+    res.end(JSON.stringify(seen));
+    return;
+  }
+  seen.push({ path, query: query || "", cookie: req.headers.cookie || "", origin: req.headers.origin || "" });
+  const m = path.match(/^\/([a-z]+)\/(data\.txt)?$/);
+  if (m && !m[2]) {
+    res.setHeader("content-type", "text/html");
+    res.end(page(m[1]));
+    return;
+  }
+  if (m && m[2]) {
+    if (m[1] === "ok") res.setHeader("access-control-allow-origin", "null");
+    res.setHeader("content-type", "text/plain");
+    res.end("data:" + m[1]);
+    return;
+  }
+  if (path === "/abs.js") {
+    res.setHeader("content-type", "application/javascript");
+    res.end("window.__abs = 'abs-ok';");
+    return;
+  }
+  res.statusCode = 404;
+  res.end("404 File not found: " + path);
+});
+// A minimal RFC 6455 echo: answers the first "ping" text frame with "pong".
+server.on("upgrade", (req, sock) => {
+  if (req.url.split("?")[0] !== "/ws") { sock.destroy(); return; }
+  seen.push({ path: "/ws", query: "", cookie: req.headers.cookie || "", origin: req.headers.origin || "" });
+  const accept = crypto.createHash("sha1").update(req.headers["sec-websocket-key"] + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest("base64");
+  sock.write("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " + accept + "\r\n\r\n");
+  sock.on("data", (buf) => {
+    if ((buf[0] & 0x0f) !== 1) { sock.end(); return; }
+    const len = buf[1] & 0x7f;
+    const mask = buf.subarray(2, 6);
+    const data = Buffer.from(buf.subarray(6, 6 + len).map((b, i) => b ^ mask[i % 4])).toString();
+    if (data === "ping") sock.write(Buffer.from([0x81, 4, 0x70, 0x6f, 0x6e, 0x67]));
+  });
+  sock.on("error", () => {});
+});
+server.listen(Number(process.env.POOL_APP_PORT), "127.0.0.1");
+POOLEOF
+POOL_APP_PORT="$POOL_APP_PORT" node /work/pool-app.js &
+POOL_APP_PID=$!
+
 echo ">>> creating web-tab session $SESSION_WEB ..."
 "$BIN" sessions create --repo "$MOCK" --name "$SESSION_WEB" --program claude >/dev/null
 for i in $(seq 1 30); do
@@ -828,6 +917,19 @@ for i in $(seq 1 30); do
 done
 "$BIN" sessions tab-create --repo "$MOCK" "$SESSION_VITE" --kind web \
     --url "http://127.0.0.1:$VITE_PORT/app/viewer.html" --name vite >/dev/null
+
+# --- the per-tab port pool session (#8816) ----------------------------------
+# Created empty of web tabs: tab-origin-pool.spec.ts adds its own, named per
+# browser project, so the chromium and webkit passes never share a tab (or the
+# daemon's per-tab event rate limit).
+echo ">>> creating pool session $SESSION_POOL ..."
+"$BIN" sessions create --repo "$MOCK" --name "$SESSION_POOL" --program claude >/dev/null
+for i in $(seq 1 30); do
+    if "$BIN" sessions get "$SESSION_POOL" >/dev/null 2>&1; then
+        break
+    fi
+    sleep 1
+done
 
 # --- the #1810 misroute session ---------------------------------------------
 # The tab layout is load-bearing, reproducing #1810's SILENT wrong-server shape:
@@ -1023,6 +1125,9 @@ export AF_VITE_MARKER="$VITE_MARKER"
 export AF_VITE_ABS_TITLE="$VITE_ABS_TITLE"
 export AF_WEBTAB_NOURL_NAME="$NOURL_TAB"
 export AF_WEB_PREVIEW_PORT="$PREVIEW_PORT"
+export AF_POOL_PORTS="$POOL_PORTS"
+export AF_POOL_APP_PORT="$POOL_APP_PORT"
+export AF_WEB_SESSION_POOL="$SESSION_POOL"
 # The af CLI + the mock repo it targets, so a test can mutate state OUT-OF-BAND —
 # as an agent or a script does, from outside the browser — and assert the open SPA
 # reacts to the daemon's event (#1812). AGENT_FACTORY_HOME is already exported

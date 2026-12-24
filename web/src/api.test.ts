@@ -19,8 +19,6 @@ import {
   fetchSessionSnapshot,
   fetchSessionsById,
   fetchSnapshot,
-  fetchEditorPortOrigin,
-  fetchPreviewOrigin,
   handoffSession,
   isMutationCommittedError,
   isMutationOutcomeUncertain,
@@ -47,6 +45,8 @@ import {
   triggerTask,
   updateTask,
 } from "./api.js";
+// Moved to the tab-origin chunk with the pool (#8816); its contract is unchanged.
+import { fetchPreviewOrigin } from "./tab_origin.js";
 import type { TaskData } from "./types.js";
 
 interface Captured {
@@ -1810,43 +1810,3 @@ test("handoffSession sends an operator-selected account with optional agent", as
  assert.equal(cap.body.to, "");
 });
 
-// --- fetchEditorPortOrigin (W5.2) -------------------------------------------
-
-test("fetchEditorPortOrigin POSTs with the bearer and returns origin and bootstrap URL", async () => {
-  const cap: { url: string; method?: string; auth?: string; contentType?: string; body?: unknown } = { url: "" };
-  (globalThis as { fetch: unknown }).fetch = async (url: string, init: RequestInit): Promise<Response> => {
-    cap.url = url;
-    cap.method = init.method;
-    cap.auth = (init.headers as Record<string, string> | undefined)?.Authorization;
-    cap.contentType = (init.headers as Record<string, string> | undefined)?.["Content-Type"];
-    cap.body = init.body;
-    return {
-      ok: true,
-      status: 200,
-      json: async () => ({
-        data: { origin: "https://box.ts.net:9100", bootstrap_url: "https://box.ts.net:9100/_af/editor-bootstrap?t=x" },
-        error: null,
-      }),
-    } as unknown as Response;
-  };
-  const got = await fetchEditorPortOrigin("sess 1", "tok");
-  assert.deepEqual(got, {
-    origin: "https://box.ts.net:9100",
-    bootstrapUrl: "https://box.ts.net:9100/_af/editor-bootstrap?t=x",
-  });
-  assert.equal(cap.url, "/v1/editor-origin?session=sess%201");
-  assert.equal(cap.method, "POST", "minting allocates, so it must not be a GET");
-  assert.equal(cap.auth, "Bearer tok");
-  assert.equal(cap.contentType, "application/json", "the daemon's TCP listener refuses an untyped POST");
-  assert.equal(cap.body, "{}");
-});
-
-test("fetchEditorPortOrigin is null when the feature is off or the call fails", async () => {
-  (globalThis as { fetch: unknown }).fetch = async (): Promise<Response> =>
-    ({ ok: false, status: 404, json: async () => ({ error: "off" }) }) as unknown as Response;
-  assert.equal(await fetchEditorPortOrigin("s", ""), null);
-  (globalThis as { fetch: unknown }).fetch = async (): Promise<Response> => {
-    throw new Error("network");
-  };
-  assert.equal(await fetchEditorPortOrigin("s", ""), null);
-});

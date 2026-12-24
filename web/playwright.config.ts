@@ -79,7 +79,10 @@ export default defineConfig({
     {
       name: "webkit",
       use: { ...devices["Desktop Safari"] },
-      testMatch: /docs-(mermaid|tab-refresh)\.spec\.ts$/,
+      // tab-origin-pool rides along too (#8816): the owner's viewer is WebKit (Brave
+      // on an iPhone), so the per-tab port pool and its key cookie inside the
+      // tab's iframe are proven there, not only in Chromium.
+      testMatch: /(docs-(mermaid|tab-refresh)|tab-origin-pool)\.spec\.ts$/,
     },
   ],
 });

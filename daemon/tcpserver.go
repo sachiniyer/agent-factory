@@ -234,6 +234,9 @@ type livePosture struct {
 	// previewWarmingUp reports whether the daemon is still restoring, so a denial on
 	// the preview origin can render the RETRYING notice instead of the terminal one.
 	previewWarmingUp func() bool
+	// framedCORSRefused is told about a mirrored page's CORS request the gate
+	// itself answers without a grant (#8816); see requestPosture.framedCORSRefused.
+	framedCORSRefused func(*http.Request)
 }
 
 // postureFreeze pins the serving posture of ONE listener kind across all its
@@ -678,7 +681,8 @@ func startTCPListenerWithListen(mux http.Handler, addr string, cfg *config.Confi
 				// The control listener's clients all declare JSON, the web client's
 				// bodyless calls included, so it refuses a bodyless request without one.
 				strictBodies:  live.policyFromConfig,
-				previewOrigin: live.previewOrigin, previewWarmingUp: live.previewWarmingUp}
+				previewOrigin: live.previewOrigin, previewWarmingUp: live.previewWarmingUp,
+				framedCORSRefused: live.framedCORSRefused}
 		}
 		handler = withLivePosture(mux, build)
 	} else {
