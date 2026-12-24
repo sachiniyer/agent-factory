@@ -329,7 +329,8 @@ jobs:
   # t.Parallel()) and took ~18 of the job's ~21 minutes. scripts/ci-test-shard.sh
   # splits its tests between the legs on every run, derived from
   # `go test -list`, and checks before running that go test itself selects
-  # every listed test in exactly one leg. Leg 1 also runs every other package.
+  # every listed test in exactly one leg. Each leg also runs a share of every
+  # other package: go list's packages without daemon, dealt alternately.
   # The required verdict is the `test` job below, named Test, which is green
   # only when both legs are.
   test-shard:
@@ -360,9 +361,9 @@ jobs:
       # one layer down. The macOS runner already ships zsh, so this is Linux-only.
       # Routed through scripts/ci-apt-install.sh so a third-party source in the
       # runner image cannot fail this required check by failing the update (#3774).
-      # Only leg 1 runs internal/shellsuggest, so only it needs zsh.
+      # internal/shellsuggest lands in whichever leg the package split deals it
+      # to, so both legs install zsh.
       - name: Install zsh
-        if: matrix.shard == 1
         timeout-minutes: 25
         run: scripts/ci-apt-install.sh zsh
 
@@ -418,7 +419,7 @@ jobs:
           go-version: "1.25"
           cache: true
 
-      # zsh for internal/shellsuggest, as in leg 1 above.
+      # zsh for internal/shellsuggest, as in the legs above.
       - name: Install zsh
         if: ${{ inputs.probe }}
         timeout-minutes: 25

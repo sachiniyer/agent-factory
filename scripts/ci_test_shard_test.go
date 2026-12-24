@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -26,6 +27,7 @@ case "$1 $2" in
 	empty) exit 0 ;;
 	nodaemon) printf 'example.com/m\nexample.com/m/config\n'; exit 0 ;;
 	onlydaemon) echo "example.com/m/daemon"; exit 0 ;;
+	oneother) printf 'example.com/m\nexample.com/m/daemon\n'; exit 0 ;;
 	*) printf 'example.com/m\nexample.com/m/config\nexample.com/m/daemon\nexample.com/m/mail\n'; exit 0 ;;
 	esac ;;
 "run ./scripts/testshard") exec "$REAL_GO" "$@" ;;
@@ -94,36 +96,59 @@ func TestCITestShardRefusesABadPackageList(t *testing.T) {
 	}
 }
 
-// The healthy path: leg 1 tests every listed package but daemon, and its half
-// of the daemon tests; leg 2 tests only the other half.
-func TestCITestShardRunsTheRightPackages(t *testing.T) {
-	out, calls, err := runShardScript(t, "1", "ok")
-	if err != nil {
-		t.Fatalf("shard 1 failed: %v\n%s", err, out)
+// A shard dealt no package besides daemon fails, rather than going green on
+// its daemon half alone (#8844 review). One other package leaves shard 2's
+// share empty.
+func TestCITestShardRefusesAnEmptyShare(t *testing.T) {
+	out, calls, err := runShardScript(t, "2", "oneother")
+	if err == nil {
+		t.Fatalf("shard 2 succeeded with an empty share:\n%s", out)
 	}
-	var others, daemon string
+	if !strings.Contains(out, "shard 2 was dealt no packages") {
+		t.Fatalf("output does not name the empty share:\n%s", out)
+	}
 	for _, c := range calls {
-		switch {
-		case strings.HasPrefix(c, "test -v -race") && strings.HasSuffix(c, "./daemon/"):
-			daemon = c
-		case strings.HasPrefix(c, "test -v -race"):
-			others = c
+		if strings.HasPrefix(c, "test -v") {
+			t.Fatalf("go test ran with an empty share: %q", c)
 		}
 	}
-	if want := "test -v -race -count=1 -timeout 30m example.com/m example.com/m/config example.com/m/mail"; others != want {
-		t.Fatalf("leg 1 tested %q, want %q", others, want)
+	if out, _, err := runShardScript(t, "1", "oneother"); err != nil {
+		t.Fatalf("shard 1 holds the one package and should run: %v\n%s", err, out)
 	}
-	if !strings.Contains(daemon, "-run ^(?:") {
-		t.Fatalf("leg 1's daemon run has no split regex: %q", daemon)
-	}
+}
 
-	out, calls, err = runShardScript(t, "2", "ok")
-	if err != nil {
-		t.Fatalf("shard 2 failed: %v\n%s", err, out)
-	}
-	for _, c := range calls {
-		if strings.HasPrefix(c, "test -v -race") && !strings.HasSuffix(c, "./daemon/") {
-			t.Fatalf("leg 2 tested more than daemon: %q", c)
+// The healthy path: each shard tests its half of the daemon tests and every
+// second other package, and between them every other package is tested
+// exactly once.
+func TestCITestShardRunsTheRightPackages(t *testing.T) {
+	tested := map[string]int{}
+	for _, shard := range []string{"1", "2"} {
+		out, calls, err := runShardScript(t, shard, "ok")
+		if err != nil {
+			t.Fatalf("shard %s failed: %v\n%s", shard, err, out)
 		}
+		daemonRuns := 0
+		for _, c := range calls {
+			if !strings.HasPrefix(c, "test -v -race -count=1 -timeout 30m") {
+				continue
+			}
+			if strings.HasSuffix(c, "./daemon/") {
+				daemonRuns++
+				if !strings.Contains(c, "-run ^(?:") {
+					t.Fatalf("shard %s's daemon run has no split regex: %q", shard, c)
+				}
+				continue
+			}
+			for _, p := range strings.Fields(strings.TrimPrefix(c, "test -v -race -count=1 -timeout 30m")) {
+				tested[p]++
+			}
+		}
+		if daemonRuns != 1 {
+			t.Fatalf("shard %s ran the daemon tests %d times", shard, daemonRuns)
+		}
+	}
+	want := map[string]int{"example.com/m": 1, "example.com/m/config": 1, "example.com/m/mail": 1}
+	if fmt.Sprint(tested) != fmt.Sprint(want) {
+		t.Fatalf("the shards tested %v, want every other package once: %v", tested, want)
 	}
 }
