@@ -86,10 +86,22 @@ test("an editor asks the editor route and opens at its origin", async (t) => {
 });
 
 test("a full pool keeps the mirror and says so", async (t) => {
-  fetchStub(t, { data: null, error: { message: "full", code: "port_pool_full" } }, 409);
+  fetchStub(t, { data: { reason: "live_tabs" }, error: { message: "full", code: "port_pool_full" } }, 409);
   const r = await portOrigin(opts());
   assert.equal(r.src, "");
   assert.equal(r.notice?.kind, "pool-full");
+  assert.match(r.notice?.text ?? "", /belongs to a live tab/);
+  assert.match(r.notice?.text ?? "", /archive sessions/);
+});
+
+test("an editor refused because its ports served web tabs is told the true reason", async (t) => {
+  fetchStub(t, { data: { reason: "web_served" }, error: { message: "full", code: "port_pool_full" } }, 409);
+  const r = await portOrigin(opts({ isEditor: true }));
+  assert.equal(r.src, "");
+  assert.equal(r.notice?.kind, "pool-full");
+  assert.match(r.notice?.text ?? "", /served a web tab/);
+  assert.match(r.notice?.text ?? "", /Widen the pool/);
+  assert.doesNotMatch(r.notice?.text ?? "", /belongs to a live tab|archive/, "neither would be true, nor help");
 });
 
 test("a pool that is off, or a failure, keeps the mirror silently", async (t) => {

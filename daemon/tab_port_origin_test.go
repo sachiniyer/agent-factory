@@ -536,3 +536,38 @@ func TestTabPort_ReclaimStaysInsideTheCurrentPool(t *testing.T) {
 	got, err := f.m.tabPortFor(f.cs, webTabPortOwner(f.sid, "1111111111111111"))
 	require.ErrorIs(t, err, errTabPortsFull, "got port %d", got)
 }
+
+// The two pool-full refusals share the port_pool_full code, and their envelope
+// data names the reason, so the web UI can say the true one (#8819 review).
+func TestTabPort_PoolFullEnvelopeNamesTheReason(t *testing.T) {
+	decode := func(err error) (string, string) {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		writeHTTPError(rec, httptest.NewRequest(http.MethodPost, "/v1/tab-origin", nil), http.StatusConflict, err)
+		var env struct {
+			Data  struct{ Reason string } `json:"data"`
+			Error struct{ Code string }   `json:"error"`
+		}
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &env))
+		return env.Error.Code, env.Data.Reason
+	}
+
+	f := newWebTabPortFixture(t, "9100-9102")
+	gone := webTabPortOwner(f.sid, "0000000000000000")
+	_, err := f.m.tabPortFor(f.cs, gone)
+	require.NoError(t, err)
+	// An editor whose only possible port served a web tab (a gone one's).
+	_, err = f.m.tabPortFor(f.cs, f.sid)
+	require.ErrorIs(t, err, errTabPortsFull)
+	code, reason := decode(err)
+	assert.Equal(t, apiproto.ErrorCodePortPoolFull, code)
+	assert.Equal(t, poolFullReasonWebServed, reason)
+
+	// A pool whose every port belongs to a live tab.
+	g := newWebTabPortFixture(t, "9100-9101")
+	_, err = g.m.tabPortFor(g.cs, webTabPortOwner(g.sid, "1111111111111111"))
+	require.ErrorIs(t, err, errTabPortsFull)
+	code, reason = decode(err)
+	assert.Equal(t, apiproto.ErrorCodePortPoolFull, code)
+	assert.Equal(t, poolFullReasonLive, reason)
+}

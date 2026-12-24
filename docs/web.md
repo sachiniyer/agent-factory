@@ -821,8 +821,15 @@ old owner's state.
 previewed page sits beside editors. Each port therefore answers only its own page's requests
 (plus a `GET` navigation into it, which is how the web UI frames it), marks every answer
 `Cross-Origin-Resource-Policy: same-origin`, and drops any `Set-Cookie` a dev server sends under
-the name of one of af's own cookies. A tab's page cannot read another tab, an editor, af's API or
-the web UI's token.
+the name of one of af's own cookies. A tab's page cannot read another tab's responses or
+storage, an editor, af's API or the web UI's token.
+
+**Cookies are shared between the ports.** Browsers scope cookies by host name, not by port, so
+an app's own cookies on one pool port are sent to the pages on every other port of that host
+name, and a page there can read them unless they are `HttpOnly`. Two apps that use the same
+cookie name overwrite each other's. This is how cookies behave on `localhost` already, where
+dev servers on different ports share one jar. af's own cookies are `HttpOnly`, carry the port
+in their name, and are never forwarded to a dev server.
 
 When a tab stays on the shared address, its pane says why, once, in a notice you can dismiss
 (it does not return for that tab): every port of the pool belongs to a live tab (a full pool

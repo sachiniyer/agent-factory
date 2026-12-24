@@ -45,10 +45,36 @@ const webTabPortOwnerPrefix = "tab:"
 // UI can say the pool is full rather than show a generic failure.
 var errTabPortsFull error = poolFullError{}
 
-type poolFullError struct{}
+// errTabPortsWebServed is the same refusal for an editor whose only possible
+// ports have all served a web tab, which an editor never reuses. Same error code;
+// its envelope data says {"reason": "web_served"}, because archiving sessions
+// does not help there, only widening the pool does, and the web UI says so.
+var errTabPortsWebServed error = poolFullError{webServed: true}
+
+type poolFullError struct{ webServed bool }
 
 func (poolFullError) Error() string        { return "the tab origin port pool is full" }
 func (poolFullError) APIErrorCode() string { return apiproto.ErrorCodePortPoolFull }
+
+// Is makes every poolFullError match errTabPortsFull, whatever its reason.
+func (poolFullError) Is(target error) bool {
+	_, ok := target.(poolFullError)
+	return ok
+}
+
+// EnvelopeData is the refusal's machine-readable reason (writeHTTPError).
+func (e poolFullError) EnvelopeData() any {
+	if e.webServed {
+		return map[string]string{"reason": poolFullReasonWebServed}
+	}
+	return map[string]string{"reason": poolFullReasonLive}
+}
+
+// The two reasons a pool is full.
+const (
+	poolFullReasonLive      = "live_tabs"
+	poolFullReasonWebServed = "web_served"
+)
 
 // webTabPortOwner is the allocation owner for one web tab. Session ids and tab
 // ids never contain "/", so the key splits back unambiguously.

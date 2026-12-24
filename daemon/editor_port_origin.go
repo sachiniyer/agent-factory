@@ -309,7 +309,7 @@ func (m *Manager) tabPortFor(cs *controlServer, owner string) (int, error) {
 			// tainted holds every port this editor could otherwise have had, free or
 			// reclaimable. Saying "belongs to a live tab" then would be untrue.
 			if len(tainted) > 0 {
-				return 0, fmt.Errorf("%w: every port in network.tab_origin_ports that is free or could be taken back has served a web tab, and an editor never reuses one (a page of that tab could still be open); widen the pool (for example 9100-9139)", errTabPortsFull)
+				return 0, fmt.Errorf("%w: every port in network.tab_origin_ports that is free or could be taken back has served a web tab, and an editor never reuses one (a page of that tab could still be open); widen the pool (for example 9100-9139)", errTabPortsWebServed)
 			}
 			return 0, fmt.Errorf("%w: every port in network.tab_origin_ports (%d) belongs to a live tab; widen the pool (for example 9100-9139)", errTabPortsFull, len(pool))
 		}

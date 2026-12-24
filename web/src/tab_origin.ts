@@ -54,8 +54,17 @@ export function serveCommand(pool: string, loc: { protocol: string } = globalThi
   return `for p in ${parts.join(" ")}; do tailscale serve --bg ${flag}=$p 127.0.0.1:$p; done`;
 }
 
-/** The notice for a pool with no free port. */
-export function poolFullNotice(isEditor: boolean): TabNotice {
+/** The notice for a pool with no port to give. `webServed` is the daemon's
+ *  other reason, an editor's only: every port it could take has served a web
+ *  tab, which an editor never reuses, so archiving does not help. */
+export function poolFullNotice(isEditor: boolean, webServed = false): TabNotice {
+  if (webServed) {
+    return {
+      kind: "pool-full",
+      text: "Every port in network.tab_origin_ports that this editor could use has served a web tab, and an editor never reuses one, so it is on the shared address. Widen the pool, then reload.",
+      commands: [],
+    };
+  }
   return {
     kind: "pool-full",
     text: `Every port in network.tab_origin_ports belongs to a live tab, so this ${isEditor ? "editor" : "tab"} is on the shared address. Widen the pool, or archive sessions you are done with, then reload.`,
@@ -130,14 +139,14 @@ export async function portOrigin(o: PortOriginOptions): Promise<PortOriginResult
   const url = o.isEditor ? `/v1/editor-origin?${q}` : `/v1/tab-origin?${q}&tab=${encodeURIComponent(o.tabId)}`;
   const headers: Record<string, string> = { "Content-Type": "application/json" };
   if (o.token !== "") headers.Authorization = `Bearer ${o.token}`;
-  let env: Envelope<{ origin?: string; bootstrap_url?: string }>;
+  let env: Envelope<{ origin?: string; bootstrap_url?: string; reason?: string }>;
   try {
     const resp = await fetch(url, { method: "POST", headers, body: "{}", cache: "no-store" });
     env = await resp.json();
   } catch {
     return none;
   }
-  if (env?.error?.code === "port_pool_full") return { ...none, notice: poolFullNotice(o.isEditor) };
+  if (env?.error?.code === "port_pool_full") return { ...none, notice: poolFullNotice(o.isEditor, env.data?.reason === "web_served") };
   const origin = env?.data?.origin;
   const boot = env?.data?.bootstrap_url;
   if (env?.error != null || !origin || !boot) return none;
