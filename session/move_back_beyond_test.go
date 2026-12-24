@@ -22,9 +22,14 @@ const fakeNetworkOrigin = "https://git.example.invalid/origin.git"
 // directory), and the session's checkout as a linked worktree on af/s, holding
 // a commit, an untracked and an ignored file of its own, which the move carries
 // or discards.
+//
+// Its root is canonical (#8825): git reports a worktree by its resolved path,
+// so on macOS, where t.TempDir is under the /var symlink, an expectation built
+// from the uncanonical spelling would never match. The subtest that names the
+// checkout through a symlink is what holds the product to resolving it.
 func sandboxRepoFixture(t *testing.T) (clone, checkout string) {
 	t.Helper()
-	d := t.TempDir()
+	d := canonicalTempDir(t)
 	origin := filepath.Join(d, "origin.git")
 	gitIn(t, d, "init", "-q", "--bare", "-b", "main", origin)
 	seed := filepath.Join(d, "seed")
@@ -65,6 +70,22 @@ func TestMoveBackRefusesWhatLiesOutsideTheCheckout(t *testing.T) {
 		clone, checkout := sandboxRepoFixture(t)
 		f := moveBackFacts(t, clone, checkout)
 		require.NotNil(t, f.Beyond, "measured, and marked as measured")
+		require.Equal(t, MoveBackBeyond{Clone: BeyondClone{Path: clone}}, *f.Beyond)
+		require.Equal(t, []string{"run.log"}, f.Ignored)
+		require.NoError(t, MoveBackRefusal(f, true, confirmed(f)))
+	})
+
+	t.Run("a checkout and clone named through a symlink are still the session's own", func(t *testing.T) {
+		// #8825: what a macOS sandbox under /var meets on every move back. The
+		// checkout is compared with git's resolved worktree list by its
+		// resolved path, so it is not read as another worktree, and the clone
+		// is reported as git names it.
+		clone, checkout := sandboxRepoFixture(t)
+		link := filepath.Join(canonicalTempDir(t), "link")
+		require.NoError(t, os.Symlink(filepath.Dir(clone), link))
+		viaLink := func(p string) string { return filepath.Join(link, filepath.Base(p)) }
+		f := moveBackFacts(t, viaLink(clone), viaLink(checkout))
+		require.NotNil(t, f.Beyond)
 		require.Equal(t, MoveBackBeyond{Clone: BeyondClone{Path: clone}}, *f.Beyond)
 		require.Equal(t, []string{"run.log"}, f.Ignored)
 		require.NoError(t, MoveBackRefusal(f, true, confirmed(f)))
