@@ -566,6 +566,16 @@ func (cs *controlServer) serveWebTabRoute(w http.ResponseWriter, r *http.Request
 				opaqueCORSRequest(resp.Request.Header) && !corsAdmitsOpaque(resp.Header) {
 				cs.manager.noteWebTabBlocked(route.sessionID, route.tabID)
 			}
+			// A web tab's pool port is never cached by the browser, whatever the dev
+			// server asks for (#8816 review). Its port can go to another tab, and on a
+			// plain-HTTP pool nothing can clear the HTTP cache (Clear-Site-Data needs a
+			// secure context), so the next tab would be shown the former tab's cached
+			// page, running with the new owner's key. no-store rather than Vary or
+			// revalidation: a validator from the former tab's server could be answered
+			// 304 by the next one. An editor's port keeps its caching.
+			if route.poolPort && tabKind == session.TabKindWeb {
+				resp.Header.Set("Cache-Control", "no-store")
+			}
 			// The upstream ANSWERED, so whatever it says, this is not an af-generated
 			// failure — strip any marker it set before the client can read it as one
 			// (#1909). Without this an app could forge af's own dead-server verdict

@@ -852,6 +852,27 @@ same-origin with a shell in the worktree. A web tab may be given a port another 
 close a preview's other windows before deleting it if the next tab's content matters. A web tab
 prefers a port that has already served one, so the ports editors can still use last longer.
 
+That mark is kept for good, so a busy pool can run out of ports an editor may take; the error
+then says so. The way out is to move the pool to a fresh range (`af config set
+network.tab_origin_ports 9200-9219`, and expose those ports), once no browser still has a page
+of an old one open. A rollback to a release before this one forgets the mark and may give a web
+tab's port to an editor; this release moves such an editor to a clean port when it is next
+opened.
+
+**Ports share one site, and af accounts for it.** To the browser, every port of one host name
+is the same site, so:
+
+- a pool port may be framed only by itself and by the web UI addresses that opened it
+  (`Content-Security-Policy: frame-ancestors`), so a page on another port cannot frame an
+  editor and overlay it;
+- af reads every value a browser sends for its key and epoch cookies, so a page on another port
+  that sets a cookie of the same name cannot lock an editor out or force its storage to be
+  cleared (a page can still push af's cookies out of the browser by flooding the host's cookie
+  jar, which only means opening the tab again);
+- a web tab's port answers `Cache-Control: no-store`, whatever its dev server asks for, because
+  on a plain-HTTP pool nothing can clear the HTTP cache when the port goes to another tab. An
+  editor's port keeps its caching.
+
 Unset (the default), nothing is bound and a remote viewer keeps the same-origin mirror. If the
 pool is full (every port belongs to a live tab) the editor stays on the same-origin mirror and the daemon's error names
 `network.tab_origin_ports`. Both apply to a local session only: an off-box session's editor

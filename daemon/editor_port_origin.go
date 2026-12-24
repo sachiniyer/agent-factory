@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -76,11 +77,15 @@ type editorPortOrigins struct {
 	// webServed marks every port that has ever served a web tab (#8816), which an
 	// editor never takes (tabPortFor).
 	webServed map[int]bool
-	loaded    bool
-	servers   map[int]*http.Server
-	keys      map[string]string
-	boots     map[string]editorBootstrap
-	now       func() time.Time
+	// framers is, per owner, the web UI origins that minted its bootstraps, most
+	// recent first and at most maxFramersPerOwner: the only pages besides the port
+	// itself that may frame it (frameAncestors). In memory, like the keys.
+	framers map[string][]string
+	loaded  bool
+	servers map[int]*http.Server
+	keys    map[string]string
+	boots   map[string]editorBootstrap
+	now     func() time.Time
 	// listen is a seam so tests need not bind a pool port.
 	listen func(port int) (net.Listener, error)
 }
@@ -91,6 +96,7 @@ func newEditorPortOrigins() *editorPortOrigins {
 		epochs:    map[int]string{},
 		freed:     map[int]int64{},
 		webServed: map[int]bool{},
+		framers:   map[string][]string{},
 		servers:   map[int]*http.Server{},
 		keys:      map[string]string{},
 		boots:     map[string]editorBootstrap{},
@@ -189,7 +195,7 @@ func (e *editorPortOrigins) saveLocked() error {
 	for p := range e.webServed {
 		doc.WebServed = append(doc.WebServed, p)
 	}
-	sortPorts(doc.WebServed)
+	slices.Sort(doc.WebServed)
 	data, err := json.Marshal(doc)
 	if err != nil {
 		return err
@@ -240,10 +246,20 @@ func (m *Manager) tabPortFor(cs *controlServer, owner string) (int, error) {
 	for _, p := range pool {
 		inPool[p] = true
 	}
+	_, _, isWeb := parseWebTabPortOwner(sessionID)
 	port, ok := e.alloc[sessionID]
 	if ok && !inPool[port] {
 		ok = false // the pool moved; the old port is no longer ours to serve
 		delete(e.alloc, sessionID)
+	}
+	if ok && !isWeb && e.webServed[port] {
+		// An editor sitting on a port that has served a web tab, which only an
+		// older binary could have arranged (it neither kept nor honoured the mark):
+		// move it to a clean port rather than keep serving it there.
+		ok = false
+		delete(e.alloc, sessionID)
+		e.freed[port] = e.now().Unix()
+		e.dropServerLocked(port)
 	}
 	if !ok {
 		used := map[int]bool{}
@@ -259,7 +275,6 @@ func (m *Manager) tabPortFor(cs *controlServer, owner string) (int, error) {
 			}
 			return out
 		}
-		_, _, isWeb := parseWebTabPortOwner(sessionID)
 		// An editor never takes a port that has served a web tab (#8816 review). A
 		// page of that former web tab may still be open in another window or a popup
 		// it opened, and once this browser bootstraps the editor its requests would
@@ -491,6 +506,7 @@ func (e *editorPortOrigins) invalidate(sessionID string) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	delete(e.keys, sessionID)
+	delete(e.framers, sessionID)
 	for tok, b := range e.boots {
 		if b.sessionID == sessionID {
 			delete(e.boots, tok)
@@ -503,6 +519,49 @@ func (e *editorPortOrigins) keyMatches(sessionID, presented string) bool {
 	defer e.mu.Unlock()
 	key := e.keys[sessionID]
 	return key != "" && presented != "" && subtle.ConstantTimeCompare([]byte(key), []byte(presented)) == 1
+}
+
+// keyMatchesAny is keyMatches over every presented value (cookieValues).
+func (e *editorPortOrigins) keyMatchesAny(owner string, presented []string) bool {
+	e.mu.Lock()
+	key := e.keys[owner]
+	e.mu.Unlock()
+	return anyMatches(key, presented)
+}
+
+// anyMatches reports whether any presented value equals want, comparing each in
+// constant time. Empty never matches.
+func anyMatches(want string, presented []string) bool {
+	if want == "" {
+		return false
+	}
+	ok := false
+	for _, v := range presented {
+		if v != "" && subtle.ConstantTimeCompare([]byte(want), []byte(v)) == 1 {
+			ok = true
+		}
+	}
+	return ok
+}
+
+// cookieValues is every value r carries for the cookie name, in the order sent.
+//
+// Not r.Cookie, which returns only the first: cookies are scoped by host, not
+// port, so a page on another pool port can set a cookie of the SAME name with a
+// longer Path, which the browser sends first (#8816 review, "cookie tossing").
+// It cannot overwrite the real HttpOnly Path=/ cookie, so the real value is still
+// in the list; accepting a match anywhere in it keeps a tossed value from locking
+// an editor out or forcing its storage to be cleared on every open. Accepting any
+// match is safe because keys and epochs are random: a page cannot plant one that
+// matches.
+func cookieValues(r *http.Request, name string) []string {
+	var out []string
+	for _, c := range r.Cookies() {
+		if c.Name == name {
+			out = append(out, c.Value)
+		}
+	}
+	return out
 }
 
 func (e *editorPortOrigins) epochFor(port int) string {
@@ -528,11 +587,25 @@ func (cs *controlServer) editorPortHandler(port int, w http.ResponseWriter, r *h
 	// sid is the port's OWNER: a session id for an editor, or webTabPortOwner for
 	// a web tab (#8816). Keys, bootstraps and epochs are all per owner.
 	sid, ok := m.editorPorts.sessionForPort(port)
+	// Every answer of a pool port, the daemon's own pages included, may be framed
+	// only by itself and by the web UI addresses that minted this owner's
+	// bootstrap (#8816 review): a page on a sibling port is the same SITE, so
+	// SameSite=Strict sends it the key cookie, and without this it could frame a
+	// signed-in editor and overlay it. Set before anything is written; a proxied
+	// app's own CSP is added beside it by the proxy, and policies intersect.
+	w.Header().Set("Content-Security-Policy", m.editorPorts.frameAncestors(sid))
 	if !ok {
 		writeEditorPortExpiredPage(w)
 		return
 	}
 	_, _, webTab := parseWebTabPortOwner(sid)
+	if webTab {
+		// A web tab's port is not cached by the browser (#8816 review): on a
+		// plain-HTTP pool no script can clear the HTTP cache, so a reused port
+		// would otherwise show the former tab's cached page, running as the new
+		// owner. The proxy overrides the app's own caching the same way.
+		w.Header().Set("Cache-Control", "no-store")
+	}
 	if d := poolPortCrossOriginRefusal(r, editorPortAllowedHosts(cs)); d != nil {
 		refuseCrossSite(w, r, d)
 		return
@@ -578,7 +651,7 @@ func (cs *controlServer) editorPortHandler(port int, w http.ResponseWriter, r *h
 		if webTab {
 			next = bootstrapNext(r.URL.Query().Get("next"))
 		}
-		if ec, err := r.Cookie(editorPortEpochCookieName(port)); err == nil && epoch != "" && ec.Value == epoch {
+		if anyMatches(epoch, cookieValues(r, editorPortEpochCookieName(port))) {
 			http.Redirect(w, r, next, http.StatusSeeOther)
 			return
 		}
@@ -588,8 +661,7 @@ func (cs *controlServer) editorPortHandler(port int, w http.ResponseWriter, r *h
 		writeEditorPortClearPage(w, webTab, next)
 		return
 	}
-	c, err := r.Cookie(editorPortCookieName(port))
-	if err != nil || !m.editorPorts.keyMatches(sid, c.Value) {
+	if !m.editorPorts.keyMatchesAny(sid, cookieValues(r, editorPortCookieName(port))) {
 		w.WriteHeader(http.StatusUnauthorized)
 		writeTabPortExpiredPage(w, webTab)
 		return
@@ -692,6 +764,7 @@ func (cs *controlServer) editorOriginHandler(w http.ResponseWriter, r *http.Requ
 		writeHTTPError(w, r, status, err)
 		return
 	}
+	m.editorPorts.allowFramer(sid, webUIOrigin(r))
 	tok, err := m.editorPorts.mintBootstrap(sid)
 	if err != nil {
 		writeHTTPError(w, r, http.StatusInternalServerError, err)
@@ -748,13 +821,4 @@ func writeEditorPortClearPage(w http.ResponseWriter, webTab bool, next string) {
 	_, _ = fmt.Fprintf(w, `<!doctype html><meta charset="utf-8"><title>Opening %s…</title>`+
 		`<noscript><meta http-equiv="refresh" content="0;url=%s"></noscript>`+
 		`<p>Opening %s…</p><script>%s</script>`, what, html.EscapeString(next), what, script)
-}
-
-// sortPorts sorts ports ascending, so the store file is stable.
-func sortPorts(a []int) {
-	for i := 1; i < len(a); i++ {
-		for j := i; j > 0 && a[j-1] > a[j]; j-- {
-			a[j-1], a[j] = a[j], a[j-1]
-		}
-	}
 }

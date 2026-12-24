@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"encoding/json"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -41,6 +42,10 @@ func newUpstreamRecorder(t *testing.T, body string) *upstreamRecorder {
 		// What a careless or hostile dev server might answer: a grant to everyone,
 		// its own cookie, and a cookie named like af's key for another port.
 		w.Header().Set("Access-Control-Allow-Origin", "*")
+		// Its own CSP (which must keep applying beside af's), a frame-ancestors
+		// that would let anyone frame it, and a year of caching.
+		w.Header().Set("Content-Security-Policy", "img-src 'self'; frame-ancestors *")
+		w.Header().Set("Cache-Control", "max-age=31536000, immutable")
 		w.Header().Add("Set-Cookie", "app=1; Path=/; SameSite=Lax")
 		w.Header().Add("Set-Cookie", editorPortCookiePrefix+"9101=forged; Path=/")
 		w.Header().Add("Set-Cookie", editorPortCookiePrefix+"epoch_9101=forged; Path=/")
@@ -570,4 +575,126 @@ func TestTabPort_PoolFullEnvelopeNamesTheReason(t *testing.T) {
 	code, reason = decode(err)
 	assert.Equal(t, apiproto.ErrorCodePortPoolFull, code)
 	assert.Equal(t, poolFullReasonLive, reason)
+}
+
+// Cookie tossing (#8816 independent review, P2-1): a page on another pool port
+// sets a same-named cookie with a longer Path, which the browser sends first.
+// The real value is still presented, and it is enough.
+func TestEditorPort_ATossedCookieDoesNotLockAnEditorOutOrWipeIt(t *testing.T) {
+	f := newEditorPortFixture(t)
+	first := f.bootstrapRaw(t, f.sidA, f.portA)
+	key := editorPortCookie(first, editorPortCookieName(f.portA))
+	epoch := editorPortCookie(first, editorPortEpochCookieName(f.portA))
+	require.NotNil(t, key)
+	require.NotNil(t, epoch)
+	tossedKey := &http.Cookie{Name: key.Name, Value: "TOSSED"}
+	tossedEpoch := &http.Cookie{Name: epoch.Name, Value: "TOSSED"}
+
+	// The tossed key comes first; the editor still loads.
+	assert.Equal(t, http.StatusOK, f.do(f.portA, "/static/workbench.js", tossedKey, key).Code)
+	// Only tossed values: refused, as before.
+	assert.Equal(t, http.StatusUnauthorized, f.do(f.portA, "/static/workbench.js", tossedKey).Code)
+
+	// A tossed epoch ahead of the real one no longer forces the clear page.
+	rec := f.bootstrapRaw(t, f.sidA, f.portA, tossedEpoch, epoch)
+	assert.Equal(t, http.StatusSeeOther, rec.Code, "the browser's real epoch matches, so its storage is kept")
+	assert.Empty(t, rec.Header().Get("Clear-Site-Data"))
+}
+
+// Framing (P2-2): every pool-port answer may be framed only by the port itself and
+// the web UI origins that minted its bootstraps.
+func TestTabPort_OnlyTheWebUICanFrameAPoolPort(t *testing.T) {
+	f := newWebTabPortFixture(t, "9100-9103")
+	mint := func(origin string) {
+		req := httptest.NewRequest(http.MethodPost, "/v1/tab-origin?session="+url.QueryEscape(f.sid)+"&tab="+url.QueryEscape(f.tabA), nil)
+		req.Host = "box.tailnet.ts.net"
+		if origin != "" {
+			req.Header.Set("Origin", origin)
+		}
+		rec := httptest.NewRecorder()
+		f.cs.tabOriginHandler(rec, req)
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	}
+	mint("http://127.0.0.1:8899")
+	mint("https://box.tailnet.ts.net")
+	mint("http://evil\r\nX: y") // not an origin: ignored
+	key, epoch, _ := f.bootstrap(t, f.tabA, f.portA)
+
+	want := "frame-ancestors 'self' https://box.tailnet.ts.net http://127.0.0.1:8899"
+	rec := f.get(f.portA, "/a/", key, epoch)
+	require.Equal(t, http.StatusOK, rec.Code)
+	csp := rec.Result().Header.Values("Content-Security-Policy")
+	require.NotEmpty(t, csp)
+	assert.Equal(t, want, csp[0])
+	assert.Contains(t, csp, "img-src 'self'", "the app's own policy still applies, beside af's")
+	for _, v := range csp {
+		assert.NotContains(t, v, "frame-ancestors *")
+	}
+	// The daemon's own pages carry it too: the probe (which the web UI frames) and
+	// a refusal.
+	assert.Equal(t, want, f.get(f.portA, editorPortProbePath).Header().Get("Content-Security-Policy"))
+	assert.Equal(t, want, f.get(f.portA, "/a/").Header().Get("Content-Security-Policy"))
+	// Another owner's port knows nothing of these web UIs.
+	assert.Equal(t, "frame-ancestors 'self'", f.get(f.portB, editorPortProbePath).Header().Get("Content-Security-Policy"))
+
+	// Bounded: the most recent maxFramersPerOwner.
+	for i := 0; i < 6; i++ {
+		f.m.editorPorts.allowFramer("o", fmt.Sprintf("http://h%d:1", i))
+	}
+	assert.Equal(t, "frame-ancestors 'self' http://h5:1 http://h4:1 http://h3:1 http://h2:1", f.m.editorPorts.frameAncestors("o"))
+}
+
+func TestWebUIOrigin(t *testing.T) {
+	for origin, want := range map[string]string{
+		"https://Box.Tailnet.ts.net": "https://box.tailnet.ts.net",
+		"http://127.0.0.1:8899":      "http://127.0.0.1:8899",
+		"http://[::1]:8899":          "http://[::1]:8899",
+		"http://x.example/path":      "",
+		"javascript:alert(1)":        "",
+		"http://a b":                 "",
+		"http://h;frame-ancestors *": "",
+	} {
+		req := httptest.NewRequest(http.MethodPost, "/v1/tab-origin", nil)
+		req.Header.Set("Origin", origin)
+		assert.Equal(t, want, webUIOrigin(req), origin)
+	}
+	// No Origin: the address the request reached.
+	req := httptest.NewRequest(http.MethodPost, "/v1/tab-origin", nil)
+	req.Host = "box.tailnet.ts.net"
+	req.Header.Set("X-Forwarded-Proto", "https")
+	assert.Equal(t, "https://box.tailnet.ts.net", webUIOrigin(req))
+}
+
+// HTTP cache on reuse (P2-3): a web tab's port is never cached, whatever its dev
+// server asks; an editor's port keeps its caching.
+func TestTabPort_AWebTabsPortIsNeverCached(t *testing.T) {
+	f := newWebTabPortFixture(t, "9100-9103")
+	key, epoch, _ := f.bootstrap(t, f.tabA, f.portA)
+	rec := f.get(f.portA, "/a/", key, epoch)
+	require.Equal(t, http.StatusOK, rec.Code)
+	for _, v := range rec.Result().Header.Values("Cache-Control") {
+		assert.Equal(t, "no-store", v)
+	}
+	assert.NotEmpty(t, rec.Result().Header.Values("Cache-Control"))
+	// The daemon's own answers on that port too.
+	assert.Equal(t, "no-store", f.get(f.portA, "/a/").Header().Get("Cache-Control"))
+
+	e := newEditorPortFixture(t)
+	a := e.bootstrap(t, e.sidA, e.portA)
+	assert.Empty(t, e.do(e.portA, "/static/x.js", a).Header().Get("Cache-Control"), "an editor's caching is its own")
+}
+
+// Downgrade (P3-1): an editor found on a port that has served a web tab (only an
+// older binary can arrange that) is moved to a clean port.
+func TestTabPort_AnEditorOnAWebServedPortIsReHomed(t *testing.T) {
+	f := newWebTabPortFixture(t, "9100-9103")
+	ed, err := f.m.tabPortFor(f.cs, f.sid)
+	require.NoError(t, err)
+	f.m.editorPorts.mu.Lock()
+	f.m.editorPorts.webServed[ed] = true
+	f.m.editorPorts.mu.Unlock()
+	again, err := f.m.tabPortFor(f.cs, f.sid)
+	require.NoError(t, err)
+	assert.NotEqual(t, ed, again)
+	assert.False(t, f.m.editorPorts.webServed[again])
 }
