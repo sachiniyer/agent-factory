@@ -1489,6 +1489,24 @@
       "notes": "Documented in code: 'A web tab is deliberately absent: its target comes from whatever an agent is running, so it stays CLI/API-created' (web/src/ui.ts:145-148, docs/web.md). Both UIs RENDER existing web tabs; only creation is CLI/API-scoped."
     },
     {
+      "id": "session.tab.web.own-origin",
+      "title": "Show a local web tab on an origin of its own, and say why when it is on the shared mirror",
+      "tui": {
+        "status": "n/a",
+        "pointer": ""
+      },
+      "web": {
+        "status": "yes",
+        "pointer": "web/src/tab_origin.ts:401 ownOrigin; web/src/split.ts:1928 webTabBlocked"
+      },
+      "cli": {
+        "status": "yes",
+        "pointer": "config/configset_keys.go:107 af config set network.tab_origin_ports"
+      },
+      "verdict": "deliberate",
+      "notes": "#8816. A web tab is rendered only by the web UI (the TUI shows a placeholder: a terminal cannot frame a page), so where the page runs, and what the pane says about it, is a web-only surface. The web UI puts a local web tab on a port of network.tab_origin_ports (POST /v1/tab-origin, daemon/tab_port_origin.go:215) or the *.localhost preview origin, else on the shared /v1/webtab/ mirror, and shows a static, dismissible notice when the pool is full, its port is not reachable from this browser, or the page's own requests are refused on the mirror (the webtab.blocked event, daemon/webtab_blocked.go:116). The CLI half is the pool's config key; a CLI user opens the tab's address in their own browser."
+    },
+    {
       "id": "session.tab.rename",
       "title": "Rename a tab",
       "tui": {

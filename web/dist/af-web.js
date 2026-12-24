@@ -7439,46 +7439,6 @@ async function reorderTab(id, title, tabName, index, tabId, token2) {
   return af("ReorderTab", { id, title, repo_id: "", tab_id: tabId, tab_name: tabName, new_index: index }, token2);
 }
 var WEBTAB_ERROR_HEADER = "x-af-webtab-error";
-async function fetchPreviewOrigin(sessionId, tabId, token2) {
-  const url = `/v1/preview-auth?session=${encodeURIComponent(sessionId)}&tab=${encodeURIComponent(tabId)}`;
-  const headers = {};
-  if (token2 !== "") {
-    headers.Authorization = `Bearer ${token2}`;
-  }
-  try {
-    const resp = await fetch(url, { method: "GET", headers, cache: "no-store" });
-    if (!resp.ok) {
-      return "";
-    }
-    const env = await resp.json();
-    if (env?.error != null) {
-      return "";
-    }
-    return env?.data?.origin ?? "";
-  } catch {
-    return "";
-  }
-}
-async function fetchEditorPortOrigin(sessionId, token2) {
-  const url = `/v1/editor-origin?session=${encodeURIComponent(sessionId)}`;
-  const headers = { "Content-Type": "application/json" };
-  if (token2 !== "") {
-    headers.Authorization = `Bearer ${token2}`;
-  }
-  try {
-    const resp = await fetch(url, { method: "POST", headers, body: "{}", cache: "no-store" });
-    if (!resp.ok) {
-      return null;
-    }
-    const env = await resp.json();
-    if (env?.error != null || !env?.data?.origin || !env?.data?.bootstrap_url) {
-      return null;
-    }
-    return { origin: env.data.origin, bootstrapUrl: env.data.bootstrap_url };
-  } catch {
-    return null;
-  }
-}
 async function probeWebTab(path, token2, timeoutMs) {
   const headers = {};
   if (token2 !== "") {
@@ -16860,11 +16820,6 @@ function canUsePreviewOrigin(loc) {
   }
   return isLoopbackHost(loc.hostname);
 }
-function previewOriginSrc(origin, target) {
-  const base = `${origin.replace(/\/$/, "")}/${targetPathOf(target)}`;
-  const query = targetQueryOf(target);
-  return query ? `${base}?${query}` : base;
-}
 function webSandbox(isVSCode, onPreviewOrigin) {
   const base = "allow-scripts allow-forms allow-popups allow-modals";
   if (isVSCode) {
@@ -16932,84 +16887,6 @@ function webFallbackMs() {
   const override = globalThis.__afWebtabFallbackMs;
   return typeof override === "number" ? override : 2500;
 }
-var PREVIEW_PROBE_HOST = "afprobe.localhost";
-var PREVIEW_PROBE_MESSAGE = "af-preview-origin-ok";
-var EDITOR_PROBE_MESSAGE = "af-editor-origin-ok";
-var EDITOR_PROBE_PATH = "/_af/editor-probe";
-function previewProbeMs() {
-  const override = globalThis.__afPreviewProbeMs;
-  return typeof override === "number" ? override : 2500;
-}
-var previewReachable = /* @__PURE__ */ new Map();
-function previewOriginReachable(origin, fresh = false) {
-  let port;
-  try {
-    port = new URL(origin).port;
-  } catch {
-    return Promise.resolve(false);
-  }
-  return framedReachable(port, `http://${PREVIEW_PROBE_HOST}:${port}/`, PREVIEW_PROBE_MESSAGE, fresh);
-}
-function editorOriginReachable(origin, fresh = false) {
-  let key;
-  try {
-    key = "editor:" + new URL(origin).origin;
-  } catch {
-    return Promise.resolve(false);
-  }
-  return framedReachable(key, new URL(EDITOR_PROBE_PATH, origin).href, EDITOR_PROBE_MESSAGE, fresh);
-}
-function editorOriginUnreachableMessage(origin) {
-  let port = "";
-  try {
-    port = new URL(origin).port;
-  } catch {
-  }
-  const which = port !== "" ? `port ${port}` : "the editor port";
-  return `This editor's own address (${which}) is not reachable from this browser, so it is shown on the shared address instead. Expose ${which} the same way as the af port (for example \`tailscale serve --tcp=${port} tcp://127.0.0.1:${port}\`).`;
-}
-function framedReachable(port, probeSrc, probeMessage, fresh) {
-  if (fresh) {
-    previewReachable.delete(port);
-  } else {
-    const cached = previewReachable.get(port);
-    if (cached !== void 0) {
-      return cached;
-    }
-  }
-  const probe = new Promise((resolve) => {
-    const frame = document.createElement("iframe");
-    frame.setAttribute("sandbox", "allow-scripts");
-    frame.setAttribute("referrerpolicy", "no-referrer");
-    frame.setAttribute("aria-hidden", "true");
-    frame.style.display = "none";
-    let done = false;
-    const finish = (ok) => {
-      if (done) {
-        return;
-      }
-      done = true;
-      window.clearTimeout(timer);
-      window.removeEventListener("message", onMessage);
-      frame.remove();
-      if (!ok && previewReachable.get(port) === probe) {
-        previewReachable.delete(port);
-      }
-      resolve(ok);
-    };
-    const onMessage = (e) => {
-      if (e.source === frame.contentWindow && e.data === probeMessage) {
-        finish(true);
-      }
-    };
-    const timer = window.setTimeout(() => finish(false), previewProbeMs());
-    window.addEventListener("message", onMessage);
-    frame.src = probeSrc;
-    document.body.appendChild(frame);
-  });
-  previewReachable.set(port, probe);
-  return probe;
-}
 function hostLabel(target) {
   try {
     return new URL(target).host;
@@ -17019,6 +16896,13 @@ function hostLabel(target) {
 }
 function probeFallbackMsg(health, host) {
   return health === "unreachable" ? `Could not reach the daemon to check ${host}.` : `No dev server is answering at ${host} yet.`;
+}
+var tabOriginChunk = null;
+function loadTabOrigin() {
+  return tabOriginChunk ??= import(new URL("./lazy/tab-origin.js", import.meta.url).href).catch((e) => {
+    tabOriginChunk = null;
+    throw e;
+  });
 }
 var SplitView = class {
   constructor(host, cb, narrow = isPhone) {
@@ -17972,7 +17856,11 @@ var SplitView = class {
     fbRetry.textContent = "Retry";
     fbRetry.hidden = true;
     fallback.append(fbMsg, fbLink, fbRetry);
-    wrap.append(bar, frame, fallback);
+    const notice = el("div", "af-webpane-notices");
+    notice.hidden = true;
+    pane.webNotice = notice;
+    pane.webMirror = false;
+    wrap.append(bar, notice, frame, fallback);
     pane.host.replaceChildren(wrap);
     if (this.archived) {
       fallback.classList.add("af-webpane-archived");
@@ -18030,35 +17918,30 @@ var SplitView = class {
     };
     const external = !proxied;
     let previewSrcOnce = null;
-    let editorPortBootstrap = false;
-    let editorPortOpenHref = "";
+    let portBootstrap = false;
+    let portOpenHref = "";
     const resolvePreviewSrc = (fresh) => {
-      if (fresh || editorPortBootstrap) {
+      if (fresh || portBootstrap) {
         previewSrcOnce = null;
-        editorPortBootstrap = false;
-        editorPortOpenHref = "";
-      }
-      if (previewSrcOnce === null && isVSCode && mayUsePreviewOrigin && !this.archived && !canUsePreviewOrigin(window.location)) {
-        previewSrcOnce = fetchEditorPortOrigin(sessionId, this.token ?? "").then(async (r) => {
-          if (r === null) {
-            return "";
-          }
-          if (!await editorOriginReachable(r.origin, fresh)) {
-            console.warn(editorOriginUnreachableMessage(r.origin));
-            return "";
-          }
-          editorPortBootstrap = true;
-          editorPortOpenHref = r.origin;
-          return r.bootstrapUrl;
-        });
+        portBootstrap = false;
+        portOpenHref = "";
       }
       if (previewSrcOnce === null) {
-        previewSrcOnce = mayUsePreviewOrigin && !this.archived && canUsePreviewOrigin(window.location) ? fetchPreviewOrigin(sessionId, realId, this.token ?? "").then(async (origin) => {
-          if (origin === "") {
-            return "";
-          }
-          return await previewOriginReachable(origin, fresh) ? previewOriginSrc(origin, target) : "";
-        }) : Promise.resolve("");
+        previewSrcOnce = mayUsePreviewOrigin && !this.archived ? loadTabOrigin().then(async (m) => {
+          const r = await m.ownOrigin({
+            isEditor: isVSCode,
+            sameMachine: canUsePreviewOrigin(window.location),
+            sessionId,
+            tabId: realId,
+            target,
+            token: this.token ?? "",
+            fresh
+          });
+          if (!disposed) m.showNotice(notice, r.notice, realId);
+          portBootstrap = r.bootstrap;
+          portOpenHref = r.open;
+          return r.src;
+        }, () => "") : Promise.resolve("");
       }
       return previewSrcOnce;
     };
@@ -18083,9 +17966,10 @@ var SplitView = class {
         return;
       }
       const base = previewSrc !== "" ? previewSrc : src;
+      pane.webMirror = webProxied && previewSrc === "";
       frame.setAttribute("sandbox", webSandbox(isVSCode, previewSrc !== ""));
       if (previewSrc !== "") {
-        const openTo = editorPortOpenHref !== "" ? editorPortOpenHref : previewSrc;
+        const openTo = portOpenHref !== "" ? portOpenHref : previewSrc;
         open.href = openTo;
         fbLink.href = openTo;
       } else {
@@ -18114,6 +17998,20 @@ var SplitView = class {
       disposed = true;
     };
     void load();
+  }
+  /** A webtab.blocked event (#8816): the page of the tab `tabId` made a request
+   *  of its own that its server answered without the grant its opaque origin
+   *  needs. A pane showing that tab on the shared mirror says why, once, unless
+   *  it already has a notice up or the user dismissed this one for the tab. */
+  webTabBlocked(sessionId, tabId, pool) {
+    if (sessionId !== this.sessionId || tabId === "") return;
+    for (const pane of this.panes.values()) {
+      const slot = pane.webNotice;
+      if (slot?.hidden && pane.webMirror && this.tabRealIds[pane.tab] === tabId) {
+        void loadTabOrigin().then((m) => m.showNotice(slot, m.blockedNotice(pool), tabId), () => {
+        });
+      }
+    }
   }
   buildNode(node) {
     if (node.kind === "leaf") {
@@ -25741,6 +25639,11 @@ function stopStream() {
   }
 }
 function onEvent(ev) {
+  if (ev.type === "webtab.blocked") {
+    const d = ev.data;
+    splitView.webTabBlocked(d?.session_id ?? "", d?.tab_id ?? "", d?.pool ?? "");
+    return;
+  }
   if (ev.type === "proposal.changed") {
     const change = parseProposalChange(ev);
     if (change) publishProposalChange(change);

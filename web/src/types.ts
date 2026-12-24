@@ -642,7 +642,8 @@ export type EventType =
   | "task.created"
   | "task.updated"
   | "task.removed"
-  | "proposal.changed";
+  | "proposal.changed"
+  | "webtab.blocked";
 
 /**
  * agentproto.Event (agentproto/message.go): one message on the /v1/events plane.

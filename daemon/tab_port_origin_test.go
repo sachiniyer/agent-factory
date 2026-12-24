@@ -542,6 +542,41 @@ func TestTabPort_ReclaimStaysInsideTheCurrentPool(t *testing.T) {
 	require.ErrorIs(t, err, errTabPortsFull, "got port %d", got)
 }
 
+// The two pool-full refusals share the port_pool_full code, and their envelope
+// data names the reason, so the web UI can say the true one (#8819 review).
+func TestTabPort_PoolFullEnvelopeNamesTheReason(t *testing.T) {
+	decode := func(err error) (string, string) {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		writeHTTPError(rec, httptest.NewRequest(http.MethodPost, "/v1/tab-origin", nil), http.StatusConflict, err)
+		var env struct {
+			Data  struct{ Reason string } `json:"data"`
+			Error struct{ Code string }   `json:"error"`
+		}
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &env))
+		return env.Error.Code, env.Data.Reason
+	}
+
+	f := newWebTabPortFixture(t, "9100-9102")
+	gone := webTabPortOwner(f.sid, "0000000000000000")
+	_, err := f.m.tabPortFor(f.cs, gone)
+	require.NoError(t, err)
+	// An editor whose only possible port served a web tab (a gone one's).
+	_, err = f.m.tabPortFor(f.cs, f.sid)
+	require.ErrorIs(t, err, errTabPortsFull)
+	code, reason := decode(err)
+	assert.Equal(t, apiproto.ErrorCodePortPoolFull, code)
+	assert.Equal(t, poolFullReasonWebServed, reason)
+
+	// A pool whose every port belongs to a live tab.
+	g := newWebTabPortFixture(t, "9100-9101")
+	_, err = g.m.tabPortFor(g.cs, webTabPortOwner(g.sid, "1111111111111111"))
+	require.ErrorIs(t, err, errTabPortsFull)
+	code, reason = decode(err)
+	assert.Equal(t, apiproto.ErrorCodePortPoolFull, code)
+	assert.Equal(t, poolFullReasonLive, reason)
+}
+
 // Cookie tossing (#8816 independent review, P2-1): a page on another pool port
 // sets a same-named cookie with a longer Path, which the browser sends first.
 // The real value is still presented, and it is enough.
@@ -727,4 +762,33 @@ func TestTabPort_AMintFromAnIPv6LiteralIsRefused(t *testing.T) {
 	assert.True(t, mintFromIPv6Literal(req))
 	req.Host = "127.0.0.1:8899"
 	assert.False(t, mintFromIPv6Literal(req))
+}
+
+// A layout change re-inserts the tab's iframe, which reloads it from the bootstrap
+// URL it was first given, a spent token (#8819 review). With this tab's valid key
+// in the browser it enters again, epoch check and next included; without it, the
+// spent URL is refused as before.
+func TestTabPort_ASpentBootstrapWithTheKeyEntersAgain(t *testing.T) {
+	f := newWebTabPortFixture(t, "9100-9103")
+	key, epoch, tok := f.bootstrap(t, f.tabA, f.portA)
+	replay := editorPortBootstrapPath + "?t=" + url.QueryEscape(tok) + "&next=" + url.QueryEscape("/a/?x=1")
+
+	rec := f.get(f.portA, replay, key, epoch)
+	assert.Equal(t, http.StatusSeeOther, rec.Code)
+	assert.Equal(t, "/a/?x=1", rec.Header().Get("Location"))
+
+	// The key without this port's epoch: the clear page, as a first use would.
+	rec = f.get(f.portA, replay, key)
+	assert.Equal(t, http.StatusOK, rec.Code)
+	assert.Contains(t, rec.Header().Get("Clear-Site-Data"), "storage")
+
+	// next is validated as on a first use.
+	evil := editorPortBootstrapPath + "?t=" + url.QueryEscape(tok) + "&next=" + url.QueryEscape("//evil.example/")
+	assert.Equal(t, "/", f.get(f.portA, evil, key, epoch).Header().Get("Location"))
+
+	// No key, a stale key, or another tab's key: refused.
+	assert.Equal(t, http.StatusForbidden, f.get(f.portA, replay).Code)
+	assert.Equal(t, http.StatusForbidden, f.get(f.portA, replay, &http.Cookie{Name: key.Name, Value: "stale"}).Code)
+	keyB, _, _ := f.bootstrap(t, f.tabB, f.portB)
+	assert.Equal(t, http.StatusForbidden, f.get(f.portA, replay, &http.Cookie{Name: key.Name, Value: keyB.Value}).Code)
 }

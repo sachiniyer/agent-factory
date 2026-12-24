@@ -1830,6 +1830,30 @@ body[data-project-color] [data-af-theme=dark] {
   font-family: var(--af-font-mono);
   font-size: var(--af-type-caption);
 }
+.af-webpane-notices[hidden] {
+  display: none;
+}
+.af-webpane-notice {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--af-space-1) var(--af-space-2);
+  padding: var(--af-space-1) var(--af-space-2);
+  background: var(--af-surface-raised);
+  border-bottom: calc(var(--af-space-1) * 0.25) solid var(--af-border);
+  color: var(--af-ink);
+  font-size: var(--af-type-caption);
+}
+.af-webpane-notice p {
+  flex: 1 1 100%;
+  margin: 0;
+}
+.af-webpane-notice code {
+  flex: 1 1 100%;
+  font-family: var(--af-font-mono);
+  overflow-wrap: anywhere;
+  user-select: all;
+}
 .af-webframe {
   flex: 1 1 0;
   min-height: 0;
