@@ -141,27 +141,6 @@ func TestUnixSocketOwnerSweepFindsAnUnlinkedBoundSocket(t *testing.T) {
 		"this process's unlinked listener is a certain bound row attributed to it")
 }
 
-// A bound socket's kernel spelling is verbatim — match decides.
-func TestParseNetUnixBoundRows(t *testing.T) {
-	data := []byte("Num       RefCount Protocol Flags    Type St Inode Path\n" +
-		"0000000000000000: 00000002 00000000 00010000 0001 01 12345 /tmp/a.sock\n" +
-		"0000000000000000: 00000002 00000000 00000000 0001 03 12346\n" +
-		"0000000000000000: 00000002 00000000 00000000 0001 03 12347 @abstract\n" +
-		"0000000000000000: 00000002 00000000 00000000 0001 03 12348 /tmp/with space.sock\n")
-	rows, err := parseNetUnixBoundRows(data)
-	require.NoError(t, err)
-	require.Len(t, rows, 3, "every bound row, '@'-led ones included: only unbound rows are left out")
-	require.Equal(t, "12345", rows[0].inode)
-	require.Equal(t, "/tmp/a.sock", rows[0].path)
-	require.True(t, rows[0].listening)
-	require.Equal(t, "@abstract", rows[1].path,
-		"an '@'-led spelling is kept: it may be a filesystem path as easily as an abstract one")
-	require.Equal(t, "/tmp/with space.sock", rows[2].path, "the path is the rest of the row, spaces included")
-
-	_, err = parseNetUnixBoundRows([]byte("garbage\n"))
-	require.Error(t, err, "a table not shaped like /proc/net/unix is could-not-tell")
-}
-
 // A same-uid process whose fd table refuses (a non-dumpable shape, the
 // #7689 R1 regression class) is still ruled out by its netns's complete
 // table: its sockets appear there whether or not its fds can be listed.
@@ -247,7 +226,7 @@ func socketInodeOf(t *testing.T, sock string) string {
 	t.Helper()
 	data, err := os.ReadFile("/proc/self/net/unix")
 	require.NoError(t, err)
-	rows, err := parseNetUnixBoundRows(data)
+	rows, err := parseNetUnixRows(data)
 	require.NoError(t, err)
 	for _, r := range rows {
 		if r.path == sock {

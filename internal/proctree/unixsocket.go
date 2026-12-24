@@ -213,18 +213,28 @@ func resolveListenerPaths(paths []string, cwd func() (string, bool)) ([]string, 
 // carry the server's path.
 const soAcceptConnLinux = 0x10000
 
-// parseNetUnixListeners returns the bound path of every listening socket in a
-// /proc/<pid>/net/unix table whose inode is in inodes. Each row is
-// `Num RefCount Protocol Flags Type St Inode [Path]`. The path is the rest of
-// the row, spaces included, and an abstract one starts with '@'. Anything that
-// is not that shape is an error, so a format change reads as "could not tell",
-// never as "no listener".
-func parseNetUnixListeners(data []byte, inodes map[string]bool) ([]string, error) {
+// netUnixRow is one row of a /proc/<pid>/net/unix table:
+// `Num RefCount Protocol Flags Type St Inode [Path]`.
+type netUnixRow struct {
+	inode string
+	// path is the rest of the row, spaces included: "" for an unbound
+	// socket, '@'-led for an abstract one — or for a filesystem path spelled
+	// that way, which the table cannot tell apart.
+	path string
+	// listening is the __SO_ACCEPTCON flag (soAcceptConnLinux).
+	listening bool
+}
+
+// parseNetUnixRows is the one parser of the /proc/<pid>/net/unix grammar:
+// every row, in table order. Anything not shaped like the table — no header,
+// a short row, a Flags column that is not hex — is an error, so a format
+// change reads "could not tell", never "no such row".
+func parseNetUnixRows(data []byte) ([]netUnixRow, error) {
 	lines := strings.Split(string(data), "\n")
 	if len(lines) == 0 || !strings.HasPrefix(lines[0], "Num") {
 		return nil, errors.New("/proc/net/unix: unexpected header")
 	}
-	var paths []string
+	rows := make([]netUnixRow, 0, len(lines)-1)
 	for _, line := range lines[1:] {
 		if strings.TrimSpace(line) == "" {
 			continue
@@ -233,17 +243,28 @@ func parseNetUnixListeners(data []byte, inodes map[string]bool) ([]string, error
 		if len(fields) < 7 {
 			return nil, fmt.Errorf("/proc/net/unix: short row %q", line)
 		}
-		if !inodes[fields[6]] {
-			continue
-		}
 		flags, err := strconv.ParseUint(fields[3], 16, 32)
 		if err != nil {
 			return nil, fmt.Errorf("/proc/net/unix: bad flags in row %q", line)
 		}
-		if flags&soAcceptConnLinux == 0 || rest == "" || strings.HasPrefix(rest, "@") {
-			continue
+		rows = append(rows, netUnixRow{inode: fields[6], path: rest, listening: flags&soAcceptConnLinux != 0})
+	}
+	return rows, nil
+}
+
+// parseNetUnixListeners returns the bound path of every listening socket in a
+// /proc/<pid>/net/unix table whose inode is in inodes, leaving out abstract
+// ('@'-led) and unbound ones.
+func parseNetUnixListeners(data []byte, inodes map[string]bool) ([]string, error) {
+	rows, err := parseNetUnixRows(data)
+	if err != nil {
+		return nil, err
+	}
+	var paths []string
+	for _, row := range rows {
+		if inodes[row.inode] && row.listening && row.path != "" && !strings.HasPrefix(row.path, "@") {
+			paths = append(paths, row.path)
 		}
-		paths = append(paths, rest)
 	}
 	return paths, nil
 }
