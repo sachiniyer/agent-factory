@@ -117,8 +117,16 @@ async function frameOwnAndOther(frame: Frame, own: string, other: string): Promi
     }
   }, { own, other });
   await expect.poll(() => frame.childFrames().length).toBe(2);
+  // Identified by their <iframe> element's name attribute, which holds whatever
+  // the frame's origin or load state; Frame.name() does not (a refused frame in
+  // Chromium, and WebKit generally, report it empty).
+  const named = new Map<string, Frame>();
+  for (const c of frame.childFrames()) {
+    const n = await (await c.frameElement()).getAttribute("name");
+    if (n) named.set(n, c);
+  }
   const byName = (n: string): Frame => {
-    const c = frame.childFrames().find((x) => x.name() === n);
+    const c = named.get(n);
     expect(c, `child frame ${n}`).toBeTruthy();
     return c as Frame;
   };
