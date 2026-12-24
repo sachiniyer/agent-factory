@@ -517,14 +517,8 @@ func (e *editorPortOrigins) invalidate(sessionID string) {
 	}
 }
 
-func (e *editorPortOrigins) keyMatches(sessionID, presented string) bool {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	key := e.keys[sessionID]
-	return key != "" && presented != "" && subtle.ConstantTimeCompare([]byte(key), []byte(presented)) == 1
-}
-
-// keyMatchesAny is keyMatches over every presented value (cookieValues).
+// keyMatchesAny reports whether any presented value (cookieValues) equals
+// owner's stored key.
 func (e *editorPortOrigins) keyMatchesAny(owner string, presented []string) bool {
 	e.mu.Lock()
 	key := e.keys[owner]
