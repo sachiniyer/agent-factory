@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"io"
-	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -44,22 +43,27 @@ func TestClaudeProbeDoesNotStallOnControllingTerminal(t *testing.T) {
 	defer cancel()
 	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestClaudeProbeHelperProcess$", "-test.v")
 	home := t.TempDir() // no rc file, and no claude on PATH below
-	// The child is a test binary: depending on the toolchain it may populate a Go
-	// module cache under HOME, whose files are read-only, so make the tree
-	// removable before TempDir's own cleanup runs (registered earlier, runs later).
-	t.Cleanup(func() {
-		_ = filepath.WalkDir(home, func(p string, _ fs.DirEntry, err error) error {
-			if err == nil {
-				_ = os.Chmod(p, 0o700)
-			}
-			return nil
-		})
-	})
+	// The child is this package's test binary, so its TestMain runs
+	// testguard.SandboxHome, which asks `go env` for every Go toolchain
+	// setting the environment leaves unset. Run with this HOME, that go
+	// command wrote telemetry under it from a process that outlived the
+	// command, and TempDir's cleanup failed on the late write (master run
+	// 51652060066). The parent's own SandboxHome has pinned all four, so pass
+	// them on and the child starts no go at all. A `go` first on the child's
+	// PATH records any start, so that stays true on a box with go in /usr/bin.
+	fakeGoDir := t.TempDir()
+	goStarted := filepath.Join(fakeGoDir, "started")
+	if err := os.WriteFile(filepath.Join(fakeGoDir, "go"), []byte("#!/bin/sh\ntouch "+goStarted+"\nexit 1\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
 	cmd.Env = []string{
 		claudeProbeHelperEnv + "=1",
 		"SHELL=/bin/bash",
 		"HOME=" + home,
-		"PATH=/usr/bin:/bin",
+		"PATH=" + fakeGoDir + ":/usr/bin:/bin",
+	}
+	for _, name := range []string{"GOENV", "GOCACHE", "GOMODCACHE", "GOPATH"} {
+		cmd.Env = append(cmd.Env, name+"="+os.Getenv(name))
 	}
 	ptmx, err := pty.Start(cmd) // child gets ptmx's slave as its controlling terminal
 	if err != nil {
@@ -68,6 +72,10 @@ func TestClaudeProbeDoesNotStallOnControllingTerminal(t *testing.T) {
 	defer ptmx.Close()
 	out, _ := io.ReadAll(ptmx) // EIO at child exit is expected on Linux
 	_ = cmd.Wait()
+
+	if _, err := os.Stat(goStarted); err == nil {
+		t.Fatal("the helper started go under the temp HOME: a Go toolchain setting was not passed on")
+	}
 
 	m := regexp.MustCompile(`PROBE_ELAPSED_MS=(\d+)`).FindSubmatch(out)
 	if m == nil {
