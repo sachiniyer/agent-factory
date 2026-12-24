@@ -715,6 +715,33 @@ brings the tab back to life.
       **CRA/webpack** `homepage` / `publicPath`, **Next** `basePath`), or serve
       relative asset URLs. This is the option that also works remotely.
 
+!!! warning "A page's own `fetch` and `localStorage` need a real origin too"
+    The same opaque origin means the page's **own server counts as another
+    origin**. A `fetch()` or `XMLHttpRequest` the page makes to it, even to a
+    sibling file (`fetch('data.json')`), is a cross-origin request sent with
+    `Origin: null`. The browser hands the answer to the page only if the server
+    replies with `Access-Control-Allow-Origin: null` (or `*`). Scripts, styles and
+    images still load, so the page renders but its data never arrives. Chromium
+    logs `has been blocked by CORS policy` in the console; Safari reports only
+    `TypeError: Load failed`. Vite's dev server allows this by default; a plain
+    static server such as `python3 -m http.server` does not.
+
+    For the same reason `localStorage`, `sessionStorage`, IndexedDB,
+    `document.cookie` and service workers are unavailable there, so an app keeps
+    nothing between loads.
+
+    af does not add the header itself. A grant to `null` admits every opaque
+    origin at once, including other tabs' previews, so the mirror relays the dev
+    server's own answer unchanged. The ways out:
+
+    - **Turn on per-tab preview origins** (below). The page gets a real origin,
+      so its own requests are same-origin and storage works. Same-machine viewing
+      only.
+    - **Have the dev server answer `Origin: null`** with
+      `Access-Control-Allow-Origin: null`. That lets any sandboxed page that can
+      reach the server read it, including other tabs' previews, so keep it to a
+      local development server.
+
 #### Per-tab preview origins
 
 Set [`network.preview_listen_addr`](configuration.md#global-config) (for example
