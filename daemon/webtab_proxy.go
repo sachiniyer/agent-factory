@@ -482,7 +482,7 @@ func forwardAppCookies(r *http.Request) {
 	r.Header.Del("Cookie")
 	var b strings.Builder
 	for _, c := range cookies {
-		if c.Name == webtabTokenCookie || c.Name == previewTokenCookie || strings.HasPrefix(c.Name, editorPortCookiePrefix) {
+		if isAfCredentialCookie(c.Name) {
 			continue
 		}
 		if b.Len() > 0 {
@@ -495,6 +495,14 @@ func forwardAppCookies(r *http.Request) {
 	if b.Len() > 0 {
 		r.Header.Set("Cookie", b.String())
 	}
+}
+
+// isAfCredentialCookie reports whether name is one of af's own cookies: the
+// mirror's token, the preview origin's, or a pool port's key or epoch. They are
+// kept from the upstream on the way in (forwardAppCookies) and refused from it on
+// the way out (rewriteSetCookiePaths).
+func isAfCredentialCookie(name string) bool {
+	return name == webtabTokenCookie || name == previewTokenCookie || strings.HasPrefix(name, editorPortCookiePrefix)
 }
 
 // rewriteSetCookiePaths re-scopes the dev app's Set-Cookie headers under the
@@ -532,7 +540,17 @@ func repartitionPreviewCookie(c *http.Cookie) {
 	c.Partitioned = true
 }
 
-func rewriteSetCookiePaths(h http.Header, prefix string, previewOrigin bool) {
+// A cookie named like one of af's own (isAfCredentialCookie) is dropped, whatever
+// the route. Cookies are scoped by host, not port (RFC 6265 §8.5), so on a pool
+// port a previewed dev server could otherwise overwrite another tab's key or
+// epoch cookie, which a page's own script cannot do to an HttpOnly cookie but a
+// response header can (#8816).
+//
+// repartition applies repartitionPreviewCookie, for a *.localhost preview origin
+// only. A pool port's frame is same-site with the web UI (one host), so the app's
+// own SameSite works there unchanged, and forcing Secure would make a browser on
+// a plain-HTTP pool port drop every app cookie.
+func rewriteSetCookiePaths(h http.Header, prefix string, repartition bool) {
 	values := h.Values("Set-Cookie")
 	if len(values) == 0 {
 		return
@@ -541,7 +559,15 @@ func rewriteSetCookiePaths(h http.Header, prefix string, previewOrigin bool) {
 	for _, line := range values {
 		c, err := http.ParseSetCookie(line)
 		if err != nil {
-			rewritten = append(rewritten, line)
+			// Browsers accept some lines Go's parser refuses, so an unparseable one
+			// is relayed as before, unless its name is one of af's own.
+			name, _, _ := strings.Cut(line, "=")
+			if !isAfCredentialCookie(strings.TrimSpace(name)) {
+				rewritten = append(rewritten, line)
+			}
+			continue
+		}
+		if isAfCredentialCookie(c.Name) {
 			continue
 		}
 		orig := c.Path
@@ -556,7 +582,7 @@ func rewriteSetCookiePaths(h http.Header, prefix string, previewOrigin bool) {
 		orig = "/" + strings.TrimLeft(orig, "/")
 		c.Path = joinURLPath(prefix, orig)
 		c.Domain = "" // default to the proxy host
-		if previewOrigin {
+		if repartition {
 			repartitionPreviewCookie(c)
 		}
 		if s := c.String(); s != "" {

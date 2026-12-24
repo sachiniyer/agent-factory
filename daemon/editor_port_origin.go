@@ -27,7 +27,7 @@ import (
 // *.localhost label, which only works for a viewer on the daemon's own machine: a
 // remote viewer's browser resolves *.localhost to ITS loopback. Behind a single
 // front-door hostname the one thing left that separates browser origins is the
-// PORT, so an operator declares a pool (network.editor_origin_ports) and each
+// PORT, so an operator declares a pool (network.tab_origin_ports) and each
 // session's editor is served on its own port from that pool:
 //
 //	https://<front-door hostname>:<session's port>
@@ -60,7 +60,7 @@ const (
 )
 
 // errEditorPortsOff names the key that turns the feature on.
-var errEditorPortsOff = errors.New("per-session editor origins are off: set network.editor_origin_ports to a pool of loopback ports (for example 9100-9119) and expose them behind your front door (for example `tailscale serve --https=9100 127.0.0.1:9100`)")
+var errEditorPortsOff = errors.New("per-tab origins are off: set network.tab_origin_ports to a pool of loopback ports (for example 9100-9119) and expose them behind your front door (for example `tailscale serve --https=9100 127.0.0.1:9100`)")
 
 type editorBootstrap struct {
 	sessionID string
@@ -176,11 +176,19 @@ func (e *editorPortOrigins) saveLocked() error {
 	})
 }
 
-// portFor allocates (or returns the persisted) pool port for sessionID and makes
-// sure its loopback listener is up. reclaimable reports sessions whose port may be
-// taken back when the pool is full (gone or archived).
+// editorPortFor allocates (or returns the persisted) pool port for sessionID's
+// editor and makes sure its loopback listener is up.
 func (m *Manager) editorPortFor(cs *controlServer, sessionID string) (int, error) {
-	pool, err := config.ParseEditorOriginPorts(m.Config().EditorOriginPorts)
+	return m.tabPortFor(cs, sessionID)
+}
+
+// tabPortFor allocates (or returns the persisted) pool port for owner — a session
+// id for its editor, or webTabPortOwner for a web tab (#8816) — and makes sure its
+// loopback listener is up. When the pool is full it takes back one port whose
+// owner is reclaimable (portOwnerReclaimable), and otherwise refuses with
+// errTabPortsFull.
+func (m *Manager) tabPortFor(cs *controlServer, owner string) (int, error) {
+	pool, err := config.ParseTabOriginPorts(m.Config().TabOriginPorts)
 	if err != nil {
 		return 0, err
 	}
@@ -191,11 +199,12 @@ func (m *Manager) editorPortFor(cs *controlServer, sessionID string) (int, error
 	if e == nil {
 		return 0, errEditorPortsOff
 	}
+	sessionID := owner
 	// Resolved before taking e.mu: it takes m.mu, and nothing here may hold e.mu
 	// across a manager lock.
 	reclaimable := map[string]bool{}
 	for id := range e.snapshotAlloc() {
-		if inst := m.trackedStreamSession(id); inst == nil || inst.GetLiveness() == session.LiveArchived {
+		if m.portOwnerReclaimable(id) {
 			reclaimable[id] = true
 		}
 	}
@@ -245,7 +254,7 @@ func (m *Manager) editorPortFor(cs *controlServer, sessionID string) (int, error
 			}
 		}
 		if len(candidates) == 0 {
-			return 0, fmt.Errorf("every port in network.editor_origin_ports (%d) is allocated to a live session; widen the pool (for example 9100-9139)", len(pool))
+			return 0, fmt.Errorf("%w: every port in network.tab_origin_ports (%d) belongs to a live tab; widen the pool (for example 9100-9139)", errTabPortsFull, len(pool))
 		}
 		// Least recently used first: a never-used port (no freed time) before one
 		// freed long ago before one freed just now, so the longest-idle origin is
@@ -449,9 +458,16 @@ func (cs *controlServer) editorPortHandler(port int, w http.ResponseWriter, r *h
 		writeHTTPError(w, r, http.StatusServiceUnavailable, errors.New("daemon has no session manager"))
 		return
 	}
+	// sid is the port's OWNER: a session id for an editor, or webTabPortOwner for
+	// a web tab (#8816). Keys, bootstraps and epochs are all per owner.
 	sid, ok := m.editorPorts.sessionForPort(port)
 	if !ok {
 		writeEditorPortExpiredPage(w)
+		return
+	}
+	_, _, webTab := parseWebTabPortOwner(sid)
+	if d := poolPortCrossOriginRefusal(r, editorPortAllowedHosts(cs)); d != nil {
+		refuseCrossSite(w, r, d)
 		return
 	}
 	if r.URL.Path == editorPortProbePath && r.Method == http.MethodGet {
@@ -462,7 +478,7 @@ func (cs *controlServer) editorPortHandler(port int, w http.ResponseWriter, r *h
 		key, ok := m.editorPorts.consumeBootstrap(r.URL.Query().Get("t"), sid)
 		if !ok {
 			w.WriteHeader(http.StatusForbidden)
-			writeEditorPortExpiredPage(w)
+			writeTabPortExpiredPage(w, webTab)
 			return
 		}
 		epoch := m.editorPorts.epochFor(port)
@@ -497,13 +513,17 @@ func (cs *controlServer) editorPortHandler(port int, w http.ResponseWriter, r *h
 		// First visit, or this port has been reassigned since: whatever this browser
 		// holds for the origin belongs to a previous session's editor (or to nobody),
 		// and the new session's editor must not inherit it.
-		writeEditorPortClearPage(w)
+		writeEditorPortClearPage(w, webTab)
 		return
 	}
 	c, err := r.Cookie(editorPortCookieName(port))
 	if err != nil || !m.editorPorts.keyMatches(sid, c.Value) {
 		w.WriteHeader(http.StatusUnauthorized)
-		writeEditorPortExpiredPage(w)
+		writeTabPortExpiredPage(w, webTab)
+		return
+	}
+	if webTab {
+		cs.serveWebTabPort(w, r, sid)
 		return
 	}
 	// The key is only as good as the session behind it.
@@ -530,6 +550,7 @@ func (cs *controlServer) editorPortHandler(port int, w http.ResponseWriter, r *h
 		escapedRest:   escaped,
 		rest:          rest,
 		previewOrigin: true,
+		poolPort:      true,
 	})
 }
 
@@ -604,16 +625,7 @@ func (cs *controlServer) editorOriginHandler(w http.ResponseWriter, r *http.Requ
 		writeHTTPError(w, r, http.StatusInternalServerError, err)
 		return
 	}
-	host := r.Host
-	if h, _, err := net.SplitHostPort(host); err == nil {
-		host = h
-	}
-	host = strings.Trim(host, "[]")
-	scheme := "http"
-	if requestIsHTTPS(r) {
-		scheme = "https"
-	}
-	origin := scheme + "://" + net.JoinHostPort(host, strconv.Itoa(port))
+	origin := poolPortOrigin(r, port)
 	w.Header().Set("Cache-Control", "no-store")
 	writeHTTPSuccess(w, r, editorOriginResponse{
 		Origin:       origin,
@@ -646,11 +658,15 @@ done();
 // owner's storage for this origin: it clears it (Clear-Site-Data where the browser
 // honours it, the script everywhere) and then enters the editor. The cookies were
 // set on this same response and survive: "cookies" is deliberately not in the header.
-func writeEditorPortClearPage(w http.ResponseWriter) {
+func writeEditorPortClearPage(w http.ResponseWriter, webTab bool) {
+	what := "editor"
+	if webTab {
+		what = "web tab"
+	}
 	w.Header().Set("Clear-Site-Data", `"cache", "storage"`)
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.WriteHeader(http.StatusOK)
-	_, _ = fmt.Fprintf(w, `<!doctype html><meta charset="utf-8"><title>Opening editor…</title>`+
+	_, _ = fmt.Fprintf(w, `<!doctype html><meta charset="utf-8"><title>Opening %s…</title>`+
 		`<noscript><meta http-equiv="refresh" content="0;url=/"></noscript>`+
-		`<p>Opening editor…</p><script>%s</script>`, editorPortClearScript)
+		`<p>Opening %s…</p><script>%s</script>`, what, what, editorPortClearScript)
 }

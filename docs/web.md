@@ -776,7 +776,7 @@ is the **port**. Declare a pool and each session's editor gets one port from it:
 
 ```toml
 [network]
-editor_origin_ports = "9100-9119"
+tab_origin_ports = "9100-9119"   # formerly editor_origin_ports, still accepted
 ```
 
 The editor then lives at `https://<same hostname>:<port>`. The daemon persists each
@@ -812,10 +812,10 @@ port that has been free longest, which shortens the window in which any browser 
 old owner's state.
 
 Unset (the default), nothing is bound and a remote viewer keeps the same-origin editor. If the
-pool is full the editor stays on the same-origin mirror and the daemon's error names
-`network.editor_origin_ports`. Both apply to a local session only: an off-box session's editor
+pool is full (every port belongs to a live session) the editor stays on the same-origin mirror and the daemon's error names
+`network.tab_origin_ports`. Both apply to a local session only: an off-box session's editor
 is never served on the web UI's address, so without a port of its own its pane says which
-setting to turn on. See [`network.editor_origin_ports`](configuration.md).
+setting to turn on. See [`network.tab_origin_ports`](configuration.md).
 
 An editor port answers only its own `Host` names, so a front-door name that
 `tailscale serve` or Caddy forwards must be listed in `network.allowed_hosts` — one
@@ -995,7 +995,7 @@ tab survives a restart and simply starts a new editor when you next open it.
     For a local editor opened on the web UI's address, that is the web UI's origin,
     with its token. Open notebooks only from repositories you trust there, or give
     local editors an origin of their own: `network.preview_listen_addr` when you
-    view from this machine, `network.editor_origin_ports` from elsewhere (above).
+    view from this machine, `network.tab_origin_ports` from elsewhere (above).
     af bounds who may load those pages as a class, not by name: an editor's static
     documents are framed or navigated only by the editor's own origin. A page under
     the editor's static tree loaded into a nested browsing context (an iframe,

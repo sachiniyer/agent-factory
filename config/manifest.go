@@ -243,10 +243,10 @@ var configManifest = []ManifestEntry{
 		Formats:    formatTOMLJSON,
 	},
 	{
-		Key:        "network.editor_origin_ports",
+		Key:        "network.tab_origin_ports",
 		Type:       "string",
 		Default:    `""`,
-		Purpose:    "Pool of loopback ports (for example 9100-9119) the daemon allocates per-session VS Code editor origins from, so a remote viewer's editor storage is separate for each session · off by default; expose the same ports behind your front door, for example with tailscale serve.",
+		Purpose:    "Pool of loopback ports (for example 9100-9119) the daemon gives each session's VS Code editor and each local web tab its own origin from, so a remote viewer's tabs are isolated from each other and a previewed site's own requests and storage work · off by default; expose the same ports behind your front door, for example with tailscale serve. network.editor_origin_ports is its former name and still works.",
 		Tier:       TierAdvanced,
 		Settable:   true,
 		Sources:    sourceGlobalOnly,

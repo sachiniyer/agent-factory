@@ -131,7 +131,7 @@ func TestWorkspaceIsolation_MirrorRefusesARelayedEditor(t *testing.T) {
 		newHTTPMux(cs).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, vscodeProxyPath(addr, "tab-editor", ""), nil))
 		assert.Contains(t, rec.Body.String(), "only on an", "%s: the mirror shows the notice: %s", addr, rec.Body.String())
 		assert.Contains(t, rec.Body.String(), "network.preview_listen_addr")
-		assert.Contains(t, rec.Body.String(), "network.editor_origin_ports")
+		assert.Contains(t, rec.Body.String(), "network.tab_origin_ports")
 		assert.NotContains(t, rec.Body.String(), "runtime cannot run an editor",
 			"%s: refused before the target resolved — resolving would have tried to start the editor", addr)
 	}

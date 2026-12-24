@@ -62,7 +62,7 @@ var globalConfigReadOrder = []string{
 	"network.require_loopback_token",
 	"network.allow_unauthenticated_network",
 	"network.preview_listen_addr",
-	"network.editor_origin_ports",
+	"network.tab_origin_ports",
 	"network.cors_allowed_origins",
 	"network.allowed_hosts",
 	"daemon_poll_interval",

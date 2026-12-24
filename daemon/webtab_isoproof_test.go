@@ -42,7 +42,7 @@ func TestIsoProofServer(t *testing.T) {
 		t.Fatalf("RepoFromPath: %v", err)
 	}
 	cfg := config.DefaultConfig()
-	cfg.EditorOriginPorts = ports
+	cfg.TabOriginPorts = ports
 	manager, err := NewManager(cfg)
 	if err != nil {
 		t.Fatalf("NewManager: %v", err)

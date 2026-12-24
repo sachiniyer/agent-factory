@@ -138,6 +138,9 @@ func renderBriefingEntry(cfg *Config, e ManifestEntry) string {
 	fmt.Fprintf(&b, "- to change: %s\n", briefingSetHint(e))
 	if alias, ok := configAliasForCanonical(e.Key); ok {
 		fmt.Fprintf(&b, "- permanent alias: `%s` remains accepted by TOML, JSON, and the CLI; when both TOML spellings are present, `%s` wins\n", alias.legacy, alias.canonical)
+		for _, former := range alias.former {
+			fmt.Fprintf(&b, "- former name: `%s.%s` remains accepted by TOML and the CLI; a file may not set it beside `%s`\n", alias.section, former, alias.canonical)
+		}
 	}
 	return b.String()
 }

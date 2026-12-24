@@ -61,6 +61,13 @@ type webTabRoute struct {
 	//   - X-Forwarded-Host is overwritten with the target's, so the unguessable host
 	//     label never reaches the dev server.
 	previewOrigin bool
+	// poolPort marks a request served on a tab_origin_ports pool port (an editor's
+	// or, since #8816, a web tab's). Pool ports share one hostname, so every other
+	// port is the same SITE to the browser; each proxied answer therefore carries
+	// Cross-Origin-Resource-Policy: same-origin, so a page on another port cannot
+	// load it as a script or image where fetch metadata is missing (see
+	// poolPortCrossOriginRefusal for the request half).
+	poolPort bool
 }
 
 // webTabProxyHandler reverse-proxies /v1/webtab/{sessionId}/{tabId}/{rest...}
@@ -547,6 +554,11 @@ func (cs *controlServer) serveWebTabRoute(w http.ResponseWriter, r *http.Request
 			if route.previewOrigin {
 				stripCORSGrants(resp.Header)
 			}
+			// Set, not added: the upstream's own value would leave two, which a
+			// browser reads as none.
+			if route.poolPort {
+				resp.Header.Set("Cross-Origin-Resource-Policy", "same-origin")
+			}
 			// The upstream ANSWERED, so whatever it says, this is not an af-generated
 			// failure — strip any marker it set before the client can read it as one
 			// (#1909). Without this an app could forge af's own dead-server verdict
@@ -562,7 +574,7 @@ func (cs *controlServer) serveWebTabRoute(w http.ResponseWriter, r *http.Request
 			// this tab's proxy path (and Domain dropped so it defaults to the proxy
 			// host) so the cookie lands on the right path and coexists with the
 			// daemon's token cookie.
-			rewriteSetCookiePaths(resp.Header, tabPathPrefix, route.previewOrigin)
+			rewriteSetCookiePaths(resp.Header, tabPathPrefix, route.previewOrigin && !route.poolPort)
 			// Send the app's own redirects back through the prefix rather than out
 			// to the daemon's origin, which is where a bare "/login" would otherwise
 			// land (#1843).

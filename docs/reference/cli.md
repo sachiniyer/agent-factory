@@ -1258,9 +1258,10 @@ Settable keys:
                              fixed port, a per-session VS Code editor origin), or "" to disable (default "").
                              Kept apart from network.listen_addr on purpose: it serves previews/editors only, never
                              the control API. Same address grammar as network.listen_addr.
-  network.editor_origin_ports  port pool for per-session VS Code editor origins, e.g. "9100-9119" or "9100,9105-9107", or ""
-                             to disable (default ""). Each session's editor gets one loopback port, kept across restarts;
-                             expose the same ports behind your front door (tailscale serve --https=<port>). Next daemon start.
+  network.tab_origin_ports   port pool for per-tab origins, e.g. "9100-9119" or "9100,9105-9107", or "" to disable
+                             (default ""). Each session's VS Code editor and each local web tab gets one loopback port,
+                             kept across restarts; expose the same ports behind your front door (tailscale serve
+                             --https=<port>). Formerly network.editor_origin_ports, which still works. Next daemon start.
   daemon_poll_interval       Go duration (e.g. 1500ms or 30m), or legacy positive integer (ms)
   watcher_events_per_minute  positive integer (per-task watch delivery cap; default 10; next daemon start)
   debug_pprof                true | false  (serve Go runtime profiles at GET /v1/debug/pprof/{profile}; default false,
@@ -1325,7 +1326,8 @@ require_token, require_loopback_token, allow_unauthenticated_network,
 cors_allowed_origins, allowed_hosts, docker_mount_agent_credentials,
 ssh_host_key_verification, sandbox_ssh, sandbox_binary, and
 sandbox_push_credentials
-remain accepted and edit the same canonical grouped values.
+remain accepted and edit the same canonical grouped values, and so does
+network.editor_origin_ports, the former name of network.tab_origin_ports.
 
 Structured values must be shell-quoted so the JSON remains one argument. A write
 uses the same apply-on-save path as the TUI and web config panes (#2480). Most
@@ -1394,12 +1396,12 @@ still a present, winning override.
 With --project, unset targets a project's machine-local config (a prj_ id from
 'af projects list', or a path inside a registered repository). Without
 --project, it clears one migrated global setting — a network.* key
-(listen_addr, preview_listen_addr, editor_origin_ports, require_token,
+(listen_addr, preview_listen_addr, tab_origin_ports, require_token,
 require_loopback_token, allow_unauthenticated_network, cors_allowed_origins,
 allowed_hosts) or a backend key (docker.mount_agent_credentials,
 ssh.host_key_verification, sandbox.ssh, sandbox.binary,
 sandbox.push_credentials). Their legacy flat CLI names are
-accepted aliases. Global unset removes both on-disk spellings together, so a
+accepted aliases, as is network.editor_origin_ports. Global unset removes every on-disk spelling together, so a
 conflicting legacy value cannot silently reappear. Every path edits only the
 target setting, preserves unknown keys and comments, and is a clean no-op when
 there is nothing to clear.
