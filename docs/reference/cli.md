@@ -2222,6 +2222,8 @@ Store a mail message into the project's mailbox; "stored" is the whole delivery 
 
 --to is a session title, human, or a group: @idle, @program:<name>. A message body comes from --body or --body-file <path>; --body-file - reads stdin. The daemon stamps the sender from the caller's identity; there is no --from.
 
+A direct message to one session wakes it once it is idle: af types one line telling it to run af mail check, after the mail has been quiet for a minute and at most once every 10 minutes per recipient (done, failed and blocked skip the 10-minute limit). Group sends, --type status and mail to yourself never wake anyone. --no-wake leaves this message out.
+
 ```
 af mail send --to <addr> [--body <text> | --body-file <path>] [flags]
 ```
@@ -2232,6 +2234,7 @@ af mail send --to <addr> [--body <text> | --body-file <path>] [flags]
 |------|------|-------------|
 | `--body` | `string` | Message body text |
 | `--body-file` | `string` | Read the message body from a file; - reads stdin |
+| `--no-wake` |  | Do not wake the recipient for this message; it waits for the next af mail check |
 | `--payload` | `string` | Machine-readable `json` object (max 8 KiB) |
 | `--reply-to` | `string` | Message id this answers |
 | `--subject` | `string` | Subject line (single line) |

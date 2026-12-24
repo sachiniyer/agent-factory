@@ -2757,6 +2757,7 @@
       "af mail send --body": "mail.mailbox",
       "af mail send --body-file": "mail.mailbox",
       "af mail send --help": "meta.discovery",
+      "af mail send --no-wake": "mail.mailbox",
       "af mail send --payload": "mail.mailbox",
       "af mail send --reply-to": "mail.mailbox",
       "af mail send --subject": "mail.mailbox",

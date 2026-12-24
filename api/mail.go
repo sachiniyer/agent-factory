@@ -443,6 +443,7 @@ var (
 	mailSendBodyFileFlag string
 	mailSendPayloadFlag  string
 	mailSendReplyToFlag  string
+	mailSendNoWakeFlag   bool
 
 	mailCheckTypesFlag []string
 	mailCheckFromFlag  string
@@ -470,7 +471,12 @@ var mailSendCmd = &cobra.Command{
 		"receipt — there is no delivered or read state to wait on.\n\n" +
 		"--to is a session title, human, or a group: @idle, @program:<name>. A message " +
 		"body comes from --body or --body-file <path>; --body-file - reads stdin. The daemon " +
-		"stamps the sender from the caller's identity; there is no --from.",
+		"stamps the sender from the caller's identity; there is no --from.\n\n" +
+		"A direct message to one session wakes it once it is idle: af types one line " +
+		"telling it to run af mail check, after the mail has been quiet for a minute and at " +
+		"most once every 10 minutes per recipient (done, failed and blocked skip the 10-minute " +
+		"limit). Group sends, --type status and mail to yourself never wake anyone. " +
+		"--no-wake leaves this message out.",
 	Args: cobra.NoArgs,
 	RunE: func(cmd *cobra.Command, args []string) error {
 		return runMail(func() (any, error) {
@@ -526,6 +532,7 @@ var mailSendCmd = &cobra.Command{
 				Body:      body,
 				ReplyTo:   mailSendReplyToFlag,
 				Payload:   payload,
+				NoWake:    mailSendNoWakeFlag,
 			}, &resp)
 			resp.Recipients = mailListOrEmpty(resp.Recipients)
 			return resp, mailCommitted(&resp.MutationOutcome, err)
@@ -745,6 +752,7 @@ func init() {
 	mailSendCmd.Flags().StringVar(&mailSendBodyFileFlag, "body-file", "", "Read the message body from a file; - reads stdin")
 	mailSendCmd.Flags().StringVar(&mailSendPayloadFlag, "payload", "", "Machine-readable `json` object (max 8 KiB)")
 	mailSendCmd.Flags().StringVar(&mailSendReplyToFlag, "reply-to", "", "Message id this answers")
+	mailSendCmd.Flags().BoolVar(&mailSendNoWakeFlag, "no-wake", false, "Do not wake the recipient for this message; it waits for the next af mail check")
 	mailSendCmd.MarkFlagsMutuallyExclusive("body", "body-file")
 
 	mailCheckCmd.Flags().StringSliceVar(&mailCheckTypesFlag, "type", nil, "Only these message types, comma-separated")

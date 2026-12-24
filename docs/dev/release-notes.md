@@ -8,6 +8,26 @@ Read [Release process](release-process.md) first for channels and versioning.
 Use the [release testing plan](release-testing-plan.md) for validation, then
 consult the relevant notes below when preparing the announcement.
 
+## Agent mail wakes its recipient (#8235)
+
+- `af mail send` used to store mail and do nothing else: the recipient saw it at its next
+  `af mail check`, so an agent that sent work, a question or a result to an idle session
+  waited until a person noticed. Now a direct message of type `message`, `question`,
+  `answer`, `done`, `failed` or `blocked` to one session wakes it, with the same single
+  line a task's mail gets: "You have N new af messages. Run: af mail check".
+- It goes only where af already wakes task mail by default: an existing claude session
+  on this machine, idle, with an input box af can read (see
+  [Delivering as mail](../tasks.md#delivering-as-mail)). Mail to any other session waits
+  for its check, as before.
+- The nudge waits until the recipient's newest such message is a minute old, and a
+  recipient gets at most one agent-mail nudge per 10 minutes; `done`, `failed` and
+  `blocked` skip the 10-minute limit. `status` mail, group sends, mail to `human` and mail
+  to yourself never wake anyone. Agent mail never raises needs-you.
+- **The way out is `af mail send --no-wake`**, per message (`no_wake` on
+  `POST /v1/SendMail`). There is no config key. A daemon older than this release refuses
+  the field as unknown (and never wakes on agent mail anyway); restart the daemon after
+  upgrading (`af daemon restart`).
+
 ## Targeted tasks are delivered as af mail by default (#8235)
 
 - A task with a `target_session` used to type its prompt into that session's

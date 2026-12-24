@@ -421,8 +421,18 @@ anything is created.
   `errored: task mail not stored …`. A watch event refused this way stays in the durable
   replay queue rather than being dropped.
 - A watch burst stores one message per line, and one nudge covers the batch.
-- Only task mail wakes or flags a session. Ordinary `af mail send` traffic between agents
-  behaves exactly as before.
+- **Agent mail wakes too, but never flags.** A direct `af mail send --to <title>` of type
+  `message`, `question`, `answer`, `done`, `failed` or `blocked` to one session takes the
+  same nudge, under the same composer rule as default task mail, to the same sessions the
+  default mails: existing claude sessions on this machine. Mail to any other session
+  waits for its `af mail check`, as before. It waits until the recipient's newest such
+  message is a minute old, so a burst becomes one line, and a recipient gets at most one
+  agent-mail nudge per 10 minutes; `done`, `failed` and `blocked` skip that limit but
+  not the minute. `status` mail, group sends (`@idle`, `@program:<name>`), mail to
+  `human` and mail a session sends itself never wake anyone, and
+  `af mail send --no-wake` leaves one message out. Agent mail never raises needs-you,
+  and its held nudges are not logged; only task mail does either. A task nudge covers
+  the agent mail waiting beside it.
 - **Off-box sessions** with a live callback take the same guarded send and the same composer
   check, which reads the pane through the session's agent-server. When that read fails or
   cannot prove the composer empty, nothing is typed, the mail stays stored, and the
