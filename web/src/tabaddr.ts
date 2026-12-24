@@ -303,7 +303,7 @@ export function paneAddressUsesOrdinal(webTarget: string | null, realId: string)
  *    alone would abandon a WORKING tunnelled mirror for an address that resolves to
  *    the viewer's own machine.
  *
- *  So this gates the round trip, and `previewOriginReachable` (split.ts) decides:
+ *  So this gates the round trip, and `previewOriginReachable` (tab_origin.ts) decides:
  *  it asks the browser to actually load something from the preview port. That also
  *  answers the browser-support question — Safari does not resolve *.localhost — with
  *  no user-agent sniffing.

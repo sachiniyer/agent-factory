@@ -526,11 +526,16 @@ export async function suggestSessionName(token: string): Promise<string> {
 /** Creates a session and returns the daemon's authoritative projection of it (the
  *  resolved title + stable id). The created row also arrives via /v1/events. */
 export async function createSession(input: CreateSessionInput, token: string): Promise<SessionData> {
+  // validate_first: the daemon runs the create's host checks before anything is
+  // created, as it does for a remote af sessions create. An agent that is not
+  // installed is refused with the reason, and the form reopens to pick another
+  // (#6404).
   const body: Record<string, unknown> = {
     title_base: input.title,
     repo_path: input.repoPath,
     program: input.program,
     prompt: input.prompt,
+    validate_first: true,
   };
   // `backend` is sent ONLY when the user picked one. Sending "local" for an
   // unspecified choice would look equivalent and is not: an explicit backend wins
@@ -792,7 +797,11 @@ export async function handoffSession(id: string, title: string, to: string, toke
     throw e;
   }
   const requestedAccount = account.trim();
-  if (requestedAccount && result.to_account !== requestedAccount) {
+  // A response that names no swap (`to` empty) is the daemon asserting nothing:
+  // the off-box indeterminate arm, whose host state is unknown, answers so with
+  // its own committed warning. The missing account echo is not an older daemon
+  // there, and saying so would contradict that warning (#8768).
+  if (requestedAccount && result.to && result.to_account !== requestedAccount) {
     const mismatch = `daemon did not honor the requested account ${JSON.stringify(requestedAccount)} (likely an older daemon — upgrade it); the runtime was already restarted, but the resulting credential identity is unknown because the source account label may have carried across agent namespaces`;
     throw new ApiError(200, result.warning ? `${result.warning}\n${mismatch}` : mismatch, MUTATION_COMMITTED_ERROR_CODE);
   }
@@ -801,6 +810,7 @@ export async function handoffSession(id: string, title: string, to: string, toke
   }
   return result;
 }
+
 
 /** The daemon's DeleteProject response: how many sessions it archived vs tore
  *  down (in-place ones that can't be archived), and whether it removed the
@@ -1207,89 +1217,7 @@ export type WebTabHealth = "ok" | "dead" | "unreachable";
  */
 const WEBTAB_ERROR_HEADER = "x-af-webtab-error";
 
-/**
- * Asks the daemon for a web tab's own PREVIEW ORIGIN (#1856 step 3b), or "" when
- * there is none.
- *
- * A per-tab preview origin is `http://af<label>.localhost:<preview_port>`, where the
- * tab's dev server owns the origin ROOT — so the app's ABSOLUTE-path assets resolve
- * (the thing the `/v1/webtab/` mirror structurally cannot do, #1811) and each tab is
- * a genuinely distinct origin, which is what makes a cross-tab read impossible: the
- * preview listener answers no `Access-Control-Allow-Origin`, ever.
- *
- * The origin IS the credential. Its host label is an unguessable per-tab HMAC the
- * preview listener verifies, so this endpoint — behind the daemon bearer on the
- * CONTROL origin — is the only way to obtain one. Nothing is appended to the src to
- * authenticate it, and deliberately so: the per-tab origin is cross-site with the
- * SPA, and a cross-site frame's cookies are exactly what a browser may decline to
- * send.
- *
- * "" is the everyday answer, not an error: `preview_listen_addr` is empty by default,
- * so unless an operator opted in there is no preview listener, and the caller keeps
- * the same-origin sandboxed mirror. A transport/auth failure returns "" too — this is
- * an ENHANCEMENT path, and the fallback it degrades to is the behavior every release
- * before this one had, so a failure here must never cost the user their preview.
- */
-export async function fetchPreviewOrigin(sessionId: string, tabId: string, token: string): Promise<string> {
-  const url = `/v1/preview-auth?session=${encodeURIComponent(sessionId)}&tab=${encodeURIComponent(tabId)}`;
-  const headers: Record<string, string> = {};
-  if (token !== "") {
-    headers.Authorization = `Bearer ${token}`;
-  }
-  try {
-    const resp = await fetch(url, { method: "GET", headers, cache: "no-store" });
-    if (!resp.ok) {
-      return "";
-    }
-    const env = (await resp.json()) as Envelope<{ origin?: string }>;
-    if (env?.error != null) {
-      return "";
-    }
-    return env?.data?.origin ?? "";
-  } catch {
-    return "";
-  }
-}
 
-/** A session editor's own origin for a REMOTE viewer (W5.2): the origin itself, and a
- *  single-use bootstrap URL on it that sets the session's HttpOnly key cookie and
- *  redirects to the editor root. */
-export interface EditorPortOrigin {
-  origin: string;
-  bootstrapUrl: string;
-}
-
-/**
- * Asks the daemon for a session's editor-port origin (POST /v1/editor-origin, behind
- * the operator token). Returns null when the feature is off (network.editor_origin_ports
- * unset), the pool is full, or anything fails — the caller keeps the same-origin
- * mirror, which is what every release before this one used. Each call mints a NEW
- * single-use bootstrap URL, so callers must not cache or replay the result.
- */
-export async function fetchEditorPortOrigin(sessionId: string, token: string): Promise<EditorPortOrigin | null> {
-  const url = `/v1/editor-origin?session=${encodeURIComponent(sessionId)}`;
-  // JSON-typed with an empty object, like every other call: the daemon's TCP listener
-  // refuses a POST that declares no Content-Type, because that bare shape is the one a
-  // browser can send cross-site with no other signal (daemon/crosssite.go). The route
-  // ignores the body, so an older daemon is unaffected.
-  const headers: Record<string, string> = { "Content-Type": "application/json" };
-  if (token !== "") {
-    headers.Authorization = `Bearer ${token}`;
-  }
-  try {
-    const resp = await fetch(url, { method: "POST", headers, body: "{}", cache: "no-store" });
-    if (!resp.ok) {
-      return null;
-    }
-    const env = (await resp.json()) as Envelope<{ origin?: string; bootstrap_url?: string }>;
-    if (env?.error != null || !env?.data?.origin || !env?.data?.bootstrap_url) {
-      return null;
-    }
-    return { origin: env.data.origin, bootstrapUrl: env.data.bootstrap_url };
-  } catch {
-    return null;
-  }
-}
 
 /**
  * Probes a proxied web tab's mirror path and reports whether its dev server is up.

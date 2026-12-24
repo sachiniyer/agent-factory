@@ -67,6 +67,11 @@ func (m *home) updateInstanceFromSnapshot(inst *session.Instance, d session.Inst
 	if inst.ReconcileResuming(d.Resuming) {
 		changed = true
 	}
+	// The backend move a row admits (#8656) is the daemon's decision, read by
+	// the hand-off picker.
+	if inst.ReconcileMoveTo(d.MoveTo) {
+		changed = true
+	}
 	// Mirror the daemon's authoritative LIVENESS onto the row (#960 PR 5, #1195):
 	// the daemon poll computes Running/Ready/Lost/Archived/LimitReached (the #935
 	// liveness) and the TUI renders it. Applied UNCONDITIONALLY — daemon liveness
@@ -177,6 +182,10 @@ func (m *home) updateInstanceFromSnapshot(inst *session.Instance, d session.Inst
 	// The setup-hook failure note is the same class again (#6667): a provision
 	// stamps it while liveness stays Ready/Running.
 	if inst.ReconcileSetupHookFailed(d.SetupHookFailed) {
+		changed = true
+	}
+	// So is an off-box session's running setup (#5571 W2.6).
+	if inst.ReconcileSetupRunning(d.SetupRunning) {
 		changed = true
 	}
 	// The credential broker's verdict on the session's synced account (#8340)

@@ -1,6 +1,7 @@
 package overlay
 
 import (
+	"fmt"
 	"strconv"
 	"strings"
 
@@ -228,7 +229,8 @@ func (a *AnswerOverlay) hint(width int) string {
 
 // Render draws the form. When the box is too short for everything, the
 // descriptions of rows away from the cursor go first, then the question's
-// tail; every row, the hint and the escape hatch stay.
+// tail, then rows far from the cursor behind "more" markers; the cursor's
+// row with its whole label, the hint and the escape hatch stay.
 func (a *AnswerOverlay) Render() string {
 	t := ui.CurrentTheme()
 	muted := lipgloss.NewStyle().Foreground(t.InkMuted)
@@ -271,22 +273,43 @@ func (a *AnswerOverlay) Render() string {
 	question := wrapOverlayLines(strings.TrimSpace(a.q.Question), w)
 
 	rows := a.rowCount()
+	// The cursor's option label wraps, so the choice enter sends can always be
+	// read in full (#8525); the Other row keeps its own tail window below.
+	cursorLabel := []string{a.rowText(a.cursor)}
+	if a.cursor < len(a.q.Options) {
+		cursorLabel = wrapOverlayLines(a.rowText(a.cursor), max(w-2, 1))
+	}
+	extra := len(cursorLabel) - 1
 	allDesc := 0
 	for i := range rows {
 		allDesc += len(descLines(i, i == a.cursor))
 	}
-	showAll := rows+allDesc+len(question) <= avail
+	showAll := rows+extra+allDesc+len(question) <= avail
+	// When the rows themselves do not fit, they window around the cursor with
+	// "more" markers, as the selection overlays do, so the hint stays on
+	// screen and moving the cursor scrolls the hidden rows into view.
+	start, end, above, below := 0, rows, false, false
 	// cursorDesc is the cursor row's description as drawn: whole when it
-	// fits, else cut to what is left after every row and one question line.
+	// fits, else cut to what is left after the rows and one question line.
 	cursorDesc := descLines(a.cursor, true)
 	if !showAll {
-		if limit := max(avail-rows-1, 0); len(cursorDesc) > limit {
+		if rows+extra+1 > avail {
+			start, end, above, below = budgetedSelectionWindow(a.cursor, rows, avail-extra-1, 0)
+		}
+		shown := end - start + extra
+		if above {
+			shown++
+		}
+		if below {
+			shown++
+		}
+		if limit := max(avail-shown-1, 0); len(cursorDesc) > limit {
 			cursorDesc = cursorDesc[:limit]
 			if limit > 0 {
 				cursorDesc[limit-1] = truncateOverlayLine(muted.Render(xansi.Strip(cursorDesc[limit-1])+"…"), w)
 			}
 		}
-		budget := max(avail-rows-len(cursorDesc), 1)
+		budget := max(avail-shown-len(cursorDesc), 1)
 		if len(question) > budget {
 			question = question[:budget]
 			question[budget-1] = truncateOverlayLine(xansi.Strip(question[budget-1])+"…", w)
@@ -303,10 +326,13 @@ func (a *AnswerOverlay) Render() string {
 	}
 	lines = append(lines, "")
 	a.rowLines = map[int]int{}
-	for i := range rows {
-		item := a.rowText(i)
+	if above {
+		lines = append(lines, truncateOverlayLine(muted.Render(fmt.Sprintf("  … %d more above", start)), w))
+	}
+	for i := start; i < end; i++ {
 		a.rowLines[len(lines)] = i
 		if i == a.cursor {
+			item := cursorLabel[0]
 			if i >= len(a.q.Options) {
 				// The Other row edits at its end, so a long answer shows its
 				// tail: the marker, the label, the caret and the end stay put.
@@ -317,8 +343,12 @@ func (a *AnswerOverlay) Render() string {
 				row += ui.InputCaret()
 			}
 			lines = append(lines, truncateOverlayLine(row, w))
+			for _, l := range cursorLabel[1:] {
+				a.rowLines[len(lines)] = i
+				lines = append(lines, truncateOverlayLine("  "+selected.Render(l), w))
+			}
 		} else {
-			lines = append(lines, truncateOverlayLine(normal.Render("  "+item), w))
+			lines = append(lines, truncateOverlayLine(normal.Render("  "+a.rowText(i)), w))
 		}
 		switch {
 		case i == a.cursor:
@@ -326,6 +356,9 @@ func (a *AnswerOverlay) Render() string {
 		case showAll:
 			lines = append(lines, descLines(i, false)...)
 		}
+	}
+	if below {
+		lines = append(lines, truncateOverlayLine(muted.Render(fmt.Sprintf("  … %d more below", rows-end)), w))
 	}
 	lines = append(lines, "")
 	if a.errMsg != "" {
@@ -347,14 +380,7 @@ func (a *AnswerOverlay) RegisterZones(reg *zones.Registry, origin layout.Point) 
 		return
 	}
 	rendered := a.Render()
-	width := renderedWidth(rendered)
-	style := ui.DialogStyle()
-	top := style.GetBorderTopSize() + style.GetPaddingTop()
-	for line, row := range a.rowLines {
-		reg.Register(zones.OverlaySelectRow(row), layout.Rect{
-			X: origin.X, Y: origin.Y + top + line, W: width, H: 1,
-		})
-	}
+	registerRowZones(reg, origin, rendered, a.rowLines)
 }
 
 // tailToFit returns the end of s that fits width cells, led by … when the

@@ -149,9 +149,9 @@ func (l PolicyLayer) config() *Config {
 	}
 	cfg.SessionEnvPassthrough = slices.Clone(l.SessionEnvPassthrough)
 	cfg.BranchPrefix = l.BranchPrefix
-	if l.WorktreeRoot != "" {
-		cfg.WorktreeRoot = l.WorktreeRoot
-	}
+	// WorktreeRoot is not applied (#8737): the agent-server's worktree stays
+	// beside its workspace clone, inside the session dir the reap removes, so a
+	// kill leaves nothing behind; a signal keeps the workspace.
 	cfg.GlobalAgentSkills = l.GlobalAgentSkills
 	return cfg
 }

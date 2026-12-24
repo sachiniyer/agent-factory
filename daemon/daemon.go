@@ -747,6 +747,9 @@ func runDaemon(cfg *config.Config, upgradeTransactionID string) (retErr error) {
 	wg := &sync.WaitGroup{}
 	stopCh := make(chan struct{})
 	startInstancePollLoop(manager, time.Duration(cfg.DaemonPollInterval)*time.Millisecond, stopCh, wg)
+	// Web notifications (#8796) send from their own worker, never the poll
+	// goroutine; nothing is contacted until a device opts in.
+	startWebNotifyLoop(manager, stopCh, wg)
 	startHostReadinessRefresh(manager, stopCh)
 	// The account-limit proof reconcile owns a durable scan far too heavy for
 	// the 1 Hz poll goroutine; it runs on its own ticker (#6776 1d).
@@ -769,6 +772,9 @@ func runDaemon(cfg *config.Config, upgradeTransactionID string) (retErr error) {
 	// the unit's cgroup memory.peak spikes (#7698): one compact line per
 	// ticker plus a final sample at shutdown, all off the poll goroutine.
 	startMemorySplitLoop(manager, stopCh, wg)
+	// The archive cleanup hook runs the operator's command for sessions archived
+	// past archive_cleanup_after (#6316), one at a time, off every other loop.
+	startArchiveCleanupLoop(manager, stopCh, wg)
 
 	// Watch our own AF home directory (the dir holding tasks.json, the
 	// control socket, and state). If it is deleted out from under us — an

@@ -6280,6 +6280,9 @@ function renderMutationOutcome(notice) {
   if (notice.kind === "uncertain") {
     return mutationNotice("Outcome not confirmed", notice.detail, "Check the session before acting.", false);
   }
+  if (notice.kind === "held") {
+    return mutationNotice("Move held", notice.detail, "Watch the session's row; it runs again once the sandbox is gone.");
+  }
   if (notice.kind === "confirmed") {
     return mutationNotice("Operation completed", notice.detail, "Review the result before acting.", false);
   }
@@ -6287,7 +6290,7 @@ function renderMutationOutcome(notice) {
 }
 function appendMutationOutcome(previous, next) {
   return {
-    kind: previous?.kind === "uncertain" || next.kind === "uncertain" ? "uncertain" : previous?.kind === "confirmed" || next.kind === "confirmed" ? "confirmed" : "failed",
+    kind: previous?.kind === "uncertain" || next.kind === "uncertain" ? "uncertain" : previous?.kind === "held" || next.kind === "held" ? "held" : previous?.kind === "confirmed" || next.kind === "confirmed" ? "confirmed" : "failed",
     detail: [previous?.detail, next.detail].filter(Boolean).join("\n\n")
   };
 }
@@ -6614,6 +6617,15 @@ function pausedDetail(s, now = /* @__PURE__ */ new Date()) {
   const reason = p.reason?.trim() ?? "";
   return reason === "" ? `paused ${formatPaneChurnAge(since, now)} ago` : `paused ${formatPaneChurnAge(since, now)} ago \xB7 ${reason}`;
 }
+function setupRunningDetail(s, now = /* @__PURE__ */ new Date()) {
+  const since = s.setup_running?.since ? new Date(s.setup_running.since) : null;
+  if (!since || Number.isNaN(since.getTime())) {
+    return "";
+  }
+  const last = s.setup_running?.output?.at(-1) ?? "";
+  const lead = `setup running ${formatPaneChurnAge(since, now)}`;
+  return last === "" ? lead : `${lead} \xB7 ${last}`;
+}
 function isKillPending(s) {
   return s.user_killed === true && !hasInFlightOp(s);
 }
@@ -6811,6 +6823,9 @@ function isPendingSwapDeliveryConfirmable(s) {
 function canHandoff(s) {
   return s.can_handoff === true;
 }
+function handoffActionVisible(s) {
+  return canHandoff(s) || s.move_to === "local";
+}
 function canProposal(s) {
   return !isArchived(s) && !isOffBoxWorkspace(s);
 }
@@ -6833,39 +6848,44 @@ var OFF_BOX_BACKENDS = /* @__PURE__ */ new Set(["docker", "ssh", "sandbox", "rem
 function isOffBoxWorkspace(s) {
   return OFF_BOX_BACKENDS.has(s.backend_type ?? "local");
 }
-function rowTitle(s) {
+function rowTitleParts(s) {
   const lv = livenessOf(s);
   const op = s.in_flight_op ?? InFlightOp.None;
   const killPending = isKillPending(s);
-  let title = s.title;
+  const prefixes = [];
+  const add = (text, reset = false) => prefixes.unshift(reset ? { text, reset } : { text });
   if (isOffBoxWorkspace(s)) {
-    title = "[remote] " + title;
+    add("[remote] ");
   }
   if (lv === Liveness.Lost && !killPending) {
-    title = "[lost] " + title;
+    add("[lost] ");
   }
   if (op === InFlightOp.Killing || op === InFlightOp.Archiving) {
-    title = "[deleting] " + title;
+    add("[deleting] ");
   }
   if (lv === Liveness.LimitReached && !killPending) {
-    title = limitBadgePrefix(s) + title;
+    const reset = limitResetText(s);
+    if (reset !== "") {
+      add(`resets ${reset} `, true);
+    }
+    add("[limit] ");
   }
   if (archiveWarningText(s) !== "") {
-    title = "[archive incomplete] " + title;
+    add("[archive incomplete] ");
   }
   if (s.unreachable?.since && s.unreachable?.error && !killPending) {
-    title = "[unreachable] " + title;
+    add("[unreachable] ");
   }
   if (s.paused && !killPending) {
-    title = (s.resuming ? "[resuming] " : "[paused] ") + title;
+    add(s.resuming ? "[resuming] " : "[paused] ");
   }
   if (killPending) {
-    title = "[kill pending] " + title;
+    add("[kill pending] ");
   }
   if (s.model_change) {
-    title = "[model changed] " + title;
+    add("[model changed] ");
   }
-  return title;
+  return { prefixes, name: s.title };
 }
 function archiveWarningText(s) {
   return s.archive_warning?.trim() ?? "";
@@ -6899,15 +6919,15 @@ function sessionWarningText(s) {
     accountRefreshText(s)
   ].filter((t) => t !== "").join(" \xB7 ");
 }
-function limitBadgePrefix(s) {
+function limitResetText(s) {
   if (!s.limit_reset_at) {
-    return "[limit] ";
+    return "";
   }
   const reset = new Date(s.limit_reset_at);
   if (Number.isNaN(reset.getTime())) {
-    return "[limit] ";
+    return "";
   }
-  return `[limit] resets ${formatLimitReset(reset, /* @__PURE__ */ new Date())} `;
+  return formatLimitReset(reset, /* @__PURE__ */ new Date());
 }
 function formatLimitReset(reset, now) {
   const h12 = (reset.getHours() + 11) % 12 + 1;
@@ -6941,11 +6961,15 @@ function placementDetail(s) {
 }
 
 // src/backends.ts
+function moveTargetOption(backends) {
+  return backends.find((b) => b.move_target === true && b.status === "available") ?? null;
+}
 var HOST_VALUE_PREFIX = "host:";
 function hostFromChoiceValue(value) {
   return value.startsWith(HOST_VALUE_PREFIX) ? value.slice(HOST_VALUE_PREFIX.length) : "";
 }
 var REPO_DEFAULT = "";
+var BUILTIN_DEFAULT_SOURCE = "built-in default";
 function backendChoices(catalog) {
   if (catalog === null) {
     return [{ value: REPO_DEFAULT, label: "Repo default", status: "available", reason: "" }];
@@ -6964,12 +6988,14 @@ function backendChoices(catalog) {
       // "Repo default" with no parenthetical when the daemon reports no default:
       // that is the misconfigured case, where naming a backend would be inventing
       // one. The reason says what is wrong with the key.
-      label: catalog.default === "" ? "Repo default" : `Repo default (${resolvedDefault?.label ?? catalog.default})`,
+      label: catalog.default === "" ? "Repo default" : catalog.default_source && catalog.default_source !== BUILTIN_DEFAULT_SOURCE ? `Default (${resolvedDefault?.label ?? catalog.default} \xB7 ${catalog.default_source})` : `Repo default (${resolvedDefault?.label ?? catalog.default})`,
       // Taken from the daemon, not inferred here. A repo whose declared default is
       // broken resolves to that broken backend and FAILS — it does not quietly run
       // local — so the default is not automatically a safe harbour.
       status: catalog.default_status,
-      reason: catalog.default_status === "available" ? callbackAdvisory(resolvedDefault) : catalog.default_reason ?? ""
+      // A repo `backend` that overrode the user's default_backend is said here,
+      // before the create, so nobody learns afterwards where the session ran.
+      reason: catalog.default_status === "available" ? [catalog.default_note ?? "", callbackAdvisory(resolvedDefault)].filter((p) => p !== "").join(" \xB7 ") : catalog.default_reason ?? ""
     }
   ];
   for (const opt of catalog.backends) {
@@ -7196,7 +7222,8 @@ async function createSession(input, token2) {
     title_base: input.title,
     repo_path: input.repoPath,
     program: input.program,
-    prompt: input.prompt
+    prompt: input.prompt,
+    validate_first: true
   };
   const backend = (input.backend ?? "").trim();
   const host = hostFromChoiceValue(backend);
@@ -7296,7 +7323,7 @@ async function handoffSession(id, title, to, token2, account = "") {
     throw e;
   }
   const requestedAccount = account.trim();
-  if (requestedAccount && result.to_account !== requestedAccount) {
+  if (requestedAccount && result.to && result.to_account !== requestedAccount) {
     const mismatch = `daemon did not honor the requested account ${JSON.stringify(requestedAccount)} (likely an older daemon \u2014 upgrade it); the runtime was already restarted, but the resulting credential identity is unknown because the source account label may have carried across agent namespaces`;
     throw new ApiError(200, result.warning ? `${result.warning}
 ${mismatch}` : mismatch, MUTATION_COMMITTED_ERROR_CODE);
@@ -7412,46 +7439,6 @@ async function reorderTab(id, title, tabName, index, tabId, token2) {
   return af("ReorderTab", { id, title, repo_id: "", tab_id: tabId, tab_name: tabName, new_index: index }, token2);
 }
 var WEBTAB_ERROR_HEADER = "x-af-webtab-error";
-async function fetchPreviewOrigin(sessionId, tabId, token2) {
-  const url = `/v1/preview-auth?session=${encodeURIComponent(sessionId)}&tab=${encodeURIComponent(tabId)}`;
-  const headers = {};
-  if (token2 !== "") {
-    headers.Authorization = `Bearer ${token2}`;
-  }
-  try {
-    const resp = await fetch(url, { method: "GET", headers, cache: "no-store" });
-    if (!resp.ok) {
-      return "";
-    }
-    const env = await resp.json();
-    if (env?.error != null) {
-      return "";
-    }
-    return env?.data?.origin ?? "";
-  } catch {
-    return "";
-  }
-}
-async function fetchEditorPortOrigin(sessionId, token2) {
-  const url = `/v1/editor-origin?session=${encodeURIComponent(sessionId)}`;
-  const headers = { "Content-Type": "application/json" };
-  if (token2 !== "") {
-    headers.Authorization = `Bearer ${token2}`;
-  }
-  try {
-    const resp = await fetch(url, { method: "POST", headers, body: "{}", cache: "no-store" });
-    if (!resp.ok) {
-      return null;
-    }
-    const env = await resp.json();
-    if (env?.error != null || !env?.data?.origin || !env?.data?.bootstrap_url) {
-      return null;
-    }
-    return { origin: env.data.origin, bootstrapUrl: env.data.bootstrap_url };
-  } catch {
-    return null;
-  }
-}
 async function probeWebTab(path, token2, timeoutMs) {
   const headers = {};
   if (token2 !== "") {
@@ -7968,6 +7955,24 @@ var Menu = [
   ["path", { d: "M4 19h16" }]
 ];
 
+// node_modules/lucide/dist/esm/icons/message-square-check.mjs
+var MessageSquareCheck = [
+  [
+    "path",
+    {
+      d: "M22 17a2 2 0 0 1-2 2H6.828a2 2 0 0 0-1.414.586l-2.202 2.202A.7.7 0 0 1 2 21.286V5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2z"
+    }
+  ],
+  ["path", { d: "m9 11 2 2 4-4" }]
+];
+
+// node_modules/lucide/dist/esm/icons/mic.mjs
+var Mic = [
+  ["path", { d: "M12 19v3" }],
+  ["path", { d: "M19 10v2a7 7 0 0 1-14 0v-2" }],
+  ["rect", { x: "9", y: "2", width: "6", height: "13", rx: "3" }]
+];
+
 // node_modules/lucide/dist/esm/icons/octagon-x.mjs
 var OctagonX = [
   ["path", { d: "m15 9-6 6" }],
@@ -8092,6 +8097,8 @@ var ICONS = {
   "git-branch": GitBranch,
   link: Link,
   menu: Menu,
+  "message-check": MessageSquareCheck,
+  mic: Mic,
   "octagon-x": OctagonX,
   panels: PanelsTopLeft,
   pencil: Pencil,
@@ -8125,6 +8132,576 @@ function icon(name, className = "") {
     svg.append(child);
   }
   return svg;
+}
+
+// src/phone.ts
+var PHONE_MEDIA_QUERY = "(max-width: 768px), (pointer: coarse) and (max-height: 500px) and (max-width: 960px)";
+function phoneMedia() {
+  return window.matchMedia(PHONE_MEDIA_QUERY);
+}
+function isPhone() {
+  return typeof window !== "undefined" && typeof window.matchMedia === "function" && window.matchMedia(PHONE_MEDIA_QUERY).matches;
+}
+
+// src/voice-input.ts
+var INSTEAD = " \u2014 tap the microphone again to dictate with the keyboard instead.";
+var AGAIN = " \u2014 tap the microphone to start again.";
+var VOICE_INSECURE = "Speech recognition needs https or localhost \u2014 tap to dictate with the keyboard instead.";
+var VOICE_UNSUPPORTED = "This browser has no speech recognition \u2014 tap to dictate with the keyboard instead.";
+var VOICE_FAILED = "Speech recognition failed in this browser \u2014 tap to dictate with the keyboard, or try voice again from there.";
+var VOICE_PRIVACY = "Your browser may send audio to its maker to turn it into text.";
+var VOICE_NO_TERMINAL = "Voice input types into a terminal \u2014 select a session's terminal tab to use it.";
+var VOICE_BLOCKED = "Microphone blocked \u2014 allow it for this site in the browser's settings, or tap the microphone again to dictate with the keyboard instead.";
+var VOICE_SILENT = "Voice input stopped answering";
+var VOICE_ENDED = "This browser ended voice input";
+var VOICE_IDLE = "Voice input turned off after 10 minutes without words";
+var VOICE_EMPTY = "Voice input ended without hearing anything";
+var EDIT_MS = 250;
+var FINISH_MS = 3e3;
+var SILENT_MS = 3e4;
+var RESTART_MS = 250;
+var QUICK_ENDS = 3;
+var QUIET_MS = 1e4;
+var MIN_WORDS = 3;
+var CONFIDENT = 0.8;
+function voiceUnsure(heard) {
+  return `Heard "${sanitiseSpeech(heard)}" \xB7 after a pause, say three words or tap the microphone again`;
+}
+var IDLE_MS = 10 * 6e4;
+var EMPTY_END_MS = 2e3;
+function voiceErrorReason(error) {
+  switch (error) {
+    case "network":
+      return { reason: "This browser's speech service is unreachable", passing: true };
+    case "not-allowed":
+      return { reason: VOICE_BLOCKED, passing: false };
+    case "audio-capture":
+      return { reason: "No microphone found", passing: false };
+    case "service-not-allowed":
+    case "language-not-supported":
+      return { reason: "This browser won't recognise speech here", passing: false };
+    default:
+      return { reason: "", passing: true };
+  }
+}
+function voiceStopMessage(reason, soft) {
+  if (reason === VOICE_BLOCKED) return reason;
+  return reason + (soft ? AGAIN : INSTEAD);
+}
+function sanitiseSpeech(text) {
+  return text.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, " ").replace(/\s+/g, " ").trim();
+}
+var segmenter;
+function graphemes(text) {
+  if (segmenter === void 0) {
+    const Segmenter = Intl.Segmenter;
+    segmenter = Segmenter ? new Segmenter(void 0, { granularity: "grapheme" }) : null;
+  }
+  return segmenter ? Array.from(segmenter.segment(text), (s) => s.segment) : Array.from(text);
+}
+function voiceEdit(typed, want) {
+  const a = graphemes(typed);
+  const b = graphemes(want);
+  let same = 0;
+  while (same < a.length && same < b.length && a[same] === b[same]) same += 1;
+  return { erase: a.length - same, insert: b.slice(same).join("") };
+}
+var UNSPACED = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Thai}\p{Script=Lao}\p{Script=Khmer}\p{Script=Myanmar}]/u;
+var wordSegmenter;
+function speechWords(text) {
+  const words = [];
+  for (const chunk of text.split(" ")) {
+    if (!chunk) continue;
+    let parts = [chunk];
+    if (UNSPACED.test(chunk)) {
+      if (wordSegmenter === void 0) {
+        const Segmenter = Intl.Segmenter;
+        wordSegmenter = Segmenter ? new Segmenter(void 0, { granularity: "word" }) : null;
+      }
+      parts = wordSegmenter ? Array.from(wordSegmenter.segment(chunk), (s) => s.segment) : Array.from(chunk);
+    }
+    parts.forEach((part, i) => words.push(i === 0 && words.length > 0 ? ` ${part}` : part));
+  }
+  return words;
+}
+function joinWords(words) {
+  return words.join("").replace(/^ /, "");
+}
+function runWords(results) {
+  const texts = [];
+  for (let i = 0; i < results.length; i++) {
+    const result = results[i];
+    const best = result?.[0];
+    texts.push({ text: sanitiseSpeech(best?.transcript ?? "").normalize("NFC"), final: Boolean(result?.isFinal) && best?.confidence !== 0, confidence: best?.confidence ?? 0 });
+  }
+  const run = [];
+  const confidence = [];
+  let settled = 0;
+  let settling = true;
+  texts.forEach(({ text, final, confidence: sure }, i) => {
+    const next = texts[i + 1];
+    if (!final && text !== "" && next && (next.text === text || next.text.startsWith(text + " "))) return;
+    if (!final) settling = false;
+    if (text) run.push(text);
+    for (let n = speechWords(text).length; n > 0; n--) confidence.push(sure);
+    if (settling) settled = speechWords(run.join(" ")).length;
+  });
+  return { words: speechWords(run.join(" ")), settled, final: settling, confidence };
+}
+function earlyText(text) {
+  let out = "";
+  for (const g of graphemes(text)) {
+    if (Array.from(g).length > 1) break;
+    out += g;
+  }
+  return out;
+}
+var VoiceInput = class {
+  constructor(host) {
+    this.host = host;
+  }
+  target = null;
+  recogniser = null;
+  current = "idle";
+  generation = 0;
+  /** finish: the graceful stop's limit. watch: a new browser's first event.
+   *  edit: the pending interim edit. restart: the next run. idle: no words for
+   *  IDLE_MS. Every stop clears them all. */
+  timers = {};
+  closePrompt = null;
+  listeners = /* @__PURE__ */ new Set();
+  /** "" when recognition can start here, else why the button opens the text
+   *  sheet instead, in one sentence. */
+  unavailable() {
+    if (!this.host.create) return this.host.secure ? VOICE_UNSUPPORTED : VOICE_INSECURE;
+    return this.host.store.get("failed") ? VOICE_FAILED : "";
+  }
+  /** The state as seen from `target`'s button: idle unless it is the one listening. */
+  state(target) {
+    return target === void 0 || target === this.target ? this.current : "idle";
+  }
+  subscribe(listener) {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+  /** The button: start, or stop gracefully when this target is listening. A
+   *  stop hands the keyboard back to the terminal, so Enter is there; a start
+   *  does so only off a phone, where it would raise the on-screen keyboard
+   *  over the screen. */
+  toggle(target) {
+    const state = this.state(target);
+    if (state === "idle" && this.unavailable()) {
+      this.openSheet(target);
+      return;
+    }
+    if (state === "listening") this.finish();
+    else if (state === "idle") void this.start(target);
+    else this.abort();
+    if (state !== "idle" || !this.host.touch) target.focus();
+  }
+  /** The fallback: the keyboard's own dictation into a text sheet. */
+  openSheet(target) {
+    this.abort();
+    target.sheet({
+      title: "Dictate",
+      hint: this.host.touch ? "Tap the microphone on your keyboard and speak, then tap Insert \u2014 nothing is sent until you press Enter." : "Start your system's dictation (Windows key+H, or the Dictation shortcut on a Mac) and speak, then click Insert \u2014 nothing is sent until you press Enter.",
+      label: "Text to insert",
+      placeholder: "Speak or type here",
+      send: "Insert",
+      clean: sanitiseSpeech,
+      prose: true,
+      retry: this.host.create ? { label: "Try voice again", run: () => {
+        this.host.store.set("failed", false);
+        void this.start(target);
+      } } : void 0
+    });
+  }
+  async start(target) {
+    this.abort();
+    if (!this.host.create) {
+      this.openSheet(target);
+      return;
+    }
+    const { host } = this;
+    const generation = this.generation;
+    this.target = target;
+    this.set("starting");
+    let local = false;
+    try {
+      local = await host.available?.({ langs: [host.lang], processLocally: true }) === "available";
+    } catch {
+    }
+    if (generation !== this.generation) return;
+    if (!local && !host.store.get("privacy-noted")) {
+      const asked = new AbortController();
+      this.closePrompt = () => asked.abort();
+      const ok = await host.confirmPrivacy(VOICE_PRIVACY, asked.signal);
+      if (generation !== this.generation) return;
+      this.closePrompt = null;
+      if (!ok) {
+        this.abort();
+        return;
+      }
+      host.store.set("privacy-noted", true);
+      if (!host.touch) target.focus();
+    }
+    const recogniser = host.create();
+    this.recogniser = recogniser;
+    recogniser.lang = host.lang;
+    recogniser.continuous = true;
+    recogniser.interimResults = true;
+    if (local) recogniser.processLocally = true;
+    let closed = 0;
+    let typed = "";
+    let lead = "";
+    let mark = target.mark();
+    let lastEdit = -Infinity;
+    let wrote = target.continues();
+    let heard = false;
+    let startedAt = 0;
+    let runs = 0;
+    let quickEnds = 0;
+    let lastWords = host.now();
+    let unsureSaid = false;
+    let held = "";
+    const sayHeld = () => {
+      if (held !== "" && !unsureSaid) target.notice(voiceUnsure(held));
+      if (held !== "") unsureSaid = true;
+      held = "";
+    };
+    const awake = () => this.arm("idle", IDLE_MS, () => {
+      target.notice(voiceStopMessage(VOICE_IDLE, true));
+      this.abort();
+    });
+    const fail = (reason, passing) => {
+      const soft = passing && host.store.get("worked");
+      if (!soft) host.store.set("failed", true);
+      target.notice(voiceStopMessage(reason, soft));
+      this.abort();
+    };
+    const sync = () => {
+      if (target.mark() === mark) return;
+      mark = target.mark();
+      closed += speechWords(typed.replace(/^ /, "")).length;
+      typed = "";
+      if (target.lineStart()) wrote = false;
+    };
+    let latest = null;
+    const apply = (now) => {
+      if (!latest) return;
+      held = "";
+      sync();
+      const { words, settled, final, confidence } = runWords(latest);
+      const open = words.slice(closed);
+      const settles = settled > closed;
+      if (typed === "" && open.length > 0 && open.length < MIN_WORDS && host.now() - lastWords > QUIET_MS) {
+        if (settled < words.length) {
+          held = joinWords(open);
+          return;
+        }
+        if (!confidence.slice(closed).every((sure) => sure >= CONFIDENT)) {
+          if (!unsureSaid) target.notice(voiceUnsure(joinWords(open)));
+          unsureSaid = true;
+          closed = words.length;
+          return;
+        }
+      }
+      if (open.length === 0) {
+        if (final && typed !== "") typed = "";
+        return;
+      }
+      if (!settles && !now && host.now() - lastEdit < EDIT_MS) {
+        this.armEdit(lastEdit + EDIT_MS - host.now(), () => apply(true));
+        return;
+      }
+      if (typed === "") lead = wrote && (closed === 0 || open[0].startsWith(" ")) ? " " : "";
+      const fixed = Math.max(0, Math.min(settled, words.length) - closed);
+      const head = fixed > 0 ? lead + joinWords(open.slice(0, fixed)) : "";
+      const rest = earlyText(fixed > 0 ? open.slice(fixed).join("") : joinWords(open));
+      const want = (fixed > 0 ? head + rest : lead + rest).replace(/ +$/, "");
+      if (want === "" && typed === "") return;
+      const { erase, insert } = voiceEdit(typed, want);
+      if (erase > 0) target.erase(erase);
+      if (insert !== "") target.paste(insert);
+      if (erase > 0 || insert !== "") {
+        typed = want;
+        if (want === "") lead = "";
+        wrote = true;
+        lastEdit = host.now();
+        mark = target.mark();
+        host.store.set("worked", true);
+        host.store.set("failed", false);
+        lastWords = host.now();
+        unsureSaid = false;
+        awake();
+      }
+      if (settles) {
+        closed += fixed;
+        typed = typed.slice(head.length);
+        lead = typed.startsWith(" ") ? " " : "";
+      }
+    };
+    recogniser.onresult = (event) => {
+      if (generation !== this.generation) return;
+      this.clear("watch");
+      heard = true;
+      latest = event.results;
+      apply(false);
+    };
+    recogniser.onerror = (event) => {
+      if (generation !== this.generation) return;
+      this.clear("watch");
+      const { reason, passing } = voiceErrorReason(event.error);
+      if (!reason) return;
+      if (runs > 0 && (event.error === "not-allowed" || event.error === "service-not-allowed")) {
+        target.notice(voiceStopMessage(VOICE_ENDED, true));
+        this.abort();
+        return;
+      }
+      fail(reason, passing);
+    };
+    const begin = () => {
+      try {
+        recogniser.start();
+      } catch {
+        return false;
+      }
+      startedAt = host.now();
+      heard = false;
+      return true;
+    };
+    recogniser.onend = () => {
+      if (generation !== this.generation) return;
+      this.clear("watch");
+      if (this.timers.edit !== void 0) {
+        this.clear("edit");
+        apply(true);
+      }
+      sayHeld();
+      if (this.current !== "listening") {
+        this.abort();
+        return;
+      }
+      closed = 0;
+      typed = "";
+      latest = null;
+      quickEnds = !heard && host.now() - startedAt < EMPTY_END_MS ? quickEnds + 1 : 0;
+      if (quickEnds >= QUICK_ENDS) {
+        fail(VOICE_EMPTY, host.store.get("worked"));
+        return;
+      }
+      this.arm("restart", RESTART_MS * 2 ** quickEnds, () => {
+        runs += 1;
+        if (!begin()) {
+          target.notice(voiceStopMessage(VOICE_ENDED, true));
+          this.abort();
+        }
+      });
+    };
+    if (!begin()) {
+      fail(voiceErrorReason("audio-capture").reason, false);
+      return;
+    }
+    this.set("listening");
+    awake();
+    if (!host.store.get("worked")) this.arm("watch", SILENT_MS, () => fail(VOICE_SILENT, false));
+  }
+  /** The graceful stop: results already spoken still arrive, then idle. */
+  finish() {
+    if (this.current !== "listening" || !this.recogniser) return;
+    if (this.timers.restart !== void 0) {
+      this.abort();
+      return;
+    }
+    this.set("finishing");
+    try {
+      this.recogniser.stop();
+    } catch {
+      this.abort();
+      return;
+    }
+    this.clear("idle");
+    this.arm("finish", FINISH_MS, () => this.abort());
+  }
+  /** Stops at once and drops anything still in flight, the privacy question
+   *  included. */
+  abort() {
+    this.generation += 1;
+    for (const timer of Object.values(this.timers)) this.host.clearTimer(timer);
+    this.timers = {};
+    const close = this.closePrompt;
+    this.closePrompt = null;
+    close?.();
+    const recogniser = this.recogniser;
+    this.recogniser = null;
+    this.target = null;
+    if (recogniser) {
+      recogniser.onresult = recogniser.onerror = recogniser.onend = null;
+      try {
+        recogniser.abort();
+      } catch {
+      }
+    }
+    this.set("idle");
+  }
+  /** The active session and tab now show `target` (null for none): listening
+   *  for any other terminal stops. */
+  shown(target) {
+    if (this.target && this.target !== target) this.abort();
+    for (const listener of this.listeners) listener();
+  }
+  /** Something now covers the terminal or hides the button (a dialog, a
+   *  sheet, the phone drawer): a microphone never stays on out of sight. The
+   *  privacy notice that start() itself opens is the one exception. */
+  covered() {
+    if (this.current !== "idle" && !this.closePrompt) this.abort();
+  }
+  /** Its terminal closed or disconnected. */
+  release(target) {
+    if (this.target === target) this.abort();
+  }
+  /** Esc while listening only stops listening; the caller swallows the key so
+   *  it never reaches the agent as an interrupt. Not inside an open dialog:
+   *  that Esc belongs to the dialog. */
+  escape(inDialog = false) {
+    if (inDialog || this.current !== "listening" && this.current !== "finishing") return false;
+    this.abort();
+    return true;
+  }
+  arm(slot, ms, run) {
+    this.clear(slot);
+    const generation = this.generation;
+    this.timers[slot] = this.host.setTimer(() => {
+      delete this.timers[slot];
+      if (generation === this.generation) run();
+    }, Math.max(0, ms));
+  }
+  clear(slot) {
+    const timer = this.timers[slot];
+    if (timer === void 0) return;
+    this.host.clearTimer(timer);
+    delete this.timers[slot];
+  }
+  /** One pending interim edit at a time; the newest results are read when it
+   *  runs. */
+  armEdit(ms, run) {
+    if (this.timers.edit === void 0) this.arm("edit", ms, run);
+  }
+  set(state) {
+    if (this.current === state) return;
+    this.current = state;
+    for (const listener of this.listeners) listener();
+  }
+};
+var privacyPrompt = async () => false;
+var shared;
+function setVoicePrivacyPrompt(prompt) {
+  privacyPrompt = prompt;
+}
+function voiceInput() {
+  if (shared) return shared;
+  const sw = globalThis;
+  const Ctor = sw.SpeechRecognition ?? sw.webkitSpeechRecognition;
+  const available = sw.SpeechRecognition?.available;
+  const storage = () => {
+    try {
+      return sw.localStorage ?? null;
+    } catch {
+      return null;
+    }
+  };
+  const voice = shared = new VoiceInput({
+    create: Ctor ? () => new Ctor() : void 0,
+    available: available ? (options) => available.call(sw.SpeechRecognition, options) : void 0,
+    secure: sw.isSecureContext ?? false,
+    lang: sw.navigator?.language || "en-US",
+    touch: sw.matchMedia?.("(pointer: coarse)").matches ?? false,
+    confirmPrivacy: (message, signal) => privacyPrompt(message, signal),
+    store: {
+      get: (fact) => storage()?.getItem(`af.voice.${fact}`) === "1",
+      // Unsaved facts are only asked or tried again next time.
+      set: (fact, on) => {
+        try {
+          if (on) storage()?.setItem(`af.voice.${fact}`, "1");
+          else storage()?.removeItem(`af.voice.${fact}`);
+        } catch {
+        }
+      }
+    },
+    now: () => Date.now(),
+    setTimer: (run, ms) => setTimeout(run, ms),
+    clearTimer: (timer) => clearTimeout(timer)
+  });
+  if (typeof window === "undefined" || typeof document === "undefined") return voice;
+  window.addEventListener("pagehide", () => voice.abort());
+  const dialogs = typeof MutationObserver === "undefined" ? null : new MutationObserver(() => {
+    if (document.querySelector('[aria-modal="true"]')) voice.covered();
+  });
+  voice.subscribe(() => {
+    if (voice.state() === "idle") dialogs?.disconnect();
+    else dialogs?.observe(document.body, { childList: true, subtree: true });
+  });
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) voice.abort();
+  });
+  window.addEventListener("keydown", (event) => {
+    const inDialog = Boolean(event.target?.closest?.('[aria-modal="true"]'));
+    if (event.key === "Escape" && voice.escape(inDialog)) {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+    }
+  }, true);
+  return voice;
+}
+function toast(message) {
+  const hint = document.createElement("div");
+  hint.className = "af-copy-hint";
+  hint.textContent = message;
+  hint.setAttribute("role", "alert");
+  document.body.appendChild(hint);
+  setTimeout(() => hint.remove(), 2500);
+}
+var LABELS = { idle: "Voice", starting: "Starting\u2026", listening: "Listening", finishing: "Finishing\u2026" };
+function voiceButton(className, target) {
+  const voice = voiceInput();
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = className;
+  const words = document.createElement("span");
+  words.className = "af-voice-words";
+  const word = /* @__PURE__ */ new Map();
+  for (const state of Object.keys(LABELS)) {
+    const span = document.createElement("span");
+    span.textContent = LABELS[state];
+    word.set(state, span);
+    words.append(span);
+  }
+  button.append(icon("mic"), words);
+  const paint = () => {
+    const t = target();
+    const state = voice.state(t);
+    const why = t ? voice.unavailable() : VOICE_NO_TERMINAL;
+    for (const [s, span] of word) span.setAttribute("data-current", String(s === state));
+    button.setAttribute("aria-label", state === "idle" ? "Voice input" : `Voice input \u2014 ${LABELS[state]}`);
+    button.setAttribute("aria-disabled", String(!t));
+    button.setAttribute("data-state", state);
+    button.setAttribute("aria-pressed", String(state !== "idle"));
+    if (why) button.setAttribute("aria-description", why);
+    else button.removeAttribute("aria-description");
+    button.title = state !== "idle" ? "Stop voice input \xB7 Esc" : why || "Type what you say into this session \xB7 Never submitted";
+  };
+  button.addEventListener("mousedown", (event) => event.preventDefault());
+  button.addEventListener("click", () => {
+    const t = target();
+    if (t) voice.toggle(t);
+    else toast(VOICE_NO_TERMINAL);
+    paint();
+  });
+  const unsubscribe = voice.subscribe(paint);
+  paint();
+  return { button, dispose: unsubscribe };
 }
 
 // src/components.ts
@@ -8184,7 +8761,7 @@ function placeMenu(trigger, panel) {
   const above = anchor.top - top;
   if (needed > below && above > below) panel.classList.add("af-menu-up");
 }
-function appbarControls(controls, phone = window.matchMedia("(max-width: 768px)"), beforeSync = () => {
+function appbarControls(controls, phone = phoneMedia(), beforeSync = () => {
 }, onDismiss = () => {
 }, emptyFocus = () => null) {
   const menu = actionsDisclosure("More app controls", () => phone.matches, onDismiss);
@@ -8325,8 +8902,54 @@ function terminalChrome(opts) {
   closePane.hidden = true;
   menu.panel.append(placement, tabUnavailable, copy, handoff, proposal, deliver, actions2, closePane);
   const attention = attentionChip(opts.clearAttention);
+  const voice = voiceButton("af-ghost af-term-action af-term-voice", () => opts.voiceTarget?.() ?? null);
+  const answered = actionsDisclosure(answeredLabel(0));
+  answered.trigger.className = "af-ghost af-term-action af-term-answered";
+  answered.trigger.replaceChildren(icon("message-check"));
+  answered.el.className += " af-term-answered-wrap";
+  answered.panel.className += " af-answered-menu";
+  answered.el.hidden = true;
+  const answeredEscape = (event) => {
+    if (event.key !== "Escape" || answered.panel.hidden) return;
+    event.preventDefault();
+    event.stopPropagation();
+    answered.close();
+  };
+  document.addEventListener("keydown", answeredEscape, true);
   const head = h("div", { class: "af-term-head" }, titleBox, tabs, newTabs, attention.el, fontDecrease, fontIncrease, retry, menu.el);
-  return { head, title, placement, tabs, attention, retry, deliver, handoff, proposal, closePane, actions: actions2, newTabs, newTerminal, newVSCode, docsShortcuts: docsShortcuts2, tabUnavailable, menu, dispose: menu.dispose };
+  return {
+    head,
+    title,
+    placement,
+    tabs,
+    attention,
+    voice: voice.button,
+    answered,
+    answeredEscape,
+    retry,
+    deliver,
+    handoff,
+    proposal,
+    closePane,
+    actions: actions2,
+    newTabs,
+    newTerminal,
+    newVSCode,
+    docsShortcuts: docsShortcuts2,
+    tabUnavailable,
+    menu,
+    dispose: () => {
+      voice.dispose();
+      voice.button.parentNode?.removeChild(voice.button);
+      menu.dispose();
+      answered.dispose();
+      answered.el.parentNode?.removeChild(answered.el);
+      document.removeEventListener("keydown", answeredEscape, true);
+    }
+  };
+}
+function answeredLabel(total) {
+  return `Answered questions (${total})`;
 }
 function attentionChip(onDismiss) {
   const label = h("span", { class: "af-term-attention-label" }, "Attention");
@@ -9413,10 +10036,10 @@ var ConfigPane = class {
     } else if (accountSummaryFocused) {
       this.el.querySelector(".af-account-disclosure summary")?.focus({ preventScroll: true });
     } else if (focusedAccount !== null) {
-      const field2 = this.accountInput(focusedAccount);
-      field2?.focus({ preventScroll: true });
-      if (field2 && accountCaret?.start != null) {
-        field2.setSelectionRange(accountCaret.start, accountCaret.end ?? accountCaret.start);
+      const field3 = this.accountInput(focusedAccount);
+      field3?.focus({ preventScroll: true });
+      if (field3 && accountCaret?.start != null) {
+        field3.setSelectionRange(accountCaret.start, accountCaret.end ?? accountCaret.start);
       }
     } else if (accountsLoginFocusedKey !== null) {
       this.el.querySelector(
@@ -9427,10 +10050,10 @@ var ConfigPane = class {
     } else if (hostSummaryFocused) {
       this.el.querySelector(".af-host-disclosure summary")?.focus({ preventScroll: true });
     } else if (focusedHostField !== null) {
-      const field2 = this.hostInput(focusedHostField);
-      field2?.focus({ preventScroll: true });
-      if (field2 instanceof HTMLInputElement && hostCaret?.start != null && (field2.type === "text" || field2.type === "number")) {
-        field2.setSelectionRange(hostCaret.start, hostCaret.end ?? hostCaret.start);
+      const field3 = this.hostInput(focusedHostField);
+      field3?.focus({ preventScroll: true });
+      if (field3 instanceof HTMLInputElement && hostCaret?.start != null && (field3.type === "text" || field3.type === "number")) {
+        field3.setSelectionRange(hostCaret.start, hostCaret.end ?? hostCaret.start);
       }
     } else if (focusedHostButton !== null) {
       const scope = focusedHostButton.host !== null ? `[data-host="${CSS.escape(focusedHostButton.host)}"] ` : "";
@@ -9440,10 +10063,10 @@ var ConfigPane = class {
   /** Every register field's current text, keyed by agent. */
   readAccountDrafts() {
     const drafts = /* @__PURE__ */ new Map();
-    for (const field2 of this.el.querySelectorAll(`input[${ACCOUNT_INPUT_ATTR}]`)) {
-      const agent = field2.getAttribute(ACCOUNT_INPUT_ATTR);
-      if (agent !== null && field2.value !== "") {
-        drafts.set(agent, field2.value);
+    for (const field3 of this.el.querySelectorAll(`input[${ACCOUNT_INPUT_ATTR}]`)) {
+      const agent = field3.getAttribute(ACCOUNT_INPUT_ATTR);
+      if (agent !== null && field3.value !== "") {
+        drafts.set(agent, field3.value);
       }
     }
     return drafts;
@@ -9453,9 +10076,9 @@ var ConfigPane = class {
    *  field left to hold it. */
   restoreAccountDrafts(drafts) {
     for (const [agent, value] of drafts) {
-      const field2 = this.accountInput(agent);
-      if (field2) {
-        field2.value = value;
+      const field3 = this.accountInput(agent);
+      if (field3) {
+        field3.value = value;
       }
     }
   }
@@ -9470,11 +10093,11 @@ var ConfigPane = class {
    *  are recorded unconditionally — the restore re-applies "" harmlessly. */
   readHostDrafts() {
     const drafts = /* @__PURE__ */ new Map();
-    for (const field2 of this.el.querySelectorAll(`[${HOST_INPUT_ATTR}]`)) {
-      const key = field2.getAttribute(HOST_INPUT_ATTR);
+    for (const field3 of this.el.querySelectorAll(`[${HOST_INPUT_ATTR}]`)) {
+      const key = field3.getAttribute(HOST_INPUT_ATTR);
       if (key === null) continue;
-      const checked = field2 instanceof HTMLInputElement && field2.type === "checkbox" ? field2.checked : false;
-      drafts.set(key, { value: field2.value, checked });
+      const checked = field3 instanceof HTMLInputElement && field3.type === "checkbox" ? field3.checked : false;
+      drafts.set(key, { value: field3.value, checked });
     }
     return drafts;
   }
@@ -9482,12 +10105,12 @@ var ConfigPane = class {
    *  capability gate closed the form mid-draft — simply drops its draft. */
   restoreHostDrafts(drafts) {
     for (const [key, draft] of drafts) {
-      const field2 = this.hostInput(key);
-      if (field2 === null) continue;
-      if (field2 instanceof HTMLInputElement && field2.type === "checkbox") {
-        field2.checked = draft.checked;
+      const field3 = this.hostInput(key);
+      if (field3 === null) continue;
+      if (field3 instanceof HTMLInputElement && field3.type === "checkbox") {
+        field3.checked = draft.checked;
       } else {
-        field2.value = draft.value;
+        field3.value = draft.value;
       }
     }
   }
@@ -9511,8 +10134,8 @@ var ConfigPane = class {
     }
     const committed = this.committedHostAdds.get(key);
     this.committedHostAdds.delete(key);
-    for (const [field2, sent] of committed) {
-      const input = this.hostInput(field2);
+    for (const [field3, sent] of committed) {
+      const input = this.hostInput(field3);
       if (input === null) {
         continue;
       }
@@ -9909,7 +10532,6 @@ var TERMINAL_FONT_STEP_PHONE = 0.5;
 var TERMINAL_FONT_STEP_DESKTOP = 1;
 var TERMINAL_FONT_SIZE_PHONE_DEFAULT = 6.5;
 var TERMINAL_FONT_SIZE_DESKTOP_DEFAULT = 13;
-var PHONE_MEDIA_QUERY = "(max-width: 768px)";
 var PERSIST_DEBOUNCE_MS = 400;
 var sizes = {
   phone: TERMINAL_FONT_SIZE_PHONE_DEFAULT,
@@ -9974,7 +10596,7 @@ function setTerminalFontSizes(next) {
     }
   }
 }
-function stepTerminalFontSize(direction, phone = currentDeviceIsPhone()) {
+function stepTerminalFontSize(direction, phone = isPhone()) {
   const cls = phone ? "phone" : "desktop";
   const step = phone ? TERMINAL_FONT_STEP_PHONE : TERMINAL_FONT_STEP_DESKTOP;
   const next = clampTerminalFontSize(sizes[cls] + Math.sign(direction) * step);
@@ -9986,9 +10608,6 @@ function stepTerminalFontSize(direction, phone = currentDeviceIsPhone()) {
     listener();
   }
   schedulePersist(cls);
-}
-function currentDeviceIsPhone() {
-  return typeof window !== "undefined" && typeof window.matchMedia === "function" && window.matchMedia(PHONE_MEDIA_QUERY).matches;
 }
 function clampTerminalFontSize(size) {
   return Math.min(TERMINAL_FONT_SIZE_MAX, Math.max(TERMINAL_FONT_SIZE_MIN, Math.round(size * 100) / 100));
@@ -10205,6 +10824,27 @@ function accountLoginStreamEndpoint(agent, name) {
       return `${base}?${params.toString()}`;
     }
   };
+}
+
+// src/user-input.ts
+var REPLY = /^\x1b\[(?:[\d;?>=]*[Rcnt]|\?[\d;]*\$y|[IO])$/;
+var STRING_REPLY = /^\x1b[\]P][\s\S]*(?:\x07|\x1b\\)$/;
+var SGR_MOUSE = /^\x1b\[<(\d+);\d+;\d+[Mm]$/;
+var URXVT_MOUSE = /^\x1b\[(\d+);\d+;\d+M$/;
+var X10_MOUSE = /^\x1b\[M([\s\S])[\s\S]{2}$/;
+function click(button) {
+  return (button & 64) === 0 && (button & 32) === 0;
+}
+function isUserInput(data, marked) {
+  if (marked) return true;
+  if (REPLY.test(data) || STRING_REPLY.test(data)) return false;
+  const sgr = SGR_MOUSE.exec(data);
+  if (sgr) return click(Number(sgr[1]));
+  const urxvt = URXVT_MOUSE.exec(data);
+  if (urxvt) return click(Number(urxvt[1]) - 32);
+  const x10 = X10_MOUSE.exec(data);
+  if (x10) return click(x10[1].charCodeAt(0) - 32);
+  return true;
 }
 
 // src/terminal-soft-input.ts
@@ -10742,6 +11382,13 @@ function keybarPointerDown(event, act) {
 function keybarClickIsPointerless(event) {
   return event.detail === 0 && !event.pointerType;
 }
+var PASTE_SHEET = {
+  title: "Paste",
+  hint: "Couldn't read the clipboard \u2014 paste or type the text, then tap Send.",
+  label: "Text to paste",
+  placeholder: "Paste or type here",
+  send: "Send"
+};
 function keybarSheetClickIsOpeningGesture(event, opening) {
   return opening !== void 0;
 }
@@ -10776,7 +11423,7 @@ var TerminalKeybar = class {
           else if (key === "Paste") void this.requestPaste(
             event?.pointerType ? { pointerId: event.pointerId, pointerType: event.pointerType } : void 0
           );
-          else this.sendUserInput(this.modifiers.key(key, this.applicationCursor()), { keybar: true });
+          else this.sendBarKey(key);
           this.paint();
         };
         const onRelease = key === "Paste";
@@ -10831,7 +11478,7 @@ var TerminalKeybar = class {
   rows = [];
   modifiers = new StickyModifiers();
   bar = document.createElement("div");
-  phone = window.matchMedia("(max-width: 768px)");
+  phone = phoneMedia();
   viewport = window.visualViewport;
   observer;
   textarea;
@@ -10879,7 +11526,7 @@ var TerminalKeybar = class {
     const source = marker || this.takeDeferred229(text) ? "user" : "terminal";
     this.userInput = void 0;
     this.userInputGeneration += 1;
-    const output = this.softInput.transform(text, (value, compositionTrailing) => this.focused && this.phone.matches && marker?.source !== "keybar" ? this.modifiers.input(
+    const output = this.softInput.transform(text, (value, compositionTrailing) => this.focused && this.phone.matches && marker?.source !== "keybar" && marker?.source !== "voice" ? this.modifiers.input(
       value,
       compositionTrailing ? "user" : source,
       compositionTrailing ? void 0 : marker?.physical
@@ -10888,10 +11535,10 @@ var TerminalKeybar = class {
     return output;
   }
   /** Mark xterm's synchronous onKey emission with its unaliased DOM identity. */
-  markUserInput(physical, keybar = false) {
+  markUserInput(physical, keybar = false, voice = false) {
     const generation = ++this.userInputGeneration;
     this.userInput = {
-      source: keybar ? "keybar" : "user",
+      source: voice ? "voice" : keybar ? "keybar" : "user",
       physical: physical ? {
         key: physical.key,
         shiftKey: physical.shiftKey,
@@ -10904,6 +11551,11 @@ var TerminalKeybar = class {
       if (this.userInputGeneration === generation) this.userInput = void 0;
     };
     queueMicrotask(clear);
+  }
+  /** Who marked the emission now leaving (read before transform consumes
+   *  it): undefined when nothing did. */
+  inputSource() {
+    return this.userInput?.source;
   }
   /** Match xterm's deferred 229 textarea diff without marking an intervening reply. */
   markDeferredUserInput() {
@@ -10942,6 +11594,13 @@ var TerminalKeybar = class {
   emitUserInput(data, options) {
     this.markUserInput(options.physical, options.keybar);
     this.input(data);
+  }
+  /** A byte key's bytes, resolved and consumed at source. A phone's Esc is this
+   *  key, not a keydown: while voice input listens it only stops listening,
+   *  and nothing reaches the agent (#8736). */
+  sendBarKey(key) {
+    if (key === "Esc" && voiceInput().escape()) return;
+    this.sendUserInput(this.modifiers.key(key, this.applicationCursor()), { keybar: true });
   }
   /**
    * The Paste bar key (#5380). `navigator.clipboard.readText` is invoked on the
@@ -10983,14 +11642,30 @@ var TerminalKeybar = class {
    * other positional input it keeps its place behind a just-committed IME
    * composition (#4151).
    */
-  sendPaste(text) {
+  sendPaste(text, voice = false) {
     if (this.disposed) return;
-    if (this.softInput.deferAfterPendingComposition(() => this.emitPaste(text))) return;
-    this.emitPaste(text);
+    if (this.softInput.deferAfterPendingComposition(() => this.emitPaste(text, voice))) return;
+    this.emitPaste(text, voice);
   }
-  emitPaste(text) {
-    this.markUserInput(void 0, true);
+  emitPaste(text, voice) {
+    this.markUserInput(void 0, true, voice);
     this.paste(text);
+  }
+  /**
+   * Voice input's corrections (#8797): `count` backspaces (DEL, what the
+   * Backspace key sends). Keybar-sourced like sendPaste, so an armed sticky
+   * Ctrl/Alt neither rewrites them nor is consumed by them, and queued behind a
+   * pending IME commit the same way, so they keep their order with the pastes
+   * around them. The only control byte voice input ever sends.
+   */
+  sendErase(count) {
+    if (this.disposed || count <= 0) return;
+    const run = () => {
+      this.markUserInput(void 0, true, true);
+      this.input("\x7F".repeat(count));
+    };
+    if (this.softInput.deferAfterPendingComposition(run)) return;
+    run();
   }
   /**
    * The never-silent fallback for requestPaste: a small sheet with a focused
@@ -11004,33 +11679,33 @@ var TerminalKeybar = class {
    * trailing click would otherwise hit-test the fresh backdrop and dismiss it
    * inside the same gesture (#5428).
    */
-  openPasteSheet(gesture) {
+  openPasteSheet(gesture, copy = PASTE_SHEET) {
     if (this.pasteSheet) {
       this.pasteSheetArea?.focus();
       return;
     }
-    if (this.disposed || !this.focused) return;
-    if (this.softInput.deferAfterPendingComposition(() => this.openPasteSheet(gesture))) return;
+    if (this.disposed || !this.focused && copy === PASTE_SHEET) return;
+    if (this.softInput.deferAfterPendingComposition(() => this.openPasteSheet(gesture, copy))) return;
     const title = document.createElement("h2");
     title.className = "af-modal-title";
-    title.textContent = "Paste";
+    title.textContent = copy.title;
     const hint = document.createElement("p");
     hint.className = "af-modal-hint";
-    hint.textContent = "Couldn't read the clipboard \u2014 paste or type the text, then tap Send.";
+    hint.textContent = copy.hint;
     const area = document.createElement("textarea");
     area.className = "af-input af-textarea";
-    area.setAttribute("aria-label", "Text to paste");
-    area.placeholder = "Paste or type here";
-    area.setAttribute("autocapitalize", "none");
-    area.setAttribute("autocorrect", "off");
-    area.spellcheck = false;
+    area.setAttribute("aria-label", copy.label);
+    area.placeholder = copy.placeholder;
+    area.setAttribute("autocapitalize", copy.prose ? "sentences" : "none");
+    area.setAttribute("autocorrect", copy.prose ? "on" : "off");
+    area.spellcheck = Boolean(copy.prose);
     const body = document.createElement("div");
     body.className = "af-modal-body";
     body.append(hint, area);
     const send = document.createElement("button");
     send.type = "button";
     send.className = "af-primary";
-    send.textContent = "Send";
+    send.textContent = copy.send;
     send.disabled = true;
     area.addEventListener("input", () => {
       send.disabled = !area.value;
@@ -11041,19 +11716,31 @@ var TerminalKeybar = class {
     cancel.textContent = "Cancel";
     const foot = document.createElement("div");
     foot.className = "af-modal-foot";
-    foot.append(cancel, send);
+    const buttons = [cancel, send];
+    if (copy.retry) {
+      const retry = document.createElement("button");
+      retry.type = "button";
+      retry.className = "af-ghost";
+      retry.textContent = copy.retry.label;
+      retry.addEventListener("click", () => {
+        this.closePasteSheet(false);
+        copy.retry?.run();
+      });
+      buttons.unshift(retry);
+    }
+    foot.append(...buttons);
     const card = document.createElement("div");
     card.className = "af-modal-card";
     card.setAttribute("role", "dialog");
     card.setAttribute("aria-modal", "true");
-    card.setAttribute("aria-label", "Paste");
+    card.setAttribute("aria-label", copy.title);
     card.tabIndex = -1;
     card.append(title, body, foot);
     card.addEventListener("click", (event) => event.stopPropagation());
     card.addEventListener("keydown", (event) => {
       if (event.key === "Escape") this.closePasteSheet(false);
       if (event.key === "Tab") {
-        const ring = [area, cancel, send].filter((el2) => !el2.disabled);
+        const ring = [area, ...buttons].filter((el2) => !el2.disabled);
         const at = ring.indexOf(document.activeElement);
         event.preventDefault();
         ring[(at + (event.shiftKey ? -1 : 1) + ring.length) % ring.length]?.focus();
@@ -11071,7 +11758,7 @@ var TerminalKeybar = class {
       this.closePasteSheet(false);
     });
     cancel.addEventListener("click", () => this.closePasteSheet(false));
-    send.addEventListener("click", () => this.closePasteSheet(true));
+    send.addEventListener("click", () => this.closePasteSheet(true, copy.clean));
     this.pasteSheet = backdrop;
     this.pasteSheetArea = area;
     this.pasteSheetGesture = gesture;
@@ -11079,14 +11766,21 @@ var TerminalKeybar = class {
     document.body.append(backdrop);
     area.focus();
   }
-  closePasteSheet(send) {
+  /** Voice input's fallback (#8736): the same sheet, where the phone keyboard's
+   *  own dictation key works without the page needing a microphone or https.
+   *  Opens synchronously, so a tap that calls it also raises the iOS keyboard. */
+  openDictationSheet(copy) {
+    this.openPasteSheet(void 0, copy);
+  }
+  closePasteSheet(send, clean = (text) => text) {
     const area = this.pasteSheetArea;
     this.pasteSheet?.remove();
     this.pasteSheet = void 0;
     this.pasteSheetArea = void 0;
     this.pasteSheetGesture = void 0;
     document.removeEventListener("pointerdown", this.disarmPasteSheetGesture, true);
-    if (send && area?.value) this.sendPaste(area.value);
+    const text = send && area ? clean(area.value) : "";
+    if (text) this.sendPaste(text);
     this.textarea?.focus?.();
   }
   paint() {
@@ -11799,8 +12493,15 @@ var AttachTerminal = class {
       textarea.addEventListener("beforeinput", () => this.stopCoast());
     }
     this.term.onKey(({ domEvent }) => this.keybar.markUserInput(domEvent));
-    this.term.onData((data) => this.sendInput(this.keybar.transform(data)));
-    this.term.onBinary((data) => this.sendBinary(data));
+    this.term.onData((data) => {
+      const source = this.keybar.inputSource();
+      if (source !== "voice" && isUserInput(data, source !== void 0)) this.userInputSent(data);
+      this.sendInput(this.keybar.transform(data));
+    });
+    this.term.onBinary((data) => {
+      if (isUserInput(data, false)) this.userInputSent(data);
+      this.sendBinary(data);
+    });
     this.term.buffer.onBufferChange(() => this.stopCoast());
     this.term.attachCustomKeyEventHandler((ev) => {
       if (ev.type === "keydown") {
@@ -11860,6 +12561,36 @@ var AttachTerminal = class {
   term;
   fit;
   keybar;
+  /** Voice input (#8736) types into this terminal through the Paste key's path. */
+  /** The last input was dictation (#8736): set after its paste, whose onData
+   *  fires synchronously, and cleared by any later input. */
+  dictated = false;
+  /** Counts the user's own input to the terminal (#8797, isUserInput): voice
+   *  input freezes the words it is still correcting when this moves. */
+  inputSeq = 0;
+  /** The user's last input ended a line: voice's next words get no leading space. */
+  lineStart = false;
+  userInputSent(data) {
+    this.dictated = false;
+    this.inputSeq += 1;
+    this.lineStart = /[\r\n]$/.test(data);
+  }
+  voiceTarget = {
+    paste: (text) => {
+      this.keybar.sendPaste(text, true);
+      this.dictated = true;
+    },
+    erase: (count) => {
+      this.keybar.sendErase(count);
+      this.dictated = true;
+    },
+    mark: () => this.inputSeq,
+    lineStart: () => this.lineStart,
+    continues: () => this.dictated,
+    notice: (message) => this.flashNotice(message),
+    focus: () => this.focus(),
+    sheet: (copy) => this.keybar.openDictationSheet(copy)
+  };
   enc = new TextEncoder();
   // Type-ahead: what was typed while the socket was down, replayed on open
   // (#2811). Held here rather than dropped in send().
@@ -11874,7 +12605,7 @@ var AttachTerminal = class {
   // The app's one phone breakpoint — ui.ts, terminal-keybar.ts, and
   // appbarControls() hold the same query. It picks the halved default pitch
   // (#5492) at construction, and its "change" listener re-fits across it.
-  phone = window.matchMedia("(max-width: 768px)");
+  phone = phoneMedia();
   ws = null;
   stopped = false;
   everOpened = false;
@@ -12066,7 +12797,7 @@ var AttachTerminal = class {
     }
   };
   // A crossing of the phone boundary re-picks the default pitch (#5492) —
-  // rotation past 768px, or a desktop window dragged narrow and back.
+  // a phone rotated, or a desktop window dragged narrow and back.
   onPhoneChange = () => {
     this.diag("sig-phone");
     this.noteActivation();
@@ -12268,6 +12999,7 @@ var AttachTerminal = class {
    *  disconnects the observer, and disposes xterm (freeing its DOM/renderer). */
   dispose() {
     this.stopped = true;
+    voiceInput().release(this.voiceTarget);
     this.keybar.dispose();
     this.releaseMidLine();
     this.pendingInput.clear();
@@ -12762,6 +13494,7 @@ var AttachTerminal = class {
 `);
       this.cb.onStatus("exited");
       this.stopped = true;
+      voiceInput().release(this.voiceTarget);
       this.closeSocket();
     }
   }
@@ -12770,6 +13503,7 @@ var AttachTerminal = class {
       return;
     }
     this.ws = null;
+    voiceInput().release(this.voiceTarget);
     const delay2 = Math.min(BACKOFF_BASE_MS * 2 ** this.retry, BACKOFF_MAX_MS);
     this.cb.onStatus("reconnecting", Date.now() + delay2);
     this.retry += 1;
@@ -13624,6 +14358,36 @@ function openConfigAssistant(opts) {
   return { close };
 }
 
+// src/chunk_loader.ts
+function chunkLoader(load) {
+  let loaded = null;
+  let loading = null;
+  return (open, stillWanted, failed) => {
+    if (loaded) {
+      open(loaded);
+      return;
+    }
+    if (!loading) {
+      loading = load().then((m) => loaded = m, (e) => {
+        loading = null;
+        throw e;
+      });
+    }
+    loading.then((m) => {
+      if (stillWanted()) open(m);
+    }, failed);
+  };
+}
+
+// src/move_modal_slot.ts
+var MOVE_DIALOG_FAILED = "Couldn't load the move dialog \u2014 check the connection and click again to retry.";
+function importMoveModal() {
+  return import(new URL("./lazy/move-modal.js", import.meta.url).href);
+}
+function moveModalLoader(load = importMoveModal) {
+  return chunkLoader(load);
+}
+
 // src/events.ts
 var BACKOFF_BASE_MS2 = 500;
 var BACKOFF_MAX_MS2 = 1e4;
@@ -13971,17 +14735,24 @@ function directoryPicker(callbacks) {
 
 // src/programs.ts
 var PROGRAM_REPO_DEFAULT = "";
-function programChoices(catalog, keep = "") {
+function notFound(catalog, name) {
+  return catalog?.programs.some((p) => p.name === name && p.not_found === true) ?? false;
+}
+function programLabel(catalog, name) {
+  return notFound(catalog, name) ? `${name} (not on PATH)` : name;
+}
+function programChoices(catalog, keep = "", marked = false) {
+  const marks = marked ? catalog : null;
   const choices = [
     {
       value: PROGRAM_REPO_DEFAULT,
       // "Repo default" with no parenthetical when the daemon reports no default —
       // naming an agent there would be inventing one.
-      label: catalog === null || catalog.default === "" ? "Repo default" : `Repo default (${catalog.default})`
+      label: catalog === null || catalog.default === "" ? "Repo default" : `Repo default (${catalog.default}${notFound(marks, catalog.default) ? " \xB7 not on PATH" : ""})`
     }
   ];
   for (const opt of catalog?.programs ?? []) {
-    choices.push({ value: opt.name, label: opt.name });
+    choices.push({ value: opt.name, label: programLabel(marks, opt.name) });
   }
   const extra = keep.trim();
   if (extra !== "" && !choices.some((c) => c.value === extra)) {
@@ -14147,7 +14918,7 @@ function newSessionModal(projects, defaultProject2, callbacks) {
       }
       programsPending = false;
       programCatalog = catalog;
-      programs = programChoices(catalog);
+      programs = programChoices(catalog, "", true);
       renderPrograms();
     }).catch(() => {
       if (seq !== loadSeq) {
@@ -14352,6 +15123,16 @@ function handoffModal(sessionTitle, currentAgent, recordedProgram, callbacks) {
     renderChoices([]);
     settle();
   });
+  if (callbacks.loadMoveTarget && callbacks.onMove) {
+    const onMove = callbacks.onMove;
+    void callbacks.loadMoveTarget().then((target) => {
+      if (!target) return;
+      const moveBtn = h("button", { type: "button", class: "af-ghost" }, `Move to ${target.label}\u2026`);
+      moveBtn.addEventListener("click", () => onMove(target));
+      body.append(moveBtn);
+    }).catch(() => {
+    });
+  }
   agentSelect.addEventListener("change", refreshAccounts2);
   accountSelect.addEventListener("change", syncAccountSelection);
   if (callbacks.loadAccounts) {
@@ -14531,12 +15312,12 @@ function addProjectModal(callbacks) {
   });
 }
 function rebindProjectModal(opts) {
-  const { projectLabel: projectLabel2, ...shared } = opts;
+  const { projectLabel: projectLabel2, ...shared2 } = opts;
   return checkoutPathModal({
     title: `Rebind project ${projectLabel2}`,
     confirmLabel: "Rebind",
     hint: "Enter the checkout this project should track now \u2014 an absolute repo path on the daemon host (~ works).",
-    ...shared
+    ...shared2
   });
 }
 function checkoutPathModal(opts) {
@@ -14631,6 +15412,12 @@ function markDeliveredModal(sessionTitle, onConfirm, onCancel) {
     )
   );
   asForm(handle.el.firstElementChild, onConfirm);
+  return handle;
+}
+function voicePrivacyModal(message, onContinue, onCancel) {
+  const { handle, body } = modalChrome({ title: "Voice input", confirmLabel: "Continue", confirmClass: "af-primary", onCancel });
+  body.append(h("p", { class: "af-modal-text" }, message));
+  asForm(handle.el.firstElementChild, onContinue);
   return handle;
 }
 
@@ -14728,6 +15515,283 @@ var InstallAffordance = class {
     });
   }
 };
+
+// src/notifications.ts
+function notifyState(env) {
+  if (env.secure && env.serviceWorker && !env.pushManager && env.standaloneProp && !env.standalone) return "home-screen";
+  if (!env.secure || !env.serviceWorker || !env.pushManager || env.permission === "unavailable") return "unsupported";
+  if (env.permission === "denied") return "blocked";
+  return env.subscribed && env.permission === "granted" ? "on" : "off";
+}
+function notifyCopy(state, secure) {
+  switch (state) {
+    case "on":
+      return { status: "On", text: "This device is notified when a session starts to need you, and the app icon shows how many do." };
+    case "off":
+      return { status: "Off", text: "Get a notification on this device when a session starts to need you, and a count on the app icon. Nothing is sent until you turn it on." };
+    case "blocked":
+      return { status: "Blocked", text: "Notifications are blocked for this site. Allow them in the browser's site settings, then come back here." };
+    case "home-screen":
+      return {
+        status: "Needs the home screen",
+        text: "On iPhone and iPad, notifications work only in the app added to your home screen:",
+        steps: ["Tap Share in the browser.", "Choose Add to Home Screen.", "Open Agent Factory from your home screen, then turn notifications on there."]
+      };
+    case "unsupported":
+      return {
+        status: "Not available",
+        text: secure ? "This browser cannot show notifications from a web app." : "Notifications need a secure connection: open Agent Factory over HTTPS (or on localhost)."
+      };
+  }
+}
+function base64UrlToBytes(s) {
+  const pad = "=".repeat((4 - s.length % 4) % 4);
+  const bin = atob((s + pad).replace(/-/g, "+").replace(/_/g, "/"));
+  const out = new Uint8Array(new ArrayBuffer(bin.length));
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+function sameKey(have, want) {
+  if (!have) return false;
+  const a = new Uint8Array(have);
+  return a.length === want.length && a.every((b, i) => b === want[i]);
+}
+async function currentSubscription() {
+  if (!("serviceWorker" in navigator)) return null;
+  const reg = await navigator.serviceWorker.getRegistration();
+  return await reg?.pushManager?.getSubscription() ?? null;
+}
+async function readNotifyEnv() {
+  const nav = navigator;
+  let subscribed = false;
+  try {
+    subscribed = await currentSubscription() !== null;
+  } catch {
+  }
+  return {
+    secure: window.isSecureContext,
+    serviceWorker: "serviceWorker" in navigator,
+    pushManager: "PushManager" in window,
+    standaloneProp: "standalone" in nav,
+    standalone: nav.standalone === true || matchMedia("(display-mode: standalone)").matches,
+    permission: typeof Notification === "undefined" ? "unavailable" : Notification.permission,
+    subscribed
+  };
+}
+var browserDevice = {
+  env: readNotifyEnv,
+  current: currentSubscription,
+  subscribe: async (key) => (await navigator.serviceWorker.ready).pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: key }),
+  requestPermission: () => Notification.requestPermission(),
+  badge: setBadge
+};
+var unconfirmedText = "Agent Factory could not confirm this device \u2014 try again.";
+var NotificationsControl = class {
+  constructor(opts) {
+    this.opts = opts;
+    this.device = opts.device ?? browserDevice;
+    this.statusEl = h("span", { class: "af-notify__status" });
+    const sep = h("span", { class: "af-notify__sep" }, " \xB7 ");
+    sep.setAttribute("aria-hidden", "true");
+    const btn = h("button", { type: "button", class: "af-ghost af-notify" }, icon("bell"), h("span", { class: "af-notify__label" }, "Notifications"), sep, this.statusEl);
+    btn.addEventListener("click", () => this.openDialog());
+    this.el = btn;
+    void this.refresh();
+  }
+  el;
+  statusEl;
+  device;
+  state = "unsupported";
+  secure = true;
+  healed = false;
+  unconfirmed = false;
+  count = 0;
+  /** The background confirmation started by refresh, if any; tests await it. */
+  healing = Promise.resolve();
+  getState() {
+    return this.state;
+  }
+  /** The number of sessions that need the user. Shown on the icon only while
+   *  notifications are on. */
+  setCount(count) {
+    this.count = count;
+    if (this.state === "on") this.device.badge(count);
+  }
+  /** Re-reads the state from the browser (local, no network). When this
+   *  browser is subscribed, the daemon is told about it once per app open, in
+   *  the background, so a daemon that lost it learns it back. */
+  async refresh() {
+    const env = await this.device.env();
+    this.secure = env.secure;
+    this.setState(notifyState(env));
+    if (this.state === "on" && !this.healed && this.opts.token() !== null) {
+      this.healed = true;
+      this.healing = this.heal().then(
+        () => {
+          this.unconfirmed = false;
+          this.paint();
+        },
+        () => {
+          this.healed = false;
+          this.unconfirmed = true;
+          this.paint();
+        }
+      );
+    }
+    return this.state;
+  }
+  setState(next) {
+    const was = this.state;
+    this.state = next;
+    if (next !== "on") this.unconfirmed = false;
+    if (was === "on" && next !== "on") this.device.badge(0);
+    if (next === "on") this.device.badge(this.count);
+    this.paint();
+  }
+  paint() {
+    const status = this.state === "on" && this.unconfirmed ? "Not confirmed" : notifyCopy(this.state, this.secure).status;
+    this.statusEl.textContent = status;
+    this.el.title = `Notifications \xB7 ${status}`;
+    this.el.setAttribute("aria-label", `Notifications: ${status}`);
+    this.el.dataset.state = this.state;
+  }
+  /** Subscribed under the daemon's current key, and the daemon told about it,
+   *  so a lost store or a replaced key heals itself. Permission is already
+   *  granted, so re-subscribing asks nothing. */
+  async heal() {
+    const sub = await this.device.current();
+    if (!sub) return;
+    await this.send(await this.underKey(sub));
+  }
+  /** The subscription, made again under the daemon's key if it differs. */
+  async underKey(sub) {
+    const { public_key: key } = await af("NotificationsKey", {}, this.opts.token() ?? "");
+    const want = base64UrlToBytes(key);
+    if (sub && sameKey(sub.options.applicationServerKey, want)) return sub;
+    if (sub) await sub.unsubscribe();
+    return this.device.subscribe(want);
+  }
+  async send(sub) {
+    const json = sub.toJSON();
+    await af("NotificationsSubscribe", { endpoint: json.endpoint, keys: { p256dh: json.keys?.p256dh, auth: json.keys?.auth } }, this.opts.token() ?? "");
+  }
+  /** Opens from the state already known: a slow daemon never delays the tap. */
+  openDialog(note = "") {
+    const state = this.state;
+    const unconfirmed = state === "on" && this.unconfirmed;
+    const copy = notifyCopy(state, this.secure);
+    const primary = state === "off" ? "Turn on" : unconfirmed ? "Try again" : state === "on" ? "Send a test notification" : "";
+    const { handle, body, confirmBtn, cancelBtn } = modalChrome({
+      title: "Notifications",
+      confirmLabel: primary || "Close",
+      confirmClass: "af-primary",
+      onCancel: () => this.opts.close()
+    });
+    handle.el.dataset.notifyState = state;
+    body.append(h("p", { class: "af-modal-text" }, unconfirmed ? unconfirmedText : copy.text));
+    if (copy.steps) body.append(h("ol", { class: "af-notify__steps" }, ...copy.steps.map((s) => h("li", {}, s))));
+    if (state === "on") {
+      if (!unconfirmed) {
+        body.append(h(
+          "p",
+          { class: "af-modal-text af-notify__note" },
+          "A request answered elsewhere lowers the count when you next open the app."
+        ));
+      }
+      const off = h("button", { type: "button", class: "af-ghost af-notify__off" }, "Turn off");
+      off.addEventListener("click", () => void this.run(handle, () => this.turnOff(), "Notifications are off for this device."));
+      cancelBtn.parentNode?.insertBefore(off, cancelBtn);
+    }
+    if (note) body.append(h("p", { class: "af-modal-text af-notify__result", role: "status" }, note));
+    cancelBtn.textContent = "Close";
+    if (!primary) {
+      confirmBtn.hidden = true;
+    }
+    confirmBtn.addEventListener("click", (e) => {
+      e.preventDefault();
+      if (state === "off") {
+        const asked = this.device.requestPermission();
+        void this.run(handle, () => this.turnOn(asked), "");
+      } else if (unconfirmed) {
+        void this.run(handle, () => this.confirm(), "This device is confirmed.");
+      } else if (state === "on") {
+        void this.run(handle, () => this.test(), "");
+      } else {
+        this.opts.close();
+      }
+    });
+    this.opts.open(handle);
+  }
+  /** Runs one action with the dialog busy; on success reopens it in the new
+   *  state (with a note), on failure shows the error in place. */
+  async run(handle, action, done) {
+    handle.setBusy(true);
+    handle.setError(null);
+    try {
+      const note = await action() || done;
+      await this.refresh();
+      handle.setBusy(false);
+      this.opts.close();
+      this.openDialog(note);
+    } catch (err) {
+      handle.setBusy(false);
+      handle.setError(err instanceof Error ? err.message : String(err));
+      await this.refresh();
+    }
+  }
+  async turnOn(asked) {
+    const permission = await asked;
+    if (permission !== "granted") {
+      throw new Error(permission === "denied" ? "Notifications were blocked. Allow them in the browser's site settings." : "Notifications were not allowed.");
+    }
+    const sub = await this.underKey(await this.device.current());
+    try {
+      await this.send(sub);
+    } catch (err) {
+      await sub.unsubscribe().catch(() => {
+      });
+      throw err;
+    }
+    this.healed = true;
+    this.unconfirmed = false;
+    return "Notifications are on. Send a test to check this device.";
+  }
+  async confirm() {
+    await this.heal();
+    this.healed = true;
+    this.unconfirmed = false;
+    return "";
+  }
+  async turnOff() {
+    const sub = await this.device.current();
+    if (sub) {
+      const endpoint = sub.endpoint;
+      await sub.unsubscribe();
+      await af("NotificationsUnsubscribe", { endpoint }, this.opts.token() ?? "");
+    }
+    return "";
+  }
+  async test() {
+    const sub = await this.device.current();
+    if (!sub) throw new Error("This device is no longer subscribed. Turn notifications on again.");
+    const r = await af("NotificationsTest", { endpoint: sub.endpoint }, this.opts.token() ?? "");
+    if (!r.sent) throw new Error(`The test was not sent: ${r.error ?? "unknown error"}.`);
+    return "Test sent. It should arrive within a few seconds.";
+  }
+};
+var lastBadge = -1;
+function setBadge(count) {
+  const nav = navigator;
+  if (count === lastBadge || !nav.setAppBadge) return;
+  lastBadge = count;
+  const done = count > 0 ? nav.setAppBadge(count) : nav.clearAppBadge?.();
+  void done?.catch(() => {
+    lastBadge = -1;
+  });
+}
+function resetBadgeMemo() {
+  lastBadge = -1;
+}
 
 // src/keys_overlay.ts
 function bindingLabels(binding) {
@@ -15435,7 +16499,7 @@ function synthIdentities(kinds, names) {
   return kinds.map((k, i) => `${k}:${names[i] ?? ""}`);
 }
 function adoptedSynthIdentities(prevIds, ids, nextSynth) {
-  const shared = new Set(prevIds.filter((id) => id !== "" && ids.includes(id)));
+  const shared2 = new Set(prevIds.filter((id) => id !== "" && ids.includes(id)));
   const isNewReal = (id) => id !== "" && !isSynth(id) && !prevIds.includes(id);
   const adopted = /* @__PURE__ */ new Set();
   const fallback = /* @__PURE__ */ new Set();
@@ -15455,7 +16519,7 @@ function adoptedSynthIdentities(prevIds, ids, nextSynth) {
   const gapOfNew = /* @__PURE__ */ new Set();
   let key = "";
   ids.forEach((id, i) => {
-    if (shared.has(id)) {
+    if (shared2.has(id)) {
       key = id;
     } else if (unpaired.has(i)) {
       gapOfNew.add(key);
@@ -15463,7 +16527,7 @@ function adoptedSynthIdentities(prevIds, ids, nextSynth) {
   });
   key = "";
   for (const id of prevIds) {
-    if (shared.has(id)) {
+    if (shared2.has(id)) {
       key = id;
     } else if (vanished.has(id) && !adopted.has(id) && gapOfNew.has(key)) {
       fallback.add(id);
@@ -15756,11 +16820,6 @@ function canUsePreviewOrigin(loc) {
   }
   return isLoopbackHost(loc.hostname);
 }
-function previewOriginSrc(origin, target) {
-  const base = `${origin.replace(/\/$/, "")}/${targetPathOf(target)}`;
-  const query = targetQueryOf(target);
-  return query ? `${base}?${query}` : base;
-}
 function webSandbox(isVSCode, onPreviewOrigin) {
   const base = "allow-scripts allow-forms allow-popups allow-modals";
   if (isVSCode) {
@@ -15819,9 +16878,6 @@ function isRenameableTab(kind) {
 
 // src/split.ts
 var EDGE_BAND = 0.3;
-function phoneWidth() {
-  return typeof window !== "undefined" && typeof window.matchMedia === "function" ? window.matchMedia("(max-width: 768px)").matches : false;
-}
 function el(tag, cls) {
   const node = document.createElement(tag);
   node.className = cls;
@@ -15830,84 +16886,6 @@ function el(tag, cls) {
 function webFallbackMs() {
   const override = globalThis.__afWebtabFallbackMs;
   return typeof override === "number" ? override : 2500;
-}
-var PREVIEW_PROBE_HOST = "afprobe.localhost";
-var PREVIEW_PROBE_MESSAGE = "af-preview-origin-ok";
-var EDITOR_PROBE_MESSAGE = "af-editor-origin-ok";
-var EDITOR_PROBE_PATH = "/_af/editor-probe";
-function previewProbeMs() {
-  const override = globalThis.__afPreviewProbeMs;
-  return typeof override === "number" ? override : 2500;
-}
-var previewReachable = /* @__PURE__ */ new Map();
-function previewOriginReachable(origin, fresh = false) {
-  let port;
-  try {
-    port = new URL(origin).port;
-  } catch {
-    return Promise.resolve(false);
-  }
-  return framedReachable(port, `http://${PREVIEW_PROBE_HOST}:${port}/`, PREVIEW_PROBE_MESSAGE, fresh);
-}
-function editorOriginReachable(origin, fresh = false) {
-  let key;
-  try {
-    key = "editor:" + new URL(origin).origin;
-  } catch {
-    return Promise.resolve(false);
-  }
-  return framedReachable(key, new URL(EDITOR_PROBE_PATH, origin).href, EDITOR_PROBE_MESSAGE, fresh);
-}
-function editorOriginUnreachableMessage(origin) {
-  let port = "";
-  try {
-    port = new URL(origin).port;
-  } catch {
-  }
-  const which = port !== "" ? `port ${port}` : "the editor port";
-  return `This editor's own address (${which}) is not reachable from this browser, so it is shown on the shared address instead. Expose ${which} the same way as the af port (for example \`tailscale serve --tcp=${port} tcp://127.0.0.1:${port}\`).`;
-}
-function framedReachable(port, probeSrc, probeMessage, fresh) {
-  if (fresh) {
-    previewReachable.delete(port);
-  } else {
-    const cached = previewReachable.get(port);
-    if (cached !== void 0) {
-      return cached;
-    }
-  }
-  const probe = new Promise((resolve) => {
-    const frame = document.createElement("iframe");
-    frame.setAttribute("sandbox", "allow-scripts");
-    frame.setAttribute("referrerpolicy", "no-referrer");
-    frame.setAttribute("aria-hidden", "true");
-    frame.style.display = "none";
-    let done = false;
-    const finish = (ok) => {
-      if (done) {
-        return;
-      }
-      done = true;
-      window.clearTimeout(timer);
-      window.removeEventListener("message", onMessage);
-      frame.remove();
-      if (!ok && previewReachable.get(port) === probe) {
-        previewReachable.delete(port);
-      }
-      resolve(ok);
-    };
-    const onMessage = (e) => {
-      if (e.source === frame.contentWindow && e.data === probeMessage) {
-        finish(true);
-      }
-    };
-    const timer = window.setTimeout(() => finish(false), previewProbeMs());
-    window.addEventListener("message", onMessage);
-    frame.src = probeSrc;
-    document.body.appendChild(frame);
-  });
-  previewReachable.set(port, probe);
-  return probe;
 }
 function hostLabel(target) {
   try {
@@ -15919,8 +16897,15 @@ function hostLabel(target) {
 function probeFallbackMsg(health, host) {
   return health === "unreachable" ? `Could not reach the daemon to check ${host}.` : `No dev server is answering at ${host} yet.`;
 }
+var tabOriginChunk = null;
+function loadTabOrigin() {
+  return tabOriginChunk ??= import(new URL("./lazy/tab-origin.js", import.meta.url).href).catch((e) => {
+    tabOriginChunk = null;
+    throw e;
+  });
+}
 var SplitView = class {
-  constructor(host, cb, narrow = phoneWidth) {
+  constructor(host, cb, narrow = isPhone) {
     this.host = host;
     this.cb = cb;
     this.narrow = narrow;
@@ -16238,6 +17223,11 @@ var SplitView = class {
     if (!this.focus()) {
       this.blur();
     }
+  }
+  /** The focused pane's terminal as a voice-input target; null for a web or VS
+   *  Code pane, which has no terminal to type into. */
+  focusedVoiceTarget() {
+    return (this.focusedId ? this.panes.get(this.focusedId)?.term?.voiceTarget : null) ?? null;
   }
   /** Takes the keyboard away from every pane (back to rail nav). */
   blur() {
@@ -16866,7 +17856,11 @@ var SplitView = class {
     fbRetry.textContent = "Retry";
     fbRetry.hidden = true;
     fallback.append(fbMsg, fbLink, fbRetry);
-    wrap.append(bar, frame, fallback);
+    const notice = el("div", "af-webpane-notices");
+    notice.hidden = true;
+    pane.webNotice = notice;
+    pane.webMirror = false;
+    wrap.append(bar, notice, frame, fallback);
     pane.host.replaceChildren(wrap);
     if (this.archived) {
       fallback.classList.add("af-webpane-archived");
@@ -16924,35 +17918,30 @@ var SplitView = class {
     };
     const external = !proxied;
     let previewSrcOnce = null;
-    let editorPortBootstrap = false;
-    let editorPortOpenHref = "";
+    let portBootstrap = false;
+    let portOpenHref = "";
     const resolvePreviewSrc = (fresh) => {
-      if (fresh || editorPortBootstrap) {
+      if (fresh || portBootstrap) {
         previewSrcOnce = null;
-        editorPortBootstrap = false;
-        editorPortOpenHref = "";
-      }
-      if (previewSrcOnce === null && isVSCode && mayUsePreviewOrigin && !this.archived && !canUsePreviewOrigin(window.location)) {
-        previewSrcOnce = fetchEditorPortOrigin(sessionId, this.token ?? "").then(async (r) => {
-          if (r === null) {
-            return "";
-          }
-          if (!await editorOriginReachable(r.origin, fresh)) {
-            console.warn(editorOriginUnreachableMessage(r.origin));
-            return "";
-          }
-          editorPortBootstrap = true;
-          editorPortOpenHref = r.origin;
-          return r.bootstrapUrl;
-        });
+        portBootstrap = false;
+        portOpenHref = "";
       }
       if (previewSrcOnce === null) {
-        previewSrcOnce = mayUsePreviewOrigin && !this.archived && canUsePreviewOrigin(window.location) ? fetchPreviewOrigin(sessionId, realId, this.token ?? "").then(async (origin) => {
-          if (origin === "") {
-            return "";
-          }
-          return await previewOriginReachable(origin, fresh) ? previewOriginSrc(origin, target) : "";
-        }) : Promise.resolve("");
+        previewSrcOnce = mayUsePreviewOrigin && !this.archived ? loadTabOrigin().then(async (m) => {
+          const r = await m.ownOrigin({
+            isEditor: isVSCode,
+            sameMachine: canUsePreviewOrigin(window.location),
+            sessionId,
+            tabId: realId,
+            target,
+            token: this.token ?? "",
+            fresh
+          });
+          if (!disposed) m.showNotice(notice, r.notice, realId);
+          portBootstrap = r.bootstrap;
+          portOpenHref = r.open;
+          return r.src;
+        }, () => "") : Promise.resolve("");
       }
       return previewSrcOnce;
     };
@@ -16977,9 +17966,10 @@ var SplitView = class {
         return;
       }
       const base = previewSrc !== "" ? previewSrc : src;
+      pane.webMirror = webProxied && previewSrc === "";
       frame.setAttribute("sandbox", webSandbox(isVSCode, previewSrc !== ""));
       if (previewSrc !== "") {
-        const openTo = editorPortOpenHref !== "" ? editorPortOpenHref : previewSrc;
+        const openTo = portOpenHref !== "" ? portOpenHref : previewSrc;
         open.href = openTo;
         fbLink.href = openTo;
       } else {
@@ -17008,6 +17998,20 @@ var SplitView = class {
       disposed = true;
     };
     void load();
+  }
+  /** A webtab.blocked event (#8816): the page of the tab `tabId` made a request
+   *  of its own that its server answered without the grant its opaque origin
+   *  needs. A pane showing that tab on the shared mirror says why, once, unless
+   *  it already has a notice up or the user dismissed this one for the tab. */
+  webTabBlocked(sessionId, tabId, pool) {
+    if (sessionId !== this.sessionId || tabId === "") return;
+    for (const pane of this.panes.values()) {
+      const slot = pane.webNotice;
+      if (slot?.hidden && pane.webMirror && this.tabRealIds[pane.tab] === tabId) {
+        void loadTabOrigin().then((m) => m.showNotice(slot, m.blockedNotice(pool), tabId), () => {
+        });
+      }
+    }
   }
   buildNode(node) {
     if (node.kind === "leaf") {
@@ -17366,6 +18370,7 @@ var SplitView = class {
    *  changed — never on a no-op, so writing the store from it can't loop. */
   report() {
     this.syncFocusedTabId();
+    voiceInput().shown(this.focusedVoiceTarget());
     const display = this.displayTree ?? this.tree;
     const shownTabs = display ? leaves(display).map((l) => l.tab) : [];
     const openTabs = display ? leaves(display).filter((l) => this.panes.get(l.id)?.status === "open").map((l) => l.tab) : [];
@@ -18076,60 +19081,24 @@ function createFencedRefetcher(spec) {
   };
 }
 
+// src/task_rules.ts
+function capUnavailableReason(trigger, targetSession) {
+  if (trigger === "none") {
+    return "The task has no trigger.";
+  }
+  if (trigger !== "watch") {
+    return "Cron fires already coalesce.";
+  }
+  if (targetSession.trim() !== "") {
+    return "Deliveries into one session already serialize.";
+  }
+  return null;
+}
+function pad2(n) {
+  return String(n).padStart(2, "0");
+}
+
 // src/schedule.ts
-var SCHEDULE_TYPE_OPTIONS = [
-  { type: "everyNMinutes", label: "Every N minutes" },
-  { type: "everyNHours", label: "Every N hours" },
-  { type: "hourly", label: "Hourly" },
-  { type: "daily", label: "Daily" },
-  { type: "weekly", label: "Weekly" },
-  { type: "monthly", label: "Monthly" },
-  { type: "custom", label: "Custom (cron)" }
-];
-var WEEKDAY_ABBREV = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
-function cron(s) {
-  switch (s.type) {
-    case "everyNMinutes":
-      return `*/${s.interval ?? 0} * * * *`;
-    case "everyNHours":
-      return `0 */${s.interval ?? 0} * * *`;
-    case "hourly":
-      return `${s.minute ?? 0} * * * *`;
-    case "daily":
-      return `${s.minute ?? 0} ${s.hour ?? 0} * * *`;
-    case "weekly":
-      return `${s.minute ?? 0} ${s.hour ?? 0} * * ${weekdayField(s.weekdays)}`;
-    case "monthly":
-      return `${s.minute ?? 0} ${s.hour ?? 0} ${s.dayOfMonth ?? 0} * *`;
-    default:
-      return s.raw ?? "";
-  }
-}
-function describe(s) {
-  switch (s.type) {
-    case "everyNMinutes":
-      return (s.interval ?? 0) === 1 ? "Every minute" : `Every ${s.interval ?? 0} minutes`;
-    case "everyNHours":
-      return (s.interval ?? 0) === 1 ? "Every hour" : `Every ${s.interval ?? 0} hours`;
-    case "hourly":
-      return `Every hour at :${pad2(s.minute ?? 0)}`;
-    case "daily":
-      return `Every day at ${clockTime(s.hour ?? 0, s.minute ?? 0)}`;
-    case "weekly":
-      return `Every week on ${weekdayNames(s.weekdays)} at ${clockTime(s.hour ?? 0, s.minute ?? 0)}`;
-    case "monthly":
-      return `Every month on the ${ordinal(s.dayOfMonth ?? 0)} at ${clockTime(s.hour ?? 0, s.minute ?? 0)}`;
-    default:
-      return `Custom: ${s.raw ?? ""}`;
-  }
-}
-function previewIsRedundant(s) {
-  const generated = cron(s).trim();
-  if (generated === "") {
-    return true;
-  }
-  return generated === (s.raw ?? "").trim() && describe(s).trim().endsWith(generated);
-}
 function parseCron(expr) {
   const f = fields(expr);
   if (f.length !== 5) {
@@ -18227,77 +19196,29 @@ function sameNumbers(a, b) {
 function fields(expr) {
   return expr.split(/\s+/).filter((part) => part !== "");
 }
-function weekdayField(days) {
-  const nums = normalizeWeekdays(days);
-  return nums.length === 0 ? "*" : nums.join(",");
-}
-function weekdayNames(days) {
-  return normalizeWeekdays(days).map((n) => WEEKDAY_ABBREV[n]).join(", ");
-}
-function normalizeWeekdays(days) {
-  const seen = /* @__PURE__ */ new Set();
-  for (const d of days ?? []) {
-    const n = (Math.trunc(d) % 7 + 7) % 7;
-    seen.add(n);
-  }
-  return [...seen].sort((a, b) => a - b);
-}
-function clockTime(hour, minute) {
-  let suffix = "AM";
-  let h2 = hour;
-  if (h2 === 0) {
-    h2 = 12;
-  } else if (h2 === 12) {
-    suffix = "PM";
-  } else if (h2 > 12) {
-    h2 -= 12;
-    suffix = "PM";
-  }
-  return `${h2}:${pad2(minute)} ${suffix}`;
-}
-function pad2(n) {
-  return String(n).padStart(2, "0");
-}
-function ordinal(n) {
-  let suffix = "th";
-  if (n % 100 < 11 || n % 100 > 13) {
-    switch (n % 10) {
-      case 1:
-        suffix = "st";
-        break;
-      case 2:
-        suffix = "nd";
-        break;
-      case 3:
-        suffix = "rd";
-        break;
-    }
-  }
-  return `${n}${suffix}`;
-}
-function stepOfStar(field2, max) {
-  if (!field2.startsWith("*/")) {
+function stepOfStar(field3, max) {
+  if (!field3.startsWith("*/")) {
     return null;
   }
-  const n = atoi(field2.slice(2));
+  const n = atoi(field3.slice(2));
   if (n === null || n < 1 || n > max) {
     return null;
   }
   return n;
 }
-function singleInt(field2, min, max) {
-  const n = atoi(field2);
+function singleInt(field3, min, max) {
+  const n = atoi(field3);
   if (n === null || n < min || n > max) {
     return null;
   }
   return n;
 }
-function weekdayList(field2) {
-  if (field2 === "*") {
+function weekdayList(field3) {
+  if (field3 === "*") {
     return null;
   }
   const seen = /* @__PURE__ */ new Set();
-  for (const part of field2.split(",")) {
+  for (const part of field3.split(",")) {
     const n = atoi(part);
     if (n === null || n < 0 || n > 7) {
       return null;
@@ -18348,21 +19269,6 @@ function buildTask(input) {
     created_at: (/* @__PURE__ */ new Date()).toISOString()
   };
 }
-function deliverHint(value) {
-  switch (value) {
-    case "mail":
-      return "Stores the prompt as af mail; the session is told to run af mail check once it is idle.";
-    case "prompt":
-      return "Types the prompt into the target session.";
-  }
-  return "Mailed when the target runs claude or codex, otherwise typed into it.";
-}
-function deliverRefusal(deliver, targetSession) {
-  return deliver === "mail" && targetSession.trim() === "" ? "Mail delivery needs a target session." : null;
-}
-function onCompleteUnavailableReason(targetSession) {
-  return targetSession.trim() ? "Target session will be reused." : null;
-}
 function patchedCronExpr(trigger, generated, stored) {
   if (trigger !== "cron") {
     return stored.trim() === "" ? void 0 : "";
@@ -18389,32 +19295,6 @@ function patchedTargetSession(generated, stored) {
     return void 0;
   }
   return generated.trim();
-}
-function capUnavailableReason(trigger, targetSession) {
-  if (trigger === "none") {
-    return "The task has no trigger.";
-  }
-  if (trigger !== "watch") {
-    return "Cron fires already coalesce.";
-  }
-  if (targetSession.trim() !== "") {
-    return "Deliveries into one session already serialize.";
-  }
-  return null;
-}
-function parseCapInput(raw) {
-  const v = raw.trim();
-  if (v === "") {
-    return 0;
-  }
-  if (!/^[+-]?\d+$/.test(v)) {
-    return null;
-  }
-  const n = Number(v);
-  if (n < 0 || !Number.isSafeInteger(n)) {
-    return null;
-  }
-  return n === 0 ? 0 : n;
 }
 function triggerSummary(t) {
   if (t.watch_cmd && t.watch_cmd.trim() !== "") {
@@ -18483,7 +19363,7 @@ function farOutNote(nextRunAt, now = /* @__PURE__ */ new Date()) {
   const nextClock = next.getHours() * 36e5 + next.getMinutes() * 6e4 + next.getSeconds() * 1e3 + next.getMilliseconds();
   const nowClock = now.getHours() * 36e5 + now.getMinutes() * 6e4 + now.getSeconds() * 1e3 + now.getMilliseconds();
   if (next.getDate() < now.getDate() || next.getDate() === now.getDate() && nextClock < nowClock) months--;
-  const date = `${next.getFullYear()}-${pad22(next.getMonth() + 1)}-${pad22(next.getDate())}`;
+  const date = `${next.getFullYear()}-${pad2(next.getMonth() + 1)}-${pad2(next.getDate())}`;
   return `${date} (in ${months} ${months === 1 ? "month" : "months"})`;
 }
 function taskArmingSummary(t, now = /* @__PURE__ */ new Date()) {
@@ -18753,641 +19633,14 @@ var TasksPane = class {
     return row;
   }
 };
-var WEEKDAY_DISPLAY = [
-  { weekday: 1, letter: "M", name: "Monday" },
-  { weekday: 2, letter: "T", name: "Tuesday" },
-  { weekday: 3, letter: "W", name: "Wednesday" },
-  { weekday: 4, letter: "T", name: "Thursday" },
-  { weekday: 5, letter: "F", name: "Friday" },
-  { weekday: 6, letter: "S", name: "Saturday" },
-  { weekday: 0, letter: "S", name: "Sunday" }
-];
-function fieldGroup(label, control) {
-  return h("div", { class: "af-modal-field" }, h("span", { class: "af-modal-label" }, label), control);
+
+// src/task_form_slot.ts
+var TASK_FORM_FAILED = "Couldn't load the task form \u2014 check the connection and click again to retry.";
+function importTaskForm() {
+  return import(new URL("./lazy/task-form.js", import.meta.url).href);
 }
-function clampField(raw, min, max, def) {
-  const n = Number.parseInt(raw.trim(), 10);
-  if (!Number.isFinite(n)) {
-    return def;
-  }
-  return Math.min(Math.max(n, min), max);
-}
-var SchedulePicker = class {
-  /** The rows to append into the modal body, in visual order. */
-  rows;
-  typeSelect;
-  intervalInput;
-  intervalUnit;
-  hourInput;
-  minuteInput;
-  meridiemSelect;
-  domInput;
-  rawInput;
-  humanLine;
-  cronOut;
-  intervalRow;
-  timeRow;
-  timeLabel;
-  hourGroup;
-  weekdayRow;
-  domRow;
-  rawRow;
-  previewRow;
-  weekdayButtons = [];
-  weekdaysOn = /* @__PURE__ */ new Set();
-  constructor() {
-    this.typeSelect = h("select", { class: "af-input" });
-    this.typeSelect.setAttribute("aria-label", "Schedule type");
-    for (const opt of SCHEDULE_TYPE_OPTIONS) {
-      this.typeSelect.append(h("option", { value: opt.type }, opt.label));
-    }
-    this.typeSelect.addEventListener("change", () => this.onTypeChange());
-    this.intervalInput = this.numberInput("Interval", "1", "59");
-    this.intervalUnit = h("span", { class: "af-schedule-unit" }, "minutes");
-    this.intervalRow = fieldGroup(
-      "Run every",
-      h("div", { class: "af-schedule-row" }, this.intervalInput, this.intervalUnit)
-    );
-    this.hourInput = this.numberInput("Hour", "1", "12");
-    this.minuteInput = this.numberInput("Minute", "0", "59");
-    this.meridiemSelect = h("select", { class: "af-input af-schedule-meridiem" });
-    this.meridiemSelect.setAttribute("aria-label", "AM/PM");
-    this.meridiemSelect.append(h("option", { value: "AM" }, "AM"), h("option", { value: "PM" }, "PM"));
-    this.meridiemSelect.addEventListener("change", () => this.sync());
-    this.hourGroup = h(
-      "span",
-      { class: "af-schedule-clock" },
-      this.hourInput,
-      h("span", { class: "af-schedule-sep" }, ":")
-    );
-    this.timeRow = fieldGroup("Time", h("div", { class: "af-schedule-row" }, this.hourGroup, this.minuteInput, this.meridiemSelect));
-    this.timeLabel = this.timeRow.firstElementChild;
-    const weekdayGroup = h("div", { class: "af-weekdays" });
-    weekdayGroup.setAttribute("role", "group");
-    weekdayGroup.setAttribute("aria-label", "Days of the week");
-    for (const day of WEEKDAY_DISPLAY) {
-      const btn = h("button", { type: "button", class: "af-weekday" }, day.letter);
-      btn.setAttribute("aria-label", day.name);
-      btn.setAttribute("aria-pressed", "false");
-      btn.addEventListener("click", () => this.toggleWeekday(day.weekday));
-      this.weekdayButtons.push(btn);
-      weekdayGroup.append(btn);
-    }
-    this.weekdayRow = fieldGroup("Days", weekdayGroup);
-    this.domInput = this.numberInput("Day of month", "1", "31");
-    this.domRow = field("Day of month", this.domInput);
-    this.rawInput = h("input", { type: "text", class: "af-input", placeholder: "0 9 * * 1-5", autocomplete: "off" });
-    this.rawInput.setAttribute("aria-label", "Cron expression");
-    this.rawInput.addEventListener("input", () => this.sync());
-    this.rawRow = field("Cron expression", this.rawInput);
-    this.humanLine = h("p", { class: "af-schedule-human" });
-    this.humanLine.setAttribute("aria-live", "polite");
-    this.cronOut = h("input", { type: "text", class: "af-input af-schedule-cron", readOnly: true, tabIndex: -1 });
-    this.cronOut.setAttribute("aria-label", "Generated cron");
-    this.previewRow = h("div", { class: "af-schedule-preview" }, this.humanLine, this.cronOut);
-    this.rows = [
-      field("Schedule", this.typeSelect),
-      this.intervalRow,
-      this.timeRow,
-      this.weekdayRow,
-      this.domRow,
-      this.rawRow,
-      this.previewRow
-    ];
-    this.reset();
-  }
-  numberInput(label, min, max) {
-    const el2 = h("input", { type: "number", class: "af-input af-schedule-num", min, max, autocomplete: "off" });
-    el2.setAttribute("aria-label", label);
-    el2.addEventListener("input", () => this.sync());
-    return el2;
-  }
-  /** Seeds a brand-new task: daily at 9:00 AM, with every other type's fields
-   *  carrying valid defaults so switching type never lands on an empty input. The
-   *  same defaults the TUI picker resets to. */
-  reset() {
-    this.typeSelect.value = "daily";
-    this.intervalInput.value = "15";
-    this.hourInput.value = "9";
-    this.minuteInput.value = "00";
-    this.meridiemSelect.value = "AM";
-    this.domInput.value = "1";
-    this.rawInput.value = "";
-    this.weekdaysOn.clear();
-    this.weekdaysOn.add(1);
-    this.sync();
-  }
-  /**
-   * Seeds the picker from an existing task's cron: the matching preset if the
-   * expression is one of the shapes the model emits, otherwise Custom holding the
-   * original text verbatim. An empty expression (e.g. a watch task being switched to
-   * a cron trigger) keeps the new-task defaults rather than dropping into an empty
-   * Custom field.
-   */
-  seed(cronExpr) {
-    this.reset();
-    if (cronExpr.trim() === "") {
-      return;
-    }
-    const { schedule: s } = parseCron(cronExpr);
-    this.typeSelect.value = s.type;
-    switch (s.type) {
-      case "everyNMinutes":
-      case "everyNHours":
-        if (s.interval !== void 0 && s.interval > 0) {
-          this.intervalInput.value = String(s.interval);
-        }
-        break;
-      case "hourly":
-        this.minuteInput.value = pad22(s.minute ?? 0);
-        break;
-      case "daily":
-        this.setClock(s.hour ?? 0, s.minute ?? 0);
-        break;
-      case "weekly":
-        this.setClock(s.hour ?? 0, s.minute ?? 0);
-        this.weekdaysOn.clear();
-        for (const d of s.weekdays ?? []) {
-          this.weekdaysOn.add(d);
-        }
-        break;
-      case "monthly":
-        this.setClock(s.hour ?? 0, s.minute ?? 0);
-        if (s.dayOfMonth !== void 0 && s.dayOfMonth > 0) {
-          this.domInput.value = String(s.dayOfMonth);
-        }
-        break;
-      default:
-        this.rawInput.value = s.raw ?? cronExpr;
-        break;
-    }
-    this.sync();
-  }
-  /** Splits a 24-hour time into the 12-hour hour + AM/PM cells (to12Hour). */
-  setClock(hour24, minute) {
-    let h12 = hour24;
-    let pm = false;
-    if (hour24 === 0) {
-      h12 = 12;
-    } else if (hour24 === 12) {
-      pm = true;
-    } else if (hour24 > 12) {
-      h12 = hour24 - 12;
-      pm = true;
-    }
-    this.hourInput.value = String(h12);
-    this.minuteInput.value = pad22(minute);
-    this.meridiemSelect.value = pm ? "PM" : "AM";
-  }
-  toggleWeekday(weekday) {
-    if (this.weekdaysOn.has(weekday)) {
-      this.weekdaysOn.delete(weekday);
-    } else {
-      this.weekdaysOn.add(weekday);
-    }
-    this.sync();
-  }
-  get type() {
-    return this.typeSelect.value;
-  }
-  /** Switching INTO Custom prefills the raw field with the cron the previous preset
-   *  generated (when it is empty), so the escape hatch starts from a working
-   *  expression rather than blank — the TUI does the same. */
-  onTypeChange() {
-    if (this.type === "custom" && this.rawInput.value.trim() === "") {
-      this.rawInput.value = this.cronOut.value;
-    }
-    this.sync();
-  }
-  /** Materializes the current cell state into a canonical Schedule, clamping the
-   *  numeric cells so the generated cron is always well-formed (Custom's raw text
-   *  excepted — the daemon validates that). */
-  schedule() {
-    switch (this.type) {
-      case "everyNMinutes":
-        return { type: "everyNMinutes", interval: clampField(this.intervalInput.value, 1, 59, 15) };
-      case "everyNHours":
-        return { type: "everyNHours", interval: clampField(this.intervalInput.value, 1, 23, 1) };
-      case "hourly":
-        return { type: "hourly", minute: clampField(this.minuteInput.value, 0, 59, 0) };
-      case "daily":
-        return { type: "daily", hour: this.hour24(), minute: clampField(this.minuteInput.value, 0, 59, 0) };
-      case "weekly":
-        return {
-          type: "weekly",
-          hour: this.hour24(),
-          minute: clampField(this.minuteInput.value, 0, 59, 0),
-          weekdays: [...this.weekdaysOn]
-        };
-      case "monthly":
-        return {
-          type: "monthly",
-          hour: this.hour24(),
-          minute: clampField(this.minuteInput.value, 0, 59, 0),
-          dayOfMonth: clampField(this.domInput.value, 1, 31, 1)
-        };
-      default:
-        return { type: "custom", raw: this.rawInput.value.trim() };
-    }
-  }
-  hour24() {
-    const h2 = clampField(this.hourInput.value, 1, 12, 12);
-    const pm = this.meridiemSelect.value === "PM";
-    if (pm) {
-      return h2 === 12 ? 12 : h2 + 12;
-    }
-    return h2 === 12 ? 0 : h2;
-  }
-  /** The cron expression the form submits — always live off the current state. */
-  cron() {
-    return cron(this.schedule());
-  }
-  /** Re-applies the per-type row visibility and preview. The task form calls this
-   *  after showing the picker again (switching the trigger back to cron), which
-   *  unhides every row wholesale. */
-  refresh() {
-    this.sync();
-  }
-  /** A user-facing message for an unsavable schedule, or null when it is good to
-   *  save. The daemon re-validates the expression itself (it always has); these are
-   *  the picker-level constraints that would otherwise generate a nonsense cron. */
-  validate() {
-    if (this.type === "custom" && this.rawInput.value.trim() === "") {
-      return "Enter a cron expression.";
-    }
-    if (this.type === "weekly" && this.weekdaysOn.size === 0) {
-      return "Select at least one day.";
-    }
-    return null;
-  }
-  /** Shows only the cells the selected type needs, and refreshes the preview + the
-   *  read-only generated cron. Runs on every edit, so what the user reads is always
-   *  what a submit would store. */
-  sync() {
-    const type = this.type;
-    const isClock = type === "daily" || type === "weekly" || type === "monthly";
-    this.intervalRow.hidden = type !== "everyNMinutes" && type !== "everyNHours";
-    this.intervalUnit.textContent = type === "everyNHours" ? "hours" : "minutes";
-    this.intervalInput.max = type === "everyNHours" ? "23" : "59";
-    this.timeRow.hidden = !isClock && type !== "hourly";
-    this.hourGroup.hidden = !isClock;
-    this.meridiemSelect.hidden = !isClock;
-    this.timeLabel.textContent = isClock ? "Time" : "Minute past the hour";
-    this.weekdayRow.hidden = type !== "weekly";
-    this.domRow.hidden = type !== "monthly";
-    this.rawRow.hidden = type !== "custom";
-    for (let i = 0; i < this.weekdayButtons.length; i++) {
-      const on = this.weekdaysOn.has(WEEKDAY_DISPLAY[i].weekday);
-      this.weekdayButtons[i].setAttribute("aria-pressed", on ? "true" : "false");
-      this.weekdayButtons[i].classList.toggle("af-weekday-on", on);
-    }
-    const s = this.schedule();
-    this.humanLine.textContent = describe(s);
-    this.cronOut.value = cron(s);
-    this.previewRow.hidden = previewIsRedundant(s);
-  }
-};
-function pad22(n) {
-  return String(n).padStart(2, "0");
-}
-function taskFormModal(opts) {
-  const { handle, body, confirmBtn } = modalChrome({
-    title: opts.title,
-    confirmLabel: opts.confirmLabel,
-    confirmClass: "af-primary",
-    onCancel: opts.onCancel
-  });
-  const nameInput = h("input", { type: "text", class: "af-input", placeholder: "Task name", autocomplete: "off" });
-  nameInput.setAttribute("aria-label", "Task name");
-  const projectSelect = h("select", { class: "af-input" });
-  projectSelect.setAttribute("aria-label", "Project");
-  if (opts.projects.length === 0) {
-    const opt = h("option", { value: "" }, "Add a project first.");
-    opt.disabled = true;
-    opt.selected = true;
-    projectSelect.append(opt);
-    confirmBtn.disabled = true;
-  } else {
-    for (const p of opts.projects) {
-      projectSelect.append(h("option", { value: p }, projectLabel(p)));
-    }
-    if (opts.defaultProject && opts.projects.includes(opts.defaultProject)) {
-      projectSelect.value = opts.defaultProject;
-    }
-  }
-  const triggerSelect = h("select", { class: "af-input" });
-  triggerSelect.setAttribute("aria-label", "Trigger type");
-  triggerSelect.append(h("option", { value: "cron" }, "Cron schedule"));
-  triggerSelect.append(h("option", { value: "watch" }, "Watch command"));
-  if (opts.seed) {
-    triggerSelect.append(h("option", { value: "none" }, "No trigger"));
-  }
-  const picker = new SchedulePicker();
-  const watchInput = h("input", { type: "text", class: "af-input", placeholder: "tail -F events.log", autocomplete: "off" });
-  watchInput.setAttribute("aria-label", "Watch command");
-  const watchField = field("Watch command", watchInput);
-  watchField.hidden = true;
-  const noTriggerReason = h("p", { class: "af-muted" });
-  noTriggerReason.textContent = "The task saves with no trigger.";
-  const noTriggerField = fieldGroup("Trigger", noTriggerReason);
-  noTriggerField.hidden = true;
-  const syncTriggerFields = () => {
-    const isWatch = triggerSelect.value === "watch";
-    const isNone = triggerSelect.value === "none";
-    for (const row of picker.rows) {
-      row.hidden = isWatch || isNone;
-    }
-    watchField.hidden = !isWatch;
-    noTriggerField.hidden = !isNone;
-    if (!isWatch && !isNone) {
-      picker.refresh();
-    }
-  };
-  triggerSelect.addEventListener("change", syncTriggerFields);
-  const promptArea = h("textarea", { class: "af-input af-textarea", placeholder: "Prompt to deliver ({{line}} for the watch line)", rows: 3 });
-  promptArea.setAttribute("aria-label", "Prompt");
-  const targetInput = h("input", { type: "text", class: "af-input", placeholder: "Target session (optional)", autocomplete: "off" });
-  targetInput.setAttribute("aria-label", "Target session");
-  const onCompleteSelect = h("select", { class: "af-input", disabled: true });
-  onCompleteSelect.setAttribute("aria-label", "On done");
-  const seedOnComplete = opts.seed?.on_complete ?? "";
-  onCompleteSelect.append(h("option", { value: seedOnComplete }, seedOnComplete ? seedOnComplete[0].toUpperCase() + seedOnComplete.slice(1) : "Default"));
-  const onCompleteHint = h("span", { class: "af-modal-hint af-on-complete-hint", id: "af-task-on-complete-hint" });
-  onCompleteSelect.setAttribute("aria-describedby", onCompleteHint.id);
-  const onCompleteField = field("On done", onCompleteSelect);
-  onCompleteField.append(onCompleteHint);
-  const onCompleteReason = h("p", { class: "af-muted" });
-  const onCompleteReasonField = fieldGroup("On done", onCompleteReason);
-  const syncOnComplete = () => {
-    const reason = onCompleteUnavailableReason(targetInput.value);
-    onCompleteField.hidden = reason !== null;
-    onCompleteReasonField.hidden = reason === null;
-    onCompleteReason.textContent = reason ?? "";
-  };
-  targetInput.addEventListener("input", syncOnComplete);
-  const deliverSelect = h(
-    "select",
-    { class: "af-input" },
-    h("option", { value: "" }, "Default"),
-    h("option", { value: "mail" }, "Send as af mail"),
-    h("option", { value: "prompt" }, "Type into the session")
-  );
-  deliverSelect.setAttribute("aria-label", "Delivery");
-  const deliverHintEl = h("span", { class: "af-modal-hint", id: "af-task-deliver-hint" });
-  deliverSelect.setAttribute("aria-describedby", deliverHintEl.id);
-  const deliverField = field("Delivery", deliverSelect);
-  deliverField.append(deliverHintEl);
-  const syncDeliver = () => {
-    deliverField.hidden = targetInput.value.trim() === "" && deliverSelect.value !== "mail";
-    deliverHintEl.textContent = deliverHint(deliverSelect.value);
-  };
-  targetInput.addEventListener("input", syncDeliver);
-  deliverSelect.addEventListener("change", syncDeliver);
-  const capInput = h("input", { type: "text", inputMode: "numeric", class: "af-input", placeholder: "0 \xB7 unlimited", autocomplete: "off" });
-  capInput.setAttribute("aria-label", "Max concurrent runs");
-  const capField = field("Max concurrent runs", capInput);
-  const capReason = h("p", { class: "af-muted" });
-  const capReasonField = fieldGroup("Max concurrent runs", capReason);
-  const syncCap = () => {
-    const reason = capUnavailableReason(
-      triggerSelect.value === "watch" ? "watch" : triggerSelect.value === "none" ? "none" : "cron",
-      targetInput.value
-    );
-    capField.hidden = reason !== null;
-    capReasonField.hidden = reason === null;
-    capReason.textContent = reason ?? "";
-  };
-  targetInput.addEventListener("input", syncCap);
-  triggerSelect.addEventListener("change", syncCap);
-  let onCompleteOptions = [];
-  const renderOnCompleteHint = () => {
-    onCompleteHint.textContent = onCompleteOptions.find((option) => option.value === onCompleteSelect.value)?.hint ?? "";
-  };
-  onCompleteSelect.addEventListener("change", renderOnCompleteHint);
-  void opts.loadOnComplete().then((options) => {
-    onCompleteOptions = options;
-    const choices = [...options];
-    if (seedOnComplete && !choices.some((option) => option.value === seedOnComplete)) {
-      choices.push({ value: seedOnComplete, hint: "" });
-    }
-    onCompleteSelect.replaceChildren();
-    for (const { value } of choices) {
-      onCompleteSelect.append(h("option", { value }, value[0].toUpperCase() + value.slice(1)));
-    }
-    onCompleteSelect.value = seedOnComplete || choices[0]?.value || "";
-    onCompleteSelect.disabled = false;
-    renderOnCompleteHint();
-  }).catch(() => {
-    onCompleteHint.textContent = "Choices unavailable \xB7 current value kept.";
-  });
-  const hostSelect = h("select", { class: "af-input" });
-  hostSelect.setAttribute("aria-label", "Host");
-  const hostHint = h("span", { class: "af-modal-hint", id: "af-task-host-hint" });
-  hostSelect.setAttribute("aria-describedby", hostHint.id);
-  const keepHost = opts.seed?.host ?? "";
-  let hostOptions = [];
-  let hostTouched = false;
-  const renderHosts = () => {
-    const previous = hostSelection(hostTouched, hostSelect.value, keepHost);
-    hostSelect.replaceChildren(h("option", { value: "" }, "Repo backend"));
-    for (const o of hostOptions) {
-      const opt = h("option", { value: o.name }, o.status === "available" ? o.name : `${o.name} \u2014 unavailable`);
-      if (o.status !== "available") opt.disabled = true;
-      hostSelect.append(opt);
-    }
-    if (keepHost !== "" && !hostOptions.some((o) => o.name === keepHost)) {
-      hostSelect.append(h("option", { value: keepHost }, keepHost));
-    }
-    hostSelect.value = previous;
-    if (hostSelect.value !== previous) hostSelect.value = "";
-    const chosen = hostOptions.find((o) => o.name === hostSelect.value);
-    hostHint.textContent = chosen && chosen.status !== "available" ? chosen.reason ?? "" : "";
-  };
-  const hostField = field("Host", hostSelect);
-  hostField.append(hostHint);
-  renderHosts();
-  hostSelect.addEventListener("change", () => {
-    hostTouched = true;
-    renderHosts();
-  });
-  let hostSeq = 0;
-  const loadHostsFor = (repoPath) => {
-    const seq = ++hostSeq;
-    void opts.loadHosts(repoPath).then((hosts) => {
-      if (seq !== hostSeq) return;
-      hostOptions = hosts;
-      renderHosts();
-    }).catch(() => {
-      if (seq !== hostSeq) return;
-      hostOptions = [];
-      renderHosts();
-      hostHint.textContent = "Hosts unavailable \xB7 current value kept.";
-    });
-  };
-  projectSelect.addEventListener("change", () => loadHostsFor(projectSelect.value));
-  const programSelect = h("select", { class: "af-input" });
-  programSelect.setAttribute("aria-label", "Program");
-  const keepProgram = opts.seed?.program ?? "";
-  let programs = programChoices(null, keepProgram);
-  const renderPrograms = () => {
-    const previous = programSelect.value;
-    programSelect.replaceChildren();
-    for (const choice of programs) {
-      programSelect.append(h("option", { value: choice.value }, choice.label));
-    }
-    programSelect.value = programs.some((c) => c.value === previous) ? previous : PROGRAM_REPO_DEFAULT;
-  };
-  renderPrograms();
-  let programSeq = 0;
-  const loadProgramsFor = (repoPath) => {
-    const seq = ++programSeq;
-    void opts.loadPrograms(repoPath).then((catalog) => {
-      if (seq !== programSeq) {
-        return;
-      }
-      programs = programChoices(catalog, keepProgram);
-      renderPrograms();
-    }).catch(() => {
-      if (seq !== programSeq) {
-        return;
-      }
-      programs = programChoices(null, keepProgram);
-      renderPrograms();
-    });
-  };
-  projectSelect.addEventListener("change", () => loadProgramsFor(projectSelect.value));
-  if (opts.seed) {
-    const s = opts.seed;
-    nameInput.value = s.name ?? "";
-    const isWatch = !!(s.watch_cmd && s.watch_cmd.trim() !== "");
-    const isCron = !!(s.cron_expr && s.cron_expr.trim() !== "");
-    triggerSelect.value = isWatch ? "watch" : isCron ? "cron" : "none";
-    picker.seed(s.cron_expr ?? "");
-    watchInput.value = s.watch_cmd ?? "";
-    syncTriggerFields();
-    promptArea.value = s.prompt ?? "";
-    targetInput.value = s.target_session ?? "";
-    deliverSelect.value = s.deliver === "mail" || s.deliver === "prompt" ? s.deliver : "";
-    capInput.value = s.max_concurrent_runs ? String(s.max_concurrent_runs) : "";
-    programSelect.value = s.program ?? "";
-  }
-  loadProgramsFor(projectSelect.value);
-  loadHostsFor(projectSelect.value);
-  syncOnComplete();
-  syncDeliver();
-  syncCap();
-  body.append(
-    field("Name", nameInput),
-    field("Project", projectSelect),
-    field("Trigger", triggerSelect),
-    ...picker.rows,
-    watchField,
-    noTriggerField,
-    field("Prompt", promptArea),
-    field("Target session", targetInput),
-    deliverField,
-    onCompleteField,
-    onCompleteReasonField,
-    capField,
-    capReasonField,
-    hostField,
-    field("Program", programSelect)
-  );
-  const card = handle.el.firstElementChild;
-  asForm(card, () => {
-    const trigger = triggerSelect.value === "watch" ? "watch" : triggerSelect.value === "none" ? "none" : "cron";
-    const name = nameInput.value.trim();
-    const watchCmd = watchInput.value.trim();
-    const prompt = promptArea.value.trim();
-    if (name === "" || projectSelect.value === "") {
-      handle.setError("Enter a name and choose a project.");
-      return;
-    }
-    if (trigger === "none" && (opts.seed === void 0 || opts.seed.enabled)) {
-      handle.setError("An enabled task needs a trigger \u2014 pick cron or watch, or disable the task first.");
-      return;
-    }
-    const scheduleErr = trigger === "cron" ? picker.validate() : null;
-    if (scheduleErr !== null) {
-      handle.setError(scheduleErr);
-      return;
-    }
-    const cron2 = trigger === "cron" ? picker.cron() : "";
-    if (trigger === "cron" && prompt === "") {
-      handle.setError("Enter a prompt.");
-      return;
-    }
-    if (trigger === "watch" && watchCmd === "") {
-      handle.setError("Enter a watch command.");
-      return;
-    }
-    let maxConcurrentRuns = 0;
-    if (capUnavailableReason(trigger, targetInput.value) === null) {
-      const parsed = parseCapInput(capInput.value);
-      if (parsed === null) {
-        handle.setError("Max concurrent runs must be a non-negative integer.");
-        return;
-      }
-      maxConcurrentRuns = parsed;
-    }
-    const deliverErr = deliverRefusal(deliverSelect.value, targetInput.value);
-    if (deliverErr !== null) {
-      handle.setError(deliverErr);
-      return;
-    }
-    handle.setError(null);
-    opts.onSubmit({
-      name,
-      projectPath: projectSelect.value,
-      trigger,
-      cron: cron2,
-      watchCmd,
-      prompt: promptArea.value,
-      targetSession: targetInput.value.trim(),
-      // The RAW (untrimmed) field value so patchedTargetSession's byte
-      // comparison can tell an untouched verbatim-seeded save from an explicit
-      // whitespace retarget (the field is seeded VERBATIM but submit trims).
-      // buildTask / the add flow ignore this field.
-      targetSessionRaw: targetInput.value,
-      onComplete: onCompleteSelect.value,
-      deliver: deliverSelect.value,
-      maxConcurrentRuns,
-      host: hostSelect.value,
-      program: programSelect.value
-    });
-  });
-  queueMicrotask(() => nameInput.focus());
-  return handle;
-}
-function addTaskModal(projects, defaultProject2, callbacks) {
-  return taskFormModal({
-    title: "Add task",
-    confirmLabel: "Add",
-    projects,
-    defaultProject: defaultProject2,
-    loadPrograms: callbacks.loadPrograms,
-    loadOnComplete: callbacks.loadOnComplete,
-    loadHosts: callbacks.loadHosts,
-    onSubmit: callbacks.onSubmit,
-    onCancel: callbacks.onCancel
-  });
-}
-function editTaskModal(projects, task, callbacks) {
-  return taskFormModal({
-    title: "Edit task",
-    confirmLabel: "Save",
-    projects,
-    defaultProject: task.project_path,
-    seed: task,
-    loadPrograms: callbacks.loadPrograms,
-    loadOnComplete: callbacks.loadOnComplete,
-    loadHosts: callbacks.loadHosts,
-    onSubmit: callbacks.onSubmit,
-    onCancel: callbacks.onCancel
-  });
-}
-function hostSelection(touched, current, seed) {
-  return touched ? current : seed;
+function taskFormLoader(load = importTaskForm) {
+  return chunkLoader(load);
 }
 
 // src/connection.ts
@@ -19810,41 +20063,57 @@ var QuestionSlot = class {
   }
   el = document.createElement("div");
   panel = null;
-  loading = false;
+  module = null;
   latest = [];
-  history = null;
   anchor = null;
   mountBefore(anchor) {
     this.anchor = anchor;
     this.place();
   }
-  update(entries, history2 = null) {
+  /** Shows the selected session's open questions; none keeps the panel out of
+   *  the DOM. */
+  update(entries) {
     this.latest = entries;
-    this.history = history2 && history2.total > 0 ? history2 : null;
     if (this.panel) {
-      this.panel.update(entries, this.history);
+      this.panel.update(entries);
       return this.place();
     }
     this.el.hidden = true;
     this.place();
-    if (!this.showing() || this.loading) return;
-    this.loading = true;
-    void this.load().then(
-      (m) => {
-        this.panel = new m.QuestionPanel(this.el, this.actions);
-        this.panel.update(this.latest, this.history);
-        this.place();
-      },
-      () => {
-      }
-    ).finally(() => this.loading = false);
+    if (entries.length === 0) return;
+    void this.chunk().then((m) => {
+      if (this.panel) return;
+      this.panel = new m.QuestionPanel(this.el, this.actions);
+      this.panel.update(this.latest);
+      this.place();
+    }, () => {
+    });
   }
-  showing() {
-    return this.latest.length > 0 || this.history !== null;
+  /** Fills `into` — the open "Answered questions (N)" list — with `history`,
+   *  loading the cards chunk first if this page has not needed it yet. */
+  fillHistory(into, history2) {
+    return this.chunk().then(
+      (m) => into.replaceChildren(...m.answeredList(history2)),
+      () => {
+        const note = document.createElement("p");
+        note.className = "af-answered-error";
+        note.textContent = "Could not load the answers. Close and open this list to try again.";
+        into.replaceChildren(note);
+      }
+    );
+  }
+  /** One load serves every caller meanwhile; a failed load is retried by the
+   *  next caller. */
+  chunk() {
+    if (!this.module) {
+      this.module = this.load();
+      this.module.catch(() => this.module = null);
+    }
+    return this.module;
   }
   place() {
     const parent = this.anchor?.parentNode;
-    if (!this.anchor || !parent || this.el.hidden || !this.showing()) {
+    if (!this.anchor || !parent || this.el.hidden || this.latest.length === 0) {
       this.el.remove();
       return;
     }
@@ -20201,11 +20470,12 @@ function keysOpenButton(phone, onPress) {
   return { el: el2, dispose: () => phone.removeEventListener("change", syncHidden) };
 }
 var AppShell = class {
-  constructor(actions2, termHost2, modalHost2, installEl) {
+  constructor(actions2, termHost2, modalHost2, installEl, notifyEl) {
     this.actions = actions2;
     this.termHost = termHost2;
     this.modalHost = modalHost2;
     this.installEl = installEl;
+    this.notifyEl = notifyEl;
     const { el: viewNav, tabs } = viewNavigation((view) => this.switchView(view));
     this.viewTabs = tabs;
     this.viewNav = viewNav;
@@ -20259,6 +20529,7 @@ var AppShell = class {
     });
     this.appControls = appbarControls([
       ...this.installEl ? [this.installEl] : [],
+      ...this.notifyEl ? [this.notifyEl] : [],
       this.keysButton.el
     ], this.phone, () => {
     }, () => {
@@ -20393,7 +20664,7 @@ var AppShell = class {
   // stays mounted while another view shows — hidden, not destroyed — so switching
   // views never tears down the focused terminal or its scrollback.
   viewTabs;
-  phone = window.matchMedia("(max-width: 768px)");
+  phone = phoneMedia();
   header;
   viewNav;
   sessionFirst = null;
@@ -20496,6 +20767,13 @@ var AppShell = class {
   questionPanel = new QuestionSlot({
     answer: (entry, input) => this.actions.answerQuestion?.(entry, input) ?? Promise.resolve("This client cannot answer questions.")
   });
+  // The selected session's answered history behind the top bar's button
+  // (#8793), and the signature of what its open list last showed.
+  answeredHistory = null;
+  answeredSig = "";
+  // The selected session's open question ids at the last patch, null until
+  // its first patch: a question not among them is one that just arrived.
+  openQuestionIds = null;
   retryBtn = null;
   retryKind = null;
   // The "Mark delivered" button and whether it is currently shown (#4429). Same
@@ -20612,6 +20890,7 @@ var AppShell = class {
       return;
     }
     this.navOpen = open;
+    if (open) voiceInput().covered();
     this.el.classList.toggle("af-nav-open", open);
     this.navToggle.setAttribute("aria-expanded", open ? "true" : "false");
     this.actions.layoutChanged();
@@ -21463,7 +21742,8 @@ var AppShell = class {
       markDelivered: () => this.actions.markDelivered(),
       clearAttention: () => this.actions.clearAttention(),
       closePane: () => this.actions.closePane?.(),
-      fontSizeStep: (delta) => this.actions.stepTerminalFontSize(delta)
+      fontSizeStep: (delta) => this.actions.stepTerminalFontSize(delta),
+      voiceTarget: () => this.actions.voiceTarget?.() ?? null
     });
     this.terminalChrome = chrome;
     this.headTitle = chrome.title;
@@ -21476,7 +21756,7 @@ var AppShell = class {
     this.deliverVisible = markDeliveredActionForSession(selected) !== null;
     chrome.deliver.hidden = !this.deliverVisible;
     this.handoffBtn = chrome.handoff;
-    this.handoffVisible = canHandoff(selected);
+    this.handoffVisible = handoffActionVisible(selected);
     chrome.handoff.hidden = !this.handoffVisible;
     this.proposalBtn = chrome.proposal;
     this.proposalVisible = canProposal(selected);
@@ -21495,6 +21775,8 @@ var AppShell = class {
     this.attachTabOverflow(tabBar);
     const head = chrome.head;
     head.insertBefore(this.connNotice, chrome.attention.el);
+    this.header.insertBefore(chrome.voice, this.appControls.el);
+    this.mountAnswered(chrome);
     const warningText = sessionWarningText(selected);
     const archiveWarning = h("div", { class: "af-archive-warning", role: "status" }, warningText);
     archiveWarning.hidden = warningText === "";
@@ -21518,11 +21800,65 @@ var AppShell = class {
       [chrome.newTabs, this.header],
       [this.connNotice, this.header],
       [chrome.attention.el, this.header],
+      [chrome.voice, this.header],
+      [chrome.answered.el, this.header],
       [chrome.retry, this.appControls.panel],
       [chrome.menu.panel, this.appControls.panel]
     ]);
     this.renderTabBar(state);
     this.patchMainHead(state);
+  }
+  /** Mounts the answered-questions button right after voice input, in both
+   *  compositions (#8793). The disclosure's own click handler has toggled the
+   *  list by the time this one runs; an opened list is filled then, never
+   *  before. */
+  mountAnswered(chrome) {
+    this.header.insertBefore(chrome.answered.el, this.appControls.el);
+    this.answeredSig = "";
+    this.openQuestionIds = null;
+    chrome.answered.trigger.addEventListener("click", () => {
+      if (!chrome.answered.panel.hidden) this.fillAnswered();
+    });
+  }
+  /** Closes the answered list when an open question arrives that was not open
+   *  at the last patch (#8793 review): an agent is waiting on it, and on a
+   *  phone the open list covers its card completely. Only on that arrival —
+   *  the list can still be opened while a question is pending. */
+  noteOpenQuestions(ids) {
+    const before = this.openQuestionIds;
+    this.openQuestionIds = new Set(ids);
+    if (before === null || ids.every((id) => before.has(id))) return;
+    const menu = this.terminalChrome?.answered;
+    if (menu && !menu.panel.hidden) menu.close();
+  }
+  /** Shows the answered-questions button exactly while the selected session
+   *  has history, keeps its label current, and refreshes its list while open
+   *  when the history changed (#8793). It never opens the list itself. */
+  patchAnswered(history2) {
+    this.answeredHistory = history2;
+    const menu = this.terminalChrome?.answered;
+    if (!menu) return;
+    menu.el.hidden = history2 === null;
+    if (history2 === null) {
+      menu.close();
+      menu.panel.replaceChildren();
+      this.answeredSig = "";
+      return;
+    }
+    const label = answeredLabel(history2.total);
+    if (menu.trigger.title !== label) {
+      menu.trigger.title = label;
+      menu.trigger.setAttribute("aria-label", label);
+      menu.panel.setAttribute("aria-label", label);
+    }
+    if (!menu.panel.hidden && answeredSignature(history2) !== this.answeredSig) this.fillAnswered();
+  }
+  fillAnswered() {
+    const menu = this.terminalChrome?.answered;
+    const history2 = this.answeredHistory;
+    if (!menu || !history2) return;
+    this.answeredSig = answeredSignature(history2);
+    void this.questionPanel.fillHistory(menu.panel, history2);
   }
   /**
    * Ends an inline tab rename that is open in the bar, through the edit's OWN blur
@@ -22029,10 +22365,11 @@ var AppShell = class {
         this.main.insertBefore(this.archiveWarning, this.termHost);
       }
     }
-    this.questionPanel.update(
-      (state.questions ?? []).filter((e) => e.sessionId === selected.id),
-      state.answered?.sessionId === selected.id ? state.answered : null
-    );
+    const open = (state.questions ?? []).filter((e) => e.sessionId === selected.id);
+    this.questionPanel.update(open);
+    this.noteOpenQuestions(open.map((e) => e.view.id));
+    const answered = state.answered;
+    this.patchAnswered(answered && answered.sessionId === selected.id && answered.total > 0 ? answered : null);
     this.main.dataset.termStatus = state.termStatus;
     this.patchHeadActions(state, selected);
     const nowAction = selected.lifecycle_action ?? null;
@@ -22051,7 +22388,7 @@ var AppShell = class {
       this.deliverVisible = nowDeliver;
       this.deliverBtn.hidden = !nowDeliver;
     }
-    const nowHandoff = canHandoff(selected);
+    const nowHandoff = handoffActionVisible(selected);
     if (this.handoffBtn && nowHandoff !== this.handoffVisible) {
       this.handoffVisible = nowHandoff;
       this.handoffBtn.hidden = !nowHandoff;
@@ -22262,10 +22599,23 @@ function sessionRow(s, selected, openSession, buildActions, previous) {
   const actionable = isOpenableSession(s);
   const killable = isKillableSession(s);
   const managed = isActionableSession(s) || killable;
-  const title = h("div", { class: "af-row-title" }, rowTitle(s));
+  const parts = rowTitleParts(s);
+  const title = h("div", { class: "af-row-title" });
+  if (parts.prefixes.length > 0) {
+    title.append(
+      h(
+        "span",
+        { class: "af-row-prefixes" },
+        ...parts.prefixes.map((p) => h("span", { class: p.reset ? "af-row-reset" : "af-row-badge" }, p.text))
+      )
+    );
+  }
+  title.append(h("span", { class: "af-row-name" }, parts.name));
   const killDetailText = killPendingDetail(s);
   const pauseDetailText = killDetailText === "" ? pausedDetail(s) : "";
-  const outageDetail = killDetailText || pauseDetailText || unreachableDetail(s);
+  const unreachableText = unreachableDetail(s);
+  const setupDetailText = killDetailText || pauseDetailText || unreachableText ? "" : setupRunningDetail(s);
+  const outageDetail = killDetailText || pauseDetailText || unreachableText || setupDetailText;
   const idleDetail = outageDetail === "" ? idleReasonDetail(s) : outageDetail;
   const branchParts = [];
   if ((selected || outageDetail !== "") && idleDetail) {
@@ -22276,6 +22626,9 @@ function sessionRow(s, selected, openSession, buildActions, previous) {
     } else if (pauseDetailText !== "" && s.paused?.since && !s.resuming) {
       idle.dataset.pausedSince = s.paused.since;
       idle.dataset.pausedReason = s.paused.reason ?? "";
+    } else if (setupDetailText !== "" && s.setup_running?.since) {
+      idle.dataset.setupSince = s.setup_running.since;
+      idle.dataset.setupOutput = s.setup_running.output?.at(-1) ?? "";
     } else if (outageDetail !== "" && s.unreachable) {
       idle.dataset.unreachableSince = s.unreachable.since ?? "";
       idle.dataset.unreachableError = s.unreachable.error ?? "";
@@ -22371,6 +22724,10 @@ function refreshIdleReasonAges(root2, now = /* @__PURE__ */ new Date()) {
       idle.textContent = detail;
     }
   }
+  for (const idle of root2.querySelectorAll(".af-idle-reason[data-setup-since]")) {
+    const output = idle.dataset.setupOutput ? [idle.dataset.setupOutput] : [];
+    repaintIdleDetail(idle, setupRunningDetail({ setup_running: { since: idle.dataset.setupSince, output } }, now));
+  }
   for (const idle of root2.querySelectorAll(".af-idle-reason[data-unreachable-since]")) {
     const detail = unreachableDetail(
       {
@@ -22401,6 +22758,9 @@ function repaintIdleDetail(idle, detail) {
       `${row.dataset.idleTitleBase ?? ""}${reason}${row.dataset.idleTitleModel ?? ""}${row.dataset.idleTitleArchive ?? ""}${row.dataset.idleTitleCallback ?? ""}${row.dataset.idleTitleAgentConfig ?? ""}${row.dataset.idleTitleInert ?? ""}`
     );
   }
+}
+function answeredSignature(history2) {
+  return `${history2.sessionId}:${history2.total}:${history2.questions.map((q) => `${q.id}@${q.answer?.created_at ?? ""}`).join(",")}`;
 }
 
 // src/project_color_writes.ts
@@ -22950,6 +23310,26 @@ var modal = null;
 var configAssistant = null;
 var accountLogin = null;
 var installAffordance = new InstallAffordance();
+var notificationsControl = new NotificationsControl({
+  token: () => token,
+  open: (m) => openModal(m, true),
+  close: () => closeModal()
+});
+store.subscribe((state) => {
+  if (state.phase === "app") notificationsControl.setCount(state.sessions.filter(hasAttention).length);
+});
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState !== "visible") return;
+  resetBadgeMemo();
+  void notificationsControl.refresh();
+});
+navigator.serviceWorker?.addEventListener("message", (event) => {
+  const data = event.data;
+  if (data?.type === "af-open-session" && typeof data.session === "string" && data.session) {
+    const hash = serializeRoute({ session: data.session });
+    if (location.hash !== hash) location.hash = hash;
+  }
+});
 trackViewportInsets(document.documentElement);
 var splitView = new SplitView(termHost, {
   onStatus: (s, retryAt) => store.set({ termStatus: s, termRetryAt: retryAt ?? null }),
@@ -23016,7 +23396,7 @@ function rerender() {
     return;
   }
   if (!shell) {
-    shell = new AppShell(actions, termHost, modalHost, installAffordance.el);
+    shell = new AppShell(actions, termHost, modalHost, installAffordance.el, notificationsControl.el);
     root.replaceChildren(shell.el);
   }
   if (!resolvingRoute && state.selectedId !== routeSelection) {
@@ -23310,6 +23690,7 @@ function switchView(view) {
   clearTabError();
   if (view !== "sessions") {
     splitView.blur();
+    voiceInput().abort();
   }
   store.set({ view, focus: "rail" });
   if (view === "tasks") {
@@ -24708,10 +25089,15 @@ function requestProjectsResync() {
     refreshRegisteredProjects();
   }, 150);
 }
+var loadTaskForm = taskFormLoader();
+function withTaskForm(open) {
+  const tok = token;
+  const generation = modalGeneration;
+  loadTaskForm(open, () => token === tok && modalGeneration === generation && !modal, () => showTransientNotice(TASK_FORM_FAILED, false));
+}
 function openAddTask() {
-  const projects = pickerProjects(store.get().sessions, store.get().tasks, projectRoots(store.get().registeredProjects));
-  openModal(
-    addTaskModal(projects, store.get().selectedProject, {
+  withTaskForm((form) => openModal(
+    form.addTaskModal(pickerProjects(store.get().sessions, store.get().tasks, projectRoots(store.get().registeredProjects)), store.get().selectedProject, {
       loadPrograms,
       loadOnComplete: () => listOnComplete(token ?? ""),
       loadHosts,
@@ -24738,12 +25124,11 @@ function openAddTask() {
       },
       onCancel: closeModal
     })
-  );
+  ));
 }
 function openEditTask(task) {
-  const projects = pickerProjects(store.get().sessions, store.get().tasks, projectRoots(store.get().registeredProjects));
-  openModal(
-    editTaskModal(projects, task, {
+  withTaskForm((form) => openModal(
+    form.editTaskModal(pickerProjects(store.get().sessions, store.get().tasks, projectRoots(store.get().registeredProjects)), task, {
       loadPrograms,
       loadOnComplete: () => listOnComplete(token ?? ""),
       loadHosts,
@@ -24787,7 +25172,7 @@ function openEditTask(task) {
       },
       onCancel: closeModal
     })
-  );
+  ));
 }
 async function toggleTask(task) {
   const tok = token;
@@ -24879,16 +25264,26 @@ function doMarkDelivered() {
 }
 function doHandoff() {
   const sel = selectedSessionData();
-  if (!sel || !sel.id || !canHandoff(sel)) {
+  if (!sel || !sel.id) {
     return;
   }
   const target = { id: sel.id, title: sel.title };
+  const invoker = captureModalInvoker();
+  if (!canHandoff(sel)) {
+    if (sel.move_to === "local") openMoveModal(target, "local", "local", invoker);
+    return;
+  }
+  const repoPath = sel.worktree?.repo_path ?? "";
   openModal(
     handoffModal(sel.title, sel.current_agent ?? "", sel.program ?? "", {
       // The agent enum is global (#1970), so the picker asks with no repo scope.
       loadPrograms: () => loadPrograms(""),
       loadAccounts: () => loadCreateAccounts(sel.worktree?.repo_path ?? ""),
       currentAccount: sel.account,
+      // A local session may move to a hook sandbox: the catalog the new-session
+      // form loads says so (#8656).
+      loadMoveTarget: () => token === null || repoPath === "" ? Promise.resolve(null) : listBackends(repoPath, token).then((catalog) => moveTargetOption(catalog.backends ?? [])),
+      onMove: (dest) => openMoveModal(target, dest.name, dest.label, invoker),
       onSubmit: (to, account) => {
         const tok = token;
         if (tok === null || !modal) {
@@ -24910,7 +25305,50 @@ function doHandoff() {
         });
       },
       onCancel: closeModal
-    })
+    }),
+    false,
+    invoker
+  );
+}
+var loadMoveModal = moveModalLoader();
+function openMoveModal(target, backend, destination, invoker) {
+  const tok = token;
+  const generation = modalGeneration;
+  const was = modal;
+  loadMoveModal(
+    (m) => openMoveModalNow(m, target, backend, destination, invoker),
+    () => token === tok && modalGeneration === generation && modal === was,
+    () => showTransientNotice(MOVE_DIALOG_FAILED, false)
+  );
+}
+function openMoveModalNow({ moveModal, checkSessionMove, moveSession, runMove }, target, backend, destination, invoker) {
+  openModal(
+    moveModal(target.title, backend, destination, {
+      check: () => token === null ? Promise.reject(new Error("not authorized")) : checkSessionMove(target.id, target.title, backend, token),
+      onSubmit: (discard) => {
+        const tok = token;
+        if (tok === null || !modal) {
+          return;
+        }
+        const m = modal;
+        void runMove({
+          move: () => moveSession(target.id, target.title, backend, discard, tok),
+          dialogOpen: () => modal === m,
+          closeDialog: closeModal,
+          setBusy: (busy) => m.setBusy(busy),
+          setError: (message) => m.setError(message),
+          resync: requestResync,
+          outcome: (e, kind) => surfaceMutationError(e, kind),
+          done: (res) => {
+            const why = res.conversation?.carry_failure;
+            surfaceNotice(`${target.title} now runs ${backend === "local" ? "locally" : `in ${destination}`}${why ? ` \xB7 its conversation did not resume: ${why}` : ""}`);
+          }
+        });
+      },
+      onCancel: closeModal
+    }),
+    false,
+    invoker
   );
 }
 function doProposal() {
@@ -24920,7 +25358,7 @@ function doProposal() {
   }
   const sessionId = sel.id;
   const attached = sessionTabs(sel).filter((t) => t.kind === TabKind.Docs && typeof t.proposal === "string" && t.proposal !== "").map((t) => t.proposal);
-  const run = (verb, describe2) => {
+  const run = (verb, describe) => {
     const tok = token;
     if (tok === null || !modal) {
       return;
@@ -24930,7 +25368,7 @@ function doProposal() {
     void verb(tok).then((r) => {
       if (modal === m) closeModal();
       requestResync();
-      const note = describe2(r);
+      const note = describe(r);
       if (note !== null) surfaceNotice(note);
     }).catch((e) => {
       if (isMutationCommittedError(e)) {
@@ -25004,6 +25442,20 @@ function doRemoveTask(task) {
     });
   }, closeModal));
 }
+setVoicePrivacyPrompt((message, signal) => new Promise((resolve) => {
+  const notice = voicePrivacyModal(message, () => {
+    closeModal();
+    resolve(true);
+  }, () => {
+    closeModal();
+    resolve(false);
+  });
+  openModal(notice);
+  signal.addEventListener("abort", () => {
+    if (modal === notice) closeModal();
+    resolve(false);
+  }, { once: true });
+}));
 function setTheme(choice) {
   if (store.get().themeChoice === choice) {
     return;
@@ -25076,6 +25528,7 @@ var actions = {
   switchView,
   setConfigValue: applyConfigValue,
   stepTerminalFontSize: (delta) => stepTerminalFontSize(delta),
+  voiceTarget: () => splitView.focusedVoiceTarget(),
   openConfigAssistant: doOpenConfigAssistant,
   openKeys: openKeysOverlay,
   explainConfig: explainConfigValue,
@@ -25186,6 +25639,11 @@ function stopStream() {
   }
 }
 function onEvent(ev) {
+  if (ev.type === "webtab.blocked") {
+    const d = ev.data;
+    splitView.webTabBlocked(d?.session_id ?? "", d?.tab_id ?? "", d?.pool ?? "");
+    return;
+  }
   if (ev.type === "proposal.changed") {
     const change = parseProposalChange(ev);
     if (change) publishProposalChange(change);
@@ -25554,6 +26012,8 @@ lucide/dist/esm/icons/git-branch.mjs:
 lucide/dist/esm/icons/link.mjs:
 lucide/dist/esm/icons/loader-circle.mjs:
 lucide/dist/esm/icons/menu.mjs:
+lucide/dist/esm/icons/message-square-check.mjs:
+lucide/dist/esm/icons/mic.mjs:
 lucide/dist/esm/icons/octagon-x.mjs:
 lucide/dist/esm/icons/panels-top-left.mjs:
 lucide/dist/esm/icons/pencil.mjs:

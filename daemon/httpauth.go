@@ -304,6 +304,11 @@ type requestPosture struct {
 	// only ever matters alongside previewOrigin, and it decides WHICH framed page a
 	// denial renders — see servePosture. Nil means "not warming up".
 	previewWarmingUp func() bool
+	// framedCORSRefused, when set (the control listener), is called for a request
+	// to the /v1/webtab/ mirror that the gate answers itself — a preflight, or a
+	// token denial — so the web tab can say why its page's own fetch failed
+	// (#8816). It decides nothing: the answer is the same with or without it.
+	framedCORSRefused func(*http.Request)
 }
 
 // servePosture runs the auth + CORS flow for one request against a posture the
@@ -329,6 +334,9 @@ func servePosture(w http.ResponseWriter, r *http.Request, next http.Handler, p r
 		if r.Method == http.MethodOptions {
 			// CORS preflight carries no credentials — answer it before the gate
 			// so cross-origin discovery works for the web client without a token.
+			if p.framedCORSRefused != nil {
+				p.framedCORSRefused(r)
+			}
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}
@@ -383,6 +391,9 @@ func servePosture(w http.ResponseWriter, r *http.Request, next http.Handler, p r
 				// it valid — and the web client mints a fresh origin when it rebuilds.
 				writePreviewExpiredPage(w)
 				return
+			}
+			if p.framedCORSRefused != nil {
+				p.framedCORSRefused(r)
 			}
 			writeHTTPError(w, r, http.StatusUnauthorized, errUnauthorized)
 			return

@@ -320,6 +320,13 @@ var askListCmd = &cobra.Command{
 			out := mailListOrEmpty(slices.DeleteFunc(resp.Questions, func(q daemon.QuestionView) bool {
 				return !asker.MatchesAsker(q.From, q.FromSessionID, q.CreatedAt)
 			}))
+			// A daemon older than limit and order ignores both, returns every
+			// match oldest first and sends no total, so they are applied here.
+			if resp.Total == 0 {
+				bounded := daemon.ListQuestionsResponse{Questions: out}
+				daemon.BoundQuestionList(&bounded, req.Limit, req.Order)
+				out = bounded.Questions
+			}
 			for i := range out {
 				out[i] = askViewOrEmpty(out[i])
 			}

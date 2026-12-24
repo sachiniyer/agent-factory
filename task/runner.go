@@ -25,8 +25,9 @@ var (
 	// waitForReadyHookGrace bounds how long in-flight post-worktree hooks may
 	// hold the readiness deadline open (see WaitForReady). It only matters for a
 	// misconfigured non-terminating hook; real provisioning builds finish far
-	// inside it, so it is generous rather than tight.
-	waitForReadyHookGrace = 10 * time.Minute
+	// inside it, so it is generous rather than tight. Shared with the daemon's
+	// report of an off-box run still going past it (#5571 W2.6).
+	waitForReadyHookGrace = session.PostWorktreeHookGrace
 )
 
 // postWorktreeHooksDoneForWait resolves the instance's post-worktree hook
@@ -156,6 +157,14 @@ func (t instanceReadinessTarget) PreviewContent(ctx context.Context) (string, er
 func (t instanceReadinessTarget) HooksDone() <-chan struct{} {
 	return postWorktreeHooksDoneForWait(t.inst)
 }
+
+// agentZoneTarget is the optional capability a ReadinessTarget exposes to say
+// whether its agent shares the daemon's time zone (#8753): an off-box agent's
+// does not, and a reset clock with no zone is then not read in the daemon's.
+type agentZoneTarget interface{ AgentZoneKnown() bool }
+
+// AgentZoneKnown reports whether the agent runs on the daemon's machine.
+func (t instanceReadinessTarget) AgentZoneKnown() bool { return !t.inst.StreamsViaAgentServer() }
 
 // LimitSightingIsResidue forwards the session row's residue verdict: the
 // pane still showing the row's own recorded wall after its claimed reset
@@ -383,6 +392,11 @@ type contextPreviewer interface {
 	PreviewContext(ctx context.Context, tab int, full bool) (string, error)
 }
 
+// CaptureAgentPane is capturePreview for the daemon's due-time checks (#8753).
+func CaptureAgentPane(ctx context.Context, instance *session.Instance) (string, error) {
+	return capturePreview(ctx, instance)
+}
+
 // capturePreview captures the agent pane but abandons the wait the moment ctx is
 // done OR the capture exceeds waitForReadyCaptureTimeout, so a cancelled/timed-out
 // create returns — and releases the per-repo start lock — within a bounded window
@@ -437,7 +451,11 @@ func capturePreview(ctx context.Context, instance *session.Instance) (string, er
 // next poll tell a clipped re-read of it from a banner printed after (#6823).
 func limitParkError(detector LimitDetector, content, agent string, target ReadinessTarget) error {
 	now := waitLimitNow()
-	if s := detector.Sight(content, agent, now); s.Hit {
+	sight := detector.Sight
+	if z, ok := target.(agentZoneTarget); ok && !z.AgentZoneKnown() {
+		sight = detector.SightZoneUnknown // #8753: not the daemon's zone
+	}
+	if s := sight(content, agent, now); s.Hit {
 		err := &LimitReachedError{
 			ResetAt:      s.ResetAt,
 			Evidence:     s.Evidence,
@@ -515,14 +533,31 @@ func expiredRecordedLimitWall(target ReadinessTarget, err error, freshRuntime bo
 // snippet of the last few lines so users see what the agent was doing instead
 // of an opaque "timed out" message. See sachiniyer/agent-factory#502.
 func formatWaitForReadyTimeoutError(timeout time.Duration, content string) error {
-	base := fmt.Sprintf("timed out waiting for program to start (%s)", timeout)
+	return withPaneContent(fmt.Sprintf("timed out waiting for program to start (%s)", timeout), "last pane content", content)
+}
+
+// agentExitedAfterPromptError is why a create whose agent exited as its
+// prompt was sent failed (#8801), with the last pane af captured after the
+// send or, when the agent was gone before af looked again, the pane the
+// prompt was sent into.
+func agentExitedAfterPromptError(last, before string) error {
+	const base = "the agent exited as its prompt was sent; if it was showing a dialog, the prompt's Enter may have answered it"
+	if trimPaneSnippet(last) != "" {
+		return withPaneContent(base, "last pane content", last)
+	}
+	return withPaneContent(base, "pane the prompt was sent into", before)
+}
+
+// withPaneContent is base, then the last few lines of the captured pane
+// content under label when it has any.
+func withPaneContent(base, label, content string) error {
 	snippet := trimPaneSnippet(content)
 	if snippet == "" {
 		return errors.New(base)
 	}
 	var b strings.Builder
 	b.WriteString(base)
-	b.WriteString("\nlast pane content:")
+	b.WriteString("\n" + label + ":")
 	for _, line := range strings.Split(snippet, "\n") {
 		b.WriteString("\n  ")
 		b.WriteString(line)

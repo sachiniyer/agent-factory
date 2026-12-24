@@ -195,7 +195,14 @@ archived and the agent resumes its conversation; nothing is cloned, pushed or
 re-hooked. A session run under a synced account starts a fresh conversation
 on that restore instead, since that account directory is removed on archive.
 If the host proves the workspace gone, restore re-provisions onto the
-recorded branch or fails. In-place (--here) sessions cannot be archived because af does not own
+recorded branch or fails.
+
+An archive that removes the sandbox (--push, or any docker or hook archive)
+first asks it which files of the session's proposal working copy were never
+checkpointed, and refuses while there are any, naming them: run af proposal
+checkpoint in the session, or pass --force to drop them. A sandbox whose af
+predates the check, or that cannot be asked, archives as before. The agent keeps
+running until the teardown, so stop it first if it is still editing the proposal. In-place (--here) sessions cannot be archived because af does not own
 their worktree.
 
 On success the output is the archived session's record — the same JSON
@@ -283,7 +290,7 @@ plus archived_path, the relocated worktree's location for a local archive.`,
 
 		// --self's reason for existing: same SIGHUP shield as kill (#5182).
 		defer ignoreTeardownHangup()()
-		archivedPath, workspace, instance, err := archiveSessionViaDaemon(daemon.ArchiveSessionRequest{ID: sessionID, Title: title, RepoID: repoID, Push: sessionsArchivePush})
+		archivedPath, workspace, instance, err := archiveSessionViaDaemon(daemon.ArchiveSessionRequest{ID: sessionID, Title: title, RepoID: repoID, Push: sessionsArchivePush, Force: sessionsArchiveForce})
 		warning := ""
 		if err != nil && apiclient.IsMutationCommitted(err) {
 			warning = err.Error()
@@ -483,8 +490,9 @@ unpushed would be destroyed. If that push fails, or if af cannot tell whether
 the sandbox is gone or merely unreachable, the restore REFUSES and the session
 stays recoverable.
 
-A hook session that is still marked live but whose agent-server has stopped
-answering (its row carries unreachable) is restored in place, never replaced:
+A hook session whose agent-server has stopped answering, whether it is still
+marked live (its row carries unreachable) or already marked lost and its probe
+goes unanswered, is restored in place, never replaced:
 af runs remote_hooks.resume_cmd if one is configured, and asks the host over ssh
 whether the agent-server it recorded for the session is still running. If
 the host proves it gone, af starts the agent-server again in the existing
@@ -494,9 +502,18 @@ running, only af's connection to it is broken, so af re-dials it and starts
 nothing beside it. If ssh does not answer or the check is not conclusive, the
 restore is refused and says why.
 
---force-reap replaces the sandbox anyway, skipping the relaunch and the push.
-It discards whatever that sandbox has not pushed, so it is for a sandbox you
-know is expendable. It applies to this one session and this one command; there
+An ssh or sandbox session whose host did not answer when the daemon started is
+reconnected to the workspace it already has, never replaced; while that host
+still does not answer, the restore refuses and the session stays as it was.
+The daemon also retries that reconnect by itself, so the session comes back
+without a restore once its host accepts the connection; until then the session
+shows as unreachable with ssh's error from the last attempt.
+
+--force-reap replaces the sandbox anyway, skipping the reconnect, the relaunch
+and the push. It deletes the session's workspace on its host, discarding
+everything there that is not on origin: uncommitted and untracked files,
+commits that were never pushed, and proposal edits that were never checkpointed. So it is for a sandbox you know is expendable.
+It applies to this one session and this one command; there
 is no global equivalent.`,
 	Args: cobra.ExactArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {

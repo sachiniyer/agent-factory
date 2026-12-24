@@ -17,6 +17,9 @@ import (
 const (
 	HandoffReasonUsageLimit = "usage limit"
 	HandoffReasonManual     = "manual"
+	// HandoffReasonMove is a move of the session to another backend (#8656):
+	// the same agent, continued on another machine.
+	HandoffReasonMove = "backend move"
 )
 
 // AgentHandoff is one entry in a tab's append-only handoff ledger (#2013): the
@@ -44,6 +47,10 @@ type AgentHandoff struct {
 	To          string `json:"to"`
 	FromAccount string `json:"from_account,omitempty"`
 	ToAccount   string `json:"to_account,omitempty"`
+	// FromBackend and ToBackend name a backend move's two sides (#8656); empty
+	// on an agent or account handoff.
+	FromBackend string `json:"from_backend,omitempty"`
+	ToBackend   string `json:"to_backend,omitempty"`
 	// At is when the swap was recorded.
 	At time.Time `json:"at"`
 	// HeadSHA is the branch tip at swap time — everything at or before it is the
@@ -276,6 +283,39 @@ func (i *Instance) CurrentAgentName() string {
 func (i *Instance) canHandoffLocked() bool {
 	return i.capabilitiesLocked().Handoff &&
 		i.lifecycleViewLocked().AdmitsRuntimeAction(RuntimeActionHandoff)
+}
+
+// moveToLocked is InstanceData.MoveTo: the backend move this row admits now,
+// read from memory only. A hook row moves back when the move's own gate on
+// its cleanup record admits it (MoveBackTeardownRefusal). Caller holds i.mu.
+func (i *Instance) moveToLocked() string {
+	if !i.lifecycleViewLocked().AdmitsRuntimeAction(RuntimeActionHandoff) {
+		return ""
+	}
+	if _, hook := i.backend.(*HookBackend); hook && i.moveBackTeardownRefusalLocked() == nil {
+		return "local"
+	}
+	return ""
+}
+
+// MoveTo is, on a client row, the daemon's projected InstanceData.MoveTo:
+// "local" when the row admits a move back from its hook sandbox, else "".
+func (i *Instance) MoveTo() string {
+	i.mu.RLock()
+	defer i.mu.RUnlock()
+	return i.projectedMoveTo
+}
+
+// ReconcileMoveTo mirrors the daemon's MoveTo onto a client row updated in
+// place, reporting whether it changed.
+func (i *Instance) ReconcileMoveTo(v string) bool {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	if i.projectedMoveTo == v {
+		return false
+	}
+	i.projectedMoveTo = v
+	return true
 }
 
 // currentAgentNameLocked is CurrentAgentName's already-locked half, for callers

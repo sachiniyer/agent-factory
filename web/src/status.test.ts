@@ -32,8 +32,9 @@ import {
   operatorKind,
   rowDot,
   rowStatus,
-  rowTitle,
+  rowTitleParts,
   pausedDetail,
+  setupRunningDetail,
   killPendingDetail,
   unreachableDetail,
   sessionWarningText,
@@ -43,6 +44,12 @@ import {
   accountRefreshText,
 } from "./status.js";
 import { InFlightOp, Liveness, Status, type SessionData } from "./types.js";
+
+/** The row's whole text: its prefixes, then the name, as the rail renders them. */
+function rowTitle(s: SessionData): string {
+  const { prefixes, name } = rowTitleParts(s);
+  return prefixes.map((p) => p.text).join("") + name;
+}
 
 function sess(over: Partial<SessionData> = {}): SessionData {
   return { title: "s", branch: "b", ...over };
@@ -344,6 +351,13 @@ test("paused/resuming markers and detail mirror the TUI pause line", () => {
   );
   assert.equal(pausedDetail(sess({}), now), "");
   assert.equal(
+    setupRunningDetail(sess({ setup_running: { since: "2026-12-10T14:53:00Z", output: ["npm ci", "added 812 packages"] } }), now),
+    "setup running 7m · added 812 packages",
+    "an off-box setup still running names its age and last output line (#5571 W2.6)",
+  );
+  assert.equal(setupRunningDetail(sess({ setup_running: { since: "2026-12-10T14:53:00Z" } }), now), "setup running 7m");
+  assert.equal(setupRunningDetail(sess({}), now), "");
+  assert.equal(
     pausedDetail(sess({ paused: { since: "bad" } }), now),
     "",
     "an unparseable since renders nothing rather than half a claim",
@@ -504,6 +518,25 @@ test("[limit] badge shows the reset time like render.go's limitBadgePrefix", () 
     sess({ title: "w", liveness: Liveness.LimitReached, limit_reset_at: isoTodayAt(15, 4) }),
   );
   assert.match(withMinutes, /^\[limit\] resets 3:04pm w$/);
+});
+
+test("rowTitleParts keeps the name apart from the badges so the rail can shrink them first (#8712)", () => {
+  const limited = sess({
+    title: "fix-auth-bug",
+    liveness: Liveness.LimitReached,
+    limit_reset_at: isoTodayAt(15, 0),
+    paused: { since: "2026-01-01T00:00:00Z" },
+    backend_type: "remote",
+  });
+  assert.deepEqual(rowTitleParts(limited), {
+    prefixes: [{ text: "[paused] " }, { text: "[limit] " }, { text: "resets 3pm ", reset: true }, { text: "[remote] " }],
+    name: "fix-auth-bug",
+  });
+  assert.deepEqual(rowTitleParts(sess({ title: "w", liveness: Liveness.LimitReached })), {
+    prefixes: [{ text: "[limit] " }],
+    name: "w",
+  });
+  assert.deepEqual(rowTitleParts(sess({ title: "w" })), { prefixes: [], name: "w" });
 });
 
 test("isArchived reads the liveness (and the legacy fallback)", () => {

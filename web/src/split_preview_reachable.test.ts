@@ -23,11 +23,10 @@ import assert from "node:assert/strict";
 import { register } from "node:module";
 
 register("./browser_stub_loader.mjs", import.meta.url);
-const { previewOriginReachable, editorOriginReachable, editorOriginUnreachableMessage, PREVIEW_PROBE_MESSAGE, EDITOR_PROBE_MESSAGE } =
-  (await import("./split.js")) as {
+const { previewOriginReachable, editorOriginReachable, PREVIEW_PROBE_MESSAGE, EDITOR_PROBE_MESSAGE } =
+  (await import("./tab_origin.js")) as {
     previewOriginReachable: (origin: string, fresh?: boolean) => Promise<boolean>;
     editorOriginReachable: (origin: string, fresh?: boolean) => Promise<boolean>;
-    editorOriginUnreachableMessage: (origin: string) => string;
     PREVIEW_PROBE_MESSAGE: string;
     EDITOR_PROBE_MESSAGE: string;
   };
@@ -353,8 +352,17 @@ test("editor origin: a malformed origin is unreachable without probing", async (
   assert.equal(dom.iframeCount(), 0);
 });
 
-test("editor origin: the unreachable message names the port and the tailscale serve step", () => {
-  const msg = editorOriginUnreachableMessage("https://box.tailnet.ts.net:9303");
-  assert.match(msg, /port 9303/);
-  assert.match(msg, /tailscale serve/);
+// #8819 review: a pool port's probe page round-trips a cookie before it reports,
+// so its frame needs a real origin (it is the daemon's page, on an origin of its
+// own); the preview listener's *.localhost probe keeps its opaque frame.
+test("probe sandboxes: a pool port's probe frame may keep its origin; the preview probe's may not", async (t) => {
+  const dom = stubDom(t);
+  const editor = editorOriginReachable("https://box.tailnet.ts.net:9304", true);
+  assert.equal(dom.lastFrame().attrs.sandbox, "allow-scripts allow-same-origin");
+  dom.deliverSuccess(dom.lastFrame(), EDITOR_PROBE_MESSAGE);
+  assert.equal(await editor, true);
+  const preview = previewOriginReachable("http://af123.localhost:8444", true);
+  assert.equal(dom.lastFrame().attrs.sandbox, "allow-scripts");
+  dom.deliverSuccess(dom.lastFrame(), PREVIEW_PROBE_MESSAGE);
+  assert.equal(await preview, true);
 });

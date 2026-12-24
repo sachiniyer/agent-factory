@@ -61,6 +61,13 @@ type webTabRoute struct {
 	//   - X-Forwarded-Host is overwritten with the target's, so the unguessable host
 	//     label never reaches the dev server.
 	previewOrigin bool
+	// poolPort marks a request served on a tab_origin_ports pool port (an editor's
+	// or, since #8816, a web tab's). Pool ports share one hostname, so every other
+	// port is the same SITE to the browser; each proxied answer therefore carries
+	// Cross-Origin-Resource-Policy: same-origin, so a page on another port cannot
+	// load it as a script or image where fetch metadata is missing (see
+	// poolPortCrossOriginRefusal for the request half).
+	poolPort bool
 }
 
 // webTabProxyHandler reverse-proxies /v1/webtab/{sessionId}/{tabId}/{rest...}
@@ -535,9 +542,12 @@ func (cs *controlServer) serveWebTabRoute(w http.ResponseWriter, r *http.Request
 			// holds only while NO Access-Control-Allow-Origin comes back. Forcing the
 			// daemon's own allow-list empty (livePosture.previewOrigin) is not enough:
 			// this proxy relays the dev server's response headers, and a dev server
-			// setting `Access-Control-Allow-Origin: *` is not exotic — Vite's dev server
-			// does it by default. Relayed, that header lets tab A's JS read tab B's
-			// response, which is exactly the escalation the separate origin prevents.
+			// granting another origin is not exotic. Vite before 6.0.9 (5.4.12, 4.5.6)
+			// sent `Access-Control-Allow-Origin: *` by default, and current Vite's
+			// default still echoes any http(s) origin under *.localhost, which is
+			// every other tab's preview origin. Relayed, such a grant lets tab A's JS
+			// read tab B's response, which is exactly the escalation the separate
+			// origin prevents.
 			//
 			// So the upstream's CORS grants are stripped on this route. It costs the app
 			// nothing real: its own same-origin fetches never consult CORS, and a grant
@@ -546,6 +556,28 @@ func (cs *controlServer) serveWebTabRoute(w http.ResponseWriter, r *http.Request
 			// SPA and has always relayed these.
 			if route.previewOrigin {
 				stripCORSGrants(resp.Header)
+			}
+			// Set, not added: the upstream's own value would leave two, which a
+			// browser reads as none.
+			if route.poolPort {
+				resp.Header.Set("Cross-Origin-Resource-Policy", "same-origin")
+			}
+			// On the mirror, a page's own CORS request answered without a grant for
+			// its opaque origin has just failed in the browser; say so to the web
+			// tab (#8816, webtab_blocked.go). The response is relayed unchanged.
+			if !route.previewOrigin && tabKind == session.TabKindWeb && resp.Request != nil &&
+				opaqueCORSRequest(resp.Request.Header) && !corsAdmitsOpaque(resp.Header) {
+				cs.manager.noteWebTabBlocked(route.sessionID, route.tabID)
+			}
+			// A web tab's pool port is never cached by the browser, whatever the dev
+			// server asks for (#8816 review). Its port can go to another tab, and on a
+			// plain-HTTP pool nothing can clear the HTTP cache (Clear-Site-Data needs a
+			// secure context), so the next tab would be shown the former tab's cached
+			// page, running with the new owner's key. no-store rather than Vary or
+			// revalidation: a validator from the former tab's server could be answered
+			// 304 by the next one. An editor's port keeps its caching.
+			if route.poolPort && tabKind == session.TabKindWeb {
+				resp.Header.Set("Cache-Control", "no-store")
 			}
 			// The upstream ANSWERED, so whatever it says, this is not an af-generated
 			// failure — strip any marker it set before the client can read it as one
@@ -562,7 +594,7 @@ func (cs *controlServer) serveWebTabRoute(w http.ResponseWriter, r *http.Request
 			// this tab's proxy path (and Domain dropped so it defaults to the proxy
 			// host) so the cookie lands on the right path and coexists with the
 			// daemon's token cookie.
-			rewriteSetCookiePaths(resp.Header, tabPathPrefix, route.previewOrigin)
+			rewriteSetCookiePaths(resp.Header, tabPathPrefix, route.previewOrigin && !route.poolPort)
 			// Send the app's own redirects back through the prefix rather than out
 			// to the daemon's origin, which is where a bare "/login" would otherwise
 			// land (#1843).

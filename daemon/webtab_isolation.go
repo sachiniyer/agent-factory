@@ -565,5 +565,5 @@ func (cs *controlServer) webTabAllowedHosts(r *http.Request) []string {
 const relayedEditorNeedsOwnOrigin = "This session's editor runs in its workspace, so af opens it only on an " +
 	"origin of its own, never on the web UI's. To open it from this machine, set network.preview_listen_addr " +
 	"to a fixed loopback port (for example `af config set network.preview_listen_addr 127.0.0.1:8444`). " +
-	"To open it from another machine, set network.editor_origin_ports and expose those ports behind your " +
+	"To open it from another machine, set network.tab_origin_ports and expose those ports behind your " +
 	"front door (see docs/web.md, per-session editor origins). Then reopen this tab."

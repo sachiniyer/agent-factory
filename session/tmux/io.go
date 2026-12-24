@@ -91,7 +91,7 @@ func (t *TmuxSession) HasUpdatedWithBaseline() (updated bool, hasPrompt bool, co
 // HasUpdatedWithBaselineExpectingTeardown is HasUpdatedWithBaseline plus the
 // af-initiated-teardown predicate described at HasUpdatedExpectingTeardown.
 func (t *TmuxSession) HasUpdatedWithBaselineExpectingTeardown(expectGone func() bool) (updated bool, hasPrompt bool, content string, baseline bool) {
-	updated, hasPrompt, content, baseline, _, _ = t.HasUpdatedObserved(expectGone)
+	updated, hasPrompt, content, baseline, _, _ = t.HasUpdatedObserved(expectGone, false)
 	return updated, hasPrompt, content, baseline
 }
 
@@ -106,7 +106,14 @@ func (t *TmuxSession) HasUpdatedWithBaselineExpectingTeardown(expectGone func() 
 // is churn, not work, so the daemon must not let it answer an attention
 // request. Liveness still reports the frame as updated; only the
 // work-evidence classification changes.
-func (t *TmuxSession) HasUpdatedObserved(expectGone func() bool) (updated bool, hasPrompt bool, content string, baseline bool, captured bool, reflow bool) {
+//
+// With dismissTrust, the trust/permission dialog check (CheckAndHandleTrustPrompt)
+// runs on this same capture, under inputMu exactly as it does on its own, and
+// the pane is captured a second time only when that check typed a key — the
+// observation must see the screen after a dismissal. Before #6976 the poll ran
+// the check first with its own capture, so every agent pane was captured twice
+// a tick.
+func (t *TmuxSession) HasUpdatedObserved(expectGone func() bool, dismissTrust bool) (updated bool, hasPrompt bool, content string, baseline bool, captured bool, reflow bool) {
 	// A nil monitor means Restore never ran for this session: a persisted Dead
 	// instance is loaded with started=true but LocalBackend.Start returns before
 	// Restore (which is the only place monitor is initialized) so the corpse is
@@ -132,6 +139,10 @@ func (t *TmuxSession) HasUpdatedObserved(expectGone func() bool) (updated bool, 
 	t.monitorMu.Lock()
 	mon := t.monitor
 	alive := mon != nil && !mon.dead
+	if mon != nil {
+		// Only this poll's own successful capture may prove the session live.
+		mon.captureProvedLive = false
+	}
 	var gen *tmuxGeneration
 	var probeDue bool
 	target := ExactTarget(t.sanitizedName)
@@ -203,8 +214,22 @@ func (t *TmuxSession) HasUpdatedObserved(expectGone func() bool) (updated bool, 
 			probeUnanswered = true
 		}
 	}
+	proved := false
 	if err == nil {
-		content, err = t.capturePaneContentTarget(context.Background(), target, gen)
+		if dismissTrust {
+			t.inputMu.Lock()
+		}
+		content, proved, err = t.captureObservedPane(target, gen)
+		if dismissTrust {
+			if err == nil {
+				keysBefore := t.dialogKeysSent()
+				t.handleTrustPromptLocked(content)
+				if t.dialogKeysSent() != keysBefore {
+					content, proved, err = t.captureObservedPane(target, gen)
+				}
+			}
+			t.inputMu.Unlock()
+		}
 	}
 	if err != nil {
 		// If the tmux session no longer exists, log once and latch the
@@ -267,6 +292,9 @@ func (t *TmuxSession) HasUpdatedObserved(expectGone func() bool) (updated bool, 
 		}
 		return false, false, "", false, false, false
 	}
+	t.monitorMu.Lock()
+	mon.captureProvedLive = proved
+	t.monitorMu.Unlock()
 
 	// A capture that BEGAN after the asking close() returned and still
 	// succeeded proves the session outlived the request — the mark is stale,
@@ -375,7 +403,63 @@ func (t *TmuxSession) CapturePaneContent() (string, error) {
 // ErrSessionGone — callers tear sessions down on "gone"). The parent is checked
 // first so a cancel racing the deadline is attributed to the caller.
 func (t *TmuxSession) CapturePaneContentContext(ctx context.Context) (string, error) {
-	return t.capturePaneContentTarget(ctx, ExactTarget(t.sanitizedName), nil)
+	return t.capturePaneContentTarget(ctx, ExactTarget(t.sanitizedName), nil, false)
+}
+
+// captureIdentityFormat is the line captureObservedPane has tmux print ahead of
+// the pane, in the same process as the capture (#6976): the server pid and
+// creation stamp (the generation, as generationMatches reads it), pane_dead,
+// and the name last, so a name with spaces cannot shift the fields before it.
+const captureIdentityPrefix = "af-capture-identity "
+const captureIdentityFormat = captureIdentityPrefix + "#{pid} #{session_created} #{pane_dead} #{session_name}"
+
+// captureObservedPane is the status poll's capture. A monitor bound to a
+// generation captures by $id and, in the same tmux process, reads who answered
+// at that id. proved reports that the capture came from the bound generation,
+// at this session's exact name, with a live pane, and that the liveness probe
+// already cleared that incarnation as this home's (#8109): everything the idle
+// poll's has-session would answer, so the daemon need not fork one (#6976).
+// An identity naming another server lifetime is the reissued id
+// generationMatches exists for, reported the way it reports it. Anything else
+// captures as before and proves nothing.
+func (t *TmuxSession) captureObservedPane(target string, gen *tmuxGeneration) (content string, proved bool, err error) {
+	if gen == nil || gen.sessionID == "" {
+		content, err = t.capturePaneContentTarget(context.Background(), target, gen, false)
+		return content, false, err
+	}
+	out, err := t.capturePaneContentTarget(context.Background(), target, gen, true)
+	if err != nil {
+		return "", false, err
+	}
+	head, rest, ok := strings.Cut(out, "\n")
+	if !ok || !strings.HasPrefix(head, captureIdentityPrefix) {
+		return out, false, nil
+	}
+	f := strings.SplitN(strings.TrimPrefix(head, captureIdentityPrefix), " ", 4)
+	if len(f) != 4 {
+		return rest, false, nil
+	}
+	if f[0] != gen.serverPID || f[1] != gen.created {
+		return "", false, t.sessionGoneError("identity probe", fmt.Errorf("tmux session id %s no longer resolves to the bound generation", gen.sessionID))
+	}
+	incarnation := gen.sessionID + " " + f[0] + " " + f[1]
+	return rest, f[2] == "0" && f[3] == t.sanitizedName && t.home.cleared(incarnation), nil
+}
+
+// cleared reports that the cached verdict is for exactly incarnation and found
+// it this home's. No verdict yet is not cleared.
+func (v *homeVerdict) cleared(incarnation string) bool {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	return v.incarnation == incarnation && v.err == nil
+}
+
+// CaptureProvedLive reports whether the last status-poll capture proved this
+// session live, as captureObservedPane defines it.
+func (t *TmuxSession) CaptureProvedLive() bool {
+	t.monitorMu.Lock()
+	defer t.monitorMu.Unlock()
+	return t.monitor != nil && !t.monitor.dead && t.monitor.captureProvedLive
 }
 
 // capturePaneContentTarget is CapturePaneContentContext addressed to an
@@ -388,14 +472,21 @@ func (t *TmuxSession) CapturePaneContentContext(ctx context.Context) (string, er
 // proves the POLLED generation stands behind it, because tmux reissues ids
 // per server lifetime — so a bound generation's probe verifies the server
 // pid and creation stamp, not just the id.
-func (t *TmuxSession) capturePaneContentTarget(ctx context.Context, target string, gen *tmuxGeneration) (string, error) {
+func (t *TmuxSession) capturePaneContentTarget(ctx context.Context, target string, gen *tmuxGeneration, withIdentity bool) (string, error) {
 	// Add -e flag to preserve escape sequences (ANSI color codes). `=` forces
 	// an exact session match: without it tmux would prefix-match a surviving
 	// sibling session (e.g. the `__shell` tab) when the agent session has
 	// died, capturing the wrong pane and masking the dead agent (#1006).
 	bctx, cancel := context.WithTimeout(ctx, tmuxCommandTimeout)
 	defer cancel()
-	output, err := t.outputTmuxBounded(bctx, "capture-pane", "-p", "-e", "-J", "-t", target)
+	args := []string{"capture-pane", "-p", "-e", "-J", "-t", target}
+	if withIdentity {
+		// display-message prints even for a target that no longer resolves
+		// (server fields only, exit 0); the capture after it then fails, and
+		// so does the whole command (tmux 3.5a).
+		args = append([]string{"display-message", "-p", "-t", target, captureIdentityFormat, ";"}, args...)
+	}
+	output, err := t.outputTmuxBounded(bctx, args...)
 	if err != nil {
 		if ctx.Err() != nil {
 			return "", ctx.Err()

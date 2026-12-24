@@ -431,7 +431,7 @@ func CleanupSessions(cmdExec cmd.Executor) error {
 	var unprovenErrs error
 	ownHomeUnprovableReported := false
 	for _, match := range prefixed {
-		home, ok, markerErr := sessionHomeMarker(cmdExec, match)
+		home, ok, markerErr := SessionHomeMarker(cmdExec, match)
 		if markerErr != nil {
 			if errors.Is(markerErr, ErrTmuxTimeout) {
 				// The same server is already known to be wedged. A fallback

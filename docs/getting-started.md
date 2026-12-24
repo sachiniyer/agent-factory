@@ -75,7 +75,11 @@ On a fresh project the sidebar has no sessions. From here:
 
 1. Press **`n`** to create a new session. Replace the suggested name. **Tab**
    opens **Select program**: choose an installed agent with the arrow keys and
-   Enter. From the name, **`shift+tab`** opens **Initial prompt**; describe the
+   Enter. An agent `af` cannot find on your `PATH` is marked `(not on PATH)`;
+   you can still pick it (a wrapper or another backend may run it). If your
+   default agent is not installed, the create stops before anything is made and
+   names the agents that are, so you can pick one here or make it the default
+   with `af config set default_program <agent>`. `af` never switches it for you. From the name, **`shift+tab`** opens **Initial prompt**; describe the
    work, then press Tab to keep it (Enter inside that field inserts a newline).
    Press Enter from the name to submit. `af` creates a fresh git worktree on a
    new branch and starts your agent in it. Dismiss **Session created** with
@@ -86,6 +90,31 @@ On a fresh project the sidebar has no sessions. From here:
    terminal output and resulting diff to judge whether the work succeeded. If
    an agent sign-in or trust prompt remains on screen, interact with the pane
    to handle it before expecting the agent to work.
+
+   The first time Claude Code runs in a repository you have not trusted, it
+   asks whether to trust it, and `af` answers yes for you: you asked it to run
+   an agent there. In a worktree, which is where `af` starts sessions, Claude
+   Code 2.1.341 and later ask about the whole repository ("Yes, I trust this
+   folder and its repository", or "Trust this repository?" from 2.1.353). That
+   yes covers the repository, including anything added to it later, and
+   Claude Code remembers it, so later sessions there are not asked again.
+   With `af`'s default Claude command, which runs it with
+   `--dangerously-skip-permissions`, Claude Code then starts the MCP servers
+   the repository's `.mcp.json` declares without asking about them (measured
+   on 2.1.328, 2.1.341 and 2.1.357), so trust only repositories whose
+   `.mcp.json` you would run.
+
+   If Claude Code shows a screen `af` does not recognise while a session
+   starts, `af` types nothing into it: the create fails and names it, and you
+   can answer it once by starting `claude` in the repository yourself. A menu
+   or question Claude Code shows later, while it works (its multiple-choice
+   question, a permission prompt, `/model`, `/config`, `/memory`, `/resume`,
+   `/rewind`, at any pane width), is yours to answer:
+   your own keys reach it as before, `af` presses nothing in it and does not
+   flag the session for it, and nothing `af` sends is typed into it.
+   `af sessions send-prompt` refuses and names the menu, a mail nudge or a
+   watch task waits and goes out once the menu closes, and a scheduled task
+   run due meanwhile is recorded as not delivered.
 3. Press **`↵`** (Enter) to **interact** with the selected agent right in the
    pane, or **`o`** to **attach** full-screen. From an in-pane interaction,
    **`ctrl+]`** returns you to navigation mode; from a full-screen attach,

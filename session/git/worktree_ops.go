@@ -2,7 +2,9 @@ package git
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"os/exec"
 	"strings"
 	"time"
 
@@ -99,6 +101,11 @@ func (g *GitWorktree) Setup() error {
 		return setupErr
 	}
 	g.markWorktreePlaced()
+	if g.beforeHooks != nil {
+		if err := g.beforeHooks(g.worktreePath); err != nil {
+			return err
+		}
+	}
 	// The setup hook's staged payload lands before post-worktree hooks so
 	// those commands see the files it prepared (#6667).
 	g.applySetupOverlay()
@@ -305,7 +312,8 @@ func (g *GitWorktree) startHooks() {
 // stays on the persisted spelling too, as #8127's fix established for the record.
 func (g *GitWorktree) runHooks() <-chan struct{} {
 	g.hookConfigNote = ""
-	return runPostWorktreeHooks(g.hooksCtx, hookRun{
+	run := g.hookStatus.begin()
+	done := runPostWorktreeHooks(g.hooksCtx, hookRun{
 		repoPath:            g.repoPath,
 		worktreePath:        g.worktreePath,
 		passthrough:         g.HookEnvironment(),
@@ -313,7 +321,11 @@ func (g *GitWorktree) runHooks() <-chan struct{} {
 		onScopeLaunched:     g.SetHookScopeUnitPrefix,
 		onProgressPublished: g.retainHookProgressForCreate,
 		onNotRun:            func(note string) { g.hookConfigNote = note },
+		onEntryStarted:      g.hookStatus.entryStarted,
+		onEntryFailed:       g.hookStatus.entryFailed,
 	})
+	g.hookStatus.track(run, done)
+	return done
 }
 
 // setupFromExistingBranch creates a worktree from an existing branch
@@ -360,6 +372,74 @@ func (g *GitWorktree) setupFromExistingBranch() error {
 
 	return nil
 }
+
+// originBranchToContinue returns the commit of refs/remotes/origin/<branch>
+// when a new session should continue it rather than start the branch afresh
+// from origin's default HEAD (#5571 W8.7, LG-10/LG-23). An off-box workspace is
+// a fresh clone, so a session branch that already exists on origin is there
+// only as a remote-tracking ref; starting a new branch of the same name beside
+// it made a later archive push a non-fast-forward.
+//
+// A merged leftover is not work to continue: it returns "" and the session
+// starts from the default branch. Merged means the default branch
+// contains the tip, or — for a squash merge, whose tip is never an ancestor —
+// merging the tip into it would leave its tree unchanged. A merge-tree
+// conflict or error (git before 2.38) counts as work, and the create's note
+// tells the user. Any other probe that fails falls back to the default base and
+// mutates nothing. The ref is fully qualified so git's DWIM cannot resolve the
+// name to something else.
+//
+// `git fetch` does not prune, so a tracking ref can outlive a branch deleted on
+// origin: before continuing, ls-remote must confirm origin still holds the
+// branch at the same commit. The user's refs are never pruned.
+func (g *GitWorktree) originBranchToContinue(originHead string) string {
+	// Without origin's default branch, af cannot tell work from a leftover.
+	if originHead == "" {
+		return ""
+	}
+	out, err := g.runGitLocalCommand(g.repoPath, "rev-parse", "--verify", "--quiet",
+		"refs/remotes/origin/"+g.branchName+"^{commit}")
+	if err != nil {
+		return ""
+	}
+	tip := strings.TrimSpace(out)
+	_, err = g.runGitLocalCommand(g.repoPath, "merge-base", "--is-ancestor", tip, originHead)
+	var exitErr *exec.ExitError
+	if err == nil || errors.Is(err, context.DeadlineExceeded) || !errors.As(err, &exitErr) || exitErr.ExitCode() != 1 {
+		return ""
+	}
+	if g.squashMerged(originHead, tip) {
+		return ""
+	}
+	remote, err := g.runGitNetworkCommand(g.repoPath, "ls-remote", "--exit-code", "origin", "refs/heads/"+g.branchName)
+	if err != nil {
+		return ""
+	}
+	if fields := strings.Fields(remote); len(fields) == 0 || fields[0] != tip {
+		return ""
+	}
+	return tip
+}
+
+// squashMerged reports whether merging tip into originHead would leave
+// originHead's tree unchanged — the branch's changes are already there.
+func (g *GitWorktree) squashMerged(originHead, tip string) bool {
+	merged, err := g.runGitLocalCommand(g.repoPath, "merge-tree", "--write-tree", originHead, tip)
+	if err != nil {
+		return false
+	}
+	head, err := g.runGitLocalCommand(g.repoPath, "rev-parse", originHead+"^{tree}")
+	if err != nil {
+		return false
+	}
+	lines := strings.Fields(merged)
+	return len(lines) > 0 && lines[0] == strings.TrimSpace(head)
+}
+
+// ContinuedOriginBranch reports whether Setup made the session branch from an
+// existing origin/<branch> holding unmerged work (#5571 W8.7), so the create
+// can say the session continues work already on origin.
+func (g *GitWorktree) ContinuedOriginBranch() bool { return g.continuedOriginBranch }
 
 // resolveOriginHead tries to resolve the latest commit from origin's default branch.
 // It fetches from origin first, then tries origin/HEAD, origin/main, and origin/master.
@@ -409,8 +489,21 @@ func (g *GitWorktree) setupNewWorktree() error {
 	// a branch af never created.
 
 	// Try to base the new branch off origin's default branch for a fresh starting point.
-	// Fall back to HEAD if no remote is available.
-	baseCommit := g.resolveOriginHead()
+	// Fall back to HEAD if no remote is available. A branch of this name that
+	// origin already holds with unmerged work is continued instead (#5571
+	// W8.7): see originBranchToContinue.
+	originHead := g.resolveOriginHead()
+	baseCommit, diffBase := originHead, originHead
+	continued := false
+	if tip := g.originBranchToContinue(originHead); tip != "" {
+		baseCommit, diffBase, continued = tip, tip, true
+		// The diff base of a continued branch is its merge-base with origin's
+		// default branch, as setupFromExistingBranch computes for a local one,
+		// so the session's diff shows the history it continues.
+		if mb, err := g.runGitCommand(g.repoPath, "merge-base", originHead, tip); err == nil {
+			diffBase = strings.TrimSpace(mb)
+		}
+	}
 	if baseCommit == "" {
 		output, err := g.runGitCommand(g.repoPath, "rev-parse", "HEAD")
 		if err != nil {
@@ -422,9 +515,10 @@ func (g *GitWorktree) setupNewWorktree() error {
 			return fmt.Errorf("failed to get HEAD commit hash: %w", err)
 		}
 		baseCommit = strings.TrimSpace(string(output))
+		diffBase = baseCommit
 		log.InfoLog.Printf("no origin remote found, falling back to HEAD for new worktree")
 	}
-	g.baseCommitSHA = baseCommit
+	g.baseCommitSHA = diffBase
 
 	// Create the ref FIRST, as its own command. `git branch` either makes the
 	// ref or refuses — it performs no work after the ref exists that could
@@ -449,6 +543,7 @@ func (g *GitWorktree) setupNewWorktree() error {
 	// af created the branch with the command above — Cleanup() may delete it,
 	// including when the add below fails after the ref exists.
 	g.branchCreatedByUs = true
+	g.continuedOriginBranch = continued
 	// Arm the ownership fact durably BEFORE the unbounded `worktree add` opens
 	// its crash window — and roll the ref back if the arm cannot land
 	// (armCreatedBranchOwnership carries the full #8075 rationale). NO create

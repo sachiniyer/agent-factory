@@ -236,6 +236,10 @@ type sandboxProvisioner struct {
 	// lastReattach is what the last successful reattach did to the runtime:
 	// re-dialed, adopted the surviving agent, or relaunched it (#8672).
 	lastReattach InPlaceRecovery
+	// spawnGuard, while an in-place restore runs, is asked once more right
+	// before a restart spawns: an agent-server is started only while the
+	// session is still the one the restore holds (#8672).
+	spawnGuard func() error
 	// persistIdentity is the daemon-installed durable write of the row a W1.4
 	// restart fires before it spawns, before it adopts and when adoption ends.
 	// In memory only; the daemon reinstalls it per reattach attempt.
@@ -419,6 +423,9 @@ func (p *sandboxProvisioner) provision() (ProvisionResult, error) {
 		if err := w.configureGit(sshShortStepTimeout); err != nil {
 			return ProvisionResult{}, p.sandboxWriteErr(err)
 		}
+		if err := w.overlayMoveWorktree(sshProvisionStepTimeout); err != nil {
+			return ProvisionResult{}, p.sandboxWriteErr(err)
+		}
 	}
 	// After the clone (or the adoption) and before anything can run in the
 	// workspace: the repo-local credential helper and the gh shim for push
@@ -598,7 +605,8 @@ func (p *sandboxProvisioner) provision() (ProvisionResult, error) {
 		CallbackUnavailable: callbackLost,
 		// Every agent-config file the account-scope placement refused, so the
 		// session row can warn rather than appear fully provisioned (#6337).
-		AgentConfigSkipped: agentConfigSkipped,
+		AgentConfigSkipped:    agentConfigSkipped,
+		ContinuedOriginBranch: w.continuedOriginBranch,
 	}, nil
 }
 

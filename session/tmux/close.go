@@ -166,10 +166,43 @@ func (t *TmuxSession) Close() (PaneState, error) {
 	return state, err
 }
 
+// closeOwnershipRefusal is the home check a teardown makes before it reads,
+// captures or kills anything by this session's name (#8109): the name carries
+// no af home, so a same-named session of another home answers to it. nil lets
+// the close proceed — the marker proves this home, or there is none (logged, as
+// the one guess this check makes), or the read failed because the session is
+// provably gone, which leaves nothing to kill and keeps the idempotent close
+// (#967). Anything else is a refusal the caller reports as PaneStateUnknown.
+func (t *TmuxSession) closeOwnershipRefusal() error {
+	unmarked, err := homeOwnershipRefusal(t.cmdExec, ExactTarget(t.sanitizedName), t.sanitizedName)
+	if err == nil {
+		if unmarked {
+			log.InfoLog.Printf("tmux session %s carries no %s marker (a pre-marker af build or tmux < 3.2); closing it as this home's own",
+				t.sanitizedName, EnvMarkerHome)
+		}
+		return nil
+	}
+	if errors.Is(err, ErrTmuxTimeout) {
+		return err
+	}
+	exists, known, probeErr := probeSessionStrict(t.cmdExec, t.sanitizedName)
+	if known && !exists {
+		return nil
+	}
+	return errors.Join(fmt.Errorf("%w; the session was not killed", err), probeErr)
+}
+
 // close is the single tmux/process teardown implementation. waitForProcesses is
 // false for interactive teardown (the captured-tree reaper remains asynchronous)
 // and true only when a caller will mutate the worktree immediately afterward.
 func (t *TmuxSession) close(waitForProcesses bool) (PaneState, error, closeProcessOutcome) {
+	// closeAndWaitForPaneExit, the only waiting caller, has already made this
+	// check before its own pane read.
+	if !waitForProcesses {
+		if err := t.closeOwnershipRefusal(); err != nil {
+			return PaneStateUnknown, err, closeProcessOutcome{}
+		}
+	}
 	// Every af-initiated teardown of a tracked session routes here, so marking
 	// before kill-session runs is what lets the status monitor tell "af asked"
 	// from "vanished on its own" (#4472). A capture already in flight during
@@ -454,6 +487,10 @@ func (t *TmuxSession) closeAndWaitForPaneExit(trustLiveGeneration bool) (PaneSta
 	// a live pane (#703b4a70 follow-up). Clear here and re-latch below only on
 	// conclusive non-blind success.
 	t.setClosedConclusively(false)
+	if err := t.closeOwnershipRefusal(); err != nil {
+		log.WarningLog.Printf("tmux session %s: %v; refusing teardown and worktree cleanup", t.sanitizedName, err)
+		return PaneStateUnknown, false, err
+	}
 	row, pidErr := t.panePID()
 	pid := row.pid
 	var (

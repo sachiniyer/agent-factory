@@ -1,6 +1,8 @@
 package quotaobs
 
 import (
+	"cmp"
+
 	"github.com/sachiniyer/agent-factory/config"
 	"github.com/sachiniyer/agent-factory/handoff"
 	"github.com/sachiniyer/agent-factory/internal/agentaccount"
@@ -89,6 +91,7 @@ func collectAccountEvidence(result *Result) {
 	} else if state.Halted != nil {
 		mover.Halted = true
 		mover.HaltReason = state.Halted.Reason
+		mover.HaltSession = cmp.Or(state.Halted.Title, state.Halted.SessionKey)
 		mover.HaltAt = state.Halted.At
 	}
 	if rails.ReportsHeld != nil {

@@ -186,6 +186,12 @@ func SessionGenerationMarker(cmdExec cmd.Executor, sanitizedName string) (genera
 	return sessionEnvMarker(cmdExec, sanitizedName, EnvMarkerGeneration, "")
 }
 
+// GenerationMarker is SessionGenerationMarker for this session: the
+// AF_SESSION_GEN its tmux session was launched with.
+func (t *TmuxSession) GenerationMarker() (generation string, present bool, err error) {
+	return sessionEnvMarker(t.cmdExec, t.sanitizedName, EnvMarkerGeneration, "")
+}
+
 // SessionEnvVar reads a named variable from a tmux session's environment with
 // the same three-valued contract as SessionHomeMarker: (value, true, nil) when
 // tmux answered and the session carries the variable, ("", false, nil) when tmux
@@ -198,11 +204,76 @@ func SessionEnvVar(cmdExec cmd.Executor, sanitizedName, varName string) (value s
 	return sessionEnvMarker(cmdExec, sanitizedName, varName, "")
 }
 
-// sessionHomeMarker is the internal ambient form of SessionHomeMarker for
-// same-package callers (the teardown sweep) that drive their own daemon's
-// sessions and so resolve the right socket from their own environment.
-func sessionHomeMarker(cmdExec cmd.Executor, sanitizedName string) (home string, present bool, err error) {
-	return sessionEnvMarker(cmdExec, sanitizedName, EnvMarkerHome, "")
+// errSessionNotThisHomes marks a tmux session af refuses to treat as its own
+// (#8109): session names carry no af home, so two homes under one uid can hold
+// the same name, and only the AF_HOME marker tells them apart.
+var errSessionNotThisHomes = errors.New("tmux session is not proven to belong to this af home")
+
+// errOwnershipUnanswered marks the refusals that are a read that did not answer
+// rather than a verdict, so they are asked again rather than remembered.
+var errOwnershipUnanswered = errors.New("ownership could not be decided")
+
+// sessionOwnershipRefusal is the home check every probe that answers "exists"
+// and every close() makes before acting on a session by name. target is the
+// exact-name target or one incarnation's $id; sanitizedName labels messages.
+// It returns nil when the session's AF_HOME marker names this home, or when
+// the session carries no marker at all: a pre-marker build or tmux < 3.2
+// stamps none, and refusing those would strand every pre-upgrade session;
+// unmarked reports that case so close() can log the guess it acts on.
+// Everything else wraps errSessionNotThisHomes: a marker naming another home
+// is a refusal, and a marker that cannot be read or proven is unknown — never
+// ours, never dead. A read that timed out keeps ErrTmuxTimeout reachable.
+func sessionOwnershipRefusal(cmdExec cmd.Executor, target, sanitizedName string) (unmarked bool, err error) {
+	home, present, err := sessionEnvMarkerAt(cmdExec, target, sanitizedName, EnvMarkerHome, "")
+	if err != nil {
+		return false, fmt.Errorf("%w: %w: cannot read tmux session %s's %s marker: %w",
+			errSessionNotThisHomes, errOwnershipUnanswered, sanitizedName, EnvMarkerHome, err)
+	}
+	if !present {
+		return true, nil
+	}
+	ownHome, err := afHomeDir()
+	if err != nil {
+		return false, fmt.Errorf("%w: %w: cannot resolve this af home to compare with tmux session %s's marker %q: %w",
+			errSessionNotThisHomes, errOwnershipUnanswered, sanitizedName, home, err)
+	}
+	switch match := classifyHomeDir(home, ownHome); {
+	case match == homeSame:
+		return false, nil
+	case match == homeForeign:
+		return false, fmt.Errorf("%w: tmux session %s belongs to af home %s, not this one (%s); af leaves it alone",
+			errSessionNotThisHomes, sanitizedName, home, ownHome)
+	case !filepath.IsAbs(home) || !filepath.IsAbs(ownHome):
+		// classifyHomeDir explains why a relative path proves nothing (#7433);
+		// that never changes, so it is a verdict.
+		return false, fmt.Errorf("%w: tmux session %s's home marker %q cannot be proven to name this af home (%s), so af leaves it alone; "+
+			"if AGENT_FACTORY_HOME is a relative path, set it to an absolute one",
+			errSessionNotThisHomes, sanitizedName, home, ownHome)
+	default:
+		// Two absolute paths that would not stat: a filesystem that may
+		// recover, so the comparison is asked again rather than remembered.
+		return false, fmt.Errorf("%w: %w: tmux session %s's home marker %q and this af home (%s) cannot both be examined, so af leaves it alone",
+			errSessionNotThisHomes, errOwnershipUnanswered, sanitizedName, home, ownHome)
+	}
+}
+
+// homeOwnershipRefusal is the seam callers use; see SetUnmarkedExecutorsForTest.
+var homeOwnershipRefusal = sessionOwnershipRefusal
+
+// SetUnmarkedExecutorsForTest makes the #8109 home check treat every session
+// reached through an executor isScripted accepts as unmarked (kept as ours),
+// without asking it. Test packages pass their mock-executor type: a mock scripts
+// no session environment, so it models an unmarked session, while a real
+// executor keeps the real check. The returned restore function must be called.
+func SetUnmarkedExecutorsForTest(isScripted func(cmd.Executor) bool) func() {
+	previous := homeOwnershipRefusal
+	homeOwnershipRefusal = func(cmdExec cmd.Executor, target, sanitizedName string) (bool, error) {
+		if isScripted(cmdExec) {
+			return true, nil
+		}
+		return sessionOwnershipRefusal(cmdExec, target, sanitizedName)
+	}
+	return func() { homeOwnershipRefusal = previous }
 }
 
 // sessionEnvMarker binds the query, response parser, and absence classifier to

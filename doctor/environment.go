@@ -398,7 +398,7 @@ func checkAgentBinariesImpl(ctx *scanContext, cfg *config.Config, report *Report
 	//
 	// Anchor relative program_overrides to the session's launch directory (the
 	// repo the doctor is inside), mirroring the daemon-side #5779 fix that
-	// passes repo.WorkspacePath() to preflight.LocalSessionPrereqsAt. The doctor
+	// passes repo.WorkspacePath() to preflight.LocalSessionPrereqsConfirmed. The doctor
 	// used the cwd-fallback CheckCommand instead, so a relative override flipped
 	// between PASS and FAIL purely on where `af doctor` was invoked. Outside any
 	// repo the launch directory cannot be determined, so today's CheckCommand

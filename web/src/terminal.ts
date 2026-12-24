@@ -36,7 +36,9 @@
 // 'unsafe-inline'` to permit them while keeping every FETCH same-origin — see
 // daemon/webserve.go.)
 
+import { isUserInput } from "./user-input.js";
 import { TerminalKeybar } from "./terminal-keybar.js";
+import { voiceInput, type VoiceTarget } from "./voice-input.js";
 import { FitAddon } from "@xterm/addon-fit";
 import { type IMarker, type ITheme, Terminal } from "@xterm/xterm";
 import "@xterm/xterm/css/xterm.css";
@@ -79,6 +81,7 @@ import {
   subscribeTerminalFontSizes,
   terminalFontSizeFor,
 } from "./terminal-font.js";
+import { phoneMedia } from "./phone.js";
 
 // ── #6964 stray-writer trace (opt-in diagnostics) ─────────────────────────────
 // The shared PTY is last-resize-wins, so ONE stray OpResize — from any client's
@@ -183,8 +186,8 @@ const TOUCH_PRESS_MAX_ROWS = 32;
 // The default cell pitch halves at the phone breakpoint (#5492): 13px gives a
 // ~390px viewport only ~50 columns, so agent TUIs wrap or truncate; at phone
 // pixel densities 6.5px stays legible. The breakpoint is the ONE the mobile
-// layout already uses — (max-width: 768px), the same media query ui.ts,
-// terminal-keybar.ts, and appbarControls() hold — so the terminal crosses
+// layout already uses — phone.ts's PHONE_MEDIA_QUERY, which ui.ts,
+// terminal-keybar.ts, and appbarControls() hold too — so the terminal crosses
 // with the rest of the shell rather than on a width of its own.
 //
 // Since #5500 those defaults are only the fallback: the persisted
@@ -293,6 +296,30 @@ export class AttachTerminal {
   private readonly term: Terminal;
   private readonly fit: FitAddon;
   private readonly keybar: TerminalKeybar;
+  /** Voice input (#8736) types into this terminal through the Paste key's path. */
+  /** The last input was dictation (#8736): set after its paste, whose onData
+   *  fires synchronously, and cleared by any later input. */
+  private dictated = false;
+  /** Counts the user's own input to the terminal (#8797, isUserInput): voice
+   *  input freezes the words it is still correcting when this moves. */
+  private inputSeq = 0;
+  /** The user's last input ended a line: voice's next words get no leading space. */
+  private lineStart = false;
+  private userInputSent(data: string): void {
+    this.dictated = false;
+    this.inputSeq += 1;
+    this.lineStart = /[\r\n]$/.test(data);
+  }
+  readonly voiceTarget: VoiceTarget = {
+    paste: (text) => { this.keybar.sendPaste(text, true); this.dictated = true; },
+    erase: (count) => { this.keybar.sendErase(count); this.dictated = true; },
+    mark: () => this.inputSeq,
+    lineStart: () => this.lineStart,
+    continues: () => this.dictated,
+    notice: (message) => this.flashNotice(message),
+    focus: () => this.focus(),
+    sheet: (copy) => this.keybar.openDictationSheet(copy),
+  };
   private readonly enc = new TextEncoder();
   // Type-ahead: what was typed while the socket was down, replayed on open
   // (#2811). Held here rather than dropped in send().
@@ -307,7 +334,7 @@ export class AttachTerminal {
   // The app's one phone breakpoint — ui.ts, terminal-keybar.ts, and
   // appbarControls() hold the same query. It picks the halved default pitch
   // (#5492) at construction, and its "change" listener re-fits across it.
-  private readonly phone = window.matchMedia("(max-width: 768px)");
+  private readonly phone = phoneMedia();
 
   private ws: WebSocket | null = null;
   private stopped = false;
@@ -505,7 +532,7 @@ export class AttachTerminal {
     }
   };
   // A crossing of the phone boundary re-picks the default pitch (#5492) —
-  // rotation past 768px, or a desktop window dragged narrow and back.
+  // a phone rotated, or a desktop window dragged narrow and back.
   private readonly onPhoneChange = (): void => {
     this.diag("sig-phone");
     // A media-query change cannot evaluate without layout — the page is awake,
@@ -895,10 +922,17 @@ export class AttachTerminal {
     // (regular chars and key escape sequences alike); UTF-8 encode it so a typed
     // multibyte char reaches the PTY as the same bytes a real terminal would send.
     this.term.onKey(({ domEvent }) => this.keybar.markUserInput(domEvent));
-    this.term.onData((data) => this.sendInput(this.keybar.transform(data)));
+    this.term.onData((data) => {
+      const source = this.keybar.inputSource();
+      if (source !== "voice" && isUserInput(data, source !== undefined)) this.userInputSent(data);
+      this.sendInput(this.keybar.transform(data));
+    });
     // Mouse reports in xterm's DEFAULT encoding (wheel/click without SGR 1006)
     // leave on the binary channel — a byte string, one char per byte.
-    this.term.onBinary((data) => this.sendBinary(data));
+    this.term.onBinary((data) => {
+      if (isUserInput(data, false)) this.userInputSent(data);
+      this.sendBinary(data);
+    });
     // An app can leave the alternate screen mid-coast — possibly ANSWERING our
     // own wheel reports: the ?1049l parses inside a write() frame whenever it
     // does, and the momentum must die with the buffer it was emitted on rather
@@ -1000,6 +1034,7 @@ export class AttachTerminal {
    *  disconnects the observer, and disposes xterm (freeing its DOM/renderer). */
   dispose(): void {
     this.stopped = true;
+    voiceInput().release(this.voiceTarget);
     this.keybar.dispose();
     // Hand the lease back before this pane stops existing (#3024).
     this.releaseMidLine();
@@ -1660,6 +1695,7 @@ export class AttachTerminal {
       this.term.write(`\r\n\x1b[38;5;244m[agent exited (code ${code})]\x1b[0m\r\n`);
       this.cb.onStatus("exited");
       this.stopped = true; // a dead PTY won't come back on this session; stop retrying
+      voiceInput().release(this.voiceTarget);
       this.closeSocket();
     }
   }
@@ -1669,6 +1705,8 @@ export class AttachTerminal {
       return;
     }
     this.ws = null;
+    // Dictation is for a live session: a lost connection stops it.
+    voiceInput().release(this.voiceTarget);
     const delay = Math.min(BACKOFF_BASE_MS * 2 ** this.retry, BACKOFF_MAX_MS);
     this.cb.onStatus("reconnecting", Date.now() + delay);
     this.retry += 1;

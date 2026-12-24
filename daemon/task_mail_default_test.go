@@ -182,3 +182,41 @@ func TestExplicitTaskMailToAMissingOffBoxTargetCreatesNothing(t *testing.T) {
 	assert.False(t, tracked, "no session was created")
 	assert.Empty(t, f.mailTo(t, f.repoA, "new-lane"))
 }
+
+// TestTaskMailDefault_RemoteDefaultBackendStillMailsAHostlessTask: on a
+// machine whose default_backend is remote, a task with no --host still
+// creates its missing target locally — task creates never follow
+// default_backend (#8698) — so its runs are still mailed, and an explicit mail
+// choice is not refused as "created off this machine". A --host still is.
+func TestTaskMailDefault_RemoteDefaultBackendStillMailsAHostlessTask(t *testing.T) {
+	useRealDeliveryDefault(t)
+	f := newMailFixture(t)
+	_, err := config.SetGlobalConfigValue("sandbox.ssh", "ssh sandbox-host")
+	require.NoError(t, err)
+	_, err = config.SetGlobalConfigValue("default_backend", "sandbox")
+	require.NoError(t, err)
+	kind, err := createBackendKind(CreateSessionRequest{RepoPath: f.repoPath}, f.repoPath)
+	require.NoError(t, err)
+	require.Equal(t, "sandbox", string(kind), "the machine's own creates do go remote")
+
+	r := f.mailReq("new-lane", "p")
+	r.Deliver, r.Program = "", "claude"
+	assert.False(t, taskCreateLandsOffBox(r, f.repoPath), "a host-less task's create stays on this machine")
+	assert.Equal(t, task.DeliverMail, f.mgr.resolveTaskDelivery(f.repoA, f.repoPath, r, false),
+		"the default still mails a host-less task's missing target")
+	assert.Equal(t, task.DeliverMail, f.mgr.resolveTaskDelivery(f.repoA, f.repoPath, f.mailReq("me", "p"), true))
+	def := f.mailReq("me", "p")
+	def.Deliver = ""
+	assert.Equal(t, task.DeliverMail, f.mgr.resolveTaskDelivery(f.repoA, f.repoPath, def, true),
+		"an existing local target is mailed whatever default_backend says")
+
+	// The whole run for the existing target: stored as mail, nothing typed.
+	status, _, _, _, err := f.mgr.deliverPromptWithOutcome(def)
+	require.NoError(t, err)
+	assert.Equal(t, TaskStatusMailed, status)
+	require.Len(t, f.mailTo(t, f.repoA, "me"), 1)
+
+	r.Host = "build-box"
+	assert.True(t, taskCreateLandsOffBox(r, f.repoPath), "a --host create is off this machine")
+	assert.Equal(t, task.DeliverPrompt, f.mgr.resolveTaskDelivery(f.repoA, f.repoPath, r, false))
+}

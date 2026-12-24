@@ -269,11 +269,20 @@ func checkpointAfterDrain(m *Manager, joined bool) {
 	// not race a test restoring it.
 	save := finalSave
 	var err error
+	// When the save began and the step it was in name where a stop spent its
+	// time when the save is abandoned: the drain before it, or a step of the
+	// save itself (#6976).
+	began := time.Since(m.lifecycle.stopClock().began())
 	if !joinWithin(max(time.Until(saveDeadline(m)), drainStepFloor), func() { err = save(m) }) {
 		m.lifecycle.stopClock().abandon("the final save")
-		log.WarningLog.Printf("shutdown: the final save did not finish by %s after the stop began; abandoning it, so the "+
-			"teardown still starts on time. Each repo's instances.json is its old or its new version, never torn (#7439)",
-			saveBy().Round(time.Millisecond))
+		phase := m.savePhaseNow()
+		if phase == "" {
+			phase = "an unnamed step"
+		}
+		log.WarningLog.Printf("shutdown: the final save did not finish by %s after the stop began; abandoning it while %s "+
+			"(the save began %s after the stop began), so the teardown still starts on time. "+
+			"Each repo's instances.json is its old or its new version, never torn (#7439)",
+			saveBy().Round(time.Millisecond), phase, began.Round(time.Millisecond))
 		return
 	}
 	if err != nil {

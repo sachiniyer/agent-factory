@@ -216,6 +216,11 @@ func applyGlobalUnset(locked lockedTarget, prettyPath, canonicalKey string, alia
 	// the file's actual bytes, which is what a later load reads.
 	current := stripUTF8BOM(raw)
 	updated, groupedRemoved := deleteTOMLScalar(string(current), alias.section, alias.leaf)
+	for _, former := range alias.former {
+		var removed bool
+		updated, removed = deleteTOMLScalar(updated, alias.section, former)
+		groupedRemoved = groupedRemoved || removed
+	}
 	updated, legacyRemoved := deleteTOMLScalar(updated, "", alias.legacy)
 	if !groupedRemoved && !legacyRemoved {
 		// "Nothing to remove" is a claim about a file, so it has to be a claim

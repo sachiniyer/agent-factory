@@ -40,8 +40,17 @@ type WorkspaceFacts struct {
 	ExtraBranches int `json:"extra_branches"`
 	// Stashes counts stash entries.
 	Stashes int `json:"stashes"`
+	// Ignored lists the ignored, untracked paths a move would lose, a wholly
+	// ignored directory as one entry ending in "/" (#8656). Measured only when
+	// the request asks (WorkspaceFactsRequest.IncludeIgnored).
+	Ignored []string `json:"ignored,omitempty"`
+	// Beyond is what the repository holds outside the session's checkout,
+	// measured with the ignored list (#8656). nil when not measured, by
+	// request or by an agent-server that predates it: never "nothing there".
+	Beyond *MoveBackBeyond `json:"beyond,omitempty"`
 	// Unverified names each measurement that could not be taken ("dirty_files",
-	// "unpushed_commits", "extra_branches", "stashes"). Empty when all succeeded.
+	// "unpushed_commits", "extra_branches", "stashes", "ignored"). Empty when all
+	// succeeded.
 	Unverified []string `json:"unverified,omitempty"`
 }
 
@@ -173,7 +182,9 @@ func (m *repoMeasure) measure() {
 type linkedWorktree struct {
 	path   string
 	branch string // short name, "" when detached
+	head   string // the commit it has checked out, "" when unborn
 	gone   bool   // listed but its directory is missing (prunable)
+	locked bool   // git worktree lock
 }
 
 // worktrees lists every worktree of the repository from `git worktree list
@@ -439,8 +450,11 @@ func parseWorktreeList(out, sep string) ([]linkedWorktree, bool) {
 			trees[len(trees)-1].branch = strings.TrimPrefix(strings.TrimPrefix(field, "branch "), "refs/heads/")
 		case strings.HasPrefix(field, "prunable"):
 			trees[len(trees)-1].gone = true
-		case strings.HasPrefix(field, "HEAD "), field == "detached", field == "bare",
-			strings.HasPrefix(field, "locked"):
+		case strings.HasPrefix(field, "locked"):
+			trees[len(trees)-1].locked = true
+		case strings.HasPrefix(field, "HEAD "):
+			trees[len(trees)-1].head = strings.TrimPrefix(field, "HEAD ")
+		case field == "detached", field == "bare":
 		default:
 			if sep == "\n" {
 				return nil, false // a path continued onto another line

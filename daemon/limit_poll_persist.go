@@ -54,8 +54,14 @@ func (m *Manager) persistPollChangeWithIdleEvidence(
 	// tombstone — a fact no axis above sees, and one a restart must not lose
 	// or the scheduler settles a wall it never answered (#6972, Codex).
 	wallChanged := instance.LimitWallUnpersisted()
-	durableChanged := livenessChanged || resetChanged || evidenceChanged || settlementCheckpoint || conversationNeedsWrite(instance) || obsChanged || wallChanged
-	publishChanged := durableChanged || projectionChanged
+	// A liveness change is durable too, unless it is a plain running↔ready
+	// flip statusOnlyFlip admits: that is decided under the locks below,
+	// against the re-read projection (#6976).
+	// A flip can also advance or clear the attention request, which is
+	// durable and not re-derived after a restart.
+	attentionChanged := instance.AttentionUnpersisted()
+	otherDurable := resetChanged || evidenceChanged || settlementCheckpoint || conversationNeedsWrite(instance) || obsChanged || wallChanged || attentionChanged
+	publishChanged := livenessChanged || otherDurable || projectionChanged
 	if !publishChanged {
 		return
 	}
@@ -100,6 +106,7 @@ func (m *Manager) persistPollChangeWithIdleEvidence(
 		repoStartLock.Unlock()
 		return
 	}
+	durableChanged := otherDurable || (livenessChanged && !statusOnlyFlip(before, data))
 	var err error
 	if durableChanged {
 		err = persistInstanceData(repoID, data)
@@ -108,6 +115,7 @@ func (m *Manager) persistPollChangeWithIdleEvidence(
 		if err == nil {
 			instance.MarkAccountLimitObservationsPersisted(data.AccountLimitObservations)
 			instance.MarkLimitWallPersisted(data.LastLimitWall)
+			instance.MarkAttentionPersisted(data.Attention)
 		}
 	} else {
 		rowLock.Unlock()

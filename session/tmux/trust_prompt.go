@@ -29,11 +29,24 @@ func (t *TmuxSession) CheckAndHandleTrustPrompt() (held bool) {
 	if err != nil {
 		return true
 	}
+	return t.handleTrustPromptLocked(content)
+}
+
+// handleTrustPromptLocked is CheckAndHandleTrustPrompt's decision on a pane
+// already captured under inputMu, which the caller holds: the status poll
+// hands it the capture it observes the pane with, so one tick reads one screen
+// (#6976).
+func (t *TmuxSession) handleTrustPromptLocked(content string) (held bool) {
 	// Once the decision below is made, time the hold it left behind (#7635).
 	// The recorder runs after every return, changes none of them, and sends
 	// no key: a dialog held on an unchanged pane past the settle time becomes
 	// a notice the daemon can show.
-	defer func(keysBefore uint64) { t.recordDialogHold(content, keysBefore, held) }(t.dialogKeysSent())
+	//
+	// liveMenu is set by the one clause that holds a working agent's own menu
+	// or question (#8808), so the recorder names that hold by the clause that
+	// made it rather than by reading the screen again.
+	liveMenu := false
+	defer func(keysBefore uint64) { t.recordDialogHold(content, keysBefore, held, liveMenu) }(t.dialogKeysSent())
 
 	// Key off the agent actually running in the pane, token-matched — a loose
 	// substring check would route e.g. /opt/claude-wrapper/run through the
@@ -46,6 +59,10 @@ func (t *TmuxSession) CheckAndHandleTrustPrompt() (held bool) {
 		// the empty composer of its kind, so its draft rows are never a
 		// dialog's (claudeScreenOf, #7464).
 		screen := claudeScreenOf(content)
+		if t.claudeTrust.launching && claudeComposerIsLast(screen) {
+			// The agent reached its input box: the launch is over.
+			t.claudeTrust.launching = false
+		}
 		// First-run screens hold before every answerable dialog: a fresh config
 		// dir's theme/login/security screens and the bypass-permissions
 		// acceptance are all screens af never answers — "No, exit" is the
@@ -221,6 +238,36 @@ func (t *TmuxSession) CheckAndHandleTrustPrompt() (held bool) {
 		// them — keeps that clause's own kind and refusal (#7876 review, R2).
 		// Held silently, as painting, the way the begun-footer read is.
 		if tail == claudeMCPServersTailSubmit {
+			return true
+		}
+		// Any other dialog with a picker footer under a ❯ option block: a
+		// rewording no reader above knows (#8801), or, once the launch is
+		// over, the agent's own question, a permission prompt, /model,
+		// /config or another menu (#8808). Either way it holds and sends no
+		// key, so no send types into it and no Enter picks its highlighted
+		// row. Asked last of all: it only turns a clear pane into a hold.
+		//
+		// While af launches the agent it is a launch dialog af cannot read,
+		// refused once in the log and, settled, raised as a notice. After the
+		// input box has been seen, or on a pane af did not launch, it is the
+		// menu the user or the agent opened: held under DialogHoldClaudeMenu,
+		// which logs nothing and raises no notice, so a menu the user opened
+		// never marks the session as needing them. Each check reads a fresh
+		// capture, so the hold ends with the menu.
+		if t.claudeTrust.launching {
+			if title, held := claudeUnknownDialogOf(screen); held {
+				t.refuseClaudeUnknownDialog(title)
+				return true
+			}
+		} else if claudeLiveMenuOf(screen) {
+			liveMenu = true
+			return true
+		}
+		// The folder-trust dialog on a pane too small for more than its
+		// footer's end and the "Trusting:" row under it, which only 2.1.353
+		// and later paint there. Read from the pane as painted, before that
+		// row is set aside for the footer readers.
+		if claudeTrustingUnderFooterEnd(visibleTextOf(content)) {
 			return true
 		}
 		// A pane with no dialog on it retires the refusal notice, so a later

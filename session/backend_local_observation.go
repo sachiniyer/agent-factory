@@ -1,5 +1,7 @@
 package session
 
+import "github.com/sachiniyer/agent-factory/session/tmux"
+
 // HasUpdatedWithBaseline preserves the local tmux monitor's reattach-baseline
 // signal for AgentServer.Snapshot. Backend.HasUpdated remains the compatibility
 // projection for callers that only need changed/prompt/content.
@@ -31,7 +33,20 @@ func (b *LocalBackend) HasUpdatedObserved(i *Instance) (updated bool, hasPrompt 
 	if !s || ts == nil {
 		return false, false, "", false, false, false
 	}
-	return ts.HasUpdatedObserved(i.teardownExpected)
+	// The trust gate rides this capture under the same agent gate
+	// CheckAndHandleTrustPrompt applies (#6976).
+	return ts.HasUpdatedObserved(i.teardownExpected, tmux.ProgramNeedsTrustDismissal(i.ResolvedAgent()))
+}
+
+func (b *LocalBackend) trustInObservation() {}
+
+// CaptureProvedLive reports whether HasUpdatedObserved's capture proved the
+// session live (#6976).
+func (b *LocalBackend) CaptureProvedLive(i *Instance) bool {
+	i.mu.RLock()
+	ts := i.tmuxLocked()
+	i.mu.RUnlock()
+	return ts != nil && ts.CaptureProvedLive()
 }
 
 // resetAgentBrokerCaptures is the single post-replacement hook for every local

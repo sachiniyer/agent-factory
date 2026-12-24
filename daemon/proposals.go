@@ -52,7 +52,7 @@ func (h proposalHost) Session(id string) (proposal.Session, error) {
 	out.OffBox = instance.Capabilities().Workspace != session.WorkspaceLocalWorktree
 	switch instance.GetLiveness() {
 	case session.LiveReady:
-		out.Ready = true
+		out.Ready = proposalBriefReady(instance)
 	case session.LiveLost, session.LiveDead, session.LiveArchived:
 		out.NoAgent = true
 	}
@@ -289,7 +289,7 @@ func (s *controlServer) PullProposalChanges(req PullProposalChangesRequest, resp
 	if err := s.requireStateMutationAdmission(); err != nil {
 		return err
 	}
-	out, err := s.manager.proposalService().Changes(req.SessionID)
+	out, err := s.manager.proposalService().ChangesOf(req.SessionID, req.Slug)
 	if err != nil {
 		return err
 	}
@@ -301,7 +301,15 @@ func (s *controlServer) CheckpointProposal(req CheckpointProposalRequest, resp *
 	if err := s.requireStateMutationAdmission(); err != nil {
 		return err
 	}
-	out, err := s.manager.proposalService().Checkpoint(req.SessionID)
+	svc := s.manager.proposalService()
+	var out *proposal.Checkpoint
+	var err error
+	if req.WorkingCopy {
+		// A working copy's checkpoint (#8654): the docs it sends, merged.
+		out, err = svc.CheckpointUpload(req.SessionID, req.Slug, req.Docs)
+	} else {
+		out, err = svc.Checkpoint(req.SessionID)
+	}
 	if err != nil {
 		return err
 	}
@@ -348,9 +356,25 @@ func (m *Manager) deliverOwedProposalBriefs() {
 		targets = append(targets, proposal.BriefTarget{
 			RepoID:    e.repoID,
 			SessionID: e.instance.ID,
-			Ready:     e.instance.GetLiveness() == session.LiveReady,
+			Ready:     proposalBriefReady(e.instance),
 			Attached:  m.isPollPaused(e.repoID, e.instance.Title, e.instance.ID),
 		})
 	}
 	m.proposalService().BriefTick(targets)
+}
+
+// proposalBriefReady reports whether a brief may be pasted now. Liveness alone
+// is not enough: a row mid-operation (creating, restoring, replacing) can carry
+// a stale Ready, and a brief sent into it comes back unconfirmed and is never
+// resent (#8317). Nor is a Ready the row was loaded with: until the poll has
+// captured the pane in this daemon, that is the stored status, which can be a
+// flip old (#6976), so the latest probe must have captured. A sandbox paused
+// for idleness is the exception: the poll never probes a paused row, so it
+// would wait forever, and its Ready is proven by the pause itself, which
+// happens only on a provable awaiting-input frame. The send resumes it
+// (ensureRemoteAwake) before any byte crosses, and the paste checks the
+// composer like any other.
+func proposalBriefReady(instance *session.Instance) bool {
+	return instance.GetLiveness() == session.LiveReady && instance.GetInFlightOp() == session.OpNone &&
+		(instance.PaneCaptured() || instance.IsPaused())
 }

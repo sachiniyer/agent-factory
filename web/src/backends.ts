@@ -43,6 +43,14 @@ export interface BackendOption {
   /** Advisory beside a selectable backend whose host verdict is stale or not
    *  yet probed — never a block (a create re-checks the host live). */
   note?: string;
+  /** A local session of this project can be moved to this backend (#8656). */
+  move_target?: boolean;
+}
+
+/** The backend a local session of this project can move to, from the catalog —
+ *  the first available option the daemon marks as a move target — or null. */
+export function moveTargetOption(backends: BackendOption[]): BackendOption | null {
+  return backends.find((b) => b.move_target === true && b.status === "available") ?? null;
 }
 
 /** One host of the operator's global list as the daemon reports it
@@ -68,6 +76,12 @@ export interface BackendCatalog {
   default_status: BackendAvailability;
   /** Why the default is not usable, naming the offending value and its file. */
   default_reason?: string;
+  /** Why `default` is the default (#5571 W10.6): "built-in default", "this
+   *  repo's `backend` key", or "default_backend (global config)" / "(personal
+   *  project config)". Absent from an older daemon. */
+  default_source?: string;
+  /** Set when the repo's `backend` overrides a default_backend the user set. */
+  default_note?: string;
   /** Every host in the operator's global list, with whether a create picking it
    *  would work right now. Absent when none are configured. */
   hosts?: HostOption[];
@@ -91,6 +105,9 @@ export function hostFromChoiceValue(value: string): string {
  *  by leaving `--backend` off. Any non-empty sentinel here would eventually be
  *  sent as a literal backend name. */
 export const REPO_DEFAULT = "";
+
+/** default_source when nothing chose the default (session.BuiltinBackendSource). */
+const BUILTIN_DEFAULT_SOURCE = "built-in default";
 
 /** A backend choice, ready to render as an <option>. */
 export interface BackendChoice {
@@ -141,6 +158,8 @@ export function backendChoices(catalog: BackendCatalog | null): BackendChoice[] 
     return parts.join(" · ");
   };
 
+  // Only a source something chose is named: the built-in local keeps the
+  // plain label, so the dialog does not say "default" twice (#5571 W10.6).
   const resolvedDefault = catalog.backends.find((opt) => opt.name === catalog.default);
   const choices: BackendChoice[] = [
     {
@@ -150,13 +169,17 @@ export function backendChoices(catalog: BackendCatalog | null): BackendChoice[] 
       // one. The reason says what is wrong with the key.
       label: catalog.default === ""
         ? "Repo default"
-        : `Repo default (${resolvedDefault?.label ?? catalog.default})`,
+        : catalog.default_source && catalog.default_source !== BUILTIN_DEFAULT_SOURCE
+          ? `Default (${resolvedDefault?.label ?? catalog.default} · ${catalog.default_source})`
+          : `Repo default (${resolvedDefault?.label ?? catalog.default})`,
       // Taken from the daemon, not inferred here. A repo whose declared default is
       // broken resolves to that broken backend and FAILS — it does not quietly run
       // local — so the default is not automatically a safe harbour.
       status: catalog.default_status,
+      // A repo `backend` that overrode the user's default_backend is said here,
+      // before the create, so nobody learns afterwards where the session ran.
       reason: catalog.default_status === "available"
-        ? callbackAdvisory(resolvedDefault)
+        ? [catalog.default_note ?? "", callbackAdvisory(resolvedDefault)].filter((p) => p !== "").join(" · ")
         : (catalog.default_reason ?? ""),
     },
   ];

@@ -328,3 +328,38 @@ func TestAskList_FromSessionAgainstAnOlderDaemon(t *testing.T) {
 	require.Len(t, got, 1)
 	assert.Equal(t, "q-mine", got[0].ID)
 }
+
+// A daemon older than --limit and --newest ignores both and returns every
+// match oldest first, with no total. The CLI applies them itself, so the
+// command prints what it asked for; a current daemon's answer passes through.
+func TestAskList_LimitAndNewestAgainstAnOlderDaemon(t *testing.T) {
+	setupRepoForCmd(t)
+	t.Setenv("TMUX", "")
+	resetAskFlags(t)
+	prevLimit, prevNewest := askListLimitFlag, askListNewestFlag
+	askListLimitFlag, askListNewestFlag = 2, true
+	t.Cleanup(func() { askListLimitFlag, askListNewestFlag = prevLimit, prevNewest })
+
+	resp := daemon.ListQuestionsResponse{Questions: []daemon.QuestionView{{ID: "q1"}, {ID: "q2"}, {ID: "q3"}}}
+	stubMailRoute(t, func(_ string, _, out any) error {
+		r := resp
+		r.Questions = slices.Clone(resp.Questions)
+		*out.(*daemon.ListQuestionsResponse) = r
+		return nil
+	})
+	ids := func() []string {
+		out, err := runCmdCaptureStdout(t, askListCmd, nil)
+		require.NoError(t, err)
+		var got []daemon.QuestionView
+		require.NoError(t, json.Unmarshal(out, &got))
+		var ids []string
+		for _, q := range got {
+			ids = append(ids, q.ID)
+		}
+		return ids
+	}
+	assert.Equal(t, []string{"q3", "q2"}, ids(), "an older daemon's list is cut and ordered by the CLI")
+
+	resp = daemon.ListQuestionsResponse{Questions: []daemon.QuestionView{{ID: "q9"}, {ID: "q8"}}, Total: 5}
+	assert.Equal(t, []string{"q9", "q8"}, ids(), "a current daemon's bounded list passes through")
+}

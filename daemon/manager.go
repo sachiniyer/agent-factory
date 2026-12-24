@@ -26,6 +26,9 @@ type Manager struct {
 	// which persists to instances.json, so a stop joins it by its deadline or
 	// exits holding the home (#7440). Zero-value safe.
 	reattachRuns joinedRuns
+	// moves tracks backend moves (#8656): which run in this process, and the
+	// retry state of the ones recovery is settling. Zero-value safe.
+	moves moveTracker
 	// cfg is the FROZEN startup config. It is read only by the keys that
 	// deliberately do NOT hot-reload: branch_prefix (the title-reservation
 	// helpers). The network listener keys used
@@ -129,8 +132,11 @@ type Manager struct {
 	editorLabels *editorLabelIndex
 
 	// editorPorts serves per-session editor origins to remote viewers from the
-	// network.editor_origin_ports pool (W5.2); see editor_port_origin.go.
+	// network.tab_origin_ports pool (W5.2); see editor_port_origin.go.
 	editorPorts *editorPortOrigins
+	// webTabBlocked rate-limits webtab.blocked events per tab (#8816); see
+	// webtab_blocked.go.
+	webTabBlocked webTabBlockedLimiter
 
 	// limitDetector is the resolved usage-limit matcher set (#1146), built from
 	// cfg.LimitPatterns (it compiles the override regexes) and reused across poll
@@ -272,7 +278,10 @@ type Manager struct {
 	// reservedArchiveDestinations holds active archive moves by (repoID, path).
 	// The owning instance identifies both the refusal and the release authority.
 	reservedArchiveDestinations map[string]*session.Instance
-	worktreeMissingUndurable    map[string]struct{} // owed flag writes (#5102); guarded by mu — see worktree_missing_poll.go
+	worktreeMissingUndurable    map[string]bool // owed flag writes (#5102), true once announced; guarded by mu — see worktree_missing_poll.go
+	// worktreeMissingWriteBackoff holds, per repo, when a worktree-missing pass
+	// may next try a write that failed for the whole file (#6976); guarded by mu.
+	worktreeMissingWriteBackoff map[string]time.Time
 	// reservedRemoteNames holds in-flight remote-hook slug reservations, keyed by
 	// the BARE slug — deliberately global, unlike every other name a session owns.
 	//
@@ -341,6 +350,11 @@ type Manager struct {
 	// second concurrent teardown, duplicate operations are rejected, and project
 	// deletion can see a restore claim before the row changes lifecycle state.
 	killsInFlight map[string]struct{}
+	// archiveCleanupClaims marks the killsInFlight entries an archive cleanup
+	// command holds (#6316): lifecycle operations refuse with a message naming
+	// it, while prune of that session is admitted under it. Guarded by m.mu and
+	// never persisted.
+	archiveCleanupClaims map[string]*archiveCleanupClaim
 	// dispatchIdleSince times each OPEN dispatch's current idle streak, keyed
 	// by dispatch id — the in-memory half of the "idle without done" notice
 	// clock (#8235 PR 4). Deliberately in-memory: a restart re-arms the 20m
@@ -354,6 +368,13 @@ type Manager struct {
 	// pump already spent a sandbox wake on, so a failing resume is not
 	// retried every poll. In-memory by design; guarded by m.mu.
 	mailPumpWoke map[string]string
+	// mailPumpHeld is, per session with task mail waiting on a nudge, why
+	// the nudge is held and since when — so the reason is logged once and
+	// named in the needs-you text (#8821). In-memory; guarded by m.mu.
+	mailPumpHeld map[string]*taskMailHold
+	// savePhase names the step the final save is in (manager_storage.go), for
+	// the line logged if the save is abandoned at its deadline (#6976).
+	savePhase atomic.Pointer[string]
 	// mailFlagDisplaced records, by stable session id, that an af ask
 	// question replaced a LIVE task-mail needs-you request — the only case
 	// settleAskAttention may hand that request back. A request the user had
@@ -581,10 +602,13 @@ type Manager struct {
 	// that began before a newer config apply cannot win the store with a
 	// stale answer — whoever computes under the lock sees the newest config.
 	handoffDiscoverMu sync.Mutex
-	// handoffMoveMu is the one-move-at-a-time rail (design R14): the live
-	// mover (slice 6) must hold it for the WHOLE move — swap, verification,
-	// recovery — and the tick must only ever TryLock, never Lock, so a busy
-	// mover skips the tick instead of queueing behind a minutes-long move.
+	// handoffMoveMu is the one-move-at-a-time rail (design R14). The tick
+	// takes it with TryLock and holds it for the WHOLE move — swap,
+	// verification, recovery — so a busy mover skips the next tick instead of
+	// queueing behind a minutes-long move. TryLock only, from inside the tick:
+	// code the tick reaches already runs under its hold and must never Lock
+	// it (sync.Mutex is not re-entrant, so that deadlocks the tick), and no
+	// other caller may Lock it either.
 	handoffMoveMu sync.Mutex
 	// sendReverifyRearmOnce runs the boot re-arm once on the first sweep: the
 	// watches are memory-only while their verdict rows are durable (#6590).
@@ -596,6 +620,8 @@ type Manager struct {
 	// mutate through this one Manager, so a single hub captures every change.
 	// Immutable after construction; the hub is internally synchronized.
 	events *eventsHub
+	// webNotify announces new requests to devices that opted in (#8796).
+	webNotify *webNotifier
 
 	// vscode owns the daemon-spawned VS Code editors behind TabKindVSCode tabs, one
 	// code-server per session (vscode_server.go): kill/archive/close-tab stop it and

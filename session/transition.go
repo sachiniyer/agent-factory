@@ -337,11 +337,8 @@ func (i *Instance) transitionLocked(ev TransitionEvent) error {
 			i.touchLocked()
 		}
 	}
-	// A remote runtime returning to service holds its agent in slot 0. Only the
-	// provisioning Launch used to seed it, so a recovery that proves the runtime
-	// up without re-provisioning — an in-place relaunch, a probe-alive heal —
-	// left a started row live with an empty roster, refusing every new tab
-	// (#8561). Every live edge passes here, so every arm is covered.
+	// A remote runtime returning to service holds its agent in slot 0; every
+	// live edge passes here, so every way back to service reseeds it (#8561).
 	if to.liveness != from.liveness && i.started && i.remoteTabServerCachedLocked() != nil {
 		switch to.liveness {
 		case LiveRunning, LiveReady, LiveLimitReached:
@@ -482,6 +479,8 @@ func opLabel(op InFlightOp) string {
 		return "Replacing"
 	case OpRespawning:
 		return "Respawning"
+	case OpMoving:
+		return "Moving"
 	}
 	return fmt.Sprintf("InFlightOp(%d)", int(op))
 }

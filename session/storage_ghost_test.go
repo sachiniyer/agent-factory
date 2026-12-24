@@ -162,7 +162,7 @@ func TestSaveInstancesForShutdown_PreservesUnloadableGhost(t *testing.T) {
 	alive := makeAliveInstance("alive", repoPath)
 	storage, err := NewStorage(state, "")
 	require.NoError(t, err)
-	require.NoError(t, storage.SaveInstancesForShutdown([]*Instance{alive}))
+	require.NoError(t, storage.SaveInstancesForShutdown([]*Instance{alive}, nil))
 
 	got := rowsByTitle(t, state, repoPath)
 	require.Contains(t, got, "ghost",
@@ -207,7 +207,7 @@ func TestSaveInstances_PreservesGhostAcrossLoadAndShutdown(t *testing.T) {
 
 	storage, err := NewStorage(state, "")
 	require.NoError(t, err)
-	require.NoError(t, storage.SaveInstancesForShutdown(materialized))
+	require.NoError(t, storage.SaveInstancesForShutdown(materialized, nil))
 
 	got := rowsByTitle(t, state, repoPath)
 	require.Contains(t, got, "sibling", "the materialized sibling must be saved")
@@ -265,7 +265,7 @@ func TestSaveInstances_AllGhostsRepoLeftUntouched(t *testing.T) {
 	storage, err := NewStorage(state, "")
 	require.NoError(t, err)
 	require.NoError(t, storage.SaveInstances(nil))
-	require.NoError(t, storage.SaveInstancesForShutdown(nil))
+	require.NoError(t, storage.SaveInstancesForShutdown(nil, nil))
 
 	after := readDisk(t, state, repoPath)
 	require.Equal(t, original, after,

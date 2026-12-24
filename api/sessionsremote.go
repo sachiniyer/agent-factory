@@ -163,6 +163,18 @@ func routedHandoffSession(req daemon.HandoffSessionRequest) (daemon.HandoffSessi
 	return resp, remoteMutationError("handoff", err)
 }
 
+func routedCheckSessionMove(req daemon.HandoffSessionRequest) (daemon.CheckSessionMoveResponse, error) {
+	if !apiclient.IsRemoteTarget() {
+		return daemon.CheckSessionMove(req)
+	}
+	c, err := remoteSessionClient()
+	if err != nil {
+		return daemon.CheckSessionMoveResponse{}, err
+	}
+	defer c.CloseIdleConnections()
+	return c.CheckSessionMove(req)
+}
+
 func routedListBackends(req daemon.ListBackendsRequest) (daemon.ListBackendsResponse, error) {
 	if !apiclient.IsRemoteTarget() {
 		return daemon.ListBackends(req)
@@ -278,17 +290,29 @@ func credentialBoundCaller() bool {
 }
 
 func routedCreateSession(req daemon.CreateSessionRequest) (*session.InstanceData, error) {
+	var resp *daemon.CreateSessionResponse
+	var err error
 	if !apiclient.IsRemoteTarget() {
-		return daemon.CreateSession(req)
+		resp, err = daemon.CreateSessionWithResponse(req)
+	} else {
+		c, cerr := remoteSessionClient()
+		if cerr != nil {
+			return nil, cerr
+		}
+		defer c.CloseIdleConnections()
+		req.ValidateFirst = true // the daemon's host owns account/preflight answers (#5744)
+		resp, err = c.CreateSessionWithResponse(req)
+		err = remoteMutationError("create", err)
 	}
-	c, err := remoteSessionClient()
-	if err != nil {
+	if resp == nil {
 		return nil, err
 	}
-	defer c.CloseIdleConnections()
-	req.ValidateFirst = true // the daemon's host owns account/preflight answers (#5744)
-	data, err := c.CreateSession(req)
-	return data, remoteMutationError("create", err)
+	// The repo's `backend` overrode the user's default_backend (#5571 W10.6):
+	// say where the session actually runs, on stderr beside the JSON row.
+	if resp.BackendNote != "" && !envelopeOutput {
+		fmt.Fprintln(warnWriter, "Note: "+resp.BackendNote)
+	}
+	return &resp.Instance, err
 }
 
 // W9.3: tab and project verbs follow the target. Same rules as the lifecycle

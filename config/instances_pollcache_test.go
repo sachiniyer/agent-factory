@@ -217,7 +217,7 @@ func TestRepoInstancesFileCache_SameTickSameSizeRewriteObserved(t *testing.T) {
 	assert.NotContains(t, second.Signatures, "repo-a")
 
 	// Still racy at this clock: the next poll re-verifies by content again —
-	// another read, another hash match, recordedAt advances to the fake now.
+	// another read, another content match, recordedAt advances to the fake now.
 	fakeNow.Store(pinned + int64(5*time.Millisecond))
 	_, err = cache.LoadAll()
 	require.NoError(t, err)
@@ -247,7 +247,7 @@ func TestRepoInstancesFileCache_SameTickSameSizeRewriteObserved(t *testing.T) {
 
 // TestRepoInstancesFileCache_NonRacySignatureIsNotReread is the other half of
 // the racy contract: an unchanged file whose stamps are a full margin older
-// than the observation is served on the signature alone — no read, no hash —
+// than the observation is served on the signature alone — no read, no compare —
 // so the steady-state tick stays O(repo directories).
 func TestRepoInstancesFileCache_NonRacySignatureIsNotReread(t *testing.T) {
 	t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
@@ -397,6 +397,22 @@ func TestRepoInstancesFileCache_CaseVariantSchemaVersionRefuses(t *testing.T) {
 		"a document the full decode reads as schema_version=99 must be refused, not fast-pathed as current")
 	assert.Contains(t, err.Error(), "schema_version = 99")
 	assert.Contains(t, err.Error(), "failed to migrate instances for repo case-r")
+
+	// The same with a fold that is longer in bytes: U+017F folds onto 's' for
+	// encoding/json and bytes.EqualFold alike (#6976 review).
+	t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
+	writeRepoInstancesFileForCacheTest(t, "case-long",
+		[]byte(`{"schema_version":1,"\u017fchema_version":99,"instances":[]}`))
+	_, err = NewRepoInstancesFileCache().LoadAll()
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "schema_version = 99")
+	writeRepoInstancesFileForCacheTest(t, "case-long",
+		[]byte("{\"schema_version\":1,\"\u017fchema_version\":99,\"instances\":[]}"))
+	_, err = NewRepoInstancesFileCache().LoadAll()
+	require.Error(t, err, "the unescaped spelling must refuse the proof too")
+	assert.Contains(t, err.Error(), "schema_version = 99")
+	members, ok := lastTopLevelJSONMembers([]byte("{\"title\":\"a\",\"\u212aind\":1}"), "title", "kind")
+	assert.False(t, ok, "a multi-byte fold of a wanted name refuses: %q", members)
 }
 
 // TestRepoInstancesFileCache_CaseVariantLastFoldMatchLoads is the same
@@ -541,6 +557,52 @@ func BenchmarkRepoInstancesFileCacheLoadAllUnchanged(b *testing.B) {
 	if _, err := cache.LoadAll(); err != nil {
 		b.Fatal(err)
 	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := cache.LoadAll(); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+// pollBenchCache stores a 6,000-session instances.json (~8.6 MB, a large real
+// install) and returns a warmed cache plus the file's path.
+func pollBenchCache(b *testing.B) (*RepoInstancesFileCache, string) {
+	b.Setenv("AGENT_FACTORY_HOME", b.TempDir())
+	require.NoError(b, SaveRepoInstances("repo-alpha", pollBenchRows(b, 6000)))
+	cache := NewRepoInstancesFileCache()
+	_, err := cache.LoadAll()
+	require.NoError(b, err)
+	return cache, mustRepoInstancesPath(b, "repo-alpha")
+}
+
+// BenchmarkRepoInstancesFileCacheLoadAllMiss measures a tick after a write:
+// the signature moved, so the file is read, extracted, and re-cached.
+func BenchmarkRepoInstancesFileCacheLoadAllMiss(b *testing.B) {
+	cache, path := pollBenchCache(b)
+	base := time.Now().Add(-time.Hour)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		b.StopTimer()
+		stamp := base.Add(time.Duration(i+1) * time.Second)
+		require.NoError(b, os.Chtimes(path, stamp, stamp))
+		b.StartTimer()
+		if _, err := cache.LoadAll(); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+// BenchmarkRepoInstancesFileCacheLoadAllRacyVerify measures the one tick per
+// write that lands while the signature is still racy (#8284): the file is
+// re-read and compared to the cached bytes instead of trusted on its stamps.
+func BenchmarkRepoInstancesFileCacheLoadAllRacyVerify(b *testing.B) {
+	cache, path := pollBenchCache(b)
+	info, err := os.Stat(path)
+	require.NoError(b, err)
+	cache.now = info.ModTime
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {

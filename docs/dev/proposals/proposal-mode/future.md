@@ -25,14 +25,19 @@ For example, one session for each step in `goals.md`.
 
 ## Remote and sandboxed agents
 
-Docker, ssh and sandbox sessions cannot read the host disk. For now, `start`
-and `attach` refuse these sessions, because the rules tell the agent to edit
-files at a host path.
+Docker, ssh and sandbox sessions cannot read the host disk.
 
-- `cat` and `write` already give them access through the CLI.
+- `cat` and `write` give them access through the CLI.
 - The CLI runs over the daemon routes (step 2), so `--daemon-url` works too.
-- Later, af could sync the proposal folder into the sandbox. This must not
-  change the store layout.
+- Shipped (#8654): a sandbox session's own af keeps a working copy of its
+  proposal in the sandbox, pulled by `changes` and merged into the store by
+  `checkpoint` (api.md, "Sandbox sessions"). The store layout does not change.
+- Shipped (#8654): an archive that removes the sandbox refuses while the
+  working copy holds text that was never checkpointed; `--force` drops it.
+  Lost recovery and `restore --force-reap` still replace the sandbox without
+  asking.
+- Still refused from a sandbox: `start`, `list`, `add-doc` and `remove-doc`.
+  Each can follow with the same constraint pattern as the other routes.
 
 ## Read-only view in the TUI (shipped)
 

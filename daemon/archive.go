@@ -257,6 +257,10 @@ func (m *Manager) archiveSession(req ArchiveSessionRequest, taskTargets map[stri
 	// The claim, now adjacent to the fence each route raises immediately below.
 	// Refusals decided after a real wait say so, or a 30s delay reads as a hang.
 	m.mu.Lock()
+	if err := m.archiveCleanupBusyLocked(key, req.Title); err != nil {
+		m.mu.Unlock()
+		return "", session.InstanceData{}, err
+	}
 	if _, busy := m.killsInFlight[key]; busy {
 		m.mu.Unlock()
 		return "", session.InstanceData{}, fmt.Errorf("an operation is already in progress for session %q%s", req.Title, afterOpLockWait(waited))
@@ -281,7 +285,7 @@ func (m *Manager) archiveSession(req ArchiveSessionRequest, taskTargets map[stri
 	// Phase 4 PR6). Route it to the remote body, which shares this method's guards,
 	// locks, and archive fence.
 	if instance.Capabilities().Workspace == session.WorkspaceRemote {
-		archivedPath, rerr := m.archiveRemoteSession(repoID, instance, req.Title, req.Push)
+		archivedPath, rerr := m.archiveRemoteSession(repoID, instance, req.Title, req.Push, req.Force)
 		if rerr != nil && !isMutationCommitted(rerr) {
 			return "", session.InstanceData{}, rerr
 		}

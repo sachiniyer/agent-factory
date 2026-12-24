@@ -123,6 +123,11 @@ func (p *sandboxProvisioner) restartAgentServer(expectedToken string, persist fu
 	if err := p.agentServerProvenDead(); err != nil {
 		return err
 	}
+	if p.spawnGuard != nil {
+		if err := p.spawnGuard(); err != nil {
+			return fmt.Errorf("%w: %w", errAgentServerNotRestartable, err)
+		}
+	}
 	wasPending := p.adoptPending
 	p.adoptPending = true
 	if err := persist(); err != nil {
@@ -253,8 +258,14 @@ func (i *Instance) AgentRuntimeReplaced() bool {
 // A rebuild that fails leaves the row paused with ReconnectOwed, durably, for
 // the reconnect sweep, the same as one after resume_cmd. The outcome says
 // whether the agent itself was replaced. The caller holds the session's
-// operation lock.
-func (i *Instance) RestartDeadAgentServer(ctx context.Context, persist func(*Instance) error) (InPlaceRecovery, error) {
+// operation lock, and held names the operation fence it raised (OpNone for a
+// live row, OpRestoring for a Lost one): the rebuild runs, and a restart
+// spawns, only while that exact fence is still the row's and the row is not
+// killed. A kill or archive that superseded it in the meantime starts nothing.
+func (i *Instance) RestartDeadAgentServer(ctx context.Context, persist func(*Instance) error, held InFlightOp) (InPlaceRecovery, error) {
+	if i.MoveOwnsDestination() {
+		return 0, errMoveOwnsDestination // only the move's recovery wakes it (#8656)
+	}
 	wakeCtx, wake, release, err := i.claimHostWake(ctx, false)
 	if err != nil {
 		return 0, err
@@ -278,7 +289,15 @@ func (i *Instance) RestartDeadAgentServer(ctx context.Context, persist func(*Ins
 	if err := p.agentServerProvenDead(); err != nil && !errors.Is(err, errAgentServerStillRunning) {
 		return 0, err
 	}
-	if err := i.rebuildWokenTransport(persist); err != nil {
+	i.mu.Lock()
+	p.spawnGuard = func() error { return i.heldFenceErr(held) }
+	i.mu.Unlock()
+	defer func() {
+		i.mu.Lock()
+		p.spawnGuard = nil
+		i.mu.Unlock()
+	}()
+	if err := i.rebuildWokenTransport(persist, held); err != nil {
 		return 0, err
 	}
 	return p.lastReattach, nil
@@ -286,9 +305,9 @@ func (i *Instance) RestartDeadAgentServer(ctx context.Context, persist func(*Ins
 
 // stopUnadoptedServer stops the restarted agent-server before it has been asked
 // to adopt anything (best effort; the identity check keeps it off a reused PID).
-// It must NOT be used once Provision has been sent: a server that holds the
-// workspace tears it down on SIGTERM, and a half-adopted workspace is kept (and
-// finished by the next reattach) rather than stopped.
+// Its SIGTERM keeps any workspace the server holds (#8737); it is still not
+// used once Provision has been sent, because a half-adopted workspace is
+// finished by the next reattach rather than stopped.
 func (p *sandboxProvisioner) stopUnadoptedServer() {
 	_, _ = p.Run(sshShortStepTimeout, remotePIDIdentityKillScript(p.remotePID, p.sessionDir+"/"+sshAfBinaryName, p.tokenRef), nil, true)
 }

@@ -127,16 +127,17 @@ func TestSandboxScope_NoResponseCarriesTheDaemonHostLayout(t *testing.T) {
 		"/v1/RestartTask": {`{"id":"t-foreign"}`, `{"id":"t-watch"}`, `{"id":"no-such-task"}`},
 		// The remaining session verbs share the one authorization: name a
 		// project session, a foreign one, a missing one, and nothing.
-		"/v1/KillSession":            {`{"title":"peer"}`, `{"title":"foreign"}`, `{"title":"does-not-exist"}`, `{}`},
-		"/v1/RestoreArchived":        {`{"title":"peer"}`, `{"title":"foreign"}`, `{"title":"does-not-exist"}`},
-		"/v1/RestoreSession":         {`{"title":"peer"}`, `{"title":"foreign"}`, `{"title":"does-not-exist"}`},
-		"/v1/PreviewSession":         {`{"id":"` + f.peer.ID + `"}`, `{"id":"` + f.other.ID + `"}`, `{"id":"no-such"}`},
-		"/v1/ResumeFromLimit":        {`{"title":"peer"}`, `{"title":"foreign"}`, `{"title":"does-not-exist"}`},
-		"/v1/ConfirmHandoffDelivery": {`{"title":"peer"}`, `{"title":"foreign"}`, `{"title":"does-not-exist"}`},
-		"/v1/SetConversation":        {`{"title":"peer","conversation_id":"x"}`, `{"title":"foreign","conversation_id":"x"}`},
-		"/v1/HandoffSession":         {`{"title":"peer","to":"codex"}`, `{"title":"foreign","to":"codex"}`},
-		"/v1/HandoffSessionV2":       {`{"title":"peer","to":"codex"}`, `{"title":"foreign","to":"codex"}`},
-		"/v1/PruneSessions":          {`{"older_than":"30d"}`, `{"older_than":"30d","repo_id":"` + f.repoB + `"}`, `{"older_than":"30d","all":true}`},
+		"/v1/KillSession":              {`{"title":"peer"}`, `{"title":"foreign"}`, `{"title":"does-not-exist"}`, `{}`},
+		"/v1/RestoreArchived":          {`{"title":"peer"}`, `{"title":"foreign"}`, `{"title":"does-not-exist"}`},
+		"/v1/RestoreSession":           {`{"title":"peer"}`, `{"title":"foreign"}`, `{"title":"does-not-exist"}`},
+		"/v1/PreviewSession":           {`{"id":"` + f.peer.ID + `"}`, `{"id":"` + f.other.ID + `"}`, `{"id":"no-such"}`},
+		"/v1/ResumeFromLimit":          {`{"title":"peer"}`, `{"title":"foreign"}`, `{"title":"does-not-exist"}`},
+		"/v1/ConfirmHandoffDelivery":   {`{"title":"peer"}`, `{"title":"foreign"}`, `{"title":"does-not-exist"}`},
+		"/v1/SetConversation":          {`{"title":"peer","conversation_id":"x"}`, `{"title":"foreign","conversation_id":"x"}`},
+		"/v1/FollowClaudeConversation": {`{"id":"` + f.peer.ID + `","conversation_id":"x"}`, `{"id":"` + f.other.ID + `","conversation_id":"x"}`, `{"id":"no-such"}`},
+		"/v1/HandoffSession":           {`{"title":"peer","to":"codex"}`, `{"title":"foreign","to":"codex"}`},
+		"/v1/HandoffSessionV2":         {`{"title":"peer","to":"codex"}`, `{"title":"foreign","to":"codex"}`},
+		"/v1/PruneSessions":            {`{"older_than":"30d"}`, `{"older_than":"30d","repo_id":"` + f.repoB + `"}`, `{"older_than":"30d","all":true}`},
 		// DeliverPrompt's repo_path is replaced by the owner's project, so the
 		// request names another project's path and the answer must not carry it.
 		"/v1/DeliverPrompt": {
@@ -190,6 +191,15 @@ func TestSandboxScope_NoResponseCarriesTheDaemonHostLayout(t *testing.T) {
 		"/v1/GetQuestion":    {`{"id":"no-such-id"}`, `{"id":"no-such-id","session_id":"` + f.other.ID + `"}`},
 		"/v1/ListQuestions":  {`{}`, `{"state":"all"}`, `{"all_projects":true}`, `{"state":"` + otherPath + `"}`},
 		"/v1/AnswerQuestion": {`{"id":"no-such-id","text":"t"}`, `{"id":"no-such-id","choices":["a"],"session_id":"` + f.other.ID + `"}`},
+		// Proposals (#8654): the owner replaces every session and project claim.
+		"/v1/AttachProposal": {
+			`{"slug":"p","working_copy":true}`, `{"slug":"p"}`, `{"working_copy":true}`,
+			`{"slug":"p","working_copy":true,"session_id":"` + f.other.ID + `"}`,
+		},
+		"/v1/DetachProposal":      {`{}`, `{"session_id":"` + f.other.ID + `"}`},
+		"/v1/ReadProposalDoc":     {`{"slug":"p","doc":"goals"}`, `{"slug":"p","doc":"goals","repo_path":"` + otherPath + `"}`},
+		"/v1/PullProposalChanges": {`{}`, `{"slug":"p"}`, `{"slug":"p","session_id":"` + f.other.ID + `"}`},
+		"/v1/CheckpointProposal":  {`{"working_copy":true}`, `{}`, `{"working_copy":true,"slug":"p"}`, `{"working_copy":true,"slug":"p","docs":[{"doc":"goals","text":"x","base":"` + strings.Repeat("e", 40) + `"}]}`},
 	}
 
 	// Completeness: a route admitted to the scope without a row here fails, so the
@@ -277,6 +287,7 @@ func TestSandboxErrorsAreTypedOrFixed(t *testing.T) {
 		"a lookalike prefix is not":    {500, errSandboxOutOfScope.Error() + ": /srv/err-test/secret-project", "", sandboxGenericFailureMsg},
 		"a validation error":           {400, `backend "/srv/err-test/secret-project" is not supported`, "", sandboxGenericRequestMsg},
 		"a decode error":               {400, `malformed JSON request body: json: unknown field "/srv/err-test/secret-project"`, "", sandboxGenericRequestMsg},
+		"an oversize body":             {413, "request body exceeds 1024-byte limit: /srv/err-test/secret-project", "", sandboxTooLargeMsg},
 		"a server error":               {500, "open /srv/err-test/secret-project/.git: permission denied", "", sandboxGenericFailureMsg},
 		"a committed follow-up":        {500, "task saved but reload failed in /srv/err-test/secret-project", "mutation_committed", sandboxCommittedMsg},
 	} {
@@ -323,46 +334,52 @@ func scrubWatch(t *testing.T) func() []string {
 
 // requestTypes is the request type of every route admitted to the sandbox scope.
 var requestTypes = map[string]reflect.Type{
-	"/v1/Snapshot":               reflect.TypeFor[SnapshotRequest](),
-	"/v1/SendPrompt":             reflect.TypeFor[SendPromptRequest](),
-	"/v1/SetAttention":           reflect.TypeFor[SetAttentionRequest](),
-	"/v1/ArchiveSession":         reflect.TypeFor[ArchiveSessionRequest](),
-	"/v1/CreateSession":          reflect.TypeFor[CreateSessionRequest](),
-	"/v1/CreateTab":              reflect.TypeFor[CreateTabRequest](),
-	"/v1/CloseTab":               reflect.TypeFor[CloseTabRequest](),
-	"/v1/RenameTab":              reflect.TypeFor[RenameTabRequest](),
-	"/v1/ReorderTab":             reflect.TypeFor[ReorderTabRequest](),
-	"/v1/PreviewSession":         reflect.TypeFor[PreviewSessionRequest](),
-	"/v1/KillSession":            reflect.TypeFor[KillSessionRequest](),
-	"/v1/RestoreArchived":        reflect.TypeFor[RestoreArchivedRequest](),
-	"/v1/RestoreSession":         reflect.TypeFor[RestoreSessionRequest](),
-	"/v1/ResumeFromLimit":        reflect.TypeFor[ResumeFromLimitRequest](),
-	"/v1/ConfirmHandoffDelivery": reflect.TypeFor[ConfirmHandoffDeliveryRequest](),
-	"/v1/SetConversation":        reflect.TypeFor[SetConversationRequest](),
-	"/v1/HandoffSession":         reflect.TypeFor[HandoffSessionRequest](),
-	"/v1/HandoffSessionV2":       reflect.TypeFor[HandoffSessionRequest](),
-	"/v1/PruneSessions":          reflect.TypeFor[PruneSessionsRequest](),
-	"/v1/DeliverPrompt":          reflect.TypeFor[DeliverPromptRequest](),
-	"/v1/ListBackends":           reflect.TypeFor[ListBackendsRequest](),
-	"/v1/ListPrograms":           reflect.TypeFor[ListProgramsRequest](),
-	"/v1/SuggestSessionName":     reflect.TypeFor[SuggestSessionNameRequest](),
-	"/v1/ListOnComplete":         reflect.TypeFor[ListOnCompleteRequest](),
-	"/v1/ListTasks":              reflect.TypeFor[ListTasksRequest](),
-	"/v1/AddTask":                reflect.TypeFor[AddTaskRequest](),
-	"/v1/UpdateTask":             reflect.TypeFor[UpdateTaskRequest](),
-	"/v1/TriggerTask":            reflect.TypeFor[TriggerTaskRequest](),
-	"/v1/RestartTask":            reflect.TypeFor[RestartTaskRequest](),
-	"/v1/RemoveTask":             reflect.TypeFor[RemoveTaskRequest](),
-	"/v1/GitCredential":          reflect.TypeFor[GitCredentialRequest](),
-	"/v1/SendMail":               reflect.TypeFor[SendMailRequest](),
-	"/v1/CheckMail":              reflect.TypeFor[CheckMailRequest](),
-	"/v1/ListMail":               reflect.TypeFor[ListMailRequest](),
-	"/v1/GetMail":                reflect.TypeFor[GetMailRequest](),
-	"/v1/FinishDispatch":         reflect.TypeFor[FinishDispatchRequest](),
-	"/v1/AskQuestion":            reflect.TypeFor[AskQuestionRequest](),
-	"/v1/GetQuestion":            reflect.TypeFor[GetQuestionRequest](),
-	"/v1/ListQuestions":          reflect.TypeFor[ListQuestionsRequest](),
-	"/v1/AnswerQuestion":         reflect.TypeFor[AnswerQuestionRequest](),
+	"/v1/Snapshot":                 reflect.TypeFor[SnapshotRequest](),
+	"/v1/SendPrompt":               reflect.TypeFor[SendPromptRequest](),
+	"/v1/SetAttention":             reflect.TypeFor[SetAttentionRequest](),
+	"/v1/ArchiveSession":           reflect.TypeFor[ArchiveSessionRequest](),
+	"/v1/CreateSession":            reflect.TypeFor[CreateSessionRequest](),
+	"/v1/CreateTab":                reflect.TypeFor[CreateTabRequest](),
+	"/v1/CloseTab":                 reflect.TypeFor[CloseTabRequest](),
+	"/v1/RenameTab":                reflect.TypeFor[RenameTabRequest](),
+	"/v1/ReorderTab":               reflect.TypeFor[ReorderTabRequest](),
+	"/v1/PreviewSession":           reflect.TypeFor[PreviewSessionRequest](),
+	"/v1/KillSession":              reflect.TypeFor[KillSessionRequest](),
+	"/v1/RestoreArchived":          reflect.TypeFor[RestoreArchivedRequest](),
+	"/v1/RestoreSession":           reflect.TypeFor[RestoreSessionRequest](),
+	"/v1/ResumeFromLimit":          reflect.TypeFor[ResumeFromLimitRequest](),
+	"/v1/ConfirmHandoffDelivery":   reflect.TypeFor[ConfirmHandoffDeliveryRequest](),
+	"/v1/SetConversation":          reflect.TypeFor[SetConversationRequest](),
+	"/v1/FollowClaudeConversation": reflect.TypeFor[FollowClaudeConversationRequest](),
+	"/v1/HandoffSession":           reflect.TypeFor[HandoffSessionRequest](),
+	"/v1/HandoffSessionV2":         reflect.TypeFor[HandoffSessionRequest](),
+	"/v1/PruneSessions":            reflect.TypeFor[PruneSessionsRequest](),
+	"/v1/DeliverPrompt":            reflect.TypeFor[DeliverPromptRequest](),
+	"/v1/ListBackends":             reflect.TypeFor[ListBackendsRequest](),
+	"/v1/ListPrograms":             reflect.TypeFor[ListProgramsRequest](),
+	"/v1/SuggestSessionName":       reflect.TypeFor[SuggestSessionNameRequest](),
+	"/v1/ListOnComplete":           reflect.TypeFor[ListOnCompleteRequest](),
+	"/v1/ListTasks":                reflect.TypeFor[ListTasksRequest](),
+	"/v1/AddTask":                  reflect.TypeFor[AddTaskRequest](),
+	"/v1/UpdateTask":               reflect.TypeFor[UpdateTaskRequest](),
+	"/v1/TriggerTask":              reflect.TypeFor[TriggerTaskRequest](),
+	"/v1/RestartTask":              reflect.TypeFor[RestartTaskRequest](),
+	"/v1/RemoveTask":               reflect.TypeFor[RemoveTaskRequest](),
+	"/v1/GitCredential":            reflect.TypeFor[GitCredentialRequest](),
+	"/v1/SendMail":                 reflect.TypeFor[SendMailRequest](),
+	"/v1/CheckMail":                reflect.TypeFor[CheckMailRequest](),
+	"/v1/ListMail":                 reflect.TypeFor[ListMailRequest](),
+	"/v1/GetMail":                  reflect.TypeFor[GetMailRequest](),
+	"/v1/FinishDispatch":           reflect.TypeFor[FinishDispatchRequest](),
+	"/v1/AskQuestion":              reflect.TypeFor[AskQuestionRequest](),
+	"/v1/GetQuestion":              reflect.TypeFor[GetQuestionRequest](),
+	"/v1/ListQuestions":            reflect.TypeFor[ListQuestionsRequest](),
+	"/v1/AnswerQuestion":           reflect.TypeFor[AnswerQuestionRequest](),
+	"/v1/AttachProposal":           reflect.TypeFor[AttachProposalRequest](),
+	"/v1/DetachProposal":           reflect.TypeFor[DetachProposalRequest](),
+	"/v1/ReadProposalDoc":          reflect.TypeFor[ReadProposalDocRequest](),
+	"/v1/PullProposalChanges":      reflect.TypeFor[PullProposalChangesRequest](),
+	"/v1/CheckpointProposal":       reflect.TypeFor[CheckpointProposalRequest](),
 }
 
 // stringFieldPaths lists the JSON path of every settable string field of t,
@@ -459,6 +476,8 @@ func TestSandboxScope_ResponsesDoNotDependOnCallerInputMembership(t *testing.T) 
 		"/v1/ConfirmHandoffDelivery": {{"a peer", map[string]any{"title": "peer"}}},
 		"/v1/SetConversation": {{"own session", map[string]any{
 			"id": f.me.ID, "conversation_id": "x"}}},
+		"/v1/FollowClaudeConversation": {{"own session", map[string]any{
+			"id": f.me.ID, "conversation_id": "x", "source": "clear"}}},
 		"/v1/HandoffSession":   {{"a peer", map[string]any{"title": "peer", "to": "codex"}}},
 		"/v1/HandoffSessionV2": {{"a peer", map[string]any{"title": "peer", "to": "codex"}}},
 		"/v1/PruneSessions":    {{"dry run", map[string]any{"older_than": "30d"}}},
@@ -491,6 +510,12 @@ func TestSandboxScope_ResponsesDoNotDependOnCallerInputMembership(t *testing.T) 
 		"/v1/GetQuestion":    {{"missing id", map[string]any{"id": "no-such-id"}}},
 		"/v1/ListQuestions":  {{"empty", map[string]any{}}},
 		"/v1/AnswerQuestion": {{"missing id", map[string]any{"id": "no-such-id", "text": "t"}}},
+		"/v1/AttachProposal": {{"a slug", map[string]any{"slug": "p", "working_copy": true}},
+			{"the current one", map[string]any{"working_copy": true}}},
+		"/v1/DetachProposal":      {{"empty", map[string]any{}}},
+		"/v1/ReadProposalDoc":     {{"a doc", map[string]any{"slug": "p", "doc": "goals"}}},
+		"/v1/PullProposalChanges": {{"the copy's proposal", map[string]any{"slug": "p"}}},
+		"/v1/CheckpointProposal":  {{"no edits", map[string]any{"working_copy": true, "slug": "p"}}},
 	}
 	for _, host := range []string{"", "h1"} {
 		for _, backend := range []string{"", "ssh", "local", "docker", "sandbox"} {
@@ -840,6 +865,11 @@ func TestSandboxScope_NoAdmittedRouteStreams(t *testing.T) {
 		if rt.sandboxAllowed {
 			assert.Equalf(t, http.MethodPost, rt.Method, "%s is admitted to the sandbox scope but is not a request/response POST RPC", rt.Path)
 			for _, streaming := range []string{"stream", "attach", "events"} {
+				// AttachProposal attaches a session to a proposal: a bounded
+				// request/response RPC (#8654), not a terminal attach.
+				if streaming == "attach" && rt.Path == "/v1/AttachProposal" {
+					continue
+				}
 				assert.NotContainsf(t, strings.ToLower(rt.Path), streaming, "%s looks like a streaming route", rt.Path)
 			}
 			// A "ws" check must compare path SEGMENTS: "previewsession" carries
@@ -866,14 +896,15 @@ func TestSandboxCreateResponseIsProjected(t *testing.T) {
 		ID: "sess-1", Title: "child", Path: "/home/op/proj", TmuxName: "af_child",
 		Host:     "box1",
 		Worktree: session.GitWorktreeData{WorktreePath: "/home/op/wt/child", RepoPath: "/home/op/proj"},
-	}}
+	}, BackendNote: "this repo's /home/op/proj/.agent-factory/config.toml sets backend = \"local\""}
 	projectSandboxCreateResponse(&resp)
+	assert.Empty(t, resp.BackendNote, "the host user's default_backend note is withheld from a sandbox")
 	raw, err := json.Marshal(resp)
 	require.NoError(t, err)
 	assert.Equal(t, "sess-1", resp.Instance.ID)
 	assert.Equal(t, "child", resp.Instance.Title)
 	assert.Equal(t, "box1", resp.Instance.Host, "the picked host survives the projection so the CLI guard does not misread it as version skew")
-	for _, leaked := range []string{"/home/op", "af_child"} {
+	for _, leaked := range []string{"/home/op", "af_child", "default_backend", "config.toml"} {
 		assert.NotContains(t, string(raw), leaked)
 	}
 }

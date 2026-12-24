@@ -74,13 +74,13 @@ func TestUploadAtProposalScale(t *testing.T) {
 		return strings.Join(ls, "")
 	}
 
-	results := make([]*UploadCheckpoint, sessions)
+	results := make([]*Checkpoint, sessions)
 	var wg sync.WaitGroup
 	for i := range ids {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
-			cp, err := s.CheckpointUpload(ids[i], []DocUpload{
+			cp, err := s.CheckpointUpload(ids[i], "", []DocUpload{
 				{Doc: names[0], Text: apply(baseTable, i), Base: base},
 				{Doc: names[1+i%(docs-1)], Text: fmt.Sprintf("notes of session %d\n", i), Base: base},
 			})
@@ -126,7 +126,7 @@ func TestUploadAtProposalScale(t *testing.T) {
 			if attempt == sessions {
 				t.Fatalf("session %d: still conflicting after %d resolutions", i, attempt)
 			}
-			cp, err := s.CheckpointUpload(ids[i], []DocUpload{{Doc: names[0], Text: apply(r.Theirs, i), Base: r.Base}})
+			cp, err := s.CheckpointUpload(ids[i], "", []DocUpload{{Doc: names[0], Text: apply(r.Theirs, i), Base: r.Base}})
 			if err != nil {
 				t.Fatal(err)
 			}

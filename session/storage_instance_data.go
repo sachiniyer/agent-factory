@@ -114,6 +114,14 @@ type InstanceData struct {
 	// renders the daemon's decision instead of re-deriving the rule. Scrubbed before
 	// disk persistence like LifecycleAction/CanKill.
 	CanHandoff bool `json:"can_handoff,omitempty"`
+	// MoveTo is the projection-only move back this session admits now (#8656):
+	// "local" for a hook sandbox row the move-back gate admits on its own
+	// cleanup record, in a runtime state that admits a handoff; else empty. It
+	// is never "hook": a local row's move to a hook sandbox is the backend
+	// catalog's answer (BackendOption.MoveTarget), asked when a dialog opens.
+	// The move's own admission (and CheckSessionMove) still decides. Derived
+	// from memory only, and scrubbed before disk persistence like CanHandoff.
+	MoveTo string `json:"move_to,omitempty"`
 	// CurrentAgent is the agent enum this session is treated AS
 	// (session.CurrentAgentName). Projection-only, carried so a client's handoff
 	// picker can exclude the running agent exactly as the daemon's same-agent guard
@@ -531,6 +539,9 @@ type InstanceData struct {
 	// (#5571 W8.5): the preserved directory on its host, or the pushed branch.
 	// Absent on every row archived before the field, and on live rows.
 	ArchivedWorkspace *ArchivedWorkspaceData `json:"archived_workspace,omitempty"`
+	// Move is a backend move in progress (#8656); absent on every other row.
+	// move.Phase documents what an older af, which drops it, does with the row.
+	Move *MoveRecord `json:"move,omitempty"`
 	// AccountAutoSelected is true only when af's opt-in limit scheduler chose the
 	// account. Missing/false preserves every pre-#3127 account as an explicit pin.
 	AccountAutoSelected bool `json:"account_auto_selected,omitempty"`
@@ -752,6 +763,17 @@ type InstanceData struct {
 	// failure is still true after a restart, so the row keeps saying so until
 	// a later provision replaces the note. Additive + omitempty.
 	SetupHookFailed string `json:"setup_hook_failed,omitempty"`
+	// ContinuedOriginBranch is true when create made the session branch from
+	// an existing origin/<branch> holding work origin's default branch does
+	// not contain, instead of from the default branch (#5571 W8.7). It is set
+	// once at create, so the create output and `af sessions get` can say the
+	// session continues work already on origin. Additive + omitempty.
+	ContinuedOriginBranch bool `json:"continued_origin_branch,omitempty"`
+	// SetupRunning projects an off-box session's in-sandbox
+	// post_worktree_commands while they run (#5571 W2.6): since when, and the
+	// running entry's last output lines. Projection-only like Unreachable:
+	// ForStorage scrubs it, and a restarted daemon follows no run.
+	SetupRunning *SetupRunningData `json:"setup_running,omitempty"`
 	// AccountRefresh is the daemon credential broker's verdict on the
 	// session's synced claude or codex account when it needs attention
 	// (#8340) — "refresh failed: …", "login required: …" or "refresh

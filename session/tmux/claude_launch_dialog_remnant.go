@@ -77,6 +77,8 @@ var claudeLaunchDialogGuideRowsWhole = func() []string {
 var claudeLaunchDialogOptionBlocks = []string{
 	claudeSquash("1. " + claudeTrustAffirmativeLabel + " 2. " + claudeFolderTrustExitLabel),
 	claudeSquash("1. " + claudeFolderTrustExitLabel + " 2. " + claudeTrustAffirmativeLabel),
+	claudeSquash("1. " + claudeFolderTrustExitLabel + " 2. " + claudeTrustAffirmativeLabels[1]),
+	claudeSquash("1. " + claudeFolderTrustExitLabel + " 2. " + claudeTrustAffirmativeLabels[2]),
 	claudeSquash("1. " + claudeLegacyTrustProceedLabel + " 2. " + claudeFolderTrustExitLabel),
 }
 

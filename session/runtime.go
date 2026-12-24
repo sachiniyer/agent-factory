@@ -166,6 +166,16 @@ type ProvisionSpec struct {
 	SeedBundlePath string
 	// SeedRefs are the refs fetched from SeedBundlePath (each as ref:ref).
 	SeedRefs []string
+	// MoveOverlay, set with SeedBundlePath by a backend move (#8656), makes the
+	// sandbox create the session's linked worktree on Branch itself, run this
+	// snippet in it (move.Snapshot.OverlayCommand) and start the agent-server
+	// adopting that worktree — so no agent exists until the daemon launches
+	// one. A move adopts no workspace_seed. Only the provision_cmd path honours it.
+	MoveOverlay string
+	// RecordHookCleanup, when set, is called with the provision_cmd sandbox's
+	// cleanup identity before provision_cmd runs (#8656); an error refuses the
+	// provision before anything is created.
+	RecordHookCleanup func(*RuntimeCleanupData) error
 	// Account scopes this session to a registered credential account (#3082), for
 	// the off-box kinds that can carry one. Zero value means unscoped.
 	//
@@ -328,6 +338,10 @@ type ProvisionResult struct {
 	// The in-sandbox overlay half reports its own failures through the launch
 	// response and joins this note on the instance.
 	SetupHookFailed string
+	// ContinuedOriginBranch is set by a runtime whose post-clone step made the
+	// session branch from an existing origin/<branch> with unmerged work
+	// (#5571 W8.7), so the row can say the session continues it.
+	ContinuedOriginBranch bool
 	// RemoteEnv is the name+source projection of the operator env variables
 	// this provision injected (#8236) — which names af resolved and whether
 	// each came from the daemon environment or the env file, never a value.

@@ -35,7 +35,7 @@ func TestSaveInstancesForShutdown_FencesArchiveAfterFinalSnapshot(t *testing.T) 
 
 	storage, err := NewStorage(state, "")
 	require.NoError(t, err)
-	require.NoError(t, storage.SaveInstancesForShutdown([]*Instance{target, alive}))
+	require.NoError(t, storage.SaveInstancesForShutdown([]*Instance{target, alive}, nil))
 
 	for _, row := range readDisk(t, state, repoPath) {
 		if row.ID != target.ID {
@@ -73,7 +73,7 @@ func TestSaveInstancesForShutdown_WaitsForArchiveAlreadyInFlight(t *testing.T) {
 	require.NoError(t, err)
 	saved := make(chan error, 1)
 	go func() {
-		saved <- storage.SaveInstancesForShutdown([]*Instance{target, alive})
+		saved <- storage.SaveInstancesForShutdown([]*Instance{target, alive}, nil)
 	}()
 
 	require.Eventually(t, func() bool {
@@ -102,4 +102,23 @@ func TestSaveInstancesForShutdown_WaitsForArchiveAlreadyInFlight(t *testing.T) {
 		return
 	}
 	t.Fatal("shutdown checkpoint erased the settled archive")
+}
+
+// TestShutdownCheckpointNotesEachStep (#6976): the final save tells its caller
+// which project's lock it is taking and which project it is writing, so a
+// save abandoned at its deadline can be logged with the step it was in.
+func TestShutdownCheckpointNotesEachStep(t *testing.T) {
+	t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
+	repoPath := t.TempDir()
+	state := newMockStorage()
+	storage, err := NewStorage(state, "")
+	require.NoError(t, err)
+
+	var steps []string
+	alive := makeAliveInstance("alive", repoPath)
+	require.NoError(t, storage.SaveInstancesForShutdown([]*Instance{alive}, func(step string) { steps = append(steps, step) }))
+	require.Len(t, steps, 2, "steps: %q", steps)
+	require.Contains(t, steps[0], "taking the instances lock of project "+repoPath)
+	require.Contains(t, steps[1], "writing project "+repoPath)
+	require.NotEmpty(t, readDisk(t, state, repoPath), "anti-vacuous: the save wrote")
 }

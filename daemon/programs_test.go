@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -13,15 +15,23 @@ import (
 
 	"github.com/sachiniyer/agent-factory/config"
 	"github.com/sachiniyer/agent-factory/internal/testguard"
+	"github.com/sachiniyer/agent-factory/preflight"
 	"github.com/sachiniyer/agent-factory/session"
 	"github.com/sachiniyer/agent-factory/session/tmux"
 )
 
 // listPrograms answers from the agent enum and a resolved config — it never
 // touches session state — so a controlServer carrying nothing but a manager (for
-// the global default) is the whole fixture.
-func listPrograms(t *testing.T, mgr *Manager, repoPath string) ListProgramsResponse {
+// the global default) is the whole fixture. The install check behind the
+// not_found marks is stubbed so no answer depends on the test machine's PATH:
+// with no names given every agent counts as installed, otherwise only those.
+func listPrograms(t *testing.T, mgr *Manager, repoPath string, installed ...string) ListProgramsResponse {
 	t.Helper()
+	prev := programNotFound
+	programNotFound = func(_ *config.Config, agent, _ string, _ preflight.ShellFinds) bool {
+		return len(installed) > 0 && !slices.Contains(installed, agent)
+	}
+	defer func() { programNotFound = prev }()
 	var resp ListProgramsResponse
 	require.NoError(t, (&controlServer{manager: mgr}).ListPrograms(ListProgramsRequest{RepoPath: repoPath}, &resp))
 	return resp
@@ -83,6 +93,13 @@ func TestListPrograms_OffersEverySupportedProgram(t *testing.T) {
 
 	assert.Equal(t, tmux.SupportedPrograms, programNames(resp),
 		"the catalog is tmux.SupportedPrograms verbatim, in its canonical (append-only) order")
+	// A missing agent is marked, never dropped (#6427): with only codex
+	// installed, the same seven are offered and the other six carry the mark.
+	marked := listPrograms(t, nil, repo, tmux.ProgramCodex)
+	assert.Equal(t, tmux.SupportedPrograms, programNames(marked), "a missing agent is still offered")
+	for _, p := range marked.Programs {
+		assert.Equal(t, p.Name != tmux.ProgramCodex, p.NotFound, "program %s", p.Name)
+	}
 	// The RPC feeds the canonical enum straight into the catalog builder and does no
 	// filtering of its own. This is the second half of the anti-drift pair (see
 	// TestListPrograms_NewProgramReachesClientsWithNoClientChange): that one proves
@@ -257,4 +274,38 @@ func TestDefaultProgramFor_FallsBackWhenTheRepoCannotBeResolved(t *testing.T) {
 	program, err = defaultProgramFor(tmux.ProgramAider, filepath.Join(t.TempDir(), "not-a-repo"))
 	require.NoError(t, err)
 	assert.Equal(t, tmux.ProgramAider, program, "a path that is not a repo falls back to the global default")
+}
+
+// TestListPrograms_ConfirmsMissesOnOneLoginShell pins that the catalog's
+// not-found marks ask the login shell as a create does (#6404) — an agent only
+// the shell finds is one a create accepts — and that one confirmation serves
+// every program, so the dialog waits for one shell start at most.
+func TestListPrograms_ConfirmsMissesOnOneLoginShell(t *testing.T) {
+	t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
+	repo := setupControlRepo(t)
+	// Only git on PATH: the repo must still resolve, and every agent misses.
+	gitPath, err := exec.LookPath("git")
+	require.NoError(t, err)
+	bin := t.TempDir()
+	require.NoError(t, os.Symlink(gitPath, filepath.Join(bin, "git")))
+	t.Setenv("PATH", bin)
+	prev := confirmOnLoginShell
+	t.Cleanup(func() { confirmOnLoginShell = prev })
+	confirms := 0
+	var asked []string
+	confirmOnLoginShell = func() preflight.ShellFinds {
+		confirms++
+		return func(name string) (bool, bool) {
+			asked = append(asked, name)
+			return name == tmux.ProgramCodex, true
+		}
+	}
+
+	var resp ListProgramsResponse
+	require.NoError(t, (&controlServer{}).ListPrograms(ListProgramsRequest{RepoPath: repo}, &resp))
+	for _, p := range resp.Programs {
+		assert.Equal(t, p.Name != tmux.ProgramCodex, p.NotFound, "program %s", p.Name)
+	}
+	assert.Equal(t, 1, confirms, "one confirmation for the whole catalog")
+	assert.Len(t, asked, len(tmux.SupportedPrograms), "every miss is confirmed")
 }

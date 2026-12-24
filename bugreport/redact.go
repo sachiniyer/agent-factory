@@ -239,6 +239,8 @@ func (r *redactor) scrubLog(s string) string {
 	// the rest of the name — and matching the whole quoted token makes that
 	// impossible in either order.
 	s = r.scrubArchiveWarningPaths(s)
+	// Command output quoted into daemon-log lines is marked wholesale (#8769).
+	s = markQuotedOutput(s)
 	// Resolve credentials, labels, contextual worktree titles, roots, usernames,
 	// and tmux shapes against the same unmodified text. Their union is redacted:
 	// longest matches choose useful role markers, but every uncovered portion of
@@ -288,82 +290,6 @@ func redactAFTmuxTitle(match string) string {
 	return match[:12] + redactedMarker
 }
 
-// noteSession records a session's tmux name(s) and raw title(s) before they are
-// redacted, so scrubLog can strip them from the log tail. Called on each record
-// while collecting instances, i.e. before collectLog runs.
-func (r *redactor) noteSession(d *session.InstanceData) {
-	r.noteTmuxName(d.TmuxName)
-	r.noteTitle(d.Title)
-	r.noteTitle(d.Worktree.SessionName)
-	// The tree's two title-shaped fields (#8235 PR 3): Parent IS a resolved
-	// session title, and ReportTo is one whenever it is not a reserved
-	// literal ("human" is never user-authored; "root" is an ordinary session
-	// title since the root agent was removed in #8250). Registering them
-	// scrubs the names from the log tail even when the parent or the
-	// report target is a session whose own row is not in the bundle.
-	r.noteTitle(d.Parent)
-	if d.ReportTo != "human" {
-		r.noteTitle(d.ReportTo)
-	}
-	// A sibling worktree path carries a sanitized and possibly truncated title
-	// segment, which can differ byte-for-byte from both display-title fields. It
-	// is still user-authored title data, so register the exact representation the
-	// worktree layer derives. The helper deliberately omits AF's fixed "session"
-	// fallback: that bounded, non-user-authored value remains useful verbatim.
-	r.noteWorktreeTitle(d.Worktree.RepoPath, d.Title)
-	r.noteWorktreeTitle(d.Worktree.RepoPath, d.Worktree.SessionName)
-	r.noteWorktreeSubdirectoryTitle(d.Title)
-	r.noteWorktreeSubdirectoryTitle(d.Worktree.SessionName)
-	// The two roots this record points at. Registered here, beside the titles,
-	// because they are the same kind of fact — something this run knows the name
-	// of and every later pass must be able to recognize — and because collecting
-	// them before ANY record is redacted is what lets one repo shared by several
-	// sessions carry one token (#3588).
-	r.noteRepoRoot(d.Worktree.RepoPath)
-	r.noteWorktreeRoot(d.Worktree.WorktreePath)
-	for _, tab := range d.Tabs {
-		r.noteTmuxName(tab.TmuxName)
-		r.noteTmuxName(tab.SandboxTmux)
-	}
-	// PendingTabs is the durability staging area for metadata-only rows. It uses
-	// the same TabData shape as Tabs, so its names need the same log treatment.
-	for _, tab := range d.PendingTabs {
-		r.noteTmuxName(tab.TmuxName)
-		r.noteTmuxName(tab.SandboxTmux)
-	}
-	// A pending-teardown handle names a tmux session the same way a live tab
-	// does, and the retry logs it on every daemon start until the kill is
-	// confirmed — so the log tail prints these names most often for exactly the
-	// sessions whose teardown is stuck (#2776).
-	for _, cleanup := range d.PendingTabCleanup {
-		r.noteTmuxName(cleanup.TmuxName)
-	}
-	r.notePendingRemoteTabClose(d)
-}
-
-// noteTitle records one raw session title for structured-string and log
-// scrubbing, skipping blanks.
-func (r *redactor) noteTitle(title string) {
-	if strings.TrimSpace(title) == "" {
-		return
-	}
-	if r.titles == nil {
-		r.titles = make(map[string]struct{})
-	}
-	r.titles[title] = struct{}{}
-}
-
-// noteTmuxName records one raw tmux session name for scrubLog, skipping blanks.
-func (r *redactor) noteTmuxName(name string) {
-	if name == "" {
-		return
-	}
-	if r.tmuxNames == nil {
-		r.tmuxNames = make(map[string]struct{})
-	}
-	r.tmuxNames[name] = struct{}{}
-}
-
 // redactInstanceData blanks the free-text and arbitrary-payload fields of a
 // single session record while leaving the structural triage fields (ids,
 // liveness/status, timestamps, git SHAs, counts, flags) intact.
@@ -395,6 +321,8 @@ func (r *redactor) redactInstanceData(d *session.InstanceData) {
 	// redacting it field by field, keeps a second copy of those locators out of the
 	// bundle.
 	d.Placement = nil
+	// A move (#8656) keeps only what clients see: its phase and backends.
+	d.Move = d.Move.ForClients()
 	if d.Title != "" {
 		d.Title = redactedMarker
 	}
@@ -512,6 +440,7 @@ func (r *redactor) redactInstanceData(d *session.InstanceData) {
 		if d.PendingAccountSwap.CarrySourceAccount != "" {
 			d.PendingAccountSwap.CarrySourceAccount = redactedMarker
 		}
+		redactRequireCarryOrigin(d.PendingAccountSwap)
 		// The same provider conversation id AgentConversation.ID is cleared for,
 		// and cleared the same way rather than marked: it is a resumable handle,
 		// so its VALUE is the sensitive part and its presence is not worth
@@ -610,6 +539,7 @@ func (r *redactor) redactInstanceData(d *session.InstanceData) {
 	if d.SetupHookFailed != "" {
 		d.SetupHookFailed = redactedMarker
 	}
+	d.SetupRunning = redactSetupRunning(d.SetupRunning) // same class as the note above (#5571 W2.6)
 	// AccountRefresh is the credential broker's verdict (#8340): it names the
 	// account and can quote a credential path under the AF home or the token
 	// endpoint's error text. Never token material, but user-chosen text.
@@ -941,7 +871,7 @@ func (r *redactor) redactTask(t task.Task) redactedTask {
 		ProjectPath:   r.collapsePathField(t.ProjectPath),
 		Program:       redactProgram(t.Program),
 		Enabled:       t.Enabled,
-		LastRunStatus: r.scrubUnstructured(t.LastRunStatus),
+		LastRunStatus: r.scrubUnstructured(markQuotedOutput(t.LastRunStatus)),
 		DroppedEvents: t.DroppedEvents,
 	}
 	if t.TargetSession != "" {

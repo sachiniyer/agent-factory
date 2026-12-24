@@ -60,10 +60,7 @@ func (m *Manager) resolveTaskDelivery(repoID, workspace string, req DeliverPromp
 			agent = ""
 		}
 	} else {
-		// TaskOrigin: the task's real create ignores a personal default
-		// backend, so this prediction must too (#8698).
-		kind, err := createBackendKind(CreateSessionRequest{Host: req.Host, TaskOrigin: true}, workspace)
-		if err != nil || kind != session.BackendLocal {
+		if taskCreateLandsOffBox(req, workspace) {
 			return task.DeliverPrompt
 		}
 		program := req.Program
@@ -73,6 +70,17 @@ func (m *Manager) resolveTaskDelivery(repoID, workspace string, req DeliverPromp
 		agent = launchAgent(req.RepoPath, program)
 	}
 	return resolveDefaultDelivery("", req.Title, agent, len(req.Prompt))
+}
+
+// taskCreateLandsOffBox reports whether auto-creating req's missing target
+// would place it anywhere but this machine, or cannot say. It asks the same
+// question the task's real create does, as a task (TaskOrigin): the task's
+// --host, else the repo's backend, else local. A personal default_backend
+// plays no part, because task creates never follow it (#8698), so a remote
+// default_backend does not turn a host-less task's mail into typing.
+func taskCreateLandsOffBox(req DeliverPromptRequest, workspace string) bool {
+	kind, err := createBackendKind(CreateSessionRequest{Host: req.Host, TaskOrigin: true}, workspace)
+	return err != nil || kind != session.BackendLocal
 }
 
 // launchAgent is the agent program launches in path's project once
@@ -142,7 +150,7 @@ func (m *Manager) deliverTaskMail(repoID, workspace string, req DeliverPromptReq
 		// A session created off this machine cannot be known to get a callback
 		// until it exists; creating it first would leave a prompt-less session
 		// every later run refuses. Refuse before anything is made.
-		if kind, err := createBackendKind(CreateSessionRequest{Host: req.Host, TaskOrigin: true}, workspace); err != nil || kind != session.BackendLocal {
+		if taskCreateLandsOffBox(req, workspace) {
 			return "", session.InstanceData{}, taskMailUnreadableError(req.Title, "it would be created off this machine, where af cannot know it will get an af callback before it exists")
 		}
 		createReq := req

@@ -3,6 +3,7 @@ package daemon
 import (
 	"encoding/json"
 	"fmt"
+	"github.com/sachiniyer/agent-factory/cmd/cmd_test"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -28,6 +29,9 @@ func TestMain(m *testing.M) {
 	// exactly as production starts it under af. First, like main: the shell
 	// must inherit the environment the test set, untouched.
 	watchlifeline.HandleExec()
+	// #8109: mock executors script no session environment, so they model an
+	// unmarked tmux session (kept as ours); real executors keep the home check.
+	sessiontmux.SetUnmarkedExecutorsForTest(cmd_test.IsMock)
 	sessionenv.HandleInternalExec()
 	sessiontmux.HandleDedicatedServerExec()
 	// A re-exec of this test binary standing in for code-server (see
@@ -92,6 +96,10 @@ func TestMain(m *testing.M) {
 	// pin the paste path into claude fixtures, so they keep typing; the
 	// default's own tests restore the real rule (useRealDeliveryDefault).
 	resolveDefaultDelivery = func(_, _, _ string, _ int) string { return task.DeliverPrompt }
+	// #8753: the limit resume's due-time screen read has no pane in a fixture;
+	// an unreadable screen resumes as before. Tests that drive the self-resume
+	// rule install a screen (withLimitResumeScreen).
+	limitResumeScreen = func(*session.Instance) (string, error) { return "", errNoLimitResumeScreen }
 	log.Initialize(false)
 	code := m.Run()
 	log.Close()

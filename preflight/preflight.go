@@ -343,33 +343,101 @@ func resolveExecutable(exe string) (string, error) {
 // LocalSessionPrereqs verifies the prerequisites needed before creating a
 // local tmux-backed session. Remote hook sessions intentionally skip this.
 func LocalSessionPrereqs(cfg *config.Config, agent string) error {
-	if _, err := CheckTmux(); err != nil {
-		return err
-	}
-	if _, err := CheckProgram(cfg, agent); err != nil {
-		return ProgramError(agent, config.ResolveProgram(cfg, agent), err)
-	}
-	return nil
+	return LocalSessionPrereqsConfirmed(cfg, agent, "", nil)
 }
 
-// LocalSessionPrereqsAt is LocalSessionPrereqs for a caller that is not the
-// process the session launches from — the daemon validating a remote create. A
-// relative program_overrides path resolves against the directory the launch
-// uses (the session's repo or workspace), never the checking process's own
-// working directory (#5779). An empty workingDir keeps LocalSessionPrereqs's
-// behaviour.
-func LocalSessionPrereqsAt(cfg *config.Config, agent, workingDir string) error {
-	if workingDir == "" {
-		return LocalSessionPrereqs(cfg, agent)
-	}
+// ShellFinds reports whether the shell the pane runs under finds an executable
+// by name; answered is false when it could not tell.
+type ShellFinds func(name string) (found, answered bool)
+
+// LocalSessionPrereqsConfirmed is LocalSessionPrereqs for a checker that is not
+// the process the session launches from — the daemon validating a create. A
+// relative program_overrides path resolves against workingDir, the directory
+// the launch uses, never the checker's own working directory (#5779); an empty
+// workingDir checks from this process's own working directory. The checker's
+// PATH may be older than the pane's — the daemon's was captured at
+// `af daemon install` (#6404) — so a not-found bare name is confirmed with confirm
+// before it refuses: the create goes ahead unless the shell also answers
+// absent. A found agent never starts a shell. A nil confirm refuses on the
+// checker's PATH alone.
+func LocalSessionPrereqsConfirmed(cfg *config.Config, agent, workingDir string, confirm ShellFinds) error {
 	if _, err := CheckTmux(); err != nil {
 		return err
 	}
-	command := config.ResolveProgram(cfg, agent)
-	if _, err := CheckCommandAt(command, workingDir); err != nil {
-		return ProgramError(agent, command, err)
+	check, err := checkProgramAt(cfg, agent, workingDir)
+	if err == nil {
+		return nil
 	}
-	return nil
+	if confirm != nil && isNotFound(err) {
+		if name := shellConfirmable(check); name != "" {
+			if found, answered := confirm(name); found || !answered {
+				return nil
+			}
+			return fmt.Errorf("%w (Checked the daemon's PATH and your shell's. If you installed the agent after `af daemon install`, run it again so the daemon picks up the new PATH.)",
+				MissingProgramError(cfg, agent, workingDir, err))
+		}
+	}
+	return MissingProgramError(cfg, agent, workingDir, err)
+}
+
+// shellConfirmable is the bare name a not-found check may ask the shell about,
+// or "" when the miss is not a PATH question (a path-qualified command).
+func shellConfirmable(check *ProgramCheck) string {
+	name := check.Executable
+	if check.ShellExecutable != "" && check.ShellPath == "" {
+		name = check.ShellExecutable // the wrapper is what was missing
+	}
+	if name == "" || strings.ContainsRune(name, filepath.Separator) || strings.HasPrefix(name, "~") {
+		return ""
+	}
+	return name
+}
+
+// checkProgramAt runs the program check a local create runs for agent.
+func checkProgramAt(cfg *config.Config, agent, workingDir string) (*ProgramCheck, error) {
+	command := config.ResolveProgram(cfg, agent)
+	if workingDir == "" {
+		return CheckCommand(command)
+	}
+	return CheckCommandAt(command, workingDir)
+}
+
+// ProgramNotFound reports whether a local create of agent would be refused
+// because its executable is absent — only that. Any other failure (a launch
+// directory that did not answer, an unparsable override) is not proof the agent
+// is missing, so it reports false (#6427). confirm is applied to a miss exactly
+// as LocalSessionPrereqsConfirmed applies it, so the answer matches the create's.
+func ProgramNotFound(cfg *config.Config, agent, workingDir string, confirm ShellFinds) bool {
+	check, err := checkProgramAt(cfg, agent, workingDir)
+	if !isNotFound(err) {
+		return false
+	}
+	if name := shellConfirmable(check); confirm != nil && name != "" {
+		found, answered := confirm(name)
+		return !found && answered
+	}
+	return true
+}
+
+// MissingProgramError is ProgramError for a local create whose check failed
+// with cause. When the agent is not installed it also names the supported
+// agents that are, and how to choose one (#6404, #6427). It only suggests:
+// nothing is switched and no config is written.
+func MissingProgramError(cfg *config.Config, agent, workingDir string, cause error) error {
+	command := config.ResolveProgram(cfg, agent)
+	if !isNotFound(cause) {
+		return ProgramError(agent, command, cause)
+	}
+	installed := []string{}
+	for _, other := range tmux.SupportedPrograms {
+		if other == agent {
+			continue
+		}
+		if _, err := checkProgramAt(cfg, other, workingDir); err == nil {
+			installed = append(installed, other)
+		}
+	}
+	return programError(agent, command, cause, installed)
 }
 
 // ProgramError renders the actionable user-facing error for an agent that
@@ -379,6 +447,12 @@ func LocalSessionPrereqsAt(cfg *config.Config, agent, workingDir string) error {
 // with a chmod hint (fix: chmod +x, NOT reinstall), and anything else reports
 // the actual error rather than a misleading not-installed message (#2010).
 func ProgramError(agent, command string, cause error) error {
+	return programError(agent, command, cause, nil)
+}
+
+// programError is ProgramError with the supported agents found installed, for
+// a not-found cause: nil when they were not looked for.
+func programError(agent, command string, cause error, installed []string) error {
 	name := agentDisplayName(agent)
 	supported := isSupportedAgent(agent)
 
@@ -406,8 +480,17 @@ func ProgramError(agent, command string, cause error) error {
 		if !supported {
 			installWord = "it"
 		}
-		return fmt.Errorf("%s is not installed or not on PATH (resolved command: %q). Install %s, choose another agent, or %s. Details: %v",
-			subject, command, installWord, remediation, cause)
+		switch {
+		case installed == nil:
+			return fmt.Errorf("%s is not installed or not on PATH (resolved command: %q). Install %s, choose another agent, or %s. Details: %v",
+				subject, command, installWord, remediation, cause)
+		case len(installed) == 0:
+			return fmt.Errorf("%s is not installed or not on PATH (resolved command: %q), and no other supported agent (%s) was found either. Install %s, or %s. Details: %v",
+				subject, command, tmux.SupportedProgramsString(), installWord, remediation, cause)
+		default:
+			return fmt.Errorf("%s is not installed or not on PATH (resolved command: %q). Installed: %s. Choose one for this session, or make it your default: af config set default_program %s. Or install %s, or %s. Details: %v",
+				subject, command, strings.Join(installed, ", "), installed[0], installWord, remediation, cause)
+		}
 	default:
 		return fmt.Errorf("%s could not be started (resolved command: %q). Choose another agent, or %s. Details: %v",
 			subject, command, remediation, cause)

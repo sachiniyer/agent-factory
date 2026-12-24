@@ -66,10 +66,10 @@ func TestGuidanceFollowsTheCapabilityProjection(t *testing.T) {
 			assert.Equal(t, selfArchive, strings.Contains(ref, "archive --self"), "self-archive")
 			assert.Equal(t, !tc.callbackUnavailable, strings.Contains(ref, "af sessions whoami"), "callback verbs")
 
-			// The proposal routes admit no sandbox credential
-			// (TestSandboxScopeTableIsPinned in daemon), so only an agent in a
-			// local worktree, which calls af over the host's own socket, is
-			// taught their verbs or given the proposal skill.
+			// Only an agent in a local worktree, which calls af over the
+			// host's own socket, is taught to start proposals. An in-sandbox
+			// instance is taught its working copy instead
+			// (TestInSandboxInstanceRendersFromTheRemoteProjection).
 			hostStores := !tc.callbackUnavailable && tc.caps.Workspace == WorkspaceLocalWorktree
 			g := guidanceCapsFor(tc.callbackUnavailable, tc.caps)
 			for _, verb := range []string{"af proposal start"} {
@@ -96,8 +96,18 @@ func TestInSandboxInstanceRendersFromTheRemoteProjection(t *testing.T) {
 	assert.False(t, caps.Shell, "the daemon refuses shell tabs on a remote workspace")
 	assert.True(t, caps.VSCode, "the host runs the editor for a remote workspace (W5.4)")
 	assert.True(t, caps.Web, "an external HTTPS web tab works on a remote workspace")
-	assert.False(t, caps.HostStores, "the sandbox credential reaches no proposal route")
-	assert.NotContains(t, caps.Reference(), "af proposal")
+	assert.False(t, caps.HostStores, "the in-sandbox af cannot reach the store's files")
+	assert.True(t, caps.ProposalCopy, "the in-sandbox af keeps a proposal working copy (#8654)")
+	ref := caps.Reference()
+	assert.Contains(t, ref, afUsageProposalsSandbox)
+	assert.NotContains(t, ref, "af proposal start")
+	assert.NotContains(t, ref, "\n\n\n")
+	skill := pluginSkills(caps)[afProposalSkillName]
+	assert.Contains(t, skill, afUsageProposalsSandbox)
+	assert.NotContains(t, skill, "af proposal start")
+	noCopy := caps
+	noCopy.ProposalCopy = false
+	assert.NotEqual(t, noCopy.key(), caps.key(), "the working-copy variant gets its own generated file")
 
 	local := (&Instance{}).guidanceCaps()
 	assert.Equal(t, fullGuidanceCaps, local)

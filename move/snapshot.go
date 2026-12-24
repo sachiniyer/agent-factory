@@ -9,6 +9,7 @@ package move
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -31,6 +32,13 @@ var snapshotAfterRef = func() {}
 // would let two concurrent moves clobber each other.
 func SnapshotRef(sessionKey string) string {
 	return "refs/af-move/" + sessionKey + "/snapshot"
+}
+
+// FetchedHeadRef is where a move back to local fetches the sandbox's branch
+// before it may move the local one (#8656): private and per session, like
+// SnapshotRef, and removed with it by RemoveLeftovers.
+func FetchedHeadRef(sessionKey string) string {
+	return "refs/af-move/" + sessionKey + "/head"
 }
 
 const snapshotMessage = "af: move snapshot (uncommitted + untracked work)"
@@ -65,6 +73,25 @@ func (s *Snapshot) Cleanup() {
 	}
 }
 
+// VerifyLocal makes worktree — a checkout of the snapshot's branch at Head, on
+// this machine — hold the snapshot's working tree with nothing staged, and
+// proves it: OverlayCommand and VerifyCommand in Go. It returns the tree.
+func (s *Snapshot) VerifyLocal(ctx context.Context, worktree string) (string, error) {
+	if s.Dirty {
+		if _, err := git(ctx, worktree, nil, "read-tree", "-u", "--reset", s.Commit); err != nil {
+			return "", err
+		}
+		if _, err := git(ctx, worktree, nil, "reset", "-q"); err != nil {
+			return "", err
+		}
+	}
+	tree, err := workingTree(ctx, worktree)
+	if err != nil {
+		return "", err
+	}
+	return tree, s.CheckTree(tree)
+}
+
 // OverlayCommand is the shell snippet that, run inside the seeded sandbox
 // workspace (cwd = the worktree on the branch), makes the working tree equal
 // the snapshot while leaving HEAD at the branch tip and nothing staged, so the
@@ -76,12 +103,12 @@ func (s *Snapshot) OverlayCommand() string {
 	return fmt.Sprintf("git read-tree -u --reset %s && git reset -q", s.Commit)
 }
 
-// TakeSnapshot snapshots the worktree at worktree on branch into a bundle
-// written under dir. It never modifies the worktree, its index, the branch, or
-// any shared ref: the working tree is captured through a throwaway index file.
-// .gitignored files are deliberately not captured — they are the move
-// script's job.
-func TakeSnapshot(ctx context.Context, worktree, branch, sessionKey, dir string) (*Snapshot, error) {
+// DescribeSnapshot is TakeSnapshot without the bundle: the same refusals, the
+// branch's head and the working tree's tree, written nowhere — no bundle file
+// and no ref (the snapshot commit, when the tree is dirty, is a dangling
+// object). Its Commit carries the time it was made, so two descriptions of one
+// tree compare by Branch, Head and Tree. A move's recheck uses it.
+func DescribeSnapshot(ctx context.Context, worktree, branch, sessionKey string) (*Snapshot, error) {
 	if strings.TrimSpace(branch) == "" {
 		return nil, fmt.Errorf("move snapshot: session has no branch")
 	}
@@ -93,59 +120,18 @@ func TakeSnapshot(ctx context.Context, worktree, branch, sessionKey, dir string)
 	if err != nil {
 		return nil, fmt.Errorf("move snapshot: branch %q not found in %s: %w", branch, worktree, err)
 	}
+	if err := refuseOffBranch(ctx, worktree, branch); err != nil {
+		return nil, err
+	}
 	if err := refuseShallow(ctx, worktree); err != nil {
 		return nil, err
 	}
 	if err := refuseDirtySubmodules(ctx, worktree); err != nil {
 		return nil, err
 	}
-	gitDir, err := git(ctx, worktree, nil, "rev-parse", "--git-dir")
+	tree, err := workingTree(ctx, worktree)
 	if err != nil {
 		return nil, err
-	}
-	if !filepath.IsAbs(gitDir) {
-		gitDir = filepath.Join(worktree, gitDir)
-	}
-	tmpIdx, err := os.CreateTemp(gitDir, "af-move-index-*")
-	if err != nil {
-		return nil, fmt.Errorf("move snapshot: cannot create temporary index: %w", err)
-	}
-	tmpIdx.Close()
-	defer os.Remove(tmpIdx.Name())
-	// An empty file is not a valid index; start from the real one so unchanged
-	// paths are not re-hashed, then fold the whole working tree in.
-	realIdx, err := git(ctx, worktree, nil, "rev-parse", "--path-format=absolute", "--git-path", "index")
-	if err != nil {
-		return nil, err
-	}
-	if data, rerr := os.ReadFile(realIdx); rerr == nil {
-		if werr := os.WriteFile(tmpIdx.Name(), data, 0o600); werr != nil {
-			return nil, werr
-		}
-	} else if rerr := os.Remove(tmpIdx.Name()); rerr != nil {
-		return nil, rerr
-	}
-	env := []string{"GIT_INDEX_FILE=" + tmpIdx.Name()}
-	realGitlinks, err := gitlinks(ctx, worktree, nil)
-	if err != nil {
-		return nil, err
-	}
-	// Flags that hide a modified file from `git add -A` live in the copied index.
-	if err := clearHidingFlags(ctx, worktree, env); err != nil {
-		return nil, err
-	}
-	if _, err := git(ctx, worktree, env, "add", "-A"); err != nil {
-		return nil, fmt.Errorf("move snapshot: staging the working tree failed: %w", err)
-	}
-	if err := refuseEmbeddedRepos(ctx, worktree, env, realGitlinks); err != nil {
-		return nil, err
-	}
-	if err := verifyStaged(ctx, worktree, env); err != nil {
-		return nil, err
-	}
-	tree, err := git(ctx, worktree, env, "write-tree")
-	if err != nil {
-		return nil, fmt.Errorf("move snapshot: writing the tree failed: %w", err)
 	}
 	headTree, err := git(ctx, worktree, nil, "rev-parse", head+"^{tree}")
 	if err != nil {
@@ -161,6 +147,20 @@ func TakeSnapshot(ctx context.Context, worktree, branch, sessionKey, dir string)
 			return nil, fmt.Errorf("move snapshot: writing the snapshot commit failed: %w", err)
 		}
 	}
+	return &Snapshot{Branch: branch, Head: head, Tree: tree, Commit: commit, Dirty: commit != head, Ref: ref}, nil
+}
+
+// TakeSnapshot snapshots the worktree at worktree on branch into a bundle
+// written under dir. It never modifies the worktree, its index, the branch, or
+// any shared ref: the working tree is captured through a throwaway index file.
+// .gitignored files are deliberately not captured — they are the move
+// script's job.
+func TakeSnapshot(ctx context.Context, worktree, branch, sessionKey, dir string) (*Snapshot, error) {
+	snap, err := DescribeSnapshot(ctx, worktree, branch, sessionKey)
+	if err != nil {
+		return nil, err
+	}
+	ref, commit := snap.Ref, snap.Commit
 
 	// The snapshot commit is dangling; bundling needs a ref, per session, for the
 	// bundle's lifetime only. The empty old value makes creation fail rather than
@@ -185,7 +185,129 @@ func TakeSnapshot(ctx context.Context, worktree, branch, sessionKey, dir string)
 		os.Remove(f.Name())
 		return nil, fmt.Errorf("move snapshot: bundling failed: %w", err)
 	}
-	return &Snapshot{Branch: branch, Head: head, Tree: tree, Commit: commit, Dirty: commit != head, Ref: ref, BundlePath: f.Name()}, nil
+	snap.BundlePath = f.Name()
+	return snap, nil
+}
+
+// CheckMovable runs the snapshot's refusals without writing a bundle or any
+// ref — the dry probe a move's admission asks before it stops the agent, so the
+// common refusals (a missing branch, a shallow clone, a dirty submodule, a nested
+// repository, an uncovered path) cost nothing.
+func CheckMovable(ctx context.Context, worktree, branch string) error {
+	if _, err := git(ctx, worktree, nil, "rev-parse", "--verify", "--quiet", "refs/heads/"+branch+"^{commit}"); err != nil {
+		return fmt.Errorf("move snapshot: branch %q not found in %s: %w", branch, worktree, err)
+	}
+	if err := refuseOffBranch(ctx, worktree, branch); err != nil {
+		return err
+	}
+	if err := refuseShallow(ctx, worktree); err != nil {
+		return err
+	}
+	if err := refuseDirtySubmodules(ctx, worktree); err != nil {
+		return err
+	}
+	_, err := workingTree(ctx, worktree)
+	return err
+}
+
+// RemoveLeftovers removes what a move of sessionKey may have left behind when
+// its process died: the snapshot ref in the user's repository (normally removed
+// as soon as the bundle is written) and the bundle directory, which holds the
+// session's uncommitted work. Run once the move is settled.
+func RemoveLeftovers(repo, sessionKey, dir string) error {
+	var errs []error
+	if repo != "" && validSessionKey(sessionKey) {
+		for _, ref := range []string{SnapshotRef(sessionKey), FetchedHeadRef(sessionKey)} {
+			if _, err := Git(repo, "update-ref", "-d", ref); err != nil {
+				if _, verr := Git(repo, "rev-parse", "--verify", "--quiet", ref); verr == nil {
+					errs = append(errs, err)
+				}
+			}
+		}
+	}
+	if dir != "" {
+		errs = append(errs, os.RemoveAll(dir))
+	}
+	return errors.Join(errs...)
+}
+
+// workingTree hashes the worktree's whole working tree — tracked, uncommitted
+// and untracked, ignored files excluded — through a throwaway index, leaving the
+// real index and the worktree untouched. It is the snapshot's tree, and the
+// source recheck's (SourceUnchanged), so the two can never disagree on what
+// "unchanged" means.
+func workingTree(ctx context.Context, worktree string) (string, error) {
+	gitDir, err := git(ctx, worktree, nil, "rev-parse", "--git-dir")
+	if err != nil {
+		return "", err
+	}
+	if !filepath.IsAbs(gitDir) {
+		gitDir = filepath.Join(worktree, gitDir)
+	}
+	tmpIdx, err := os.CreateTemp(gitDir, "af-move-index-*")
+	if err != nil {
+		return "", fmt.Errorf("move snapshot: cannot create temporary index: %w", err)
+	}
+	tmpIdx.Close()
+	defer os.Remove(tmpIdx.Name())
+	// An empty file is not a valid index; start from the real one so unchanged
+	// paths are not re-hashed, then fold the whole working tree in.
+	realIdx, err := git(ctx, worktree, nil, "rev-parse", "--path-format=absolute", "--git-path", "index")
+	if err != nil {
+		return "", err
+	}
+	if data, rerr := os.ReadFile(realIdx); rerr == nil {
+		if werr := os.WriteFile(tmpIdx.Name(), data, 0o600); werr != nil {
+			return "", werr
+		}
+		// The copy keeps the real index's mtime: git treats an entry whose file
+		// is not older than the index as racily clean and re-reads its content.
+		// A copy stamped "now" would make a same-size edit made in the second the
+		// index was written look unchanged, and the snapshot would drop it.
+		if st, serr := os.Stat(realIdx); serr == nil {
+			if cerr := os.Chtimes(tmpIdx.Name(), st.ModTime(), st.ModTime()); cerr != nil {
+				return "", cerr
+			}
+		}
+	} else if rerr := os.Remove(tmpIdx.Name()); rerr != nil {
+		return "", rerr
+	}
+	env := []string{"GIT_INDEX_FILE=" + tmpIdx.Name()}
+	realGitlinks, err := gitlinks(ctx, worktree, nil)
+	if err != nil {
+		return "", err
+	}
+	// Flags that hide a modified file from `git add -A` live in the copied index.
+	if err := clearHidingFlags(ctx, worktree, env); err != nil {
+		return "", err
+	}
+	if _, err := git(ctx, worktree, env, "add", "-A"); err != nil {
+		if sparse, _ := git(ctx, worktree, nil, "config", "--bool", "core.sparseCheckout"); sparse == "true" {
+			// git refuses paths outside the cone with a message about its own
+			// flags: name the reason instead.
+			return "", fmt.Errorf("move snapshot: the checkout %s is sparse (git sparse-checkout) and has files outside its cone, which a move cannot stage; run `git sparse-checkout disable` there and move again", worktree)
+		}
+		return "", fmt.Errorf("move snapshot: staging the working tree failed: %w", err)
+	}
+	if err := refuseEmbeddedRepos(ctx, worktree, env, realGitlinks); err != nil {
+		return "", err
+	}
+	if err := verifyStaged(ctx, worktree, env); err != nil {
+		return "", err
+	}
+	tree, err := git(ctx, worktree, env, "write-tree")
+	if err != nil {
+		return "", fmt.Errorf("move snapshot: writing the tree failed: %w", err)
+	}
+	return tree, nil
+}
+
+// Git runs git in dir for a caller outside the package (the release of a moved
+// worktree), with the same environment and error shape as the snapshot's own.
+func Git(dir string, args ...string) (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), cleanupTimeout)
+	defer cancel()
+	return git(ctx, dir, nil, args...)
 }
 
 func git(ctx context.Context, dir string, env []string, args ...string) (string, error) {
@@ -267,6 +389,24 @@ func refuseDirtySubmodules(ctx context.Context, worktree string) error {
 	return nil
 }
 
+// refuseOffBranch fails unless the worktree has branch checked out. The
+// snapshot takes its head from the branch but its tree from the working tree,
+// so a worktree on another branch would carry that branch's tree as
+// uncommitted work and leave its commits out of the bundle.
+func refuseOffBranch(ctx context.Context, worktree, branch string) error {
+	head, err := git(ctx, worktree, nil, "symbolic-ref", "-q", "HEAD")
+	if err == nil && head == "refs/heads/"+branch {
+		return nil
+	}
+	what, work := "HEAD is detached", "the detached HEAD's work"
+	if err == nil {
+		what, work = strings.TrimPrefix(head, "refs/heads/")+" is checked out", "that branch's work"
+	}
+	// Committed work on the other branch does not move either: only the
+	// session's branch is bundled.
+	return fmt.Errorf("move snapshot: %s in %s, not on the session's branch %s; merge or cherry-pick %s into %s (or push it), then check out %s and try again", what, worktree, branch, work, branch, branch)
+}
+
 // refuseShallow fails for a shallow source: its bundle lacks the ancestors past
 // the shallow boundary, so the destination's fetch of it would fail after the
 // move reported success. Refusing up front costs nothing.
@@ -280,9 +420,6 @@ func refuseShallow(ctx context.Context, worktree string) error {
 	}
 	return nil
 }
-
-// CheckShallow is refuseShallow for callers outside a snapshot (the dry run).
-func CheckShallow(ctx context.Context, worktree string) error { return refuseShallow(ctx, worktree) }
 
 // clearHidingFlags clears assume-unchanged and skip-worktree on every index
 // entry whose file exists on disk, in the temporary index only. Those flags make
@@ -393,7 +530,9 @@ func verifyStaged(ctx context.Context, worktree string, env []string) error {
 // prints the tree its working tree hashes to (untracked ignored files excluded,
 // tracked ones kept, as in the snapshot). CheckTree compares the output.
 func (s *Snapshot) VerifyCommand() string {
-	// Built the way the snapshot was: start from the destination's own index (so
+	// Built the way the snapshot was: start from a copy of the destination's own
+	// index that keeps its mtime (cp -p, as workingTree does, so git's racy-entry
+	// check still re-reads a same-size edit made in the index's second) (so
 	// tracked files stay in the set even when they match an ignore rule), clear the
 	// assume-unchanged and skip-worktree flags it carries for files present on disk
 	// (they make add -A skip a file the move script changed, so a stale destination
@@ -403,7 +542,7 @@ func (s *Snapshot) VerifyCommand() string {
 	// xargs -0, update-index -z), so quoting never reaches the shell and the
 	// existence test and the clear see exactly the same list.
 	return `d=$(mktemp -d) && idx=$(git rev-parse --path-format=absolute --git-path index) && top=$(git rev-parse --show-toplevel) && ` +
-		`{ [ ! -f "$idx" ] || cp "$idx" "$d/index"; } && ` +
+		`{ [ ! -f "$idx" ] || cp -p "$idx" "$d/index"; } && ` +
 		`{ cd "$top" && git ls-files -v -z | xargs -0 sh -c 'for l in "$@"; do case "$l" in [a-zS]\ *) p=${l#??}; if [ -e "$p" ] || [ -L "$p" ]; then printf "%s\0" "$p"; fi;; esac; done' sh > "$d/hidden"; } && ` +
 		`export GIT_INDEX_FILE="$d/index" && git update-index --no-assume-unchanged -z --stdin < "$d/hidden" && git update-index --no-skip-worktree -z --stdin < "$d/hidden" && ` +
 		`git add -A && git write-tree; rc=$?; rm -rf "$d"; exit $rc`

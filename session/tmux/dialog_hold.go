@@ -65,6 +65,12 @@ const (
 	// — it is the agent's ordinary question, not a launch dialog — but a
 	// send refused into it names it.
 	DialogHoldCodexApproval DialogHoldKind = "codex-approval"
+	// DialogHoldClaudeMenu: a working Claude Code agent showing one of its
+	// own pickers — its multiple-choice question, a permission prompt,
+	// /model, /config (#8808). af never answers it and raises no notice for
+	// it: the menu is the user's, often opened by them while attached. A
+	// send refused into it names it, and the hold ends when the menu closes.
+	DialogHoldClaudeMenu DialogHoldKind = "claude-menu"
 	// DialogHoldCodexOther: any other codex screen the gate holds.
 	DialogHoldCodexOther DialogHoldKind = "codex-other"
 )
@@ -79,6 +85,7 @@ var dialogHoldSubjects = map[DialogHoldKind]string{
 	DialogHoldFirstRun:         "a first-run setup screen it won't answer on its own",
 	DialogHoldBypass:           "a bypass-permissions acceptance it won't answer on its own",
 	DialogHoldOther:            "a Claude Code dialog it can't read",
+	DialogHoldClaudeMenu:       "an open Claude Code menu or question it won't type into",
 	DialogHoldCodexTrust:       "a Codex folder-trust screen it can't answer",
 	DialogHoldCodexHooks:       "a Codex hooks review it won't answer on its own",
 	DialogHoldCodexApproval:    "a Codex approval prompt it won't answer on its own",
@@ -91,14 +98,15 @@ var dialogHoldSubjects = map[DialogHoldKind]string{
 // deliver can leave one on screen for the user instead of spending its
 // dismissal budget on it (#8341).
 func DialogHoldAwaitsUser(kind DialogHoldKind) bool {
-	return kind == DialogHoldCodexHooks || kind == DialogHoldCodexApproval
+	return kind == DialogHoldCodexHooks || kind == DialogHoldCodexApproval || kind == DialogHoldClaudeMenu
 }
 
 // dialogHoldRaisesNotice reports whether a settled hold of kind becomes a
 // notice. A codex approval prompt is the agent's ordinary mid-run question,
-// which the session's own status already shows.
+// which the session's own status already shows. A Claude Code menu is the
+// user's own, or the agent's question to them (#8808).
 func dialogHoldRaisesNotice(kind DialogHoldKind) bool {
-	return kind != DialogHoldCodexApproval
+	return kind != DialogHoldCodexApproval && kind != DialogHoldClaudeMenu
 }
 
 // KnownDialogHoldKind returns kind when it is one of the set, and
@@ -144,16 +152,36 @@ func DialogHoldReason(kind DialogHoldKind, width, height int) string {
 }
 
 // DialogHoldCreateRemedy is the advice a create gives when its dismissal
-// budget ran out on a hold of kind. The pane is torn down on that error, so
-// it never says to answer the screen there.
-func DialogHoldCreateRemedy(kind DialogHoldKind) string {
+// budget ran out on a hold of kind, in the repository repo ("" when unknown).
+// The pane is torn down on that error, so it never says to answer the screen
+// there. A wider pane is the remedy only when the pane cut the screen off: a
+// screen of a shape af does not know yet holds at any size (#8801), and the
+// worktree the create made is gone with the pane, so the way past it is the
+// repository itself.
+//
+//   - A folder-trust dialog: trusting the repository once by hand clears it
+//     for every worktree of it, as Claude Code 2.1.341 and later ask about
+//     the repository from a worktree.
+//   - An MCP server dialog: Claude Code records that answer for the folder it
+//     was given in, which a later create's worktree is not, so only a pane
+//     that cut the dialog off has a remedy.
+//   - Any other screen: answer it once in the repository.
+func DialogHoldCreateRemedy(kind DialogHoldKind, repo string) string {
+	where := "the repository"
+	if repo != "" {
+		where = repo
+	}
 	switch KnownDialogHoldKind(kind) {
 	case DialogHoldCodexHooks:
 		return "create the session without a prompt and answer the review in its agent tab, or start codex with --dangerously-bypass-hook-trust, and retry"
-	case DialogHoldCodexApproval:
+	case DialogHoldCodexApproval, DialogHoldClaudeMenu:
 		return "answer it in the session's agent tab and retry"
+	case DialogHoldFolderPartial, DialogHoldFolderUnreadable:
+		return "widen the pane or window if it cuts the dialog off; otherwise run claude once in " + where + ", trust it there, and retry"
+	case DialogHoldMCPPartial, DialogHoldMCPUnreadable, DialogHoldCodexTrust:
+		return "widen the pane or window if it cuts the dialog off, and retry"
 	}
-	return "widen the pane or window and retry"
+	return "start the agent once in " + where + " yourself, answer the screen there, and retry"
 }
 
 // DialogHoldSendHint is what a send refused into a hold of kind adds to "answer
@@ -363,7 +391,10 @@ func (t *TmuxSession) HeldDialogKind() DialogHoldKind {
 // The pane is identified lazily — once when a settled hold is raised, and
 // once per settle time while a notice is up: a hold whose capture keeps
 // changing costs no tmux call beyond the gate's own capture (#7648).
-func (t *TmuxSession) recordDialogHold(content string, keysBefore uint64, held bool) {
+//
+// liveMenu says the gate held through its live-menu clause (#8808), which
+// claudeDialogHoldKind cannot tell from a launch dialog by the screen alone.
+func (t *TmuxSession) recordDialogHold(content string, keysBefore uint64, held, liveMenu bool) {
 	program := DetectAgentFromCommand(t.programCmd())
 	if program != ProgramClaude && program != ProgramCodex {
 		return
@@ -374,9 +405,12 @@ func (t *TmuxSession) recordDialogHold(content string, keysBefore uint64, held b
 	}
 	now := claudeTrustNow()
 	var kind DialogHoldKind
-	if program == ProgramCodex {
+	switch {
+	case program == ProgramCodex:
 		kind = codexDialogHoldKind(content)
-	} else {
+	case liveMenu:
+		kind = DialogHoldClaudeMenu
+	default:
 		kind = claudeDialogHoldKind(claudeScreenOf(content))
 	}
 	if !dialogHoldRaisesNotice(kind) {

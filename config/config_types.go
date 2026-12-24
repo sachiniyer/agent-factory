@@ -277,6 +277,15 @@ type Config struct {
 	// destination. Global-only — af executes against these and sends credentials
 	// to them, so no repo layer can set or extend it. See HostConfig.
 	Hosts map[string]HostConfig `json:"hosts,omitempty" toml:"hosts,omitempty"`
+	// DefaultBackend is the backend a create runs on when it names none and the
+	// repo's checked-in config sets no `backend` (#5571 W10.6). Empty means
+	// local, exactly as before the key existed: it is explicit only, and no
+	// other key (hosts, default_host, sandbox.ssh) ever sets it. Admitted
+	// globally and in the personal per-project layer, never in-repo — the repo
+	// already chooses with `backend`, which outranks this. The value is checked
+	// where it is used (session.resolveBackendKind), and an unusable one fails
+	// the create rather than falling back to local.
+	DefaultBackend string `json:"default_backend,omitempty" toml:"default_backend,omitempty"`
 	// DefaultHost names the Hosts entry used when a session does not pick one.
 	// Empty means no default. Global-only, like Hosts.
 	DefaultHost string `json:"default_host,omitempty" toml:"default_host,omitempty"`
@@ -312,13 +321,20 @@ type Config struct {
 	// cannot list may receive their GitHub authority.
 	SandboxPushCredentials bool `json:"sandbox_push_credentials,omitempty" toml:"sandbox_push_credentials,omitempty"`
 	// MoveCmd is the operator-written script af runs on the daemon box when it
-	// moves a live local session to a sandbox (`af sessions move`, W7.9): JSON spec
+	// moves a live local session to a sandbox (`af sessions handoff --backend hook`, W7.9): JSON spec
 	// on stdin, AF_SSH / AF_SSH_DEST / AF_SSH_FULL in the environment. It is
 	// deliberately global-only: af EXECUTES it with the session's environment and
 	// the operator's credentials in reach, so a repository must never choose it —
 	// a checked-in value is a load error, not a warning. The user writes the
 	// script; the repo only ever has a session worth moving.
 	MoveCmd string `json:"move_cmd,omitempty" toml:"move_cmd,omitempty"`
+	// ArchiveCleanupCommand and ArchiveCleanupAfter are the archive cleanup hook
+	// (#6316): once an archived session has been archived for ArchiveCleanupAfter,
+	// the daemon runs ArchiveCleanupCommand for it. af itself deletes nothing;
+	// what the command removes is the operator's choice. Global-only, like
+	// MoveCmd, because af executes it; both must be set or nothing runs.
+	ArchiveCleanupCommand string `json:"archive_cleanup_command,omitempty" toml:"archive_cleanup_command,omitempty"`
+	ArchiveCleanupAfter   string `json:"archive_cleanup_after,omitempty" toml:"archive_cleanup_after,omitempty"`
 	// AutoUpdate controls the startup self-update check. It defaults to true:
 	// af checks the configured release channel on launch and applies newer
 	// releases automatically. Set false to opt out on this machine.
@@ -627,14 +643,16 @@ type Config struct {
 	// Global-only (daemon network surface), like listen_addr: a cloned repo must
 	// never be able to open a network port. See docs/configuration.md.
 	PreviewListenAddr string `json:"preview_listen_addr,omitempty" toml:"preview_listen_addr,omitempty"`
-	// EditorOriginPorts is the pool of loopback ports (W5.2) the daemon allocates
-	// per-session editor origins from, e.g. "9100-9119" or "9100,9105-9107". Each
-	// session with a VS Code editor gets one port, persisted across restarts, and an
-	// operator exposes the same ports behind the front door (`tailscale serve
-	// --https=<port> 127.0.0.1:<port>`) so a remote viewer's editor storage is
-	// partitioned per session. Empty ⇒ off. Global-only, like listen_addr: a cloned
-	// repo must never open a port.
-	EditorOriginPorts string `json:"editor_origin_ports,omitempty" toml:"editor_origin_ports,omitempty"`
+	// TabOriginPorts is network.tab_origin_ports: the pool of loopback ports
+	// (W5.2, #8816) the daemon gives each session's VS Code editor and each local
+	// web tab its own origin from, e.g. "9100-9119" or "9100,9105-9107". A port is
+	// persisted across restarts, and an operator exposes the same ports behind the
+	// front door (`tailscale serve --https=<port> 127.0.0.1:<port>`) so a remote
+	// viewer gets a real origin per tab. Empty ⇒ off. Global-only, like
+	// listen_addr: a cloned repo must never open a port. The JSON and flat TOML
+	// spelling stays editor_origin_ports, and network.editor_origin_ports is its
+	// former grouped name (config_aliases.go), so no existing file changes.
+	TabOriginPorts string `json:"editor_origin_ports,omitempty" toml:"editor_origin_ports,omitempty"`
 	// DebugPprof serves the daemon's opt-in runtime profiling endpoint (#3651) at
 	// GET /v1/debug/pprof/{profile} — the stdlib net/http/pprof surface (heap,
 	// goroutine, allocs, profile, block, mutex, trace). It exists to answer the

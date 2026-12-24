@@ -2,6 +2,7 @@ package log
 
 import (
 	"io"
+	"regexp"
 
 	"github.com/sachiniyer/agent-factory/agentproto"
 	"github.com/sachiniyer/agent-factory/internal/credscrub"
@@ -46,9 +47,34 @@ func (w credentialRedactingWriter) Write(p []byte) (int, error) {
 // value's original structure from the sink. For example, post-worktree hook
 // commands pass through this function before %q escapes their shell quotes.
 func RedactCredentials(s string) string {
-	return agentproto.RedactAccessTokenText(credscrub.Scrub(s))
+	return redactURLUserinfo(agentproto.RedactAccessTokenText(credscrub.Scrub(s)))
+}
+
+// urlUserinfoPassword matches the password half of a URL's userinfo
+// (scheme://user:password@host). The shape passes above catch a password that
+// looks like a known token; this catches every other one, such as an origin
+// URL carrying a plain password that git echoes in a clone failure (#5571).
+var urlUserinfoPassword = regexp.MustCompile(`(?i)\b([a-z][a-z0-9+.-]*://[^\s/@:'"]*):([^\s/@'"]+)@`)
+
+// redactURLUserinfo replaces a URL's userinfo password with the secret marker
+// and keeps the user name, which is not a credential.
+func redactURLUserinfo(s string) string {
+	return urlUserinfoPassword.ReplaceAllString(s, "${1}:"+credscrub.SecretMarker+"@")
 }
 
 func redactedLogSink(writer io.Writer) io.Writer {
 	return credentialRedactingWriter{writer: writer}
+}
+
+// RedactLines returns a copy of lines with each one passed through
+// RedactCredentials; nil stays nil.
+func RedactLines(lines []string) []string {
+	if lines == nil {
+		return nil
+	}
+	out := make([]string, len(lines))
+	for n, line := range lines {
+		out[n] = RedactCredentials(line)
+	}
+	return out
 }

@@ -375,16 +375,23 @@ func prepareLaunchConversation(i *Instance, program, freshID string) string {
 	if conversation.HasID() {
 		i.SetAgentConversation(conversation)
 	}
-	i.setLaunchStartedOnCarried(startedOnCarried)
+	i.mu.RLock()
+	carried := i.carriedConversation
+	i.mu.RUnlock()
+	resumed := ""
+	if !startedOnCarried && carried.HasID() && conversation.ID == carried.ID {
+		resumed = carried.ID // planCreateConversation's resume arm
+	}
+	i.setLaunchResumed(resumed)
 	return rewritten
 }
 
-// setLaunchStartedOnCarried records, with the conversation a launch commits,
-// whether that launch started on the carried id rather than resuming it.
-func (i *Instance) setLaunchStartedOnCarried(started bool) {
+// setLaunchResumed records the conversation id a launch resumed, or "" for one
+// that resumed none.
+func (i *Instance) setLaunchResumed(id string) {
 	i.mu.Lock()
 	defer i.mu.Unlock()
-	i.launchStartedOnCarried = started
+	i.launchResumed = id
 }
 
 // planCreateConversation decides which conversation a launch comes up on.
@@ -521,14 +528,6 @@ func planReplacementConversation(program string) (string, AgentConversationData)
 	return planLaunchConversation("", program)
 }
 
-func prepareResumeConversation(i *Instance, program string) string {
-	// A start-on-id decline is the launch to make, as the launch paths take it.
-	if rewritten, ok, decline := prepareExactResumeConversation(i, program); ok || decline.startsOnRecorded {
-		return rewritten
-	}
-	return program
-}
-
 // prepareExactResumeConversation rewrites program to resume this session's own
 // recorded conversation, or refuses: a recorded Codex id that is missing,
 // provably stale (a newer top-level rollout for the same working directory
@@ -547,6 +546,11 @@ func prepareExactResumeConversation(i *Instance, program string) (string, bool, 
 	conv := i.resumableConversation()
 	if !conv.HasID() {
 		return program, false, resumeDecline{}
+	}
+	if conv.Agent == tmux.ProgramClaude && conv.CaptureKind == ConversationCaptureClaudeHook {
+		// Claude reported this id from the pane, so a selector the command
+		// was created with names the conversation the pane left (#8670).
+		program = tmux.ClaudeProgramWithoutConversationSelector(program)
 	}
 	rewritten, ok := tmux.ResumeProgramWithConversationID(program, conv.Agent, conv.ID)
 	if !ok {
@@ -589,6 +593,22 @@ func (i *Instance) resumableConversation() AgentConversationData {
 	i.mu.RLock()
 	defer i.mu.RUnlock()
 	return i.carriedConversation
+}
+
+// recordPinnedConversation makes a pin the agent tab's record when the tab
+// holds none, for a relaunch about to come up on it: an adopted workspace's
+// tab arrives empty and its conversation as a pin (a session moved to a
+// sandbox, an archive restored into one), and a first launch records what it
+// starts on the same way (prepareLaunchConversation). Without it only the
+// agent's own report could record the conversation its pane runs, and a
+// sandbox that never got that report answered that it had none.
+func (i *Instance) recordPinnedConversation() {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	if len(i.Tabs) == 0 || i.Tabs[0].Conversation.HasID() || !i.carriedConversation.HasID() {
+		return
+	}
+	i.setAgentConversationLocked(i.carriedConversation)
 }
 
 // codexHomeForLaunch resolves the rollout store this session writes to the way

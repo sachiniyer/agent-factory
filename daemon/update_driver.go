@@ -2,8 +2,6 @@ package daemon
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"hash/fnv"
 	"os"
@@ -15,6 +13,7 @@ import (
 
 	"github.com/sachiniyer/agent-factory/config"
 	"github.com/sachiniyer/agent-factory/internal/autoupdate"
+	"github.com/sachiniyer/agent-factory/internal/hashutil"
 	"github.com/sachiniyer/agent-factory/internal/upgradetxn"
 	"github.com/sachiniyer/agent-factory/log"
 )
@@ -279,8 +278,7 @@ func runningExecutableIdentity() (string, error) {
 	if err != nil {
 		return "", err
 	}
-	sum := sha256.Sum256(data)
-	return hex.EncodeToString(sum[:]), nil
+	return hashutil.SHA256Hex(data), nil
 }
 
 // discoverLatestReleaseTag resolves the newest release on channel through the
@@ -326,15 +324,8 @@ func (d *updateDriver) run(stopCh <-chan struct{}) {
 	// A context that ends with the daemon, so an in-flight staging download is
 	// abandoned on shutdown rather than holding RunDaemon's wg.Wait() open for
 	// the whole download budget.
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := stopContext(stopCh)
 	defer cancel()
-	go func() {
-		select {
-		case <-stopCh:
-			cancel()
-		case <-ctx.Done():
-		}
-	}()
 
 	timer := time.NewTimer(d.firstWake())
 	defer timer.Stop()

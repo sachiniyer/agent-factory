@@ -146,9 +146,10 @@ Settable keys:
                              fixed port, a per-session VS Code editor origin), or "" to disable (default "").
                              Kept apart from network.listen_addr on purpose: it serves previews/editors only, never
                              the control API. Same address grammar as network.listen_addr.
-  network.editor_origin_ports  port pool for per-session VS Code editor origins, e.g. "9100-9119" or "9100,9105-9107", or ""
-                             to disable (default ""). Each session's editor gets one loopback port, kept across restarts;
-                             expose the same ports behind your front door (tailscale serve --https=<port>). Next daemon start.
+  network.tab_origin_ports   port pool for per-tab origins, e.g. "9100-9119" or "9100,9105-9107", or "" to disable
+                             (default ""). Each session's VS Code editor and each local web tab gets one loopback port,
+                             kept across restarts; expose the same ports behind your front door (tailscale serve
+                             --https=<port>). Formerly network.editor_origin_ports, which still works. Next daemon start.
   daemon_poll_interval       Go duration (e.g. 1500ms or 30m), or legacy positive integer (ms)
   watcher_events_per_minute  positive integer (per-task watch delivery cap; default 10; next daemon start)
   debug_pprof                true | false  (serve Go runtime profiles at GET /v1/debug/pprof/{profile}; default false,
@@ -161,6 +162,10 @@ Settable keys:
   on_archive_command         shell command run before a local worktree moves into the archive, or "" to disable
   move_cmd                   script run on the daemon host when moving a live session to a
                              sandbox, or "" for none (global-only)
+  archive_cleanup_after      age (e.g. 30d, 2w, 720h) after which the daemon runs archive_cleanup_command
+                             for an archived session, or "" to disable (global-only)
+  archive_cleanup_command    shell command run once per archived session past archive_cleanup_after,
+                             e.g. af sessions prune --id "$AF_SESSION_ID" --older-than 30d --apply --yes (global-only)
   worktree_root              subdirectory | sibling
   projects_root              absolute path on the daemon host where af projects add <git-url> clones (default <af home>/projects)
   detach_keys                string (e.g. ctrl-w)
@@ -200,13 +205,17 @@ Settable keys:
   sandbox.push_credentials   true | false  (let sessions on the sandbox.ssh target push and run gh as you; global-only)
   hosts                      compact JSON object of host name to {host,user,port,identity_file,workspace_root,host_key_verification,use_ssh_config,push_credentials} (global-only)
   default_host               name of the listed host used when a session does not pick one (global-only)
+  default_backend            local | docker | ssh | sandbox | hook, or "" for local: where a session runs when
+                             the create names no backend and the repo sets no backend. Explicit only; an
+                             unusable value fails the create. Tasks never follow it. Also per project (--project).
 
 Legacy CLI aliases listen_addr, preview_listen_addr, editor_origin_ports,
 require_token, require_loopback_token, allow_unauthenticated_network,
 cors_allowed_origins, allowed_hosts, docker_mount_agent_credentials,
 ssh_host_key_verification, sandbox_ssh, sandbox_binary, and
 sandbox_push_credentials
-remain accepted and edit the same canonical grouped values.
+remain accepted and edit the same canonical grouped values, and so does
+network.editor_origin_ports, the former name of network.tab_origin_ports.
 
 Structured values must be shell-quoted so the JSON remains one argument. A write
 uses the same apply-on-save path as the TUI and web config panes (#2480). Most
@@ -217,7 +226,7 @@ With --project <id-or-path> the value is written to a registered project's
 machine-local config instead of the global file, as a personal override that
 beats the checked-in in-repo value on this machine and is never committed. Only
 the preference keys the manifest admits per project are accepted there
-(default_program, program_overrides, program_overrides.<agent>, default_accounts, default_accounts.<agent>, branch_prefix, on_archive_command, limit_account_candidates, account_handoff, account_handoff.<leaf>, hook_credentials, hook_credentials.agent, hook_credentials.push, hook_credentials.push_token_file, hook_credentials.push_token_command); a global-only key
+(default_program, program_overrides, program_overrides.<agent>, default_accounts, default_accounts.<agent>, branch_prefix, on_archive_command, default_backend, limit_account_candidates, account_handoff, account_handoff.<leaf>, hook_credentials, hook_credentials.agent, hook_credentials.push, hook_credentials.push_token_file, hook_credentials.push_token_command); a global-only key
 is rejected with the location it actually belongs to. One caveat: a
 per-project branch_prefix is accepted and stored but ignored for now — the
 global prefix applies to every project until #4539 lands the real feature.
@@ -271,7 +280,7 @@ owns.`, tmux.SupportedProgramsString()),
 				return apiproto.WriteEnvelope(cmd.OutOrStdout(), apiproto.Success(res))
 			}
 			fmt.Fprintf(cmd.OutOrStdout(), "set %s = %s for project %s in %s\n",
-				res.Key, echoValue(res.Value), configSetProjectFlag, prettyPath(res.Path))
+				res.Key, config.EchoValue(res.Value), configSetProjectFlag, prettyPath(res.Path))
 			// Writer warnings (e.g. a stored-but-inert per-project branch_prefix,
 			// #4539) go to stderr like the global write path's, before the
 			// effect notice below.
@@ -303,7 +312,7 @@ owns.`, tmux.SupportedProgramsString()),
 				result: res, applyOutcome: resp.ApplyOutcome,
 			}))
 		}
-		fmt.Fprintf(cmd.OutOrStdout(), "set %s = %s in %s\n", res.Key, echoValue(res.Value), configWriteLocation(res.Path))
+		fmt.Fprintf(cmd.OutOrStdout(), "set %s = %s in %s\n", res.Key, config.EchoValue(res.Value), configWriteLocation(res.Path))
 		// Writer warnings (validation) before the apply note: what the value MEANS
 		// matters more than when it takes effect, and the last line is read first.
 		for _, w := range res.Warnings {
@@ -430,12 +439,12 @@ still a present, winning override.
 With --project, unset targets a project's machine-local config (a prj_ id from
 'af projects list', or a path inside a registered repository). Without
 --project, it clears one migrated global setting — a network.* key
-(listen_addr, preview_listen_addr, editor_origin_ports, require_token,
+(listen_addr, preview_listen_addr, tab_origin_ports, require_token,
 require_loopback_token, allow_unauthenticated_network, cors_allowed_origins,
 allowed_hosts) or a backend key (docker.mount_agent_credentials,
 ssh.host_key_verification, sandbox.ssh, sandbox.binary,
 sandbox.push_credentials). Their legacy flat CLI names are
-accepted aliases. Global unset removes both on-disk spellings together, so a
+accepted aliases, as is network.editor_origin_ports. Global unset removes every on-disk spelling together, so a
 conflicting legacy value cannot silently reappear. Every path edits only the
 target setting, preserves unknown keys and comments, and is a clean no-op when
 there is nothing to clear.
@@ -536,19 +545,6 @@ func projectConfigEffectNotice(key string) string {
 
 func projectConfigRestartNotice() string {
 	return "note: af and the daemon read config at startup — restart them to apply (same as a hand-edit)"
-}
-
-// echoValue renders a just-set value for the `set <key> = <value>` echo. An
-// empty string renders as `""` rather than as nothing: `set listen_addr =  in
-// …` is ambiguous (did it clear the value, or did the echo break?), and the
-// manifest already renders an unset value as `""`, so the two surfaces agree.
-// The config agent is told to mirror this echo, which is another reason it must
-// be unambiguous.
-func echoValue(v string) string {
-	if v == "" {
-		return `""`
-	}
-	return v
 }
 
 // prettyPath abbreviates $HOME to ~ for display, matching how the config

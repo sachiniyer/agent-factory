@@ -354,7 +354,7 @@ func (m *home) handleStateNew(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 				selectedIdx = i
 			}
 		}
-		m.selectionOverlay = overlay.NewSelectionOverlay("Select program", items)
+		m.selectionOverlay = overlay.NewSelectionOverlay("Select program", m.programPickerLabels(items))
 		m.selectionOverlay.SetWidth(40)
 		m.selectionOverlay.SetSelectedIndex(selectedIdx)
 		m.layoutSelectionOverlay()
@@ -700,6 +700,15 @@ func (m *home) setNamingInstance(inst *session.Instance) {
 	// and a closed or submitted one cannot leak its arming into the next.
 	m.namingTitleRejected.Store(false)
 	m.store.SetNaming(inst)
+}
+
+// namingRows is 1 while the create form's naming row is in the store, else 0:
+// the rail's draft row, which is not yet a session.
+func (m *home) namingRows() int {
+	if draft := m.store.Naming(); draft != nil && m.store.ContainsInstance(draft) {
+		return 1
+	}
+	return 0
 }
 
 // clearNamingPlaceholder drops the autocreate-name shadow text (#2470) from both

@@ -20,7 +20,13 @@ var readWrapperMethods = map[string]bool{
 	"PreviewSnapshot":       true,
 	"ListAccounts":          true,
 	"ListBackends":          true,
-	"ListPrograms":          true,
+	// CheckSessionMove (#8656) is a move's admission without the move: it takes
+	// no session lock and writes nothing (daemon/move_check.go). Its sandbox
+	// calls measure only — the workspace facts, and the conversation with
+	// metadataOnly — and the local probe (move.CheckMovable) writes no bundle
+	// and no ref, so a replayed request asks again and changes nothing.
+	"CheckSessionMove": true,
+	"ListPrograms":     true,
 	// WorkspaceFacts runs git status / rev-list / for-each-ref over the session's
 	// workspace and counts: no side effects, so a replayed request measures again
 	// (#5571 W8.2).

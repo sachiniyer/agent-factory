@@ -26,6 +26,7 @@
 // mirroring how the single terminal was disposed+rebuilt on every selection change.
 
 import { paneChrome } from "./components.js";
+import { voiceInput, type VoiceTarget } from "./voice-input.js";
 
 import {
   closeLeaf,
@@ -61,7 +62,7 @@ import {
   tabsRebound,
   validate,
 } from "./layout.js";
-import { fetchEditorPortOrigin, fetchPreviewOrigin, pauseStatusPoll, probeWebTab } from "./api.js";
+import { pauseStatusPoll, probeWebTab } from "./api.js";
 import type { HoldAction } from "./delivery_hold.js";
 import { isProposalView, placeNewDocsTabs, rebindTab, showTab } from "./docs_autosplit.js";
 import { mountDocsTab } from "./docs_tab.js";
@@ -79,7 +80,6 @@ import {
   type IframeSpec,
   nextReloadNonce,
   paneAddressUsesOrdinal,
-  previewOriginSrc,
   webProxyPath,
   webSandbox,
 } from "./tabaddr.js";
@@ -88,16 +88,11 @@ import { sessionStreamEndpoint } from "./stream_endpoint.js";
 import { AttachTerminal, type TerminalStatus } from "./terminal.js";
 import { currentXtermTheme } from "./theme.js";
 import { TabKind } from "./types.js";
+import { isPhone } from "./phone.js";
 
 /** How close (as a fraction of the pane) to an edge the pointer must be for the drop
  *  to split rather than replace — the outer 30% band on each side is an edge zone. */
 const EDGE_BAND = 0.3;
-
-function phoneWidth(): boolean {
-  return typeof window !== "undefined" && typeof window.matchMedia === "function"
-    ? window.matchMedia("(max-width: 768px)").matches
-    : false;
-}
 
 export interface SplitCallbacks {
   /** The FOCUSED pane's connection state, for the pane-header status line. */
@@ -147,6 +142,11 @@ interface Pane {
   webArchived: boolean;
   // Rebuild if a new snapshot changes the daemon proxy decision.
   iframeProxied?: boolean;
+  // A web pane's notice slot (#8816), and whether its frame is on the shared
+  // mirror rather than an origin of its own: a webtab.blocked hint is shown only
+  // then.
+  webNotice?: HTMLElement;
+  webMirror?: boolean;
 }
 
 function el(tag: string, cls: string): HTMLElement {
@@ -160,145 +160,6 @@ function el(tag: string, cls: string): HTMLElement {
 function webFallbackMs(): number {
   const override = (globalThis as { __afWebtabFallbackMs?: number }).__afWebtabFallbackMs;
   return typeof override === "number" ? override : 2500;
-}
-
-/** The reserved hostname the daemon answers on the preview port with a tiny page
- *  that posts back to its parent. Mirrors daemon/preview_origin.go
- *  previewProbeLabel/previewProbeMessage. */
-const PREVIEW_PROBE_HOST = "afprobe.localhost";
-export const PREVIEW_PROBE_MESSAGE = "af-preview-origin-ok";
-export const EDITOR_PROBE_MESSAGE = "af-editor-origin-ok";
-const EDITOR_PROBE_PATH = "/_af/editor-probe";
-
-/** How long to wait for the probe frame to report. Overridable for tests. */
-function previewProbeMs(): number {
-  const override = (globalThis as { __afPreviewProbeMs?: number }).__afPreviewProbeMs;
-  return typeof override === "number" ? override : 2500;
-}
-
-/** Memoized per preview PORT, not per tab: reachability is a property of the port
- *  and the browser, identical for every tab on it, so one probe answers for the
- *  whole page. Keyed on the port so a `preview_listen_addr` change (applied live,
- *  #2480) is re-probed rather than inheriting the old answer. */
-const previewReachable = new Map<string, Promise<boolean>>();
-
-/** Whether THIS BROWSER can actually reach the preview port behind `origin`
- *  (#1856 step 3b) — the only question that decides whether a per-tab origin is
- *  usable, and one no server-side signal can answer.
- *
- *  The daemon cannot distinguish a same-machine browser from one at the far end of
- *  `ssh -L 8443:127.0.0.1:8443 remote`: both arrive on loopback and both see a
- *  loopback `location`, yet only the first can reach the preview port (the tunnel
- *  usually forwards 8443 alone). Guessing costs the user a working preview. The
- *  same probe covers Safari, which does not resolve *.localhost at all, without
- *  sniffing a user agent — and it correctly says YES when someone HAS forwarded the
- *  preview port too.
- *
- *  It is a FRAMED probe rather than a fetch because the SPA's CSP is
- *  `default-src 'self'`: every fetch/XHR/WebSocket to another origin is blocked,
- *  while `frame-src ... http:` is already permissive for web tabs. The frame is
- *  sandboxed to scripts only (an opaque origin, no same-origin grant), the daemon's
- *  page posts one fixed secret-free string, and the message is accepted only from
- *  the exact frame this created — so nothing else on the page can forge a yes.
- *
- *  Fails CLOSED: any timeout, error, or unexpected sender leaves the pane on the
- *  same-origin mirror, which is the behavior every release before this one had.
- *
- *  `fresh` is the user-initiated ↻ / Retry path (threaded from `load(true)` the same
- *  way it nulls `previewSrcOnce`): it bypasses the cache and re-probes this port. See
- *  the cache note below for why a cached `true` cannot be trusted across that gesture. */
-export function previewOriginReachable(origin: string, fresh = false): Promise<boolean> {
-  let port: string;
-  try {
-    port = new URL(origin).port;
-  } catch {
-    return Promise.resolve(false);
-  }
-  return framedReachable(port, `http://${PREVIEW_PROBE_HOST}:${port}/`, PREVIEW_PROBE_MESSAGE, fresh);
-}
-
-/** Whether THIS BROWSER can reach a W5.2 editor-port origin (#6002). Same framed
- *  probe and fail-closed contract as `previewOriginReachable`, against the editor
- *  listener's own probe page; keyed on the full origin (scheme+host+port), since
- *  that listener sits on the front-door host and may be https. */
-export function editorOriginReachable(origin: string, fresh = false): Promise<boolean> {
-  let key: string;
-  try {
-    key = "editor:" + new URL(origin).origin;
-  } catch {
-    return Promise.resolve(false);
-  }
-  return framedReachable(key, new URL(EDITOR_PROBE_PATH, origin).href, EDITOR_PROBE_MESSAGE, fresh);
-}
-
-/** What the pane tells the user when the editor port cannot be reached and the
- *  same-origin mirror is used instead. */
-export function editorOriginUnreachableMessage(origin: string): string {
-  let port = "";
-  try {
-    port = new URL(origin).port;
-  } catch {
-    // fall through with an empty port
-  }
-  const which = port !== "" ? `port ${port}` : "the editor port";
-  return `This editor's own address (${which}) is not reachable from this browser, so it is shown on the shared address instead. Expose ${which} the same way as the af port (for example \`tailscale serve --tcp=${port} tcp://127.0.0.1:${port}\`).`;
-}
-
-function framedReachable(port: string, probeSrc: string, probeMessage: string, fresh: boolean): Promise<boolean> {
-  if (fresh) {
-    previewReachable.delete(port);
-  } else {
-    const cached = previewReachable.get(port);
-    if (cached !== undefined) {
-      return cached;
-    }
-  }
-  // Only a SUCCESS is cached; a failure is evicted below so the next ↻ re-probes.
-  // A cached false is sticky in the worst way: the everyday causes are transient —
-  // the operator has not forwarded the port yet, the listener is mid-rebind, the
-  // hidden frame timed out once under load — and every one of them resolves without
-  // the page reloading. Retry already clears the per-pane origin and re-fetches
-  // /v1/preview-auth, so a remembered "unreachable" would silently pin the pane to
-  // the mirror until a full SPA reload, which is the one thing the user has no reason
-  // to think of doing.
-  // Keyed on the PORT, so a listener that moved is a different key and gets its own
-  // probe; only a listener that came back on the SAME port reuses this answer, which
-  // is the case where the answer is still true.
-  const probe = new Promise<boolean>((resolve) => {
-    const frame = document.createElement("iframe");
-    frame.setAttribute("sandbox", "allow-scripts");
-    frame.setAttribute("referrerpolicy", "no-referrer");
-    frame.setAttribute("aria-hidden", "true");
-    frame.style.display = "none";
-    let done = false;
-    const finish = (ok: boolean): void => {
-      if (done) {
-        return;
-      }
-      done = true;
-      window.clearTimeout(timer);
-      window.removeEventListener("message", onMessage);
-      frame.remove();
-      if (!ok && previewReachable.get(port) === probe) {
-        previewReachable.delete(port);
-      }
-      resolve(ok);
-    };
-    const onMessage = (e: MessageEvent): void => {
-      // Only the frame we just created may answer, and only with the fixed string.
-      if (e.source === frame.contentWindow && e.data === probeMessage) {
-        finish(true);
-      }
-    };
-    const timer = window.setTimeout(() => finish(false), previewProbeMs());
-    window.addEventListener("message", onMessage);
-    // No `load` handler: a browser that cannot resolve the name still fires load on
-    // its own error page, so the POSTED MESSAGE is the only trustworthy signal.
-    frame.src = probeSrc;
-    document.body.appendChild(frame);
-  });
-  previewReachable.set(port, probe);
-  return probe;
 }
 
 /** A retained layout, plus the tab identities its leaf ordinals were bound against.
@@ -340,6 +201,20 @@ export function probeFallbackMsg(health: "dead" | "unreachable", host: string): 
   return health === "unreachable"
     ? `Could not reach the daemon to check ${host}.`
     : `No dev server is answering at ${host} yet.`;
+}
+
+type TabOriginModule = typeof import("./tab_origin.js");
+let tabOriginChunk: Promise<TabOriginModule> | null = null;
+
+/** The pool-port and notice chunk (tab_origin.ts, dist/lazy/tab-origin.js),
+ *  loaded once for the page; a failed load is forgotten so the next pane retries. */
+function loadTabOrigin(): Promise<TabOriginModule> {
+  // A computed specifier keeps esbuild from inlining the chunk here.
+  return (tabOriginChunk ??= (import(new URL("./lazy/tab-origin.js", import.meta.url).href) as Promise<TabOriginModule>)
+    .catch((e: unknown) => {
+      tabOriginChunk = null;
+      throw e;
+    }));
 }
 
 export class SplitView {
@@ -496,7 +371,7 @@ export class SplitView {
   constructor(
     private readonly host: HTMLElement,
     private readonly cb: SplitCallbacks,
-    private readonly narrow: () => boolean = phoneWidth,
+    private readonly narrow: () => boolean = isPhone,
   ) {
     // A host resize is the only fit input that never arrives through a commit or
     // a session update — the window shrinking under a fixed layout is exactly
@@ -782,6 +657,12 @@ export class SplitView {
     if (!this.focus()) {
       this.blur();
     }
+  }
+
+  /** The focused pane's terminal as a voice-input target; null for a web or VS
+   *  Code pane, which has no terminal to type into. */
+  focusedVoiceTarget(): VoiceTarget | null {
+    return (this.focusedId ? this.panes.get(this.focusedId)?.term?.voiceTarget : null) ?? null;
   }
 
   /** Takes the keyboard away from every pane (back to rail nav). */
@@ -1696,7 +1577,13 @@ export class SplitView {
     fbRetry.hidden = true;
     fallback.append(fbMsg, fbLink, fbRetry);
 
-    wrap.append(bar, frame, fallback);
+    // The notice slot (#8816): empty and hidden until the pane has something to
+    // say about the tab's address (tab_origin.ts).
+    const notice = el("div", "af-webpane-notices");
+    notice.hidden = true;
+    pane.webNotice = notice;
+    pane.webMirror = false;
+    wrap.append(bar, notice, frame, fallback);
     pane.host.replaceChildren(wrap);
 
     // An ARCHIVED session's web tab is preserved but inert (#1809 follow-up): the
@@ -1885,10 +1772,10 @@ export class SplitView {
     let previewSrcOnce: Promise<string> | null = null;
     // The editor-port origin (W5.2) answers with a SINGLE-USE bootstrap URL, so it is
     // re-asked on every load; its plain origin is what "Open" should hand the user.
-    let editorPortBootstrap = false;
-    let editorPortOpenHref = "";
+    let portBootstrap = false;
+    let portOpenHref = "";
     const resolvePreviewSrc = (fresh: boolean): Promise<string> => {
-      if (fresh || editorPortBootstrap) {
+      if (fresh || portBootstrap) {
         // A user-initiated ↻ / Retry re-asks. An editor-port bootstrap URL is
         // single-use (W5.2), so it is never replayed: every load asks again. `preview_listen_addr` applies LIVE
         // (#2480), so between two loads of the SAME pane the listener may have moved
@@ -1897,45 +1784,27 @@ export class SplitView {
         // one. Re-asking is what ↻ already means for the liveness probe and the cache
         // buster; the origin is the third thing "give me the current page" covers.
         previewSrcOnce = null;
-        editorPortBootstrap = false;
-        editorPortOpenHref = "";
-      }
-      if (previewSrcOnce === null && isVSCode && mayUsePreviewOrigin && !this.archived && !canUsePreviewOrigin(window.location)) {
-        // A remote viewer resolves *.localhost to its own machine, so the per-session
-        // label cannot partition its editor storage. When the operator declared a port
-        // pool, the editor gets its own port on the front-door host instead.
-        previewSrcOnce = fetchEditorPortOrigin(sessionId, this.token ?? "").then(async (r) => {
-          if (r === null) {
-            return "";
-          }
-          // The daemon allocated a port; only the browser can say whether it can
-          // reach it (#6002). Unreachable keeps the same-origin mirror and says why.
-          if (!(await editorOriginReachable(r.origin, fresh))) {
-            console.warn(editorOriginUnreachableMessage(r.origin));
-            return "";
-          }
-          editorPortBootstrap = true;
-          editorPortOpenHref = r.origin;
-          return r.bootstrapUrl;
-        });
+        portBootstrap = false;
+        portOpenHref = "";
       }
       if (previewSrcOnce === null) {
-        previewSrcOnce =
-          mayUsePreviewOrigin && !this.archived && canUsePreviewOrigin(window.location)
-            ? fetchPreviewOrigin(sessionId, realId, this.token ?? "").then(async (origin) => {
-                if (origin === "") {
-                  return "";
-                }
-                // The daemon says a per-tab origin EXISTS; only the browser can say
-                // whether it is REACHABLE from here. Under
-                // `ssh -L 8443:127.0.0.1:8443 remote` this page's location is
-                // loopback while the preview port is on the far end and unforwarded,
-                // and Safari does not resolve *.localhost at all. Both look identical
-                // from the daemon, and getting either wrong would abandon a working
-                // mirror for a frame that loads nothing.
-                return (await previewOriginReachable(origin, fresh)) ? previewOriginSrc(origin, target) : "";
-              })
-            : Promise.resolve("");
+        // Which origin of its own this tab gets, if any (tab_origin.ts ownOrigin): the
+        // preview listener's *.localhost one for a same-machine viewer, else a port of
+        // network.tab_origin_ports (#8816; W5.2 for an editor). Resolved in the lazy
+        // chunk, and every failure, a chunk that will not load included, keeps the
+        // mirror: this path only ever improves on it.
+        previewSrcOnce = mayUsePreviewOrigin && !this.archived
+          ? loadTabOrigin().then(async (m) => {
+            const r = await m.ownOrigin({
+              isEditor: isVSCode, sameMachine: canUsePreviewOrigin(window.location),
+              sessionId, tabId: realId, target, token: this.token ?? "", fresh,
+            });
+            if (!disposed) m.showNotice(notice, r.notice, realId);
+            portBootstrap = r.bootstrap;
+            portOpenHref = r.open;
+            return r.src;
+          }, () => "")
+          : Promise.resolve("");
       }
       return previewSrcOnce;
     };
@@ -1969,6 +1838,7 @@ export class SplitView {
         return; // torn down, or a newer Retry owns this pane now
       }
       const base = previewSrc !== "" ? previewSrc : src;
+      pane.webMirror = webProxied && previewSrc === "";
       // The frame's sandbox follows the origin it is about to load, never the other
       // way round: allow-same-origin is granted ONLY for a cross-origin per-tab
       // preview, where it cannot reach this document. On the same-origin mirror the
@@ -1979,7 +1849,7 @@ export class SplitView {
       // address that actually renders the app correctly, so "Open" must hand the user
       // that one rather than the mirror it was built from.
       if (previewSrc !== "") {
-        const openTo = editorPortOpenHref !== "" ? editorPortOpenHref : previewSrc;
+        const openTo = portOpenHref !== "" ? portOpenHref : previewSrc;
         open.href = openTo;
         fbLink.href = openTo;
       } else {
@@ -2049,6 +1919,20 @@ export class SplitView {
     };
 
     void load();
+  }
+
+  /** A webtab.blocked event (#8816): the page of the tab `tabId` made a request
+   *  of its own that its server answered without the grant its opaque origin
+   *  needs. A pane showing that tab on the shared mirror says why, once, unless
+   *  it already has a notice up or the user dismissed this one for the tab. */
+  webTabBlocked(sessionId: string, tabId: string, pool: string): void {
+    if (sessionId !== this.sessionId || tabId === "") return;
+    for (const pane of this.panes.values()) {
+      const slot = pane.webNotice;
+      if (slot?.hidden && pane.webMirror && this.tabRealIds[pane.tab] === tabId) {
+        void loadTabOrigin().then((m) => m.showNotice(slot, m.blockedNotice(pool), tabId), () => {});
+      }
+    }
   }
 
   private buildNode(node: LayoutNode): HTMLElement {
@@ -2516,6 +2400,9 @@ export class SplitView {
     // (focusPane), so this is the one funnel that sees every way the focused tab can
     // change (#1901 Codex).
     this.syncFocusedTabId();
+    // Voice input follows the active session and tab, not DOM focus (#8736): the
+    // button and the permission prompt both take focus without changing either.
+    voiceInput().shown(this.focusedVoiceTarget());
     // shown/open count the panes actually on screen (#6429): a leaf the fit
     // hid keeps its terminal but is neither shown nor answerable from its own
     // pane — its tab answers through the strip like any unpinned tab.

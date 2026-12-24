@@ -138,6 +138,46 @@
         "stddev": 0,
         "margin": 6274.95
     },
+    "taskform_raw_bytes": {
+        "baseline": 23648,
+        "samples": [
+            23648,
+            23648,
+            23648
+        ],
+        "stddev": 0,
+        "margin": 1182.4
+    },
+    "taskform_gzip_bytes": {
+        "baseline": 7768,
+        "samples": [
+            7768,
+            7768,
+            7768
+        ],
+        "stddev": 0,
+        "margin": 388.4
+    },
+    "movemodal_raw_bytes": {
+        "baseline": 11263,
+        "samples": [
+            11263,
+            11263,
+            11263
+        ],
+        "stddev": 0,
+        "margin": 563.15
+    },
+    "movemodal_gzip_bytes": {
+        "baseline": 4649,
+        "samples": [
+            4649,
+            4649,
+            4649
+        ],
+        "stddev": 0,
+        "margin": 232.45
+    },
     "mermaid_raw_bytes": {
         "baseline": 3442877,
         "samples": [

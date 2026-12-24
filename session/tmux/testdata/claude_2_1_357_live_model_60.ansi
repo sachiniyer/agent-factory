@@ -1,0 +1,30 @@
+
+[38;5;174m ▐[48;5;16m▛███▛█[39m[49m   [1mClaude Code[0m [38;5;248mv2.1.357
+[38;5;174m▝▜[48;5;16m█████[49m█▀[39m  [38;5;248mOpus 5.6 · API Usage Billing
+[38;5;174m ▝▝   ▝▝ [39m  [38;5;248m/home/u/proj
+
+
+
+
+
+
+
+
+[39m▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔
+  [1mSelect model
+[0m  [38;5;248mYour pick is the default for new sessions. For other 
+[39m  [38;5;248mmodels, use --model.
+
+[39m  [38;5;153m❯[39m [38;5;248m1. [38;5;114mDefault (recommended)[39m [38;5;114m✔[39m  [38;5;248mUse the default model 
+[39m                                [38;5;248m(currently [38;5;174mOpus 5.6[38;5;248m)
+[39m    [38;5;248m2. [39mOpus                     [38;5;174mOpus 5.6[39m      
+    [38;5;248m3. [39mFable                    [38;5;248mFable 5.2
+[39m    [38;5;248m4. [39mSonnet                   [38;5;248mSonnet 5.6[39m              
+    [38;5;248m5. [39mHaiku                    [38;5;248mHaiku 5.5[39m              
+                                                         
+  [38;5;248m$4/$20 per Mtok[39m                                     
+                                                          
+  [38;5;174m◐[38;5;248m Medium effort (default) ←/→ to adjust[39m                   
+
+  [38;5;248ms to use this session only · enter to save · esc to [39m      
+  [38;5;248mcancel[39m                                                  

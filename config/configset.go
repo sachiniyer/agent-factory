@@ -477,6 +477,13 @@ func (w scalarWrite) apply(locked lockedTarget, prettyPath string) (*SetResult, 
 	}
 	current = stripUTF8BOM(current)
 	updated := string(current)
+	// A renamed setting is written under the name this file already uses for it
+	// (aliasWriteLeaf), so setting it never changes an existing file's spelling.
+	if alias, ok := configAliasForCanonical(w.key); ok && len(alias.former) > 0 && w.section == alias.section {
+		if metadata, err := metadataForSource(current, locked.link, FormatTOML); err == nil {
+			w.leaf = aliasWriteLeaf(metadata.shape, alias)
+		}
+	}
 	// What this file MEANS today, read inside the lock. A structured write merges
 	// its new table onto it; the value-drift guard below compares the rewrite
 	// against it. A file with no settings has no meaning to preserve — nothing to

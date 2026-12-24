@@ -12,6 +12,13 @@ import (
 // startup wrapper accepts unverified sends. A created runtime is not evidence
 // that --prompt started work (#4200). Never retry an ambiguous submission here.
 func reportCreatedSession(data *session.InstanceData, prompt string) error {
+	// A new session with an old name could otherwise start from old work
+	// without anyone noticing (#5571 W8.7). The JSON row carries the same fact
+	// as continued_origin_branch.
+	if data.ContinuedOriginBranch && !envelopeOutput {
+		fmt.Fprintf(warnWriter, "Note: branch %q already exists on origin with work its default branch does not contain; "+
+			"this session continues that work rather than starting from the default branch.\n", data.Branch)
+	}
 	if prompt == "" || data.Liveness == session.LiveLimitReached || data.LastPromptDeliveryStatus == session.PromptDelivered {
 		return jsonOut(data)
 	}

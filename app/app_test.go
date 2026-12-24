@@ -3,6 +3,8 @@ package app
 import (
 	"context"
 	"fmt"
+	"github.com/sachiniyer/agent-factory/cmd/cmd_test"
+	"github.com/sachiniyer/agent-factory/session/tmux"
 	"os"
 	"strings"
 	"testing"
@@ -24,6 +26,9 @@ import (
 // TestMain runs before all tests to set up the test environment
 func TestMain(m *testing.M) {
 	sessionenv.HandleInternalExec()
+	// #8109: mock executors script no session environment, so they model an
+	// unmarked tmux session (kept as ours); real executors keep the home check.
+	tmux.SetUnmarkedExecutorsForTest(cmd_test.IsMock)
 	// #837: fail the package loudly if any test touches the real config.json.
 	verifyRealConfig := testguard.ConfigTripwire()
 	// #1056: fail loudly if a test leaks an af_ session onto the ambient tmux
@@ -38,6 +43,9 @@ func TestMain(m *testing.M) {
 	// developer's real server.
 	restoreTmux := testguard.SandboxTmux()
 	log.Initialize(false)
+	// #8656: the hand-off picker asks the backend catalog for a local row; a
+	// test that wants the move row stubs it, the rest get no hook.
+	handoffMoveCatalog = func(string) bool { return false }
 
 	// Run all tests
 	exitCode := m.Run()

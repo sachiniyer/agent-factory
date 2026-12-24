@@ -5,6 +5,8 @@ import { mutationNotice } from "./recovery.js";
 import { VIEWS, type View } from "./nav.js";
 import { icon } from "./icon.js";
 import type { ITheme } from "@xterm/xterm";
+import { phoneMedia } from "./phone.js";
+import { voiceButton, type VoiceTarget } from "./voice-input.js";
 
 /** A disclosure owns only visibility and focus; callers own the operations.
  * Responsive callers may keep the panel inline by returning false from enabled. */
@@ -72,7 +74,7 @@ export function placeMenu(trigger: HTMLElement, panel: HTMLElement): void {
  * Desktop displays the same nodes inline; resizing closes any phone disclosure. */
 export function appbarControls(
   controls: HTMLElement[],
-  phone = window.matchMedia("(max-width: 768px)"),
+  phone = phoneMedia(),
   beforeSync: () => void = () => {},
   onDismiss: () => void = () => {},
   emptyFocus: () => HTMLElement | null = () => null,
@@ -162,7 +164,7 @@ export function applyTerminalPlacement(el: Pick<HTMLElement, "textContent" | "ti
 }
 
 /** One stable title/tab row; patching it never reparents a terminal. */
-export function terminalChrome(opts: { title: string; placement?: { detail: string; remote: boolean }; copyLink(): void; handoff(): void; proposal(): void; retry(): void; markDelivered(): void; clearAttention(): void; newTab(kind: "shell" | "vscode"): void; closePane?(): void; fontSizeStep?(delta: number): void }) {
+export function terminalChrome(opts: { title: string; placement?: { detail: string; remote: boolean }; copyLink(): void; handoff(): void; proposal(): void; retry(): void; markDelivered(): void; clearAttention(): void; newTab(kind: "shell" | "vscode"): void; closePane?(): void; fontSizeStep?(delta: number): void; voiceTarget?(): VoiceTarget | null }) {
   const menu = actionsDisclosure("More session actions");
   menu.trigger.replaceChildren(icon("ellipsis"));
   menu.trigger.title = "More session actions";
@@ -234,8 +236,48 @@ export function terminalChrome(opts: { title: string; placement?: { detail: stri
   closePane.hidden = true;
   menu.panel.append(placement, tabUnavailable, copy, handoff, proposal, deliver, actions, closePane);
   const attention = attentionChip(opts.clearAttention);
+  // Voice input (#8736) targets the focused pane's terminal. The shell mounts it
+  // in the app bar, never this row: the tab strip is the row's only flexible
+  // item, so any button here would come out of the tabs.
+  const voice = voiceButton("af-ghost af-term-action af-term-voice", () => opts.voiceTarget?.() ?? null);
+  // The session's answered `af ask` history (#8793): a button the shell mounts
+  // beside the voice button, shown only while the session has answered a
+  // question. Its list opens over the terminal like this row's other menus —
+  // the press, Esc or a click elsewhere closes it — and the shell fills it. It
+  // belongs to this chrome, so a session switch, which builds a new one, closes
+  // it, and nothing remembers it open.
+  const answered = actionsDisclosure(answeredLabel(0));
+  answered.trigger.className = "af-ghost af-term-action af-term-answered";
+  // A speech bubble with a check — answered questions — and not a circled
+  // question mark, which reads as help next to "? Keys".
+  answered.trigger.replaceChildren(icon("message-check"));
+  answered.el.className += " af-term-answered-wrap";
+  answered.panel.className += " af-answered-menu";
+  answered.el.hidden = true;
+  // Esc closes the list wherever the focus is — WebKit does not focus a
+  // clicked button, so the wrapper's own handler may never see the key — and
+  // is then stopped, so the key that closed the list never reaches a terminal.
+  // Capture phase on the document: it runs before any focused element's
+  // handler. Only while the list is open; every other Esc is untouched.
+  const answeredEscape = (event: KeyboardEvent) => {
+    if (event.key !== "Escape" || answered.panel.hidden) return;
+    event.preventDefault();
+    event.stopPropagation();
+    answered.close();
+  };
+  document.addEventListener("keydown", answeredEscape, true);
   const head = h("div", { class: "af-term-head" }, titleBox, tabs, newTabs, attention.el, fontDecrease, fontIncrease, retry, menu.el);
-  return { head, title, placement, tabs, attention, retry, deliver, handoff, proposal, closePane, actions, newTabs, newTerminal, newVSCode, docsShortcuts, tabUnavailable, menu, dispose: menu.dispose };
+  return { head, title, placement, tabs, attention, voice: voice.button, answered, answeredEscape, retry, deliver, handoff, proposal, closePane, actions, newTabs, newTerminal, newVSCode, docsShortcuts, tabUnavailable, menu,
+    dispose: () => {
+      voice.dispose(); voice.button.parentNode?.removeChild(voice.button); menu.dispose();
+      answered.dispose(); answered.el.parentNode?.removeChild(answered.el);
+      document.removeEventListener("keydown", answeredEscape, true);
+    } };
+}
+
+/** The answered-history button's tooltip and accessible name (#8793). */
+export function answeredLabel(total: number): string {
+  return `Answered questions (${total})`;
 }
 
 /** The agent's open request for the user. Only the × clears it, so looking at the

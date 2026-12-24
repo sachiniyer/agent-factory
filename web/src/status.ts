@@ -167,6 +167,19 @@ export function pausedDetail(s: SessionData, now: Date = new Date()): string {
     : `paused ${formatPaneChurnAge(since, now)} ago · ${reason}`;
 }
 
+/** Row detail for an off-box session whose post_worktree_commands are still
+ *  running (#5571 W2.6), mirroring the TUI's "setup running <age> · <last
+ *  output line>" (render.go). Returns "" when absent or malformed. */
+export function setupRunningDetail(s: SessionData, now: Date = new Date()): string {
+  const since = s.setup_running?.since ? new Date(s.setup_running.since) : null;
+  if (!since || Number.isNaN(since.getTime())) {
+    return "";
+  }
+  const last = s.setup_running?.output?.at(-1) ?? "";
+  const lead = `setup running ${formatPaneChurnAge(since, now)}`;
+  return last === "" ? lead : `${lead} · ${last}`;
+}
+
 /** True for a committed kill that has not finished and has no op running on it. Its
  *  own state stands in for the liveness it outdates (#8381), as in render.go. */
 export function isKillPending(s: SessionData): boolean {
@@ -211,7 +224,7 @@ const WORKING: RowStatus = { icon: "loader-circle", kind: "working", label: ROW_
  */
 export function rowStatus(s: SessionData): RowStatus {
   const op = s.in_flight_op ?? InFlightOp.None;
-  // The [deleting] title prefix (rowTitle) distinguishes kill/archive.
+  // The [deleting] title prefix (rowTitleParts) distinguishes kill/archive.
   if (op !== InFlightOp.None) {
     return WORKING;
   }
@@ -426,7 +439,7 @@ export function isArchived(s: SessionData): boolean {
  *  This gates the action. It is NOT the whole story for display, and an earlier
  *  version of this note claimed otherwise: rowStatus above returns WORKING for any
  *  in-flight op, so a respawning row shows the working circle and isWorking() counts it as
- *  working (project.ts). Only the "[limit] resets …" prefix from rowTitle survives,
+ *  working (project.ts). Only the "[limit] resets …" prefix from rowTitleParts survives,
  *  because that arm keys on liveness. Consistent with every other op. */
 export function isLimitReached(s: SessionData): boolean {
   return (
@@ -591,6 +604,13 @@ export function canHandoff(s: SessionData): boolean {
   return s.can_handoff === true;
 }
 
+/** True when the Handoff action is offered at all: an agent swap, or the move
+ *  back from a hook sandbox the daemon projects (#8656) — a hook session cannot
+ *  swap its agent, but it can move. */
+export function handoffActionVisible(s: SessionData): boolean {
+  return canHandoff(s) || s.move_to === "local";
+}
+
 /** True when the session's Proposal action is reachable — the gate for the
  *  start/attach/detach modal (#6753). The daemon owns the verb-level rules and
  *  states them in one place: start/attach refuse a session whose workspace is
@@ -655,50 +675,64 @@ export function isOffBoxWorkspace(s: Pick<SessionData, "backend_type">): boolean
   return OFF_BOX_BACKENDS.has(s.backend_type ?? "local");
 }
 
+/** One prefix of a rail row's title. `reset` marks the "resets <t> " half of the
+ *  limit badge, which gives way before any bracketed badge text (#8712). */
+export interface RowTitlePart {
+  text: string;
+  reset?: boolean;
+}
+
 /**
- * Builds the row title with the same prefixes the TUI prepends (render.go:400-465),
- * in the same precedence for ordinary status prefixes, with the orthogonal model
- * diagnostic outermost so narrow rows cannot hide it. Archived rows carry NO
+ * The row title's prefixes, outermost first, and the bare name: the same prefixes
+ * the TUI prepends (render.go:400-465), in the same precedence for ordinary status
+ * prefixes, with the orthogonal model diagnostic outermost. Archived rows carry NO
  * word prefix (render.go:423-434) — the glyph + dimming say it, and an 11-char
- * prefix would eat the title cell.
+ * prefix would eat the title cell. The rail renders the prefixes and the name as
+ * separate elements so CSS shrinks the prefixes first and the name keeps its share
+ * (#8712, the TUI's fitNameAndBadge).
  */
-export function rowTitle(s: SessionData): string {
+export function rowTitleParts(s: SessionData): { prefixes: RowTitlePart[]; name: string } {
   const lv = livenessOf(s);
   const op = s.in_flight_op ?? InFlightOp.None;
   const killPending = isKillPending(s);
-  let title = s.title;
+  const prefixes: RowTitlePart[] = [];
+  const add = (text: string, reset = false) => prefixes.unshift(reset ? { text, reset } : { text });
   if (isOffBoxWorkspace(s)) {
-    title = "[remote] " + title;
+    add("[remote] ");
   }
   if (lv === Liveness.Lost && !killPending) {
-    title = "[lost] " + title;
+    add("[lost] ");
   }
   if (op === InFlightOp.Killing || op === InFlightOp.Archiving) {
-    title = "[deleting] " + title;
+    add("[deleting] ");
   }
   if (lv === Liveness.LimitReached && !killPending) {
-    title = limitBadgePrefix(s) + title;
+    const reset = limitResetText(s);
+    if (reset !== "") {
+      add(`resets ${reset} `, true);
+    }
+    add("[limit] ");
   }
   if (archiveWarningText(s) !== "") {
-    title = "[archive incomplete] " + title;
+    add("[archive incomplete] ");
   }
   // Mirroring render.go: the outage marker is static text and sits just inside
   // [model changed]; only a complete since/error pair earns it.
   if (s.unreachable?.since && s.unreachable?.error && !killPending) {
-    title = "[unreachable] " + title;
+    add("[unreachable] ");
   }
   // Same slot, same static-text rule (#5571 W11): [resuming] wins while the
   // wake is in flight so the row says which way the state is moving.
   if (s.paused && !killPending) {
-    title = (s.resuming ? "[resuming] " : "[paused] ") + title;
+    add(s.resuming ? "[resuming] " : "[paused] ");
   }
   if (killPending) {
-    title = "[kill pending] " + title;
+    add("[kill pending] ");
   }
   if (s.model_change) {
-    title = "[model changed] " + title;
+    add("[model changed] ");
   }
-  return title;
+  return { prefixes, name: s.title };
 }
 
 /** The daemon-projected, bounded incomplete-archive notice. Keeping the trim in
@@ -782,17 +816,17 @@ export function sessionWarningText(s: SessionData): string {
 }
 
 
-/** Mirrors ui/tree/render.go:limitBadgePrefix: "[limit] resets <t> " when a reset
- *  time is known, else a bare "[limit] ". */
-function limitBadgePrefix(s: SessionData): string {
+/** Mirrors ui/tree/render.go:limitBadgePrefix: the reset time when one is known
+ *  (the badge reads "[limit] resets <t> "), else "" (a bare "[limit] "). */
+function limitResetText(s: SessionData): string {
   if (!s.limit_reset_at) {
-    return "[limit] ";
+    return "";
   }
   const reset = new Date(s.limit_reset_at);
   if (Number.isNaN(reset.getTime())) {
-    return "[limit] ";
+    return "";
   }
-  return `[limit] resets ${formatLimitReset(reset, new Date())} `;
+  return formatLimitReset(reset, new Date());
 }
 
 /**

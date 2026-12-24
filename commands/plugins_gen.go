@@ -101,7 +101,12 @@ var pluginReleaseDigests = []string{
 	"c0028a4cd17b2e9360f0bb996a3a784e0d18474505c065b86d03be112f08f5e9", // 3.36 — remove the root agent; "root" is an ordinary session title (#8247)
 	"b42953200d4e6c9825bede926496fea2cc63042cfb3f068b5051efb91ffb2837", // 3.37 — af ask: carry the questions sessions asked to the user, never answer for them (#8448)
 	"36c8f9e2c9dc7bd34c293a767421690960089a0d9ae0cb0bc553becbeef43131", // 3.38 — af tasks --deliver mail: a task's prompt arrives as af mail (#8235)
-	"cb813ca749d4b7aa39cd307973067837205e25b7ba2b0b076573925425e35a73", // 3.39 — targeted tasks default to af mail for claude and codex targets that can call back (#8235)
+	"6d7d9330310c95f6bd41ab29fd12995bc6318e2f19f7efae1be2fd46a34c0578", // 3.39 — watch commands re-run on every daemon start; print only new events (#8274)
+	"ff017d12b3a288d433e1b880e9066c5a3ecbcab68c9e87a8031ed46c0085f0a9", // 3.40 — af sessions handoff --backend hook: move a local session to a sandbox (#8656)
+	"95fa36b5477db11aa3bfd82345507b2814b7f8607983d62013b7a78bf80a3bd2", // 3.41 — handoff --backend hook carries a claude or codex conversation (#8656)
+	"1e33a6e9f3118269cbeb0aa31a1c77012cddda49dd818c239f78573094c4178a", // 3.42 — af sessions watch never reports idle when no daemon is running (#6976)
+	"f2b359b2e61e1dd514263f1cb082bc18a375f8377ae09e0c4db4ef29c81d3fbd", // 3.43 — handoff --backend local (#8656)
+	"2a3b51726952c5011b00b54135ab4997c8fed5a8fa1a3a58352aa7c415cfe66c", // 3.44 — targeted tasks default to af mail for claude and codex targets that can call back; --deliver prompt is the way back (#8235)
 }
 
 // pluginGenBanner marks a generated Markdown/shell artifact. Like genBanner it

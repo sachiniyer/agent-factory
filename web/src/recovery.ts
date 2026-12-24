@@ -38,13 +38,16 @@ export function scopeRecovery<T extends HTMLElement>(element: T): T {
 }
 
 export interface MutationOutcomeNotice {
-  kind: "uncertain" | "confirmed" | "failed";
+  kind: "uncertain" | "held" | "confirmed" | "failed";
   detail: string;
 }
 
 export function renderMutationOutcome(notice: MutationOutcomeNotice): HTMLElement {
   if (notice.kind === "uncertain") {
     return mutationNotice("Outcome not confirmed", notice.detail, "Check the session before acting.", false);
+  }
+  if (notice.kind === "held") {
+    return mutationNotice("Move held", notice.detail, "Watch the session's row; it runs again once the sandbox is gone.");
   }
   if (notice.kind === "confirmed") {
     return mutationNotice("Operation completed", notice.detail, "Review the result before acting.", false);
@@ -56,6 +59,7 @@ export function renderMutationOutcome(notice: MutationOutcomeNotice): HTMLElemen
 export function appendMutationOutcome(previous: MutationOutcomeNotice | undefined, next: MutationOutcomeNotice): MutationOutcomeNotice {
   return {
     kind: previous?.kind === "uncertain" || next.kind === "uncertain" ? "uncertain"
+      : previous?.kind === "held" || next.kind === "held" ? "held"
       : previous?.kind === "confirmed" || next.kind === "confirmed" ? "confirmed" : "failed",
     detail: [previous?.detail, next.detail].filter(Boolean).join("\n\n"),
   };

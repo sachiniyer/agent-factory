@@ -26,6 +26,16 @@ import (
 
 // CreateSession asks the daemon to create, start, and persist a session.
 func (c *Client) CreateSession(req daemon.CreateSessionRequest) (*session.InstanceData, error) {
+	resp, err := c.CreateSessionWithResponse(req)
+	if resp == nil {
+		return nil, err
+	}
+	return &resp.Instance, err
+}
+
+// CreateSessionWithResponse is CreateSession returning the whole response, for
+// the caller that reports its BackendNote (#5571 W10.6).
+func (c *Client) CreateSessionWithResponse(req daemon.CreateSessionRequest) (*daemon.CreateSessionResponse, error) {
 	var resp daemon.CreateSessionResponse
 	err := c.call("CreateSession", req, &resp)
 	// call() classifies a committed outcome generically; keep the payload on
@@ -34,7 +44,7 @@ func (c *Client) CreateSession(req daemon.CreateSessionRequest) (*session.Instan
 	if err != nil && !IsMutationCommitted(err) {
 		return nil, err
 	}
-	return &resp.Instance, err
+	return &resp, err
 }
 
 // KillSession asks the daemon to kill a session and remove it from storage.
@@ -214,11 +224,29 @@ func (c *Client) ConfirmHandoffDelivery(req daemon.ConfirmHandoffDeliveryRequest
 	return resp, nil
 }
 
+// CheckSessionMove asks whether a session can move to req.Backend now, moving
+// nothing (#8656): every refusal, and a move back's ignored files, as data.
+func (c *Client) CheckSessionMove(req daemon.HandoffSessionRequest) (daemon.CheckSessionMoveResponse, error) {
+	var resp daemon.CheckSessionMoveResponse
+	err := c.callCtxMin(context.Background(), daemon.MoveCheckBudget, daemon.CheckSessionMoveMethod, req, &resp)
+	if IsRouteNotServed(err) {
+		return daemon.CheckSessionMoveResponse{}, daemon.ErrBackendMoveUnsupported
+	}
+	return resp, err
+}
+
 // HandoffSession asks the daemon to continue a session under a different agent,
 // in place (#2013) — the TUI's handoff action. Returns the swap the daemon
 // actually performed (outgoing agent, incoming agent, attribution boundary).
 func (c *Client) HandoffSession(req daemon.HandoffSessionRequest) (daemon.HandoffSessionResponse, error) {
 	var resp daemon.HandoffSessionResponse
+	if strings.TrimSpace(req.Backend) != "" {
+		err := c.callCtxMin(context.Background(), daemon.MoveCallBudget, daemon.BackendMoveHandoffMethod, req, &resp)
+		if IsRouteNotServed(err) {
+			return daemon.HandoffSessionResponse{}, daemon.ErrBackendMoveUnsupported
+		}
+		return resp, err
+	}
 	err := c.callCtxMin(context.Background(), resumeAwareFloor(), daemon.AccountAwareHandoffMethod, req, &resp)
 	if IsRouteNotServed(err) {
 		return daemon.HandoffSessionResponse{}, daemon.ErrAccountHandoffUnsupported
@@ -227,7 +255,11 @@ func (c *Client) HandoffSession(req daemon.HandoffSessionRequest) (daemon.Handof
 		return daemon.HandoffSessionResponse{}, err
 	}
 	requestedAccount := strings.TrimSpace(req.Account)
-	if requestedAccount != "" && resp.ToAccount != requestedAccount {
+	// A response that names no swap (To empty) is the daemon asserting nothing:
+	// the off-box indeterminate arm, whose host state is unknown, answers so
+	// with its own committed warning. The missing account echo is not an older
+	// daemon there, and saying so would contradict that warning (#8768).
+	if requestedAccount != "" && resp.To != "" && resp.ToAccount != requestedAccount {
 		mismatch := &mutationCommittedError{detail: fmt.Sprintf("daemon did not honor the requested account %q (likely an older daemon — upgrade it); the runtime was already restarted, but the resulting credential identity is unknown because the source account label may have carried across agent namespaces", requestedAccount)}
 		return resp, errors.Join(err, mismatch)
 	}
@@ -714,4 +746,11 @@ func (c *Client) ListProjectsContext(ctx context.Context) ([]config.Project, err
 		return nil, err
 	}
 	return resp.Projects, nil
+}
+
+// FollowClaudeConversation sends af's Claude SessionStart hook report (#8670).
+func (c *Client) FollowClaudeConversation(req daemon.FollowClaudeConversationRequest) (daemon.FollowClaudeConversationResponse, error) {
+	var resp daemon.FollowClaudeConversationResponse
+	err := c.call("FollowClaudeConversation", req, &resp)
+	return resp, err
 }

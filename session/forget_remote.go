@@ -25,10 +25,10 @@ import (
 // the caller and to the daemon log with the remote identity af left behind.
 const ForgetOffBoxDetail = "its kill was recorded but never finished, and af cannot verify the remote sandbox from here — you are asserting that it is gone or that you will remove it yourself"
 
-// offBoxForgettable reports a backend whose runtime lives on another machine, so
+// OffBoxForgettable reports a backend whose runtime lives on another machine, so
 // its teardown can fail for good when that machine is gone. Docker is excluded:
 // its engine answers on this host, so a kill can settle a missing container.
-func offBoxForgettable(backendType string) bool {
+func OffBoxForgettable(backendType string) bool {
 	kind, ok := sandboxBackendKindForType(backendType)
 	return ok && kind != BackendDocker
 }
@@ -36,7 +36,7 @@ func offBoxForgettable(backendType string) bool {
 // forgetOffBoxTombstoned classifies a kill-tombstoned row that owns no local
 // worktree.
 func forgetOffBoxTombstoned(data *InstanceData) (verdict ForgetKillVerdict, detail, occupant string) {
-	if offBoxForgettable(data.BackendType) {
+	if OffBoxForgettable(data.BackendType) {
 		return ForgetKillEligible, ForgetOffBoxDetail, ""
 	}
 	return ForgetKillUnproven, "the row has no local worktree — af cannot prove what its kill's teardown would do", ""
@@ -93,7 +93,7 @@ func (r ForgottenRemote) String() string {
 // returns ok=false for a row whose runtime is on this machine. The sandbox
 // backend's ssh_command is operator-private, so its host is left unnamed.
 func ForgottenRemoteState(data InstanceData) (state ForgottenRemote, ok bool) {
-	if !offBoxForgettable(data.BackendType) {
+	if !OffBoxForgettable(data.BackendType) {
 		return ForgottenRemote{}, false
 	}
 	if p := ForgetRecordWorkspace(data); p != nil {

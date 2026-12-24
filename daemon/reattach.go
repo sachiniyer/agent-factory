@@ -63,7 +63,7 @@ func (m *Manager) reattachRestoredRuntimes() {
 					// The host may have been paused or stopped while af was down
 					// (#8339); no probe ever visits an unbound row to find out.
 					repoID, _ := splitDaemonInstanceKey(key)
-					m.oweHostReconnect(repoID, inst)
+					m.oweHostReconnect(repoID, inst, err)
 				} else if errors.Is(err, session.ErrReattachIneligible) {
 					// A paused row is ineligible — its transport was cut
 					// deliberately and only an op-driven resume may rebuild it.

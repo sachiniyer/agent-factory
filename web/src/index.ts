@@ -14,7 +14,7 @@ import "./styles.css";
 import "./tokens.css";
 import "./recovery.css";
 import { appendMutationOutcome, type MutationOutcomeNotice } from "./recovery.js";
-import { parseRoute, parseProjectRoute, replaceRoute, restoreLoginRoute, stashLoginRoute, clearLoginRoute, sessionURL } from "./route.js";
+import { parseRoute, serializeRoute, parseProjectRoute, replaceRoute, restoreLoginRoute, stashLoginRoute, clearLoginRoute, sessionURL } from "./route.js";
 import { copyText } from "./clipboard.js";
 import {
   addTask,
@@ -90,7 +90,8 @@ import { emptyQuotaState } from "./quota.js";
 import { accountSkewMessage } from "./account_scope.js";
 import { type AccountLoginController, loginWithoutPaneCopy, openAccountLogin } from "./account_login_overlay.js";
 import { type ConfigAssistantController, openConfigAssistant } from "./config_assistant.js";
-import type { HostOption } from "./backends.js";
+import { type HostOption, moveTargetOption } from "./backends.js";
+import { MOVE_DIALOG_FAILED, type MoveModalModule, moveModalLoader } from "./move_modal_slot.js";
 import { EventStream, type EventStreamStatus } from "./events.js";
 import {
   addProjectModal,
@@ -103,9 +104,12 @@ import {
   newSessionModal,
   rebindProjectModal,
   removeTaskModal,
+  voicePrivacyModal,
 } from "./modals.js";
+import { setVoicePrivacyPrompt, voiceInput } from "./voice-input.js";
 import { confirmDeleteTabModal } from "./delete_tab_modal.js";
 import { InstallAffordance } from "./install.js";
+import { NotificationsControl, resetBadgeMemo } from "./notifications.js";
 import { decideKey, type KeyboardFocus, type View } from "./nav.js";
 import { keysOverlay } from "./keys_overlay.js";
 import { shortcutRepeatGuard, tabCreateKey } from "./tab_create.js";
@@ -125,7 +129,7 @@ import { SplitView } from "./split.js";
 import { archiveKey, archiveFromSnapshot, archiveNeedsFirstPage, emptyArchive } from "./archive.js";
 import { settleLookup } from "./route_lookup.js";
 import { reconcileWindow } from "./archive_window.js";
-import { canHandoff, canProposal, isArchived, operatorKind, type OperatorKind } from "./status.js";
+import { canHandoff, canProposal, hasAttention, isArchived, operatorKind, type OperatorKind } from "./status.js";
 import { isRenameableTab, tabDisplayLabel } from "./tablabel.js";
 import { PendingRestores, type RestoreEvidence } from "./pending_restores.js";
 import { CreateSelectionIntent, OptimisticSessions } from "./optimistic.js";
@@ -140,7 +144,8 @@ import {
   type ThemeChoice,
 } from "./theme.js";
 import { createFencedRefetcher, createLatestRequestGate, retryWithBackoff, type LatestRequest } from "./refetch.js";
-import { addTaskModal, type AddTaskInput, buildTask, editTaskModal, patchedCronExpr, patchedTargetSession, patchedWatchCmd } from "./tasks.js";
+import { type AddTaskInput, buildTask, patchedCronExpr, patchedTargetSession, patchedWatchCmd } from "./tasks.js";
+import { TASK_FORM_FAILED, type TaskFormModule, taskFormLoader } from "./task_form_slot.js";
 import type { ProgramCatalog } from "./programs.js";
 import type { TerminalStatus } from "./terminal.js";
 import {
@@ -369,6 +374,35 @@ let accountLogin: AccountLoginController | null = null;
 // the app is installable; see install.ts.
 const installAffordance = new InstallAffordance();
 
+// Phone notifications and the app-icon badge (#8796), built once for the same
+// reason. The badge is the count of sessions that need the user over every
+// project, kept by the control and shown only while notifications are on. It
+// is written whenever the sessions change and again when the page comes back
+// into view: a push can only raise it, so a request answered elsewhere is
+// corrected here.
+const notificationsControl = new NotificationsControl({
+  token: () => token,
+  open: (m) => openModal(m, true),
+  close: () => closeModal(),
+});
+store.subscribe((state) => {
+  if (state.phase === "app") notificationsControl.setCount(state.sessions.filter(hasAttention).length);
+});
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState !== "visible") return;
+  resetBadgeMemo();
+  void notificationsControl.refresh();
+});
+// The service worker asks an open app to show a session rather than opening a
+// second window (sw.js notificationclick).
+navigator.serviceWorker?.addEventListener("message", (event: MessageEvent) => {
+  const data = event.data as { type?: string; session?: string } | null;
+  if (data?.type === "af-open-session" && typeof data.session === "string" && data.session) {
+    const hash = serializeRoute({ session: data.session });
+    if (location.hash !== hash) location.hash = hash;
+  }
+});
+
 // Overlays lay out against the visible area above a soft keyboard, not the layout
 // viewport the keyboard does not shrink (#6431).
 trackViewportInsets(document.documentElement);
@@ -469,7 +503,7 @@ function rerender(): void {
     return;
   }
   if (!shell) {
-    shell = new AppShell(actions, termHost, modalHost, installAffordance.el);
+    shell = new AppShell(actions, termHost, modalHost, installAffordance.el, notificationsControl.el);
     root.replaceChildren(shell.el);
   }
   // Unrelated event paints must not overwrite a hashchange queued by the browser.
@@ -946,6 +980,8 @@ function switchView(view: View): void {
   clearTabError();
   if (view !== "sessions") {
     splitView.blur();
+    // Tasks and Config have no terminal and hide the button: stop listening (#8736).
+    voiceInput().abort();
   }
   store.set({ view, focus: "rail" });
   if (view === "tasks") {
@@ -3278,6 +3314,16 @@ function requestProjectsResync(): void {
   }, 150);
 }
 
+const loadTaskForm = taskFormLoader();
+
+/** Runs `open` with the task form (task_form_slot.ts): once loaded, unless a
+ *  modal opened or the connection went meanwhile; a failed load says so. */
+function withTaskForm(open: (m: TaskFormModule) => void): void {
+  const tok = token;
+  const generation = modalGeneration;
+  loadTaskForm(open, () => token === tok && modalGeneration === generation && !modal, () => showTransientNotice(TASK_FORM_FAILED, false));
+}
+
 /** Opens the add-task modal, its project picker seeded from the live projects. On
  *  submit it builds a task.Task (a fresh id, exactly one trigger) and POSTs AddTask;
  *  the created task also arrives via a task.created event, and a refetch reconciles.
@@ -3287,9 +3333,8 @@ function openAddTask(): void {
   // follow-on Fix 1), so a TASK-ONLY project is selectable and the default lands on
   // the currently-scoped project — adding a task targets ITS repo, and is never
   // blocked by the absence of a session.
-  const projects = pickerProjects(store.get().sessions, store.get().tasks, projectRoots(store.get().registeredProjects));
-  openModal(
-    addTaskModal(projects, store.get().selectedProject, {
+  withTaskForm((form) => openModal(
+    form.addTaskModal(pickerProjects(store.get().sessions, store.get().tasks, projectRoots(store.get().registeredProjects)), store.get().selectedProject, {
       loadPrograms,
       loadOnComplete: () => listOnComplete(token ?? ""),
       loadHosts,
@@ -3321,7 +3366,7 @@ function openAddTask(): void {
       },
       onCancel: closeModal,
     }),
-  );
+  ));
 }
 
 /** Opens the edit-task modal seeded from the task, then submits the collected fields
@@ -3336,9 +3381,8 @@ function openAddTask(): void {
  *  must appear at this exact call site. The unused trigger is cleared to "" — safe on
  *  the HTTP/JSON path, which (unlike the CLI's gob socket) never elides "" to nil. */
 function openEditTask(task: TaskData): void {
-  const projects = pickerProjects(store.get().sessions, store.get().tasks, projectRoots(store.get().registeredProjects));
-  openModal(
-    editTaskModal(projects, task, {
+  withTaskForm((form) => openModal(
+    form.editTaskModal(pickerProjects(store.get().sessions, store.get().tasks, projectRoots(store.get().registeredProjects)), task, {
       loadPrograms,
       loadOnComplete: () => listOnComplete(token ?? ""),
       loadHosts,
@@ -3411,7 +3455,7 @@ function openEditTask(task: TaskData): void {
       },
       onCancel: closeModal,
     }),
-  );
+  ));
 }
 
 /** Enables/disables a task (UpdateTask with `enabled` flipped), then refetches. A
@@ -3576,16 +3620,32 @@ function doMarkDelivered(): void {
  * agent), which the id/title-only selectedSession() omits. */
 function doHandoff(): void {
   const sel = selectedSessionData();
-  if (!sel || !sel.id || !canHandoff(sel)) {
+  if (!sel || !sel.id) {
     return;
   }
   const target = { id: sel.id, title: sel.title };
+  // The Handoff action is the invoker of whichever dialog follows, so focus
+  // returns to it even when the move dialog replaces the handoff modal.
+  const invoker = captureModalInvoker();
+  if (!canHandoff(sel)) {
+    // A hook session cannot swap its agent, but the daemon may offer the move
+    // back (#8656): the action then opens the move directly.
+    if (sel.move_to === "local") openMoveModal(target, "local", "local", invoker);
+    return;
+  }
+  const repoPath = sel.worktree?.repo_path ?? "";
   openModal(
     handoffModal(sel.title, sel.current_agent ?? "", sel.program ?? "", {
       // The agent enum is global (#1970), so the picker asks with no repo scope.
       loadPrograms: () => loadPrograms(""),
       loadAccounts: () => loadCreateAccounts(sel.worktree?.repo_path ?? ""),
       currentAccount: sel.account,
+      // A local session may move to a hook sandbox: the catalog the new-session
+      // form loads says so (#8656).
+      loadMoveTarget: () => (token === null || repoPath === ""
+        ? Promise.resolve(null)
+        : listBackends(repoPath, token).then((catalog) => moveTargetOption(catalog.backends ?? []))),
+      onMove: (dest) => openMoveModal(target, dest.name, dest.label, invoker),
       onSubmit: (to: string, account?: string) => {
         const tok = token;
         // `=== null` not `!tok`: "" is the authorized-tokenless credential (#1696).
@@ -3611,6 +3671,62 @@ function doHandoff(): void {
       },
       onCancel: closeModal,
     }),
+    false,
+    invoker,
+  );
+}
+
+const loadMoveModal = moveModalLoader();
+
+/** Opens the move dialog for `target` (#8656): it checks with the daemon, then
+ *  moves on confirm. The move takes minutes; the dialog stays busy meanwhile, and
+ *  the session's updates repaint the rail as it goes. */
+function openMoveModal(target: { id: string; title: string }, backend: string, destination: string, invoker: ModalInvoker): void {
+  // The dialog is a lazy chunk (move_modal_slot.ts). The hand-off modal may be
+  // the one open when Move is pressed, so "still wanted" is: the same modal and
+  // connection as at the click.
+  const tok = token;
+  const generation = modalGeneration;
+  const was = modal;
+  loadMoveModal(
+    (m) => openMoveModalNow(m, target, backend, destination, invoker),
+    () => token === tok && modalGeneration === generation && modal === was,
+    () => showTransientNotice(MOVE_DIALOG_FAILED, false),
+  );
+}
+
+/** openMoveModal once the dialog's chunk is loaded. */
+function openMoveModalNow(
+  { moveModal, checkSessionMove, moveSession, runMove }: MoveModalModule,
+  target: { id: string; title: string }, backend: string, destination: string, invoker: ModalInvoker,
+): void {
+  openModal(
+    moveModal(target.title, backend, destination, {
+      check: () => (token === null ? Promise.reject(new Error("not authorized")) : checkSessionMove(target.id, target.title, backend, token)),
+      onSubmit: (discard: string[]) => {
+        const tok = token;
+        if (tok === null || !modal) {
+          return;
+        }
+        const m = modal;
+        void runMove({
+          move: () => moveSession(target.id, target.title, backend, discard, tok),
+          dialogOpen: () => modal === m,
+          closeDialog: closeModal,
+          setBusy: (busy) => m.setBusy(busy),
+          setError: (message) => m.setError(message),
+          resync: requestResync,
+          outcome: (e, kind) => surfaceMutationError(e, kind),
+          done: (res) => {
+            const why = res.conversation?.carry_failure;
+            surfaceNotice(`${target.title} now runs ${backend === "local" ? "locally" : `in ${destination}`}${why ? ` · its conversation did not resume: ${why}` : ""}`);
+          },
+        });
+      },
+      onCancel: closeModal,
+    }),
+    false,
+    invoker,
   );
 }
 
@@ -3748,6 +3864,13 @@ function doRemoveTask(task: TaskData): void {
   }, closeModal));
 }
 
+// A stop while the question is open (a switch, a hidden page) closes it too.
+setVoicePrivacyPrompt((message, signal) => new Promise<boolean>((resolve) => {
+  const notice = voicePrivacyModal(message, () => { closeModal(); resolve(true); }, () => { closeModal(); resolve(false); });
+  openModal(notice);
+  signal.addEventListener("abort", () => { if (modal === notice) closeModal(); resolve(false); }, { once: true });
+}));
+
 /** The action callbacks the shell + login view invoke. */
 // --- theme (redesign PR1) --------------------------------------------------
 
@@ -3831,6 +3954,7 @@ const actions = {
   switchView,
   setConfigValue: applyConfigValue,
   stepTerminalFontSize: (delta: number) => stepTerminalFontSize(delta),
+  voiceTarget: () => splitView.focusedVoiceTarget(),
   openConfigAssistant: doOpenConfigAssistant,
   openKeys: openKeysOverlay,
   explainConfig: explainConfigValue,
@@ -4009,6 +4133,13 @@ function stopStream(): void {
  * terminal down for.
  */
 function onEvent(ev: WireEvent): void {
+  // A web tab's page had a request of its own refused on the mirror (#8816);
+  // its pane says why. Not a session delta.
+  if (ev.type === "webtab.blocked") {
+    const d = ev.data as unknown as { session_id?: string; tab_id?: string; pool?: string } | undefined;
+    splitView.webTabBlocked(d?.session_id ?? "", d?.tab_id ?? "", d?.pool ?? "");
+    return;
+  }
   if (ev.type === "proposal.changed") {
     const change = parseProposalChange(ev);
     if (change) publishProposalChange(change);

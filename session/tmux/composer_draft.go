@@ -36,6 +36,9 @@ func ComposerDraftPresent(content string) (present, provable bool) {
 		}
 		return false, false
 	}
+	// Claude's dim ghost text — a prompt suggestion or a `Try "…"` hint — is
+	// nobody's typing; judge the composer without it (#8821, composer_ghost.go).
+	rows = composerGhostCleared(content, rows, anchor)
 	// The glyph row's own text decides before the region is joined — but
 	// only a placeholder-SHAPED row af cannot match is answered here. Ghost
 	// text is drawn only into an EMPTY input, so the exact-placeholder

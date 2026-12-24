@@ -150,7 +150,7 @@ The Tasks pane saves when you close it. Until then a toggled (`x`) or edited tas
 | `max_concurrent_runs` | Cap on how many sessions this watch task may have in flight at once. `0` (the default) = unlimited. Excess events are queued in order and delivered as sessions finish, rather than spawning more runs (subject to the durable queue's retention limits). Watch tasks with an empty `target_session` only (see [Limiting concurrent sessions](#limiting-concurrent-sessions)) |
 | `deliver` | How a run reaches `target_session`: `mail` stores the rendered prompt as af mail from `task:<id>`, `prompt` types it into the session. Absent (the default) decides per run: mail when the target runs claude or codex, typed otherwise (see [Delivering as mail](#delivering-as-mail)). An explicit `mail` requires a `target_session` that can receive mail (not `human`), and its prompt must fit af mail's 64 KiB body limit |
 | `on_complete` | What happens to a session this task spawned once its run finishes: `keep` (the default — leave it in place), `archive`, or `kill`. Rejected on a `target_session` task, whose session exists to be reused (see [What happens to a run's session](#what-happens-to-a-runs-session)) |
-| `host` | Listed host (from your global [`hosts`](configuration.md) list) to place the sessions this task creates on, over ssh; empty uses the repo's backend. A name not in the list is refused on add or update, and `--host ""` on `update` clears it |
+| `host` | Listed host (from your global [`hosts`](configuration.md) list) to place the sessions this task creates on, over ssh; empty uses the repo's backend, then local. Task sessions never follow your [`default_backend`](configuration.md) setting, so setting it does not move a task that already exists. A name not in the list is refused on add or update, and `--host ""` on `update` clears it |
 | `project_path` | Repo the task operates on; also the watch script's working directory |
 | `repo_id` | The owning project's id, resolved once when the task is bound and retained. Derived, not editable — it is recomputed only when `project_path` changes. It exists so that deleting the recorded directory cannot strand the task outside its own project; rows created before this field fall back to resolving `project_path` |
 | `program` | Agent to run (`claude`, `codex`, `aider`, `gemini`, `amp`, `opencode`, `devin`). Empty = configured `default_program` |
@@ -231,6 +231,44 @@ af tasks add --name "gh-issues" --watch-cmd "./watch-issues.sh" \
   - **Committed auto-create (not replayed)**: when a delivery's auto-create commits durable state but cannot confirm its startup outcome (the "unsure" session [What happens to a run's session](#what-happens-to-a-runs-session) keeps for inspection), it is logged with a warning instead of being queued for replay — replaying it could create a second session or paste the prompt twice. Inspect the target session the warning names rather than waiting for a replay.
   - **Disabled vs deleted**: a disabled task keeps its backlog and replays it on re-enable; a deleted task's queue is removed.
 
+### Restarts run the command again
+
+af starts every enabled watch command again on every daemon start, including
+after `af upgrade` and crash recovery, and including one that had stopped or
+errored. The new run starts from nothing, and af
+does not drop lines that look like ones it delivered before, because it can't
+tell a repeated line from a repeated event. A command that prints current state
+when it starts ("the open PRs", `tail -n 1`, a poller's first pass) therefore
+delivers that state again on each restart. Print only new events, and keep your
+own cursor so a restart resumes where the last run stopped.
+
+The command stops when the daemon stops, so nothing runs while af is down. On a
+clean stop, af still delivers the lines already written to the pipe. If the
+daemon dies abruptly, lines it had not read yet are lost. Events that happen
+while af is down are picked up by the next run, from its cursor.
+
+This command prints each new line of `app.log` once, across restarts:
+
+```bash
+log=app.log; cur="${XDG_STATE_HOME:-$HOME/.local/state}/af-watch-$AF_TASK_ID"
+mkdir -p "$(dirname "$cur")"
+[ -f "$cur" ] || echo $(($(wc -l < "$log"))) > "$cur"  # first run: start at the end
+while :; do
+  n=$(cat "$cur"); total=$(($(wc -l < "$log")))
+  [ "$total" -lt "$n" ] && n=0                         # truncated or rotated
+  if [ "$total" -gt "$n" ]; then
+    sed -n "$((n + 1)),${total}p" "$log" || exit 1     # af's end is gone: keep the cursor
+  fi
+  echo "$total" > "$cur"                               # saved only after printing
+  sleep 10
+done
+```
+
+The cursor is saved only after the lines are printed, so a crash between the two
+can repeat a line but never skips one. A cursor that counts lines can't see a
+rotation, though: lines rotated away between two checks are skipped.
+`examples/tasks/gh-issue-poll.sh` applies the same idea to the GitHub API.
+
 ### Re-arming a stopped watcher
 
 Both terminal states — `stopped` (exit 0) and `errored` (crash-loop breaker) — are **durable**. Exactly these re-arm one:
@@ -296,11 +334,16 @@ that agent, and a session whose running agent and relaunch command disagree is t
 | A session on another machine (ssh, sandbox, hook, docker) running claude or codex | Mailed only while it holds a live af callback af recorded for it, so its agent can run `af mail check`. Otherwise — docker and `launch_cmd` hook sessions, which get no callback, and a sandbox whose callback was refused or has lapsed — typed into |
 | A session running gemini, aider, amp, opencode or devin | Typed into, as before. af cannot prove these composers empty (gemini's empty composer reads as a draft; the others have no captured composer), so the wake line could never be typed and the mail would wait for the 30-minute flag |
 | A session running any other program (a custom command) | Typed into |
-| A missing target | Auto-created. Mailed only when it is created on this machine and its launch command starts claude or codex; otherwise created with the prompt, as before. A create on another machine is typed into because af cannot know it will get a callback until it exists |
+| A missing target | Auto-created. Mailed only when it is created on this machine and its launch command starts claude or codex; otherwise created with the prompt, as before. A create on another machine is typed into because af cannot know it will get a callback until it exists. "Created on this machine" is decided the way the create itself is: the task's `--host`, else the repo's `backend`, else local. Your `default_backend` setting plays no part, since [tasks do not follow it](#cli-quick-reference), so a task with no host on a machine whose `default_backend` is remote is still mailed |
 | A title that cannot own a mailbox (`human`, a group, a `task:` address) | Typed into |
 | A rendered prompt over af mail's 64 KiB body limit | Typed into |
 | Lost, Dead, Archived or being deleted | Refused exactly as prompt mode refuses it, and counted toward `target-lost` |
 | No `target_session` | Unchanged: a new session per run, started with the prompt |
+
+**The way back is `--deliver prompt`.** To keep a task typing its prompt into the target
+on every run, as it did before this default, run
+`af tasks update <id-or-name> --deliver prompt` (or pick "Type into the session" in the task
+form). The choice is stored, so later changes to the default do not move the task.
 
 `--deliver mail` or `--deliver prompt` fixes the mode for every run instead. An explicit
 `mail` works for any agent: a target that cannot be woken keeps the mail and is flagged
@@ -321,14 +364,18 @@ anything is created.
   is not waiting on you in its pane (a held launch dialog or its own attention request),
   and its composer is provably empty, the daemon types
   one fixed line: `You have N new af messages. Run: af mail check`. It never types a
-  message body, and one line covers all the unread mail. If any check fails, nothing is
-  typed and a later poll looks again. Mail already nudged is not nudged again — not after
+  message body, and one line covers all the unread mail. Claude's dim ghost text — the
+  prompt it suggests after a turn, or a fresh session's `Try "…"` hint — counts as an
+  empty composer; anything typed is a draft and holds the nudge. If any check fails,
+  nothing is typed and a later poll looks again. A nudge held for 5 minutes is logged
+  with its reason, and logged again only if the reason changes. Mail already nudged is not nudged again — not after
   a daemon restart either — and new mail can nudge again. An open `af ask` question does
   not hold the nudge: the agent keeps working while it waits, and the nudge neither
   answers nor clears the question.
 - **Unread mail raises needs-you.** If task mail is still unread 30 minutes after its
   nudge — or 30 minutes after it arrived, when no nudge was possible — the session is
-  flagged as needing you, once per batch. The flag clears when the mail is handled
+  flagged as needing you, once per batch. When the nudge never went out, the flag says
+  why — for example, that the session's input box holds a draft. The flag clears when the mail is handled
   (`af mail check`) or you dismiss it, and the agent working does not clear it. A session
   parked at a usage limit is already flagged and is not flagged twice. The flag never
   replaces another needs-you request: while a question is open the batch waits unflagged
@@ -400,7 +447,8 @@ for you.** Archiving is restorable, but an archived worktree is retained whole �
 gitignored build output included. `af sessions prune` reclaims archives older than a
 cutoff, but it refuses any worktree still holding uncommitted or ignored files, since
 those may be the only copy of that output — so a daily task set to `archive` trades a
-session leak for a disk one that only manual cleanup or a commit clears. Killing
+session leak for a disk one that only cleanup or a commit clears (the
+[archive cleanup hook](configuration.md#archive-cleanup-hook) can run that cleanup on a schedule). Killing
 reclaims that space and prunes the session's own branch, which is the right trade when
 the run's output already lives somewhere durable: a pushed branch, or a merged PR. A run
 you might need to read afterwards wants `archive`; a run whose result is already in git
@@ -547,17 +595,19 @@ Versions before #791 installed one systemd timer / launchd plist **per task** (`
 
 ```bash
 af tasks list [--all]
-af tasks add --name <n> --prompt <p> --cron "0 9 * * *" [--target-session <title> [--deliver prompt|mail]] [--on-complete keep|archive|kill] [--host <name>] [--program <agent>]
-af tasks add --name <n> --watch-cmd <cmd> [--prompt "… {{line}} …"] [--target-session <title> [--deliver prompt|mail]] [--max-concurrent-runs <n>] [--on-complete keep|archive|kill] [--host <name>]
+af tasks add --name <n> --prompt <p> --cron "0 9 * * *" [--target-session <title> [--deliver mail|prompt]] [--on-complete keep|archive|kill] [--host <name>] [--program <agent>]
+af tasks add --name <n> --watch-cmd <cmd> [--prompt "… {{line}} …"] [--target-session <title> [--deliver mail|prompt]] [--max-concurrent-runs <n>] [--on-complete keep|archive|kill] [--host <name>]
 af tasks get <id-or-name>
 af tasks show <id-or-name>     # human-readable: schedule health and audit trail
-af tasks update <id-or-name> [--cron …|--watch-cmd …] [--prompt …|--prompt-file <path>] [--target-session …] [--deliver prompt|mail] [--max-concurrent-runs <n>] [--on-complete keep|archive|kill] [--host <name>|--host ""] [--project-path <repo>] [--program <agent>] [--enabled true|false]
+af tasks update <id-or-name> [--cron …|--watch-cmd …] [--prompt …|--prompt-file <path>] [--target-session …] [--deliver mail|prompt] [--max-concurrent-runs <n>] [--on-complete keep|archive|kill] [--host <name>|--host ""] [--project-path <repo>] [--program <agent>] [--enabled true|false]
 af tasks restart <id-or-name>  # enabled watch tasks only; reloads an edited script
 af tasks trigger <id-or-name>  # cron tasks only
 af tasks remove <id-or-name>
 ```
 
 `--host <name>` places every session the task creates (including a missing `--target-session`) on a host from your global `hosts` list, over ssh. A name that is not in the list is refused when you add or update the task, with the same message `af sessions create --host` gives; `--host ""` on `update` clears it. The same flag exists on `af sessions send-prompt --create`, where it applies only to a session that call creates.
+
+**Tasks do not follow `default_backend`.** A session a task creates — per run, or a missing `--target-session` — runs on the task's `--host`, else the repo's checked-in `backend`, else locally, whatever [`default_backend`](configuration.md) says. That keeps every existing task where it was when the key is set later. To run a task's sessions off this machine, give it `--host`, or set `backend` in the repo's config. (`af sessions send-prompt --create` is a create you run yourself, so it does follow `default_backend`.)
 
 `<id-or-name>` accepts a task's id or its exact name. An id match always wins — a name that collides with another task's id still resolves to the id — while a name resolves only when exactly one task in scope carries it: several in-scope matches are refused with their ids listed, so a shared name can never act on a task at random.
 

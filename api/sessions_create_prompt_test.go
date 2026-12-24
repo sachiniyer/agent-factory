@@ -110,3 +110,34 @@ func TestSessionsCreateReportsPromptUncertainty(t *testing.T) {
 		})
 	}
 }
+
+// TestSessionsCreateNotesContinuedOriginBranch is #5571 W8.7: a create that
+// continued an existing origin branch says so, in text mode on stderr and in
+// the JSON row, so an old name never silently brings old work along.
+func TestSessionsCreateNotesContinuedOriginBranch(t *testing.T) {
+	for _, continued := range []bool{true, false} {
+		previousEnvelope, previousWarnWriter := envelopeOutput, warnWriter
+		envelopeOutput = false
+		var notes bytes.Buffer
+		warnWriter = &notes
+		t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
+		repo := t.TempDir()
+		require.NoError(t, exec.Command("git", "init", repo).Run())
+		setSessionsCreateFlags(t, "continued", repo, false, false)
+		createPromptFlag = ""
+		original := createSessionViaDaemon
+		createSessionViaDaemon = func(req daemon.CreateSessionRequest) (*session.InstanceData, error) {
+			return &session.InstanceData{ID: "id", Title: req.Title, Branch: "af/continued", ContinuedOriginBranch: continued}, nil
+		}
+		out, err := runCmdCaptureStdout(t, sessionsCreateCmd, nil)
+		createSessionViaDaemon, envelopeOutput, warnWriter = original, previousEnvelope, previousWarnWriter
+		require.NoError(t, err)
+		if continued {
+			require.Contains(t, notes.String(), `branch "af/continued" already exists on origin`)
+			require.Contains(t, string(out), `"continued_origin_branch": true`)
+		} else {
+			require.Empty(t, notes.String())
+			require.NotContains(t, string(out), "continued_origin_branch")
+		}
+	}
+}

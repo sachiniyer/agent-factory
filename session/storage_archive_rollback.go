@@ -128,6 +128,7 @@ func (d InstanceData) ForStorage() InstanceData {
 	d.LifecycleAction = LifecycleActionNone
 	d.CanKill = false
 	d.CanHandoff = false
+	d.MoveTo = ""
 	d.CurrentAgent = ""
 	d.IsRoot = false
 	d.ModelChange = nil
@@ -154,6 +155,8 @@ func (d InstanceData) ForStorage() InstanceData {
 	// fields above are scrubbed for: re-derived by the restarted daemon's own
 	// probes, never inherited (#5571 W1.3).
 	d.Unreachable = nil
+	// A running setup is followed by this daemon process only (#5571 W2.6).
+	d.SetupRunning = nil
 	// Paused stays — it is the durable record of a suspension the restart must
 	// honor — but Resuming is transition state: a resume that was in flight
 	// when the daemon died reloads as "still paused, awaiting its next op"
@@ -382,5 +385,6 @@ func (d InstanceData) ForClients() InstanceData {
 	d.LimitPromptSent = false
 	d.AgentRuntimeGeneration = 0
 	d.LastLimitWall = nil
+	d.Move = d.Move.ForClients()
 	return d
 }

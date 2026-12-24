@@ -103,6 +103,10 @@ under the `perf-baselines` artifact.
 | lazy_gzip_bytes | 129634.000 | 129634.000–129634.000 | 0.000 | 136115.700 |
 | codeblocks_raw_bytes | 321641.000 | 321641.000–321641.000 | 0.000 | 337723.050 |
 | codeblocks_gzip_bytes | 125499.000 | 125499.000–125499.000 | 0.000 | 131773.950 |
+| taskform_raw_bytes | 23648.000 | 23648.000–23648.000 | 0.000 | 24830.400 |
+| taskform_gzip_bytes | 7768.000 | 7768.000–7768.000 | 0.000 | 8156.400 |
+| movemodal_raw_bytes | 11263.000 | 11263.000–11263.000 | 0.000 | 11826.150 |
+| movemodal_gzip_bytes | 4649.000 | 4649.000–4649.000 | 0.000 | 4881.450 |
 | mermaid_raw_bytes | 3442877.000 | 3442877.000–3442877.000 | 0.000 | 3615020.850 |
 | mermaid_gzip_bytes | 948300.000 | 948300.000–948300.000 | 0.000 | 995715.000 |
 | first_terminal_ms | 2870.417 | 2675.500–3033.000 | 118.562 | 5740.833 |
@@ -152,6 +156,46 @@ light and dark, via `AF_UPDATE_GOLDENS=1 make perf-container`. Phone captures
 are untouched: Keys is desktop-only — on a phone the keybar is the input
 surface — so the button hides at the appbar breakpoint and the ⋯ disclosure
 stays empty there, keeping the #2458/#2227 mobile-appbar contract.
+
+### Task form lazy chunk provenance (#8798)
+
+#8798 (voice input that stays on) took `gzip_bytes` to 307,576, 573 over its
+307,003.2 budget, with more web work queued behind it. Rather than raise that
+budget, the add- and edit-task form and its schedule picker left the shell:
+they moved unchanged from `web/src/tasks.ts` to `web/src/task_form.ts`, built
+as `web/dist/lazy/task-form.js` and loaded by `task_form_slot.ts` the first
+time a task form opens. The rules the list and the form share moved to the
+leaf `task_rules.ts`, so the chunk does not pull in the list.
+
+The shell went from 307,576 to **300,992** gzip (−6,584). The chunk is
+measured under its own `taskform_*` keys, like `codeblocks_*` and
+`mermaid_*`, so `lazy_*` keeps measuring only the Docs editor and its shared
+chunk and stays at 131,664, as tight as before. Its baseline is
+**23,648 raw / 7,768 gzip**, the deterministic byte sum from `bundleBytes` in
+`scripts/perf/check.mjs` over the PR's rebuilt `web/dist`, three identical
+samples, margin baseline x 0.05, same as the other byte budgets. About 1.8 KB
+of the chunk's minified bytes are pure-data copies of `components.ts` and
+`nav.ts` that `modalChrome` pulls in. No other baseline moves. Not recorded
+with `make perf-container`; the figures are byte-exact.
+
+### Move dialog lazy chunk provenance (#8656)
+
+The web move dialog (#8656 7b) would have taken `gzip_bytes` over its
+307,003.2 budget once #8804 left 1.2 KB of room. It loads after a click, so
+it is a lazy chunk like the task form: `web/src/move_modal.ts`, with the
+move's daemon calls (`move_api.ts`) and running a confirmed move
+(`move_run.ts`), is built as `web/dist/lazy/move-modal.js` and loaded by
+`move_modal_slot.ts` the first time a move dialog opens, through the loader
+the task form uses (`chunk_loader.ts`). The shell keeps the Move button, the
+held notice and the glue that hands the chunk its reporting functions.
+
+With #8804 the shell is **306,748** gzip, 255 under its budget (#8804 alone:
+305,811). The chunk is measured under its own `movemodal_*` keys, like
+`taskform_*`, so `lazy_*` is unchanged. Its baseline is **11,263 raw /
+4,649 gzip**, the deterministic byte sum from `bundleBytes` in
+`scripts/perf/check.mjs` over the rebuilt `web/dist`, three identical
+samples, margin baseline x 0.05. No other baseline moves. Not recorded with
+`make perf-container`; the figures are byte-exact.
 
 ### Mermaid lazy chunk provenance (#6642)
 

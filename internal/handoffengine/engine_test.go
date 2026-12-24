@@ -24,6 +24,7 @@ var testNow = time.Date(2026, 11, 3, 12, 0, 0, 0, time.UTC)
 // depCounts is a fully fake environment: counters prove the "does nothing"
 // contract, and every injected dep is a function the test steers.
 type depCounts struct {
+	driftFolders                                             [][]string // the folders each DriftKey call was told
 	resolve, state, registered, limited, dirs, reads, writes int
 	writeErr                                                 error
 	limitedErr                                               error
@@ -101,7 +102,10 @@ func (d *depCounts) deps() Deps {
 			d.reads++
 			return handoff.ReadingFacts{Status: handoff.ReadingNone}
 		},
-		DriftKey: func(agent, src, tgt, program string) (string, bool) { return "", false },
+		DriftKey: func(agent, src, tgt, program string, folders []string) (string, bool) {
+			d.driftFolders = append(d.driftFolders, folders)
+			return "", false
+		},
 		DetectWall: func(content, agent string) bool {
 			return strings.Contains(content, "You've hit your usage limit")
 		},
@@ -1019,9 +1023,9 @@ func TestTickPercentJitterDoesNotReemit(t *testing.T) {
 }
 
 // TestTickHeartbeatReannouncesWithCurrentPercent verifies the heartbeat
-// re-announce fires past the interval and the emitted row carries the
-// current (drifted) percent — the operator sees fresh numbers on the
-// heartbeat, not the stale ones from the first emission.
+// re-announce fires past the interval to report_to only — the decision log
+// records changes, not ticks (#6776) — and carries the current (drifted)
+// percent, not the stale one from the first emission.
 func TestTickHeartbeatReannouncesWithCurrentPercent(t *testing.T) {
 	d := &depCounts{mode: "shadow", reportTo: "observer"}
 	in := shadowSession()
@@ -1072,18 +1076,19 @@ func TestTickHeartbeatReannouncesWithCurrentPercent(t *testing.T) {
 	if _, err := e.Tick([]SessionInput{in, obs}); err != nil {
 		t.Fatalf("tick 3: %v", err)
 	}
-	if d.writes != 2 {
-		t.Fatalf("tick 3: writes=%d, want 2 (heartbeat)", d.writes)
+	if d.writes != 1 || len(d.rows) != 0 {
+		t.Fatalf("tick 3: writes=%d rows=%d, want the heartbeat kept out of the log", d.writes, len(d.rows))
 	}
 	var wallRow *handoff.EventRow
-	for i := range d.rows {
-		if d.rows[i].Kind == handoff.EventWall {
-			wallRow = &d.rows[i]
-			break
+	for _, r := range d.reports {
+		for i := range r.rows {
+			if r.rows[i].Kind == handoff.EventWall {
+				wallRow = &r.rows[i]
+			}
 		}
 	}
 	if wallRow == nil {
-		t.Fatalf("heartbeat tick emitted no wall row: %+v", d.rows)
+		t.Fatalf("heartbeat tick reported no wall row: %+v", d.reports)
 	}
 	if wallRow.Params["percent"] != "98.8" {
 		t.Fatalf("heartbeat row carried stale percent %q, want 98.8", wallRow.Params["percent"])
@@ -1145,5 +1150,52 @@ func TestTickWallClearsEmitsNewVerdict(t *testing.T) {
 	}
 	if d.writes != 2 {
 		t.Fatalf("tick 3: writes=%d, want 2 (verdict change)", d.writes)
+	}
+}
+
+// The drift check is told the session's worktree and its repository root,
+// so trust compares only those folders' rows (#6776 phase 3, #8716 review).
+func TestTickTellsTheDriftCheckTheSessionsFolders(t *testing.T) {
+	d := &depCounts{mode: "shadow"}
+	in := shadowSession()
+	in.Worktree = "/repo/.worktrees/worker"
+	if _, err := New(d.deps()).Tick([]SessionInput{in}); err != nil {
+		t.Fatalf("tick: %v", err)
+	}
+	if len(d.driftFolders) == 0 {
+		t.Fatal("the drift check never ran")
+	}
+	for _, got := range d.driftFolders {
+		if len(got) != 2 || got[0] != in.Worktree || got[1] != in.RepoRoot {
+			t.Fatalf("drift folders = %q, want [%q %q]", got, in.Worktree, in.RepoRoot)
+		}
+	}
+}
+
+// Shadow moves nothing, so it never reports halted or move-failed, the rows
+// report_to delivers at once (#6776 PR 5b): a halt row needs a halt record,
+// and only an engine move writes one.
+func TestShadowNeverEmitsImmediateRows(t *testing.T) {
+	parked := shadowSession()
+	working := shadowSession()
+	working.Key, working.Parked, working.Working = "sess-2", false, true
+	attached := shadowSession()
+	attached.Key, attached.Attached = "sess-3", true
+	pinned := shadowSession()
+	pinned.Key, pinned.Auto = "sess-4", false
+	d := &depCounts{mode: "shadow", reportTo: "observer"}
+	e := New(d.deps())
+	for range 3 {
+		if _, err := e.Tick([]SessionInput{parked, working, attached, pinned}); err != nil {
+			t.Fatalf("tick: %v", err)
+		}
+	}
+	if len(d.rows) == 0 {
+		t.Fatal("fixture: shadow wrote no rows at all")
+	}
+	for _, row := range d.rows {
+		if handoff.ImmediateReport(row) {
+			t.Fatalf("shadow emitted an immediate row: %+v", row)
+		}
 	}
 }

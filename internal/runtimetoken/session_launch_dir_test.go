@@ -70,3 +70,38 @@ func TestSuppliedAgentServerTokenIsKeyedToTheSessionLaunchPath(t *testing.T) {
 	assert.Equal(t, filepath.Dir(resolved), sessionLaunchDir(resolved, filepath.Join(stranger, "af")))
 	assert.Equal(t, filepath.Dir(resolved), sessionLaunchDir(resolved, "af"), "a relative launch name is not trusted")
 }
+
+// An agent runs a bare "af" found on PATH (#8654), so argv[0] has no
+// directory. SessionDir looks the name up and still names the session
+// directory, both when PATH lists it and when PATH reaches it through the
+// pane's colon-free link to it; a name PATH does not reach falls back to the
+// executable's directory, as before.
+func TestSessionDirFollowsABareNameThroughPath(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
+	cache := filepath.Join(root, "af-bin")
+	require.NoError(t, os.MkdirAll(cache, 0o755))
+	shared := filepath.Join(cache, "af-1.0.0-linux-amd64")
+	require.NoError(t, os.WriteFile(shared, []byte("binary"), 0o755))
+	sess := filepath.Join(root, "sess")
+	require.NoError(t, os.MkdirAll(sess, 0o755))
+	require.NoError(t, os.Symlink(shared, filepath.Join(sess, "af")))
+	link := filepath.Join(root, "af-path-link")
+	require.NoError(t, os.Symlink(sess, link))
+
+	prevExe, prevArgv0 := executable, argv0
+	t.Cleanup(func() { executable, argv0 = prevExe, prevArgv0 })
+	executable = func() (string, error) { return shared, nil }
+	argv0 = func() string { return "af" }
+
+	for name, path := range map[string]string{"the session directory": sess, "a link to it": link} {
+		t.Setenv("PATH", path)
+		got, err := SessionDir()
+		require.NoError(t, err)
+		assert.Equal(t, sess, got, "PATH through %s", name)
+	}
+	t.Setenv("PATH", filepath.Join(root, "nowhere"))
+	got, err := SessionDir()
+	require.NoError(t, err)
+	assert.Equal(t, cache, got, "an unresolvable name keeps the executable's directory")
+}

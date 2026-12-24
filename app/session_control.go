@@ -273,9 +273,8 @@ func gateHostPick(c *apiclient.Client, surface daemon.HostPickSurface, host stri
 	return send()
 }
 
-// gateTaskDeliver runs send only when the daemon affirmed it keeps the explicit
-// deliver mode the write carries, refusing as the CLI does (daemon.RequireTaskDeliver).
-// A write that makes no choice (nil or "") costs no health round trip.
+// gateTaskDeliver sends only once the daemon affirms it keeps the write's explicit deliver
+// mode, as the CLI refuses (daemon.RequireTaskDeliver); no choice (nil or "") skips the check.
 func gateTaskDeliver(c *apiclient.Client, choice *string, send func() error) error {
 	mode := ""
 	if choice != nil {
@@ -305,6 +304,8 @@ var startSessionThroughDaemon = func(_ *session.Instance, req sessionStartReques
 				Host:     req.Host,
 				Account:  req.Account,
 				InPlace:  req.InPlace,
+				// The remote host checks its own agent first (#5744, #6404).
+				ValidateFirst: isRemoteTarget(),
 			})
 			return e
 		})

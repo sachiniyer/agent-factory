@@ -50,7 +50,9 @@ var claudeFolderTrustInlinePairLabel = strings.Fields(claudeLegacyInlinePairText
 // stripped by the claudeMCPTrustOrdinalWord skip before the words reach this
 // reader, so the two inline forms share the one ["Yes", "No"] entry.
 var claudeFolderTrustTailLabels = [][]string{
-	strings.Fields(claudeTrustAffirmativeLabel),
+	strings.Fields(claudeTrustAffirmativeLabels[0]),
+	strings.Fields(claudeTrustAffirmativeLabels[1]),
+	strings.Fields(claudeTrustAffirmativeLabels[2]),
 	strings.Fields(claudeFolderTrustExitLabel),
 	strings.Fields(claudeLegacyTrustProceedLabel),
 	claudeFolderTrustInlinePairLabel,

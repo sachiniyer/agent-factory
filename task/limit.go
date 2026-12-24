@@ -278,7 +278,7 @@ func (d LimitDetector) Check(content, agent string, now time.Time) (hit bool, re
 // recorded banner from a genuinely new wall printed after it. The daemon poll
 // uses this; callers that only need detection keep Check.
 func (d LimitDetector) Sight(content, agent string, now time.Time) LimitSighting {
-	return isLimitSighting(content, agent, d.matchers, now)
+	return isLimitSighting(content, agent, d.matchers, now, true)
 }
 
 // isLimitContent reports whether the captured pane content shows a usage-limit
@@ -302,7 +302,7 @@ func (d LimitDetector) Sight(content, agent string, now time.Time) LimitSighting
 // now is the injected clock used to turn time-of-day-only and relative reset
 // phrases into an absolute instant.
 func isLimitContent(content, agent string, matchers map[string]agentLimitMatcher, now time.Time) (hit bool, resetAt time.Time, hasResetTime bool, evidence string) {
-	s := isLimitSighting(content, agent, matchers, now)
+	s := isLimitSighting(content, agent, matchers, now, true)
 	return s.Hit, s.ResetAt, s.HasResetTime, s.Evidence
 }
 
@@ -310,7 +310,7 @@ func isLimitContent(content, agent string, matchers map[string]agentLimitMatcher
 // returns the zero sighting; on a hit it fills the banner anchor — the bytes
 // before the last match and the match count — so the caller can compare WHICH
 // banner produced the claim, not just what it claimed (#6823).
-func isLimitSighting(content, agent string, matchers map[string]agentLimitMatcher, now time.Time) LimitSighting {
+func isLimitSighting(content, agent string, matchers map[string]agentLimitMatcher, now time.Time, zoneKnown bool) LimitSighting {
 	matcher, ok := matchers[agent]
 	if !ok || matcher.detect == nil {
 		return LimitSighting{}
@@ -338,10 +338,7 @@ func isLimitSighting(content, agent string, matchers map[string]agentLimitMatche
 	if matcher.parseReset == nil {
 		return s
 	}
-	lineStart := strings.LastIndexByte(content[:last[0]], '\n') + 1
-	if reset, phrase, dated, parsed := matcher.parseReset(content[lineStart:last[0]], content[last[0]:], now); parsed {
-		s.ResetAt, s.HasResetTime, s.Evidence, s.ResetDated = reset.UTC(), true, phrase, dated
-	}
+	sightingReset(&s, matcher, agent, content, matches, now, zoneKnown) // the zone rules: limit_zone.go
 	return s
 }
 

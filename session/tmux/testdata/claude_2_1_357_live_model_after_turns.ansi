@@ -1,0 +1,40 @@
+
+[38;5;174m ▐[48;5;16m▛███▛█[39m[49m   [1mClaude Code[0m [38;5;248mv2.1.357
+[38;5;174m▝▜[48;5;16m█████[49m█▀[39m  [38;5;248mOpus 5.6 · API Usage Billing
+[38;5;174m ▝▝   ▝▝ [39m  [38;5;248m/home/u/proj-menus
+
+
+[48;5;236m❯ [38;5;231mAsk me which layout to use[39m                                                                                            
+
+[38;5;248m[49m●[39m Declined to answer Claude's questions:
+[38;5;248m  ⎿  · Which layout should the settings page use? (Tabs / Single page)
+
+[48;5;236m❯ [38;5;231mhello after the menu closed[39m                                                                                           
+
+[38;5;231m[49m●[39m ok
+
+[38;5;248m✻[39m [38;5;248mCooked for 0s · done 12:40 AM
+
+
+
+
+
+
+
+
+
+
+[39m▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔
+  [1mSelect model
+[0m  [38;5;248mYour pick is the default for new sessions. For other models, use --model.
+
+[39m  [38;5;153m❯[39m [38;5;248m1. [38;5;114mDefault (recommended)[39m [38;5;114m✔[39m  [38;5;248mUse the default model (currently [38;5;174mOpus 5.6[38;5;248m) · $4/$20 per Mtok
+[39m    [38;5;248m2. [39mOpus                     [38;5;174mOpus 5.6[38;5;248m · For complex work and everyday tasks · $4/$20 per Mtok
+[39m    [38;5;248m3. [39mFable                    [38;5;248mFable 5.2 · For your toughest challenges · $8/$40 per Mtok
+[39m    [38;5;248m4. [39mSonnet                   [38;5;248mSonnet 5.6 · Most efficient for simpler tasks · $2/$10 per Mtok
+[39m    [38;5;248m5. [39mHaiku                    [38;5;248mHaiku 5.5 · Fastest for quick answers · $0.10/$0.50 per Mtok ($0.50/$2.50 for prompts 
+[39m                                [38;5;248mover 100k)[39m                                                                            
+
+  [38;5;174m◐[38;5;248m Medium effort (default) ←/→ to adjust
+
+[39m  [38;5;248m↑/↓ to navigate · s to use this session only · enter to save · esc to cancel[39m   

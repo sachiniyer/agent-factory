@@ -122,19 +122,19 @@ func TestDeliverHandoffReportHoldsWhileAttached(t *testing.T) {
 			statusPollIDKey("sess-1"): {"tui": nowFunc().Add(time.Hour)},
 		},
 	}
-	if got := m.deliverHandoffReport("observer", "sess-1", "[af handoff] kind=x"); got != reportHeld {
+	if got := outcomeOf(m.deliverHandoffReport("sess-1", []queuedReport{{spec: "observer"}})); got != reportHeld {
 		t.Fatalf("attached recipient outcome = %v, want reportHeld", got)
 	}
 }
 
-// #6818 review: a vanished recipient drops; pending digests die when the
-// emitting session's mode or report_to changed — and a changed spec on the
-// next job replaces the backlog.
-func TestReportPendingDropsOnVanishAndSpecChange(t *testing.T) {
+// #6818 review: a vanished recipient drops; pending rows die when the
+// emitting session's mode or report_to changed; and two specs that resolve
+// to one recipient both keep their rows (#6818 review 4478555411).
+func TestReportPendingDropsOnVanishAndKeepsEverySpec(t *testing.T) {
 	t.Setenv("AGENT_FACTORY_HOME", testguard.SocketTempDir(t))
 	require.NoError(t, config.SaveConfig(config.DefaultConfig()))
 	m := &Manager{cfg: &config.Config{}, instances: map[string]*session.Instance{}}
-	if got := m.deliverHandoffReport("observer", "sess-gone", "x"); got != reportDropped {
+	if got := outcomeOf(m.deliverHandoffReport("sess-gone", []queuedReport{{spec: "observer"}})); got != reportDropped {
 		t.Fatalf("missing recipient outcome = %v, want reportDropped", got)
 	}
 	pending := map[string]*reportPending{}
@@ -147,19 +147,15 @@ func TestReportPendingDropsOnVanishAndSpecChange(t *testing.T) {
 	if rows := m.liveReportRows(pending["k1"]); len(rows) != 0 {
 		t.Fatalf("gone emitter kept %d rows", len(rows))
 	}
-	// A different spec on the next job replaces, not appends.
-	changed := handoffReportJob{spec: "other", key: "k1"}
-	m.queueReportRow(pending, changed, handoff.EventRow{SessionKey: "emitter"})
-	if len(pending["k1"].rows) != 1 || pending["k1"].spec != "other" {
-		t.Fatalf("spec change did not replace backlog: %+v", pending["k1"])
+	// Another spec resolving to the same recipient appends, keeping its own
+	// spec; it never replaces the first spec's rows.
+	other := handoffReportJob{spec: "monitoring/observer", key: "k1"}
+	m.queueReportRow(pending, other, handoff.EventRow{SessionKey: "emitter"})
+	if len(pending["k1"].rows) != 2 || pending["k1"].rows[0].spec != "observer" ||
+		pending["k1"].rows[1].spec != "monitoring/observer" {
+		t.Fatalf("a second spec did not keep both backlogs: %+v", pending["k1"])
 	}
 	// The cap bounds a held recipient's backlog.
-	for i := 0; i < reportPendingCap+10; i++ {
-		m.queueReportRow(pending, job, handoff.EventRow{SessionKey: "emitter"})
-	}
-	// spec differs again — replaced to 1 row, then fill to cap:
-	pending["k1"].rows = pending["k1"].rows[:0]
-	pending["k1"].spec = job.spec
 	for i := 0; i < reportPendingCap+10; i++ {
 		m.queueReportRow(pending, job, handoff.EventRow{SessionKey: "emitter"})
 	}
@@ -168,22 +164,34 @@ func TestReportPendingDropsOnVanishAndSpecChange(t *testing.T) {
 	}
 }
 
-// #6818 review: shadow mode has no immediate-delivery path — a halted row
-// goes through the same digest backlog as every other row. Immediate
-// delivery returns with the live mover in slice 6, where halts exist.
-func TestQueueReportJobBatchesHaltedRows(t *testing.T) {
+// An immediate row reaches each recipient once (#6818 review 4478827108,
+// 4478555423): not queued twice behind a held digest, not again once sent
+// to that recipient inside reportImmediateTTL, but still to another
+// recipient, and again after the TTL.
+func TestQueueReportRowSendsAnImmediateRowOncePerRecipient(t *testing.T) {
 	m := &Manager{cfg: &config.Config{}, instances: map[string]*session.Instance{}}
+	now := time.Date(2026, 12, 23, 9, 0, 0, 0, time.UTC)
+	oldNow := nowFunc
+	nowFunc = func() time.Time { return now }
+	t.Cleanup(func() { nowFunc = oldNow })
+	halt := handoff.EventRow{Kind: handoff.EventHalted, ReasonCode: "mover-halted", SessionKey: "mover",
+		Params: map[string]string{"halt_reason": "move-failed"}}
 	pending := map[string]*reportPending{}
-	m.queueReportJob(pending, handoffReportJob{
-		spec: "observer", key: "k1",
-		rows: []handoff.EventRow{
-			{Kind: handoff.EventHalted, ReasonCode: "mover-halted", SessionKey: "mover"},
-			{Kind: handoff.EventWall, ReasonCode: "wall", SessionKey: "emitter"},
-		},
-	})
-	if len(pending["k1"].rows) != 2 {
-		t.Fatalf("halted row did not batch into the digest backlog: %+v", pending["k1"])
-	}
+	job := handoffReportJob{spec: "observer", key: "k1"}
+	require.True(t, m.queueReportRow(pending, job, halt))
+	require.False(t, m.queueReportRow(pending, job, halt), "already queued for this recipient")
+
+	pending["k1"].sent = map[string]time.Time{handoff.ReportSignature(halt): now}
+	m.retireReports(pending, "k1", pending["k1"])
+	require.Empty(t, pending["k1"].rows)
+	require.False(t, m.queueReportRow(pending, job, halt), "already sent to this recipient")
+	require.True(t, m.queueReportRow(pending, handoffReportJob{spec: "watcher", key: "k2"}, halt),
+		"another recipient still hears it")
+	require.True(t, m.queueReportRow(pending, job, handoff.EventRow{Kind: handoff.EventWall, SessionKey: "emitter"}),
+		"digest rows are never deduplicated")
+
+	now = now.Add(reportImmediateTTL)
+	require.True(t, m.queueReportRow(pending, job, halt), "the signature expires")
 }
 
 // #6818 round-2 review: a report never delivers over a composer af cannot
@@ -198,7 +206,7 @@ func TestDeliverHandoffReportHoldsOnUnprovableComposer(t *testing.T) {
 		cfg:       &config.Config{},
 		instances: map[string]*session.Instance{"r/observer": inst},
 	}
-	if got := m.deliverHandoffReport("observer", "sess-2", "[af handoff] kind=x"); got != reportHeld {
+	if got := outcomeOf(m.deliverHandoffReport("sess-2", []queuedReport{{spec: "observer"}})); got != reportHeld {
 		t.Fatalf("unprovable-composer recipient outcome = %v, want reportHeld", got)
 	}
 }
@@ -230,7 +238,7 @@ func TestAccountHandoffTickNeverReactivatesAfterApplyConfig(t *testing.T) {
 		ReadUsage: func(string, map[string]int64) handoff.ReadingFacts {
 			return handoff.ReadingFacts{Status: handoff.ReadingNone}
 		},
-		DriftKey:   func(string, string, string, string) (string, bool) { return "", false },
+		DriftKey:   func(string, string, string, string, []string) (string, bool) { return "", false },
 		DetectWall: func(string, string) bool { return false },
 		WriteRows:  func([]handoff.EventRow) error { return nil },
 		LogWarn:    func(string, ...any) {},
@@ -283,7 +291,7 @@ func TestReportHeldBackoffAndWarnOnce(t *testing.T) {
 	require.NoError(t, config.SaveConfig(config.DefaultConfig()))
 
 	m := &Manager{cfg: &config.Config{}, instances: map[string]*session.Instance{}}
-	entry := &reportPending{spec: "observer"}
+	entry := &reportPending{}
 
 	now := time.Date(2026, 11, 5, 14, 0, 0, 0, time.UTC)
 	oldNow := nowFunc
@@ -466,58 +474,22 @@ func TestDeliverHandoffReportRevalidatesSpecAtSendTime(t *testing.T) {
 
 	// Two live "observer" claims: the spec is now ambiguous — drop, never
 	// send on the stale resolution.
-	if got := m.deliverHandoffReport("observer", keyA, "digest"); got != reportDropped {
+	if got := outcomeOf(m.deliverHandoffReport(keyA, []queuedReport{{spec: "observer"}})); got != reportDropped {
 		t.Fatalf("ambiguous spec sent: outcome %v", got)
 	}
 	// A spec resolving to a DIFFERENT session also drops.
-	if got := m.deliverHandoffReport("monitor", keyA, "digest"); got != reportDropped {
+	if got := outcomeOf(m.deliverHandoffReport(keyA, []queuedReport{{spec: "monitor"}})); got != reportDropped {
 		t.Fatalf("retargeted spec sent to the queued recipient: outcome %v", got)
 	}
 	// Absent spec drops too.
-	if got := m.deliverHandoffReport("nobody", keyA, "digest"); got != reportDropped {
+	if got := outcomeOf(m.deliverHandoffReport(keyA, []queuedReport{{spec: "nobody"}})); got != reportDropped {
 		t.Fatalf("absent spec sent: outcome %v", got)
 	}
 	// Restore uniqueness: the spec resolves to keyA again and delivery
 	// reaches the send gates — the unstarted target holds.
 	delete(m.instances, daemonInstanceKey("repoB", "observer"))
-	if got := m.deliverHandoffReport("observer", keyA, "digest"); got != reportHeld {
+	if got := outcomeOf(m.deliverHandoffReport(keyA, []queuedReport{{spec: "observer"}})); got != reportHeld {
 		t.Fatalf("uniquely-resolved recipient never reached the send gates: %v", got)
-	}
-}
-
-// #6818 review: a spec-changed backlog's warned latch is lost with the entry
-// — its durable held record must retire in the same move, while another
-// recipient's warned episode keeps the marker standing.
-func TestQueueReportRowReplaceClearsHeldMarker(t *testing.T) {
-	t.Setenv("AGENT_FACTORY_HOME", testguard.SocketTempDir(t))
-	require.NoError(t, config.SaveConfig(config.DefaultConfig()))
-
-	store, err := handoff.DefaultRailsStore()
-	require.NoError(t, err)
-	require.NoError(t, store.NoteReportsHeld(time.Now()))
-
-	m := &Manager{cfg: &config.Config{}, instances: map[string]*session.Instance{}}
-	pending := map[string]*reportPending{"k": {spec: "observer", warned: true}}
-	m.queueReportRow(pending,
-		handoffReportJob{key: "k", spec: "monitoring/observer"}, handoff.EventRow{})
-	rails, err := store.Load()
-	require.NoError(t, err)
-	if rails.ReportsHeld != nil {
-		t.Fatal("replaced backlog's held marker survived its retirement")
-	}
-
-	// A warned sibling keeps the marker standing through the replacement.
-	require.NoError(t, store.NoteReportsHeld(time.Now()))
-	pending = map[string]*reportPending{
-		"k":     {spec: "observer", warned: true},
-		"other": {spec: "watcher", warned: true},
-	}
-	m.queueReportRow(pending,
-		handoffReportJob{key: "k", spec: "monitoring/observer"}, handoff.EventRow{})
-	rails, err = store.Load()
-	require.NoError(t, err)
-	if rails.ReportsHeld == nil {
-		t.Fatal("marker cleared while another recipient's warned backlog still stands")
 	}
 }
 
@@ -660,7 +632,7 @@ func TestDeliverHandoffReportOutcomeByNonDeliveredStatus(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			manager, inst, rec := reportReadyRecipientHands(t, tc.status)
-			got := manager.deliverHandoffReport("observer", inst.ID, "[af handoff] kind=wall")
+			got := outcomeOf(manager.deliverHandoffReport(inst.ID, []queuedReport{{spec: "observer"}}))
 			require.Equal(t, tc.want, got, "status %s", tc.status)
 			require.Len(t, rec.snapshot(), 1,
 				"the digest send must still have been attempted past the guard")
@@ -673,7 +645,7 @@ func TestDeliverHandoffReportOutcomeByNonDeliveredStatus(t *testing.T) {
 // the runtime confirmed landed.
 func TestDeliverHandoffReportSentOnPromptDelivered(t *testing.T) {
 	manager, inst, rec := reportReadyRecipientHands(t, session.PromptDelivered)
-	got := manager.deliverHandoffReport("observer", inst.ID, "[af handoff] kind=wall")
+	got := outcomeOf(manager.deliverHandoffReport(inst.ID, []queuedReport{{spec: "observer"}}))
 	require.Equal(t, reportSent, got,
 		"a proven delivery must retire the backlog as reportSent")
 	require.Len(t, rec.snapshot(), 1,

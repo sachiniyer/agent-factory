@@ -11,6 +11,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/sachiniyer/agent-factory/internal/pushcred"
 )
 
 // The property remote resolution has to hold (#5780–#5783): it picks exactly
@@ -95,7 +97,7 @@ func TestResolveProgramOnHostMatchesARealShell(t *testing.T) {
 				run: func(_ context.Context, _ string, argv []string, _ string) ([]byte, error) {
 					return []byte("\n" + argv[len(argv)-1] + "\n" + tc.path + "\n"), nil
 				},
-				canExecute: canExecuteFile,
+				canExecute: pushcred.ExecutableFile,
 				nonce:      func() string { return "N" },
 			}
 			resolved, adopted, err := resolveProgramOnHost(context.Background(), tc.program, prober)
@@ -204,7 +206,7 @@ func TestResolveProgramOnHostRefusesFieldSplitEnvAssignments(t *testing.T) {
 				run: func(_ context.Context, _ string, argv []string, _ string) ([]byte, error) {
 					return []byte("\n" + argv[len(argv)-1] + "\n" + pathEnv + "\n"), nil
 				},
-				canExecute: canExecuteFile,
+				canExecute: pushcred.ExecutableFile,
 				nonce:      func() string { return "N" },
 			}
 			_, _, err := resolveProgramOnHost(context.Background(), program, prober)

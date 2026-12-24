@@ -15,6 +15,7 @@
 // refits through the same OpResize path a breakpoint crossing takes.
 
 import type { ConfigEntry } from "./types.js";
+import { isPhone } from "./phone.js";
 
 /** The daemon's [web] table and its two leaves, spelled the config way. */
 const WEB_ENTRY = "web";
@@ -36,9 +37,6 @@ export const TERMINAL_FONT_STEP_DESKTOP = 1;
  *  behaves exactly like today's defaults. */
 export const TERMINAL_FONT_SIZE_PHONE_DEFAULT = 6.5;
 export const TERMINAL_FONT_SIZE_DESKTOP_DEFAULT = 13;
-
-/** The ONE phone boundary, shared with terminal.ts and the keybar. */
-const PHONE_MEDIA_QUERY = "(max-width: 768px)";
 
 /** Quiet period after the last press before the reached size is saved: the
  *  write carries the value the burst SETTLED on rather than every intermediate
@@ -180,7 +178,7 @@ export function resetTerminalFontSizesForTest(): void {
  *  viewport is in, clamped to the range the daemon's writer accepts. The change
  *  applies to every subscribed terminal immediately; the save is debounced so
  *  a burst of presses writes once, carrying the settled value. */
-export function stepTerminalFontSize(direction: number, phone = currentDeviceIsPhone()): void {
+export function stepTerminalFontSize(direction: number, phone = isPhone()): void {
   const cls: DeviceClass = phone ? "phone" : "desktop";
   const step = phone ? TERMINAL_FONT_STEP_PHONE : TERMINAL_FONT_STEP_DESKTOP;
   const next = clampTerminalFontSize(sizes[cls] + Math.sign(direction) * step);
@@ -192,14 +190,6 @@ export function stepTerminalFontSize(direction: number, phone = currentDeviceIsP
     listener();
   }
   schedulePersist(cls);
-}
-
-/** The class this viewport is in right now — the same media query the
- *  breakpoint listener watches. No matchMedia (a non-browser test context)
- *  reads as desktop: the phone classes' callers pass the class explicitly. */
-function currentDeviceIsPhone(): boolean {
-  return typeof window !== "undefined" && typeof window.matchMedia === "function" &&
-    window.matchMedia(PHONE_MEDIA_QUERY).matches;
 }
 
 function clampTerminalFontSize(size: number): number {

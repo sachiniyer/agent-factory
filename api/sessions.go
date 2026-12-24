@@ -50,6 +50,7 @@ var (
 	}
 	sessionsArchiveSelf     bool
 	sessionsArchivePush     bool
+	sessionsArchiveForce    bool
 	sendPromptViaDaemon     = routedSendPrompt
 	deliverPromptViaDaemon  = daemon.DeliverPromptWithStatus
 	createTabViaDaemon      = routedCreateTab
@@ -141,6 +142,15 @@ func listSessionsRequest(req daemon.SnapshotRequest) ([]session.InstanceData, er
 // The second return is the ambiguity-widening notice (empty when clean); see
 // warnIncompleteTitleWidening and #3511.
 func getSessionByTitle(title string) (*session.InstanceData, string, error) {
+	data, notice, _, err := lookupSessionByTitle(title)
+	return data, notice, err
+}
+
+// lookupSessionByTitle is getSessionByTitle that also reports whether the
+// record came from the on-disk fallback taken when no daemon answered: a
+// status nobody is observing (#6976), which `af sessions watch` must not
+// complete on.
+func lookupSessionByTitle(title string) (*session.InstanceData, string, bool, error) {
 	data, skipped, fallBack, err := snapshotRead(daemon.SnapshotRequest{})
 	if err == nil {
 		var matches []session.InstanceData
@@ -153,7 +163,7 @@ func getSessionByTitle(title string) (*session.InstanceData, string, error) {
 		// repoID, and only a title held by two distinct PROJECTS is ambiguous.
 		paths := session.DedupeSorted(repoPathsOf(matches))
 		if len(paths) > 1 {
-			return nil, "", session.AmbiguousTitleError(title, repoPathsOf(matches))
+			return nil, "", false, session.AmbiguousTitleError(title, repoPathsOf(matches))
 		}
 		if len(matches) > 0 {
 			// One snapshot match is not proof of uniqueness: the snapshot mirrors
@@ -183,11 +193,11 @@ func getSessionByTitle(title string) (*session.InstanceData, string, error) {
 				// human-readable repo Paths the user passes to --repo.
 				repoIDs, repoPaths, unreadable, corrupted, err := diskRepoPathsForTitle(title, paths)
 				if err == nil && len(repoIDs) > 1 {
-					return nil, "", session.AmbiguousTitleError(title, repoPaths)
+					return nil, "", false, session.AmbiguousTitleError(title, repoPaths)
 				}
 				notice = warnIncompleteTitleWidening(title, unreadable, corrupted, err)
 			}
-			return &matches[0], notice, nil
+			return &matches[0], notice, false, nil
 		}
 		// No snapshot match. That only proves the daemon's LIVE projection
 		// lacks the row: refresh-skipped persisted rows never reach it, and a
@@ -217,13 +227,13 @@ func getSessionByTitle(title string) (*session.InstanceData, string, error) {
 				// net mirroring the match branch.
 				repoIDs, repoPaths, unreadable, corrupted, werr := diskRepoPathsForTitle(title, nil)
 				if werr == nil && len(repoIDs) > 1 {
-					return nil, "", session.AmbiguousTitleError(title, repoPaths)
+					return nil, "", false, session.AmbiguousTitleError(title, repoPaths)
 				}
 				notice := warnIncompleteTitleWidening(title, unreadable, corrupted, werr)
 				view := unconfirmedLiveProjection(got.ForClientRead())
-				return &view, notice, nil
+				return &view, notice, false, nil
 			case !errors.Is(derr, errTitleNotFound):
-				return nil, "", derr
+				return nil, "", false, derr
 			}
 		}
 		// Mirror findInstanceByTitle's miss: a clean miss (no repo was dropped)
@@ -231,20 +241,20 @@ func getSessionByTitle(title string) (*session.InstanceData, string, error) {
 		// hiding the title caveats naming the dropped repos instead, so a hidden
 		// session is not reported as a clean not-found (#730, #603 over the wire).
 		if len(skipped) > 0 {
-			return nil, "", fmt.Errorf("session %q not found; %s", title, skippedReposSuffix(skipped))
+			return nil, "", false, fmt.Errorf("session %q not found; %s", title, skippedReposSuffix(skipped))
 		}
-		return nil, "", unscopedTitleMiss(title)
+		return nil, "", false, unscopedTitleMiss(title)
 	}
 	// Remote target: no local disk fallback; surface the error (see snapshotRead).
 	if !fallBack {
-		return nil, "", err
+		return nil, "", false, err
 	}
 	got, _, err := findInstanceByTitle(title)
 	if err != nil {
-		return nil, "", err
+		return nil, "", false, err
 	}
 	view := got.ForClientRead()
-	return &view, "", nil
+	return &view, "", true, nil
 }
 
 var (

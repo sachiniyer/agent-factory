@@ -439,6 +439,12 @@ func (b *LocalBackend) launch(i *Instance, firstTimeSetup bool, prepared *Create
 		// that did not run, is non-blocking like the hook failure itself, but the
 		// row must say so (#6667, #7079, #7084).
 		i.noteWorktreeSetup(gw)
+		if gw.ContinuedOriginBranch() {
+			i.mu.Lock()
+			i.continuedOriginBranch = true
+			i.touchLocked()
+			i.mu.Unlock()
+		}
 
 		// Inject Agent Factory instructions into the session. The daemon create
 		// path supplies a command frozen after provisioning and before process
@@ -457,7 +463,7 @@ func (b *LocalBackend) launch(i *Instance, firstTimeSetup bool, prepared *Create
 			if prepared.conversation.HasID() {
 				i.SetAgentConversation(prepared.conversation)
 			}
-			i.setLaunchStartedOnCarried(prepared.startedOnCarried)
+			i.setLaunchResumed("")
 		} else {
 			// The pre-rewrite command is resolved once and kept with the proof it
 			// produces. A prepared create carries both from its earlier freeze.

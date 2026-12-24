@@ -37,6 +37,17 @@ func NewSelectionOverlay(title string, items []string) *SelectionOverlay {
 	}
 }
 
+// Append adds an item at the end, leaving the cursor where it is.
+func (s *SelectionOverlay) Append(item string) {
+	s.items = append(s.items, item)
+	if s.checks != nil {
+		s.checks = append(s.checks, false)
+	}
+}
+
+// Len reports how many items the overlay lists.
+func (s *SelectionOverlay) Len() int { return len(s.items) }
+
 // HandleKeyPress processes a key press and updates the state.
 // Returns true if the overlay should close.
 func (s *SelectionOverlay) HandleKeyPress(msg tea.KeyMsg) bool {

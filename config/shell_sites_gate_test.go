@@ -114,6 +114,12 @@ var shellSiteRegistry = map[string][]classifiedSite{
 			"warning — a repository must not choose a program af runs with the operator's credentials " +
 			"(TestInRepoConfigRejectsMoveCmd, config/inrepo_move_cmd_test.go).",
 	}},
+	"daemon/archive_cleanup.go:runArchiveCleanupCommand": {{
+		class: operatorConfig, keys: []string{"archive_cleanup_command"},
+		note: "the operator's archive cleanup hook (#6316), run as `sh -c <command>` on the daemon box for each " +
+			"session archived past archive_cleanup_after. THE USER CHOOSES IT: both keys are global-only manifest " +
+			"keys, so an in-repo or personal-project value is a load error (TestArchiveCleanupKeysAreGlobalOnly).",
+	}},
 	"internal/pushcred/tokensource.go:runTokenCommand": {{
 		class: operatorConfig, keys: []string{"hook_credentials.push_token_command"},
 		note: "the operator's token command for lent push credentials (#8655), run as `sh -c <command>` on the " +
@@ -205,6 +211,18 @@ var shellSiteRegistry = map[string][]classifiedSite{
 		class: afAuthored,
 		note: "the banner poll script — `cat <banner>; kill -0 $(cat <pidfile>)` — composed from af " +
 			"constants only; the operator's program name never reaches it",
+	}},
+	"session/recover_kept_workspace_docker.go:(*dockerProvisioner).refuseReplacingUnsavedWork": {{
+		class: afAuthored,
+		note: "the kept-workspace check (#8737) in a running container: `docker exec <id> env -i PATH=… sh -c <script>`. " +
+			"The script is keptWorkScriptAt(\"/workspace\"), a fixed af-authored script; no operator value and no " +
+			"session or host text is interpolated into it.",
+	}},
+	"session/recover_kept_workspace_docker.go:(*dockerProvisioner).checkStoppedContainer": {{
+		class: afAuthored,
+		note: "the kept-workspace check (#8737) in a throwaway copy of a stopped container: `docker run … --entrypoint sh " +
+			"<image> -c 'exec env -i PATH=… sh -c \"$0\"' <script>`. Both the wrapper and the script " +
+			"(keptWorkScriptAt(\"/workspace\")) are fixed af-authored text; no operator value is interpolated.",
 	}},
 	"session/backend_docker_env.go:(*dockerProvisioner).execSh": {{
 		class: afAuthored, note: "af's container setup scripts (chmod, mkdir), composed with shellQuote",

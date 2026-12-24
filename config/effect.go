@@ -71,6 +71,8 @@ var keyEffectClasses = map[string]EffectClass{
 	"remote_env":                     EffectAppliedLive,
 	"on_archive_command":             EffectAppliedLive,
 	"move_cmd":                       EffectAppliedLive,
+	"archive_cleanup_command":        EffectAppliedLive,
+	"archive_cleanup_after":          EffectAppliedLive,
 	"sandbox_agent_config":           EffectAppliedLive,
 	"worktree_root":                  EffectAppliedLive,
 	"projects_root":                  EffectAppliedLive,
@@ -90,6 +92,7 @@ var keyEffectClasses = map[string]EffectClass{
 	"sandbox.push_credentials":       EffectAppliedLive,
 	"hosts":                          EffectAppliedLive,
 	"default_host":                   EffectAppliedLive,
+	"default_backend":                EffectAppliedLive,
 	// The network listener keys apply live since #2480 PR2: require_token /
 	// require_loopback_token / cors_allowed_origins are read per request
 	// (livePosture), and listen_addr / preview_listen_addr rebind in place
@@ -98,9 +101,9 @@ var keyEffectClasses = map[string]EffectClass{
 	// the success case; the runtime outcome overrides the notice on failure.
 	"network.listen_addr":         EffectAppliedLive,
 	"network.preview_listen_addr": EffectAppliedLive,
-	// The editor-origin pool is read when a session's editor origin is first
+	// The tab-origin pool is read when an editor or web tab origin is first
 	// allocated and its listener bound; listeners already up keep serving.
-	"network.editor_origin_ports":    EffectNextDaemonStart,
+	"network.tab_origin_ports":       EffectNextDaemonStart,
 	"network.require_token":          EffectAppliedLive,
 	"network.require_loopback_token": EffectAppliedLive,
 	// The #5137 opt-in is posture, not an address, but reconcile consults it on

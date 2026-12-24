@@ -759,7 +759,7 @@ A proxy that rewrites `Host` and forwards nothing (nginx's bare `proxy_pass`)
 leaves such a request indistinguishable from a foreign page's, so it is refused
 with `403`, naming `X-Forwarded-Host`.
 
-The same holds for every **editor-origin port** (`network.editor_origin_ports`).
+The same holds for every **editor-origin port** (`network.tab_origin_ports`).
 af accepts an editor's WebSocket only from the editor's own page, judged exactly
 this way, so a front door for those ports either keeps `Host` or sends
 `X-Forwarded-Host $http_host`, not `$host`, in each port's server block. Otherwise

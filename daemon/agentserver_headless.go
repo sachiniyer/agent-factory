@@ -48,6 +48,9 @@ import (
 // controlServer resolves an AgentServer out of the multi-session Manager,
 // headlessServer holds the one it owns directly.
 type headlessServer struct {
+	// moveSnaps holds the one move bundle this server took (#8656).
+	moveSnaps session.MoveSnapshotServer
+	moveConvs session.MoveSnapshotServer // the conversation archive (#8656 PR 6)
 	// adopted is set when this server was started over a preserved worktree
 	// (#5571 W8.6); its non-first-time launch respawns the agent there.
 	adopted bool
@@ -453,9 +456,9 @@ func RunAgentServer(opts AgentServerOptions, stdout io.Writer) error {
 	signal.Notify(sigChan, syscall.SIGINT, syscall.SIGTERM)
 	<-sigChan
 
-	// Clean teardown: stop accepting connections, then kill the workspace so no
-	// tmux session or worktree is orphaned. Durability of in-progress work is the
-	// driving daemon's job (archive = push branch, epic §5), not the agent-server's.
+	// Stop accepting connections, then stop the agent and tabs. The workspace
+	// stays (#8737): a signal is as often a reboot or an OOM stop as a teardown,
+	// and only the explicit Kill RPC deletes.
 	_ = closeTCP.close()
 	hs.stopConversationCaptures()
 	if err := hs.stopEditor(); err != nil {
@@ -507,8 +510,10 @@ func (hs *headlessServer) newMux() *http.ServeMux {
 	mux.HandleFunc("/v1/agent/restore-tabs", rpcHandler(hs.RestoreTabs))
 	mux.HandleFunc("/v1/agent/expose", rpcHandler(hs.Expose))
 	mux.HandleFunc("/v1/agent/snapshot", rpcHandler(hs.Snapshot))
+	mux.HandleFunc(session.AgentSetupStatusPath, rpcHandler(hs.SetupStatus))
 	mux.HandleFunc("/v1/agent/preview", rpcHandler(hs.Preview))
 	mux.HandleFunc("/v1/agent/alive", rpcHandler(hs.Alive))
+	mux.HandleFunc(session.AgentFollowConversationPath, rpcHandler(hs.FollowConversation))
 	// Internal like the rest of /v1/agent/* — the daemon's idle-pause evaluator
 	// samples it twice over pause_after (#5571 W11).
 	mux.HandleFunc("/v1/agent/cpu", rpcHandler(hs.TreeCPU))
@@ -521,8 +526,14 @@ func (hs *headlessServer) newMux() *http.ServeMux {
 	// old caller gets migration guidance instead of a successful no-op.
 	mux.HandleFunc("/v1/agent/tap-enter", rpcHandler(hs.RemovedAutoYes))
 	mux.HandleFunc("/v1/agent/archive", rpcHandler(hs.Archive))
+	mux.HandleFunc(session.AgentProposalUncheckpointedPath, rpcHandler(hs.ProposalUncheckpointed))
 	mux.HandleFunc("/v1/agent/kill", rpcHandler(hs.Kill))
 	mux.HandleFunc("/v1/agent/workspace-facts", rpcHandler(hs.WorkspaceFacts))
+	mux.HandleFunc("/v1/agent/move-snapshot", rpcHandlerCtx(hs.MoveSnapshot))
+	mux.HandleFunc("/v1/agent/move-stop", rpcHandler(hs.MoveStop))
+	mux.HandleFunc("/v1/agent/move-conversation", rpcHandler(hs.MoveConversation))
+	mux.HandleFunc("GET /v1/agent/move-conversation-archive", hs.moveConvs.ServeBundle)
+	mux.HandleFunc("GET /v1/agent/move-bundle", hs.moveSnaps.ServeBundle)
 	mux.HandleFunc("/v1/agent/stop", rpcHandler(hs.StopPreserving))
 	// W7.1: stop the agent and start it again in this workspace, resuming the
 	// provider's conversation. Advertised as the "relaunch" feature.
@@ -583,6 +594,11 @@ var agentServerWireFeatures = []string{
 	// "relaunch": POST /v1/agent/relaunch — stop the agent and start it again
 	// in this workspace with the provider's resume (#5571 W7.1).
 	session.RelaunchFeature,
+	// "move-snapshot": POST /v1/agent/move-stop and /v1/agent/move-snapshot, GET /v1/agent/move-bundle
+	// and include_ignored on /v1/agent/workspace-facts — the sandbox side of a
+	// move back to local (#8656).
+	session.MoveSnapshotFeature,
+	session.MoveConversationFeature, // #8656 PR 6: see headlessServer.MoveConversation
 	// "editor": POST /v1/agent/editor and /v1/agent/relay?target=editor — the
 	// workspace's own code-server, relayed to the daemon (#5571 W5.4).
 	agentproto.EditorFeature,
@@ -966,11 +982,10 @@ func (hs *headlessServer) Kill(_ struct{}, resp *agentOKResponse) error {
 	// This RPC retires the generation's durable swap record (#7897): af
 	// sessions kill and create-cleanup remove the session's row here, and
 	// archive teardown retires it on a row it keeps — safe because archive
-	// refuses a session with an in-flight swap (daemon/archive.go). Signal-
-	// driven kills of the same backend — a host reboot's SIGTERM through
-	// shutdownWorkspace, a restart's pre-launch stopUnadoptedServer — never
-	// reach this handler, so the record survives for the reattach's restart
-	// to rehydrate in this session dir. A record can also outlive its row —
+	// refuses a session with an in-flight swap (daemon/archive.go). A signal
+	// never reaches this handler or any Kill (#8737): shutdownWorkspace takes
+	// the preserving stop, so the record survives with the workspace for the
+	// reattach's restart to rehydrate in this session dir. A record can also outlive its row —
 	// af reset, or a kill a dead server never answered — which is harmless:
 	// it sits in a mktemp session dir no later generation reuses, so nothing
 	// ever loads it into a new generation's recorder.

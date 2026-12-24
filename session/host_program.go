@@ -12,10 +12,9 @@ import (
 	"strings"
 	"time"
 
-	"golang.org/x/sys/unix"
-
 	"github.com/sachiniyer/agent-factory/config"
 	"github.com/sachiniyer/agent-factory/internal/execgroup"
+	"github.com/sachiniyer/agent-factory/internal/pushcred"
 	"github.com/sachiniyer/agent-factory/internal/sessionenv"
 	"github.com/sachiniyer/agent-factory/log"
 )
@@ -140,7 +139,7 @@ type hostProgramProber struct {
 	processPATH string
 	// run executes the probe argv.
 	run hostProgramRunner
-	// canExecute is canExecuteFile in production: the resolved answer must be
+	// canExecute is pushcred.ExecutableFile in production: the resolved answer must be
 	// a regular file this user can execute.
 	canExecute func(string) bool
 	// nonce returns a fresh fence token per probe.
@@ -168,7 +167,7 @@ func ResolveProgramOnHost(ctx context.Context, program string) (command, loginPA
 		host:        host,
 		processPATH: os.Getenv("PATH"),
 		run:         execProbeRunner,
-		canExecute:  canExecuteFile,
+		canExecute:  pushcred.ExecutableFile,
 		nonce:       randomProbeNonce,
 	})
 }
@@ -264,17 +263,6 @@ func (p hostProgramProber) findOnPATH(name, path string) (found string, decided 
 		}
 	}
 	return "", true
-}
-
-// canExecuteFile reports whether the calling user may run path: a regular file
-// (symlinks followed) that the kernel grants execute permission to for the
-// effective uid and gid, which is the question execve answers.
-func canExecuteFile(path string) bool {
-	info, err := os.Stat(path)
-	if err != nil || !info.Mode().IsRegular() {
-		return false
-	}
-	return unix.Faccessat(unix.AT_FDCWD, path, unix.X_OK, unix.AT_EACCESS) == nil
 }
 
 // probePath fetches the login shell's PATH. Output before the nonce fence (a

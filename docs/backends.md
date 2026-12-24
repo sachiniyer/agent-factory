@@ -4,6 +4,8 @@ For anyone who wants a session's agent to run somewhere other than this machine.
 After this page you will know what each backend needs, how to point a repository
 at one, and what changes about tabs, archive, and restore when a session is
 off-box.
+For the whole layout, a daemon on one machine with sessions and clients
+elsewhere, start at [One daemon, many machines](topology.md).
 
 A session's **backend** decides *where* its workspace and agent run. Every
 backend exposes the same session surface — attach, preview, prompt delivery, the
@@ -48,8 +50,33 @@ surface — each overrides the repo config for that one session:
 - **TUI** — press `ctrl+r` while naming the new session and pick from the list.
   Its rows come from the daemon, so each one says whether *this* repo can use that
   backend; picking one it cannot names the config key to fix. Leaving the field
-  alone (or choosing **Repo default**) keeps the repo's own setting.
+  alone (or choosing the **Default** row) keeps the default described below.
 - **Web** — the backend select in the new-session modal, same list, same rule.
+
+To make a backend **your** default, set
+[`default_backend`](configuration.md): globally
+(`af config set default_backend sandbox`) or for one project
+(`af config set --project <path> default_backend local`). It is explicit only —
+adding `hosts` or `sandbox.ssh` never sets it, and unset means local as before.
+The daemon resolves every create the same way, highest first:
+
+1. `--host` / `--backend` (including `--backend local`), or a picker choice;
+2. the repo's checked-in `backend`, when its config sets one — the repo's
+   isolation choice outranks your preference, and when it overrides a
+   `default_backend` you set, the create (CLI) and the default row in the TUI
+   and web pickers say so;
+3. `default_backend`, from your personal project config, then the global one;
+4. local.
+
+A `default_backend` the project cannot use — an unknown name, `hook` with no
+`remote_hooks`, `docker` with no `docker.image`, `sandbox` with no
+`sandbox.ssh`, `ssh` with no `ssh.host` or `default_host` — fails the create
+naming the key, never falls back to local. `af sessions backends` reports the
+effective `default`, `default_source` (why it is the default) and
+`default_note`; the TUI and web label the default row the same way.
+`af sessions send-prompt --create` follows it; scheduled and watch tasks do
+not (see [Tasks](tasks.md)). The setting takes effect once the daemon is
+upgraded: an older daemon ignores it and keeps creating local sessions.
 
 A host from your global [`hosts` list](configuration.md) is picked the same way and
 places the session on that host over ssh: `af sessions create --host <name>` (or
@@ -734,7 +761,10 @@ user's real home and mounts it only if it exists, so:
       trust prompts Claude, Codex, and Gemini ask before treating a
       directory's own settings as authoritative — the workspace is told
       trusted, so anything those settings then do is inside the same
-      image/repo trust this grant already requires.
+      image/repo trust this grant already requires. In a git worktree,
+      Claude Code 2.1.341 and later ask about the whole repository, and
+      af's yes there trusts the repository and everything added to it
+      later, which Claude Code remembers.
     - **Env names the classification does not cover.** A name that neither
       substitutes, relocates, nor routes the credential is allowed through;
       the per-agent reachable surface is pinned by test, but a name an agent
@@ -1070,6 +1100,14 @@ built-in, opinionated version of what a `hook` `launch_cmd` did by hand:
 2. It creates a fresh per-session directory under `~/.af-sessions` on the remote
    (or under the picked host's `workspace_root`, see [configuration.md](configuration.md))
    and clones the repo (from the repo's `origin` remote) into `workspace/` there.
+   The host clones `origin` itself, so the workspace sees what `origin` holds. It
+   does not see branches or commits that exist only in the daemon's checkout,
+   so push them first. The
+   origin URL must also resolve on the host. When the clone fails, the error says
+   which part could not be reached: an origin that is a path on the daemon's
+   machine (`/srv/repo`, `file://…`, `../repo`), a loopback host such as
+   `localhost`, or a host name without a domain, which may be an `ssh_config`
+   alias defined only on the daemon's machine (#5571 W2.12).
 3. It probes the remote's platform (`uname -s`/`uname -m`), picks an `af` binary
    the host can run — `sandbox.binary` if set, else the daemon's own binary on a
    matching platform, else the sha256-verified release artifact for the remote's
@@ -1486,6 +1524,38 @@ the host. The file carries `global_agent_skills`, `worktree_root`, `branch_prefi
 edits and hooks saved in the TUI included. It never carries `sandbox.ssh`, `hosts`,
 `move_cmd` or accounts.
 
+### Setup hooks on the sandbox
+
+`post_worktree_commands` run inside the sandbox, in the session's worktree,
+while the agent starts, as they do beside a local session. The daemon follows the run
+over the agent-server (#5571 W2.6), so it behaves like a local one:
+
+- **The agent's start budget waits for it.** A slow but working setup does not
+  fail the create: the readiness timeout starts when the run ends, and it waits for at most ten
+  minutes. A run still going then is logged in the daemon log with its last output, and the
+  budget starts anyway.
+- **The row shows it.** While it runs, including while the create still waits
+  for the agent, the TUI and web rails show `setup running <age>` and the
+  running entry's last output line, and `af sessions get` carries
+  `setup_running` (see [http-api.md](http-api.md#setup-running)).
+- **A failure is reported without ssh.** Each failed entry is noted on the row
+  as `af setup hook failed: post_worktree_commands entry "<command>" failed: …`.
+  The note gives the exit status, the log's path on the host and the log's last
+  lines. The same note goes to the daemon log. Once the notes fill about 4 KiB, a
+  further note keeps its log path and drops the quoted lines. The full output
+  stays in the host's `~/.agent-factory/logs/hooks/`.
+- **Output is treated as private.** Recognised credentials are redacted on the
+  host and again on the daemon, but redaction only catches known shapes. Avoid
+  printing secrets from setup. Neither the running output nor the failure note is
+  readable with a sandbox credential, and bug reports mark both.
+
+The daemon stops following a run when the agent-server stops answering for
+about thirty seconds, and each check gives up after five. It does not resume
+following after a daemon restart, or after the session's sandbox is replaced.
+In both cases the start budget starts at once, which is how it behaved before this
+change. An agent-server older than the daemon reports nothing, and the session
+behaves the same way.
+
 Operator-chosen `[remote_env]` values (#8236) travel by a separate channel —
 never through the policy file: the resolved pairs stream over the session's
 connection stdin into a `0600` env file in the session directory, which the
@@ -1574,19 +1644,225 @@ recipe in
 
 ---
 
-## Moving a live session to a sandbox (move script)
+## Moving a local session to a hook sandbox
 
-> **Status:** the building blocks (worktree snapshot, move-script contract,
-> all-or-nothing orchestration) live in the `move` package. The
-> `af sessions move <title> --to <host>` command is not wired yet. The global-only
-> `move_cmd` setting exists (a checked-in value is a load error) but nothing reads
-> it yet, so nothing here is user-invokable today; this
-> section is the contract the script will run under.
+```bash
+af sessions handoff <title> --backend hook [--brief "<mission>"]
+```
 
-A move seeds the sandbox workspace from a snapshot of the local worktree — the
-branch history plus every uncommitted and untracked file — rather than a fresh
-clone. `.gitignore`d files are not carried; the operator's **move script** copies
-them. The script runs on the daemon box, never from repository config.
+This moves a running local session to a sandbox of the repo's
+`provision_cmd` hook (#8656). In the TUI, the hand-off picker (`F`) offers
+"Move to a hook sandbox" as its last row once the project's backend list says
+a hook sandbox is available; in the web, the handoff dialog offers a "Move to …"
+button on the same answer. The session keeps its row: title, mailbox,
+parent, account, tasks and branch stay the same, so everything that addresses
+it keeps working. A repo whose hook uses `launch_cmd` is refused.
+
+- **The agent must be idle.** A working agent is refused; move it once its
+  turn is done. af stops it, and confirms the stop, before anything is copied.
+- **A claude or codex conversation moves with it.** Once the agent is stopped,
+  af locates the conversation the way an account handoff does, copies the
+  transcript (and claude's per-session files) into the sandbox's store over the
+  sandbox's ssh connection, and proves every file identical there before it
+  installs it. The store is the session's account scope when it has one, else
+  the sandbox user's own (`CLAUDE_CONFIG_DIR` or `~/.claude`, `CODEX_HOME` or
+  `~/.codex`). A store that already holds a different file at any of those
+  paths refuses the carry: nothing there is overwritten. The local transcript
+  stays where it is. The move counts the conversation as carried only when the
+  sandbox's launch reports it resumed it, and the agent then gets a short
+  notice that it moved (plus `--brief`, if given). Otherwise the agent starts
+  fresh, and the reason says the copy stays in the sandbox user's store under
+  its conversation id. Any other agent, a conversation that is no longer the
+  newest, or a copy that fails starts fresh with a brief instead (`--brief`, or
+  the session's stored prompt, plus what is on the branch); a copy that fails
+  its check installs nothing. A copy in the sandbox user's own store (not the
+  account scope) stays there even when the move rolls back, so a later move of
+  the same conversation to the same host finds it different and starts fresh,
+  saying why. The output's `conversation` object, and the move's entry in the
+  handoff ledger (`af sessions get`), say which.
+- **What moves.** The branch and every uncommitted and untracked file, carried
+  in a git bundle and verified by tree hash in the sandbox before the agent
+  starts there. Everything arrives unstaged. Files git ignores (`.env`,
+  `node_modules`) do not move, and stashes stay in the local repository.
+- **The old worktree is kept.** After the move it is moved aside to
+  `<worktree root>/.af-moved/<title>-<id>` and detached, so its branch is free.
+  Nothing in it is deleted; the output's `left_behind` names it, and you remove
+  it with `git worktree remove <path>` once you no longer need its ignored files.
+- **Refused up front**, all reasons at once: a session that is not running and
+  ready, an operation or handoff mission in flight, a usage limit, an account
+  pin without `hook_credentials.agent`, open shell, process, VS Code or loopback
+  web tabs (close them first), and work the snapshot cannot carry (a shallow
+  repo, a dirty submodule, an embedded repository).
+- **A failure leaves the session where it was.** Until the commit, a failed
+  move reaps the sandbox and relaunches the local agent on its untouched
+  worktree. If the sandbox cannot be confirmed gone (`delete_cmd` failed or the
+  provider is down), the move is **held**: no agent runs, so two can never run
+  at once, and the row's move record says `held`. The daemon retries the reap
+  with backoff. `af sessions kill` works on a held or mid-move session: it reaps
+  the sandbox first, then removes the session as an ordinary kill would. A held
+  move exits non-zero.
+- **It takes minutes**, mostly `provision_cmd`. The command says when it starts
+  and waits for the result. Ctrl-C stops only the waiting: the move goes on in
+  the daemon, and `af sessions get` shows it. A daemon restart in the middle finishes or rolls
+  back the move from its durable record.
+- **Moving back** is `--backend local`; see the next section.
+- **Older daemon:** a daemon that predates moves refuses with "upgrade af and
+  restart the daemon"; nothing is changed.
+
+> **Downgrade limit.** An older af started while a move is in flight drops the
+> move record. If provisioning had begun, it forgets the sandbox, which may hold
+> the session's synced account credentials and its uncommitted work, and
+> nothing reaps it. The daemon log names that sandbox and the exact
+> `delete_cmd --name <slug>` that removes it when provisioning starts. An older
+> af never starts a second agent and never deletes the local worktree.
+
+## Moving a hook session back to local
+
+```bash
+af sessions handoff <title> --backend local [--discard-ignored] [--brief "<mission>"]
+af sessions handoff <title> --backend local --dry-run
+```
+
+This moves a session running in a `provision_cmd` hook sandbox back to a local
+worktree, keeping its row as the move there does. It works for such a session
+whether it was moved there or created there, as long as its row records how to
+delete its sandbox (`delete_cmd`); the project's current hooks do not matter,
+so a project that has since dropped `remote_hooks` can still move its sessions
+back. A sandbox whose af predates moving back is refused with "upgrade the
+sandbox's af".
+
+In the TUI, the hand-off picker (`F`) on such a session offers "Move back to
+local". Its confirmation waits for the same check as `--dry-run`; ignored files
+get a second confirmation that lists them, where enter cancels and `d` deletes
+them with the sandbox. In the web, the session's Handoff action opens the same
+check as a dialog; ignored files turn its button into "Delete them and move",
+with Cancel focused.
+
+`--dry-run` (either direction) checks the move without making it: the output
+lists every refusal, a move back's ignored files, and whether it would move.
+The refusals are text for people and may change between releases; there are
+no codes to match on.
+
+Only a sandbox made by `provision_cmd` can move back, decided from the row's
+own record: a `launch_cmd` sandbox is refused, because its host may be pooled,
+where `delete_cmd` is a real risk.
+
+- **The agent must be idle**, as for a move there. af stops it in the sandbox,
+  confirms the stop, and keeps the sandbox's agent-server serving until the
+  move is done.
+- **What comes back.** The sandbox's committed work fast-forwards the local
+  branch; a local branch with commits the sandbox lacks, a branch that has
+  diverged, and a branch checked out in another worktree are refused, naming
+  both tips or the worktree. The sandbox's uncommitted and untracked files are
+  laid over a new local worktree and verified by tree hash before anything
+  else runs there. **Then the repository's local setup hooks run on what the
+  sandbox produced**, as they would for a branch you pull.
+- **Files git ignores refuse the move**, listed (whole ignored directories as
+  one line), because the sandbox and everything in it is deleted after the
+  move. `--discard-ignored` leaves them to be deleted with it; the output's
+  `ignored_deleted` lists them, complete. (`left_behind` is set only by a move
+  to hook, where it is the kept local worktree's path.) Stashes refuse the
+  move too: apply or drop them first.
+- **What lies outside the session's checkout refuses the move by layout**,
+  because only the checkout comes back and the whole sandbox is deleted. Each
+  of these refuses, whatever the flags, with what to do:
+  - **another worktree**, by its presence, named by path and branch: commit and
+    push what you need from it, then `git worktree remove` it (`git worktree
+    unlock` it first if it is locked; `git worktree prune` if its directory is
+    gone);
+  - **a remote inside the sandbox**, by its presence, named: one whose fetch or
+    push URL (after `insteadOf`) is a path, a `file://` URL, `localhost`, a
+    loopback address, the sandbox's own hostname, or a `<helper>::` transport.
+    That includes `origin`, so a sandbox cloned from a local mirror cannot move
+    back for now. Hosts are compared by spelling, not resolved: a loopback
+    address written another way (`127.1`), a name `/etc/hosts` maps to one, or
+    the sandbox's own non-loopback address reads as network;
+  - **the clone's own directory**: its changed and untracked files, and files
+    flagged `assume-unchanged` or `skip-worktree` that are present on disk (an
+    absent `skip-worktree` entry is a sparse exclusion, and holds nothing);
+  - **commits no network remote holds**, on any ref but the stash and af's own
+    `refs/af-move/` — branches, `refs/worktree/*`, and the tracking refs of a
+    remote that is not a network one or no longer exists — named by ref, and
+    the same for each submodule, whose stash, branches and tags count too;
+  - **a tag holding such commits**, unless this repository has the same tag
+    at the same object: a release tag fetched from origin on both sides
+    moves. For any other, run `git fetch --tags` here if it is a published
+    tag; otherwise push it or delete it in the sandbox. A submodule's tags are
+    not compared this way: one holding commits on no remote branch refuses.
+    If a commit is only on a tag there, delete the tag in the sandbox's
+    submodule;
+  - **a ref at a tree or a blob** rather than a commit (`git tag wip
+    $(git write-tree)` saves work that way), tags included, named in full,
+    unless this repository has the same ref at the same object: no commit
+    walk can say a remote has it. In a submodule, such a ref refuses
+    without that comparison.
+
+  A remote-tracking ref is the last state af knows of: af does not ask the
+  remote whether it still holds the branch. A remote's URL is reported
+  without its user, password, query and fragment, and a `<helper>::` URL as
+  its helper alone (`gcrypt::`), since what follows is the helper's to read. Anything af cannot read refuses,
+  and so does a sandbox whose af is too old to measure any of this: upgrade
+  it. The clone directory's ignored files are not refused separately: they
+  join the one list `--discard-ignored` confirms, by their full path in the
+  sandbox.
+- **Files outside the repository are not measured** — the sandbox's home
+  directory, `/tmp` — and are deleted with the sandbox. Copy out anything you
+  need there first.
+- **The conversation comes back.** Only claude and codex conversations can;
+  any other agent is refused, naming it. af asks the sandbox's agent-server for
+  the conversation af recorded for the session, after the stop, and accepts
+  only the files that conversation's own paths name. If af recorded no
+  conversation, the sandbox must confirm it holds none for this workspace;
+  otherwise the move is refused, naming what it found. When it holds none,
+  the agent starts fresh with a brief, and `conversation.carry_failure` stays
+  empty: nothing failed. The transcript is then:
+  - **installed** in the local store, when the local store has no copy or an
+    older one (an exact prefix of the sandbox's, as after a round trip), and
+    the local agent resumes it;
+  - **saved** in `<af home>/moved-conversations/<session id>/<time>-<random>/`
+    (mode 0700) when the local copy is longer, differs, or (codex) is filed
+    under another date, or when installing it fails. The agent then starts
+    fresh with a brief, and `conversation.carry_failure` says why and where the
+    copy is. af never removes a saved copy: delete the directory once you no
+    longer need it.
+
+  If the conversation can be neither installed nor saved, the move rolls back.
+  The sandbox is deleted only after the move commits, so its conversation is
+  always on this machine first.
+- **A failure leaves the session in the sandbox.** Until the commit, a failed
+  move removes the local worktree it made, puts the local branch back where it
+  was, stops the local agent if it started (confirmed by the pane's directory),
+  and relaunches the sandbox's agent. Only one agent ever runs.
+- **Refused up front**, all reasons at once, one per line: the conditions of a
+  move there that apply here, the sandbox's ignored files, stashes, anything
+  outside the session's checkout, work the sandbox could not verify, and a
+  conversation that cannot come back.
+
+Limits of the conversation's return:
+
+- **A rollback after the local agent started** can leave a local transcript
+  that the local agent added to. The next move back then finds the local copy
+  longer, so it saves the sandbox's conversation instead of installing it.
+- **A transcript open elsewhere.** af does not check whether a local process
+  (your own `codex resume <id>` in a terminal, say) has the transcript open.
+  Installing replaces the file, so such a process goes on writing to the old
+  copy, which is then gone. Close it before moving back.
+- **A symlinked `projects` directory** (`~/.claude/projects` itself a link):
+  af refuses to write through links below the store's root, so every move back
+  saves the conversation instead of installing it.
+
+> **Downgrade note.** af v1.0.388 and older hold a move back's record in
+> recovery but do not know it on kill: under such an af, do not kill a session
+> whose move back is held; upgrade af first, then kill it.
+
+### The move script (`move_cmd`)
+
+> **Status:** `handoff --backend hook` does not run `move_cmd` yet, so ignored
+> files stay in the kept local worktree. The global-only `move_cmd` setting
+> exists (a checked-in value is a load error); this is the contract it will run
+> under, to copy ignored files into the sandbox.
+
+The script runs on the daemon box, never from repository config.
 
 - **stdin:** a JSON object with `session_id`, `title`, `branch`,
   `source_worktree`, `host`, `dest_workspace` and (when scoped) `account`.
@@ -2216,6 +2492,23 @@ of the session branch** — the durable workspace is the branch on GitHub
   clones the pushed branch back, restarts the `af agent-server`, and relaunches
   the agent. The session resumes from the pushed branch state.
 
+**A session whose branch already exists on `origin`** (#5571 W8.7). On every
+backend, local included, and also in a `provision_cmd` sandbox that adopts a
+`workspace_seed`, a create continues a branch of the session's name that
+already exists on `origin`, as long as it holds work that origin's default branch
+does not contain. af makes the session branch from it, so a later archive push
+is a fast-forward. Before this change it started a second branch of the same
+name from the default branch, and the push was rejected. `af sessions create`
+then prints a note naming the branch, and the session row carries
+`continued_origin_branch`. A merged leftover starts from the default branch as
+before: one the default branch already contains, or one squash-merged so that
+merging it would change nothing. On a local create af also confirms with
+`git ls-remote` that origin still has the branch at the commit your checkout
+remembers. `git fetch` does not prune, so a branch deleted on origin is not
+continued from its stale tracking ref, and af leaves that ref alone. af never
+deletes or rewrites a branch on your remote: kill removes only the local
+branch af created.
+
 The `ssh`/`sandbox` `af sessions archive` default instead **preserves the
 workspace on its host** (W8.5): the agent stops and the session directory is kept
 where it is — nothing is pushed, committed or reaped — and restore **reattaches**
@@ -2359,26 +2652,38 @@ What the sandbox host needs, and what af does to it:
     launch command or PID, the recorded PID still alive, or the host
     cannot tell — is reported and left alone, so a slow agent-server is
     never doubled.
-  - **Reattach is not attempted or fails** (no persisted runtime identity, the
-    host does not answer, or the agent-server is not restartable above). The
-    row stays Lost and holds *no* agent-server client: it carries the "not
-    provisioned" sentinel (`ErrRemoteSandboxNotProvisioned`), which restore
-    reads as *absent* (`probeAbsent` in `daemon/restore.go` and
-    `daemon/lostrestore_attempt.go`), not as a sandbox that answered dead. Absent
-    means replacement is unconditional: the old runtime is torn down and a
-    fresh sandbox is provisioned from the session's branch on `origin`. A hook
-    session whose project configures `resume_cmd` is the exception ([remote
-    hooks](remote-hooks.md#idle-pause-pause_cmd-and-resume_cmd)): restore wakes
-    and reattaches the existing sandbox first, and refuses rather than replacing
-    a host that will not wake. **Nothing is pushed first, so work the sandbox
-    never pushed is not preserved on this path**; only what already reached
-    `origin` comes back.
-    For a branch af chose at create and never saw pushed, the daemon verifies
-    it at `origin` before fetching; an `origin` it cannot reach refuses the
-    restore and reaps nothing rather than guess the branch.
-    Provisioning needs the host, so a host that is still unreachable fails
-    that attempt and the row stays Lost, but that is the provision failing,
-    not a guard.
+  - **Reattach fails at startup** (the host does not answer, or the
+    agent-server is not restartable above) for an `ssh`/`sandbox` row that
+    persisted a runtime identity. The row loads Lost and not started, with no
+    agent-server client. af knows the workspace may still be on the host, so the
+    row's probe reads *unbound* (`ErrRemoteSandboxUnbound`), which is not
+    evidence that anything is gone. `af sessions restore` reattaches it
+    (#5571 W1.6): a host that answers is bound again with nothing re-provisioned
+    or re-cloned, and an agent-server the host proves dead is restarted in place
+    as above. If the host still does not answer, the restore is **refused** and
+    the row is left exactly as it was. The daemon also retries the same
+    reattach on its own, in the background: after 1 minute, then doubling to
+    every 30 minutes, with at most 4 such attempts running at once across all
+    sessions. So the row comes back without a restore once its host accepts
+    the connection. Until then the row shows as unreachable with the last
+    attempt's error as ssh reported it (a refused login or a changed host key
+    included), and it keeps retrying whatever the error: af does not guess
+    which failures are permanent. That retry only reattaches: it never
+    provisions, clones or reaps. Rows already in this state from an earlier af
+    version take the same path. While the restore's reattach runs, the row
+    shows the restore in progress and Kill is not offered. If the daemon exits
+    during it, nothing of the restore survives: the in-flight operation is
+    never written to disk, the row reloads Lost and unbound, and the startup
+    reattach and the retry above pick it up again. An agent-server the restore
+    had already restarted is recorded before it starts, so it is adopted, not
+    started twice. Before W1.6,
+    restore refused these rows as "not started", `--force-reap` included.
+  - **No reattachable identity** (an `ssh`/`sandbox` row written before the
+    runtime identity existed). The row also loads Lost and not started, and
+    carries the "not provisioned" sentinel (`ErrRemoteSandboxNotProvisioned`).
+    `af sessions restore` refuses it as "not started", with or without
+    `--force-reap`, and nothing is reaped; `af sessions kill` removes it. Hook
+    sessions follow [remote hooks](remote-hooks.md#idle-pause-pause_cmd-and-resume_cmd).
   - **A live client sees the agent die** (no restart involved, or the row was
     reattached first). If the agent-server answers that the agent is gone, the
     sandbox is still there. When it advertises `relaunch` recovery relaunches
@@ -2387,9 +2692,17 @@ What the sandbox host needs, and what af does to it:
     refuses to replace anything if that push does not land. If it does not
     answer at all, the probe is unknown and replacement is refused:
     unreachable is not dead.
-  - **`--force-reap`** replaces a sandbox that answered dead, or one that could
-    not be probed, without pushing it; it still requires the session's branch
-    to be known so the replacement never lands on the default branch.
+  - **`--force-reap`** replaces a sandbox that answered dead, one that could
+    not be probed, or an unbound one restore could not reattach, without
+    pushing it; it still requires the session's branch to be known so the
+    replacement never lands on the default branch. It deletes the session's
+    workspace on the host, so everything there that is not on `origin` is
+    discarded: uncommitted and untracked files, and commits that were never
+    pushed. For a branch af chose at create and never saw pushed, the daemon
+    verifies it at `origin` before fetching; an `origin` it cannot reach
+    refuses the restore and reaps nothing rather than guess the branch. The
+    reap needs the host, so a host that still does not answer fails the
+    attempt and the row stays Lost.
 
 Work that matters should therefore reach `origin` before a daemon restart can
 leave a row un-reattached. For an `ssh`/`sandbox` session, the default archive

@@ -338,12 +338,14 @@ func (t configAgentTrustTarget) CheckAndHandleTrustPrompt() bool {
 }
 
 // TrustPromptHold names the dialog the gate has held past its settle time, so
-// a spent budget's error says what af was waiting on (#7635).
+// a spent budget's error says what af was waiting on (#7635). A hold that
+// raises no notice, such as an open Claude Code menu (#8808), is named from
+// the gate's last reading.
 func (t configAgentTrustTarget) TrustPromptHold() string {
 	if notice, ok := t.ts.DialogHoldNotice(); ok {
 		return notice.Subject()
 	}
-	return ""
+	return t.ts.HeldTrustSubject()
 }
 
 // SpawnConfigAgent starts a config agent in a bare tmux session rooted at AF

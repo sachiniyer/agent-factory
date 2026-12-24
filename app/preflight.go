@@ -2,6 +2,7 @@ package app
 
 import (
 	"fmt"
+	"slices"
 
 	"github.com/sachiniyer/agent-factory/config"
 	"github.com/sachiniyer/agent-factory/preflight"
@@ -11,6 +12,9 @@ import (
 var (
 	localSessionPreflight = preflight.LocalSessionPrereqs
 	localPrereqsRequired  = session.LocalPrereqsRequired
+	programNotFound       = func(cfg *config.Config, agent, dir string) bool {
+		return preflight.ProgramNotFound(cfg, agent, dir, nil)
+	}
 )
 
 func (m *home) preflightSessionCreate() error {
@@ -21,8 +25,8 @@ func (m *home) preflightSessionCreate() error {
 	// filesystem and refuse a create the remote could serve (an untouched
 	// form sends "" for the daemon to resolve, so substituting the client's
 	// cfg.DefaultProgram below is actively wrong when the hosts differ). The
-	// daemon rechecks the program itself at create time — remote creates
-	// skip client-local prereqs (#4889 review).
+	// daemon checks the program itself before creating — the remote create
+	// sets ValidateFirst (#4889 review, #6404).
 	if isRemoteTarget() {
 		return nil
 	}
@@ -50,11 +54,7 @@ func (m *home) preflightSessionCreate() error {
 	// `claude` is not what is wrong with it. The daemon owns the verdict on a
 	// backend it could not resolve, and states it when the create is submitted.
 	//
-	local, _ := localPrereqsRequired(session.InstanceOptions{
-		Backend: session.BackendKind(m.pendingBackend),
-		Host:    m.pendingHost,
-	}, m.repoRoot)
-	if !local {
+	if !m.createRunsLocally() {
 		return nil
 	}
 	cfg, err := m.preflightConfig()
@@ -73,6 +73,37 @@ func (m *home) preflightSessionCreate() error {
 		program = cfg.DefaultProgram
 	}
 	return localSessionPreflight(cfg, program)
+}
+
+// createRunsLocally reports whether the create the form would submit runs its
+// agent on this host (see preflightSessionCreate).
+func (m *home) createRunsLocally() bool {
+	local, _ := localPrereqsRequired(session.InstanceOptions{
+		Backend: session.BackendKind(m.pendingBackend),
+		Host:    m.pendingHost,
+	}, m.repoRoot)
+	return local
+}
+
+// programPickerLabels marks the picker rows whose agent the create's own
+// preflight would refuse as not installed (#6427). It is a mark, never a block:
+// every row stays selectable. A remote target or an off-box backend gets no
+// marks, since this host's PATH is not where that agent runs.
+func (m *home) programPickerLabels(items []string) []string {
+	labels := slices.Clone(items)
+	if isRemoteTarget() || !m.createRunsLocally() {
+		return labels
+	}
+	cfg, err := m.preflightConfig()
+	if err != nil {
+		return labels
+	}
+	for i, p := range items {
+		if programNotFound(cfg, p, "") {
+			labels[i] = p + " (not on PATH)"
+		}
+	}
+	return labels
 }
 
 func (m *home) preflightConfig() (*config.Config, error) {

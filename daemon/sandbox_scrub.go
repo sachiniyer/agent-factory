@@ -73,6 +73,10 @@ const (
 	sandboxGenericRequestMsg = "the request was not accepted"
 	sandboxGenericFailureMsg = "the daemon could not complete this request"
 	sandboxCommittedMsg      = "the change was stored, but a follow-up step failed; see the daemon log"
+	// An oversize body is refused before any handler runs, so its message
+	// says only that: a proposal checkpoint (#8654) is the one request a
+	// sandbox sends that can reach the limit.
+	sandboxTooLargeMsg = "the request body is over the daemon's size limit; nothing was done"
 )
 
 // ScrubbedSandboxResponses wraps next so its whole response is buffered and
@@ -131,6 +135,8 @@ func sanitizeSandboxError(route string, status int, e map[string]any) {
 	switch {
 	case e["code"] == apiproto.ErrorCodeMutationCommitted:
 		e["message"] = sandboxCommittedMsg
+	case status == http.StatusRequestEntityTooLarge:
+		e["message"] = sandboxTooLargeMsg
 	case status >= 400 && status < 500:
 		e["message"] = sandboxGenericRequestMsg
 	default:

@@ -69,11 +69,33 @@ func SetConversation(req SetConversationRequest) error {
 	return nil
 }
 
+// ErrBackendMoveUnsupported is the refusal of a daemon that predates backend
+// moves (#8656): it does not serve BackendMoveHandoffMethod, so nothing ran.
+var ErrBackendMoveUnsupported = errors.New("this daemon predates moving a session between backends: upgrade af and restart the daemon (af daemon restart), then retry; nothing was changed")
+
+// CheckSessionMove asks the daemon whether a session can move to req.Backend
+// now, moving nothing (#8656).
+func CheckSessionMove(req HandoffSessionRequest) (CheckSessionMoveResponse, error) {
+	var resp CheckSessionMoveResponse
+	err := callDaemon(CheckSessionMoveMethod, req, &resp)
+	if isRPCMethodMissing(err) {
+		return CheckSessionMoveResponse{}, ErrBackendMoveUnsupported
+	}
+	return resp, err
+}
+
 // HandoffSession asks the daemon to continue a session under a different agent,
 // in place (#2013): swap the agent program, keep the worktree and branch, and
 // deliver a mission brief to the incoming agent.
 func HandoffSession(req HandoffSessionRequest) (HandoffSessionResponse, error) {
 	var resp HandoffSessionResponse
+	if strings.TrimSpace(req.Backend) != "" {
+		err := callDaemon(BackendMoveHandoffMethod, req, &resp)
+		if isRPCMethodMissing(err) {
+			return HandoffSessionResponse{}, ErrBackendMoveUnsupported
+		}
+		return resp, err
+	}
 	err := callDaemon(AccountAwareHandoffMethod, req, &resp)
 	if isRPCMethodMissing(err) {
 		return HandoffSessionResponse{}, ErrAccountHandoffUnsupported
@@ -82,7 +104,11 @@ func HandoffSession(req HandoffSessionRequest) (HandoffSessionResponse, error) {
 		return HandoffSessionResponse{}, err
 	}
 	requestedAccount := strings.TrimSpace(req.Account)
-	if requestedAccount != "" && resp.ToAccount != requestedAccount {
+	// A response that names no swap (To empty) is the daemon asserting nothing:
+	// the off-box indeterminate arm, whose host state is unknown, answers so
+	// with its own committed warning. The missing account echo is not an older
+	// daemon there, and saying so would contradict that warning (#8768).
+	if requestedAccount != "" && resp.To != "" && resp.ToAccount != requestedAccount {
 		mismatch := &rpcMutationCommittedError{err: fmt.Errorf("daemon did not honor the requested account %q (likely an older daemon — upgrade it); the runtime was already restarted, but the resulting credential identity is unknown because the source account label may have carried across agent namespaces", requestedAccount)}
 		return resp, errors.Join(err, mismatch)
 	}

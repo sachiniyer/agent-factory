@@ -91,6 +91,14 @@ var (
 // Access only while inputMu is held.
 type claudeTrustState struct {
 	refusalLogged bool
+	// launching: af started this pane's agent (Start) and has not yet seen
+	// its input box drawn last on the pane. It decides what a dialog no
+	// reader knows is (claudeUnknownDialogOf): while launching, a launch
+	// dialog af cannot read (#8801), refused in the log and raised as a
+	// notice once settled; after, the pickers a working agent shows — its
+	// questions, /model, /config — held silently, with no notice for a menu
+	// the user opened (#8808).
+	launching bool
 	// pendingFrom is the label the cursor sat on when af last sent a movement
 	// key whose redraw it did not get to observe. While it is set af sends NO
 	// further movement key: `send-keys` returning is not proof the key landed,
@@ -376,7 +384,7 @@ func (d claudeFolderTrustDialog) selectedLabel() string {
 // styled-rendering tests assert that the label survives ANSI stripping; it must
 // not be used to choose between the Enter tap and the label-picker.
 func claudeFolderTrustDialogPresent(screen visibleText) bool {
-	return strings.Contains(string(screen), claudeTrustAffirmativeLabel)
+	return claudeTrustAffirmativeIn(string(screen))
 }
 
 // claudeMCPOptionLabels are the fixed option labels the MCP trust picker
@@ -585,7 +593,7 @@ func parseClaudeFolderTrustDialog(screen visibleText) (claudeFolderTrustDialog, 
 		}
 		// EXACT, not a prefix: "Yes, I trust this folder (quoted from the docs)"
 		// is prose about the dialog, not an option of one.
-		if row.label == claudeTrustAffirmativeLabel {
+		if claudeTrustIsAffirmative(row.label) {
 			dialog.affirmative, affirmatives = idx, affirmatives+1
 		}
 	}
@@ -638,7 +646,7 @@ func claudeTrustPickerStructure(rows []claudeTrustRow, cursor, affirmative int) 
 			claudeTrustAffirmativeLabel)
 	}
 	footer := claudeTrustNextContentRow(rows, last+1)
-	if footer < 0 || !strings.HasPrefix(rows[footer].label, claudeTrustAffordancePrefix) {
+	if footer < 0 || !claudeTrustIsFooter(rows[footer].label) {
 		return fmt.Errorf("the option block is not followed by the modal's %q footer", claudeTrustAffordancePrefix)
 	}
 	if claudeTrustNextContentRow(rows, footer+1) >= 0 {
@@ -882,11 +890,12 @@ func (t *TmuxSession) holdPendingTrustMove(p trustPicker) {
 // resetClaudeTrustState drops this handler's cross-poll memory at a proven
 // runtime boundary. A movement key af sent to the PREVIOUS pane process cannot
 // be pending against a new one, and a refusal reported for the old pane must not
-// silence the same refusal for its replacement.
+// silence the same refusal for its replacement. Its one caller is Start, so the
+// new pane process is one af launched: its launch gate is open.
 func (t *TmuxSession) resetClaudeTrustState() {
 	t.inputMu.Lock()
 	defer t.inputMu.Unlock()
-	t.claudeTrust = claudeTrustState{}
+	t.claudeTrust = claudeTrustState{launching: true}
 }
 
 // awaitTrustPickerRepaint waits for the pane to show the cursor on a different
