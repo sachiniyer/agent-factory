@@ -16,6 +16,7 @@
 //
 //	testshard -list all.txt -shard N                 print shard N's -run regex, after checking the split
 //	testshard -list all.txt -shard N -selected got   also check go test's own selection for shard N
+//	testshard -packages pkgs.txt -exclude P -shard N print shard N's share of every package but P
 //
 // all.txt is `go test -list '.*' <pkg>` output. got is
 // `go test -list <regex> <pkg>` output for shard N's regex: the names go test
@@ -36,10 +37,18 @@ import (
 
 func main() {
 	list := flag.String("list", "", "file holding `go test -list '.*'` output for the package")
-	shard := flag.Int("shard", 0, "which shard's regex to print: 1 or 2")
+	shard := flag.Int("shard", 0, "which shard's regex (or packages) to print: 1 or 2")
 	selected := flag.String("selected", "", "optional file holding `go test -list <regex>` output: go test's own selection for -shard")
+	packages := flag.String("packages", "", "file holding `go list -f '{{.ImportPath}}<TAB>{{.Dir}}' ./...` output: print -shard's share of the packages instead (packages.go)")
+	exclude := flag.String("exclude", "", "with -packages: the package split by test instead (daemon), left out of the package split")
 	flag.Parse()
-	if err := run(*list, *shard, *selected, os.Stdout, os.Stderr); err != nil {
+	var err error
+	if *packages != "" {
+		err = runPackages(*packages, *exclude, *shard, os.Stdout, os.Stderr)
+	} else {
+		err = run(*list, *shard, *selected, os.Stdout, os.Stderr)
+	}
+	if err != nil {
 		fmt.Fprintln(os.Stderr, "testshard:", err)
 		os.Exit(1)
 	}

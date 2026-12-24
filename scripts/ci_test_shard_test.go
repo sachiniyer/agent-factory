@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -20,13 +21,14 @@ const shardGoStub = `#!/usr/bin/env bash
 printf '%s\n' "$*" >> "$SHARD_CALL_LOG"
 case "$1 $2" in
 "list ./daemon/") echo "example.com/m/daemon"; exit 0 ;;
-"list ./...")
+"list -f")
+	R="$SHARD_PKG_ROOT"
 	case "$SHARD_GO_LIST" in
 	fail) echo "go: cannot load packages" >&2; exit 1 ;;
 	empty) exit 0 ;;
-	nodaemon) printf 'example.com/m\nexample.com/m/config\n'; exit 0 ;;
-	onlydaemon) echo "example.com/m/daemon"; exit 0 ;;
-	*) printf 'example.com/m\nexample.com/m/config\nexample.com/m/daemon\nexample.com/m/mail\n'; exit 0 ;;
+	nodaemon) printf 'example.com/m\t%s/root\nexample.com/m/config\t%s/config\n' "$R" "$R"; exit 0 ;;
+	onlydaemon) printf 'example.com/m/daemon\t%s/daemon\n' "$R"; exit 0 ;;
+	*) printf 'example.com/m\t%s/root\nexample.com/m/config\t%s/config\nexample.com/m/daemon\t%s/daemon\nexample.com/m/mail\t%s/mail\n' "$R" "$R" "$R" "$R"; exit 0 ;;
 	esac ;;
 "run ./scripts/testshard") exec "$REAL_GO" "$@" ;;
 esac
@@ -55,6 +57,23 @@ func runShardScript(t *testing.T, shard, goList string) (out string, calls []str
 	if err := os.WriteFile(filepath.Join(bin, "go"), []byte(shardGoStub), 0o755); err != nil {
 		t.Fatal(err)
 	}
+	// Package directories for the package split to weigh: config is the
+	// heaviest, so it gets a shard to itself.
+	pkgRoot := filepath.Join(dir, "pkgs")
+	for name, n := range map[string]int{"root": 1, "config": 5, "daemon": 4, "mail": 2} {
+		d := filepath.Join(pkgRoot, name)
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		var b strings.Builder
+		b.WriteString("package p\n")
+		for i := 0; i < n; i++ {
+			fmt.Fprintf(&b, "func Test%d(t *testing.T) {}\n", i)
+		}
+		if err := os.WriteFile(filepath.Join(d, "p_test.go"), []byte(b.String()), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
 	log := filepath.Join(dir, "calls.log")
 	cmd := exec.Command("bash", filepath.Join("scripts", "ci-test-shard.sh"), shard)
 	cmd.Dir = ".."
@@ -63,6 +82,7 @@ func runShardScript(t *testing.T, shard, goList string) (out string, calls []str
 		"SHARD_CALL_LOG="+log,
 		"SHARD_GO_LIST="+goList,
 		"REAL_GO="+realGo,
+		"SHARD_PKG_ROOT="+pkgRoot,
 		"RUNNER_TEMP="+dir,
 	)
 	b, err := cmd.CombinedOutput()
@@ -94,36 +114,38 @@ func TestCITestShardRefusesABadPackageList(t *testing.T) {
 	}
 }
 
-// The healthy path: leg 1 tests every listed package but daemon, and its half
-// of the daemon tests; leg 2 tests only the other half.
+// The healthy path: each shard tests its half of the daemon tests and its
+// share of the other packages, and between them every other package is
+// tested exactly once.
 func TestCITestShardRunsTheRightPackages(t *testing.T) {
-	out, calls, err := runShardScript(t, "1", "ok")
-	if err != nil {
-		t.Fatalf("shard 1 failed: %v\n%s", err, out)
-	}
-	var others, daemon string
-	for _, c := range calls {
-		switch {
-		case strings.HasPrefix(c, "test -v -race") && strings.HasSuffix(c, "./daemon/"):
-			daemon = c
-		case strings.HasPrefix(c, "test -v -race"):
-			others = c
+	tested := map[string]int{}
+	for _, shard := range []string{"1", "2"} {
+		out, calls, err := runShardScript(t, shard, "ok")
+		if err != nil {
+			t.Fatalf("shard %s failed: %v\n%s", shard, err, out)
+		}
+		daemonRuns := 0
+		for _, c := range calls {
+			if !strings.HasPrefix(c, "test -v -race -count=1 -timeout 30m") {
+				continue
+			}
+			if strings.HasSuffix(c, "./daemon/") {
+				daemonRuns++
+				if !strings.Contains(c, "-run ^(?:") {
+					t.Fatalf("shard %s's daemon run has no split regex: %q", shard, c)
+				}
+				continue
+			}
+			for _, p := range strings.Fields(strings.TrimPrefix(c, "test -v -race -count=1 -timeout 30m")) {
+				tested[p]++
+			}
+		}
+		if daemonRuns != 1 {
+			t.Fatalf("shard %s ran the daemon tests %d times", shard, daemonRuns)
 		}
 	}
-	if want := "test -v -race -count=1 -timeout 30m example.com/m example.com/m/config example.com/m/mail"; others != want {
-		t.Fatalf("leg 1 tested %q, want %q", others, want)
-	}
-	if !strings.Contains(daemon, "-run ^(?:") {
-		t.Fatalf("leg 1's daemon run has no split regex: %q", daemon)
-	}
-
-	out, calls, err = runShardScript(t, "2", "ok")
-	if err != nil {
-		t.Fatalf("shard 2 failed: %v\n%s", err, out)
-	}
-	for _, c := range calls {
-		if strings.HasPrefix(c, "test -v -race") && !strings.HasSuffix(c, "./daemon/") {
-			t.Fatalf("leg 2 tested more than daemon: %q", c)
-		}
+	want := map[string]int{"example.com/m": 1, "example.com/m/config": 1, "example.com/m/mail": 1}
+	if fmt.Sprint(tested) != fmt.Sprint(want) {
+		t.Fatalf("the shards tested %v, want every other package once: %v", tested, want)
 	}
 }
