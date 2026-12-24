@@ -152,8 +152,11 @@ code, never by `error.message`, whose wording may change.
 
 `error.code: "mail_refusal"` and `error.code: "mail_unhandled_cap"` (always
 with `daemon_rejected: true`) are the mail routes' refusal categories — the
-same classes `af mail`'s exit codes map: `mail_unhandled_cap` is the
-10,000-unhandled store cap (status `507`); every other `mailError` is
+same classes `af mail`'s exit codes map: `mail_unhandled_cap` is a full
+recipient mailbox (status `507`): one recipient of the message already holds
+10,000 messages it has not handled. Only that mailbox's mail is refused, and
+the message names it; the recipient makes room by running `af mail check`.
+Every other `mailError` is
 `mail_refusal`. A sandbox credential's response scrub may replace
 `error.message`, so the code — not the text — is the contract a remote
 caller classifies by.
@@ -1003,8 +1006,8 @@ with the answer that settled it, as the session's history of answered
 questions. Ordinary mail keeps the 30-day rule for handled messages. A plain
 mail of type `question` (sent with `af mail send`), and a plain `answer` reply
 that did not settle a question, compact like any other mail. Kept questions
-and answers that every recipient has handled do not count against the
-10,000 unhandled-message cap.
+and answers that every recipient has handled do not count against any
+mailbox's 10,000 unhandled-message cap.
 
 ### Web notifications
 

@@ -318,7 +318,7 @@ func (e *mailUsageError) Error() string { return e.msg }
 func mailUsage(msg string) error { return &mailUsageError{msg} }
 
 // mailExitCode maps a failure to its documented exit code (api.md "Errors"):
-// 3 the 10,000-unhandled cap, 2 request refusals (unknown recipient, empty
+// 3 a full mailbox (the 10,000-unhandled cap per recipient), 2 request refusals (unknown recipient, empty
 // group, over-limit or malformed input, foreign mailbox), 1 transport and
 // daemon-level failures (the daemon-unreachable guidance is a 1).
 //
@@ -340,7 +340,7 @@ func mailExitCode(err error) int {
 		return 2
 	}
 	msg := err.Error()
-	if strings.Contains(msg, mail.ErrUnhandledCap.Error()) {
+	if strings.Contains(msg, mail.UnhandledCapPhrase) {
 		return 3
 	}
 	for _, lead := range mailRefusalLeads {

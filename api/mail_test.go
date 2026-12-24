@@ -32,7 +32,9 @@ func TestMailExitCode_MapsRefusalsByClass(t *testing.T) {
 		want int
 	}{
 		// Exit 3: the 10,000-unhandled cap is a resource condition, not a refusal.
-		{"unhandled cap", fmt.Errorf("rpc: %s: 10000 unhandled message(s) held; run af mail list --unhandled", mail.ErrUnhandledCap), 3},
+		{"unhandled cap", fmt.Errorf("rpc: %s: mailbox \"w1\" holds 10000 unhandled message(s), so nothing was sent; \"w1\" clears it by running `af mail check`", mail.ErrUnhandledCap), 3},
+		// An older daemon's wording (one cap per project, before #8833).
+		{"unhandled cap, older daemon", errors.New("rpc: mail store is at the 10,000 unhandled-message cap: 10000 unhandled message(s) held; run af mail list --unhandled and handle some before sending"), 3},
 
 		// Exit 2: every request refusal.
 		{"unknown recipient", fmt.Errorf("%s \"ghost\" — no session in this project answers to it", daemon.MailUnknownRecipientLead), 2},
