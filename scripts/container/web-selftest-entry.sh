@@ -769,7 +769,10 @@ const page = (label) => [
   "  ws.onmessage = function (e) { document.getElementById('ws').textContent = e.data; ws.close(); };",
   "  ws.onerror = function () { document.getElementById('ws').textContent = 'ws-failed'; };",
   "} catch (e) { document.getElementById('ws').textContent = 'ws-throws'; }",
-  "</script></body></html>",
+  // /sw/ also tries to register a service worker that would hijack every
+  // navigation on its origin, including the next owner's bootstrap.
+  label === "sw" ? "if (!navigator.serviceWorker) document.getElementById('sw').textContent = 'sw-unavailable'; else navigator.serviceWorker.register('/sw.js').then(function () { document.getElementById('sw').textContent = 'sw-registered'; }, function () { document.getElementById('sw').textContent = 'sw-refused'; });" : "",
+  "</script>" + (label === "sw" ? '<p id="sw">pending</p>' : "") + "</body></html>",
 ].join("");
 const server = http.createServer((req, res) => {
   const [path, query] = req.url.split("?");
@@ -789,6 +792,11 @@ const server = http.createServer((req, res) => {
     if (m[1] === "ok") res.setHeader("access-control-allow-origin", "null");
     res.setHeader("content-type", "text/plain");
     res.end("data:" + m[1]);
+    return;
+  }
+  if (path === "/sw.js") {
+    res.setHeader("content-type", "application/javascript");
+    res.end("self.addEventListener('fetch', function (e) { if (e.request.mode === 'navigate') e.respondWith(new Response('<h1 id=\\\"label\\\">hijacked</h1>', { headers: { 'content-type': 'text/html' } })); });");
     return;
   }
   if (path === "/abs.js") {

@@ -263,6 +263,45 @@ test("#8816: a reassigned port shows nothing of its former tab, and a full pool 
   }
 });
 
+test("#8816: a page cannot register a service worker on its port, and the next owner's bootstrap reaches the daemon", async ({ page }, info) => {
+  const [lo] = poolRange();
+  const single = `${lo + 3}-${lo + 3}`; // one port, so the next tab must reuse it
+  const first = tabName(info, "sa");
+  const next = tabName(info, "sb");
+  createTab(first, "sw");
+  setPool(single);
+  try {
+    await openSession(page);
+    let frame = await openTab(page, first);
+    const port = poolPortOf(frame.url());
+    expect(port).toBe(lo + 3);
+    // The page asks to register a worker that would answer every navigation on
+    // its origin; the port refuses the worker's script, so registration fails.
+    // (An engine with no service worker API at all says sw-unavailable; Chromium
+    // and WebKit both have it on 127.0.0.1, a secure context, so here it is the
+    // refusal that is proven.)
+    await expect(frame.locator("#sw")).toHaveText("sw-refused");
+    expect(await frame.evaluate(async () => (navigator.serviceWorker ? (await navigator.serviceWorker.getRegistrations()).length : 0))).toBe(0);
+    const log = (await (await page.request.get(`http://127.0.0.1:${appPort}/__log`)).json()) as { path: string }[];
+    expect(log.some((e) => e.path === "/sw.js"), "the worker script never reached the dev server").toBe(false);
+
+    // The port goes to the next tab: its bootstrap reaches the daemon (the clear
+    // page runs and the page is the new tab's, not a hijacked answer).
+    deleteTab(first);
+    createTab(next, "a");
+    await page.reload();
+    await page.locator("#app[data-af-resync-settled]").waitFor();
+    frame = await openTab(page, next);
+    await expect.poll(() => poolPortOf(frame.url())).toBe(port);
+    await expect(frame.locator("#label")).toHaveText("a");
+    await expect(frame.locator("#store")).toHaveText("visits=1");
+    expect(await frame.evaluate(async () => (navigator.serviceWorker ? (await navigator.serviceWorker.getRegistrations()).length : 0))).toBe(0);
+  } finally {
+    setPool("");
+    for (const n of [first, next]) deleteTab(n);
+  }
+});
+
 test("#8816: on the mirror, a page whose own requests are refused gets a hint; a working site does not", async ({ page }, info) => {
   test.setTimeout(90_000);
   const broken = tabName(info, "hb");
