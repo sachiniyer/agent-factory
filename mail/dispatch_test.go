@@ -452,8 +452,8 @@ func TestFinishWithReport_RefusalsLeaveDispatchOpen(t *testing.T) {
 	d := openTestDispatch(t, s, "sid-w1", "w1", "coord", DispatchViaCreate)
 	before := len(s.List(ListFilter{}))
 
-	// Cap refusal.
-	s.unhandled = MaxUnhandledMessages
+	// Cap refusal: coord's mailbox is full.
+	s.unhandledBy = map[string]int{"coord": MaxUnhandledMessages}
 	_, _, _, err := s.FinishWithReport("sid-w1", string(TypeDone), Message{
 		From: "w1", To: "coord", Recipients: []string{"coord"}, Type: TypeDone,
 	})
@@ -462,7 +462,7 @@ func TestFinishWithReport_RefusalsLeaveDispatchOpen(t *testing.T) {
 	require.True(t, ok)
 	assert.Equal(t, d.ID, got.ID, "a refused report must not consume the dispatch")
 	assert.Len(t, s.List(ListFilter{}), before, "no report landed")
-	s.unhandled = 0
+	s.unhandledBy = nil
 
 	// Validation refusal — payload that is not a JSON object.
 	_, _, _, err = s.FinishWithReport("sid-w1", string(TypeDone), Message{

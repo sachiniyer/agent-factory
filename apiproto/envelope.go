@@ -105,8 +105,10 @@ const ErrorCodeProjectRebound = "project_rebound"
 // the code carries the class for a remote caller.
 const ErrorCodeMailRefusal = "mail_refusal"
 
-// ErrorCodeMailUnhandledCap says the mailbox's 10,000-unhandled cap refused
-// the store — the distinct exit-3 class api.md's error table fixes.
+// ErrorCodeMailUnhandledCap says a recipient's mailbox is full: it already
+// holds 10,000 messages that recipient has not handled, so the store refused
+// the message (#8833). The cap is per mailbox, not per project. It is the
+// distinct exit-3 class api.md's error table fixes.
 const ErrorCodeMailUnhandledCap = "mail_unhandled_cap"
 
 // Success wraps a payload as a successful Envelope (Error nil).

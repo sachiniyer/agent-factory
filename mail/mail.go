@@ -61,9 +61,10 @@ const (
 	MaxBodyBytes = 64 * 1024
 	// MaxPayloadBytes caps the machine-readable payload.
 	MaxPayloadBytes = 8 * 1024
-	// MaxUnhandledMessages caps the number of messages in one store that
-	// still have at least one recipient who has not handled them. A send
-	// past the cap is refused; old mail is never dropped to make room.
+	// MaxUnhandledMessages caps the number of messages one recipient's
+	// mailbox holds that the recipient has not handled (#8833). A send to a
+	// full mailbox is refused, and only that mailbox's mail: other mailboxes
+	// in the project keep working. Old mail is never dropped to make room.
 	MaxUnhandledMessages = 10000
 	// DefaultRetention is how long fully handled mail survives compaction.
 	// Unhandled mail is never dropped whatever its age (decided 2026-12-09,
@@ -79,11 +80,14 @@ var (
 	ErrPayloadTooLarge      = errors.New("mail payload exceeds the 8 KiB limit")
 	ErrPayloadNotObject     = errors.New("mail payload is not a JSON object")
 	ErrSubjectNotSingleLine = errors.New("mail subject must be a single line — put the detail in --body")
-	ErrUnhandledCap         = errors.New("mail store is at the 10,000 unhandled-message cap")
-	ErrUnknownType          = errors.New("unknown mail message type")
-	ErrNotFound             = errors.New("mail message not found")
-	ErrNotRecipient         = errors.New("address is not a recipient of this mail message")
-	ErrInvalidAddress       = errors.New("invalid mail address")
+	// ErrUnhandledCap keeps its released text: a released af on the gob socket
+	// maps exit code 3 by matching it. The wrapped sentence names the full
+	// mailbox (#8833).
+	ErrUnhandledCap   = errors.New("mail store is at the 10,000 unhandled-message cap")
+	ErrUnknownType    = errors.New("unknown mail message type")
+	ErrNotFound       = errors.New("mail message not found")
+	ErrNotRecipient   = errors.New("address is not a recipient of this mail message")
+	ErrInvalidAddress = errors.New("invalid mail address")
 	// ErrDurabilityUnconfirmed marks an event whose bytes landed in full but
 	// whose fsync/close failed — the record IS indexed (the store keeps index
 	// and file consistent on a landed line), so callers must not treat it as
