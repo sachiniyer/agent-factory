@@ -26,6 +26,29 @@ flags=(-v -race -count=1 -timeout 30m)
 tmp="${RUNNER_TEMP:-$(mktemp -d)}"
 daemon_pkg="$(go list ./daemon/)" || exit 1
 
+# Every package but daemon, for leg 1. Captured into a variable and checked,
+# never piped straight into mapfile: a pipe drops go list's exit status, and
+# an empty list would make `go test` run only the module root, so leg 1 could
+# go green without the other packages ever running (#8839 review).
+if ! all_pkgs="$(go list ./...)"; then
+  echo "::error::go list ./... failed, so shard $shard cannot know which packages to test."
+  exit 1
+fi
+if [ -z "$all_pkgs" ]; then
+  echo "::error::go list ./... printed no packages."
+  exit 1
+fi
+if ! grep -qxF "$daemon_pkg" <<< "$all_pkgs"; then
+  echo "::error::go list ./... does not list $daemon_pkg, so the split below would not cover what it claims to."
+  exit 1
+fi
+others_list="$(grep -vxF "$daemon_pkg" <<< "$all_pkgs")"
+if [ -z "$others_list" ]; then
+  echo "::error::go list ./... lists no package but $daemon_pkg."
+  exit 1
+fi
+mapfile -t others <<< "$others_list"
+
 # The same -race build the run below uses, so listing costs no extra compile.
 go test -race -list '.*' ./daemon/ > "$tmp/daemon-all.txt" || exit 1
 re="$(go run ./scripts/testshard -list "$tmp/daemon-all.txt" -shard "$shard")" || exit 1
@@ -35,7 +58,6 @@ go run ./scripts/testshard -list "$tmp/daemon-all.txt" -shard "$shard" \
 
 others_pid=""
 if [ "$shard" = 1 ]; then
-  mapfile -t others < <(go list ./... | grep -vxF "$daemon_pkg")
   go test "${flags[@]}" "${others[@]}" > "$tmp/others.log" 2>&1 &
   others_pid=$!
 fi
