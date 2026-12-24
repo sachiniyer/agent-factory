@@ -842,8 +842,9 @@ works, WebSockets included. A browser on the daemon's machine still prefers the 
 listener's `*.localhost` origin when `network.preview_listen_addr` is set, and falls back to the
 pool when it is not. External (non-loopback) web tabs and tabs of off-box sessions are not given
 a port. The daemon persists each tab's port (`editor-origin-ports.json` in the af home), so the origin, and the storage
-under it, survive daemon restarts; the port is taken back once the session is archived or
-gone, or the web tab is gone, and the pool is full. It binds the ports on **loopback only**; you expose them the way you
+under it, survive daemon restarts; the port is taken back once the pool no longer contains it, or —
+when the pool is full — once the session is archived or
+gone, or the web tab is gone. It binds the ports on **loopback only**; you expose them the way you
 expose the main UI, for example:
 
 ```sh
