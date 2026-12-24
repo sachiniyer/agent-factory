@@ -8,9 +8,10 @@ import (
 )
 
 // claudeDialogFooterStarts are how the footer of every Claude Code picker
-// begins, in any case: the key that confirms or toggles, then "to". Each
-// footer joins its hints with " · " (claudeDialogFooterJoin).
-var claudeDialogFooterStarts = []string{"enter to ", "space to ", "tab to ", "↑/↓ to "}
+// begins, in any case: the key that confirms, toggles or moves, then "to".
+// Each footer joins its hints with " · " (claudeDialogFooterJoin). /config
+// on 2.1.357 begins "↓ to navigate · ↑ to switch tabs" (#8808).
+var claudeDialogFooterStarts = []string{"enter to ", "space to ", "tab to ", "↑/↓ to ", "↓ to ", "↑ to "}
 
 // claudeDialogFooterJoin separates a picker footer's hints.
 const claudeDialogFooterJoin = " · "
@@ -20,6 +21,11 @@ const claudeDialogFooterJoin = " · "
 // disable highlighting"). A status row a composer paints, "? for shortcuts",
 // is none.
 var claudeDialogFooterHint = regexp.MustCompile(`^[^\s?]+ to [a-z]+( [a-z]+){0,2}$`)
+
+// claudeLiveMenuFooterHint is claudeDialogFooterHint for a working agent's
+// menu, which says what a key does in up to five words: /model on 2.1.357
+// has "s to use this session only" (#8808).
+var claudeLiveMenuFooterHint = regexp.MustCompile(`^[^\s?]+ to [a-z]+( [a-z]+){0,4}$`)
 
 // claudeComposerPromptGlyphs begin a composer's prompt row in each of its
 // modes: ❯ or > for a prompt, ! for bash and # for memory.
@@ -40,7 +46,8 @@ const claudeUnknownDialogMaxTitle = 80
 // It holds and never answers: it does not know the options. title is the
 // dialog's first row, for the refusal to name.
 //
-// A working agent never leaves this shape. Its composer is painted below its
+// A working agent leaves this shape only for its own menus, which
+// claudeLiveMenuOf reads. Its composer is painted below its
 // output, so a dialog it quotes has the composer under it, and the composer
 // itself is a prompt row under a frame rule with a status row, not a picker
 // footer, below. So the shape is refused when a frame rule sits straight above
@@ -49,6 +56,34 @@ const claudeUnknownDialogMaxTitle = 80
 // under it: a composer, drawn whole or its draft's opening rule and prompt
 // alone, over text that quotes options.
 func claudeUnknownDialogOf(screen visibleText) (title string, held bool) {
+	return claudePickerDialogOf(screen, false)
+}
+
+// claudeLiveMenuOf reports a picker a working Claude Code agent shows in place
+// of its input box (#8808): its multiple-choice question, a tool permission
+// prompt, /model, /config. It is claudeUnknownDialogOf's shape read three ways
+// wider, each measured on a real 2.1.357 capture:
+//
+//   - Only the rows below the menu's top edge count: the last frame rule, or
+//     row of ▔ (/model, /config), above the footer. Above it is the
+//     conversation, whose ❯ rows are the user's earlier prompts — "❯ /model"
+//     among them — not a draft above the options.
+//   - Blocks with no ❯ may sit between the options and the footer: /model's
+//     effort row.
+//   - A footer hint may run to five words (claudeLiveMenuFooterHint).
+//
+// The composer is what keeps it from misreading output: a working agent
+// draws its input box last whenever no menu is open, so output that quotes
+// options and a footer, a draft, and the idle composer all end the pane in
+// the composer's rule or status row, never in a picker footer.
+func claudeLiveMenuOf(screen visibleText) bool {
+	_, held := claudePickerDialogOf(screen, true)
+	return held
+}
+
+// claudePickerDialogOf is claudeUnknownDialogOf, and with live
+// claudeLiveMenuOf.
+func claudePickerDialogOf(screen visibleText, live bool) (title string, held bool) {
 	lines := screen.lines()
 	last := len(lines) - 1
 	for last >= 0 && strings.TrimSpace(lines[last]) == "" {
@@ -74,32 +109,74 @@ func claudeUnknownDialogOf(screen visibleText) (title string, held bool) {
 		}
 		labels = append(labels, row.label)
 	}
-	if !claudeDialogFooterText(strings.Join(labels, " ")) {
+	hint := claudeDialogFooterHint
+	if live {
+		hint = claudeLiveMenuFooterHint
+	}
+	if !claudePickerFooterText(strings.Join(labels, " "), hint, live) {
 		return "", false
+	}
+	// lo is the first row the dialog can own: the pane's top, or, for a live
+	// menu, the row under the last frame rule above the footer.
+	lo := 0
+	if live {
+		for i := footer - 1; i >= 0; i-- {
+			if claudeLiveMenuTopEdge(lines[i]) {
+				lo = i + 1
+				break
+			}
+		}
 	}
 	// Past blank rows, the option block: an unbroken run that holds the ❯.
+	// A live menu may have blocks with no ❯ between it and the footer.
 	end := footer - 1
-	for end >= 0 && strings.TrimSpace(lines[end]) == "" {
-		end--
-	}
-	if end < 0 || claudeTrustFrameRule(lines[end]) {
-		return "", false
-	}
-	start, cursor := end, false
-	for ; start >= 0; start-- {
-		if strings.TrimSpace(lines[start]) == "" || claudeTrustFrameRule(lines[start]) {
-			break
+	start, cursorRow := end, -1
+	for {
+		for end >= lo && strings.TrimSpace(lines[end]) == "" {
+			end--
 		}
-		cursor = cursor || claudeTrustRowOf(lines[start]).selected
-	}
-	if !cursor || (start >= 0 && claudeTrustFrameRule(lines[start])) {
-		return "", false
-	}
-	for i := 0; i <= start; i++ {
-		if claudeTrustRowOf(lines[i]).selected {
+		if end < lo || claudeTrustFrameRule(lines[end]) {
 			return "", false
 		}
-		if i > 0 && claudeTrustFrameRule(lines[i-1]) && claudeComposerPromptRow(lines[i]) {
+		cursor := false
+		for start = end; start >= lo; start-- {
+			if strings.TrimSpace(lines[start]) == "" || claudeTrustFrameRule(lines[start]) {
+				break
+			}
+			if claudeTrustRowOf(lines[start]).selected {
+				cursor, cursorRow = true, start
+			}
+		}
+		if cursor {
+			break
+		}
+		if !live {
+			return "", false
+		}
+		end = start
+	}
+	if !live && start >= 0 && claudeTrustFrameRule(lines[start]) {
+		return "", false
+	}
+	// A live menu replaces the input box, so it is painted under the
+	// conversation with a heading above its ❯ row: "Ask · …", "Select
+	// model", "Bash command", a question, /config's tabs. Options under a
+	// composer are quoted ones (#7399, #7453, #7454): a rule closing a
+	// composer is the menu's rule, a composer's prompt row is the first row
+	// under it (its closing rule overwritten), or the options start straight
+	// under it, as under a composer whose top is cut off.
+	if live && (claudeComposerClosedBy(lines, lo-1) || !claudeMenuHeadingBetween(lines, lo, cursorRow)) {
+		return "", false
+	}
+	for i := lo; i <= start; i++ {
+		// A ❯ row above the options is a draft over quoted ones while af
+		// launches the agent. Under a live menu's top edge it is the menu's
+		// own: /memory paints its auto-memory toggle with ❯ above the
+		// highlighted row. A draft there fails the heading rule above.
+		if !live && claudeTrustRowOf(lines[i]).selected {
+			return "", false
+		}
+		if i > lo && claudeTrustFrameRule(lines[i-1]) && claudeComposerPromptRow(lines[i]) {
 			return "", false
 		}
 	}
@@ -107,7 +184,7 @@ func claudeUnknownDialogOf(screen visibleText) (title string, held bool) {
 	// the top of the pane, down. start is the row above the option block.
 	block := start + 1
 	top := block
-	for top > 0 && !claudeTrustFrameRule(lines[top-1]) {
+	for top > lo && !claudeTrustFrameRule(lines[top-1]) {
 		top--
 	}
 	for i := top; i <= block; i++ {
@@ -122,23 +199,85 @@ func claudeUnknownDialogOf(screen visibleText) (title string, held bool) {
 	return title, true
 }
 
-// claudeDialogFooterText reports whether text, a footer's rows joined by
-// single spaces, reads as a picker footer: it begins with one of
-// claudeDialogFooterStarts and joins hints with " · ", in any case.
-func claudeDialogFooterText(text string) bool {
+// claudePickerFooterText reports whether text, a footer's rows joined by
+// single spaces, reads as a picker footer: it joins hints with " · ", each
+// matched by hint, in any case, and begins with one of
+// claudeDialogFooterStarts. A live menu's footer may begin anywhere if one of
+// its hints is "esc to …" (claudeLiveMenuEscHint): under about 60 columns
+// Claude Code drops a footer's first hint (/model: "s to use this session
+// only · enter to save · esc to cancel"), and /resume's begins "ctrl+a to".
+func claudePickerFooterText(text string, hint *regexp.Regexp, live bool) bool {
 	lower := strings.ToLower(strings.Join(strings.Fields(text), " "))
 	hints := strings.Split(lower, claudeDialogFooterJoin)
 	if len(hints) < 2 {
 		return false
 	}
-	for _, hint := range hints {
-		if !claudeDialogFooterHint.MatchString(hint) {
+	for _, h := range hints {
+		if !hint.MatchString(h) {
 			return false
 		}
 	}
 	for _, start := range claudeDialogFooterStarts {
 		if strings.HasPrefix(lower, start) {
 			return true
+		}
+	}
+	if live {
+		for _, h := range hints {
+			if strings.HasPrefix(h, claudeLiveMenuEscHint) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// claudeLiveMenuEscHint begins the hint every live menu captured has, in
+// some form: "esc to cancel", "esc to close", "esc to go back".
+const claudeLiveMenuEscHint = "esc to "
+
+// claudeLiveMenuTopEdge reports whether line is the top edge Claude Code
+// paints over a live menu: a frame rule, or, over /model and /config on
+// 2.1.357, a row of ▔.
+func claudeLiveMenuTopEdge(line string) bool {
+	if claudeTrustFrameRule(line) {
+		return true
+	}
+	line = strings.TrimSpace(line)
+	return line != "" && strings.Trim(line, "▔") == ""
+}
+
+// claudeComposerClosedBy reports whether the frame rule at row closes a
+// composer: past pad rows above it, a prompt row (claudeComposerPromptRow),
+// and past pad rows above that, the composer's opening rule. A pad row is
+// blank once a box's side edges are trimmed. A row before the pane is none.
+func claudeComposerClosedBy(lines []string, row int) bool {
+	pad := func(line string) bool {
+		return !claudeTrustFrameRule(line) &&
+			strings.TrimSpace(strings.Trim(strings.TrimSpace(line), claudeTrustBoxDrawing)) == ""
+	}
+	if row < 0 {
+		return false
+	}
+	i := row - 1
+	for i >= 0 && pad(lines[i]) {
+		i--
+	}
+	if i < 0 || !claudeComposerPromptRow(lines[i]) {
+		return false
+	}
+	for i--; i >= 0 && pad(lines[i]); i-- {
+	}
+	return i >= 0 && claudeTrustFrameRule(lines[i])
+}
+
+// claudeMenuHeadingBetween reports whether lines[from:to] begin, past blank
+// rows, with a row that is no composer prompt: the heading a live menu
+// paints above its ❯ row.
+func claudeMenuHeadingBetween(lines []string, from, to int) bool {
+	for i := from; i < to; i++ {
+		if strings.TrimSpace(lines[i]) != "" {
+			return !claudeComposerPromptRow(lines[i])
 		}
 	}
 	return false
