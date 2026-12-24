@@ -17,6 +17,9 @@
 /agent-factory
 /af
 /cs
+# scripts/testshard is only ever run with `go run` (scripts/ci-test-shard.sh);
+# a `go build ./scripts/testshard/` drops its binary here (#8839 review).
+/testshard
 *.exe
 *.dll
 *.so
