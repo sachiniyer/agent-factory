@@ -1,6 +1,7 @@
 package doctor
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -15,16 +16,20 @@ import (
 // unhandled-message cap past which a mailbox refuses mail (#8833, #8842).
 const mailboxWarnAt = mail.MaxUnhandledMessages * 80 / 100
 
-// mailboxRemedy is right for each kind of mailbox: a live session, a session
-// that is archived or gone (which only refuses its own mail until restored),
-// and "human", which is read outside any session.
-const mailboxRemedy = "the mailbox's owner clears it with `af mail check`: a session runs it from inside itself " +
-	"(restore it first if it is archived or gone), and the \"human\" mailbox from a terminal outside any session " +
-	"in that project; only the recipient can mark its mail handled, so `af doctor --fix` has nothing to do"
+// mailboxRemedy is right for each kind of mailbox left in the check: a live
+// session, an archived one (restored first), and "human", which is read
+// outside any session. `--limit` reads a full mailbox in batches; each batch
+// is marked handled as it is returned.
+const mailboxRemedy = "the mailbox's owner clears it with `af mail check` (add `--limit N` to read it in batches): " +
+	"a session runs it from inside itself (restore it first if it is archived), and the \"human\" mailbox from a " +
+	"terminal outside any session in that project; only the recipient can mark its mail handled, so " +
+	"`af doctor --fix` has nothing to do"
 
 // checkMailboxes warns about every mailbox at 80 % or more of
 // mail.MaxUnhandledMessages, naming the mailbox, its project and its count,
-// and what clears it (mailboxRemedy).
+// and what clears it (mailboxRemedy). A mailbox whose session was killed —
+// no session, live or archived, holds its title — is left out: sends to it
+// are refused already, and nothing could clear it. "human" always counts.
 // There is nothing for --fix to do: only the recipient may mark its mail
 // handled.
 //
@@ -66,11 +71,26 @@ func checkMailboxes(ctx *scanContext, report *Report) {
 			unreadable = append(unreadable, fmt.Sprintf("%s: %v", e.Name(), err))
 			continue
 		}
+		var titles map[string]bool // read once per project, and only if needed
+		var titlesErr error
 		for address, n := range counts {
 			boxes++
-			if n >= mailboxWarnAt {
-				near = append(near, mailbox{e.Name(), address, n})
+			if n < mailboxWarnAt {
+				continue
 			}
+			if address != "human" {
+				if titles == nil && titlesErr == nil {
+					titles, titlesErr = sessionTitles(e.Name())
+				}
+				// No session, live or archived, holds the title: it was
+				// killed, and sends to it are refused already, so a full
+				// mailbox harms nobody and nothing could clear it. An
+				// unreadable session list keeps the warning.
+				if titlesErr == nil && !titles[address] {
+					continue
+				}
+			}
+			near = append(near, mailbox{e.Name(), address, n})
 		}
 	}
 	sort.Slice(near, func(i, j int) bool {
@@ -113,6 +133,28 @@ func checkMailboxes(ctx *scanContext, report *Report) {
 	report.Warn(sectionAutomations, name, strings.Join(details, " · "),
 		mailboxRemedy,
 		true)
+}
+
+// sessionTitles returns the titles of every session the project has on disk,
+// live or archived — the sessions whose mailboxes can still be read — from
+// the same instances file the daemon resolves a mail recipient against. It
+// reads the file and writes nothing.
+func sessionTitles(repoID string) (map[string]bool, error) {
+	raw, err := config.LoadRepoInstances(repoID)
+	if err != nil {
+		return nil, err
+	}
+	var rows []struct {
+		Title string `json:"title"`
+	}
+	if err := json.Unmarshal(raw, &rows); err != nil {
+		return nil, fmt.Errorf("parse the session list of %s: %w", repoID, err)
+	}
+	titles := make(map[string]bool, len(rows))
+	for _, r := range rows {
+		titles[r.Title] = true
+	}
+	return titles, nil
 }
 
 // projectRootsByRepoID names projects by their root for the warning, best

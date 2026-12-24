@@ -2,11 +2,13 @@ package doctor
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
 
+	"github.com/sachiniyer/agent-factory/config"
 	"github.com/sachiniyer/agent-factory/mail"
 	"github.com/stretchr/testify/require"
 )
@@ -34,6 +36,19 @@ func writeMailbox(t *testing.T, home, repoID, recipient string, n int) {
 	require.NoError(t, f.Close())
 }
 
+// writeSessions records the project's sessions on disk, as the daemon's
+// instances file holds them (live and archived alike).
+func writeSessions(t *testing.T, repoID string, titles ...string) {
+	t.Helper()
+	rows := make([]map[string]string, 0, len(titles))
+	for _, title := range titles {
+		rows = append(rows, map[string]string{"title": title})
+	}
+	raw, err := json.Marshal(rows)
+	require.NoError(t, err)
+	require.NoError(t, config.SaveRepoInstances(repoID, raw))
+}
+
 func runMailboxCheck(t *testing.T, home string) CheckResult {
 	t.Helper()
 	report := &Report{}
@@ -57,6 +72,8 @@ func TestCheckMailboxesWarnsFromEightyPercent(t *testing.T) {
 	require.Equal(t, StatusPass, c.Status)
 	require.Equal(t, "no mail stored", c.Detail)
 
+	writeSessions(t, "repoa", "w1", "w2")
+	writeSessions(t, "repob", "coord")
 	writeMailbox(t, home, "repoa", "w1", mailboxWarnAt-1)
 	writeMailbox(t, home, "repoa", "w2", 3)
 	c = runMailboxCheck(t, home)
@@ -69,9 +86,9 @@ func TestCheckMailboxesWarnsFromEightyPercent(t *testing.T) {
 	require.True(t, c.Problem, "a mailbox about to refuse mail is actionable")
 	require.Equal(t, `mailbox "w1" in repoa holds 8000 unhandled message(s) of 10000 (nearly full)`, c.Detail)
 	require.Equal(t, mailboxRemedy, c.Remediation)
-	for _, want := range []string{"`af mail check`", "restore it first if it is archived or gone",
+	for _, want := range []string{"`af mail check`", "`--limit N`", "restore it first if it is archived",
 		`the "human" mailbox from a terminal outside any session in that project`, "`af doctor --fix` has nothing to do"} {
-		require.Contains(t, c.Remediation, want, "the remedy covers a live session, an archived or gone one, and human")
+		require.Contains(t, c.Remediation, want, "the remedy covers a live session, an archived one, and human")
 	}
 
 	writeMailbox(t, home, "repob", "coord", mail.MaxUnhandledMessages)
@@ -87,6 +104,7 @@ func TestCheckMailboxesWarnsFromEightyPercent(t *testing.T) {
 func TestCheckMailboxesUnreadableLogIsIncomplete(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("AGENT_FACTORY_HOME", home)
+	writeSessions(t, "repoa", "w1")
 	writeMailbox(t, home, "repoa", "w1", mailboxWarnAt)
 	bad := filepath.Join(home, "mail", "repob")
 	require.NoError(t, os.MkdirAll(bad, 0o700))
@@ -99,4 +117,32 @@ func TestCheckMailboxesUnreadableLogIsIncomplete(t *testing.T) {
 	require.Len(t, rows, 2)
 	require.Contains(t, rows[0].Detail, "could not read mail: repob: ")
 	require.Contains(t, rows[1].Detail, `mailbox "w1" in repoa holds 8000`)
+}
+
+// A mailbox no session holds any more — killed, not archived — is left out:
+// sends to it are refused already and nothing could clear it. "human" always
+// counts, having no session; and a session list that cannot be read keeps
+// the warning rather than dropping it.
+func TestCheckMailboxesLeavesOutAKilledSessionsMailbox(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("AGENT_FACTORY_HOME", home)
+	writeSessions(t, "repoa", "archived-one")
+	writeMailbox(t, home, "repoa", "killed", mailboxWarnAt)
+	writeMailbox(t, home, "repoa", "archived-one", mailboxWarnAt)
+	writeMailbox(t, home, "repoa", "human", mailboxWarnAt)
+
+	c := runMailboxCheck(t, home)
+	require.Equal(t, StatusWarn, c.Status)
+	require.Equal(t, `mailbox "archived-one" in repoa holds 8000 unhandled message(s) of 10000 (nearly full)`+
+		` · mailbox "human" in repoa holds 8000 unhandled message(s) of 10000 (nearly full)`, c.Detail,
+		"the killed session's mailbox is left out; the archived one and human stay")
+
+	writeMailbox(t, home, "repob", "w9", mailboxWarnAt)
+	path := filepath.Join(home, "instances", "repob", config.InstancesFileName)
+	require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o700))
+	require.NoError(t, os.WriteFile(path, []byte("{not json"), 0o600))
+	c = runMailboxCheck(t, home)
+	require.Contains(t, c.Detail, `mailbox "w9" in repob holds 8000`,
+		"an unreadable session list keeps the warning")
+	require.NotContains(t, c.Detail, `"killed"`)
 }

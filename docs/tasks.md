@@ -363,10 +363,11 @@ af tasks add --name "Nightly review" --cron "0 2 * * *" --target-session captain
   `errored: task mail not stored …`. A watch event refused this way stays in the durable
   replay queue rather than being dropped. `af doctor` warns under **Automations** once a
   mailbox reaches 8,000 unhandled messages (80 % of the cap), naming the mailbox, its
-  project and its count. The mailbox's owner clears it with `af mail check`: a session
-  from inside itself (restored first if it is archived or gone), the `human` mailbox from
-  a terminal outside any session in that project. `af doctor --fix` has nothing to do,
-  because only the recipient can mark its mail handled.
+  project and its count. The mailbox's owner clears it with `af mail check` (`--limit N`
+  reads it in batches): a session from inside itself (restored first if it is archived),
+  the `human` mailbox from a terminal outside any session in that project. A killed
+  session's mailbox is left out, since mail to it is refused already. `af doctor --fix`
+  has nothing to do, because only the recipient can mark its mail handled.
 - A watch burst stores one message per line, and one nudge covers the batch.
 - Only task mail wakes or flags a session. Ordinary `af mail send` traffic between agents
   behaves exactly as before.
