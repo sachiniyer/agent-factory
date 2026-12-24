@@ -120,7 +120,8 @@ type ApplyConfigResult struct {
 	// surface shows these so the user learns when a socket key did not apply.
 	Warnings []string
 	// FailedListenerKeys names the socket keys (network.listen_addr / network.preview_listen_addr)
-	// whose live rebind failed, so a save surface can word THAT key's notice as
+	// whose live rebind failed, and network.tab_origin_ports when no port of a
+	// newly saved pool can be bound, so a save surface can word THAT key's notice as
 	// deferred rather than falsely "applied". The auth/CORS keys never appear here —
 	// they are live-read and cannot fail to apply.
 	FailedListenerKeys []string
@@ -414,6 +415,20 @@ func (m *Manager) ApplyConfig() (ApplyConfigResult, error) {
 			// incomplete. Three outcomes, not two — applied, deferred to the next
 			// start, and attempted-but-not-in-effect, which is what these keys are.
 			result.Applied = withoutKeys(result.Applied, failed)
+		}
+	}
+	// The tab-origin pool applies live but binds lazily, one port per tab, so a
+	// port held by another process would otherwise be "applied" and fail only
+	// when a tab asks for it. Name such ports now; when none can be bound, the
+	// key is not in effect and is reported like a failed rebind.
+	if old.TabOriginPorts != newCfg.TabOriginPorts {
+		if warning, none := m.tabOriginPoolBindCheck(newCfg.TabOriginPorts); warning != "" {
+			result.Warnings = append(result.Warnings, warning)
+			if none {
+				const key = "network.tab_origin_ports"
+				result.FailedListenerKeys = append(result.FailedListenerKeys, key)
+				result.Applied = withoutKeys(result.Applied, []string{key})
+			}
 		}
 	}
 	// The tokenless-network exposure notice, surfaced at SAVE time so a user who

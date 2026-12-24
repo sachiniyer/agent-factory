@@ -372,7 +372,8 @@ anything is created.
   prompt it suggests after a turn, or a fresh session's `Try "…"` hint — counts as an
   empty composer; anything typed is a draft and holds the nudge. If any check fails,
   nothing is typed and a later poll looks again. A nudge held for 5 minutes is logged
-  with its reason, and logged again only if the reason changes. Mail already nudged is not nudged again — not after
+  with its reason, and logged again only if the reason changes, at most once every 10
+  minutes. Mail already nudged is not nudged again — not after
   a daemon restart either — and new mail can nudge again. An open `af ask` question does
   not hold the nudge: the agent keeps working while it waits, and the nudge neither
   answers nor clears the question.

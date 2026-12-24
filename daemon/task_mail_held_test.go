@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"context"
 	"strings"
 	"testing"
 	"time"
@@ -52,7 +53,9 @@ func TestMailPump_HeldReasonIsLoggedOnceThenOnChange(t *testing.T) {
 	assert.Equal(t, 1, strings.Count(info.String(), first), "logged once, never per poll:\n%s", info.String())
 	assert.Contains(t, info.String(), "because "+taskMailHeldComposer)
 
-	// The reason changes: one more line, naming the new reason.
+	// The reason changes: one more line, naming the new reason — once the
+	// relog interval since the first line has passed.
+	*clock += taskMailHeldRelogEvery
 	f.mgr.PauseStatusPollFor(f.repoA, f.me.Title, f.me.ID, "tui")
 	f.mgr.pumpTaskMail()
 	f.mgr.pumpTaskMail()
@@ -142,4 +145,86 @@ func TestMailPump_HoldsOfGoneSessionsArePruned(t *testing.T) {
 	defer f.mgr.mu.Unlock()
 	assert.NotContains(t, f.mgr.mailPumpHeld, gone)
 	assert.Contains(t, f.mgr.mailPumpHeld, daemonInstanceKey(f.repoA, f.me.Title), "a live hold stays")
+}
+
+// A flipping reason logs at most once per taskMailHeldRelogEvery (#8821
+// review, P3 2): a pane that alternates between busy and a draft must not
+// write a line per flip.
+func TestMailPump_FlippingReasonsAreRateLimited(t *testing.T) {
+	f := newMailFixture(t)
+	p := stubPump(t, f)
+	info := captureInfo(t)
+	clock := shiftableClock(t)
+	setTaskMailAttentionAfter(t, 24*time.Hour)
+	f.me.SetStatusForTest(session.Ready)
+	p.composerEmpty = false
+	f.taskMail(t, "me", "work")
+
+	f.mgr.pumpTaskMail()
+	*clock = taskMailHeldLogAfter
+	f.mgr.pumpTaskMail()
+	require.Equal(t, 1, strings.Count(info.String(), "held for"), info.String())
+
+	// Flip every minute for most of the interval: no further line.
+	busy := false
+	for i := 0; i < 9; i++ {
+		*clock += time.Minute
+		busy = !busy
+		if busy {
+			f.me.SetStatusForTest(session.Running)
+		} else {
+			f.me.SetStatusForTest(session.Ready)
+		}
+		f.mgr.pumpTaskMail()
+	}
+	assert.Zero(t, strings.Count(info.String(), "still held"), info.String())
+
+	// Past the interval, the reason now in force is logged once.
+	*clock += time.Minute
+	f.me.SetStatusForTest(session.Running)
+	f.mgr.pumpTaskMail()
+	f.mgr.pumpTaskMail()
+	assert.Equal(t, 1, strings.Count(info.String(), "still held"), info.String())
+	assert.Contains(t, info.String(), "now because "+taskMailHeldBusy)
+	assert.Empty(t, p.sends)
+}
+
+// Mail handled while its nudge is held — no pass is owed afterwards, so none
+// visits the session — still ends the hold (#8821 review, P3 1). A later hold
+// starts its own clock instead of reporting the old one's duration.
+func TestMailPump_HandledMailEndsTheHoldWhenNoPassIsOwed(t *testing.T) {
+	f := newMailFixture(t)
+	p := stubPump(t, f)
+	info := captureInfo(t)
+	clock := shiftableClock(t)
+	setTaskMailAttentionAfter(t, 24*time.Hour)
+	f.me.SetStatusForTest(session.Ready)
+	p.composerEmpty = false
+	f.taskMail(t, "me", "work")
+
+	f.mgr.pumpTaskMail()
+	*clock = taskMailHeldLogAfter
+	f.mgr.pumpTaskMail()
+	require.Equal(t, 1, strings.Count(info.String(), "held for"))
+
+	// The agent reads its mail on its own: nothing is owed any more.
+	var check CheckMailResponse
+	require.NoError(t, f.cs.checkMail(context.Background(), CheckMailRequest{SessionID: f.me.ID}, &check))
+	require.False(t, f.mgr.taskMailPumpOwed())
+	f.mgr.startMailPump()
+	assert.False(t, f.mgr.mailPumpBusy.Load(), "no pass ran")
+	assert.Empty(t, f.mgr.taskMailHeldReason(f.repoA, f.me))
+	assert.Equal(t, 1, strings.Count(info.String(), "was handled"), info.String())
+	f.mgr.startMailPump()
+	assert.Equal(t, 1, strings.Count(info.String(), "was handled"), "ended once")
+
+	// Hours later, new mail is held: its first line waits its own 5 minutes.
+	*clock += 3 * time.Hour
+	f.taskMail(t, "me", "more")
+	f.mgr.pumpTaskMail()
+	assert.Equal(t, 1, strings.Count(info.String(), "held for"), "no line yet: the new hold just started")
+	*clock += taskMailHeldLogAfter
+	f.mgr.pumpTaskMail()
+	assert.Equal(t, 2, strings.Count(info.String(), "held for"))
+	assert.Contains(t, info.String(), "held for 5m0s,")
 }

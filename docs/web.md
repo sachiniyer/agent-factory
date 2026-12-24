@@ -842,13 +842,19 @@ works, WebSockets included. A browser on the daemon's machine still prefers the 
 listener's `*.localhost` origin when `network.preview_listen_addr` is set, and falls back to the
 pool when it is not. External (non-loopback) web tabs and tabs of off-box sessions are not given
 a port. The daemon persists each tab's port (`editor-origin-ports.json` in the af home), so the origin, and the storage
-under it, survive daemon restarts; the port is taken back once the session is archived or
-gone and the pool is full. It binds the ports on **loopback only**; you expose them the way you
+under it, survive daemon restarts; the port is taken back once the pool no longer contains it, or —
+when the pool is full — once the session is archived or
+gone, or the web tab is gone. It binds the ports on **loopback only**; you expose them the way you
 expose the main UI, for example:
 
 ```sh
 for p in $(seq 9100 9119); do tailscale serve --bg --https=$p 127.0.0.1:$p; done
 ```
+
+Setting, changing or widening the pool needs no daemon restart, even the first time on a
+running daemon: reload a tab, or open a new one, and it is given its port. The save names any
+port of the new pool that another process already holds. Ports bound for an earlier pool stay
+bound until the daemon restarts.
 
 **The credential is a per-tab key, not network reachability.** An editor is a shell in the
 worktree, so a port anyone on the tailnet can open would be a side door around the operator
@@ -856,8 +862,10 @@ token. The web UI asks `POST /v1/editor-origin?session=<id>` (behind the operato
 single-use bootstrap URL on the editor's origin; opening it sets an `HttpOnly`,
 `SameSite=Strict` cookie (`Secure` behind an HTTPS front door) and redirects, so the key does not
 stay in a URL. A port serves only its own session's editor and accepts only that session's
-cookie: another session's key, a replayed bootstrap URL, or the key of an archived or killed
-session is refused. Keys are in memory, so a daemon restart means the next editor open
+cookie: another session's key, or the key of an archived or killed session, is refused. A
+bootstrap URL opened a second time is refused unless the browser already holds that session's
+valid key for the port, as a frame reloaded from the URL it was first given does; then it enters
+just as the first use did, so without the key the URL is worth nothing. Keys are in memory, so a daemon restart means the next editor open
 bootstraps again. The path `/_af/editor-bootstrap` is reserved on these ports.
 
 **A reassigned port never shows a previous session's storage.** Browser storage belongs to the
@@ -945,8 +953,9 @@ there: `af config set network.cors_allowed_origins https://dash.example.com`. Th
 `/v1/webtab/` answers keep their own rules.
 
 Unset (the default), nothing is bound and a remote viewer keeps the same-origin mirror. If the
-pool is full (every port belongs to a live tab) the editor stays on the same-origin mirror and the daemon's error names
-`network.tab_origin_ports`. Both apply to a local session only: an off-box session's editor
+pool is full (every port belongs to a live tab) the tab, editor or web tab, stays on the
+same-origin mirror: the API answers `port_pool_full` naming `network.tab_origin_ports`, and the
+pane's notice says why. Both apply to a local session only: an off-box session's editor
 is never served on the web UI's address, so without a port of its own its pane says which
 setting to turn on. See [`network.tab_origin_ports`](configuration.md).
 
