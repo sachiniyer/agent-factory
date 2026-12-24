@@ -55,14 +55,17 @@ func (t Task) DeliversMail() bool {
 	return t.DeliveryMode() == DeliverMail
 }
 
-// MailNudgeProven reports whether the mail pump can wake a session running
-// agent: its wake line is typed only into a composer af can prove empty
-// (tmux.ComposerDraftPresent), and that proof holds on captured idle panes of
-// these agents only (TestMailNudgeProvenMatchesTheComposerProof). Gemini's
-// empty composer reads as a draft, and aider, amp, opencode and devin have no
-// captured composer, so mail to them would never be nudged.
+// MailNudgeProven reports whether the mail default may choose mail for a
+// session running agent: the pump must provably reach it in every state it
+// idles in — fresh, after a turn, holding typed text — in every theme
+// (#8685 item 2, point 1). Claude is proven on real captures in dark, light,
+// light-daltonized, light-ansi and NO_COLOR (session/tmux testdata,
+// TestMailNudgeProvenMatchesTheComposerProof). Codex has only a dark idle
+// capture so far, so it stays typed by default; an explicit `mail` still
+// reaches it. Gemini's empty composer reads as a draft, and aider, amp,
+// opencode and devin have no captured composer.
 func MailNudgeProven(agent string) bool {
-	return agent == tmux.ProgramClaude || agent == tmux.ProgramCodex
+	return agent == tmux.ProgramClaude
 }
 
 // ResolveDelivery is the mode a run uses. An explicit choice always wins. With
@@ -87,7 +90,7 @@ func ResolveDelivery(stored, target, agent string, promptBytes int) string {
 // and web pickers, the agent skill text and docs/tasks.md.
 // TestDeliverDefaultSummaryIsSharedByEverySurface pins the copies that cannot
 // import it.
-const DeliverDefaultSummary = "mailed when the target is an existing claude or codex session af can wake, otherwise typed into it (a missing target is created with the prompt)"
+const DeliverDefaultSummary = "mailed when the target is an existing claude session on this machine, otherwise typed into it (a missing target is created with the prompt)"
 
 // DeliverHint describes a mode's consequence beside UI pickers.
 func DeliverHint(value string) string {

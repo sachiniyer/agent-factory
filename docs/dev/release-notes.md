@@ -13,18 +13,29 @@ consult the relevant notes below when preparing the announcement.
 - A task with a `target_session` used to type its prompt into that session's
   composer and press Enter on every run. A task that has not chosen a
   `deliver` mode is now stored as af mail from `task:<id>` when the target is
-  an existing claude or codex session af can wake. Once the agent is idle with
-  an empty composer, af types one line telling it to run `af mail check`. This
-  applies to existing tasks too.
-- Every other target keeps having the prompt typed into it, as before. That
-  covers gemini, aider, amp, opencode and devin, whose composers af cannot
-  prove empty (judged by the command `program_overrides` really launches),
-  custom programs, sessions on another machine without a live af callback
-  (docker, `launch_cmd` hooks, a refused or lapsed callback), titles that
-  cannot own a mailbox, and prompts over af mail's 64 KiB limit. A missing
-  target is still created with the prompt. Tasks without a target are
+  an existing claude session on this machine. Once the agent is idle, af types
+  one line telling it to run `af mail check`. This applies to existing tasks
+  too.
+- Every other target keeps having the prompt typed into it, as before:
+  - codex, for now, until af has proven it can wake codex in every theme;
+  - gemini, aider, amp, opencode and devin, judged by the command
+    `program_overrides` really launches, and custom programs;
+  - sessions on another machine, since the wake reads the pane cursor;
+  - titles that cannot own a mailbox, and prompts over af mail's 64 KiB limit.
+
+  A missing target is still created with the prompt. Tasks without a target are
   unchanged. The full table is in
   [Delivering as mail](../tasks.md#delivering-as-mail).
+- **The wake works in every Claude theme.** Claude's light themes and
+  `NO_COLOR` draw its input hint and its post-turn suggestion like ordinary
+  text. For default mail af also reads the pane cursor, which Claude parks at
+  the start of the input under that text, and nudges there.
+- **A draft left in the box now holds the run.** A typed task used to clear
+  the target's input before typing, erasing a half-written message. Default
+  mail waits for the draft instead, raises needs-you after 30 minutes naming
+  it, and is nudged once the draft is sent or cleared. A draft left overnight
+  therefore holds a nightly task until morning. Use `--deliver prompt` for a
+  task that must run regardless.
 - **The way back is `--deliver prompt`:** a task that should keep typing needs
   `af tasks update <id> --deliver prompt`. An explicit `prompt` is now stored
   as `prompt` rather than as no choice, and `af` refuses to send it to a daemon

@@ -31,6 +31,7 @@ import (
 
 	"github.com/sachiniyer/agent-factory/mail"
 	"github.com/sachiniyer/agent-factory/session"
+	"github.com/sachiniyer/agent-factory/session/tmux"
 	"github.com/sachiniyer/agent-factory/task"
 )
 
@@ -182,7 +183,7 @@ func TestResolveTaskDelivery_PerTarget(t *testing.T) {
 		want   string
 	}{
 		{"existing claude target", req("me", "", "", "p"), true, task.DeliverMail},
-		{"existing codex target", req("on-codex", "", "", "p"), true, task.DeliverMail},
+		{"existing codex target: not yet proven in every theme", req("on-codex", "", "", "p"), true, task.DeliverPrompt},
 		{"existing gemini target", req("on-gemini", "", "", "p"), true, task.DeliverPrompt},
 		{"existing aider target", req("on-aider", "", "", "p"), true, task.DeliverPrompt},
 		{"existing amp target", req("on-amp", "", "", "p"), true, task.DeliverPrompt},
@@ -249,7 +250,9 @@ func TestDeliverTaskPromptRun_WatchMailRefusalRecordsErrored(t *testing.T) {
 // the guarded send. The send stub runs the real guard — exactly what
 // sendPromptGuarded does under the op lock — and records what would be typed.
 type pumpStub struct {
+	// composerEmpty false reads as a draft; reading, when set, wins.
 	composerEmpty bool
+	reading       *tmux.ComposerReading
 	sends         []SendPromptRequest
 	status        session.PromptDeliveryStatus
 	err           error
@@ -258,8 +261,16 @@ type pumpStub struct {
 func stubPump(t *testing.T, f *mailFixture) *pumpStub {
 	t.Helper()
 	p := &pumpStub{composerEmpty: true, status: session.PromptDelivered}
-	origComposer, origSend := mailPumpComposerEmpty, mailPumpSend
-	mailPumpComposerEmpty = func(*session.Instance) bool { return p.composerEmpty }
+	origComposer, origSend := mailPumpComposerRead, mailPumpSend
+	mailPumpComposerRead = func(*session.Instance) tmux.ComposerReading {
+		switch {
+		case p.reading != nil:
+			return *p.reading
+		case p.composerEmpty:
+			return tmux.ComposerEmpty
+		}
+		return tmux.ComposerDraft
+	}
 	mailPumpSend = func(m *Manager, req SendPromptRequest, guard func(*session.Instance, string) error) (session.PromptDeliveryStatus, error) {
 		m.mu.Lock()
 		inst := m.instances[daemonInstanceKey(req.RepoID, req.Title)]
@@ -270,7 +281,7 @@ func stubPump(t *testing.T, f *mailFixture) *pumpStub {
 		p.sends = append(p.sends, req)
 		return p.status, p.err
 	}
-	t.Cleanup(func() { mailPumpComposerEmpty, mailPumpSend = origComposer, origSend })
+	t.Cleanup(func() { mailPumpComposerRead, mailPumpSend = origComposer, origSend })
 	return p
 }
 
@@ -370,7 +381,13 @@ func TestMailPump_GuardRechecksUnderTheLock(t *testing.T) {
 	m := f.taskMail(t, "me", "work")
 	// The pre-check passes; the composer fills before the guarded send.
 	calls := 0
-	mailPumpComposerEmpty = func(*session.Instance) bool { calls++; return calls == 1 }
+	mailPumpComposerRead = func(*session.Instance) tmux.ComposerReading {
+		calls++
+		if calls == 1 {
+			return tmux.ComposerEmpty
+		}
+		return tmux.ComposerDraft
+	}
 
 	f.mgr.pumpTaskMail()
 	assert.Empty(t, p.sends)
@@ -646,7 +663,7 @@ func TestMailPump_PausedTargetIsWokenOncePerBatch(t *testing.T) {
 	f := newMailFixture(t)
 	p := stubPump(t, f)
 	previews := 0
-	mailPumpComposerEmpty = func(*session.Instance) bool { previews++; return true }
+	mailPumpComposerRead = func(*session.Instance) tmux.ComposerReading { previews++; return tmux.ComposerEmpty }
 	wakes := 0
 	origWake := mailPumpWake
 	mailPumpWake = func(*Manager, string, *session.Instance) { wakes++ } // the resume never lands

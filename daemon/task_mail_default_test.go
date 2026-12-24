@@ -62,23 +62,21 @@ func TestTaskMailUnreadable_OffBoxNeedsALiveRecordedCallback(t *testing.T) {
 			why := f.mgr.taskMailUnreadable(f.me)
 			assert.Equal(t, tc.readable, why == "", why)
 
-			want := task.DeliverPrompt
-			if tc.readable {
-				want = task.DeliverMail
-			}
-			// No stored choice: mailReq's explicit mail would win over any
-			// target fact (that case is TestExplicitTaskMailToAnUnreadableTargetIsRefused).
+			// No stored choice: an off-box target is typed into whatever its
+			// callback, because the default's wake reads a cursor no remote
+			// preview reports (#8685 item 2, point 4). An explicit mail still
+			// needs the callback (TestExplicitTaskMailToAnUnreadableTargetIsRefused).
 			def := f.mailReq("me", "p")
 			def.Deliver = ""
-			assert.Equal(t, want, f.mgr.resolveTaskDelivery(f.repoA, def, true))
+			assert.Equal(t, task.DeliverPrompt, f.mgr.resolveTaskDelivery(f.repoA, def, true))
 		})
 	}
 }
 
 // TestResolveTaskDelivery_OverrideDecidesTheAgent: the agent is the one the
 // launch command really starts. An override that turns claude into gemini is
-// typed into; an override that keeps codex codex is still mailed. A missing
-// target is created with the prompt whatever it would run.
+// typed into. Codex is typed by default for now (task.MailNudgeProven), and a
+// missing target is created with the prompt whatever it would run.
 func TestResolveTaskDelivery_OverrideDecidesTheAgent(t *testing.T) {
 	useRealDeliveryDefault(t)
 	f := newMailFixture(t) // "me" runs claude
@@ -95,7 +93,7 @@ func TestResolveTaskDelivery_OverrideDecidesTheAgent(t *testing.T) {
 	assert.Equal(t, task.DeliverPrompt, f.mgr.resolveTaskDelivery(f.repoA, req("me", ""), true),
 		"a claude session whose relaunch would start gemini is not mailed")
 	assert.Equal(t, task.DeliverPrompt, f.mgr.resolveTaskDelivery(f.repoA, req("new-lane", "claude"), false))
-	assert.Equal(t, task.DeliverMail, f.mgr.resolveTaskDelivery(f.repoA, req("on-codex", ""), true))
+	assert.Equal(t, task.DeliverPrompt, f.mgr.resolveTaskDelivery(f.repoA, req("on-codex", ""), true))
 	assert.Equal(t, task.DeliverPrompt, f.mgr.resolveTaskDelivery(f.repoA, req("new-lane", "codex"), false))
 }
 
@@ -164,7 +162,7 @@ func TestResolveTaskDelivery_StoredProgramWithFlags(t *testing.T) {
 	}
 	assert.Equal(t, "claude", launchAgent(f.repoPath, "claude --resume 0b1c2d --model opus"))
 	assert.Equal(t, task.DeliverMail, f.mgr.resolveTaskDelivery(f.repoA, req("resumed-claude"), true))
-	assert.Equal(t, task.DeliverMail, f.mgr.resolveTaskDelivery(f.repoA, req("resumed-codex"), true))
+	assert.Equal(t, task.DeliverPrompt, f.mgr.resolveTaskDelivery(f.repoA, req("resumed-codex"), true), "codex is typed by default for now")
 	assert.Equal(t, task.DeliverPrompt, f.mgr.resolveTaskDelivery(f.repoA, req("flagged-gemini"), true))
 
 	cfg := config.DefaultConfig()

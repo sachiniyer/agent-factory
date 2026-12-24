@@ -9,6 +9,7 @@ package daemon
 // line once it is idle with a provably empty composer.
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -50,7 +51,9 @@ func (m *Manager) resolveTaskDelivery(repoID string, req DeliverPromptRequest, e
 	m.mu.Lock()
 	inst := m.instances[daemonInstanceKey(repoID, req.Title)]
 	m.mu.Unlock()
-	if inst == nil || m.taskMailUnreadable(inst) != "" {
+	// Only a session on this machine: the pump's default rule reads the pane
+	// cursor, which no remote preview reports (#8685 item 2, point 4).
+	if inst == nil || inst.Capabilities().Workspace == session.WorkspaceRemote {
 		return task.DeliverPrompt
 	}
 	// The running agent, and the one a relaunch would start: both must agree,
@@ -114,6 +117,16 @@ func (m *Manager) taskMailUnreadable(inst *session.Instance) string {
 // target that cannot read it.
 func taskMailUnreadableError(title, why string) error {
 	return notAttempted(fmt.Errorf("%s: target session %q cannot read af mail: %s; use --deliver prompt for this task", taskMailRefusedLead, title, why))
+}
+
+// defaultTaskMailPayload stamps mail the default stored, so the pump applies
+// the default's composer rule to it (isDefaultTaskMail); an explicit `mail`
+// carries none.
+func defaultTaskMailPayload(req DeliverPromptRequest) json.RawMessage {
+	if req.deliverDefaulted {
+		return taskMailDefaultPayload
+	}
+	return nil
 }
 
 // resolveDefaultDelivery is task.ResolveDelivery, a var so the daemon's older
@@ -230,6 +243,7 @@ func (m *Manager) storeTaskMail(repoID string, req DeliverPromptRequest) error {
 		Type:       mail.TypeMessage,
 		Subject:    req.MailSubject,
 		Body:       req.Prompt,
+		Payload:    defaultTaskMailPayload(req),
 	})
 	if err != nil && !errors.Is(err, mail.ErrDurabilityUnconfirmed) {
 		return notAttempted(fmt.Errorf("%s for target session %q: %w", taskMailRefusedLead, req.Title, err))

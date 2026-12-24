@@ -353,6 +353,7 @@ func (m *Manager) deliverPromptWithOutcome(req DeliverPromptRequest) (string, se
 		return "", session.PromptCouldNotConfirm, false, session.InstanceData{}, notAttempted(fmt.Errorf("target session %q is being deleted; %s", req.Title, notDeliveredMarker))
 	}
 	if req.TaskOrigin && req.TaskID != "" {
+		req.deliverDefaulted = task.CanonicalDeliver(req.Deliver) == ""
 		req.Deliver = m.resolveTaskDelivery(repo.ID, req, exists)
 	}
 	if req.Deliver == task.DeliverMail {

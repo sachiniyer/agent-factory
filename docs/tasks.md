@@ -18,7 +18,7 @@ Tasks are hosted by the agent-factory daemon, which starts automatically wheneve
 
 When `target_session` is set, the session title is looked up in the task's own repo (a same-titled session in an unrelated repo can never receive the prompt). If no session with that title exists at fire time, it is **auto-created** with the task's `project_path`/`program` and the rendered prompt as its initial prompt — same behavior as `af sessions send-prompt --create`.
 
-A targeted task also has a **how**: stored as af mail for the session to read (`deliver: mail`) or typed into the session's composer (`deliver: prompt`). With neither set — the default, and every task written before the field existed — a run is mailed when the target is an existing claude or codex session af can wake, otherwise typed into it (a missing target is created with the prompt) — see [Delivering as mail](#delivering-as-mail). `deliver: prompt` is the way back to typing every run.
+A targeted task also has a **how**: stored as af mail for the session to read (`deliver: mail`) or typed into the session's composer (`deliver: prompt`). With neither set — the default, and every task written before the field existed — a run is mailed when the target is an existing claude session on this machine, otherwise typed into it (a missing target is created with the prompt) — see [Delivering as mail](#delivering-as-mail). `deliver: prompt` is the way back to typing every run.
 
 ## Worked examples
 
@@ -148,7 +148,7 @@ The Tasks pane saves when you close it. Until then a toggled (`x`) or edited tas
 | `watch_cmd` | Event trigger — long-running command; each stdout line fires the task (exactly one of `cron_expr` / `watch_cmd`) |
 | `target_session` | Deliver into this session by title (auto-created if missing). Empty = create a new session per fire |
 | `max_concurrent_runs` | Cap on how many sessions this watch task may have in flight at once. `0` (the default) = unlimited. Excess events are queued in order and delivered as sessions finish, rather than spawning more runs (subject to the durable queue's retention limits). Watch tasks with an empty `target_session` only (see [Limiting concurrent sessions](#limiting-concurrent-sessions)) |
-| `deliver` | How a run reaches `target_session`: `mail` stores the rendered prompt as af mail from `task:<id>`, `prompt` types it into the session. Absent (the default) decides per run: mailed when the target is an existing claude or codex session af can wake, otherwise typed into it (a missing target is created with the prompt) (see [Delivering as mail](#delivering-as-mail)). An explicit `mail` requires a `target_session` that can receive mail (not `human`), and its prompt must fit af mail's 64 KiB body limit |
+| `deliver` | How a run reaches `target_session`: `mail` stores the rendered prompt as af mail from `task:<id>`, `prompt` types it into the session. Absent (the default) decides per run: mailed when the target is an existing claude session on this machine, otherwise typed into it (a missing target is created with the prompt) (see [Delivering as mail](#delivering-as-mail)). An explicit `mail` requires a `target_session` that can receive mail (not `human`), and its prompt must fit af mail's 64 KiB body limit |
 | `on_complete` | What happens to a session this task spawned once its run finishes: `keep` (the default — leave it in place), `archive`, or `kill`. Rejected on a `target_session` task, whose session exists to be reused (see [What happens to a run's session](#what-happens-to-a-runs-session)) |
 | `host` | Listed host (from your global [`hosts`](configuration.md) list) to place the sessions this task creates on, over ssh; empty uses the repo's backend, then local. Task sessions never follow your [`default_backend`](configuration.md) setting, so setting it does not move a task that already exists. A name not in the list is refused on add or update, and `--host ""` on `update` clears it |
 | `project_path` | Repo the task operates on; also the watch script's working directory |
@@ -330,8 +330,9 @@ that agent, and a session whose running agent and relaunch command disagree is t
 
 | Target | What the run does |
 |---|---|
-| A session on this machine running claude or codex | Mailed, then woken as below |
-| A session on another machine (ssh, sandbox, hook, docker) running claude or codex | Mailed only while it holds a live af callback af recorded for it, so its agent can run `af mail check`. Otherwise — docker and `launch_cmd` hook sessions, which get no callback, and a sandbox whose callback was refused or has lapsed — typed into |
+| A session on this machine running claude | Mailed, then woken as below |
+| A session on another machine (ssh, sandbox, hook, docker) | Typed into, as before: the wake reads the pane's cursor, which af cannot read off this machine. An explicit `mail` still reaches one that holds a live af callback |
+| A session running codex | Typed into, as before, for now: af has not yet proven it can wake codex in every theme and state. An explicit `mail` still reaches it |
 | A session running gemini, aider, amp, opencode or devin | Typed into, as before. af cannot prove these composers empty (gemini's empty composer reads as a draft; the others have no captured composer), so the wake line could never be typed and the mail would wait for the 30-minute flag |
 | A session running any other program (a custom command) | Typed into |
 | A missing target | Auto-created with the prompt, as before. A freshly started agent's composer shows a hint af cannot prove empty in every theme (Claude's light themes and `NO_COLOR` draw it undimmed), so a session created without its prompt could wait forever for the nudge. Later runs to the session it created follow the rows above |
@@ -375,6 +376,28 @@ anything is created.
   a daemon restart either — and new mail can nudge again. An open `af ask` question does
   not hold the nudge: the agent keeps working while it waits, and the nudge neither
   answers nor clears the question.
+- **Mail from the default also reaches undimmed ghost text.** Claude's light themes and
+  `NO_COLOR` draw the `Try "…"` hint and the post-turn suggestion like ordinary text, so
+  for mail the default stored, the daemon also reads the pane cursor, from the same
+  capture as the text and again just before it types. Claude parks the cursor at the
+  start of the input under ghost text, and typing leaves it at the end of what was typed:
+  - text with the cursor **at the start of the input** is nudged. If it was a draft whose
+    cursor a person moved back to the start, the nudge line lands in front of it, as a
+    typed task's prompt does today;
+  - text with the cursor **anywhere past the start** is a person's draft, and the mail
+    waits for it;
+  - a pane where af finds no input row, or a cursor outside it, holds the mail with its own
+    reason in the log and the needs-you flag ("af cannot read its input box"), never
+    "holds text".
+
+  Mail from an explicit `mail` keeps the stricter rule: only a provably empty composer is
+  nudged.
+- **A draft left in the box holds the run.** A typed task used to clear whatever was in
+  the target's input and type its prompt, so a half-written message was erased. Mail from
+  the default waits for it instead: the run is stored, needs-you is raised after 30
+  minutes naming the draft, and the nudge goes once the draft is sent or cleared — so a
+  draft left overnight holds a nightly task until morning. For a task that must run
+  regardless, use `--deliver prompt`.
 - **Unread mail raises needs-you.** If task mail is still unread 30 minutes after its
   nudge — or 30 minutes after it arrived, when no nudge was possible — the session is
   flagged as needing you, once per batch. When the nudge never went out, the flag says

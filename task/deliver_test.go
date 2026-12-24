@@ -2,6 +2,7 @@ package task
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -41,7 +42,7 @@ func TestResolveDelivery(t *testing.T) {
 		want                        string
 	}{
 		{name: "no choice, claude target", target: "lane", agent: "claude", want: DeliverMail},
-		{name: "no choice, codex target", target: "lane", agent: "codex", want: DeliverMail},
+		{name: "no choice, codex target: not yet proven in every theme", target: "lane", agent: "codex", want: DeliverPrompt},
 		{name: "no choice, no target", agent: "claude", want: DeliverPrompt},
 		{name: "no choice, whitespace target", target: "  ", agent: "claude", want: DeliverPrompt},
 		{name: "no choice, target is human", target: "human", agent: "claude", want: DeliverPrompt},
@@ -64,26 +65,61 @@ func TestResolveDelivery(t *testing.T) {
 }
 
 // TestMailNudgeProvenMatchesTheComposerProof holds MailNudgeProven to the
-// proof the pump's wake actually runs, on captured idle panes: an agent is in
-// the set only if its empty composer is provably empty, and every agent af
-// supports is classified here, so a new one has to be decided, not defaulted.
+// pump's real rule on real captures (#8685 item 2, point 1). An agent is in
+// the default only when, in every theme captured, each idle state nobody
+// typed into (a fresh hint, a post-turn suggestion) reads as one the pump
+// nudges on (empty, or text with the cursor at the input start), and a typed
+// draft reads as a draft it holds. Every agent af supports is classified
+// here, so a new one has to be decided, not defaulted.
 func TestMailNudgeProvenMatchesTheComposerProof(t *testing.T) {
-	idle := map[string]string{ // agent -> a captured idle, empty composer
-		tmux.ProgramClaude: "claude_2_1_328_idle_composer_80x24.ansi",
-		tmux.ProgramCodex:  "codex_0_174_0_composer.ansi",
-		tmux.ProgramGemini: "gemini_0_51_0_trusted_folder_composer.ansi",
-		// No captured composer, so nothing proves af can wake them:
-		tmux.ProgramAider: "", tmux.ProgramAmp: "", tmux.ProgramOpencode: "", tmux.ProgramDevin: "",
+	type capture struct {
+		file  string // session/tmux/testdata, without .ansi; a .cursor sidecar if captured
+		ghost bool   // nobody typed: the pump must reach it
+	}
+	claude := []capture{
+		{"claude_2_1_328_idle_composer_80x24", true},
+		{"claude_2_1_358_fresh_try_hint_120_columns", true},
+		{"claude_2_1_358_prompt_suggestion_one_shell_120_columns", true},
+		{"claude_2_1_358_typed_draft_one_shell_120_columns", false},
+	}
+	for _, theme := range []string{"light", "light_daltonized", "light_ansi", "dark_no_color"} {
+		claude = append(claude,
+			capture{"claude_2_1_358_" + theme + "_fresh_try_hint_120x40", true},
+			capture{"claude_2_1_358_" + theme + "_prompt_suggestion_120x40", true},
+			capture{"claude_2_1_358_" + theme + "_typed_draft_120x40", false},
+		)
+	}
+	proof := map[string][]capture{
+		tmux.ProgramClaude: claude,
+		// Only a dark idle capture: no theme, post-turn or typed matrix yet
+		// (codex 0.177.1 needs a sign-in the capturing sandbox lacked).
+		tmux.ProgramCodex: nil,
+		// Its empty composer reads as a draft (gemini_0_51_0_trusted_folder_composer).
+		tmux.ProgramGemini: nil,
+		// No captured composer.
+		tmux.ProgramAider: nil, tmux.ProgramAmp: nil, tmux.ProgramOpencode: nil, tmux.ProgramDevin: nil,
 	}
 	for _, agent := range tmux.SupportedPrograms {
-		fixture, classified := idle[agent]
+		caps, classified := proof[agent]
 		require.True(t, classified, "agent %q is not classified for the mail default", agent)
-		proven := false
-		if fixture != "" {
-			raw, err := os.ReadFile(filepath.Join("..", "session", "tmux", "testdata", fixture))
+		proven := len(caps) > 0
+		for _, c := range caps {
+			base := filepath.Join("..", "session", "tmux", "testdata", c.file)
+			raw, err := os.ReadFile(base + ".ansi")
 			require.NoError(t, err)
-			draft, provable := tmux.ComposerDraftPresent(string(raw))
-			proven = !draft && provable
+			col, row, hasCursor := 0, 0, false
+			if cur, err := os.ReadFile(base + ".cursor"); err == nil {
+				_, err := fmt.Sscanf(strings.TrimSpace(string(cur)), "%d,%d", &col, &row)
+				require.NoError(t, err)
+				hasCursor = true
+			}
+			reading := tmux.ReadComposer(string(raw), col, row, hasCursor)
+			ok := reading == tmux.ComposerDraft
+			if c.ghost {
+				ok = reading == tmux.ComposerEmpty || reading == tmux.ComposerAtInputStart
+			}
+			assert.True(t, ok, "%s: reading %v", c.file, reading)
+			proven = proven && ok
 		}
 		assert.Equal(t, proven, MailNudgeProven(agent), "agent %q: the mail default must follow the composer proof", agent)
 	}

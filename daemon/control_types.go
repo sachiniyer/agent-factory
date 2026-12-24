@@ -440,6 +440,10 @@ type DeliverPromptRequest struct {
 	// send-prompt to forge task mail.
 	Deliver     string `json:"-"`
 	MailSubject string `json:"-"`
+	// deliverDefaulted records, inside the daemon, that Deliver was resolved
+	// from no stored choice (#8685 item 2): mail stored that way carries the
+	// default's payload. Unexported, so it never crosses the wire.
+	deliverDefaulted bool
 }
 
 // DeliverPromptResponse reports how the prompt was handled. Status is "started"
