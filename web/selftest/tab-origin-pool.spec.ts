@@ -87,6 +87,20 @@ function poolRange(): [number, number] {
   return [lo, hi];
 }
 
+/** PR screenshots (#8816): the pane at desktop and phone width, Chromium only.
+ *  Written to the test's output dir, which CI uploads as web-selftest-artifacts.
+ *  Not an assertion: a screenshot never decides the run. */
+async function shoot(page: Page, info: TestInfo, name: string): Promise<void> {
+  if (info.project.name !== "chromium") return;
+  const size = page.viewportSize();
+  for (const [label, width, height] of [["desktop", 1280, 800], ["phone", 390, 844]] as const) {
+    await page.setViewportSize({ width, height });
+    await page.waitForTimeout(400);
+    await page.screenshot({ path: info.outputPath(`pr-${name}-${label}.png`) });
+  }
+  if (size) await page.setViewportSize(size);
+}
+
 test.describe.configure({ mode: "serial" });
 
 test("#8816: a plain static site works on its tab's own port — fetch, localStorage, absolute paths, WebSocket", async ({ page, context }, info) => {
@@ -124,6 +138,7 @@ test("#8816: a plain static site works on its tab's own port — fetch, localSto
     await expect(page.locator(".af-webpane-open")).toHaveAttribute("href", `http://127.0.0.1:${port}/a/`);
     // No notice: nothing is wrong.
     await expect(page.locator(".af-webpane-notice")).toHaveCount(0);
+    await shoot(page, info, "after-own-origin");
   } finally {
     setPool("");
     deleteTab(a);
@@ -241,6 +256,7 @@ test("#8816: a reassigned port shows nothing of its former tab, and a full pool 
     await expect(notice).toBeVisible();
     await expect(notice).toContainText("network.tab_origin_ports");
     await expect(page.locator(".af-term-host iframe.af-webframe")).toHaveAttribute("src", /\/v1\/webtab\//);
+    await shoot(page, info, "after-pool-full");
   } finally {
     setPool("");
     for (const n of [first, keep, next, extra]) deleteTab(n);
@@ -273,6 +289,7 @@ test("#8816: on the mirror, a page whose own requests are refused gets a hint; a
     await expect(hint.locator("code").first()).toHaveText("af config set network.tab_origin_ports 9100-9119");
     await expect(hint.locator("code").nth(1)).toContainText("tailscale serve");
     await expect(hint).not.toContainText(String(appPort), { useInnerText: true });
+    await shoot(page, info, "after-hint");
 
     // Dismissed, it stays gone for this tab, across a reload of the page. The
     // daemon publishes a tab's event at most every 20 seconds, so wait that out:
@@ -287,6 +304,9 @@ test("#8816: on the mirror, a page whose own requests are refused gets a hint; a
     await expect(frame.locator("#fetch")).toHaveText("fetch-failed");
     await page.waitForTimeout(1500);
     await expect(page.locator(".af-webpane-notice")).toHaveCount(0);
+    // With the hint dismissed the pane is what master shows for this tab today:
+    // a page whose data never arrives, and nothing saying why.
+    await shoot(page, info, "before-mirror");
   } finally {
     for (const n of [broken, working]) deleteTab(n);
   }
