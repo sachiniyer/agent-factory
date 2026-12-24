@@ -295,7 +295,11 @@ func TestTabPort_MintEndpoint(t *testing.T) {
 	}
 	full := mint(f.sid, third)
 	assert.Equal(t, http.StatusConflict, full.Code)
-	assert.Contains(t, full.Body.String(), `"code":"`+apiproto.ErrorCodePortPoolFull+`"`)
+	var env apiproto.Envelope
+	env.Error = &apiproto.EnvelopeError{}
+	require.NoError(t, json.Unmarshal(full.Body.Bytes(), &env))
+	require.NotNil(t, env.Error)
+	assert.Equal(t, apiproto.ErrorCodePortPoolFull, env.Error.Code)
 }
 
 func TestTabPort_ExternalAndOffBoxTabsDoNotQualify(t *testing.T) {
@@ -375,4 +379,38 @@ func TestRewriteSetCookiePaths_DropsAfCookiesOnEveryRoute(t *testing.T) {
 		require.Len(t, values, 1, "%v", values)
 		assert.True(t, strings.HasPrefix(values[0], "app=1"))
 	}
+}
+
+func TestBootstrapNext_OnlySameOriginPaths(t *testing.T) {
+	for raw, want := range map[string]string{
+		"":                       "/",
+		"/":                      "/",
+		"/app/viewer.html?x=1#f": "/app/viewer.html?x=1#f",
+		"//evil.example/":        "/",
+		"/\\evil.example/":       "/",
+		"https://evil.example/":  "/",
+		"javascript:alert(1)":    "/",
+		"relative":               "/",
+		"/a\nb":                  "/",
+	} {
+		assert.Equal(t, want, bootstrapNext(raw), raw)
+	}
+}
+
+func TestTabPort_BootstrapEntersAtTheTargetsPath(t *testing.T) {
+	f := newWebTabPortFixture(t, "9100-9103")
+	_, epoch, _ := f.bootstrap(t, f.tabA, f.portA)
+	tok, err := f.m.editorPorts.mintBootstrap(webTabPortOwner(f.sid, f.tabA))
+	require.NoError(t, err)
+	// A browser that already carries this port's epoch is redirected straight in.
+	rec := f.get(f.portA, editorPortBootstrapPath+"?t="+url.QueryEscape(tok)+"&next="+url.QueryEscape("/app/viewer.html?x=1"), epoch)
+	require.Equal(t, http.StatusSeeOther, rec.Code)
+	assert.Equal(t, "/app/viewer.html?x=1", rec.Header().Get("Location"))
+	// A first visit clears storage and then enters at the same path.
+	tok, err = f.m.editorPorts.mintBootstrap(webTabPortOwner(f.sid, f.tabA))
+	require.NoError(t, err)
+	rec = f.get(f.portA, editorPortBootstrapPath+"?t="+url.QueryEscape(tok)+"&next="+url.QueryEscape("/app/</script>.html"))
+	require.Equal(t, http.StatusOK, rec.Code)
+	assert.Contains(t, rec.Body.String(), `location.replace("/app/\u003c/script\u003e.html")`)
+	assert.NotContains(t, rec.Body.String(), "/app/</script>")
 }

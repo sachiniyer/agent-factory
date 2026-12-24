@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html"
 	"io"
 	"net"
 	"net/http"
@@ -506,14 +507,19 @@ func (cs *controlServer) editorPortHandler(port int, w http.ResponseWriter, r *h
 		})
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("Referrer-Policy", "no-referrer")
+		// A web tab enters at its target's own path (#8816); an editor at its root.
+		next := "/"
+		if webTab {
+			next = bootstrapNext(r.URL.Query().Get("next"))
+		}
 		if ec, err := r.Cookie(editorPortEpochCookieName(port)); err == nil && epoch != "" && ec.Value == epoch {
-			http.Redirect(w, r, "/", http.StatusSeeOther)
+			http.Redirect(w, r, next, http.StatusSeeOther)
 			return
 		}
 		// First visit, or this port has been reassigned since: whatever this browser
 		// holds for the origin belongs to a previous session's editor (or to nobody),
 		// and the new session's editor must not inherit it.
-		writeEditorPortClearPage(w, webTab)
+		writeEditorPortClearPage(w, webTab, next)
 		return
 	}
 	c, err := r.Cookie(editorPortCookieName(port))
@@ -639,7 +645,7 @@ func (cs *controlServer) editorOriginHandler(w http.ResponseWriter, r *http.Requ
 // do: that header is honoured only in a secure context, and this origin may be plain
 // HTTP on a tailnet. Both run; either alone suffices where it works.
 const editorPortClearScript = `(async function(){
-var done=function(){location.replace("/");};
+var done=function(){location.replace(__AF_NEXT__);};
 try{localStorage.clear();}catch(e){}
 try{sessionStorage.clear();}catch(e){}
 try{
@@ -658,15 +664,22 @@ done();
 // owner's storage for this origin: it clears it (Clear-Site-Data where the browser
 // honours it, the script everywhere) and then enters the editor. The cookies were
 // set on this same response and survive: "cookies" is deliberately not in the header.
-func writeEditorPortClearPage(w http.ResponseWriter, webTab bool) {
+func writeEditorPortClearPage(w http.ResponseWriter, webTab bool, next string) {
 	what := "editor"
 	if webTab {
 		what = "web tab"
 	}
+	// next is a validated same-origin path (bootstrapNext). json.Marshal escapes
+	// <, > and & so it cannot close the script element it is placed in.
+	quoted, err := json.Marshal(next)
+	if err != nil {
+		quoted = []byte(`"/"`)
+	}
+	script := strings.Replace(editorPortClearScript, "__AF_NEXT__", string(quoted), 1)
 	w.Header().Set("Clear-Site-Data", `"cache", "storage"`)
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.WriteHeader(http.StatusOK)
 	_, _ = fmt.Fprintf(w, `<!doctype html><meta charset="utf-8"><title>Opening %s…</title>`+
-		`<noscript><meta http-equiv="refresh" content="0;url=/"></noscript>`+
-		`<p>Opening %s…</p><script>%s</script>`, what, what, editorPortClearScript)
+		`<noscript><meta http-equiv="refresh" content="0;url=%s"></noscript>`+
+		`<p>Opening %s…</p><script>%s</script>`, what, html.EscapeString(next), what, script)
 }

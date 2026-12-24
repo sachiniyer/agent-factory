@@ -265,3 +265,28 @@ func poolPortOrigin(r *http.Request, port int) string {
 	}
 	return scheme + "://" + net.JoinHostPort(host, strconv.Itoa(port))
 }
+
+// bootstrapNext is where a web tab's bootstrap sends the browser once the cookie
+// is set: the tab target's own path and query (the web UI passes them as
+// ?next=), so a tab whose target is /app/viewer.html opens there rather than at
+// the dev server's root. Only a same-origin absolute path is honoured; anything
+// that could leave the origin ("//host", "/\\host", a scheme, control
+// characters) falls back to "/".
+func bootstrapNext(raw string) string {
+	if raw == "" || raw[0] != '/' || len(raw) > 2048 {
+		return "/"
+	}
+	if len(raw) > 1 && (raw[1] == '/' || raw[1] == '\\') {
+		return "/"
+	}
+	for _, c := range raw {
+		if c < 0x20 || c == 0x7f || c == '\\' {
+			return "/"
+		}
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "" || u.Host != "" || u.User != nil {
+		return "/"
+	}
+	return raw
+}
