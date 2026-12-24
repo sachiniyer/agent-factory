@@ -46,7 +46,7 @@ func main() {
 	// the session exec protocol above. An ordinary invocation returns immediately.
 	daemon.HandleUpgradeRecoveryExec()
 	rootCmd := rootCommand(commands.Options{Version: version})
-	if err := rootCmd.Execute(); err != nil {
+	if err := commands.Execute(rootCmd, os.Args[1:]); err != nil {
 		os.Exit(1)
 	}
 }
