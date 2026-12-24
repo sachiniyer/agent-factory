@@ -21,8 +21,10 @@ consult the relevant notes below when preparing the announcement.
   for its check, as before.
 - The nudge waits until the recipient's newest such message is a minute old, and a
   recipient gets at most one agent-mail nudge per 10 minutes; `done`, `failed` and
-  `blocked` skip the 10-minute limit. `status` mail, group sends, mail to `human` and mail
-  to yourself never wake anyone. Agent mail never raises needs-you.
+  `blocked` skip the 10-minute limit, once per recipient per 10 minutes. The nudge never
+  types into a box that holds any text, even with the cursor at its start. `status`
+  mail, group sends, mail to `human` and mail to yourself never wake anyone. Agent mail
+  never raises needs-you.
 - **An existing backlog stays quiet.** Agent mail more than an hour old never wakes
   anyone, so the first pass after the upgrade wakes no one for mail already waiting. A
   session with more than 50 unhandled messages is never woken for agent mail: one that
@@ -31,9 +33,10 @@ consult the relevant notes below when preparing the announcement.
   `af mail check --limit 50` there, repeated until it returns nothing: each run returns
   and marks handled at most 50 messages, oldest first.
 - **The way out is `af mail send --no-wake`**, per message (`no_wake` on
-  `POST /v1/SendMail`). There is no config key. A daemon older than this release refuses
-  the field as unknown (and never wakes on agent mail anyway); restart the daemon after
-  upgrading (`af daemon restart`).
+  `POST /v1/SendMail`). There is no config key. Over HTTP, a daemon older than this
+  release refuses the field as unknown; over the local socket it drops the field
+  silently, which is harmless because such a daemon never wakes on agent mail. Restart the
+  daemon after upgrading (`af daemon restart`).
 
 ## Targeted tasks are delivered as af mail by default (#8235)
 

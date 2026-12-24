@@ -15,6 +15,7 @@ import (
 
 	"github.com/sachiniyer/agent-factory/mail"
 	"github.com/sachiniyer/agent-factory/session"
+	"github.com/sachiniyer/agent-factory/session/tmux"
 )
 
 // wakeClock pins nowFunc, and the clock repoA's mailbox stamps CreatedAt
@@ -71,29 +72,38 @@ func TestWakeOnMail_DirectMailWakesAfterTheQuietWindow(t *testing.T) {
 	assert.Len(t, p.sends, 1, "one nudge per batch")
 }
 
-// agentMailDue judges the batch by its newest message, and done, failed and
-// blocked skip the per-recipient limit but never the quiet window.
-func TestAgentMailDue(t *testing.T) {
-	m := &Manager{}
+// agentMailDueAt judges the batch by its newest message; done, failed and
+// blocked skip the limit once per limit, never the quiet window; a held
+// retry waits for its time.
+func TestAgentMailDueAt(t *testing.T) {
 	now := time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)
-	msg := func(typ mail.Type, age time.Duration) mail.Message {
-		return mail.Message{Type: typ, CreatedAt: now.Add(-age)}
+	msg := func(typ mail.Type, age time.Duration) []mail.Message {
+		return []mail.Message{{Type: typ, CreatedAt: now.Add(-age)}}
 	}
-	old, young := agentMailQuietWindow, agentMailQuietWindow-time.Second
-	assert.False(t, m.agentMailDue("k", nil, now))
-	assert.True(t, m.agentMailDue("k", []mail.Message{msg(mail.TypeMessage, old)}, now))
-	assert.False(t, m.agentMailDue("k", []mail.Message{msg(mail.TypeMessage, 2*old), msg(mail.TypeMessage, young)}, now),
-		"a new message restarts the window for the whole batch")
-	assert.False(t, m.agentMailDue("k", []mail.Message{msg(mail.TypeDone, young)}, now), "urgent mail still waits out the window")
+	old, young := agentMailQuietWindow, agentMailQuietWindow-time.Nanosecond
+	none := agentMailWakeState{}
+	due := func(p []mail.Message, st agentMailWakeState) bool { d, _ := agentMailDueAt(p, st, now); return d }
 
-	m.noteAgentMailNudge("k", now.Add(-agentMailNudgeEvery+time.Second))
-	assert.False(t, m.agentMailDue("k", []mail.Message{msg(mail.TypeMessage, old)}, now), "inside the limit")
-	assert.True(t, m.agentMailDue("other", []mail.Message{msg(mail.TypeMessage, old)}, now), "the limit is per recipient")
+	assert.False(t, due(nil, none))
+	assert.True(t, due(msg(mail.TypeMessage, old), none))
+	assert.False(t, due(append(msg(mail.TypeMessage, 2*old), msg(mail.TypeMessage, young)...), none),
+		"a new message restarts the window for the whole batch")
+	assert.False(t, due(msg(mail.TypeDone, young), none), "urgent mail still waits out the window")
+	assert.False(t, due(msg(mail.TypeMessage, old), agentMailWakeState{retryAt: now.Add(time.Nanosecond)}), "a held retry waits")
+	assert.True(t, due(msg(mail.TypeMessage, old), agentMailWakeState{retryAt: now}), "and comes round")
+
+	inside := agentMailWakeState{nudgedAt: now.Add(-agentMailNudgeEvery + time.Nanosecond)}
+	assert.False(t, due(msg(mail.TypeMessage, old), inside), "a nanosecond inside the limit")
+	assert.True(t, due(msg(mail.TypeMessage, old), agentMailWakeState{nudgedAt: now.Add(-agentMailNudgeEvery)}), "at the limit")
 	for _, typ := range []mail.Type{mail.TypeDone, mail.TypeFailed, mail.TypeBlocked} {
-		assert.True(t, m.agentMailDue("k", []mail.Message{msg(mail.TypeMessage, old), msg(typ, old)}, now), "%s skips the limit", typ)
+		d, bypass := agentMailDueAt(append(msg(mail.TypeMessage, old), msg(typ, old)...), inside, now)
+		assert.True(t, d && bypass, "%s skips the limit", typ)
 	}
-	m.noteAgentMailNudge("k", now.Add(-agentMailNudgeEvery))
-	assert.True(t, m.agentMailDue("k", []mail.Message{msg(mail.TypeMessage, old)}, now), "past the limit")
+	usedBypass := inside
+	usedBypass.urgentAt = now.Add(-agentMailNudgeEvery + time.Nanosecond)
+	assert.False(t, due(msg(mail.TypeDone, old), usedBypass), "one urgent bypass per limit")
+	usedBypass.urgentAt = now.Add(-agentMailNudgeEvery)
+	assert.True(t, due(msg(mail.TypeDone, old), usedBypass), "the bypass comes back after the limit")
 }
 
 func TestWakeOnMail_NeverWakes(t *testing.T) {
@@ -140,6 +150,9 @@ func TestWakeOnMail_OnlyWherePumpCanDeliver(t *testing.T) {
 	f.mgr.pumpTaskMail()
 	assert.Empty(t, p.sends, "a busy recipient is not typed into")
 	f.me.SetStatusForTest(session.Ready)
+	f.mgr.pumpTaskMail()
+	assert.Empty(t, p.sends, "the held nudge waits for its retry")
+	*now = now.Add(agentMailRetryEvery)
 	f.mgr.pumpTaskMail()
 	require.Len(t, p.sends, 1)
 	assert.Equal(t, "me", p.sends[0].Title)
@@ -260,4 +273,114 @@ func TestWakeOnMail_BacklogLimitEdge(t *testing.T) {
 			assert.Empty(t, p.sends, "a recipient that never checks is not sent to check")
 		})
 	}
+}
+
+// The owed check owes a pass only for mail the pass would nudge now: not
+// inside the quiet window, not inside the limit without urgent mail, and
+// urgent mail only while the bypass is unused (#8235 review P2).
+func TestWakeOnMail_OwedOnlyWhenThePassWouldNudge(t *testing.T) {
+	f := newMailFixture(t)
+	p := stubPump(t, f)
+	now := wakeClock(t, f)
+	f.me.SetStatusForTest(session.Ready)
+	f.agentMail(t, "peer", "me", mail.TypeMessage)
+	assert.False(t, f.mgr.taskMailPumpOwed(), "inside the quiet window")
+	*now = now.Add(agentMailQuietWindow)
+	require.True(t, f.mgr.taskMailPumpOwed())
+	f.mgr.pumpTaskMail()
+	require.Len(t, p.sends, 1)
+
+	// Older mail first, then a newer message: the newest decides.
+	f.agentMail(t, "peer", "me", mail.TypeMessage)
+	*now = now.Add(agentMailQuietWindow)
+	assert.False(t, f.mgr.taskMailPumpOwed(), "past the window but inside the limit")
+	f.agentMail(t, "peer", "me", mail.TypeDone)
+	assert.False(t, f.mgr.taskMailPumpOwed(), "urgent, but its newest message is inside the window")
+	*now = now.Add(agentMailQuietWindow)
+	require.True(t, f.mgr.taskMailPumpOwed(), "urgent mail may bypass the limit")
+	f.mgr.pumpTaskMail()
+	require.Len(t, p.sends, 2)
+
+	f.agentMail(t, "peer", "me", mail.TypeFailed)
+	*now = now.Add(agentMailQuietWindow)
+	assert.False(t, f.mgr.taskMailPumpOwed(), "the bypass is spent for this limit")
+	f.mgr.pumpTaskMail()
+	assert.Len(t, p.sends, 2)
+}
+
+// Two sessions answering done to each other cannot wake each other more
+// than twice per limit: once by the limit, once by the urgent bypass
+// (#8235 review P3-1).
+func TestWakeOnMail_DoneForDoneCannotLoop(t *testing.T) {
+	f := newMailFixture(t)
+	p := stubPump(t, f)
+	now := wakeClock(t, f)
+	f.me.SetStatusForTest(session.Ready)
+	f.peer.SetStatusForTest(session.Ready)
+	for i := 0; i < 20; i++ {
+		f.agentMail(t, "peer", "me", mail.TypeDone)
+		f.agentMail(t, "me", "peer", mail.TypeDone)
+		*now = now.Add(agentMailQuietWindow)
+		f.mgr.pumpTaskMail()
+	}
+	// 20 minutes of ping-pong: per recipient, a limit nudge and a bypass in
+	// each 10-minute limit — at most four each, never one per exchange.
+	perRecipient := map[string]int{}
+	for _, s := range p.sends {
+		perRecipient[s.Title]++
+	}
+	assert.LessOrEqual(t, perRecipient["me"], 4)
+	assert.LessOrEqual(t, perRecipient["peer"], 4)
+}
+
+// A due recipient whose composer holds the nudge is tried again after
+// agentMailRetryEvery, not on every tick: no pass is owed and no composer
+// is read in between (#8235 review P2).
+func TestWakeOnMail_HeldNudgeRetriesEveryThirtySeconds(t *testing.T) {
+	f := newMailFixture(t)
+	p := stubPump(t, f)
+	reads := 0
+	inner := mailPumpComposerRead
+	mailPumpComposerRead = func(inst *session.Instance) tmux.ComposerReading {
+		reads++
+		return inner(inst)
+	}
+	now := wakeClock(t, f)
+	f.me.SetStatusForTest(session.Ready)
+	p.composerEmpty = false // a draft
+	f.agentMail(t, "peer", "me", mail.TypeMessage)
+	*now = now.Add(agentMailQuietWindow)
+	require.True(t, f.mgr.taskMailPumpOwed())
+	f.mgr.pumpTaskMail()
+	require.Empty(t, p.sends, "the draft holds it")
+	afterFirst := reads
+	require.Positive(t, afterFirst)
+
+	*now = now.Add(agentMailRetryEvery - time.Nanosecond)
+	assert.False(t, f.mgr.taskMailPumpOwed(), "no pass owed while the retry waits")
+	f.mgr.pumpTaskMail()
+	assert.Equal(t, afterFirst, reads, "a pass in between reads no composer")
+
+	*now = now.Add(time.Nanosecond)
+	p.composerEmpty = true
+	require.True(t, f.mgr.taskMailPumpOwed())
+	f.mgr.pumpTaskMail()
+	require.Len(t, p.sends, 1, "the retry nudges once the draft is gone")
+}
+
+// Agent mail takes the strict composer rule: text with the cursor at the
+// input start — which the default task mail is nudged through — holds it,
+// because before wake-on-mail agent mail typed nothing and must never land
+// in front of a draft (#8235 review P3-2).
+func TestWakeOnMail_StrictComposerRule(t *testing.T) {
+	f := newMailFixture(t)
+	p := stubPump(t, f)
+	now := wakeClock(t, f)
+	at := tmux.ComposerAtInputStart
+	p.reading = &at
+	f.me.SetStatusForTest(session.Ready)
+	f.agentMail(t, "peer", "me", mail.TypeMessage)
+	*now = now.Add(agentMailQuietWindow)
+	f.mgr.pumpTaskMail()
+	assert.Empty(t, p.sends, "agent mail never types in front of text")
 }

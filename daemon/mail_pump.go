@@ -304,7 +304,7 @@ func (m *Manager) pumpSessionMail(repoID string, box *mailBox, inst *session.Ins
 			held = why
 		} else {
 			if len(agentPending) > 0 {
-				m.noteAgentMailNudge(key, now)
+				m.noteAgentMailNudge(key, now, false)
 			}
 			// Re-read after a nudge: the snapshot above predates the
 			// NudgedAt marks just written, and judging the batch on its
@@ -312,12 +312,21 @@ func (m *Manager) pumpSessionMail(repoID string, box *mailBox, inst *session.Ins
 			// from a long limit park, skipping the window a nudge owes it.
 			taskMail, _ = unhandledTaskMail(box, title)
 		}
-	} else if len(agentPending) > 0 && total <= agentMailMaxBacklog && !inst.IsPaused() && !inst.PauseTransitioning() &&
-		agentMailWakeTarget(inst) && m.agentMailDue(key, agentPending, now) {
-		// Wake-on-mail (mail_wake.go): no hold is logged and no needs-you
-		// raised for agent mail; a held nudge simply tries again next pass.
-		if marked, _ := m.nudgeTaskMail(repoID, box, inst, total, agentPending); marked {
-			m.noteAgentMailNudge(key, now)
+	} else if len(agentPending) > 0 && total <= agentMailMaxBacklog && !inst.IsPaused() && !inst.PauseTransitioning() {
+		// Wake-on-mail (mail_wake.go). The timing is judged first, from
+		// memory; only a due recipient costs the project-config read of
+		// agentMailWakeTarget and the composer read of the nudge. A due
+		// nudge that is held is tried again after agentMailRetryEvery, not
+		// on every tick. No hold is logged and no needs-you raised for
+		// agent mail.
+		if due, urgentBypass := agentMailDueAt(agentPending, m.agentMailState(key), now); due {
+			if !agentMailWakeTarget(inst) {
+				m.holdAgentMailNudge(key, now)
+			} else if marked, _ := m.nudgeTaskMail(repoID, box, inst, total, agentPending); marked {
+				m.noteAgentMailNudge(key, now, urgentBypass)
+			} else {
+				m.holdAgentMailNudge(key, now)
+			}
 		}
 	}
 	m.noteTaskMailHold(repoID, inst, held)
@@ -449,12 +458,21 @@ func (m *Manager) wakePausedForTaskMail(repoID string, inst *session.Instance, n
 // condition held it, which one. total is all of the recipient's unhandled
 // mail — what `af mail check` will return — so the line's count is honest.
 func (m *Manager) nudgeTaskMail(repoID string, box *mailBox, inst *session.Instance, total int, pending []mail.Message) (marked bool, held string) {
-	// Agent mail wakes by default (mail_wake.go), so it takes the default's
-	// composer rule; one explicit task mail in the batch keeps the strict one.
-	defaultOnly := true
+	// The default's composer rule (cursor at the input start) applies only
+	// to a batch whose task mail all came from the mail default. Agent mail
+	// (mail_wake.go) always takes the strict rule: before wake-on-mail it
+	// typed nothing at all, so it must never land in front of a person's
+	// draft, and Claude's dim suggestion text already reads as empty
+	// (#8822). Agent mail a task nudge covers does not change that nudge's
+	// rule: the task mail decides whether anything is typed.
+	defaultOnly, anyTask := true, false
 	for _, msg := range pending {
-		defaultOnly = defaultOnly && (isDefaultTaskMail(msg) || !isTaskMail(msg))
+		if isTaskMail(msg) {
+			anyTask = true
+			defaultOnly = defaultOnly && isDefaultTaskMail(msg)
+		}
 	}
+	defaultOnly = defaultOnly && anyTask
 	if why := m.taskMailNudgeHeld(repoID, inst, defaultOnly); why != "" {
 		return false, why
 	}
@@ -745,9 +763,9 @@ func (m *Manager) pruneTaskMailHolds(visited map[string]bool) {
 			delete(m.mailPumpHeld, key)
 		}
 	}
-	for key := range m.agentMailNudgedAt {
+	for key := range m.agentMailWake {
 		if !visited[key] {
-			delete(m.agentMailNudgedAt, key)
+			delete(m.agentMailWake, key)
 		}
 	}
 }

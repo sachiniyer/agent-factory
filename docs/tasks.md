@@ -423,19 +423,26 @@ anything is created.
 - A watch burst stores one message per line, and one nudge covers the batch.
 - **Agent mail wakes too, but never flags.** A direct `af mail send --to <title>` of type
   `message`, `question`, `answer`, `done`, `failed` or `blocked` to one session takes the
-  same nudge, under the same composer rule as default task mail, to the same sessions the
-  default mails: existing claude sessions on this machine. Mail to any other session
+  same nudge, to the same sessions the default mails: existing claude sessions on this
+  machine. It always takes the strict composer rule: any text in the box holds it, even
+  with the cursor at the input start, because agent mail typed nothing before and must
+  never land in front of a draft (Claude's dim suggestion text still counts as empty). A
+  held nudge is tried again every 30 seconds. Mail to any other session
   waits for its `af mail check`, as before. It waits until the recipient's newest such
   message is a minute old, so a burst becomes one line, and a recipient gets at most one
-  agent-mail nudge per 10 minutes; `done`, `failed` and `blocked` skip that limit but
-  not the minute. `status` mail, group sends (`@idle`, `@program:<name>`), mail to
+  agent-mail nudge per 10 minutes; `done`, `failed` and `blocked` skip that limit, but
+  not the minute, and only once per recipient per 10 minutes, so two sessions answering
+  `done` to each other cannot loop. `status` mail, group sends (`@idle`, `@program:<name>`), mail to
   `human` and mail a session sends itself never wake anyone, and
   `af mail send --no-wake` leaves one message out. Two limits keep a backlog quiet:
   agent mail more than an hour old never wakes anyone (so an upgrade or a long daemon
   outage does not wake every idle session for old mail), and a session with more than
   50 unhandled messages is never woken for agent mail (it evidently reads with
   `af mail list`, which marks nothing handled, and `af mail check` would hand it every
-  unread body at once). Agent mail never raises needs-you,
+  unread body at once). The age limit also means a recipient busy for more than an
+  hour is not woken, once idle, for the mail that arrived while it worked; it finds that
+  mail at its next check. A question sent to a session with `af ask` is mail of type
+  `question` and wakes it the same way; `af ask` has no `--no-wake`. Agent mail never raises needs-you,
   and its held nudges are not logged; only task mail does either. A task nudge covers
   the agent mail waiting beside it.
 - **Off-box sessions** with a live callback take the same guarded send and the same composer
