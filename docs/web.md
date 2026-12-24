@@ -864,7 +864,13 @@ is the same site, so:
 
 - a pool port may be framed only by itself and by the web UI addresses that opened it
   (`Content-Security-Policy: frame-ancestors`), so a page on another port cannot frame an
-  editor and overlay it;
+  editor and overlay it. The one exception is the "address expired" notice, which any page
+  may frame: it is what a pane shows once its key went stale, and it holds nothing. A web UI
+  opened at an IPv6 literal gets no tab addresses at all, since a `frame-ancestors` policy
+  cannot name one: open it at a host name or an IPv4 address;
+- the web UI itself may be framed only by itself and by the origins in
+  `network.cors_allowed_origins` (see below), so a page on a pool port cannot frame the web
+  UI and overlay it while it runs signed in;
 - af reads every value a browser sends for its key and epoch cookies, so a page on another port
   that sets a cookie of the same name cannot lock an editor out or force its storage to be
   cleared (a page can still push af's cookies out of the browser by flooding the host's cookie
@@ -872,6 +878,12 @@ is the same site, so:
 - a web tab's port answers `Cache-Control: no-store`, whatever its dev server asks for, because
   on a plain-HTTP pool nothing can clear the HTTP cache when the port goes to another tab. An
   editor's port keeps its caching.
+
+**The web UI can no longer be embedded by other sites** unless you list them. It now answers
+`Content-Security-Policy: frame-ancestors 'self'`, plus every origin in
+`network.cors_allowed_origins`. To show af inside a page of your own, add that page's origin
+there: `af config set network.cors_allowed_origins https://dash.example.com`. The proxied
+`/v1/webtab/` answers keep their own rules.
 
 Unset (the default), nothing is bound and a remote viewer keeps the same-origin mirror. If the
 pool is full (every port belongs to a live tab) the editor stays on the same-origin mirror and the daemon's error names

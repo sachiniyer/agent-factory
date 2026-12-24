@@ -61,7 +61,33 @@ import (
 // and a framed document has its OWN (separate) CSP; frame-src only governs which
 // URLs the shell may embed. Framed sites are sandboxed (no allow-same-origin) so
 // they get an opaque origin and cannot reach the shell or its token.
-const webCSP = "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-src 'self' https: http:"
+//
+// `frame-ancestors 'self'` (#8816): only the web UI itself may frame the web UI.
+// A web tab on a pool port has a real origin on the web UI's own host, so it is
+// the SAME SITE: a page there could frame the web UI, which finds its token in
+// localStorage (not partitioned for a same-site frame) and runs signed in under
+// the page's overlay. shellCSP adds the origins in network.cors_allowed_origins,
+// the sites an operator already trusts to embed or call af. The /v1/webtab/
+// mirror's proxied answers are not served by this handler and keep their own
+// rules.
+const webCSP = "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-src 'self' https: http:; frame-ancestors 'self'"
+
+// shellCSP is webCSP plus, as frame-ancestors sources, the origins of
+// network.cors_allowed_origins from this request's live posture. An entry a CSP
+// cannot express (an IPv6 literal, anything malformed) is left out.
+func shellCSP(r *http.Request) string {
+	p, ok := requestPostureFrom(r.Context())
+	if !ok {
+		return webCSP
+	}
+	csp := webCSP
+	for _, o := range p.cors {
+		if n := cspOrigin(o); n != "" {
+			csp += " " + n
+		}
+	}
+	return csp
+}
 
 // noWebShellMessage is what a listener that serves no frontend answers a browser
 // with. It is the agent-server's side of the "who serves the web UI" boundary: the
@@ -136,7 +162,7 @@ func serveSPA(assets fs.FS, gz *web.GzipCache, w http.ResponseWriter, r *http.Re
 			fmt.Errorf("method %s not allowed for %q; use GET", r.Method, r.URL.Path))
 		return
 	}
-	w.Header().Set("Content-Security-Policy", webCSP)
+	w.Header().Set("Content-Security-Policy", shellCSP(r))
 	// nosniff pairs with the CSP: the browser must honor the declared
 	// Content-Type (set by serveAsset from the extension) and never sniff a
 	// JS/HTML bundle into a different type.
