@@ -26,6 +26,8 @@ const appPort = process.env.AF_POOL_APP_PORT;
 const sessionTitle = process.env.AF_WEB_SESSION_POOL ?? "probe-pool";
 const repo = process.env.AF_MOCK_REPO;
 const afHome = process.env.AGENT_FACTORY_HOME;
+const lanHost = process.env.AF_LAN_HOST;
+const vscodeMarker = process.env.AF_VSCODE_MARKER;
 
 test.skip(!afBin || !pool || !appPort || !repo, "AF_BIN/AF_POOL_PORTS/AF_POOL_APP_PORT are set only by web-selftest-entry.sh");
 
@@ -55,11 +57,11 @@ function deleteTab(name: string): void {
   }
 }
 
-async function openSession(page: Page): Promise<string> {
+async function openSession(page: Page, base = ""): Promise<string> {
   const snap = await (await page.request.post("/v1/Snapshot", { data: { repo_id: "" } })).json();
   const selected = snap.data.instances.find((s: { title: string }) => s.title === sessionTitle);
   expect(selected?.id).toBeTruthy();
-  await page.goto(`/#/session/${encodeURIComponent(selected.id)}`);
+  await page.goto(`${base}/#/session/${encodeURIComponent(selected.id)}`);
   await page.locator("#app[data-af-resync-settled]").waitFor();
   return selected.id as string;
 }
@@ -298,6 +300,142 @@ test("#8816: a page cannot register a service worker on its port, and the next o
     expect(await frame.evaluate(async () => (navigator.serviceWorker ? (await navigator.serviceWorker.getRegistrations()).length : 0))).toBe(0);
   } finally {
     setPool("");
+    for (const n of [first, next]) deleteTab(n);
+  }
+});
+
+test("#8816: an editor still loads after a preview tosses cookies at it", async ({ page, context }, info) => {
+  test.skip(!vscodeMarker, "AF_VSCODE_MARKER is set only by web-selftest-entry.sh");
+  const [lo] = poolRange();
+  // Ports no test before this one gives a web tab, so the editor has clean ones.
+  const range = `${lo + 7}-${lo + 9}`;
+  const preview = tabName(info, "ta");
+  const editorTab = tabName(info, "ed");
+  createTab(preview, "a");
+  af("sessions", "tab-create", "--repo", repo as string, sessionTitle, "--kind", "vscode", "--name", editorTab);
+  setPool(range);
+  try {
+    const sid = await openSession(page);
+    // A same-machine viewer's editor stays on the preview listener in the web UI,
+    // so ask for its pool port the way a remote viewer's web UI does.
+    const mint = async (): Promise<{ origin: string; bootstrap_url: string }> => {
+      const env = await page.evaluate(async (id) => {
+        const r = await fetch(`/v1/editor-origin?session=${encodeURIComponent(id)}`, {
+          method: "POST", headers: { "content-type": "application/json" }, body: "{}",
+        });
+        return r.json();
+      }, sid);
+      expect(env.error, JSON.stringify(env.error)).toBeNull();
+      return env.data;
+    };
+    let minted = await mint();
+    const edOrigin = minted.origin;
+    const edPort = poolPortOf(edOrigin);
+    const editor = await context.newPage();
+    await editor.goto(minted.bootstrap_url);
+    await expect(editor.locator("#marker")).toHaveText(vscodeMarker as string);
+
+    // The preview, on its own port of the same host, tosses af-named cookies with
+    // longer paths at the editor's port.
+    const frame = await openTab(page, preview);
+    await expect(frame.locator("#fetch")).toHaveText("data:a");
+    await frame.evaluate((p) => {
+      document.cookie = `af_editor_${p}=TOSSED; path=/static; max-age=3600`;
+      document.cookie = `af_editor_epoch_${p}=TOSSED; path=/_af/editor-bootstrap; max-age=3600`;
+    }, edPort);
+    const jar = await context.cookies();
+    expect(jar.filter((c) => c.name === `af_editor_${edPort}`).length, "the tossed key is in the jar beside the real one").toBe(2);
+
+    // The editor still loads under the tossed path…
+    const res = await editor.goto(`${edOrigin}/static/workbench.js`);
+    expect(res?.status()).toBe(200);
+    await expect(editor.locator("#marker")).toHaveText(vscodeMarker as string);
+    // …and reopening it keeps its storage: the bootstrap goes straight in (303)
+    // rather than to the clear page.
+    minted = await mint();
+    const boot = editor.waitForResponse((r) => r.url().includes("/_af/editor-bootstrap"));
+    await editor.goto(minted.bootstrap_url);
+    expect((await boot).status()).toBe(303);
+    await editor.close();
+  } finally {
+    setPool("");
+    deleteTab(preview);
+    deleteTab(editorTab);
+  }
+});
+
+test("#8816: a preview cannot frame another pool port, while the web UI can", async ({ page }, info) => {
+  const a = tabName(info, "fa");
+  const b = tabName(info, "fb");
+  createTab(a, "a");
+  createTab(b, "b");
+  setPool(pool as string);
+  try {
+    await openSession(page);
+    // The web UI frames tab B on its own port.
+    const frameB = await openTab(page, b);
+    await expect(frameB.locator("#fetch")).toHaveText("data:b");
+    const originB = new URL(frameB.url()).origin;
+    // Tab A's page tries to frame tab B's port, with B's key cookie in the jar
+    // (ports do not change the site, so SameSite=Strict would send it).
+    const frameA = await openTab(page, a);
+    await expect(frameA.locator("#fetch")).toHaveText("data:a");
+    await frameA.evaluate((src) => {
+      const f = document.createElement("iframe");
+      f.src = src;
+      document.body.append(f);
+    }, `${originB}/b/`);
+    await page.waitForTimeout(3000);
+    // An engine may keep the refused frame as an error document or drop its
+    // content entirely; either way, tab B's page must not be in it.
+    for (const child of frameA.childFrames()) {
+      const text = await child.evaluate(() => document.body?.innerText ?? "").catch(() => "");
+      expect(text, "tab B's page rendered inside tab A's").not.toContain("data:b");
+      expect(await child.locator("#label").count().catch(() => 0)).toBe(0);
+    }
+  } finally {
+    setPool("");
+    deleteTab(a);
+    deleteTab(b);
+  }
+});
+
+test("#8816: on plain HTTP, a reused port does not show the former tab's cached page", async ({ page }, info) => {
+  expect(lanHost, "web-selftest-entry.sh exports the container's own address as AF_LAN_HOST").toBeTruthy();
+  const [lo] = poolRange();
+  const single = `${lo + 6}-${lo + 6}`;
+  const first = tabName(info, "ca");
+  const next = tabName(info, "cb");
+  createTab(first, "cache");
+  af("config", "set", "network.allowed_hosts", lanHost as string);
+  setPool(single);
+  try {
+    const lanBase = `http://${lanHost}:8899`;
+    await openSession(page, lanBase);
+    expect(await page.evaluate(() => isSecureContext), "a plain-HTTP non-loopback origin is not a secure context").toBe(false);
+    let frame = await openTab(page, first);
+    await expect.poll(() => new URL(frame.url()).origin).toBe(`http://${lanHost}:${lo + 6}`);
+    await expect(frame.locator("#label")).toHaveText("cache");
+    const firstServed = Number(await frame.locator("#served").textContent());
+
+    // The port goes to the next tab, on the same page path of the same server,
+    // which asked the browser to cache that page for a year.
+    deleteTab(first);
+    createTab(next, "cache");
+    await page.reload();
+    await page.locator("#app[data-af-resync-settled]").waitFor();
+    frame = await openTab(page, next);
+    await expect.poll(() => new URL(frame.url()).origin).toBe(`http://${lanHost}:${lo + 6}`);
+    await expect(frame.locator("#label")).toHaveText("cache");
+    // A fresh answer from the server, not the former tab's page out of the cache.
+    await expect.poll(async () => Number(await frame.locator("#served").textContent())).toBeGreaterThan(firstServed);
+  } finally {
+    setPool("");
+    try {
+      af("config", "unset", "network.allowed_hosts");
+    } catch {
+      // already unset
+    }
     for (const n of [first, next]) deleteTab(n);
   }
 });

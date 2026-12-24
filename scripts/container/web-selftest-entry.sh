@@ -139,7 +139,7 @@ PREVIEW_PORT=8893
 # tests that need it and back off afterwards. POOL_APP_PORT is a plain static dev
 # server that sends no CORS headers, with a WebSocket, an absolute-path asset and
 # a request log; SESSION_POOL holds the web tabs that spec creates.
-POOL_PORTS=8900-8905
+POOL_PORTS=8900-8909
 POOL_APP_PORT=8894
 SESSION_POOL=probe-pool
 # The web-tab session for the mirror-path / asset tests, kept SEPARATE from
@@ -488,6 +488,7 @@ cleanup() {
     kill "$WEBTAB_SERVER_PID" >/dev/null 2>&1 || true
     kill "$VITE_SERVER_PID" >/dev/null 2>&1 || true
     kill "$POOL_APP_PID" >/dev/null 2>&1 || true
+    [ -n "${FWD_PID:-}" ] && kill "$FWD_PID" >/dev/null 2>&1 || true
     kill "$DAEMON_PID" >/dev/null 2>&1 || true
     # Give the daemon its SIGTERM shutdown before reading its logs. RunDaemon exits
     # through a graceful teardown, so snapshotting immediately after `kill` races its
@@ -754,10 +755,11 @@ cat >/work/pool-app.js <<'POOLEOF'
 const http = require("http");
 const crypto = require("crypto");
 const seen = [];
+let served = 0;
 const page = (label) => [
   "<!doctype html><html><head><title>pool " + label + "</title>",
   '<script src="/abs.js"></script></head><body>',
-  '<h1 id="label">' + label + '</h1><p id="abs">abs-missing</p><p id="fetch">pending</p><p id="store">pending</p><p id="ws">pending</p>',
+  '<h1 id="label">' + label + '</h1><p id="served">' + (++served) + '</p><p id="abs">abs-missing</p><p id="fetch">pending</p><p id="store">pending</p><p id="ws">pending</p>',
   "<script>",
   "if (window.__abs) document.getElementById('abs').textContent = window.__abs;",
   "fetch('data.txt').then(function (r) { return r.text(); }).then(function (t) { document.getElementById('fetch').textContent = t; },",
@@ -784,6 +786,8 @@ const server = http.createServer((req, res) => {
   seen.push({ path, query: query || "", cookie: req.headers.cookie || "", origin: req.headers.origin || "" });
   const m = path.match(/^\/([a-z]+)\/(data\.txt)?$/);
   if (m && !m[2]) {
+    // /cache/ asks to be cached for a year, as a careless dev server might.
+    if (m[1] === "cache") res.setHeader("cache-control", "max-age=31536000, immutable");
     res.setHeader("content-type", "text/html");
     res.end(page(m[1]));
     return;
@@ -826,6 +830,33 @@ server.listen(Number(process.env.POOL_APP_PORT), "127.0.0.1");
 POOLEOF
 POOL_APP_PORT="$POOL_APP_PORT" node /work/pool-app.js &
 POOL_APP_PID=$!
+
+# The web UI and the pool ports on this container's own non-loopback address, as
+# tailscale serve puts them on a tailnet address: a plain-HTTP origin that is NOT
+# a secure context (browsers count only loopback and https as one). Clear-Site-Data
+# does nothing there, which is what tab-origin-pool.spec.ts's cache test needs. A
+# plain TCP forwarder, so the daemon sees a loopback peer, exactly as behind a
+# same-host proxy; the spec adds the address to network.allowed_hosts for itself.
+LAN_HOST="$(hostname -I 2>/dev/null | awk '{print $1}')"
+FWD_PID=""
+if [ -n "$LAN_HOST" ]; then
+    echo ">>> forwarding $LAN_HOST:{8899,$POOL_PORTS} to loopback ..."
+    cat >/work/lan-forward.js <<'FWDEOF'
+const net = require("net");
+const host = process.env.LAN_HOST;
+for (const p of process.env.FWD_PORTS.split(",")) {
+  net.createServer((c) => {
+    const u = net.connect(Number(p), "127.0.0.1");
+    c.pipe(u);
+    u.pipe(c);
+    u.on("error", () => c.destroy());
+    c.on("error", () => u.destroy());
+  }).listen(Number(p), host);
+}
+FWDEOF
+    FWD_PORTS="8899,$(seq -s, "${POOL_PORTS%-*}" "${POOL_PORTS#*-}")" LAN_HOST="$LAN_HOST" node /work/lan-forward.js &
+    FWD_PID=$!
+fi
 
 echo ">>> creating web-tab session $SESSION_WEB ..."
 "$BIN" sessions create --repo "$MOCK" --name "$SESSION_WEB" --program claude >/dev/null
@@ -1136,6 +1167,7 @@ export AF_WEB_PREVIEW_PORT="$PREVIEW_PORT"
 export AF_POOL_PORTS="$POOL_PORTS"
 export AF_POOL_APP_PORT="$POOL_APP_PORT"
 export AF_WEB_SESSION_POOL="$SESSION_POOL"
+export AF_LAN_HOST="${LAN_HOST:-}"
 # The af CLI + the mock repo it targets, so a test can mutate state OUT-OF-BAND —
 # as an agent or a script does, from outside the browser — and assert the open SPA
 # reacts to the daemon's event (#1812). AGENT_FACTORY_HOME is already exported
