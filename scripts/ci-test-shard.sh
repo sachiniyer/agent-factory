@@ -3,18 +3,18 @@
 #
 # The daemon package is the long pole of the suite: its tests run serially,
 # because its package-var seams forbid t.Parallel(). So each shard runs half of
-# the daemon tests and, at the same time, a share of every other package:
+# the daemon tests and, at the same time, every second other package:
 #
 #   daemon: shard 1 the tests that sort before the median name, shard 2 the
-#           rest;
-#   others: dealt by weight, the number of test functions each package
-#           declares, heaviest first to the lighter shard.
+#           rest (scripts/testshard);
+#   others: go list's packages without daemon, dealt alternately, shard 1 the
+#           first, third, fifth…
 #
-# Both splits are derived here on every run (scripts/testshard): no hand-kept
-# list, and a test or package added later lands in exactly one shard. Before
+# Both splits are derived here on every run: no hand-kept list, and a test or
+# package added later lands in exactly one shard by construction. Before
 # running anything, each shard asks go test itself which daemon tests its regex
-# selects and fails unless that is exactly its half, and testshard fails unless
-# every other package is in exactly one shard.
+# selects and fails unless that is exactly its half, so between them the two
+# shards run every test `go test -list` reports, once.
 #
 # The flags are the probe step's too (.github/scripts/pr-probe.test.js keeps
 # them equal). -timeout is explicit rather than Go's default 10m per package
@@ -27,11 +27,11 @@ flags=(-v -race -count=1 -timeout 30m)
 tmp="${RUNNER_TEMP:-$(mktemp -d)}"
 daemon_pkg="$(go list ./daemon/)" || exit 1
 
-# Every package and its directory. Captured into a variable and checked, never
-# piped straight into the split: a pipe drops go list's exit status, and an
-# empty list would make `go test` run only the module root, so a shard could go
-# green without the other packages ever running (#8839 review).
-if ! all_pkgs="$(go list -f '{{.ImportPath}}{{"\t"}}{{.Dir}}' ./...)"; then
+# Every package but daemon, dealt alternately between the shards. Captured into a variable and checked,
+# never piped straight into mapfile: a pipe drops go list's exit status, and
+# an empty list would make `go test` run only the module root, so a shard could
+# go green without the other packages ever running (#8839 review).
+if ! all_pkgs="$(go list ./...)"; then
   echo "::error::go list ./... failed, so shard $shard cannot know which packages to test."
   exit 1
 fi
@@ -39,19 +39,17 @@ if [ -z "$all_pkgs" ]; then
   echo "::error::go list ./... printed no packages."
   exit 1
 fi
-if ! cut -f1 <<< "$all_pkgs" | grep -qxF "$daemon_pkg"; then
+if ! grep -qxF "$daemon_pkg" <<< "$all_pkgs"; then
   echo "::error::go list ./... does not list $daemon_pkg, so the split below would not cover what it claims to."
   exit 1
 fi
-if [ -z "$(cut -f1 <<< "$all_pkgs" | grep -vxF "$daemon_pkg")" ]; then
+others_list="$(grep -vxF "$daemon_pkg" <<< "$all_pkgs")"
+if [ -z "$others_list" ]; then
   echo "::error::go list ./... lists no package but $daemon_pkg."
   exit 1
 fi
-printf '%s\n' "$all_pkgs" > "$tmp/packages.txt"
-if ! mine="$(go run ./scripts/testshard -packages "$tmp/packages.txt" -exclude "$daemon_pkg" -shard "$shard")"; then
-  echo "::error::could not split the packages between the shards."
-  exit 1
-fi
+# Line N goes to shard 1 when N is odd and to shard 2 when it is even.
+mine="$(awk -v shard="$shard" 'NR % 2 == shard % 2' <<< "$others_list")"
 others=()
 if [ -n "$mine" ]; then
   mapfile -t others <<< "$mine"

@@ -330,7 +330,7 @@ jobs:
   # splits its tests between the legs on every run, derived from
   # `go test -list`, and checks before running that go test itself selects
   # every listed test in exactly one leg. Each leg also runs a share of every
-  # other package, dealt by how many tests each declares.
+  # other package: go list's packages without daemon, dealt alternately.
   # The required verdict is the `test` job below, named Test, which is green
   # only when both legs are.
   test-shard:
