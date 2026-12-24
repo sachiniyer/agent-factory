@@ -205,12 +205,6 @@ func (e *editorPortOrigins) saveLocked() error {
 	})
 }
 
-// editorPortFor allocates (or returns the persisted) pool port for sessionID's
-// editor and makes sure its loopback listener is up.
-func (m *Manager) editorPortFor(cs *controlServer, sessionID string) (int, error) {
-	return m.tabPortFor(cs, sessionID)
-}
-
 // tabPortFor allocates (or returns the persisted) pool port for owner — a session
 // id for its editor, or webTabPortOwner for a web tab (#8816) — and makes sure its
 // loopback listener is up. When the pool is full it takes back one port whose
@@ -807,7 +801,7 @@ func (cs *controlServer) editorOriginHandler(w http.ResponseWriter, r *http.Requ
 		writeHTTPError(w, r, http.StatusConflict, errMintFromIPv6)
 		return
 	}
-	port, err := m.editorPortFor(cs, sid)
+	port, err := m.tabPortFor(cs, sid)
 	if err != nil {
 		status := http.StatusConflict
 		if errors.Is(err, errEditorPortsOff) {

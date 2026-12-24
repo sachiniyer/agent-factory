@@ -271,13 +271,9 @@ func (m *Manager) pumpSessionMail(repoID string, box *mailBox, inst *session.Ins
 	if !mailAddressableTitle(title) {
 		return
 	}
-	all := box.store.Unhandled(title, mail.UnhandledFilter{})
-	var taskMail, pending []mail.Message
-	for _, msg := range all {
-		if !isTaskMail(msg) {
-			continue
-		}
-		taskMail = append(taskMail, msg)
+	taskMail, total := unhandledTaskMail(box, title)
+	var pending []mail.Message
+	for _, msg := range taskMail {
 		if _, nudged := msg.NudgedAt[title]; !nudged {
 			pending = append(pending, msg)
 		}
@@ -287,24 +283,32 @@ func (m *Manager) pumpSessionMail(repoID string, box *mailBox, inst *session.Ins
 		if inst.IsPaused() || inst.PauseTransitioning() {
 			held = taskMailHeldPaused
 			m.wakePausedForTaskMail(repoID, inst, pending[len(pending)-1].ID)
-		} else if marked, why := m.nudgeTaskMail(repoID, box, inst, len(all), pending); !marked {
+		} else if marked, why := m.nudgeTaskMail(repoID, box, inst, total, pending); !marked {
 			held = why
 		} else {
 			// Re-read after a nudge: the snapshot above predates the
 			// NudgedAt marks just written, and judging the batch on its
 			// arrival time would flag a session the moment it came back
 			// from a long limit park, skipping the window a nudge owes it.
-			taskMail = taskMail[:0]
-			for _, msg := range box.store.Unhandled(title, mail.UnhandledFilter{}) {
-				if isTaskMail(msg) {
-					taskMail = append(taskMail, msg)
-				}
-			}
+			taskMail, _ = unhandledTaskMail(box, title)
 		}
 	}
 	m.noteTaskMailHold(repoID, inst, held)
 	m.flagTaskMail(repoID, box, inst, taskMail, held)
 	m.settleTaskMailAttention(repoID, box, inst)
+}
+
+// unhandledTaskMail is the task mail (isTaskMail) among recipient's
+// unhandled messages, in order, and how many unhandled messages it has in
+// all — what `af mail check` will return.
+func unhandledTaskMail(box *mailBox, recipient string) (taskMail []mail.Message, total int) {
+	all := box.store.Unhandled(recipient, mail.UnhandledFilter{})
+	for _, msg := range all {
+		if isTaskMail(msg) {
+			taskMail = append(taskMail, msg)
+		}
+	}
+	return taskMail, len(all)
 }
 
 // The reasons a nudge is held, in the plain words the log and the needs-you
@@ -558,17 +562,14 @@ func (m *Manager) noteMailFlagDisplaced(sessionID string, displaced bool) bool {
 // mail the pump flagged, with the reason its needs-you request carries; held
 // is why its nudge is held, "" when nothing holds it.
 func flaggedTaskMailReason(box *mailBox, recipient, held string) (string, bool) {
-	taskMail, flagged := 0, false
-	for _, msg := range box.store.Unhandled(recipient, mail.UnhandledFilter{}) {
-		if !isTaskMail(msg) {
-			continue
-		}
-		taskMail++
+	taskMail, _ := unhandledTaskMail(box, recipient)
+	flagged := false
+	for _, msg := range taskMail {
 		if _, ok := msg.FlaggedAt[recipient]; ok {
 			flagged = true
 		}
 	}
-	return taskMailAttentionReason(taskMail, held), flagged
+	return taskMailAttentionReason(len(taskMail), held), flagged
 }
 
 // taskMailAttentionReason is the needs-you text for n unread task messages,
@@ -600,8 +601,9 @@ func (m *Manager) settleTaskMailAttention(repoID string, box *mailBox, inst *ses
 	}
 	// Read under the op lock the raise takes, so a raise and this settle
 	// serialize and a just-flagged batch is never cleared by a stale read.
-	for _, msg := range box.store.Unhandled(inst.Title, mail.UnhandledFilter{}) {
-		if _, flagged := msg.FlaggedAt[inst.Title]; flagged && isTaskMail(msg) {
+	taskMail, _ := unhandledTaskMail(box, inst.Title)
+	for _, msg := range taskMail {
+		if _, flagged := msg.FlaggedAt[inst.Title]; flagged {
 			return
 		}
 	}

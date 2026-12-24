@@ -390,6 +390,33 @@ func TestSocketOwnerSweepNamesAnUnattributedBoundHolder(t *testing.T) {
 		"an unattributed bound holder is a possible owner: claimed, never a determinate empty")
 }
 
+// sweepUntilBound sweeps until pid is tied to sock as a bound owner, for the
+// end-to-end tests that pin the tie on a real child. The sweep's fd-table
+// attribution runs under a 45 ms budget, and on a loaded runner that budget
+// can run out before the scan reaches the child: the row was admitted, but
+// its holder goes unnamed, so the sweep reports it unattributed — a claim,
+// never a determinate empty (#4217, #8831; 23 of 2300 sweeps in a sandbox with ~4000
+// churning sockets and every core busy, each with the scan cut short). An
+// unsettled sweep — a socket table no read could prove whole, because
+// parallel tests churn sockets or a connection waited unaccepted (#8831) —
+// is the same kind of claim. Both are documented degradations, not the
+// regression these tests guard, so they are retried; any other miss — a row
+// nobody admitted — fails at once.
+func sweepUntilBound(t *testing.T, sock string, pid int) socketSweep {
+	t.Helper()
+	var s socketSweep
+	for range 10 {
+		s = probeSocketOwners(sock)
+		if _, ok := s.bound[pid]; ok {
+			return s
+		}
+		require.Positive(t, s.unattributedBound+s.unattributedUncertain+s.unsettled,
+			"pid %d unnamed, no row left unattributed and no table unsettled: the sweep never admitted its row "+
+				"(bound=%v uncertain=%v uncovered=%v)", pid, sortedSweepOwners(s.bound), sortedKeys(s.uncertain), s.uncovered)
+	}
+	return s
+}
+
 // noServerRunningFromAbsent builds the ENOENT diagnostic the probe answers
 // for a missing socket and asks it, for tests that never exec tmux.
 func noServerRunningFromAbsent(t *testing.T, sock string) bool {
@@ -791,7 +818,7 @@ func TestSocketOwnerSweepFindsAnOwnerThroughABasenameSymlink(t *testing.T) {
 			_, statErr := os.Stat(sock)
 			require.Error(t, statErr, "the symlink's target is absent: a client connect answers ENOENT and the probe runs")
 
-			sweep := probeSocketOwners(sock)
+			sweep := sweepUntilBound(t, sock, child.Process.Pid)
 			owner, tied := sweep.bound[child.Process.Pid]
 			require.True(t, tied,
 				"the kernel's verbatim row /<x>/af.sock must converge with want after the walk the prefilter skipped")
@@ -833,7 +860,7 @@ func TestSocketOwnerSweepResolvesARealRelativeRowThroughItsHolder(t *testing.T) 
 	}, 5*time.Second, 10*time.Millisecond, "the child must bind its relative socket")
 	require.NoError(t, os.Remove(sock), "unlink the socket under the live holder")
 
-	sweep := probeSocketOwners(sock)
+	sweep := sweepUntilBound(t, sock, child.Process.Pid)
 	owner, tied := sweep.bound[child.Process.Pid]
 	require.True(t, tied,
 		"the relative row resolves through its holder's cwd, not af's — the child bound exactly here")

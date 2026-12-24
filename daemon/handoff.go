@@ -44,6 +44,12 @@ type HandoffSessionRequest struct {
 	DiscardIgnoredPaths []string `json:"discard_ignored_paths,omitempty"`
 }
 
+// discardsIgnored reports whether the request consents to discarding the
+// sandbox's ignored files, by --discard-ignored or by naming them.
+func (req HandoffSessionRequest) discardsIgnored() bool {
+	return req.DiscardIgnored || len(req.DiscardIgnoredPaths) > 0
+}
+
 // AccountAwareHandoffMethod is the version-bound mutation endpoint used by
 // first-party clients. Its presence on the daemon that receives the request is
 // the capability check: a daemon predating account-aware handoffs cannot serve
@@ -95,7 +101,7 @@ func (s *controlServer) HandoffSession(req HandoffSessionRequest, resp *HandoffS
 	if err := validateRPCRepoID(req.RepoID); err != nil {
 		return err
 	}
-	if strings.TrimSpace(req.Backend) != "" || req.DiscardIgnored || len(req.DiscardIgnoredPaths) > 0 {
+	if strings.TrimSpace(req.Backend) != "" || req.discardsIgnored() {
 		return errBackendNeedsMoveMethod
 	}
 	result, err := s.manager.HandoffSession(req)

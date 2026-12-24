@@ -12,6 +12,37 @@ import (
 // produce: a listener whose path holds spaces, the accepted connection beside
 // it, an abstract listener, an unbound one, and sockets this process does not
 // hold.
+// Every row, in table order: a bound socket's kernel spelling is verbatim —
+// '@'-led and spaced paths included — and an unbound row has no path.
+func TestParseNetUnixRows(t *testing.T) {
+	data := []byte("Num       RefCount Protocol Flags    Type St Inode Path\n" +
+		"0000000000000000: 00000002 00000000 00010000 0001 01 12345 /tmp/a.sock\n" +
+		"0000000000000000: 00000002 00000000 00000000 0001 03 12346\n" +
+		"0000000000000000: 00000002 00000000 00000000 0001 03 12347 @abstract\n" +
+		"0000000000000000: 00000003 00000000 00000000 0001 02 0 /tmp/a.sock\n" +
+		"0000000000000000: 00000002 00000000 00000000 0001 03 12348 /tmp/with space.sock\n")
+	rows, err := parseNetUnixRows(data)
+	require.NoError(t, err)
+	require.Equal(t, []netUnixRow{
+		{inode: "12345", path: "/tmp/a.sock", listening: true},
+		{inode: "12346"},
+		{inode: "12347", path: "@abstract"},
+		{inode: "0", path: "/tmp/a.sock"},
+		{inode: "12348", path: "/tmp/with space.sock"},
+	}, rows, "an '@'-led spelling is kept, a waiting connection is inode 0 beside its listener's path, "+
+		"and the path is the rest of the row, spaces included")
+
+	const header = "Num       RefCount Protocol Flags    Type St Inode Path\n"
+	for name, bad := range map[string]string{
+		"no header": "garbage\n",
+		"short row": header + "0000000000000000: 00000002 00000000 00010000\n",
+		"bad flags": header + "0000000000000000: 00000002 00000000 zz010000 0001 01 1001\n",
+	} {
+		_, err := parseNetUnixRows([]byte(bad))
+		require.Error(t, err, "%s: a table not shaped like /proc/net/unix is could-not-tell", name)
+	}
+}
+
 func TestParseNetUnixListeners(t *testing.T) {
 	const header = "Num       RefCount Protocol Flags    Type St Inode Path\n"
 	table := header +

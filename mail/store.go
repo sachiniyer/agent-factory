@@ -124,9 +124,13 @@ type Store struct {
 	dispatches    map[string]*Dispatch
 	dispatchOrder []*Dispatch // open order, like order
 	openBySession map[string]string
-	unhandled     int   // messages with ≥1 recipient who has not handled
-	skipped       int   // lines load could not use (corrupt, unknown version/kind, orphan)
-	size          int64 // bytes of mail.jsonl ending on a complete-record boundary
+	unhandled     int // messages with ≥1 recipient who has not handled
+	// unhandledBy counts, per recipient mailbox, the messages that recipient
+	// has not handled — what MaxUnhandledMessages caps (#8833). A message to
+	// several recipients counts once in each mailbox it is unhandled in.
+	unhandledBy map[string]int
+	skipped     int   // lines load could not use (corrupt, unknown version/kind, orphan)
+	size        int64 // bytes of mail.jsonl ending on a complete-record boundary
 	// writeBlocked refuses every append once a torn record could neither be
 	// truncated nor re-aligned: the file does not end on a record boundary,
 	// so an O_APPEND write would glue a valid, acknowledged record onto the
@@ -244,11 +248,7 @@ func (s *Store) load() error {
 		s.applyLine(line)
 	}
 	s.size = scanned
-	for _, m := range s.order {
-		if messageUnhandled(m) {
-			s.unhandled++
-		}
-	}
+	s.recountUnhandledLocked()
 	if s.skipped > 0 {
 		log.WarningLog.Printf("mail store %s: skipped %d unusable log line(s) while rebuilding the index", s.dir, s.skipped)
 	}
@@ -390,8 +390,10 @@ func (s *Store) appendMessageLocked(m Message) (Message, error) {
 	if err := validateMessage(&m); err != nil {
 		return Message{}, err
 	}
-	if s.unhandled >= MaxUnhandledMessages {
-		return Message{}, fmt.Errorf("%w: %d unhandled message(s) held; run af mail list --unhandled and handle some before sending", ErrUnhandledCap, s.unhandled)
+	for _, r := range distinctRecipients(m.Recipients) {
+		if n := s.unhandledBy[r]; n >= MaxUnhandledMessages {
+			return Message{}, fmt.Errorf("%w: mailbox %q holds %d unhandled message(s), so nothing was sent; %q clears it by running `af mail check`", ErrUnhandledCap, r, n, r)
+		}
 	}
 
 	now := s.now()
@@ -427,6 +429,12 @@ func (s *Store) appendMessageLocked(m Message) (Message, error) {
 	s.order = append(s.order, &stored)
 	s.byID[stored.ID] = &stored
 	s.unhandled++
+	if s.unhandledBy == nil {
+		s.unhandledBy = make(map[string]int)
+	}
+	for _, r := range distinctRecipients(stored.Recipients) {
+		s.unhandledBy[r]++
+	}
 	return copyMessage(&stored), werr
 }
 
@@ -504,8 +512,11 @@ func (s *Store) markAckLocked(id, recipient, kind string) error {
 		*target = make(map[string]time.Time)
 	}
 	(*target)[recipient] = at
-	if kind == kindHandled && !messageUnhandled(m) {
-		s.unhandled--
+	if kind == kindHandled {
+		s.decUnhandledByLocked(recipient)
+		if !messageUnhandled(m) {
+			s.unhandled--
+		}
 	}
 	return werr
 }
@@ -866,7 +877,6 @@ func (s *Store) Compact(retention time.Duration) (CompactResult, error) {
 	s.size = int64(buf.Len())
 	s.order = kept
 	s.byID = make(map[string]*Message, len(kept))
-	s.unhandled = 0
 	s.skipped = 0 // the file now holds exactly the index: unusable lines are gone
 	// The rewrite produces a fresh boundary-clean, fsynced file: any torn
 	// tail or unconfirmed write behind it is repaired by construction.
@@ -874,20 +884,63 @@ func (s *Store) Compact(retention time.Duration) (CompactResult, error) {
 	s.unsynced = false
 	for _, m := range kept {
 		s.byID[m.ID] = m
-		if messageUnhandled(m) {
-			s.unhandled++
-		}
 	}
+	s.recountUnhandledLocked()
 	return res, nil
 }
 
 // UnhandledCount reports how many stored messages still have at least one
-// recipient who has not handled them — the count the unhandled cap refuses
-// sends against.
+// recipient who has not handled them, across every mailbox in the store.
 func (s *Store) UnhandledCount() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.unhandled
+}
+
+// UnhandledCountFor reports how many messages recipient has not handled —
+// the count MaxUnhandledMessages refuses sends to that mailbox against.
+func (s *Store) UnhandledCountFor(recipient string) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.unhandledBy[recipient]
+}
+
+// recountUnhandledLocked rebuilds the total and per-mailbox counts from the
+// index: at load and after a compaction replaces it.
+func (s *Store) recountUnhandledLocked() {
+	s.unhandled = 0
+	s.unhandledBy = make(map[string]int)
+	for _, m := range s.order {
+		if messageUnhandled(m) {
+			s.unhandled++
+		}
+		for _, r := range distinctRecipients(m.Recipients) {
+			if _, done := m.HandledAt[r]; !done {
+				s.unhandledBy[r]++
+			}
+		}
+	}
+}
+
+// decUnhandledByLocked takes one message off recipient's count.
+func (s *Store) decUnhandledByLocked(recipient string) {
+	if s.unhandledBy[recipient] <= 1 {
+		delete(s.unhandledBy, recipient)
+		return
+	}
+	s.unhandledBy[recipient]--
+}
+
+// distinctRecipients returns rs without repeats, in first-seen order: a
+// message names each mailbox once for counting, however its list was built.
+func distinctRecipients(rs []string) []string {
+	out := make([]string, 0, len(rs))
+	for _, r := range rs {
+		if !slices.Contains(out, r) {
+			out = append(out, r)
+		}
+	}
+	return out
 }
 
 // SkippedLines reports how many log lines load could not use — corrupt

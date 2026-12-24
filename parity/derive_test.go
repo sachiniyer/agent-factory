@@ -16,6 +16,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/sachiniyer/agent-factory/commands"
@@ -213,12 +214,8 @@ const minWebCalls = 10
 func deriveWebRPCs(t *testing.T) map[string]bool {
 	t.Helper()
 	out := map[string]bool{}
-	for _, path := range webSourceFiles(t) {
-		b, err := os.ReadFile(path)
-		if err != nil {
-			t.Fatalf("read %s: %v", path, err)
-		}
-		calls, unresolved := webRPCCalls(string(b))
+	for _, ws := range parsedWebSources(t) {
+		path, calls, unresolved := ws.path, ws.calls, ws.unresolved
 		if len(unresolved) > 0 {
 			t.Fatalf("%s has af() call(s) whose method cannot be resolved to a string literal or "+
 				"module-level const: %v; the web RPC inventory would be incomplete",
@@ -269,6 +266,55 @@ func webSourceFiles(t *testing.T) []string {
 	return out
 }
 
+// parsedWebSource is one web source read and parsed for af() call sites.
+type parsedWebSource struct {
+	path       string
+	src        string
+	calls      []webRPCCall
+	unresolved []string
+}
+
+var (
+	webSourcesMu  sync.Mutex
+	webSourcesKey string
+	webSources    []parsedWebSource
+)
+
+// parsedWebSources reads and parses the web sources, reusing the last parse
+// while no file was added, removed or changed (#8671 survey, entry 1).
+// TestWebFieldCoverage asks about each RPC in turn, and re-reading and
+// re-parsing all of web/src for every one cost 76–175 s of CPU a run. The key
+// is each file's path, size and modification time, so a test that plants a
+// source (TestWebRPCDerivationResolvesModuleStringConst) still gets it parsed.
+func parsedWebSources(t *testing.T) []parsedWebSource {
+	t.Helper()
+	files := webSourceFiles(t)
+	var key strings.Builder
+	for _, path := range files {
+		info, err := os.Stat(path)
+		if err != nil {
+			t.Fatalf("stat %s: %v", path, err)
+		}
+		fmt.Fprintf(&key, "%s\x00%d\x00%d\n", path, info.Size(), info.ModTime().UnixNano())
+	}
+	webSourcesMu.Lock()
+	defer webSourcesMu.Unlock()
+	if key.String() == webSourcesKey && webSources != nil {
+		return webSources
+	}
+	parsed := make([]parsedWebSource, 0, len(files))
+	for _, path := range files {
+		b, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("read %s: %v", path, err)
+		}
+		calls, unresolved := webRPCCalls(string(b))
+		parsed = append(parsed, parsedWebSource{path: path, src: string(b), calls: calls, unresolved: unresolved})
+	}
+	webSourcesKey, webSources = key.String(), parsed
+	return parsed
+}
+
 // webCallBodyChecked returns the JSON keys the web can set on one RPC, unioned
 // across EVERY call site for that method, plus a fail-closed report of call sites
 // whose body it could not read. The union matters: CreateTab has two sites (a
@@ -292,13 +338,8 @@ func webCallBodyChecked(t *testing.T, method string) (fields []string, unanalyza
 	seen := map[string]bool{}
 	identRe := regexp.MustCompile(`^[A-Za-z_]\w*$`)
 
-	for _, path := range webSourceFiles(t) {
-		b, err := os.ReadFile(path)
-		if err != nil {
-			t.Fatalf("read %s: %v", path, err)
-		}
-		src := string(b)
-		calls, unresolved := webRPCCalls(src)
+	for _, ws := range parsedWebSources(t) {
+		path, src, calls, unresolved := ws.path, ws.src, ws.calls, ws.unresolved
 		for _, identifier := range unresolved {
 			unanalyzable = append(unanalyzable,
 				fmt.Sprintf("af(%s, …) in %s: method is not a module-level string constant",

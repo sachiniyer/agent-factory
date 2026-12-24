@@ -68,6 +68,7 @@ test("a normal PR reports exactly the check names it reported before probe mode"
     [...jobs(PR_YML).values()].map(prName),
     [
       "Lint",
+      "Test shard ${{ matrix.shard }}",
       "Test",
       "Test (Ubuntu 26.04, report-only)",
       "Registry-free image build",
@@ -105,7 +106,7 @@ test("a probe runs the Linux Test job and nothing else", () => {
   }
   const running = [...all.keys()].filter((id) => !skipped.has(id));
   assert.deepEqual(running, ["test"], "a job was added to pr.yml without the probe skip — add `if: ${{ !inputs.probe }}`");
-  assert.equal(all.get("test").if, null, "the test job is the probe; it must not be conditional");
+  assert.equal(all.get("test").if, "always()", "the test job is the probe and the shards' verdict; only always() may condition it");
 });
 
 test("no job reports a probe row under a name a PR run uses", () => {
@@ -169,6 +170,36 @@ test("a dispatch without inputs is still the full run Auto Gate's recovery expec
   assert.match(PR_YML, /^ {6}probe:\n(?: {8}.*\n)*? {8}type: boolean\n {8}default: false$/m);
 });
 
+const SHARD_SCRIPT = fs.readFileSync(path.join(__dirname, "..", "..", "scripts", "ci-test-shard.sh"), "utf8");
+
+/** The go test flags the real Linux run uses: the shard script's flags array. */
+function realFlags() {
+  const m = SHARD_SCRIPT.match(/^flags=\((.*)\)$/m);
+  assert.ok(m, "scripts/ci-test-shard.sh no longer declares flags=(...)");
+  assert.match(SHARD_SCRIPT, /^go test "\$\{flags\[@\]\}" -run "\$re" \.\/daemon\/$/m, "the daemon leg must run with those flags");
+  return m[1].split(" ");
+}
+
+test("Test is green only when every Test shard is, and the shards run the split", () => {
+  // The merge gate reads Test by name, and a ruleset counts a skipped check as
+  // passing. So Test must run whatever the shards did (always()), and fail
+  // unless their result is exactly success: failure, cancelled and skipped all
+  // turn it red (#8671).
+  const all = jobs(PR_YML);
+  const testJob = all.get("test");
+  assert.deepEqual(testJob.needs, ["test-shard"]);
+  const body = testJob.body.join("\n");
+  assert.match(body, /SHARDS: \$\{\{ needs\['test-shard'\]\.result \}\}/);
+  assert.match(body, /if \[ "\$SHARDS" != "success" \]; then/);
+  const shard = all.get("test-shard");
+  assert.equal(shard.if, PROBE_SKIP);
+  const shardBody = shard.body.join("\n");
+  assert.match(shardBody, /^ {8}shard: \[1, 2\]$/m);
+  assert.match(shardBody, /fail-fast: false/);
+  assert.match(shardBody, /run: scripts\/ci-test-shard\.sh "\$SHARD"/);
+  assert.ok(all.get("build").needs.includes("test"), "Build must still stand in for Test");
+});
+
 /** A step's run command within pr.yml's test job, dedented. */
 function stepRun(stepName) {
   const lines = PR_YML.split("\n");
@@ -202,12 +233,11 @@ test("a probe runs go test with the same flags as the real Linux run", () => {
   // A probe that used other flags (no -race, another -timeout) could go green
   // or red where the real run would not. #4556 is moving this budget; whichever
   // of the two lands second must move both.
-  const real = stepRun("Run tests").match(/^go test (.*) \.\/\.\.\.$/);
-  assert.ok(real, "Run tests no longer reads `go test <flags> ./...`");
+  const real = realFlags().join(" ");
   const probeScript = stepRun("Run probe tests");
   const probe = probeScript.match(/^go test (.*) "\$\{run_args\[@\]\}" "\$\{packages\[@\]\}" /m);
   assert.ok(probe, "the probe step no longer reads `go test <flags> \"${run_args[@]}\" \"${packages[@]}\"`");
-  assert.equal(probe[1], real[1]);
+  assert.equal(probe[1], real);
   assert.doesNotMatch(probeScript, /\$\{\{/, "the probe script must read its inputs from env only");
 });
 
@@ -247,7 +277,7 @@ function runProbe({ packages = "", run = "", goOutput = "", goExit = 0 }) {
 const PASSED = "=== RUN   TestDefaultConfig\n--- PASS: TestDefaultConfig (0.00s)\nok  \tx/config\t0.01s\n";
 
 test("probe inputs become go test arguments, and nothing else", () => {
-  const flags = stepRun("Run tests").match(/^go test (.*) \.\/\.\.\.$/)[1].split(" ");
+  const flags = realFlags();
   let got = runProbe({ goOutput: PASSED });
   assert.equal(got.status, 0);
   assert.deepEqual(got.args, ["test", ...flags, "./..."], "no packages means the whole module");

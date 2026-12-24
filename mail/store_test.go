@@ -403,7 +403,7 @@ func TestUnhandledCapRefusesWithoutDropping(t *testing.T) {
 
 	s := openAt(t, dir, time.Now())
 	assert.Equal(t, MaxUnhandledMessages, s.UnhandledCount())
-	_, err := s.Append(testMessage())
+	_, err := s.Append(to("w")) // the full mailbox; another one is TestUnhandledCapIsPerMailbox
 	assert.ErrorIs(t, err, ErrUnhandledCap)
 	// And the old mail is all still there: nothing was dropped to make room.
 	assert.Len(t, s.List(ListFilter{}), MaxUnhandledMessages)

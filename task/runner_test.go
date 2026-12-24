@@ -1125,7 +1125,7 @@ func TestSubmittedTurnVisible(t *testing.T) {
 			}
 			return claudeIdlePane(), nil
 		})
-		if !submittedTurnVisible(context.Background(), instanceReadinessTarget{inst: inst}) {
+		if !watchSubmittedTurn(context.Background(), instanceReadinessTarget{inst: inst}).visible {
 			t.Fatal("in-turn chrome inside the budget must upgrade the verdict")
 		}
 	})
@@ -1134,7 +1134,7 @@ func TestSubmittedTurnVisible(t *testing.T) {
 		inst := newPreviewInstanceWithProgram(t, "claude", func() (string, error) {
 			return claudeIdlePane(), nil
 		})
-		if submittedTurnVisible(context.Background(), instanceReadinessTarget{inst: inst}) {
+		if watchSubmittedTurn(context.Background(), instanceReadinessTarget{inst: inst}).visible {
 			t.Fatal("a merely readable pane must never upgrade sent-unverified")
 		}
 	})
@@ -1179,7 +1179,7 @@ func TestSubmittedTurnVisible(t *testing.T) {
 				inst := newPreviewInstanceWithProgram(t, tc.agent, func() (string, error) {
 					return tc.content, nil
 				})
-				if submittedTurnVisible(context.Background(), instanceReadinessTarget{inst: inst}) {
+				if watchSubmittedTurn(context.Background(), instanceReadinessTarget{inst: inst}).visible {
 					t.Fatal("a row that never ticks is transcript text, not a running turn")
 				}
 			})
@@ -1192,7 +1192,7 @@ func TestSubmittedTurnVisible(t *testing.T) {
 		inst := newPreviewInstanceWithProgram(t, "claude", func() (string, error) {
 			return claudeWorkingPane(fmt.Sprintf("%ds", calls.Add(1))), nil
 		})
-		if !submittedTurnVisible(context.Background(), instanceReadinessTarget{inst: inst}) {
+		if !watchSubmittedTurn(context.Background(), instanceReadinessTarget{inst: inst}).visible {
 			t.Fatal("an advancing timer is the agent's own proof that a turn is running")
 		}
 	})
@@ -1256,7 +1256,7 @@ func TestSubmittedTurnVisible(t *testing.T) {
 					}
 					return tc.frames[n-1], nil
 				})
-				if submittedTurnVisible(context.Background(), instanceReadinessTarget{inst: inst}) {
+				if watchSubmittedTurn(context.Background(), instanceReadinessTarget{inst: inst}).visible {
 					t.Fatal("a row with no earlier self that ticked is transcript text, not a running turn")
 				}
 			})
@@ -1275,7 +1275,7 @@ func TestSubmittedTurnVisible(t *testing.T) {
 					spinner[n%len(spinner)], 5+n, 1+n, n%10),
 				"❯ \n", "  ⏸ manual mode on · esc to interrupt · ← 2 agents\n"), nil
 		})
-		if !submittedTurnVisible(context.Background(), instanceReadinessTarget{inst: inst}) {
+		if !watchSubmittedTurn(context.Background(), instanceReadinessTarget{inst: inst}).visible {
 			t.Fatal("a row whose timer advances is the same row, whatever else repaints on it")
 		}
 	})
@@ -1291,7 +1291,7 @@ func TestSubmittedTurnVisible(t *testing.T) {
 			}
 			return "⠀⡆ Thinking · 4s (esc twice to interrupt)\n", nil
 		})
-		if !submittedTurnVisible(context.Background(), instanceReadinessTarget{inst: inst}) {
+		if !watchSubmittedTurn(context.Background(), instanceReadinessTarget{inst: inst}).visible {
 			t.Fatal("a running turn repaints its timer inside the window")
 		}
 	})
@@ -1304,7 +1304,7 @@ func TestSubmittedTurnVisible(t *testing.T) {
 			n := calls.Add(1)
 			return fmt.Sprintf("⡎⢱ Thinking · %ds (esc twice to interrupt) · (17%dc)\n❭ \n", n+2, n), nil
 		})
-		if !submittedTurnVisible(context.Background(), instanceReadinessTarget{inst: inst}) {
+		if !watchSubmittedTurn(context.Background(), instanceReadinessTarget{inst: inst}).visible {
 			t.Fatal("the current devin status row ticking is the agent's own in-turn proof")
 		}
 	})
@@ -1317,7 +1317,7 @@ func TestSubmittedTurnVisible(t *testing.T) {
 			n := calls.Add(1)
 			return fmt.Sprintf("• Working (%ds • esc to interrupt)\n\n› Ask Codex to do anything\n", n+1), nil
 		})
-		if !submittedTurnVisible(context.Background(), instanceReadinessTarget{inst: inst}) {
+		if !watchSubmittedTurn(context.Background(), instanceReadinessTarget{inst: inst}).visible {
 			t.Fatal("codex's Working row ticking is its in-turn chrome")
 		}
 	})
@@ -1328,7 +1328,7 @@ func TestSubmittedTurnVisible(t *testing.T) {
 		inst := newPreviewInstanceWithProgram(t, "codex", func() (string, error) {
 			return "\x1b[2J\x1b[H› [Pasted Content]\r\n\r\n  esc to interrupt\r\n", nil
 		})
-		if !submittedTurnVisible(context.Background(), instanceReadinessTarget{inst: inst}) {
+		if !watchSubmittedTurn(context.Background(), instanceReadinessTarget{inst: inst}).visible {
 			t.Fatal("codex draws its hint below the composer, where prose cannot reach")
 		}
 	})
@@ -1337,7 +1337,7 @@ func TestSubmittedTurnVisible(t *testing.T) {
 		inst := newPreviewInstanceWithProgram(t, "bash", func() (string, error) {
 			return "✻ Whirring… (2s · esc to interrupt)", nil
 		})
-		if submittedTurnVisible(context.Background(), instanceReadinessTarget{inst: inst}) {
+		if watchSubmittedTurn(context.Background(), instanceReadinessTarget{inst: inst}).visible {
 			t.Fatal("a runtime with no resolved agent has no working signature")
 		}
 	})

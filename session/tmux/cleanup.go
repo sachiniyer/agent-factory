@@ -354,8 +354,13 @@ func CleanupSessions(cmdExec cmd.Executor) error {
 			// other socket was ruled out, and signalling it recovers nothing.
 			// Only identified servers are offered a signal (#7541).
 			socketPath := absentTmuxSocketPath(diagnostic)
-			servers, boundUnidentified, unidentified, unattributed := possibleSocketOwners(socketPath)
+			servers, boundUnidentified, unidentified, unattributed, unsettled := possibleSocketOwners(socketPath)
+			owners := describeSocketOwners(servers, boundUnidentified, unidentified, unattributed)
 			advice := recreateSocketAdvice(servers, boundUnidentified, unidentified, unattributed)
+			if unsettled.count > 0 {
+				owners = withUnsettledSocketTables(owners, unsettled, servers, boundUnidentified, unidentified, unattributed)
+				advice += ". " + unsettledSocketTablesAdvice(unsettled)
+			}
 			if dir := missingSocketDir(socketPath); dir != "" {
 				// The uncertainty a signal cannot clear: a deleted directory
 				// is what leaves the comparison undecidable (#7647). Naming
@@ -367,7 +372,7 @@ func CleanupSessions(cmdExec cmd.Executor) error {
 			return fmt.Errorf("could not list tmux sessions%s, but %s. A server whose socket is removed "+
 				"(a /tmp cleaner will do it) keeps running with its sessions alive, so the missing socket "+
 				"does not prove there are none. Refusing to sweep: no tmux session was killed. %s: %w",
-				tmuxDiagnosticSuffix(err), describeSocketOwners(servers, boundUnidentified, unidentified, unattributed),
+				tmuxDiagnosticSuffix(err), owners,
 				advice, err)
 		}
 		return fmt.Errorf("could not list tmux sessions%s; refusing to sweep with the session set "+

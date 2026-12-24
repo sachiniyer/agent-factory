@@ -176,8 +176,8 @@ func TestClaudeTrustPromptPresent_StyledGateAgreesWithSiblings(t *testing.T) {
 	styledFolder := styledRewordedFolderTrustDialog()
 	require.True(t, claudeTrustPromptPresent(visibleTextOf(styledFolder)),
 		"the gate must agree with its siblings")
-	require.True(t, claudeFolderTrustDialogPresent(visibleTextOf(styledFolder)),
-		"claudeFolderTrustDialogPresent already strips ANSI and detects this")
+	require.True(t, claudeTrustAffirmativeIn(string(visibleTextOf(styledFolder))),
+		"the affirmative label survives ANSI stripping")
 
 	styledMCP := styledMCPDialog()
 	require.True(t, claudeTrustPromptPresent(visibleTextOf(styledMCP)))
@@ -322,6 +322,6 @@ func TestCheckAndHandleTrustPrompt_RealMCPDialogFromMeasuredFixtureDetected(t *t
 	// The gate must report present on the real captured styled bytes.
 	require.True(t, claudeTrustPromptPresent(visibleTextOf(content)),
 		"the real measured styled MCP-server capture must be detected by the gate")
-	require.True(t, claudeFolderTrustDialogPresent(visibleTextOf(content)) || claudeMCPServerDialogOf(visibleTextOf(content)).verdict == claudeMCPServerComplete,
+	require.True(t, claudeTrustAffirmativeIn(string(visibleTextOf(content))) || claudeMCPServerDialogOf(visibleTextOf(content)).verdict == claudeMCPServerComplete,
 		"a sibling already detects the measured capture")
 }

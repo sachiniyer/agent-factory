@@ -73,8 +73,10 @@ const (
 // it can hold appears there whether or not its fd table is readable —
 // measured on Linux 6.17, a non-dumpable same-uid process's
 // /proc/<pid>/net/unix reads in full even though /proc/<pid>/fd and
-// /proc/<pid>/exe refuse. No process becomes a possible owner without a
-// positive tie to the path.
+// /proc/<pid>/exe refuse. "Complete" is a proof, not a single read: the
+// table is not a snapshot, and a read torn by churn can skip a live row, so
+// only a read stableNetUnixTable proved whole may rule anything out. No
+// process becomes a possible owner without a positive tie to the path.
 type UnixSocketSweep struct {
 	// Bound maps a pid to the kernel's own spelling of a socket it holds
 	// whose path is certainly the queried one — a positive tie.
@@ -99,6 +101,19 @@ type UnixSocketSweep struct {
 	Uncovered []int
 	// Unprobed is true when the sweep itself could not run at all.
 	Unprobed bool
+	// Unsettled counts socket tables that were read but never proved whole:
+	// the table changed under every read stableNetUnixTable could spend on
+	// it (#8831). Nobody in such a netns is ruled out — a determinate empty
+	// needs Unsettled == 0 as much as an empty Uncovered — and it is kept
+	// apart from Uncovered so the caller can say the socket is held back by
+	// churn, not by a process it could not read.
+	Unsettled int
+	// UnsettledPending lists, sorted, the listener paths of connections
+	// still waiting to be accepted in the last read of an unsettled table.
+	// A read holding one is never proved whole, so a listener that never
+	// accepts keeps its table unsettled for good; the caller names the path
+	// so the user can find that listener, rather than wait for churn to end.
+	UnsettledPending []string
 
 	// Pending lists the rows match deferred to holder evidence — a spelling
 	// af's own filesystem proved elsewhere, or one it cannot place — each
@@ -165,11 +180,13 @@ type netnsKey struct{ dev, ino uint64 }
 // '@'-led ones included, since a verbatim filesystem spelling "@name" is
 // indistinguishable from an abstract address and only the match can decide.
 //
-// The determinate "nobody holds it" — an empty result with no Uncovered and
-// Unprobed false — rests on coverage: every netns a live same-uid process
-// can occupy produced a complete parse. A live pid whose netns cannot be
-// named and whose own table cannot be read is uncovered; one proved gone,
-// or a kernel thread, can hold nothing either way.
+// The determinate "nobody holds it" — an empty result with no Uncovered, no
+// Unsettled and Unprobed false — rests on coverage: every netns a live
+// same-uid process can occupy produced a complete parse of a read proved
+// whole. A live pid whose netns cannot be named and whose own table cannot
+// be read is uncovered, and a table that changed under every read is
+// unsettled; one proved gone, or a kernel thread, can hold nothing either
+// way.
 //
 // Attribution scans every live same-uid pid's fd table rather than only the
 // pids grouped under a matched row's netns: an SCM_RIGHTS-passed descriptor
@@ -184,6 +201,7 @@ func UnixSocketOwnerSweep(match func(boundPath string) RowMatch) UnixSocketSweep
 		return s
 	}
 	uid := os.Getuid()
+	var settle settleBudget
 	groups := map[netnsKey][]int{}
 	// loosePids are live same-uid pids with no netns key: ones whose table
 	// read directly (covered — each entry in looseTables) and ones it could
@@ -208,12 +226,18 @@ func UnixSocketOwnerSweep(match func(boundPath string) RowMatch) UnixSocketSweep
 		s.SameUID++ // every same-uid entry the census had to classify
 		nfi, nerr := os.Stat(procDir + "/net/unix")
 		if nerr != nil {
-			if data, rerr := os.ReadFile(procDir + "/net/unix"); rerr == nil {
+			data, rerr := stableNetUnixTable(procDir+"/net/unix", &settle)
+			if rerr == nil {
 				// Covered: the table read even though its key could not be
 				// statted. The netns cannot be named, so the rows live under
 				// a per-pid key and attribution scans every unplaced pid.
 				loosePids = append(loosePids, pid)
 				looseTables = append(looseTables, looseTable{data: data, pids: []int{pid}})
+				continue
+			}
+			if errors.Is(rerr, errNetUnixUnsettled) {
+				s.noteUnsettled(rerr)
+				loosePids = append(loosePids, pid)
 				continue
 			}
 			p, lerr := readProc(pid)
@@ -255,13 +279,20 @@ func UnixSocketOwnerSweep(match func(boundPath string) RowMatch) UnixSocketSweep
 		var data []byte
 		var rerr error
 		for _, pid := range pids {
-			data, rerr = os.ReadFile(fmt.Sprintf("/proc/%d/net/unix", pid))
+			data, rerr = stableNetUnixTable(fmt.Sprintf("/proc/%d/net/unix", pid), &settle)
 			if rerr == nil {
 				break
 			}
 			if !errors.Is(rerr, os.ErrNotExist) && !errors.Is(rerr, syscall.ESRCH) {
 				break // a real failure; ENOENT/ESRCH mean this member died — try the next
 			}
+		}
+		if errors.Is(rerr, errNetUnixUnsettled) {
+			// Read, but never provably whole: nobody in this netns is ruled
+			// out, and the sweep says why (#8831). Its pids are still scanned.
+			s.noteUnsettled(rerr)
+			loosePids = append(loosePids, pids...)
+			continue
 		}
 		if rerr != nil {
 			s.Uncovered = append(s.Uncovered, pids...)
@@ -326,6 +357,22 @@ func UnixSocketOwnerSweep(match func(boundPath string) RowMatch) UnixSocketSweep
 	return s
 }
 
+// noteUnsettled counts one table no read could prove whole, and keeps the
+// paths of the waiting connections that held its last read back.
+func (s *UnixSocketSweep) noteUnsettled(err error) {
+	s.Unsettled++
+	var ue *netUnixUnsettledError
+	if !errors.As(err, &ue) {
+		return
+	}
+	for _, p := range ue.pending {
+		if !slices.Contains(s.UnsettledPending, p) {
+			s.UnsettledPending = append(s.UnsettledPending, p)
+		}
+	}
+	slices.Sort(s.UnsettledPending)
+}
+
 // looseTable is a socket table read for a pid whose netns key could not be
 // statted, with the pids the table was read for (and so covers).
 type looseTable struct {
@@ -333,16 +380,28 @@ type looseTable struct {
 	pids []int
 }
 
-// addRows parses one socket table and adds each row match accepted to the
-// sweep's matched-inode set. A table that fails to parse is "could not
+// addRows parses one socket table and adds each bound row match accepted to
+// the sweep's matched-inode set. A table that fails to parse is "could not
 // tell", never "no bound rows": its pids are uncovered.
+//
+// Every row with a Path column is asked about. Bound rows of every state
+// count — a bound socket that never listened still holds the path — and
+// '@'-led rows too: an abstract socket's printed "@name" is
+// indistinguishable from a filesystem path spelled "@name" verbatim, and a
+// filesystem row that is missed is a bound owner nobody counted — the false
+// negative the sweep exists to prevent (#7695). The match decides every
+// row; an abstract name passes it only for a path spelled the same, which is
+// as possible a tie as it is a certain one.
 func (s *UnixSocketSweep) addRows(data []byte, pids []int, match func(string) RowMatch, matched map[string]matchedRow) {
-	rows, err := parseNetUnixBoundRows(data)
+	rows, err := parseNetUnixRows(data)
 	if err != nil {
 		s.Uncovered = append(s.Uncovered, pids...)
 		return
 	}
 	for _, row := range rows {
+		if row.path == "" {
+			continue // unbound: names no path
+		}
 		s.Rows++
 		switch m := match(row.path); m {
 		case RowMatchNone:
@@ -358,53 +417,176 @@ func (s *UnixSocketSweep) addRows(data []byte, pids []int, match func(string) Ro
 	}
 }
 
-// netUnixBoundRow is one filesystem-bound row of a /proc/<pid>/net/unix
-// table: `Num RefCount Protocol Flags Type St Inode [Path]`.
-type netUnixBoundRow struct {
-	inode     string
-	path      string
-	listening bool
+// readNetUnix reads one /proc/<pid>/net/unix table: os.ReadFile, as a
+// package var so a test can script the torn reads a churning table gives.
+var readNetUnix = os.ReadFile
+
+// SetNetUnixReadForTest stands read in for every socket-table read the
+// sweep makes, so a caller's verdict test can feed it a torn reading — the
+// kernel's churn is not a fixture a test can stage reliably (#8831). restore
+// puts the kernel's reads back.
+func SetNetUnixReadForTest(read func(path string) ([]byte, error)) (restore func()) {
+	prev := readNetUnix
+	readNetUnix = read
+	return func() { readNetUnix = prev }
 }
 
-// parseNetUnixBoundRows returns every row whose Path column is non-empty.
-// Bound rows of every state count — a bound socket that never listened
-// still holds the path — with the __SO_ACCEPTCON flag kept for logging.
-// '@'-led rows are kept too: an abstract socket's printed "@name" is
-// indistinguishable from a filesystem path spelled "@name" verbatim, and a
-// filesystem row that is missed is a bound owner nobody counted — the
-// false negative the sweep exists to prevent (#7695). The caller's match
-// decides every row; an abstract name passes it only for a path spelled
-// the same, which is as possible a tie as it is a certain one. Anything
-// not shaped like the table is an error, so a format change reads
-// "could not tell".
-func parseNetUnixBoundRows(data []byte) ([]netUnixBoundRow, error) {
-	lines := strings.Split(string(data), "\n")
-	if len(lines) == 0 || !strings.HasPrefix(lines[0], "Num") {
-		return nil, errors.New("/proc/net/unix: unexpected header")
+// netUnixStableReads bounds the reads stableNetUnixTable spends looking for
+// a pair that proves the earlier read whole. Measured on a development host
+// with ~37 sessions (757 rows, load 14): 779 of 817 trials settled on the
+// second read, 34 on the third, 4 on the fourth, none failed (#8831).
+const netUnixStableReads = 4
+
+// netUnixSettleBudget is the time one sweep may spend on re-reads, across
+// every table it reads; it starts at the sweep's first re-read. The first
+// read of each table is the one the sweep always made. A re-read the budget
+// no longer allows leaves the table unsettled — claimed, as a sweep out of
+// time always is — so the proof adds at most this budget, plus the one read
+// already under way when it runs out, to a sweep.
+const netUnixSettleBudget = 15 * time.Millisecond
+
+// settleBudget is one sweep's netUnixSettleBudget, started on first use.
+// Tables are read one after another, so it needs no lock.
+type settleBudget struct{ deadline time.Time }
+
+// allows reports whether one more re-read fits the budget.
+func (b *settleBudget) allows() bool {
+	if b.deadline.IsZero() {
+		b.deadline = time.Now().Add(netUnixSettleBudget)
+		return true
 	}
-	var rows []netUnixBoundRow
-	for _, line := range lines[1:] {
-		if strings.TrimSpace(line) == "" {
-			continue
+	return time.Now().Before(b.deadline)
+}
+
+// errNetUnixUnsettled: no read of the table could be proved whole. A
+// *netUnixUnsettledError is this error, carrying what held the last read
+// back.
+var errNetUnixUnsettled = errors.New("/proc/net/unix: the table changed under every read, so no read can be proved whole")
+
+// netUnixUnsettledError is errNetUnixUnsettled with the paths of the
+// pending connections the last read held: a read with one can never be the
+// proved read, so when they are still there at the end, they — not churn —
+// are what kept the table unsettled, and the caller names them.
+type netUnixUnsettledError struct{ pending []string }
+
+func (e *netUnixUnsettledError) Error() string {
+	if len(e.pending) == 0 {
+		return errNetUnixUnsettled.Error()
+	}
+	return errNetUnixUnsettled.Error() + "; a connection is still waiting to be accepted on " + strings.Join(e.pending, ", ")
+}
+
+func (e *netUnixUnsettledError) Is(target error) bool { return target == errNetUnixUnsettled }
+
+// stableNetUnixTable reads a socket table and returns a read that provably
+// skipped no row, or an error — never a read that may have (#8831).
+//
+// /proc/net/unix is not a snapshot. The kernel emits it one seq_file buffer
+// (about a page) per read() and, at each read(), resumes by POSITION: a hash
+// bucket and a count of rows into it (unix_seq_start and unix_from_bucket in
+// net/unix/af_unix.c). A row that leaves a bucket between two read() calls,
+// ahead of the resume point, shifts every later row of that bucket back by
+// one, and the first of them is never emitted. That row can be a live
+// listener: measured on Linux 6.1 with ~4000 sockets churning in the netns,
+// one held listener in about 10^4 was missing from a read, and the sweep
+// answered "nobody holds it" for a path whose binder was alive.
+//
+// A skip leaves a witness. The row R whose departure caused it sat ahead of
+// the resume point, so the torn read had already emitted it; and R cannot
+// read the same afterwards: closed, its inode is gone; rehashed by bind()
+// or autobind, its Path column changed from empty (a socket binds once, and
+// nothing moves it back). So a read A every one of whose (inode, path) rows
+// reappears in a later read B lost nothing to churn — PROVIDED each of A's
+// keys names one socket, so that its reappearance is R's own and not a
+// twin's. Every row with a nonzero inode does: the inode is the sockfs
+// inode, unique among live sockets short of a 2^32 get_next_ino wrap.
+//
+// A row with inode 0 does not. It is a connection waiting in a listener's
+// queue: unix_stream_connect creates the server-side socket with no struct
+// socket until accept() grafts one, so sock_i_ino() prints 0, beside the
+// listener's own path. Two waiting connections to one listener print the
+// same (0, path), and one can leave — accepted, then closed; or released
+// with its listener — while the other keeps its key alive in B. That was
+// reproduced on Linux 6.1: a torn read missing a live listener whose every
+// key reappeared in the next read (#8832). So a read holding any
+// inode-0 row is never A; the table is read again. Inode-0 rows in B are
+// harmless: B only has to show A's keys. The Num column (the socket's
+// address) cannot stand in for the inode: the slab reuses a freed address
+// at once, and an unprivileged reader sees it zeroed.
+//
+// Rows added in B do not matter: an insertion lands at a bucket's head and
+// repeats a row, it never hides one. A table that never yields such a pair
+// within netUnixStableReads, or within the sweep's settle budget, is
+// errNetUnixUnsettled — naming the pending connections, if the last read
+// still held one — and the sweep counts it Unsettled: a possible owner,
+// never a determinate empty. A listener that never accepts leaves its
+// waiting connection there for good, and the table with it unsettled:
+// the safe side, and the refusal names that listener's path.
+//
+// One limit is accepted, not closed (#8832): the table is text, and a
+// socket bound to a name holding a newline prints a forged line that can
+// carry a departed row's key into B. That takes a hostile local user in
+// the same network namespace who also wins the race between two reads;
+// reading the table through sock_diag, whose records cannot be forged,
+// would close it.
+func stableNetUnixTable(path string, budget *settleBudget) ([]byte, error) {
+	prev, err := readNetUnix(path)
+	if err != nil {
+		return nil, err
+	}
+	prevRows, prevPending, err := netUnixRowKeys(prev)
+	if err != nil {
+		return nil, err
+	}
+	for range netUnixStableReads - 1 {
+		if !budget.allows() {
+			return nil, &netUnixUnsettledError{pending: prevPending}
 		}
-		fields, rest := leadingFields(line, 7)
-		if len(fields) < 7 {
-			return nil, fmt.Errorf("/proc/net/unix: short row %q", line)
-		}
-		if rest == "" {
-			continue
-		}
-		flags, err := strconv.ParseUint(fields[3], 16, 32)
+		cur, err := readNetUnix(path)
 		if err != nil {
-			return nil, fmt.Errorf("/proc/net/unix: bad flags in row %q", line)
+			return nil, err
 		}
-		rows = append(rows, netUnixBoundRow{
-			inode:     fields[6],
-			path:      rest,
-			listening: flags&soAcceptConnLinux != 0,
-		})
+		curRows, curPending, err := netUnixRowKeys(cur)
+		if err != nil {
+			return nil, err
+		}
+		if len(prevPending) == 0 && rowsReappear(prevRows, curRows) {
+			return prev, nil
+		}
+		prev, prevRows, prevPending = cur, curRows, curPending
 	}
-	return rows, nil
+	return nil, &netUnixUnsettledError{pending: prevPending}
+}
+
+// netUnixRowKeys returns every row of a socket table as an (inode, path)
+// key — unbound rows included, since an unbound socket shares the buckets a
+// skip happens in — and the sorted, distinct paths of its inode-0 rows, the
+// connections still waiting to be accepted, which no read may be proved
+// whole with. A malformed table is an error (parseNetUnixRows).
+func netUnixRowKeys(data []byte) (keys map[string]bool, pending []string, err error) {
+	rows, err := parseNetUnixRows(data)
+	if err != nil {
+		return nil, nil, err
+	}
+	keys = make(map[string]bool, len(rows))
+	for _, row := range rows {
+		if row.inode == "0" && !slices.Contains(pending, row.path) {
+			pending = append(pending, row.path)
+		}
+		keys[row.inode+"\x00"+row.path] = true
+	}
+	slices.Sort(pending)
+	return keys, pending, nil
+}
+
+// rowsReappear reports whether every key of a is in b.
+func rowsReappear(a, b map[string]bool) bool {
+	for k := range a {
+		if !b[k] {
+			return false
+		}
+	}
+	return true
 }
 
 // socketInodeHolders scans /proc/<pid>/fd for socket:[inode] links naming

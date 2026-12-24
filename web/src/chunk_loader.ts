@@ -20,3 +20,10 @@ export function chunkLoader<M>(load: () => Promise<M>) {
     loading.then((m) => { if (stillWanted()) open(m); }, failed);
   };
 }
+
+/** Imports the lazy chunk at `path`, a dist path relative to the shell such
+ *  as "./lazy/task-form.js". A computed specifier keeps esbuild from inlining
+ *  the chunk into the shell. */
+export function importLazyChunk<M>(path: string): Promise<M> {
+  return import(new URL(path, import.meta.url).href) as Promise<M>;
+}

@@ -87,7 +87,7 @@ func composerInputStartCol(row string) int {
 		rest = rest[size:]
 	}
 	r, size := utf8.DecodeRuneInString(rest)
-	if r != '❯' && r != '›' && r != '❭' && r != '>' {
+	if !isComposerGlyphRune(r) {
 		return -1
 	}
 	col += xansi.StringWidth(string(r))

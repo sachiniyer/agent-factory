@@ -241,21 +241,6 @@ func isServiceWorkerScript(r *http.Request) bool {
 		strings.EqualFold(r.Header.Get("Sec-Fetch-Dest"), "serviceworker")
 }
 
-// writeTabPortExpiredPage is the notice a pool port answers when its key is stale,
-// worded for the kind of tab behind it.
-func writeTabPortExpiredPage(w http.ResponseWriter, web bool) {
-	if web {
-		writeTabNoticePage(w, "Tab address expired",
-			"This web tab needs a fresh key — reload the af web UI to reopen it.", false)
-		return
-	}
-	writeEditorPortExpiredPage(w)
-}
-
-// tabOriginResponse is POST /v1/tab-origin's answer: the same shape as
-// /v1/editor-origin's, so the web UI follows one path for both kinds.
-type tabOriginResponse = editorOriginResponse
-
 // tabOriginHandler answers POST /v1/tab-origin?session=<sid>&tab=<tab id> on the
 // control listener, behind the operator token like every control route: a pool
 // port for one local web tab, and a single-use bootstrap URL on it. POST so a
@@ -301,7 +286,9 @@ func (cs *controlServer) tabOriginHandler(w http.ResponseWriter, r *http.Request
 	}
 	origin := poolPortOrigin(r, port)
 	w.Header().Set("Cache-Control", "no-store")
-	writeHTTPSuccess(w, r, tabOriginResponse{
+	// The same shape as /v1/editor-origin's answer, so the web UI follows one
+	// path for both kinds of tab.
+	writeHTTPSuccess(w, r, editorOriginResponse{
 		Origin:       origin,
 		BootstrapURL: origin + editorPortBootstrapPath + "?t=" + url.QueryEscape(tok),
 		Port:         port,
@@ -444,7 +431,13 @@ func writePoolPortExpired(w http.ResponseWriter, status int, web bool) {
 	if status != 0 {
 		w.WriteHeader(status)
 	}
-	writeTabPortExpiredPage(w, web)
+	// Worded for the kind of tab behind the port.
+	if web {
+		writeTabNoticePage(w, "Tab address expired",
+			"This web tab needs a fresh key — reload the af web UI to reopen it.", false)
+		return
+	}
+	writeEditorPortExpiredPage(w)
 }
 
 // tabOriginPoolBindCheck tries, on loopback, each port of a newly saved

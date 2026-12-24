@@ -7,8 +7,8 @@ import (
 )
 
 // Regression tests for the routing bug in answerClaudeTrustPrompt. The route to
-// the Enter tap vs the label-picker was chosen by claudeFolderTrustDialogPresent,
-// a whole-pane strings.Contains of "Yes, I trust this folder". When earlier agent
+// the Enter tap vs the label-picker was chosen by a whole-pane
+// strings.Contains of "Yes, I trust this folder". When earlier agent
 // output on the pane quotes that label anywhere, a live legacy or old-MCP modal
 // — which the picker cannot read — was misrouted into the picker path, which
 // refused without sending a key on every poll. CheckAndHandleTrustPrompt kept
@@ -35,7 +35,7 @@ func TestCheckAndHandleTrustPrompt_QuotedLabelAboveLiveModalStillFiresEnter(t *t
 	}{
 		{
 			// The legacy folder-trust dialog with the affirmative label quoted on
-			// the line above its question. claudeFolderTrustDialogPresent fired
+			// the line above its question. The whole-pane substring check fired
 			// on the quote and the live modal was misrouted into the picker.
 			name: "legacy folder-trust",
 			content: "Yes, I trust this folder\n" +
@@ -46,7 +46,7 @@ func TestCheckAndHandleTrustPrompt_QuotedLabelAboveLiveModalStillFiresEnter(t *t
 		},
 		{
 			// The old single-server MCP modal with the label quoted above its
-			// question. claudeFolderTrustDialogPresent fired on the quote and
+			// question. The whole-pane substring check fired on the quote and
 			// the live modal was misrouted into the picker.
 			name: "old MCP trust",
 			content: "Yes, I trust this folder\n" +

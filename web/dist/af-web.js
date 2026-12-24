@@ -8143,6 +8143,19 @@ function isPhone() {
   return typeof window !== "undefined" && typeof window.matchMedia === "function" && window.matchMedia(PHONE_MEDIA_QUERY).matches;
 }
 
+// src/flash_notice.ts
+function flashNotice(message) {
+  try {
+    const hint = document.createElement("div");
+    hint.className = "af-copy-hint";
+    hint.textContent = message;
+    hint.setAttribute("role", "alert");
+    document.body.appendChild(hint);
+    window.setTimeout(() => hint.remove(), 2500);
+  } catch {
+  }
+}
+
 // src/voice-input.ts
 var INSTEAD = " \u2014 tap the microphone again to dictate with the keyboard instead.";
 var AGAIN = " \u2014 tap the microphone to start again.";
@@ -8655,14 +8668,6 @@ function voiceInput() {
   }, true);
   return voice;
 }
-function toast(message) {
-  const hint = document.createElement("div");
-  hint.className = "af-copy-hint";
-  hint.textContent = message;
-  hint.setAttribute("role", "alert");
-  document.body.appendChild(hint);
-  setTimeout(() => hint.remove(), 2500);
-}
 var LABELS = { idle: "Voice", starting: "Starting\u2026", listening: "Listening", finishing: "Finishing\u2026" };
 function voiceButton(className, target) {
   const voice = voiceInput();
@@ -8696,7 +8701,7 @@ function voiceButton(className, target) {
   button.addEventListener("click", () => {
     const t = target();
     if (t) voice.toggle(t);
-    else toast(VOICE_NO_TERMINAL);
+    else flashNotice(VOICE_NO_TERMINAL);
     paint();
   });
   const unsubscribe = voice.subscribe(paint);
@@ -12587,7 +12592,7 @@ var AttachTerminal = class {
     mark: () => this.inputSeq,
     lineStart: () => this.lineStart,
     continues: () => this.dictated,
-    notice: (message) => this.flashNotice(message),
+    notice: (message) => flashNotice(message),
     focus: () => this.focus(),
     sheet: (copy) => this.keybar.openDictationSheet(copy)
   };
@@ -13985,7 +13990,7 @@ var AttachTerminal = class {
       return;
     }
     if (!this.pendingInput.push(frame)) {
-      this.flashNotice("Terminal disconnected \u2014 typing was not delivered");
+      flashNotice("Terminal disconnected \u2014 typing was not delivered");
       return;
     }
     this.noteQueuedInput(text);
@@ -14004,7 +14009,7 @@ var AttachTerminal = class {
       return;
     }
     if (!this.pendingInput.push(frame)) {
-      this.flashNotice("Terminal disconnected \u2014 typing was not delivered");
+      flashNotice("Terminal disconnected \u2014 typing was not delivered");
     }
   }
   /** Hands the PTY everything typed while the socket was down, in order, then
@@ -14105,19 +14110,7 @@ var AttachTerminal = class {
    *  ancestor. Its component class resolves entirely through the app's semantic
    *  tokens, so it follows the active light/dark/custom theme. */
   flashCopyHint() {
-    this.flashNotice("Copy failed \u2014 clipboard unavailable");
-  }
-  /** The toast itself, for any condition that must not pass silently. */
-  flashNotice(message) {
-    try {
-      const hint = document.createElement("div");
-      hint.className = "af-copy-hint";
-      hint.textContent = message;
-      hint.setAttribute("role", "alert");
-      document.body.appendChild(hint);
-      window.setTimeout(() => hint.remove(), 2500);
-    } catch {
-    }
+    flashNotice("Copy failed \u2014 clipboard unavailable");
   }
 };
 
@@ -14378,13 +14371,13 @@ function chunkLoader(load) {
     }, failed);
   };
 }
+function importLazyChunk(path) {
+  return import(new URL(path, import.meta.url).href);
+}
 
 // src/move_modal_slot.ts
 var MOVE_DIALOG_FAILED = "Couldn't load the move dialog \u2014 check the connection and click again to retry.";
-function importMoveModal() {
-  return import(new URL("./lazy/move-modal.js", import.meta.url).href);
-}
-function moveModalLoader(load = importMoveModal) {
+function moveModalLoader(load = () => importLazyChunk("./lazy/move-modal.js")) {
   return chunkLoader(load);
 }
 
@@ -19636,10 +19629,7 @@ var TasksPane = class {
 
 // src/task_form_slot.ts
 var TASK_FORM_FAILED = "Couldn't load the task form \u2014 check the connection and click again to retry.";
-function importTaskForm() {
-  return import(new URL("./lazy/task-form.js", import.meta.url).href);
-}
-function taskFormLoader(load = importTaskForm) {
+function taskFormLoader(load = () => importLazyChunk("./lazy/task-form.js")) {
   return chunkLoader(load);
 }
 

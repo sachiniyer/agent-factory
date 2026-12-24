@@ -63,7 +63,7 @@ func TestTurnWatch_DevinBootChurnNeverFires(t *testing.T) {
 }
 
 // A status row that APPEARS without ever having ticked is text, not chrome —
-// the same contract submittedTurnVisible applies inside the submit window.
+// the same contract watchSubmittedTurn applies inside the submit window.
 func TestTurnWatch_DevinNewRowNeverFires(t *testing.T) {
 	w := NewTurnWatch("devin", time.Now())
 	frames := []string{

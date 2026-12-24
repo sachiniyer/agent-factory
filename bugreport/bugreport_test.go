@@ -1286,14 +1286,17 @@ func TestBuildIssueDraftBodyIsFinalAfterBudgeting(t *testing.T) {
 			// assertion vacuous.
 			//
 			// The step and line count are sized for the -race preflight budget
-			// (#4464): the sweep used to walk every even length and feed 120
-			// lines per shape — ~400 full scrub+build cycles, ~200s instrumented.
-			// Halving both keeps the same plateau coverage: once the log is deep
-			// enough into the cap that the tail is byte-bound, the encoded body
-			// still lands flush and the nearCap assertion below proves the sweep
-			// reached the boundary rather than skipping over the band.
+			// (#4464). The sweep starts at 96, not 60 (#8671 survey): below 97
+			// characters the tail is bound by issueLogMaxLines, not bytes, so no
+			// shape comes within 40 bytes of the cap for any of these usernames,
+			// and scrubbing after budgeting overflows none of them. From 96 up it
+			// walks exactly the lengths it always did. Those must stay dense: a
+			// scrub moved after the budget overflows only at lengths 132, 205 and
+			// 258, all with the username "and", so a coarser step can miss the
+			// one shape that catches it. The nearCap assertion below proves the
+			// sweep reached the boundary rather than skipping over the band.
 			nearCap := 0
-			for lineLen := 60; lineLen <= 260; lineLen += 4 {
+			for lineLen := 96; lineLen <= 260; lineLen += 4 {
 				var log strings.Builder
 				for i := 0; i < 60; i++ {
 					line := fmt.Sprintf("[DAEMON] INFO:2026/07/16 05:03:33 taskrun.go:100: task %06d reconciled session ", i)

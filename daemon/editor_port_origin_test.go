@@ -68,9 +68,9 @@ func newEditorPortFixture(t *testing.T) *editorPortFixture {
 			m.editorPorts.dropServerLocked(p)
 		}
 	})
-	f.portA, err = m.editorPortFor(f.cs, f.sidA)
+	f.portA, err = m.tabPortFor(f.cs, f.sidA)
 	require.NoError(t, err)
-	f.portB, err = m.editorPortFor(f.cs, f.sidB)
+	f.portB, err = m.tabPortFor(f.cs, f.sidB)
 	require.NoError(t, err)
 	require.NotEqual(t, f.portA, f.portB)
 
@@ -210,7 +210,7 @@ func TestEditorPort_AllocationIsPersistedAndBounded(t *testing.T) {
 	again := newEditorPortOrigins()
 	again.listen = f.m.editorPorts.listen
 	f.m.editorPorts = again
-	pa, err := f.m.editorPortFor(f.cs, f.sidA)
+	pa, err := f.m.tabPortFor(f.cs, f.sidA)
 	require.NoError(t, err)
 	assert.Equal(t, f.portA, pa, "a session keeps its port across a restart")
 	t.Cleanup(func() {
@@ -222,7 +222,7 @@ func TestEditorPort_AllocationIsPersistedAndBounded(t *testing.T) {
 	})
 
 	// A third live session has no port left, and the error names the key.
-	_, err = f.m.editorPortFor(f.cs, "some-other-live-session")
+	_, err = f.m.tabPortFor(f.cs, "some-other-live-session")
 	// "some-other-live-session" is untracked, so its own allocation is not blocked by
 	// reclaim; the pool of two is full of tracked sessions.
 	require.Error(t, err)
@@ -233,7 +233,7 @@ func TestEditorPort_OffByDefaultNamesTheKey(t *testing.T) {
 	t.Setenv("AGENT_FACTORY_HOME", testguard.SocketTempDir(t))
 	m, err := NewManager(config.DefaultConfig())
 	require.NoError(t, err)
-	_, err = m.editorPortFor(&controlServer{manager: m}, "any")
+	_, err = m.tabPortFor(&controlServer{manager: m}, "any")
 	require.ErrorIs(t, err, errEditorPortsOff)
 	assert.Contains(t, err.Error(), "network.tab_origin_ports")
 }
@@ -295,7 +295,7 @@ func TestEditorPort_ReclaimedPortsFirstBootstrapClearsThePreviousOwnersStorage(t
 	require.NotNil(t, oldEpoch)
 
 	// The pool is full (A tracked, ghost gone), so a new session takes ghost's port.
-	port, err := f.m.editorPortFor(f.cs, "newcomer")
+	port, err := f.m.tabPortFor(f.cs, "newcomer")
 	require.NoError(t, err)
 	require.Equal(t, f.portB, port)
 	require.NotEqual(t, oldEpoch.Value, e.epochFor(port), "a reassigned port gets a fresh epoch")
@@ -340,7 +340,7 @@ func TestEditorPort_ReassignmentPrefersTheLongestIdlePort(t *testing.T) {
 	cs := &controlServer{manager: m}
 	var got []int
 	for _, id := range []string{"one", "two", "three"} {
-		p, err := m.editorPortFor(cs, id)
+		p, err := m.tabPortFor(cs, id)
 		require.NoError(t, err)
 		got = append(got, p)
 	}

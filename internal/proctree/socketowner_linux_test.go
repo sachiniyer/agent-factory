@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -141,27 +142,6 @@ func TestUnixSocketOwnerSweepFindsAnUnlinkedBoundSocket(t *testing.T) {
 		"this process's unlinked listener is a certain bound row attributed to it")
 }
 
-// A bound socket's kernel spelling is verbatim — match decides.
-func TestParseNetUnixBoundRows(t *testing.T) {
-	data := []byte("Num       RefCount Protocol Flags    Type St Inode Path\n" +
-		"0000000000000000: 00000002 00000000 00010000 0001 01 12345 /tmp/a.sock\n" +
-		"0000000000000000: 00000002 00000000 00000000 0001 03 12346\n" +
-		"0000000000000000: 00000002 00000000 00000000 0001 03 12347 @abstract\n" +
-		"0000000000000000: 00000002 00000000 00000000 0001 03 12348 /tmp/with space.sock\n")
-	rows, err := parseNetUnixBoundRows(data)
-	require.NoError(t, err)
-	require.Len(t, rows, 3, "every bound row, '@'-led ones included: only unbound rows are left out")
-	require.Equal(t, "12345", rows[0].inode)
-	require.Equal(t, "/tmp/a.sock", rows[0].path)
-	require.True(t, rows[0].listening)
-	require.Equal(t, "@abstract", rows[1].path,
-		"an '@'-led spelling is kept: it may be a filesystem path as easily as an abstract one")
-	require.Equal(t, "/tmp/with space.sock", rows[2].path, "the path is the rest of the row, spaces included")
-
-	_, err = parseNetUnixBoundRows([]byte("garbage\n"))
-	require.Error(t, err, "a table not shaped like /proc/net/unix is could-not-tell")
-}
-
 // A same-uid process whose fd table refuses (a non-dumpable shape, the
 // #7689 R1 regression class) is still ruled out by its netns's complete
 // table: its sockets appear there whether or not its fds can be listed.
@@ -247,7 +227,7 @@ func socketInodeOf(t *testing.T, sock string) string {
 	t.Helper()
 	data, err := os.ReadFile("/proc/self/net/unix")
 	require.NoError(t, err)
-	rows, err := parseNetUnixBoundRows(data)
+	rows, err := parseNetUnixRows(data)
 	require.NoError(t, err)
 	for _, r := range rows {
 		if r.path == sock {
@@ -397,16 +377,21 @@ func TestUnixSocketOwnerSweepCostAt800Processes(t *testing.T) {
 	// finishes: on a loaded runner the 45 ms socketSweepBudget can be spent
 	// before the fd walk reaches this pid (#4217), and the row then degrades
 	// by design to unattributed — ScanComplete=false, which every consumer
-	// routes to "claimed" anyway. A row attributed nowhere on a COMPLETE
-	// scan, or not counted at all, is unclaimed — the scan having missed a
-	// live holder, a real defect, so that is what fails here.
+	// routes to "claimed" anyway. A third claimed state is a sweep that gave
+	// up before it could see the row at all, and said why: this netns's
+	// table never read whole (Unsettled, #8831) or could not be read
+	// (this pid Uncovered). Every caller holds on either, so it is a pass —
+	// but at least one of the 20 sweeps must see the row, or a sweep that
+	// always gives up would pass too. A row attributed nowhere on a COMPLETE
+	// scan, or missing with no stated reason, is unclaimed — the scan having
+	// missed a live holder, a real defect, so that is what fails here.
 	dir := t.TempDir()
 	sock := filepath.Join(dir, "held.sock")
 	ln, err := net.Listen("unix", sock)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = ln.Close() })
 	require.NoError(t, os.Remove(sock))
-	sweepN := 0
+	sweepN, sawRow := 0, 0
 	positive := func() time.Duration {
 		start := time.Now()
 		s := UnixSocketOwnerSweep(func(p string) RowMatch {
@@ -420,19 +405,29 @@ func TestUnixSocketOwnerSweepCostAt800Processes(t *testing.T) {
 		sweepN++
 		attributed := s.Bound[os.Getpid()] == sock
 		degraded := !s.ScanComplete && s.UnattributedBound >= 1
+		selfUncovered := slices.Contains(s.Uncovered, os.Getpid())
+		gaveUp := !s.ScanComplete && !attributed && s.UnattributedBound == 0 && (s.Unsettled > 0 || selfUncovered)
 		branch := "unclaimed"
 		switch {
 		case attributed:
 			branch = "attributed"
 		case degraded:
 			branch = "unattributed"
+		case gaveUp:
+			branch = "gave up"
 		}
-		t.Logf("positive sweep %d: branch=%s ScanComplete=%v Bound[pid]=%q UnattributedBound=%d",
-			sweepN, branch, s.ScanComplete, s.Bound[os.Getpid()], s.UnattributedBound)
-		require.True(t, attributed || degraded,
-			"the bound row must be claimed — attributed to this pid, or degraded to an "+
-				"unattributed bound row under a spent budget: Bound=%v ScanComplete=%v "+
-				"UnattributedBound=%d", s.Bound, s.ScanComplete, s.UnattributedBound)
+		if attributed || degraded {
+			sawRow++
+		}
+		t.Logf("positive sweep %d: branch=%s ScanComplete=%v Bound[pid]=%q UnattributedBound=%d "+
+			"Unsettled=%d UnsettledPending=%q Uncovered=%d (this pid: %v) Rows=%d",
+			sweepN, branch, s.ScanComplete, s.Bound[os.Getpid()], s.UnattributedBound,
+			s.Unsettled, s.UnsettledPending, len(s.Uncovered), selfUncovered, s.Rows)
+		require.True(t, attributed || degraded || gaveUp,
+			"the bound row must be claimed — attributed to this pid, degraded to an "+
+				"unattributed bound row under a spent budget, or not seen on an incomplete sweep "+
+				"that says why: Bound=%v ScanComplete=%v UnattributedBound=%d Unsettled=%d "+
+				"Uncovered has this pid=%v", s.Bound, s.ScanComplete, s.UnattributedBound, s.Unsettled, selfUncovered)
 		return d
 	}
 
@@ -449,4 +444,6 @@ func TestUnixSocketOwnerSweepCostAt800Processes(t *testing.T) {
 	}
 	report("negative (never-bound path)", negative)
 	report("positive (bound holder, fd attribution)", positive)
+	require.Greater(t, sawRow, 0,
+		"every positive sweep gave up before seeing the row: a sweep that never reads a table whole proves nothing")
 }

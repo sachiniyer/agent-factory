@@ -561,7 +561,8 @@ func TestMail_SessionClaimStampsCanonicalTitle(t *testing.T) {
 	assert.NotEmpty(t, got.ID)
 }
 
-// Store full is its own class — api.md wants the cap named, not a generic 500.
+// A full mailbox is its own class — api.md wants the cap named, not a generic
+// 500 — and it refuses only mail to that mailbox (#8833).
 func TestMailSend_UnhandledCapNamesTheFix(t *testing.T) {
 	f := newMailFixture(t)
 	box, err := f.mgr.mailStoreFor(f.repoA)
@@ -578,8 +579,14 @@ func TestMailSend_UnhandledCapNamesTheFix(t *testing.T) {
 	err = f.sendErr(t, SendMailRequest{SessionID: f.me.ID, To: "peer", Body: "one more"})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "unhandled-message cap")
-	assert.Contains(t, err.Error(), "af mail list --unhandled")
+	assert.Contains(t, err.Error(), `mailbox "peer"`, "the refusal names the full mailbox")
+	assert.Contains(t, err.Error(), "`af mail check`", "and what clears it")
+	assert.NotContains(t, err.Error(), "af mail list", "not advice the sender cannot act on")
 	assert.Equal(t, 507, mailHTTPStatus(t, err))
+
+	// peer's full mailbox does not stop mail to me.
+	got := f.send(t, SendMailRequest{SessionID: f.peer.ID, To: "me", Body: "still works"})
+	assert.Equal(t, []string{"me"}, got.Recipients)
 }
 
 // A session titled after a reserved address — "human", or a sender-only

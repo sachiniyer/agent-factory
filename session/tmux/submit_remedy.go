@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
-	"unicode/utf8"
 
 	xansi "github.com/charmbracelet/x/ansi"
 
@@ -453,10 +452,7 @@ func stillChipComposer(boundary, pane string, cursor paneCursorState, chipText s
 	// grid rows, and a row-count check would read its second half as foreign
 	// content. Strip exactly one leading prompt glyph, not one of each — the
 	// payload itself may open with '>'.
-	regionContent := normalizeDelivery(strings.Join(bRegion, ""))
-	if r, size := utf8.DecodeRuneInString(regionContent); r == '❯' || r == '›' || r == '❭' || r == '>' {
-		regionContent = regionContent[size:]
-	}
+	regionContent := afterComposerGlyph(normalizeDelivery(strings.Join(bRegion, "")))
 	if regionContent != chipText {
 		return false, fmt.Sprintf("the composer region at the Enter boundary held %q, not only the bound chip %q", regionContent, chipText)
 	}

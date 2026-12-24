@@ -63,14 +63,14 @@ func TestTabOriginPoolAppliesLive(t *testing.T) {
 	}
 
 	m, cs := poolLiveManager(t, nil)
-	_, err := m.editorPortFor(cs, "s1")
+	_, err := m.tabPortFor(cs, "s1")
 	require.ErrorIs(t, err, errEditorPortsOff, "off until a pool is saved")
 
 	result := savePool(t, m, "9100-9101")
 	assert.Contains(t, result.Applied, tabOriginPortsKey, "the first set")
 	assert.NotContains(t, result.Pending, tabOriginPortsKey)
 	assert.Empty(t, result.Warnings)
-	editor, err := m.editorPortFor(cs, "s1")
+	editor, err := m.tabPortFor(cs, "s1")
 	require.NoError(t, err)
 	assert.Equal(t, 9100, editor)
 	web, err := m.tabPortFor(cs, webTabPortOwner("s2", "t1"))
@@ -79,19 +79,19 @@ func TestTabOriginPoolAppliesLive(t *testing.T) {
 
 	result = savePool(t, m, "9200-9201")
 	assert.Contains(t, result.Applied, tabOriginPortsKey, "a change")
-	editor, err = m.editorPortFor(cs, "s1")
+	editor, err = m.tabPortFor(cs, "s1")
 	require.NoError(t, err)
 	assert.Equal(t, 9200, editor, "the next request moves onto the new pool")
 
 	result = savePool(t, m, "9200-9203")
 	assert.Contains(t, result.Applied, tabOriginPortsKey, "a widening")
-	added, err := m.editorPortFor(cs, "s3")
+	added, err := m.tabPortFor(cs, "s3")
 	require.NoError(t, err)
 	assert.Contains(t, []int{9201, 9202, 9203}, added)
 
 	result = savePool(t, m, "")
 	assert.Contains(t, result.Applied, tabOriginPortsKey, "an unset")
-	_, err = m.editorPortFor(cs, "s1")
+	_, err = m.tabPortFor(cs, "s1")
 	require.ErrorIs(t, err, errEditorPortsOff, "off again with no restart")
 }
 
@@ -107,7 +107,7 @@ func TestTabOriginPoolReportsPortsItCannotBind(t *testing.T) {
 		require.Len(t, result.Warnings, 1)
 		assert.Contains(t, result.Warnings[0], "network.tab_origin_ports: 1 of 3 ports cannot be bound on loopback right now")
 		assert.Contains(t, result.Warnings[0], "9101 (address already in use)")
-		_, err := m.editorPortFor(cs, "s1")
+		_, err := m.tabPortFor(cs, "s1")
 		require.NoError(t, err)
 	})
 
@@ -129,7 +129,7 @@ func TestTabOriginPoolReportsPortsItCannotBind(t *testing.T) {
 	t.Run("a port this daemon already serves is not probed", func(t *testing.T) {
 		m, cs := poolLiveManager(t, nil)
 		savePool(t, m, "9100")
-		_, err := m.editorPortFor(cs, "s1")
+		_, err := m.tabPortFor(cs, "s1")
 		require.NoError(t, err)
 		m.editorPorts.listen = func(int) (net.Listener, error) { return nil, errors.New("must not be called") }
 		result := savePool(t, m, "9100,9105")
