@@ -465,6 +465,6 @@ func TestUnixSocketOwnerSweepCostAt800Processes(t *testing.T) {
 	}
 	report("negative (never-bound path)", negative)
 	report("positive (bound holder, fd attribution)", positive)
-	require.Positive(t, sawRow,
+	require.Greater(t, sawRow, 0,
 		"every positive sweep gave up before seeing the row: a sweep that never reads a table whole proves nothing")
 }
