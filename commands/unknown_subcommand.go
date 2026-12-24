@@ -46,9 +46,12 @@ func Execute(root *cobra.Command, args []string) error {
 
 // isUnknownSubcommand reports whether cobra sent cmd to its help only
 // because it is a group without a Run and a positional word followed it,
-// rather than because --help asked for it.
+// rather than because help was asked for: by --help, or by `help` as the first
+// word (`af mail help`), which printed the group's help before #8842 and
+// still does. A group with a real `help` subcommand never gets here, since
+// cobra resolves that subcommand instead.
 func isUnknownSubcommand(cmd *cobra.Command) bool {
-	if cmd == nil || cmd.Runnable() || !cmd.HasSubCommands() || cmd.Flags().NArg() == 0 {
+	if cmd == nil || cmd.Runnable() || !cmd.HasSubCommands() || cmd.Flags().NArg() == 0 || cmd.Flags().Arg(0) == "help" {
 		return false
 	}
 	help, _ := cmd.Flags().GetBool("help")

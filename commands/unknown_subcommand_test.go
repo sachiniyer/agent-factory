@@ -4,6 +4,9 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"os"
+	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -30,6 +33,66 @@ func commandGroups(root *cobra.Command) []*cobra.Command {
 	}
 	walk(root)
 	return groups
+}
+
+// preserveTree snapshots the state these tests change on the shared rootCmd —
+// every flag's value, the Silence* switches the error paths set, cobra's
+// suggestion distance, the output writers and args — and puts it all back
+// when the test ends, so no other test in the package inherits it.
+func preserveTree(t *testing.T, root *cobra.Command) {
+	t.Helper()
+	type flagState struct {
+		f       *pflag.Flag
+		value   string
+		slice   []string
+		changed bool
+	}
+	type cmdState struct {
+		c                           *cobra.Command
+		silenceErrors, silenceUsage bool
+		suggestionDistance          int
+	}
+	var flags []flagState
+	var cmds []cmdState
+	seen := map[*pflag.Flag]bool{}
+	var walk func(*cobra.Command)
+	walk = func(c *cobra.Command) {
+		cmds = append(cmds, cmdState{c, c.SilenceErrors, c.SilenceUsage, c.SuggestionsMinimumDistance})
+		save := func(f *pflag.Flag) {
+			if seen[f] {
+				return
+			}
+			seen[f] = true
+			st := flagState{f: f, value: f.Value.String(), changed: f.Changed}
+			if sv, ok := f.Value.(pflag.SliceValue); ok {
+				st.slice = sv.GetSlice()
+			}
+			flags = append(flags, st)
+		}
+		c.Flags().VisitAll(save)
+		c.PersistentFlags().VisitAll(save)
+		for _, sub := range c.Commands() {
+			walk(sub)
+		}
+	}
+	walk(root)
+	t.Cleanup(func() {
+		for _, st := range flags {
+			if sv, ok := st.f.Value.(pflag.SliceValue); ok {
+				_ = sv.Replace(st.slice)
+			} else {
+				_ = st.f.Value.Set(st.value)
+			}
+			st.f.Changed = st.changed
+		}
+		for _, st := range cmds {
+			st.c.SilenceErrors, st.c.SilenceUsage = st.silenceErrors, st.silenceUsage
+			st.c.SuggestionsMinimumDistance = st.suggestionDistance
+		}
+		root.SetOut(nil)
+		root.SetErr(nil)
+		root.SetArgs(nil)
+	})
 }
 
 // execFresh runs Execute as a fresh process would: one process parses one
@@ -66,17 +129,13 @@ func hasFlag(cmd *cobra.Command, name string) bool {
 // "unknown command" error on stderr, nothing on stdout, and a non-nil error
 // (exit 1). With --json, where the group takes it, the error is the
 // {data,error} envelope instead. A bare group still prints its help and
-// succeeds.
+// succeeds, and so does `af <group> help`, as before #8842.
 func TestEveryCommandGroupRejectsAnUnknownSubcommand(t *testing.T) {
 	root := NewRootCommand(Options{Version: "0.0.0-test"})
+	preserveTree(t, root)
 	var out, errOut bytes.Buffer
 	root.SetOut(&out)
 	root.SetErr(&errOut)
-	t.Cleanup(func() {
-		root.SetOut(nil)
-		root.SetErr(nil)
-		root.SetArgs(nil)
-	})
 	// Cobra's own help and completion commands join the tree inside Execute.
 	require.NoError(t, execFresh(t, root, "--help"))
 
@@ -119,10 +178,12 @@ func TestEveryCommandGroupRejectsAnUnknownSubcommand(t *testing.T) {
 				require.Equal(t, want, env.Error.Message)
 			}
 
-			out.Reset()
-			errOut.Reset()
-			require.NoError(t, execFresh(t, root, path...), "a bare group is help, not an error")
-			require.Contains(t, out.String(), "Available Commands:")
+			for _, helpArgs := range [][]string{path, append(append([]string{}, path...), "help")} {
+				out.Reset()
+				errOut.Reset()
+				require.NoError(t, execFresh(t, root, helpArgs...), "%v is help, not an error", helpArgs)
+				require.Contains(t, out.String(), "Available Commands:")
+			}
 		})
 	}
 }
@@ -133,14 +194,10 @@ func TestEveryCommandGroupRejectsAnUnknownSubcommand(t *testing.T) {
 // is still help, and an unknown flag is still a flag error.
 func TestUnknownSubcommandEdges(t *testing.T) {
 	root := NewRootCommand(Options{Version: "0.0.0-test"})
+	preserveTree(t, root)
 	var out, errOut bytes.Buffer
 	root.SetOut(&out)
 	root.SetErr(&errOut)
-	t.Cleanup(func() {
-		root.SetOut(nil)
-		root.SetErr(nil)
-		root.SetArgs(nil)
-	})
 	run := func(args ...string) error {
 		out.Reset()
 		errOut.Reset()
@@ -159,4 +216,39 @@ func TestUnknownSubcommandEdges(t *testing.T) {
 	err := run("mail", "--no-such-flag")
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "unknown flag: --no-such-flag", "a flag error stays cobra's")
+}
+
+// Every `af …` command doctor's advice quotes resolves in the real tree: no
+// unknown root command, and no word under a group that names none of its
+// subcommands (#8843 review: hosts.go advised `af daemon start`, which never
+// existed). Words are read up to the first flag or placeholder.
+func TestDoctorAdviceNamesRealCommands(t *testing.T) {
+	root := NewRootCommand(Options{Version: "0.0.0-test"})
+	quoted := regexp.MustCompile("`af( [^`]*)?`")
+	word := regexp.MustCompile(`^[a-z][a-z0-9-]*$`)
+	files, err := filepath.Glob(filepath.Join("..", "doctor", "*.go"))
+	require.NoError(t, err)
+	checked := 0
+	for _, file := range files {
+		if strings.HasSuffix(file, "_test.go") {
+			continue
+		}
+		src, err := os.ReadFile(file)
+		require.NoError(t, err)
+		for _, q := range quoted.FindAllString(string(src), -1) {
+			var words []string
+			for _, f := range strings.Fields(strings.Trim(q, "`"))[1:] {
+				if !word.MatchString(f) {
+					break
+				}
+				words = append(words, f)
+			}
+			cmd, rest, err := root.Find(words)
+			require.NoError(t, err, "%s quotes %s", file, q)
+			require.False(t, !cmd.Runnable() && cmd.HasSubCommands() && len(rest) > 0,
+				"%s quotes %s: %q is not a subcommand of %q", file, q, strings.Join(rest, " "), cmd.CommandPath())
+			checked++
+		}
+	}
+	require.Greater(t, checked, 100, "the scan must actually find doctor's advice")
 }
