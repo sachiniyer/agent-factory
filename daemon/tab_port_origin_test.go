@@ -243,6 +243,7 @@ func TestTabPort_FullPoolReclaimsOnlyGoneTabsAndSaysItIsFull(t *testing.T) {
 	_, err = f.m.tabPortFor(f.cs, f.sid)
 	require.ErrorIs(t, err, errTabPortsFull)
 	assert.Contains(t, err.Error(), "served a web tab")
+	assert.NotContains(t, err.Error(), "belongs to a live tab", "that would be untrue: the port's tab is gone")
 
 	// Another web tab may: the gone tab's port is taken back with a fresh epoch.
 	next := webTabPortOwner(f.sid, "1111111111111111")
@@ -252,6 +253,21 @@ func TestTabPort_FullPoolReclaimsOnlyGoneTabsAndSaysItIsFull(t *testing.T) {
 	assert.NotEqual(t, before, f.m.editorPorts.epochFor(got))
 	assert.Equal(t, f.portA, mustPort(t, f, f.tabA), "a live web tab keeps its port")
 	assert.Equal(t, f.portB, mustPort(t, f, f.tabB), "a live web tab keeps its port")
+}
+
+// An editor refused because the only FREE port served a web tab says so too.
+func TestTabPort_AnEditorRefusedForAFreeWebServedPortSaysWhy(t *testing.T) {
+	f := newWebTabPortFixture(t, "9100-9102")
+	gone := webTabPortOwner(f.sid, "0000000000000000")
+	_, err := f.m.tabPortFor(f.cs, gone)
+	require.NoError(t, err)
+	f.m.editorPorts.mu.Lock()
+	delete(f.m.editorPorts.alloc, gone) // free now, still web-served
+	f.m.editorPorts.mu.Unlock()
+	_, err = f.m.tabPortFor(f.cs, f.sid)
+	require.ErrorIs(t, err, errTabPortsFull)
+	assert.Contains(t, err.Error(), "served a web tab")
+	assert.NotContains(t, err.Error(), "belongs to a live tab")
 }
 
 func TestTabPort_APoolOfLiveTabsIsFull(t *testing.T) {
