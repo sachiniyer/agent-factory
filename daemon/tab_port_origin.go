@@ -167,7 +167,7 @@ func (cs *controlServer) serveWebTabPort(w http.ResponseWriter, r *http.Request,
 	sid, tabID, _ := parseWebTabPortOwner(owner)
 	if err := m.localWebTabPortRefusal(sid, tabID); err != nil {
 		m.editorPorts.invalidate(owner)
-		m.editorPorts.writeExpired(w, owner, 0, true)
+		writePoolPortExpired(w, 0, true)
 		return
 	}
 	if isServiceWorkerScript(r) {
@@ -252,6 +252,10 @@ func (cs *controlServer) tabOriginHandler(w http.ResponseWriter, r *http.Request
 		writeHTTPError(w, r, http.StatusConflict, err)
 		return
 	}
+	if mintFromIPv6Literal(r) {
+		writeHTTPError(w, r, http.StatusConflict, errMintFromIPv6)
+		return
+	}
 	owner := webTabPortOwner(sid, tabID)
 	port, err := m.tabPortFor(cs, owner)
 	if err != nil {
@@ -324,13 +328,12 @@ const maxFramersPerOwner = 4
 
 // framerOriginRe is what a remembered origin may contain once rebuilt from its
 // parsed parts: it goes into a response header, so nothing else gets through.
-var framerOriginRe = regexp.MustCompile(`^https?://[A-Za-z0-9.\-]+(:[0-9]{1,5})?$|^https?://\[[0-9A-Fa-f:.]+\](:[0-9]{1,5})?$`)
+var framerOriginRe = regexp.MustCompile(`^https?://[A-Za-z0-9.\-]+(:[0-9]{1,5})?$`)
 
-// webUIOrigin is the origin of the web UI page that made an authenticated mint
+// mintOriginRaw is the origin of the web UI page that made an authenticated mint
 // request: its Origin header when it names one, otherwise the address the
-// request reached (scheme by requestIsHTTPS, plus Host). "" when neither is a
-// plain http(s) origin.
-func webUIOrigin(r *http.Request) string {
+// request reached (scheme by requestIsHTTPS, plus Host).
+func mintOriginRaw(r *http.Request) string {
 	raw := r.Header.Get("Origin")
 	if raw == "" || raw == "null" {
 		scheme := "http"
@@ -339,6 +342,31 @@ func webUIOrigin(r *http.Request) string {
 		}
 		raw = scheme + "://" + r.Host
 	}
+	return raw
+}
+
+// webUIOrigin is mintOriginRaw normalized for a frame-ancestors source, or "".
+func webUIOrigin(r *http.Request) string {
+	return cspOrigin(mintOriginRaw(r))
+}
+
+// mintFromIPv6Literal reports whether the web UI that is minting was reached at
+// an IPv6 literal. A CSP source expression cannot name one, so the pool port's
+// frame-ancestors could never admit that web UI and every pane would be blank;
+// the mint is refused instead and the tab stays on the mirror (#8818 review).
+func mintFromIPv6Literal(r *http.Request) bool {
+	u, err := url.Parse(mintOriginRaw(r))
+	return err == nil && strings.HasPrefix(u.Host, "[")
+}
+
+// errMintFromIPv6 is that refusal.
+var errMintFromIPv6 = errors.New("a tab cannot get an address of its own when the af web UI is opened at an IPv6 literal, which a frame-ancestors policy cannot name; open the web UI at a host name or an IPv4 address")
+
+// cspOrigin normalizes raw to a scheme://host[:port] a CSP source expression can
+// carry, or "" when it cannot: not http(s), a path, query, fragment or userinfo,
+// an IPv6 literal (CSP has no syntax for one), or any character outside the
+// safe set. It goes into a response header, so nothing else gets through.
+func cspOrigin(raw string) string {
 	u, err := url.Parse(raw)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" ||
 		u.User != nil || (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" {
@@ -377,29 +405,17 @@ func (e *editorPortOrigins) frameAncestors(owner string) string {
 	return strings.TrimSpace("frame-ancestors 'self' " + strings.Join(list, " "))
 }
 
-// writeExpired answers with the expired notice for owner's port, with status
-// when it is not 0.
-//
-// When no web UI origin is known for the owner, which is every owner after a
-// daemon restart or invalidate (the set lives in memory, like the keys), the
-// frame restriction set at the top of the handler is withdrawn for this page.
-// It would hold the notice to 'self', so the pane still showing the tab would
-// get a blank frame instead of "reload the af web UI" (#8818 review). The page
-// carries no secret and nothing to act on; every answer that needs a key keeps
-// the restriction.
-func (e *editorPortOrigins) writeExpired(w http.ResponseWriter, owner string, status int, web bool) {
-	if !e.hasFramers(owner) {
-		w.Header().Del("Content-Security-Policy")
-	}
+// writePoolPortExpired answers with the expired notice for a pool port, with status
+// when it is not 0, and withdraws the frame restriction set at the top of the
+// handler for this page alone (#8818 review). The notice is what a pane shows
+// when its key or its web UI origin went stale: after a daemon restart, an
+// invalidate, or in a second window at another address, so whichever web UI
+// frames it must be able to. It carries no secret and nothing to act on, so
+// anyone may frame it; every answer that needs a key keeps the restriction.
+func writePoolPortExpired(w http.ResponseWriter, status int, web bool) {
+	w.Header().Del("Content-Security-Policy")
 	if status != 0 {
 		w.WriteHeader(status)
 	}
 	writeTabPortExpiredPage(w, web)
-}
-
-// hasFramers reports whether any web UI origin is known for owner.
-func (e *editorPortOrigins) hasFramers(owner string) bool {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	return len(e.framers[owner]) > 0
 }

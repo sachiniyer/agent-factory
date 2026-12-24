@@ -598,7 +598,7 @@ func (cs *controlServer) editorPortHandler(port int, w http.ResponseWriter, r *h
 	// app's own CSP is added beside it by the proxy, and policies intersect.
 	w.Header().Set("Content-Security-Policy", m.editorPorts.frameAncestors(sid))
 	if !ok {
-		m.editorPorts.writeExpired(w, sid, 0, false)
+		writePoolPortExpired(w, 0, false)
 		return
 	}
 	_, _, webTab := parseWebTabPortOwner(sid)
@@ -620,7 +620,7 @@ func (cs *controlServer) editorPortHandler(port int, w http.ResponseWriter, r *h
 	if r.URL.Path == editorPortBootstrapPath && r.Method == http.MethodGet {
 		key, ok := m.editorPorts.consumeBootstrap(r.URL.Query().Get("t"), sid)
 		if !ok {
-			m.editorPorts.writeExpired(w, sid, http.StatusForbidden, webTab)
+			writePoolPortExpired(w, http.StatusForbidden, webTab)
 			return
 		}
 		epoch := m.editorPorts.epochFor(port)
@@ -664,7 +664,7 @@ func (cs *controlServer) editorPortHandler(port int, w http.ResponseWriter, r *h
 		return
 	}
 	if !m.editorPorts.keyMatchesAny(sid, cookieValues(r, editorPortCookieName(port))) {
-		m.editorPorts.writeExpired(w, sid, http.StatusUnauthorized, webTab)
+		writePoolPortExpired(w, http.StatusUnauthorized, webTab)
 		return
 	}
 	if webTab {
@@ -676,7 +676,7 @@ func (cs *controlServer) editorPortHandler(port int, w http.ResponseWriter, r *h
 	tabID, live := m.liveVSCodeTab(sid)
 	if inst == nil || inst.GetLiveness() == session.LiveArchived || !live {
 		m.editorPorts.invalidate(sid)
-		m.editorPorts.writeExpired(w, sid, 0, false)
+		writePoolPortExpired(w, 0, false)
 		return
 	}
 	if stripAfCredentialQuery(w, r) {
@@ -754,6 +754,10 @@ func (cs *controlServer) editorOriginHandler(w http.ResponseWriter, r *http.Requ
 	}
 	if _, live := m.liveVSCodeTab(sid); !live {
 		writeHTTPError(w, r, http.StatusConflict, errors.New("the session has no editor tab"))
+		return
+	}
+	if mintFromIPv6Literal(r) {
+		writeHTTPError(w, r, http.StatusConflict, errMintFromIPv6)
 		return
 	}
 	port, err := m.editorPortFor(cs, sid)

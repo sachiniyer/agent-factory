@@ -598,7 +598,9 @@ func TestTabPort_OnlyTheWebUICanFrameAPoolPort(t *testing.T) {
 	// The daemon's own pages carry it too: the probe (which the web UI frames) and
 	// a refusal.
 	assert.Equal(t, want, f.get(f.portA, editorPortProbePath).Header().Get("Content-Security-Policy"))
-	assert.Equal(t, want, f.get(f.portA, "/a/").Header().Get("Content-Security-Policy"))
+	// The expired notice (no key) may be framed by anyone: it must render in a pane
+	// whose key or origin went stale, and it has no secret.
+	assert.Empty(t, f.get(f.portA, "/a/").Header().Values("Content-Security-Policy"))
 	// Another owner's port knows nothing of these web UIs.
 	assert.Equal(t, "frame-ancestors 'self'", f.get(f.portB, editorPortProbePath).Header().Get("Content-Security-Policy"))
 
@@ -613,7 +615,7 @@ func TestWebUIOrigin(t *testing.T) {
 	for origin, want := range map[string]string{
 		"https://Box.Tailnet.ts.net": "https://box.tailnet.ts.net",
 		"http://127.0.0.1:8899":      "http://127.0.0.1:8899",
-		"http://[::1]:8899":          "http://[::1]:8899",
+		"http://[::1]:8899":          "", // a CSP source cannot name an IPv6 literal
 		"http://x.example/path":      "",
 		"javascript:alert(1)":        "",
 		"http://a b":                 "",
@@ -693,9 +695,36 @@ func TestTabPort_TheExpiredNoticeStaysVisibleAfterARestart(t *testing.T) {
 	// The web UI asks again: everything on the port is held to it once more.
 	mint()
 	want := "frame-ancestors 'self' http://127.0.0.1:8899"
-	assert.Equal(t, want, f.get(f.portA, "/a/", key, epoch).Header().Get("Content-Security-Policy"), "a stale key's notice")
+	assert.Empty(t, f.get(f.portA, "/a/", key, epoch).Header().Values("Content-Security-Policy"), "a stale key's notice is never restricted")
 	key, epoch, _ = f.bootstrap(t, f.tabA, f.portA)
 	served := f.get(f.portA, "/a/", key, epoch)
 	require.Equal(t, http.StatusOK, served.Code)
 	assert.Equal(t, want, served.Result().Header.Values("Content-Security-Policy")[0], "a keyed answer")
+}
+
+// A web UI opened at an IPv6 literal gets no pool port: frame-ancestors cannot
+// name it, so every pane would be blank. The tab stays on the mirror (#8818).
+func TestTabPort_AMintFromAnIPv6LiteralIsRefused(t *testing.T) {
+	f := newWebTabPortFixture(t, "9100-9103")
+	for origin, refused := range map[string]bool{
+		"http://[::1]:8899":     true,
+		"http://127.0.0.1:8899": false,
+	} {
+		req := httptest.NewRequest(http.MethodPost, "/v1/tab-origin?session="+url.QueryEscape(f.sid)+"&tab="+url.QueryEscape(f.tabA), nil)
+		req.Header.Set("Origin", origin)
+		rec := httptest.NewRecorder()
+		f.cs.tabOriginHandler(rec, req)
+		if refused {
+			assert.Equal(t, http.StatusConflict, rec.Code, origin)
+			assert.Contains(t, rec.Body.String(), "IPv6 literal")
+		} else {
+			assert.Equal(t, http.StatusOK, rec.Code, origin)
+		}
+	}
+	// With no Origin, the address the request reached decides.
+	req := httptest.NewRequest(http.MethodPost, "/v1/tab-origin", nil)
+	req.Host = "[::1]:8899"
+	assert.True(t, mintFromIPv6Literal(req))
+	req.Host = "127.0.0.1:8899"
+	assert.False(t, mintFromIPv6Literal(req))
 }
