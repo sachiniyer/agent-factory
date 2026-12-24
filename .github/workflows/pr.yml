@@ -324,11 +324,22 @@ jobs:
       - name: Lint daemon log capture
         run: go test ./scripts/ -run DaemonLogCapture -count=1
 
-  # The one job a probe runs. It runs, so its name is evaluated: a probe's
-  # verdict reads "Test (probe)" and cannot pass for a PR's "Test".
-  test:
-    name: ${{ inputs.probe && 'Test (probe)' || 'Test' }}
+  # The Linux Go suite, in two legs that run at once (#8671). The daemon
+  # package is the long pole: its tests run serially (package-var seams forbid
+  # t.Parallel()) and took ~18 of the job's ~21 minutes. scripts/ci-test-shard.sh
+  # splits its tests between the legs on every run, derived from
+  # `go test -list`, and checks before running that go test itself selects
+  # every listed test in exactly one leg. Leg 1 also runs every other package.
+  # The required verdict is the `test` job below, named Test, which is green
+  # only when both legs are.
+  test-shard:
+    name: Test shard ${{ matrix.shard }}
+    if: ${{ !inputs.probe }}
     runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
     steps:
       - uses: actions/checkout@v6
 
@@ -349,47 +360,69 @@ jobs:
       # one layer down. The macOS runner already ships zsh, so this is Linux-only.
       # Routed through scripts/ci-apt-install.sh so a third-party source in the
       # runner image cannot fail this required check by failing the update (#3774).
+      # Only leg 1 runs internal/shellsuggest, so only it needs zsh.
       - name: Install zsh
+        if: matrix.shard == 1
         timeout-minutes: 25
         run: scripts/ci-apt-install.sh zsh
 
-      # There is deliberately no "warm alpine:3.20" step here any more (#2521),
-      # and no "build the integration base image" step either (#7896). A warm
-      # step used to live in this job alone, which was the whole problem: FOUR
-      # lanes run the full suite — this one, build.yml, auto-release.yml and
-      # stable-release.yml (plus sandbox-e2e.yml and the registry-free job) —
-      # and the warm only ever reached this one. Both observed failures landed
-      # on lanes that never had it, and the test's own "base image is
-      # pre-pulled by CI" message then misattributed them to buildkit
-      # re-resolving a cached tag. The base is now obtained AND built by the
-      # test binary itself (integration/base_image_test.go), once, with retry
-      # and the packages installed under its own labelled budget, so every
-      # lane and every developer machine gets the same guarantee and no
-      # future workflow can forget it.
-
-      # -timeout is explicit rather than Go's default 10m per package (#3580).
-      # That default is a per-package wall the daemon package now sits right on:
-      # 355.666s here, 600.098s on the macOS job in the same run, where it hit
-      # the wall and panicked. A package timeout is not a test failure — Go kills
-      # the binary, names no slow test, and reports every remaining test in the
-      # package as not run — so the budget has to be far enough above the measured
-      # time that only a real wedge reaches it. The number is the macOS step's
-      # (see there for why it is 30m): the tighter of the two budgets picks it,
-      # and one number on both steps means they cannot drift onto different walls
-      # again. Here the daemon package measured 363-587s across nine runs on
-      # 2026-09-17, so 30m is ~3x the slowest. This job carries no
-      # timeout-minutes (GitHub's 360m default), so the Go-side panic and its
-      # goroutine dump always land first here regardless.
+      # There is deliberately no "warm alpine:3.20" step here (#2521), and no
+      # "build the integration base image" step either (#7896): the test binary
+      # obtains and builds its base itself (integration/base_image_test.go), so
+      # every lane gets the same guarantee.
+      #
+      # The flags and the -timeout budget live in the script, which the probe
+      # step below must match (pr-probe.test.js).
       #
       # AF_EXECGROUP_SUDO_TEST opts this throwaway runner in to the one test that
       # starts a root process through passwordless sudo (internal/execgroup,
       # #7074). It runs only with that set and CI=true, so a developer's shell
       # exporting CI never starts one. test-macos sets it too.
       - name: Run tests
-        if: ${{ !inputs.probe }}
         env:
           AF_EXECGROUP_SUDO_TEST: "1"
-        run: go test -v -race -count=1 -timeout 30m ./...
+          SHARD: ${{ matrix.shard }}
+        run: scripts/ci-test-shard.sh "$SHARD"
+
+  # The required Linux verdict, and the one job a probe runs. On a PR it runs
+  # nothing itself: it is green only when every Test shard succeeded, and red
+  # when one failed, was cancelled or was skipped, because the merge gate reads
+  # this name and a skipped check would read as passing. always() keeps it from
+  # being skipped when a shard fails. A probe skips the shards and runs its own
+  # go test here; its verdict reads "Test (probe)" and cannot pass for a PR's
+  # "Test".
+  test:
+    name: ${{ inputs.probe && 'Test (probe)' || 'Test' }}
+    needs: [test-shard]
+    if: always()
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Every Test shard must have succeeded
+        if: ${{ !inputs.probe }}
+        env:
+          SHARDS: ${{ needs['test-shard'].result }}
+        run: |
+          if [ "$SHARDS" != "success" ]; then
+            echo "::error::the Test shards ended '$SHARDS', not success, so Test fails rather than passing without them."
+            exit 1
+          fi
+          echo "Both Test shards succeeded."
+
+      - uses: actions/checkout@v6
+        if: ${{ inputs.probe }}
+
+      - name: Set up Go
+        if: ${{ inputs.probe }}
+        uses: actions/setup-go@v6
+        with:
+          go-version: "1.25"
+          cache: true
+
+      # zsh for internal/shellsuggest, as in leg 1 above.
+      - name: Install zsh
+        if: ${{ inputs.probe }}
+        timeout-minutes: 25
+        run: scripts/ci-apt-install.sh zsh
 
       # A probe's go test (#4563, docs/dev/probe-runs.md). It uses the same flags
       # as Run tests above, so a probe fails the way the real run would, and
@@ -1059,7 +1092,7 @@ jobs:
     # is empty there, so the clause is true. A probe gates nothing, so Build has
     # nothing to stand in for, and running it would only spend a runner on
     # `go build` and repeat the probe's red Test as a second red row.
-    needs: [lint, test, test-systemd, web, registry-free, web-selftest-scope, web-selftest, tui-driver-selftest, perf]
+    needs: [lint, test-shard, test, test-systemd, web, registry-free, web-selftest-scope, web-selftest, tui-driver-selftest, perf]
     if: always() && !inputs.probe
     steps:
       - name: Gate on the jobs this check stands in for
@@ -1069,7 +1102,7 @@ jobs:
           # needs['test-systemd'], not needs.test-systemd: a hyphen in a property
           # path is parsed as subtraction, so the dotted form silently yields an
           # empty string.
-          echo "lint=${{ needs.lint.result }} test=${{ needs.test.result }} test-systemd=${{ needs['test-systemd'].result }} web=${{ needs.web.result }} registry-free=${{ needs['registry-free'].result }}"
+          echo "lint=${{ needs.lint.result }} test-shard=${{ needs['test-shard'].result }} test=${{ needs.test.result }} test-systemd=${{ needs['test-systemd'].result }} web=${{ needs.web.result }} registry-free=${{ needs['registry-free'].result }}"
           echo "web-selftest-scope=${{ needs['web-selftest-scope'].result }} web-selftest=${{ needs['web-selftest'].result }} tui-driver-selftest=${{ needs['tui-driver-selftest'].result }} perf=${{ needs.perf.result }}"
           exit 1
 
