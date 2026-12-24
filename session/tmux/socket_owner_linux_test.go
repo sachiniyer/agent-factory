@@ -396,10 +396,12 @@ func TestSocketOwnerSweepNamesAnUnattributedBoundHolder(t *testing.T) {
 // can run out before the scan reaches the child: the row was admitted, but
 // its holder goes unnamed, so the sweep reports it unattributed — a claim,
 // never a determinate empty (#4217, #8831; 23 of 2300 sweeps in a sandbox with ~4000
-// churning sockets and every core busy, each with the scan cut short). That
-// miss is the budget's documented degradation, not the regression these tests
-// guard, so it is retried; any other miss — a row nobody admitted — fails at
-// once.
+// churning sockets and every core busy, each with the scan cut short). An
+// unsettled sweep — a socket table no read could prove whole, because
+// parallel tests churn sockets or a connection waited unaccepted (#8831) —
+// is the same kind of claim. Both are documented degradations, not the
+// regression these tests guard, so they are retried; any other miss — a row
+// nobody admitted — fails at once.
 func sweepUntilBound(t *testing.T, sock string, pid int) socketSweep {
 	t.Helper()
 	var s socketSweep
@@ -408,9 +410,9 @@ func sweepUntilBound(t *testing.T, sock string, pid int) socketSweep {
 		if _, ok := s.bound[pid]; ok {
 			return s
 		}
-		require.Positive(t, s.unattributedBound+s.unattributedUncertain,
-			"pid %d unnamed and no row left unattributed: the sweep never admitted its row (bound=%v uncertain=%v uncovered=%v)",
-			pid, sortedSweepOwners(s.bound), sortedKeys(s.uncertain), s.uncovered)
+		require.Positive(t, s.unattributedBound+s.unattributedUncertain+s.unsettled,
+			"pid %d unnamed, no row left unattributed and no table unsettled: the sweep never admitted its row "+
+				"(bound=%v uncertain=%v uncovered=%v)", pid, sortedSweepOwners(s.bound), sortedKeys(s.uncertain), s.uncovered)
 	}
 	return s
 }

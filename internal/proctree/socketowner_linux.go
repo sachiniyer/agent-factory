@@ -108,6 +108,12 @@ type UnixSocketSweep struct {
 	// apart from Uncovered so the caller can say the socket is held back by
 	// churn, not by a process it could not read.
 	Unsettled int
+	// UnsettledPending lists, sorted, the listener paths of connections
+	// still waiting to be accepted in the last read of an unsettled table.
+	// A read holding one is never proved whole, so a listener that never
+	// accepts keeps its table unsettled for good; the caller names the path
+	// so the user can find that listener, rather than wait for churn to end.
+	UnsettledPending []string
 
 	// Pending lists the rows match deferred to holder evidence — a spelling
 	// af's own filesystem proved elsewhere, or one it cannot place — each
@@ -230,7 +236,7 @@ func UnixSocketOwnerSweep(match func(boundPath string) RowMatch) UnixSocketSweep
 				continue
 			}
 			if errors.Is(rerr, errNetUnixUnsettled) {
-				s.Unsettled++
+				s.noteUnsettled(rerr)
 				loosePids = append(loosePids, pid)
 				continue
 			}
@@ -284,7 +290,7 @@ func UnixSocketOwnerSweep(match func(boundPath string) RowMatch) UnixSocketSweep
 		if errors.Is(rerr, errNetUnixUnsettled) {
 			// Read, but never provably whole: nobody in this netns is ruled
 			// out, and the sweep says why (#8831). Its pids are still scanned.
-			s.Unsettled++
+			s.noteUnsettled(rerr)
 			loosePids = append(loosePids, pids...)
 			continue
 		}
@@ -349,6 +355,22 @@ func UnixSocketOwnerSweep(match func(boundPath string) RowMatch) UnixSocketSweep
 		}
 	}
 	return s
+}
+
+// noteUnsettled counts one table no read could prove whole, and keeps the
+// paths of the waiting connections that held its last read back.
+func (s *UnixSocketSweep) noteUnsettled(err error) {
+	s.Unsettled++
+	var ue *netUnixUnsettledError
+	if !errors.As(err, &ue) {
+		return
+	}
+	for _, p := range ue.pending {
+		if !slices.Contains(s.UnsettledPending, p) {
+			s.UnsettledPending = append(s.UnsettledPending, p)
+		}
+	}
+	slices.Sort(s.UnsettledPending)
 }
 
 // looseTable is a socket table read for a pid whose netns key could not be
@@ -424,8 +446,25 @@ func (b *settleBudget) allows() bool {
 	return time.Now().Before(b.deadline)
 }
 
-// errNetUnixUnsettled: no read of the table could be proved whole.
+// errNetUnixUnsettled: no read of the table could be proved whole. A
+// *netUnixUnsettledError is this error, carrying what held the last read
+// back.
 var errNetUnixUnsettled = errors.New("/proc/net/unix: the table changed under every read, so no read can be proved whole")
+
+// netUnixUnsettledError is errNetUnixUnsettled with the paths of the
+// pending connections the last read held: a read with one can never be the
+// proved read, so when they are still there at the end, they — not churn —
+// are what kept the table unsettled, and the caller names them.
+type netUnixUnsettledError struct{ pending []string }
+
+func (e *netUnixUnsettledError) Error() string {
+	if len(e.pending) == 0 {
+		return errNetUnixUnsettled.Error()
+	}
+	return errNetUnixUnsettled.Error() + "; a connection is still waiting to be accepted on " + strings.Join(e.pending, ", ")
+}
+
+func (e *netUnixUnsettledError) Is(target error) bool { return target == errNetUnixUnsettled }
 
 // stableNetUnixTable reads a socket table and returns a read that provably
 // skipped no row, or an error — never a read that may have (#8831).
@@ -442,63 +481,90 @@ var errNetUnixUnsettled = errors.New("/proc/net/unix: the table changed under ev
 //
 // A skip leaves a witness. The row R whose departure caused it sat ahead of
 // the resume point, so the torn read had already emitted it; and R cannot
-// read the same afterwards — closed, its inode is gone (sockfs inodes are
-// not reused short of a 2^32 wrap); rehashed by bind(), its Path column
-// changed. So a read A every one of whose (inode, path) rows reappears in a
-// later read B lost nothing to churn, and A is returned. Rows added in B do
-// not matter: an insertion repeats a row, it never hides one. A table that
-// never yields such a pair within netUnixStableReads, or within the sweep's
-// settle budget, is errNetUnixUnsettled, and the sweep counts it Unsettled —
-// a possible owner, never a determinate empty.
+// read the same afterwards: closed, its inode is gone; rehashed by bind()
+// or autobind, its Path column changed from empty (a socket binds once, and
+// nothing moves it back). So a read A every one of whose (inode, path) rows
+// reappears in a later read B lost nothing to churn — PROVIDED each of A's
+// keys names one socket, so that its reappearance is R's own and not a
+// twin's. Every row with a nonzero inode does: the inode is the sockfs
+// inode, unique among live sockets short of a 2^32 get_next_ino wrap.
+//
+// A row with inode 0 does not. It is a connection waiting in a listener's
+// queue: unix_stream_connect creates the server-side socket with no struct
+// socket until accept() grafts one, so sock_i_ino() prints 0, beside the
+// listener's own path. Two waiting connections to one listener print the
+// same (0, path), and one can leave — accepted, then closed; or released
+// with its listener — while the other keeps its key alive in B. That was
+// reproduced on Linux 6.1: a torn read missing a live listener whose every
+// key reappeared in the next read (#8832 review). So a read holding any
+// inode-0 row is never A; the table is read again. Inode-0 rows in B are
+// harmless: B only has to show A's keys. The Num column (the socket's
+// address) cannot stand in for the inode: the slab reuses a freed address
+// at once, and an unprivileged reader sees it zeroed.
+//
+// Rows added in B do not matter: an insertion lands at a bucket's head and
+// repeats a row, it never hides one. A table that never yields such a pair
+// within netUnixStableReads, or within the sweep's settle budget, is
+// errNetUnixUnsettled — naming the pending connections, if the last read
+// still held one — and the sweep counts it Unsettled: a possible owner,
+// never a determinate empty. A listener that never accepts leaves its
+// waiting connection there for good, and the table with it unsettled:
+// the safe side, and the refusal names that listener's path.
 func stableNetUnixTable(path string, budget *settleBudget) ([]byte, error) {
 	prev, err := readNetUnix(path)
 	if err != nil {
 		return nil, err
 	}
-	prevRows, err := netUnixRowKeys(prev)
+	prevRows, prevPending, err := netUnixRowKeys(prev)
 	if err != nil {
 		return nil, err
 	}
 	for range netUnixStableReads - 1 {
 		if !budget.allows() {
-			return nil, errNetUnixUnsettled
+			return nil, &netUnixUnsettledError{pending: prevPending}
 		}
 		cur, err := readNetUnix(path)
 		if err != nil {
 			return nil, err
 		}
-		curRows, err := netUnixRowKeys(cur)
+		curRows, curPending, err := netUnixRowKeys(cur)
 		if err != nil {
 			return nil, err
 		}
-		if rowsReappear(prevRows, curRows) {
+		if len(prevPending) == 0 && rowsReappear(prevRows, curRows) {
 			return prev, nil
 		}
-		prev, prevRows = cur, curRows
+		prev, prevRows, prevPending = cur, curRows, curPending
 	}
-	return nil, errNetUnixUnsettled
+	return nil, &netUnixUnsettledError{pending: prevPending}
 }
 
 // netUnixRowKeys returns every row of a socket table as an (inode, path)
 // key — unbound rows included, since an unbound socket shares the buckets a
-// skip happens in. A malformed table is an error, as in parseNetUnixBoundRows.
-func netUnixRowKeys(data []byte) (map[string]bool, error) {
+// skip happens in — and the sorted, distinct paths of its inode-0 rows, the
+// connections still waiting to be accepted, which no read may be proved
+// whole with. A malformed table is an error, as in parseNetUnixBoundRows.
+func netUnixRowKeys(data []byte) (keys map[string]bool, pending []string, err error) {
 	lines := strings.Split(string(data), "\n")
 	if len(lines) == 0 || !strings.HasPrefix(lines[0], "Num") {
-		return nil, errors.New("/proc/net/unix: unexpected header")
+		return nil, nil, errors.New("/proc/net/unix: unexpected header")
 	}
-	keys := make(map[string]bool, len(lines))
+	keys = make(map[string]bool, len(lines))
 	for _, line := range lines[1:] {
 		if strings.TrimSpace(line) == "" {
 			continue
 		}
 		fields, rest := leadingFields(line, 7)
 		if len(fields) < 7 {
-			return nil, fmt.Errorf("/proc/net/unix: short row %q", line)
+			return nil, nil, fmt.Errorf("/proc/net/unix: short row %q", line)
+		}
+		if fields[6] == "0" && !slices.Contains(pending, rest) {
+			pending = append(pending, rest)
 		}
 		keys[fields[6]+"\x00"+rest] = true
 	}
-	return keys, nil
+	slices.Sort(pending)
+	return keys, pending, nil
 }
 
 // rowsReappear reports whether every key of a is in b.

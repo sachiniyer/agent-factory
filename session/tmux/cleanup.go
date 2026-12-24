@@ -357,9 +357,9 @@ func CleanupSessions(cmdExec cmd.Executor) error {
 			servers, boundUnidentified, unidentified, unattributed, unsettled := possibleSocketOwners(socketPath)
 			owners := describeSocketOwners(servers, boundUnidentified, unidentified, unattributed)
 			advice := recreateSocketAdvice(servers, boundUnidentified, unidentified, unattributed)
-			if unsettled > 0 {
-				owners = withUnsettledSocketTables(owners, servers, boundUnidentified, unidentified, unattributed)
-				advice += ". " + unsettledSocketTablesAdvice
+			if unsettled.count > 0 {
+				owners = withUnsettledSocketTables(owners, unsettled, servers, boundUnidentified, unidentified, unattributed)
+				advice += ". " + unsettledSocketTablesAdvice(unsettled)
 			}
 			if dir := missingSocketDir(socketPath); dir != "" {
 				// The uncertainty a signal cannot clear: a deleted directory

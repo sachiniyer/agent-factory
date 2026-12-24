@@ -98,11 +98,52 @@ func TestSocketVerdictNeverNoOwnerOnATornTable(t *testing.T) {
 		require.False(t, noServerRunningFromAbsent(t, sock),
 			"a table that never read whole rules no owner out")
 		servers, bound, unidentified, unattributed, unsettled := possibleSocketOwners(sock)
-		require.Positive(t, unsettled)
+		require.Positive(t, unsettled.count)
+		require.Empty(t, unsettled.pending)
 		owners := withUnsettledSocketTables(describeSocketOwners(servers, bound, unidentified, unattributed),
-			servers, bound, unidentified, unattributed)
+			unsettled, servers, bound, unidentified, unattributed)
 		require.Equal(t, "a tmux server may be running for this user: the kernel's unix-socket table "+
 			"changed under every read af made, so no process could be ruled out as its owner", owners,
 			"churn alone holds the socket back, and the refusal says so rather than naming a server")
+	})
+
+	t.Run("a departed waiting connection masked by another", func(t *testing.T) {
+		// The #8832 review's shape: the torn read's only departed row is a
+		// waiting connection (0, P), and the next read still holds another
+		// with the same key. Once the queue drains, a read proves itself.
+		p := [2]string{"0", "/run/other/srv"}
+		script(t, func(i int) []byte {
+			switch i {
+			case 1:
+				return tornTable(p)
+			case 2:
+				return tornTable(p, held)
+			}
+			return tornTable(held)
+		})
+		require.False(t, noServerRunningFromAbsent(t, sock),
+			"the masked torn read is never taken as whole")
+		s := probeSocketOwners(sock)
+		_, named := s.bound[os.Getpid()]
+		require.True(t, named || s.unattributedBound > 0, "the listener's row reached the matcher")
+	})
+
+	t.Run("a listener that never accepts", func(t *testing.T) {
+		// Its waiting connection is in every read, so the table never
+		// settles: claimed, and the refusal names the listener's path and
+		// sends the user to find it — never to wait for churn to stop.
+		hung := [2]string{"0", "/run/hung/srv.sock"}
+		script(t, func(int) []byte { return tornTable(hung, held) })
+		require.False(t, noServerRunningFromAbsent(t, sock))
+		servers, bound, unidentified, unattributed, unsettled := possibleSocketOwners(sock)
+		require.Equal(t, []string{hung[1]}, unsettled.pending)
+		owners := withUnsettledSocketTables(describeSocketOwners(servers, bound, unidentified, unattributed),
+			unsettled, servers, bound, unidentified, unattributed)
+		require.Equal(t, "a tmux server may be running for this user: a connection to /run/hung/srv.sock was "+
+			"waiting to be accepted in every read af made of the kernel's unix-socket table, and a waiting "+
+			"connection can hide a socket's departure, so no process could be ruled out as its owner", owners)
+		advice := unsettledSocketTablesAdvice(unsettled)
+		require.Contains(t, advice, "Find the process listening on /run/hung/srv.sock (`ss -xlp` names it)")
+		require.NotContains(t, advice, "churning", "a listener that never accepts is not churn that will pass")
 	})
 }
