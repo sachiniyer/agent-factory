@@ -811,6 +811,19 @@ the current epoch, for example after a daemon restart, keeps its storage. Reassi
 port that has been free longest, which shortens the window in which any browser can still hold an
 old owner's state.
 
+**Service workers are not available in a web tab on its own port.** A page's request for a
+service worker script is refused, so registering one fails. A worker would outlive its tab in
+the browser and, when the port goes to another tab, see that tab's bootstrap before the daemon
+does. An editor's port keeps its workers, which VS Code needs.
+
+**A page of a former owner that is still open keeps its origin.** If a tab's page is still open
+somewhere else, in a second window or a popup it opened, and its port later goes to another tab,
+that page's requests carry the new owner's key once this browser has opened it. So an editor is
+never given a port that has ever served a web tab: preview script could otherwise become
+same-origin with a shell in the worktree. A web tab may be given a port another web tab used;
+close a preview's other windows before deleting it if the next tab's content matters. A web tab
+prefers a port that has already served one, so the ports editors can still use last longer.
+
 Unset (the default), nothing is bound and a remote viewer keeps the same-origin editor. If the
 pool is full (every port belongs to a live session) the editor stays on the same-origin mirror and the daemon's error names
 `network.tab_origin_ports`. Both apply to a local session only: an off-box session's editor

@@ -238,20 +238,95 @@ func TestTabPort_FullPoolReclaimsOnlyGoneTabsAndSaysItIsFull(t *testing.T) {
 	require.NoError(t, err)
 	before := f.m.editorPorts.epochFor(goneport)
 
-	// The live session's editor asks next: the pool is full, so the gone tab's port
-	// is taken back and reissued with a fresh epoch.
-	got, err := f.m.tabPortFor(f.cs, f.sid)
+	// The live session's editor asks next. The only port it could take back served
+	// a web tab, and an editor never takes one: refused, coded, saying why.
+	_, err = f.m.tabPortFor(f.cs, f.sid)
+	require.ErrorIs(t, err, errTabPortsFull)
+	assert.Contains(t, err.Error(), "served a web tab")
+
+	// Another web tab may: the gone tab's port is taken back with a fresh epoch.
+	next := webTabPortOwner(f.sid, "1111111111111111")
+	got, err := f.m.tabPortFor(f.cs, next)
 	require.NoError(t, err)
 	assert.Equal(t, goneport, got)
 	assert.NotEqual(t, before, f.m.editorPorts.epochFor(got))
-
-	// Every port now belongs to a live tab, whatever its kind, and none is taken:
-	// whoever asks last is refused, with the coded error.
-	_, err = f.m.tabPortFor(f.cs, webTabPortOwner(f.sid, "1111111111111111"))
-	require.ErrorIs(t, err, errTabPortsFull)
-	assert.Contains(t, err.Error(), "network.tab_origin_ports")
 	assert.Equal(t, f.portA, mustPort(t, f, f.tabA), "a live web tab keeps its port")
 	assert.Equal(t, f.portB, mustPort(t, f, f.tabB), "a live web tab keeps its port")
+}
+
+func TestTabPort_APoolOfLiveTabsIsFull(t *testing.T) {
+	f := newWebTabPortFixture(t, "9100-9101")
+	_, err := f.m.tabPortFor(f.cs, webTabPortOwner(f.sid, "1111111111111111"))
+	require.ErrorIs(t, err, errTabPortsFull)
+	assert.Contains(t, err.Error(), "belongs to a live tab")
+}
+
+func TestTabPort_AnEditorNeverTakesAPortThatServedAWebTab(t *testing.T) {
+	f := newWebTabPortFixture(t, "9100-9103")
+	// Tabs A and B took two ports. The editor takes a third, never A's or B's.
+	ed, err := f.m.tabPortFor(f.cs, f.sid)
+	require.NoError(t, err)
+	assert.NotEqual(t, f.portA, ed)
+	assert.NotEqual(t, f.portB, ed)
+	assert.False(t, f.m.editorPorts.webServed[ed])
+
+	// A web tab prefers a port that already served one: a gone tab's port before
+	// the untouched fourth.
+	gone := webTabPortOwner(f.sid, "0000000000000000")
+	goneport, err := f.m.tabPortFor(f.cs, gone)
+	require.NoError(t, err)
+	f.m.editorPorts.mu.Lock()
+	delete(f.m.editorPorts.alloc, gone) // freed, still web-served
+	f.m.editorPorts.mu.Unlock()
+	again, err := f.m.tabPortFor(f.cs, webTabPortOwner(f.sid, "2222222222222222"))
+	require.NoError(t, err)
+	assert.Equal(t, goneport, again)
+
+	// Remembered across a restart.
+	reloaded := newEditorPortOrigins()
+	reloaded.mu.Lock()
+	require.NoError(t, reloaded.loadLocked())
+	reloaded.mu.Unlock()
+	for _, p := range []int{f.portA, f.portB, goneport} {
+		assert.True(t, reloaded.webServed[p], "port %d", p)
+	}
+	assert.False(t, reloaded.webServed[ed])
+}
+
+func TestTabPort_AServiceWorkerCannotBeRegisteredOnAWebTabsPort(t *testing.T) {
+	f := newWebTabPortFixture(t, "9100-9103")
+	key, epoch, _ := f.bootstrap(t, f.tabA, f.portA)
+	for _, h := range []map[string]string{
+		{"Service-Worker": "script"},
+		{"Sec-Fetch-Dest": "serviceworker", "Sec-Fetch-Site": "same-origin"},
+	} {
+		req := httptest.NewRequest(http.MethodGet, "/sw.js", nil)
+		for k, v := range h {
+			req.Header.Set(k, v)
+		}
+		rec := f.do(f.portA, req, key, epoch)
+		assert.Equal(t, http.StatusForbidden, rec.Code, "%v", h)
+		assert.Contains(t, rec.Body.String(), "service workers are not available")
+	}
+	f.upA.mu.Lock()
+	for _, h := range f.upA.headers {
+		assert.Empty(t, h.Get("Service-Worker"), "a worker script request reached the dev server")
+	}
+	f.upA.mu.Unlock()
+	// The same file as an ordinary resource is served.
+	assert.Equal(t, http.StatusOK, f.get(f.portA, "/sw.js", key, epoch).Code)
+}
+
+func TestEditorPort_AnEditorKeepsItsServiceWorkers(t *testing.T) {
+	f := newEditorPortFixture(t)
+	a := f.bootstrap(t, f.sidA, f.portA)
+	req := httptest.NewRequest(http.MethodGet, "/stable/static/out/vs/workbench/contrib/webview/browser/pre/service-worker.js", nil)
+	req.Header.Set("Service-Worker", "script")
+	req.AddCookie(a)
+	rec := httptest.NewRecorder()
+	f.cs.editorPortHandler(f.portA, rec, req)
+	assert.Equal(t, http.StatusOK, rec.Code)
+	assert.Equal(t, []string{f.sidA}, f.served)
 }
 
 func mustPort(t *testing.T, f *webTabPortFixture, tab string) int {

@@ -169,6 +169,10 @@ func (cs *controlServer) serveWebTabPort(w http.ResponseWriter, r *http.Request,
 		writeTabPortExpiredPage(w, true)
 		return
 	}
+	if isServiceWorkerScript(r) {
+		writeHTTPError(w, r, http.StatusForbidden, errServiceWorkerRefused)
+		return
+	}
 	if stripAfCredentialQuery(w, r) {
 		return
 	}
@@ -187,6 +191,26 @@ func (cs *controlServer) serveWebTabPort(w http.ResponseWriter, r *http.Request,
 		previewOrigin: true,
 		poolPort:      true,
 	})
+}
+
+// errServiceWorkerRefused is the answer to a web tab's service worker script.
+var errServiceWorkerRefused = errors.New("service workers are not available in a web tab: a worker would outlive the tab and intercept the next tab given this port")
+
+// isServiceWorkerScript reports whether r fetches a service worker's script,
+// for registration or an update check. Every browser marks that request with
+// Service-Worker: script, and Fetch Metadata adds Sec-Fetch-Dest: serviceworker.
+//
+// A web tab's pool port refuses it, so a previewed page can never register a
+// worker (#8816 review). A worker is not removed with the tab: it stays in the
+// browser at scope /, and when the port goes to another tab, the next bootstrap
+// navigation reaches the worker before it reaches the daemon. A hostile page's
+// worker could redeem that single-use token itself and drive the next owner's
+// origin, which may be an editor, and even an ordinary PWA would show the old
+// site in the new tab and keep the clear page from running. An editor's port
+// keeps its workers, which VS Code's webviews need.
+func isServiceWorkerScript(r *http.Request) bool {
+	return strings.EqualFold(r.Header.Get("Service-Worker"), "script") ||
+		strings.EqualFold(r.Header.Get("Sec-Fetch-Dest"), "serviceworker")
 }
 
 // writeTabPortExpiredPage is the notice a pool port answers when its key is stale,
