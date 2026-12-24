@@ -133,7 +133,9 @@ func dismissTrustPrompt(ctx context.Context, target TrustPromptTarget, deliverin
 
 // TrustPromptHoldReporter is a TrustPromptTarget that can say what its trust
 // gate is holding: a dialog it will not answer, on a pane unchanged past the
-// gate's settle time (#7635). The empty string means no settled hold.
+// gate's settle time (#7635), or a hold that raises no notice and so never
+// settles, such as an open Claude Code menu (#8808), named from the gate's
+// last check. The empty string means the gate holds nothing it can name.
 type TrustPromptHoldReporter interface {
 	// TrustPromptHold names the held dialog and the pane size, for example "a
 	// folder-trust dialog it can't read (pane 60×12)".
@@ -187,6 +189,11 @@ func (t instanceTrustTarget) CheckAndHandleTrustPrompt() bool {
 func (t instanceTrustTarget) TrustPromptHold() string {
 	if hold := t.inst.DialogHold(); hold != nil {
 		return hold.Subject()
+	}
+	// A hold that raises no notice (#8808), named from the gate's last check
+	// as the config agent's is.
+	if kind := t.inst.HeldDialogKind(); kind != "" {
+		return tmux.DialogHoldSubject(kind, 0, 0)
 	}
 	return ""
 }
