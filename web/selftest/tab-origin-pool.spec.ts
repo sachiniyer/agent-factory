@@ -400,6 +400,33 @@ test("#8816: a preview cannot frame another pool port, while the web UI can", as
   }
 });
 
+test("#8816: a page on a pool port cannot frame the web UI", async ({ page, baseURL }, info) => {
+  const a = tabName(info, "ua");
+  createTab(a, "a");
+  setPool(pool as string);
+  try {
+    await openSession(page);
+    const frameA = await openTab(page, a);
+    await expect(frameA.locator("#fetch")).toHaveText("data:a");
+    // The page is the same site as the web UI (one host, another port); it tries
+    // to frame the web UI, which would run signed in under its overlay.
+    await frameA.evaluate((src) => {
+      const f = document.createElement("iframe");
+      f.src = src;
+      document.body.append(f);
+    }, `${baseURL}/`);
+    await page.waitForTimeout(3000);
+    for (const child of frameA.childFrames()) {
+      expect(await child.locator("#app").count().catch(() => 0), "the web UI rendered inside a pool-port page").toBe(0);
+    }
+    // The web UI itself, top-level, still loads.
+    await expect(page.locator("#app")).toHaveCount(1);
+  } finally {
+    setPool("");
+    deleteTab(a);
+  }
+});
+
 test("#8816: on plain HTTP, a reused port does not show the former tab's cached page", async ({ page }, info) => {
   expect(lanHost, "web-selftest-entry.sh exports the container's own address as AF_LAN_HOST").toBeTruthy();
   const [lo] = poolRange();
