@@ -31,55 +31,45 @@ const taskMailRefusedLead = "task mail not stored"
 
 // resolveTaskDelivery settles a task run's mode under the per-target lock
 // (task.ResolveDelivery). The stored choice wins. With none, a run is mailed
-// only when af knows the session that will receive it can both read its mail
-// and be woken: it can call this daemon (taskMailUnreadable), and the agent it
+// only to a session that exists and that af knows can both read its mail and
+// be woken: it can call this daemon (taskMailUnreadable), and the agent it
 // runs — the launch command with program_overrides applied — is one the pump
 // can wake. Anything unknown resolves to prompt, the path that needs neither.
 //
-// A missing target is decided before its create, not after: deciding on the
-// created session would mean creating it with no prompt and typing later, and
-// a crash in between would leave a session that never got its run. A create
-// that lands off this machine cannot be known to get a callback before it
-// exists, so it is typed into.
-func (m *Manager) resolveTaskDelivery(repoID, workspace string, req DeliverPromptRequest, exists bool) string {
+// A missing target is created with the prompt, exactly as before the default
+// (#8685 review, P1): a session created without one waits on the pump's first
+// nudge, and a fresh composer's hint is not provably empty in every theme, so
+// that nudge could never come.
+func (m *Manager) resolveTaskDelivery(repoID string, req DeliverPromptRequest, exists bool) string {
 	if req.Deliver != "" {
 		return task.CanonicalDeliver(req.Deliver)
 	}
-	agent := ""
-	if exists {
-		m.mu.Lock()
-		inst := m.instances[daemonInstanceKey(repoID, req.Title)]
-		m.mu.Unlock()
-		if inst == nil || m.taskMailUnreadable(inst) != "" {
-			return task.DeliverPrompt
-		}
-		// The running agent, and the one a relaunch would start: both must
-		// agree, so an override changed since launch is never guessed at.
-		agent = inst.CurrentAgentName()
-		if launchAgent(inst.Path, inst.Program) != agent {
-			agent = ""
-		}
-	} else {
-		if taskCreateLandsOffBox(req, workspace) {
-			return task.DeliverPrompt
-		}
-		program := req.Program
-		if strings.TrimSpace(program) == "" {
-			program, _ = defaultProgramFor(m.Config().DefaultProgram, req.RepoPath)
-		}
-		agent = launchAgent(req.RepoPath, program)
+	if !exists {
+		return task.DeliverPrompt
+	}
+	m.mu.Lock()
+	inst := m.instances[daemonInstanceKey(repoID, req.Title)]
+	m.mu.Unlock()
+	if inst == nil || m.taskMailUnreadable(inst) != "" {
+		return task.DeliverPrompt
+	}
+	// The running agent, and the one a relaunch would start: both must agree,
+	// so an override changed since launch is never guessed at.
+	agent := inst.CurrentAgentName()
+	if launchAgent(inst.Path, inst.Program) != agent {
+		agent = ""
 	}
 	return resolveDefaultDelivery("", req.Title, agent, len(req.Prompt))
 }
 
-// taskCreateLandsOffBox reports whether auto-creating req's missing target
-// would place it anywhere but this machine, or cannot say. It asks the same
-// question the task's real create does, as a task (TaskOrigin): the task's
+// taskCreateLandsOffBox reports whether auto-creating an explicit mail task's
+// missing target would place it anywhere but this machine, or cannot say. It
+// asks the same question the task's real create does, as a task
+// (TaskOrigin), with the host trimmed as that create trims it: the task's
 // --host, else the repo's backend, else local. A personal default_backend
-// plays no part, because task creates never follow it (#8698), so a remote
-// default_backend does not turn a host-less task's mail into typing.
+// plays no part, because task creates never follow it (#8698).
 func taskCreateLandsOffBox(req DeliverPromptRequest, workspace string) bool {
-	kind, err := createBackendKind(CreateSessionRequest{Host: req.Host, TaskOrigin: true}, workspace)
+	kind, err := createBackendKind(CreateSessionRequest{Host: strings.TrimSpace(req.Host), TaskOrigin: true}, workspace)
 	return err != nil || kind != session.BackendLocal
 }
 

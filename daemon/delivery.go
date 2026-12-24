@@ -353,7 +353,7 @@ func (m *Manager) deliverPromptWithOutcome(req DeliverPromptRequest) (string, se
 		return "", session.PromptCouldNotConfirm, false, session.InstanceData{}, notAttempted(fmt.Errorf("target session %q is being deleted; %s", req.Title, notDeliveredMarker))
 	}
 	if req.TaskOrigin && req.TaskID != "" {
-		req.Deliver = m.resolveTaskDelivery(repo.ID, repo.WorkspacePath(), req, exists)
+		req.Deliver = m.resolveTaskDelivery(repo.ID, req, exists)
 	}
 	if req.Deliver == task.DeliverMail {
 		// Mail mode never types: no attach deferral and no limit park apply,

@@ -10,7 +10,8 @@ export function deliverHint(value: string): string {
     case "prompt":
       return "Types the prompt into the target session.";
   }
-  return "Mailed when the target runs claude or codex, otherwise typed into it.";
+  // task.DeliverDefaultSummary, pinned by TestDeliverDefaultSummaryIsSharedByEverySurface.
+  return "Mailed when the target is an existing claude or codex session af can wake, otherwise typed into it (a missing target is created with the prompt).";
 }
 
 /** Why a delivery choice cannot be saved, or null. Mail needs a session to

@@ -312,7 +312,7 @@ func ensureTasksSchemaMigrated(path string) error {
 	if err != nil {
 		return fmt.Errorf("failed to parse tasks file: %w", err)
 	}
-	return nil
+	return repairExplicitPromptChoices(path)
 }
 
 // saveTasks writes tasks without locking. Must be called from within WithFileLock.

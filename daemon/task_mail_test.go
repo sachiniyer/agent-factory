@@ -190,15 +190,17 @@ func TestResolveTaskDelivery_PerTarget(t *testing.T) {
 		{"existing devin target", req("on-devin", "", "", "p"), true, task.DeliverPrompt},
 		{"existing custom-program target", req("on-my-wrapper", "", "", "p"), true, task.DeliverPrompt},
 		{"on record but not loaded", req("ghost", "", "claude", "p"), true, task.DeliverPrompt},
-		{"missing target auto-created as codex", req("new-lane", "", "codex", "p"), false, task.DeliverMail},
+		{"missing target auto-created as codex", req("new-lane", "", "codex", "p"), false, task.DeliverPrompt},
+		{"missing target auto-created as claude", req("new-lane", "", "claude", "p"), false, task.DeliverPrompt},
 		{"missing target auto-created as gemini", req("new-lane", "", "gemini", "p"), false, task.DeliverPrompt},
 		{"target is the operator's address", req("human", "", "claude", "p"), false, task.DeliverPrompt},
+		{"explicit mail to a missing target", req("new-lane", "mail", "claude", "p"), false, task.DeliverMail},
 		{"prompt over the mail body limit", req("me", "", "", strings.Repeat("x", mail.MaxBodyBytes+1)), true, task.DeliverPrompt},
 		{"explicit prompt to claude", req("me", "prompt", "", "p"), true, task.DeliverPrompt},
 		{"explicit mail to gemini", req("on-gemini", "mail", "", "p"), true, task.DeliverMail},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			assert.Equal(t, tc.want, f.mgr.resolveTaskDelivery(f.repoA, f.repoPath, tc.req, tc.exists))
+			assert.Equal(t, tc.want, f.mgr.resolveTaskDelivery(f.repoA, tc.req, tc.exists))
 		})
 	}
 }

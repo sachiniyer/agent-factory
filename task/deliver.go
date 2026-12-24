@@ -82,6 +82,13 @@ func ResolveDelivery(stored, target, agent string, promptBytes int) string {
 	return DeliverMail
 }
 
+// DeliverDefaultSummary is the one phrase every surface uses for a task with
+// no stored choice (#8685 review, P3): the CLI help, af tasks show, the TUI
+// and web pickers, the agent skill text and docs/tasks.md.
+// TestDeliverDefaultSummaryIsSharedByEverySurface pins the copies that cannot
+// import it.
+const DeliverDefaultSummary = "mailed when the target is an existing claude or codex session af can wake, otherwise typed into it (a missing target is created with the prompt)"
+
 // DeliverHint describes a mode's consequence beside UI pickers.
 func DeliverHint(value string) string {
 	switch CanonicalDeliver(value) {
@@ -90,7 +97,7 @@ func DeliverHint(value string) string {
 	case DeliverPrompt:
 		return "types the prompt into the target session"
 	}
-	return "mailed when the target runs claude or codex, otherwise typed into it"
+	return DeliverDefaultSummary
 }
 
 // validateDeliver is ValidateTrigger's delivery-mode rule.

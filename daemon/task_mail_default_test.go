@@ -70,15 +70,15 @@ func TestTaskMailUnreadable_OffBoxNeedsALiveRecordedCallback(t *testing.T) {
 			// target fact (that case is TestExplicitTaskMailToAnUnreadableTargetIsRefused).
 			def := f.mailReq("me", "p")
 			def.Deliver = ""
-			assert.Equal(t, want, f.mgr.resolveTaskDelivery(f.repoA, f.repoPath, def, true))
+			assert.Equal(t, want, f.mgr.resolveTaskDelivery(f.repoA, def, true))
 		})
 	}
 }
 
 // TestResolveTaskDelivery_OverrideDecidesTheAgent: the agent is the one the
 // launch command really starts. An override that turns claude into gemini is
-// typed into, for an existing target and a missing one; an override that
-// keeps codex codex is still mailed.
+// typed into; an override that keeps codex codex is still mailed. A missing
+// target is created with the prompt whatever it would run.
 func TestResolveTaskDelivery_OverrideDecidesTheAgent(t *testing.T) {
 	useRealDeliveryDefault(t)
 	f := newMailFixture(t) // "me" runs claude
@@ -92,25 +92,37 @@ func TestResolveTaskDelivery_OverrideDecidesTheAgent(t *testing.T) {
 		r.Deliver, r.Program = "", program
 		return r
 	}
-	assert.Equal(t, task.DeliverPrompt, f.mgr.resolveTaskDelivery(f.repoA, f.repoPath, req("me", ""), true),
+	assert.Equal(t, task.DeliverPrompt, f.mgr.resolveTaskDelivery(f.repoA, req("me", ""), true),
 		"a claude session whose relaunch would start gemini is not mailed")
-	assert.Equal(t, task.DeliverPrompt, f.mgr.resolveTaskDelivery(f.repoA, f.repoPath, req("new-lane", "claude"), false),
-		"a missing target created through the override runs gemini")
-	assert.Equal(t, task.DeliverMail, f.mgr.resolveTaskDelivery(f.repoA, f.repoPath, req("on-codex", ""), true))
-	assert.Equal(t, task.DeliverMail, f.mgr.resolveTaskDelivery(f.repoA, f.repoPath, req("new-lane", "codex"), false))
+	assert.Equal(t, task.DeliverPrompt, f.mgr.resolveTaskDelivery(f.repoA, req("new-lane", "claude"), false))
+	assert.Equal(t, task.DeliverMail, f.mgr.resolveTaskDelivery(f.repoA, req("on-codex", ""), true))
+	assert.Equal(t, task.DeliverPrompt, f.mgr.resolveTaskDelivery(f.repoA, req("new-lane", "codex"), false))
 }
 
-// TestResolveTaskDelivery_MissingOffBoxTargetIsTyped: a create that would land
-// on a host cannot be known to get a callback before it exists, so it is
-// typed into, never mailed on a guess.
-func TestResolveTaskDelivery_MissingOffBoxTargetIsTyped(t *testing.T) {
+// TestResolveTaskDelivery_MissingTargetIsCreatedWithThePrompt: with no stored
+// choice, a missing target is created with its prompt, on this machine or off
+// it, as before the default (#8685 review, P1): a session created without one
+// waits on a nudge a light-theme or NO_COLOR composer can never prove empty.
+func TestResolveTaskDelivery_MissingTargetIsCreatedWithThePrompt(t *testing.T) {
 	useRealDeliveryDefault(t)
 	f := newMailFixture(t)
 	r := f.mailReq("new-lane", "p")
 	r.Deliver, r.Program = "", "claude"
-	assert.Equal(t, task.DeliverMail, f.mgr.resolveTaskDelivery(f.repoA, f.repoPath, r, false), "a local create is mailed")
+	assert.Equal(t, task.DeliverPrompt, f.mgr.resolveTaskDelivery(f.repoA, r, false))
 	r.Host = "build-box"
-	assert.Equal(t, task.DeliverPrompt, f.mgr.resolveTaskDelivery(f.repoA, f.repoPath, r, false))
+	assert.Equal(t, task.DeliverPrompt, f.mgr.resolveTaskDelivery(f.repoA, r, false))
+}
+
+// The off-box check for an explicit mail task's missing target trims the
+// host as the real create does (#8685 review, P3): a whitespace-only host is
+// no host, so the create is local and the mail is not refused.
+func TestTaskCreateLandsOffBox_TrimsTheHost(t *testing.T) {
+	f := newMailFixture(t)
+	r := f.mailReq("new-lane", "p")
+	r.Host = "   "
+	assert.False(t, taskCreateLandsOffBox(r, f.repoPath))
+	r.Host = "build-box"
+	assert.True(t, taskCreateLandsOffBox(r, f.repoPath))
 }
 
 // An explicit mail choice to a session that cannot read it is refused with
@@ -151,14 +163,14 @@ func TestResolveTaskDelivery_StoredProgramWithFlags(t *testing.T) {
 		return r
 	}
 	assert.Equal(t, "claude", launchAgent(f.repoPath, "claude --resume 0b1c2d --model opus"))
-	assert.Equal(t, task.DeliverMail, f.mgr.resolveTaskDelivery(f.repoA, f.repoPath, req("resumed-claude"), true))
-	assert.Equal(t, task.DeliverMail, f.mgr.resolveTaskDelivery(f.repoA, f.repoPath, req("resumed-codex"), true))
-	assert.Equal(t, task.DeliverPrompt, f.mgr.resolveTaskDelivery(f.repoA, f.repoPath, req("flagged-gemini"), true))
+	assert.Equal(t, task.DeliverMail, f.mgr.resolveTaskDelivery(f.repoA, req("resumed-claude"), true))
+	assert.Equal(t, task.DeliverMail, f.mgr.resolveTaskDelivery(f.repoA, req("resumed-codex"), true))
+	assert.Equal(t, task.DeliverPrompt, f.mgr.resolveTaskDelivery(f.repoA, req("flagged-gemini"), true))
 
 	cfg := config.DefaultConfig()
 	cfg.ProgramOverrides = map[string]string{"claude": "gemini"}
 	require.NoError(t, config.SaveConfig(cfg))
-	assert.Equal(t, task.DeliverMail, f.mgr.resolveTaskDelivery(f.repoA, f.repoPath, req("resumed-claude"), true),
+	assert.Equal(t, task.DeliverMail, f.mgr.resolveTaskDelivery(f.repoA, req("resumed-claude"), true),
 		"a flagged command launches as stored; the claude override names the bare enum only")
 }
 
@@ -186,8 +198,9 @@ func TestExplicitTaskMailToAMissingOffBoxTargetCreatesNothing(t *testing.T) {
 // TestTaskMailDefault_RemoteDefaultBackendStillMailsAHostlessTask: on a
 // machine whose default_backend is remote, a task with no --host still
 // creates its missing target locally — task creates never follow
-// default_backend (#8698) — so its runs are still mailed, and an explicit mail
-// choice is not refused as "created off this machine". A --host still is.
+// default_backend (#8698) — so an explicit mail choice is not refused as
+// "created off this machine" (a --host still is), and an existing local
+// target is still mailed by default.
 func TestTaskMailDefault_RemoteDefaultBackendStillMailsAHostlessTask(t *testing.T) {
 	useRealDeliveryDefault(t)
 	f := newMailFixture(t)
@@ -202,12 +215,10 @@ func TestTaskMailDefault_RemoteDefaultBackendStillMailsAHostlessTask(t *testing.
 	r := f.mailReq("new-lane", "p")
 	r.Deliver, r.Program = "", "claude"
 	assert.False(t, taskCreateLandsOffBox(r, f.repoPath), "a host-less task's create stays on this machine")
-	assert.Equal(t, task.DeliverMail, f.mgr.resolveTaskDelivery(f.repoA, f.repoPath, r, false),
-		"the default still mails a host-less task's missing target")
-	assert.Equal(t, task.DeliverMail, f.mgr.resolveTaskDelivery(f.repoA, f.repoPath, f.mailReq("me", "p"), true))
+	assert.Equal(t, task.DeliverMail, f.mgr.resolveTaskDelivery(f.repoA, f.mailReq("me", "p"), true))
 	def := f.mailReq("me", "p")
 	def.Deliver = ""
-	assert.Equal(t, task.DeliverMail, f.mgr.resolveTaskDelivery(f.repoA, f.repoPath, def, true),
+	assert.Equal(t, task.DeliverMail, f.mgr.resolveTaskDelivery(f.repoA, def, true),
 		"an existing local target is mailed whatever default_backend says")
 
 	// The whole run for the existing target: stored as mail, nothing typed.
@@ -218,5 +229,4 @@ func TestTaskMailDefault_RemoteDefaultBackendStillMailsAHostlessTask(t *testing.
 
 	r.Host = "build-box"
 	assert.True(t, taskCreateLandsOffBox(r, f.repoPath), "a --host create is off this machine")
-	assert.Equal(t, task.DeliverPrompt, f.mgr.resolveTaskDelivery(f.repoA, f.repoPath, r, false))
 }

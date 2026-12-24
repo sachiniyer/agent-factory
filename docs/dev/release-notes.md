@@ -12,25 +12,37 @@ consult the relevant notes below when preparing the announcement.
 
 - A task with a `target_session` used to type its prompt into that session's
   composer and press Enter on every run. A task that has not chosen a
-  `deliver` mode is now stored as af mail from `task:<id>` when the target
-  runs claude or codex. Once the agent is idle with an empty composer, af types
-  one line telling it to run `af mail check`. This applies to existing tasks
-  too.
+  `deliver` mode is now stored as af mail from `task:<id>` when the target is
+  an existing claude or codex session af can wake. Once the agent is idle with
+  an empty composer, af types one line telling it to run `af mail check`. This
+  applies to existing tasks too.
 - Every other target keeps having the prompt typed into it, as before. That
   covers gemini, aider, amp, opencode and devin, whose composers af cannot
   prove empty (judged by the command `program_overrides` really launches),
   custom programs, sessions on another machine without a live af callback
   (docker, `launch_cmd` hooks, a refused or lapsed callback), titles that
-  cannot own a mailbox, and prompts over af mail's 64 KiB limit. Tasks without a target are unchanged. The full
-  table is in [Delivering as mail](../tasks.md#delivering-as-mail).
-- **Upgrade effect:** a task that should keep typing needs
+  cannot own a mailbox, and prompts over af mail's 64 KiB limit. A missing
+  target is still created with the prompt. Tasks without a target are
+  unchanged. The full table is in
+  [Delivering as mail](../tasks.md#delivering-as-mail).
+- **The way back is `--deliver prompt`:** a task that should keep typing needs
   `af tasks update <id> --deliver prompt`. An explicit `prompt` is now stored
   as `prompt` rather than as no choice, and `af` refuses to send it to a daemon
   older than this release, which would store it as no choice. Restart the
   daemon after upgrading (`af daemon restart`).
-- **From the previous release:** that release stored `--deliver prompt` as no
-  choice. If you passed it there, set `--deliver prompt` again after upgrading
-  to keep the task typing.
+- **Upgrading from v1.0.388–v1.0.392:** those releases stored an explicit
+  `--deliver prompt`, and the forms' "Type into the session", as no choice.
+  - When a person switched a task from mail back to typing there, the task's
+    audit trail shows it, and the upgrade sets that task to `prompt` once, with
+    a `daemon-upgrade` entry in its trail (`af tasks show`).
+  - A task **added** with `--deliver prompt` on those releases left no trace,
+    so it now follows the default. Run `af tasks update <id> --deliver prompt`
+    again for it.
+- **Downgrading:** v1.0.388–v1.0.392 erase an explicit `prompt` on any task
+  added or updated while they run. Upgrading again does not repeat the
+  one-time repair, so set `--deliver prompt` again on those tasks afterwards.
+  Mail stored before a downgrade to v1.0.387 or earlier is never nudged there;
+  it waits for `af mail check`.
 
 ## Account-scoped sessions accept a closed set of unattended-mode flags (#8382)
 
