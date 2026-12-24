@@ -281,7 +281,11 @@ func (m *Manager) tabPortFor(cs *controlServer, owner string) (int, error) {
 			// Full: take back ONE port whose owner is gone or archived.
 			var victim string
 			for id, p := range e.alloc {
-				if reclaimable[id] && id != sessionID && usable(p) && (victim == "" || p < e.alloc[victim]) {
+				// Only a port of the CURRENT pool may be taken back. An owner still
+				// holding a port from an earlier, wider pool is reclaimable too, but
+				// handing out its port would bind one the operator no longer declared
+				// (#8816, found by the web selftest).
+				if reclaimable[id] && id != sessionID && inPool[p] && usable(p) && (victim == "" || p < e.alloc[victim]) {
 					victim = id
 				}
 			}

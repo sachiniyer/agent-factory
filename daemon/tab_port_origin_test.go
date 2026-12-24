@@ -489,3 +489,34 @@ func TestTabPort_BootstrapEntersAtTheTargetsPath(t *testing.T) {
 	assert.Contains(t, rec.Body.String(), `location.replace("/app/\u003c/script\u003e.html")`)
 	assert.NotContains(t, rec.Body.String(), "/app/</script>")
 }
+
+// After the pool is narrowed, a full pool takes back only a port inside it, never
+// one an owner still holds from the wider pool before (#8816).
+func TestTabPort_ReclaimStaysInsideTheCurrentPool(t *testing.T) {
+	f := newWebTabPortFixture(t, "9100-9105")
+	// A gone tab holds the lowest port of the wide pool.
+	old := webTabPortOwner(f.sid, "0000000000000000")
+	f.m.editorPorts.mu.Lock()
+	for owner := range f.m.editorPorts.alloc {
+		delete(f.m.editorPorts.alloc, owner)
+	}
+	f.m.editorPorts.mu.Unlock()
+	oldPort, err := f.m.tabPortFor(f.cs, old)
+	require.NoError(t, err)
+	require.Equal(t, 9100, oldPort)
+
+	// Narrow the pool to two ports and fill them with A and B.
+	cfg := *f.m.Config()
+	cfg.TabOriginPorts = "9104-9105"
+	f.m.storeLivePosture(&cfg)
+	pa, err := f.m.tabPortFor(f.cs, webTabPortOwner(f.sid, f.tabA))
+	require.NoError(t, err)
+	pb, err := f.m.tabPortFor(f.cs, webTabPortOwner(f.sid, f.tabB))
+	require.NoError(t, err)
+	assert.ElementsMatch(t, []int{9104, 9105}, []int{pa, pb})
+
+	// A third owner finds the pool full; the gone tab's 9100 is outside it, so it
+	// is not taken back, and the request is refused rather than given 9100.
+	got, err := f.m.tabPortFor(f.cs, webTabPortOwner(f.sid, "1111111111111111"))
+	require.ErrorIs(t, err, errTabPortsFull, "got port %d", got)
+}
