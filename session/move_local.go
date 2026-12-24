@@ -354,19 +354,21 @@ func (i *Instance) TeardownRemoteForMove() error {
 	return nil
 }
 
-// moveBackIgnoredCap bounds how much of a sandbox-chosen list is ever printed.
-const moveBackIgnoredCap = 50
+// MoveBackIgnoredCap bounds how much of a sandbox-chosen list is ever
+// printed: MoveSafeList shows this many entries before "and N more", so it
+// is also the most a discard confirmation can list for consent.
+const MoveBackIgnoredCap = 50
 
 // MoveSafeList renders a list the sandbox chose for a terminal, a log or a
 // reply: each entry quoted and escaped when it holds what must not reach a
 // terminal (moveSafeName),
-// at most moveBackIgnoredCap of them, then how many more.
+// at most MoveBackIgnoredCap of them, then how many more.
 func MoveSafeList(items []string) string {
-	shown := make([]string, 0, min(len(items), moveBackIgnoredCap)+1)
-	for _, p := range items[:min(len(items), moveBackIgnoredCap)] {
+	shown := make([]string, 0, min(len(items), MoveBackIgnoredCap)+1)
+	for _, p := range items[:min(len(items), MoveBackIgnoredCap)] {
 		shown = append(shown, moveSafeName(p))
 	}
-	if more := len(items) - moveBackIgnoredCap; more > 0 {
+	if more := len(items) - MoveBackIgnoredCap; more > 0 {
 		shown = append(shown, fmt.Sprintf("and %d more", more))
 	}
 	return strings.Join(shown, ", ")

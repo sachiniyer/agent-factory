@@ -114,29 +114,9 @@ func skipOSC(raw string, i int) int {
 }
 
 // sgrSetsDim applies one SGR parameter list to current and returns the
-// resulting dim state. "2" sets it only as a standalone attribute — a "2"
-// inside a 38/48/58 extended-color payload is skipped with that payload, the
-// trap sgrSetsReverse documents. "0", "22" (normal intensity) and an empty
-// list clear it.
+// resulting dim state: sgrSetsAttribute for "2", cleared by "22" (normal
+// intensity) — so a "2" inside a 38/48/58 extended-color payload is skipped
+// with that payload, not read as dim.
 func sgrSetsDim(params string, current bool) bool {
-	dim := current
-	tokens := strings.Split(params, ";")
-	for i := 0; i < len(tokens); i++ {
-		switch tokens[i] {
-		case "38", "48", "58":
-			if i+1 < len(tokens) {
-				switch tokens[i+1] {
-				case "5":
-					i += 2 // 5;<palette-index>
-				case "2":
-					i += 4 // 2;<R>;<G>;<B>
-				}
-			}
-		case "", "0", "22":
-			dim = false
-		case "2":
-			dim = true
-		}
-	}
-	return dim
+	return sgrSetsAttribute(params, current, "2", "22")
 }

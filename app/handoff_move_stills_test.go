@@ -19,7 +19,7 @@ import (
 // to confirm, and more ignored entries than the dialog lists for consent.
 func TestMoveDialogDesignScenes(t *testing.T) {
 	configureDesignStillsOutput(t)
-	many := make([]string, moveListCap+12)
+	many := make([]string, session.MoveBackIgnoredCap+12)
 	for i := range many {
 		many[i] = fmt.Sprintf("build/out-%02d.log", i)
 	}

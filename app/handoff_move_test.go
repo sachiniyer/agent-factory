@@ -160,7 +160,7 @@ func TestMoveBackDiscardPastTheCapIsLeftToTheCommand(t *testing.T) {
 		}
 		return out
 	}
-	h := openMoveWithCheck(t, daemon.CheckSessionMoveResponse{Refusals: []string{}, Ignored: names(moveListCap + 2)})
+	h := openMoveWithCheck(t, daemon.CheckSessionMoveResponse{Refusals: []string{}, Ignored: names(session.MoveBackIgnoredCap + 2)})
 	require.Equal(t, moveTooManyNote, h.confirmationOverlay.Pending(), "nothing to confirm")
 	rendered := renderWhole(h)
 	require.Contains(t, rendered, `"worker" has 52 ignored files or folders in the sandbox`)
@@ -173,10 +173,10 @@ func TestMoveBackDiscardPastTheCapIsLeftToTheCommand(t *testing.T) {
 	require.False(t, h.confirmationOverlay.HandleKeyPress(tea.KeyMsg{Type: tea.KeyEnter}))
 	require.Nil(t, h.pendingConfirmMsg, "nothing is sent")
 
-	h = openMoveWithCheck(t, daemon.CheckSessionMoveResponse{Refusals: []string{}, Ignored: names(moveListCap)})
+	h = openMoveWithCheck(t, daemon.CheckSessionMoveResponse{Refusals: []string{}, Ignored: names(session.MoveBackIgnoredCap)})
 	require.Empty(t, h.confirmationOverlay.Pending())
 	require.True(t, h.confirmationOverlay.HandleKeyPress(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("d")}))
-	require.Len(t, h.pendingConfirmMsg.(startMoveMsg).request.DiscardIgnoredPaths, moveListCap)
+	require.Len(t, h.pendingConfirmMsg.(startMoveMsg).request.DiscardIgnoredPaths, session.MoveBackIgnoredCap)
 }
 
 // With nothing ignored the plain confirmation sends no discard list.

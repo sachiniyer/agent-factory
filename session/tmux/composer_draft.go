@@ -94,7 +94,7 @@ func ComposerDraftPresent(content string) (present, provable bool) {
 // composer text — the payload itself may open with '>' (the same discipline
 // stillChipComposer holds).
 func afterComposerGlyph(s string) string {
-	if r, size := utf8.DecodeRuneInString(s); r == '❯' || r == '›' || r == '❭' || r == '>' {
+	if r, size := utf8.DecodeRuneInString(s); isComposerGlyphRune(r) {
 		return s[size:]
 	}
 	return s
@@ -260,7 +260,7 @@ func composerAnchorAmbiguous(rows []string, anchor int) bool {
 			return false
 		}
 		r, _ := utf8.DecodeRuneInString(norm)
-		if r != '❯' && r != '›' && r != '❭' && r != '>' {
+		if !isComposerGlyphRune(r) {
 			return false
 		}
 		if afterComposerGlyph(norm) != "" {
