@@ -155,6 +155,8 @@ type Store struct {
 	syncFile  func(string) error
 
 	now func() time.Time // clock seam for tests; production reads the wall clock
+
+	readOnly bool // built by ReadUnhandledCounts (store_readonly.go)
 }
 
 // Open resolves (creating 0700 if missing) a per-repository mail directory
@@ -233,7 +235,7 @@ func (s *Store) load() error {
 				// loadErr rather than pretending the store is empty.
 				return fmt.Errorf("scan mail log at offset %d: %w", scanned, err)
 			}
-			if len(raw) > 0 {
+			if len(raw) > 0 && !s.readOnly {
 				scanned = s.recoverTornTail(raw, scanned)
 			}
 			break
