@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 
@@ -261,6 +262,7 @@ func (cs *controlServer) tabOriginHandler(w http.ResponseWriter, r *http.Request
 		writeHTTPError(w, r, status, err)
 		return
 	}
+	m.editorPorts.allowFramer(owner, webUIOrigin(r))
 	tok, err := m.editorPorts.mintBootstrap(owner)
 	if err != nil {
 		writeHTTPError(w, r, http.StatusInternalServerError, err)
@@ -313,4 +315,64 @@ func bootstrapNext(raw string) string {
 		return "/"
 	}
 	return raw
+}
+
+// maxFramersPerOwner bounds the web UI origins remembered per owner. One owner
+// is often opened from two addresses (loopback and the tailnet name); a few more
+// cover a second front door without letting the list grow.
+const maxFramersPerOwner = 4
+
+// framerOriginRe is what a remembered origin may contain once rebuilt from its
+// parsed parts: it goes into a response header, so nothing else gets through.
+var framerOriginRe = regexp.MustCompile(`^https?://[A-Za-z0-9.\-]+(:[0-9]{1,5})?$|^https?://\[[0-9A-Fa-f:.]+\](:[0-9]{1,5})?$`)
+
+// webUIOrigin is the origin of the web UI page that made an authenticated mint
+// request: its Origin header when it names one, otherwise the address the
+// request reached (scheme by requestIsHTTPS, plus Host). "" when neither is a
+// plain http(s) origin.
+func webUIOrigin(r *http.Request) string {
+	raw := r.Header.Get("Origin")
+	if raw == "" || raw == "null" {
+		scheme := "http"
+		if requestIsHTTPS(r) {
+			scheme = "https"
+		}
+		raw = scheme + "://" + r.Host
+	}
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" ||
+		u.User != nil || (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" {
+		return ""
+	}
+	origin := strings.ToLower(u.Scheme) + "://" + strings.ToLower(u.Host)
+	if !framerOriginRe.MatchString(origin) {
+		return ""
+	}
+	return origin
+}
+
+// allowFramer remembers origin as a web UI that may frame owner's port.
+func (e *editorPortOrigins) allowFramer(owner, origin string) {
+	if origin == "" {
+		return
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	list := []string{origin}
+	for _, o := range e.framers[owner] {
+		if o != origin && len(list) < maxFramersPerOwner {
+			list = append(list, o)
+		}
+	}
+	e.framers[owner] = list
+}
+
+// frameAncestors is the CSP every answer on owner's port carries: framable by
+// the port itself and the web UI origins that minted its bootstraps, nothing
+// else. An unknown owner gets 'self' alone.
+func (e *editorPortOrigins) frameAncestors(owner string) string {
+	e.mu.Lock()
+	list := append([]string(nil), e.framers[owner]...)
+	e.mu.Unlock()
+	return strings.TrimSpace("frame-ancestors 'self' " + strings.Join(list, " "))
 }
