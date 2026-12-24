@@ -27,7 +27,9 @@ consult the relevant notes below when preparing the announcement.
   anyone, so the first pass after the upgrade wakes no one for mail already waiting. A
   session with more than 50 unhandled messages is never woken for agent mail: one that
   reads with `af mail list` marks nothing handled, and the nudge's `af mail check`
-  would return its whole backlog at once. Run `af mail check` there once to clear it.
+  would return its whole backlog at once. To clear such a backlog, run
+  `af mail check --limit 50` there, repeated until it returns nothing: each run returns
+  and marks handled at most 50 messages, oldest first.
 - **The way out is `af mail send --no-wake`**, per message (`no_wake` on
   `POST /v1/SendMail`). There is no config key. A daemon older than this release refuses
   the field as unknown (and never wakes on agent mail anyway); restart the daemon after
