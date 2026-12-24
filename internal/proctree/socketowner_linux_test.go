@@ -18,6 +18,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/sachiniyer/agent-factory/internal/testguard/sleeper"
+	"github.com/sachiniyer/agent-factory/internal/testguard/sweepretry"
 )
 
 // TestUnixSocketOwnerSweepCensus is #7695's condition-1 measurement: the
@@ -41,12 +42,12 @@ import (
 // is visible in CI output.
 func TestUnixSocketOwnerSweepCensus(t *testing.T) {
 	neverBound := filepath.Join(t.TempDir(), "never-bound.sock")
-	s := UnixSocketOwnerSweep(func(boundPath string) RowMatch {
-		if boundPath == neverBound {
-			return RowMatchCertain
-		}
-		return RowMatchNone
-	})
+	// A table that never read whole rules nobody out, so its empty buckets
+	// prove nothing: the census is taken on a settled sweep. Uncovered pids
+	// are not retried here; the census tolerates only those proved exited.
+	s := sweepretry.Until(t, sweepFor(neverBound, RowMatchCertain),
+		func(s UnixSocketSweep) bool { return s.Unsettled == 0 },
+		func(s UnixSocketSweep) string { return unsettledReason(s) })
 	var uncovered []int
 	for _, pid := range s.Uncovered {
 		// comm is read before the re-check poll: a mid-exit pid's name is
@@ -131,12 +132,8 @@ func TestUnixSocketOwnerSweepFindsAnUnlinkedBoundSocket(t *testing.T) {
 	t.Cleanup(func() { _ = ln.Close() })
 	require.NoError(t, os.Remove(sock), "unlink the file under the live listener")
 
-	s := UnixSocketOwnerSweep(func(boundPath string) RowMatch {
-		if boundPath == sock {
-			return RowMatchCertain
-		}
-		return RowMatchNone
-	})
+	s := sweepretry.Until(t, sweepFor(sock, RowMatchCertain),
+		func(s UnixSocketSweep) bool { return s.Bound[os.Getpid()] == sock }, untied)
 	require.False(t, s.Unprobed)
 	require.Equal(t, sock, s.Bound[os.Getpid()],
 		"this process's unlinked listener is a certain bound row attributed to it")
@@ -174,12 +171,10 @@ func TestSweepExposesPendingRowsWithTheirHolders(t *testing.T) {
 	t.Cleanup(func() { _ = ln.Close() })
 	require.NoError(t, os.Remove(sock))
 
-	s := UnixSocketOwnerSweep(func(boundPath string) RowMatch {
-		if boundPath == sock {
-			return RowMatchMismatch
-		}
-		return RowMatchNone
-	})
+	pendingHeld := func(s UnixSocketSweep) bool {
+		return len(s.Pending) == 1 && slices.Equal(s.Pending[0].Holders, []int{os.Getpid()})
+	}
+	s := sweepretry.Until(t, sweepFor(sock, RowMatchMismatch), pendingHeld, untied)
 	require.False(t, s.Unprobed)
 	require.Len(t, s.Pending, 1, "the deferred row is reported, not bucketed")
 	require.Equal(t, PendingMismatch, s.Pending[0].Kind)
@@ -192,12 +187,7 @@ func TestSweepExposesPendingRowsWithTheirHolders(t *testing.T) {
 		"an attributed pending row counts in neither unattributed bucket")
 
 	// The same row deferred as a relative spelling carries the same holder.
-	s = UnixSocketOwnerSweep(func(boundPath string) RowMatch {
-		if boundPath == sock {
-			return RowMatchRelative
-		}
-		return RowMatchNone
-	})
+	s = sweepretry.Until(t, sweepFor(sock, RowMatchRelative), pendingHeld, untied)
 	require.Len(t, s.Pending, 1)
 	require.Equal(t, PendingRelative, s.Pending[0].Kind)
 	require.Equal(t, []int{os.Getpid()}, s.Pending[0].Holders)
@@ -263,17 +253,12 @@ func TestSweepAttributesEveryInodeToThePath(t *testing.T) {
 	t.Cleanup(func() { _ = server.Close() })
 	require.NoError(t, os.Remove(sock), "unlink the socket under the live pair")
 
-	var s UnixSocketSweep
-	require.Eventually(t, func() bool {
-		s = UnixSocketOwnerSweep(func(p string) RowMatch {
-			if p == sock {
-				return RowMatchCertain
-			}
-			return RowMatchNone
-		})
-		return s.Bound[os.Getpid()] == sock
-	}, 5*time.Second, 10*time.Millisecond,
-		"the holder must be found for the path it listens and accepted on")
+	// Found, with nothing left unattributed: a complete scan that leaves the
+	// accepted inode unattributed is the regression, and fails at once.
+	s := sweepretry.Until(t, sweepFor(sock, RowMatchCertain), func(s UnixSocketSweep) bool {
+		return s.Bound[os.Getpid()] == sock && s.UnattributedBound == 0 && s.UnattributedUncertain == 0
+	}, untied)
+	require.Equal(t, sock, s.Bound[os.Getpid()], "the holder must be found for the path it listens and accepted on")
 	require.Zero(t, s.UnattributedBound,
 		"the accepted-connection inode belongs to the same holder: nothing is unattributed")
 	require.Zero(t, s.UnattributedUncertain)
@@ -446,4 +431,42 @@ func TestUnixSocketOwnerSweepCostAt800Processes(t *testing.T) {
 	report("positive (bound holder, fd attribution)", positive)
 	require.Greater(t, sawRow, 0,
 		"every positive sweep gave up before seeing the row: a sweep that never reads a table whole proves nothing")
+}
+
+// sweepFor is one live sweep for path, answering match for its rows and
+// RowMatchNone for every other.
+func sweepFor(path string, match RowMatch) func() UnixSocketSweep {
+	return func() UnixSocketSweep {
+		return UnixSocketOwnerSweep(func(p string) RowMatch {
+			if p == path {
+				return match
+			}
+			return RowMatchNone
+		})
+	}
+}
+
+// unsettledReason names a socket table that never read whole (#8831), the
+// state in which the sweep rules nobody out; "" when every table settled.
+func unsettledReason(s UnixSocketSweep) string {
+	if s.Unsettled > 0 {
+		return fmt.Sprintf("%d socket table(s) never read whole (pending connections %q)", s.Unsettled, s.UnsettledPending)
+	}
+	return ""
+}
+
+// untied names why a sweep may have missed a positive tie for a stated
+// reason (sweepretry.Until): an unsettled table, a pid whose sockets could not
+// be read, or an fd attribution the budget cut short with rows left
+// unattributed (#4217). "" means the scan was complete.
+func untied(s UnixSocketSweep) string {
+	switch {
+	case s.Unsettled > 0:
+		return unsettledReason(s)
+	case len(s.Uncovered) > 0:
+		return fmt.Sprintf("pid(s) %v uncovered", s.Uncovered)
+	case !s.ScanComplete && s.UnattributedBound+s.UnattributedUncertain > 0:
+		return fmt.Sprintf("fd attribution cut short with %d row(s) unattributed", s.UnattributedBound+s.UnattributedUncertain)
+	}
+	return ""
 }
