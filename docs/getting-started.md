@@ -108,7 +108,8 @@ On a fresh project the sidebar has no sessions. From here:
    starts, `af` types nothing into it: the create fails and names it, and you
    can answer it once by starting `claude` in the repository yourself. A menu
    or question Claude Code shows later, while it works (its multiple-choice
-   question, a permission prompt, `/model`, `/config`), is yours to answer:
+   question, a permission prompt, `/model`, `/config`, `/memory`, `/resume`,
+   `/rewind`, at any pane width), is yours to answer:
    your own keys reach it as before, `af` presses nothing in it and does not
    flag the session for it, and nothing `af` sends is typed into it.
    `af sessions send-prompt` refuses and names the menu, a mail nudge or a

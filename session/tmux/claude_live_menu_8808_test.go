@@ -33,6 +33,16 @@ import (
 //     among them, sit above the menu. The first /model capture alone missed
 //     that: through the daemon, /model read clear and a send's Enter chose
 //     its highlighted row, until ▔ counted as the menu's top edge.
+//
+// After the independent review of 98f9e50c (#8815), at 100, 60 and 40
+// columns × 30 rows (live_<screen>_<width>): /model, /permissions, /memory,
+// /resume (with one earlier conversation to list) and /rewind; and, read
+// clear, the idle input box and the working screen, whose status row ends
+// "esc to interrupt". Under about 60 columns Claude Code drops a footer's
+// first hint, /resume's footer begins "space to preview" or "ctrl+a to",
+// and /memory paints a ❯ toggle above its highlighted row: each read clear
+// at 98f9e50c. The claude_2_1_341_live_*_50 captures are the same misses
+// on 2.1.341 at 50 columns.
 var liveMenuCaptures = []string{
 	"claude_2_1_357_live_question.ansi",
 	"claude_2_1_357_live_permission.ansi",
@@ -41,6 +51,24 @@ var liveMenuCaptures = []string{
 	"claude_2_1_357_live_question_after_turns.ansi",
 	"claude_2_1_357_live_model_after_turns.ansi",
 	"claude_2_1_357_live_config_after_turns.ansi",
+	"claude_2_1_357_live_model_100.ansi",
+	"claude_2_1_357_live_model_60.ansi",
+	"claude_2_1_357_live_model_40.ansi",
+	"claude_2_1_357_live_permissions_100.ansi",
+	"claude_2_1_357_live_permissions_60.ansi",
+	"claude_2_1_357_live_permissions_40.ansi",
+	"claude_2_1_357_live_memory_100.ansi",
+	"claude_2_1_357_live_memory_60.ansi",
+	"claude_2_1_357_live_memory_40.ansi",
+	"claude_2_1_357_live_resume_100.ansi",
+	"claude_2_1_357_live_resume_60.ansi",
+	"claude_2_1_357_live_resume_40.ansi",
+	"claude_2_1_357_live_rewind_100.ansi",
+	"claude_2_1_357_live_rewind_60.ansi",
+	"claude_2_1_357_live_rewind_40.ansi",
+	"claude_2_1_341_live_model_50.ansi",
+	"claude_2_1_341_live_permissions_50.ansi",
+	"claude_2_1_341_live_memory_50.ansi",
 }
 
 var liveNoMenuCaptures = []string{
@@ -49,6 +77,12 @@ var liveNoMenuCaptures = []string{
 	"claude_2_1_357_live_question_declined.ansi",
 	"claude_2_1_357_live_list_output.ansi",
 	"claude_2_1_357_live_draft.ansi",
+	"claude_2_1_357_live_idle_100.ansi",
+	"claude_2_1_357_live_idle_60.ansi",
+	"claude_2_1_357_live_idle_40.ansi",
+	"claude_2_1_357_live_working_100.ansi",
+	"claude_2_1_357_live_working_60.ansi",
+	"claude_2_1_357_live_working_40.ansi",
 }
 
 // liveSession is a claude pane af did not launch whose capture is whatever
@@ -119,6 +153,11 @@ func TestIssue8808LiveMenusHoldWithoutKeyOrNotice(t *testing.T) {
 		_, noticed := live.DialogHoldNotice()
 		require.False(t, noticed, "%s: a menu raises no needs-you", name)
 	}
+	// A fresh /model is no launch dialog: the launch reader, which knows
+	// only the fixed footer starts and short hints, leaves it alone (the
+	// assertion #8807's removed test carried).
+	_, launchShape := claudeUnknownDialogOf(claudeScreenOf(readTrustFixture(t, "claude_2_1_357_live_model.ansi")))
+	require.False(t, launchShape, "/model is the live reader's, not the launch reader's")
 	require.Equal(t, "an open Claude Code menu or question it won't type into", DialogHoldSubject(DialogHoldClaudeMenu, 0, 0))
 	require.Equal(t, "answer it in the session's agent tab and retry", DialogHoldCreateRemedy(DialogHoldClaudeMenu, "/home/u/repo"))
 }
@@ -199,5 +238,24 @@ func TestIssue8808QuotedOptionsUnderAComposerAreNoMenu(t *testing.T) {
 	} {
 		want := name == "options under a heading"
 		require.Equal(t, want, claudeLiveMenuOf(claudeScreenOf(content)), "%s:\n%s", name, content)
+	}
+}
+
+// A live footer may begin with any hint only when one of them is "esc to
+// …": every live menu captured has one. Hints that each read as a key and
+// a verb, with no escape hint and no known first key, are no menu's footer.
+func TestIssue8808LiveFooterNeedsAnEscHintWhereverItStarts(t *testing.T) {
+	menu := func(footer string) string {
+		return "────────────\n Pick one\n\n ❯ 1. First\n   2. Second\n\n " + footer + "\n"
+	}
+	for footer, want := range map[string]bool{
+		"s to use this session only · enter to save · esc to cancel":    true,
+		"ctrl+a to show all projects · ctrl+r to rename · esc to close": true,
+		"/ to search · esc to close":                                    true,
+		"s to use this session only · enter to save":                    false,
+		"ctrl+a to show all projects · ctrl+r to rename":                false,
+		"esc to close": false,
+	} {
+		require.Equal(t, want, claudeLiveMenuOf(claudeScreenOf(menu(footer))), footer)
 	}
 }

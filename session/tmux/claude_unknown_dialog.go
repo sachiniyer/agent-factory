@@ -113,7 +113,7 @@ func claudePickerDialogOf(screen visibleText, live bool) (title string, held boo
 	if live {
 		hint = claudeLiveMenuFooterHint
 	}
-	if !claudePickerFooterText(strings.Join(labels, " "), hint) {
+	if !claudePickerFooterText(strings.Join(labels, " "), hint, live) {
 		return "", false
 	}
 	// lo is the first row the dialog can own: the pane's top, or, for a live
@@ -169,7 +169,11 @@ func claudePickerDialogOf(screen visibleText, live bool) (title string, held boo
 		return "", false
 	}
 	for i := lo; i <= start; i++ {
-		if claudeTrustRowOf(lines[i]).selected {
+		// A ❯ row above the options is a draft over quoted ones while af
+		// launches the agent. Under a live menu's top edge it is the menu's
+		// own: /memory paints its auto-memory toggle with ❯ above the
+		// highlighted row. A draft there fails the heading rule above.
+		if !live && claudeTrustRowOf(lines[i]).selected {
 			return "", false
 		}
 		if i > lo && claudeTrustFrameRule(lines[i-1]) && claudeComposerPromptRow(lines[i]) {
@@ -196,10 +200,13 @@ func claudePickerDialogOf(screen visibleText, live bool) (title string, held boo
 }
 
 // claudePickerFooterText reports whether text, a footer's rows joined by
-// single spaces, reads as a picker footer: it begins with one of
-// claudeDialogFooterStarts and joins hints with " · ", each matched by hint,
-// in any case.
-func claudePickerFooterText(text string, hint *regexp.Regexp) bool {
+// single spaces, reads as a picker footer: it joins hints with " · ", each
+// matched by hint, in any case, and begins with one of
+// claudeDialogFooterStarts. A live menu's footer may begin anywhere if one of
+// its hints is "esc to …" (claudeLiveMenuEscHint): under about 60 columns
+// Claude Code drops a footer's first hint (/model: "s to use this session
+// only · enter to save · esc to cancel"), and /resume's begins "ctrl+a to".
+func claudePickerFooterText(text string, hint *regexp.Regexp, live bool) bool {
 	lower := strings.ToLower(strings.Join(strings.Fields(text), " "))
 	hints := strings.Split(lower, claudeDialogFooterJoin)
 	if len(hints) < 2 {
@@ -215,8 +222,19 @@ func claudePickerFooterText(text string, hint *regexp.Regexp) bool {
 			return true
 		}
 	}
+	if live {
+		for _, h := range hints {
+			if strings.HasPrefix(h, claudeLiveMenuEscHint) {
+				return true
+			}
+		}
+	}
 	return false
 }
+
+// claudeLiveMenuEscHint begins the hint every live menu captured has, in
+// some form: "esc to cancel", "esc to close", "esc to go back".
+const claudeLiveMenuEscHint = "esc to "
 
 // claudeLiveMenuTopEdge reports whether line is the top edge Claude Code
 // paints over a live menu: a frame rule, or, over /model and /config on
