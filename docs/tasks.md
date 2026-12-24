@@ -439,7 +439,9 @@ anything is created.
   outage does not wake every idle session for old mail), and a session with more than
   50 unhandled messages is never woken for agent mail (it evidently reads with
   `af mail list`, which marks nothing handled, and `af mail check` would hand it every
-  unread body at once). The age limit also means a recipient busy for more than an
+  unread body at once). A session with a large backlog should clear it with
+  `af mail check --limit 50`, repeated, before it is made the target of a task: a task
+  nudge's `af mail check` returns every unhandled message. The age limit also means a recipient busy for more than an
   hour is not woken, once idle, for the mail that arrived while it worked; it finds that
   mail at its next check. A question sent to a session with `af ask` is mail of type
   `question` and wakes it the same way; `af ask` has no `--no-wake`. Agent mail never raises needs-you,
