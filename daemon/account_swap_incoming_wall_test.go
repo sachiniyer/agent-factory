@@ -6,6 +6,7 @@ import (
 
 	"github.com/sachiniyer/agent-factory/session"
 	"github.com/sachiniyer/agent-factory/session/tmux"
+	"github.com/sachiniyer/agent-factory/task"
 	"github.com/stretchr/testify/require"
 )
 
@@ -272,8 +273,17 @@ func TestResumeLimitedSessions_AutoSwapIncomingWallWaitsBeforeReset(t *testing.T
 // TestResumeLimitedSessions_ParkedManualIncomingResetFiresAfterGrace. Once the
 // incoming wall's reset + grace has elapsed, the scheduler must fire and retry
 // the delivery — the same cadence the manual twin honors.
+//
+// The retry's replacement runtime waits for a ready pane, and this fake keeps
+// drawing the old banner, so the wait always runs to its deadline. A probe run
+// named it (#8671 survey, entry 2): settleReplacementRuntime's
+// task.WaitForReadyAndSendPromptWithStatus held the test for the full 60s.
+// That wait is the product's correct bound for a pane that never gets ready.
+// Here only its length matters, so it is compressed; what is asserted, the
+// attempt firing, is unchanged.
 func TestResumeLimitedSessions_AutoSwapIncomingWallFiresAfterGrace(t *testing.T) {
 	m, repo, inst, _, advance := parkAutoSwapOnIncomingLimit(t)
+	t.Cleanup(task.SetWaitForReadyTimingForTest(200*time.Millisecond, 10*time.Millisecond))
 	stateKey := stableSessionKey(repo, inst)
 	require.Equal(t, 1, m.limitResumeStates[stateKey].attempts,
 		"the first scheduler pass records one attempt")
