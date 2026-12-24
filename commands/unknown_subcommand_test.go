@@ -9,6 +9,7 @@ import (
 
 	"github.com/sachiniyer/agent-factory/apiproto"
 	"github.com/spf13/cobra"
+	"github.com/spf13/pflag"
 	"github.com/stretchr/testify/require"
 )
 
@@ -29,6 +30,31 @@ func commandGroups(root *cobra.Command) []*cobra.Command {
 	}
 	walk(root)
 	return groups
+}
+
+// execFresh runs Execute as a fresh process would: one process parses one
+// command line, but these tests reuse one tree, whose flag values (a --json,
+// a --help) would otherwise carry into the next run.
+func execFresh(t *testing.T, root *cobra.Command, args ...string) error {
+	t.Helper()
+	var walk func(*cobra.Command)
+	walk = func(c *cobra.Command) {
+		reset := func(f *pflag.Flag) {
+			if sv, ok := f.Value.(pflag.SliceValue); ok {
+				require.NoError(t, sv.Replace(nil))
+			} else {
+				require.NoError(t, f.Value.Set(f.DefValue))
+			}
+			f.Changed = false
+		}
+		c.Flags().VisitAll(reset)
+		c.PersistentFlags().VisitAll(reset)
+		for _, sub := range c.Commands() {
+			walk(sub)
+		}
+	}
+	walk(root)
+	return Execute(root, args)
 }
 
 func hasFlag(cmd *cobra.Command, name string) bool {
@@ -52,7 +78,7 @@ func TestEveryCommandGroupRejectsAnUnknownSubcommand(t *testing.T) {
 		root.SetArgs(nil)
 	})
 	// Cobra's own help and completion commands join the tree inside Execute.
-	require.NoError(t, Execute(root, []string{"--help"}))
+	require.NoError(t, execFresh(t, root, "--help"))
 
 	groups := commandGroups(root)
 	names := make([]string, 0, len(groups))
@@ -74,7 +100,7 @@ func TestEveryCommandGroupRejectsAnUnknownSubcommand(t *testing.T) {
 
 			out.Reset()
 			errOut.Reset()
-			err := Execute(root, append(append([]string{}, path...), word))
+			err := execFresh(t, root, append(append([]string{}, path...), word)...)
 			require.EqualError(t, err, want)
 			require.Empty(t, out.String(), "nothing on stdout: no help that reads as success")
 			require.Equal(t, "Error: "+want+"\nRun '"+g.CommandPath()+" --help' for usage.\n", errOut.String())
@@ -82,7 +108,7 @@ func TestEveryCommandGroupRejectsAnUnknownSubcommand(t *testing.T) {
 			if hasFlag(g, "json") {
 				out.Reset()
 				errOut.Reset()
-				err := Execute(root, append(append([]string{}, path...), word, "--json"))
+				err := execFresh(t, root, append(append([]string{}, path...), word, "--json")...)
 				require.EqualError(t, err, want)
 				require.Empty(t, out.String())
 				var env apiproto.Envelope
@@ -95,7 +121,7 @@ func TestEveryCommandGroupRejectsAnUnknownSubcommand(t *testing.T) {
 
 			out.Reset()
 			errOut.Reset()
-			require.NoError(t, Execute(root, path), "a bare group is help, not an error")
+			require.NoError(t, execFresh(t, root, path...), "a bare group is help, not an error")
 			require.Contains(t, out.String(), "Available Commands:")
 		})
 	}
@@ -118,7 +144,7 @@ func TestUnknownSubcommandEdges(t *testing.T) {
 	run := func(args ...string) error {
 		out.Reset()
 		errOut.Reset()
-		return Execute(root, args)
+		return execFresh(t, root, args...)
 	}
 
 	require.EqualError(t, run("mail", "chek"),
