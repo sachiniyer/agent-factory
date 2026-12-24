@@ -831,7 +831,7 @@ is the **port**. Declare a pool and each session's editor gets one port from it:
 
 ```toml
 [network]
-editor_origin_ports = "9100-9119"
+tab_origin_ports = "9100-9119"   # formerly editor_origin_ports, still accepted
 ```
 
 The editor then lives at `https://<same hostname>:<port>`. The daemon persists each
@@ -866,11 +866,57 @@ the current epoch, for example after a daemon restart, keeps its storage. Reassi
 port that has been free longest, which shortens the window in which any browser can still hold an
 old owner's state.
 
+**Service workers are not available in a web tab on its own port.** A page's request for a
+service worker script is refused, so registering one fails. A worker would outlive its tab in
+the browser and, when the port goes to another tab, see that tab's bootstrap before the daemon
+does. An editor's port keeps its workers, which VS Code needs.
+
+**A page of a former owner that is still open keeps its origin.** If a tab's page is still open
+somewhere else, in a second window or a popup it opened, and its port later goes to another tab,
+that page's requests carry the new owner's key once this browser has opened it. So an editor is
+never given a port that has ever served a web tab: preview script could otherwise become
+same-origin with a shell in the worktree. A web tab may be given a port another web tab used;
+close a preview's other windows before deleting it if the next tab's content matters. A web tab
+prefers a port that has already served one, so the ports editors can still use last longer.
+
+That mark is kept for good, so a busy pool can run out of ports an editor may take; the error
+then says so. The way out is to move the pool to a fresh range (`af config set
+network.tab_origin_ports 9200-9219`, and expose those ports), once no browser still has a page
+of an old one open. A rollback to a release before this one forgets the mark and may give a web
+tab's port to an editor; this release moves such an editor to a clean port when it is next
+opened.
+
+**Ports share one site, and af accounts for it.** To the browser, every port of one host name
+is the same site, so:
+
+- a pool port may be framed only by itself and by the web UI addresses that opened it
+  (`Content-Security-Policy: frame-ancestors`), so a page on another port cannot frame an
+  editor and overlay it. The one exception is the "address expired" notice, which any page
+  may frame: it is what a pane shows once its key went stale, and it holds nothing. A web UI
+  opened at an IPv6 literal gets no tab addresses at all, since a `frame-ancestors` policy
+  cannot name one: open it at a host name or an IPv4 address;
+- the web UI itself may be framed only by itself and by the origins in
+  `network.cors_allowed_origins` (see below), so a page on a pool port cannot frame the web
+  UI and overlay it while it runs signed in;
+- af reads every value a browser sends for its key and epoch cookies, so a page on another port
+  that sets a cookie of the same name cannot lock an editor out or force its storage to be
+  cleared (a page can still push af's cookies out of the browser by flooding the host's cookie
+  jar, which only means opening the tab again);
+- a web tab's port answers `Cache-Control: no-store`, whatever its dev server asks for, because
+  on a plain-HTTP pool nothing can clear the HTTP cache when the port goes to another tab. An
+  editor's port keeps its caching.
+
+**The web UI can no longer be embedded by other sites** unless you list them. It now answers
+`Content-Security-Policy: frame-ancestors 'self'`, plus every origin in
+`network.cors_allowed_origins`. To show af inside a page of your own, add that page's origin
+there: `af config set network.cors_allowed_origins https://dash.example.com`. The proxied
+`/v1/webtab/` answers keep their own rules.
+
 Unset (the default), nothing is bound and a remote viewer keeps the same-origin editor. If the
-pool is full the editor stays on the same-origin mirror and the daemon's error names
-`network.editor_origin_ports`. Both apply to a local session only: an off-box session's editor
+pool is full (every port belongs to a live session) the editor stays on the same-origin mirror and the daemon's error names
+`network.tab_origin_ports`. Both apply to a local session only: an off-box session's editor
 is never served on the web UI's address, so without a port of its own its pane says which
-setting to turn on. See [`network.editor_origin_ports`](configuration.md).
+setting to turn on. See [`network.tab_origin_ports`](configuration.md).
 
 An editor port answers only its own `Host` names, so a front-door name that
 `tailscale serve` or Caddy forwards must be listed in `network.allowed_hosts` — one
@@ -1050,7 +1096,7 @@ tab survives a restart and simply starts a new editor when you next open it.
     For a local editor opened on the web UI's address, that is the web UI's origin,
     with its token. Open notebooks only from repositories you trust there, or give
     local editors an origin of their own: `network.preview_listen_addr` when you
-    view from this machine, `network.editor_origin_ports` from elsewhere (above).
+    view from this machine, `network.tab_origin_ports` from elsewhere (above).
     af bounds who may load those pages as a class, not by name: an editor's static
     documents are framed or navigated only by the editor's own origin. A page under
     the editor's static tree loaded into a nested browsing context (an iframe,

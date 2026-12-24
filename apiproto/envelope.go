@@ -88,6 +88,11 @@ const ErrorCodeDeadlineExceeded = "deadline_exceeded"
 // exactly as it does the resource/deadline classes above.
 const ErrorCodeTabGone = "tab_gone"
 
+// ErrorCodePortPoolFull says every port in network.tab_origin_ports belongs to a
+// live tab, so the tab stays on the shared address (#8816). The web UI keys its
+// "the pool is full" notice on it rather than on the message text.
+const ErrorCodePortPoolFull = "port_pool_full"
+
 // ErrorCodeProjectRebound says a RebindProject request carrying expected_root
 // was refused because the project's recorded root no longer matched it:
 // another rebind landed first (#4822). Nothing was written; the caller should

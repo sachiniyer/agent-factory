@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
@@ -71,7 +72,7 @@ func TestServeSPA_StaticAssetsAndFallback(t *testing.T) {
 	body, _ := io.ReadAll(resp.Body)
 	_ = resp.Body.Close()
 	require.Equal(t, http.StatusOK, resp.StatusCode)
-	require.Equal(t, "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-src 'self' https: http:", resp.Header.Get("Content-Security-Policy"))
+	require.Equal(t, "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-src 'self' https: http:; frame-ancestors 'self'", resp.Header.Get("Content-Security-Policy"))
 	require.Equal(t, "nosniff", resp.Header.Get("X-Content-Type-Options"))
 	require.Contains(t, resp.Header.Get("Content-Type"), "javascript")
 	require.NotEmpty(t, body)
@@ -90,7 +91,7 @@ func TestServeSPA_StaticAssetsAndFallback(t *testing.T) {
 	body, _ = io.ReadAll(resp.Body)
 	_ = resp.Body.Close()
 	require.Equal(t, http.StatusOK, resp.StatusCode)
-	require.Equal(t, "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-src 'self' https: http:", resp.Header.Get("Content-Security-Policy"))
+	require.Equal(t, "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-src 'self' https: http:; frame-ancestors 'self'", resp.Header.Get("Content-Security-Policy"))
 	require.Contains(t, string(body), `id="app"`, "unknown path must fall back to index.html")
 
 	// A path traversal attempt is contained: it resolves to the shell, never
@@ -434,4 +435,17 @@ func TestServeSPA_MermaidFrameDocument(t *testing.T) {
 	require.NoError(t, err)
 	_ = resp.Body.Close()
 	require.Empty(t, resp.Header.Get("Access-Control-Allow-Origin"), "Origin null is never echoed on the API")
+}
+
+// The web UI may be framed only by itself and the sites an operator already
+// trusts in network.cors_allowed_origins (#8816): a page on a pool port is the
+// same site as the web UI and would otherwise frame it, signed in.
+func TestShellCSPFrameAncestors(t *testing.T) {
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	require.Equal(t, webCSP, shellCSP(req), "no posture: 'self' alone")
+	require.True(t, strings.HasSuffix(webCSP, "; frame-ancestors 'self'"))
+
+	p := requestPosture{cors: []string{"https://Embed.example", "http://[::1]:3000", "https://x.example/path", "not an origin", "http://dash.example:8080"}}
+	req = req.WithContext(context.WithValue(req.Context(), requestPostureKey{}, &p))
+	require.Equal(t, webCSP+" https://embed.example http://dash.example:8080", shellCSP(req))
 }

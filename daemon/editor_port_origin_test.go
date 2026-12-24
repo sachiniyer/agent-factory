@@ -34,7 +34,7 @@ func newEditorPortFixture(t *testing.T) *editorPortFixture {
 	repo, err := config.RepoFromPath(repoPath)
 	require.NoError(t, err)
 	cfg := config.DefaultConfig()
-	cfg.EditorOriginPorts = "9100-9101"
+	cfg.TabOriginPorts = "9100-9101"
 	m, err := NewManager(cfg)
 	require.NoError(t, err)
 	m.readyOnce.Do(func() { close(m.ready) })
@@ -226,7 +226,7 @@ func TestEditorPort_AllocationIsPersistedAndBounded(t *testing.T) {
 	// "some-other-live-session" is untracked, so its own allocation is not blocked by
 	// reclaim; the pool of two is full of tracked sessions.
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "network.editor_origin_ports")
+	assert.Contains(t, err.Error(), "network.tab_origin_ports")
 }
 
 func TestEditorPort_OffByDefaultNamesTheKey(t *testing.T) {
@@ -235,7 +235,7 @@ func TestEditorPort_OffByDefaultNamesTheKey(t *testing.T) {
 	require.NoError(t, err)
 	_, err = m.editorPortFor(&controlServer{manager: m}, "any")
 	require.ErrorIs(t, err, errEditorPortsOff)
-	assert.Contains(t, err.Error(), "network.editor_origin_ports")
+	assert.Contains(t, err.Error(), "network.tab_origin_ports")
 }
 
 func TestEditorPort_MintEndpointReturnsABootstrapOnTheFrontDoorHost(t *testing.T) {
@@ -320,7 +320,7 @@ func TestEditorPort_ReclaimedPortsFirstBootstrapClearsThePreviousOwnersStorage(t
 func TestEditorPort_ReassignmentPrefersTheLongestIdlePort(t *testing.T) {
 	t.Setenv("AGENT_FACTORY_HOME", testguard.SocketTempDir(t))
 	cfg := config.DefaultConfig()
-	cfg.EditorOriginPorts = "9100-9102"
+	cfg.TabOriginPorts = "9100-9102"
 	m, err := NewManager(cfg)
 	require.NoError(t, err)
 	e := m.editorPorts

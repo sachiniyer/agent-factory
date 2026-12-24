@@ -132,7 +132,7 @@ type Manager struct {
 	editorLabels *editorLabelIndex
 
 	// editorPorts serves per-session editor origins to remote viewers from the
-	// network.editor_origin_ports pool (W5.2); see editor_port_origin.go.
+	// network.tab_origin_ports pool (W5.2); see editor_port_origin.go.
 	editorPorts *editorPortOrigins
 
 	// limitDetector is the resolved usage-limit matcher set (#1146), built from

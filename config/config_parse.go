@@ -121,6 +121,9 @@ func parseConfigTOML(data []byte, prettyConfigPath string) (*Config, error) {
 		return nil, err
 	}
 	if metadata, err := metadataForSource(data, prettyConfigPath, FormatTOML); err == nil {
+		if err := groupedAliasConflict(metadata.shape, prettyConfigPath); err != nil {
+			return nil, err
+		}
 		applyGroupedConfigAliases(config, tables, metadata.shape)
 		config.Appearance = migratedAppearance(metadata.shape)
 		warnRemovedAutoYes(metadata.shape, "config file "+prettyConfigPath)
