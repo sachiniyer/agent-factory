@@ -715,6 +715,61 @@ brings the tab back to life.
       **CRA/webpack** `homepage` / `publicPath`, **Next** `basePath`), or serve
       relative asset URLs. This is the option that also works remotely.
 
+!!! warning "A page's own `fetch` and `localStorage` need a real origin too"
+    The same opaque origin means the page's **own server counts as another
+    origin**. A `fetch()` or `XMLHttpRequest` the page makes to it, even to a
+    sibling file (`fetch('data.json')`), is a cross-origin request sent with
+    `Origin: null`. Scripts, styles and images still load, so the page renders
+    but its data never arrives. Chromium logs `has been blocked by CORS policy`
+    in the console; Safari reports only `TypeError: Load failed`.
+
+    Whether such a request can succeed depends on whether the daemon asks for
+    its token:
+
+    - **When the daemon asks for the token**, such a request never reaches the
+      dev server: the page cannot send it (the mirror cookie is
+      `SameSite=Strict` and never sent from an opaque origin), so the daemon
+      answers `401` with no CORS header.
+    - **The token is not asked for** when `network.require_token` is false, or
+      when the listener is bound to loopback, `network.require_loopback_token` is
+      false and the request arrives over loopback: a browser on the same
+      machine, `ssh -L`, or a same-host proxy such as `tailscale serve`. Then a
+      **simple** request (a `GET` or `HEAD`, or a form-encoded or plain-text
+      `POST` without custom headers) reaches the dev server. The browser hands
+      the answer to the page only if the server replies with
+      `Access-Control-Allow-Origin: null` (or `*`). A **preflighted** request (a
+      JSON `POST`, `PUT`, `PATCH`, `DELETE`, or any custom header such as
+      `Authorization`) fails however the dev server is configured: the daemon
+      answers the `OPTIONS` preflight itself, without an allow-origin header,
+      before the dev server is asked.
+
+    Neither a plain static server such as `python3 -m http.server` nor current
+    Vite (6.0.9 and later, 5.4.12, 4.5.6) allows `Origin: null` by default;
+    Vite opts in with `server.cors: { origin: 'null' }` or `server.cors: true`.
+
+    For the same reason `localStorage`, `sessionStorage` and `document.cookie`
+    **throw** a `SecurityError` when touched, so an app that reads them unguarded
+    at startup fails to render rather than merely forgetting its state. IndexedDB
+    and service workers are unavailable too.
+
+    af does not add the header itself. A grant to `null` admits every opaque
+    origin at once, including other tabs' previews. The ways out:
+
+    - **Turn on per-tab preview origins** (below). The page gets a real origin,
+      so its own requests are same-origin and its storage works (partitioned
+      under the web UI, not shared with the same app opened directly). It needs a
+      browser on the same machine, or an SSH tunnel that also forwards the
+      preview port, and it does not work in Safari, which does not resolve
+      `*.localhost` (the tab stays on the mirror).
+    - **For `GET`-only data, when the token is not asked for**, have the dev
+      server answer `Origin: null` with `Access-Control-Allow-Origin: null` (Vite:
+      `server.cors`). That lets any sandboxed page that can reach the server read
+      it, including other tabs' previews, so keep it to a local development
+      server.
+    - Otherwise the app cannot fetch from its own server on the mirror. A viewer
+      who must present the token, or a Safari user whose app needs more than
+      simple requests, has no remedy short of changing the app.
+
 #### Per-tab preview origins
 
 Set [`network.preview_listen_addr`](configuration.md#global-config) (for example
