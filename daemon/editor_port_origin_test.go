@@ -356,7 +356,32 @@ func TestEditorPort_ProbePageIsServedWithoutACredentialAndCarriesNothing(t *test
 	assert.Contains(t, body, editorPortProbeMessage)
 	assert.NotContains(t, body, f.sidA, "the probe names no session")
 	assert.Empty(t, f.served, "the probe never reaches the editor proxy")
-	assert.Empty(t, rec.Result().Cookies(), "the probe sets no cookie")
+	// Its one cookie is the throwaway it round-trips (#8819 review): no key, scoped
+	// to the probe path, gone in minutes.
+	cookies := rec.Result().Cookies()
+	require.Len(t, cookies, 1)
+	assert.Equal(t, editorPortProbeCookieName(f.portA), cookies[0].Name)
+	assert.Equal(t, "1", cookies[0].Value)
+	assert.Equal(t, editorPortProbePath, cookies[0].Path)
+	assert.True(t, cookies[0].HttpOnly)
+	assert.Equal(t, 300, cookies[0].MaxAge)
+}
+
+// The probe reports the port reachable only if the cookie it set comes back, so a
+// browser that refuses cookies keeps the mirror rather than sitting on the expired
+// notice (#8819 review).
+func TestEditorPort_ProbeChecksTheCookieRoundTrip(t *testing.T) {
+	f := newEditorPortFixture(t)
+	page := f.do(f.portA, editorPortProbePath)
+	assert.Contains(t, page.Body.String(), `?c=1`)
+	probe := editorPortCookie(page, editorPortProbeCookieName(f.portA))
+	require.NotNil(t, probe)
+
+	with := f.do(f.portA, editorPortProbePath+"?c=1", probe)
+	assert.Equal(t, "1", with.Body.String())
+	assert.Equal(t, "no-store", with.Header().Get("Cache-Control"))
+	assert.Equal(t, "0", f.do(f.portA, editorPortProbePath+"?c=1").Body.String(), "a browser that kept no cookie")
+	assert.Empty(t, f.served)
 }
 
 // An editor-origin port has no router to clean a path, so the bare handler itself

@@ -134,6 +134,9 @@ type Manager struct {
 	// editorPorts serves per-session editor origins to remote viewers from the
 	// network.tab_origin_ports pool (W5.2); see editor_port_origin.go.
 	editorPorts *editorPortOrigins
+	// webTabBlocked rate-limits webtab.blocked events per tab (#8816); see
+	// webtab_blocked.go.
+	webTabBlocked webTabBlockedLimiter
 
 	// limitDetector is the resolved usage-limit matcher set (#1146), built from
 	// cfg.LimitPatterns (it compiles the override regexes) and reused across poll

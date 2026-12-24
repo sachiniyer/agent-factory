@@ -821,21 +821,27 @@ What to know before turning it on:
 - **It is off by default.** No second port opens unless you set the key, and a bind
   conflict is logged and skipped, never fatal.
 
-### Per-session editor origins for remote viewers
+### Per-tab origins for remote viewers
 
-A VS Code editor keeps its workbench state, terminal history included, in the browser's
-origin-scoped storage, so each session's editor needs its own origin. On the daemon's own
-machine that is a `*.localhost` name; a viewer on another machine resolves `*.localhost` to
-*its* loopback, so behind a single front-door hostname the only thing left to separate origins
-is the **port**. Declare a pool and each session's editor gets one port from it:
+A page needs an origin of its own for its own `fetch()` calls, `localStorage`, cookies and
+absolute asset paths to work, and a VS Code editor keeps its workbench state, terminal history
+included, in the browser's origin-scoped storage. On the daemon's own machine that origin is a
+`*.localhost` name; a viewer on another machine (an iPhone behind `tailscale serve`, say)
+resolves `*.localhost` to *its* loopback, so behind a single front-door hostname the only thing
+left to separate origins is the **port**. Declare a pool and each session's editor, and each
+**local web tab** (a loopback target in a local session), gets one port from it:
 
 ```toml
 [network]
 tab_origin_ports = "9100-9119"   # formerly editor_origin_ports, still accepted
 ```
 
-The editor then lives at `https://<same hostname>:<port>`. The daemon persists each
-session's port (`editor-origin-ports.json` in the af home), so the origin, and the storage
+The tab then lives at `https://<same hostname>:<port>`, a web tab at its target's own path. A
+web tab served this way needs nothing from its dev server: a plain `python3 -m http.server`
+works, WebSockets included. A browser on the daemon's machine still prefers the preview
+listener's `*.localhost` origin when `network.preview_listen_addr` is set, and falls back to the
+pool when it is not. External (non-loopback) web tabs and tabs of off-box sessions are not given
+a port. The daemon persists each tab's port (`editor-origin-ports.json` in the af home), so the origin, and the storage
 under it, survive daemon restarts; the port is taken back once the session is archived or
 gone and the pool is full. It binds the ports on **loopback only**; you expose them the way you
 expose the main UI, for example:
@@ -844,7 +850,7 @@ expose the main UI, for example:
 for p in $(seq 9100 9119); do tailscale serve --bg --https=$p 127.0.0.1:$p; done
 ```
 
-**The credential is a per-session key, not network reachability.** An editor is a shell in the
+**The credential is a per-tab key, not network reachability.** An editor is a shell in the
 worktree, so a port anyone on the tailnet can open would be a side door around the operator
 token. The web UI asks `POST /v1/editor-origin?session=<id>` (behind the operator token) for a
 single-use bootstrap URL on the editor's origin; opening it sets an `HttpOnly`,
@@ -865,6 +871,32 @@ a script everywhere else, including a plain-HTTP tailnet origin. A browser that 
 the current epoch, for example after a daemon restart, keeps its storage. Reassignment prefers the
 port that has been free longest, which shortens the window in which any browser can still hold an
 old owner's state.
+
+**Ports share one hostname, so every pool port is the same site to the browser**, and a
+previewed page sits beside editors. Each port therefore answers only its own page's requests
+(plus a `GET` navigation into it, which is how the web UI frames it), marks every answer
+`Cross-Origin-Resource-Policy: same-origin`, and drops any `Set-Cookie` a dev server sends under
+the name of one of af's own cookies. A tab's page cannot read another tab's responses or
+storage, an editor, af's API or the web UI's token.
+
+**Cookies are shared between the ports.** Browsers scope cookies by host name, not by port, so
+an app's own cookies on one pool port are sent to the pages on every other port of that host
+name, and a page there can read them unless they are `HttpOnly`. Two apps that use the same
+cookie name overwrite each other's. This is how cookies behave on `localhost` already, where
+dev servers on different ports share one jar. af's own cookies are `HttpOnly`, carry the port
+in their name, and are never forwarded to a dev server.
+
+When a tab stays on the shared address, its pane says why, once, in a notice you can dismiss
+(it does not return for that tab): every port of the pool belongs to a live tab (a full pool
+takes back only the port of an archived or gone session or tab), the tab's port is not
+reachable from this browser (with the `tailscale serve` line for it), or, with no pool, the
+page's own requests are being refused on the mirror (with the `af config set` and
+`tailscale serve` lines to copy). That last hint appears only when the page actually made a
+request its server refused for want of a grant; a site that works on the mirror never sees it.
+
+**A tab's own port needs cookies.** Before the web UI moves a tab to its port, it checks that the
+browser can reach the port and keeps a cookie set there; a browser that blocks all cookies keeps
+the tab on the shared address.
 
 **Service workers are not available in a web tab on its own port.** A page's request for a
 service worker script is refused, so registering one fails. A worker would outlive its tab in
@@ -912,8 +944,8 @@ is the same site, so:
 there: `af config set network.cors_allowed_origins https://dash.example.com`. The proxied
 `/v1/webtab/` answers keep their own rules.
 
-Unset (the default), nothing is bound and a remote viewer keeps the same-origin editor. If the
-pool is full (every port belongs to a live session) the editor stays on the same-origin mirror and the daemon's error names
+Unset (the default), nothing is bound and a remote viewer keeps the same-origin mirror. If the
+pool is full (every port belongs to a live tab) the editor stays on the same-origin mirror and the daemon's error names
 `network.tab_origin_ports`. Both apply to a local session only: an off-box session's editor
 is never served on the web UI's address, so without a port of its own its pane says which
 setting to turn on. See [`network.tab_origin_ports`](configuration.md).
@@ -1044,7 +1076,7 @@ it on the web UI's address: a compromised workspace would otherwise run script a
 the web UI itself. It opens on the [per-session editor
 origin](#per-tab-preview-origins) when `network.preview_listen_addr` is set to a
 fixed loopback port and you view from this machine, or on an [editor-origin
-port](#per-session-editor-origins-for-remote-viewers) when you view from
+port](#per-tab-origins-for-remote-viewers) when you view from
 elsewhere. With neither, the pane says which one to turn on.
 
 The editor is stopped when its last VS Code tab is closed, and when the session is

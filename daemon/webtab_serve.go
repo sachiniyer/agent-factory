@@ -562,6 +562,13 @@ func (cs *controlServer) serveWebTabRoute(w http.ResponseWriter, r *http.Request
 			if route.poolPort {
 				resp.Header.Set("Cross-Origin-Resource-Policy", "same-origin")
 			}
+			// On the mirror, a page's own CORS request answered without a grant for
+			// its opaque origin has just failed in the browser; say so to the web
+			// tab (#8816, webtab_blocked.go). The response is relayed unchanged.
+			if !route.previewOrigin && tabKind == session.TabKindWeb && resp.Request != nil &&
+				opaqueCORSRequest(resp.Request.Header) && !corsAdmitsOpaque(resp.Header) {
+				cs.manager.noteWebTabBlocked(route.sessionID, route.tabID)
+			}
 			// A web tab's pool port is never cached by the browser, whatever the dev
 			// server asks for (#8816 review). Its port can go to another tab, and on a
 			// plain-HTTP pool nothing can clear the HTTP cache (Clear-Site-Data needs a

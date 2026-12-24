@@ -69,11 +69,13 @@ await build({
 // chunk, loaded by question_slot.ts the first time a question is on screen,
 // and so are the task form (task_form.ts, loaded by task_form_slot.ts the first
 // time a task form opens) and the move dialog (move_modal.ts, loaded by
-// move_modal_slot.ts the first time a move dialog opens). Separate entries without splitting, not entries of
+// move_modal_slot.ts the first time a move dialog opens), and the tab-origin
+// chunk (tab_origin.ts, loaded by split.ts when a pane may use a pool port or has
+// a notice to show, #8816). Separate entries without splitting, not entries of
 // the Docs build above: they share nothing with CodeMirror, and an entry there
 // would perturb that build's split chunks.
 await build({
-  entryPoints: { "question-card": "src/question_card.ts", "task-form": "src/task_form.ts", "move-modal": "src/move_modal.ts" },
+  entryPoints: { "question-card": "src/question_card.ts", "task-form": "src/task_form.ts", "move-modal": "src/move_modal.ts", "tab-origin": "src/tab_origin.ts" },
   bundle: true,
   format: "esm",
   platform: "browser",

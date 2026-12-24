@@ -583,12 +583,13 @@ func (wl *webListeners) webBind(bindAddr string) (*tcpListenerHandle, tcpListene
 	wl.postureSeq++
 	return startTCPListenerWithListen(wl.webMux, bindAddr, cfg, webListenerPolicy(cfg), withWebShell, nil,
 		&livePosture{
-			snapshot:         wl.manager.Config,
-			posturePair:      wl.manager.authPosturePair,
-			policyFromConfig: true,
-			sandboxTokens:    &wl.manager.sandboxTokens,
-			freeze:           &wl.webFreeze,
-			seq:              wl.postureSeq,
+			snapshot:          wl.manager.Config,
+			posturePair:       wl.manager.authPosturePair,
+			policyFromConfig:  true,
+			sandboxTokens:     &wl.manager.sandboxTokens,
+			freeze:            &wl.webFreeze,
+			seq:               wl.postureSeq,
+			framedCORSRefused: wl.manager.noteFramedCORSRefusal,
 		}, wl.webTracker, wl.listenTCP)
 }
 
