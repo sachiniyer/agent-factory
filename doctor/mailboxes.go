@@ -15,9 +15,16 @@ import (
 // unhandled-message cap past which a mailbox refuses mail (#8833, #8842).
 const mailboxWarnAt = mail.MaxUnhandledMessages * 80 / 100
 
+// mailboxRemedy is right for each kind of mailbox: a live session, a session
+// that is archived or gone (which only refuses its own mail until restored),
+// and "human", which is read outside any session.
+const mailboxRemedy = "the mailbox's owner clears it with `af mail check`: a session runs it from inside itself " +
+	"(restore it first if it is archived or gone), and the \"human\" mailbox from a terminal outside any session " +
+	"in that project; only the recipient can mark its mail handled, so `af doctor --fix` has nothing to do"
+
 // checkMailboxes warns about every mailbox at 80 % or more of
 // mail.MaxUnhandledMessages, naming the mailbox, its project and its count,
-// and the one thing that clears it: `af mail check` run in that session.
+// and what clears it (mailboxRemedy).
 // There is nothing for --fix to do: only the recipient may mark its mail
 // handled.
 //
@@ -25,9 +32,9 @@ const mailboxWarnAt = mail.MaxUnhandledMessages * 80 / 100
 // (mail.ReadUnhandledCounts), so it needs no daemon and never holds one up:
 // the daemon's writer takes no file lock, and a final line it is still
 // appending is skipped. Cost: one sequential read of every mail log under
-// the AF home, one project at a time, keeping only message ids and
-// recipients. Measured on a synthetic 60 MB log (35,000 messages): about
-// 0.7 s, 126 MB allocated in total and about 35 MB live (#8842).
+// the AF home, one project at a time, holding that project's decoded messages
+// for a moment. Measured on a synthetic 60 MB log (35,000 messages): about
+// 0.75-1.0 s, 177 MB allocated in total and about 100 MB live (#8842).
 func checkMailboxes(ctx *scanContext, report *Report) {
 	const name = "mailboxes"
 	root := filepath.Join(ctx.opts.ConfigDir, "mail")
@@ -104,7 +111,7 @@ func checkMailboxes(ctx *scanContext, report *Report) {
 			b.address, project, b.unhandled, mail.MaxUnhandledMessages, state))
 	}
 	report.Warn(sectionAutomations, name, strings.Join(details, " · "),
-		"run `af mail check` in that session to read its mail and mark it handled; only the recipient can, so `af doctor --fix` has nothing to do",
+		mailboxRemedy,
 		true)
 }
 

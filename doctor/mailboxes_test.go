@@ -68,8 +68,11 @@ func TestCheckMailboxesWarnsFromEightyPercent(t *testing.T) {
 	require.Equal(t, StatusWarn, c.Status)
 	require.True(t, c.Problem, "a mailbox about to refuse mail is actionable")
 	require.Equal(t, `mailbox "w1" in repoa holds 8000 unhandled message(s) of 10000 (nearly full)`, c.Detail)
-	require.Contains(t, c.Remediation, "run `af mail check` in that session")
-	require.Contains(t, c.Remediation, "`af doctor --fix` has nothing to do")
+	require.Equal(t, mailboxRemedy, c.Remediation)
+	for _, want := range []string{"`af mail check`", "restore it first if it is archived or gone",
+		`the "human" mailbox from a terminal outside any session in that project`, "`af doctor --fix` has nothing to do"} {
+		require.Contains(t, c.Remediation, want, "the remedy covers a live session, an archived or gone one, and human")
+	}
 
 	writeMailbox(t, home, "repob", "coord", mail.MaxUnhandledMessages)
 	c = runMailboxCheck(t, home)

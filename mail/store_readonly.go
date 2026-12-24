@@ -1,10 +1,6 @@
 package mail
 
-import (
-	"encoding/json"
-
-	"github.com/sachiniyer/agent-factory/config"
-)
+import "github.com/sachiniyer/agent-factory/config"
 
 // ReadUnhandledCounts reads a mail directory's log without writing anything
 // and returns, per recipient mailbox, how many messages that recipient has
@@ -15,9 +11,9 @@ import (
 // matches what the daemon counts. A missing directory or log is an empty
 // store; a symlink at the log's path is refused, as Open refuses it.
 //
-// Cost: one sequential read of mail.jsonl. Message lines decode into ids and
-// recipients only (messageIdentity), so bodies are never kept; on a 60 MB
-// log that is about 0.7 s and 35 MB live, against 100 MB for a full Open.
+// Cost: one sequential read of mail.jsonl, with the decoded messages held in
+// memory until it returns — on a 60 MB log about a second and 100 MB live,
+// for a moment, which a one-shot CLI can afford (#8842).
 func ReadUnhandledCounts(dir string) (map[string]int, error) {
 	s := newStore(dir)
 	s.readOnly = true
@@ -28,29 +24,4 @@ func ReadUnhandledCounts(dir string) (map[string]int, error) {
 		return nil, err
 	}
 	return s.unhandledBy, nil
-}
-
-// messageIdentity is the part of a message line the unhandled counts need
-// (ReadUnhandledCounts): which message, and whose mailboxes it is in.
-type messageIdentity struct {
-	ID         string   `json:"id"`
-	Recipients []string `json:"recipients"`
-}
-
-// decodeMessageEvent decodes a message line. A read-only store wants only
-// the counts, so it decodes the lean messageIdentity and never allocates the
-// body, subject or payload, which are most of a log's bytes; applyLine's
-// checks are the same either way. A read-only store also leaves a torn tail
-// in place (load): the reader is not the writer, and the tail may be the
-// daemon's append in progress.
-func (s *Store) decodeMessageEvent(line []byte) (messageEvent, error) {
-	var ev messageEvent
-	if !s.readOnly {
-		err := json.Unmarshal(line, &ev)
-		return ev, err
-	}
-	var lean messageIdentity
-	err := json.Unmarshal(line, &lean)
-	ev.ID, ev.Recipients = lean.ID, lean.Recipients
-	return ev, err
 }

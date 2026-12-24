@@ -269,8 +269,8 @@ func (s *Store) applyLine(line []byte) {
 	}
 	switch env.Kind {
 	case kindMessage:
-		ev, err := s.decodeMessageEvent(line)
-		if err != nil || ev.ID == "" || len(ev.Recipients) == 0 {
+		var ev messageEvent
+		if err := json.Unmarshal(line, &ev); err != nil || ev.ID == "" || len(ev.Recipients) == 0 {
 			s.skipped++
 			return
 		}
