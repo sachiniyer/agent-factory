@@ -429,6 +429,9 @@ func editorPortAllowedHosts(cs *controlServer) []string {
 func (e *editorPortOrigins) sessionForPort(port int) (string, bool) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	// Read the persisted allocation first, so a port answers for its owner even
+	// before anything in this daemon's lifetime has allocated.
+	_ = e.loadLocked()
 	for id, p := range e.alloc {
 		if p == port {
 			return id, true
@@ -595,7 +598,7 @@ func (cs *controlServer) editorPortHandler(port int, w http.ResponseWriter, r *h
 	// app's own CSP is added beside it by the proxy, and policies intersect.
 	w.Header().Set("Content-Security-Policy", m.editorPorts.frameAncestors(sid))
 	if !ok {
-		writeEditorPortExpiredPage(w)
+		m.editorPorts.writeExpired(w, sid, 0, false)
 		return
 	}
 	_, _, webTab := parseWebTabPortOwner(sid)
@@ -617,8 +620,7 @@ func (cs *controlServer) editorPortHandler(port int, w http.ResponseWriter, r *h
 	if r.URL.Path == editorPortBootstrapPath && r.Method == http.MethodGet {
 		key, ok := m.editorPorts.consumeBootstrap(r.URL.Query().Get("t"), sid)
 		if !ok {
-			w.WriteHeader(http.StatusForbidden)
-			writeTabPortExpiredPage(w, webTab)
+			m.editorPorts.writeExpired(w, sid, http.StatusForbidden, webTab)
 			return
 		}
 		epoch := m.editorPorts.epochFor(port)
@@ -662,8 +664,7 @@ func (cs *controlServer) editorPortHandler(port int, w http.ResponseWriter, r *h
 		return
 	}
 	if !m.editorPorts.keyMatchesAny(sid, cookieValues(r, editorPortCookieName(port))) {
-		w.WriteHeader(http.StatusUnauthorized)
-		writeTabPortExpiredPage(w, webTab)
+		m.editorPorts.writeExpired(w, sid, http.StatusUnauthorized, webTab)
 		return
 	}
 	if webTab {
@@ -675,7 +676,7 @@ func (cs *controlServer) editorPortHandler(port int, w http.ResponseWriter, r *h
 	tabID, live := m.liveVSCodeTab(sid)
 	if inst == nil || inst.GetLiveness() == session.LiveArchived || !live {
 		m.editorPorts.invalidate(sid)
-		writeEditorPortExpiredPage(w)
+		m.editorPorts.writeExpired(w, sid, 0, false)
 		return
 	}
 	if stripAfCredentialQuery(w, r) {
