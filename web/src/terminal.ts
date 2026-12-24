@@ -43,6 +43,7 @@ import { FitAddon } from "@xterm/addon-fit";
 import { type IMarker, type ITheme, Terminal } from "@xterm/xterm";
 import "@xterm/xterm/css/xterm.css";
 import { copyText, handleClipboardKeydown, handleTerminalCopy } from "./clipboard.js";
+import { flashNotice } from "./flash_notice.js";
 import { decode, encode, inputFrame, Op, resizeFrame } from "./frame.js";
 import { MidLineHold, type HoldAction } from "./delivery_hold.js";
 import { PendingInput } from "./pending_input.js";
@@ -316,7 +317,7 @@ export class AttachTerminal {
     mark: () => this.inputSeq,
     lineStart: () => this.lineStart,
     continues: () => this.dictated,
-    notice: (message) => this.flashNotice(message),
+    notice: (message) => flashNotice(message),
     focus: () => this.focus(),
     sheet: (copy) => this.keybar.openDictationSheet(copy),
   };
@@ -2315,7 +2316,7 @@ export class AttachTerminal {
       // PTY, so noting its commit would let the later flush end the hold over the
       // partial text that WAS accepted, and an automated delivery could append to
       // and submit it.
-      this.flashNotice("Terminal disconnected — typing was not delivered");
+      flashNotice("Terminal disconnected — typing was not delivered");
       return;
     }
     this.noteQueuedInput(text);
@@ -2335,7 +2336,7 @@ export class AttachTerminal {
       return;
     }
     if (!this.pendingInput.push(frame)) {
-      this.flashNotice("Terminal disconnected — typing was not delivered");
+      flashNotice("Terminal disconnected — typing was not delivered");
     }
   }
 
@@ -2457,20 +2458,7 @@ export class AttachTerminal {
    *  ancestor. Its component class resolves entirely through the app's semantic
    *  tokens, so it follows the active light/dark/custom theme. */
   private flashCopyHint(): void {
-    this.flashNotice("Copy failed — clipboard unavailable");
+    flashNotice("Copy failed — clipboard unavailable");
   }
 
-  /** The toast itself, for any condition that must not pass silently. */
-  private flashNotice(message: string): void {
-    try {
-      const hint = document.createElement("div");
-      hint.className = "af-copy-hint";
-      hint.textContent = message;
-      hint.setAttribute("role", "alert");
-      document.body.appendChild(hint);
-      window.setTimeout(() => hint.remove(), 2500);
-    } catch {
-      // If even the DOM cue fails there is nothing further to do.
-    }
-  }
 }
