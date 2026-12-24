@@ -285,7 +285,15 @@ func (m *Manager) tabPortFor(cs *controlServer, owner string) (int, error) {
 				// holding a port from an earlier, wider pool is reclaimable too, but
 				// handing out its port would bind one the operator no longer declared
 				// (#8816, found by the web selftest).
-				if reclaimable[id] && id != sessionID && inPool[p] && usable(p) && (victim == "" || p < e.alloc[victim]) {
+				if !reclaimable[id] || id == sessionID || !inPool[p] {
+					continue
+				}
+				if !usable(p) {
+					// Reclaimable, but it served a web tab: an editor may not take it.
+					tainted = append(tainted, p)
+					continue
+				}
+				if victim == "" || p < e.alloc[victim] {
 					victim = id
 				}
 			}
@@ -298,8 +306,10 @@ func (m *Manager) tabPortFor(cs *controlServer, owner string) (int, error) {
 			}
 		}
 		if len(candidates) == 0 {
+			// tainted holds every port this editor could otherwise have had, free or
+			// reclaimable. Saying "belongs to a live tab" then would be untrue.
 			if len(tainted) > 0 {
-				return 0, fmt.Errorf("%w: every free port in network.tab_origin_ports has served a web tab, and an editor never reuses one (a page of that tab could still be open); widen the pool (for example 9100-9139)", errTabPortsFull)
+				return 0, fmt.Errorf("%w: every port in network.tab_origin_ports that is free or could be taken back has served a web tab, and an editor never reuses one (a page of that tab could still be open); widen the pool (for example 9100-9139)", errTabPortsFull)
 			}
 			return 0, fmt.Errorf("%w: every port in network.tab_origin_ports (%d) belongs to a live tab; widen the pool (for example 9100-9139)", errTabPortsFull, len(pool))
 		}
