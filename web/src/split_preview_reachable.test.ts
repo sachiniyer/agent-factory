@@ -351,3 +351,18 @@ test("editor origin: a malformed origin is unreachable without probing", async (
   assert.equal(await editorOriginReachable("not a url"), false);
   assert.equal(dom.iframeCount(), 0);
 });
+
+// #8819 review: a pool port's probe page round-trips a cookie before it reports,
+// so its frame needs a real origin (it is the daemon's page, on an origin of its
+// own); the preview listener's *.localhost probe keeps its opaque frame.
+test("probe sandboxes: a pool port's probe frame may keep its origin; the preview probe's may not", async (t) => {
+  const dom = stubDom(t);
+  const editor = editorOriginReachable("https://box.tailnet.ts.net:9304", true);
+  assert.equal(dom.lastFrame().attrs.sandbox, "allow-scripts allow-same-origin");
+  dom.deliverSuccess(dom.lastFrame(), EDITOR_PROBE_MESSAGE);
+  assert.equal(await editor, true);
+  const preview = previewOriginReachable("http://af123.localhost:8444", true);
+  assert.equal(dom.lastFrame().attrs.sandbox, "allow-scripts");
+  dom.deliverSuccess(dom.lastFrame(), PREVIEW_PROBE_MESSAGE);
+  assert.equal(await preview, true);
+});

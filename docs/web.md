@@ -839,6 +839,10 @@ page's own requests are being refused on the mirror (with the `af config set` an
 `tailscale serve` lines to copy). That last hint appears only when the page actually made a
 request its server refused for want of a grant; a site that works on the mirror never sees it.
 
+**A tab's own port needs cookies.** Before the web UI moves a tab to its port, it checks that the
+browser can reach the port and keeps a cookie set there; a browser that blocks all cookies keeps
+the tab on the shared address.
+
 **Service workers are not available in a web tab on its own port.** A page's request for a
 service worker script is refused, so registering one fails. A worker would outlive its tab in
 the browser and, when the port goes to another tab, see that tab's bootstrap before the daemon

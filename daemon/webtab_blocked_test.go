@@ -22,7 +22,17 @@ func TestOpaqueCORSRequestAndGrant(t *testing.T) {
 	h.Set("Sec-Fetch-Mode", "navigate")
 	assert.False(t, opaqueCORSRequest(h), "a form post or link is a navigation, not a CORS read")
 	h.Set("Sec-Fetch-Mode", "cors")
-	assert.True(t, opaqueCORSRequest(h))
+	assert.False(t, opaqueCORSRequest(h), "no destination: not counted")
+	// What breaks the page counts; a font, image, style or media load does not:
+	// Chromium fetches webfonts in CORS mode, and a site whose font fails works.
+	for dest, counts := range map[string]bool{
+		"empty": true, "script": true, "worker": true, "sharedworker": true,
+		"font": false, "image": false, "style": false, "audio": false, "video": false, "track": false,
+	} {
+		h.Set("Sec-Fetch-Dest", dest)
+		assert.Equal(t, counts, opaqueCORSRequest(h), dest)
+	}
+	h.Set("Sec-Fetch-Dest", "empty")
 	h.Set("Origin", "http://127.0.0.1:8443")
 	assert.False(t, opaqueCORSRequest(h))
 
@@ -86,9 +96,13 @@ func TestWebTabBlocked_AMirroredPagesRefusedFetchIsReportedOnce(t *testing.T) {
 	t.Cleanup(granting.Close)
 	manager, mux, _, sid, tabs, _ := newWebTabProxyFixtureN(t, plain.URL, granting.URL)
 	_, ch := manager.events.subscribe()
-	cors := map[string]string{"Origin": "null", "Sec-Fetch-Mode": "cors"}
+	cors := map[string]string{"Origin": "null", "Sec-Fetch-Mode": "cors", "Sec-Fetch-Dest": "empty"}
 
-	// A navigation, a no-cors load and a request without metadata are not counted.
+	// A navigation, a no-cors load, a CORS-mode webfont or image, and a request
+	// without metadata are not counted.
+	for _, dest := range []string{"font", "image"} {
+		require.Equal(t, http.StatusOK, mirrorRequest(mux, sid, tabs[0], "f.woff2", map[string]string{"Origin": "null", "Sec-Fetch-Mode": "cors", "Sec-Fetch-Dest": dest}).Code)
+	}
 	require.Equal(t, http.StatusOK, mirrorRequest(mux, sid, tabs[0], "", map[string]string{"Origin": "null", "Sec-Fetch-Mode": "navigate"}).Code)
 	require.Equal(t, http.StatusOK, mirrorRequest(mux, sid, tabs[0], "favicon.ico", map[string]string{"Sec-Fetch-Mode": "no-cors"}).Code)
 	require.Equal(t, http.StatusOK, mirrorRequest(mux, sid, tabs[0], "data.txt", map[string]string{"Origin": "null"}).Code)
@@ -124,6 +138,7 @@ func TestWebTabBlocked_GateRefusalsOfAMirroredPageAreReported(t *testing.T) {
 	req := httptest.NewRequest(http.MethodOptions, fmt.Sprintf("/v1/webtab/%s/%s/api", sid, tabs[0]), nil)
 	req.Header.Set("Origin", "null")
 	req.Header.Set("Sec-Fetch-Mode", "cors")
+	req.Header.Set("Sec-Fetch-Dest", "empty")
 	manager.noteFramedCORSRefusal(req)
 	ev, got := nextWebTabBlocked(t, ch)
 	require.True(t, got)
@@ -137,6 +152,7 @@ func TestWebTabBlocked_GateRefusalsOfAMirroredPageAreReported(t *testing.T) {
 	} {
 		r.Header.Set("Origin", "null")
 		r.Header.Set("Sec-Fetch-Mode", "cors")
+		r.Header.Set("Sec-Fetch-Dest", "empty")
 		manager.noteFramedCORSRefusal(r)
 	}
 	plainReq := httptest.NewRequest(http.MethodOptions, fmt.Sprintf("/v1/webtab/%s/%s/api", sid, tabs[0]), nil)

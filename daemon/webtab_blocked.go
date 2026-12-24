@@ -21,13 +21,22 @@ import (
 // and the web UI shows a hint naming the cause and the fix.
 //
 // Counted, and only counted, is a request the browser itself marks as a CORS
-// request (Sec-Fetch-Mode: cors) from an opaque origin (Origin: null) that is
+// request (Sec-Fetch-Mode: cors) for a fetch, XHR, module script or worker
+// (Sec-Fetch-Dest; never a font, image, style or media) from an opaque origin
+// (Origin: null) that is
 // answered without a grant admitting it — by the dev server, by the daemon's own
 // preflight answer, or by the token gate. Navigations (a form post, a link),
 // no-cors loads (scripts, styles, images, the favicon), WebSockets and requests
 // a browser sends without fetch metadata never count, so a site that works never
 // sees the hint. Only a web tab that exists counts, and the event carries ids
 // and the pool setting, never a URL, query or body.
+//
+// Who can raise it, accepted (#8819 review): not only the page itself. The gate's
+// hooks run before authentication and the proxy's on any request that reaches the
+// mirror, so anyone who can reach the listener and knows a session and tab id can
+// make that tab's pane show the hint. That buys them a fixed text and commands,
+// the daemon's own pool setting, at most once per tab every 20 seconds, for tabs
+// that exist (the limiter keeps no entry for an invented id), so it is left so.
 
 // webTabBlockedInterval bounds how often one tab's event is published. A page
 // that polls its server would otherwise publish one per request; a reload after
@@ -72,9 +81,22 @@ func (l *webTabBlockedLimiter) allow(key string, now time.Time) bool {
 }
 
 // opaqueCORSRequest reports whether h is the browser's own CORS request from an
-// opaque-origin document.
+// opaque-origin document, for something whose failure breaks the page: a fetch
+// or XHR (destination "empty"), a module script, or a worker.
+//
+// The destination matters (#8819 review). Chromium also fetches webfonts in CORS
+// mode, and a crossorigin image is one too; a refused font or image leaves a site
+// that works, so either would raise a hint that is not true. A failed module
+// script or worker does break the page, so those count.
 func opaqueCORSRequest(h http.Header) bool {
-	return h.Get("Origin") == "null" && strings.EqualFold(h.Get("Sec-Fetch-Mode"), "cors")
+	if h.Get("Origin") != "null" || !strings.EqualFold(h.Get("Sec-Fetch-Mode"), "cors") {
+		return false
+	}
+	switch strings.ToLower(h.Get("Sec-Fetch-Dest")) {
+	case "empty", "script", "worker", "sharedworker":
+		return true
+	}
+	return false
 }
 
 // corsAdmitsOpaque reports whether a response's grant lets an opaque origin read

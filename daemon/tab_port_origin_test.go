@@ -763,3 +763,32 @@ func TestTabPort_AMintFromAnIPv6LiteralIsRefused(t *testing.T) {
 	req.Host = "127.0.0.1:8899"
 	assert.False(t, mintFromIPv6Literal(req))
 }
+
+// A layout change re-inserts the tab's iframe, which reloads it from the bootstrap
+// URL it was first given, a spent token (#8819 review). With this tab's valid key
+// in the browser it enters again, epoch check and next included; without it, the
+// spent URL is refused as before.
+func TestTabPort_ASpentBootstrapWithTheKeyEntersAgain(t *testing.T) {
+	f := newWebTabPortFixture(t, "9100-9103")
+	key, epoch, tok := f.bootstrap(t, f.tabA, f.portA)
+	replay := editorPortBootstrapPath + "?t=" + url.QueryEscape(tok) + "&next=" + url.QueryEscape("/a/?x=1")
+
+	rec := f.get(f.portA, replay, key, epoch)
+	assert.Equal(t, http.StatusSeeOther, rec.Code)
+	assert.Equal(t, "/a/?x=1", rec.Header().Get("Location"))
+
+	// The key without this port's epoch: the clear page, as a first use would.
+	rec = f.get(f.portA, replay, key)
+	assert.Equal(t, http.StatusOK, rec.Code)
+	assert.Contains(t, rec.Header().Get("Clear-Site-Data"), "storage")
+
+	// next is validated as on a first use.
+	evil := editorPortBootstrapPath + "?t=" + url.QueryEscape(tok) + "&next=" + url.QueryEscape("//evil.example/")
+	assert.Equal(t, "/", f.get(f.portA, evil, key, epoch).Header().Get("Location"))
+
+	// No key, a stale key, or another tab's key: refused.
+	assert.Equal(t, http.StatusForbidden, f.get(f.portA, replay).Code)
+	assert.Equal(t, http.StatusForbidden, f.get(f.portA, replay, &http.Cookie{Name: key.Name, Value: "stale"}).Code)
+	keyB, _, _ := f.bootstrap(t, f.tabB, f.portB)
+	assert.Equal(t, http.StatusForbidden, f.get(f.portA, replay, &http.Cookie{Name: key.Name, Value: keyB.Value}).Code)
+}

@@ -335,10 +335,13 @@ export function editorOriginReachable(origin: string, fresh = false): Promise<bo
   } catch {
     return Promise.resolve(false);
   }
-  return framedReachable(key, new URL(EDITOR_PROBE_PATH, origin).href, EDITOR_PROBE_MESSAGE, fresh);
+  // allow-same-origin: the probe page is the daemon's own, on an origin separate
+  // from the web UI, and it must round-trip a cookie the way the tab's own frame
+  // will (#8819 review), which an opaque-origin frame cannot.
+  return framedReachable(key, new URL(EDITOR_PROBE_PATH, origin).href, EDITOR_PROBE_MESSAGE, fresh, "allow-scripts allow-same-origin");
 }
 
-function framedReachable(port: string, probeSrc: string, probeMessage: string, fresh: boolean): Promise<boolean> {
+function framedReachable(port: string, probeSrc: string, probeMessage: string, fresh: boolean, sandbox = "allow-scripts"): Promise<boolean> {
   if (fresh) {
     previewReachable.delete(port);
   } else {
@@ -360,7 +363,7 @@ function framedReachable(port: string, probeSrc: string, probeMessage: string, f
   // is the case where the answer is still true.
   const probe = new Promise<boolean>((resolve) => {
     const frame = document.createElement("iframe");
-    frame.setAttribute("sandbox", "allow-scripts");
+    frame.setAttribute("sandbox", sandbox);
     frame.setAttribute("referrerpolicy", "no-referrer");
     frame.setAttribute("aria-hidden", "true");
     frame.style.display = "none";

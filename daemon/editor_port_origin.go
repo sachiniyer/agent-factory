@@ -532,6 +532,17 @@ func (e *editorPortOrigins) keyMatchesAny(owner string, presented []string) bool
 	return anyMatches(key, presented)
 }
 
+// keyIfPresented returns owner's key when one of presented matches it.
+func (e *editorPortOrigins) keyIfPresented(owner string, presented []string) (string, bool) {
+	e.mu.Lock()
+	key := e.keys[owner]
+	e.mu.Unlock()
+	if !anyMatches(key, presented) {
+		return "", false
+	}
+	return key, true
+}
+
 // anyMatches reports whether any presented value equals want, comparing each in
 // constant time. Empty never matches.
 func anyMatches(want string, presented []string) bool {
@@ -614,14 +625,47 @@ func (cs *controlServer) editorPortHandler(port int, w http.ResponseWriter, r *h
 		return
 	}
 	if r.URL.Path == editorPortProbePath && r.Method == http.MethodGet {
+		// The probe proves the port is reachable AND that a cookie set on it comes
+		// back (#8819 review): a browser that refuses cookies would complete a
+		// bootstrap, never keep the key, and sit on the expired notice. The page
+		// sets a throwaway cookie, asks again with ?c=1, and posts its message only
+		// if the cookie was sent; otherwise the web UI keeps the mirror.
+		if r.URL.Query().Get("c") == "1" {
+			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+			w.Header().Set("Cache-Control", "no-store")
+			if len(cookieValues(r, editorPortProbeCookieName(port))) > 0 {
+				_, _ = io.WriteString(w, "1")
+			} else {
+				_, _ = io.WriteString(w, "0")
+			}
+			return
+		}
+		http.SetCookie(w, &http.Cookie{
+			Name:     editorPortProbeCookieName(port),
+			Value:    "1",
+			Path:     editorPortProbePath,
+			HttpOnly: true,
+			Secure:   requestIsHTTPS(r),
+			SameSite: http.SameSiteStrictMode,
+			MaxAge:   300,
+		})
 		writeEditorPortProbePage(w)
 		return
 	}
 	if r.URL.Path == editorPortBootstrapPath && r.Method == http.MethodGet {
 		key, ok := m.editorPorts.consumeBootstrap(r.URL.Query().Get("t"), sid)
 		if !ok {
-			writePoolPortExpired(w, http.StatusForbidden, webTab)
-			return
+			// A spent (or unknown) token, but the browser already holds this owner's
+			// valid key for this port: a frame reloaded from the bootstrap URL it was
+			// first pointed at, which is what a layout change does (re-inserting an
+			// iframe reloads it from its src). Enter exactly as a first use would,
+			// epoch check and next included (#8819 review). Without the key the URL
+			// is worth nothing and is refused as before.
+			key, ok = m.editorPorts.keyIfPresented(sid, cookieValues(r, editorPortCookieName(port)))
+			if !ok {
+				writePoolPortExpired(w, http.StatusForbidden, webTab)
+				return
+			}
 		}
 		epoch := m.editorPorts.epochFor(port)
 		secure := requestIsHTTPS(r)
@@ -714,7 +758,16 @@ func writeEditorPortProbePage(w http.ResponseWriter) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	_, _ = io.WriteString(w, `<!doctype html><html><head><meta charset="utf-8"><title>af editor probe</title></head>`+
-		`<body><script>parent.postMessage(`+strconv.Quote(editorPortProbeMessage)+`,"*")</script></body></html>`)
+		`<body><script>fetch(location.pathname+"?c=1",{cache:"no-store",credentials:"same-origin"})`+
+		`.then(function(r){return r.text();}).then(function(t){if(t==="1")parent.postMessage(`+
+		strconv.Quote(editorPortProbeMessage)+`,"*");},function(){});</script></body></html>`)
+}
+
+// editorPortProbeCookieName is the throwaway cookie the probe round-trips. Its
+// af_editor_ prefix keeps it from the upstream and from any dev server's
+// Set-Cookie, like the key.
+func editorPortProbeCookieName(port int) string {
+	return editorPortCookiePrefix + "probe_" + strconv.Itoa(port)
 }
 
 // editorPortServe is the proxy core an authorized request reaches; a var so a test

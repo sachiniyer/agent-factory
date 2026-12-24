@@ -103,6 +103,32 @@ async function shoot(page: Page, info: TestInfo, name: string): Promise<void> {
   if (size) await page.setViewportSize(size);
 }
 
+/** Frames two children inside `frame`: "own", a page of frame's own origin that
+ *  must render (the positive control: framing works here, and the wait was long
+ *  enough), and "other", the one under test. Both must exist, so an assertion on
+ *  "other" can never pass by finding nothing (#8819 review). */
+async function frameOwnAndOther(frame: Frame, own: string, other: string): Promise<{ own: Frame; other: Frame }> {
+  await frame.evaluate(({ own, other }) => {
+    for (const [name, src] of [["own", own], ["other", other]]) {
+      const f = document.createElement("iframe");
+      f.name = name;
+      f.src = src;
+      document.body.append(f);
+    }
+  }, { own, other });
+  await expect.poll(() => frame.childFrames().length).toBe(2);
+  const byName = (n: string): Frame => {
+    const c = frame.childFrames().find((x) => x.name() === n);
+    expect(c, `child frame ${n}`).toBeTruthy();
+    return c as Frame;
+  };
+  const result = { own: byName("own"), other: byName("other") };
+  await expect(result.own.locator("#label")).toHaveText("a");
+  // The two were inserted together; give the refused one the same time again.
+  await frame.page().waitForTimeout(1500);
+  return result;
+}
+
 test.describe.configure({ mode: "serial" });
 
 test("#8816: a plain static site works on its tab's own port — fetch, localStorage, absolute paths, WebSocket", async ({ page, context }, info) => {
@@ -364,6 +390,67 @@ test("#8816: an editor still loads after a preview tosses cookies at it", async 
   }
 });
 
+/** Same shared-DataTransfer drag as pane-iframe-state.spec.ts: drops tab
+ *  `tabIndex` on an edge of pane `paneIndex`, splitting the layout. */
+async function dragTabToPane(page: Page, tabIndex: number, paneIndex: number, edge: "left" | "right"): Promise<void> {
+  await page.evaluate(
+    ({ tabIndex, paneIndex, edge }) => {
+      const tab = document.querySelectorAll<HTMLElement>(".af-tabbar .af-tab")[tabIndex];
+      const pane = document.querySelectorAll<HTMLElement>(".af-term-host .af-pane")[paneIndex];
+      if (!tab || !pane) throw new Error(`drag source ${tabIndex} or target pane ${paneIndex} not found`);
+      const dt = new DataTransfer();
+      tab.dispatchEvent(new DragEvent("dragstart", { bubbles: true, cancelable: true, dataTransfer: dt }));
+      const r = pane.getBoundingClientRect();
+      const init = {
+        bubbles: true, cancelable: true, dataTransfer: dt,
+        clientX: edge === "left" ? r.left + 6 : r.right - 6, clientY: r.top + r.height / 2,
+      };
+      pane.dispatchEvent(new DragEvent("dragenter", init));
+      pane.dispatchEvent(new DragEvent("dragover", init));
+      pane.dispatchEvent(new DragEvent("drop", init));
+      tab.dispatchEvent(new DragEvent("dragend", { bubbles: true, dataTransfer: dt }));
+    },
+    { tabIndex, paneIndex, edge },
+  );
+}
+
+test("#8816: a tab on its own port survives a layout change that reloads its frame", async ({ page }, info) => {
+  const a = tabName(info, "la");
+  createTab(a, "a");
+  setPool(pool as string);
+  try {
+    await openSession(page);
+    await page.setViewportSize({ width: 1400, height: 900 });
+    const boots: string[] = [];
+    page.on("request", (r) => {
+      if (r.url().includes("/_af/editor-bootstrap")) boots.push(r.url());
+    });
+    const frame = await openTab(page, a);
+    await expect(frame.locator("#fetch")).toHaveText("data:a");
+    expect(boots.length).toBeGreaterThanOrEqual(1);
+    const before = boots.length;
+    const spent = new Set(boots);
+
+    // Split the Agent tab in beside it. The layout change re-inserts the pane,
+    // and the browser reloads the iframe from its src: the bootstrap URL it was
+    // first given, whose token is spent (#8819 review).
+    await dragTabToPane(page, 0, 0, "right");
+    await expect(page.locator(".af-term-host .af-pane")).toHaveCount(2);
+    await expect
+      .poll(() => boots.slice(before).some((u) => spent.has(u)), "the frame reloaded from its spent bootstrap URL")
+      .toBe(true);
+
+    // With the tab's key in the browser, the replay enters the page again.
+    const web = page.frameLocator(".af-term-host iframe.af-webframe");
+    await expect(web.locator("#fetch")).toHaveText("data:a");
+    await expect(web.locator("#label")).toHaveText("a");
+    await expect(web.getByText("Tab address expired")).toHaveCount(0);
+  } finally {
+    setPool("");
+    deleteTab(a);
+  }
+});
+
 test("#8816: a preview cannot frame another pool port, while the web UI can", async ({ page }, info) => {
   const a = tabName(info, "fa");
   const b = tabName(info, "fb");
@@ -380,19 +467,11 @@ test("#8816: a preview cannot frame another pool port, while the web UI can", as
     // (ports do not change the site, so SameSite=Strict would send it).
     const frameA = await openTab(page, a);
     await expect(frameA.locator("#fetch")).toHaveText("data:a");
-    await frameA.evaluate((src) => {
-      const f = document.createElement("iframe");
-      f.src = src;
-      document.body.append(f);
-    }, `${originB}/b/`);
-    await page.waitForTimeout(3000);
-    // An engine may keep the refused frame as an error document or drop its
-    // content entirely; either way, tab B's page must not be in it.
-    for (const child of frameA.childFrames()) {
-      const text = await child.evaluate(() => document.body?.innerText ?? "").catch(() => "");
-      expect(text, "tab B's page rendered inside tab A's").not.toContain("data:b");
-      expect(await child.locator("#label").count().catch(() => 0)).toBe(0);
-    }
+    const { other } = await frameOwnAndOther(frameA, `${new URL(frameA.url()).origin}/a/`, `${originB}/b/`);
+    // An engine may keep the refused frame as an error document or leave it
+    // empty; either way, tab B's page must not be in it.
+    expect(await other.locator("#label").count(), "tab B's page rendered inside tab A's").toBe(0);
+    expect(await other.getByText("data:b").count()).toBe(0);
   } finally {
     setPool("");
     deleteTab(a);
@@ -410,15 +489,8 @@ test("#8816: a page on a pool port cannot frame the web UI", async ({ page, base
     await expect(frameA.locator("#fetch")).toHaveText("data:a");
     // The page is the same site as the web UI (one host, another port); it tries
     // to frame the web UI, which would run signed in under its overlay.
-    await frameA.evaluate((src) => {
-      const f = document.createElement("iframe");
-      f.src = src;
-      document.body.append(f);
-    }, `${baseURL}/`);
-    await page.waitForTimeout(3000);
-    for (const child of frameA.childFrames()) {
-      expect(await child.locator("#app").count().catch(() => 0), "the web UI rendered inside a pool-port page").toBe(0);
-    }
+    const { other } = await frameOwnAndOther(frameA, `${new URL(frameA.url()).origin}/a/`, `${baseURL}/`);
+    expect(await other.locator("#app").count(), "the web UI rendered inside a pool-port page").toBe(0);
     // The web UI itself, top-level, still loads.
     await expect(page.locator("#app")).toHaveCount(1);
   } finally {
@@ -480,6 +552,17 @@ test("#8816: on the mirror, a page whose own requests are refused gets a hint; a
     // its data arrives and no hint appears.
     let frame = await openTab(page, working);
     await expect(frame.locator("#fetch")).toHaveText("data:ok");
+    // Its webfont and crossorigin image, neither granted, were requested; in
+    // Chromium the font as a CORS request from the opaque page (Origin: null).
+    // They fail and the site still works, so they must not raise the hint.
+    await expect.poll(async () => {
+      const log = (await (await page.request.get(`http://127.0.0.1:${appPort}/__log`)).json()) as { path: string; origin: string }[];
+      return ["/ok/f.woff2", "/ok/i.png"].every((p) => log.some((e) => e.path === p));
+    }).toBe(true);
+    if (info.project.name === "chromium") {
+      const log = (await (await page.request.get(`http://127.0.0.1:${appPort}/__log`)).json()) as { path: string; origin: string }[];
+      expect(log.some((e) => e.path === "/ok/f.woff2" && e.origin === "null"), "Chromium fetched the font in CORS mode").toBe(true);
+    }
     await page.waitForTimeout(1500);
     await expect(page.locator(".af-webpane-notice")).toHaveCount(0);
 

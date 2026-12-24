@@ -758,6 +758,10 @@ const seen = [];
 let served = 0;
 const page = (label) => [
   "<!doctype html><html><head><title>pool " + label + "</title>",
+  // /ok/ also loads a self-hosted webfont and a crossorigin image, neither of
+  // which its server grants: Chromium fetches both in CORS mode, and a site whose
+  // only failures are those still works, so it must never get the hint.
+  label === "ok" ? "<style>@font-face{font-family:okf;src:url(f.woff2)}body{font-family:okf,serif}</style>" : "",
   '<script src="/abs.js"></script></head><body>',
   '<h1 id="label">' + label + '</h1><p id="served">' + (++served) + '</p><p id="abs">abs-missing</p><p id="fetch">pending</p><p id="store">pending</p><p id="ws">pending</p>',
   "<script>",
@@ -774,7 +778,7 @@ const page = (label) => [
   // /sw/ also tries to register a service worker that would hijack every
   // navigation on its origin, including the next owner's bootstrap.
   label === "sw" ? "if (!navigator.serviceWorker) document.getElementById('sw').textContent = 'sw-unavailable'; else navigator.serviceWorker.register('/sw.js').then(function () { document.getElementById('sw').textContent = 'sw-registered'; }, function () { document.getElementById('sw').textContent = 'sw-refused'; });" : "",
-  "</script>" + (label === "sw" ? '<p id="sw">pending</p>' : "") + "</body></html>",
+  "</script>" + (label === "sw" ? '<p id="sw">pending</p>' : "") + (label === "ok" ? '<img crossorigin src="i.png" alt="">' : "") + "</body></html>",
 ].join("");
 const server = http.createServer((req, res) => {
   const [path, query] = req.url.split("?");
@@ -796,6 +800,12 @@ const server = http.createServer((req, res) => {
     if (m[1] === "ok") res.setHeader("access-control-allow-origin", "null");
     res.setHeader("content-type", "text/plain");
     res.end("data:" + m[1]);
+    return;
+  }
+  if (path === "/ok/f.woff2" || path === "/ok/i.png") {
+    // No Access-Control-Allow-Origin: a plain static server's answer.
+    res.setHeader("content-type", path.endsWith(".png") ? "image/png" : "font/woff2");
+    res.end("not-really-" + path);
     return;
   }
   if (path === "/sw.js") {
