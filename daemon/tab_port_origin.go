@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/sachiniyer/agent-factory/apiproto"
+	"github.com/sachiniyer/agent-factory/config"
 	"github.com/sachiniyer/agent-factory/session"
 )
 
@@ -444,4 +445,43 @@ func writePoolPortExpired(w http.ResponseWriter, status int, web bool) {
 		w.WriteHeader(status)
 	}
 	writeTabPortExpiredPage(w, web)
+}
+
+// tabOriginPoolBindCheck tries, on loopback, each port of a newly saved
+// network.tab_origin_ports pool that this daemon does not already serve, and
+// closes it again: ports are bound one per tab when a tab first asks, so this
+// is what keeps a save from reporting a port another process holds as in
+// effect. It returns a warning naming each port that cannot be bound, and
+// whether none of the pool's ports is usable. An empty or invalid pool returns
+// nothing; the save path has already validated it.
+func (m *Manager) tabOriginPoolBindCheck(spec string) (warning string, none bool) {
+	pool, err := config.ParseTabOriginPorts(spec)
+	if err != nil || len(pool) == 0 || m.editorPorts == nil {
+		return "", false
+	}
+	e := m.editorPorts
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	var bad []string
+	for _, p := range pool {
+		if e.servers[p] != nil {
+			continue
+		}
+		ln, err := e.listen(p)
+		if err != nil {
+			bad = append(bad, fmt.Sprintf("%d (%v)", p, err))
+			continue
+		}
+		_ = ln.Close()
+	}
+	if len(bad) == 0 {
+		return "", false
+	}
+	none = len(bad) == len(pool)
+	what := "a tab given one stays on the shared address until it is free"
+	if none {
+		what = "no tab gets an origin of its own until one is free"
+	}
+	return fmt.Sprintf("network.tab_origin_ports: %d of %d ports cannot be bound on loopback right now, so %s: %s",
+		len(bad), len(pool), what, strings.Join(bad, ", ")), none
 }
