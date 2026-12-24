@@ -56,6 +56,7 @@ func probeSocketOwners(socketPath string) socketSweep {
 		unattributedUncertain: us.UnattributedUncertain,
 		uncovered:             us.Uncovered,
 		unprobed:              us.Unprobed,
+		unsettled:             us.Unsettled,
 	}
 	for pid, spelling := range us.Bound {
 		s.bound[pid] = boundOwner{spelling: spelling, source: "the kernel's socket tables"}

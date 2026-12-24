@@ -462,6 +462,26 @@ func describeSocketOwners(servers, boundUnidentified, unidentified []int, unattr
 	return head + "; " + strings.Join(clauses, "; ")
 }
 
+// withUnsettledSocketTables adds the churn reason to the refusal's owner
+// description when a socket table never read whole (#8831): no row of it
+// could rule anyone out, so the socket is held back without an owner in
+// view. When nothing else claims it, the churn is the whole reason, and the
+// description says a server MAY be running — never that one is.
+func withUnsettledSocketTables(owners string, servers, boundUnidentified, unidentified []int, unattributed int) string {
+	const why = "the kernel's unix-socket table changed under every read af made, so no process could be ruled out as its owner"
+	if len(pidArgsForSignal(servers))+len(pidArgsForSignal(boundUnidentified))+
+		len(pidArgsForSignal(unidentified))+unattributed == 0 {
+		return "a tmux server may be running for this user: " + why
+	}
+	return owners + "; and " + why
+}
+
+// unsettledSocketTablesAdvice is the refusal's advice for an unsettled
+// socket table: the reading is retried on every run, so the refusal lifts
+// once the sockets stop churning — unless a server really holds the path.
+const unsettledSocketTablesAdvice = "If no server turns up, re-run once the unix sockets on this machine stop " +
+	"churning: af reads the table until two reads agree, and a reading that never settles rules no owner out"
+
 func recreateSocketAdvice(servers, boundUnidentified, unidentified []int, unattributed int) string {
 	named, bound, unknown := pidArgsForSignal(servers), pidArgsForSignal(boundUnidentified),
 		pidArgsForSignal(unidentified)
