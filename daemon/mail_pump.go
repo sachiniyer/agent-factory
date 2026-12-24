@@ -51,6 +51,11 @@ var taskMailAttentionAfter = 30 * time.Minute
 // logging them would be a line per poll; a hold this long is worth a line.
 var taskMailHeldLogAfter = 5 * time.Minute
 
+// taskMailHeldRelogEvery is the least time between two lines about one hold
+// (#8821 review, P3 2). A reason that flips — a pane that repaints now and
+// then reads busy, then idle with a draft — would otherwise log every flip.
+var taskMailHeldRelogEvery = 10 * time.Minute
+
 // mailPumpComposerEmpty proves the recipient's composer is empty through a
 // non-consuming preview. A var so tests can stand in for a pane.
 var mailPumpComposerEmpty = reportComposerProvableEmpty
@@ -88,7 +93,13 @@ var errMailPumpHeld = errors.New("mail pump nudge held")
 // pump raised that may now need clearing — so a daemon (or a test) with no
 // task mail never runs one.
 func (m *Manager) startMailPump() {
-	if !m.Ready() || !m.taskMailPumpOwed() {
+	if !m.Ready() {
+		return
+	}
+	if !m.taskMailPumpOwed() {
+		// No pass will run to see the held mail gone, so end its holds here,
+		// or a later hold would inherit the old start (#8821 review, P3 1).
+		m.endTaskMailHolds()
 		return
 	}
 	if !m.mailPumpBusy.CompareAndSwap(false, true) {
@@ -536,10 +547,11 @@ func (m *Manager) settleTaskMailAttention(repoID string, box *mailBox, inst *ses
 // taskMailHold is one session's current nudge hold (#8821): why the nudge is
 // held, since when, and the reason last logged.
 type taskMailHold struct {
-	inst   *session.Instance
-	reason string
-	since  time.Time
-	logged string
+	inst     *session.Instance
+	reason   string
+	since    time.Time
+	logged   string
+	loggedAt time.Time
 }
 
 // noteTaskMailHold records why this pass held inst's nudge — held "" ends the
@@ -573,12 +585,13 @@ func (m *Manager) noteTaskMailHold(repoID string, inst *session.Instance, held s
 	}
 	h.reason = held
 	heldFor := now.Sub(h.since)
-	if heldFor < taskMailHeldLogAfter || h.logged == held {
+	first := h.logged == ""
+	if heldFor < taskMailHeldLogAfter || h.logged == held ||
+		(!first && now.Sub(h.loggedAt) < taskMailHeldRelogEvery) {
 		m.mu.Unlock()
 		return
 	}
-	first := h.logged == ""
-	h.logged = held
+	h.logged, h.loggedAt = held, now
 	m.mu.Unlock()
 	if first {
 		log.InfoLog.Printf("mail pump: nudge to %q about af mail from tasks held for %s, because %s",
@@ -598,6 +611,31 @@ func (m *Manager) taskMailHeldReason(repoID string, inst *session.Instance) stri
 		return h.reason
 	}
 	return ""
+}
+
+// endTaskMailHolds ends every hold once no task mail is left to pump: the
+// mail was handled, so no pass will visit those sessions to end them. A hold
+// that was logged gets its closing line, as one a pass ends does. Cheap when
+// nothing is held, which is the steady state.
+func (m *Manager) endTaskMailHolds() {
+	now := nowFunc()
+	m.mu.Lock()
+	if len(m.mailPumpHeld) == 0 {
+		m.mu.Unlock()
+		return
+	}
+	var ended []*taskMailHold
+	for key, h := range m.mailPumpHeld {
+		if h.logged != "" {
+			ended = append(ended, h)
+		}
+		delete(m.mailPumpHeld, key)
+	}
+	m.mu.Unlock()
+	for _, h := range ended {
+		log.InfoLog.Printf("mail pump: nudge to %q no longer held, after %s: its af mail from tasks was handled (last held because %s)",
+			h.inst.Title, now.Sub(h.since).Round(time.Second), h.reason)
+	}
 }
 
 // pruneTaskMailHolds drops the holds of sessions a full pass did not visit —
