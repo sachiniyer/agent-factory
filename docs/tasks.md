@@ -430,7 +430,12 @@ anything is created.
   agent-mail nudge per 10 minutes; `done`, `failed` and `blocked` skip that limit but
   not the minute. `status` mail, group sends (`@idle`, `@program:<name>`), mail to
   `human` and mail a session sends itself never wake anyone, and
-  `af mail send --no-wake` leaves one message out. Agent mail never raises needs-you,
+  `af mail send --no-wake` leaves one message out. Two limits keep a backlog quiet:
+  agent mail more than an hour old never wakes anyone (so an upgrade or a long daemon
+  outage does not wake every idle session for old mail), and a session with more than
+  50 unhandled messages is never woken for agent mail (it evidently reads with
+  `af mail list`, which marks nothing handled, and `af mail check` would hand it every
+  unread body at once). Agent mail never raises needs-you,
   and its held nudges are not logged; only task mail does either. A task nudge covers
   the agent mail waiting beside it.
 - **Off-box sessions** with a live callback take the same guarded send and the same composer

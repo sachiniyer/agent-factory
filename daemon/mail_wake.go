@@ -14,6 +14,13 @@ package daemon
 //     Mail to any other session waits for its af mail check, as before.
 //   - A quiet window: nothing until the newest such mail is
 //     agentMailQuietWindow old, so a burst becomes one line.
+//   - An age limit: mail older than agentMailMaxAge never wakes anyone, so
+//     an upgrade or a long daemon outage does not wake every idle session
+//     for mail that is days old.
+//   - A backlog limit: a recipient with more than agentMailMaxBacklog
+//     unhandled messages is never woken for agent mail. It evidently does
+//     not read with af mail check (af mail list marks nothing handled), and
+//     the line would send it to a check that returns every unread body.
 //   - At most one agent-mail nudge per recipient per agentMailNudgeEvery.
 //     done, failed and blocked skip that limit, not the quiet window.
 //
@@ -28,12 +35,20 @@ import (
 	"github.com/sachiniyer/agent-factory/task"
 )
 
-// agentMailQuietWindow and agentMailNudgeEvery are wake-on-mail's two timers.
-// Vars so tests can shorten them.
+// agentMailQuietWindow and agentMailNudgeEvery are wake-on-mail's two timers;
+// agentMailMaxAge and agentMailMaxBacklog are its two limits.
 var (
 	agentMailQuietWindow = 60 * time.Second
 	agentMailNudgeEvery  = 10 * time.Minute
+	agentMailMaxAge      = time.Hour
+	agentMailMaxBacklog  = 50
 )
+
+// agentMailFresh reports whether mail created at created is young enough to
+// wake anyone at now: at most agentMailMaxAge old.
+func agentMailFresh(created, now time.Time) bool {
+	return !created.Before(now.Add(-agentMailMaxAge))
+}
 
 // agentMailWakeTypes are the message types that wake a recipient.
 var agentMailWakeTypes = map[mail.Type]bool{
@@ -112,9 +127,10 @@ func (m *Manager) noteAgentMailNudge(key string, at time.Time) {
 }
 
 // agentMailWakeOwed reports whether some session agent mail may wake holds
-// un-nudged wakeable mail, so a pump pass is owed. Mail to a session the pump
-// cannot wake never makes a pass owed: it would only rescan every tick.
-func (m *Manager) agentMailWakeOwed(boxes map[string]*mailBox) bool {
+// un-nudged wakeable mail inside the age limit, with no more than the backlog
+// limit unhandled, so a pump pass is owed. Mail the pass would not nudge never
+// makes one owed: it would only rescan every tick.
+func (m *Manager) agentMailWakeOwed(boxes map[string]*mailBox, now time.Time) bool {
 	type target struct {
 		repoID string
 		inst   *session.Instance
@@ -141,7 +157,7 @@ func (m *Manager) agentMailWakeOwed(boxes map[string]*mailBox) bool {
 		if box == nil {
 			continue
 		}
-		if box.store.AnyUnnudgedDirect(titles, func(msg *mail.Message) bool {
+		if box.store.AnyUnnudgedDirect(titles, now.Add(-agentMailMaxAge), agentMailMaxBacklog, func(msg *mail.Message) bool {
 			return isWakeableAgentMail(msg, msg.To)
 		}) {
 			return true

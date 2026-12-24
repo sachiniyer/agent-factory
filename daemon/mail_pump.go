@@ -173,7 +173,7 @@ func (m *Manager) taskMailPumpOwed() bool {
 			return true
 		}
 	}
-	if m.agentMailWakeOwed(boxes) {
+	if m.agentMailWakeOwed(boxes, nowFunc()) {
 		return true
 	}
 	// A request the pump raised clears on a pass once its mail is handled,
@@ -276,6 +276,7 @@ func (m *Manager) pumpSessionMail(repoID string, box *mailBox, inst *session.Ins
 	}
 	all := box.store.Unhandled(title, mail.UnhandledFilter{})
 	total := len(all)
+	now := nowFunc()
 	var taskMail, pending, agentPending []mail.Message
 	for i := range all {
 		msg := all[i]
@@ -286,7 +287,7 @@ func (m *Manager) pumpSessionMail(repoID string, box *mailBox, inst *session.Ins
 			if !nudged {
 				pending = append(pending, msg)
 			}
-		case !nudged && isWakeableAgentMail(&msg, title):
+		case !nudged && isWakeableAgentMail(&msg, title) && agentMailFresh(msg.CreatedAt, now):
 			agentPending = append(agentPending, msg)
 		}
 	}
@@ -303,7 +304,7 @@ func (m *Manager) pumpSessionMail(repoID string, box *mailBox, inst *session.Ins
 			held = why
 		} else {
 			if len(agentPending) > 0 {
-				m.noteAgentMailNudge(key, nowFunc())
+				m.noteAgentMailNudge(key, now)
 			}
 			// Re-read after a nudge: the snapshot above predates the
 			// NudgedAt marks just written, and judging the batch on its
@@ -311,7 +312,7 @@ func (m *Manager) pumpSessionMail(repoID string, box *mailBox, inst *session.Ins
 			// from a long limit park, skipping the window a nudge owes it.
 			taskMail, _ = unhandledTaskMail(box, title)
 		}
-	} else if now := nowFunc(); len(agentPending) > 0 && !inst.IsPaused() && !inst.PauseTransitioning() &&
+	} else if len(agentPending) > 0 && total <= agentMailMaxBacklog && !inst.IsPaused() && !inst.PauseTransitioning() &&
 		agentMailWakeTarget(inst) && m.agentMailDue(key, agentPending, now) {
 		// Wake-on-mail (mail_wake.go): no hold is logged and no needs-you
 		// raised for agent mail; a held nudge simply tries again next pass.
