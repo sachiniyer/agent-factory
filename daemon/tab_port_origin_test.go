@@ -698,3 +698,39 @@ func TestTabPort_AnEditorOnAWebServedPortIsReHomed(t *testing.T) {
 	assert.NotEqual(t, ed, again)
 	assert.False(t, f.m.editorPorts.webServed[again])
 }
+
+// After a daemon restart the open pane's port answers the expired notice, and the
+// notice must render in that pane: with no web UI origin known, it is not held
+// to frame-ancestors 'self'. Once the web UI asks again, every answer, the
+// notice included, is framable by it alone (#8818 review).
+func TestTabPort_TheExpiredNoticeStaysVisibleAfterARestart(t *testing.T) {
+	f := newWebTabPortFixture(t, "9100-9103")
+	mint := func() {
+		req := httptest.NewRequest(http.MethodPost, "/v1/tab-origin?session="+url.QueryEscape(f.sid)+"&tab="+url.QueryEscape(f.tabA), nil)
+		req.Header.Set("Origin", "http://127.0.0.1:8899")
+		rec := httptest.NewRecorder()
+		f.cs.tabOriginHandler(rec, req)
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	}
+	mint()
+	key, epoch, _ := f.bootstrap(t, f.tabA, f.portA)
+	require.Equal(t, http.StatusOK, f.get(f.portA, "/a/", key, epoch).Code)
+
+	// A restart: the allocation is read back from disk, keys and origins are gone.
+	restarted := newEditorPortOrigins()
+	restarted.listen = f.m.editorPorts.listen
+	f.m.editorPorts = restarted
+	rec := f.get(f.portA, "/a/", key, epoch)
+	assert.Equal(t, http.StatusUnauthorized, rec.Code)
+	assert.Contains(t, rec.Body.String(), "reload the af web UI")
+	assert.Empty(t, rec.Header().Values("Content-Security-Policy"), "the notice must render in the pane that still shows the tab")
+
+	// The web UI asks again: everything on the port is held to it once more.
+	mint()
+	want := "frame-ancestors 'self' http://127.0.0.1:8899"
+	assert.Equal(t, want, f.get(f.portA, "/a/", key, epoch).Header().Get("Content-Security-Policy"), "a stale key's notice")
+	key, epoch, _ = f.bootstrap(t, f.tabA, f.portA)
+	served := f.get(f.portA, "/a/", key, epoch)
+	require.Equal(t, http.StatusOK, served.Code)
+	assert.Equal(t, want, served.Result().Header.Values("Content-Security-Policy")[0], "a keyed answer")
+}

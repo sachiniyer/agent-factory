@@ -193,7 +193,7 @@ func (cs *controlServer) serveWebTabPort(w http.ResponseWriter, r *http.Request,
 	sid, tabID, _ := parseWebTabPortOwner(owner)
 	if err := m.localWebTabPortRefusal(sid, tabID); err != nil {
 		m.editorPorts.invalidate(owner)
-		writeTabPortExpiredPage(w, true)
+		m.editorPorts.writeExpired(w, owner, 0, true)
 		return
 	}
 	if isServiceWorkerScript(r) {
@@ -401,4 +401,31 @@ func (e *editorPortOrigins) frameAncestors(owner string) string {
 	list := append([]string(nil), e.framers[owner]...)
 	e.mu.Unlock()
 	return strings.TrimSpace("frame-ancestors 'self' " + strings.Join(list, " "))
+}
+
+// writeExpired answers with the expired notice for owner's port, with status
+// when it is not 0.
+//
+// When no web UI origin is known for the owner, which is every owner after a
+// daemon restart or invalidate (the set lives in memory, like the keys), the
+// frame restriction set at the top of the handler is withdrawn for this page.
+// It would hold the notice to 'self', so the pane still showing the tab would
+// get a blank frame instead of "reload the af web UI" (#8818 review). The page
+// carries no secret and nothing to act on; every answer that needs a key keeps
+// the restriction.
+func (e *editorPortOrigins) writeExpired(w http.ResponseWriter, owner string, status int, web bool) {
+	if !e.hasFramers(owner) {
+		w.Header().Del("Content-Security-Policy")
+	}
+	if status != 0 {
+		w.WriteHeader(status)
+	}
+	writeTabPortExpiredPage(w, web)
+}
+
+// hasFramers reports whether any web UI origin is known for owner.
+func (e *editorPortOrigins) hasFramers(owner string) bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return len(e.framers[owner]) > 0
 }
