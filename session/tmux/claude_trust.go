@@ -372,21 +372,6 @@ func (d claudeFolderTrustDialog) selectedLabel() string {
 	return d.rows[d.cursor].label
 }
 
-// claudeFolderTrustDialogPresent reports whether the affirmative label the
-// reworded folder-trust dialog renders appears anywhere in the captured pane.
-// It is a coarse SUBSTRING presence check, not a structural one: a bare quote
-// of the label in earlier agent output satisfies it, as does a grep of this
-// repo's own source. answerClaudeTrustPrompt therefore routes on
-// claudeFolderTrustDialogOf — which reads the dialog's own trailing region, the
-// way the legacy, MCP and 2.1.322 dialogs already do — not on this substring, so
-// a live legacy/MCP modal with the label quoted elsewhere on the pane still
-// reaches the Enter tap built for it. Keeping the substring here lets the
-// styled-rendering tests assert that the label survives ANSI stripping; it must
-// not be used to choose between the Enter tap and the label-picker.
-func claudeFolderTrustDialogPresent(screen visibleText) bool {
-	return claudeTrustAffirmativeIn(string(screen))
-}
-
 // claudeMCPOptionLabels are the fixed option labels the MCP trust picker
 // renders. Validating their presence in the same block as the question and
 // footer is what makes the check claim to know WHAT dialog is on screen rather

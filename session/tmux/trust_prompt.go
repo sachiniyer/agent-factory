@@ -508,12 +508,18 @@ func reverseVideoURLSubject(line string) bool {
 }
 
 // sgrSetsReverse applies one SGR parameter list to current and returns the
-// resulting reverse-video state. "7" sets reverse video only as a standalone
-// attribute; a "7" that is a sub-parameter of a 38/48/58 extended-color
-// payload (256-color 5;<index> or truecolor 2;R;G;B) is skipped along with the
-// rest of that payload. "0"/"27"/"" clear the attribute.
+// resulting reverse-video state: sgrSetsAttribute for "7", cleared by "27".
 func sgrSetsReverse(params string, current bool) bool {
-	reverse := current
+	return sgrSetsAttribute(params, current, "7", "27")
+}
+
+// sgrSetsAttribute applies one SGR parameter list to current and returns the
+// resulting state of one attribute. set turns it on only as a standalone
+// attribute; a set code that is a sub-parameter of a 38/48/58 extended-color
+// payload (256-color 5;<index> or truecolor 2;R;G;B) is skipped along with the
+// rest of that payload. "0", clear and an empty list turn it off.
+func sgrSetsAttribute(params string, current bool, set, clear string) bool {
+	on := current
 	tokens := strings.Split(params, ";")
 	for i := 0; i < len(tokens); i++ {
 		switch tokens[i] {
@@ -526,13 +532,13 @@ func sgrSetsReverse(params string, current bool) bool {
 					i += 4 // 2;<R>;<G>;<B>
 				}
 			}
-		case "", "0", "27":
-			reverse = false
-		case "7":
-			reverse = true
+		case "", "0", clear:
+			on = false
+		case set:
+			on = true
 		}
 	}
-	return reverse
+	return on
 }
 
 // claudeTrustPromptPresent reports whether the captured pane content is showing

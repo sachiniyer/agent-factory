@@ -59,7 +59,7 @@ func (m *Manager) MoveSessionBackend(req HandoffSessionRequest) (HandoffSessionR
 	if err != nil {
 		return HandoffSessionResponse{}, err
 	}
-	return m.runBackendMove(req, target, req.DiscardIgnored || len(req.DiscardIgnoredPaths) > 0)
+	return m.runBackendMove(req, target, req.discardsIgnored())
 }
 
 // moveRequestTarget is the --backend a move request names, or why the request
@@ -71,7 +71,7 @@ func moveRequestTarget(req HandoffSessionRequest) (string, error) {
 		return "", fmt.Errorf("unknown backend %q: --backend must be hook or local", req.Backend)
 	case strings.TrimSpace(req.To) != "" || strings.TrimSpace(req.Account) != "":
 		return "", fmt.Errorf("--backend cannot be combined with --to or --account: a handoff changes one thing at a time")
-	case (req.DiscardIgnored || len(req.DiscardIgnoredPaths) > 0) && target != "local":
+	case req.discardsIgnored() && target != "local":
 		return "", fmt.Errorf("--discard-ignored applies only to --backend local: a move to a hook sandbox keeps ignored files in the local worktree")
 	}
 	return target, nil
@@ -184,10 +184,7 @@ func (m *Manager) runBackendMove(req HandoffSessionRequest, target string, disca
 // changes — so nobody fixes them one at a time.
 func (m *Manager) moveAdmission(instance *session.Instance, key, toType string, discardIgnored bool, confirmed []string) (session.WorkspaceFacts, error) {
 	facts, refusals := m.moveRefusals(instance, key, toType, discardIgnored, confirmed)
-	where := "a hook sandbox" // v1.0.388's wording
-	if toType == "local" {
-		where = "local"
-	}
+	where := moveWhere(toType)
 	switch len(refusals) {
 	case 0:
 		return facts, nil
@@ -211,10 +208,7 @@ func (m *Manager) moveRefusals(instance *session.Instance, key, toType string, d
 	}
 	from := instance.ToInstanceData().BackendType
 	toLocal := toType == "local"
-	where := "a hook sandbox" // v1.0.388's wording
-	if toLocal {
-		where = "local"
-	}
+	where := moveWhere(toType)
 	switch {
 	case backendName(from) == backendName(toType):
 		add(fmt.Errorf("it already runs on %s", where))
@@ -297,6 +291,15 @@ func backendName(backendType string) string {
 		return "local"
 	}
 	return backendType
+}
+
+// moveWhere is where a move to toType goes, as its refusals word it
+// (v1.0.388's wording): "local", or "a hook sandbox".
+func moveWhere(toType string) string {
+	if toType == "local" {
+		return "local"
+	}
+	return "a hook sandbox"
 }
 
 // moveBlockingTabs names the tabs a move cannot carry: anything with a process

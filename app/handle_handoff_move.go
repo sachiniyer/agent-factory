@@ -3,7 +3,6 @@ package app
 import (
 	"fmt"
 	"strings"
-	"unicode"
 
 	tea "github.com/charmbracelet/bubbletea"
 
@@ -146,7 +145,7 @@ func (m *home) handleMoveChecked(msg moveCheckedMsg) (tea.Model, tea.Cmd) {
 		// would cut them off and clear them in seconds.
 		lines := make([]string, len(refusals))
 		for i, r := range refusals {
-			lines[i] = "- " + moveRefusalText(r)
+			lines[i] = "- " + printsafety.FieldCapped(r, moveRefusalTextCap)
 		}
 		dialog.SetMessage(fmt.Sprintf("%q cannot move %s", selected.Title, where))
 		dialog.SetDetail(strings.Join(lines, "\n"))
@@ -154,7 +153,7 @@ func (m *home) handleMoveChecked(msg moveCheckedMsg) (tea.Model, tea.Cmd) {
 		m.layoutConfirmationOverlay()
 		return m, nil
 	}
-	if ignored := msg.resp.Ignored; len(ignored) > moveListCap {
+	if ignored := msg.resp.Ignored; len(ignored) > session.MoveBackIgnoredCap {
 		// Past what the list shows, a confirm would consent to names the user
 		// never saw: the discard is left to the command, which lists them all.
 		command := "af sessions handoff " + shellquote.QuoteAll(selected.Title) + " --backend local"
@@ -177,10 +176,6 @@ func (m *home) handleMoveChecked(msg moveCheckedMsg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
-// moveListCap is how many entries session.MoveSafeList shows before "and N
-// more": the most a discard confirmation can list for consent.
-const moveListCap = 50
-
 // The hint line of a move dialog that has nothing to confirm, in place of the
 // confirm key (ConfirmationOverlay.SetPending); cancel closes it.
 const (
@@ -192,21 +187,6 @@ const (
 // and caps each name in it, and a refusal's remedy comes last, so the cap is
 // generous: a status line's field cap would cut the remedy off.
 const moveRefusalTextCap = 2000
-
-// moveRefusalText is a refusal with anything that would not print as itself
-// removed, whole up to moveRefusalTextCap.
-func moveRefusalText(s string) string {
-	out := []rune(strings.Map(func(r rune) rune {
-		if !unicode.IsPrint(r) || unicode.Is(unicode.Cf, r) {
-			return -1
-		}
-		return r
-	}, s))
-	if len(out) > moveRefusalTextCap {
-		return string(out[:moveRefusalTextCap]) + "…"
-	}
-	return string(out)
-}
 
 type startMoveMsg struct {
 	request daemon.HandoffSessionRequest

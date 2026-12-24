@@ -112,12 +112,21 @@ var busyComposerHints = map[string][]string{
 // glyphs isComposerGlyphRow accepts — or "" when the row leads with anything
 // else, so footer grammars scope to the agent that owns them.
 func anchorGlyph(row string) string {
-	r, _ := utf8.DecodeRuneInString(normalizeDelivery(row))
-	switch r {
-	case '❯', '›', '❭', '>':
+	if r, _ := utf8.DecodeRuneInString(normalizeDelivery(row)); isComposerGlyphRune(r) {
 		return string(r)
 	}
 	return ""
+}
+
+// isComposerGlyphRune reports whether r is a composer prompt glyph: Claude's
+// ❯, Codex's ›, Devin's ❭ (task/runner.go), or the plain >. firstContentCol
+// keeps its own, deliberately different, set of decoration runes.
+func isComposerGlyphRune(r rune) bool {
+	switch r {
+	case '❯', '›', '❭', '>':
+		return true
+	}
+	return false
 }
 
 // bareComposerGlyphRow reports whether a row is an empty composer prompt: the
@@ -368,10 +377,7 @@ func chipStartsOnAnchorRow(region []string, chipText string) bool {
 	if len(region) == 0 {
 		return false
 	}
-	acc := normalizeDelivery(region[0])
-	if r, size := utf8.DecodeRuneInString(acc); r == '❯' || r == '›' || r == '❭' || r == '>' {
-		acc = acc[size:]
-	}
+	acc := afterComposerGlyph(normalizeDelivery(region[0]))
 	if acc == "" || !strings.HasPrefix(chipText, acc) {
 		return false
 	}

@@ -22,6 +22,13 @@ const FieldCap = 160
 // joiners, byte-order marks — that reorder what a reader sees without
 // printing anything of their own.
 func Field(s string) string {
+	return FieldCapped(s, FieldCap)
+}
+
+// FieldCapped is Field with its own cap in runes, for a value a surface
+// shows whole and longer than a record field: a refusal whose remedy comes
+// last, which FieldCap would cut off.
+func FieldCapped(s string, limit int) string {
 	out := make([]rune, 0, len(s))
 	for _, r := range s {
 		if !unicode.IsPrint(r) || unicode.Is(unicode.Cf, r) {
@@ -29,8 +36,8 @@ func Field(s string) string {
 		}
 		out = append(out, r)
 	}
-	if len(out) > FieldCap {
-		return string(out[:FieldCap]) + "…"
+	if len(out) > limit {
+		return string(out[:limit]) + "…"
 	}
 	return string(out)
 }
