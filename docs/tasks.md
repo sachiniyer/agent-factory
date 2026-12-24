@@ -334,14 +334,18 @@ af tasks add --name "Nightly review" --cron "0 2 * * *" --target-session captain
   is not waiting on you in its pane (a held launch dialog or its own attention request),
   and its composer is provably empty, the daemon types
   one fixed line: `You have N new af messages. Run: af mail check`. It never types a
-  message body, and one line covers all the unread mail. If any check fails, nothing is
-  typed and a later poll looks again. Mail already nudged is not nudged again — not after
+  message body, and one line covers all the unread mail. Claude's dim ghost text — the
+  prompt it suggests after a turn, or a fresh session's `Try "…"` hint — counts as an
+  empty composer; anything typed is a draft and holds the nudge. If any check fails,
+  nothing is typed and a later poll looks again. A nudge held for 5 minutes is logged
+  with its reason, and logged again only if the reason changes. Mail already nudged is not nudged again — not after
   a daemon restart either — and new mail can nudge again. An open `af ask` question does
   not hold the nudge: the agent keeps working while it waits, and the nudge neither
   answers nor clears the question.
 - **Unread mail raises needs-you.** If task mail is still unread 30 minutes after its
   nudge — or 30 minutes after it arrived, when no nudge was possible — the session is
-  flagged as needing you, once per batch. The flag clears when the mail is handled
+  flagged as needing you, once per batch. When the nudge never went out, the flag says
+  why — for example, that the session's input box holds a draft. The flag clears when the mail is handled
   (`af mail check`) or you dismiss it, and the agent working does not clear it. A session
   parked at a usage limit is already flagged and is not flagged twice. The flag never
   replaces another needs-you request: while a question is open the batch waits unflagged

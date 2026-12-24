@@ -368,6 +368,10 @@ type Manager struct {
 	// pump already spent a sandbox wake on, so a failing resume is not
 	// retried every poll. In-memory by design; guarded by m.mu.
 	mailPumpWoke map[string]string
+	// mailPumpHeld is, per session with task mail waiting on a nudge, why
+	// the nudge is held and since when — so the reason is logged once and
+	// named in the needs-you text (#8821). In-memory; guarded by m.mu.
+	mailPumpHeld map[string]*taskMailHold
 	// savePhase names the step the final save is in (manager_storage.go), for
 	// the line logged if the save is abandoned at its deadline (#6976).
 	savePhase atomic.Pointer[string]

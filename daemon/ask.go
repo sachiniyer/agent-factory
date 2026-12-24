@@ -644,7 +644,7 @@ func (m *Manager) settleAskAttention(repoID, asker, qid string, box *mailBox) {
 	// the user dismissed before any question was never displaced, so it
 	// stays dismissed (Codex on #8660).
 	displaced := m.noteMailFlagDisplaced(instance.ID, false)
-	if reason, ok := flaggedTaskMailReason(box, asker); ok && displaced {
+	if reason, ok := flaggedTaskMailReason(box, asker, m.taskMailHeldReason(repoID, instance)); ok && displaced {
 		undo, err := instance.SetOwnedAttention(reason, session.AttentionOriginTaskMail, nowFunc())
 		if err == nil {
 			m.persistAttention(repoID, instance, undo, "move")
