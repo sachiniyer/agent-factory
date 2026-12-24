@@ -851,9 +851,9 @@ for p in $(seq 9100 9119); do tailscale serve --bg --https=$p 127.0.0.1:$p; done
 ```
 
 Setting, changing or widening the pool needs no daemon restart, even the first time on a
-running daemon: reload a tab, or open a new one, and it is given its port. (`af config set`
-still says the key takes effect on the next daemon start; it does not wait for one.) Ports
-bound for an earlier pool stay bound until the daemon restarts.
+running daemon: reload a tab, or open a new one, and it is given its port. The save names any
+port of the new pool that another process already holds. Ports bound for an earlier pool stay
+bound until the daemon restarts.
 
 **The credential is a per-tab key, not network reachability.** An editor is a shell in the
 worktree, so a port anyone on the tailnet can open would be a side door around the operator
