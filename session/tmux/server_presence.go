@@ -468,14 +468,15 @@ func describeSocketOwners(servers, boundUnidentified, unidentified []int, unattr
 // view. The reason is churn, or — when the last read still held one — a
 // connection waiting to be accepted, which no read is ever proved whole
 // with; its listener's path is named so the user can find that process
-// (#8832). When nothing else claims the socket, that reason is the whole
+// (#8832). Only the last read's waiting connections are known, so the text
+// claims that read and no other. When nothing else claims the socket, that reason is the whole
 // story, and the description says a server MAY be running — never that one
 // is.
 func withUnsettledSocketTables(owners string, unsettled unsettledTables, servers, boundUnidentified, unidentified []int, unattributed int) string {
 	why := "the kernel's unix-socket table changed under every read af made, so no process could be ruled out as its owner"
 	if len(unsettled.pending) > 0 {
-		why = "a connection to " + strings.Join(unsettled.pending, ", ") + " was waiting to be accepted in every read af " +
-			"made of the kernel's unix-socket table, and a waiting connection can hide a socket's departure, so no " +
+		why = "a connection to " + strings.Join(unsettled.pending, ", ") + " was waiting to be accepted in af's last " +
+			"read of the kernel's unix-socket table, and a waiting connection can hide a socket's departure, so no " +
 			"process could be ruled out as its owner"
 	}
 	if len(pidArgsForSignal(servers))+len(pidArgsForSignal(boundUnidentified))+

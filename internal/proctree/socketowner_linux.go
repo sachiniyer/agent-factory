@@ -380,16 +380,28 @@ type looseTable struct {
 	pids []int
 }
 
-// addRows parses one socket table and adds each row match accepted to the
-// sweep's matched-inode set. A table that fails to parse is "could not
+// addRows parses one socket table and adds each bound row match accepted to
+// the sweep's matched-inode set. A table that fails to parse is "could not
 // tell", never "no bound rows": its pids are uncovered.
+//
+// Every row with a Path column is asked about. Bound rows of every state
+// count — a bound socket that never listened still holds the path — and
+// '@'-led rows too: an abstract socket's printed "@name" is
+// indistinguishable from a filesystem path spelled "@name" verbatim, and a
+// filesystem row that is missed is a bound owner nobody counted — the false
+// negative the sweep exists to prevent (#7695). The match decides every
+// row; an abstract name passes it only for a path spelled the same, which is
+// as possible a tie as it is a certain one.
 func (s *UnixSocketSweep) addRows(data []byte, pids []int, match func(string) RowMatch, matched map[string]matchedRow) {
-	rows, err := parseNetUnixBoundRows(data)
+	rows, err := parseNetUnixRows(data)
 	if err != nil {
 		s.Uncovered = append(s.Uncovered, pids...)
 		return
 	}
 	for _, row := range rows {
+		if row.path == "" {
+			continue // unbound: names no path
+		}
 		s.Rows++
 		switch m := match(row.path); m {
 		case RowMatchNone:
@@ -496,7 +508,7 @@ func (e *netUnixUnsettledError) Is(target error) bool { return target == errNetU
 // same (0, path), and one can leave — accepted, then closed; or released
 // with its listener — while the other keeps its key alive in B. That was
 // reproduced on Linux 6.1: a torn read missing a live listener whose every
-// key reappeared in the next read (#8832 review). So a read holding any
+// key reappeared in the next read (#8832). So a read holding any
 // inode-0 row is never A; the table is read again. Inode-0 rows in B are
 // harmless: B only has to show A's keys. The Num column (the socket's
 // address) cannot stand in for the inode: the slab reuses a freed address
@@ -510,6 +522,13 @@ func (e *netUnixUnsettledError) Is(target error) bool { return target == errNetU
 // never a determinate empty. A listener that never accepts leaves its
 // waiting connection there for good, and the table with it unsettled:
 // the safe side, and the refusal names that listener's path.
+//
+// One limit is accepted, not closed (#8832): the table is text, and a
+// socket bound to a name holding a newline prints a forged line that can
+// carry a departed row's key into B. That takes a hostile local user in
+// the same network namespace who also wins the race between two reads;
+// reading the table through sock_diag, whose records cannot be forged,
+// would close it.
 func stableNetUnixTable(path string, budget *settleBudget) ([]byte, error) {
 	prev, err := readNetUnix(path)
 	if err != nil {
@@ -543,25 +562,18 @@ func stableNetUnixTable(path string, budget *settleBudget) ([]byte, error) {
 // key — unbound rows included, since an unbound socket shares the buckets a
 // skip happens in — and the sorted, distinct paths of its inode-0 rows, the
 // connections still waiting to be accepted, which no read may be proved
-// whole with. A malformed table is an error, as in parseNetUnixBoundRows.
+// whole with. A malformed table is an error (parseNetUnixRows).
 func netUnixRowKeys(data []byte) (keys map[string]bool, pending []string, err error) {
-	lines := strings.Split(string(data), "\n")
-	if len(lines) == 0 || !strings.HasPrefix(lines[0], "Num") {
-		return nil, nil, errors.New("/proc/net/unix: unexpected header")
+	rows, err := parseNetUnixRows(data)
+	if err != nil {
+		return nil, nil, err
 	}
-	keys = make(map[string]bool, len(lines))
-	for _, line := range lines[1:] {
-		if strings.TrimSpace(line) == "" {
-			continue
+	keys = make(map[string]bool, len(rows))
+	for _, row := range rows {
+		if row.inode == "0" && !slices.Contains(pending, row.path) {
+			pending = append(pending, row.path)
 		}
-		fields, rest := leadingFields(line, 7)
-		if len(fields) < 7 {
-			return nil, nil, fmt.Errorf("/proc/net/unix: short row %q", line)
-		}
-		if fields[6] == "0" && !slices.Contains(pending, rest) {
-			pending = append(pending, rest)
-		}
-		keys[fields[6]+"\x00"+rest] = true
+		keys[row.inode+"\x00"+row.path] = true
 	}
 	slices.Sort(pending)
 	return keys, pending, nil
@@ -575,55 +587,6 @@ func rowsReappear(a, b map[string]bool) bool {
 		}
 	}
 	return true
-}
-
-// netUnixBoundRow is one filesystem-bound row of a /proc/<pid>/net/unix
-// table: `Num RefCount Protocol Flags Type St Inode [Path]`.
-type netUnixBoundRow struct {
-	inode     string
-	path      string
-	listening bool
-}
-
-// parseNetUnixBoundRows returns every row whose Path column is non-empty.
-// Bound rows of every state count — a bound socket that never listened
-// still holds the path — with the __SO_ACCEPTCON flag kept for logging.
-// '@'-led rows are kept too: an abstract socket's printed "@name" is
-// indistinguishable from a filesystem path spelled "@name" verbatim, and a
-// filesystem row that is missed is a bound owner nobody counted — the
-// false negative the sweep exists to prevent (#7695). The caller's match
-// decides every row; an abstract name passes it only for a path spelled
-// the same, which is as possible a tie as it is a certain one. Anything
-// not shaped like the table is an error, so a format change reads
-// "could not tell".
-func parseNetUnixBoundRows(data []byte) ([]netUnixBoundRow, error) {
-	lines := strings.Split(string(data), "\n")
-	if len(lines) == 0 || !strings.HasPrefix(lines[0], "Num") {
-		return nil, errors.New("/proc/net/unix: unexpected header")
-	}
-	var rows []netUnixBoundRow
-	for _, line := range lines[1:] {
-		if strings.TrimSpace(line) == "" {
-			continue
-		}
-		fields, rest := leadingFields(line, 7)
-		if len(fields) < 7 {
-			return nil, fmt.Errorf("/proc/net/unix: short row %q", line)
-		}
-		if rest == "" {
-			continue
-		}
-		flags, err := strconv.ParseUint(fields[3], 16, 32)
-		if err != nil {
-			return nil, fmt.Errorf("/proc/net/unix: bad flags in row %q", line)
-		}
-		rows = append(rows, netUnixBoundRow{
-			inode:     fields[6],
-			path:      rest,
-			listening: flags&soAcceptConnLinux != 0,
-		})
-	}
-	return rows, nil
 }
 
 // socketInodeHolders scans /proc/<pid>/fd for socket:[inode] links naming

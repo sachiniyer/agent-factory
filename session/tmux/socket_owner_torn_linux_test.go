@@ -140,7 +140,7 @@ func TestSocketVerdictNeverNoOwnerOnATornTable(t *testing.T) {
 		owners := withUnsettledSocketTables(describeSocketOwners(servers, bound, unidentified, unattributed),
 			unsettled, servers, bound, unidentified, unattributed)
 		require.Equal(t, "a tmux server may be running for this user: a connection to /run/hung/srv.sock was "+
-			"waiting to be accepted in every read af made of the kernel's unix-socket table, and a waiting "+
+			"waiting to be accepted in af's last read of the kernel's unix-socket table, and a waiting "+
 			"connection can hide a socket's departure, so no process could be ruled out as its owner", owners)
 		advice := unsettledSocketTablesAdvice(unsettled)
 		require.Contains(t, advice, "Find the process listening on /run/hung/srv.sock (`ss -xlp` names it)")
