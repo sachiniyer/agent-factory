@@ -27,6 +27,7 @@ case "$1 $2" in
 	empty) exit 0 ;;
 	nodaemon) printf 'example.com/m\nexample.com/m/config\n'; exit 0 ;;
 	onlydaemon) echo "example.com/m/daemon"; exit 0 ;;
+	oneother) printf 'example.com/m\nexample.com/m/daemon\n'; exit 0 ;;
 	*) printf 'example.com/m\nexample.com/m/config\nexample.com/m/daemon\nexample.com/m/mail\n'; exit 0 ;;
 	esac ;;
 "run ./scripts/testshard") exec "$REAL_GO" "$@" ;;
@@ -92,6 +93,27 @@ func TestCITestShardRefusesABadPackageList(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// A shard dealt no package besides daemon fails, rather than going green on
+// its daemon half alone (#8844 review). One other package leaves shard 2's
+// share empty.
+func TestCITestShardRefusesAnEmptyShare(t *testing.T) {
+	out, calls, err := runShardScript(t, "2", "oneother")
+	if err == nil {
+		t.Fatalf("shard 2 succeeded with an empty share:\n%s", out)
+	}
+	if !strings.Contains(out, "shard 2 was dealt no packages") {
+		t.Fatalf("output does not name the empty share:\n%s", out)
+	}
+	for _, c := range calls {
+		if strings.HasPrefix(c, "test -v") {
+			t.Fatalf("go test ran with an empty share: %q", c)
+		}
+	}
+	if out, _, err := runShardScript(t, "1", "oneother"); err != nil {
+		t.Fatalf("shard 1 holds the one package and should run: %v\n%s", err, out)
 	}
 }
 

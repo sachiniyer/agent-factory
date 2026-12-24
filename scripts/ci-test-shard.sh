@@ -49,11 +49,18 @@ if [ -z "$others_list" ]; then
   exit 1
 fi
 # Line N goes to shard 1 when N is odd and to shard 2 when it is even.
-mine="$(awk -v shard="$shard" 'NR % 2 == shard % 2' <<< "$others_list")"
-others=()
-if [ -n "$mine" ]; then
-  mapfile -t others <<< "$mine"
+# With 90+ packages an empty share is always a fault, never a shard with
+# nothing to do: fail rather than go green on the daemon half alone (#8844
+# review).
+if ! mine="$(awk -v shard="$shard" 'NR % 2 == shard % 2' <<< "$others_list")"; then
+  echo "::error::could not deal the packages to shard $shard."
+  exit 1
 fi
+if [ -z "$mine" ]; then
+  echo "::error::shard $shard was dealt no packages besides $daemon_pkg."
+  exit 1
+fi
+mapfile -t others <<< "$mine"
 
 # The same -race build the run below uses, so listing costs no extra compile.
 go test -race -list '.*' ./daemon/ > "$tmp/daemon-all.txt" || exit 1
@@ -62,22 +69,16 @@ go test -race -list "$re" ./daemon/ > "$tmp/daemon-selected.txt" || exit 1
 go run ./scripts/testshard -list "$tmp/daemon-all.txt" -shard "$shard" \
   -selected "$tmp/daemon-selected.txt" > /dev/null || exit 1
 
-others_pid=""
-if [ "${#others[@]}" -gt 0 ]; then
-  go test "${flags[@]}" "${others[@]}" > "$tmp/others.log" 2>&1 &
-  others_pid=$!
-fi
+go test "${flags[@]}" "${others[@]}" > "$tmp/others.log" 2>&1 &
+others_pid=$!
 
 go test "${flags[@]}" -run "$re" ./daemon/
 daemon_status=$?
 
-others_status=0
-if [ -n "$others_pid" ]; then
-  wait "$others_pid"
-  others_status=$?
-  echo "===== shard $shard's share of the other packages (go test exited $others_status) ====="
-  cat "$tmp/others.log"
-fi
+wait "$others_pid"
+others_status=$?
+echo "===== shard $shard's share of the other packages (go test exited $others_status) ====="
+cat "$tmp/others.log"
 
 if [ "$daemon_status" -ne 0 ] || [ "$others_status" -ne 0 ]; then
   echo "::error::shard $shard failed: daemon tests exited $daemon_status, the other packages $others_status"
