@@ -14,6 +14,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/sachiniyer/agent-factory/internal/fsprobe"
+	"github.com/sachiniyer/agent-factory/internal/fsprobe/fsprobetest"
 )
 
 // #7397 review R1: the registry read the TUI makes on its event loop must hold
@@ -69,6 +70,16 @@ func mountForTest(t *testing.T, roots []string, bound, delay time.Duration) *ato
 		time.Sleep(delay)
 	}
 	restoreBound := fsprobe.SetProbeTimeoutForTest(bound)
+	if delay >= 0 {
+		// A mount whose every lookup answers: the flights' bounds run on the
+		// test's manual flight clock, which nothing advances, so a lookup that
+		// answers at 0.6 of its bound is read as answering however slowly the
+		// runner schedules it (#8849). The sleep still models the slowness the
+		// read's one-bound wall assertion is about. The roots are read
+		// concurrently, so a lookup must never advance this clock: that would
+		// fire the timers of the lookups beside it.
+		fsprobetest.Clock(t)
+	}
 	restoreStat := fsprobe.SetStatPathForTest(func(path string) (os.FileInfo, error) {
 		if onMount(roots, path) {
 			stats.Add(1)
