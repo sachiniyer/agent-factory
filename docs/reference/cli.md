@@ -1261,7 +1261,8 @@ Settable keys:
   network.tab_origin_ports   port pool for per-tab origins, e.g. "9100-9119" or "9100,9105-9107", or "" to disable
                              (default ""). Each session's VS Code editor and each local web tab gets one loopback port,
                              kept across restarts; expose the same ports behind your front door (tailscale serve
-                             --https=<port>). Formerly network.editor_origin_ports, which still works. Next daemon start.
+                             --https=<port>). Formerly network.editor_origin_ports, which still works. Applies
+                             live: each tab picks it up at its next load, no daemon restart.
   daemon_poll_interval       Go duration (e.g. 1500ms or 30m), or legacy positive integer (ms)
   watcher_events_per_minute  positive integer (per-task watch delivery cap; default 10; next daemon start)
   debug_pprof                true | false  (serve Go runtime profiles at GET /v1/debug/pprof/{profile}; default false,
