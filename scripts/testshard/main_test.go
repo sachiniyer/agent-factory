@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"fmt"
 	"math/rand"
 	"os"
 	"path/filepath"
@@ -118,5 +119,27 @@ func TestRunChecksGoTestsOwnSelection(t *testing.T) {
 	}
 	if err := run(all, 3, "", &out, &errOut); err == nil {
 		t.Fatal("there are only two shards")
+	}
+}
+
+// A mismatch names the first few tests and counts the rest, so a selection
+// that is wrong by thousands of tests still fits on a readable line.
+func TestSameSetCapsItsError(t *testing.T) {
+	var want []string
+	for i := 0; i < 2000; i++ {
+		want = append(want, fmt.Sprintf("Test%04d", i))
+	}
+	err := sameSet([]string{"TestExtra"}, want)
+	if err == nil {
+		t.Fatal("a different set must be reported")
+	}
+	msg := err.Error()
+	if len(msg) > 300 {
+		t.Fatalf("the error is %d bytes; it should list a few names and count the rest: %s", len(msg), msg)
+	}
+	for _, part := range []string{"2000 missing", "[Test0000 Test0001 Test0002 Test0003 Test0004] and 1995 more", "1 unexpected [TestExtra]"} {
+		if !strings.Contains(msg, part) {
+			t.Fatalf("error %q does not say %q", msg, part)
+		}
 	}
 }

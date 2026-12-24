@@ -197,7 +197,20 @@ func sameSet(got, want []string) error {
 	}
 	sort.Strings(extra)
 	if len(missing) > 0 || len(extra) > 0 {
-		return fmt.Errorf("missing %v, unexpected %v", missing, extra)
+		return fmt.Errorf("%d missing %s, %d unexpected %s", len(missing), firstNames(missing), len(extra), firstNames(extra))
 	}
 	return nil
+}
+
+// errorNames caps how many names a mismatch lists: a broken selection can
+// differ by thousands of tests, and one log line of all of them helps nobody
+// (#8839 review).
+const errorNames = 5
+
+// firstNames lists up to errorNames names, saying how many it left out.
+func firstNames(names []string) string {
+	if len(names) <= errorNames {
+		return fmt.Sprintf("%v", names)
+	}
+	return fmt.Sprintf("%v and %d more", names[:errorNames], len(names)-errorNames)
 }
