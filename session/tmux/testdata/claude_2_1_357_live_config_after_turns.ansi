@@ -1,0 +1,40 @@
+
+[38;5;248m✻[39m [38;5;248mBrewed for 0s · done 12:40 AM
+[39m▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔
+  [1mSettings[0m  Status  [1;7m Config [0m  Usage   Stats
+
+  [38;5;153m⌕[39m [7mS[0m[38;5;248mearch settings…
+
+[39m  [38;5;248m❯[39m Auto-compact                                [38;5;248mon
+[39m    Auto-compact window                         [38;5;248mauto (400k tokens) ›
+[39m    Idle compaction                             [38;5;248mon
+[39m    Continue automatically at usage limit       [38;5;248mon
+[39m    Switch models when a message is flagged     [38;5;248mSwitch automatically ›
+[39m    Show tips                                   [38;5;248mon
+[39m    Reduce motion                               [38;5;248moff
+[39m    [38;5;248mThinking mode[39m                               [38;5;248mon
+[39m    Session recap                               [38;5;248mon
+[39m    Rewind code (checkpoints)                   [38;5;248mon
+[39m    Dynamic workflows                           [38;5;248mon
+[39m    Ultracode keyword trigger                   [38;5;248mon
+[39m    Dynamic workflow size                       [38;5;248mmedium (default)
+[39m    Verbose output                              [38;5;248moff
+[39m    Terminal progress bar                       [38;5;248mon
+[39m    Show turn duration                          [38;5;248mon
+[39m    Time format                                 [38;5;248mauto ›
+[39m    Default permission mode                     [38;5;248mAuto (default)
+[39m    Worktree base ref                           [38;5;248mfresh
+[39m    Use auto mode during plan                   [38;5;248mon
+[39m    Respect .gitignore in file picker           [38;5;248mon
+[39m    Skip the /copy picker                       [38;5;248moff[39m                        
+    Copy on select                              [38;5;248mon
+[39m    Auto-scroll                                 [38;5;248mon[39m                                          
+    Open agents view by default                 [38;5;248moff[39m                                             
+    ← opens agents                              [38;5;248mon[39m                                        
+    Auto-update channel                         [38;5;248mdisabled (set by env: DISABLE_AUTOUPDATER) ›[39m                          
+    Theme                                       [38;5;248mDark mode ›[39m                           
+    Local notifications                         [38;5;248mAuto[39m                                                                  
+    Output style                                [38;5;248mdefault ›
+[39m    [38;5;248m↓ 12 more
+
+[39m  [38;5;248m↓ to navigate · ↑ to switch tabs · esc to go back[39m                              
