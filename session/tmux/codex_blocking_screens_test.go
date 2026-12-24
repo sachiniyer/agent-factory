@@ -296,8 +296,9 @@ func TestCodexHoldTextIsBuiltFromTheClosedSet(t *testing.T) {
 
 	require.True(t, DialogHoldAwaitsUser(DialogHoldCodexHooks))
 	require.True(t, DialogHoldAwaitsUser(DialogHoldCodexApproval))
+	require.True(t, DialogHoldAwaitsUser(DialogHoldClaudeMenu))
 	for kind := range dialogHoldSubjects {
-		if kind != DialogHoldCodexHooks && kind != DialogHoldCodexApproval {
+		if kind != DialogHoldCodexHooks && kind != DialogHoldCodexApproval && kind != DialogHoldClaudeMenu {
 			require.False(t, DialogHoldAwaitsUser(kind), kind)
 			require.NotContains(t, DialogHoldCreateRemedy(kind, "/home/u/repo"), "that folder", kind)
 			require.Empty(t, DialogHoldSendHint(kind), kind)

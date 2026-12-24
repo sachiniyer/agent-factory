@@ -158,27 +158,6 @@ func TestIssue8801UnknownDialogHolds(t *testing.T) {
 	}
 }
 
-// The same shape on a live session is the agent's own question, or a menu the
-// user opened (/model, /config): the rule leaves it to every path that already
-// handles a live pane, as on master. A pane af did not launch — adopted after
-// a daemon restart — has no launch gate, and a launched pane closes its gate
-// once the agent's input box has been drawn last on it.
-func TestIssue8801UnknownDialogOnALiveSessionStaysClear(t *testing.T) {
-	handled, cmds := pollStaticPane(t, unknownDialog, 4)
-	require.False(t, handled, "a pane af did not launch")
-	require.Empty(t, sentKeystrokes(cmds))
-
-	composer := readTrustFixture(t, "claude_2_1_328_idle_composer_80x24.ansi")
-	require.True(t, claudeComposerIsLast(claudeScreenOf(composer)), "the fixture is the agent at its input box")
-	handled, cmds = pollLaunchFrames(t, 4, composer, unknownDialog)
-	require.False(t, handled, "a launched pane that has shown its input box")
-	require.Empty(t, sentKeystrokes(cmds))
-
-	// Before the input box, the same pane holds.
-	handled, _ = pollLaunchFrames(t, 4, unknownDialog)
-	require.True(t, handled)
-}
-
 // The rule leaves alone what is not a live picker: the ordinary input box,
 // a dialog an agent quotes above its composer, a composer drawn over quoted
 // options, a status row under the footer, and a footer that is no picker's.
@@ -228,60 +207,6 @@ func TestIssue8801UnknownDialogTitleIsCutByRunes(t *testing.T) {
 	title, held := claudeUnknownDialogOf(claudeScreenOf(content))
 	require.True(t, held)
 	require.Equal(t, strings.Repeat("é", claudeUnknownDialogMaxTitle)+"…", title)
-}
-
-// liveQuestion is Claude Code's multiple-choice question as the #8807 review
-// quotes its footer. It is built, not captured: the real one needs a model
-// turn, so a login. /model and /config are real 2.1.357 captures, taken in a
-// trusted throwaway repository by typing the command at the input box.
-const liveQuestion = "  Which file should I change first?\n\n" +
-	"  ❯ 1. config.go\n    2. main.go\n    3. Type something.\n\n" +
-	"  Enter to select · ↑/↓ to navigate · Esc to cancel\n"
-
-// TestIssue8801LiveMenusAreNeitherHeldNorFlagged pins the #8807 decision: the
-// general rule acts only while a session starts. A live session showing the
-// agent's multiple-choice question, /model or /config gets no hold from it, no
-// hold kind on record (so nothing for attention to flag), and no key — the
-// same as on master. Live is a launched pane that has shown its input box, or
-// a pane af did not launch at all.
-func TestIssue8801LiveMenusAreNeitherHeldNorFlagged(t *testing.T) {
-	composer := readTrustFixture(t, "claude_2_1_357_idle_composer_100x30.ansi")
-	require.True(t, claudeComposerIsLast(claudeScreenOf(composer)), "the fixture is the agent at its input box")
-	model := readTrustFixture(t, "claude_2_1_357_live_model.ansi")
-	_, modelShape := claudeUnknownDialogOf(claudeScreenOf(model))
-	require.False(t, modelShape, "the /model menu's footer has a hint the rule does not read as a picker's")
-	for name, screen := range map[string]string{
-		"the multiple-choice question": liveQuestion,
-		"/model":                       model,
-		"/config":                      readTrustFixture(t, "claude_2_1_357_live_config.ansi"),
-		"an unknown picker":            unknownDialog,
-	} {
-		handled, cmds := pollLaunchFrames(t, 4, composer, screen)
-		require.False(t, handled, "%s after the input box", name)
-		require.Empty(t, sentKeystrokes(cmds), name)
-
-		handled, cmds = pollStaticPane(t, screen, 4)
-		require.False(t, handled, "%s on a pane af did not launch", name)
-		require.Empty(t, sentKeystrokes(cmds), name)
-	}
-	// Nothing on record either: the recorder only times a hold.
-	session := newTmuxSession(toTmuxName("live", ""), ProgramClaude, NewMockPtyFactory(t), cmd_test.MockCmdExec{
-		RunFunc: func(*exec.Cmd) error { return nil },
-		OutputFunc: func(c *exec.Cmd) ([]byte, error) {
-			if strings.Contains(strings.Join(c.Args, " "), "display-message") {
-				return []byte("0 0 0"), nil
-			}
-			return []byte(liveQuestion), nil
-		},
-	})
-	advance := setClaudeTrustClock(t)
-	for i := 0; i < 4; i++ {
-		advance(claudeDialogHoldSettle)
-		require.False(t, session.CheckAndHandleTrustPrompt())
-	}
-	require.Empty(t, session.HeldDialogKind(), "no hold kind for attention to flag")
-	_, noticed := session.DialogHoldNotice()
-	require.False(t, noticed, "no hold notice")
 }
 
 // TestIssue8801RestartedAgentHoldsAgain pins the other half: a session already

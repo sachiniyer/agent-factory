@@ -92,11 +92,12 @@ var (
 type claudeTrustState struct {
 	refusalLogged bool
 	// launching: af started this pane's agent (Start) and has not yet seen
-	// its input box drawn last on the pane. Only then does the gate hold a
-	// dialog no reader knows (claudeUnknownDialogOf, #8801): launch dialogs
-	// come before the input box, and the pickers a working agent shows — its
-	// questions, /model, /config — come after it, where a hold would refuse
-	// sends and raise attention for a menu the user opened.
+	// its input box drawn last on the pane. It decides what a dialog no
+	// reader knows is (claudeUnknownDialogOf): while launching, a launch
+	// dialog af cannot read (#8801), refused in the log and raised as a
+	// notice once settled; after, the pickers a working agent shows — its
+	// questions, /model, /config — held silently, with no notice for a menu
+	// the user opened (#8808).
 	launching bool
 	// pendingFrom is the label the cursor sat on when af last sent a movement
 	// key whose redraw it did not get to observe. While it is set af sends NO

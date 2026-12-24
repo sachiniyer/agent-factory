@@ -107,8 +107,14 @@ On a fresh project the sidebar has no sessions. From here:
    If Claude Code shows a screen `af` does not recognise while a session
    starts, `af` types nothing into it: the create fails and names it, and you
    can answer it once by starting `claude` in the repository yourself. A menu
-   or question the agent shows later, while it works, is yours to answer as
-   before.
+   or question Claude Code shows later, while it works (its multiple-choice
+   question, a permission prompt, `/model`, `/config`, `/memory`, `/resume`,
+   `/rewind`, at any pane width), is yours to answer:
+   your own keys reach it as before, `af` presses nothing in it and does not
+   flag the session for it, and nothing `af` sends is typed into it.
+   `af sessions send-prompt` refuses and names the menu, a mail nudge or a
+   watch task waits and goes out once the menu closes, and a scheduled task
+   run due meanwhile is recorded as not delivered.
 3. Press **`↵`** (Enter) to **interact** with the selected agent right in the
    pane, or **`o`** to **attach** full-screen. From an in-pane interaction,
    **`ctrl+]`** returns you to navigation mode; from a full-screen attach,
