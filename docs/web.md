@@ -723,19 +723,22 @@ brings the tab back to life.
     but its data never arrives. Chromium logs `has been blocked by CORS policy`
     in the console; Safari reports only `TypeError: Load failed`.
 
-    Whether such a request can succeed at all depends on where the browser is:
+    Whether such a request can succeed depends on whether the daemon asks for
+    its token:
 
-    - **From another machine** (a Tailscale or LAN viewer), it never reaches the
-      dev server. Such a viewer must present the daemon token, and a request from
-      the page carries none: the mirror's token cookie is `SameSite=Strict` and is
-      never sent from an opaque origin, not even with `credentials: 'include'`.
-      The daemon answers `401` with no CORS header.
-    - **On the same machine** (or through `ssh -L`, which arrives as loopback),
-      the token is not needed, and a **simple** request (a `GET` or `HEAD`, or a
-      form-encoded or plain-text `POST` without custom headers) reaches the dev
-      server. The browser hands the answer to the page only if the server replies
-      with `Access-Control-Allow-Origin: null` (or `*`). A **preflighted** request
-      (a JSON `POST`, `PUT`, `PATCH`, `DELETE`, or any custom header such as
+    - **When the daemon asks for the token**, such a request never reaches the
+      dev server: the page cannot send it (the mirror cookie is
+      `SameSite=Strict` and never sent from an opaque origin), so the daemon
+      answers `401` with no CORS header.
+    - **The token is not asked for** when `network.require_token` is false, or
+      when the listener is bound to loopback, `network.require_loopback_token` is
+      false and the request arrives over loopback: a browser on the same
+      machine, `ssh -L`, or a same-host proxy such as `tailscale serve`. Then a
+      **simple** request (a `GET` or `HEAD`, or a form-encoded or plain-text
+      `POST` without custom headers) reaches the dev server. The browser hands
+      the answer to the page only if the server replies with
+      `Access-Control-Allow-Origin: null` (or `*`). A **preflighted** request (a
+      JSON `POST`, `PUT`, `PATCH`, `DELETE`, or any custom header such as
       `Authorization`) fails however the dev server is configured: the daemon
       answers the `OPTIONS` preflight itself, without an allow-origin header,
       before the dev server is asked.
@@ -758,14 +761,14 @@ brings the tab back to life.
       browser on the same machine, or an SSH tunnel that also forwards the
       preview port, and it does not work in Safari, which does not resolve
       `*.localhost` (the tab stays on the mirror).
-    - **For `GET`-only data on the same machine**, have the dev server answer
-      `Origin: null` with `Access-Control-Allow-Origin: null` (Vite:
+    - **For `GET`-only data, when the token is not asked for**, have the dev
+      server answer `Origin: null` with `Access-Control-Allow-Origin: null` (Vite:
       `server.cors`). That lets any sandboxed page that can reach the server read
       it, including other tabs' previews, so keep it to a local development
       server.
-    - Otherwise the app cannot fetch from its own server on the mirror. A Safari
-      user, or any remote viewer, has no remedy short of changing the app so it
-      needs no such request.
+    - Otherwise the app cannot fetch from its own server on the mirror. A viewer
+      who must present the token, or a Safari user whose app needs more than
+      simple requests, has no remedy short of changing the app.
 
 #### Per-tab preview origins
 
