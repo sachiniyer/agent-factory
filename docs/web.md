@@ -719,28 +719,53 @@ brings the tab back to life.
     The same opaque origin means the page's **own server counts as another
     origin**. A `fetch()` or `XMLHttpRequest` the page makes to it, even to a
     sibling file (`fetch('data.json')`), is a cross-origin request sent with
-    `Origin: null`. The browser hands the answer to the page only if the server
-    replies with `Access-Control-Allow-Origin: null` (or `*`). Scripts, styles and
-    images still load, so the page renders but its data never arrives. Chromium
-    logs `has been blocked by CORS policy` in the console; Safari reports only
-    `TypeError: Load failed`. Vite's dev server allows this by default; a plain
-    static server such as `python3 -m http.server` does not.
+    `Origin: null`. Scripts, styles and images still load, so the page renders
+    but its data never arrives. Chromium logs `has been blocked by CORS policy`
+    in the console; Safari reports only `TypeError: Load failed`.
 
-    For the same reason `localStorage`, `sessionStorage`, IndexedDB,
-    `document.cookie` and service workers are unavailable there, so an app keeps
-    nothing between loads.
+    Whether such a request can succeed at all depends on where the browser is:
+
+    - **From another machine** (a Tailscale or LAN viewer), it never reaches the
+      dev server. Such a viewer must present the daemon token, and a request from
+      the page carries none: the mirror's token cookie is `SameSite=Strict` and is
+      never sent from an opaque origin, not even with `credentials: 'include'`.
+      The daemon answers `401` with no CORS header.
+    - **On the same machine** (or through `ssh -L`, which arrives as loopback),
+      the token is not needed, and a **simple** request (a `GET` or `HEAD`, or a
+      form-encoded or plain-text `POST` without custom headers) reaches the dev
+      server. The browser hands the answer to the page only if the server replies
+      with `Access-Control-Allow-Origin: null` (or `*`). A **preflighted** request
+      (a JSON `POST`, `PUT`, `PATCH`, `DELETE`, or any custom header such as
+      `Authorization`) fails however the dev server is configured: the daemon
+      answers the `OPTIONS` preflight itself, without an allow-origin header,
+      before the dev server is asked.
+
+    Neither a plain static server such as `python3 -m http.server` nor current
+    Vite (6.0.9 and later, 5.4.12, 4.5.6) allows `Origin: null` by default;
+    Vite opts in with `server.cors: { origin: 'null' }` or `server.cors: true`.
+
+    For the same reason `localStorage`, `sessionStorage` and `document.cookie`
+    **throw** a `SecurityError` when touched, so an app that reads them unguarded
+    at startup fails to render rather than merely forgetting its state. IndexedDB
+    and service workers are unavailable too.
 
     af does not add the header itself. A grant to `null` admits every opaque
-    origin at once, including other tabs' previews, so the mirror relays the dev
-    server's own answer unchanged. The ways out:
+    origin at once, including other tabs' previews. The ways out:
 
     - **Turn on per-tab preview origins** (below). The page gets a real origin,
-      so its own requests are same-origin and storage works. Same-machine viewing
-      only.
-    - **Have the dev server answer `Origin: null`** with
-      `Access-Control-Allow-Origin: null`. That lets any sandboxed page that can
-      reach the server read it, including other tabs' previews, so keep it to a
-      local development server.
+      so its own requests are same-origin and its storage works (partitioned
+      under the web UI, not shared with the same app opened directly). It needs a
+      browser on the same machine, or an SSH tunnel that also forwards the
+      preview port, and it does not work in Safari, which does not resolve
+      `*.localhost` (the tab stays on the mirror).
+    - **For `GET`-only data on the same machine**, have the dev server answer
+      `Origin: null` with `Access-Control-Allow-Origin: null` (Vite:
+      `server.cors`). That lets any sandboxed page that can reach the server read
+      it, including other tabs' previews, so keep it to a local development
+      server.
+    - Otherwise the app cannot fetch from its own server on the mirror. A Safari
+      user, or any remote viewer, has no remedy short of changing the app so it
+      needs no such request.
 
 #### Per-tab preview origins
 

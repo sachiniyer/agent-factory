@@ -535,9 +535,12 @@ func (cs *controlServer) serveWebTabRoute(w http.ResponseWriter, r *http.Request
 			// holds only while NO Access-Control-Allow-Origin comes back. Forcing the
 			// daemon's own allow-list empty (livePosture.previewOrigin) is not enough:
 			// this proxy relays the dev server's response headers, and a dev server
-			// setting `Access-Control-Allow-Origin: *` is not exotic — Vite's dev server
-			// does it by default. Relayed, that header lets tab A's JS read tab B's
-			// response, which is exactly the escalation the separate origin prevents.
+			// granting another origin is not exotic. Vite before 6.0.9 (5.4.12, 4.5.6)
+			// sent `Access-Control-Allow-Origin: *` by default, and current Vite's
+			// default still echoes any http(s) origin under *.localhost, which is
+			// every other tab's preview origin. Relayed, such a grant lets tab A's JS
+			// read tab B's response, which is exactly the escalation the separate
+			// origin prevents.
 			//
 			// So the upstream's CORS grants are stripped on this route. It costs the app
 			// nothing real: its own same-origin fetches never consult CORS, and a grant
