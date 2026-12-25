@@ -8,6 +8,17 @@ Read [Release process](release-process.md) first for channels and versioning.
 Use the [release testing plan](release-testing-plan.md) for validation, then
 consult the relevant notes below when preparing the announcement.
 
+## A sandbox launch whose caller gave up no longer starts an agent later (#8853)
+
+- The daemon's launch request to a sandbox gives up after 30 seconds. A relaunch
+  in the sandbox can hold the agent lock for about 2 minutes. A launch request
+  that timed out while waiting for that lock used to run anyway once the lock
+  was free. After a relaunch that refused because of leftover processes, it
+  then started a fresh agent beside them.
+- A launch whose request is gone now starts nothing when it gets the lock. A
+  caller that still wants the agent asks again, as the daemon's restore and
+  reattach already do after a failed launch.
+
 ## A Lost sandbox session restarts past what its exited agent left running (#8851)
 
 - A sandbox session whose agent had exited could stay Lost indefinitely if the

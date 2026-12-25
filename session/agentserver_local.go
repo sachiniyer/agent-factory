@@ -214,9 +214,38 @@ func (s *localAgentServer) Provision(firstTimeSetup bool) error {
 // the sandbox agent-server calls it; a host-local session launches through
 // its backend.
 func (s *localAgentServer) Launch(firstTimeSetup bool) error {
+	return s.LaunchContext(context.Background(), firstTimeSetup)
+}
+
+// AgentContextLauncher is the optional capability of an AgentServer whose
+// launch can be abandoned by its caller: see LaunchContext.
+type AgentContextLauncher interface {
+	LaunchContext(ctx context.Context, firstTimeSetup bool) error
+}
+
+// LaunchContext is Launch for a caller whose request can go away (#8853): once
+// agentOpMu is held, a launch whose ctx is done starts nothing and returns.
+// The wait for the lock can outlast the caller — a relaunch holds it for up
+// to AgentRelaunchCallTimeout, the daemon's launch call gives up after 30s —
+// and a launch nobody is waiting for would otherwise start an agent after a
+// relaunch refused to, beside the leftovers that refusal protects.
+func (s *localAgentServer) LaunchContext(ctx context.Context, firstTimeSetup bool) error {
 	s.agentOpMu.Lock()
 	defer s.agentOpMu.Unlock()
+	if err := abandonedLaunch(ctx); err != nil {
+		return err
+	}
 	return s.inst.currentBackend().Launch(s.inst, firstTimeSetup)
+}
+
+// abandonedLaunch is the error a launch returns, holding agentOpMu, when the
+// request that asked for it is gone. Nobody reads it but the log: the caller
+// that still wants an agent asks again.
+func abandonedLaunch(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("launch: the request that asked for it is gone (%w), so the agent was not started", err)
+	}
+	return nil
 }
 
 func (s *localAgentServer) Expose() (StreamEndpoint, error) {
