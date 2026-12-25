@@ -85,6 +85,14 @@ func TestSandboxScope_NoResponseCarriesTheDaemonHostLayout(t *testing.T) {
 	addStoreTask(t, task.Task{ID: "t-watch", Prompt: "p", WatchCmd: "./w.sh", ProjectPath: f.me.Path})
 
 	tab := func(extra string) string { return fmt.Sprintf(`{"id":%q%s}`, f.me.ID, extra) }
+	// A recipient named by a host path is a title nothing answers to, and the
+	// unknown-recipient refusal tells a sandbox the name it sent (#8862): the
+	// caller's own text, by design unscrubbed. These rows are judged by
+	// withoutEchoedRecipient — the message must be exactly that echo or a
+	// refusal carrying no needle, and the rest of the body no needle either.
+	askOther := `{"to":"` + otherPath + `","question":"q?","options":[{"label":"a"}]}`
+	sendOther := `{"to":"` + otherPath + `","body":"hi"}`
+	echoes := map[[2]string]string{{"/v1/AskQuestion", askOther}: otherPath, {"/v1/SendMail", sendOther}: otherPath}
 	requests := map[string][]string{
 		"/v1/Snapshot": {`{}`, `{"repo_id":"` + f.repoB + `"}`, `{"live":true}`},
 		"/v1/SendPrompt": {
@@ -171,6 +179,7 @@ func TestSandboxScope_NoResponseCarriesTheDaemonHostLayout(t *testing.T) {
 			`{"to":"foreign","body":"hi"}`,
 			`{"to":"peer","body":"hi","session_id":"` + f.other.ID + `","repo_id":"` + f.repoB + `"}`,
 			`{"to":"human","body":"hi"}`,
+			sendOther,
 		},
 		"/v1/CheckMail": {`{}`, `{"peek":true}`, `{"wait_ms":50}`, `{"session_id":"` + f.other.ID + `","repo_id":"` + f.repoB + `"}`},
 		"/v1/ListMail":  {`{}`, `{"to":"me"}`, `{"to":"peer"}`, `{"to":"` + otherPath + `"}`},
@@ -185,7 +194,7 @@ func TestSandboxScope_NoResponseCarriesTheDaemonHostLayout(t *testing.T) {
 			`{"question":"q?","options":[{"label":"a"},{"label":"b"}]}`,
 			`{"to":"peer","question":"q?","options":[{"label":"a"}]}`,
 			`{"to":"foreign","question":"q?","options":[{"label":"a"}]}`,
-			`{"to":"` + otherPath + `","question":"q?","options":[{"label":"a"}]}`,
+			askOther,
 			`{"question":"q?","options":[{"label":"a"}],"session_id":"` + f.other.ID + `","repo_id":"` + f.repoB + `"}`,
 		},
 		"/v1/GetQuestion":    {`{"id":"no-such-id"}`, `{"id":"no-such-id","session_id":"` + f.other.ID + `"}`},
@@ -216,8 +225,23 @@ func TestSandboxScope_NoResponseCarriesTheDaemonHostLayout(t *testing.T) {
 	}
 	require.Len(t, requests, len(admitted), "the test names a route the scope does not admit")
 
-	for path, bodies := range requests {
-		for _, body := range bodies {
+	// A fixed order, not map order: KillSession's `{}` is self-teardown — an
+	// empty selector names the caller's own session — and after it every route
+	// refuses at sandboxProjectOf before reading anything, so a row judged
+	// later never reaches its lookup. The routes that end or change sessions
+	// run last, KillSession's `{}` last of all.
+	last := []string{"/v1/ArchiveSession", "/v1/KillSession"}
+	order := make([]string, 0, len(requests))
+	for path := range requests {
+		if path != last[0] && path != last[1] {
+			order = append(order, path)
+		}
+	}
+	sort.Strings(order)
+	order = append(order, last...)
+	echoed := 0
+	for _, path := range order {
+		for _, body := range requests[path] {
 			// Each case is judged on its OWN response. The caller's snapshot row
 			// carries its own attention request, and that reason is caller text
 			// handed back verbatim (sandboxStringClasses) — so the SetAttention
@@ -228,11 +252,19 @@ func TestSandboxScope_NoResponseCarriesTheDaemonHostLayout(t *testing.T) {
 			// primitive, not reachable over the wire.
 			f.me.ClearAttention(time.Time{})
 			code, out := f.call(t, f.secret, path, body)
+			if name, ok := echoes[[2]string{path, body}]; ok {
+				var was bool
+				out, was = withoutEchoedRecipient(t, out, name)
+				if was {
+					echoed++
+				}
+			}
 			for _, needle := range needles {
 				assert.NotContainsf(t, out, needle, "%s %s (status %d) must not carry the daemon host's layout", path, body, code)
 			}
 		}
 	}
+	assert.Equal(t, len(echoes), echoed, "anti-vacuous: every unknown-recipient row reached the recipient lookup")
 
 	// Anti-vacuous: the operator's own reads DO carry these paths, so the needles
 	// are real and the sandbox's absence is the scrub's doing.
@@ -240,6 +272,25 @@ func TestSandboxScope_NoResponseCarriesTheDaemonHostLayout(t *testing.T) {
 	assert.Contains(t, op, otherPath, "the operator sees host paths: the needle is real")
 	code, opErr := f.call(t, "operator-token", "/v1/RemoveTask", `{"id":"t-foreign","expect":{"enforce":true,"project_path":""}}`)
 	assert.Contains(t, opErr, otherPath, "the expectation mismatch error does carry the path for the operator (status %d)", code)
+}
+
+// withoutEchoedRecipient returns out with its error message removed when that
+// message is exactly the unknown-recipient echo of name, and reports whether it
+// was. Any other message — the scope or generic refusal — stays in, so the
+// caller's needle check still judges it, and so does every other field.
+func withoutEchoedRecipient(t *testing.T, out, name string) (string, bool) {
+	t.Helper()
+	var env map[string]any
+	require.NoError(t, json.Unmarshal([]byte(out), &env), out)
+	e, ok := env["error"].(map[string]any)
+	require.Truef(t, ok, "an unknown recipient is refused: %s", out)
+	if e["message"] != sandboxUnknownRecipientMessage(name) {
+		return out, false
+	}
+	delete(e, "message")
+	raw, err := json.Marshal(env)
+	require.NoError(t, err)
+	return string(raw), true
 }
 
 // A string an instance's projection noted is withheld by the very next sandbox
