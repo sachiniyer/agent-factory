@@ -1162,7 +1162,9 @@ func TestMarkedOrphanProcessesDecisionTable(t *testing.T) {
 		}, 5*time.Second, 20*time.Millisecond,
 			"the daemon argv claim must land — the test binary's kernel exe VERIFIES it")
 		waitForPIDFile(t, childPidFile)
-		return processFromPIDFile(t, childPidFile)
+		child := processFromPIDFile(t, childPidFile)
+		t.Cleanup(func() { killCarrierTree(t, child) })
+		return child
 	}
 
 	// spawnForgedDaemonChild spawns a marked sleep whose parent CLAIMS the
@@ -1195,7 +1197,9 @@ func TestMarkedOrphanProcessesDecisionTable(t *testing.T) {
 		}, 5*time.Second, 20*time.Millisecond,
 			"the forged argv must CLAIM daemon identity before the child is read")
 		waitForPIDFile(t, childPidFile)
-		return processFromPIDFile(t, childPidFile)
+		child := processFromPIDFile(t, childPidFile)
+		t.Cleanup(func() { killCarrierTree(t, child) })
+		return child
 	}
 
 	rows := []struct {

@@ -832,7 +832,7 @@ func spawnMarkedProgram(t *testing.T, sessionName, afHome, generation, prog stri
 		"the marked %s must be reparented above the test — a test child is silently excluded, not swept", prog)
 	environ := markedEnviron(t, marked)
 	require.Contains(t, environ, EnvMarkerSession+"="+sessionName)
-	t.Cleanup(func() { _ = proctree.Signal(marked, syscall.SIGKILL) })
+	t.Cleanup(func() { killCarrierTree(t, marked) })
 	return marked
 }
 
@@ -895,7 +895,7 @@ func spawnMarkedHostWithWindows(t *testing.T, sessionName, afHome, generation st
 	for _, p := range append([]proctree.Process{host}, children...) {
 		environ := markedEnviron(t, p)
 		require.Contains(t, environ, EnvMarkerSession+"="+sessionName)
-		t.Cleanup(func() { _ = proctree.Signal(p, syscall.SIGKILL) })
+		t.Cleanup(func() { killCarrierTree(t, p) })
 	}
 	return host, children
 }
@@ -925,7 +925,7 @@ func spawnMarkedProcessWithChild(t *testing.T, sessionName, afHome, generation, 
 
 	lookup := func(file string) proctree.Process {
 		p := processIdentity(t, awaitPIDFile(t, file))
-		t.Cleanup(func() { _ = proctree.Signal(p, syscall.SIGKILL) })
+		t.Cleanup(func() { killCarrierTree(t, p) })
 		return p
 	}
 	host = lookup(pidFile)
