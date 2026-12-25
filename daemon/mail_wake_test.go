@@ -53,14 +53,16 @@ func TestWakeOnMail_DirectMailWakesAfterTheQuietWindow(t *testing.T) {
 	f.me.SetStatusForTest(session.Ready)
 	sent := f.send(t, SendMailRequest{SessionID: f.peer.ID, To: "me", Body: "agent mail"})
 
-	assert.True(t, f.mgr.taskMailPumpOwed(), "un-nudged wakeable mail makes a pass owed")
+	assert.False(t, f.mgr.taskMailPumpOwed(), "no pass is owed inside the quiet window")
 	f.mgr.pumpTaskMail()
 	assert.Empty(t, p.sends, "nothing inside the quiet window")
 
 	*now = now.Add(agentMailQuietWindow - time.Nanosecond)
+	assert.False(t, f.mgr.taskMailPumpOwed(), "a nanosecond inside the quiet window")
 	f.mgr.pumpTaskMail()
 	assert.Empty(t, p.sends, "a nanosecond inside the quiet window")
 	*now = now.Add(time.Nanosecond)
+	assert.True(t, f.mgr.taskMailPumpOwed(), "once the window has passed, the pass that nudges is owed")
 	f.mgr.pumpTaskMail()
 	require.Len(t, p.sends, 1)
 	assert.Equal(t, "You have 1 new af message. Run: af mail check", p.sends[0].Prompt)
