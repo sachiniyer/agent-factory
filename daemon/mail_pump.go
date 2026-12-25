@@ -80,10 +80,14 @@ func readTaskMailComposer(inst *session.Instance) tmux.ComposerReading {
 	server := inst.AgentServer()
 	if framer, ok := server.(session.ComposerFramer); ok {
 		frame, err := framer.ComposerFrameByID(tabID)
-		if err != nil {
+		if err == nil {
+			return tmux.ReadComposer(frame.Grid, frame.CursorCol, frame.CursorRow, true)
+		}
+		// A sandbox that cannot serve a frame falls back to the text read
+		// it always had; any other failure is "cannot tell".
+		if !errors.Is(err, session.ErrComposerFrameUnsupported) {
 			return tmux.ComposerUnreadable
 		}
-		return tmux.ReadComposer(frame.Grid, frame.CursorCol, frame.CursorRow, true)
 	}
 	snap, err := server.PreviewByID(tabID, false)
 	if err != nil {
@@ -299,7 +303,12 @@ func (m *Manager) pumpSessionMail(repoID string, box *mailBox, inst *session.Ins
 		covered := append(append([]mail.Message(nil), pending...), agentPending...)
 		if inst.IsPaused() || inst.PauseTransitioning() {
 			held = taskMailHeldPaused
-			m.wakePausedForTaskMail(repoID, inst, pending[len(pending)-1].ID)
+			// Only an explicit --deliver mail resumes a paused sandbox, as it
+			// always has: mail the default stored never does, since a target
+			// paused at fire time is typed instead (resolveTaskDelivery).
+			if newest := newestExplicitTaskMail(pending); newest != "" {
+				m.wakePausedForTaskMail(repoID, inst, newest)
+			}
 		} else if marked, why := m.nudgeTaskMail(repoID, box, inst, total, covered); !marked {
 			held = why
 		} else {
@@ -320,7 +329,7 @@ func (m *Manager) pumpSessionMail(repoID string, box *mailBox, inst *session.Ins
 		// on every tick. No hold is logged and no needs-you raised for
 		// agent mail.
 		if due, urgentBypass := agentMailDueAt(agentPending, m.agentMailState(key), now); due {
-			if !agentMailWakeTarget(inst) {
+			if !m.agentMailWakeTarget(inst) {
 				m.holdAgentMailNudge(key, now)
 			} else if marked, _ := m.nudgeTaskMail(repoID, box, inst, total, agentPending); marked {
 				m.noteAgentMailNudge(key, now, urgentBypass)
@@ -332,6 +341,17 @@ func (m *Manager) pumpSessionMail(repoID string, box *mailBox, inst *session.Ins
 	m.noteTaskMailHold(repoID, inst, held)
 	m.flagTaskMail(repoID, box, inst, taskMail, held)
 	m.settleTaskMailAttention(repoID, box, inst)
+}
+
+// newestExplicitTaskMail is the id of the newest message in pending that an
+// explicit mail delivery stored rather than the mail default, or "".
+func newestExplicitTaskMail(pending []mail.Message) string {
+	for i := len(pending) - 1; i >= 0; i-- {
+		if !isDefaultTaskMail(pending[i]) {
+			return pending[i].ID
+		}
+	}
+	return ""
 }
 
 // unhandledTaskMail is the task mail (isTaskMail) among recipient's

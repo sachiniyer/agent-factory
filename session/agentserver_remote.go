@@ -92,6 +92,9 @@ type remoteAgentServer struct {
 	idPlaneKnown bool
 	idPlane      bool
 	features     []string
+	// frameFailUntil: composer-frame reads answer "cannot tell" without a
+	// network call until then (composerFrameBackoff).
+	frameFailUntil time.Time
 
 	// relays are the open loopback port relays (W5.1); Kill closes them.
 	relays map[*trackedRelayConn]struct{}

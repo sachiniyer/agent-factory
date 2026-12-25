@@ -1,0 +1,124 @@
+package session
+
+import (
+	"net/http"
+	"net/http/httptest"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/sachiniyer/agent-factory/session/tmux"
+)
+
+// #8235: a sandbox's composer frame comes over the composer-frame route only
+// from an agent-server that advertises it, for the agent tab the sandbox
+// knows by id; a failed read answers "cannot tell" without another network
+// call for composerFrameBackoff, and a read never waits longer than
+// composerFrameTimeout.
+
+// frameServer is a remoteAgentServer over w whose advertisement is cached and
+// whose agent tab id is synced, as the status sweep leaves a live sandbox.
+func frameServer(t *testing.T, w *tabWireServer, url string, features ...string) *remoteAgentServer {
+	t.Helper()
+	s := &remoteAgentServer{rc: w.client(t, url)}
+	s.idPlaneKnown, s.features, s.agentTabSynced = true, features, "agent-tab"
+	return s
+}
+
+func TestRemoteComposerFrame_ReadsTheFrameWhereAdvertised(t *testing.T) {
+	w := newTabWireServer(t).route("/v1/agent/composer-frame", map[string]any{"grid": "❯ \n", "cursor_col": 2, "cursor_row": 0})
+	srv := httptest.NewServer(w.mux)
+	defer srv.Close()
+	s := frameServer(t, w, srv.URL, ComposerFrameFeature)
+
+	frame, err := s.ComposerFrameByID("agent-tab")
+	require.NoError(t, err)
+	assert.Equal(t, tmux.ComposerFrame{Grid: "❯ \n", CursorCol: 2, CursorRow: 0}, frame)
+	w.mu.Lock()
+	assert.Equal(t, "agent-tab", w.bodies["/v1/agent/composer-frame"]["tab_id"])
+	w.mu.Unlock()
+}
+
+func TestRemoteComposerFrame_UnsupportedWithoutTheTokenOrTheSyncedAgentTab(t *testing.T) {
+	var calls atomic.Int32
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", func(http.ResponseWriter, *http.Request) { calls.Add(1) })
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	w := newTabWireServer(t)
+
+	old := frameServer(t, w, srv.URL, tabAPIFeature)
+	_, err := old.ComposerFrameByID("agent-tab")
+	assert.ErrorIs(t, err, ErrComposerFrameUnsupported, "an older agent-server")
+
+	unknown := frameServer(t, w, srv.URL, ComposerFrameFeature)
+	unknown.idPlaneKnown = false
+	_, err = unknown.ComposerFrameByID("agent-tab")
+	assert.ErrorIs(t, err, ErrComposerFrameUnsupported, "an advertisement not yet fetched is not probed here")
+
+	unsynced := frameServer(t, w, srv.URL, ComposerFrameFeature)
+	_, err = unsynced.ComposerFrameByID("another-tab")
+	assert.ErrorIs(t, err, ErrComposerFrameUnsupported, "a tab the sandbox does not know by id")
+
+	assert.Zero(t, calls.Load(), "none of these may reach the network")
+}
+
+func TestRemoteComposerFrame_FailureBacksOffWithoutANetworkCall(t *testing.T) {
+	var calls atomic.Int32
+	w := newTabWireServer(t)
+	w.mux.HandleFunc("/v1/agent/composer-frame", func(rw http.ResponseWriter, _ *http.Request) {
+		calls.Add(1)
+		rw.WriteHeader(http.StatusBadGateway)
+	})
+	srv := httptest.NewServer(w.mux)
+	defer srv.Close()
+	s := frameServer(t, w, srv.URL, ComposerFrameFeature)
+
+	_, err := s.ComposerFrameByID("agent-tab")
+	require.Error(t, err)
+	require.NotErrorIs(t, err, ErrComposerFrameUnsupported)
+	_, err = s.ComposerFrameByID("agent-tab")
+	require.Error(t, err)
+	assert.Equal(t, int32(1), calls.Load(), "the second read inside the backoff answers without a call")
+
+	s.mu.Lock()
+	s.frameFailUntil = time.Now().Add(-time.Nanosecond)
+	s.mu.Unlock()
+	_, err = s.ComposerFrameByID("agent-tab")
+	require.Error(t, err)
+	assert.Equal(t, int32(2), calls.Load(), "after the backoff the sandbox is asked again")
+}
+
+func TestRemoteComposerFrame_AHungSandboxCostsOneBoundedRead(t *testing.T) {
+	orig := composerFrameTimeout
+	composerFrameTimeout = 200 * time.Millisecond
+	t.Cleanup(func() { composerFrameTimeout = orig })
+	release := make(chan struct{})
+	w := newTabWireServer(t)
+	w.mux.HandleFunc("/v1/agent/composer-frame", func(http.ResponseWriter, *http.Request) { <-release })
+	srv := httptest.NewServer(w.mux)
+	defer srv.Close()
+	defer close(release)
+	s := frameServer(t, w, srv.URL, ComposerFrameFeature)
+
+	start := time.Now()
+	_, err := s.ComposerFrameByID("agent-tab")
+	require.Error(t, err)
+	assert.Less(t, time.Since(start), 5*time.Second, "bounded by composerFrameTimeout, not remoteAgentCallTimeout")
+	start = time.Now()
+	_, err = s.ComposerFrameByID("agent-tab")
+	require.Error(t, err)
+	assert.Less(t, time.Since(start), 100*time.Millisecond, "the backoff answers at once")
+}
+
+func TestInstanceComposerFrameAdvertised(t *testing.T) {
+	assert.False(t, (&Instance{}).ComposerFrameAdvertised(), "a local session")
+	w := newTabWireServer(t)
+	inst := &Instance{agentSrv: frameServer(t, w, "http://127.0.0.1:1", ComposerFrameFeature)}
+	assert.True(t, inst.ComposerFrameAdvertised())
+	inst = &Instance{agentSrv: frameServer(t, w, "http://127.0.0.1:1", tabAPIFeature)}
+	assert.False(t, inst.ComposerFrameAdvertised())
+}

@@ -4330,7 +4330,7 @@ Add a new task bound to the current project.
 
 A task is bound to exactly one project, and every run's worktree is created inside it. The binding comes from --repo when given, otherwise from the current directory's git repository (a linked worktree resolves to its main repository). The resolved project is echoed back as `project_path` so the binding is visible at creation rather than inferred later.
 
-With --target-session and no --deliver, each run is mailed when the target is an existing claude session on this machine, otherwise typed into it (a missing target is created with the prompt). Mail stores the prompt from task:<id>, and the session is told to run af mail check once it is idle. --deliver mail fixes mail; --deliver prompt fixes typing and is the way back to it. Tasks added before this default follow it too unless they chose a mode.
+With --target-session and no --deliver, each run is mailed when the target is an existing claude session af can wake (on this machine, or in a sandbox that supports it), otherwise typed into it (a missing target is created with the prompt). Mail stores the prompt from task:<id>, and the session is told to run af mail check once it is idle. --deliver mail fixes mail; --deliver prompt fixes typing and is the way back to it. Tasks added before this default follow it too unless they chose a mode.
 
 Outside a git repository, --repo is required — the binding is never guessed. A current directory that resolves to a clone inside af's own home is refused as a stray checkout (#1891); pass --repo to name the intended project.
 
@@ -4347,7 +4347,7 @@ af tasks add [flags]
 | Flag | Type | Description |
 |------|------|-------------|
 | `--cron` | `string` | Cron expression (exactly one of --cron / --watch-cmd) |
-| `--deliver` | `string` | How each run reaches --target-session: mail (stores the prompt as af mail from task:<id>; the session is told to run af mail check once it is idle) or prompt (types the prompt into the session). Omitted, each run is mailed when the target is an existing claude session on this machine, otherwise typed into it (a missing target is created with the prompt). mail requires --target-session |
+| `--deliver` | `string` | How each run reaches --target-session: mail (stores the prompt as af mail from task:<id>; the session is told to run af mail check once it is idle) or prompt (types the prompt into the session). Omitted, each run is mailed when the target is an existing claude session af can wake (on this machine, or in a sandbox that supports it), otherwise typed into it (a missing target is created with the prompt). mail requires --target-session |
 | `--host` | `string` | Place each session this task creates on a host from your global `hosts` list, over ssh (see `af sessions backends`); empty uses the repo's backend, then local — task sessions never follow default_backend. A name that is not in the list is refused |
 | `--max-concurrent-runs` | `int` | Cap how many sessions this watch task may have in flight at once; excess events are queued in order instead of spawning runs, subject to the durable queue's retention limits (0 = unlimited; --watch-cmd tasks without --target-session only) (default `0`) |
 | `--name` | `string` | Task name (required) |
@@ -4551,7 +4551,7 @@ af tasks update <id-or-name> [flags]
 | Flag | Type | Description |
 |------|------|-------------|
 | `--cron` | `string` | New cron expression (clears watch-cmd) |
-| `--deliver` | `string` | New delivery mode: mail (stores af mail for the target session), prompt (types into it), or "" for the default (mailed when the target is an existing claude session on this machine, otherwise typed into it (a missing target is created with the prompt)); mail requires a target session |
+| `--deliver` | `string` | New delivery mode: mail (stores af mail for the target session), prompt (types into it), or "" for the default (mailed when the target is an existing claude session af can wake (on this machine, or in a sandbox that supports it), otherwise typed into it (a missing target is created with the prompt)); mail requires a target session |
 | `--enabled` | `string` | Enable or disable the task (true/false) |
 | `--host` | `string` | New host for the sessions this task creates (a name from your global `hosts` list); pass an empty value (--host "") to clear it |
 | `--max-concurrent-runs` | `int` | New in-flight session cap for this watch task; pass 0 to revert to unlimited (default `0`) |

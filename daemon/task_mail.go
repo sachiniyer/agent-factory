@@ -51,9 +51,12 @@ func (m *Manager) resolveTaskDelivery(repoID string, req DeliverPromptRequest, e
 	m.mu.Lock()
 	inst := m.instances[daemonInstanceKey(repoID, req.Title)]
 	m.mu.Unlock()
-	// Only a session on this machine: the pump's default rule reads the pane
-	// cursor, which no remote preview reports (#8685 item 2, point 4).
-	if inst == nil || inst.Capabilities().Workspace == session.WorkspaceRemote {
+	// Only where the pump can read the composer with its cursor and the
+	// session can read its mail (mailWakeReachable): this machine, or a
+	// sandbox whose agent-server serves composer frames and that has a live
+	// af callback (#8235). A paused sandbox is typed, as before the default:
+	// the typed run resumes it, and mail alone never does.
+	if inst == nil || !m.mailWakeReachable(inst) || inst.IsPaused() || inst.PauseTransitioning() {
 		return task.DeliverPrompt
 	}
 	// The running agent, and the one a relaunch would start: both must agree,
