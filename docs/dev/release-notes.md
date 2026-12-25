@@ -19,15 +19,18 @@ consult the relevant notes below when preparing the announcement.
   session name and exactly the launch generation of the agent that exited, and
   when no tmux server without those markers sits above it. Anything else is
   left alone, and the relaunch still refuses. The refusal now starts with
-  what to do.
+  what to do: af retries for a few minutes; if it still fails, stop the named
+  processes from a shell tab (when the session still opens one), then
+  restore the session.
 - **Upgrade effect:** relaunching a sandbox agent that has already exited now
   stops processes it left running. That covers dev servers, file watchers,
   `nohup` jobs and tmux servers the agent started itself, along with their
   panes. Before, these processes blocked the relaunch forever. Each relaunch
   logs one line naming what it stopped, by pid and command name.
 - If the sandbox's agent-server restarted after the agent exited, it no longer
-  knows that generation, and the relaunch still refuses. Kill the session, or
-  stop the processes the refusal names.
+  knows that generation, and the relaunch still refuses. Stop the processes
+  the refusal names, then restore the session. Killing the session also
+  clears them, but any work in its sandbox that was not pushed is lost.
 
 ## Account-scoped sessions accept a closed set of unattended-mode flags (#8382)
 

@@ -371,9 +371,12 @@ func TestRefusedRelaunchLeadsWithWhatTheUserCanDo(t *testing.T) {
 	stuck := &fakeStopper{state: tmux.PaneStateUnknown, blind: true, err: errors.New("pid 4242 cannot be proven a member")}
 	err := stopThenRespawn("my-task", stuck, false, func() {}, func() error { return nil })
 	require.Error(t, err)
-	first, _, _ := strings.Cut(err.Error(), ". ")
-	assert.Equal(t, `"my-task" was not restarted: af tries again on its own, and if it keeps failing, `+
-		`stop the leftover processes named at the end of this message from a shell tab in this session, or kill the session`, first)
+	first, rest, _ := strings.Cut(err.Error(), ". ")
+	assert.Equal(t, `"my-task" was not restarted: af retries for a few minutes; if it still fails, `+
+		`stop the leftover processes named after this from a shell tab in this session, if it still opens one, then restore the session`, first)
+	second, _, _ := strings.Cut(rest, ". ")
+	assert.Equal(t, "Killing the session clears them too, but any work in its sandbox that was not pushed is lost", second,
+		"kill advice must warn that unpushed work is lost")
 	assert.Contains(t, err.Error(), "pid 4242", "the evidence still follows")
 }
 

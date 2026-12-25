@@ -2564,10 +2564,13 @@ launch generation of the agent that exited. Each relaunch writes one log line th
 names what it stopped, by pid and command name only. A process from another launch,
 another af home, or a pane of a tmux server that does not carry those markers is
 left alone, and the relaunch refuses rather than start a second agent beside it.
-The refusal's first sentence says what to do: wait, because af retries on its
-own; stop the named processes from a shell tab; or kill the session. If the
-sandbox's agent-server restarted after the agent exited, it no longer knows that
-generation, so the relaunch refuses in the same way. An agent that is still
+The refusal says what to do. af retries for a few minutes (six attempts) and
+then stops. If it still fails, stop the processes the refusal names from a shell
+tab in the session, then restore the session. A shell tab opens only while af
+still has the session's connection and agent tab, so not after a daemon restart.
+Killing the session also clears them, but any work in its sandbox that was not
+pushed is lost. If the sandbox's agent-server restarted after the agent exited,
+it no longer knows that generation, so the relaunch refuses in the same way. An agent that is still
 running is stopped as before.
 
 ### Host requirements, credentials and restarts

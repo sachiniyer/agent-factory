@@ -475,10 +475,15 @@ func confirmStopped(title string, closeFn func() (tmux.PaneState, bool, error), 
 	return nil
 }
 
-// relaunchRefusalAdvice is the first sentence of a refused relaunch (#8851):
-// what the user can do, before the evidence. The refusal reaches the web and
+// relaunchRefusalAdvice is how a refused relaunch begins (#8851): what the user
+// can do, before the evidence. The daemon's automatic restore gives up after
+// lostRestoreMaxAttempts (about five minutes), after which only a restore
+// brings the session back. A shell tab opens on a Lost sandbox session only
+// while af still holds its connection and agent tab — not after a daemon
+// restart — hence the "if it still opens one". The refusal reaches the web and
 // phone clients as the session's restore failure, where tmux names and /proc
 // paths are no use; the evidence that follows is for an operator.
 func relaunchRefusalAdvice(title string) string {
-	return fmt.Sprintf("%q was not restarted: af tries again on its own, and if it keeps failing, stop the leftover processes named at the end of this message from a shell tab in this session, or kill the session.", title)
+	return fmt.Sprintf("%q was not restarted: af retries for a few minutes; if it still fails, stop the leftover processes named after this from a shell tab in this session, if it still opens one, then restore the session. "+
+		"Killing the session clears them too, but any work in its sandbox that was not pushed is lost.", title)
 }
