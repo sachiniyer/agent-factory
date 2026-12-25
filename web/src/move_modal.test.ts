@@ -1,4 +1,4 @@
-// #8656 PR 7b: the web's backend move. No DOM, as in the rest of web/src/*.test.ts:
+// #8656: the web's backend move. No DOM, as in the rest of web/src/*.test.ts:
 // the dialog's rule and the API calls are pinned through their pure halves and a
 // stubbed fetch.
 import { test } from "node:test";
@@ -113,7 +113,7 @@ test("a failed move is reported where the user will see it, and an unconfirmed o
   assert.equal(moveFailureRoute(false, false, false), "failed", "after Esc, the notices carry it");
 });
 
-// The path openMoveModal runs once the move is confirmed (#8656 7b review): the
+// The path openMoveModal runs once the move is confirmed (#8656): the
 // dialog can be gone by the time a minutes-long move answers.
 function recordRun(move: () => Promise<never | { ok: boolean }>, open: boolean) {
   const log = { closed: 0, resync: 0, busy: [] as boolean[], errors: [] as string[], outcomes: [] as string[], done: 0 };
@@ -174,7 +174,7 @@ test("the paragraph on how the move works shows only when the dialog can move", 
   assert.equal(shown({ ok: true, refusals: [], ignored: names(MOVE_LIST_CAP + 1) }), false, "left to the command");
 });
 
-// The three ways a move can commit (#8656 7b review, P2), through the same
+// The three ways a move can commit (#8656), through the same
 // path the dialog runs: the daemon's reply, moveSession, then runMove.
 async function commitWith(data: unknown, open: boolean) {
   capture(data);

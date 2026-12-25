@@ -32,15 +32,17 @@ const taskMailRefusedLead = "task mail not stored"
 
 // resolveTaskDelivery settles a task run's mode under the per-target lock
 // (task.ResolveDelivery). The stored choice wins. With none, a run is mailed
-// only to a session that exists and that af knows can both read its mail and
-// be woken: it can call this daemon (taskMailUnreadable), and the agent it
-// runs — the launch command with program_overrides applied — is one the pump
-// can wake. Anything unknown resolves to prompt, the path that needs neither.
+// only to an existing session the pump can reach (mailWakeReachable: this
+// machine, or a sandbox that serves composer frames and has a live af
+// callback), not paused, whose running agent is the one a relaunch would
+// start (program_overrides applied) and one the pump can wake. Any other
+// target, a missing one and anything unknown resolve to prompt, the path
+// that needs neither a callback nor a wake.
 //
-// A missing target is created with the prompt, exactly as before the default
-// (#8685 review, P1): a session created without one waits on the pump's first
-// nudge, and a fresh composer's hint is not provably empty in every theme, so
-// that nudge could never come.
+// A missing target is created with the prompt, as before the default: a
+// session created without one waits on the pump's first nudge, and a fresh
+// composer's hint is not provably empty in every theme, so that nudge could
+// never come.
 func (m *Manager) resolveTaskDelivery(repoID string, req DeliverPromptRequest, exists bool) string {
 	if req.Deliver != "" {
 		return task.CanonicalDeliver(req.Deliver)

@@ -11,16 +11,11 @@ import (
 	"github.com/sachiniyer/agent-factory/ui/store"
 )
 
-// This file pins the pane-preview dismissal leak where a focus move (Tab /
-// Shift+Tab via cycleFocus, or LEFT/RIGHT via focusAdjacentPane) dismisses a
-// live preview but keys the suppression only on the OUTGOING owner's binding
-// (suppressActivePanePreview → txn.original). After focus lands on a different
-// pane, the next idle preview tick uses the destination pane as the preview
-// owner, so isPanePreviewSuppressed compares the suppressed original against
-// the DESTINATION pane's binding and fails — re-creating the just-dismissed
-// preview on the pane the user moved to. The fix re-keys the suppression on the
-// destination pane's binding after the focus move, the same shape hidePane
-// already uses (suppressPanePreviewForSelection(focusedAfter)).
+// These tests pin that a focus move (Tab / Shift+Tab via cycleFocus, or
+// LEFT/RIGHT via focusAdjacentPane) that dismisses a live preview keeps it
+// dismissed wherever the focus goes: the next idle preview tick must not
+// re-create it on the pane the user moved to. The move records a tickOnly
+// suppression (see panePreviewSuppression.tickOnly).
 
 // twoPanePreviewOn sets up a two-pane workspace (pane1=alpha, pane2=beta),
 // focuses start, and selects gamma so a live preview of gamma is owned by start.

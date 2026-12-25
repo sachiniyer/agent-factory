@@ -62,7 +62,7 @@ test("base64UrlToBytes and sameKey round-trip a VAPID key", () => {
   assert.ok(!sameKey(null, bytes));
 });
 
-// ---- The control (#8804 review): On means the daemon knows the device, the
+// ---- The control (#8804): On means the daemon knows the device, the
 // badge is written only while On, and the dialog never waits on the network.
 
 

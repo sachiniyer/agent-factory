@@ -229,7 +229,7 @@ var errServiceWorkerRefused = errors.New("service workers are not available in a
 // Service-Worker: script, and Fetch Metadata adds Sec-Fetch-Dest: serviceworker.
 //
 // A web tab's pool port refuses it, so a previewed page can never register a
-// worker (#8816 review). A worker is not removed with the tab: it stays in the
+// worker (#8816). A worker is not removed with the tab: it stays in the
 // browser at scope /, and when the port goes to another tab, the next bootstrap
 // navigation reaches the worker before it reaches the daemon. A hostile page's
 // worker could redeem that single-use token itself and drive the next owner's
@@ -367,7 +367,7 @@ func webUIOrigin(r *http.Request) string {
 // mintFromIPv6Literal reports whether the web UI that is minting was reached at
 // an IPv6 literal. A CSP source expression cannot name one, so the pool port's
 // frame-ancestors could never admit that web UI and every pane would be blank;
-// the mint is refused instead and the tab stays on the mirror (#8818 review).
+// the mint is refused instead and the tab stays on the mirror (#8818).
 func mintFromIPv6Literal(r *http.Request) bool {
 	u, err := url.Parse(mintOriginRaw(r))
 	return err == nil && strings.HasPrefix(u.Host, "[")
@@ -421,7 +421,7 @@ func (e *editorPortOrigins) frameAncestors(owner string) string {
 
 // writePoolPortExpired answers with the expired notice for a pool port, with status
 // when it is not 0, and withdraws the frame restriction set at the top of the
-// handler for this page alone (#8818 review). The notice is what a pane shows
+// handler for this page alone (#8818). The notice is what a pane shows
 // when its key or its web UI origin went stale: after a daemon restart, an
 // invalidate, or in a second window at another address, so whichever web UI
 // frames it must be able to. It carries no secret and nothing to act on, so

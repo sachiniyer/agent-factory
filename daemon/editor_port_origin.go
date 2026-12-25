@@ -269,7 +269,7 @@ func (m *Manager) tabPortFor(cs *controlServer, owner string) (int, error) {
 			}
 			return out
 		}
-		// An editor never takes a port that has served a web tab (#8816 review). A
+		// An editor never takes a port that has served a web tab (#8816). A
 		// page of that former web tab may still be open in another window or a popup
 		// it opened, and once this browser bootstraps the editor its requests would
 		// carry the editor's key: untrusted preview script, same-origin with a shell
@@ -550,7 +550,7 @@ func anyMatches(want string, presented []string) bool {
 //
 // Not r.Cookie, which returns only the first: cookies are scoped by host, not
 // port, so a page on another pool port can set a cookie of the SAME name with a
-// longer Path, which the browser sends first (#8816 review, "cookie tossing").
+// longer Path, which the browser sends first ("cookie tossing", #8816).
 // It cannot overwrite the real HttpOnly Path=/ cookie, so the real value is still
 // in the list; accepting a match anywhere in it keeps a tossed value from locking
 // an editor out or forcing its storage to be cleared on every open. Accepting any
@@ -591,7 +591,7 @@ func (cs *controlServer) editorPortHandler(port int, w http.ResponseWriter, r *h
 	sid, ok := m.editorPorts.sessionForPort(port)
 	// Every answer of a pool port, the daemon's own pages included, may be framed
 	// only by itself and by the web UI addresses that minted this owner's
-	// bootstrap (#8816 review): a page on a sibling port is the same SITE, so
+	// bootstrap (#8816): a page on a sibling port is the same SITE, so
 	// SameSite=Strict sends it the key cookie, and without this it could frame a
 	// signed-in editor and overlay it. Set before anything is written; a proxied
 	// app's own CSP is added beside it by the proxy, and policies intersect.
@@ -602,7 +602,7 @@ func (cs *controlServer) editorPortHandler(port int, w http.ResponseWriter, r *h
 	}
 	_, _, webTab := parseWebTabPortOwner(sid)
 	if webTab {
-		// A web tab's port is not cached by the browser (#8816 review): on a
+		// A web tab's port is not cached by the browser (#8816): on a
 		// plain-HTTP pool no script can clear the HTTP cache, so a reused port
 		// would otherwise show the former tab's cached page, running as the new
 		// owner. The proxy overrides the app's own caching the same way.
@@ -614,7 +614,7 @@ func (cs *controlServer) editorPortHandler(port int, w http.ResponseWriter, r *h
 	}
 	if r.URL.Path == editorPortProbePath && r.Method == http.MethodGet {
 		// The probe proves the port is reachable AND that a cookie set on it comes
-		// back (#8819 review): a browser that refuses cookies would complete a
+		// back (#8819): a browser that refuses cookies would complete a
 		// bootstrap, never keep the key, and sit on the expired notice. The page
 		// sets a throwaway cookie, asks again with ?c=1, and posts its message only
 		// if the cookie was sent; otherwise the web UI keeps the mirror.
@@ -647,7 +647,7 @@ func (cs *controlServer) editorPortHandler(port int, w http.ResponseWriter, r *h
 			// valid key for this port: a frame reloaded from the bootstrap URL it was
 			// first pointed at, which is what a layout change does (re-inserting an
 			// iframe reloads it from its src). Enter exactly as a first use would,
-			// epoch check and next included (#8819 review). Without the key the URL
+			// epoch check and next included (#8819). Without the key the URL
 			// is worth nothing and is refused as before.
 			key, ok = m.editorPorts.keyIfPresented(sid, cookieValues(r, editorPortCookieName(port)))
 			if !ok {
