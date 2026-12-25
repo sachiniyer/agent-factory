@@ -11,7 +11,7 @@ export function deliverHint(value: string): string {
       return "Types the prompt into the target session.";
   }
   // task.DeliverDefaultSummary, pinned by TestDeliverDefaultSummaryIsSharedByEverySurface.
-  return "Mailed when the target is an existing claude session on this machine, otherwise typed into it (a missing target is created with the prompt).";
+  return "Mailed when the target is an existing claude session af can wake (on this machine, or in a sandbox that supports it), otherwise typed into it (a missing target is created with the prompt).";
 }
 
 /** Why a delivery choice cannot be saved, or null. Mail needs a session to

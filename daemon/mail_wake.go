@@ -9,8 +9,11 @@ package daemon
 //   - Direct mail of type message, question, answer, done, failed or blocked
 //     to one session. Never status, never a group send, never mail the
 //     recipient sent itself, never a message sent with --no-wake.
-//   - Only to a session on this machine whose agent the pump can provably
-//     wake (task.MailNudgeProven), and always under the STRICT composer
+//   - Only to a session whose composer the pump can read and that can read
+//     its mail (mailWakeReachable: this machine, or a sandbox whose
+//     agent-server serves composer frames and that has a live af callback),
+//     whose agent the pump can provably wake (task.MailNudgeProven). A
+//     paused sandbox is never resumed for it. Always under the STRICT composer
 //     rule, never the default task mail's cursor-at-start rule: before
 //     wake-on-mail agent mail typed nothing, so it must never land in front
 //     of a person's draft (Claude's dim suggestion text already reads as
@@ -86,19 +89,39 @@ func isWakeableAgentMail(msg *mail.Message, recipient string) bool {
 }
 
 // agentMailWakeCandidate is the cheap half of agentMailWakeTarget, for the
-// owed check on every tick: on this machine and running an agent whose nudge
-// is proven.
+// owed check on every tick: a session whose composer af can read (on this
+// machine, or a sandbox that advertises composer frames) running an agent
+// whose nudge is proven. No network call and no callback lookup.
 func agentMailWakeCandidate(inst *session.Instance) bool {
 	return inst != nil && mailAddressableTitle(inst.Title) &&
-		inst.Capabilities().Workspace != session.WorkspaceRemote &&
-		task.MailNudgeProven(inst.CurrentAgentName())
+		composerReadable(inst) && task.MailNudgeProven(inst.CurrentAgentName())
 }
 
 // agentMailWakeTarget reports whether inst is a session agent mail may wake:
-// a candidate whose relaunch would start the same agent, exactly as the
-// task-mail default resolves it.
-func agentMailWakeTarget(inst *session.Instance) bool {
-	return agentMailWakeCandidate(inst) && launchAgent(inst.Path, inst.Program) == inst.CurrentAgentName()
+// a candidate that can read its mail (mailWakeReachable) and whose relaunch
+// would start the same agent, exactly as the task-mail default resolves it.
+func (m *Manager) agentMailWakeTarget(inst *session.Instance) bool {
+	return agentMailWakeCandidate(inst) && m.mailWakeReachable(inst) &&
+		launchAgent(inst.Path, inst.Program) == inst.CurrentAgentName()
+}
+
+// composerReadable reports whether the pump can read inst's composer with its
+// cursor: a session on this machine, or a sandbox whose agent-server
+// advertises composer frames (#8235). Anything else reads as "cannot tell".
+func composerReadable(inst *session.Instance) bool {
+	return inst.Capabilities().Workspace != session.WorkspaceRemote || composerFrameAdvertised(inst)
+}
+
+// composerFrameAdvertised is Instance.ComposerFrameAdvertised, a var so tests
+// can stand in for a sandbox's /v1/health advertisement.
+var composerFrameAdvertised = (*session.Instance).ComposerFrameAdvertised
+
+// mailWakeReachable is the one test agent mail and the task-mail default share
+// for where af may store mail and nudge: the composer is readable
+// (composerReadable) and the session can run af mail check against this
+// daemon (taskMailUnreadable). A local session always can.
+func (m *Manager) mailWakeReachable(inst *session.Instance) bool {
+	return composerReadable(inst) && m.taskMailUnreadable(inst) == ""
 }
 
 // agentMailWakeState is one recipient's wake-on-mail timing.

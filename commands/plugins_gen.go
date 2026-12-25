@@ -110,6 +110,7 @@ var pluginReleaseDigests = []string{
 	"4714a5945b01a058ea216ba76c8e72d1d1df6575e9a7628c859728f5645f710e", // 3.45 — the mail default reaches only existing targets; a missing target is created with the prompt (#8685 review)
 	"b0da4d3548b5dadb8246b573ac6011ee3542a3efcc1326857f4a414da1f5d42b", // 3.46 — the mail default is for existing claude sessions on this machine; codex and off-box targets stay typed (#8685 item 2)
 	"d418b331f1149c6f116107c46cf822f2542281f77467883a953af4774f764e61", // 3.47 — direct agent mail wakes an idle claude recipient; af mail send --no-wake opts out (#8235)
+	"15a9b514ceda914d9f184858960963b8e569dc10b0aea88a552da3e95c0d02ba", // 3.48 — the mail default and the wake reach claude sessions in sandboxes whose agent-server reports its input box (#8235)
 }
 
 // pluginGenBanner marks a generated Markdown/shell artifact. Like genBanner it

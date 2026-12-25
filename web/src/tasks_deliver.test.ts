@@ -22,5 +22,5 @@ test("mail delivery is refused without a target session", () => {
 test("the hint names what each mode does", () => {
   assert.match(deliverHint("mail"), /af mail check/);
   assert.match(deliverHint("prompt"), /Types the prompt/);
-  assert.match(deliverHint(""), /existing claude session on this machine, otherwise typed/);
+  assert.match(deliverHint(""), /existing claude session af can wake \(on this machine, or in a sandbox that supports it\), otherwise typed/);
 });

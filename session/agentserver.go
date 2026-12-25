@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"time"
 
 	"github.com/sachiniyer/agent-factory/session/tmux"
 	"github.com/sachiniyer/agent-factory/terminal"
@@ -88,22 +89,58 @@ type StagedDraftChecker interface {
 // nil error proves the command completed, not that the pane received the text.
 func SendPromptWithStatus(server AgentServer, prompt string) (PromptDeliveryStatus, error) {
 	if reporter, ok := server.(PromptDeliveryReporter); ok {
-		status, err := reporter.SendPromptWithStatus(prompt)
-		if errors.Is(err, ErrEndpointRefused) {
-			return PromptNotDelivered, err // nothing left this machine (#8669)
-		}
-		if err != nil {
-			return PromptCouldNotConfirm, err
-		}
-		if status.Valid() {
-			return status, nil
-		}
-		return PromptCouldNotConfirm, nil
+		return reportedPromptStatus(reporter.SendPromptWithStatus(prompt))
 	}
 	if err := server.SendPrompt(prompt); err != nil {
 		return PromptCouldNotConfirm, err
 	}
 	return PromptCouldNotConfirm, nil
+}
+
+// reportedPromptStatus maps a PromptDeliveryReporter's answer to the status
+// SendPromptWithStatus returns.
+func reportedPromptStatus(status PromptDeliveryStatus, err error) (PromptDeliveryStatus, error) {
+	if errors.Is(err, ErrEndpointRefused) {
+		return PromptNotDelivered, err // nothing left this machine (#8669)
+	}
+	if err != nil {
+		return PromptCouldNotConfirm, err
+	}
+	if status.Valid() {
+		return status, nil
+	}
+	return PromptCouldNotConfirm, nil
+}
+
+// sendPromptBudgetKey carries WithSendPromptBudget's budget.
+type sendPromptBudgetKey struct{}
+
+// WithSendPromptBudget gives the send-prompt call made under ctx a budget of
+// its own, for a caller that must not wait out a remote submit's worst case
+// (about five minutes): the mail pump, which visits sessions one after
+// another (#8235). It applies only to a remote agent-server; a local send has
+// no transport to wait on. A send cut short may still have typed the prompt,
+// so only a caller for whom a doubled send is harmless may use it. Ordinary
+// sends set none and keep agentSendPromptCallTimeout.
+func WithSendPromptBudget(ctx context.Context, budget time.Duration) context.Context {
+	return context.WithValue(ctx, sendPromptBudgetKey{}, budget)
+}
+
+// SendPromptBudget is the budget WithSendPromptBudget put on ctx, if any.
+func SendPromptBudget(ctx context.Context) (time.Duration, bool) {
+	b, ok := ctx.Value(sendPromptBudgetKey{}).(time.Duration)
+	return b, ok && b > 0
+}
+
+// sendPromptWithStatusCtx is SendPromptWithStatus honoring ctx's send budget
+// (WithSendPromptBudget) on a remote agent-server.
+func sendPromptWithStatusCtx(ctx context.Context, server AgentServer, prompt string) (PromptDeliveryStatus, error) {
+	if budget, ok := SendPromptBudget(ctx); ok {
+		if rs, ok := server.(*remoteAgentServer); ok {
+			return reportedPromptStatus(rs.sendPromptWithStatusWithin(prompt, min(budget, agentSendPromptCallTimeout)))
+		}
+	}
+	return SendPromptWithStatus(server, prompt)
 }
 
 // BoundDraftStillStaged asks a runtime where the last send's bound composer

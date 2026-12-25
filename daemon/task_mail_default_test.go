@@ -62,9 +62,10 @@ func TestTaskMailUnreadable_OffBoxNeedsALiveRecordedCallback(t *testing.T) {
 			why := f.mgr.taskMailUnreadable(f.me)
 			assert.Equal(t, tc.readable, why == "", why)
 
-			// No stored choice: an off-box target is typed into whatever its
-			// callback, because the default's wake reads a cursor no remote
-			// preview reports (#8685 item 2, point 4). An explicit mail still
+			// No stored choice: an off-box target whose agent-server does not
+			// serve composer frames is typed into whatever its callback, because
+			// the default's wake needs the cursor (sandbox_wake_test.go covers
+			// one that does). An explicit mail still
 			// needs the callback (TestExplicitTaskMailToAnUnreadableTargetIsRefused).
 			def := f.mailReq("me", "p")
 			def.Deliver = ""

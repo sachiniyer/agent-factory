@@ -8,6 +8,28 @@ Read [Release process](release-process.md) first for channels and versioning.
 Use the [release testing plan](release-testing-plan.md) for validation, then
 consult the relevant notes below when preparing the announcement.
 
+## Sandbox sessions are woken for mail too (#8235)
+
+- Agent mail's wake and the task-mail default used to reach only claude sessions on the
+  daemon's own machine, because the "is the input box empty" check read the pane and its
+  cursor locally. Now a sandbox (or hook or ssh) session running claude gets the same
+  wake and the same default when two things hold: its agent-server is from this release
+  or later, which serves the input box over the new `composer-frame` route, and it holds
+  a live af callback, so it can run `af mail check`. Anything else is unchanged: mail to
+  it waits for its check, and tasks are typed into it. Sandboxes pick the route up when
+  they are next created or their agent-server is upgraded.
+- The same strict rules apply: never into a box that holds text, and never when af
+  cannot tell. The read has 5 seconds and the nudge's send 20; one that fails or times
+  out holds that sandbox for 30 seconds with no call to it, so a sandbox that stops
+  answering delays other sessions' nudges by at most about 30 seconds, once per 30
+  seconds. A send that timed out counts as sent and is never retyped.
+- **Agent mail never resumes a paused sandbox.** Reading the input box is not activity,
+  so it does not reset the idle-pause window. A task whose target is idle-paused when it
+  fires is typed into, which resumes it, as before. Task mail that was stored while the
+  sandbox was awake and then waited (a busy agent, a draft) past an idle-pause resumes it
+  once per batch, whichever mode stored it, so it still arrives as the typed run would
+  have. Agent mail waits for the sandbox to be resumed by something else.
+
 ## Agent mail wakes its recipient (#8235)
 
 - `af mail send` used to store mail and do nothing else: the recipient saw it at its next
@@ -15,8 +37,9 @@ consult the relevant notes below when preparing the announcement.
   waited until a person noticed. Now a direct message of type `message`, `question`,
   `answer`, `done`, `failed` or `blocked` to one session wakes it, with the same single
   line a task's mail gets: "You have N new af messages. Run: af mail check".
-- It goes only where af already wakes task mail by default: an existing claude session
-  on this machine, idle, with an input box af can read (see
+- It goes only where af already wakes task mail by default: an existing claude session,
+  idle, with an input box af can read, on this machine or in a sandbox that supports it
+  (see the section above, and
   [Delivering as mail](../tasks.md#delivering-as-mail)). Mail to any other session waits
   for its check, as before.
 - The nudge waits until the recipient's newest such message is a minute old, and a
@@ -45,7 +68,8 @@ consult the relevant notes below when preparing the announcement.
 - A task with a `target_session` used to type its prompt into that session's
   composer and press Enter on every run. A task that has not chosen a
   `deliver` mode is now stored as af mail from `task:<id>` when the target is
-  an existing claude session on this machine. Once the agent is idle, af types
+  an existing claude session on this machine, or in a sandbox that supports it
+  (see the first section). Once the agent is idle, af types
   one line telling it to run `af mail check`. This applies to existing tasks
   too.
 - Every other target keeps having the prompt typed into it, as before:
