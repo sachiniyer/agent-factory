@@ -113,6 +113,11 @@ type Message struct {
 	ReplyTo    string          `json:"reply_to,omitempty"`
 	Payload    json.RawMessage `json:"payload,omitempty"`
 	CreatedAt  time.Time       `json:"created_at"`
+	// NoWake leaves the message out of wake-on-mail: the daemon's mail pump
+	// never nudges a recipient on its account (`af mail send --no-wake`,
+	// #8235). Stored, so a restart keeps it; a release that predates it reads
+	// the line and ignores the field.
+	NoWake bool `json:"no_wake,omitempty"`
 	// HandledAt/NudgedAt are keyed by recipient. HandledAt is set by
 	// MarkHandled (the check path); NudgedAt by MarkNudged (the mail pump,
 	// PR 5).

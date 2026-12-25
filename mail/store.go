@@ -97,6 +97,7 @@ type messageEvent struct {
 	ReplyTo    string          `json:"reply_to,omitempty"`
 	Payload    json.RawMessage `json:"payload,omitempty"`
 	CreatedAt  time.Time       `json:"created_at"`
+	NoWake     bool            `json:"no_wake,omitempty"`
 }
 
 // recipientEvent is the on-disk shape of handled and nudged lines.
@@ -291,6 +292,7 @@ func (s *Store) applyLine(line []byte) {
 			ReplyTo:    ev.ReplyTo,
 			Payload:    ev.Payload,
 			CreatedAt:  ev.CreatedAt,
+			NoWake:     ev.NoWake,
 		}
 		s.order = append(s.order, m)
 		s.byID[m.ID] = m
@@ -418,6 +420,7 @@ func (s *Store) appendMessageLocked(m Message) (Message, error) {
 		ID: m.ID, From: m.From, To: m.To, Recipients: m.Recipients,
 		Type: m.Type, Subject: m.Subject, Body: m.Body,
 		ReplyTo: m.ReplyTo, Payload: m.Payload, CreatedAt: m.CreatedAt,
+		NoWake: m.NoWake,
 	})
 	if err != nil {
 		return Message{}, fmt.Errorf("marshal mail message: %w", err)
@@ -842,6 +845,7 @@ func (s *Store) Compact(retention time.Duration) (CompactResult, error) {
 			ID: m.ID, From: m.From, To: m.To, Recipients: m.Recipients,
 			Type: m.Type, Subject: m.Subject, Body: m.Body,
 			ReplyTo: m.ReplyTo, Payload: m.Payload, CreatedAt: m.CreatedAt,
+			NoWake: m.NoWake,
 		})
 		if err != nil {
 			return res, fmt.Errorf("marshal mail message %s during compaction: %w", m.ID, err)

@@ -39,6 +39,10 @@ type SendMailRequest struct {
 	Payload json.RawMessage `json:"payload,omitempty"`
 	// From is ignored — see the file comment. The daemon stamps it.
 	From string `json:"from,omitempty"`
+	// NoWake leaves the message out of wake-on-mail: the mail pump never
+	// nudges its recipient on its account (#8235). Unset, a direct message of
+	// a waking type wakes an idle recipient (mail_pump.go).
+	NoWake bool `json:"no_wake,omitempty"`
 }
 
 type SendMailResponse struct {

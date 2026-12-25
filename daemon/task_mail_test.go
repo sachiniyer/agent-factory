@@ -420,14 +420,16 @@ func TestMailPump_OneNudgePerBatchAndRestartDoesNotRenudge(t *testing.T) {
 	assert.Equal(t, "You have 3 new af messages. Run: af mail check", p.sends[1].Prompt)
 }
 
-func TestMailPump_OrdinaryMailNeverWakes(t *testing.T) {
+// Status mail never wakes; the other agent mail rules are in
+// mail_wake_test.go.
+func TestMailPump_StatusMailNeverWakes(t *testing.T) {
 	f := newMailFixture(t)
 	p := stubPump(t, f)
 	f.me.SetStatusForTest(session.Ready)
-	f.send(t, SendMailRequest{SessionID: f.peer.ID, To: "me", Subject: "hi", Body: "agent mail"})
+	f.send(t, SendMailRequest{SessionID: f.peer.ID, To: "me", Type: "status", Subject: "hi", Body: "agent mail"})
 
 	f.mgr.pumpTaskMail()
-	assert.Empty(t, p.sends, "agent-to-agent mail behaves exactly as before")
+	assert.Empty(t, p.sends, "status mail waits for the recipient's check")
 	assert.Nil(t, f.me.Attention())
 }
 
@@ -743,8 +745,9 @@ func TestStartMailPump_OnlyWhenOwedAndJoinedByShutdown(t *testing.T) {
 	p := stubPump(t, f)
 	f.me.SetStatusForTest(session.Ready)
 
-	// Agent mail only: nothing is owed, so no pass starts at all.
-	f.send(t, SendMailRequest{SessionID: f.peer.ID, To: "me", Body: "agent mail"})
+	// Agent mail that may not wake (--no-wake): nothing is owed, so no pass
+	// starts at all.
+	f.send(t, SendMailRequest{SessionID: f.peer.ID, To: "me", Body: "agent mail", NoWake: true})
 	require.False(t, f.mgr.taskMailPumpOwed())
 	f.mgr.startMailPump()
 	assert.False(t, f.mgr.mailPumpBusy.Load(), "no task mail, no pump goroutine")

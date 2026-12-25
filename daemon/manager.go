@@ -372,6 +372,11 @@ type Manager struct {
 	// the nudge is held and since when — so the reason is logged once and
 	// named in the needs-you text (#8821). In-memory; guarded by m.mu.
 	mailPumpHeld map[string]*taskMailHold
+	// agentMailWake is, per recipient session key, wake-on-mail's timing
+	// state (#8235, mail_wake.go): the last agent-mail nudge, the last urgent
+	// bypass of the limit, and when a due nudge its composer held may next be
+	// tried. In-memory, so a restart allows one more; guarded by m.mu.
+	agentMailWake map[string]agentMailWakeState
 	// savePhase names the step the final save is in (manager_storage.go), for
 	// the line logged if the save is abandoned at its deadline (#6976).
 	savePhase atomic.Pointer[string]

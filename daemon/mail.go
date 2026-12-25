@@ -614,6 +614,7 @@ func (s *controlServer) sendMail(req SendMailRequest, resp *SendMailResponse) er
 		Body:       req.Body,
 		ReplyTo:    req.ReplyTo,
 		Payload:    req.Payload,
+		NoWake:     req.NoWake,
 	}, redisps)
 	if err != nil {
 		// A non-empty stored.ID means the message landed and was indexed —
