@@ -328,7 +328,11 @@ func (m *home) focusAdjacentPane(delta int) tea.Cmd {
 	}
 	m.focusRegion(layout.PaneRegion(m.visiblePanes[next].ID()))
 	if dismissedPreview {
-		// A focus move's dismissal gates only the idle tick: see panePreviewSuppression.tickOnly.
+		// suppressActivePanePreview above keyed a durable suppression on the
+		// outgoing owner, which the idle tick on the destination pane would not
+		// match; replace it with a tickOnly one for the same target (see
+		// panePreviewSuppression.tickOnly). The early returns above leave focus
+		// on the outgoing owner, where that suppression still holds.
 		m.suppressPanePreviewForSelection(m.focusedOpenPane(), true)
 	}
 	return refresh

@@ -122,7 +122,12 @@ func (m *home) cycleFocus(back bool) tea.Cmd {
 	}
 	m.relayout()
 	if dismissedPreview {
-		// A focus move's dismissal gates only the idle tick: see panePreviewSuppression.tickOnly.
+		// suppressActivePanePreview above keyed a durable suppression on the
+		// outgoing owner, which the idle tick on the destination pane would not
+		// match; replace it with a tickOnly one for the same target (see
+		// panePreviewSuppression.tickOnly). A Tab that lands on no pane (the
+		// tree, a section) leaves this a no-op and the outgoing-owner suppression
+		// in force.
 		m.suppressPanePreviewForSelection(m.focusedOpenPane(), true)
 	}
 	return refresh

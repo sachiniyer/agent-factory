@@ -306,7 +306,7 @@ const previewReachable = new Map<string, Promise<boolean>>();
  *  the exact frame this created — so nothing else on the page can forge a yes.
  *
  *  Fails CLOSED: any timeout, error, or unexpected sender leaves the pane on the
- *  same-origin mirror, which always works.
+ *  same-origin mirror, which needs no extra origin.
  *
  *  `fresh` is the user-initiated ↻ / Retry path (threaded from `load(true)` the same
  *  way it nulls `previewSrcOnce`): it bypasses the cache and re-probes this port. See
