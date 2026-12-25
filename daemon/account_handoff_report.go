@@ -39,7 +39,7 @@ const reportPendingCap = 512
 
 // reportSendOutcome tells the worker what one send attempt did:
 // delivered/dropped/unconfirmed retire the rows; held keeps them for the
-// next flush — a held delivery waits rather than retrying (#6818 review).
+// next flush — a held delivery waits rather than retrying (#6818).
 // Held is reserved for attempts that provably put no digest in front of the
 // recipient: a guard veto before the send, or a not-delivered verdict after
 // it (#7309). Unconfirmed is the ambiguous send — submitted, arrival unknown
@@ -72,7 +72,7 @@ type queuedReport struct {
 
 // reportHeldWarnAfter bounds how long a held backlog may stay silent:
 // past it the worker warns once — in the log and durably, so af quota's
-// mover line can say the reports are not arriving (#6818 final review).
+// mover line can say the reports are not arriving (#6818).
 var reportHeldWarnAfter = 10 * time.Minute
 
 // reportHeldBackoffMax caps the doubling retry schedule for a held
@@ -90,7 +90,7 @@ func startHandoffReportLoop(manager *Manager, stopCh <-chan struct{}, wg *sync.W
 		defer wg.Done()
 		// A restart abandons every in-memory backlog and warned latch, so a
 		// reports_held record left by the previous process is always stale
-		// (#6818 review): reconcile it at worker start. A held episode that
+		// (#6818): reconcile it at worker start. A held episode that
 		// re-forms warns and records again — the marker only ever means the
 		// CURRENT process holds a warned backlog.
 		if store, err := handoff.DefaultRailsStore(); err == nil {
@@ -193,7 +193,7 @@ func (m *Manager) queueReportJob(pending map[string]*reportPending, job handoffR
 // noteReportHeld records one held delivery: the episode's first held time,
 // a doubling backoff (flush interval → cap), and — past the warn threshold
 // — a once-per-episode warning in the log plus the durable record af
-// quota's mover line reads (#6818 final review).
+// quota's mover line reads (#6818).
 func (m *Manager) noteReportHeld(key string, entry *reportPending) {
 	now := nowFunc()
 	if entry.heldSince.IsZero() {
@@ -223,7 +223,7 @@ func (m *Manager) noteReportHeld(key string, entry *reportPending) {
 
 // clearReportsHeldIf retires the durable held record when this entry's
 // backlog drains or dies — but only when no OTHER recipient's held
-// episode still stands recorded (#6818 final review).
+// episode still stands recorded (#6818).
 func (m *Manager) clearReportsHeldIf(pending map[string]*reportPending, entry *reportPending) {
 	if !entry.warned {
 		return
@@ -270,10 +270,10 @@ func (m *Manager) queueReportRow(pending map[string]*reportPending, job handoffR
 // liveReportRows filters a digest backlog down to rows whose emitting
 // session still wants their spec: the emitter must resolve to a config
 // still in shadow mode whose report_to is the spec the row was emitted
-// under (#6818 review — pending rows die when mode or report_to changes).
+// under (#6818: pending rows die when mode or report_to changes).
 // A row whose emitter is gone drops with it. A mover-level row has no
 // emitting session: it stays while any session's project still reports to
-// its spec (#6818 review).
+// its spec (#6818).
 func (m *Manager) liveReportRows(entry *reportPending) []queuedReport {
 	m.mu.Lock()
 	roots := make(map[string]string, len(entry.rows))
@@ -288,7 +288,7 @@ func (m *Manager) liveReportRows(entry *reportPending) []queuedReport {
 		allRoots = append(allRoots, root)
 	}
 	m.mu.Unlock()
-	// Resolve once per project root per flush (#6818 round-2 review): a
+	// Resolve once per project root per flush (#6818): a
 	// backlog holds many rows from few emitters, and resolution walks the
 	// project's config file — per-row resolution is a disk read per line.
 	resolved := map[string]*config.ResolvedConfig{}
@@ -340,7 +340,7 @@ func (m *Manager) enqueueHandoffReport(spec, key string, rows []handoff.EventRow
 
 // deliverHandoffReport sends one fixed-template prompt to the resolved
 // recipient session through the SAME guarded path any automated delivery
-// takes (#6818 review): the spec is resolved fresh on EVERY attempt so a
+// takes (#6818): the spec is resolved fresh on EVERY attempt so a
 // backlog can never ride a stale resolution to a different session; the
 // attach lease defers while a TUI is typing in the pane, and
 // sendPromptGuarded carries the operation lock, teardown and pending-swap
@@ -353,7 +353,7 @@ func (m *Manager) enqueueHandoffReport(spec, key string, rows []handoff.EventRow
 // holds; an ambiguous one reports reportUnconfirmed and is never resent.
 func (m *Manager) deliverHandoffReport(key string, queued []queuedReport) (reportSendOutcome, []queuedReport) {
 	// A row's spec must still resolve uniquely to THIS recipient at send time
-	// (#6818 review): a same-titled session created while the digest sat held
+	// (#6818): a same-titled session created while the digest sat held
 	// makes a spec ambiguous, and only that spec's rows retire here rather
 	// than ride a stale resolution. The walk feeds persisted title claims too,
 	// so a failed restore also vetoes.
@@ -396,7 +396,7 @@ func (m *Manager) deliverHandoffReport(key string, queued []queuedReport) (repor
 	}
 	// The attach/composer revalidation runs INSIDE sendPromptGuarded's
 	// guard — i.e. under the recipient's operation lock, immediately
-	// before the liveness gate and the submit (#6818 round-3 review): a
+	// before the liveness gate and the submit (#6818): a
 	// user who attaches and starts typing while the request waits on
 	// that lock cannot be pasted over. The cheap pre-checks still run
 	// first so a recipient that never frees up returns held without
@@ -451,8 +451,8 @@ func (m *Manager) deliverHandoffReport(key string, queued []queuedReport) (repor
 		// know: the digest was submitted and may already have landed.
 		// session/tmux/submit.go reports sent-unverified rather than
 		// not-delivered precisely so no caller redelivers, so this must not
-		// reach the held path — its flush would submit a second copy (#7318
-		// review). sendPromptGuarded has already spent the one re-verification
+		// reach the held path — its flush would submit a second copy (#7318).
+		// sendPromptGuarded has already spent the one re-verification
 		// that cannot resubmit (promoteUnverifiedSend), so what is left is to
 		// retire the rows and say so, once, for the user to check.
 		m.warn().Printf("account-handoff report to %q (recipient %s): delivery status %s — the digest was submitted but its arrival could not be confirmed; not resending it, check that session for the digest",
@@ -466,7 +466,7 @@ func (m *Manager) deliverHandoffReport(key string, queued []queuedReport) (repor
 var errReportHeld = errors.New("account-handoff report held")
 
 // reportComposerProvableEmpty reads the recipient's composer through a
-// NON-consuming preview (#6818 round-3 review): SnapshotAgent would
+// NON-consuming preview (#6818): SnapshotAgent would
 // swallow the status poll's change notification, so the poll's churn
 // accounting and first-update detection must not ride on this read. A
 // capture failure, a missing agent tab, or a non-empty OR unprovable

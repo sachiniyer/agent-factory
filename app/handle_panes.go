@@ -328,14 +328,7 @@ func (m *home) focusAdjacentPane(delta int) tea.Cmd {
 	}
 	m.focusRegion(layout.PaneRegion(m.visiblePanes[next].ID()))
 	if dismissedPreview {
-		// Re-key the dismissal suppression on the destination pane's binding;
-		// see cycleFocus for why. The early returns above leave focus on the
-		// outgoing owner (cancelPanePreview(true) re-homes it there), so the
-		// outgoing-owner suppression still holds on those paths — only a real
-		// pane→pane move needs re-keying, otherwise the next idle tick would
-		// re-create the just-dismissed preview on the pane the user moved to.
-		// tickOnly gates only the background tick so re-selecting the same
-		// target still creates a fresh preview (see cycleFocus).
+		// A focus move's dismissal gates only the idle tick: see panePreviewSuppression.tickOnly.
 		m.suppressPanePreviewForSelection(m.focusedOpenPane(), true)
 	}
 	return refresh

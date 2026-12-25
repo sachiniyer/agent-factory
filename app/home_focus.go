@@ -122,20 +122,7 @@ func (m *home) cycleFocus(back bool) tea.Cmd {
 	}
 	m.relayout()
 	if dismissedPreview {
-		// The dismissal above keyed suppression on the OUTGOING owner's
-		// binding (txn.original). syncFocus just stamped the destination as
-		// lastFocusedPaneID, so the next idle preview tick uses it as the
-		// preview owner and the original-identity check would fail —
-		// re-creating the just-dismissed preview on the pane the user Tabbed
-		// to. Re-key on the destination pane's binding for the same target,
-		// the same shape hidePane uses
-		// (suppressPanePreviewForSelection(focusedAfter)). A tickOnly
-		// suppression gates only the background preview tick: a user-driven
-		// re-selection of the same target must still create a fresh preview
-		// (the browsing behavior), which a hidePane-style durable suppression
-		// would wrongly block. A Tab that lands on the tree or a section
-		// leaves focusedOpenPane nil, so this is a no-op there and the
-		// outgoing-owner suppression still holds.
+		// A focus move's dismissal gates only the idle tick: see panePreviewSuppression.tickOnly.
 		m.suppressPanePreviewForSelection(m.focusedOpenPane(), true)
 	}
 	return refresh

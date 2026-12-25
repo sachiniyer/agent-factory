@@ -8,7 +8,7 @@ import (
 	xansi "github.com/charmbracelet/x/ansi"
 )
 
-// The composer reading with the cursor (#8685 item 2).
+// The composer reading with the cursor (#8685).
 //
 // ComposerDraftPresent judges a composer from its text alone, and text alone
 // cannot tell Claude's ghost text from typing where Claude draws that text
