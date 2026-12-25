@@ -316,6 +316,13 @@ func LoadRepoInstancesWithReader(repoID string, readFile func(string) ([]byte, e
 	if len(bytes.TrimSpace(data)) == 0 {
 		return json.RawMessage("[]"), nil
 	}
+	// Bytes proved to be a well-formed current-version document skip the
+	// migration plan's full decode and re-marshal, the same #5169 fast path
+	// the daemon's loader and the row writer take (#8861). Anything else
+	// still meets the whole migration machinery.
+	if ProveJSONSchemaVersion(data, InstancesSchemaVersion) {
+		return instancesArrayInCurrentEnvelope(data)
+	}
 	return extractInstancesArray(data, path)
 }
 

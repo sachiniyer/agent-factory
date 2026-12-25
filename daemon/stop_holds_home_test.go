@@ -290,6 +290,8 @@ func TestRunDaemonFinalSaveEndsAtItsDeadline(t *testing.T) {
 	require.Contains(t, warn.String(), "the final save did not finish by")
 	require.Contains(t, warn.String(), "abandoning it while writing project /stalled",
 		"the abandon line names the step the save was in (#6976)")
+	require.Contains(t, warn.String(), "in that step, after",
+		"the abandon line says how long the save spent in that step and before it (#8861)")
 	require.Contains(t, warn.String(), "the save began")
 }
 

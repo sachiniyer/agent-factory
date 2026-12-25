@@ -275,20 +275,26 @@ func checkpointAfterDrain(m *Manager, joined bool) {
 	began := time.Since(m.lifecycle.stopClock().began())
 	if !joinWithin(max(time.Until(saveDeadline(m)), drainStepFloor), func() { err = save(m) }) {
 		m.lifecycle.stopClock().abandon("the final save")
-		phase := m.savePhaseNow()
-		if phase == "" {
-			phase = "an unnamed step"
-		}
 		log.WarningLog.Printf("shutdown: the final save did not finish by %s after the stop began; abandoning it while %s "+
 			"(the save began %s after the stop began), so the teardown still starts on time. "+
 			"Each repo's instances.json is its old or its new version, never torn (#7439)",
-			saveBy().Round(time.Millisecond), phase, began.Round(time.Millisecond))
+			saveBy().Round(time.Millisecond), m.savePhaseNow().describe(), began.Round(time.Millisecond))
 		return
+	}
+	// A save that finished but ran long says where its time went, so the next
+	// stops show whether it is nearing its deadline again (#8861).
+	if timing := m.savePhaseNow(); timing.step != "" && timing.inStep+timing.before > slowFinalSave {
+		log.InfoLog.Printf("shutdown: the final save took %s; its last step was %s",
+			(timing.inStep + timing.before).Round(time.Millisecond), timing.describe())
 	}
 	if err != nil {
 		log.ErrorLog.Printf("failed to save instances when terminating daemon: %v", err)
 	}
 }
+
+// slowFinalSave is how long a final save that finished may take before the
+// stop logs where its time went (#8861).
+const slowFinalSave = time.Second
 
 // finalSave is the daemon's terminal checkpoint. A seam so a test can hold it.
 var finalSave = func(m *Manager) error { return m.SaveInstancesForShutdown() }
