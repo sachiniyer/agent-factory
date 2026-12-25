@@ -208,7 +208,14 @@ func (s *localAgentServer) Provision(firstTimeSetup bool) error {
 	return s.inst.currentBackend().Provision(s.inst, firstTimeSetup)
 }
 
+// Launch holds agentOpMu (#8851): it starts a tmux session under this
+// session's name, so it must never run beside a relaunch's stop, whose
+// leftover sweep relies on no same-name replacement appearing mid-call. Only
+// the sandbox agent-server calls it; a host-local session launches through
+// its backend.
 func (s *localAgentServer) Launch(firstTimeSetup bool) error {
+	s.agentOpMu.Lock()
+	defer s.agentOpMu.Unlock()
 	return s.inst.currentBackend().Launch(s.inst, firstTimeSetup)
 }
 

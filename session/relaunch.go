@@ -339,9 +339,27 @@ func (i *Instance) relaunchLocalAgentReporting() (*RelaunchConversationReport, e
 // the abandoned conversation (#8581). Anything recorded before it is there
 // when the plan is made, which then resumes it. A refused stop retires
 // nothing: the agent it could not stop keeps its capture and its state.
-func stopThenRespawn(title string, ts paneStopper, wasAlive bool, retire func(), respawn func() error) error {
-	if err := confirmAgentStopped(title, ts, wasAlive); err != nil {
-		return err
+//
+// An agent that was already gone is stopped with
+// CloseAndWaitForPaneExitClearingOwnLeftovers (#8851): a relaunch owns this
+// session's lifecycle for the whole call. Its only route is the sandbox
+// agent-server's localAgentServer.relaunchReporting, which holds agentOpMu
+// across the stop and the respawn, and every other operation there that can
+// start a tmux session under this name — a swap, a handoff, an account swap, a
+// move's stop, and both arms of Launch — takes the same lock, so no same-name
+// replacement can appear mid-sweep. That close also clears what the vanished
+// agent left behind with exactly its own launch generation, such as a
+// background script it started detached that still loops on sleep, instead of
+// refusing on every attempt. A process with any other generation is still
+// refused and not signalled, and an agent that was running is stopped by the
+// strict close exactly as before.
+func stopThenRespawn(title string, ts relaunchStopper, wasAlive bool, retire func(), respawn func() error) error {
+	closeFn := ts.CloseAndWaitForPaneExitReportingBlindness
+	if !wasAlive {
+		closeFn = ts.CloseAndWaitForPaneExitClearingOwnLeftovers
+	}
+	if err := confirmStopped(title, closeFn, wasAlive); err != nil {
+		return fmt.Errorf("%s %w", relaunchRefusalAdvice(title), err)
 	}
 	retire()
 	return respawn()
@@ -420,6 +438,13 @@ type paneStopper interface {
 	CloseAndWaitForPaneExitReportingBlindness() (tmux.PaneState, bool, error)
 }
 
+// relaunchStopper is paneStopper plus the close only a relaunch may use: see
+// stopThenRespawn.
+type relaunchStopper interface {
+	paneStopper
+	CloseAndWaitForPaneExitClearingOwnLeftovers() (tmux.PaneState, bool, error)
+}
+
 // confirmAgentStopped stops the agent's session and returns nil only when it
 // has positive evidence that nothing from it is still running. wasAlive says
 // whether the session was running before the stop.
@@ -431,7 +456,13 @@ type paneStopper interface {
 //     proceeds — but the same shape for an agent that was just running means a
 //     detached child may still be writing, and refuses.
 func confirmAgentStopped(title string, ts paneStopper, wasAlive bool) error {
-	state, blind, closeErr := ts.CloseAndWaitForPaneExitReportingBlindness()
+	return confirmStopped(title, ts.CloseAndWaitForPaneExitReportingBlindness, wasAlive)
+}
+
+// confirmStopped is confirmAgentStopped with the close injected, so a relaunch
+// can pass its own (stopThenRespawn) and every verdict below stays shared.
+func confirmStopped(title string, closeFn func() (tmux.PaneState, bool, error), wasAlive bool) error {
+	state, blind, closeErr := closeFn()
 	if state == tmux.PaneStateUnknown {
 		return fmt.Errorf("relaunch: cannot confirm %q's agent stopped (%v); not starting a replacement, because two agents writing the workspace at once would corrupt the work in it", title, closeErr)
 	}
@@ -442,4 +473,17 @@ func confirmAgentStopped(title string, ts paneStopper, wasAlive bool) error {
 		return fmt.Errorf("relaunch: failed to stop the agent for %q: %w", title, closeErr)
 	}
 	return nil
+}
+
+// relaunchRefusalAdvice is how a refused relaunch begins (#8851): what the user
+// can do, before the evidence. The daemon's automatic restore gives up after
+// lostRestoreMaxAttempts (about five minutes), after which only a restore
+// brings the session back. A shell tab opens on a Lost sandbox session only
+// while af still holds its connection and agent tab — not after a daemon
+// restart — hence the "if it still opens one". The refusal reaches the web and
+// phone clients as the session's restore failure, where tmux names and /proc
+// paths are no use; the evidence that follows is for an operator.
+func relaunchRefusalAdvice(title string) string {
+	return fmt.Sprintf("%q was not restarted: af retries for a few minutes; if it still fails, stop the leftover processes named after this from a shell tab in this session, if it still opens one, then restore the session. "+
+		"Killing the session clears them too, but any work in its sandbox that was not pushed is lost.", title)
 }

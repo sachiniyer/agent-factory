@@ -2555,6 +2555,24 @@ the re-clone) — and refuses to replace if that push fails. Unreachability alon
 is not death — it does not mark a sandbox Lost, and restore refuses to replace a
 sandbox it cannot reach.
 
+When the agent had already exited, the relaunch first stops what it left running
+in the sandbox (#8851). This includes background commands it started detached, such
+as a script looping on `sleep`, a dev server, a file watcher, a `nohup` job, or a
+tmux server the agent started itself, along with that server's panes. It stops a
+process only when the process carries this session's own markers and exactly the
+launch generation of the agent that exited. Each relaunch writes one log line that
+names what it stopped, by pid and command name only. A process from another launch,
+another af home, or a pane of a tmux server that does not carry those markers is
+left alone, and the relaunch refuses rather than start a second agent beside it.
+The refusal says what to do. af retries for a few minutes (six attempts) and
+then stops. If it still fails, stop the processes the refusal names from a shell
+tab in the session, then restore the session. A shell tab opens only while af
+still has the session's connection and agent tab, so not after a daemon restart.
+Killing the session also clears them, but any work in its sandbox that was not
+pushed is lost. If the sandbox's agent-server restarted after the agent exited,
+it no longer knows that generation, so the relaunch refuses in the same way. An agent that is still
+running is stopped as before.
+
 ### Host requirements, credentials and restarts
 
 What the sandbox host needs, and what af does to it:

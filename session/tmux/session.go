@@ -447,6 +447,13 @@ type TmuxSession struct {
 	// A session whose root was never resolved carries none — and the sweep
 	// refuses on any marked candidate rather than signalling on env markers.
 	paneRootEvidence atomic.Pointer[proctree.Process]
+	// launchGeneration is the AF_SESSION_GEN the live session of this name
+	// answered with at its last pane resolution — the generation af stamped at
+	// launch and never rewrites. Memory-only (#8851 decision 4): it names this
+	// session's own leftovers for CloseAndWaitForPaneExitClearingOwnLeftovers,
+	// and a process that restarted after the session vanished has none, so
+	// that relaunch keeps refusing.
+	launchGeneration atomic.Pointer[string]
 	// serverEvidence is the tmux-server identity stamped beside the pane
 	// root — socket, server (pid, StartID), session id, pid namespace —
 	// recorded at every pane resolution and seeded from the persisted

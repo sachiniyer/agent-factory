@@ -545,8 +545,18 @@ func (i *Instance) LaunchAdopted(conv *AgentConversationData) error {
 	if !ok {
 		return fmt.Errorf("adopted launch: session %q has no local runtime", i.Title)
 	}
-	return i.launchAdoptedWith(conv, func() error { return b.Respawn(i) })
+	// The same agentOpMu as Launch and a relaunch (#8851): the adopted launch
+	// respawns under this session's name too.
+	if s, ok := i.AgentServer().(*localAgentServer); ok {
+		s.agentOpMu.Lock()
+		defer s.agentOpMu.Unlock()
+	}
+	return i.launchAdoptedWith(conv, func() error { return adoptedRespawn(b, i) })
 }
+
+// adoptedRespawn is LaunchAdopted's respawn, a seam so a test can show the
+// launch holds agentOpMu without a real tmux respawn.
+var adoptedRespawn = (*LocalBackend).Respawn
 
 // launchAdoptedWith is LaunchAdopted with the respawn injected. The agent-server
 // built this instance fresh, so nothing has marked it started: a respawn does not

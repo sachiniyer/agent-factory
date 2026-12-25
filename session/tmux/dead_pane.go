@@ -367,6 +367,7 @@ func (t *TmuxSession) readPaneRow(budget time.Duration) (paneRow, error) {
 		return readSocketPIDWithin(t, time.Until(deadline))
 	})
 	t.noteServerIdentity(row.server, time.Until(deadline))
+	t.noteLaunchGeneration(row.generation)
 	return row, nil
 }
 
