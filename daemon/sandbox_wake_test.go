@@ -9,7 +9,10 @@ package daemon
 // mail never resumes one.
 
 import (
+	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 
@@ -215,4 +218,47 @@ func TestSandboxWake_AStalledSendCostsThePassOneBudget(t *testing.T) {
 	f.mgr.pumpTaskMail()
 	assert.Equal(t, 1, sends["me"], "backed off: no send")
 	assert.Less(t, time.Since(start), mailPumpSendBudget, "and no wait")
+}
+
+// The pump's real send carries its budget to the sandbox: mailPumpSend,
+// unstubbed, against a real remote agent-server whose send-prompt stalls,
+// returns within the budget. It fails if mailPumpSend stops passing
+// mailPumpSendContext on, or if the session's send stops handing that context
+// to the remote call (see TestInstanceSendPromptWithEvidenceCtx_CarriesTheSendBudget):
+// either would wait out the stall instead.
+func TestSandboxWake_ThePumpsRealSendCarriesItsBudget(t *testing.T) {
+	const stallFor = 12 * time.Second
+	orig := mailPumpSendBudget
+	mailPumpSendBudget = 300 * time.Millisecond
+	t.Cleanup(func() { mailPumpSendBudget = orig })
+	reached := make(chan struct{}, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/agent/send-prompt" {
+			http.NotFound(w, r)
+			return
+		}
+		select {
+		case reached <- struct{}{}:
+		default:
+		}
+		select {
+		case <-time.After(stallFor):
+		case <-r.Context().Done():
+		}
+	}))
+	t.Cleanup(srv.Close)
+	manager, repoID, repoPath := newStatusTestManager(t)
+	inst, _ := registerStartedRemote(t, manager, repoID, repoPath, "stalled-sandbox", srv.URL, session.Ready)
+
+	start := time.Now()
+	status, err := mailPumpSend(manager, SendPromptRequest{
+		ID: inst.ID, Title: inst.Title, RepoID: repoID,
+		Prompt: taskMailNudgeLine(1), TaskOrigin: true,
+	}, func(*session.Instance, string) error { return nil })
+	elapsed := time.Since(start)
+	require.Len(t, reached, 1, "the send reached the sandbox")
+	require.Error(t, err)
+	assert.False(t, isNotAttemptedErr(err) || errors.Is(err, errNotAttempted), "cut short, the send may have landed: %v", err)
+	assert.Equal(t, session.PromptCouldNotConfirm, status)
+	assert.Less(t, elapsed, 5*time.Second, "the budget reached the remote send")
 }

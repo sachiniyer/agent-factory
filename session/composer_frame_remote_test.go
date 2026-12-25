@@ -165,3 +165,36 @@ func TestInstanceBackOffComposerReads(t *testing.T) {
 	assert.Zero(t, calls.Load())
 	(&Instance{}).BackOffComposerReads() // a local session: a no-op
 }
+
+// SendPromptWithEvidenceCtx hands its context's send budget to the remote
+// send: through an Instance whose agent-server is a real remote client, a
+// stalled send-prompt returns within the budget. The handler answers after
+// stallFor, so a link that drops the budget fails the bound in seconds
+// instead of hanging for agentSendPromptCallTimeout.
+func TestInstanceSendPromptWithEvidenceCtx_CarriesTheSendBudget(t *testing.T) {
+	const stallFor = 12 * time.Second
+	reached := make(chan struct{}, 1)
+	w := newTabWireServer(t)
+	w.mux.HandleFunc("/v1/agent/send-prompt", func(rw http.ResponseWriter, r *http.Request) {
+		reached <- struct{}{}
+		select {
+		case <-time.After(stallFor):
+		case <-r.Context().Done():
+		}
+	})
+	srv := httptest.NewServer(w.mux)
+	defer srv.Close()
+	inst, err := NewInstance(InstanceOptions{Title: "sb", Path: t.TempDir(), Program: "claude",
+		RemoteAgentServer: &AgentServerEndpoint{URL: srv.URL, Token: w.token}})
+	require.NoError(t, err)
+	require.IsType(t, &remoteAgentServer{}, inst.AgentServer())
+
+	ctx := WithSendPromptBudget(context.Background(), 300*time.Millisecond)
+	start := time.Now()
+	status, err := inst.SendPromptWithEvidenceCtx(ctx, "You have 1 new af message. Run: af mail check", time.Now)
+	elapsed := time.Since(start)
+	require.Error(t, err)
+	assert.Equal(t, PromptCouldNotConfirm, status)
+	assert.Len(t, reached, 1, "the send reached the sandbox")
+	assert.Less(t, elapsed, 5*time.Second, "the budget reached the remote send")
+}
