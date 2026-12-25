@@ -294,7 +294,7 @@ func TestSandboxErrorsAreTypedOrFixed(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			raw, err := json.Marshal(map[string]any{"data": nil, "error": map[string]any{"message": tc.message, "code": tc.code, "stored_id": "ab12cd34"}})
 			require.NoError(t, err)
-			out := sanitizeSandboxBody("/v1/x", tc.status, raw)
+			out := sanitizeSandboxBody("/v1/x", tc.status, raw, nil)
 			var env struct {
 				Error struct {
 					Message  string `json:"message"`
@@ -309,6 +309,40 @@ func TestSandboxErrorsAreTypedOrFixed(t *testing.T) {
 			assert.Equal(t, "ab12cd34", env.Error.StoredID, "and so does the stored id")
 		})
 	}
+}
+
+// The echo is a context value, not a text shape: a message that reads exactly
+// like an echoed refusal stays generic unless the handler recorded it, and a
+// recorded echo replaces only the very error it was recorded for (#8862).
+func TestSandboxErrorEchoIsTypedNotTextual(t *testing.T) {
+	recorded := `unknown mail recipient "ghost" — Sessions in this project: secret-title`
+	reply := sandboxUnknownRecipientMessage("ghost")
+	echo := &sandboxEcho{}
+	noteSandboxEcho(context.WithValue(context.Background(), sandboxEchoKey{}, echo), errors.New(recorded), reply)
+	for name, tc := range map[string]struct {
+		message string
+		echo    *sandboxEcho
+		want    string
+	}{
+		"the recorded error is echoed":  {recorded, echo, reply},
+		"a lookalike without a record":  {reply, nil, sandboxGenericRequestMsg},
+		"another error on that request": {"open /srv/x: permission denied", echo, sandboxGenericRequestMsg},
+	} {
+		t.Run(name, func(t *testing.T) {
+			raw, err := json.Marshal(map[string]any{"data": nil, "error": map[string]any{"message": tc.message, "code": "mail_refusal"}})
+			require.NoError(t, err)
+			var env struct {
+				Error struct {
+					Message string `json:"message"`
+				} `json:"error"`
+			}
+			require.NoError(t, json.Unmarshal(sanitizeSandboxBody("/v1/SendMail", 404, raw, tc.echo), &env))
+			assert.Equal(t, tc.want, env.Error.Message)
+			assert.NotContains(t, env.Error.Message, "secret-title")
+		})
+	}
+	// Outside the scrub, recording is a no-op.
+	noteSandboxEcho(context.Background(), errors.New(recorded), reply)
 }
 
 // scrubWatch records every time the backstop scrub changes a daemon-class string
@@ -1108,7 +1142,7 @@ func TestSandboxBodyWithATrailingBackslashPathStaysValidJSON(t *testing.T) {
 	hostlayout.Default.Note(`/srv/backslash-test-project\`)
 	raw, err := json.Marshal(map[string]any{"data": map[string]any{"last_run_status": `errored: /srv/backslash-test-project\`}, "error": nil})
 	require.NoError(t, err)
-	out := sanitizeSandboxBody("/v1/x", http.StatusOK, raw)
+	out := sanitizeSandboxBody("/v1/x", http.StatusOK, raw, nil)
 	require.True(t, json.Valid(out), "%s", out)
 	assert.NotContains(t, string(out), "backslash-test-project")
 	assert.Contains(t, string(out), hostlayout.Withheld)

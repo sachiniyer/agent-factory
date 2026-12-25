@@ -29,6 +29,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/sachiniyer/agent-factory/apiproto"
 	"github.com/sachiniyer/agent-factory/config"
@@ -405,14 +406,60 @@ func (s *controlServer) repoSessionTitles(repoID string) []string {
 	return titles
 }
 
+// mailOneRecipientHint is the unknown-recipient refusal's hint for a name with
+// a comma: `to` is one address, so a list reads as one title nothing answers to.
+const mailOneRecipientHint = "af mail takes one recipient per send. "
+
+// mailUnknownRecipientError is the unknown-recipient refusal, typed so a
+// sandbox caller can be told the name it sent (sandboxUnknownRecipientMessage)
+// while the roster in the local text stays withheld.
+type mailUnknownRecipientError struct {
+	*mailError
+	addr string
+}
+
+func (e *mailUnknownRecipientError) Unwrap() error { return e.mailError }
+
 func mailUnknownRecipient(addr string, titles []string) error {
 	known := "(none)"
 	if len(titles) > 0 {
 		known = strings.Join(titles, ", ")
 	}
-	return &mailError{http.StatusNotFound, fmt.Sprintf(
-		"%s %q — no session in this project answers to it. Sessions in this project: %s. Run `af sessions list` to see the fleet.",
-		MailUnknownRecipientLead, addr, known)}
+	hint := ""
+	if strings.Contains(addr, ",") {
+		hint = mailOneRecipientHint
+	}
+	return &mailUnknownRecipientError{&mailError{http.StatusNotFound, fmt.Sprintf(
+		"%s %q — no session in this project answers to it. %sSessions in this project: %s. Run `af sessions list` to see the fleet.",
+		MailUnknownRecipientLead, addr, hint, known)}, addr}
+}
+
+// maxEchoedRecipientBytes bounds the name a sandbox refusal echoes back.
+const maxEchoedRecipientBytes = 256
+
+// sandboxUnknownRecipientMessage is what a sandbox caller is told for an
+// unknown recipient (#8862): the lead, the name it sent itself (quoted,
+// bounded) and constant text. Nothing in it depends on the host or on the
+// project's sessions, so it needs no scrub.
+func sandboxUnknownRecipientMessage(addr string) string {
+	if len(addr) > maxEchoedRecipientBytes {
+		cut := maxEchoedRecipientBytes
+		for cut > 0 && !utf8.RuneStart(addr[cut]) {
+			cut--
+		}
+		addr = addr[:cut] + "…"
+	}
+	return fmt.Sprintf("%s %q — no session in this project answers to it; af mail takes one recipient per send, so check the session title",
+		MailUnknownRecipientLead, addr)
+}
+
+// noteSandboxUnknownRecipient lets the sandbox scrub echo the rejected name
+// when err is the unknown-recipient refusal. Only the typed error qualifies.
+func noteSandboxUnknownRecipient(ctx context.Context, err error) {
+	var unknown *mailUnknownRecipientError
+	if errors.As(err, &unknown) {
+		noteSandboxEcho(ctx, err, sandboxUnknownRecipientMessage(unknown.addr))
+	}
 }
 
 // expandMailAddress resolves the `to` address to concrete recipients. Groups
@@ -555,7 +602,9 @@ func (s *controlServer) sendMailScoped(ctx context.Context, req SendMailRequest,
 		}
 		req.SessionID, req.RepoID, req.RepoPath = owner, "", ""
 	}
-	return s.sendMail(req, resp)
+	err := s.sendMail(req, resp)
+	noteSandboxUnknownRecipient(ctx, err)
+	return err
 }
 
 func (s *controlServer) sendMail(req SendMailRequest, resp *SendMailResponse) error {
