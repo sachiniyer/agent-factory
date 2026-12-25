@@ -157,7 +157,9 @@ func (s *controlServer) askQuestionScoped(ctx context.Context, req AskQuestionRe
 		}
 		req.SessionID, req.RepoID, req.RepoPath = owner, "", ""
 	}
-	return s.askQuestion(req, resp)
+	err := s.askQuestion(req, resp)
+	noteSandboxUnknownRecipient(ctx, err)
+	return err
 }
 
 func (s *controlServer) askQuestion(req AskQuestionRequest, resp *AskQuestionResponse) error {

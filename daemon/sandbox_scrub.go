@@ -2,11 +2,13 @@ package daemon
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"net/http"
 	"os"
 	"reflect"
 	"strconv"
+	"sync"
 
 	"github.com/sachiniyer/agent-factory/apiproto"
 	"github.com/sachiniyer/agent-factory/config"
@@ -59,7 +61,11 @@ func noteStaticHostLayout() {
 //     fixed one chosen by status, and the real error goes to the daemon log. Error
 //     text is where reflection lives (validation, decode and lookup errors echo
 //     what they were given), and it is where daemon paths leak, so it is closed
-//     entirely rather than scrubbed.
+//     entirely rather than scrubbed. The one exception is a sandboxEcho: a
+//     handler that knows a refusal's sandbox text holds only the caller's own
+//     input and constant words may record it (the unknown mail recipient,
+//     #8862). That text is not scrubbed either, so it is the same answer
+//     whatever the host layout holds.
 //   - SUCCESS bodies are walked by the route's response type. Each string field
 //     is CLASSIFIED (sandbox_classify.go): daemon-originated strings are scrubbed,
 //     caller-originated ones (a title, a prompt, a tab name) come back verbatim.
@@ -87,8 +93,9 @@ func ScrubbedSandboxResponses(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		noteStaticHostLayout()
 		rec := &bufferedResponse{header: http.Header{}, status: http.StatusOK}
-		next.ServeHTTP(rec, r)
-		body := sanitizeSandboxBody(r.URL.Path, rec.status, rec.body.Bytes())
+		echo := &sandboxEcho{}
+		next.ServeHTTP(rec, r.WithContext(context.WithValue(r.Context(), sandboxEchoKey{}, echo)))
+		body := sanitizeSandboxBody(r.URL.Path, rec.status, rec.body.Bytes(), echo)
 		for k, v := range rec.header {
 			w.Header()[k] = v
 		}
@@ -99,7 +106,7 @@ func ScrubbedSandboxResponses(next http.Handler) http.Handler {
 }
 
 // sanitizeSandboxBody applies the boundary to one response body.
-func sanitizeSandboxBody(route string, status int, body []byte) []byte {
+func sanitizeSandboxBody(route string, status int, body []byte, echo *sandboxEcho) []byte {
 	dec := json.NewDecoder(bytes.NewReader(body))
 	dec.UseNumber()
 	var doc any
@@ -109,7 +116,7 @@ func sanitizeSandboxBody(route string, status int, body []byte) []byte {
 	}
 	if env, ok := doc.(map[string]any); ok {
 		if e, ok := env["error"].(map[string]any); ok {
-			sanitizeSandboxError(route, status, e)
+			sanitizeSandboxError(route, status, e, echo)
 			env["data"] = nil
 		} else {
 			env["data"] = scrubSandboxValue(env["data"], sandboxResponseTypes[route], false)
@@ -124,14 +131,60 @@ func sanitizeSandboxBody(route string, status int, body []byte) []byte {
 	return out.Bytes()
 }
 
+// sandboxEcho is the one way a handler may reflect caller input in a sandbox
+// error (#8862). The scrub puts one in the request context; a handler that
+// refuses with a typed error whose sandbox text it built itself from the
+// request records both texts here, and the scrub sends that reply instead of
+// the generic one, but only while the envelope still carries exactly the
+// recorded error. The marker is this context value, never the message text,
+// so no message can claim it by looking like an allowed one. The reply goes
+// out unscrubbed: it must not depend on the host layout, so it may hold only
+// what the caller sent plus constant text.
+type sandboxEcho struct {
+	mu    sync.Mutex
+	full  string
+	reply string
+}
+
+type sandboxEchoKey struct{}
+
+// noteSandboxEcho records reply as what a sandbox caller is told when this
+// request fails with err. A no-op outside the sandbox scrub.
+func noteSandboxEcho(ctx context.Context, err error, reply string) {
+	echo, ok := ctx.Value(sandboxEchoKey{}).(*sandboxEcho)
+	if !ok || err == nil {
+		return
+	}
+	echo.mu.Lock()
+	echo.full, echo.reply = err.Error(), reply
+	echo.mu.Unlock()
+}
+
+// replyFor is the recorded reply when msg is exactly the recorded error.
+func (e *sandboxEcho) replyFor(msg string) (string, bool) {
+	if e == nil {
+		return "", false
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.reply == "" || e.full != msg {
+		return "", false
+	}
+	return e.reply, true
+}
+
 // sanitizeSandboxError closes an error envelope's message: a typed refusal stays,
-// everything else becomes a fixed text.
-func sanitizeSandboxError(route string, status int, e map[string]any) {
+// a recorded echo replaces it, and everything else becomes a fixed text.
+func sanitizeSandboxError(route string, status int, e map[string]any, echo *sandboxEcho) {
 	msg, _ := e["message"].(string)
 	if sandboxRefusalMessage(msg) {
 		return
 	}
 	log.WarningLog.Printf("sandbox request %s failed (withheld from the sandbox response): %s", route, msg)
+	if reply, ok := echo.replyFor(msg); ok {
+		e["message"] = reply
+		return
+	}
 	switch {
 	case e["code"] == apiproto.ErrorCodeMutationCommitted:
 		e["message"] = sandboxCommittedMsg
