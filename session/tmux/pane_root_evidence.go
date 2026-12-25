@@ -171,6 +171,13 @@ var paneRootReconcileGap func()
 // built on a cell the caller already lost. A keep verdict — or any table
 // output pointer-identical to what already stands — needs no CAS at all.
 func (t *TmuxSession) reconcilePaneRootEvidence(a paneRootAnswer) {
+	if a.supersede {
+		// The recorded launch generation names the same superseded
+		// incarnation: an earlier launch's generation must never admit its
+		// processes as this one's leftovers (#8851). The pane resolution that
+		// follows a spawn records the new one.
+		t.launchGeneration.Store(nil)
+	}
 	for {
 		cur := t.paneRootEvidence.Load()
 		if paneRootReconcileGap != nil {

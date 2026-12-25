@@ -18,6 +18,7 @@ import (
 	"github.com/sachiniyer/agent-factory/internal/proctree"
 	"github.com/sachiniyer/agent-factory/internal/testguard"
 	"github.com/sachiniyer/agent-factory/internal/testguard/sleeper"
+	"github.com/sachiniyer/agent-factory/internal/testguard/sweepretry"
 )
 
 // The #7695 acceptance cases, end to end on real tmux servers: every title
@@ -119,7 +120,7 @@ func TestSocketOwnerSweepFindsARenamedServerByBinding(t *testing.T) {
 
 			require.NoError(t, os.Remove(sock), "unlink the socket under the live server")
 
-			sweep := probeSocketOwners(sock)
+			sweep := sweepUntilBound(t, sock, serverPID)
 			owner, tied := sweep.bound[serverPID]
 			require.True(t, tied, "the kernel's tables must tie the retitled server (%q) to its unlinked socket", comm)
 			require.NotEmpty(t, owner.spelling)
@@ -233,7 +234,10 @@ func TestSocketOwnerSweepStaysDeterminateBesideANonDumpableProcess(t *testing.T)
 
 	neverBound := testguard.SocketPath(t, "never-bound.sock")
 	for attempt := 1; attempt <= claimSweepAttempts; attempt++ {
-		sweep := probeSocketOwners(neverBound)
+		// A table that never read whole rules nobody out and claims the path
+		// for that reason alone; the claim's causes are judged on a settled one.
+		sweep := sweepretry.Until(t, func() socketSweep { return probeSocketOwners(neverBound) },
+			func(s socketSweep) bool { return s.unsettled == 0 }, unsettledReason)
 		// The verdict socketClaimedByProbe computes, asked of the sweep
 		// the assertions inspect — not of a second one they cannot see.
 		claimed := socketClaimedBySweep(neverBound, sweep)
@@ -379,42 +383,13 @@ func TestSocketOwnerSweepNamesAnUnattributedBoundHolder(t *testing.T) {
 	skipIfFdTableReadable(t, nd.Process.Pid)
 	require.NoError(t, os.Remove(sock), "unlink the socket under the non-dumpable holder")
 
-	require.Eventually(t, func() bool {
-		sweep := probeSocketOwners(sock)
-		return sweep.unattributedBound > 0
-	}, 5*time.Second, 10*time.Millisecond,
-		"the kernel's tables must show the bound row whose holder's fds refuse")
-	sweep := probeSocketOwners(sock)
+	// The holder's fds refuse, so its row is unattributed on a complete scan
+	// too: only an unsettled table or an uncovered pid may hide it.
+	sweep := sweepretry.Until(t, func() socketSweep { return probeSocketOwners(sock) },
+		func(s socketSweep) bool { return s.unattributedBound > 0 }, unreadReason)
 	require.Empty(t, sweep.bound, "no pid may be named for a holder whose fd table refuses")
 	require.False(t, noServerRunningFromAbsent(t, sock),
 		"an unattributed bound holder is a possible owner: claimed, never a determinate empty")
-}
-
-// sweepUntilBound sweeps until pid is tied to sock as a bound owner, for the
-// end-to-end tests that pin the tie on a real child. The sweep's fd-table
-// attribution runs under a 45 ms budget, and on a loaded runner that budget
-// can run out before the scan reaches the child: the row was admitted, but
-// its holder goes unnamed, so the sweep reports it unattributed — a claim,
-// never a determinate empty (#4217, #8831; 23 of 2300 sweeps in a sandbox with ~4000
-// churning sockets and every core busy, each with the scan cut short). An
-// unsettled sweep — a socket table no read could prove whole, because
-// parallel tests churn sockets or a connection waited unaccepted (#8831) —
-// is the same kind of claim. Both are documented degradations, not the
-// regression these tests guard, so they are retried; any other miss — a row
-// nobody admitted — fails at once.
-func sweepUntilBound(t *testing.T, sock string, pid int) socketSweep {
-	t.Helper()
-	var s socketSweep
-	for range 10 {
-		s = probeSocketOwners(sock)
-		if _, ok := s.bound[pid]; ok {
-			return s
-		}
-		require.Positive(t, s.unattributedBound+s.unattributedUncertain+s.unsettled,
-			"pid %d unnamed, no row left unattributed and no table unsettled: the sweep never admitted its row "+
-				"(bound=%v uncertain=%v uncovered=%v)", pid, sortedSweepOwners(s.bound), sortedKeys(s.uncertain), s.uncovered)
-	}
-	return s
 }
 
 // noServerRunningFromAbsent builds the ENOENT diagnostic the probe answers

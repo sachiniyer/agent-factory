@@ -79,6 +79,12 @@ type cohortMembership struct {
 	// named, never signalled — while an unreadable or absent record keeps
 	// every carrier undecidable: no record is never a foreign verdict.
 	OwnServer ServerIdentity
+	// LeftoverGeneration is the generation of this session's own last launch,
+	// set only by CloseAndWaitForPaneExitClearingOwnLeftovers (#8851). A
+	// carrier with exactly this generation whose ancestry leftoverAncestryClear
+	// passes is admitted as the vanished session's leftover. Empty for every
+	// other caller, which keeps the strict rules.
+	LeftoverGeneration string
 	// owners is the once-per-sweep pty-index → server-pid map the
 	// attribution consults, built lazily from the first snapshot that needs
 	// it; callers share one instance across the sweep's passes (#7469).
@@ -460,6 +466,14 @@ func markedOrphanProcesses(candidates []proctree.Process, sanitizedName, ownHome
 			// 4598089582).
 			report(process.PID, fmt.Errorf("captured live pid %d marks session %s but has no %s generation marker",
 				process.PID, sanitizedName, EnvMarkerGeneration))
+		case !proven && reason == "" && membership.admitsLeftover(snap, processGeneration, process.PID, sanitizedName, ownHome):
+			// #8851: a leftover of this session's own last launch — the exact
+			// recorded generation, this home and name, and an ancestry read
+			// all the way up with no tmux server on it but one carrying the
+			// same markers. Only the sandbox relaunch, holding agentOpMu with
+			// the session already gone, sets LeftoverGeneration. An
+			// unreadable ancestor or environment never reaches this arm.
+			owned = append(owned, process)
 		case proven:
 			// Proof with NO foreign evidence: the candidate is a member
 			// even while a tmux server parents it — a SIGHUP-ignoring pane

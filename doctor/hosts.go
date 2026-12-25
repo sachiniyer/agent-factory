@@ -27,7 +27,7 @@ func checkListedHosts(ctx *scanContext, report *Report, cfg *config.Config, heal
 	}
 	if health.PingErr != nil {
 		report.Warn(sectionRemote, "hosts", fmt.Sprintf("%d listed host(s) were not probed: the daemon is not answering (%v)", len(cfg.Hosts), health.PingErr),
-			"start the daemon with `af daemon start`, then rerun `af doctor`", false)
+			"start the daemon (run `af`, or `af daemon install` to keep it supervised), then rerun `af doctor`", false)
 		report.markIncomplete("hosts")
 		return
 	}

@@ -7,7 +7,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -16,6 +15,7 @@ import (
 
 	"github.com/sachiniyer/agent-factory/handoff"
 	"github.com/sachiniyer/agent-factory/internal/fsprobe"
+	"github.com/sachiniyer/agent-factory/internal/fsprobe/fsprobetest"
 	"github.com/sachiniyer/agent-factory/internal/testguard"
 	"github.com/sachiniyer/agent-factory/log"
 	"github.com/sachiniyer/agent-factory/session/tmux"
@@ -60,33 +60,15 @@ func launchDirWedge(t *testing.T, root string) func(string) {
 }
 
 // wedgeHeldOut is how far a wedged lookup moves the flight clock before it
-// holds: well past af's probe bound, so the flight's deadline is spent
-// whatever the bound is left at.
-const wedgeHeldOut = time.Hour
+// holds (fsprobetest.HeldOut).
+const wedgeHeldOut = fsprobetest.HeldOut
 
-// wedgeFlightClocks is each test's manual flight clock while its launch-dir
-// wedges hold it. Every wedge in a test shares the one clock, so a second
-// wedge's seam spends the bound on the clock its flights' timers run on
-// rather than installing one those timers never see.
-var wedgeFlightClocks sync.Map // *testing.T → *fsprobe.ManualClock
-
-// wedgeFlightClock returns the test's shared manual flight clock, installed
-// under fsprobe's seam on first use and restored at cleanup. A flight's
-// deadline is a fixed instant on it, so a lookup a seam holds out times out
-// by declaration, never by racing the runner's scheduler against the bound.
+// wedgeFlightClock returns the test's shared manual flight clock
+// (fsprobetest.Clock): a lookup a seam holds out times out by declaration,
+// never by racing the runner's scheduler against the bound.
 func wedgeFlightClock(t *testing.T) *fsprobe.ManualClock {
 	t.Helper()
-	if clock, ok := wedgeFlightClocks.Load(t); ok {
-		return clock.(*fsprobe.ManualClock)
-	}
-	clock := fsprobe.NewManualClock(time.Now())
-	wedgeFlightClocks.Store(t, clock)
-	restore := fsprobe.SetFlightClockForTest(clock)
-	t.Cleanup(func() {
-		wedgeFlightClocks.Delete(t)
-		restore()
-	})
-	return clock
+	return fsprobetest.Clock(t)
 }
 
 // wedgeLaunchDirResolution wedges every symlink resolution of root or a path

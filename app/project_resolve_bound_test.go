@@ -13,6 +13,7 @@ import (
 
 	"github.com/sachiniyer/agent-factory/config"
 	"github.com/sachiniyer/agent-factory/internal/fsprobe"
+	"github.com/sachiniyer/agent-factory/internal/fsprobe/fsprobetest"
 	"github.com/sachiniyer/agent-factory/session"
 	"github.com/sachiniyer/agent-factory/ui/overlay"
 )
@@ -168,10 +169,11 @@ func TestBuildProjectListFromCounted_BoundsAWedgedRegisteredRoot(t *testing.T) {
 	h.repoRoot = initTestGitRepo(t)
 	h.repoID = config.RepoIDFromRoot(h.repoRoot)
 
-	// Wedge the registered project's root the way a stalled NFS/FUSE/sshfs mount
-	// does: the bound is 50 ms, so the derivation must finish in well under the
-	// production per-project worst case of the bounded resolve flight.
-	wedgeResolutionForTest(t, project.Root)
+	// Stall the registered project's root the way a stalled NFS/FUSE/sshfs mount
+	// does: its stat and its resolve both hold, on the test's manual flight
+	// clock, so each times out by declaration and every lookup that answers is
+	// never raced against the bound (stallRootOnFlightClock).
+	stallRootOnFlightClock(t, project.Root)
 
 	type result struct {
 		projects []overlay.Project
@@ -195,4 +197,46 @@ func TestBuildProjectListFromCounted_BoundsAWedgedRegisteredRoot(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("buildProjectListFromCounted did not return: a registered project on a wedged mount parked the event loop")
 	}
+}
+
+// stallRootOnFlightClock stalls every fsprobe stat and symlink resolution of
+// root, or of a path under it, on the test's manual flight clock: the lookup
+// spends af's bound (fsprobetest.HeldOut) and then holds, so its flight times
+// out by declaration rather than by racing the runner's scheduler (#8849).
+//
+// The registry read stats and resolves a root in one phase, on two goroutines,
+// and advancing the clock fires the timer of any flight still running beside
+// the advance. So the stat holds as well as the resolve: a stalled mount
+// stalls both, and no healthy flight is in flight on this root when either
+// advances. The other derivation lookups run before or after that phase, never
+// beside it.
+func stallRootOnFlightClock(t *testing.T, root string) {
+	t.Helper()
+	clock := fsprobetest.Clock(t)
+	release := make(chan struct{})
+	under := func(path string) bool {
+		return path == root || strings.HasPrefix(path, root+string(filepath.Separator))
+	}
+	hold := func(path string) {
+		if under(path) {
+			clock.Advance(fsprobetest.HeldOut)
+			<-release
+		}
+	}
+	restoreStat := fsprobe.SetStatPathForTest(func(path string) (os.FileInfo, error) {
+		hold(path)
+		return os.Stat(path)
+	})
+	restoreEval := fsprobe.SetEvalSymlinksForTest(func(path string) (string, error) {
+		hold(path)
+		return filepath.EvalSymlinks(path)
+	})
+	t.Cleanup(func() {
+		close(release)
+		// Let any flight still blocked in a seam finish before the real
+		// lookups come back.
+		time.Sleep(50 * time.Millisecond)
+		restoreEval()
+		restoreStat()
+	})
 }
