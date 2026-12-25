@@ -551,8 +551,12 @@ func (i *Instance) LaunchAdopted(conv *AgentConversationData) error {
 		s.agentOpMu.Lock()
 		defer s.agentOpMu.Unlock()
 	}
-	return i.launchAdoptedWith(conv, func() error { return b.Respawn(i) })
+	return i.launchAdoptedWith(conv, func() error { return adoptedRespawn(b, i) })
 }
+
+// adoptedRespawn is LaunchAdopted's respawn, a seam so a test can show the
+// launch holds agentOpMu without a real tmux respawn.
+var adoptedRespawn = (*LocalBackend).Respawn
 
 // launchAdoptedWith is LaunchAdopted with the respawn injected. The agent-server
 // built this instance fresh, so nothing has marked it started: a respawn does not

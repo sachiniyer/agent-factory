@@ -418,3 +418,45 @@ func TestLaunchWaitsForARelaunchInFlight(t *testing.T) {
 	be.CompleteStart()
 	require.NoError(t, <-launched)
 }
+
+// #8851: the adopted launch respawns under this session's name too, so it
+// holds the same agentOpMu as Launch and a relaunch.
+func TestLaunchAdoptedWaitsForARelaunchInFlight(t *testing.T) {
+	inst, err := NewInstance(InstanceOptions{Title: "adopted", Path: t.TempDir(), Program: "claude"})
+	require.NoError(t, err)
+	inst.SetBackend(&LocalBackend{})
+	s, ok := inst.AgentServer().(*localAgentServer)
+	require.True(t, ok)
+
+	respawned := make(chan struct{})
+	prev := adoptedRespawn
+	adoptedRespawn = func(*LocalBackend, *Instance) error { close(respawned); return nil }
+	t.Cleanup(func() { adoptedRespawn = prev })
+
+	relaunching := make(chan struct{})
+	release := make(chan struct{})
+	relaunched := make(chan error, 1)
+	go func() {
+		relaunched <- s.relaunchWith(func() error {
+			close(relaunching)
+			<-release
+			return nil
+		})
+	}()
+	<-relaunching
+	launched := make(chan error, 1)
+	go func() { launched <- inst.LaunchAdopted(nil) }()
+	select {
+	case <-respawned:
+		t.Fatal("LaunchAdopted respawned beside a relaunch in flight")
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(release)
+	require.NoError(t, <-relaunched)
+	require.NoError(t, <-launched)
+	select {
+	case <-respawned:
+	default:
+		t.Fatal("LaunchAdopted never respawned")
+	}
+}
