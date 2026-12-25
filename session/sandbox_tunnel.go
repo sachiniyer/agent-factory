@@ -144,10 +144,13 @@ func sandboxTunnelLifelineUnavailableWarn(exe string, cause error) {
 // tunnelLifeline holds the daemon-side ends of a lifeline-spawned tunnel's
 // pipes: keepW is the write end whose close EOFs the lifeline into its group
 // kill (held open for the tunnel's life, closed by stopTunnel), and ackR is
-// where the lifeline's status lines arrive. nil for a directly-spawned tunnel.
+// where the lifeline's status lines arrive, read through acks — one reader for
+// both lines, since an ssh that exits at once can land its status in the same
+// read as the ack. nil for a directly-spawned tunnel.
 type tunnelLifeline struct {
 	keepW *os.File
 	ackR  *os.File
+	acks  *bufio.Reader
 }
 
 func (l *tunnelLifeline) close() {
@@ -228,6 +231,11 @@ type tunnelChild struct {
 	// (#7511). Atomic: written by the probe outside reapMu, read by the
 	// recycle under it.
 	ready atomic.Bool
+	// recycled latches when af itself killed this generation to recycle it
+	// (recycleMissingTunnelSocket), so the "went down" line names af instead
+	// of a kill the transport did not suffer (#8823). Set under reapMu before
+	// the kill, so the supervisor sees it once done closes.
+	recycled atomic.Bool
 }
 
 // newTunnelChild wraps an already-started child with its reaper.
@@ -469,10 +477,11 @@ func spawnTunnelViaLifeline(exe, script string, args ...string) (cmd *exec.Cmd, 
 	}
 
 	_ = ackR.SetReadDeadline(time.Now().Add(sandboxTunnelLifelineAckTimeout))
-	line, readErr := bufio.NewReader(ackR).ReadString('\n')
+	acks := bufio.NewReader(ackR)
+	line, readErr := acks.ReadString('\n')
 	supported, started, shellErr := watchlifeline.ParseAck(line)
 	if supported && started {
-		return cmd, &tunnelLifeline{keepW: keepW, ackR: ackR}, false, nil
+		return cmd, &tunnelLifeline{keepW: keepW, ackR: ackR, acks: acks}, false, nil
 	}
 	// Not a usable lifeline. The group's leader is this process's own unreaped
 	// child, so the group SIGKILL cannot reach anyone else's processes; it goes
@@ -836,7 +845,8 @@ func (p *sandboxProvisioner) superviseTunnelLoop(stoppedCh, pausedCh chan struct
 		case <-stoppedCh:
 			return
 		case <-child.done:
-			err := child.err
+			// Read before killTunnel closes the lifeline's ack pipe.
+			err := tunnelExitErr(child)
 			// The generation is gone whatever the cause; clear it so a racing
 			// stopTunnel does not double-kill and so the loop's next iteration
 			// re-dials. killTunnel's join returns instantly — done is already

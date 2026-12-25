@@ -583,6 +583,7 @@ func Run(opts Options) (*Report, error) {
 	// sit directly under the temp dir by construction (#4170).
 	checkTestResidue(ctx, report)
 	checkTaskSchedules(ctx, report)
+	checkMailboxes(ctx, report)
 	checkRemoteSetup(ctx, report)
 	checkOrphanedHookHosts(ctx, report)
 	checkListedHosts(ctx, report, cfg, health)

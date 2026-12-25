@@ -18,7 +18,7 @@ var (
 	// stable releases also commit the new number here so dev builds report
 	// the latest stable base. Preview releases (vX.Y.Z-preview-N, #1041)
 	// never rewrite this value.
-	version     = "1.0.393"
+	version     = "1.0.394"
 	rootCommand = commands.NewRootCommand
 )
 
@@ -46,7 +46,7 @@ func main() {
 	// the session exec protocol above. An ordinary invocation returns immediately.
 	daemon.HandleUpgradeRecoveryExec()
 	rootCmd := rootCommand(commands.Options{Version: version})
-	if err := rootCmd.Execute(); err != nil {
+	if err := commands.Execute(rootCmd, os.Args[1:]); err != nil {
 		os.Exit(1)
 	}
 }

@@ -43,9 +43,13 @@ func standInCodexRolloutOpen(t *testing.T, stand func(open func(string) (*os.Fil
 func stallCodexRolloutOpens(t *testing.T, match func(path string) bool) {
 	t.Helper()
 	release := make(chan struct{})
-	restoreTimeout := fsprobe.SetProbeTimeoutForTest(50 * time.Millisecond)
+	// The stalled open spends af's bound on the test's manual flight clock
+	// before it holds (lookupWedge), so it decides the timeout and no open
+	// that answers is raced against one.
+	clock := wedgeFlightClock(t)
 	standInCodexRolloutOpen(t, func(open func(string) (*os.File, error), path string) (*os.File, error) {
 		if match(path) {
+			clock.Advance(wedgeHeldOut)
 			<-release
 		}
 		return open(path)
@@ -55,7 +59,6 @@ func stallCodexRolloutOpens(t *testing.T, match func(path string) bool) {
 		// Let any flight still blocked in the open finish before the real
 		// open comes back.
 		time.Sleep(50 * time.Millisecond)
-		restoreTimeout()
 	})
 }
 
@@ -72,17 +75,22 @@ func rolloutNamed(name string) func(string) bool {
 // staleness judge runs between the two reads, waits for that first open to
 // return, so its flight has unpublished (and its latch cleared) before the
 // second read starts.
-func firstCodexRolloutOpenFails(t *testing.T, path, launchDir string, fail func(open func(string) (*os.File, error), path string, release <-chan struct{}) (*os.File, error)) {
+//
+// fail gets holdPastBound to call before it holds: it spends af's probe bound
+// on the test's manual flight clock, so a first open that answers late times
+// out by declaration rather than by racing the runner's scheduler.
+func firstCodexRolloutOpenFails(t *testing.T, path, launchDir string, fail func(open func(string) (*os.File, error), path string, release <-chan struct{}, holdPastBound func()) (*os.File, error)) {
 	t.Helper()
 	var opens atomic.Int32
 	release := make(chan struct{})
 	returned := make(chan struct{})
 	var once sync.Once
-	restoreTimeout := fsprobe.SetProbeTimeoutForTest(50 * time.Millisecond)
+	clock := wedgeFlightClock(t)
+	holdPastBound := func() { clock.Advance(wedgeHeldOut) }
 	standInCodexRolloutOpen(t, func(open func(string) (*os.File, error), p string) (*os.File, error) {
 		if p == path && opens.Add(1) == 1 {
 			defer close(returned)
-			return fail(open, p, release)
+			return fail(open, p, release, holdPastBound)
 		}
 		return open(p)
 	})
@@ -101,19 +109,19 @@ func firstCodexRolloutOpenFails(t *testing.T, path, launchDir string, fail func(
 	t.Cleanup(func() {
 		once.Do(func() { close(release) })
 		time.Sleep(50 * time.Millisecond)
-		restoreTimeout()
 	})
 }
 
 // answerLate is a first open that answers only after the read's bound.
-func answerLate(open func(string) (*os.File, error), path string, release <-chan struct{}) (*os.File, error) {
+func answerLate(open func(string) (*os.File, error), path string, release <-chan struct{}, holdPastBound func()) (*os.File, error) {
+	holdPastBound()
 	<-release
 	return open(path)
 }
 
 // failWithEIO is a first open that fails at once, as a soft NFS mount or a
 // reconnecting sshfs does.
-func failWithEIO(_ func(string) (*os.File, error), path string, _ <-chan struct{}) (*os.File, error) {
+func failWithEIO(_ func(string) (*os.File, error), path string, _ <-chan struct{}, _ func()) (*os.File, error) {
 	return nil, &os.PathError{Op: "open", Path: path, Err: syscall.EIO}
 }
 

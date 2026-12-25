@@ -506,7 +506,8 @@ func (hs *headlessServer) newMux() *http.ServeMux {
 	// Control REST — the session.AgentServer interface over the shared envelope
 	// dispatch (rpcHandler: POST-only, {data,error} envelope, 400/413/500 mapping).
 	mux.HandleFunc("/v1/agent/provision", rpcHandler(hs.Provision))
-	mux.HandleFunc("/v1/agent/launch", rpcHandler(hs.Launch))
+	// rpcHandlerCtx: a launch whose caller has gone starts nothing (#8853).
+	mux.HandleFunc("/v1/agent/launch", rpcHandlerCtx(hs.Launch))
 	mux.HandleFunc("/v1/agent/restore-tabs", rpcHandler(hs.RestoreTabs))
 	mux.HandleFunc("/v1/agent/expose", rpcHandler(hs.Expose))
 	mux.HandleFunc("/v1/agent/snapshot", rpcHandler(hs.Snapshot))

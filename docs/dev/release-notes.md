@@ -85,6 +85,41 @@ consult the relevant notes below when preparing the announcement.
   Mail stored before a downgrade to v1.0.387 or earlier is never nudged there;
   it waits for `af mail check`.
 
+## A sandbox launch whose caller gave up no longer starts an agent later (#8853)
+
+- The daemon's launch request to a sandbox gives up after 30 seconds. A relaunch
+  in the sandbox can hold the agent lock for about 2 minutes. A launch request
+  that timed out while waiting for that lock used to run anyway once the lock
+  was free. After a relaunch that refused because of leftover processes, it
+  then started a fresh agent beside them.
+- A launch whose request is gone now starts nothing when it gets the lock. A
+  caller that still wants the agent asks again, as the daemon's restore and
+  reattach already do after a failed launch.
+
+## A Lost sandbox session restarts past what its exited agent left running (#8851)
+
+- A sandbox session whose agent had exited could stay Lost indefinitely if the
+  agent had left a background process running, such as a script looping on
+  `sleep`. Every in-place relaunch refused, with a message about tmux names and
+  `/proc` that a web or phone user could not act on.
+- The relaunch now stops those leftovers and restarts the agent. A process
+  counts as a leftover only when it carries the session's own af home, its
+  session name and exactly the launch generation of the agent that exited, and
+  when no tmux server without those markers sits above it. Anything else is
+  left alone, and the relaunch still refuses. The refusal now starts with
+  what to do: af retries for a few minutes; if it still fails, stop the named
+  processes from a shell tab (when the session still opens one), then
+  restore the session.
+- **Upgrade effect:** relaunching a sandbox agent that has already exited now
+  stops processes it left running. That covers dev servers, file watchers,
+  `nohup` jobs and tmux servers the agent started itself, along with their
+  panes. Before, these processes blocked the relaunch forever. Each relaunch
+  logs one line naming what it stopped, by pid and command name.
+- If the sandbox's agent-server restarted after the agent exited, it no longer
+  knows that generation, and the relaunch still refuses. Stop the processes
+  the refusal names, then restore the session. Killing the session also
+  clears them, but any work in its sandbox that was not pushed is lost.
+
 ## Account-scoped sessions accept a closed set of unattended-mode flags (#8382)
 
 - A session running as an account refused every argument in the agent's command

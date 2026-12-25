@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"context"
 	"testing"
 	"time"
 
@@ -88,7 +89,7 @@ func overrideLaunchAdopted(t *testing.T, fresh bool, mintRollout bool, codexHome
 	t.Helper()
 	orig := launchAdopted
 	t.Cleanup(func() { launchAdopted = orig })
-	launchAdopted = func(hs *headlessServer, req agentLifecycleRequest, resp *agentOKResponse) error {
+	launchAdopted = func(_ context.Context, hs *headlessServer, req agentLifecycleRequest, resp *agentOKResponse) error {
 		// The respawn a real adopted launch runs. A fresh launch mints a rollout
 		// the capture must name; a resumed one does not.
 		if mintRollout {
@@ -127,7 +128,7 @@ func TestAdoptedCodexLaunchCapturesTheFreshConversationID(t *testing.T) {
 	overrideLaunchAdopted(t, true /* fresh */, true /* mint the rollout */, codexHome, workDir)
 
 	var resp agentOKResponse
-	require.NoError(t, hs.Launch(adoptedLaunchRequest(), &resp))
+	require.NoError(t, hs.Launch(context.Background(), adoptedLaunchRequest(), &resp))
 
 	require.True(t, resp.OK, "the adopted launch must succeed")
 	require.Nil(t, resp.Conversation,
@@ -155,7 +156,7 @@ func TestAdoptedCodexLaunchSkipsCaptureWhenTheConversationResumed(t *testing.T) 
 	overrideLaunchAdopted(t, false /* resumed */, true /* mint a rollout all the same */, codexHome, workDir)
 
 	var resp agentOKResponse
-	require.NoError(t, hs.Launch(adoptedLaunchRequest(), &resp))
+	require.NoError(t, hs.Launch(context.Background(), adoptedLaunchRequest(), &resp))
 
 	require.True(t, resp.OK)
 	require.NotNil(t, resp.Conversation, "a resumed launch reports the conversation it came up on")
@@ -201,13 +202,13 @@ func TestAdoptedNonCodexLaunchDoesNotArmCodexCapture(t *testing.T) {
 	hs := &headlessServer{adopted: true, as: &launchStub{}, inst: inst, program: "claude", title: inst.Title}
 	orig := launchAdopted
 	t.Cleanup(func() { launchAdopted = orig })
-	launchAdopted = func(_ *headlessServer, _ agentLifecycleRequest, resp *agentOKResponse) error {
+	launchAdopted = func(_ context.Context, _ *headlessServer, _ agentLifecycleRequest, resp *agentOKResponse) error {
 		resp.OK = true // a fresh Claude launch; no Codex conversation to report
 		return nil
 	}
 
 	var resp agentOKResponse
-	require.NoError(t, hs.Launch(adoptedLaunchRequest(), &resp))
+	require.NoError(t, hs.Launch(context.Background(), adoptedLaunchRequest(), &resp))
 	require.True(t, resp.OK)
 	require.Nil(t, resp.Conversation, "a fresh non-Codex launch reports no conversation")
 
@@ -248,7 +249,7 @@ func TestOrdinaryLaunchPathStillCapturesAFreshCodexConversation(t *testing.T) {
 	hs := &headlessServer{adopted: false, as: stub, inst: inst, program: tmux.ProgramCodex, title: inst.Title}
 
 	var resp agentOKResponse
-	require.NoError(t, hs.Launch(agentLifecycleRequest{FirstTimeSetup: false}, &resp))
+	require.NoError(t, hs.Launch(context.Background(), agentLifecycleRequest{FirstTimeSetup: false}, &resp))
 	require.True(t, resp.OK)
 	require.Nil(t, resp.Conversation,
 		"the ordinary launch reported no recorded conversation; the capture discovers it")

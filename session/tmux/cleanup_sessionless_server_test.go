@@ -375,7 +375,7 @@ func TestProbeStrictRefusesWhenARenamedLiveServerOwnsTheUnlinkedSocket(t *testin
 	// survives the unlink, so the sweep ties the renamed server to the path
 	// by evidence alone — its task title is never read. The real sweep is
 	// what the production verdict runs, so it is not pinned.
-	sweep := probeSocketOwners(socket)
+	sweep := sweepUntilBound(t, socket, serverPID)
 	_, tied := sweep.bound[serverPID]
 	require.True(t, tied,
 		"the kernel's socket tables must tie the renamed server (`bx: server`) to its unlinked socket")

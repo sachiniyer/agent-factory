@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"context"
 	"encoding/json"
 	"slices"
 	"testing"
@@ -60,7 +61,7 @@ func TestLaunchRebindsSurvivingTabsOnTheOrdinaryRestartPathToo(t *testing.T) {
 
 	hs := &headlessServer{as: &launchStub{}, inst: &session.Instance{}}
 	var resp agentOKResponse
-	if err := hs.Launch(agentLifecycleRequest{RestartAdoption: true, Tabs: rows}, &resp); err != nil {
+	if err := hs.Launch(context.Background(), agentLifecycleRequest{RestartAdoption: true, Tabs: rows}, &resp); err != nil {
 		t.Fatal(err)
 	}
 	if len(got) != 1 || len(resp.TabsRestored) != 1 || len(resp.TabsGone) != 1 {
@@ -69,7 +70,7 @@ func TestLaunchRebindsSurvivingTabsOnTheOrdinaryRestartPathToo(t *testing.T) {
 
 	got = nil
 	hs = &headlessServer{as: &launchStub{}, inst: &session.Instance{}}
-	if err := hs.Launch(agentLifecycleRequest{Tabs: rows}, &agentOKResponse{}); err != nil || len(got) != 0 {
+	if err := hs.Launch(context.Background(), agentLifecycleRequest{Tabs: rows}, &agentOKResponse{}); err != nil || len(got) != 0 {
 		t.Fatalf("a launch that is not a restart adoption must not rebind (err=%v calls=%d)", err, len(got))
 	}
 }
