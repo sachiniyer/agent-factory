@@ -300,6 +300,11 @@ func LoadRepoInstances(repoID string) (json.RawMessage, error) {
 
 // LoadRepoInstancesWithReader preserves the storage envelope and empty-file
 // semantics while allowing lifecycle callers to impose a filesystem deadline.
+//
+// It returns the repo's rows as a JSON array whose whitespace is not
+// specified: a current-version file's array comes back as it sits in the
+// file, indented, and other files' arrays may come back compact (#8861).
+// Decode it; never compare, search, hash or size the bytes as text.
 func LoadRepoInstancesWithReader(repoID string, readFile func(string) ([]byte, error)) (json.RawMessage, error) {
 	path, err := repoInstancesPath(repoID)
 	if err != nil {

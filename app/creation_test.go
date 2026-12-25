@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -263,8 +264,12 @@ func requireTUIInstancesEmpty(t *testing.T, h *home) {
 	t.Helper()
 	raw, err := config.DefaultState().GetInstances(h.repoID)
 	require.NoError(t, err)
-	empty := len(raw) == 0 || string(raw) == "[]" || string(raw) == "null"
-	require.True(t, empty,
+	// Decoded, not matched as text: the array's whitespace is not specified (#8861).
+	var rows []json.RawMessage
+	if len(raw) > 0 {
+		require.NoError(t, json.Unmarshal(raw, &rows))
+	}
+	require.Empty(t, rows,
 		"the TUI must hold no instances.json write path (daemon is the sole writer, #960): got %s", string(raw))
 }
 

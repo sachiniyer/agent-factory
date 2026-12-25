@@ -13,7 +13,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/sachiniyer/agent-factory/config"
 	"github.com/sachiniyer/agent-factory/internal/proctree"
 	"github.com/sachiniyer/agent-factory/internal/testguard"
 	"github.com/sachiniyer/agent-factory/session"
@@ -123,9 +122,8 @@ func requireSessionRecordRetained(t *testing.T, manager *Manager, repoID, key st
 	current := manager.instances[key]
 	manager.mu.Unlock()
 	require.Same(t, inst, current, "editor cleanup uncertainty removed the in-memory retry handle")
-	raw, err := config.LoadRepoInstances(repoID)
-	require.NoError(t, err)
-	require.Contains(t, string(raw), `"title":"`+inst.Title+`"`, "editor cleanup uncertainty deleted the durable retry handle")
+	_, found := storedRowByTitle(t, repoID, inst.Title)
+	require.True(t, found, "editor cleanup uncertainty deleted the durable retry handle")
 }
 
 func TestPersistedVSCodeOwner_FromPreviousBootIsNeverSignaled(t *testing.T) {
