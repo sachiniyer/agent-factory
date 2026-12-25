@@ -45,3 +45,38 @@ func TestNoteSavePhaseKeepsTheSaveStart(t *testing.T) {
 	require.Equal(t, began, m.savePhase.Load().saveBegan)
 	require.Equal(t, "c", m.savePhaseNow().step)
 }
+
+// TestSavePhaseTimingNamesTheSlowestStep: with a slow step followed by a fast
+// one, both lines name the slow step, not only the last one. A finished
+// save's last step competes too; an abandoned save's current one does not,
+// since it has not completed (#8861).
+func TestSavePhaseTimingNamesTheSlowestStep(t *testing.T) {
+	m := &Manager{}
+	now := time.Now()
+	m.savePhase.Store(&savePhaseMark{name: "writing project /p (4650 sessions)",
+		stepBegan: now.Add(-3 * time.Second), saveBegan: now.Add(-4 * time.Second),
+		slowestName: "retrying owed settlement writes", slowest: time.Second})
+	m.noteSavePhase("writing project /small (2 sessions)")
+
+	timing := m.savePhaseNow()
+	require.Equal(t, "writing project /small (2 sessions)", timing.step)
+	require.Equal(t, "writing project /p (4650 sessions)", timing.slowestStep)
+	require.GreaterOrEqual(t, timing.slowest, 3*time.Second)
+	require.Contains(t, timing.describe(), "; slowest step: writing project /p (4650 sessions), 3")
+	require.Contains(t, timing.finished().describe(), "; slowest step: writing project /p (4650 sessions), 3",
+		"a fast last step does not displace the slow one")
+
+	// A finished save whose last step was the slowest names that step.
+	m.savePhase.Store(&savePhaseMark{name: "writing project /big (9 sessions)",
+		stepBegan: now.Add(-5 * time.Second), saveBegan: now.Add(-6 * time.Second),
+		slowestName: "taking the session snapshot", slowest: time.Second})
+	require.Equal(t, "taking the session snapshot", m.savePhaseNow().slowestStep,
+		"an abandoned save's current step is not complete")
+	require.Equal(t, "writing project /big (9 sessions)", m.savePhaseNow().finished().slowestStep)
+
+	// The first step of a save has no completed step before it.
+	fresh := &Manager{}
+	fresh.noteSavePhase("retrying owed settlement writes")
+	require.NotContains(t, fresh.savePhaseNow().describe(), "slowest step")
+	require.Contains(t, fresh.savePhaseNow().finished().describe(), "slowest step: retrying owed settlement writes")
+}

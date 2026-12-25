@@ -285,7 +285,7 @@ func checkpointAfterDrain(m *Manager, joined bool) {
 	// stops show whether it is nearing its deadline again (#8861).
 	if timing := m.savePhaseNow(); timing.step != "" && timing.inStep+timing.before > slowFinalSave {
 		log.InfoLog.Printf("shutdown: the final save took %s; its last step was %s",
-			(timing.inStep + timing.before).Round(time.Millisecond), timing.describe())
+			(timing.inStep + timing.before).Round(time.Millisecond), timing.finished().describe())
 	}
 	if err != nil {
 		log.ErrorLog.Printf("failed to save instances when terminating daemon: %v", err)
