@@ -79,6 +79,12 @@ type cohortMembership struct {
 	// named, never signalled — while an unreadable or absent record keeps
 	// every carrier undecidable: no record is never a foreign verdict.
 	OwnServer ServerIdentity
+	// LeftoverGeneration is the generation of this session's own last launch,
+	// set only by CloseAndWaitForPaneExitClearingOwnLeftovers (#8851). A
+	// carrier with exactly this generation whose ancestry leftoverAncestryClear
+	// passes is admitted as the vanished session's leftover. Empty for every
+	// other caller, which keeps the strict rules.
+	LeftoverGeneration string
 	// owners is the once-per-sweep pty-index → server-pid map the
 	// attribution consults, built lazily from the first snapshot that needs
 	// it; callers share one instance across the sweep's passes (#7469).
@@ -460,6 +466,14 @@ func markedOrphanProcesses(candidates []proctree.Process, sanitizedName, ownHome
 			// 4598089582).
 			report(process.PID, fmt.Errorf("captured live pid %d marks session %s but has no %s generation marker",
 				process.PID, sanitizedName, EnvMarkerGeneration))
+		case !proven && reason == "" && membership.admitsLeftover(snap, processGeneration, process.PID, sanitizedName, ownHome):
+			// #8851: a leftover of this session's own last launch — the exact
+			// recorded generation, this home and name, and an ancestry read
+			// all the way up with no tmux server on it but one carrying the
+			// same markers. Only the sandbox relaunch, holding agentOpMu with
+			// the session already gone, sets LeftoverGeneration. An
+			// unreadable ancestor or environment never reaches this arm.
+			owned = append(owned, process)
 		case proven:
 			// Proof with NO foreign evidence: the candidate is a member
 			// even while a tmux server parents it — a SIGHUP-ignoring pane
@@ -902,4 +916,72 @@ func refreshOrphanCandidates(captured []proctree.Process, sanitizedName string, 
 		}
 	}
 	return refreshed, nil
+}
+
+// admitsLeftover is the #8851 admission: generation is exactly the recorded
+// LeftoverGeneration, and leftoverAncestryClear passes for pid. The caller has
+// already matched the session name and this home.
+func (m cohortMembership) admitsLeftover(snap map[int]proctree.Process, generation string, pid int, sanitizedName, ownHome string) bool {
+	if m.LeftoverGeneration == "" || generation != m.LeftoverGeneration {
+		return false
+	}
+	return leftoverAncestryClear(snap, pid, m.LeftoverGeneration, sanitizedName, ownHome)
+}
+
+// leftoverAncestryClear walks pid's ancestors to the top of the process table.
+// Every ancestor must be in the snapshot, and each one must either be
+// positively not tmux or carry this session's exact markers (a tmux server the
+// session's own agent started inherits them, and its panes are this session's
+// leftovers too, #8851 decision 3). An ancestor that is missing, whose tmux
+// identity cannot be read, or that is a tmux server without those markers — af's
+// own server above a pane that inherited the markers through tmux's global
+// environment (#6846), or a user's server — fails the walk: not admitted.
+// The candidate itself is not checked for tmux identity, so the agent's own
+// tmux server can be admitted by its markers.
+func leftoverAncestryClear(snap map[int]proctree.Process, pid int, generation, sanitizedName, ownHome string) bool {
+	p, ok := snap[pid]
+	if !ok {
+		return false
+	}
+	for range 128 {
+		parent := p.PPID
+		if parent <= 0 {
+			return true
+		}
+		next, ok := snap[parent]
+		if !ok {
+			return false
+		}
+		switch proctree.TmuxIdentityOf(parent) {
+		case proctree.NotTmux:
+		case proctree.Tmux:
+			if !carriesSessionMarkers(parent, generation, sanitizedName, ownHome) {
+				return false
+			}
+		default:
+			return false
+		}
+		p = next
+	}
+	return false
+}
+
+// carriesSessionMarkers reports whether pid's environment carries this
+// session's name, exactly this generation and a home that is this home.
+// An unreadable environment is false.
+func carriesSessionMarkers(pid int, generation, sanitizedName, ownHome string) bool {
+	environ, err := proctree.Environ(pid)
+	if err != nil {
+		return false
+	}
+	session, ok := processEnvValue(environ, EnvMarkerSession)
+	if !ok || session != sanitizedName {
+		return false
+	}
+	gen, ok := processEnvValue(environ, EnvMarkerGeneration)
+	if !ok || gen != generation {
+		return false
+	}
+	home, ok := processEnvValue(environ, EnvMarkerHome)
+	return ok && classifyHomeDir(home, ownHome) == homeSame
 }

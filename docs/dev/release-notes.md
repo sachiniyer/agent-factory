@@ -8,6 +8,27 @@ Read [Release process](release-process.md) first for channels and versioning.
 Use the [release testing plan](release-testing-plan.md) for validation, then
 consult the relevant notes below when preparing the announcement.
 
+## A Lost sandbox session restarts past what its exited agent left running (#8851)
+
+- A sandbox session whose agent had exited could stay Lost indefinitely if the
+  agent had left a background process running, such as a script looping on
+  `sleep`. Every in-place relaunch refused, with a message about tmux names and
+  `/proc` that a web or phone user could not act on.
+- The relaunch now stops those leftovers and restarts the agent. A process
+  counts as a leftover only when it carries the session's own af home, its
+  session name and exactly the launch generation of the agent that exited, and
+  when no tmux server without those markers sits above it. Anything else is
+  left alone, and the relaunch still refuses. The refusal now starts with
+  what to do.
+- **Upgrade effect:** relaunching a sandbox agent that has already exited now
+  stops processes it left running. That covers dev servers, file watchers,
+  `nohup` jobs and tmux servers the agent started itself, along with their
+  panes. Before, these processes blocked the relaunch forever. Each relaunch
+  logs one line naming what it stopped, by pid and command name.
+- If the sandbox's agent-server restarted after the agent exited, it no longer
+  knows that generation, and the relaunch still refuses. Kill the session, or
+  stop the processes the refusal names.
+
 ## Account-scoped sessions accept a closed set of unattended-mode flags (#8382)
 
 - A session running as an account refused every argument in the agent's command
