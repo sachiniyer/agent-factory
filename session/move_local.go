@@ -268,7 +268,7 @@ var stopMoveLocalAgent = func(title, tmuxName, program, worktree string) error {
 	if !within(cwd, worktree) {
 		return fmt.Errorf("the tmux session %s is not in the move's worktree (its pane is in %s), so it was left running", tmuxName, cwd)
 	}
-	return confirmAgentStopped(title, ts, true)
+	return confirmAgentStopped(title, ts, true, false)
 }
 
 // within reports whether p is dir or below it, through symlinks, including a

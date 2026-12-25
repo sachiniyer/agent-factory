@@ -371,7 +371,7 @@ func (i *Instance) StopAgentForMove() error {
 // the agent's tmux session and returns only when nothing of it is left, so
 // nothing of the source's runtime survives into the commit.
 func (i *Instance) stopAgentForMoveWith(ts paneStopper, alive bool) error {
-	if err := confirmAgentStopped(i.Title, ts, alive); err != nil {
+	if err := confirmAgentStopped(i.Title, ts, alive, false); err != nil {
 		return err
 	}
 	i.noteAgentRuntimeReplaced()

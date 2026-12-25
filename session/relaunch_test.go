@@ -139,6 +139,8 @@ type fakeStopper struct {
 	blind bool
 	err   error
 	calls int
+	// trusted counts the calls that took the #3413 trusting variant.
+	trusted int
 	// onClose runs while the stop is in progress.
 	onClose func()
 }
@@ -149,6 +151,11 @@ func (f *fakeStopper) CloseAndWaitForPaneExitReportingBlindness() (tmux.PaneStat
 		f.onClose()
 	}
 	return f.state, f.blind, f.err
+}
+
+func (f *fakeStopper) CloseAndWaitForPaneExitTrustingOwnGeneration() (tmux.PaneState, bool, error) {
+	f.trusted++
+	return f.CloseAndWaitForPaneExitReportingBlindness()
 }
 
 // A capture bound to the agent a relaunch stopped must record nothing from

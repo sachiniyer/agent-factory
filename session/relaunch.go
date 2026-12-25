@@ -339,9 +339,20 @@ func (i *Instance) relaunchLocalAgentReporting() (*RelaunchConversationReport, e
 // the abandoned conversation (#8581). Anything recorded before it is there
 // when the plan is made, which then resumes it. A refused stop retires
 // nothing: the agent it could not stop keeps its capture and its state.
+//
+// The stop trusts its own generation (#3413, #8851): a relaunch is the fourth
+// caller that owns this session's lifecycle for the whole call. Its only route
+// is localAgentServer.relaunchReporting, which holds agentOpMu across the stop
+// and the respawn, and every other operation in the agent-server that can start
+// a tmux session under this name — a swap, a handoff, an account swap, a move's
+// stop, and both arms of Launch (serializedLaunch) — takes the same lock, so no
+// same-name replacement can appear mid-sweep. A vanished agent's own leftovers,
+// such as a background script still looping on sleep, are then reaped instead
+// of refused on every attempt. Membership proof is unchanged: nothing without
+// kernel evidence of belonging to this pane is signalled.
 func stopThenRespawn(title string, ts paneStopper, wasAlive bool, retire func(), respawn func() error) error {
-	if err := confirmAgentStopped(title, ts, wasAlive); err != nil {
-		return err
+	if err := confirmAgentStopped(title, ts, wasAlive, true); err != nil {
+		return fmt.Errorf("%s %w", relaunchRefusalAdvice(title), err)
 	}
 	retire()
 	return respawn()
@@ -418,6 +429,7 @@ func (s *deadRemoteAgentServer) CanRelaunch() (bool, error) {
 // below can be tested without tmux.
 type paneStopper interface {
 	CloseAndWaitForPaneExitReportingBlindness() (tmux.PaneState, bool, error)
+	CloseAndWaitForPaneExitTrustingOwnGeneration() (tmux.PaneState, bool, error)
 }
 
 // confirmAgentStopped stops the agent's session and returns nil only when it
@@ -430,8 +442,16 @@ type paneStopper interface {
 //     dead agent, and its survivor sweep already ran inside the stop, so it
 //     proceeds — but the same shape for an agent that was just running means a
 //     detached child may still be writing, and refuses.
-func confirmAgentStopped(title string, ts paneStopper, wasAlive bool) error {
-	state, blind, closeErr := ts.CloseAndWaitForPaneExitReportingBlindness()
+//
+// trustOwnGeneration selects CloseAndWaitForPaneExitTrustingOwnGeneration, and
+// only a caller that owns this session's lifecycle for the whole call may pass
+// true (#3413): see stopThenRespawn. Every other caller passes false.
+func confirmAgentStopped(title string, ts paneStopper, wasAlive, trustOwnGeneration bool) error {
+	closeFn := ts.CloseAndWaitForPaneExitReportingBlindness
+	if trustOwnGeneration {
+		closeFn = ts.CloseAndWaitForPaneExitTrustingOwnGeneration
+	}
+	state, blind, closeErr := closeFn()
 	if state == tmux.PaneStateUnknown {
 		return fmt.Errorf("relaunch: cannot confirm %q's agent stopped (%v); not starting a replacement, because two agents writing the workspace at once would corrupt the work in it", title, closeErr)
 	}
@@ -442,4 +462,12 @@ func confirmAgentStopped(title string, ts paneStopper, wasAlive bool) error {
 		return fmt.Errorf("relaunch: failed to stop the agent for %q: %w", title, closeErr)
 	}
 	return nil
+}
+
+// relaunchRefusalAdvice is the first sentence of a refused relaunch (#8851):
+// what the user can do, before the evidence. The refusal reaches the web and
+// phone clients as the session's restore failure, where tmux names and /proc
+// paths are no use; the evidence that follows is for an operator.
+func relaunchRefusalAdvice(title string) string {
+	return fmt.Sprintf("%q was not restarted: af tries again on its own, and if it keeps failing, stop the leftover processes named at the end of this message from a shell tab in this session, or kill the session.", title)
 }
