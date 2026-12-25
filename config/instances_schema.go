@@ -185,7 +185,52 @@ func loadRepoInstancesForAll(repoID string) (raw json.RawMessage, missing bool, 
 	return json.RawMessage(data), false, nil
 }
 
+// marshalInstancesEnvelope writes the current envelope around data, a JSON
+// array of rows. A valid array takes the one-pass path (#8861); anything else
+// takes the decode-and-remarshal path, which also reports the error.
 func marshalInstancesEnvelope(data json.RawMessage) ([]byte, error) {
+	if out, ok := instancesEnvelopeFromValidArray(data); ok {
+		return out, nil
+	}
+	return marshalInstancesEnvelopeDecoded(data)
+}
+
+// instancesEnvelopeFromValidArray is marshalInstancesEnvelopeDecoded's output,
+// byte for byte, without its passes over the whole file: normalizeJSONRawArray
+// unmarshals and re-marshals every row, and MarshalIndent compacts and
+// validates each one again before indenting it. On a 10 MB file those passes
+// were most of the final save (#8861). Here the array is validated once, split,
+// and each row indented once.
+//
+// It declines (ok false) what it cannot reproduce exactly: input that is not a
+// valid array, and input holding a character encoding/json escapes when it
+// re-marshals a json.RawMessage (<, >, &, U+2028, U+2029), which json.Indent
+// copies as is. Rows json.Marshal wrote never hold those raw.
+func instancesEnvelopeFromValidArray(data json.RawMessage) ([]byte, bool) {
+	// Three scans rather than one ContainsAny: a non-ASCII set drops
+	// ContainsAny to decoding every rune of a 10 MB file.
+	if bytes.ContainsAny(data, "<>&") || bytes.Contains(data, []byte("\u2028")) ||
+		bytes.Contains(data, []byte("\u2029")) || !json.Valid(data) {
+		return nil, false
+	}
+	rows, ok := splitValidJSONArray(data)
+	if !ok {
+		return nil, false
+	}
+	for i, row := range rows {
+		var indented bytes.Buffer
+		if err := json.Indent(&indented, row, "    ", "  "); err != nil {
+			return nil, false
+		}
+		rows[i] = indented.Bytes()
+	}
+	out, _ := instancesEnvelopeFromRows(rows)
+	return out, true
+}
+
+// marshalInstancesEnvelopeDecoded is the general path: normalize the array
+// through a full decode, then MarshalIndent the envelope.
+func marshalInstancesEnvelopeDecoded(data json.RawMessage) ([]byte, error) {
 	instances, err := normalizeJSONRawArray(data, "instances")
 	if err != nil {
 		return nil, err

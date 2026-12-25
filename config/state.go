@@ -300,6 +300,11 @@ func LoadRepoInstances(repoID string) (json.RawMessage, error) {
 
 // LoadRepoInstancesWithReader preserves the storage envelope and empty-file
 // semantics while allowing lifecycle callers to impose a filesystem deadline.
+//
+// It returns the repo's rows as a JSON array whose whitespace is not
+// specified: a current-version file's array comes back as it sits in the
+// file, indented, and other files' arrays may come back compact (#8861).
+// Decode it; never compare, search, hash or size the bytes as text.
 func LoadRepoInstancesWithReader(repoID string, readFile func(string) ([]byte, error)) (json.RawMessage, error) {
 	path, err := repoInstancesPath(repoID)
 	if err != nil {
@@ -315,6 +320,13 @@ func LoadRepoInstancesWithReader(repoID string, readFile func(string) ([]byte, e
 	// Handle empty file (e.g. from interrupted write)
 	if len(bytes.TrimSpace(data)) == 0 {
 		return json.RawMessage("[]"), nil
+	}
+	// Bytes proved to be a well-formed current-version document skip the
+	// migration plan's full decode and re-marshal, the same #5169 fast path
+	// the daemon's loader and the row writer take (#8861). Anything else
+	// still meets the whole migration machinery.
+	if ProveJSONSchemaVersion(data, InstancesSchemaVersion) {
+		return instancesArrayInCurrentEnvelope(data)
 	}
 	return extractInstancesArray(data, path)
 }

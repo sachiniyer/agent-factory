@@ -828,9 +828,9 @@ func TestPruneApply_ResumeLeavesAnInvalidIntentInPlaceEvenWhenTheOriginalExists(
 			require.NotNil(t, inst.PruneIntent(), "the invalid intent was NOT discarded")
 			assert.DirExists(t, archived)
 			// And it is still on disk, not only in memory.
-			raw, err := config.LoadRepoInstances(repoID)
-			require.NoError(t, err)
-			assert.Contains(t, string(raw), "prune_intent")
+			stored, found := storedRowByTitle(t, repoID, inst.Title)
+			require.True(t, found)
+			assert.NotNil(t, stored.PruneIntent)
 			inst.ClearPruneIntent()
 		})
 	}

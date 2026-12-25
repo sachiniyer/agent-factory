@@ -377,9 +377,10 @@ type Manager struct {
 	// bypass of the limit, and when a due nudge its composer held may next be
 	// tried. In-memory, so a restart allows one more; guarded by m.mu.
 	agentMailWake map[string]agentMailWakeState
-	// savePhase names the step the final save is in (manager_storage.go), for
-	// the line logged if the save is abandoned at its deadline (#6976).
-	savePhase atomic.Pointer[string]
+	// savePhase names the step the final save is in and when it and the save
+	// began (manager_storage.go), for the line logged if the save is abandoned
+	// at its deadline or runs long (#6976, #8861).
+	savePhase atomic.Pointer[savePhaseMark]
 	// mailFlagDisplaced records, by stable session id, that an af ask
 	// question replaced a LIVE task-mail needs-you request — the only case
 	// settleAskAttention may hand that request back. A request the user had

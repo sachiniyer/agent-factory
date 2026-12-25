@@ -10,7 +10,6 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/sachiniyer/agent-factory/config"
 	"github.com/sachiniyer/agent-factory/mail"
 	"github.com/sachiniyer/agent-factory/session"
 )
@@ -401,9 +400,9 @@ func TestRestartDuringTheOutageReArmsFromTheMarker(t *testing.T) {
 	// Owed to the settlement retry, which writes under the session's op fence
 	// (Codex on #8677), and stored by the poll's next flush.
 	fx.m.FlushOwedSettlements()
-	raw, err := config.LoadRepoInstances(fx.repoID)
-	require.NoError(t, err)
-	assert.Contains(t, string(raw), "Do not resend it yet", "and stores it")
+	stored, found := storedRowByTitle(t, fx.repoID, inst.Title)
+	require.True(t, found)
+	assert.Contains(t, stored.LastPromptDeliveryNote, "Do not resend it yet", "and stores it")
 
 	fx.restart()
 	// Finding 4: the attached-session backstop admits the rebuilt settlement.
