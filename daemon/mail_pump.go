@@ -54,7 +54,7 @@ var taskMailAttentionAfter = 30 * time.Minute
 var taskMailHeldLogAfter = 5 * time.Minute
 
 // taskMailHeldRelogEvery is the least time between two lines about one hold
-// (#8821 review, P3 2). A reason that flips — a pane that repaints now and
+// (#8821). A reason that flips — a pane that repaints now and
 // then reads busy, then idle with a draft — would otherwise log every flip.
 var taskMailHeldRelogEvery = 10 * time.Minute
 
@@ -65,7 +65,7 @@ var mailPumpComposerRead = readTaskMailComposer
 // readTaskMailComposer reads the agent tab's composer: grid and cursor from
 // one tmux command list where the runtime can (a local session), its text
 // alone otherwise. Read afresh on each call, so the send guard re-reads both
-// under the op lock (#8685 item 2, point 5). A failed read is unreadable.
+// under the op lock (#8685). A failed read is unreadable.
 func readTaskMailComposer(inst *session.Instance) tmux.ComposerReading {
 	tabID := ""
 	for _, t := range inst.GetTabs() {
@@ -143,7 +143,7 @@ func (m *Manager) startMailPump() {
 	}
 	if !m.taskMailPumpOwed() {
 		// No pass will run to see the held mail gone, so end its holds here,
-		// or a later hold would inherit the old start (#8821 review, P3 1).
+		// or a later hold would inherit the old start (#8821).
 		m.endTaskMailHolds()
 		return
 	}
@@ -357,7 +357,7 @@ const (
 	taskMailHeldTerminal  = "a terminal is attached to it or typing into it"
 	taskMailHeldAttention = "it is waiting on another needs-you request"
 	// Named apart from a draft, so a Claude redraw af no longer reads shows
-	// up in the log as itself (#8685 item 2, point 3).
+	// up in the log as itself (#8685).
 	taskMailHeldUnreadable = "af cannot read its input box (no composer row, or the cursor is outside it)"
 	taskMailHeldComposer   = "its input box holds text (a draft, or something af cannot read)"
 )
@@ -370,7 +370,7 @@ const (
 // rather than an explicit `mail` choice. Only then may text with the cursor at
 // the start of the input — Claude's undimmed ghost text, or a draft whose
 // cursor was moved home — be nudged: that is what today's typed delivery
-// would have done to it, with the whole prompt (#8685 item 2).
+// would have done to it, with the whole prompt (#8685).
 func (m *Manager) taskMailNudgeHeld(repoID string, inst *session.Instance, defaultOnly bool) string {
 	if !inst.Started() {
 		return taskMailHeldNoRuntime

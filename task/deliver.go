@@ -58,7 +58,7 @@ func (t Task) DeliversMail() bool {
 // MailNudgeProven reports whether the mail default may choose mail for a
 // session running agent: the pump must provably reach it in every state it
 // idles in — fresh, after a turn, holding typed text — in every theme
-// (#8685 item 2, point 1). Claude is proven on real captures in dark, light,
+// (#8685). Claude is proven on real captures in dark, light,
 // light-daltonized, light-ansi and NO_COLOR (session/tmux testdata,
 // TestMailNudgeProvenMatchesTheComposerProof). Codex has only a dark idle
 // capture so far, so it stays typed by default; an explicit `mail` still
@@ -86,7 +86,7 @@ func ResolveDelivery(stored, target, agent string, promptBytes int) string {
 }
 
 // DeliverDefaultSummary is the one phrase every surface uses for a task with
-// no stored choice (#8685 review, P3): the CLI help, af tasks show, the TUI
+// no stored choice (#8685): the CLI help, af tasks show, the TUI
 // and web pickers, the agent skill text and docs/tasks.md.
 // TestDeliverDefaultSummaryIsSharedByEverySurface pins the copies that cannot
 // import it.

@@ -6,7 +6,7 @@
 import { errorText, isMutationCommittedError, isMutationOutcomeUncertain } from "./api.js";
 import { MoveHeldError, type MoveResult } from "./move_api.js";
 
-/** Where a failed move is reported (#8656 7b review). The move takes minutes,
+/** Where a failed move is reported (#8656). The move takes minutes,
  *  so its dialog may be gone (Esc, a backdrop tap) by the time it fails: a
  *  committed move is a confirmed outcome; a reply that never came (a dropped
  *  connection, a backgrounded phone) is an uncertain one, never a failure; a

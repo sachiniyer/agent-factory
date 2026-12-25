@@ -222,8 +222,8 @@ export function showNotice(slot: HTMLElement, notice: TabNotice | null, tabId: s
   slot.hidden = false;
 }
 
-// --- the preview listener's *.localhost origins (#1856), moved here from the
-// shell with the pool (#8816) so the shell bundle stays within its budget -------
+// --- the preview listener's *.localhost origins (#1856), kept out of the shell
+// so the shell bundle stays within its budget (#8816) ---------------------------
 
 /**
  * Asks the daemon for a web tab's own PREVIEW ORIGIN (#1856 step 3b), or "" when
@@ -245,8 +245,8 @@ export function showNotice(slot: HTMLElement, notice: TabNotice | null, tabId: s
  * "" is the everyday answer, not an error: `preview_listen_addr` is empty by default,
  * so unless an operator opted in there is no preview listener, and the caller keeps
  * the same-origin sandboxed mirror. A transport/auth failure returns "" too — this is
- * an ENHANCEMENT path, and the fallback it degrades to is the behavior every release
- * before this one had, so a failure here must never cost the user their preview.
+ * an ENHANCEMENT path that degrades to the mirror, so a failure here must never cost
+ * the user their preview.
  */
 export async function fetchPreviewOrigin(sessionId: string, tabId: string, token: string): Promise<string> {
   const url = `/v1/preview-auth?session=${encodeURIComponent(sessionId)}&tab=${encodeURIComponent(tabId)}`;
@@ -306,7 +306,7 @@ const previewReachable = new Map<string, Promise<boolean>>();
  *  the exact frame this created — so nothing else on the page can forge a yes.
  *
  *  Fails CLOSED: any timeout, error, or unexpected sender leaves the pane on the
- *  same-origin mirror, which is the behavior every release before this one had.
+ *  same-origin mirror, which needs no extra origin.
  *
  *  `fresh` is the user-initiated ↻ / Retry path (threaded from `load(true)` the same
  *  way it nulls `previewSrcOnce`): it bypasses the cache and re-probes this port. See
@@ -334,7 +334,7 @@ export function editorOriginReachable(origin: string, fresh = false): Promise<bo
   }
   // allow-same-origin: the probe page is the daemon's own, on an origin separate
   // from the web UI, and it must round-trip a cookie the way the tab's own frame
-  // will (#8819 review), which an opaque-origin frame cannot.
+  // will (#8819), which an opaque-origin frame cannot.
   return framedReachable(key, new URL(EDITOR_PROBE_PATH, origin).href, EDITOR_PROBE_MESSAGE, fresh, "allow-scripts allow-same-origin");
 }
 
