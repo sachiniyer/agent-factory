@@ -54,6 +54,18 @@ package tmux
 // modes are reset on both sides of the 1049l switch — the scroll region because
 // emulators disagree on whether DECSTBM margins are shared or per-buffer, the
 // keyboard modes because kitty specifies them as per-screen.
+//
+// DECSTBM homes the cursor, so each scroll-region reset is wrapped in DECSC/DECRC
+// (ESC 7 / ESC 8). Without that the second reset parks the MAIN-screen cursor at
+// the top-left after 1049l put it back where the shell left it: the CLI's prompt
+// then resumes at row 0, and in the TUI the next 1049h saves that homed cursor,
+// so quitting af erases the whole main screen from there (#8868). The first
+// reset is wrapped too because the pane program may already have left the alt
+// screen: then 1049l either does nothing (Alacritty, WezTerm, kitty) or restores
+// the main slot (xterm, Ghostty), which this ESC 7 has just set to the current
+// cursor. Otherwise ESC 7 on the alt buffer writes a per-buffer slot (or tmux's
+// own DECSC slot), never the one 1049l restores the main cursor from, and on the
+// main buffer the second ESC 7 runs after 1049l has read it.
 const NeutralTerminalRestore = "" +
 	"\x1b[?1003l\x1b[?1002l\x1b[?1000l" + // all mouse tracking variants off
 	"\x1b[?1015l\x1b[?1006l\x1b[?1005l" + // all mouse encoding extensions off
@@ -63,9 +75,9 @@ const NeutralTerminalRestore = "" +
 	"\x1b[>4;0m" + // xterm modifyOtherKeys off
 	"\x1b[?1l\x1b>" + // cursor keys and keypad back to normal mode
 	"\x1b[?7h" + // autowrap back on (xterm default)
-	"\x1b[r" + // scroll region = full screen (current buffer)
+	"\x1b7\x1b[r\x1b8" + // scroll region = full screen (current buffer), cursor kept
 	"\x1b[?1049l" + // back to the main screen buffer (no-op if already there)
-	"\x1b[r" + // scroll region again on the main buffer
+	"\x1b7\x1b[r\x1b8" + // scroll region again on the main buffer, cursor kept
 	"\x1b[=0;1u" + // kitty keyboard protocol off again: the main buffer has its own stack
 	"\x1b[>4;0m" + // modifyOtherKeys again, in case it too is per-buffer
 	"\x1b[0m" + // SGR attributes reset
