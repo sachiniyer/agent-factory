@@ -3,6 +3,8 @@ package tmux
 import (
 	"strings"
 	"testing"
+
+	"github.com/charmbracelet/x/vt"
 )
 
 // TestNeutralTerminalRestore_ResetsKeyboardEncoding pins the half of the neutral
@@ -83,5 +85,43 @@ func TestNeutralTerminalRestore_Ordering(t *testing.T) {
 		if i > j {
 			t.Errorf("%q must come before %q: %s", tc.first, tc.then, tc.why)
 		}
+	}
+}
+
+// TestNeutralTerminalRestore_KeepsTheShellCursor is `af sessions attach` from a
+// shell: the pane stream enters the alt screen (or does not), may set a scroll
+// region, and the detach writes the neutral restore. The shell's lines must
+// survive and its prompt must resume where it was, not at the top-left: DECSTBM
+// homes the cursor, and an unbracketed reset on the main buffer did exactly that
+// (#8868).
+func TestNeutralTerminalRestore_KeepsTheShellCursor(t *testing.T) {
+	for _, tc := range []struct {
+		name, stream string
+		fromStream   bool // the stream moved the main cursor itself: keep it there
+	}{
+		{"alt screen", "\x1b[?1049h\x1b[2J\x1b[Hpane frame", false},
+		{"alt screen with a scroll region", "\x1b[?1049h\x1b[2J\x1b[Hpane frame\x1b[2;5r\x1b[4;1Hin region", false},
+		{"main screen with a scroll region", "\x1b[2;5r\x1b[4;3H", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			emu := vt.NewEmulator(40, 10)
+			_, _ = emu.WriteString("old output\r\n$ af sessions attach x\r\n")
+			before := emu.CursorPosition()
+			_, _ = emu.WriteString(tc.stream)
+			if tc.fromStream {
+				before = emu.CursorPosition()
+			}
+			_, _ = emu.WriteString(NeutralTerminalRestore)
+
+			lines := strings.Split(emu.String(), "\n")
+			for i, want := range []string{"old output", "$ af sessions attach x"} {
+				if got := strings.TrimRight(lines[i], " "); got != want {
+					t.Errorf("line %d = %q, want %q", i, got, want)
+				}
+			}
+			if got := emu.CursorPosition(); got != before {
+				t.Errorf("cursor = %v after detach, want %v where the shell left it", got, before)
+			}
+		})
 	}
 }
