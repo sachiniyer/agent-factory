@@ -26,10 +26,12 @@ type TreeCPUMember struct {
 //     CHILDREN's subtrees are, so the server's own poll/probe CPU stays out;
 //   - the probes af runs to observe stay out twice over: they are
 //     `exec tmux …` children of the agent-server, and a DIRECT child of the
-//     agent-server carrying comm "tmux" is by construction af's own probe —
-//     a user's tmux server is never the agent-server's child (the workspace
-//     server is the one being walked, and a user-spawned server forks under
-//     a pane shell, inside a pane's subtree);
+//     agent-server carrying comm "tmux", or "tmux: client" once the client
+//     has renamed itself shortly after exec (#8859), is by construction af's
+//     own probe — a user's tmux server is never the agent-server's child (the
+//     workspace server is the one being walked, and a user-spawned server
+//     forks under a pane shell, inside a pane's subtree). "tmux: server" is
+//     not a probe name and stays counted;
 //   - the tmux server itself contributes nothing. Its own CPU is the probe
 //     traffic it services — capture-pane, display-message, list-panes on
 //     every sweep tick — plus its reaped jobs: instrumentation, not pane
@@ -177,8 +179,11 @@ func WorkspaceTreeCPU(snap map[int]Process, serverPID int, serverStartID uint64,
 		}
 		// Agent-server children: the supervised-outside-panes subtree roots
 		// (code-server et al.) — except af's own probe execs, which are
-		// direct children carrying comm "tmux".
-		if p.PPID == agentPID && p.Comm != "tmux" && !seen[p.PID] {
+		// direct children carrying comm "tmux", or "tmux: client" once the
+		// client renames itself. A snapshot taken after the rename used to
+		// count the probe, which then exited before its clock was read and
+		// failed the whole sample (#8859).
+		if p.PPID == agentPID && !isAFProbeComm(p.Comm) && !seen[p.PID] {
 			seen[p.PID] = true
 			memberProcs = append(memberProcs, p)
 		}
@@ -600,4 +605,12 @@ func WorkspaceTreeCPU(snap map[int]Process, serverPID int, serverStartID uint64,
 		}
 	}
 	return total, members, nil
+}
+
+// isAFProbeComm reports whether a direct child of the agent-server is one of
+// af's own `exec tmux …` probes by its task name: "tmux" right after exec,
+// "tmux: client" once the client has renamed itself. "tmux: server" is not a
+// probe name; IsTmuxTaskName would admit it, so it is not used here.
+func isAFProbeComm(comm string) bool {
+	return comm == "tmux" || comm == "tmux: client"
 }
