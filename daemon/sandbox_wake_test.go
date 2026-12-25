@@ -4,8 +4,9 @@ package daemon
 // this machine only when its agent-server serves composer frames AND it can
 // read its mail (a live recorded callback), through the one shared test
 // mailWakeReachable. A sandbox without the frame route reads as "cannot
-// tell": no wake, tasks still typed. A paused sandbox is never resumed by
-// mail the default stored, and is typed instead at fire time.
+// tell": no wake, tasks still typed. A sandbox paused at fire time is
+// typed; task mail held until after a pause resumes it once per batch; agent
+// mail never resumes one.
 
 import (
 	"testing"
@@ -99,11 +100,14 @@ func TestSandboxWake_TaskDefaultMailsAnAdvertisedSandboxThatCanReadItsMail(t *te
 	assert.Equal(t, task.DeliverPrompt, g.mgr.resolveTaskDelivery(g.repoA, r, false), "a target af would create is typed")
 }
 
-// Mail the default stored never resumes a paused sandbox; an explicit
-// --deliver mail still does, once per batch, as it always has.
-func TestSandboxWake_OnlyExplicitTaskMailResumesAPausedSandbox(t *testing.T) {
+// Agent mail never resumes a paused sandbox. Task mail does, once per batch,
+// whichever mode stored it: default mail stored while the sandbox was awake
+// and held by a draft, then left behind by an idle-pause, gets exactly one
+// resume and then the nudge, as the typed run would have reached it.
+func TestSandboxWake_HeldDefaultTaskMailResumesAPausedSandboxOnce(t *testing.T) {
 	f := newMailFixture(t)
 	p := stubPump(t, f)
+	now := wakeClock(t, f)
 	wakes := 0
 	origWake := mailPumpWake
 	mailPumpWake = func(*Manager, string, *session.Instance) { wakes++ }
@@ -111,20 +115,39 @@ func TestSandboxWake_OnlyExplicitTaskMailResumesAPausedSandbox(t *testing.T) {
 	f.offBox(t, f.me, "ref-1", true, true)
 	advertiseComposerFrames(t, f.me)
 	f.me.SetStatusForTest(session.Ready)
-	f.me.ReconcilePaused(&session.PausedData{Since: time.Now(), Reason: "idle for 15m"})
+	paused := &session.PausedData{Since: time.Now(), Reason: "idle for 15m"}
 
+	f.me.ReconcilePaused(paused)
+	f.agentMail(t, "peer", "me", mail.TypeDone)
+	*now = now.Add(agentMailQuietWindow)
+	f.mgr.pumpTaskMail()
+	assert.Zero(t, wakes, "agent mail never resumes a paused sandbox")
+
+	// Awake: default task mail is stored and held by a draft.
+	f.me.ReconcilePaused(nil)
+	p.composerEmpty = false
 	box, err := f.mgr.mailStoreFor(f.repoA)
 	require.NoError(t, err)
 	_, err = box.store.Append(mail.Message{From: "task:nightly", To: "me", Recipients: []string{"me"},
 		Type: mail.TypeMessage, Subject: "s", Body: "b", Payload: taskMailDefaultPayload})
 	require.NoError(t, err)
-	f.agentMail(t, "peer", "me", mail.TypeDone)
 	f.mgr.pumpTaskMail()
-	assert.Zero(t, wakes, "default mail and agent mail never resume it")
-	assert.Empty(t, p.sends)
+	require.Empty(t, p.sends, "the draft holds it")
+	require.Zero(t, wakes)
 
-	f.taskMail(t, "me", "explicit")
-	f.mgr.pumpTaskMail()
-	assert.Equal(t, 1, wakes, "explicit mail resumes it, as before")
+	// The sandbox idle-pauses before the nudge: one resume, not one per pass.
+	f.me.ReconcilePaused(paused)
+	for i := 0; i < 3; i++ {
+		f.mgr.pumpTaskMail()
+	}
+	assert.Equal(t, 1, wakes, "exactly one resume for the batch")
 	assert.Empty(t, p.sends, "nothing is typed while paused")
+
+	// Resumed and the draft gone: the nudge covers the task mail and the agent mail.
+	f.me.ReconcilePaused(nil)
+	p.composerEmpty = true
+	f.mgr.pumpTaskMail()
+	require.Len(t, p.sends, 1)
+	assert.Equal(t, "You have 2 new af messages. Run: af mail check", p.sends[0].Prompt)
+	assert.Equal(t, 1, wakes)
 }

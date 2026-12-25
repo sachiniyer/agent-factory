@@ -57,7 +57,7 @@ func (m *Manager) resolveTaskDelivery(repoID string, req DeliverPromptRequest, e
 	// session can read its mail (mailWakeReachable): this machine, or a
 	// sandbox whose agent-server serves composer frames and that has a live
 	// af callback (#8235). A paused sandbox is typed, as before the default:
-	// the typed run resumes it, and mail alone never does.
+	// the typed run resumes it at once.
 	if inst == nil || !m.mailWakeReachable(inst) || inst.IsPaused() || inst.PauseTransitioning() {
 		return task.DeliverPrompt
 	}

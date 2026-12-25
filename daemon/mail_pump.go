@@ -303,12 +303,11 @@ func (m *Manager) pumpSessionMail(repoID string, box *mailBox, inst *session.Ins
 		covered := append(append([]mail.Message(nil), pending...), agentPending...)
 		if inst.IsPaused() || inst.PauseTransitioning() {
 			held = taskMailHeldPaused
-			// Only an explicit --deliver mail resumes a paused sandbox, as it
-			// always has: mail the default stored never does, since a target
-			// paused at fire time is typed instead (resolveTaskDelivery).
-			if newest := newestExplicitTaskMail(pending); newest != "" {
-				m.wakePausedForTaskMail(repoID, inst, newest)
-			}
+			// Task mail resumes a paused sandbox once per batch, whichever
+			// mode stored it: mail stored while the sandbox was awake and
+			// held (busy, a draft) must still reach it, as the typed run
+			// would have. Agent mail never does (the branch below).
+			m.wakePausedForTaskMail(repoID, inst, pending[len(pending)-1].ID)
 		} else if marked, why := m.nudgeTaskMail(repoID, box, inst, total, covered); !marked {
 			held = why
 		} else {
@@ -341,17 +340,6 @@ func (m *Manager) pumpSessionMail(repoID string, box *mailBox, inst *session.Ins
 	m.noteTaskMailHold(repoID, inst, held)
 	m.flagTaskMail(repoID, box, inst, taskMail, held)
 	m.settleTaskMailAttention(repoID, box, inst)
-}
-
-// newestExplicitTaskMail is the id of the newest message in pending that an
-// explicit mail delivery stored rather than the mail default, or "".
-func newestExplicitTaskMail(pending []mail.Message) string {
-	for i := len(pending) - 1; i >= 0; i-- {
-		if !isDefaultTaskMail(pending[i]) {
-			return pending[i].ID
-		}
-	}
-	return ""
 }
 
 // unhandledTaskMail is the task mail (isTaskMail) among recipient's

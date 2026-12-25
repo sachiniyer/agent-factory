@@ -331,7 +331,7 @@ that agent, and a session whose running agent and relaunch command disagree is t
 | Target | What the run does |
 |---|---|
 | A session on this machine running claude | Mailed, then woken as below |
-| A session on another machine (sandbox, hook, ssh) running claude, whose agent-server reports its input box (this release or later) and that holds a live af callback | Mailed, then woken as below. If it is idle-paused when the task fires it is typed into, which resumes it: mail alone never resumes a sandbox |
+| A session on another machine (sandbox, hook, ssh) running claude, whose agent-server reports its input box (this release or later) and that holds a live af callback | Mailed, then woken as below. If it is idle-paused when the task fires it is typed into, which resumes it |
 | Any other session on another machine (an older agent-server, docker, no af callback) | Typed into, as before: the wake reads the pane's cursor, which af reads off this machine only through an agent-server that reports it. An explicit `mail` still reaches one that holds a live af callback |
 | A session running codex | Typed into, as before, for now: af has not yet proven it can wake codex in every theme and state. An explicit `mail` still reaches it |
 | A session running gemini, aider, amp, opencode or devin | Typed into, as before. af cannot prove these composers empty (gemini's empty composer reads as a draft; the others have no captured composer), so the wake line could never be typed and the mail would wait for the 30-minute flag |
@@ -466,9 +466,9 @@ anything is created.
   one that fails or times out holds the nudge and that session is not read again for 30
   seconds, so a sandbox that stops answering does not hold up nudges to other sessions.
   The read is not activity: it never resets a sandbox's idle-pause window and never
-  resumes a paused one. Only an explicit `--deliver mail` resumes an idle-paused sandbox,
-  once per batch of new mail, as it always has; mail the default stored and agent mail
-  wait until something else resumes it.
+  resumes a paused one. Task mail, explicit or default, resumes an idle-paused sandbox
+  once per batch of new mail, so mail that waited past a pause still arrives; agent mail
+  never does, and waits until something else resumes it.
 
 `--deliver prompt` on `update` switches to typing, and `--deliver ""` returns a task to the
 default. A task with an explicit `mail` is not allowed to lose its target:

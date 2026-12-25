@@ -21,11 +21,12 @@ consult the relevant notes below when preparing the announcement.
 - The same strict rules apply: never into a box that holds text, and never when af
   cannot tell. A read that fails or takes over 5 seconds holds the nudge, and that
   sandbox is not read again for 30 seconds.
-- **Mail never resumes a paused sandbox.** Reading the input box is not activity, so it
-  does not reset the idle-pause window. A task whose target is idle-paused when it fires
-  is typed into, which resumes it, as before. Mail the default stored and agent mail wait
-  for the sandbox to be resumed by something else. An explicit `--deliver mail` still
-  resumes it once per batch, as it did before.
+- **Agent mail never resumes a paused sandbox.** Reading the input box is not activity,
+  so it does not reset the idle-pause window. A task whose target is idle-paused when it
+  fires is typed into, which resumes it, as before. Task mail that was stored while the
+  sandbox was awake and then waited (a busy agent, a draft) past an idle-pause resumes it
+  once per batch, whichever mode stored it, so it still arrives as the typed run would
+  have. Agent mail waits for the sandbox to be resumed by something else.
 
 ## Agent mail wakes its recipient (#8235)
 
