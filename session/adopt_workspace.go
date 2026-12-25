@@ -1,6 +1,7 @@
 package session
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"path"
@@ -541,6 +542,13 @@ func (i *Instance) AdoptExistingWorktree(worktreePath string) error {
 // the program, flags and resume rewrite are the ones every other relaunch uses,
 // and it creates nothing: no worktree, no hook.
 func (i *Instance) LaunchAdopted(conv *AgentConversationData) error {
+	return i.LaunchAdoptedContext(context.Background(), conv)
+}
+
+// LaunchAdoptedContext is LaunchAdopted for a caller whose request can go away
+// (#8853): once agentOpMu is held, an adopted launch whose ctx is done starts
+// nothing and returns, as localAgentServer.LaunchContext does.
+func (i *Instance) LaunchAdoptedContext(ctx context.Context, conv *AgentConversationData) error {
 	b, ok := i.currentBackend().(*LocalBackend)
 	if !ok {
 		return fmt.Errorf("adopted launch: session %q has no local runtime", i.Title)
@@ -550,6 +558,9 @@ func (i *Instance) LaunchAdopted(conv *AgentConversationData) error {
 	if s, ok := i.AgentServer().(*localAgentServer); ok {
 		s.agentOpMu.Lock()
 		defer s.agentOpMu.Unlock()
+	}
+	if err := abandonedLaunch(ctx); err != nil {
+		return err
 	}
 	return i.launchAdoptedWith(conv, func() error { return adoptedRespawn(b, i) })
 }
