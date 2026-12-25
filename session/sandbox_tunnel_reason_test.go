@@ -1,6 +1,8 @@
 package session
 
 import (
+	"bufio"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -9,6 +11,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/sachiniyer/agent-factory/internal/watchlifeline"
 )
 
 // The ssh stand-in for #8823: what a real ssh does when its peer stops
@@ -111,4 +115,34 @@ func TestTunnelExitErrDirectSpawnKeepsWaitStatus(t *testing.T) {
 	waitTunnelExited(t, child)
 	assert.EqualError(t, tunnelExitErr(child),
 		"exit status 255; the tunnel's ssh last wrote: Timeout, server sb.example not responding.")
+}
+
+// TestTunnelStderrLastLineDropsControls: the stderr line goes to daemon.log,
+// so terminal controls a wrapper wrote must not reach whoever tails it — no
+// screen clear, no window title, no carriage return hiding what came before.
+func TestTunnelStderrLastLineDropsControls(t *testing.T) {
+	var tail tunnelStderrTail
+	_, _ = tail.Write([]byte("first\n\x1b[2J\x1b]0;pwned\x07red\x1b[31mX\rOVER\x7f\u009b\tend\n"))
+	assert.Equal(t, "[2J]0;pwnedred[31mXOVER\tend", tail.lastLine())
+}
+
+// TestTunnelLifelineSSHResultReadsThroughAckReader pins the same-read case: an
+// ssh that exits at once lands its status in the same read as the start ack,
+// so it sits in the ack reader's buffer, not in the pipe. Reading the pipe
+// afresh would lose it.
+func TestTunnelLifelineSSHResultReadsThroughAckReader(t *testing.T) {
+	r, w, err := os.Pipe()
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = r.Close() })
+	_, err = w.WriteString(watchlifeline.AckStarted + "\n" + watchlifeline.AckExited + "255\n")
+	require.NoError(t, err)
+	require.NoError(t, w.Close())
+
+	acks := bufio.NewReader(r)
+	line, err := acks.ReadString('\n')
+	require.NoError(t, err)
+	require.Equal(t, watchlifeline.AckStarted+"\n", line)
+
+	ll := &tunnelLifeline{ackR: r, acks: acks}
+	assert.EqualError(t, ll.sshResult(errors.New("signal: killed")), "ssh exited with status 255")
 }

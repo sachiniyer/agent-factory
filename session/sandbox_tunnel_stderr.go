@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/sachiniyer/agent-factory/internal/credscrub"
 	"github.com/sachiniyer/agent-factory/internal/watchlifeline"
@@ -41,15 +42,15 @@ func (t *tunnelStderrTail) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-// lastLine is the last non-blank line written so far, scrubbed of anything
-// shaped like a credential (a ProxyCommand wrapper may print one), and
-// shortened to one readable line.
+// lastLine is the last non-blank line written so far, stripped of terminal
+// control characters, scrubbed of anything shaped like a credential (a
+// ProxyCommand wrapper may print one), and shortened to one readable line.
 func (t *tunnelStderrTail) lastLine() string {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	lines := bytes.Split(bytes.TrimRight(t.buf, "\r\n\t "), []byte("\n"))
 	for i := len(lines) - 1; i >= 0; i-- {
-		line := strings.TrimSpace(string(lines[i]))
+		line := strings.TrimSpace(dropControls(string(lines[i])))
 		if line == "" {
 			continue
 		}
@@ -61,6 +62,19 @@ func (t *tunnelStderrTail) lastLine() string {
 		return line
 	}
 	return ""
+}
+
+// dropControls removes terminal control characters — C0 except tab, DEL and
+// C1 — so a line headed for daemon.log cannot clear the screen, retitle the
+// window or overwrite itself with a carriage return for whoever tails it.
+// The ssh client or a ProxyCommand wrapper wrote it, not af.
+func dropControls(s string) string {
+	return strings.Map(func(r rune) rune {
+		if r != '\t' && unicode.IsControl(r) {
+			return -1
+		}
+		return r
+	}, s)
 }
 
 // withTunnelStderr adds the last line child's ssh wrote to err, when there is
