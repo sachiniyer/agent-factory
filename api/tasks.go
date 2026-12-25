@@ -141,6 +141,11 @@ var tasksAddCmd = &cobra.Command{
 		"current directory's git repository (a linked worktree resolves to its main " +
 		"repository). The resolved project is echoed back as `project_path` so the " +
 		"binding is visible at creation rather than inferred later.\n\n" +
+		"With --target-session and no --deliver, each run is " + task.DeliverDefaultSummary + ". " +
+		"Mail stores the prompt from task:<id>, and the session is told to run af mail " +
+		"check once it is idle. --deliver mail fixes mail; --deliver prompt fixes typing " +
+		"and is the way back to it. Tasks added before this default follow it too unless " +
+		"they chose a mode.\n\n" +
 		"Outside a git repository, --repo is required — the binding is never guessed. " +
 		"A current directory that resolves to a clone inside af's own home is refused " +
 		"as a stray checkout (#1891); pass --repo to name the intended project.\n\n" +
@@ -246,12 +251,10 @@ var tasksAddCmd = &cobra.Command{
 				return jsonError(err)
 			}
 		}
-		// Same rule for mail delivery: an older daemon would drop the mode and
-		// every run would keep typing into the session.
-		if s.DeliversMail() {
-			if err := requireTaskDeliverMail(); err != nil {
-				return jsonError(err)
-			}
+		// Same rule for an explicit delivery mode: an older daemon would drop
+		// mail, or store prompt as no choice (daemon.RequireTaskDeliver).
+		if err := requireTaskDeliver(s.Deliver); err != nil {
+			return jsonError(err)
 		}
 
 		// Route the write through the daemon: it owns scheduling and reloads its
@@ -593,14 +596,12 @@ var tasksUpdateCmd = &cobra.Command{
 		if cmd.Flags().Changed("on-complete") {
 			patch.OnComplete = strPtr(taskUpdateOnCompleteFlag)
 		}
-		// --deliver prompt is a meaningful value (revert to typing), so this
+		// --deliver "" is a meaningful value (back to the default), so this
 		// gates on the flag being passed, like --on-complete.
 		if cmd.Flags().Changed("deliver") {
 			patch.Deliver = strPtr(taskUpdateDeliverFlag)
-			if task.CanonicalDeliver(taskUpdateDeliverFlag) == task.DeliverMail {
-				if err := requireTaskDeliverMail(); err != nil {
-					return jsonError(err)
-				}
+			if err := requireTaskDeliver(taskUpdateDeliverFlag); err != nil {
+				return jsonError(err)
 			}
 		}
 		// --host "" clears the pick, so this gates on the flag being passed too.

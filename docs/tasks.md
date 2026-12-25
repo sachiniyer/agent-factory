@@ -18,7 +18,7 @@ Tasks are hosted by the agent-factory daemon, which starts automatically wheneve
 
 When `target_session` is set, the session title is looked up in the task's own repo (a same-titled session in an unrelated repo can never receive the prompt). If no session with that title exists at fire time, it is **auto-created** with the task's `project_path`/`program` and the rendered prompt as its initial prompt — same behavior as `af sessions send-prompt --create`.
 
-A targeted task can also choose **how** the prompt arrives: typed into the session's composer (`deliver: prompt`, the default) or stored as af mail for the session to read (`deliver: mail`) — see [Delivering as mail](#delivering-as-mail).
+A targeted task also has a **how**: stored as af mail for the session to read (`deliver: mail`) or typed into the session's composer (`deliver: prompt`). With neither set — the default, and every task written before the field existed — a run is mailed when the target is an existing claude session on this machine, otherwise typed into it (a missing target is created with the prompt) — see [Delivering as mail](#delivering-as-mail). `deliver: prompt` is the way back to typing every run.
 
 ## Worked examples
 
@@ -148,7 +148,7 @@ The Tasks pane saves when you close it. Until then a toggled (`x`) or edited tas
 | `watch_cmd` | Event trigger — long-running command; each stdout line fires the task (exactly one of `cron_expr` / `watch_cmd`) |
 | `target_session` | Deliver into this session by title (auto-created if missing). Empty = create a new session per fire |
 | `max_concurrent_runs` | Cap on how many sessions this watch task may have in flight at once. `0` (the default) = unlimited. Excess events are queued in order and delivered as sessions finish, rather than spawning more runs (subject to the durable queue's retention limits). Watch tasks with an empty `target_session` only (see [Limiting concurrent sessions](#limiting-concurrent-sessions)) |
-| `deliver` | How a run reaches `target_session`: `prompt` (the default; absent on disk) types the rendered prompt into the session, `mail` stores it as af mail from `task:<id>`. `mail` requires a `target_session` that can receive mail (not `human`), and its prompt must fit af mail's 64 KiB body limit (see [Delivering as mail](#delivering-as-mail)) |
+| `deliver` | How a run reaches `target_session`: `mail` stores the rendered prompt as af mail from `task:<id>`, `prompt` types it into the session. Absent (the default) decides per run: mailed when the target is an existing claude session on this machine, otherwise typed into it (a missing target is created with the prompt) (see [Delivering as mail](#delivering-as-mail)). An explicit `mail` requires a `target_session` that can receive mail (not `human`), and its prompt must fit af mail's 64 KiB body limit |
 | `on_complete` | What happens to a session this task spawned once its run finishes: `keep` (the default — leave it in place), `archive`, or `kill`. Rejected on a `target_session` task, whose session exists to be reused (see [What happens to a run's session](#what-happens-to-a-runs-session)) |
 | `host` | Listed host (from your global [`hosts`](configuration.md) list) to place the sessions this task creates on, over ssh; empty uses the repo's backend, then local. Task sessions never follow your [`default_backend`](configuration.md) setting, so setting it does not move a task that already exists. A name not in the list is refused on add or update, and `--host ""` on `update` clears it |
 | `project_path` | Repo the task operates on; also the watch script's working directory |
@@ -313,15 +313,49 @@ Pick the cap from what a run actually costs. If each event triggers an expensive
 
 ## Delivering as mail
 
-By default a targeted task types its prompt into the target session's composer and
-presses Enter, whatever the agent is doing. With `--deliver mail` the daemon instead
-stores the rendered prompt as one af mail message — from `task:<id>`, subject the task's
-name — and lets the session read it when it is ready:
+A mailed run stores the rendered prompt as one af mail message — from `task:<id>`,
+subject the task's name — and lets the session read it when it is ready, instead of
+typing it into the composer and pressing Enter whatever the agent is doing:
 
 ```bash
 af tasks add --name "Nightly review" --cron "0 2 * * *" --target-session captain \
-  --deliver mail --prompt "Review yesterday's merged PRs and file issues for regressions"
+  --prompt "Review yesterday's merged PRs and file issues for regressions"
 ```
+
+**Mail is the default for a target that can read it and be woken.** A task with no
+`deliver` set — including every task written before the field existed — resolves at each
+run. The agent is the one the session's launch command really starts, with
+`program_overrides` applied: an override that points `claude` at another agent counts as
+that agent, and a session whose running agent and relaunch command disagree is typed into.
+
+| Target | What the run does |
+|---|---|
+| A session on this machine running claude | Mailed, then woken as below |
+| A session on another machine (ssh, sandbox, hook, docker) | Typed into, as before: the wake reads the pane's cursor, which af cannot read off this machine. An explicit `mail` still reaches one that holds a live af callback |
+| A session running codex | Typed into, as before, for now: af has not yet proven it can wake codex in every theme and state. An explicit `mail` still reaches it |
+| A session running gemini, aider, amp, opencode or devin | Typed into, as before. af cannot prove these composers empty (gemini's empty composer reads as a draft; the others have no captured composer), so the wake line could never be typed and the mail would wait for the 30-minute flag |
+| A session running any other program (a custom command) | Typed into |
+| A missing target | Auto-created with the prompt, as before. A freshly started agent's composer shows a hint af cannot prove empty in every theme (Claude's light themes and `NO_COLOR` draw it undimmed), so a session created without its prompt could wait forever for the nudge. Later runs to the session it created follow the rows above |
+| A title that cannot own a mailbox (`human`, a group, a `task:` address) | Typed into |
+| A rendered prompt over af mail's 64 KiB body limit | Typed into |
+| Lost, Dead, Archived or being deleted | Refused exactly as prompt mode refuses it, and counted toward `target-lost` |
+| No `target_session` | Unchanged: a new session per run, started with the prompt |
+
+**The way back is `--deliver prompt`.** To keep a task typing its prompt into the target
+on every run, as it did before this default, run
+`af tasks update <id-or-name> --deliver prompt` (or pick "Type into the session" in the task
+form). The choice is stored, so later changes to the default do not move the task. Releases
+v1.0.388–v1.0.392 stored that choice as no choice. On upgrade, af restores `prompt` once for
+every task whose audit trail shows a person switching it from mail back to typing. A task
+added with `--deliver prompt` on those releases left no trace, so set it again.
+
+`--deliver mail` or `--deliver prompt` fixes the mode for every run instead. An explicit
+`mail` works for any agent: a target that cannot be woken keeps the mail and is flagged
+after 30 minutes, as below. An explicit `mail` to a session that cannot call back is
+refused with the reason: `tasks add` and `tasks update` refuse it when the target exists,
+and a run refuses to store it (`errored: task mail not stored … cannot read af mail`). A
+missing target that would be created off this machine is refused the same way, before
+anything is created.
 
 - **Nothing is typed into a busy session.** The mail is stored whatever the target is
   doing — working, attached in a TUI, or parked at a usage limit — and the run records
@@ -343,6 +377,28 @@ af tasks add --name "Nightly review" --cron "0 2 * * *" --target-session captain
   a daemon restart either — and new mail can nudge again. An open `af ask` question does
   not hold the nudge: the agent keeps working while it waits, and the nudge neither
   answers nor clears the question.
+- **Mail from the default also reaches undimmed ghost text.** Claude's light themes and
+  `NO_COLOR` draw the `Try "…"` hint and the post-turn suggestion like ordinary text, so
+  for mail the default stored, the daemon also reads the pane cursor, from the same
+  capture as the text and again just before it types. Claude parks the cursor at the
+  start of the input under ghost text, and typing leaves it at the end of what was typed:
+  - text with the cursor **at the start of the input** is nudged. If it was a draft whose
+    cursor a person moved back to the start, the nudge line lands in front of it, as a
+    typed task's prompt does today;
+  - text with the cursor **anywhere past the start** is a person's draft, and the mail
+    waits for it;
+  - a pane where af finds no input row, or a cursor outside it, holds the mail with its own
+    reason in the log and the needs-you flag ("af cannot read its input box"), never
+    "holds text".
+
+  Mail from an explicit `mail` keeps the stricter rule: only a provably empty composer is
+  nudged.
+- **A draft left in the box holds the run.** A typed task used to clear whatever was in
+  the target's input and type its prompt, so a half-written message was erased. Mail from
+  the default waits for it instead: the run is stored, needs-you is raised after 30
+  minutes naming the draft, and the nudge goes once the draft is sent or cleared — so a
+  draft left overnight holds a nightly task until morning. For a task that must run
+  regardless, use `--deliver prompt`.
 - **Unread mail raises needs-you.** If task mail is still unread 30 minutes after its
   nudge — or 30 minutes after it arrived, when no nudge was possible — the session is
   flagged as needing you, once per batch. When the nudge never went out, the flag says
@@ -356,8 +412,10 @@ af tasks add --name "Nightly review" --cron "0 2 * * *" --target-session captain
   mail, in the background, through the same resume a typed prompt runs; once awake it is
   nudged as above. A wake that fails is not retried on every poll — only newer mail (or a
   daemon restart) wakes again — and the 30-minute flag covers mail that never gets read.
-- **A missing target is still auto-created**, but with no initial prompt: the mail is
-  stored for it and the wake reaches it once its agent is idle.
+- **A missing target with an explicit `mail`** is still auto-created, but with no initial
+  prompt: the mail is stored for it and the wake reaches it once its agent is idle and its
+  composer reads empty. With no stored choice the target is created with the prompt
+  instead (see the table).
 - **Refusals fail the run visibly.** A rendered prompt over af mail's 64 KiB body limit,
   or a mailbox at its 10,000-unhandled-message cap, stores nothing and records
   `errored: task mail not stored …`. A watch event refused this way stays in the durable
@@ -371,17 +429,24 @@ af tasks add --name "Nightly review" --cron "0 2 * * *" --target-session captain
 - A watch burst stores one message per line, and one nudge covers the batch.
 - Only task mail wakes or flags a session. Ordinary `af mail send` traffic between agents
   behaves exactly as before.
-- **Off-box sessions** (hook, docker) take the same guarded send and the same composer
+- **Off-box sessions** with a live callback take the same guarded send and the same composer
   check, which reads the pane through the session's agent-server. When that read fails or
   cannot prove the composer empty, nothing is typed, the mail stays stored, and the
   session is flagged after 30 minutes.
 
-`--deliver prompt` on `update` switches back to typing. A mail task is not allowed to lose
-its target: `--target-session ""` on a mail task is refused until you also pass
-`--deliver prompt`. The mode shows in `af tasks get/list` as `deliver` (absent means
-`prompt`), in `af tasks show` as the Delivery row, and as the Deliver row (TUI) and the
-Delivery picker (web) of the task form. An `af` client refuses `--deliver mail` against
-a daemon that predates the field, rather than let it drop the mode and keep typing.
+`--deliver prompt` on `update` switches to typing, and `--deliver ""` returns a task to the
+default. A task with an explicit `mail` is not allowed to lose its target:
+`--target-session ""` on it is refused until you also pass another `--deliver`. The mode
+shows in `af tasks get/list` as `deliver` (absent means the default), in `af tasks show`
+as the Delivery row, and as the Deliver row (TUI) and the Delivery picker (web) of the
+task form, where `default` is the first choice.
+
+**Mixed versions.** An `af` client refuses `--deliver mail` against a daemon that predates
+the field, rather than let it drop the mode and keep typing, and refuses `--deliver prompt`
+against a daemon that predates this default, which would store it as no choice and mail
+the task once upgraded. A task added with no `--deliver` is accepted by any daemon: an
+older one keeps typing into its target until it is upgraded, and from then on the task
+follows the default, like every existing task.
 
 ## What happens to a run's session
 
@@ -565,11 +630,11 @@ Versions before #791 installed one systemd timer / launchd plist **per task** (`
 
 ```bash
 af tasks list [--all]
-af tasks add --name <n> --prompt <p> --cron "0 9 * * *" [--target-session <title> [--deliver prompt|mail]] [--on-complete keep|archive|kill] [--host <name>] [--program <agent>]
-af tasks add --name <n> --watch-cmd <cmd> [--prompt "… {{line}} …"] [--target-session <title> [--deliver prompt|mail]] [--max-concurrent-runs <n>] [--on-complete keep|archive|kill] [--host <name>]
+af tasks add --name <n> --prompt <p> --cron "0 9 * * *" [--target-session <title> [--deliver mail|prompt]] [--on-complete keep|archive|kill] [--host <name>] [--program <agent>]
+af tasks add --name <n> --watch-cmd <cmd> [--prompt "… {{line}} …"] [--target-session <title> [--deliver mail|prompt]] [--max-concurrent-runs <n>] [--on-complete keep|archive|kill] [--host <name>]
 af tasks get <id-or-name>
 af tasks show <id-or-name>     # human-readable: schedule health and audit trail
-af tasks update <id-or-name> [--cron …|--watch-cmd …] [--prompt …|--prompt-file <path>] [--target-session …] [--deliver prompt|mail] [--max-concurrent-runs <n>] [--on-complete keep|archive|kill] [--host <name>|--host ""] [--project-path <repo>] [--program <agent>] [--enabled true|false]
+af tasks update <id-or-name> [--cron …|--watch-cmd …] [--prompt …|--prompt-file <path>] [--target-session …] [--deliver mail|prompt] [--max-concurrent-runs <n>] [--on-complete keep|archive|kill] [--host <name>|--host ""] [--project-path <repo>] [--program <agent>] [--enabled true|false]
 af tasks restart <id-or-name>  # enabled watch tasks only; reloads an edited script
 af tasks trigger <id-or-name>  # cron tasks only
 af tasks remove <id-or-name>

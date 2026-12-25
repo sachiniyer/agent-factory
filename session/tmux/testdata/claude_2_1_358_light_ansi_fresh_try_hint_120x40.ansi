@@ -1,0 +1,8 @@
+
+
+[39m                                                                                                     [90m/snow to turn off
+[39m                  [90mtmux focus-events off · add 'set -g focus-events on' to ~/.tmux.conf and reattach for focus tracking
+[37m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+[39m❯ [90mTry "how does <filepath> work?"
+[37m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  [33m⏵⏵ auto mode on[39m [90m(shift+tab to cycle)[39m               

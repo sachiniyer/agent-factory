@@ -55,7 +55,8 @@ export interface AddTaskInput {
    *  directly via buildTask. */
   targetSessionRaw?: string;
   onComplete?: string;
-  /** "" (prompt, the default) or "mail" — how a run reaches the target. */
+  /** "" (the default, resolved per run), "mail" or "prompt" — how a run
+   *  reaches the target. */
   deliver?: string;
   /** The watch-task concurrency cap, already parsed to the stored int: 0 for
    *  unlimited, and 0 when the submitted shape cannot carry one (#4180). */

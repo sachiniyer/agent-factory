@@ -198,7 +198,7 @@ func (s *controlServer) updateTask(ctx context.Context, req UpdateTaskRequest, r
 			legacyRepoID = taskRepoIDForValidation(legacyPath)
 		}
 		validateTargetRelationship := req.Update.Enabled != nil ||
-			req.Update.TargetSession != nil || req.Update.ProjectPath != nil
+			req.Update.TargetSession != nil || req.Update.ProjectPath != nil || req.Update.Deliver != nil
 		validate = func(candidate task.Task) (string, error) {
 			if candidate.RepoID == "" && candidate.ProjectPath == legacyPath {
 				candidate.RepoID = legacyRepoID

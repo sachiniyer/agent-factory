@@ -57,11 +57,12 @@ type Task struct {
 	// (auto-created with ProjectPath/Program if missing). Empty keeps the
 	// historical behavior of creating a fresh session per run.
 	TargetSession string `json:"target_session,omitempty"`
-	// Deliver is how a run reaches TargetSession (task/deliver.go): empty — the
-	// default — or "prompt" types the rendered prompt into the session's
-	// composer, the historical behavior; "mail" stores it as af mail from
-	// task:<id> and lets the daemon's mail pump wake the session. "mail"
-	// requires a target session. omitempty + additive: no tasks schema bump.
+	// Deliver is how a run reaches TargetSession (task/deliver.go): "prompt"
+	// types the rendered prompt into the session's composer; "mail" stores it
+	// as af mail from task:<id> and lets the daemon's mail pump wake the
+	// session. Empty is no choice, resolved per run by ResolveDelivery: mail
+	// where af can wake the target, prompt otherwise. "mail" requires a target
+	// session. omitempty + additive: no tasks schema bump.
 	Deliver string `json:"deliver,omitempty"`
 	// MaxConcurrentRuns caps how many sessions this watch task may have in flight
 	// at once (#1892). Zero — the default — means unlimited, preserving the

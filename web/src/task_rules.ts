@@ -4,9 +4,14 @@
 /** The consequence line beside the delivery picker — the twin of
  *  task.DeliverHint. */
 export function deliverHint(value: string): string {
-  return value === "mail"
-    ? "Stores the prompt as af mail; the session is told to run af mail check once it is idle."
-    : "Types the prompt into the target session.";
+  switch (value) {
+    case "mail":
+      return "Stores the prompt as af mail; the session is told to run af mail check once it is idle.";
+    case "prompt":
+      return "Types the prompt into the target session.";
+  }
+  // task.DeliverDefaultSummary, pinned by TestDeliverDefaultSummaryIsSharedByEverySurface.
+  return "Mailed when the target is an existing claude session on this machine, otherwise typed into it (a missing target is created with the prompt).";
 }
 
 /** Why a delivery choice cannot be saved, or null. Mail needs a session to

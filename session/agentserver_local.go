@@ -389,6 +389,37 @@ func (s *localAgentServer) PreviewGridByID(tabID string) (PaneSnapshot, error) {
 	return tmuxPaneSnapshot(ts)
 }
 
+// ComposerFramer is the agent server that can read a tab's grid and cursor in
+// one tmux command list (#8685 item 2). Only the local runtime can: the
+// remote preview reports no cursor, so the mail pump reads a remote composer
+// by its text alone.
+type ComposerFramer interface {
+	ComposerFrameByID(tabID string) (tmux.ComposerFrame, error)
+}
+
+// ComposerFrameByID implements ComposerFramer, selecting the pane under the
+// roster lock the way PreviewGridByID does.
+func (s *localAgentServer) ComposerFrameByID(tabID string) (tmux.ComposerFrame, error) {
+	s.inst.mu.RLock()
+	idx, ok := s.inst.tabIndexByIDLocked(tabID)
+	var ts *tmux.TmuxSession
+	if ok {
+		if idx == 0 {
+			ts = s.inst.tmuxLocked()
+		} else {
+			ts = s.inst.Tabs[idx].tmux
+		}
+	}
+	s.inst.mu.RUnlock()
+	if !ok {
+		return tmux.ComposerFrame{}, fmt.Errorf("session %q tab id %q: %w", s.inst.Title, tabID, ErrTabGone)
+	}
+	if ts == nil {
+		return tmux.ComposerFrame{}, fmt.Errorf("session %q tab id %q: no tmux pane to read a composer from", s.inst.Title, tabID)
+	}
+	return ts.CaptureComposerFrame()
+}
+
 // PreviewByID binds directly to the tmux/backend target selected under the
 // instance lock. No ordinal crosses that lock boundary (#2200).
 func (s *localAgentServer) PreviewByID(tabID string, full bool) (PreviewSnapshot, error) {

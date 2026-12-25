@@ -1149,12 +1149,20 @@ sessions, so tasks with `target_session` must use empty.
 
 ### Task delivery mode
 
-A task's `deliver` field is `"prompt"` (the default; absent on a task that never set
-it) or `"mail"`. Send it on the task in `AddTask`, or on `update` in `UpdateTask`. The
-store keeps prompt as empty, refuses an unknown mode, and refuses `"mail"` on a task
-without a `target_session` that can receive mail. A mail-mode run stores its prompt as
-mail from `task:<id>` to the target session and records `last_run_status: "mailed"`; see
-[Delivering as mail](tasks.md#delivering-as-mail) for the wake and the needs-you flag.
+A task's `deliver` field is `"mail"`, `"prompt"`, or absent (empty) for the default. Send
+it on the task in `AddTask`, or on `update` in `UpdateTask`, where `""` returns a task to
+the default. The store keeps each value as sent, refuses an unknown mode, and refuses
+`"mail"` on a task without a `target_session` that can receive mail. The default resolves
+at each run: mail when the target's launch command (with `program_overrides`) runs claude
+or codex, the session is on the daemon's machine or holds a live af callback, it can own a
+mailbox and the prompt fits the 64 KiB body limit, and a typed prompt otherwise. An
+explicit `"mail"` to an existing target that cannot call back is refused. A mailed run stores its prompt
+as mail from `task:<id>` to the target session and records `last_run_status: "mailed"`;
+see [Delivering as mail](tasks.md#delivering-as-mail) for the full list of targets, the
+wake and the needs-you flag.
+
 A client must see `task_deliver_mail: true` on `/v1/health` (or, for a sandbox
-credential, in `Snapshot`'s `capabilities`) before it sends `"mail"`. A daemon without
-it drops the field and keeps typing the prompt.
+credential, in `Snapshot`'s `capabilities`) before it sends `"mail"`: a daemon without
+it drops the field and keeps typing the prompt. It must see `task_deliver_prompt: true`
+before it sends `"prompt"`: a daemon without it stores prompt as the default, which a
+later daemon mails.

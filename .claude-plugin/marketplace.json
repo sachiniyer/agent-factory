@@ -9,7 +9,7 @@
       "name": "agent-factory",
       "source": "./plugins/claude/agent-factory",
       "description": "Run and schedule AI coding agents in isolated git worktrees with the Agent Factory (af) CLI",
-      "version": "3.43.4071840178+sha256.f2b359b2e61e1dd5"
+      "version": "3.46.2967096629+sha256.b0da4d3548b5dadb"
     }
   ]
 }

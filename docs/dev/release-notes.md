@@ -8,6 +8,53 @@ Read [Release process](release-process.md) first for channels and versioning.
 Use the [release testing plan](release-testing-plan.md) for validation, then
 consult the relevant notes below when preparing the announcement.
 
+## Targeted tasks are delivered as af mail by default (#8235)
+
+- A task with a `target_session` used to type its prompt into that session's
+  composer and press Enter on every run. A task that has not chosen a
+  `deliver` mode is now stored as af mail from `task:<id>` when the target is
+  an existing claude session on this machine. Once the agent is idle, af types
+  one line telling it to run `af mail check`. This applies to existing tasks
+  too.
+- Every other target keeps having the prompt typed into it, as before:
+  - codex, for now, until af has proven it can wake codex in every theme;
+  - gemini, aider, amp, opencode and devin, judged by the command
+    `program_overrides` really launches, and custom programs;
+  - sessions on another machine, since the wake reads the pane cursor;
+  - titles that cannot own a mailbox, and prompts over af mail's 64 KiB limit.
+
+  A missing target is still created with the prompt. Tasks without a target are
+  unchanged. The full table is in
+  [Delivering as mail](../tasks.md#delivering-as-mail).
+- **The wake works in every Claude theme.** Claude's light themes and
+  `NO_COLOR` draw its input hint and its post-turn suggestion like ordinary
+  text. For default mail af also reads the pane cursor, which Claude parks at
+  the start of the input under that text, and nudges there.
+- **A draft left in the box now holds the run.** A typed task used to clear
+  the target's input before typing, erasing a half-written message. Default
+  mail waits for the draft instead, raises needs-you after 30 minutes naming
+  it, and is nudged once the draft is sent or cleared. A draft left overnight
+  therefore holds a nightly task until morning. Use `--deliver prompt` for a
+  task that must run regardless.
+- **The way back is `--deliver prompt`:** a task that should keep typing needs
+  `af tasks update <id> --deliver prompt`. An explicit `prompt` is now stored
+  as `prompt` rather than as no choice, and `af` refuses to send it to a daemon
+  older than this release, which would store it as no choice. Restart the
+  daemon after upgrading (`af daemon restart`).
+- **Upgrading from v1.0.388–v1.0.392:** those releases stored an explicit
+  `--deliver prompt`, and the forms' "Type into the session", as no choice.
+  - When a person switched a task from mail back to typing there, the task's
+    audit trail shows it, and the upgrade sets that task to `prompt` once, with
+    a `daemon-upgrade` entry in its trail (`af tasks show`).
+  - A task **added** with `--deliver prompt` on those releases left no trace,
+    so it now follows the default. Run `af tasks update <id> --deliver prompt`
+    again for it.
+- **Downgrading:** v1.0.388–v1.0.392 erase an explicit `prompt` on any task
+  added or updated while they run. Upgrading again does not repeat the
+  one-time repair, so set `--deliver prompt` again on those tasks afterwards.
+  Mail stored before a downgrade to v1.0.387 or earlier is never nudged there;
+  it waits for `af mail check`.
+
 ## A sandbox launch whose caller gave up no longer starts an agent later (#8853)
 
 - The daemon's launch request to a sandbox gives up after 30 seconds. A relaunch

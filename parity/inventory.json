@@ -1743,10 +1743,10 @@
     },
     {
       "id": "task.deliver",
-      "title": "Deliver a targeted task's prompt as af mail instead of typing it",
+      "title": "Choose how a targeted task's prompt arrives: the default, af mail, or typed",
       "tui": {
         "status": "yes",
-        "pointer": "ui/task_pane.go taskFocusDeliver + editDeliverMail/deliverValue -> ui/task_pane_edit.go renderDeliverSelector (the \"Deliver:\" row); a create lands via app/home_tasks.go task.Task{Deliver: draft.Deliver}, an edit via task.DiffTask -> TaskUpdate.Deliver"
+        "pointer": "ui/task_pane.go taskFocusDeliver + editDeliver/deliverValue -> ui/task_pane_edit.go renderDeliverSelector (the \"Deliver:\" row); a create lands via app/home_tasks.go task.Task{Deliver: draft.Deliver}, an edit via task.DiffTask -> TaskUpdate.Deliver"
       },
       "web": {
         "status": "yes",
@@ -1757,7 +1757,7 @@
         "pointer": "api/api.go af tasks add/update --deliver; api/tasks_show.go Delivery row"
       },
       "verdict": "parity",
-      "notes": "Every surface offers prompt (the default, empty on disk) and mail, and refuses mail without a target session with the same rule task.validateDeliver applies. The CLI checks the daemon's task_deliver_mail capability before sending mail, so an older daemon cannot silently keep typing."
+      "notes": "Every surface offers the default (empty on disk, resolved per run by task.ResolveDelivery: mail for a claude or codex target, typed otherwise), mail and prompt, and refuses mail without a target session with the same rule task.validateDeliver applies. The CLI and TUI check the daemon's task_deliver_mail capability before sending mail and task_deliver_prompt before sending prompt, so an older daemon cannot silently keep typing or erase an explicit prompt."
     },
     {
       "id": "task.host",

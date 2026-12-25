@@ -440,6 +440,10 @@ type DeliverPromptRequest struct {
 	// send-prompt to forge task mail.
 	Deliver     string `json:"-"`
 	MailSubject string `json:"-"`
+	// deliverDefaulted records, inside the daemon, that Deliver was resolved
+	// from no stored choice (#8685 item 2): mail stored that way carries the
+	// default's payload. Unexported, so it never crosses the wire.
+	deliverDefaulted bool
 }
 
 // DeliverPromptResponse reports how the prompt was handled. Status is "started"
@@ -785,6 +789,11 @@ type PingResponse struct {
 	// keep typing its prompt into the session, so a client setting "mail"
 	// must see true here first.
 	TaskDeliverMail bool `json:"task_deliver_mail,omitempty"`
+	// TaskDeliverPrompt: the daemon keeps an explicit "prompt" and resolves
+	// no choice per run (task.ResolveDelivery). An older daemon stores
+	// "prompt" as no choice, which a later daemon mails, so a client setting
+	// "prompt" must see true here first.
+	TaskDeliverPrompt bool `json:"task_deliver_prompt,omitempty"`
 	// ConfigHostsEdit: the daemon honors SetConfigValueRequest.HostsEdit. An older
 	// daemon drops the field, so an edit must see true here first.
 	ConfigHostsEdit bool `json:"config_hosts_edit,omitempty"`

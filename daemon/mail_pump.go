@@ -28,6 +28,7 @@ package daemon
 // from task:<id> senders, which only the daemon's mail-mode delivery stamps.
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -39,6 +40,7 @@ import (
 	"github.com/sachiniyer/agent-factory/log"
 	"github.com/sachiniyer/agent-factory/mail"
 	"github.com/sachiniyer/agent-factory/session"
+	"github.com/sachiniyer/agent-factory/session/tmux"
 )
 
 // taskMailAttentionAfter is how long task mail may sit unhandled after its
@@ -56,9 +58,39 @@ var taskMailHeldLogAfter = 5 * time.Minute
 // then reads busy, then idle with a draft — would otherwise log every flip.
 var taskMailHeldRelogEvery = 10 * time.Minute
 
-// mailPumpComposerEmpty proves the recipient's composer is empty through a
-// non-consuming preview. A var so tests can stand in for a pane.
-var mailPumpComposerEmpty = reportComposerProvableEmpty
+// mailPumpComposerRead reads the recipient's composer through a
+// non-consuming read. A var so tests can stand in for a pane.
+var mailPumpComposerRead = readTaskMailComposer
+
+// readTaskMailComposer reads the agent tab's composer: grid and cursor from
+// one tmux command list where the runtime can (a local session), its text
+// alone otherwise. Read afresh on each call, so the send guard re-reads both
+// under the op lock (#8685 item 2, point 5). A failed read is unreadable.
+func readTaskMailComposer(inst *session.Instance) tmux.ComposerReading {
+	tabID := ""
+	for _, t := range inst.GetTabs() {
+		if t.Kind == session.TabKindAgent {
+			tabID = t.ID
+			break
+		}
+	}
+	if tabID == "" {
+		return tmux.ComposerUnreadable
+	}
+	server := inst.AgentServer()
+	if framer, ok := server.(session.ComposerFramer); ok {
+		frame, err := framer.ComposerFrameByID(tabID)
+		if err != nil {
+			return tmux.ComposerUnreadable
+		}
+		return tmux.ReadComposer(frame.Grid, frame.CursorCol, frame.CursorRow, true)
+	}
+	snap, err := server.PreviewByID(tabID, false)
+	if err != nil {
+		return tmux.ComposerUnreadable
+	}
+	return tmux.ReadComposer(snap.Content, 0, 0, false)
+}
 
 // mailPumpSend is the guarded send the nudge types through. A var so tests
 // can observe exactly what the pump would type without a tmux pane.
@@ -72,6 +104,19 @@ func taskMailNudgeLine(n int) string {
 		return "You have 1 new af message. Run: af mail check"
 	}
 	return fmt.Sprintf("You have %d new af messages. Run: af mail check", n)
+}
+
+// taskMailDefaultPayload marks task mail stored by the mail default rather
+// than an explicit `mail` choice. The pump's composer rule differs between the
+// two (taskMailNudgeHeld).
+var taskMailDefaultPayload = json.RawMessage(`{"deliver":"default"}`)
+
+// isDefaultTaskMail reports whether msg was stored by the mail default.
+func isDefaultTaskMail(msg mail.Message) bool {
+	var p struct {
+		Deliver string `json:"deliver"`
+	}
+	return isTaskMail(msg) && len(msg.Payload) > 0 && json.Unmarshal(msg.Payload, &p) == nil && p.Deliver == "default"
 }
 
 // isTaskMail reports whether a message came from a task's mail-mode delivery.
@@ -275,13 +320,22 @@ const (
 	taskMailHeldBusy      = "the agent is busy"
 	taskMailHeldTerminal  = "a terminal is attached to it or typing into it"
 	taskMailHeldAttention = "it is waiting on another needs-you request"
-	taskMailHeldComposer  = "its input box holds text (a draft, or something af cannot read)"
+	// Named apart from a draft, so a Claude redraw af no longer reads shows
+	// up in the log as itself (#8685 item 2, point 3).
+	taskMailHeldUnreadable = "af cannot read its input box (no composer row, or the cursor is outside it)"
+	taskMailHeldComposer   = "its input box holds text (a draft, or something af cannot read)"
 )
 
 // taskMailNudgeHeld names the first condition that forbids typing into the
 // recipient right now, or "" when every condition holds. It runs once as a
 // cheap pre-check and again as the send guard, under the op lock.
-func (m *Manager) taskMailNudgeHeld(repoID string, inst *session.Instance) string {
+//
+// defaultOnly says every message the nudge covers came from the mail default
+// rather than an explicit `mail` choice. Only then may text with the cursor at
+// the start of the input — Claude's undimmed ghost text, or a draft whose
+// cursor was moved home — be nudged: that is what today's typed delivery
+// would have done to it, with the whole prompt (#8685 item 2).
+func (m *Manager) taskMailNudgeHeld(repoID string, inst *session.Instance, defaultOnly bool) string {
 	if !inst.Started() {
 		return taskMailHeldNoRuntime
 	}
@@ -312,7 +366,15 @@ func (m *Manager) taskMailNudgeHeld(repoID string, inst *session.Instance) strin
 	if a := inst.Attention(); a != nil && a.Origin != session.AttentionOriginTaskMail && a.QuestionID() == "" {
 		return taskMailHeldAttention
 	}
-	if !mailPumpComposerEmpty(inst) {
+	switch mailPumpComposerRead(inst) {
+	case tmux.ComposerEmpty:
+	case tmux.ComposerAtInputStart:
+		if !defaultOnly {
+			return taskMailHeldComposer
+		}
+	case tmux.ComposerUnreadable:
+		return taskMailHeldUnreadable
+	default:
 		return taskMailHeldComposer
 	}
 	return ""
@@ -360,11 +422,15 @@ func (m *Manager) wakePausedForTaskMail(repoID string, inst *session.Instance, n
 // condition held it, which one. total is all of the recipient's unhandled
 // mail — what `af mail check` will return — so the line's count is honest.
 func (m *Manager) nudgeTaskMail(repoID string, box *mailBox, inst *session.Instance, total int, pending []mail.Message) (marked bool, held string) {
-	if why := m.taskMailNudgeHeld(repoID, inst); why != "" {
+	defaultOnly := true
+	for _, msg := range pending {
+		defaultOnly = defaultOnly && isDefaultTaskMail(msg)
+	}
+	if why := m.taskMailNudgeHeld(repoID, inst, defaultOnly); why != "" {
 		return false, why
 	}
 	guard := func(cur *session.Instance, rid string) error {
-		if why := m.taskMailNudgeHeld(rid, cur); why != "" {
+		if why := m.taskMailNudgeHeld(rid, cur, defaultOnly); why != "" {
 			held = why
 			return fmt.Errorf("%w: %s", errMailPumpHeld, why)
 		}

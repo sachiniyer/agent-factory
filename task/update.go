@@ -48,9 +48,9 @@ type TaskUpdate struct {
 	// BACK to, and a plain string could not tell "revert to keep" from "leave it
 	// alone".
 	OnComplete *string `json:"on_complete,omitempty"`
-	// Deliver patches the delivery mode (task/deliver.go). A pointer so
-	// "prompt" — the revert to the default — is distinguishable from "leave
-	// it alone".
+	// Deliver patches the delivery mode (task/deliver.go). A pointer so ""
+	// — back to the per-run default — is distinguishable from "leave it
+	// alone".
 	Deliver *string `json:"deliver,omitempty"`
 	// Host patches the listed host sessions are placed on (#5571 W6.3). A pointer
 	// so "" (clear the pick) is distinguishable from "leave it alone".

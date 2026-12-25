@@ -7,9 +7,10 @@ const input: AddTaskInput = {
   watchCmd: "", prompt: "Work", targetSession: "lane", program: "",
 };
 
-test("buildTask defaults to prompt delivery and forwards mail", () => {
+test("buildTask leaves the mode to the default and forwards a choice", () => {
   assert.equal(buildTask(input).deliver, "");
   assert.equal(buildTask({ ...input, deliver: "mail" }).deliver, "mail");
+  assert.equal(buildTask({ ...input, deliver: "prompt" }).deliver, "prompt");
 });
 
 test("mail delivery is refused without a target session", () => {
@@ -20,5 +21,6 @@ test("mail delivery is refused without a target session", () => {
 
 test("the hint names what each mode does", () => {
   assert.match(deliverHint("mail"), /af mail check/);
-  assert.match(deliverHint(""), /Types the prompt/);
+  assert.match(deliverHint("prompt"), /Types the prompt/);
+  assert.match(deliverHint(""), /existing claude session on this machine, otherwise typed/);
 });

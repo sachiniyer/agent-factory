@@ -127,7 +127,11 @@ func renderTaskShow(w io.Writer, t task.Task, now time.Time, daemonURL string) {
 	row("Program", t.Program)
 	row("Target", t.TargetSession)
 	if task.CanonicalTargetSession(t.TargetSession) != "" || t.DeliversMail() {
-		row("Delivery", t.DeliveryMode()+" · "+task.DeliverHint(t.DeliveryMode()))
+		mode := t.DeliveryMode()
+		if mode == "" {
+			mode = "default"
+		}
+		row("Delivery", mode+" · "+task.DeliverHint(t.DeliveryMode()))
 	}
 
 	fmt.Fprintf(w, "\n  Audit\n")

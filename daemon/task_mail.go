@@ -1,14 +1,15 @@
 package daemon
 
-// Task mail delivery (owner request 2026-12-17, #8235): a task whose deliver
-// mode is "mail" stores its rendered prompt in the target session's af
-// mailbox instead of typing it into the composer. The store's append is the
-// whole receipt, so the run records TaskStatusMailed — never "sent", which
-// claims pane evidence this path never gathers. The mail pump
-// (mail_pump.go) wakes the recipient with one fixed line once it is idle
-// with a provably empty composer.
+// Task mail delivery (#8235): a task run that resolves to "mail" — chosen,
+// or the default for a target the pump can wake — stores its rendered prompt
+// in the target session's af mailbox instead of typing it into the composer.
+// The store's append is the whole receipt, so the run records
+// TaskStatusMailed — never "sent", which claims pane evidence this path never
+// gathers. The mail pump (mail_pump.go) wakes the recipient with one fixed
+// line once it is idle with a provably empty composer.
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -16,6 +17,7 @@ import (
 	"github.com/sachiniyer/agent-factory/log"
 	"github.com/sachiniyer/agent-factory/mail"
 	"github.com/sachiniyer/agent-factory/session"
+	"github.com/sachiniyer/agent-factory/task"
 )
 
 // TaskStatusMailed is the run status of a mail-mode delivery: the prompt is
@@ -28,6 +30,109 @@ const TaskStatusMailed = "mailed"
 // this lead to record a watch event's refusal as a failed run.
 const taskMailRefusedLead = "task mail not stored"
 
+// resolveTaskDelivery settles a task run's mode under the per-target lock
+// (task.ResolveDelivery). The stored choice wins. With none, a run is mailed
+// only to a session that exists and that af knows can both read its mail and
+// be woken: it can call this daemon (taskMailUnreadable), and the agent it
+// runs — the launch command with program_overrides applied — is one the pump
+// can wake. Anything unknown resolves to prompt, the path that needs neither.
+//
+// A missing target is created with the prompt, exactly as before the default
+// (#8685 review, P1): a session created without one waits on the pump's first
+// nudge, and a fresh composer's hint is not provably empty in every theme, so
+// that nudge could never come.
+func (m *Manager) resolveTaskDelivery(repoID string, req DeliverPromptRequest, exists bool) string {
+	if req.Deliver != "" {
+		return task.CanonicalDeliver(req.Deliver)
+	}
+	if !exists {
+		return task.DeliverPrompt
+	}
+	m.mu.Lock()
+	inst := m.instances[daemonInstanceKey(repoID, req.Title)]
+	m.mu.Unlock()
+	// Only a session on this machine: the pump's default rule reads the pane
+	// cursor, which no remote preview reports (#8685 item 2, point 4).
+	if inst == nil || inst.Capabilities().Workspace == session.WorkspaceRemote {
+		return task.DeliverPrompt
+	}
+	// The running agent, and the one a relaunch would start: both must agree,
+	// so an override changed since launch is never guessed at.
+	agent := inst.CurrentAgentName()
+	if launchAgent(inst.Path, inst.Program) != agent {
+		agent = ""
+	}
+	return resolveDefaultDelivery("", req.Title, agent, len(req.Prompt))
+}
+
+// taskCreateLandsOffBox reports whether auto-creating an explicit mail task's
+// missing target would place it anywhere but this machine, or cannot say. It
+// asks the same question the task's real create does, as a task
+// (TaskOrigin), with the host trimmed as that create trims it: the task's
+// --host, else the repo's backend, else local. A personal default_backend
+// plays no part, because task creates never follow it (#8698).
+func taskCreateLandsOffBox(req DeliverPromptRequest, workspace string) bool {
+	kind, err := createBackendKind(CreateSessionRequest{Host: strings.TrimSpace(req.Host), TaskOrigin: true}, workspace)
+	return err != nil || kind != session.BackendLocal
+}
+
+// launchAgent is the agent program launches in path's project once
+// program_overrides is applied, or "" when the command is not a provable
+// agent invocation. The inspection read records no config-load marker, so a
+// per-run decision leaves no trace; a launch re-reads strictly.
+func launchAgent(path, program string) string {
+	program = trimProgramEnumIfBare(program)
+	if program == "" {
+		return ""
+	}
+	return session.HandoffEffectiveAgentsForPathInspection(path, []string{program})[program]
+}
+
+// taskMailUnreadable says why inst's agent cannot run af mail check against
+// this daemon, or "" when it can. A local session reaches the daemon's socket.
+// A session off this machine can only through the callback af recorded for
+// it, so it needs a recorded callback ref the daemon still holds, and a live
+// callback endpoint; docker and launch_cmd hook sessions record none.
+func (m *Manager) taskMailUnreadable(inst *session.Instance) string {
+	if inst.Capabilities().Workspace != session.WorkspaceRemote {
+		return ""
+	}
+	if why := inst.CallbackUnavailable(); why != "" {
+		return "it runs off this machine with no af callback (" + why + ")"
+	}
+	placement, ok := instancePushPlacement(inst)
+	if !ok || placement.CallbackRef == "" {
+		return "it runs off this machine and af recorded no callback for it"
+	}
+	if m.sandboxTokens.refFor(inst.ID) != placement.CallbackRef {
+		return "its af callback is not registered with this daemon"
+	}
+	if why := m.callbackUnavailableReason(); why != "" {
+		return "the daemon's callback endpoint is down (" + why + ")"
+	}
+	return ""
+}
+
+// taskMailUnreadableError is the refusal an explicit mail delivery gets for a
+// target that cannot read it.
+func taskMailUnreadableError(title, why string) error {
+	return notAttempted(fmt.Errorf("%s: target session %q cannot read af mail: %s; use --deliver prompt for this task", taskMailRefusedLead, title, why))
+}
+
+// defaultTaskMailPayload stamps mail the default stored, so the pump applies
+// the default's composer rule to it (isDefaultTaskMail); an explicit `mail`
+// carries none.
+func defaultTaskMailPayload(req DeliverPromptRequest) json.RawMessage {
+	if req.deliverDefaulted {
+		return taskMailDefaultPayload
+	}
+	return nil
+}
+
+// resolveDefaultDelivery is task.ResolveDelivery, a var so the daemon's older
+// paste-path suites can keep their no-choice fixtures typing.
+var resolveDefaultDelivery = task.ResolveDelivery
+
 // deliverTaskMail is DeliverPrompt's mail branch, run under the per-target
 // delivery lock. A missing target is auto-created first, the same way a
 // prompt delivery creates it, but with NO initial prompt: the new session
@@ -37,7 +142,7 @@ const taskMailRefusedLead = "task mail not stored"
 //
 // A busy, attached or usage-limited target still gets its mail — storing
 // disturbs nothing, and the pump decides when, or whether, to wake it.
-func (m *Manager) deliverTaskMail(repoID string, req DeliverPromptRequest, exists bool) (string, session.InstanceData, error) {
+func (m *Manager) deliverTaskMail(repoID, workspace string, req DeliverPromptRequest, exists bool) (string, session.InstanceData, error) {
 	var created session.InstanceData
 	if exists {
 		if err := m.taskMailTargetRefusal(repoID, req.Title); err != nil {
@@ -45,6 +150,12 @@ func (m *Manager) deliverTaskMail(repoID string, req DeliverPromptRequest, exist
 		}
 	}
 	if !exists {
+		// A session created off this machine cannot be known to get a callback
+		// until it exists; creating it first would leave a prompt-less session
+		// every later run refuses. Refuse before anything is made.
+		if taskCreateLandsOffBox(req, workspace) {
+			return "", session.InstanceData{}, taskMailUnreadableError(req.Title, "it would be created off this machine, where af cannot know it will get an af callback before it exists")
+		}
 		createReq := req
 		createReq.Prompt = ""
 		var err error
@@ -64,6 +175,14 @@ func (m *Manager) deliverTaskMail(repoID string, req DeliverPromptRequest, exist
 			return createdTaskStatus(created), created, err
 		default:
 			return "", session.InstanceData{}, fmt.Errorf("failed to auto-create target session %q: %w", req.Title, err)
+		}
+	}
+	m.mu.Lock()
+	inst := m.instances[daemonInstanceKey(repoID, req.Title)]
+	m.mu.Unlock()
+	if inst != nil {
+		if why := m.taskMailUnreadable(inst); why != "" {
+			return "", created, taskMailUnreadableError(req.Title, why)
 		}
 	}
 	if err := m.storeTaskMail(repoID, req); err != nil {
@@ -124,6 +243,7 @@ func (m *Manager) storeTaskMail(repoID string, req DeliverPromptRequest) error {
 		Type:       mail.TypeMessage,
 		Subject:    req.MailSubject,
 		Body:       req.Prompt,
+		Payload:    defaultTaskMailPayload(req),
 	})
 	if err != nil && !errors.Is(err, mail.ErrDurabilityUnconfirmed) {
 		return notAttempted(fmt.Errorf("%s for target session %q: %w", taskMailRefusedLead, req.Title, err))
