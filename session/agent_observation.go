@@ -135,7 +135,7 @@ func (i *Instance) SendPromptWithEvidenceCtx(ctx context.Context, prompt string,
 			return PromptNotDelivered, err
 		}
 		attemptedAt := now()
-		status, err := SendPromptWithStatus(target.server, prompt)
+		status, err := sendPromptWithStatusCtx(ctx, target.server, prompt)
 		i.recordPromptAttemptForObservation(status, attemptedAt, target.runtime)
 		target.runtime.mu.Unlock()
 		return status, err

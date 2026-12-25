@@ -19,8 +19,10 @@ consult the relevant notes below when preparing the announcement.
   it waits for its check, and tasks are typed into it. Sandboxes pick the route up when
   they are next created or their agent-server is upgraded.
 - The same strict rules apply: never into a box that holds text, and never when af
-  cannot tell. A read that fails or takes over 5 seconds holds the nudge, and that
-  sandbox is not read again for 30 seconds.
+  cannot tell. The read has 5 seconds and the nudge's send 20; one that fails or times
+  out holds that sandbox for 30 seconds with no call to it, so a sandbox that stops
+  answering delays other sessions' nudges by at most about 30 seconds, once per 30
+  seconds. A send that timed out counts as sent and is never retyped.
 - **Agent mail never resumes a paused sandbox.** Reading the input box is not activity,
   so it does not reset the idle-pause window. A task whose target is idle-paused when it
   fires is typed into, which resumes it, as before. Task mail that was stored while the

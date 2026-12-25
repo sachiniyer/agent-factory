@@ -1,6 +1,7 @@
 package session
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"sync/atomic"
@@ -121,4 +122,46 @@ func TestInstanceComposerFrameAdvertised(t *testing.T) {
 	assert.True(t, inst.ComposerFrameAdvertised())
 	inst = &Instance{agentSrv: frameServer(t, w, "http://127.0.0.1:1", tabAPIFeature)}
 	assert.False(t, inst.ComposerFrameAdvertised())
+}
+
+// The mail pump's send budget (WithSendPromptBudget) bounds a remote send
+// that stalls; without one a send keeps agentSendPromptCallTimeout.
+func TestRemoteSendPrompt_BudgetBoundsAStalledSend(t *testing.T) {
+	release := make(chan struct{})
+	w := newTabWireServer(t)
+	w.mux.HandleFunc("/v1/agent/send-prompt", func(http.ResponseWriter, *http.Request) { <-release })
+	srv := httptest.NewServer(w.mux)
+	defer srv.Close()
+	defer close(release)
+	s := frameServer(t, w, srv.URL, ComposerFrameFeature)
+
+	_, ok := SendPromptBudget(context.Background())
+	assert.False(t, ok, "an ordinary send carries no budget")
+	ctx := WithSendPromptBudget(context.Background(), 200*time.Millisecond)
+	start := time.Now()
+	status, err := sendPromptWithStatusCtx(ctx, s, "You have 1 new af message. Run: af mail check")
+	require.Error(t, err)
+	assert.Equal(t, PromptCouldNotConfirm, status, "cut short, the line may have landed")
+	assert.Less(t, time.Since(start), 5*time.Second, "bounded by the budget, not agentSendPromptCallTimeout")
+}
+
+// A failed nudge send backs the sandbox off like a failed read: no network
+// call, and "cannot tell" (never Unsupported) even from an older sandbox, so
+// its text-only fallback is held too.
+func TestInstanceBackOffComposerReads(t *testing.T) {
+	var calls atomic.Int32
+	w := newTabWireServer(t)
+	w.mux.HandleFunc("/", func(http.ResponseWriter, *http.Request) { calls.Add(1) })
+	srv := httptest.NewServer(w.mux)
+	defer srv.Close()
+	for _, features := range [][]string{{ComposerFrameFeature}, {tabAPIFeature}} {
+		rs := frameServer(t, w, srv.URL, features...)
+		inst := &Instance{agentSrv: rs}
+		inst.BackOffComposerReads()
+		_, err := rs.ComposerFrameByID("agent-tab")
+		require.Error(t, err)
+		assert.NotErrorIs(t, err, ErrComposerFrameUnsupported, "features %v", features)
+	}
+	assert.Zero(t, calls.Load())
+	(&Instance{}).BackOffComposerReads() // a local session: a no-op
 }

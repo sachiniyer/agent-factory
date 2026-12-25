@@ -28,6 +28,7 @@ package daemon
 // from task:<id> senders, which only the daemon's mail-mode delivery stamps.
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -99,8 +100,27 @@ func readTaskMailComposer(inst *session.Instance) tmux.ComposerReading {
 // mailPumpSend is the guarded send the nudge types through. A var so tests
 // can observe exactly what the pump would type without a tmux pane.
 var mailPumpSend = func(m *Manager, req SendPromptRequest, guard func(*session.Instance, string) error) (session.PromptDeliveryStatus, error) {
-	return m.sendPromptGuarded(req, guard)
+	return m.sendPromptAttempt(mailPumpSendContext(), req, guard)
 }
+
+// mailPumpSendBudget bounds the nudge's send to a sandbox (#8235). The pump
+// visits sessions one after another, so a sandbox that answers the composer
+// read but stalls the send must not hold every other nudge for a remote
+// submit's worst case (about five minutes). A normal confirmed submit takes a
+// few seconds, one redelivery included; a send cut short may still have
+// typed the line, which nudgeTaskMail treats as an unconfirmed nudge (marked,
+// never retyped). Ordinary prompt sends keep their own budget.
+var mailPumpSendBudget = 20 * time.Second
+
+// mailPumpSendContext carries mailPumpSendBudget to the remote send.
+func mailPumpSendContext() context.Context {
+	return session.WithSendPromptBudget(context.Background(), mailPumpSendBudget)
+}
+
+// mailPumpBackOff starts a sandbox's composer back-off after its nudge send
+// failed, the same 30 s a failed composer read starts. A var so tests can
+// stand in for a sandbox.
+var mailPumpBackOff = (*session.Instance).BackOffComposerReads
 
 // taskMailNudgeLine is the only text the pump ever types.
 func taskMailNudgeLine(n int) string {
@@ -495,6 +515,12 @@ func (m *Manager) nudgeTaskMail(repoID string, box *mailBox, inst *session.Insta
 		ID: inst.ID, Title: inst.Title, RepoID: repoID,
 		Prompt: taskMailNudgeLine(total), TaskOrigin: true,
 	}, guard)
+	if err != nil && held == "" {
+		// The send failed, timed out or was refused for a reason other than
+		// the guard's: one back-off per sandbox for reads and sends, so it
+		// costs the pass at most one budget per back-off.
+		mailPumpBackOff(inst)
+	}
 	switch {
 	case err != nil && (errors.Is(err, errNotAttempted) || isNotAttemptedErr(err)):
 		return false, held // nothing was typed: a later poll tries again

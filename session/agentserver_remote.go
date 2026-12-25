@@ -293,13 +293,19 @@ func (s *remoteAgentServer) SendPrompt(prompt string) error {
 }
 
 func (s *remoteAgentServer) SendPromptWithStatus(prompt string) (PromptDeliveryStatus, error) {
+	return s.sendPromptWithStatusWithin(prompt, agentSendPromptCallTimeout)
+}
+
+// sendPromptWithStatusWithin is SendPromptWithStatus with the call's budget
+// given (see WithSendPromptBudget).
+func (s *remoteAgentServer) sendPromptWithStatusWithin(prompt string, timeout time.Duration) (PromptDeliveryStatus, error) {
 	// Adoption, counted before the write (#3865). SendPrompt above routes through
 	// here, so this is the one bump for both.
 	if err := s.noteAdoption(); err != nil {
 		return PromptNotDelivered, err
 	}
 	var resp agentSendPromptResp
-	if err := s.rc.callWithin("/v1/agent/send-prompt", agentSendPromptReq{Prompt: prompt}, &resp, agentSendPromptCallTimeout); err != nil {
+	if err := s.rc.callWithin("/v1/agent/send-prompt", agentSendPromptReq{Prompt: prompt}, &resp, timeout); err != nil {
 		return PromptCouldNotConfirm, err
 	}
 	if !resp.Status.Valid() {

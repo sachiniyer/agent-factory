@@ -462,9 +462,14 @@ anything is created.
   check, which reads the pane and its cursor through the session's agent-server in one
   read (an older agent-server reports the text alone, which only an explicit `mail` relies
   on). When that read fails or cannot prove the composer empty, nothing is typed, the mail
-  stays stored, and task mail flags the session after 30 minutes. A read is given 5 seconds;
-  one that fails or times out holds the nudge and that session is not read again for 30
-  seconds, so a sandbox that stops answering does not hold up nudges to other sessions.
+  stays stored, and task mail flags the session after 30 minutes. A read is given 5 seconds
+  and the nudge's send 20 seconds (a normal confirmed send takes a few). A read or send that
+  fails or times out holds that sandbox for 30 seconds, with no call to it in between; a send
+  that timed out may still have typed the line, so it counts as sent and is never retyped.
+  The pump visits sessions one at a time, so a sandbox that stops answering delays the
+  nudges after it by at most about 30 seconds (two reads and one send), once per 30 seconds.
+  The guard judges a frame read in the sandbox a moment before the line is typed: a person
+  attached to the sandbox's own tmux, outside af, could start a draft in that gap.
   The read is not activity: it never resets a sandbox's idle-pause window and never
   resumes a paused one. Task mail, explicit or default, resumes an idle-paused sandbox
   once per batch of new mail, so mail that waited past a pause still arrives; agent mail

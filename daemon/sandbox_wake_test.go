@@ -9,6 +9,7 @@ package daemon
 // mail never resumes one.
 
 import (
+	"fmt"
 	"testing"
 	"time"
 
@@ -17,6 +18,7 @@ import (
 
 	"github.com/sachiniyer/agent-factory/mail"
 	"github.com/sachiniyer/agent-factory/session"
+	"github.com/sachiniyer/agent-factory/session/tmux"
 	"github.com/sachiniyer/agent-factory/task"
 )
 
@@ -150,4 +152,67 @@ func TestSandboxWake_HeldDefaultTaskMailResumesAPausedSandboxOnce(t *testing.T) 
 	require.Len(t, p.sends, 1)
 	assert.Equal(t, "You have 2 new af messages. Run: af mail check", p.sends[0].Prompt)
 	assert.Equal(t, 1, wakes)
+}
+
+// The pump's send to a sandbox has its own budget (mailPumpSendBudget). A
+// sandbox that answers the read but stalls the send costs the pass at most
+// that budget: a local session in the same pass is still nudged within it,
+// the stalled nudge counts as unconfirmed (marked, never retyped), and the
+// sandbox starts the shared back-off, so the next pass does not send to it.
+func TestSandboxWake_AStalledSendCostsThePassOneBudget(t *testing.T) {
+	assertBudget, ok := session.SendPromptBudget(mailPumpSendContext())
+	require.True(t, ok)
+	assert.Equal(t, mailPumpSendBudget, assertBudget, "the pump's send carries its budget")
+
+	f := newMailFixture(t)
+	orig := mailPumpSendBudget
+	mailPumpSendBudget = 300 * time.Millisecond
+	t.Cleanup(func() { mailPumpSendBudget = orig })
+	f.offBox(t, f.me, "ref-1", true, true)
+	advertiseComposerFrames(t, f.me)
+	f.me.SetStatusForTest(session.Ready)
+	f.peer.SetStatusForTest(session.Ready)
+
+	backedOff := map[string]bool{}
+	origRead, origSend, origBackOff := mailPumpComposerRead, mailPumpSend, mailPumpBackOff
+	t.Cleanup(func() { mailPumpComposerRead, mailPumpSend, mailPumpBackOff = origRead, origSend, origBackOff })
+	mailPumpBackOff = func(inst *session.Instance) { backedOff[inst.Title] = true }
+	mailPumpComposerRead = func(inst *session.Instance) tmux.ComposerReading {
+		if backedOff[inst.Title] {
+			return tmux.ComposerUnreadable // the back-off answers "cannot tell"
+		}
+		return tmux.ComposerEmpty
+	}
+	sends := map[string]int{}
+	mailPumpSend = func(m *Manager, req SendPromptRequest, guard func(*session.Instance, string) error) (session.PromptDeliveryStatus, error) {
+		m.mu.Lock()
+		inst := m.instances[daemonInstanceKey(req.RepoID, req.Title)]
+		m.mu.Unlock()
+		if gerr := guard(inst, req.RepoID); gerr != nil {
+			return session.PromptCouldNotConfirm, notAttempted(gerr)
+		}
+		sends[req.Title]++
+		if req.Title == "me" { // the sandbox stalls until its budget runs out
+			time.Sleep(mailPumpSendBudget)
+			return session.PromptCouldNotConfirm, fmt.Errorf("send-prompt: context deadline exceeded")
+		}
+		return session.PromptDelivered, nil
+	}
+
+	stalled := f.taskMail(t, "me", "for the sandbox")
+	f.taskMail(t, "peer", "for the local session")
+	start := time.Now()
+	f.mgr.pumpTaskMail()
+	assert.Less(t, time.Since(start), mailPumpSendBudget+2*time.Second, "one budget, not the remote submit's worst case")
+	assert.Equal(t, 1, sends["peer"], "the local session is nudged in the same pass")
+	assert.Equal(t, 1, sends["me"])
+	assert.True(t, backedOff["me"], "a failed send starts the sandbox's back-off")
+	assert.False(t, backedOff["peer"])
+	assert.Contains(t, f.message(t, stalled.ID).NudgedAt, "me", "an unconfirmed nudge is marked, never retyped")
+
+	f.taskMail(t, "me", "more for the sandbox")
+	start = time.Now()
+	f.mgr.pumpTaskMail()
+	assert.Equal(t, 1, sends["me"], "backed off: no send")
+	assert.Less(t, time.Since(start), mailPumpSendBudget, "and no wait")
 }
