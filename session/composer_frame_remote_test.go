@@ -2,6 +2,7 @@ package session
 
 import (
 	"context"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"sync/atomic"
@@ -177,6 +178,9 @@ func TestInstanceSendPromptWithEvidenceCtx_CarriesTheSendBudget(t *testing.T) {
 	w := newTabWireServer(t)
 	w.mux.HandleFunc("/v1/agent/send-prompt", func(rw http.ResponseWriter, r *http.Request) {
 		reached <- struct{}{}
+		// Drain the body so the server notices the client hanging up and the
+		// handler ends with the budget rather than at stallFor.
+		_, _ = io.Copy(io.Discard, r.Body)
 		select {
 		case <-time.After(stallFor):
 		case <-r.Context().Done():
