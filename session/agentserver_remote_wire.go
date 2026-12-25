@@ -8,10 +8,12 @@ import (
 
 // --- wire structs: the /v1/agent/* request/response shapes (mirror PR1) ---
 //
-// These match daemon/agentserver_headless.go's agent* types field-for-field (the
-// server side). They are duplicated as unexported session types rather than
-// imported because daemon imports session (a cycle the other way); the shared
-// contract is the JSON tags, which the round-trip test pins.
+// These match the daemon's agent* types field-for-field (the server side —
+// daemon/agentserver_headless_control.go, with the launch acknowledgement in
+// daemon/agentserver_headless_workspace.go). They are duplicated as unexported
+// session types rather than imported because daemon imports session (a cycle
+// the other way); the shared contract is the JSON tags, which the round-trip
+// test pins.
 
 type agentLifecycleReq struct {
 	FirstTimeSetup bool `json:"first_time_setup"`
@@ -120,8 +122,8 @@ type agentSendPromptResp struct {
 	Status PromptDeliveryStatus `json:"status"`
 }
 
-// agentBoundDraftStillStagedResp mirrors
-// daemon/agentserver_headless.go's agentBoundDraftStillStagedResponse — the
+// agentBoundDraftStillStagedResp mirrors the daemon's
+// agentBoundDraftStillStagedResponse (agentserver_headless_control.go) — the
 // closed enum alone crosses the wire; the daemon phrases it (#7546).
 type agentBoundDraftStillStagedResp struct {
 	Read StagedDraftRead `json:"read"`
@@ -133,7 +135,8 @@ type agentArchiveResp struct {
 
 // --- wire structs: the W4.3 stable-id tab surface (#5571) ---
 //
-// These mirror daemon/agentserver_headless.go's agentTab*/agentHealth* types
+// These mirror the daemon's agentTab* types (agentserver_headless_tabs.go) and
+// its agentHealth*/agentCPU* types (agentserver_headless_control.go)
 // field-for-field, the same duplication rule as the rest of this file: the JSON
 // tags are the contract, and the round-trip tests pin them.
 
