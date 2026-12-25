@@ -61,11 +61,11 @@ package tmux
 // then resumes at row 0, and in the TUI the next 1049h saves that homed cursor,
 // so quitting af erases the whole main screen from there (#8868). The first
 // reset is wrapped too because the pane program may already have left the alt
-// screen, making the 1049l a no-op that cannot undo it. The brackets do not
-// disturb the switch: ESC 7 saves into a slot per buffer (xterm, kitty, VTE,
-// iTerm2) or into tmux's own DECSC slot, so on the alt buffer it never writes the
-// slot 1049l restores the main cursor from; on the main buffer it runs after
-// 1049l has already read that slot.
+// screen: then 1049l either does nothing (Alacritty, WezTerm, kitty) or restores
+// the main slot (xterm, Ghostty), which this ESC 7 has just set to the current
+// cursor. Otherwise ESC 7 on the alt buffer writes a per-buffer slot (or tmux's
+// own DECSC slot), never the one 1049l restores the main cursor from, and on the
+// main buffer the second ESC 7 runs after 1049l has read it.
 const NeutralTerminalRestore = "" +
 	"\x1b[?1003l\x1b[?1002l\x1b[?1000l" + // all mouse tracking variants off
 	"\x1b[?1015l\x1b[?1006l\x1b[?1005l" + // all mouse encoding extensions off
