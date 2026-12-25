@@ -11,6 +11,7 @@ package daemon
 import (
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -241,6 +242,9 @@ func TestSandboxWake_ThePumpsRealSendCarriesItsBudget(t *testing.T) {
 		case reached <- struct{}{}:
 		default:
 		}
+		// Drain the body so the server notices the client hanging up and the
+		// handler ends with the budget rather than at stallFor.
+		_, _ = io.Copy(io.Discard, r.Body)
 		select {
 		case <-time.After(stallFor):
 		case <-r.Context().Done():
