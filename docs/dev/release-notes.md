@@ -20,7 +20,8 @@ consult the relevant notes below when preparing the announcement.
   [Delivering as mail](../tasks.md#delivering-as-mail)). Mail to any other session waits
   for its check, as before.
 - The nudge waits until the recipient's newest such message is a minute old, and a
-  recipient gets at most one agent-mail nudge per 10 minutes; `done`, `failed` and
+  recipient gets at most one agent-mail nudge per 10 minutes (kept in memory, so a daemon
+  restart can allow one extra); `done`, `failed` and
   `blocked` skip the 10-minute limit, once per recipient per 10 minutes. The nudge never
   types into a box that holds any text, even with the cursor at its start. `status`
   mail, group sends, mail to `human` and mail to yourself never wake anyone. Agent mail

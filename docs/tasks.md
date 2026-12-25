@@ -436,7 +436,8 @@ anything is created.
   held nudge is tried again every 30 seconds. Mail to any other session
   waits for its `af mail check`, as before. It waits until the recipient's newest such
   message is a minute old, so a burst becomes one line, and a recipient gets at most one
-  agent-mail nudge per 10 minutes; `done`, `failed` and `blocked` skip that limit, but
+  agent-mail nudge per 10 minutes (the limit is kept in memory, so a daemon restart can
+  allow one extra nudge); `done`, `failed` and `blocked` skip that limit, but
   not the minute, and only once per recipient per 10 minutes, so two sessions answering
   `done` to each other cannot loop. `status` mail, group sends (`@idle`, `@program:<name>`), mail to
   `human` and mail a session sends itself never wake anyone, and
