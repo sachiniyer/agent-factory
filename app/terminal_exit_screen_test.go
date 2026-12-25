@@ -75,6 +75,7 @@ func TestQuitAfterAttachKeepsTheMainScreen(t *testing.T) {
 				defer out.mu.Unlock()
 				return strings.Contains(emu.String(), "af tui frame")
 			}, 2*time.Second, time.Millisecond, "the TUI paints its first frame")
+			p.Send(struct{}{}) // returns once the event loop reads, i.e. after Run's initCancelReader: no race with ReleaseTerminal
 
 			for _, stream := range tc.attachs {
 				released := h.releaseTerminalToAttach(out)
