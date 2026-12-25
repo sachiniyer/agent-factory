@@ -73,7 +73,7 @@ import (
 // stays put: a transient fault must not permanently set aside a record that
 // may be fine. It survives only until the recorder's next write, whose atomic
 // rename replaces it. At the END, the record is retired at the explicit Kill
-// RPC — the handler in daemon/agentserver_headless.go (#7897). Row-removal
+// RPC — the handler in daemon/agentserver_headless_control.go (#7897). Row-removal
 // kills (af sessions kill, create-cleanup) and archive teardown both call it;
 // archive keeping its row is safe because archive refuses a session with an
 // in-flight swap (daemon/archive.go). Every other path that ends the process
@@ -416,8 +416,8 @@ func (i *Instance) InstallDurableAccountSwapRecord(dir, key string) error {
 }
 
 // RetireDurableAccountSwapRecord removes the recorder's durable record at the
-// explicit Kill RPC — the handler in daemon/agentserver_headless.go is the
-// only caller (#7897): af sessions kill and create-cleanup remove the session
+// explicit Kill RPC — the handler in daemon/agentserver_headless_control.go is
+// the only caller (#7897): af sessions kill and create-cleanup remove the session
 // row there, and archive teardown retires on a row it keeps — safe because
 // archive refuses a session with an in-flight swap (daemon/archive.go). A
 // signal — a host reboot's SIGTERM, a restart's pre-launch stopUnadoptedServer
