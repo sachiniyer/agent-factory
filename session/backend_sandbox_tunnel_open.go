@@ -97,6 +97,7 @@ func (p *sandboxProvisioner) recycleMissingTunnelSocket() {
 	if !p.tunnel.ready.Load() {
 		return // still binding — the readiness probe owns this generation's fate
 	}
+	p.tunnel.recycled.Store(true)
 	killTunnel(p.tunnel) // child.done fires; the supervisor re-dials
 }
 
