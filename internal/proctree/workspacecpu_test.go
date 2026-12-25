@@ -877,3 +877,53 @@ func TestWorkspaceTreeCPU_MemberReadsAreParentFirst(t *testing.T) {
 		t.Fatalf("total = %v, want 45s (120/130/200 live + the zombie's final 42s counted once)", total)
 	}
 }
+
+// TestWorkspaceTreeCPU_ProbeCommBeforeAndAfterClientRename is #8859: a tmux
+// client renames itself to "tmux: client" shortly after exec, so af's probe
+// must stay out of the tree under both names — counted, it exits before its
+// clock is read and fails the whole sample. "tmux: server" is no probe name
+// and stays counted, and a vanished member elsewhere still fails the sample.
+func TestWorkspaceTreeCPU_ProbeCommBeforeAndAfterClientRename(t *testing.T) {
+	gone := fmt.Errorf("open /proc/11/stat: %w", errors.New("no such file or directory"))
+	for _, tc := range []struct {
+		comm    string
+		counted bool
+	}{
+		{comm: "tmux", counted: false},
+		{comm: "tmux: client", counted: false},
+		{comm: "tmux: server", counted: true},
+		{comm: "code-server", counted: true},
+	} {
+		t.Run(tc.comm, func(t *testing.T) {
+			snap := map[int]Process{
+				10:  {PID: 10, PPID: 1, SID: 10, Comm: "af"},
+				11:  {PID: 11, PPID: 10, SID: 10, Comm: tc.comm},
+				100: {PID: 100, PPID: 1, SID: 100, StartID: 7, Comm: "tmux: server"},
+				110: {PID: 110, PPID: 100, SID: 110, Comm: "sh"},
+			}
+			// pid 11 has exited by the time its clock is read, the race
+			// the issue's daemon log shows.
+			total, _, err := WorkspaceTreeCPU(snap, 100, 7, 10, nil, func(pid int) (ProcClock, error) {
+				switch pid {
+				case 11:
+					return ProcClock{}, gone
+				case 110:
+					return ProcClock{CPU: time.Second}, nil
+				}
+				return ProcClock{}, fmt.Errorf("pid %d must not be read", pid)
+			})
+			if tc.counted {
+				if err == nil {
+					t.Fatalf("comm %q is a workspace member: its vanished clock must fail the sample, got total %v", tc.comm, total)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("comm %q is af's own probe and must not be read: %v", tc.comm, err)
+			}
+			if total != time.Second {
+				t.Fatalf("total = %v, want 1s (the pane root alone)", total)
+			}
+		})
+	}
+}
