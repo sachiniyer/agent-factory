@@ -384,3 +384,28 @@ func TestWakeOnMail_StrictComposerRule(t *testing.T) {
 	f.mgr.pumpTaskMail()
 	assert.Empty(t, p.sends, "agent mail never types in front of text")
 }
+
+// The daemon's dispatch notices are direct mail to the dispatcher: "ended
+// without reporting" is a failed and wakes it (skipping the limit like any
+// failed); "idle without reporting done" is a status and never wakes.
+func TestWakeOnMail_DispatchEndedNoticeWakesTheDispatcher(t *testing.T) {
+	f := newMailFixture(t)
+	p := stubPump(t, f)
+	now := wakeClock(t, f)
+	f.me.SetStatusForTest(session.Ready)
+	box, err := f.mgr.mailStoreFor(f.repoA)
+	require.NoError(t, err)
+	d := f.openDispatch(t, f.repoA, f.peer, "me", mail.DispatchViaSendPrompt)
+
+	f.mgr.sendDispatchIdleNotice(f.repoA, box, d)
+	*now = now.Add(agentMailQuietWindow)
+	f.mgr.pumpTaskMail()
+	assert.Empty(t, p.sends, "the idle notice is a status and wakes no one")
+	assert.False(t, f.mgr.taskMailPumpOwed())
+
+	f.mgr.sendDispatchEndedNotice(f.repoA, box, d, "was killed")
+	*now = now.Add(agentMailQuietWindow)
+	f.mgr.pumpTaskMail()
+	require.Len(t, p.sends, 1, "the ended notice wakes the dispatcher")
+	assert.Equal(t, "You have 2 new af messages. Run: af mail check", p.sends[0].Prompt)
+}

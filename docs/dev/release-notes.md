@@ -24,7 +24,8 @@ consult the relevant notes below when preparing the announcement.
   `blocked` skip the 10-minute limit, once per recipient per 10 minutes. The nudge never
   types into a box that holds any text, even with the cursor at its start. `status`
   mail, group sends, mail to `human` and mail to yourself never wake anyone. Agent mail
-  never raises needs-you.
+  never raises needs-you. The daemon's "ended without reporting" notice is a `failed` to
+  the dispatcher, so it now wakes the dispatcher too.
 - **An existing backlog stays quiet.** Agent mail more than an hour old never wakes
   anyone, so the first pass after the upgrade wakes no one for mail already waiting. A
   session with more than 50 unhandled messages is never woken for agent mail: one that

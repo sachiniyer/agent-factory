@@ -450,7 +450,10 @@ anything is created.
   nudge's `af mail check` returns every unhandled message. The age limit also means a recipient busy for more than an
   hour is not woken, once idle, for the mail that arrived while it worked; it finds that
   mail at its next check. A question sent to a session with `af ask` is mail of type
-  `question` and wakes it the same way; `af ask` has no `--no-wake`. Agent mail never raises needs-you,
+  `question` and wakes it the same way; `af ask` has no `--no-wake`. The daemon's "session <title>
+  ended without reporting" notice, mailed to the session that dispatched work when the
+  worker ends holding an open dispatch, is a `failed` and wakes the dispatcher the same way;
+  its "idle without reporting done" notice is `status` and does not. Agent mail never raises needs-you,
   and its held nudges are not logged; only task mail does either. A task nudge covers
   the agent mail waiting beside it.
 - **Off-box sessions** with a live callback take the same guarded send and the same composer
