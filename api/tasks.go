@@ -48,6 +48,22 @@ func warnCommittedTaskMutation(err error) {
 	fmt.Fprintf(os.Stderr, "warning: %v; the task change is saved and must not be retried\n", err)
 }
 
+// warnNoOccurrence prints one advisory line on stderr when a --cron expression
+// the user just saved parses but matches no date (#8874): "0 0 30 2 *" is
+// February 30th. The task is still saved and stdout still carries the same JSON
+// — rejecting it would break scripts that work today, and a leap-day expression
+// can legally fall outside the horizon. The verdict comes from the shared
+// classifier, judged as if enabled: the user has just typed a date that does not
+// exist, and that is worth saying even when the task is saved disabled.
+func warnNoOccurrence(id, expr string) {
+	probe := task.Task{Enabled: true, CronExpr: strings.TrimSpace(expr)}
+	if task.UnschedulableReason(probe, time.Now()) != task.ReasonNoOccurrence {
+		return
+	}
+	fmt.Fprintf(os.Stderr, "warning: %s; check its day and month, and change it with `af tasks update %s --cron`\n",
+		noOccurrenceVerdict, id)
+}
+
 // strPtr / boolPtr build the pointer fields of a task.TaskUpdate patch. The CLI
 // sends a field-level patch (#1700): only the flags the user actually passed
 // become non-nil fields, so `af tasks update --enabled false` ships just Enabled
@@ -282,6 +298,7 @@ var tasksAddCmd = &cobra.Command{
 		if storedID != "" {
 			id = storedID
 		}
+		warnNoOccurrence(id, taskAddCronFlag)
 
 		// Echo the resolved binding, not just the id (#1891). The id alone left
 		// the caller no way to tell which project the task attached to, so a
@@ -675,10 +692,15 @@ var tasksUpdateCmd = &cobra.Command{
 		}
 
 		updated, err := routedUpdateTask(resolved.ID, patch, expect, task.ActorCLI)
+		if err != nil && !apiclient.IsMutationCommitted(err) {
+			return jsonError(fmt.Errorf("failed to update task: %w", err))
+		}
+		// Only when this command sets --cron: an unrelated edit of a task that is
+		// already dead is not the moment to repeat the verdict `af tasks show` gives.
+		if taskUpdateCronFlag != "" {
+			warnNoOccurrence(resolved.ID, taskUpdateCronFlag)
+		}
 		if err != nil {
-			if !apiclient.IsMutationCommitted(err) {
-				return jsonError(fmt.Errorf("failed to update task: %w", err))
-			}
 			warnCommittedTaskMutation(err)
 			// net/rpc discards the response body whenever the server returns an
 			// error, even for this definite committed outcome. Read the durable
