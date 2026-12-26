@@ -274,6 +274,7 @@ func TestCommittedSwapAccountWall_UntimedWallHoldsForOneInterval(t *testing.T) {
 	for idx := range data.AccountLimitObservations {
 		data.AccountLimitObservations[idx].ObservedAt = time.Time{}
 	}
+	data.Worktree.RepoPath, data.Worktree.WorktreePath, data.Worktree.SessionName = repoPath, t.TempDir(), data.Title
 	undated, err := session.FromInstanceData(data)
 	require.NoError(t, err)
 	agent, account, limited := undated.LimitIdentity()
