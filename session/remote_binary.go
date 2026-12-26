@@ -362,7 +362,7 @@ func (p *sandboxProvisioner) stageRemoteBinary(w *sandboxWorkspace) error {
 		if strings.TrimSpace(p.sandboxBinary) == "" {
 			return fmt.Errorf("backend=%s: %w", p.label(), err)
 		}
-		log.InfoLog.Printf("remote binary: platform probe failed (%v); trying the sandbox.binary override anyway", err)
+		log.InfoLog.Printf("remote binary: session %q: platform probe failed (%v); trying the sandbox.binary override anyway", p.spec.Title, err)
 		plat = remotePlatform{}
 	}
 	ctx := context.Background()
@@ -386,8 +386,8 @@ func (p *sandboxProvisioner) stageRemoteBinary(w *sandboxWorkspace) error {
 			lastErr = err
 			continue
 		}
-		log.InfoLog.Printf("remote binary: verified %s on %s/%s — host cache %s",
-			cand.label, plat.goos, plat.goarch, cachePath)
+		log.InfoLog.Printf("remote binary: session %q: verified %s on %s/%s — host cache %s",
+			p.spec.Title, cand.label, plat.goos, plat.goarch, cachePath)
 		return nil
 	}
 	return fmt.Errorf("backend=%s: no af binary could run on the host: %w", p.label(), lastErr)
