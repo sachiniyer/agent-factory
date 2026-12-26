@@ -954,7 +954,12 @@ limit_retry_interval = "30m"   # fallback cadence when a banner states no reset 
   Ready and is no longer waiting on a reset.
 - **No parseable reset time** → the daemon retries on the fixed
   `limit_retry_interval` cadence. Set it to empty or `0` to leave such a session
-  surface-only.
+  surface-only. This holds for a session already switched to an account whose
+  limit has no reset time: the daemon starts it on that account once the limit
+  was last seen one interval ago, and a `retry-limit` you run yourself starts it
+  at once. If the account is still limited, the session parks again and waits
+  another interval. Choosing an account for a new switch still treats such a
+  limit as standing.
 - **Re-limit backoff** → if a resumed session immediately hits the wall again,
   the daemon backs off exponentially (settling at one attempt every 5 minutes)
   rather than hammering an exhausted plan. Killing the session is always the

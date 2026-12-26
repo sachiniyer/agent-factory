@@ -122,10 +122,14 @@ func TestResumeFromLimit_CommittedSwapRetry_ProofBetweenParksFreesTheSession(t *
 
 	// The committed transaction targets the claude "personal" identity. The
 	// durable ledger's wall on it was sighted long before this retry — the
-	// instant every copy of it must stay anchored to.
+	// instant every copy of it must stay anchored to. It carries a reset time:
+	// an operator's retry is not held by a wall without one (#8878). The reset
+	// is just ahead, so the wall still excludes inside its grace window while
+	// the proof below can postdate it, as a retraction must.
 	wallSightedAt := time.Now().Add(-time.Hour)
+	wallReset := time.Now().Add(20 * time.Millisecond)
 	seeded := session.AccountLimitObservationData{
-		Agent: tmux.ProgramClaude, Account: "personal", ObservedAt: wallSightedAt,
+		Agent: tmux.ProgramClaude, Account: "personal", ResetAt: wallReset, ObservedAt: wallSightedAt,
 	}
 	previous := loadAccountLimitEvidenceForSwap
 	t.Cleanup(func() { loadAccountLimitEvidenceForSwap = previous })
@@ -144,7 +148,8 @@ func TestResumeFromLimit_CommittedSwapRetry_ProofBetweenParksFreesTheSession(t *
 
 	// A sibling runtime then proves the account usable. The proof is not
 	// future-dated — production's usageReadingProof only accepts record times
-	// at or before the read — it sits between the two parks.
+	// at or before the read — it sits between the two parks, after the reset.
+	time.Sleep(time.Until(wallReset) + 5*time.Millisecond)
 	provenAt := time.Now()
 	time.Sleep(5 * time.Millisecond)
 
@@ -182,10 +187,80 @@ func TestResumeFromLimit_CommittedSwapRetry_ProofBetweenParksFreesTheSession(t *
 	// that let the proof reach it.
 	var copySightedAt time.Time
 	for _, observation := range inst.AccountLimitObservations() {
-		if observation.Agent == tmux.ProgramClaude && observation.Account == "personal" && observation.ResetAt.IsZero() {
+		if observation.Agent == tmux.ProgramClaude && observation.Account == "personal" && observation.ResetAt.Equal(wallReset) {
 			copySightedAt = observation.ObservedAt
 		}
 	}
 	require.True(t, copySightedAt.Equal(wallSightedAt),
 		"a park's copy inherits its source observation's instant: got %v, want %v", copySightedAt, wallSightedAt)
+}
+
+// TestCommittedSwapAccountWall_UntimedWallHoldsForOneInterval pins #8878 at
+// the re-admission itself: for an identity a swap already committed to, a wall
+// without a reset time holds the scheduler's launch only until its sighting is
+// one limit_retry_interval old (always, when the interval is 0), and never
+// holds an operator's retry. A wall with a reset time still ahead holds both.
+func TestCommittedSwapAccountWall_UntimedWallHoldsForOneInterval(t *testing.T) {
+	now := time.Now().UTC()
+	untimed := func(observedAt time.Time) session.AccountLimitObservationData {
+		return session.AccountLimitObservationData{Agent: tmux.ProgramClaude, Account: "work", ObservedAt: observedAt}
+	}
+	cases := []struct {
+		name        string
+		observation session.AccountLimitObservationData
+		interval    time.Duration
+		operator    bool
+		walled      bool
+	}{
+		{"old untimed wall lets the scheduler launch", untimed(now.Add(-31 * time.Minute)), 30 * time.Minute, false, false},
+		{"young untimed wall holds the scheduler", untimed(now.Add(-5 * time.Minute)), 30 * time.Minute, false, true},
+		{"young untimed wall never holds the operator", untimed(now.Add(-5 * time.Minute)), 30 * time.Minute, true, false},
+		{"undated untimed wall counts as old", untimed(time.Time{}), 30 * time.Minute, false, false},
+		{"without an interval the scheduler stays held", untimed(now.Add(-48 * time.Hour)), 0, false, true},
+		{"without an interval an undated wall still holds", untimed(time.Time{}), 0, false, true},
+		{"without an interval the operator is not held", untimed(now.Add(-48 * time.Hour)), 0, true, false},
+		{"future reset holds the scheduler", session.AccountLimitObservationData{
+			Agent: tmux.ProgramClaude, Account: "work", ResetAt: now.Add(time.Hour), ObservedAt: now.Add(-48 * time.Hour),
+		}, 30 * time.Minute, false, true},
+		{"future reset holds the operator", session.AccountLimitObservationData{
+			Agent: tmux.ProgramClaude, Account: "work", ResetAt: now.Add(time.Hour), ObservedAt: now.Add(-48 * time.Hour),
+		}, 30 * time.Minute, true, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			manager, repoID, repoPath := newStatusTestManager(t)
+			inst := registerStarted(t, manager, repoID, repoPath, "committed", session.NewFakeBackend(), true, session.Running)
+			inst.SetTmuxSession(tmux.NewTmuxSession(inst.Title, tmux.ProgramClaude))
+			inst.ReconcileAccountHandoffSnapshot("work", "", true, &session.AccountSwapData{To: "work"})
+			swap := committedAccountSwap(inst)
+			require.NotNil(t, swap)
+			load := func() (accountLimitEvidence, error) {
+				return accountLimitEvidence{Observations: []session.AccountLimitObservationData{tc.observation}}, nil
+			}
+			_, _, _, walled, err := manager.committedSwapAccountWall(swap, load, tc.interval, tc.operator)
+			require.NoError(t, err)
+			require.Equal(t, tc.walled, walled)
+		})
+	}
+
+	// A sibling parked live at the same identity, sighted just now, holds the
+	// scheduler like a stored wall does, and not the operator.
+	manager, repoID, repoPath := newStatusTestManager(t)
+	inst := registerStarted(t, manager, repoID, repoPath, "committed", session.NewFakeBackend(), true, session.Running)
+	inst.SetTmuxSession(tmux.NewTmuxSession(inst.Title, tmux.ProgramClaude))
+	inst.ReconcileAccountHandoffSnapshot("work", "", true, &session.AccountSwapData{To: "work"})
+	sibling := registerStarted(t, manager, repoID, repoPath, "sibling", session.NewFakeBackend(), true, session.Running)
+	sibling.SetTmuxSession(tmux.NewTmuxSession(sibling.Title, tmux.ProgramClaude))
+	sibling.ReconcileAccountHandoffSnapshot("work", "", true, &session.AccountSwapData{To: "work"})
+	sibling.SetInFlightOpForTest(session.OpRespawning)
+	require.NoError(t, sibling.ParkAutomaticAccountSwapAtLimit(time.Time{}, "", session.LimitBanner{}, false))
+	swap := committedAccountSwap(inst)
+	require.NotNil(t, swap)
+	empty := func() (accountLimitEvidence, error) { return accountLimitEvidence{}, nil }
+	_, _, _, walled, err := manager.committedSwapAccountWall(swap, empty, 30*time.Minute, false)
+	require.NoError(t, err)
+	require.True(t, walled, "a sibling's fresh wall holds the scheduler")
+	_, _, _, walled, err = manager.committedSwapAccountWall(swap, empty, 30*time.Minute, true)
+	require.NoError(t, err)
+	require.False(t, walled, "a sibling's wall without a reset time does not hold the operator")
 }
