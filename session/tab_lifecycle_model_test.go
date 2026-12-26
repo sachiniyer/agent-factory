@@ -3,8 +3,10 @@ package session
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"math/rand"
 	"reflect"
+	"slices"
 	"testing"
 	"time"
 
@@ -161,7 +163,7 @@ func runIntentModel(t *testing.T, seed int64, depth int, shapes, ids []string) {
 			inst.Tabs = append(inst.Tabs, &Tab{ID: id, Name: uniqueTabNameReserving(inst.Tabs, nil, processTabBaseName("", shape)), Kind: TabKindWeb, URL: "http://example.invalid"})
 			inst.mu.Unlock()
 		default: // close a rostered tab
-			ids := sortedKeys(withoutLocal(rosterIDs(inst), local))
+			ids := slices.Sorted(maps.Keys(withoutLocal(rosterIDs(inst), local)))
 			if len(ids) == 0 {
 				continue
 			}
@@ -221,8 +223,8 @@ func runIntentModel(t *testing.T, seed int64, depth int, shapes, ids []string) {
 	sb.dropCreate, sb.refuseNew = false, false
 	sb.mu.Unlock()
 	inst.ReconcileOffBoxTabs()
-	if got, want := withoutLocal(rosterIDs(inst), local), sb.ids(); fmt.Sprint(sortedKeys(got)) != fmt.Sprint(sortedKeys(want)) {
-		fail("after a final sweep daemon roster %v != sandbox %v", sortedKeys(got), sortedKeys(want))
+	if got, want := withoutLocal(rosterIDs(inst), local), sb.ids(); fmt.Sprint(slices.Sorted(maps.Keys(got))) != fmt.Sprint(slices.Sorted(maps.Keys(want))) {
+		fail("after a final sweep daemon roster %v != sandbox %v", slices.Sorted(maps.Keys(got)), slices.Sorted(maps.Keys(want)))
 	}
 }
 
@@ -257,19 +259,6 @@ func withoutLocal(ids, local map[string]bool) map[string]bool {
 	for id := range ids {
 		if !local[id] {
 			out[id] = true
-		}
-	}
-	return out
-}
-
-func sortedKeys(m map[string]bool) []string {
-	out := make([]string, 0, len(m))
-	for k := range m {
-		out = append(out, k)
-	}
-	for a := 1; a < len(out); a++ {
-		for b := a; b > 0 && out[b] < out[b-1]; b-- {
-			out[b], out[b-1] = out[b-1], out[b]
 		}
 	}
 	return out

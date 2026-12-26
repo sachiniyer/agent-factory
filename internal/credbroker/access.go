@@ -3,7 +3,8 @@ package credbroker
 import (
 	"errors"
 	"fmt"
-	"sort"
+	"maps"
+	"slices"
 	"strings"
 	"sync"
 )
@@ -104,7 +105,7 @@ func stripRefreshTokens(v any, strip func(map[string]any, string)) {
 func refreshTokenPath(v any, path string) string {
 	switch t := v.(type) {
 	case map[string]any:
-		for _, k := range sortedKeys(t) {
+		for _, k := range slices.Sorted(maps.Keys(t)) {
 			child := t[k]
 			p := k
 			if path != "" {
@@ -128,15 +129,6 @@ func refreshTokenPath(v any, path string) string {
 		}
 	}
 	return ""
-}
-
-func sortedKeys(m map[string]any) []string {
-	keys := make([]string, 0, len(m))
-	for k := range m {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	return keys
 }
 
 // shared holds one Broker per agent-factory home, so every caller in the

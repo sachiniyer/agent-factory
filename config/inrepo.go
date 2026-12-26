@@ -3,9 +3,11 @@ package config
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -156,17 +158,6 @@ func tableLeavesForType(typ reflect.Type) map[string]bool {
 	return leaves
 }
 
-// sortedKeysFrom returns the sorted keys of a bool-valued map for
-// deterministic error messages.
-func sortedKeysFrom(m map[string]bool) []string {
-	keys := make([]string, 0, len(m))
-	for k := range m {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	return keys
-}
-
 // unknownTableLeafWarned memoizes which in-repo (file, table, leaf) sources
 // have already received the unknown-leaf warning. The daemon loads in-repo
 // config repeatedly per session-create — the same pattern that made the
@@ -222,7 +213,7 @@ func newInRepoUnknownLeaf(sourceLabel, prettyPath, table, leaf string, allowed m
 		Key:        leaf,
 		Suggestion: suggestion,
 		Message: fmt.Sprintf("%s %s: unknown key %q under %q is ignored;%s the config still loads (allowed %s keys: %s)",
-			sourceLabel, prettyPath, leaf, table, didYouMean, table, strings.Join(sortedKeysFrom(allowed), ", ")),
+			sourceLabel, prettyPath, leaf, table, didYouMean, table, strings.Join(slices.Sorted(maps.Keys(allowed)), ", ")),
 	}
 }
 
@@ -236,7 +227,7 @@ func newInRepoUnknownLeaf(sourceLabel, prettyPath, table, leaf string, allowed m
 func closestTableLeafSuggestion(target string, allowed map[string]bool) string {
 	best := ""
 	bestDist := -1
-	for _, key := range sortedKeysFrom(allowed) {
+	for _, key := range slices.Sorted(maps.Keys(allowed)) {
 		d := editDistance(target, key)
 		if best == "" || d < bestDist {
 			best = key

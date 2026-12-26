@@ -4,9 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/sachiniyer/agent-factory/config"
@@ -354,7 +356,7 @@ func checkAgentPrograms(cfg *config.Config, report *Report) {
 	// is kept and any failure is reported with an honest message instead of
 	// install/reinstall guidance (#6487).
 	checkOneProgram(workspace, repoErr, "default_program", effective.DefaultProgram, config.ResolveProgram(effective, effective.DefaultProgram), effective, report)
-	for _, agent := range sortedKeys(effective.ProgramOverrides) {
+	for _, agent := range slices.Sorted(maps.Keys(effective.ProgramOverrides)) {
 		command := strings.TrimSpace(effective.ProgramOverrides[agent])
 		if command == "" {
 			continue
