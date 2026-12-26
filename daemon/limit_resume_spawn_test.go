@@ -263,4 +263,33 @@ func TestCommittedSwapAccountWall_UntimedWallHoldsForOneInterval(t *testing.T) {
 	_, _, _, walled, err = manager.committedSwapAccountWall(swap, empty, 30*time.Minute, true)
 	require.NoError(t, err)
 	require.False(t, walled, "a sibling's wall without a reset time does not hold the operator")
+
+	// The same sibling as an older binary's rewrite leaves it: parked live at
+	// the identity, its recorded sighting dropped. An undated live wall counts
+	// as old, like an undated stored one, so it does not hold the scheduler
+	// while the interval is above zero. Dating it "now" would renew it on
+	// every check and hold the launch forever.
+	data := sibling.ToInstanceData()
+	require.NotEmpty(t, data.AccountLimitObservations)
+	for idx := range data.AccountLimitObservations {
+		data.AccountLimitObservations[idx].ObservedAt = time.Time{}
+	}
+	undated, err := session.FromInstanceData(data)
+	require.NoError(t, err)
+	agent, account, limited := undated.LimitIdentity()
+	require.True(t, limited, "the reloaded sibling is still parked live")
+	require.Equal(t, tmux.ProgramClaude, agent)
+	require.Equal(t, "work", account)
+	for _, observation := range undated.AccountLimitObservations() {
+		require.True(t, observation.ObservedAt.IsZero(), "the reloaded sibling has no recorded sighting")
+	}
+	manager.mu.Lock()
+	manager.instances[daemonInstanceKey(repoID, sibling.Title)] = undated
+	manager.mu.Unlock()
+	_, _, _, walled, err = manager.committedSwapAccountWall(swap, empty, 30*time.Minute, false)
+	require.NoError(t, err)
+	require.False(t, walled, "a sibling's undated live wall does not hold the scheduler while the interval is above zero")
+	_, _, _, walled, err = manager.committedSwapAccountWall(swap, empty, 0, false)
+	require.NoError(t, err)
+	require.True(t, walled, "with the interval at 0 the undated live wall still holds the scheduler")
 }

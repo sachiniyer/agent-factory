@@ -350,8 +350,10 @@ func TestResumeLimitedSessions_CommittedSwapYoungUntimedWallWaitsOneInterval(t *
 }
 
 // When the account is still limited, the launched replacement meets the wall,
-// and the row parks again with a fresh sighting: the next attempt waits a full
-// interval, and no attempt sends a prompt into the wall (#8878).
+// and the row parks again with a fresh sighting: the next launch waits at
+// least one interval (up to two in production, where the sighting lands after
+// the attempt's clock was read; the frozen clock here makes it exactly one),
+// and a limit that shows before the send gets no prompt (#8878).
 func TestResumeLimitedSessions_CommittedSwapStillLimitedParksFreshAndWaits(t *testing.T) {
 	m, repo, inst, b, advance, sightedAt := parkCommittedSwapOnUntimedIncomingWall(t, "30m")
 	stateKey := stableSessionKey(repo, inst)
@@ -372,7 +374,7 @@ func TestResumeLimitedSessions_CommittedSwapStillLimitedParksFreshAndWaits(t *te
 	advance(29 * time.Minute)
 	m.ResumeLimitedSessions()
 	requireCommittedSwapRefused(t, b, afterRespawns, len(afterPrompts),
-		"the fresh sighting holds the next launch for a full interval")
+		"the next launch waits at least one interval after the fresh sighting")
 
 	advance(time.Minute + time.Second)
 	m.ResumeLimitedSessions()

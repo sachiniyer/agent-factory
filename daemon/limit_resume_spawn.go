@@ -167,7 +167,10 @@ func (m *Manager) committedSwapAccountWall(swap *autoAccountSwap, loadEvidence a
 //     documented for such a limit.
 //
 // A launch that meets the limit again parks the row with a fresh sighting, so
-// the next scheduled attempt waits a full interval.
+// the next scheduled attempt waits at least one interval and up to two: the
+// sighting is stamped after the attempt's own clock was read, so the attempt
+// one interval later finds it just short of an interval old, and the one after
+// that launches.
 func untimedWallStands(observedAt, now time.Time, retryInterval time.Duration, operatorInitiated bool) bool {
 	if operatorInitiated {
 		return false
