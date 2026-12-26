@@ -53,7 +53,7 @@ func TestCommittedSwapAccountWall_IgnoresTheSubjectRowsInheritedWall(t *testing.
 			{Agent: tmux.ProgramClaude, Account: "work", ProvenAt: observedAt.Add(time.Nanosecond)},
 		}}, nil
 	}
-	_, _, _, walled, err := manager.committedSwapAccountWall(swap, loadProof)
+	_, _, _, walled, err := manager.committedSwapAccountWall(swap, loadProof, 0, false)
 	require.NoError(t, err)
 	require.False(t, walled,
 		"a committed replacement must not be walled by its own inherited live wall once the evidence is retracted")
@@ -61,7 +61,7 @@ func TestCommittedSwapAccountWall_IgnoresTheSubjectRowsInheritedWall(t *testing.
 	// Without the proof, the row's own stored observation — fail-closed
 	// evidence a no-reset wall stands on — keeps it walled. The self-skip
 	// removes the unorderable projection, not the durable fact.
-	_, _, _, walled, err = manager.committedSwapAccountWall(swap, ledgerBackedEvidence())
+	_, _, _, walled, err = manager.committedSwapAccountWall(swap, ledgerBackedEvidence(), 0, false)
 	require.NoError(t, err)
 	require.True(t, walled,
 		"absent a retraction, the parked row's own durable observation still excludes the committed identity")
