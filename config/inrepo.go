@@ -184,8 +184,11 @@ var unknownTableLeafWarned sync.Map
 // logger (log.WarningLog): CLI stderr, the daemon log as WARNING, and af
 // doctor's load-time output. The config still loads, the typed decode ignores
 // the typo'd value and the sibling, correctly-spelled leaves decode normally.
-// Only the personal per-project [root_agent] table still takes this path: an
-// in-repo [docker]/[ssh] leaf is rejected at load instead (#4845).
+// The personal per-project structured tables — [account_handoff] and
+// [hook_credentials] — take this path; an in-repo [docker]/[ssh] leaf is
+// rejected at load instead (#4845). A [root_agent] table in a personal file
+// does not reach it: the key was removed in #8247, so it earns the removed-key
+// warning and is stripped from the checked shape before the leaf walk.
 func warnUnknownTableLeaf(sourceLabel, memoPrefix, prettyPath, table, leaf string, allowed map[string]bool) InRepoUnknownLeaf {
 	unknown := newInRepoUnknownLeaf(sourceLabel, prettyPath, table, leaf, allowed)
 	source := fmt.Sprintf("%s %s:%s.%s", memoPrefix, prettyPath, table, leaf)

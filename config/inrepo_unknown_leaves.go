@@ -12,15 +12,16 @@ import (
 
 // InRepoUnknownLeaf is one leaf under an allowed structured config table that
 // no typed field matches: an in-repo [docker] or [ssh] table (no
-// DockerConfig/SSHConfig field) or a personal per-project [root_agent] table
-// (no RootAgent field). The typed decode would drop it, so the setting it was
-// meant to carry would have no effect. The in-repo loader REJECTS such a file
-// with an InRepoUnknownLeavesError (#4599 warned first; #4845 made it an error);
-// the personal loader still reports [root_agent] leaves as a warning.
+// DockerConfig/SSHConfig field), or a personal per-project [account_handoff]
+// or [hook_credentials] table. The typed decode would drop it, so the setting
+// it was meant to carry would have no effect. The in-repo loader REJECTS such
+// a file with an InRepoUnknownLeavesError (#4599 warned first; #4845 made it
+// an error); the personal loader reports the same leaf as a warning.
 type InRepoUnknownLeaf struct {
 	// Path is the config file, in the home-abbreviated form load errors use.
 	Path string
-	// Table is "docker" or "ssh".
+	// Table is the TOML table name — "docker" or "ssh" in-repo,
+	// "account_handoff" or "hook_credentials" in a personal project file.
 	Table string
 	// Key is the leaf exactly as spelled in the file.
 	Key string

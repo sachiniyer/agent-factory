@@ -268,8 +268,7 @@ func validateConfig(config *Config, prettyConfigPath string, warnShellValues boo
 	// Beside the program-override KEY check above: warn about the SHAPE of a
 	// value this file hands to /bin/sh -c (#3566). Each of the three config
 	// sources warns for the keys it admits — this one is the only source of
-	// sandbox.ssh and root_agents, and the operator's own layer for
-	// on_archive_command.
+	// sandbox.ssh, and the operator's own layer for on_archive_command.
 	if warnShellValues {
 		warnGlobalShellValues(config, prettyConfigPath)
 	}

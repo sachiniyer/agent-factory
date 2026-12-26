@@ -14,10 +14,10 @@ import (
 // promises "Setting them in-repo is rejected with an error naming the key".
 //
 // The real answer lives in the manifest's Sources. Two representations of one
-// fact drift, and this one drifted: the `[root_agent]` singleton — the canonical
-// successor to `root_agents`, and the key users are being steered toward — was
-// rejected in-repo by the code and absent from the doc's list, so the protection
-// it does have went undocumented on the newer of the two keys (#2894).
+// fact drift, and this one drifted: the `[root_agent]` singleton — then the
+// canonical successor to `root_agents`, itself removed in #8247 — was rejected
+// in-repo by the code and absent from the doc's list, so the protection it did
+// have went undocumented on the newer of the two keys (#2894).
 //
 // A doc that under-promises a safeguard is the inverse of #2780 and milder, but
 // the fix for both is the same: stop maintaining the list by hand.
