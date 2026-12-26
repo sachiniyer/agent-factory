@@ -3,6 +3,8 @@ package config
 import (
 	"fmt"
 	"io"
+	"maps"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -61,7 +63,7 @@ func rejectedInRepoLeaf(prettyPath, table, leaf string, allowed map[string]bool)
 		Key:        leaf,
 		Suggestion: suggestion,
 		Message: fmt.Sprintf("in-repo config %s: unknown key %q under %q;%s fix or remove it (allowed %s keys: %s)",
-			prettyPath, leaf, table, didYouMean, table, strings.Join(sortedKeysFrom(allowed), ", ")),
+			prettyPath, leaf, table, didYouMean, table, strings.Join(slices.Sorted(maps.Keys(allowed)), ", ")),
 	}
 }
 

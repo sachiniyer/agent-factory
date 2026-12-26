@@ -3,9 +3,11 @@ package doctor
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -111,7 +113,7 @@ func checkOrphanedProcesses(ctx *scanContext, report *Report) {
 		}
 	}
 
-	for _, name := range sortedKeys(marked) {
+	for _, name := range slices.Sorted(maps.Keys(marked)) {
 		procs := marked[name]
 		sort.Slice(procs, func(i, j int) bool { return procs[i].PID < procs[j].PID })
 		liveSockets, sessionLive := live[name]

@@ -7,8 +7,10 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -357,7 +359,7 @@ func hookHostStoredTitles() ([]string, error) {
 		return nil, fmt.Errorf("%s (%s)", config.DescribeRepoInstancesSkips(skipped), config.RepoInstancesSkipRemedy(skipped))
 	}
 	var titles []string
-	for _, repoID := range sortedKeys(all) {
+	for _, repoID := range slices.Sorted(maps.Keys(all)) {
 		found, err := hookHostRecordTitles(all[repoID])
 		if err != nil {
 			path, pathErr := config.RepoInstancesPath(repoID)

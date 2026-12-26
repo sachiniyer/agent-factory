@@ -4,8 +4,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -395,7 +397,7 @@ func checkRunawayChildren(ctx *scanContext, report *Report) {
 	}
 	unmeasurable := 0
 	var blindSessions []string
-	for _, name := range sortedKeys(live) {
+	for _, name := range slices.Sorted(maps.Keys(live)) {
 		if !strings.HasPrefix(name, tmux.TmuxPrefix) {
 			continue
 		}
@@ -510,7 +512,7 @@ func checkLeakedTmuxSessions(ctx *scanContext, report *Report) {
 	report.Pass(sectionProcesses, "session-records",
 		fmt.Sprintf("read this home's session records (%d recorded tmux name(s))", len(recorded)))
 	var leaked []string
-	for _, name := range sortedKeys(live) {
+	for _, name := range slices.Sorted(maps.Keys(live)) {
 		if strings.HasPrefix(name, tmux.TmuxPrefix) && !recorded[name] {
 			leaked = append(leaked, name)
 		}

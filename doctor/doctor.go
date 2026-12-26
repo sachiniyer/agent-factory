@@ -34,7 +34,6 @@ package doctor
 
 import (
 	"fmt"
-	"sort"
 	"time"
 
 	"github.com/sachiniyer/agent-factory/cmd"
@@ -626,15 +625,4 @@ func selfAndAncestors(snap map[int]proctree.Process) map[int]bool {
 		pid = p.PPID
 	}
 	return out
-}
-
-// sortedKeys returns m's keys in stable order so report output is
-// deterministic.
-func sortedKeys[V any](m map[string]V) []string {
-	keys := make([]string, 0, len(m))
-	for k := range m {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	return keys
 }
