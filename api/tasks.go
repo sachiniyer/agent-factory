@@ -695,11 +695,8 @@ var tasksUpdateCmd = &cobra.Command{
 		if err != nil && !apiclient.IsMutationCommitted(err) {
 			return jsonError(fmt.Errorf("failed to update task: %w", err))
 		}
-		// Only when this command sets --cron: an unrelated edit of a task that is
-		// already dead is not the moment to repeat the verdict `af tasks show` gives.
-		if taskUpdateCronFlag != "" {
-			warnNoOccurrence(resolved.ID, taskUpdateCronFlag)
-		}
+		// Judges only the expression typed in this command, never the stored one.
+		warnNoOccurrence(resolved.ID, taskUpdateCronFlag)
 		if err != nil {
 			warnCommittedTaskMutation(err)
 			// net/rpc discards the response body whenever the server returns an
