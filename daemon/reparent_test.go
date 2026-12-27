@@ -326,3 +326,60 @@ func TestReparentRefusesATargetKilledDuringTheMove(t *testing.T) {
 	assert.Empty(t, x.TreeNode().ParentID, "a refused move leaves the link alone")
 	assert.Empty(t, storedParentID(t, repoID, x.ID))
 }
+
+// A child whose create commits while its parent is being killed — after the
+// kill built its view, before its last m.mu section — is moved up too, in
+// memory and on disk, and a pending entry already settled is left alone
+// (#8905 review P2).
+func TestKillMovesUpAChildCommittedDuringTheKill(t *testing.T) {
+	m, repoID, repoPath := newStatusTestManager(t)
+	g, _ := registerArchivable(t, m, repoID, repoPath, "tree-g")
+	p, _ := registerArchivableChild(t, m, repoID, repoPath, "tree-p", g.ID)
+	seedTreeRows(t, repoID, g, p)
+
+	var c *session.Instance
+	testHookKillBeforeLateRepoint = func() {
+		// The child's commit: tracked and appended under m.mu, its settled
+		// pending entry still present, all naming the parent being killed.
+		c, _ = registerArchivableChild(t, m, repoID, repoPath, "tree-c", p.ID)
+		require.NoError(t, appendInstanceData(repoID, c.ToInstanceData()))
+		m.mu.Lock()
+		m.pendingCreates[daemonInstanceKey(repoID, "tree-c")] = session.InstanceData{ID: c.ID, Title: "tree-c", ParentID: p.ID}
+		m.mu.Unlock()
+	}
+	t.Cleanup(func() { testHookKillBeforeLateRepoint = nil })
+
+	deleted, err := m.deleteSessionRecord(repoID, "tree-p", p.ID, nil, p.ToInstanceData())
+	require.NoError(t, err)
+	require.True(t, deleted)
+
+	assert.Equal(t, g.ID, c.TreeNode().ParentID, "the late child is moved up in memory")
+	assert.Equal(t, g.ID, storedParentID(t, repoID, c.ID), "and on disk")
+	m.mu.Lock()
+	settled := m.pendingCreates[daemonInstanceKey(repoID, "tree-c")]
+	m.mu.Unlock()
+	assert.Equal(t, p.ID, settled.ParentID, "a settled pending entry is skipped")
+}
+
+// The kill's record delete stays bounded (#1917): a row-write lock held past
+// InstanceDeleteLockTimeout returns the retryable lock timeout the kill paths
+// already handle, and the record stays.
+func TestKillRecordDeleteIsBoundedByTheRowLock(t *testing.T) {
+	m, repoID, repoPath := newStatusTestManager(t)
+	p, _ := registerArchivable(t, m, repoID, repoPath, "tree-p")
+	seedTreeRows(t, repoID, p)
+	prev := session.InstanceDeleteLockTimeout
+	session.InstanceDeleteLockTimeout = 200 * time.Millisecond
+	t.Cleanup(func() { session.InstanceDeleteLockTimeout = prev })
+
+	rowLock := m.rowWriteLockForRepo(repoID)
+	rowLock.Lock()
+	start := time.Now()
+	deleted, err := m.deleteSessionRecord(repoID, "tree-p", p.ID, nil, p.ToInstanceData())
+	rowLock.Unlock()
+
+	require.ErrorIs(t, err, config.ErrLockTimeout)
+	assert.False(t, deleted)
+	assert.Less(t, time.Since(start), 5*time.Second, "the wait is bounded")
+	assert.Equal(t, p.ID, storedRow(t, repoID, p.ID).ID, "the record stays for a retry")
+}

@@ -9,6 +9,8 @@ package daemon
 // is released, under that row's own lock (#8861).
 
 import (
+	"fmt"
+
 	"github.com/sachiniyer/agent-factory/agentproto"
 	"github.com/sachiniyer/agent-factory/config"
 	"github.com/sachiniyer/agent-factory/session"
@@ -215,8 +217,13 @@ func (m *Manager) deleteRecordAndRepoint(storage *session.Storage, repoID, title
 	// rows under archived ones.
 	affected := m.rowsShownThrough(stableID)
 
+	// Bounded like the delete's own file lock (#1917): a row-lock holder
+	// parked on a wedged instances flock must not park the kill's last step,
+	// so a timeout returns the retryable error the kill paths already handle.
 	rowLock := m.rowWriteLockForRepo(repoID)
-	rowLock.Lock()
+	if ok, _ := lockWithin(rowLock, session.InstanceDeleteLockTimeout); !ok {
+		return false, fmt.Errorf("delete the record for session %q: the repo's row-write lock is held by another writer: %w", title, config.ErrLockTimeout)
+	}
 	newParentID := m.deletedRowParent(view, repoID, stableID, evidenceParentID)
 	deleted, err := storage.DeleteInstanceByStableID(title, stableID)
 	if err != nil || !deleted {
@@ -239,8 +246,26 @@ func (m *Manager) deleteRecordAndRepoint(storage *session.Storage, repoID, title
 		refreshRowOutcomes.noteWrite(repoID, written)
 	}
 
+	// A child whose create committed after the view was built is in neither
+	// the view nor, any longer, the pending set: re-point it here, and repeat
+	// the idempotent disk patch below for it — its commit appended its row
+	// under m.mu, so the row is on disk by the time it is tracked. A pending
+	// entry already settled is skipped: its instance is the row now.
+	if testHookKillBeforeLateRepoint != nil {
+		testHookKillBeforeLateRepoint()
+	}
+	var late bool
 	m.mu.Lock()
+	for _, inst := range m.instances {
+		if inst != nil && inst.TreeNode().ParentID == stableID {
+			inst.SetParentID(newParentID)
+			late = true
+		}
+	}
 	for key, p := range m.pendingCreates {
+		if _, settled := m.instances[key]; settled {
+			continue
+		}
 		if p.ParentID == stableID {
 			// The create's commit adopts the pending row's link
 			// (manager_create.go), so the committed row lands re-pointed.
@@ -252,11 +277,26 @@ func (m *Manager) deleteRecordAndRepoint(storage *session.Storage, repoID, title
 		}
 	}
 	m.mu.Unlock()
+	if late {
+		rowLock.Lock()
+		written, perr = config.RepointRepoInstanceParents(repoID, stableID, newParentID)
+		rowLock.Unlock()
+		if perr != nil {
+			m.warn().Printf("kill: could not move a just-created child of session %s up one layer on disk; it reads as top-level until its next write: %v", stableID, perr)
+		} else if len(written.Replaced) > 0 {
+			refreshRepoFileCache.NoteWrite(repoID, written)
+			refreshRowOutcomes.noteWrite(repoID, written)
+		}
+	}
 	for _, inst := range affected {
 		m.publishTreeUpdate(view.repos[inst.ID], inst)
 	}
 	return true, nil
 }
+
+// testHookKillBeforeLateRepoint runs between a kill's re-point and its last
+// m.mu section, so a test can commit a child create there. Nil in production.
+var testHookKillBeforeLateRepoint func()
 
 // deletedRowParent is the parent a deleted row's children move to, read
 // under the repo row-write lock: the row's in-memory node when it is still
