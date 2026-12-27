@@ -113,3 +113,93 @@ func TestCodexQuotedBannerInAnswerIsNotALimit(t *testing.T) {
 		t.Fatalf("a real banner below the newest prompt was hidden by the answer above it: %+v", s)
 	}
 }
+
+// Review P3 1: a composer draft with a line reading "Worked for …" must not
+// make the composer a submitted prompt and hide the wall above it. Nothing at
+// or below the bottom-most `›`/`»` row counts as a turn.
+func TestCodexComposerDraftCannotHideWall(t *testing.T) {
+	screen := codexOldBanner + "\n" +
+		"› I think it\n" +
+		"  Worked for 3 hours yesterday\n"
+	if s := NewLimitDetector(nil).Sight(screen, tmux.ProgramCodex, codexTurnNow()); !s.Hit {
+		t.Fatalf("a draft line in the composer hid the wall above it: %+v", s)
+	}
+}
+
+// Review P3 2: below the newest prompt any unindented banner row counts — a
+// column-0 banner alone or behind any error-cell lead marker — while the
+// indented rows of an answer or a tool cell do not.
+func TestCodexBannerBelowPromptAnyUnindentedLead(t *testing.T) {
+	det := NewLimitDetector(nil)
+	turn := "› go on\n\n▸ Worked for 2s • 00:02\n\n• Reading files\n"
+	for _, row := range []string{
+		"■ You've hit your usage limit.",
+		"⚠ You've hit your usage limit.",
+		"✗ You've hit your usage limit.",
+		"You've hit your usage limit.",
+	} {
+		screen := turn + row + "\n\n" + codexIdleComposer
+		if s := det.Sight(screen, tmux.ProgramCodex, codexTurnNow()); !s.Hit {
+			t.Errorf("%q below the newest prompt: want a limit, got %+v", row, s)
+		}
+	}
+	for _, row := range []string{
+		"  ⚠ You've hit your usage limit.",
+		"    ▸ Running echo\n      You've hit your usage limit.",
+	} {
+		screen := turn + row + "\n\n" + codexIdleComposer
+		if s := det.Sight(screen, tmux.ProgramCodex, codexTurnNow()); s.Hit {
+			t.Errorf("indented %q below the newest prompt: want no limit, got %+v", row, s)
+		}
+	}
+}
+
+// Review P3 3: each turn-row shape and the `»` prompt glyph on its own, and a
+// limit_patterns override, which keeps the history rule but not the
+// unindented-row rule (its regex decides where it may match).
+func TestCodexTurnShapesAndOverride(t *testing.T) {
+	det := NewLimitDetector(nil)
+	for name, below := range map[string]string{
+		"only a ▸ cell":           "› go on\n\n▸ Ran 3 commands\n",
+		"only the Worked for row": "› go on\n\n  Worked for 9s — 00:09\n",
+		"a submitted » prompt":    "» go on\n\n• Done.\n",
+	} {
+		screen := codexOldBanner + "\n" + below + "\n" + codexIdleComposer
+		if s := det.Sight(screen, tmux.ProgramCodex, codexTurnNow()); s.Hit || !s.Superseded {
+			t.Errorf("%s: want the wall superseded, got %+v", name, s)
+		}
+	}
+	override := NewLimitDetector(map[string]string{tmux.ProgramCodex: `usage limit`})
+	if s := override.Sight(codexIssue8887Screen(), tmux.ProgramCodex, codexTurnNow()); s.Hit {
+		t.Errorf("override: a wall above a finished turn is history too, got %+v", s)
+	}
+	quoted := "› go on\n\n• It said:\n  You've hit your usage limit.\n\n" + codexIdleComposer
+	if s := override.Sight(quoted, tmux.ProgramCodex, codexTurnNow()); !s.Hit {
+		t.Errorf("override: its own regex decides where it matches below the prompt, got %+v", s)
+	}
+}
+
+// #8887 comment: on the real session af sent `continue` twice, the second
+// after the old banner re-parked a session it had just prompted. These are the
+// screens right after af's `continue`.
+func TestCodexScreenAfterResumeSend(t *testing.T) {
+	det := NewLimitDetector(nil)
+	beforeComposer := codexIssue8887Screen()[:strings.Index(codexIssue8887Screen(), "──")]
+	// The issue's shape: an earlier finished turn already sits below the
+	// banner, so whether codex has drawn a turn row for `continue` yet does
+	// not matter — the banner stays history and nothing re-parks.
+	for name, after := range map[string]string{
+		"submitted, no turn row yet": "› continue\n\n",
+		"turn started":               "› continue\n\n• Working (1s • esc to interrupt)\n\n",
+	} {
+		if s := det.Sight(beforeComposer+after+codexIdleComposer, tmux.ProgramCodex, codexTurnNow()); s.Hit {
+			t.Errorf("%s: the old banner re-read as a current limit: %+v", name, s)
+		}
+	}
+	// The residual: a banner that is the newest thing on screen before af's
+	// `continue` still reads as current until codex draws a turn row.
+	wall := codexOldBanner + "\n› continue\n\n" + codexIdleComposer
+	if s := det.Sight(wall, tmux.ProgramCodex, codexTurnNow()); !s.Hit {
+		t.Errorf("a wall with only a just-submitted prompt below it: want today's reading (a limit), got %+v", s)
+	}
+}

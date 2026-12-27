@@ -32,3 +32,18 @@ func TestAccountLimitObservationSkipsResetBeforeLaunch(t *testing.T) {
 	i.SetLimitReached(launched.Add(-time.Hour))
 	require.Len(t, i.AccountLimitObservations(), 1, "no spawn instant known: record as before")
 }
+
+// The launch records its spawn instant, and a launch without one records
+// zero; a dateless (zero) reset is never dropped by the guard.
+func TestAccountLimitObservationLaunchInstant(t *testing.T) {
+	spawned := time.Date(2026, 12, 27, 14, 30, 0, 0, time.UTC)
+	i := &Instance{Program: tmux.ProgramCodex, Account: "b"}
+	i.setRuntimeLaunch(tmux.ProgramCodex, nil, spawned)
+	require.True(t, i.runtimeLaunchedAt.Equal(spawned))
+	i.setRuntimeLaunch(tmux.ProgramCodex, nil, time.Time{})
+	require.True(t, i.runtimeLaunchedAt.IsZero(), "a launch with no spawn instant must not keep the old one")
+
+	i.runtimeLaunchedAt = spawned
+	i.SetLimitReached(time.Time{})
+	require.Len(t, i.AccountLimitObservations(), 1, "a dateless wall is recorded as before")
+}

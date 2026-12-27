@@ -100,13 +100,16 @@ func isCodexComposerRow(stripped string) bool {
 //
 //   - The newest submitted prompt is the latest column-0 `›`/`»` row that has
 //     one of codex's own turn rows below it (a `•` or `▸` cell, or the
-//     "Worked for" line). A composer — idle, holding a draft, or with a popup
-//     under it — has no such row below it, so it never counts as submitted.
+//     "Worked for" line). The bottom-most `›`/`»` row is the composer or a
+//     selection list, so nothing at or below it counts as a turn: a draft
+//     line that reads "Worked for …" cannot make the composer a submitted
+//     prompt and hide the wall above it.
 //   - A banner above that prompt is history: codex accepted a prompt after it.
-//   - Below it, only codex's own error cell counts: `■` at column 0. The
-//     answer's rows are indented under its `•`, so a banner the agent quotes
-//     there is not a wall, and nothing the answer says can hide a cell
-//     printed after it.
+//   - Below it, only an unindented banner row counts: the banner at column 0,
+//     or behind one of the error-cell lead markers (bannerLeadMarkers) at
+//     column 0. Codex indents the rows of an answer or a tool cell under its
+//     gutter, so a banner the agent quotes there is not a wall, and nothing
+//     the answer says can hide a cell printed after it.
 //
 // With no such prompt on screen — the screen shows no later turn, or cannot
 // be read that far — the matches are returned unchanged. cellOnly is false
@@ -122,11 +125,8 @@ func codexCurrentMatches(content string, matches [][]int, cellOnly bool) [][]int
 		if m[0] < prompt {
 			continue
 		}
-		if cellOnly {
-			lineStart := strings.LastIndexByte(content[:m[0]], '\n') + 1
-			if !strings.HasPrefix(xansi.Strip(content[lineStart:m[0]]), "■") {
-				continue
-			}
+		if cellOnly && !codexUnindentedBannerRow(content, m[0]) {
+			continue
 		}
 		kept = append(kept, m)
 	}
@@ -138,20 +138,38 @@ func codexCurrentMatches(content string, matches [][]int, cellOnly bool) [][]int
 func codexNewestSubmittedPrompt(content string) int {
 	rows := strings.SplitAfter(content, "\n")
 	end := len(content)
-	turnBelow := false
+	turnBelow, composerSeen := false, false
 	for i := len(rows) - 1; i >= 0; i-- {
 		start := end - len(rows[i])
 		row := strings.TrimRight(xansi.Strip(rows[i]), "\n\r")
-		if turnBelow {
-			if first, _ := utf8.DecodeRuneInString(row); first == '›' || first == '»' {
-				return start
-			}
-		} else {
+		first, _ := utf8.DecodeRuneInString(row)
+		glyph := first == '›' || first == '»'
+		switch {
+		case !composerSeen:
+			composerSeen = glyph // the composer: nothing at or below it is a turn
+		case turnBelow && glyph:
+			return start
+		case !turnBelow:
 			turnBelow = isCodexTurnRow(row)
 		}
 		end = start
 	}
 	return -1
+}
+
+// codexUnindentedBannerRow reports whether the banner matched at offset opens
+// its row at column 0, alone or behind one lead marker (bannerLeadMarkers).
+func codexUnindentedBannerRow(content string, offset int) bool {
+	lineStart := strings.LastIndexByte(content[:offset], '\n') + 1
+	prefix := xansi.Strip(content[lineStart:offset])
+	if strings.HasPrefix(prefix, " ") || strings.HasPrefix(prefix, "\t") {
+		return false // indented: inside an answer or a tool cell
+	}
+	if prefix = strings.TrimRight(prefix, " \t"); prefix == "" {
+		return true
+	}
+	first, size := utf8.DecodeRuneInString(prefix)
+	return size == len(prefix) && strings.ContainsRune(bannerLeadMarkers, first)
 }
 
 // isCodexTurnRow reports whether row is one of codex's own turn cells: an
