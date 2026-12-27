@@ -139,10 +139,11 @@ test("the move sends exactly one of parent_id or top", () => {
   assert.deepEqual(reparentBody(who, ""), { id: "w", title: "worker", repo_id: "", top: true });
 });
 
-test("Move cannot be pressed while a move is in flight, nor for where it sits", () => {
-  assert.equal(canMove(false, "lead-id", ""), true);
-  assert.equal(canMove(true, "lead-id", ""), false, "a pending move holds the dialog");
-  assert.equal(canMove(false, "", ""), false);
+test("Move can always be pressed, the shown place included, except while a move is in flight", () => {
+  // Under an archived parent the row shows elsewhere than it sits, so the
+  // preselected choice is a real move (#8906 review P3).
+  assert.equal(canMove(false), true);
+  assert.equal(canMove(true), false, "a pending move holds the dialog");
 });
 
 test("fold buttons rove with their row, like the actions trigger (#8906)", () => {

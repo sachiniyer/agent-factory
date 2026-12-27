@@ -28,10 +28,12 @@ export async function reparentSession(session: { id: string; title: string }, pa
   return res.instance;
 }
 
-/** Whether Move may be pressed: not while a move is in flight (#8906), and not
- *  for where the session already sits. */
-export function canMove(busy: boolean, chosen: string, current: string): boolean {
-  return !busy && chosen !== current;
+/** Whether Move may be pressed: always, except while a move is in flight
+ *  (#8906). The preselected choice is where the row SHOWS, which is not where it
+ *  sits when its parent is archived, so moving there is a real move; a move to
+ *  where it already sits changes nothing on the daemon. */
+export function canMove(busy: boolean): boolean {
+  return !busy;
 }
 
 export function reparentModal(
@@ -46,14 +48,13 @@ export function reparentModal(
     confirmClass: "af-primary",
     onCancel: callbacks.onCancel,
   });
-  const current = session.shown_under ?? TOP_LAYER;
   const select = h("select", { class: "af-input", name: "parent" });
   select.append(h("option", { value: TOP_LAYER }, "Top layer"));
   for (const t of targets) select.append(h("option", { value: t.id ?? "" }, t.title));
-  select.value = current;
+  // Opens on where the row shows now.
+  select.value = session.shown_under ?? TOP_LAYER;
   let busy = false;
-  const sync = () => { confirmBtn.disabled = !canMove(busy, select.value, current); };
-  select.addEventListener("change", sync);
+  const sync = () => { confirmBtn.disabled = !canMove(busy); };
   sync();
   // A pending move holds the choice: a change of target must not re-enable Move.
   const setBusy = handle.setBusy.bind(handle);
@@ -68,7 +69,7 @@ export function reparentModal(
     h("p", { class: "af-modal-hint" }, "The sessions below it move with it."),
   );
   asForm(handle.el.firstElementChild as HTMLElement, () => {
-    if (canMove(busy, select.value, current)) callbacks.onSubmit(select.value);
+    if (canMove(busy)) callbacks.onSubmit(select.value);
   });
   queueMicrotask(() => select.focus());
   return handle;
