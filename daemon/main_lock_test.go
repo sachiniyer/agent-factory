@@ -11,14 +11,6 @@ import (
 	"github.com/sachiniyer/agent-factory/internal/testguard"
 )
 
-// slowMainLockSeams lowers the slow-hold threshold to d for one test.
-func slowMainLockSeams(t *testing.T, d time.Duration) {
-	t.Helper()
-	prev := mainLockSlowHoldAfter
-	mainLockSlowHoldAfter = d
-	t.Cleanup(func() { mainLockSlowHoldAfter = prev })
-}
-
 //go:noinline
 func holdMainLockBriefly(m *Manager, d time.Duration) {
 	m.mu.Lock()
@@ -31,13 +23,13 @@ func holdMainLockBriefly(m *Manager, d time.Duration) {
 // threshold logs nothing (#8861).
 func TestMainLockSlowHoldIsLoggedByHolder(t *testing.T) {
 	warn := captureWarnings(t)
-	m := &Manager{}
 
-	slowMainLockSeams(t, time.Second)
-	holdMainLockBriefly(m, 5*time.Millisecond)
+	// The production threshold (zero means mainLockSlowHold).
+	holdMainLockBriefly(&Manager{}, 5*time.Millisecond)
 	require.NotContains(t, warn.String(), "daemon main lock", "a normal hold logs nothing")
 
-	slowMainLockSeams(t, time.Millisecond)
+	m := &Manager{}
+	m.mu.slowAfter = time.Millisecond
 	holdMainLockBriefly(m, 5*time.Millisecond)
 	got := warn.String()
 	require.Contains(t, got, "daemon main lock (m.mu) was held for ")

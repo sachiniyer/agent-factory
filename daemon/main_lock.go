@@ -22,6 +22,10 @@ type mainLock struct {
 	// is released. The record is never modified, so a reader on any goroutine
 	// loads it once: no torn read, no wait.
 	holder atomic.Pointer[mainLockHold]
+	// slowAfter is how long a hold may last before its release is logged;
+	// zero, as in production, means mainLockSlowHold. A test sets it on its
+	// own manager before anything uses the lock.
+	slowAfter time.Duration
 }
 
 // mainLockHold is one holding: when it began and Lock's four innermost callers.
@@ -32,9 +36,6 @@ type mainLockHold struct {
 
 // mainLockSlowHold is how long m.mu may be held before its release is logged.
 const mainLockSlowHold = time.Second
-
-// mainLockSlowHoldAfter is mainLockSlowHold; only tests change it.
-var mainLockSlowHoldAfter = mainLockSlowHold
 
 func (l *mainLock) Lock() {
 	l.Mutex.Lock()
@@ -63,7 +64,11 @@ func (l *mainLock) record() {
 func (l *mainLock) Unlock() {
 	h := l.holder.Swap(nil)
 	l.Mutex.Unlock()
-	if h != nil && time.Since(h.since) >= mainLockSlowHoldAfter {
+	slow := l.slowAfter
+	if slow == 0 {
+		slow = mainLockSlowHold
+	}
+	if h != nil && time.Since(h.since) >= slow {
 		log.WarningLog.Printf("daemon main lock (m.mu) was held for %s (#8861)", h)
 	}
 }
