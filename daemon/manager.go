@@ -163,7 +163,9 @@ type Manager struct {
 	// later barrier where scheduler, watcher, and status work may run.
 	lifecycle *daemonLifecycle
 
-	mu sync.Mutex
+	// mu is the daemon's main lock. It records its holder, so a hold past a
+	// second is logged by name (main_lock.go, #8861).
+	mu mainLock
 	// taskTargetMu makes the enabled-task snapshot and a session archive one
 	// transaction with respect to AddTask/UpdateTask. Archive/DeleteProject hold
 	// it through their lifecycle mutation; task writers hold it through validation
