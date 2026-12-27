@@ -11174,7 +11174,10 @@ function takeImages(host, signal, images) {
     const d = e.clipboardData ?? e.dataTransfer;
     if (!d?.types.includes("Files") || e.type == "paste" && d.getData("text")) return;
     e.preventDefault();
-    if (e.type != "dragover") images([...d.files]);
+    if (e.type != "dragover") {
+      e.stopImmediatePropagation();
+      images([...d.files]);
+    }
   };
   for (const t of ["paste", "dragover", "drop"]) host.addEventListener(t, take, { capture: true, signal });
 }

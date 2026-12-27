@@ -166,3 +166,31 @@ test("the Paste key's image read checks focus once, after the read and before th
   assert.deepEqual(stayed.pastes, ["/p/image-1.png"]);
   assert.equal(checks, 1);
 });
+
+// Independent review of #8908, nit 1: two quick pastes into one terminal keep
+// their order even when the first upload is the slower one; another terminal
+// is not held up by them.
+test("pastes into one terminal keep their order; other terminals do not wait", async () => {
+  const gates: Array<() => void> = [];
+  const post = (async (_url: string, init: RequestInit) => {
+    const n = gates.length;
+    await new Promise<void>((r) => gates.push(r));
+    const id = JSON.parse(String(init.body)).id as string;
+    return new Response(JSON.stringify({ data: { path: `/p/${id}-${n}.png` } }), { status: 200 });
+  }) as typeof fetch;
+  const one = target({ sessionId: "one" });
+  const other = target({ sessionId: "other" });
+  const first = pasteImages([png("a.png")], one.t, post);
+  const second = pasteImages([png("b.png")], one.t, post);
+  const elsewhere = pasteImages([png("c.png")], other.t, post);
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(gates.length, 2, "the second paste into the same terminal waits for the first; the other terminal's upload starts");
+  gates[1]!(); // the other terminal's upload finishes first
+  await elsewhere;
+  assert.deepEqual(other.pastes, ["/p/other-1.png"]);
+  gates[0]!();
+  await new Promise((r) => setTimeout(r, 10));
+  gates[2]!();
+  await Promise.all([first, second]);
+  assert.deepEqual(one.pastes, ["/p/one-0.png", "/p/one-2.png"]);
+});

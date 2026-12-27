@@ -296,7 +296,10 @@ export function takeImages(host: EventTarget, signal: AbortSignal, images: (file
     const d = (e as ClipboardEvent).clipboardData ?? (e as DragEvent).dataTransfer;
     if (!d?.types.includes("Files") || (e.type == "paste" && d.getData("text"))) return;
     e.preventDefault();
-    if (e.type != "dragover") images([...d.files]);
+    // A taken paste must not reach xterm's own listeners below: xterm ignores
+    // defaultPrevented and would send an empty bracketed paste first, which
+    // Claude Code reads as "use your own clipboard".
+    if (e.type != "dragover") { e.stopImmediatePropagation(); images([...d.files]); }
   };
   for (const t of ["paste", "dragover", "drop"]) host.addEventListener(t, take, { capture: true, signal });
 }

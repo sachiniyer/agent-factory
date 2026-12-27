@@ -1089,3 +1089,28 @@ test("takeImages takes image pastes and Files drops until its signal aborts", as
   fire("drop", { types: ["Files"], files: [image] });
   assert.equal(got.length, 2, "a disposed terminal's listeners take nothing");
 });
+
+// Independent review of #8908: a taken paste or drop stops at the container.
+// xterm's own paste listener sits below it and ignores defaultPrevented: left
+// to run, it sends an empty bracketed paste ahead of the path.
+test("takeImages keeps a taken paste or drop from the terminal's own listeners", async () => {
+  const { takeImages } = await import("./terminal.js");
+  // One EventTarget has no tree, so "below" is a listener registered after the
+  // capture one; in the page xterm's listeners sit on descendants of the host.
+  const host = new EventTarget();
+  const below: string[] = [];
+  takeImages(host, new AbortController().signal, () => {});
+  host.addEventListener("paste", () => below.push("paste"));
+  host.addEventListener("drop", () => below.push("drop"));
+  const fire = (type: string, types: string[], text = "") => {
+    const e = new Event(type, { cancelable: true });
+    Object.defineProperty(e, type === "paste" ? "clipboardData" : "dataTransfer",
+      { value: { types, files: [], getData: () => text } });
+    host.dispatchEvent(e);
+  };
+  fire("paste", ["Files"]);
+  fire("drop", ["Files"]);
+  assert.deepEqual(below, [], "a taken image reaches no listener below the capture");
+  fire("paste", ["text/plain", "Files"], "ls");
+  assert.deepEqual(below, ["paste"], "a text paste still goes to xterm");
+});

@@ -79,12 +79,26 @@ export async function upload(file: Blob, target: ImageTarget, post: typeof fetch
   return path;
 }
 
+/** One queue per terminal (its target): two quick pastes or drops keep their
+ *  order instead of landing in the order their uploads finish. */
+const queues = new WeakMap<ImageTarget, Promise<void>>();
+function enqueue(target: ImageTarget, job: () => Promise<void>): Promise<void> {
+  const next = (queues.get(target) ?? Promise.resolve()).then(job, job);
+  queues.set(target, next);
+  return next;
+}
+
 /**
  * Sends each image in order and pastes each saved path as its own paste, so
  * every path is alone in its paste — the form both agents attach. A refused or
- * failed image is named in a notice and the rest still go.
+ * failed image is named in a notice and the rest still go. Queued behind the
+ * same terminal's earlier pastes.
  */
-export async function pasteImages(files: File[], target: ImageTarget, post: typeof fetch = fetch): Promise<void> {
+export function pasteImages(files: File[], target: ImageTarget, post: typeof fetch = fetch): Promise<void> {
+  return enqueue(target, () => sendImages(files, target, post));
+}
+
+async function sendImages(files: File[], target: ImageTarget, post: typeof fetch): Promise<void> {
   for (const file of files) {
     if (!target.live()) return;
     const why = refusal(file);
@@ -110,11 +124,17 @@ export async function pasteImages(files: File[], target: ImageTarget, post: type
  * Once the upload has started, the path still goes to this pane — the one
  * the person pasted into — even if they have moved on.
  */
-export async function pasteClipboardImages(target: ImageTarget, sheet?: () => void, owned: () => boolean = () => true, clipboard: Clipboard | undefined = navigator.clipboard): Promise<void> {
-  const files = await readClipboardImages(clipboard);
-  if (!target.live() || !owned()) return;
-  if (files.length) await pasteImages(files, target);
-  else sheet?.();
+export function pasteClipboardImages(target: ImageTarget, sheet?: () => void, owned: () => boolean = () => true, clipboard: Clipboard | undefined = navigator.clipboard): Promise<void> {
+  // The read itself starts at once (still near the tap); only its upload waits
+  // its turn behind the terminal's earlier pastes.
+  // The focus rule is checked the moment the read settles, not when its turn comes.
+  const read = readClipboardImages(clipboard).then((files) => (target.live() && owned() ? files : null));
+  return enqueue(target, async () => {
+    const files = await read;
+    if (!files || !target.live()) return;
+    if (files.length) await sendImages(files, target, fetch);
+    else sheet?.();
+  });
 }
 
 async function readClipboardImages(clipboard: Clipboard | undefined): Promise<File[]> {

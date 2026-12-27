@@ -159,9 +159,10 @@ attached to this daemon.
 
 **Pasting an image.** A terminal carries text only, so af sends an image you
 give a session to the daemon, saves it on the machine where the agent runs, and
-pastes the saved file's path into the agent's input box. Claude Code and Codex
-attach an image when a paste is nothing but its path. Other agents get the path
-as text. The path is never submitted, and text you already typed stays.
+pastes the saved file's path into the tab you gave it to: the agent's input box,
+or the command line of a shell tab. Claude Code and Codex attach an image when a
+paste is nothing but its path. Other agents and shells get the path as text. The
+path is never submitted, and text you already typed stays.
 
 - **Desktop:** press Ctrl+V (Cmd+V on a Mac) with an image on the clipboard, or
   drop image files on the terminal. A clipboard that holds text and an image
@@ -170,7 +171,7 @@ as text. The path is never submitted, and text you already typed stays.
   browser lets a page read one. Otherwise, and on browsers that cannot read
   the clipboard, its sheet has **Choose photo**.
 - **Several images:** each image is uploaded in turn, and its path is pasted
-  as a paste of its own, in order. A path that needs quoting (a folder with a
+  as a paste of its own, in order — also across quick pastes into one tab. A path that needs quoting (a folder with a
   space or an apostrophe) is quoted as one shell word; a plain path stays bare.
 
 af takes PNG, JPEG, GIF and WebP up to 10 MiB, checked by content, and says so

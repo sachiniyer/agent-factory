@@ -239,23 +239,23 @@
         "margin": 47415
     },
     "imagepaste_raw_bytes": {
-        "baseline": 1798,
+        "baseline": 2000,
         "samples": [
-            1798,
-            1798,
-            1798
+            2000,
+            2000,
+            2000
         ],
         "stddev": 0,
-        "margin": 89.9
+        "margin": 100.0
     },
     "imagepaste_gzip_bytes": {
-        "baseline": 1058,
+        "baseline": 1155,
         "samples": [
-            1058,
-            1058,
-            1058
+            1155,
+            1155,
+            1155
         ],
         "stddev": 0,
-        "margin": 52.9
+        "margin": 57.75
     }
 }
