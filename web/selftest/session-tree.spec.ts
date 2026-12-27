@@ -16,7 +16,12 @@ test("8899: Move under… nests a session under another for real, folded, and ba
   const snapshot = await (await request.post("/v1/Snapshot", { data: {} })).json();
   const b = snapshot.data.instances.find((s: { title: string }) => s.title === B);
   expect(b?.id).toBeTruthy();
-  await page.addInitScript(() => localStorage.removeItem("af-tree-open"));
+  // Start with nothing opened, once: the reload below must keep the opening.
+  await page.addInitScript(() => {
+    if (sessionStorage.getItem("af-8899-fresh") !== null) return;
+    sessionStorage.setItem("af-8899-fresh", "1");
+    localStorage.removeItem("af-tree-open");
+  });
   await page.goto("/");
   await page.locator("#app[data-af-resync-settled]").waitFor();
   try {
