@@ -579,8 +579,10 @@ tailnet to receive one, only to open the session.
 Notifications are **on by default**. A browser lets a site ask for permission
 only from a tap, so on a device that never chose, Agent Factory asks once, at
 your first tap in the app after signing in; the tap still does what you meant
-it to. If the browser already allows notifications for the site, it subscribes
-without asking. Nothing is sent anywhere until the browser allows it. Each
+it to. A device that turned them on subscribes again without asking if its
+subscription is lost. A device with no record whose browser already allows
+notifications but holds no subscription is treated as having turned them off,
+since that is what it looked like before notifications were on by default. Nothing is sent anywhere until the browser allows it. Each
 request is announced once; a request already open when a device turns
 notifications on is not.
 

@@ -311,3 +311,75 @@ test("Turn off in the row records off, so the next tap asks nothing", async () =
     assert.equal(d.sub, null, "stays off");
   } finally { restore(); dom.restore(); }
 });
+
+// ---- Review of #8903 (P2, P3 1, P3 3).
+
+test("without storage the question is still asked once per page", async () => {
+  const dom = installFakeDom();
+  try {
+    const { d, device } = fakeDevice();
+    d.answer = "default"; // dismissed: permission stays default
+    const keepsNothing: ChoiceStore = { get: () => null, set: () => {} };
+    const c = new NotificationsControl({ token: () => "t", ready: () => true, device, choices: keepsNothing });
+    await c.refresh();
+    for (let i = 0; i < 4; i++) {
+      c.onTap(null);
+      await c.healing;
+    }
+    assert.equal(d.asks, 1);
+  } finally { dom.restore(); }
+});
+
+test("a failed Turn on is not retried in the background, two taps run one turn-on, and a stale error leaves with the state", async () => {
+  const dom = installFakeDom();
+  let subscribes = 0;
+  let failing = true;
+  const restore = withDaemon({
+    NotificationsKey: ok({ public_key: KEY }),
+    NotificationsSubscribe: () => { subscribes++; return failing ? fail() : ok({})(); },
+  });
+  try {
+    const { d, device } = fakeDevice();
+    const { c, row } = control(device, { choice: "off" });
+    await c.refresh();
+    const first = c.turnOn();
+    const second = c.turnOn();
+    assert.equal(first, second, "the second tap joins the first");
+    await first.catch(() => {});
+    await settle();
+    assert.equal(d.asks, 1);
+    assert.equal(subscribes, 1, "one subscribe from one tap: no silent second try");
+    assert.equal(c.getState(), "off");
+
+    // The error shown in the row leaves once the state moves on without a click.
+    row.querySelector(".af-primary")!.click();
+    await settle();
+    assert.match(row.textContent, /store unreadable/);
+    // Another tab turns them on: this page's next refresh reads On.
+    await device.subscribe(base64UrlToBytes(KEY));
+    d.permission = "granted";
+    await c.refresh();
+    assert.equal(c.getState(), "on");
+    assert.equal(row.querySelector(".af-config-error"), null);
+  } finally { restore(); dom.restore(); }
+});
+
+test("the row keeps keyboard focus across its repaint, and does not repaint when nothing changed", async () => {
+  const dom = installFakeDom();
+  const restore = withDaemon({ NotificationsKey: ok({ public_key: KEY }), NotificationsSubscribe: ok({}), NotificationsTest: ok({ sent: true }) });
+  try {
+    const { device } = fakeDevice({ permission: "granted", subscribed: true });
+    const { c, row } = control(device);
+    await c.refresh();
+    await c.healing;
+    const test = row.querySelectorAll("button").find((b) => b.textContent === "Send a test")!;
+    test.focus();
+    test.click();
+    await settle();
+    const active = document.activeElement as unknown as FakeElement;
+    assert.equal(active.textContent, "Send a test", "focus follows the rebuilt button");
+    const before = row.querySelector(".af-notify__off");
+    await c.refresh(); // nothing changed: e.g. coming back to the tab
+    assert.equal(row.querySelector(".af-notify__off"), before, "no rebuild");
+  } finally { restore(); dom.restore(); }
+});

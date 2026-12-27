@@ -50,11 +50,27 @@ export class NotifyRow {
 
   constructor(private readonly control: NotifyHandle) {
     this.el = h("div", { class: "af-config-row af-notify-row" });
-    control.watch(() => this.paint());
+    control.watch(() => {
+      // A result belongs to the state it was shown in: once the state moves on
+      // without a click (a refresh, another tab), it is stale.
+      if (!this.busy) { this.note = ""; this.error = ""; }
+      this.paint();
+    });
     this.paint();
   }
 
   private paint(): void {
+    // Keyboard focus on a row button survives the rebuild: it moves to the
+    // button with the same label, else the row's first button.
+    const focused = this.el.contains(document.activeElement) ? (document.activeElement as HTMLElement).textContent : null;
+    this.build();
+    if (focused !== null) {
+      const buttons = Array.from(this.el.querySelectorAll("button")) as HTMLElement[];
+      (buttons.find((b) => b.textContent === focused) ?? buttons[0])?.focus();
+    }
+  }
+
+  private build(): void {
     const v: NotifyView = this.control.view();
     const copy = notifyCopy(v.state, v.secure, v.choice === null);
     const status = v.unconfirmed ? "Not confirmed" : copy.status;
@@ -90,7 +106,9 @@ export class NotifyRow {
 
   private button(text: string, cls: string, action: () => Promise<string>): HTMLElement {
     const b = h("button", { type: "button", class: cls }, text) as HTMLButtonElement;
-    b.disabled = this.busy;
+    // Not disabled while busy: a disabled button drops keyboard focus. The
+    // click handler ignores taps until the action settles.
+    b.setAttribute("aria-disabled", String(this.busy));
     b.addEventListener("click", () => {
       if (this.busy) return;
       // Called before anything else, so the browser's question still counts

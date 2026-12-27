@@ -54,6 +54,8 @@ export class ConfigSlot {
 
   private fetch(): void {
     this.placeholder.replaceChildren(h("p", { class: "af-config-empty", role: "status" }, "Loading…"));
+    // Like the other lazy chunks, the URL is unversioned: a daemon upgraded under
+    // an open page serves the new view to the old shell until a reload.
     this.load((m) => {
       if (this.pane) return;
       const pane = new m.ConfigPane(this.actions);
