@@ -91,3 +91,76 @@ func isCodexComposerRow(stripped string) bool {
 	first, _ := utf8.DecodeRuneInString(s)
 	return first == '›' || first == '»'
 }
+
+// codexCurrentMatches drops the banner matches a later codex turn has made
+// history (#8887). Codex keeps its transcript on screen, and `codex resume`
+// replays it, so an old error cell stays visible above every prompt sent
+// after it: a wall the account has since passed, or another account's wall
+// after a handoff. Position alone decides which banners are current:
+//
+//   - The newest submitted prompt is the latest column-0 `›`/`»` row that has
+//     one of codex's own turn rows below it (a `•` or `▸` cell, or the
+//     "Worked for" line). A composer — idle, holding a draft, or with a popup
+//     under it — has no such row below it, so it never counts as submitted.
+//   - A banner above that prompt is history: codex accepted a prompt after it.
+//   - Below it, only codex's own error cell counts: `■` at column 0. The
+//     answer's rows are indented under its `•`, so a banner the agent quotes
+//     there is not a wall, and nothing the answer says can hide a cell
+//     printed after it.
+//
+// With no such prompt on screen — the screen shows no later turn, or cannot
+// be read that far — the matches are returned unchanged. cellOnly is false
+// for a limit_patterns override: the user's own regex decides where it may
+// match, so only the history rule applies to it.
+func codexCurrentMatches(content string, matches [][]int, cellOnly bool) [][]int {
+	prompt := codexNewestSubmittedPrompt(content)
+	if prompt < 0 {
+		return matches
+	}
+	kept := matches[:0:0]
+	for _, m := range matches {
+		if m[0] < prompt {
+			continue
+		}
+		if cellOnly {
+			lineStart := strings.LastIndexByte(content[:m[0]], '\n') + 1
+			if !strings.HasPrefix(xansi.Strip(content[lineStart:m[0]]), "■") {
+				continue
+			}
+		}
+		kept = append(kept, m)
+	}
+	return kept
+}
+
+// codexNewestSubmittedPrompt returns the byte offset of the newest submitted
+// prompt row (see codexCurrentMatches), or -1 when there is none.
+func codexNewestSubmittedPrompt(content string) int {
+	rows := strings.SplitAfter(content, "\n")
+	end := len(content)
+	turnBelow := false
+	for i := len(rows) - 1; i >= 0; i-- {
+		start := end - len(rows[i])
+		row := strings.TrimRight(xansi.Strip(rows[i]), "\n\r")
+		if turnBelow {
+			if first, _ := utf8.DecodeRuneInString(row); first == '›' || first == '»' {
+				return start
+			}
+		} else {
+			turnBelow = isCodexTurnRow(row)
+		}
+		end = start
+	}
+	return -1
+}
+
+// isCodexTurnRow reports whether row is one of codex's own turn cells: an
+// agent message or tool cell (`•`, `▸` at column 0) or the "Worked for"
+// line, drawn as "▸ Worked for 1m 38s • 02:32" or "  Worked for 1m 32s —
+// 02:01" or "─ Worked for … ─" depending on the codex version.
+func isCodexTurnRow(row string) bool {
+	if first, _ := utf8.DecodeRuneInString(row); first == '•' || first == '▸' {
+		return true
+	}
+	return strings.HasPrefix(strings.TrimLeft(row, " ─▸"), "Worked for ")
+}

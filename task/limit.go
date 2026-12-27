@@ -323,6 +323,9 @@ func isLimitSighting(content, agent string, matchers map[string]agentLimitMatche
 	if matcher.lineAnchored {
 		matches = anchoredMatches(content, matches, matcher.lead)
 	}
+	if agent == tmux.ProgramCodex {
+		matches = codexCurrentMatches(content, matches, matcher.lineAnchored) // #8887
+	}
 	if len(matches) == 0 {
 		return LimitSighting{}
 	}
