@@ -8,17 +8,15 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/sachiniyer/agent-factory/config"
-	"github.com/sachiniyer/agent-factory/internal/heldlock"
 	"github.com/sachiniyer/agent-factory/internal/testguard"
 )
 
-// slowMainLockSeams lowers the slow-hold threshold to d for one test and gives
-// it a fresh per-holder rate limit.
+// slowMainLockSeams lowers the slow-hold threshold to d for one test.
 func slowMainLockSeams(t *testing.T, d time.Duration) {
 	t.Helper()
-	prevAfter, prevLines := mainLockSlowHoldAfter, mainLockSlowLines
-	mainLockSlowHoldAfter, mainLockSlowLines = d, heldlock.NewLimiter(time.Minute)
-	t.Cleanup(func() { mainLockSlowHoldAfter, mainLockSlowLines = prevAfter, prevLines })
+	prev := mainLockSlowHoldAfter
+	mainLockSlowHoldAfter = d
+	t.Cleanup(func() { mainLockSlowHoldAfter = prev })
 }
 
 //go:noinline
@@ -29,8 +27,8 @@ func holdMainLockBriefly(m *Manager, d time.Duration) {
 }
 
 // TestMainLockSlowHoldIsLoggedByHolder: a hold past the threshold is logged
-// once, naming the function that took m.mu; a repeat by the same holder within
-// the minute is not; a hold under the threshold logs nothing (#8861).
+// naming the function that took m.mu and its callers; a hold under the
+// threshold logs nothing (#8861).
 func TestMainLockSlowHoldIsLoggedByHolder(t *testing.T) {
 	warn := captureWarnings(t)
 	m := &Manager{}
@@ -41,12 +39,12 @@ func TestMainLockSlowHoldIsLoggedByHolder(t *testing.T) {
 
 	slowMainLockSeams(t, time.Millisecond)
 	holdMainLockBriefly(m, 5*time.Millisecond)
-	holdMainLockBriefly(m, 5*time.Millisecond)
 	got := warn.String()
 	require.Contains(t, got, "daemon main lock (m.mu) was held for ")
 	require.Contains(t, got, "by daemon.holdMainLockBriefly (main_lock_test.go:", "the line names the holder")
 	require.Contains(t, got, "TestMainLockSlowHoldIsLoggedByHolder", "the line names the holder's callers too")
-	require.Equal(t, 1, strings.Count(got, "daemon main lock"), "one line per holder per minute")
+	require.Equal(t, 1, strings.Count(got, "daemon main lock"))
+	require.Empty(t, m.mu.holderNow(), "a released lock has no holder")
 }
 
 //go:noinline
