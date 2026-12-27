@@ -520,7 +520,7 @@ func (m *Manager) archiveSessionWorktreeGone(repoID, title string, instance *ses
 				title, stopErr, perr, whereabouts), hookErr)
 		}
 		archived := instance.ToInstanceData()
-		m.fillArchivedTreeProjection(&archived)
+		m.fillTreeProjectionFresh(&archived)
 		m.publishEvent(agentproto.EventSessionArchived, archived)
 		committedErr := archiveCommittedWarning(instance, hookErr, fmt.Errorf("final VS Code editor teardown was not confirmed: %w", stopErr))
 		m.warn().Printf("%v", committedErr)
@@ -537,7 +537,7 @@ func (m *Manager) archiveSessionWorktreeGone(repoID, title string, instance *ses
 		m.info().Printf("archived session %q (repo %s): tmux torn down; worktree was already absent at %s (deleted outside af); %s", title, repoID, origPath, branchOutcome)
 	}
 	archived := instance.ToInstanceData()
-	m.fillArchivedTreeProjection(&archived)
+	m.fillTreeProjectionFresh(&archived)
 	// Inside opLock, for the event-ordering reason on the relocating route.
 	m.publishEvent(agentproto.EventSessionArchived, archived)
 	if committedErr := archiveCommitWarning(instance, hookErr); committedErr != nil {

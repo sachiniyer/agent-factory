@@ -100,8 +100,10 @@ func (m *Manager) fillTreeProjection(row *session.InstanceData) {
 }
 
 // fillTreeProjectionFresh is fillTreeProjection against the rows as they
-// are now, for a caller that does not hold m.mu (a verb's own response); it
-// refreshes the cache on the way.
+// are now, for a caller that does not hold m.mu: a verb's own response, and
+// the archive paths' record and session.archived payload, whose documented
+// contract is to match `af sessions get` (#8253, #8263). It refreshes the
+// cache on the way.
 func (m *Manager) fillTreeProjectionFresh(row *session.InstanceData) {
 	m.mu.Lock()
 	v := m.noteTreeRowsLocked()
@@ -183,22 +185,63 @@ func (m *Manager) publishTreeUpdate(repoID string, inst *session.Instance) {
 	m.publishEvent(agentproto.EventSessionUpdated, data)
 }
 
-// repointChildrenAfterDelete moves a deleted session's children up one
-// layer (#8899): every row whose parent_id named it — tracked, pending and
-// persisted-only alike — now names its parent, or the top layer. It runs
-// only after the record is really gone, so a kill that aborts leaves every
-// link alone. Memory is re-pointed before disk, so a concurrent row write
-// can only persist the new link; a failed or interrupted disk write leaves
-// children naming a parent that no longer exists, which reads as the top
-// layer until their next write carries the in-memory link.
-func (m *Manager) repointChildrenAfterDelete(repoID, deletedID, newParentID string) {
-	if deletedID == "" {
-		return
+// deleteRecordAndRepoint deletes a session's record and moves its children
+// up one layer (#8899): every row whose parent_id named it — tracked,
+// pending and persisted-only alike — now names its parent, or the top
+// layer. The delete, the read of that parent, and the re-point share the
+// repo row-write lock, so two kills on one chain (a parent and its child)
+// serialize: whichever runs second reads the link the first one left, and
+// the grandchildren land under the surviving ancestor rather than a killed
+// one. The parent is read from the deleted row's in-memory node, which
+// every re-point and move updates under this lock, else from its stored
+// row read under it; the kill's evidence is the last resort.
+//
+// It runs the re-point only when the record is really gone, so a kill that
+// aborts leaves every link alone. Memory moves before disk, inside the
+// lock, so no whole-row writer can capture a child's old link and land it
+// after the patch. A failed disk patch leaves children naming a missing
+// parent, which reads as the top layer until their next write carries the
+// in-memory link. m.mu is taken only before the row lock (the documented
+// order) and after it, never inside it.
+func (m *Manager) deleteRecordAndRepoint(storage *session.Storage, repoID, title, stableID, evidenceParentID string) (bool, error) {
+	if stableID == "" {
+		return storage.DeleteInstanceByStableID(title, stableID)
 	}
 	m.mu.Lock()
 	view := m.noteTreeRowsLocked()
+	m.mu.Unlock()
+	// The rows whose shown_under changes, judged while the deleted row is
+	// still in the view and before any link moves: its children and the
+	// rows under archived ones.
+	affected := m.rowsShownThrough(stableID)
+
+	rowLock := m.rowWriteLockForRepo(repoID)
+	rowLock.Lock()
+	newParentID := m.deletedRowParent(view, repoID, stableID, evidenceParentID)
+	deleted, err := storage.DeleteInstanceByStableID(title, stableID)
+	if err != nil || !deleted {
+		rowLock.Unlock()
+		return deleted, err
+	}
+	// Stable ids are unique across projects, so every row naming the
+	// deleted id is in its project.
+	for _, inst := range view.insts {
+		if inst.TreeNode().ParentID == stableID {
+			inst.SetParentID(newParentID)
+		}
+	}
+	written, perr := config.RepointRepoInstanceParents(repoID, stableID, newParentID)
+	rowLock.Unlock()
+	if perr != nil {
+		m.warn().Printf("kill: could not move the children of session %s up one layer on disk; they read as top-level until their next write: %v", stableID, perr)
+	} else if len(written.Replaced) > 0 {
+		refreshRepoFileCache.NoteWrite(repoID, written)
+		refreshRowOutcomes.noteWrite(repoID, written)
+	}
+
+	m.mu.Lock()
 	for key, p := range m.pendingCreates {
-		if p.ParentID == deletedID {
+		if p.ParentID == stableID {
 			// The create's commit adopts the pending row's link
 			// (manager_create.go), so the committed row lands re-pointed.
 			// Published here, under m.mu, while the entry is known to exist:
@@ -209,31 +252,25 @@ func (m *Manager) repointChildrenAfterDelete(repoID, deletedID, newParentID stri
 		}
 	}
 	m.mu.Unlock()
-	// The rows whose shown_under changes, judged while the deleted row is
-	// still in the view and before any link moves: its children and the
-	// rows under archived ones.
-	affected := m.rowsShownThrough(deletedID)
-	// The repo row-write lock spans the in-memory re-point and the disk
-	// patch: a whole-row writer snapshots and persists under it, so none can
-	// capture a child's old link before the re-point and land it after the
-	// patch. Stable ids are unique across projects, so every row naming the
-	// deleted id is in its project.
-	rowLock := m.rowWriteLockForRepo(repoID)
-	rowLock.Lock()
-	for _, inst := range view.insts {
-		if inst.TreeNode().ParentID == deletedID {
-			inst.SetParentID(newParentID)
-		}
-	}
-	written, err := config.RepointRepoInstanceParents(repoID, deletedID, newParentID)
-	rowLock.Unlock()
-	if err != nil {
-		m.warn().Printf("kill: could not move the children of session %s up one layer on disk; they read as top-level until their next write: %v", deletedID, err)
-	} else if len(written.Replaced) > 0 {
-		refreshRepoFileCache.NoteWrite(repoID, written)
-		refreshRowOutcomes.noteWrite(repoID, written)
-	}
 	for _, inst := range affected {
 		m.publishTreeUpdate(view.repos[inst.ID], inst)
 	}
+	return true, nil
+}
+
+// deletedRowParent is the parent a deleted row's children move to, read
+// under the repo row-write lock: the row's in-memory node when it is still
+// tracked, else its stored row, else the caller's evidence.
+func (m *Manager) deletedRowParent(view *treeView, repoID, stableID, evidenceParentID string) string {
+	if inst := view.insts[stableID]; inst != nil {
+		return inst.TreeNode().ParentID
+	}
+	if rows, err := loadRepoInstanceData(repoID); err == nil {
+		for i := range rows {
+			if rows[i].ID == stableID {
+				return rows[i].ParentID
+			}
+		}
+	}
+	return evidenceParentID
 }

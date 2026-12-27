@@ -461,7 +461,7 @@ var loadAllRepoInstancesForRefresh = func() (config.RepoInstancesPollResult, err
 // mutating their already-published field would race the post-publish readers
 // that read it without m.mu.
 func (m *Manager) refreshLocked() error {
-	refreshed, ghosts, skipped, reread, unloaded, err := refreshDaemonInstancesTree(m.instances)
+	refreshed, ghosts, skipped, reread, unloaded, err := refreshDaemonInstances(m.instances)
 	if err != nil {
 		return err
 	}

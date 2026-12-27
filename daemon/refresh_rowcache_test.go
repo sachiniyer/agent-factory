@@ -35,12 +35,12 @@ func TestRefreshDaemonInstances_UnchangedPollDoesNotReadOrReparse(t *testing.T) 
 	seedPollRepo(t, "repo-a", "one", "two")
 	seedPollRepo(t, "repo-b", "three")
 
-	first, _, _, _, err := refreshDaemonInstances(nil)
+	first, _, _, _, _, err := refreshDaemonInstances(nil)
 	require.NoError(t, err)
 
 	_, readsBefore := refreshRepoFileCache.Stats()
 	hitsBefore := refreshRowOutcomes.hitsTotal()
-	second, _, _, _, err := refreshDaemonInstances(first)
+	second, _, _, _, _, err := refreshDaemonInstances(first)
 	require.NoError(t, err)
 	_, readsAfter := refreshRepoFileCache.Stats()
 	hitsAfter := refreshRowOutcomes.hitsTotal()
@@ -63,14 +63,14 @@ func TestRefreshDaemonInstances_ExistingInstanceWinsOnCachedRows(t *testing.T) {
 	_ = captureWarnings(t)
 	seedPollRepo(t, "repo-a", "one")
 
-	first, _, _, _, err := refreshDaemonInstances(nil)
+	first, _, _, _, _, err := refreshDaemonInstances(nil)
 	require.NoError(t, err)
 	key := daemonInstanceKey("repo-a", "one")
 	require.NotNil(t, first[key])
 
 	sentinel := &session.Instance{ID: "sentinel", Title: "one"}
 	existing := map[string]*session.Instance{key: sentinel}
-	second, _, _, _, err := refreshDaemonInstances(existing)
+	second, _, _, _, _, err := refreshDaemonInstances(existing)
 	require.NoError(t, err)
 	assert.Same(t, sentinel, second[key],
 		"a live in-memory instance must keep winning over the persisted row on a cached tick")
@@ -96,10 +96,10 @@ func TestRefreshDaemonInstances_FailedRowStillRetriesOnCachedTicks(t *testing.T)
 	}
 	t.Cleanup(func() { fromInstanceDataForRefresh = prev })
 
-	first, _, _, _, err := refreshDaemonInstances(nil)
+	first, _, _, _, _, err := refreshDaemonInstances(nil)
 	require.NoError(t, err)
 	require.Equal(t, 1, failures)
-	_, _, _, _, err = refreshDaemonInstances(first)
+	_, _, _, _, _, err = refreshDaemonInstances(first)
 	require.NoError(t, err)
 	assert.Equal(t, 2, failures,
 		"a cached parse must not stop the per-tick materialize retry of an unloadable row")
@@ -126,11 +126,11 @@ func TestRefreshDaemonInstances_ArchivedRowsAreNotReparsed(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, config.SaveRepoInstances("repo-arch", raw))
 
-	first, _, _, _, err := refreshDaemonInstances(nil)
+	first, _, _, _, _, err := refreshDaemonInstances(nil)
 	require.NoError(t, err)
 	_, readsAfterFirst := refreshRepoFileCache.Stats()
 
-	second, _, _, _, err := refreshDaemonInstances(first)
+	second, _, _, _, _, err := refreshDaemonInstances(first)
 	require.NoError(t, err)
 	_, readsAfterSecond := refreshRepoFileCache.Stats()
 	assert.Equal(t, readsAfterFirst, readsAfterSecond,
@@ -170,14 +170,14 @@ func BenchmarkRefreshDaemonInstances_UnchangedTick(b *testing.B) {
 		}
 	}
 
-	existing, _, _, _, err := refreshDaemonInstances(nil)
+	existing, _, _, _, _, err := refreshDaemonInstances(nil)
 	if err != nil {
 		b.Fatal(err)
 	}
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		existing, _, _, _, err = refreshDaemonInstances(existing)
+		existing, _, _, _, _, err = refreshDaemonInstances(existing)
 		if err != nil {
 			b.Fatal(err)
 		}

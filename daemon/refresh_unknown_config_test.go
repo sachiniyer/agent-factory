@@ -86,13 +86,13 @@ func TestRefreshDoesNotReloadARowWhoseProjectConfigIsUnknownOnEveryTick(t *testi
 	loads := unknownOnLoad(t, "slow")
 	seedPollRepo(t, "repo-a", "slow", "fine")
 
-	first, _, _, _, err := refreshDaemonInstances(nil)
+	first, _, _, _, _, err := refreshDaemonInstances(nil)
 	require.NoError(t, err)
 	require.Equal(t, 1, *loads)
 	require.NotNil(t, first[daemonInstanceKey("repo-a", "fine")])
 
 	for tick := 0; tick < 5; tick++ {
-		next, _, _, _, rerr := refreshDaemonInstances(first)
+		next, _, _, _, _, rerr := refreshDaemonInstances(first)
 		require.NoError(t, rerr)
 		first = next
 	}
@@ -112,13 +112,13 @@ func TestRefreshLoadsADeferredRowFromTheSnapshotItsProbePrimed(t *testing.T) {
 	seedPollRepo(t, "repo-a", "slow")
 	key := daemonInstanceKey("repo-a", "slow")
 
-	existing, _, _, _, err := refreshDaemonInstances(nil)
+	existing, _, _, _, _, err := refreshDaemonInstances(nil)
 	require.NoError(t, err)
 	expireDeferral(t, key)
 
 	var probe func()
 	startDeferredConfigProbe = func(p func()) { probe = p; *probes = append(*probes, "started") }
-	existing, _, _, _, err = refreshDaemonInstances(existing)
+	existing, _, _, _, _, err = refreshDaemonInstances(existing)
 	require.NoError(t, err)
 	require.Len(t, *probes, 1, "an expired deferral starts a probe")
 	require.NotNil(t, probe)
@@ -133,7 +133,7 @@ func TestRefreshLoadsADeferredRowFromTheSnapshotItsProbePrimed(t *testing.T) {
 		loadedWith = rc
 		return &session.Instance{ID: d.ID, Title: d.Title}, nil
 	}
-	refreshed, _, _, _, err := refreshDaemonInstances(existing)
+	refreshed, _, _, _, _, err := refreshDaemonInstances(existing)
 	require.NoError(t, err)
 	require.NotNil(t, refreshed[key], "the row loads once its config was read")
 	require.Same(t, primed, loadedWith, "the load answers from the primed snapshot")
@@ -155,14 +155,14 @@ func TestRefreshBacksOffADeferredRowWhoseProbeStaysUnknown(t *testing.T) {
 	seedPollRepo(t, "repo-a", "slow")
 	key := daemonInstanceKey("repo-a", "slow")
 
-	existing, _, _, _, err := refreshDaemonInstances(nil)
+	existing, _, _, _, _, err := refreshDaemonInstances(nil)
 	require.NoError(t, err)
 	expireDeferral(t, key)
 	startDeferredConfigProbe = func(p func()) { p() }
 	primeRestoreContextForRefresh = func(path string) (*session.RestoreContext, error) {
 		return session.NewRestoreContext(), unknownProjectConfig(path)
 	}
-	_, _, _, _, err = refreshDaemonInstances(existing)
+	_, _, _, _, _, err = refreshDaemonInstances(existing)
 	require.NoError(t, err)
 
 	deferredConfigRows.Lock()
@@ -183,10 +183,10 @@ func TestRefreshForgetsADeferredRowThatLeftTheDisk(t *testing.T) {
 	unknownOnLoad(t, "slow")
 	seedPollRepo(t, "repo-a", "slow")
 
-	existing, _, _, _, err := refreshDaemonInstances(nil)
+	existing, _, _, _, _, err := refreshDaemonInstances(nil)
 	require.NoError(t, err)
 	seedPollRepo(t, "repo-a")
-	_, _, _, _, err = refreshDaemonInstances(existing)
+	_, _, _, _, _, err = refreshDaemonInstances(existing)
 	require.NoError(t, err)
 
 	deferredConfigRows.Lock()

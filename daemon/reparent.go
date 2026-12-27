@@ -89,6 +89,10 @@ func (s *controlServer) reparentSessionScoped(ctx context.Context, req ReparentS
 	return nil
 }
 
+// testHookReparentAfterResolve runs between a move's target check and its
+// write, so a test can kill the target in that window. Nil in production.
+var testHookReparentAfterResolve func()
+
 // ReparentSession applies req and publishes every row whose place changed.
 func (m *Manager) ReparentSession(req ReparentSessionRequest, sandbox bool) (session.InstanceData, error) {
 	req.Parent = strings.TrimSpace(req.Parent)
@@ -121,6 +125,9 @@ func (m *Manager) ReparentSession(req ReparentSessionRequest, sandbox bool) (ses
 	if err != nil {
 		return session.InstanceData{}, err
 	}
+	if testHookReparentAfterResolve != nil {
+		testHookReparentAfterResolve()
+	}
 
 	// The lock order SetAttention keeps for a whole-row write: the op lock
 	// keeps it from checkpointing a handoff's provisional state, the row
@@ -132,15 +139,38 @@ func (m *Manager) ReparentSession(req ReparentSessionRequest, sandbox bool) (ses
 	repoStartLock.Lock()
 	defer repoStartLock.Unlock()
 
+	// Whether the target is a create still registering, judged under m.mu
+	// before the row lock (the documented order puts m.mu first): such a
+	// parent has no stored row yet, and its failure is announced by its own
+	// create rather than by a kill, so the re-check below skips it.
+	parentPending := m.isPendingCreateID(parentID)
+
+	// The re-check and the write share the repo row-write lock with every
+	// kill's delete and re-point (deleteRecordAndRepoint): a target killed
+	// since the check above has lost its stored row by the time the move
+	// gets the lock, and is refused, while one killed after the move moves
+	// the session up with its other children. The link is set inside the
+	// lock and rolled back inside it, so no other row writer can persist a
+	// link this move then retracts.
 	previous := inst.TreeNode().ParentID
 	if previous != parentID {
-		inst.SetParentID(parentID)
 		rowLock := m.rowWriteLockForRepo(repoID)
 		rowLock.Lock()
+		if parentID != "" && !parentPending && !storedRowExists(repoID, parentID) {
+			rowLock.Unlock()
+			return session.InstanceData{}, &mailError{http.StatusNotFound, fmt.Sprintf(
+				"%s: the new parent of %q was removed while the move was in progress; pick another parent or --top", ReparentMissLead, title)}
+		}
+		inst.SetParentID(parentID)
 		err = persistInstanceData(repoID, inst.ToInstanceData())
-		rowLock.Unlock()
 		if err != nil {
 			inst.SetParentID(previous)
+		}
+		rowLock.Unlock()
+		if err != nil {
+			// An event published while the link was set may have shown the
+			// move; announce the row where it still sits.
+			m.publishTreeUpdate(repoID, inst)
 			return session.InstanceData{}, fmt.Errorf("save the new parent of session %q: %w", title, err)
 		}
 	}
@@ -220,4 +250,36 @@ func (m *Manager) resolveReparentTarget(req ReparentSessionRequest, repoID, move
 			ReparentCycleLead, name, createParentWalkLimit, movedTitle)}
 	}
 	return parentID, nil
+}
+
+// isPendingCreateID reports whether id names a create still registering.
+func (m *Manager) isPendingCreateID(id string) bool {
+	if id == "" {
+		return false
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for key, p := range m.pendingCreates {
+		if _, settled := m.instances[key]; !settled && p.ID == id {
+			return true
+		}
+	}
+	return false
+}
+
+// storedRowExists reports whether repoID's instances file holds a row with
+// stable id id. Read under the repo row-write lock by the move's re-check.
+// A read failure answers true: the persist that follows fails on the same
+// file, and the re-check must not invent a refusal.
+func storedRowExists(repoID, id string) bool {
+	rows, err := loadRepoInstanceData(repoID)
+	if err != nil {
+		return true
+	}
+	for i := range rows {
+		if rows[i].ID == id {
+			return true
+		}
+	}
+	return false
 }

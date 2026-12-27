@@ -85,7 +85,7 @@ func TestRefreshDaemonInstances_AdoptsAMasterFormatRootRowInPlace(t *testing.T) 
 	}
 	t.Cleanup(func() { fromInstanceDataForRefresh = prevFromInstance })
 
-	got, _, _, _, err := refreshDaemonInstances(nil)
+	got, _, _, _, _, err := refreshDaemonInstances(nil)
 	require.NoError(t, err)
 
 	// Exactly one materialization: the adoption path, not a kill+recreate
@@ -134,7 +134,7 @@ func TestRefreshDaemonInstances_RootAgentKeysCreateNothing(t *testing.T) {
 	}
 	t.Cleanup(func() { fromInstanceDataForRefresh = prevFromInstance })
 
-	got, _, _, _, err := refreshDaemonInstances(nil)
+	got, _, _, _, _, err := refreshDaemonInstances(nil)
 	require.NoError(t, err)
 	for key := range got {
 		assert.False(t, strings.HasSuffix(key, "root"),

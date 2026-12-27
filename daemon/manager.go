@@ -715,7 +715,7 @@ func (m *Manager) RestoreInstances() error {
 // RunDaemon binds its control socket first (#829), performs this load, then keeps
 // state RPCs gated until the startup orphan sweep is complete (#2632).
 func (m *Manager) restoreInstances() error {
-	instances, ghosts, skipped, _, unloaded, err := refreshDaemonInstancesTree(nil)
+	instances, ghosts, skipped, _, unloaded, err := refreshDaemonInstances(nil)
 	if err != nil {
 		return err
 	}

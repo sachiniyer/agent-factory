@@ -261,3 +261,68 @@ func TestPublishTreeUpdateSkipsAnUntrackedRow(t *testing.T) {
 	ev := drainNextSessionEvent(t, events, agentproto.EventSessionUpdated)
 	assert.Equal(t, kept.ID, ev.ID, "only the tracked row is announced")
 }
+
+// Killing a parent and its child together (#8905 review P2): the child's
+// kill built its evidence before the parent's kill moved it up, so the
+// evidence still names the killed parent. The grandchild must still land
+// under the surviving ancestor, whether the child is tracked (its in-memory
+// node) or known only on disk (its stored row, read under the row lock).
+func TestKillingParentAndChildTogetherMovesGrandchildToSurvivor(t *testing.T) {
+	for _, childTracked := range []bool{true, false} {
+		t.Run(fmt.Sprintf("childTracked=%v", childTracked), func(t *testing.T) {
+			m, repoID, repoPath := newStatusTestManager(t)
+			g, _ := registerArchivable(t, m, repoID, repoPath, "tree-g")
+			a, _ := registerArchivableChild(t, m, repoID, repoPath, "tree-a", g.ID)
+			b, _ := registerArchivableChild(t, m, repoID, repoPath, "tree-b", a.ID)
+			c, _ := registerArchivableChild(t, m, repoID, repoPath, "tree-c", b.ID)
+			seedTreeRows(t, repoID, g, a, b, c)
+
+			staleB := b.ToInstanceData()
+			require.Equal(t, a.ID, staleB.ParentID)
+
+			deleted, err := m.deleteSessionRecord(repoID, "tree-a", a.ID, nil, a.ToInstanceData())
+			require.NoError(t, err)
+			require.True(t, deleted)
+			m.mu.Lock()
+			delete(m.instances, daemonInstanceKey(repoID, "tree-a"))
+			if !childTracked {
+				delete(m.instances, daemonInstanceKey(repoID, "tree-b"))
+			}
+			m.mu.Unlock()
+			require.Equal(t, g.ID, storedParentID(t, repoID, b.ID), "the first kill moved the child up")
+
+			deleted, err = m.deleteSessionRecord(repoID, "tree-b", b.ID, nil, staleB)
+			require.NoError(t, err)
+			require.True(t, deleted)
+
+			assert.Equal(t, g.ID, c.TreeNode().ParentID, "the grandchild lands under the survivor, not the killed parent")
+			assert.Equal(t, g.ID, storedParentID(t, repoID, c.ID))
+		})
+	}
+}
+
+// A move whose new parent is killed after the target check is refused
+// (#8905 review P3): the kill's record delete lands between the move's
+// target check and its write, and the move's re-check under the row lock
+// finds the record gone.
+func TestReparentRefusesATargetKilledDuringTheMove(t *testing.T) {
+	m, repoID, repoPath := newStatusTestManager(t)
+	p, _ := registerArchivable(t, m, repoID, repoPath, "tree-p")
+	x, _ := registerArchivable(t, m, repoID, repoPath, "tree-x")
+	seedTreeRows(t, repoID, p, x)
+	storage, err := session.NewStorage(config.LoadState(), repoID)
+	require.NoError(t, err)
+	testHookReparentAfterResolve = func() {
+		// The kill's record delete, landing after the target check passed.
+		deleted, derr := storage.DeleteInstanceByStableID("tree-p", p.ID)
+		require.NoError(t, derr)
+		require.True(t, deleted)
+	}
+	t.Cleanup(func() { testHookReparentAfterResolve = nil })
+
+	_, err = m.ReparentSession(ReparentSessionRequest{ID: x.ID, ParentID: p.ID}, false)
+	requireRefusal(t, err, http.StatusNotFound, ReparentMissLead)
+	assert.Contains(t, err.Error(), "removed while the move was in progress", "the re-check refused, not the target check")
+	assert.Empty(t, x.TreeNode().ParentID, "a refused move leaves the link alone")
+	assert.Empty(t, storedParentID(t, repoID, x.ID))
+}

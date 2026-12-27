@@ -32,17 +32,12 @@ import (
 // could not read, that is absent from disk, or that parses-but-yields-any-
 // unloadable-row (retracted below) is not in it, so neither an omission, a
 // zero-rows file, nor a partial loss is a repair (#4783, #4812, #4876).
-func refreshDaemonInstances(existing map[string]*session.Instance) (map[string]*session.Instance, map[string]int, []SkippedRepo, map[string]bool, error) {
-	next, ghosts, skipped, reread, _, err := refreshDaemonInstancesTree(existing)
-	return next, ghosts, skipped, reread, err
-}
-
-// refreshDaemonInstancesTree is refreshDaemonInstances that also returns the
-// tree node of every row it read but could not materialize (#8899): an
-// archived parent whose restore fails is still a parent, and its children's
-// shown_under must walk through it after a restart. The rows are already in
-// hand here, so this costs no extra read.
-func refreshDaemonInstancesTree(existing map[string]*session.Instance) (map[string]*session.Instance, map[string]int, []SkippedRepo, map[string]bool, session.TreeIndex, error) {
+//
+// The sixth return is the tree node of every row this call read but could
+// not materialize (#8899): an archived parent whose restore fails is still a
+// parent, and its children's shown_under must walk through it after a
+// restart. The rows are already in hand here, so this costs no extra read.
+func refreshDaemonInstances(existing map[string]*session.Instance) (map[string]*session.Instance, map[string]int, []SkippedRepo, map[string]bool, session.TreeIndex, error) {
 	// Opened before the load, so a refresh whose load aborts still counts as a
 	// pass. An instances.json that cannot be read fails the whole load, and the
 	// poll keeps retrying it every daemon_poll_interval; a snapshot primed before
