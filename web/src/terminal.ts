@@ -901,8 +901,8 @@ export class AttachTerminal {
       const target = { sessionId, token, paste: (t: string) => this.keybar.sendPaste(t), notice: flashNotice, live: () => !this.stopped };
       // Without files it is the Paste key's fallback: `sheet` opens the keybar's
       // sheet with the tap's own gesture (#5428), also if the chunk cannot load.
-      const images = this.keybar.images = (files?: File[], sheet?: () => void) => loadImagePaste(
-        (m) => void (files ? m.pasteImages(files, target) : m.pasteClipboardImages(target, sheet)), target.live, sheet ?? (() => flashNotice("Image paste did not load")));
+      const images = this.keybar.images = (files?: File[], sheet?: () => void, owned?: () => boolean) => loadImagePaste(
+        (m) => void (files ? m.pasteImages(files, target) : m.pasteClipboardImages(target, sheet, owned)), target.live, sheet ?? (() => flashNotice("Image paste did not load")));
       takeImages(container, this.imageListeners.signal, images);
     }
     // A stepped or re-read font size refits through the same path a breakpoint

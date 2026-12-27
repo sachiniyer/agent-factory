@@ -359,7 +359,7 @@ export class TerminalKeybar {
   private focused = false;
   /** Set by a session terminal (#8902): sends images, or with none reads the
    *  clipboard's images and falls back to the Paste sheet. */
-  images?: (files?: File[], sheet?: () => void) => void;
+  images?: (files?: File[], sheet?: () => void, owned?: () => boolean) => void;
   private physicalInput = false;
   private readonly onKeyDown = (event: KeyboardEvent): void => {
     this.physicalInput = event.key.length === 1 && !event.isComposing && event.keyCode !== 229;
@@ -609,7 +609,11 @@ export class TerminalKeybar {
         return;
       }
     } catch { /* readText also rejects on denied permission. */ }
-    if (!this.disposed && this.focused) this.images ? this.images(undefined, () => this.openPasteSheet(gesture)) : this.openPasteSheet(gesture);
+    if (!this.disposed && this.focused) this.images
+      // The clipboard image read keeps the text read's rule: the pane must
+      // still own the keyboard once the read settles (`owned`).
+      ? this.images(undefined, () => this.openPasteSheet(gesture), () => !this.disposed && this.focused)
+      : this.openPasteSheet(gesture);
   }
   /**
    * Sends text through xterm's paste path: term.paste wraps the block in

@@ -107,15 +107,15 @@ test("a terminal closed during the upload gets no paste", async () => {
 
 test("the Paste key's image half reads clipboard images, else opens the sheet", async () => {
   const none = target();
-  await pasteClipboardImages(none.t, none.sheet, undefined);
+  await pasteClipboardImages(none.t, none.sheet, undefined, undefined);
   assert.equal(none.sheets(), 1, "no clipboard.read: the sheet");
 
   const denied = target();
-  await pasteClipboardImages(denied.t, denied.sheet, { read: () => Promise.reject(new Error("denied")) } as unknown as Clipboard);
+  await pasteClipboardImages(denied.t, denied.sheet, undefined, { read: () => Promise.reject(new Error("denied")) } as unknown as Clipboard);
   assert.equal(denied.sheets(), 1, "a denied read: the sheet");
 
   const textOnly = target();
-  await pasteClipboardImages(textOnly.t, textOnly.sheet, { read: async () => [{ types: ["text/plain"], getType: async () => new Blob(["x"]) }] } as unknown as Clipboard);
+  await pasteClipboardImages(textOnly.t, textOnly.sheet, undefined, { read: async () => [{ types: ["text/plain"], getType: async () => new Blob(["x"]) }] } as unknown as Clipboard);
   assert.equal(textOnly.sheets(), 1, "no image item: the sheet");
 });
 
@@ -128,6 +128,41 @@ test("nothing is uploaded for a terminal that is already closed (Codex on #8908)
   assert.deepEqual(pastes, []);
 
   const closed = target({ live: () => false });
-  await pasteClipboardImages(closed.t, closed.sheet, undefined);
+  await pasteClipboardImages(closed.t, closed.sheet, undefined, undefined);
   assert.equal(closed.sheets(), 0, "and opens no sheet for it");
+});
+
+// Codex on #8908: the clipboard image read keeps the text read's focus rule,
+// checked once when the read settles; after that the upload's path still goes
+// to the pane the person pasted into.
+test("the Paste key's image read checks focus once, after the read and before the upload", async (t) => {
+  const uploads: string[] = [];
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = (async () => {
+    uploads.push("upload");
+    return new Response(JSON.stringify({ data: { path: "/p/image-1.png" } }), { status: 200 });
+  }) as typeof fetch;
+  t.after(() => { globalThis.fetch = realFetch; });
+  const imageClipboard = { read: async () => [{ types: ["image/png"], getType: async () => new Blob([new Uint8Array([0x89])], { type: "image/png" }) }] } as unknown as Clipboard;
+  const noImage = { read: async () => [] } as unknown as Clipboard;
+
+  // Focus moved away while the read was in flight: no upload, no sheet.
+  const left = target();
+  await pasteClipboardImages(left.t, left.sheet, () => false, imageClipboard);
+  assert.deepEqual(uploads, []);
+  assert.deepEqual(left.pastes, []);
+  const leftEmpty = target();
+  await pasteClipboardImages(leftEmpty.t, leftEmpty.sheet, () => false, noImage);
+  assert.equal(leftEmpty.sheets(), 0, "no sheet over a pane the person left");
+
+  // Focused when the read settles, gone while the upload runs: the path still
+  // goes to this pane — the focus check runs once, not again before the paste.
+  let focused = true;
+  let checks = 0;
+  const stayed = target();
+  const owned = () => { checks += 1; const was = focused; focused = false; return was; };
+  await pasteClipboardImages(stayed.t, stayed.sheet, owned, imageClipboard);
+  assert.deepEqual(uploads, ["upload"]);
+  assert.deepEqual(stayed.pastes, ["/p/image-1.png"]);
+  assert.equal(checks, 1);
 });

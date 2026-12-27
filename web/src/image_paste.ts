@@ -102,25 +102,31 @@ export async function pasteImages(files: File[], target: ImageTarget, post: type
 
 /**
  * The phone Paste key's image half: the clipboard held no text. Reads image
- * items where the browser allows it and pastes them; with none to read it
- * opens the Paste sheet, where the user can paste text or choose a photo.
+ * items where the browser allows it; with none to read it opens the Paste
+ * sheet, where the user can paste text or choose a photo.
+ *
+ * `owned` is the text read's focus rule, checked once when the read settles:
+ * a pane that lost the keyboard meanwhile gets neither images nor a sheet.
+ * Once the upload has started, the path still goes to this pane — the one
+ * the person pasted into — even if they have moved on.
  */
-export async function pasteClipboardImages(target: ImageTarget, sheet: (() => void) | undefined, clipboard: Clipboard | undefined = navigator.clipboard): Promise<void> {
-  if (!(await readClipboardImages(target, clipboard)) && target.live()) sheet?.();
+export async function pasteClipboardImages(target: ImageTarget, sheet?: () => void, owned: () => boolean = () => true, clipboard: Clipboard | undefined = navigator.clipboard): Promise<void> {
+  const files = await readClipboardImages(clipboard);
+  if (!target.live() || !owned()) return;
+  if (files.length) await pasteImages(files, target);
+  else sheet?.();
 }
 
-async function readClipboardImages(target: ImageTarget, clipboard: Clipboard | undefined): Promise<boolean> {
-  if (!clipboard?.read) return false;
+async function readClipboardImages(clipboard: Clipboard | undefined): Promise<File[]> {
   const files: File[] = [];
+  if (!clipboard?.read) return files;
   try {
     for (const item of await clipboard.read()) {
       const type = item.types.find((t) => IMAGE_TYPES.includes(t));
       if (type) files.push(new File([await item.getType(type)], "image", { type }));
     }
   } catch {
-    return false; // denied, or the browser reads text only
+    return []; // denied, or the browser reads text only
   }
-  if (files.length === 0) return false;
-  await pasteImages(files, target);
-  return true;
+  return files;
 }

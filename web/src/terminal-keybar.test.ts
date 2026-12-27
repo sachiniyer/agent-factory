@@ -814,8 +814,13 @@ test("on a session terminal, a clipboard with no text tries its images before th
     const { keybar, pastes, sheetOpens } = pastingKeybar();
     const asked: (File[] | undefined)[] = [];
     let fallback: (() => void) | undefined;
-    keybar.images = (files, sheet) => { asked.push(files); fallback = sheet; };
+    let owned: (() => boolean) | undefined;
+    keybar.images = (files, sheet, own) => { asked.push(files); fallback = sheet; owned = own; };
     await keybar.requestPaste();
+    assert.equal(owned?.(), true, "a focused pane owns the read's result");
+    keybar.setFocused(false);
+    assert.equal(owned?.(), false, "a pane that lost focus does not");
+    keybar.setFocused(true);
     assert.deepEqual(asked, [undefined], "the image half reads the clipboard itself, and opens the sheet if it finds none");
     assert.equal(sheetOpens.length, 0);
     fallback?.();

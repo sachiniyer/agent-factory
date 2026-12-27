@@ -11662,7 +11662,7 @@ var TerminalKeybar = class {
       }
     } catch {
     }
-    if (!this.disposed && this.focused) this.images ? this.images(void 0, () => this.openPasteSheet(gesture)) : this.openPasteSheet(gesture);
+    if (!this.disposed && this.focused) this.images ? this.images(void 0, () => this.openPasteSheet(gesture), () => !this.disposed && this.focused) : this.openPasteSheet(gesture);
   }
   /**
    * Sends text through xterm's paste path: term.paste wraps the block in
@@ -12554,8 +12554,8 @@ var AttachTerminal = class {
     const sessionId = endpoint.imageSession;
     if (sessionId) {
       const target = { sessionId, token: token2, paste: (t) => this.keybar.sendPaste(t), notice: flashNotice, live: () => !this.stopped };
-      const images = this.keybar.images = (files, sheet) => loadImagePaste(
-        (m) => void (files ? m.pasteImages(files, target) : m.pasteClipboardImages(target, sheet)),
+      const images = this.keybar.images = (files, sheet, owned) => loadImagePaste(
+        (m) => void (files ? m.pasteImages(files, target) : m.pasteClipboardImages(target, sheet, owned)),
         target.live,
         sheet ?? (() => flashNotice("Image paste did not load"))
       );
