@@ -277,6 +277,7 @@ var controlMethodPolicies = map[string]probationPolicy{
 	"RestoreSession":           blockedDuringProbation,
 	"ResumeFromLimit":          blockedDuringProbation,
 	"ResumeStatusPoll":         blockedDuringProbation,
+	"PasteImage":               blockedDuringProbation,
 	"SendPrompt":               blockedDuringProbation,
 	"SetAttention":             blockedDuringProbation,
 	"SetConfigValue":           blockedDuringProbation,

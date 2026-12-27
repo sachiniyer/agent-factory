@@ -26,6 +26,14 @@ import (
 // Directories only, and best-effort throughout: a leftover is scratch space,
 // not a correctness hazard, so enumeration and removal failures only log.
 func SweepStaleSetupPayloads(keep map[string]bool) {
+	sweepStaleStagingDirs(setupStagingRootName, keep)
+	// Pasted images (#8902) live and die with the same session ids.
+	sweepStaleStagingDirs(pastedImageRootName, keep)
+}
+
+// sweepStaleStagingDirs is SweepStaleSetupPayloads for one staging root under
+// the AF home.
+func sweepStaleStagingDirs(rootName string, keep map[string]bool) {
 	home, err := config.GetConfigDir()
 	if err != nil {
 		log.WarningLog.Printf("setup payload sweep: cannot resolve the AF home; skipping: %v", err)
@@ -37,7 +45,7 @@ func SweepStaleSetupPayloads(keep map[string]bool) {
 	// homes) — deleting "stale" entries under the link would empty the shared
 	// TARGET, taking other homes' payloads with it. Enumeration and removal
 	// then stay confined to the verified directory through the opened handle.
-	root, rootPath, err := openVerifiedStagingRoot(home, setupStagingRootName)
+	root, rootPath, err := openVerifiedStagingRoot(home, rootName)
 	switch {
 	case err != nil:
 		log.WarningLog.Printf("setup payload sweep: refusing to run: %s: %v", rootPath, err)
@@ -55,7 +63,7 @@ func SweepStaleSetupPayloads(keep map[string]bool) {
 		if !entry.IsDir() {
 			continue
 		}
-		dir, ok := localSetupPayloadSessionDir(entry.Name())
+		dir, ok := localStagingSessionDir(rootName, entry.Name())
 		if !ok {
 			log.WarningLog.Printf("setup payload sweep: skipping %q — not a payload-dir name", entry.Name())
 			continue

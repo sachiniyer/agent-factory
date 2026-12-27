@@ -95,6 +95,13 @@ dictation arrives as ordinary keystrokes, so af cannot hold it back. For text
 that is never submitted, use the web client's microphone button (see
 [voice input](web.md#sessions-view) in the web client docs).
 
+**Images.** A terminal hands af text only, never image data, so the TUI cannot
+send an image for you. Claude Code and Codex attach an image when a paste is
+nothing but the path of an image file. To give the agent an image from the TUI,
+put the file on the machine where the agent runs and paste its absolute path on
+its own. For an off-box session, that means copying the file to the sandbox
+first, for example with `scp`.
+
 ## Accounts
 
 On the new-session naming form (`n`), press `ctrl+o` to choose an account for
