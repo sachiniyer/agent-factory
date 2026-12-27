@@ -26,12 +26,6 @@ import (
 //     by af as it always was.
 //   - Anything else — another agent, a dead process, a screen that cannot be
 //     read, a plain banner — sends as before.
-//
-// A codex session gets the first rule only, and only on positive evidence:
-// working, or a wall codex itself shows behind a later submitted prompt
-// (task.LimitSighting.Superseded, #8887). A row parked on such a screen by an
-// older af — the wall of a prompt codex has since answered — then settles
-// without the resume prompt being typed into a session that has finished.
 
 // selfResumeLooks bounds how often af waits on a clause that is still there.
 const selfResumeLooks = 3
@@ -71,19 +65,19 @@ var limitResumeAgentAlive = func(inst *session.Instance) bool {
 // changes, and after any look that does not wait (the park then ends).
 func (m *Manager) selfResumeCheck(repoID string, inst *session.Instance, now time.Time) selfResumeVerdict {
 	agent := inst.ResolvedAgent()
-	if agent != tmux.ProgramClaude && agent != tmux.ProgramCodex {
+	if agent != tmux.ProgramClaude || !limitResumeAgentAlive(inst) {
 		return selfResumeSend
 	}
 	screen, err := limitResumeScreen(inst)
-	if err != nil || !limitResumeAgentAlive(inst) {
+	if err != nil {
 		return selfResumeSend
 	}
 	verdict := selfResumeSend
 	s := m.limitDetector.Load().Sight(screen, agent, now)
 	switch {
-	case task.IsWorkingContent(screen, agent) || s.Superseded || (!s.Hit && agent == tmux.ProgramClaude):
+	case task.IsWorkingContent(screen, agent) || !s.Hit:
 		verdict = selfResumeSettle
-	case agent == tmux.ProgramClaude && claudeSelfResume.MatchString(screen[len(s.BannerPrefix):]):
+	case claudeSelfResume.MatchString(screen[len(s.BannerPrefix):]):
 		verdict = selfResumeWait
 	}
 	resetAt, _ := inst.LimitResetAt()
@@ -106,4 +100,23 @@ func (m *Manager) selfResumeCheck(repoID string, inst *session.Instance, now tim
 		return selfResumeSend // the promise was not kept within the looks
 	}
 	return verdict
+}
+
+// codexWallBehindLaterTurn reports whether a codex row's own screen, read now,
+// shows its wall behind a later submitted prompt (task.LimitSighting.
+// Superseded, #8887): codex accepted a turn after the banner, so the wall is
+// over. A row parked on such a screen — by an older af that read the banner
+// as current — must settle without the resume prompt, or a swap to another
+// account, reaching a session that has finished. Only that positive evidence
+// counts: another agent, a dead process, an unreadable screen or a standing
+// banner answer false and the resume runs as before.
+func (m *Manager) codexWallBehindLaterTurn(inst *session.Instance, now time.Time) bool {
+	if inst.ResolvedAgent() != tmux.ProgramCodex {
+		return false
+	}
+	screen, err := limitResumeScreen(inst)
+	if err != nil || !limitResumeAgentAlive(inst) {
+		return false
+	}
+	return m.limitDetector.Load().Sight(screen, tmux.ProgramCodex, now).Superseded
 }

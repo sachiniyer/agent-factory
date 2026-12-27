@@ -348,6 +348,14 @@ func (m *Manager) resumeLimitedSession(
 		settleAnswered()
 		return
 	}
+	// A codex wall behind a later turn on screen is over (#8887): settle it
+	// before either a plain resume or a new swap reaches a session that has
+	// finished. A committed swap is recovery of its own and still runs.
+	if (accountSwap == nil || !accountSwap.alreadySet) && m.codexWallBehindLaterTurn(inst, now) {
+		m.info().Printf("limit-blocked codex session %q shows a later turn below its wall; settled, af sent nothing", inst.Title)
+		settleAnswered()
+		return
+	}
 	// A TUI attached to this session holds the attach pause lease, and the resume
 	// pastes a prompt and presses Enter (or tears the pane down for a swap) — into
 	// a pane the user may be typing in. Every DeliverPrompt path defers on the
@@ -402,7 +410,7 @@ func (m *Manager) resumeLimitedSession(
 		st.nextAttempt = now.Add(limitResumeGrace)
 		m.mu.Unlock()
 		if outcome == resumeSelfResumed {
-			m.info().Printf("limit-blocked session %q is no longer at its wall (working, or past it on screen); af sent nothing", inst.Title)
+			m.info().Printf("limit-blocked session %q resumed by itself; af sent nothing", inst.Title)
 			settleAnswered()
 		}
 		return
