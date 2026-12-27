@@ -135,3 +135,27 @@ func TestWholeRowPersistsWaitForTheRowLock(t *testing.T) {
 		})
 	}
 }
+
+// A move's recovery puts the source row back carrying the tracked row's
+// parent link as it is at the swap (#8913 review): a kill that re-points the
+// tracked row while the source is rebuilt is not undone by the rebuild.
+func TestMoveRecoverySourceRowCarriesTheParentLink(t *testing.T) {
+	m, repoID, repoPath := newStatusTestManager(t)
+	g, _ := registerArchivable(t, m, repoID, repoPath, "tree-g")
+	p, _ := registerArchivable(t, m, repoID, repoPath, "tree-p")
+	inst, _ := registerArchivableChild(t, m, repoID, repoPath, "tree-s", p.ID)
+	rec := session.NewMoveRecord(inst.ToInstanceData(), "remote", time.Now())
+	rec.Source.BackendType = "docker" // differs from the tracked row, so the source is rebuilt
+
+	prev := fromInstanceDataForRefresh
+	fromInstanceDataForRefresh = func(d session.InstanceData, _ *session.RestoreContext) (*session.Instance, error) {
+		built, err := session.NewInstance(session.InstanceOptions{ID: d.ID, Title: d.Title, Path: repoPath, Program: "claude", ParentID: d.ParentID})
+		inst.SetParentID(g.ID) // a kill of p re-points the tracked row meanwhile
+		return built, err
+	}
+	t.Cleanup(func() { fromInstanceDataForRefresh = prev })
+
+	built, err := m.moveSourceRow(repoID, daemonInstanceKey(repoID, "tree-s"), inst, rec)
+	require.NoError(t, err)
+	assert.Equal(t, g.ID, built.TreeNode().ParentID, "the rebuilt source names the survivor")
+}
