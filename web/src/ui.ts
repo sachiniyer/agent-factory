@@ -1982,7 +1982,7 @@ export class AppShell {
         const oldMenu = this.railMenus.get(key);
         const wasOpen = oldMenu && !oldMenu.panel.hidden;
         const active = document.activeElement as HTMLElement | null;
-        const focusedName = previous?.contains(active) ? active?.getAttribute("aria-label") : null;
+        const focusedControl = previous?.contains(active) ? focusRestoreSelector(active) : null;
         oldMenu?.dispose();
         this.railMenus.delete(key);
         const row = sessionRow(s, s.id === state.selectedId,
@@ -1991,8 +1991,8 @@ export class AppShell {
           { row: t, toggle: (open) => this.actions.setFold?.(s.id ?? "", open) });
         const menu = wasOpen ? this.railMenus.get(key) : undefined;
         if (menu) { menu.open(); reopened.push(menu); }
-        if (focusedName) restoreChangedFocus = () =>
-          row.querySelector<HTMLElement>(`[aria-label="${CSS.escape(focusedName)}"]`)?.focus({ preventScroll: true });
+        if (focusedControl) restoreChangedFocus = () =>
+          row.querySelector<HTMLElement>(focusedControl)?.focus({ preventScroll: true });
         return row;
       },
       key => { this.railMenus.get(key)?.dispose(); this.railMenus.delete(key); },
@@ -4308,6 +4308,17 @@ export function sessionRow(
     row.setAttribute("aria-disabled", "true");
   }
   return row;
+}
+
+/** How renderRail finds a focused in-row control again in the rebuilt row: by
+ *  its accessible name, except the fold button, whose name flips between "Show…"
+ *  and "Fold…" as it acts — so Enter twice folds and unfolds, never attaches
+ *  (#8906). */
+export function focusRestoreSelector(el: Element | null): string | null {
+  if (!el) return null;
+  if (el.classList.contains("af-row-fold")) return ".af-row-fold";
+  const name = el.getAttribute("aria-label");
+  return name ? `[aria-label="${CSS.escape(name)}"]` : null;
 }
 
 /** Puts a rail row's own controls — its actions trigger and its fold button

@@ -19867,7 +19867,7 @@ var AppShell = class {
         const oldMenu = this.railMenus.get(key);
         const wasOpen = oldMenu && !oldMenu.panel.hidden;
         const active = document.activeElement;
-        const focusedName = previous?.contains(active) ? active?.getAttribute("aria-label") : null;
+        const focusedControl = previous?.contains(active) ? focusRestoreSelector(active) : null;
         oldMenu?.dispose();
         this.railMenus.delete(key);
         const row = sessionRow(
@@ -19883,7 +19883,7 @@ var AppShell = class {
           menu.open();
           reopened.push(menu);
         }
-        if (focusedName) restoreChangedFocus = () => row.querySelector(`[aria-label="${CSS.escape(focusedName)}"]`)?.focus({ preventScroll: true });
+        if (focusedControl) restoreChangedFocus = () => row.querySelector(focusedControl)?.focus({ preventScroll: true });
         return row;
       },
       (key) => {
@@ -21540,6 +21540,12 @@ function sessionRow(s, selected, openSession, buildActions, previous, tree) {
     row.setAttribute("aria-disabled", "true");
   }
   return row;
+}
+function focusRestoreSelector(el2) {
+  if (!el2) return null;
+  if (el2.classList.contains("af-row-fold")) return ".af-row-fold";
+  const name = el2.getAttribute("aria-label");
+  return name ? `[aria-label="${CSS.escape(name)}"]` : null;
 }
 function rowControlStops(railRow, reachable) {
   const wanted = reachable ? 0 : -1;

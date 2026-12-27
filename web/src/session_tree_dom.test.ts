@@ -4,7 +4,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 
-import { AppShell, foldButton, rowControlStops, sessionRow } from "./ui.js";
+import { AppShell, focusRestoreSelector, foldButton, rowControlStops, sessionRow } from "./ui.js";
 import { canMove, reparentSession } from "./reparent_modal.js";
 import type { TreeRow } from "./session_tree.js";
 import { Liveness, type SessionData } from "./types.js";
@@ -167,4 +167,16 @@ test("fold buttons rove with their row, like the actions trigger (#8906)", () =>
   assert.deepEqual([fold.tabIndex, more.tabIndex], [-1, -1], "an unselected row's controls leave the Tab order");
   rowControlStops(row as unknown as ParentNode, true);
   assert.deepEqual([fold.tabIndex, more.tabIndex], [0, 0], "the selected row's controls are stops");
+});
+
+test("a focused fold button is found again though its label flips (#8906)", () => {
+  (globalThis as { CSS?: unknown }).CSS ??= { escape: (v: string) => v.replace(/["\\]/g, "\\$&") };
+  const el = (cls: string, label: string | null) => ({
+    classList: { contains: (c: string) => cls.split(" ").includes(c) },
+    getAttribute: (k: string) => (k === "aria-label" ? label : null),
+  }) as unknown as Element;
+  assert.equal(focusRestoreSelector(el("af-ghost af-row-fold", "Show 3 sessions under lead")), ".af-row-fold");
+  assert.equal(focusRestoreSelector(el("af-rail-action", "Archive session “lead”")), '[aria-label="Archive session “lead”"]');
+  assert.equal(focusRestoreSelector(el("x", null)), null);
+  assert.equal(focusRestoreSelector(null), null);
 });
