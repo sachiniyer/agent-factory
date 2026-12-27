@@ -2006,8 +2006,8 @@
         "pointer": ""
       },
       "web": {
-        "status": "no",
-        "pointer": ""
+        "status": "partial",
+        "pointer": "web/src/mail_list.ts MailList/readHumanMail: the read-only 'Mail from agents' list behind the session top bar's button (web/src/components.ts terminalChrome mail, web/src/ui.ts mountMail) → POST /v1/ListMail as human, scoped by repo_path"
       },
       "cli": {
         "status": "yes",
@@ -2015,7 +2015,7 @@
       },
       "verdict": "deliberate",
       "issue": "#8235",
-      "notes": "PR 2 of the agent-mailbox epic built the store under <AF home>/mail/<repoID>/; PR 7 admitted all four routes to the sandbox callback scope, so the verbs follow --daemon-url/AF_DAEMON_URL like the other routed verbs — a bound credential is its bound session (exactly the identity a local session of the project holds), an operator credential the sessionless human. The web cell is 'no' rather than a gap: the browser reaches these routes only after the epic's web milestone wires a browser caller's identity. The tui cell is n/a — the mailbox's surfaces are the operator CLI and the in-pane agent verbs; the design docs scope no TUI mail view. Sender identity is never request-supplied: the daemon stamps `from` from the resolved caller (a bound session's title, or human), so field_coverage records the CLI's `from` as a non-send by contract, not a missing option. Project scope is repo_id where the client knows it — a remote target's --repo may instead ride repo_path verbatim, since this machine's filesystem cannot resolve a path that means something only on the daemon's host (Codex on PR 7)."
+      "notes": "PR 2 of the agent-mailbox epic built the store under <AF home>/mail/<repoID>/; PR 7 admitted all four routes to the sandbox callback scope, so the verbs follow --daemon-url/AF_DAEMON_URL like the other routed verbs — a bound credential is its bound session (exactly the identity a local session of the project holds), an operator credential the sessionless human. The web cell is 'partial' by the owner's decision of 2026-12-27: the web reads, and only reads, the human's mail in the project on screen (ListMail with no session_id, so the daemon reads as human), leaving out the daemon's own notices (from daemon) and questions, which have their own cards; it never checks, marks handled, sends or replies. The tui cell is n/a — the mailbox's surfaces are the operator CLI and the in-pane agent verbs; the design docs scope no TUI mail view. Sender identity is never request-supplied: the daemon stamps `from` from the resolved caller (a bound session's title, or human), so field_coverage records the CLI's `from` as a non-send by contract, not a missing option. Project scope is repo_id where the client knows it — a remote target's --repo may instead ride repo_path verbatim, since this machine's filesystem cannot resolve a path that means something only on the daemon's host (Codex on PR 7)."
     },
     {
       "id": "mail.completion",
@@ -2375,6 +2375,7 @@
       "up": "tui.navigation"
     },
     "web_rpcs": {
+      "ListMail": "mail.mailbox",
       "NotificationsKey": "web.notifications",
       "NotificationsSubscribe": "web.notifications",
       "NotificationsTest": "web.notifications",
@@ -3476,6 +3477,29 @@
       }
     },
     "web_rpcs": {
+      "ListMail": {
+        "from": {
+          "ok": "The list shows every agent's mail to the human; it filters out the daemon's notices in the browser, which a single from value cannot express."
+        },
+        "limit": {
+          "ok": "ListMail's limit keeps the oldest matching messages, and most of a busy project's mail to human is daemon notices the list leaves out, so a limit before the filter could show an empty list; the web reads all and filters (web/src/mail_list.ts)."
+        },
+        "repo_id": {
+          "ok": "The web names the project by the repo root its session rows carry (worktree.repo_path); the daemon resolves it to the same id."
+        },
+        "session_id": {
+          "ok": "The web is the operator: it sends no session_id, so the daemon reads the human's own mailbox."
+        },
+        "since": {
+          "ok": "The list shows all of the human's stored mail; handled mail is compacted after 30 days anyway."
+        },
+        "to": {
+          "ok": "A caller reads only its own mailbox, and the web's is human, the default."
+        },
+        "unhandled": {
+          "ok": "The list is read-only and shows mail whether or not it was handled; nothing in the web marks mail handled."
+        }
+      },
       "AnswerQuestion": {
         "repo_path": {
           "ok": "The web names the question's project by the repo_id the question view carries, which is exact; a path would only be resolved back to that id."

@@ -103,6 +103,20 @@ renamed, and never those of an earlier session with the same title. (A
 question asked before af recorded the asking session's id is matched by title,
 so it stays with the title through a rename.)
 
+Mail that agents send you with `af mail send --to human`, and the `done`,
+`failed` and `blocked` reports of sessions that report to you, are behind the
+**Mail from agents** button (an envelope), right after **Answered questions**.
+It shows whenever a session is selected, and lists the mail of that session's
+project: newest first, each row with its sender, type, subject and time. Press a
+row to read its body, shown as plain text. The list is read when you open it and
+again each time you reopen it; nothing polls, counts or notifies. Reading it
+marks nothing as handled, so an agent's own `af mail check` and `af mail list`
+are unaffected. Two kinds of mail are left out: the daemon's automatic notices
+(a session that ended or sat idle without reporting, or became unreachable),
+which `af mail list` still shows, and `af ask` questions, which have their own
+cards. Press the button again, press Esc (the focus returns to the button), or
+select another session to close it.
+
 When the browser loses its connection to the daemon (the event stream or the focused terminal's socket) for more than about two seconds, the pane header shows **Reconnecting…** with the time of the next retry, and the rail says the same on desktop. It is a static glyph plus words, with no animation, and it clears when the connection returns. Keystrokes typed meanwhile are queued, in order, and delivered on reconnect; only past a 64 KiB backlog does the terminal say "typing was not delivered".
 
 The **funnel** opens state checkboxes: **Needs attention · Idle · Working · Waiting
