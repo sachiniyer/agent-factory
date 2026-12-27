@@ -326,7 +326,10 @@ func isLimitSighting(content, agent string, matchers map[string]agentLimitMatche
 	if matcher.lineAnchored {
 		matches = anchoredMatches(content, matches, matcher.lead)
 	}
-	if agent == tmux.ProgramCodex && len(matches) > 0 {
+	// The count covers every banner on screen, history included: its growth is
+	// what tells a new wall with a recurring phrase from residue (#8889).
+	count := len(matches)
+	if agent == tmux.ProgramCodex && count > 0 {
 		matches = codexCurrentMatches(content, matches, matcher.lineAnchored) // #8887
 		if len(matches) == 0 {
 			return LimitSighting{Superseded: true}
@@ -339,7 +342,7 @@ func isLimitSighting(content, agent string, matchers map[string]agentLimitMatche
 	s := LimitSighting{
 		Hit:          true,
 		BannerPrefix: content[:last[0]],
-		BannerCount:  len(matches),
+		BannerCount:  count,
 		// The match can span a wrap inside the banner's own words; normalize
 		// so the sighting carries the lead's text, not its layout.
 		BannerText: strings.Join(strings.Fields(xansi.Strip(content[last[0]:last[1]])), " "),

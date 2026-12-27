@@ -145,6 +145,7 @@ func TestCodexBannerBelowPromptAnyUnindentedLead(t *testing.T) {
 	}
 	for _, row := range []string{
 		"  ⚠ You've hit your usage limit.",
+		"■ ⚠ You've hit your usage limit.", // one lead rune, not two
 		"    ▸ Running echo\n      You've hit your usage limit.",
 	} {
 		screen := turn + row + "\n\n" + codexIdleComposer
