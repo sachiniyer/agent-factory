@@ -230,7 +230,7 @@ measured under its own `sessiondialogs_*` keys, like `movemodal_*`, so
 `lazy_*` is unchanged. Its baseline is **18,427 raw / 6,956 gzip**, the
 deterministic byte sum from `bundleBytes` in `scripts/perf/check.mjs` over the
 rebuilt `web/dist`, three identical samples, margin baseline x 0.05. With the
-tree in, the shell is 305,693 gzip, under its unchanged budget. No other
+tree in, the shell is 305,709 gzip, under its unchanged budget. No other
 baseline moves.
 
 ### Mermaid lazy chunk provenance (#6642)

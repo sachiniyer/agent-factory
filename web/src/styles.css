@@ -1321,7 +1321,7 @@ button:disabled,
  * so a deep title stays readable. The fold control is a real button; the rolled-up
  * needs-you mark keeps its shape and colour but holds still. */
 .af-row { padding-left: calc(var(--af-space-2) + var(--af-depth, 0) * var(--af-space-4)); }
-.af-row-fold {
+.af-row .af-row-fold.af-ghost {
   display: inline-flex;
   align-items: center;
   align-self: center;
@@ -1331,7 +1331,10 @@ button:disabled,
   padding: 0 var(--af-space-1);
   color: var(--af-ink-muted);
   font-size: var(--af-type-caption);
+  border: 0;
+  background: transparent;
 }
+.af-row .af-row-fold.af-ghost:hover { background: var(--af-surface-raised); }
 .af-row-fold[aria-expanded="false"] .af-row-fold-chevron { transform: rotate(-90deg); }
 .af-row-fold .af-dot-attention { animation: none; }
 .af-row-selected::before {
