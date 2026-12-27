@@ -241,6 +241,15 @@ var httpRoutes = []HTTPRoute{
 		requestType:    reflect.TypeOf(SendPromptRequest{}),
 		handler:        func(cs *controlServer) http.HandlerFunc { return rpcHandlerCtx(cs.sendPromptScoped) },
 	},
+	// Not sandboxAllowed: the same operator-only authorization as the PTY stream
+	// the browser types through (#8902).
+	{
+		Method:      http.MethodPost,
+		Path:        "/v1/PasteImage",
+		Description: "Save a PNG, JPEG, GIF or WebP image (base64 `data`, at most 10 MiB, checked by content) on the machine where the session's agent runs, outside its worktree, and answer the file's absolute path; types nothing.",
+		requestType: reflect.TypeOf(PasteImageRequest{}),
+		handler:     func(cs *controlServer) http.HandlerFunc { return rpcHandler(cs.PasteImage) },
+	},
 	// Promoted out of internalHTTPRoutes in #1934 — the follow-up promised in
 	// #1592 Phase 2 PR3, which then sat unwritten while the state it exits stayed
 	// visible on every surface. A client can only call what HTTPRoutes()

@@ -1363,6 +1363,24 @@
       "notes": "The TUI and web reach this by typing into the live terminal rather than via the SendPrompt RPC; same user capability, different transport. In the agent tab, the web maps bare Shift+Enter to LF/Ctrl+J for a multiline composer while plain Enter remains the submitting CR; shell/process tabs retain xterm's native Enter handling."
     },
     {
+      "id": "session.paste-image",
+      "title": "Paste an image into a session's agent",
+      "tui": {
+        "status": "n/a",
+        "pointer": ""
+      },
+      "web": {
+        "status": "no",
+        "pointer": ""
+      },
+      "cli": {
+        "status": "no",
+        "pointer": ""
+      },
+      "verdict": "deliberate",
+      "notes": "#8902. POST /v1/PasteImage (daemon/control_server_paste_image.go) saves the image on the agent's machine, outside the worktree, and answers its path; the client then pastes that path, which Claude Code and Codex attach as an image. The web UI's paste, drop and photo picker land in the follow-up PR. A terminal hands af no image data, so the TUI has nothing to send: docs/tui.md says to put the file on the agent's machine and paste its path. A CLI user already has the file on disk and pastes its path the same way."
+    },
+    {
       "id": "session.send-prompt.broadcast",
       "title": "Broadcast one prompt to many sessions (--all/--all-repos)",
       "tui": {
@@ -2288,6 +2306,7 @@
       "POST /v1/ReorderTab": "session.tab.reorder",
       "POST /v1/RestoreArchived": "session.restore",
       "POST /v1/RestoreSession": "session.restore",
+      "POST /v1/PasteImage": "session.paste-image",
       "POST /v1/SendPrompt": "session.send-prompt",
       "POST /v1/ResumeFromLimit": "session.limit-retry",
       "POST /v1/SetConfigValue": "config.write",
