@@ -92,7 +92,10 @@ func TestSandboxScope_NoResponseCarriesTheDaemonHostLayout(t *testing.T) {
 	// refusal carrying no needle, and the rest of the body no needle either.
 	askOther := `{"to":"` + otherPath + `","question":"q?","options":[{"label":"a"}]}`
 	sendOther := `{"to":"` + otherPath + `","body":"hi"}`
-	echoes := map[[2]string]string{{"/v1/AskQuestion", askOther}: otherPath, {"/v1/SendMail", sendOther}: otherPath}
+	// A reparent miss echoes the parent name the caller sent, as a mail
+	// refusal echoes its recipient (#8862).
+	reparentOther := `{"parent":"` + otherPath + `"}`
+	echoes := map[[2]string]string{{"/v1/AskQuestion", askOther}: otherPath, {"/v1/SendMail", sendOther}: otherPath, {"/v1/ReparentSession", reparentOther}: otherPath}
 	requests := map[string][]string{
 		"/v1/Snapshot": {`{}`, `{"repo_id":"` + f.repoB + `"}`, `{"live":true}`},
 		"/v1/SendPrompt": {
@@ -116,7 +119,7 @@ func TestSandboxScope_NoResponseCarriesTheDaemonHostLayout(t *testing.T) {
 			`{"id":"` + f.other.ID + `","top":true}`,
 			`{"parent_id":"` + f.other.ID + `"}`, `{"parent":"foreign"}`,
 			`{"parent":"does-not-exist"}`, `{"parent_id":"no-such-id"}`,
-			`{"parent":"` + otherPath + `"}`,
+			reparentOther,
 		},
 		"/v1/CreateSession": {
 			`{"title":"x","prompt":"p","host":"h1"}`, `{"title":"x","prompt":"p"}`, `{"title":"x","host":"h1","backend":"local"}`,
@@ -265,7 +268,11 @@ func TestSandboxScope_NoResponseCarriesTheDaemonHostLayout(t *testing.T) {
 			code, out := f.call(t, f.secret, path, body)
 			if name, ok := echoes[[2]string{path, body}]; ok {
 				var was bool
-				out, was = withoutEchoedRecipient(t, out, name)
+				want := sandboxUnknownRecipientMessage(name)
+				if path == "/v1/ReparentSession" {
+					want = reparentMissMessage(name, f.mgr.sessionTitlesForRepo(f.repoA))
+				}
+				out, was = withoutEchoedRecipient(t, out, want)
 				if was {
 					echoed++
 				}
@@ -286,16 +293,16 @@ func TestSandboxScope_NoResponseCarriesTheDaemonHostLayout(t *testing.T) {
 }
 
 // withoutEchoedRecipient returns out with its error message removed when that
-// message is exactly the unknown-recipient echo of name, and reports whether it
-// was. Any other message — the scope or generic refusal — stays in, so the
+// message is exactly want — the recorded echo of the caller's own name (an
+// unknown mail recipient, a reparent miss) — and reports whether it was. Any other message — the scope or generic refusal — stays in, so the
 // caller's needle check still judges it, and so does every other field.
-func withoutEchoedRecipient(t *testing.T, out, name string) (string, bool) {
+func withoutEchoedRecipient(t *testing.T, out, want string) (string, bool) {
 	t.Helper()
 	var env map[string]any
 	require.NoError(t, json.Unmarshal([]byte(out), &env), out)
 	e, ok := env["error"].(map[string]any)
 	require.Truef(t, ok, "an unknown recipient is refused: %s", out)
-	if e["message"] != sandboxUnknownRecipientMessage(name) {
+	if e["message"] != want {
 		return out, false
 	}
 	delete(e, "message")

@@ -399,8 +399,10 @@ func TestKillRecordDeleteIsBoundedByTheRowLock(t *testing.T) {
 }
 
 // Through a sandbox credential a foreign target reads exactly like an
-// unknown one — same status, same body apart from the echoed name — so
-// reparent cannot probe another project's sessions (#8899).
+// unknown one — 404 and the same miss text apart from the echoed name — so
+// reparent cannot probe another project's sessions, while the agent still
+// reads why its own mistakes were refused (#8862's echo) and its in-project
+// moves go through (#8899).
 func TestSandboxReparentForeignTargetReadsAsUnknown(t *testing.T) {
 	f := newScopeFixture(t)
 	for _, tc := range []struct{ foreign, unknown string }{
@@ -409,8 +411,8 @@ func TestSandboxReparentForeignTargetReadsAsUnknown(t *testing.T) {
 	} {
 		fc, fb := f.call(t, f.secret, "/v1/ReparentSession", tc.foreign)
 		uc, ub := f.call(t, f.secret, "/v1/ReparentSession", tc.unknown)
-		assert.Equal(t, uc, fc, "%s answers with the status of %s", tc.foreign, tc.unknown)
-		assert.NotEqual(t, http.StatusOK, fc)
+		assert.Equal(t, http.StatusNotFound, fc, "%s is the miss: %s", tc.foreign, fb)
+		assert.Equal(t, http.StatusNotFound, uc, "%s is the miss: %s", tc.unknown, ub)
 		norm := func(body string) string {
 			for _, name := range []string{"foreign", "does-not-exist", f.other.ID, "no-such-id"} {
 				body = strings.ReplaceAll(body, name, "NAME")
@@ -418,6 +420,29 @@ func TestSandboxReparentForeignTargetReadsAsUnknown(t *testing.T) {
 			return body
 		}
 		assert.Equal(t, norm(ub), norm(fb), "%s answers with the body of %s", tc.foreign, tc.unknown)
+		assert.Contains(t, fb, ReparentMissLead, "the agent reads the miss, not a generic refusal")
+		assert.Contains(t, fb, "peer", "the miss lists this project's sessions")
+		assert.NotContains(t, fb, f.other.Path, "and nothing of the other project")
 	}
+
+	code, body := f.call(t, f.secret, "/v1/ReparentSession", `{"parent_id":"`+f.me.ID+`"}`)
+	assert.Equal(t, http.StatusConflict, code, body)
+	assert.Contains(t, body, ReparentCycleLead)
+	code, body = f.call(t, f.secret, "/v1/ReparentSession", `{}`)
+	assert.Equal(t, http.StatusBadRequest, code, body)
+	assert.Contains(t, body, ReparentTargetLead)
+	assert.Contains(t, body, `"code":"mail_refusal"`, "the refusal class rides the envelope: the CLI exits 2")
 	assert.Empty(t, f.me.TreeNode().ParentID, "no refusal moved the caller")
+
+	// Positive controls with the same credential: the target resolves
+	// in-project by title and by id, and top moves back.
+	code, body = f.call(t, f.secret, "/v1/ReparentSession", `{"parent":"peer"}`)
+	require.Equal(t, http.StatusOK, code, body)
+	assert.Equal(t, f.peer.ID, f.me.TreeNode().ParentID)
+	code, body = f.call(t, f.secret, "/v1/ReparentSession", `{"top":true}`)
+	require.Equal(t, http.StatusOK, code, body)
+	assert.Empty(t, f.me.TreeNode().ParentID)
+	code, body = f.call(t, f.secret, "/v1/ReparentSession", `{"parent_id":"`+f.peer.ID+`"}`)
+	require.Equal(t, http.StatusOK, code, body)
+	assert.Equal(t, f.peer.ID, f.me.TreeNode().ParentID)
 }

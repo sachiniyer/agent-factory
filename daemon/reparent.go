@@ -10,9 +10,11 @@ package daemon
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/sachiniyer/agent-factory/session"
 )
@@ -80,6 +82,13 @@ func (s *controlServer) reparentSessionScoped(ctx context.Context, req ReparentS
 	}
 	data, err := s.manager.ReparentSession(req, isSandbox)
 	if err != nil {
+		var refusal *reparentRefusalError
+		if errors.As(err, &refusal) {
+			// The sandbox agent sees why its move was refused, as an unknown
+			// mail recipient does (#8862): these texts hold only its own input,
+			// bounded, its own project's titles and constant words.
+			noteSandboxEcho(ctx, err, err.Error())
+		}
 		return err
 	}
 	if isSandbox {
@@ -104,7 +113,7 @@ func (m *Manager) ReparentSession(req ReparentSessionRequest, sandbox bool) (ses
 		}
 	}
 	if targets != 1 {
-		return session.InstanceData{}, &mailError{http.StatusBadRequest, ReparentTargetLead + " parent_id, parent or top"}
+		return session.InstanceData{}, reparentRefusal(http.StatusBadRequest, ReparentTargetLead+" parent_id, parent or top")
 	}
 	// One move at a time: two moves checked concurrently could each pass
 	// the cycle walk against the other's old link and close a loop.
@@ -118,8 +127,8 @@ func (m *Manager) ReparentSession(req ReparentSessionRequest, sandbox bool) (ses
 		return session.InstanceData{}, fmt.Errorf("session %q is not loaded by the daemon", title)
 	}
 	if id == "" {
-		return session.InstanceData{}, &mailError{http.StatusConflict, fmt.Sprintf(
-			"%s: %q cannot be placed in the tree; recreate or archive it first", ReparentNoIDLead, title)}
+		return session.InstanceData{}, reparentRefusal(http.StatusConflict, fmt.Sprintf(
+			"%s: %q cannot be placed in the tree; recreate or archive it first", ReparentNoIDLead, title))
 	}
 	parentID, err := m.resolveReparentTarget(req, repoID, id, title, sandbox)
 	if err != nil {
@@ -159,8 +168,8 @@ func (m *Manager) ReparentSession(req ReparentSessionRequest, sandbox bool) (ses
 		rowLock.Lock()
 		if parentID != "" && !parentPending && !storedRowExists(repoID, parentID) {
 			rowLock.Unlock()
-			return session.InstanceData{}, &mailError{http.StatusNotFound, fmt.Sprintf(
-				"%s: the new parent of %q was removed while the move was in progress; pick another parent or --top", ReparentMissLead, title)}
+			return session.InstanceData{}, reparentRefusal(http.StatusNotFound, fmt.Sprintf(
+				"%s: the new parent of %q was removed while the move was in progress; pick another parent or --top", ReparentMissLead, title))
 		}
 		inst.SetParentID(parentID)
 		err = persistInstanceData(repoID, inst.ToInstanceData())
@@ -201,11 +210,11 @@ func (m *Manager) resolveReparentTarget(req ReparentSessionRequest, repoID, move
 		name = req.ParentID
 		if _, _, ok := m.sessionRowByID(repoID, req.ParentID); ok {
 			parentID = req.ParentID
-		} else {
+		} else if !sandbox {
 			m.mu.Lock()
 			other, rid := m.trackedSessionByIDLocked(req.ParentID)
 			m.mu.Unlock()
-			if other != nil && rid != repoID && !sandbox {
+			if other != nil && rid != repoID {
 				return "", &mailError{http.StatusConflict, fmt.Sprintf(
 					"%s: %q lives in %s — the new parent must be a session in %q's project", ReparentForeignLead, other.Title, other.Path, movedTitle)}
 			}
@@ -216,8 +225,8 @@ func (m *Manager) resolveReparentTarget(req ReparentSessionRequest, repoID, move
 			return "", err
 		}
 		if found && id == "" {
-			return "", &mailError{http.StatusConflict, fmt.Sprintf(
-				"%s: %q cannot be a parent; recreate or archive it first", ReparentNoIDLead, req.Parent)}
+			return "", reparentRefusal(http.StatusConflict, fmt.Sprintf(
+				"%s: %q cannot be a parent; recreate or archive it first", ReparentNoIDLead, boundedEcho(req.Parent)))
 		}
 		if found {
 			parentID = id
@@ -229,26 +238,24 @@ func (m *Manager) resolveReparentTarget(req ReparentSessionRequest, repoID, move
 		}
 	}
 	if parentID == "" {
-		return "", &mailError{http.StatusNotFound, fmt.Sprintf(
-			"%s: %q — no session answers to it here. Sessions in this project: %s. Run `af sessions list` to see the fleet.",
-			ReparentMissLead, name, strings.Join(m.sessionTitlesForRepo(repoID), ", "))}
+		return "", reparentRefusal(http.StatusNotFound, reparentMissMessage(name, m.sessionTitlesForRepo(repoID)))
 	}
 	if parentID == movedID {
-		return "", &mailError{http.StatusConflict, fmt.Sprintf(
-			"%s: %s → %s — a session cannot be its own parent", ReparentCycleLead, movedTitle, movedTitle)}
+		return "", reparentRefusal(http.StatusConflict, fmt.Sprintf(
+			"%s: %s → %s — a session cannot be its own parent", ReparentCycleLead, movedTitle, movedTitle))
 	}
 	chain, exhausted := m.parentChainToID(repoID, parentID, movedID)
 	if chain != nil {
-		return "", &mailError{http.StatusConflict, fmt.Sprintf(
+		return "", reparentRefusal(http.StatusConflict, fmt.Sprintf(
 			"%s: %s → %s — a session cannot move under one of its own descendants",
-			ReparentCycleLead, strings.Join(chain, " → "), movedTitle)}
+			ReparentCycleLead, strings.Join(chain, " → "), movedTitle))
 	}
 	if exhausted {
 		// A walk that hit its bound or a loop proves no cycle is absent, so
 		// the move is refused rather than risk closing one.
-		return "", &mailError{http.StatusConflict, fmt.Sprintf(
+		return "", reparentRefusal(http.StatusConflict, fmt.Sprintf(
 			"%s: the sessions above %q are more than %d deep or already loop, so af cannot prove %q is not among them; move a session nearer the top instead",
-			ReparentCycleLead, name, createParentWalkLimit, movedTitle)}
+			ReparentCycleLead, boundedEcho(name), createParentWalkLimit, movedTitle))
 	}
 	return parentID, nil
 }
@@ -283,4 +290,40 @@ func storedRowExists(repoID, id string) bool {
 		}
 	}
 	return false
+}
+
+// reparentRefusalError is a reparent refusal a sandbox caller may read back
+// (reparentSessionScoped records it as a sandboxEcho): the miss with this
+// project's titles, the cycle, the target count, a row without a stable id.
+// The foreign-project refusals stay plain mailErrors and are never composed
+// for a sandbox, so a foreign target reads as a miss. It unwraps to
+// *mailError, so the status and the mail_refusal code (exit 2) are unchanged.
+type reparentRefusalError struct{ *mailError }
+
+func (e *reparentRefusalError) Unwrap() error { return e.mailError }
+
+func reparentRefusal(status int, msg string) error {
+	return &reparentRefusalError{&mailError{status, msg}}
+}
+
+// maxEchoedReparentNameBytes bounds a caller-supplied name a refusal echoes.
+const maxEchoedReparentNameBytes = 256
+
+// boundedEcho cuts s to maxEchoedReparentNameBytes on a rune boundary.
+func boundedEcho(s string) string {
+	if len(s) <= maxEchoedReparentNameBytes {
+		return s
+	}
+	cut := maxEchoedReparentNameBytes
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut] + "…"
+}
+
+// reparentMissMessage is the miss refusal: the name the caller sent,
+// bounded, and the titles of this project's sessions.
+func reparentMissMessage(name string, titles []string) string {
+	return fmt.Sprintf("%s: %q — no session answers to it here. Sessions in this project: %s. Run `af sessions list` to see the fleet.",
+		ReparentMissLead, boundedEcho(name), strings.Join(titles, ", "))
 }
