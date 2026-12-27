@@ -191,6 +191,11 @@ export class NotificationsControl implements NotifyHandle {
   private healed = false;
   private unconfirmed = false;
   private resubscribed = false;
+  /** Asked on this page: once per page open even when nothing can be stored. */
+  private asked = false;
+  /** The turn-on in flight, so two taps never run two against one subscription. */
+  private enabling: Promise<string> | null = null;
+  private lastView = "";
   private count = 0;
   private listener: (() => void) | null = null;
   /** The background work refresh or a tap started, if any; tests await it. */
@@ -257,11 +262,12 @@ export class NotificationsControl implements NotifyHandle {
    *  it was meant to; the question is asked synchronously, before any await.
    *  A tap on the Configuration row itself is left to the row. */
   onTap(target: EventTarget | null): void {
-    if (this.state !== "off" || this.permission !== "default" || this.choices.get() !== null) return;
+    if (this.asked || this.state !== "off" || this.permission !== "default" || this.choices.get() !== null) return;
     if (!this.opts.ready() || this.opts.token() === null) return;
     if ((target as Element | null)?.closest?.(".af-notify-row")) return;
     // Recorded before asking, so a page that dies with the question open never
     // asks again; a yes turns it on.
+    this.asked = true;
     this.choices.set("off");
     this.healing = this.quietly(this.device.requestPermission());
   }
@@ -270,10 +276,14 @@ export class NotificationsControl implements NotifyHandle {
    *  leaves the state to the Configuration row. */
   private async quietly(asked: Promise<NotificationPermission>): Promise<void> {
     this.resubscribed = true;
+    const run = this.enable(asked);
+    this.enabling = run;
     try {
-      await this.enable(asked);
+      await run;
     } catch {
       // Shown in Configuration, never over the user's work.
+    } finally {
+      this.enabling = null;
     }
     await this.refresh().catch(() => this.state);
   }
@@ -287,7 +297,14 @@ export class NotificationsControl implements NotifyHandle {
     this.changed();
   }
 
-  private changed(): void { this.listener?.(); }
+  /** Tells the row, only when what it shows changed. */
+  private changed(): void {
+    const v = this.view();
+    const key = `${v.state}|${v.unconfirmed}|${v.secure}|${v.choice}`;
+    if (key === this.lastView) return;
+    this.lastView = key;
+    this.listener?.();
+  }
 
   /** Subscribed under the daemon's current key, and the daemon told about it,
    *  so a lost store or a replaced key heals itself. Permission is already
@@ -322,9 +339,15 @@ export class NotificationsControl implements NotifyHandle {
   }
 
   turnOn(): Promise<string> {
+    if (this.enabling) return this.enabling;
+    // An explicit turn-on is this page's one try: a failure is shown, never
+    // retried in the background by the refresh that follows.
+    this.resubscribed = true;
     // Ask from the tap itself, before any await: iOS refuses otherwise.
     const asked = this.permission === "granted" ? Promise.resolve<NotificationPermission>("granted") : this.device.requestPermission();
-    return this.settle(this.enable(asked));
+    const run = this.settle(this.enable(asked)).finally(() => { this.enabling = null; });
+    this.enabling = run;
+    return run;
   }
 
   private async enable(asked: Promise<NotificationPermission>): Promise<string> {

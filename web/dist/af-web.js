@@ -14297,6 +14297,11 @@ var NotificationsControl = class {
   healed = false;
   unconfirmed = false;
   resubscribed = false;
+  /** Asked on this page: once per page open even when nothing can be stored. */
+  asked = false;
+  /** The turn-on in flight, so two taps never run two against one subscription. */
+  enabling = null;
+  lastView = "";
   count = 0;
   listener = null;
   /** The background work refresh or a tap started, if any; tests await it. */
@@ -14356,9 +14361,10 @@ var NotificationsControl = class {
    *  it was meant to; the question is asked synchronously, before any await.
    *  A tap on the Configuration row itself is left to the row. */
   onTap(target) {
-    if (this.state !== "off" || this.permission !== "default" || this.choices.get() !== null) return;
+    if (this.asked || this.state !== "off" || this.permission !== "default" || this.choices.get() !== null) return;
     if (!this.opts.ready() || this.opts.token() === null) return;
     if (target?.closest?.(".af-notify-row")) return;
+    this.asked = true;
     this.choices.set("off");
     this.healing = this.quietly(this.device.requestPermission());
   }
@@ -14366,9 +14372,13 @@ var NotificationsControl = class {
    *  leaves the state to the Configuration row. */
   async quietly(asked) {
     this.resubscribed = true;
+    const run = this.enable(asked);
+    this.enabling = run;
     try {
-      await this.enable(asked);
+      await run;
     } catch {
+    } finally {
+      this.enabling = null;
     }
     await this.refresh().catch(() => this.state);
   }
@@ -14380,7 +14390,12 @@ var NotificationsControl = class {
     if (next === "on") this.device.badge(this.count);
     this.changed();
   }
+  /** Tells the row, only when what it shows changed. */
   changed() {
+    const v = this.view();
+    const key = `${v.state}|${v.unconfirmed}|${v.secure}|${v.choice}`;
+    if (key === this.lastView) return;
+    this.lastView = key;
     this.listener?.();
   }
   /** Subscribed under the daemon's current key, and the daemon told about it,
@@ -14412,8 +14427,14 @@ var NotificationsControl = class {
     }
   }
   turnOn() {
+    if (this.enabling) return this.enabling;
+    this.resubscribed = true;
     const asked = this.permission === "granted" ? Promise.resolve("granted") : this.device.requestPermission();
-    return this.settle(this.enable(asked));
+    const run = this.settle(this.enable(asked)).finally(() => {
+      this.enabling = null;
+    });
+    this.enabling = run;
+    return run;
   }
   async enable(asked) {
     const permission = await asked;
