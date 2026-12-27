@@ -703,21 +703,28 @@ export class TerminalKeybar {
     const foot = document.createElement("div");
     foot.className = "af-modal-foot";
     const buttons: HTMLButtonElement[] = [cancel, send];
-    // A photo for the agent (#8902): picked inside this tap, so the picker opens.
+    // A photo for the agent (#8902), picked inside this tap so the picker
+    // opens. The input lives hidden inside the sheet: some Safari versions drop
+    // the change event of an input that is not in the page. accept names the
+    // four types af takes, which is what makes an iPhone hand over a JPEG
+    // rather than a HEIC photo; the refusal notice covers anything else.
     const images = this.images;
+    const input = document.createElement("input");
     if (images && copy === PASTE_SHEET) {
+      input.type = "file";
+      input.accept = "image/png,image/jpeg,image/gif,image/webp";
+      input.multiple = true;
+      input.hidden = true;
+      input.addEventListener("change", () => {
+        const files = [...input.files ?? []];
+        this.closePasteSheet(false);
+        images(files);
+      });
       const pick = document.createElement("button");
       pick.type = "button";
       pick.className = "af-ghost";
       pick.textContent = "Choose photo";
-      pick.addEventListener("click", () => {
-        const input = document.createElement("input");
-        input.type = "file";
-        input.accept = "image/*";
-        input.multiple = true;
-        input.addEventListener("change", () => { this.closePasteSheet(false); images([...input.files ?? []]); });
-        input.click();
-      });
+      pick.addEventListener("click", () => input.click());
       buttons.unshift(pick);
     }
     if (copy.retry) {
@@ -729,6 +736,7 @@ export class TerminalKeybar {
       buttons.unshift(retry);
     }
     foot.append(...buttons);
+    if (input.type === "file") foot.append(input);
     const card = document.createElement("div");
     card.className = "af-modal-card";
     card.setAttribute("role", "dialog");

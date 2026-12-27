@@ -828,6 +828,21 @@ test("on a session terminal, a clipboard with no text tries its images before th
   assert.equal(asked, 0, "text on the clipboard is pasted as before");
 });
 
+test("an image path still arrives after the picker or the sheet closed and the terminal lost focus (#8902)", () => {
+  // The upload answers after the photo picker or the sheet has closed, and a
+  // drop or the picker can leave the terminal without focus: the path must
+  // still reach term.paste as one bracketed paste — only a disposed terminal
+  // drops it.
+  const { keybar, writes, pastes } = pastingKeybar();
+  keybar.setFocused(false);
+  keybar.sendPaste("'/home/My AF/af-images/sid/image-1.png'");
+  assert.deepEqual(pastes, ["'/home/My AF/af-images/sid/image-1.png'"]);
+  assert.deepEqual(writes, ["\x1b[200~'/home/My AF/af-images/sid/image-1.png'\x1b[201~"]);
+  (keybar as unknown as { disposed: boolean }).disposed = true;
+  keybar.sendPaste("/p/image-2.png");
+  assert.equal(pastes.length, 1, "a disposed terminal takes no paste");
+});
+
 test("the paste sheet's send path delivers its text through term.paste", () => {
   const { keybar, writes, pastes } = pastingKeybar();
   // The sheet's Send button calls sendPaste with the textarea's value — the

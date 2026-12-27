@@ -11750,22 +11750,22 @@ var TerminalKeybar = class {
     foot.className = "af-modal-foot";
     const buttons = [cancel, send];
     const images = this.images;
+    const input = document.createElement("input");
     if (images && copy === PASTE_SHEET) {
+      input.type = "file";
+      input.accept = "image/png,image/jpeg,image/gif,image/webp";
+      input.multiple = true;
+      input.hidden = true;
+      input.addEventListener("change", () => {
+        const files = [...input.files ?? []];
+        this.closePasteSheet(false);
+        images(files);
+      });
       const pick = document.createElement("button");
       pick.type = "button";
       pick.className = "af-ghost";
       pick.textContent = "Choose photo";
-      pick.addEventListener("click", () => {
-        const input = document.createElement("input");
-        input.type = "file";
-        input.accept = "image/*";
-        input.multiple = true;
-        input.addEventListener("change", () => {
-          this.closePasteSheet(false);
-          images([...input.files ?? []]);
-        });
-        input.click();
-      });
+      pick.addEventListener("click", () => input.click());
       buttons.unshift(pick);
     }
     if (copy.retry) {
@@ -11780,6 +11780,7 @@ var TerminalKeybar = class {
       buttons.unshift(retry);
     }
     foot.append(...buttons);
+    if (input.type === "file") foot.append(input);
     const card = document.createElement("div");
     card.className = "af-modal-card";
     card.setAttribute("role", "dialog");
