@@ -651,18 +651,31 @@ func (m *Manager) undoCommittedArchive(repoID string, instance *session.Instance
 // Archived. A restored kill tombstone has no in-flight op-lock state and may
 // still be started, so UserKilled must be checked explicitly under this newly
 // acquired lock rather than left to the instance-level started guard.
-func (m *Manager) archiveExclusiveTabLock(key string, instance *session.Instance) (*sync.Mutex, error) {
+func (m *Manager) archiveExclusiveTabLock(key string, instance *session.Instance) (*sync.Mutex, *session.Instance, error) {
 	opLock := m.opLockFor(key)
 	opLock.Lock()
+	// A backend move that held the lock may have replaced the instance the
+	// caller read (#8910). The caller's kind check and remote wake ran on that
+	// instance, so a replaced one is refused rather than spawned on.
+	repoID, _ := splitDaemonInstanceKey(key)
+	cur, err := m.trackedUnderOpLock(repoID, instance)
+	if err != nil {
+		opLock.Unlock()
+		return nil, nil, err
+	}
+	if cur != instance {
+		opLock.Unlock()
+		return nil, nil, fmt.Errorf("session %q moved while this tab waited; retry", instance.Title)
+	}
 	if instance.UserKilled() {
 		opLock.Unlock()
-		return nil, fmt.Errorf("cannot create a tab on killed session %q", instance.Title)
+		return nil, nil, fmt.Errorf("cannot create a tab on killed session %q", instance.Title)
 	}
 	if err := instance.TabSpawnBlocked(); err != nil {
 		opLock.Unlock()
-		return nil, err
+		return nil, nil, err
 	}
-	return opLock, nil
+	return opLock, instance, nil
 }
 
 // persistInstanceErr writes one instance's authoritative data through the
