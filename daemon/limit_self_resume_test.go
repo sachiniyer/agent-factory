@@ -210,3 +210,63 @@ func TestSelfResumeLooksStartAgainForANewWall(t *testing.T) {
 		t.Fatalf("a new wall gets its own looks; af sent at once: %v", prompts)
 	}
 }
+
+// dueCodexSelfResume is dueSelfResume for a codex session.
+func dueCodexSelfResume(t *testing.T) (*Manager, *session.Instance, *limitResumeBackend) {
+	t.Helper()
+	manager, inst, backend, _ := dueSelfResume(t)
+	shimDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(shimDir, tmux.ProgramCodex), []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", shimDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	inst.Program = tmux.ProgramCodex
+	inst.SetTmuxSession(tmux.NewTmuxSession(inst.Title, tmux.ProgramCodex))
+	if got := inst.ResolvedAgent(); got != tmux.ProgramCodex {
+		t.Fatalf("fixture agent = %q, want codex", got)
+	}
+	return manager, inst, backend
+}
+
+// #8887: a codex row parked on a wall codex has since answered — the screen
+// shows a submitted prompt and a finished turn below the banner — settles at
+// due without the resume prompt being typed into the finished session. This
+// is what a row parked wrongly by an older af does after the upgrade.
+func TestCodexWallBehindLaterTurnSettlesWithoutSend(t *testing.T) {
+	manager, inst, backend := dueCodexSelfResume(t)
+	screen := "■ You’ve hit your usage limit. Visit https://chatgpt.com/settings/usage to purchase more credits or try again at Dec\n" +
+		"21st, 2026 2:56 PM.\n\n" +
+		"› Continue the same task.\n\n" +
+		"▸ Worked for 1m 38s • 02:32\n\n" +
+		"• Everything is complete. The report was sent.\n\n" +
+		"──────────────────────────────────────────────────\n" +
+		"» Ask Codex to do anything\n" +
+		"──────────────────────────────────────────────────\n"
+	withLimitResumeScreen(t, true, screen)
+	manager.ResumeLimitedSessions()
+	if _, _, prompts := backend.snapshot(); len(prompts) != 0 {
+		t.Fatalf("af typed the resume prompt into a finished codex session: %v", prompts)
+	}
+	if inst.LimitReached() {
+		t.Fatal("the park must settle")
+	}
+}
+
+// A codex wall still standing at due — the banner is the newest thing on
+// screen — is resumed as before, and so is a codex screen that shows no
+// banner at all: only positive evidence settles a codex park.
+func TestCodexWallStandingOrUnreadIsResumed(t *testing.T) {
+	for name, screen := range map[string]string{
+		"standing":  "■ You've hit your usage limit. Please try again at 6:34 AM.\n\n» Ask Codex to do anything\n",
+		"no banner": "",
+	} {
+		t.Run(name, func(t *testing.T) {
+			manager, _, backend := dueCodexSelfResume(t)
+			withLimitResumeScreen(t, true, screen)
+			manager.ResumeLimitedSessions()
+			if _, _, prompts := backend.snapshot(); len(prompts) != 1 {
+				t.Fatalf("a codex wall without a later turn is resumed as before: prompts=%v", prompts)
+			}
+		})
+	}
+}

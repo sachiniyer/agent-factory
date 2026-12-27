@@ -402,7 +402,7 @@ func (m *Manager) resumeLimitedSession(
 		st.nextAttempt = now.Add(limitResumeGrace)
 		m.mu.Unlock()
 		if outcome == resumeSelfResumed {
-			m.info().Printf("limit-blocked session %q resumed by itself; af sent nothing", inst.Title)
+			m.info().Printf("limit-blocked session %q is no longer at its wall (working, or past it on screen); af sent nothing", inst.Title)
 			settleAnswered()
 		}
 		return

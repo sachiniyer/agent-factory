@@ -26,6 +26,12 @@ import (
 //     by af as it always was.
 //   - Anything else — another agent, a dead process, a screen that cannot be
 //     read, a plain banner — sends as before.
+//
+// A codex session gets the first rule only, and only on positive evidence:
+// working, or a wall codex itself shows behind a later submitted prompt
+// (task.LimitSighting.Superseded, #8887). A row parked on such a screen by an
+// older af — the wall of a prompt codex has since answered — then settles
+// without the resume prompt being typed into a session that has finished.
 
 // selfResumeLooks bounds how often af waits on a clause that is still there.
 const selfResumeLooks = 3
@@ -65,19 +71,19 @@ var limitResumeAgentAlive = func(inst *session.Instance) bool {
 // changes, and after any look that does not wait (the park then ends).
 func (m *Manager) selfResumeCheck(repoID string, inst *session.Instance, now time.Time) selfResumeVerdict {
 	agent := inst.ResolvedAgent()
-	if agent != tmux.ProgramClaude || !limitResumeAgentAlive(inst) {
+	if agent != tmux.ProgramClaude && agent != tmux.ProgramCodex {
 		return selfResumeSend
 	}
 	screen, err := limitResumeScreen(inst)
-	if err != nil {
+	if err != nil || !limitResumeAgentAlive(inst) {
 		return selfResumeSend
 	}
 	verdict := selfResumeSend
 	s := m.limitDetector.Load().Sight(screen, agent, now)
 	switch {
-	case task.IsWorkingContent(screen, agent) || !s.Hit:
+	case task.IsWorkingContent(screen, agent) || s.Superseded || (!s.Hit && agent == tmux.ProgramClaude):
 		verdict = selfResumeSettle
-	case claudeSelfResume.MatchString(screen[len(s.BannerPrefix):]):
+	case agent == tmux.ProgramClaude && claudeSelfResume.MatchString(screen[len(s.BannerPrefix):]):
 		verdict = selfResumeWait
 	}
 	resetAt, _ := inst.LimitResetAt()
