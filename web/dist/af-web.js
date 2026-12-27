@@ -11662,7 +11662,7 @@ var TerminalKeybar = class {
       }
     } catch {
     }
-    if (!this.disposed && this.focused) this.images ? this.images() : this.openPasteSheet(gesture);
+    if (!this.disposed && this.focused) this.images ? this.images(void 0, () => this.openPasteSheet(gesture)) : this.openPasteSheet(gesture);
   }
   /**
    * Sends text through xterm's paste path: term.paste wraps the block in
@@ -12489,6 +12489,15 @@ function terminalFontSize(phone) {
   return terminalFontSizeFor(phone);
 }
 var loadImagePaste = chunkLoader(() => importLazyChunk("./lazy/image-paste.js"));
+function takeImages(host, signal, images) {
+  const take = (e) => {
+    const d = e.clipboardData ?? e.dataTransfer;
+    if (!d?.types.includes("Files") || e.type == "paste" && d.getData("text")) return;
+    e.preventDefault();
+    if (e.type != "dragover") images([...d.files]);
+  };
+  for (const t of ["paste", "dragover", "drop"]) host.addEventListener(t, take, { capture: true, signal });
+}
 var AttachTerminal = class {
   constructor(container, token2, endpoint, cb) {
     this.container = container;
@@ -12544,19 +12553,13 @@ var AttachTerminal = class {
     );
     const sessionId = endpoint.imageSession;
     if (sessionId) {
-      const target = { sessionId, token: token2, paste: (t) => this.keybar.sendPaste(t), notice: flashNotice, live: () => !this.stopped, sheet: () => this.keybar.openPasteSheet() };
-      const images = this.keybar.images = (files) => loadImagePaste(
-        (m) => void (files ? m.pasteImages(files, target) : m.pasteClipboardImages(target)),
+      const target = { sessionId, token: token2, paste: (t) => this.keybar.sendPaste(t), notice: flashNotice, live: () => !this.stopped };
+      const images = this.keybar.images = (files, sheet) => loadImagePaste(
+        (m) => void (files ? m.pasteImages(files, target) : m.pasteClipboardImages(target, sheet)),
         target.live,
-        () => flashNotice("Image paste did not load")
+        sheet ?? (() => flashNotice("Image paste did not load"))
       );
-      const take = (e) => {
-        const d = e.clipboardData ?? e.dataTransfer;
-        if (!d?.types.includes("Files") || e.type == "paste" && d.getData("text")) return;
-        e.preventDefault();
-        if (e.type != "dragover") images([...d.files]);
-      };
-      for (const t of ["paste", "dragover", "drop"]) container.addEventListener(t, take, true);
+      takeImages(container, this.imageListeners.signal, images);
     }
     this.unsubscribeFontSizes = subscribeTerminalFontSizes(() => this.applyDeviceFontSize());
     this.mouseCaptureHint = document.createElement("div");
@@ -12685,6 +12688,8 @@ var AttachTerminal = class {
     sheet: (copy) => this.keybar.openDictationSheet(copy)
   };
   enc = new TextEncoder();
+  /** Aborted on dispose: removes the image paste/drop listeners (#8902). */
+  imageListeners = new AbortController();
   // Type-ahead: what was typed while the socket was down, replayed on open
   // (#2811). Held here rather than dropped in send().
   pendingInput = new PendingInput();
@@ -13092,6 +13097,7 @@ var AttachTerminal = class {
    *  disconnects the observer, and disposes xterm (freeing its DOM/renderer). */
   dispose() {
     this.stopped = true;
+    this.imageListeners.abort();
     voiceInput().release(this.voiceTarget);
     this.keybar.dispose();
     this.releaseMidLine();

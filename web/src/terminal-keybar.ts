@@ -359,7 +359,7 @@ export class TerminalKeybar {
   private focused = false;
   /** Set by a session terminal (#8902): sends images, or with none reads the
    *  clipboard's images and falls back to the Paste sheet. */
-  images?: (files?: File[]) => void;
+  images?: (files?: File[], sheet?: () => void) => void;
   private physicalInput = false;
   private readonly onKeyDown = (event: KeyboardEvent): void => {
     this.physicalInput = event.key.length === 1 && !event.isComposing && event.keyCode !== 229;
@@ -609,7 +609,7 @@ export class TerminalKeybar {
         return;
       }
     } catch { /* readText also rejects on denied permission. */ }
-    if (!this.disposed && this.focused) this.images ? this.images() : this.openPasteSheet(gesture);
+    if (!this.disposed && this.focused) this.images ? this.images(undefined, () => this.openPasteSheet(gesture)) : this.openPasteSheet(gesture);
   }
   /**
    * Sends text through xterm's paste path: term.paste wraps the block in
@@ -658,7 +658,7 @@ export class TerminalKeybar {
    * trailing click would otherwise hit-test the fresh backdrop and dismiss it
    * inside the same gesture (#5428).
    */
-  openPasteSheet(gesture?: { pointerId: number; pointerType: string }, copy: SheetCopy = PASTE_SHEET): void {
+  private openPasteSheet(gesture?: { pointerId: number; pointerType: string }, copy: SheetCopy = PASTE_SHEET): void {
     if (this.pasteSheet) {
       this.pasteSheetArea?.focus();
       return;

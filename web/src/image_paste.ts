@@ -15,10 +15,8 @@ export interface ImageTarget {
   /** The terminal's paste path (keybar sendPaste): one bracketed paste per call. */
   paste(text: string): void;
   notice(message: string): void;
-  /** Still the same live terminal: a path for a closed pane is dropped. */
+  /** Still the same live terminal: nothing is uploaded or pasted for a closed pane. */
   live(): boolean;
-  /** The Paste key's text sheet, opened when the clipboard held no image either. */
-  sheet(): void;
 }
 
 /** Mirrors session.MaxPastedImageBytes; the daemon checks again. */
@@ -88,6 +86,7 @@ export async function upload(file: Blob, target: ImageTarget, post: typeof fetch
  */
 export async function pasteImages(files: File[], target: ImageTarget, post: typeof fetch = fetch): Promise<void> {
   for (const file of files) {
+    if (!target.live()) return;
     const why = refusal(file);
     if (why) { target.notice(why); continue; }
     try {
@@ -106,8 +105,8 @@ export async function pasteImages(files: File[], target: ImageTarget, post: type
  * items where the browser allows it and pastes them; with none to read it
  * opens the Paste sheet, where the user can paste text or choose a photo.
  */
-export async function pasteClipboardImages(target: ImageTarget, clipboard: Clipboard | undefined = navigator.clipboard): Promise<void> {
-  if (!(await readClipboardImages(target, clipboard)) && target.live()) target.sheet();
+export async function pasteClipboardImages(target: ImageTarget, sheet: (() => void) | undefined, clipboard: Clipboard | undefined = navigator.clipboard): Promise<void> {
+  if (!(await readClipboardImages(target, clipboard)) && target.live()) sheet?.();
 }
 
 async function readClipboardImages(target: ImageTarget, clipboard: Clipboard | undefined): Promise<boolean> {

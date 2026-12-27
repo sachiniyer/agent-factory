@@ -813,10 +813,13 @@ test("on a session terminal, a clipboard with no text tries its images before th
     Object.defineProperty(navigator, "clipboard", { configurable: true, value: clipboard });
     const { keybar, pastes, sheetOpens } = pastingKeybar();
     const asked: (File[] | undefined)[] = [];
-    keybar.images = (files) => { asked.push(files); };
+    let fallback: (() => void) | undefined;
+    keybar.images = (files, sheet) => { asked.push(files); fallback = sheet; };
     await keybar.requestPaste();
     assert.deepEqual(asked, [undefined], "the image half reads the clipboard itself, and opens the sheet if it finds none");
     assert.equal(sheetOpens.length, 0);
+    fallback?.();
+    assert.equal(sheetOpens.length, 1, "its fallback opens the keybar's own sheet");
     assert.deepEqual(pastes, []);
   }
   Object.defineProperty(navigator, "clipboard", { configurable: true, value: { readText: () => Promise.resolve("ls") } });
@@ -826,6 +829,20 @@ test("on a session terminal, a clipboard with no text tries its images before th
   await keybar.requestPaste();
   assert.deepEqual(pastes, ["ls"]);
   assert.equal(asked, 0, "text on the clipboard is pasted as before");
+});
+
+test("the image fallback opens the sheet with the Paste tap's own gesture (#5428, Codex on #8908)", async t => {
+  t.after(() => { delete (navigator as { clipboard?: unknown }).clipboard; });
+  Object.defineProperty(navigator, "clipboard", { configurable: true, value: { readText: () => Promise.resolve("") } });
+  const { keybar } = pastingKeybar();
+  const gestures: unknown[] = [];
+  (keybar as unknown as { openPasteSheet: (g?: unknown) => void }).openPasteSheet = (g) => { gestures.push(g); };
+  let fallback: (() => void) | undefined;
+  keybar.images = (_files, sheet) => { fallback = sheet; };
+  const tap = { pointerId: 7, pointerType: "touch" };
+  await keybar.requestPaste(tap);
+  fallback?.();
+  assert.deepEqual(gestures, [tap], "the sheet must know the tap that opened it, or that tap's click dismisses it");
 });
 
 test("an image path still arrives after the picker or the sheet closed and the terminal lost focus (#8902)", () => {

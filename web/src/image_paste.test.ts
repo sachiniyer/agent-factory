@@ -51,10 +51,10 @@ function target(over: Partial<ImageTarget> = {}) {
   let sheets = 0;
   const t: ImageTarget = {
     sessionId: "sid 1", token: "tok",
-    paste: (text) => pastes.push(text), notice: (m) => notices.push(m), live: () => true, sheet: () => { sheets += 1; },
+    paste: (text) => pastes.push(text), notice: (m) => notices.push(m), live: () => true,
     ...over,
   };
-  return { t, pastes, notices, sheets: () => sheets };
+  return { t, pastes, notices, sheet: () => { sheets += 1; }, sheets: () => sheets };
 }
 
 const png = (name: string) => new File([new Uint8Array([0x89, 0x50, 0x4e, 0x47])], name, { type: "image/png" });
@@ -107,14 +107,27 @@ test("a terminal closed during the upload gets no paste", async () => {
 
 test("the Paste key's image half reads clipboard images, else opens the sheet", async () => {
   const none = target();
-  await pasteClipboardImages(none.t, undefined);
+  await pasteClipboardImages(none.t, none.sheet, undefined);
   assert.equal(none.sheets(), 1, "no clipboard.read: the sheet");
 
   const denied = target();
-  await pasteClipboardImages(denied.t, { read: () => Promise.reject(new Error("denied")) } as unknown as Clipboard);
+  await pasteClipboardImages(denied.t, denied.sheet, { read: () => Promise.reject(new Error("denied")) } as unknown as Clipboard);
   assert.equal(denied.sheets(), 1, "a denied read: the sheet");
 
   const textOnly = target();
-  await pasteClipboardImages(textOnly.t, { read: async () => [{ types: ["text/plain"], getType: async () => new Blob(["x"]) }] } as unknown as Clipboard);
+  await pasteClipboardImages(textOnly.t, textOnly.sheet, { read: async () => [{ types: ["text/plain"], getType: async () => new Blob(["x"]) }] } as unknown as Clipboard);
   assert.equal(textOnly.sheets(), 1, "no image item: the sheet");
+});
+
+test("nothing is uploaded for a terminal that is already closed (Codex on #8908)", async () => {
+  let calls = 0;
+  const post = (async () => { calls += 1; return new Response("{}", { status: 200 }); }) as typeof fetch;
+  const { t, pastes } = target({ live: () => false });
+  await pasteImages([png("a.png"), png("b.png")], t, post);
+  assert.equal(calls, 0, "a disposed pane's handler must not upload a copy");
+  assert.deepEqual(pastes, []);
+
+  const closed = target({ live: () => false });
+  await pasteClipboardImages(closed.t, closed.sheet, undefined);
+  assert.equal(closed.sheets(), 0, "and opens no sheet for it");
 });

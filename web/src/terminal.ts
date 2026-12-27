@@ -288,6 +288,19 @@ interface PendingViewportAnchor {
  *  dropped or picked. */
 const loadImagePaste = chunkLoader(() => importLazyChunk<typeof import("./image_paste.js")>("./lazy/image-paste.js"));
 
+/** Takes an image pasted with no text beside it (text wins) or dropped on
+ *  `host`, until `signal` aborts (#8902). Only a Files transfer is taken, so a
+ *  tab drag (its own MIME type) never collides with the split's drop zones. */
+export function takeImages(host: EventTarget, signal: AbortSignal, images: (files: File[]) => void): void {
+  const take = (e: Event): void => {
+    const d = (e as ClipboardEvent).clipboardData ?? (e as DragEvent).dataTransfer;
+    if (!d?.types.includes("Files") || (e.type == "paste" && d.getData("text"))) return;
+    e.preventDefault();
+    if (e.type != "dragover") images([...d.files]);
+  };
+  for (const t of ["paste", "dragover", "drop"]) host.addEventListener(t, take, { capture: true, signal });
+}
+
 /**
  * One live attach terminal bound to a container element. Construct it with the
  * bearer token and a StreamEndpoint (which daemon PTY to render), and it owns
@@ -327,6 +340,8 @@ export class AttachTerminal {
     sheet: (copy) => this.keybar.openDictationSheet(copy),
   };
   private readonly enc = new TextEncoder();
+  /** Aborted on dispose: removes the image paste/drop listeners (#8902). */
+  private readonly imageListeners = new AbortController();
   // Type-ahead: what was typed while the socket was down, replayed on open
   // (#2811). Held here rather than dropped in send().
   private readonly pendingInput = new PendingInput();
@@ -879,18 +894,16 @@ export class AttachTerminal {
     // on the phone (#8902) goes to the daemon, which saves it where the agent
     // runs; its path comes back through the Paste key's path. Only a Files drag
     // is taken, so a tab drag (its own MIME type) never collides.
+    // The listeners go with this terminal (dispose aborts them): a pane that
+    // switches tabs builds a new terminal on the same container.
     const sessionId = endpoint.imageSession;
     if (sessionId) {
-      const target = { sessionId, token, paste: (t: string) => this.keybar.sendPaste(t), notice: flashNotice, live: () => !this.stopped, sheet: () => this.keybar.openPasteSheet() };
-      const images = this.keybar.images = (files?: File[]) => loadImagePaste(
-        (m) => void (files ? m.pasteImages(files, target) : m.pasteClipboardImages(target)), target.live, () => flashNotice("Image paste did not load"));
-      const take = (e: Event): void => {
-        const d = (e as ClipboardEvent).clipboardData ?? (e as DragEvent).dataTransfer;
-        if (!d?.types.includes("Files") || (e.type == "paste" && d.getData("text"))) return;
-        e.preventDefault();
-        if (e.type != "dragover") images([...d.files]);
-      };
-      for (const t of ["paste", "dragover", "drop"]) container.addEventListener(t, take, true);
+      const target = { sessionId, token, paste: (t: string) => this.keybar.sendPaste(t), notice: flashNotice, live: () => !this.stopped };
+      // Without files it is the Paste key's fallback: `sheet` opens the keybar's
+      // sheet with the tap's own gesture (#5428), also if the chunk cannot load.
+      const images = this.keybar.images = (files?: File[], sheet?: () => void) => loadImagePaste(
+        (m) => void (files ? m.pasteImages(files, target) : m.pasteClipboardImages(target, sheet)), target.live, sheet ?? (() => flashNotice("Image paste did not load")));
+      takeImages(container, this.imageListeners.signal, images);
     }
     // A stepped or re-read font size refits through the same path a breakpoint
     // crossing takes: new metrics → fit → OpResize, so the PTY's grid follows.
@@ -1057,6 +1070,7 @@ export class AttachTerminal {
    *  disconnects the observer, and disposes xterm (freeing its DOM/renderer). */
   dispose(): void {
     this.stopped = true;
+    this.imageListeners.abort();
     voiceInput().release(this.voiceTarget);
     this.keybar.dispose();
     // Hand the lease back before this pane stops existing (#3024).

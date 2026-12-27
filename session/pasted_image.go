@@ -84,7 +84,8 @@ func PastedImageExt(data []byte) (string, error) {
 // answering the file's absolute path. It is the sandbox-side writer, where dir
 // lies in the sandbox's own session dir (or a temp dir this process made):
 // dir is created 0700 when missing, and the file 0600, exclusively, so an
-// existing path is never overwritten. It never re-modes an existing folder.
+// existing path is never overwritten. It never re-modes an existing folder,
+// and refuses a dir that is a link.
 func SavePastedImage(dir string, data []byte) (string, error) {
 	ext, err := PastedImageExt(data)
 	if err != nil {
@@ -92,6 +93,15 @@ func SavePastedImage(dir string, data []byte) (string, error) {
 	}
 	if err := config.MkdirAllUnderAFHome(dir, 0o700); err != nil {
 		return "", fmt.Errorf("could not create the image folder: %w", err)
+	}
+	// The folder itself must be real, as for a local session: a link into the
+	// worktree would put images among committable files, and one outside the
+	// session dir would outlive the session's removal. (Its parents may be
+	// links — a symlinked home is fine.)
+	if info, err := os.Lstat(dir); err != nil {
+		return "", fmt.Errorf("could not open the image folder: %w", err)
+	} else if !info.IsDir() {
+		return "", linkedImageFolder(dir)
 	}
 	abs, err := filepath.Abs(dir)
 	if err != nil {
