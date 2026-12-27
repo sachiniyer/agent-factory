@@ -613,6 +613,11 @@ button:disabled,
   max-width: none;
   margin: 0 var(--af-space-2) var(--af-space-2);
 }
+.af-app .af-rail-project-slot .af-project-menu {
+  max-height: 50dvh;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
 @media (max-width: 768px), (pointer: coarse) and (max-height: 500px) and (max-width: 960px) {
   .af-rail-head > .af-rail-title {
     display: none;

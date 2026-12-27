@@ -775,6 +775,15 @@ button:disabled,
   margin: 0 var(--af-space-2) var(--af-space-2);
 }
 
+/* Bounded in the drawer, and scrolled, so a long project list never pushes
+ * the sessions out of it. Three classes: it must beat the session-first rule
+ * that unbounds the same menu where the More menu shows it. */
+.af-app .af-rail-project-slot .af-project-menu {
+  max-height: 50dvh;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
 @media (max-width: 768px), (pointer: coarse) and (max-height: 500px) and (max-width: 960px) {
   .af-rail-head > .af-rail-title { display: none; }
   .af-rail-head > .af-rail-project { display: inline-flex; }

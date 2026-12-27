@@ -6854,6 +6854,28 @@ test("#8900 phone: the drawer's project name opens the project list in place and
     await heading.click();
     await expect(heading).toHaveAttribute("aria-expanded", "true");
     await expect(p.locator(".af-rail-project-slot .af-project-menu")).toBeVisible();
+
+    // A long project list (many projects) scrolls inside the drawer instead of
+    // pushing the sessions out, down to 320x568. Extra rows are cloned into
+    // the open list: what is checked is its box, not the rows.
+    await p.setViewportSize({ width: 320, height: 568 });
+    const box = await p.evaluate(() => {
+      const menu = document.querySelector<HTMLElement>(".af-rail-project-slot .af-project-menu")!;
+      const item = menu.querySelector(".af-project-item")!;
+      for (let i = 0; i < 40; i++) {
+        const clone = item.cloneNode(true) as HTMLElement;
+        clone.dataset.clone = "1";
+        menu.insertBefore(clone, item);
+      }
+      const list = document.querySelector(".af-rail-list")!.getBoundingClientRect();
+      return { client: menu.clientHeight, scroll: menu.scrollHeight, overflow: getComputedStyle(menu).overflowY, listTop: list.top, viewport: innerHeight };
+    });
+    expect(box.scroll, "the cloned list is long").toBeGreaterThan(box.client);
+    expect(box.overflow).toBe("auto");
+    expect(box.client, "bounded to half the screen").toBeLessThanOrEqual(box.viewport / 2 + 1);
+    expect(box.listTop, "the sessions stay on screen below it").toBeLessThan(box.viewport);
+    await p.setViewportSize({ width: 375, height: 667 });
+    await p.evaluate(() => document.querySelectorAll("[data-clone]").forEach((el) => el.remove()));
     await projectItem(p, "mock-repo-3").click();
 
     await expect(p.locator(".af-app"), "the drawer stays open on the new project").toHaveClass(/af-nav-open/);
