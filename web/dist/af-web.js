@@ -6176,7 +6176,6 @@ var TERMINAL_ANSI = {
 };
 
 // src/theme.ts
-var THEME_CHOICES = ["light", "dark", "system"];
 var STORAGE_KEY = "af-theme";
 function connectionAttemptMayCommit(request, installedToken, candidate) {
   return request.isCurrent() && installedToken === candidate;
@@ -9132,249 +9131,16 @@ function defaultsDisclosure() {
 function emptyAccountsState() {
   return { entries: [], agents: [], error: "", status: null, loaded: false };
 }
-var ACCOUNT_INPUT_ATTR = "data-account-input";
-var ACCOUNTS_NOTE = "Sign in with the agent\u2019s login flow. Follow the URL in the pane.";
-function renderAccountsSection(state, actions2, registration = { open: false, agent: "" }) {
-  const section = h("section", { class: "af-accounts" });
-  section.setAttribute("aria-label", "Accounts");
-  if (state.loaded === false && !state.error) {
-    section.append(h("p", {}, "Connecting\u2026"));
-    return section;
-  }
-  const head = h(
-    "div",
-    { class: "af-accounts-head" },
-    h("span", { class: "af-accounts-title" }, "Accounts"),
-    h("span", { class: "af-view-count" }, String(state.entries.length))
-  );
-  section.append(head, h("p", { class: "af-accounts-note" }, ACCOUNTS_NOTE));
-  if (state.error !== "") {
-    section.append(
-      h("p", { class: "af-accounts-error", role: "alert" }, `Accounts could not be read: ${state.error}`)
-    );
-    return section;
-  }
-  if (state.agents.length === 0) {
-    section.append(
-      h(
-        "p",
-        { class: "af-accounts-empty" },
-        "No agents support accounts."
-      )
-    );
-    return section;
-  }
-  const list = h("div", { class: "af-accounts-list" });
-  for (const agent of state.agents) {
-    const mine = state.entries.filter((e) => e.agent === agent);
-    if (mine.length) list.append(h("div", { class: "af-accounts-agent" }, agent));
-    for (const entry of mine) {
-      list.append(renderAccountRow(entry, state.status, actions2));
-    }
-  }
-  const add = h("details", { class: "af-account-disclosure" });
-  add.open = registration.open;
-  add.addEventListener("toggle", () => {
-    registration.open = add.open;
-  });
-  const agentSelect = h("select", { class: "af-input" });
-  agentSelect.setAttribute("aria-label", "Account agent");
-  for (const agent of state.agents) agentSelect.append(h("option", { value: agent }, agent));
-  agentSelect.value = state.agents.includes(registration.agent) ? registration.agent : state.agents[0];
-  registration.agent = agentSelect.value;
-  const forms = state.agents.map((agent) => renderRegisterRow(agent, state.status, actions2));
-  const sync = () => {
-    registration.agent = agentSelect.value;
-    forms.forEach((form, i) => {
-      form.hidden = state.agents[i] !== registration.agent;
-    });
-  };
-  agentSelect.addEventListener("change", sync);
-  sync();
-  add.append(h("summary", {}, "Add account"), h("label", { class: "af-modal-field" }, "Agent", agentSelect), ...forms);
-  section.append(list, add);
-  if (state.entries.length === 0 && !registration.open) {
-    add.hidden = true;
-    const empty = recoveryScreen({ condition: "No accounts", action: "Add account", run: () => {
-      empty.remove();
-      add.hidden = false;
-      add.open = true;
-      registration.open = true;
-      add.querySelector(".af-accounts-register:not([hidden]) input")?.focus();
-    } });
-    section.prepend(empty);
-  }
-  return section;
-}
-function renderAccountRow(entry, status, actions2) {
-  const row = h("div", { class: "af-accounts-row" });
-  row.setAttribute("data-account", `${entry.agent}/${entry.name}`);
-  const stateLabel = entry.logged_in ? "Logged in" : "Not logged in";
-  row.append(
-    h(
-      "div",
-      { class: "af-accounts-label" },
-      h("span", { class: "af-accounts-name" }, entry.name),
-      // A claim about a FILE, not about a working identity: af answers it by stat
-      // and never opens the credential, so a revoked or expired one still reads as
-      // present. The copy says "logged in", never "valid".
-      h("span", { class: entry.logged_in ? "af-accounts-state-on" : "af-accounts-state-off" }, stateLabel),
-      h("span", { class: "af-accounts-dir" }, entry.dir)
-    )
-  );
-  const button = h(
-    "button",
-    { type: "button", class: "af-ghost af-accounts-login" },
-    entry.logged_in ? "Log in again" : "Log in"
-  );
-  button.addEventListener("click", () => actions2.login(entry.agent, entry.name));
-  row.append(button);
-  if (entry.registration_only) {
-    row.append(
-      h(
-        "div",
-        { class: "af-accounts-notice" },
-        `${entry.agent} accounts support login only; sessions cannot use them yet.`
-      )
-    );
-  }
-  appendStatus(row, status, entry.agent, entry.name);
-  return row;
-}
-function renderRegisterRow(agent, status, actions2) {
-  const row = h("div", { class: "af-accounts-row af-accounts-register" });
-  const input = h("input", {
-    type: "text",
-    class: "af-input af-accounts-input",
-    placeholder: `new ${agent} account name`
-  });
-  input.setAttribute("aria-label", `New ${agent} account name`);
-  input.setAttribute(ACCOUNT_INPUT_ATTR, agent);
-  const submit = () => {
-    const name = input.value.trim();
-    if (name === "") {
-      return;
-    }
-    actions2.register(agent, name);
-  };
-  input.addEventListener("keydown", (e) => {
-    if (e.key === "Enter") {
-      e.preventDefault();
-      submit();
-    }
-  });
-  const button = h("button", { type: "button", class: "af-ghost af-accounts-add" }, "Register");
-  button.addEventListener("click", submit);
-  row.append(h("div", { class: "af-accounts-label" }, field("Name", input)), button);
-  appendStatus(row, status, agent, "");
-  return row;
-}
-function appendStatus(row, status, agent, name) {
-  if (status === null || status.agent !== agent || status.name !== name) {
-    return;
-  }
-  if (status.error) {
-    row.append(h("div", { class: "af-accounts-error", role: "alert" }, status.message));
-    return;
-  }
-  row.append(h("div", { class: "af-accounts-echo" }, status.message));
-}
 
 // src/quota.ts
 function emptyQuotaState() {
   return { agents: [], warnings: [], accounts: [], mover: "", loaded: false, error: "" };
-}
-var QUOTA_NOTE = "Quota is what the provider reports \u2014 today \u201Cnot reported\u201D everywhere, af declining to guess a ceiling. Observed is what af\u2019s own sessions show. af quota prints the same report.";
-var QUOTA_ACCOUNTS_NOTE = "ACCOUNTS is what af recorded in each account\u2019s own rollout files \u2014 observed evidence, never a provider claim. It appears only when [account_handoff] mode is enabled (or its machinery left a state file), and is codex-only today: no other agent writes an equivalent record. mover: is the configured mode plus any halt the engine recorded.";
-function renderQuotaAccountsSection(state) {
-  if (state.accounts.length === 0 && state.mover === "") {
-    return null;
-  }
-  const block = h("div", { class: "af-quota-accounts" });
-  block.setAttribute("aria-label", "Account evidence");
-  block.append(h("div", { class: "af-quota-accounts-head" }, "Account evidence"));
-  if (state.accounts.length === 0) {
-    block.append(h("p", { class: "af-quota-accounts-empty" }, "(no codex accounts registered)"));
-  } else {
-    block.append(
-      h("div", { class: "af-quota-accounts-header" }, "ACCOUNT  OBSERVED  WINDOWS  DETAIL")
-    );
-    const list = h("div", { class: "af-quota-list" });
-    for (const acct of state.accounts) {
-      const row = h(
-        "div",
-        { class: "af-quota-row" },
-        h("span", { class: "af-quota-agent af-quota-account-agent" }, `${acct.agent}/${acct.name}`),
-        h("span", { class: "af-quota-cell" }, acct.observed),
-        h("span", { class: "af-quota-cell" }, acct.windows)
-      );
-      list.append(row, h("p", { class: "af-quota-detail" }, acct.detail));
-    }
-    block.append(list);
-  }
-  if (state.mover !== "") {
-    block.append(h("p", { class: "af-quota-note" }, `mover: ${state.mover}`));
-  }
-  block.append(h("p", { class: "af-quota-accounts-note" }, QUOTA_ACCOUNTS_NOTE));
-  return block;
-}
-function renderQuotaSection(state) {
-  const section = h("section", { class: "af-quota" });
-  section.setAttribute("aria-label", "Usage");
-  if (state.loaded === false && !state.error) {
-    section.append(h("p", {}, "Connecting\u2026"));
-    return section;
-  }
-  const head = h(
-    "div",
-    { class: "af-quota-head" },
-    h("span", { class: "af-quota-title" }, "Usage"),
-    h("span", { class: "af-view-count" }, String(state.agents.length))
-  );
-  section.append(head, h("p", { class: "af-quota-note" }, QUOTA_NOTE));
-  if (state.error !== "") {
-    section.append(
-      h("p", { class: "af-quota-error", role: "alert" }, `Usage limits could not be read: ${state.error}`)
-    );
-    return section;
-  }
-  for (const warning of state.warnings) {
-    section.append(h("p", { class: "af-quota-warning", role: "alert" }, warning));
-  }
-  if (state.agents.length === 0) {
-    section.append(
-      h("p", { class: "af-quota-empty" }, "No agent CLIs are configured, so there is nothing to report.")
-    );
-  } else {
-    const list = h("div", { class: "af-quota-list" });
-    for (const agent of state.agents) {
-      const row = h(
-        "div",
-        { class: "af-quota-row" },
-        h("span", { class: "af-quota-agent" }, agent.program),
-        h("span", { class: "af-quota-cell" }, agent.quota),
-        h(
-          "span",
-          { class: agent.limited_sessions > 0 ? "af-quota-cell af-quota-limited" : "af-quota-cell" },
-          agent.observed
-        )
-      );
-      list.append(row, h("p", { class: "af-quota-detail" }, agent.detail));
-    }
-    section.append(list);
-  }
-  const accounts = renderQuotaAccountsSection(state);
-  if (accounts !== null) {
-    section.append(accounts);
-  }
-  return section;
 }
 
 // src/hosts.ts
 function emptyHostsState() {
   return { editable: null, checks: {}, status: null, busy: [] };
 }
-var HOST_INPUT_ATTR = "data-host-input";
 function hostRows(entries) {
   let raw = "{}";
   let defaultName = "";
@@ -9395,20 +9161,6 @@ function hostRows(entries) {
   const rows = Object.keys(table).sort().map((name) => ({ name, entry: table[name], isDefault: name === defaultName }));
   return { rows, defaultName, parseError: "" };
 }
-function hostKeyPostures(entries) {
-  for (const e of entries) {
-    if (e.key === "ssh.host_key_verification") {
-      return e.enum ?? [];
-    }
-  }
-  return [];
-}
-function describeHost(entry) {
-  let s = entry.host ?? "";
-  if (entry.user) s = `${entry.user}@${s}`;
-  if (entry.port) s = `${s}:${entry.port}`;
-  return s;
-}
 function effectiveHostKeyPosture(entry, entries) {
   if (entry.use_ssh_config === true) {
     return "";
@@ -9423,251 +9175,9 @@ function effectiveHostKeyPosture(entry, entries) {
   }
   return "strict";
 }
-function sameHostEntry(a, b) {
-  if (a === void 0) {
-    return false;
-  }
-  return a.host === b.host && (a.user ?? "") === (b.user ?? "") && (a.port ?? 0) === (b.port ?? 0) && (a.identity_file ?? "") === (b.identity_file ?? "") && (a.workspace_root ?? "") === (b.workspace_root ?? "") && (a.host_key_verification ?? "") === (b.host_key_verification ?? "") && (a.use_ssh_config ?? false) === (b.use_ssh_config ?? false);
-}
-function hostCheckLines(r) {
-  const out = [];
-  if (!r.probed) {
-    out.push(`another probe is already running (cached state: ${r.readiness}); rerun in a moment`);
-  } else if (!r.reachable) {
-    out.push(`could not be probed${r.error ? `: ${r.error}` : ""}`);
-    out.push("fix: make ssh to it succeed from the daemon host \u2014 bring the tailnet or VPN up, load the key, trust the host key \u2014 then check it again. af opens no tunnel and edits no ssh config.");
-  } else if ((r.problems ?? []).length > 0) {
-    out.push("cannot run a session yet");
-    for (const p of r.problems ?? []) out.push(`fix: ${p}`);
-    out.push("then check it again");
-  } else if (!r.complete) {
-    out.push(`unknown: the host answered but not with a recognisable git, tmux and gh report${r.readiness ? `; cached state: ${r.readiness}` : ""}`);
-    out.push("fix: check that a non-interactive ssh prints no banner or extra output for a plain command, then check it again");
-  } else {
-    out.push("ready (git, tmux and gh answered)");
-  }
-  for (const w of r.warnings ?? []) out.push(`note: ${w}`);
-  return out;
-}
 function hostsEditRefusal(version) {
   const v = version !== void 0 && version !== "" ? ` (${version})` : "";
   return `the running daemon${v} cannot apply a host-list edit atomically; run \`af daemon restart\` to upgrade it, then retry (nothing was written)`;
-}
-function renderHostsSection(entries, state, actions2, disclosure = { open: false }) {
-  const section = h("section", { class: "af-hosts" });
-  section.setAttribute("aria-label", "Hosts");
-  const { rows, parseError } = hostRows(entries);
-  const busy = (name) => state.busy.includes(name) || state.busy.includes("");
-  const checkAllBtn = h(
-    "button",
-    { type: "button", class: "af-ghost af-hosts-check-all" },
-    "Check all"
-  );
-  checkAllBtn.disabled = state.busy.length > 0;
-  checkAllBtn.addEventListener("click", () => actions2.check(""));
-  const head = h(
-    "div",
-    { class: "af-hosts-head" },
-    h("span", { class: "af-hosts-title" }, "Hosts"),
-    h("span", { class: "af-view-count" }, String(rows.length)),
-    checkAllBtn
-  );
-  section.append(
-    head,
-    h(
-      "p",
-      { class: "af-hosts-note" },
-      "The ssh hosts a sandbox session can run on \xB7 you own connectivity \u2014 af opens no tunnel and edits no ssh config."
-    )
-  );
-  if (parseError !== "") {
-    section.append(
-      h("p", { class: "af-hosts-error", role: "alert" }, `The host table could not be read: ${parseError}`)
-    );
-    return section;
-  }
-  if (state.editable !== true) {
-    const reason = state.editable === false ? "This daemon is older than atomic host-list edits; adding or removing a host here is refused rather than risk writing an empty host table. `af hosts` on the host itself works, or upgrade the daemon." : "The daemon's capabilities could not be read; adding or removing a host here is refused until they can. Check the connection and reopen this view.";
-    section.append(h("p", { class: "af-hosts-notice" }, reason));
-  }
-  const list = h("div", { class: "af-hosts-list" });
-  for (const row of rows) {
-    list.append(renderHostRow(row, entries, state, actions2, busy(row.name)));
-  }
-  section.append(list);
-  if (state.editable === true) {
-    const add = h("details", { class: "af-host-disclosure" });
-    add.open = disclosure.open;
-    add.addEventListener("toggle", () => {
-      disclosure.open = add.open;
-    });
-    add.append(
-      h("summary", {}, "Add host"),
-      renderAddForm(entries, state.status, actions2)
-    );
-    section.append(add);
-    if (rows.length === 0 && !disclosure.open) {
-      add.hidden = true;
-      const empty = recoveryScreen({
-        condition: "No hosts saved",
-        action: "Add host",
-        run: () => {
-          empty.remove();
-          add.hidden = false;
-          add.open = true;
-          disclosure.open = true;
-          add.querySelector(`input[${HOST_INPUT_ATTR}="name"]`)?.focus();
-        }
-      });
-      section.prepend(empty);
-    }
-  } else if (rows.length === 0) {
-    section.append(h("p", { class: "af-hosts-empty" }, "No hosts saved."));
-  }
-  if (state.status !== null) {
-    const formShowsIt = state.status.name === "" && state.editable === true && disclosure.open;
-    const orphaned = state.status.name !== "" && !rows.some((r) => r.name === state.status.name);
-    if (orphaned || state.status.name === "" && !formShowsIt) {
-      section.append(statusBlock(state.status));
-    }
-  }
-  return section;
-}
-function renderHostRow(row, entries, state, actions2, isBusy) {
-  const el2 = h("div", { class: "af-hosts-row" });
-  el2.setAttribute("data-host", row.name);
-  el2.append(
-    h(
-      "div",
-      { class: "af-hosts-label" },
-      h("span", { class: "af-hosts-name" }, row.name),
-      h("span", { class: "af-hosts-desc" }, describeHost(row.entry)),
-      row.isDefault ? h("span", { class: "af-hosts-default" }, "default") : ""
-    )
-  );
-  const buttons = h("div", { class: "af-hosts-verbs" });
-  const checkBtn = h(
-    "button",
-    { type: "button", class: "af-ghost af-hosts-check" },
-    "Check"
-  );
-  checkBtn.disabled = isBusy;
-  checkBtn.addEventListener("click", () => actions2.check(row.name));
-  buttons.append(checkBtn);
-  if (state.editable === true) {
-    const removeBtn = h(
-      "button",
-      { type: "button", class: "af-ghost af-hosts-remove" },
-      row.isDefault ? "Remove and clear the default" : "Remove"
-    );
-    removeBtn.disabled = isBusy;
-    removeBtn.addEventListener("click", () => actions2.remove(row.name, row.isDefault));
-    buttons.append(removeBtn);
-  }
-  el2.append(buttons);
-  const check = state.checks[row.name];
-  if (check !== void 0 && sameHostEntry(check.entry, row.entry) && check.posture === effectiveHostKeyPosture(row.entry, entries)) {
-    el2.append(h("div", { class: "af-hosts-check-lines" }, ...hostCheckLines(check.result).map((line) => h("div", {}, line))));
-  }
-  if (state.status !== null && state.status.name === row.name) {
-    el2.append(statusBlock(state.status));
-  }
-  return el2;
-}
-function renderAddForm(entries, status, actions2) {
-  const form = h("div", { class: "af-hosts-row af-hosts-addform" });
-  const text = (key, label, placeholder, type = "text") => {
-    const input = h("input", { type, class: "af-input", placeholder });
-    input.setAttribute("aria-label", `New host ${label}`);
-    input.setAttribute(HOST_INPUT_ATTR, key);
-    return { el: field(label, input), input };
-  };
-  const name = text("name", "Name", "what --host takes");
-  const host = text("host", "Host", "hostname or address \u2014 no user@, no :port");
-  const user = text("user", "User", "ssh login, optional");
-  const port = text("port", "Port", "22");
-  const identityFile = text("identity_file", "Identity file", "absolute path, optional");
-  const workspaceRoot = text("workspace_root", "Workspace root", "absolute path, optional");
-  const postures = hostKeyPostures(entries);
-  let hkvControl;
-  let hkvValue;
-  if (postures.length > 0) {
-    const sel = h("select", { class: "af-input" });
-    sel.setAttribute("aria-label", "New host Host key verification");
-    sel.setAttribute(HOST_INPUT_ATTR, "host_key_verification");
-    sel.append(h("option", { value: "" }, "Global default"));
-    for (const p of postures) sel.append(h("option", { value: p }, p));
-    hkvControl = field("Host key verification", sel);
-    hkvValue = () => sel.value;
-  } else {
-    const t = text("host_key_verification", "Host key verification", "strict | accept-new | insecure, optional");
-    hkvControl = t.el;
-    hkvValue = () => t.input.value.trim();
-  }
-  const sshConfig = h("input", { type: "checkbox" });
-  sshConfig.setAttribute("aria-label", "New host Use ssh_config");
-  sshConfig.setAttribute(HOST_INPUT_ATTR, "use_ssh_config");
-  sshConfig.addEventListener("change", () => {
-    const overridden = hkvControl.querySelector("input, select");
-    if (overridden instanceof HTMLInputElement || overridden instanceof HTMLSelectElement) {
-      overridden.disabled = sshConfig.checked;
-    }
-  });
-  const sshConfigField = field("Use your ssh_config for this host", sshConfig);
-  const makeDefault = h("input", { type: "checkbox" });
-  makeDefault.setAttribute("aria-label", "New host Set as default");
-  makeDefault.setAttribute(HOST_INPUT_ATTR, "make_default");
-  const makeDefaultField = field("Make this the default host", makeDefault);
-  const submit = () => {
-    const draft = {
-      name: name.input.value.trim(),
-      host: host.input.value.trim(),
-      user: user.input.value.trim(),
-      port: port.input.value.trim(),
-      identityFile: identityFile.input.value.trim(),
-      workspaceRoot: workspaceRoot.input.value.trim(),
-      hostKeyVerification: sshConfig.checked ? "" : hkvValue(),
-      useSSHConfig: sshConfig.checked,
-      makeDefault: makeDefault.checked
-    };
-    if (draft.name === "" || draft.host === "") {
-      return;
-    }
-    actions2.add(draft);
-  };
-  const button = h("button", { type: "button", class: "af-ghost af-hosts-add" }, "Add host");
-  button.addEventListener("click", submit);
-  name.input.addEventListener("keydown", (e) => {
-    if (e.key === "Enter") {
-      e.preventDefault();
-      submit();
-    }
-  });
-  host.input.addEventListener("keydown", (e) => {
-    if (e.key === "Enter") {
-      e.preventDefault();
-      submit();
-    }
-  });
-  form.append(
-    name.el,
-    host.el,
-    user.el,
-    port.el,
-    identityFile.el,
-    workspaceRoot.el,
-    hkvControl,
-    sshConfigField,
-    makeDefaultField,
-    h("div", { class: "af-hosts-addrow" }, button)
-  );
-  if (status !== null && status.name === "") {
-    form.append(statusBlock(status));
-  }
-  return form;
-}
-function statusBlock(status) {
-  return status.error ? h("div", { class: "af-hosts-error", role: "alert" }, status.message) : h("div", { class: "af-hosts-echo" }, status.message);
 }
 
 // src/scrollkeep.ts
@@ -9687,69 +9197,7 @@ function rebuildKeepingScroll(el2, previous, next, rebuild) {
 }
 
 // src/config.ts
-var CONFIG_LIST_TOKEN = "config";
-function themeLabel(choice) {
-  switch (choice) {
-    case "system":
-      return "System";
-    case "light":
-      return "Light";
-    case "dark":
-      return "Dark";
-  }
-}
-function tiersInOrder(entries) {
-  const seen = /* @__PURE__ */ new Map();
-  for (const e of entries) {
-    if (!seen.has(e.tier)) {
-      seen.set(e.tier, e.tier_name);
-    }
-  }
-  return [...seen.entries()].sort((a, b) => a[0] - b[0]).map(([tier, name]) => ({ tier, name }));
-}
-var TIER_ADVANCED = 3;
-function controlKind(e) {
-  if (e.type === "bool") {
-    return "checkbox";
-  }
-  if (e.enum && e.enum.length > 0 && e.type !== "table") {
-    return "select";
-  }
-  return "text";
-}
-function canCommit(shown, current) {
-  return shown !== current;
-}
 var GLOBAL_CONFIG_SCOPE = { requested: "", root: "", error: "" };
-function editBaseline(e) {
-  return e.scope ? e.global_value ?? "" : e.value;
-}
-function scopeLine(e) {
-  if (!e.scope) {
-    return "";
-  }
-  if (e.scope === "personal-ignored") {
-    return "personal override \u2014 stored, not applied \xB7 this project uses the global value";
-  }
-  const label = e.scope === "project" ? "project override" : e.scope === "personal" ? "personal override" : e.scope === "project+personal" ? "project + personal overrides" : "project-scoped override";
-  const uses = e.value === "" ? "(unset)" : e.value;
-  return `${label} \xB7 this project uses: ${uses} \xB7 the field above edits the global value`;
-}
-function scopeBanner(scope) {
-  if (scope.requested === "") {
-    return "";
-  }
-  if (scope.error !== "") {
-    return `project values unavailable: ${scope.error} \u2014 showing global values`;
-  }
-  if (scope.root !== "") {
-    return `project ${scope.root} \xB7 values shown are what af uses there \xB7 edits write the global file`;
-  }
-  return "this daemon is too old to resolve project values \u2014 showing global values";
-}
-function shouldCloseSavedField(status, editing, statusIsNew) {
-  return statusIsNew && status !== null && !status.error && status.key === editing;
-}
 function saveNotice(resp) {
   const parts = [];
   let warnings = resp.warnings ?? [];
@@ -9766,51 +9214,6 @@ function saveNotice(resp) {
   }
   return parts.join(" \xB7 ");
 }
-var COMMA_LIST_KEYS = /* @__PURE__ */ new Set([
-  "account_handoff.exclude_sessions",
-  "limit_account_candidates",
-  "network.allowed_hosts",
-  "network.cors_allowed_origins",
-  "remote_env.names"
-]);
-function commaJoinStringList(value) {
-  if (!value.every((elem) => typeof elem === "string")) {
-    return null;
-  }
-  for (const s of value) {
-    if (s.includes(",") || /\p{Cc}/u.test(s)) {
-      return null;
-    }
-  }
-  const joined = value.join(",");
-  const roundTripped = joined.split(",").map((s) => s.trim()).filter((s) => s !== "");
-  if (roundTripped.length !== value.length || roundTripped.some((s, i) => s !== value[i])) {
-    return null;
-  }
-  return joined;
-}
-function explainValueText(key, value) {
-  if (COMMA_LIST_KEYS.has(key) && Array.isArray(value)) {
-    const joined = commaJoinStringList(value);
-    if (joined !== null) {
-      return joined === "" ? '""' : joined;
-    }
-  }
-  if (typeof value === "string") {
-    return value === "" ? '""' : value;
-  }
-  if (typeof value === "number" || typeof value === "boolean") {
-    return String(value);
-  }
-  if (value === null || value === void 0) {
-    return "null";
-  }
-  try {
-    return JSON.stringify(value);
-  } catch {
-    return String(value);
-  }
-}
 function createKeyedQueue() {
   const tails = /* @__PURE__ */ new Map();
   return (key, run) => {
@@ -9826,729 +9229,6 @@ function createKeyedQueue() {
     return next;
   };
 }
-var ConfigPane = class {
-  constructor(actions2) {
-    this.actions = actions2;
-    this.el = h("section", { class: "af-config" });
-    this.el.setAttribute("aria-label", "Config");
-    this.hostActions = {
-      ...actions2.hosts,
-      add: (draft) => {
-        this.committedHostAdds.set(draft.name, this.readHostDrafts());
-        actions2.hosts.add(draft);
-      }
-    };
-    this.accountActions = {
-      ...actions2.accounts,
-      register: (agent, name) => {
-        const pending = this.committedRegisters.get(agent) ?? [];
-        pending.push(name);
-        this.committedRegisters.set(agent, pending);
-        actions2.accounts.register(agent, name);
-      }
-    };
-  }
-  el;
-  entries = [];
-  registration = { open: false, agent: "" };
-  /** The Hosts section's add-form disclosure state (#5571 W10.5). */
-  hostDisclosure = { open: false };
-  path = "";
-  status = null;
-  /** The Accounts section's data (#3385). It is rendered by this view but is not
-   *  config: see accounts.ts. */
-  accounts = emptyAccountsState();
-  /** The Hosts section's data (#5571 W10.5): the daemon's hosts-edit capability
-   *  bit, this view's probe results, and the last mutation's outcome. It
-   *  manages config keys (`hosts`, `default_host`) but is not itself a key, so
-   *  it rides beside `accounts` rather than inside `entries`. */
-  hosts = emptyHostsState();
-  /** The Usage section's data (#2983) — daemon's QuotaReport, rendered below
-   *  Accounts. Same "not config" rule: see quota.ts. */
-  quota = emptyQuotaState();
-  theme = "system";
-  showAdvanced = false;
-  /** The key whose field the focus machinery is tracking — the row
-   *  `editingInput` repoints to on each rebuild and `shouldCloseSavedField`
-   *  closes. Typing into a row marks it; only that row's own successful save
-   *  unmarks it, so it names where the user most recently typed, not the only
-   *  row holding a draft. */
-  editing = null;
-  /** Every row's typed-but-unsaved text, keyed by config key. A rebuild repaints
-   *  from this map rather than from `editing`/`draft`, so a refresh never eats
-   *  a draft the user did not submit: the single-slot pair it replaced kept
-   *  only the most recently typed row and silently dropped every earlier one
-   *  (#6692). A key's own successful save deletes its entry — a committed draft
-   *  is done, and replaying it would show a saved value as unsaved — while a
-   *  refused save keeps it so the rejected text stays to be corrected. */
-  drafts = /* @__PURE__ */ new Map();
-  /** What each save carried, per key, in send order — the pane's only record of
-   *  what went out, since the returned status names only the key. Saves for one
-   *  key are serialized (queueConfigSave in index.ts), so a key's status edges
-   *  land in send order and the head of its queue is the send the next edge
-   *  answers. The edge consumes that send either way, but retires the draft
-   *  only when it still holds exactly what the send carried — text typed while
-   *  the save flew is the next edit's draft (#6949), the same guard
-   *  retireCommittedHostAdd applies field by field. */
-  committedSaves = /* @__PURE__ */ new Map();
-  // The live controls a rebuild replaces, so focus can be handed back to whichever of
-  // them had it (#2933). Null whenever that control is not currently rendered.
-  editingInput = null;
-  /** The config key whose input held DOM focus when the in-progress rebuild started,
-   *  so render() can re-point `editingInput` at that row's replacement even when the
-   *  row is no longer the open edit. Live only for the duration of one render (set
-   *  and cleared around the single `this.render()` call). */
-  restoreKey = null;
-  advancedToggle = null;
-  // The open provenance trace (#4803): at most one row explains at a time, the
-  // same way at most one edits — two open traces would read as though the keys
-  // resolved together. `explainGeneration` drops a stale fetch that lands after
-  // the user opened a different row or closed this one.
-  explainKey = null;
-  explainResp = null;
-  explainError = "";
-  explainBusy = false;
-  explainGeneration = 0;
-  scope = GLOBAL_CONFIG_SCOPE;
-  lastScope = null;
-  lastEntries = null;
-  lastStatus = null;
-  lastAccounts = null;
-  lastHosts = null;
-  lastQuota = null;
-  lastTheme = null;
-  /** The Hosts add form exactly as it stood when each send went out — keyed by
-   *  HOST_INPUT_ATTR like readHostDrafts' map, and filed under the submitted
-   *  name so a success edge retires ITS OWN send's draft. Adds are not
-   *  serialized: a second "Add host" can go out while the first is still in
-   *  flight, and the answers may land in either order — one snapshot would
-   *  retire the wrong send's values. On the success edge each field still
-   *  holding what was sent is retired; one retyped since is the NEXT host's
-   *  draft, not a replay of the saved one (#6861). */
-  committedHostAdds = /* @__PURE__ */ new Map();
-  /** HostActions with `add` wrapped to snapshot the form at send time — the
-   *  only record of what was committed, since the returned status names no
-   *  draft. The other verbs pass straight through. */
-  hostActions;
-  /** The names each register send carried, per agent, in send order — the
-   *  pane's only record of what went out, since the register status names only
-   *  the agent (its `name` is always ""). Registers are NOT serialized, so the
-   *  success edge's message identifies its own send; when the name cannot be
-   *  matched the oldest pending send is the best available answer. */
-  committedRegisters = /* @__PURE__ */ new Map();
-  /** AccountActions with `register` wrapped to record what was sent at submit
-   *  time — the same "what was committed" record committedSaves keeps for
-   *  config rows. The other verbs pass straight through. */
-  accountActions;
-  /** Feeds the pane fresh manifest rows. Re-rendering is skipped when nothing
-   *  changed, matching the rest of the shell's patch-in-place model. */
-  update(entries, path, status, accounts, quota, theme = this.theme, hosts = this.hosts, scope = this.scope) {
-    if (this.lastEntries === entries && this.lastStatus === status && this.lastAccounts === accounts && this.lastQuota === quota && this.lastTheme === theme && this.lastHosts === hosts && this.lastScope === scope) {
-      return;
-    }
-    const statusIsNew = status !== this.lastStatus;
-    const entriesAreNew = this.lastEntries !== entries;
-    const registrationSucceeded = accounts.status !== this.accounts.status && accounts.status && accounts.status.name === "" && !accounts.status.error;
-    if (registrationSucceeded) {
-      this.retireCommittedRegister(accounts.status.agent, accounts.status.message);
-    }
-    const hostAddSucceeded = hosts.status !== this.hosts.status && hosts.status !== null && hosts.status.name === "" && !hosts.status.error && hosts.status.check !== true;
-    if (hostAddSucceeded) {
-      this.retireCommittedHostAdd(hosts.status.message);
-    }
-    this.lastEntries = entries;
-    this.lastStatus = status;
-    this.lastAccounts = accounts;
-    this.lastQuota = quota;
-    this.lastTheme = theme;
-    this.lastHosts = hosts;
-    this.lastScope = scope;
-    this.scope = scope;
-    this.theme = theme;
-    this.entries = entries.filter((entry) => entry.key !== "theme" && !entry.key.startsWith("theme."));
-    this.path = path;
-    this.status = status;
-    this.accounts = accounts;
-    this.quota = quota;
-    this.hosts = hosts;
-    if (shouldCloseSavedField(status, this.editing, statusIsNew)) {
-      this.editing = null;
-    }
-    if (statusIsNew && status !== null) {
-      const pending = this.committedSaves.get(status.key);
-      const sent = pending?.shift();
-      if (pending !== void 0 && pending.length === 0) {
-        this.committedSaves.delete(status.key);
-      }
-      if (status.error === "" && sent !== void 0 && this.drafts.get(status.key) === sent) {
-        this.drafts.delete(status.key);
-      }
-    }
-    if (entriesAreNew && this.explainKey !== null) {
-      this.requestExplain(this.explainKey);
-    }
-    this.rerenderKeepingUserState();
-  }
-  /**
-   * Re-renders the pane without throwing away what the user was in the middle of.
-   *
-   * Every rebuild replaces the controls, which costs three things the render itself
-   * cannot recover: the reader's scroll offset, focus, and the caret. The typed text
-   * already survives (render reads `draft`); focus did not, and that is the one that
-   * bites hardest — the app's document-level keys are gated on
-   * `isNativeControl(document.activeElement)` (index.ts), so once focus falls back to
-   * <body> the REST of what the user types stops being a value and starts being
-   * shortcuts: a "[" or "]" in a path cycles the view out from under them mid-edit.
-   *
-   * Focus is handed back only to a control that genuinely HAD it, so a rebuild can
-   * never steal focus from wherever the user actually is. Both re-render paths go
-   * through here — the data update and the advanced-settings toggle — because a toggle
-   * that drops its own focus cannot be operated twice from the keyboard.
-   */
-  rerenderKeepingUserState() {
-    const active = document.activeElement;
-    const accountDrafts = this.readAccountDrafts();
-    const accountAgentFocused = active?.getAttribute("aria-label") === "Account agent";
-    const accountSummaryFocused = active === this.el.querySelector(".af-account-disclosure summary");
-    const focusedAccount = active instanceof HTMLInputElement ? active.getAttribute(ACCOUNT_INPUT_ATTR) : null;
-    const accountCaret = focusedAccount !== null && active instanceof HTMLInputElement ? { start: active.selectionStart, end: active.selectionEnd } : null;
-    const wasEditing = this.editingInput !== null && active === this.editingInput;
-    const caretStart = wasEditing ? this.editingInput?.selectionStart ?? null : null;
-    const caretEnd = wasEditing ? this.editingInput?.selectionEnd ?? null : null;
-    const wasToggle = this.advancedToggle !== null && active === this.advancedToggle;
-    const explainFocusedKey = active instanceof HTMLElement && active.classList.contains("af-config-explain-trigger") ? active.getAttribute("data-key") : null;
-    const focusedConfigControlKey = active instanceof HTMLElement && active.closest(".af-config-list") !== null && (active instanceof HTMLSelectElement || active instanceof HTMLInputElement && (active.type === "checkbox" || active.type === "text")) ? active.getAttribute("aria-label") : null;
-    const focusedConfigTextCaret = focusedConfigControlKey !== null && active instanceof HTMLInputElement && active.type === "text" ? { start: active.selectionStart, end: active.selectionEnd } : null;
-    const saveFocusedKey = active instanceof HTMLButtonElement && active.closest(".af-config-list") !== null && active.classList.contains("af-config-save") ? active.closest(".af-config-control")?.querySelector("input")?.getAttribute("aria-label") ?? null : null;
-    const accountsLoginFocusedKey = active instanceof HTMLButtonElement && active.classList.contains("af-accounts-login") ? active.closest("[data-account]")?.getAttribute("data-account") ?? null : null;
-    const accountsAddFocusedAgent = active instanceof HTMLButtonElement && active.classList.contains("af-accounts-add") ? active.closest(".af-accounts-register")?.querySelector(`input[${ACCOUNT_INPUT_ATTR}]`)?.getAttribute(ACCOUNT_INPUT_ATTR) ?? null : null;
-    const hostDrafts = this.readHostDrafts();
-    const focusedHostField = active instanceof HTMLInputElement || active instanceof HTMLSelectElement ? active.getAttribute(HOST_INPUT_ATTR) : null;
-    const hostCaret = focusedHostField !== null && active instanceof HTMLInputElement && (active.type === "text" || active.type === "number") ? { start: active.selectionStart, end: active.selectionEnd } : null;
-    const hostSummaryFocused = active === this.el.querySelector(".af-host-disclosure summary");
-    const focusedHostButton = active instanceof HTMLButtonElement && (active.classList.contains("af-hosts-check") || active.classList.contains("af-hosts-remove") || active.classList.contains("af-hosts-add") || active.classList.contains("af-hosts-check-all")) ? {
-      cls: ["af-hosts-check", "af-hosts-remove", "af-hosts-add", "af-hosts-check-all"].find((c) => active.classList.contains(c)),
-      host: active.closest("[data-host]")?.getAttribute("data-host") ?? null
-    } : null;
-    this.restoreKey = wasEditing ? this.editingInput?.getAttribute("aria-label") ?? null : null;
-    rebuildKeepingScroll(this.el, CONFIG_LIST_TOKEN, CONFIG_LIST_TOKEN, () => this.render());
-    this.restoreKey = null;
-    this.restoreAccountDrafts(accountDrafts);
-    this.restoreHostDrafts(hostDrafts);
-    if (wasEditing && this.editingInput) {
-      this.editingInput.focus({ preventScroll: true });
-      if (caretStart !== null) {
-        this.editingInput.setSelectionRange(caretStart, caretEnd ?? caretStart);
-      }
-    } else if (wasToggle && this.advancedToggle) {
-      this.advancedToggle.focus({ preventScroll: true });
-    } else if (explainFocusedKey !== null) {
-      this.el.querySelector(`.af-config-explain-trigger[data-key="${CSS.escape(explainFocusedKey)}"]`)?.focus({ preventScroll: true });
-    } else if (focusedConfigControlKey !== null) {
-      const restored = this.el.querySelector(
-        `.af-config-list [aria-label="${CSS.escape(focusedConfigControlKey)}"]`
-      );
-      restored?.focus({ preventScroll: true });
-      if (restored instanceof HTMLInputElement && restored.type === "text" && focusedConfigTextCaret?.start != null) {
-        restored.setSelectionRange(
-          focusedConfigTextCaret.start,
-          focusedConfigTextCaret.end ?? focusedConfigTextCaret.start
-        );
-      }
-    } else if (saveFocusedKey !== null) {
-      this.el.querySelector(
-        `.af-config-list [aria-label="${CSS.escape(saveFocusedKey)}"]`
-      )?.focus({ preventScroll: true });
-    } else if (accountAgentFocused) {
-      this.el.querySelector('[aria-label="Account agent"]')?.focus({ preventScroll: true });
-    } else if (accountSummaryFocused) {
-      this.el.querySelector(".af-account-disclosure summary")?.focus({ preventScroll: true });
-    } else if (focusedAccount !== null) {
-      const field3 = this.accountInput(focusedAccount);
-      field3?.focus({ preventScroll: true });
-      if (field3 && accountCaret?.start != null) {
-        field3.setSelectionRange(accountCaret.start, accountCaret.end ?? accountCaret.start);
-      }
-    } else if (accountsLoginFocusedKey !== null) {
-      this.el.querySelector(
-        `.af-accounts-row[data-account="${CSS.escape(accountsLoginFocusedKey)}"] .af-accounts-login`
-      )?.focus({ preventScroll: true });
-    } else if (accountsAddFocusedAgent !== null) {
-      this.accountInput(accountsAddFocusedAgent)?.closest(".af-accounts-register")?.querySelector(".af-accounts-add")?.focus({ preventScroll: true });
-    } else if (hostSummaryFocused) {
-      this.el.querySelector(".af-host-disclosure summary")?.focus({ preventScroll: true });
-    } else if (focusedHostField !== null) {
-      const field3 = this.hostInput(focusedHostField);
-      field3?.focus({ preventScroll: true });
-      if (field3 instanceof HTMLInputElement && hostCaret?.start != null && (field3.type === "text" || field3.type === "number")) {
-        field3.setSelectionRange(hostCaret.start, hostCaret.end ?? hostCaret.start);
-      }
-    } else if (focusedHostButton !== null) {
-      const scope = focusedHostButton.host !== null ? `[data-host="${CSS.escape(focusedHostButton.host)}"] ` : "";
-      this.el.querySelector(`${scope}button.${focusedHostButton.cls}`)?.focus({ preventScroll: true });
-    }
-  }
-  /** Every register field's current text, keyed by agent. */
-  readAccountDrafts() {
-    const drafts = /* @__PURE__ */ new Map();
-    for (const field3 of this.el.querySelectorAll(`input[${ACCOUNT_INPUT_ATTR}]`)) {
-      const agent = field3.getAttribute(ACCOUNT_INPUT_ATTR);
-      if (agent !== null && field3.value !== "") {
-        drafts.set(agent, field3.value);
-      }
-    }
-    return drafts;
-  }
-  /** Puts them back on the freshly rendered fields. An agent whose row is gone —
-   *  a roster that shrank between renders — simply drops its draft; there is no
-   *  field left to hold it. */
-  restoreAccountDrafts(drafts) {
-    for (const [agent, value] of drafts) {
-      const field3 = this.accountInput(agent);
-      if (field3) {
-        field3.value = value;
-      }
-    }
-  }
-  accountInput(agent) {
-    return this.el.querySelector(
-      `input[${ACCOUNT_INPUT_ATTR}="${CSS.escape(agent)}"]`
-    );
-  }
-  /** Every add-form field's current value, keyed by HOST_INPUT_ATTR. Checkboxes
-   *  record their checked flag rather than a value; selects record the chosen
-   *  option. Skipping EMPTY text fields would lose a deliberate blank, so they
-   *  are recorded unconditionally — the restore re-applies "" harmlessly. */
-  readHostDrafts() {
-    const drafts = /* @__PURE__ */ new Map();
-    for (const field3 of this.el.querySelectorAll(`[${HOST_INPUT_ATTR}]`)) {
-      const key = field3.getAttribute(HOST_INPUT_ATTR);
-      if (key === null) continue;
-      const checked = field3 instanceof HTMLInputElement && field3.type === "checkbox" ? field3.checked : false;
-      drafts.set(key, { value: field3.value, checked });
-    }
-    return drafts;
-  }
-  /** Puts them back on the freshly rendered fields. A field that is gone — the
-   *  capability gate closed the form mid-draft — simply drops its draft. */
-  restoreHostDrafts(drafts) {
-    for (const [key, draft] of drafts) {
-      const field3 = this.hostInput(key);
-      if (field3 === null) continue;
-      if (field3 instanceof HTMLInputElement && field3.type === "checkbox") {
-        field3.checked = draft.checked;
-      } else {
-        field3.value = draft.value;
-      }
-    }
-  }
-  /** Retires the committed add-form draft field by field (#6861): a field
-   *  still holding exactly what was sent clears, while one retyped since keeps
-   *  its new text — that text is the NEXT host's draft, and clearing it would
-   *  be the same silent loss the draft mechanism exists to prevent. Runs before
-   *  readHostDrafts so retired values are never snapshotted for a replay.
-   *
-   *  `message` names the send this success answers (`saved host <name> (…)` —
-   *  host names carry no spaces or parens, config/hosts.go hostNameRE), so an
-   *  add landing while another is still in flight retires its own draft rather
-   *  than whichever send happened to be last. When the name cannot be matched
-   *  — the format drifting, or a send this pane never saw — the oldest pending
-   *  snapshot is the best available answer. */
-  retireCommittedHostAdd(message) {
-    const named = /^saved host ([a-z0-9-]+)/.exec(message)?.[1];
-    const key = named !== void 0 && this.committedHostAdds.has(named) ? named : this.committedHostAdds.keys().next().value;
-    if (key === void 0) {
-      return;
-    }
-    const committed = this.committedHostAdds.get(key);
-    this.committedHostAdds.delete(key);
-    for (const [field3, sent] of committed) {
-      const input = this.hostInput(field3);
-      if (input === null) {
-        continue;
-      }
-      if (input instanceof HTMLInputElement && input.type === "checkbox") {
-        if (input.checked === sent.checked) {
-          input.checked = false;
-        }
-      } else if (input.value === sent.value) {
-        input.value = "";
-      }
-    }
-  }
-  /** Retires a committed register-form draft (#6949): the field clears only
-   *  while it still holds exactly what the answered send carried — a name
-   *  typed while the register was in flight is the NEXT account's draft, and
-   *  clearing it would be the same silent loss the draft capture exists to
-   *  prevent. Runs before rerenderKeepingUserState's readAccountDrafts so a
-   *  retired value is never snapshotted for a replay.
-   *
-   *  `message` names the send this success answers (`Registered <agent>
-   *  account "<name>"`), so a register landing while another is still in
-   *  flight retires its own send's draft rather than whichever send happened
-   *  to be last — registers are not serialized. When the name cannot be
-   *  matched, the oldest pending send for the agent is the best available
-   *  answer, the same fallback retireCommittedHostAdd uses. */
-  retireCommittedRegister(agent, message) {
-    const pending = this.committedRegisters.get(agent);
-    if (pending === void 0 || pending.length === 0) {
-      return;
-    }
-    const named = /account "([^"]+)"/.exec(message)?.[1];
-    const at = named !== void 0 ? pending.indexOf(named) : -1;
-    const sent = at >= 0 ? pending.splice(at, 1)[0] : pending.shift();
-    if (pending.length === 0) {
-      this.committedRegisters.delete(agent);
-    }
-    const submitted = this.accountInput(agent);
-    if (submitted !== null && submitted.value.trim() === sent) {
-      submitted.value = "";
-    }
-  }
-  /** The one path every config-row commit goes through: records what was sent
-   *  for this key (send order) before delegating to the shell's serialized
-   *  save, so the settle edge can match the answer back to its own send. */
-  commitSave(key, value) {
-    const pending = this.committedSaves.get(key) ?? [];
-    pending.push(value);
-    this.committedSaves.set(key, pending);
-    this.actions.save(key, value);
-  }
-  hostInput(key) {
-    return this.el.querySelector(
-      `[${HOST_INPUT_ATTR}="${CSS.escape(key)}"]`
-    );
-  }
-  render() {
-    this.editingInput = null;
-    this.advancedToggle = null;
-    const head = h(
-      "div",
-      { class: "af-config-head" },
-      h("span", { class: "af-config-title" }, "Config"),
-      h("span", { class: "af-view-count" }, String(this.entries.length))
-    );
-    if (this.path !== "") {
-      head.append(h("span", { class: "af-config-path" }, `Daemon ${location.host} \xB7 ${this.path}`));
-    }
-    const assistantBtn = h(
-      "button",
-      { type: "button", class: "af-ghost af-config-assistant-btn" },
-      "Configure with assistant"
-    );
-    assistantBtn.addEventListener("click", () => this.actions.openAssistant());
-    head.append(assistantBtn);
-    const bannerText = scopeBanner(this.scope);
-    const banner = bannerText === "" ? [] : [h("div", { class: "af-config-banner", role: "status" }, bannerText)];
-    const sections = [];
-    for (const { tier, name } of tiersInOrder(this.entries)) {
-      const inTier = this.entries.filter((e) => e.tier === tier);
-      if (inTier.length === 0) {
-        continue;
-      }
-      const folded = tier === TIER_ADVANCED && !this.showAdvanced;
-      const heading = h("div", { class: "af-config-tier" }, h("span", { class: "af-config-tier-name" }, name.charAt(0).toUpperCase() + name.slice(1)));
-      if (tier === TIER_ADVANCED) {
-        const toggle = h(
-          "button",
-          { type: "button", class: "af-ghost af-config-toggle" },
-          folded ? `Show ${inTier.length} advanced settings` : "Hide advanced settings"
-        );
-        toggle.addEventListener("click", () => {
-          this.showAdvanced = !this.showAdvanced;
-          this.rerenderKeepingUserState();
-        });
-        this.advancedToggle = toggle;
-        heading.append(toggle);
-      }
-      sections.push(heading);
-      if (folded) {
-        continue;
-      }
-      for (const e of inTier) {
-        sections.push(this.renderRow(e));
-      }
-    }
-    const content = sections.length > 0 ? sections : [
-      h(
-        "p",
-        { class: "af-config-empty" },
-        "No settings available. Try Configure with assistant."
-      )
-    ];
-    this.el.replaceChildren(
-      head,
-      ...banner,
-      h("div", { class: "af-config-list" }, ...this.renderBrowser(), ...content),
-      renderHostsSection(this.entries, this.hosts, this.hostActions, this.hostDisclosure),
-      renderAccountsSection(this.accounts, this.accountActions, this.registration),
-      renderQuotaSection(this.quota)
-    );
-  }
-  /** Theme and the saved token live in this browser's localStorage, not in
-   *  config.toml, so neither goes through `save`. */
-  renderBrowser() {
-    const heading = h("div", { class: "af-config-tier" }, h("span", { class: "af-config-tier-name" }, "This browser"));
-    const select = h("select", { class: "af-input af-config-input af-theme-select" });
-    select.setAttribute("aria-label", "Theme");
-    for (const choice of THEME_CHOICES) {
-      const opt = h("option", { value: choice }, themeLabel(choice));
-      opt.selected = choice === this.theme;
-      select.append(opt);
-    }
-    select.addEventListener("change", () => this.actions.setTheme(select.value));
-    const row = h(
-      "div",
-      { class: "af-config-row af-theme-row" },
-      h(
-        "div",
-        { class: "af-config-label" },
-        h("span", { class: "af-config-key" }, "Theme"),
-        h("span", { class: "af-config-purpose" }, "Color scheme for this browser. System follows your device setting.")
-      ),
-      h("div", { class: "af-config-control" }, select)
-    );
-    const disconnect2 = h("button", { type: "button", class: "af-ghost af-config-disconnect" }, "Log out");
-    disconnect2.addEventListener("click", () => this.actions.disconnect());
-    const tokenRow = h(
-      "div",
-      { class: "af-config-row af-disconnect-row" },
-      h(
-        "div",
-        { class: "af-config-label" },
-        h("span", { class: "af-config-key" }, "Saved token"),
-        h("span", { class: "af-config-purpose" }, "Forget the token saved in this browser and go back to the login screen.")
-      ),
-      h("div", { class: "af-config-control" }, disconnect2)
-    );
-    return [heading, row, tokenRow];
-  }
-  /** One key: its name, purpose, control, and — when it is the row just written
-   *  or just refused — the echo or the error. */
-  renderRow(e) {
-    const row = h("div", { class: "af-config-row" });
-    row.setAttribute("data-key", e.key);
-    const open = this.explainKey === e.key;
-    const caret = h("span", { class: "af-config-explain-caret" }, open ? "\u25BE" : "\u25B8");
-    caret.setAttribute("aria-hidden", "true");
-    const trigger = h(
-      "button",
-      {
-        type: "button",
-        class: "af-config-key af-config-explain-trigger",
-        title: "Which config layer supplied this value"
-      },
-      caret,
-      e.key
-    );
-    trigger.setAttribute("aria-expanded", String(open));
-    trigger.setAttribute("aria-controls", `af-config-explain-${e.key}`);
-    trigger.setAttribute("data-key", e.key);
-    trigger.addEventListener("click", () => this.toggleExplain(e.key));
-    const label = h(
-      "div",
-      { class: "af-config-label" },
-      trigger,
-      h("span", { class: "af-config-purpose" }, e.purpose)
-    );
-    row.append(label);
-    row.append(this.renderControl(e));
-    const marker = scopeLine(e);
-    if (marker !== "") {
-      row.append(h("div", { class: "af-config-scope" }, marker));
-    }
-    const status = this.status;
-    if (status && (status.key === e.key || status.key.startsWith(`${e.key}.`))) {
-      if (status.error !== "") {
-        row.append(h("div", { class: "af-config-error", role: "alert" }, status.error));
-      } else {
-        row.append(h("div", { class: "af-config-echo" }, `set ${status.key} = ${status.value}`));
-        if (status.notice !== "") {
-          row.append(h("div", { class: "af-config-notice" }, status.notice));
-        }
-      }
-    }
-    if (open) {
-      row.append(this.renderExplainSection(e));
-    }
-    return row;
-  }
-  /** The open provenance panel (#4803): the SAME candidate trace
-   *  `af config get --explain` prints — which on-disk layer won, and which were
-   *  shadowed, absent, or disallowed. The daemon computes the ResolvedValue;
-   *  this view only formats it, so the two surfaces cannot disagree about what
-   *  a layer did. Rendered only while the row's key trigger is open, so a closed
-   *  row carries no trace chrome. */
-  renderExplainSection(e) {
-    const section = h("div", { class: "af-config-explain", id: `af-config-explain-${e.key}` });
-    section.append(this.renderExplainBody());
-    return section;
-  }
-  toggleExplain(key) {
-    if (this.explainKey === key) {
-      this.explainKey = null;
-      this.explainResp = null;
-      this.explainError = "";
-      this.explainBusy = false;
-      this.rerenderKeepingUserState();
-      return;
-    }
-    this.explainKey = key;
-    this.explainResp = null;
-    this.explainError = "";
-    this.explainBusy = true;
-    const generation = ++this.explainGeneration;
-    this.rerenderKeepingUserState();
-    this.requestExplain(key, generation);
-  }
-  /** Fetches one key's trace into the open disclosure. update() calls this
-   *  without a generation when fresh manifest rows arrive (the trace re-resolves
-   *  in place); toggleExplain passes its own so a second open supersedes the
-   *  first. The settle check is the same either way: the answer paints only if
-   *  it is still the newest request for the row still open. */
-  requestExplain(key, generation) {
-    const gen = generation ?? ++this.explainGeneration;
-    void this.actions.explain(key).then((outcome) => {
-      if (gen !== this.explainGeneration || this.explainKey !== key) {
-        return;
-      }
-      this.explainBusy = false;
-      if (outcome.ok) {
-        this.explainResp = outcome.resp;
-        this.explainError = "";
-      } else {
-        this.explainResp = null;
-        this.explainError = outcome.error;
-      }
-      this.rerenderKeepingUserState();
-    });
-  }
-  /** The trace body for the open row: busy, refusal, or the ResolvedValue the
-   *  daemon answered — effective value, default, merge policy, then each
-   *  candidate's value, location, and verdict, plus per-leaf origins for
-   *  composite keys. */
-  renderExplainBody() {
-    const body = h("div", { class: "af-config-explain-body", role: "status" });
-    if (this.explainBusy) {
-      body.append(h("div", { class: "af-config-explain-line" }, "Resolving provenance\u2026"));
-      return body;
-    }
-    if (this.explainError !== "") {
-      body.append(h("div", { class: "af-config-error", role: "alert" }, this.explainError));
-      return body;
-    }
-    const v = this.explainResp?.explanation;
-    if (!v) {
-      body.append(h("div", { class: "af-config-error", role: "alert" }, "The daemon returned no explanation."));
-      return body;
-    }
-    body.append(
-      h("div", { class: "af-config-explain-effective" }, `${v.key} = ${explainValueText(v.key, v.value)}`),
-      h(
-        "div",
-        { class: "af-config-explain-line" },
-        v.default ? `default: ${v.default} \xB7 ` : "",
-        `policy: ${v.merge} \xB7 ${v.precedence.join(" < ")}`
-      )
-    );
-    for (const cand of v.candidates) {
-      const result = cand.reason !== "" ? `${cand.result} \xB7 ${cand.reason}` : cand.result;
-      const value = cand.present ? explainValueText(v.key, cand.value) : "\u2014";
-      const location2 = cand.path ? `${cand.path}:${cand.key_path}` : "compiled default";
-      body.append(
-        h(
-          "div",
-          { class: `af-config-explain-cand af-config-explain-${cand.result}` },
-          h("div", { class: "af-config-explain-layer" }, `${cand.layer}: ${result}`),
-          h("div", { class: "af-config-explain-src" }, `${value} \xB7 ${location2}`)
-        )
-      );
-    }
-    const origins = v.origins ?? {};
-    const leaves2 = Object.keys(origins).sort();
-    if (leaves2.length > 0) {
-      body.append(h("div", { class: "af-config-explain-line" }, "origins:"));
-      for (const leaf of leaves2) {
-        const origin = origins[leaf];
-        const location2 = origin.path ? `${origin.path}:${origin.key_path}` : "compiled default";
-        body.append(
-          h("div", { class: "af-config-explain-src" }, `${leaf}: ${origin.layer} \xB7 ${location2}`)
-        );
-      }
-    }
-    const projectScope = this.explainResp?.scope === "project" ? " \xB7 project scope" : "";
-    body.append(
-      h("div", { class: "af-config-explain-note" }, `On-disk sources \xB7 the running daemon's value was not checked${projectScope}.`)
-    );
-    return body;
-  }
-  /** The control for one key, chosen from the manifest's own description of it:
-   *  a picker when the values are enumerated, a checkbox for a bool, and a text
-   *  field otherwise. Structured rows use the compact JSON CurrentValue emits.
-   *
-   *  The enum and type come from the manifest; Go-side coverage separately pins
-   *  every global row to the real writer so a rendered field cannot dead-end at
-   *  a save the writer refuses. */
-  renderControl(e) {
-    const kind = controlKind(e);
-    if (kind === "checkbox") {
-      const box = h("input", { type: "checkbox", class: "af-config-check" });
-      box.checked = editBaseline(e) === "true";
-      box.setAttribute("aria-label", e.key);
-      box.addEventListener("change", () => this.commitSave(e.key, box.checked ? "true" : "false"));
-      return h("div", { class: "af-config-control" }, box);
-    }
-    if (kind === "select") {
-      const select = h("select", { class: "af-input af-config-input" });
-      select.setAttribute("aria-label", e.key);
-      for (const v of e.enum ?? []) {
-        const opt = h("option", { value: v }, v);
-        if (v === editBaseline(e)) {
-          opt.selected = true;
-        }
-        select.append(opt);
-      }
-      select.addEventListener("change", () => this.commitSave(e.key, select.value));
-      return h("div", { class: "af-config-control" }, select);
-    }
-    const input = h("input", { type: "text", class: "af-input af-config-input", autocomplete: "off" });
-    input.value = this.drafts.get(e.key) ?? editBaseline(e);
-    if (this.editing === e.key) {
-      this.editingInput = input;
-    }
-    if (this.restoreKey === e.key && this.editingInput === null) {
-      this.editingInput = input;
-    }
-    input.setAttribute("aria-label", e.key);
-    const save = h("button", { type: "button", class: "af-primary af-config-save" }, "Save");
-    const dirty = h("span", { class: "af-config-dirty", role: "status" }, "Unsaved");
-    const commit = () => {
-      if (!canCommit(input.value, editBaseline(e))) {
-        return;
-      }
-      this.commitSave(e.key, input.value);
-    };
-    const syncSave = () => {
-      save.disabled = !canCommit(input.value, editBaseline(e));
-      dirty.hidden = save.disabled;
-    };
-    input.addEventListener("input", () => {
-      this.editing = e.key;
-      this.drafts.set(e.key, input.value);
-      this.editingInput = input;
-      syncSave();
-    });
-    input.addEventListener("keydown", (ev) => {
-      if (ev.key === "Enter") {
-        ev.preventDefault();
-        commit();
-      }
-    });
-    save.addEventListener("click", commit);
-    syncSave();
-    return h("div", { class: "af-config-control" }, input, dirty, save);
-  }
-};
 
 // src/terminal-font.ts
 var WEB_ENTRY = "web";
@@ -15586,27 +14266,6 @@ function notifyState(env) {
   if (env.permission === "denied") return "blocked";
   return env.subscribed && env.permission === "granted" ? "on" : "off";
 }
-function notifyCopy(state, secure) {
-  switch (state) {
-    case "on":
-      return { status: "On", text: "This device is notified when a session starts to need you, and the app icon shows how many do." };
-    case "off":
-      return { status: "Off", text: "Get a notification on this device when a session starts to need you, and a count on the app icon. Nothing is sent until you turn it on." };
-    case "blocked":
-      return { status: "Blocked", text: "Notifications are blocked for this site. Allow them in the browser's site settings, then come back here." };
-    case "home-screen":
-      return {
-        status: "Needs the home screen",
-        text: "On iPhone and iPad, notifications work only in the app added to your home screen:",
-        steps: ["Tap Share in the browser.", "Choose Add to Home Screen.", "Open Agent Factory from your home screen, then turn notifications on there."]
-      };
-    case "unsupported":
-      return {
-        status: "Not available",
-        text: secure ? "This browser cannot show notifications from a web app." : "Notifications need a secure connection: open Agent Factory over HTTPS (or on localhost)."
-      };
-  }
-}
 function base64UrlToBytes(s) {
   const pad = "=".repeat((4 - s.length % 4) % 4);
   const bin = atob((s + pad).replace(/-/g, "+").replace(/_/g, "/"));
@@ -15648,31 +14307,60 @@ var browserDevice = {
   requestPermission: () => Notification.requestPermission(),
   badge: setBadge
 };
-var unconfirmedText = "Agent Factory could not confirm this device \u2014 try again.";
+var CHOICE_KEY = "af.notifications";
+var localChoice = {
+  get: () => {
+    try {
+      const v = localStorage.getItem(CHOICE_KEY);
+      return v === "on" || v === "off" ? v : null;
+    } catch {
+      return null;
+    }
+  },
+  set: (choice) => {
+    try {
+      localStorage.setItem(CHOICE_KEY, choice);
+    } catch {
+    }
+  }
+};
+function adoptLegacyChoice(state, permission) {
+  if (state === "on") return "on";
+  if (state === "blocked" || state === "off" && permission === "granted") return "off";
+  return null;
+}
 var NotificationsControl = class {
   constructor(opts) {
     this.opts = opts;
     this.device = opts.device ?? browserDevice;
-    this.statusEl = h("span", { class: "af-notify__status" });
-    const sep = h("span", { class: "af-notify__sep" }, " \xB7 ");
-    sep.setAttribute("aria-hidden", "true");
-    const btn = h("button", { type: "button", class: "af-ghost af-notify" }, icon("bell"), h("span", { class: "af-notify__label" }, "Notifications"), sep, this.statusEl);
-    btn.addEventListener("click", () => this.openDialog());
-    this.el = btn;
+    this.choices = opts.choices ?? localChoice;
     void this.refresh();
   }
-  el;
-  statusEl;
   device;
+  choices;
   state = "unsupported";
+  permission = "unavailable";
   secure = true;
   healed = false;
   unconfirmed = false;
+  resubscribed = false;
+  /** Asked on this page: once per page open even when nothing can be stored. */
+  asked = false;
+  /** The turn-on in flight, so two taps never run two against one subscription. */
+  enabling = null;
+  lastView = "";
   count = 0;
-  /** The background confirmation started by refresh, if any; tests await it. */
+  listener = null;
+  /** The background work refresh or a tap started, if any; tests await it. */
   healing = Promise.resolve();
   getState() {
     return this.state;
+  }
+  view() {
+    return { state: this.state, unconfirmed: this.state === "on" && this.unconfirmed, secure: this.secure, choice: this.choices.get() };
+  }
+  watch(listener) {
+    this.listener = listener;
   }
   /** The number of sessions that need the user. Shown on the icon only while
    *  notifications are on. */
@@ -15682,26 +14370,64 @@ var NotificationsControl = class {
   }
   /** Re-reads the state from the browser (local, no network). When this
    *  browser is subscribed, the daemon is told about it once per app open, in
-   *  the background, so a daemon that lost it learns it back. */
+   *  the background, so a daemon that lost it learns it back. A device whose
+   *  choice is on but holds no subscription, with permission already granted,
+   *  subscribes again without asking, once per app open. */
   async refresh() {
     const env = await this.device.env();
     this.secure = env.secure;
-    this.setState(notifyState(env));
-    if (this.state === "on" && !this.healed && this.opts.token() !== null) {
+    this.permission = env.permission;
+    const state = notifyState(env);
+    if (this.choices.get() === null) {
+      const legacy = adoptLegacyChoice(state, env.permission);
+      if (legacy) this.choices.set(legacy);
+    }
+    this.setState(state);
+    if (this.opts.token() === null) return this.state;
+    if (this.state === "on" && !this.healed) {
       this.healed = true;
       this.healing = this.heal().then(
         () => {
           this.unconfirmed = false;
-          this.paint();
+          this.changed();
         },
         () => {
           this.healed = false;
           this.unconfirmed = true;
-          this.paint();
+          this.changed();
         }
       );
+    } else if (this.state === "off" && env.permission === "granted" && this.choices.get() === "on" && !this.resubscribed) {
+      this.resubscribed = true;
+      this.healing = this.quietly(Promise.resolve("granted"));
     }
     return this.state;
+  }
+  /** The first tap in the app (#8901): a device that never chose is asked
+   *  once. Called from a capturing click listener, so the tap still does what
+   *  it was meant to; the question is asked synchronously, before any await.
+   *  A tap on the Configuration row itself is left to the row. */
+  onTap(target) {
+    if (this.asked || this.state !== "off" || this.permission !== "default" || this.choices.get() !== null) return;
+    if (!this.opts.ready() || this.opts.token() === null) return;
+    if (target?.closest?.(".af-notify-row")) return;
+    this.asked = true;
+    this.choices.set("off");
+    this.healing = this.quietly(this.device.requestPermission());
+  }
+  /** Turns on from a tap without a word on screen: a refusal or a failure
+   *  leaves the state to the Configuration row. */
+  async quietly(asked) {
+    this.resubscribed = true;
+    const run = this.enable(asked);
+    this.enabling = run;
+    try {
+      await run;
+    } catch {
+    } finally {
+      this.enabling = null;
+    }
+    await this.refresh().catch(() => this.state);
   }
   setState(next) {
     const was = this.state;
@@ -15709,14 +14435,15 @@ var NotificationsControl = class {
     if (next !== "on") this.unconfirmed = false;
     if (was === "on" && next !== "on") this.device.badge(0);
     if (next === "on") this.device.badge(this.count);
-    this.paint();
+    this.changed();
   }
-  paint() {
-    const status = this.state === "on" && this.unconfirmed ? "Not confirmed" : notifyCopy(this.state, this.secure).status;
-    this.statusEl.textContent = status;
-    this.el.title = `Notifications \xB7 ${status}`;
-    this.el.setAttribute("aria-label", `Notifications: ${status}`);
-    this.el.dataset.state = this.state;
+  /** Tells the row, only when what it shows changed. */
+  changed() {
+    const v = this.view();
+    const key = `${v.state}|${v.unconfirmed}|${v.secure}|${v.choice}`;
+    if (key === this.lastView) return;
+    this.lastView = key;
+    this.listener?.();
   }
   /** Subscribed under the daemon's current key, and the daemon told about it,
    *  so a lost store or a replaced key heals itself. Permission is already
@@ -15738,75 +14465,31 @@ var NotificationsControl = class {
     const json = sub.toJSON();
     await af("NotificationsSubscribe", { endpoint: json.endpoint, keys: { p256dh: json.keys?.p256dh, auth: json.keys?.auth } }, this.opts.token() ?? "");
   }
-  /** Opens from the state already known: a slow daemon never delays the tap. */
-  openDialog(note = "") {
-    const state = this.state;
-    const unconfirmed = state === "on" && this.unconfirmed;
-    const copy = notifyCopy(state, this.secure);
-    const primary = state === "off" ? "Turn on" : unconfirmed ? "Try again" : state === "on" ? "Send a test notification" : "";
-    const { handle, body, confirmBtn, cancelBtn } = modalChrome({
-      title: "Notifications",
-      confirmLabel: primary || "Close",
-      confirmClass: "af-primary",
-      onCancel: () => this.opts.close()
-    });
-    handle.el.dataset.notifyState = state;
-    body.append(h("p", { class: "af-modal-text" }, unconfirmed ? unconfirmedText : copy.text));
-    if (copy.steps) body.append(h("ol", { class: "af-notify__steps" }, ...copy.steps.map((s) => h("li", {}, s))));
-    if (state === "on") {
-      if (!unconfirmed) {
-        body.append(h(
-          "p",
-          { class: "af-modal-text af-notify__note" },
-          "A request answered elsewhere lowers the count when you next open the app."
-        ));
-      }
-      const off = h("button", { type: "button", class: "af-ghost af-notify__off" }, "Turn off");
-      off.addEventListener("click", () => void this.run(handle, () => this.turnOff(), "Notifications are off for this device."));
-      cancelBtn.parentNode?.insertBefore(off, cancelBtn);
-    }
-    if (note) body.append(h("p", { class: "af-modal-text af-notify__result", role: "status" }, note));
-    cancelBtn.textContent = "Close";
-    if (!primary) {
-      confirmBtn.hidden = true;
-    }
-    confirmBtn.addEventListener("click", (e) => {
-      e.preventDefault();
-      if (state === "off") {
-        const asked = this.device.requestPermission();
-        void this.run(handle, () => this.turnOn(asked), "");
-      } else if (unconfirmed) {
-        void this.run(handle, () => this.confirm(), "This device is confirmed.");
-      } else if (state === "on") {
-        void this.run(handle, () => this.test(), "");
-      } else {
-        this.opts.close();
-      }
-    });
-    this.opts.open(handle);
-  }
-  /** Runs one action with the dialog busy; on success reopens it in the new
-   *  state (with a note), on failure shows the error in place. */
-  async run(handle, action, done) {
-    handle.setBusy(true);
-    handle.setError(null);
+  /** Each verb re-reads the state when it settles, so the row repaints. */
+  async settle(action) {
     try {
-      const note = await action() || done;
-      await this.refresh();
-      handle.setBusy(false);
-      this.opts.close();
-      this.openDialog(note);
-    } catch (err) {
-      handle.setBusy(false);
-      handle.setError(err instanceof Error ? err.message : String(err));
-      await this.refresh();
+      return await action;
+    } finally {
+      await this.refresh().catch(() => this.state);
     }
   }
-  async turnOn(asked) {
+  turnOn() {
+    if (this.enabling) return this.enabling;
+    this.resubscribed = true;
+    const asked = this.permission === "granted" ? Promise.resolve("granted") : this.device.requestPermission();
+    const run = this.settle(this.enable(asked)).finally(() => {
+      this.enabling = null;
+    });
+    this.enabling = run;
+    return run;
+  }
+  async enable(asked) {
     const permission = await asked;
     if (permission !== "granted") {
+      this.choices.set("off");
       throw new Error(permission === "denied" ? "Notifications were blocked. Allow them in the browser's site settings." : "Notifications were not allowed.");
     }
+    this.choices.set("on");
     const sub = await this.underKey(await this.device.current());
     try {
       await this.send(sub);
@@ -15819,22 +14502,32 @@ var NotificationsControl = class {
     this.unconfirmed = false;
     return "Notifications are on. Send a test to check this device.";
   }
-  async confirm() {
+  confirm() {
+    return this.settle(this.confirmNow());
+  }
+  turnOff() {
+    return this.settle(this.turnOffNow());
+  }
+  test() {
+    return this.settle(this.testNow());
+  }
+  async confirmNow() {
     await this.heal();
     this.healed = true;
     this.unconfirmed = false;
-    return "";
+    return "This device is confirmed.";
   }
-  async turnOff() {
+  async turnOffNow() {
+    this.choices.set("off");
     const sub = await this.device.current();
     if (sub) {
       const endpoint = sub.endpoint;
       await sub.unsubscribe();
       await af("NotificationsUnsubscribe", { endpoint }, this.opts.token() ?? "");
     }
-    return "";
+    return "Notifications are off for this device.";
   }
-  async test() {
+  async testNow() {
     const sub = await this.device.current();
     if (!sub) throw new Error("This device is no longer subscribed. Turn notifications on again.");
     const r = await af("NotificationsTest", { endpoint: sub.endpoint }, this.opts.token() ?? "");
@@ -19979,6 +18672,53 @@ function projectColorRow(current, label, onPick) {
   return row;
 }
 
+// src/config_slot.ts
+var CONFIG_VIEW_FAILED = "Couldn't load Configuration \u2014 check the connection and try again.";
+function configViewLoader(load = () => importLazyChunk("./lazy/config-view.js")) {
+  return chunkLoader(load);
+}
+var ConfigSlot = class {
+  constructor(actions2, load = configViewLoader()) {
+    this.actions = actions2;
+    this.load = load;
+    this.placeholder = h("section", { class: "af-config" });
+    this.placeholder.setAttribute("aria-label", "Config");
+    this.placeholder.hidden = true;
+  }
+  placeholder;
+  pane = null;
+  args = null;
+  /** The view's element: the placeholder until the chunk has loaded. */
+  get el() {
+    return this.pane?.el ?? this.placeholder;
+  }
+  update(...args) {
+    this.args = args;
+    this.pane?.update(...args);
+  }
+  /** Shows or hides the view; the first show fetches the chunk. */
+  setHidden(hidden) {
+    this.el.hidden = hidden;
+    if (!hidden && !this.pane) this.fetch();
+  }
+  fetch() {
+    this.placeholder.replaceChildren(h("p", { class: "af-config-empty", role: "status" }, "Loading\u2026"));
+    this.load((m) => {
+      if (this.pane) return;
+      const pane = new m.ConfigPane(this.actions);
+      pane.el.hidden = this.placeholder.hidden;
+      if (this.args) pane.update(...this.args);
+      this.placeholder.parentNode?.insertBefore(pane.el, this.placeholder);
+      this.placeholder.remove();
+      this.pane = pane;
+    }, () => true, () => {
+      const retry = h("button", { type: "button", class: "af-ghost" }, "Try again");
+      retry.addEventListener("click", () => this.fetch());
+      this.placeholder.replaceChildren(h("p", { class: "af-config-empty", role: "alert" }, CONFIG_VIEW_FAILED), retry);
+    });
+  }
+};
+
 // src/docs_shortcut.ts
 function docsTabIndexes(tabs) {
   const out = [];
@@ -20531,12 +19271,12 @@ function keysOpenButton(phone, onPress) {
   return { el: el2, dispose: () => phone.removeEventListener("change", syncHidden) };
 }
 var AppShell = class {
-  constructor(actions2, termHost2, modalHost2, installEl, notifyEl) {
+  constructor(actions2, termHost2, modalHost2, installEl, notifications) {
     this.actions = actions2;
     this.termHost = termHost2;
     this.modalHost = modalHost2;
     this.installEl = installEl;
-    this.notifyEl = notifyEl;
+    this.notifications = notifications;
     const { el: viewNav, tabs } = viewNavigation((view) => this.switchView(view));
     this.viewTabs = tabs;
     this.viewNav = viewNav;
@@ -20563,15 +19303,35 @@ var AppShell = class {
     this.projectMenu.setAttribute("aria-label", "Switch project");
     this.projectMenu.hidden = true;
     this.projectSwitchWrap = h("div", { class: "af-project-switch-wrap" }, this.projectSwitchBtn, this.projectMenu);
-    this.projectSwitchWrap.addEventListener("keydown", (e) => {
-      if (e.key !== "Escape" || !this.projectMenuOpen) return;
-      e.preventDefault();
+    this.railProjectName = h("span", { class: "af-rail-project-name" }, "\u2014");
+    this.railProjectBtn = h(
+      "button",
+      { type: "button", class: "af-rail-project" },
+      this.railProjectName,
+      icon("chevron-down", "af-project-caret")
+    );
+    this.railProjectBtn.setAttribute("aria-haspopup", "listbox");
+    this.railProjectBtn.setAttribute("aria-expanded", "false");
+    this.railProjectBtn.setAttribute("aria-label", "Switch project");
+    this.railProjectBtn.addEventListener("click", (e) => {
       e.stopPropagation();
-      this.closeProjectMenu();
-      this.projectSwitchBtn.focus();
+      if (this.projectMenuOpen && this.railProjectSlot.contains(this.projectMenu)) this.closeProjectMenu();
+      else this.openProjectMenu(true);
     });
+    this.railProjectSlot = h("div", { class: "af-rail-project-slot" });
+    this.phone.addEventListener("change", () => this.closeRailProjectMenuOffPhone());
+    for (const [wrap, btn] of [[this.projectSwitchWrap, this.projectSwitchBtn], [this.railProjectSlot, this.railProjectBtn], [this.railProjectBtn, this.railProjectBtn]]) {
+      wrap.addEventListener("keydown", (e) => {
+        if (e.key !== "Escape" || !this.projectMenuOpen) return;
+        e.preventDefault();
+        e.stopPropagation();
+        this.closeProjectMenu();
+        btn.focus();
+      });
+    }
     document.addEventListener("click", (e) => {
-      if (this.projectMenuOpen && !this.projectSwitchWrap.contains(e.target)) {
+      const t = e.target;
+      if (this.projectMenuOpen && !this.projectSwitchWrap.contains(t) && !this.railProjectSlot.contains(t) && !this.railProjectBtn.contains(t)) {
         this.closeProjectMenu();
       }
     });
@@ -20590,7 +19350,6 @@ var AppShell = class {
     });
     this.appControls = appbarControls([
       ...this.installEl ? [this.installEl] : [],
-      ...this.notifyEl ? [this.notifyEl] : [],
       this.keysButton.el
     ], this.phone, () => {
     }, () => {
@@ -20654,6 +19413,7 @@ var AppShell = class {
       "div",
       { class: "af-rail-head" },
       h("span", { class: "af-rail-title" }, "Sessions"),
+      this.railProjectBtn,
       this.railCount,
       h("div", { class: "af-rail-head-actions" }, this.filterWrap, newBtn)
     );
@@ -20674,7 +19434,7 @@ var AppShell = class {
     this.railList = h("ul", { class: "af-rail-list" });
     this.railList.setAttribute("role", "listbox");
     this.railList.setAttribute("aria-label", "Sessions");
-    const rail = h("nav", { class: "af-rail", id: "af-rail" }, railHead, this.railConn, this.railAttention, this.railList);
+    const rail = h("nav", { class: "af-rail", id: "af-rail" }, railHead, this.railProjectSlot, this.railConn, this.railAttention, this.railList);
     this.main = h("section", { class: "af-main" });
     this.navScrim = h("div", { class: "af-nav-scrim" });
     this.navScrim.setAttribute("aria-hidden", "true");
@@ -20689,7 +19449,7 @@ var AppShell = class {
       trigger: (task) => this.actions.triggerTask(task),
       remove: (task) => this.actions.removeTask(task)
     });
-    this.configPane = new ConfigPane({
+    this.configPane = new ConfigSlot({
       save: (key, value) => this.actions.setConfigValue(key, value),
       openAssistant: () => this.actions.openConfigAssistant(),
       explain: (key) => this.actions.explainConfig(key),
@@ -20703,7 +19463,8 @@ var AppShell = class {
         remove: (name, clearDefault) => this.actions.hostRemove(name, clearDefault)
       },
       setTheme: (choice) => this.actions.setTheme(choice),
-      disconnect: () => this.actions.disconnect()
+      disconnect: () => this.actions.disconnect(),
+      notifications: this.notifications
     });
     const viewport = h("div", { class: "af-viewport" }, this.sessionsBody, this.tasksPane.el, this.configPane.el);
     this.toast = h("div", { class: "af-toast" });
@@ -20764,6 +19525,7 @@ var AppShell = class {
   keysButton;
   sessionsBody;
   tasksPane;
+  /** The Configuration view, a lazy chunk loaded on first show (#8901). */
   configPane;
   lastView = null;
   lastTasks = null;
@@ -20778,6 +19540,12 @@ var AppShell = class {
   projectSwitchName;
   projectMenu;
   projectMenuOpen = false;
+  // The phone drawer's project name (#8900): a second button onto the SAME menu.
+  // Opened from there, the menu moves under the drawer's heading; closing it
+  // puts it back in the switcher, so there is only ever one list.
+  railProjectBtn;
+  railProjectName;
+  railProjectSlot;
   // Change-detection for the switcher label + menu: rebuilt only when the session set,
   // the task set, or the selected project changes (the counts + the current-item
   // highlight; the task set can add/drop a task-only project).
@@ -21023,7 +19791,7 @@ var AppShell = class {
       this.lastView = state.view;
       this.sessionsBody.hidden = state.view !== "sessions";
       this.tasksPane.el.hidden = state.view !== "tasks";
-      this.configPane.el.hidden = state.view !== "config";
+      this.configPane.setHidden(state.view !== "config");
       for (const [v, tab] of this.viewTabs) {
         tab.classList.toggle("af-viewtab-active", v === state.view);
         tab.setAttribute("aria-selected", v === state.view ? "true" : "false");
@@ -21530,6 +20298,7 @@ var AppShell = class {
     const summaries = projectSummaries(state.sessions, state.tasks, state.registeredProjects.map((p) => p.root));
     const current = state.selectedProject;
     this.projectSwitchName.textContent = current ? projectName(current) : "No project";
+    this.railProjectName.textContent = this.projectSwitchName.textContent;
     this.projectSwitchBtn.disabled = false;
     const children = [h("div", { class: "af-project-menu-label" }, "Switch project")];
     if (summaries.length === 0) {
@@ -21597,7 +20366,7 @@ var AppShell = class {
       footChildren.push(del);
     }
     children.push(h("div", { class: "af-project-menu-foot" }, ...footChildren));
-    const focusFallback = this.projectSwitchBtn.getClientRects().length ? this.projectSwitchBtn : this.appControls.trigger;
+    const focusFallback = this.railProjectSlot.contains(this.projectMenu) ? this.railProjectBtn : this.projectSwitchBtn.getClientRects().length ? this.projectSwitchBtn : this.appControls.trigger;
     replaceProjectMenuChildren(this.projectMenu, children, focusFallback);
   }
   /** The project whose Space press is armed, awaiting its release (see projectItem). */
@@ -21728,14 +20497,21 @@ var AppShell = class {
       this.openProjectMenu();
     }
   }
-  openProjectMenu() {
+  closeRailProjectMenuOffPhone() {
+    if (!this.phone.matches && this.railProjectSlot.contains(this.projectMenu)) this.closeProjectMenu();
+  }
+  /** Opens the one project menu under the app bar's switcher, or, from the
+   *  phone drawer's heading (#8900), under that heading instead. */
+  openProjectMenu(inRail = false) {
     if (this.projectSwitchBtn.disabled) {
       return;
     }
+    this.closeProjectMenu();
     this.closeFilterMenu();
+    if (inRail) this.railProjectSlot.append(this.projectMenu);
     this.projectMenuOpen = true;
     this.projectMenu.hidden = false;
-    this.projectSwitchBtn.setAttribute("aria-expanded", "true");
+    (inRail ? this.railProjectBtn : this.projectSwitchBtn).setAttribute("aria-expanded", "true");
   }
   closeProjectMenu() {
     if (!this.projectMenuOpen) {
@@ -21744,6 +20520,8 @@ var AppShell = class {
     this.projectMenuOpen = false;
     this.projectMenu.hidden = true;
     this.projectSwitchBtn.setAttribute("aria-expanded", "false");
+    this.railProjectBtn.setAttribute("aria-expanded", "false");
+    if (this.projectMenu.parentNode !== this.projectSwitchWrap) this.projectSwitchWrap.append(this.projectMenu);
   }
   renderMain(state) {
     this.sessionFirst?.setActive(false);
@@ -22958,6 +21736,120 @@ function parseProposalChange(ev) {
   return { repoId: str(d.repo_id), slug, doc: str(d.doc), commit: str(d.commit), author: str(d.author) };
 }
 
+// src/proposal_modal.ts
+function proposalModal(opts) {
+  const { handle, body, confirmBtn } = modalChrome({
+    title: `Proposal \xB7 ${opts.sessionTitle}`,
+    confirmLabel: "Start",
+    confirmClass: "af-primary",
+    onCancel: opts.onCancel
+  });
+  let busy = false;
+  const rowButtons = [];
+  let detachBtn = null;
+  const slugInput = h("input", {
+    type: "text",
+    class: "af-input",
+    placeholder: "auth-rework",
+    autocomplete: "off"
+  });
+  slugInput.setAttribute("aria-label", "New proposal name");
+  const syncSubmit = () => {
+    confirmBtn.disabled = busy || slugInput.value.trim() === "";
+    if (detachBtn) {
+      detachBtn.disabled = busy;
+    }
+    for (const btn of rowButtons) {
+      btn.disabled = busy || btn.dataset.current === "true";
+    }
+  };
+  const chromeSetBusy = handle.setBusy.bind(handle);
+  handle.setBusy = (b) => {
+    busy = b;
+    chromeSetBusy(b);
+    syncSubmit();
+  };
+  slugInput.addEventListener("input", syncSubmit);
+  let attached = [...opts.attached];
+  const attachedSlot = h("div");
+  const renderAttached = () => {
+    detachBtn = null;
+    attachedSlot.replaceChildren();
+    if (attached.length === 0) {
+      return;
+    }
+    detachBtn = h("button", { type: "button", class: "af-ghost af-prop-detach" }, "Detach");
+    detachBtn.title = "Remove this session's proposal attachment and close its Proposal tab";
+    detachBtn.addEventListener("click", () => opts.onDetach());
+    attachedSlot.append(
+      h(
+        "p",
+        { class: "af-modal-text af-prop-attached" },
+        `Attached to ${attached.map((s) => `\u201C${s}\u201D`).join(", ")} \xB7 starting or attaching another moves the session `,
+        detachBtn
+      )
+    );
+    syncSubmit();
+  };
+  const list = h("div", { class: "af-prop-list", role: "listbox" });
+  list.setAttribute("aria-label", "Existing proposals");
+  const listNote = h("p", { class: "af-prop-note", role: "status" }, "Loading\u2026");
+  const renderRows = (rows) => {
+    attached = rows.filter((r) => r.attachedSessions.includes(opts.sessionTitle) || r.attachedSessions.includes(opts.sessionId)).map((r) => r.slug);
+    renderAttached();
+    rowButtons.length = 0;
+    list.replaceChildren();
+    for (const row of rows) {
+      const current = attached.includes(row.slug);
+      const item = h(
+        "button",
+        { type: "button", class: "af-prop-item", role: "option" },
+        h(
+          "span",
+          { class: "af-prop-name" },
+          h("span", { class: "af-prop-text" }, row.slug)
+        ),
+        h(
+          "span",
+          { class: "af-prop-meta" },
+          `${row.docs.length} doc${row.docs.length === 1 ? "" : "s"}` + (row.attachedSessions.length > 0 ? ` \xB7 ${row.attachedSessions.join(", ")}` : "") + (current ? " \xB7 attached" : "")
+        )
+      );
+      item.dataset.current = String(current);
+      item.setAttribute("aria-selected", String(current));
+      item.addEventListener("click", () => opts.onAttach(row.slug));
+      rowButtons.push(item);
+      list.append(h("div", { class: "af-prop-row" }, item));
+    }
+    listNote.textContent = rows.length === 0 ? "No proposals yet \u2014 start one above." : "";
+    syncSubmit();
+  };
+  void opts.loadProposals().then(renderRows).catch((e) => {
+    listNote.textContent = `Could not load proposals: ${errorText(e)}`;
+  });
+  body.append(
+    attachedSlot,
+    field("New proposal", slugInput),
+    h("p", { class: "af-modal-hint" }, "Creates the proposal from the doc templates and attaches the session \u2014 its docs open beside the agent."),
+    h("span", { class: "af-modal-label" }, "Attach an existing proposal"),
+    list,
+    listNote
+  );
+  renderAttached();
+  asForm(handle.el.firstElementChild, () => {
+    const slug = slugInput.value.trim();
+    if (slug === "") {
+      handle.setError("Name the proposal.");
+      return;
+    }
+    handle.setError(null);
+    opts.onStart(slug);
+  });
+  syncSubmit();
+  queueMicrotask(() => slugInput.focus());
+  return handle;
+}
+
 // src/questions.ts
 function answerWords(q) {
   const a = q.answer;
@@ -23298,12 +22190,17 @@ var accountLogin = null;
 var installAffordance = new InstallAffordance();
 var notificationsControl = new NotificationsControl({
   token: () => token,
-  open: (m) => openModal(m, true),
-  close: () => closeModal()
+  ready: () => store.get().phase === "app"
 });
+var notifyPhase = store.get().phase;
 store.subscribe((state) => {
   if (state.phase === "app") notificationsControl.setCount(state.sessions.filter(hasAttention).length);
+  if (state.phase !== notifyPhase) {
+    notifyPhase = state.phase;
+    if (state.phase === "app") void notificationsControl.refresh();
+  }
 });
+document.addEventListener("click", (e) => notificationsControl.onTap(e.target), true);
 document.addEventListener("visibilitychange", () => {
   if (document.visibilityState !== "visible") return;
   resetBadgeMemo();
@@ -23382,7 +22279,7 @@ function rerender() {
     return;
   }
   if (!shell) {
-    shell = new AppShell(actions, termHost, modalHost, installAffordance.el, notificationsControl.el);
+    shell = new AppShell(actions, termHost, modalHost, installAffordance.el, notificationsControl);
     root.replaceChildren(shell.el);
   }
   if (!resolvingRoute && state.selectedId !== routeSelection) {
@@ -25393,25 +24290,17 @@ function doProposal() {
     return notes.length ? `${verbName} \u2014 ${notes.join("; ")}` : null;
   };
   const loadProposalList = () => token === null ? Promise.reject(new Error("not authorized")) : listProposals(sessionId, token);
-  const generation = modalGeneration;
-  const was = modal;
-  loadProposalModal(
-    ({ proposalModal }) => openModal(proposalModal({
-      sessionTitle: sel.title,
-      sessionId,
-      attached,
-      loadProposals: loadProposalList,
-      onStart: (slug) => run((tok) => startProposal(sessionId, slug, tok), attachNote("Proposal started")),
-      onAttach: (slug) => run((tok) => attachProposal(sessionId, slug, tok), attachNote("Attached")),
-      onDetach: () => run((tok) => detachProposal(sessionId, tok), () => null),
-      onCancel: closeModal
-    })),
-    () => token !== null && modalGeneration === generation && modal === was,
-    () => showTransientNotice(PROPOSAL_DIALOG_FAILED, false)
-  );
+  openModal(proposalModal({
+    sessionTitle: sel.title,
+    sessionId,
+    attached,
+    loadProposals: loadProposalList,
+    onStart: (slug) => run((tok) => startProposal(sessionId, slug, tok), attachNote("Proposal started")),
+    onAttach: (slug) => run((tok) => attachProposal(sessionId, slug, tok), attachNote("Attached")),
+    onDetach: () => run((tok) => detachProposal(sessionId, tok), () => null),
+    onCancel: closeModal
+  }));
 }
-var loadProposalModal = chunkLoader(() => importLazyChunk("./lazy/proposal-modal.js"));
-var PROPOSAL_DIALOG_FAILED = "Couldn't load the proposal dialog \u2014 check the connection and click again to retry.";
 function doRemoveTask(task) {
   const tok = token;
   if (tok === null) {

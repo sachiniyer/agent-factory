@@ -173,7 +173,7 @@ import { captureTabDeleteTarget } from "./tab_delete_target.js";
 import { type AccountsResponse, type DaemonHealth, type HostEntry, type SessionData, type SkippedRepo, TabKind, type TaskData, type WireEvent } from "./types.js";
 import { publishProposalChange, publishProposalResync } from "./docs_tab.js";
 import { attachProposal, detachProposal, listProposals, parseProposalChange, startProposal, type ProposalSummary } from "./proposal_api.js";
-import { chunkLoader, importLazyChunk } from "./chunk_loader.js";
+import { proposalModal } from "./proposal_modal.js";
 import { QUESTIONS_POLL_MS, QuestionsSync } from "./questions_sync.js";
 import { AnsweredSync } from "./answered_sync.js";
 import type { AnswerInput, QuestionEntry } from "./questions.js";
@@ -379,15 +379,25 @@ const installAffordance = new InstallAffordance();
 // project, kept by the control and shown only while notifications are on. It
 // is written whenever the sessions change and again when the page comes back
 // into view: a push can only raise it, so a request answered elsewhere is
-// corrected here.
+// corrected here. Its row is in the Configuration view (#8901), but the
+// control lives here, so the badge works with that view never opened.
 const notificationsControl = new NotificationsControl({
   token: () => token,
-  open: (m) => openModal(m, true),
-  close: () => closeModal(),
+  ready: () => store.get().phase === "app",
 });
+let notifyPhase = store.get().phase;
 store.subscribe((state) => {
   if (state.phase === "app") notificationsControl.setCount(state.sessions.filter(hasAttention).length);
+  // Past the login screen the daemon can be told about this device.
+  if (state.phase !== notifyPhase) {
+    notifyPhase = state.phase;
+    if (state.phase === "app") void notificationsControl.refresh();
+  }
 });
+// On by default (#8901): a device that never chose is asked once, from its
+// first tap in the app. A capturing listener that cancels nothing, so the tap
+// still does what it was meant to; the browser accepts the question only from a tap.
+document.addEventListener("click", (e) => notificationsControl.onTap(e.target), true);
 document.addEventListener("visibilitychange", () => {
   if (document.visibilityState !== "visible") return;
   resetBadgeMemo();
@@ -503,7 +513,7 @@ function rerender(): void {
     return;
   }
   if (!shell) {
-    shell = new AppShell(actions, termHost, modalHost, installAffordance.el, notificationsControl.el);
+    shell = new AppShell(actions, termHost, modalHost, installAffordance.el, notificationsControl);
     root.replaceChildren(shell.el);
   }
   // Unrelated event paints must not overwrite a hashchange queued by the browser.
@@ -3828,11 +3838,7 @@ function doProposal(): void {
   const loadProposalList = (): Promise<ProposalSummary[]> =>
     token === null ? Promise.reject(new Error("not authorized")) : listProposals(sessionId, token);
 
-  // The dialog is a lazy chunk (lazy/proposal-modal.js), loaded on its first
-  // opening like the move dialog; it left the shell to make room for #8902.
-  const generation = modalGeneration;
-  const was = modal;
-  loadProposalModal(({ proposalModal }) => openModal(proposalModal({
+  openModal(proposalModal({
     sessionTitle: sel.title,
     sessionId,
     attached,
@@ -3841,13 +3847,8 @@ function doProposal(): void {
     onAttach: (slug) => run((tok) => attachProposal(sessionId, slug, tok), attachNote("Attached")),
     onDetach: () => run((tok) => detachProposal(sessionId, tok), () => null),
     onCancel: closeModal,
-  })), () => token !== null && modalGeneration === generation && modal === was,
-  () => showTransientNotice(PROPOSAL_DIALOG_FAILED, false));
+  }));
 }
-
-/** The proposal dialog's chunk, loaded the first time one opens. */
-const loadProposalModal = chunkLoader(() => importLazyChunk<typeof import("./proposal_modal.js")>("./lazy/proposal-modal.js"));
-const PROPOSAL_DIALOG_FAILED = "Couldn't load the proposal dialog — check the connection and click again to retry.";
 
 /** Removes a task (RemoveTask), then refetches. Keys off the stable id. */
 function doRemoveTask(task: TaskData): void {

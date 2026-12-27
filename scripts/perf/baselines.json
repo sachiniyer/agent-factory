@@ -198,6 +198,26 @@
         "stddev": 0,
         "margin": 114.25
     },
+    "configview_raw_bytes": {
+        "baseline": 38324,
+        "samples": [
+            38324,
+            38324,
+            38324
+        ],
+        "stddev": 0,
+        "margin": 1916.2
+    },
+    "configview_gzip_bytes": {
+        "baseline": 11723,
+        "samples": [
+            11723,
+            11723,
+            11723
+        ],
+        "stddev": 0,
+        "margin": 586.15
+    },
     "mermaid_raw_bytes": {
         "baseline": 3442877,
         "samples": [
@@ -219,43 +239,23 @@
         "margin": 47415
     },
     "imagepaste_raw_bytes": {
-        "baseline": 1772,
+        "baseline": 1798,
         "samples": [
-            1772,
-            1772,
-            1772
+            1798,
+            1798,
+            1798
         ],
         "stddev": 0,
-        "margin": 88.6
+        "margin": 89.9
     },
     "imagepaste_gzip_bytes": {
-        "baseline": 1051,
+        "baseline": 1058,
         "samples": [
-            1051,
-            1051,
-            1051
+            1058,
+            1058,
+            1058
         ],
         "stddev": 0,
-        "margin": 52.55
-    },
-    "proposalmodal_raw_bytes": {
-        "baseline": 8214,
-        "samples": [
-            8214,
-            8214,
-            8214
-        ],
-        "stddev": 0,
-        "margin": 410.7
-    },
-    "proposalmodal_gzip_bytes": {
-        "baseline": 3259,
-        "samples": [
-            3259,
-            3259,
-            3259
-        ],
-        "stddev": 0,
-        "margin": 162.95
+        "margin": 52.9
     }
 }

@@ -109,6 +109,8 @@ under the `perf-baselines` artifact.
 | movemodal_gzip_bytes | 4649.000 | 4649.000–4649.000 | 0.000 | 4881.450 |
 | maillist_raw_bytes | 4954.000 | 4954.000–4954.000 | 0.000 | 5201.700 |
 | maillist_gzip_bytes | 2285.000 | 2285.000–2285.000 | 0.000 | 2399.250 |
+| configview_raw_bytes | 38324.000 | 38324.000–38324.000 | 0.000 | 40240.200 |
+| configview_gzip_bytes | 11723.000 | 11723.000–11723.000 | 0.000 | 12309.150 |
 | mermaid_raw_bytes | 3442877.000 | 3442877.000–3442877.000 | 0.000 | 3615020.850 |
 | mermaid_gzip_bytes | 948300.000 | 948300.000–948300.000 | 0.000 | 995715.000 |
 | first_terminal_ms | 2870.417 | 2675.500–3033.000 | 118.562 | 5740.833 |
@@ -214,6 +216,26 @@ Docs editor and the small chunks that were already there. Its baseline is
 `AF_UPDATE_GOLDENS=1 make perf-container` run on this PR printed), three
 identical samples, margin baseline x 0.05. The shell is 306,912 gzip, under
 its unchanged 307,003.2 budget. No other baseline moves.
+
+### Configuration view lazy chunk provenance (#8901)
+
+#8901 moves the notification setting from the app bar into the Configuration
+view as a "Notifications on this device" row. The shell stood at 306,908
+gzip, 95 under its 307,003.2 budget, with the session tree (#8899) queued
+behind it. Rather than add the row to the shell, the whole Configuration view
+left it: `web/src/config.ts` with its Hosts, Accounts and Usage sections and
+the new row (`web/src/notify_row.ts`) is built as
+`web/dist/lazy/config-view.js` and loaded by `config_slot.ts` through
+`chunk_loader.ts` the first time the view is shown. The notifications control
+(`notifications.ts`: the state, the subscription, the first-tap question and
+the badge) stays in the shell, so the badge works with the view never opened.
+
+The shell went from 306,908 to **292,446** gzip (−14,462), under its
+unchanged 307,003.2 budget. The chunk is measured under its own
+`configview_*` keys, like `maillist_*`, so `lazy_*` is unchanged at 134,183.
+Its baseline is **38,324 raw / 11,723 gzip**, the deterministic byte sum from
+`bundleBytes` in `scripts/perf/check.mjs` over the rebuilt `web/dist`, three
+identical samples, margin baseline x 0.05. No other baseline moves.
 
 ### Mermaid lazy chunk provenance (#6642)
 
