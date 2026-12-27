@@ -52,7 +52,9 @@ func (m *Manager) resolveIdleLiveness(instance *session.Instance, content string
 	if instance.StreamsViaAgentServer() {
 		sight = m.limitDetector.Load().SightZoneUnknown
 	}
-	if s := sight(content, agent, nowFunc()); s.Hit {
+	// A claude transcript showing a standing refusal for this run overrules a
+	// screen that reads the message as history (#8890).
+	if s := withClaudeTranscript(sight(content, agent, nowFunc()), instance, nowFunc()); s.Hit {
 		// A Claude session's own transcript is the authoritative reset source
 		// (#6944): its refusal record carries the wall's instant in epoch
 		// seconds, so a banner whose pane parse resolved the wrong zone — or

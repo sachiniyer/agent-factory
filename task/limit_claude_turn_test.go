@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/sachiniyer/agent-factory/session"
 	"github.com/sachiniyer/agent-factory/session/tmux"
 )
 
@@ -146,5 +147,100 @@ func TestClaudeLimitWithoutLaterTurnKeepsTodaysReading(t *testing.T) {
 		if s := det.Sight(screen, tmux.ProgramClaude, claudeTurnNow()); !s.Hit {
 			t.Errorf("%s: want today's reading (a limit), got %s", name, claudeSightingBrief(s))
 		}
+	}
+}
+
+// The Codex finding on #8889, for claude: a resumed claude turn that hits a
+// second wall with the same reset phrase is a new wall, not residue of the
+// first — through the real path: Sight, park, the resume's clear, Sight
+// again, then the residue verdict. The history filter must not shrink the
+// count that tells the two apart.
+func TestClaudeSecondWallSamePhraseIsNotResidue(t *testing.T) {
+	const wall = "  ⎿  You've hit your 5-hour limit · resets in 2 hours\n"
+	turn := "\n❯ continue\n\n● Picking up where I stopped.\n"
+	for name, tc := range map[string]struct{ first, second string }{
+		"first wall at the top of the pane": {
+			first:  wall + claudeIdleComposer(t),
+			second: wall + turn + wall + claudeIdleComposer(t),
+		},
+		"first wall below other output": {
+			first:  "❯ fix the flaky test\n● Running the suite.\n" + wall + claudeIdleComposer(t),
+			second: "❯ fix the flaky test\n● Running the suite.\n" + wall + turn + wall + claudeIdleComposer(t),
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			det := NewLimitDetector(nil)
+			now := time.Now().Add(-3 * time.Hour) // the residue verdict reads the real clock
+			inst := &session.Instance{Title: "s", Program: tmux.ProgramClaude}
+			s1 := det.Sight(tc.first, tmux.ProgramClaude, now)
+			if !s1.Hit {
+				t.Fatalf("first wall: want a limit, got %s", claudeSightingBrief(s1))
+			}
+			inst.SetLimitReachedAtEvidence(s1.ResetAt, s1.Evidence,
+				session.LimitBanner{Prefix: s1.BannerPrefix, Count: s1.BannerCount}, false)
+			now = time.Now()
+			inst.ClearLimitReachedSent()
+
+			s2 := det.Sight(tc.second, tmux.ProgramClaude, now)
+			if !s2.Hit || s2.Evidence != s1.Evidence || s2.BannerCount != 2 {
+				t.Fatalf("second wall: want a limit with the same phrase and both banners counted, got %s", claudeSightingBrief(s2))
+			}
+			residue, _ := inst.LimitSightingIsResidue(now, s2.BannerPrefix, s2.BannerCount,
+				s2.Evidence, s2.BannerText, s2.DatedReset(), false)
+			if residue {
+				t.Fatalf("the second wall was read as residue of the first: first=%s second=%s", claudeSightingBrief(s1), claudeSightingBrief(s2))
+			}
+			// Control: the first wall alone, after its reset, is residue.
+			if residue, _ := inst.LimitSightingIsResidue(now, s1.BannerPrefix, s1.BannerCount,
+				s1.Evidence, s1.BannerText, s1.DatedReset(), false); !residue {
+				t.Fatal("control: the first wall re-read after its reset must be residue")
+			}
+		})
+	}
+}
+
+// Only a superseded claude screen carries the sighting the transcript can
+// reinstate; codex keeps #8889's plain miss.
+func TestSupersededStandingSighting(t *testing.T) {
+	det := NewLimitDetector(nil)
+	claude := det.Sight(claudeLimitedTurn(t)+claudeFinishedTurn(t, "continue")+claudeIdleComposer(t), tmux.ProgramClaude, claudeTurnNow())
+	standing, ok := claude.Standing()
+	if !claude.Superseded || !ok || !standing.Hit || standing.BannerCount != 1 || standing.Evidence == "" {
+		t.Fatalf("claude: want a superseded miss carrying the standing hit, got %s / %s (ok=%v)", claudeSightingBrief(claude), claudeSightingBrief(standing), ok)
+	}
+	codex := det.Sight(codexIssue8887Screen(), tmux.ProgramCodex, codexTurnNow())
+	if _, ok := codex.Standing(); !codex.Superseded || ok {
+		t.Fatalf("codex: want #8889's plain superseded miss, got %s (standing=%v)", claudeSightingBrief(codex), ok)
+	}
+	if hit := det.Sight(claudeFixtureRows(t, "claude_usage_limit.ansi", 0, 41), tmux.ProgramClaude, claudeTurnNow()); hit.Superseded {
+		t.Fatal("a hit is never superseded")
+	} else if _, ok := hit.Standing(); ok {
+		t.Fatal("a hit carries no standing sighting")
+	}
+}
+
+// standingTarget is a ReadinessTarget whose transcript answers standing; the
+// rest of the interface is never called by limitParkError.
+type standingTarget struct {
+	ReadinessTarget
+	standing bool
+}
+
+func (s standingTarget) ClaudeRefusalStanding(time.Time) bool { return s.standing }
+
+// The task-run park reads the same overrule as the daemon poll: a transcript
+// showing a standing refusal for this run parks a screen that reads the
+// message as history; without that evidence the screen's reading stands.
+func TestLimitParkErrorClaudeTranscriptOverrulesHistory(t *testing.T) {
+	det := NewLimitDetector(nil)
+	screen := claudeLimitedTurn(t) + claudeFinishedTurn(t, claudeHandoffPrompt) + claudeIdleComposer(t)
+	if err := limitParkError(det, screen, tmux.ProgramClaude, standingTarget{standing: true}); err == nil {
+		t.Fatal("a standing transcript refusal must park the task run")
+	}
+	if err := limitParkError(det, screen, tmux.ProgramClaude, standingTarget{}); err != nil {
+		t.Fatalf("no standing refusal: the message is history, got %v", err)
+	}
+	if err := limitParkError(det, screen, tmux.ProgramClaude, nil); err != nil {
+		t.Fatalf("no transcript: the screen's reading stands, got %v", err)
 	}
 }
