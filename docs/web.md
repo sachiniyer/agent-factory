@@ -155,6 +155,28 @@ attached to this daemon.
 
 ![Session-first phone terminal](assets/design/3981/after-phone-session-390.png)
 
+**Pasting an image.** A terminal carries text only, so af sends an image you
+give a session to the daemon, saves it on the machine where the agent runs, and
+pastes the saved file's path into the agent's input box. Claude Code and Codex
+attach an image when a paste is nothing but its path. Other agents get the path
+as text. The path is never submitted, and text you already typed stays.
+
+- **Desktop:** press Ctrl+V (Cmd+V on a Mac) with an image on the clipboard, or
+  drop image files on the terminal. A clipboard that holds text and an image
+  pastes the text, exactly as before.
+- **Phone:** the **Paste** key pastes an image from the clipboard where the
+  browser lets a page read one. Otherwise, and on browsers that cannot read
+  the clipboard, its sheet has **Choose photo**.
+- **Several images:** each image is uploaded in turn, and its path is pasted
+  as a paste of its own, in order. A path that needs quoting (a folder with a
+  space or an apostrophe) is quoted as one shell word; a plain path stays bare.
+
+af takes PNG, JPEG, GIF and WebP up to 10 MiB, checked by content, and says so
+when a file is not an image or is too large. It works for local sessions and
+sandboxes; a sandbox running an older af that cannot take a file is named as
+one. The file is saved outside the worktree, readable by you only, and removed
+with the session (see [pasted images](sessions.md#local-and-remote)).
+
 **Voice input.** The microphone button types what you say into the session: in
 the top bar beside **Keys** on a desktop, and beside the attention chip in the
 phone's top row (hidden there while **Reconnecting…** shows, and on a phone

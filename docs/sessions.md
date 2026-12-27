@@ -70,7 +70,7 @@ and `delete_cmd` tears that workspace down. The
 session shows up in the same sidebar with the same Agent tab, attach, and kill
 experience. The worktree-isolation model is the same; only the machine changes.
 
-**Pasted images.** An image sent to a session through `POST /v1/PasteImage` is saved on the machine where the agent runs, never in
+**Pasted images.** An image you paste into a session from the web client (`POST /v1/PasteImage`) is saved on the machine where the agent runs, never in
 the worktree, so it cannot be committed by accident. af accepts PNG, JPEG, GIF
 and WebP up to 10 MiB, checked by content, and picks the file name itself. A
 local session's images go in `<AF home>/af-images/<session id>/`, and a
