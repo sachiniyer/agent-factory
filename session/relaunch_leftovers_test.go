@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -31,7 +32,28 @@ import (
 // pane's hangup, and looping on sleep — so one pid stays and one keeps
 // changing, as in the issue. It writes its own pid to pidFile.
 func loopingHelper(pidFile string) string {
-	return "setsid sh -c 'trap \"\" HUP; echo $$ >\"" + pidFile + "\"; while :; do sleep 0.2; done' </dev/null >/dev/null 2>&1 &"
+	return detachCommand() + " sh -c 'trap \"\" HUP; echo $$ >\"" + pidFile + "\"; while :; do sleep 0.2; done' </dev/null >/dev/null 2>&1 &"
+}
+
+// detachCommand is setsid(1) where it exists. macOS ships no setsid binary, so
+// there the fixture never started and never wrote its pid (#8885); perl, which
+// macOS does ship, makes the same setsid(2) call before exec'ing the command.
+func detachCommand() string {
+	if _, err := exec.LookPath("setsid"); err == nil {
+		return "setsid"
+	}
+	return `perl -MPOSIX -e 'defined(POSIX::setsid()) or die "setsid: $!"; exec @ARGV or die "exec: $!"'`
+}
+
+// darwinRefusesLeftovers: on darwin the #8851 leftover admission never admits.
+// Its ancestry walk (leftoverAncestryClear) accepts an ancestor only when it is
+// positively not tmux, and every chain there ends at launchd, pid 1, whose
+// command line an unprivileged process may not read: TmuxIdentityOf answers
+// TmuxUnknown and the walk refuses (#8885). That is the safe direction — the
+// relaunch refuses with its advice and signals nothing — so the tests pin it
+// rather than relax the walk.
+func darwinRefusesLeftovers() bool {
+	return runtime.GOOS == "darwin" && os.Geteuid() != 0
 }
 
 // TestRelaunchClearsADetachedHelperLeftByAVanishedAgent is the issue's shape:
@@ -56,6 +78,12 @@ func TestRelaunchClearsADetachedHelperLeftByAVanishedAgent(t *testing.T) {
 
 	respawned := 0
 	err := stopThenRespawn("t", ts, false, func() {}, func() error { respawned++; return nil })
+	if darwinRefusesLeftovers() {
+		require.Error(t, err, "darwin cannot read launchd's command line, so the leftover is refused")
+		require.Zero(t, respawned)
+		require.True(t, proctree.AliveSame(helper), "a refused relaunch must not signal the helper")
+		return
+	}
 	require.NoError(t, err, "the vanished agent's own leftover must be cleared, not refused")
 	require.Equal(t, 1, respawned)
 	require.False(t, proctree.AliveSame(helper), "the detached helper must be gone after the relaunch")
@@ -211,6 +239,12 @@ func TestRelaunchStopsATmuxServerTheAgentStarted(t *testing.T) {
 	vanishAgent(t, name, root, server)
 
 	err := stopThenRespawn("t", ts, false, func() {}, func() error { return nil })
+	if darwinRefusesLeftovers() {
+		require.ErrorContains(t, err, "sits behind a tmux server", "darwin cannot read launchd's command line, so the server is refused")
+		require.True(t, proctree.AliveSame(server), "a refused relaunch must not signal the agent's tmux server")
+		require.True(t, proctree.AliveSame(pane), "a refused relaunch must not signal the server's pane")
+		return
+	}
 	require.NoError(t, err)
 	require.False(t, proctree.AliveSame(server), "the agent's own tmux server must be stopped")
 	require.False(t, proctree.AliveSame(pane), "its pane must be stopped with it")
