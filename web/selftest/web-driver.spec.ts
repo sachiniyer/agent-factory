@@ -1854,11 +1854,9 @@ test("#2458 mobile (375px): the phone appbar carries no live indicator", REAL_FI
     await openTokenless(p);
     await expect(p.locator(".af-app")).toHaveAttribute("data-live", "open");
 
-    // The More menu always holds Notifications (#8796), the phone's only way to
-    // it, so it is offered with no session open; what it must not carry, here or
-    // in the bar, is a live indicator.
-    await expect(p.locator(".af-appbar-more")).toBeVisible();
-    await expect(p.locator(".af-appbar-tools .af-notify")).toHaveCount(1);
+    // With no session open the More menu has nothing to hold, so it is not
+    // offered: Notifications moved to the Configuration view (#8901).
+    await expect(p.locator(".af-appbar-more")).toBeHidden();
     await expect(p.locator(".af-appbar .af-live")).toHaveCount(0);
     await expect(p.locator(".af-appbar")).not.toContainText("Live");
     await expect(p.locator(".af-appbar")).not.toContainText("Connecting…");
@@ -6820,6 +6818,76 @@ test("#2276: selecting the reconciled project repairs a stale persisted choice",
   }
 });
 
+// #8900: on a phone with a session open the app bar has no project name, so the
+// drawer's heading is the project name, as a button onto the SAME menu. It
+// unfolds in place under the heading; picking a project switches to it and
+// keeps the drawer open on that project's sessions; closing puts the one menu
+// back in the switcher.
+test("#8900 phone: the drawer's project name opens the project list in place and keeps the drawer open", REAL_FIXTURE, async ({ browser }) => {
+  const ctx = await browser.newContext({ viewport: { width: 375, height: 667 } });
+  try {
+    const p = await ctx.newPage();
+    await openTokenless(p);
+    await p.locator(".af-nav-toggle").click();
+    await row(p, SESSION_B).click();
+    await expect(p.locator(".af-app")).toHaveClass(/af-session-first/);
+    await expect(p.locator(".af-project-switch")).toBeHidden();
+
+    await p.locator(".af-nav-toggle").click();
+    await expect(p.locator(".af-app")).toHaveClass(/af-nav-open/);
+    const heading = p.locator(".af-rail-head .af-rail-project");
+    await expect(heading).toBeVisible();
+    await expect(heading).toHaveText("mock-repo");
+    await expect(p.locator(".af-rail-head .af-rail-title")).toBeHidden();
+    await expect(p.locator(".af-project-menu"), "one menu, never a second list").toHaveCount(1);
+
+    // From the keyboard: Enter opens it with focus left on the button, and
+    // Escape from there closes it and keeps focus on the button.
+    await heading.focus();
+    await p.keyboard.press("Enter");
+    await expect(p.locator(".af-rail-project-slot .af-project-menu")).toBeVisible();
+    await p.keyboard.press("Escape");
+    await expect(heading).toHaveAttribute("aria-expanded", "false");
+    await expect(p.locator(".af-rail-project-slot .af-project-menu")).toHaveCount(0);
+    await expect(heading).toBeFocused();
+
+    await heading.click();
+    await expect(heading).toHaveAttribute("aria-expanded", "true");
+    await expect(p.locator(".af-rail-project-slot .af-project-menu")).toBeVisible();
+
+    // A long project list (many projects) scrolls inside the drawer instead of
+    // pushing the sessions out, down to 320x568. Extra rows are cloned into
+    // the open list: what is checked is its box, not the rows.
+    await p.setViewportSize({ width: 320, height: 568 });
+    const box = await p.evaluate(() => {
+      const menu = document.querySelector<HTMLElement>(".af-rail-project-slot .af-project-menu")!;
+      const item = menu.querySelector(".af-project-item")!;
+      for (let i = 0; i < 40; i++) {
+        const clone = item.cloneNode(true) as HTMLElement;
+        clone.dataset.clone = "1";
+        menu.insertBefore(clone, item);
+      }
+      const list = document.querySelector(".af-rail-list")!.getBoundingClientRect();
+      return { client: menu.clientHeight, scroll: menu.scrollHeight, overflow: getComputedStyle(menu).overflowY, listTop: list.top, viewport: innerHeight };
+    });
+    expect(box.scroll, "the cloned list is long").toBeGreaterThan(box.client);
+    expect(box.overflow).toBe("auto");
+    expect(box.client, "bounded to half the screen").toBeLessThanOrEqual(box.viewport / 2 + 1);
+    expect(box.listTop, "the sessions stay on screen below it").toBeLessThan(box.viewport);
+    await p.setViewportSize({ width: 375, height: 667 });
+    await p.evaluate(() => document.querySelectorAll("[data-clone]").forEach((el) => el.remove()));
+    await projectItem(p, "mock-repo-3").click();
+
+    await expect(p.locator(".af-app"), "the drawer stays open on the new project").toHaveClass(/af-nav-open/);
+    await expect(heading).toHaveText("mock-repo-3");
+    await expect(heading).toHaveAttribute("aria-expanded", "false");
+    await expect(p.locator(".af-rail-project-slot .af-project-menu")).toHaveCount(0);
+    await expect(p.locator(".af-project-switch-wrap .af-project-menu"), "the menu is home again").toHaveCount(1);
+  } finally {
+    await ctx.close();
+  }
+});
+
 test("task-only project (redesign PR2, Fix 1): a repo with a task but no session lists, scopes Tasks, and its delete is disabled", REAL_FIXTURE, async () => {
   // Select the task-only project (a third repo with a task but NO session). It lists in
   // the switcher (derived from sessions OR tasks), so its tasks stay reachable.
@@ -8756,6 +8824,49 @@ test("theme (redesign PR1): toggling Light vs Dark changes token-driven colors l
   await page.evaluate(() => localStorage.removeItem("af-theme"));
   await page.locator('.af-viewtab[data-view="sessions"]').click();
 
+});
+
+// #8901: notifications are on by default, so a device that never chose is
+// asked once, from its first tap. The tap must still do what it was for (here,
+// open Configuration), the answer is recorded so the next tap asks nothing,
+// and whatever the browser answered, no error lands over the user's work: the
+// state is in Configuration's "Notifications on this device" row, which is in
+// the lazy Configuration chunk.
+test("#8901 the first tap asks for notifications once and still opens its view", REAL_FIXTURE, async ({ browser }) => {
+  const ctx = await browser.newContext();
+  try {
+    const p = await ctx.newPage();
+    // Headless Chromium answers "denied" before any question, which af records
+    // as off at once. Stub a browser whose question is still open: permission
+    // "default", and a question that is dismissed, counted per call.
+    await p.addInitScript(() => {
+      const w = window as unknown as { __afAsks: number };
+      w.__afAsks = 0;
+      Object.defineProperty(Notification, "permission", { get: () => "default", configurable: true });
+      Notification.requestPermission = () => { w.__afAsks++; return Promise.resolve("default"); };
+    });
+    const asks = () => p.evaluate(() => (window as unknown as { __afAsks: number }).__afAsks);
+    await openTokenless(p);
+    expect(await asks(), "nothing asked before a tap").toBe(0);
+    expect(await p.evaluate(() => localStorage.getItem("af.notifications"))).toBeNull();
+
+    await p.locator('.af-viewtab[data-view="config"]').click();
+    await expect(p.locator(".af-theme-select"), "the tap opened Configuration").toBeVisible();
+    await expect.poll(asks, { message: "asked from the first tap" }).toBe(1);
+    await expect.poll(() => p.evaluate(() => localStorage.getItem("af.notifications")), { message: "the dismissal is recorded" }).toBe("off");
+    const row = p.locator(".af-notify-row");
+    await expect(row).toContainText("Notifications on this device");
+    await expect(row.locator(".af-notify__status")).toHaveText("Off");
+    await expect(row.locator(".af-config-error")).toHaveCount(0);
+    await expect(p.locator(".af-modal-card")).toHaveCount(0);
+    await expect(p.locator(".af-appbar .af-notify, .af-appbar-tools .af-notify")).toHaveCount(0);
+
+    await p.locator('.af-viewtab[data-view="sessions"]').click();
+    await p.locator('.af-viewtab[data-view="config"]').click();
+    expect(await asks(), "never asked twice").toBe(1);
+  } finally {
+    await ctx.close();
+  }
 });
 
 interface TerminalGeometry {
@@ -11404,11 +11515,10 @@ test("#3681 a zero box over a QUIET window is reported as a product defect, nami
     expect(survivors, "only the icons built outside the replaced containers keep a box").toEqual([
       "folder-git",
       "chevron-down",
-      "bell", // the app bar's Notifications button (#8796)
       "funnel",
       "plus",
     ]);
-    // 4 is the count master reported (5 with the bell). The audit must still refuse it…
+    // 4 is the count master reported. The audit must still refuse it…
     expect(survivors.length).toBeLessThanOrEqual(5);
     // …and the message must name the icons and the clause, so the next occurrence
     // costs a glance rather than a trace excavation.
@@ -13463,9 +13573,7 @@ test("#2227 mobile appbar: project context wins scarce width at 320px and 375px"
         await expect(brand, "decoration yields before project context").toBeHidden();
         await expect(toggle).toBeVisible();
         await expect(project).toBeVisible();
-        // The More menu always holds Notifications (#8796), so it is offered; the
-        // project name must still win the width beside it.
-        await expect(more, "More holds Notifications, the phone's only way to it").toBeVisible();
+        await expect(more, "an empty More menu is not offered").toBeHidden();
         await expect(tools).toBeHidden();
 
         const primary = await p.evaluate(() => {
@@ -13477,7 +13585,6 @@ test("#2227 mobile appbar: project context wins scarce width at 320px and 375px"
             toggle: rect(".af-nav-toggle"),
             views: rect(".af-viewnav"),
             project: rect(".af-project-switch"),
-            more: rect(".af-appbar-more"),
           };
         });
         for (const [name, box] of Object.entries(primary)) {
@@ -13486,8 +13593,6 @@ test("#2227 mobile appbar: project context wins scarce width at 320px and 375px"
           expect(box.height, `${name} keeps a comfortable tap height`).toBeGreaterThanOrEqual(44);
         }
         expect(primary.project.width, "project context owns nearly the whole second row").toBeGreaterThan(200);
-        expect(primary.project.width, "the project name, not More, wins the width").toBeGreaterThan(primary.more.width * 4);
-        expect(primary.more.top, "More shares the project row").toBeGreaterThanOrEqual(primary.project.top - 1);
         expect(Math.abs(primary.toggle.top - primary.views.top), "top-level navigation shares one top edge").toBeLessThanOrEqual(1);
         expect(primary.project.top, "the project row follows the top-level navigation row").toBeGreaterThan(
           primary.toggle.top + primary.toggle.height,

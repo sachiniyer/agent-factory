@@ -55,6 +55,8 @@ import type {
 } from "./types.js";
 import { rebuildKeepingScroll } from "./scrollkeep.js";
 import { THEME_CHOICES, type ThemeChoice } from "./theme.js";
+import type { NotifyHandle } from "./notifications.js";
+import { NotifyRow } from "./notify_row.js";
 
 /** The config list is ONE global manifest, so every rebuild shows the same list and
  *  the reader's place is always worth keeping — there is no project or filter here to
@@ -95,6 +97,10 @@ export interface ConfigActions {
   hosts: HostActions;
   setTheme: (choice: ThemeChoice) => void;
   disconnect: () => void;
+  /** This device's notifications (#8901), owned by the shell so the badge and
+   *  the first-tap question work while this view is closed. Optional so a
+   *  harness can leave the row out. */
+  notifications?: NotifyHandle;
 }
 
 export function themeLabel(choice: ThemeChoice): string {
@@ -542,8 +548,12 @@ export class ConfigPane {
    *  time — the same "what was committed" record committedSaves keeps for
    *  config rows. The other verbs pass straight through. */
   private readonly accountActions: AccountActions;
+  /** "Notifications on this device" (#8901): one row for the life of the view,
+   *  re-mounted by each rebuild, painted by the control it watches. */
+  private readonly notifyRow: NotifyRow | null;
 
   constructor(private readonly actions: ConfigActions) {
+    this.notifyRow = actions.notifications ? new NotifyRow(actions.notifications) : null;
     this.el = h("section", { class: "af-config" });
     this.el.setAttribute("aria-label", "Config");
     this.hostActions = {
@@ -1179,8 +1189,8 @@ export class ConfigPane {
     );
   }
 
-  /** Theme and the saved token live in this browser's localStorage, not in
-   *  config.toml, so neither goes through `save`. */
+  /** Theme, notifications and the saved token belong to this browser, not to
+   *  config.toml, so none of them goes through `save`. */
   private renderBrowser(): HTMLElement[] {
     const heading = h("div", { class: "af-config-tier" }, h("span", { class: "af-config-tier-name" }, "This browser"));
     const select = h("select", { class: "af-input af-config-input af-theme-select" });
@@ -1215,7 +1225,7 @@ export class ConfigPane {
       ),
       h("div", { class: "af-config-control" }, disconnect),
     );
-    return [heading, row, tokenRow];
+    return [heading, row, ...(this.notifyRow ? [this.notifyRow.el] : []), tokenRow];
   }
 
   /** One key: its name, purpose, control, and — when it is the row just written
