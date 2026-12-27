@@ -256,6 +256,13 @@ func localSetupPayloadDir(sessionID string) string {
 // load without format validation, so a corrupted record reaches this — the
 // check must be here, not at the writers.
 func localSetupPayloadSessionDir(sessionID string) (string, bool) {
+	return localStagingSessionDir(setupStagingRootName, sessionID)
+}
+
+// localStagingSessionDir is localSetupPayloadSessionDir for any per-session
+// staging root under the AF home (af-setup, af-images): <AF home>/<rootName>/<id>,
+// with the same single-path-element guard on the id.
+func localStagingSessionDir(rootName, sessionID string) (string, bool) {
 	if sessionID == "." || sessionID == ".." || filepath.Base(sessionID) != sessionID || filepath.IsAbs(sessionID) || strings.ContainsRune(sessionID, 0) {
 		return "", false
 	}
@@ -263,7 +270,7 @@ func localSetupPayloadSessionDir(sessionID string) (string, bool) {
 	if err != nil {
 		return "", false
 	}
-	return filepath.Join(home, setupStagingRootName, sessionID), true
+	return filepath.Join(home, rootName, sessionID), true
 }
 
 // openVerifiedStagingRoot opens the named staging root (<home>/<rootName>)
@@ -397,13 +404,22 @@ func (i *Instance) discardLocalSetupPayload() {
 // Best-effort: a leftover is scratch space, not a correctness hazard, so a
 // removal failure only logs.
 func DiscardLocalSetupPayload(title, sessionID string) {
-	dir, ok := localSetupPayloadSessionDir(sessionID)
+	discardLocalStagingDir(setupStagingRootName, "setup staging dir", title, sessionID)
+	// The session's pasted images (#8902) share this lifetime: they go at
+	// the same permanent-deletion points, never while the row still lives.
+	discardLocalStagingDir(pastedImageRootName, "pasted image dir", title, sessionID)
+}
+
+// discardLocalStagingDir removes <AF home>/<rootName>/<id> with the guards
+// DiscardLocalSetupPayload documents; label names the tree in its logs.
+func discardLocalStagingDir(rootName, label, title, sessionID string) {
+	dir, ok := localStagingSessionDir(rootName, sessionID)
 	if !ok {
-		log.ErrorLog.Printf("session %q: refusing to remove the setup staging dir: instance id %q is not a single path element", title, sessionID)
+		log.ErrorLog.Printf("session %q: refusing to remove the %s: instance id %q is not a single path element", title, label, sessionID)
 		return
 	}
 	home := filepath.Dir(filepath.Dir(dir))
-	root, rootPath, err := openVerifiedStagingRoot(home, setupStagingRootName)
+	root, rootPath, err := openVerifiedStagingRoot(home, rootName)
 	switch {
 	case errors.Is(err, errNotRealDir):
 		// Staging refuses to write under a linked root, so the usual case
@@ -413,18 +429,18 @@ func DiscardLocalSetupPayload(title, sessionID string) {
 		// the link actually exists: there IS a payload to reclaim, and the
 		// operator needs to learn why af will not touch it.
 		if _, lerr := os.Lstat(filepath.Join(rootPath, sessionID)); lerr == nil {
-			log.ErrorLog.Printf("session %q: refusing to remove the setup staging dir %s: %s: %v", title, dir, rootPath, err)
+			log.ErrorLog.Printf("session %q: refusing to remove the %s %s: %s: %v", title, label, dir, rootPath, err)
 		}
 		return
 	case err != nil:
-		log.ErrorLog.Printf("session %q: refusing to remove the setup staging dir %s: %s: %v", title, dir, rootPath, err)
+		log.ErrorLog.Printf("session %q: refusing to remove the %s %s: %s: %v", title, label, dir, rootPath, err)
 		return
 	case root == nil:
-		return // no af-setup root: nothing staged, nothing to delete
+		return // no staging root: nothing staged, nothing to delete
 	}
 	defer root.Close()
 	if err := removeAllWithinRoot(root, sessionID); err != nil && !errors.Is(err, fs.ErrNotExist) {
-		log.WarningLog.Printf("session %q: could not remove setup staging dir %s: %v", title, dir, err)
+		log.WarningLog.Printf("session %q: could not remove %s %s: %v", title, label, dir, err)
 	}
 }
 

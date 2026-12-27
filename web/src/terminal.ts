@@ -44,6 +44,7 @@ import { type IMarker, type ITheme, Terminal } from "@xterm/xterm";
 import "@xterm/xterm/css/xterm.css";
 import { copyText, handleClipboardKeydown, handleTerminalCopy } from "./clipboard.js";
 import { flashNotice } from "./flash_notice.js";
+import { chunkLoader, importLazyChunk } from "./chunk_loader.js";
 import { decode, encode, inputFrame, Op, resizeFrame } from "./frame.js";
 import { MidLineHold, type HoldAction } from "./delivery_hold.js";
 import { PendingInput } from "./pending_input.js";
@@ -283,6 +284,26 @@ interface PendingViewportAnchor {
 // flight, because with the modifier NOT held the drag is a selection whose
 // mouseup must keep its true altKey for alt-click-moves-cursor.
 
+/** Pasting an image (#8902) is a lazy chunk, loaded the first time one is pasted,
+ *  dropped or picked. */
+const loadImagePaste = chunkLoader(() => importLazyChunk<typeof import("./image_paste.js")>("./lazy/image-paste.js"));
+
+/** Takes an image pasted with no text beside it (text wins) or dropped on
+ *  `host`, until `signal` aborts (#8902). Only a Files transfer is taken, so a
+ *  tab drag (its own MIME type) never collides with the split's drop zones. */
+export function takeImages(host: EventTarget, signal: AbortSignal, images: (files: File[]) => void): void {
+  const take = (e: Event): void => {
+    const d = (e as ClipboardEvent).clipboardData ?? (e as DragEvent).dataTransfer;
+    if (!d?.types.includes("Files") || (e.type == "paste" && d.getData("text"))) return;
+    e.preventDefault();
+    // A taken paste must not reach xterm's own listeners below: xterm ignores
+    // defaultPrevented and would send an empty bracketed paste first, which
+    // Claude Code reads as "use your own clipboard".
+    if (e.type != "dragover") { e.stopImmediatePropagation(); images([...d.files]); }
+  };
+  for (const t of ["paste", "dragover", "drop"]) host.addEventListener(t, take, { capture: true, signal });
+}
+
 /**
  * One live attach terminal bound to a container element. Construct it with the
  * bearer token and a StreamEndpoint (which daemon PTY to render), and it owns
@@ -322,6 +343,8 @@ export class AttachTerminal {
     sheet: (copy) => this.keybar.openDictationSheet(copy),
   };
   private readonly enc = new TextEncoder();
+  /** Aborted on dispose: removes the image paste/drop listeners (#8902). */
+  private readonly imageListeners = new AbortController();
   // Type-ahead: what was typed while the socket was down, replayed on open
   // (#2811). Held here rather than dropped in send().
   private readonly pendingInput = new PendingInput();
@@ -870,6 +893,21 @@ export class AttachTerminal {
       // The keybar's A−/A+ keys step the device class's shared size (#5500) —
       // this terminal is one subscriber among the panes that pick it up.
       stepTerminalFontSize);
+    // An image pasted (with no text beside it — text wins), dropped, or picked
+    // on the phone (#8902) goes to the daemon, which saves it where the agent
+    // runs; its path comes back through the Paste key's path. Only a Files drag
+    // is taken, so a tab drag (its own MIME type) never collides.
+    // The listeners go with this terminal (dispose aborts them): a pane that
+    // switches tabs builds a new terminal on the same container.
+    const sessionId = endpoint.imageSession;
+    if (sessionId) {
+      const target = { sessionId, token, paste: (t: string) => this.keybar.sendPaste(t), notice: flashNotice, live: () => !this.stopped };
+      // Without files it is the Paste key's fallback: `sheet` opens the keybar's
+      // sheet with the tap's own gesture (#5428), also if the chunk cannot load.
+      const images = this.keybar.images = (files?: File[], sheet?: () => void, owned?: () => boolean) => loadImagePaste(
+        (m) => void (files ? m.pasteImages(files, target) : m.pasteClipboardImages(target, sheet, owned)), target.live, sheet ?? (() => flashNotice("Image paste did not load")));
+      takeImages(container, this.imageListeners.signal, images);
+    }
     // A stepped or re-read font size refits through the same path a breakpoint
     // crossing takes: new metrics → fit → OpResize, so the PTY's grid follows.
     this.unsubscribeFontSizes = subscribeTerminalFontSizes(() => this.applyDeviceFontSize());
@@ -1035,6 +1073,7 @@ export class AttachTerminal {
    *  disconnects the observer, and disposes xterm (freeing its DOM/renderer). */
   dispose(): void {
     this.stopped = true;
+    this.imageListeners.abort();
     voiceInput().release(this.voiceTarget);
     this.keybar.dispose();
     // Hand the lease back before this pane stops existing (#3024).

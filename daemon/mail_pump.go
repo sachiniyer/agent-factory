@@ -676,6 +676,12 @@ func (m *Manager) settleTaskMailAttention(repoID string, box *mailBox, inst *ses
 	repoStartLock := m.startLockForRepo(repoID)
 	repoStartLock.Lock()
 	defer repoStartLock.Unlock()
+	// Settle on the tracked row: a backend move that held the op lock may have
+	// replaced the instance the pump read (#8910).
+	inst, err := m.trackedUnderOpLock(repoID, inst)
+	if err != nil {
+		return
+	}
 	existing := inst.Attention()
 	if existing == nil || existing.Origin != session.AttentionOriginTaskMail {
 		return

@@ -70,6 +70,17 @@ and `delete_cmd` tears that workspace down. The
 session shows up in the same sidebar with the same Agent tab, attach, and kill
 experience. The worktree-isolation model is the same; only the machine changes.
 
+**Pasted images.** An image you paste into a session from the web client (`POST /v1/PasteImage`) is saved on the machine where the agent runs, never in
+the worktree, so it cannot be committed by accident. af accepts PNG, JPEG, GIF
+and WebP up to 10 MiB, checked by content, and picks the file name itself. A
+local session's images go in `<AF home>/af-images/<session id>/`, and a
+sandbox's go in `af-images/` inside its session directory. When the session's user may not write there, or the session directory is on a read-only file system, the image goes to a private temp folder instead. That happens in a Docker session, whose session directory is the root-owned folder of the `af` binary, and the temp folder goes when the container does. Any other failure is reported as it is. af refuses to save through a linked `af-images` folder, because it will not delete through a link. Both folders are
+readable by you only (0700, files 0600). A local session's images are deleted
+when the session is killed. Archiving keeps them, so a restored session still
+finds them. A sandbox's images go when its session directory is removed, on
+kill and on archive. af never logs image bytes, and `af bug-report` never
+collects them.
+
 ## Who owns the state
 
 You never manage worktrees by hand, and the TUI isn't the thing that creates

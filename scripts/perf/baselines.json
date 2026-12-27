@@ -198,6 +198,26 @@
         "stddev": 0,
         "margin": 114.25
     },
+    "configview_raw_bytes": {
+        "baseline": 38324,
+        "samples": [
+            38324,
+            38324,
+            38324
+        ],
+        "stddev": 0,
+        "margin": 1916.2
+    },
+    "configview_gzip_bytes": {
+        "baseline": 11723,
+        "samples": [
+            11723,
+            11723,
+            11723
+        ],
+        "stddev": 0,
+        "margin": 586.15
+    },
     "mermaid_raw_bytes": {
         "baseline": 3442877,
         "samples": [
@@ -217,5 +237,25 @@
         ],
         "stddev": 0,
         "margin": 47415
+    },
+    "imagepaste_raw_bytes": {
+        "baseline": 2000,
+        "samples": [
+            2000,
+            2000,
+            2000
+        ],
+        "stddev": 0,
+        "margin": 100.0
+    },
+    "imagepaste_gzip_bytes": {
+        "baseline": 1155,
+        "samples": [
+            1155,
+            1155,
+            1155
+        ],
+        "stddev": 0,
+        "margin": 57.75
     }
 }

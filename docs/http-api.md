@@ -1040,12 +1040,16 @@ mailbox's 10,000 unhandled-message cap.
 
 ### Web notifications
 
-A device that opts in from the web app gets a notification when a session
+A device subscribed from the web app gets a notification when a session
 starts to need the user, and the app's icon shows how many do (#8796). The
+web app subscribes by default (#8901): on a device that never chose, it asks
+the browser for permission at the first tap after sign-in, and a device that
+turned notifications off, or refused, is not asked again (see
+[Notifications on your phone](web.md#notifications-on-your-phone)). The
 daemon sends them itself with Web Push (RFC 8291 encryption, RFC 8292 VAPID):
 the push service (Apple, Google, Mozilla) carries the message encrypted for
 the device and sees neither the title nor the text. Nothing is contacted until
-a device opts in.
+a device's browser allows notifications and subscribes.
 
 | Route | Request | Response `data` |
 |-------|---------|-----------------|

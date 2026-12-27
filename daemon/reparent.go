@@ -150,20 +150,11 @@ func (m *Manager) ReparentSession(req ReparentSessionRequest, sandbox bool) (ses
 
 	// The instance resolved above may have been replaced while this move
 	// waited for the op lock: a backend move holds it and swaps in a new
-	// *Instance with the same title and id (hookMoveSteps.swap). Act on the
-	// tracked one, the shape of #8910's trackedUnderOpLock: the same session
-	// (id, or pointer for a legacy row) is the current pointer, a session
-	// that is gone or now another id is refused.
-	m.mu.Lock()
-	cur := m.instances[daemonInstanceKey(repoID, title)]
-	m.mu.Unlock()
-	switch {
-	case cur == nil:
-		return session.InstanceData{}, fmt.Errorf("session %q is no longer tracked: it was killed or moved while this request waited for it", title)
-	case cur != inst && (inst.ID == "" || cur.ID != inst.ID):
-		return session.InstanceData{}, fmt.Errorf("session %q was replaced by another session while this request waited for it; retry against the current one", title)
+	// *Instance with the same title and id (#8910). Move the tracked one; a
+	// session gone or replaced by another id is refused.
+	if inst, err = m.trackedUnderOpLock(repoID, inst); err != nil {
+		return session.InstanceData{}, err
 	}
-	inst = cur
 
 	// Whether the target is a create still registering, judged under m.mu
 	// before the row lock (the documented order puts m.mu first): such a

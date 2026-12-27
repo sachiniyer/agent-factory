@@ -116,6 +116,37 @@ test("the mail list is a separate lazy chunk that the shell does not carry", () 
   assert.match(chunk, /export\s*\{[^}]*MailList/, "the chunk must export MailList");
 });
 
+// The Configuration view is a lazy chunk (#8901, the shell's bundle budget):
+// needed only once the view is shown, so the shell names it and carries
+// neither the view nor its notifications row. The control the row drives
+// stays in the shell, so the badge and the first-tap question work without it.
+test("the Configuration view is a separate lazy chunk that the shell does not carry", () => {
+  execFileSync("node", ["build.mjs"], { cwd: webRoot, stdio: "pipe" });
+  const shell = readFileSync(join(webRoot, "dist", "af-web.js"), "utf8");
+  const chunk = readFileSync(join(webRoot, "dist", "lazy", "config-view.js"), "utf8");
+  assert.ok(shell.includes('"./lazy/config-view.js"'), "the shell must load the view by its path");
+  for (const text of ["Notifications on this device", "Forget the token saved in this browser"]) {
+    assert.ok(!shell.includes(text), `${text}: must not be in the shell`);
+    assert.ok(chunk.includes(text), `${text}: must be in the chunk`);
+  }
+  assert.ok(shell.includes("NotificationsSubscribe"), "the control stays in the shell");
+  assert.ok(shell.includes("af.notifications"), "the stored choice is read by the shell");
+  assert.match(chunk, /export\s*\{[^}]*ConfigPane/, "the chunk must export ConfigPane");
+});
+
+// Pasting an image (#8902) is a lazy chunk: needed only once an image is
+// pasted, dropped or picked, so the shell names it and carries neither the
+// upload nor the path quoting.
+test("image paste is a separate lazy chunk that the shell does not carry", () => {
+  execFileSync("node", ["build.mjs"], { cwd: webRoot, stdio: "pipe" });
+  const shell = readFileSync(join(webRoot, "dist", "af-web.js"), "utf8");
+  const image = readFileSync(join(webRoot, "dist", "lazy", "image-paste.js"), "utf8");
+  assert.ok(shell.includes('"./lazy/image-paste.js"'), "the shell must load image paste by its path");
+  assert.ok(!shell.includes("/v1/PasteImage"), "the upload must not be in the shell");
+  assert.ok(image.includes("/v1/PasteImage"), "the upload must be in the chunk");
+  assert.match(image, /export\s*\{[^}]*pasteImages/, "the chunk must export pasteImages");
+});
+
 // #6642 + #6669: a ```mermaid fence renders through mermaid 12, which is far
 // too big for either the shell or the Docs bundle — so it ships as its own
 // lazy DOCUMENT, dist/lazy/mermaid-frame.html, the whole library inlined into

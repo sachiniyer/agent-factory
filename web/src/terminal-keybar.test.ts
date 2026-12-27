@@ -807,6 +807,64 @@ test("a rejected, empty, throwing, or missing clipboard read opens the paste she
   delete (navigator as { clipboard?: unknown }).clipboard;
 });
 
+test("on a session terminal, a clipboard with no text tries its images before the sheet; text wins (#8902)", async t => {
+  t.after(() => { delete (navigator as { clipboard?: unknown }).clipboard; });
+  for (const clipboard of [{ readText: () => Promise.resolve("") }, { readText: () => Promise.reject(new Error("denied")) }]) {
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value: clipboard });
+    const { keybar, pastes, sheetOpens } = pastingKeybar();
+    const asked: (File[] | undefined)[] = [];
+    let fallback: (() => void) | undefined;
+    let owned: (() => boolean) | undefined;
+    keybar.images = (files, sheet, own) => { asked.push(files); fallback = sheet; owned = own; };
+    await keybar.requestPaste();
+    assert.equal(owned?.(), true, "a focused pane owns the read's result");
+    keybar.setFocused(false);
+    assert.equal(owned?.(), false, "a pane that lost focus does not");
+    keybar.setFocused(true);
+    assert.deepEqual(asked, [undefined], "the image half reads the clipboard itself, and opens the sheet if it finds none");
+    assert.equal(sheetOpens.length, 0);
+    fallback?.();
+    assert.equal(sheetOpens.length, 1, "its fallback opens the keybar's own sheet");
+    assert.deepEqual(pastes, []);
+  }
+  Object.defineProperty(navigator, "clipboard", { configurable: true, value: { readText: () => Promise.resolve("ls") } });
+  const { keybar, pastes } = pastingKeybar();
+  let asked = 0;
+  keybar.images = () => { asked += 1; };
+  await keybar.requestPaste();
+  assert.deepEqual(pastes, ["ls"]);
+  assert.equal(asked, 0, "text on the clipboard is pasted as before");
+});
+
+test("the image fallback opens the sheet with the Paste tap's own gesture (#5428, Codex on #8908)", async t => {
+  t.after(() => { delete (navigator as { clipboard?: unknown }).clipboard; });
+  Object.defineProperty(navigator, "clipboard", { configurable: true, value: { readText: () => Promise.resolve("") } });
+  const { keybar } = pastingKeybar();
+  const gestures: unknown[] = [];
+  (keybar as unknown as { openPasteSheet: (g?: unknown) => void }).openPasteSheet = (g) => { gestures.push(g); };
+  let fallback: (() => void) | undefined;
+  keybar.images = (_files, sheet) => { fallback = sheet; };
+  const tap = { pointerId: 7, pointerType: "touch" };
+  await keybar.requestPaste(tap);
+  fallback?.();
+  assert.deepEqual(gestures, [tap], "the sheet must know the tap that opened it, or that tap's click dismisses it");
+});
+
+test("an image path still arrives after the picker or the sheet closed and the terminal lost focus (#8902)", () => {
+  // The upload answers after the photo picker or the sheet has closed, and a
+  // drop or the picker can leave the terminal without focus: the path must
+  // still reach term.paste as one bracketed paste — only a disposed terminal
+  // drops it.
+  const { keybar, writes, pastes } = pastingKeybar();
+  keybar.setFocused(false);
+  keybar.sendPaste("'/home/My AF/af-images/sid/image-1.png'");
+  assert.deepEqual(pastes, ["'/home/My AF/af-images/sid/image-1.png'"]);
+  assert.deepEqual(writes, ["\x1b[200~'/home/My AF/af-images/sid/image-1.png'\x1b[201~"]);
+  (keybar as unknown as { disposed: boolean }).disposed = true;
+  keybar.sendPaste("/p/image-2.png");
+  assert.equal(pastes.length, 1, "a disposed terminal takes no paste");
+});
+
 test("the paste sheet's send path delivers its text through term.paste", () => {
   const { keybar, writes, pastes } = pastingKeybar();
   // The sheet's Send button calls sendPaste with the textarea's value — the
