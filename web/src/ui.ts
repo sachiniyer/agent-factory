@@ -81,7 +81,9 @@ import {
 import type { AccountsState } from "./accounts.js";
 import type { HostAddDraft, HostsState } from "./hosts.js";
 import type { QuotaState } from "./quota.js";
-import { type ConfigScope, ConfigPane, type ConfigStatus, type ExplainOutcome } from "./config.js";
+import type { ConfigScope, ConfigStatus, ExplainOutcome } from "./config.js";
+import { ConfigSlot } from "./config_slot.js";
+import type { NotifyHandle } from "./notifications.js";
 import { docsShortcuts } from "./docs_shortcut.js";
 import { isRenameableTab, tabDisplayLabel, tabIcon, tabLabel } from "./tablabel.js";
 import { insertionIndexAt, reorderTargetIndex } from "./tabreorder.js";
@@ -1159,7 +1161,8 @@ export class AppShell {
   private readonly keysButton: ReturnType<typeof keysOpenButton>;
   private readonly sessionsBody: HTMLElement;
   private readonly tasksPane: TasksPane;
-  private readonly configPane: ConfigPane;
+  /** The Configuration view, a lazy chunk loaded on first show (#8901). */
+  private readonly configPane: ConfigSlot;
   private lastView: View | null = null;
   private lastTasks: TaskData[] | null = null;
   private lastTasksError: string | undefined;
@@ -1174,6 +1177,12 @@ export class AppShell {
   private readonly projectSwitchName: HTMLElement;
   private readonly projectMenu: HTMLElement;
   private projectMenuOpen = false;
+  // The phone drawer's project name (#8900): a second button onto the SAME menu.
+  // Opened from there, the menu moves under the drawer's heading; closing it
+  // puts it back in the switcher, so there is only ever one list.
+  private readonly railProjectBtn: HTMLButtonElement;
+  private readonly railProjectName: HTMLElement;
+  private readonly railProjectSlot: HTMLElement;
   // Change-detection for the switcher label + menu: rebuilt only when the session set,
   // the task set, or the selected project changes (the counts + the current-item
   // highlight; the task set can add/drop a task-only project).
@@ -1327,8 +1336,9 @@ export class AppShell {
      *  rebuilt on every logout/login. Optional so a caller that does not care about
      *  install (a harness) can leave it out. */
     private readonly installEl?: HTMLElement,
-    /** The notifications control (#8796), owned by index.ts for the same reason. */
-    private readonly notifyEl?: HTMLElement,
+    /** The notifications control (#8796), owned by index.ts for the same
+     *  reason; its row is in the Configuration view (#8901). */
+    private readonly notifications?: NotifyHandle,
   ) {
     // The view switcher: one tab per top-level view, left-to-right in the [ / ] cycle
     // order (nav.ts VIEWS), the active one highlighted in update(). A click routes
@@ -1366,17 +1376,42 @@ export class AppShell {
     this.projectMenu.setAttribute("aria-label", "Switch project");
     this.projectMenu.hidden = true;
     this.projectSwitchWrap = h("div", { class: "af-project-switch-wrap" }, this.projectSwitchBtn, this.projectMenu);
-    this.projectSwitchWrap.addEventListener("keydown", (e) => {
-      if (e.key !== "Escape" || !this.projectMenuOpen) return;
-      e.preventDefault();
+    this.railProjectName = h("span", { class: "af-rail-project-name" }, "—");
+    this.railProjectBtn = h(
+      "button",
+      { type: "button", class: "af-rail-project" },
+      this.railProjectName,
+      icon("chevron-down", "af-project-caret"),
+    );
+    this.railProjectBtn.setAttribute("aria-haspopup", "listbox");
+    this.railProjectBtn.setAttribute("aria-expanded", "false");
+    this.railProjectBtn.setAttribute("aria-label", "Switch project");
+    this.railProjectBtn.addEventListener("click", (e) => {
       e.stopPropagation();
-      this.closeProjectMenu();
-      this.projectSwitchBtn.focus();
+      if (this.projectMenuOpen && this.railProjectSlot.contains(this.projectMenu)) this.closeProjectMenu();
+      else this.openProjectMenu(true);
     });
+    this.railProjectSlot = h("div", { class: "af-rail-project-slot" });
+    // Leaving the phone layout hides the drawer's button, so a list it opened
+    // closes and goes home (a session-first flip does this too, but the phone
+    // list view has none).
+    this.phone.addEventListener("change", () => this.closeRailProjectMenuOffPhone());
+    // The drawer's button is a sibling of its slot, not inside it, so it gets
+    // the handler too: Escape right after opening from the keyboard closes.
+    for (const [wrap, btn] of [[this.projectSwitchWrap, this.projectSwitchBtn], [this.railProjectSlot, this.railProjectBtn], [this.railProjectBtn, this.railProjectBtn]] as [HTMLElement, HTMLElement][]) {
+      wrap.addEventListener("keydown", (e) => {
+        if (e.key !== "Escape" || !this.projectMenuOpen) return;
+        e.preventDefault();
+        e.stopPropagation();
+        this.closeProjectMenu();
+        btn.focus();
+      });
+    }
     // Dismiss the menu on any click outside the switcher (a click on the button or a
     // menu item is handled by their own listeners, which stopPropagation / close).
     document.addEventListener("click", (e) => {
-      if (this.projectMenuOpen && !this.projectSwitchWrap.contains(e.target as Node)) {
+      const t = e.target as Node;
+      if (this.projectMenuOpen && !this.projectSwitchWrap.contains(t) && !this.railProjectSlot.contains(t) && !this.railProjectBtn.contains(t)) {
         this.closeProjectMenu();
       }
     });
@@ -1406,7 +1441,6 @@ export class AppShell {
     // syncPhone reparents the session controls.
     this.appControls = appbarControls([
       ...(this.installEl ? [this.installEl] : []),
-      ...(this.notifyEl ? [this.notifyEl] : []),
       this.keysButton.el,
     ], this.phone, () => {}, () => {
       // The phone disclosure owns the carried session actions. A user dismissal
@@ -1492,6 +1526,7 @@ export class AppShell {
       "div",
       { class: "af-rail-head" },
       h("span", { class: "af-rail-title" }, "Sessions"),
+      this.railProjectBtn,
       this.railCount,
       h("div", { class: "af-rail-head-actions" }, this.filterWrap, newBtn),
     );
@@ -1507,7 +1542,7 @@ export class AppShell {
     this.railList = h("ul", { class: "af-rail-list" });
     this.railList.setAttribute("role", "listbox");
     this.railList.setAttribute("aria-label", "Sessions");
-    const rail = h("nav", { class: "af-rail", id: "af-rail" }, railHead, this.railConn, this.railAttention, this.railList);
+    const rail = h("nav", { class: "af-rail", id: "af-rail" }, railHead, this.railProjectSlot, this.railConn, this.railAttention, this.railList);
 
     this.main = h("section", { class: "af-main" });
     // The drawer scrim: a tap-to-dismiss layer over the terminal while the mobile rail
@@ -1529,7 +1564,7 @@ export class AppShell {
       trigger: (task: TaskData) => this.actions.triggerTask(task),
       remove: (task: TaskData) => this.actions.removeTask(task),
     });
-    this.configPane = new ConfigPane({
+    this.configPane = new ConfigSlot({
       save: (key: string, value: string) => this.actions.setConfigValue(key, value),
       openAssistant: () => this.actions.openConfigAssistant(),
       explain: (key: string) => this.actions.explainConfig(key),
@@ -1544,6 +1579,7 @@ export class AppShell {
       },
       setTheme: (choice: ThemeChoice) => this.actions.setTheme(choice),
       disconnect: () => this.actions.disconnect(),
+      notifications: this.notifications,
     });
     const viewport = h("div", { class: "af-viewport" }, this.sessionsBody, this.tasksPane.el, this.configPane.el);
 
@@ -1707,7 +1743,7 @@ export class AppShell {
       this.lastView = state.view;
       this.sessionsBody.hidden = state.view !== "sessions";
       this.tasksPane.el.hidden = state.view !== "tasks";
-      this.configPane.el.hidden = state.view !== "config";
+      this.configPane.setHidden(state.view !== "config");
       for (const [v, tab] of this.viewTabs) {
         tab.classList.toggle("af-viewtab-active", v === state.view);
         tab.setAttribute("aria-selected", v === state.view ? "true" : "false");
@@ -2363,6 +2399,7 @@ export class AppShell {
     const summaries = projectSummaries(state.sessions, state.tasks, state.registeredProjects.map((p) => p.root));
     const current = state.selectedProject;
     this.projectSwitchName.textContent = current ? projectName(current) : "No project";
+    this.railProjectName.textContent = this.projectSwitchName.textContent;
     // The switcher is ALWAYS openable, even with no projects (#2456): its menu now
     // hosts "+ Add project", which is the coherent action for the zero-projects
     // empty state. Disabling it here would restore the dead end where a fresh web
@@ -2454,7 +2491,9 @@ export class AppShell {
     }
 
     children.push(h("div", { class: "af-project-menu-foot" }, ...footChildren));
-    const focusFallback = this.projectSwitchBtn.getClientRects().length ? this.projectSwitchBtn : this.appControls.trigger;
+    const focusFallback = this.railProjectSlot.contains(this.projectMenu)
+      ? this.railProjectBtn
+      : this.projectSwitchBtn.getClientRects().length ? this.projectSwitchBtn : this.appControls.trigger;
     replaceProjectMenuChildren(this.projectMenu, children, focusFallback);
   }
 
@@ -2646,14 +2685,22 @@ export class AppShell {
     }
   }
 
-  private openProjectMenu(): void {
+  private closeRailProjectMenuOffPhone(): void {
+    if (!this.phone.matches && this.railProjectSlot.contains(this.projectMenu)) this.closeProjectMenu();
+  }
+
+  /** Opens the one project menu under the app bar's switcher, or, from the
+   *  phone drawer's heading (#8900), under that heading instead. */
+  private openProjectMenu(inRail = false): void {
     if (this.projectSwitchBtn.disabled) {
       return;
     }
+    this.closeProjectMenu();
     this.closeFilterMenu();
+    if (inRail) this.railProjectSlot.append(this.projectMenu);
     this.projectMenuOpen = true;
     this.projectMenu.hidden = false;
-    this.projectSwitchBtn.setAttribute("aria-expanded", "true");
+    (inRail ? this.railProjectBtn : this.projectSwitchBtn).setAttribute("aria-expanded", "true");
   }
 
   private closeProjectMenu(): void {
@@ -2663,6 +2710,9 @@ export class AppShell {
     this.projectMenuOpen = false;
     this.projectMenu.hidden = true;
     this.projectSwitchBtn.setAttribute("aria-expanded", "false");
+    this.railProjectBtn.setAttribute("aria-expanded", "false");
+    // Home again: the switcher (or, in a phone session, the More menu) shows it.
+    if (this.projectMenu.parentNode !== this.projectSwitchWrap) this.projectSwitchWrap.append(this.projectMenu);
   }
 
   private renderMain(state: AppState): void {

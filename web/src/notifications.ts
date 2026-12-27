@@ -1,12 +1,21 @@
-// Phone notifications and the app-icon badge (#8796).
+// Phone notifications and the app-icon badge (#8796, #8901).
 //
 // The daemon sends a Web Push when a session starts to need the user; this file
-// is the device's half: the opt-in control, the subscription, and the badge
-// while the app is open. The worker's half (push, notificationclick) is in sw.js.
+// is the device's half that must be in the startup bundle: the state, the
+// subscription, the first-tap question and the badge. The row that shows and
+// changes the state lives in the lazy Configuration view (notify_row.ts); the
+// worker's half (push, notificationclick) is in sw.js.
 //
-// Nothing is contacted until the user turns notifications on from a tap, and
-// permission is asked only from that tap (iOS refuses it otherwise). The state
-// is read from FEATURES, never the browser's name:
+// On by default (#8901): a device that never chose is treated as wanting
+// notifications, so af asks the browser once, from the first tap in the app
+// (iOS accepts the question only synchronously from a tap). The choice is kept
+// in this browser's localStorage under CHOICE_KEY; turning notifications off,
+// refusing or dismissing the question records "off", and af never asks again.
+// Before #8901 nothing was stored, so a device with no record is read from the
+// browser once (adoptLegacyChoice): subscribed is "on", and permission granted
+// or denied without a subscription is "off" (it was turned off, or refused).
+//
+// The state is read from FEATURES, never the browser's name:
 //
 //   - not supported: no secure context, no service worker, or no PushManager
 //     (and not the iPhone case below);
@@ -18,9 +27,6 @@
 //   - off: everything is in place and it is not on.
 
 import { af } from "./api.js";
-import { h } from "./dom.js";
-import { icon } from "./icon.js";
-import { modalChrome, type ModalHandle } from "./components.js";
 
 export type NotifyState = "unsupported" | "home-screen" | "blocked" | "off" | "on";
 
@@ -42,31 +48,6 @@ export function notifyState(env: NotifyEnv): NotifyState {
   if (!env.secure || !env.serviceWorker || !env.pushManager || env.permission === "unavailable") return "unsupported";
   if (env.permission === "denied") return "blocked";
   return env.subscribed && env.permission === "granted" ? "on" : "off";
-}
-
-/** The words each state shows: the control's status line and the dialog text. */
-export function notifyCopy(state: NotifyState, secure: boolean): { status: string; text: string; steps?: string[] } {
-  switch (state) {
-    case "on":
-      return { status: "On", text: "This device is notified when a session starts to need you, and the app icon shows how many do." };
-    case "off":
-      return { status: "Off", text: "Get a notification on this device when a session starts to need you, and a count on the app icon. Nothing is sent until you turn it on." };
-    case "blocked":
-      return { status: "Blocked", text: "Notifications are blocked for this site. Allow them in the browser's site settings, then come back here." };
-    case "home-screen":
-      return {
-        status: "Needs the home screen",
-        text: "On iPhone and iPad, notifications work only in the app added to your home screen:",
-        steps: ["Tap Share in the browser.", "Choose Add to Home Screen.", "Open Agent Factory from your home screen, then turn notifications on there."],
-      };
-    case "unsupported":
-      return {
-        status: "Not available",
-        text: secure
-          ? "This browser cannot show notifications from a web app."
-          : "Notifications need a secure connection: open Agent Factory over HTTPS (or on localhost).",
-      };
-  }
 }
 
 /** Decodes the VAPID key for PushManager.subscribe. */
@@ -130,46 +111,115 @@ export const browserDevice: NotifyDevice = {
   badge: setBadge,
 };
 
-const unconfirmedText = "Agent Factory could not confirm this device — try again.";
+/** The localStorage key holding this device's choice, "on" or "off" (#8901). */
+export const CHOICE_KEY = "af.notifications";
 
-/** The control in the app bar's tools, and the dialog it opens. Built once, at
- *  the composition root, like the install affordance: it outlives the shell.
+export type NotifyChoice = "on" | "off" | null;
+
+/** Where the choice is kept: a seam so tests need no localStorage. */
+export interface ChoiceStore {
+  get(): NotifyChoice;
+  set(choice: "on" | "off"): void;
+}
+
+export const localChoice: ChoiceStore = {
+  get: () => {
+    try {
+      const v = localStorage.getItem(CHOICE_KEY);
+      return v === "on" || v === "off" ? v : null;
+    } catch {
+      return null;
+    }
+  },
+  set: (choice) => {
+    try {
+      localStorage.setItem(CHOICE_KEY, choice);
+    } catch {
+      // A browser that keeps nothing asks again next time; nothing breaks.
+    }
+  },
+};
+
+/** The choice a device made before #8901, read once from the browser: nothing
+ *  was stored then, so a subscription means on, and a permission answered
+ *  without one means it was turned off or refused. A question never answered,
+ *  or a browser that cannot have notifications, records nothing. */
+export function adoptLegacyChoice(state: NotifyState, permission: NotifyEnv["permission"]): NotifyChoice {
+  if (state === "on") return "on";
+  if (state === "blocked" || (state === "off" && permission === "granted")) return "off";
+  return null;
+}
+
+/** What the Configuration row shows: everything is local, nothing waits on
+ *  the network. */
+export interface NotifyView {
+  state: NotifyState;
+  /** On, but the daemon could not be told about this device at app open. */
+  unconfirmed: boolean;
+  /** The page is on HTTPS or localhost (names the cause when unsupported). */
+  secure: boolean;
+  /** This device's recorded choice; null: it never chose, so af will ask. */
+  choice: NotifyChoice;
+}
+
+/** The control's verbs, as the Configuration row (notify_row.ts) uses them. */
+export interface NotifyHandle {
+  view(): NotifyView;
+  /** One listener, called on every change; the latest row replaces the last. */
+  watch(listener: (() => void) | null): void;
+  /** Call from the tap itself: the question is asked before any await. */
+  turnOn(): Promise<string>;
+  turnOff(): Promise<string>;
+  test(): Promise<string>;
+  confirm(): Promise<string>;
+}
+
+/** The device's notifications: state, subscription, first-tap question and
+ *  badge. Built once, at the composition root, like the install affordance: it
+ *  outlives the shell, so the badge keeps working with the Configuration view
+ *  never opened.
  *
  *  "On" means the daemon knows this device: a subscription the daemon refused
  *  is undone, and one it could not confirm says so. The badge is written only
- *  while on, and cleared once on leaving on. Nothing here waits on the network
- *  before the dialog opens. */
-export class NotificationsControl {
-  readonly el: HTMLElement;
-  private readonly statusEl: HTMLElement;
+ *  while on, and cleared once on leaving on. */
+export class NotificationsControl implements NotifyHandle {
   private readonly device: NotifyDevice;
+  private readonly choices: ChoiceStore;
   private state: NotifyState = "unsupported";
+  private permission: NotifyEnv["permission"] = "unavailable";
   private secure = true;
   private healed = false;
   private unconfirmed = false;
+  private resubscribed = false;
+  /** Asked on this page: once per page open even when nothing can be stored. */
+  private asked = false;
+  /** The turn-on in flight, so two taps never run two against one subscription. */
+  private enabling: Promise<string> | null = null;
+  private lastView = "";
   private count = 0;
-  /** The background confirmation started by refresh, if any; tests await it. */
+  private listener: (() => void) | null = null;
+  /** The background work refresh or a tap started, if any; tests await it. */
   healing: Promise<void> = Promise.resolve();
 
   constructor(private readonly opts: {
     token: () => string | null;
-    open: (modal: ModalHandle) => void;
-    close: () => void;
+    /** The app is past the login screen: no question is asked before. */
+    ready: () => boolean;
     device?: NotifyDevice;
+    choices?: ChoiceStore;
   }) {
     this.device = opts.device ?? browserDevice;
-    this.statusEl = h("span", { class: "af-notify__status" });
-    const sep = h("span", { class: "af-notify__sep" }, " · ");
-    sep.setAttribute("aria-hidden", "true");
-    // On a desktop bar the button is the bell alone, named by aria-label and
-    // titled with its state; the words show in the phone's More menu (styles.css).
-    const btn = h("button", { type: "button", class: "af-ghost af-notify" }, icon("bell"), h("span", { class: "af-notify__label" }, "Notifications"), sep, this.statusEl);
-    btn.addEventListener("click", () => this.openDialog());
-    this.el = btn;
+    this.choices = opts.choices ?? localChoice;
     void this.refresh();
   }
 
   getState(): NotifyState { return this.state; }
+
+  view(): NotifyView {
+    return { state: this.state, unconfirmed: this.state === "on" && this.unconfirmed, secure: this.secure, choice: this.choices.get() };
+  }
+
+  watch(listener: (() => void) | null): void { this.listener = listener; }
 
   /** The number of sessions that need the user. Shown on the icon only while
    *  notifications are on. */
@@ -180,19 +230,62 @@ export class NotificationsControl {
 
   /** Re-reads the state from the browser (local, no network). When this
    *  browser is subscribed, the daemon is told about it once per app open, in
-   *  the background, so a daemon that lost it learns it back. */
+   *  the background, so a daemon that lost it learns it back. A device whose
+   *  choice is on but holds no subscription, with permission already granted,
+   *  subscribes again without asking, once per app open. */
   async refresh(): Promise<NotifyState> {
     const env = await this.device.env();
     this.secure = env.secure;
-    this.setState(notifyState(env));
-    if (this.state === "on" && !this.healed && this.opts.token() !== null) {
+    this.permission = env.permission;
+    const state = notifyState(env);
+    if (this.choices.get() === null) {
+      const legacy = adoptLegacyChoice(state, env.permission);
+      if (legacy) this.choices.set(legacy);
+    }
+    this.setState(state);
+    if (this.opts.token() === null) return this.state;
+    if (this.state === "on" && !this.healed) {
       this.healed = true;
       this.healing = this.heal().then(
-        () => { this.unconfirmed = false; this.paint(); },
-        () => { this.healed = false; this.unconfirmed = true; this.paint(); },
+        () => { this.unconfirmed = false; this.changed(); },
+        () => { this.healed = false; this.unconfirmed = true; this.changed(); },
       );
+    } else if (this.state === "off" && env.permission === "granted" && this.choices.get() === "on" && !this.resubscribed) {
+      this.resubscribed = true;
+      this.healing = this.quietly(Promise.resolve("granted"));
     }
     return this.state;
+  }
+
+  /** The first tap in the app (#8901): a device that never chose is asked
+   *  once. Called from a capturing click listener, so the tap still does what
+   *  it was meant to; the question is asked synchronously, before any await.
+   *  A tap on the Configuration row itself is left to the row. */
+  onTap(target: EventTarget | null): void {
+    if (this.asked || this.state !== "off" || this.permission !== "default" || this.choices.get() !== null) return;
+    if (!this.opts.ready() || this.opts.token() === null) return;
+    if ((target as Element | null)?.closest?.(".af-notify-row")) return;
+    // Recorded before asking, so a page that dies with the question open never
+    // asks again; a yes turns it on.
+    this.asked = true;
+    this.choices.set("off");
+    this.healing = this.quietly(this.device.requestPermission());
+  }
+
+  /** Turns on from a tap without a word on screen: a refusal or a failure
+   *  leaves the state to the Configuration row. */
+  private async quietly(asked: Promise<NotificationPermission>): Promise<void> {
+    this.resubscribed = true;
+    const run = this.enable(asked);
+    this.enabling = run;
+    try {
+      await run;
+    } catch {
+      // Shown in Configuration, never over the user's work.
+    } finally {
+      this.enabling = null;
+    }
+    await this.refresh().catch(() => this.state);
   }
 
   private setState(next: NotifyState): void {
@@ -201,15 +294,16 @@ export class NotificationsControl {
     if (next !== "on") this.unconfirmed = false;
     if (was === "on" && next !== "on") this.device.badge(0);
     if (next === "on") this.device.badge(this.count);
-    this.paint();
+    this.changed();
   }
 
-  private paint(): void {
-    const status = this.state === "on" && this.unconfirmed ? "Not confirmed" : notifyCopy(this.state, this.secure).status;
-    this.statusEl.textContent = status;
-    this.el.title = `Notifications · ${status}`;
-    this.el.setAttribute("aria-label", `Notifications: ${status}`);
-    this.el.dataset.state = this.state;
+  /** Tells the row, only when what it shows changed. */
+  private changed(): void {
+    const v = this.view();
+    const key = `${v.state}|${v.unconfirmed}|${v.secure}|${v.choice}`;
+    if (key === this.lastView) return;
+    this.lastView = key;
+    this.listener?.();
   }
 
   /** Subscribed under the daemon's current key, and the daemon told about it,
@@ -235,75 +329,34 @@ export class NotificationsControl {
     await af("NotificationsSubscribe", { endpoint: json.endpoint, keys: { p256dh: json.keys?.p256dh, auth: json.keys?.auth } }, this.opts.token() ?? "");
   }
 
-  /** Opens from the state already known: a slow daemon never delays the tap. */
-  openDialog(note = ""): void {
-    const state = this.state;
-    const unconfirmed = state === "on" && this.unconfirmed;
-    const copy = notifyCopy(state, this.secure);
-    const primary = state === "off" ? "Turn on" : unconfirmed ? "Try again" : state === "on" ? "Send a test notification" : "";
-    const { handle, body, confirmBtn, cancelBtn } = modalChrome({
-      title: "Notifications",
-      confirmLabel: primary || "Close",
-      confirmClass: "af-primary",
-      onCancel: () => this.opts.close(),
-    });
-    handle.el.dataset.notifyState = state;
-    body.append(h("p", { class: "af-modal-text" }, unconfirmed ? unconfirmedText : copy.text));
-    if (copy.steps) body.append(h("ol", { class: "af-notify__steps" }, ...copy.steps.map((s) => h("li", {}, s))));
-    if (state === "on") {
-      if (!unconfirmed) {
-        body.append(h("p", { class: "af-modal-text af-notify__note" },
-          "A request answered elsewhere lowers the count when you next open the app."));
-      }
-      const off = h("button", { type: "button", class: "af-ghost af-notify__off" }, "Turn off");
-      off.addEventListener("click", () => void this.run(handle, () => this.turnOff(), "Notifications are off for this device."));
-      cancelBtn.parentNode?.insertBefore(off, cancelBtn);
-    }
-    if (note) body.append(h("p", { class: "af-modal-text af-notify__result", role: "status" }, note));
-    cancelBtn.textContent = "Close";
-    if (!primary) {
-      confirmBtn.hidden = true;
-    }
-    confirmBtn.addEventListener("click", (e) => {
-      e.preventDefault();
-      if (state === "off") {
-        // Ask from the tap itself, before any await: iOS refuses otherwise.
-        const asked = this.device.requestPermission();
-        void this.run(handle, () => this.turnOn(asked), "");
-      } else if (unconfirmed) {
-        void this.run(handle, () => this.confirm(), "This device is confirmed.");
-      } else if (state === "on") {
-        void this.run(handle, () => this.test(), "");
-      } else {
-        this.opts.close();
-      }
-    });
-    this.opts.open(handle);
-  }
-
-  /** Runs one action with the dialog busy; on success reopens it in the new
-   *  state (with a note), on failure shows the error in place. */
-  private async run(handle: ModalHandle, action: () => Promise<string>, done: string): Promise<void> {
-    handle.setBusy(true);
-    handle.setError(null);
+  /** Each verb re-reads the state when it settles, so the row repaints. */
+  private async settle(action: Promise<string>): Promise<string> {
     try {
-      const note = (await action()) || done;
-      await this.refresh();
-      handle.setBusy(false);
-      this.opts.close();
-      this.openDialog(note);
-    } catch (err) {
-      handle.setBusy(false);
-      handle.setError(err instanceof Error ? err.message : String(err));
-      await this.refresh();
+      return await action;
+    } finally {
+      await this.refresh().catch(() => this.state);
     }
   }
 
-  private async turnOn(asked: Promise<NotificationPermission>): Promise<string> {
+  turnOn(): Promise<string> {
+    if (this.enabling) return this.enabling;
+    // An explicit turn-on is this page's one try: a failure is shown, never
+    // retried in the background by the refresh that follows.
+    this.resubscribed = true;
+    // Ask from the tap itself, before any await: iOS refuses otherwise.
+    const asked = this.permission === "granted" ? Promise.resolve<NotificationPermission>("granted") : this.device.requestPermission();
+    const run = this.settle(this.enable(asked)).finally(() => { this.enabling = null; });
+    this.enabling = run;
+    return run;
+  }
+
+  private async enable(asked: Promise<NotificationPermission>): Promise<string> {
     const permission = await asked;
     if (permission !== "granted") {
+      this.choices.set("off");
       throw new Error(permission === "denied" ? "Notifications were blocked. Allow them in the browser's site settings." : "Notifications were not allowed.");
     }
+    this.choices.set("on");
     const sub = await this.underKey(await this.device.current());
     try {
       await this.send(sub);
@@ -318,24 +371,29 @@ export class NotificationsControl {
     return "Notifications are on. Send a test to check this device.";
   }
 
-  private async confirm(): Promise<string> {
+  confirm(): Promise<string> { return this.settle(this.confirmNow()); }
+  turnOff(): Promise<string> { return this.settle(this.turnOffNow()); }
+  test(): Promise<string> { return this.settle(this.testNow()); }
+
+  private async confirmNow(): Promise<string> {
     await this.heal();
     this.healed = true;
     this.unconfirmed = false;
-    return "";
+    return "This device is confirmed.";
   }
 
-  private async turnOff(): Promise<string> {
+  private async turnOffNow(): Promise<string> {
+    this.choices.set("off");
     const sub = await this.device.current();
     if (sub) {
       const endpoint = sub.endpoint;
       await sub.unsubscribe();
       await af("NotificationsUnsubscribe", { endpoint }, this.opts.token() ?? "");
     }
-    return "";
+    return "Notifications are off for this device.";
   }
 
-  private async test(): Promise<string> {
+  private async testNow(): Promise<string> {
     const sub = await this.device.current();
     if (!sub) throw new Error("This device is no longer subscribed. Turn notifications on again.");
     const r = await af<{ sent: boolean; error?: string }>("NotificationsTest", { endpoint: sub.endpoint }, this.opts.token() ?? "");

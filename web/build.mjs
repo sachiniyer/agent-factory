@@ -72,11 +72,14 @@ await build({
 // move_modal_slot.ts the first time a move dialog opens), and the tab-origin
 // chunk (tab_origin.ts, loaded by split.ts when a pane may use a pool port or has
 // a notice to show, #8816), and the read-only mail list (mail_list.ts, loaded by
-// ui.ts the first time "Mail from agents" opens, #8235). Separate entries without splitting, not entries of
+// ui.ts the first time "Mail from agents" opens, #8235), and the Configuration
+// view with its notifications row (config.ts, loaded by config_slot.ts the
+// first time the view is shown, #8901), and image paste (image_paste.ts, loaded by
+// terminal.ts the first time an image is pasted, dropped or picked, #8902). Separate entries without splitting, not entries of
 // the Docs build above: they share nothing with CodeMirror, and an entry there
 // would perturb that build's split chunks.
 await build({
-  entryPoints: { "question-card": "src/question_card.ts", "task-form": "src/task_form.ts", "move-modal": "src/move_modal.ts", "tab-origin": "src/tab_origin.ts", "mail-list": "src/mail_list.ts" },
+  entryPoints: { "question-card": "src/question_card.ts", "task-form": "src/task_form.ts", "move-modal": "src/move_modal.ts", "tab-origin": "src/tab_origin.ts", "mail-list": "src/mail_list.ts", "config-view": "src/config.ts", "image-paste": "src/image_paste.ts" },
   bundle: true,
   format: "esm",
   platform: "browser",

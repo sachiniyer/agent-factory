@@ -132,7 +132,9 @@ On a phone, selecting a terminal gives it the screen: one compact row holds
 choices, Sessions · Tasks · Config, session actions and tabs. Escape closes it and returns focus.
 **Toggle sessions** opens the rail drawer; selecting a session or tapping its
 backdrop closes it. Opening the drawer leaves the terminal in place at the same
-size. Tasks and Config keep their phone layouts.
+size. On a phone the drawer's heading is the project's name: tap
+it to unfold the project list in place, and tap a project to switch to it; the
+drawer stays open on that project's sessions. Tasks and Config keep their phone layouts.
 
 While the terminal owns the keyboard, one bottom row provides Ctrl, Alt, Esc,
 Tab, **^C**, **Paste** and **Arrows**, with 44px targets. Arrows replaces that row with arrow
@@ -154,6 +156,29 @@ number in [4, 32]) so the size survives a reload and follows every browser
 attached to this daemon.
 
 ![Session-first phone terminal](assets/design/3981/after-phone-session-390.png)
+
+**Pasting an image.** A terminal carries text only, so af sends an image you
+give a session to the daemon, saves it on the machine where the agent runs, and
+pastes the saved file's path into the tab you gave it to: the agent's input box,
+or the command line of a shell tab. Claude Code and Codex attach an image when a
+paste is nothing but its path. Other agents and shells get the path as text. The
+path is never submitted, and text you already typed stays.
+
+- **Desktop:** press Ctrl+V (Cmd+V on a Mac) with an image on the clipboard, or
+  drop image files on the terminal. A clipboard that holds text and an image
+  pastes the text, exactly as before.
+- **Phone:** the **Paste** key pastes an image from the clipboard where the
+  browser lets a page read one. Otherwise, and on browsers that cannot read
+  the clipboard, its sheet has **Choose photo**.
+- **Several images:** each image is uploaded in turn, and its path is pasted
+  as a paste of its own, in order — also across quick pastes into one tab. A path that needs quoting (a folder with a
+  space or an apostrophe) is quoted as one shell word; a plain path stays bare.
+
+af takes PNG, JPEG, GIF and WebP up to 10 MiB, checked by content, and says so
+when a file is not an image or is too large. It works for local sessions and
+sandboxes; a sandbox running an older af that cannot take a file is named as
+one. The file is saved outside the worktree, readable by you only, and removed
+with the session (see [pasted images](sessions.md#local-and-remote)).
 
 **Voice input.** The microphone button types what you say into the session: in
 the top bar beside **Keys** on a desktop, and beside the attention chip in the
@@ -576,19 +601,34 @@ need you, over all projects; turning them off clears it.
 It works with the app closed, and the phone does not need to be on your
 tailnet to receive one, only to open the session.
 
-Turn it on per device: **Notifications** in the app bar (under **⋯** on a
-phone), then **Turn on**, and allow notifications when the browser asks. The
-same dialog sends a test notification and turns them off. Nothing is sent
-anywhere until a device turns them on. Each request is announced once; a
-request already open when you turn notifications on is not.
+Notifications are **on by default**. A browser lets a site ask for permission
+only from a tap, so on a device that never chose, Agent Factory asks once, at
+your first tap in the app after signing in; the tap still does what you meant
+it to. A device that turned them on subscribes again without asking if its
+subscription is lost. A device with no record whose browser already allows
+notifications but holds no subscription is treated as having turned them off,
+since that is what it looked like before notifications were on by default. Nothing is sent anywhere until the browser allows it. Each
+request is announced once; a request already open when a device turns
+notifications on is not.
 
-The button shows one of these states:
+Turning them off, refusing the browser's question or dismissing it is
+remembered on that device, and Agent Factory does not ask again. A device that
+had turned notifications off before they were on by default stays off.
+
+**Configuration → This browser → Notifications on this device** shows the
+state and is the way back: **Turn on**, **Send a test** (to this device only)
+and **Turn off**. Agent Factory does not ask where notifications cannot work:
+a page not on HTTPS or localhost, an iPhone or iPad browser tab outside the
+home screen, or a browser without web push.
+
+The row shows one of these states:
 
 | State | What it means |
 |---|---|
-| **Off** | Available; turn it on from the dialog. |
+| **Not asked yet** | This device never chose; Agent Factory asks at your next tap. |
+| **Off** | Turned off, or the question was dismissed; **Turn on** asks again. |
 | **On** | This device is notified. |
-| **Not confirmed** | This device is subscribed, but Agent Factory could not confirm it with the daemon; **Try again** in the dialog. |
+| **Not confirmed** | This device is subscribed, but Agent Factory could not confirm it with the daemon; **Try again** in the row. |
 | **Blocked** | You denied permission. Allow notifications for the site in the browser's settings. |
 | **Needs the home screen** | An iPhone or iPad browser tab; see below. |
 | **Not available** | The browser has no web push, or the page is not on HTTPS or localhost. |
@@ -600,14 +640,15 @@ screen and opened from there, over HTTPS:
 
 1. Open Agent Factory in the browser over HTTPS.
 2. Tap **Share**, then **Add to Home Screen**.
-3. Open Agent Factory from the home screen, then turn notifications on there.
+3. Open Agent Factory from the home screen; it asks for permission at your
+   first tap there.
 
 The app on the home screen may ask you to sign in again: iOS can keep its
 storage apart from the browser's. Signing out or in again does not change
 notifications: a device stays subscribed until it is turned off there.
 
 Whether another iOS browser's **Add to Home Screen** gives a full web app
-depends on the browser; the button reads **Needs the home screen** until it
+depends on the browser; the row reads **Needs the home screen** until it
 does.
 
 #### Why the count can be one too high

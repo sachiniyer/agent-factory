@@ -235,7 +235,11 @@ func (m *Manager) flushDialogHold(repoID, key string, instance *session.Instance
 	// nothing — a failed snapshot returns before the note — so without this a
 	// hold left due by lock contention would be raised on the replacement,
 	// for a dialog on a pane that no longer exists.
-	stale := !instance.AgentObservationCurrent(observed)
+	// A backend move that held the op lock replaces the instance itself
+	// (#8910): the observation was of the runtime that left, so it is void
+	// too, and nothing is written over the moved row.
+	cur, err := m.trackedUnderOpLock(repoID, instance)
+	stale := err != nil || cur != instance || !instance.AgentObservationCurrent(observed)
 	done := stale
 	if !stale {
 		if hold != nil {

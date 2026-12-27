@@ -357,6 +357,9 @@ export class TerminalKeybar {
   private readonly observer: ResizeObserver;
   private readonly textarea: (EventTarget & { value?: string }) | null;
   private focused = false;
+  /** Set by a session terminal (#8902): sends images, or with none reads the
+   *  clipboard's images and falls back to the Paste sheet. */
+  images?: (files?: File[], sheet?: () => void, owned?: () => boolean) => void;
   private physicalInput = false;
   private readonly onKeyDown = (event: KeyboardEvent): void => {
     this.physicalInput = event.key.length === 1 && !event.isComposing && event.keyCode !== 229;
@@ -606,7 +609,11 @@ export class TerminalKeybar {
         return;
       }
     } catch { /* readText also rejects on denied permission. */ }
-    if (!this.disposed && this.focused) this.openPasteSheet(gesture);
+    if (!this.disposed && this.focused) this.images
+      // The clipboard image read keeps the text read's rule: the pane must
+      // still own the keyboard once the read settles (`owned`).
+      ? this.images(undefined, () => this.openPasteSheet(gesture), () => !this.disposed && this.focused)
+      : this.openPasteSheet(gesture);
   }
   /**
    * Sends text through xterm's paste path: term.paste wraps the block in
@@ -700,6 +707,30 @@ export class TerminalKeybar {
     const foot = document.createElement("div");
     foot.className = "af-modal-foot";
     const buttons: HTMLButtonElement[] = [cancel, send];
+    // A photo for the agent (#8902), picked inside this tap so the picker
+    // opens. The input lives hidden inside the sheet: some Safari versions drop
+    // the change event of an input that is not in the page. accept names the
+    // four types af takes, which is what makes an iPhone hand over a JPEG
+    // rather than a HEIC photo; the refusal notice covers anything else.
+    const images = this.images;
+    const input = document.createElement("input");
+    if (images && copy === PASTE_SHEET) {
+      input.type = "file";
+      input.accept = "image/png,image/jpeg,image/gif,image/webp";
+      input.multiple = true;
+      input.hidden = true;
+      input.addEventListener("change", () => {
+        const files = [...input.files ?? []];
+        this.closePasteSheet(false);
+        images(files);
+      });
+      const pick = document.createElement("button");
+      pick.type = "button";
+      pick.className = "af-ghost";
+      pick.textContent = "Choose photo";
+      pick.addEventListener("click", () => input.click());
+      buttons.unshift(pick);
+    }
     if (copy.retry) {
       const retry = document.createElement("button");
       retry.type = "button";
@@ -709,6 +740,7 @@ export class TerminalKeybar {
       buttons.unshift(retry);
     }
     foot.append(...buttons);
+    if (input.type === "file") foot.append(input);
     const card = document.createElement("div");
     card.className = "af-modal-card";
     card.setAttribute("role", "dialog");

@@ -511,6 +511,7 @@ func (hs *headlessServer) newMux() *http.ServeMux {
 	mux.HandleFunc(session.AgentSetupStatusPath, rpcHandler(hs.SetupStatus))
 	mux.HandleFunc("/v1/agent/preview", rpcHandler(hs.Preview))
 	mux.HandleFunc("/v1/agent/composer-frame", rpcHandler(hs.ComposerFrame)) // "composer-frame" (#8235)
+	mux.HandleFunc("/v1/agent/paste-image", rpcHandler(hs.PasteImage))       // "image-paste" (#8902)
 	mux.HandleFunc("/v1/agent/alive", rpcHandler(hs.Alive))
 	mux.HandleFunc(session.AgentFollowConversationPath, rpcHandler(hs.FollowConversation))
 	// Internal like the rest of /v1/agent/* — the daemon's idle-pause evaluator
@@ -627,4 +628,5 @@ var agentServerWireFeatures = []string{
 	// W11).
 	session.TreeCPUFeature,
 	session.ComposerFrameFeature, // POST /v1/agent/composer-frame: see agentserver_headless_composer_frame.go
+	session.PasteImageFeature,    // POST /v1/agent/paste-image: see agentserver_headless_paste_image.go (#8902)
 }
