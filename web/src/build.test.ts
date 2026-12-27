@@ -116,6 +116,24 @@ test("the mail list is a separate lazy chunk that the shell does not carry", () 
   assert.match(chunk, /export\s*\{[^}]*MailList/, "the chunk must export MailList");
 });
 
+// Pasting an image (#8902) is a lazy chunk: needed only once an image is
+// pasted, dropped or picked, so the shell names it and carries neither the
+// upload nor the path quoting. The proposal dialog left the shell to make
+// room for the hook, the same way: the shell names it and does not carry it.
+test("image paste and the proposal dialog are separate lazy chunks that the shell does not carry", () => {
+  execFileSync("node", ["build.mjs"], { cwd: webRoot, stdio: "pipe" });
+  const shell = readFileSync(join(webRoot, "dist", "af-web.js"), "utf8");
+  const image = readFileSync(join(webRoot, "dist", "lazy", "image-paste.js"), "utf8");
+  assert.ok(shell.includes('"./lazy/image-paste.js"'), "the shell must load image paste by its path");
+  assert.ok(!shell.includes("/v1/PasteImage"), "the upload must not be in the shell");
+  assert.ok(image.includes("/v1/PasteImage"), "the upload must be in the chunk");
+  assert.match(image, /export\s*\{[^}]*pasteImages/, "the chunk must export pasteImages");
+  const proposal = readFileSync(join(webRoot, "dist", "lazy", "proposal-modal.js"), "utf8");
+  assert.ok(shell.includes('"./lazy/proposal-modal.js"'), "the shell must load the proposal dialog by its path");
+  assert.ok(!shell.includes("function proposalModal"), "the dialog must not be in the shell");
+  assert.match(proposal, /export\s*\{[^}]*proposalModal/, "the chunk must export proposalModal");
+});
+
 // #6642 + #6669: a ```mermaid fence renders through mermaid 12, which is far
 // too big for either the shell or the Docs bundle — so it ships as its own
 // lazy DOCUMENT, dist/lazy/mermaid-frame.html, the whole library inlined into

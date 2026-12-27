@@ -173,7 +173,7 @@ import { captureTabDeleteTarget } from "./tab_delete_target.js";
 import { type AccountsResponse, type DaemonHealth, type HostEntry, type SessionData, type SkippedRepo, TabKind, type TaskData, type WireEvent } from "./types.js";
 import { publishProposalChange, publishProposalResync } from "./docs_tab.js";
 import { attachProposal, detachProposal, listProposals, parseProposalChange, startProposal, type ProposalSummary } from "./proposal_api.js";
-import { proposalModal } from "./proposal_modal.js";
+import { chunkLoader, importLazyChunk } from "./chunk_loader.js";
 import { QUESTIONS_POLL_MS, QuestionsSync } from "./questions_sync.js";
 import { AnsweredSync } from "./answered_sync.js";
 import type { AnswerInput, QuestionEntry } from "./questions.js";
@@ -3828,7 +3828,11 @@ function doProposal(): void {
   const loadProposalList = (): Promise<ProposalSummary[]> =>
     token === null ? Promise.reject(new Error("not authorized")) : listProposals(sessionId, token);
 
-  openModal(proposalModal({
+  // The dialog is a lazy chunk (lazy/proposal-modal.js), loaded on its first
+  // opening like the move dialog; it left the shell to make room for #8902.
+  const generation = modalGeneration;
+  const was = modal;
+  loadProposalModal(({ proposalModal }) => openModal(proposalModal({
     sessionTitle: sel.title,
     sessionId,
     attached,
@@ -3837,8 +3841,13 @@ function doProposal(): void {
     onAttach: (slug) => run((tok) => attachProposal(sessionId, slug, tok), attachNote("Attached")),
     onDetach: () => run((tok) => detachProposal(sessionId, tok), () => null),
     onCancel: closeModal,
-  }));
+  })), () => token !== null && modalGeneration === generation && modal === was,
+  () => showTransientNotice(PROPOSAL_DIALOG_FAILED, false));
 }
+
+/** The proposal dialog's chunk, loaded the first time one opens. */
+const loadProposalModal = chunkLoader(() => importLazyChunk<typeof import("./proposal_modal.js")>("./lazy/proposal-modal.js"));
+const PROPOSAL_DIALOG_FAILED = "Couldn't load the proposal dialog — check the connection and click again to retry.";
 
 /** Removes a task (RemoveTask), then refetches. Keys off the stable id. */
 function doRemoveTask(task: TaskData): void {

@@ -357,6 +357,9 @@ export class TerminalKeybar {
   private readonly observer: ResizeObserver;
   private readonly textarea: (EventTarget & { value?: string }) | null;
   private focused = false;
+  /** Set by a session terminal (#8902): sends images, or with none reads the
+   *  clipboard's images and falls back to the Paste sheet. */
+  images?: (files?: File[]) => void;
   private physicalInput = false;
   private readonly onKeyDown = (event: KeyboardEvent): void => {
     this.physicalInput = event.key.length === 1 && !event.isComposing && event.keyCode !== 229;
@@ -606,7 +609,7 @@ export class TerminalKeybar {
         return;
       }
     } catch { /* readText also rejects on denied permission. */ }
-    if (!this.disposed && this.focused) this.openPasteSheet(gesture);
+    if (!this.disposed && this.focused) this.images ? this.images() : this.openPasteSheet(gesture);
   }
   /**
    * Sends text through xterm's paste path: term.paste wraps the block in
@@ -655,7 +658,7 @@ export class TerminalKeybar {
    * trailing click would otherwise hit-test the fresh backdrop and dismiss it
    * inside the same gesture (#5428).
    */
-  private openPasteSheet(gesture?: { pointerId: number; pointerType: string }, copy: SheetCopy = PASTE_SHEET): void {
+  openPasteSheet(gesture?: { pointerId: number; pointerType: string }, copy: SheetCopy = PASTE_SHEET): void {
     if (this.pasteSheet) {
       this.pasteSheetArea?.focus();
       return;
@@ -700,6 +703,23 @@ export class TerminalKeybar {
     const foot = document.createElement("div");
     foot.className = "af-modal-foot";
     const buttons: HTMLButtonElement[] = [cancel, send];
+    // A photo for the agent (#8902): picked inside this tap, so the picker opens.
+    const images = this.images;
+    if (images && copy === PASTE_SHEET) {
+      const pick = document.createElement("button");
+      pick.type = "button";
+      pick.className = "af-ghost";
+      pick.textContent = "Choose photo";
+      pick.addEventListener("click", () => {
+        const input = document.createElement("input");
+        input.type = "file";
+        input.accept = "image/*";
+        input.multiple = true;
+        input.addEventListener("change", () => { this.closePasteSheet(false); images([...input.files ?? []]); });
+        input.click();
+      });
+      buttons.unshift(pick);
+    }
     if (copy.retry) {
       const retry = document.createElement("button");
       retry.type = "button";

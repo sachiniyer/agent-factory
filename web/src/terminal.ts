@@ -44,6 +44,7 @@ import { type IMarker, type ITheme, Terminal } from "@xterm/xterm";
 import "@xterm/xterm/css/xterm.css";
 import { copyText, handleClipboardKeydown, handleTerminalCopy } from "./clipboard.js";
 import { flashNotice } from "./flash_notice.js";
+import { chunkLoader, importLazyChunk } from "./chunk_loader.js";
 import { decode, encode, inputFrame, Op, resizeFrame } from "./frame.js";
 import { MidLineHold, type HoldAction } from "./delivery_hold.js";
 import { PendingInput } from "./pending_input.js";
@@ -282,6 +283,10 @@ interface PendingViewportAnchor {
 // a modified-click binding — and it strips only while a handed-off drag is in
 // flight, because with the modifier NOT held the drag is a selection whose
 // mouseup must keep its true altKey for alt-click-moves-cursor.
+
+/** Pasting an image (#8902) is a lazy chunk, loaded the first time one is pasted,
+ *  dropped or picked. */
+const loadImagePaste = chunkLoader(() => importLazyChunk<typeof import("./image_paste.js")>("./lazy/image-paste.js"));
 
 /**
  * One live attach terminal bound to a container element. Construct it with the
@@ -870,6 +875,23 @@ export class AttachTerminal {
       // The keybar's A−/A+ keys step the device class's shared size (#5500) —
       // this terminal is one subscriber among the panes that pick it up.
       stepTerminalFontSize);
+    // An image pasted (with no text beside it — text wins), dropped, or picked
+    // on the phone (#8902) goes to the daemon, which saves it where the agent
+    // runs; its path comes back through the Paste key's path. Only a Files drag
+    // is taken, so a tab drag (its own MIME type) never collides.
+    const sessionId = endpoint.imageSession;
+    if (sessionId) {
+      const target = { sessionId, token, paste: (t: string) => this.keybar.sendPaste(t), notice: flashNotice, live: () => !this.stopped, sheet: () => this.keybar.openPasteSheet() };
+      const images = this.keybar.images = (files?: File[]) => loadImagePaste(
+        (m) => void (files ? m.pasteImages(files, target) : m.pasteClipboardImages(target)), target.live, () => flashNotice("Image paste did not load"));
+      const take = (e: Event): void => {
+        const d = (e as ClipboardEvent).clipboardData ?? (e as DragEvent).dataTransfer;
+        if (!d?.types.includes("Files") || (e.type == "paste" && d.getData("text"))) return;
+        e.preventDefault();
+        if (e.type != "dragover") images([...d.files]);
+      };
+      for (const t of ["paste", "dragover", "drop"]) container.addEventListener(t, take, true);
+    }
     // A stepped or re-read font size refits through the same path a breakpoint
     // crossing takes: new metrics → fit → OpResize, so the PTY's grid follows.
     this.unsubscribeFontSizes = subscribeTerminalFontSizes(() => this.applyDeviceFontSize());

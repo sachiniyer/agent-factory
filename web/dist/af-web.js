@@ -10807,6 +10807,7 @@ function wsScheme() {
 function sessionStreamEndpoint(sessionId, tabId, tab) {
   return {
     composerNewline: tab === 0,
+    imageSession: sessionId,
     url(token2, since) {
       const base = `${wsScheme()}//${window.location.host}/v1/sessions/${encodeURIComponent(sessionId)}/stream`;
       const params = new URLSearchParams();
@@ -11511,6 +11512,9 @@ var TerminalKeybar = class {
   observer;
   textarea;
   focused = false;
+  /** Set by a session terminal (#8902): sends images, or with none reads the
+   *  clipboard's images and falls back to the Paste sheet. */
+  images;
   physicalInput = false;
   onKeyDown = (event) => {
     this.physicalInput = event.key.length === 1 && !event.isComposing && event.keyCode !== 229;
@@ -11658,7 +11662,7 @@ var TerminalKeybar = class {
       }
     } catch {
     }
-    if (!this.disposed && this.focused) this.openPasteSheet(gesture);
+    if (!this.disposed && this.focused) this.images ? this.images() : this.openPasteSheet(gesture);
   }
   /**
    * Sends text through xterm's paste path: term.paste wraps the block in
@@ -11745,6 +11749,25 @@ var TerminalKeybar = class {
     const foot = document.createElement("div");
     foot.className = "af-modal-foot";
     const buttons = [cancel, send];
+    const images = this.images;
+    if (images && copy === PASTE_SHEET) {
+      const pick = document.createElement("button");
+      pick.type = "button";
+      pick.className = "af-ghost";
+      pick.textContent = "Choose photo";
+      pick.addEventListener("click", () => {
+        const input = document.createElement("input");
+        input.type = "file";
+        input.accept = "image/*";
+        input.multiple = true;
+        input.addEventListener("change", () => {
+          this.closePasteSheet(false);
+          images([...input.files ?? []]);
+        });
+        input.click();
+      });
+      buttons.unshift(pick);
+    }
     if (copy.retry) {
       const retry = document.createElement("button");
       retry.type = "button";
@@ -11873,6 +11896,30 @@ var TerminalKeybar = class {
 // src/terminal.ts
 var import_addon_fit = __toESM(require_addon_fit(), 1);
 var import_xterm = __toESM(require_xterm(), 1);
+
+// src/chunk_loader.ts
+function chunkLoader(load) {
+  let loaded = null;
+  let loading = null;
+  return (open, stillWanted, failed) => {
+    if (loaded) {
+      open(loaded);
+      return;
+    }
+    if (!loading) {
+      loading = load().then((m) => loaded = m, (e) => {
+        loading = null;
+        throw e;
+      });
+    }
+    loading.then((m) => {
+      if (stillWanted()) open(m);
+    }, failed);
+  };
+}
+function importLazyChunk(path) {
+  return import(new URL(path, import.meta.url).href);
+}
 
 // src/frame.ts
 var RESIZE_PAYLOAD_LEN = 4;
@@ -12440,6 +12487,7 @@ var TOUCH_PRESS_MAX_ROWS = 32;
 function terminalFontSize(phone) {
   return terminalFontSizeFor(phone);
 }
+var loadImagePaste = chunkLoader(() => importLazyChunk("./lazy/image-paste.js"));
 var AttachTerminal = class {
   constructor(container, token2, endpoint, cb) {
     this.container = container;
@@ -12493,6 +12541,22 @@ var AttachTerminal = class {
       // this terminal is one subscriber among the panes that pick it up.
       stepTerminalFontSize
     );
+    const sessionId = endpoint.imageSession;
+    if (sessionId) {
+      const target = { sessionId, token: token2, paste: (t) => this.keybar.sendPaste(t), notice: flashNotice, live: () => !this.stopped, sheet: () => this.keybar.openPasteSheet() };
+      const images = this.keybar.images = (files) => loadImagePaste(
+        (m) => void (files ? m.pasteImages(files, target) : m.pasteClipboardImages(target)),
+        target.live,
+        () => flashNotice("Image paste did not load")
+      );
+      const take = (e) => {
+        const d = e.clipboardData ?? e.dataTransfer;
+        if (!d?.types.includes("Files") || e.type == "paste" && d.getData("text")) return;
+        e.preventDefault();
+        if (e.type != "dragover") images([...d.files]);
+      };
+      for (const t of ["paste", "dragover", "drop"]) container.addEventListener(t, take, true);
+    }
     this.unsubscribeFontSizes = subscribeTerminalFontSizes(() => this.applyDeviceFontSize());
     this.mouseCaptureHint = document.createElement("div");
     this.mouseCaptureHint.className = "af-mouse-capture-hint";
@@ -14372,30 +14436,6 @@ function openConfigAssistant(opts) {
     setError(copy.error);
   });
   return { close };
-}
-
-// src/chunk_loader.ts
-function chunkLoader(load) {
-  let loaded = null;
-  let loading = null;
-  return (open, stillWanted, failed) => {
-    if (loaded) {
-      open(loaded);
-      return;
-    }
-    if (!loading) {
-      loading = load().then((m) => loaded = m, (e) => {
-        loading = null;
-        throw e;
-      });
-    }
-    loading.then((m) => {
-      if (stillWanted()) open(m);
-    }, failed);
-  };
-}
-function importLazyChunk(path) {
-  return import(new URL(path, import.meta.url).href);
 }
 
 // src/move_modal_slot.ts
@@ -22911,120 +22951,6 @@ function parseProposalChange(ev) {
   return { repoId: str(d.repo_id), slug, doc: str(d.doc), commit: str(d.commit), author: str(d.author) };
 }
 
-// src/proposal_modal.ts
-function proposalModal(opts) {
-  const { handle, body, confirmBtn } = modalChrome({
-    title: `Proposal \xB7 ${opts.sessionTitle}`,
-    confirmLabel: "Start",
-    confirmClass: "af-primary",
-    onCancel: opts.onCancel
-  });
-  let busy = false;
-  const rowButtons = [];
-  let detachBtn = null;
-  const slugInput = h("input", {
-    type: "text",
-    class: "af-input",
-    placeholder: "auth-rework",
-    autocomplete: "off"
-  });
-  slugInput.setAttribute("aria-label", "New proposal name");
-  const syncSubmit = () => {
-    confirmBtn.disabled = busy || slugInput.value.trim() === "";
-    if (detachBtn) {
-      detachBtn.disabled = busy;
-    }
-    for (const btn of rowButtons) {
-      btn.disabled = busy || btn.dataset.current === "true";
-    }
-  };
-  const chromeSetBusy = handle.setBusy.bind(handle);
-  handle.setBusy = (b) => {
-    busy = b;
-    chromeSetBusy(b);
-    syncSubmit();
-  };
-  slugInput.addEventListener("input", syncSubmit);
-  let attached = [...opts.attached];
-  const attachedSlot = h("div");
-  const renderAttached = () => {
-    detachBtn = null;
-    attachedSlot.replaceChildren();
-    if (attached.length === 0) {
-      return;
-    }
-    detachBtn = h("button", { type: "button", class: "af-ghost af-prop-detach" }, "Detach");
-    detachBtn.title = "Remove this session's proposal attachment and close its Proposal tab";
-    detachBtn.addEventListener("click", () => opts.onDetach());
-    attachedSlot.append(
-      h(
-        "p",
-        { class: "af-modal-text af-prop-attached" },
-        `Attached to ${attached.map((s) => `\u201C${s}\u201D`).join(", ")} \xB7 starting or attaching another moves the session `,
-        detachBtn
-      )
-    );
-    syncSubmit();
-  };
-  const list = h("div", { class: "af-prop-list", role: "listbox" });
-  list.setAttribute("aria-label", "Existing proposals");
-  const listNote = h("p", { class: "af-prop-note", role: "status" }, "Loading\u2026");
-  const renderRows = (rows) => {
-    attached = rows.filter((r) => r.attachedSessions.includes(opts.sessionTitle) || r.attachedSessions.includes(opts.sessionId)).map((r) => r.slug);
-    renderAttached();
-    rowButtons.length = 0;
-    list.replaceChildren();
-    for (const row of rows) {
-      const current = attached.includes(row.slug);
-      const item = h(
-        "button",
-        { type: "button", class: "af-prop-item", role: "option" },
-        h(
-          "span",
-          { class: "af-prop-name" },
-          h("span", { class: "af-prop-text" }, row.slug)
-        ),
-        h(
-          "span",
-          { class: "af-prop-meta" },
-          `${row.docs.length} doc${row.docs.length === 1 ? "" : "s"}` + (row.attachedSessions.length > 0 ? ` \xB7 ${row.attachedSessions.join(", ")}` : "") + (current ? " \xB7 attached" : "")
-        )
-      );
-      item.dataset.current = String(current);
-      item.setAttribute("aria-selected", String(current));
-      item.addEventListener("click", () => opts.onAttach(row.slug));
-      rowButtons.push(item);
-      list.append(h("div", { class: "af-prop-row" }, item));
-    }
-    listNote.textContent = rows.length === 0 ? "No proposals yet \u2014 start one above." : "";
-    syncSubmit();
-  };
-  void opts.loadProposals().then(renderRows).catch((e) => {
-    listNote.textContent = `Could not load proposals: ${errorText(e)}`;
-  });
-  body.append(
-    attachedSlot,
-    field("New proposal", slugInput),
-    h("p", { class: "af-modal-hint" }, "Creates the proposal from the doc templates and attaches the session \u2014 its docs open beside the agent."),
-    h("span", { class: "af-modal-label" }, "Attach an existing proposal"),
-    list,
-    listNote
-  );
-  renderAttached();
-  asForm(handle.el.firstElementChild, () => {
-    const slug = slugInput.value.trim();
-    if (slug === "") {
-      handle.setError("Name the proposal.");
-      return;
-    }
-    handle.setError(null);
-    opts.onStart(slug);
-  });
-  syncSubmit();
-  queueMicrotask(() => slugInput.focus());
-  return handle;
-}
-
 // src/questions.ts
 function answerWords(q) {
   const a = q.answer;
@@ -25460,17 +25386,25 @@ function doProposal() {
     return notes.length ? `${verbName} \u2014 ${notes.join("; ")}` : null;
   };
   const loadProposalList = () => token === null ? Promise.reject(new Error("not authorized")) : listProposals(sessionId, token);
-  openModal(proposalModal({
-    sessionTitle: sel.title,
-    sessionId,
-    attached,
-    loadProposals: loadProposalList,
-    onStart: (slug) => run((tok) => startProposal(sessionId, slug, tok), attachNote("Proposal started")),
-    onAttach: (slug) => run((tok) => attachProposal(sessionId, slug, tok), attachNote("Attached")),
-    onDetach: () => run((tok) => detachProposal(sessionId, tok), () => null),
-    onCancel: closeModal
-  }));
+  const generation = modalGeneration;
+  const was = modal;
+  loadProposalModal(
+    ({ proposalModal }) => openModal(proposalModal({
+      sessionTitle: sel.title,
+      sessionId,
+      attached,
+      loadProposals: loadProposalList,
+      onStart: (slug) => run((tok) => startProposal(sessionId, slug, tok), attachNote("Proposal started")),
+      onAttach: (slug) => run((tok) => attachProposal(sessionId, slug, tok), attachNote("Attached")),
+      onDetach: () => run((tok) => detachProposal(sessionId, tok), () => null),
+      onCancel: closeModal
+    })),
+    () => token !== null && modalGeneration === generation && modal === was,
+    () => showTransientNotice(PROPOSAL_DIALOG_FAILED, false)
+  );
 }
+var loadProposalModal = chunkLoader(() => importLazyChunk("./lazy/proposal-modal.js"));
+var PROPOSAL_DIALOG_FAILED = "Couldn't load the proposal dialog \u2014 check the connection and click again to retry.";
 function doRemoveTask(task) {
   const tok = token;
   if (tok === null) {

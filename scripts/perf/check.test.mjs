@@ -76,3 +76,12 @@ test("the mail list chunk is measured apart from the Docs lazy bundle and the sh
   assert.equal(sum.maillist_raw_bytes, 4);
   assert.ok(sum.maillist_gzip_bytes > 0);
 });
+
+test("the image paste and proposal dialog chunks are measured apart from the Docs lazy bundle and the shell (#8902)", () => {
+  const sum = bundleBytes([["af-web.js", Buffer.from("a")], ["lazy/docs-editor.js", Buffer.from("aa")], ["lazy/image-paste.js", Buffer.from("bbb")], ["lazy/proposal-modal.js", Buffer.from("cccc")]]);
+  assert.equal(sum.raw_bytes, 1);
+  assert.equal(sum.lazy_raw_bytes, 2);
+  assert.equal(sum.imagepaste_raw_bytes, 3);
+  assert.equal(sum.proposalmodal_raw_bytes, 4);
+  assert.ok(sum.imagepaste_gzip_bytes > 0 && sum.proposalmodal_gzip_bytes > 0);
+});

@@ -1,0 +1,120 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+
+import { base64, MAX_IMAGE_BYTES, NOT_AN_IMAGE, pasteClipboardImages, pasteImages, refusal, shellWord, TOO_LARGE, type ImageTarget } from "./image_paste.js";
+
+// The quoted form must be ONE word to a POSIX shell parser — what Codex's
+// shlex reads — and must name the same path. sh's own parse is the oracle.
+function shWords(word: string): string[] {
+  const out = execFileSync("sh", ["-c", `for w in ${word}; do printf '%s\\0' "$w"; done`], { encoding: "utf8" });
+  return out.split("\0").slice(0, -1);
+}
+
+test("a plain path stays bare", () => {
+  for (const path of ["/root/.agent-factory/af-images/sid-1/image-0123abcd.png", "/home/u/.af-sessions/x.Ab12/af-images/image-ff.webp", "/tmp/a+b@c%d=e,f:g/image-1.jpg"]) {
+    assert.equal(shellWord(path), path);
+  }
+});
+
+test("a path that needs quoting becomes one shell word naming the same path", () => {
+  const cases: [string, string][] = [
+    ["/home/u/My AF home/af-images/sid/image-1.png", "'/home/u/My AF home/af-images/sid/image-1.png'"],
+    ["/home/o'brien/af-images/sid/image-1.png", `"/home/o'brien/af-images/sid/image-1.png"`],
+    ["/home/o'brien \"q\"/image-1.png", "'/home/o'\\''brien \"q\"/image-1.png'"],
+    ["/srv/$HOME `x` \\ !/image-1.gif", "'/srv/$HOME `x` \\ !/image-1.gif'"],
+    ["/srv/it's $5/image-1.gif", "'/srv/it'\\''s $5/image-1.gif'"],
+  ];
+  for (const [path, want] of cases) {
+    const word = shellWord(path);
+    assert.equal(word, want, path);
+    assert.deepEqual(shWords(word), [path], `${word} must parse as exactly the path`);
+  }
+});
+
+test("refusal checks type and size before any upload; an untyped file goes up", () => {
+  assert.equal(refusal({ type: "image/png", size: 10 }), "");
+  assert.equal(refusal({ type: "", size: 10 }), "");
+  assert.equal(refusal({ type: "image/svg+xml", size: 10 }), NOT_AN_IMAGE);
+  assert.equal(refusal({ type: "text/plain", size: 10 }), NOT_AN_IMAGE);
+  assert.equal(refusal({ type: "image/jpeg", size: MAX_IMAGE_BYTES + 1 }), TOO_LARGE);
+});
+
+test("base64 matches Node's encoding, past one chunk", async () => {
+  const bytes = new Uint8Array(0x8000 * 2 + 7).map((_, i) => (i * 31) & 0xff);
+  assert.equal(await base64(new Blob([bytes])), Buffer.from(bytes).toString("base64"));
+});
+
+function target(over: Partial<ImageTarget> = {}) {
+  const pastes: string[] = [];
+  const notices: string[] = [];
+  let sheets = 0;
+  const t: ImageTarget = {
+    sessionId: "sid 1", token: "tok",
+    paste: (text) => pastes.push(text), notice: (m) => notices.push(m), live: () => true, sheet: () => { sheets += 1; },
+    ...over,
+  };
+  return { t, pastes, notices, sheets: () => sheets };
+}
+
+const png = (name: string) => new File([new Uint8Array([0x89, 0x50, 0x4e, 0x47])], name, { type: "image/png" });
+
+test("several images: one upload and one paste per path, in order, each its own paste", async () => {
+  const bodies: { id: string; data: string }[] = [];
+  const headers: Record<string, string>[] = [];
+  // The first upload answers last: the order of the pastes must still be the files'.
+  const delays = [30, 0, 10];
+  const post = (async (_url: string, init: RequestInit) => {
+    const n = bodies.length;
+    bodies.push(JSON.parse(String(init.body)));
+    headers.push(init.headers as Record<string, string>);
+    await new Promise((r) => setTimeout(r, delays[n]));
+    const path = n === 1 ? `/home/My AF/af-images/sid/image-${n}.png` : `/af/af-images/sid/image-${n}.png`;
+    return new Response(JSON.stringify({ data: { path }, error: null }), { status: 200 });
+  }) as typeof fetch;
+  const { t, pastes, notices } = target();
+  await pasteImages([png("a.png"), png("b b.png"), png("c.png")], t, post);
+  assert.deepEqual(pastes, ["/af/af-images/sid/image-0.png", "'/home/My AF/af-images/sid/image-1.png'", "/af/af-images/sid/image-2.png"]);
+  assert.deepEqual(notices, []);
+  assert.equal(bodies.length, 3);
+  assert.equal(bodies[0]!.id, "sid 1");
+  assert.equal(bodies[0]!.data, Buffer.from([0x89, 0x50, 0x4e, 0x47]).toString("base64"));
+  assert.equal(headers[0]!.Authorization, "Bearer tok");
+  assert.equal(headers[0]!["X-AF-Client-Version"], "web");
+});
+
+test("a refused or failed image is named and the rest still go; the client's name is never sent", async () => {
+  let calls = 0;
+  const post = (async (_url: string, init: RequestInit) => {
+    calls += 1;
+    assert.ok(!String(init.body).includes("evil"), "the client's file name never reaches the daemon");
+    if (calls === 1) return new Response(JSON.stringify({ data: null, error: { message: "this sandbox runs an older af that cannot take an image" } }), { status: 500 });
+    return new Response(JSON.stringify({ data: { path: "/p/image-2.png" }, error: null }), { status: 200 });
+  }) as typeof fetch;
+  const { t, pastes, notices } = target({ token: "" });
+  await pasteImages([new File(["x"], "evil.txt", { type: "text/plain" }), png("evil.png"), png("ok.png")], t, post);
+  assert.deepEqual(pastes, ["/p/image-2.png"]);
+  assert.deepEqual(notices, [NOT_AN_IMAGE, "Image not pasted · this sandbox runs an older af that cannot take an image"]);
+});
+
+test("a terminal closed during the upload gets no paste", async () => {
+  let live = true;
+  const post = (async () => { live = false; return new Response(JSON.stringify({ data: { path: "/p/i.png" } }), { status: 200 }); }) as typeof fetch;
+  const { t, pastes } = target({ live: () => live });
+  await pasteImages([png("a.png"), png("b.png")], t, post);
+  assert.deepEqual(pastes, []);
+});
+
+test("the Paste key's image half reads clipboard images, else opens the sheet", async () => {
+  const none = target();
+  await pasteClipboardImages(none.t, undefined);
+  assert.equal(none.sheets(), 1, "no clipboard.read: the sheet");
+
+  const denied = target();
+  await pasteClipboardImages(denied.t, { read: () => Promise.reject(new Error("denied")) } as unknown as Clipboard);
+  assert.equal(denied.sheets(), 1, "a denied read: the sheet");
+
+  const textOnly = target();
+  await pasteClipboardImages(textOnly.t, { read: async () => [{ types: ["text/plain"], getType: async () => new Blob(["x"]) }] } as unknown as Clipboard);
+  assert.equal(textOnly.sheets(), 1, "no image item: the sheet");
+});

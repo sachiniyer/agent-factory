@@ -807,6 +807,27 @@ test("a rejected, empty, throwing, or missing clipboard read opens the paste she
   delete (navigator as { clipboard?: unknown }).clipboard;
 });
 
+test("on a session terminal, a clipboard with no text tries its images before the sheet; text wins (#8902)", async t => {
+  t.after(() => { delete (navigator as { clipboard?: unknown }).clipboard; });
+  for (const clipboard of [{ readText: () => Promise.resolve("") }, { readText: () => Promise.reject(new Error("denied")) }]) {
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value: clipboard });
+    const { keybar, pastes, sheetOpens } = pastingKeybar();
+    const asked: (File[] | undefined)[] = [];
+    keybar.images = (files) => { asked.push(files); };
+    await keybar.requestPaste();
+    assert.deepEqual(asked, [undefined], "the image half reads the clipboard itself, and opens the sheet if it finds none");
+    assert.equal(sheetOpens.length, 0);
+    assert.deepEqual(pastes, []);
+  }
+  Object.defineProperty(navigator, "clipboard", { configurable: true, value: { readText: () => Promise.resolve("ls") } });
+  const { keybar, pastes } = pastingKeybar();
+  let asked = 0;
+  keybar.images = () => { asked += 1; };
+  await keybar.requestPaste();
+  assert.deepEqual(pastes, ["ls"]);
+  assert.equal(asked, 0, "text on the clipboard is pasted as before");
+});
+
 test("the paste sheet's send path delivers its text through term.paste", () => {
   const { keybar, writes, pastes } = pastingKeybar();
   // The sheet's Send button calls sendPaste with the textarea's value — the
