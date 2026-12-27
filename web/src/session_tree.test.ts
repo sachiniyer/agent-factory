@@ -4,7 +4,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 
-import { ancestorsOf, type FoldInput, loadTreeOpen, moveTargets, persistTreeOpen, sessionTree, treeParents } from "./session_tree.js";
+import { ancestorsOf, foldOutlived, type FoldInput, heldFolds, loadTreeOpen, moveTargets, persistTreeOpen, sessionTree, treeParents } from "./session_tree.js";
 import { Liveness, type SessionData } from "./types.js";
 
 function s(id: string, under = "", over: Partial<SessionData> = {}): SessionData {
@@ -115,4 +115,20 @@ test("the fold store keeps opened ids per device and drops ids that are gone", (
   assert.deepEqual(loadTreeOpen(), []);
   store.set("af-tree-open", JSON.stringify(["a", 3, null]));
   assert.deepEqual(loadTreeOpen(), ["a"]);
+});
+
+test("a fold held against the selection applies only while that selection lasts (#8906)", () => {
+  const held = { selectedId: "a1", ids: ["a"] };
+  assert.deepEqual(heldFolds(held, "a1"), ["a"]);
+  assert.deepEqual(heldFolds(held, "b"), []);
+  assert.deepEqual(heldFolds(undefined, null), []);
+});
+
+test("moving the selection away forgets a held fold, so coming back does not fold again (#8906)", () => {
+  let held: { selectedId: string | null; ids: readonly string[] } | undefined = { selectedId: "a1", ids: ["a"] };
+  const select = (id: string) => { if (foldOutlived(held, id)) held = undefined; return id; };
+  assert.equal(foldOutlived(held, "a1"), false);
+  select("b");
+  const back = select("a1");
+  assert.deepEqual(heldFolds(held, back), []);
 });

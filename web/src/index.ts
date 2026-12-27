@@ -169,7 +169,7 @@ import {
   type ManagedSession,
   type NewTabKind,
 } from "./ui.js";
-import { loadTreeOpen, moveTargets, persistTreeOpen } from "./session_tree.js";
+import { foldOutlived, loadTreeOpen, moveTargets, persistTreeOpen } from "./session_tree.js";
 import { SESSION_DIALOG_FAILED, type SessionDialogsModule, sessionDialogsLoader } from "./session_dialogs_slot.js";
 import { createLatestWriter } from "./project_color_writes.js";
 import { captureTabDeleteTarget } from "./tab_delete_target.js";
@@ -291,6 +291,10 @@ const answeredSync = new AnsweredSync({
   commit: (answered) => store.set({ answered: answered ?? undefined }),
 });
 store.subscribe(() => answeredSync.note());
+// A fold held against the selection lasts until the selection moves (#8906).
+store.subscribe((state) => {
+  if (foldOutlived(state.treeFolded, state.selectedId)) store.set({ treeFolded: undefined });
+});
 window.setInterval(() => {
   if (store.get().phase === "app") {
     void questionsSync.refresh();

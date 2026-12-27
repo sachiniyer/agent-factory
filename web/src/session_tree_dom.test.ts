@@ -4,8 +4,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 
-import { AppShell, foldButton, sessionRow } from "./ui.js";
-import { reparentBody } from "./reparent_modal.js";
+import { AppShell, foldButton, rowControlStops, sessionRow } from "./ui.js";
+import { canMove, reparentBody } from "./reparent_modal.js";
 import type { TreeRow } from "./session_tree.js";
 import { Liveness, type SessionData } from "./types.js";
 
@@ -137,4 +137,19 @@ test("the move sends exactly one of parent_id or top", () => {
   const who = { id: "w", title: "worker" };
   assert.deepEqual(reparentBody(who, "lead-id"), { id: "w", title: "worker", repo_id: "", parent_id: "lead-id" });
   assert.deepEqual(reparentBody(who, ""), { id: "w", title: "worker", repo_id: "", top: true });
+});
+
+test("Move cannot be pressed while a move is in flight, nor for where it sits", () => {
+  assert.equal(canMove(false, "lead-id", ""), true);
+  assert.equal(canMove(true, "lead-id", ""), false, "a pending move holds the dialog");
+  assert.equal(canMove(false, "", ""), false);
+});
+
+test("fold buttons rove with their row, like the actions trigger (#8906)", () => {
+  const fold = { tabIndex: 0 }, more = { tabIndex: 0 };
+  const row = { querySelectorAll: (sel: string) => (sel.includes(".af-row-fold") ? [more, fold] : [more]) };
+  rowControlStops(row as unknown as ParentNode, false);
+  assert.deepEqual([fold.tabIndex, more.tabIndex], [-1, -1], "an unselected row's controls leave the Tab order");
+  rowControlStops(row as unknown as ParentNode, true);
+  assert.deepEqual([fold.tabIndex, more.tabIndex], [0, 0], "the selected row's controls are stops");
 });

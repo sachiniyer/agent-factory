@@ -115,6 +115,18 @@ export function moveTargets(sessions: readonly SessionData[], id: string): Sessi
   return sessions.filter((s) => s.id && !isArchived(s) && s.id !== id && !ancestorsOf(parents, s.id).includes(id));
 }
 
+/** The rows folded against the selection's own opening: only while the
+ *  selection is still the one they were folded under. index.ts drops them once
+ *  the selection moves, so coming back does not fold the row again (#8906). */
+export function heldFolds(held: { selectedId: string | null; ids: readonly string[] } | undefined, selectedId: string | null): readonly string[] {
+  return held && held.selectedId === selectedId ? held.ids : [];
+}
+
+/** Whether a held fold is stale: the selection moved since it was folded. */
+export function foldOutlived(held: { selectedId: string | null } | undefined, selectedId: string | null): boolean {
+  return held !== undefined && held.selectedId !== selectedId;
+}
+
 // --- the fold store: rows opened on this device ----------------------------
 
 const TREE_KEY = "af-tree-open";

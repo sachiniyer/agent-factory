@@ -7058,7 +7058,7 @@ function clearToken() {
   }
 }
 function shouldForgetToken(e) {
-  return e instanceof ApiError && (e.status === 401 || e.status === 403);
+  return isApiError(e) && (e.status === 401 || e.status === 403);
 }
 function errorText(e, fallback = "unknown error") {
   if (e instanceof Error) {
@@ -7117,14 +7117,19 @@ var ApiError = class extends Error {
     this.daemonRejected = daemonRejected;
   }
 };
+function isApiError(e) {
+  if (e instanceof ApiError) return true;
+  const r = e;
+  return e instanceof Error && typeof r?.status === "number" && typeof r.code === "string" && typeof r.daemonRejected === "boolean";
+}
 function isMutationCommittedError(e) {
-  return e instanceof ApiError && e.code === MUTATION_COMMITTED_ERROR_CODE && e.status !== 502 && e.status !== 504;
+  return isApiError(e) && e.code === MUTATION_COMMITTED_ERROR_CODE && e.status !== 502 && e.status !== 504;
 }
 function isProjectReboundError(e) {
-  return e instanceof ApiError && e.daemonRejected && e.code === PROJECT_REBOUND_ERROR_CODE;
+  return isApiError(e) && e.daemonRejected && e.code === PROJECT_REBOUND_ERROR_CODE;
 }
 function isMutationOutcomeUncertain(e) {
-  return isMutationCommittedError(e) || !(e instanceof ApiError) || !e.daemonRejected;
+  return isMutationCommittedError(e) || !isApiError(e) || !e.daemonRejected;
 }
 var CLIENT_VERSION_HEADER = "X-AF-Client-Version";
 var CLIENT_VERSION = "web";
@@ -19960,6 +19965,12 @@ function moveTargets(sessions, id) {
   const parents = treeParents(sessions);
   return sessions.filter((s) => s.id && !isArchived(s) && s.id !== id && !ancestorsOf(parents, s.id).includes(id));
 }
+function heldFolds(held, selectedId) {
+  return held && held.selectedId === selectedId ? held.ids : [];
+}
+function foldOutlived(held, selectedId) {
+  return held !== void 0 && held.selectedId !== selectedId;
+}
 var TREE_KEY = "af-tree-open";
 function loadTreeOpen() {
   try {
@@ -20230,12 +20241,11 @@ function visibleRailSessions(state) {
   return filterSessions(orderedSessions(scoped), state.statusFilter);
 }
 function railTree(state) {
-  const folded = state.treeFolded?.selectedId === state.selectedId ? state.treeFolded.ids : [];
   return sessionTree(visibleRailSessions(state), {
     open: new Set(state.treeOpen ?? []),
-    folded: new Set(folded),
+    folded: new Set(heldFolds(state.treeFolded, state.selectedId)),
     selectedId: state.selectedId,
-    revealAll: FILTER_KINDS.some((k) => k !== "archived" && !state.statusFilter[k])
+    revealAll: FILTER_KINDS.some((k) => k !== "archived" && state.statusFilter?.[k] === false)
   });
 }
 var loginDrafts = /* @__PURE__ */ new WeakMap();
@@ -21111,11 +21121,7 @@ var AppShell = class {
         railRow.removeAttribute("tabindex");
       }
       hasStop ||= isSelected;
-      const reachable = isSelected || railRow.getAttribute("aria-disabled") === "true";
-      for (const ctrl of railRow.querySelectorAll(".af-row-actions .af-term-more")) {
-        const wanted = reachable ? 0 : -1;
-        if (ctrl.tabIndex !== wanted) ctrl.tabIndex = wanted;
-      }
+      rowControlStops(railRow, isSelected || railRow.getAttribute("aria-disabled") === "true");
     }
     if (!hasStop) {
       const fallback = [...railRows].find((railRow) => !railRow.classList.contains("af-row-creating"));
@@ -22404,7 +22410,7 @@ var AppShell = class {
       return;
     }
     const managed = isActionableSession(selected) || isKillableSession(selected) ? selected : null;
-    const rowVisible = visibleRailSessions(state).some((s) => s.id === selected.id);
+    const rowVisible = railTree(state).some((t) => t.session.id === selected.id);
     if (!managed || rowVisible) {
       if (this.headActionSig !== "") {
         host.replaceChildren();
@@ -22706,6 +22712,12 @@ function sessionRow(s, selected, openSession, buildActions, previous, tree) {
     row.setAttribute("aria-disabled", "true");
   }
   return row;
+}
+function rowControlStops(railRow, reachable) {
+  const wanted = reachable ? 0 : -1;
+  for (const ctrl of railRow.querySelectorAll(".af-row-actions .af-term-more, .af-row-fold")) {
+    if (ctrl.tabIndex !== wanted) ctrl.tabIndex = wanted;
+  }
 }
 function foldButton(title, row, toggle) {
   const count = row.below === 1 ? "1 session" : `${row.below} sessions`;
@@ -23160,6 +23172,9 @@ var answeredSync = new AnsweredSync({
   commit: (answered) => store.set({ answered: answered ?? void 0 })
 });
 store.subscribe(() => answeredSync.note());
+store.subscribe((state) => {
+  if (foldOutlived(state.treeFolded, state.selectedId)) store.set({ treeFolded: void 0 });
+});
 window.setInterval(() => {
   if (store.get().phase === "app") {
     void questionsSync.refresh();

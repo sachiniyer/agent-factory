@@ -89,7 +89,7 @@ import { activeRevealKey, scrollDeltaToReveal, shouldRevealActive, tabOverflowFl
 import { pressDistance, TAB_PRESS_LIMITS, tabDragFeedbackRegion, tabPressVerdict } from "./tabtouch.js";
 import { KeyedRows, orderChildren } from "./keyed-rows.js";
 import { sessionKey } from "./sessions.js";
-import { sessionTree, type TreeRow } from "./session_tree.js";
+import { heldFolds, sessionTree, type TreeRow } from "./session_tree.js";
 import { QuestionSlot } from "./question_slot.js";
 import type { AnswerInput, AnsweredHistory, QuestionEntry } from "./questions.js";
 import { listToken, rebuildKeepingScroll } from "./scrollkeep.js";
@@ -890,12 +890,11 @@ function visibleRailSessions(state: AppState): SessionData[] {
 /** The rail rows as drawn (#8899): visibleRailSessions nested by shown_under,
  *  rows under a folded row left out. Keyboard navigation walks the same rows. */
 export function railTree(state: AppState): TreeRow[] {
-  const folded = state.treeFolded?.selectedId === state.selectedId ? state.treeFolded.ids : [];
   return sessionTree(visibleRailSessions(state), {
     open: new Set(state.treeOpen ?? []),
-    folded: new Set(folded),
+    folded: new Set(heldFolds(state.treeFolded, state.selectedId)),
     selectedId: state.selectedId,
-    revealAll: FILTER_KINDS.some((k) => k !== "archived" && !state.statusFilter[k]),
+    revealAll: FILTER_KINDS.some((k) => k !== "archived" && state.statusFilter?.[k] === false),
   });
 }
 
@@ -2045,11 +2044,7 @@ export class AppShell {
       // carve-out mirrors rowActions — a row that can never be selected (the
       // aria-disabled it carries: kill-only rows, the creating placeholder)
       // keeps its controls tabbable because they are its only keyboard route.
-      const reachable = isSelected || railRow.getAttribute("aria-disabled") === "true";
-      for (const ctrl of railRow.querySelectorAll<HTMLElement>(".af-row-actions .af-term-more")) {
-        const wanted = reachable ? 0 : -1;
-        if (ctrl.tabIndex !== wanted) ctrl.tabIndex = wanted;
-      }
+      rowControlStops(railRow, isSelected || railRow.getAttribute("aria-disabled") === "true");
     }
     if (!hasStop) {
       const fallback = [...railRows].find((railRow) => !railRow.classList.contains("af-row-creating"));
@@ -3662,7 +3657,8 @@ export class AppShell {
       return;
     }
     const managed = isActionableSession(selected) || isKillableSession(selected) ? selected : null;
-    const rowVisible = visibleRailSessions(state).some((s) => s.id === selected.id);
+    // The drawn rows: a row folded away has no menu either (#8906).
+    const rowVisible = railTree(state).some((t) => t.session.id === selected.id);
     if (!managed || rowVisible) {
       if (this.headActionSig !== "") {
         host.replaceChildren();
@@ -4262,6 +4258,16 @@ export function sessionRow(
     row.setAttribute("aria-disabled", "true");
   }
   return row;
+}
+
+/** Puts a rail row's own controls — its actions trigger and its fold button
+ *  (#8906) — in the Tab order only when the row is reachable, so the rail keeps
+ *  its bounded set of stops however many rows it holds (#6409). */
+export function rowControlStops(railRow: ParentNode, reachable: boolean): void {
+  const wanted = reachable ? 0 : -1;
+  for (const ctrl of railRow.querySelectorAll<HTMLElement>(".af-row-actions .af-term-more, .af-row-fold")) {
+    if (ctrl.tabIndex !== wanted) ctrl.tabIndex = wanted;
+  }
 }
 
 /** The control that opens or folds the rows under a rail row (#8899). A folded

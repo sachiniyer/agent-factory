@@ -28,6 +28,12 @@ export async function reparentSession(session: { id: string; title: string }, pa
   return res.instance;
 }
 
+/** Whether Move may be pressed: not while a move is in flight (#8906), and not
+ *  for where the session already sits. */
+export function canMove(busy: boolean, chosen: string, current: string): boolean {
+  return !busy && chosen !== current;
+}
+
 export function reparentModal(
   session: { id: string; title: string; shown_under?: string },
   /** The sessions it may go under, in rail order (session_tree.ts moveTargets). */
@@ -45,16 +51,24 @@ export function reparentModal(
   select.append(h("option", { value: TOP_LAYER }, "Top layer"));
   for (const t of targets) select.append(h("option", { value: t.id ?? "" }, t.title));
   select.value = current;
-  // Where it sits now is not a move.
-  const sync = () => { confirmBtn.disabled = select.value === current; };
+  let busy = false;
+  const sync = () => { confirmBtn.disabled = !canMove(busy, select.value, current); };
   select.addEventListener("change", sync);
   sync();
+  // A pending move holds the choice: a change of target must not re-enable Move.
+  const setBusy = handle.setBusy.bind(handle);
+  handle.setBusy = (next: boolean) => {
+    busy = next;
+    select.disabled = next;
+    setBusy(next);
+    sync();
+  };
   body.append(
     field("Under", select),
     h("p", { class: "af-modal-hint" }, "The sessions below it move with it."),
   );
   asForm(handle.el.firstElementChild as HTMLElement, () => {
-    if (!confirmBtn.disabled) callbacks.onSubmit(select.value);
+    if (canMove(busy, select.value, current)) callbacks.onSubmit(select.value);
   });
   queueMicrotask(() => select.focus());
   return handle;
