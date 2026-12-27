@@ -212,8 +212,11 @@ func (m *Manager) clearAttentionNow(instance *session.Instance, setAt time.Time)
 	repoStartLock := m.startLockForRepo(repoID)
 	repoStartLock.Lock()
 	defer repoStartLock.Unlock()
-	// A pane's binding can outlive a backend move of its session (#8910):
-	// clear the request on the tracked row, or on nothing if it is gone.
+	// A backend move can land between repoIDForInstance above and this lock
+	// (#8910): clear the request on the tracked row, or on nothing if it is
+	// gone. A binding that already outlived a move holds a detached pointer,
+	// which repoIDForInstance does not find, so it clears nothing: that pane
+	// typed into the runtime that left.
 	instance, err := m.trackedUnderOpLock(repoID, instance)
 	if err != nil {
 		return

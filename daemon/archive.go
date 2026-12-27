@@ -688,12 +688,17 @@ func (m *Manager) archiveExclusiveTabLock(key string, instance *session.Instance
 	opLock := m.opLockFor(key)
 	opLock.Lock()
 	// A backend move that held the lock may have replaced the instance the
-	// caller read (#8910): check, spawn on and persist the tracked one.
+	// caller read (#8910). The caller's kind check and remote wake ran on that
+	// instance, so a replaced one is refused rather than spawned on.
 	repoID, _ := splitDaemonInstanceKey(key)
-	instance, err := m.trackedUnderOpLock(repoID, instance)
+	cur, err := m.trackedUnderOpLock(repoID, instance)
 	if err != nil {
 		opLock.Unlock()
 		return nil, nil, err
+	}
+	if cur != instance {
+		opLock.Unlock()
+		return nil, nil, fmt.Errorf("session %q moved while this tab waited; retry", instance.Title)
 	}
 	if instance.UserKilled() {
 		opLock.Unlock()

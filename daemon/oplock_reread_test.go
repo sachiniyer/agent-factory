@@ -106,3 +106,17 @@ func storedProgram(t *testing.T, repoID string) string {
 	require.True(t, ok)
 	return row.Program
 }
+
+// A tab create that waited for a backend move is refused: its kind check and
+// remote wake ran on the instance that left (#8912 review).
+func TestCreateTabAfterAMoveIsRefused(t *testing.T) {
+	m, repoID, repoPath := newStatusTestManager(t)
+	old, _ := registerArchivable(t, m, repoID, repoPath, "mover")
+	twin := movedTwin(t, old, old.ID, repoPath)
+	swapOnOpLock(t, m, daemonInstanceKey(repoID, "mover"), twin)
+
+	_, err := m.CreateTab(CreateTabRequest{Title: "mover", RepoID: repoID, Kind: "web", URL: "http://localhost:3000"})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "moved while this tab waited")
+	assert.NotEqual(t, "codex", storedProgram(t, repoID), "nothing was written")
+}
