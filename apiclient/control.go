@@ -328,6 +328,17 @@ func (c *Client) SetAttention(req daemon.SetAttentionRequest) (daemon.SetAttenti
 	return resp, nil
 }
 
+// ReparentSession moves a session in the tree over /v1/ReparentSession — the
+// route the web's move control uses, and the one `af sessions reparent`
+// reaches under a remote target or a sandbox credential.
+func (c *Client) ReparentSession(req daemon.ReparentSessionRequest) (daemon.ReparentSessionResponse, error) {
+	var resp daemon.ReparentSessionResponse
+	if err := c.call("ReparentSession", req, &resp); err != nil {
+		return daemon.ReparentSessionResponse{}, err
+	}
+	return resp, nil
+}
+
 // PauseStatusPoll asks the daemon to pause its capture-pane liveness poll for
 // one attached session (#1160). Best-effort attach coordination; it rides an
 // internal (non-cataloged) route because it is daemon infra, not a public verb.

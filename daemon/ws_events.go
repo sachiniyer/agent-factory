@@ -108,15 +108,29 @@ func (m *Manager) publishEvent(t agentproto.EventType, payload any) {
 	// matching — raw pane anchors, process pins, the retired shadow — is not
 	// client data (#6972). Scrub at the single fan-out point so every publisher
 	// inherits it.
+	var row *session.InstanceData
 	switch p := payload.(type) {
 	case session.InstanceData:
 		m.observeWebNotify(t, &p)
-		payload = p.ForClients()
+		c := p.ForClients()
+		row = &c
 	case *session.InstanceData:
 		if p != nil {
 			m.observeWebNotify(t, p)
-			payload = p.ForClients()
+			c := p.ForClients()
+			row = &c
 		}
+	}
+	if row != nil {
+		// The tree projections ride every row event the way they ride the
+		// snapshot (#8899): parent, shown_under and the effective report_to,
+		// resolved against the manager's rows here at the one fan-out point
+		// so no publisher can ship a row that groups differently from the
+		// next snapshot. A killed row's id-only payload is left as sent.
+		if t != agentproto.EventSessionKilled {
+			m.fillTreeProjection(row)
+		}
+		payload = *row
 	}
 	ev, err := agentproto.NewEvent(t, payload)
 	if err != nil {
@@ -124,6 +138,14 @@ func (m *Manager) publishEvent(t agentproto.EventType, payload any) {
 		return
 	}
 	m.events.publish(ev)
+	if row != nil && (t == agentproto.EventSessionArchived || t == agentproto.EventSessionRestored) {
+		// Archiving or restoring a row moves the rows shown under it
+		// (#8899): its children show under its nearest live ancestor while
+		// it rests and under it again once restored. Every archive and
+		// restore path announces itself here, so the regroup rides the
+		// announcement rather than each path.
+		m.publishShownThrough(row.ID)
+	}
 }
 
 // eventsHandler upgrades GET /v1/events to a WebSocket and streams state-change

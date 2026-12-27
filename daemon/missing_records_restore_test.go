@@ -121,7 +121,7 @@ func TestMissingFile_RestoredThenGenuinelyEmptyIsAuthoritative(t *testing.T) {
 	require.NoError(t, os.Remove(path))
 
 	// Poll 1 sees the file missing: both sessions are preserved, then restored.
-	got, _, _, _, err := refreshDaemonInstances(existing)
+	got, _, _, _, _, err := refreshDaemonInstances(existing)
 	require.NoError(t, err)
 	require.Same(t, a, got[keyA])
 	require.Same(t, b, got[keyB])
@@ -134,7 +134,7 @@ func TestMissingFile_RestoredThenGenuinelyEmptyIsAuthoritative(t *testing.T) {
 	// af itself later writes an empty roster (every session gone). That is the
 	// authoritative state, not a sequel of the deletion.
 	require.NoError(t, config.SaveRepoInstances(repoID, json.RawMessage("[]")))
-	got2, _, _, _, err := refreshDaemonInstances(got)
+	got2, _, _, _, _, err := refreshDaemonInstances(got)
 	require.NoError(t, err)
 	require.NotContains(t, got2, keyA, "a genuinely empty file af wrote must not resurrect sessions")
 	require.NotContains(t, got2, keyB)
@@ -205,7 +205,7 @@ func TestMissingFile_InFlightArchiveSurvivesRestoreOfItsRunningSibling(t *testin
 	require.NoError(t, os.Remove(path))
 
 	// Poll 1: the file is gone; both live sessions are preserved.
-	got, _, _, _, err := refreshDaemonInstances(existing)
+	got, _, _, _, _, err := refreshDaemonInstances(existing)
 	require.NoError(t, err)
 	require.Same(t, run, got[keyRun])
 	require.Same(t, arch, got[keyArch])
@@ -225,7 +225,7 @@ func TestMissingFile_InFlightArchiveSurvivesRestoreOfItsRunningSibling(t *testin
 	// Poll 2 and 3: the file carries only the running row, yet the mid-archive
 	// session is still held — it must not be dropped.
 	for i := 0; i < 2; i++ {
-		got, _, _, _, err = refreshDaemonInstances(got)
+		got, _, _, _, _, err = refreshDaemonInstances(got)
 		require.NoError(t, err)
 		require.Contains(t, got, keyRun)
 		require.Same(t, arch, got[keyArch], "the in-flight archive must survive the poll after the restore (poll %d)", i+2)
@@ -235,7 +235,7 @@ func TestMissingFile_InFlightArchiveSurvivesRestoreOfItsRunningSibling(t *testin
 	// Its record lands (the archive's own write): protection ends, both load
 	// through the normal path.
 	require.NoError(t, config.SaveRepoInstances(repoID, both))
-	got, _, _, _, err = refreshDaemonInstances(got)
+	got, _, _, _, _, err = refreshDaemonInstances(got)
 	require.NoError(t, err)
 	require.Contains(t, got, keyRun)
 	require.Contains(t, got, keyArch)
@@ -267,7 +267,7 @@ func TestMissingFile_RestoredSessionRemovedLaterStaysRemoved(t *testing.T) {
 	path, err := config.RepoInstancesPath(repoID)
 	require.NoError(t, err)
 	require.NoError(t, os.Remove(path))
-	got, _, _, _, err := refreshDaemonInstances(map[string]*session.Instance{keyKeep: keep, keyKilled: killed, keyArch: arch})
+	got, _, _, _, _, err := refreshDaemonInstances(map[string]*session.Instance{keyKeep: keep, keyKilled: killed, keyArch: arch})
 	require.NoError(t, err)
 	require.Len(t, got, 3)
 
@@ -290,7 +290,7 @@ func TestMissingFile_RestoredSessionRemovedLaterStaysRemoved(t *testing.T) {
 	// Another process kills the already-restored session: the file now carries
 	// only keep.
 	require.NoError(t, config.SaveRepoInstances(repoID, json.RawMessage(`[{"title":"keep"}]`)))
-	got, _, _, _, err = refreshDaemonInstances(got)
+	got, _, _, _, _, err = refreshDaemonInstances(got)
 	require.NoError(t, err)
 	require.NotContains(t, got, keyKilled, "a restored session removed afterwards must stay removed")
 	require.Same(t, arch, got[keyArch], "the still-owed in-flight session is still protected")

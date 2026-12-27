@@ -78,7 +78,7 @@ func TestRefreshDaemonInstances_UnchangedFileDoesNotTakeMigrationLock(t *testing
 	config.SchemaMigrationLockTimeout = 150 * time.Millisecond
 	t.Cleanup(func() { config.SchemaMigrationLockTimeout = prev })
 
-	first, _, _, _, err := refreshDaemonInstances(nil)
+	first, _, _, _, _, err := refreshDaemonInstances(nil)
 	require.NoError(t, err)
 	require.NotNil(t, first[daemonInstanceKey("repo-a", "one")])
 
@@ -93,7 +93,7 @@ func TestRefreshDaemonInstances_UnchangedFileDoesNotTakeMigrationLock(t *testing
 		_ = lockFile.Close()
 	})
 
-	second, _, _, _, err := refreshDaemonInstances(first)
+	second, _, _, _, _, err := refreshDaemonInstances(first)
 	require.NoError(t, err,
 		"a poll over an unchanged file must not reach for the migration lock — "+
 			"before the fix the sweep took it every tick and this blocked until timeout")
@@ -109,7 +109,7 @@ func TestRefreshDaemonInstances_ExternalWriteObserved(t *testing.T) {
 	_ = captureWarnings(t)
 	seedPollRepo(t, "repo-a", "one")
 
-	first, _, _, _, err := refreshDaemonInstances(nil)
+	first, _, _, _, _, err := refreshDaemonInstances(nil)
 	require.NoError(t, err)
 	require.NotNil(t, first[daemonInstanceKey("repo-a", "one")])
 
@@ -123,7 +123,7 @@ func TestRefreshDaemonInstances_ExternalWriteObserved(t *testing.T) {
 	})
 	require.NoError(t, err)
 	rewriteInstancesFileInPlace(t, "repo-a", envelope)
-	second, _, _, _, err := refreshDaemonInstances(first)
+	second, _, _, _, _, err := refreshDaemonInstances(first)
 	require.NoError(t, err)
 	assert.Nil(t, second[daemonInstanceKey("repo-a", "one")])
 	assert.NotNil(t, second[daemonInstanceKey("repo-a", "two")],
@@ -139,7 +139,7 @@ func TestRefreshDaemonInstances_SameSizeRewriteObserved(t *testing.T) {
 	_ = captureWarnings(t)
 	seedPollRepo(t, "repo-a", "one")
 
-	first, _, _, _, err := refreshDaemonInstances(nil)
+	first, _, _, _, _, err := refreshDaemonInstances(nil)
 	require.NoError(t, err)
 	require.NotNil(t, first[daemonInstanceKey("repo-a", "one")])
 
@@ -149,7 +149,7 @@ func TestRefreshDaemonInstances_SameSizeRewriteObserved(t *testing.T) {
 	require.NotEqual(t, raw, rewritten)
 	rewriteInstancesFileInPlace(t, "repo-a", rewritten)
 
-	second, _, _, _, err := refreshDaemonInstances(first)
+	second, _, _, _, _, err := refreshDaemonInstances(first)
 	require.NoError(t, err)
 	assert.NotNil(t, second[daemonInstanceKey("repo-a", "two")],
 		"a same-size in-place rewrite must be observed")
@@ -165,7 +165,7 @@ func TestRefreshDaemonInstances_BackDatedRewriteObserved(t *testing.T) {
 	_ = captureWarnings(t)
 	seedPollRepo(t, "repo-a", "one")
 
-	first, _, _, _, err := refreshDaemonInstances(nil)
+	first, _, _, _, _, err := refreshDaemonInstances(nil)
 	require.NoError(t, err)
 	require.NotNil(t, first[daemonInstanceKey("repo-a", "one")])
 
@@ -180,7 +180,7 @@ func TestRefreshDaemonInstances_BackDatedRewriteObserved(t *testing.T) {
 	require.NoError(t, os.Chtimes(path, info.ModTime(), info.ModTime()),
 		"forge mtime back: only the non-settable ctime can catch this write")
 
-	second, _, _, _, err := refreshDaemonInstances(first)
+	second, _, _, _, _, err := refreshDaemonInstances(first)
 	require.NoError(t, err)
 	assert.NotNil(t, second[daemonInstanceKey("repo-a", "two")],
 		"a same-size rewrite with a back-dated mtime must still be observed")
@@ -199,7 +199,7 @@ func TestRefreshDaemonInstances_CaseVariantSchemaVersionRefuses(t *testing.T) {
 	rewriteInstancesFileInPlace(t, "case-r",
 		[]byte(`{"schema_version":1,"SCHEMA_VERSION":99,"instances":[]}`))
 
-	_, _, _, _, err := refreshDaemonInstances(nil)
+	_, _, _, _, _, err := refreshDaemonInstances(nil)
 	require.Error(t, err,
 		"a document the full decode reads as schema_version=99 must be refused, not fast-pathed as current")
 	assert.Contains(t, err.Error(), "schema_version = 99")
@@ -214,11 +214,11 @@ func TestRefreshDaemonInstances_CorruptVerdictPersistsAcrossTicks(t *testing.T) 
 	warnings := captureWarnings(t)
 	seedCorruptedRepo(t, "corrupt-r")
 
-	first, _, skipped1, _, err := refreshDaemonInstances(nil)
+	first, _, skipped1, _, _, err := refreshDaemonInstances(nil)
 	require.NoError(t, err)
 	require.Equal(t, []SkippedRepo{{RepoID: "corrupt-r", Reason: SkippedRepoReasonCorruptedInstancesJSON}}, skipped1)
 
-	_, _, skipped2, _, err := refreshDaemonInstances(first)
+	_, _, skipped2, _, _, err := refreshDaemonInstances(first)
 	require.NoError(t, err)
 	assert.Equal(t, skipped1, skipped2, "a corrupt file must stay skipped on the tick that replays it")
 	assert.Equal(t, 2, strings.Count(warnings.String(), "corrupt-r"),

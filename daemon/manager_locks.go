@@ -100,7 +100,10 @@ func (m *Manager) opLockFor(key string) *sync.Mutex {
 // leaf of the lock order: op lock -> start lock -> admission -> m.mu, and this
 // lock below all of them. It is held only around "re-check the op fence,
 // snapshot the row, persistInstanceData" and never while acquiring another
-// daemon lock (only the instances.json file lock is taken inside it).
+// daemon lock (only the instances.json file lock is taken inside it). The
+// session tree (#8899) holds it the same way around a kill's record delete and
+// its children's re-point, and around a move's re-check of its new parent and
+// its write, so neither can land between the other's read and write.
 //
 // It exists because the admission writers (persistUnderAdmission,
 // persistSettlementUnderAdmission) cannot take the start lock, so they are not

@@ -15,7 +15,10 @@ import (
 // mainLock is Manager.mu: a mutex that records who holds it (#8861). A stop once
 // waited 3.35 s for it and nothing said who had it. A hold longer than
 // mainLockSlowHold is now logged when it ends, and an abandoned final save names
-// the holder of the moment.
+// the holder of the moment. Since #8899 a row event published under it also
+// takes the read lock of each ancestor its tree projection walks
+// (fillTreeProjection), so a slow hold that names publishEvent may be waiting
+// on a parent session's own lock.
 type mainLock struct {
 	sync.Mutex
 	// holder is set right after the lock is taken and cleared right before it

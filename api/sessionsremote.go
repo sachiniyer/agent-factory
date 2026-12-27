@@ -358,6 +358,19 @@ func routedSetAttention(req daemon.SetAttentionRequest) (daemon.SetAttentionResp
 	return resp, remoteMutationError("attention", err)
 }
 
+func routedReparentSession(req daemon.ReparentSessionRequest) (daemon.ReparentSessionResponse, error) {
+	if !apiclient.IsRemoteTarget() {
+		return daemon.ReparentSession(req)
+	}
+	c, err := remoteSessionClient()
+	if err != nil {
+		return daemon.ReparentSessionResponse{}, err
+	}
+	defer c.CloseIdleConnections()
+	resp, err := c.ReparentSession(req)
+	return resp, remoteMutationError("reparent", err)
+}
+
 func routedRenameTab(req daemon.RenameTabRequest) (string, error) {
 	if !apiclient.IsRemoteTarget() {
 		return daemon.RenameTab(req)

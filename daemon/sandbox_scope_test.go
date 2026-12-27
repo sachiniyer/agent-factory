@@ -38,7 +38,7 @@ func TestSandboxScopeTableIsPinned(t *testing.T) {
 		"/v1/GetQuestion",
 		"/v1/GitCredential", "/v1/HandoffSession", "/v1/HandoffSessionV2", "/v1/KillSession", "/v1/ListBackends",
 		"/v1/ListMail", "/v1/ListOnComplete", "/v1/ListPrograms", "/v1/ListQuestions", "/v1/ListTasks", "/v1/PreviewSession",
-		"/v1/PruneSessions", "/v1/PullProposalChanges", "/v1/ReadProposalDoc", "/v1/RemoveTask", "/v1/RenameTab", "/v1/ReorderTab", "/v1/RestartTask",
+		"/v1/PruneSessions", "/v1/PullProposalChanges", "/v1/ReadProposalDoc", "/v1/RemoveTask", "/v1/RenameTab", "/v1/ReorderTab", "/v1/ReparentSession", "/v1/RestartTask",
 		"/v1/RestoreArchived", "/v1/RestoreSession", "/v1/ResumeFromLimit", "/v1/SendMail", "/v1/SendPrompt",
 		"/v1/SetAttention", "/v1/SetConversation", "/v1/Snapshot", "/v1/SuggestSessionName", "/v1/TriggerTask",
 		"/v1/UpdateTask",

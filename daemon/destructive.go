@@ -55,7 +55,10 @@ func (m *Manager) deleteSessionRecord(repoID, title, stableID string, teardownEr
 	if err != nil {
 		return false, err
 	}
-	deleted, err := storage.DeleteInstanceByStableID(title, stableID)
+	// Deleting a session moves its children up one layer (#8899), in the
+	// same locked section as the delete — the one point every kill really
+	// removes the record, so a kill that aborts earlier re-points nothing.
+	deleted, err := m.deleteRecordAndRepoint(storage, repoID, title, stableID, evidence.ParentID)
 	if err != nil || !deleted {
 		return deleted, err
 	}

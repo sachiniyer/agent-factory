@@ -23,7 +23,7 @@ func TestDeferredRowOfARepoNoLongerListedIsForgottenAfterAWhile(t *testing.T) {
 	unknownOnLoadForAll(t)
 	seedRows(t, "repo-a", deferredRow("slow", "/projects/alpha"))
 	key := daemonInstanceKey("repo-a", "slow")
-	existing, _, _, _, err := refreshDaemonInstances(nil)
+	existing, _, _, _, _, err := refreshDaemonInstances(nil)
 	require.NoError(t, err)
 
 	prevLoad := loadAllRepoInstancesForRefresh
@@ -34,7 +34,7 @@ func TestDeferredRowOfARepoNoLongerListedIsForgottenAfterAWhile(t *testing.T) {
 	}
 	t.Cleanup(func() { loadAllRepoInstancesForRefresh = prevLoad })
 
-	_, _, _, _, err = refreshDaemonInstances(existing)
+	_, _, _, _, _, err = refreshDaemonInstances(existing)
 	require.NoError(t, err)
 	deferredConfigRows.Lock()
 	_, kept := deferredConfigRows.rows[key]
@@ -42,7 +42,7 @@ func TestDeferredRowOfARepoNoLongerListedIsForgottenAfterAWhile(t *testing.T) {
 	deferredConfigRows.Unlock()
 	require.True(t, kept, "precondition: one unlisted tick keeps the row")
 
-	_, _, _, _, err = refreshDaemonInstances(existing)
+	_, _, _, _, _, err = refreshDaemonInstances(existing)
 	require.NoError(t, err)
 	deferredConfigRows.Lock()
 	defer deferredConfigRows.Unlock()
@@ -56,7 +56,7 @@ func TestAStalePrimedSnapshotIsReprobedNotLoaded(t *testing.T) {
 	unknownOnLoadForAll(t)
 	seedRows(t, "repo-a", deferredRow("slow", "/projects/alpha"))
 	key := daemonInstanceKey("repo-a", "slow")
-	existing, _, _, _, err := refreshDaemonInstances(nil)
+	existing, _, _, _, _, err := refreshDaemonInstances(nil)
 	require.NoError(t, err)
 
 	expireAllDeferrals(t)
@@ -82,7 +82,7 @@ func TestAStalePrimedSnapshotIsReprobedNotLoaded(t *testing.T) {
 		}
 		deferredConfigRows.Unlock()
 	}
-	existing, _, _, _, err = refreshDaemonInstances(existing)
+	existing, _, _, _, _, err = refreshDaemonInstances(existing)
 	require.NoError(t, err)
 	require.Equal(t, 1, probes)
 
@@ -92,7 +92,7 @@ func TestAStalePrimedSnapshotIsReprobedNotLoaded(t *testing.T) {
 	row.primed, row.primedTick = session.NewRestoreContext(), 0
 	deferredConfigRows.Unlock()
 
-	_, _, _, _, err = refreshDaemonInstances(existing)
+	_, _, _, _, _, err = refreshDaemonInstances(existing)
 	require.NoError(t, err)
 	assert.Equal(t, 2, probes, "a snapshot older than deferredPrimedMaxPasses passes is probed again")
 	assert.Equal(t, 1, loaded, "and the row loads from the fresh one, never the stale one")

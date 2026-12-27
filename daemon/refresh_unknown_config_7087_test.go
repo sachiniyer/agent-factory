@@ -22,14 +22,14 @@ func TestAPrimedRowLoadsOnTheNextPassHoweverLongTheInterval(t *testing.T) {
 	unknownOnLoadForAll(t)
 	seedRows(t, "repo-a", deferredRow("slow", "/projects/alpha"))
 	key := daemonInstanceKey("repo-a", "slow")
-	existing, _, _, _, err := refreshDaemonInstances(nil)
+	existing, _, _, _, _, err := refreshDaemonInstances(nil)
 	require.NoError(t, err)
 
 	expireAllDeferrals(t)
 	var probe func()
 	probes := 0
 	startDeferredConfigProbe = func(p func()) { probes++; probe = p }
-	existing, _, _, _, err = refreshDaemonInstances(existing)
+	existing, _, _, _, _, err = refreshDaemonInstances(existing)
 	require.NoError(t, err)
 	require.NotNil(t, probe, "precondition: the due row started its probe")
 
@@ -49,7 +49,7 @@ func TestAPrimedRowLoadsOnTheNextPassHoweverLongTheInterval(t *testing.T) {
 		loaded++
 		return &session.Instance{ID: d.ID, Title: d.Title}, nil
 	}
-	refreshed, _, _, _, err := refreshDaemonInstances(existing)
+	refreshed, _, _, _, _, err := refreshDaemonInstances(existing)
 	require.NoError(t, err)
 	require.NotNil(t, refreshed[key], "the row loads on the pass after its probe")
 	require.Equal(t, 1, loaded, "from the primed snapshot")

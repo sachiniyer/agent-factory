@@ -32,7 +32,12 @@ import (
 // could not read, that is absent from disk, or that parses-but-yields-any-
 // unloadable-row (retracted below) is not in it, so neither an omission, a
 // zero-rows file, nor a partial loss is a repair (#4783, #4812, #4876).
-func refreshDaemonInstances(existing map[string]*session.Instance) (map[string]*session.Instance, map[string]int, []SkippedRepo, map[string]bool, error) {
+//
+// The sixth return is the tree node of every row this call read but could
+// not materialize (#8899), marked archived so shown_under walks through it:
+// such a row is never in the snapshot, archived or live, but it is still a
+// parent, and `parent` still names it. The rows are already in hand here, so this costs no extra read.
+func refreshDaemonInstances(existing map[string]*session.Instance) (map[string]*session.Instance, map[string]int, []SkippedRepo, map[string]bool, session.TreeIndex, error) {
 	// Opened before the load, so a refresh whose load aborts still counts as a
 	// pass. An instances.json that cannot be read fails the whole load, and the
 	// poll keeps retrying it every daemon_poll_interval; a snapshot primed before
@@ -42,12 +47,13 @@ func refreshDaemonInstances(existing map[string]*session.Instance) (map[string]*
 	configTick := beginDeferredConfigTick()
 	load, err := loadAllRepoInstancesForRefresh()
 	if err != nil {
-		return existing, nil, nil, nil, err
+		return existing, nil, nil, nil, nil, err
 	}
 	allInstances, unreadable, missing, sigs := load.Instances, load.Skipped, load.Missing, load.Signatures
 
 	next := make(map[string]*session.Instance)
 	ghostTaskRuns := make(map[string]int)
+	unloaded := make(session.TreeIndex)
 	// skipped collects repos whose instances.json failed to read, parse, or
 	// whose rows failed to load, so the startup orphan sweep can defer its
 	// destructive pass until the protected-slug set is complete and the
@@ -207,6 +213,12 @@ func refreshDaemonInstances(existing map[string]*session.Instance) (map[string]*
 			instance, err := materializeRefreshRow(configTick, repoID, key, item, batch)
 			if err != nil {
 				failedRows++
+				if item.ID != "" {
+					// Archived for the walk whatever the row's own state: an
+					// unloaded row is never in the snapshot, so shown_under
+					// must pass through it rather than name it (#8905).
+					unloaded[item.ID] = session.TreeNode{Title: item.Title, ParentID: item.ParentID, Archived: true}
+				}
 				// A row deferred on its project config (#7077 review) logged its
 				// deferral and logs each re-read; skipping it is not news, and
 				// neither warning below repeats for it on every tick (#7080 review).
@@ -390,5 +402,5 @@ func refreshDaemonInstances(existing map[string]*session.Instance) (map[string]*
 		}
 	}
 
-	return next, ghostTaskRuns, skipped, reread, nil
+	return next, ghostTaskRuns, skipped, reread, unloaded, nil
 }
