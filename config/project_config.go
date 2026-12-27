@@ -129,13 +129,13 @@ func (c *ProjectConfig) UnknownLeaves() []InRepoUnknownLeaf {
 var projectPersonalAllowedKeys = manifestKeysForSource(SourceProjectPersonal)
 
 // projectPersonalAllowedTableLeaves mirrors inRepoAllowedTableLeaves for the
-// structured tables this loader admits. account_handoff is the only
-// structured (struct-typed) table whose Sources admit SourceProjectPersonal —
-// program_overrides and default_accounts are free-form maps keyed by agent
-// name, so their leaves are dynamic, not struct fields — so this map has one
-// entry. The set is derived from AccountHandoffConfig's struct tags the same
-// way inRepoAllowedTableLeaves derives DockerConfig/SSHConfig leaves, so
-// adding a field to the table automatically admits it here. An unknown/typo'd
+// structured (struct-typed) tables whose Sources admit SourceProjectPersonal:
+// account_handoff and hook_credentials. program_overrides and default_accounts
+// are free-form maps keyed by agent name, so their leaves are dynamic, not
+// struct fields, and they have no entry here. Each set is derived from its
+// config type's struct tags the same way inRepoAllowedTableLeaves derives
+// DockerConfig/SSHConfig leaves, so adding a field to one of these tables
+// automatically admits it here. An unknown/typo'd
 // leaf earns a loud warn-only warning in parseProjectConfig via the shared
 // #4599 warnUnknownTableLeaf machinery, matching the in-repo [docker]/[ssh]
 // surface and the global strict probe — without it a typo'd leaf would be
