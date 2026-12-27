@@ -125,7 +125,7 @@ af sessions kill --id <stable-id>                         # same, targeted by th
 af sessions kill --forget-record <title>                  # drop ONLY af's record for a session af cannot kill; nothing on disk touched
 af sessions restore <title>                               # restore an archived/lost/dead session
 af sessions reparent <title> --to <parent>                # move a session and everything below it under <parent> (same project)
-af sessions reparent <title> --top                        # move it to the top layer; report_to is unchanged
+af sessions reparent <title> --top                        # move it to the top layer; a stored report_to is unchanged
 af sessions prune --older-than 720h [--all]               # list disk reclaimable from old archives (dry run — af writes nothing)
 af sessions prune --older-than 720h --apply [--yes]       # delete the worktrees the plan lists (branch kept; row stays a pruned tombstone)
 af sessions prune --id <stable-id> --older-than 30d --apply --yes  # one session; exits non-zero naming the reason if it is skipped

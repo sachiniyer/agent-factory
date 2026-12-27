@@ -14,7 +14,6 @@ import (
 	"net/http"
 	"strings"
 
-	"github.com/sachiniyer/agent-factory/agentproto"
 	"github.com/sachiniyer/agent-factory/session"
 )
 
@@ -150,7 +149,7 @@ func (m *Manager) ReparentSession(req ReparentSessionRequest, sandbox bool) (ses
 	out := inst.ToInstanceData().ForClients()
 	m.fillTreeProjectionFresh(&out)
 	if previous != parentID {
-		m.publishEvent(agentproto.EventSessionUpdated, inst.ToInstanceData())
+		m.publishTreeUpdate(repoID, inst)
 		// Rows under an archived moved session show under whatever it sits
 		// below, so they move too.
 		m.publishShownThrough(id)
@@ -207,10 +206,18 @@ func (m *Manager) resolveReparentTarget(req ReparentSessionRequest, repoID, move
 		return "", &mailError{http.StatusConflict, fmt.Sprintf(
 			"%s: %s → %s — a session cannot be its own parent", ReparentCycleLead, movedTitle, movedTitle)}
 	}
-	if chain := m.parentChainToID(repoID, parentID, movedID); chain != nil {
+	chain, exhausted := m.parentChainToID(repoID, parentID, movedID)
+	if chain != nil {
 		return "", &mailError{http.StatusConflict, fmt.Sprintf(
 			"%s: %s → %s — a session cannot move under one of its own descendants",
 			ReparentCycleLead, strings.Join(chain, " → "), movedTitle)}
+	}
+	if exhausted {
+		// A walk that hit its bound or a loop proves no cycle is absent, so
+		// the move is refused rather than risk closing one.
+		return "", &mailError{http.StatusConflict, fmt.Sprintf(
+			"%s: the sessions above %q are more than %d deep or already loop, so af cannot prove %q is not among them; move a session nearer the top instead",
+			ReparentCycleLead, name, createParentWalkLimit, movedTitle)}
 	}
 	return parentID, nil
 }

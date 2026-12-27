@@ -14,72 +14,89 @@ import (
 	"github.com/sachiniyer/agent-factory/session"
 )
 
-// treeRows is the row set a tree read resolves against: the materialized
-// rows — archived ones included, which the live-only snapshot never shows a
-// client — and the pending creates not yet materialized.
-type treeRows struct {
-	insts   []*session.Instance
-	pending []session.InstanceData
+// treeView is the row set a tree read resolves against, keyed by stable id:
+// the materialized rows — archived ones included, which a live-only
+// snapshot never shows a client — the pending creates not yet
+// materialized, and the rows refresh read but could not materialize (an
+// archived parent whose restore fails is still a parent). It holds row
+// pointers, not nodes: a lookup reads only the rows a walk visits, each
+// under its own lock, so a node is never stale and filling one row costs
+// its ancestors — normally one or two — not the fleet.
+type treeView struct {
+	insts    map[string]*session.Instance
+	repos    map[string]string // stable id → repo id of each materialized row
+	pending  map[string]session.TreeNode
+	unloaded session.TreeIndex // shared with the manager; never written after publication
 }
 
-// treeRowsLocked copies the rows of repoID ("" for every repo). Caller holds
-// m.mu.
-func (m *Manager) treeRowsLocked(repoID string) treeRows {
-	var rows treeRows
-	for key, inst := range m.instances {
-		if inst == nil {
-			continue
-		}
-		if rid, _ := splitDaemonInstanceKey(key); repoID == "" || rid == repoID {
-			rows.insts = append(rows.insts, inst)
-		}
+// lookup is the session.TreeLookup over the view.
+func (v *treeView) lookup(id string) (session.TreeNode, bool) {
+	if v == nil || id == "" {
+		return session.TreeNode{}, false
 	}
-	for key, p := range m.pendingCreates {
-		if _, settled := m.instances[key]; settled {
-			continue
-		}
-		if rid, _ := splitDaemonInstanceKey(key); repoID == "" || rid == repoID {
-			rows.pending = append(rows.pending, p)
-		}
+	if inst := v.insts[id]; inst != nil {
+		return inst.TreeNode(), true
 	}
-	return rows
+	if n, ok := v.pending[id]; ok {
+		return n, true
+	}
+	n, ok := v.unloaded[id]
+	return n, ok
 }
 
-// index reads each row's node. Called with m.mu released.
-func (rows treeRows) index() session.TreeIndex {
-	idx := make(session.TreeIndex, len(rows.insts)+len(rows.pending))
-	for _, p := range rows.pending {
-		if p.ID != "" {
-			idx[p.ID] = session.TreeNode{Title: p.Title, ParentID: p.ParentID}
-		}
+// index reads every node, for the walks that need the whole tree
+// (rowsShownThrough). It takes each row's lock, so it never runs under m.mu.
+func (v *treeView) index() session.TreeIndex {
+	idx := make(session.TreeIndex, len(v.insts)+len(v.pending)+len(v.unloaded))
+	for id, n := range v.unloaded {
+		idx[id] = n
 	}
-	for _, inst := range rows.insts {
-		if inst.ID != "" {
-			idx[inst.ID] = inst.TreeNode()
-		}
+	for id, n := range v.pending {
+		idx[id] = n
+	}
+	for id, inst := range v.insts {
+		idx[id] = inst.TreeNode()
 	}
 	return idx
 }
 
-// noteTreeRowsLocked refreshes the cached row set publishEvent resolves
-// against. Caller holds m.mu. Called wherever rows come and go — the
-// refresh, the snapshot, a create's commit, a kill — so the cache misses at
-// most a row that arrived since; the nodes themselves are read live, so an
-// archive, restore or re-link is never stale.
-func (m *Manager) noteTreeRowsLocked() {
-	rows := m.treeRowsLocked("")
-	m.treeCache.Store(&rows)
+// noteTreeRowsLocked rebuilds the view publishEvent resolves against and
+// returns it. Caller holds m.mu; only pointers and pending values are
+// copied, no row lock is taken. Called wherever rows come and go — startup,
+// the refresh, the snapshot, a create's commit, a kill — so the view misses
+// at most a row that arrived since; the nodes themselves are read live, so
+// an archive, restore or re-link is never stale.
+func (m *Manager) noteTreeRowsLocked() *treeView {
+	v := &treeView{
+		insts:    make(map[string]*session.Instance, len(m.instances)),
+		repos:    make(map[string]string, len(m.instances)),
+		pending:  make(map[string]session.TreeNode),
+		unloaded: m.treeUnloaded,
+	}
+	for key, inst := range m.instances {
+		if inst != nil && inst.ID != "" {
+			v.insts[inst.ID] = inst
+			v.repos[inst.ID], _ = splitDaemonInstanceKey(key)
+		}
+	}
+	for key, p := range m.pendingCreates {
+		if _, settled := m.instances[key]; settled || p.ID == "" {
+			continue
+		}
+		v.pending[p.ID] = session.TreeNode{Title: p.Title, ParentID: p.ParentID}
+	}
+	m.treeCache.Store(v)
+	return v
 }
 
 // fillTreeProjection stamps parent, shown_under and the effective report_to
 // on one outgoing row. It never takes m.mu — publishEvent runs under it on
-// several paths — so it resolves against the cached row set.
+// several paths — so it resolves against the cached view, reading only the
+// ancestors the walk visits.
 func (m *Manager) fillTreeProjection(row *session.InstanceData) {
-	rows := m.treeCache.Load()
-	if rows == nil {
-		return
+	if v := m.treeCache.Load(); v != nil {
+		session.FillTreeRow(row, v.lookup)
 	}
-	session.FillTreeRow(row, rows.index().Lookup)
 }
 
 // fillTreeProjectionFresh is fillTreeProjection against the rows as they
@@ -87,9 +104,9 @@ func (m *Manager) fillTreeProjection(row *session.InstanceData) {
 // refreshes the cache on the way.
 func (m *Manager) fillTreeProjectionFresh(row *session.InstanceData) {
 	m.mu.Lock()
-	m.noteTreeRowsLocked()
+	v := m.noteTreeRowsLocked()
 	m.mu.Unlock()
-	m.fillTreeProjection(row)
+	session.FillTreeRow(row, v.lookup)
 }
 
 // rowsShownThrough lists the materialized rows whose shown_under walk
@@ -101,14 +118,17 @@ func (m *Manager) rowsShownThrough(id string) []*session.Instance {
 	if id == "" {
 		return nil
 	}
-	cached := m.treeCache.Load()
-	if cached == nil {
+	view := m.treeCache.Load()
+	if view == nil {
 		return nil
 	}
-	idx := cached.index()
+	// The whole index, read with m.mu released: every caller (the kill's
+	// re-point, the reparent, and the archive and restore announcements)
+	// publishes outside m.mu.
+	idx := view.index()
 	var out []*session.Instance
-	for _, inst := range cached.insts {
-		if inst.ID == id || inst.ID == "" {
+	for _, inst := range view.insts {
+		if inst.ID == id {
 			continue
 		}
 		if walkReaches(idx, idx[inst.ID].ParentID, id) {
@@ -141,9 +161,26 @@ func walkReaches(idx session.TreeIndex, parentID, target string) bool {
 // shown_under walk reaches id — called after id was archived, restored or
 // moved, so every open client regroups the rows below it.
 func (m *Manager) publishShownThrough(id string) {
+	view := m.treeCache.Load()
 	for _, inst := range m.rowsShownThrough(id) {
-		m.publishEvent(agentproto.EventSessionUpdated, inst.ToInstanceData())
+		m.publishTreeUpdate(view.repos[inst.ID], inst)
 	}
+}
+
+// publishTreeUpdate publishes session.updated for inst only while it is
+// still tracked, checked and published under m.mu: every kill removes its
+// row from m.instances under m.mu before it sends session.killed, so a
+// regroup either precedes the removal or sees the row gone, and can never
+// land after the killed event and bring the row back in an open client —
+// the rule publishSessionTransition keeps (#5723). Callers hold no m.mu.
+func (m *Manager) publishTreeUpdate(repoID string, inst *session.Instance) {
+	data := inst.ToInstanceData()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if !m.tracksInstanceLocked(repoID, inst) || inst.UserKilled() {
+		return
+	}
+	m.publishEvent(agentproto.EventSessionUpdated, data)
 }
 
 // repointChildrenAfterDelete moves a deleted session's children up one
@@ -159,29 +196,37 @@ func (m *Manager) repointChildrenAfterDelete(repoID, deletedID, newParentID stri
 		return
 	}
 	m.mu.Lock()
-	m.noteTreeRowsLocked()
-	rows := m.treeRowsLocked(repoID)
-	var movedPending []session.InstanceData
+	view := m.noteTreeRowsLocked()
 	for key, p := range m.pendingCreates {
 		if p.ParentID == deletedID {
 			// The create's commit adopts the pending row's link
 			// (manager_create.go), so the committed row lands re-pointed.
+			// Published here, under m.mu, while the entry is known to exist:
+			// a create that fails afterward announces its removal later.
 			p.ParentID = newParentID
 			m.pendingCreates[key] = p
-			movedPending = append(movedPending, p)
+			m.publishEvent(agentproto.EventSessionUpdated, p)
 		}
 	}
 	m.mu.Unlock()
 	// The rows whose shown_under changes, judged while the deleted row is
-	// still in the cache and before any link moves: its children and the
+	// still in the view and before any link moves: its children and the
 	// rows under archived ones.
 	affected := m.rowsShownThrough(deletedID)
-	for _, inst := range rows.insts {
+	// The repo row-write lock spans the in-memory re-point and the disk
+	// patch: a whole-row writer snapshots and persists under it, so none can
+	// capture a child's old link before the re-point and land it after the
+	// patch. Stable ids are unique across projects, so every row naming the
+	// deleted id is in its project.
+	rowLock := m.rowWriteLockForRepo(repoID)
+	rowLock.Lock()
+	for _, inst := range view.insts {
 		if inst.TreeNode().ParentID == deletedID {
 			inst.SetParentID(newParentID)
 		}
 	}
 	written, err := config.RepointRepoInstanceParents(repoID, deletedID, newParentID)
+	rowLock.Unlock()
 	if err != nil {
 		m.warn().Printf("kill: could not move the children of session %s up one layer on disk; they read as top-level until their next write: %v", deletedID, err)
 	} else if len(written.Replaced) > 0 {
@@ -189,9 +234,6 @@ func (m *Manager) repointChildrenAfterDelete(repoID, deletedID, newParentID stri
 		refreshRowOutcomes.noteWrite(repoID, written)
 	}
 	for _, inst := range affected {
-		m.publishEvent(agentproto.EventSessionUpdated, inst.ToInstanceData())
-	}
-	for _, p := range movedPending {
-		m.publishEvent(agentproto.EventSessionUpdated, p)
+		m.publishTreeUpdate(view.repos[inst.ID], inst)
 	}
 }

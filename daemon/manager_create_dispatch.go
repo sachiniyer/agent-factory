@@ -223,7 +223,7 @@ func (m *Manager) resolveCreateParent(req CreateSessionRequest, repo *config.Rep
 	// Unreachable with a fresh-minted id today — nothing can already descend
 	// from it — but the check is the documented semantics (api.md: refuse a
 	// cycle) and stays correct if creates ever reuse an id.
-	if chain := m.parentChainToID(repo.ID, id, newID); chain != nil {
+	if chain, _ := m.parentChainToID(repo.ID, id, newID); chain != nil {
 		return "", "", &mailError{http.StatusConflict, fmt.Sprintf(
 			"%s: %s — a parent must not be the session itself or one of its descendants",
 			CreateParentCycleLead, strings.Join(chain, " → "))}
@@ -284,23 +284,30 @@ func (m *Manager) foreignTitlePath(title, repoID string) string {
 }
 
 // parentChainToID walks startID's ancestor chain inside repoID and returns
-// the title path when the chain contains targetID, nil otherwise — the
-// evidence a cycle refusal prints. Bounded by createParentWalkLimit so a
-// corrupted row set that already loops cannot hang the create.
-func (m *Manager) parentChainToID(repoID, startID, targetID string) []string {
-	var chain []string
-	for id := startID; id != "" && len(chain) < createParentWalkLimit; {
+// the title path when the chain contains targetID — the evidence a cycle
+// refusal prints. exhausted reports a walk that stopped at
+// createParentWalkLimit or on a link it already visited without reaching
+// either targetID or the top: such a walk proves nothing, so a caller that
+// must rule a cycle out refuses on it (a reparent), while one whose target
+// cannot be in the chain may ignore it (a create's fresh id).
+func (m *Manager) parentChainToID(repoID, startID, targetID string) (chain []string, exhausted bool) {
+	seen := map[string]bool{}
+	for id := startID; id != ""; {
+		if len(chain) >= createParentWalkLimit || seen[id] {
+			return nil, true
+		}
+		seen[id] = true
 		title, parentID, ok := m.sessionRowByID(repoID, id)
 		if !ok {
-			return nil
+			return nil, false
 		}
 		chain = append(chain, title)
 		if parentID == targetID {
-			return chain
+			return chain, false
 		}
 		id = parentID
 	}
-	return nil
+	return nil, false
 }
 
 // sessionRowByTitle resolves a title inside one project to (stable id,

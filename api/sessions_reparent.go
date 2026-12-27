@@ -30,8 +30,9 @@ func newSessionsReparentCmd() *cobra.Command {
 		Short: "Move a session, with everything below it, in the session tree",
 		Long: `Move a session under another session of the same project, or to the top
 layer. Everything below the session moves with it. The tree is for display
-and routing: it grants no authority, and the session's report_to address is
-not changed.
+and routing: it grants no authority, and a stored report_to address is not
+changed (a session recorded before report_to existed reports to its current
+parent, as it always has).
 
 Refusals exit 2, like create's --parent: a parent in another project, a
 title that names no session, or a move under the session itself or one of

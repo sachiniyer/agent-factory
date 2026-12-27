@@ -490,8 +490,9 @@ title in the same project) or `top: true`; anything else is `400`. A move under
 the session itself or one of its descendants, or under a session in another
 project, is `409`, and a parent that names no session is `404` — the same
 refusals as `CreateSession`'s `parent`. The reply is `{"instance": <row>}`, and
-a move to where the session already sits changes nothing. `report_to` is never
-changed. The tree grants no authority: a sandbox credential may move any
+a move to where the session already sits changes nothing. A stored `report_to`
+is never changed; a row recorded before `report_to` existed stores none, and its
+effective `report_to` follows its current parent, as it always has. The tree grants no authority: a sandbox credential may move any
 session of its own project.
 
 Killing a session moves its children up one layer: they take its `parent_id`,

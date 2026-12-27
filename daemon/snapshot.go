@@ -392,9 +392,9 @@ func (m *Manager) SnapshotWithSkipped(repoID string) ([]session.InstanceData, []
 	// #8899): every materialized row — archived ones too, which a live-only
 	// answer drops but shown_under walks through — plus the pending creates.
 	// A parent already gone stays unresolved, the honest answer for a
-	// killed parent. Pointers only; their nodes are read after the unlock.
-	tree := m.treeRowsLocked(repoID)
-	m.noteTreeRowsLocked()
+	// killed parent. Pointers only; a row's ancestors are read after the
+	// unlock, each under its own lock, and only the ones its walk visits.
+	tree := m.noteTreeRowsLocked()
 	for _, key := range keys {
 		if inst := m.instances[key]; inst != nil {
 			entries = append(entries, snapshotEntry{key: key, instance: inst})
@@ -437,7 +437,9 @@ func (m *Manager) SnapshotWithSkipped(repoID string) ([]session.InstanceData, []
 	// Post-projection so a pending row (projected without ToInstanceData) and
 	// an instance row both fill it: parent is the id's title resolved against
 	// this read's own row set (#8235 PR 3), and shown_under walks it (#8899).
-	session.FillTreeFields(data, tree.index())
+	for i := range data {
+		session.FillTreeRow(&data[i], tree.lookup)
+	}
 	return data, skipped
 }
 
