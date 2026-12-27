@@ -329,6 +329,30 @@ func TestNamingFormAcceptedSubmitRetractsTheRefusal(t *testing.T) {
 		"the refusal is retracted, not just expired — `E details` must not reopen it")
 }
 
+// TestNamingFormAcceptedSubmitRetractsACanceledFormsRefusal is #8896: the same
+// refusal, but the user cancels that form and names the session in a new one.
+func TestNamingFormAcceptedSubmitRetractsACanceledFormsRefusal(t *testing.T) {
+	h, _ := namingSelectionHome(t, "alpha")
+	stubStartedSession(t)
+
+	_, _ = h.startNewInstance()
+	require.NotNil(t, h.namingInstance)
+	typeRunes(t, h, "alpha")
+	pressFormKey(t, h, tea.KeyMsg{Type: tea.KeyEnter})
+	require.Contains(t, h.errBox.FullError(), "already exists", "precondition: the refusal is on the bar")
+	_, _ = h.handleKeyPress(tea.KeyMsg{Type: tea.KeyEsc})
+	require.Nil(t, h.namingInstance, "precondition: esc closed the form")
+	require.Contains(t, h.errBox.FullError(), "already exists", "precondition: the refusal is still fading")
+
+	_, _ = h.startNewInstance()
+	require.NotNil(t, h.namingInstance)
+	typeRunes(t, h, "delta")
+	require.True(t, submitNaming(t, h), "the create must land")
+
+	assert.Empty(t, h.errBox.FullError(),
+		"a create that landed must not leave a canceled form's refusal painted")
+}
+
 // TestNamingFormAcceptedSubmitKeepsTheCreatesOwnError is the second half of
 // #7844's contract: the retraction lifts only the SUPERSEDED refusal. An
 // error the landing create itself raises still reaches the bar — here the
