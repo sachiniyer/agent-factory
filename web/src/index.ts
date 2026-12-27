@@ -379,15 +379,25 @@ const installAffordance = new InstallAffordance();
 // project, kept by the control and shown only while notifications are on. It
 // is written whenever the sessions change and again when the page comes back
 // into view: a push can only raise it, so a request answered elsewhere is
-// corrected here.
+// corrected here. Its row is in the Configuration view (#8901), but the
+// control lives here, so the badge works with that view never opened.
 const notificationsControl = new NotificationsControl({
   token: () => token,
-  open: (m) => openModal(m, true),
-  close: () => closeModal(),
+  ready: () => store.get().phase === "app",
 });
+let notifyPhase = store.get().phase;
 store.subscribe((state) => {
   if (state.phase === "app") notificationsControl.setCount(state.sessions.filter(hasAttention).length);
+  // Past the login screen the daemon can be told about this device.
+  if (state.phase !== notifyPhase) {
+    notifyPhase = state.phase;
+    if (state.phase === "app") void notificationsControl.refresh();
+  }
 });
+// On by default (#8901): a device that never chose is asked once, from its
+// first tap in the app. A capturing listener that cancels nothing, so the tap
+// still does what it was meant to; the browser accepts the question only from a tap.
+document.addEventListener("click", (e) => notificationsControl.onTap(e.target), true);
 document.addEventListener("visibilitychange", () => {
   if (document.visibilityState !== "visible") return;
   resetBadgeMemo();
@@ -503,7 +513,7 @@ function rerender(): void {
     return;
   }
   if (!shell) {
-    shell = new AppShell(actions, termHost, modalHost, installAffordance.el, notificationsControl.el);
+    shell = new AppShell(actions, termHost, modalHost, installAffordance.el, notificationsControl);
     root.replaceChildren(shell.el);
   }
   // Unrelated event paints must not overwrite a hashchange queued by the browser.

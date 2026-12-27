@@ -576,19 +576,32 @@ need you, over all projects; turning them off clears it.
 It works with the app closed, and the phone does not need to be on your
 tailnet to receive one, only to open the session.
 
-Turn it on per device: **Notifications** in the app bar (under **⋯** on a
-phone), then **Turn on**, and allow notifications when the browser asks. The
-same dialog sends a test notification and turns them off. Nothing is sent
-anywhere until a device turns them on. Each request is announced once; a
-request already open when you turn notifications on is not.
+Notifications are **on by default**. A browser lets a site ask for permission
+only from a tap, so on a device that never chose, Agent Factory asks once, at
+your first tap in the app after signing in; the tap still does what you meant
+it to. If the browser already allows notifications for the site, it subscribes
+without asking. Nothing is sent anywhere until the browser allows it. Each
+request is announced once; a request already open when a device turns
+notifications on is not.
 
-The button shows one of these states:
+Turning them off, refusing the browser's question or dismissing it is
+remembered on that device, and Agent Factory does not ask again. A device that
+had turned notifications off before they were on by default stays off.
+
+**Configuration → This browser → Notifications on this device** shows the
+state and is the way back: **Turn on**, **Send a test** (to this device only)
+and **Turn off**. Agent Factory does not ask where notifications cannot work:
+a page not on HTTPS or localhost, an iPhone or iPad browser tab outside the
+home screen, or a browser without web push.
+
+The row shows one of these states:
 
 | State | What it means |
 |---|---|
-| **Off** | Available; turn it on from the dialog. |
+| **Not asked yet** | This device never chose; Agent Factory asks at your next tap. |
+| **Off** | Turned off, or the question was dismissed; **Turn on** asks again. |
 | **On** | This device is notified. |
-| **Not confirmed** | This device is subscribed, but Agent Factory could not confirm it with the daemon; **Try again** in the dialog. |
+| **Not confirmed** | This device is subscribed, but Agent Factory could not confirm it with the daemon; **Try again** in the row. |
 | **Blocked** | You denied permission. Allow notifications for the site in the browser's settings. |
 | **Needs the home screen** | An iPhone or iPad browser tab; see below. |
 | **Not available** | The browser has no web push, or the page is not on HTTPS or localhost. |
@@ -600,14 +613,15 @@ screen and opened from there, over HTTPS:
 
 1. Open Agent Factory in the browser over HTTPS.
 2. Tap **Share**, then **Add to Home Screen**.
-3. Open Agent Factory from the home screen, then turn notifications on there.
+3. Open Agent Factory from the home screen; it asks for permission at your
+   first tap there.
 
 The app on the home screen may ask you to sign in again: iOS can keep its
 storage apart from the browser's. Signing out or in again does not change
 notifications: a device stays subscribed until it is turned off there.
 
 Whether another iOS browser's **Add to Home Screen** gives a full web app
-depends on the browser; the button reads **Needs the home screen** until it
+depends on the browser; the row reads **Needs the home screen** until it
 does.
 
 #### Why the count can be one too high

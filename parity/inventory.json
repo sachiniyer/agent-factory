@@ -2102,7 +2102,7 @@
       },
       "web": {
         "status": "yes",
-        "pointer": "web/src/notifications.ts NotificationsControl (button + dialog, five states) -> POST /v1/NotificationsKey, NotificationsSubscribe, NotificationsUnsubscribe, NotificationsTest; web/src/sw.js push + notificationclick; web/src/index.ts setBadge"
+        "pointer": "web/src/notifications.ts NotificationsControl (on by default: first-tap ask, stored choice) + web/src/notify_row.ts NotifyRow (Configuration row, five states) -> POST /v1/NotificationsKey, NotificationsSubscribe, NotificationsUnsubscribe, NotificationsTest; web/src/sw.js push + notificationclick; web/src/index.ts setBadge"
       },
       "cli": {
         "status": "n/a",
