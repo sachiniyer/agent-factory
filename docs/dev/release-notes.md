@@ -8,6 +8,19 @@ Read [Release process](release-process.md) first for channels and versioning.
 Use the [release testing plan](release-testing-plan.md) for validation, then
 consult the relevant notes below when preparing the announcement.
 
+## The web lists mail from agents (#8235)
+
+- A **Mail from agents** button in the session top bar, after **Answered
+  questions** (on a phone, an entry of the same name in the app bar's **⋯**
+  menu), opens a read-only list of the mail agents sent to `human` in the
+  selected session's project, newest first. A row opens to its body, shown as
+  plain text.
+- It reads only when opened and reopened, through `ListMail` as the human, and
+  marks nothing handled. There is no badge, count or notification.
+- It leaves out the daemon's automatic notices (sender `daemon`) and `af ask`
+  questions. `af mail list` still shows both.
+- A daemon older than the mail routes gets one sentence asking to upgrade.
+
 ## Sandbox sessions are woken for mail too (#8235)
 
 - Agent mail's wake and the task-mail default used to reach only claude sessions on the

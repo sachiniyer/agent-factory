@@ -164,7 +164,7 @@ export function applyTerminalPlacement(el: Pick<HTMLElement, "textContent" | "ti
 }
 
 /** One stable title/tab row; patching it never reparents a terminal. */
-export function terminalChrome(opts: { title: string; placement?: { detail: string; remote: boolean }; copyLink(): void; handoff(): void; proposal(): void; retry(): void; markDelivered(): void; clearAttention(): void; newTab(kind: "shell" | "vscode"): void; closePane?(): void; fontSizeStep?(delta: number): void; voiceTarget?(): VoiceTarget | null }) {
+export function terminalChrome(opts: { mailFocus?(): HTMLElement | null; title: string; placement?: { detail: string; remote: boolean }; copyLink(): void; handoff(): void; proposal(): void; retry(): void; markDelivered(): void; clearAttention(): void; newTab(kind: "shell" | "vscode"): void; closePane?(): void; fontSizeStep?(delta: number): void; voiceTarget?(): VoiceTarget | null }) {
   const menu = actionsDisclosure("More session actions");
   menu.trigger.replaceChildren(icon("ellipsis"));
   menu.trigger.title = "More session actions";
@@ -259,18 +259,33 @@ export function terminalChrome(opts: { title: string; placement?: { detail: stri
   // is then stopped, so the key that closed the list never reaches a terminal.
   // Capture phase on the document: it runs before any focused element's
   // handler. Only while the list is open; every other Esc is untouched.
+  // Mail agents sent the human (#8235): a plain button, no count or badge.
+  const mail = actionsDisclosure("Mail from agents");
+  mail.trigger.className = "af-ghost af-term-action af-term-mail";
+  mail.trigger.title = "Mail from agents";
+  mail.trigger.replaceChildren(icon("mail"));
+  mail.el.className += " af-term-mail-wrap";
+  mail.panel.className += " af-mail-menu";
+  // Phone: the button yields to the title; this entry (in More) opens the list.
+  const mailEntry = action("Mail from agents", "af-term-mail-entry", () => {});
+  menu.panel.append(mailEntry);
   const answeredEscape = (event: KeyboardEvent) => {
-    if (event.key !== "Escape" || answered.panel.hidden) return;
+    if (event.key !== "Escape") return;
+    const open = !answered.panel.hidden ? answered : !mail.panel.hidden ? mail : null;
+    if (!open) return;
     event.preventDefault();
     event.stopPropagation();
-    answered.close();
+    open.close();
+    // Back to a shown control: the button, else (phone) the menu holding the entry.
+    if (open === mail) ([mail.trigger, menu.trigger, opts.mailFocus?.()].find((el) => el && el.offsetParent !== null) ?? mail.trigger).focus();
   };
   document.addEventListener("keydown", answeredEscape, true);
   const head = h("div", { class: "af-term-head" }, titleBox, tabs, newTabs, attention.el, fontDecrease, fontIncrease, retry, menu.el);
-  return { head, title, placement, tabs, attention, voice: voice.button, answered, answeredEscape, retry, deliver, handoff, proposal, closePane, actions, newTabs, newTerminal, newVSCode, docsShortcuts, tabUnavailable, menu,
+  return { head, title, placement, tabs, attention, voice: voice.button, answered, mail, mailEntry, answeredEscape, retry, deliver, handoff, proposal, closePane, actions, newTabs, newTerminal, newVSCode, docsShortcuts, tabUnavailable, menu,
     dispose: () => {
       voice.dispose(); voice.button.parentNode?.removeChild(voice.button); menu.dispose();
       answered.dispose(); answered.el.parentNode?.removeChild(answered.el);
+      mail.dispose(); mail.el.parentNode?.removeChild(mail.el);
       document.removeEventListener("keydown", answeredEscape, true);
     } };
 }

@@ -107,6 +107,8 @@ under the `perf-baselines` artifact.
 | taskform_gzip_bytes | 7768.000 | 7768.000–7768.000 | 0.000 | 8156.400 |
 | movemodal_raw_bytes | 11263.000 | 11263.000–11263.000 | 0.000 | 11826.150 |
 | movemodal_gzip_bytes | 4649.000 | 4649.000–4649.000 | 0.000 | 4881.450 |
+| maillist_raw_bytes | 4954.000 | 4954.000–4954.000 | 0.000 | 5201.700 |
+| maillist_gzip_bytes | 2285.000 | 2285.000–2285.000 | 0.000 | 2399.250 |
 | mermaid_raw_bytes | 3442877.000 | 3442877.000–3442877.000 | 0.000 | 3615020.850 |
 | mermaid_gzip_bytes | 948300.000 | 948300.000–948300.000 | 0.000 | 995715.000 |
 | first_terminal_ms | 2870.417 | 2675.500–3033.000 | 118.562 | 5740.833 |
@@ -196,6 +198,22 @@ With #8804 the shell is **306,748** gzip, 255 under its budget (#8804 alone:
 `scripts/perf/check.mjs` over the rebuilt `web/dist`, three identical
 samples, margin baseline x 0.05. No other baseline moves. Not recorded with
 `make perf-container`; the figures are byte-exact.
+
+### Mail list lazy chunk provenance (#8235)
+
+The read-only "Mail from agents" list (`web/src/mail_list.ts`: its rendering
+and its `ListMail` read) is built as `web/dist/lazy/mail-list.js` and loaded
+by `ui.ts` through `chunk_loader.ts` the first time the list opens. Left
+under `lazy_*`, its 2,285 gzip bytes took that sum to 136,468, over the
+Docs chunk's 136,115.7 budget, although nothing in the Docs chunk grew. It is
+measured under its own `maillist_*` keys, like `taskform_*` and
+`movemodal_*`, so `lazy_*` returns to 134,183 and keeps measuring only the
+Docs editor and the small chunks that were already there. Its baseline is
+**4,954 raw / 2,285 gzip**, the deterministic byte sum from `bundleBytes` in
+`scripts/perf/check.mjs` over the rebuilt `web/dist` (the same figures the
+`AF_UPDATE_GOLDENS=1 make perf-container` run on this PR printed), three
+identical samples, margin baseline x 0.05. The shell is 306,912 gzip, under
+its unchanged 307,003.2 budget. No other baseline moves.
 
 ### Mermaid lazy chunk provenance (#6642)
 

@@ -101,6 +101,21 @@ test("the move dialog is a separate lazy chunk that the shell does not carry", (
   assert.match(chunk, /export\s*\{[^}]*moveModal/, "the chunk must export moveModal");
 });
 
+// The "Mail from agents" list is a lazy chunk (#8235, the shell's bundle
+// budget): needed only after a click on its button, so the shell names it and
+// carries neither its rendering nor its read.
+test("the mail list is a separate lazy chunk that the shell does not carry", () => {
+  execFileSync("node", ["build.mjs"], { cwd: webRoot, stdio: "pipe" });
+  const shell = readFileSync(join(webRoot, "dist", "af-web.js"), "utf8");
+  const chunk = readFileSync(join(webRoot, "dist", "lazy", "mail-list.js"), "utf8");
+  assert.ok(shell.includes('"./lazy/mail-list.js"'), "the shell must load the mail list by its path");
+  assert.ok(!shell.includes("No mail from agents in this project."), "the list must not be in the shell");
+  assert.ok(chunk.includes("No mail from agents in this project."), "the list must be in the chunk");
+  assert.ok(!shell.includes("ListMail"), "the read must not be in the shell");
+  assert.ok(chunk.includes("ListMail"), "the read must be in the chunk");
+  assert.match(chunk, /export\s*\{[^}]*MailList/, "the chunk must export MailList");
+});
+
 // #6642 + #6669: a ```mermaid fence renders through mermaid 12, which is far
 // too big for either the shell or the Docs bundle — so it ships as its own
 // lazy DOCUMENT, dist/lazy/mermaid-frame.html, the whole library inlined into

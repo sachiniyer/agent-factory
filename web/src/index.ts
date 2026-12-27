@@ -3930,6 +3930,7 @@ const actions = {
   retryLimit: doRetryLimit,
   clearAttention: doClearAttention,
   answerQuestion: (entry: QuestionEntry, input: AnswerInput) => questionsSync.answer(entry, input),
+  readToken: () => token,
   markDelivered: doMarkDelivered,
   handoff: doHandoff,
   proposal: doProposal,

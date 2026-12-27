@@ -178,6 +178,26 @@
         "stddev": 0,
         "margin": 232.45
     },
+    "maillist_raw_bytes": {
+        "baseline": 4954,
+        "samples": [
+            4954,
+            4954,
+            4954
+        ],
+        "stddev": 0,
+        "margin": 247.7
+    },
+    "maillist_gzip_bytes": {
+        "baseline": 2285,
+        "samples": [
+            2285,
+            2285,
+            2285
+        ],
+        "stddev": 0,
+        "margin": 114.25
+    },
     "mermaid_raw_bytes": {
         "baseline": 3442877,
         "samples": [

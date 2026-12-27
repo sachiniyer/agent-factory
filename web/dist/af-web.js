@@ -7948,6 +7948,12 @@ var Link = [
 // node_modules/lucide/dist/esm/icons/loader-circle.mjs
 var LoaderCircle = [["path", { d: "M21 12a9 9 0 1 1-6.219-8.56" }]];
 
+// node_modules/lucide/dist/esm/icons/mail.mjs
+var Mail = [
+  ["path", { d: "m22 7-8.991 5.727a2 2 0 0 1-2.009 0L2 7" }],
+  ["rect", { x: "2", y: "4", width: "20", height: "16", rx: "2" }]
+];
+
 // node_modules/lucide/dist/esm/icons/menu.mjs
 var Menu = [
   ["path", { d: "M4 5h16" }],
@@ -8096,6 +8102,7 @@ var ICONS = {
   "loader-circle": LoaderCircle,
   "git-branch": GitBranch,
   link: Link,
+  mail: Mail,
   menu: Menu,
   "message-check": MessageSquareCheck,
   mic: Mic,
@@ -8914,11 +8921,23 @@ function terminalChrome(opts) {
   answered.el.className += " af-term-answered-wrap";
   answered.panel.className += " af-answered-menu";
   answered.el.hidden = true;
+  const mail = actionsDisclosure("Mail from agents");
+  mail.trigger.className = "af-ghost af-term-action af-term-mail";
+  mail.trigger.title = "Mail from agents";
+  mail.trigger.replaceChildren(icon("mail"));
+  mail.el.className += " af-term-mail-wrap";
+  mail.panel.className += " af-mail-menu";
+  const mailEntry = action("Mail from agents", "af-term-mail-entry", () => {
+  });
+  menu.panel.append(mailEntry);
   const answeredEscape = (event) => {
-    if (event.key !== "Escape" || answered.panel.hidden) return;
+    if (event.key !== "Escape") return;
+    const open = !answered.panel.hidden ? answered : !mail.panel.hidden ? mail : null;
+    if (!open) return;
     event.preventDefault();
     event.stopPropagation();
-    answered.close();
+    open.close();
+    if (open === mail) ([mail.trigger, menu.trigger, opts.mailFocus?.()].find((el2) => el2 && el2.offsetParent !== null) ?? mail.trigger).focus();
   };
   document.addEventListener("keydown", answeredEscape, true);
   const head = h("div", { class: "af-term-head" }, titleBox, tabs, newTabs, attention.el, fontDecrease, fontIncrease, retry, menu.el);
@@ -8930,6 +8949,8 @@ function terminalChrome(opts) {
     attention,
     voice: voice.button,
     answered,
+    mail,
+    mailEntry,
     answeredEscape,
     retry,
     deliver,
@@ -8949,6 +8970,8 @@ function terminalChrome(opts) {
       menu.dispose();
       answered.dispose();
       answered.el.parentNode?.removeChild(answered.el);
+      mail.dispose();
+      mail.el.parentNode?.removeChild(mail.el);
       document.removeEventListener("keydown", answeredEscape, true);
     }
   };
@@ -20197,6 +20220,7 @@ function markDeliveredActionForSession(s) {
 function isKillableSession(s) {
   return typeof s.id === "string" && s.id !== "" && s.can_kill === true;
 }
+var loadMailList = chunkLoader(() => importLazyChunk("./lazy/mail-list.js"));
 var TAB_PINNED_NOTICE = "Agent tab stays first \xB7 drag to a pane to split";
 function restoreRequiresConfirmation(session) {
   return session.backend_type !== void 0 && session.backend_type !== "" && session.backend_type !== "local";
@@ -20760,6 +20784,8 @@ var AppShell = class {
   // The selected session's answered history behind the top bar's button
   // (#8793), and the signature of what its open list last showed.
   answeredHistory = null;
+  // The selected session's project root, which the mail list reads (#8235).
+  mailRepo = "";
   answeredSig = "";
   // The selected session's open question ids at the last patch, null until
   // its first patch: a question not among them is one that just arrived.
@@ -21719,6 +21745,7 @@ var AppShell = class {
       return;
     }
     const chrome = terminalChrome({
+      mailFocus: () => this.appControls.trigger,
       title: selected.title,
       placement: { detail: placementDetail(selected), remote: selected.placement?.kind === "remote" },
       copyLink: () => this.actions.copyLink(),
@@ -21767,6 +21794,7 @@ var AppShell = class {
     head.insertBefore(this.connNotice, chrome.attention.el);
     this.header.insertBefore(chrome.voice, this.appControls.el);
     this.mountAnswered(chrome);
+    this.mountMail(chrome);
     const warningText = sessionWarningText(selected);
     const archiveWarning = h("div", { class: "af-archive-warning", role: "status" }, warningText);
     archiveWarning.hidden = warningText === "";
@@ -21792,6 +21820,7 @@ var AppShell = class {
       [chrome.attention.el, this.header],
       [chrome.voice, this.header],
       [chrome.answered.el, this.header],
+      [chrome.mail.el, this.header],
       [chrome.retry, this.appControls.panel],
       [chrome.menu.panel, this.appControls.panel]
     ]);
@@ -21809,6 +21838,39 @@ var AppShell = class {
     chrome.answered.trigger.addEventListener("click", () => {
       if (!chrome.answered.panel.hidden) this.fillAnswered();
     });
+  }
+  /** "Mail from agents" (#8235): each opening reads afresh from a lazy chunk. */
+  mountMail(chrome, load = loadMailList) {
+    const menu = chrome.mail;
+    this.header.insertBefore(menu.el, this.appControls.el);
+    let list = null;
+    const current = () => !menu.panel.hidden;
+    const fill = () => {
+      const repo = this.mailRepo;
+      const token2 = this.actions.readToken?.() ?? null;
+      if (repo === "" || token2 === null) return;
+      const note = (text) => menu.panel.replaceChildren(h("p", { class: "af-answered-error" }, text));
+      note("Loading\u2026");
+      load((m) => {
+        list ??= new m.MailList(menu.panel);
+        void list.open(repo, token2, current);
+      }, current, () => {
+        if (current()) note("Could not load mail. Close and open this list to try again.");
+      });
+    };
+    menu.trigger.addEventListener("click", () => {
+      if (!menu.panel.hidden) fill();
+    });
+    chrome.mailEntry.addEventListener("click", () => {
+      this.appControls.close();
+      menu.open();
+      fill();
+    });
+  }
+  /** No project, no mailbox: the mail button and entry show only with one. */
+  patchMail(repo) {
+    this.mailRepo = repo;
+    if (this.terminalChrome) this.terminalChrome.mail.el.hidden = this.terminalChrome.mailEntry.hidden = repo === "";
   }
   /** Closes the answered list when an open question arrives that was not open
    *  at the last patch (#8793 review): an agent is waiting on it, and on a
@@ -22360,6 +22422,7 @@ var AppShell = class {
     this.noteOpenQuestions(open.map((e) => e.view.id));
     const answered = state.answered;
     this.patchAnswered(answered && answered.sessionId === selected.id && answered.total > 0 ? answered : null);
+    this.patchMail(selected.worktree?.repo_path ?? "");
     this.main.dataset.termStatus = state.termStatus;
     this.patchHeadActions(state, selected);
     const nowAction = selected.lifecycle_action ?? null;
@@ -25492,6 +25555,7 @@ var actions = {
   retryLimit: doRetryLimit,
   clearAttention: doClearAttention,
   answerQuestion: (entry, input) => questionsSync.answer(entry, input),
+  readToken: () => token,
   markDelivered: doMarkDelivered,
   handoff: doHandoff,
   proposal: doProposal,
@@ -26001,6 +26065,7 @@ lucide/dist/esm/icons/funnel.mjs:
 lucide/dist/esm/icons/git-branch.mjs:
 lucide/dist/esm/icons/link.mjs:
 lucide/dist/esm/icons/loader-circle.mjs:
+lucide/dist/esm/icons/mail.mjs:
 lucide/dist/esm/icons/menu.mjs:
 lucide/dist/esm/icons/message-square-check.mjs:
 lucide/dist/esm/icons/mic.mjs:
