@@ -24,6 +24,7 @@ import { icon } from "./icon.js";
 import { connectionInput, connectionNotice, connectionWords, isDown } from "./connection.js";
 import type { KeyboardFocus, View } from "./nav.js";
 import { h } from "./dom.js";
+import { chunkLoader, importLazyChunk } from "./chunk_loader.js";
 import { voiceInput, type VoiceTarget } from "./voice-input.js";
 import { isSessionFirst, sessionFirstComposition, appbarControls, viewNavigation, terminalChrome, applyTerminalTitle, applyTerminalPlacement, actionsDisclosure, placeMenu, answeredLabel } from "./components.js";
 import { type DragPayload, type TabDropResult, resolveDragTab, TAB_DND_MIME } from "./layout.js";
@@ -430,6 +431,10 @@ export interface AppState {
   statusFilter: StatusFilter;
 }
 
+/** The "Mail from agents" list (#8235) is a lazy chunk, loaded on its first opening. */
+type MailListModule = typeof import("./mail_list.js");
+const loadMailList = chunkLoader(() => importLazyChunk<MailListModule>("./lazy/mail-list.js"));
+
 /** Callbacks the shell invokes; index.ts owns the real behavior. */
 /** Why a dragged agent tab did not move. The mouse path refuses this by declining to
  *  be a drop target (the browser then shows a no-drop cursor); a finger has no cursor
@@ -467,6 +472,9 @@ export interface Actions {
   /** Answers an `af ask` question as the operator (#8448); resolves to an error
    *  to show on the card, or null once the answer is stored and the card gone. */
   answerQuestion?(entry: QuestionEntry, input: AnswerInput): Promise<string | null>;
+  /** The daemon token the reads use, null while disconnected; the mail list
+   *  (#8235) reads with it when it opens. */
+  readToken?(): string | null;
   /** Retires the selection's pending handoff mission WITHOUT resending it
    *  (#4429) — the web half of the TUI resolve picker's "Mark delivered" row.
    *  Opens a confirm modal: the attestation is the operator's, so the click must
@@ -1221,6 +1229,9 @@ export class AppShell {
   // The selected session's answered history behind the top bar's button
   // (#8793), and the signature of what its open list last showed.
   private answeredHistory: AnsweredHistory | null = null;
+  // The project root the top bar's "Mail from agents" list reads (#8235): the
+  // selected session's, kept current by patchMainHead.
+  private mailRepo = "";
   private answeredSig = "";
   // The selected session's open question ids at the last patch, null until
   // its first patch: a question not among them is one that just arrived.
@@ -2767,6 +2778,7 @@ export class AppShell {
     // composition below moves it beside the attention chip.
     this.header.insertBefore(chrome.voice, this.appControls.el);
     this.mountAnswered(chrome);
+    this.mountMail(chrome);
     const warningText = sessionWarningText(selected);
     const archiveWarning = h("div", { class: "af-archive-warning", role: "status" }, warningText);
     archiveWarning.hidden = warningText === "";
@@ -2788,7 +2800,7 @@ export class AppShell {
       [chrome.title, this.header],
       [this.viewNav, this.appControls.panel], [this.projectSwitchWrap, this.appControls.panel],
       ...Array.from(this.appControls.panel.children, node => [node as HTMLElement, this.appControls.panel] as [HTMLElement, HTMLElement]),
-      [chrome.tabs, this.appControls.panel], [chrome.newTabs, this.header], [this.connNotice, this.header], [chrome.attention.el, this.header], [chrome.voice, this.header], [chrome.answered.el, this.header],
+      [chrome.tabs, this.appControls.panel], [chrome.newTabs, this.header], [this.connNotice, this.header], [chrome.attention.el, this.header], [chrome.voice, this.header], [chrome.answered.el, this.header], [chrome.mail.el, this.header],
       [chrome.retry, this.appControls.panel], [chrome.menu.panel, this.appControls.panel],
     ]);
     this.renderTabBar(state);
@@ -2805,6 +2817,29 @@ export class AppShell {
     this.openQuestionIds = null;
     chrome.answered.trigger.addEventListener("click", () => {
       if (!chrome.answered.panel.hidden) this.fillAnswered();
+    });
+  }
+
+  /** Mounts the "Mail from agents" button right after Answered questions
+   *  (#8235). Each opening reads the selected session's project afresh from a
+   *  lazy chunk; a read that lands after the list closed, or after the
+   *  project, token or session chrome changed, is dropped. */
+  private mountMail(chrome: Pick<ReturnType<typeof terminalChrome>, "mail">, load = loadMailList): void {
+    const menu = chrome.mail;
+    this.header.insertBefore(menu.el, this.appControls.el);
+    let list: InstanceType<MailListModule["MailList"]> | null = null;
+    menu.trigger.addEventListener("click", () => {
+      if (menu.panel.hidden) return;
+      const repo = this.mailRepo;
+      const token = this.actions.readToken?.() ?? null;
+      const current = () => !menu.panel.hidden && this.terminalChrome?.mail === menu && this.mailRepo === repo && (this.actions.readToken?.() ?? null) === token;
+      const note = (text: string) => menu.panel.replaceChildren(h("p", { class: "af-answered-error" }, text));
+      if (repo === "" || token === null) return note("Could not load mail. Close and open this list to try again.");
+      note("Loading…");
+      load((m) => {
+        list ??= new m.MailList(menu.panel);
+        void list.open(repo, token, current);
+      }, current, () => { if (current()) note("Could not load mail. Close and open this list to try again."); });
     });
   }
 
@@ -3507,6 +3542,8 @@ export class AppShell {
     this.noteOpenQuestions(open.map((e) => e.view.id));
     const answered = state.answered;
     this.patchAnswered(answered && answered.sessionId === selected.id && answered.total > 0 ? answered : null);
+    this.mailRepo = selected.worktree?.repo_path ?? "";
+    if (this.terminalChrome) this.terminalChrome.mail.el.hidden = this.mailRepo === "";
     // The terminal's connection state is published without being drawn, for the same
     // reason as the event stream above (#2458): the pane header no longer shows
     // "Live · master", but the status still has to be observable for the selftests

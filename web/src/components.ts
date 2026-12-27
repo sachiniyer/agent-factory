@@ -259,18 +259,30 @@ export function terminalChrome(opts: { title: string; placement?: { detail: stri
   // is then stopped, so the key that closed the list never reaches a terminal.
   // Capture phase on the document: it runs before any focused element's
   // handler. Only while the list is open; every other Esc is untouched.
+  // The read-only list of mail agents sent to the human in this session's
+  // project (#8235): a plain button, never a count or a badge. The shell reads
+  // the list each time it opens; Esc returns the focus to the button.
+  const mail = actionsDisclosure("Mail from agents");
+  mail.trigger.className = "af-ghost af-term-action af-term-mail";
+  mail.trigger.title = "Mail from agents";
+  mail.trigger.replaceChildren(icon("mail"));
+  mail.el.className += " af-term-mail-wrap";
+  mail.panel.className += " af-mail-menu";
   const answeredEscape = (event: KeyboardEvent) => {
-    if (event.key !== "Escape" || answered.panel.hidden) return;
+    if (event.key !== "Escape") return;
+    const open = !answered.panel.hidden ? answered : !mail.panel.hidden ? mail : null;
+    if (!open) return;
     event.preventDefault();
     event.stopPropagation();
-    answered.close();
+    open.close(open === mail);
   };
   document.addEventListener("keydown", answeredEscape, true);
   const head = h("div", { class: "af-term-head" }, titleBox, tabs, newTabs, attention.el, fontDecrease, fontIncrease, retry, menu.el);
-  return { head, title, placement, tabs, attention, voice: voice.button, answered, answeredEscape, retry, deliver, handoff, proposal, closePane, actions, newTabs, newTerminal, newVSCode, docsShortcuts, tabUnavailable, menu,
+  return { head, title, placement, tabs, attention, voice: voice.button, answered, mail, answeredEscape, retry, deliver, handoff, proposal, closePane, actions, newTabs, newTerminal, newVSCode, docsShortcuts, tabUnavailable, menu,
     dispose: () => {
       voice.dispose(); voice.button.parentNode?.removeChild(voice.button); menu.dispose();
       answered.dispose(); answered.el.parentNode?.removeChild(answered.el);
+      mail.dispose(); mail.el.parentNode?.removeChild(mail.el);
       document.removeEventListener("keydown", answeredEscape, true);
     } };
 }
