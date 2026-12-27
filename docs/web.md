@@ -126,6 +126,21 @@ on a limit · Broken · Archived**. Archived sessions start hidden. The filter a
 selected project and is remembered by this browser; a dot on the funnel marks a
 non-default filter. If it hides everything, the empty state reports hidden rows.
 
+The rail is a tree. A session you created sits at the top layer; a session an
+agent created sits under the session that created it, one indent step per
+level (capped at three steps on a phone so titles stay readable). Rows below
+another are folded by default. The button at the right of a row with sessions
+below it opens or folds them, and this browser remembers which rows you opened.
+A folded row shows how many sessions are below it and, when one of them needs
+you, the same needs-you mark a row of its own would show; the page title, the
+badge and the header chip keep counting sessions at any depth. Selecting a
+session, following a link to one, or narrowing the filter opens the rows above
+it without changing what is remembered. While a session's parent is archived,
+it shows under the nearest ancestor that is not; archived rows stay flat in
+their own group. To move a session, with everything below it, choose **Move
+under…** in its **…** menu and pick another session of the project or **Top
+layer**; a move the daemon refuses keeps the dialog open with its reason.
+
 On a phone, selecting a terminal gives it the screen: one compact row holds
 **Toggle sessions**, the truncating session title, the
 **Terminal** and **VS Code** icon buttons, and **…**. The menu contains project
@@ -516,6 +531,7 @@ through to the agent unless a modal or menu handles them.
 | Key | Action |
 | --- | --- |
 | `j` · `k`, `↓` · `↑` | Move the Sessions rail selection without attaching |
+| `→` · `←` | Show · fold the sessions under the selected rail row |
 | `Enter` | Attach the selected session in navigation mode |
 | `Ctrl+]` | Detach the terminal and return to navigation |
 | `Escape` | Close an open modal or menu; otherwise pass through to an attached agent |

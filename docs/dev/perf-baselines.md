@@ -109,6 +109,8 @@ under the `perf-baselines` artifact.
 | movemodal_gzip_bytes | 4649.000 | 4649.000–4649.000 | 0.000 | 4881.450 |
 | maillist_raw_bytes | 4954.000 | 4954.000–4954.000 | 0.000 | 5201.700 |
 | maillist_gzip_bytes | 2285.000 | 2285.000–2285.000 | 0.000 | 2399.250 |
+| sessiondialogs_raw_bytes | 18427.000 | 18427.000–18427.000 | 0.000 | 19348.350 |
+| sessiondialogs_gzip_bytes | 6956.000 | 6956.000–6956.000 | 0.000 | 7303.800 |
 | mermaid_raw_bytes | 3442877.000 | 3442877.000–3442877.000 | 0.000 | 3615020.850 |
 | mermaid_gzip_bytes | 948300.000 | 948300.000–948300.000 | 0.000 | 995715.000 |
 | first_terminal_ms | 2870.417 | 2675.500–3033.000 | 118.562 | 5740.833 |
@@ -214,6 +216,22 @@ Docs editor and the small chunks that were already there. Its baseline is
 `AF_UPDATE_GOLDENS=1 make perf-container` run on this PR printed), three
 identical samples, margin baseline x 0.05. The shell is 306,912 gzip, under
 its unchanged 307,003.2 budget. No other baseline moves.
+
+### Session dialogs lazy chunk provenance (#8899)
+
+The rail tree (#8899) has to be in the first paint, and the shell had 95 gzip
+bytes left under its 307,003.2 budget. To make room without raising it, three
+dialogs needed only after a click left the shell for one chunk,
+`web/dist/lazy/session-dialogs.js` (`web/src/session_dialogs.ts`): the
+hand-off picker (`handoffModal`), the proposal dialog with its verbs
+(`proposal_flow.ts`) and the new "Move under…" dialog (`reparent_modal.ts`).
+`index.ts` loads it through `chunk_loader.ts` the first time one opens. It is
+measured under its own `sessiondialogs_*` keys, like `movemodal_*`, so
+`lazy_*` is unchanged. Its baseline is **18,427 raw / 6,956 gzip**, the
+deterministic byte sum from `bundleBytes` in `scripts/perf/check.mjs` over the
+rebuilt `web/dist`, three identical samples, margin baseline x 0.05. With the
+tree in, the shell is 305,693 gzip, under its unchanged budget. No other
+baseline moves.
 
 ### Mermaid lazy chunk provenance (#6642)
 

@@ -1317,6 +1317,23 @@ button:disabled,
  * readable even for a ready process whose prompt could not be delivered. */
 .af-row-operator-broken .af-idle-reason { color: var(--af-dead); }
 .af-row-selected .af-row-title { font-weight: 600; }
+/* The rail as a tree (#8899): one step of indent per level, capped on a phone
+ * so a deep title stays readable. The fold control is a real button; the rolled-up
+ * needs-you mark keeps its shape and colour but holds still. */
+.af-row { padding-left: calc(var(--af-space-2) + var(--af-depth, 0) * var(--af-space-4)); }
+.af-row-fold {
+  display: inline-flex;
+  align-items: center;
+  align-self: center;
+  flex: 0 0 auto;
+  gap: var(--af-space-1);
+  min-width: calc(var(--af-space-4) + var(--af-space-3) + var(--af-space-1));
+  padding: 0 var(--af-space-1);
+  color: var(--af-ink-muted);
+  font-size: var(--af-type-caption);
+}
+.af-row-fold[aria-expanded="false"] .af-row-fold-chevron { transform: rotate(-90deg); }
+.af-row-fold .af-dot-attention { animation: none; }
 .af-row-selected::before {
   content: "";
   position: absolute;
@@ -3626,6 +3643,7 @@ body[data-project-color] [data-af-theme="dark"] {
   .af-row {
     padding-top: var(--af-space-2);
     padding-bottom: var(--af-space-2);
+    padding-left: calc(var(--af-space-2) + min(var(--af-depth, 0), 3) * var(--af-space-3));
   }
 
   /* Overlays go near-full-width so a modal (create session, confirms) is never clipped

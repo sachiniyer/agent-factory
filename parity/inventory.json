@@ -1124,6 +1124,25 @@
       "notes": "Closed across all three surfaces by the split on #8656: the CLI (`af sessions handoff --backend hook|local`, PRs 2b and 5b), the TUI's hand-off picker (PR 7a) and the web's move dialog (PR 7b) all send HandoffSessionBackend, and the two dialogs ask the read-only CheckSessionMove first. The gate is the daemon's: InstanceData.MoveTo for a move back, the backend catalog's move_target for a move to a hook sandbox; neither surface re-derives it."
     },
     {
+      "id": "session.reparent",
+      "title": "Move a session, with every session below it, under another session of its project or to the top layer",
+      "tui": {
+        "status": "no",
+        "pointer": ""
+      },
+      "web": {
+        "status": "yes",
+        "pointer": "web/src/reparent_modal.ts reparentModal — \"Move under…\" in a live session's action menu (web/src/ui.ts sessionActionButtons -> web/src/index.ts openReparentModal) -> reparentSession (ReparentSession with parent_id or top)"
+      },
+      "cli": {
+        "status": "no",
+        "pointer": ""
+      },
+      "verdict": "real-gap",
+      "issue": "#8899",
+      "notes": "#8899 is cut in three slices: 1. the daemon route and `af sessions reparent <title> --to <parent> | --top`, 2. the web tree and this dialog, 3. the TUI (#8449 parity). This row lands with slice 2; slices 1 and 3 turn the cli and tui cells to yes."
+    },
+    {
       "id": "session.handoff-delivery-confirm",
       "title": "Retire an ambiguous pending handoff mission on the operator's attestation that it already landed, without resending",
       "tui": {
@@ -2399,6 +2418,7 @@
       "HandoffSessionV2": "session.handoff",
       "CheckSessionMove": "session.handoff.backend",
       "HandoffSessionBackend": "session.handoff.backend",
+      "ReparentSession": "session.reparent",
       "KillSession": "session.kill",
       "ListBackends": "backend.list",
       "ListDirectory": "project.browse",
