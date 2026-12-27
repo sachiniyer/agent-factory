@@ -104,6 +104,11 @@ func (m *Manager) SetAttention(req SetAttentionRequest) (string, string, error) 
 	repoStartLock := m.startLockForRepo(repoID)
 	repoStartLock.Lock()
 	defer repoStartLock.Unlock()
+	// The instance read above may have been replaced by a backend move that
+	// held the op lock (#8910): act on and persist the tracked one.
+	if instance, err = m.trackedUnderOpLock(repoID, instance); err != nil {
+		return "", "", err
+	}
 
 	var previous session.AttentionUndo
 	if req.Clear {
@@ -207,6 +212,12 @@ func (m *Manager) clearAttentionNow(instance *session.Instance, setAt time.Time)
 	repoStartLock := m.startLockForRepo(repoID)
 	repoStartLock.Lock()
 	defer repoStartLock.Unlock()
+	// A pane's binding can outlive a backend move of its session (#8910):
+	// clear the request on the tracked row, or on nothing if it is gone.
+	instance, err := m.trackedUnderOpLock(repoID, instance)
+	if err != nil {
+		return
+	}
 	previous, cleared := instance.ClearAttention(setAt)
 	if !cleared {
 		return
@@ -217,7 +228,7 @@ func (m *Manager) clearAttentionNow(instance *session.Instance, setAt time.Time)
 	rowLock := m.rowWriteLockForRepo(repoID)
 	rowLock.Lock()
 	data := instance.ToInstanceData()
-	err := persistInstanceData(repoID, data)
+	err = persistInstanceData(repoID, data)
 	rowLock.Unlock()
 	if err != nil {
 		instance.RestoreAttention(previous)

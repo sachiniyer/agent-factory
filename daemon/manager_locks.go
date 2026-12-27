@@ -82,10 +82,18 @@ func (m *Manager) startLockForRepo(repoID string) *sync.Mutex {
 	return lock
 }
 
+// testHookOpLockFor runs as a caller asks for an op lock, before it holds it,
+// so a test can swap the tracked instance the way a backend move holding the
+// lock would (#8910). Nil in production.
+var testHookOpLockFor func(key string)
+
 // opLockFor returns the per-session operation lock serializing kill teardown
 // against Lost-recovery and prompt writes for one daemon instance key (#1108 PR
 // 2, #1473).
 func (m *Manager) opLockFor(key string) *sync.Mutex {
+	if testHookOpLockFor != nil {
+		testHookOpLockFor(key)
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	lock := m.instanceOpLocks[key]
