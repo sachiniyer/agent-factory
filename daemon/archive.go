@@ -88,27 +88,12 @@ func (m *Manager) ArchiveSession(req ArchiveSessionRequest) (string, session.Ins
 // `af sessions get` — shows a parentless tree, and the `session.archived` event
 // payload loses the projection until the next snapshot.
 //
-// The index is built under m.mu from the manager's current rows (materialized
-// and pending), the same id→title set the snapshot builds. The archive paths
+// The index is the manager's current rows (materialized and pending), the
+// same set the snapshot resolves against (session_tree.go). The archive paths
 // call this inside the per-session op-lock they already hold; m.mu is acquired
 // briefly under it, the same lock order the re-verify uses.
 func (m *Manager) fillArchivedTreeProjection(row *session.InstanceData) {
-	m.mu.Lock()
-	idx := make(map[string]string, len(m.instances)+len(m.pendingCreates))
-	for _, inst := range m.instances {
-		if inst != nil && inst.ID != "" {
-			idx[inst.ID] = inst.Title
-		}
-	}
-	for _, p := range m.pendingCreates {
-		if p.ID != "" {
-			idx[p.ID] = p.Title
-		}
-	}
-	m.mu.Unlock()
-	rows := []session.InstanceData{*row}
-	session.FillTreeFields(rows, idx)
-	*row = rows[0]
+	m.fillTreeProjection(row)
 }
 
 // archiveSessionGuarded is ArchiveSession with a sessionTeardownGuard evaluated

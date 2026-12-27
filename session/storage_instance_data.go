@@ -355,6 +355,14 @@ type InstanceData struct {
 	// read against the same sibling row set and scrubbed by ForStorage so a
 	// stale title can never persist and be mistaken for the truth.
 	Parent string `json:"parent,omitempty"`
+	// ShownUnder is the stable id of the row this session is displayed under
+	// in the session tree (#8899): the nearest ancestor along ParentID that
+	// is not archived, empty at the top layer — so an archived parent's
+	// children show under its parent while it rests, and under it again once
+	// restored. Projection-only like Parent, resolved on each read against
+	// the reader's own rows (archived ones included) and scrubbed by
+	// ForStorage.
+	ShownUnder string `json:"shown_under,omitempty"`
 	// PendingOnComplete records an on_complete teardown owed to this session's
 	// finished task run (#4162). The daemon files it BEFORE waiting on
 	// post-worktree hooks, so a shutdown that drops the in-flight lifecycle

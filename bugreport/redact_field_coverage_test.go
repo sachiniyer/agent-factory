@@ -93,6 +93,9 @@ var verbatimInstanceFields = map[string]string{
 	// The resolved title (Parent) and the report_to address beside it ARE
 	// title-shaped user text and are redacted in redactInstanceData.
 	"ParentID": "minted instance id of the parent session, never derived from user text",
+	// The read-time display parent (#8899): the minted id of an ancestor row,
+	// the same kind of value as ParentID.
+	"ShownUnder": "minted instance id of the ancestor the row shows under, never derived from user text",
 	// The durable on_complete obligation (#4162) records WHOSE teardown is
 	// owed — the same minted task id the TaskID row above already carries
 	// verbatim — and WHEN the obligation was filed; no user text reaches it.

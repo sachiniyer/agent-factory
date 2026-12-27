@@ -70,5 +70,9 @@ func (m *Manager) deleteSessionRecord(repoID, title, stableID string, teardownEr
 	if strings.TrimSpace(stableID) != "" {
 		session.DiscardLocalSetupPayload(title, stableID)
 	}
+	// Deleting a session moves its children up one layer (#8899). Here, at
+	// the one point every kill really removes the record, so a kill that
+	// aborts earlier re-points nothing.
+	m.repointChildrenAfterDelete(repoID, stableID, evidence.ParentID)
 	return true, nil
 }

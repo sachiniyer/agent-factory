@@ -494,6 +494,7 @@ func (m *Manager) refreshLocked() error {
 	}
 	m.restoreTaskTargetSessionFence(freshlyMaterialized)
 	m.instances = refreshed
+	m.noteTreeRowsLocked()
 	// A repo whose instances.json vanished was preserved above; write its live
 	// sessions' records back so the preservation ends (#6048).
 	m.restoreMissingRecordsLocked(refreshed)

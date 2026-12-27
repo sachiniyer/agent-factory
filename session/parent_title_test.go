@@ -68,7 +68,7 @@ func TestParentTitleIndexSkipsIdlessRows(t *testing.T) {
 	)
 	_, ok := idx[""]
 	assert.False(t, ok, "a row with no stable id indexes nothing")
-	assert.Equal(t, "shadowed", idx["a"], "later row sets win, matching map-write order")
+	assert.Equal(t, "shadowed", idx["a"].Title, "later row sets win, matching map-write order")
 }
 
 // A record written before parent_id/report_to existed decodes unchanged —

@@ -166,6 +166,12 @@ type Manager struct {
 	// mu is the daemon's main lock. It records its holder, so a hold past a
 	// second is logged by name (main_lock.go, #8861).
 	mu mainLock
+	// treeCache is the row set the event fan-out resolves tree projections
+	// against without taking mu, refreshed under mu wherever rows come and
+	// go; treeMu serializes reparents so two moves cannot each pass the
+	// cycle check against the other's old link (session_tree.go, #8899).
+	treeCache atomic.Pointer[treeRows]
+	treeMu    sync.Mutex
 	// taskTargetMu makes the enabled-task snapshot and a session archive one
 	// transaction with respect to AddTask/UpdateTask. Archive/DeleteProject hold
 	// it through their lifecycle mutation; task writers hold it through validation
@@ -736,6 +742,7 @@ func (m *Manager) restoreInstances() error {
 	m.restoreTaskTargetSessionFence(instances)
 	m.mu.Lock()
 	m.instances = instances
+	m.noteTreeRowsLocked()
 	m.ghostTaskRuns = ghosts
 	// Seed the startup-time skip set so the startup orphan sweep can defer the
 	// destructive docker pass for repos whose instances.json was
