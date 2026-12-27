@@ -3,10 +3,13 @@ package daemon
 import (
 	"bytes"
 	"errors"
+	"fmt"
+	"io/fs"
 	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
+	"syscall"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -42,21 +45,46 @@ func TestHeadlessPasteImage(t *testing.T) {
 }
 
 // Codex on #8904: a Docker session's session dir is /usr/local/bin, which a
-// non-root runtime user cannot write. The image then goes to a private temp
-// dir instead of failing behind an advertised feature.
-func TestHeadlessPasteImageFallsBackWhenTheSessionDirIsNotWritable(t *testing.T) {
-	blocker := filepath.Join(t.TempDir(), "binary")
-	require.NoError(t, os.WriteFile(blocker, nil, 0o600))
-	old := pasteImageSessionDir
-	// A dir under a regular file can never be created, root or not.
-	pasteImageSessionDir = func() (string, error) { return blocker, nil }
-	t.Cleanup(func() { pasteImageSessionDir = old })
-	t.Setenv("TMPDIR", t.TempDir())
-	pasteImageTemp.Lock()
-	pasteImageTemp.dir = ""
-	pasteImageTemp.Unlock()
+// non-root runtime user cannot write. On that permission refusal (or a
+// read-only file system), and only then, the image goes to a private temp dir.
+func TestHeadlessPasteImageFallsBackOnlyWhenTheSessionDirIsNotWritable(t *testing.T) {
+	assert.True(t, sessionDirNotWritable(fmt.Errorf("x: %w", &fs.PathError{Op: "mkdir", Path: "/usr/local/bin/af-images", Err: syscall.EACCES})))
+	assert.True(t, sessionDirNotWritable(fmt.Errorf("x: %w", &fs.PathError{Op: "open", Path: "/ro/af-images", Err: syscall.EROFS})))
+	assert.False(t, sessionDirNotWritable(fmt.Errorf("x: %w", &fs.PathError{Op: "mkdir", Path: "/f/af-images", Err: syscall.ENOTDIR})))
+	assert.False(t, sessionDirNotWritable(fmt.Errorf("x: %w", syscall.ENOSPC)))
 
 	hs := &headlessServer{as: newFakeHeadlessAgentServer(), title: "probe", events: newEventsHub()}
+	resetTemp := func() {
+		pasteImageTemp.Lock()
+		pasteImageTemp.dir = ""
+		pasteImageTemp.Unlock()
+	}
+	old := pasteImageSessionDir
+	t.Cleanup(func() { pasteImageSessionDir = old; resetTemp() })
+	t.Setenv("TMPDIR", t.TempDir())
+
+	// Any other failure is answered as it is: a dir under a regular file.
+	blocker := filepath.Join(t.TempDir(), "binary")
+	require.NoError(t, os.WriteFile(blocker, nil, 0o600))
+	pasteImageSessionDir = func() (string, error) { return blocker, nil }
+	resetTemp()
+	var resp agentPasteImageResponse
+	err := hs.PasteImage(agentPasteImageRequest{Data: pngHeader}, &resp)
+	require.Error(t, err)
+	assert.ErrorIs(t, err, syscall.ENOTDIR)
+	entries, _ := os.ReadDir(os.Getenv("TMPDIR"))
+	assert.Empty(t, entries, "no fallback for a fault that is not a permission refusal")
+
+	// A permission refusal falls back. Root writes anywhere, so this half
+	// needs an unprivileged user — CI's runner is one.
+	if os.Geteuid() == 0 {
+		t.Skip("running as root: a 0500 dir is still writable")
+	}
+	locked := t.TempDir()
+	require.NoError(t, os.Chmod(locked, 0o500))
+	t.Cleanup(func() { _ = os.Chmod(locked, 0o700) })
+	pasteImageSessionDir = func() (string, error) { return locked, nil }
+	resetTemp()
 	var first, second agentPasteImageResponse
 	require.NoError(t, hs.PasteImage(agentPasteImageRequest{Data: pngHeader}, &first))
 	require.NoError(t, hs.PasteImage(agentPasteImageRequest{Data: pngHeader}, &second))

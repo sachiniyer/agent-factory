@@ -1,9 +1,12 @@
 package daemon
 
 import (
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"sync"
+	"syscall"
 
 	"github.com/sachiniyer/agent-factory/internal/runtimetoken"
 	"github.com/sachiniyer/agent-factory/log"
@@ -20,8 +23,9 @@ import (
 // excluded from archive pushes and removed when the sandbox is reaped. A
 // Docker session's "session dir" is the binary's own /usr/local/bin, which a
 // non-root runtime user (an account-bound session runs as the account's UID)
-// cannot write; there the image goes to a private 0700 temp dir this process
-// creates instead, which leaves with the container.
+// cannot write; on that permission refusal (or a read-only file system), and
+// only then, the image goes to a private 0700 temp dir this process creates
+// instead, which leaves with the container.
 
 // agentPasteImageRequest carries the image; []byte travels as base64.
 type agentPasteImageRequest struct {
@@ -56,6 +60,11 @@ func (hs *headlessServer) PasteImage(req agentPasteImageRequest, resp *agentPast
 			resp.Path = path
 			return nil
 		}
+		// Only "this user may not write there" moves the image: any other
+		// failure is a real fault, answered as it is rather than hidden.
+		if !sessionDirNotWritable(saveErr) {
+			return saveErr
+		}
 		log.WarningLog.Printf("paste image: the session dir %s is not writable here (%v); using a private temp dir", dir, saveErr)
 	}
 	tmp, err := pasteImageTempDir()
@@ -68,6 +77,13 @@ func (hs *headlessServer) PasteImage(req agentPasteImageRequest, resp *agentPast
 	}
 	resp.Path = path
 	return nil
+}
+
+// sessionDirNotWritable is the one failure the temp fallback is for: the
+// runtime user lacks permission, or the session dir is on a read-only file
+// system.
+func sessionDirNotWritable(err error) bool {
+	return errors.Is(err, fs.ErrPermission) || errors.Is(err, syscall.EROFS)
 }
 
 func pasteImageTempDir() (string, error) {
