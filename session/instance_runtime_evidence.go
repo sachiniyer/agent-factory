@@ -113,6 +113,7 @@ func (i *Instance) setRuntimeEvidenceSinceLocked(program string, pid int, startI
 	i.runtimeServerSessionID = ""
 	i.runtimeServerPIDNS = ""
 	i.captureEvidence = keptCaptureEvidence{}
+	i.runtimeLaunchedAt = spawnedAt // zero when the launch has no spawn instant (#8887)
 	i.markRepairRuntimeReplacedLocked(launchReplacementInstant(spawnedAt, time.Now()))
 	if i.runtimeProgram == program && i.runtimePID == pid && i.runtimeStartID == startID {
 		return

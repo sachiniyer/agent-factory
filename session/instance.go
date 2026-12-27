@@ -559,11 +559,11 @@ type Instance struct {
 	// runtimePID and runtimeStartID pin runtimeProgram to the concrete pane-root
 	// process af launched: a surviving tmux NAME cannot prove it still names that
 	// process, but the name's pane root carrying the recorded (pid, kernel
-	// start-time) pair can — that is what lets a daemon restart's reattach keep
-	// the launch claim instead of retiring it (#5066). Zero on records written
-	// before this evidence existed and everywhere runtimeProgram is cleared.
-	runtimePID     int
-	runtimeStartID uint64
+	// start-time) pair can, so a daemon restart's reattach keeps the launch claim
+	// (#5066). Zero on older records and wherever runtimeProgram is cleared.
+	runtimePID        int
+	runtimeStartID    uint64
+	runtimeLaunchedAt time.Time // the spawn instant of the run af launched; zero if unknown (#8887)
 	// runtimeServer* record WHICH tmux server the session's pane belonged to
 	// at the last launch boundary — socket path, server process identity and
 	// tmux session id (#7469). Unlike the pane-root pair they describe the

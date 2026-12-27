@@ -101,3 +101,22 @@ func (m *Manager) selfResumeCheck(repoID string, inst *session.Instance, now tim
 	}
 	return verdict
 }
+
+// codexWallBehindLaterTurn reports whether a codex row's own screen, read now,
+// shows its wall behind a later submitted prompt (task.LimitSighting.
+// Superseded, #8887): codex accepted a turn after the banner, so the wall is
+// over. A row parked on such a screen — by an older af that read the banner
+// as current — must settle without the resume prompt, or a swap to another
+// account, reaching a session that has finished. Only that positive evidence
+// counts: another agent, a dead process, an unreadable screen or a standing
+// banner answer false and the resume runs as before.
+func (m *Manager) codexWallBehindLaterTurn(inst *session.Instance, now time.Time) bool {
+	if inst.ResolvedAgent() != tmux.ProgramCodex {
+		return false
+	}
+	screen, err := limitResumeScreen(inst)
+	if err != nil || !limitResumeAgentAlive(inst) {
+		return false
+	}
+	return m.limitDetector.Load().Sight(screen, tmux.ProgramCodex, now).Superseded
+}
