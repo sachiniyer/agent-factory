@@ -5,7 +5,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 
 import { AppShell, foldButton, rowControlStops, sessionRow } from "./ui.js";
-import { canMove, reparentBody } from "./reparent_modal.js";
+import { canMove, reparentSession } from "./reparent_modal.js";
 import type { TreeRow } from "./session_tree.js";
 import { Liveness, type SessionData } from "./types.js";
 
@@ -133,10 +133,24 @@ test("an archived session's menu has no Move under…", () => {
   assert.equal(buttons.find((b) => b.textContent === "Move under…"), undefined);
 });
 
-test("the move sends exactly one of parent_id or top", () => {
-  const who = { id: "w", title: "worker" };
-  assert.deepEqual(reparentBody(who, "lead-id"), { id: "w", title: "worker", repo_id: "", parent_id: "lead-id" });
-  assert.deepEqual(reparentBody(who, ""), { id: "w", title: "worker", repo_id: "", top: true });
+test("the move sends exactly one of parent_id or top, and returns the moved row", async () => {
+  const sent: unknown[] = [];
+  const prior = globalThis.fetch;
+  globalThis.fetch = (async (_url: string, init: { body: string }) => {
+    sent.push(JSON.parse(init.body));
+    return new Response(JSON.stringify({ data: { instance: { id: "w", title: "worker" } } }), { status: 200 });
+  }) as unknown as typeof fetch;
+  try {
+    const who = { id: "w", title: "worker" };
+    assert.equal((await reparentSession(who, "lead-id", "")).id, "w");
+    await reparentSession(who, "", "");
+  } finally {
+    globalThis.fetch = prior;
+  }
+  assert.deepEqual(sent, [
+    { id: "w", title: "worker", repo_id: "", parent_id: "lead-id" },
+    { id: "w", title: "worker", repo_id: "", top: true },
+  ]);
 });
 
 test("Move can always be pressed, the shown place included, except while a move is in flight", () => {

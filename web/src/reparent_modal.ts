@@ -16,15 +16,14 @@ import type { SessionData } from "./types.js";
 /** The value the select gives the top layer: no session id is empty. */
 export const TOP_LAYER = "";
 
-/** The ReparentSession body: exactly one of parent_id or top (#8899 contract). */
-export function reparentBody(session: { id: string; title: string }, parentId: string): Record<string, unknown> {
-  const target = parentId === TOP_LAYER ? { top: true } : { parent_id: parentId };
-  return { id: session.id, title: session.title, repo_id: "", ...target };
-}
-
-/** Moves `session` under `parentId`, or to the top layer for TOP_LAYER. */
+/** Moves `session` under `parentId`, or to the top layer for TOP_LAYER. The
+ *  body names exactly one of parent_id or top (#8899 contract); two literal
+ *  bodies, so the parity audit can read both (parity/derive_test.go). */
 export async function reparentSession(session: { id: string; title: string }, parentId: string, token: string): Promise<SessionData> {
-  const res = await af<{ instance: SessionData }>("ReparentSession", reparentBody(session, parentId), token);
+  const { id, title } = session;
+  const res = parentId === TOP_LAYER
+    ? await af<{ instance: SessionData }>("ReparentSession", { id, title, repo_id: "", top: true }, token)
+    : await af<{ instance: SessionData }>("ReparentSession", { id, title, repo_id: "", parent_id: parentId }, token);
   return res.instance;
 }
 
