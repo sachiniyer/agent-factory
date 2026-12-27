@@ -81,7 +81,9 @@ import {
 import type { AccountsState } from "./accounts.js";
 import type { HostAddDraft, HostsState } from "./hosts.js";
 import type { QuotaState } from "./quota.js";
-import { type ConfigScope, ConfigPane, type ConfigStatus, type ExplainOutcome } from "./config.js";
+import type { ConfigScope, ConfigStatus, ExplainOutcome } from "./config.js";
+import { ConfigSlot } from "./config_slot.js";
+import type { NotifyHandle } from "./notifications.js";
 import { docsShortcuts } from "./docs_shortcut.js";
 import { isRenameableTab, tabDisplayLabel, tabIcon, tabLabel } from "./tablabel.js";
 import { insertionIndexAt, reorderTargetIndex } from "./tabreorder.js";
@@ -1159,7 +1161,8 @@ export class AppShell {
   private readonly keysButton: ReturnType<typeof keysOpenButton>;
   private readonly sessionsBody: HTMLElement;
   private readonly tasksPane: TasksPane;
-  private readonly configPane: ConfigPane;
+  /** The Configuration view, a lazy chunk loaded on first show (#8901). */
+  private readonly configPane: ConfigSlot;
   private lastView: View | null = null;
   private lastTasks: TaskData[] | null = null;
   private lastTasksError: string | undefined;
@@ -1333,8 +1336,9 @@ export class AppShell {
      *  rebuilt on every logout/login. Optional so a caller that does not care about
      *  install (a harness) can leave it out. */
     private readonly installEl?: HTMLElement,
-    /** The notifications control (#8796), owned by index.ts for the same reason. */
-    private readonly notifyEl?: HTMLElement,
+    /** The notifications control (#8796), owned by index.ts for the same
+     *  reason; its row is in the Configuration view (#8901). */
+    private readonly notifications?: NotifyHandle,
   ) {
     // The view switcher: one tab per top-level view, left-to-right in the [ / ] cycle
     // order (nav.ts VIEWS), the active one highlighted in update(). A click routes
@@ -1431,7 +1435,6 @@ export class AppShell {
     // syncPhone reparents the session controls.
     this.appControls = appbarControls([
       ...(this.installEl ? [this.installEl] : []),
-      ...(this.notifyEl ? [this.notifyEl] : []),
       this.keysButton.el,
     ], this.phone, () => {}, () => {
       // The phone disclosure owns the carried session actions. A user dismissal
@@ -1555,7 +1558,7 @@ export class AppShell {
       trigger: (task: TaskData) => this.actions.triggerTask(task),
       remove: (task: TaskData) => this.actions.removeTask(task),
     });
-    this.configPane = new ConfigPane({
+    this.configPane = new ConfigSlot({
       save: (key: string, value: string) => this.actions.setConfigValue(key, value),
       openAssistant: () => this.actions.openConfigAssistant(),
       explain: (key: string) => this.actions.explainConfig(key),
@@ -1570,6 +1573,7 @@ export class AppShell {
       },
       setTheme: (choice: ThemeChoice) => this.actions.setTheme(choice),
       disconnect: () => this.actions.disconnect(),
+      notifications: this.notifications,
     });
     const viewport = h("div", { class: "af-viewport" }, this.sessionsBody, this.tasksPane.el, this.configPane.el);
 
@@ -1733,7 +1737,7 @@ export class AppShell {
       this.lastView = state.view;
       this.sessionsBody.hidden = state.view !== "sessions";
       this.tasksPane.el.hidden = state.view !== "tasks";
-      this.configPane.el.hidden = state.view !== "config";
+      this.configPane.setHidden(state.view !== "config");
       for (const [v, tab] of this.viewTabs) {
         tab.classList.toggle("af-viewtab-active", v === state.view);
         tab.setAttribute("aria-selected", v === state.view ? "true" : "false");
