@@ -113,6 +113,12 @@ func (m *home) updateInstanceFromSnapshot(inst *session.Instance, d session.Inst
 	if inst.ReconcileAttention(d.Attention) {
 		changed = true
 	}
+	// Where the row sits in the session tree (#8899): the daemon's read-time
+	// shown_under, which moves on a reparent, an archive or a restore of an
+	// ancestor, and a kill above it while the row itself stays as it was.
+	if inst.ReconcileShownUnder(d.ShownUnder) {
+		changed = true
+	}
 	// A kill tombstone is durable while an operation marker is process-local.
 	// Adopt it monotonically and clear any old marker under one session lock, so
 	// a same-session row cannot briefly project a killed handoff as Loading. An

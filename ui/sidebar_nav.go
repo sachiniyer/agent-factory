@@ -297,12 +297,17 @@ func (s *Sidebar) rebuildVisibleItems() {
 		}
 		switch sec.Kind {
 		case SectionInstances:
-			rows := tree.Flatten(len(live),
-				func(i int) bool { return s.instanceExpanded(instances[live[i]]) },
-				func(i int) int { return len(tree.TabLabels(instances[live[i]])) })
+			// The session tree (#8899) orders and nests the live rows; the
+			// tab children then hang off each drawn session row as before.
+			drawn := s.sessionTreeRows(instances, live)
+			rows := tree.Flatten(len(drawn),
+				func(i int) bool { return s.instanceExpanded(instances[live[drawn[i].Index]]) },
+				func(i int) int { return len(tree.TabLabels(instances[live[drawn[i].Index]])) })
 			for _, r := range rows {
-				idx := live[r.InstanceIndex]
-				item := SidebarItem{Kind: SectionInstances, ItemIndex: idx}
+				d := drawn[r.InstanceIndex]
+				idx := live[d.Index]
+				item := SidebarItem{Kind: SectionInstances, ItemIndex: idx,
+					Tree: tree.TreeMark{Depth: d.Depth, Below: d.Below, Open: d.Open, BelowNeedsYou: d.BelowNeedsYou}}
 				if r.IsTab() {
 					item.IsTab = true
 					item.TabIndex = r.TabIndex
@@ -782,6 +787,9 @@ func (s *Sidebar) SetSelectedInstance(idx int) {
 	// handler itself fires instead of evaporating and drifting the cursor onto a
 	// neighboring live row.
 	s.railPin = instances[idx]
+	// A target folded away in the session tree (#8899) opens the rows above
+	// it, for the same reason: the store still selects the old row here.
+	s.openTreeAncestors(instances[idx])
 	// Expand whichever section holds the target so its row is part of visibleItems;
 	// otherwise the search below would silently no-op (#1210: ShownArchived match).
 	if instances[idx].ShownArchived() {

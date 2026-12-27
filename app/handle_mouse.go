@@ -747,6 +747,15 @@ func (m *home) handleModalClick(id string) (tea.Model, tea.Cmd) {
 			m.selectionOverlay.SetSelectedIndex(idx)
 			return m.handleStateSelectProposal(tea.KeyMsg{Type: tea.KeyEnter})
 		}
+	// "Move under…" (#8899) submits the row a click lands on, as above.
+	case stateMoveUnder:
+		if m.selectionOverlay == nil {
+			return m, nil
+		}
+		if idx, ok := zones.OverlaySelectIdx(id); ok {
+			m.selectionOverlay.SetSelectedIndex(idx)
+			return m.handleStateMoveUnder(tea.KeyMsg{Type: tea.KeyEnter})
+		}
 	case stateFilterRail:
 		if m.selectionOverlay == nil {
 			return m, nil

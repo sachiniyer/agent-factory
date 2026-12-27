@@ -145,6 +145,10 @@ type provenance struct {
 	creatorPushEligible bool
 	parentID            string
 	reportTo            string
+	// shownUnder mirrors the daemon's read-time shown_under on a client's
+	// copy of the row (the TUI's session tree, #8899). Never stored: a
+	// daemon-side row leaves it empty.
+	shownUnder string
 }
 
 // CreatedBySandbox is the id of the session whose sandbox callback credential

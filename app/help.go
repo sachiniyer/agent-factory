@@ -409,8 +409,10 @@ func (h helpTypeGeneral) toContentWidth(contentWidth int) string {
 			{helpKey(keys.KeyHidePane), "Hide pane · tab keeps running"},
 			{helpKey(keys.KeyPanePrev) + "/" + helpKey(keys.KeyPaneNext), "Focus another pane"},
 			{navKeys, "Select a session or tab"},
-			{helpKey(keys.KeyLeft), "Collapse tabs"},
-			{helpKey(keys.KeyRight), "Expand tabs"},
+			// One row for the pair, so the session tree's keys (#8899) fit the
+			// 80x24 page budget beside it.
+			{helpKey(keys.KeyLeft) + "/" + helpKey(keys.KeyRight), "Collapse or expand tabs"},
+			{helpKey(keys.KeyFold) + "/" + helpKey(keys.KeyMoveUnder), "Fold tree · move under…"},
 			{helpKey(keys.KeyPrevSection) + "/" + helpKey(keys.KeyNextSection), "Jump to previous or next section"},
 		}},
 		{title: "Configuration:", rows: []helpRow{

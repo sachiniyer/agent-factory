@@ -42,6 +42,17 @@ produced.
 - **Agent tab.** A snapshot of the selected agent's terminal, updated as it
   works — so you can follow progress across several agents without attaching to
   any of them. Toggle it with `s` (open) and `x` (hide).
+- **Session tree.** A session an agent created sits under the session that
+  created it, indented one step per level; the top layer holds everything
+  else, in the usual order. A parent starts folded, and a folded parent shows
+  how many sessions are below it (`+3`), with the static `!` mark when one of
+  them needs you. **`z`** folds or unfolds the selected session. The selected
+  session is always drawn: selecting one inside a fold (a search pick, for
+  example) unfolds the rows above it. While the state filter hides a state,
+  every row is unfolded. Fold state lasts for this run of the TUI. A list with
+  no parent sessions looks exactly as it did before the tree. The tree follows
+  the daemon's `shown_under`, so it matches the web and
+  [`af sessions list`](http-api.md#session-tree).
 - **Tab rows.** An expanded session lists its tabs under it. The tab a pane
   shows ends in ` · open`, and a terminal tab that has exited ends in ` · dead`.
   On a narrow sidebar these shorten to ` *` and ` ○` so the tab's name still
@@ -167,6 +178,12 @@ For a named long-running command or a web preview with a URL/port, use
 ![The TUI tasks view listing scheduled and watch automations](assets/tui/tasks-dark.png)
 </figure>
 
+- **`M`** opens **Move under…** for the selected live session: **Top layer**
+  or another live session of its project, minus the session itself and the
+  sessions below it. The session moves with everything below it. If the
+  daemon refuses (a move under one of its own descendants, or a session that is
+  gone), its message is shown as it is. The same move is
+  `af sessions reparent <title> --to <parent>` or `--top`.
 - **`c`** retries a session that's parked on a [usage limit](usage-limits.md).
 - **`!`** dismisses the selected session's request for your attention — the
   same `!` the row's status slot paints while the request stands. It clears

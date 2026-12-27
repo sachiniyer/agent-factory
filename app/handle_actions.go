@@ -9,6 +9,7 @@ import (
 	"github.com/sachiniyer/agent-factory/keys"
 	"github.com/sachiniyer/agent-factory/log"
 	"github.com/sachiniyer/agent-factory/session"
+	"github.com/sachiniyer/agent-factory/ui/layout"
 
 	tea "github.com/charmbracelet/bubbletea"
 )
@@ -43,6 +44,22 @@ func (m *home) handleDefaultKeyPress(msg tea.KeyMsg, name keys.KeyName) (tea.Mod
 		m.sidebar.ExpandSection()
 		m.focusTreeForNav()
 		return m, m.selectionChanged()
+	// The session tree (#8899): z folds or unfolds the selected session's
+	// tree row; M moves it under another session.
+	case keys.KeyFold:
+		// The fold belongs to the session list. On a focused pane the letter
+		// stays what an unbound letter is there — the switch into that pane,
+		// typing itself (#1576) — so a z typed at a pane still reaches it.
+		if p := m.focusedOpenPane(); p != nil && isSwitchTypingKey(msg) {
+			return m.enterPane(p, &msg)
+		}
+		if m.ring.Active() != layout.RegionTree {
+			return m, nil
+		}
+		m.sidebar.ToggleTreeFold()
+		return m, m.selectionChanged()
+	case keys.KeyMoveUnder:
+		return m.handleMoveUnder()
 	// `]` / `[` jump between the focusable SECTIONS — the instances tree and the
 	// automations / projects rails — skipping workspace panes (#1706). Since
 	// automations/projects moved out of the sidebar into their own rail regions,

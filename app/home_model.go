@@ -570,6 +570,11 @@ type home struct {
 	// proposalPicks the action behind each of its rows (#8449 TP-8).
 	proposalTarget sessionActionTarget
 	proposalPicks  []ui.ProposalPick
+	// moveUnderTarget is the session "Move under…" was opened for, and
+	// moveUnderChoices the session behind each picker row after "Top layer"
+	// (#8899).
+	moveUnderTarget  sessionActionTarget
+	moveUnderChoices []*session.Instance
 	// docsView is the read-only Docs tab view (#8449 TP-9); docsTarget is the
 	// session whose Docs tab opened it, and docsGen fences replies to the view
 	// that asked for them.

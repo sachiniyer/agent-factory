@@ -21,3 +21,24 @@ func (i *Instance) SetParentID(id string) (previous string) {
 	i.parentID = id
 	return previous
 }
+
+// ShownUnder is the stable id of the row this session is drawn under in a
+// client's session tree, "" at the top layer: the daemon's read-time
+// shown_under, mirrored by FromInstanceData and ReconcileShownUnder.
+func (i *Instance) ShownUnder() string {
+	i.mu.RLock()
+	defer i.mu.RUnlock()
+	return i.shownUnder
+}
+
+// ReconcileShownUnder mirrors a snapshot's shown_under onto the row and
+// reports whether it changed.
+func (i *Instance) ReconcileShownUnder(id string) bool {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	if i.shownUnder == id {
+		return false
+	}
+	i.shownUnder = id
+	return true
+}
