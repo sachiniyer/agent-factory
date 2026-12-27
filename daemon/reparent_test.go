@@ -446,3 +446,44 @@ func TestSandboxReparentForeignTargetReadsAsUnknown(t *testing.T) {
 	require.Equal(t, http.StatusOK, code, body)
 	assert.Equal(t, f.peer.ID, f.me.TreeNode().ParentID)
 }
+
+// A move that waited for its op lock while a backend move swapped the
+// session's instance acts on the tracked one, never the detached pointer it
+// resolved first; a session replaced by another id is refused (#8909 Codex,
+// the shape of #8910).
+func TestReparentAfterABackendMoveWritesTheTrackedRow(t *testing.T) {
+	m, repoID, repoPath := newStatusTestManager(t)
+	lead, _ := registerArchivable(t, m, repoID, repoPath, "tree-lead")
+	old, _ := registerArchivable(t, m, repoID, repoPath, "tree-mover")
+	seedTreeRows(t, repoID, lead, old)
+	twin, err := session.NewInstance(session.InstanceOptions{ID: old.ID, Title: "tree-mover", Path: repoPath, Program: "codex"})
+	require.NoError(t, err)
+	twin.SetBackend(session.NewFakeBackend())
+	twin.SetStartedForTest(true)
+	twin.SetStatusForTest(session.Ready)
+	key := daemonInstanceKey(repoID, "tree-mover")
+	swap := func(next *session.Instance) {
+		testHookReparentAfterResolve = func() {
+			m.mu.Lock()
+			m.instances[key] = next
+			m.mu.Unlock()
+		}
+	}
+	t.Cleanup(func() { testHookReparentAfterResolve = nil })
+
+	swap(twin)
+	out, err := m.ReparentSession(ReparentSessionRequest{Title: "tree-mover", RepoID: repoID, ParentID: lead.ID}, false)
+	require.NoError(t, err)
+	assert.Equal(t, lead.ID, out.ParentID)
+	assert.Equal(t, lead.ID, twin.TreeNode().ParentID, "the tracked session moved")
+	assert.Empty(t, old.TreeNode().ParentID, "the detached instance is untouched")
+	assert.Equal(t, "codex", storedRow(t, repoID, old.ID).Program, "the stored row is the tracked session's")
+
+	other, err := session.NewInstance(session.InstanceOptions{Title: "tree-mover", Path: repoPath, Program: "aider"})
+	require.NoError(t, err)
+	swap(other)
+	_, err = m.ReparentSession(ReparentSessionRequest{Title: "tree-mover", RepoID: repoID, Top: true}, false)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "replaced by another session")
+	assert.Equal(t, lead.ID, storedParentID(t, repoID, old.ID), "a refused move writes nothing")
+}

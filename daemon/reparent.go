@@ -148,6 +148,23 @@ func (m *Manager) ReparentSession(req ReparentSessionRequest, sandbox bool) (ses
 	repoStartLock.Lock()
 	defer repoStartLock.Unlock()
 
+	// The instance resolved above may have been replaced while this move
+	// waited for the op lock: a backend move holds it and swaps in a new
+	// *Instance with the same title and id (hookMoveSteps.swap). Act on the
+	// tracked one, the shape of #8910's trackedUnderOpLock: the same session
+	// (id, or pointer for a legacy row) is the current pointer, a session
+	// that is gone or now another id is refused.
+	m.mu.Lock()
+	cur := m.instances[daemonInstanceKey(repoID, title)]
+	m.mu.Unlock()
+	switch {
+	case cur == nil:
+		return session.InstanceData{}, fmt.Errorf("session %q is no longer tracked: it was killed or moved while this request waited for it", title)
+	case cur != inst && (inst.ID == "" || cur.ID != inst.ID):
+		return session.InstanceData{}, fmt.Errorf("session %q was replaced by another session while this request waited for it; retry against the current one", title)
+	}
+	inst = cur
+
 	// Whether the target is a create still registering, judged under m.mu
 	// before the row lock (the documented order puts m.mu first): such a
 	// parent has no stored row yet, and its failure is announced by its own
@@ -160,35 +177,37 @@ func (m *Manager) ReparentSession(req ReparentSessionRequest, sandbox bool) (ses
 	// since the check above has lost its stored row by the time the move
 	// gets the lock, and is refused, while one killed after the move moves
 	// the session up with its other children. The link is set inside the
-	// lock and rolled back inside it, so no other row writer can persist a
-	// link this move then retracts.
-	previous := inst.TreeNode().ParentID
-	if previous != parentID {
-		rowLock := m.rowWriteLockForRepo(repoID)
-		rowLock.Lock()
-		if parentID != "" && !parentPending && !storedRowExists(repoID, parentID) {
-			rowLock.Unlock()
-			return session.InstanceData{}, reparentRefusal(http.StatusNotFound, fmt.Sprintf(
-				"%s: the new parent of %q was removed while the move was in progress; pick another parent or --top", ReparentMissLead, title))
-		}
-		inst.SetParentID(parentID)
+	// lock and rolled back inside it to the link SetParentID replaced — read
+	// there, not before the lock, so a kill's re-point that landed while
+	// this move waited is what a failed save restores — and no other row
+	// writer can persist a link this move then retracts.
+	rowLock := m.rowWriteLockForRepo(repoID)
+	rowLock.Lock()
+	if parentID != "" && !parentPending && !storedRowExists(repoID, parentID) {
+		rowLock.Unlock()
+		return session.InstanceData{}, reparentRefusal(http.StatusNotFound, fmt.Sprintf(
+			"%s: the new parent of %q was removed while the move was in progress; pick another parent or --top", ReparentMissLead, title))
+	}
+	previous := inst.SetParentID(parentID)
+	moved := previous != parentID
+	if moved {
 		err = persistInstanceData(repoID, inst.ToInstanceData())
 		if err != nil {
 			inst.SetParentID(previous)
 		}
-		rowLock.Unlock()
-		if err != nil {
-			// An event published while the link was set may have shown the
-			// move; announce the row where it still sits.
-			m.publishTreeUpdate(repoID, inst)
-			return session.InstanceData{}, fmt.Errorf("save the new parent of session %q: %w", title, err)
-		}
+	}
+	rowLock.Unlock()
+	if err != nil {
+		// An event published while the link was set may have shown the
+		// move; announce the row where it still sits.
+		m.publishTreeUpdate(repoID, inst)
+		return session.InstanceData{}, fmt.Errorf("save the new parent of session %q: %w", title, err)
 	}
 	// The fresh fill also refreshes the row cache the publishes below
 	// resolve against.
 	out := inst.ToInstanceData().ForClients()
 	m.fillTreeProjectionFresh(&out)
-	if previous != parentID {
+	if moved {
 		m.publishTreeUpdate(repoID, inst)
 		// Rows under an archived moved session show under whatever it sits
 		// below, so they move too.
