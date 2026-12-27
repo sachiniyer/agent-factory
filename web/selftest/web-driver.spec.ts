@@ -8766,16 +8766,34 @@ test("#8901 the first tap asks for notifications once and still opens its view",
   const ctx = await browser.newContext();
   try {
     const p = await ctx.newPage();
+    // Headless Chromium answers "denied" before any question, which af records
+    // as off at once. Stub a browser whose question is still open: permission
+    // "default", and a question that is dismissed, counted per call.
+    await p.addInitScript(() => {
+      const w = window as unknown as { __afAsks: number };
+      w.__afAsks = 0;
+      Object.defineProperty(Notification, "permission", { get: () => "default", configurable: true });
+      Notification.requestPermission = () => { w.__afAsks++; return Promise.resolve("default"); };
+    });
+    const asks = () => p.evaluate(() => (window as unknown as { __afAsks: number }).__afAsks);
     await openTokenless(p);
-    expect(await p.evaluate(() => localStorage.getItem("af.notifications")), "nothing asked before a tap").toBeNull();
+    expect(await asks(), "nothing asked before a tap").toBe(0);
+    expect(await p.evaluate(() => localStorage.getItem("af.notifications"))).toBeNull();
+
     await p.locator('.af-viewtab[data-view="config"]').click();
     await expect(p.locator(".af-theme-select"), "the tap opened Configuration").toBeVisible();
+    await expect.poll(asks, { message: "asked from the first tap" }).toBe(1);
+    await expect.poll(() => p.evaluate(() => localStorage.getItem("af.notifications")), { message: "the dismissal is recorded" }).toBe("off");
     const row = p.locator(".af-notify-row");
     await expect(row).toContainText("Notifications on this device");
-    await expect.poll(() => p.evaluate(() => localStorage.getItem("af.notifications")), { message: "the answer is recorded" }).not.toBeNull();
+    await expect(row.locator(".af-notify__status")).toHaveText("Off");
     await expect(row.locator(".af-config-error")).toHaveCount(0);
     await expect(p.locator(".af-modal-card")).toHaveCount(0);
     await expect(p.locator(".af-appbar .af-notify, .af-appbar-tools .af-notify")).toHaveCount(0);
+
+    await p.locator('.af-viewtab[data-view="sessions"]').click();
+    await p.locator('.af-viewtab[data-view="config"]').click();
+    expect(await asks(), "never asked twice").toBe(1);
   } finally {
     await ctx.close();
   }
