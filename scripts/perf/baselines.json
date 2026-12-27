@@ -198,6 +198,26 @@
         "stddev": 0,
         "margin": 114.25
     },
+    "configview_raw_bytes": {
+        "baseline": 38324,
+        "samples": [
+            38324,
+            38324,
+            38324
+        ],
+        "stddev": 0,
+        "margin": 1916.2
+    },
+    "configview_gzip_bytes": {
+        "baseline": 11723,
+        "samples": [
+            11723,
+            11723,
+            11723
+        ],
+        "stddev": 0,
+        "margin": 586.15
+    },
     "sessiondialogs_raw_bytes": {
         "baseline": 18427,
         "samples": [

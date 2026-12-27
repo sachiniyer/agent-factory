@@ -77,6 +77,14 @@ test("the mail list chunk is measured apart from the Docs lazy bundle and the sh
   assert.ok(sum.maillist_gzip_bytes > 0);
 });
 
+test("the Configuration view chunk is measured apart from the Docs lazy bundle and the shell (#8901)", () => {
+  const sum = bundleBytes([["af-web.js", Buffer.from("a")], ["lazy/docs-editor.js", Buffer.from("aa")], ["lazy/config-view.js", Buffer.from("bbbb")]]);
+  assert.equal(sum.raw_bytes, 1);
+  assert.equal(sum.lazy_raw_bytes, 2);
+  assert.equal(sum.configview_raw_bytes, 4);
+  assert.ok(sum.configview_gzip_bytes > 0);
+});
+
 test("the session dialogs chunk is measured apart from the Docs lazy bundle and the shell (#8899)", () => {
   const sum = bundleBytes([["af-web.js", Buffer.from("a")], ["lazy/docs-editor.js", Buffer.from("aa")], ["lazy/session-dialogs.js", Buffer.from("bbbb")]]);
   assert.equal(sum.raw_bytes, 1);
