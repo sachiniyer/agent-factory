@@ -168,54 +168,63 @@ func TestArchiveRegroupsChildrenUnderNearestLiveAncestor(t *testing.T) {
 	assert.Equal(t, p.ID, storedParentID(t, repoID, c.ID))
 }
 
-// After a restart, an archived parent whose record refresh cannot restore —
-// known only on disk — is still walked through: its child shows under the
-// parent's nearest live ancestor, in the snapshot and on an event, and its
-// `parent` still names it (#8899 review).
-func TestShownUnderWalksThroughUnrestorableArchivedParentAfterRestart(t *testing.T) {
-	m, repoID, repoPath := newStatusTestManager(t)
-	prev := fromInstanceDataForRefresh
-	fromInstanceDataForRefresh = func(d session.InstanceData, _ *session.RestoreContext) (*session.Instance, error) {
-		if d.Title == "tree-p" {
-			return nil, fmt.Errorf("simulated materialize failure: archived worktree gone")
-		}
-		return session.NewInstance(session.InstanceOptions{ID: d.ID, Title: d.Title, Path: repoPath, Program: "claude", ParentID: d.ParentID})
+// After a restart, a parent whose record refresh cannot restore — known only
+// on disk, and so absent from the snapshot — is walked through whether it is
+// archived or live: its child shows under the parent's nearest shown
+// ancestor, in the snapshot and on an event, and its `parent` still names it
+// (#8899 review, #8905 Codex).
+func TestShownUnderWalksThroughUnrestorableParentAfterRestart(t *testing.T) {
+	for _, parentArchived := range []bool{true, false} {
+		t.Run(fmt.Sprintf("parentArchived=%v", parentArchived), func(t *testing.T) {
+			m, repoID, repoPath := newStatusTestManager(t)
+			prev := fromInstanceDataForRefresh
+			fromInstanceDataForRefresh = func(d session.InstanceData, _ *session.RestoreContext) (*session.Instance, error) {
+				if d.Title == "tree-p" {
+					return nil, fmt.Errorf("simulated materialize failure: worktree gone")
+				}
+				return session.NewInstance(session.InstanceOptions{ID: d.ID, Title: d.Title, Path: repoPath, Program: "claude", ParentID: d.ParentID})
+			}
+			t.Cleanup(func() { fromInstanceDataForRefresh = prev })
+			_ = captureWarnings(t)
+
+			gpID, pID, cID := session.NewInstanceID(), session.NewInstanceID(), session.NewInstanceID()
+			parent := session.InstanceData{ID: pID, Title: "tree-p", Path: repoPath, ParentID: gpID, Status: session.Running}
+			if parentArchived {
+				parent.Status, parent.Liveness = session.Archived, session.LiveArchived
+			}
+			raw, err := json.Marshal([]session.InstanceData{
+				{ID: gpID, Title: "tree-gp", Path: repoPath, Status: session.Running},
+				parent,
+				{ID: cID, Title: "tree-c", Path: repoPath, ParentID: pID, Status: session.Running},
+			})
+			require.NoError(t, err)
+			require.NoError(t, config.SaveRepoInstances(repoID, raw))
+			require.NoError(t, m.RestoreInstances())
+
+			m.mu.Lock()
+			_, parentTracked := m.instances[daemonInstanceKey(repoID, "tree-p")]
+			child := m.instances[daemonInstanceKey(repoID, "tree-c")]
+			m.mu.Unlock()
+			require.False(t, parentTracked, "the parent stays on disk only")
+			require.NotNil(t, child)
+
+			rows, _ := m.SnapshotWithSkipped(repoID)
+			found := false
+			for _, r := range rows {
+				require.NotEqual(t, pID, r.ID, "the unloaded parent is not in the snapshot")
+				if r.ID == cID {
+					found = true
+					assert.Equal(t, gpID, r.ShownUnder, "shown_under names a row the snapshot has")
+					assert.Equal(t, "tree-p", r.Parent)
+				}
+			}
+			require.True(t, found)
+
+			ev := child.ToInstanceData()
+			m.fillTreeProjection(&ev)
+			assert.Equal(t, gpID, ev.ShownUnder, "an event about the child agrees with the snapshot")
+		})
 	}
-	t.Cleanup(func() { fromInstanceDataForRefresh = prev })
-	_ = captureWarnings(t)
-
-	gpID, pID, cID := session.NewInstanceID(), session.NewInstanceID(), session.NewInstanceID()
-	raw, err := json.Marshal([]session.InstanceData{
-		{ID: gpID, Title: "tree-gp", Path: repoPath, Status: session.Running},
-		{ID: pID, Title: "tree-p", Path: repoPath, ParentID: gpID, Status: session.Archived, Liveness: session.LiveArchived},
-		{ID: cID, Title: "tree-c", Path: repoPath, ParentID: pID, Status: session.Running},
-	})
-	require.NoError(t, err)
-	require.NoError(t, config.SaveRepoInstances(repoID, raw))
-	require.NoError(t, m.RestoreInstances())
-
-	var child *session.Instance
-	m.mu.Lock()
-	_, parentTracked := m.instances[daemonInstanceKey(repoID, "tree-p")]
-	child = m.instances[daemonInstanceKey(repoID, "tree-c")]
-	m.mu.Unlock()
-	require.False(t, parentTracked, "the parent stays on disk only")
-	require.NotNil(t, child)
-
-	rows, _ := m.SnapshotWithSkipped(repoID)
-	found := false
-	for _, r := range rows {
-		if r.ID == cID {
-			found = true
-			assert.Equal(t, gpID, r.ShownUnder, "the walk goes through the disk-only archived parent")
-			assert.Equal(t, "tree-p", r.Parent)
-		}
-	}
-	require.True(t, found)
-
-	ev := child.ToInstanceData()
-	m.fillTreeProjection(&ev)
-	assert.Equal(t, gpID, ev.ShownUnder, "an event about the child agrees with the snapshot")
 }
 
 // A cycle walk that stops at its bound proves nothing, so the move is

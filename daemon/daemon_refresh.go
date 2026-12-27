@@ -34,9 +34,9 @@ import (
 // zero-rows file, nor a partial loss is a repair (#4783, #4812, #4876).
 //
 // The sixth return is the tree node of every row this call read but could
-// not materialize (#8899): an archived parent whose restore fails is still a
-// parent, and its children's shown_under must walk through it after a
-// restart. The rows are already in hand here, so this costs no extra read.
+// not materialize (#8899), marked archived so shown_under walks through it:
+// such a row is never in the snapshot, archived or live, but it is still a
+// parent, and `parent` still names it. The rows are already in hand here, so this costs no extra read.
 func refreshDaemonInstances(existing map[string]*session.Instance) (map[string]*session.Instance, map[string]int, []SkippedRepo, map[string]bool, session.TreeIndex, error) {
 	// Opened before the load, so a refresh whose load aborts still counts as a
 	// pass. An instances.json that cannot be read fails the whole load, and the
@@ -214,7 +214,10 @@ func refreshDaemonInstances(existing map[string]*session.Instance) (map[string]*
 			if err != nil {
 				failedRows++
 				if item.ID != "" {
-					unloaded[item.ID] = session.TreeNode{Title: item.Title, ParentID: item.ParentID, Archived: session.IsArchivedData(item)}
+					// Archived for the walk whatever the row's own state: an
+					// unloaded row is never in the snapshot, so shown_under
+					// must pass through it rather than name it (#8905).
+					unloaded[item.ID] = session.TreeNode{Title: item.Title, ParentID: item.ParentID, Archived: true}
 				}
 				// A row deferred on its project config (#7077 review) logged its
 				// deferral and logs each re-read; skipping it is not news, and
