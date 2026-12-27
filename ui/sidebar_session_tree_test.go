@@ -3,6 +3,7 @@ package ui
 import (
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -169,4 +170,77 @@ func treeLineWith(out, title string) string {
 func leadingSpaces(line string) int {
 	plain := stripANSI(line)
 	return len(plain) - len(strings.TrimLeft(plain, " │"))
+}
+
+// A folded parent's needs-you mark follows its child's attention with the
+// cursor resting on the Sessions header, where no snapshot re-pin bumps the
+// selection: setting it lights the mark, clearing it puts it out (#8909
+// review P2).
+func TestSessionTreeFoldedMarkFollowsAttentionWithCursorOnHeader(t *testing.T) {
+	s, by := newSessionTreeSidebar(t, demoTree)
+	s.SetSize(40, 24)
+	by["helper"].SetStatusForTest(session.Ready)
+	s.syncFromStore()
+	s.selectedIdx = 0
+	require.True(t, s.rawSelection().IsHeader, "the cursor rests on the Sessions header")
+	require.False(t, leadMark(s).BelowNeedsYou)
+
+	_, err := by["helper"].SetAttention("pick one", time.Unix(1_000, 0))
+	require.NoError(t, err)
+	require.True(t, tree.AttentionShown(by["helper"]))
+	assert.True(t, leadMark(s).BelowNeedsYou, "the mark appears without a selection change")
+
+	_, cleared := by["helper"].ClearAttention(time.Time{})
+	require.True(t, cleared)
+	assert.False(t, leadMark(s).BelowNeedsYou, "and goes out again")
+	assert.True(t, s.rawSelection().IsHeader, "the cursor stayed on the header")
+}
+
+// leadMark is the drawn tree mark of the lead row, after the same lazy sync
+// every read performs.
+func leadMark(s *Sidebar) tree.TreeMark {
+	s.syncFromStore()
+	for _, item := range s.visibleItems {
+		if item.Kind == SectionInstances && !item.IsHeader && !item.IsTab && s.proj.GetInstances()[item.ItemIndex].Title == "lead" {
+			return item.Tree
+		}
+	}
+	return tree.TreeMark{}
+}
+
+// A tab row follows its session's indent (#8909 review nit).
+func TestSessionTreeTabRowsFollowTheIndent(t *testing.T) {
+	s, by := newSessionTreeSidebar(t, demoTree)
+	s.SetSize(40, 24)
+	addAgentShellTabs(by["worker-a"])
+	s.SetSelectedInstance(indexOf(s, by["worker-a"]))
+	out := s.String()
+	session, tab := treeLineWith(out, "worker-a"), treeLineWith(out, "1 Agent")
+	require.NotEmpty(t, tab, out)
+	assert.Greater(t, leadingSpaces(tab), leadingSpaces(session), "the tab row sits under its session:\n%s", out)
+}
+
+// j/k walk the drawn tree, not the list order (#8909 Codex): from a folded
+// parent the next stop is the next drawn session, never its hidden child,
+// and an unfolded tree is walked as drawn.
+func TestSessionTreeNavigationFollowsTheDrawnOrder(t *testing.T) {
+	s, by := newSessionTreeSidebar(t, [][2]string{{"parent", ""}, {"child", "parent"}, {"other", ""}, {"late", "parent"}})
+	s.SetSize(40, 24)
+	s.SetSelectedInstance(indexOf(s, by["parent"]))
+	for s.GetSelectedInstance() == by["parent"] {
+		s.Down()
+	}
+	assert.Same(t, by["other"], s.GetSelectedInstance(), "the folded child is skipped")
+	assert.Equal(t, []string{"parent@0", "other@0"}, sessionRows(s), "and its fold stays shut")
+
+	s.SetSelectedInstance(indexOf(s, by["parent"]))
+	require.True(t, s.ToggleTreeFold())
+	var walked []string
+	for i := 0; i < 20 && len(walked) < 4; i++ {
+		if cur := s.GetSelectedInstance(); cur != nil && (len(walked) == 0 || walked[len(walked)-1] != cur.Title) {
+			walked = append(walked, cur.Title)
+		}
+		s.Down()
+	}
+	assert.Equal(t, []string{"parent", "child", "late", "other"}, walked, "an open tree is walked as drawn")
 }

@@ -20,11 +20,33 @@ type TreeMark struct {
 // treeIndentStep is the indent per tree level, in cells.
 const treeIndentStep = 2
 
+// maxTreeIndentSteps caps the indent, as the web caps it on a phone: deeper
+// rows draw at the cap, so a long chain keeps its titles. treeTitleRoom is
+// the room, in cells, the indent leaves a row on a narrow sidebar.
+const (
+	maxTreeIndentSteps = 4
+	treeTitleRoom      = 20
+)
+
+// indentSteps is how many indent steps a row at depth gets at content width
+// w: its depth, capped at maxTreeIndentSteps, and fewer when the sidebar is
+// too narrow to keep treeTitleRoom cells beside the indent. Render, RenderTab
+// and ArrowCell all use it, so the drawn arrow and its click zone agree.
+func indentSteps(depth, w int) int {
+	steps := min(depth, maxTreeIndentSteps)
+	if room := (w - treeTitleRoom) / treeIndentStep; room < steps {
+		steps = max(room, 0)
+	}
+	return steps
+}
+
 // SetTreeMark sets the tree position the next Render draws.
 func (r *InstanceRenderer) SetTreeMark(m TreeMark) { r.treeMark = m }
 
-// treeIndent is the indent for a row at depth.
-func treeIndent(depth int) string { return strings.Repeat(" ", treeIndentStep*depth) }
+// treeIndent is the indent for a row at depth, at content width w.
+func treeIndent(depth, w int) string {
+	return strings.Repeat(" ", treeIndentStep*indentSteps(depth, w))
+}
 
 // foldedAffix is what a folded row with sessions below it shows before its
 // status glyph: how many sessions are below, and the needs-you mark — held

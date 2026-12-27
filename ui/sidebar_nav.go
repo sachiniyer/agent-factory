@@ -372,7 +372,10 @@ func (s *Sidebar) liveTabStops() []sidebarTabStop {
 	instances := s.proj.GetInstances()
 	live, _, _ := s.shownPartition()
 	stops := make([]sidebarTabStop, 0, len(live))
-	for _, idx := range live {
+	// The session tree's drawn order (#8899): a row folded away is no stop,
+	// and an unfolded tree is walked as it is drawn, not in list order.
+	for _, d := range s.sessionTreeRows(instances, live) {
+		idx := live[d.Index]
 		inst := instances[idx]
 		if !tree.Expandable(inst) {
 			continue

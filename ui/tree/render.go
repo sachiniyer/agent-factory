@@ -96,7 +96,7 @@ func ArrowCell(w int, detailed bool, depth int) (x, y int, ok bool) {
 	if w <= 9 {
 		return 0, 0, false
 	}
-	x = 2 + treeIndentStep*depth
+	x = 2 + treeIndentStep*indentSteps(depth, w)
 	if detailed {
 		return x, 1, true
 	}
@@ -197,7 +197,7 @@ func (r *InstanceRenderer) Render(i *session.Instance, _ int, selected bool, has
 	}
 	prefix := instancePrefix(arrow, r.width)
 	if prefix != "" {
-		prefix = treeIndent(r.treeMark.Depth) + prefix
+		prefix = treeIndent(r.treeMark.Depth, r.width) + prefix
 	}
 	folded := r.treeMark.foldedAffix()
 	// The arrow is multibyte, so alignment math below must use the prefix's
@@ -822,7 +822,12 @@ func (r *InstanceRenderer) RenderTab(label string, oneBased int, isLast, selecte
 		forms = []string{activeTabMarker, activeTabMarkerShort}
 	}
 	marker := forms[0]
-	prefix := fmt.Sprintf("%s%s %d ",
+	// A tab row follows its session's indent in the session tree (#8899).
+	indent := ""
+	if r.width > 9 {
+		indent = treeIndent(r.treeMark.Depth, r.width)
+	}
+	prefix := fmt.Sprintf("%s%s%s %d ", indent,
 		strings.Repeat(" ", runewidth.StringWidth(instancePrefix(expandedArrow, r.width))),
 		connector, oneBased)
 	body := prefix + label

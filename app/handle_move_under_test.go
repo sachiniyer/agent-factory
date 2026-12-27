@@ -138,3 +138,26 @@ func TestFoldKeyOnTheSessionList(t *testing.T) {
 	_, _ = h.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("z")})
 	require.NotContains(t, h.sidebar.String(), "worker", "z folds again")
 }
+
+// committedNoRow is a committed outcome whose reply carried no row.
+type committedNoRow struct{}
+
+func (committedNoRow) Error() string           { return "moved, but the reply was lost" }
+func (committedNoRow) MutationCommitted() bool { return true }
+
+// A committed move whose reply lost the row leaves the row where it is for
+// the confirming event, rather than drawing it at the top (#8909 review nit).
+func TestMoveUnderCommittedWithoutRowKeepsThePlace(t *testing.T) {
+	h := newTestHome(t)
+	resizeHome(h, 160, 48)
+	lead, worker, _ := moveRowInstances(t, h)
+	stubReparent(t, daemon.ReparentSessionResponse{}, committedNoRow{})
+	selectByTitle(t, h, "worker")
+
+	_, _ = h.handleMoveUnder()
+	_, cmd := h.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	moved, ok := cmd().(movedUnderMsg)
+	require.True(t, ok)
+	_, _ = h.Update(moved)
+	require.Equal(t, lead.ID, worker.ShownUnder(), "no row in the reply, no local move")
+}

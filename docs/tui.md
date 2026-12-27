@@ -49,7 +49,10 @@ produced.
   them needs you. **`z`** folds or unfolds the selected session. The selected
   session is always drawn: selecting one inside a fold (a search pick, for
   example) unfolds the rows above it. While the state filter hides a state,
-  every row is unfolded. Fold state lasts for this run of the TUI. A list with
+  every row is unfolded. Fold state lasts for this run of the TUI, and a row
+  opened to show the selection stays open after the cursor leaves it. The indent
+  stops at four steps (fewer on a narrow sidebar), so a deep row keeps its
+  title. A list with
   no parent sessions looks exactly as it did before the tree. The tree follows
   the daemon's `shown_under`, so it matches the web and
   [`af sessions list`](http-api.md#session-tree).

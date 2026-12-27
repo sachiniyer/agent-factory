@@ -495,6 +495,8 @@ func (s *Sidebar) renderTabRow(item SidebarItem, selected bool) string {
 		// its pane already says "Pane is dead" (#7944 review R5).
 		dead = tabs[item.TabIndex].Kind == session.TabKindShell && tabs[item.TabIndex].Exit != nil
 	}
+	s.renderer.SetTreeMark(item.Tree)
+	defer s.renderer.SetTreeMark(tree.TreeMark{})
 	return s.renderer.RenderTab(labels[item.TabIndex], item.TabIndex+1,
 		item.TabIndex == len(labels)-1, selected, s.proj.FindOpenPane(inst, item.TabIndex) != nil, dead)
 }

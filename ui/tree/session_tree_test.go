@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // shape renders drawn rows as "id@depth[+below][!][open]" for compact asserts.
@@ -96,6 +97,24 @@ func TestTreeMarkAffix(t *testing.T) {
 	assert.Equal(t, 3, TreeMark{Below: 3}.foldedWidth())
 	assert.Contains(t, TreeMark{Below: 12, BelowNeedsYou: true}.foldedAffix(), "!")
 	assert.Equal(t, 6, TreeMark{Below: 12, BelowNeedsYou: true}.foldedWidth())
-	assert.Equal(t, "", treeIndent(0))
-	assert.Equal(t, "    ", treeIndent(2))
+	assert.Equal(t, "", treeIndent(0, 40))
+	assert.Equal(t, "    ", treeIndent(2, 40))
+}
+
+// The indent stops at maxTreeIndentSteps, and at fewer steps on a narrow
+// sidebar, so a deep row keeps its title; ArrowCell puts the click zone on
+// the arrow the row actually draws (#8909 review).
+func TestIndentIsCappedAndArrowCellAgrees(t *testing.T) {
+	assert.Equal(t, 3, indentSteps(3, 60))
+	assert.Equal(t, 4, indentSteps(13, 60), "deep rows draw at the cap")
+	assert.Equal(t, 4, indentSteps(13, 28))
+	assert.Equal(t, 2, indentSteps(13, 24), "a narrow sidebar indents less")
+	assert.Equal(t, 0, indentSteps(13, 18))
+	for _, w := range []int{60, 28, 24, 18} {
+		r := NewInstanceRenderer()
+		r.SetWidth(w)
+		x, _, ok := ArrowCell(w, false, 13)
+		require.True(t, ok)
+		assert.Equal(t, 2+treeIndentStep*indentSteps(13, w), x, "width %d", w)
+	}
 }

@@ -53,15 +53,20 @@ func (s *Sidebar) sessionTreeRows(instances []*session.Instance, live []int) []t
 }
 
 // treeSig is the session tree's part of structureSig: every row's
-// shown_under (mutated in place by the snapshot reconcile) and the fold state.
+// shown_under and needs-you mark (both mutated in place by the snapshot
+// reconcile) and the fold state.
 func (s *Sidebar) treeSig() string {
 	var b strings.Builder
 	for _, inst := range s.proj.GetInstances() {
 		if inst == nil {
 			continue
 		}
+		// A row under a parent carries its needs-you mark too: a folded
+		// parent shows it, and it changes in place without a version bump, so
+		// without it a rebuild would wait for an unrelated change while the
+		// cursor rests off a session row.
 		if up := inst.ShownUnder(); up != "" {
-			fmt.Fprintf(&b, "%s>%s,", inst.ID, up)
+			fmt.Fprintf(&b, "%s>%s:%t,", inst.ID, up, tree.AttentionShown(inst))
 		}
 	}
 	fmt.Fprintf(&b, "|%d", s.treeVer)

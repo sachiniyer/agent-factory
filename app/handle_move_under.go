@@ -121,7 +121,9 @@ func (m *home) handleMovedUnder(msg movedUnderMsg) (tea.Model, tea.Cmd) {
 		}
 		return m, m.handleError(msg.err)
 	}
-	if msg.target.repoID == m.repoID {
+	// A committed reply that lost its row says nothing about where the row
+	// is: leave it for the confirming event rather than draw it at the top.
+	if msg.target.repoID == m.repoID && msg.row.ID != "" {
 		for _, inst := range m.store.GetInstances() {
 			if inst != nil && inst.ID == msg.target.id {
 				inst.ReconcileShownUnder(msg.row.ShownUnder)
