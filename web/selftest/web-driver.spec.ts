@@ -6820,6 +6820,44 @@ test("#2276: selecting the reconciled project repairs a stale persisted choice",
   }
 });
 
+// #8900: on a phone with a session open the app bar has no project name, so the
+// drawer's heading is the project name, as a button onto the SAME menu. It
+// unfolds in place under the heading; picking a project switches to it and
+// keeps the drawer open on that project's sessions; closing puts the one menu
+// back in the switcher.
+test("#8900 phone: the drawer's project name opens the project list in place and keeps the drawer open", REAL_FIXTURE, async ({ browser }) => {
+  const ctx = await browser.newContext({ viewport: { width: 375, height: 667 } });
+  try {
+    const p = await ctx.newPage();
+    await openTokenless(p);
+    await p.locator(".af-nav-toggle").click();
+    await row(p, SESSION_B).click();
+    await expect(p.locator(".af-app")).toHaveClass(/af-session-first/);
+    await expect(p.locator(".af-project-switch")).toBeHidden();
+
+    await p.locator(".af-nav-toggle").click();
+    await expect(p.locator(".af-app")).toHaveClass(/af-nav-open/);
+    const heading = p.locator(".af-rail-head .af-rail-project");
+    await expect(heading).toBeVisible();
+    await expect(heading).toHaveText("mock-repo");
+    await expect(p.locator(".af-rail-head .af-rail-title")).toBeHidden();
+    await expect(p.locator(".af-project-menu"), "one menu, never a second list").toHaveCount(1);
+
+    await heading.click();
+    await expect(heading).toHaveAttribute("aria-expanded", "true");
+    await expect(p.locator(".af-rail-project-slot .af-project-menu")).toBeVisible();
+    await projectItem(p, "mock-repo-3").click();
+
+    await expect(p.locator(".af-app"), "the drawer stays open on the new project").toHaveClass(/af-nav-open/);
+    await expect(heading).toHaveText("mock-repo-3");
+    await expect(heading).toHaveAttribute("aria-expanded", "false");
+    await expect(p.locator(".af-rail-project-slot .af-project-menu")).toHaveCount(0);
+    await expect(p.locator(".af-project-switch-wrap .af-project-menu"), "the menu is home again").toHaveCount(1);
+  } finally {
+    await ctx.close();
+  }
+});
+
 test("task-only project (redesign PR2, Fix 1): a repo with a task but no session lists, scopes Tasks, and its delete is disabled", REAL_FIXTURE, async () => {
   // Select the task-only project (a third repo with a task but NO session). It lists in
   // the switcher (derived from sessions OR tasks), so its tasks stay reachable.
