@@ -4004,7 +4004,7 @@ textarea[class] {
   .af-session-first .af-phone-pane-close:not([hidden]) {
     display: block;
   }
-  .af-session-first .af-term-mail-entry {
+  .af-session-first .af-term-mail-entry:not([hidden]) {
     display: block;
   }
   .af-session-first .af-term-mail-wrap {

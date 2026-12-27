@@ -229,3 +229,31 @@ test("at phone width the session actions' entry opens the same list, and Esc foc
     restore();
   }
 });
+
+test("a session with no project has no button or entry, and the list never reads", async () => {
+  const { restore } = installFakeDom();
+  try {
+    let reads = 0;
+    const read = async () => { reads++; return [msg("m")]; };
+    class Stub extends MailList { constructor(p: HTMLElement) { super(p, { read }); } }
+    const mod = { MailList: Stub } as unknown as typeof import("./mail_list.js");
+    const ui = mailShell((open) => open(mod));
+    const chrome = ui.select();
+    const proto = AppShell.prototype as unknown as Record<string, (...a: unknown[]) => void>;
+    proto.patchMail.call(ui.shell, "");
+    assert.equal(fake(chrome.mail.el).hidden, true, "no button");
+    assert.equal(fake(chrome.mailEntry).hidden, true, "no phone entry");
+    fake(chrome.mailEntry).click();
+    await flush();
+    assert.equal(reads, 0, "nothing reads without a project");
+
+    proto.patchMail.call(ui.shell, "/repo/a");
+    assert.equal(fake(chrome.mail.el).hidden, false);
+    assert.equal(fake(chrome.mailEntry).hidden, false);
+    fake(chrome.mailEntry).click();
+    await flush();
+    assert.equal(reads, 1, "with a project it reads");
+  } finally {
+    restore();
+  }
+});

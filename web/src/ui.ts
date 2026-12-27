@@ -1229,8 +1229,7 @@ export class AppShell {
   // The selected session's answered history behind the top bar's button
   // (#8793), and the signature of what its open list last showed.
   private answeredHistory: AnsweredHistory | null = null;
-  // The project root the top bar's "Mail from agents" list reads (#8235): the
-  // selected session's, kept current by patchMainHead.
+  // The selected session's project root, which the mail list reads (#8235).
   private mailRepo = "";
   private answeredSig = "";
   // The selected session's open question ids at the last patch, null until
@@ -2821,21 +2820,17 @@ export class AppShell {
     });
   }
 
-  /** Mounts the "Mail from agents" button right after Answered questions
-   *  (#8235). Each opening reads the selected session's project afresh from a
-   *  lazy chunk; a read that lands after the list closed, or after the
-   *  project, token or session chrome changed, is dropped. */
+  /** "Mail from agents" (#8235): each opening reads afresh from a lazy chunk. */
   private mountMail(chrome: Pick<ReturnType<typeof terminalChrome>, "mail" | "mailEntry">, load = loadMailList): void {
     const menu = chrome.mail;
     this.header.insertBefore(menu.el, this.appControls.el);
     let list: InstanceType<MailListModule["MailList"]> | null = null;
-    // A read commits only while this list is open. A session switch disposes
-    // this chrome, which closes it, so that is the whole guard.
+    // A session switch disposes (closes) this chrome, so "open" is the guard.
     const current = () => !menu.panel.hidden;
     const fill = () => {
       const repo = this.mailRepo;
       const token = this.actions.readToken?.() ?? null;
-      if (token === null) return;
+      if (repo === "" || token === null) return;
       const note = (text: string) => menu.panel.replaceChildren(h("p", { class: "af-answered-error" }, text));
       note("Loading…");
       load((m) => {
@@ -2849,6 +2844,12 @@ export class AppShell {
       menu.open();
       fill();
     });
+  }
+
+  /** No project, no mailbox: the mail button and entry show only with one. */
+  private patchMail(repo: string): void {
+    this.mailRepo = repo;
+    if (this.terminalChrome) this.terminalChrome.mail.el.hidden = this.terminalChrome.mailEntry.hidden = repo === "";
   }
 
   /** Closes the answered list when an open question arrives that was not open
@@ -3550,8 +3551,7 @@ export class AppShell {
     this.noteOpenQuestions(open.map((e) => e.view.id));
     const answered = state.answered;
     this.patchAnswered(answered && answered.sessionId === selected.id && answered.total > 0 ? answered : null);
-    this.mailRepo = selected.worktree?.repo_path ?? "";
-    if (this.terminalChrome) this.terminalChrome.mail.el.hidden = this.mailRepo === "";
+    this.patchMail(selected.worktree?.repo_path ?? "");
     // The terminal's connection state is published without being drawn, for the same
     // reason as the event stream above (#2458): the pane header no longer shows
     // "Live · master", but the status still has to be observable for the selftests

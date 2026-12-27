@@ -20784,8 +20784,7 @@ var AppShell = class {
   // The selected session's answered history behind the top bar's button
   // (#8793), and the signature of what its open list last showed.
   answeredHistory = null;
-  // The project root the top bar's "Mail from agents" list reads (#8235): the
-  // selected session's, kept current by patchMainHead.
+  // The selected session's project root, which the mail list reads (#8235).
   mailRepo = "";
   answeredSig = "";
   // The selected session's open question ids at the last patch, null until
@@ -21840,10 +21839,7 @@ var AppShell = class {
       if (!chrome.answered.panel.hidden) this.fillAnswered();
     });
   }
-  /** Mounts the "Mail from agents" button right after Answered questions
-   *  (#8235). Each opening reads the selected session's project afresh from a
-   *  lazy chunk; a read that lands after the list closed, or after the
-   *  project, token or session chrome changed, is dropped. */
+  /** "Mail from agents" (#8235): each opening reads afresh from a lazy chunk. */
   mountMail(chrome, load = loadMailList) {
     const menu = chrome.mail;
     this.header.insertBefore(menu.el, this.appControls.el);
@@ -21852,7 +21848,7 @@ var AppShell = class {
     const fill = () => {
       const repo = this.mailRepo;
       const token2 = this.actions.readToken?.() ?? null;
-      if (token2 === null) return;
+      if (repo === "" || token2 === null) return;
       const note = (text) => menu.panel.replaceChildren(h("p", { class: "af-answered-error" }, text));
       note("Loading\u2026");
       load((m) => {
@@ -21870,6 +21866,11 @@ var AppShell = class {
       menu.open();
       fill();
     });
+  }
+  /** No project, no mailbox: the mail button and entry show only with one. */
+  patchMail(repo) {
+    this.mailRepo = repo;
+    if (this.terminalChrome) this.terminalChrome.mail.el.hidden = this.terminalChrome.mailEntry.hidden = repo === "";
   }
   /** Closes the answered list when an open question arrives that was not open
    *  at the last patch (#8793 review): an agent is waiting on it, and on a
@@ -22421,8 +22422,7 @@ var AppShell = class {
     this.noteOpenQuestions(open.map((e) => e.view.id));
     const answered = state.answered;
     this.patchAnswered(answered && answered.sessionId === selected.id && answered.total > 0 ? answered : null);
-    this.mailRepo = selected.worktree?.repo_path ?? "";
-    if (this.terminalChrome) this.terminalChrome.mail.el.hidden = this.mailRepo === "";
+    this.patchMail(selected.worktree?.repo_path ?? "");
     this.main.dataset.termStatus = state.termStatus;
     this.patchHeadActions(state, selected);
     const nowAction = selected.lifecycle_action ?? null;

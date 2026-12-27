@@ -259,17 +259,14 @@ export function terminalChrome(opts: { mailFocus?(): HTMLElement | null; title: 
   // is then stopped, so the key that closed the list never reaches a terminal.
   // Capture phase on the document: it runs before any focused element's
   // handler. Only while the list is open; every other Esc is untouched.
-  // The read-only list of mail agents sent to the human in this session's
-  // project (#8235): a plain button, never a count or a badge. The shell reads
-  // the list each time it opens; Esc returns the focus to the button.
+  // Mail agents sent the human (#8235): a plain button, no count or badge.
   const mail = actionsDisclosure("Mail from agents");
   mail.trigger.className = "af-ghost af-term-action af-term-mail";
   mail.trigger.title = "Mail from agents";
   mail.trigger.replaceChildren(icon("mail"));
   mail.el.className += " af-term-mail-wrap";
   mail.panel.className += " af-mail-menu";
-  // At phone width the button gives way to the session title: this entry in the
-  // session's actions (inside the app bar's More menu there) opens the same list.
+  // Phone: the button yields to the title; this entry (in More) opens the list.
   const mailEntry = action("Mail from agents", "af-term-mail-entry", () => {});
   menu.panel.append(mailEntry);
   const answeredEscape = (event: KeyboardEvent) => {
