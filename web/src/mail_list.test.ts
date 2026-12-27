@@ -219,12 +219,24 @@ test("at phone width the session actions' entry opens the same list, and Esc foc
     assert.equal(reads, 1);
     assert.deepEqual(fake(chrome.mail.panel).querySelectorAll("details").map((d) => d.dataset.mailId), ["m1"]);
 
-    // The button is not shown at phone width, so the focus goes to More.
-    (chrome.mail.trigger as unknown as { offsetParent: unknown }).offsetParent = null;
+    // Session-first phone: neither the button nor the session menu's own
+    // button is shown (the actions sit in More), so the focus goes to More.
+    const hide = (el: HTMLElement) => ((el as unknown as { offsetParent: unknown }).offsetParent = null);
+    hide(chrome.mail.trigger);
+    hide(chrome.menu.trigger);
     const esc = new FakeEvent("keydown", { key: "Escape" });
     chrome.answeredEscape(esc as unknown as KeyboardEvent);
     assert.equal(fake(chrome.mail.panel).hidden, true);
     assert.equal(document.activeElement, ui.shell.appControls.trigger as unknown);
+
+    // A Docs tab on a phone is not session-first: the entry is in the session
+    // menu of the pane head, whose button is shown, so the focus goes there.
+    (chrome.menu.trigger as unknown as { offsetParent: unknown }).offsetParent = undefined;
+    entry.click();
+    await flush();
+    chrome.answeredEscape(new FakeEvent("keydown", { key: "Escape" }) as unknown as KeyboardEvent);
+    assert.equal(fake(chrome.mail.panel).hidden, true);
+    assert.equal(document.activeElement, chrome.menu.trigger as unknown);
   } finally {
     restore();
   }

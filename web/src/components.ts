@@ -276,8 +276,8 @@ export function terminalChrome(opts: { mailFocus?(): HTMLElement | null; title: 
     event.preventDefault();
     event.stopPropagation();
     open.close();
-    // Back to the button, or, where it is not shown (phone), the caller's control.
-    if (open === mail) (mail.trigger.offsetParent !== null ? mail.trigger : opts.mailFocus?.() ?? mail.trigger).focus();
+    // Back to a shown control: the button, else (phone) the menu holding the entry.
+    if (open === mail) ([mail.trigger, menu.trigger, opts.mailFocus?.()].find((el) => el && el.offsetParent !== null) ?? mail.trigger).focus();
   };
   document.addEventListener("keydown", answeredEscape, true);
   const head = h("div", { class: "af-term-head" }, titleBox, tabs, newTabs, attention.el, fontDecrease, fontIncrease, retry, menu.el);

@@ -3919,7 +3919,7 @@ textarea[class] {
     min-height: calc(var(--af-space-4) + var(--af-space-3) + var(--af-space-1));
   }
   .af-session-first .af-term-menu.af-answered-menu,
-  .af-session-first .af-term-menu.af-mail-menu {
+  .af-app .af-term-menu.af-mail-menu {
     position: fixed;
     top: calc(var(--af-space-4) * 2 + env(safe-area-inset-top));
     left: max(var(--af-space-2), env(safe-area-inset-left));
@@ -4004,13 +4004,13 @@ textarea[class] {
   .af-session-first .af-phone-pane-close:not([hidden]) {
     display: block;
   }
-  .af-session-first .af-term-mail-entry:not([hidden]) {
+  .af-term-mail-entry:not([hidden]) {
     display: block;
   }
-  .af-session-first .af-term-mail-wrap {
+  .af-app .af-term-mail-wrap:not([hidden]) {
     display: contents;
   }
-  .af-session-first .af-term-mail {
+  .af-app .af-term-mail {
     display: none;
   }
   .af-session-first :is(.af-split, .af-pane) {

@@ -106,8 +106,9 @@ so it stays with the title through a rename.)
 Mail that agents send you with `af mail send --to human`, and the `done`,
 `failed` and `blocked` reports of sessions that report to you, are behind the
 **Mail from agents** button (an envelope), right after **Answered questions**.
-On a phone the button gives its room to the session title: open the **⋯** menu
-in the app bar and choose **Mail from agents** there. It is there whenever a
+On a phone the button gives its room to the session title: choose **Mail from
+agents** in the session's actions instead — in the app bar's **⋯** menu, or in
+the pane head's **⋯** menu while a Docs tab is open. It is there whenever a
 session is selected, and lists the mail of that session's project: newest first, each row with its sender, type, subject and time. Press a
 row to read its body, shown as plain text. The list is read when you open it and
 again each time you reopen it; nothing polls, counts or notifies. Reading it
@@ -116,7 +117,7 @@ are unaffected. Two kinds of mail are left out: the daemon's automatic notices
 (a session that ended or sat idle without reporting, or became unreachable),
 which `af mail list` still shows, and `af ask` questions, which have their own
 cards. Press the button again, press Esc (the focus returns to the button, or
-to **⋯** on a phone), or select another session to close it.
+to that **⋯** on a phone), or select another session to close it.
 
 When the browser loses its connection to the daemon (the event stream or the focused terminal's socket) for more than about two seconds, the pane header shows **Reconnecting…** with the time of the next retry, and the rail says the same on desktop. It is a static glyph plus words, with no animation, and it clears when the connection returns. Keystrokes typed meanwhile are queued, in order, and delivered on reconnect; only past a 64 KiB backlog does the terminal say "typing was not delivered".
 

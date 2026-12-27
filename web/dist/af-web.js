@@ -8937,7 +8937,7 @@ function terminalChrome(opts) {
     event.preventDefault();
     event.stopPropagation();
     open.close();
-    if (open === mail) (mail.trigger.offsetParent !== null ? mail.trigger : opts.mailFocus?.() ?? mail.trigger).focus();
+    if (open === mail) ([mail.trigger, menu.trigger, opts.mailFocus?.()].find((el2) => el2 && el2.offsetParent !== null) ?? mail.trigger).focus();
   };
   document.addEventListener("keydown", answeredEscape, true);
   const head = h("div", { class: "af-term-head" }, titleBox, tabs, newTabs, attention.el, fontDecrease, fontIncrease, retry, menu.el);
