@@ -1388,15 +1388,15 @@
         "pointer": ""
       },
       "web": {
-        "status": "no",
-        "pointer": ""
+        "status": "yes",
+        "pointer": "web/src/terminal.ts paste/dragover/drop on a session terminal; web/src/terminal-keybar.ts Choose photo; web/src/image_paste.ts pasteImages"
       },
       "cli": {
         "status": "no",
         "pointer": ""
       },
       "verdict": "deliberate",
-      "notes": "#8902. POST /v1/PasteImage (daemon/control_server_paste_image.go) saves the image on the agent's machine, outside the worktree, and answers its path; the client then pastes that path, which Claude Code and Codex attach as an image. The web UI's paste, drop and photo picker land in the follow-up PR. A terminal hands af no image data, so the TUI has nothing to send: docs/tui.md says to put the file on the agent's machine and paste its path. A CLI user already has the file on disk and pastes its path the same way."
+      "notes": "#8902. POST /v1/PasteImage (daemon/control_server_paste_image.go) saves the image on the agent's machine, outside the worktree, and answers its path; the client then pastes that path, which Claude Code and Codex attach as an image. The web UI takes a paste, a drop, the phone Paste key and Choose photo (web/src/image_paste.ts, a lazy chunk). A terminal hands af no image data, so the TUI has nothing to send: docs/tui.md says to put the file on the agent's machine and paste its path. A CLI user already has the file on disk and pastes its path the same way."
     },
     {
       "id": "session.send-prompt.broadcast",

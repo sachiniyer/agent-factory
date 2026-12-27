@@ -74,13 +74,14 @@ await build({
 // a notice to show, #8816), and the read-only mail list (mail_list.ts, loaded by
 // ui.ts the first time "Mail from agents" opens, #8235), the Configuration
 // view with its notifications row (config.ts, loaded by config_slot.ts the
-// first time the view is shown, #8901), and the session dialogs
-// (session_dialogs.ts: hand-off, proposal and "Move under…", loaded by index.ts
-// the first time one opens, #8899). Separate entries without splitting, not entries of
+// first time the view is shown, #8901), image paste (image_paste.ts, loaded by
+// terminal.ts the first time an image is pasted, dropped or picked, #8902), and
+// the session dialogs (session_dialogs.ts: hand-off, proposal and "Move under…",
+// loaded by index.ts the first time one opens, #8899). Separate entries without splitting, not entries of
 // the Docs build above: they share nothing with CodeMirror, and an entry there
 // would perturb that build's split chunks.
 await build({
-  entryPoints: { "question-card": "src/question_card.ts", "task-form": "src/task_form.ts", "move-modal": "src/move_modal.ts", "tab-origin": "src/tab_origin.ts", "mail-list": "src/mail_list.ts", "config-view": "src/config.ts", "session-dialogs": "src/session_dialogs.ts" },
+  entryPoints: { "question-card": "src/question_card.ts", "task-form": "src/task_form.ts", "move-modal": "src/move_modal.ts", "tab-origin": "src/tab_origin.ts", "mail-list": "src/mail_list.ts", "config-view": "src/config.ts", "image-paste": "src/image_paste.ts", "session-dialogs": "src/session_dialogs.ts" },
   bundle: true,
   format: "esm",
   platform: "browser",

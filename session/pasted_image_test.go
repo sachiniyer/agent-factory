@@ -190,3 +190,22 @@ func TestLocalPasteImageRefusesALinkedImageFolder(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, os.FileMode(0o755), info.Mode().Perm(), "a folder af does not own keeps its mode")
 }
+
+// Codex on #8908: the sandbox writer refuses a linked af-images folder too,
+// while a linked parent (a symlinked home or session root) is fine.
+func TestSavePastedImageRefusesALinkedFolder(t *testing.T) {
+	sessionDir := t.TempDir()
+	target := t.TempDir()
+	require.NoError(t, os.Symlink(target, filepath.Join(sessionDir, "af-images")))
+	_, err := SavePastedImage(SandboxPastedImageDir(sessionDir), pastedImageSamples[".png"])
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "not a real directory")
+	entries, _ := os.ReadDir(target)
+	assert.Empty(t, entries, "nothing is written through the link")
+
+	linkedParent := filepath.Join(t.TempDir(), "session-link")
+	require.NoError(t, os.Symlink(t.TempDir(), linkedParent))
+	path, err := SavePastedImage(SandboxPastedImageDir(linkedParent), pastedImageSamples[".png"])
+	require.NoError(t, err, "a linked parent is not the image folder")
+	assert.FileExists(t, path)
+}

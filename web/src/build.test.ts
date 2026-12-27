@@ -134,6 +134,19 @@ test("the Configuration view is a separate lazy chunk that the shell does not ca
   assert.match(chunk, /export\s*\{[^}]*ConfigPane/, "the chunk must export ConfigPane");
 });
 
+// Pasting an image (#8902) is a lazy chunk: needed only once an image is
+// pasted, dropped or picked, so the shell names it and carries neither the
+// upload nor the path quoting.
+test("image paste is a separate lazy chunk that the shell does not carry", () => {
+  execFileSync("node", ["build.mjs"], { cwd: webRoot, stdio: "pipe" });
+  const shell = readFileSync(join(webRoot, "dist", "af-web.js"), "utf8");
+  const image = readFileSync(join(webRoot, "dist", "lazy", "image-paste.js"), "utf8");
+  assert.ok(shell.includes('"./lazy/image-paste.js"'), "the shell must load image paste by its path");
+  assert.ok(!shell.includes("/v1/PasteImage"), "the upload must not be in the shell");
+  assert.ok(image.includes("/v1/PasteImage"), "the upload must be in the chunk");
+  assert.match(image, /export\s*\{[^}]*pasteImages/, "the chunk must export pasteImages");
+});
+
 // The hand-off, proposal and "Move under…" dialogs are one lazy chunk (#8899,
 // the shell's bundle budget, which the rail tree needed): each is needed only
 // after a click, so the shell names the chunk and carries none of them.
