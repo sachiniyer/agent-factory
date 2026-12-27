@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 
@@ -395,4 +396,28 @@ func TestKillRecordDeleteIsBoundedByTheRowLock(t *testing.T) {
 	assert.False(t, deleted)
 	assert.Less(t, time.Since(start), 5*time.Second, "the wait is bounded")
 	assert.Equal(t, p.ID, storedRow(t, repoID, p.ID).ID, "the record stays for a retry")
+}
+
+// Through a sandbox credential a foreign target reads exactly like an
+// unknown one — same status, same body apart from the echoed name — so
+// reparent cannot probe another project's sessions (#8899).
+func TestSandboxReparentForeignTargetReadsAsUnknown(t *testing.T) {
+	f := newScopeFixture(t)
+	for _, tc := range []struct{ foreign, unknown string }{
+		{`{"parent":"foreign"}`, `{"parent":"does-not-exist"}`},
+		{`{"parent_id":"` + f.other.ID + `"}`, `{"parent_id":"no-such-id"}`},
+	} {
+		fc, fb := f.call(t, f.secret, "/v1/ReparentSession", tc.foreign)
+		uc, ub := f.call(t, f.secret, "/v1/ReparentSession", tc.unknown)
+		assert.Equal(t, uc, fc, "%s answers with the status of %s", tc.foreign, tc.unknown)
+		assert.NotEqual(t, http.StatusOK, fc)
+		norm := func(body string) string {
+			for _, name := range []string{"foreign", "does-not-exist", f.other.ID, "no-such-id"} {
+				body = strings.ReplaceAll(body, name, "NAME")
+			}
+			return body
+		}
+		assert.Equal(t, norm(ub), norm(fb), "%s answers with the body of %s", tc.foreign, tc.unknown)
+	}
+	assert.Empty(t, f.me.TreeNode().ParentID, "no refusal moved the caller")
 }

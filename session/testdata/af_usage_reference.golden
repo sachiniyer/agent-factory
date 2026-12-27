@@ -23,6 +23,7 @@ Sessions (one agent per isolated worktree):
   af sessions archive <title>                          Archive (tmux down, worktree moved out; restartable)
   af sessions archive --self                            Archive your OWN session (resolved via whoami); no title needed
   af sessions attention --self [--reason <text>]        Tell the user you need them (a blinking dot on your row in the web UI); clears when they reply
+  af sessions reparent <title> --to <parent> | --top    Move a session (and everything below it) in the session tree; grants no authority
   af sessions handoff <title> [--to <agent>] [--account <name>]  Continue under another agent, account, or both
   af sessions handoff <title> --backend hook           Move an idle local session to a provision_cmd sandbox (claude/codex conversation carried, takes minutes)
   af sessions handoff <title> --backend local          Move an idle hook session back to a local worktree (conversation installed or saved; --discard-ignored drops ignored files)
