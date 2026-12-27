@@ -111,9 +111,13 @@ func (m *Manager) selfResumeCheck(repoID string, inst *session.Instance, now tim
 // evidence counts: another agent, a dead process, an unreadable screen, a
 // standing banner, or a claude transcript that shows a standing refusal for
 // this run (withClaudeTranscript) answer false and the resume runs as before.
-func (m *Manager) wallBehindLaterTurn(inst *session.Instance, now time.Time) bool {
+//
+// A claude row is read here only when a swap is planned (swapPlanned): on a
+// plain resume selfResumeCheck reads the screen once, with the same overrule,
+// and settles on the same miss, so a second capture would add nothing.
+func (m *Manager) wallBehindLaterTurn(inst *session.Instance, swapPlanned bool, now time.Time) bool {
 	agent := inst.ResolvedAgent()
-	if agent != tmux.ProgramCodex && agent != tmux.ProgramClaude {
+	if agent != tmux.ProgramCodex && (agent != tmux.ProgramClaude || !swapPlanned) {
 		return false
 	}
 	screen, err := limitResumeScreen(inst)

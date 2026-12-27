@@ -211,3 +211,29 @@ func TestClaudeOldLimitParkedByOlderAfSettlesWithoutSendOrMove(t *testing.T) {
 		t.Fatal("the park must settle")
 	}
 }
+
+// The plain-resume path (no swap planned): a claude row parked on the old
+// message settles at due through selfResumeCheck, which reads the screen once;
+// wallBehindLaterTurn does not read it a second time.
+func TestClaudeOldLimitPlainResumeSettlesOnOneCapture(t *testing.T) {
+	manager, inst, backend, _ := dueSelfResume(t)
+	prevScreen, prevAlive := limitResumeScreen, limitResumeAgentAlive
+	t.Cleanup(func() { limitResumeScreen, limitResumeAgentAlive = prevScreen, prevAlive })
+	captures := 0
+	limitResumeScreen = func(*session.Instance) (string, error) {
+		captures++
+		return claudeMovedScreen(t), nil
+	}
+	limitResumeAgentAlive = func(*session.Instance) bool { return true }
+
+	manager.ResumeLimitedSessions()
+	if _, _, prompts := backend.snapshot(); len(prompts) != 0 {
+		t.Fatalf("af typed the resume prompt into a finished claude session: %v", prompts)
+	}
+	if inst.LimitReached() {
+		t.Fatal("the park must settle")
+	}
+	if captures != 1 {
+		t.Fatalf("a plain claude due pass read the screen %d times, want 1", captures)
+	}
+}
