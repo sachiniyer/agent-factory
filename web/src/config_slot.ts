@@ -59,7 +59,8 @@ export class ConfigSlot {
       const pane = new m.ConfigPane(this.actions);
       pane.el.hidden = this.placeholder.hidden;
       if (this.args) pane.update(...this.args);
-      this.placeholder.replaceWith(pane.el);
+      this.placeholder.parentNode?.insertBefore(pane.el, this.placeholder);
+      this.placeholder.remove();
       this.pane = pane;
     }, () => true, () => {
       const retry = h("button", { type: "button", class: "af-ghost" }, "Try again");

@@ -198,6 +198,26 @@
         "stddev": 0,
         "margin": 114.25
     },
+    "configview_raw_bytes": {
+        "baseline": 38032,
+        "samples": [
+            38032,
+            38032,
+            38032
+        ],
+        "stddev": 0,
+        "margin": 1901.6
+    },
+    "configview_gzip_bytes": {
+        "baseline": 11646,
+        "samples": [
+            11646,
+            11646,
+            11646
+        ],
+        "stddev": 0,
+        "margin": 582.3
+    },
     "mermaid_raw_bytes": {
         "baseline": 3442877,
         "samples": [
