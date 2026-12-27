@@ -1392,7 +1392,9 @@ export class AppShell {
       else this.openProjectMenu(true);
     });
     this.railProjectSlot = h("div", { class: "af-rail-project-slot" });
-    for (const [wrap, btn] of [[this.projectSwitchWrap, this.projectSwitchBtn], [this.railProjectSlot, this.railProjectBtn]] as const) {
+    // The drawer's button is a sibling of its slot, not inside it, so it gets
+    // the handler too: Escape right after opening from the keyboard closes.
+    for (const [wrap, btn] of [[this.projectSwitchWrap, this.projectSwitchBtn], [this.railProjectSlot, this.railProjectBtn], [this.railProjectBtn, this.railProjectBtn]] as [HTMLElement, HTMLElement][]) {
       wrap.addEventListener("keydown", (e) => {
         if (e.key !== "Escape" || !this.projectMenuOpen) return;
         e.preventDefault();

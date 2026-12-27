@@ -6841,6 +6841,16 @@ test("#8900 phone: the drawer's project name opens the project list in place and
     await expect(p.locator(".af-rail-head .af-rail-title")).toBeHidden();
     await expect(p.locator(".af-project-menu"), "one menu, never a second list").toHaveCount(1);
 
+    // From the keyboard: Enter opens it with focus left on the button, and
+    // Escape from there closes it and keeps focus on the button.
+    await heading.focus();
+    await p.keyboard.press("Enter");
+    await expect(p.locator(".af-rail-project-slot .af-project-menu")).toBeVisible();
+    await p.keyboard.press("Escape");
+    await expect(heading).toHaveAttribute("aria-expanded", "false");
+    await expect(p.locator(".af-rail-project-slot .af-project-menu")).toHaveCount(0);
+    await expect(heading).toBeFocused();
+
     await heading.click();
     await expect(heading).toHaveAttribute("aria-expanded", "true");
     await expect(p.locator(".af-rail-project-slot .af-project-menu")).toBeVisible();

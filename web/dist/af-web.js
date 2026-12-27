@@ -19272,7 +19272,7 @@ var AppShell = class {
       else this.openProjectMenu(true);
     });
     this.railProjectSlot = h("div", { class: "af-rail-project-slot" });
-    for (const [wrap, btn] of [[this.projectSwitchWrap, this.projectSwitchBtn], [this.railProjectSlot, this.railProjectBtn]]) {
+    for (const [wrap, btn] of [[this.projectSwitchWrap, this.projectSwitchBtn], [this.railProjectSlot, this.railProjectBtn], [this.railProjectBtn, this.railProjectBtn]]) {
       wrap.addEventListener("keydown", (e) => {
         if (e.key !== "Escape" || !this.projectMenuOpen) return;
         e.preventDefault();
