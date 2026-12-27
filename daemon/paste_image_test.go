@@ -41,6 +41,33 @@ func TestHeadlessPasteImage(t *testing.T) {
 	assert.Len(t, entries, 1, "a refused image writes nothing")
 }
 
+// Codex on #8904: a Docker session's session dir is /usr/local/bin, which a
+// non-root runtime user cannot write. The image then goes to a private temp
+// dir instead of failing behind an advertised feature.
+func TestHeadlessPasteImageFallsBackWhenTheSessionDirIsNotWritable(t *testing.T) {
+	blocker := filepath.Join(t.TempDir(), "binary")
+	require.NoError(t, os.WriteFile(blocker, nil, 0o600))
+	old := pasteImageSessionDir
+	// A dir under a regular file can never be created, root or not.
+	pasteImageSessionDir = func() (string, error) { return blocker, nil }
+	t.Cleanup(func() { pasteImageSessionDir = old })
+	t.Setenv("TMPDIR", t.TempDir())
+	pasteImageTemp.Lock()
+	pasteImageTemp.dir = ""
+	pasteImageTemp.Unlock()
+
+	hs := &headlessServer{as: newFakeHeadlessAgentServer(), title: "probe", events: newEventsHub()}
+	var first, second agentPasteImageResponse
+	require.NoError(t, hs.PasteImage(agentPasteImageRequest{Data: pngHeader}, &first))
+	require.NoError(t, hs.PasteImage(agentPasteImageRequest{Data: pngHeader}, &second))
+	dir := filepath.Dir(first.Path)
+	assert.Equal(t, os.Getenv("TMPDIR"), filepath.Dir(dir), "the fallback is a temp dir")
+	assert.Equal(t, dir, filepath.Dir(second.Path), "one fallback dir per process")
+	info, err := os.Stat(dir)
+	require.NoError(t, err)
+	assert.Equal(t, os.FileMode(0o700), info.Mode().Perm())
+}
+
 // The daemon route refuses what the client got wrong with a status of its own,
 // before it resolves any session, and never echoes the bytes.
 func TestPasteImageRefusals(t *testing.T) {

@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"time"
@@ -80,45 +81,110 @@ func PastedImageExt(data []byte) (string, error) {
 }
 
 // SavePastedImage checks data and writes it into dir under a name af chooses,
-// answering the file's absolute path. dir is created 0700 and the file 0600,
-// created exclusively so an existing path is never overwritten or followed.
+// answering the file's absolute path. It is the sandbox-side writer, where dir
+// lies in the sandbox's own session dir (or a temp dir this process made):
+// dir is created 0700 when missing, and the file 0600, exclusively, so an
+// existing path is never overwritten. It never re-modes an existing folder.
 func SavePastedImage(dir string, data []byte) (string, error) {
 	ext, err := PastedImageExt(data)
 	if err != nil {
 		return "", err
 	}
-	// Under the AF home for a local session, so the abandoned-daemon latch
-	// applies; inside a sandbox session dir it is a plain MkdirAll.
 	if err := config.MkdirAllUnderAFHome(dir, 0o700); err != nil {
 		return "", fmt.Errorf("could not create the image folder: %w", err)
 	}
-	// MkdirAll leaves an existing dir's mode alone; tighten it either way.
-	if err := os.Chmod(dir, 0o700); err != nil {
-		return "", fmt.Errorf("could not secure the image folder: %w", err)
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return "", err
 	}
+	root, err := os.OpenRoot(abs)
+	if err != nil {
+		return "", fmt.Errorf("could not open the image folder: %w", err)
+	}
+	defer root.Close()
+	name, err := writeImage(root, ".", ext, data)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(abs, name), nil
+}
+
+// writeImage creates sub/image-<16 hex><ext> inside root — every path
+// operation confined to the root's handle — writes data, and answers the name
+// relative to sub. A failed write removes the partial file.
+func writeImage(root *os.Root, sub, ext string, data []byte) (string, error) {
 	var nonce [8]byte
 	if _, err := rand.Read(nonce[:]); err != nil {
 		return "", fmt.Errorf("could not name the image: %w", err)
 	}
-	path := filepath.Join(dir, "image-"+hex.EncodeToString(nonce[:])+ext)
-	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	name := "image-" + hex.EncodeToString(nonce[:]) + ext
+	rel := filepath.Join(sub, name)
+	f, err := root.OpenFile(rel, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
 		return "", fmt.Errorf("could not save the image: %w", err)
 	}
-	if _, err := f.Write(data); err != nil {
-		f.Close()
-		os.Remove(path)
-		return "", fmt.Errorf("could not save the image: %w", err)
+	_, werr := f.Write(data)
+	if cerr := f.Close(); werr == nil {
+		werr = cerr
 	}
-	if err := f.Close(); err != nil {
-		os.Remove(path)
-		return "", fmt.Errorf("could not save the image: %w", err)
+	if werr != nil {
+		_ = root.Remove(rel)
+		return "", fmt.Errorf("could not save the image: %w", werr)
 	}
-	abs, err := filepath.Abs(path)
+	return name, nil
+}
+
+// saveLocalPastedImage writes a local session's image into
+// <AF home>/af-images/<id> through the VERIFIED staging root — the same
+// openVerifiedStagingRoot every removal path uses. Saving and reclaim must
+// agree, as for af-setup: a linked root is refused (the kill and the sweep will
+// not delete through it, so images written there would stay forever), and the
+// id folder is created and checked through the root's handle, so a linked id
+// folder is refused too rather than written through or re-moded.
+func saveLocalPastedImage(title, id string, data []byte) (string, error) {
+	ext, err := PastedImageExt(data)
 	if err != nil {
 		return "", err
 	}
-	return abs, nil
+	dir, ok := localStagingSessionDir(pastedImageRootName, id)
+	if !ok {
+		return "", fmt.Errorf("session %q has no id af can store an image under", title)
+	}
+	home := filepath.Dir(filepath.Dir(dir))
+	if info, lerr := os.Lstat(filepath.Join(home, pastedImageRootName)); lerr != nil {
+		if err := config.MkdirAllUnderAFHome(filepath.Join(home, pastedImageRootName), 0o700); err != nil {
+			return "", fmt.Errorf("could not create the image folder: %w", err)
+		}
+	} else if !info.IsDir() {
+		return "", linkedImageFolder(filepath.Join(home, pastedImageRootName))
+	}
+	root, rootPath, err := openVerifiedStagingRoot(home, pastedImageRootName)
+	switch {
+	case errors.Is(err, errNotRealDir):
+		return "", linkedImageFolder(rootPath)
+	case err != nil:
+		return "", fmt.Errorf("could not open the image folder: %w", err)
+	case root == nil:
+		return "", fmt.Errorf("the image folder %s vanished; try again", rootPath)
+	}
+	defer root.Close()
+	if err := root.Mkdir(id, 0o700); err != nil && !errors.Is(err, fs.ErrExist) {
+		return "", fmt.Errorf("could not create the image folder: %w", err)
+	}
+	if info, err := root.Lstat(id); err != nil {
+		return "", fmt.Errorf("could not open the image folder: %w", err)
+	} else if !info.IsDir() {
+		return "", linkedImageFolder(dir)
+	}
+	name, err := writeImage(root, id, ext, data)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(dir, name), nil
+}
+
+func linkedImageFolder(path string) error {
+	return fmt.Errorf("the image folder %s is not a real directory, and af cannot clean up through a link; remove the link or point it at a directory af owns", path)
 }
 
 // SandboxPastedImageDir is where an agent-server saves a pasted image: the
@@ -133,11 +199,7 @@ var _ ImagePaster = (*localAgentServer)(nil)
 // PasteImage implements ImagePaster for a local session: the image goes to
 // <AF home>/af-images/<session id>, removed with the session's setup payload.
 func (s *localAgentServer) PasteImage(data []byte) (string, error) {
-	dir, ok := localStagingSessionDir(pastedImageRootName, s.inst.ID)
-	if !ok {
-		return "", fmt.Errorf("session %q has no id af can store an image under", s.inst.Title)
-	}
-	return SavePastedImage(dir, data)
+	return saveLocalPastedImage(s.inst.Title, s.inst.ID, data)
 }
 
 // agentPasteImageReq and agentPasteImageResp are the paste-image route's wire

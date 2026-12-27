@@ -156,3 +156,37 @@ func TestRemotePasteImageRefusesWithoutTheNetwork(t *testing.T) {
 
 	assert.Zero(t, calls.Load(), "none of these may reach the network")
 }
+
+// Codex on #8904: a linked af-images root (or session dir) is refused, because
+// the kill and the sweep refuse to delete through a link and would strand the
+// images in its target.
+func TestLocalPasteImageRefusesALinkedImageFolder(t *testing.T) {
+	t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
+	home, err := config.GetConfigDir()
+	require.NoError(t, err)
+	target := t.TempDir()
+	require.NoError(t, os.MkdirAll(home, 0o700))
+	require.NoError(t, os.Symlink(target, filepath.Join(home, "af-images")))
+
+	_, err = (&localAgentServer{inst: &Instance{Title: "s", ID: "sid"}}).PasteImage(pastedImageSamples[".png"])
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "not a real directory")
+	entries, _ := os.ReadDir(target)
+	assert.Empty(t, entries, "nothing is written through the link")
+
+	require.NoError(t, os.Remove(filepath.Join(home, "af-images")))
+	require.NoError(t, os.MkdirAll(filepath.Join(home, "af-images"), 0o700))
+	// The review's screen: a linked id folder pointing at a 0755 dir af does
+	// not own, holding someone's file. Refused, nothing written, not re-moded.
+	require.NoError(t, os.Chmod(target, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(target, "theirs.txt"), []byte("x"), 0o644))
+	require.NoError(t, os.Symlink(target, filepath.Join(home, "af-images", "sid")))
+	_, err = (&localAgentServer{inst: &Instance{Title: "s", ID: "sid"}}).PasteImage(pastedImageSamples[".png"])
+	require.Error(t, err, "a linked session folder is refused the same way")
+	assert.Contains(t, err.Error(), "not a real directory")
+	entries, _ = os.ReadDir(target)
+	assert.Len(t, entries, 1, "only their file is there")
+	info, err := os.Stat(target)
+	require.NoError(t, err)
+	assert.Equal(t, os.FileMode(0o755), info.Mode().Perm(), "a folder af does not own keeps its mode")
+}
