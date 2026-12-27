@@ -581,6 +581,42 @@ button:disabled,
   border-radius: 0;
   padding: 0;
 }
+.af-rail-project {
+  display: none;
+  align-items: center;
+  gap: var(--af-space-1);
+  min-width: 0;
+  min-height: calc(var(--af-space-4) + var(--af-space-3) + var(--af-space-1));
+  padding: 0 var(--af-space-1);
+  background: transparent;
+  color: var(--af-ink);
+  border: 0;
+  border-radius: var(--af-radius-control);
+  font: inherit;
+  font-size: var(--af-type-heading);
+  font-weight: 600;
+  cursor: pointer;
+}
+.af-rail-project-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.af-rail-project-slot .af-project-menu {
+  position: static;
+  min-width: 0;
+  max-width: none;
+  margin: 0 var(--af-space-2) var(--af-space-2);
+}
+@media (max-width: 768px), (pointer: coarse) and (max-height: 500px) and (max-width: 960px) {
+  .af-rail-head > .af-rail-title {
+    display: none;
+  }
+  .af-rail-head > .af-rail-project {
+    display: inline-flex;
+  }
+}
 .af-rail-head-actions {
   display: flex;
   align-items: center;

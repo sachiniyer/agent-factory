@@ -132,7 +132,9 @@ On a phone, selecting a terminal gives it the screen: one compact row holds
 choices, Sessions · Tasks · Config, session actions and tabs. Escape closes it and returns focus.
 **Toggle sessions** opens the rail drawer; selecting a session or tapping its
 backdrop closes it. Opening the drawer leaves the terminal in place at the same
-size. Tasks and Config keep their phone layouts.
+size. On a phone the drawer's heading is the project's name: tap
+it to unfold the project list in place, and tap a project to switch to it; the
+drawer stays open on that project's sessions. Tasks and Config keep their phone layouts.
 
 While the terminal owns the keyboard, one bottom row provides Ctrl, Alt, Esc,
 Tab, **^C**, **Paste** and **Arrows**, with 44px targets. Arrows replaces that row with arrow
