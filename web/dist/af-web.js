@@ -19272,6 +19272,7 @@ var AppShell = class {
       else this.openProjectMenu(true);
     });
     this.railProjectSlot = h("div", { class: "af-rail-project-slot" });
+    this.phone.addEventListener("change", () => this.closeRailProjectMenuOffPhone());
     for (const [wrap, btn] of [[this.projectSwitchWrap, this.projectSwitchBtn], [this.railProjectSlot, this.railProjectBtn], [this.railProjectBtn, this.railProjectBtn]]) {
       wrap.addEventListener("keydown", (e) => {
         if (e.key !== "Escape" || !this.projectMenuOpen) return;
@@ -20448,6 +20449,9 @@ var AppShell = class {
     } else {
       this.openProjectMenu();
     }
+  }
+  closeRailProjectMenuOffPhone() {
+    if (!this.phone.matches && this.railProjectSlot.contains(this.projectMenu)) this.closeProjectMenu();
   }
   /** Opens the one project menu under the app bar's switcher, or, from the
    *  phone drawer's heading (#8900), under that heading instead. */

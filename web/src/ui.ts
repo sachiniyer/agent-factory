@@ -1392,6 +1392,10 @@ export class AppShell {
       else this.openProjectMenu(true);
     });
     this.railProjectSlot = h("div", { class: "af-rail-project-slot" });
+    // Leaving the phone layout hides the drawer's button, so a list it opened
+    // closes and goes home (a session-first flip does this too, but the phone
+    // list view has none).
+    this.phone.addEventListener("change", () => this.closeRailProjectMenuOffPhone());
     // The drawer's button is a sibling of its slot, not inside it, so it gets
     // the handler too: Escape right after opening from the keyboard closes.
     for (const [wrap, btn] of [[this.projectSwitchWrap, this.projectSwitchBtn], [this.railProjectSlot, this.railProjectBtn], [this.railProjectBtn, this.railProjectBtn]] as [HTMLElement, HTMLElement][]) {
@@ -2679,6 +2683,10 @@ export class AppShell {
     } else {
       this.openProjectMenu();
     }
+  }
+
+  private closeRailProjectMenuOffPhone(): void {
+    if (!this.phone.matches && this.railProjectSlot.contains(this.projectMenu)) this.closeProjectMenu();
   }
 
   /** Opens the one project menu under the app bar's switcher, or, from the

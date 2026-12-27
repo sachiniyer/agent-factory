@@ -18,6 +18,7 @@ function harness() {
     railProjectBtn: el("button"),
     railProjectSlot: el(),
     closeFilterMenu: () => {},
+    phone: { matches: true },
   };
   self.projectSwitchWrap.append(self.projectSwitchBtn, self.projectMenu);
   self.projectMenu.hidden = true;
@@ -53,5 +54,23 @@ test("opening from the app bar while the drawer holds it brings it back first", 
     assert.equal(self.projectMenu.parentNode, self.projectSwitchWrap);
     assert.equal(self.projectSwitchBtn.getAttribute("aria-expanded"), "true");
     assert.equal(self.railProjectBtn.getAttribute("aria-expanded"), "false");
+  } finally { dom.restore(); }
+});
+
+test("leaving the phone layout closes a list the drawer opened, and leaves the app bar's alone", () => {
+  const dom = installFakeDom();
+  try {
+    const { self, open } = harness();
+    const offPhone = () => (AppShell.prototype as unknown as Record<string, (this: unknown) => void>).closeRailProjectMenuOffPhone!.call(self);
+    open(true);
+    offPhone(); // still a phone: nothing happens
+    assert.equal(self.projectMenu.parentNode, self.railProjectSlot);
+    self.phone.matches = false;
+    offPhone();
+    assert.equal(self.projectMenu.parentNode, self.projectSwitchWrap, "home again");
+    assert.equal(self.projectMenu.hidden, true);
+    open(false);
+    offPhone();
+    assert.equal(self.projectMenu.hidden, false, "the app bar's list stays open");
   } finally { dom.restore(); }
 });
