@@ -93,7 +93,7 @@ func (m *Manager) ArchiveSession(req ArchiveSessionRequest) (string, session.Ins
 // call this inside the per-session op-lock they already hold; m.mu is acquired
 // briefly under it, the same lock order the re-verify uses.
 func (m *Manager) fillArchivedTreeProjection(row *session.InstanceData) {
-	m.fillTreeProjection(row)
+	m.fillTreeProjectionFresh(row)
 }
 
 // archiveSessionGuarded is ArchiveSession with a sessionTeardownGuard evaluated

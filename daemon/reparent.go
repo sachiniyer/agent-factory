@@ -1,0 +1,216 @@
+package daemon
+
+// ReparentSession (#8899): move a session, with everything below it, under
+// another session of its project or to the top layer. The link is the
+// durable parent_id the create stamps; children keep theirs, so the subtree
+// moves with its root. report_to is mail routing and is never touched. The
+// tree is for display and routing and grants no authority, so the verb's
+// scope is the one every session verb has: the operator anywhere, a
+// sandbox credential inside its own project.
+
+import (
+	"context"
+	"fmt"
+	"net/http"
+	"strings"
+
+	"github.com/sachiniyer/agent-factory/agentproto"
+	"github.com/sachiniyer/agent-factory/session"
+)
+
+// Stable refusal leads, the same wire contract as the create's --parent
+// leads: net/rpc flattens handler errors to text, so the CLI maps these
+// prefixes to `sessions reparent`'s exit 2.
+const (
+	// ReparentTargetLead prefixes the refusal of a request that names no
+	// target, or more than one.
+	ReparentTargetLead = "reparent needs exactly one of"
+	// ReparentMissLead prefixes the refusal of a target that names nothing
+	// in the moved session's project.
+	ReparentMissLead = "reparent target names no session in this project"
+	// ReparentForeignLead prefixes the refusal of a target that lives in
+	// another project.
+	ReparentForeignLead = "reparent target is in another project"
+	// ReparentCycleLead prefixes the refusal of a move under the session
+	// itself or one of its descendants.
+	ReparentCycleLead = "reparent would create a cycle"
+	// ReparentNoIDLead prefixes the refusal of a session, moved or target,
+	// recorded before stable ids: parent_id cannot name it.
+	ReparentNoIDLead = "reparent target predates stable session ids"
+)
+
+// ReparentSessionRequest moves one session. ID wins over {Title, RepoID}.
+// Exactly one of ParentID (the web's stable id), Parent (the CLI's title,
+// resolved in the moved session's project) or Top is set.
+type ReparentSessionRequest struct {
+	ID       string `json:"id"`
+	Title    string `json:"title"`
+	RepoID   string `json:"repo_id"`
+	ParentID string `json:"parent_id,omitempty"`
+	Parent   string `json:"parent,omitempty"`
+	Top      bool   `json:"top,omitempty"`
+}
+
+// ReparentSessionResponse is the moved row with its tree projections.
+type ReparentSessionResponse struct {
+	Instance session.InstanceData `json:"instance"`
+}
+
+// ReparentSession is the operator's form of the verb.
+func (s *controlServer) ReparentSession(req ReparentSessionRequest, resp *ReparentSessionResponse) error {
+	return s.reparentSessionScoped(context.Background(), req, resp)
+}
+
+// reparentSessionScoped binds a sandbox credential to its project: the moved
+// session must be one of the project's, and the target resolves inside the
+// same project — a miss there is all a foreign target can be.
+func (s *controlServer) reparentSessionScoped(ctx context.Context, req ReparentSessionRequest, resp *ReparentSessionResponse) error {
+	if err := s.requireStateMutationAdmission(); err != nil {
+		return err
+	}
+	owner, isSandbox := sandboxOwner(ctx)
+	if isSandbox {
+		proj, inst, err := s.manager.authorizeSandboxSession(owner, req.ID, req.Title)
+		if err != nil {
+			return err
+		}
+		req.ID, req.Title, req.RepoID = inst.ID, inst.Title, proj.repoID
+	}
+	if err := validateRPCRepoID(req.RepoID); err != nil {
+		return err
+	}
+	data, err := s.manager.ReparentSession(req, isSandbox)
+	if err != nil {
+		return err
+	}
+	if isSandbox {
+		data = sandboxSafeInstanceData(data)
+	}
+	resp.Instance = data
+	return nil
+}
+
+// ReparentSession applies req and publishes every row whose place changed.
+func (m *Manager) ReparentSession(req ReparentSessionRequest, sandbox bool) (session.InstanceData, error) {
+	req.Parent = strings.TrimSpace(req.Parent)
+	req.ParentID = strings.TrimSpace(req.ParentID)
+	targets := 0
+	for _, set := range []bool{req.Parent != "", req.ParentID != "", req.Top} {
+		if set {
+			targets++
+		}
+	}
+	if targets != 1 {
+		return session.InstanceData{}, &mailError{http.StatusBadRequest, ReparentTargetLead + " parent_id, parent or top"}
+	}
+	// One move at a time: two moves checked concurrently could each pass
+	// the cycle walk against the other's old link and close a loop.
+	m.treeMu.Lock()
+	defer m.treeMu.Unlock()
+	inst, repoID, title, id, _, err := m.resolveActionSession(req.ID, req.Title, req.RepoID)
+	if err != nil {
+		return session.InstanceData{}, err
+	}
+	if inst == nil {
+		return session.InstanceData{}, fmt.Errorf("session %q is not loaded by the daemon", title)
+	}
+	if id == "" {
+		return session.InstanceData{}, &mailError{http.StatusConflict, fmt.Sprintf(
+			"%s: %q cannot be placed in the tree; recreate or archive it first", ReparentNoIDLead, title)}
+	}
+	parentID, err := m.resolveReparentTarget(req, repoID, id, title, sandbox)
+	if err != nil {
+		return session.InstanceData{}, err
+	}
+
+	// The lock order SetAttention keeps for a whole-row write: the op lock
+	// keeps it from checkpointing a handoff's provisional state, the row
+	// write lock orders it with the pause/resume checkpoints.
+	opLock := m.opLockFor(daemonInstanceKey(repoID, title))
+	opLock.Lock()
+	defer opLock.Unlock()
+	repoStartLock := m.startLockForRepo(repoID)
+	repoStartLock.Lock()
+	defer repoStartLock.Unlock()
+
+	previous := inst.TreeNode().ParentID
+	if previous != parentID {
+		inst.SetParentID(parentID)
+		rowLock := m.rowWriteLockForRepo(repoID)
+		rowLock.Lock()
+		err = persistInstanceData(repoID, inst.ToInstanceData())
+		rowLock.Unlock()
+		if err != nil {
+			inst.SetParentID(previous)
+			return session.InstanceData{}, fmt.Errorf("save the new parent of session %q: %w", title, err)
+		}
+	}
+	// The fresh fill also refreshes the row cache the publishes below
+	// resolve against.
+	out := inst.ToInstanceData().ForClients()
+	m.fillTreeProjectionFresh(&out)
+	if previous != parentID {
+		m.publishEvent(agentproto.EventSessionUpdated, inst.ToInstanceData())
+		// Rows under an archived moved session show under whatever it sits
+		// below, so they move too.
+		m.publishShownThrough(id)
+	}
+	return out, nil
+}
+
+// resolveReparentTarget resolves the new parent inside repoID and applies
+// the create's --parent refusals: a target outside the project, a miss, a
+// row without a stable id, and a cycle.
+func (m *Manager) resolveReparentTarget(req ReparentSessionRequest, repoID, movedID, movedTitle string, sandbox bool) (string, error) {
+	if req.Top {
+		return "", nil
+	}
+	name := req.Parent
+	var parentID string
+	if req.ParentID != "" {
+		name = req.ParentID
+		if _, _, ok := m.sessionRowByID(repoID, req.ParentID); ok {
+			parentID = req.ParentID
+		} else {
+			m.mu.Lock()
+			other, rid := m.trackedSessionByIDLocked(req.ParentID)
+			m.mu.Unlock()
+			if other != nil && rid != repoID && !sandbox {
+				return "", &mailError{http.StatusConflict, fmt.Sprintf(
+					"%s: %q lives in %s — the new parent must be a session in %q's project", ReparentForeignLead, other.Title, other.Path, movedTitle)}
+			}
+		}
+	} else {
+		id, _, found, err := m.sessionRowByTitle(repoID, req.Parent)
+		if err != nil {
+			return "", err
+		}
+		if found && id == "" {
+			return "", &mailError{http.StatusConflict, fmt.Sprintf(
+				"%s: %q cannot be a parent; recreate or archive it first", ReparentNoIDLead, req.Parent)}
+		}
+		if found {
+			parentID = id
+		} else if !sandbox {
+			if path := m.foreignTitlePath(req.Parent, repoID); path != "" {
+				return "", &mailError{http.StatusConflict, fmt.Sprintf(
+					"%s: %q lives in %s — the new parent must be a session in %q's project", ReparentForeignLead, req.Parent, path, movedTitle)}
+			}
+		}
+	}
+	if parentID == "" {
+		return "", &mailError{http.StatusNotFound, fmt.Sprintf(
+			"%s: %q — no session answers to it here. Sessions in this project: %s. Run `af sessions list` to see the fleet.",
+			ReparentMissLead, name, strings.Join(m.sessionTitlesForRepo(repoID), ", "))}
+	}
+	if parentID == movedID {
+		return "", &mailError{http.StatusConflict, fmt.Sprintf(
+			"%s: %s → %s — a session cannot be its own parent", ReparentCycleLead, movedTitle, movedTitle)}
+	}
+	if chain := m.parentChainToID(repoID, parentID, movedID); chain != nil {
+		return "", &mailError{http.StatusConflict, fmt.Sprintf(
+			"%s: %s → %s — a session cannot move under one of its own descendants",
+			ReparentCycleLead, strings.Join(chain, " → "), movedTitle)}
+	}
+	return parentID, nil
+}

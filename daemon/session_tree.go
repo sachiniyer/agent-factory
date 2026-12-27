@@ -82,6 +82,16 @@ func (m *Manager) fillTreeProjection(row *session.InstanceData) {
 	session.FillTreeRow(row, rows.index().Lookup)
 }
 
+// fillTreeProjectionFresh is fillTreeProjection against the rows as they
+// are now, for a caller that does not hold m.mu (a verb's own response); it
+// refreshes the cache on the way.
+func (m *Manager) fillTreeProjectionFresh(row *session.InstanceData) {
+	m.mu.Lock()
+	m.noteTreeRowsLocked()
+	m.mu.Unlock()
+	m.fillTreeProjection(row)
+}
+
 // rowsShownThrough lists the materialized rows whose shown_under walk
 // reaches id (against the cached row set — it runs from publishEvent): the rows directly under it, and the rows under archived
 // descendants of it that the walk passes through. They are exactly the rows
@@ -148,21 +158,24 @@ func (m *Manager) repointChildrenAfterDelete(repoID, deletedID, newParentID stri
 	if deletedID == "" {
 		return
 	}
-	// The rows whose shown_under changes, judged while the deleted row is
-	// still in the index: its children and the rows under archived ones.
-	affected := m.rowsShownThrough(deletedID)
 	m.mu.Lock()
 	m.noteTreeRowsLocked()
 	rows := m.treeRowsLocked(repoID)
+	var movedPending []session.InstanceData
 	for key, p := range m.pendingCreates {
 		if p.ParentID == deletedID {
 			// The create's commit adopts the pending row's link
 			// (manager_create.go), so the committed row lands re-pointed.
 			p.ParentID = newParentID
 			m.pendingCreates[key] = p
+			movedPending = append(movedPending, p)
 		}
 	}
 	m.mu.Unlock()
+	// The rows whose shown_under changes, judged while the deleted row is
+	// still in the cache and before any link moves: its children and the
+	// rows under archived ones.
+	affected := m.rowsShownThrough(deletedID)
 	for _, inst := range rows.insts {
 		if inst.TreeNode().ParentID == deletedID {
 			inst.SetParentID(newParentID)
@@ -177,5 +190,8 @@ func (m *Manager) repointChildrenAfterDelete(repoID, deletedID, newParentID stri
 	}
 	for _, inst := range affected {
 		m.publishEvent(agentproto.EventSessionUpdated, inst.ToInstanceData())
+	}
+	for _, p := range movedPending {
+		m.publishEvent(agentproto.EventSessionUpdated, p)
 	}
 }
