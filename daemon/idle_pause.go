@@ -53,6 +53,10 @@ import (
 // each only has to be honest about what it measures.
 var idlePauseCPUThreshold = 0.05
 
+// idlePauseResetLogAfter is how long a window must have been open for its
+// reset to be logged.
+const idlePauseResetLogAfter = time.Minute
+
 // idlePauseEvidence is one session's open measurement window: the daemon-side
 // instant every cheap condition was first observed holding, and the remote CPU
 // sample taken at that instant.
@@ -134,13 +138,13 @@ func onePerProject(inspect func(string) (*config.ResolvedConfig, error)) func(st
 // "the conditions must hold continuously" — a leg that flickers restarts the
 // measurement rather than pausing on a stale verdict.
 func (m *Manager) evaluateIdlePause(repoID string, inst *session.Instance, resolve func(string) (*config.ResolvedConfig, error)) {
-	// reset deletes the open window, logging WHICH leg killed it when one was
-	// actually open: a session whose conditions flicker gets one line per
-	// reset naming the leg, and a session that never opens a window stays
-	// silent — the evaluator's verdicts are diagnosable without spamming the
-	// steady state.
+	// reset deletes the open window, logging WHICH leg killed it when it had
+	// been open for idlePauseResetLogAfter: that is a session that looked idle
+	// and did not get to pause. A busy tree opens a window and loses it again
+	// tick after tick, and those resets were 44% of a daemon log (#8893).
 	reset := func(leg string) {
-		if _, had := idlePauseEvidenceMap.LoadAndDelete(inst); had {
+		if ev, had := idlePauseEvidenceMap.LoadAndDelete(inst); had &&
+			nowFunc().Sub(ev.(idlePauseEvidence).observedAt) >= idlePauseResetLogAfter {
 			log.InfoLog.Printf("session %q: idle-pause window reset — %s", inst.Title, leg)
 		}
 	}

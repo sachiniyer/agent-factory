@@ -392,6 +392,28 @@ func TestIdlePauseEvaluatorResetsOnAFlicker(t *testing.T) {
 	assert.False(t, inst.IsPaused(), "the window restarted — the stale verdict did not fire")
 }
 
+// A busy session loses a fresh window tick after tick, which logs nothing; one
+// that looked idle for a while and then did not pause says why (#8893).
+func TestIdlePauseResetIsLoggedOnlyForAnOldWindow(t *testing.T) {
+	fx := newIdlePauseFixture(t, "1h", "exit 0", "exit 0")
+	srv := newCPUScriptServer(t, []map[string]any{cpuReading(100, time.Now())})
+	inst := fx.hookInstance(t, srv, "reset-log")
+	m := &Manager{cfg: &config.Config{}, instances: map[string]*session.Instance{}}
+	info := captureInfo(t)
+	inst.SetStatusForTest(session.Running) // the leg that resets the window
+
+	open := func(ago time.Duration) {
+		idlePauseEvidenceMap.Store(inst, idlePauseEvidence{observedAt: nowFunc().Add(-ago)})
+		fx.evalOnce(m, inst)
+		_, have := idlePauseEvidenceMap.Load(inst)
+		require.False(t, have, "the reset happens either way")
+	}
+	open(10 * time.Second)
+	assert.NotContains(t, info.String(), "idle-pause window reset")
+	open(2 * idlePauseResetLogAfter)
+	assert.Contains(t, info.String(), "idle-pause window reset — agent not idle")
+}
+
 func TestIdlePauseEvaluatorSkipsPausedAndTransitioningRows(t *testing.T) {
 	fx := newIdlePauseFixture(t, "50ms", "exit 0", "exit 0")
 	srv := newCPUScriptServer(t, nil)
