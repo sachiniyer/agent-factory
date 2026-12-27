@@ -9487,6 +9487,7 @@ function wsScheme() {
 function sessionStreamEndpoint(sessionId, tabId, tab) {
   return {
     composerNewline: tab === 0,
+    imageSession: sessionId,
     url(token2, since) {
       const base = `${wsScheme()}//${window.location.host}/v1/sessions/${encodeURIComponent(sessionId)}/stream`;
       const params = new URLSearchParams();
@@ -10191,6 +10192,9 @@ var TerminalKeybar = class {
   observer;
   textarea;
   focused = false;
+  /** Set by a session terminal (#8902): sends images, or with none reads the
+   *  clipboard's images and falls back to the Paste sheet. */
+  images;
   physicalInput = false;
   onKeyDown = (event) => {
     this.physicalInput = event.key.length === 1 && !event.isComposing && event.keyCode !== 229;
@@ -10338,7 +10342,7 @@ var TerminalKeybar = class {
       }
     } catch {
     }
-    if (!this.disposed && this.focused) this.openPasteSheet(gesture);
+    if (!this.disposed && this.focused) this.images ? this.images(void 0, () => this.openPasteSheet(gesture), () => !this.disposed && this.focused) : this.openPasteSheet(gesture);
   }
   /**
    * Sends text through xterm's paste path: term.paste wraps the block in
@@ -10425,6 +10429,25 @@ var TerminalKeybar = class {
     const foot = document.createElement("div");
     foot.className = "af-modal-foot";
     const buttons = [cancel, send];
+    const images = this.images;
+    const input = document.createElement("input");
+    if (images && copy === PASTE_SHEET) {
+      input.type = "file";
+      input.accept = "image/png,image/jpeg,image/gif,image/webp";
+      input.multiple = true;
+      input.hidden = true;
+      input.addEventListener("change", () => {
+        const files = [...input.files ?? []];
+        this.closePasteSheet(false);
+        images(files);
+      });
+      const pick = document.createElement("button");
+      pick.type = "button";
+      pick.className = "af-ghost";
+      pick.textContent = "Choose photo";
+      pick.addEventListener("click", () => input.click());
+      buttons.unshift(pick);
+    }
     if (copy.retry) {
       const retry = document.createElement("button");
       retry.type = "button";
@@ -10437,6 +10460,7 @@ var TerminalKeybar = class {
       buttons.unshift(retry);
     }
     foot.append(...buttons);
+    if (input.type === "file") foot.append(input);
     const card = document.createElement("div");
     card.className = "af-modal-card";
     card.setAttribute("role", "dialog");
@@ -10553,6 +10577,30 @@ var TerminalKeybar = class {
 // src/terminal.ts
 var import_addon_fit = __toESM(require_addon_fit(), 1);
 var import_xterm = __toESM(require_xterm(), 1);
+
+// src/chunk_loader.ts
+function chunkLoader(load) {
+  let loaded = null;
+  let loading = null;
+  return (open, stillWanted, failed) => {
+    if (loaded) {
+      open(loaded);
+      return;
+    }
+    if (!loading) {
+      loading = load().then((m) => loaded = m, (e) => {
+        loading = null;
+        throw e;
+      });
+    }
+    loading.then((m) => {
+      if (stillWanted()) open(m);
+    }, failed);
+  };
+}
+function importLazyChunk(path) {
+  return import(new URL(path, import.meta.url).href);
+}
 
 // src/frame.ts
 var RESIZE_PAYLOAD_LEN = 4;
@@ -11120,6 +11168,19 @@ var TOUCH_PRESS_MAX_ROWS = 32;
 function terminalFontSize(phone) {
   return terminalFontSizeFor(phone);
 }
+var loadImagePaste = chunkLoader(() => importLazyChunk("./lazy/image-paste.js"));
+function takeImages(host, signal, images) {
+  const take = (e) => {
+    const d = e.clipboardData ?? e.dataTransfer;
+    if (!d?.types.includes("Files") || e.type == "paste" && d.getData("text")) return;
+    e.preventDefault();
+    if (e.type != "dragover") {
+      e.stopImmediatePropagation();
+      images([...d.files]);
+    }
+  };
+  for (const t of ["paste", "dragover", "drop"]) host.addEventListener(t, take, { capture: true, signal });
+}
 var AttachTerminal = class {
   constructor(container, token2, endpoint, cb) {
     this.container = container;
@@ -11173,6 +11234,16 @@ var AttachTerminal = class {
       // this terminal is one subscriber among the panes that pick it up.
       stepTerminalFontSize
     );
+    const sessionId = endpoint.imageSession;
+    if (sessionId) {
+      const target = { sessionId, token: token2, paste: (t) => this.keybar.sendPaste(t), notice: flashNotice, live: () => !this.stopped };
+      const images = this.keybar.images = (files, sheet, owned) => loadImagePaste(
+        (m) => void (files ? m.pasteImages(files, target) : m.pasteClipboardImages(target, sheet, owned)),
+        target.live,
+        sheet ?? (() => flashNotice("Image paste did not load"))
+      );
+      takeImages(container, this.imageListeners.signal, images);
+    }
     this.unsubscribeFontSizes = subscribeTerminalFontSizes(() => this.applyDeviceFontSize());
     this.mouseCaptureHint = document.createElement("div");
     this.mouseCaptureHint.className = "af-mouse-capture-hint";
@@ -11300,6 +11371,8 @@ var AttachTerminal = class {
     sheet: (copy) => this.keybar.openDictationSheet(copy)
   };
   enc = new TextEncoder();
+  /** Aborted on dispose: removes the image paste/drop listeners (#8902). */
+  imageListeners = new AbortController();
   // Type-ahead: what was typed while the socket was down, replayed on open
   // (#2811). Held here rather than dropped in send().
   pendingInput = new PendingInput();
@@ -11707,6 +11780,7 @@ var AttachTerminal = class {
    *  disconnects the observer, and disposes xterm (freeing its DOM/renderer). */
   dispose() {
     this.stopped = true;
+    this.imageListeners.abort();
     voiceInput().release(this.voiceTarget);
     this.keybar.dispose();
     this.releaseMidLine();
@@ -13052,30 +13126,6 @@ function openConfigAssistant(opts) {
     setError(copy.error);
   });
   return { close };
-}
-
-// src/chunk_loader.ts
-function chunkLoader(load) {
-  let loaded = null;
-  let loading = null;
-  return (open, stillWanted, failed) => {
-    if (loaded) {
-      open(loaded);
-      return;
-    }
-    if (!loading) {
-      loading = load().then((m) => loaded = m, (e) => {
-        loading = null;
-        throw e;
-      });
-    }
-    loading.then((m) => {
-      if (stillWanted()) open(m);
-    }, failed);
-  };
-}
-function importLazyChunk(path) {
-  return import(new URL(path, import.meta.url).href);
 }
 
 // src/move_modal_slot.ts
