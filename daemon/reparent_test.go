@@ -357,11 +357,15 @@ func TestKillMovesUpAChildCommittedDuringTheKill(t *testing.T) {
 		m.mu.Unlock()
 	}
 	t.Cleanup(func() { testHookKillBeforeLateRepoint = nil })
+	_, events := m.events.subscribe()
 
 	deleted, err := m.deleteSessionRecord(repoID, "tree-p", p.ID, nil, p.ToInstanceData())
 	require.NoError(t, err)
 	require.True(t, deleted)
 
+	ev := drainSessionEventFor(t, events, agentproto.EventSessionUpdated, c.ID)
+	assert.Equal(t, g.ID, ev.ParentID, "the late child's move is announced")
+	assert.Equal(t, g.ID, ev.ShownUnder)
 	assert.Equal(t, g.ID, c.TreeNode().ParentID, "the late child is moved up in memory")
 	assert.Equal(t, g.ID, storedParentID(t, repoID, c.ID), "and on disk")
 	m.mu.Lock()

@@ -143,7 +143,7 @@ func (m *Manager) ReparentSession(req ReparentSessionRequest, sandbox bool) (ses
 	// before the row lock (the documented order puts m.mu first): such a
 	// parent has no stored row yet, and its failure is announced by its own
 	// create rather than by a kill, so the re-check below skips it.
-	// ACCEPTED (#8905 review): a pending target whose create then fails leaves the move dangling (top layer), like a crash.
+	// A pending target whose create then fails leaves the move dangling (top layer), like a crash.
 	parentPending := m.isPendingCreateID(parentID)
 
 	// The re-check and the write share the repo row-write lock with every

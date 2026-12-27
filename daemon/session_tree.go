@@ -254,12 +254,12 @@ func (m *Manager) deleteRecordAndRepoint(storage *session.Storage, repoID, title
 	if testHookKillBeforeLateRepoint != nil {
 		testHookKillBeforeLateRepoint()
 	}
-	var late bool
+	var late []*session.Instance
 	m.mu.Lock()
 	for _, inst := range m.instances {
 		if inst != nil && inst.TreeNode().ParentID == stableID {
 			inst.SetParentID(newParentID)
-			late = true
+			late = append(late, inst)
 		}
 	}
 	for key, p := range m.pendingCreates {
@@ -277,7 +277,9 @@ func (m *Manager) deleteRecordAndRepoint(storage *session.Storage, repoID, title
 		}
 	}
 	m.mu.Unlock()
-	if late {
+	if len(late) > 0 {
+		// Unbounded, unlike the first acquire: the record is already gone, so a
+		// wedged writer can delay this return but cannot strand a tombstone (#1917).
 		rowLock.Lock()
 		written, perr = config.RepointRepoInstanceParents(repoID, stableID, newParentID)
 		rowLock.Unlock()
@@ -290,6 +292,9 @@ func (m *Manager) deleteRecordAndRepoint(storage *session.Storage, repoID, title
 	}
 	for _, inst := range affected {
 		m.publishTreeUpdate(view.repos[inst.ID], inst)
+	}
+	for _, inst := range late {
+		m.publishTreeUpdate(repoID, inst)
 	}
 	return true, nil
 }
