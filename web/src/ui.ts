@@ -2711,6 +2711,7 @@ export class AppShell {
       return;
     }
     const chrome = terminalChrome({
+      mailFocus: () => this.appControls.trigger,
       title: selected.title,
       placement: { detail: placementDetail(selected), remote: selected.placement?.kind === "remote" },
       copyLink: () => this.actions.copyLink(),
@@ -2824,22 +2825,29 @@ export class AppShell {
    *  (#8235). Each opening reads the selected session's project afresh from a
    *  lazy chunk; a read that lands after the list closed, or after the
    *  project, token or session chrome changed, is dropped. */
-  private mountMail(chrome: Pick<ReturnType<typeof terminalChrome>, "mail">, load = loadMailList): void {
+  private mountMail(chrome: Pick<ReturnType<typeof terminalChrome>, "mail" | "mailEntry">, load = loadMailList): void {
     const menu = chrome.mail;
     this.header.insertBefore(menu.el, this.appControls.el);
     let list: InstanceType<MailListModule["MailList"]> | null = null;
-    menu.trigger.addEventListener("click", () => {
-      if (menu.panel.hidden) return;
+    // A read commits only while this list is open. A session switch disposes
+    // this chrome, which closes it, so that is the whole guard.
+    const current = () => !menu.panel.hidden;
+    const fill = () => {
       const repo = this.mailRepo;
       const token = this.actions.readToken?.() ?? null;
-      const current = () => !menu.panel.hidden && this.terminalChrome?.mail === menu && this.mailRepo === repo && (this.actions.readToken?.() ?? null) === token;
+      if (token === null) return;
       const note = (text: string) => menu.panel.replaceChildren(h("p", { class: "af-answered-error" }, text));
-      if (repo === "" || token === null) return note("Could not load mail. Close and open this list to try again.");
       note("Loading…");
       load((m) => {
         list ??= new m.MailList(menu.panel);
         void list.open(repo, token, current);
       }, current, () => { if (current()) note("Could not load mail. Close and open this list to try again."); });
+    };
+    menu.trigger.addEventListener("click", () => { if (!menu.panel.hidden) fill(); });
+    chrome.mailEntry.addEventListener("click", () => {
+      this.appControls.close();
+      menu.open();
+      fill();
     });
   }
 

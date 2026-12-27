@@ -3997,9 +3997,21 @@ textarea[class] {
 .af-phone-pane-close {
   display: none;
 }
+.af-term-mail-entry {
+  display: none;
+}
 @media (max-width: 768px), (pointer: coarse) and (max-height: 500px) and (max-width: 960px) {
   .af-session-first .af-phone-pane-close:not([hidden]) {
     display: block;
+  }
+  .af-session-first .af-term-mail-entry {
+    display: block;
+  }
+  .af-session-first .af-term-mail-wrap {
+    display: contents;
+  }
+  .af-session-first .af-term-mail {
+    display: none;
   }
   .af-session-first :is(.af-split, .af-pane) {
     flex-grow: 1 !important;

@@ -21,8 +21,8 @@
 //     Also left out: questions, which have their own cards and answered list.
 //   - Bodies are untrusted: they are set as text (h() children are text nodes),
 //     never parsed as HTML.
-//   - Fencing: a read that lands after the list closed, after a newer read, or
-//     after the project or token on screen changed commits nothing.
+//   - Fencing: a read that lands after a newer read, or after the list closed
+//     or its session chrome was replaced, commits nothing.
 
 import { af, ApiError } from "./api.js";
 import { h } from "./dom.js";
@@ -118,9 +118,8 @@ export interface MailListDeps {
   read?: typeof readHumanMail;
 }
 
-/** Fills one disclosure panel. open() reads afresh; close() fences off any read
- *  still in flight. `current()` says whether the panel is still open on the
- *  same project and token — false drops the result. */
+/** Fills one disclosure panel. open() reads afresh; a read that is no longer
+ *  the newest, or lands when `current()` is false, commits nothing. */
 export class MailList {
   private read = 0;
 
@@ -128,8 +127,6 @@ export class MailList {
 
   async open(repoPath: string, token: string, current: () => boolean): Promise<void> {
     const read = ++this.read;
-    installCSS();
-    this.panel.replaceChildren(h("h2", { class: "af-mail-heading" }, MAIL_TITLE), h("p", { class: "af-mail-note" }, "Loading…"));
     let got: { messages: MailMessage[] } | { error: unknown };
     try {
       got = { messages: await (this.deps.read ?? readHumanMail)(repoPath, token) };
@@ -138,9 +135,5 @@ export class MailList {
     }
     if (read !== this.read || !current()) return;
     this.panel.replaceChildren(...mailContent(got));
-  }
-
-  close(): void {
-    this.read++;
   }
 }

@@ -116,23 +116,22 @@ test("a stale read commits nothing: a newer read wins, and a closed list stays a
 
 function mailShell(load: (open: (m: typeof import("./mail_list.js")) => void, still: () => boolean, failed: () => void) => void) {
   const header = document.createElement("div");
-  const appControls = { el: document.createElement("div") };
+  const appControls = { el: document.createElement("div"), trigger: document.createElement("button"), closed: 0, close() { this.closed++; } };
   header.append(appControls.el);
   const proto = AppShell.prototype as unknown as Record<string, (...a: unknown[]) => void>;
-  let token: string | null = "tok";
   const shell = {
     header, appControls, mailRepo: "/repo/a",
     terminalChrome: null as ReturnType<typeof terminalChrome> | null,
-    actions: { readToken: () => token },
+    actions: { readToken: () => "tok" },
   };
   const select = () => {
     shell.terminalChrome?.dispose();
-    const chrome = terminalChrome({ title: "worker", copyLink() {}, handoff() {}, proposal() {}, retry() {}, markDelivered() {}, clearAttention() {}, newTab() {} });
+    const chrome = terminalChrome({ mailFocus: () => appControls.trigger, title: "worker", copyLink() {}, handoff() {}, proposal() {}, retry() {}, markDelivered() {}, clearAttention() {}, newTab() {} });
     shell.terminalChrome = chrome;
     proto.mountMail.call(shell, chrome, load);
     return chrome;
   };
-  return { shell, select, setToken: (t: string | null) => (token = t) };
+  return { shell, select };
 }
 
 test("the button reads each time it opens, and Esc closes the list and returns the focus to it", async () => {
@@ -170,20 +169,62 @@ test("the button reads each time it opens, and Esc closes the list and returns t
   }
 });
 
-test("a read that lands after the session or token changed is dropped", async () => {
+// The shell's guard is "the list is open": a read that lands after the list
+// closed, or after a session switch disposed (and so closed) its chrome, is dropped.
+test("a read that lands after the list closed or the session changed is dropped", async () => {
   const { restore } = installFakeDom();
   try {
-    let release: (m: MailMessage[]) => void = () => {};
-    const read = () => new Promise<MailMessage[]>((r) => (release = r));
+    const releases: ((m: MailMessage[]) => void)[] = [];
+    const read = () => new Promise<MailMessage[]>((r) => releases.push(r));
     class Stub extends MailList { constructor(p: HTMLElement) { super(p, { read }); } }
     const mod = { MailList: Stub } as unknown as typeof import("./mail_list.js");
     const ui = mailShell((open) => open(mod));
     const chrome = ui.select();
+    const panel = fake(chrome.mail.panel);
+
     fake(chrome.mail.trigger).click();
-    ui.setToken("other");
-    release([msg("stale")]);
+    fake(chrome.mail.trigger).click();
+    assert.equal(panel.hidden, true, "closed again");
+    releases[0]([msg("after-close")]);
     await flush();
-    assert.equal(fake(chrome.mail.panel).textContent.includes("stale"), false);
+    assert.equal(panel.textContent.includes("after-close"), false, "a closed list is not filled");
+
+    fake(chrome.mail.trigger).click();
+    ui.select();
+    releases[1]([msg("after-switch")]);
+    await flush();
+    assert.equal(panel.textContent.includes("after-switch"), false, "a replaced session chrome is not filled");
+  } finally {
+    restore();
+  }
+});
+
+test("at phone width the session actions' entry opens the same list, and Esc focuses a visible control", async () => {
+  const { restore } = installFakeDom();
+  try {
+    let reads = 0;
+    const read = async () => { reads++; return [msg(`m${reads}`)]; };
+    class Stub extends MailList { constructor(p: HTMLElement) { super(p, { read }); } }
+    const mod = { MailList: Stub } as unknown as typeof import("./mail_list.js");
+    const ui = mailShell((open) => open(mod));
+    const chrome = ui.select();
+    const entry = fake(chrome.mailEntry);
+    assert.equal(entry.textContent, "Mail from agents");
+    assert.equal(entry.parentNode, fake(chrome.menu.panel), "it is one of the session's actions");
+
+    entry.click();
+    await flush();
+    assert.equal(ui.shell.appControls.closed, 1, "the More menu closes");
+    assert.equal(fake(chrome.mail.panel).hidden, false, "the list opens");
+    assert.equal(reads, 1);
+    assert.deepEqual(fake(chrome.mail.panel).querySelectorAll("details").map((d) => d.dataset.mailId), ["m1"]);
+
+    // The button is not shown at phone width, so the focus goes to More.
+    (chrome.mail.trigger as unknown as { offsetParent: unknown }).offsetParent = null;
+    const esc = new FakeEvent("keydown", { key: "Escape" });
+    chrome.answeredEscape(esc as unknown as KeyboardEvent);
+    assert.equal(fake(chrome.mail.panel).hidden, true);
+    assert.equal(document.activeElement, ui.shell.appControls.trigger as unknown);
   } finally {
     restore();
   }

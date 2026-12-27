@@ -8927,13 +8927,17 @@ function terminalChrome(opts) {
   mail.trigger.replaceChildren(icon("mail"));
   mail.el.className += " af-term-mail-wrap";
   mail.panel.className += " af-mail-menu";
+  const mailEntry = action("Mail from agents", "af-term-mail-entry", () => {
+  });
+  menu.panel.append(mailEntry);
   const answeredEscape = (event) => {
     if (event.key !== "Escape") return;
     const open = !answered.panel.hidden ? answered : !mail.panel.hidden ? mail : null;
     if (!open) return;
     event.preventDefault();
     event.stopPropagation();
-    open.close(open === mail);
+    open.close();
+    if (open === mail) (mail.trigger.offsetParent !== null ? mail.trigger : opts.mailFocus?.() ?? mail.trigger).focus();
   };
   document.addEventListener("keydown", answeredEscape, true);
   const head = h("div", { class: "af-term-head" }, titleBox, tabs, newTabs, attention.el, fontDecrease, fontIncrease, retry, menu.el);
@@ -8946,6 +8950,7 @@ function terminalChrome(opts) {
     voice: voice.button,
     answered,
     mail,
+    mailEntry,
     answeredEscape,
     retry,
     deliver,
@@ -21741,6 +21746,7 @@ var AppShell = class {
       return;
     }
     const chrome = terminalChrome({
+      mailFocus: () => this.appControls.trigger,
       title: selected.title,
       placement: { detail: placementDetail(selected), remote: selected.placement?.kind === "remote" },
       copyLink: () => this.actions.copyLink(),
@@ -21842,13 +21848,12 @@ var AppShell = class {
     const menu = chrome.mail;
     this.header.insertBefore(menu.el, this.appControls.el);
     let list = null;
-    menu.trigger.addEventListener("click", () => {
-      if (menu.panel.hidden) return;
+    const current = () => !menu.panel.hidden;
+    const fill = () => {
       const repo = this.mailRepo;
       const token2 = this.actions.readToken?.() ?? null;
-      const current = () => !menu.panel.hidden && this.terminalChrome?.mail === menu && this.mailRepo === repo && (this.actions.readToken?.() ?? null) === token2;
+      if (token2 === null) return;
       const note = (text) => menu.panel.replaceChildren(h("p", { class: "af-answered-error" }, text));
-      if (repo === "" || token2 === null) return note("Could not load mail. Close and open this list to try again.");
       note("Loading\u2026");
       load((m) => {
         list ??= new m.MailList(menu.panel);
@@ -21856,6 +21861,14 @@ var AppShell = class {
       }, current, () => {
         if (current()) note("Could not load mail. Close and open this list to try again.");
       });
+    };
+    menu.trigger.addEventListener("click", () => {
+      if (!menu.panel.hidden) fill();
+    });
+    chrome.mailEntry.addEventListener("click", () => {
+      this.appControls.close();
+      menu.open();
+      fill();
     });
   }
   /** Closes the answered list when an open question arrives that was not open

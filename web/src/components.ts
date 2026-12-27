@@ -164,7 +164,7 @@ export function applyTerminalPlacement(el: Pick<HTMLElement, "textContent" | "ti
 }
 
 /** One stable title/tab row; patching it never reparents a terminal. */
-export function terminalChrome(opts: { title: string; placement?: { detail: string; remote: boolean }; copyLink(): void; handoff(): void; proposal(): void; retry(): void; markDelivered(): void; clearAttention(): void; newTab(kind: "shell" | "vscode"): void; closePane?(): void; fontSizeStep?(delta: number): void; voiceTarget?(): VoiceTarget | null }) {
+export function terminalChrome(opts: { mailFocus?(): HTMLElement | null; title: string; placement?: { detail: string; remote: boolean }; copyLink(): void; handoff(): void; proposal(): void; retry(): void; markDelivered(): void; clearAttention(): void; newTab(kind: "shell" | "vscode"): void; closePane?(): void; fontSizeStep?(delta: number): void; voiceTarget?(): VoiceTarget | null }) {
   const menu = actionsDisclosure("More session actions");
   menu.trigger.replaceChildren(icon("ellipsis"));
   menu.trigger.title = "More session actions";
@@ -268,17 +268,23 @@ export function terminalChrome(opts: { title: string; placement?: { detail: stri
   mail.trigger.replaceChildren(icon("mail"));
   mail.el.className += " af-term-mail-wrap";
   mail.panel.className += " af-mail-menu";
+  // At phone width the button gives way to the session title: this entry in the
+  // session's actions (inside the app bar's More menu there) opens the same list.
+  const mailEntry = action("Mail from agents", "af-term-mail-entry", () => {});
+  menu.panel.append(mailEntry);
   const answeredEscape = (event: KeyboardEvent) => {
     if (event.key !== "Escape") return;
     const open = !answered.panel.hidden ? answered : !mail.panel.hidden ? mail : null;
     if (!open) return;
     event.preventDefault();
     event.stopPropagation();
-    open.close(open === mail);
+    open.close();
+    // Back to the button, or, where it is not shown (phone), the caller's control.
+    if (open === mail) (mail.trigger.offsetParent !== null ? mail.trigger : opts.mailFocus?.() ?? mail.trigger).focus();
   };
   document.addEventListener("keydown", answeredEscape, true);
   const head = h("div", { class: "af-term-head" }, titleBox, tabs, newTabs, attention.el, fontDecrease, fontIncrease, retry, menu.el);
-  return { head, title, placement, tabs, attention, voice: voice.button, answered, mail, answeredEscape, retry, deliver, handoff, proposal, closePane, actions, newTabs, newTerminal, newVSCode, docsShortcuts, tabUnavailable, menu,
+  return { head, title, placement, tabs, attention, voice: voice.button, answered, mail, mailEntry, answeredEscape, retry, deliver, handoff, proposal, closePane, actions, newTabs, newTerminal, newVSCode, docsShortcuts, tabUnavailable, menu,
     dispose: () => {
       voice.dispose(); voice.button.parentNode?.removeChild(voice.button); menu.dispose();
       answered.dispose(); answered.el.parentNode?.removeChild(answered.el);

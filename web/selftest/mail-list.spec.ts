@@ -14,7 +14,8 @@ import { openAfterInitialResync } from "./initial-resync";
 //   - a row opens to its body, as text — markup in a body stays text;
 //   - opening it marks nothing handled (an unhandled ListMail still has it all);
 //   - Esc closes it and returns the focus to the button;
-//   - it fits a phone width.
+//   - at phone width the button gives way to the title, and the More menu's
+//     entry opens the same list; Esc then focuses More.
 const sender = quietSession("probe-quiet-mail");
 
 interface Row {
@@ -82,10 +83,16 @@ test("mail from agents: a top-bar button opens a read-only list, newest first, o
   await expect(list).toBeHidden();
   await expect(button).toBeFocused();
 
-  // A phone width: the same button, the list across the screen.
+  // A phone width: the button gives its room to the session title, and the
+  // list opens from the app bar's More menu instead.
+  await page.setViewportSize({ width: 320, height: 700 });
+  await expect(button).toBeHidden();
+  const title = await page.locator(".af-appbar .af-term-title").boundingBox();
+  expect(title?.width ?? 0, "the session title keeps its room").toBeGreaterThan(0);
   await page.setViewportSize({ width: 390, height: 844 });
-  await expect(button).toBeVisible();
-  await button.click();
+  const more = page.locator(".af-appbar-more");
+  await more.click();
+  await page.locator(".af-appbar-tools").getByRole("button", { name: "Mail from agents", exact: true }).click();
   await expect(list).toBeVisible();
   await expect(rows).toHaveCount(3);
   const box = await list.boundingBox();
@@ -95,4 +102,5 @@ test("mail from agents: a top-bar button opens a read-only list, newest first, o
   await page.screenshot({ path: info.outputPath("mail-list-phone.png") });
   await page.keyboard.press("Escape");
   await expect(list).toBeHidden();
+  await expect(more, "the focus returns to a control that is shown").toBeFocused();
 });

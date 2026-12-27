@@ -11,7 +11,8 @@ consult the relevant notes below when preparing the announcement.
 ## The web lists mail from agents (#8235)
 
 - A **Mail from agents** button in the session top bar, after **Answered
-  questions**, opens a read-only list of the mail agents sent to `human` in the
+  questions** (on a phone, an entry of the same name in the app bar's **⋯**
+  menu), opens a read-only list of the mail agents sent to `human` in the
   selected session's project, newest first. A row opens to its body, shown as
   plain text.
 - It reads only when opened and reopened, through `ListMail` as the human, and
