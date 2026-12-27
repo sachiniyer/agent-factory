@@ -253,9 +253,13 @@ type LimitSighting struct {
 	// does not carry the banner names a different limit's wall and can never
 	// supply this one's reset (#6975 review).
 	BannerText string
-	// Superseded: a miss whose banners all sit above a later codex turn —
-	// positive evidence the wall is over (codexCurrentMatches, #8887).
+	// Superseded: a miss whose banners all sit above a later turn — positive
+	// evidence the wall is over (codexCurrentMatches #8887,
+	// claudeCurrentMatches #8890).
 	Superseded bool
+	// standing is a superseded claude screen's sighting without the history
+	// rule (Standing).
+	standing *LimitSighting
 }
 
 // NewLimitDetector builds a detector from per-agent detect-pattern overrides
@@ -329,15 +333,24 @@ func isLimitSighting(content, agent string, matchers map[string]agentLimitMatche
 	// The count covers every banner on screen, history included: its growth is
 	// what tells a new wall with a recurring phrase from residue (#8889).
 	count := len(matches)
-	if agent == tmux.ProgramCodex && count > 0 {
-		matches = codexCurrentMatches(content, matches, matcher.lineAnchored) // #8887
-		if len(matches) == 0 {
-			return LimitSighting{Superseded: true}
+	current := currentMatches(content, agent, matches, matcher.lineAnchored) // #8887, #8890
+	if count > 0 && len(current) == 0 {
+		s := LimitSighting{Superseded: true}
+		if agent == tmux.ProgramClaude { // the transcript may overrule the screen
+			standing := sightingOf(content, agent, matcher, matches, count, now, zoneKnown)
+			s.standing = &standing
 		}
+		return s
 	}
-	if len(matches) == 0 {
+	if len(current) == 0 {
 		return LimitSighting{}
 	}
+	return sightingOf(content, agent, matcher, current, count, now, zoneKnown)
+}
+
+// sightingOf fills the hit for the current matches; count is every anchored
+// banner on screen.
+func sightingOf(content, agent string, matcher agentLimitMatcher, matches [][]int, count int, now time.Time, zoneKnown bool) LimitSighting {
 	last := matches[len(matches)-1]
 	s := LimitSighting{
 		Hit:          true,

@@ -348,11 +348,13 @@ func (m *Manager) resumeLimitedSession(
 		settleAnswered()
 		return
 	}
-	// A codex wall behind a later turn on screen is over (#8887): settle it
-	// before either a plain resume or a new swap reaches a session that has
-	// finished. A committed swap is recovery of its own and still runs.
-	if (accountSwap == nil || !accountSwap.alreadySet) && m.codexWallBehindLaterTurn(inst, now) {
-		m.info().Printf("limit-blocked codex session %q shows a later turn below its wall; settled, af sent nothing", inst.Title)
+	// A codex or claude wall behind a later turn on screen is over (#8887,
+	// #8890): settle it before either a plain resume or a new swap reaches a
+	// session that has finished. A committed swap is recovery of its own and
+	// still runs. A plain claude resume is settled by selfResumeCheck instead,
+	// on its one capture of the screen.
+	if (accountSwap == nil || !accountSwap.alreadySet) && m.wallBehindLaterTurn(inst, accountSwap != nil, now) {
+		m.info().Printf("limit-blocked %s session %q shows a later turn below its wall; settled, af sent nothing", inst.ResolvedAgent(), inst.Title)
 		settleAnswered()
 		return
 	}
