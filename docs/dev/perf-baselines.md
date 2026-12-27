@@ -253,7 +253,7 @@ measured under its own `sessiondialogs_*` keys, like `movemodal_*`, so
 deterministic byte sum from `bundleBytes` in `scripts/perf/check.mjs` over the
 rebuilt `web/dist` after merging #8901's Configuration chunk and #8902's image
 paste chunk, three identical samples, margin baseline x 0.05. With the tree
-in, the shell is 292,780 gzip, under its unchanged budget. No other baseline
+in, the shell is 292,841 gzip, under its unchanged budget. No other baseline
 moves.
 
 ### Mermaid lazy chunk provenance (#6642)
