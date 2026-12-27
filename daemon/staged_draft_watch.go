@@ -249,7 +249,11 @@ func (m *Manager) raiseDueStagedDraftFlag(repoID, key string, instance *session.
 	stillDue := entry != nil && entry.due && !entry.closed && entry.attemptAt.Equal(attemptAt)
 	m.pausedMu.Unlock()
 	nowAttempt, status := instance.LastPromptDelivery()
-	if !stillDue || !reverifiableSendStatus(status) || !nowAttempt.Equal(attemptAt) ||
+	// A backend move that held the op lock replaced the instance (#8910): the
+	// staged send it watched was on the runtime that left, so the flag is
+	// void, and nothing is written over the moved row.
+	cur, curErr := m.trackedUnderOpLock(repoID, instance)
+	if curErr != nil || cur != instance || !stillDue || !reverifiableSendStatus(status) || !nowAttempt.Equal(attemptAt) ||
 		instance.GetLiveness() != session.LiveReady || instance.Attention() != nil {
 		m.clearStagedDraftDue(key, attemptAt)
 		return
