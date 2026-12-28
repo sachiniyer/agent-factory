@@ -226,6 +226,7 @@ func loadRepoInstanceData(repoID string) ([]session.InstanceData, error) {
 	if err != nil {
 		return nil, err
 	}
+	freshInstanceRowDecodes.Add(1)
 	var data []session.InstanceData
 	if err := json.Unmarshal(raw, &data); err != nil {
 		return nil, fmt.Errorf("failed to parse existing instances: %w", err)
