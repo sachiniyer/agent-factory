@@ -208,10 +208,18 @@ func startHTTPServer(manager *Manager, scheduler *taskScheduler, watchers *watch
 		sandboxEP = ep
 	}
 
+	// Ports of live local web tabs listen again once the sessions are restored
+	// (#8915), and again whenever the web listener comes up later, so a tab's own
+	// address answers before the web UI asks for it. In the background: binding
+	// never delays or fails startup, and it stops with the daemon.
+	stopTabPortBind := make(chan struct{})
+	go manager.keepWebTabPortsBound(cs, stopTabPortBind, webTabPortRebindEvery)
+
 	var closeOnce sync.Once
 	var closeErr error
 	return func() error {
 		closeOnce.Do(func() {
+			close(stopTabPortBind)
 			manager.setSandboxEndpointSocket("")
 			_ = sandboxEP.close()
 			// Stop route admission before closing the listeners. Close cancels
