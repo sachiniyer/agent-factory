@@ -124,8 +124,12 @@ func (m *Manager) findTitleConflictLocked(repoID, repoPath, title string, localT
 // git.TitlesCollide helper so the daemon's authoritative validation and the
 // TUI's naming pre-check stay in lockstep (#936).
 func (m *Manager) titlesCollide(a, b string) bool {
-	return git.TitlesCollide(a, b, m.cfg.BranchPrefix)
+	return titlesCollideFn(a, b, m.cfg.BranchPrefix)
 }
+
+// titlesCollideFn is a seam so a test can count pairwise title comparisons
+// alongside branchForTitleFn's derivations (#8917).
+var titlesCollideFn = git.TitlesCollide
 
 // validateTitleAvailableLocked refuses a title the create cannot have. It is
 // composed of three groups, kept in this order because their error precedence is
@@ -439,6 +443,11 @@ func (m *Manager) titleClaimsLocked(repoID, repoPath string, localTmux bool, dis
 		tmuxNames: make(map[string]struct{}),
 	}
 	add := func(title string, usesLocalTmux bool) {
+		// An empty-titled record never refuses a candidate: findTitleConflictLocked
+		// reports it as existing == "", which its callers read as "no conflict".
+		if title == "" {
+			return
+		}
 		c.folds[titleFoldKey(title)] = struct{}{}
 		c.branches[m.branchForTitle(title)] = struct{}{}
 		if localTmux && usesLocalTmux {
@@ -481,7 +490,7 @@ func (c *titleClaims) conflicts(m *Manager, title string) bool {
 		return false
 	}
 	name := tmux.SanitizedNameForRepo(title, c.repoPath)
-	if _, reserved := m.reservedTmuxNames[daemonInstanceKey(c.repoID, name)]; reserved {
+	if existing, reserved := m.reservedTmuxNames[daemonInstanceKey(c.repoID, name)]; reserved && existing != "" {
 		return true
 	}
 	_, ok := c.tmuxNames[name]

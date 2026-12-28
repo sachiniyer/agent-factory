@@ -40,8 +40,11 @@ func (m *Manager) worktreeHeldBranchesLocked(repoPath string, remote bool) map[s
 	return held
 }
 
+// branchForTitleFn is a seam so a test can count branch derivations (#8917).
+var branchForTitleFn = git.BranchForTitle
+
 func (m *Manager) branchForTitle(title string) string {
-	return git.BranchForTitle(m.cfg.BranchPrefix, title)
+	return branchForTitleFn(m.cfg.BranchPrefix, title)
 }
 
 // reserveUnsampledDeleteSeq tells reserveCreateWithWorktreeAdmission to take
