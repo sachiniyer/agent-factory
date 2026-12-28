@@ -147,7 +147,7 @@ func TestSessionTreeDrawsIndentAndFoldedMark(t *testing.T) {
 	assert.Contains(t, drawn, "!")
 }
 
-// "Move under…" offers the project's live sessions other than the moved one
+// "Move under…" offers the live sessions other than the moved one
 // and the sessions below it.
 func TestSessionTreeMoveUnderTargets(t *testing.T) {
 	s, by := newSessionTreeSidebar(t, demoTree)
@@ -316,13 +316,13 @@ func titlesOf(rows []string) []string {
 	return out
 }
 
-// "Move under…" offers the sessions of the moved session's project whichever
-// linked checkout they were created from — it compares the repository
-// identity the sessions record, not the checkout path — and never a session
-// of another project (#8909 Codex).
-func TestSessionTreeMoveUnderTargetsSpanLinkedCheckouts(t *testing.T) {
+// "Move under…" offers every live session the store holds — it is one
+// project's — whatever identity or path they record: a row written before
+// sessions recorded their repository identity keeps only its checkout path,
+// and the daemon still accepts it as a parent (#8919).
+func TestSessionTreeMoveUnderTargetsIgnoreRecordedPaths(t *testing.T) {
 	s := NewSidebar(store.NewProjection())
-	repo, checkoutA, checkoutB, other := t.TempDir(), t.TempDir(), t.TempDir(), t.TempDir()
+	repo, checkoutA, checkoutB := t.TempDir(), t.TempDir(), t.TempDir()
 	mk := func(title, path, identity string) *session.Instance {
 		inst, err := session.NewInstance(session.InstanceOptions{Title: title, Path: path, RepoIdentityPath: identity, Program: "test"})
 		require.NoError(t, err)
@@ -331,11 +331,11 @@ func TestSessionTreeMoveUnderTargetsSpanLinkedCheckouts(t *testing.T) {
 	}
 	moved := mk("from-a", checkoutA, repo)
 	mk("from-b", checkoutB, repo)
-	mk("elsewhere", other, other)
+	mk("no-identity", checkoutB, "")
 
 	var titles []string
 	for _, inst := range s.MoveUnderTargets(moved) {
 		titles = append(titles, inst.Title)
 	}
-	assert.Equal(t, []string{"from-b"}, titles)
+	assert.Equal(t, []string{"from-b", "no-identity"}, titles)
 }
