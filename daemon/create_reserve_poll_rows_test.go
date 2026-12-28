@@ -129,10 +129,11 @@ func TestReserveCreateSeesAnotherProjectsNewerHookRow(t *testing.T) {
 	require.Equal(t, f.repoA.WorkspacePath(), ownerRepo)
 	require.Equal(t, int64(1), freshInstanceRowDecodes.Load(), "only the rewritten file is decoded, once")
 
-	// And the whole reservation.
+	// And the whole reservation. Its refreshLocked loads the new row into
+	// m.instances, so the in-memory check refuses first, without the project
+	// path, as on master; the scan above pins the owner's path.
 	_, err = f.reserve(t, CreateSessionRequest{RepoPath: f.repoB.WorkspacePath(), Title: newTitle, Program: "claude", Backend: string(session.BackendHook)})
 	require.ErrorContains(t, err, "already maps to hook name")
-	require.ErrorContains(t, err, f.repoA.WorkspacePath())
 }
 
 // TestReserveCreateCorruptOwnFileRefusesAsBefore: the create's own project
