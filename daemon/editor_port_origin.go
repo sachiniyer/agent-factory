@@ -80,7 +80,9 @@ type editorPortOrigins struct {
 	// framers is, per owner, the web UI origins that minted its bootstraps, most
 	// recent first and at most maxFramersPerOwner: the only pages besides the port
 	// itself that may frame it (frameAncestors). Persisted with the allocation, so
-	// a pane still loads after a restart (#8915).
+	// a pane still loads after a restart (#8915). invalidate drops them in memory
+	// only; an owner that still holds its port gets the same origins back from the
+	// store after a restart.
 	framers map[string][]string
 	loaded  bool
 	servers map[int]*http.Server

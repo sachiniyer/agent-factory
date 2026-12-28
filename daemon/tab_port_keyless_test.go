@@ -17,10 +17,19 @@ import (
 )
 
 // setRequireToken publishes the live config with require_token set to on, the
-// same publication the control listener's gate reads.
+// same publication the control listener's gate reads, and records the default
+// loopback web listener as bound, as a serving daemon has it.
 func (f *webTabPortFixture) setRequireToken(on bool) {
 	c := *f.m.Config()
 	c.RequireToken = on
+	f.m.storeLivePosture(&c)
+	f.m.lifecycle.setTCPBound(c.ListenAddr)
+}
+
+// setListenAddr publishes the live config with network.listen_addr set to addr.
+func (f *webTabPortFixture) setListenAddr(addr string) {
+	c := *f.m.Config()
+	c.ListenAddr = addr
 	f.m.storeLivePosture(&c)
 }
 
@@ -235,6 +244,19 @@ func TestTabPortKeyless_ATokenKeepsTheKey(t *testing.T) {
 	refused("probation floor armed")
 	f.m.setTokenFloor(false)
 
+	// No control listener serves anyone: listen_addr empty, a tokenless network
+	// bind refused (#5137), or a listener configured but not bound.
+	f.setListenAddr("")
+	f.m.lifecycle.clearTCPBound()
+	refused("listen_addr empty")
+	f.setListenAddr("0.0.0.0:8443")
+	f.m.lifecycle.setTCPRefused("0.0.0.0:8443", "refused")
+	refused("tokenless network bind refused")
+	f.setListenAddr("127.0.0.1:8443")
+	f.m.lifecycle.clearTCPBound()
+	refused("listener configured but not bound")
+	f.setRequireToken(false)
+
 	rec := f.do(f.portA, navigation("/a/", "none"))
 	key := editorPortCookie(rec, editorPortCookieName(f.portA))
 	epoch := editorPortCookie(rec, editorPortEpochCookieName(f.portA))
@@ -306,6 +328,7 @@ func TestTabPortKeyless_LiveWebTabPortsAreBoundAtStartup(t *testing.T) {
 	gonePort, err := f.m.tabPortFor(f.cs, gone)
 	require.NoError(t, err)
 	warnings := captureWarnings(t)
+	f.setRequireToken(false)
 
 	var mu sync.Mutex
 	var tried []int
@@ -354,8 +377,27 @@ func TestTabPortKeyless_AClosedTabHasItsOwnWording(t *testing.T) {
 			return f.do(port, navigation("/", "none"))
 		}(),
 	} {
-		assert.Contains(t, rec.Body.String(), "was closed, archived or pointed at another address", name)
+		assert.Contains(t, rec.Body.String(), "was closed, archived or pointed off this machine", name)
 		assert.NotContains(t, rec.Body.String(), "reload the af web UI", name)
 		assert.Empty(t, rec.Header().Values("Content-Security-Policy"), name)
 	}
+}
+
+// With no control listener serving (listen_addr empty), nothing is bound at
+// startup and no port goes keyless.
+func TestTabPortKeyless_NoWebListenerBindsNothingAtStartup(t *testing.T) {
+	f := newWebTabPortFixture(t, "9100-9103")
+	f.setRequireToken(false)
+	f.setListenAddr("")
+	f.m.lifecycle.clearTCPBound()
+	var tried []int
+	f.restartPorts(func(p int) (net.Listener, error) {
+		tried = append(tried, p)
+		return freeListen(p)
+	})
+	f.m.bindWebTabPorts(f.cs)
+	assert.Empty(t, tried)
+	rec := f.do(f.portA, navigation("/a/", "none"))
+	assert.Equal(t, http.StatusUnauthorized, rec.Code)
+	assert.Nil(t, editorPortCookie(rec, editorPortCookieName(f.portA)))
 }

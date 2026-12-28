@@ -5,6 +5,7 @@ import (
 	"html"
 	"net/http"
 	"net/url"
+	"slices"
 
 	"github.com/sachiniyer/agent-factory/config"
 	"github.com/sachiniyer/agent-factory/log"
@@ -40,17 +41,22 @@ import (
 // to, so the entry happens once per navigation.
 const keylessEnteredParam = "entered"
 
-// webTabNeedsNoToken reports whether the control listener currently asks no peer
-// for the bearer token: require_token off and the upgrade-probation floor not
-// armed, read from the paired publication the control gate reads (servedPosture).
-// The loopback exemption does not count: behind tailscale serve every peer looks
-// like loopback. Anything unreadable keeps the key.
+// webTabNeedsNoToken reports whether the control listener currently serves every
+// peer without the bearer token: require_token off and the upgrade-probation floor
+// not armed, read from the paired publication the control gate reads
+// (servedPosture), and the listener configured, not refused, and bound. With
+// listen_addr empty or the bind refused no peer is served, so no port goes
+// keyless either. The loopback exemption does not count: behind tailscale serve
+// every peer looks like loopback. Anything unreadable keeps the key.
 func (m *Manager) webTabNeedsNoToken() bool {
-	if m == nil {
+	if m == nil || m.lifecycle == nil {
 		return false
 	}
 	cfg := m.servedPosture()
-	return cfg != nil && !cfg.RequireToken
+	if cfg == nil || cfg.RequireToken || cfg.ListenAddr == "" || config.ListenerBindRefusal(cfg) != "" {
+		return false
+	}
+	return m.lifecycle.snapshot().listeners.TCPBound
 }
 
 // keylessKey returns owner's keyless-entry key, minting it on first use.
@@ -75,13 +81,15 @@ func (cs *controlServer) enterWebTabKeyless(w http.ResponseWriter, r *http.Reque
 		writePoolPortExpired(w, http.StatusUnauthorized, true)
 		return
 	}
+	// The click-through comes first, so a cross-site page cannot tell a live tab
+	// from a gone one by what it may frame.
+	if !navigationFromThisSite(r, editorPortAllowedHosts(cs)) {
+		writeWebTabClickThrough(w, next)
+		return
+	}
 	sid, tabID, _ := parseWebTabPortOwner(owner)
 	if err := m.localWebTabPortRefusal(sid, tabID); err != nil {
 		writeWebTabGone(w)
-		return
-	}
-	if !navigationFromThisSite(r, editorPortAllowedHosts(cs)) {
-		writeWebTabClickThrough(w, next)
 		return
 	}
 	key, err := m.editorPorts.keylessKey(owner)
@@ -139,10 +147,10 @@ func writeWebTabClickThrough(w http.ResponseWriter, next string) {
 }
 
 // writeWebTabGone is the notice for a port whose web tab was closed, archived or
-// pointed elsewhere, where reloading the web UI does not bring it back.
+// pointed at a target off this machine's loopback, where reloading the web UI does not bring it back.
 func writeWebTabGone(w http.ResponseWriter) {
 	writePoolPortNotice(w, 0, "Web tab closed",
-		"This web tab was closed, archived or pointed at another address. Open it again from its session in the af web UI.")
+		"This web tab was closed, archived or pointed off this machine. Open it again from its session in the af web UI.")
 }
 
 // writePoolPortNotice is a notice page anyone may frame, like the expired notice:
@@ -163,22 +171,29 @@ func (m *Manager) bindWebTabPorts(cs *controlServer) {
 	if m == nil || m.editorPorts == nil {
 		return
 	}
-	pool, err := config.ParseTabOriginPorts(m.Config().TabOriginPorts)
-	if err != nil || len(pool) == 0 {
+	var err error
+	if !m.webTabNeedsNoToken() {
+		// Keyed ports answer nothing useful before the web UI mints a key, and with
+		// no tokenless listener serving there is nothing to reopen without one.
 		return
 	}
-	inPool := map[int]bool{}
-	for _, p := range pool {
-		inPool[p] = true
+	inPool := func(port int) bool {
+		pool, err := config.ParseTabOriginPorts(m.Config().TabOriginPorts)
+		return err == nil && slices.Contains(pool, port)
 	}
 	e := m.editorPorts
 	for owner, port := range e.snapshotAlloc() {
 		sid, tabID, ok := parseWebTabPortOwner(owner)
-		if !ok || !inPool[port] || m.localWebTabPortRefusal(sid, tabID) != nil {
+		if !ok || !inPool(port) || m.localWebTabPortRefusal(sid, tabID) != nil {
 			continue
 		}
 		e.mu.Lock()
-		err := e.serveLocked(cs, port)
+		// Re-checked under e.mu: a pool change or reassignment since the snapshot
+		// must not leave a port bound that is no longer this owner's.
+		err = nil
+		if e.alloc[owner] == port && inPool(port) {
+			err = e.serveLocked(cs, port)
+		}
 		e.mu.Unlock()
 		if err != nil {
 			log.WarningLog.Printf("tab origin ports: web tab %s/%s keeps its port %d but it could not be bound at startup: %v", sid, tabID, port, err)

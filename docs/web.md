@@ -926,8 +926,8 @@ just as the first use did, so without the key the URL is worth nothing. Keys are
 bootstraps again. The path `/_af/editor-bootstrap` is reserved on these ports.
 
 **On an install that needs no token, a web tab's own address just opens.** When
-`network.require_token` is off (the default, and not held on by an upgrade in progress), the web
-UI opens with no login and the shared `/v1/webtab/` address already serves every tab to anyone
+`network.require_token` is off (the default, and not held on by an upgrade in progress) and the
+web UI is being served (`network.listen_addr` is set, bound and not refused), the web UI opens with no login and the shared `/v1/webtab/` address already serves every tab to anyone
 who can reach the daemon. A web tab's port then lets a browser in without a key: opening the
 tab's address in another browser, a Home Screen app or on another device works, and so does a
 tab left open across a daemon restart. The port sets its key cookie, clears storage left by a
@@ -941,10 +941,10 @@ needs the key from the web UI as before, and turning it on applies to the next r
 ports always need the key: they serve a shell.
 
 The web UI addresses allowed to frame a tab are kept with its port, and the ports of live local
-web tabs listen again when the daemon starts, so an open pane keeps working after a restart. A
+web tabs listen again when the daemon starts on such an install, so an open pane keeps working after a restart. A
 port that cannot be bound then is logged, and that tab waits for the web UI to ask for it again.
-A tab that was closed, archived or pointed at another address says so on its port; reloading the
-web UI does not bring it back.
+A tab that was closed, archived or pointed at a target off this machine says so on its port;
+reloading the web UI does not bring it back.
 
 **A reassigned port never shows a previous session's storage.** Browser storage belongs to the
 origin, and an origin is a port, so when a full pool hands the port of an archived or gone
@@ -1010,8 +1010,8 @@ is the same site, so:
 - a pool port may be framed only by itself and by the web UI addresses that opened it
   (`Content-Security-Policy: frame-ancestors`), so a page on another port cannot frame an
   editor and overlay it. The exceptions are af's notices ("address expired", "web tab
-  closed"), which any page may frame: they are what a pane shows once its key went stale or
-  its tab is gone, and they hold nothing. A web UI
+  closed", "cookies are off"), which any page may frame: they are what a pane shows once its
+  key went stale, its tab is gone or its cookie was refused, and they hold nothing. A web UI
   opened at an IPv6 literal gets no tab addresses at all, since a `frame-ancestors` policy
   cannot name one: open it at a host name or an IPv4 address;
 - the web UI itself may be framed only by itself and by the origins in
