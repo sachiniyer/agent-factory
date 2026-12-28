@@ -1054,6 +1054,31 @@ button:disabled,
 .af-row-selected .af-row-title {
   font-weight: 600;
 }
+.af-row {
+  padding-left: calc(var(--af-space-2) + var(--af-depth, 0) * var(--af-space-4));
+}
+.af-row .af-row-fold.af-ghost {
+  display: inline-flex;
+  align-items: center;
+  align-self: center;
+  flex: 0 0 auto;
+  gap: var(--af-space-1);
+  min-width: calc(var(--af-space-4) + var(--af-space-3) + var(--af-space-1));
+  padding: 0 var(--af-space-1);
+  color: var(--af-ink-muted);
+  font-size: var(--af-type-caption);
+  border: 0;
+  background: transparent;
+}
+.af-row .af-row-fold.af-ghost:hover {
+  background: var(--af-surface-raised);
+}
+.af-row-fold[aria-expanded=false] .af-row-fold-chevron {
+  transform: rotate(-90deg);
+}
+.af-row-fold .af-dot-attention {
+  animation: none;
+}
 .af-row-selected::before {
   content: "";
   position: absolute;
@@ -2859,6 +2884,7 @@ body[data-project-color] [data-af-theme=dark] {
   .af-row {
     padding-top: var(--af-space-2);
     padding-bottom: var(--af-space-2);
+    padding-left: calc(var(--af-space-2) + min(var(--af-depth, 0), 3) * var(--af-space-3));
   }
   .af-modal-backdrop {
     padding: var(--af-space-2);

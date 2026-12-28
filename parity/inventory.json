@@ -667,7 +667,8 @@
         "status": "no"
       },
       "web": {
-        "status": "no"
+        "status": "yes",
+        "pointer": "web/src/reparent_modal.ts reparentModal — \"Move under…\" in a live session's action menu (web/src/ui.ts sessionActionButtons -> web/src/index.ts openReparentModal) -> reparentSession (ReparentSession with parent_id or top); the rail nests by shown_under (web/src/session_tree.ts sessionTree)"
       },
       "cli": {
         "status": "yes",
@@ -675,7 +676,7 @@
       },
       "verdict": "real-gap",
       "issue": "#8899",
-      "notes": "Slice 1 of #8899 ships the daemon verb, the shown_under row projection and the CLI. The web move control is slice 2 and the TUI is slice 3 (#8449 parity); both build on POST /v1/ReparentSession and shown_under."
+      "notes": "Slice 1 of #8899 ships the daemon verb, the shown_under row projection and the CLI; slice 2 the web tree and its \"Move under…\" dialog. The TUI is slice 3 (#8449 parity), building on POST /v1/ReparentSession and shown_under."
     },
     {
       "id": "session.attention.signal",
@@ -2437,6 +2438,7 @@
       "HandoffSessionV2": "session.handoff",
       "CheckSessionMove": "session.handoff.backend",
       "HandoffSessionBackend": "session.handoff.backend",
+      "ReparentSession": "session.reparent",
       "KillSession": "session.kill",
       "ListBackends": "backend.list",
       "ListDirectory": "project.browse",
@@ -3528,6 +3530,11 @@
       }
     },
     "web_rpcs": {
+      "ReparentSession": {
+        "parent": {
+          "ok": "The web names the new parent by its stable id (parent_id), as the contract on #8899 asks: titles can repeat after a kill. parent (a title) is the CLI's selector."
+        }
+      },
       "ListMail": {
         "from": {
           "ok": "The list shows every agent's mail to the human; it filters out the daemon's notices in the browser, which a single from value cannot express."

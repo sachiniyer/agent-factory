@@ -81,6 +81,7 @@ export type NavAction =
   | { kind: "closeModal" }
   | { kind: "openKeys" }
   | { kind: "select"; id: string }
+  | { kind: "fold"; open: boolean }
   | { kind: "attach" }
   | { kind: "toRail" }
   | { kind: "switchTab"; index: number }
@@ -243,6 +244,18 @@ export const KEY_BINDINGS: readonly KeyBinding[] = [
       );
       return next ? { kind: "select", id: next } : { kind: "none" };
     },
+  },
+  // The rail is a tree (#8899): → shows the rows under the selected row, ← folds
+  // them. A row with nothing below ignores both.
+  {
+    group: "navigation",
+    chords: [
+      { key: "ArrowRight", label: "→" },
+      { key: "ArrowLeft", label: "←" },
+    ],
+    description: "Show or fold the sessions under the selected one",
+    when: onRailSessionsSelected,
+    action: (chord) => ({ kind: "fold", open: chord.key === "ArrowRight" }),
   },
   // View switching: [ / ] cycle the top-level view. Rail-mode ONLY — a modal
   // owns the keyboard (every other row's when starts there) and a focused

@@ -108,7 +108,7 @@ export function clearToken(): void {
  * next load resumes silently once the daemon is back.
  */
 export function shouldForgetToken(e: unknown): boolean {
-  return e instanceof ApiError && (e.status === 401 || e.status === 403);
+  return isApiError(e) && (e.status === 401 || e.status === 403);
 }
 
 /**
@@ -229,20 +229,29 @@ export class ApiError extends Error {
   }
 }
 
+/** Whether `e` is an ApiError, judged by its fields rather than `instanceof`: a
+ *  lazy chunk bundles its own copy of this module, so its ApiError is another
+ *  class, and the shell must still read its status and code (#8906). */
+export function isApiError(e: unknown): e is ApiError {
+  if (e instanceof ApiError) return true;
+  const r = e as Partial<ApiError> | null;
+  return e instanceof Error && typeof r?.status === "number" && typeof r.code === "string" && typeof r.daemonRejected === "boolean";
+}
+
 export function isMutationCommittedError(e: unknown): e is ApiError {
-  return e instanceof ApiError && e.code === MUTATION_COMMITTED_ERROR_CODE &&
+  return isApiError(e) && e.code === MUTATION_COMMITTED_ERROR_CODE &&
     e.status !== 502 && e.status !== 504;
 }
 
 /** The daemon refused a rebind because the project is no longer bound to the
  *  root the caller expected — a definitive refusal, never an unknown outcome. */
 export function isProjectReboundError(e: unknown): e is ApiError {
-  return e instanceof ApiError && e.daemonRejected && e.code === PROJECT_REBOUND_ERROR_CODE;
+  return isApiError(e) && e.daemonRejected && e.code === PROJECT_REBOUND_ERROR_CODE;
 }
 
 /** Only a definitive daemon refusal permits an immediate mutation retry. */
 export function isMutationOutcomeUncertain(e: unknown): boolean {
-  return isMutationCommittedError(e) || !(e instanceof ApiError) || !e.daemonRejected;
+  return isMutationCommittedError(e) || !isApiError(e) || !e.daemonRejected;
 }
 
 /**
