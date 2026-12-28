@@ -421,28 +421,6 @@ func indexOfNavStop(stops []sidebarNavStop, selectedIdx int, sel SidebarItem) in
 	return -1
 }
 
-func firstNavStopAtOrAfterInstance(stops []sidebarNavStop, itemIndex int) int {
-	for i, stop := range stops {
-		if !stop.isTab || stop.tab.itemIndex >= itemIndex {
-			return i
-		}
-	}
-	return -1
-}
-
-func lastTabStopBeforeInstance(stops []sidebarNavStop, itemIndex int) int {
-	last := -1
-	for i, stop := range stops {
-		if !stop.isTab {
-			break
-		}
-		if stop.tab.itemIndex < itemIndex {
-			last = i
-		}
-	}
-	return last
-}
-
 func (s *Sidebar) selectTabStop(stop sidebarTabStop) bool {
 	instances := s.proj.GetInstances()
 	if stop.itemIndex < 0 || stop.itemIndex >= len(instances) {
@@ -533,6 +511,11 @@ func (s *Sidebar) tryMoveVerticalNavStop(dir int) bool {
 	if cur := indexOfNavStop(stops, s.selectedIdx, sel); cur >= 0 {
 		target = cur + dir
 	} else if sel.Kind == SectionInstances && !sel.IsTab {
+		ranks := s.drawnSessionRanks()
+		rank, drawn := ranks[sel.ItemIndex]
+		if !drawn {
+			return false
+		}
 		if dir > 0 {
 			instances := s.proj.GetInstances()
 			if s.treeCollapsed != nil && sel.ItemIndex >= 0 && sel.ItemIndex < len(instances) &&
@@ -548,12 +531,12 @@ func (s *Sidebar) tryMoveVerticalNavStop(dir int) bool {
 				// session instead of trapping on the folded row. Until that
 				// fallback runs there is no such stop, so target stays -1 and the
 				// fallback reveals it.
-				target = firstNavStopAtOrAfterInstance(stops, sel.ItemIndex+1)
+				target = firstNavStopAtOrAfterRank(stops, ranks, rank+1)
 			} else {
-				target = firstNavStopAtOrAfterInstance(stops, sel.ItemIndex)
+				target = firstNavStopAtOrAfterRank(stops, ranks, rank)
 			}
 		} else {
-			target = lastTabStopBeforeInstance(stops, sel.ItemIndex)
+			target = lastTabStopBeforeRank(stops, ranks, rank)
 		}
 	}
 

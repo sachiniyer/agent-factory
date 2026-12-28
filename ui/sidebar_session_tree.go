@@ -101,16 +101,19 @@ func (s *Sidebar) ToggleTreeFold() bool {
 
 // MoveUnderTargets is what "Move under…" offers for moved: the live
 // sessions of its project other than itself and the sessions below it, in
-// list order.
+// list order. The project is the repository identity the sessions record,
+// so sessions created from different linked checkouts of one repository are
+// offered to each other.
 func (s *Sidebar) MoveUnderTargets(moved *session.Instance) []*session.Instance {
 	if moved == nil || moved.ID == "" {
 		return nil
 	}
 	instances := s.proj.GetInstances()
 	live, _ := partitionByArchived(instances)
+	project := sessionProjectKey(moved)
 	var same []int
 	for _, idx := range live {
-		if instances[idx].Path == moved.Path {
+		if sessionProjectKey(instances[idx]) == project {
 			same = append(same, idx)
 		}
 	}
@@ -119,6 +122,56 @@ func (s *Sidebar) MoveUnderTargets(moved *session.Instance) []*session.Instance 
 		targets = append(targets, instances[same[k]])
 	}
 	return targets
+}
+
+// sessionProjectKey is the project a session belongs to: its repository
+// identity root (the same for every linked checkout of one repository), or
+// its path when no identity was recorded.
+func sessionProjectKey(inst *session.Instance) string {
+	if id := inst.GetRepoIdentityPath(); id != "" {
+		return id
+	}
+	return inst.Path
+}
+
+// drawnSessionRanks is each drawn live session row's place in the session
+// tree's drawn order, by projection index (#8899). The tab stops are in that
+// order, so a title row finds its neighbours by rank, never by projection
+// index: the two orders differ once a child is drawn under its parent.
+func (s *Sidebar) drawnSessionRanks() map[int]int {
+	instances := s.proj.GetInstances()
+	live, _, _ := s.shownPartition()
+	ranks := make(map[int]int, len(live))
+	for k, d := range s.sessionTreeRows(instances, live) {
+		ranks[live[d.Index]] = k
+	}
+	return ranks
+}
+
+// firstNavStopAtOrAfterRank is the first stop from the session drawn at rank
+// on: its own first tab, else the next drawn session's, else the first
+// archived row (the archived stops follow every live one).
+func firstNavStopAtOrAfterRank(stops []sidebarNavStop, ranks map[int]int, rank int) int {
+	for i, stop := range stops {
+		if !stop.isTab || ranks[stop.tab.itemIndex] >= rank {
+			return i
+		}
+	}
+	return -1
+}
+
+// lastTabStopBeforeRank is the last tab stop of the sessions drawn above rank.
+func lastTabStopBeforeRank(stops []sidebarNavStop, ranks map[int]int, rank int) int {
+	last := -1
+	for i, stop := range stops {
+		if !stop.isTab {
+			break
+		}
+		if ranks[stop.tab.itemIndex] < rank {
+			last = i
+		}
+	}
+	return last
 }
 
 // treeOpenIDs lists the unfolded rows, for tests.

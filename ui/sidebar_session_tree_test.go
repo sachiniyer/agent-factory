@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -243,4 +244,98 @@ func TestSessionTreeNavigationFollowsTheDrawnOrder(t *testing.T) {
 		s.Down()
 	}
 	assert.Equal(t, []string{"parent", "child", "late", "other"}, walked, "an open tree is walked as drawn")
+}
+
+// Down and Up from a session's title row (where z leaves the cursor) follow
+// the drawn tree, not the list order (#8909 Codex): the list here is parent,
+// other, child — child drawn under parent, so the drawn order is parent,
+// child, other once parent is unfolded. Down from a title lands on its own
+// first tab; Up lands on the previous drawn session.
+func TestSessionTreeTitleRowNavigationFollowsTheDrawnOrder(t *testing.T) {
+	for _, unfolded := range []bool{false, true} {
+		t.Run(fmt.Sprintf("unfolded=%v", unfolded), func(t *testing.T) {
+			s, by := newSessionTreeSidebar(t, [][2]string{{"parent", ""}, {"other", ""}, {"child", "parent"}})
+			s.SetSize(40, 40)
+			drawn := []string{"parent", "other"}
+			if unfolded {
+				s.SetSelectedInstance(indexOf(s, by["parent"]))
+				require.True(t, s.ToggleTreeFold())
+				drawn = []string{"parent", "child", "other"}
+			}
+			require.Equal(t, drawn, titlesOf(sessionRows(s)))
+			for k, title := range drawn {
+				s.SetSelectedInstance(indexOf(s, by[title]))
+				require.False(t, s.rawSelection().IsTab, "the cursor starts on %s's title row", title)
+				s.Down()
+				assert.Equal(t, title, s.GetSelectedInstance().Title, "Down from %s's title lands on its own first tab", title)
+
+				s.SetSelectedInstance(indexOf(s, by[title]))
+				s.Up()
+				want := title
+				if k > 0 {
+					want = drawn[k-1]
+				}
+				assert.Equal(t, want, s.GetSelectedInstance().Title, "Up from %s's title", title)
+			}
+		})
+	}
+}
+
+// A title row whose session has no stops of its own (an operation in
+// flight) moves to the next or previous drawn session, and at the end of the
+// drawn list Down goes into the Archived section.
+func TestSessionTreeTitleRowWithoutStopsAndIntoArchived(t *testing.T) {
+	s, by := newSessionTreeSidebar(t, [][2]string{{"parent", ""}, {"other", ""}, {"child", "parent"}})
+	addTestInstance(s, archTestInstance(t, "put-away", session.Archived))
+	s.SetSize(40, 40)
+	s.SetSelectedInstance(indexOf(s, by["parent"]))
+	require.True(t, s.ToggleTreeFold())
+	require.Equal(t, []string{"parent", "child", "other"}, titlesOf(sessionRows(s)))
+
+	by["child"].SetInFlightOpForTest(session.OpCreating)
+	s.SetSelectedInstance(indexOf(s, by["child"]))
+	s.Down()
+	assert.Equal(t, "other", s.GetSelectedInstance().Title, "Down from a stopless title goes to the next drawn session")
+	s.SetSelectedInstance(indexOf(s, by["child"]))
+	s.Up()
+	assert.Equal(t, "parent", s.GetSelectedInstance().Title, "Up goes to the previous drawn session")
+
+	by["child"].SetInFlightOpForTest(session.OpNone)
+	by["other"].SetInFlightOpForTest(session.OpCreating)
+	s.SetSelectedInstance(indexOf(s, by["other"]))
+	s.Down()
+	sel := s.rawSelection()
+	assert.Equal(t, SectionArchived, sel.Kind, "Down from the last drawn title goes into Archived")
+}
+
+func titlesOf(rows []string) []string {
+	out := make([]string, len(rows))
+	for i, r := range rows {
+		out[i] = strings.SplitN(r, "@", 2)[0]
+	}
+	return out
+}
+
+// "Move under…" offers the sessions of the moved session's project whichever
+// linked checkout they were created from — it compares the repository
+// identity the sessions record, not the checkout path — and never a session
+// of another project (#8909 Codex).
+func TestSessionTreeMoveUnderTargetsSpanLinkedCheckouts(t *testing.T) {
+	s := NewSidebar(store.NewProjection())
+	repo, checkoutA, checkoutB, other := t.TempDir(), t.TempDir(), t.TempDir(), t.TempDir()
+	mk := func(title, path, identity string) *session.Instance {
+		inst, err := session.NewInstance(session.InstanceOptions{Title: title, Path: path, RepoIdentityPath: identity, Program: "test"})
+		require.NoError(t, err)
+		addTestInstance(s, inst)
+		return inst
+	}
+	moved := mk("from-a", checkoutA, repo)
+	mk("from-b", checkoutB, repo)
+	mk("elsewhere", other, other)
+
+	var titles []string
+	for _, inst := range s.MoveUnderTargets(moved) {
+		titles = append(titles, inst.Title)
+	}
+	assert.Equal(t, []string{"from-b"}, titles)
 }
