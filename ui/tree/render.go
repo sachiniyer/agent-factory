@@ -38,6 +38,9 @@ type InstanceRenderer struct {
 	// be armed": every other render (and every pre-wiring test) is unchanged.
 	namingTitleRejected func(*session.Instance) bool
 
+	// treeMark is the next row's place in the session tree (render_tree.go).
+	treeMark TreeMark
+
 	// now supplies wall time for limit-reset and idle-age labels. Production uses
 	// time.Now; deterministic app-model stills replace it through SetNowForTest.
 	now func() time.Time
@@ -89,14 +92,15 @@ const branchIcon = "⎇"
 // no arrow zone then. Kept next to Render so the prefix layout and the hit
 // target can't drift apart; the render test pins them together against actual
 // output.
-func ArrowCell(w int, detailed bool) (x, y int, ok bool) {
+func ArrowCell(w int, detailed bool, depth int) (x, y int, ok bool) {
 	if w <= 9 {
 		return 0, 0, false
 	}
+	x = 2 + treeIndentStep*indentSteps(depth, w)
 	if detailed {
-		return 2, 1, true
+		return x, 1, true
 	}
-	return 2, 0, true
+	return x, 0, true
 }
 
 // instancePrefix renders the display-only tree prefix on instance rows. It
@@ -192,6 +196,10 @@ func (r *InstanceRenderer) Render(i *session.Instance, _ int, selected bool, has
 		}
 	}
 	prefix := instancePrefix(arrow, r.width)
+	if prefix != "" {
+		prefix = treeIndent(r.treeMark.Depth, r.width) + prefix
+	}
+	folded := r.treeMark.foldedAffix()
 	// The arrow is multibyte, so alignment math below must use the prefix's
 	// CELL width, never len(prefix).
 	prefixWidth := runewidth.StringWidth(prefix)
@@ -401,7 +409,7 @@ func (r *InstanceRenderer) Render(i *session.Instance, _ int, selected bool, has
 	if prefix != "" {
 		prefixSepWidth = 1
 	}
-	widthAvail := r.width - 3 - prefixWidth - prefixSepWidth
+	widthAvail := r.width - 3 - prefixWidth - prefixSepWidth - r.treeMark.foldedWidth()
 	if limitForms != nil {
 		name, badge := fitNameAndBadge(titleText, limitForms, widthAvail-runewidth.StringWidth(outer))
 		titleText = badge + name
@@ -447,7 +455,7 @@ func (r *InstanceRenderer) Render(i *session.Instance, _ int, selected bool, has
 	// right-to-left clamp cuts off such a row is its TAIL, which is where this
 	// glyph lives. RowWithRightAffix does the same reservation in the measure the
 	// clamp enforces, so the over-estimate costs a shorter title and the ● stays.
-	title := titleS.Render(layout.RowWithRightAffix(titleContent, " "+join, r.width))
+	title := titleS.Render(layout.RowWithRightAffix(titleContent, folded+" "+join, r.width))
 
 	// Use the mutex-guarded accessor so this read (on the renderer
 	// goroutine) doesn't race with LocalBackend.Start's write on the
@@ -814,7 +822,12 @@ func (r *InstanceRenderer) RenderTab(label string, oneBased int, isLast, selecte
 		forms = []string{activeTabMarker, activeTabMarkerShort}
 	}
 	marker := forms[0]
-	prefix := fmt.Sprintf("%s%s %d ",
+	// A tab row follows its session's indent in the session tree (#8899).
+	indent := ""
+	if r.width > 9 {
+		indent = treeIndent(r.treeMark.Depth, r.width)
+	}
+	prefix := fmt.Sprintf("%s%s%s %d ", indent,
 		strings.Repeat(" ", runewidth.StringWidth(instancePrefix(expandedArrow, r.width))),
 		connector, oneBased)
 	body := prefix + label

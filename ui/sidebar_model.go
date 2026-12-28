@@ -45,6 +45,10 @@ type SidebarItem struct {
 	ItemIndex int // index within the section's children (instances/tasks)
 	IsTab     bool
 	TabIndex  int // 0-based tab slot; meaningful only when IsTab
+	// Tree is the row's place in the session tree (#8899): its depth, and for
+	// a session row with sessions below it, how many and whether they are
+	// drawn. A tab row carries its session's mark.
+	Tree tree.TreeMark
 }
 
 // SidebarSection holds state for one collapsible section.
@@ -158,6 +162,12 @@ type Sidebar struct {
 	// the user's fold. Every newly selected instance starts auto-expanded
 	// (collapse-by-default applies to non-selected instances).
 	treeCollapsed *session.Instance
+
+	// treeOpen holds the session rows unfolded in the session tree (#8899),
+	// by stable id, for this run of the TUI; every parent starts folded.
+	// treeVer counts its changes for structureSig.
+	treeOpen map[string]bool
+	treeVer  int
 
 	// lastCursor* remember the identity of the last instance-section row the
 	// cursor rested on (tab -1 = the instance row itself). The reconcile's #969
@@ -367,8 +377,8 @@ func (s *Sidebar) structureSig() string {
 	// identifies the partition, so it catches both a single archive/restore and
 	// a same-count swap.
 	_, archived := partitionByArchived(s.proj.GetInstances())
-	return fmt.Sprintf("%d|%s|%d|%t|%s|%v|%s",
-		s.proj.Version(), selTitle, slots, expandable, collapsedKey(s.treeCollapsed), archived, s.railFilterSig())
+	return fmt.Sprintf("%d|%s|%d|%t|%s|%v|%s|%s",
+		s.proj.Version(), selTitle, slots, expandable, collapsedKey(s.treeCollapsed), archived, s.railFilterSig(), s.treeSig())
 }
 
 // instanceExpanded reports whether inst's tab children are currently shown:

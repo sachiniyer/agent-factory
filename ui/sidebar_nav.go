@@ -297,12 +297,17 @@ func (s *Sidebar) rebuildVisibleItems() {
 		}
 		switch sec.Kind {
 		case SectionInstances:
-			rows := tree.Flatten(len(live),
-				func(i int) bool { return s.instanceExpanded(instances[live[i]]) },
-				func(i int) int { return len(tree.TabLabels(instances[live[i]])) })
+			// The session tree (#8899) orders and nests the live rows; the
+			// tab children then hang off each drawn session row as before.
+			drawn := s.sessionTreeRows(instances, live)
+			rows := tree.Flatten(len(drawn),
+				func(i int) bool { return s.instanceExpanded(instances[live[drawn[i].Index]]) },
+				func(i int) int { return len(tree.TabLabels(instances[live[drawn[i].Index]])) })
 			for _, r := range rows {
-				idx := live[r.InstanceIndex]
-				item := SidebarItem{Kind: SectionInstances, ItemIndex: idx}
+				d := drawn[r.InstanceIndex]
+				idx := live[d.Index]
+				item := SidebarItem{Kind: SectionInstances, ItemIndex: idx,
+					Tree: tree.TreeMark{Depth: d.Depth, Below: d.Below, Open: d.Open, BelowNeedsYou: d.BelowNeedsYou}}
 				if r.IsTab() {
 					item.IsTab = true
 					item.TabIndex = r.TabIndex
@@ -367,7 +372,10 @@ func (s *Sidebar) liveTabStops() []sidebarTabStop {
 	instances := s.proj.GetInstances()
 	live, _, _ := s.shownPartition()
 	stops := make([]sidebarTabStop, 0, len(live))
-	for _, idx := range live {
+	// The session tree's drawn order (#8899): a row folded away is no stop,
+	// and an unfolded tree is walked as it is drawn, not in list order.
+	for _, d := range s.sessionTreeRows(instances, live) {
+		idx := live[d.Index]
 		inst := instances[idx]
 		if !tree.Expandable(inst) {
 			continue
@@ -411,28 +419,6 @@ func indexOfNavStop(stops []sidebarNavStop, selectedIdx int, sel SidebarItem) in
 		}
 	}
 	return -1
-}
-
-func firstNavStopAtOrAfterInstance(stops []sidebarNavStop, itemIndex int) int {
-	for i, stop := range stops {
-		if !stop.isTab || stop.tab.itemIndex >= itemIndex {
-			return i
-		}
-	}
-	return -1
-}
-
-func lastTabStopBeforeInstance(stops []sidebarNavStop, itemIndex int) int {
-	last := -1
-	for i, stop := range stops {
-		if !stop.isTab {
-			break
-		}
-		if stop.tab.itemIndex < itemIndex {
-			last = i
-		}
-	}
-	return last
 }
 
 func (s *Sidebar) selectTabStop(stop sidebarTabStop) bool {
@@ -525,6 +511,11 @@ func (s *Sidebar) tryMoveVerticalNavStop(dir int) bool {
 	if cur := indexOfNavStop(stops, s.selectedIdx, sel); cur >= 0 {
 		target = cur + dir
 	} else if sel.Kind == SectionInstances && !sel.IsTab {
+		ranks := s.drawnSessionRanks()
+		rank, drawn := ranks[sel.ItemIndex]
+		if !drawn {
+			return false
+		}
 		if dir > 0 {
 			instances := s.proj.GetInstances()
 			if s.treeCollapsed != nil && sel.ItemIndex >= 0 && sel.ItemIndex < len(instances) &&
@@ -540,12 +531,12 @@ func (s *Sidebar) tryMoveVerticalNavStop(dir int) bool {
 				// session instead of trapping on the folded row. Until that
 				// fallback runs there is no such stop, so target stays -1 and the
 				// fallback reveals it.
-				target = firstNavStopAtOrAfterInstance(stops, sel.ItemIndex+1)
+				target = firstNavStopAtOrAfterRank(stops, ranks, rank+1)
 			} else {
-				target = firstNavStopAtOrAfterInstance(stops, sel.ItemIndex)
+				target = firstNavStopAtOrAfterRank(stops, ranks, rank)
 			}
 		} else {
-			target = lastTabStopBeforeInstance(stops, sel.ItemIndex)
+			target = lastTabStopBeforeRank(stops, ranks, rank)
 		}
 	}
 
@@ -782,6 +773,9 @@ func (s *Sidebar) SetSelectedInstance(idx int) {
 	// handler itself fires instead of evaporating and drifting the cursor onto a
 	// neighboring live row.
 	s.railPin = instances[idx]
+	// A target folded away in the session tree (#8899) opens the rows above
+	// it, for the same reason: the store still selects the old row here.
+	s.openTreeAncestors(instances[idx])
 	// Expand whichever section holds the target so its row is part of visibleItems;
 	// otherwise the search below would silently no-op (#1210: ShownArchived match).
 	if instances[idx].ShownArchived() {

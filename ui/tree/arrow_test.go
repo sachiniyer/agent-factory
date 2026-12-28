@@ -43,7 +43,7 @@ func TestArrowCellMatchesRenderedArrow(t *testing.T) {
 		{"expanded", true, '▾'},
 		{"collapsed", false, '▸'},
 	} {
-		x, y, ok := ArrowCell(30, tc.expanded)
+		x, y, ok := ArrowCell(30, tc.expanded, 0)
 		require.True(t, ok)
 		out := r.Render(inst, 1, false, false, tc.expanded)
 		lines := strings.Split(ansiEscape.ReplaceAllString(out, ""), "\n")
@@ -54,6 +54,6 @@ func TestArrowCellMatchesRenderedArrow(t *testing.T) {
 
 	// Ultra-narrow widths drop the arrow from the prefix, and ArrowCell must
 	// report that (the sidebar registers no arrow zone then).
-	_, _, ok := ArrowCell(9, false)
+	_, _, ok := ArrowCell(9, false, 0)
 	assert.False(t, ok, "no arrow cell at the narrow-width fallback")
 }

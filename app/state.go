@@ -98,4 +98,8 @@ const (
 	// answered `af ask` questions (#8448 follow-up, `I`). It returns to
 	// stateDefault and changes nothing.
 	stateAnsweredQuestions
+	// stateMoveUnder is "Move under…" (#8899, `M`): the selection overlay
+	// over "Top layer" and the project's sessions a move may go under. It
+	// returns to stateDefault; only enter moves.
+	stateMoveUnder
 )

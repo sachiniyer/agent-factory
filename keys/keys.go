@@ -292,6 +292,20 @@ const (
 	// map. Appended last for the same renumbering reason as
 	// KeyDismissAttention.
 	KeyAnsweredQuestions
+
+	// KeyFold folds or unfolds the selected session's row in the session tree
+	// (#8899): the sessions an agent created sit under it, folded by default.
+	// The web folds with →/←, but here those are the tab subtree's
+	// expand/collapse, so the tree takes "z", vim's fold key, free in the
+	// default map. Lower-case: it changes only the view. Appended last for
+	// the same renumbering reason as KeyDismissAttention.
+	KeyFold
+
+	// KeyMoveUnder opens "Move under…" for the selected live session (#8899):
+	// the TUI's answer to the web's move control and to `af sessions
+	// reparent`. "M" for move, capital like the other verbs that change a
+	// session (D/F/R/S/C). Free in the default map. Appended last.
+	KeyMoveUnder
 )
 
 // spec is one action's canonical binding definition: its default keys, help
@@ -354,6 +368,8 @@ var specs = []spec{
 	// "!" for the mark the row already shows — see the KeyName comment for why
 	// the glyph itself is the dismiss key.
 	{name: KeyDismissAttention, configKey: "dismiss_attention", keys: []string{"!"}, desc: "dismiss attention", dispatch: true},
+	{name: KeyFold, configKey: "fold", keys: []string{"z"}, desc: "fold", dispatch: true},
+	{name: KeyMoveUnder, configKey: "move_under", keys: []string{"M"}, desc: "move under", dispatch: true},
 	{name: KeyAnswerQuestion, configKey: "answer_question", keys: []string{"i"}, desc: "answer", dispatch: true},
 	{name: KeyAnsweredQuestions, configKey: "answered_questions", keys: []string{"I"}, desc: "answered", dispatch: true},
 	{name: KeyProposal, configKey: "proposal", keys: []string{"p"}, desc: "proposal", dispatch: true},
