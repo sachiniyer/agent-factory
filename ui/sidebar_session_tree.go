@@ -100,38 +100,21 @@ func (s *Sidebar) ToggleTreeFold() bool {
 }
 
 // MoveUnderTargets is what "Move under…" offers for moved: the live
-// sessions of its project other than itself and the sessions below it, in
-// list order. The project is the repository identity the sessions record,
-// so sessions created from different linked checkouts of one repository are
-// offered to each other.
+// sessions other than itself and the sessions below it, in list order. The
+// store holds one project's sessions only — every snapshot is scoped to the
+// active repoID, and a project switch resets it — so this needs no project
+// filter (#8919).
 func (s *Sidebar) MoveUnderTargets(moved *session.Instance) []*session.Instance {
 	if moved == nil || moved.ID == "" {
 		return nil
 	}
 	instances := s.proj.GetInstances()
 	live, _ := partitionByArchived(instances)
-	project := sessionProjectKey(moved)
-	var same []int
-	for _, idx := range live {
-		if sessionProjectKey(instances[idx]) == project {
-			same = append(same, idx)
-		}
-	}
 	var targets []*session.Instance
-	for _, k := range tree.MoveTargets(treeNodes(instances, same), moved.ID) {
-		targets = append(targets, instances[same[k]])
+	for _, k := range tree.MoveTargets(treeNodes(instances, live), moved.ID) {
+		targets = append(targets, instances[live[k]])
 	}
 	return targets
-}
-
-// sessionProjectKey is the project a session belongs to: its repository
-// identity root (the same for every linked checkout of one repository), or
-// its path when no identity was recorded.
-func sessionProjectKey(inst *session.Instance) string {
-	if id := inst.GetRepoIdentityPath(); id != "" {
-		return id
-	}
-	return inst.Path
 }
 
 // drawnSessionRanks is each drawn live session row's place in the session
