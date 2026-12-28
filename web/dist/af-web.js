@@ -19498,6 +19498,10 @@ var AppShell = class {
   filterDot;
   filterMenuOpen = false;
   lastStatusFilter = null;
+  // The tree's fold state (#8899): a fold gesture changes only these, so the
+  // rail must repaint on them too (#8906).
+  lastTreeOpen = null;
+  lastTreeFolded = null;
   // Which list the rail last rendered, so a rebuild driven by status churn keeps the
   // reader's place while a project/filter change still starts at the top (#2933).
   lastRailToken = null;
@@ -19759,7 +19763,10 @@ var AppShell = class {
     this.lastSelectedId = state.selectedId;
     const filterChanged = this.lastStatusFilter !== state.statusFilter;
     this.lastStatusFilter = state.statusFilter;
-    if (sessionsChanged || selectionChanged || projectChanged || filterChanged || restoresChanged || registryChanged || archiveChanged) {
+    const treeChanged = this.lastTreeOpen !== state.treeOpen || this.lastTreeFolded !== state.treeFolded;
+    this.lastTreeOpen = state.treeOpen;
+    this.lastTreeFolded = state.treeFolded;
+    if (sessionsChanged || selectionChanged || projectChanged || filterChanged || treeChanged || restoresChanged || registryChanged || archiveChanged) {
       if (!this.railPainted && prioritizeTerminal) {
         this.pendingInitialRail = state;
         if (this.initialRailFrame === null) {
@@ -22007,7 +22014,11 @@ var answeredSync = new AnsweredSync({
 });
 store.subscribe(() => answeredSync.note());
 store.subscribe((state) => {
-  if (foldOutlived(state.treeFolded, state.selectedId)) store.set({ treeFolded: void 0 });
+  const held = state.treeFolded;
+  if (!foldOutlived(held, state.selectedId)) return;
+  queueMicrotask(() => {
+    if (store.get().treeFolded === held) store.set({ treeFolded: void 0 });
+  });
 });
 window.setInterval(() => {
   if (store.get().phase === "app") {
@@ -22438,7 +22449,7 @@ function setStatusFilter(kind, on) {
   const next = withKind(durableFilter, kind, on);
   durableFilter = next;
   persistFilter(next);
-  store.set({ statusFilter: next });
+  store.set({ statusFilter: next, treeFolded: void 0 });
 }
 function setFold(id, open) {
   const state = store.get();
@@ -22454,7 +22465,7 @@ function resetStatusFilter() {
   const next = defaultFilter();
   durableFilter = next;
   persistFilter(next);
-  store.set({ statusFilter: next });
+  store.set({ statusFilter: next, treeFolded: void 0 });
 }
 function switchProject(root2) {
   createSelectionIntent.navigate();

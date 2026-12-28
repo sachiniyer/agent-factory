@@ -1222,6 +1222,10 @@ export class AppShell {
   private readonly filterDot: HTMLElement;
   private filterMenuOpen = false;
   private lastStatusFilter: StatusFilter | null = null;
+  // The tree's fold state (#8899): a fold gesture changes only these, so the
+  // rail must repaint on them too (#8906).
+  private lastTreeOpen: AppState["treeOpen"] | null = null;
+  private lastTreeFolded: AppState["treeFolded"] | null = null;
   // Which list the rail last rendered, so a rebuild driven by status churn keeps the
   // reader's place while a project/filter change still starts at the top (#2933).
   private lastRailToken: string | null = null;
@@ -1833,12 +1837,15 @@ export class AppShell {
     this.lastSessions = state.sessions;
     this.lastSelectedId = state.selectedId;
 
-    // Rebuild the rail when the list, the highlighted row, the project scope, OR the
-    // status filter changed (each of the four changes which rows show). None touches
+    // Rebuild the rail when the list, the highlighted row, the project scope, the
+    // status filter, or the tree's folds changed (each changes which rows show). None touches
     // the terminal host (it lives in the main pane), so events never blur it.
     const filterChanged = this.lastStatusFilter !== state.statusFilter;
     this.lastStatusFilter = state.statusFilter;
-    if (sessionsChanged || selectionChanged || projectChanged || filterChanged || restoresChanged || registryChanged || archiveChanged) {
+    const treeChanged = this.lastTreeOpen !== state.treeOpen || this.lastTreeFolded !== state.treeFolded;
+    this.lastTreeOpen = state.treeOpen;
+    this.lastTreeFolded = state.treeFolded;
+    if (sessionsChanged || selectionChanged || projectChanged || filterChanged || treeChanged || restoresChanged || registryChanged || archiveChanged) {
       // Mount/bind a routed terminal before spending the first frame on the rail.
       // Further updates coalesce into that first paint; later gestures stay immediate.
       if (!this.railPainted && prioritizeTerminal) {

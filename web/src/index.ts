@@ -292,8 +292,13 @@ const answeredSync = new AnsweredSync({
 });
 store.subscribe(() => answeredSync.note());
 // A fold held against the selection lasts until the selection moves (#8906).
+// Dropped in a microtask, not by a store.set nested in this notification, which
+// would hand later subscribers the older state after the newer one. It still
+// lands before the browser paints, and heldFolds ignores it meanwhile.
 store.subscribe((state) => {
-  if (foldOutlived(state.treeFolded, state.selectedId)) store.set({ treeFolded: undefined });
+  const held = state.treeFolded;
+  if (!foldOutlived(held, state.selectedId)) return;
+  queueMicrotask(() => { if (store.get().treeFolded === held) store.set({ treeFolded: undefined }); });
 });
 window.setInterval(() => {
   if (store.get().phase === "app") {
@@ -1035,7 +1040,8 @@ function setStatusFilter(kind: OperatorKind, on: boolean): void {
   const next = withKind(durableFilter, kind, on);
   durableFilter = next;
   persistFilter(next);
-  store.set({ statusFilter: next });
+  // A new filter reveals its matches, held folds included (#8906).
+  store.set({ statusFilter: next, treeFolded: undefined });
 }
 
 /** Opens or folds the rows under a rail row (#8899). An opening is saved for this
@@ -1057,7 +1063,8 @@ function resetStatusFilter(): void {
   const next = defaultFilter();
   durableFilter = next;
   persistFilter(next);
-  store.set({ statusFilter: next });
+  // A new filter reveals its matches, held folds included (#8906).
+  store.set({ statusFilter: next, treeFolded: undefined });
 }
 
 /** Switches the active project (redesign PR2): persist the explicit choice so a
