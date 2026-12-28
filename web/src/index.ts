@@ -97,7 +97,6 @@ import {
   addProjectModal,
   confirmDeleteProjectModal,
   confirmModal,
-  handoffModal,
   type KeptBranch,
   markDeliveredModal,
   type ModalHandle,
@@ -113,7 +112,7 @@ import { NotificationsControl, resetBadgeMemo } from "./notifications.js";
 import { decideKey, type KeyboardFocus, type View } from "./nav.js";
 import { keysOverlay } from "./keys_overlay.js";
 import { shortcutRepeatGuard, tabCreateKey } from "./tab_create.js";
-import { defaultFilter, filterSessions, loadFilter, persistFilter, withKind } from "./filter.js";
+import { defaultFilter, loadFilter, persistFilter, withKind } from "./filter.js";
 import { deleteProjectStatement, loadProjectChoice, persistProjectChoice, pickerProjects, projectSummaries, reconcileProject, sameDeleteProjectStatement, scopeToProject } from "./project.js";
 import {
   clampActiveTab,
@@ -152,6 +151,7 @@ import {
   AppShell,
   isActionableSession,
   isOpenableSession,
+  railTree,
   orderedSessions,
   clearLoginDraft,
   renderLogin,
@@ -166,14 +166,16 @@ import {
   type ActionableSession,
   type AppState,
   type KillableSession,
+  type ManagedSession,
   type NewTabKind,
 } from "./ui.js";
+import { foldOutlived, loadTreeOpen, moveTargets, persistTreeOpen } from "./session_tree.js";
+import { SESSION_DIALOG_FAILED, type SessionDialogsModule, sessionDialogsLoader } from "./session_dialogs_slot.js";
 import { createLatestWriter } from "./project_color_writes.js";
 import { captureTabDeleteTarget } from "./tab_delete_target.js";
 import { type AccountsResponse, type DaemonHealth, type HostEntry, type SessionData, type SkippedRepo, TabKind, type TaskData, type WireEvent } from "./types.js";
 import { publishProposalChange, publishProposalResync } from "./docs_tab.js";
-import { attachProposal, detachProposal, listProposals, parseProposalChange, startProposal, type ProposalSummary } from "./proposal_api.js";
-import { proposalModal } from "./proposal_modal.js";
+import { parseProposalChange } from "./proposal_api.js";
 import { QUESTIONS_POLL_MS, QuestionsSync } from "./questions_sync.js";
 import { AnsweredSync } from "./answered_sync.js";
 import type { AnswerInput, QuestionEntry } from "./questions.js";
@@ -231,6 +233,8 @@ const store = new Store<AppState>({
   // would flash rows the user has filtered away. Falls back to the default — every
   // state but archived — when nothing is stored.
   statusFilter: loadFilter(),
+  // The rail rows opened on this device (#8899), before first paint like the filter.
+  treeOpen: loadTreeOpen(),
 });
 
 // The durable status filter: the user's last explicit choice, mirrored from
@@ -287,6 +291,15 @@ const answeredSync = new AnsweredSync({
   commit: (answered) => store.set({ answered: answered ?? undefined }),
 });
 store.subscribe(() => answeredSync.note());
+// A fold held against the selection lasts until the selection moves (#8906).
+// Dropped in a microtask, not by a store.set nested in this notification, which
+// would hand later subscribers the older state after the newer one. It still
+// lands before the browser paints, and heldFolds ignores it meanwhile.
+store.subscribe((state) => {
+  const held = state.treeFolded;
+  if (!foldOutlived(held, state.selectedId)) return;
+  queueMicrotask(() => { if (store.get().treeFolded === held) store.set({ treeFolded: undefined }); });
+});
 window.setInterval(() => {
   if (store.get().phase === "app") {
     void questionsSync.refresh();
@@ -1027,7 +1040,22 @@ function setStatusFilter(kind: OperatorKind, on: boolean): void {
   const next = withKind(durableFilter, kind, on);
   durableFilter = next;
   persistFilter(next);
-  store.set({ statusFilter: next });
+  // A new filter reveals its matches, held folds included (#8906).
+  store.set({ statusFilter: next, treeFolded: undefined });
+}
+
+/** Opens or folds the rows under a rail row (#8899). An opening is saved for this
+ *  device; a fold is saved too, and also holds against the selection's own
+ *  opening of its ancestors until the selection moves. */
+function setFold(id: string, open: boolean): void {
+  const state = store.get();
+  const was = state.treeOpen ?? [];
+  const next = open ? [...was.filter((v) => v !== id), id] : was.filter((v) => v !== id);
+  const held = state.treeFolded?.selectedId === state.selectedId ? state.treeFolded.ids : [];
+  store.set({
+    treeOpen: persistTreeOpen(next, state.sessions),
+    treeFolded: { selectedId: state.selectedId, ids: open ? held.filter((v) => v !== id) : [...held, id] },
+  });
 }
 
 /** Restores the default filter — every state but archived. */
@@ -1035,7 +1063,8 @@ function resetStatusFilter(): void {
   const next = defaultFilter();
   durableFilter = next;
   persistFilter(next);
-  store.set({ statusFilter: next });
+  // A new filter reveals its matches, held folds included (#8906).
+  store.set({ statusFilter: next, treeFolded: undefined });
 }
 
 /** Switches the active project (redesign PR2): persist the explicit choice so a
@@ -3628,6 +3657,8 @@ function doMarkDelivered(): void {
  * confirm: the picker modal is the confirmation, matching the TUI, because a handoff
  * stops a working agent and starts another. Uses the FULL projection (id + current
  * agent), which the id/title-only selectedSession() omits. */
+const loadSessionDialogs = sessionDialogsLoader();
+
 function doHandoff(): void {
   const sel = selectedSessionData();
   if (!sel || !sel.id) {
@@ -3644,45 +3675,52 @@ function doHandoff(): void {
     return;
   }
   const repoPath = sel.worktree?.repo_path ?? "";
-  openModal(
-    handoffModal(sel.title, sel.current_agent ?? "", sel.program ?? "", {
-      // The agent enum is global (#1970), so the picker asks with no repo scope.
-      loadPrograms: () => loadPrograms(""),
-      loadAccounts: () => loadCreateAccounts(sel.worktree?.repo_path ?? ""),
-      currentAccount: sel.account,
-      // A local session may move to a hook sandbox: the catalog the new-session
-      // form loads says so (#8656).
-      loadMoveTarget: () => (token === null || repoPath === ""
-        ? Promise.resolve(null)
-        : listBackends(repoPath, token).then((catalog) => moveTargetOption(catalog.backends ?? []))),
-      onMove: (dest) => openMoveModal(target, dest.name, dest.label, invoker),
-      onSubmit: (to: string, account?: string) => {
-        const tok = token;
-        // `=== null` not `!tok`: "" is the authorized-tokenless credential (#1696).
-        if (tok === null || !modal) {
-          return;
-        }
-        const m = modal;
-        m.setBusy(true);
-        void handoffSession(target.id, target.title, to, tok, account)
-          .then(() => {
-            if (modal === m) closeModal();
-          })
-          .catch((e) => {
-            if (isMutationCommittedError(e)) {
+  // The picker is in the session dialogs' lazy chunk: needed only after a click.
+  const tok0 = token;
+  const generation = modalGeneration;
+  loadSessionDialogs(
+    ({ handoffModal }) => openModal(
+      handoffModal(sel.title, sel.current_agent ?? "", sel.program ?? "", {
+        // The agent enum is global (#1970), so the picker asks with no repo scope.
+        loadPrograms: () => loadPrograms(""),
+        loadAccounts: () => loadCreateAccounts(sel.worktree?.repo_path ?? ""),
+        currentAccount: sel.account,
+        // A local session may move to a hook sandbox: the catalog the new-session
+        // form loads says so (#8656).
+        loadMoveTarget: () => (token === null || repoPath === ""
+          ? Promise.resolve(null)
+          : listBackends(repoPath, token).then((catalog) => moveTargetOption(catalog.backends ?? []))),
+        onMove: (dest) => openMoveModal(target, dest.name, dest.label, invoker),
+        onSubmit: (to: string, account?: string) => {
+          const tok = token;
+          // `=== null` not `!tok`: "" is the authorized-tokenless credential (#1696).
+          if (tok === null || !modal) {
+            return;
+          }
+          const m = modal;
+          m.setBusy(true);
+          void handoffSession(target.id, target.title, to, tok, account)
+            .then(() => {
               if (modal === m) closeModal();
-              requestResync();
-              surfaceMutationError(e, "confirmed");
-              return;
-            }
-            m.setBusy(false);
-            m.setError(errorText(e));
-          });
-      },
-      onCancel: closeModal,
-    }),
-    false,
-    invoker,
+            })
+            .catch((e) => {
+              if (isMutationCommittedError(e)) {
+                if (modal === m) closeModal();
+                requestResync();
+                surfaceMutationError(e, "confirmed");
+                return;
+              }
+              m.setBusy(false);
+              m.setError(errorText(e));
+            });
+        },
+        onCancel: closeModal,
+      }),
+      false,
+      invoker,
+    ),
+    () => token === tok0 && modalGeneration === generation,
+    () => showTransientNotice(SESSION_DIALOG_FAILED, false),
   );
 }
 
@@ -3740,6 +3778,54 @@ function openMoveModalNow(
   );
 }
 
+/** Opens "Move under…" for `target` (#8899): the project's live sessions other
+ *  than it and those below it, plus the top layer. A refusal keeps the dialog
+ *  open with the daemon's words; a move repaints through session.updated. */
+function openReparentModal(target: ManagedSession): void {
+  const tok = token;
+  const generation = modalGeneration;
+  const invoker = captureModalInvoker();
+  loadSessionDialogs(
+    (m) => openReparentModalNow(m, target, invoker),
+    () => token === tok && modalGeneration === generation,
+    () => showTransientNotice(SESSION_DIALOG_FAILED, false),
+  );
+}
+
+function openReparentModalNow({ reparentModal, reparentSession }: SessionDialogsModule, target: ManagedSession, invoker: ModalInvoker): void {
+  const { sessions, selectedProject } = store.get();
+  const live = sessions.find((s) => s.id === target.id) ?? target;
+  const targets = moveTargets(orderedSessions(scopeToProject(sessions, selectedProject)), target.id);
+  openModal(
+    reparentModal(live as SessionData & { id: string }, targets, {
+      onSubmit: (parentId) => {
+        const tok = token;
+        if (tok === null || !modal) return;
+        const m = modal;
+        m.setBusy(true);
+        void reparentSession(target, parentId, tok)
+          .then(() => {
+            if (modal === m) closeModal();
+            requestResync();
+          })
+          .catch((e) => {
+            if (isMutationCommittedError(e)) {
+              if (modal === m) closeModal();
+              requestResync();
+              surfaceMutationError(e, "confirmed");
+              return;
+            }
+            m.setBusy(false);
+            m.setError(errorText(e));
+          });
+      },
+      onCancel: closeModal,
+    }),
+    false,
+    invoker,
+  );
+}
+
 /**
  * The web's entry to `af proposal start|attach|detach` (#6753, the
  * proposal.agent-workflow parity gap): opens the proposal modal, which lists the
@@ -3769,85 +3855,27 @@ function doProposal(): void {
     .filter((t) => t.kind === TabKind.Docs && typeof t.proposal === "string" && t.proposal !== "")
     .map((t) => t.proposal as string);
 
-  // One submit path for the three verbs: busy the modal, run the RPC, and close
-  // on success — the roster event that repaints is the same one every tab
-  // mutation relies on. A committed-but-unacked reply takes the doHandoff path
-  // (close, resync, confirm notice) so a retry never double-submits; every other
-  // failure reopens the modal's error line with the daemon's words and the
-  // typed slug still there.
-  const run = (verb: (tok: string) => Promise<ProposalSummary | { slug: string; detached: boolean }>, describe: (r: ProposalSummary | { slug: string; detached: boolean }) => string | null): void => {
-    // `=== null` not `!tok`: "" is the authorized-tokenless credential (#1696).
-    const tok = token;
-    if (tok === null || !modal) {
-      return;
-    }
-    const m = modal;
-    m.setBusy(true);
-    void verb(tok).then((r) => {
-      if (modal === m) closeModal();
-      requestResync();
-      const note = describe(r);
-      if (note !== null) surfaceNotice(note);
-    }).catch((e) => {
-      if (isMutationCommittedError(e)) {
-        if (modal === m) closeModal();
-        requestResync();
-        surfaceMutationError(e, "confirmed");
-        return;
-      }
-      m.setBusy(false);
-      m.setError(errorText(e));
-    });
-  };
-
-  // The verb's reply carries tab_error when the attach succeeded but the Docs
-  // tab could not open — a partial outcome the user must see (the agent is
-  // attached and can see the docs; the human's editor just did not appear) —
-  // and rules_delivery for what the daemon's briefing of the agent did (#6755):
-  // anything short of "delivered" (including an older daemon's silent ignore of
-  // deliver_rules, which leaves it undefined) must surface rather than imply
-  // the agent was briefed.
-  const attachNote = (verbName: string) => (r: ProposalSummary | { slug: string; detached: boolean }): string | null => {
-    if (!("docs" in r)) {
-      return null; // The detach shape; the verbs that carry this note are start/attach.
-    }
-    const notes: string[] = [];
-    if (r.tabError !== "") {
-      notes.push(`the Docs tab did not open: ${r.tabError}`);
-    }
-    switch (r.rulesDelivery) {
-      case "delivered":
-        break;
-      case "unconfirmed":
-        notes.push("the working rules were sent to the agent but its pane did not confirm them — they may still have landed");
-        break;
-      case "held":
-        notes.push(`the working rules are still owed to the agent: ${r.rulesError || "its pane cannot take them yet"}`);
-        break;
-      case "failed":
-        notes.push(`the working rules could not reach the agent: ${r.rulesError || "delivery failed"}`);
-        break;
-      default:
-        notes.push(`the agent was not briefed — this daemon predates rules delivery; run "af proposal attach" inside the session to show it the rules`);
-    }
-    return notes.length ? `${verbName} — ${notes.join("; ")}` : null;
-  };
-
-  // Same null-token rule as loadPrograms/loadCreateAccounts above: null is
-  // logged out (reject), "" is the authorized-tokenless credential (#1696).
-  const loadProposalList = (): Promise<ProposalSummary[]> =>
-    token === null ? Promise.reject(new Error("not authorized")) : listProposals(sessionId, token);
-
-  openModal(proposalModal({
-    sessionTitle: sel.title,
-    sessionId,
-    attached,
-    loadProposals: loadProposalList,
-    onStart: (slug) => run((tok) => startProposal(sessionId, slug, tok), attachNote("Proposal started")),
-    onAttach: (slug) => run((tok) => attachProposal(sessionId, slug, tok), attachNote("Attached")),
-    onDetach: () => run((tok) => detachProposal(sessionId, tok), () => null),
-    onCancel: closeModal,
-  }));
+  // The modal, its verbs and the submit path are in the session dialogs' lazy
+  // chunk (proposal_flow.ts): needed only after a click.
+  const tok = token;
+  const generation = modalGeneration;
+  loadSessionDialogs(
+    ({ openProposal }) => openProposal({
+      sessionTitle: sel.title,
+      sessionId,
+      attached,
+      token: () => token,
+      modal: () => modal,
+      openModal: (m) => openModal(m),
+      closeModal,
+      requestResync,
+      surfaceNotice,
+      committed: isMutationCommittedError,
+      surfaceCommitted: (e) => surfaceMutationError(e, "confirmed"),
+    }),
+    () => token === tok && modalGeneration === generation,
+    () => showTransientNotice(SESSION_DIALOG_FAILED, false),
+  );
 }
 
 /** Removes a task (RemoveTask), then refetches. Keys off the stable id. */
@@ -3977,6 +4005,8 @@ const actions = {
   switchProject,
   setStatusFilter,
   resetStatusFilter,
+  setFold,
+  reparent: openReparentModal,
   loadMoreArchived,
   addTask: openAddTask,
   editTask: openEditTask,
@@ -4546,10 +4576,8 @@ function onKeydown(e: KeyboardEvent): void {
       // on screen, or the selection lands on a row the user cannot see (the archive is
       // the whole point: hundreds of hidden rows would otherwise still be in the j/k
       // path, and holding j would appear to hang on nothing).
-      orderedIds: filterSessions(
-        orderedSessions(scopeToProject(state.sessions, state.selectedProject)),
-        state.statusFilter,
-      )
+      // The tree's drawn rows (#8899): a row folded away is skipped too.
+      orderedIds: railTree(state).map((t) => t.session)
         // Keyboard selection is a runtime-entry path: walk only rows carrying the
         // daemon's lifecycle capability, exactly like pointer-open. A kill-only
         // startup-unknown row remains visible/removable but cannot become a pane
@@ -4623,6 +4651,11 @@ function onKeydown(e: KeyboardEvent): void {
     case "closePane":
       splitView.closeFocusedPane();
       break;
+    case "fold": {
+      const row = railTree(state).find((t) => t.session.id === state.selectedId);
+      if (row && row.below > 0 && row.open !== action.open) setFold(row.session.id ?? "", action.open);
+      break;
+    }
   }
 }
 

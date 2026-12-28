@@ -111,6 +111,8 @@ under the `perf-baselines` artifact.
 | maillist_gzip_bytes | 2285.000 | 2285.000–2285.000 | 0.000 | 2399.250 |
 | configview_raw_bytes | 38324.000 | 38324.000–38324.000 | 0.000 | 40240.200 |
 | configview_gzip_bytes | 11723.000 | 11723.000–11723.000 | 0.000 | 12309.150 |
+| sessiondialogs_raw_bytes | 18496.000 | 18496.000–18496.000 | 0.000 | 19420.800 |
+| sessiondialogs_gzip_bytes | 6979.000 | 6979.000–6979.000 | 0.000 | 7327.950 |
 | mermaid_raw_bytes | 3442877.000 | 3442877.000–3442877.000 | 0.000 | 3615020.850 |
 | mermaid_gzip_bytes | 948300.000 | 948300.000–948300.000 | 0.000 | 995715.000 |
 | first_terminal_ms | 2870.417 | 2675.500–3033.000 | 118.562 | 5740.833 |
@@ -236,6 +238,23 @@ unchanged 307,003.2 budget. The chunk is measured under its own
 Its baseline is **38,324 raw / 11,723 gzip**, the deterministic byte sum from
 `bundleBytes` in `scripts/perf/check.mjs` over the rebuilt `web/dist`, three
 identical samples, margin baseline x 0.05. No other baseline moves.
+
+### Session dialogs lazy chunk provenance (#8899)
+
+The rail tree (#8899) has to be in the first paint, and the shell had 95 gzip
+bytes left under its 307,003.2 budget. To make room without raising it, three
+dialogs needed only after a click left the shell for one chunk,
+`web/dist/lazy/session-dialogs.js` (`web/src/session_dialogs.ts`): the
+hand-off picker (`handoffModal`), the proposal dialog with its verbs
+(`proposal_flow.ts`) and the new "Move under…" dialog (`reparent_modal.ts`).
+`index.ts` loads it through `chunk_loader.ts` the first time one opens. It is
+measured under its own `sessiondialogs_*` keys, like `movemodal_*`, so
+`lazy_*` is unchanged. Its baseline is **18,496 raw / 6,979 gzip**, the
+deterministic byte sum from `bundleBytes` in `scripts/perf/check.mjs` over the
+rebuilt `web/dist` after merging #8901's Configuration chunk and #8902's image
+paste chunk, three identical samples, margin baseline x 0.05. With the tree
+in, the shell is 292,978 gzip, under its unchanged budget. No other baseline
+moves.
 
 ### Mermaid lazy chunk provenance (#6642)
 

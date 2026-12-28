@@ -147,6 +147,23 @@ test("image paste is a separate lazy chunk that the shell does not carry", () =>
   assert.match(image, /export\s*\{[^}]*pasteImages/, "the chunk must export pasteImages");
 });
 
+// The hand-off, proposal and "Move under…" dialogs are one lazy chunk (#8899,
+// the shell's bundle budget, which the rail tree needed): each is needed only
+// after a click, so the shell names the chunk and carries none of them.
+test("the session dialogs are a separate lazy chunk that the shell does not carry", () => {
+  execFileSync("node", ["build.mjs"], { cwd: webRoot, stdio: "pipe" });
+  const shell = readFileSync(join(webRoot, "dist", "af-web.js"), "utf8");
+  const chunk = readFileSync(join(webRoot, "dist", "lazy", "session-dialogs.js"), "utf8");
+  assert.ok(shell.includes('"./lazy/session-dialogs.js"'), "the shell must load the dialogs by their path");
+  for (const marker of ["ReparentSession", "The sessions below it move with it.", "StartProposal", "this daemon predates rules delivery", "Pick an agent to hand off to."]) {
+    assert.ok(!shell.includes(marker), `${marker} must not be in the shell`);
+    assert.ok(chunk.includes(marker), `${marker} must be in the chunk`);
+  }
+  assert.match(chunk, /export\s*\{[^}]*handoffModal/, "the chunk must export handoffModal");
+  assert.match(chunk, /export\s*\{[^}]*openProposal/, "the chunk must export openProposal");
+  assert.match(chunk, /export\s*\{[^}]*reparentModal/, "the chunk must export reparentModal");
+});
+
 // #6642 + #6669: a ```mermaid fence renders through mermaid 12, which is far
 // too big for either the shell or the Docs bundle — so it ships as its own
 // lazy DOCUMENT, dist/lazy/mermaid-frame.html, the whole library inlined into

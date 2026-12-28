@@ -7057,7 +7057,7 @@ function clearToken() {
   }
 }
 function shouldForgetToken(e) {
-  return e instanceof ApiError && (e.status === 401 || e.status === 403);
+  return isApiError(e) && (e.status === 401 || e.status === 403);
 }
 function errorText(e, fallback = "unknown error") {
   if (e instanceof Error) {
@@ -7116,14 +7116,19 @@ var ApiError = class extends Error {
     this.daemonRejected = daemonRejected;
   }
 };
+function isApiError(e) {
+  if (e instanceof ApiError) return true;
+  const r = e;
+  return e instanceof Error && typeof r?.status === "number" && typeof r.code === "string" && typeof r.daemonRejected === "boolean";
+}
 function isMutationCommittedError(e) {
-  return e instanceof ApiError && e.code === MUTATION_COMMITTED_ERROR_CODE && e.status !== 502 && e.status !== 504;
+  return isApiError(e) && e.code === MUTATION_COMMITTED_ERROR_CODE && e.status !== 502 && e.status !== 504;
 }
 function isProjectReboundError(e) {
-  return e instanceof ApiError && e.daemonRejected && e.code === PROJECT_REBOUND_ERROR_CODE;
+  return isApiError(e) && e.daemonRejected && e.code === PROJECT_REBOUND_ERROR_CODE;
 }
 function isMutationOutcomeUncertain(e) {
-  return isMutationCommittedError(e) || !(e instanceof ApiError) || !e.daemonRejected;
+  return isMutationCommittedError(e) || !isApiError(e) || !e.daemonRejected;
 }
 var CLIENT_VERSION_HEADER = "X-AF-Client-Version";
 var CLIENT_VERSION = "web";
@@ -7681,6 +7686,18 @@ var KEY_BINDINGS = [
       );
       return next ? { kind: "select", id: next } : { kind: "none" };
     }
+  },
+  // The rail is a tree (#8899): → shows the rows under the selected row, ← folds
+  // them. A row with nothing below ignores both.
+  {
+    group: "navigation",
+    chords: [
+      { key: "ArrowRight", label: "\u2192" },
+      { key: "ArrowLeft", label: "\u2190" }
+    ],
+    description: "Show or fold the sessions under the selected one",
+    when: onRailSessionsSelected,
+    action: (chord) => ({ kind: "fold", open: chord.key === "ArrowRight" })
   },
   // View switching: [ / ] cycle the top-level view. Rail-mode ONLY — a modal
   // owns the keyboard (every other row's when starts there) and a focused
@@ -13248,22 +13265,6 @@ var EventStream = class {
   }
 };
 
-// src/handoff_accounts.ts
-function handoffAccountChoices(accounts, agent, currentAccount = "") {
-  const rows = accountChoices(accounts, agent);
-  return accounts.entries.filter((entry) => entry.agent === agent && entry.name !== currentAccount && !entry.registration_only).map((entry) => ({ ...rows.find((row) => row.value === entry.name), logged_in: entry.logged_in }));
-}
-function handoffLoadError(state) {
-  if (state.catalogFailed) return "Could not load the agent list. Try again.";
-  if (state.accountsFailed) {
-    return state.scoped ? "Could not load accounts. Try again to choose a registered target account." : "Could not load accounts. You can still hand off to another agent using its ambient identity.";
-  }
-  if (state.targets === 0) {
-    return state.scoped ? "No registered target account is available to hand off to." : "No other agent is available to hand off to.";
-  }
-  return null;
-}
-
 // src/account_selection.ts
 var AccountSelection = class {
   picked = false;
@@ -13503,17 +13504,6 @@ function programChoices(catalog, keep = "", marked = false) {
   const extra = keep.trim();
   if (extra !== "" && !choices.some((c) => c.value === extra)) {
     choices.push({ value: extra, label: extra });
-  }
-  return choices;
-}
-function handoffAgentChoices(catalog, current) {
-  const cur = current.trim();
-  const choices = [];
-  for (const opt of catalog?.programs ?? []) {
-    if (opt.name === cur) {
-      continue;
-    }
-    choices.push({ value: opt.name, label: opt.name });
   }
   return choices;
 }
@@ -13765,160 +13755,6 @@ function newSessionModal(projects, defaultProject2, callbacks) {
   });
   queueMicrotask(() => titleInput.focus());
   return handle;
-}
-function handoffModal(sessionTitle, currentAgent, recordedProgram, callbacks) {
-  const { handle, body, confirmBtn } = modalChrome({
-    title: `Hand off ${sessionTitle}`,
-    confirmLabel: "Hand off",
-    confirmClass: "af-primary",
-    onCancel: callbacks.onCancel
-  });
-  let accounts = { entries: [], agents: [] };
-  let accountsLoaded = !callbacks.loadAccounts;
-  let accountsFailed = false;
-  const resolvedAgent = (agent) => accounts.resolved_agents?.[agent] ?? agent;
-  const scopableTarget = (agent) => accountsFailed || accountAgentSupported(accounts, resolvedAgent(agent));
-  const isCurrentAgent = (agent) => handoffTargetIsCurrent(currentAgent, agent, resolvedAgent(agent), recordedProgram);
-  const requiresAccount = (agent) => isCurrentAgent(agent) || !!callbacks.currentAccount && scopableTarget(agent);
-  let accountRows = [];
-  const accountHint = h("p", { class: "af-modal-hint af-account-hint", role: "status" });
-  const accountSelect = h("select", { class: "af-input" });
-  accountSelect.setAttribute("aria-label", "New account");
-  const syncAccountSelection = () => {
-    const target = agentSelect.value;
-    const resolved = resolvedAgent(target);
-    accountHint.textContent = callbacks.currentAccount && !scopableTarget(target) ? resolved !== target ? `${target} launches ${resolved}, which cannot carry an account \u2014 the "${callbacks.currentAccount}" scope is dropped on handoff.` : `${target} cannot carry an account \u2014 the "${callbacks.currentAccount}" scope is dropped on handoff.` : (resolved !== "" && resolved !== target ? `${target} launches ${resolved} \u2014 the account must be a ${resolved} account. ` : "") + (accountRows.find((choice) => choice.value === accountSelect.value)?.note ?? "");
-    confirmBtn.disabled = !accountsLoaded || !agentSelect.value || requiresAccount(agentSelect.value) && !accountSelect.value;
-  };
-  const refreshAccounts2 = () => {
-    const agent = agentSelect.value;
-    const choices = handoffAccountChoices(
-      accounts,
-      resolvedAgent(agent),
-      isCurrentAgent(agent) ? callbacks.currentAccount : ""
-    );
-    accountRows = choices;
-    accountSelect.replaceChildren();
-    if (!requiresAccount(agent)) accountSelect.append(h("option", { value: "" }, "Ambient identity"));
-    else if (!choices.some((choice) => choice.logged_in)) accountSelect.append(h("option", { value: "" }, "Choose an account"));
-    for (const choice of choices) accountSelect.append(h("option", { value: choice.value }, choice.label));
-    const fallback = accounts.defaults?.[resolvedAgent(agent)];
-    const selected = choices.find((choice) => choice.value === fallback && choice.logged_in) ?? (requiresAccount(agent) ? choices.find((choice) => choice.logged_in) : void 0);
-    accountSelect.value = selected?.value ?? "";
-    accountSelect.disabled = choices.length === 0;
-    syncAccountSelection();
-  };
-  const agentSelect = h("select", { class: "af-input" });
-  agentSelect.setAttribute("aria-label", "New agent");
-  confirmBtn.disabled = true;
-  let catalogChoices = null;
-  let catalogFailed = false;
-  let targetCount = null;
-  let loadError = null;
-  const renderChoices = (choices) => {
-    agentSelect.replaceChildren();
-    for (const choice of choices) {
-      agentSelect.append(h("option", { value: choice.value }, choice.label));
-    }
-    confirmBtn.disabled = choices.length === 0;
-  };
-  const refreshAgentChoices = () => {
-    if (catalogChoices === null || !accountsLoaded) return;
-    const hasAccount = (agent) => handoffAccountChoices(
-      accounts,
-      resolvedAgent(agent),
-      isCurrentAgent(agent) ? callbacks.currentAccount : ""
-    ).length > 0;
-    const currentTarget = handoffSameAgentTarget(
-      catalogChoices.map((choice) => choice.value),
-      currentAgent,
-      recordedProgram,
-      accounts.resolved_agents
-    );
-    const choices = catalogChoices.filter((choice) => !isCurrentAgent(choice.value) && (!callbacks.currentAccount || hasAccount(choice.value) || resolvedAgent(choice.value) !== "" && !scopableTarget(choice.value)));
-    if (accountsLoaded && !accountsFailed && currentTarget && hasAccount(currentTarget)) {
-      choices.unshift({ value: currentTarget, label: currentTarget + " (another account)" });
-    }
-    const previous = agentSelect.value;
-    renderChoices(choices);
-    if (choices.some((choice) => choice.value === previous)) agentSelect.value = previous;
-    refreshAccounts2();
-    targetCount = choices.length;
-  };
-  const settle = () => {
-    refreshAgentChoices();
-    const next = handoffLoadError({ catalogFailed, accountsFailed, scoped: !!callbacks.currentAccount, targets: targetCount });
-    if (next !== loadError) handle.setError(next);
-    loadError = next;
-  };
-  body.append(
-    field("New agent", agentSelect),
-    field("New account", accountSelect),
-    accountHint,
-    h(
-      "p",
-      { class: "af-modal-text" },
-      "Start a new agent with a summary. Keep the worktree and branch."
-    )
-  );
-  void callbacks.loadPrograms().then((catalog) => {
-    catalogChoices = handoffAgentChoices(catalog, "");
-    settle();
-  }).catch(() => {
-    catalogFailed = true;
-    renderChoices([]);
-    settle();
-  });
-  if (callbacks.loadMoveTarget && callbacks.onMove) {
-    const onMove = callbacks.onMove;
-    void callbacks.loadMoveTarget().then((target) => {
-      if (!target) return;
-      const moveBtn = h("button", { type: "button", class: "af-ghost" }, `Move to ${target.label}\u2026`);
-      moveBtn.addEventListener("click", () => onMove(target));
-      body.append(moveBtn);
-    }).catch(() => {
-    });
-  }
-  agentSelect.addEventListener("change", refreshAccounts2);
-  accountSelect.addEventListener("change", syncAccountSelection);
-  if (callbacks.loadAccounts) {
-    void callbacks.loadAccounts().then((result) => {
-      accounts = result;
-      accountsLoaded = true;
-      settle();
-    }).catch(() => {
-      accountsLoaded = true;
-      accountsFailed = true;
-      settle();
-    });
-  }
-  const card = handle.el.firstElementChild;
-  asForm(card, () => {
-    const target = agentSelect.value;
-    if (target === "") {
-      handle.setError("Pick an agent to hand off to.");
-      return;
-    }
-    handle.setError(null);
-    if (!accountsLoaded || requiresAccount(target) && !accountSelect.value) {
-      handle.setError("Pick another registered account.");
-      return;
-    }
-    callbacks.onSubmit(target, accountSelect.value);
-  });
-  queueMicrotask(() => agentSelect.focus());
-  return handle;
-}
-function handoffTargetIsCurrent(currentAgent, target, resolved, recordedProgram) {
-  if (resolved !== "") {
-    return currentAgent !== "" && resolved === currentAgent;
-  }
-  return recordedProgram !== "" && recordedProgram === target;
-}
-function handoffSameAgentTarget(catalogValues, currentAgent, recordedProgram, resolvedAgents) {
-  const matched = catalogValues.find((value) => handoffTargetIsCurrent(currentAgent, value, resolvedAgents?.[value] ?? value, recordedProgram));
-  if (matched !== void 0) return matched;
-  return resolvedAgents === void 0 ? currentAgent : void 0;
 }
 function keptBranchNote(kept) {
   if (kept?.name) {
@@ -18856,6 +18692,94 @@ function orderChildren(parent, children) {
   }
 }
 
+// src/session_tree.ts
+function treeParents(list) {
+  const live = /* @__PURE__ */ new Set();
+  for (const s of list) if (s.id && !isArchived(s)) live.add(s.id);
+  const named = /* @__PURE__ */ new Map();
+  for (const s of list) {
+    if (!s.id) continue;
+    const up = s.shown_under ?? "";
+    named.set(s.id, live.has(s.id) && live.has(up) && up !== s.id ? up : "");
+  }
+  const parents = new Map(named);
+  for (const id of named.keys()) {
+    let at = named.get(id) ?? "";
+    for (let steps = 0; at !== "" && steps <= named.size; steps++) {
+      if (at === id) {
+        parents.set(id, "");
+        break;
+      }
+      at = named.get(at) ?? "";
+    }
+  }
+  return parents;
+}
+function ancestorsOf(parents, id) {
+  const out = [];
+  let at = id ? parents.get(id) ?? "" : "";
+  while (at !== "" && !out.includes(at)) {
+    out.push(at);
+    at = parents.get(at) ?? "";
+  }
+  return out;
+}
+function sessionTree(list, fold) {
+  const parents = treeParents(list);
+  const children = /* @__PURE__ */ new Map();
+  const top = [];
+  for (const s of list) {
+    const up = s.id ? parents.get(s.id) ?? "" : "";
+    if (up === "") top.push(s);
+    else children.set(up, [...children.get(up) ?? [], s]);
+  }
+  const revealed = new Set(ancestorsOf(parents, fold.selectedId));
+  const isOpen = (id) => !fold.folded.has(id) && (fold.revealAll || fold.open.has(id) || revealed.has(id));
+  const rows = [];
+  const walk = (s, depth, drawn) => {
+    const kids = s.id && children.get(s.id) || [];
+    const open = kids.length > 0 && isOpen(s.id ?? "");
+    const row = { session: s, depth, below: 0, open, belowNeedsYou: false };
+    if (drawn) rows.push(row);
+    for (const kid of kids) {
+      const [n, needs] = walk(kid, depth + 1, drawn && open);
+      row.below += 1 + n;
+      row.belowNeedsYou ||= needs || hasAttention(kid);
+    }
+    return [row.below, row.belowNeedsYou];
+  };
+  for (const s of top) walk(s, 0, true);
+  return rows;
+}
+function moveTargets(sessions, id) {
+  const parents = treeParents(sessions);
+  return sessions.filter((s) => s.id && !isArchived(s) && s.id !== id && !ancestorsOf(parents, s.id).includes(id));
+}
+function heldFolds(held, selectedId) {
+  return held && held.selectedId === selectedId ? held.ids : [];
+}
+function foldOutlived(held, selectedId) {
+  return held !== void 0 && held.selectedId !== selectedId;
+}
+var TREE_KEY = "af-tree-open";
+function loadTreeOpen() {
+  try {
+    const stored = JSON.parse(localStorage.getItem(TREE_KEY) ?? "[]");
+    return Array.isArray(stored) ? stored.filter((v) => typeof v === "string") : [];
+  } catch {
+    return [];
+  }
+}
+function persistTreeOpen(open, sessions) {
+  const known = new Set(sessions.map((s) => s.id));
+  const kept = open.filter((id) => known.has(id));
+  try {
+    localStorage.setItem(TREE_KEY, JSON.stringify(kept));
+  } catch {
+  }
+  return kept;
+}
+
 // src/question_slot.ts
 var QuestionSlot = class {
   constructor(actions2, load = loadCardModule) {
@@ -19105,6 +19029,14 @@ function orderedSessions(sessions) {
 function visibleRailSessions(state) {
   const scoped = scopeToProject(state.sessions, state.selectedProject);
   return filterSessions(orderedSessions(scoped), state.statusFilter);
+}
+function railTree(state) {
+  return sessionTree(visibleRailSessions(state), {
+    open: new Set(state.treeOpen ?? []),
+    folded: new Set(heldFolds(state.treeFolded, state.selectedId)),
+    selectedId: state.selectedId,
+    revealAll: FILTER_KINDS.some((k) => k !== "archived" && state.statusFilter?.[k] === false)
+  });
 }
 var loginDrafts = /* @__PURE__ */ new WeakMap();
 function renderLogin(root2, state, actions2) {
@@ -19566,6 +19498,10 @@ var AppShell = class {
   filterDot;
   filterMenuOpen = false;
   lastStatusFilter = null;
+  // The tree's fold state (#8899): a fold gesture changes only these, so the
+  // rail must repaint on them too (#8906).
+  lastTreeOpen = null;
+  lastTreeFolded = null;
   // Which list the rail last rendered, so a rebuild driven by status churn keeps the
   // reader's place while a project/filter change still starts at the top (#2933).
   lastRailToken = null;
@@ -19827,7 +19763,10 @@ var AppShell = class {
     this.lastSelectedId = state.selectedId;
     const filterChanged = this.lastStatusFilter !== state.statusFilter;
     this.lastStatusFilter = state.statusFilter;
-    if (sessionsChanged || selectionChanged || projectChanged || filterChanged || restoresChanged || registryChanged || archiveChanged) {
+    const treeChanged = this.lastTreeOpen !== state.treeOpen || this.lastTreeFolded !== state.treeFolded;
+    this.lastTreeOpen = state.treeOpen;
+    this.lastTreeFolded = state.treeFolded;
+    if (sessionsChanged || selectionChanged || projectChanged || filterChanged || treeChanged || restoresChanged || registryChanged || archiveChanged) {
       if (!this.railPainted && prioritizeTerminal) {
         this.pendingInitialRail = state;
         if (this.initialRailFrame === null) {
@@ -19926,15 +19865,16 @@ var AppShell = class {
     let restoreChangedFocus;
     const reopened = [];
     const rows = this.railRows.reconcile(
-      state.selectedProject ? visible : [],
-      sessionKey,
-      (s) => JSON.stringify([s, s.id === state.selectedId, this.pendingRestores?.has(s.id ?? "") === true]),
-      (s, previous) => {
+      state.selectedProject ? railTree(state) : [],
+      (t) => sessionKey(t.session),
+      (t) => JSON.stringify([t, t.session.id === state.selectedId, this.pendingRestores?.has(t.session.id ?? "") === true]),
+      (t, previous) => {
+        const s = t.session;
         const key = sessionKey(s);
         const oldMenu = this.railMenus.get(key);
         const wasOpen = oldMenu && !oldMenu.panel.hidden;
         const active = document.activeElement;
-        const focusedName = previous?.contains(active) ? active?.getAttribute("aria-label") : null;
+        const focusedControl = previous?.contains(active) ? focusRestoreSelector(active) : null;
         oldMenu?.dispose();
         this.railMenus.delete(key);
         const row = sessionRow(
@@ -19942,14 +19882,15 @@ var AppShell = class {
           s.id === state.selectedId,
           (id) => this.runRailExit(() => this.actions.open(id)),
           (target) => this.rowActions(target, s.id === state.selectedId),
-          previous
+          previous,
+          { row: t, toggle: (open) => this.actions.setFold?.(s.id ?? "", open) }
         );
         const menu = wasOpen ? this.railMenus.get(key) : void 0;
         if (menu) {
           menu.open();
           reopened.push(menu);
         }
-        if (focusedName) restoreChangedFocus = () => row.querySelector(`[aria-label="${CSS.escape(focusedName)}"]`)?.focus({ preventScroll: true });
+        if (focusedControl) restoreChangedFocus = () => row.querySelector(focusedControl)?.focus({ preventScroll: true });
         return row;
       },
       (key) => {
@@ -20005,11 +19946,7 @@ var AppShell = class {
         railRow.removeAttribute("tabindex");
       }
       hasStop ||= isSelected;
-      const reachable = isSelected || railRow.getAttribute("aria-disabled") === "true";
-      for (const ctrl of railRow.querySelectorAll(".af-row-actions .af-term-more")) {
-        const wanted = reachable ? 0 : -1;
-        if (ctrl.tabIndex !== wanted) ctrl.tabIndex = wanted;
-      }
+      rowControlStops(railRow, isSelected || railRow.getAttribute("aria-disabled") === "true");
     }
     if (!hasStop) {
       const fallback = [...railRows].find((railRow) => !railRow.classList.contains("af-row-creating"));
@@ -20088,6 +20025,24 @@ var AppShell = class {
         this.lifecycleAction = lifecycleSession.lifecycle_action;
       }
       buttons.push(lifecycleBtn);
+    }
+    if (this.actions.reparent && session.id && !isArchived(session)) {
+      const reparent = this.actions.reparent;
+      const moveClass = surface2 === "rail" ? "af-rail-action af-rail-reparent" : "af-ghost af-term-action af-term-reparent";
+      const moveBtn = h("button", { type: "button", class: moveClass }, "Move under\u2026");
+      const moveLabel = `Move \u201C${session.title}\u201D under another session`;
+      moveBtn.setAttribute("aria-label", moveLabel);
+      moveBtn.setAttribute("title", moveLabel);
+      moveBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        if (surface2 === "rail") {
+          this.runRailExit(() => reparent(session));
+        } else {
+          this.appControls.dismiss();
+          reparent(session);
+        }
+      });
+      buttons.push(moveBtn);
     }
     if (isKillableSession(session)) {
       const killSession2 = session;
@@ -21290,7 +21245,7 @@ var AppShell = class {
       return;
     }
     const managed = isActionableSession(selected) || isKillableSession(selected) ? selected : null;
-    const rowVisible = visibleRailSessions(state).some((s) => s.id === selected.id);
+    const rowVisible = railTree(state).some((t) => t.session.id === selected.id);
     if (!managed || rowVisible) {
       if (this.headActionSig !== "") {
         host.replaceChildren();
@@ -21473,7 +21428,7 @@ function archiveFooterSignature(state) {
   const a = state.archive;
   return JSON.stringify([a.lazy, a.loading, a.error ?? "", archiveHasMore(a, state.selectedProject), state.statusFilter.archived]);
 }
-function sessionRow(s, selected, openSession, buildActions, previous) {
+function sessionRow(s, selected, openSession, buildActions, previous, tree) {
   const status = rowStatus(s);
   const operator = operatorKind(s);
   const creating = isCreating(s);
@@ -21551,6 +21506,10 @@ function sessionRow(s, selected, openSession, buildActions, previous) {
   }
   row.append(statusSlot);
   row.append(main);
+  const depth = tree?.row.depth ?? 0;
+  if (depth > 0) row.style?.setProperty("--af-depth", String(depth));
+  else row.style?.removeProperty("--af-depth");
+  if (tree && tree.row.below > 0) row.append(foldButton(s.title, tree.row, tree.toggle));
   if (managed) {
     const actions2 = buildActions(s);
     if (!actionable) {
@@ -21588,6 +21547,40 @@ function sessionRow(s, selected, openSession, buildActions, previous) {
     row.setAttribute("aria-disabled", "true");
   }
   return row;
+}
+function focusRestoreSelector(el2) {
+  if (!el2) return null;
+  if (el2.classList.contains("af-row-fold")) return ".af-row-fold";
+  const name = el2.getAttribute("aria-label");
+  return name ? `[aria-label="${CSS.escape(name)}"]` : null;
+}
+function rowControlStops(railRow, reachable) {
+  const wanted = reachable ? 0 : -1;
+  for (const ctrl of railRow.querySelectorAll(".af-row-actions .af-term-more, .af-row-fold")) {
+    if (ctrl.tabIndex !== wanted) ctrl.tabIndex = wanted;
+  }
+}
+function foldButton(title, row, toggle) {
+  const count = row.below === 1 ? "1 session" : `${row.below} sessions`;
+  const needs = !row.open && row.belowNeedsYou ? " \xB7 one needs you" : "";
+  const label = `${row.open ? "Fold" : "Show"} ${count} under ${title}${needs}`;
+  const btn = h("button", { type: "button", class: "af-ghost af-row-fold" }, icon("chevron-down", "af-row-fold-chevron"));
+  if (!row.open) {
+    if (row.belowNeedsYou) {
+      const mark = h("span", { class: "af-dot af-dot-attention" }, icon("circle"));
+      mark.setAttribute("aria-hidden", "true");
+      btn.append(mark);
+    }
+    btn.append(h("span", { class: "af-row-fold-count" }, String(row.below)));
+  }
+  btn.setAttribute("aria-expanded", row.open ? "true" : "false");
+  btn.setAttribute("aria-label", label);
+  btn.setAttribute("title", label);
+  btn.addEventListener("click", (e) => {
+    e.stopPropagation();
+    toggle(!row.open);
+  });
+  return btn;
 }
 function refreshIdleReasonAges(root2, now = /* @__PURE__ */ new Date()) {
   for (const idle of root2.querySelectorAll(".af-idle-reason[data-kill-pending]")) {
@@ -21644,6 +21637,12 @@ function answeredSignature(history2) {
   return `${history2.sessionId}:${history2.total}:${history2.questions.map((q) => `${q.id}@${q.answer?.created_at ?? ""}`).join(",")}`;
 }
 
+// src/session_dialogs_slot.ts
+var SESSION_DIALOG_FAILED = "Couldn't load the dialog \u2014 check the connection and click again to retry.";
+function sessionDialogsLoader(load = () => importLazyChunk("./lazy/session-dialogs.js")) {
+  return chunkLoader(load);
+}
+
 // src/project_color_writes.ts
 function createLatestWriter(write, onError) {
   const waiting = /* @__PURE__ */ new Map();
@@ -21683,44 +21682,6 @@ function captureTabDeleteTarget(target) {
 }
 
 // src/proposal_api.ts
-var RULES_DELIVERIES = ["delivered", "unconfirmed", "held", "failed"];
-function parseProposalSummary(d) {
-  if (!isRecord(d)) {
-    throw new ApiError(500, "the daemon sent a proposal without fields");
-  }
-  const names = (v) => Array.isArray(v) ? v.filter((x) => typeof x === "string") : [];
-  const out = {
-    slug: str(d.slug),
-    docs: names(d.docs),
-    attachedSessions: names(d.attached_sessions),
-    lastEdit: str(d.last_edit),
-    tab: str(d.tab),
-    tabError: str(d.tab_error)
-  };
-  if (typeof d.rules_delivery === "string" && RULES_DELIVERIES.includes(d.rules_delivery)) {
-    out.rulesDelivery = d.rules_delivery;
-    out.rulesError = str(d.rules_error);
-  }
-  return out;
-}
-async function listProposals(sessionId, token2) {
-  const d = await af("ListProposals", { session_id: sessionId }, token2);
-  const rows = isRecord(d) && Array.isArray(d.proposals) ? d.proposals : [];
-  return rows.map(parseProposalSummary);
-}
-async function startProposal(sessionId, slug, token2) {
-  return parseProposalSummary(await af("StartProposal", { session_id: sessionId, slug, deliver_rules: true }, token2));
-}
-async function attachProposal(sessionId, slug, token2) {
-  return parseProposalSummary(await af("AttachProposal", { session_id: sessionId, slug, deliver_rules: true }, token2));
-}
-async function detachProposal(sessionId, token2) {
-  const d = await af("DetachProposal", { session_id: sessionId }, token2);
-  if (!isRecord(d)) {
-    throw new ApiError(500, "the daemon sent a detach reply without fields");
-  }
-  return { slug: str(d.slug), detached: d.detached === true };
-}
 function isRecord(v) {
   return typeof v === "object" && v !== null && !Array.isArray(v);
 }
@@ -21737,120 +21698,6 @@ function parseProposalChange(ev) {
     return null;
   }
   return { repoId: str(d.repo_id), slug, doc: str(d.doc), commit: str(d.commit), author: str(d.author) };
-}
-
-// src/proposal_modal.ts
-function proposalModal(opts) {
-  const { handle, body, confirmBtn } = modalChrome({
-    title: `Proposal \xB7 ${opts.sessionTitle}`,
-    confirmLabel: "Start",
-    confirmClass: "af-primary",
-    onCancel: opts.onCancel
-  });
-  let busy = false;
-  const rowButtons = [];
-  let detachBtn = null;
-  const slugInput = h("input", {
-    type: "text",
-    class: "af-input",
-    placeholder: "auth-rework",
-    autocomplete: "off"
-  });
-  slugInput.setAttribute("aria-label", "New proposal name");
-  const syncSubmit = () => {
-    confirmBtn.disabled = busy || slugInput.value.trim() === "";
-    if (detachBtn) {
-      detachBtn.disabled = busy;
-    }
-    for (const btn of rowButtons) {
-      btn.disabled = busy || btn.dataset.current === "true";
-    }
-  };
-  const chromeSetBusy = handle.setBusy.bind(handle);
-  handle.setBusy = (b) => {
-    busy = b;
-    chromeSetBusy(b);
-    syncSubmit();
-  };
-  slugInput.addEventListener("input", syncSubmit);
-  let attached = [...opts.attached];
-  const attachedSlot = h("div");
-  const renderAttached = () => {
-    detachBtn = null;
-    attachedSlot.replaceChildren();
-    if (attached.length === 0) {
-      return;
-    }
-    detachBtn = h("button", { type: "button", class: "af-ghost af-prop-detach" }, "Detach");
-    detachBtn.title = "Remove this session's proposal attachment and close its Proposal tab";
-    detachBtn.addEventListener("click", () => opts.onDetach());
-    attachedSlot.append(
-      h(
-        "p",
-        { class: "af-modal-text af-prop-attached" },
-        `Attached to ${attached.map((s) => `\u201C${s}\u201D`).join(", ")} \xB7 starting or attaching another moves the session `,
-        detachBtn
-      )
-    );
-    syncSubmit();
-  };
-  const list = h("div", { class: "af-prop-list", role: "listbox" });
-  list.setAttribute("aria-label", "Existing proposals");
-  const listNote = h("p", { class: "af-prop-note", role: "status" }, "Loading\u2026");
-  const renderRows = (rows) => {
-    attached = rows.filter((r) => r.attachedSessions.includes(opts.sessionTitle) || r.attachedSessions.includes(opts.sessionId)).map((r) => r.slug);
-    renderAttached();
-    rowButtons.length = 0;
-    list.replaceChildren();
-    for (const row of rows) {
-      const current = attached.includes(row.slug);
-      const item = h(
-        "button",
-        { type: "button", class: "af-prop-item", role: "option" },
-        h(
-          "span",
-          { class: "af-prop-name" },
-          h("span", { class: "af-prop-text" }, row.slug)
-        ),
-        h(
-          "span",
-          { class: "af-prop-meta" },
-          `${row.docs.length} doc${row.docs.length === 1 ? "" : "s"}` + (row.attachedSessions.length > 0 ? ` \xB7 ${row.attachedSessions.join(", ")}` : "") + (current ? " \xB7 attached" : "")
-        )
-      );
-      item.dataset.current = String(current);
-      item.setAttribute("aria-selected", String(current));
-      item.addEventListener("click", () => opts.onAttach(row.slug));
-      rowButtons.push(item);
-      list.append(h("div", { class: "af-prop-row" }, item));
-    }
-    listNote.textContent = rows.length === 0 ? "No proposals yet \u2014 start one above." : "";
-    syncSubmit();
-  };
-  void opts.loadProposals().then(renderRows).catch((e) => {
-    listNote.textContent = `Could not load proposals: ${errorText(e)}`;
-  });
-  body.append(
-    attachedSlot,
-    field("New proposal", slugInput),
-    h("p", { class: "af-modal-hint" }, "Creates the proposal from the doc templates and attaches the session \u2014 its docs open beside the agent."),
-    h("span", { class: "af-modal-label" }, "Attach an existing proposal"),
-    list,
-    listNote
-  );
-  renderAttached();
-  asForm(handle.el.firstElementChild, () => {
-    const slug = slugInput.value.trim();
-    if (slug === "") {
-      handle.setError("Name the proposal.");
-      return;
-    }
-    handle.setError(null);
-    opts.onStart(slug);
-  });
-  syncSubmit();
-  queueMicrotask(() => slugInput.focus());
-  return handle;
 }
 
 // src/questions.ts
@@ -22132,7 +21979,9 @@ var store = new Store({
   // for the same reason the theme is boot-stamped: rendering the default set first
   // would flash rows the user has filtered away. Falls back to the default — every
   // state but archived — when nothing is stored.
-  statusFilter: loadFilter()
+  statusFilter: loadFilter(),
+  // The rail rows opened on this device (#8899), before first paint like the filter.
+  treeOpen: loadTreeOpen()
 });
 var durableFilter = loadFilter();
 var token = null;
@@ -22164,6 +22013,13 @@ var answeredSync = new AnsweredSync({
   commit: (answered) => store.set({ answered: answered ?? void 0 })
 });
 store.subscribe(() => answeredSync.note());
+store.subscribe((state) => {
+  const held = state.treeFolded;
+  if (!foldOutlived(held, state.selectedId)) return;
+  queueMicrotask(() => {
+    if (store.get().treeFolded === held) store.set({ treeFolded: void 0 });
+  });
+});
 window.setInterval(() => {
   if (store.get().phase === "app") {
     void questionsSync.refresh();
@@ -22593,13 +22449,23 @@ function setStatusFilter(kind, on) {
   const next = withKind(durableFilter, kind, on);
   durableFilter = next;
   persistFilter(next);
-  store.set({ statusFilter: next });
+  store.set({ statusFilter: next, treeFolded: void 0 });
+}
+function setFold(id, open) {
+  const state = store.get();
+  const was = state.treeOpen ?? [];
+  const next = open ? [...was.filter((v) => v !== id), id] : was.filter((v) => v !== id);
+  const held = state.treeFolded?.selectedId === state.selectedId ? state.treeFolded.ids : [];
+  store.set({
+    treeOpen: persistTreeOpen(next, state.sessions),
+    treeFolded: { selectedId: state.selectedId, ids: open ? held.filter((v) => v !== id) : [...held, id] }
+  });
 }
 function resetStatusFilter() {
   const next = defaultFilter();
   durableFilter = next;
   persistFilter(next);
-  store.set({ statusFilter: next });
+  store.set({ statusFilter: next, treeFolded: void 0 });
 }
 function switchProject(root2) {
   createSelectionIntent.navigate();
@@ -24148,6 +24014,7 @@ function doMarkDelivered() {
     )
   );
 }
+var loadSessionDialogs = sessionDialogsLoader();
 function doHandoff() {
   const sel = selectedSessionData();
   if (!sel || !sel.id) {
@@ -24160,40 +24027,46 @@ function doHandoff() {
     return;
   }
   const repoPath = sel.worktree?.repo_path ?? "";
-  openModal(
-    handoffModal(sel.title, sel.current_agent ?? "", sel.program ?? "", {
-      // The agent enum is global (#1970), so the picker asks with no repo scope.
-      loadPrograms: () => loadPrograms(""),
-      loadAccounts: () => loadCreateAccounts(sel.worktree?.repo_path ?? ""),
-      currentAccount: sel.account,
-      // A local session may move to a hook sandbox: the catalog the new-session
-      // form loads says so (#8656).
-      loadMoveTarget: () => token === null || repoPath === "" ? Promise.resolve(null) : listBackends(repoPath, token).then((catalog) => moveTargetOption(catalog.backends ?? [])),
-      onMove: (dest) => openMoveModal(target, dest.name, dest.label, invoker),
-      onSubmit: (to, account) => {
-        const tok = token;
-        if (tok === null || !modal) {
-          return;
-        }
-        const m = modal;
-        m.setBusy(true);
-        void handoffSession(target.id, target.title, to, tok, account).then(() => {
-          if (modal === m) closeModal();
-        }).catch((e) => {
-          if (isMutationCommittedError(e)) {
-            if (modal === m) closeModal();
-            requestResync();
-            surfaceMutationError(e, "confirmed");
+  const tok0 = token;
+  const generation = modalGeneration;
+  loadSessionDialogs(
+    ({ handoffModal }) => openModal(
+      handoffModal(sel.title, sel.current_agent ?? "", sel.program ?? "", {
+        // The agent enum is global (#1970), so the picker asks with no repo scope.
+        loadPrograms: () => loadPrograms(""),
+        loadAccounts: () => loadCreateAccounts(sel.worktree?.repo_path ?? ""),
+        currentAccount: sel.account,
+        // A local session may move to a hook sandbox: the catalog the new-session
+        // form loads says so (#8656).
+        loadMoveTarget: () => token === null || repoPath === "" ? Promise.resolve(null) : listBackends(repoPath, token).then((catalog) => moveTargetOption(catalog.backends ?? [])),
+        onMove: (dest) => openMoveModal(target, dest.name, dest.label, invoker),
+        onSubmit: (to, account) => {
+          const tok = token;
+          if (tok === null || !modal) {
             return;
           }
-          m.setBusy(false);
-          m.setError(errorText(e));
-        });
-      },
-      onCancel: closeModal
-    }),
-    false,
-    invoker
+          const m = modal;
+          m.setBusy(true);
+          void handoffSession(target.id, target.title, to, tok, account).then(() => {
+            if (modal === m) closeModal();
+          }).catch((e) => {
+            if (isMutationCommittedError(e)) {
+              if (modal === m) closeModal();
+              requestResync();
+              surfaceMutationError(e, "confirmed");
+              return;
+            }
+            m.setBusy(false);
+            m.setError(errorText(e));
+          });
+        },
+        onCancel: closeModal
+      }),
+      false,
+      invoker
+    ),
+    () => token === tok0 && modalGeneration === generation,
+    () => showTransientNotice(SESSION_DIALOG_FAILED, false)
   );
 }
 var loadMoveModal = moveModalLoader();
@@ -24237,6 +24110,47 @@ function openMoveModalNow({ moveModal, checkSessionMove, moveSession, runMove },
     invoker
   );
 }
+function openReparentModal(target) {
+  const tok = token;
+  const generation = modalGeneration;
+  const invoker = captureModalInvoker();
+  loadSessionDialogs(
+    (m) => openReparentModalNow(m, target, invoker),
+    () => token === tok && modalGeneration === generation,
+    () => showTransientNotice(SESSION_DIALOG_FAILED, false)
+  );
+}
+function openReparentModalNow({ reparentModal, reparentSession }, target, invoker) {
+  const { sessions, selectedProject } = store.get();
+  const live = sessions.find((s) => s.id === target.id) ?? target;
+  const targets = moveTargets(orderedSessions(scopeToProject(sessions, selectedProject)), target.id);
+  openModal(
+    reparentModal(live, targets, {
+      onSubmit: (parentId) => {
+        const tok = token;
+        if (tok === null || !modal) return;
+        const m = modal;
+        m.setBusy(true);
+        void reparentSession(target, parentId, tok).then(() => {
+          if (modal === m) closeModal();
+          requestResync();
+        }).catch((e) => {
+          if (isMutationCommittedError(e)) {
+            if (modal === m) closeModal();
+            requestResync();
+            surfaceMutationError(e, "confirmed");
+            return;
+          }
+          m.setBusy(false);
+          m.setError(errorText(e));
+        });
+      },
+      onCancel: closeModal
+    }),
+    false,
+    invoker
+  );
+}
 function doProposal() {
   const sel = selectedSessionData();
   if (!sel || !sel.id || !canProposal(sel)) {
@@ -24244,65 +24158,25 @@ function doProposal() {
   }
   const sessionId = sel.id;
   const attached = sessionTabs(sel).filter((t) => t.kind === TabKind.Docs && typeof t.proposal === "string" && t.proposal !== "").map((t) => t.proposal);
-  const run = (verb, describe) => {
-    const tok = token;
-    if (tok === null || !modal) {
-      return;
-    }
-    const m = modal;
-    m.setBusy(true);
-    void verb(tok).then((r) => {
-      if (modal === m) closeModal();
-      requestResync();
-      const note = describe(r);
-      if (note !== null) surfaceNotice(note);
-    }).catch((e) => {
-      if (isMutationCommittedError(e)) {
-        if (modal === m) closeModal();
-        requestResync();
-        surfaceMutationError(e, "confirmed");
-        return;
-      }
-      m.setBusy(false);
-      m.setError(errorText(e));
-    });
-  };
-  const attachNote = (verbName) => (r) => {
-    if (!("docs" in r)) {
-      return null;
-    }
-    const notes = [];
-    if (r.tabError !== "") {
-      notes.push(`the Docs tab did not open: ${r.tabError}`);
-    }
-    switch (r.rulesDelivery) {
-      case "delivered":
-        break;
-      case "unconfirmed":
-        notes.push("the working rules were sent to the agent but its pane did not confirm them \u2014 they may still have landed");
-        break;
-      case "held":
-        notes.push(`the working rules are still owed to the agent: ${r.rulesError || "its pane cannot take them yet"}`);
-        break;
-      case "failed":
-        notes.push(`the working rules could not reach the agent: ${r.rulesError || "delivery failed"}`);
-        break;
-      default:
-        notes.push(`the agent was not briefed \u2014 this daemon predates rules delivery; run "af proposal attach" inside the session to show it the rules`);
-    }
-    return notes.length ? `${verbName} \u2014 ${notes.join("; ")}` : null;
-  };
-  const loadProposalList = () => token === null ? Promise.reject(new Error("not authorized")) : listProposals(sessionId, token);
-  openModal(proposalModal({
-    sessionTitle: sel.title,
-    sessionId,
-    attached,
-    loadProposals: loadProposalList,
-    onStart: (slug) => run((tok) => startProposal(sessionId, slug, tok), attachNote("Proposal started")),
-    onAttach: (slug) => run((tok) => attachProposal(sessionId, slug, tok), attachNote("Attached")),
-    onDetach: () => run((tok) => detachProposal(sessionId, tok), () => null),
-    onCancel: closeModal
-  }));
+  const tok = token;
+  const generation = modalGeneration;
+  loadSessionDialogs(
+    ({ openProposal }) => openProposal({
+      sessionTitle: sel.title,
+      sessionId,
+      attached,
+      token: () => token,
+      modal: () => modal,
+      openModal: (m) => openModal(m),
+      closeModal,
+      requestResync,
+      surfaceNotice,
+      committed: isMutationCommittedError,
+      surfaceCommitted: (e) => surfaceMutationError(e, "confirmed")
+    }),
+    () => token === tok && modalGeneration === generation,
+    () => showTransientNotice(SESSION_DIALOG_FAILED, false)
+  );
 }
 function doRemoveTask(task) {
   const tok = token;
@@ -24427,6 +24301,8 @@ var actions = {
   switchProject,
   setStatusFilter,
   resetStatusFilter,
+  setFold,
+  reparent: openReparentModal,
   loadMoreArchived,
   addTask: openAddTask,
   editTask: openEditTask,
@@ -24797,10 +24673,8 @@ function onKeydown(e) {
       // on screen, or the selection lands on a row the user cannot see (the archive is
       // the whole point: hundreds of hidden rows would otherwise still be in the j/k
       // path, and holding j would appear to hang on nothing).
-      orderedIds: filterSessions(
-        orderedSessions(scopeToProject(state.sessions, state.selectedProject)),
-        state.statusFilter
-      ).filter(isOpenableSession).map((s) => s.id),
+      // The tree's drawn rows (#8899): a row folded away is skipped too.
+      orderedIds: railTree(state).map((t) => t.session).filter(isOpenableSession).map((s) => s.id),
       selectedId: actionableSelected ? state.selectedId : null,
       tabCount: actionableSelected ? sessionTabs(actionableSelected).length : 1,
       activeTab: state.activeTab,
@@ -24857,6 +24731,11 @@ function onKeydown(e) {
     case "closePane":
       splitView.closeFocusedPane();
       break;
+    case "fold": {
+      const row = railTree(state).find((t) => t.session.id === state.selectedId);
+      if (row && row.below > 0 && row.open !== action.open) setFold(row.session.id ?? "", action.open);
+      break;
+    }
   }
 }
 function describeError(e) {

@@ -42,7 +42,8 @@ test("a committed account handoff closes the stale modal and surfaces a confirme
     errorText: (error: Error) => error.message,
   };
   const code = ts.transpileModule(`
-    let token = "token", modal = null;
+    let token = "token", modal = null, modalGeneration = 0;
+    function loadSessionDialogs(open) { open({ handoffModal }); }
     function openModal(next) { modal = next; }
     function closeModal() { if (modal) modal.close(); modal = null; }
     ${handler}

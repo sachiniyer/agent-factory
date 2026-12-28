@@ -198,6 +198,9 @@ export interface SessionData {
   title: string;
   branch: string;
   path?: string;
+  /** The stable id of the nearest ancestor that is not archived, empty or absent
+   *  at the top layer (#8899). The daemon computes it on read; the rail nests by it. */
+  shown_under?: string;
   /** RFC3339 creation time; the rail orders rows by it for a stable list. */
   created_at?: string;
   /** Legacy single-axis status int (fallback source only; see Status). */

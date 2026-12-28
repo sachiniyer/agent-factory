@@ -91,6 +91,7 @@ import { activeRevealKey, scrollDeltaToReveal, shouldRevealActive, tabOverflowFl
 import { pressDistance, TAB_PRESS_LIMITS, tabDragFeedbackRegion, tabPressVerdict } from "./tabtouch.js";
 import { KeyedRows, orderChildren } from "./keyed-rows.js";
 import { sessionKey } from "./sessions.js";
+import { heldFolds, sessionTree, type TreeRow } from "./session_tree.js";
 import { QuestionSlot } from "./question_slot.js";
 import type { AnswerInput, AnsweredHistory, QuestionEntry } from "./questions.js";
 import { listToken, rebuildKeepingScroll } from "./scrollkeep.js";
@@ -168,7 +169,7 @@ export type ActionableSession = SessionData & { id: string; lifecycle_action: Li
  *  are killable while archive/restore and attach remain unavailable. */
 export type KillableSession = SessionData & { id: string; can_kill: true };
 
-type ManagedSession = ActionableSession | KillableSession;
+export type ManagedSession = ActionableSession | KillableSession;
 
 /** Fail-closed wire narrowing only — the policy itself lives in Go's
  *  session.LifecycleAction (#2234). Exact values reject a malformed or stale
@@ -431,6 +432,11 @@ export interface AppState {
    *  every state but archived, is set by the rail's filter menu, and is persisted to
    *  localStorage (filter.ts) so the choice sticks per browser. */
   statusFilter: StatusFilter;
+  /** The rail rows opened on this device (#8899), persisted by index.ts. */
+  treeOpen?: readonly string[];
+  /** Rows folded while the selection was `selectedId`: they stay folded though
+   *  the selection would open them, until the selection moves. Not persisted. */
+  treeFolded?: { selectedId: string | null; ids: readonly string[] };
 }
 
 /** The "Mail from agents" list (#8235) is a lazy chunk, loaded on its first opening. */
@@ -617,6 +623,10 @@ export interface Actions {
   setStatusFilter(kind: OperatorKind, on: boolean): void;
   /** Restores the default filter — every state but archived. */
   resetStatusFilter(): void;
+  /** Opens or folds the rows under a rail row (#8899). */
+  setFold?(id: string, open: boolean): void;
+  /** Opens "Move under…" for a live session (#8899). */
+  reparent?(session: ManagedSession): void;
   /** Reads the next page of the selected project's archive (#6178), or retries a failed read. */
   loadMoreArchived(): void;
   /** Opens the add-task modal (#1592 Phase 5 PR8). */
@@ -877,6 +887,17 @@ export function orderedSessions(sessions: SessionData[]): SessionData[] {
 function visibleRailSessions(state: AppState): SessionData[] {
   const scoped = scopeToProject(state.sessions, state.selectedProject);
   return filterSessions(orderedSessions(scoped), state.statusFilter);
+}
+
+/** The rail rows as drawn (#8899): visibleRailSessions nested by shown_under,
+ *  rows under a folded row left out. Keyboard navigation walks the same rows. */
+export function railTree(state: AppState): TreeRow[] {
+  return sessionTree(visibleRailSessions(state), {
+    open: new Set(state.treeOpen ?? []),
+    folded: new Set(heldFolds(state.treeFolded, state.selectedId)),
+    selectedId: state.selectedId,
+    revealAll: FILTER_KINDS.some((k) => k !== "archived" && state.statusFilter?.[k] === false),
+  });
 }
 
 /** Renders the paste-token login view, replacing the root's contents. */
@@ -1201,6 +1222,10 @@ export class AppShell {
   private readonly filterDot: HTMLElement;
   private filterMenuOpen = false;
   private lastStatusFilter: StatusFilter | null = null;
+  // The tree's fold state (#8899): a fold gesture changes only these, so the
+  // rail must repaint on them too (#8906).
+  private lastTreeOpen: AppState["treeOpen"] | null = null;
+  private lastTreeFolded: AppState["treeFolded"] | null = null;
   // Which list the rail last rendered, so a rebuild driven by status churn keeps the
   // reader's place while a project/filter change still starts at the top (#2933).
   private lastRailToken: string | null = null;
@@ -1812,12 +1837,15 @@ export class AppShell {
     this.lastSessions = state.sessions;
     this.lastSelectedId = state.selectedId;
 
-    // Rebuild the rail when the list, the highlighted row, the project scope, OR the
-    // status filter changed (each of the four changes which rows show). None touches
+    // Rebuild the rail when the list, the highlighted row, the project scope, the
+    // status filter, or the tree's folds changed (each changes which rows show). None touches
     // the terminal host (it lives in the main pane), so events never blur it.
     const filterChanged = this.lastStatusFilter !== state.statusFilter;
     this.lastStatusFilter = state.statusFilter;
-    if (sessionsChanged || selectionChanged || projectChanged || filterChanged || restoresChanged || registryChanged || archiveChanged) {
+    const treeChanged = this.lastTreeOpen !== state.treeOpen || this.lastTreeFolded !== state.treeFolded;
+    this.lastTreeOpen = state.treeOpen;
+    this.lastTreeFolded = state.treeFolded;
+    if (sessionsChanged || selectionChanged || projectChanged || filterChanged || treeChanged || restoresChanged || registryChanged || archiveChanged) {
       // Mount/bind a routed terminal before spending the first frame on the rail.
       // Further updates coalesce into that first paint; later gestures stay immediate.
       if (!this.railPainted && prioritizeTerminal) {
@@ -1953,23 +1981,25 @@ export class AppShell {
     let restoreChangedFocus: (() => void) | undefined;
     const reopened: Array<ReturnType<typeof actionsDisclosure>> = [];
     const rows = this.railRows.reconcile(
-      state.selectedProject ? visible : [], sessionKey,
-      s => JSON.stringify([s, s.id === state.selectedId, this.pendingRestores?.has(s.id ?? "") === true]),
-      (s, previous) => {
+      state.selectedProject ? railTree(state) : [], (t) => sessionKey(t.session),
+      t => JSON.stringify([t, t.session.id === state.selectedId, this.pendingRestores?.has(t.session.id ?? "") === true]),
+      (t, previous) => {
+        const s = t.session;
         const key = sessionKey(s);
         const oldMenu = this.railMenus.get(key);
         const wasOpen = oldMenu && !oldMenu.panel.hidden;
         const active = document.activeElement as HTMLElement | null;
-        const focusedName = previous?.contains(active) ? active?.getAttribute("aria-label") : null;
+        const focusedControl = previous?.contains(active) ? focusRestoreSelector(active) : null;
         oldMenu?.dispose();
         this.railMenus.delete(key);
         const row = sessionRow(s, s.id === state.selectedId,
           id => this.runRailExit(() => this.actions.open(id)),
-          target => this.rowActions(target, s.id === state.selectedId), previous);
+          target => this.rowActions(target, s.id === state.selectedId), previous,
+          { row: t, toggle: (open) => this.actions.setFold?.(s.id ?? "", open) });
         const menu = wasOpen ? this.railMenus.get(key) : undefined;
         if (menu) { menu.open(); reopened.push(menu); }
-        if (focusedName) restoreChangedFocus = () =>
-          row.querySelector<HTMLElement>(`[aria-label="${CSS.escape(focusedName)}"]`)?.focus({ preventScroll: true });
+        if (focusedControl) restoreChangedFocus = () =>
+          row.querySelector<HTMLElement>(focusedControl)?.focus({ preventScroll: true });
         return row;
       },
       key => { this.railMenus.get(key)?.dispose(); this.railMenus.delete(key); },
@@ -2057,11 +2087,7 @@ export class AppShell {
       // carve-out mirrors rowActions — a row that can never be selected (the
       // aria-disabled it carries: kill-only rows, the creating placeholder)
       // keeps its controls tabbable because they are its only keyboard route.
-      const reachable = isSelected || railRow.getAttribute("aria-disabled") === "true";
-      for (const ctrl of railRow.querySelectorAll<HTMLElement>(".af-row-actions .af-term-more")) {
-        const wanted = reachable ? 0 : -1;
-        if (ctrl.tabIndex !== wanted) ctrl.tabIndex = wanted;
-      }
+      rowControlStops(railRow, isSelected || railRow.getAttribute("aria-disabled") === "true");
     }
     if (!hasStop) {
       const fallback = [...railRows].find((railRow) => !railRow.classList.contains("af-row-creating"));
@@ -2095,7 +2121,7 @@ export class AppShell {
     this.lifecycleAction = selectedSession(state)?.lifecycle_action ?? null;
   }
 
-  private railRows = new KeyedRows<SessionData, HTMLElement>();
+  private railRows = new KeyedRows<TreeRow, HTMLElement>();
   private lastFilterSignature = "";
   private lastRailNoticeSignature = "";
   private cachedRailNotice: HTMLElement | null = null;
@@ -2168,6 +2194,25 @@ export class AppShell {
         this.lifecycleAction = lifecycleSession.lifecycle_action;
       }
       buttons.push(lifecycleBtn);
+    }
+
+    if (this.actions.reparent && session.id && !isArchived(session)) {
+      const reparent = this.actions.reparent;
+      const moveClass = surface === "rail" ? "af-rail-action af-rail-reparent" : "af-ghost af-term-action af-term-reparent";
+      const moveBtn = h("button", { type: "button", class: moveClass }, "Move under…");
+      const moveLabel = `Move “${session.title}” under another session`;
+      moveBtn.setAttribute("aria-label", moveLabel);
+      moveBtn.setAttribute("title", moveLabel);
+      moveBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        if (surface === "rail") {
+          this.runRailExit(() => reparent(session));
+        } else {
+          this.appControls.dismiss();
+          reparent(session);
+        }
+      });
+      buttons.push(moveBtn);
     }
 
     if (isKillableSession(session)) {
@@ -3669,7 +3714,8 @@ export class AppShell {
       return;
     }
     const managed = isActionableSession(selected) || isKillableSession(selected) ? selected : null;
-    const rowVisible = visibleRailSessions(state).some((s) => s.id === selected.id);
+    // The drawn rows: a row folded away has no menu either (#8906).
+    const rowVisible = railTree(state).some((t) => t.session.id === selected.id);
     if (!managed || rowVisible) {
       if (this.headActionSig !== "") {
         host.replaceChildren();
@@ -4109,6 +4155,7 @@ export function sessionRow(
   openSession: (id: string) => void,
   buildActions: (session: ManagedSession) => HTMLElement,
   previous?: HTMLElement,
+  tree?: { row: TreeRow; toggle: (open: boolean) => void },
 ): HTMLElement {
   const status = rowStatus(s);
   const operator = operatorKind(s);
@@ -4209,6 +4256,10 @@ export function sessionRow(
   }
   row.append(statusSlot);
   row.append(main);
+  const depth = tree?.row.depth ?? 0;
+  if (depth > 0) row.style?.setProperty("--af-depth", String(depth));
+  else row.style?.removeProperty("--af-depth");
+  if (tree && tree.row.below > 0) row.append(foldButton(s.title, tree.row, tree.toggle));
   if (managed) {
     const actions = buildActions(s);
     // The row's aria-disabled below says it cannot be opened — it must not
@@ -4264,6 +4315,54 @@ export function sessionRow(
     row.setAttribute("aria-disabled", "true");
   }
   return row;
+}
+
+/** How renderRail finds a focused in-row control again in the rebuilt row: by
+ *  its accessible name, except the fold button, whose name flips between "Show…"
+ *  and "Fold…" as it acts — so Enter twice folds and unfolds, never attaches
+ *  (#8906). */
+export function focusRestoreSelector(el: Element | null): string | null {
+  if (!el) return null;
+  if (el.classList.contains("af-row-fold")) return ".af-row-fold";
+  const name = el.getAttribute("aria-label");
+  return name ? `[aria-label="${CSS.escape(name)}"]` : null;
+}
+
+/** Puts a rail row's own controls — its actions trigger and its fold button
+ *  (#8906) — in the Tab order only when the row is reachable, so the rail keeps
+ *  its bounded set of stops however many rows it holds (#6409). */
+export function rowControlStops(railRow: ParentNode, reachable: boolean): void {
+  const wanted = reachable ? 0 : -1;
+  for (const ctrl of railRow.querySelectorAll<HTMLElement>(".af-row-actions .af-term-more, .af-row-fold")) {
+    if (ctrl.tabIndex !== wanted) ctrl.tabIndex = wanted;
+  }
+}
+
+/** The control that opens or folds the rows under a rail row (#8899). A folded
+ *  row says how many sessions are below and, when one of them needs the person,
+ *  shows the same mark a row of its own would. A real button, so tapping the
+ *  rest of the row still opens the session. */
+export function foldButton(title: string, row: TreeRow, toggle: (open: boolean) => void): HTMLElement {
+  const count = row.below === 1 ? "1 session" : `${row.below} sessions`;
+  const needs = !row.open && row.belowNeedsYou ? " · one needs you" : "";
+  const label = `${row.open ? "Fold" : "Show"} ${count} under ${title}${needs}`;
+  const btn = h("button", { type: "button", class: "af-ghost af-row-fold" }, icon("chevron-down", "af-row-fold-chevron"));
+  if (!row.open) {
+    if (row.belowNeedsYou) {
+      const mark = h("span", { class: "af-dot af-dot-attention" }, icon("circle"));
+      mark.setAttribute("aria-hidden", "true");
+      btn.append(mark);
+    }
+    btn.append(h("span", { class: "af-row-fold-count" }, String(row.below)));
+  }
+  btn.setAttribute("aria-expanded", row.open ? "true" : "false");
+  btn.setAttribute("aria-label", label);
+  btn.setAttribute("title", label);
+  btn.addEventListener("click", (e) => {
+    e.stopPropagation();
+    toggle(!row.open);
+  });
+  return btn;
 }
 
 /** Patch relative pane ages without waiting for a session event or rebuilding

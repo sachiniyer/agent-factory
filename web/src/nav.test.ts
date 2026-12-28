@@ -294,3 +294,12 @@ test("the binding table is decideKey's whole model: every listed chord fires som
     }
   }
 });
+
+test("→ and ← fold and unfold the selected rail row (#8899), and stay the agent's when attached", () => {
+  assert.deepEqual(decideKey("ArrowRight", ctx()), { kind: "fold", open: true });
+  assert.deepEqual(decideKey("ArrowLeft", ctx()), { kind: "fold", open: false });
+  assert.deepEqual(decideKey("ArrowLeft", ctx({ selectedId: null })), { kind: "none" });
+  assert.deepEqual(decideKey("ArrowRight", ctx({ focus: "terminal" })), { kind: "none" });
+  assert.deepEqual(decideKey("ArrowRight", ctx({ modalOpen: true })), { kind: "none" });
+  assert.deepEqual(decideKey("ArrowRight", ctx({ view: "tasks" })), { kind: "none" });
+});
