@@ -2,9 +2,11 @@ package app
 
 import (
 	"errors"
+	"strings"
 	"testing"
 
 	tea "github.com/charmbracelet/bubbletea"
+	xansi "github.com/charmbracelet/x/ansi"
 	"github.com/stretchr/testify/require"
 
 	"github.com/sachiniyer/agent-factory/daemon"
@@ -160,4 +162,32 @@ func TestMoveUnderCommittedWithoutRowKeepsThePlace(t *testing.T) {
 	require.True(t, ok)
 	_, _ = h.Update(moved)
 	require.Equal(t, lead.ID, worker.ShownUnder(), "no row in the reply, no local move")
+}
+
+// The drawn frame changes in the same Update as a fold or a move — no later
+// event, tick or snapshot is needed (#8909: Codex found the web's version
+// redrawing only on the next event). h.View() is what Bubble Tea draws after
+// each Update; nothing else is fed in between.
+func TestFoldAndMoveRedrawInTheSameUpdate(t *testing.T) {
+	h := newTestHome(t)
+	resizeHome(h, 160, 48)
+	_, worker, solo := moveRowInstances(t, h)
+	selectByTitle(t, h, "lead")
+	h.focusRegion(layout.RegionTree)
+
+	require.NotContains(t, xansi.Strip(h.View()), "worker", "folded under lead before z")
+	_, _ = h.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("z")})
+	require.Contains(t, xansi.Strip(h.View()), "worker", "the frame after z shows the unfolded child")
+	_, _ = h.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("z")})
+	require.NotContains(t, xansi.Strip(h.View()), "worker", "the frame after the second z hides it again")
+
+	// A move: worker, selected, is drawn under lead and so above solo. The
+	// frame drawn right after the move's reply has it under solo.
+	selectByTitle(t, h, "worker")
+	before := xansi.Strip(h.View())
+	require.Less(t, strings.Index(before, "worker"), strings.Index(before, "solo"))
+	_, _ = h.Update(movedUnderMsg{target: captureSessionActionTarget(worker, h.repoID), under: "solo",
+		row: session.InstanceData{ID: worker.ID, ShownUnder: solo.ID}})
+	after := xansi.Strip(h.View())
+	require.Greater(t, strings.Index(after, "worker"), strings.Index(after, "solo"), "the frame after the reply draws worker under solo:\n%s", after)
 }
