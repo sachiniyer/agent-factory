@@ -221,3 +221,25 @@ func TestRailFilterSearchPickLandsOnAHiddenRow(t *testing.T) {
 	assert.Equal(t, []string{"busy", "idle-two"}, railRowTitles(s))
 	assert.Contains(t, stripANSI(s.View()), "1 hidden")
 }
+
+// TestRailFilterMovesTheCursorToTheFirstDrawnRow pins where the re-homed
+// cursor lands under the session tree (#8919): the first row drawn, not the
+// first in list order — a child listed before its parent is drawn below it.
+func TestRailFilterMovesTheCursorToTheFirstDrawnRow(t *testing.T) {
+	s := NewSidebar(store.NewProjection())
+	busy := archTestInstance(t, "busy", session.Running)
+	kid := archTestInstance(t, "kid", session.Ready)
+	boss := archTestInstance(t, "boss", session.Ready)
+	kid.ReconcileShownUnder(boss.ID)
+	for _, inst := range []*session.Instance{busy, kid, boss} {
+		addTestInstance(s, inst)
+	}
+	s.SelectInstance(busy)
+	s.SetSize(60, 40)
+	require.Equal(t, []string{"busy", "boss"}, railRowTitles(s), "kid is folded under boss")
+
+	s.SetRailStatesShown(onlyHide(tree.RailStateWorking))
+
+	assert.Equal(t, []string{"boss", "kid"}, railRowTitles(s))
+	assert.Equal(t, "boss", s.GetSelectedInstance().Title, "the first drawn row, not kid, the first in list order")
+}
