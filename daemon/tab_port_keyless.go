@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/url"
 	"slices"
+	"time"
 
 	"github.com/sachiniyer/agent-factory/config"
 	"github.com/sachiniyer/agent-factory/log"
@@ -163,15 +164,48 @@ func writePoolPortNotice(w http.ResponseWriter, status int, title, body string) 
 	writeTabNoticePage(w, title, body, false)
 }
 
-// bindWebTabPorts binds the port of every allocated web tab that still qualifies
-// (localWebTabPortRefusal), so a tab's address answers after a restart before the
-// web UI asks for it again. Run once the sessions are restored. A port that cannot
-// be bound is logged and skipped; nothing here fails or delays startup.
-func (m *Manager) bindWebTabPorts(cs *controlServer) {
-	if m == nil || m.editorPorts == nil {
+// webTabPortRebindEvery is how often keepWebTabPortsBound looks for the web
+// listener coming up after ready (a startup bind that is retried, or a listener
+// that comes back after dying).
+const webTabPortRebindEvery = 5 * time.Second
+
+// keepWebTabPortsBound runs once the sessions are restored, until stop: it binds
+// the live web tabs' ports now, and again each time the web listener goes from
+// unbound to bound. Each tick reads one flag; nothing else runs until the
+// listener comes up.
+func (m *Manager) keepWebTabPortsBound(cs *controlServer, stop <-chan struct{}, every time.Duration) {
+	select {
+	case <-m.ready:
+	case <-stop:
 		return
 	}
-	var err error
+	m.bindWebTabPorts(cs)
+	wasBound := m.lifecycle != nil && m.lifecycle.snapshot().listeners.TCPBound
+	tick := time.NewTicker(every)
+	defer tick.Stop()
+	for {
+		select {
+		case <-stop:
+			return
+		case <-tick.C:
+		}
+		bound := m.lifecycle != nil && m.lifecycle.snapshot().listeners.TCPBound
+		if bound && !wasBound {
+			m.bindWebTabPorts(cs)
+		}
+		wasBound = bound
+	}
+}
+
+// bindWebTabPorts binds the port of every allocated web tab that still qualifies
+// (localWebTabPortRefusal), so a tab's address answers after a restart before the
+// web UI asks for it again. Idempotent: a port already bound is left as it is. A
+// port that cannot be bound is logged and skipped; nothing here fails or delays
+// startup.
+func (m *Manager) bindWebTabPorts(cs *controlServer) {
+	if m == nil || m.editorPorts == nil || m.Config().TabOriginPorts == "" {
+		return
+	}
 	if !m.webTabNeedsNoToken() {
 		// Keyed ports answer nothing useful before the web UI mints a key, and with
 		// no tokenless listener serving there is nothing to reopen without one.
@@ -187,16 +221,16 @@ func (m *Manager) bindWebTabPorts(cs *controlServer) {
 		if !ok || !inPool(port) || m.localWebTabPortRefusal(sid, tabID) != nil {
 			continue
 		}
+		var err error
 		e.mu.Lock()
 		// Re-checked under e.mu: a pool change or reassignment since the snapshot
 		// must not leave a port bound that is no longer this owner's.
-		err = nil
 		if e.alloc[owner] == port && inPool(port) {
 			err = e.serveLocked(cs, port)
 		}
 		e.mu.Unlock()
 		if err != nil {
-			log.WarningLog.Printf("tab origin ports: web tab %s/%s keeps its port %d but it could not be bound at startup: %v", sid, tabID, port, err)
+			log.WarningLog.Printf("tab origin ports: web tab %s/%s keeps its port %d but it could not be bound: %v", sid, tabID, port, err)
 		}
 	}
 }

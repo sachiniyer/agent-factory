@@ -209,16 +209,11 @@ func startHTTPServer(manager *Manager, scheduler *taskScheduler, watchers *watch
 	}
 
 	// Ports of live local web tabs listen again once the sessions are restored
-	// (#8915), so a tab's own address answers before the web UI asks for it. In
-	// the background: binding never delays or fails startup.
+	// (#8915), and again whenever the web listener comes up later, so a tab's own
+	// address answers before the web UI asks for it. In the background: binding
+	// never delays or fails startup, and it stops with the daemon.
 	stopTabPortBind := make(chan struct{})
-	go func() {
-		select {
-		case <-manager.ready:
-			manager.bindWebTabPorts(cs)
-		case <-stopTabPortBind:
-		}
-	}()
+	go manager.keepWebTabPortsBound(cs, stopTabPortBind, webTabPortRebindEvery)
 
 	var closeOnce sync.Once
 	var closeErr error

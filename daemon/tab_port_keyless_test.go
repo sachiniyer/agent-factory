@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -353,7 +354,7 @@ func TestTabPortKeyless_LiveWebTabPortsAreBoundAtStartup(t *testing.T) {
 	assert.False(t, boundB)
 	assert.False(t, boundGone, "a gone tab's port is not bound")
 	assert.NotContains(t, tried, gonePort)
-	assert.Contains(t, warnings.String(), "could not be bound at startup")
+	assert.Contains(t, warnings.String(), "could not be bound")
 }
 
 // A tab that was closed, archived or retargeted says so; reloading the web UI
@@ -400,4 +401,38 @@ func TestTabPortKeyless_NoWebListenerBindsNothingAtStartup(t *testing.T) {
 	rec := f.do(f.portA, navigation("/a/", "none"))
 	assert.Equal(t, http.StatusUnauthorized, rec.Code)
 	assert.Nil(t, editorPortCookie(rec, editorPortCookieName(f.portA)))
+}
+
+// A web listener that binds only after ready (a retried startup bind) still gets
+// the live web tabs' ports bound, and the watcher stops with the daemon.
+func TestTabPortKeyless_AListenerBoundLateBindsThePorts(t *testing.T) {
+	f := newWebTabPortFixture(t, "9100-9103")
+	f.setRequireToken(false)
+	f.m.lifecycle.clearTCPBound()
+	f.restartPorts(freeListen)
+	bound := func() bool {
+		e := f.m.editorPorts
+		e.mu.Lock()
+		defer e.mu.Unlock()
+		return e.servers[f.portA] != nil && e.servers[f.portB] != nil
+	}
+
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		f.m.keepWebTabPortsBound(f.cs, stop, 10*time.Millisecond)
+	}()
+	time.Sleep(50 * time.Millisecond)
+	assert.False(t, bound(), "nothing is bound while the listener is down")
+
+	f.m.lifecycle.setTCPBound(f.m.Config().ListenAddr)
+	assert.Eventually(t, bound, 5*time.Second, 10*time.Millisecond)
+
+	close(stop)
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the watcher did not stop")
+	}
 }

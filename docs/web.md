@@ -941,8 +941,9 @@ needs the key from the web UI as before, and turning it on applies to the next r
 ports always need the key: they serve a shell.
 
 The web UI addresses allowed to frame a tab are kept with its port, and the ports of live local
-web tabs listen again when the daemon starts on such an install, so an open pane keeps working after a restart. A
-port that cannot be bound then is logged, and that tab waits for the web UI to ask for it again.
+web tabs listen again when the daemon starts on such an install (or as soon as the web UI's own
+listener comes up, if it binds late), so an open pane keeps working after a restart. A port that
+cannot be bound then is logged, and that tab waits for the web UI to ask for it again.
 A tab that was closed, archived or pointed at a target off this machine says so on its port;
 reloading the web UI does not bring it back.
 
