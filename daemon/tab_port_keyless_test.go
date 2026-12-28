@@ -403,8 +403,9 @@ func TestTabPortKeyless_NoWebListenerBindsNothingAtStartup(t *testing.T) {
 	assert.Nil(t, editorPortCookie(rec, editorPortCookieName(f.portA)))
 }
 
-// A web listener that binds only after ready (a retried startup bind) still gets
-// the live web tabs' ports bound, and the watcher stops with the daemon.
+// A web listener that binds only after ready (a retried startup bind), or
+// require_token turned off while it stays bound, still gets the live web tabs'
+// ports bound, and the watcher stops with the daemon.
 func TestTabPortKeyless_AListenerBoundLateBindsThePorts(t *testing.T) {
 	f := newWebTabPortFixture(t, "9100-9103")
 	f.setRequireToken(false)
@@ -435,4 +436,19 @@ func TestTabPortKeyless_AListenerBoundLateBindsThePorts(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("the watcher did not stop")
 	}
+
+	// require_token turned off while the listener stays bound also binds them.
+	f.setRequireToken(true)
+	f.restartPorts(freeListen)
+	stop, done = make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(done)
+		f.m.keepWebTabPortsBound(f.cs, stop, 10*time.Millisecond)
+	}()
+	time.Sleep(50 * time.Millisecond)
+	assert.False(t, bound(), "nothing is bound while the install needs a token")
+	f.setRequireToken(false)
+	assert.Eventually(t, bound, 5*time.Second, 10*time.Millisecond)
+	close(stop)
+	<-done
 }

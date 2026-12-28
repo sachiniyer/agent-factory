@@ -164,23 +164,23 @@ func writePoolPortNotice(w http.ResponseWriter, status int, title, body string) 
 	writeTabNoticePage(w, title, body, false)
 }
 
-// webTabPortRebindEvery is how often keepWebTabPortsBound looks for the web
-// listener coming up after ready (a startup bind that is retried, or a listener
-// that comes back after dying).
+// webTabPortRebindEvery is how often keepWebTabPortsBound checks whether the
+// install has started needing no token since ready.
 const webTabPortRebindEvery = 5 * time.Second
 
 // keepWebTabPortsBound runs once the sessions are restored, until stop: it binds
-// the live web tabs' ports now, and again each time the web listener goes from
-// unbound to bound. Each tick reads one flag; nothing else runs until the
-// listener comes up.
+// the live web tabs' ports now, and again each time the install starts needing no
+// token (webTabNeedsNoToken goes from false to true): a web listener that binds
+// late or comes back, or require_token turned off while it stays bound. Each tick
+// is that one check; nothing else runs until it flips.
 func (m *Manager) keepWebTabPortsBound(cs *controlServer, stop <-chan struct{}, every time.Duration) {
 	select {
 	case <-m.ready:
 	case <-stop:
 		return
 	}
+	was := m.webTabNeedsNoToken()
 	m.bindWebTabPorts(cs)
-	wasBound := m.lifecycle != nil && m.lifecycle.snapshot().listeners.TCPBound
 	tick := time.NewTicker(every)
 	defer tick.Stop()
 	for {
@@ -189,11 +189,11 @@ func (m *Manager) keepWebTabPortsBound(cs *controlServer, stop <-chan struct{}, 
 			return
 		case <-tick.C:
 		}
-		bound := m.lifecycle != nil && m.lifecycle.snapshot().listeners.TCPBound
-		if bound && !wasBound {
+		now := m.webTabNeedsNoToken()
+		if now && !was {
 			m.bindWebTabPorts(cs)
 		}
-		wasBound = bound
+		was = now
 	}
 }
 
