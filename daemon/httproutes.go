@@ -337,6 +337,14 @@ var httpRoutes = []HTTPRoute{
 		handler: func(cs *controlServer) http.HandlerFunc { return rpcHandlerCtx(cs.setAttention) },
 	},
 	{
+		Method:         http.MethodPost,
+		Path:           "/v1/ReparentSession",
+		sandboxAllowed: true,
+		Description:    "Move a session, with everything below it, under another session of its project (parent_id, or parent by title) or to the top layer (top). Same refusals as create's parent: a cycle or another project's session is 409, no such session 404. report_to is not changed.",
+		requestType:    reflect.TypeOf(ReparentSessionRequest{}),
+		handler:        func(cs *controlServer) http.HandlerFunc { return rpcHandlerCtx(cs.reparentSessionScoped) },
+	},
+	{
 		Method:      http.MethodPost,
 		Path:        "/v1/SetProjectColor",
 		Description: "Set or clear (empty color) the display color of a registered project (id, a prj_… registry id) — a hex color such as #2f5fd8 that web clients use for the session frame and the favicon.",

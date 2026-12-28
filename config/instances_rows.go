@@ -46,6 +46,15 @@ type InstanceRowsWrite struct {
 // that is not provably at the current schema takes the ordinary migrating read
 // and is written back whole through SaveRepoInstances.
 func UpdateRepoInstanceRows(repoID string, fn func(keys []InstanceRowKey) (map[int]json.RawMessage, error)) (InstanceRowsWrite, error) {
+	return updateRepoInstanceRows(repoID, func(keys []InstanceRowKey, _ []json.RawMessage) (map[int]json.RawMessage, error) {
+		return fn(keys)
+	})
+}
+
+// updateRepoInstanceRows is UpdateRepoInstanceRows with each stored row's
+// bytes beside its key, for a writer that patches a field the key does not
+// carry.
+func updateRepoInstanceRows(repoID string, fn func(keys []InstanceRowKey, rows []json.RawMessage) (map[int]json.RawMessage, error)) (InstanceRowsWrite, error) {
 	path, err := repoInstancesPath(repoID)
 	if err != nil {
 		return InstanceRowsWrite{}, err
@@ -97,7 +106,7 @@ func UpdateRepoInstanceRows(repoID string, fn func(keys []InstanceRowKey) (map[i
 				return fmt.Errorf("%w: instance row %d: %v", errInstancesSchemaContent, i, err)
 			}
 		}
-		replacements, err := fn(keys)
+		replacements, err := fn(keys, rows)
 		if err != nil || len(replacements) == 0 {
 			return err
 		}

@@ -75,7 +75,7 @@ func TestRefreshDaemonInstances_DirectoryDeletionPreservedAfterTargetedWrite(t *
 	// Poll 1: both sessions preserved (the #736 mechanism works on the first
 	// poll — the repo is absent from allInstances so the preserve loop's
 	// ok==false arm carries both).
-	got, _, _, _, err := refreshDaemonInstances(existing)
+	got, _, _, _, _, err := refreshDaemonInstances(existing)
 	require.NoError(t, err)
 	require.Same(t, instA, got[keyA], "first poll must preserve sess-a")
 	require.Same(t, instB, got[keyB], "first poll must preserve sess-b")
@@ -97,7 +97,7 @@ func TestRefreshDaemonInstances_DirectoryDeletionPreservedAfterTargetedWrite(t *
 	// provenance (accrued on poll 1 for the directory-deleted repo) sess-b is
 	// still owed and stays preserved.
 	warnBuf.Reset()
-	got2, _, _, _, err := refreshDaemonInstances(got)
+	got2, _, _, _, _, err := refreshDaemonInstances(got)
 	require.NoError(t, err)
 	require.Same(t, instA, got2[keyA], "sess-a must survive via the normal load path (its row is on disk)")
 	require.Same(t, instB, got2[keyB],
@@ -138,7 +138,7 @@ func TestRefreshDaemonInstances_DirectoryDeletionPreservedAfterEmptyRecreate(t *
 	require.NoError(t, os.RemoveAll(filepath.Dir(repoDir)))
 
 	// Poll 1: both preserved.
-	got, _, _, _, err := refreshDaemonInstances(existing)
+	got, _, _, _, _, err := refreshDaemonInstances(existing)
 	require.NoError(t, err)
 	require.Same(t, instA, got[keyA], "first poll must preserve sess-a")
 	require.Same(t, instB, got[keyB], "first poll must preserve sess-b")
@@ -154,7 +154,7 @@ func TestRefreshDaemonInstances_DirectoryDeletionPreservedAfterEmptyRecreate(t *
 	// would drop both sessions; with provenance both are still owed and stay
 	// preserved.
 	warnBuf.Reset()
-	got2, _, _, _, err := refreshDaemonInstances(got)
+	got2, _, _, _, _, err := refreshDaemonInstances(got)
 	require.NoError(t, err)
 	require.Same(t, instA, got2[keyA],
 		"sess-a must still be preserved after a targeted write recreated an empty file; without directory-deletion provenance the second poll drops it silently")
@@ -195,15 +195,15 @@ func TestRefreshDaemonInstances_DirectoryDeletionPreservedAcrossPolls(t *testing
 
 	// Three polls, feeding each prior map back as existing: the session must
 	// stay preserved on every tick.
-	got, _, _, _, err := refreshDaemonInstances(existing)
+	got, _, _, _, _, err := refreshDaemonInstances(existing)
 	require.NoError(t, err)
 	require.Same(t, inst, got[key], "first poll must preserve the live session")
 
-	got2, _, _, _, err := refreshDaemonInstances(got)
+	got2, _, _, _, _, err := refreshDaemonInstances(got)
 	require.NoError(t, err)
 	require.Same(t, inst, got2[key], "second poll must continue to preserve the live session")
 
-	got3, _, _, _, err := refreshDaemonInstances(got2)
+	got3, _, _, _, _, err := refreshDaemonInstances(got2)
 	require.NoError(t, err)
 	require.Same(t, inst, got3[key], "third poll must continue to preserve the live session")
 }
@@ -237,7 +237,7 @@ func TestRefreshDaemonInstances_DirectoryDeletionLegitimatelyEmptyNotOverPreserv
 	legitInst := &session.Instance{}
 	existing := map[string]*session.Instance{legitKey: legitInst}
 
-	got, _, _, _, err := refreshDaemonInstances(existing)
+	got, _, _, _, _, err := refreshDaemonInstances(existing)
 	require.NoError(t, err)
 	require.NotContains(t, got, legitKey,
 		"a legitimately emptied instances.json (directory present, never observed missing) must not preserve stale in-memory sessions; the empty file is the authoritative state")
@@ -343,7 +343,7 @@ func TestRefreshDaemonInstances_UnreadableRepoNotAccruedAsDirectoryDeletion(t *t
 	// Poll: both sessions are preserved in memory (the ok==false arm carries
 	// them, exactly as before this PR), but provenance must NOT be accrued —
 	// the file was never missing, only unreadable.
-	got, _, _, _, err := refreshDaemonInstances(existing)
+	got, _, _, _, _, err := refreshDaemonInstances(existing)
 	require.NoError(t, err)
 	require.Same(t, instA, got[keyA], "an unreadable repo's live sessions are still preserved in memory")
 	require.Same(t, instB, got[keyB], "an unreadable repo's live sessions are still preserved in memory")
@@ -363,7 +363,7 @@ func TestRefreshDaemonInstances_UnreadableRepoNotAccruedAsDirectoryDeletion(t *t
 	// When the read failure lifts, the next poll loads the rows normally and
 	// the in-memory sessions reconcile to disk — no provenance was owed.
 	lift()
-	got2, _, _, _, err := refreshDaemonInstances(got)
+	got2, _, _, _, _, err := refreshDaemonInstances(got)
 	require.NoError(t, err)
 	require.Contains(t, got2, keyA, "the re-read repo's session materializes once the read succeeds")
 	require.False(t, preservedMissingFileRepos.observed()[repoID],
@@ -404,7 +404,7 @@ func TestRestoreMissingRecords_DirectoryDeletionFiresRestoreCheckpoint(t *testin
 	require.NoError(t, os.RemoveAll(filepath.Dir(repoDir)))
 
 	// Poll 1: both sessions preserved and provenance accrued (the fix).
-	got, _, _, _, err := refreshDaemonInstances(existing)
+	got, _, _, _, _, err := refreshDaemonInstances(existing)
 	require.NoError(t, err)
 	require.Same(t, instA, got[keyA])
 	require.Same(t, instB, got[keyB])

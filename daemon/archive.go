@@ -78,39 +78,6 @@ func (m *Manager) ArchiveSession(req ArchiveSessionRequest) (string, session.Ins
 	return path, data.ForClients(), err
 }
 
-// fillArchivedTreeProjection stamps the read-time `parent` title and the
-// effective `report_to` default on an archived projection before it is
-// published and returned — the same tree fill SnapshotWithSkipped applies over
-// its own row set (#8253, #8263). ToInstanceData copies only the durable
-// ParentID; without this fill, `parent` stays "" (dropped by omitempty) and the
-// effective `report_to` default is unstamped even when a live parent exists, so
-// the archive verb's record — whose documented contract is to match
-// `af sessions get` — shows a parentless tree, and the `session.archived` event
-// payload loses the projection until the next snapshot.
-//
-// The index is built under m.mu from the manager's current rows (materialized
-// and pending), the same id→title set the snapshot builds. The archive paths
-// call this inside the per-session op-lock they already hold; m.mu is acquired
-// briefly under it, the same lock order the re-verify uses.
-func (m *Manager) fillArchivedTreeProjection(row *session.InstanceData) {
-	m.mu.Lock()
-	idx := make(map[string]string, len(m.instances)+len(m.pendingCreates))
-	for _, inst := range m.instances {
-		if inst != nil && inst.ID != "" {
-			idx[inst.ID] = inst.Title
-		}
-	}
-	for _, p := range m.pendingCreates {
-		if p.ID != "" {
-			idx[p.ID] = p.Title
-		}
-	}
-	m.mu.Unlock()
-	rows := []session.InstanceData{*row}
-	session.FillTreeFields(rows, idx)
-	*row = rows[0]
-}
-
 // archiveSessionGuarded is ArchiveSession with a sessionTeardownGuard evaluated
 // inside the archive fence. See sessionTeardownGuard; a nil guard is plain
 // ArchiveSession. register is the requesterTargetRegistrar the control server
@@ -293,7 +260,7 @@ func (m *Manager) archiveSession(req ArchiveSessionRequest, taskTargets map[stri
 		// sandbox is reaped, so callers get the location and projection, and
 		// clients reconcile the completed transition off this event (#3235).
 		archived := instance.ToInstanceData()
-		m.fillArchivedTreeProjection(&archived)
+		m.fillTreeProjectionFresh(&archived)
 		m.publishEvent(agentproto.EventSessionArchived, archived)
 		return archivedPath, archived, rerr
 	}
@@ -623,7 +590,7 @@ func (m *Manager) archiveSession(req ArchiveSessionRequest, taskTargets map[stri
 	// snapshot does, so the response row and the EventSessionArchived payload
 	// match `af sessions get` rather than dropping `parent` (omitempty) on a
 	// parented child (#8253, #8263).
-	m.fillArchivedTreeProjection(&archived)
+	m.fillTreeProjectionFresh(&archived)
 	// Still inside opLock: lifecycle event order must match committed operation
 	// order. Publishing after this method returns lets an immediate restore finish
 	// and publish before this older Archived projection (#2680 Codex review).

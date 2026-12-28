@@ -92,7 +92,10 @@ func TestSandboxScope_NoResponseCarriesTheDaemonHostLayout(t *testing.T) {
 	// refusal carrying no needle, and the rest of the body no needle either.
 	askOther := `{"to":"` + otherPath + `","question":"q?","options":[{"label":"a"}]}`
 	sendOther := `{"to":"` + otherPath + `","body":"hi"}`
-	echoes := map[[2]string]string{{"/v1/AskQuestion", askOther}: otherPath, {"/v1/SendMail", sendOther}: otherPath}
+	// A reparent miss echoes the parent name the caller sent, as a mail
+	// refusal echoes its recipient (#8862).
+	reparentOther := `{"parent":"` + otherPath + `"}`
+	echoes := map[[2]string]string{{"/v1/AskQuestion", askOther}: otherPath, {"/v1/SendMail", sendOther}: otherPath, {"/v1/ReparentSession", reparentOther}: otherPath}
 	requests := map[string][]string{
 		"/v1/Snapshot": {`{}`, `{"repo_id":"` + f.repoB + `"}`, `{"live":true}`},
 		"/v1/SendPrompt": {
@@ -107,6 +110,17 @@ func TestSandboxScope_NoResponseCarriesTheDaemonHostLayout(t *testing.T) {
 			`{"reason":"` + otherPath + `"}`,
 		},
 		"/v1/ArchiveSession": {`{"title":"peer"}`, `{"title":"foreign"}`, `{"title":"does-not-exist"}`, `{"id":"` + f.other.ID + `"}`},
+		// The moved session and its target both resolve in the caller's
+		// project. Naming nothing moves the caller; a foreign session, a
+		// foreign parent (by id or title) and a path-shaped name all read as
+		// an unknown one.
+		"/v1/ReparentSession": {
+			`{"id":"` + f.me.ID + `","top":true}`, `{"parent":"peer"}`, `{"top":true}`,
+			`{"id":"` + f.other.ID + `","top":true}`,
+			`{"parent_id":"` + f.other.ID + `"}`, `{"parent":"foreign"}`,
+			`{"parent":"does-not-exist"}`, `{"parent_id":"no-such-id"}`,
+			reparentOther,
+		},
 		"/v1/CreateSession": {
 			`{"title":"x","prompt":"p","host":"h1"}`, `{"title":"x","prompt":"p"}`, `{"title":"x","host":"h1","backend":"local"}`,
 			`{"title":"x","host":"h1","repo_path":"` + otherPath + `"}`, `{"title":"x","host":"h1","in_place":true}`,
@@ -254,7 +268,11 @@ func TestSandboxScope_NoResponseCarriesTheDaemonHostLayout(t *testing.T) {
 			code, out := f.call(t, f.secret, path, body)
 			if name, ok := echoes[[2]string{path, body}]; ok {
 				var was bool
-				out, was = withoutEchoedRecipient(t, out, name)
+				want := sandboxUnknownRecipientMessage(name)
+				if path == "/v1/ReparentSession" {
+					want = reparentMissMessage(name, f.mgr.sessionTitlesForRepo(f.repoA))
+				}
+				out, was = withoutEchoedRecipient(t, out, want)
 				if was {
 					echoed++
 				}
@@ -275,16 +293,16 @@ func TestSandboxScope_NoResponseCarriesTheDaemonHostLayout(t *testing.T) {
 }
 
 // withoutEchoedRecipient returns out with its error message removed when that
-// message is exactly the unknown-recipient echo of name, and reports whether it
-// was. Any other message — the scope or generic refusal — stays in, so the
+// message is exactly want — the recorded echo of the caller's own name (an
+// unknown mail recipient, a reparent miss) — and reports whether it was. Any other message — the scope or generic refusal — stays in, so the
 // caller's needle check still judges it, and so does every other field.
-func withoutEchoedRecipient(t *testing.T, out, name string) (string, bool) {
+func withoutEchoedRecipient(t *testing.T, out, want string) (string, bool) {
 	t.Helper()
 	var env map[string]any
 	require.NoError(t, json.Unmarshal([]byte(out), &env), out)
 	e, ok := env["error"].(map[string]any)
 	require.Truef(t, ok, "an unknown recipient is refused: %s", out)
-	if e["message"] != sandboxUnknownRecipientMessage(name) {
+	if e["message"] != want {
 		return out, false
 	}
 	delete(e, "message")
@@ -422,6 +440,7 @@ var requestTypes = map[string]reflect.Type{
 	"/v1/Snapshot":                 reflect.TypeFor[SnapshotRequest](),
 	"/v1/SendPrompt":               reflect.TypeFor[SendPromptRequest](),
 	"/v1/SetAttention":             reflect.TypeFor[SetAttentionRequest](),
+	"/v1/ReparentSession":          reflect.TypeFor[ReparentSessionRequest](),
 	"/v1/ArchiveSession":           reflect.TypeFor[ArchiveSessionRequest](),
 	"/v1/CreateSession":            reflect.TypeFor[CreateSessionRequest](),
 	"/v1/CreateTab":                reflect.TypeFor[CreateTabRequest](),
@@ -543,16 +562,17 @@ func TestSandboxScope_ResponsesDoNotDependOnCallerInputMembership(t *testing.T) 
 		body map[string]any
 	}
 	bases := map[string][]baseShape{
-		"/v1/Snapshot":       {{"empty", map[string]any{}}},
-		"/v1/SendPrompt":     {{"to a peer", map[string]any{"prompt": "hi", "title": "peer"}}},
-		"/v1/SetAttention":   {{"own session", map[string]any{"id": f.me.ID, "reason": "r"}}},
-		"/v1/ArchiveSession": {{"unknown", map[string]any{"title": "nope"}}},
-		"/v1/CreateTab":      {{"own session", map[string]any{"id": f.me.ID, "command": "x"}}},
-		"/v1/CloseTab":       {{"own session", map[string]any{"id": f.me.ID, "tab_name": "nope"}}},
-		"/v1/RenameTab":      {{"own session", map[string]any{"id": f.me.ID, "tab_name": "nope", "new_name": "n"}}},
-		"/v1/ReorderTab":     {{"own session", map[string]any{"id": f.me.ID, "tab_name": "nope"}}},
-		"/v1/PreviewSession": {{"a peer", map[string]any{"id": f.peer.ID}}},
-		"/v1/KillSession":    {{"a peer", map[string]any{"title": "peer"}}},
+		"/v1/Snapshot":        {{"empty", map[string]any{}}},
+		"/v1/SendPrompt":      {{"to a peer", map[string]any{"prompt": "hi", "title": "peer"}}},
+		"/v1/SetAttention":    {{"own session", map[string]any{"id": f.me.ID, "reason": "r"}}},
+		"/v1/ReparentSession": {{"own session to the top", map[string]any{"id": f.me.ID, "top": true}}},
+		"/v1/ArchiveSession":  {{"unknown", map[string]any{"title": "nope"}}},
+		"/v1/CreateTab":       {{"own session", map[string]any{"id": f.me.ID, "command": "x"}}},
+		"/v1/CloseTab":        {{"own session", map[string]any{"id": f.me.ID, "tab_name": "nope"}}},
+		"/v1/RenameTab":       {{"own session", map[string]any{"id": f.me.ID, "tab_name": "nope", "new_name": "n"}}},
+		"/v1/ReorderTab":      {{"own session", map[string]any{"id": f.me.ID, "tab_name": "nope"}}},
+		"/v1/PreviewSession":  {{"a peer", map[string]any{"id": f.peer.ID}}},
+		"/v1/KillSession":     {{"a peer", map[string]any{"title": "peer"}}},
 		"/v1/RestoreArchived": {{"a peer", map[string]any{"title": "peer"}},
 			{"unknown", map[string]any{"title": "nope"}}},
 		"/v1/RestoreSession": {{"a peer", map[string]any{"title": "peer"}},

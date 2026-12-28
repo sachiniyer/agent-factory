@@ -69,7 +69,7 @@ func TestDeferredConfigProbeNeverRunsUnderTheRefresh(t *testing.T) {
 	unknownOnLoad(t, "slow")
 	seedPollRepo(t, "repo-a", "slow")
 
-	existing, _, _, _, err := refreshDaemonInstances(nil)
+	existing, _, _, _, _, err := refreshDaemonInstances(nil)
 	require.NoError(t, err)
 	expireDeferral(t, daemonInstanceKey("repo-a", "slow"))
 
@@ -98,7 +98,7 @@ func TestDeferredConfigProbeNeverRunsUnderTheRefresh(t *testing.T) {
 
 	returned := make(chan struct{})
 	go func() {
-		_, _, _, _, _ = refreshDaemonInstances(existing)
+		_, _, _, _, _, _ = refreshDaemonInstances(existing)
 		close(returned)
 	}()
 	select {
@@ -121,12 +121,12 @@ func TestDeferredRowsOfOneProjectShareAProbe(t *testing.T) {
 	unknownOnLoadForAll(t)
 	seedRows(t, "repo-a", deferredRow("one", "/projects/alpha"), deferredRow("two", "/projects/alpha"))
 
-	existing, _, _, _, err := refreshDaemonInstances(nil)
+	existing, _, _, _, _, err := refreshDaemonInstances(nil)
 	require.NoError(t, err)
 	expireAllDeferrals(t)
 	var started []func()
 	startDeferredConfigProbe = func(p func()) { started = append(started, p); *probes = append(*probes, "started") }
-	existing, _, _, _, err = refreshDaemonInstances(existing)
+	existing, _, _, _, _, err = refreshDaemonInstances(existing)
 	require.NoError(t, err)
 	require.Len(t, started, 1, "two rows of one project start one probe")
 
@@ -144,7 +144,7 @@ func TestDeferredRowsOfOneProjectShareAProbe(t *testing.T) {
 		loadedWith = append(loadedWith, rc)
 		return &session.Instance{ID: d.ID, Title: d.Title}, nil
 	}
-	refreshed, _, _, _, err := refreshDaemonInstances(existing)
+	refreshed, _, _, _, _, err := refreshDaemonInstances(existing)
 	require.NoError(t, err)
 	assert.NotNil(t, refreshed[daemonInstanceKey("repo-a", "one")])
 	assert.NotNil(t, refreshed[daemonInstanceKey("repo-a", "two")])
@@ -166,12 +166,12 @@ func TestDeferredConfigProbesAreCapped(t *testing.T) {
 	}
 	seedRows(t, "repo-a", rows...)
 
-	existing, _, _, _, err := refreshDaemonInstances(nil)
+	existing, _, _, _, _, err := refreshDaemonInstances(nil)
 	require.NoError(t, err)
 	expireAllDeferrals(t)
 	var started []func()
 	startDeferredConfigProbe = func(p func()) { started = append(started, p) }
-	existing, _, _, _, err = refreshDaemonInstances(existing)
+	existing, _, _, _, _, err = refreshDaemonInstances(existing)
 	require.NoError(t, err)
 	require.Len(t, started, maxDeferredConfigProbes, "a load window does not start one probe per project at once")
 
@@ -179,7 +179,7 @@ func TestDeferredConfigProbesAreCapped(t *testing.T) {
 		return session.NewRestoreContext(), unknownProjectConfig(path)
 	}
 	started[0]() // one probe finishes (still unknown) and frees its slot
-	_, _, _, _, err = refreshDaemonInstances(existing)
+	_, _, _, _, _, err = refreshDaemonInstances(existing)
 	require.NoError(t, err)
 	assert.Len(t, started, maxDeferredConfigProbes+1, "a still-due project takes the freed slot")
 }
@@ -194,7 +194,7 @@ func TestDeferredRowsSurviveATickTheirRepoWasNotRead(t *testing.T) {
 	seedRows(t, "repo-a", deferredRow("slow", "/projects/alpha"))
 	key := daemonInstanceKey("repo-a", "slow")
 
-	existing, _, _, _, err := refreshDaemonInstances(nil)
+	existing, _, _, _, _, err := refreshDaemonInstances(nil)
 	require.NoError(t, err)
 
 	prevLoad := loadAllRepoInstancesForRefresh
@@ -203,7 +203,7 @@ func TestDeferredRowsSurviveATickTheirRepoWasNotRead(t *testing.T) {
 		delete(result.Instances, "repo-a") // its instances.json could not be read this tick
 		return result, lerr
 	}
-	_, _, _, _, err = refreshDaemonInstances(existing)
+	_, _, _, _, _, err = refreshDaemonInstances(existing)
 	loadAllRepoInstancesForRefresh = prevLoad
 	require.NoError(t, err)
 	deferredConfigRows.Lock()
@@ -213,7 +213,7 @@ func TestDeferredRowsSurviveATickTheirRepoWasNotRead(t *testing.T) {
 	assert.Equal(t, 1, row.failures, "and its backoff is not reset")
 
 	seedRows(t, "repo-a")
-	_, _, _, _, err = refreshDaemonInstances(existing)
+	_, _, _, _, _, err = refreshDaemonInstances(existing)
 	require.NoError(t, err)
 	deferredConfigRows.Lock()
 	defer deferredConfigRows.Unlock()
@@ -228,7 +228,7 @@ func TestDeferredRowFollowsItsRecordsPath(t *testing.T) {
 	unknownOnLoadForAll(t)
 	row := deferredRow("moved", "/projects/old")
 	seedRows(t, "repo-a", row)
-	existing, _, _, _, err := refreshDaemonInstances(nil)
+	existing, _, _, _, _, err := refreshDaemonInstances(nil)
 	require.NoError(t, err)
 
 	row.Path = "/projects/new"
@@ -240,7 +240,7 @@ func TestDeferredRowFollowsItsRecordsPath(t *testing.T) {
 		probed = append(probed, path)
 		return session.NewRestoreContext(), unknownProjectConfig(path)
 	}
-	_, _, _, _, err = refreshDaemonInstances(existing)
+	_, _, _, _, _, err = refreshDaemonInstances(existing)
 	require.NoError(t, err)
 	assert.Equal(t, []string{"/projects/new"}, probed)
 }
@@ -258,10 +258,10 @@ func TestDeferredRowWarnsOnceAndNotAboutRepair(t *testing.T) {
 	row.PendingOnComplete = &session.PendingOnCompleteData{TaskID: "task-1", FiledAt: time.Now()}
 	seedRows(t, "repo-a", row)
 
-	existing, ghosts, _, _, err := refreshDaemonInstances(nil)
+	existing, ghosts, _, _, _, err := refreshDaemonInstances(nil)
 	require.NoError(t, err)
 	for tick := 0; tick < 4; tick++ {
-		existing, ghosts, _, _, err = refreshDaemonInstances(existing)
+		existing, ghosts, _, _, _, err = refreshDaemonInstances(existing)
 		require.NoError(t, err)
 	}
 	logged := warnings.String()

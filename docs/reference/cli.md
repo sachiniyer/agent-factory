@@ -92,6 +92,7 @@ Run `af <command> --help` for the same information at the terminal. For a narrat
 - [`af sessions list`](#af-sessions-list) — List sessions in the current project
 - [`af sessions preview`](#af-sessions-preview) — Preview a session's terminal content
 - [`af sessions prune`](#af-sessions-prune) — List (or with --apply, delete) old archived worktrees
+- [`af sessions reparent`](#af-sessions-reparent) — Move a session, with everything below it, in the session tree
 - [`af sessions restore`](#af-sessions-restore) — Restore an archived, lost, or dead session
 - [`af sessions retry-limit`](#af-sessions-retry-limit) — Retry a usage-limit resume or inspected handoff
 - [`af sessions send-prompt`](#af-sessions-send-prompt) — Send a prompt to a session (or broadcast to all with --all)
@@ -2857,6 +2858,7 @@ af sessions
 - [`af sessions list`](#af-sessions-list) — List sessions in the current project
 - [`af sessions preview`](#af-sessions-preview) — Preview a session's terminal content
 - [`af sessions prune`](#af-sessions-prune) — List (or with --apply, delete) old archived worktrees
+- [`af sessions reparent`](#af-sessions-reparent) — Move a session, with everything below it, in the session tree
 - [`af sessions restore`](#af-sessions-restore) — Restore an archived, lost, or dead session
 - [`af sessions retry-limit`](#af-sessions-retry-limit) — Retry a usage-limit resume or inspected handoff
 - [`af sessions send-prompt`](#af-sessions-send-prompt) — Send a prompt to a session (or broadcast to all with --all)
@@ -3488,6 +3490,40 @@ af sessions prune --older-than <duration> [--repo <path> | --all | --id <session
 | `--id` | `string` | Limit the run to the session with this stable id; exits non-zero, naming the reason, when that session is skipped |
 | `--older-than` | `string` | Report sessions archived longer than this duration ago (required, for example 30d or 720h for thirty days) |
 | `--yes` |  | With --apply: skip the confirmation prompt (required when stdin is not a terminal) |
+
+**Global flags**
+
+| Flag | Type | Description |
+|------|------|-------------|
+| `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
+| `--json` |  | Wrap output in the {data,error} JSON envelope (default: bare payload) |
+| `--repo` | `string` | Path to the project's git repository (default: the current directory's project) |
+| `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
+
+## af sessions reparent
+
+Move a session, with everything below it, in the session tree
+
+Move a session under another session of the same project, or to the top
+layer. Everything below the session moves with it. The tree is for display
+and routing: it grants no authority, and a stored report_to address is not
+changed (a session recorded before report_to existed reports to its current
+parent, as it always has).
+
+Refusals exit 2, like create's --parent: a parent in another project, a
+title that names no session, or a move under the session itself or one of
+its descendants.
+
+```
+af sessions reparent <title> [flags]
+```
+
+**Flags**
+
+| Flag | Type | Description |
+|------|------|-------------|
+| `--to` | `title` | Title of the new parent session, in the same project |
+| `--top` |  | Move the session to the top layer |
 
 **Global flags**
 

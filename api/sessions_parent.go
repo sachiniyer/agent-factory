@@ -68,6 +68,13 @@ var createRefusalLeads = []string{
 // unmatched name, a bad --report-to, a session claim that no longer resolves
 // — and 1 for transport and daemon-level failures.
 func createExitCode(err error) int {
+	return refusalExitCode(err, createRefusalLeads)
+}
+
+// refusalExitCode is createExitCode over any verb's refusal leads: 2 for a
+// refusal raised locally, carried by the envelope code, or named by one of
+// leads in the flattened daemon text; 1 for everything else.
+func refusalExitCode(err error, leads []string) int {
 	var usage *createUsageError
 	if errors.As(err, &usage) {
 		return 2
@@ -79,7 +86,7 @@ func createExitCode(err error) int {
 		return 2
 	}
 	msg := err.Error()
-	for _, lead := range createRefusalLeads {
+	for _, lead := range leads {
 		if strings.Contains(msg, lead) {
 			return 2
 		}
@@ -94,8 +101,13 @@ func createExitCode(err error) int {
 // createUsageError raised before the request left — so the exit code is the
 // same whether the refusal formed locally or inside the daemon.
 func createFail(err error) error {
+	return refusalFail(err, createRefusalLeads)
+}
+
+// refusalFail is createFail over any verb's refusal leads.
+func refusalFail(err error, leads []string) error {
 	_ = jsonError(err)
-	if code := createExitCode(err); code != 1 {
+	if code := refusalExitCode(err, leads); code != 1 {
 		if envelopeOutput {
 			log.CloseQuiet()
 		} else {

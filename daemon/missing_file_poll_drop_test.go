@@ -74,7 +74,7 @@ func TestRefreshDaemonInstances_PreservesInstancesForMissingInstancesFile(t *tes
 	_, fileStatErr := os.Stat(missingPath)
 	require.True(t, os.IsNotExist(fileStatErr), "fixture: the instances.json file must be gone")
 
-	got, _, skipped, reread, err := refreshDaemonInstances(existing)
+	got, _, skipped, reread, _, err := refreshDaemonInstances(existing)
 	require.NoError(t, err, "refreshDaemonInstances returned error on missing-file repo")
 
 	// The live session is preserved — same pointer, not re-materialized or dropped.
@@ -137,7 +137,7 @@ func TestRefreshDaemonInstances_PreservesInstancesAfterInstancesFileRecreatedEmp
 	require.NoError(t, os.Remove(missingPath))
 
 	// First poll after the file vanishes: preserved.
-	got, _, _, _, err := refreshDaemonInstances(existing)
+	got, _, _, _, _, err := refreshDaemonInstances(existing)
 	require.NoError(t, err)
 	require.Same(t, missingInst, got[missingKey], "first poll must preserve the live session")
 
@@ -154,7 +154,7 @@ func TestRefreshDaemonInstances_PreservesInstancesAfterInstancesFileRecreatedEmp
 	// Second poll, feeding the first poll's preserved map back as `existing`:
 	// the file is no longer missing, but present-but-empty, so preservation must
 	// STILL fire or the session would be dropped on the tick after the write.
-	got2, _, _, _, err := refreshDaemonInstances(got)
+	got2, _, _, _, _, err := refreshDaemonInstances(got)
 	require.NoError(t, err)
 	require.Same(t, missingInst, got2[missingKey],
 		"a present-but-empty instances.json (recreated by a preserved session's targeted write) must keep the live session preserved; preserving only until the next write drops it on the following poll")
@@ -193,18 +193,18 @@ func TestRefreshDaemonInstances_PreservesInstancesForMissingInstancesFileAcrossP
 	require.NoError(t, os.Remove(missingPath))
 
 	// First poll after the file vanishes.
-	got, _, _, _, err := refreshDaemonInstances(existing)
+	got, _, _, _, _, err := refreshDaemonInstances(existing)
 	require.NoError(t, err)
 	require.Same(t, missingInst, got[missingKey], "first poll must preserve the live session")
 
 	// Second poll, feeding the first poll's preserved map back as `existing`.
-	got2, _, _, _, err := refreshDaemonInstances(got)
+	got2, _, _, _, _, err := refreshDaemonInstances(got)
 	require.NoError(t, err)
 	require.Same(t, missingInst, got2[missingKey],
 		"second poll must continue to preserve the live session; the file carries no signature so the outcome cache never re-keys it and the preservation loop must run every tick")
 
 	// A third poll, to be definite about the steady state.
-	got3, _, _, _, err := refreshDaemonInstances(got2)
+	got3, _, _, _, _, err := refreshDaemonInstances(got2)
 	require.NoError(t, err)
 	require.Same(t, missingInst, got3[missingKey], "steady state must keep the live session preserved")
 }
@@ -238,7 +238,7 @@ func TestRefreshDaemonInstances_DropsInstancesForLegitimatelyEmptyInstancesFile(
 	legitInst := &session.Instance{}
 	existing := map[string]*session.Instance{legitKey: legitInst}
 
-	got, _, _, _, err := refreshDaemonInstances(existing)
+	got, _, _, _, _, err := refreshDaemonInstances(existing)
 	require.NoError(t, err, "refreshDaemonInstances returned error on legitimately-empty repo")
 	// The stale in-memory session is dropped: the empty file is the
 	// authoritative state, not a loss to preserve from, so the live instance
@@ -276,7 +276,7 @@ func TestRefreshDaemonInstances_ClearsProvenanceWhenInstancesFileRecovers(t *tes
 	missingPath, err := config.RepoInstancesPath(repoID)
 	require.NoError(t, err)
 	require.NoError(t, os.Remove(missingPath))
-	got, _, _, _, err := refreshDaemonInstances(map[string]*session.Instance{key: inst})
+	got, _, _, _, _, err := refreshDaemonInstances(map[string]*session.Instance{key: inst})
 	require.NoError(t, err)
 	require.Same(t, inst, got[key], "missing file must preserve the live session")
 
@@ -284,7 +284,7 @@ func TestRefreshDaemonInstances_ClearsProvenanceWhenInstancesFileRecovers(t *tes
 	require.NoError(t, config.SaveRepoInstances(repoID, origJSON))
 	// A poll that sees the recovered rows clears provenance (the normal load path
 	// owns the repo again); the session is reconciled against the on-disk row.
-	got2, _, _, _, err := refreshDaemonInstances(got)
+	got2, _, _, _, _, err := refreshDaemonInstances(got)
 	require.NoError(t, err)
 	require.Contains(t, got2, key, "a recovered file must load its rows through the normal path")
 
@@ -292,7 +292,7 @@ func TestRefreshDaemonInstances_ClearsProvenanceWhenInstancesFileRecovers(t *tes
 	// missing-file observation since recovery. The stale session must be
 	// dropped — the empty file is the authoritative state, not a sequel.
 	require.NoError(t, config.SaveRepoInstances(repoID, json.RawMessage("[]")))
-	got3, _, _, _, err := refreshDaemonInstances(got2)
+	got3, _, _, _, _, err := refreshDaemonInstances(got2)
 	require.NoError(t, err)
 	require.NotContains(t, got3, key,
 		"after the file recovered and was later legitimately emptied, the stale session must be dropped; a one-time deletion must not lock the repo in memory across every later emptying")

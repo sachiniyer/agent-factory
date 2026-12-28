@@ -120,6 +120,7 @@ var auditedRequests = map[string]reflect.Type{
 	"RebindProjectRequest":            reflect.TypeOf(daemon.RebindProjectRequest{}),
 	"SetProjectColorRequest":          reflect.TypeOf(daemon.SetProjectColorRequest{}),
 	"SetAttentionRequest":             reflect.TypeOf(daemon.SetAttentionRequest{}),
+	"ReparentSessionRequest":          reflect.TypeOf(daemon.ReparentSessionRequest{}),
 	"SetConversationRequest":          reflect.TypeOf(daemon.SetConversationRequest{}),
 	"FollowClaudeConversationRequest": reflect.TypeOf(daemon.FollowClaudeConversationRequest{}),
 	"SendMailRequest":                 reflect.TypeOf(daemon.SendMailRequest{}),

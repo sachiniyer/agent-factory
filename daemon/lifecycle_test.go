@@ -280,6 +280,7 @@ var controlMethodPolicies = map[string]probationPolicy{
 	"PasteImage":               blockedDuringProbation,
 	"SendPrompt":               blockedDuringProbation,
 	"SetAttention":             blockedDuringProbation,
+	"ReparentSession":          blockedDuringProbation,
 	"SetConfigValue":           blockedDuringProbation,
 	"SetConversation":          blockedDuringProbation,
 	"FollowClaudeConversation": blockedDuringProbation,

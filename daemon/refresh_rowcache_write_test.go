@@ -139,7 +139,7 @@ func TestOwnRowWriteOutcomeIsNotReplayedOverDifferentBytes(t *testing.T) {
 			Signatures: map[string]config.RepoFileSignature{repoID: pinned},
 		}, nil
 	}
-	_, _, _, _, err = refreshDaemonInstances(map[string]*session.Instance{})
+	_, _, _, _, _, err = refreshDaemonInstances(map[string]*session.Instance{})
 	require.NoError(t, err)
 
 	outcome, ok = refreshRowOutcomes.get(repoID, pinned)

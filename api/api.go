@@ -913,6 +913,7 @@ func init() {
 	SessionsCmd.AddCommand(sessionsKillCmd)
 	SessionsCmd.AddCommand(sessionsArchiveCmd)
 	SessionsCmd.AddCommand(newSessionsAttentionCmd())
+	SessionsCmd.AddCommand(newSessionsReparentCmd())
 	SessionsCmd.AddCommand(sessionsHandoffCmd)
 	SessionsCmd.AddCommand(sessionsRetryLimitCmd)
 	SessionsCmd.AddCommand(sessionsSetConversationCmd)

@@ -60,7 +60,7 @@ func TestRefreshDaemonInstances_ParsesButZeroRowsRetractsReread(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, config.SaveRepoInstances("r", unloadableJSON))
 
-	got, _, skipped, reread, err := refreshDaemonInstances(nil)
+	got, _, skipped, reread, _, err := refreshDaemonInstances(nil)
 	require.NoError(t, err, "a file that parses but yields no rows must not fail the refresh")
 	require.Equal(t, []SkippedRepo{{RepoID: "r", Reason: SkippedRepoReasonRowsFailedToLoad, FailedRows: 1}}, skipped,
 		"a file that parsed but yields no loadable rows is skipped with the rows-failed reason, NOT the corrupted one (the file is fine) so the startup sweep defers; the wire withholds a fresh startup rows-failure (startupRowsFailedRepos)")

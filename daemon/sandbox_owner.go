@@ -126,6 +126,7 @@ var sandboxConstrainedRoutes = map[string]string{
 	"/v1/RestartTask":              "task must be in the caller's project (checked then pinned)",
 	"/v1/ListOnComplete":           "none beyond the credential: the answer is the shared enum",
 	"/v1/SetAttention":             "target must be a session in the caller's project (naming nothing means the caller)",
+	"/v1/ReparentSession":          "the moved session and its new parent must both be sessions in the caller's project",
 	"/v1/GitCredential":            "the caller's own live session only, over the dedicated sandbox endpoint only, on a host the operator opted in, for exactly that session's own https GitHub origin",
 	// Mail: the bound credential IS the caller (#8235 PR 7) — the same
 	// identity a local session of the project holds, with no further
