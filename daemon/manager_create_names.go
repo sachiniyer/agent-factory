@@ -5,7 +5,6 @@
 package daemon
 
 import (
-	"encoding/json"
 	"fmt"
 	"sort"
 	"strings"
@@ -359,8 +358,16 @@ func (m *Manager) validateTitleNamespacesLocked(repoID, repoPath, title, program
 // namespace consults this scan at all — local titles are per-repo — so a stale
 // unreadable project file cannot block ordinary session creation. What is left
 // is a refusal that names the file and the I/O error, which is repairable.
+//
+// It reads through the poll's file cache and parse (#8861), as the account
+// loops do (#6976): every file is still stat-checked, so a file another process
+// rewrote since the last poll is read as it is now, but an unchanged one is
+// neither read nor decoded again. Decoding every project's file here, under
+// m.mu, held the lock for about a third of a second on a large home. Any
+// failure of the cache falls back to the uncached loader, whose skips are the
+// ones reported below.
 func hookSlugOwnerInOtherRepos(candidate, repoID string) (string, string, error) {
-	allInstances, skipped, err := config.LoadAllRepoInstancesReportingSkipDetails()
+	allInstances, sigs, skipped, err := loadInstancesForReaders()
 	if err != nil {
 		return "", "", fmt.Errorf("%w: %v", errTitleCheckFatal, err)
 	}
@@ -369,18 +376,18 @@ func hookSlugOwnerInOtherRepos(candidate, repoID string) (string, string, error)
 		if rid == repoID {
 			continue
 		}
-		var rows []session.InstanceData
-		if err := json.Unmarshal(raw, &rows); err != nil {
+		var owner, ownerPath string
+		err := decodeInstanceRows(rid, raw, sigs[rid], func(row session.InstanceData) {
+			if owner == "" && row.IsRemoteHook() && session.Slugify(row.Title) == candidate {
+				owner, ownerPath = row.Title, row.Path
+			}
+		})
+		if err != nil {
 			corrupted = append(corrupted, rid)
 			continue
 		}
-		for i := range rows {
-			if !rows[i].IsRemoteHook() {
-				continue
-			}
-			if session.Slugify(rows[i].Title) == candidate {
-				return rows[i].Title, rows[i].Path, nil
-			}
+		if owner != "" {
+			return owner, ownerPath, nil
 		}
 	}
 	// Past the scan, so nothing that loaded holds the name. Everything below is a

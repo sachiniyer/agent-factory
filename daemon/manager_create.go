@@ -806,7 +806,9 @@ func (m *Manager) reserveCreateWithWorktreeAdmission(req CreateSessionRequest, h
 		return nil, "", nil, nil, err
 	}
 
-	diskData, err := loadRepoInstanceData(repo.ID)
+	// From the parse refreshLocked just made, not a second decode of the
+	// file under m.mu (#8861).
+	diskData, err := repoRowsViaPoll(repo.ID)
 	if err != nil {
 		return nil, "", nil, nil, err
 	}
