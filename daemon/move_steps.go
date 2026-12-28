@@ -62,12 +62,18 @@ func (st *hookMoveSteps) persist(inst *session.Instance) error {
 }
 
 // swap moves the row from one instance to the other in the manager's map.
+// The parent link moves with it, under m.mu (#8911): a kill re-points the
+// tracked instance's link, so a parent killed while the session moved has
+// re-pointed from, and the instance coming in must not name the killed one —
+// in either direction, the move's commit or ResumeSource putting the source
+// back.
 func (st *hookMoveSteps) swap(from, to *session.Instance) error {
 	st.m.mu.Lock()
 	defer st.m.mu.Unlock()
 	if st.m.instances[st.key] != from {
 		return fmt.Errorf("session %q was replaced during the move", from.Title)
 	}
+	to.SetParentID(from.TreeNode().ParentID)
 	st.m.instances[st.key] = to
 	return nil
 }

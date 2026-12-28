@@ -367,6 +367,9 @@ func (m *Manager) moveSourceRow(repoID, key string, inst *session.Instance, rec 
 	if m.instances[key] != inst {
 		return nil, fmt.Errorf("the row was replaced during the move's recovery")
 	}
+	// The parent link moves with the row, as in hookMoveSteps.swap (#8911): a
+	// kill may have re-pointed the tracked row since the rebuild read it.
+	built.SetParentID(inst.TreeNode().ParentID)
 	m.instances[key] = built
 	return built, nil
 }

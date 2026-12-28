@@ -693,7 +693,13 @@ func (m *Manager) persistInstanceErr(repoID string, instance *session.Instance) 
 	defer repoStartLock.Unlock()
 	// Snapshot only AFTER serialization. Taking ToInstanceData as an argument to
 	// a locking helper evaluates it before that helper acquires the lock, letting
-	// a stale status write erase a kill tombstone (#1917).
+	// a stale status write erase a kill tombstone (#1917). Snapshot and write
+	// inside the row-write lock too, as persistUnderAdmission does (#8911): a
+	// kill re-points children's parent links under it, and a snapshot taken
+	// outside it can land the old link after the re-point.
+	rowLock := m.rowWriteLockForRepo(repoID)
+	rowLock.Lock()
+	defer rowLock.Unlock()
 	return persistInstanceData(repoID, instance.ToInstanceData())
 }
 
@@ -798,8 +804,13 @@ func (m *Manager) persistAndPublishInstanceErr(repoID string, instance *session.
 	// a projection taken before the lock can erase state a writer committed while we
 	// waited. The same snapshot is both persisted and announced, so disk and the
 	// events plane can never disagree about which one this was.
+	// The row-write lock spans the snapshot and the write, as in
+	// persistInstanceErr (#8911); the publish stays outside it.
+	rowLock := m.rowWriteLockForRepo(repoID)
+	rowLock.Lock()
 	data := instance.ToInstanceData()
 	err := persistInstanceData(repoID, data)
+	rowLock.Unlock()
 	m.publishEvent(agentproto.EventSessionUpdated, data)
 	repoStartLock.Unlock()
 	return err

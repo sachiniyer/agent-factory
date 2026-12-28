@@ -162,6 +162,9 @@ func (m *Manager) killSessionRequestedBy(req KillSessionRequest, requester strin
 		m.info().Printf("kill of session %q skipped: current instance identity changed before teardown", req.Title)
 		return resolved, nil
 	}
+	if m.movedWhileWaiting(key, instance) {
+		return session.InstanceData{}, errMovedWhileKillWaited(req.Title)
+	}
 	// The pending-prune fence is asked HERE, inside the claim and the op lock (#5189).
 	if err := m.killPruneFence(repoID, title, instance); err != nil {
 		return session.InstanceData{}, err
@@ -587,7 +590,9 @@ func (m *Manager) sendPromptAttempt(ctx context.Context, req SendPromptRequest, 
 		return session.PromptCouldNotConfirm, notAttempted(fmt.Errorf("target session %q was deleted; prompt not delivered", req.Title))
 	}
 	if current != instance {
-		if instance.ID != "" && current.ID != "" && current.ID != instance.ID {
+		// Without a stable id the pointer is the only proof of identity, so a
+		// replaced id-less row is refused too (#8911, trackedUnderOpLock's rule).
+		if instance.ID == "" || current.ID != instance.ID {
 			return session.PromptCouldNotConfirm, notAttempted(fmt.Errorf("target session %q changed while preparing prompt; prompt not delivered", req.Title))
 		}
 		instance = current
