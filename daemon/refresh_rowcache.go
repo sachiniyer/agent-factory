@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"maps"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -132,7 +133,18 @@ func (c *repoRowsOutcomeCache) noteWrite(repoID string, w config.InstanceRowsWri
 		}
 		written[i] = row
 	}
-	c.entries[repoID] = repoRowsOutcome{sig: w.After, rows: ent.rows, keys: ent.keys, written: written, instances: w.Instances}
+	rows, keys := ent.rows, ent.keys
+	if w.Appended != nil {
+		// rows and keys are shared with every reader of the old outcome, so
+		// the appended row goes on copies (#8861).
+		var row session.InstanceData
+		if err := json.Unmarshal(w.Appended, &row); err != nil {
+			return
+		}
+		rows = append(slices.Clip(rows), row)
+		keys = append(slices.Clip(keys), daemonInstanceKey(repoID, row.Title))
+	}
+	c.entries[repoID] = repoRowsOutcome{sig: w.After, rows: rows, keys: keys, written: written, instances: w.Instances}
 }
 
 // prune drops outcomes for repos absent from this poll's load result — dirs
