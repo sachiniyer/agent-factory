@@ -68,6 +68,14 @@ var (
 	scanIdentity = SameIdentity
 )
 
+// ArgvScanScope, when set, limits ProcessesMatchingArgv to the processes it
+// accepts. Production never sets it, and the scan covers every process. It is
+// for tests in other packages that assert what the scan reports about their OWN
+// processes. On a shared CI runner, another package's process caught mid-exec
+// or mid-exit has no readable argv and is reported as unknown, in place of the
+// fixture's (#8924). Set it before the first scan and leave it unchanged.
+var ArgvScanScope func(Process) bool
+
 // ArgvUnreadableError reports the one process whose argv could not be read and
 // therefore failed a whole scan. The PID is carried rather than only formatted
 // into the message so a caller — or a test asserting WHICH refusals are allowed
@@ -216,6 +224,9 @@ func ProcessesMatchingArgv(match func(argv []string) bool) ([]ProcessArgv, error
 	var matched []ProcessArgv
 	var unknown *ArgvUnreadableError
 	for pid, process := range snap {
+		if ArgvScanScope != nil && !ArgvScanScope(process) {
+			continue
+		}
 		argv, err := scanArgv(pid)
 		switch {
 		case err == nil:
