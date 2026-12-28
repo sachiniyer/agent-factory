@@ -407,3 +407,101 @@ func hookSlugOwnerInOtherRepos(candidate, repoID string) (string, string, error)
 	}
 	return "", "", nil
 }
+
+// titleClaims is findTitleConflictLocked answered for many candidates at once
+// (#8917). nextAvailableTitleLocked asks the same question for every rung of a
+// suffix walk, and the per-rung scan re-derived every tracked title's branch and
+// tmux name each time — rungs × sessions under m.mu, 33 s on a real install. The
+// index derives each existing claim once, so a walk costs rungs + sessions.
+//
+// It must answer exactly what findTitleConflictLocked answers about whether a
+// conflict exists; the comparison test pins that. Which conflict, and its
+// wording, stay with findTitleConflictLocked, which the explicit-title path
+// still uses.
+type titleClaims struct {
+	repoID    string
+	repoPath  string
+	localTmux bool
+	folds     map[string]struct{} // git.TitlesCollide's EqualFold half
+	branches  map[string]struct{} // and its derived-branch half
+	tmuxNames map[string]struct{} // local-tmux claims; consulted only when localTmux
+}
+
+// titleClaimsLocked indexes the same claims findTitleConflictLocked scans:
+// this repo's reservations, its tracked instances, and its non-Loading disk rows.
+func (m *Manager) titleClaimsLocked(repoID, repoPath string, localTmux bool, diskData []session.InstanceData) *titleClaims {
+	c := &titleClaims{
+		repoID:    repoID,
+		repoPath:  repoPath,
+		localTmux: localTmux,
+		folds:     make(map[string]struct{}),
+		branches:  make(map[string]struct{}),
+		tmuxNames: make(map[string]struct{}),
+	}
+	add := func(title string, usesLocalTmux bool) {
+		c.folds[titleFoldKey(title)] = struct{}{}
+		c.branches[m.branchForTitle(title)] = struct{}{}
+		if localTmux && usesLocalTmux {
+			c.tmuxNames[tmux.SanitizedNameForRepo(title, repoPath)] = struct{}{}
+		}
+	}
+	// A reservation claims only the branch namespace here; its tmux name is
+	// looked up in m.reservedTmuxNames, as findTitleConflictLocked does.
+	for key := range m.reservedTitles {
+		if rid, existing := splitDaemonInstanceKey(key); rid == repoID {
+			add(existing, false)
+		}
+	}
+	for key, inst := range m.instances {
+		if rid, _ := splitDaemonInstanceKey(key); rid != repoID || inst == nil {
+			continue
+		}
+		add(inst.Title, localTmux && inst.Capabilities().Workspace == session.WorkspaceLocalWorktree)
+	}
+	for _, data := range diskData {
+		// Loading rows are ghosts; see findTitleConflictLocked.
+		if data.Status == session.Loading {
+			continue
+		}
+		add(data.Title, data.UsesLocalTmux())
+	}
+	return c
+}
+
+// conflicts reports whether findTitleConflictLocked would find any conflict for
+// title, with m's reservations and instances unchanged since the index was built.
+func (c *titleClaims) conflicts(m *Manager, title string) bool {
+	if _, ok := c.folds[titleFoldKey(title)]; ok {
+		return true
+	}
+	if _, ok := c.branches[m.branchForTitle(title)]; ok {
+		return true
+	}
+	if !c.localTmux {
+		return false
+	}
+	name := tmux.SanitizedNameForRepo(title, c.repoPath)
+	if _, reserved := m.reservedTmuxNames[daemonInstanceKey(c.repoID, name)]; reserved {
+		return true
+	}
+	_, ok := c.tmuxNames[name]
+	return ok
+}
+
+// titleFoldKey maps two strings to the same key exactly when strings.EqualFold
+// holds between them: each rune (invalid bytes decode to RuneError, as EqualFold
+// decodes them) becomes the smallest rune of its simple-fold orbit.
+func titleFoldKey(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		least := r
+		for f := unicode.SimpleFold(r); f != r; f = unicode.SimpleFold(f) {
+			if f < least {
+				least = f
+			}
+		}
+		b.WriteRune(least)
+	}
+	return b.String()
+}
