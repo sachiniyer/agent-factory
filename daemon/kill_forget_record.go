@@ -112,6 +112,9 @@ func (m *Manager) ForgetSessionRecord(req ForgetSessionRecordRequest) (session.I
 		return session.InstanceData{}, nil, fmt.Errorf(
 			"kill --forget-record of session %q refused: the session's identity changed between lookup and the forget — retry", title)
 	}
+	if m.movedWhileWaiting(key, instance) {
+		return session.InstanceData{}, nil, errMovedWhileKillWaited(title)
+	}
 	if err := m.killPruneFence(repoID, title, instance); err != nil {
 		return session.InstanceData{}, nil, err
 	}

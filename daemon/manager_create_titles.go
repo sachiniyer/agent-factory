@@ -40,8 +40,11 @@ func (m *Manager) worktreeHeldBranchesLocked(repoPath string, remote bool) map[s
 	return held
 }
 
+// branchForTitleFn is a seam so a test can count branch derivations (#8917).
+var branchForTitleFn = git.BranchForTitle
+
 func (m *Manager) branchForTitle(title string) string {
-	return git.BranchForTitle(m.cfg.BranchPrefix, title)
+	return branchForTitleFn(m.cfg.BranchPrefix, title)
 }
 
 // reserveUnsampledDeleteSeq tells reserveCreateWithWorktreeAdmission to take
@@ -459,6 +462,8 @@ func (m *Manager) nextAvailableTitleLocked(repoID, repoPath, baseTitle, program 
 	// collapses to the taken base's branch, and the walk skips all 10,000 rungs
 	// under m.mu before failing (#2528). The bare base (i == 1) is unchanged.
 	boundedBase := git.BoundTitleForDisambiguation(baseTitle)
+	// The record half of admission, derived once for the whole walk (#8917).
+	claims := m.titleClaimsLocked(repoID, repoPath, namespace == runtimeNamespaceLocalTmux, diskData)
 	var skipped []heldRung
 	for i := 1; i <= 10000; i++ {
 		candidate := baseTitle
@@ -472,7 +477,12 @@ func (m *Manager) nextAvailableTitleLocked(repoID, repoPath, baseTitle, program 
 			skipped = append(skipped, heldRung{title: candidate, holder: strings.Join(holders, ", ")})
 			continue
 		}
-		err := m.validateTitleAvailableLocked(repoID, repoPath, candidate, program, namespace, diskData, inPlace)
+		// A record conflict refuses the rung before any external check runs, as in
+		// validateTitleAvailableLocked; what is left of it is the claimable half.
+		if claims.conflicts(m, candidate) {
+			continue
+		}
+		err := m.validateTitleClaimableLocked(repoID, repoPath, candidate, program, namespace, diskData, nil, inPlace)
 		if err == nil {
 			m.logHeldSuffixWalkLocked(baseTitle, candidate, skipped)
 			return candidate, nil

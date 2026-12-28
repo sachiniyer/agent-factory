@@ -925,6 +925,29 @@ valid key for the port, as a frame reloaded from the URL it was first given does
 just as the first use did, so without the key the URL is worth nothing. Keys are in memory, so a daemon restart means the next editor open
 bootstraps again. The path `/_af/editor-bootstrap` is reserved on these ports.
 
+**On an install that needs no token, a web tab's own address just opens.** When
+`network.require_token` is off (the default, and not held on by an upgrade in progress) and the
+web UI is being served (`network.listen_addr` is set, bound and not refused), the web UI opens with no login and the shared `/v1/webtab/` address already serves every tab to anyone
+who can reach the daemon. A web tab's port then lets a browser in without a key: opening the
+tab's address in another browser, a Home Screen app or on another device works, and so does a
+tab left open across a daemon restart. The port sets its key cookie, clears storage left by a
+previous tab on that port (as above), and goes on to the page you asked for. Only a page load
+gets in this way; the page's own requests then carry the cookie. If another website sent you
+there, or the browser cannot tell where the visit started (a plain-HTTP address sends no such
+signal), you get a page with a link to open the tab instead. A browser that refuses cookies gets a
+notice saying so. Behind `tailscale serve` every visitor looks like loopback, so
+`network.require_loopback_token` changes nothing here; with `network.require_token` on, every tab
+needs the key from the web UI as before, and turning it on applies to the next request. Editor
+ports always need the key: they serve a shell.
+
+The web UI addresses allowed to frame a tab are kept with its port, and the ports of live local
+web tabs listen again when the daemon starts on such an install (or soon after the web UI's own
+listener comes up, or `network.require_token` is turned off), so an open pane keeps working
+after a restart. A port that cannot be bound then is logged, and that tab waits for the web UI
+to ask for it again.
+A tab that was closed, archived or pointed at a target off this machine says so on its port;
+reloading the web UI does not bring it back.
+
 **A reassigned port never shows a previous session's storage.** Browser storage belongs to the
 origin, and an origin is a port, so when a full pool hands the port of an archived or gone
 session to a new one, every browser that visited the old editor still holds its localStorage,
@@ -988,8 +1011,9 @@ is the same site, so:
 
 - a pool port may be framed only by itself and by the web UI addresses that opened it
   (`Content-Security-Policy: frame-ancestors`), so a page on another port cannot frame an
-  editor and overlay it. The one exception is the "address expired" notice, which any page
-  may frame: it is what a pane shows once its key went stale, and it holds nothing. A web UI
+  editor and overlay it. The exceptions are af's notices ("address expired", "web tab
+  closed", "cookies are off"), which any page may frame: they are what a pane shows once its
+  key went stale, its tab is gone or its cookie was refused, and they hold nothing. A web UI
   opened at an IPv6 literal gets no tab addresses at all, since a `frame-ancestors` policy
   cannot name one: open it at a host name or an IPv4 address;
 - the web UI itself may be framed only by itself and by the origins in
