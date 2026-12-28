@@ -74,6 +74,9 @@ func newWebTabPortFixture(t *testing.T, pool string) *webTabPortFixture {
 	require.NoError(t, err)
 	cfg := config.DefaultConfig()
 	cfg.TabOriginPorts = pool
+	// The keyed path: a web tab's port enters without a key only on an install that
+	// needs no token (#8915), which tab_port_keyless_test.go turns on.
+	cfg.RequireToken = true
 	m, err := NewManager(cfg)
 	require.NoError(t, err)
 	m.readyOnce.Do(func() { close(m.ready) })

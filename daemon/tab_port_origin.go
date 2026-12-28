@@ -7,11 +7,13 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 
 	"github.com/sachiniyer/agent-factory/apiproto"
 	"github.com/sachiniyer/agent-factory/config"
+	"github.com/sachiniyer/agent-factory/log"
 	"github.com/sachiniyer/agent-factory/session"
 )
 
@@ -194,7 +196,7 @@ func (cs *controlServer) serveWebTabPort(w http.ResponseWriter, r *http.Request,
 	sid, tabID, _ := parseWebTabPortOwner(owner)
 	if err := m.localWebTabPortRefusal(sid, tabID); err != nil {
 		m.editorPorts.invalidate(owner)
-		writePoolPortExpired(w, 0, true)
+		writeWebTabGone(w)
 		return
 	}
 	if isServiceWorkerScript(r) {
@@ -393,20 +395,39 @@ func cspOrigin(raw string) string {
 	return origin
 }
 
-// allowFramer remembers origin as a web UI that may frame owner's port.
+// allowFramer remembers origin as a web UI that may frame owner's port, and
+// persists the list with the allocation when it changed (#8915).
 func (e *editorPortOrigins) allowFramer(owner, origin string) {
 	if origin == "" {
 		return
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	list := []string{origin}
-	for _, o := range e.framers[owner] {
-		if o != origin && len(list) < maxFramersPerOwner {
-			list = append(list, o)
-		}
+	old := e.framers[owner]
+	list := validFramers(append([]string{origin}, old...))
+	if slices.Equal(list, old) {
+		return
 	}
 	e.framers[owner] = list
+	if err := e.saveLocked(); err != nil {
+		log.WarningLog.Printf("tab origin ports: could not persist the addresses allowed to frame %q: %v", owner, err)
+	}
+}
+
+// validFramers is list with every entry that is not a normalized origin
+// (cspOrigin) dropped, duplicates removed, and at most maxFramersPerOwner kept:
+// the rule for a list both in memory and loaded from the store.
+func validFramers(list []string) []string {
+	var out []string
+	for _, o := range list {
+		if len(out) == maxFramersPerOwner {
+			break
+		}
+		if o != "" && cspOrigin(o) == o && !slices.Contains(out, o) {
+			out = append(out, o)
+		}
+	}
+	return out
 }
 
 // frameAncestors is the CSP every answer on owner's port carries: framable by
