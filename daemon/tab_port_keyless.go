@@ -121,8 +121,10 @@ func navigationFromThisSite(r *http.Request, allowedHosts []string) bool {
 	}
 }
 
-// writeWebTabClickThrough answers a navigation another website started: a link
-// that opens the tab, so the user decides. It keeps the port's frame-ancestors,
+// writeWebTabClickThrough answers a navigation that may not have started on this
+// address (another website's, or one without fetch metadata and a Referer from
+// here): a link that opens the tab, so the user decides. Its wording claims
+// neither case. It keeps the port's frame-ancestors,
 // so no other site can frame the link under a decoy, and sends its own origin as
 // the Referer so the click enters on a browser without fetch metadata.
 func writeWebTabClickThrough(w http.ResponseWriter, next string) {
@@ -132,7 +134,7 @@ func writeWebTabClickThrough(w http.ResponseWriter, next string) {
 	w.Header().Set("Referrer-Policy", "same-origin")
 	w.WriteHeader(http.StatusOK)
 	_, _ = fmt.Fprintf(w, `<!doctype html><meta charset="utf-8"><title>Open this web tab?</title>`+
-		`<p>Another website linked here. This address is an af web tab.</p>`+
+		`<p>This address opens an af web tab.</p>`+
 		`<p><a href="%s">Open the web tab</a></p>`, html.EscapeString(next))
 }
 

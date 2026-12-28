@@ -933,7 +933,8 @@ tab's address in another browser, a Home Screen app or on another device works, 
 tab left open across a daemon restart. The port sets its key cookie, clears storage left by a
 previous tab on that port (as above), and goes on to the page you asked for. Only a page load
 gets in this way; the page's own requests then carry the cookie. If another website sent you
-there, you get a page with a link to open the tab instead. A browser that refuses cookies gets a
+there, or the browser cannot tell where the visit started (a plain-HTTP address sends no such
+signal), you get a page with a link to open the tab instead. A browser that refuses cookies gets a
 notice saying so. Behind `tailscale serve` every visitor looks like loopback, so
 `network.require_loopback_token` changes nothing here; with `network.require_token` on, every tab
 needs the key from the web UI as before, and turning it on applies to the next request. Editor
