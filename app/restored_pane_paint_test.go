@@ -4,10 +4,10 @@ import (
 	"testing"
 	"time"
 
-	tea "github.com/charmbracelet/bubbletea"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/sachiniyer/agent-factory/apiclient"
 	"github.com/sachiniyer/agent-factory/config"
 	"github.com/sachiniyer/agent-factory/daemon"
 )
@@ -18,9 +18,9 @@ import (
 // first preview tick bound a live stream, the window rendered that stream's
 // still-empty grid instead, and panesRefresh skipped capture for a live pane.
 //
-// Nothing here waits: every step is driven by hand. Without the fix the first
-// layout requests no capture and the bound stream's grid covers the pane, so
-// no amount of waiting would show the capture either.
+// Nothing here waits: every step is driven by hand. Without the fix the bound
+// stream's blank grid covers the pane and no capture is taken for it, so no
+// amount of waiting would show the capture either.
 func TestRestoredPaneShowsCaptureBeforeTheStreamPaints(t *testing.T) {
 	h := newTestHome(t)
 	h.initialPaneOpened = false
@@ -32,7 +32,6 @@ func TestRestoredPaneShowsCaptureBeforeTheStreamPaints(t *testing.T) {
 		captures++
 		return testPreviewResponse("BANNER-8938 $"), nil
 	}
-	fakes, _ := stubLiveTermFactory(t)
 	require.NoError(t, config.SaveTUIRepoViewState(h.repoID, config.TUIRepoViewState{
 		OpenPanes: []config.TUIStateOpenPane{{
 			Key:        tuiPaneKeyForInstance(alpha, "agent"),
@@ -44,32 +43,36 @@ func TestRestoredPaneShowsCaptureBeforeTheStreamPaints(t *testing.T) {
 	}))
 	require.Equal(t, 1, h.restoreTUIViewStateOnLaunch())
 
-	// First frame: static text, never an empty body. The capture goes out with
-	// the first sized layout instead of waiting for the first preview tick.
-	cmd := h.updateHandleWindowSizeEvent(tea.WindowSizeMsg{Width: 200, Height: 40})
-	assert.Contains(t, h.View(), "Reconnecting…", "the first frame says the pane is reconnecting")
-	drainCmd(t, cmd, time.Second)
-	require.Equal(t, 1, captures, "the first layout captures the restored pane at once")
-	assert.Contains(t, h.View(), "BANNER-8938", "the capture shows without a tick")
+	// Frames before the first tick: static text, never an empty body.
+	resizeHome(h, 200, 40)
+	assert.Contains(t, h.View(), "Reconnecting…", "the restored pane says it is reconnecting")
+	require.Zero(t, captures)
 
-	// The first tick binds the live stream. Until it paints, its grid is
-	// blank, so the pane keeps showing its capture.
+	// The first tick binds the live stream and takes the pane's one capture
+	// right away, in the same tick. Until the stream paints, its grid is
+	// blank, so the capture stands in, marked in the header.
+	var fakes []*fakeLiveTerm
+	orig := newLiveTermPaneFn
+	newLiveTermPaneFn = func(apiclient.StreamSession, string, int, int, int) liveTermAttachment {
+		f := newFakeLiveTerm()
+		f.unpainted = true
+		fakes = append(fakes, f)
+		return f
+	}
+	t.Cleanup(func() { newLiveTermPaneFn = orig })
+	// The preview tick's two steps, in its order.
 	h.syncLiveTermPane()
-	require.Len(t, *fakes, 1, "the restored pane binds a live stream")
-	(*fakes)[0].unpainted = true
+	cmd, dispatched := h.panesRefresh(false)
+	require.Len(t, fakes, 1, "the restored pane binds a live stream")
+	require.True(t, dispatched, "the bind's one capture goes out in the same tick")
+	drainCmd(t, cmd, time.Second)
+	require.Equal(t, 1, captures, "one capture at launch")
 	view := h.View()
 	assert.Contains(t, view, "BANNER-8938", "an unpainted stream does not cover the capture")
-	assert.NotContains(t, view, "FAKE-LIVE-GRID")
-
-	// A fresh stream gets exactly one capture, then the pane waits for the
-	// stream: no polling while it warms up.
-	refresh, dispatched := h.panesRefresh(false)
-	require.True(t, dispatched, "a newly bound stream takes one fresh capture")
-	drainCmd(t, refresh, time.Second)
-	require.Equal(t, 2, captures)
+	assert.Contains(t, view, "connecting…", "the header marks the stand-in")
 	_, dispatched = h.panesRefresh(false)
-	assert.False(t, dispatched, "and only one")
+	assert.False(t, dispatched, "and only one: no polling while the stream warms up")
 
-	(*fakes)[0].unpainted = false
+	fakes[0].unpainted = false
 	assert.Contains(t, h.View(), "FAKE-LIVE-GRID", "the stream takes over once it paints")
 }

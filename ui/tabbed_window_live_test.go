@@ -113,33 +113,39 @@ func TestDeadTabClause(t *testing.T) {
 	assert.Equal(t, "", deadTabClause(inst, 2), "a dead process tab never gets the header marker")
 }
 
-// TestTabbedWindowUnpaintedLiveShowsOwnBindingOnly is #8938: a live stream that
-// has not painted yet is a blank grid, so the window shows the TabPane's state
-// instead, but only state published for the window's own binding. Another
-// session's text must never cover the stream.
-func TestTabbedWindowUnpaintedLiveShowsOwnBindingOnly(t *testing.T) {
-	mk := func(title string) *session.Instance {
-		inst, err := session.NewInstance(session.InstanceOptions{Title: title, Path: t.TempDir(), Program: "test"})
-		require.NoError(t, err)
-		return inst
-	}
-	alpha, beta := mk("alpha"), mk("beta")
+// TestTabbedWindowRebindNeverDrawsTheOldTabsText is the #8939 review case for
+// #8938: a pane on tab A at index 1 shows A through a painted stream. Another
+// client closes the lower tab, so index 1 is now tab B, and the pane rebinds to
+// a new stream that has not painted. A's text must never stand in for it, under
+// B's header; only what is published after the bind may.
+func TestTabbedWindowRebindNeverDrawsTheOldTabsText(t *testing.T) {
+	inst, err := session.NewInstance(session.InstanceOptions{Title: "alpha", Path: t.TempDir(), Program: "test"})
+	require.NoError(t, err)
+	inst.AddTabWithIDForTest("t-lower", "lower", session.TabKindShell)
+	inst.AddTabWithIDForTest("t-a", "tab-a", session.TabKindShell)
+	inst.AddTabWithIDForTest("t-b", "tab-b", session.TabKindShell)
 	w := newTestTabbedWindow()
-	setWindowInstance(w, alpha)
-	w.SetRect(layout.Rect{W: 40, H: 12})
-	fake := &fakeLiveView{content: "LIVE-GRID", unpainted: true}
-	w.SetLive(fake)
+	setWindowInstance(w, inst)
+	w.setActiveTab(1)
+	w.SetRect(layout.Rect{W: 60, H: 12})
+	w.SetLive(&fakeLiveView{content: "STREAM-A"})
+	w.InvalidateContent(inst, 1, "TEXT-OF-TAB-A")
+	require.Contains(t, w.String(), "STREAM-A", "premise: the painted stream renders")
 
-	w.InvalidateContent(beta, 0, "beta text")
+	inst.Tabs = inst.Tabs[1:] // closed elsewhere: index 1 is now tab B
+	fresh := &fakeLiveView{content: "STREAM-B", unpainted: true}
+	w.SetLive(fresh)
 	view := w.String()
-	assert.NotContains(t, view, "beta text", "another binding's state never covers the stream")
-	assert.Contains(t, view, "LIVE-GRID")
+	assert.NotContains(t, view, "TEXT-OF-TAB-A", "the old tab's text never stands in for the new stream")
+	assert.NotContains(t, view, "STREAM-B", "an unpainted stream is a blank grid; it is not drawn")
+	assert.Contains(t, view, "Connecting…")
+	assert.Contains(t, view, "connecting…", "the header says the body is not the live stream yet")
 
-	w.InvalidateContent(alpha, 0, "Reconnecting…")
+	w.InvalidateContent(inst, 1, "TEXT-OF-TAB-B")
+	assert.Contains(t, w.String(), "TEXT-OF-TAB-B", "text published after the bind stands in")
+
+	fresh.unpainted = false
 	view = w.String()
-	assert.Contains(t, view, "Reconnecting…", "an unpainted stream shows the pane's own state")
-	assert.NotContains(t, view, "LIVE-GRID")
-
-	fake.unpainted = false
-	assert.Contains(t, w.String(), "LIVE-GRID", "the stream renders once it has painted")
+	assert.Contains(t, view, "STREAM-B", "the stream renders once it has painted")
+	assert.NotContains(t, view, "connecting…")
 }

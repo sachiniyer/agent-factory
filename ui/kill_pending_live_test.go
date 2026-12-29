@@ -80,7 +80,10 @@ func TestKillPendingLiveViewHidesThePendingKill(t *testing.T) {
 	// Contrast: the moment the live view is unbound (the shape the
 	// app.liveSessionName fix drives the reconcile into), the very same window
 	// renders the full #8381 contract through the TabPane capture path.
+	// Binding reset the TabPane (#8938), and in the app capture resumes the
+	// tick after the attachment closes; this is that capture.
 	w.SetLive(nil)
+	require.NoError(t, w.UpdateContent(inst))
 	out = w.String()
 	assert.Contains(t, out, "Kill keeps failing · 118 failed attempts in 12h")
 	assert.Contains(t, out, "Once you have confirmed its sandbox is gone, run `af x`.")
