@@ -82,3 +82,38 @@ func TestAbandonedFinalSaveNamesTheMainLockHolder(t *testing.T) {
 	require.Contains(t, got, "m.mu held for ", "the abandon line says how long m.mu has been held")
 	require.Contains(t, got, "by daemon.holdMainLockUntil (main_lock_test.go:", "the abandon line names the holder")
 }
+
+// TestFinalSaveNotesItsWaitForTheMainLock: the real final save notes waiting
+// for m.mu as its own step, apart from the snapshot's work, and names who held
+// m.mu when the wait began. A stop in #8861 spent 3.98 s in "taking the session
+// snapshot", and nothing said whether that was the lock or the rows.
+func TestFinalSaveNotesItsWaitForTheMainLock(t *testing.T) {
+	t.Setenv("AGENT_FACTORY_HOME", testguard.SocketTempDir(t))
+	testguard.IsolateTmux(t)
+	warn := captureWarnings(t)
+	manager, err := NewManager(config.DefaultConfig())
+	require.NoError(t, err)
+	shortenDrainTotal(t, 50*time.Millisecond)
+
+	held, release := make(chan struct{}), make(chan struct{})
+	go holdMainLockUntil(manager, held, release)
+	<-held
+
+	saved := make(chan struct{})
+	previousSave := finalSave
+	finalSave = func(m *Manager) error {
+		defer close(saved)
+		return m.SaveInstancesForShutdown()
+	}
+	t.Cleanup(func() { finalSave = previousSave })
+
+	manager.lifecycle.stopClock().begin()
+	checkpointAfterDrain(manager, true)
+	close(release)
+	<-saved
+
+	got := warn.String()
+	require.Contains(t, got, "abandoning it while waiting for the main lock (m.mu; when the wait began, m.mu held for ")
+	require.Contains(t, got, "by daemon.holdMainLockUntil (main_lock_test.go:", "the step names the holder seen when the wait began")
+	require.NotContains(t, got, "abandoning it while taking the session snapshot", "the lock wait must not be reported as the snapshot's work")
+}

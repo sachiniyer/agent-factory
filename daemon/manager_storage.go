@@ -35,8 +35,17 @@ func (m *Manager) SaveInstancesForShutdown() error {
 	m.savePhase.Store(nil)
 	m.noteSavePhase("retrying owed settlement writes")
 	m.FlushOwedSettlements()
+	// Waiting for m.mu is its own step, apart from the snapshot's work, and
+	// names who held the lock when the wait began (#8861).
+	waitStep := "waiting for the main lock (m.mu)"
+	if h := m.mu.holderNow(); h != "" {
+		waitStep += "; when the wait began, " + h
+	}
+	m.noteSavePhase(waitStep)
+	m.mu.Lock()
 	m.noteSavePhase("taking the session snapshot")
-	instances := m.InstancesSnapshot()
+	instances := daemonInstances(m.instances)
+	m.mu.Unlock()
 	return m.storage.SaveInstancesForShutdown(instances, m.noteSavePhase)
 }
 
