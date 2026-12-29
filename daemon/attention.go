@@ -141,6 +141,31 @@ func (m *Manager) SetAttention(req SetAttentionRequest) (string, string, error) 
 	return id, title, nil
 }
 
+// automatedSend reports whether a send comes from automation rather than the
+// user (#8926): another session's send-prompt (it carries the sender's
+// SessionID, the claim that opens a dispatch), a task delivery (TaskID), a
+// daemon-typed line such as the mail nudge (TaskOrigin), or another prompt the
+// daemon sends by itself, such as the proposal brief (Automated). Such a
+// prompt never answers an attention request.
+func automatedSend(req SendPromptRequest) bool {
+	return req.TaskOrigin || req.TaskID != "" || req.SessionID != "" || req.Automated
+}
+
+// noteRequestRaisedDuringSend extends an automated send's NoteAutomatedPrompt
+// to a request raised while the transport ran (#8926): one raised at Ready
+// inherits a satisfied idle spell, so the work this prompt starts would answer
+// it. seen is the request captured before the transport, already noted. A
+// request raised after this point and before the poll sees the prompt's
+// Running edge is not covered.
+func noteRequestRaisedDuringSend(instance *session.Instance, req SendPromptRequest, seen *session.Attention) {
+	if !automatedSend(req) {
+		return
+	}
+	if cur := instance.Attention(); cur != nil && (seen == nil || !cur.SetAt.Equal(seen.SetAt)) {
+		instance.NoteAutomatedPrompt(cur.SetAt)
+	}
+}
+
 // runAttentionClear runs an input-driven clear off the keystroke path. Tests
 // replace it to run the clear at a chosen moment.
 var runAttentionClear = func(clear func()) { go clear() }

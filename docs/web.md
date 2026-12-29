@@ -80,9 +80,10 @@ state, hovering the row reads it in words, and a screen reader hears the whole t
 
 Agents learn `af sessions attention --self` from the af skill, and run it only when
 they are blocked on a decision or question that only you can answer. The yellow
-circle clears when you submit a line in the agent pane, dismiss it with the **×** on
+circle clears when you submit a line in the agent pane or send a prompt, dismiss it with the **×** on
 the **Attention** chip in the session header, or when the agent starts work again
-after it went idle. An open `af ask` question keeps the circle lit — and hides
+after it went idle. A prompt from another session, a task or a mail nudge does not
+clear it, and neither does the work that prompt starts. An open `af ask` question keeps the circle lit — and hides
 the chip's × — until you answer it. Typing a draft or just viewing the tab does not clear it. On a phone, a count on **Toggle sessions** shows how many *other* sessions need attention, and the open drawer says so in words ("1 session needs attention"), so you do not need hover to find out. While
 any session in the selected project needs attention, the browser tab's favicon also
 swaps its tile and mark colors every second, so you can see it from another tab.
