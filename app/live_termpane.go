@@ -46,6 +46,7 @@ import (
 type liveTermAttachment interface {
 	Render(width, height int, showCursor bool) string
 	Resize(width, height int)
+	Painted() bool
 	Close() error
 	// SendKey forwards one keystroke down the attachment's stream, reporting false
 	// when the key has no safe encoding (ignored, never guessed).
@@ -192,6 +193,10 @@ func (m *home) bindLiveTermPaneFor(p *store.OpenPane, create bool) (string, bool
 	tp := newLiveTermPaneFn(addr, tabID, tab, width, height)
 	m.liveTerms[p.ID()] = tp
 	m.liveKeys[p.ID()] = key
+	// The window shows the pane's capture until the stream first paints
+	// (#8938). Forget the last capture time so this tick's refresh takes one
+	// fresh capture for it; panesRefresh skips the pane after that one.
+	delete(m.lastPaneCapture, p.ID())
 	w.SetLive(tp)
 	// Do not guess primary-screen ownership during the fresh-subscribe window.
 	// The stream repaint carries an explicit all-off state when that is true.

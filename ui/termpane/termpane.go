@@ -175,6 +175,10 @@ type TermPane struct {
 	// emulator's CursorVisibility callback (fired inside emu.Write, under gridMu's
 	// write lock); Render reads it under the read lock. Starts true.
 	cursorVisible bool
+	// painted turns true when the first output or repaint reaches the grid,
+	// under gridMu's write lock. Until then the grid is the blank emulator New
+	// made, and the window shows the pane's capture instead (#8938).
+	painted bool
 	// mouseModes is the set of mouse-tracking DECModes (X10/normal/highlight/
 	// button-event/any-event) the inner app currently has enabled, maintained by
 	// the emulator's EnableMode/DisableMode callbacks (fired inside emu.Write, under
@@ -379,6 +383,7 @@ func (t *TermPane) readStream(stream Stream) {
 		case EventData:
 			t.gridMu.Lock()
 			_, _ = t.emu.Write(ev.Data)
+			t.painted = true
 			// Live callbacks evolve a known base in the no-gap case, while any data
 			// consumes the repaint's one-shot recovery-cursor coverage.
 			t.observeTerminalDataLocked()
@@ -391,6 +396,7 @@ func (t *TermPane) readStream(stream Stream) {
 			// per-subscriber and not part of the server's ring seq (§ EventRepaint).
 			t.gridMu.Lock()
 			_, _ = t.emu.Write(ev.Data)
+			t.painted = true
 			if ev.HasModes {
 				// The repaint's DEC prefix already updated supported emulator
 				// modes. Assign the snapshot as the authority as well: tmux can
@@ -691,6 +697,14 @@ func (t *TermPane) Render(width, height int, showCursor bool) string {
 	visibleHeight := min(height, t.height)
 	grid := renderGridWindow(t.emu, width, visibleHeight, t.viewSourceYLocked(pos.Y, visibleHeight), cursor)
 	return padRenderedRows(grid, width, height-visibleHeight)
+}
+
+// Painted reports whether any output or repaint has reached the grid since New.
+// A reconnect keeps it true: the grid keeps what it last showed.
+func (t *TermPane) Painted() bool {
+	t.gridMu.RLock()
+	defer t.gridMu.RUnlock()
+	return t.painted
 }
 
 // viewSourceYLocked picks the emulator row the rendered window starts at when

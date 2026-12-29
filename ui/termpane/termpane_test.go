@@ -201,6 +201,17 @@ func TestStreamRendersIntoGrid(t *testing.T) {
 	}
 }
 
+// TestPaintedTurnsOnWithTheFirstRepaint is #8938: until the stream draws
+// something the grid is blank, and Painted says so, so the window can show the
+// pane's capture instead.
+func TestPaintedTurnsOnWithTheFirstRepaint(t *testing.T) {
+	tp, s := newSingleStreamPane(t, 40, 6)
+	require.False(t, tp.Painted(), "a fresh grid has not painted")
+	s.feedRepaint("BANNER")
+	waitForRender(t, tp, 40, 6, "BANNER")
+	require.True(t, tp.Painted(), "the first repaint paints the grid")
+}
+
 func TestResizeSendsResizeFrame(t *testing.T) {
 	tp, s := newSingleStreamPane(t, 80, 24)
 	s.feed("hi")

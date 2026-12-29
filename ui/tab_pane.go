@@ -357,10 +357,14 @@ func (p *TabPane) publishContent(content tabContentState) {
 // entering a fallback (nil/Loading/Deleting/Dead/session-gone) would render the
 // prior view's stale viewport instead of the fallback message (#669/#672/#940).
 func (p *TabPane) setFallbackState(message string) {
-	p.publishContent(tabContentState{
-		fallback: true,
-		text:     message,
-	})
+	p.resetToState(tabContentState{fallback: true, text: message})
+}
+
+// resetToState publishes content as a fresh state for the current view: the
+// fallback reset above, also used for ClearContent's empty body. Caller must
+// hold p.mu.
+func (p *TabPane) resetToState(content tabContentState) {
+	p.publishContent(content)
 	// Reset unconditionally: an already-None controller can still have viewport
 	// data left by a prior owner or a test seam. Fallback must make stale scroll
 	// rendering impossible even when the ownership enum does not change (#940).
@@ -408,6 +412,16 @@ func (p *TabPane) InvalidateContent(instance *session.Instance, activeTab int, m
 	defer p.mu.Unlock()
 	p.dropStaleView(instance, activeTab)
 	p.setFallbackState(message)
+}
+
+// ClearContent adopts a new view key with an empty body: no logo and no
+// text. It resets like InvalidateContent, so nothing of the previous view and
+// no capture still in flight for it can be drawn.
+func (p *TabPane) ClearContent(instance *session.Instance, activeTab int) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.dropStaleView(instance, activeTab)
+	p.resetToState(tabContentState{})
 }
 
 // InvalidateContentIfRevision publishes a fallback only if no capture or other

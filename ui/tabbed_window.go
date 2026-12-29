@@ -170,6 +170,9 @@ type LiveView interface {
 	// Resize propagates a pane-geometry change to the underlying PTY and
 	// emulator grid.
 	Resize(width, height int)
+	// Painted reports whether the stream has drawn anything yet. Before its
+	// first repaint the grid is blank, so the window shows the capture.
+	Painted() bool
 }
 
 // NewTabbedWindow creates a workspace window over the given open pane's
@@ -379,6 +382,15 @@ func (w *TabbedWindow) SetLive(v LiveView) {
 	if v == nil {
 		return
 	}
+	// The TabPane stands in for the stream until it first paints (#8938), so
+	// it must hold nothing from before this bind. Whatever it holds is keyed
+	// by tab index, and on a rebind that index can now name another tab (a
+	// lower tab closed elsewhere), or be a capture from hours ago. Clear it to
+	// an empty body, as master's blank grid looked, under the header's
+	// "connecting…": a logo here would flash on every tab switch. This also
+	// drops a capture in flight for the old view, and leaves scroll mode even
+	// on a rebind of an unchanged view (tab-id adoption, a new stream address).
+	w.tab.ClearContent(w.effectiveInstance(), w.effectiveTab())
 	if cw, ch := w.contentSize(); cw > 0 && ch > 0 {
 		v.Resize(cw, ch)
 	}
@@ -387,6 +399,9 @@ func (w *TabbedWindow) SetLive(v LiveView) {
 // HasLive reports whether an embedded-terminal render source is bound. The
 // root model skips capture-pane polling for the pane while true.
 func (w *TabbedWindow) HasLive() bool { return w.live != nil }
+
+// LivePainted reports whether the bound live stream has drawn anything yet.
+func (w *TabbedWindow) LivePainted() bool { return w.live != nil && w.live.Painted() }
 
 // Focused implements layout.Pane.
 func (w *TabbedWindow) Focused() bool { return w.focused }
@@ -648,6 +663,11 @@ func (w *TabbedWindow) renderHeader(width int) string {
 	if w.interactive {
 		text = strings.TrimSuffix(text, " ") + " · keyboard "
 	}
+	if w.live != nil && !w.live.Painted() && !w.tab.IsScrolling() {
+		// The body is a stand-in until the stream paints. If it never does (an
+		// unreachable host), the capture would pass for a live, idle terminal.
+		text = strings.TrimSuffix(text, " ") + " — connecting… "
+	}
 	if bound && w.selectionHint != "" {
 		text = strings.TrimSuffix(text, " ") + fmt.Sprintf(" — cursor: %s ", w.selectionHint)
 	}
@@ -698,7 +718,10 @@ func (w *TabbedWindow) String() string {
 	iw, _ := w.innerSize()
 	banner := w.syncWarningBanner()
 	cw, ch := w.contentSize()
-	liveShowing := w.live != nil && !w.tab.IsScrolling()
+	// Until its first repaint a stream's grid is blank, which read as a lost
+	// pane for seconds after a relaunch (#8938). The TabPane renders in its
+	// place: SetLive reset it, so all it can hold is this bind's own text.
+	liveShowing := w.live != nil && !w.tab.IsScrolling() && w.live.Painted()
 	w.registerZones(liveShowing)
 	// The live embedded terminal renders instead of the capture when bound
 	// (#1089 PR 1). Scroll mode still renders the TabPane's viewport: the

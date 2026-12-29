@@ -222,7 +222,10 @@ func (m *home) panesRefresh(attachedNow bool) (tea.Cmd, bool) {
 		// fill lands (the controller transitions loading→ready), so a live pane
 		// resumes skipping capture for every subsequent scroll keystroke.
 		needsFill := w.NeedsScrollFill()
-		if w.HasLive() && !needsFill {
+		// A live pane that has not painted yet renders its capture instead
+		// (#8938), so it gets one capture after its attachment binds:
+		// bindLiveTermPaneFor clears lastPaneCapture, and the capture sets it.
+		if w.HasLive() && !needsFill && (w.LivePainted() || !m.lastPaneCapture[p.ID()].IsZero()) {
 			continue
 		}
 		// A pane that just entered scroll mode has an empty scroll viewport
