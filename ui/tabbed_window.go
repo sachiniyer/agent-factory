@@ -385,9 +385,12 @@ func (w *TabbedWindow) SetLive(v LiveView) {
 	// The TabPane stands in for the stream until it first paints (#8938), so
 	// it must hold nothing from before this bind. Whatever it holds is keyed
 	// by tab index, and on a rebind that index can now name another tab (a
-	// lower tab closed elsewhere), or be a capture from hours ago. Reset it;
-	// this also drops any capture still in flight for the old view.
-	w.tab.InvalidateContent(w.effectiveInstance(), w.effectiveTab(), "Connecting…")
+	// lower tab closed elsewhere), or be a capture from hours ago. Clear it to
+	// an empty body, as master's blank grid looked, under the header's
+	// "connecting…": a logo here would flash on every tab switch. This also
+	// drops a capture in flight for the old view, and leaves scroll mode even
+	// on a rebind of an unchanged view (tab-id adoption, a new stream address).
+	w.tab.ClearContent(w.effectiveInstance(), w.effectiveTab())
 	if cw, ch := w.contentSize(); cw > 0 && ch > 0 {
 		v.Resize(cw, ch)
 	}

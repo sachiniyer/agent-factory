@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -127,7 +128,8 @@ func TestTabbedWindowRebindNeverDrawsTheOldTabsText(t *testing.T) {
 	w := newTestTabbedWindow()
 	setWindowInstance(w, inst)
 	w.setActiveTab(1)
-	w.SetRect(layout.Rect{W: 60, H: 12})
+	// Wide and tall enough that a fallback draws the full logo.
+	w.SetRect(layout.Rect{W: 100, H: 24})
 	w.SetLive(&fakeLiveView{content: "STREAM-A"})
 	w.InvalidateContent(inst, 1, "TEXT-OF-TAB-A")
 	require.Contains(t, w.String(), "STREAM-A", "premise: the painted stream renders")
@@ -138,11 +140,17 @@ func TestTabbedWindowRebindNeverDrawsTheOldTabsText(t *testing.T) {
 	view := w.String()
 	assert.NotContains(t, view, "TEXT-OF-TAB-A", "the old tab's text never stands in for the new stream")
 	assert.NotContains(t, view, "STREAM-B", "an unpainted stream is a blank grid; it is not drawn")
-	assert.Contains(t, view, "Connecting…")
+	assert.NotContains(t, view, "█", "a bind never flashes the logo (#8939 review): the body is empty")
+	lines := strings.Split(view, "\n")
+	for _, line := range lines[2 : len(lines)-1] {
+		assert.Empty(t, strings.Trim(line, "│ "), "the body under the header is empty")
+	}
 	assert.Contains(t, view, "connecting…", "the header says the body is not the live stream yet")
 
 	w.InvalidateContent(inst, 1, "TEXT-OF-TAB-B")
-	assert.Contains(t, w.String(), "TEXT-OF-TAB-B", "text published after the bind stands in")
+	view = w.String()
+	assert.Contains(t, view, "TEXT-OF-TAB-B", "text published after the bind stands in")
+	assert.Contains(t, view, "█", "premise: at this size a fallback does draw the logo")
 
 	fresh.unpainted = false
 	view = w.String()
