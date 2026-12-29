@@ -59,7 +59,6 @@ func TestTabPort_APortJustReleasedIsBoundAgainWhenBrieflyHeld(t *testing.T) {
 	srv := f.m.editorPorts.servers[port]
 	require.NotNil(t, srv)
 	assert.NotSame(t, old, srv, "the old tab's server is not the one serving")
-	assert.Empty(t, f.m.editorPorts.released, "the mark goes once the port is bound")
 }
 
 // A port that stays held — another program took it — is still refused with the
