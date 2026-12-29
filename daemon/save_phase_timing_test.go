@@ -80,3 +80,68 @@ func TestSavePhaseTimingNamesTheSlowestStep(t *testing.T) {
 	require.NotContains(t, fresh.savePhaseNow().describe(), "slowest step")
 	require.Contains(t, fresh.savePhaseNow().finished().describe(), "slowest step: retrying owed settlement writes")
 }
+
+// stepSaveClock replaces the save's clock with one the test advances by hand.
+func stepSaveClock(t *testing.T) func(time.Duration) {
+	t.Helper()
+	now := time.Date(2026, 12, 29, 4, 38, 0, 0, time.UTC)
+	prev := saveClock
+	saveClock = func() time.Time { return now }
+	t.Cleanup(func() { saveClock = prev })
+	return func(d time.Duration) { now = now.Add(d) }
+}
+
+// TestSavePhaseTimingAddsUpRepeatedSteps (#8861 review): a seal that waits
+// briefly on many sessions' locks notes the same step each time. Those waits
+// add up to one total, and the slowest-step line names that total with how
+// many times it was entered, not just the longest single wait. The clock is
+// stepped by hand; nothing waits.
+func TestSavePhaseTimingAddsUpRepeatedSteps(t *testing.T) {
+	advance := stepSaveClock(t)
+	const sealing, waiting = "sealing 4700 sessions against new archives", "waiting for session locks while sealing"
+	m := &Manager{}
+	m.noteSavePhase("taking the session snapshot")
+	advance(300 * time.Millisecond) // one segment, longer than any single wait
+	m.noteSavePhase(sealing)
+	for range 40 {
+		advance(time.Millisecond)
+		m.noteSavePhase(waiting)
+		advance(100 * time.Millisecond)
+		m.noteSavePhase(sealing)
+	}
+	advance(time.Millisecond)
+	m.noteSavePhase("projecting project /p (4700 sessions)")
+
+	timing := m.savePhaseNow()
+	require.Equal(t, waiting, timing.slowestStep, "40 waits of 100ms outweigh one 300ms step")
+	require.Equal(t, 4*time.Second, timing.slowest)
+	require.Equal(t, 40, timing.slowestTimes)
+	require.Contains(t, timing.describe(), "; slowest step: waiting for session locks while sealing, 4s over 40 times")
+	require.Contains(t, timing.finished().describe(), "; slowest step: waiting for session locks while sealing, 4s over 40 times")
+}
+
+// TestSavePhaseTimingReportsTheTotalOfAStepAbandonedPartway: a save abandoned
+// during its eleventh wait for a session's lock reports that wait and the
+// total of all eleven so far, so an abandon line mid-seal still shows the sum.
+func TestSavePhaseTimingReportsTheTotalOfAStepAbandonedPartway(t *testing.T) {
+	advance := stepSaveClock(t)
+	const sealing, waiting = "sealing 4700 sessions against new archives", "waiting for session locks while sealing"
+	m := &Manager{}
+	m.noteSavePhase(sealing)
+	for range 10 {
+		m.noteSavePhase(waiting)
+		advance(100 * time.Millisecond)
+		m.noteSavePhase(sealing)
+	}
+	m.noteSavePhase(waiting)
+	advance(50 * time.Millisecond)
+
+	timing := m.savePhaseNow()
+	require.Equal(t, waiting, timing.step)
+	require.Equal(t, 1050*time.Millisecond, timing.stepTotal)
+	require.Equal(t, 11, timing.stepTimes)
+	require.Contains(t, timing.describe(),
+		"waiting for session locks while sealing (50ms in that step this time, 1.05s over 11 times in all, after 1s in the steps before it)")
+	require.Contains(t, timing.describe(), "; slowest step: waiting for session locks while sealing, 1s over 10 times")
+	require.Contains(t, timing.finished().describe(), "; slowest step: waiting for session locks while sealing, 1.05s over 11 times")
+}

@@ -7,21 +7,24 @@ import (
 
 // countedWaitGroup is a sync.WaitGroup that also knows how many it is waiting
 // for, so a shutdown join that times out can say so (#8861). running is read
-// without blocking from any goroutine.
+// without blocking from any goroutine. The WaitGroup is a named field, not
+// embedded, so no method of it (WaitGroup.Go, for one) can skip the count.
 type countedWaitGroup struct {
-	sync.WaitGroup
-	n atomic.Int64
+	wg sync.WaitGroup
+	n  atomic.Int64
 }
 
 func (g *countedWaitGroup) Add(delta int) {
 	g.n.Add(int64(delta))
-	g.WaitGroup.Add(delta)
+	g.wg.Add(delta)
 }
 
 func (g *countedWaitGroup) Done() {
 	g.n.Add(-1)
-	g.WaitGroup.Done()
+	g.wg.Done()
 }
+
+func (g *countedWaitGroup) Wait() { g.wg.Wait() }
 
 func (g *countedWaitGroup) running() int64 { return g.n.Load() }
 

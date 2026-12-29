@@ -150,7 +150,7 @@ func TestShutdownCheckpointNotesTheWaitForASessionUnderLock(t *testing.T) {
 	select {
 	case step := <-steps:
 		// The seal reached the held lock and said so before blocking on it.
-		require.Equal(t, "waiting for a session's lock while sealing (1 of 2 sealed)", step)
+		require.Equal(t, sealLockWaitStep, step)
 	case err := <-saved:
 		t.Fatalf("the save finished while a session's lock was held: %v", err)
 	case <-time.After(5 * time.Second):

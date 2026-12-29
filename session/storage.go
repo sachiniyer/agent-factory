@@ -305,11 +305,13 @@ func (s *Storage) SaveInstancesForShutdown(instances []*Instance, note func(stri
 	sealing := fmt.Sprintf("sealing %s against new archives", countSessions(len(instances)))
 	note(sealing)
 	settled := make([]<-chan struct{}, 0, len(instances))
-	for n, inst := range instances {
+	for _, inst := range instances {
 		waited := false
+		// One name for every wait, so the daemon adds them up: many short
+		// waits are reported as the one total they cost.
 		archiveSettled := inst.sealArchiveCheckpoint(func() {
 			waited = true
-			note(fmt.Sprintf("waiting for a session's lock while sealing (%d of %d sealed)", n, len(instances)))
+			note(sealLockWaitStep)
 		})
 		if waited {
 			note(sealing)
@@ -326,6 +328,10 @@ func (s *Storage) SaveInstancesForShutdown(instances []*Instance, note func(stri
 	}
 	return s.saveInstances(instances, note, config.WithFileLock)
 }
+
+// sealLockWaitStep is the step the shutdown save notes each time a seal has to
+// wait for a session's lock that another goroutine holds (#8861).
+const sealLockWaitStep = "waiting for session locks while sealing"
 
 // countSessions reads "1 session" or "n sessions", for the save's step names.
 func countSessions(n int) string {
