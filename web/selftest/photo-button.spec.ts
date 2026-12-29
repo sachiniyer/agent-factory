@@ -62,14 +62,20 @@ async function topRow(page: Page): Promise<{ boxes: Box[]; overflows: boolean; v
     const named: [string, string][] = [
       ["menu", ".af-nav-toggle"], ["title", ".af-term-title"], ["reconnecting", ".af-term-conn"],
       ["attention", ".af-term-attention"], ["microphone", ".af-term-voice"], ["photo", ".af-term-photo"],
-      ["answered", ".af-term-answered"], ["new tab", ".af-term-new-shell"], ["app menu", ".af-appbar-more"],
+      ["answered", ".af-term-answered"], ["new tab", ".af-term-new-shell"], ["new VS Code tab", ".af-term-new-vscode"],
+      ["app menu", ".af-appbar-more"],
     ];
+    // The new-tab group may scroll below 360px: what counts is the part it shows.
+    const strip = bar.querySelector(".af-term-new-group")?.getBoundingClientRect();
     const boxes = named.flatMap(([name, sel]) => {
       const el = bar.querySelector<HTMLElement>(sel);
       if (!el || el.getClientRects().length === 0) return [];
       const r = el.getBoundingClientRect();
-      if (r.width === 0 && name !== "title") return [];
-      return [{ name, left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width, height: r.height }];
+      const clip = strip && el.closest(".af-term-new-group") ? strip : null;
+      const left = clip ? Math.max(r.left, clip.left) : r.left;
+      const right = clip ? Math.min(r.right, clip.right) : r.right;
+      if (right - left <= 0 && name !== "title") return [];
+      return [{ name, left, right, top: r.top, bottom: r.bottom, width: right - left, height: r.height }];
     });
     return { boxes, overflows: bar.scrollWidth > bar.clientWidth + 1, vw: innerWidth };
   });
@@ -90,6 +96,8 @@ function assertFits(row: { boxes: Box[]; overflows: boolean; vw: number }, expec
       expect(overlap, `${a.name} and ${b.name} do not overlap`).toBeLessThanOrEqual(0.5);
     }
   }
+  const newTab = row.boxes.find((x) => x.name === "new tab");
+  if (newTab) expect(newTab.width, "the new terminal tab button is whole").toBeGreaterThanOrEqual(31.5);
   for (const name of ["menu", "microphone", "photo", "answered", "app menu"]) {
     const b = row.boxes.find((x) => x.name === name);
     if (!b) continue;

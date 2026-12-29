@@ -4035,6 +4035,10 @@ textarea[class] {
     gap: 0;
     padding-left: calc(var(--af-space-1) * 0.75);
   }
+  .af-session-first .af-term-new-group {
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
 }
 .af-term-docs-group {
   display: none;

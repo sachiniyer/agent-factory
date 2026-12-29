@@ -4694,6 +4694,10 @@ button[class], input[class], select[class], textarea[class] { font-size: var(--a
     gap: 0;
     padding-left: calc(var(--af-space-1) * 0.75);
   }
+  /* With both new-tab kinds offered there is still not room for all: the
+   * group, which already gives way, scrolls instead of running under the app
+   * menu. */
+  .af-session-first .af-term-new-group { overflow-x: auto; scrollbar-width: none; }
 }
 
 /* Docs shortcuts: the phone header's one-tap way to a Docs tab while the tab bar

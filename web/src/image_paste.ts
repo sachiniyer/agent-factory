@@ -26,7 +26,7 @@ export const NOT_AN_IMAGE = "Not an image: af takes PNG, JPEG, GIF or WebP";
 export const TOO_LARGE = "The image is larger than 10 MiB";
 /** Images handed over for a pane that has since closed are named, never
  *  dropped silently (#8927): a phone's picker can outlast its tab. */
-export const PANE_CLOSED = "Image not pasted · its tab is no longer open";
+export const PANE_CLOSED = "Image not pasted · its tab closed";
 
 /**
  * The path as one shell word in a form both Claude Code and Codex read as a
