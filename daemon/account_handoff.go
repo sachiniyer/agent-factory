@@ -38,8 +38,10 @@ var accountHandoffEngineInterval = 45 * time.Second
 // for machinery it never asked for.
 func startAccountHandoffEngineLoop(manager *Manager, stopCh <-chan struct{}, wg *sync.WaitGroup) {
 	wg.Add(1)
+	routineDone := manager.lifecycle.routines().begin("the account handoff engine loop")
 	go func() {
 		defer wg.Done()
+		defer routineDone()
 		accountHandoffDiscovery(manager)
 		ticker := time.NewTicker(accountHandoffEngineInterval)
 		defer ticker.Stop()

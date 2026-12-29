@@ -164,8 +164,10 @@ func startArchiveCleanupLoop(m *Manager, stopCh <-chan struct{}, wg *sync.WaitGr
 	// of waiting out its timeout.
 	ctx, cancel := stopContext(stopCh)
 	wg.Add(1)
+	routineDone := m.lifecycle.routines().begin("the archive cleanup loop")
 	go func() {
 		defer wg.Done()
+		defer routineDone()
 		defer cancel()
 		timer := time.NewTimer(archiveCleanupFirstDelay)
 		defer timer.Stop()

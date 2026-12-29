@@ -260,8 +260,10 @@ func launchDeferredOrphanSweepIfReady(manager *Manager, stopCh <-chan struct{}, 
 	manager.deferredOrphanSweepInFlight = true
 	manager.mu.Unlock()
 	wg.Add(1)
+	routineDone := manager.lifecycle.routines().begin("the deferred orphan container sweep")
 	go func() {
 		defer wg.Done()
+		defer routineDone()
 		defer func() {
 			manager.mu.Lock()
 			manager.deferredOrphanSweepInFlight = false

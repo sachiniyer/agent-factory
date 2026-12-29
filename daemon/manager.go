@@ -415,9 +415,10 @@ type Manager struct {
 	// control/poll paths: conversation capture, task on-complete teardown, and
 	// late ghost cleanup. backgroundMutationMu makes launch-vs-shutdown admission
 	// atomic, so the terminal checkpoint can close the gate and join every writer
-	// without racing a WaitGroup.Add.
+	// without racing a WaitGroup.Add. It counts, so a join that times out can
+	// say how many writers it was still waiting for (#8861).
 	backgroundMutationMu       sync.Mutex
-	backgroundMutationWG       sync.WaitGroup
+	backgroundMutationWG       countedWaitGroup
 	backgroundMutationStop     chan struct{}
 	backgroundMutationsStopped bool
 	// restoresInFlight identifies the subset of killsInFlight entries admitted

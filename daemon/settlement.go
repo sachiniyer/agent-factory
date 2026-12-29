@@ -176,6 +176,13 @@ func (m *Manager) recordSettlementWrite(repoID, key string, instance *session.In
 // a no-op in the overwhelmingly common case where no write ever failed.
 func (m *Manager) FlushOwedSettlements() {
 	m.mu.Lock()
+	m.flushOwedSettlementsHolding()
+}
+
+// flushOwedSettlementsHolding is FlushOwedSettlements for a caller that already
+// holds m.mu; it releases the lock. The final save takes m.mu itself first, so
+// it can log the wait for the lock as its own step (#8861).
+func (m *Manager) flushOwedSettlementsHolding() {
 	owed := make([]settleOwedEntry, 0, len(m.settleOwed))
 	for _, entry := range m.settleOwed {
 		owed = append(owed, entry)

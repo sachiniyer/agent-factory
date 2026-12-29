@@ -117,8 +117,58 @@ func TestShutdownCheckpointNotesEachStep(t *testing.T) {
 	var steps []string
 	alive := makeAliveInstance("alive", repoPath)
 	require.NoError(t, storage.SaveInstancesForShutdown([]*Instance{alive}, func(step string) { steps = append(steps, step) }))
-	require.Len(t, steps, 2, "steps: %q", steps)
-	require.Contains(t, steps[0], "taking the instances lock of project "+repoPath)
-	require.Contains(t, steps[1], "writing project "+repoPath)
+	require.Len(t, steps, 4, "steps: %q", steps)
+	require.Equal(t, "sealing 1 session against new archives", steps[0])
+	require.Equal(t, "projecting project "+repoPath+" (1 session)", steps[1])
+	require.Contains(t, steps[2], "taking the instances lock of project "+repoPath)
+	require.Contains(t, steps[3], "writing project "+repoPath)
 	require.NotEmpty(t, readDisk(t, state, repoPath), "anti-vacuous: the save wrote")
+}
+
+// TestShutdownCheckpointNotesTheWaitForASessionUnderLock (#8861): a stop spent
+// 3.98 s in "taking the session snapshot" and nothing said whether that was
+// waiting for locks or per-row work. A seal that must wait for a session's lock
+// held by another goroutine now notes that wait as its own step before it
+// blocks, and notes the sealing work again once it has the lock.
+func TestShutdownCheckpointNotesTheWaitForASessionUnderLock(t *testing.T) {
+	t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
+	repoPath := t.TempDir()
+	state := newMockStorage()
+	storage, err := NewStorage(state, "")
+	require.NoError(t, err)
+
+	free := makeAliveInstance("free", repoPath)
+	held := makeAliveInstance("held", repoPath)
+	held.mu.RLock() // another goroutine's hold, as a probe's would be
+
+	steps := make(chan string, 16)
+	saved := make(chan error, 1)
+	go func() {
+		saved <- storage.SaveInstancesForShutdown([]*Instance{free, held}, func(step string) { steps <- step })
+	}()
+	require.Equal(t, "sealing 2 sessions against new archives", <-steps)
+	select {
+	case step := <-steps:
+		// The seal reached the held lock and said so before blocking on it.
+		require.Equal(t, sealLockWaitStep, step)
+	case err := <-saved:
+		t.Fatalf("the save finished while a session's lock was held: %v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("the seal blocked on a held session lock without noting the wait")
+	}
+	select {
+	case err := <-saved:
+		t.Fatalf("the save finished while a session's lock was held: %v", err)
+	default:
+	}
+
+	held.mu.RUnlock()
+	require.NoError(t, <-saved)
+	close(steps)
+	var rest []string
+	for step := range steps {
+		rest = append(rest, step)
+	}
+	require.NotEmpty(t, rest)
+	require.Equal(t, "sealing 2 sessions against new archives", rest[0], "the sealing work resumes as its own step once the lock is taken")
 }

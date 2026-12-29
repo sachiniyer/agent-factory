@@ -576,8 +576,10 @@ func launchPruneIntentResume(m *Manager, stopCh <-chan struct{}, wg interface {
 		return
 	}
 	wg.Add(1)
+	routineDone := m.lifecycle.routines().begin("the prune intent resume")
 	go func() {
 		defer wg.Done()
+		defer routineDone()
 		// ONE budget for the whole pass, shared by every bounded operation inside it
 		// (each uses min(its own bound, what remains)); once it is spent an operation
 		// does not start, so the pass stops cleanly with the intents left in place.

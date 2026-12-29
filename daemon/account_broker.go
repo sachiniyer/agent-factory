@@ -42,8 +42,10 @@ func startAccountBrokerLoop(m *Manager, stopCh <-chan struct{}, wg *sync.WaitGro
 	}
 	broker := credbroker.Shared(home)
 	wg.Add(1)
+	routineDone := m.lifecycle.routines().begin("the account broker loop")
 	go func() {
 		defer wg.Done()
+		defer routineDone()
 		ticker := time.NewTicker(accountBrokerInterval)
 		defer ticker.Stop()
 		for {

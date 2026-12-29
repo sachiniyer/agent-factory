@@ -790,8 +790,10 @@ func runDaemon(cfg *config.Config, upgradeTransactionID string) (retErr error) {
 		log.WarningLog.Printf("cannot resolve agent-factory home for the abandoned-daemon self-check: %v", homeErr)
 	} else {
 		wg.Add(1)
+		routineDone := manager.lifecycle.routines().begin("the daemon home watcher")
 		go func() {
 			defer wg.Done()
+			defer routineDone()
 			watchDaemonHome(homeDir, stopCh, homeGoneCh)
 		}()
 	}
@@ -813,7 +815,7 @@ func runDaemon(cfg *config.Config, upgradeTransactionID string) (retErr error) {
 	// Finish a prune the previous daemon began (#5189): bounded, logged, off readiness.
 	launchPruneIntentResume(manager, stopCh, wg)
 	// The containers of the throwaway siblings the startup sweep tore down.
-	launchThrowawayContainerReaps(throwawayContainerReaps, stopCh, wg)
+	launchThrowawayContainerReaps(throwawayContainerReaps, stopCh, wg, manager.lifecycle.routines())
 
 	// Start the daemon-owned release check only now, past the readiness barrier:
 	// a box that never opens the TUI never reaches the launch-path updater, so

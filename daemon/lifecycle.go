@@ -119,6 +119,10 @@ type daemonLifecycle struct {
 	// stop that cannot join them can name the ones it abandoned (#7393). It
 	// has its own mutex; mu does not guard it.
 	handlers inflightCalls
+	// joined records every background routine drainDaemon joins, so a join
+	// that times out can name what it was still waiting for (#8861). Same
+	// registry type as handlers, with its own mutex.
+	joined inflightCalls
 
 	// stop is the daemon's stop clock, installed by runDaemon (#7416). The
 	// Shutdown RPC stamps it on acceptance; nil on a manager no daemon runs.
@@ -132,6 +136,15 @@ func (l *daemonLifecycle) inFlight() *inflightCalls {
 		return nil
 	}
 	return &l.handlers
+}
+
+// routines returns the registry of the routines drainDaemon joins; nil-safe
+// like inFlight (#8861).
+func (l *daemonLifecycle) routines() *inflightCalls {
+	if l == nil {
+		return nil
+	}
+	return &l.joined
 }
 
 // useStopClock installs the clock this daemon's stop deadline is measured from.

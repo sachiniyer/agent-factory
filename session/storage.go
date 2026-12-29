@@ -126,6 +126,7 @@ func (s *Storage) saveInstances(instances []*Instance, note func(string), withLo
 	}
 
 	for rid, repoInstances := range grouped {
+		note(fmt.Sprintf("projecting project %s (%s)", repoInstances[0].Path, countSessions(len(repoInstances))))
 		initial := snapshotInstancesForCheckpoint(repoInstances)
 		if !initial.shouldWrite() {
 			continue
@@ -294,20 +295,50 @@ func (s *Storage) saveInstances(instances []*Instance, note func(string), withLo
 //
 // note, when set, is told each step as it starts (#6976): the daemon names the
 // step in the line it logs if the save is abandoned at its deadline.
+//
+// Waiting for a session's lock is its own step, apart from the sealing work, so
+// a slow stop says which of the two took its time (#8861).
 func (s *Storage) SaveInstancesForShutdown(instances []*Instance, note func(string)) error {
+	if note == nil {
+		note = func(string) {}
+	}
+	sealing := fmt.Sprintf("sealing %s against new archives", countSessions(len(instances)))
+	note(sealing)
 	settled := make([]<-chan struct{}, 0, len(instances))
 	for _, inst := range instances {
-		if archiveSettled := inst.sealArchiveCheckpoint(); archiveSettled != nil {
+		waited := false
+		// One name for every wait, so the daemon adds them up: many short
+		// waits are reported as the one total they cost.
+		archiveSettled := inst.sealArchiveCheckpoint(func() {
+			waited = true
+			note(sealLockWaitStep)
+		})
+		if waited {
+			note(sealing)
+		}
+		if archiveSettled != nil {
 			settled = append(settled, archiveSettled)
 		}
 	}
-	if len(settled) > 0 && note != nil {
+	if len(settled) > 0 {
 		note(fmt.Sprintf("waiting for %d archives in flight to settle", len(settled)))
 	}
 	for _, archiveSettled := range settled {
 		<-archiveSettled
 	}
 	return s.saveInstances(instances, note, config.WithFileLock)
+}
+
+// sealLockWaitStep is the step the shutdown save notes each time a seal has to
+// wait for a session's lock that another goroutine holds (#8861).
+const sealLockWaitStep = "waiting for session locks while sealing"
+
+// countSessions reads "1 session" or "n sessions", for the save's step names.
+func countSessions(n int) string {
+	if n == 1 {
+		return "1 session"
+	}
+	return fmt.Sprintf("%d sessions", n)
 }
 
 // InstanceDeleteLockTimeout bounds how long DeleteInstanceByStableID waits for

@@ -3,8 +3,17 @@ package session
 // sealArchiveCheckpoint prevents any later BeginArchive and returns the current
 // archive generation's settlement fence, if one is already in flight. The seal
 // and BeginArchive both use i.mu, so there is no admission gap between them.
-func (i *Instance) sealArchiveCheckpoint() <-chan struct{} {
-	i.mu.Lock()
+//
+// waiting, when set, is called before the seal blocks on a lock another
+// goroutine holds, so the final save can log that wait as its own step rather
+// than as per-row work (#8861).
+func (i *Instance) sealArchiveCheckpoint(waiting func()) <-chan struct{} {
+	if !i.mu.TryLock() {
+		if waiting != nil {
+			waiting()
+		}
+		i.mu.Lock()
+	}
 	defer i.mu.Unlock()
 	i.archiveCheckpointSealed = true
 	return i.archiveSettled

@@ -55,8 +55,10 @@ func startAccountReconcileLoop(m *Manager, stopCh <-chan struct{}, wg *sync.Wait
 		}
 	}
 	wg.Add(1)
+	routineDone := m.lifecycle.routines().begin("the account reconcile loop")
 	go func() {
 		defer wg.Done()
+		defer routineDone()
 		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
 		for {
