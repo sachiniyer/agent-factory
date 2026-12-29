@@ -182,9 +182,15 @@ path is never submitted, and text you already typed stays.
 - **Desktop:** press Ctrl+V (Cmd+V on a Mac) with an image on the clipboard, or
   drop image files on the terminal. A clipboard that holds text and an image
   pastes the text, exactly as before.
-- **Phone:** the **Paste** key pastes an image from the clipboard where the
-  browser lets a page read one. Otherwise, and on browsers that cannot read
-  the clipboard, its sheet has **Choose photo**.
+- **Phone:** the **Add photo** button, beside the microphone in the top row
+  whenever a terminal is on screen, opens the system picker in one tap — on an
+  iPhone that offers Photo Library, Take Photo and Choose File — and pastes
+  each chosen image into the tab that was open when you tapped it. You can pick
+  several at once; cancelling does nothing. The **Paste** key also pastes an
+  image from the clipboard where the browser lets a page read one, and its
+  sheet (shown when there is nothing to paste) has **Choose photo**, the same
+  picker. If the tab is closed by the time the picker answers, or the upload
+  fails, af says so rather than dropping the image.
 - **Several images:** each image is uploaded in turn, and its path is pasted
   as a paste of its own, in order — also across quick pastes into one tab. A path that needs quoting (a folder with a
   space or an apostrophe) is quoted as one shell word; a plain path stays bare.
