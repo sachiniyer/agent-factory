@@ -1599,6 +1599,9 @@ body[data-project-color] [data-af-theme="dark"] {
   cursor: pointer;
 }
 
+/* The bell inside the × button shows only on the narrowest phones (#8930). */
+.af-term-attention-dismiss > .af-term-attention-narrow { display: none; }
+
 .af-term-attention-dismiss:hover,
 .af-term-attention-dismiss:focus-visible {
   color: var(--af-ink);
@@ -4682,10 +4685,12 @@ button[class], input[class], select[class], textarea[class] { font-size: var(--a
  * menu, attention, microphone, Add photo (#8927), answered history, a new tab
  * and the app menu — with the usual spacing. Rather than drop one, the spacing
  * gives way (1px gaps, a 4px edge, never less than the safe area) and the
- * attention chip shrinks to its one control, the × in the attention colour.
- * The chip keeps its accessible name and live status; one that cannot be
- * dismissed (an open question) shows its bell instead. Every 44px target stays
- * 44px. */
+ * attention chip shrinks to its one control, which shows its bell, not an ×
+ * (#8930): it reads as "needs attention", and its first tap shows the reason
+ * (attentionChip) instead of dismissing. The chip keeps its accessible name
+ * and live status; one that cannot be dismissed (an open question) shows its
+ * plain bell. Every 44px target stays 44px. Reconnecting… is a block here, so
+ * it starts at its first word and its ellipsis cuts only the end. */
 @media (max-width: 359px) {
   .af-session-first .af-appbar {
     gap: calc(var(--af-space-1) / 4);
@@ -4696,6 +4701,9 @@ button[class], input[class], select[class], textarea[class] { font-size: var(--a
   .af-session-first .af-term-attention:has(> .af-term-attention-dismiss:not([hidden])) > .af-term-attention-bell { display: none; }
   .af-session-first .af-term-attention:has(> .af-term-attention-dismiss[hidden]) { padding-inline: var(--af-space-2); }
   .af-session-first .af-term-attention-dismiss { border-left: 0; border-radius: var(--af-radius-control); }
+  .af-session-first .af-term-attention-dismiss > .af-term-attention-x { display: none; }
+  .af-session-first .af-term-attention-dismiss > .af-term-attention-narrow { display: inline-block; }
+  .af-session-first .af-term-conn { display: block; text-align: center; }
 }
 
 /* Docs shortcuts: the phone header's one-tap way to a Docs tab while the tab bar

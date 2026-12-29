@@ -38,7 +38,13 @@ const doc = Object.assign(new EventTarget(), {
   createElement: (tag: string) => new Element(tag),
   createElementNS: (_ns: string, tag: string) => new Element(tag),
 });
-Object.assign(globalThis, { document: doc });
+const classOf = (el: Element) => el.getAttribute("class") ?? el.className;
+// What CSS would compute for an element; the narrow attention bell (#8930) is the one that varies.
+let narrowBellShown = false;
+Object.assign(globalThis, {
+  document: doc,
+  getComputedStyle: (el: Element) => ({ display: classOf(el).includes("af-term-attention-narrow") && !narrowBellShown ? "none" : "inline-block" }),
+});
 function media(width: number) {
   return Object.assign(new EventTarget(), { matches: width <= 768 }) as unknown as MediaQueryList;
 }
@@ -222,6 +228,7 @@ test("attention chip shows only while the agent asks, and only its × dismisses 
   assert.equal(el.hidden, true, "no request, no chip");
   chip.patch(true, "Pick A or B");
   assert.equal(el.hidden, false);
+  assert.equal((chip.dismiss as unknown as Element).getAttribute("aria-label"), "Dismiss attention request", "360px and wider: one press dismisses, and says so");
   assert.equal(el.title, "Needs attention: Pick A or B");
   el.click();
   assert.equal(dismissed, 0, "a click on the chip body is not a dismissal");
@@ -229,6 +236,71 @@ test("attention chip shows only while the agent asks, and only its × dismisses 
   assert.equal(dismissed, 1);
   chip.patch(false, "");
   assert.equal(el.hidden, true);
+});
+
+test("below 360px the attention chip's first tap shows the reason, and only a second tap dismisses (#8930)", (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const notices: string[] = [];
+  Object.assign(doc, { body: { appendChild: (n: Element) => { notices.push(n.textContent); } } });
+  narrowBellShown = true;
+  try {
+    let dismissed = 0;
+    const chip = components.attentionChip(() => { dismissed++; });
+    const dismiss = chip.dismiss as unknown as Element;
+    const bells = dismiss.children.filter((c) => classOf(c).includes("af-term-attention-narrow"));
+    assert.equal(bells.length, 1, "the button carries the bell the narrow chip shows in place of the ×");
+    assert.ok(classOf(bells[0]).includes("af-term-attention-bell"), "the same blinking bell, with its reduced-motion fallback");
+    chip.patch(true, "Pick A or B");
+    assert.equal(dismiss.getAttribute("aria-label"), components.ATTENTION_SHOW, "its name says the press shows the request");
+    dismiss.click();
+    assert.equal(dismissed, 0, "one tap does not throw the request away");
+    assert.equal(dismiss.getAttribute("aria-label"), "Dismiss attention request", "armed, its name says the next press dismisses");
+    assert.deepEqual(notices, [`Needs attention: Pick A or B · ${components.ATTENTION_PRESS_AGAIN}`], "it shows the reason first");
+    dismiss.click();
+    assert.equal(dismissed, 1, "the second tap dismisses");
+
+    // The second tap must follow while the reason is still on screen.
+    chip.patch(true, "Again");
+    dismiss.click();
+    t.mock.timers.tick(2500);
+    dismiss.click();
+    assert.equal(dismissed, 1, "after the notice is gone, a tap shows the reason again");
+    assert.equal(notices.length, 3);
+    // A new reason re-arms: it has not been shown yet.
+    chip.patch(true, "Something else");
+    dismiss.click();
+    assert.equal(dismissed, 1, "a reason that changed after the first tap is shown before dismissing");
+    assert.equal(notices.at(-1), `Needs attention: Something else · ${components.ATTENTION_PRESS_AGAIN}`);
+    dismiss.click();
+    assert.equal(dismissed, 2);
+    assert.equal(dismiss.getAttribute("aria-label"), components.ATTENTION_SHOW, "disarmed by the dismissal");
+
+    // A request without a reason keeps the same title, so only hiding disarms it.
+    chip.patch(true, "");
+    dismiss.click();
+    chip.patch(false, "");
+    chip.patch(true, "");
+    dismiss.click();
+    assert.equal(dismissed, 2, "a chip that hid and came back shows its request again first");
+    assert.equal(notices.at(-1), `Needs attention · ${components.ATTENTION_PRESS_AGAIN}`);
+  } finally {
+    narrowBellShown = false;
+    Object.assign(doc, { body: undefined });
+  }
+});
+
+test("the row's New VS Code button and its phone menu entry show and hide together (#8930)", () => {
+  const chrome = components.terminalChrome({ title: "s", copyLink() {}, handoff() {}, proposal() {}, retry() {}, markDelivered() {}, clearAttention() {}, newTab() {} });
+  const row = chrome.newVSCode as unknown as Element;
+  const entry = chrome.newVSCodeEntry as unknown as Element;
+  for (const kinds of [["shell", "vscode"], ["shell"], [], ["vscode"]]) {
+    chrome.offerNewTabs(kinds);
+    const offered = kinds.includes("vscode");
+    assert.equal(row.hidden, !offered, `row button for ${JSON.stringify(kinds)}`);
+    assert.equal(entry.hidden, !offered, `menu entry for ${JSON.stringify(kinds)}`);
+    assert.equal((chrome.newTerminal as unknown as Element).hidden, !kinds.includes("shell"));
+  }
+  chrome.dispose();
 });
 
 test("the session header carries the attention chip, hidden until a request exists", () => {

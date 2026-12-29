@@ -148,7 +148,8 @@ photo**, the **Terminal** icon button, and **…**. The menu contains project
 choices, Sessions · Tasks · Config, session actions (with **New VS Code tab**
 where the session offers it) and tabs. Escape closes it and returns focus.
 Below 360 px the row tightens its spacing and the attention chip shows only
-its × (its bell when it cannot be dismissed), so every control still fits.
+its bell, so every control still fits. The first tap on that bell shows the
+agent's reason; a second tap while it shows dismisses the request.
 **Toggle sessions** opens the rail drawer; selecting a session or tapping its
 backdrop closes it. Opening the drawer leaves the terminal in place at the same
 size. On a phone the drawer's heading is the project's name: tap
