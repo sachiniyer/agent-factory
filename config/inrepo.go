@@ -231,7 +231,7 @@ func closestTableLeafSuggestion(target string, allowed map[string]bool) string {
 	best := ""
 	bestDist := -1
 	for _, key := range slices.Sorted(maps.Keys(allowed)) {
-		d := editDistance(target, key)
+		d := EditDistance(target, key)
 		if best == "" || d < bestDist {
 			best = key
 			bestDist = d
@@ -247,11 +247,12 @@ func closestTableLeafSuggestion(target string, allowed map[string]bool) string {
 	return best
 }
 
-// editDistance is the Levenshtein distance between a and b — the minimum
+// EditDistance is the Levenshtein distance between a and b — the minimum
 // number of single-character insertions, deletions, or substitutions that
-// turn one into the other. Used only to score how close a typo'd leaf is to
-// each allowed leaf in closestTableLeafSuggestion.
-func editDistance(a, b string) int {
+// turn one into the other. Scores how close a typo'd leaf is to
+// each allowed leaf in closestTableLeafSuggestion, and a mistyped session
+// title against each project title in the daemon's refusals (#8935).
+func EditDistance(a, b string) int {
 	la, lb := len(a), len(b)
 	if la == 0 {
 		return lb

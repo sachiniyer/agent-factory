@@ -16,7 +16,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"slices"
 	"strings"
 
 	"github.com/sachiniyer/agent-factory/config"
@@ -253,7 +252,7 @@ func (m *Manager) createParentMiss(req CreateSessionRequest, repo *config.RepoCo
 	}
 	return &mailError{http.StatusNotFound, fmt.Sprintf(
 		"%s %q — no session answers to it here. Sessions in this project: %s. Run `af sessions list` to see the fleet.",
-		CreateParentMissLead, req.Parent, strings.Join(m.sessionTitlesForRepo(repo.ID), ", "))}
+		CreateParentMissLead, req.Parent, sessionNameHint(req.Parent, m.projectSessionNames(repo.ID, true)))}
 }
 
 // foreignTitlePath is the project path of a session titled title that lives
@@ -390,27 +389,7 @@ func (m *Manager) validateCreateReportTo(addr, repoID string) error {
 	if !found {
 		return &mailError{http.StatusNotFound, fmt.Sprintf(
 			"%s %q — no session in this project answers to it. Sessions in this project: %s. Run `af sessions list` to see the fleet.",
-			CreateReportToLead, addr, strings.Join(m.sessionTitlesForRepo(repoID), ", "))}
+			CreateReportToLead, addr, sessionNameHint(addr, m.projectSessionNames(repoID, true)))}
 	}
 	return nil
-}
-
-// sessionTitlesForRepo lists the titles a refusal may name: the
-// materialized rows plus the pending creates, sorted for a stable message.
-func (m *Manager) sessionTitlesForRepo(repoID string) []string {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	titles := make([]string, 0, len(m.instances))
-	for key, inst := range m.instances {
-		if rid, _ := splitDaemonInstanceKey(key); rid == repoID && inst != nil {
-			titles = append(titles, inst.Title)
-		}
-	}
-	for key, pending := range m.pendingCreates {
-		if rid, _ := splitDaemonInstanceKey(key); rid == repoID {
-			titles = append(titles, pending.Title)
-		}
-	}
-	slices.Sort(titles)
-	return titles
 }

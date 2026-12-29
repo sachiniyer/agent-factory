@@ -248,7 +248,7 @@ func (m *Manager) resolveReparentTarget(req ReparentSessionRequest, repoID, move
 		}
 	}
 	if parentID == "" {
-		return "", reparentRefusal(http.StatusNotFound, reparentMissMessage(name, m.sessionTitlesForRepo(repoID)))
+		return "", reparentRefusal(http.StatusNotFound, reparentMissMessage(name, m.projectSessionNames(repoID, true)))
 	}
 	if parentID == movedID {
 		return "", reparentRefusal(http.StatusConflict, fmt.Sprintf(
@@ -332,8 +332,8 @@ func boundedEcho(s string) string {
 }
 
 // reparentMissMessage is the miss refusal: the name the caller sent,
-// bounded, and the titles of this project's sessions.
-func reparentMissMessage(name string, titles []string) string {
+// bounded, and a bounded list of this project's sessions (sessionNameHint).
+func reparentMissMessage(name string, names []sessionName) string {
 	return fmt.Sprintf("%s: %q — no session answers to it here. Sessions in this project: %s. Run `af sessions list` to see the fleet.",
-		ReparentMissLead, boundedEcho(name), strings.Join(titles, ", "))
+		ReparentMissLead, boundedEcho(name), sessionNameHint(name, names))
 }
