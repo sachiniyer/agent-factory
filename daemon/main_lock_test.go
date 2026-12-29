@@ -114,6 +114,8 @@ func TestFinalSaveNotesItsWaitForTheMainLock(t *testing.T) {
 
 	got := warn.String()
 	require.Contains(t, got, "abandoning it while waiting for the main lock (m.mu; when the wait began, m.mu held for ")
-	require.Contains(t, got, "by daemon.holdMainLockUntil (main_lock_test.go:", "the step names the holder seen when the wait began")
+	require.Regexp(t, `abandoning it while waiting for the main lock \(m\.mu; when the wait began, m\.mu held for \S+ by daemon\.holdMainLockUntil \(main_lock_test\.go:\d+\)(?: ← \S+ \([^()]*\))*\) \(`, got,
+		"the step names the holder seen when the wait began, and closes its parenthesis before the timing")
+	require.NotContains(t, got, "abandoning it while retrying owed settlement writes", "the settlement retry's lock wait must not be reported as its work")
 	require.NotContains(t, got, "abandoning it while taking the session snapshot", "the lock wait must not be reported as the snapshot's work")
 }

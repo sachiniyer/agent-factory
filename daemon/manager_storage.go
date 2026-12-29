@@ -33,20 +33,25 @@ func (m *Manager) InstancesSnapshot() []*session.Instance {
 // and before it (#6976, #8861).
 func (m *Manager) SaveInstancesForShutdown() error {
 	m.savePhase.Store(nil)
-	m.noteSavePhase("retrying owed settlement writes")
-	m.FlushOwedSettlements()
-	// Waiting for m.mu is its own step, apart from the snapshot's work, and
-	// names who held the lock when the wait began (#8861).
-	waitStep := "waiting for the main lock (m.mu)"
-	if h := m.mu.holderNow(); h != "" {
-		waitStep += "; when the wait began, " + h
-	}
-	m.noteSavePhase(waitStep)
-	m.mu.Lock()
-	m.noteSavePhase("taking the session snapshot")
+	m.lockMainForSave("retrying owed settlement writes")
+	m.flushOwedSettlementsHolding()
+	m.lockMainForSave("taking the session snapshot")
 	instances := daemonInstances(m.instances)
 	m.mu.Unlock()
 	return m.storage.SaveInstancesForShutdown(instances, m.noteSavePhase)
+}
+
+// lockMainForSave takes m.mu for the final save's next step. Waiting for the
+// lock is noted as its own step first, naming who held it when the wait began,
+// so a held lock is never reported as the step's work (#8861).
+func (m *Manager) lockMainForSave(step string) {
+	wait := "waiting for the main lock (m.mu)"
+	if h := m.mu.holderNow(); h != "" {
+		wait = "waiting for the main lock (m.mu; when the wait began, " + h + ")"
+	}
+	m.noteSavePhase(wait)
+	m.mu.Lock()
+	m.noteSavePhase(step)
 }
 
 // savePhaseMark is the final save's current step: its name, when it began,
