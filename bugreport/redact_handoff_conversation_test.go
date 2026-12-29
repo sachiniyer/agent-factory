@@ -3,6 +3,7 @@ package bugreport
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"reflect"
 	"slices"
 	"strings"
@@ -255,7 +256,7 @@ func TestRedactInstanceDataClearsEveryNestedConversationID(t *testing.T) {
 		"InstanceData.PendingTabs[0].Handoffs[0].From",
 	} {
 		if _, ok := seeded[required]; !ok {
-			t.Fatalf("the walk did not reach %s; it found %v", required, sortedKeys(seeded))
+			t.Fatalf("the walk did not reach %s; it found %v", required, slices.Sorted(maps.Keys(seeded)))
 		}
 	}
 
@@ -273,13 +274,4 @@ func TestRedactInstanceDataClearsEveryNestedConversationID(t *testing.T) {
 	if visited == 0 {
 		t.Fatal("no conversation survived the redaction pass to be checked; the assertions above proved nothing")
 	}
-}
-
-func sortedKeys(m map[string]string) []string {
-	out := make([]string, 0, len(m))
-	for k := range m {
-		out = append(out, k)
-	}
-	slices.Sort(out)
-	return out
 }

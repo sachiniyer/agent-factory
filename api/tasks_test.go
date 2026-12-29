@@ -1366,3 +1366,78 @@ func TestTasksAdd_WatchTaskWithCapPersists(t *testing.T) {
 	assert.Equal(t, 3, tasks[0].MaxConcurrentRuns)
 	assert.Equal(t, 1, calls.writes)
 }
+
+// addCronOutputs runs `af tasks add --cron expr` and returns its stdout JSON
+// and its stderr.
+func addCronOutputs(t *testing.T, expr string) (map[string]any, string) {
+	t.Helper()
+	resetAddFlags(t)
+	taskAddNameFlag, taskAddPromptFlag, taskAddCronFlag = "n", "p", expr
+	var stdout string
+	stderr := captureStderr(t, func() {
+		stdout = captureStdout(t, func() { require.NoError(t, tasksAddCmd.RunE(tasksAddCmd, nil)) })
+	})
+	var out map[string]any
+	require.NoError(t, json.Unmarshal([]byte(stdout), &out), "stdout must stay parseable JSON: %q", stdout)
+	return out, stderr
+}
+
+// TestTasksAdd_WarnsOnCronThatMatchesNoDate pins #8874: February 30th is saved,
+// with the same JSON on stdout, plus one warning line on stderr naming the fix.
+func TestTasksAdd_WarnsOnCronThatMatchesNoDate(t *testing.T) {
+	useTempConfig(t)
+	stubDaemon(t)
+	setupAddRepo(t)
+
+	healthy, healthyErr := addCronOutputs(t, "0 9 * * *")
+	assert.Empty(t, healthyErr)
+	leap, leapErr := addCronOutputs(t, "0 0 29 2 *")
+	assert.Empty(t, leapErr, "a leap day is a real date and must not warn")
+	assert.Equal(t, healthy["project_path"], leap["project_path"])
+
+	dead, stderr := addCronOutputs(t, "0 0 30 2 *")
+	assert.Equal(t, healthy["project_path"], dead["project_path"], "stdout must be the same JSON as for a healthy add")
+	assert.Len(t, dead, len(healthy))
+	id, _ := dead["id"].(string)
+	require.NotEmpty(t, id)
+	assert.Equal(t, "warning: "+noOccurrenceVerdict+"; check its day and month, and change it with `af tasks update "+id+" --cron`\n", stderr)
+
+	tasks, err := task.LoadTasks()
+	require.NoError(t, err)
+	assert.Len(t, tasks, 3, "the dead task must still be saved")
+}
+
+// TestTasksUpdate_WarnsOnlyWhenSettingDeadCron pins the update half of #8874:
+// setting a date that does not exist warns (even with --enabled false), and an
+// edit that leaves an already-dead expression alone does not.
+func TestTasksUpdate_WarnsOnlyWhenSettingDeadCron(t *testing.T) {
+	useTempConfig(t)
+	stubDaemon(t)
+	seedTask(t, task.Task{ID: "t3", Prompt: "p", CronExpr: "0 9 * * *", Enabled: true})
+
+	run := func(set func()) (string, string) {
+		resetUpdateFlags(t)
+		set()
+		var stdout string
+		stderr := captureStderr(t, func() {
+			stdout = captureStdout(t, func() { require.NoError(t, tasksUpdateCmd.RunE(tasksUpdateCmd, []string{"t3"})) })
+		})
+		var out task.Task
+		require.NoError(t, json.Unmarshal([]byte(stdout), &out), "stdout must stay parseable JSON: %q", stdout)
+		return out.CronExpr, stderr
+	}
+
+	expr, stderr := run(func() { taskUpdateCronFlag = "0 0 29 2 *" })
+	assert.Equal(t, "0 0 29 2 *", expr)
+	assert.Empty(t, stderr)
+
+	expr, stderr = run(func() { taskUpdateCronFlag = "0 0 30 2 *" })
+	assert.Equal(t, "0 0 30 2 *", expr)
+	assert.Equal(t, "warning: "+noOccurrenceVerdict+"; check its day and month, and change it with `af tasks update t3 --cron`\n", stderr)
+
+	_, stderr = run(func() { taskUpdateNameFlag = "renamed" })
+	assert.Empty(t, stderr, "an edit without --cron must not repeat the verdict")
+
+	_, stderr = run(func() { taskUpdateCronFlag, taskUpdateEnabledFlag = "0 0 31 4 *", "false" })
+	assert.Contains(t, stderr, noOccurrenceVerdict, "a disabled task still warns: the date does not exist")
+}

@@ -36,6 +36,27 @@ func (m *Manager) currentInstanceReplaced(key string, target *session.Instance, 
 	return current != nil && current != target && current.ID != "" && current.ID != targetID
 }
 
+// movedWhileWaiting reports whether a backend move replaced target while the
+// caller waited for its op lock (#8911): the same session, by stable id, under
+// a new pointer (hookMoveSteps.swap). The instance the caller holds is the one
+// that left, so a kill or a forget must not tear it down or record it.
+// moves.isRunning already turns away a kill that arrives during a move; this
+// is the move that started and ended while the kill waited for the lock.
+func (m *Manager) movedWhileWaiting(key string, target *session.Instance) bool {
+	if target == nil || target.ID == "" {
+		return false
+	}
+	m.mu.Lock()
+	current := m.instances[key]
+	m.mu.Unlock()
+	return current != nil && current != target && current.ID == target.ID
+}
+
+// errMovedWhileKillWaited is the refusal both kill verbs give for it.
+func errMovedWhileKillWaited(title string) error {
+	return fmt.Errorf("session %q moved while the kill waited; kill it again", title)
+}
+
 // stableIDCompatible reports whether a record's stable ID contradicts an
 // expected ID: an empty ID on either side is unknown and contradicts nothing,
 // so an empty expectedID is a wildcard and an empty recordID is a legacy

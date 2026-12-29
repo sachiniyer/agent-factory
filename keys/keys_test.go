@@ -40,6 +40,8 @@ func TestDefaultMapsMatchApprovedKeymap(t *testing.T) {
 		// !: the TUI's attention-dismiss verb (#8449 TP-1) — the glyph itself is
 		// the mark the row paints while the request stands.
 		"!":         KeyDismissAttention,
+		"z":         KeyFold,
+		"M":         KeyMoveUnder,
 		"q":         KeyQuit,
 		"E":         KeyErrorDetails,
 		"tab":       KeyTab,

@@ -223,7 +223,7 @@ func (m *Manager) resolveCreateParent(req CreateSessionRequest, repo *config.Rep
 	// Unreachable with a fresh-minted id today — nothing can already descend
 	// from it — but the check is the documented semantics (api.md: refuse a
 	// cycle) and stays correct if creates ever reuse an id.
-	if chain := m.parentChainToID(repo.ID, id, newID); chain != nil {
+	if chain, _ := m.parentChainToID(repo.ID, id, newID); chain != nil {
 		return "", "", &mailError{http.StatusConflict, fmt.Sprintf(
 			"%s: %s — a parent must not be the session itself or one of its descendants",
 			CreateParentCycleLead, strings.Join(chain, " → "))}
@@ -236,40 +236,15 @@ func (m *Manager) resolveCreateParent(req CreateSessionRequest, repo *config.Rep
 // lives there (the actionable half of api.md's contract), and the plain miss
 // lists this project's sessions like an unknown mail recipient does.
 func (m *Manager) createParentMiss(req CreateSessionRequest, repo *config.RepoContext) error {
-	foreignPath := ""
 	// A sandbox credential gets the uniform out-of-scope refusal the rest of
 	// the sandbox boundary gives (authorizeSandboxSession): distinguishing
 	// "the title lives in another project" from "it lives nowhere" — 409
 	// versus 404 — would let it probe session titles outside its project,
 	// since ScrubbedSandboxResponses sanitizes the message but keeps the
 	// status. For its creates the miss is all a foreign title can be.
+	foreignPath := ""
 	if req.CreatedBySandbox == "" {
-		m.mu.Lock()
-		for key, inst := range m.instances {
-			if inst == nil || inst.Title != req.Parent {
-				continue
-			}
-			rid, _ := splitDaemonInstanceKey(key)
-			if rid != repo.ID {
-				foreignPath = inst.Path
-				break
-			}
-		}
-		m.mu.Unlock()
-		if foreignPath == "" {
-			// The materialized map covers live and restored rows; the disk
-			// scan covers what refresh skipped (a record it could not
-			// restore). Skipped or failed reads only ever hide a match,
-			// never invent one.
-			if found, _, err := collectTitleRepoPaths(req.Parent); err == nil {
-				for rid, path := range found {
-					if rid != repo.ID {
-						foreignPath = path
-						break
-					}
-				}
-			}
-		}
+		foreignPath = m.foreignTitlePath(req.Parent, repo.ID)
 	}
 	if foreignPath != "" {
 		return &mailError{http.StatusConflict, fmt.Sprintf(
@@ -281,24 +256,58 @@ func (m *Manager) createParentMiss(req CreateSessionRequest, repo *config.RepoCo
 		CreateParentMissLead, req.Parent, strings.Join(m.sessionTitlesForRepo(repo.ID), ", "))}
 }
 
+// foreignTitlePath is the project path of a session titled title that lives
+// in a project other than repoID, "" when there is none: the materialized
+// map covers live and restored rows, the disk scan what refresh skipped (a
+// record it could not restore). Skipped or failed reads only ever hide a
+// match, never invent one.
+func (m *Manager) foreignTitlePath(title, repoID string) string {
+	m.mu.Lock()
+	for key, inst := range m.instances {
+		if inst == nil || inst.Title != title {
+			continue
+		}
+		if rid, _ := splitDaemonInstanceKey(key); rid != repoID {
+			m.mu.Unlock()
+			return inst.Path
+		}
+	}
+	m.mu.Unlock()
+	if found, _, err := collectTitleRepoPaths(title); err == nil {
+		for rid, path := range found {
+			if rid != repoID {
+				return path
+			}
+		}
+	}
+	return ""
+}
+
 // parentChainToID walks startID's ancestor chain inside repoID and returns
-// the title path when the chain contains targetID, nil otherwise — the
-// evidence a cycle refusal prints. Bounded by createParentWalkLimit so a
-// corrupted row set that already loops cannot hang the create.
-func (m *Manager) parentChainToID(repoID, startID, targetID string) []string {
-	var chain []string
-	for id := startID; id != "" && len(chain) < createParentWalkLimit; {
+// the title path when the chain contains targetID — the evidence a cycle
+// refusal prints. exhausted reports a walk that stopped at
+// createParentWalkLimit or on a link it already visited without reaching
+// either targetID or the top: such a walk proves nothing, so a caller that
+// must rule a cycle out refuses on it (a reparent), while one whose target
+// cannot be in the chain may ignore it (a create's fresh id).
+func (m *Manager) parentChainToID(repoID, startID, targetID string) (chain []string, exhausted bool) {
+	seen := map[string]bool{}
+	for id := startID; id != ""; {
+		if len(chain) >= createParentWalkLimit || seen[id] {
+			return nil, true
+		}
+		seen[id] = true
 		title, parentID, ok := m.sessionRowByID(repoID, id)
 		if !ok {
-			return nil
+			return nil, false
 		}
 		chain = append(chain, title)
 		if parentID == targetID {
-			return chain
+			return chain, false
 		}
 		id = parentID
 	}
-	return nil
+	return nil, false
 }
 
 // sessionRowByTitle resolves a title inside one project to (stable id,

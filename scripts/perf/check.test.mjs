@@ -68,3 +68,35 @@ test("the move dialog chunk is measured apart from the Docs lazy bundle and the 
   assert.equal(sum.movemodal_raw_bytes, 4);
   assert.ok(sum.movemodal_gzip_bytes > 0);
 });
+
+test("the mail list chunk is measured apart from the Docs lazy bundle and the shell (#8235)", () => {
+  const sum = bundleBytes([["af-web.js", Buffer.from("a")], ["lazy/docs-editor.js", Buffer.from("aa")], ["lazy/mail-list.js", Buffer.from("bbbb")]]);
+  assert.equal(sum.raw_bytes, 1);
+  assert.equal(sum.lazy_raw_bytes, 2);
+  assert.equal(sum.maillist_raw_bytes, 4);
+  assert.ok(sum.maillist_gzip_bytes > 0);
+});
+
+test("the Configuration view chunk is measured apart from the Docs lazy bundle and the shell (#8901)", () => {
+  const sum = bundleBytes([["af-web.js", Buffer.from("a")], ["lazy/docs-editor.js", Buffer.from("aa")], ["lazy/config-view.js", Buffer.from("bbbb")]]);
+  assert.equal(sum.raw_bytes, 1);
+  assert.equal(sum.lazy_raw_bytes, 2);
+  assert.equal(sum.configview_raw_bytes, 4);
+  assert.ok(sum.configview_gzip_bytes > 0);
+});
+
+test("the image paste chunk is measured apart from the Docs lazy bundle and the shell (#8902)", () => {
+  const sum = bundleBytes([["af-web.js", Buffer.from("a")], ["lazy/docs-editor.js", Buffer.from("aa")], ["lazy/image-paste.js", Buffer.from("bbb")]]);
+  assert.equal(sum.raw_bytes, 1);
+  assert.equal(sum.lazy_raw_bytes, 2);
+  assert.equal(sum.imagepaste_raw_bytes, 3);
+  assert.ok(sum.imagepaste_gzip_bytes > 0);
+});
+
+test("the session dialogs chunk is measured apart from the Docs lazy bundle and the shell (#8899)", () => {
+  const sum = bundleBytes([["af-web.js", Buffer.from("a")], ["lazy/docs-editor.js", Buffer.from("aa")], ["lazy/session-dialogs.js", Buffer.from("bbbb")]]);
+  assert.equal(sum.raw_bytes, 1);
+  assert.equal(sum.lazy_raw_bytes, 2);
+  assert.equal(sum.sessiondialogs_raw_bytes, 4);
+  assert.ok(sum.sessiondialogs_gzip_bytes > 0);
+});

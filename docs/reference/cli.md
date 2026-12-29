@@ -92,6 +92,7 @@ Run `af <command> --help` for the same information at the terminal. For a narrat
 - [`af sessions list`](#af-sessions-list) — List sessions in the current project
 - [`af sessions preview`](#af-sessions-preview) — Preview a session's terminal content
 - [`af sessions prune`](#af-sessions-prune) — List (or with --apply, delete) old archived worktrees
+- [`af sessions reparent`](#af-sessions-reparent) — Move a session, with everything below it, in the session tree
 - [`af sessions restore`](#af-sessions-restore) — Restore an archived, lost, or dead session
 - [`af sessions retry-limit`](#af-sessions-retry-limit) — Retry a usage-limit resume or inspected handoff
 - [`af sessions send-prompt`](#af-sessions-send-prompt) — Send a prompt to a session (or broadcast to all with --all)
@@ -2857,6 +2858,7 @@ af sessions
 - [`af sessions list`](#af-sessions-list) — List sessions in the current project
 - [`af sessions preview`](#af-sessions-preview) — Preview a session's terminal content
 - [`af sessions prune`](#af-sessions-prune) — List (or with --apply, delete) old archived worktrees
+- [`af sessions reparent`](#af-sessions-reparent) — Move a session, with everything below it, in the session tree
 - [`af sessions restore`](#af-sessions-restore) — Restore an archived, lost, or dead session
 - [`af sessions retry-limit`](#af-sessions-retry-limit) — Retry a usage-limit resume or inspected handoff
 - [`af sessions send-prompt`](#af-sessions-send-prompt) — Send a prompt to a session (or broadcast to all with --all)
@@ -2979,9 +2981,11 @@ Agents run this with --self only when they are blocked on a decision or
 question that only the user can answer, as the last step before they stop.
 They do not run it when a task has simply finished.
 
-The request clears when the user submits a line in the agent pane, presses !
-on the row in the TUI, dismisses it from the session header in the web UI, or
-when the agent starts work again after it went idle.
+The request clears when the user submits a line in the agent pane or sends a
+prompt of their own, presses ! on the row in the TUI, dismisses it from the
+session header in the web UI, or when the agent starts work again after it
+went idle. A prompt from another session, a task or a mail nudge is not the
+user: it does not clear the request, and neither does the work it starts.
 --clear removes the request it last observed, keyed by its timestamp, so a
 newer request raised in the meantime is not erased.
 
@@ -3488,6 +3492,40 @@ af sessions prune --older-than <duration> [--repo <path> | --all | --id <session
 | `--id` | `string` | Limit the run to the session with this stable id; exits non-zero, naming the reason, when that session is skipped |
 | `--older-than` | `string` | Report sessions archived longer than this duration ago (required, for example 30d or 720h for thirty days) |
 | `--yes` |  | With --apply: skip the confirmation prompt (required when stdin is not a terminal) |
+
+**Global flags**
+
+| Flag | Type | Description |
+|------|------|-------------|
+| `--daemon-url` | `string` | Target a REMOTE daemon at this http://, ws://, https:// or wss:// URL instead of the local unix socket (env: AF_DAEMON_URL). https:// and wss:// are verified against the system CAs, for a daemon behind a TLS front such as tailscale serve. |
+| `--json` |  | Wrap output in the {data,error} JSON envelope (default: bare payload) |
+| `--repo` | `string` | Path to the project's git repository (default: the current directory's project) |
+| `--token` | `string` | Bearer token for a remote daemon set with --daemon-url (env: AF_DAEMON_TOKEN). Get it with 'af token show' on the daemon host. |
+
+## af sessions reparent
+
+Move a session, with everything below it, in the session tree
+
+Move a session under another session of the same project, or to the top
+layer. Everything below the session moves with it. The tree is for display
+and routing: it grants no authority, and a stored report_to address is not
+changed (a session recorded before report_to existed reports to its current
+parent, as it always has).
+
+Refusals exit 2, like create's --parent: a parent in another project, a
+title that names no session, or a move under the session itself or one of
+its descendants.
+
+```
+af sessions reparent <title> [flags]
+```
+
+**Flags**
+
+| Flag | Type | Description |
+|------|------|-------------|
+| `--to` | `title` | Title of the new parent session, in the same project |
+| `--top` |  | Move the session to the top layer |
 
 **Global flags**
 
@@ -4330,7 +4368,7 @@ Add a new task bound to the current project.
 
 A task is bound to exactly one project, and every run's worktree is created inside it. The binding comes from --repo when given, otherwise from the current directory's git repository (a linked worktree resolves to its main repository). The resolved project is echoed back as `project_path` so the binding is visible at creation rather than inferred later.
 
-With --target-session and no --deliver, each run is mailed when the target is an existing claude session on this machine, otherwise typed into it (a missing target is created with the prompt). Mail stores the prompt from task:<id>, and the session is told to run af mail check once it is idle. --deliver mail fixes mail; --deliver prompt fixes typing and is the way back to it. Tasks added before this default follow it too unless they chose a mode.
+With --target-session and no --deliver, each run is mailed when the target is an existing claude session af can wake (on this machine, or in a sandbox that supports it), otherwise typed into it (a missing target is created with the prompt). Mail stores the prompt from task:<id>, and the session is told to run af mail check once it is idle. --deliver mail fixes mail; --deliver prompt fixes typing and is the way back to it. Tasks added before this default follow it too unless they chose a mode.
 
 Outside a git repository, --repo is required — the binding is never guessed. A current directory that resolves to a clone inside af's own home is refused as a stray checkout (#1891); pass --repo to name the intended project.
 
@@ -4347,7 +4385,7 @@ af tasks add [flags]
 | Flag | Type | Description |
 |------|------|-------------|
 | `--cron` | `string` | Cron expression (exactly one of --cron / --watch-cmd) |
-| `--deliver` | `string` | How each run reaches --target-session: mail (stores the prompt as af mail from task:<id>; the session is told to run af mail check once it is idle) or prompt (types the prompt into the session). Omitted, each run is mailed when the target is an existing claude session on this machine, otherwise typed into it (a missing target is created with the prompt). mail requires --target-session |
+| `--deliver` | `string` | How each run reaches --target-session: mail (stores the prompt as af mail from task:<id>; the session is told to run af mail check once it is idle) or prompt (types the prompt into the session). Omitted, each run is mailed when the target is an existing claude session af can wake (on this machine, or in a sandbox that supports it), otherwise typed into it (a missing target is created with the prompt). mail requires --target-session |
 | `--host` | `string` | Place each session this task creates on a host from your global `hosts` list, over ssh (see `af sessions backends`); empty uses the repo's backend, then local — task sessions never follow default_backend. A name that is not in the list is refused |
 | `--max-concurrent-runs` | `int` | Cap how many sessions this watch task may have in flight at once; excess events are queued in order instead of spawning runs, subject to the durable queue's retention limits (0 = unlimited; --watch-cmd tasks without --target-session only) (default `0`) |
 | `--name` | `string` | Task name (required) |
@@ -4551,7 +4589,7 @@ af tasks update <id-or-name> [flags]
 | Flag | Type | Description |
 |------|------|-------------|
 | `--cron` | `string` | New cron expression (clears watch-cmd) |
-| `--deliver` | `string` | New delivery mode: mail (stores af mail for the target session), prompt (types into it), or "" for the default (mailed when the target is an existing claude session on this machine, otherwise typed into it (a missing target is created with the prompt)); mail requires a target session |
+| `--deliver` | `string` | New delivery mode: mail (stores af mail for the target session), prompt (types into it), or "" for the default (mailed when the target is an existing claude session af can wake (on this machine, or in a sandbox that supports it), otherwise typed into it (a missing target is created with the prompt)); mail requires a target session |
 | `--enabled` | `string` | Enable or disable the task (true/false) |
 | `--host` | `string` | New host for the sessions this task creates (a name from your global `hosts` list); pass an empty value (--host "") to clear it |
 | `--max-concurrent-runs` | `int` | New in-flight session cap for this watch task; pass 0 to revert to unlimited (default `0`) |

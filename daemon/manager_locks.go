@@ -82,10 +82,18 @@ func (m *Manager) startLockForRepo(repoID string) *sync.Mutex {
 	return lock
 }
 
+// testHookOpLockFor runs as a caller asks for an op lock, before it holds it,
+// so a test can swap the tracked instance the way a backend move holding the
+// lock would (#8910). Nil in production.
+var testHookOpLockFor func(key string)
+
 // opLockFor returns the per-session operation lock serializing kill teardown
 // against Lost-recovery and prompt writes for one daemon instance key (#1108 PR
 // 2, #1473).
 func (m *Manager) opLockFor(key string) *sync.Mutex {
+	if testHookOpLockFor != nil {
+		testHookOpLockFor(key)
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	lock := m.instanceOpLocks[key]
@@ -100,7 +108,10 @@ func (m *Manager) opLockFor(key string) *sync.Mutex {
 // leaf of the lock order: op lock -> start lock -> admission -> m.mu, and this
 // lock below all of them. It is held only around "re-check the op fence,
 // snapshot the row, persistInstanceData" and never while acquiring another
-// daemon lock (only the instances.json file lock is taken inside it).
+// daemon lock (only the instances.json file lock is taken inside it). The
+// session tree (#8899) holds it the same way around a kill's record delete and
+// its children's re-point, and around a move's re-check of its new parent and
+// its write, so neither can land between the other's read and write.
 //
 // It exists because the admission writers (persistUnderAdmission,
 // persistSettlementUnderAdmission) cannot take the start lock, so they are not

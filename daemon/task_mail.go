@@ -32,10 +32,12 @@ const taskMailRefusedLead = "task mail not stored"
 
 // resolveTaskDelivery settles a task run's mode under the per-target lock
 // (task.ResolveDelivery). The stored choice wins. With none, a run is mailed
-// only to an existing session on this machine whose running agent is the one
-// a relaunch would start (program_overrides applied) and one the pump can
-// wake. A remote target, a missing one and anything unknown resolve to
-// prompt, the path that needs neither a callback nor a wake.
+// only to an existing session the pump can reach (mailWakeReachable: this
+// machine, or a sandbox that serves composer frames and has a live af
+// callback), not paused, whose running agent is the one a relaunch would
+// start (program_overrides applied) and one the pump can wake. Any other
+// target, a missing one and anything unknown resolve to prompt, the path
+// that needs neither a callback nor a wake.
 //
 // A missing target is created with the prompt, as before the default: a
 // session created without one waits on the pump's first nudge, and a fresh
@@ -51,9 +53,12 @@ func (m *Manager) resolveTaskDelivery(repoID string, req DeliverPromptRequest, e
 	m.mu.Lock()
 	inst := m.instances[daemonInstanceKey(repoID, req.Title)]
 	m.mu.Unlock()
-	// Only a session on this machine: the pump's default rule reads the pane
-	// cursor, which no remote preview reports (#8685).
-	if inst == nil || inst.Capabilities().Workspace == session.WorkspaceRemote {
+	// Only where the pump can read the composer with its cursor and the
+	// session can read its mail (mailWakeReachable): this machine, or a
+	// sandbox whose agent-server serves composer frames and that has a live
+	// af callback (#8235). A paused sandbox is typed, as before the default:
+	// the typed run resumes it at once.
+	if inst == nil || !m.mailWakeReachable(inst) || inst.IsPaused() || inst.PauseTransitioning() {
 		return task.DeliverPrompt
 	}
 	// The running agent, and the one a relaunch would start: both must agree,

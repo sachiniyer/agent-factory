@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -234,4 +235,60 @@ func TestSandboxMail_GoneSessionIsRefused(t *testing.T) {
 		_, out := f.call(t, ghost, route, body)
 		assert.Containsf(t, out, scopeRefusal, "%s must refuse a credential whose session is gone", route)
 	}
+}
+
+// sandboxErrorMessage decodes an error envelope's message and code.
+func sandboxErrorMessage(t *testing.T, out string) (string, string) {
+	t.Helper()
+	var env struct {
+		Error struct {
+			Message string `json:"message"`
+			Code    string `json:"code"`
+		} `json:"error"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(out), &env), out)
+	return env.Error.Message, env.Error.Code
+}
+
+// An unknown recipient tells the sandbox which name was rejected — the one it
+// sent — and why, but never the project's session list (#8862). The local
+// refusal names that roster; the sandbox text is the lead, the caller's own
+// quoted name and constant words.
+func TestSandboxMail_UnknownRecipientEchoesTheNameNotTheRoster(t *testing.T) {
+	f := newScopeFixture(t)
+	roster := []string{f.peer.Title, f.local.Title, "Sessions in this project", "af sessions list"}
+	long := strings.Repeat("é", maxEchoedRecipientBytes) // two bytes a rune: the cut lands mid-rune
+	for name, tc := range map[string]struct{ path, body, to string }{
+		"a mistyped title": {"/v1/SendMail", `{"to":"ws-operability2-sb","body":"hi"}`, "ws-operability2-sb"},
+		"a comma list":     {"/v1/SendMail", `{"to":"ws-cleanup-sb,peer","body":"hi"}`, "ws-cleanup-sb,peer"},
+		"a long name":      {"/v1/SendMail", `{"to":"` + long + `","body":"hi"}`, long},
+		"a question":       {"/v1/AskQuestion", `{"to":"ghost","question":"q?","options":[{"label":"a"}]}`, "ghost"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			code, out := f.call(t, f.secret, tc.path, tc.body)
+			require.Equal(t, http.StatusNotFound, code, out)
+			msg, errCode := sandboxErrorMessage(t, out)
+			assert.Equal(t, sandboxUnknownRecipientMessage(tc.to), msg)
+			assert.True(t, strings.HasPrefix(msg, MailUnknownRecipientLead+" "), "the lead the CLI keys its exit code on survives")
+			assert.Contains(t, msg, "one recipient per send")
+			assert.Equal(t, "mail_refusal", errCode)
+			for _, title := range roster {
+				if !strings.Contains(tc.to, title) {
+					assert.NotContains(t, msg, title, "the roster stays withheld")
+				}
+			}
+			if len(tc.to) > maxEchoedRecipientBytes {
+				assert.NotContains(t, msg, tc.to, "the echo is bounded")
+				assert.True(t, strings.Contains(msg, "…") && len(msg) < maxEchoedRecipientBytes+200, msg)
+			} else {
+				assert.Contains(t, msg, fmt.Sprintf("%q", tc.to))
+			}
+		})
+	}
+
+	// An unrelated mail refusal is still the generic text.
+	code, out := f.call(t, f.secret, "/v1/SendMail", `{"to":"peer","body":"hi","from":"ghost"}`)
+	require.Equal(t, http.StatusForbidden, code, out)
+	msg, _ := sandboxErrorMessage(t, out)
+	assert.Equal(t, sandboxGenericRequestMsg, msg)
 }

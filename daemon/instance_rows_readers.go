@@ -29,8 +29,9 @@ func loadInstancesForReaders() (map[string]json.RawMessage, map[string]config.Re
 	return res.Instances, res.Signatures, res.Skipped, nil
 }
 
-// freshInstanceRowDecodes counts the decodes decodeInstanceRows could not
-// serve from the poll's parse; tests count them.
+// freshInstanceRowDecodes counts the full decodes of a project's rows that the
+// poll's parse did not serve: decodeInstanceRows' misses and every
+// loadRepoInstanceData. Tests count them.
 var freshInstanceRowDecodes atomic.Int64
 
 // decodeInstanceRows calls fn with each row of repoID's array raw: the poll's
@@ -63,4 +64,43 @@ func decodeInstanceRows(repoID string, raw json.RawMessage, sig config.RepoFileS
 		fn(row)
 	}
 	return nil
+}
+
+// repoRowsViaPoll is loadRepoInstanceData served from the poll's parse
+// (#8861): the reservation under m.mu used to decode a project's file a
+// second time right after its own refreshLocked had parsed it. The rows come
+// back in a top-level slice of the caller's own, so replacing an element is
+// safe, but each row shares its nested slices and maps with the poll's cache:
+// read them, never write into them. Anything but a clean read — the file
+// unread by the cache, or rows that do not decode — takes
+// loadRepoInstanceData, so its errors are exactly the ones it gave before.
+func repoRowsViaPoll(repoID string) ([]session.InstanceData, error) {
+	raws, sigs, _, err := loadInstancesForReaders()
+	raw, ok := raws[repoID]
+	if err != nil || !ok {
+		return loadRepoInstanceData(repoID)
+	}
+	rows, err := instanceRowsOf(repoID, raw, sigs[repoID])
+	if err != nil {
+		return loadRepoInstanceData(repoID)
+	}
+	return rows, nil
+}
+
+// instanceRowsOf is decodeInstanceRows collected into a new, preallocated
+// slice.
+func instanceRowsOf(repoID string, raw json.RawMessage, sig config.RepoFileSignature) ([]session.InstanceData, error) {
+	if outcome, ok := refreshRowOutcomes.get(repoID, sig); ok && outcome.replays(raw) && outcome.corruptErr == nil {
+		rows := make([]session.InstanceData, len(outcome.rows))
+		for i, row := range outcome.rows {
+			if w, ok := outcome.written[i]; ok {
+				row = w
+			}
+			rows[i] = row
+		}
+		return rows, nil
+	}
+	var rows []session.InstanceData
+	err := decodeInstanceRows(repoID, raw, sig, func(row session.InstanceData) { rows = append(rows, row) })
+	return rows, err
 }

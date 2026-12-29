@@ -90,7 +90,7 @@ func ResolveDelivery(stored, target, agent string, promptBytes int) string {
 // and web pickers, the agent skill text and docs/tasks.md.
 // TestDeliverDefaultSummaryIsSharedByEverySurface pins the copies that cannot
 // import it.
-const DeliverDefaultSummary = "mailed when the target is an existing claude session on this machine, otherwise typed into it (a missing target is created with the prompt)"
+const DeliverDefaultSummary = "mailed when the target is an existing claude session af can wake (on this machine, or in a sandbox that supports it), otherwise typed into it (a missing target is created with the prompt)"
 
 // DeliverHint describes a mode's consequence beside UI pickers.
 func DeliverHint(value string) string {

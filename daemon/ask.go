@@ -157,7 +157,9 @@ func (s *controlServer) askQuestionScoped(ctx context.Context, req AskQuestionRe
 		}
 		req.SessionID, req.RepoID, req.RepoPath = owner, "", ""
 	}
-	return s.askQuestion(req, resp)
+	err := s.askQuestion(req, resp)
+	noteSandboxUnknownRecipient(ctx, err)
+	return err
 }
 
 func (s *controlServer) askQuestion(req AskQuestionRequest, resp *AskQuestionResponse) error {
@@ -569,6 +571,12 @@ func (m *Manager) raiseAskAttention(repoID, title, qid, reason string, box *mail
 	repoStartLock := m.startLockForRepo(repoID)
 	repoStartLock.Lock()
 	defer repoStartLock.Unlock()
+	// Raise on the tracked row: a backend move that held the op lock may have
+	// replaced the instance read above (#8910).
+	instance, err := m.trackedUnderOpLock(repoID, instance)
+	if err != nil {
+		return false
+	}
 
 	if st, err := box.store.Question(qid); err != nil || st.Answer != nil {
 		return false
@@ -625,6 +633,11 @@ func (m *Manager) settleAskAttention(repoID, asker, qid string, box *mailBox) {
 	repoStartLock := m.startLockForRepo(repoID)
 	repoStartLock.Lock()
 	defer repoStartLock.Unlock()
+	// Settle on the tracked row, for the same reason as raiseAskAttention.
+	instance, err := m.trackedUnderOpLock(repoID, instance)
+	if err != nil {
+		return
+	}
 
 	existing := instance.Attention()
 	if existing == nil || existing.Origin != askAttentionOriginPrefix+qid {

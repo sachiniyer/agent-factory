@@ -70,12 +70,15 @@ func (m *Manager) publishSessionSnapshot(repoID string, instance *session.Instan
 // two instants, and the refused retry then wedges behind its own observation
 // (#6880).
 //
-// The exclusions are identical to admission's: a swap with no namespace or no
-// account name, a wall already inside its resume grace window, and a retracted
-// observation all mean "no wall". A failed or incomplete evidence read is a
-// refusal the caller turns into a launch abort — the same fail-closed posture
-// admission itself takes.
-func (m *Manager) committedSwapAccountWall(swap *autoAccountSwap, loadEvidence accountLimitEvidenceLoader) (resetAt, sightedAt time.Time, evidence string, walled bool, err error) {
+// The exclusions are admission's: a swap with no namespace or no account name,
+// a wall already inside its resume grace window, and a retracted observation
+// all mean "no wall". One more applies here and only here, because this
+// identity is already committed rather than being chosen: a wall without a
+// reset time stops blocking once untimedWallStands says so (#8878). Admission
+// for a new move keeps every such wall. A failed or incomplete evidence read
+// is a refusal the caller turns into a launch abort — the same fail-closed
+// posture admission itself takes.
+func (m *Manager) committedSwapAccountWall(swap *autoAccountSwap, loadEvidence accountLimitEvidenceLoader, retryInterval time.Duration, operatorInitiated bool) (resetAt, sightedAt time.Time, evidence string, walled bool, err error) {
 	namespace := swap.accountNamespace()
 	account := strings.TrimSpace(swap.to)
 	if namespace == "" || account == "" {
@@ -92,6 +95,9 @@ func (m *Manager) committedSwapAccountWall(swap *autoAccountSwap, loadEvidence a
 	if err != nil {
 		return time.Time{}, time.Time{}, "", false, fmt.Errorf("load durable account-limit evidence: %w", err)
 	}
+	stands := func(wallReset, observedAt time.Time) bool {
+		return !wallReset.IsZero() || untimedWallStands(observedAt, now, retryInterval, operatorInitiated)
+	}
 	note := func(wallReset time.Time, wallEvidence string, wallSighted time.Time) {
 		if !walled || wallReset.After(resetAt) {
 			resetAt = wallReset
@@ -101,7 +107,8 @@ func (m *Manager) committedSwapAccountWall(swap *autoAccountSwap, loadEvidence a
 		walled = true
 	}
 	for _, observation := range loaded.Observations {
-		if observation.Account == account && accountLimitObservationExcludes(observation, namespace, loaded.Retractions, now) {
+		if observation.Account == account && accountLimitObservationExcludes(observation, namespace, loaded.Retractions, now) &&
+			stands(observation.ResetAt, observation.ObservedAt) {
 			note(observation.ResetAt, "", sightingInstant(observation.ObservedAt, now))
 		}
 	}
@@ -127,18 +134,51 @@ func (m *Manager) committedSwapAccountWall(swap *autoAccountSwap, loadEvidence a
 			liveAgent, liveAccount, limitedNow := other.LimitIdentity()
 			if limitedNow && liveAgent == namespace && liveAccount == account {
 				wallReset, hasReset := other.LimitResetAt()
-				if !hasReset || now.Before(wallReset.Add(limitResumeGrace)) {
-					note(wallReset, other.LimitResetEvidence(), liveWallSightingInstant(other, namespace, account, wallReset, now))
+				observedAt := liveWallObservedAt(other, namespace, account, wallReset)
+				if (!hasReset || now.Before(wallReset.Add(limitResumeGrace))) && stands(wallReset, observedAt) {
+					note(wallReset, other.LimitResetEvidence(), sightingInstant(observedAt, now))
 				}
 			}
 		}
 		for _, observation := range other.AccountLimitObservations() {
-			if observation.Account == account && accountLimitObservationExcludes(observation, namespace, loaded.Retractions, now) {
+			if observation.Account == account && accountLimitObservationExcludes(observation, namespace, loaded.Retractions, now) &&
+				stands(observation.ResetAt, observation.ObservedAt) {
 				note(observation.ResetAt, "", sightingInstant(observation.ObservedAt, now))
 			}
 		}
 	}
 	return resetAt, sightedAt, evidence, walled, nil
+}
+
+// untimedWallStands reports whether a wall with no reset time still blocks
+// the launch of a swap already committed to that wall's account (#8878).
+// Nothing but a usage reading of the account retires such a wall, and that
+// reading needs a runtime on the account; when the committed session is the
+// only one there, a wall that never expires would refuse it forever. So the
+// wall is treated as the docs describe a limit without a reset time: it is
+// retried every limit_retry_interval.
+//
+//   - An operator's retry is never blocked by it: the operator is asking for
+//     that attempt now, and the agent itself reports a limit that still holds.
+//   - The scheduler waits until the wall's last sighting is one interval old.
+//     A sighting with no time recorded is treated as old: it cannot be dated,
+//     and dating it now would renew it on every check and block forever.
+//   - With the interval unset (empty or 0) the scheduler stays blocked, as
+//     documented for such a limit.
+//
+// A launch that meets the limit again parks the row with a fresh sighting, so
+// the next scheduled attempt waits at least one interval and up to two: the
+// sighting is stamped after the attempt's own clock was read, so the attempt
+// one interval later finds it just short of an interval old, and the one after
+// that launches.
+func untimedWallStands(observedAt, now time.Time, retryInterval time.Duration, operatorInitiated bool) bool {
+	if operatorInitiated {
+		return false
+	}
+	if retryInterval <= 0 {
+		return true
+	}
+	return !observedAt.IsZero() && now.Sub(observedAt) < retryInterval
 }
 
 // sightingInstant returns the instant a copied wall fact was observed: the
@@ -153,18 +193,19 @@ func sightingInstant(sourceObservedAt, detectedAt time.Time) time.Time {
 	return sourceObservedAt
 }
 
-// liveWallSightingInstant is the live-wall twin of sightingInstant: a sibling
-// parked at LiveLimitReached carries no wall-sighting clock of its own — the
-// marker is the parked projection of the row's recorded observation — so the
-// copy's instant is that observation's ObservedAt (same identity, same reset
-// claim kind), and only the re-detection instant when the row recorded none.
-func liveWallSightingInstant(other *session.Instance, namespace, account string, wallReset, detectedAt time.Time) time.Time {
+// liveWallObservedAt is the live-wall twin of an observation's ObservedAt: a
+// sibling parked at LiveLimitReached carries no wall-sighting clock of its own
+// — the marker is the parked projection of the row's recorded observation — so
+// its sighting is that observation's ObservedAt (same identity, same reset
+// claim kind), or zero when the row recorded none. sightingInstant turns zero
+// into the re-detection instant for the park's copy.
+func liveWallObservedAt(other *session.Instance, namespace, account string, wallReset time.Time) time.Time {
 	for _, observation := range other.AccountLimitObservations() {
 		if observation.Agent == namespace && observation.Account == account && observation.ResetAt.IsZero() == wallReset.IsZero() {
-			return sightingInstant(observation.ObservedAt, detectedAt)
+			return observation.ObservedAt
 		}
 	}
-	return detectedAt
+	return time.Time{}
 }
 
 // parkCommittedSwapAtIncomingWall applies the pre-spawn refusal

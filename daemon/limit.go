@@ -607,9 +607,12 @@ func (m *Manager) resumeFromLimitLockedOutcome(repoID, key string, instance *ses
 		// take the start lock (#6874). A wall published for the selected account
 		// in that window must stop this launch; the park on refusal keeps the
 		// mission durable while limitedAccountsForSwap keeps that identity
-		// excluded for the wall's whole window (#6880).
+		// excluded for the wall's whole window (#6880). A wall without a
+		// reset time holds this launch for one retry interval, and never an
+		// operator's retry (#8878, untimedWallStands).
 		if accountSwap != nil {
-			wallReset, wallSighted, wallEvidence, walled, wallErr := m.committedSwapAccountWall(accountSwap, loadAccountLimitEvidenceForSwap)
+			wallReset, wallSighted, wallEvidence, walled, wallErr := m.committedSwapAccountWall(
+				accountSwap, loadAccountLimitEvidenceForSwap, m.Config().LimitRetryIntervalDuration(), operatorInitiated)
 			if wallErr != nil {
 				return resumeNotPerformed, conversation, wallErr
 			}

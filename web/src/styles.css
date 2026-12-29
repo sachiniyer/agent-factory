@@ -638,53 +638,33 @@ button:disabled,
   color: var(--af-ink);
 }
 
-/* Notifications (#8796): a plain .af-ghost in the app tools, like install. The
- * state rides after the label in muted ink; the dialog it opens holds the rest. */
-.af-notify {
-  display: inline-flex;
-  align-items: center;
-  gap: var(--af-space-1);
-}
-
-.af-notify__sep,
-.af-notify__status {
-  color: var(--af-ink-muted);
-  white-space: pre;
-}
-
-/* The desktop bar shows the bell alone: the words would wrap the bar onto a
- * second row at its narrowest width. The button's title and aria-label carry
- * the name and state; the phone menu below shows the words. */
-.af-notify > :is(.af-notify__label, .af-notify__sep, .af-notify__status) {
-  display: none;
-}
-
-.af-notify__steps {
-  margin: var(--af-space-2) 0 0;
-  padding-left: var(--af-space-4);
-  color: var(--af-ink);
-  font-size: var(--af-type-body);
-  line-height: 1.5;
-}
-
-.af-notify__note,
-.af-notify__result {
-  margin-top: var(--af-space-2);
-  color: var(--af-ink-muted);
-}
-
-.af-notify__off {
-  margin-right: auto;
-}
-
-/* With Turn off, Close and the test button the foot is too wide for a phone:
- * whole buttons move to a second row, never half a label. */
-.af-modal-foot:has(.af-notify__off) {
+/* Notifications on this device (#8901): a row in Configuration's "This
+ * browser" tier. The state leads the control column in muted ink; the buttons
+ * wrap whole onto a second line rather than splitting a label. */
+.af-notify__control {
   flex-wrap: wrap;
 }
 
-.af-modal-foot:has(.af-notify__off) > button {
+.af-notify__control > button {
   white-space: nowrap;
+}
+
+.af-notify__control > button[aria-disabled="true"] {
+  cursor: progress;
+  opacity: 0.6;
+}
+
+.af-notify__status {
+  color: var(--af-ink-muted);
+  margin-right: auto;
+}
+
+.af-notify__steps {
+  margin: 0;
+  padding-left: var(--af-space-4);
+  color: var(--af-ink);
+  font-size: var(--af-type-caption);
+  line-height: 1.5;
 }
 
 /* Body: fixed-width rail + flexible main content. `position: relative` is the
@@ -759,6 +739,54 @@ button:disabled,
   border: 0;
   border-radius: 0;
   padding: 0;
+}
+
+/* The phone drawer's project name (#8900): on a phone it replaces "Sessions"
+ * as the drawer's heading and opens the project menu in place, under the
+ * heading. Desktop keeps "Sessions"; its app bar shows the project. */
+.af-rail-project {
+  display: none;
+  align-items: center;
+  gap: var(--af-space-1);
+  min-width: 0;
+  min-height: calc(var(--af-space-4) + var(--af-space-3) + var(--af-space-1));
+  padding: 0 var(--af-space-1);
+  background: transparent;
+  color: var(--af-ink);
+  border: 0;
+  border-radius: var(--af-radius-control);
+  font: inherit;
+  font-size: var(--af-type-heading);
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.af-rail-project-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.af-rail-project-slot .af-project-menu {
+  position: static;
+  min-width: 0;
+  max-width: none;
+  margin: 0 var(--af-space-2) var(--af-space-2);
+}
+
+/* Bounded in the drawer, and scrolled, so a long project list never pushes
+ * the sessions out of it. Three classes: it must beat the session-first rule
+ * that unbounds the same menu where the More menu shows it. */
+.af-app .af-rail-project-slot .af-project-menu {
+  max-height: 50dvh;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+@media (max-width: 768px), (pointer: coarse) and (max-height: 500px) and (max-width: 960px) {
+  .af-rail-head > .af-rail-title { display: none; }
+  .af-rail-head > .af-rail-project { display: inline-flex; }
 }
 
 /* The rail head's right-hand controls: the status filter and + New, grouped so the
@@ -1317,6 +1345,26 @@ button:disabled,
  * readable even for a ready process whose prompt could not be delivered. */
 .af-row-operator-broken .af-idle-reason { color: var(--af-dead); }
 .af-row-selected .af-row-title { font-weight: 600; }
+/* The rail as a tree (#8899): one step of indent per level, capped on a phone
+ * so a deep title stays readable. The fold control is a real button; the rolled-up
+ * needs-you mark keeps its shape and colour but holds still. */
+.af-row { padding-left: calc(var(--af-space-2) + var(--af-depth, 0) * var(--af-space-4)); }
+.af-row .af-row-fold.af-ghost {
+  display: inline-flex;
+  align-items: center;
+  align-self: center;
+  flex: 0 0 auto;
+  gap: var(--af-space-1);
+  min-width: calc(var(--af-space-4) + var(--af-space-3) + var(--af-space-1));
+  padding: 0 var(--af-space-1);
+  color: var(--af-ink-muted);
+  font-size: var(--af-type-caption);
+  border: 0;
+  background: transparent;
+}
+.af-row .af-row-fold.af-ghost:hover { background: var(--af-surface-raised); }
+.af-row-fold[aria-expanded="false"] .af-row-fold-chevron { transform: rotate(-90deg); }
+.af-row-fold .af-dot-attention { animation: none; }
 .af-row-selected::before {
   content: "";
   position: absolute;
@@ -1551,6 +1599,9 @@ body[data-project-color] [data-af-theme="dark"] {
   cursor: pointer;
 }
 
+/* The bell inside the × button shows only on the narrowest phones (#8930). */
+.af-term-attention-dismiss > .af-term-attention-narrow { display: none; }
+
 .af-term-attention-dismiss:hover,
 .af-term-attention-dismiss:focus-visible {
   color: var(--af-ink);
@@ -1630,6 +1681,8 @@ body[data-project-color] [data-af-theme="dark"] {
   align-items: center;
   gap: var(--af-space-1);
 }
+/* Add photo (#8927) is the phone's: a desktop pastes or drops an image. */
+.af-term-photo { display: none; }
 /* Every state's word in one cell: the widest sets the width, always. */
 .af-voice-words { display: inline-grid; justify-items: start; text-align: start; }
 .af-voice-words > span { grid-area: 1 / 1; }
@@ -1650,18 +1703,20 @@ body[data-project-color] [data-af-theme="dark"] {
 /* The answered-questions button (#8793), beside voice input: an icon only, so
  * the phone's top bar still fits a long title. Its list opens over the
  * terminal like the other menus and scrolls inside its own cap. No motion. */
-.af-term-answered-wrap { position: relative; flex: 0 0 auto; }
+.af-term-answered-wrap, .af-term-mail-wrap { position: relative; flex: 0 0 auto; }
 .af-answered-error { margin: 0; color: var(--af-ink-muted); font-size: var(--af-type-caption); }
-.af-term-answered-wrap[hidden] { display: none; }
-.af-app:not(.af-view-sessions) .af-term-answered-wrap { display: none; }
-.af-term-answered { display: inline-flex; align-items: center; justify-content: center; }
-.af-term-answered[aria-expanded="true"] {
+.af-term-answered-wrap[hidden], .af-term-mail-wrap[hidden] { display: none; }
+.af-app:not(.af-view-sessions) .af-term-answered-wrap, .af-app:not(.af-view-sessions) .af-term-mail-wrap { display: none; }
+/* "Mail from agents" (#8235) shares the answered button's rules: the same
+ * icon-only control and list, beside it, with no count. */
+.af-term-answered, .af-term-mail { display: inline-flex; align-items: center; justify-content: center; }
+.af-term-answered[aria-expanded="true"], .af-term-mail[aria-expanded="true"] {
   background: var(--af-surface-raised);
   color: var(--af-ink);
   outline: calc(var(--af-space-1) / 2) solid var(--af-accent);
   outline-offset: calc(var(--af-space-1) * -0.5);
 }
-.af-term-menu.af-answered-menu {
+.af-term-menu.af-answered-menu, .af-term-menu.af-mail-menu {
   width: min(calc(var(--af-space-4) * 28), calc(100vw - var(--af-space-3) * 2));
   max-height: min(70vh, calc(100dvh - var(--af-space-4) * 6));
   overflow: auto;
@@ -3533,29 +3588,6 @@ body[data-project-color] [data-af-theme="dark"] {
     min-height: calc(var(--af-space-4) + var(--af-space-3) + var(--af-space-1));
   }
 
-  /* In the phone menu the state sits under the label, never broken across it. */
-  .af-appbar-tools .af-notify {
-    display: grid;
-    grid-template-columns: auto minmax(0, 1fr);
-    justify-items: start;
-    column-gap: var(--af-space-1);
-    text-align: left;
-  }
-
-  .af-appbar-tools .af-notify > .af-notify__label {
-    display: inline;
-  }
-
-  .af-appbar-tools .af-notify > .af-notify__sep {
-    display: none;
-  }
-
-  .af-appbar-tools .af-notify > .af-notify__status {
-    display: inline;
-    grid-column: 2;
-    white-space: normal;
-  }
-
   /* Navigation stays in app flow; title/ownership/actions and tabs each get a
    * pane row. The min-width chain lets the browser render the title's … glyph. */
   .af-term-head {
@@ -3624,6 +3656,7 @@ body[data-project-color] [data-af-theme="dark"] {
   .af-row {
     padding-top: var(--af-space-2);
     padding-bottom: var(--af-space-2);
+    padding-left: calc(var(--af-space-2) + min(var(--af-depth, 0), 3) * var(--af-space-3));
   }
 
   /* Overlays go near-full-width so a modal (create session, confirms) is never clipped
@@ -4587,6 +4620,19 @@ button[class], input[class], select[class], textarea[class] { font-size: var(--a
     width: calc(var(--af-space-4) + var(--af-space-3) + var(--af-space-1));
     min-height: calc(var(--af-space-4) + var(--af-space-3) + var(--af-space-1));
   }
+  /* Add photo (#8927) right after the microphone: the same 44px square that
+   * never shrinks, a static icon, shown whenever the row shows a terminal —
+   * also while Reconnecting… shows, since the upload does not need the socket. */
+  .af-session-first .af-term-photo {
+    display: inline-flex;
+    align-items: center;
+    order: 2;
+    flex-shrink: 0;
+    justify-content: center;
+    padding: 0;
+    width: calc(var(--af-space-4) + var(--af-space-3) + var(--af-space-1));
+    min-height: calc(var(--af-space-4) + var(--af-space-3) + var(--af-space-1));
+  }
   /* The microphone alone, the same 44px square in every state; the pressed
    * fill and outline carry Listening. */
   .af-session-first .af-voice-words { display: none; }
@@ -4600,12 +4646,12 @@ button[class], input[class], select[class], textarea[class] { font-size: var(--a
   /* Answered questions (#8793) right after the microphone, the same 44px
    * square that never shrinks; its list spans the screen below the chrome row
    * instead of hanging off the button. */
-  .af-session-first .af-term-answered-wrap { order: 2; flex-shrink: 0; }
-  .af-session-first .af-term-answered {
+  .af-session-first .af-term-answered-wrap, .af-session-first .af-term-mail-wrap { order: 2; flex-shrink: 0; }
+  .af-session-first .af-term-answered, .af-session-first .af-term-mail {
     width: calc(var(--af-space-4) + var(--af-space-3) + var(--af-space-1));
     min-height: calc(var(--af-space-4) + var(--af-space-3) + var(--af-space-1));
   }
-  .af-session-first .af-term-menu.af-answered-menu {
+  .af-session-first .af-term-menu.af-answered-menu, .af-app .af-term-menu.af-mail-menu {
     position: fixed;
     top: calc(var(--af-space-4) * 2 + env(safe-area-inset-top));
     left: max(var(--af-space-2), env(safe-area-inset-left));
@@ -4615,7 +4661,7 @@ button[class], input[class], select[class], textarea[class] { font-size: var(--a
   }
   /* Outside the session-first composition a phone shows no terminal to type
    * into (a Docs tab, another view), and its app bar has no room. */
-  .af-app:not(.af-session-first) .af-term-voice { display: none; }
+  .af-app:not(.af-session-first) .af-term-voice, .af-app:not(.af-session-first) .af-term-photo { display: none; }
   /* The strip of Proposal shortcuts can be as long as the session has Proposal tabs: the group gives way
    * (its shortcuts scroll) so the app menu behind it, which holds the tab bar, never leaves the screen. */
   .af-session-first .af-term-new-group { order: 3; flex-shrink: 1; min-width: 0; }
@@ -4633,6 +4679,31 @@ button[class], input[class], select[class], textarea[class] { font-size: var(--a
   .af-session-first .af-tabbar { flex: none; width: 100%; }
   .af-session-first .af-tabbar:not(:has(.af-tab:nth-of-type(2))) { display: none; }
   .af-session-first .af-appbar-tools a { min-height: calc(var(--af-space-4) + var(--af-space-3) + var(--af-space-1)); }
+}
+
+/* Below 360px the phone's top row cannot hold every optional control at once —
+ * menu, attention, microphone, Add photo (#8927), answered history, a new tab
+ * and the app menu — with the usual spacing. Rather than drop one, the spacing
+ * gives way (1px gaps, a 4px edge, never less than the safe area) and the
+ * attention chip shrinks to its one control, which shows its bell, not an ×
+ * (#8930): it reads as "needs attention", and its first tap shows the reason
+ * (attentionChip) instead of dismissing. The chip keeps its accessible name
+ * and live status; one that cannot be dismissed (an open question) shows its
+ * plain bell. Every 44px target stays 44px. Reconnecting… is a block here, so
+ * it starts at its first word and its ellipsis cuts only the end. */
+@media (max-width: 359px) {
+  .af-session-first .af-appbar {
+    gap: calc(var(--af-space-1) / 4);
+    padding-left: max(var(--af-space-1), env(safe-area-inset-left));
+    padding-right: max(var(--af-space-1), env(safe-area-inset-right));
+  }
+  .af-session-first .af-term-attention { gap: 0; padding-left: 0; }
+  .af-session-first .af-term-attention:has(> .af-term-attention-dismiss:not([hidden])) > .af-term-attention-bell { display: none; }
+  .af-session-first .af-term-attention:has(> .af-term-attention-dismiss[hidden]) { padding-inline: var(--af-space-2); }
+  .af-session-first .af-term-attention-dismiss { border-left: 0; border-radius: var(--af-radius-control); }
+  .af-session-first .af-term-attention-dismiss > .af-term-attention-x { display: none; }
+  .af-session-first .af-term-attention-dismiss > .af-term-attention-narrow { display: inline-block; }
+  .af-session-first .af-term-conn { display: block; text-align: center; }
 }
 
 /* Docs shortcuts: the phone header's one-tap way to a Docs tab while the tab bar
@@ -4656,8 +4727,20 @@ button[class], input[class], select[class], textarea[class] { font-size: var(--a
 }
 
 .af-phone-pane-close { display: none; }
+/* Mail from agents (#8235): the envelope button on desktop. At phone width, in
+ * every composition (a Docs tab is not session-first), it gives its room back
+ * and the session actions carry an entry instead. */
+.af-term-mail-entry { display: none; }
+/* New VS Code tab (#8927): a header button on desktop; on a phone the session
+ * actions carry it instead, and the top row keeps one new-tab button. */
+.af-term-new-vscode-entry { display: none; }
 @media (max-width: 768px), (pointer: coarse) and (max-height: 500px) and (max-width: 960px) {
   .af-session-first .af-phone-pane-close:not([hidden]) { display: block; }
+  .af-term-mail-entry:not([hidden]) { display: block; }
+  .af-session-first .af-term-new-vscode-entry:not([hidden]) { display: block; }
+  .af-session-first .af-term-new-group > .af-term-new-vscode { display: none; }
+  .af-app .af-term-mail-wrap:not([hidden]) { display: contents; }
+  .af-app .af-term-mail { display: none; }
   .af-session-first :is(.af-split, .af-pane) { flex-grow: 1 !important; }
   .af-session-first .af-pane-head,
   .af-session-first .af-divider,

@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"testing"
 
+	aflog "github.com/sachiniyer/agent-factory/log"
+	"github.com/sachiniyer/agent-factory/log/logtest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -70,6 +72,8 @@ func TestReattachUpgradesASkewedAgentServerInPlace(t *testing.T) {
 	h.bannerVersion = "9.9.9"
 	h.binVersion = "9.9.9"
 	stageableBinary(t, p, h)
+	var infos logtest.Buffer
+	aflog.CaptureOutput(t, aflog.InfoLog, "INFO: ", &infos)
 
 	var persisted []string
 	inst.SetRuntimeIdentityPersist(func(*Instance) error {
@@ -92,6 +96,9 @@ func TestReattachUpgradesASkewedAgentServerInPlace(t *testing.T) {
 	}
 	assert.True(t, h.ran("echo relaunched"), "the persisted launch replays against the staged build")
 	assert.True(t, h.staged, "the daemon's build was staged before the stop")
+	// A daemon start reattaches every sandbox row, so the verify line must
+	// say which session it was for or N rows print N identical lines (#8872).
+	assert.Contains(t, infos.String(), `remote binary: session "reattach me": verified`)
 
 	// Ordering: the stage and the recorded debt precede the stop.
 	killAt := eventIndex(h.events, "kill")

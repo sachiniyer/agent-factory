@@ -1810,3 +1810,19 @@ test("handoffSession sends an operator-selected account with optional agent", as
  assert.equal(cap.body.to, "");
 });
 
+
+// #8906: a lazy chunk bundles its own api.ts, so its ApiError is another class.
+// The shell's predicates must classify it by status and code, not instanceof.
+test("an ApiError from a lazy chunk's copy of api.ts classifies like the shell's", async () => {
+  const { isApiError, isMutationCommittedError, isMutationOutcomeUncertain, shouldForgetToken, MUTATION_COMMITTED_ERROR_CODE } = await import("./api.js");
+  class ChunkApiError extends Error {
+    constructor(readonly status: number, message: string, readonly code = "", readonly daemonRejected = false) { super(message); }
+  }
+  const committed = new ChunkApiError(500, "committed", MUTATION_COMMITTED_ERROR_CODE);
+  assert.equal(isApiError(committed), true);
+  assert.equal(isMutationCommittedError(committed), true);
+  assert.equal(isMutationOutcomeUncertain(new ChunkApiError(409, "refused", "", true)), false);
+  assert.equal(shouldForgetToken(new ChunkApiError(401, "no")), true);
+  assert.equal(isApiError(new Error("plain")), false);
+  assert.equal(isApiError({ status: 500, code: "", daemonRejected: false }), false);
+});

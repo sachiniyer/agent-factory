@@ -461,7 +461,7 @@ var loadAllRepoInstancesForRefresh = func() (config.RepoInstancesPollResult, err
 // mutating their already-published field would race the post-publish readers
 // that read it without m.mu.
 func (m *Manager) refreshLocked() error {
-	refreshed, ghosts, skipped, reread, err := refreshDaemonInstances(m.instances)
+	refreshed, ghosts, skipped, reread, unloaded, err := refreshDaemonInstances(m.instances)
 	if err != nil {
 		return err
 	}
@@ -494,6 +494,8 @@ func (m *Manager) refreshLocked() error {
 	}
 	m.restoreTaskTargetSessionFence(freshlyMaterialized)
 	m.instances = refreshed
+	m.treeUnloaded = unloaded
+	m.noteTreeRowsLocked()
 	// A repo whose instances.json vanished was preserved above; write its live
 	// sessions' records back so the preservation ends (#6048).
 	m.restoreMissingRecordsLocked(refreshed)

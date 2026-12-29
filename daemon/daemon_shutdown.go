@@ -275,10 +275,16 @@ func checkpointAfterDrain(m *Manager, joined bool) {
 	began := time.Since(m.lifecycle.stopClock().began())
 	if !joinWithin(max(time.Until(saveDeadline(m)), drainStepFloor), func() { err = save(m) }) {
 		m.lifecycle.stopClock().abandon("the final save")
+		// Who holds m.mu now, if anyone: the save waits on it in "taking the
+		// session snapshot" (#8861). Read through atomics, so it cannot block.
+		holder := ""
+		if h := m.mu.holderNow(); h != "" {
+			holder = "; " + h
+		}
 		log.WarningLog.Printf("shutdown: the final save did not finish by %s after the stop began; abandoning it while %s "+
-			"(the save began %s after the stop began), so the teardown still starts on time. "+
+			"(the save began %s after the stop began%s), so the teardown still starts on time. "+
 			"Each repo's instances.json is its old or its new version, never torn (#7439)",
-			saveBy().Round(time.Millisecond), m.savePhaseNow().describe(), began.Round(time.Millisecond))
+			saveBy().Round(time.Millisecond), m.savePhaseNow().describe(), began.Round(time.Millisecond), holder)
 		return
 	}
 	// A save that finished but ran long says where its time went, so the next

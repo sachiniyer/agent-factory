@@ -253,6 +253,13 @@ type LimitSighting struct {
 	// does not carry the banner names a different limit's wall and can never
 	// supply this one's reset (#6975 review).
 	BannerText string
+	// Superseded: a miss whose banners all sit above a later turn — positive
+	// evidence the wall is over (codexCurrentMatches #8887,
+	// claudeCurrentMatches #8890).
+	Superseded bool
+	// standing is a superseded claude screen's sighting without the history
+	// rule (Standing).
+	standing *LimitSighting
 }
 
 // NewLimitDetector builds a detector from per-agent detect-pattern overrides
@@ -323,14 +330,32 @@ func isLimitSighting(content, agent string, matchers map[string]agentLimitMatche
 	if matcher.lineAnchored {
 		matches = anchoredMatches(content, matches, matcher.lead)
 	}
-	if len(matches) == 0 {
+	// The count covers every banner on screen, history included: its growth is
+	// what tells a new wall with a recurring phrase from residue (#8889).
+	count := len(matches)
+	current := currentMatches(content, agent, matches, matcher.lineAnchored) // #8887, #8890
+	if count > 0 && len(current) == 0 {
+		s := LimitSighting{Superseded: true}
+		if agent == tmux.ProgramClaude { // the transcript may overrule the screen
+			standing := sightingOf(content, agent, matcher, matches, count, now, zoneKnown)
+			s.standing = &standing
+		}
+		return s
+	}
+	if len(current) == 0 {
 		return LimitSighting{}
 	}
+	return sightingOf(content, agent, matcher, current, count, now, zoneKnown)
+}
+
+// sightingOf fills the hit for the current matches; count is every anchored
+// banner on screen.
+func sightingOf(content, agent string, matcher agentLimitMatcher, matches [][]int, count int, now time.Time, zoneKnown bool) LimitSighting {
 	last := matches[len(matches)-1]
 	s := LimitSighting{
 		Hit:          true,
 		BannerPrefix: content[:last[0]],
-		BannerCount:  len(matches),
+		BannerCount:  count,
 		// The match can span a wrap inside the banner's own words; normalize
 		// so the sighting carries the lead's text, not its layout.
 		BannerText: strings.Join(strings.Fields(xansi.Strip(content[last[0]:last[1]])), " "),
@@ -350,43 +375,6 @@ func (s LimitSighting) DatedReset() time.Time {
 		return time.Time{}
 	}
 	return s.ResetAt
-}
-
-// bannerLeadMarkers are the glyphs an agent draws in front of its own error or
-// result line: Codex's error cell ("■ You’ve hit your usage limit…", captured
-// verbatim in #4718) and Claude Code's result gutter ("⎿  Claude usage limit
-// reached…"). Anything else before the text means it is inside something else —
-// a bullet or paragraph of the agent's reply, a quotation, a diff line, a numbered
-// listing, a table cell — and is not the provider speaking.
-const bannerLeadMarkers = "■⎿⚠✗✘✖×"
-
-// anchoredMatches keeps the matches that open their screen row, once ANSI styling
-// is stripped from what precedes them (#4721). The detectors used to search the
-// whole capture, so a healthy session that merely DISPLAYED the banner's words —
-// an agent quoting it, a fixture or a diff that contains it, a summary of work on
-// this very feature — and then went idle was parked as limit-blocked, and with
-// failover on would have been moved to another account. A capture where the text
-// appears but never opens a row is therefore unknown, not a limit: the caller
-// treats it as an ordinary idle pane.
-//
-// The residual: a tool result that prints a file whose own line begins with the
-// banner still opens a row. That cannot be told from the real thing by position
-// alone, and the cost of the stricter alternative (requiring the provider's colour
-// or theme) is the silent miss of #4718, so it is left to a future signal.
-func anchoredMatches(content string, matches [][]int, lead *regexp.Regexp) [][]int {
-	kept := matches[:0:0]
-	for _, m := range matches {
-		lineStart := strings.LastIndexByte(content[:m[0]], '\n') + 1
-		prefix := xansi.Strip(content[lineStart:m[0]])
-		if lead != nil {
-			if lead.MatchString(prefix) {
-				kept = append(kept, m)
-			}
-		} else if strings.Trim(prefix, " \t\r"+bannerLeadMarkers) == "" {
-			kept = append(kept, m)
-		}
-	}
-	return kept
 }
 
 // --- reset-time parsers ---------------------------------------------------

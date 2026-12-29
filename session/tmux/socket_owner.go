@@ -2,6 +2,7 @@ package tmux
 
 import (
 	"errors"
+	"maps"
 	"os"
 	"slices"
 	"sort"
@@ -216,7 +217,7 @@ func socketClaimedBySweep(socketPath string, s socketSweep) bool {
 	signaled := false
 	unprobedOwnerPossible := s.unprobed || len(s.uncovered) > 0 || len(s.uncertain) > 0 ||
 		s.unattributedBound > 0 || s.unattributedUncertain > 0 || s.unsettled > 0
-	for _, pid := range sortedSweepOwners(s.bound) {
+	for _, pid := range slices.Sorted(maps.Keys(s.bound)) {
 		owner := s.bound[pid]
 		if !tmuxServerIdentified(pid) {
 			// Bound to the path but not positively a tmux server — a renamed
@@ -276,34 +277,14 @@ func socketClaimedBySweep(socketPath string, s socketSweep) bool {
 	}
 }
 
-// sortedSweepOwners orders a sweep bucket's pids so signals and logs are
-// deterministic.
-func sortedSweepOwners(m map[int]boundOwner) []int {
-	pids := make([]int, 0, len(m))
-	for pid := range m {
-		pids = append(pids, pid)
-	}
-	sort.Ints(pids)
-	return pids
-}
-
 // logSocketSweep summarizes one sweep for the INFO log, so a determinate
 // "unclaimed" and a refusal both carry the evidence they rested on — the
 // same traceability #7541 demanded of the signal lines.
 func logSocketSweep(socketPath string, s socketSweep) {
 	log.InfoLog.Printf("tmux socket %s is missing: socket-owner sweep found bound=%v uncertain=%v uncovered=%v "+
 		"unattributed=%d/%d unprobed=%v unsettled-tables=%d pending-connections=%q (asked by %s)", socketPath,
-		sortedSweepOwners(s.bound), sortedKeys(s.uncertain), s.uncovered, s.unattributedBound, s.unattributedUncertain,
+		slices.Sorted(maps.Keys(s.bound)), slices.Sorted(maps.Keys(s.uncertain)), s.uncovered, s.unattributedBound, s.unattributedUncertain,
 		s.unprobed, s.unsettled, s.unsettledPending, socketProbeCaller())
-}
-
-func sortedKeys(m map[int]string) []int {
-	pids := make([]int, 0, len(m))
-	for pid := range m {
-		pids = append(pids, pid)
-	}
-	sort.Ints(pids)
-	return pids
 }
 
 // possibleSocketOwners is the socket-absent refusal's list of who could
@@ -338,14 +319,14 @@ func possibleSocketOwnersBySweep(s socketSweep) (servers, boundUnidentified, uni
 	if s.unprobed {
 		unidentified = append(unidentified, 0)
 	}
-	for _, pid := range sortedSweepOwners(s.bound) {
+	for _, pid := range slices.Sorted(maps.Keys(s.bound)) {
 		if tmuxServerIdentified(pid) {
 			servers = append(servers, pid)
 		} else {
 			boundUnidentified = append(boundUnidentified, pid)
 		}
 	}
-	others := append(sortedKeys(s.uncertain), s.uncovered...)
+	others := append(slices.Sorted(maps.Keys(s.uncertain)), s.uncovered...)
 	sort.Ints(others)
 	// A pid can sit in two buckets — an undecidable spelling for a process
 	// whose coverage also failed — and is named once, not per bucket.

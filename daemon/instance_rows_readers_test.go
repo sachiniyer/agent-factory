@@ -41,7 +41,7 @@ func TestAccountLimitEvidenceReusesThePollsParse(t *testing.T) {
 		return &session.Instance{ID: d.ID, Title: d.Title}, nil
 	}
 	t.Cleanup(func() { fromInstanceDataForRefresh = prev })
-	_, _, _, _, err := refreshDaemonInstances(nil)
+	_, _, _, _, _, err := refreshDaemonInstances(nil)
 	require.NoError(t, err)
 
 	freshInstanceRowDecodes.Store(0)

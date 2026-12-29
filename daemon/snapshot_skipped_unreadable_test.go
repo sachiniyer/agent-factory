@@ -170,7 +170,7 @@ func TestRefreshDaemonInstances_ReportsNewerSchemaRepoWithItsOwnReason(t *testin
 		StoreName: config.InstancesFileName, Path: path, FileVersion: 99, SupportedVersion: config.InstancesSchemaVersion,
 	})
 
-	_, _, skipped, _, err := refreshDaemonInstances(nil)
+	_, _, skipped, _, _, err := refreshDaemonInstances(nil)
 	require.NoError(t, err)
 	require.Equal(t, []SkippedRepo{{RepoID: "newer-r", Reason: SkippedRepoReasonNewerSchemaInstancesJSON}}, skipped)
 }
@@ -193,7 +193,7 @@ func TestRefreshDaemonInstances_ReportsUnreadableRepo(t *testing.T) {
 	require.NoError(t, config.SaveRepoInstances("unreadable-r", hiddenJSON))
 	stageUnreadableRepoForRefresh(t, "unreadable-r")
 
-	got, _, skipped, reread, err := refreshDaemonInstances(nil)
+	got, _, skipped, reread, _, err := refreshDaemonInstances(nil)
 	require.NoError(t, err, "one unreadable repo must not fail the whole load")
 	require.Equal(t, []SkippedRepo{{RepoID: "unreadable-r", Reason: SkippedRepoReasonUnreadableInstancesJSON}}, skipped)
 	require.Equal(t, map[string]bool{"valid-r": true}, reread,

@@ -665,6 +665,12 @@ export class SplitView {
     return (this.focusedId ? this.panes.get(this.focusedId)?.term?.voiceTarget : null) ?? null;
   }
 
+  /** The focused pane's terminal for the phone's Add photo button (#8927);
+   *  null for a pane with no terminal that takes images. */
+  focusedPhotoTarget(): ((files: File[]) => void) | null {
+    return (this.focusedId ? this.panes.get(this.focusedId)?.term?.photoTarget() : null) ?? null;
+  }
+
   /** Takes the keyboard away from every pane (back to rail nav). */
   blur(): void {
     // An explicit blur revokes a queued keyboard handoff (#6576): a detach,

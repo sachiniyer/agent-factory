@@ -28,7 +28,7 @@ tmp="${RUNNER_TEMP:-$(mktemp -d)}"
 daemon_pkg="$(go list ./daemon/)" || exit 1
 
 # Every package but daemon, dealt alternately between the shards. Captured into a variable and checked,
-# never piped straight into mapfile: a pipe drops go list's exit status, and
+# never piped straight into the read loop below: a pipe drops go list's exit status, and
 # an empty list would make `go test` run only the module root, so a shard could
 # go green without the other packages ever running (#8839 review).
 if ! all_pkgs="$(go list ./...)"; then
@@ -60,7 +60,13 @@ if [ -z "$mine" ]; then
   echo "::error::shard $shard was dealt no packages besides $daemon_pkg."
   exit 1
 fi
-mapfile -t others <<< "$mine"
+# A read loop, not mapfile: macOS runs this script's tests under its system
+# bash 3.2, which has no mapfile (#8884). $mine is non-empty (checked above),
+# so others is never empty and "${others[@]}" is safe under set -u there too.
+others=()
+while IFS= read -r pkg; do
+  others+=("$pkg")
+done <<< "$mine"
 
 # The same -race build the run below uses, so listing costs no extra compile.
 go test -race -list '.*' ./daemon/ > "$tmp/daemon-all.txt" || exit 1

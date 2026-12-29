@@ -3,6 +3,7 @@ package config
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"strconv"
@@ -32,7 +33,16 @@ type InstanceRowsWrite struct {
 	// cache can tell whether it described exactly those bytes.
 	Read     json.RawMessage
 	Replaced map[int]json.RawMessage
+	// Appended is the row AppendRepoInstanceRow added after the stored rows,
+	// as its caller encoded it; nil for a replacement.
+	Appended json.RawMessage
 }
+
+// ErrInstanceRowsNotCurrent is AppendRepoInstanceRow's refusal of a file it
+// cannot append to row by row: missing, empty, not provably at the current
+// schema, or holding a row whose key it cannot read. Nothing was written; the
+// caller takes the whole-file writer, UpdateRepoInstances.
+var ErrInstanceRowsNotCurrent = errors.New("instances file is not provably current; append through the whole-file writer")
 
 // UpdateRepoInstanceRows replaces whole rows of one repo's instances file, under
 // the same lock and atomic write as UpdateRepoInstances (#6976). fn receives
@@ -46,6 +56,41 @@ type InstanceRowsWrite struct {
 // that is not provably at the current schema takes the ordinary migrating read
 // and is written back whole through SaveRepoInstances.
 func UpdateRepoInstanceRows(repoID string, fn func(keys []InstanceRowKey) (map[int]json.RawMessage, error)) (InstanceRowsWrite, error) {
+	return updateRepoInstanceRows(repoID, func(keys []InstanceRowKey, _ []json.RawMessage) (map[int]json.RawMessage, error) {
+		return fn(keys)
+	})
+}
+
+// AppendRepoInstanceRow adds one row after the stored rows of a current-schema
+// file, under the same lock and atomic write as UpdateRepoInstances (#8861).
+// fn receives every stored row's key and returns the row to append, or nil to
+// write nothing. As with UpdateRepoInstanceRows, only the new row is encoded,
+// and the file is byte for byte what UpdateRepoInstances writes for the same
+// rows when they are in the form af writes them.
+//
+// Any file it cannot prove current it refuses with ErrInstanceRowsNotCurrent
+// before calling fn, so those files keep the whole-file writer's bytes.
+func AppendRepoInstanceRow(repoID string, fn func(keys []InstanceRowKey) (json.RawMessage, error)) (InstanceRowsWrite, error) {
+	return rewriteRepoInstanceRows(repoID, true, func(keys []InstanceRowKey, _ []json.RawMessage) (map[int]json.RawMessage, json.RawMessage, error) {
+		row, err := fn(keys)
+		return nil, row, err
+	})
+}
+
+// updateRepoInstanceRows is UpdateRepoInstanceRows with each stored row's
+// bytes beside its key, for a writer that patches a field the key does not
+// carry.
+func updateRepoInstanceRows(repoID string, fn func(keys []InstanceRowKey, rows []json.RawMessage) (map[int]json.RawMessage, error)) (InstanceRowsWrite, error) {
+	return rewriteRepoInstanceRows(repoID, false, func(keys []InstanceRowKey, rows []json.RawMessage) (map[int]json.RawMessage, json.RawMessage, error) {
+		replacements, err := fn(keys, rows)
+		return replacements, nil, err
+	})
+}
+
+// rewriteRepoInstanceRows is the body of both row writers: fn returns the
+// replacement rows by index and a row to append. appendOnly refuses a file
+// that is not provably current, before fn runs.
+func rewriteRepoInstanceRows(repoID string, appendOnly bool, fn func(keys []InstanceRowKey, rows []json.RawMessage) (map[int]json.RawMessage, json.RawMessage, error)) (InstanceRowsWrite, error) {
 	path, err := repoInstancesPath(repoID)
 	if err != nil {
 		return InstanceRowsWrite{}, err
@@ -71,6 +116,9 @@ func UpdateRepoInstanceRows(repoID string, fn func(keys []InstanceRowKey) (map[i
 			lastInstanceRowsWrite.Delete(path)
 		}
 		current := ownBytes || ProveJSONSchemaVersion(data, InstancesSchemaVersion)
+		if appendOnly && !current {
+			return ErrInstanceRowsNotCurrent
+		}
 		var array json.RawMessage
 		if current {
 			array, err = instancesArrayInCurrentEnvelope(data)
@@ -86,6 +134,9 @@ func UpdateRepoInstanceRows(repoID string, fn func(keys []InstanceRowKey) (map[i
 			rows, ok = splitValidJSONArray(array)
 		}
 		if !ok {
+			if appendOnly {
+				return ErrInstanceRowsNotCurrent
+			}
 			rows = nil
 			if err := json.Unmarshal(array, &rows); err != nil {
 				return fmt.Errorf("%w: instances must be a JSON array: %v", errInstancesSchemaContent, err)
@@ -94,11 +145,14 @@ func UpdateRepoInstanceRows(repoID string, fn func(keys []InstanceRowKey) (map[i
 		keys := make([]InstanceRowKey, len(rows))
 		for i, row := range rows {
 			if err := readInstanceRowKey(row, &keys[i]); err != nil {
+				if appendOnly {
+					return ErrInstanceRowsNotCurrent
+				}
 				return fmt.Errorf("%w: instance row %d: %v", errInstancesSchemaContent, i, err)
 			}
 		}
-		replacements, err := fn(keys)
-		if err != nil || len(replacements) == 0 {
+		replacements, appended, err := fn(keys, rows)
+		if err != nil || (len(replacements) == 0 && appended == nil) {
 			return err
 		}
 		for i, row := range replacements {
@@ -113,6 +167,13 @@ func UpdateRepoInstanceRows(repoID string, fn func(keys []InstanceRowKey) (map[i
 			}
 			rows[i] = indented.Bytes()
 		}
+		if appended != nil {
+			var indented bytes.Buffer
+			if err := json.Indent(&indented, appended, "    ", "  "); err != nil {
+				return fmt.Errorf("appended instance row: %w", err)
+			}
+			rows = append(rows, indented.Bytes())
+		}
 		if !current {
 			out, err := json.Marshal(rows)
 			if err != nil {
@@ -125,7 +186,7 @@ func UpdateRepoInstanceRows(repoID string, fn func(keys []InstanceRowKey) (map[i
 			return err
 		}
 		lastInstanceRowsWrite.Store(path, out)
-		written = InstanceRowsWrite{Before: before, After: statRepoFileSignature(path), Data: out, Instances: spliced, Read: array, Replaced: replacements}
+		written = InstanceRowsWrite{Before: before, After: statRepoFileSignature(path), Data: out, Instances: spliced, Read: array, Replaced: replacements, Appended: appended}
 		return nil
 	})
 	if err != nil {

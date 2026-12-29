@@ -4,7 +4,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"sort"
+	"maps"
+	"slices"
 	"strings"
 
 	"github.com/spf13/cobra"
@@ -296,7 +297,7 @@ var hostsListCmd = &cobra.Command{
 		if err != nil {
 			return hostsFailJSON(cmd, fmt.Errorf("cannot read the host list: %w", err))
 		}
-		names := sortedKeys(hosts)
+		names := slices.Sorted(maps.Keys(hosts))
 		entries := make([]hostListEntry, 0, len(names))
 		for _, n := range names {
 			entries = append(entries, hostListEntry{Name: n, Host: hosts[n], Default: n == def})
@@ -319,15 +320,6 @@ var hostsListCmd = &cobra.Command{
 		fmt.Fprintln(out, "run `af hosts check` to probe them")
 		return nil
 	},
-}
-
-func sortedKeys(m map[string]config.HostConfig) []string {
-	out := make([]string, 0, len(m))
-	for k := range m {
-		out = append(out, k)
-	}
-	sort.Strings(out)
-	return out
 }
 
 var hostsCheckCmd = &cobra.Command{

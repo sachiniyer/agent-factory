@@ -81,7 +81,7 @@ session "foo" exists in multiple projects: /repos/alpha, /repos/beta — pass --
 
 Against a remote daemon (`--daemon-url`/`AF_DAEMON_URL`) **every `af sessions` verb is routed to that daemon** — it never falls back to the local socket and never spawns a local daemon, and a mutation whose outcome is uncertain (the request may have landed and only the reply been lost) is reported as such rather than re-sent. The transport is uniform; what differs is what each verb needs you to name:
 
-- **Reads and title-scoped verbs** — `list`, `get`, `watch`, `preview`, `attach`, `kill`, `archive`, `restore`, `send-prompt`, `retry-limit`, `handoff`, tab create/delete/rename/reorder — ignore the current directory rather than sending it as a scope, since it names a repo on *your* machine, not the daemon's. A bare title resolves across the remote's projects.
+- **Reads and title-scoped verbs** — `list`, `get`, `watch`, `preview`, `attach`, `kill`, `archive`, `restore`, `reparent`, `send-prompt`, `retry-limit`, `handoff`, tab create/delete/rename/reorder — ignore the current directory rather than sending it as a scope, since it names a repo on *your* machine, not the daemon's. A bare title resolves across the remote's projects.
 - **`create` and `backends` require `--repo`** naming a path on the *daemon's* host, sent as typed and resolved there — absolute or `~/`, anything else refused. All `af projects` verbs follow the target the same way (a `<path>` argument is a daemon-host path sent as typed, and `delete` requires an explicit one).
 - **Refused against a remote target** — `send-prompt --all` and `--create` (broadcast targets and create-time repo resolution are computed on this machine). `whoami` resolves the shell it runs in, so a remote target changes nothing for it. `archive --self` is not refused against a remote daemon: it archives the session a sandbox credential is bound to (the daemon reports it), and is refused only when the credential names no caller — an operator token, or a daemon older than `SnapshotResponse.Caller` that reports no caller field at all.
 - **`prune`** — follows the targeted daemon, but against a remote takes only `--all`: a `--repo` or current-directory scope resolves against *this* machine's checkouts and could name a different project on the remote.
@@ -124,6 +124,8 @@ af sessions kill <title>                                  # permanently destroy 
 af sessions kill --id <stable-id>                         # same, targeted by the session's stable id
 af sessions kill --forget-record <title>                  # drop ONLY af's record for a session af cannot kill; nothing on disk touched
 af sessions restore <title>                               # restore an archived/lost/dead session
+af sessions reparent <title> --to <parent>                # move a session and everything below it under <parent> (same project)
+af sessions reparent <title> --top                        # move it to the top layer; a stored report_to is unchanged
 af sessions prune --older-than 720h [--all]               # list disk reclaimable from old archives (dry run — af writes nothing)
 af sessions prune --older-than 720h --apply [--yes]       # delete the worktrees the plan lists (branch kept; row stays a pruned tombstone)
 af sessions prune --id <stable-id> --older-than 30d --apply --yes  # one session; exits non-zero naming the reason if it is skipped

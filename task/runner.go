@@ -185,6 +185,13 @@ func (t instanceReadinessTarget) ClaudeActiveLimitReset(now time.Time, banner st
 	return t.inst.ClaudeActiveLimitReset(now, banner)
 }
 
+// ClaudeRefusalStanding forwards whether the session's own Claude transcript,
+// readable for this run and account, shows a standing refusal — the evidence
+// that overrules a screen reading its limit message as history (#8890).
+func (t instanceReadinessTarget) ClaudeRefusalStanding(now time.Time) bool {
+	return t.inst.ClaudeTranscriptWall(now).Confirmed
+}
+
 type readinessClock struct {
 	after     func(time.Duration) <-chan time.Time
 	newTicker func(time.Duration) (<-chan time.Time, func())
@@ -455,7 +462,13 @@ func limitParkError(detector LimitDetector, content, agent string, target Readin
 	if z, ok := target.(agentZoneTarget); ok && !z.AgentZoneKnown() {
 		sight = detector.SightZoneUnknown // #8753: not the daemon's zone
 	}
-	if s := sight(content, agent, now); s.Hit {
+	s := sight(content, agent, now)
+	if standing, ok := s.Standing(); ok {
+		if src, ok := target.(claudeRefusalTarget); ok && src.ClaudeRefusalStanding(now) {
+			s = standing // the transcript overrules the screen's "history" (#8890)
+		}
+	}
+	if s.Hit {
 		err := &LimitReachedError{
 			ResetAt:      s.ResetAt,
 			Evidence:     s.Evidence,
@@ -500,6 +513,14 @@ type recordedLimitWallTarget interface {
 // tmux targets have no transcript and simply do not — the pane parse stands.
 type claudeLimitResetTarget interface {
 	ClaudeActiveLimitReset(now time.Time, banner string) (time.Time, bool)
+}
+
+// claudeRefusalTarget is the optional capability a ReadinessTarget exposes
+// when the session's own Claude transcript can show a standing refusal for this
+// run and account (#8890). session.Instance implements it; bare tmux targets
+// do not, and the screen's reading stands.
+type claudeRefusalTarget interface {
+	ClaudeRefusalStanding(now time.Time) bool
 }
 
 // expiredRecordedLimitWall reports whether err is a LimitReachedError whose

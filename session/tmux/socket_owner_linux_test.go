@@ -4,9 +4,11 @@ package tmux
 
 import (
 	"errors"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -243,7 +245,7 @@ func TestSocketOwnerSweepStaysDeterminateBesideANonDumpableProcess(t *testing.T)
 		claimed := socketClaimedBySweep(neverBound, sweep)
 		t.Logf("claim sweep %d: claimed=%v unprobed=%v uncovered=%v bound=%v uncertain=%v unattributed=%d/%d",
 			attempt, claimed, sweep.unprobed, sweep.uncovered,
-			sortedSweepOwners(sweep.bound), sortedKeys(sweep.uncertain),
+			slices.Sorted(maps.Keys(sweep.bound)), slices.Sorted(maps.Keys(sweep.uncertain)),
 			sweep.unattributedBound, sweep.unattributedUncertain)
 
 		// The fixture among the claim's causes — uncovered, or tied to

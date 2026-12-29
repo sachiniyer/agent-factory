@@ -48,7 +48,7 @@ func TestAPrimedSnapshotFromBeforeADarkStretchIsReprobedNotLoaded(t *testing.T) 
 			unknownOnLoadForAll(t)
 			seedRows(t, "repo-a", deferredRow("slow", "/projects/alpha"))
 			key := daemonInstanceKey("repo-a", "slow")
-			existing, _, _, _, err := refreshDaemonInstances(nil)
+			existing, _, _, _, _, err := refreshDaemonInstances(nil)
 			require.NoError(t, err)
 			expireAllDeferrals(t)
 
@@ -66,7 +66,7 @@ func TestAPrimedSnapshotFromBeforeADarkStretchIsReprobedNotLoaded(t *testing.T) 
 				return &session.Instance{ID: d.ID, Title: d.Title}, nil
 			}
 
-			existing, _, _, _, err = refreshDaemonInstances(existing)
+			existing, _, _, _, _, err = refreshDaemonInstances(existing)
 			require.NoError(t, err)
 			require.Len(t, probes, 1, "precondition: the expired deferral starts a probe")
 			probes[0]() // answers after its pass, priming the snapshot
@@ -77,14 +77,14 @@ func TestAPrimedSnapshotFromBeforeADarkStretchIsReprobedNotLoaded(t *testing.T) 
 			loadAllRepoInstancesForRefresh = func() (config.RepoInstancesPollResult, error) { return dark.load(prevLoad) }
 			t.Cleanup(func() { loadAllRepoInstancesForRefresh = prevLoad })
 			for pass := 0; pass < stretch; pass++ {
-				if next, _, _, _, rerr := refreshDaemonInstances(existing); rerr == nil {
+				if next, _, _, _, _, rerr := refreshDaemonInstances(existing); rerr == nil {
 					existing = next
 				}
 			}
 			require.Empty(t, loadedWith, "precondition: the row did not load during the stretch")
 			loadAllRepoInstancesForRefresh = prevLoad
 
-			refreshed, _, _, _, err := refreshDaemonInstances(existing)
+			refreshed, _, _, _, _, err := refreshDaemonInstances(existing)
 			require.NoError(t, err)
 			for _, rc := range loadedWith {
 				require.NotSame(t, stale, rc, "a row whose repo was dark for %d passes never loads from the snapshot primed before them", stretch)
@@ -94,7 +94,7 @@ func TestAPrimedSnapshotFromBeforeADarkStretchIsReprobedNotLoaded(t *testing.T) 
 
 			probes[1]()
 			require.Len(t, primed, 2)
-			refreshed, _, _, _, err = refreshDaemonInstances(refreshed)
+			refreshed, _, _, _, _, err = refreshDaemonInstances(refreshed)
 			require.NoError(t, err)
 			require.NotNil(t, refreshed[key], "the row loads once the fresh probe answers")
 			require.Len(t, loadedWith, 1)

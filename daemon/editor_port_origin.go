@@ -79,11 +79,17 @@ type editorPortOrigins struct {
 	webServed map[int]bool
 	// framers is, per owner, the web UI origins that minted its bootstraps, most
 	// recent first and at most maxFramersPerOwner: the only pages besides the port
-	// itself that may frame it (frameAncestors). In memory, like the keys.
+	// itself that may frame it (frameAncestors). Persisted with the allocation, so
+	// a pane still loads after a restart (#8915). invalidate drops them in memory
+	// only; an owner that still holds its port gets the same origins back from the
+	// store after a restart.
 	framers map[string][]string
 	loaded  bool
 	servers map[int]*http.Server
 	keys    map[string]string
+	// keyless is, per web tab owner, the key its keyless entry hands out (#8915).
+	// Apart from keys, so it counts only while the install needs no token.
+	keyless map[string]string
 	boots   map[string]editorBootstrap
 	now     func() time.Time
 	// listen is a seam so tests need not bind a pool port.
@@ -99,6 +105,7 @@ func newEditorPortOrigins() *editorPortOrigins {
 		framers:   map[string][]string{},
 		servers:   map[int]*http.Server{},
 		keys:      map[string]string{},
+		keyless:   map[string]string{},
 		boots:     map[string]editorBootstrap{},
 		now:       time.Now,
 		listen: func(port int) (net.Listener, error) {
@@ -128,6 +135,9 @@ type editorPortStoreDoc struct {
 	// never takes one. Remembered for good, so a restart cannot forget a port a
 	// still-open preview page might reach.
 	WebServed []int `json:"web_served,omitempty"`
+	// Framers is the web UI origins that may frame each owner's port (#8915),
+	// validated on load by the rule allowFramer writes with. No key is stored.
+	Framers map[string][]string `json:"framers,omitempty"`
 }
 
 // loadLocked reads the persisted allocation once. A missing file is empty.
@@ -164,6 +174,14 @@ func (e *editorPortOrigins) loadLocked() error {
 			for _, p := range doc.WebServed {
 				e.webServed[p] = true
 			}
+			for owner, list := range doc.Framers {
+				if _, ok := e.alloc[owner]; !ok {
+					continue
+				}
+				if valid := validFramers(list); len(valid) > 0 {
+					e.framers[owner] = valid
+				}
+			}
 		}
 	}
 	// A web tab's port is web-served whatever the file says, so a store written by
@@ -196,6 +214,14 @@ func (e *editorPortOrigins) saveLocked() error {
 		doc.WebServed = append(doc.WebServed, p)
 	}
 	slices.Sort(doc.WebServed)
+	for owner, list := range e.framers {
+		if _, ok := e.alloc[owner]; ok && len(list) > 0 {
+			if doc.Framers == nil {
+				doc.Framers = map[string][]string{}
+			}
+			doc.Framers[owner] = list
+		}
+	}
 	data, err := json.Marshal(doc)
 	if err != nil {
 		return err
@@ -436,14 +462,19 @@ func (e *editorPortOrigins) sessionForPort(port int) (string, bool) {
 
 // keyLocked returns the session's key, minting it on first use.
 func (e *editorPortOrigins) keyLocked(sessionID string) (string, error) {
-	if k := e.keys[sessionID]; k != "" {
+	return mintKeyLocked(e.keys, sessionID)
+}
+
+// mintKeyLocked returns keys[owner], minting it on first use.
+func mintKeyLocked(keys map[string]string, owner string) (string, error) {
+	if k := keys[owner]; k != "" {
 		return k, nil
 	}
 	k, err := generateToken()
 	if err != nil {
 		return "", err
 	}
-	e.keys[sessionID] = k
+	keys[owner] = k
 	return k, nil
 }
 
@@ -503,6 +534,7 @@ func (e *editorPortOrigins) invalidate(sessionID string) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	delete(e.keys, sessionID)
+	delete(e.keyless, sessionID)
 	delete(e.framers, sessionID)
 	for tok, b := range e.boots {
 		if b.sessionID == sessionID {
@@ -512,23 +544,25 @@ func (e *editorPortOrigins) invalidate(sessionID string) {
 }
 
 // keyMatchesAny reports whether any presented value (cookieValues) equals
-// owner's stored key.
-func (e *editorPortOrigins) keyMatchesAny(owner string, presented []string) bool {
-	e.mu.Lock()
-	key := e.keys[owner]
-	e.mu.Unlock()
-	return anyMatches(key, presented)
+// owner's stored key, or with keyless its keyless entry's key.
+func (e *editorPortOrigins) keyMatchesAny(owner string, presented []string, keyless bool) bool {
+	_, ok := e.keyIfPresented(owner, presented, keyless)
+	return ok
 }
 
-// keyIfPresented returns owner's key when one of presented matches it.
-func (e *editorPortOrigins) keyIfPresented(owner string, presented []string) (string, bool) {
+// keyIfPresented returns owner's key when one of presented matches it. With
+// keyless, the key its keyless entry handed out counts too (#8915).
+func (e *editorPortOrigins) keyIfPresented(owner string, presented []string, keyless bool) (string, bool) {
 	e.mu.Lock()
-	key := e.keys[owner]
+	key, free := e.keys[owner], e.keyless[owner]
 	e.mu.Unlock()
-	if !anyMatches(key, presented) {
-		return "", false
+	if anyMatches(key, presented) {
+		return key, true
 	}
-	return key, true
+	if keyless && anyMatches(free, presented) {
+		return free, true
+	}
+	return "", false
 }
 
 // anyMatches reports whether any presented value equals want, comparing each in
@@ -640,6 +674,11 @@ func (cs *controlServer) editorPortHandler(port int, w http.ResponseWriter, r *h
 		writeEditorPortProbePage(w)
 		return
 	}
+	keys := cookieValues(r, editorPortCookieName(port))
+	// A web tab on an install that needs no token also enters without a key
+	// (#8915); keyless is read per request, so turning the token on applies to the
+	// next one.
+	keyless := webTab && m.webTabNeedsNoToken()
 	if r.URL.Path == editorPortBootstrapPath && r.Method == http.MethodGet {
 		key, ok := m.editorPorts.consumeBootstrap(r.URL.Query().Get("t"), sid)
 		if !ok {
@@ -649,53 +688,29 @@ func (cs *controlServer) editorPortHandler(port int, w http.ResponseWriter, r *h
 			// iframe reloads it from its src). Enter exactly as a first use would,
 			// epoch check and next included (#8819). Without the key the URL
 			// is worth nothing and is refused as before.
-			key, ok = m.editorPorts.keyIfPresented(sid, cookieValues(r, editorPortCookieName(port)))
+			key, ok = m.editorPorts.keyIfPresented(sid, keys, keyless)
 			if !ok {
+				if keyless {
+					cs.enterWebTabKeyless(w, r, port, sid, bootstrapNext(r.URL.Query().Get("next")))
+					return
+				}
 				writePoolPortExpired(w, http.StatusForbidden, webTab)
 				return
 			}
 		}
-		epoch := m.editorPorts.epochFor(port)
-		secure := requestIsHTTPS(r)
-		http.SetCookie(w, &http.Cookie{
-			Name:     editorPortCookieName(port),
-			Value:    key,
-			Path:     "/",
-			HttpOnly: true,
-			Secure:   secure,
-			SameSite: http.SameSiteStrictMode,
-			MaxAge:   30 * 24 * 3600,
-		})
-		// The epoch cookie records which owner of this port the browser's storage
-		// belongs to. Long-lived on purpose: expiring it would clear a session's own
-		// editor state for nothing.
-		http.SetCookie(w, &http.Cookie{
-			Name:     editorPortEpochCookieName(port),
-			Value:    epoch,
-			Path:     "/",
-			HttpOnly: true,
-			Secure:   secure,
-			SameSite: http.SameSiteStrictMode,
-			MaxAge:   400 * 24 * 3600,
-		})
-		w.Header().Set("Cache-Control", "no-store")
-		w.Header().Set("Referrer-Policy", "no-referrer")
 		// A web tab enters at its target's own path (#8816); an editor at its root.
 		next := "/"
 		if webTab {
 			next = bootstrapNext(r.URL.Query().Get("next"))
 		}
-		if anyMatches(epoch, cookieValues(r, editorPortEpochCookieName(port))) {
-			http.Redirect(w, r, next, http.StatusSeeOther)
-			return
-		}
-		// First visit, or this port has been reassigned since: whatever this browser
-		// holds for the origin belongs to a previous session's editor (or to nobody),
-		// and the new session's editor must not inherit it.
-		writeEditorPortClearPage(w, webTab, next)
+		enterPoolPort(w, r, port, key, m.editorPorts.epochFor(port), next, webTab)
 		return
 	}
-	if !m.editorPorts.keyMatchesAny(sid, cookieValues(r, editorPortCookieName(port))) {
+	if !m.editorPorts.keyMatchesAny(sid, keys, keyless) {
+		if keyless {
+			cs.enterWebTabKeyless(w, r, port, sid, bootstrapNext(r.URL.RequestURI()))
+			return
+		}
 		writePoolPortExpired(w, http.StatusUnauthorized, webTab)
 		return
 	}
@@ -867,4 +882,43 @@ func writeEditorPortClearPage(w http.ResponseWriter, webTab bool, next string) {
 	_, _ = fmt.Fprintf(w, `<!doctype html><meta charset="utf-8"><title>Opening %s…</title>`+
 		`<noscript><meta http-equiv="refresh" content="0;url=%s"></noscript>`+
 		`<p>Opening %s…</p><script>%s</script>`, what, html.EscapeString(next), what, script)
+}
+
+// enterPoolPort is the bootstrap's entry, once the browser has earned key: the key
+// and epoch cookies, then next, through the clear page when the browser's storage
+// for this origin may belong to a previous owner of the port. The keyless entry
+// of a web tab (#8915) runs the same steps.
+func enterPoolPort(w http.ResponseWriter, r *http.Request, port int, key, epoch, next string, webTab bool) {
+	secure := requestIsHTTPS(r)
+	http.SetCookie(w, &http.Cookie{
+		Name:     editorPortCookieName(port),
+		Value:    key,
+		Path:     "/",
+		HttpOnly: true,
+		Secure:   secure,
+		SameSite: http.SameSiteStrictMode,
+		MaxAge:   30 * 24 * 3600,
+	})
+	// The epoch cookie records which owner of this port the browser's storage
+	// belongs to. Long-lived on purpose: expiring it would clear a session's own
+	// editor state for nothing.
+	http.SetCookie(w, &http.Cookie{
+		Name:     editorPortEpochCookieName(port),
+		Value:    epoch,
+		Path:     "/",
+		HttpOnly: true,
+		Secure:   secure,
+		SameSite: http.SameSiteStrictMode,
+		MaxAge:   400 * 24 * 3600,
+	})
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Referrer-Policy", "no-referrer")
+	if anyMatches(epoch, cookieValues(r, editorPortEpochCookieName(port))) {
+		http.Redirect(w, r, next, http.StatusSeeOther)
+		return
+	}
+	// First visit, or this port has been reassigned since: whatever this browser
+	// holds for the origin belongs to a previous session's editor (or to nobody),
+	// and the new session's editor must not inherit it.
+	writeEditorPortClearPage(w, webTab, next)
 }

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { gzipSync } from "node:zlib";
-export const keys = ["raw_bytes", "gzip_bytes", "lazy_raw_bytes", "lazy_gzip_bytes", "mermaid_raw_bytes", "mermaid_gzip_bytes", "codeblocks_raw_bytes", "codeblocks_gzip_bytes", "taskform_raw_bytes", "taskform_gzip_bytes", "movemodal_raw_bytes", "movemodal_gzip_bytes", "first_terminal_ms", "echo_ms", "rail_ms", "load_shift", "snapshot_shift", "frame_ms", "key_render_ms"];
+export const keys = ["raw_bytes", "gzip_bytes", "lazy_raw_bytes", "lazy_gzip_bytes", "mermaid_raw_bytes", "mermaid_gzip_bytes", "codeblocks_raw_bytes", "codeblocks_gzip_bytes", "taskform_raw_bytes", "taskform_gzip_bytes", "movemodal_raw_bytes", "movemodal_gzip_bytes", "maillist_raw_bytes", "maillist_gzip_bytes", "configview_raw_bytes", "configview_gzip_bytes", "imagepaste_raw_bytes", "imagepaste_gzip_bytes", "sessiondialogs_raw_bytes", "sessiondialogs_gzip_bytes", "first_terminal_ms", "echo_ms", "rail_ms", "load_shift", "snapshot_shift", "frame_ms", "key_render_ms"];
 
 export function summarize(runs) {
   assert.equal(runs.length, 3, "exactly three runs required");
@@ -36,12 +36,17 @@ export function regressions(metrics, budgets) {
 // loads the first time a task form opens; it left the shell to make room
 // there, and its own pair keeps the Docs chunk's budget as tight as it was.
 // lazy/move-modal.js (#8656) is the same: the move dialog loads the first time
-// one opens, under its own pair.
+// one opens, under its own pair, and so does lazy/mail-list.js (#8235), loaded
+// the first time "Mail from agents" opens, and lazy/config-view.js (#8901), the
+// Configuration view, loaded the first time it is shown. lazy/image-paste.js
+// (#8902) loads the first time an image is pasted, dropped or picked, and
+// lazy/session-dialogs.js (#8899) the first time a hand-off, proposal or "Move
+// under…" dialog opens; each under its own pair.
 export function bundleBytes(files) {
-  const sum = { raw_bytes: 0, gzip_bytes: 0, lazy_raw_bytes: 0, lazy_gzip_bytes: 0, mermaid_raw_bytes: 0, mermaid_gzip_bytes: 0, codeblocks_raw_bytes: 0, codeblocks_gzip_bytes: 0, taskform_raw_bytes: 0, taskform_gzip_bytes: 0, movemodal_raw_bytes: 0, movemodal_gzip_bytes: 0 };
+  const sum = { raw_bytes: 0, gzip_bytes: 0, lazy_raw_bytes: 0, lazy_gzip_bytes: 0, mermaid_raw_bytes: 0, mermaid_gzip_bytes: 0, codeblocks_raw_bytes: 0, codeblocks_gzip_bytes: 0, taskform_raw_bytes: 0, taskform_gzip_bytes: 0, movemodal_raw_bytes: 0, movemodal_gzip_bytes: 0, maillist_raw_bytes: 0, maillist_gzip_bytes: 0, configview_raw_bytes: 0, configview_gzip_bytes: 0, imagepaste_raw_bytes: 0, imagepaste_gzip_bytes: 0, sessiondialogs_raw_bytes: 0, sessiondialogs_gzip_bytes: 0 };
   for (const [path, bytes] of files) {
     const parts = path.split(/[\\/]/);
-    const prefix = parts[0] === "lazy" ? (parts[1].startsWith("mermaid") ? "mermaid_" : parts[1].startsWith("codeblocks") ? "codeblocks_" : parts[1].startsWith("task-form") ? "taskform_" : parts[1].startsWith("move-modal") ? "movemodal_" : "lazy_") : "";
+    const prefix = parts[0] === "lazy" ? (parts[1].startsWith("mermaid") ? "mermaid_" : parts[1].startsWith("codeblocks") ? "codeblocks_" : parts[1].startsWith("task-form") ? "taskform_" : parts[1].startsWith("move-modal") ? "movemodal_" : parts[1].startsWith("mail-list") ? "maillist_" : parts[1].startsWith("config-view") ? "configview_" : parts[1].startsWith("image-paste") ? "imagepaste_" : parts[1].startsWith("session-dialogs") ? "sessiondialogs_" : "lazy_") : "";
     sum[`${prefix}raw_bytes`] += bytes.length;
     sum[`${prefix}gzip_bytes`] += gzipSync(bytes, { level: 9 }).length;
   }

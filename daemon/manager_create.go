@@ -549,6 +549,11 @@ func (m *Manager) createSession(ctx context.Context, req CreateSessionRequest) (
 		m.mu.Lock()
 		defer m.mu.Unlock()
 		m.instances[key] = instance
+		if p, ok := m.pendingCreates[key]; ok && p.ParentID != data.ParentID { // a kill moved this pending row up (#8899)
+			instance.SetParentID(p.ParentID)
+			data.ParentID = p.ParentID
+		}
+		m.noteTreeRowsLocked()
 		if err := appendInstanceData(repo.ID, data); err != nil {
 			delete(m.instances, key)
 			return err
@@ -801,7 +806,9 @@ func (m *Manager) reserveCreateWithWorktreeAdmission(req CreateSessionRequest, h
 		return nil, "", nil, nil, err
 	}
 
-	diskData, err := loadRepoInstanceData(repo.ID)
+	// From the parse refreshLocked just made, not a second decode of the
+	// file under m.mu (#8861).
+	diskData, err := repoRowsViaPoll(repo.ID)
 	if err != nil {
 		return nil, "", nil, nil, err
 	}

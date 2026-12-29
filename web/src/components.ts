@@ -7,6 +7,8 @@ import { icon } from "./icon.js";
 import type { ITheme } from "@xterm/xterm";
 import { phoneMedia } from "./phone.js";
 import { voiceButton, type VoiceTarget } from "./voice-input.js";
+import { pickImages } from "./terminal-keybar.js";
+import { flashNotice } from "./flash_notice.js";
 
 /** A disclosure owns only visibility and focus; callers own the operations.
  * Responsive callers may keep the panel inline by returning false from enabled. */
@@ -164,7 +166,7 @@ export function applyTerminalPlacement(el: Pick<HTMLElement, "textContent" | "ti
 }
 
 /** One stable title/tab row; patching it never reparents a terminal. */
-export function terminalChrome(opts: { title: string; placement?: { detail: string; remote: boolean }; copyLink(): void; handoff(): void; proposal(): void; retry(): void; markDelivered(): void; clearAttention(): void; newTab(kind: "shell" | "vscode"): void; closePane?(): void; fontSizeStep?(delta: number): void; voiceTarget?(): VoiceTarget | null }) {
+export function terminalChrome(opts: { mailFocus?(): HTMLElement | null; title: string; placement?: { detail: string; remote: boolean }; copyLink(): void; handoff(): void; proposal(): void; retry(): void; markDelivered(): void; clearAttention(): void; newTab(kind: "shell" | "vscode"): void; closePane?(): void; fontSizeStep?(delta: number): void; voiceTarget?(): VoiceTarget | null; photoTarget?(): ((files: File[]) => void) | null }) {
   const menu = actionsDisclosure("More session actions");
   menu.trigger.replaceChildren(icon("ellipsis"));
   menu.trigger.title = "More session actions";
@@ -240,6 +242,7 @@ export function terminalChrome(opts: { title: string; placement?: { detail: stri
   // in the app bar, never this row: the tab strip is the row's only flexible
   // item, so any button here would come out of the tabs.
   const voice = voiceButton("af-ghost af-term-action af-term-voice", () => opts.voiceTarget?.() ?? null);
+  const photo = photoButton(() => opts.photoTarget?.() ?? null);
   // The session's answered `af ask` history (#8793): a button the shell mounts
   // beside the voice button, shown only while the session has answered a
   // question. Its list opens over the terminal like this row's other menus —
@@ -259,20 +262,67 @@ export function terminalChrome(opts: { title: string; placement?: { detail: stri
   // is then stopped, so the key that closed the list never reaches a terminal.
   // Capture phase on the document: it runs before any focused element's
   // handler. Only while the list is open; every other Esc is untouched.
+  // Mail agents sent the human (#8235): a plain button, no count or badge.
+  const mail = actionsDisclosure("Mail from agents");
+  mail.trigger.className = "af-ghost af-term-action af-term-mail";
+  mail.trigger.title = "Mail from agents";
+  mail.trigger.replaceChildren(icon("mail"));
+  mail.el.className += " af-term-mail-wrap";
+  mail.panel.className += " af-mail-menu";
+  // Phone: the button yields to the title; this entry (in More) opens the list.
+  const mailEntry = action("Mail from agents", "af-term-mail-entry", () => {});
+  menu.panel.append(mailEntry);
+  // Phone (#8927): the top row has no room for a second new-tab button, so New
+  // VS Code tab lives here instead, with the same action and availability.
+  const newVSCodeEntry = action("New VS Code tab", "af-term-new-vscode-entry", () => opts.newTab("vscode"));
+  newVSCodeEntry.hidden = true;
+  menu.panel.append(newVSCodeEntry);
   const answeredEscape = (event: KeyboardEvent) => {
-    if (event.key !== "Escape" || answered.panel.hidden) return;
+    if (event.key !== "Escape") return;
+    const open = !answered.panel.hidden ? answered : !mail.panel.hidden ? mail : null;
+    if (!open) return;
     event.preventDefault();
     event.stopPropagation();
-    answered.close();
+    open.close();
+    // Back to a shown control: the button, else (phone) the menu holding the entry.
+    if (open === mail) ([mail.trigger, menu.trigger, opts.mailFocus?.()].find((el) => el && el.offsetParent !== null) ?? mail.trigger).focus();
   };
   document.addEventListener("keydown", answeredEscape, true);
   const head = h("div", { class: "af-term-head" }, titleBox, tabs, newTabs, attention.el, fontDecrease, fontIncrease, retry, menu.el);
-  return { head, title, placement, tabs, attention, voice: voice.button, answered, answeredEscape, retry, deliver, handoff, proposal, closePane, actions, newTabs, newTerminal, newVSCode, docsShortcuts, tabUnavailable, menu,
+  // One place shows the new-tab kinds, so the row's VS Code button and its
+  // phone menu entry always show and hide together (#8930).
+  const offerNewTabs = (kinds: readonly string[]) => {
+    newTerminal.hidden = !kinds.includes("shell");
+    newVSCode.hidden = newVSCodeEntry.hidden = !kinds.includes("vscode");
+  };
+  return { head, title, placement, tabs, attention, voice: voice.button, photo, answered, mail, mailEntry, answeredEscape, retry, deliver, handoff, proposal, closePane, actions, newTabs, newTerminal, newVSCode, newVSCodeEntry, offerNewTabs, docsShortcuts, tabUnavailable, menu,
     dispose: () => {
-      voice.dispose(); voice.button.parentNode?.removeChild(voice.button); menu.dispose();
+      voice.dispose(); voice.button.parentNode?.removeChild(voice.button); photo.parentNode?.removeChild(photo); menu.dispose();
       answered.dispose(); answered.el.parentNode?.removeChild(answered.el);
+      mail.dispose(); mail.el.parentNode?.removeChild(mail.el);
       document.removeEventListener("keydown", answeredEscape, true);
     } };
+}
+
+export const PHOTO_NO_TERMINAL = "Add photo pastes into a session's terminal — select its terminal tab first.";
+
+/** The phone's Add photo button (#8927): one tap opens the system picker and
+ *  the chosen images go into the terminal that was focused at the tap, through
+ *  the image paste path (#8902). A static icon; the shell shows it only in the
+ *  phone's top row, beside the microphone. */
+export function photoButton(target: () => ((files: File[]) => void) | null): HTMLButtonElement {
+  const button = h("button", { type: "button", class: "af-ghost af-term-action af-term-photo", title: "Add photo" }, icon("image-plus"));
+  button.setAttribute("aria-label", "Add photo");
+  // A pressed mouse button must not take the keyboard from the terminal.
+  button.addEventListener("mousedown", (event) => event.preventDefault());
+  button.addEventListener("click", () => {
+    // Bound now: the picker blurs the terminal, and its answer may come back
+    // after the page was hidden; the images still go to this tab.
+    const send = target();
+    if (send) pickImages(send);
+    else flashNotice(PHOTO_NO_TERMINAL);
+  });
+  return button;
 }
 
 /** The answered-history button's tooltip and accessible name (#8793). */
@@ -280,27 +330,62 @@ export function answeredLabel(total: number): string {
   return `Answered questions (${total})`;
 }
 
+/** Shown by the first press on a phone chip too narrow to show its reason. */
+export const ATTENTION_PRESS_AGAIN = "press again to dismiss";
+/** The narrow chip button's name until its first press has shown the reason. */
+export const ATTENTION_SHOW = "Show attention request";
+const ATTENTION_DISMISS = "Dismiss attention request";
+
 /** The agent's open request for the user. Only the × clears it, so looking at the
- *  session or focusing its pane never dismisses it by accident. */
+ *  session or focusing its pane never dismisses it by accident.
+ *
+ *  Below 360px (#8930) the chip is one 44px button showing its bell, not the ×,
+ *  so it reads as "needs attention" rather than "close". There the first press
+ *  shows the reason and a second press within the notice's 2.5s dismisses it;
+ *  the button's name says what the next press does. */
 export function attentionChip(onDismiss: () => void) {
   const label = h("span", { class: "af-term-attention-label" }, "Attention");
-  const dismiss = h("button", { type: "button", class: "af-term-attention-dismiss", title: "Dismiss attention request" }, icon("x"));
-  dismiss.setAttribute("aria-label", "Dismiss attention request");
-  dismiss.addEventListener("click", (event) => { event.stopPropagation(); dismiss.blur(); onDismiss(); });
+  const narrowBell = icon("bell", "af-term-attention-bell af-term-attention-narrow");
+  const dismiss = h("button", { type: "button", class: "af-term-attention-dismiss" }, icon("x", "af-term-attention-x"), narrowBell);
+  let armed = 0;
+  // The bell shows only where the reason does not; elsewhere one press dismisses.
+  const narrow = () => getComputedStyle(narrowBell).display !== "none";
+  const relabel = () => {
+    const name = armed || !narrow() ? ATTENTION_DISMISS : ATTENTION_SHOW;
+    if (dismiss.getAttribute("aria-label") === name) return;
+    dismiss.setAttribute("aria-label", name);
+    dismiss.title = name;
+  };
+  const disarm = () => { clearTimeout(armed); armed = 0; relabel(); };
+  dismiss.addEventListener("click", (event) => {
+    event.stopPropagation();
+    if (!armed && narrow()) {
+      flashNotice(`${el.title} · ${ATTENTION_PRESS_AGAIN}`);
+      armed = setTimeout(disarm, 2500) as unknown as number;
+      relabel();
+      return;
+    }
+    disarm(); dismiss.blur(); onDismiss();
+  });
   const el = h("div", { class: "af-term-attention", role: "status" }, icon("bell", "af-term-attention-bell"), label, dismiss);
   el.hidden = true;
   // dismissable is false when only an open `af ask` question (#8448) raises the
   // chip: answering the question is what clears it, so there is nothing to dismiss.
   const patch = (on: boolean, reason: string, dismissable = true) => {
+    if (!on || !dismissable) disarm();
     el.hidden = !on;
     dismiss.hidden = !dismissable;
     const title = reason ? `Needs attention: ${reason}` : "Needs attention";
     if (el.title !== title) {
+      disarm(); // a new reason has not been shown yet
       el.title = title;
       // The phone app bar shows the bell and × only, so the words live here.
       el.setAttribute("aria-label", title);
     }
+    if (on) relabel();
   };
+  dismiss.setAttribute("aria-label", ATTENTION_DISMISS);
+  dismiss.title = ATTENTION_DISMISS;
   return { el, dismiss, patch };
 }
 

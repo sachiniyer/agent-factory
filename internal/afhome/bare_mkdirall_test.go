@@ -6,10 +6,11 @@ import (
 	"go/parser"
 	"go/token"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
 	"runtime"
-	"sort"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -111,7 +112,7 @@ var allowedBareMkdirAll = map[string]struct {
 func TestNoBareMkdirAllUnderTheAFHome(t *testing.T) {
 	found := collectOSDirectoryCalls(t, "MkdirAll")
 
-	for _, site := range sortedKeys(found) {
+	for _, site := range slices.Sorted(maps.Keys(found)) {
 		positions := found[site]
 		allowed, ok := allowedBareMkdirAll[site]
 		if !ok {
@@ -143,7 +144,7 @@ func TestNoBareMkdirAllUnderTheAFHome(t *testing.T) {
 		}
 	}
 
-	for _, site := range sortedKeys(allowedBareMkdirAll) {
+	for _, site := range slices.Sorted(maps.Keys(allowedBareMkdirAll)) {
 		if _, ok := found[site]; !ok {
 			t.Errorf("%s: allowlisted in allowedBareMkdirAll but no bare os.MkdirAll is there any more. "+
 				"Remove the entry — a stale allowlist silently covers whatever moves in next.", site)
@@ -180,7 +181,7 @@ var auditedMkdir = map[string]struct {
 
 func TestAuditedMkdirSites(t *testing.T) {
 	found := collectOSDirectoryCalls(t, "Mkdir")
-	for _, site := range sortedKeys(found) {
+	for _, site := range slices.Sorted(maps.Keys(found)) {
 		positions := found[site]
 		audited, ok := auditedMkdir[site]
 		if !ok {
@@ -200,7 +201,7 @@ func TestAuditedMkdirSites(t *testing.T) {
 				site, audited.sites, len(positions), audited.reason)
 		}
 	}
-	for _, site := range sortedKeys(auditedMkdir) {
+	for _, site := range slices.Sorted(maps.Keys(auditedMkdir)) {
 		if _, ok := found[site]; !ok {
 			t.Errorf("%s: listed in auditedMkdir but no os.Mkdir is there any more. Remove the stale entry.", site)
 		}
@@ -358,13 +359,4 @@ func testFileName() string {
 		return "internal/afhome/bare_mkdirall_test.go"
 	}
 	return filepath.Base(file)
-}
-
-func sortedKeys[V any](m map[string]V) []string {
-	keys := make([]string, 0, len(m))
-	for k := range m {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	return keys
 }

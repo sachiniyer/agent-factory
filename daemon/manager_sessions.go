@@ -162,6 +162,9 @@ func (m *Manager) killSessionRequestedBy(req KillSessionRequest, requester strin
 		m.info().Printf("kill of session %q skipped: current instance identity changed before teardown", req.Title)
 		return resolved, nil
 	}
+	if m.movedWhileWaiting(key, instance) {
+		return session.InstanceData{}, errMovedWhileKillWaited(req.Title)
+	}
 	// The pending-prune fence is asked HERE, inside the claim and the op lock (#5189).
 	if err := m.killPruneFence(repoID, title, instance); err != nil {
 		return session.InstanceData{}, err
@@ -587,7 +590,9 @@ func (m *Manager) sendPromptAttempt(ctx context.Context, req SendPromptRequest, 
 		return session.PromptCouldNotConfirm, notAttempted(fmt.Errorf("target session %q was deleted; prompt not delivered", req.Title))
 	}
 	if current != instance {
-		if instance.ID != "" && current.ID != "" && current.ID != instance.ID {
+		// Without a stable id the pointer is the only proof of identity, so a
+		// replaced id-less row is refused too (#8911, trackedUnderOpLock's rule).
+		if instance.ID == "" || current.ID != instance.ID {
 			return session.PromptCouldNotConfirm, notAttempted(fmt.Errorf("target session %q changed while preparing prompt; prompt not delivered", req.Title))
 		}
 		instance = current
@@ -670,6 +675,16 @@ func (m *Manager) sendPromptAttempt(ctx context.Context, req SendPromptRequest, 
 	// arrived, the record this send opened is retired below — a pre-existing
 	// dispatch is never this send's to close.
 	dispatch, dispatchOpened := m.openSendDispatch(repoID, instance, req)
+	// A prompt from automation is not the user's answer, and neither is the work
+	// it starts (#8926): spend the request's idle spell before the byte crosses,
+	// so no Running edge or work evidence it causes can clear the request. Any
+	// verdict counts — an unconfirmed send may have arrived. A proven miss is
+	// not undone: with no automated turn, no Ready edge re-arms the spell, so
+	// the user's first turn of work only re-arms it and their second clears it.
+	// Their own prompt, a typed line or a dismissal still clear it at once.
+	if answered != nil && automatedSend(req) {
+		instance.NoteAutomatedPrompt(answered.SetAt)
+	}
 	// Deliver through the agent-server (#1592 Phase 2 PR4), not the tmux-shaped
 	// Backend method — the daemon's delivery path is runtime-agnostic. SendPrompt
 	// is the reliable command path automated deliveries need. This crosses the
@@ -687,6 +702,7 @@ func (m *Manager) sendPromptAttempt(ctx context.Context, req SendPromptRequest, 
 		}
 		return session.PromptNotDelivered, notAttempted(fmt.Errorf("%w: %w; %s", errSendWithdrawn, err, notDeliveredMarker))
 	}
+	noteRequestRaisedDuringSend(instance, req, answered)
 	status = m.promoteUnverifiedSend(instance, status, err, confirmation)
 	m.armUnverifiedSendAfter(repoID, instance, req.TaskID, status, err, confirmation, attemptedAt)
 	// An unproven send to a remote whose host has stopped answering wakes it
@@ -733,11 +749,12 @@ func (m *Manager) sendPromptAttempt(ctx context.Context, req SendPromptRequest, 
 		}
 		return status, fmt.Errorf("failed to send prompt: %w", err)
 	}
-	if !req.TaskOrigin && status == session.PromptDelivered {
+	if !automatedSend(req) && status == session.PromptDelivered {
 		// A delivered prompt is the user's answer, same as a keystroke into the
-		// pane — and the only answer a client with no PTY input can send. Task
-		// deliveries are automation, not the user, and PromptNotDelivered (which
-		// returns nil) means the answer never arrived. The ambiguous nil-error
+		// pane — and the only answer a client with no PTY input can send. A
+		// prompt from another session, a task or a mail nudge is automation, not
+		// the user (#8926), and PromptNotDelivered (which returns nil) means the
+		// answer never arrived. The ambiguous nil-error
 		// verdicts (PromptSentUnverified, PromptCouldNotConfirm) prove the RPC
 		// completed, not that the pane received the text, so they must not clear
 		// the request — only a proven delivery settles the obligation.

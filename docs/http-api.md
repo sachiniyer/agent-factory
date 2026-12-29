@@ -470,6 +470,35 @@ moved projects in between. Omitting `expect` (or sending `enforce: false`) skips
 the check, which is what a caller with no project context does — existing
 clients are unaffected.
 
+### Session tree
+
+A session created by another session records its creator in `parent_id`
+(the creator's stable id); `parent` is that id's title, resolved on each read.
+Session rows also carry `shown_under`: the stable id of the nearest ancestor
+that is not archived, absent at the top layer. Group a tree by `shown_under`,
+not `parent_id`. While a parent is archived its children show under its own
+nearest live ancestor, and they return under it once it is restored. The
+daemon resolves `shown_under` against every row it holds, including archived
+rows a live-only snapshot leaves out. A `parent_id` that names a session that
+no longer exists reads as the top layer, and so does a loop or a chain deeper
+than 64. `Snapshot` rows and every `session.*` row event carry the field.
+
+`POST /v1/ReparentSession` moves a session, with everything below it, under
+another session of its project or to the top layer. Name the session with `id`
+(or `title` and `repo_id`), and set exactly one of `parent_id`, `parent` (a
+title in the same project) or `top: true`; anything else is `400`. A move under
+the session itself or one of its descendants, or under a session in another
+project, is `409`, and a parent that names no session is `404` — the same
+refusals as `CreateSession`'s `parent`. The reply is `{"instance": <row>}`, and
+a move to where the session already sits changes nothing. A stored `report_to`
+is never changed; a row recorded before `report_to` existed stores none, and its
+effective `report_to` follows its current parent, as it always has. The tree grants no authority: a sandbox credential may move any
+session of its own project.
+
+Killing a session moves its children up one layer: they take its `parent_id`,
+or the top layer. Archiving rewrites nothing. Every row whose `parent`,
+`parent_id` or `shown_under` changes is announced as `session.updated`.
+
 ### Session state names
 
 The `<session>` objects above spell three of their enums twice, on purpose
@@ -1011,12 +1040,16 @@ mailbox's 10,000 unhandled-message cap.
 
 ### Web notifications
 
-A device that opts in from the web app gets a notification when a session
+A device subscribed from the web app gets a notification when a session
 starts to need the user, and the app's icon shows how many do (#8796). The
+web app subscribes by default (#8901): on a device that never chose, it asks
+the browser for permission at the first tap after sign-in, and a device that
+turned notifications off, or refused, is not asked again (see
+[Notifications on your phone](web.md#notifications-on-your-phone)). The
 daemon sends them itself with Web Push (RFC 8291 encryption, RFC 8292 VAPID):
 the push service (Apple, Google, Mozilla) carries the message encrypted for
 the device and sees neither the title nor the text. Nothing is contacted until
-a device opts in.
+a device's browser allows notifications and subscribes.
 
 | Route | Request | Response `data` |
 |-------|---------|-----------------|

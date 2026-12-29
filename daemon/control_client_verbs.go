@@ -362,6 +362,16 @@ func SetAttention(req SetAttentionRequest) (SetAttentionResponse, error) {
 	return resp, nil
 }
 
+// ReparentSession asks the daemon to move a session in the tree
+// (`af sessions reparent`).
+func ReparentSession(req ReparentSessionRequest) (ReparentSessionResponse, error) {
+	var resp ReparentSessionResponse
+	if err := callDaemon("ReparentSession", req, &resp); err != nil {
+		return ReparentSessionResponse{}, err
+	}
+	return resp, nil
+}
+
 // SetProjectColor asks the daemon to set or clear a registered project's
 // display color (`af projects color`).
 func SetProjectColor(req SetProjectColorRequest) (config.Project, error) {

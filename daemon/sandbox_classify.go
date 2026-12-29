@@ -328,6 +328,7 @@ var sandboxResponseTypes = map[string]reflect.Type{
 	"/v1/Snapshot":                 reflect.TypeFor[SnapshotResponse](),
 	"/v1/SendPrompt":               reflect.TypeFor[SendPromptResponse](),
 	"/v1/SetAttention":             reflect.TypeFor[SetAttentionResponse](),
+	"/v1/ReparentSession":          reflect.TypeFor[ReparentSessionResponse](),
 	"/v1/ArchiveSession":           reflect.TypeFor[ArchiveSessionResponse](),
 	"/v1/CreateSession":            reflect.TypeFor[CreateSessionResponse](),
 	"/v1/CreateTab":                reflect.TypeFor[CreateTabResponse](),

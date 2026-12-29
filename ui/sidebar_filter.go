@@ -132,13 +132,14 @@ func (s *Sidebar) SetRailStatesShown(shown map[tree.RailState]bool) {
 		// Re-home the cursor before the rebuild: the row it rests on is going
 		// (an exempt selection the change hid, or a released archived pin), so
 		// move it to the first shown row before the flatter list clamps the
-		// stale index onto the wrong row.
+		// stale index onto the wrong row. The first row drawn, not the first in
+		// list order: a child is drawn under its parent (#8919).
 		instances := s.proj.GetInstances()
 		live, archived, _ := s.railPartition(instances, nil)
 		target := -1
 		switch {
 		case len(live) > 0:
-			target = live[0]
+			target = live[s.sessionTreeRows(instances, live)[0].Index]
 		case len(archived) > 0:
 			target = archived[0]
 		}

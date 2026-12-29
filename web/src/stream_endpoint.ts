@@ -26,6 +26,9 @@ export interface StreamEndpoint {
    *  which gets the Shift+Enter→LF newline (clipboard.ts). A shell/process tab does
    *  not. */
   composerNewline: boolean;
+  /** The session a pasted or dropped image is saved for (#8902); absent where
+   *  there is none (the config assistant), and images are then not taken. */
+  imageSession?: string;
 }
 
 /**
@@ -38,6 +41,7 @@ export interface StreamEndpoint {
 export function sessionStreamEndpoint(sessionId: string, tabId: string, tab: number): StreamEndpoint {
   return {
     composerNewline: tab === 0,
+    imageSession: sessionId,
     url(token, since) {
       const base = `${wsScheme()}//${window.location.host}/v1/sessions/${encodeURIComponent(sessionId)}/stream`;
       const params = new URLSearchParams();

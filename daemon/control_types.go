@@ -377,6 +377,13 @@ type SendPromptRequest struct {
 	// another session's pane opens a dispatch on its target — the completion
 	// contract's send edge. Empty for the operator's own send.
 	SessionID string `json:"session_id,omitempty"`
+	// Automated is daemon-internal provenance for a prompt the daemon composes
+	// and sends by itself, such as the proposal brief, that is neither a task
+	// delivery nor TaskOrigin automation (TaskOrigin also changes the
+	// usage-limit fence). Like TaskOrigin it rides the in-process call only, so
+	// no client can set it. Such a prompt never answers an attention request
+	// (#8926).
+	Automated bool `json:"-"`
 }
 
 type SendPromptResponse struct {

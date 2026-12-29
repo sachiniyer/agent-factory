@@ -264,7 +264,7 @@ func (b ordinalTabBinding) resize(rows, cols uint16) error {
 //
 // Package-level rather than a controlServer method: it uses no controlServer
 // state, and the headless agent-server binds the exact same decision
-// (agentserver_headless.go's streamHandler) — one selection rule, two servers.
+// (agentserver_headless_ws.go's streamHandler) — one selection rule, two servers.
 //
 // A legacy ?tab=<idx> to an OFF-BOX session is translated, not forwarded: the
 // ordinal names a slot in the DAEMON's roster, which a reorder permutes without

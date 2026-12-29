@@ -18,8 +18,10 @@ package daemon
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -662,7 +664,7 @@ func absentRootBelongingRefusal(repoID, repoPath string, suspects []absentRootSu
 		}
 		clauses = append(clauses, fmt.Sprintf(
 			"af could not finish asking what repository session(s) %v belong to (%s) — retry the delete once that settles",
-			names(transients), strings.Join(sortedKeys(reasons), "; ")))
+			names(transients), strings.Join(slices.Sorted(maps.Keys(reasons)), "; ")))
 	}
 	if len(persistents) > 0 {
 		parts := make([]string, 0, len(persistents))
@@ -732,13 +734,4 @@ func absentRootEscapedReports(suspects []absentRootSuspect) string {
 			titlesOf(other), suspectRemedies(other)))
 	}
 	return strings.Join(parts, "; ")
-}
-
-func sortedKeys(set map[string]struct{}) []string {
-	keys := make([]string, 0, len(set))
-	for k := range set {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	return keys
 }

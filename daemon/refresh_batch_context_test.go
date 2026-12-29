@@ -36,7 +36,7 @@ func TestRefreshLoadsAProjectsRowsThroughOneContext(t *testing.T) {
 		require.NoError(t, config.SaveRepoInstances(repoID, raw))
 	}
 
-	_, _, _, _, err := refreshDaemonInstances(nil)
+	_, _, _, _, _, err := refreshDaemonInstances(nil)
 	require.NoError(t, err)
 	require.Len(t, seen["/proj/a"], 3)
 	require.Len(t, seen["/proj/b"], 3)

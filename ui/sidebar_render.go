@@ -119,7 +119,7 @@ func (s *Sidebar) measureVisibleRows() (rows []string, heights []int, totalLines
 		default:
 			// An instance row — live (SectionInstances) or archived (SectionArchived,
 			// flat #1028). Both index GetInstances() by ItemIndex.
-			rows[i] = s.renderInstance(item.ItemIndex, isSelected)
+			rows[i] = s.renderInstance(item.ItemIndex, isSelected, item.Tree)
 		}
 		heights[i] = lipgloss.Height(rows[i])
 		totalLines += heights[i]
@@ -464,12 +464,14 @@ func (s *Sidebar) renderHeader(kind SidebarSectionKind, selected bool) string {
 		lipgloss.Place(w, 1, lipgloss.Left, lipgloss.Center, text))
 }
 
-func (s *Sidebar) renderInstance(idx int, selected bool) string {
+func (s *Sidebar) renderInstance(idx int, selected bool, mark tree.TreeMark) string {
 	instances := s.proj.GetInstances()
 	if idx < 0 || idx >= len(instances) {
 		return ""
 	}
 	inst := instances[idx]
+	s.renderer.SetTreeMark(mark)
+	defer s.renderer.SetTreeMark(tree.TreeMark{})
 	return s.renderer.Render(inst, idx+1, selected, s.proj.NumRepos() > 1, s.instanceExpanded(inst))
 }
 
@@ -493,6 +495,8 @@ func (s *Sidebar) renderTabRow(item SidebarItem, selected bool) string {
 		// its pane already says "Pane is dead" (#7944 review R5).
 		dead = tabs[item.TabIndex].Kind == session.TabKindShell && tabs[item.TabIndex].Exit != nil
 	}
+	s.renderer.SetTreeMark(item.Tree)
+	defer s.renderer.SetTreeMark(tree.TreeMark{})
 	return s.renderer.RenderTab(labels[item.TabIndex], item.TabIndex+1,
 		item.TabIndex == len(labels)-1, selected, s.proj.FindOpenPane(inst, item.TabIndex) != nil, dead)
 }

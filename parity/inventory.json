@@ -661,6 +661,25 @@
       "notes": "Agents set it with `af sessions attention --self`, as the af skill teaches. Closed by the TUI half of #5461: the rail row paints a static bang in theme.Roles().Attention (the TUI has no animation, #1766) where the web blinks its dot, guards on the same live-only predicate the web's hasAttention applies — exported as tree.AttentionShown so the mark, the dismiss hint, and the fleet count share one rule — and leads the detail with the reason — outranking the ordinary idle detail, yielding to unreachable/restore reports, collapsed to glyph-only on unselected rows like the web's tooltip model. Clear rules stay daemon-owned and surface-agnostic: a submitted line on the agent pane (daemon/attention.go attentionClearingBinding wraps every client's PTY write path), `!` on the TUI row or the dismiss control in the web session header (web/src/components.ts terminalChrome) — both keyed to the request shown — or a Running edge after the agent went idle (session/attention.go noteAttentionLivenessLocked)."
     },
     {
+      "id": "session.reparent",
+      "title": "Move a session, with everything below it, in the session tree",
+      "tui": {
+        "status": "yes",
+        "pointer": "app/handle_move_under.go handleMoveUnder (M, Move under…: Top layer or a live session of the project, minus itself and the sessions below it, from ui/sidebar_session_tree.go MoveUnderTargets) → reparentThroughDaemon (ReparentSession with parent_id or top); a refusal shows the daemon's text. The list nests by shown_under (ui/tree/session_tree.go Layout via ui/sidebar_session_tree.go sessionTreeRows), folded by default; z folds and unfolds (ui/sidebar_session_tree.go ToggleTreeFold)."
+      },
+      "web": {
+        "status": "yes",
+        "pointer": "web/src/reparent_modal.ts reparentModal — \"Move under…\" in a live session's action menu (web/src/ui.ts sessionActionButtons → web/src/index.ts openReparentModal) → reparentSession (web/src/reparent_modal.ts: ReparentSession with parent_id or top); the rail nests by shown_under (web/src/session_tree.ts sessionTree), folded by default; →/← fold and unfold (web/src/nav.ts)."
+      },
+      "cli": {
+        "status": "yes",
+        "pointer": "api/sessions_reparent.go newSessionsReparentCmd (af sessions reparent <title> --to <parent> | --top) → daemon ReparentSession RPC (daemon/reparent.go); refusals exit 2 like create's --parent; af sessions list/get print parent, parent_id and shown_under."
+      },
+      "verdict": "parity",
+      "issue": "#8899",
+      "notes": "All three slices of #8899 are in: the daemon verb, the shown_under row projection and the CLI (#8905), the web tree and its Move under… dialog (#8906), and the TUI tree and M (#8909). Both lists group by the daemon's shown_under, fold by default, and count and mark what is folded. Deliberate differences: the TUI folds with z, because →/← already expand and collapse its tab rows; the web keeps opened rows per browser (localStorage af-tree-open), the TUI for one run, and a TUI row opened to show the selection stays open for that run."
+    },
+    {
       "id": "session.attention.signal",
       "title": "Signal that sessions need you while the app is out of sight",
       "tui": {
@@ -1363,6 +1382,24 @@
       "notes": "The TUI and web reach this by typing into the live terminal rather than via the SendPrompt RPC; same user capability, different transport. In the agent tab, the web maps bare Shift+Enter to LF/Ctrl+J for a multiline composer while plain Enter remains the submitting CR; shell/process tabs retain xterm's native Enter handling."
     },
     {
+      "id": "session.paste-image",
+      "title": "Paste an image into a session's agent",
+      "tui": {
+        "status": "n/a",
+        "pointer": ""
+      },
+      "web": {
+        "status": "yes",
+        "pointer": "web/src/terminal.ts paste/dragover/drop on a session terminal; web/src/terminal-keybar.ts Choose photo and pickImages; web/src/components.ts photoButton (Add photo); web/src/image_paste.ts pasteImages"
+      },
+      "cli": {
+        "status": "no",
+        "pointer": ""
+      },
+      "verdict": "deliberate",
+      "notes": "#8902. POST /v1/PasteImage (daemon/control_server_paste_image.go) saves the image on the agent's machine, outside the worktree, and answers its path; the client then pastes that path, which Claude Code and Codex attach as an image. The web UI takes a paste, a drop, the phone Paste key, Choose photo and the phone's Add photo button (#8927) (web/src/image_paste.ts, a lazy chunk). A terminal hands af no image data, so the TUI has nothing to send: docs/tui.md says to put the file on the agent's machine and paste its path. A CLI user already has the file on disk and pastes its path the same way."
+    },
+    {
       "id": "session.send-prompt.broadcast",
       "title": "Broadcast one prompt to many sessions (--all/--all-repos)",
       "tui": {
@@ -2006,8 +2043,8 @@
         "pointer": ""
       },
       "web": {
-        "status": "no",
-        "pointer": ""
+        "status": "partial",
+        "pointer": "web/src/mail_list.ts MailList/readHumanMail: the read-only 'Mail from agents' list behind the session top bar's button (web/src/components.ts terminalChrome mail, web/src/ui.ts mountMail) → POST /v1/ListMail as human, scoped by repo_path"
       },
       "cli": {
         "status": "yes",
@@ -2015,7 +2052,7 @@
       },
       "verdict": "deliberate",
       "issue": "#8235",
-      "notes": "PR 2 of the agent-mailbox epic built the store under <AF home>/mail/<repoID>/; PR 7 admitted all four routes to the sandbox callback scope, so the verbs follow --daemon-url/AF_DAEMON_URL like the other routed verbs — a bound credential is its bound session (exactly the identity a local session of the project holds), an operator credential the sessionless human. The web cell is 'no' rather than a gap: the browser reaches these routes only after the epic's web milestone wires a browser caller's identity. The tui cell is n/a — the mailbox's surfaces are the operator CLI and the in-pane agent verbs; the design docs scope no TUI mail view. Sender identity is never request-supplied: the daemon stamps `from` from the resolved caller (a bound session's title, or human), so field_coverage records the CLI's `from` as a non-send by contract, not a missing option. Project scope is repo_id where the client knows it — a remote target's --repo may instead ride repo_path verbatim, since this machine's filesystem cannot resolve a path that means something only on the daemon's host (Codex on PR 7)."
+      "notes": "PR 2 of the agent-mailbox epic built the store under <AF home>/mail/<repoID>/; PR 7 admitted all four routes to the sandbox callback scope, so the verbs follow --daemon-url/AF_DAEMON_URL like the other routed verbs — a bound credential is its bound session (exactly the identity a local session of the project holds), an operator credential the sessionless human. The web cell is 'partial' by the owner's decision of 2026-12-27: the web reads, and only reads, the human's mail in the project on screen (ListMail with no session_id, so the daemon reads as human), leaving out the daemon's own notices (from daemon) and questions, which have their own cards; it never checks, marks handled, sends or replies. The tui cell is n/a — the mailbox's surfaces are the operator CLI and the in-pane agent verbs; the design docs scope no TUI mail view. Sender identity is never request-supplied: the daemon stamps `from` from the resolved caller (a bound session's title, or human), so field_coverage records the CLI's `from` as a non-send by contract, not a missing option. Project scope is repo_id where the client knows it — a remote target's --repo may instead ride repo_path verbatim, since this machine's filesystem cannot resolve a path that means something only on the daemon's host (Codex on PR 7)."
     },
     {
       "id": "mail.completion",
@@ -2102,7 +2139,7 @@
       },
       "web": {
         "status": "yes",
-        "pointer": "web/src/notifications.ts NotificationsControl (button + dialog, five states) -> POST /v1/NotificationsKey, NotificationsSubscribe, NotificationsUnsubscribe, NotificationsTest; web/src/sw.js push + notificationclick; web/src/index.ts setBadge"
+        "pointer": "web/src/notifications.ts NotificationsControl (on by default: first-tap ask, stored choice) + web/src/notify_row.ts NotifyRow (Configuration row, five states) -> POST /v1/NotificationsKey, NotificationsSubscribe, NotificationsUnsubscribe, NotificationsTest; web/src/sw.js push + notificationclick; web/src/index.ts setBadge"
       },
       "cli": {
         "status": "n/a",
@@ -2172,6 +2209,7 @@
       "af proposal write": "proposal.docs",
       "af projects color": "project.color",
       "af sessions attention": "session.attention",
+      "af sessions reparent": "session.reparent",
       "af quota": "quota.usage-report",
       "af reset": "install.reset",
       "af sessions archive": "session.archive",
@@ -2281,6 +2319,7 @@
       "POST /v1/RebindProject": "project.rebind",
       "POST /v1/SetProjectColor": "project.color",
       "POST /v1/SetAttention": "session.attention",
+      "POST /v1/ReparentSession": "session.reparent",
       "POST /v1/RebindProjectGuarded": "project.rebind",
       "POST /v1/RemoveTask": "task.remove",
       "POST /v1/RestartTask": "task.restart",
@@ -2288,6 +2327,7 @@
       "POST /v1/ReorderTab": "session.tab.reorder",
       "POST /v1/RestoreArchived": "session.restore",
       "POST /v1/RestoreSession": "session.restore",
+      "POST /v1/PasteImage": "session.paste-image",
       "POST /v1/SendPrompt": "session.send-prompt",
       "POST /v1/ResumeFromLimit": "session.limit-retry",
       "POST /v1/SetConfigValue": "config.write",
@@ -2321,6 +2361,8 @@
       "config_agent": "config-agent",
       "config_editor": "config.write",
       "dismiss_attention": "session.attention",
+      "fold": "tui.navigation",
+      "move_under": "session.reparent",
       "down": "tui.navigation",
       "error_details": "tui.navigation",
       "expand": "tui.navigation",
@@ -2375,6 +2417,7 @@
       "up": "tui.navigation"
     },
     "web_rpcs": {
+      "ListMail": "mail.mailbox",
       "NotificationsKey": "web.notifications",
       "NotificationsSubscribe": "web.notifications",
       "NotificationsTest": "web.notifications",
@@ -2398,6 +2441,7 @@
       "HandoffSessionV2": "session.handoff",
       "CheckSessionMove": "session.handoff.backend",
       "HandoffSessionBackend": "session.handoff.backend",
+      "ReparentSession": "session.reparent",
       "KillSession": "session.kill",
       "ListBackends": "backend.list",
       "ListDirectory": "project.browse",
@@ -2563,6 +2607,7 @@
       "af projects rebind --help": "meta.discovery",
       "af projects color --help": "meta.discovery",
       "af sessions attention --help": "meta.discovery",
+      "af sessions reparent --help": "meta.discovery",
       "af quota --help": "meta.discovery",
       "af reset --force": "install.reset",
       "af reset --help": "meta.discovery",
@@ -2576,6 +2621,8 @@
       "af sessions archive --self": "session.archive",
       "af sessions attention --clear": "session.attention",
       "af sessions attention --reason": "session.attention",
+      "af sessions reparent --to": "session.reparent",
+      "af sessions reparent --top": "session.reparent",
       "af sessions attention --self": "session.attention",
       "af sessions attach --help": "meta.discovery",
       "af sessions backends --help": "meta.discovery",
@@ -2822,6 +2869,24 @@
       "web_rpcs: keyed by RPC method -> json field."
     ],
     "requests": {
+      "ReparentSessionRequest": {
+        "tui": {
+          "parent": {
+            "ok": "The picker knows each target's stable id, so it sends parent_id, as the web does; parent (a title) is the CLI's form of the same target."
+          },
+          "repo_id": {
+            "ok": "The moved session is named by its stable id, which wins over title and repo_id; the target resolves in that session's own project."
+          }
+        },
+        "cli": {
+          "id": {
+            "ok": "The CLI names the session by <title> inside its lookup scope (title + repo_id), like every other title-scoped session verb; the stable id is the web's key."
+          },
+          "parent_id": {
+            "ok": "--to takes a title, sent as parent and resolved by the daemon inside the moved session's project; parent_id is the web's stable-id form of the same target."
+          }
+        }
+      },
       "SetAttentionRequest": {
         "tui": {
           "reason": {
@@ -3476,6 +3541,34 @@
       }
     },
     "web_rpcs": {
+      "ReparentSession": {
+        "parent": {
+          "ok": "The web names the new parent by its stable id (parent_id), as the contract on #8899 asks: titles can repeat after a kill. parent (a title) is the CLI's selector."
+        }
+      },
+      "ListMail": {
+        "from": {
+          "ok": "The list shows every agent's mail to the human; it filters out the daemon's notices in the browser, which a single from value cannot express."
+        },
+        "limit": {
+          "ok": "ListMail's limit keeps the oldest matching messages, and most of a busy project's mail to human is daemon notices the list leaves out, so a limit before the filter could show an empty list; the web reads all and filters (web/src/mail_list.ts)."
+        },
+        "repo_id": {
+          "ok": "The web names the project by the repo root its session rows carry (worktree.repo_path); the daemon resolves it to the same id."
+        },
+        "session_id": {
+          "ok": "The web is the operator: it sends no session_id, so the daemon reads the human's own mailbox."
+        },
+        "since": {
+          "ok": "The list shows all of the human's stored mail; handled mail is compacted after 30 days anyway."
+        },
+        "to": {
+          "ok": "A caller reads only its own mailbox, and the web's is human, the default."
+        },
+        "unhandled": {
+          "ok": "The list is read-only and shows mail whether or not it was handled; nothing in the web marks mail handled."
+        }
+      },
       "AnswerQuestion": {
         "repo_path": {
           "ok": "The web names the question's project by the repo_id the question view carries, which is exact; a path would only be resolved back to that id."

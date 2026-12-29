@@ -478,7 +478,7 @@ func FromInstanceDataWithContext(data InstanceData, rc *RestoreContext) (*Instan
 		// finished run from an interrupted one.
 		taskRunActive:               data.TaskRunActive,
 		BacklogItem:                 data.BacklogItem,
-		provenance:                  provenance{createdBySandbox: data.CreatedBySandbox, createdByOperator: data.CreatedByOperator, creatorAccountEligible: data.CreatorAccountEligible, creatorPushEligible: data.CreatorPushEligible, parentID: data.ParentID, reportTo: data.ReportTo},
+		provenance:                  provenance{createdBySandbox: data.CreatedBySandbox, createdByOperator: data.CreatedByOperator, creatorAccountEligible: data.CreatorAccountEligible, creatorPushEligible: data.CreatorPushEligible, parentID: data.ParentID, reportTo: data.ReportTo, shownUnder: data.ShownUnder},
 		taskRunInterrupted:          data.TaskRunInterrupted && !data.TaskRunActive,
 		taskRunInterruptedByRespawn: data.TaskRunInterrupted && !data.TaskRunActive && data.TaskRunInterruptedByRespawn,
 		taskRunInterruptedAt:        data.TaskRunInterruptedAt,

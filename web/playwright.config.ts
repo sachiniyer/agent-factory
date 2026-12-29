@@ -82,7 +82,9 @@ export default defineConfig({
       // tab-origin-pool rides along too (#8816): the owner's viewer is WebKit (Brave
       // on an iPhone), so the per-tab port pool and its key cookie inside the
       // tab's iframe are proven there, not only in Chromium.
-      testMatch: /(docs-(mermaid|tab-refresh)|tab-origin-pool)\.spec\.ts$/,
+      // photo-button rides along (#8927): an iPhone's picker is WebKit's, and
+      // some Safari versions drop the change event of a detached input.
+      testMatch: /(docs-(mermaid|tab-refresh)|tab-origin-pool|photo-button)\.spec\.ts$/,
     },
   ],
 });

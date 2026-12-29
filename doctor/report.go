@@ -3,7 +3,9 @@ package doctor
 import (
 	"fmt"
 	"io"
+	"maps"
 	"os"
+	"slices"
 	"strings"
 
 	"github.com/charmbracelet/lipgloss"
@@ -739,7 +741,7 @@ func orderedSections(rows []renderRow) []string {
 			delete(present, section)
 		}
 	}
-	for _, section := range sortedKeys(present) {
+	for _, section := range slices.Sorted(maps.Keys(present)) {
 		out = append(out, section)
 	}
 	return out

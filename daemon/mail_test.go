@@ -346,6 +346,22 @@ func TestMailSend_UnknownRecipientNamesTheFleet(t *testing.T) {
 	assert.Equal(t, 404, mailHTTPStatus(t, err))
 }
 
+// A comma-joined list is one unknown title: the local refusal says so, and is
+// otherwise the same text a plain miss gets (#8862).
+func TestMailSend_UnknownRecipientWithACommaSaysOneRecipient(t *testing.T) {
+	f := newMailFixture(t)
+	plain := f.sendErr(t, SendMailRequest{SessionID: f.me.ID, To: "ghost", Body: "x"})
+	require.Error(t, plain)
+	assert.NotContains(t, plain.Error(), mailOneRecipientHint, "a plain miss carries no comma hint")
+
+	listed := f.sendErr(t, SendMailRequest{SessionID: f.me.ID, To: "ghost,peer", Body: "x"})
+	require.Error(t, listed)
+	assert.Equal(t, strings.Replace(plain.Error(), `"ghost" — no session in this project answers to it. `,
+		`"ghost,peer" — no session in this project answers to it. `+mailOneRecipientHint, 1), listed.Error(),
+		"the hint is the only addition to the local text")
+	assert.Equal(t, 404, mailHTTPStatus(t, listed))
+}
+
 func TestMailSend_EmptyGroupsAreRefused(t *testing.T) {
 	f := newMailFixture(t)
 	// No session is idle (fixture sessions are Ready, which classifies

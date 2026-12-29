@@ -19,10 +19,11 @@ package parity
 // session with every test green — the #1970 failure one level down.
 
 import (
+	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
-	"sort"
+	"slices"
 	"testing"
 
 	"github.com/sachiniyer/agent-factory/session"
@@ -104,8 +105,8 @@ func TestWebOperatorKindMirrorsRailKind(t *testing.T) {
 	}
 
 	for kind, goReasons := range goSets {
-		got := sortedKeys(web[kind])
-		want := sortedKeys(goReasons)
+		got := slices.Sorted(maps.Keys(web[kind]))
+		want := slices.Sorted(maps.Keys(goReasons))
 		if len(got) != len(want) {
 			t.Errorf("operatorKind's %q arm covers %v, the shared rail table covers %v — a reason re-buckets a row on one surface only", kind, got, want)
 			continue
@@ -119,16 +120,7 @@ func TestWebOperatorKindMirrorsRailKind(t *testing.T) {
 	}
 	for kind := range web {
 		if _, ok := goSets[kind]; !ok {
-			t.Errorf("operatorKind buckets idle reasons into %q, a rail kind session.RailKind does not define: %v — the shared table and the mirror must grow together", kind, sortedKeys(web[kind]))
+			t.Errorf("operatorKind buckets idle reasons into %q, a rail kind session.RailKind does not define: %v — the shared table and the mirror must grow together", kind, slices.Sorted(maps.Keys(web[kind])))
 		}
 	}
-}
-
-func sortedKeys(m map[string]bool) []string {
-	out := make([]string, 0, len(m))
-	for k := range m {
-		out = append(out, k)
-	}
-	sort.Strings(out)
-	return out
 }

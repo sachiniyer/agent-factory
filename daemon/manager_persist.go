@@ -12,8 +12,43 @@ import (
 	"github.com/sachiniyer/agent-factory/session"
 )
 
+// appendInstanceData adds a create's row. A current file takes the row writer
+// (#8861): only the new row is encoded, every stored row keeps its bytes, and
+// the poll's caches are told about the write, so neither this append (under
+// m.mu, in the create's commit) nor the next poll decodes every row of a large
+// file. A file the row writer will not append to, or one already holding a row
+// with this title (a Loading ghost to replace, or a conflict to report), takes
+// the whole-file path below, which decides as it always has.
 func appendInstanceData(repoID string, data session.InstanceData) error {
 	data = data.ForStorage()
+	row, err := json.Marshal(data)
+	if err != nil {
+		return fmt.Errorf("failed to encode instance %q: %w", data.Title, err)
+	}
+	sameTitle := false
+	written, err := config.AppendRepoInstanceRow(repoID, func(keys []config.InstanceRowKey) (json.RawMessage, error) {
+		for _, key := range keys {
+			if key.Title == data.Title {
+				sameTitle = true
+				return nil, nil
+			}
+		}
+		return row, nil
+	})
+	switch {
+	case err == nil && !sameTitle:
+		refreshRepoFileCache.NoteWrite(repoID, written)
+		refreshRowOutcomes.noteWrite(repoID, written)
+		return nil
+	case err != nil && !errors.Is(err, config.ErrInstanceRowsNotCurrent):
+		return err
+	}
+	return appendInstanceDataWholeFile(repoID, data)
+}
+
+// appendInstanceDataWholeFile is the append that decodes and re-encodes every
+// stored row; appendInstanceData's fallback.
+func appendInstanceDataWholeFile(repoID string, data session.InstanceData) error {
 	return config.UpdateRepoInstances(repoID, func(raw json.RawMessage) (json.RawMessage, error) {
 		var existing []session.InstanceData
 		if err := json.Unmarshal(raw, &existing); err != nil {
@@ -226,6 +261,7 @@ func loadRepoInstanceData(repoID string) ([]session.InstanceData, error) {
 	if err != nil {
 		return nil, err
 	}
+	freshInstanceRowDecodes.Add(1)
 	var data []session.InstanceData
 	if err := json.Unmarshal(raw, &data); err != nil {
 		return nil, fmt.Errorf("failed to parse existing instances: %w", err)

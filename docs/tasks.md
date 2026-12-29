@@ -18,7 +18,7 @@ Tasks are hosted by the agent-factory daemon, which starts automatically wheneve
 
 When `target_session` is set, the session title is looked up in the task's own repo (a same-titled session in an unrelated repo can never receive the prompt). If no session with that title exists at fire time, it is **auto-created** with the task's `project_path`/`program` and the rendered prompt as its initial prompt — same behavior as `af sessions send-prompt --create`.
 
-A targeted task also has a **how**: stored as af mail for the session to read (`deliver: mail`) or typed into the session's composer (`deliver: prompt`). With neither set — the default, and every task written before the field existed — a run is mailed when the target is an existing claude session on this machine, otherwise typed into it (a missing target is created with the prompt) — see [Delivering as mail](#delivering-as-mail). `deliver: prompt` is the way back to typing every run.
+A targeted task also has a **how**: stored as af mail for the session to read (`deliver: mail`) or typed into the session's composer (`deliver: prompt`). With neither set — the default, and every task written before the field existed — a run is mailed when the target is an existing claude session af can wake (on this machine, or in a sandbox that supports it), otherwise typed into it (a missing target is created with the prompt) — see [Delivering as mail](#delivering-as-mail). `deliver: prompt` is the way back to typing every run.
 
 ## Worked examples
 
@@ -148,7 +148,7 @@ The Tasks pane saves when you close it. Until then a toggled (`x`) or edited tas
 | `watch_cmd` | Event trigger — long-running command; each stdout line fires the task (exactly one of `cron_expr` / `watch_cmd`) |
 | `target_session` | Deliver into this session by title (auto-created if missing). Empty = create a new session per fire |
 | `max_concurrent_runs` | Cap on how many sessions this watch task may have in flight at once. `0` (the default) = unlimited. Excess events are queued in order and delivered as sessions finish, rather than spawning more runs (subject to the durable queue's retention limits). Watch tasks with an empty `target_session` only (see [Limiting concurrent sessions](#limiting-concurrent-sessions)) |
-| `deliver` | How a run reaches `target_session`: `mail` stores the rendered prompt as af mail from `task:<id>`, `prompt` types it into the session. Absent (the default) decides per run: mailed when the target is an existing claude session on this machine, otherwise typed into it (a missing target is created with the prompt) (see [Delivering as mail](#delivering-as-mail)). An explicit `mail` requires a `target_session` that can receive mail (not `human`), and its prompt must fit af mail's 64 KiB body limit |
+| `deliver` | How a run reaches `target_session`: `mail` stores the rendered prompt as af mail from `task:<id>`, `prompt` types it into the session. Absent (the default) decides per run: mailed when the target is an existing claude session af can wake (on this machine, or in a sandbox that supports it), otherwise typed into it (a missing target is created with the prompt) (see [Delivering as mail](#delivering-as-mail)). An explicit `mail` requires a `target_session` that can receive mail (not `human`), and its prompt must fit af mail's 64 KiB body limit |
 | `on_complete` | What happens to a session this task spawned once its run finishes: `keep` (the default — leave it in place), `archive`, or `kill`. Rejected on a `target_session` task, whose session exists to be reused (see [What happens to a run's session](#what-happens-to-a-runs-session)) |
 | `host` | Listed host (from your global [`hosts`](configuration.md) list) to place the sessions this task creates on, over ssh; empty uses the repo's backend, then local. Task sessions never follow your [`default_backend`](configuration.md) setting, so setting it does not move a task that already exists. A name not in the list is refused on add or update, and `--host ""` on `update` clears it |
 | `project_path` | Repo the task operates on; also the watch script's working directory |
@@ -331,7 +331,8 @@ that agent, and a session whose running agent and relaunch command disagree is t
 | Target | What the run does |
 |---|---|
 | A session on this machine running claude | Mailed, then woken as below |
-| A session on another machine (ssh, sandbox, hook, docker) | Typed into, as before: the wake reads the pane's cursor, which af cannot read off this machine. An explicit `mail` still reaches one that holds a live af callback |
+| A session on another machine (sandbox, hook, ssh) running claude, whose agent-server reports its input box (this release or later) and that holds a live af callback | Mailed, then woken as below. If it is idle-paused when the task fires it is typed into, which resumes it |
+| Any other session on another machine (an older agent-server, docker, no af callback) | Typed into, as before: the wake reads the pane's cursor, which af reads off this machine only through an agent-server that reports it. An explicit `mail` still reaches one that holds a live af callback |
 | A session running codex | Typed into, as before, for now: af has not yet proven it can wake codex in every theme and state. An explicit `mail` still reaches it |
 | A session running gemini, aider, amp, opencode or devin | Typed into, as before. af cannot prove these composers empty (gemini's empty composer reads as a draft; the others have no captured composer), so the wake line could never be typed and the mail would wait for the 30-minute flag |
 | A session running any other program (a custom command) | Typed into |
@@ -429,8 +430,8 @@ anything is created.
 - A watch burst stores one message per line, and one nudge covers the batch.
 - **Agent mail wakes too, but never flags.** A direct `af mail send --to <title>` of type
   `message`, `question`, `answer`, `done`, `failed` or `blocked` to one session takes the
-  same nudge, to the same sessions the default mails: existing claude sessions on this
-  machine. It always takes the strict composer rule: any text in the box holds it, even
+  same nudge, to the same sessions the default mails (the table above), and never resumes
+  a paused sandbox. It always takes the strict composer rule: any text in the box holds it, even
   with the cursor at the input start, because agent mail typed nothing before and must
   never land in front of a draft (Claude's dim suggestion text still counts as empty). A
   held nudge is tried again every 30 seconds. Mail to any other session
@@ -458,9 +459,21 @@ anything is created.
   and its held nudges are not logged; only task mail does either. A task nudge covers
   the agent mail waiting beside it.
 - **Off-box sessions** with a live callback take the same guarded send and the same composer
-  check, which reads the pane through the session's agent-server. When that read fails or
-  cannot prove the composer empty, nothing is typed, the mail stays stored, and the
-  session is flagged after 30 minutes.
+  check, which reads the pane and its cursor through the session's agent-server in one
+  read (an older agent-server reports the text alone, which only an explicit `mail` relies
+  on). When that read fails or cannot prove the composer empty, nothing is typed, the mail
+  stays stored, and task mail flags the session after 30 minutes. A read is given 5 seconds
+  and the nudge's send 20 seconds (a normal confirmed send takes a few). A read or send that
+  fails or times out holds that sandbox for 30 seconds, with no call to it in between; a send
+  that timed out may still have typed the line, so it counts as sent and is never retyped.
+  The pump visits sessions one at a time, so a sandbox that stops answering delays the
+  nudges after it by at most about 30 seconds (two reads and one send), once per 30 seconds.
+  The guard judges a frame read in the sandbox a moment before the line is typed: a person
+  attached to the sandbox's own tmux, outside af, could start a draft in that gap.
+  The read is not activity: it never resets a sandbox's idle-pause window and never
+  resumes a paused one. Task mail, explicit or default, resumes an idle-paused sandbox
+  once per batch of new mail, so mail that waited past a pause still arrives; agent mail
+  never does, and waits until something else resumes it.
 
 `--deliver prompt` on `update` switches to typing, and `--deliver ""` returns a task to the
 default. A task with an explicit `mail` is not allowed to lose its target:
@@ -610,7 +623,7 @@ Those times come from the audit trail below, so they are bounded too: a restart 
 
 A record with **none** of those — no last run, no creation time, no trail — is reported as `unassessable` rather than healthy. Every create is stamped, so only a hand-edited row can get there, but "on schedule" would be a clean bill for a task that may never have fired. The same verdict covers a reference the schedule cannot be evaluated against, which a long-gap expression reaches (see below). `af doctor` treats both as unknowns: named in the row, never an alarm, and the rail marks the row `[?]`.
 
-A task **the scheduler cannot fire** is reported in its own right, as `unschedulable`. That covers three shapes, classified once in `task.UnschedulableReason` so every surface words the same verdict: a record enabled with **no trigger at all**, an expression that **does not parse**, and one that parses but **matches no date** within the scheduler's five-year search horizon — `0 0 31 2 *` is February 31st, which it happily arms with a next-fire time of never. Nothing is ever late because nothing was ever due, so the rail marks the row `[!]` (its detail reads `No upcoming run`, or `Invalid cron expression` when it does not parse, where the verdict fits the column), and `af tasks show` and the `af doctor` row say so instead of reporting health. It is derived from the record, so a box whose daemon is down gets the verdict too.
+A task **the scheduler cannot fire** is reported in its own right, as `unschedulable`. That covers three shapes, classified once in `task.UnschedulableReason` so every surface words the same verdict: a record enabled with **no trigger at all**, an expression that **does not parse**, and one that parses but **matches no date** within the scheduler's five-year search horizon — `0 0 31 2 *` is February 31st, which it happily arms with a next-fire time of never. Nothing is ever late because nothing was ever due, so the rail marks the row `[!]` (its detail reads `No upcoming run`, or `Invalid cron expression` when it does not parse, where the verdict fits the column), and `af tasks show` and the `af doctor` row say so instead of reporting health. It is derived from the record, so a box whose daemon is down gets the verdict too. `af tasks add --cron` and `af tasks update --cron` catch the last shape as you type it: the task is still saved and stdout still carries the same JSON, but one warning line on stderr says the expression matches no date and to fix it with `af tasks update <id> --cron`.
 
 The verdict is deliberately a claim about the **scheduler**, not about the calendar: the scheduler is what will or will not run the task, and it consults the same horizon. `0 0 29 2 *` asked in 2096 finds no match before 2104 — 2100 is not a leap year — so the daemon will not fire it during that window even though the calendar eventually would. "Cannot be scheduled" is true and actionable in both cases; "can never fire" would be false in the second.
 

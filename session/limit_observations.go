@@ -61,6 +61,14 @@ func (i *Instance) recordAccountLimitObservationAtLocked(agent, account string, 
 	if agent == "" || account == "" {
 		return
 	}
+	if !resetAt.IsZero() && resetAt.Before(i.runtimeLaunchedAt) {
+		// A reset that had already passed when this run of the agent started
+		// is a banner the run inherited — `codex resume` replays the old
+		// transcript, the previous account's wall included — never new
+		// evidence against the account the run uses now (#8887). An unknown
+		// spawn instant (an adopted, remote or in-place run) keeps the record.
+		return
+	}
 	sighted := sightedAt.UTC()
 	if sighted.IsZero() {
 		// A caller with no instant is observing the wall right now; stamping

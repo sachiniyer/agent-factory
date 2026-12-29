@@ -78,39 +78,6 @@ func (m *Manager) ArchiveSession(req ArchiveSessionRequest) (string, session.Ins
 	return path, data.ForClients(), err
 }
 
-// fillArchivedTreeProjection stamps the read-time `parent` title and the
-// effective `report_to` default on an archived projection before it is
-// published and returned — the same tree fill SnapshotWithSkipped applies over
-// its own row set (#8253, #8263). ToInstanceData copies only the durable
-// ParentID; without this fill, `parent` stays "" (dropped by omitempty) and the
-// effective `report_to` default is unstamped even when a live parent exists, so
-// the archive verb's record — whose documented contract is to match
-// `af sessions get` — shows a parentless tree, and the `session.archived` event
-// payload loses the projection until the next snapshot.
-//
-// The index is built under m.mu from the manager's current rows (materialized
-// and pending), the same id→title set the snapshot builds. The archive paths
-// call this inside the per-session op-lock they already hold; m.mu is acquired
-// briefly under it, the same lock order the re-verify uses.
-func (m *Manager) fillArchivedTreeProjection(row *session.InstanceData) {
-	m.mu.Lock()
-	idx := make(map[string]string, len(m.instances)+len(m.pendingCreates))
-	for _, inst := range m.instances {
-		if inst != nil && inst.ID != "" {
-			idx[inst.ID] = inst.Title
-		}
-	}
-	for _, p := range m.pendingCreates {
-		if p.ID != "" {
-			idx[p.ID] = p.Title
-		}
-	}
-	m.mu.Unlock()
-	rows := []session.InstanceData{*row}
-	session.FillTreeFields(rows, idx)
-	*row = rows[0]
-}
-
 // archiveSessionGuarded is ArchiveSession with a sessionTeardownGuard evaluated
 // inside the archive fence. See sessionTeardownGuard; a nil guard is plain
 // ArchiveSession. register is the requesterTargetRegistrar the control server
@@ -293,7 +260,7 @@ func (m *Manager) archiveSession(req ArchiveSessionRequest, taskTargets map[stri
 		// sandbox is reaped, so callers get the location and projection, and
 		// clients reconcile the completed transition off this event (#3235).
 		archived := instance.ToInstanceData()
-		m.fillArchivedTreeProjection(&archived)
+		m.fillTreeProjectionFresh(&archived)
 		m.publishEvent(agentproto.EventSessionArchived, archived)
 		return archivedPath, archived, rerr
 	}
@@ -623,7 +590,7 @@ func (m *Manager) archiveSession(req ArchiveSessionRequest, taskTargets map[stri
 	// snapshot does, so the response row and the EventSessionArchived payload
 	// match `af sessions get` rather than dropping `parent` (omitempty) on a
 	// parented child (#8253, #8263).
-	m.fillArchivedTreeProjection(&archived)
+	m.fillTreeProjectionFresh(&archived)
 	// Still inside opLock: lifecycle event order must match committed operation
 	// order. Publishing after this method returns lets an immediate restore finish
 	// and publish before this older Archived projection (#2680 Codex review).
@@ -684,18 +651,31 @@ func (m *Manager) undoCommittedArchive(repoID string, instance *session.Instance
 // Archived. A restored kill tombstone has no in-flight op-lock state and may
 // still be started, so UserKilled must be checked explicitly under this newly
 // acquired lock rather than left to the instance-level started guard.
-func (m *Manager) archiveExclusiveTabLock(key string, instance *session.Instance) (*sync.Mutex, error) {
+func (m *Manager) archiveExclusiveTabLock(key string, instance *session.Instance) (*sync.Mutex, *session.Instance, error) {
 	opLock := m.opLockFor(key)
 	opLock.Lock()
+	// A backend move that held the lock may have replaced the instance the
+	// caller read (#8910). The caller's kind check and remote wake ran on that
+	// instance, so a replaced one is refused rather than spawned on.
+	repoID, _ := splitDaemonInstanceKey(key)
+	cur, err := m.trackedUnderOpLock(repoID, instance)
+	if err != nil {
+		opLock.Unlock()
+		return nil, nil, err
+	}
+	if cur != instance {
+		opLock.Unlock()
+		return nil, nil, fmt.Errorf("session %q moved while this tab waited; retry", instance.Title)
+	}
 	if instance.UserKilled() {
 		opLock.Unlock()
-		return nil, fmt.Errorf("cannot create a tab on killed session %q", instance.Title)
+		return nil, nil, fmt.Errorf("cannot create a tab on killed session %q", instance.Title)
 	}
 	if err := instance.TabSpawnBlocked(); err != nil {
 		opLock.Unlock()
-		return nil, err
+		return nil, nil, err
 	}
-	return opLock, nil
+	return opLock, instance, nil
 }
 
 // persistInstanceErr writes one instance's authoritative data through the
@@ -713,7 +693,13 @@ func (m *Manager) persistInstanceErr(repoID string, instance *session.Instance) 
 	defer repoStartLock.Unlock()
 	// Snapshot only AFTER serialization. Taking ToInstanceData as an argument to
 	// a locking helper evaluates it before that helper acquires the lock, letting
-	// a stale status write erase a kill tombstone (#1917).
+	// a stale status write erase a kill tombstone (#1917). Snapshot and write
+	// inside the row-write lock too, as persistUnderAdmission does (#8911): a
+	// kill re-points children's parent links under it, and a snapshot taken
+	// outside it can land the old link after the re-point.
+	rowLock := m.rowWriteLockForRepo(repoID)
+	rowLock.Lock()
+	defer rowLock.Unlock()
 	return persistInstanceData(repoID, instance.ToInstanceData())
 }
 
@@ -818,8 +804,13 @@ func (m *Manager) persistAndPublishInstanceErr(repoID string, instance *session.
 	// a projection taken before the lock can erase state a writer committed while we
 	// waited. The same snapshot is both persisted and announced, so disk and the
 	// events plane can never disagree about which one this was.
+	// The row-write lock spans the snapshot and the write, as in
+	// persistInstanceErr (#8911); the publish stays outside it.
+	rowLock := m.rowWriteLockForRepo(repoID)
+	rowLock.Lock()
 	data := instance.ToInstanceData()
 	err := persistInstanceData(repoID, data)
+	rowLock.Unlock()
 	m.publishEvent(agentproto.EventSessionUpdated, data)
 	repoStartLock.Unlock()
 	return err

@@ -73,7 +73,7 @@ func (m *Manager) selfResumeCheck(repoID string, inst *session.Instance, now tim
 		return selfResumeSend
 	}
 	verdict := selfResumeSend
-	s := m.limitDetector.Load().Sight(screen, agent, now)
+	s := withClaudeTranscript(m.limitDetector.Load().Sight(screen, agent, now), inst, now)
 	switch {
 	case task.IsWorkingContent(screen, agent) || !s.Hit:
 		verdict = selfResumeSettle
@@ -100,4 +100,44 @@ func (m *Manager) selfResumeCheck(repoID string, inst *session.Instance, now tim
 		return selfResumeSend // the promise was not kept within the looks
 	}
 	return verdict
+}
+
+// wallBehindLaterTurn reports whether a codex or claude row's own screen, read
+// now, shows its wall behind a later submitted prompt (task.LimitSighting.
+// Superseded, #8887, #8890): the agent served a turn after the message, so the
+// wall is over. A row parked on such a screen — by an older af that read the
+// message as current — must settle without the resume prompt, or a swap to
+// another account, reaching a session that has finished. Only that positive
+// evidence counts: another agent, a dead process, an unreadable screen, a
+// standing banner, or a claude transcript that shows a standing refusal for
+// this run (withClaudeTranscript) answer false and the resume runs as before.
+//
+// A claude row is read here only when a swap is planned (swapPlanned): on a
+// plain resume selfResumeCheck reads the screen once, with the same overrule,
+// and settles on the same miss, so a second capture would add nothing.
+func (m *Manager) wallBehindLaterTurn(inst *session.Instance, swapPlanned bool, now time.Time) bool {
+	agent := inst.ResolvedAgent()
+	if agent != tmux.ProgramCodex && (agent != tmux.ProgramClaude || !swapPlanned) {
+		return false
+	}
+	screen, err := limitResumeScreen(inst)
+	if err != nil || !limitResumeAgentAlive(inst) {
+		return false
+	}
+	return withClaudeTranscript(m.limitDetector.Load().Sight(screen, agent, now), inst, now).Superseded
+}
+
+// withClaudeTranscript lets the session's own claude transcript overrule a
+// screen that reads its limit message as history (#8890): when the transcript
+// is readable for this run and account and shows a standing refusal — the
+// newest refusal in the session's own file, reset ahead, no turn served after
+// it — the sighting is the one the screen gave without the history rule.
+// Anything else, an unreadable transcript included, leaves the screen's
+// reading. The transcript never makes a message history on its own: a refusal
+// can be on screen before it is written.
+func withClaudeTranscript(s task.LimitSighting, inst *session.Instance, now time.Time) task.LimitSighting {
+	if standing, ok := s.Standing(); ok && inst.ClaudeTranscriptWall(now).Confirmed {
+		return standing
+	}
+	return s
 }

@@ -315,7 +315,7 @@ func (m *home) View() string {
 	} else if m.state == stateSelectProgram || m.state == stateSelectHandoffAgent ||
 		m.state == stateSelectBackend || m.state == stateSelectAccount ||
 		m.state == stateSelectHandoffResolve || m.state == stateFilterRail ||
-		m.state == stateSelectProposal {
+		m.state == stateSelectProposal || m.state == stateMoveUnder {
 		if m.selectionOverlay == nil {
 			log.ErrorLog.Printf("selection overlay is nil")
 		}

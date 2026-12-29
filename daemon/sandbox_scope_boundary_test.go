@@ -85,6 +85,17 @@ func TestSandboxScope_NoResponseCarriesTheDaemonHostLayout(t *testing.T) {
 	addStoreTask(t, task.Task{ID: "t-watch", Prompt: "p", WatchCmd: "./w.sh", ProjectPath: f.me.Path})
 
 	tab := func(extra string) string { return fmt.Sprintf(`{"id":%q%s}`, f.me.ID, extra) }
+	// A recipient named by a host path is a title nothing answers to, and the
+	// unknown-recipient refusal tells a sandbox the name it sent (#8862): the
+	// caller's own text, by design unscrubbed. These rows are judged by
+	// withoutEchoedRecipient — the message must be exactly that echo or a
+	// refusal carrying no needle, and the rest of the body no needle either.
+	askOther := `{"to":"` + otherPath + `","question":"q?","options":[{"label":"a"}]}`
+	sendOther := `{"to":"` + otherPath + `","body":"hi"}`
+	// A reparent miss echoes the parent name the caller sent, as a mail
+	// refusal echoes its recipient (#8862).
+	reparentOther := `{"parent":"` + otherPath + `"}`
+	echoes := map[[2]string]string{{"/v1/AskQuestion", askOther}: otherPath, {"/v1/SendMail", sendOther}: otherPath, {"/v1/ReparentSession", reparentOther}: otherPath}
 	requests := map[string][]string{
 		"/v1/Snapshot": {`{}`, `{"repo_id":"` + f.repoB + `"}`, `{"live":true}`},
 		"/v1/SendPrompt": {
@@ -99,6 +110,17 @@ func TestSandboxScope_NoResponseCarriesTheDaemonHostLayout(t *testing.T) {
 			`{"reason":"` + otherPath + `"}`,
 		},
 		"/v1/ArchiveSession": {`{"title":"peer"}`, `{"title":"foreign"}`, `{"title":"does-not-exist"}`, `{"id":"` + f.other.ID + `"}`},
+		// The moved session and its target both resolve in the caller's
+		// project. Naming nothing moves the caller; a foreign session, a
+		// foreign parent (by id or title) and a path-shaped name all read as
+		// an unknown one.
+		"/v1/ReparentSession": {
+			`{"id":"` + f.me.ID + `","top":true}`, `{"parent":"peer"}`, `{"top":true}`,
+			`{"id":"` + f.other.ID + `","top":true}`,
+			`{"parent_id":"` + f.other.ID + `"}`, `{"parent":"foreign"}`,
+			`{"parent":"does-not-exist"}`, `{"parent_id":"no-such-id"}`,
+			reparentOther,
+		},
 		"/v1/CreateSession": {
 			`{"title":"x","prompt":"p","host":"h1"}`, `{"title":"x","prompt":"p"}`, `{"title":"x","host":"h1","backend":"local"}`,
 			`{"title":"x","host":"h1","repo_path":"` + otherPath + `"}`, `{"title":"x","host":"h1","in_place":true}`,
@@ -171,6 +193,7 @@ func TestSandboxScope_NoResponseCarriesTheDaemonHostLayout(t *testing.T) {
 			`{"to":"foreign","body":"hi"}`,
 			`{"to":"peer","body":"hi","session_id":"` + f.other.ID + `","repo_id":"` + f.repoB + `"}`,
 			`{"to":"human","body":"hi"}`,
+			sendOther,
 		},
 		"/v1/CheckMail": {`{}`, `{"peek":true}`, `{"wait_ms":50}`, `{"session_id":"` + f.other.ID + `","repo_id":"` + f.repoB + `"}`},
 		"/v1/ListMail":  {`{}`, `{"to":"me"}`, `{"to":"peer"}`, `{"to":"` + otherPath + `"}`},
@@ -185,7 +208,7 @@ func TestSandboxScope_NoResponseCarriesTheDaemonHostLayout(t *testing.T) {
 			`{"question":"q?","options":[{"label":"a"},{"label":"b"}]}`,
 			`{"to":"peer","question":"q?","options":[{"label":"a"}]}`,
 			`{"to":"foreign","question":"q?","options":[{"label":"a"}]}`,
-			`{"to":"` + otherPath + `","question":"q?","options":[{"label":"a"}]}`,
+			askOther,
 			`{"question":"q?","options":[{"label":"a"}],"session_id":"` + f.other.ID + `","repo_id":"` + f.repoB + `"}`,
 		},
 		"/v1/GetQuestion":    {`{"id":"no-such-id"}`, `{"id":"no-such-id","session_id":"` + f.other.ID + `"}`},
@@ -216,8 +239,23 @@ func TestSandboxScope_NoResponseCarriesTheDaemonHostLayout(t *testing.T) {
 	}
 	require.Len(t, requests, len(admitted), "the test names a route the scope does not admit")
 
-	for path, bodies := range requests {
-		for _, body := range bodies {
+	// A fixed order, not map order: KillSession's `{}` is self-teardown — an
+	// empty selector names the caller's own session — and after it every route
+	// refuses at sandboxProjectOf before reading anything, so a row judged
+	// later never reaches its lookup. The routes that end or change sessions
+	// run last, KillSession's `{}` last of all.
+	last := []string{"/v1/ArchiveSession", "/v1/KillSession"}
+	order := make([]string, 0, len(requests))
+	for path := range requests {
+		if path != last[0] && path != last[1] {
+			order = append(order, path)
+		}
+	}
+	sort.Strings(order)
+	order = append(order, last...)
+	echoed := 0
+	for _, path := range order {
+		for _, body := range requests[path] {
 			// Each case is judged on its OWN response. The caller's snapshot row
 			// carries its own attention request, and that reason is caller text
 			// handed back verbatim (sandboxStringClasses) — so the SetAttention
@@ -228,11 +266,23 @@ func TestSandboxScope_NoResponseCarriesTheDaemonHostLayout(t *testing.T) {
 			// primitive, not reachable over the wire.
 			f.me.ClearAttention(time.Time{})
 			code, out := f.call(t, f.secret, path, body)
+			if name, ok := echoes[[2]string{path, body}]; ok {
+				var was bool
+				want := sandboxUnknownRecipientMessage(name)
+				if path == "/v1/ReparentSession" {
+					want = reparentMissMessage(name, f.mgr.sessionTitlesForRepo(f.repoA))
+				}
+				out, was = withoutEchoedRecipient(t, out, want)
+				if was {
+					echoed++
+				}
+			}
 			for _, needle := range needles {
 				assert.NotContainsf(t, out, needle, "%s %s (status %d) must not carry the daemon host's layout", path, body, code)
 			}
 		}
 	}
+	assert.Equal(t, len(echoes), echoed, "anti-vacuous: every unknown-recipient row reached the recipient lookup")
 
 	// Anti-vacuous: the operator's own reads DO carry these paths, so the needles
 	// are real and the sandbox's absence is the scrub's doing.
@@ -240,6 +290,25 @@ func TestSandboxScope_NoResponseCarriesTheDaemonHostLayout(t *testing.T) {
 	assert.Contains(t, op, otherPath, "the operator sees host paths: the needle is real")
 	code, opErr := f.call(t, "operator-token", "/v1/RemoveTask", `{"id":"t-foreign","expect":{"enforce":true,"project_path":""}}`)
 	assert.Contains(t, opErr, otherPath, "the expectation mismatch error does carry the path for the operator (status %d)", code)
+}
+
+// withoutEchoedRecipient returns out with its error message removed when that
+// message is exactly want — the recorded echo of the caller's own name (an
+// unknown mail recipient, a reparent miss) — and reports whether it was. Any other message — the scope or generic refusal — stays in, so the
+// caller's needle check still judges it, and so does every other field.
+func withoutEchoedRecipient(t *testing.T, out, want string) (string, bool) {
+	t.Helper()
+	var env map[string]any
+	require.NoError(t, json.Unmarshal([]byte(out), &env), out)
+	e, ok := env["error"].(map[string]any)
+	require.Truef(t, ok, "an unknown recipient is refused: %s", out)
+	if e["message"] != want {
+		return out, false
+	}
+	delete(e, "message")
+	raw, err := json.Marshal(env)
+	require.NoError(t, err)
+	return string(raw), true
 }
 
 // A string an instance's projection noted is withheld by the very next sandbox
@@ -294,7 +363,7 @@ func TestSandboxErrorsAreTypedOrFixed(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			raw, err := json.Marshal(map[string]any{"data": nil, "error": map[string]any{"message": tc.message, "code": tc.code, "stored_id": "ab12cd34"}})
 			require.NoError(t, err)
-			out := sanitizeSandboxBody("/v1/x", tc.status, raw)
+			out := sanitizeSandboxBody("/v1/x", tc.status, raw, nil)
 			var env struct {
 				Error struct {
 					Message  string `json:"message"`
@@ -309,6 +378,40 @@ func TestSandboxErrorsAreTypedOrFixed(t *testing.T) {
 			assert.Equal(t, "ab12cd34", env.Error.StoredID, "and so does the stored id")
 		})
 	}
+}
+
+// The echo is a context value, not a text shape: a message that reads exactly
+// like an echoed refusal stays generic unless the handler recorded it, and a
+// recorded echo replaces only the very error it was recorded for (#8862).
+func TestSandboxErrorEchoIsTypedNotTextual(t *testing.T) {
+	recorded := `unknown mail recipient "ghost" — Sessions in this project: secret-title`
+	reply := sandboxUnknownRecipientMessage("ghost")
+	echo := &sandboxEcho{}
+	noteSandboxEcho(context.WithValue(context.Background(), sandboxEchoKey{}, echo), errors.New(recorded), reply)
+	for name, tc := range map[string]struct {
+		message string
+		echo    *sandboxEcho
+		want    string
+	}{
+		"the recorded error is echoed":  {recorded, echo, reply},
+		"a lookalike without a record":  {reply, nil, sandboxGenericRequestMsg},
+		"another error on that request": {"open /srv/x: permission denied", echo, sandboxGenericRequestMsg},
+	} {
+		t.Run(name, func(t *testing.T) {
+			raw, err := json.Marshal(map[string]any{"data": nil, "error": map[string]any{"message": tc.message, "code": "mail_refusal"}})
+			require.NoError(t, err)
+			var env struct {
+				Error struct {
+					Message string `json:"message"`
+				} `json:"error"`
+			}
+			require.NoError(t, json.Unmarshal(sanitizeSandboxBody("/v1/SendMail", 404, raw, tc.echo), &env))
+			assert.Equal(t, tc.want, env.Error.Message)
+			assert.NotContains(t, env.Error.Message, "secret-title")
+		})
+	}
+	// Outside the scrub, recording is a no-op.
+	noteSandboxEcho(context.Background(), errors.New(recorded), reply)
 }
 
 // scrubWatch records every time the backstop scrub changes a daemon-class string
@@ -337,6 +440,7 @@ var requestTypes = map[string]reflect.Type{
 	"/v1/Snapshot":                 reflect.TypeFor[SnapshotRequest](),
 	"/v1/SendPrompt":               reflect.TypeFor[SendPromptRequest](),
 	"/v1/SetAttention":             reflect.TypeFor[SetAttentionRequest](),
+	"/v1/ReparentSession":          reflect.TypeFor[ReparentSessionRequest](),
 	"/v1/ArchiveSession":           reflect.TypeFor[ArchiveSessionRequest](),
 	"/v1/CreateSession":            reflect.TypeFor[CreateSessionRequest](),
 	"/v1/CreateTab":                reflect.TypeFor[CreateTabRequest](),
@@ -458,16 +562,17 @@ func TestSandboxScope_ResponsesDoNotDependOnCallerInputMembership(t *testing.T) 
 		body map[string]any
 	}
 	bases := map[string][]baseShape{
-		"/v1/Snapshot":       {{"empty", map[string]any{}}},
-		"/v1/SendPrompt":     {{"to a peer", map[string]any{"prompt": "hi", "title": "peer"}}},
-		"/v1/SetAttention":   {{"own session", map[string]any{"id": f.me.ID, "reason": "r"}}},
-		"/v1/ArchiveSession": {{"unknown", map[string]any{"title": "nope"}}},
-		"/v1/CreateTab":      {{"own session", map[string]any{"id": f.me.ID, "command": "x"}}},
-		"/v1/CloseTab":       {{"own session", map[string]any{"id": f.me.ID, "tab_name": "nope"}}},
-		"/v1/RenameTab":      {{"own session", map[string]any{"id": f.me.ID, "tab_name": "nope", "new_name": "n"}}},
-		"/v1/ReorderTab":     {{"own session", map[string]any{"id": f.me.ID, "tab_name": "nope"}}},
-		"/v1/PreviewSession": {{"a peer", map[string]any{"id": f.peer.ID}}},
-		"/v1/KillSession":    {{"a peer", map[string]any{"title": "peer"}}},
+		"/v1/Snapshot":        {{"empty", map[string]any{}}},
+		"/v1/SendPrompt":      {{"to a peer", map[string]any{"prompt": "hi", "title": "peer"}}},
+		"/v1/SetAttention":    {{"own session", map[string]any{"id": f.me.ID, "reason": "r"}}},
+		"/v1/ReparentSession": {{"own session to the top", map[string]any{"id": f.me.ID, "top": true}}},
+		"/v1/ArchiveSession":  {{"unknown", map[string]any{"title": "nope"}}},
+		"/v1/CreateTab":       {{"own session", map[string]any{"id": f.me.ID, "command": "x"}}},
+		"/v1/CloseTab":        {{"own session", map[string]any{"id": f.me.ID, "tab_name": "nope"}}},
+		"/v1/RenameTab":       {{"own session", map[string]any{"id": f.me.ID, "tab_name": "nope", "new_name": "n"}}},
+		"/v1/ReorderTab":      {{"own session", map[string]any{"id": f.me.ID, "tab_name": "nope"}}},
+		"/v1/PreviewSession":  {{"a peer", map[string]any{"id": f.peer.ID}}},
+		"/v1/KillSession":     {{"a peer", map[string]any{"title": "peer"}}},
 		"/v1/RestoreArchived": {{"a peer", map[string]any{"title": "peer"}},
 			{"unknown", map[string]any{"title": "nope"}}},
 		"/v1/RestoreSession": {{"a peer", map[string]any{"title": "peer"}},
@@ -1108,7 +1213,7 @@ func TestSandboxBodyWithATrailingBackslashPathStaysValidJSON(t *testing.T) {
 	hostlayout.Default.Note(`/srv/backslash-test-project\`)
 	raw, err := json.Marshal(map[string]any{"data": map[string]any{"last_run_status": `errored: /srv/backslash-test-project\`}, "error": nil})
 	require.NoError(t, err)
-	out := sanitizeSandboxBody("/v1/x", http.StatusOK, raw)
+	out := sanitizeSandboxBody("/v1/x", http.StatusOK, raw, nil)
 	require.True(t, json.Valid(out), "%s", out)
 	assert.NotContains(t, string(out), "backslash-test-project")
 	assert.Contains(t, string(out), hostlayout.Withheld)

@@ -139,8 +139,14 @@ func TestPollDoesNotParkADatedBannerAfterATurnWasServed(t *testing.T) {
 				session.LimitBanner{Prefix: first.BannerPrefix, Count: first.BannerCount}, false)
 			inst.ClearLimitReachedSent()
 
-			// The worked pane keeps the banner at the recorded anchor.
-			if s := manager.limitDetector.Load().Sight(tc.pane, inst.ResolvedAgent(), nowFunc()); s.BannerPrefix != first.BannerPrefix || s.BannerCount != first.BannerCount {
+			// The worked pane keeps the banner at the recorded anchor. Its
+			// later prompt and turn make the banner history on screen too
+			// (#8890); Standing is the banner's own sighting.
+			s := manager.limitDetector.Load().Sight(tc.pane, inst.ResolvedAgent(), nowFunc())
+			if standing, ok := s.Standing(); ok {
+				s = standing
+			}
+			if s.BannerPrefix != first.BannerPrefix || s.BannerCount != first.BannerCount {
 				t.Fatalf("the banner must still sit at the recorded anchor, got %+v", s)
 			}
 

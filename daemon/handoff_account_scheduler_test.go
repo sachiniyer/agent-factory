@@ -217,3 +217,207 @@ func TestResumeLimitedSessions_CommittedSwapOnOutgoingWallKeepsTheLadder(t *test
 		})
 	}
 }
+
+// parkCommittedSwapOnUntimedIncomingWall is the #8878 fixture: a manual
+// handoff to "personal" committed, its replacement met a usage limit with no
+// reset time while starting, and the agent is gone since — so the next resume
+// launches the replacement through the respawn arm, where the pre-spawn
+// re-admission (committedSwapAccountWall) runs. The session clock follows the
+// daemon's frozen clock, so a wall's sighting and the scheduler read the same
+// time; the wall was sighted at the returned instant. The backend keeps
+// showing the limit until the caller sets limited to false.
+func parkCommittedSwapOnUntimedIncomingWall(
+	t *testing.T, retryInterval string,
+) (*Manager, string, *session.Instance, *accountReadinessBackend, func(time.Duration), time.Time) {
+	t.Helper()
+	t.Cleanup(task.SetTrustPromptTimingForTest(time.Millisecond))
+	advance := withFrozenClock(t)
+	t.Cleanup(session.SetInstanceClockForTest(func() time.Time { return nowFunc() }))
+	m, repo, inst, base := newAutoResumeManager(t, retryInterval, true, "continue", nowFunc().Add(time.Hour))
+	configureLimitAccountCandidate(t, m, "personal")
+	inst.ClearLimitReached()
+	b := &accountReadinessBackend{
+		limitResumeBackend: base,
+		previewed:          make(chan struct{}),
+		release:            make(chan struct{}),
+		limited:            true,
+		banner:             "Claude usage limit reached. Try again later.",
+	}
+	close(b.release)
+	inst.SetBackend(b)
+
+	sightedAt := nowFunc()
+	_, err := m.HandoffSession(HandoffSessionRequest{Title: inst.Title, RepoID: repo, Account: "personal"})
+	require.Error(t, err)
+	require.True(t, isMutationCommitted(err))
+	require.True(t, inst.LimitReached())
+	_, limitedAccount, limited := inst.LimitIdentity()
+	require.True(t, limited)
+	require.Equal(t, "personal", limitedAccount)
+	require.True(t, untimedSighting(t, inst, "personal").Equal(sightedAt),
+		"the wall's sighting must be stamped on the shared clock")
+	m.cfg.LimitAutoResume = false
+	b.mu.Lock()
+	b.alive = false
+	b.mu.Unlock()
+	return m, repo, inst, b, advance, sightedAt
+}
+
+// untimedSighting is the recorded sighting of the row's no-reset wall on a
+// claude account.
+func untimedSighting(t *testing.T, inst *session.Instance, account string) time.Time {
+	t.Helper()
+	for _, observation := range inst.AccountLimitObservations() {
+		if observation.Agent == "claude" && observation.Account == account && observation.ResetAt.IsZero() {
+			return observation.ObservedAt
+		}
+	}
+	t.Fatalf("no wall without a reset time recorded for %q: %+v", account, inst.AccountLimitObservations())
+	return time.Time{}
+}
+
+// stubSwapEvidence replaces the durable evidence the pre-spawn re-admission
+// reads for the rest of the test.
+func stubSwapEvidence(t *testing.T, observations ...session.AccountLimitObservationData) {
+	t.Helper()
+	previous := loadAccountLimitEvidenceForSwap
+	t.Cleanup(func() { loadAccountLimitEvidenceForSwap = previous })
+	loadAccountLimitEvidenceForSwap = func() (accountLimitEvidence, error) {
+		return accountLimitEvidence{Observations: append([]session.AccountLimitObservationData(nil), observations...)}, nil
+	}
+}
+
+// requireLaunched reports whether the replacement launched and delivered its
+// mission since the snapshot.
+func requireCommittedSwapLaunched(t *testing.T, inst *session.Instance, b *accountReadinessBackend, respawnsBefore, promptsBefore int) {
+	t.Helper()
+	_, respawns, prompts := b.snapshot()
+	require.Equal(t, respawnsBefore+1, respawns, "the committed replacement must launch")
+	require.Len(t, prompts, promptsBefore+1, "the launch must deliver the committed mission once")
+	_, _, pending := inst.PendingAccountSwap()
+	require.False(t, pending, "the delivered mission retires the committed swap")
+}
+
+func requireCommittedSwapRefused(t *testing.T, b *accountReadinessBackend, respawnsBefore, promptsBefore int, msg string) {
+	t.Helper()
+	_, respawns, prompts := b.snapshot()
+	require.Equal(t, respawnsBefore, respawns, msg)
+	require.Len(t, prompts, promptsBefore, msg)
+}
+
+// TestResumeLimitedSessions_CommittedSwapExpiredTimedAndOldUntimedWallStarts
+// is #8878 as reported: the committed account has two limits on record — one
+// whose reset time has passed, and one with no reset time sighted two days
+// ago — and nothing retracted either. When the timed wall's reset passes, the
+// scheduled resume must start the replacement. On master the untimed wall
+// refused it on every attempt, forever: only a usage reading of the account
+// retires such a wall, and this session is the only runtime that could
+// produce one.
+func TestResumeLimitedSessions_CommittedSwapExpiredTimedAndOldUntimedWallStarts(t *testing.T) {
+	m, _, inst, b, advance, sightedAt := parkCommittedSwapOnUntimedIncomingWall(t, "30m")
+	b.limited = false
+	advance(48 * time.Hour)
+	timedReset := nowFunc().Add(-time.Hour)
+	stubSwapEvidence(t,
+		session.AccountLimitObservationData{Agent: "claude", Account: "personal", ResetAt: timedReset, ObservedAt: timedReset.Add(-time.Hour)},
+		session.AccountLimitObservationData{Agent: "claude", Account: "personal", ObservedAt: sightedAt},
+	)
+	// The row is parked on the timed wall, so the scheduler fires after its
+	// reset plus grace — on schedule.
+	inst.SetLimitResetAt(timedReset)
+	_, respawns, prompts := b.snapshot()
+
+	m.ResumeLimitedSessions()
+
+	requireCommittedSwapLaunched(t, inst, b, respawns, len(prompts))
+}
+
+// A wall without a reset time sighted less than one limit_retry_interval ago
+// still holds the scheduled launch; once the interval has passed since the
+// sighting, the next attempt starts the replacement (#8878).
+func TestResumeLimitedSessions_CommittedSwapYoungUntimedWallWaitsOneInterval(t *testing.T) {
+	m, _, inst, b, advance, _ := parkCommittedSwapOnUntimedIncomingWall(t, "30m")
+	b.limited = false
+	_, respawns, prompts := b.snapshot()
+
+	m.ResumeLimitedSessions()
+	requireCommittedSwapRefused(t, b, respawns, len(prompts),
+		"a wall without a reset time sighted just now must hold the launch")
+
+	advance(30*time.Minute + time.Second)
+	m.ResumeLimitedSessions()
+	requireCommittedSwapLaunched(t, inst, b, respawns, len(prompts))
+}
+
+// When the account is still limited, the launched replacement meets the wall,
+// and the row parks again with a fresh sighting: the next launch waits at
+// least one interval (up to two in production, where the sighting lands after
+// the attempt's clock was read; the frozen clock here makes it exactly one),
+// and a limit that shows before the send gets no prompt (#8878).
+func TestResumeLimitedSessions_CommittedSwapStillLimitedParksFreshAndWaits(t *testing.T) {
+	m, repo, inst, b, advance, sightedAt := parkCommittedSwapOnUntimedIncomingWall(t, "30m")
+	stateKey := stableSessionKey(repo, inst)
+	_, respawns, prompts := b.snapshot()
+
+	advance(30*time.Minute + time.Second)
+	launchedAt := nowFunc()
+	m.ResumeLimitedSessions()
+	_, afterRespawns, afterPrompts := b.snapshot()
+	require.Equal(t, respawns+1, afterRespawns, "the wall is one interval old, so the replacement launches")
+	require.Len(t, afterPrompts, len(prompts), "a replacement at the wall gets no prompt")
+	require.True(t, inst.LimitReached(), "the replacement met the limit, so the row parks again")
+	_, _, pending := inst.PendingAccountSwap()
+	require.True(t, pending, "the mission stays owed")
+	require.True(t, untimedSighting(t, inst, "personal").Equal(launchedAt),
+		"the new park records a fresh sighting, not the one from %v", sightedAt)
+
+	advance(29 * time.Minute)
+	m.ResumeLimitedSessions()
+	requireCommittedSwapRefused(t, b, afterRespawns, len(afterPrompts),
+		"the next launch waits at least one interval after the fresh sighting")
+
+	advance(time.Minute + time.Second)
+	m.ResumeLimitedSessions()
+	_, finalRespawns, finalPrompts := b.snapshot()
+	require.Equal(t, afterRespawns+1, finalRespawns, "one interval after the fresh sighting, the next launch runs")
+	require.Len(t, finalPrompts, len(prompts), "still at the wall: still no prompt")
+	require.Equal(t, 2, m.limitResumeStates[stateKey].attempts, "one attempt per interval, no fast loop")
+}
+
+// With limit_retry_interval empty, a limit without a reset time is documented
+// to stay surface-only for the scheduler: it keeps holding the launch however
+// old it is. An operator's retry is not held by it (#8878).
+func TestResumeLimitedSessions_CommittedSwapUntimedWallWithoutIntervalWaitsForOperator(t *testing.T) {
+	m, repo, inst, b, advance, _ := parkCommittedSwapOnUntimedIncomingWall(t, "")
+	b.limited = false
+	_, respawns, prompts := b.snapshot()
+
+	m.ResumeLimitedSessions()
+	advance(48 * time.Hour)
+	m.ResumeLimitedSessions()
+	requireCommittedSwapRefused(t, b, respawns, len(prompts),
+		"with no retry interval the scheduler must keep holding the launch")
+
+	_, err := m.resumeFromLimitOutcome(ResumeFromLimitRequest{Title: inst.Title, RepoID: repo})
+	require.NoError(t, err, "an operator's retry is not held by a wall without a reset time")
+	requireCommittedSwapLaunched(t, inst, b, respawns, len(prompts))
+}
+
+// A wall WITH a reset time still ahead keeps holding the launch for both the
+// scheduler and the operator: only walls without one changed (#8878).
+func TestResumeLimitedSessions_CommittedSwapFutureTimedWallBlocksBoth(t *testing.T) {
+	m, repo, inst, b, advance, _ := parkCommittedSwapOnUntimedIncomingWall(t, "30m")
+	b.limited = false
+	advance(31 * time.Minute)
+	stubSwapEvidence(t, session.AccountLimitObservationData{
+		Agent: "claude", Account: "personal", ResetAt: nowFunc().Add(3 * time.Hour), ObservedAt: nowFunc(),
+	})
+	_, respawns, prompts := b.snapshot()
+
+	m.ResumeLimitedSessions()
+	requireCommittedSwapRefused(t, b, respawns, len(prompts), "a future reset holds the scheduled launch")
+
+	_, err := m.resumeFromLimitOutcome(ResumeFromLimitRequest{Title: inst.Title, RepoID: repo})
+	require.ErrorContains(t, err, "at a usage limit before launch")
+	requireCommittedSwapRefused(t, b, respawns, len(prompts), "a future reset holds the operator's retry too")
+}

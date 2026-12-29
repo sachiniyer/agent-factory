@@ -8,6 +8,7 @@ package session
 
 import (
 	"encoding/json"
+	"fmt"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -68,7 +69,7 @@ func TestParentTitleIndexSkipsIdlessRows(t *testing.T) {
 	)
 	_, ok := idx[""]
 	assert.False(t, ok, "a row with no stable id indexes nothing")
-	assert.Equal(t, "shadowed", idx["a"], "later row sets win, matching map-write order")
+	assert.Equal(t, "shadowed", idx["a"].Title, "later row sets win, matching map-write order")
 }
 
 // A record written before parent_id/report_to existed decodes unchanged —
@@ -113,4 +114,48 @@ func TestForStorageScrubsParentKeepsDurableFields(t *testing.T) {
 	raw, err := json.Marshal(stored)
 	require.NoError(t, err)
 	assert.NotContains(t, string(raw), `"parent"`)
+}
+
+// shown_under (#8899): the nearest ancestor that is not archived, walked
+// through archived rows; a dangling link, a loop, or an over-deep chain reads
+// as the top layer.
+func TestShownUnderWalksThroughArchivedAncestors(t *testing.T) {
+	idx := TreeIndex{
+		"root":   {Title: "root"},
+		"mid":    {Title: "mid", ParentID: "root", Archived: true},
+		"low":    {Title: "low", ParentID: "mid", Archived: true},
+		"live":   {Title: "live", ParentID: "low"},
+		"loopA":  {Title: "a", ParentID: "loopB", Archived: true},
+		"loopB":  {Title: "b", ParentID: "loopA", Archived: true},
+		"orphan": {Title: "orphan", ParentID: "gone", Archived: true},
+	}
+	assert.Equal(t, "root", ShownUnder("x", "low", idx.Lookup), "two archived ancestors are skipped")
+	assert.Equal(t, "live", ShownUnder("x", "live", idx.Lookup), "a live parent is the answer")
+	assert.Equal(t, "", ShownUnder("x", "", idx.Lookup), "no parent is the top layer")
+	assert.Equal(t, "", ShownUnder("x", "gone", idx.Lookup), "a killed parent reads as top layer")
+	assert.Equal(t, "", ShownUnder("x", "orphan", idx.Lookup), "an archived chain ending nowhere reads as top layer")
+	assert.Equal(t, "", ShownUnder("x", "loopA", idx.Lookup), "a corrupt loop terminates at the top layer")
+	assert.Equal(t, "", ShownUnder("mid", "low", TreeIndex{"low": {ParentID: "mid", Archived: true}, "mid": {Archived: true}}.Lookup), "a loop back to the row itself is the top layer")
+
+	deep := TreeIndex{}
+	for i := 0; i < 100; i++ {
+		deep[fmt.Sprint(i)] = TreeNode{ParentID: fmt.Sprint(i + 1), Archived: true}
+	}
+	deep["100"] = TreeNode{}
+	assert.Equal(t, "", ShownUnder("x", "0", deep.Lookup), "the walk is bounded")
+}
+
+func TestFillTreeFieldsStampsShownUnder(t *testing.T) {
+	rows := []InstanceData{
+		{ID: "p", Title: "parent", Liveness: LiveArchived},
+		{ID: "gp", Title: "grandparent"},
+		{ID: "c", Title: "child", ParentID: "p"},
+	}
+	rows[0].ParentID = "gp"
+	FillTreeFields(rows, ParentTitleIndex(rows))
+	assert.Equal(t, "parent", rows[2].Parent, "parent keeps naming the archived parent")
+	assert.Equal(t, "gp", rows[2].ShownUnder, "the child shows under the archived parent's live parent")
+	assert.Equal(t, "gp", rows[0].ShownUnder)
+	assert.Equal(t, "", rows[1].ShownUnder)
+	assert.Empty(t, rows[2].ForStorage().ShownUnder, "shown_under never persists")
 }

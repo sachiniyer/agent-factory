@@ -53,6 +53,10 @@ import (
 // each only has to be honest about what it measures.
 var idlePauseCPUThreshold = 0.05
 
+// idlePauseResetLogAfter is how long a window must have been open for its
+// reset to be logged.
+const idlePauseResetLogAfter = time.Minute
+
 // idlePauseEvidence is one session's open measurement window: the daemon-side
 // instant every cheap condition was first observed holding, and the remote CPU
 // sample taken at that instant.
@@ -134,13 +138,13 @@ func onePerProject(inspect func(string) (*config.ResolvedConfig, error)) func(st
 // "the conditions must hold continuously" — a leg that flickers restarts the
 // measurement rather than pausing on a stale verdict.
 func (m *Manager) evaluateIdlePause(repoID string, inst *session.Instance, resolve func(string) (*config.ResolvedConfig, error)) {
-	// reset deletes the open window, logging WHICH leg killed it when one was
-	// actually open: a session whose conditions flicker gets one line per
-	// reset naming the leg, and a session that never opens a window stays
-	// silent — the evaluator's verdicts are diagnosable without spamming the
-	// steady state.
+	// reset deletes the open window, logging WHICH leg killed it when it had
+	// been open for idlePauseResetLogAfter: that is a session that looked idle
+	// and did not get to pause. A busy tree opens a window and loses it again
+	// tick after tick, and those resets were 44% of a daemon log (#8893).
 	reset := func(leg string) {
-		if _, had := idlePauseEvidenceMap.LoadAndDelete(inst); had {
+		if ev, had := idlePauseEvidenceMap.LoadAndDelete(inst); had &&
+			nowFunc().Sub(ev.(idlePauseEvidence).observedAt) >= idlePauseResetLogAfter {
 			log.InfoLog.Printf("session %q: idle-pause window reset — %s", inst.Title, leg)
 		}
 	}
@@ -365,15 +369,7 @@ func (m *Manager) suspendIdleSession(repoID string, inst *session.Instance, hook
 	}
 	go func() {
 		defer m.backgroundMutationWG.Done()
-		paused, err := inst.SuspendForIdlePause(hooks, window, func(i *session.Instance) error {
-			// The pause marker is a whole-row write like the poll's: hold the
-			// repo row-write lock so an older poll snapshot already in flight
-			// cannot land after it and erase the marker (#6210's ordering).
-			rowLock := m.rowWriteLockForRepo(repoID)
-			rowLock.Lock()
-			defer rowLock.Unlock()
-			return persistInstanceData(repoID, i.ToInstanceData())
-		})
+		paused, err := inst.SuspendForIdlePause(hooks, window, m.idlePauseCheckpoint(repoID))
 		switch {
 		case err != nil:
 			// SuspendForIdlePause already left the session reconnected and
@@ -520,4 +516,31 @@ func (m *Manager) kickRemoteAwake(repoID string, inst *session.Instance) {
 		defer m.backgroundMutationWG.Done()
 		_ = m.ensureRemoteAwake(repoID, inst)
 	}()
+}
+
+// idlePauseCheckpoint is the whole-row write an idle suspend makes: the pause
+// marker, and the failed-pause recovery's writes. It holds the repo row-write
+// lock so an older poll snapshot already in flight cannot land after it and
+// erase the marker (#6210's ordering).
+//
+// A backend move shares no lock with the suspend (#8911), so it can swap the
+// session's instance while a pause_cmd runs. An instance another one has
+// replaced under its key is refused here — read under m.mu, released before the row
+// lock, the documented order — so the row the session moved away from is not
+// written, and a pause marker is not set on it. A swap landing between this
+// read and the write is not covered; the move persists its own row right
+// after its swap.
+func (m *Manager) idlePauseCheckpoint(repoID string) func(*session.Instance) error {
+	return func(i *session.Instance) error {
+		m.mu.Lock()
+		cur := m.instances[daemonInstanceKey(repoID, i.Title)]
+		m.mu.Unlock()
+		if cur != nil && cur != i {
+			return fmt.Errorf("session %q moved or was replaced during the idle pause; its tracked row is left as it is", i.Title)
+		}
+		rowLock := m.rowWriteLockForRepo(repoID)
+		rowLock.Lock()
+		defer rowLock.Unlock()
+		return persistInstanceData(repoID, i.ToInstanceData())
+	}
 }
