@@ -200,12 +200,12 @@ test("#8930 phone 320px: the attention chip's first tap shows the reason, the se
   const { page, done } = await setup(browser, request, 320);
   try {
     const chip = page.locator(".af-appbar .af-term-attention");
-    const button = page.getByRole("button", { name: "Dismiss attention request" });
     await expect(chip).toBeVisible();
-    await button.tap();
-    await expect(page.getByRole("alert").filter({ hasText: "Needs attention: pick a photo · tap again to dismiss" })).toBeVisible();
+    // The button's name says what the next press does.
+    await page.getByRole("button", { name: "Show attention request" }).tap();
+    await expect(page.getByRole("alert").filter({ hasText: "Needs attention: pick a photo · press again to dismiss" })).toBeVisible();
     await expect(chip, "one tap does not throw the request away").toBeVisible();
-    await button.tap();
+    await page.getByRole("button", { name: "Dismiss attention request" }).tap();
     await expect(chip, "the second tap dismisses it").toBeHidden();
   } finally {
     await done();

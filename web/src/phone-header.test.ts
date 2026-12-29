@@ -228,6 +228,7 @@ test("attention chip shows only while the agent asks, and only its × dismisses 
   assert.equal(el.hidden, true, "no request, no chip");
   chip.patch(true, "Pick A or B");
   assert.equal(el.hidden, false);
+  assert.equal((chip.dismiss as unknown as Element).getAttribute("aria-label"), "Dismiss attention request", "360px and wider: one press dismisses, and says so");
   assert.equal(el.title, "Needs attention: Pick A or B");
   el.click();
   assert.equal(dismissed, 0, "a click on the chip body is not a dismissal");
@@ -250,9 +251,11 @@ test("below 360px the attention chip's first tap shows the reason, and only a se
     assert.equal(bells.length, 1, "the button carries the bell the narrow chip shows in place of the ×");
     assert.ok(classOf(bells[0]).includes("af-term-attention-bell"), "the same blinking bell, with its reduced-motion fallback");
     chip.patch(true, "Pick A or B");
+    assert.equal(dismiss.getAttribute("aria-label"), components.ATTENTION_SHOW, "its name says the press shows the request");
     dismiss.click();
     assert.equal(dismissed, 0, "one tap does not throw the request away");
-    assert.deepEqual(notices, [`Needs attention: Pick A or B · ${components.ATTENTION_TAP_AGAIN}`], "it shows the reason first");
+    assert.equal(dismiss.getAttribute("aria-label"), "Dismiss attention request", "armed, its name says the next press dismisses");
+    assert.deepEqual(notices, [`Needs attention: Pick A or B · ${components.ATTENTION_PRESS_AGAIN}`], "it shows the reason first");
     dismiss.click();
     assert.equal(dismissed, 1, "the second tap dismisses");
 
@@ -267,9 +270,19 @@ test("below 360px the attention chip's first tap shows the reason, and only a se
     chip.patch(true, "Something else");
     dismiss.click();
     assert.equal(dismissed, 1, "a reason that changed after the first tap is shown before dismissing");
-    assert.equal(notices.at(-1), `Needs attention: Something else · ${components.ATTENTION_TAP_AGAIN}`);
+    assert.equal(notices.at(-1), `Needs attention: Something else · ${components.ATTENTION_PRESS_AGAIN}`);
     dismiss.click();
     assert.equal(dismissed, 2);
+    assert.equal(dismiss.getAttribute("aria-label"), components.ATTENTION_SHOW, "disarmed by the dismissal");
+
+    // A request without a reason keeps the same title, so only hiding disarms it.
+    chip.patch(true, "");
+    dismiss.click();
+    chip.patch(false, "");
+    chip.patch(true, "");
+    dismiss.click();
+    assert.equal(dismissed, 2, "a chip that hid and came back shows its request again first");
+    assert.equal(notices.at(-1), `Needs attention · ${components.ATTENTION_PRESS_AGAIN}`);
   } finally {
     narrowBellShown = false;
     Object.assign(doc, { body: undefined });

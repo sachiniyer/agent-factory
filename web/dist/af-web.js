@@ -10058,22 +10058,32 @@ function photoButton(target) {
 function answeredLabel(total) {
   return `Answered questions (${total})`;
 }
-var ATTENTION_TAP_AGAIN = "tap again to dismiss";
+var ATTENTION_PRESS_AGAIN = "press again to dismiss";
+var ATTENTION_SHOW = "Show attention request";
+var ATTENTION_DISMISS = "Dismiss attention request";
 function attentionChip(onDismiss) {
   const label = h("span", { class: "af-term-attention-label" }, "Attention");
   const narrowBell = icon("bell", "af-term-attention-bell af-term-attention-narrow");
-  const dismiss = h("button", { type: "button", class: "af-term-attention-dismiss", title: "Dismiss attention request" }, icon("x", "af-term-attention-x"), narrowBell);
-  dismiss.setAttribute("aria-label", "Dismiss attention request");
+  const dismiss = h("button", { type: "button", class: "af-term-attention-dismiss" }, icon("x", "af-term-attention-x"), narrowBell);
   let armed = 0;
+  const narrow = () => getComputedStyle(narrowBell).display !== "none";
+  const relabel = () => {
+    const name = armed || !narrow() ? ATTENTION_DISMISS : ATTENTION_SHOW;
+    if (dismiss.getAttribute("aria-label") === name) return;
+    dismiss.setAttribute("aria-label", name);
+    dismiss.title = name;
+  };
   const disarm = () => {
     clearTimeout(armed);
     armed = 0;
+    relabel();
   };
   dismiss.addEventListener("click", (event) => {
     event.stopPropagation();
-    if (!armed && getComputedStyle(narrowBell).display !== "none") {
-      flashNotice(`${el2.title} \xB7 ${ATTENTION_TAP_AGAIN}`);
+    if (!armed && narrow()) {
+      flashNotice(`${el2.title} \xB7 ${ATTENTION_PRESS_AGAIN}`);
       armed = setTimeout(disarm, 2500);
+      relabel();
       return;
     }
     disarm();
@@ -10092,7 +10102,10 @@ function attentionChip(onDismiss) {
       el2.title = title;
       el2.setAttribute("aria-label", title);
     }
+    if (on) relabel();
   };
+  dismiss.setAttribute("aria-label", ATTENTION_DISMISS);
+  dismiss.title = ATTENTION_DISMISS;
   return { el: el2, dismiss, patch };
 }
 function paneChrome(onClose) {
