@@ -678,8 +678,10 @@ func (m *Manager) sendPromptAttempt(ctx context.Context, req SendPromptRequest, 
 	// A prompt from automation is not the user's answer, and neither is the work
 	// it starts (#8926): spend the request's idle spell before the byte crosses,
 	// so no Running edge or work evidence it causes can clear the request. Any
-	// verdict counts — an unconfirmed send may have arrived — and a proven miss
-	// costs at most one more idle spell before the user's own work clears it.
+	// verdict counts — an unconfirmed send may have arrived. A proven miss is
+	// not undone: with no automated turn, no Ready edge re-arms the spell, so
+	// the user's first turn of work only re-arms it and their second clears it.
+	// Their own prompt, a typed line or a dismissal still clear it at once.
 	if answered != nil && automatedSend(req) {
 		instance.NoteAutomatedPrompt(answered.SetAt)
 	}
@@ -700,6 +702,7 @@ func (m *Manager) sendPromptAttempt(ctx context.Context, req SendPromptRequest, 
 		}
 		return session.PromptNotDelivered, notAttempted(fmt.Errorf("%w: %w; %s", errSendWithdrawn, err, notDeliveredMarker))
 	}
+	noteRequestRaisedDuringSend(instance, req, answered)
 	status = m.promoteUnverifiedSend(instance, status, err, confirmation)
 	m.armUnverifiedSendAfter(repoID, instance, req.TaskID, status, err, confirmation, attemptedAt)
 	// An unproven send to a remote whose host has stopped answering wakes it

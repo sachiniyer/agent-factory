@@ -320,7 +320,7 @@ func (s *controlServer) CheckpointProposal(req CheckpointProposalRequest, resp *
 // SendPrompt delivers a rules-contract prompt to the session's pane through
 // the same path af sessions send-prompt uses.
 func (h proposalHost) SendPrompt(sessionID, prompt string) (proposal.Delivery, error) {
-	status, err := h.m.SendPromptWithStatus(SendPromptRequest{ID: sessionID, Prompt: prompt})
+	status, err := h.m.SendPromptWithStatus(SendPromptRequest{ID: sessionID, Prompt: prompt, Automated: true})
 	switch {
 	case err != nil && isNotAttemptedErr(err):
 		return proposal.DeliveryFailed, err

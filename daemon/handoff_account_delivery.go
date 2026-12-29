@@ -42,6 +42,11 @@ func (m *Manager) deliverManualAccountMission(repoID, key string, instance *sess
 	// The wait runs on the established replacement pane — the swap committed
 	// before this attempt — so a residue verdict is judged normally, matching
 	// the false the incoming-wall park below passes (#6972).
+	// The mission's work is the replacement agent carrying on, not the user's
+	// answer to a request that survived onto this runtime (#8926).
+	if a := instance.Attention(); a != nil {
+		instance.NoteAutomatedPrompt(a.SetAt)
+	}
 	status, err := task.WaitForReadyAndSendPromptWithStatus(context.Background(), instance, mission, false)
 	err = handoffDeliveryResultError(status, err)
 	var limitErr *task.LimitReachedError

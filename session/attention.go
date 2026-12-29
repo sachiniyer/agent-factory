@@ -327,9 +327,12 @@ func (i *Instance) AttentionAnsweredByWork(epoch uint64) (time.Time, bool) {
 // about to reach the agent while the request set at setAt is open (#8926). The
 // work that prompt starts is not the user's answer, so the idle spell the
 // request waited out is spent: SeenIdle and IdleSince reset, and only work
-// after the agent next goes idle long enough counts again. The record is the
-// persisted idle bookkeeping itself, so it survives a daemon restart. A
-// request that is no longer the one set at setAt is left alone.
+// after the agent next goes idle long enough counts again. Only a Ready edge
+// re-arms the spell, so if no automated turn follows (a proven miss, a turn
+// the poll never saw), the user's first turn of work re-arms it and only
+// their second answers. The record is the persisted idle bookkeeping itself,
+// so it survives a daemon restart. A request that is no longer the one set at
+// setAt is left alone.
 func (i *Instance) NoteAutomatedPrompt(setAt time.Time) {
 	i.mu.Lock()
 	defer i.mu.Unlock()
