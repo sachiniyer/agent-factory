@@ -428,7 +428,7 @@ func (s *SearchOverlay) renderFrame() (string, int, searchRenderPlan) {
 	if !plan.compact {
 		lines = append(lines, "")
 	}
-	hint := "↑/↓ select · enter select · esc close"
+	hint := "↑/↓ select · enter jump · esc close"
 	if plan.compact || layout.Cells(hint) > plan.contentWidth {
 		hint = "↑/↓ nav · enter · esc close"
 	}

@@ -4,7 +4,7 @@
 | ui/config_pane_accounts.go | agent identities, not config keys · af runs the agent's own login and never reads the credential | 96 | Sign in with the agent's login flow · af never reads or stores the credential | 77 |
 | ui/overlay/promptOverlay.go | Sent to the agent as soon as it is ready… | 41 | Prompt for the agent… | 21 |
 | ui/overlay/selectionOverlay.go | ↑/↓ navigate · enter select · esc cancel | 40 | ↑/↓ select · enter confirm · esc cancel | 39 |
-| ui/overlay/searchOverlay.go | ↑/↓ navigate · enter select · esc close | 39 | ↑/↓ select · enter select · esc close | 37 |
+| ui/overlay/searchOverlay.go | ↑/↓ navigate · enter select · esc close | 39 | ↑/↓ select · enter jump · esc close | 35 |
 | ui/overlay/projectPickerOverlay.go | registry unreadable · list may be incomplete | 44 | Cannot read registry · list may be incomplete | 45 |
 | ui/overlay/projectPickerOverlay.go | Add project — enter a repo path: | 32 | Enter a repo path: | 18 |
 | ui/overlay/projectPickerOverlay.go | j/k navigate · enter add · esc cancel | 37 | j/k select · enter add · esc cancel | 35 |
