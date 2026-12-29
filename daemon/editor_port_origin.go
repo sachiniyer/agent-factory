@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/sachiniyer/agent-factory/config"
@@ -59,6 +60,11 @@ const (
 	editorPortCookiePrefix   = "af_editor_" //nolint:gosec // cookie name prefix, not a credential
 	editorPortBootstrapTTL   = 60 * time.Second
 	editorPortMaxPendingBoot = 4
+	// editorPortRebindWait bounds how long serveLocked retries a port this daemon
+	// itself just released (#8932). It runs under e.mu, so it stays far under a
+	// second; a probe of the fork window saw it clear within 50ms under load.
+	editorPortRebindWait = 250 * time.Millisecond
+	editorPortRebindStep = 5 * time.Millisecond
 )
 
 // errEditorPortsOff names the key that turns the feature on.
@@ -86,7 +92,10 @@ type editorPortOrigins struct {
 	framers map[string][]string
 	loaded  bool
 	servers map[int]*http.Server
-	keys    map[string]string
+	// released marks a port whose listener this daemon closed and has not bound
+	// since: only such a port gets serveLocked's short EADDRINUSE retry (#8932).
+	released map[int]bool
+	keys     map[string]string
 	// keyless is, per web tab owner, the key its keyless entry hands out (#8915).
 	// Apart from keys, so it counts only while the install needs no token.
 	keyless map[string]string
@@ -104,6 +113,7 @@ func newEditorPortOrigins() *editorPortOrigins {
 		webServed: map[int]bool{},
 		framers:   map[string][]string{},
 		servers:   map[int]*http.Server{},
+		released:  map[int]bool{},
 		keys:      map[string]string{},
 		keyless:   map[string]string{},
 		boots:     map[string]editorBootstrap{},
@@ -401,6 +411,7 @@ func (e *editorPortOrigins) dropServerLocked(port int) {
 	if srv := e.servers[port]; srv != nil {
 		_ = srv.Close()
 		delete(e.servers, port)
+		e.released[port] = true
 	}
 }
 
@@ -409,6 +420,17 @@ func (e *editorPortOrigins) serveLocked(cs *controlServer, port int) error {
 		return nil
 	}
 	ln, err := e.listen(port)
+	// srv.Close closed our socket, but a child the daemon forked and that has not
+	// reached exec yet still holds a copy of it for a moment, so the port reads
+	// as in use (#8932). Only for a port we released ourselves, and only briefly:
+	// a port another program holds is refused as before, at most this much later.
+	// Nothing is served meanwhile; the copy dies at the child's exec.
+	for deadline := time.Now().Add(editorPortRebindWait); err != nil && e.released[port] &&
+		errors.Is(err, syscall.EADDRINUSE) && time.Now().Before(deadline); {
+		time.Sleep(editorPortRebindStep)
+		ln, err = e.listen(port)
+	}
+	delete(e.released, port) // one grace per release, so a held port fails fast next time
 	if err != nil {
 		return fmt.Errorf("bind editor origin port %d on loopback: %w", port, err)
 	}
