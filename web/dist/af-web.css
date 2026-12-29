@@ -4025,6 +4025,17 @@ textarea[class] {
     min-height: calc(var(--af-space-4) + var(--af-space-3) + var(--af-space-1));
   }
 }
+@media (max-width: 359px) {
+  .af-session-first .af-appbar {
+    gap: calc(var(--af-space-1) / 4);
+    padding-left: max(var(--af-space-1), env(safe-area-inset-left));
+    padding-right: max(var(--af-space-1), env(safe-area-inset-right));
+  }
+  .af-session-first .af-term-attention {
+    gap: 0;
+    padding-left: calc(var(--af-space-1) * 0.75);
+  }
+}
 .af-term-docs-group {
   display: none;
 }

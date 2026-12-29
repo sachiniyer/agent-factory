@@ -1,4 +1,4 @@
-import { expect, test, type APIRequestContext, type Browser } from "@playwright/test";
+import { expect, test, type APIRequestContext, type Browser, type Page } from "@playwright/test";
 import { clearAttention } from "./attention-clear.js";
 import { leavePageAndCleanup, phoneInputStream } from "./phone-keybar.js";
 
@@ -40,37 +40,96 @@ async function setup(browser: Browser, request: APIRequestContext, width: number
     expect((await killed.json()).error).toBeFalsy();
     await ctx.close();
   });
-  return { page, stream, done };
+  return { page, stream, id, done };
 }
 
+/** Answers one `af ask` question for `id`, so the answered-history button shows. */
+async function answerOne(request: APIRequestContext, id: string): Promise<void> {
+  const snapshot = await (await request.post("/v1/Snapshot", { data: {} })).json();
+  const repoPath = snapshot.data.instances.find((r: { id: string }) => r.id === id)?.worktree?.repo_path;
+  expect(repoPath, "the session row carries its project root").toBeTruthy();
+  const asked = await (await request.post("/v1/AskQuestion", { data: { session_id: id, question: "Which database?", header: "DB", options: [{ label: "Postgres" }, { label: "SQLite" }] } })).json();
+  expect(asked.error, "the question is stored").toBeFalsy();
+  const answered = await (await request.post("/v1/AnswerQuestion", { data: { repo_path: repoPath, id: asked.data.id, choices: ["SQLite"] } })).json();
+  expect(answered.error, "the question is answered").toBeFalsy();
+}
+
+interface Box { name: string; left: number; right: number; top: number; bottom: number; width: number; height: number }
+
+/** Every control the phone's top row draws, by name, with its box. */
+async function topRow(page: Page): Promise<{ boxes: Box[]; overflows: boolean; vw: number }> {
+  return page.locator(".af-appbar").evaluate((bar) => {
+    const named: [string, string][] = [
+      ["menu", ".af-nav-toggle"], ["title", ".af-term-title"], ["reconnecting", ".af-term-conn"],
+      ["attention", ".af-term-attention"], ["microphone", ".af-term-voice"], ["photo", ".af-term-photo"],
+      ["answered", ".af-term-answered"], ["new tab", ".af-term-new-shell"], ["app menu", ".af-appbar-more"],
+    ];
+    const boxes = named.flatMap(([name, sel]) => {
+      const el = bar.querySelector<HTMLElement>(sel);
+      if (!el || el.getClientRects().length === 0) return [];
+      const r = el.getBoundingClientRect();
+      if (r.width === 0 && name !== "title") return [];
+      return [{ name, left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width, height: r.height }];
+    });
+    return { boxes, overflows: bar.scrollWidth > bar.clientWidth + 1, vw: innerWidth };
+  });
+}
+
+function assertFits(row: { boxes: Box[]; overflows: boolean; vw: number }, expected: string[]): void {
+  const names = row.boxes.map((b) => b.name);
+  for (const name of expected) expect(names, `${name} is drawn`).toContain(name);
+  expect(row.overflows, "the top row does not overflow").toBe(false);
+  for (const b of row.boxes) {
+    expect(b.left, `${b.name} is on screen`).toBeGreaterThanOrEqual(-0.5);
+    expect(b.right, `${b.name} is on screen`).toBeLessThanOrEqual(row.vw + 0.5);
+  }
+  const solid = row.boxes.filter((b) => b.width > 0);
+  for (const [i, a] of solid.entries()) {
+    for (const b of solid.slice(i + 1)) {
+      const overlap = Math.min(a.right, b.right) - Math.max(a.left, b.left);
+      expect(overlap, `${a.name} and ${b.name} do not overlap`).toBeLessThanOrEqual(0.5);
+    }
+  }
+  for (const name of ["menu", "microphone", "photo", "answered", "app menu"]) {
+    const b = row.boxes.find((x) => x.name === name);
+    if (!b) continue;
+    expect(b.width, `${name} is a ${TAP}px target`).toBeGreaterThanOrEqual(TAP - 0.5);
+    expect(b.height, `${name} is a ${TAP}px target`).toBeGreaterThanOrEqual(TAP - 0.5);
+  }
+}
+
+// The worst case Codex named on #8929: the attention chip AND the answered-
+// history button showing, with the microphone, the photo button, a new tab
+// and the app menu. Then the Reconnecting chip in the title's slot (the
+// microphone hides there by design, #8736: nothing to dictate into).
 for (const width of [320, 375, 390]) {
-  test(`#8927 phone ${width}px: Add photo sits beside the microphone and the row fits with the attention chip`, async ({ browser, request }, testInfo) => {
-    const { page, done } = await setup(browser, request, width);
+  test(`#8927 phone ${width}px: every optional top-row control fits at once, none overlapping, none off screen`, async ({ browser, request }, testInfo) => {
+    const { page, id, done } = await setup(browser, request, width);
     try {
+      await answerOne(request, id);
       const photo = page.getByRole("button", { name: "Add photo" });
       await expect(photo).toBeVisible();
       await expect(page.locator(".af-appbar .af-term-attention")).toBeVisible();
-      const row = await page.locator(".af-appbar").evaluate((bar) => {
-        const box = (el: Element | null) => el ? el.getBoundingClientRect() : null;
-        const shown = [...bar.children].filter((el) => (el as HTMLElement).offsetWidth > 0);
-        const rects = shown.map((el) => el.getBoundingClientRect());
-        return {
-          overflows: bar.scrollWidth > bar.clientWidth + 1,
-          inside: rects.every((r) => r.left >= -1 && r.right <= innerWidth + 1),
-          oneLine: Math.max(...rects.map((r) => r.top + r.height / 2)) - Math.min(...rects.map((r) => r.top + r.height / 2)) <= 2,
-          photo: box(bar.querySelector(".af-term-photo")),
-          voice: box(bar.querySelector(".af-term-voice")),
-          title: box(bar.querySelector(".af-term-title")),
-        };
-      });
-      expect(row.overflows, "the top row does not overflow").toBe(false);
-      expect(row.inside, "every control is on screen").toBe(true);
-      expect(row.oneLine, "one row, no wrap").toBe(true);
-      expect(row.photo!.width).toBeGreaterThanOrEqual(TAP);
-      expect(row.photo!.height).toBeGreaterThanOrEqual(TAP);
-      expect(Math.abs(row.photo!.left - row.voice!.right), "right after the microphone").toBeLessThanOrEqual(8);
-      expect(row.title!.width, "the title keeps some room").toBeGreaterThan(0);
+      await expect(page.locator(".af-appbar .af-term-attention")).toHaveAttribute("aria-label", "Needs attention: pick a photo");
+      await expect(page.locator(".af-appbar .af-term-answered")).toBeVisible({ timeout: 20_000 });
+      await expect(page.locator(".af-appbar .af-term-new-shell")).toBeVisible();
+      await expect(page.locator(".af-appbar .af-appbar-more")).toBeVisible();
+      const row = await topRow(page);
+      assertFits(row, ["menu", "attention", "microphone", "photo", "answered", "new tab", "app menu"]);
+      const voice = row.boxes.find((b) => b.name === "microphone")!;
+      const pic = row.boxes.find((b) => b.name === "photo")!;
+      expect(Math.abs(pic.left - voice.right), "the photo button is right after the microphone").toBeLessThanOrEqual(8);
       await page.screenshot({ path: testInfo.outputPath(`photo-button-${width}.png`) });
+
+      // The Reconnecting chip in its slot. Shown by hand: the geometry is what
+      // is under test, and #6430's spec drives a real drop.
+      await page.locator(".af-appbar .af-term-conn").evaluate((el) => {
+        el.hidden = false;
+        el.textContent = "Reconnecting… retry in 3s";
+      });
+      const down = await topRow(page);
+      assertFits(down, ["menu", "reconnecting", "attention", "photo", "answered", "new tab", "app menu"]);
+      await page.screenshot({ path: testInfo.outputPath(`photo-button-${width}-reconnecting.png`) });
     } finally {
       await done();
     }

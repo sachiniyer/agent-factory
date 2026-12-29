@@ -4678,6 +4678,24 @@ button[class], input[class], select[class], textarea[class] { font-size: var(--a
   .af-session-first .af-appbar-tools a { min-height: calc(var(--af-space-4) + var(--af-space-3) + var(--af-space-1)); }
 }
 
+/* Below 360px the phone's top row cannot hold every optional control at once —
+ * menu, attention, microphone, Add photo (#8927), answered history, a new tab
+ * and the app menu — with the usual spacing. Rather than drop one, the spacing
+ * gives way: 1px gaps, a 4px edge (never less than the safe area), and the
+ * attention chip tightened to its bell and ×. Every 44px target stays 44px,
+ * and the chip keeps its accessible name. */
+@media (max-width: 359px) {
+  .af-session-first .af-appbar {
+    gap: calc(var(--af-space-1) / 4);
+    padding-left: max(var(--af-space-1), env(safe-area-inset-left));
+    padding-right: max(var(--af-space-1), env(safe-area-inset-right));
+  }
+  .af-session-first .af-term-attention {
+    gap: 0;
+    padding-left: calc(var(--af-space-1) * 0.75);
+  }
+}
+
 /* Docs shortcuts: the phone header's one-tap way to a Docs tab while the tab bar
  * sits in the app menu. Desktop keeps the tab bar. */
 .af-term-docs-group { display: none; }
