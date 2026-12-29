@@ -3994,6 +3994,7 @@ const actions = {
   setConfigValue: applyConfigValue,
   stepTerminalFontSize: (delta: number) => stepTerminalFontSize(delta),
   voiceTarget: () => splitView.focusedVoiceTarget(),
+  photoTarget: () => splitView.focusedPhotoTarget(),
   openConfigAssistant: doOpenConfigAssistant,
   openKeys: openKeysOverlay,
   explainConfig: explainConfigValue,

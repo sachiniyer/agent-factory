@@ -7955,6 +7955,15 @@ var GitBranch = [
   ["circle", { cx: "6", cy: "18", r: "3" }]
 ];
 
+// node_modules/lucide/dist/esm/icons/image-plus.mjs
+var ImagePlus = [
+  ["path", { d: "M16 5h6" }],
+  ["path", { d: "M19 2v6" }],
+  ["path", { d: "M21 11.5V19a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h7.5" }],
+  ["path", { d: "m21 15-3.086-3.086a2 2 0 0 0-2.828 0L6 21" }],
+  ["circle", { cx: "9", cy: "9", r: "2" }]
+];
+
 // node_modules/lucide/dist/esm/icons/link.mjs
 var Link = [
   ["path", { d: "M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71" }],
@@ -8115,6 +8124,7 @@ var ICONS = {
   folder: Folder,
   "folder-git": FolderGit2,
   funnel: Funnel,
+  "image-plus": ImagePlus,
   "loader-circle": LoaderCircle,
   "git-branch": GitBranch,
   link: Link,
@@ -8732,6 +8742,1035 @@ function voiceButton(className, target) {
   return { button, dispose: unsubscribe };
 }
 
+// src/terminal-soft-input.ts
+function insertedTextareaText(before, after) {
+  let prefix = 0;
+  while (prefix < before.length && prefix < after.length && before[prefix] === after[prefix]) prefix += 1;
+  let suffix = 0;
+  while (suffix < before.length - prefix && suffix < after.length - prefix && before[before.length - suffix - 1] === after[after.length - suffix - 1]) suffix += 1;
+  return after.slice(prefix, after.length - suffix);
+}
+var TerminalSoftInput = class {
+  constructor(host, textarea, enabled, physicalInput, send, hasArmedModifier = () => true, keydownReachesCompositionHelper = () => true) {
+    this.host = host;
+    this.textarea = textarea;
+    this.enabled = enabled;
+    this.physicalInput = physicalInput;
+    this.send = send;
+    this.hasArmedModifier = hasArmedModifier;
+    this.keydownReachesCompositionHelper = keydownReachesCompositionHelper;
+    textarea?.addEventListener("compositionstart", this.onCompositionStart);
+    textarea?.addEventListener("compositionupdate", this.onCompositionUpdate);
+    textarea?.addEventListener("compositionend", this.onCompositionEnd);
+    textarea?.addEventListener("keydown", this.onKeyDown, true);
+    textarea?.addEventListener("keyup", this.onKeyUp, true);
+    textarea?.addEventListener("blur", this.onBlur, true);
+    host.addEventListener("beforeinput", this.onInput, true);
+    host.addEventListener("input", this.onInput, true);
+  }
+  active;
+  pending = [];
+  trailingFlushes = /* @__PURE__ */ new Set();
+  postCompositionTimers = /* @__PURE__ */ new Set();
+  forwardingTrailing;
+  forwardingComposition;
+  forwardingQueued;
+  keyDownSeen = false;
+  staleKeydown = false;
+  staleBeforeInputSent = false;
+  staleBeforeValue;
+  onKeyDown = (event) => {
+    this.keyDownSeen = true;
+    this.staleKeydown = false;
+    this.staleBeforeInputSent = false;
+    this.staleBeforeValue = void 0;
+    const range = this.pending.at(-1);
+    const keyCode = event.keyCode;
+    if (range && ![16, 17, 18, 229].includes(keyCode)) {
+      range.keydownAfterEnd = void 0;
+      range.keydownAfterEndEvent = event;
+    }
+  };
+  onKeyUp = () => {
+    this.keyDownSeen = false;
+    this.staleKeydown = false;
+    this.staleBeforeInputSent = false;
+    this.staleBeforeValue = void 0;
+  };
+  onBlur = () => {
+    if (this.keyDownSeen) this.staleKeydown = true;
+  };
+  onCompositionStart = () => {
+    const value = this.textarea?.value;
+    for (const range of this.pending) {
+      if (range.frozenText === void 0 && range.start !== void 0 && value !== void 0) {
+        range.frozenText = value.substring(range.start);
+      }
+      this.queueTrailingFlush(range);
+    }
+    this.active = { start: value?.length, initialValue: value, observedValue: value, text: "" };
+  };
+  onCompositionUpdate = (event) => {
+    const data = event.data;
+    if (this.active) {
+      this.observeCompositionValue(this.active);
+      this.active.sawUpdate = true;
+      if (typeof data === "string") this.active.text = this.active.updateText = data;
+    }
+  };
+  onCompositionEnd = (event) => {
+    this.active ??= { text: "" };
+    const range = this.active;
+    this.observeCompositionValue(range);
+    const data = event.data;
+    if (typeof data === "string") range.text = data;
+    this.active = void 0;
+    const value = this.textarea?.value;
+    const endText = range.start !== void 0 && value !== void 0 ? value.substring(range.start) : void 0;
+    range.provisionalAtEnd = endText !== void 0 && endText.length > 0 && range.updateText !== void 0 && range.updateText.length > endText.length && range.updateText.startsWith(endText);
+    if (range.start !== void 0 && value !== void 0 && value.length > range.start)
+      range.commitLength = value.length - range.start;
+    else if (range.textareaChanged && value === range.initialValue || !range.text && !range.sawUpdate)
+      range.commitLength = 0;
+    this.pending.push(range);
+    range.release = setTimeout(() => this.release(range), 0);
+  };
+  onInput = (event) => {
+    const input = event;
+    if (!this.enabled()) return;
+    if (this.active || this.pending.length) {
+      if (this.active && input.type === "input")
+        this.observeCompositionValue(this.active);
+      const range = this.pending.at(-1);
+      const postCompositionText = input.inputType === "insertText" || input.inputType === "insertCompositionText";
+      if (range && input.inputType === "deleteContentBackward" && input.isComposing === false) {
+        if (input.type === "beforeinput") {
+          range.beforeDeleteValue = this.textarea?.value ?? range.observedValue;
+        } else if (input.type === "input") {
+          const value = this.textarea?.value;
+          const beforeValue = range.beforeDeleteValue ?? range.observedValue;
+          const priorLength = beforeValue?.length ?? (range.start !== void 0 && range.commitLength !== void 0 ? range.start + range.commitLength + (range.trailingLength ?? 0) : void 0);
+          range.beforeDeleteValue = void 0;
+          if (value !== void 0 && priorLength !== void 0 && value.length < priorLength && range.start !== void 0) {
+            const beforeText = range.queuedInput?.beforeText ?? beforeValue?.substring(range.start);
+            if (beforeText !== void 0) {
+              range.frozenText = beforeText;
+              range.queuedInput = {
+                beforeText,
+                afterText: value.substring(range.start),
+                emissions: [...range.queuedInput?.emissions ?? [], "\x7F"]
+              };
+            }
+          }
+          range.observedValue = value;
+        }
+        return;
+      }
+      if (range && postCompositionText && input.type === "input" && input.isComposing === false) {
+        const keydownAfterEnd = this.keydownReachedCompositionHelper(range);
+        const value = this.textarea?.value;
+        const mutationLength = value !== void 0 && range.start !== void 0 && value.length > range.start ? value.length - range.start : void 0;
+        const fallbackLength = input.data?.length;
+        const firstCommitGrowth = range.provisionalAtEnd && !range.postEndInputSeen && !keydownAfterEnd && range.commitLength !== void 0 && (mutationLength ?? fallbackLength ?? 0) > range.commitLength;
+        if (keydownAfterEnd) {
+          range.trailingLength = mutationLength !== void 0 ? Math.max(range.trailingLength ?? 0, mutationLength - (range.commitLength ?? 0)) : (range.trailingLength ?? 0) + (input.data?.length ?? 0);
+        } else if (range.commitLength === void 0) {
+          range.commitLength = mutationLength ?? input.data?.length;
+        } else if (firstCommitGrowth) {
+          range.commitLength = mutationLength ?? fallbackLength;
+        } else {
+          range.trailingLength = mutationLength !== void 0 ? Math.max(range.trailingLength ?? 0, mutationLength - range.commitLength) : (range.trailingLength ?? 0) + (input.data?.length ?? 0);
+        }
+        range.postEndInputSeen = true;
+        range.observedValue = value;
+      }
+      if (input.type === "input" && input.inputType === "insertText") input.stopImmediatePropagation();
+      return;
+    }
+    if (this.physicalInput() || input.inputType !== "insertText") return;
+    if (input.isComposing && !this.staleKeydown) return;
+    if (this.staleKeydown) {
+      if (input.type === "beforeinput") {
+        this.staleBeforeInputSent = false;
+        this.staleBeforeValue = this.textarea?.value;
+        if (!input.data) return;
+        input.stopImmediatePropagation();
+        this.staleBeforeInputSent = true;
+        this.sendRecovered(input.data, input.isComposing);
+      } else if (input.type === "input") {
+        input.stopImmediatePropagation();
+        const value = this.textarea?.value;
+        const observed = value !== void 0 && this.staleBeforeValue !== void 0 ? insertedTextareaText(this.staleBeforeValue, value) : "";
+        const recovered = observed || input.data;
+        if (recovered && !this.staleBeforeInputSent) this.sendRecovered(recovered, input.isComposing);
+        this.staleBeforeInputSent = false;
+        this.staleBeforeValue = void 0;
+      }
+      return;
+    }
+    if (!input.data) return;
+    if (!this.hasArmedModifier()) return;
+    if (input.type === "beforeinput" && !input.cancelable) return;
+    input.preventDefault();
+    input.stopImmediatePropagation();
+    this.send(input.data);
+  };
+  /** Queue custom input after xterm's already-scheduled composition finalizer. */
+  deferAfterPendingComposition(action) {
+    if (!this.pending.length && !this.postCompositionTimers.size) return false;
+    const release = setTimeout(() => {
+      this.postCompositionTimers.delete(release);
+      action();
+    }, 0);
+    this.postCompositionTimers.add(release);
+    return true;
+  }
+  transform(text, applyModifiers) {
+    if (this.forwardingComposition === text) return text;
+    if (this.forwardingQueued?.text === text)
+      return this.applyQueuedInput(this.forwardingQueued.range, applyModifiers);
+    if (this.forwardingTrailing === text) return applyModifiers(text, true);
+    const ranges = this.active ? [...this.pending, this.active] : [...this.pending];
+    let rest = text, prefix = "", matchedComposition = false;
+    for (const range of ranges) {
+      const queued = range.queuedInput;
+      if (queued?.afterText && rest.startsWith(queued.afterText)) {
+        prefix += this.applyQueuedInput(range, applyModifiers);
+        rest = rest.slice(queued.afterText.length);
+        matchedComposition = true;
+        this.remove(range);
+        if (!rest) break;
+        continue;
+      }
+      const value = this.textarea?.value;
+      const committed = range.frozenText ?? (range.start !== void 0 && value !== void 0 ? value.substring(range.start) : range.text);
+      const boundary = Math.min(
+        committed.length,
+        range.commitLength ?? committed.length - (range.trailingLength ?? 0)
+      );
+      let length = 0;
+      for (const character of committed.slice(0, boundary)) {
+        if (!rest.startsWith(character, length)) break;
+        length += character.length;
+      }
+      if (!length) {
+        const trailingLength = Math.min(range.trailingLength ?? 0, committed.length);
+        const trailing = boundary === 0 && trailingLength ? committed.slice(-trailingLength) : "";
+        if (trailing && rest.startsWith(trailing)) {
+          prefix += applyModifiers(trailing, true);
+          rest = rest.slice(trailing.length);
+          this.remove(range);
+          if (!rest) break;
+        }
+        continue;
+      }
+      matchedComposition = true;
+      if (queued) {
+        prefix += this.applyQueuedInput(range, applyModifiers);
+        rest = rest.slice(length);
+      } else {
+        prefix += rest.slice(0, length);
+        rest = rest.slice(length);
+      }
+      const flush = range.trailingFlush;
+      if (flush && rest.startsWith(flush.text)) {
+        this.cancelTrailingFlush(flush);
+        range.trailingFlush = void 0;
+        prefix += applyModifiers(flush.text, true);
+        rest = rest.slice(flush.text.length);
+      }
+      this.remove(range);
+      if (!rest) break;
+    }
+    return prefix + (rest ? applyModifiers(rest, matchedComposition) : "");
+  }
+  remove(range) {
+    if (range.release !== void 0) clearTimeout(range.release);
+    const index = this.pending.indexOf(range);
+    if (index !== -1) this.pending.splice(index, 1);
+    if (this.active === range) this.active = void 0;
+  }
+  release(range) {
+    const queued = range.queuedInput;
+    if (!queued) {
+      this.remove(range);
+      return;
+    }
+    const text = queued.beforeText + queued.emissions.join("");
+    this.remove(range);
+    this.forwardingQueued = { range, text };
+    try {
+      this.send(text);
+    } finally {
+      this.forwardingQueued = void 0;
+    }
+  }
+  applyQueuedInput(range, applyModifiers) {
+    const queued = range.queuedInput;
+    if (!queued) return "";
+    const boundary = Math.min(
+      queued.beforeText.length,
+      range.commitLength ?? queued.beforeText.length - (range.trailingLength ?? 0)
+    );
+    const commit = queued.beforeText.slice(0, boundary);
+    const trailing = queued.beforeText.slice(boundary);
+    const input = queued.emissions.map((text) => applyModifiers(text, true)).join("");
+    return commit + (trailing ? applyModifiers(trailing, true) : "") + input;
+  }
+  observeCompositionValue(range) {
+    const value = this.textarea?.value;
+    if (value !== void 0) {
+      range.observedValue = value;
+      if (range.initialValue !== void 0 && value !== range.initialValue) range.textareaChanged = true;
+    }
+  }
+  keydownReachedCompositionHelper(range) {
+    if (range.keydownAfterEnd !== void 0) return range.keydownAfterEnd;
+    const event = range.keydownAfterEndEvent;
+    if (!event) return false;
+    range.keydownAfterEndEvent = void 0;
+    range.keydownAfterEnd = this.keydownReachesCompositionHelper(event);
+    return range.keydownAfterEnd;
+  }
+  queueTrailingFlush(range) {
+    const trailingLength = range.trailingLength ?? 0;
+    if (!trailingLength || !range.frozenText || range.trailingFlush || range.queuedInput) return;
+    const text = range.frozenText.slice(-trailingLength);
+    const flush = { text };
+    range.trailingFlush = flush;
+    this.trailingFlushes.add(flush);
+    flush.release = setTimeout(() => {
+      this.trailingFlushes.delete(flush);
+      if (range.trailingFlush === flush) range.trailingFlush = void 0;
+      this.forwardingTrailing = text;
+      try {
+        this.send(text);
+      } finally {
+        this.forwardingTrailing = void 0;
+      }
+    }, 0);
+  }
+  cancelTrailingFlush(flush) {
+    if (flush.release !== void 0) clearTimeout(flush.release);
+    this.trailingFlushes.delete(flush);
+  }
+  sendRecovered(text, composing) {
+    if (!composing) {
+      this.send(text);
+      return;
+    }
+    this.forwardingComposition = text;
+    try {
+      this.send(text);
+    } finally {
+      this.forwardingComposition = void 0;
+    }
+  }
+  /**
+   * Drop composition state on focus loss — including custom input queued behind
+   * the composition, because the blur discards the commit it was waiting for.
+   *
+   * In the pinned xterm 5.5.0, Terminal._handleTextAreaBlur empties the textarea
+   * synchronously (Terminal.ts:289-292) and nothing flushes the composition
+   * first, while CompositionHelper's finalizer only reads the textarea later, in
+   * its setTimeout(0) (CompositionHelper.ts:152-171), and sends nothing when the
+   * read is empty. A blur in the window therefore loses the committed text. A key
+   * queued behind that text must go with it: sent alone, a Shift+Enter would land
+   * as an orphaned LF, detached from the word it was ordered after.
+   *
+   * Cancelling here is safe because nothing that must arrive is ever queued: a
+   * terminal signal byte, the Ctrl+C interrupt included, bypasses the queue
+   * (TerminalKeybar's SIGNAL_BYTES), which is what #4151 needed.
+   */
+  reset() {
+    for (const range of this.pending) if (range.release !== void 0) clearTimeout(range.release);
+    for (const flush of this.trailingFlushes) if (flush.release !== void 0) clearTimeout(flush.release);
+    for (const release of this.postCompositionTimers) clearTimeout(release);
+    this.trailingFlushes.clear();
+    this.postCompositionTimers.clear();
+    this.pending.length = 0;
+    this.active = void 0;
+  }
+  dispose() {
+    this.reset();
+    this.textarea?.removeEventListener("compositionstart", this.onCompositionStart);
+    this.textarea?.removeEventListener("compositionupdate", this.onCompositionUpdate);
+    this.textarea?.removeEventListener("compositionend", this.onCompositionEnd);
+    this.textarea?.removeEventListener("keydown", this.onKeyDown, true);
+    this.textarea?.removeEventListener("keyup", this.onKeyUp, true);
+    this.textarea?.removeEventListener("blur", this.onBlur, true);
+    this.host.removeEventListener("beforeinput", this.onInput, true);
+    this.host.removeEventListener("input", this.onInput, true);
+  }
+};
+
+// src/terminal-keybar.ts
+var ARROW_SUFFIXES = { "\u2190": "D", "\u2191": "A", "\u2193": "B", "\u2192": "C" };
+var SPECIAL_BYTES = { Esc: "\x1B", Tab: "	", "^C": "" };
+function keyBytes(key, ctrl = false, alt = false, applicationCursor = false) {
+  const sequence = userSequence(key);
+  if (sequence) return encodeSequence(sequence, (alt ? 2 : 0) | (ctrl ? 4 : 0), key);
+  if (ARROW_SUFFIXES[key]) {
+    const modifier = 1 + (alt ? 2 : 0) + (ctrl ? 4 : 0);
+    return modifier > 1 ? `\x1B[1;${modifier}${ARROW_SUFFIXES[key]}` : `\x1B${applicationCursor ? "O" : "["}${ARROW_SUFFIXES[key]}`;
+  }
+  if (SPECIAL_BYTES[key]) return (alt ? "\x1B" : "") + SPECIAL_BYTES[key];
+  if (key === "\x7F") return (alt ? "\x1B" : "") + (ctrl ? "\b" : key);
+  const text = ctrl && key.length === 1 && key.charCodeAt(0) <= 127 ? ctrlModifiedEmission(key) ?? key : key;
+  return (alt ? "\x1B" : "") + text;
+}
+var KEYBAR_ROWS = [["Ctrl", "Alt", "Esc", "Tab", "^C", "Paste", "Arrows"], ["More keys", "\u2190", "\u2191", "\u2193", "\u2192", "A\u2212", "A+"]];
+var FONT_ZOOM_LABELS = {
+  "A\u2212": { delta: -1, name: "Decrease terminal text size" },
+  "A+": { delta: 1, name: "Increase terminal text size" }
+};
+var SIGNAL_BYTES = /* @__PURE__ */ new Set(["", "", ""]);
+function userSequence(text) {
+  if (text.length < 3 || text.charCodeAt(0) !== 27) return void 0;
+  const csi = /^\x1b\[([0-9;]*)([A-Za-z~])$/.exec(text);
+  if (csi) return { kind: "CSI", parameters: csi[1], final: csi[2] };
+  const ss3 = /^\x1bO([\x40-\x7e])$/.exec(text);
+  if (ss3) return { kind: "SS3", parameters: "", final: ss3[1] };
+  return void 0;
+}
+function encodeSequence(sequence, modifierBits, original, replaceModifiers = false) {
+  if (!modifierBits) return original;
+  if (sequence.kind === "SS3") return `\x1B[1;${modifierBits + 1}${sequence.final}`;
+  const parameters = sequence.parameters ? sequence.parameters.split(";") : [];
+  parameters[0] ||= "1";
+  const encoded = Number(parameters[1] || "1");
+  const existingBits = !replaceModifiers && Number.isSafeInteger(encoded) && encoded > 0 ? encoded - 1 : 0;
+  parameters[1] = String((existingBits | modifierBits) + 1);
+  return `\x1B[${parameters.join(";")}${sequence.final}`;
+}
+function decodeKeyBytes(text) {
+  let sequenceText = text;
+  let prefixedAlt = false;
+  let sequence = userSequence(sequenceText);
+  if (!sequence && text.charCodeAt(0) === 27) {
+    sequenceText = text.slice(1);
+    sequence = userSequence(sequenceText);
+    prefixedAlt = sequence !== void 0;
+  }
+  if (sequence) {
+    if (sequence.kind === "CSI" && sequence.final === "Z") return void 0;
+    const parameters = sequence.parameters ? sequence.parameters.split(";") : [];
+    const encoded = Number(parameters[1] || "1");
+    const modifierBits = Number.isSafeInteger(encoded) && encoded > 0 ? encoded - 1 : 0;
+    return {
+      key: sequenceText,
+      ctrl: (modifierBits & 4) !== 0,
+      alt: prefixedAlt || (modifierBits & 2) !== 0,
+      applicationCursor: sequence.kind === "SS3"
+    };
+  }
+  const alt = text.length > 1 && text.charCodeAt(0) === 27;
+  const character = alt ? text.slice(1) : text;
+  const codePoint = character.codePointAt(0);
+  if (codePoint === void 0 || character.length !== (codePoint > 65535 ? 2 : 1)) return void 0;
+  if (codePoint <= 31)
+    return { key: String.fromCharCode(codePoint + 64), ctrl: true, alt, applicationCursor: false };
+  return { key: character, ctrl: false, alt, applicationCursor: false };
+}
+function ctrlModifiedEmission(text) {
+  if (text.length !== 1) return void 0;
+  const code = text.charCodeAt(0);
+  if (code <= 31) return text;
+  if (code === 127) return "\b";
+  if (text === " ") return "\0";
+  const upper = text.toUpperCase();
+  if (upper.length === 1) {
+    const upperCode = upper.charCodeAt(0);
+    if (upperCode >= 64 && upperCode <= 95) return String.fromCharCode(upperCode & 31);
+  }
+  if (code >= 51 && code <= 55) return String.fromCharCode(code - 24);
+  if (code === 56) return "\x7F";
+  if (text === "/") return "";
+  return void 0;
+}
+function xtermAltControlAlias(text, physical, stickyCtrl, stickyAlt) {
+  if (physical.metaKey || physical.key.length !== 1 || /^[A-Za-z ]$/.test(physical.key)) return void 0;
+  const control = ctrlModifiedEmission(physical.key);
+  if (control === void 0) return void 0;
+  if (physical.ctrlKey && !physical.altKey && stickyAlt && text === control)
+    return `\x1B${physical.key}`;
+  if (physical.altKey && !physical.ctrlKey && stickyCtrl && text === `\x1B${physical.key}`)
+    return text;
+  return void 0;
+}
+function mergePhysicalKeyBytes(text, physical, stickyCtrl, stickyAlt) {
+  if ((!stickyCtrl || physical.ctrlKey) && (!stickyAlt || physical.altKey)) return text;
+  const ctrl = physical.ctrlKey || stickyCtrl;
+  const alt = physical.altKey || stickyAlt;
+  const modifierBits = (physical.shiftKey ? 1 : 0) | (alt ? 2 : 0) | (ctrl ? 4 : 0) | (physical.metaKey ? 8 : 0);
+  if (physical.key === "Insert") return text;
+  if ((physical.key === "PageUp" || physical.key === "PageDown") && !ctrl) return text;
+  const sequence = userSequence(text);
+  if (sequence) {
+    if (sequence.kind === "CSI" && sequence.final === "Z") return text;
+    return encodeSequence(sequence, modifierBits, text, true);
+  }
+  const arrow = { ArrowLeft: "D", ArrowUp: "A", ArrowDown: "B", ArrowRight: "C" }[physical.key];
+  if (arrow && physical.altKey && (text === "\x1Bb" || text === "\x1Bf"))
+    return `\x1B[1;${modifierBits + 1}${arrow}`;
+  const altAlias = xtermAltControlAlias(text, physical, stickyCtrl, stickyAlt);
+  if (altAlias !== void 0) return altAlias;
+  const physicalAltPrefix = physical.altKey && text.length > 1 && text.charCodeAt(0) === 27;
+  let payload = physicalAltPrefix ? text.slice(1) : text;
+  if (stickyCtrl && !physical.ctrlKey) payload = ctrlModifiedEmission(payload) ?? payload;
+  return (physicalAltPrefix || stickyAlt && !physical.altKey ? "\x1B" : "") + payload;
+}
+var StickyModifiers = class {
+  values = { Ctrl: "off", Alt: "off" };
+  tapped = { Ctrl: -Infinity, Alt: -Infinity };
+  state(key) {
+    return this.values[key];
+  }
+  tap(key, now) {
+    this.values[key] = this.values[key] === "off" ? "once" : this.values[key] === "once" && now - this.tapped[key] <= 350 ? "locked" : "off";
+    this.tapped[key] = now;
+  }
+  reset() {
+    this.values = { Ctrl: "off", Alt: "off" };
+    this.tapped = { Ctrl: -Infinity, Alt: -Infinity };
+  }
+  key(key, applicationCursor = false) {
+    const ctrl = this.values.Ctrl !== "off";
+    const alt = this.values.Alt !== "off";
+    const result = keyBytes(key, ctrl, alt, applicationCursor);
+    this.consumeApplied(ctrl, alt);
+    return result;
+  }
+  input(text, source = "user", physical) {
+    if (source === "terminal") return text;
+    const stickyCtrl = this.values.Ctrl !== "off";
+    const stickyAlt = this.values.Alt !== "off";
+    if (physical && (stickyCtrl || stickyAlt)) {
+      const result = mergePhysicalKeyBytes(text, physical, stickyCtrl, stickyAlt);
+      this.consumeApplied(stickyCtrl && !physical.ctrlKey, stickyAlt && !physical.altKey);
+      return result;
+    }
+    const decoded = decodeKeyBytes(text);
+    if (decoded) {
+      const encode2 = (ctrl, alt) => keyBytes(
+        decoded.key,
+        decoded.ctrl || ctrl,
+        decoded.alt || alt,
+        decoded.applicationCursor
+      );
+      const result = encode2(stickyCtrl, stickyAlt);
+      this.consumeApplied(stickyCtrl, stickyAlt);
+      return result;
+    }
+    if (!text || text.charCodeAt(0) < 32 || text.charCodeAt(0) === 127) return text;
+    return Array.from(text, (char) => this.key(char)).join("");
+  }
+  consumeApplied(ctrl, alt) {
+    if (ctrl && this.values.Ctrl === "once") this.values.Ctrl = "off";
+    if (alt && this.values.Alt === "once") this.values.Alt = "off";
+  }
+};
+function keybarPointerDown(event, act) {
+  event.preventDefault();
+  act?.();
+}
+function keybarClickIsPointerless(event) {
+  return event.detail === 0 && !event.pointerType;
+}
+var PASTE_SHEET = {
+  title: "Paste",
+  hint: "Couldn't read the clipboard \u2014 paste or type the text, then tap Send.",
+  label: "Text to paste",
+  placeholder: "Paste or type here",
+  send: "Send"
+};
+function keybarSheetClickIsOpeningGesture(event, opening) {
+  return opening !== void 0;
+}
+var IMAGE_ACCEPT = "image/png,image/jpeg,image/gif,image/webp";
+var pickInput;
+function pickImages(picked) {
+  pickInput?.remove();
+  const input = pickInput = document.createElement("input");
+  input.type = "file";
+  input.className = "af-image-pick";
+  input.accept = IMAGE_ACCEPT;
+  input.multiple = true;
+  input.hidden = true;
+  input.addEventListener("change", () => {
+    const files = [...input.files ?? []];
+    input.remove();
+    if (files.length) picked(files);
+  });
+  input.addEventListener("cancel", () => input.remove());
+  document.body.append(input);
+  input.click();
+}
+var TerminalKeybar = class {
+  constructor(host, input, paste, refit, applicationCursor, fontSizeStep) {
+    this.host = host;
+    this.input = input;
+    this.paste = paste;
+    this.refit = refit;
+    this.applicationCursor = applicationCursor;
+    this.fontSizeStep = fontSizeStep;
+    this.originalMaxHeight = host.style.maxHeight;
+    this.textarea = host.querySelector(".xterm-helper-textarea");
+    this.bar.className = "af-terminal-keybar";
+    this.bar.setAttribute("role", "group");
+    this.bar.setAttribute("aria-label", "Terminal keys");
+    for (const keys of KEYBAR_ROWS) {
+      const row = document.createElement("div");
+      row.className = "af-keybar-row";
+      this.rows.push(row);
+      for (const key of keys) {
+        const button = document.createElement("button");
+        button.type = "button";
+        button.textContent = key;
+        const zoom = FONT_ZOOM_LABELS[key];
+        button.setAttribute("aria-label", key === "^C" ? "Interrupt (^C)" : zoom?.name ?? key);
+        const act = (event) => {
+          if (!this.focused || !this.phone.matches) return;
+          if (key === "Arrows" || key === "More keys") this.arrows = key === "Arrows";
+          else if (zoom) this.fontSizeStep(zoom.delta);
+          else if (key === "Ctrl" || key === "Alt") this.modifiers.tap(key, performance.now());
+          else if (key === "Paste") void this.requestPaste(
+            event?.pointerType ? { pointerId: event.pointerId, pointerType: event.pointerType } : void 0
+          );
+          else this.sendBarKey(key);
+          this.paint();
+        };
+        const onRelease = key === "Paste";
+        let pressedId;
+        button.addEventListener("pointerdown", (event) => {
+          if (onRelease) pressedId = event.pointerId;
+          keybarPointerDown(event, onRelease ? void 0 : act);
+        });
+        if (onRelease) {
+          button.addEventListener("pointerup", (event) => {
+            if (event.pointerId !== pressedId) return;
+            pressedId = void 0;
+            const rect = button.getBoundingClientRect();
+            if (event.clientX >= rect.left && event.clientX < rect.right && event.clientY >= rect.top && event.clientY < rect.bottom) act(event);
+          });
+          button.addEventListener("pointercancel", (event) => {
+            if (event.pointerId === pressedId) pressedId = void 0;
+          });
+          button.addEventListener("pointerleave", () => {
+            pressedId = void 0;
+          });
+        }
+        button.addEventListener("click", (event) => {
+          if (keybarClickIsPointerless(event)) act();
+        });
+        if (key === "Ctrl" || key === "Alt") this.buttons.set(key, button);
+        row.append(button);
+      }
+      this.bar.append(row);
+    }
+    this.observer = new ResizeObserver(this.layout);
+    this.observer.observe(this.bar);
+    this.observer.observe(host);
+    this.phone.addEventListener("change", this.layout);
+    this.viewport?.addEventListener("resize", this.layout);
+    this.viewport?.addEventListener("scroll", this.layout);
+    window.addEventListener("resize", this.layout);
+    host.addEventListener("keydown", this.onKeyDown, true);
+    host.addEventListener("keyup", this.onKeyUp, true);
+    this.softInput = new TerminalSoftInput(
+      host,
+      this.textarea,
+      () => this.focused && this.phone.matches,
+      () => this.physicalInput,
+      (data) => this.sendUserInput(data),
+      () => this.modifiers.state("Ctrl") !== "off" || this.modifiers.state("Alt") !== "off",
+      (event) => !this.suppressedKeydowns.delete(event)
+    );
+    this.paint();
+  }
+  arrows = false;
+  rows = [];
+  modifiers = new StickyModifiers();
+  bar = document.createElement("div");
+  phone = phoneMedia();
+  viewport = window.visualViewport;
+  observer;
+  textarea;
+  focused = false;
+  /** Set by a session terminal (#8902): sends images, or with none reads the
+   *  clipboard's images and falls back to the Paste sheet. */
+  images;
+  physicalInput = false;
+  onKeyDown = (event) => {
+    this.physicalInput = event.key.length === 1 && !event.isComposing && event.keyCode !== 229;
+    if (event.keyCode === 229) this.markDeferredUserInput();
+  };
+  onKeyUp = () => {
+    this.physicalInput = false;
+  };
+  softInput;
+  buttons = /* @__PURE__ */ new Map();
+  originalMaxHeight;
+  userInput;
+  userInputGeneration = 0;
+  deferred229;
+  deferred229Generation = 0;
+  suppressedKeydowns = /* @__PURE__ */ new WeakSet();
+  pasteSheet;
+  pasteSheetArea;
+  pasteSheetGesture;
+  // A pointerdown anywhere starts a NEW gesture — by definition later than the
+  // one whose trailing click the armed swallow exists for (#5428).
+  disarmPasteSheetGesture = () => {
+    this.pasteSheetGesture = void 0;
+  };
+  disposed = false;
+  setFocused(focused) {
+    this.focused = focused;
+    if (!focused) {
+      if (!this.pasteSheet) this.modifiers.reset();
+      this.softInput.reset();
+      this.physicalInput = false;
+      this.arrows = false;
+      this.deferred229 = void 0;
+      this.deferred229Generation += 1;
+    }
+    this.paint();
+    this.layout();
+  }
+  transform(text) {
+    const marker = this.userInput;
+    const source = marker || this.takeDeferred229(text) ? "user" : "terminal";
+    this.userInput = void 0;
+    this.userInputGeneration += 1;
+    const output = this.softInput.transform(text, (value, compositionTrailing) => this.focused && this.phone.matches && marker?.source !== "keybar" && marker?.source !== "voice" ? this.modifiers.input(
+      value,
+      compositionTrailing ? "user" : source,
+      compositionTrailing ? void 0 : marker?.physical
+    ) : value);
+    this.paint();
+    return output;
+  }
+  /** Mark xterm's synchronous onKey emission with its unaliased DOM identity. */
+  markUserInput(physical, keybar = false, voice = false) {
+    const generation = ++this.userInputGeneration;
+    this.userInput = {
+      source: voice ? "voice" : keybar ? "keybar" : "user",
+      physical: physical ? {
+        key: physical.key,
+        shiftKey: physical.shiftKey,
+        altKey: physical.altKey,
+        ctrlKey: physical.ctrlKey,
+        metaKey: physical.metaKey
+      } : void 0
+    };
+    const clear = () => {
+      if (this.userInputGeneration === generation) this.userInput = void 0;
+    };
+    queueMicrotask(clear);
+  }
+  /** Who marked the emission now leaving (read before transform consumes
+   *  it): undefined when nothing did. */
+  inputSource() {
+    return this.userInput?.source;
+  }
+  /** Match xterm's deferred 229 textarea diff without marking an intervening reply. */
+  markDeferredUserInput() {
+    const before = this.textarea?.value;
+    if (before === void 0) return;
+    const generation = ++this.deferred229Generation;
+    this.deferred229 = { before, generation };
+    queueMicrotask(() => setTimeout(() => {
+      if (this.deferred229?.generation === generation) this.deferred229 = void 0;
+    }, 0));
+  }
+  /** Record that xterm's custom handler rejected this event before CompositionHelper. */
+  markKeydownSuppressed(event) {
+    this.suppressedKeydowns.add(event);
+  }
+  takeDeferred229(text) {
+    const pending = this.deferred229;
+    const value = this.textarea?.value;
+    if (!pending || value === void 0) return false;
+    const diff = value.replace(pending.before, "");
+    const expected = value.length > pending.before.length ? diff : value.length < pending.before.length ? "\x7F" : value !== pending.before ? value : void 0;
+    if (text !== expected) return false;
+    this.deferred229 = void 0;
+    this.deferred229Generation += 1;
+    return true;
+  }
+  sendUserInput(data, options = {}) {
+    if (options.afterComposition && !SIGNAL_BYTES.has(data) && this.softInput.deferAfterPendingComposition(() => this.emitUserInput(data, options))) return;
+    this.emitUserInput(data, options);
+  }
+  /** Send an xterm-suppressed physical key after any commit that it could not
+   *  flush. A terminal signal byte is sent at once instead (SIGNAL_BYTES). */
+  sendCustomUserInput(data, physical) {
+    this.sendUserInput(data, { physical, afterComposition: true });
+  }
+  emitUserInput(data, options) {
+    this.markUserInput(options.physical, options.keybar);
+    this.input(data);
+  }
+  /** A byte key's bytes, resolved and consumed at source. A phone's Esc is this
+   *  key, not a keydown: while voice input listens it only stops listening,
+   *  and nothing reaches the agent (#8736). */
+  sendBarKey(key) {
+    if (key === "Esc" && voiceInput().escape()) return;
+    this.sendUserInput(this.modifiers.key(key, this.applicationCursor()), { keybar: true });
+  }
+  /**
+   * The Paste bar key (#5380). `navigator.clipboard.readText` is invoked on the
+   * synchronous stack of the tap's activation-bearing event — pointerup, not
+   * pointerdown, which carries transient user activation for a mouse alone
+   * (#5426) — so the request lands inside the browser's user-activation window.
+   * iOS Safari answers with its own paste bubble and Android Chrome may ask
+   * for clipboard permission once; both are fine.
+   *
+   * Three failure shapes collapse into the one never-silent fallback: no
+   * readText at all (Firefox, an insecure context), a rejection (permission
+   * denied), and an empty read each open the paste sheet — the textarea route
+   * is how paste works on browsers that block readText.
+   */
+  async requestPaste(gesture) {
+    const clipboard = navigator.clipboard;
+    if (!clipboard?.readText) {
+      this.openPasteSheet(gesture);
+      return;
+    }
+    try {
+      const text = await clipboard.readText();
+      if (this.disposed || !this.focused) return;
+      if (text) {
+        this.sendPaste(text);
+        return;
+      }
+    } catch {
+    }
+    if (!this.disposed && this.focused) this.images ? this.images(void 0, () => this.openPasteSheet(gesture), () => !this.disposed && this.focused) : this.openPasteSheet(gesture);
+  }
+  /**
+   * Sends text through xterm's paste path: term.paste wraps the block in
+   * ESC[200~ … ESC[201~ when the application enabled bracketed paste, exactly
+   * as a desktop Ctrl+V does, and the delivery hold reads the wrapper as a
+   * draft. The emission is marked keybar-sourced so transform passes it
+   * through untouched — a paste is not a keystroke, so an armed sticky
+   * Ctrl/Alt neither rewrites the pasted text nor is consumed by it. And like
+   * other positional input it keeps its place behind a just-committed IME
+   * composition (#4151).
+   */
+  sendPaste(text, voice = false) {
+    if (this.disposed) return;
+    if (this.softInput.deferAfterPendingComposition(() => this.emitPaste(text, voice))) return;
+    this.emitPaste(text, voice);
+  }
+  emitPaste(text, voice) {
+    this.markUserInput(void 0, true, voice);
+    this.paste(text);
+  }
+  /**
+   * Voice input's corrections (#8797): `count` backspaces (DEL, what the
+   * Backspace key sends). Keybar-sourced like sendPaste, so an armed sticky
+   * Ctrl/Alt neither rewrites them nor is consumed by them, and queued behind a
+   * pending IME commit the same way, so they keep their order with the pastes
+   * around them. The only control byte voice input ever sends.
+   */
+  sendErase(count) {
+    if (this.disposed || count <= 0) return;
+    const run = () => {
+      this.markUserInput(void 0, true, true);
+      this.input("\x7F".repeat(count));
+    };
+    if (this.softInput.deferAfterPendingComposition(run)) return;
+    run();
+  }
+  /**
+   * The never-silent fallback for requestPaste: a small sheet with a focused
+   * textarea. A long press inside opens the OS paste menu (or the user types),
+   * and Send routes the text through the same sendPaste path a direct
+   * clipboard read would. The card reuses the app's modal chrome classes;
+   * Escape, Cancel, and a backdrop tap all dismiss.
+   *
+   * `gesture` is the pointer that invoked Paste, when there was one: the sheet
+   * is appended while that gesture is still in flight, and the tap's own
+   * trailing click would otherwise hit-test the fresh backdrop and dismiss it
+   * inside the same gesture (#5428).
+   */
+  openPasteSheet(gesture, copy = PASTE_SHEET) {
+    if (this.pasteSheet) {
+      this.pasteSheetArea?.focus();
+      return;
+    }
+    if (this.disposed || !this.focused && copy === PASTE_SHEET) return;
+    if (this.softInput.deferAfterPendingComposition(() => this.openPasteSheet(gesture, copy))) return;
+    const title = document.createElement("h2");
+    title.className = "af-modal-title";
+    title.textContent = copy.title;
+    const hint = document.createElement("p");
+    hint.className = "af-modal-hint";
+    hint.textContent = copy.hint;
+    const area = document.createElement("textarea");
+    area.className = "af-input af-textarea";
+    area.setAttribute("aria-label", copy.label);
+    area.placeholder = copy.placeholder;
+    area.setAttribute("autocapitalize", copy.prose ? "sentences" : "none");
+    area.setAttribute("autocorrect", copy.prose ? "on" : "off");
+    area.spellcheck = Boolean(copy.prose);
+    const body = document.createElement("div");
+    body.className = "af-modal-body";
+    body.append(hint, area);
+    const send = document.createElement("button");
+    send.type = "button";
+    send.className = "af-primary";
+    send.textContent = copy.send;
+    send.disabled = true;
+    area.addEventListener("input", () => {
+      send.disabled = !area.value;
+    });
+    const cancel = document.createElement("button");
+    cancel.type = "button";
+    cancel.className = "af-ghost";
+    cancel.textContent = "Cancel";
+    const foot = document.createElement("div");
+    foot.className = "af-modal-foot";
+    const buttons = [cancel, send];
+    const images = this.images;
+    if (images && copy === PASTE_SHEET) {
+      const pick = document.createElement("button");
+      pick.type = "button";
+      pick.className = "af-ghost";
+      pick.textContent = "Choose photo";
+      pick.addEventListener("click", () => pickImages((files) => {
+        this.closePasteSheet(false);
+        images(files);
+      }));
+      buttons.unshift(pick);
+    }
+    if (copy.retry) {
+      const retry = document.createElement("button");
+      retry.type = "button";
+      retry.className = "af-ghost";
+      retry.textContent = copy.retry.label;
+      retry.addEventListener("click", () => {
+        this.closePasteSheet(false);
+        copy.retry?.run();
+      });
+      buttons.unshift(retry);
+    }
+    foot.append(...buttons);
+    const card = document.createElement("div");
+    card.className = "af-modal-card";
+    card.setAttribute("role", "dialog");
+    card.setAttribute("aria-modal", "true");
+    card.setAttribute("aria-label", copy.title);
+    card.tabIndex = -1;
+    card.append(title, body, foot);
+    card.addEventListener("click", (event) => event.stopPropagation());
+    card.addEventListener("keydown", (event) => {
+      if (event.key === "Escape") this.closePasteSheet(false);
+      if (event.key === "Tab") {
+        const ring = [area, ...buttons].filter((el2) => !el2.disabled);
+        const at = ring.indexOf(document.activeElement);
+        event.preventDefault();
+        ring[(at + (event.shiftKey ? -1 : 1) + ring.length) % ring.length]?.focus();
+      }
+    });
+    const backdrop = document.createElement("div");
+    backdrop.className = "af-modal-backdrop";
+    backdrop.append(card);
+    backdrop.addEventListener("click", (event) => {
+      const opening = this.pasteSheetGesture;
+      if (keybarSheetClickIsOpeningGesture(event, opening)) {
+        this.pasteSheetGesture = void 0;
+        return;
+      }
+      this.closePasteSheet(false);
+    });
+    cancel.addEventListener("click", () => this.closePasteSheet(false));
+    send.addEventListener("click", () => this.closePasteSheet(true, copy.clean));
+    this.pasteSheet = backdrop;
+    this.pasteSheetArea = area;
+    this.pasteSheetGesture = gesture;
+    document.addEventListener("pointerdown", this.disarmPasteSheetGesture, true);
+    document.body.append(backdrop);
+    area.focus();
+  }
+  /** Voice input's fallback (#8736): the same sheet, where the phone keyboard's
+   *  own dictation key works without the page needing a microphone or https.
+   *  Opens synchronously, so a tap that calls it also raises the iOS keyboard. */
+  openDictationSheet(copy) {
+    this.openPasteSheet(void 0, copy);
+  }
+  closePasteSheet(send, clean = (text) => text) {
+    const area = this.pasteSheetArea;
+    this.pasteSheet?.remove();
+    this.pasteSheet = void 0;
+    this.pasteSheetArea = void 0;
+    this.pasteSheetGesture = void 0;
+    document.removeEventListener("pointerdown", this.disarmPasteSheetGesture, true);
+    const text = send && area ? clean(area.value) : "";
+    if (text) this.sendPaste(text);
+    this.textarea?.focus?.();
+  }
+  paint() {
+    this.rows.forEach((row, index) => {
+      row.hidden = index !== (this.arrows ? 1 : 0);
+    });
+    for (const [key, button] of this.buttons) {
+      const state = this.modifiers.state(key);
+      button.dataset.state = state;
+      button.setAttribute("aria-pressed", String(state !== "off"));
+      button.setAttribute("aria-description", state === "locked" ? "Locked; tap to release" : state === "once" ? "Next key" : "Double tap to lock");
+      button.title = state === "locked" ? `${key} locked \xB7 Tap to release` : `${key} \xB7 Double tap to lock`;
+      button.textContent = state === "locked" ? `\u25B8 ${key}` : key;
+    }
+  }
+  layout = () => {
+    if (!this.focused || !this.phone.matches) {
+      this.bar.remove();
+      this.host.style.maxHeight = this.originalMaxHeight;
+      if (!this.phone.matches) {
+        this.modifiers.reset();
+        this.paint();
+      }
+    } else {
+      if (!this.bar.isConnected) document.body.append(this.bar);
+      const bottom = this.viewport ? this.viewport.offsetTop + this.viewport.height : window.innerHeight;
+      this.bar.style.left = `${this.viewport?.offsetLeft ?? 0}px`;
+      const width = this.viewport?.width ?? window.innerWidth;
+      this.bar.style.width = `${width}px`;
+      const narrow = width < 348;
+      this.bar.classList.toggle("af-keybar-narrow", narrow);
+      for (const button of this.bar.querySelectorAll("button[aria-label='More keys']")) {
+        const text = narrow ? "More" : "More keys";
+        if (button.textContent !== text) button.textContent = text;
+      }
+      this.bar.style.top = `${bottom - this.bar.getBoundingClientRect().height}px`;
+      const height = Math.max(0, bottom - this.bar.getBoundingClientRect().height - this.host.getBoundingClientRect().top);
+      this.host.style.maxHeight = `${height}px`;
+    }
+    this.refit();
+  };
+  dispose() {
+    this.disposed = true;
+    this.pasteSheet?.remove();
+    this.pasteSheet = void 0;
+    this.pasteSheetArea = void 0;
+    this.pasteSheetGesture = void 0;
+    document.removeEventListener("pointerdown", this.disarmPasteSheetGesture, true);
+    this.host.removeEventListener("keydown", this.onKeyDown, true);
+    this.host.removeEventListener("keyup", this.onKeyUp, true);
+    this.softInput.dispose();
+    this.observer.disconnect();
+    this.phone.removeEventListener("change", this.layout);
+    this.viewport?.removeEventListener("resize", this.layout);
+    this.viewport?.removeEventListener("scroll", this.layout);
+    window.removeEventListener("resize", this.layout);
+    this.host.style.maxHeight = this.originalMaxHeight;
+    this.bar.remove();
+  }
+};
+
 // src/components.ts
 function actionsDisclosure(label = "Session actions", enabled = () => true, onDismiss = () => {
 }) {
@@ -8931,6 +9970,7 @@ function terminalChrome(opts) {
   menu.panel.append(placement, tabUnavailable, copy, handoff, proposal, deliver, actions2, closePane);
   const attention = attentionChip(opts.clearAttention);
   const voice = voiceButton("af-ghost af-term-action af-term-voice", () => opts.voiceTarget?.() ?? null);
+  const photo = photoButton(() => opts.photoTarget?.() ?? null);
   const answered = actionsDisclosure(answeredLabel(0));
   answered.trigger.className = "af-ghost af-term-action af-term-answered";
   answered.trigger.replaceChildren(icon("message-check"));
@@ -8946,6 +9986,9 @@ function terminalChrome(opts) {
   const mailEntry = action("Mail from agents", "af-term-mail-entry", () => {
   });
   menu.panel.append(mailEntry);
+  const newVSCodeEntry = action("New VS Code tab", "af-term-new-vscode-entry", () => opts.newTab("vscode"));
+  newVSCodeEntry.hidden = true;
+  menu.panel.append(newVSCodeEntry);
   const answeredEscape = (event) => {
     if (event.key !== "Escape") return;
     const open = !answered.panel.hidden ? answered : !mail.panel.hidden ? mail : null;
@@ -8964,6 +10007,7 @@ function terminalChrome(opts) {
     tabs,
     attention,
     voice: voice.button,
+    photo,
     answered,
     mail,
     mailEntry,
@@ -8977,12 +10021,14 @@ function terminalChrome(opts) {
     newTabs,
     newTerminal,
     newVSCode,
+    newVSCodeEntry,
     docsShortcuts: docsShortcuts2,
     tabUnavailable,
     menu,
     dispose: () => {
       voice.dispose();
       voice.button.parentNode?.removeChild(voice.button);
+      photo.parentNode?.removeChild(photo);
       menu.dispose();
       answered.dispose();
       answered.el.parentNode?.removeChild(answered.el);
@@ -8991,6 +10037,18 @@ function terminalChrome(opts) {
       document.removeEventListener("keydown", answeredEscape, true);
     }
   };
+}
+var PHOTO_NO_TERMINAL = "Add photo pastes into a session's terminal \u2014 select its terminal tab first.";
+function photoButton(target) {
+  const button = h("button", { type: "button", class: "af-ghost af-term-action af-term-photo", title: "Add photo" }, icon("image-plus"));
+  button.setAttribute("aria-label", "Add photo");
+  button.addEventListener("mousedown", (event) => event.preventDefault());
+  button.addEventListener("click", () => {
+    const send = target();
+    if (send) pickImages(send);
+    else flashNotice(PHOTO_NO_TERMINAL);
+  });
+  return button;
 }
 function answeredLabel(total) {
   return `Answered questions (${total})`;
@@ -9573,1024 +10631,6 @@ function isUserInput(data, marked) {
   return true;
 }
 
-// src/terminal-soft-input.ts
-function insertedTextareaText(before, after) {
-  let prefix = 0;
-  while (prefix < before.length && prefix < after.length && before[prefix] === after[prefix]) prefix += 1;
-  let suffix = 0;
-  while (suffix < before.length - prefix && suffix < after.length - prefix && before[before.length - suffix - 1] === after[after.length - suffix - 1]) suffix += 1;
-  return after.slice(prefix, after.length - suffix);
-}
-var TerminalSoftInput = class {
-  constructor(host, textarea, enabled, physicalInput, send, hasArmedModifier = () => true, keydownReachesCompositionHelper = () => true) {
-    this.host = host;
-    this.textarea = textarea;
-    this.enabled = enabled;
-    this.physicalInput = physicalInput;
-    this.send = send;
-    this.hasArmedModifier = hasArmedModifier;
-    this.keydownReachesCompositionHelper = keydownReachesCompositionHelper;
-    textarea?.addEventListener("compositionstart", this.onCompositionStart);
-    textarea?.addEventListener("compositionupdate", this.onCompositionUpdate);
-    textarea?.addEventListener("compositionend", this.onCompositionEnd);
-    textarea?.addEventListener("keydown", this.onKeyDown, true);
-    textarea?.addEventListener("keyup", this.onKeyUp, true);
-    textarea?.addEventListener("blur", this.onBlur, true);
-    host.addEventListener("beforeinput", this.onInput, true);
-    host.addEventListener("input", this.onInput, true);
-  }
-  active;
-  pending = [];
-  trailingFlushes = /* @__PURE__ */ new Set();
-  postCompositionTimers = /* @__PURE__ */ new Set();
-  forwardingTrailing;
-  forwardingComposition;
-  forwardingQueued;
-  keyDownSeen = false;
-  staleKeydown = false;
-  staleBeforeInputSent = false;
-  staleBeforeValue;
-  onKeyDown = (event) => {
-    this.keyDownSeen = true;
-    this.staleKeydown = false;
-    this.staleBeforeInputSent = false;
-    this.staleBeforeValue = void 0;
-    const range = this.pending.at(-1);
-    const keyCode = event.keyCode;
-    if (range && ![16, 17, 18, 229].includes(keyCode)) {
-      range.keydownAfterEnd = void 0;
-      range.keydownAfterEndEvent = event;
-    }
-  };
-  onKeyUp = () => {
-    this.keyDownSeen = false;
-    this.staleKeydown = false;
-    this.staleBeforeInputSent = false;
-    this.staleBeforeValue = void 0;
-  };
-  onBlur = () => {
-    if (this.keyDownSeen) this.staleKeydown = true;
-  };
-  onCompositionStart = () => {
-    const value = this.textarea?.value;
-    for (const range of this.pending) {
-      if (range.frozenText === void 0 && range.start !== void 0 && value !== void 0) {
-        range.frozenText = value.substring(range.start);
-      }
-      this.queueTrailingFlush(range);
-    }
-    this.active = { start: value?.length, initialValue: value, observedValue: value, text: "" };
-  };
-  onCompositionUpdate = (event) => {
-    const data = event.data;
-    if (this.active) {
-      this.observeCompositionValue(this.active);
-      this.active.sawUpdate = true;
-      if (typeof data === "string") this.active.text = this.active.updateText = data;
-    }
-  };
-  onCompositionEnd = (event) => {
-    this.active ??= { text: "" };
-    const range = this.active;
-    this.observeCompositionValue(range);
-    const data = event.data;
-    if (typeof data === "string") range.text = data;
-    this.active = void 0;
-    const value = this.textarea?.value;
-    const endText = range.start !== void 0 && value !== void 0 ? value.substring(range.start) : void 0;
-    range.provisionalAtEnd = endText !== void 0 && endText.length > 0 && range.updateText !== void 0 && range.updateText.length > endText.length && range.updateText.startsWith(endText);
-    if (range.start !== void 0 && value !== void 0 && value.length > range.start)
-      range.commitLength = value.length - range.start;
-    else if (range.textareaChanged && value === range.initialValue || !range.text && !range.sawUpdate)
-      range.commitLength = 0;
-    this.pending.push(range);
-    range.release = setTimeout(() => this.release(range), 0);
-  };
-  onInput = (event) => {
-    const input = event;
-    if (!this.enabled()) return;
-    if (this.active || this.pending.length) {
-      if (this.active && input.type === "input")
-        this.observeCompositionValue(this.active);
-      const range = this.pending.at(-1);
-      const postCompositionText = input.inputType === "insertText" || input.inputType === "insertCompositionText";
-      if (range && input.inputType === "deleteContentBackward" && input.isComposing === false) {
-        if (input.type === "beforeinput") {
-          range.beforeDeleteValue = this.textarea?.value ?? range.observedValue;
-        } else if (input.type === "input") {
-          const value = this.textarea?.value;
-          const beforeValue = range.beforeDeleteValue ?? range.observedValue;
-          const priorLength = beforeValue?.length ?? (range.start !== void 0 && range.commitLength !== void 0 ? range.start + range.commitLength + (range.trailingLength ?? 0) : void 0);
-          range.beforeDeleteValue = void 0;
-          if (value !== void 0 && priorLength !== void 0 && value.length < priorLength && range.start !== void 0) {
-            const beforeText = range.queuedInput?.beforeText ?? beforeValue?.substring(range.start);
-            if (beforeText !== void 0) {
-              range.frozenText = beforeText;
-              range.queuedInput = {
-                beforeText,
-                afterText: value.substring(range.start),
-                emissions: [...range.queuedInput?.emissions ?? [], "\x7F"]
-              };
-            }
-          }
-          range.observedValue = value;
-        }
-        return;
-      }
-      if (range && postCompositionText && input.type === "input" && input.isComposing === false) {
-        const keydownAfterEnd = this.keydownReachedCompositionHelper(range);
-        const value = this.textarea?.value;
-        const mutationLength = value !== void 0 && range.start !== void 0 && value.length > range.start ? value.length - range.start : void 0;
-        const fallbackLength = input.data?.length;
-        const firstCommitGrowth = range.provisionalAtEnd && !range.postEndInputSeen && !keydownAfterEnd && range.commitLength !== void 0 && (mutationLength ?? fallbackLength ?? 0) > range.commitLength;
-        if (keydownAfterEnd) {
-          range.trailingLength = mutationLength !== void 0 ? Math.max(range.trailingLength ?? 0, mutationLength - (range.commitLength ?? 0)) : (range.trailingLength ?? 0) + (input.data?.length ?? 0);
-        } else if (range.commitLength === void 0) {
-          range.commitLength = mutationLength ?? input.data?.length;
-        } else if (firstCommitGrowth) {
-          range.commitLength = mutationLength ?? fallbackLength;
-        } else {
-          range.trailingLength = mutationLength !== void 0 ? Math.max(range.trailingLength ?? 0, mutationLength - range.commitLength) : (range.trailingLength ?? 0) + (input.data?.length ?? 0);
-        }
-        range.postEndInputSeen = true;
-        range.observedValue = value;
-      }
-      if (input.type === "input" && input.inputType === "insertText") input.stopImmediatePropagation();
-      return;
-    }
-    if (this.physicalInput() || input.inputType !== "insertText") return;
-    if (input.isComposing && !this.staleKeydown) return;
-    if (this.staleKeydown) {
-      if (input.type === "beforeinput") {
-        this.staleBeforeInputSent = false;
-        this.staleBeforeValue = this.textarea?.value;
-        if (!input.data) return;
-        input.stopImmediatePropagation();
-        this.staleBeforeInputSent = true;
-        this.sendRecovered(input.data, input.isComposing);
-      } else if (input.type === "input") {
-        input.stopImmediatePropagation();
-        const value = this.textarea?.value;
-        const observed = value !== void 0 && this.staleBeforeValue !== void 0 ? insertedTextareaText(this.staleBeforeValue, value) : "";
-        const recovered = observed || input.data;
-        if (recovered && !this.staleBeforeInputSent) this.sendRecovered(recovered, input.isComposing);
-        this.staleBeforeInputSent = false;
-        this.staleBeforeValue = void 0;
-      }
-      return;
-    }
-    if (!input.data) return;
-    if (!this.hasArmedModifier()) return;
-    if (input.type === "beforeinput" && !input.cancelable) return;
-    input.preventDefault();
-    input.stopImmediatePropagation();
-    this.send(input.data);
-  };
-  /** Queue custom input after xterm's already-scheduled composition finalizer. */
-  deferAfterPendingComposition(action) {
-    if (!this.pending.length && !this.postCompositionTimers.size) return false;
-    const release = setTimeout(() => {
-      this.postCompositionTimers.delete(release);
-      action();
-    }, 0);
-    this.postCompositionTimers.add(release);
-    return true;
-  }
-  transform(text, applyModifiers) {
-    if (this.forwardingComposition === text) return text;
-    if (this.forwardingQueued?.text === text)
-      return this.applyQueuedInput(this.forwardingQueued.range, applyModifiers);
-    if (this.forwardingTrailing === text) return applyModifiers(text, true);
-    const ranges = this.active ? [...this.pending, this.active] : [...this.pending];
-    let rest = text, prefix = "", matchedComposition = false;
-    for (const range of ranges) {
-      const queued = range.queuedInput;
-      if (queued?.afterText && rest.startsWith(queued.afterText)) {
-        prefix += this.applyQueuedInput(range, applyModifiers);
-        rest = rest.slice(queued.afterText.length);
-        matchedComposition = true;
-        this.remove(range);
-        if (!rest) break;
-        continue;
-      }
-      const value = this.textarea?.value;
-      const committed = range.frozenText ?? (range.start !== void 0 && value !== void 0 ? value.substring(range.start) : range.text);
-      const boundary = Math.min(
-        committed.length,
-        range.commitLength ?? committed.length - (range.trailingLength ?? 0)
-      );
-      let length = 0;
-      for (const character of committed.slice(0, boundary)) {
-        if (!rest.startsWith(character, length)) break;
-        length += character.length;
-      }
-      if (!length) {
-        const trailingLength = Math.min(range.trailingLength ?? 0, committed.length);
-        const trailing = boundary === 0 && trailingLength ? committed.slice(-trailingLength) : "";
-        if (trailing && rest.startsWith(trailing)) {
-          prefix += applyModifiers(trailing, true);
-          rest = rest.slice(trailing.length);
-          this.remove(range);
-          if (!rest) break;
-        }
-        continue;
-      }
-      matchedComposition = true;
-      if (queued) {
-        prefix += this.applyQueuedInput(range, applyModifiers);
-        rest = rest.slice(length);
-      } else {
-        prefix += rest.slice(0, length);
-        rest = rest.slice(length);
-      }
-      const flush = range.trailingFlush;
-      if (flush && rest.startsWith(flush.text)) {
-        this.cancelTrailingFlush(flush);
-        range.trailingFlush = void 0;
-        prefix += applyModifiers(flush.text, true);
-        rest = rest.slice(flush.text.length);
-      }
-      this.remove(range);
-      if (!rest) break;
-    }
-    return prefix + (rest ? applyModifiers(rest, matchedComposition) : "");
-  }
-  remove(range) {
-    if (range.release !== void 0) clearTimeout(range.release);
-    const index = this.pending.indexOf(range);
-    if (index !== -1) this.pending.splice(index, 1);
-    if (this.active === range) this.active = void 0;
-  }
-  release(range) {
-    const queued = range.queuedInput;
-    if (!queued) {
-      this.remove(range);
-      return;
-    }
-    const text = queued.beforeText + queued.emissions.join("");
-    this.remove(range);
-    this.forwardingQueued = { range, text };
-    try {
-      this.send(text);
-    } finally {
-      this.forwardingQueued = void 0;
-    }
-  }
-  applyQueuedInput(range, applyModifiers) {
-    const queued = range.queuedInput;
-    if (!queued) return "";
-    const boundary = Math.min(
-      queued.beforeText.length,
-      range.commitLength ?? queued.beforeText.length - (range.trailingLength ?? 0)
-    );
-    const commit = queued.beforeText.slice(0, boundary);
-    const trailing = queued.beforeText.slice(boundary);
-    const input = queued.emissions.map((text) => applyModifiers(text, true)).join("");
-    return commit + (trailing ? applyModifiers(trailing, true) : "") + input;
-  }
-  observeCompositionValue(range) {
-    const value = this.textarea?.value;
-    if (value !== void 0) {
-      range.observedValue = value;
-      if (range.initialValue !== void 0 && value !== range.initialValue) range.textareaChanged = true;
-    }
-  }
-  keydownReachedCompositionHelper(range) {
-    if (range.keydownAfterEnd !== void 0) return range.keydownAfterEnd;
-    const event = range.keydownAfterEndEvent;
-    if (!event) return false;
-    range.keydownAfterEndEvent = void 0;
-    range.keydownAfterEnd = this.keydownReachesCompositionHelper(event);
-    return range.keydownAfterEnd;
-  }
-  queueTrailingFlush(range) {
-    const trailingLength = range.trailingLength ?? 0;
-    if (!trailingLength || !range.frozenText || range.trailingFlush || range.queuedInput) return;
-    const text = range.frozenText.slice(-trailingLength);
-    const flush = { text };
-    range.trailingFlush = flush;
-    this.trailingFlushes.add(flush);
-    flush.release = setTimeout(() => {
-      this.trailingFlushes.delete(flush);
-      if (range.trailingFlush === flush) range.trailingFlush = void 0;
-      this.forwardingTrailing = text;
-      try {
-        this.send(text);
-      } finally {
-        this.forwardingTrailing = void 0;
-      }
-    }, 0);
-  }
-  cancelTrailingFlush(flush) {
-    if (flush.release !== void 0) clearTimeout(flush.release);
-    this.trailingFlushes.delete(flush);
-  }
-  sendRecovered(text, composing) {
-    if (!composing) {
-      this.send(text);
-      return;
-    }
-    this.forwardingComposition = text;
-    try {
-      this.send(text);
-    } finally {
-      this.forwardingComposition = void 0;
-    }
-  }
-  /**
-   * Drop composition state on focus loss — including custom input queued behind
-   * the composition, because the blur discards the commit it was waiting for.
-   *
-   * In the pinned xterm 5.5.0, Terminal._handleTextAreaBlur empties the textarea
-   * synchronously (Terminal.ts:289-292) and nothing flushes the composition
-   * first, while CompositionHelper's finalizer only reads the textarea later, in
-   * its setTimeout(0) (CompositionHelper.ts:152-171), and sends nothing when the
-   * read is empty. A blur in the window therefore loses the committed text. A key
-   * queued behind that text must go with it: sent alone, a Shift+Enter would land
-   * as an orphaned LF, detached from the word it was ordered after.
-   *
-   * Cancelling here is safe because nothing that must arrive is ever queued: a
-   * terminal signal byte, the Ctrl+C interrupt included, bypasses the queue
-   * (TerminalKeybar's SIGNAL_BYTES), which is what #4151 needed.
-   */
-  reset() {
-    for (const range of this.pending) if (range.release !== void 0) clearTimeout(range.release);
-    for (const flush of this.trailingFlushes) if (flush.release !== void 0) clearTimeout(flush.release);
-    for (const release of this.postCompositionTimers) clearTimeout(release);
-    this.trailingFlushes.clear();
-    this.postCompositionTimers.clear();
-    this.pending.length = 0;
-    this.active = void 0;
-  }
-  dispose() {
-    this.reset();
-    this.textarea?.removeEventListener("compositionstart", this.onCompositionStart);
-    this.textarea?.removeEventListener("compositionupdate", this.onCompositionUpdate);
-    this.textarea?.removeEventListener("compositionend", this.onCompositionEnd);
-    this.textarea?.removeEventListener("keydown", this.onKeyDown, true);
-    this.textarea?.removeEventListener("keyup", this.onKeyUp, true);
-    this.textarea?.removeEventListener("blur", this.onBlur, true);
-    this.host.removeEventListener("beforeinput", this.onInput, true);
-    this.host.removeEventListener("input", this.onInput, true);
-  }
-};
-
-// src/terminal-keybar.ts
-var ARROW_SUFFIXES = { "\u2190": "D", "\u2191": "A", "\u2193": "B", "\u2192": "C" };
-var SPECIAL_BYTES = { Esc: "\x1B", Tab: "	", "^C": "" };
-function keyBytes(key, ctrl = false, alt = false, applicationCursor = false) {
-  const sequence = userSequence(key);
-  if (sequence) return encodeSequence(sequence, (alt ? 2 : 0) | (ctrl ? 4 : 0), key);
-  if (ARROW_SUFFIXES[key]) {
-    const modifier = 1 + (alt ? 2 : 0) + (ctrl ? 4 : 0);
-    return modifier > 1 ? `\x1B[1;${modifier}${ARROW_SUFFIXES[key]}` : `\x1B${applicationCursor ? "O" : "["}${ARROW_SUFFIXES[key]}`;
-  }
-  if (SPECIAL_BYTES[key]) return (alt ? "\x1B" : "") + SPECIAL_BYTES[key];
-  if (key === "\x7F") return (alt ? "\x1B" : "") + (ctrl ? "\b" : key);
-  const text = ctrl && key.length === 1 && key.charCodeAt(0) <= 127 ? ctrlModifiedEmission(key) ?? key : key;
-  return (alt ? "\x1B" : "") + text;
-}
-var KEYBAR_ROWS = [["Ctrl", "Alt", "Esc", "Tab", "^C", "Paste", "Arrows"], ["More keys", "\u2190", "\u2191", "\u2193", "\u2192", "A\u2212", "A+"]];
-var FONT_ZOOM_LABELS = {
-  "A\u2212": { delta: -1, name: "Decrease terminal text size" },
-  "A+": { delta: 1, name: "Increase terminal text size" }
-};
-var SIGNAL_BYTES = /* @__PURE__ */ new Set(["", "", ""]);
-function userSequence(text) {
-  if (text.length < 3 || text.charCodeAt(0) !== 27) return void 0;
-  const csi = /^\x1b\[([0-9;]*)([A-Za-z~])$/.exec(text);
-  if (csi) return { kind: "CSI", parameters: csi[1], final: csi[2] };
-  const ss3 = /^\x1bO([\x40-\x7e])$/.exec(text);
-  if (ss3) return { kind: "SS3", parameters: "", final: ss3[1] };
-  return void 0;
-}
-function encodeSequence(sequence, modifierBits, original, replaceModifiers = false) {
-  if (!modifierBits) return original;
-  if (sequence.kind === "SS3") return `\x1B[1;${modifierBits + 1}${sequence.final}`;
-  const parameters = sequence.parameters ? sequence.parameters.split(";") : [];
-  parameters[0] ||= "1";
-  const encoded = Number(parameters[1] || "1");
-  const existingBits = !replaceModifiers && Number.isSafeInteger(encoded) && encoded > 0 ? encoded - 1 : 0;
-  parameters[1] = String((existingBits | modifierBits) + 1);
-  return `\x1B[${parameters.join(";")}${sequence.final}`;
-}
-function decodeKeyBytes(text) {
-  let sequenceText = text;
-  let prefixedAlt = false;
-  let sequence = userSequence(sequenceText);
-  if (!sequence && text.charCodeAt(0) === 27) {
-    sequenceText = text.slice(1);
-    sequence = userSequence(sequenceText);
-    prefixedAlt = sequence !== void 0;
-  }
-  if (sequence) {
-    if (sequence.kind === "CSI" && sequence.final === "Z") return void 0;
-    const parameters = sequence.parameters ? sequence.parameters.split(";") : [];
-    const encoded = Number(parameters[1] || "1");
-    const modifierBits = Number.isSafeInteger(encoded) && encoded > 0 ? encoded - 1 : 0;
-    return {
-      key: sequenceText,
-      ctrl: (modifierBits & 4) !== 0,
-      alt: prefixedAlt || (modifierBits & 2) !== 0,
-      applicationCursor: sequence.kind === "SS3"
-    };
-  }
-  const alt = text.length > 1 && text.charCodeAt(0) === 27;
-  const character = alt ? text.slice(1) : text;
-  const codePoint = character.codePointAt(0);
-  if (codePoint === void 0 || character.length !== (codePoint > 65535 ? 2 : 1)) return void 0;
-  if (codePoint <= 31)
-    return { key: String.fromCharCode(codePoint + 64), ctrl: true, alt, applicationCursor: false };
-  return { key: character, ctrl: false, alt, applicationCursor: false };
-}
-function ctrlModifiedEmission(text) {
-  if (text.length !== 1) return void 0;
-  const code = text.charCodeAt(0);
-  if (code <= 31) return text;
-  if (code === 127) return "\b";
-  if (text === " ") return "\0";
-  const upper = text.toUpperCase();
-  if (upper.length === 1) {
-    const upperCode = upper.charCodeAt(0);
-    if (upperCode >= 64 && upperCode <= 95) return String.fromCharCode(upperCode & 31);
-  }
-  if (code >= 51 && code <= 55) return String.fromCharCode(code - 24);
-  if (code === 56) return "\x7F";
-  if (text === "/") return "";
-  return void 0;
-}
-function xtermAltControlAlias(text, physical, stickyCtrl, stickyAlt) {
-  if (physical.metaKey || physical.key.length !== 1 || /^[A-Za-z ]$/.test(physical.key)) return void 0;
-  const control = ctrlModifiedEmission(physical.key);
-  if (control === void 0) return void 0;
-  if (physical.ctrlKey && !physical.altKey && stickyAlt && text === control)
-    return `\x1B${physical.key}`;
-  if (physical.altKey && !physical.ctrlKey && stickyCtrl && text === `\x1B${physical.key}`)
-    return text;
-  return void 0;
-}
-function mergePhysicalKeyBytes(text, physical, stickyCtrl, stickyAlt) {
-  if ((!stickyCtrl || physical.ctrlKey) && (!stickyAlt || physical.altKey)) return text;
-  const ctrl = physical.ctrlKey || stickyCtrl;
-  const alt = physical.altKey || stickyAlt;
-  const modifierBits = (physical.shiftKey ? 1 : 0) | (alt ? 2 : 0) | (ctrl ? 4 : 0) | (physical.metaKey ? 8 : 0);
-  if (physical.key === "Insert") return text;
-  if ((physical.key === "PageUp" || physical.key === "PageDown") && !ctrl) return text;
-  const sequence = userSequence(text);
-  if (sequence) {
-    if (sequence.kind === "CSI" && sequence.final === "Z") return text;
-    return encodeSequence(sequence, modifierBits, text, true);
-  }
-  const arrow = { ArrowLeft: "D", ArrowUp: "A", ArrowDown: "B", ArrowRight: "C" }[physical.key];
-  if (arrow && physical.altKey && (text === "\x1Bb" || text === "\x1Bf"))
-    return `\x1B[1;${modifierBits + 1}${arrow}`;
-  const altAlias = xtermAltControlAlias(text, physical, stickyCtrl, stickyAlt);
-  if (altAlias !== void 0) return altAlias;
-  const physicalAltPrefix = physical.altKey && text.length > 1 && text.charCodeAt(0) === 27;
-  let payload = physicalAltPrefix ? text.slice(1) : text;
-  if (stickyCtrl && !physical.ctrlKey) payload = ctrlModifiedEmission(payload) ?? payload;
-  return (physicalAltPrefix || stickyAlt && !physical.altKey ? "\x1B" : "") + payload;
-}
-var StickyModifiers = class {
-  values = { Ctrl: "off", Alt: "off" };
-  tapped = { Ctrl: -Infinity, Alt: -Infinity };
-  state(key) {
-    return this.values[key];
-  }
-  tap(key, now) {
-    this.values[key] = this.values[key] === "off" ? "once" : this.values[key] === "once" && now - this.tapped[key] <= 350 ? "locked" : "off";
-    this.tapped[key] = now;
-  }
-  reset() {
-    this.values = { Ctrl: "off", Alt: "off" };
-    this.tapped = { Ctrl: -Infinity, Alt: -Infinity };
-  }
-  key(key, applicationCursor = false) {
-    const ctrl = this.values.Ctrl !== "off";
-    const alt = this.values.Alt !== "off";
-    const result = keyBytes(key, ctrl, alt, applicationCursor);
-    this.consumeApplied(ctrl, alt);
-    return result;
-  }
-  input(text, source = "user", physical) {
-    if (source === "terminal") return text;
-    const stickyCtrl = this.values.Ctrl !== "off";
-    const stickyAlt = this.values.Alt !== "off";
-    if (physical && (stickyCtrl || stickyAlt)) {
-      const result = mergePhysicalKeyBytes(text, physical, stickyCtrl, stickyAlt);
-      this.consumeApplied(stickyCtrl && !physical.ctrlKey, stickyAlt && !physical.altKey);
-      return result;
-    }
-    const decoded = decodeKeyBytes(text);
-    if (decoded) {
-      const encode2 = (ctrl, alt) => keyBytes(
-        decoded.key,
-        decoded.ctrl || ctrl,
-        decoded.alt || alt,
-        decoded.applicationCursor
-      );
-      const result = encode2(stickyCtrl, stickyAlt);
-      this.consumeApplied(stickyCtrl, stickyAlt);
-      return result;
-    }
-    if (!text || text.charCodeAt(0) < 32 || text.charCodeAt(0) === 127) return text;
-    return Array.from(text, (char) => this.key(char)).join("");
-  }
-  consumeApplied(ctrl, alt) {
-    if (ctrl && this.values.Ctrl === "once") this.values.Ctrl = "off";
-    if (alt && this.values.Alt === "once") this.values.Alt = "off";
-  }
-};
-function keybarPointerDown(event, act) {
-  event.preventDefault();
-  act?.();
-}
-function keybarClickIsPointerless(event) {
-  return event.detail === 0 && !event.pointerType;
-}
-var PASTE_SHEET = {
-  title: "Paste",
-  hint: "Couldn't read the clipboard \u2014 paste or type the text, then tap Send.",
-  label: "Text to paste",
-  placeholder: "Paste or type here",
-  send: "Send"
-};
-function keybarSheetClickIsOpeningGesture(event, opening) {
-  return opening !== void 0;
-}
-var TerminalKeybar = class {
-  constructor(host, input, paste, refit, applicationCursor, fontSizeStep) {
-    this.host = host;
-    this.input = input;
-    this.paste = paste;
-    this.refit = refit;
-    this.applicationCursor = applicationCursor;
-    this.fontSizeStep = fontSizeStep;
-    this.originalMaxHeight = host.style.maxHeight;
-    this.textarea = host.querySelector(".xterm-helper-textarea");
-    this.bar.className = "af-terminal-keybar";
-    this.bar.setAttribute("role", "group");
-    this.bar.setAttribute("aria-label", "Terminal keys");
-    for (const keys of KEYBAR_ROWS) {
-      const row = document.createElement("div");
-      row.className = "af-keybar-row";
-      this.rows.push(row);
-      for (const key of keys) {
-        const button = document.createElement("button");
-        button.type = "button";
-        button.textContent = key;
-        const zoom = FONT_ZOOM_LABELS[key];
-        button.setAttribute("aria-label", key === "^C" ? "Interrupt (^C)" : zoom?.name ?? key);
-        const act = (event) => {
-          if (!this.focused || !this.phone.matches) return;
-          if (key === "Arrows" || key === "More keys") this.arrows = key === "Arrows";
-          else if (zoom) this.fontSizeStep(zoom.delta);
-          else if (key === "Ctrl" || key === "Alt") this.modifiers.tap(key, performance.now());
-          else if (key === "Paste") void this.requestPaste(
-            event?.pointerType ? { pointerId: event.pointerId, pointerType: event.pointerType } : void 0
-          );
-          else this.sendBarKey(key);
-          this.paint();
-        };
-        const onRelease = key === "Paste";
-        let pressedId;
-        button.addEventListener("pointerdown", (event) => {
-          if (onRelease) pressedId = event.pointerId;
-          keybarPointerDown(event, onRelease ? void 0 : act);
-        });
-        if (onRelease) {
-          button.addEventListener("pointerup", (event) => {
-            if (event.pointerId !== pressedId) return;
-            pressedId = void 0;
-            const rect = button.getBoundingClientRect();
-            if (event.clientX >= rect.left && event.clientX < rect.right && event.clientY >= rect.top && event.clientY < rect.bottom) act(event);
-          });
-          button.addEventListener("pointercancel", (event) => {
-            if (event.pointerId === pressedId) pressedId = void 0;
-          });
-          button.addEventListener("pointerleave", () => {
-            pressedId = void 0;
-          });
-        }
-        button.addEventListener("click", (event) => {
-          if (keybarClickIsPointerless(event)) act();
-        });
-        if (key === "Ctrl" || key === "Alt") this.buttons.set(key, button);
-        row.append(button);
-      }
-      this.bar.append(row);
-    }
-    this.observer = new ResizeObserver(this.layout);
-    this.observer.observe(this.bar);
-    this.observer.observe(host);
-    this.phone.addEventListener("change", this.layout);
-    this.viewport?.addEventListener("resize", this.layout);
-    this.viewport?.addEventListener("scroll", this.layout);
-    window.addEventListener("resize", this.layout);
-    host.addEventListener("keydown", this.onKeyDown, true);
-    host.addEventListener("keyup", this.onKeyUp, true);
-    this.softInput = new TerminalSoftInput(
-      host,
-      this.textarea,
-      () => this.focused && this.phone.matches,
-      () => this.physicalInput,
-      (data) => this.sendUserInput(data),
-      () => this.modifiers.state("Ctrl") !== "off" || this.modifiers.state("Alt") !== "off",
-      (event) => !this.suppressedKeydowns.delete(event)
-    );
-    this.paint();
-  }
-  arrows = false;
-  rows = [];
-  modifiers = new StickyModifiers();
-  bar = document.createElement("div");
-  phone = phoneMedia();
-  viewport = window.visualViewport;
-  observer;
-  textarea;
-  focused = false;
-  /** Set by a session terminal (#8902): sends images, or with none reads the
-   *  clipboard's images and falls back to the Paste sheet. */
-  images;
-  physicalInput = false;
-  onKeyDown = (event) => {
-    this.physicalInput = event.key.length === 1 && !event.isComposing && event.keyCode !== 229;
-    if (event.keyCode === 229) this.markDeferredUserInput();
-  };
-  onKeyUp = () => {
-    this.physicalInput = false;
-  };
-  softInput;
-  buttons = /* @__PURE__ */ new Map();
-  originalMaxHeight;
-  userInput;
-  userInputGeneration = 0;
-  deferred229;
-  deferred229Generation = 0;
-  suppressedKeydowns = /* @__PURE__ */ new WeakSet();
-  pasteSheet;
-  pasteSheetArea;
-  pasteSheetGesture;
-  // A pointerdown anywhere starts a NEW gesture — by definition later than the
-  // one whose trailing click the armed swallow exists for (#5428).
-  disarmPasteSheetGesture = () => {
-    this.pasteSheetGesture = void 0;
-  };
-  disposed = false;
-  setFocused(focused) {
-    this.focused = focused;
-    if (!focused) {
-      if (!this.pasteSheet) this.modifiers.reset();
-      this.softInput.reset();
-      this.physicalInput = false;
-      this.arrows = false;
-      this.deferred229 = void 0;
-      this.deferred229Generation += 1;
-    }
-    this.paint();
-    this.layout();
-  }
-  transform(text) {
-    const marker = this.userInput;
-    const source = marker || this.takeDeferred229(text) ? "user" : "terminal";
-    this.userInput = void 0;
-    this.userInputGeneration += 1;
-    const output = this.softInput.transform(text, (value, compositionTrailing) => this.focused && this.phone.matches && marker?.source !== "keybar" && marker?.source !== "voice" ? this.modifiers.input(
-      value,
-      compositionTrailing ? "user" : source,
-      compositionTrailing ? void 0 : marker?.physical
-    ) : value);
-    this.paint();
-    return output;
-  }
-  /** Mark xterm's synchronous onKey emission with its unaliased DOM identity. */
-  markUserInput(physical, keybar = false, voice = false) {
-    const generation = ++this.userInputGeneration;
-    this.userInput = {
-      source: voice ? "voice" : keybar ? "keybar" : "user",
-      physical: physical ? {
-        key: physical.key,
-        shiftKey: physical.shiftKey,
-        altKey: physical.altKey,
-        ctrlKey: physical.ctrlKey,
-        metaKey: physical.metaKey
-      } : void 0
-    };
-    const clear = () => {
-      if (this.userInputGeneration === generation) this.userInput = void 0;
-    };
-    queueMicrotask(clear);
-  }
-  /** Who marked the emission now leaving (read before transform consumes
-   *  it): undefined when nothing did. */
-  inputSource() {
-    return this.userInput?.source;
-  }
-  /** Match xterm's deferred 229 textarea diff without marking an intervening reply. */
-  markDeferredUserInput() {
-    const before = this.textarea?.value;
-    if (before === void 0) return;
-    const generation = ++this.deferred229Generation;
-    this.deferred229 = { before, generation };
-    queueMicrotask(() => setTimeout(() => {
-      if (this.deferred229?.generation === generation) this.deferred229 = void 0;
-    }, 0));
-  }
-  /** Record that xterm's custom handler rejected this event before CompositionHelper. */
-  markKeydownSuppressed(event) {
-    this.suppressedKeydowns.add(event);
-  }
-  takeDeferred229(text) {
-    const pending = this.deferred229;
-    const value = this.textarea?.value;
-    if (!pending || value === void 0) return false;
-    const diff = value.replace(pending.before, "");
-    const expected = value.length > pending.before.length ? diff : value.length < pending.before.length ? "\x7F" : value !== pending.before ? value : void 0;
-    if (text !== expected) return false;
-    this.deferred229 = void 0;
-    this.deferred229Generation += 1;
-    return true;
-  }
-  sendUserInput(data, options = {}) {
-    if (options.afterComposition && !SIGNAL_BYTES.has(data) && this.softInput.deferAfterPendingComposition(() => this.emitUserInput(data, options))) return;
-    this.emitUserInput(data, options);
-  }
-  /** Send an xterm-suppressed physical key after any commit that it could not
-   *  flush. A terminal signal byte is sent at once instead (SIGNAL_BYTES). */
-  sendCustomUserInput(data, physical) {
-    this.sendUserInput(data, { physical, afterComposition: true });
-  }
-  emitUserInput(data, options) {
-    this.markUserInput(options.physical, options.keybar);
-    this.input(data);
-  }
-  /** A byte key's bytes, resolved and consumed at source. A phone's Esc is this
-   *  key, not a keydown: while voice input listens it only stops listening,
-   *  and nothing reaches the agent (#8736). */
-  sendBarKey(key) {
-    if (key === "Esc" && voiceInput().escape()) return;
-    this.sendUserInput(this.modifiers.key(key, this.applicationCursor()), { keybar: true });
-  }
-  /**
-   * The Paste bar key (#5380). `navigator.clipboard.readText` is invoked on the
-   * synchronous stack of the tap's activation-bearing event — pointerup, not
-   * pointerdown, which carries transient user activation for a mouse alone
-   * (#5426) — so the request lands inside the browser's user-activation window.
-   * iOS Safari answers with its own paste bubble and Android Chrome may ask
-   * for clipboard permission once; both are fine.
-   *
-   * Three failure shapes collapse into the one never-silent fallback: no
-   * readText at all (Firefox, an insecure context), a rejection (permission
-   * denied), and an empty read each open the paste sheet — the textarea route
-   * is how paste works on browsers that block readText.
-   */
-  async requestPaste(gesture) {
-    const clipboard = navigator.clipboard;
-    if (!clipboard?.readText) {
-      this.openPasteSheet(gesture);
-      return;
-    }
-    try {
-      const text = await clipboard.readText();
-      if (this.disposed || !this.focused) return;
-      if (text) {
-        this.sendPaste(text);
-        return;
-      }
-    } catch {
-    }
-    if (!this.disposed && this.focused) this.images ? this.images(void 0, () => this.openPasteSheet(gesture), () => !this.disposed && this.focused) : this.openPasteSheet(gesture);
-  }
-  /**
-   * Sends text through xterm's paste path: term.paste wraps the block in
-   * ESC[200~ … ESC[201~ when the application enabled bracketed paste, exactly
-   * as a desktop Ctrl+V does, and the delivery hold reads the wrapper as a
-   * draft. The emission is marked keybar-sourced so transform passes it
-   * through untouched — a paste is not a keystroke, so an armed sticky
-   * Ctrl/Alt neither rewrites the pasted text nor is consumed by it. And like
-   * other positional input it keeps its place behind a just-committed IME
-   * composition (#4151).
-   */
-  sendPaste(text, voice = false) {
-    if (this.disposed) return;
-    if (this.softInput.deferAfterPendingComposition(() => this.emitPaste(text, voice))) return;
-    this.emitPaste(text, voice);
-  }
-  emitPaste(text, voice) {
-    this.markUserInput(void 0, true, voice);
-    this.paste(text);
-  }
-  /**
-   * Voice input's corrections (#8797): `count` backspaces (DEL, what the
-   * Backspace key sends). Keybar-sourced like sendPaste, so an armed sticky
-   * Ctrl/Alt neither rewrites them nor is consumed by them, and queued behind a
-   * pending IME commit the same way, so they keep their order with the pastes
-   * around them. The only control byte voice input ever sends.
-   */
-  sendErase(count) {
-    if (this.disposed || count <= 0) return;
-    const run = () => {
-      this.markUserInput(void 0, true, true);
-      this.input("\x7F".repeat(count));
-    };
-    if (this.softInput.deferAfterPendingComposition(run)) return;
-    run();
-  }
-  /**
-   * The never-silent fallback for requestPaste: a small sheet with a focused
-   * textarea. A long press inside opens the OS paste menu (or the user types),
-   * and Send routes the text through the same sendPaste path a direct
-   * clipboard read would. The card reuses the app's modal chrome classes;
-   * Escape, Cancel, and a backdrop tap all dismiss.
-   *
-   * `gesture` is the pointer that invoked Paste, when there was one: the sheet
-   * is appended while that gesture is still in flight, and the tap's own
-   * trailing click would otherwise hit-test the fresh backdrop and dismiss it
-   * inside the same gesture (#5428).
-   */
-  openPasteSheet(gesture, copy = PASTE_SHEET) {
-    if (this.pasteSheet) {
-      this.pasteSheetArea?.focus();
-      return;
-    }
-    if (this.disposed || !this.focused && copy === PASTE_SHEET) return;
-    if (this.softInput.deferAfterPendingComposition(() => this.openPasteSheet(gesture, copy))) return;
-    const title = document.createElement("h2");
-    title.className = "af-modal-title";
-    title.textContent = copy.title;
-    const hint = document.createElement("p");
-    hint.className = "af-modal-hint";
-    hint.textContent = copy.hint;
-    const area = document.createElement("textarea");
-    area.className = "af-input af-textarea";
-    area.setAttribute("aria-label", copy.label);
-    area.placeholder = copy.placeholder;
-    area.setAttribute("autocapitalize", copy.prose ? "sentences" : "none");
-    area.setAttribute("autocorrect", copy.prose ? "on" : "off");
-    area.spellcheck = Boolean(copy.prose);
-    const body = document.createElement("div");
-    body.className = "af-modal-body";
-    body.append(hint, area);
-    const send = document.createElement("button");
-    send.type = "button";
-    send.className = "af-primary";
-    send.textContent = copy.send;
-    send.disabled = true;
-    area.addEventListener("input", () => {
-      send.disabled = !area.value;
-    });
-    const cancel = document.createElement("button");
-    cancel.type = "button";
-    cancel.className = "af-ghost";
-    cancel.textContent = "Cancel";
-    const foot = document.createElement("div");
-    foot.className = "af-modal-foot";
-    const buttons = [cancel, send];
-    const images = this.images;
-    const input = document.createElement("input");
-    if (images && copy === PASTE_SHEET) {
-      input.type = "file";
-      input.accept = "image/png,image/jpeg,image/gif,image/webp";
-      input.multiple = true;
-      input.hidden = true;
-      input.addEventListener("change", () => {
-        const files = [...input.files ?? []];
-        this.closePasteSheet(false);
-        images(files);
-      });
-      const pick = document.createElement("button");
-      pick.type = "button";
-      pick.className = "af-ghost";
-      pick.textContent = "Choose photo";
-      pick.addEventListener("click", () => input.click());
-      buttons.unshift(pick);
-    }
-    if (copy.retry) {
-      const retry = document.createElement("button");
-      retry.type = "button";
-      retry.className = "af-ghost";
-      retry.textContent = copy.retry.label;
-      retry.addEventListener("click", () => {
-        this.closePasteSheet(false);
-        copy.retry?.run();
-      });
-      buttons.unshift(retry);
-    }
-    foot.append(...buttons);
-    if (input.type === "file") foot.append(input);
-    const card = document.createElement("div");
-    card.className = "af-modal-card";
-    card.setAttribute("role", "dialog");
-    card.setAttribute("aria-modal", "true");
-    card.setAttribute("aria-label", copy.title);
-    card.tabIndex = -1;
-    card.append(title, body, foot);
-    card.addEventListener("click", (event) => event.stopPropagation());
-    card.addEventListener("keydown", (event) => {
-      if (event.key === "Escape") this.closePasteSheet(false);
-      if (event.key === "Tab") {
-        const ring = [area, ...buttons].filter((el2) => !el2.disabled);
-        const at = ring.indexOf(document.activeElement);
-        event.preventDefault();
-        ring[(at + (event.shiftKey ? -1 : 1) + ring.length) % ring.length]?.focus();
-      }
-    });
-    const backdrop = document.createElement("div");
-    backdrop.className = "af-modal-backdrop";
-    backdrop.append(card);
-    backdrop.addEventListener("click", (event) => {
-      const opening = this.pasteSheetGesture;
-      if (keybarSheetClickIsOpeningGesture(event, opening)) {
-        this.pasteSheetGesture = void 0;
-        return;
-      }
-      this.closePasteSheet(false);
-    });
-    cancel.addEventListener("click", () => this.closePasteSheet(false));
-    send.addEventListener("click", () => this.closePasteSheet(true, copy.clean));
-    this.pasteSheet = backdrop;
-    this.pasteSheetArea = area;
-    this.pasteSheetGesture = gesture;
-    document.addEventListener("pointerdown", this.disarmPasteSheetGesture, true);
-    document.body.append(backdrop);
-    area.focus();
-  }
-  /** Voice input's fallback (#8736): the same sheet, where the phone keyboard's
-   *  own dictation key works without the page needing a microphone or https.
-   *  Opens synchronously, so a tap that calls it also raises the iOS keyboard. */
-  openDictationSheet(copy) {
-    this.openPasteSheet(void 0, copy);
-  }
-  closePasteSheet(send, clean = (text) => text) {
-    const area = this.pasteSheetArea;
-    this.pasteSheet?.remove();
-    this.pasteSheet = void 0;
-    this.pasteSheetArea = void 0;
-    this.pasteSheetGesture = void 0;
-    document.removeEventListener("pointerdown", this.disarmPasteSheetGesture, true);
-    const text = send && area ? clean(area.value) : "";
-    if (text) this.sendPaste(text);
-    this.textarea?.focus?.();
-  }
-  paint() {
-    this.rows.forEach((row, index) => {
-      row.hidden = index !== (this.arrows ? 1 : 0);
-    });
-    for (const [key, button] of this.buttons) {
-      const state = this.modifiers.state(key);
-      button.dataset.state = state;
-      button.setAttribute("aria-pressed", String(state !== "off"));
-      button.setAttribute("aria-description", state === "locked" ? "Locked; tap to release" : state === "once" ? "Next key" : "Double tap to lock");
-      button.title = state === "locked" ? `${key} locked \xB7 Tap to release` : `${key} \xB7 Double tap to lock`;
-      button.textContent = state === "locked" ? `\u25B8 ${key}` : key;
-    }
-  }
-  layout = () => {
-    if (!this.focused || !this.phone.matches) {
-      this.bar.remove();
-      this.host.style.maxHeight = this.originalMaxHeight;
-      if (!this.phone.matches) {
-        this.modifiers.reset();
-        this.paint();
-      }
-    } else {
-      if (!this.bar.isConnected) document.body.append(this.bar);
-      const bottom = this.viewport ? this.viewport.offsetTop + this.viewport.height : window.innerHeight;
-      this.bar.style.left = `${this.viewport?.offsetLeft ?? 0}px`;
-      const width = this.viewport?.width ?? window.innerWidth;
-      this.bar.style.width = `${width}px`;
-      const narrow = width < 348;
-      this.bar.classList.toggle("af-keybar-narrow", narrow);
-      for (const button of this.bar.querySelectorAll("button[aria-label='More keys']")) {
-        const text = narrow ? "More" : "More keys";
-        if (button.textContent !== text) button.textContent = text;
-      }
-      this.bar.style.top = `${bottom - this.bar.getBoundingClientRect().height}px`;
-      const height = Math.max(0, bottom - this.bar.getBoundingClientRect().height - this.host.getBoundingClientRect().top);
-      this.host.style.maxHeight = `${height}px`;
-    }
-    this.refit();
-  };
-  dispose() {
-    this.disposed = true;
-    this.pasteSheet?.remove();
-    this.pasteSheet = void 0;
-    this.pasteSheetArea = void 0;
-    this.pasteSheetGesture = void 0;
-    document.removeEventListener("pointerdown", this.disarmPasteSheetGesture, true);
-    this.host.removeEventListener("keydown", this.onKeyDown, true);
-    this.host.removeEventListener("keyup", this.onKeyUp, true);
-    this.softInput.dispose();
-    this.observer.disconnect();
-    this.phone.removeEventListener("change", this.layout);
-    this.viewport?.removeEventListener("resize", this.layout);
-    this.viewport?.removeEventListener("scroll", this.layout);
-    window.removeEventListener("resize", this.layout);
-    this.host.style.maxHeight = this.originalMaxHeight;
-    this.bar.remove();
-  }
-};
-
 // src/terminal.ts
 var import_addon_fit = __toESM(require_addon_fit(), 1);
 var import_xterm = __toESM(require_xterm(), 1);
@@ -10617,6 +10657,15 @@ function chunkLoader(load) {
 }
 function importLazyChunk(path) {
   return import(new URL(path, import.meta.url).href);
+}
+
+// src/image_paste_slot.ts
+function imagePasteHandler(load, target) {
+  return (files, sheet, owned) => load(
+    (m) => void (files ? m.pasteImages(files, target) : m.pasteClipboardImages(target, sheet, owned)),
+    files ? () => true : target.live,
+    sheet ?? (() => target.notice("Image paste did not load"))
+  );
 }
 
 // src/frame.ts
@@ -11254,11 +11303,7 @@ var AttachTerminal = class {
     const sessionId = endpoint.imageSession;
     if (sessionId) {
       const target = { sessionId, token: token2, paste: (t) => this.keybar.sendPaste(t), notice: flashNotice, live: () => !this.stopped };
-      const images = this.keybar.images = (files, sheet, owned) => loadImagePaste(
-        (m) => void (files ? m.pasteImages(files, target) : m.pasteClipboardImages(target, sheet, owned)),
-        target.live,
-        sheet ?? (() => flashNotice("Image paste did not load"))
-      );
+      const images = this.keybar.images = imagePasteHandler(loadImagePaste, target);
       takeImages(container, this.imageListeners.signal, images);
     }
     this.unsubscribeFontSizes = subscribeTerminalFontSizes(() => this.applyDeviceFontSize());
@@ -11387,6 +11432,12 @@ var AttachTerminal = class {
     focus: () => this.focus(),
     sheet: (copy) => this.keybar.openDictationSheet(copy)
   };
+  /** The phone's Add photo button (#8927): picked images go up and their paths
+   *  are pasted into this terminal; null where it takes no images. */
+  photoTarget() {
+    const images = this.keybar.images;
+    return images ? (files) => images(files) : null;
+  }
   enc = new TextEncoder();
   /** Aborted on dispose: removes the image paste/drop listeners (#8902). */
   imageListeners = new AbortController();
@@ -15823,6 +15874,11 @@ var SplitView = class {
    *  Code pane, which has no terminal to type into. */
   focusedVoiceTarget() {
     return (this.focusedId ? this.panes.get(this.focusedId)?.term?.voiceTarget : null) ?? null;
+  }
+  /** The focused pane's terminal for the phone's Add photo button (#8927);
+   *  null for a pane with no terminal that takes images. */
+  focusedPhotoTarget() {
+    return (this.focusedId ? this.panes.get(this.focusedId)?.term?.photoTarget() : null) ?? null;
   }
   /** Takes the keyboard away from every pane (back to rail nav). */
   blur() {
@@ -20543,7 +20599,8 @@ var AppShell = class {
       clearAttention: () => this.actions.clearAttention(),
       closePane: () => this.actions.closePane?.(),
       fontSizeStep: (delta) => this.actions.stepTerminalFontSize(delta),
-      voiceTarget: () => this.actions.voiceTarget?.() ?? null
+      voiceTarget: () => this.actions.voiceTarget?.() ?? null,
+      photoTarget: () => this.actions.photoTarget?.() ?? null
     });
     this.terminalChrome = chrome;
     this.headTitle = chrome.title;
@@ -20576,6 +20633,7 @@ var AppShell = class {
     const head = chrome.head;
     head.insertBefore(this.connNotice, chrome.attention.el);
     this.header.insertBefore(chrome.voice, this.appControls.el);
+    this.header.insertBefore(chrome.photo, this.appControls.el);
     this.mountAnswered(chrome);
     this.mountMail(chrome);
     const warningText = sessionWarningText(selected);
@@ -20602,6 +20660,7 @@ var AppShell = class {
       [this.connNotice, this.header],
       [chrome.attention.el, this.header],
       [chrome.voice, this.header],
+      [chrome.photo, this.header],
       [chrome.answered.el, this.header],
       [chrome.mail.el, this.header],
       [chrome.retry, this.appControls.panel],
@@ -20755,7 +20814,7 @@ var AppShell = class {
       const unavailable = tabCreationUnavailableReason(selected);
       const offered = offeredNewTabKinds(selected);
       chrome.newTerminal.hidden = !offered.includes("shell");
-      chrome.newVSCode.hidden = !offered.includes("vscode");
+      chrome.newVSCode.hidden = chrome.newVSCodeEntry.hidden = !offered.includes("vscode");
       chrome.docsShortcuts.replaceChildren(...docsShortcuts(tabs, (i) => this.openTab(i)));
       chrome.tabUnavailable.hidden = unavailable === null;
       chrome.tabUnavailable.textContent = unavailable ?? "";
@@ -24290,6 +24349,7 @@ var actions = {
   setConfigValue: applyConfigValue,
   stepTerminalFontSize: (delta) => stepTerminalFontSize(delta),
   voiceTarget: () => splitView.focusedVoiceTarget(),
+  photoTarget: () => splitView.focusedPhotoTarget(),
   openConfigAssistant: doOpenConfigAssistant,
   openKeys: openKeysOverlay,
   explainConfig: explainConfigValue,
@@ -24775,6 +24835,7 @@ lucide/dist/esm/icons/folder-git-2.mjs:
 lucide/dist/esm/icons/folder.mjs:
 lucide/dist/esm/icons/funnel.mjs:
 lucide/dist/esm/icons/git-branch.mjs:
+lucide/dist/esm/icons/image-plus.mjs:
 lucide/dist/esm/icons/link.mjs:
 lucide/dist/esm/icons/loader-circle.mjs:
 lucide/dist/esm/icons/mail.mjs:

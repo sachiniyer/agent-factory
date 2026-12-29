@@ -7,6 +7,8 @@ import { icon } from "./icon.js";
 import type { ITheme } from "@xterm/xterm";
 import { phoneMedia } from "./phone.js";
 import { voiceButton, type VoiceTarget } from "./voice-input.js";
+import { pickImages } from "./terminal-keybar.js";
+import { flashNotice } from "./flash_notice.js";
 
 /** A disclosure owns only visibility and focus; callers own the operations.
  * Responsive callers may keep the panel inline by returning false from enabled. */
@@ -164,7 +166,7 @@ export function applyTerminalPlacement(el: Pick<HTMLElement, "textContent" | "ti
 }
 
 /** One stable title/tab row; patching it never reparents a terminal. */
-export function terminalChrome(opts: { mailFocus?(): HTMLElement | null; title: string; placement?: { detail: string; remote: boolean }; copyLink(): void; handoff(): void; proposal(): void; retry(): void; markDelivered(): void; clearAttention(): void; newTab(kind: "shell" | "vscode"): void; closePane?(): void; fontSizeStep?(delta: number): void; voiceTarget?(): VoiceTarget | null }) {
+export function terminalChrome(opts: { mailFocus?(): HTMLElement | null; title: string; placement?: { detail: string; remote: boolean }; copyLink(): void; handoff(): void; proposal(): void; retry(): void; markDelivered(): void; clearAttention(): void; newTab(kind: "shell" | "vscode"): void; closePane?(): void; fontSizeStep?(delta: number): void; voiceTarget?(): VoiceTarget | null; photoTarget?(): ((files: File[]) => void) | null }) {
   const menu = actionsDisclosure("More session actions");
   menu.trigger.replaceChildren(icon("ellipsis"));
   menu.trigger.title = "More session actions";
@@ -240,6 +242,7 @@ export function terminalChrome(opts: { mailFocus?(): HTMLElement | null; title: 
   // in the app bar, never this row: the tab strip is the row's only flexible
   // item, so any button here would come out of the tabs.
   const voice = voiceButton("af-ghost af-term-action af-term-voice", () => opts.voiceTarget?.() ?? null);
+  const photo = photoButton(() => opts.photoTarget?.() ?? null);
   // The session's answered `af ask` history (#8793): a button the shell mounts
   // beside the voice button, shown only while the session has answered a
   // question. Its list opens over the terminal like this row's other menus —
@@ -269,6 +272,11 @@ export function terminalChrome(opts: { mailFocus?(): HTMLElement | null; title: 
   // Phone: the button yields to the title; this entry (in More) opens the list.
   const mailEntry = action("Mail from agents", "af-term-mail-entry", () => {});
   menu.panel.append(mailEntry);
+  // Phone (#8927): the top row has no room for a second new-tab button, so New
+  // VS Code tab lives here instead, with the same action and availability.
+  const newVSCodeEntry = action("New VS Code tab", "af-term-new-vscode-entry", () => opts.newTab("vscode"));
+  newVSCodeEntry.hidden = true;
+  menu.panel.append(newVSCodeEntry);
   const answeredEscape = (event: KeyboardEvent) => {
     if (event.key !== "Escape") return;
     const open = !answered.panel.hidden ? answered : !mail.panel.hidden ? mail : null;
@@ -281,13 +289,34 @@ export function terminalChrome(opts: { mailFocus?(): HTMLElement | null; title: 
   };
   document.addEventListener("keydown", answeredEscape, true);
   const head = h("div", { class: "af-term-head" }, titleBox, tabs, newTabs, attention.el, fontDecrease, fontIncrease, retry, menu.el);
-  return { head, title, placement, tabs, attention, voice: voice.button, answered, mail, mailEntry, answeredEscape, retry, deliver, handoff, proposal, closePane, actions, newTabs, newTerminal, newVSCode, docsShortcuts, tabUnavailable, menu,
+  return { head, title, placement, tabs, attention, voice: voice.button, photo, answered, mail, mailEntry, answeredEscape, retry, deliver, handoff, proposal, closePane, actions, newTabs, newTerminal, newVSCode, newVSCodeEntry, docsShortcuts, tabUnavailable, menu,
     dispose: () => {
-      voice.dispose(); voice.button.parentNode?.removeChild(voice.button); menu.dispose();
+      voice.dispose(); voice.button.parentNode?.removeChild(voice.button); photo.parentNode?.removeChild(photo); menu.dispose();
       answered.dispose(); answered.el.parentNode?.removeChild(answered.el);
       mail.dispose(); mail.el.parentNode?.removeChild(mail.el);
       document.removeEventListener("keydown", answeredEscape, true);
     } };
+}
+
+export const PHOTO_NO_TERMINAL = "Add photo pastes into a session's terminal — select its terminal tab first.";
+
+/** The phone's Add photo button (#8927): one tap opens the system picker and
+ *  the chosen images go into the terminal that was focused at the tap, through
+ *  the image paste path (#8902). A static icon; the shell shows it only in the
+ *  phone's top row, beside the microphone. */
+export function photoButton(target: () => ((files: File[]) => void) | null): HTMLButtonElement {
+  const button = h("button", { type: "button", class: "af-ghost af-term-action af-term-photo", title: "Add photo" }, icon("image-plus"));
+  button.setAttribute("aria-label", "Add photo");
+  // A pressed mouse button must not take the keyboard from the terminal.
+  button.addEventListener("mousedown", (event) => event.preventDefault());
+  button.addEventListener("click", () => {
+    // Bound now: the picker blurs the terminal, and its answer may come back
+    // after the page was hidden; the images still go to this tab.
+    const send = target();
+    if (send) pickImages(send);
+    else flashNotice(PHOTO_NO_TERMINAL);
+  });
+  return button;
 }
 
 /** The answered-history button's tooltip and accessible name (#8793). */

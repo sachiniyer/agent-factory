@@ -515,6 +515,8 @@ export interface Actions {
   stepTerminalFontSize(delta: number): void;
   /** The focused pane's terminal, for voice input (#8736). */
   voiceTarget?(): VoiceTarget | null;
+  /** The focused pane's terminal, for the phone's Add photo button (#8927). */
+  photoTarget?(): ((files: File[]) => void) | null;
   /** Switches to a tab AND attaches its terminal (a tab-bar click, mirroring how a
    *  session-row click attaches). */
   openTab(index: number): void;
@@ -2821,6 +2823,7 @@ export class AppShell {
       closePane: () => this.actions.closePane?.(),
       fontSizeStep: (delta) => this.actions.stepTerminalFontSize(delta),
       voiceTarget: () => this.actions.voiceTarget?.() ?? null,
+      photoTarget: () => this.actions.photoTarget?.() ?? null,
     });
     this.terminalChrome = chrome;
     this.headTitle = chrome.title;
@@ -2872,6 +2875,8 @@ export class AppShell {
     // Voice input lives in the app bar beside Keys (#8736); the phone
     // composition below moves it beside the attention chip.
     this.header.insertBefore(chrome.voice, this.appControls.el);
+    // The phone's Add photo button (#8927) right after the microphone.
+    this.header.insertBefore(chrome.photo, this.appControls.el);
     this.mountAnswered(chrome);
     this.mountMail(chrome);
     const warningText = sessionWarningText(selected);
@@ -2895,7 +2900,7 @@ export class AppShell {
       [chrome.title, this.header],
       [this.viewNav, this.appControls.panel], [this.projectSwitchWrap, this.appControls.panel],
       ...Array.from(this.appControls.panel.children, node => [node as HTMLElement, this.appControls.panel] as [HTMLElement, HTMLElement]),
-      [chrome.tabs, this.appControls.panel], [chrome.newTabs, this.header], [this.connNotice, this.header], [chrome.attention.el, this.header], [chrome.voice, this.header], [chrome.answered.el, this.header], [chrome.mail.el, this.header],
+      [chrome.tabs, this.appControls.panel], [chrome.newTabs, this.header], [this.connNotice, this.header], [chrome.attention.el, this.header], [chrome.voice, this.header], [chrome.photo, this.header], [chrome.answered.el, this.header], [chrome.mail.el, this.header],
       [chrome.retry, this.appControls.panel], [chrome.menu.panel, this.appControls.panel],
     ]);
     this.renderTabBar(state);
@@ -3062,7 +3067,7 @@ export class AppShell {
       const unavailable = tabCreationUnavailableReason(selected);
       const offered = offeredNewTabKinds(selected);
       chrome.newTerminal.hidden = !offered.includes("shell");
-      chrome.newVSCode.hidden = !offered.includes("vscode");
+      chrome.newVSCode.hidden = chrome.newVSCodeEntry.hidden = !offered.includes("vscode");
       chrome.docsShortcuts.replaceChildren(...docsShortcuts(tabs, (i) => this.openTab(i)));
       chrome.tabUnavailable.hidden = unavailable === null;
       chrome.tabUnavailable.textContent = unavailable ?? "";

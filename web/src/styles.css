@@ -1678,6 +1678,8 @@ body[data-project-color] [data-af-theme="dark"] {
   align-items: center;
   gap: var(--af-space-1);
 }
+/* Add photo (#8927) is the phone's: a desktop pastes or drops an image. */
+.af-term-photo { display: none; }
 /* Every state's word in one cell: the widest sets the width, always. */
 .af-voice-words { display: inline-grid; justify-items: start; text-align: start; }
 .af-voice-words > span { grid-area: 1 / 1; }
@@ -4615,6 +4617,19 @@ button[class], input[class], select[class], textarea[class] { font-size: var(--a
     width: calc(var(--af-space-4) + var(--af-space-3) + var(--af-space-1));
     min-height: calc(var(--af-space-4) + var(--af-space-3) + var(--af-space-1));
   }
+  /* Add photo (#8927) right after the microphone: the same 44px square that
+   * never shrinks, a static icon, shown whenever the row shows a terminal —
+   * also while Reconnecting… shows, since the upload does not need the socket. */
+  .af-session-first .af-term-photo {
+    display: inline-flex;
+    align-items: center;
+    order: 2;
+    flex-shrink: 0;
+    justify-content: center;
+    padding: 0;
+    width: calc(var(--af-space-4) + var(--af-space-3) + var(--af-space-1));
+    min-height: calc(var(--af-space-4) + var(--af-space-3) + var(--af-space-1));
+  }
   /* The microphone alone, the same 44px square in every state; the pressed
    * fill and outline carry Listening. */
   .af-session-first .af-voice-words { display: none; }
@@ -4643,7 +4658,7 @@ button[class], input[class], select[class], textarea[class] { font-size: var(--a
   }
   /* Outside the session-first composition a phone shows no terminal to type
    * into (a Docs tab, another view), and its app bar has no room. */
-  .af-app:not(.af-session-first) .af-term-voice { display: none; }
+  .af-app:not(.af-session-first) .af-term-voice, .af-app:not(.af-session-first) .af-term-photo { display: none; }
   /* The strip of Proposal shortcuts can be as long as the session has Proposal tabs: the group gives way
    * (its shortcuts scroll) so the app menu behind it, which holds the tab bar, never leaves the screen. */
   .af-session-first .af-term-new-group { order: 3; flex-shrink: 1; min-width: 0; }
@@ -4661,6 +4676,26 @@ button[class], input[class], select[class], textarea[class] { font-size: var(--a
   .af-session-first .af-tabbar { flex: none; width: 100%; }
   .af-session-first .af-tabbar:not(:has(.af-tab:nth-of-type(2))) { display: none; }
   .af-session-first .af-appbar-tools a { min-height: calc(var(--af-space-4) + var(--af-space-3) + var(--af-space-1)); }
+}
+
+/* Below 360px the phone's top row cannot hold every optional control at once —
+ * menu, attention, microphone, Add photo (#8927), answered history, a new tab
+ * and the app menu — with the usual spacing. Rather than drop one, the spacing
+ * gives way (1px gaps, a 4px edge, never less than the safe area) and the
+ * attention chip shrinks to its one control, the × in the attention colour.
+ * The chip keeps its accessible name and live status; one that cannot be
+ * dismissed (an open question) shows its bell instead. Every 44px target stays
+ * 44px. */
+@media (max-width: 359px) {
+  .af-session-first .af-appbar {
+    gap: calc(var(--af-space-1) / 4);
+    padding-left: max(var(--af-space-1), env(safe-area-inset-left));
+    padding-right: max(var(--af-space-1), env(safe-area-inset-right));
+  }
+  .af-session-first .af-term-attention { gap: 0; padding-left: 0; }
+  .af-session-first .af-term-attention:has(> .af-term-attention-dismiss:not([hidden])) > .af-term-attention-bell { display: none; }
+  .af-session-first .af-term-attention:has(> .af-term-attention-dismiss[hidden]) { padding-inline: var(--af-space-2); }
+  .af-session-first .af-term-attention-dismiss { border-left: 0; border-radius: var(--af-radius-control); }
 }
 
 /* Docs shortcuts: the phone header's one-tap way to a Docs tab while the tab bar
@@ -4688,9 +4723,14 @@ button[class], input[class], select[class], textarea[class] { font-size: var(--a
  * every composition (a Docs tab is not session-first), it gives its room back
  * and the session actions carry an entry instead. */
 .af-term-mail-entry { display: none; }
+/* New VS Code tab (#8927): a header button on desktop; on a phone the session
+ * actions carry it instead, and the top row keeps one new-tab button. */
+.af-term-new-vscode-entry { display: none; }
 @media (max-width: 768px), (pointer: coarse) and (max-height: 500px) and (max-width: 960px) {
   .af-session-first .af-phone-pane-close:not([hidden]) { display: block; }
   .af-term-mail-entry:not([hidden]) { display: block; }
+  .af-session-first .af-term-new-vscode-entry:not([hidden]) { display: block; }
+  .af-session-first .af-term-new-group > .af-term-new-vscode { display: none; }
   .af-app .af-term-mail-wrap:not([hidden]) { display: contents; }
   .af-app .af-term-mail { display: none; }
   .af-session-first :is(.af-split, .af-pane) { flex-grow: 1 !important; }

@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 
-import { base64, MAX_IMAGE_BYTES, NOT_AN_IMAGE, pasteClipboardImages, pasteImages, refusal, shellWord, TOO_LARGE, type ImageTarget } from "./image_paste.js";
+import { base64, MAX_IMAGE_BYTES, NOT_AN_IMAGE, PANE_CLOSED, pasteClipboardImages, pasteImages, refusal, shellWord, TOO_LARGE, type ImageTarget } from "./image_paste.js";
 
 // The quoted form must be ONE word to a POSIX shell parser — what Codex's
 // shlex reads — and must name the same path. sh's own parse is the oracle.
@@ -97,12 +97,13 @@ test("a refused or failed image is named and the rest still go; the client's nam
   assert.deepEqual(notices, [NOT_AN_IMAGE, "Image not pasted · this sandbox runs an older af that cannot take an image"]);
 });
 
-test("a terminal closed during the upload gets no paste", async () => {
+test("a terminal closed during the upload gets no paste, and says so once (#8927)", async () => {
   let live = true;
   const post = (async () => { live = false; return new Response(JSON.stringify({ data: { path: "/p/i.png" } }), { status: 200 }); }) as typeof fetch;
-  const { t, pastes } = target({ live: () => live });
+  const { t, pastes, notices } = target({ live: () => live });
   await pasteImages([png("a.png"), png("b.png")], t, post);
   assert.deepEqual(pastes, []);
+  assert.deepEqual(notices, [PANE_CLOSED]);
 });
 
 test("the Paste key's image half reads clipboard images, else opens the sheet", async () => {
@@ -122,10 +123,12 @@ test("the Paste key's image half reads clipboard images, else opens the sheet", 
 test("nothing is uploaded for a terminal that is already closed (Codex on #8908)", async () => {
   let calls = 0;
   const post = (async () => { calls += 1; return new Response("{}", { status: 200 }); }) as typeof fetch;
-  const { t, pastes } = target({ live: () => false });
+  const { t, pastes, notices } = target({ live: () => false });
   await pasteImages([png("a.png"), png("b.png")], t, post);
   assert.equal(calls, 0, "a disposed pane's handler must not upload a copy");
   assert.deepEqual(pastes, []);
+  // A phone's picker can outlast its tab (#8927): picked images are named, not dropped.
+  assert.deepEqual(notices, [PANE_CLOSED]);
 
   const closed = target({ live: () => false });
   await pasteClipboardImages(closed.t, closed.sheet, undefined, undefined);
@@ -193,4 +196,26 @@ test("pastes into one terminal keep their order; other terminals do not wait", a
   gates[2]!();
   await Promise.all([first, second]);
   assert.deepEqual(one.pastes, ["/p/one-0.png", "/p/one-2.png"]);
+});
+
+// Review on #8929: picked files for a pane that stopped while the chunk was
+// loading still reach pasteImages, so the user is told, not left guessing.
+test("files handed over while the chunk loads are named when the pane has closed (#8927)", async () => {
+  const { imagePasteHandler } = await import("./image_paste_slot.js");
+  const { chunkLoader } = await import("./chunk_loader.js");
+  let arrive!: () => void;
+  const loaded = new Promise<void>((resolve) => { arrive = resolve; });
+  const load = chunkLoader(async () => { await loaded; return import("./image_paste.js"); });
+  let live = true;
+  const { t, pastes, notices, sheet, sheets } = target({ live: () => live });
+  const images = imagePasteHandler(load, t);
+  images([png("a.png")]);
+  // The Paste key's clipboard fallback, by contrast, keeps the pane's rule.
+  images(undefined, sheet);
+  live = false; // the pane closes before the chunk arrives
+  arrive();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.deepEqual(pastes, []);
+  assert.deepEqual(notices, [PANE_CLOSED]);
+  assert.equal(sheets(), 0, "no sheet for a closed pane");
 });

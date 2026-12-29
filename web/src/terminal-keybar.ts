@@ -346,6 +346,38 @@ export function keybarSheetClickIsOpeningGesture(
   return opening !== undefined;
 }
 
+/** The four image types af takes. Naming them is what makes an iPhone hand
+ *  over a JPEG rather than a HEIC photo; the refusal notice covers the rest. */
+export const IMAGE_ACCEPT = "image/png,image/jpeg,image/gif,image/webp";
+
+/**
+ * Opens the system's image picker (#8902, #8927) and hands `picked` the chosen
+ * files. Call it inside the tap: the picker opens only from a user gesture, so
+ * `click()` runs synchronously here. No `capture`, so an iPhone offers Photo
+ * Library, Take Photo and Choose File itself. The input is put in the page,
+ * hidden — some Safari versions drop the change event of an input that is not —
+ * and taken out once it answers or the next pick replaces it. Cancelling calls
+ * nothing.
+ */
+let pickInput: HTMLInputElement | undefined;
+export function pickImages(picked: (files: File[]) => void): void {
+  pickInput?.remove();
+  const input = pickInput = document.createElement("input");
+  input.type = "file";
+  input.className = "af-image-pick";
+  input.accept = IMAGE_ACCEPT;
+  input.multiple = true;
+  input.hidden = true;
+  input.addEventListener("change", () => {
+    const files = [...input.files ?? []];
+    input.remove();
+    if (files.length) picked(files);
+  });
+  input.addEventListener("cancel", () => input.remove());
+  document.body.append(input);
+  input.click();
+}
+
 export class TerminalKeybar {
   private arrows = false;
   private readonly rows: HTMLElement[] = [];
@@ -708,27 +740,17 @@ export class TerminalKeybar {
     foot.className = "af-modal-foot";
     const buttons: HTMLButtonElement[] = [cancel, send];
     // A photo for the agent (#8902), picked inside this tap so the picker
-    // opens. The input lives hidden inside the sheet: some Safari versions drop
-    // the change event of an input that is not in the page. accept names the
-    // four types af takes, which is what makes an iPhone hand over a JPEG
-    // rather than a HEIC photo; the refusal notice covers anything else.
+    // opens — the same picker as the phone's Add photo button (#8927).
     const images = this.images;
-    const input = document.createElement("input");
     if (images && copy === PASTE_SHEET) {
-      input.type = "file";
-      input.accept = "image/png,image/jpeg,image/gif,image/webp";
-      input.multiple = true;
-      input.hidden = true;
-      input.addEventListener("change", () => {
-        const files = [...input.files ?? []];
-        this.closePasteSheet(false);
-        images(files);
-      });
       const pick = document.createElement("button");
       pick.type = "button";
       pick.className = "af-ghost";
       pick.textContent = "Choose photo";
-      pick.addEventListener("click", () => input.click());
+      pick.addEventListener("click", () => pickImages(files => {
+        this.closePasteSheet(false);
+        images(files);
+      }));
       buttons.unshift(pick);
     }
     if (copy.retry) {
@@ -740,7 +762,6 @@ export class TerminalKeybar {
       buttons.unshift(retry);
     }
     foot.append(...buttons);
-    if (input.type === "file") foot.append(input);
     const card = document.createElement("div");
     card.className = "af-modal-card";
     card.setAttribute("role", "dialog");

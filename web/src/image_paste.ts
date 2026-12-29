@@ -24,6 +24,9 @@ export const MAX_IMAGE_BYTES = 10 << 20;
 const IMAGE_TYPES = ["image/png", "image/jpeg", "image/gif", "image/webp"];
 export const NOT_AN_IMAGE = "Not an image: af takes PNG, JPEG, GIF or WebP";
 export const TOO_LARGE = "The image is larger than 10 MiB";
+/** Images handed over for a pane that has since closed are named, never
+ *  dropped silently (#8927): a phone's picker can outlast its tab. */
+export const PANE_CLOSED = "Image not pasted · its tab closed";
 
 /**
  * The path as one shell word in a form both Claude Code and Codex read as a
@@ -99,16 +102,17 @@ export function pasteImages(files: File[], target: ImageTarget, post: typeof fet
 }
 
 async function sendImages(files: File[], target: ImageTarget, post: typeof fetch): Promise<void> {
+  const closed = (): void => target.notice(PANE_CLOSED);
   for (const file of files) {
-    if (!target.live()) return;
+    if (!target.live()) return closed();
     const why = refusal(file);
     if (why) { target.notice(why); continue; }
     try {
       const path = await upload(file, target, post);
-      if (!target.live()) return;
+      if (!target.live()) return closed();
       target.paste(shellWord(path));
     } catch (e) {
-      if (!target.live()) return;
+      if (!target.live()) return closed();
       target.notice(`Image not pasted · ${e instanceof Error ? e.message : String(e)}`);
     }
   }
