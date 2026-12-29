@@ -270,7 +270,7 @@ func TestSandboxScope_NoResponseCarriesTheDaemonHostLayout(t *testing.T) {
 				var was bool
 				want := sandboxUnknownRecipientMessage(name)
 				if path == "/v1/ReparentSession" {
-					want = reparentMissMessage(name, f.mgr.sessionTitlesForRepo(f.repoA))
+					want = reparentMissMessage(name, f.mgr.projectSessionNames(f.repoA, true))
 				}
 				out, was = withoutEchoedRecipient(t, out, want)
 				if was {

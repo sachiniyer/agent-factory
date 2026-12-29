@@ -390,22 +390,6 @@ func mailRepoScope(repoID, repoPath string) (string, error) {
 
 // --- recipient expansion ------------------------------------------------------
 
-// repoSessionTitles lists this project's session titles for the
-// unknown-recipient refusal, so the error can name what IS addressable rather
-// than just what is not.
-func (s *controlServer) repoSessionTitles(repoID string) []string {
-	var titles []string
-	s.manager.mu.Lock()
-	for key, instance := range s.manager.instances {
-		if rid, _ := splitDaemonInstanceKey(key); rid == repoID {
-			titles = append(titles, instance.Title)
-		}
-	}
-	s.manager.mu.Unlock()
-	slices.Sort(titles)
-	return titles
-}
-
 // mailOneRecipientHint is the unknown-recipient refusal's hint for a name with
 // a comma: `to` is one address, so a list reads as one title nothing answers to.
 const mailOneRecipientHint = "af mail takes one recipient per send. "
@@ -420,10 +404,10 @@ type mailUnknownRecipientError struct {
 
 func (e *mailUnknownRecipientError) Unwrap() error { return e.mailError }
 
-func mailUnknownRecipient(addr string, titles []string) error {
+func mailUnknownRecipient(addr string, names []sessionName) error {
 	known := "(none)"
-	if len(titles) > 0 {
-		known = strings.Join(titles, ", ")
+	if len(names) > 0 {
+		known = sessionNameHint(addr, names)
 	}
 	hint := ""
 	if strings.Contains(addr, ",") {
@@ -495,7 +479,7 @@ func (s *controlServer) expandMailAddress(addr, repoID string) ([]string, error)
 		case err == nil:
 			return []string{addr}, nil
 		case errors.Is(err, errSessionNotFound):
-			return nil, mailUnknownRecipient(addr, s.repoSessionTitles(repoID))
+			return nil, mailUnknownRecipient(addr, s.manager.projectSessionNames(repoID, false))
 		default:
 			return nil, err
 		}
