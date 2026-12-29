@@ -3067,7 +3067,7 @@ export class AppShell {
       const unavailable = tabCreationUnavailableReason(selected);
       const offered = offeredNewTabKinds(selected);
       chrome.newTerminal.hidden = !offered.includes("shell");
-      chrome.newVSCode.hidden = !offered.includes("vscode");
+      chrome.newVSCode.hidden = chrome.newVSCodeEntry.hidden = !offered.includes("vscode");
       chrome.docsShortcuts.replaceChildren(...docsShortcuts(tabs, (i) => this.openTab(i)));
       chrome.tabUnavailable.hidden = unavailable === null;
       chrome.tabUnavailable.textContent = unavailable ?? "";

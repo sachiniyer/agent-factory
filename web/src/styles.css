@@ -4681,23 +4681,21 @@ button[class], input[class], select[class], textarea[class] { font-size: var(--a
 /* Below 360px the phone's top row cannot hold every optional control at once —
  * menu, attention, microphone, Add photo (#8927), answered history, a new tab
  * and the app menu — with the usual spacing. Rather than drop one, the spacing
- * gives way: 1px gaps, a 4px edge (never less than the safe area), and the
- * attention chip tightened to its bell and ×. Every 44px target stays 44px,
- * and the chip keeps its accessible name. */
+ * gives way (1px gaps, a 4px edge, never less than the safe area) and the
+ * attention chip shrinks to its one control, the × in the attention colour.
+ * The chip keeps its accessible name and live status; one that cannot be
+ * dismissed (an open question) shows its bell instead. Every 44px target stays
+ * 44px. */
 @media (max-width: 359px) {
   .af-session-first .af-appbar {
     gap: calc(var(--af-space-1) / 4);
     padding-left: max(var(--af-space-1), env(safe-area-inset-left));
     padding-right: max(var(--af-space-1), env(safe-area-inset-right));
   }
-  .af-session-first .af-term-attention {
-    gap: 0;
-    padding-left: calc(var(--af-space-1) * 0.75);
-  }
-  /* With both new-tab kinds offered there is still not room for all: the
-   * group, which already gives way, scrolls instead of running under the app
-   * menu. */
-  .af-session-first .af-term-new-group { overflow-x: auto; scrollbar-width: none; }
+  .af-session-first .af-term-attention { gap: 0; padding-left: 0; }
+  .af-session-first .af-term-attention:has(> .af-term-attention-dismiss:not([hidden])) > .af-term-attention-bell { display: none; }
+  .af-session-first .af-term-attention:has(> .af-term-attention-dismiss[hidden]) { padding-inline: var(--af-space-2); }
+  .af-session-first .af-term-attention-dismiss { border-left: 0; border-radius: var(--af-radius-control); }
 }
 
 /* Docs shortcuts: the phone header's one-tap way to a Docs tab while the tab bar
@@ -4725,9 +4723,14 @@ button[class], input[class], select[class], textarea[class] { font-size: var(--a
  * every composition (a Docs tab is not session-first), it gives its room back
  * and the session actions carry an entry instead. */
 .af-term-mail-entry { display: none; }
+/* New VS Code tab (#8927): a header button on desktop; on a phone the session
+ * actions carry it instead, and the top row keeps one new-tab button. */
+.af-term-new-vscode-entry { display: none; }
 @media (max-width: 768px), (pointer: coarse) and (max-height: 500px) and (max-width: 960px) {
   .af-session-first .af-phone-pane-close:not([hidden]) { display: block; }
   .af-term-mail-entry:not([hidden]) { display: block; }
+  .af-session-first .af-term-new-vscode-entry:not([hidden]) { display: block; }
+  .af-session-first .af-term-new-group > .af-term-new-vscode { display: none; }
   .af-app .af-term-mail-wrap:not([hidden]) { display: contents; }
   .af-app .af-term-mail { display: none; }
   .af-session-first :is(.af-split, .af-pane) { flex-grow: 1 !important; }

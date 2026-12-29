@@ -106,3 +106,22 @@ test("Add photo is a static, sentence-case icon button bound to the terminal foc
     dom.restore();
   }
 });
+
+test("New VS Code tab has a session-actions entry for the phone, with the header button's action (#8927)", async () => {
+  const dom = installFakeDom();
+  try {
+    const { terminalChrome } = await import("./components.js");
+    const kinds: string[] = [];
+    const noop = () => {};
+    const chrome = terminalChrome({ title: "s", copyLink: noop, handoff: noop, proposal: noop, retry: noop, markDelivered: noop, clearAttention: noop, newTab: (kind) => kinds.push(kind) });
+    const entry = chrome.newVSCodeEntry as unknown as FakeElement;
+    assert.equal(entry.textContent, "New VS Code tab");
+    assert.equal(entry.hidden, true, "hidden until VS Code is offered, like the header button");
+    assert.ok((chrome.menu.panel as unknown as FakeElement).contains(entry), "in the session actions the phone's app menu carries");
+    entry.click();
+    assert.deepEqual(kinds, ["vscode"]);
+    chrome.dispose();
+  } finally {
+    dom.restore();
+  }
+});

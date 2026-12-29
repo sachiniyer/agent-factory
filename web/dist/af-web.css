@@ -4033,11 +4033,17 @@ textarea[class] {
   }
   .af-session-first .af-term-attention {
     gap: 0;
-    padding-left: calc(var(--af-space-1) * 0.75);
+    padding-left: 0;
   }
-  .af-session-first .af-term-new-group {
-    overflow-x: auto;
-    scrollbar-width: none;
+  .af-session-first .af-term-attention:has(> .af-term-attention-dismiss:not([hidden])) > .af-term-attention-bell {
+    display: none;
+  }
+  .af-session-first .af-term-attention:has(> .af-term-attention-dismiss[hidden]) {
+    padding-inline: var(--af-space-2);
+  }
+  .af-session-first .af-term-attention-dismiss {
+    border-left: 0;
+    border-radius: var(--af-radius-control);
   }
 }
 .af-term-docs-group {
@@ -4065,12 +4071,21 @@ textarea[class] {
 .af-term-mail-entry {
   display: none;
 }
+.af-term-new-vscode-entry {
+  display: none;
+}
 @media (max-width: 768px), (pointer: coarse) and (max-height: 500px) and (max-width: 960px) {
   .af-session-first .af-phone-pane-close:not([hidden]) {
     display: block;
   }
   .af-term-mail-entry:not([hidden]) {
     display: block;
+  }
+  .af-session-first .af-term-new-vscode-entry:not([hidden]) {
+    display: block;
+  }
+  .af-session-first .af-term-new-group > .af-term-new-vscode {
+    display: none;
   }
   .af-app .af-term-mail-wrap:not([hidden]) {
     display: contents;

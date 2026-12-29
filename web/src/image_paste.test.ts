@@ -197,3 +197,25 @@ test("pastes into one terminal keep their order; other terminals do not wait", a
   await Promise.all([first, second]);
   assert.deepEqual(one.pastes, ["/p/one-0.png", "/p/one-2.png"]);
 });
+
+// Review on #8929: picked files for a pane that stopped while the chunk was
+// loading still reach pasteImages, so the user is told, not left guessing.
+test("files handed over while the chunk loads are named when the pane has closed (#8927)", async () => {
+  const { imagePasteHandler } = await import("./image_paste_slot.js");
+  const { chunkLoader } = await import("./chunk_loader.js");
+  let arrive!: () => void;
+  const loaded = new Promise<void>((resolve) => { arrive = resolve; });
+  const load = chunkLoader(async () => { await loaded; return import("./image_paste.js"); });
+  let live = true;
+  const { t, pastes, notices, sheet, sheets } = target({ live: () => live });
+  const images = imagePasteHandler(load, t);
+  images([png("a.png")]);
+  // The Paste key's clipboard fallback, by contrast, keeps the pane's rule.
+  images(undefined, sheet);
+  live = false; // the pane closes before the chunk arrives
+  arrive();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.deepEqual(pastes, []);
+  assert.deepEqual(notices, [PANE_CLOSED]);
+  assert.equal(sheets(), 0, "no sheet for a closed pane");
+});

@@ -21,7 +21,8 @@ async function openSession(request: APIRequestContext): Promise<string> {
   return created.data.instance.id as string;
 }
 
-async function setup(browser: Browser, request: APIRequestContext, width: number) {
+async function setup(browser: Browser, request: APIRequestContext, width: number,
+  opts: { attention?: boolean; prepare?: (id: string) => Promise<void> } = {}) {
   const ctx = await browser.newContext({ viewport: { width, height: 700 }, hasTouch: true, isMobile: true });
   const page = await ctx.newPage();
   // Text on the clipboard, as the app reads it in either engine.
@@ -30,8 +31,13 @@ async function setup(browser: Browser, request: APIRequestContext, width: number
   });
   const stream = phoneInputStream(page);
   const id = await openSession(request);
-  const raised = await (await request.post("/v1/SetAttention", { data: { id, reason: "pick a photo" } })).json();
-  expect(raised.error, "the attention request is accepted").toBeFalsy();
+  // Answered history is read when the page opens, so anything it needs comes
+  // first — and before the attention request, which answering may clear.
+  await opts.prepare?.(id);
+  if (opts.attention ?? true) {
+    const raised = await (await request.post("/v1/SetAttention", { data: { id, reason: "pick a photo" } })).json();
+    expect(raised.error, "the attention request is accepted").toBeFalsy();
+  }
   await page.goto(`/#/session/${encodeURIComponent(id)}`);
   await expect(page.locator(".af-pane-host .xterm").first()).toBeVisible();
   const done = async () => leavePageAndCleanup(page, async () => {
@@ -40,7 +46,7 @@ async function setup(browser: Browser, request: APIRequestContext, width: number
     expect((await killed.json()).error).toBeFalsy();
     await ctx.close();
   });
-  return { page, stream, id, done };
+  return { page, stream, done };
 }
 
 /** Answers one `af ask` question for `id`, so the answered-history button shows. */
@@ -62,20 +68,14 @@ async function topRow(page: Page): Promise<{ boxes: Box[]; overflows: boolean; v
     const named: [string, string][] = [
       ["menu", ".af-nav-toggle"], ["title", ".af-term-title"], ["reconnecting", ".af-term-conn"],
       ["attention", ".af-term-attention"], ["microphone", ".af-term-voice"], ["photo", ".af-term-photo"],
-      ["answered", ".af-term-answered"], ["new tab", ".af-term-new-shell"], ["new VS Code tab", ".af-term-new-vscode"],
-      ["app menu", ".af-appbar-more"],
+      ["answered", ".af-term-answered"], ["new tab", ".af-term-new-shell"], ["app menu", ".af-appbar-more"],
     ];
-    // The new-tab group may scroll below 360px: what counts is the part it shows.
-    const strip = bar.querySelector(".af-term-new-group")?.getBoundingClientRect();
     const boxes = named.flatMap(([name, sel]) => {
       const el = bar.querySelector<HTMLElement>(sel);
       if (!el || el.getClientRects().length === 0) return [];
       const r = el.getBoundingClientRect();
-      const clip = strip && el.closest(".af-term-new-group") ? strip : null;
-      const left = clip ? Math.max(r.left, clip.left) : r.left;
-      const right = clip ? Math.min(r.right, clip.right) : r.right;
-      if (right - left <= 0 && name !== "title") return [];
-      return [{ name, left, right, top: r.top, bottom: r.bottom, width: right - left, height: r.height }];
+      if (r.width === 0 && name !== "title") return [];
+      return [{ name, left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width, height: r.height }];
     });
     return { boxes, overflows: bar.scrollWidth > bar.clientWidth + 1, vw: innerWidth };
   });
@@ -96,8 +96,6 @@ function assertFits(row: { boxes: Box[]; overflows: boolean; vw: number }, expec
       expect(overlap, `${a.name} and ${b.name} do not overlap`).toBeLessThanOrEqual(0.5);
     }
   }
-  const newTab = row.boxes.find((x) => x.name === "new tab");
-  if (newTab) expect(newTab.width, "the new terminal tab button is whole").toBeGreaterThanOrEqual(31.5);
   for (const name of ["menu", "microphone", "photo", "answered", "app menu"]) {
     const b = row.boxes.find((x) => x.name === name);
     if (!b) continue;
@@ -112,9 +110,8 @@ function assertFits(row: { boxes: Box[]; overflows: boolean; vw: number }, expec
 // microphone hides there by design, #8736: nothing to dictate into).
 for (const width of [320, 375, 390]) {
   test(`#8927 phone ${width}px: every optional top-row control fits at once, none overlapping, none off screen`, async ({ browser, request }, testInfo) => {
-    const { page, id, done } = await setup(browser, request, width);
+    const { page, done } = await setup(browser, request, width, { prepare: (id) => answerOne(request, id) });
     try {
-      await answerOne(request, id);
       const photo = page.getByRole("button", { name: "Add photo" });
       await expect(photo).toBeVisible();
       await expect(page.locator(".af-appbar .af-term-attention")).toBeVisible();
@@ -122,6 +119,8 @@ for (const width of [320, 375, 390]) {
       await expect(page.locator(".af-appbar .af-term-answered")).toBeVisible({ timeout: 20_000 });
       await expect(page.locator(".af-appbar .af-term-new-shell")).toBeVisible();
       await expect(page.locator(".af-appbar .af-appbar-more")).toBeVisible();
+      // New VS Code tab is not in the phone row; the app menu carries it.
+      await expect(page.locator(".af-appbar .af-term-new-vscode")).toBeHidden();
       const row = await topRow(page);
       assertFits(row, ["menu", "attention", "microphone", "photo", "answered", "new tab", "app menu"]);
       const voice = row.boxes.find((b) => b.name === "microphone")!;
@@ -138,6 +137,35 @@ for (const width of [320, 375, 390]) {
       const down = await topRow(page);
       assertFits(down, ["menu", "reconnecting", "attention", "photo", "answered", "new tab", "app menu"]);
       await page.screenshot({ path: testInfo.outputPath(`photo-button-${width}-reconnecting.png`) });
+    } finally {
+      await done();
+    }
+  });
+}
+
+// Master's phone row with no optional control: menu, title, microphone, a
+// Terminal and a VS Code new-tab button (48px each) and the app menu, with an
+// 8px edge and 4px gaps — the title got the viewport less 264px. Add photo
+// takes the VS Code button's place, so the title must keep at least that.
+const MASTER_TITLE = (width: number) => width - 264;
+for (const width of [320, 375, 390]) {
+  test(`#8927 phone ${width}px: with no optional control the title is at least as wide as on master`, async ({ browser, request }) => {
+    const { page, done } = await setup(browser, request, width, { attention: false });
+    try {
+      await expect(page.getByRole("button", { name: "Add photo" })).toBeVisible();
+      await expect(page.locator(".af-appbar .af-term-attention")).toBeHidden();
+      await expect(page.locator(".af-appbar .af-term-answered")).toBeHidden();
+      const row = await topRow(page);
+      assertFits(row, ["menu", "title", "microphone", "photo", "new tab", "app menu"]);
+      const title = row.boxes.find((b) => b.name === "title")!;
+      expect(title.width, `the title keeps master's ${MASTER_TITLE(width)}px`).toBeGreaterThanOrEqual(MASTER_TITLE(width) - 0.5);
+
+      // The VS Code new tab, where offered, is one tap into the app menu.
+      const entry = page.locator(".af-term-new-vscode-entry");
+      if (await entry.count() && !(await entry.evaluate((el) => (el as HTMLElement).hidden))) {
+        await page.locator(".af-appbar-more").tap();
+        await expect(page.getByRole("button", { name: "New VS Code tab", exact: true })).toBeVisible();
+      }
     } finally {
       await done();
     }

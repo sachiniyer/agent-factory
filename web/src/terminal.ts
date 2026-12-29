@@ -45,6 +45,7 @@ import "@xterm/xterm/css/xterm.css";
 import { copyText, handleClipboardKeydown, handleTerminalCopy } from "./clipboard.js";
 import { flashNotice } from "./flash_notice.js";
 import { chunkLoader, importLazyChunk } from "./chunk_loader.js";
+import { imagePasteHandler } from "./image_paste_slot.js";
 import { decode, encode, inputFrame, Op, resizeFrame } from "./frame.js";
 import { MidLineHold, type HoldAction } from "./delivery_hold.js";
 import { PendingInput } from "./pending_input.js";
@@ -908,12 +909,7 @@ export class AttachTerminal {
     const sessionId = endpoint.imageSession;
     if (sessionId) {
       const target = { sessionId, token, paste: (t: string) => this.keybar.sendPaste(t), notice: flashNotice, live: () => !this.stopped };
-      // Without files it is the Paste key's fallback: `sheet` opens the keybar's
-      // sheet with the tap's own gesture (#5428), also if the chunk cannot load.
-      // Files the user handed over always reach pasteImages, which names a
-      // pane that closed meanwhile (#8927) instead of dropping them silently.
-      const images = this.keybar.images = (files?: File[], sheet?: () => void, owned?: () => boolean) => loadImagePaste(
-        (m) => void (files ? m.pasteImages(files, target) : m.pasteClipboardImages(target, sheet, owned)), files ? () => true : target.live, sheet ?? (() => flashNotice("Image paste did not load")));
+      const images = this.keybar.images = imagePasteHandler(loadImagePaste, target);
       takeImages(container, this.imageListeners.signal, images);
     }
     // A stepped or re-read font size refits through the same path a breakpoint

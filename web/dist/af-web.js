@@ -9986,6 +9986,9 @@ function terminalChrome(opts) {
   const mailEntry = action("Mail from agents", "af-term-mail-entry", () => {
   });
   menu.panel.append(mailEntry);
+  const newVSCodeEntry = action("New VS Code tab", "af-term-new-vscode-entry", () => opts.newTab("vscode"));
+  newVSCodeEntry.hidden = true;
+  menu.panel.append(newVSCodeEntry);
   const answeredEscape = (event) => {
     if (event.key !== "Escape") return;
     const open = !answered.panel.hidden ? answered : !mail.panel.hidden ? mail : null;
@@ -10018,6 +10021,7 @@ function terminalChrome(opts) {
     newTabs,
     newTerminal,
     newVSCode,
+    newVSCodeEntry,
     docsShortcuts: docsShortcuts2,
     tabUnavailable,
     menu,
@@ -10655,6 +10659,15 @@ function importLazyChunk(path) {
   return import(new URL(path, import.meta.url).href);
 }
 
+// src/image_paste_slot.ts
+function imagePasteHandler(load, target) {
+  return (files, sheet, owned) => load(
+    (m) => void (files ? m.pasteImages(files, target) : m.pasteClipboardImages(target, sheet, owned)),
+    files ? () => true : target.live,
+    sheet ?? (() => target.notice("Image paste did not load"))
+  );
+}
+
 // src/frame.ts
 var RESIZE_PAYLOAD_LEN = 4;
 var HELLO_PAYLOAD_LEN = 8;
@@ -11290,11 +11303,7 @@ var AttachTerminal = class {
     const sessionId = endpoint.imageSession;
     if (sessionId) {
       const target = { sessionId, token: token2, paste: (t) => this.keybar.sendPaste(t), notice: flashNotice, live: () => !this.stopped };
-      const images = this.keybar.images = (files, sheet, owned) => loadImagePaste(
-        (m) => void (files ? m.pasteImages(files, target) : m.pasteClipboardImages(target, sheet, owned)),
-        files ? () => true : target.live,
-        sheet ?? (() => flashNotice("Image paste did not load"))
-      );
+      const images = this.keybar.images = imagePasteHandler(loadImagePaste, target);
       takeImages(container, this.imageListeners.signal, images);
     }
     this.unsubscribeFontSizes = subscribeTerminalFontSizes(() => this.applyDeviceFontSize());
@@ -20805,7 +20814,7 @@ var AppShell = class {
       const unavailable = tabCreationUnavailableReason(selected);
       const offered = offeredNewTabKinds(selected);
       chrome.newTerminal.hidden = !offered.includes("shell");
-      chrome.newVSCode.hidden = !offered.includes("vscode");
+      chrome.newVSCode.hidden = chrome.newVSCodeEntry.hidden = !offered.includes("vscode");
       chrome.docsShortcuts.replaceChildren(...docsShortcuts(tabs, (i) => this.openTab(i)));
       chrome.tabUnavailable.hidden = unavailable === null;
       chrome.tabUnavailable.textContent = unavailable ?? "";

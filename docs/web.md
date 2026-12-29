@@ -142,9 +142,12 @@ under…** in its **…** menu and pick another session of the project or **Top
 layer**; a move the daemon refuses keeps the dialog open with its reason.
 
 On a phone, selecting a terminal gives it the screen: one compact row holds
-**Toggle sessions**, the truncating session title, the
-**Terminal** and **VS Code** icon buttons, and **…**. The menu contains project
-choices, Sessions · Tasks · Config, session actions and tabs. Escape closes it and returns focus.
+**Toggle sessions**, the truncating session title, the microphone, **Add
+photo**, the **Terminal** icon button, and **…**. The menu contains project
+choices, Sessions · Tasks · Config, session actions (with **New VS Code tab**
+where the session offers it) and tabs. Escape closes it and returns focus.
+Below 360 px the row tightens its spacing and the attention chip shows only
+its × (its bell when it cannot be dismissed), so every control still fits.
 **Toggle sessions** opens the rail drawer; selecting a session or tapping its
 backdrop closes it. Opening the drawer leaves the terminal in place at the same
 size. On a phone the drawer's heading is the project's name: tap

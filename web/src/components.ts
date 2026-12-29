@@ -272,6 +272,11 @@ export function terminalChrome(opts: { mailFocus?(): HTMLElement | null; title: 
   // Phone: the button yields to the title; this entry (in More) opens the list.
   const mailEntry = action("Mail from agents", "af-term-mail-entry", () => {});
   menu.panel.append(mailEntry);
+  // Phone (#8927): the top row has no room for a second new-tab button, so New
+  // VS Code tab lives here instead, with the same action and availability.
+  const newVSCodeEntry = action("New VS Code tab", "af-term-new-vscode-entry", () => opts.newTab("vscode"));
+  newVSCodeEntry.hidden = true;
+  menu.panel.append(newVSCodeEntry);
   const answeredEscape = (event: KeyboardEvent) => {
     if (event.key !== "Escape") return;
     const open = !answered.panel.hidden ? answered : !mail.panel.hidden ? mail : null;
@@ -284,7 +289,7 @@ export function terminalChrome(opts: { mailFocus?(): HTMLElement | null; title: 
   };
   document.addEventListener("keydown", answeredEscape, true);
   const head = h("div", { class: "af-term-head" }, titleBox, tabs, newTabs, attention.el, fontDecrease, fontIncrease, retry, menu.el);
-  return { head, title, placement, tabs, attention, voice: voice.button, photo, answered, mail, mailEntry, answeredEscape, retry, deliver, handoff, proposal, closePane, actions, newTabs, newTerminal, newVSCode, docsShortcuts, tabUnavailable, menu,
+  return { head, title, placement, tabs, attention, voice: voice.button, photo, answered, mail, mailEntry, answeredEscape, retry, deliver, handoff, proposal, closePane, actions, newTabs, newTerminal, newVSCode, newVSCodeEntry, docsShortcuts, tabUnavailable, menu,
     dispose: () => {
       voice.dispose(); voice.button.parentNode?.removeChild(voice.button); photo.parentNode?.removeChild(photo); menu.dispose();
       answered.dispose(); answered.el.parentNode?.removeChild(answered.el);
