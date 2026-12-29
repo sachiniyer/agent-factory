@@ -62,8 +62,12 @@ const attentionAnswerIdle = 10 * time.Second
 
 // Attention is an agent's explicit request for the user, set with
 // `af sessions attention --self`. It clears when the user submits a line in
-// the agent pane, presses ! on the row in the TUI, dismisses it in the web UI,
-// or when the agent starts work again after it was idle for attentionAnswerIdle.
+// the agent pane, sends a prompt of their own, presses ! on the row in the
+// TUI, dismisses it in the web UI, when the agent withdraws it with --clear,
+// or when the agent starts work again after it was idle for
+// attentionAnswerIdle. A prompt from automation (another session, a task, a
+// mail nudge) is not the user: it clears nothing, and the work it starts does
+// not count either (NoteAutomatedPrompt).
 type Attention struct {
 	Reason string    `json:"reason,omitempty"`
 	SetAt  time.Time `json:"set_at"`
@@ -316,6 +320,27 @@ func (i *Instance) AttentionAnsweredByWork(epoch uint64) (time.Time, bool) {
 	}
 	i.touchLocked()
 	return time.Time{}, false
+}
+
+// NoteAutomatedPrompt records that a prompt from automation — another
+// session's send-prompt, a task delivery, or a mail nudge the daemon types — is
+// about to reach the agent while the request set at setAt is open (#8926). The
+// work that prompt starts is not the user's answer, so the idle spell the
+// request waited out is spent: SeenIdle and IdleSince reset, and only work
+// after the agent next goes idle long enough counts again. The record is the
+// persisted idle bookkeeping itself, so it survives a daemon restart. A
+// request that is no longer the one set at setAt is left alone.
+func (i *Instance) NoteAutomatedPrompt(setAt time.Time) {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	a := i.attention
+	if a == nil || !a.SetAt.Equal(setAt) || (!a.SeenIdle && a.IdleSince.IsZero()) {
+		return
+	}
+	a.SeenIdle = false
+	a.IdleSince = time.Time{}
+	i.attentionUnpersisted = true
+	i.touchLocked()
 }
 
 // dropAttentionIfStoppedLocked removes a request on a session that is not

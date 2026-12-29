@@ -443,3 +443,40 @@ func TestTaskMailAttentionSurvivesWorkAfterIdle(t *testing.T) {
 	moveLiveness(i, LiveRunning)
 	require.True(t, i.HasAttention(), "nor does the liveness edge")
 }
+
+// A prompt from automation spends the request's idle spell (#8926): the work
+// it starts answers nothing on either work path, and work after the agent next
+// waits out a full idle spell — the user's — still does.
+func TestAutomatedPromptSpendsTheIdleSpell(t *testing.T) {
+	advance := fakeAttentionClock(t)
+	i := &Instance{Title: "w", liveness: LiveReady}
+	setAt := time.Unix(1_000, 0)
+	_, err := i.SetAttention("pick A or B", setAt)
+	require.NoError(t, err)
+	advance(attentionAnswerIdle)
+
+	i.NoteAutomatedPrompt(setAt)
+	require.False(t, i.Attention().SeenIdle)
+	require.True(t, i.AttentionUnpersisted(), "the reset is written with the row, so a restart keeps it")
+	stored := i.ToInstanceData().ForStorage().Attention
+	require.False(t, stored.SeenIdle, "the stored request no longer carries the spent spell")
+
+	_, ok := i.AttentionAnsweredByWork(i.stateEpoch)
+	require.False(t, ok, "work evidence after the automated prompt is not the answer")
+	moveLiveness(i, LiveRunning)
+	require.True(t, i.HasAttention(), "nor is the Running edge it causes")
+
+	moveLiveness(i, LiveReady)
+	advance(attentionAnswerIdle)
+	moveLiveness(i, LiveRunning)
+	require.False(t, i.HasAttention(), "work the user starts after that still answers")
+}
+
+func TestAutomatedPromptLeavesANewerRequestAlone(t *testing.T) {
+	fakeAttentionClock(t)
+	i := &Instance{Title: "w", liveness: LiveReady}
+	_, err := i.SetAttention("second", time.Unix(2_000, 0))
+	require.NoError(t, err)
+	i.NoteAutomatedPrompt(time.Unix(1_000, 0))
+	require.True(t, i.Attention().SeenIdle, "a key for an older request changes nothing")
+}

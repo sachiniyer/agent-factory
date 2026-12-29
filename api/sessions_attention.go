@@ -41,9 +41,11 @@ Agents run this with --self only when they are blocked on a decision or
 question that only the user can answer, as the last step before they stop.
 They do not run it when a task has simply finished.
 
-The request clears when the user submits a line in the agent pane, presses !
-on the row in the TUI, dismisses it from the session header in the web UI, or
-when the agent starts work again after it went idle.
+The request clears when the user submits a line in the agent pane or sends a
+prompt of their own, presses ! on the row in the TUI, dismisses it from the
+session header in the web UI, or when the agent starts work again after it
+went idle. A prompt from another session, a task or a mail nudge is not the
+user: it does not clear the request, and neither does the work it starts.
 --clear removes the request it last observed, keyed by its timestamp, so a
 newer request raised in the meantime is not erased.`,
 		Example: `  af sessions attention --self --reason "Pick option A or B in the summary above"

@@ -141,6 +141,15 @@ func (m *Manager) SetAttention(req SetAttentionRequest) (string, string, error) 
 	return id, title, nil
 }
 
+// automatedSend reports whether a send comes from automation rather than the
+// user (#8926): another session's send-prompt (it carries the sender's
+// SessionID, the claim that opens a dispatch), a task delivery (TaskID), or a
+// daemon-typed line such as the mail nudge (TaskOrigin). Such a prompt never
+// answers an attention request.
+func automatedSend(req SendPromptRequest) bool {
+	return req.TaskOrigin || req.TaskID != "" || req.SessionID != ""
+}
+
 // runAttentionClear runs an input-driven clear off the keystroke path. Tests
 // replace it to run the clear at a chosen moment.
 var runAttentionClear = func(clear func()) { go clear() }

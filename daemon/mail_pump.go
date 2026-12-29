@@ -424,7 +424,8 @@ func (m *Manager) taskMailNudgeHeld(repoID string, inst *session.Instance, defau
 	// An open af ask question does not hold the nudge: it is non-blocking by
 	// design, so the agent keeps working — and goes idle — while it waits,
 	// possibly for days. The nudge is daemon automation (TaskOrigin), which
-	// never clears attention, and only `af ask` answers a question. A dialog
+	// never clears attention — nor does the work it starts (#8926) — and only
+	// `af ask` answers a question. A dialog
 	// hold or the agent's own request is a session waiting on the user in its
 	// pane: typing there would answer it, so those still hold.
 	if a := inst.Attention(); a != nil && a.Origin != session.AttentionOriginTaskMail && a.QuestionID() == "" {
