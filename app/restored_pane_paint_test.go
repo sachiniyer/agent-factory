@@ -24,8 +24,11 @@ import (
 func TestRestoredPaneShowsCaptureBeforeTheStreamPaints(t *testing.T) {
 	h := newTestHome(t)
 	h.initialPaneOpened = false
-	alpha := tuiStateTestInstance(t, "alpha")
+	// A started local instance on mock tmux: its agent tab has a tmux name,
+	// so the pane is eligible for a live stream, as a real restored pane is.
+	alpha := startedLocalInstance(t, "alpha")
 	h.store.AddInstance(alpha)
+	agentTab := alpha.GetTabs()[0]
 	captures := 0
 	// The fetcher is read when the pane window is built, so it goes in first.
 	h.previewFetcher = func(daemon.PreviewRequest) (daemon.PreviewResponse, error) {
@@ -34,10 +37,11 @@ func TestRestoredPaneShowsCaptureBeforeTheStreamPaints(t *testing.T) {
 	}
 	require.NoError(t, config.SaveTUIRepoViewState(h.repoID, config.TUIRepoViewState{
 		OpenPanes: []config.TUIStateOpenPane{{
-			Key:        tuiPaneKeyForInstance(alpha, "agent"),
+			Key:        tuiPaneKeyForInstance(alpha, agentTab.Name),
 			InstanceID: alpha.ID,
 			Title:      alpha.Title,
-			TabName:    "agent",
+			TabID:      agentTab.ID,
+			TabName:    agentTab.Name,
 			FocusRank:  1,
 		}},
 	}))
