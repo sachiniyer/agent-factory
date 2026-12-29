@@ -10000,6 +10000,10 @@ function terminalChrome(opts) {
   };
   document.addEventListener("keydown", answeredEscape, true);
   const head = h("div", { class: "af-term-head" }, titleBox, tabs, newTabs, attention.el, fontDecrease, fontIncrease, retry, menu.el);
+  const offerNewTabs = (kinds) => {
+    newTerminal.hidden = !kinds.includes("shell");
+    newVSCode.hidden = newVSCodeEntry.hidden = !kinds.includes("vscode");
+  };
   return {
     head,
     title,
@@ -10022,6 +10026,7 @@ function terminalChrome(opts) {
     newTerminal,
     newVSCode,
     newVSCodeEntry,
+    offerNewTabs,
     docsShortcuts: docsShortcuts2,
     tabUnavailable,
     menu,
@@ -10053,22 +10058,37 @@ function photoButton(target) {
 function answeredLabel(total) {
   return `Answered questions (${total})`;
 }
+var ATTENTION_TAP_AGAIN = "tap again to dismiss";
 function attentionChip(onDismiss) {
   const label = h("span", { class: "af-term-attention-label" }, "Attention");
-  const dismiss = h("button", { type: "button", class: "af-term-attention-dismiss", title: "Dismiss attention request" }, icon("x"));
+  const narrowBell = icon("bell", "af-term-attention-bell af-term-attention-narrow");
+  const dismiss = h("button", { type: "button", class: "af-term-attention-dismiss", title: "Dismiss attention request" }, icon("x", "af-term-attention-x"), narrowBell);
   dismiss.setAttribute("aria-label", "Dismiss attention request");
+  let armed = 0;
+  const disarm = () => {
+    clearTimeout(armed);
+    armed = 0;
+  };
   dismiss.addEventListener("click", (event) => {
     event.stopPropagation();
+    if (!armed && getComputedStyle(narrowBell).display !== "none") {
+      flashNotice(`${el2.title} \xB7 ${ATTENTION_TAP_AGAIN}`);
+      armed = setTimeout(disarm, 2500);
+      return;
+    }
+    disarm();
     dismiss.blur();
     onDismiss();
   });
   const el2 = h("div", { class: "af-term-attention", role: "status" }, icon("bell", "af-term-attention-bell"), label, dismiss);
   el2.hidden = true;
   const patch = (on, reason, dismissable = true) => {
+    if (!on || !dismissable) disarm();
     el2.hidden = !on;
     dismiss.hidden = !dismissable;
     const title = reason ? `Needs attention: ${reason}` : "Needs attention";
     if (el2.title !== title) {
+      disarm();
       el2.title = title;
       el2.setAttribute("aria-label", title);
     }
@@ -20813,8 +20833,7 @@ var AppShell = class {
     if (chrome) {
       const unavailable = tabCreationUnavailableReason(selected);
       const offered = offeredNewTabKinds(selected);
-      chrome.newTerminal.hidden = !offered.includes("shell");
-      chrome.newVSCode.hidden = chrome.newVSCodeEntry.hidden = !offered.includes("vscode");
+      chrome.offerNewTabs(offered);
       chrome.docsShortcuts.replaceChildren(...docsShortcuts(tabs, (i) => this.openTab(i)));
       chrome.tabUnavailable.hidden = unavailable === null;
       chrome.tabUnavailable.textContent = unavailable ?? "";

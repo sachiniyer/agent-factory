@@ -119,8 +119,22 @@ for (const width of [320, 375, 390]) {
       await expect(page.locator(".af-appbar .af-term-answered")).toBeVisible({ timeout: 20_000 });
       await expect(page.locator(".af-appbar .af-term-new-shell")).toBeVisible();
       await expect(page.locator(".af-appbar .af-appbar-more")).toBeVisible();
-      // New VS Code tab is not in the phone row; the app menu carries it.
-      await expect(page.locator(".af-appbar .af-term-new-vscode")).toBeHidden();
+      // New VS Code tab is not in the phone row; the app menu carries it. The
+      // fixture must offer it, or "hidden" below would prove nothing (#8930).
+      const vscode = page.locator(".af-appbar .af-term-new-vscode");
+      expect(await page.locator(".af-term-new-vscode-entry").evaluate((el) => (el as HTMLElement).hidden), "the fixture offers VS Code").toBe(false);
+      expect(await vscode.evaluate((el) => (el as HTMLElement).hidden), "the row button is offered with its entry").toBe(false);
+      await expect(vscode).toBeHidden();
+      // Below 360px the chip shows its bell, not an × that reads as "close" (#8930).
+      const chipBell = page.locator(".af-appbar .af-term-attention-dismiss > .af-term-attention-narrow");
+      const chipX = page.locator(".af-appbar .af-term-attention-dismiss > .af-term-attention-x");
+      if (width < 360) {
+        await expect(chipBell).toBeVisible();
+        await expect(chipX).toBeHidden();
+      } else {
+        await expect(chipBell).toBeHidden();
+        await expect(chipX).toBeVisible();
+      }
       const row = await topRow(page);
       assertFits(row, ["menu", "attention", "microphone", "photo", "answered", "new tab", "app menu"]);
       const voice = row.boxes.find((b) => b.name === "microphone")!;
@@ -136,6 +150,14 @@ for (const width of [320, 375, 390]) {
       });
       const down = await topRow(page);
       assertFits(down, ["menu", "reconnecting", "attention", "photo", "answered", "new tab", "app menu"]);
+      // Cut only at its end, never at its start ("cting… r", #8930).
+      const conn = await page.locator(".af-appbar .af-term-conn").evaluate((el) => {
+        const range = document.createRange();
+        range.selectNodeContents(el);
+        return { left: el.getBoundingClientRect().left, text: range.getBoundingClientRect().left, overflow: getComputedStyle(el).textOverflow };
+      });
+      if (width < 360) expect(conn.text, "Reconnecting… starts at its first word").toBeGreaterThanOrEqual(conn.left - 0.5);
+      expect(conn.overflow).toBe("ellipsis");
       await page.screenshot({ path: testInfo.outputPath(`photo-button-${width}-reconnecting.png`) });
     } finally {
       await done();
@@ -171,6 +193,24 @@ for (const width of [320, 375, 390]) {
     }
   });
 }
+
+// #8930: below 360px the chip is a bell, and one tap must not lose the
+// request: the first tap shows the reason, the second dismisses it.
+test("#8930 phone 320px: the attention chip's first tap shows the reason, the second dismisses it", async ({ browser, request }) => {
+  const { page, done } = await setup(browser, request, 320);
+  try {
+    const chip = page.locator(".af-appbar .af-term-attention");
+    const button = page.getByRole("button", { name: "Dismiss attention request" });
+    await expect(chip).toBeVisible();
+    await button.tap();
+    await expect(page.getByRole("alert").filter({ hasText: "Needs attention: pick a photo · tap again to dismiss" })).toBeVisible();
+    await expect(chip, "one tap does not throw the request away").toBeVisible();
+    await button.tap();
+    await expect(chip, "the second tap dismisses it").toBeHidden();
+  } finally {
+    await done();
+  }
+});
 
 test("#8927 phone: one tap opens the picker, with text on the clipboard, and the photo's path is pasted", async ({ browser, request }) => {
   const { page, stream, done } = await setup(browser, request, 320);

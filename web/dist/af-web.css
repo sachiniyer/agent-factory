@@ -1284,6 +1284,9 @@ body[data-project-color] [data-af-theme=dark] {
   font: inherit;
   cursor: pointer;
 }
+.af-term-attention-dismiss > .af-term-attention-narrow {
+  display: none;
+}
 .af-term-attention-dismiss:hover,
 .af-term-attention-dismiss:focus-visible {
   color: var(--af-ink);
@@ -4044,6 +4047,16 @@ textarea[class] {
   .af-session-first .af-term-attention-dismiss {
     border-left: 0;
     border-radius: var(--af-radius-control);
+  }
+  .af-session-first .af-term-attention-dismiss > .af-term-attention-x {
+    display: none;
+  }
+  .af-session-first .af-term-attention-dismiss > .af-term-attention-narrow {
+    display: inline-block;
+  }
+  .af-session-first .af-term-conn {
+    display: block;
+    text-align: center;
   }
 }
 .af-term-docs-group {
