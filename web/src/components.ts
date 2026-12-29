@@ -289,7 +289,13 @@ export function terminalChrome(opts: { mailFocus?(): HTMLElement | null; title: 
   };
   document.addEventListener("keydown", answeredEscape, true);
   const head = h("div", { class: "af-term-head" }, titleBox, tabs, newTabs, attention.el, fontDecrease, fontIncrease, retry, menu.el);
-  return { head, title, placement, tabs, attention, voice: voice.button, photo, answered, mail, mailEntry, answeredEscape, retry, deliver, handoff, proposal, closePane, actions, newTabs, newTerminal, newVSCode, newVSCodeEntry, docsShortcuts, tabUnavailable, menu,
+  // One place shows the new-tab kinds, so the row's VS Code button and its
+  // phone menu entry always show and hide together (#8930).
+  const offerNewTabs = (kinds: readonly string[]) => {
+    newTerminal.hidden = !kinds.includes("shell");
+    newVSCode.hidden = newVSCodeEntry.hidden = !kinds.includes("vscode");
+  };
+  return { head, title, placement, tabs, attention, voice: voice.button, photo, answered, mail, mailEntry, answeredEscape, retry, deliver, handoff, proposal, closePane, actions, newTabs, newTerminal, newVSCode, newVSCodeEntry, offerNewTabs, docsShortcuts, tabUnavailable, menu,
     dispose: () => {
       voice.dispose(); voice.button.parentNode?.removeChild(voice.button); photo.parentNode?.removeChild(photo); menu.dispose();
       answered.dispose(); answered.el.parentNode?.removeChild(answered.el);
@@ -324,22 +330,43 @@ export function answeredLabel(total: number): string {
   return `Answered questions (${total})`;
 }
 
+/** Shown by the first tap on a phone chip too narrow to show its reason. */
+export const ATTENTION_TAP_AGAIN = "tap again to dismiss";
+
 /** The agent's open request for the user. Only the × clears it, so looking at the
- *  session or focusing its pane never dismisses it by accident. */
+ *  session or focusing its pane never dismisses it by accident.
+ *
+ *  Below 360px (#8930) the chip is one 44px button showing its bell, not the ×,
+ *  so it reads as "needs attention" rather than "close". There the first tap
+ *  shows the reason and a second tap within the notice's 2.5s dismisses it. */
 export function attentionChip(onDismiss: () => void) {
   const label = h("span", { class: "af-term-attention-label" }, "Attention");
-  const dismiss = h("button", { type: "button", class: "af-term-attention-dismiss", title: "Dismiss attention request" }, icon("x"));
+  const narrowBell = icon("bell", "af-term-attention-bell af-term-attention-narrow");
+  const dismiss = h("button", { type: "button", class: "af-term-attention-dismiss", title: "Dismiss attention request" }, icon("x", "af-term-attention-x"), narrowBell);
   dismiss.setAttribute("aria-label", "Dismiss attention request");
-  dismiss.addEventListener("click", (event) => { event.stopPropagation(); dismiss.blur(); onDismiss(); });
+  let armed = 0;
+  const disarm = () => { clearTimeout(armed); armed = 0; };
+  dismiss.addEventListener("click", (event) => {
+    event.stopPropagation();
+    // The bell shows only where the reason does not; elsewhere one tap dismisses.
+    if (!armed && getComputedStyle(narrowBell).display !== "none") {
+      flashNotice(`${el.title} · ${ATTENTION_TAP_AGAIN}`);
+      armed = setTimeout(disarm, 2500) as unknown as number;
+      return;
+    }
+    disarm(); dismiss.blur(); onDismiss();
+  });
   const el = h("div", { class: "af-term-attention", role: "status" }, icon("bell", "af-term-attention-bell"), label, dismiss);
   el.hidden = true;
   // dismissable is false when only an open `af ask` question (#8448) raises the
   // chip: answering the question is what clears it, so there is nothing to dismiss.
   const patch = (on: boolean, reason: string, dismissable = true) => {
+    if (!on || !dismissable) disarm();
     el.hidden = !on;
     dismiss.hidden = !dismissable;
     const title = reason ? `Needs attention: ${reason}` : "Needs attention";
     if (el.title !== title) {
+      disarm(); // a new reason has not been shown yet
       el.title = title;
       // The phone app bar shows the bell and × only, so the words live here.
       el.setAttribute("aria-label", title);
