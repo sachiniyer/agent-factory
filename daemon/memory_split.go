@@ -43,8 +43,10 @@ var (
 // channel and wait group so shutdown emits the final sample.
 func startMemorySplitLoop(manager *Manager, stopCh <-chan struct{}, wg *sync.WaitGroup) {
 	wg.Add(1)
+	routineDone := manager.lifecycle.routines().begin("the memory split loop")
 	go func() {
 		defer wg.Done()
+		defer routineDone()
 		ticker := time.NewTicker(memorySplitInterval)
 		defer ticker.Stop()
 		for {

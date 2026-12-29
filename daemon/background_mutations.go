@@ -1,5 +1,30 @@
 package daemon
 
+import (
+	"sync"
+	"sync/atomic"
+)
+
+// countedWaitGroup is a sync.WaitGroup that also knows how many it is waiting
+// for, so a shutdown join that times out can say so (#8861). running is read
+// without blocking from any goroutine.
+type countedWaitGroup struct {
+	sync.WaitGroup
+	n atomic.Int64
+}
+
+func (g *countedWaitGroup) Add(delta int) {
+	g.n.Add(int64(delta))
+	g.WaitGroup.Add(delta)
+}
+
+func (g *countedWaitGroup) Done() {
+	g.n.Add(-1)
+	g.WaitGroup.Done()
+}
+
+func (g *countedWaitGroup) running() int64 { return g.n.Load() }
+
 // launchBackgroundMutation registers a detached durable-state writer before it
 // becomes runnable. Once shutdown closes admission it refuses new writers, and
 // the WaitGroup is safe to wait because no later Add can cross that same lock.

@@ -18,8 +18,10 @@ import (
 // ticker wait, so the first pass happens right after the restore.
 func startInstancePollLoop(manager *Manager, pollInterval time.Duration, stopCh <-chan struct{}, wg *sync.WaitGroup) {
 	wg.Add(1)
+	routineDone := manager.lifecycle.routines().begin("the session poll loop")
 	go func() {
 		defer wg.Done()
+		defer routineDone()
 		ticker := time.NewTicker(pollInterval)
 		defer ticker.Stop()
 		for {

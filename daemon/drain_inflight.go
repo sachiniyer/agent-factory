@@ -60,8 +60,13 @@ func (c *inflightCalls) begin(name string) (done func()) {
 // describe names the calls still running, oldest first, each with how long it
 // has been running.
 func (c *inflightCalls) describe(now time.Time) string {
+	return c.describeOr(now, "no handler is recorded as in flight")
+}
+
+// describeOr is describe, reading none when nothing is running.
+func (c *inflightCalls) describeOr(now time.Time, none string) string {
 	if c == nil {
-		return "no handler is recorded as in flight"
+		return none
 	}
 	c.mu.Lock()
 	calls := make([]inflightCall, 0, len(c.calls))
@@ -70,7 +75,7 @@ func (c *inflightCalls) describe(now time.Time) string {
 	}
 	c.mu.Unlock()
 	if len(calls) == 0 {
-		return "no handler is recorded as in flight"
+		return none
 	}
 	sort.Slice(calls, func(i, j int) bool { return calls[i].started.Before(calls[j].started) })
 	parts := make([]string, 0, min(len(calls), inflightDescribeMax)+1)

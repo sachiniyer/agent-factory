@@ -359,21 +359,23 @@ func sweptThrowawayStillProven(p throwawayContainerReap) bool {
 }
 
 // launchThrowawayContainerReaps reaps the swept homes' containers on a worker
-// tracked by wg, after readiness, and deregisters each home only once its
-// reap finished with nothing left (#7447). A stop ends the pass between
-// homes, leaving the rest registered for the next marked start.
+// tracked by wg and named in running, after readiness, and deregisters each
+// home only once its reap finished with nothing left (#7447). A stop ends the
+// pass between homes, leaving the rest registered for the next marked start.
 func launchThrowawayContainerReaps(pending []throwawayContainerReap, stopCh <-chan struct{}, wg interface {
 	Add(int)
 	Done()
-}) {
+}, running *inflightCalls) {
 	if len(pending) == 0 {
 		return
 	}
 	// Read the seams here, on the main flow, not in the worker.
 	dir, reap := throwawayRegistryDirFn(), throwawayHomeContainerReapFn
 	wg.Add(1)
+	routineDone := running.begin("the throwaway container reaps")
 	go func() {
 		defer wg.Done()
+		defer routineDone()
 		reapSweptThrowawayContainers(pending, dir, reap, stopCh)
 	}()
 }

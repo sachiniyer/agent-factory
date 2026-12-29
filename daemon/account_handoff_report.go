@@ -86,8 +86,10 @@ const reportHeldBackoffMax = 10 * time.Minute
 // the ticker only ever does a non-blocking channel write.
 func startHandoffReportLoop(manager *Manager, stopCh <-chan struct{}, wg *sync.WaitGroup) {
 	wg.Add(1)
+	routineDone := manager.lifecycle.routines().begin("the account handoff report loop")
 	go func() {
 		defer wg.Done()
+		defer routineDone()
 		// A restart abandons every in-memory backlog and warned latch, so a
 		// reports_held record left by the previous process is always stale
 		// (#6818): reconcile it at worker start. A held episode that

@@ -155,8 +155,9 @@ func drainDaemon(
 		m.stopAndWaitBackgroundMutationsForShutdown()
 	})
 	if !joined {
-		log.WarningLog.Printf("shutdown join exceeded %s; skipping the final save so a wedged goroutine cannot hold exit past the SIGKILL grace, and writing nothing: %s (#5846)",
-			joinBudget, m.skippedOnJoinTimeout())
+		log.WarningLog.Printf("shutdown join exceeded %s; skipping the final save so a wedged goroutine cannot hold exit past the SIGKILL grace, and writing nothing: %s. "+
+			"Still running: %s (#5846, #8861)",
+			joinBudget, m.skippedOnJoinTimeout(), m.joinStragglers(time.Now()))
 		m.lifecycle.stopClock().abandon("the background join")
 	}
 	return joined && handlersJoined
@@ -338,6 +339,21 @@ func (m *Manager) skippedOnJoinTimeout() string {
 	return fmt.Sprintf("%d owed settlement retr%s and %d owed stand-down discharge%s stay as the disk has them",
 		len(m.settleOwed), plural(len(m.settleOwed), "y", "ies"),
 		len(m.dischargeOwed), plural(len(m.dischargeOwed), "", "s"))
+}
+
+// joinStragglers names what a timed-out join was still waiting for (#8861),
+// the way drainPlanes names its handlers: each joined routine still running by
+// name, how many admitted background mutations had not finished, and who holds
+// m.mu if anyone, since most of those routines wait on it. Fixed names and
+// counts only, never a session title; nothing here blocks.
+func (m *Manager) joinStragglers(now time.Time) string {
+	n := int(m.backgroundMutationWG.running())
+	out := fmt.Sprintf("%s; %d background mutation%s",
+		m.lifecycle.routines().describeOr(now, "no joined routine"), n, plural(n, "", "s"))
+	if h := m.mu.holderNow(); h != "" {
+		out += "; " + h
+	}
+	return out
 }
 
 func plural(n int, one, many string) string {

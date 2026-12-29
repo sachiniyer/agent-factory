@@ -199,8 +199,10 @@ type updateDriver struct {
 func startUpdateDriver(manager *Manager, requestExit func(), stopCh <-chan struct{}, wg *sync.WaitGroup) {
 	driver := newUpdateDriver(manager, requestExit)
 	wg.Add(1)
+	routineDone := manager.lifecycle.routines().begin("the update driver")
 	go func() {
 		defer wg.Done()
+		defer routineDone()
 		driver.run(stopCh)
 	}()
 }

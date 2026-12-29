@@ -60,8 +60,10 @@ var accountLimitProofWriteMargin = 30 * time.Minute
 // review).
 func startAccountLimitReconcileLoop(manager *Manager, stopCh <-chan struct{}, wg *sync.WaitGroup) {
 	wg.Add(1)
+	routineDone := manager.lifecycle.routines().begin("the account limit reconcile loop")
 	go func() {
 		defer wg.Done()
+		defer routineDone()
 		ticker := time.NewTicker(accountLimitProofReconcileInterval)
 		defer ticker.Stop()
 		for {

@@ -78,8 +78,10 @@ func startWebNotifyLoop(m *Manager, stop <-chan struct{}, wg *sync.WaitGroup) {
 		n.sweep(m.webNotifyInstances())
 	}
 	wg.Add(1)
+	routineDone := m.lifecycle.routines().begin("the web notification loop")
 	go func() {
 		defer wg.Done()
+		defer routineDone()
 		n.run(stop)
 	}()
 }
