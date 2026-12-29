@@ -342,6 +342,12 @@ export class AttachTerminal {
     focus: () => this.focus(),
     sheet: (copy) => this.keybar.openDictationSheet(copy),
   };
+  /** The phone's Add photo button (#8927): picked images go up and their paths
+   *  are pasted into this terminal; null where it takes no images. */
+  photoTarget(): ((files: File[]) => void) | null {
+    const images = this.keybar.images;
+    return images ? (files) => images(files) : null;
+  }
   private readonly enc = new TextEncoder();
   /** Aborted on dispose: removes the image paste/drop listeners (#8902). */
   private readonly imageListeners = new AbortController();
@@ -904,8 +910,10 @@ export class AttachTerminal {
       const target = { sessionId, token, paste: (t: string) => this.keybar.sendPaste(t), notice: flashNotice, live: () => !this.stopped };
       // Without files it is the Paste key's fallback: `sheet` opens the keybar's
       // sheet with the tap's own gesture (#5428), also if the chunk cannot load.
+      // Files the user handed over always reach pasteImages, which names a
+      // pane that closed meanwhile (#8927) instead of dropping them silently.
       const images = this.keybar.images = (files?: File[], sheet?: () => void, owned?: () => boolean) => loadImagePaste(
-        (m) => void (files ? m.pasteImages(files, target) : m.pasteClipboardImages(target, sheet, owned)), target.live, sheet ?? (() => flashNotice("Image paste did not load")));
+        (m) => void (files ? m.pasteImages(files, target) : m.pasteClipboardImages(target, sheet, owned)), files ? () => true : target.live, sheet ?? (() => flashNotice("Image paste did not load")));
       takeImages(container, this.imageListeners.signal, images);
     }
     // A stepped or re-read font size refits through the same path a breakpoint
