@@ -170,6 +170,9 @@ type LiveView interface {
 	// Resize propagates a pane-geometry change to the underlying PTY and
 	// emulator grid.
 	Resize(width, height int)
+	// Painted reports whether the stream has drawn anything yet. Before its
+	// first repaint the grid is blank, so the window shows the capture.
+	Painted() bool
 }
 
 // NewTabbedWindow creates a workspace window over the given open pane's
@@ -387,6 +390,18 @@ func (w *TabbedWindow) SetLive(v LiveView) {
 // HasLive reports whether an embedded-terminal render source is bound. The
 // root model skips capture-pane polling for the pane while true.
 func (w *TabbedWindow) HasLive() bool { return w.live != nil }
+
+// LivePainted reports whether the bound live stream has drawn anything yet.
+func (w *TabbedWindow) LivePainted() bool { return w.live != nil && w.live.Painted() }
+
+// livePaintedOrUncovered reports whether the live grid should render. A stream
+// that has not painted yet is a blank grid, which read as a lost pane for
+// seconds after a relaunch (#8938). Until it paints, the TabPane's own state
+// renders instead, but only when that state was published for this very
+// binding: no text of another session or tab is ever shown in its place.
+func (w *TabbedWindow) livePaintedOrUncovered() bool {
+	return w.live.Painted() || !w.tab.HasContentFor(w.effectiveInstance(), w.effectiveTab())
+}
 
 // Focused implements layout.Pane.
 func (w *TabbedWindow) Focused() bool { return w.focused }
@@ -698,7 +713,7 @@ func (w *TabbedWindow) String() string {
 	iw, _ := w.innerSize()
 	banner := w.syncWarningBanner()
 	cw, ch := w.contentSize()
-	liveShowing := w.live != nil && !w.tab.IsScrolling()
+	liveShowing := w.live != nil && !w.tab.IsScrolling() && w.livePaintedOrUncovered()
 	w.registerZones(liveShowing)
 	// The live embedded terminal renders instead of the capture when bound
 	// (#1089 PR 1). Scroll mode still renders the TabPane's viewport: the

@@ -29,7 +29,9 @@ type fakeLiveTerm struct {
 	mice []forwardedMouse
 	// sizeOwner records the ownership flag SetSizeOwner last drove — the #4480
 	// invariant is that exactly the focused interactive attachment is true.
-	sizeOwner  bool
+	sizeOwner bool
+	// unpainted models a stream whose first repaint has not landed (#8938).
+	unpainted  bool
 	modes      terminal.Modes
 	modesKnown bool
 }
@@ -52,6 +54,7 @@ func (f *fakeLiveTerm) Render(width, height int, showCursor bool) string {
 	return "FAKE-LIVE-GRID" + strings.Join(f.keys, "")
 }
 func (f *fakeLiveTerm) Resize(width, height int) {}
+func (f *fakeLiveTerm) Painted() bool            { return !f.unpainted }
 func (f *fakeLiveTerm) Close() error             { f.closed = true; return nil }
 func (f *fakeLiveTerm) SendKey(msg tea.KeyMsg) bool {
 	f.keys = append(f.keys, msg.String())

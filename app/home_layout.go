@@ -16,8 +16,17 @@ import (
 func (m *home) updateHandleWindowSizeEvent(msg tea.WindowSizeMsg) tea.Cmd {
 	m.termWidth = msg.Width
 	m.termHeight = msg.Height
+	restoring := m.restoredPaneBaseline != nil
 	m.relayout()
-	return m.consumePaneAutoHideStatus()
+	cmd := m.consumePaneAutoHideStatus()
+	if restoring {
+		// The first sized layout after a launch restore makes the restored
+		// panes visible. Capture them now rather than at the first preview
+		// tick, so the static "Reconnecting…" is replaced at once (#8938).
+		refresh, _ := m.panesRefresh(m.attached.Load())
+		cmd = tea.Batch(cmd, refresh)
+	}
+	return cmd
 }
 
 // relayout is the single sizing path (#1024 PR 4): layout.Grid turns the

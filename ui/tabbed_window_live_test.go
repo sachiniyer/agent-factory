@@ -18,7 +18,11 @@ type fakeLiveView struct {
 	// cursorRenders records the showCursor flag of each Render call — the
 	// window must ask for the cursor exactly while interactive (#1089 PR 2).
 	cursorRenders []bool
+	// unpainted models a stream whose first repaint has not landed (#8938).
+	unpainted bool
 }
+
+func (f *fakeLiveView) Painted() bool { return !f.unpainted }
 
 func (f *fakeLiveView) Render(width, height int, showCursor bool) string {
 	f.cursorRenders = append(f.cursorRenders, showCursor)
@@ -107,4 +111,35 @@ func TestDeadTabClause(t *testing.T) {
 	// Shell kind only: a stamped PROCESS exit keeps master's unmarked header —
 	// its pane carries tmux's own "Pane is dead" screen (#7944 R5).
 	assert.Equal(t, "", deadTabClause(inst, 2), "a dead process tab never gets the header marker")
+}
+
+// TestTabbedWindowUnpaintedLiveShowsOwnBindingOnly is #8938: a live stream that
+// has not painted yet is a blank grid, so the window shows the TabPane's state
+// instead, but only state published for the window's own binding. Another
+// session's text must never cover the stream.
+func TestTabbedWindowUnpaintedLiveShowsOwnBindingOnly(t *testing.T) {
+	mk := func(title string) *session.Instance {
+		inst, err := session.NewInstance(session.InstanceOptions{Title: title, Path: t.TempDir(), Program: "test"})
+		require.NoError(t, err)
+		return inst
+	}
+	alpha, beta := mk("alpha"), mk("beta")
+	w := newTestTabbedWindow()
+	setWindowInstance(w, alpha)
+	w.SetRect(layout.Rect{W: 40, H: 12})
+	fake := &fakeLiveView{content: "LIVE-GRID", unpainted: true}
+	w.SetLive(fake)
+
+	w.InvalidateContent(beta, 0, "beta text")
+	view := w.String()
+	assert.NotContains(t, view, "beta text", "another binding's state never covers the stream")
+	assert.Contains(t, view, "LIVE-GRID")
+
+	w.InvalidateContent(alpha, 0, "Reconnecting…")
+	view = w.String()
+	assert.Contains(t, view, "Reconnecting…", "an unpainted stream shows the pane's own state")
+	assert.NotContains(t, view, "LIVE-GRID")
+
+	fake.unpainted = false
+	assert.Contains(t, w.String(), "LIVE-GRID", "the stream renders once it has painted")
 }

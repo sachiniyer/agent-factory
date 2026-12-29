@@ -27,6 +27,9 @@ var tabPaneStyle = lipgloss.NewStyle().
 type tabContentState struct {
 	fallback bool
 	text     string
+	// instance and tab are the binding the state was published for.
+	instance *session.Instance
+	tab      int
 }
 
 // TabPane is the single right-hand pane introduced in PR 2 of #930. It renders
@@ -345,6 +348,7 @@ func (p *TabPane) dropStaleView(instance *session.Instance, activeTab int) {
 // completed state for the current binding is ready to paint. Caller must hold
 // p.mu.
 func (p *TabPane) publishContent(content tabContentState) {
+	content.instance, content.tab = p.currentInstance, p.currentTab
 	p.content = content
 	p.renderRevision++
 }
@@ -367,6 +371,16 @@ func (p *TabPane) setFallbackState(message string) {
 	p.normalCaptureGeneration++
 	p.scroll.Reset(&p.viewport)
 	p.setScrollOwnerLocked(ScrollOwnerNone)
+}
+
+// HasContentFor reports whether the published state, a capture or a fallback
+// text, belongs to (instance, activeTab). The view key alone is not enough:
+// a capture adopts it before it publishes, while the previous binding's text
+// is still the content.
+func (p *TabPane) HasContentFor(instance *session.Instance, activeTab int) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return instance != nil && p.content.instance == instance && p.content.tab == activeTab
 }
 
 // RenderRevision returns the completed-render generation. It is safe to read
