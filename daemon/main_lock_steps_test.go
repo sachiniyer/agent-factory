@@ -59,13 +59,7 @@ func TestReserveCreateHoldLineNamesItsSlowestStep(t *testing.T) {
 	_, err := f.reserve(t, CreateSessionRequest{RepoPath: f.repoA.WorkspacePath(), TitleBase: "nightly-task", Program: "claude"})
 	require.NoError(t, err)
 
-	var line string
-	for _, l := range strings.Split(warn.String(), "\n") {
-		if strings.Contains(l, "reserveCreateWithWorktreeAdmission") {
-			line = l
-		}
-	}
-	require.NotEmpty(t, line, "the reservation's hold is logged")
+	line := reservationHoldLine(t, warn.String())
 	require.Contains(t, line, "; slowest step: git worktree list, ")
 }
 
@@ -113,11 +107,24 @@ func TestReserveCreateHoldLineNamesASlowRefreshPart(t *testing.T) {
 	_, err := f.reserve(t, CreateSessionRequest{RepoPath: f.repoA.WorkspacePath(), TitleBase: "nightly-task", Program: "claude"})
 	require.NoError(t, err)
 
-	var line string
-	for _, l := range strings.Split(warn.String(), "\n") {
-		if strings.Contains(l, "reserveCreateWithWorktreeAdmission") {
-			line = l
+	line := reservationHoldLine(t, warn.String())
+	require.Contains(t, line, "; slowest step: reading instance files, ")
+}
+
+// reservationHoldLine returns the one slow-hold line whose holder is the
+// reservation itself. With the threshold at 1 ns every hold is logged, and
+// the short holds around it name the reservation too: as a caller (the
+// delete-fence and task-run reads before it) or as the closure that took the
+// lock (its release, reserveCreateWithWorktreeAdmission.func4).
+func reservationHoldLine(t *testing.T, logged string) string {
+	t.Helper()
+	const holder = "by daemon.(*Manager).reserveCreateWithWorktreeAdmission ("
+	var lines []string
+	for _, l := range strings.Split(logged, "\n") {
+		if strings.Contains(l, holder) {
+			lines = append(lines, l)
 		}
 	}
-	require.Contains(t, line, "; slowest step: reading instance files, ")
+	require.Len(t, lines, 1, "exactly one hold is the reservation's own: %q", lines)
+	return lines[0]
 }
