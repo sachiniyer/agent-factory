@@ -964,7 +964,9 @@ API, and it is off by default.
   pages there can read them unless they are `HttpOnly`. Two apps that use the same
   cookie name overwrite each other's. Each port keeps its own `localStorage`,
   IndexedDB and other storage. af's own cookies are `HttpOnly` and are never
-  passed to a dev server.
+  passed to a dev server. A page's `Clear-Site-Data` there cannot clear
+  the shared cookies: af removes `"cookies"` from it and turns `"*"` into
+  `"cache"`, `"storage"` and `"executionContexts"`.
 - A port answers only its own page's requests and a page load into it. Only the
   port itself and the web UI addresses that opened it may frame it. It refuses
   service workers and its answers are not cached. When a port goes to a new tab,

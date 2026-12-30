@@ -92,8 +92,11 @@ import (
 //     Clear-Site-Data wipes the storage of the origin the RESPONSE came from,
 //     whatever document asked for it, so a sandboxed page fetching a mirror URL
 //     could clear the web UI's token, and one on an editor origin the editor's
-//     state; it is stripped everywhere but a web tab's own preview origin, which
-//     belongs to that app. Service-Worker-Allowed widens how far a service worker
+//     state; it is stripped everywhere but a web tab's own origin, which belongs to
+//     that app. On a web tab's PORT only the per-origin types are kept
+//     (confineClearSiteData): cookies are kept per host, not per port, so
+//     "cookies" there would also clear every other tab's and editor's key (#8962).
+//     Service-Worker-Allowed widens how far a service worker
 //     registered from a script may reach, so on the mirror it is clamped to the
 //     tab's own prefix: no tab's script can become a worker for the web UI at "/",
 //     which would outlive any fix.
@@ -192,6 +195,8 @@ var editorProductSegment = regexp.MustCompile(`^[a-z]+-(?:[0-9a-f]{7,64}|dev)$`)
 func confineOriginHeaders(h http.Header, route webTabRoute, kind session.TabKind) {
 	if !(route.previewOrigin && kind == session.TabKindWeb) {
 		h.Del("Clear-Site-Data")
+	} else if route.poolPort {
+		confineClearSiteData(h)
 	}
 	if route.prefix != "" && len(h.Values("Service-Worker-Allowed")) > 0 {
 		// Set the scope to exactly the tab's prefix — never a value computed from the
@@ -201,6 +206,31 @@ func confineOriginHeaders(h http.Header, route webTabRoute, kind session.TabKind
 		// subtree is the widest legitimate scope here anyway, so this costs the app
 		// nothing a narrower scope would not.
 		h.Set("Service-Worker-Allowed", route.prefix+"/")
+	}
+}
+
+// confineClearSiteData drops "cookies" from Clear-Site-Data and replaces "*" with
+// the types a browser keeps per origin, so a page on a tab port can clear only its
+// own port. Items are matched loosely (case, quotes, spacing, parameters) and
+// unknown ones are kept as sent; a header left empty is dropped.
+func confineClearSiteData(h http.Header) {
+	var kept []string
+	for _, line := range h.Values("Clear-Site-Data") {
+		for _, item := range strings.Split(line, ",") {
+			item = strings.TrimSpace(item)
+			name, _, _ := strings.Cut(item, ";")
+			switch strings.ToLower(strings.Trim(strings.ReplaceAll(strings.TrimSpace(name), `\`, ""), `"`)) {
+			case "cookies", "":
+			case "*":
+				kept = append(kept, `"cache"`, `"storage"`, `"executionContexts"`)
+			default:
+				kept = append(kept, item)
+			}
+		}
+	}
+	h.Del("Clear-Site-Data")
+	if len(kept) > 0 {
+		h.Set("Clear-Site-Data", strings.Join(kept, ", "))
 	}
 }
 
