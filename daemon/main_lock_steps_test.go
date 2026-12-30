@@ -6,6 +6,8 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+
+	"github.com/sachiniyer/agent-factory/config"
 )
 
 // A slow hold whose holder noted its steps names the slowest of them; a
@@ -65,4 +67,57 @@ func TestReserveCreateHoldLineNamesItsSlowestStep(t *testing.T) {
 	}
 	require.NotEmpty(t, line, "the reservation's hold is logged")
 	require.Contains(t, line, "; slowest step: git worktree list, ")
+}
+
+// refreshLocked names its own parts inside whatever step called it, so a
+// wait on instance locks reads apart from the decode and from the flock
+// writes; the caller's step resumes after it.
+func TestRefreshLockedNotesItsSubSteps(t *testing.T) {
+	f := newPollRowsFixture(t)
+	f.m.mu.Lock()
+	f.m.mu.noteStep("caller")
+	require.NoError(t, f.m.refreshLocked())
+	h := f.m.mu.holder.Load()
+	require.Equal(t, "caller", h.step, "the caller's step resumes after the refresh")
+	h.endStep(time.Now())
+	steps := h.steps
+	f.m.mu.Unlock()
+	for _, step := range []string{
+		"reading instance files",
+		"load-time runtime writes (row-store flock)",
+		"sandbox credentials (instance locks)",
+		"task-target fence",
+		"session tree (instance locks)",
+		"missing-record restore (row-store flock)",
+		"skipped repos and settlements",
+		"task lifecycles (instance locks)",
+	} {
+		require.Contains(t, steps, step)
+	}
+}
+
+// A slow decode in a create's reservation is named as the decode, not as
+// "refreshing sessions".
+func TestReserveCreateHoldLineNamesASlowRefreshPart(t *testing.T) {
+	f := newPollRowsFixture(t)
+	warn := captureWarnings(t)
+	prev := loadAllRepoInstancesForRefresh
+	loadAllRepoInstancesForRefresh = func() (config.RepoInstancesPollResult, error) {
+		time.Sleep(300 * time.Millisecond)
+		return prev()
+	}
+	t.Cleanup(func() { loadAllRepoInstancesForRefresh = prev })
+	f.m.mu.slowAfter = time.Nanosecond
+	t.Cleanup(func() { f.m.mu.slowAfter = 0 })
+
+	_, err := f.reserve(t, CreateSessionRequest{RepoPath: f.repoA.WorkspacePath(), TitleBase: "nightly-task", Program: "claude"})
+	require.NoError(t, err)
+
+	var line string
+	for _, l := range strings.Split(warn.String(), "\n") {
+		if strings.Contains(l, "reserveCreateWithWorktreeAdmission") {
+			line = l
+		}
+	}
+	require.Contains(t, line, "; slowest step: reading instance files, ")
 }
