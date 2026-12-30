@@ -144,8 +144,9 @@ export interface TerminalCallbacks {
   /** A session tab's terminal offers find (#8954); the bar goes in its pane,
    *  just before the host. Without it the chord stays the program's. */
   offersFind?: boolean;
-  /** The find bar gained or lost the keyboard: voice input re-reads its target. */
-  onFindFocus?(): void;
+  /** The find bar gained or lost the keyboard: its pane becomes the focused one
+   *  (without the terminal taking the keyboard), and voice input re-reads its target. */
+  onFindFocus?(focused: boolean): void;
 }
 
 /** Monotonic milliseconds for the delivery-hold deadlines (#3024).
@@ -373,9 +374,14 @@ export class AttachTerminal {
   findHasFocus(): boolean { return this.findFocused; }
   /** Opens the find bar, or gives an open one the keyboard. Sends nothing to
    *  the program. */
+  /** Keys typed between the chord and the bar's first appearance, while its
+   *  chunk loads: they belong to the box, never to the program. null when no
+   *  load is pending. */
+  private findTyped: string | null = null;
   openFind(): void {
     if (!this.findable || this.disposed) return;
     if (this.findBar) { this.findBar.focus(); return; }
+    if (this.findTyped === null) this.findTyped = "";
     loadFind((m) => {
       this.findBar = m.openFindBar({
         term: this.term,
@@ -385,15 +391,21 @@ export class AttachTerminal {
           this.findFocused = focused;
           if (focused) voiceInput().release(this.voiceTarget);
           else this.scheduleVisibleFit();
-          this.cb.onFindFocus?.();
+          this.cb.onFindFocus?.(focused);
         },
         onClose: (refocus) => {
           this.findBar = null;
           if (refocus && !this.disposed) this.focus();
         },
       });
+      const typed = this.findTyped ?? "";
+      this.findTyped = null;
       this.findBar.focus();
-    }, () => !this.disposed && !this.findBar, () => flashNotice("Could not load find · try again"));
+      if (typed) this.findBar.type(typed);
+    }, () => !this.disposed && !this.findBar && this.findTyped !== null, () => {
+      this.findTyped = null;
+      flashNotice("Could not load find · try again");
+    });
   }
   /** Aborted on dispose: removes the image paste/drop listeners (#8902). */
   private readonly imageListeners = new AbortController();
@@ -1044,6 +1056,17 @@ export class AttachTerminal {
       }
       // Find (#8954): Ctrl+Shift+F, or Cmd+F, opens the bar; plain Ctrl+F is
       // the program's. Never input, and the browser's own find stays shut.
+      // While find's chunk loads, keys typed after the chord are the box's:
+      // held here (never input), and Escape gives up on the bar.
+      if (this.findTyped !== null && ev.type === "keydown" && !ev.ctrlKey && !ev.metaKey && !ev.altKey && !isFindChord(ev)) {
+        if (ev.key === "Escape") this.findTyped = null;
+        else if (ev.key === "Backspace") this.findTyped = this.findTyped.slice(0, -1);
+        else if (ev.key.length === 1) this.findTyped += ev.key;
+        else return true;
+        ev.preventDefault();
+        this.keybar.markKeydownSuppressed(ev);
+        return false;
+      }
       if (this.findable && isFindChord(ev)) {
         if (ev.type === "keydown") {
           ev.preventDefault();

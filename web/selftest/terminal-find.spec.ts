@@ -119,6 +119,17 @@ test("#8954 find by key: newest first, stepping, the oldest match, no match, Esc
     await expect(count(page)).toHaveText("3 of 4");
     await expect(note(page)).toBeHidden();
 
+    // A reopened bar starts at the newest match, even with the oldest one still
+    // selected from the bar before.
+    await box(page).press("Enter");
+    await expect(count(page)).toHaveText("4 of 4");
+    await box(page).press("Escape");
+    await expect(textarea(page)).toBeFocused();
+    await page.keyboard.press("Control+Shift+F");
+    await expect(box(page)).toBeFocused();
+    await page.keyboard.type(WORD);
+    await expect(count(page)).toHaveText("1 of 4");
+
     await box(page).fill("nothing-like-this");
     await expect(count(page)).toHaveText("No matches");
     await expect(note(page)).toHaveText("Searched every line this browser holds");
@@ -176,6 +187,71 @@ test("#8954 find from the ⋯ menu, and a full-screen program says it keeps its 
   }
 });
 
+/** The boxes xterm draws for its selection, rounded. */
+const selectionBoxes = (page: Page) => page.locator(".af-pane-host .xterm-selection").first().evaluate((el) =>
+  [...el.querySelectorAll("div")].map((d) => d.getBoundingClientRect()).filter((r) => r.width > 0)
+    .map((r) => [Math.round(r.left), Math.round(r.top), Math.round(r.width), Math.round(r.height)]));
+
+test("#8954 new output never changes a selection the user made while the bar is open", async ({ browser, request }) => {
+  const { page, done, id } = await setup(browser, request, { width: 1280, height: 800 });
+  try {
+    await typeLines(page, [`${WORD} one`, "select me please", `${WORD} two`]);
+    await page.keyboard.press("Control+Shift+F");
+    await box(page).fill(WORD);
+    await expect(count(page)).toHaveText("1 of 2");
+    // The user drags across another line in the terminal.
+    const line = page.locator(".af-pane-host .xterm-rows > div", { hasText: "select me please" }).first();
+    const r = (await line.boundingBox())!;
+    await page.mouse.move(r.x + 2, r.y + r.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(r.x + 120, r.y + r.height / 2, { steps: 5 });
+    await page.mouse.up();
+    const chosen = await selectionBoxes(page);
+    expect(chosen.length, "the user's selection is drawn").toBeGreaterThan(0);
+    expect(chosen[0][1], "on the line the user chose").toBe(Math.round(r.y));
+    // New output arrives, from the daemon; the bar recounts when it pauses.
+    const prompt = await (await request.post("/v1/SendPrompt", { data: { id, title: "", repo_id: "", prompt: `${WORD} three` } })).json();
+    expect(prompt.error).toBeFalsy();
+    await expect(count(page)).toHaveText("2 of 3");
+    await page.waitForTimeout(500);
+    expect(await selectionBoxes(page), "the user's selection is still theirs").toEqual(chosen);
+    await expect(note(page)).toBeHidden();
+  } finally {
+    await done();
+  }
+});
+
+test("#8954 past 1,000 matches the bar still stops at the newest and the oldest", async ({ browser, request }) => {
+  test.setTimeout(180_000);
+  const { page, sent, done } = await setup(browser, request, { width: 1280, height: 800 });
+  try {
+    const many = "zq7";
+    await textarea(page).focus();
+    await page.keyboard.type(`${many}\n`.repeat(1001));
+    await typeLines(page, ["end-of-many"]);
+    const before = sent();
+    // The view's scroll offset tells where the current match is: at the
+    // bottom for the newest, at the top for the oldest.
+    const scroll = () => page.locator(".af-pane-host .xterm-viewport").first().evaluate((el) => ({ top: el.scrollTop, bottom: el.scrollHeight - el.clientHeight }));
+    // Typed at once, before the chunk has loaded in this fresh page: the keys
+    // are the box's and never reach the program (checked at the end).
+    await page.keyboard.press("Control+Shift+F");
+    await page.keyboard.type(many);
+    await expect(count(page)).toHaveText("1,000+ matches");
+    await expect.poll(async () => { const s = await scroll(); return s.bottom - s.top; }).toBeLessThan(40);
+    // Newer at the newest stays put: the addon would wrap to the oldest.
+    await box(page).press("Shift+Enter");
+    await page.getByRole("button", { name: "Newer match" }).click();
+    await page.waitForTimeout(300);
+    const after = await scroll();
+    expect(after.bottom - after.top, "still at the newest match, not wrapped to the top").toBeLessThan(40);
+    await box(page).press("Escape");
+    expect(sent()).toEqual(before);
+  } finally {
+    await done();
+  }
+});
+
 for (const width of [320, 390]) {
   test(`#8954 phone ${width}px: Find… in the ⋯ menu, one row above the keyboard, 44px targets, nothing sent`, async ({ browser, request }, info) => {
     const { page, sent, done } = await setup(browser, request, { width, height: 700 }, true);
@@ -206,6 +282,23 @@ for (const width of [320, 390]) {
       expect(sent(), "opening and searching sends nothing and does not resize").toEqual(before);
       await page.getByRole("button", { name: "Close find" }).click();
       await expect(bar(page)).toHaveCount(0);
+
+      // With the soft keyboard up (stood in for by the inset it publishes), the
+      // newest match, on the terminal's last rows, is moved clear of it.
+      await typeLines(page, [...Array.from({ length: 80 }, (_, i) => `filler ${i}`), `${WORD} last`]);
+      await page.evaluate(() => document.documentElement.style.setProperty("--af-vv-bottom", "300px"));
+      let quiet = sent();
+      await openByMenu(page, async () => { await page.waitForTimeout(700); quiet = sent(); });
+      await box(page).fill(WORD);
+      await expect(count(page)).toHaveText("1 of 3");
+      await expect.poll(async () => {
+        const sel = await selectionBoxes(page);
+        const top = await bar(page).evaluate((el) => el.getBoundingClientRect().top);
+        return sel.length > 0 && sel.every(([, y, , h]) => y + h <= top + 1);
+      }, { message: "the current match is above the bar and the keyboard" }).toBe(true);
+      await shot(page, info, `phone-${width}-keyboard`);
+      expect(sent().resizes, "moved, not resized").toBe(quiet.resizes);
+      await page.getByRole("button", { name: "Close find" }).click();
     } finally {
       await done();
     }

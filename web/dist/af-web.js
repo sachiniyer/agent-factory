@@ -11394,6 +11394,15 @@ var AttachTerminal = class {
       if (ev.type === "keydown") {
         this.stopCoast();
       }
+      if (this.findTyped !== null && ev.type === "keydown" && !ev.ctrlKey && !ev.metaKey && !ev.altKey && !isFindChord(ev)) {
+        if (ev.key === "Escape") this.findTyped = null;
+        else if (ev.key === "Backspace") this.findTyped = this.findTyped.slice(0, -1);
+        else if (ev.key.length === 1) this.findTyped += ev.key;
+        else return true;
+        ev.preventDefault();
+        this.keybar.markKeydownSuppressed(ev);
+        return false;
+      }
       if (this.findable && isFindChord(ev)) {
         if (ev.type === "keydown") {
           ev.preventDefault();
@@ -11509,12 +11518,17 @@ var AttachTerminal = class {
   }
   /** Opens the find bar, or gives an open one the keyboard. Sends nothing to
    *  the program. */
+  /** Keys typed between the chord and the bar's first appearance, while its
+   *  chunk loads: they belong to the box, never to the program. null when no
+   *  load is pending. */
+  findTyped = null;
   openFind() {
     if (!this.findable || this.disposed) return;
     if (this.findBar) {
       this.findBar.focus();
       return;
     }
+    if (this.findTyped === null) this.findTyped = "";
     loadFind((m) => {
       this.findBar = m.openFindBar({
         term: this.term,
@@ -11524,15 +11538,21 @@ var AttachTerminal = class {
           this.findFocused = focused;
           if (focused) voiceInput().release(this.voiceTarget);
           else this.scheduleVisibleFit();
-          this.cb.onFindFocus?.();
+          this.cb.onFindFocus?.(focused);
         },
         onClose: (refocus) => {
           this.findBar = null;
           if (refocus && !this.disposed) this.focus();
         }
       });
+      const typed = this.findTyped ?? "";
+      this.findTyped = null;
       this.findBar.focus();
-    }, () => !this.disposed && !this.findBar, () => flashNotice("Could not load find \xB7 try again"));
+      if (typed) this.findBar.type(typed);
+    }, () => !this.disposed && !this.findBar && this.findTyped !== null, () => {
+      this.findTyped = null;
+      flashNotice("Could not load find \xB7 try again");
+    });
   }
   /** Aborted on dispose: removes the image paste/drop listeners (#8902). */
   imageListeners = new AbortController();
@@ -15977,6 +15997,15 @@ var SplitView = class {
     const term = this.focusedId ? this.panes.get(this.focusedId)?.term : null;
     return term && !term.findHasFocus?.() ? term.voiceTarget : null;
   }
+  /** A pane's find bar gained or lost the keyboard (#8954). Gaining it makes
+   *  that pane the focused one, as a click into its terminal would, but leaves
+   *  the keyboard in the box: the pane-focus mousedown never sees a click on the
+   *  bar. Then voice input re-reads its target, which is none while a find box
+   *  has the keyboard, so dictation never lands in another pane's terminal. */
+  onFindFocus(leafId, focused) {
+    if (focused && this.panes.has(leafId)) this.focusPane(leafId);
+    voiceInput().shown(this.focusedVoiceTarget());
+  }
   /** Opens the focused pane's find bar (#8954, the ⋯ menu's Find…); a pane
    *  with no terminal says so. */
   findInFocused() {
@@ -16368,7 +16397,7 @@ var SplitView = class {
             onFocusChange: (f) => this.onPaneFocus(leaf.id, f),
             // Find (#8954): the bar goes in the pane, beside xterm's host.
             offersFind: true,
-            onFindFocus: () => voiceInput().shown(this.focusedVoiceTarget()),
+            onFindFocus: (f) => this.onFindFocus(leaf.id, f),
             // Only the AGENT tab (#3025 review): an automated DeliverPrompt reaches
             // the session through its agent server, so a half-typed command in an
             // auxiliary shell has nothing to collide with — and pausing the

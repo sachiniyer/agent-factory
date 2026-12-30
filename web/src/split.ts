@@ -670,6 +670,16 @@ export class SplitView {
     return term && !term.findHasFocus?.() ? term.voiceTarget : null;
   }
 
+  /** A pane's find bar gained or lost the keyboard (#8954). Gaining it makes
+   *  that pane the focused one, as a click into its terminal would, but leaves
+   *  the keyboard in the box: the pane-focus mousedown never sees a click on the
+   *  bar. Then voice input re-reads its target, which is none while a find box
+   *  has the keyboard, so dictation never lands in another pane's terminal. */
+  onFindFocus(leafId: string, focused: boolean): void {
+    if (focused && this.panes.has(leafId)) this.focusPane(leafId);
+    voiceInput().shown(this.focusedVoiceTarget());
+  }
+
   /** Opens the focused pane's find bar (#8954, the ⋯ menu's Find…); a pane
    *  with no terminal says so. */
   findInFocused(): void {
@@ -1250,7 +1260,7 @@ export class SplitView {
             onFocusChange: (f) => this.onPaneFocus(leaf.id, f),
             // Find (#8954): the bar goes in the pane, beside xterm's host.
             offersFind: true,
-            onFindFocus: () => voiceInput().shown(this.focusedVoiceTarget()),
+            onFindFocus: (f) => this.onFindFocus(leaf.id, f),
             // Only the AGENT tab (#3025 review): an automated DeliverPrompt reaches
             // the session through its agent server, so a half-typed command in an
             // auxiliary shell has nothing to collide with — and pausing the

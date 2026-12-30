@@ -58,3 +58,16 @@ export function findNote(s: FindState): string {
   if (atOldest(s)) return "Oldest match in the lines this browser holds";
   return "";
 }
+
+/** A buffer position, as xterm's selection reports it. */
+export interface Cell { x: number; y: number }
+
+/** Whether a step went round the end: the addon wraps, the bar does not. An
+ *  older step that lands later in the buffer, or a newer one that lands
+ *  earlier, went past the oldest or the newest match. Read from the selection,
+ *  so it holds past the addon's counting limit too. */
+export function wrapped(how: "older" | "newer", from: Cell, to: Cell): boolean {
+  const later = to.y > from.y || (to.y === from.y && to.x > from.x);
+  const earlier = to.y < from.y || (to.y === from.y && to.x < from.x);
+  return how === "older" ? later : earlier;
+}

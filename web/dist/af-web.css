@@ -4837,6 +4837,9 @@ textarea[class] {
     margin-top: 0;
     border-width: calc(var(--af-space-1) / 4) 0 0;
     border-radius: 0;
+    padding-left: max(var(--af-space-1), env(safe-area-inset-left));
+    padding-right: max(var(--af-space-1), env(safe-area-inset-right));
+    padding-bottom: max(var(--af-space-1), calc(env(safe-area-inset-bottom) - var(--af-vv-bottom)));
   }
   .af-find-input {
     width: auto;

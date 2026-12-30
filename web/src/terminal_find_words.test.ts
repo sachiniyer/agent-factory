@@ -1,7 +1,7 @@
 // Find in a terminal (#8954): the chord, the newest-first count and the words.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { atOldest, findCount, findNote, isFindChord, newestFirst, type FindState } from "./terminal_find_words.js";
+import { atOldest, findCount, findNote, isFindChord, newestFirst, wrapped, type FindState } from "./terminal_find_words.js";
 
 const key = (k: string, mods: Partial<{ ctrlKey: boolean; shiftKey: boolean; altKey: boolean; metaKey: boolean }> = {}) =>
   ({ key: k, ctrlKey: false, shiftKey: false, altKey: false, metaKey: false, ...mods });
@@ -68,4 +68,20 @@ test("the words follow the copy conventions", () => {
       assert.ok(!/\b[A-Z]{2,}\b/.test(text), text);
     }
   }
+});
+
+test("a step that goes round the end is seen from the selection alone", () => {
+  // Newer from the newest match: the addon wraps to the oldest, earlier in the buffer.
+  assert.equal(wrapped("newer", { x: 0, y: 1200 }, { x: 0, y: 3 }), true);
+  assert.equal(wrapped("newer", { x: 0, y: 3 }, { x: 0, y: 40 }), false);
+  // Older from the oldest: the addon wraps to the newest, later in the buffer.
+  assert.equal(wrapped("older", { x: 0, y: 3 }, { x: 0, y: 1200 }), true);
+  assert.equal(wrapped("older", { x: 0, y: 40 }, { x: 0, y: 3 }), false);
+  // Two matches on one line are ordered by column.
+  assert.equal(wrapped("older", { x: 10, y: 5 }, { x: 2, y: 5 }), false);
+  assert.equal(wrapped("older", { x: 2, y: 5 }, { x: 10, y: 5 }), true);
+  assert.equal(wrapped("newer", { x: 10, y: 5 }, { x: 2, y: 5 }), true);
+  // A single match stays where it is: no wrap either way.
+  assert.equal(wrapped("older", { x: 4, y: 9 }, { x: 4, y: 9 }), false);
+  assert.equal(wrapped("newer", { x: 4, y: 9 }, { x: 4, y: 9 }), false);
 });

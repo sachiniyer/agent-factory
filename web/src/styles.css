@@ -5546,6 +5546,12 @@ button[class], input[class], select[class], textarea[class] { font-size: var(--a
     margin-top: 0;
     border-width: calc(var(--af-space-1) / 4) 0 0;
     border-radius: 0;
+    /* Clear of the notch and rounded corners on its side (landscape), and of the
+       home indicator once the keyboard is down: over the keyboard the bottom
+       inset is already behind it, so it only pads what the keyboard leaves. */
+    padding-left: max(var(--af-space-1), env(safe-area-inset-left));
+    padding-right: max(var(--af-space-1), env(safe-area-inset-right));
+    padding-bottom: max(var(--af-space-1), calc(env(safe-area-inset-bottom) - var(--af-vv-bottom)));
   }
   .af-find-input { width: auto; }
 }
