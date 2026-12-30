@@ -945,7 +945,11 @@ page saying so instead of the shared address. With no pool, and for a tab that g
 loopback-only ports cannot serve), Open goes to the shared `/v1/webtab/` address at the
 target's path and query as before, and a same-machine viewer whose pane uses the `*.localhost` preview origin opens that.
 Like the pane's own request, it needs the operator token where the install requires one, and
-only the web UI can start it: another website's link is refused before any port is given.
+another website's link is refused before any port is given. On a plain-HTTP address the browser
+does not say where a request started, and a previewed page can imitate the web UI's link there,
+so a request that neither carries the operator token nor has the browser's word for it is never
+given a key: on an install that needs no token it goes to the tab's plain address, where the
+keyless entry above asks for one click, and otherwise to the shared address.
 
 Setting, changing or widening the pool needs no daemon restart, even the first time on a
 running daemon: reload a tab, or open a new one, and it is given its port. The save names any

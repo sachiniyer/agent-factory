@@ -156,7 +156,8 @@ func TestTabOpen_AFullPoolSaysWhy(t *testing.T) {
 // Another site cannot make the daemon allocate a port or enter a tab through
 // Open. With fetch metadata the guard before routing refuses it (see
 // TestTabOpen_ThroughTheControlListener); without, the Referer must be the web
-// UI's, which a mirrored page under /v1/ is not.
+// UI's, which another site's and a mirrored page's (as sent) are not. A forged
+// root Referer is TestTabOpen_AForgedRootRefererGetsNoBootstrap.
 func TestTabOpen_RefusesAnotherSite(t *testing.T) {
 	f := newWebTabPortFixture(t, "9100-9103")
 	fresh := f.newTab(t, "fresh", f.upA.srv.URL)
@@ -179,9 +180,8 @@ func TestTabOpen_RefusesAnotherSite(t *testing.T) {
 	// The differential: the web UI's own link, with and without fetch metadata,
 	// and a URL the user typed.
 	for name, hdr := range map[string]map[string]string{
-		"same-origin":                 fromWebUI,
-		"typed":                       {"Sec-Fetch-Site": "none", "Sec-Fetch-Mode": "navigate"},
-		"no metadata, web UI Referer": {"Referer": "http://" + tabOpenUIHost + "/#/session/x"},
+		"same-origin": fromWebUI,
+		"typed":       {"Sec-Fetch-Site": "none", "Sec-Fetch-Mode": "navigate"},
 	} {
 		f.requirePortBootstrap(t, f.open(fresh, hdr), mustPort(t, f, fresh), "/")
 		assert.True(t, f.allocated(fresh), name)
@@ -303,4 +303,87 @@ func TestTabOpen_AnIPv6LiteralViewerStaysOnTheMirror(t *testing.T) {
 	require.Equal(t, http.StatusSeeOther, rec.Code, rec.Body.String())
 	assert.Equal(t, webtabPathPrefix+url.PathEscape(f.sid)+"/"+url.PathEscape(fresh)+"/?doc=1", rec.Header().Get("Location"))
 	assert.False(t, f.allocated(fresh), "no port is given to a viewer that could not reach it")
+}
+
+// pendingBoots counts tab's unspent bootstraps.
+func (f *webTabPortFixture) pendingBoots(tab string) int {
+	owner := webTabPortOwner(f.sid, tab)
+	f.m.editorPorts.mu.Lock()
+	defer f.m.editorPorts.mu.Unlock()
+	n := 0
+	for _, b := range f.m.editorPorts.boots {
+		if b.sessionID == owner {
+			n++
+		}
+	}
+	return n
+}
+
+// A mirrored page on a plain-HTTP address sends no fetch metadata and can cut
+// its Referer down to the web UI's root (Codex review on #8942). Such a request
+// proves nothing, so it never earns a bootstrap: on a token install it goes to
+// the mirror, as Open did before, unless it carries the daemon's real token; on
+// an install that needs no token it goes to the tab's plain address, where the
+// keyless entry gives it a click-through, not the tab.
+func TestTabOpen_AForgedRootRefererGetsNoBootstrap(t *testing.T) {
+	f := newWebTabPortFixture(t, "9100-9103")
+	token, err := EnsureToken(mustTokenPath(t))
+	require.NoError(t, err)
+	fresh := f.newTab(t, "forged", f.upA.srv.URL+"/app/")
+	forged := map[string]string{"Referer": "http://" + tabOpenUIHost + "/"}
+	openWith := func(query string) *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		f.cs.tabOpenHandler(rec, f.openReq(fresh, query, forged))
+		return rec
+	}
+	mirror := webtabPathPrefix + url.PathEscape(f.sid) + "/" + url.PathEscape(fresh) + "/app/"
+
+	// A token install: the mirror, with no port and no bootstrap; a value that
+	// is not the daemon's token proves nothing either.
+	for name, query := range map[string]string{"no token": "", "a wrong token": "&access_token=not-the-token"} {
+		rec := openWith(query)
+		require.Equal(t, http.StatusSeeOther, rec.Code, name)
+		assert.Equal(t, mirror, rec.Header().Get("Location"), name)
+		assert.False(t, f.allocated(fresh), name)
+		assert.Zero(t, f.pendingBoots(fresh), name)
+	}
+	// The daemon's real token is proof: the web UI's link carries it.
+	f.requirePortBootstrap(t, openWith("&access_token="+url.QueryEscape(token)), mustPort(t, f, fresh), "/app/")
+
+	// An install that needs no token: the plain address, never a bootstrap.
+	f.setRequireToken(false)
+	before := f.pendingBoots(fresh)
+	for range 6 {
+		rec := openWith("")
+		require.Equal(t, http.StatusSeeOther, rec.Code, rec.Body.String())
+		assert.Equal(t, "http://127.0.0.1:"+strconv.Itoa(mustPort(t, f, fresh))+"/app/", rec.Header().Get("Location"))
+	}
+	assert.Equal(t, before, f.pendingBoots(fresh), "a forged request mints nothing, so it cannot churn the pending bootstraps")
+	// Followed as an image or a navigation would, still without fetch metadata and
+	// with the forged Referer: the keyless entry asks for a click, sets no key.
+	entry := httptest.NewRequest(http.MethodGet, "/app/", nil)
+	entry.Header.Set("Referer", "http://"+tabOpenUIHost+"/")
+	rec := f.do(mustPort(t, f, fresh), entry)
+	assert.Contains(t, rec.Body.String(), "Open the web tab")
+	assert.Nil(t, editorPortCookie(rec, editorPortCookieName(mustPort(t, f, fresh))))
+}
+
+// The mirror address is sent exactly as built: http.Redirect would clean a //
+// in the path and dot segments in a hash route (independent review of #8942).
+func TestTabOpen_TheMirrorLocationIsNotCleaned(t *testing.T) {
+	f := newWebTabPortFixture(t, "9100-9103")
+	slashes := f.newTab(t, "slashes", f.upA.srv.URL+"/a//b/")
+	hash := f.newTab(t, "hash", f.upA.srv.URL+"/docs/#/users/../admin")
+	c := *f.m.Config()
+	c.TabOriginPorts = ""
+	f.m.storeLivePosture(&c)
+	prefix := webtabPathPrefix + url.PathEscape(f.sid) + "/"
+	for tab, want := range map[string]string{
+		slashes: prefix + url.PathEscape(slashes) + "/a//b/",
+		hash:    prefix + url.PathEscape(hash) + "/docs/#/users/../admin",
+	} {
+		rec := f.open(tab, fromWebUI)
+		require.Equal(t, http.StatusSeeOther, rec.Code, rec.Body.String())
+		assert.Equal(t, want, rec.Header().Get("Location"))
+	}
 }

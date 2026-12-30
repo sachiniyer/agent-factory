@@ -33,10 +33,14 @@ import (
 // handed its cookie directly rather than through another URL.
 //
 // A GET that allocates is a side effect another website must not be able to
-// cause, so beyond the cross-site guard that runs before routing (which refuses
-// every Sec-Fetch-Site but same-origin and none), a request without fetch
-// metadata must carry a Referer from the web UI itself: an origin this daemon
-// answers to, at a path outside /v1/, which is where a mirrored page lives.
+// cause. The cross-site guard before routing refuses every Sec-Fetch-Site but
+// same-origin and none. A request without fetch metadata must carry a Referer
+// from the web UI itself (an origin this daemon answers to, at a path outside
+// /v1/), which turns away another website's link. A mirrored page can forge that
+// Referer on a plain-HTTP address, though, so a Referer alone never earns a
+// bootstrap (tabOpenProven): on an install that needs no token such a request
+// may still pin the tab's port, which is idempotent and limited to a live tab
+// that would get one anyway, and is sent to the plain address, not into the tab.
 const tabOpenPath = "/v1/tab-open"
 
 func (cs *controlServer) tabOpenHandler(w http.ResponseWriter, r *http.Request) {
@@ -70,7 +74,34 @@ func (cs *controlServer) tabOpenHandler(w http.ResponseWriter, r *http.Request) 
 		openOnMirror(w, r, m, sid, tabID)
 		return
 	}
-	resp, _, err := cs.mintWebTabPort(r, sid, tabID)
+	target := ""
+	if inst := m.trackedStreamSession(sid); inst != nil {
+		_, target, _ = inst.TabTargetByID(tabID)
+	}
+	next := webTabTargetNext(target)
+	// A bootstrap is minted only for a request that proves it is the web UI's:
+	// the browser attests it, or it carries the daemon's token. Without either,
+	// only a Referer vouched for it, and a mirrored page can forge one on a
+	// plain-HTTP address (Codex review on #8942). Such a request gets no
+	// bootstrap: on an install that needs no token it goes to the tab's plain
+	// address, where the keyless entry (#8915) judges it under its own rules,
+	// and otherwise to the mirror, as Open did before.
+	mint := tabOpenProven(r)
+	if !mint && !m.webTabNeedsNoToken() {
+		openOnMirror(w, r, m, sid, tabID)
+		return
+	}
+	var loc string
+	var err error
+	if mint {
+		var resp editorOriginResponse
+		resp, _, err = cs.mintWebTabPort(r, sid, tabID)
+		loc = resp.BootstrapURL + "&next=" + url.QueryEscape(next)
+	} else {
+		var port int
+		port, err = m.tabPortFor(cs, webTabPortOwner(sid, tabID))
+		loc = poolPortOrigin(r, port) + next
+	}
 	switch {
 	case errors.Is(err, errEditorPortsOff):
 		openOnMirror(w, r, m, sid, tabID)
@@ -84,11 +115,36 @@ func (cs *controlServer) tabOpenHandler(w http.ResponseWriter, r *http.Request) 
 			"This tab could not get its own address: "+err.Error())
 		return
 	}
-	target := ""
-	if inst := m.trackedStreamSession(sid); inst != nil {
-		_, target, _ = inst.TabTargetByID(tabID)
+	seeOther(w, loc)
+}
+
+// tabOpenProven reports whether r proves it is the web UI's own Open: the
+// browser attests it is same-origin or user-started, or it carries the daemon's
+// token. The token is compared here, not taken from the gate: on an install that
+// needs none, the gate admits any value, so presence alone proves nothing.
+func tabOpenProven(r *http.Request) bool {
+	switch r.Header.Get("Sec-Fetch-Site") {
+	case "same-origin", "none":
+		return true
 	}
-	http.Redirect(w, r, resp.BootstrapURL+"&next="+url.QueryEscape(webTabTargetNext(target)), http.StatusSeeOther)
+	tok := webTabAwareToken(r)
+	if tok == "" {
+		return false
+	}
+	path, err := TokenPath()
+	if err != nil {
+		return false
+	}
+	want, err := LoadToken(path)
+	return err == nil && ConstantTimeEqual(tok, want)
+}
+
+// seeOther answers 303 to loc exactly as given. http.Redirect would clean a
+// relative loc's path, fragment included (a//b, #/users/../admin), and open
+// somewhere other than the target (independent review of #8942).
+func seeOther(w http.ResponseWriter, loc string) {
+	w.Header().Set("Location", loc)
+	w.WriteHeader(http.StatusSeeOther)
 }
 
 // tabOpenFromWebUI reports whether r may have come from the web UI's own Open
@@ -138,7 +194,7 @@ func openOnMirror(w http.ResponseWriter, r *http.Request, m *Manager, sid, tabID
 	if tok := webTabAwareToken(r); tok != "" {
 		setBootstrapTokenCookie(w, r, webtabTokenCookie, tok, webtabPathPrefix)
 	}
-	http.Redirect(w, r, mirrorOpenURL(m, sid, tabID), http.StatusSeeOther)
+	seeOther(w, mirrorOpenURL(m, sid, tabID))
 }
 
 // mirrorOpenURL is the tab's mirror address at its target's path, query and
