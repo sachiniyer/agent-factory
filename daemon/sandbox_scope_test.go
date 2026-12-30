@@ -70,6 +70,8 @@ func TestSandboxScopeTableIsPinned(t *testing.T) {
 		// Handoff admin, streaming previews, daemon lifecycle and poll leases.
 		"/v1/HandoffStatus", "/v1/HandoffReset", "/v1/Preview", "/v1/WorkspaceFacts",
 		"/v1/PauseStatusPoll", "/v1/ResumeStatusPoll", "/v1/health",
+		// A web tab's own port: the pane's mint and Open's redirect (#8816, #8941).
+		"/v1/tab-origin", "/v1/tab-open",
 	} {
 		assert.Falsef(t, sandboxAllowedPath(path), "%s must never be reachable with a sandbox credential", path)
 	}

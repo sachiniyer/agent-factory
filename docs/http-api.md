@@ -337,7 +337,7 @@ not list. They fall into three groups:
   account-login stream `GET /v1/account-login/stream` (bare-session PTY WebSockets
   that serve no Instance); `GET /v1/auth-info`, the tokenless probe that reports
   whether this peer must present a token (see
-  [remote daemon access](remote-http-auth.md)); `GET /v1/preview-auth`; `POST /v1/editor-origin`, which mints a session's editor-origin bootstrap URL for a remote viewer (see [Web UI](web.md#per-tab-origins-for-remote-viewers)); `POST /v1/tab-origin?session=<id>&tab=<tab id>`, the same for one local web tab, which answers `409` with error code `port_pool_full` when every pool port belongs to a live tab; and the
+  [remote daemon access](remote-http-auth.md)); `GET /v1/preview-auth`; `POST /v1/editor-origin`, which mints a session's editor-origin bootstrap URL for a remote viewer (see [Web UI](web.md#per-tab-origins-for-remote-viewers)); `POST /v1/tab-origin?session=<id>&tab=<tab id>`, the same for one local web tab, which answers `409` with error code `port_pool_full` when every pool port belongs to a live tab; `GET /v1/tab-open?session=<id>&tab=<tab id>`, a web tab's Open link, which redirects (`303`) to the tab's port through a single-use bootstrap, to the shared `/v1/webtab/` address when there is no pool or the tab gets no port, or answers a short page when the pool is full (`409`) or the request did not come from the web UI (`403`: without fetch metadata it needs a `Referer` from the web UI's own address); and the
   web-tab reverse proxy under `/v1/webtab/`.
 - **The profiling endpoint**, `GET /v1/debug/pprof/{profile}`, when it is switched
   on. It is **off by default**, is served on **this socket only** and never on

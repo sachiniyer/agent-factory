@@ -935,6 +935,17 @@ expose the main UI, for example:
 for p in $(seq 9100 9119); do tailscale serve --bg --https=$p 127.0.0.1:$p; done
 ```
 
+A web tab's **Open** link leads to its port from the moment the pane appears: it points at
+`GET /v1/tab-open?session=<id>&tab=<tab id>` on the web UI's own address, and the daemon
+redirects to the tab's port at its target's path, through the same single-use bootstrap as the
+pane, so it works whether or not the pane has loaded yet or could reach the port itself. When
+the pool is set but no port can be given (every port belongs to a live tab), Open shows a short
+page saying so instead of the shared address. With no pool, and for a tab that gets no port
+(an external target, an off-box session), Open goes to the shared `/v1/webtab/` address as
+before, and a same-machine viewer whose pane uses the `*.localhost` preview origin opens that.
+Like the pane's own request, it needs the operator token where the install requires one, and
+only the web UI can start it: another website's link is refused before any port is given.
+
 Setting, changing or widening the pool needs no daemon restart, even the first time on a
 running daemon: reload a tab, or open a new one, and it is given its port. The save names any
 port of the new pool that another process already holds. Ports bound for an earlier pool stay

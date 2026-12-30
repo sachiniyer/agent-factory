@@ -1,0 +1,270 @@
+package daemon
+
+import (
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strconv"
+	"strings"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+// GET /v1/tab-open (#8941): a web tab's Open link, which the daemon resolves to
+// the tab's own port.
+
+// tabOpenUIHost is the address the web UI is reached at in the handler-level
+// tests below.
+const tabOpenUIHost = "127.0.0.1:8443"
+
+// openReq is the web UI's Open request for tab, with hdr added.
+func (f *webTabPortFixture) openReq(tab, query string, hdr map[string]string) *http.Request {
+	req := httptest.NewRequest(http.MethodGet, tabOpenPath+"?session="+url.QueryEscape(f.sid)+"&tab="+url.QueryEscape(tab)+query, nil)
+	req.Host = tabOpenUIHost
+	for k, v := range hdr {
+		req.Header.Set(k, v)
+	}
+	return req
+}
+
+// open runs the handler on the web UI's Open request for tab.
+func (f *webTabPortFixture) open(tab string, hdr map[string]string) *httptest.ResponseRecorder {
+	rec := httptest.NewRecorder()
+	f.cs.tabOpenHandler(rec, f.openReq(tab, "", hdr))
+	return rec
+}
+
+// fromWebUI is what a browser with fetch metadata sends on the web UI's own link.
+var fromWebUI = map[string]string{"Sec-Fetch-Site": "same-origin", "Sec-Fetch-Mode": "navigate", "Sec-Fetch-Dest": "document"}
+
+// newTab adds a loopback web tab named name and returns its id.
+func (f *webTabPortFixture) newTab(t *testing.T, name, target string) string {
+	t.Helper()
+	_, err := f.m.CreateTab(CreateTabRequest{Title: "webports", RepoID: f.repoID, Kind: "web", URL: target, Name: name})
+	require.NoError(t, err)
+	for _, tab := range f.m.trackedStreamSession(f.sid).GetTabs() {
+		if tab.Name == name {
+			return tab.ID
+		}
+	}
+	t.Fatalf("tab %q was not created", name)
+	return ""
+}
+
+// allocated reports whether tab holds a pool port.
+func (f *webTabPortFixture) allocated(tab string) bool {
+	_, ok := f.m.editorPorts.snapshotAlloc()[webTabPortOwner(f.sid, tab)]
+	return ok
+}
+
+// requirePortBootstrap checks rec redirects to tab's own port's bootstrap,
+// entering at next, follows it on the port, and returns the key cookie it set.
+func (f *webTabPortFixture) requirePortBootstrap(t *testing.T, rec *httptest.ResponseRecorder, port int, next string) *http.Cookie {
+	t.Helper()
+	require.Equal(t, http.StatusSeeOther, rec.Code, rec.Body.String())
+	assert.Equal(t, "no-store", rec.Header().Get("Cache-Control"))
+	assert.Equal(t, "no-referrer", rec.Header().Get("Referrer-Policy"), "the Open URL may carry the token; it must not reach the port as a Referer")
+	loc, err := url.Parse(rec.Header().Get("Location"))
+	require.NoError(t, err)
+	assert.Equal(t, "http", loc.Scheme)
+	assert.Equal(t, "127.0.0.1:"+strconv.Itoa(port), loc.Host, "the same port the pane's POST /v1/tab-origin gets")
+	assert.Equal(t, editorPortBootstrapPath, loc.Path)
+	assert.NotEmpty(t, loc.Query().Get("t"))
+	assert.Equal(t, next, loc.Query().Get("next"))
+	assert.NotContains(t, loc.RawQuery, "access_token")
+	entered := f.get(port, loc.RequestURI())
+	key := editorPortCookie(entered, editorPortCookieName(port))
+	require.NotNil(t, key, "the bootstrap Open leads to sets the tab's key: %d %s", entered.Code, entered.Body.String())
+	return key
+}
+
+func TestTabOpen_RedirectsToTheTabsOwnPort(t *testing.T) {
+	f := newWebTabPortFixture(t, "9100-9103")
+	key := f.requirePortBootstrap(t, f.open(f.tabA, fromWebUI), f.portA, "/")
+	// The key opens the tab's page on its port.
+	_, epoch, _ := f.bootstrap(t, f.tabA, f.portA)
+	assert.Equal(t, http.StatusOK, f.get(f.portA, "/", key, epoch).Code)
+
+	// A tab whose target has a path, a query and a fragment enters there.
+	deep := f.newTab(t, "deep", f.upA.srv.URL+"/app/view.html?x=1#f")
+	rec := f.open(deep, fromWebUI)
+	require.Equal(t, http.StatusSeeOther, rec.Code, rec.Body.String())
+	loc, err := url.Parse(rec.Header().Get("Location"))
+	require.NoError(t, err)
+	assert.Equal(t, "/app/view.html?x=1#f", loc.Query().Get("next"))
+	assert.True(t, f.allocated(deep), "Open gets the tab its port, as the pane would")
+}
+
+// No pool: Open goes to the mirror, as it did before. A token presented on the
+// link becomes the mirror's cookie rather than travelling in another URL.
+func TestTabOpen_WithNoPoolOpensTheMirror(t *testing.T) {
+	f := newWebTabPortFixture(t, "9100-9103")
+	c := *f.m.Config()
+	c.TabOriginPorts = ""
+	f.m.storeLivePosture(&c)
+
+	mirror := webtabPathPrefix + url.PathEscape(f.sid) + "/" + url.PathEscape(f.tabA) + "/"
+	rec := f.open(f.tabA, fromWebUI)
+	require.Equal(t, http.StatusSeeOther, rec.Code, rec.Body.String())
+	assert.Equal(t, mirror, rec.Header().Get("Location"))
+	assert.Empty(t, rec.Result().Cookies(), "no token was presented, so none is stored")
+
+	rec = httptest.NewRecorder()
+	f.cs.tabOpenHandler(rec, f.openReq(f.tabA, "&access_token=secret-token-value", fromWebUI))
+	require.Equal(t, http.StatusSeeOther, rec.Code, rec.Body.String())
+	assert.Equal(t, mirror, rec.Header().Get("Location"))
+	assert.NotContains(t, rec.Header().Get("Location"), "secret-token-value")
+	var cookie *http.Cookie
+	for _, ck := range rec.Result().Cookies() {
+		if ck.Name == webtabTokenCookie {
+			cookie = ck
+		}
+	}
+	require.NotNil(t, cookie, "the mirror gets the presented token as its cookie")
+	assert.Equal(t, "secret-token-value", cookie.Value)
+	assert.Equal(t, webtabPathPrefix, cookie.Path)
+	assert.True(t, cookie.HttpOnly)
+	assert.Equal(t, http.SameSiteStrictMode, cookie.SameSite)
+}
+
+// A tab that gets no port (here an external target; off-box and archived
+// sessions take the same branch) opens as before, and is given no port.
+func TestTabOpen_ATabThatGetsNoPortOpensTheMirror(t *testing.T) {
+	f := newWebTabPortFixture(t, "9100-9103")
+	ext := f.newTab(t, "ext", "https://example.com/")
+	rec := f.open(ext, fromWebUI)
+	require.Equal(t, http.StatusSeeOther, rec.Code, rec.Body.String())
+	assert.Equal(t, webtabPathPrefix+url.PathEscape(f.sid)+"/"+url.PathEscape(ext)+"/", rec.Header().Get("Location"))
+	assert.False(t, f.allocated(ext))
+}
+
+// The pool is set and the tab qualifies, but every port belongs to a live tab:
+// a page that says why, never the mirror.
+func TestTabOpen_AFullPoolSaysWhy(t *testing.T) {
+	f := newWebTabPortFixture(t, "9100-9101")
+	third := f.newTab(t, "pc", f.upA.srv.URL)
+	rec := f.open(third, fromWebUI)
+	assert.Equal(t, http.StatusConflict, rec.Code)
+	assert.Empty(t, rec.Header().Get("Location"), "not a redirect to the mirror")
+	assert.Contains(t, rec.Header().Get("Content-Type"), "text/html")
+	assert.Contains(t, rec.Body.String(), "network.tab_origin_ports")
+	assert.Contains(t, rec.Body.String(), "Widen the pool")
+}
+
+// Another site cannot make the daemon allocate a port or enter a tab through
+// Open. With fetch metadata the guard before routing refuses it (see
+// TestTabOpen_ThroughTheControlListener); without, the Referer must be the web
+// UI's, which a mirrored page under /v1/ is not.
+func TestTabOpen_RefusesAnotherSite(t *testing.T) {
+	f := newWebTabPortFixture(t, "9100-9103")
+	fresh := f.newTab(t, "fresh", f.upA.srv.URL)
+	for name, hdr := range map[string]map[string]string{
+		"no metadata, no Referer":       {},
+		"no metadata, another site":     {"Referer": "https://evil.example/page"},
+		"no metadata, another port":     {"Referer": "http://127.0.0.1:3000/"},
+		"no metadata, a mirrored page":  {"Referer": "http://" + tabOpenUIHost + "/v1/webtab/s/t/app.html"},
+		"no metadata, a cleaned mirror": {"Referer": "http://" + tabOpenUIHost + "//x/../v1/webtab/s/t/"},
+		"cross-site":                    {"Sec-Fetch-Site": "cross-site", "Sec-Fetch-Mode": "navigate"},
+		"same-site":                     {"Sec-Fetch-Site": "same-site", "Sec-Fetch-Mode": "navigate"},
+	} {
+		rec := f.open(fresh, hdr)
+		assert.Equal(t, http.StatusForbidden, rec.Code, name)
+		assert.Empty(t, rec.Header().Get("Location"), name)
+		assert.Empty(t, rec.Result().Cookies(), name)
+		assert.Contains(t, rec.Body.String(), "af web UI", name)
+		assert.False(t, f.allocated(fresh), "%s: refused before any port was given", name)
+	}
+	// The differential: the web UI's own link, with and without fetch metadata,
+	// and a URL the user typed.
+	for name, hdr := range map[string]map[string]string{
+		"same-origin":                 fromWebUI,
+		"typed":                       {"Sec-Fetch-Site": "none", "Sec-Fetch-Mode": "navigate"},
+		"no metadata, web UI Referer": {"Referer": "http://" + tabOpenUIHost + "/#/session/x"},
+	} {
+		f.requirePortBootstrap(t, f.open(fresh, hdr), mustPort(t, f, fresh), "/")
+		assert.True(t, f.allocated(fresh), name)
+	}
+}
+
+// openClient follows no redirect, so each answer is read as sent.
+var openClient = &http.Client{
+	Transport:     &http.Transport{Proxy: nil},
+	CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+}
+
+// serveControl binds the fixture's daemon a real control listener on loopback,
+// with the token required of every peer, loopback included, or of none, and
+// returns its address and the token.
+func (f *webTabPortFixture) serveControl(t *testing.T, requireToken bool) (string, string) {
+	t.Helper()
+	token, err := EnsureToken(mustTokenPath(t))
+	require.NoError(t, err)
+	c := *f.m.Config()
+	c.ListenAddr = "127.0.0.1:0"
+	c.RequireToken = requireToken
+	c.RequireLoopbackToken = requireToken
+	f.m.storeLivePosture(&c)
+	wl := newWebListeners(f.m, newHTTPMux(f.cs), newPreviewMux(f.cs))
+	f.m.webListeners = wl
+	failed, err := wl.reconcile(&c)
+	require.NoError(t, err)
+	require.Empty(t, failed)
+	t.Cleanup(func() { _ = wl.close() })
+	addr := f.m.lifecycle.snapshot().listeners.TCPBoundAddr
+	require.NotEmpty(t, addr)
+	return loopbackDialAddr(addr), token
+}
+
+// openOver sends GET /v1/tab-open for tab to the listener at addr.
+func (f *webTabPortFixture) openOver(t *testing.T, addr, tab, query string, hdr map[string]string) *http.Response {
+	t.Helper()
+	req, err := http.NewRequest(http.MethodGet, "http://"+addr+tabOpenPath+"?session="+url.QueryEscape(f.sid)+"&tab="+url.QueryEscape(tab)+query, nil)
+	require.NoError(t, err)
+	for k, v := range hdr {
+		req.Header.Set(k, v)
+	}
+	resp, err := openClient.Do(req)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = resp.Body.Close() })
+	return resp
+}
+
+// Through the real control listener: the token is required where the install
+// requires it and not where it does not, and the cross-site guard refuses
+// another site before the route runs.
+func TestTabOpen_ThroughTheControlListener(t *testing.T) {
+	for _, requireToken := range []bool{true, false} {
+		t.Run("require_token="+strconv.FormatBool(requireToken), func(t *testing.T) {
+			f := newWebTabPortFixture(t, "9100-9103")
+			addr, token := f.serveControl(t, requireToken)
+			fresh := f.newTab(t, "fresh", f.upA.srv.URL)
+			withToken := "&access_token=" + url.QueryEscape(token)
+
+			for name, hdr := range map[string]map[string]string{
+				"cross-site": {"Sec-Fetch-Site": "cross-site", "Sec-Fetch-Mode": "navigate"},
+				"same-site":  {"Sec-Fetch-Site": "same-site", "Sec-Fetch-Mode": "navigate"},
+			} {
+				resp := f.openOver(t, addr, fresh, withToken, hdr)
+				assert.Equal(t, http.StatusForbidden, resp.StatusCode, name)
+				assert.Empty(t, resp.Header.Get("Location"), name)
+				assert.False(t, f.allocated(fresh), "%s: the guard refuses before any port is given", name)
+			}
+
+			resp := f.openOver(t, addr, fresh, "", fromWebUI)
+			if requireToken {
+				assert.Equal(t, http.StatusUnauthorized, resp.StatusCode, "no token where one is required")
+				assert.False(t, f.allocated(fresh))
+				resp = f.openOver(t, addr, fresh, withToken, fromWebUI)
+			}
+			require.Equal(t, http.StatusSeeOther, resp.StatusCode)
+			loc, err := url.Parse(resp.Header.Get("Location"))
+			require.NoError(t, err)
+			assert.Equal(t, editorPortBootstrapPath, loc.Path)
+			assert.Equal(t, strconv.Itoa(mustPort(t, f, fresh)), loc.Port())
+			assert.False(t, strings.Contains(resp.Header.Get("Location"), token), "the token never travels on")
+			assert.Equal(t, "no-referrer", resp.Header.Get("Referrer-Policy"))
+		})
+	}
+}
