@@ -197,7 +197,7 @@ func TestTabOriginPool_DefaultOnlyForALoopbackWebUI(t *testing.T) {
 	for _, host := range []string{"127.0.0.1:8443", "localhost:8443"} {
 		rec := mint(host, "")
 		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
-		assert.Contains(t, rec.Body.String(), `"default_pool":true`)
+		assert.Regexp(t, `"default_pool":\s*true`, rec.Body.String())
 	}
 
 	// At loopback, Open without the probe's word goes to the mirror (a click

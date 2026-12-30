@@ -175,9 +175,12 @@ test("#8944: a default-pool port this browser cannot reach keeps the tab and Ope
     const frame = await openTab(page, name);
     await expectMirror(() => frame.url());
     await expect(frame.locator("#label")).toHaveText("a");
-    // Nobody exposed the default pool, so there is nothing to tell the user.
+    // Nobody exposed the default pool, so there is no "unreachable" notice. The
+    // mirror's own hint for this page (its fetch() is refused there) may show,
+    // as it does with the pool off: the tab is no worse off than before.
     await page.waitForTimeout(3000);
-    await expect(page.locator(".af-webpane-notice")).toHaveCount(0);
+    await expect(page.locator(".af-webpane-notice[data-kind='unreachable']")).toHaveCount(0);
+    await expect(page.locator(".af-webpane-notice:not([data-kind='blocked'])")).toHaveCount(0);
     const [popup] = await Promise.all([page.waitForEvent("popup"), page.locator(".af-webpane-open").click()]);
     try {
       await expectMirror(() => popup.url());
