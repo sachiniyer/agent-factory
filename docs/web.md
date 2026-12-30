@@ -869,8 +869,9 @@ for p in $(seq 9100 9119); do tailscale serve --bg --https=$p 127.0.0.1:$p; done
 af config set network.tab_origin_ports off
 ```
 
-Every web tab then uses the shared address, and so does a VS Code tab on this
-machine that the preview listener does not serve. A config file that sets the key
+Every web tab then uses the shared address (the preview listener no longer
+serves web tabs), and so does a VS Code tab on this machine that the preview
+listener does not serve. A config file that sets the key
 to `""` also means off. `af config unset network.tab_origin_ports` brings back
 the default pool.
 
@@ -922,22 +923,37 @@ step (see [Troubleshooting web tabs](#troubleshooting-web-tabs)).
 #### The preview listener
 
 [`network.preview_listen_addr`](configuration.md#global-config) is an older way
-to give tabs an origin of their own, and it is planned to go. Set to a loopback
-address such as `127.0.0.1:8444`, it opens a second plain-HTTP port that serves
-each web tab at `http://af<label>.localhost:8444/`. The label is a per-tab key
-that changes on every daemon restart. The port serves tabs only, never the control
-API, and it is off by default.
+to give a tab an origin of its own, and it is planned to go. It now serves
+**VS Code tabs only**. Set to a fixed loopback address such as `127.0.0.1:8444`,
+it opens a second plain-HTTP port that serves each session's editor at
+`http://af<label>.localhost:8444/` (see
+[Per-session editor origins](#per-session-editor-origins)). The port never serves
+the control API, and it is off by default.
+
+Web tabs no longer use it. A web tab gets a port of the
+[pool](#with-no-setup), else the [shared address](#the-shared-address-and-its-limits).
+Against the preview listener, that costs a web tab:
+
+- **Its own cookie jar.** All tab ports on one host share one, as described
+  below.
+- **Service workers.** A tab's port refuses them.
+- **An unlimited number of tabs.** When every port in the pool belongs to a live
+  tab, the next tab uses the shared address and the pane says so.
+
+If you had `network.preview_listen_addr` set and the pool off
+(`network.tab_origin_ports off`), web tabs viewed on this machine now use the
+shared address. Turn the pool back on with `af config unset
+network.tab_origin_ports`. An old preview address of a web tab, still open or
+bookmarked, shows "Preview address expired" and asks you to open the tab from af
+again.
 
 - It works only in a browser on the daemon's machine that resolves
   `*.localhost` (Chromium and Firefox do; Safari does not), with the web UI on
-  plain `http://` at a loopback address. Where it works, the web UI uses it
-  before the pool.
+  plain `http://` at a loopback address. Where it works, the web UI uses it for
+  an editor before the pool.
 - Keep it on loopback. On this port the host name is the only key, and anything
-  that reaches the port can send it, so a network bind makes every tab's name a
-  key someone else can use. af warns about a network bind and serves no editors
-  on it.
-- On a fixed loopback port it also gives each session's VS Code editor an origin
-  (see [Per-session editor origins](#per-session-editor-origins)).
+  that reaches the port can send it. af warns about a network bind and serves no
+  editors on it, so a network-bound preview listener serves nothing.
 
 #### Who can open a tab's address
 

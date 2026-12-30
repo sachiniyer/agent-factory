@@ -658,10 +658,10 @@ allowed_hosts = ["box.tailnet.ts.net"]
   servers ([WebKit bug 160504](https://bugs.webkit.org/show_bug.cgi?id=160504)), so
   a hostile network could point such a name at a page of its own and then rebind
   it. Nothing in af needs one here; list it in `network.allowed_hosts` if you do.
-- The web-tab preview listener (`network.preview_listen_addr`) keeps its own,
-  stricter rule: it answers only the per-tab `af….localhost` names the web UI hands
-  out — each one a credential the daemon minted — and every other `Host` gets a
-  plain 404, so `network.allowed_hosts` does not apply there. The headless agent-server is not a browser surface; its token is
+- The preview listener (`network.preview_listen_addr`, VS Code tabs only) keeps
+  its own, stricter rule: it answers only the per-session `af….localhost` names the
+  web UI hands out — each one a credential the daemon minted — and every other
+  `Host` gets a plain 404, so `network.allowed_hosts` does not apply there. The headless agent-server is not a browser surface; its token is
   mandatory for every peer, and it has no `Host` rule.
 
 ## Cross-site browser requests are refused
@@ -710,9 +710,10 @@ envelope, and the daemon logs it, rate-limited, without the body or the query.
   Unix socket is unchanged, so the `curl --unix-socket … -d '{}'` examples in the
   [HTTP API guide](http-api.md) keep working.
 - **Not covered, deliberately:** the web-tab and editor content under
-  `/v1/webtab/…`, and the preview listener. That content belongs to the app being
-  previewed — its sandboxed frame's own requests are cross-site by definition —
-  and it goes to that app's dev server or editor, never to af's API.
+  `/v1/webtab/…`, and the preview listener (editors only). That content belongs to
+  the app being previewed or the editor — a sandboxed frame's own requests are
+  cross-site by definition — and it goes to that app's dev server or editor, never
+  to af's API.
 
 ### Behind a reverse proxy
 

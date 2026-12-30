@@ -8,6 +8,24 @@ Read [Release process](release-process.md) first for channels and versioning.
 Use the [release testing plan](release-testing-plan.md) for validation, then
 consult the relevant notes below when preparing the announcement.
 
+## Web tabs stop using the preview listener (#8960)
+
+- `network.preview_listen_addr` now serves VS Code tabs only. A web tab uses its
+  port of `network.tab_origin_ports` (the default pool since v1.0.402), else the
+  shared `/v1/webtab/` address. VS Code tabs are unchanged.
+- Compared with the preview listener, a web tab gives up three things: the web
+  tabs of one host share one cookie jar (cookies are kept by host name, not port),
+  a tab cannot register a service worker, and when every port in the pool belongs
+  to a live tab the next tab uses the shared address, with its limits, and the
+  pane says so.
+- A same-machine viewer who set `network.preview_listen_addr` and turned the pool
+  off (`network.tab_origin_ports off`) now gets the shared address for web tabs.
+  `af config unset network.tab_origin_ports` brings back the default pool. If such
+  a page's own requests are refused, the pane's notice says that
+  `network.preview_listen_addr` no longer serves web tabs.
+- A web tab's old preview address, still open or bookmarked, shows "Preview
+  address expired" and asks to open the tab from af again.
+
 ## The web lists mail from agents (#8235)
 
 - A **Mail from agents** button in the session top bar, after **Answered
