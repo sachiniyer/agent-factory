@@ -125,3 +125,28 @@ func TestTabPortsAdviceMatchesWebUI(t *testing.T) {
 	require.Contains(t, string(src), "`$(seq ${lo} ${hi})`")
 	require.Contains(t, string(src), `const SUGGESTED_POOL = "`+suggestedTabPool+`"`)
 }
+
+// A pool port counts only on the web UI's scheme (Codex P2 on #8949): the
+// daemon gives a pool port the scheme the web UI was opened with.
+func TestTabPortsSchemeMustMatchTheWebUI(t *testing.T) {
+	out := []byte(`{"TCP":{"8443":{"HTTPS":true},"9100":{"HTTP":true},"9101":{"HTTPS":true}},"Web":{` +
+		`"` + tsHost + `:8443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:8443"}}},` +
+		`"` + tsHost + `:9100":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:9100"}}},` +
+		`"` + tsHost + `:9101":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:9101"}}}}}`)
+	row := tabPortRow(t, "9100-9101", out, nil)
+	require.Equal(t, StatusWarn, row.Status)
+	require.Contains(t, row.Remediation, "for p in 9100; do tailscale serve --bg --https=$p")
+}
+
+// A pool port counts only when its root path reaches the local port's root
+// (Codex P2 on #8949): the tab's origin and bootstrap URL live at the root.
+func TestTabPortsRequireARootProxy(t *testing.T) {
+	out := []byte(`{"TCP":{"8443":{"HTTPS":true},"9100":{"HTTPS":true},"9101":{"HTTPS":true},"9102":{"TCPForward":"127.0.0.1:9102","TerminateTLS":"x"}},"Web":{` +
+		`"` + tsHost + `:8443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:8443"}}},` +
+		`"` + tsHost + `:9100":{"Handlers":{"/preview/":{"Proxy":"http://127.0.0.1:9100"}}},` +
+		`"` + tsHost + `:9101":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:9101/sub"}}}}}`)
+	row := tabPortRow(t, "9100-9102", out, nil)
+	require.Equal(t, StatusWarn, row.Status)
+	require.Contains(t, row.Detail, "not 2 of 3 ports")
+	require.Contains(t, row.Remediation, "for p in $(seq 9100 9101); do")
+}

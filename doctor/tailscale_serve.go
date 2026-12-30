@@ -33,8 +33,9 @@ const suggestedTabPool = "9100-9119"
 // `tailscale serve` sessions, in the same shape.
 type serveStatus struct {
 	TCP map[string]struct {
-		HTTPS      bool
-		TCPForward string
+		HTTPS        bool
+		TCPForward   string
+		TerminateTLS string
 	}
 	Web map[string]struct {
 		Handlers map[string]struct{ Proxy string }
@@ -56,35 +57,40 @@ func execTailscaleServeStatus() ([]byte, error) {
 	return execgroup.Output(cmd)
 }
 
-// targetPort is the local port a serve target forwards to, or 0.
-func targetPort(target string) int {
+// targetPort is the local port a serve target forwards to, or 0, and whether it
+// forwards to that port's root path.
+func targetPort(target string) (int, bool) {
 	if _, rest, ok := strings.Cut(target, "://"); ok {
 		target = rest
 	}
-	target, _, _ = strings.Cut(target, "/")
+	target, path, _ := strings.Cut(target, "/")
 	if _, p, err := net.SplitHostPort(target); err == nil {
 		target = p
 	}
-	n, err := strconv.Atoi(target)
-	if err != nil {
-		return 0
-	}
-	return n
+	n, _ := strconv.Atoi(target)
+	return n, path == ""
 }
 
-// forwards records each {serve port, local port} pair served, and the serve
-// ports that terminate HTTPS.
+// forwards records each {serve port, local port} pair served, true when the
+// serve port's root path reaches the local port's root (a pool port's origin
+// and bootstrap URL live at the root, daemon/tab_port_origin.go), and the
+// serve ports that speak HTTPS (the daemon gives a pool port the web UI's own
+// scheme, so a port served the other way cannot be used).
 func (s *serveStatus) forwards(pairs map[[2]int]bool, https map[int]bool) {
 	for k, h := range s.TCP {
 		port, _ := strconv.Atoi(k)
-		https[port] = https[port] || h.HTTPS
-		pairs[[2]int{port, targetPort(h.TCPForward)}] = true
+		https[port] = https[port] || h.HTTPS || h.TerminateTLS != ""
+		if t, _ := targetPort(h.TCPForward); t != 0 {
+			pairs[[2]int{port, t}] = true // a raw forward carries every path
+		}
 	}
 	for hp, w := range s.Web {
 		_, p, _ := net.SplitHostPort(hp)
 		port, _ := strconv.Atoi(p)
-		for _, h := range w.Handlers {
-			pairs[[2]int{port, targetPort(h.Proxy)}] = true
+		for mount, h := range w.Handlers {
+			t, root := targetPort(h.Proxy)
+			key := [2]int{port, t}
+			pairs[key] = pairs[key] || (root && mount == "/")
 		}
 	}
 	for _, f := range s.Foreground {
@@ -150,7 +156,7 @@ func checkTailscaleServe(report *Report, cfg *config.Config, status func() ([]by
 	}
 	var missing []int
 	for _, p := range pool {
-		if !pairs[[2]int{p, p}] {
+		if !pairs[[2]int{p, p}] || https[p] != uiHTTPS {
 			missing = append(missing, p)
 		}
 	}
