@@ -927,14 +927,23 @@ a default pool of 32 loopback ports inside 20000-24799, at an offset derived fro
 cannot serve, on a port of it. Nothing is bound until a tab asks; a port another program holds is
 skipped. The default pool is never offered to a web UI reached at another address, and a browser
 whose framed probe cannot reach the port (an SSH tunnel that forwards only the web UI's port)
-keeps the shared address without a notice. Set `tab_origin_ports = "off"` to turn it off. For a
-remote viewer, declare a pool and expose it as below.
+keeps the shared address without a notice; that page then skips the pool for every later pane until
+it is reloaded. Set `tab_origin_ports = "off"` to turn it off. For a remote viewer, declare a pool
+and expose it as below.
+
+For any pool, default or declared, a port is bound when a tab first asks for it. A port another
+program holds is skipped, and the tab gets the next free one. A tab whose port was taken after it
+got it moves to another port, and its origin and storage move with it. So expose the whole range
+you declare: a tab can land on any of its ports. All tab ports on one host share one cookie jar,
+because browsers scope cookies by host name and not by port, while each port keeps its own
+`localStorage`, IndexedDB and other origin storage.
 
 The tab then lives at `https://<same hostname>:<port>`, a web tab at its target's own path. A
 web tab served this way needs nothing from its dev server: a plain `python3 -m http.server`
 works, WebSockets included. A browser on the daemon's machine still prefers the preview
 listener's `*.localhost` origin when `network.preview_listen_addr` is set, and falls back to the
-pool, an editor included, when it is not or cannot be reached. External (non-loopback) web tabs and tabs of off-box sessions are not given
+pool when it is not set or cannot be reached; since #8944 that includes a VS Code tab, which used
+to stay on the shared address. External (non-loopback) web tabs and tabs of off-box sessions are not given
 a port. The daemon persists each tab's port (`editor-origin-ports.json` in the af home), so the origin, and the storage
 under it, survive daemon restarts; the port is taken back once the pool no longer contains it, or —
 when the pool is full — once the session is archived or

@@ -129,6 +129,13 @@ export interface PortOriginOptions {
   reachable?: (origin: string, fresh: boolean) => Promise<boolean>;
 }
 
+/** Set once a port of the default pool proved unreachable from this page
+ *  (#8944): nobody exposes the default pool mid-session, so every later pane and
+ *  editor load goes straight to the mirror, with no mint and no probe wait. A
+ *  reload tries again. Never set for an explicit pool, which may be exposed
+ *  later (framedReachable caches only a success for that reason). */
+let defaultPoolUnreachable = false;
+
 /**
  * Asks the daemon for this tab's pool port (POST /v1/editor-origin for an editor,
  * POST /v1/tab-origin for a web tab), behind the operator token. Each call mints
@@ -137,6 +144,7 @@ export interface PortOriginOptions {
  */
 export async function portOrigin(o: PortOriginOptions): Promise<PortOriginResult> {
   const none: PortOriginResult = { src: "", open: "", notice: null };
+  if (defaultPoolUnreachable) return none;
   const q = `session=${encodeURIComponent(o.sessionId)}`;
   const url = o.isEditor ? `/v1/editor-origin?${q}` : `/v1/tab-origin?${q}&tab=${encodeURIComponent(o.tabId)}`;
   const headers: Record<string, string> = { "Content-Type": "application/json" };
@@ -154,7 +162,11 @@ export async function portOrigin(o: PortOriginOptions): Promise<PortOriginResult
   if (env?.error != null || !origin || !boot) return none;
   // A default pool's port (#8944) was never exposed on purpose: unreachable, the
   // tab stays on the mirror as it did before that pool, with nothing to fix.
-  if (!(await (o.reachable ?? editorOriginReachable)(origin, o.fresh))) return env.data?.default_pool ? none : { ...none, notice: unreachableNotice(origin, o.isEditor) };
+  if (!(await (o.reachable ?? editorOriginReachable)(origin, o.fresh))) {
+    if (!env.data?.default_pool) return { ...none, notice: unreachableNotice(origin, o.isEditor) };
+    defaultPoolUnreachable = true;
+    return none;
+  }
   if (o.isEditor) return { src: boot, open: origin, notice: null };
   return { src: `${boot}&next=${encodeURIComponent(targetPath(o.target))}`, open: "", notice: null };
 }

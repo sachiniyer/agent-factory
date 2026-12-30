@@ -163,18 +163,39 @@ for (const mode of ["explicit", "default"] as const) {
   }
 }
 
-test("#8944: a default-pool port this browser cannot reach keeps the tab and Open on the mirror", async ({ page }, info) => {
+/** Counts the page's own asks for a web tab's port. A wrapper around the call
+ *  the pane makes, not page.route: in WebKit page.route did not see this POST
+ *  (see tab-origin-pool.spec.ts). Starts at 0 on every load. */
+async function countTabOriginAsks(page: Page): Promise<() => Promise<number>> {
+  await page.addInitScript(() => {
+    const w = window as unknown as { __afTabOriginAsks: number };
+    w.__afTabOriginAsks = 0;
+    const real = window.fetch.bind(window);
+    window.fetch = (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url.includes("/v1/tab-origin?")) w.__afTabOriginAsks++;
+      return real(input, init);
+    };
+  });
+  return () => page.evaluate(() => (window as unknown as { __afTabOriginAsks?: number }).__afTabOriginAsks ?? 0);
+}
+
+test("#8944: a default-pool port this browser cannot reach keeps the tab and Open on the mirror, and later panes skip the pool", async ({ page }, info) => {
   const name = `lp-unreach-${info.project.name}`;
+  const second = `lp-unreach2-${info.project.name}`;
   createTab(name);
+  createTab(second);
   setPool("default");
   // The framed probe never answers, as for a viewer behind an SSH tunnel that
   // forwards only the web UI's port: same loopback address, unreachable ports.
   await page.route("**/_af/editor-probe**", (route) => route.abort());
+  const asks = await countTabOriginAsks(page);
   try {
     await openSession(page, uiBase("127.0.0.1"));
     const frame = await openTab(page, name);
     await expectMirror(() => frame.url());
     await expect(frame.locator("#label")).toHaveText("a");
+    expect(await asks(), "the first pane asked for its port").toBeGreaterThan(0);
     // Nobody exposed the default pool, so there is no "unreachable" notice. The
     // mirror's own hint for this page (its fetch() is refused there) may show,
     // as it does with the pool off: the tab is no worse off than before.
@@ -188,10 +209,26 @@ test("#8944: a default-pool port this browser cannot reach keeps the tab and Ope
     } finally {
       await popup.close();
     }
+
+    // The page remembers: a second pane goes straight to the mirror, with no ask.
+    const before = await asks();
+    const frame2 = await openTab(page, second);
+    await expectMirror(() => frame2.url());
+    await expect(frame2.locator("#label")).toHaveText("a");
+    await page.waitForTimeout(1000);
+    expect(await asks(), "a second pane made no /v1/tab-origin request").toBe(before);
+
+    // A reload forgets and tries again.
+    await page.reload();
+    await page.locator("#app[data-af-resync-settled]").waitFor();
+    const frame3 = await openTab(page, second);
+    await expect.poll(asks, { message: "the reloaded page asked again" }).toBeGreaterThan(0);
+    await expectMirror(() => frame3.url());
   } finally {
     await page.unrouteAll({ behavior: "ignoreErrors" });
     setPool("off");
     deleteTab(name);
+    deleteTab(second);
   }
 });
 

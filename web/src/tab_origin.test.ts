@@ -123,9 +123,13 @@ test("a port this browser cannot reach keeps the mirror and names the port", asy
   assert.match(r.notice?.text ?? "", /port 9101/);
 });
 
-test("#8944: an unreachable port of the default pool keeps the mirror with no notice", async (t) => {
-  fetchStub(t, { data: { origin: "http://localhost:20101", bootstrap_url: "http://localhost:20101/_af/editor-bootstrap?t=x", default_pool: true }, error: null });
-  assert.deepEqual(await portOrigin(opts({ reachable: async () => false })), { src: "", open: "", notice: null });
+test("an explicit pool's unreachable port is asked again on the next load", async (t) => {
+  const cap = fetchStub(t, { data: { origin: "https://box.ts.net:9102", bootstrap_url: "https://box.ts.net:9102/_af/editor-bootstrap?t=x" }, error: null });
+  await portOrigin(opts({ reachable: async () => false }));
+  cap.url = "";
+  const r = await portOrigin(opts({ reachable: async () => true }));
+  assert.equal(cap.url, "/v1/tab-origin?session=s%201&tab=t1", "an explicit pool may be exposed later");
+  assert.notEqual(r.src, "");
 });
 
 test("#8944: a same-machine editor with no preview origin asks for a pool port", async (t) => {
@@ -158,6 +162,20 @@ test("#8944: a same-machine editor with no preview origin asks for a pool port",
   void ownOrigin({ ...rest, sameMachine: true });
   await new Promise((resolve) => setTimeout(resolve, 10));
   assert.deepEqual(urls, ["/v1/preview-auth?session=s%201&tab=t1", "/v1/editor-origin?session=s%201"]);
+});
+
+// Last in the file's pool tests: it sets the page-lifetime flag.
+test("#8944: an unreachable port of the default pool keeps the mirror with no notice, and later loads skip the pool", async (t) => {
+  const cap = fetchStub(t, { data: { origin: "http://localhost:20101", bootstrap_url: "http://localhost:20101/_af/editor-bootstrap?t=x", default_pool: true }, error: null });
+  assert.deepEqual(await portOrigin(opts({ reachable: async () => false })), { src: "", open: "", notice: null });
+  cap.url = "";
+  let probed = false;
+  for (const isEditor of [false, true]) {
+    const r = await portOrigin(opts({ isEditor, reachable: async () => (probed = true) }));
+    assert.deepEqual(r, { src: "", open: "", notice: null });
+  }
+  assert.equal(cap.url, "", "no further mint");
+  assert.equal(probed, false, "no further probe wait");
 });
 
 function memoryStorage(t: { after(fn: () => void): void }): void {
