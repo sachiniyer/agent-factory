@@ -2,6 +2,8 @@ package daemon
 
 import (
 	"errors"
+	"html"
+	"io"
 	"net/http"
 	"net/url"
 	"path"
@@ -58,6 +60,10 @@ func (cs *controlServer) tabOpenHandler(w http.ResponseWriter, r *http.Request) 
 	// Every answer leaves this URL, which may carry the token, so none of them
 	// may name it to the next hop.
 	w.Header().Set("Referrer-Policy", "no-referrer")
+	if site := strings.ToLower(r.Header.Get("Sec-Fetch-Site")); (site == "cross-site" || site == "same-site") && isTabOpenPageLoad(r) {
+		writeTabOpenClickThrough(w, sid, tabID, webTabAwareToken(r) != "")
+		return
+	}
 	if !tabOpenFromWebUI(r, editorPortAllowedHosts(cs)) {
 		writeTabOpenNotice(w, http.StatusForbidden, "Open this tab from af",
 			"This link opens a web tab only when the af web UI starts it. Open the tab from its session in the af web UI.")
@@ -217,6 +223,30 @@ func mirrorOpenURL(m *Manager, sid, tabID string) string {
 		dest += "#" + u.EscapedFragment()
 	}
 	return dest
+}
+
+// writeTabOpenClickThrough answers a page load of this route that the browser
+// labels cross-site or same-site, the one the cross-site guard lets through
+// (isTabOpenPageLoad). WebKit labels that way a modified click or an "open in
+// new tab" on the web UI's own Open link, which the web UI's script cannot
+// intercept (#8941), so the user gets one more click: the link here is this
+// route again, and a click on af's own page is same-origin, which earns a
+// bootstrap. It is the same page whoever asks and whatever the ids name, so it
+// allocates, mints and reveals nothing, and it cannot be framed under a decoy.
+// A request that carried a token gets no link, because the link would have to
+// repeat the token in the page; it is told to open the tab from the web UI.
+func writeTabOpenClickThrough(w http.ResponseWriter, sid, tabID string, withToken bool) {
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
+	w.WriteHeader(http.StatusOK)
+	body := `<p>This web tab opens from the af web UI. Open it from its session there.</p>`
+	if !withToken {
+		link := tabOpenPath + "?session=" + url.QueryEscape(sid) + "&tab=" + url.QueryEscape(tabID)
+		body = `<p>This address opens an af web tab.</p><p><a href="` + html.EscapeString(link) + `">Open the web tab</a></p>`
+	}
+	_, _ = io.WriteString(w, `<!doctype html><meta charset="utf-8"><title>Open this web tab?</title>`+body)
 }
 
 // writeTabOpenNotice is a plain page for an Open that cannot reach the tab.

@@ -261,6 +261,40 @@ test("#8941: Open leads to the tab's own port when the pane's reachability probe
   }
 });
 
+test("#8941: a modified click on Open reaches the tab, in WebKit through one click on af's own page", async ({ page, context }, info) => {
+  const a = tabName(info, "oc");
+  createTab(a, "a");
+  setPool(pool as string);
+  try {
+    await openSession(page);
+    await openTab(page, a);
+    // A modified click is left to the link itself (the web UI's script steps
+    // aside), which WebKit labels cross-site: the route answers its static page.
+    const [popup] = await Promise.all([context.waitForEvent("page"), page.locator(".af-webpane-open").click({ modifiers: ["ControlOrMeta"] })]);
+    try {
+      const through = popup.locator("a", { hasText: "Open the web tab" });
+      if (info.project.name === "webkit") {
+        await expect(through).toBeVisible();
+        await expect.poll(() => new URL(popup.url()).pathname).toBe("/v1/tab-open");
+        await through.click();
+      } else {
+        // Chromium calls the same click same-origin and goes straight in; the
+        // page would only be one more click there, so either is accepted.
+        await popup.waitForLoadState("load");
+        if (new URL(popup.url()).pathname === "/v1/tab-open") await through.click();
+      }
+      await expect.poll(() => popup.url()).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/a\/$/);
+      await expect(popup.locator("#fetch")).toHaveText("data:a");
+      await expect(popup.locator("#store")).toHaveText(/^visits=\d+$/);
+    } finally {
+      await popup.close();
+    }
+  } finally {
+    setPool("");
+    deleteTab(a);
+  }
+});
+
 test("#8816: a tab on its own port cannot read another tab, af's API or the web UI's token", async ({ page, context, baseURL }, info) => {
   const a = tabName(info, "ia");
   const b = tabName(info, "ib");

@@ -1,6 +1,8 @@
 package daemon
 
 import (
+	"html"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -252,7 +254,28 @@ func TestTabOpen_ThroughTheControlListener(t *testing.T) {
 				assert.False(t, f.allocated(fresh), "%s: the guard refuses before any port is given", name)
 			}
 
-			resp := f.openOver(t, addr, fresh, "", fromWebUI)
+			// A page load WebKit labels cross-site (a modified click on Open) gets
+			// the click-through, through the real gate and guard, and allocates
+			// nothing; on a token install it needs the token and shows no link.
+			resp := f.openOver(t, addr, fresh, withToken, pageLoadFrom("cross-site"))
+			require.Equal(t, http.StatusOK, resp.StatusCode)
+			page, err := io.ReadAll(resp.Body)
+			require.NoError(t, err)
+			assert.NotContains(t, string(page), token)
+			assert.Equal(t, !strings.Contains(withToken, "access_token"), strings.Contains(string(page), "<a "))
+			assert.False(t, f.allocated(fresh), "the click-through allocates nothing")
+			if requireToken {
+				assert.Equal(t, http.StatusUnauthorized, f.openOver(t, addr, fresh, "", pageLoadFrom("cross-site")).StatusCode)
+			} else {
+				bare := f.openOver(t, addr, fresh, "", pageLoadFrom("cross-site"))
+				require.Equal(t, http.StatusOK, bare.StatusCode)
+				bp, err := io.ReadAll(bare.Body)
+				require.NoError(t, err)
+				assert.Contains(t, string(bp), `>Open the web tab</a>`, "with no token to repeat, the page links to the route")
+				assert.False(t, f.allocated(fresh))
+			}
+
+			resp = f.openOver(t, addr, fresh, "", fromWebUI)
 			if requireToken {
 				assert.Equal(t, http.StatusUnauthorized, resp.StatusCode, "no token where one is required")
 				assert.False(t, f.allocated(fresh))
@@ -386,4 +409,85 @@ func TestTabOpen_TheMirrorLocationIsNotCleaned(t *testing.T) {
 		require.Equal(t, http.StatusSeeOther, rec.Code, rec.Body.String())
 		assert.Equal(t, want, rec.Header().Get("Location"))
 	}
+}
+
+// pageLoadFrom is a browser's top-level page load labelled site.
+func pageLoadFrom(site string) map[string]string {
+	return map[string]string{"Sec-Fetch-Site": site, "Sec-Fetch-Mode": "navigate", "Sec-Fetch-Dest": "document"}
+}
+
+// The cross-site guard lets through exactly one shape: a top-level page load of
+// GET /v1/tab-open labelled cross-site or same-site, which WebKit gives a
+// modified click on Open (Codex thread 5093330789). Everything else stays refused.
+func TestTabOpen_TheGuardLetsThroughOnlyAPageLoadOfTheRoute(t *testing.T) {
+	req := func(method, path string, hdr map[string]string) *http.Request {
+		r := httptest.NewRequest(method, path, nil)
+		r.Host = tabOpenUIHost
+		for k, v := range hdr {
+			r.Header.Set(k, v)
+		}
+		return r
+	}
+	q := "?session=s&tab=t"
+	for _, site := range []string{"cross-site", "same-site"} {
+		assert.Nil(t, crossSiteRefusal(req(http.MethodGet, tabOpenPath+q, pageLoadFrom(site)), nil, nil, true), site)
+	}
+	for name, r := range map[string]*http.Request{
+		"an image":              req(http.MethodGet, tabOpenPath+q, map[string]string{"Sec-Fetch-Site": "cross-site", "Sec-Fetch-Mode": "no-cors", "Sec-Fetch-Dest": "image"}),
+		"a frame":               req(http.MethodGet, tabOpenPath+q, map[string]string{"Sec-Fetch-Site": "cross-site", "Sec-Fetch-Mode": "navigate", "Sec-Fetch-Dest": "iframe"}),
+		"a navigation, no dest": req(http.MethodGet, tabOpenPath+q, map[string]string{"Sec-Fetch-Site": "cross-site", "Sec-Fetch-Mode": "navigate"}),
+		"a fetch":               req(http.MethodGet, tabOpenPath+q, map[string]string{"Sec-Fetch-Site": "cross-site", "Sec-Fetch-Mode": "cors", "Sec-Fetch-Dest": "empty"}),
+		"a HEAD":                req(http.MethodHead, tabOpenPath+q, pageLoadFrom("cross-site")),
+		"a POST":                req(http.MethodPost, tabOpenPath+q, pageLoadFrom("cross-site")),
+		"another label":         req(http.MethodGet, tabOpenPath+q, pageLoadFrom("weird")),
+		"a longer path":         req(http.MethodGet, tabOpenPath+"/x"+q, pageLoadFrom("cross-site")),
+		"an escaped spelling":   req(http.MethodGet, "/v1/tab%2Dopen"+q, pageLoadFrom("cross-site")),
+		"the pane's mint":       req(http.MethodGet, "/v1/tab-origin"+q, pageLoadFrom("cross-site")),
+		"another route":         req(http.MethodGet, "/v1/health", pageLoadFrom("cross-site")),
+		"the mirror's sibling":  req(http.MethodGet, "/v1/preview-auth"+q, pageLoadFrom("same-site")),
+	} {
+		d := crossSiteRefusal(r, nil, nil, true)
+		if assert.NotNil(t, d, name) {
+			assert.Equal(t, http.StatusForbidden, d.status, name)
+		}
+	}
+}
+
+// What the guard lets through gets a static click-through and nothing else: no
+// port, no bootstrap, no cookie, the same page whether or not the tab exists,
+// unframable, and never the token. Its link, clicked on af's own page, is
+// same-origin and reaches the tab.
+func TestTabOpen_ACrossSitePageLoadGetsAClickThrough(t *testing.T) {
+	f := newWebTabPortFixture(t, "9100-9103")
+	fresh := f.newTab(t, "ct", f.upA.srv.URL+"/a/")
+	link := html.EscapeString(tabOpenPath + "?session=" + url.QueryEscape(f.sid) + "&tab=" + url.QueryEscape(fresh))
+	var first string
+	for _, site := range []string{"cross-site", "same-site"} {
+		rec := f.open(fresh, pageLoadFrom(site))
+		require.Equal(t, http.StatusOK, rec.Code, site)
+		assert.Empty(t, rec.Header().Get("Location"), site)
+		assert.Empty(t, rec.Result().Cookies(), site)
+		assert.Equal(t, "no-store", rec.Header().Get("Cache-Control"), site)
+		assert.Contains(t, rec.Header().Get("Content-Security-Policy"), "frame-ancestors 'none'", site)
+		assert.Contains(t, rec.Body.String(), `href="`+link+`"`, site)
+		assert.False(t, f.allocated(fresh), "%s: nothing is allocated", site)
+		assert.Zero(t, f.pendingBoots(fresh), "%s: nothing is minted", site)
+		first = rec.Body.String()
+	}
+	// A tab that does not exist gets the same page, its ids aside.
+	bogus := f.open("no-such-tab", pageLoadFrom("cross-site"))
+	assert.Equal(t, http.StatusOK, bogus.Code)
+	assert.Equal(t, strings.ReplaceAll(first, url.QueryEscape(fresh), "no-such-tab"), bogus.Body.String())
+
+	// A request that carried a token gets no link, and the token is not repeated.
+	rec := httptest.NewRecorder()
+	f.cs.tabOpenHandler(rec, f.openReq(fresh, "&access_token=secret-token-value", pageLoadFrom("cross-site")))
+	require.Equal(t, http.StatusOK, rec.Code)
+	assert.NotContains(t, rec.Body.String(), "secret-token-value")
+	assert.NotContains(t, rec.Body.String(), "<a ")
+	assert.Contains(t, rec.Body.String(), "af web UI")
+	assert.False(t, f.allocated(fresh))
+
+	// The click on the page is same-origin, and reaches the tab.
+	f.requirePortBootstrap(t, f.open(fresh, fromWebUI), mustPort(t, f, fresh), "/a/")
 }

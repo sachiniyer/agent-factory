@@ -949,7 +949,10 @@ another website's link is refused before any port is given. On a plain-HTTP addr
 does not say where a request started, and a previewed page can imitate the web UI's link there,
 so a request that neither carries the operator token nor has the browser's word for it is never
 given a key: on an install that needs no token it goes to the tab's plain address, where the
-keyless entry above asks for one click, and otherwise to the shared address.
+keyless entry above asks for one click, and otherwise to the shared address. Safari and every
+iPhone browser call a modified click or "Open in new tab" on the link cross-site; that opens a
+short af page with one link to the tab (or, when the web UI uses a token, a note to open the tab
+from the web UI), and the click there opens it.
 
 Setting, changing or widening the pool needs no daemon restart, even the first time on a
 running daemon: reload a tab, or open a new one, and it is given its port. The save names any
