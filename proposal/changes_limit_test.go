@@ -1,33 +1,65 @@
 package proposal
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"strings"
 	"testing"
+
+	"github.com/sachiniyer/agent-factory/apiproto"
 )
 
-// bigText is about n bytes of lines unique to tag, so each edit's patch
-// replaces every line of the one before.
-func bigText(tag string, n int) string {
-	var b strings.Builder
-	for i := 0; b.Len() < n; i++ {
-		fmt.Fprintf(&b, "%s line %d\n", tag, i)
-	}
-	return b.String()
-}
+// printedLimit is what the whole printed reply must stay under: some agent
+// shells cut at 30,000 characters (#8965).
+const printedLimit = 28_000
 
-func marshalSize(t *testing.T, v any) int {
+// printedSizes is what af proposal changes prints for c, both ways: plain, as
+// jsonOut indents it, and under --json, as the envelope does; each with every
+// doc of the proposal as a working copy's "kept" list.
+func printedSizes(t *testing.T, s *Store, c *Changes) (plain, envelope int) {
 	t.Helper()
-	b, err := json.Marshal(v)
+	docs, err := s.Docs(c.Slug)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return len(b)
+	raw, err := json.Marshal(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out map[string]any
+	if err := json.Unmarshal(raw, &out); err != nil {
+		t.Fatal(err)
+	}
+	kept := []string{}
+	for _, d := range docs {
+		kept = append(kept, d+".md")
+	}
+	out["kept"] = kept
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	enc.SetIndent("", "  ")
+	if err := enc.Encode(out); err != nil {
+		t.Fatal(err)
+	}
+	env, err := apiproto.MarshalIndented(apiproto.Success(out))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return buf.Len(), len(env) + 1
 }
 
-// A session far behind sees every edit, oldest first, over repeated runs, and
-// no run prints much more than changesLimit (#8965).
+func checkPrinted(t *testing.T, s *Store, c *Changes) {
+	t.Helper()
+	plain, envelope := printedSizes(t, s, c)
+	if plain > printedLimit || envelope > printedLimit {
+		t.Fatalf("printed %d bytes plain and %d under --json, want both under %d", plain, envelope, printedLimit)
+	}
+}
+
+// A session far behind on many small edits sees every one, oldest first, over
+// repeated runs, and no run prints past the limit (#8965).
 func TestChangesCutOffRunLosesNothing(t *testing.T) {
 	s, _ := newTestStore(t)
 	startAttached(t, s, "p", sessA)
@@ -35,8 +67,8 @@ func TestChangesCutOffRunLosesNothing(t *testing.T) {
 		t.Fatal(err)
 	}
 	var want []string
-	for i := 0; i < 12; i++ {
-		editOnDisk(t, s, "p", "goals.md", bigText(fmt.Sprintf("edit %d", i), 4<<10))
+	for i := 0; i < 150; i++ {
+		editOnDisk(t, s, "p", "goals.md", fmt.Sprintf("edit %d\n", i))
 		cp, err := s.Checkpoint(sessB)
 		if err != nil {
 			t.Fatal(err)
@@ -53,8 +85,9 @@ func TestChangesCutOffRunLosesNothing(t *testing.T) {
 			t.Fatalf("changes never caught up after %d runs", runs)
 		}
 		c := mustChanges(t, s, sessA)
-		if size := marshalSize(t, c); size > changesLimit+1024 {
-			t.Fatalf("run %d printed %d bytes, over the %d limit", runs, size, changesLimit)
+		checkPrinted(t, s, c)
+		if len(c.Edits) == 0 {
+			t.Fatalf("run %d showed no edit", runs)
 		}
 		for _, e := range c.Edits {
 			got = append(got, e.Commit)
@@ -75,9 +108,6 @@ func TestChangesCutOffRunLosesNothing(t *testing.T) {
 			}
 			break
 		}
-		if runs == 1 && len(c.Edits) == 0 {
-			t.Fatal("a cut run must show at least one edit")
-		}
 		if c.To != c.Edits[len(c.Edits)-1].Commit {
 			t.Fatalf("cut run to = %s, want the last edit shown %s", c.To, c.Edits[len(c.Edits)-1].Commit)
 		}
@@ -86,11 +116,11 @@ func TestChangesCutOffRunLosesNothing(t *testing.T) {
 		}
 	}
 	if runs < 2 {
-		t.Fatal("about 100 KB of edits must not fit in one run")
+		t.Fatal("150 edits must not fit in one run")
 	}
 	got = got[:len(got)-1] // the user's edit, checked above
 	if strings.Join(got, ",") != strings.Join(want, ",") {
-		t.Fatalf("runs showed %d edits %v, want each of %d once in order %v", len(got), got, len(want), want)
+		t.Fatalf("runs showed %d edits, want each of %d once in order", len(got), len(want))
 	}
 	if c := mustChanges(t, s, sessA); len(c.Edits) != 0 || c.Remaining != 0 {
 		t.Fatalf("after catching up, changes = %+v, want nothing", c)
@@ -98,14 +128,19 @@ func TestChangesCutOffRunLosesNothing(t *testing.T) {
 }
 
 // A single edit bigger than the limit still gets through, cut short and
-// flagged, and the edit after it waits for the next run.
+// flagged, and the edit after it waits for the next run. Its patch is all
+// characters JSON escapes, so the printed reply is several times the patch.
 func TestChangesOversizedEdit(t *testing.T) {
 	s, _ := newTestStore(t)
 	startAttached(t, s, "p", sessA)
 	if err := s.Attach("p", sessB); err != nil {
 		t.Fatal(err)
 	}
-	editOnDisk(t, s, "p", "goals.md", bigText("huge", 100<<10))
+	var text strings.Builder
+	for text.Len() < 40<<10 {
+		text.WriteString("<&>\"\\\x01\t<&>\"\\\x02\n")
+	}
+	editOnDisk(t, s, "p", "goals.md", text.String())
 	big, err := s.Checkpoint(sessB)
 	if err != nil {
 		t.Fatal(err)
@@ -116,18 +151,18 @@ func TestChangesOversizedEdit(t *testing.T) {
 	if len(c.Edits) != 1 || c.Edits[0].Commit != big.Commit {
 		t.Fatalf("edits = %+v, want only the oversized edit %s", c.Edits, big.Commit)
 	}
+	checkPrinted(t, s, c)
 	e := c.Edits[0]
-	if !e.Truncated || len(e.Patch) == 0 || len(e.Patch) > changesLimit {
-		t.Fatalf("oversized edit truncated=%v patch=%d bytes, want a truncated patch under %d", e.Truncated, len(e.Patch), changesLimit)
-	}
-	if size := marshalSize(t, c); size > changesLimit+1024 {
-		t.Fatalf("printed %d bytes, over the %d limit", size, changesLimit)
+	if !e.Truncated || !strings.Contains(e.Patch, "+<&>") {
+		t.Fatalf("oversized edit truncated=%v patch=%d bytes, want a partial patch", e.Truncated, len(e.Patch))
 	}
 	if c.To != big.Commit || c.Remaining != 1 {
 		t.Fatalf("to=%s remaining=%d, want %s and 1", c.To, c.Remaining, big.Commit)
 	}
-	if !strings.Contains(c.Next, "cut short") || !strings.Contains(c.Next, "run af proposal changes again") {
-		t.Fatalf("next = %q, want it to say the patch was cut and to run again", c.Next)
+	for _, w := range []string{"partial", "current text", s.SlugPath("p"), "run af proposal changes again"} {
+		if !strings.Contains(c.Next, w) {
+			t.Fatalf("next = %q, want it to say %q", c.Next, w)
+		}
 	}
 
 	c = mustChanges(t, s, sessA)

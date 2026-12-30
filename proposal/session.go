@@ -4,7 +4,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"os/exec"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -295,15 +297,17 @@ type Edit struct {
 	At      string   `json:"at"`
 	Files   []string `json:"files"`
 	Patch   string   `json:"patch"`
-	// Truncated means the patch alone passed changesLimit and was cut short;
-	// the files it names hold the whole edit.
+	// Truncated means the edit alone did not fit under changesLimit, so its
+	// patch was cut short; the files it names hold the whole edit.
 	Truncated bool `json:"truncated,omitempty"`
 }
 
-// changesLimit is about how much one changes call prints (#8965). An agent's
-// shell cuts longer output, and the cursor would already have moved past
-// whatever it cut.
-const changesLimit = 30 << 10
+// changesLimit caps the printed size of one changes reply (#8965), as
+// printedSize measures it. Some agent shells cut output at 30,000
+// characters, and the cursor would already have moved past whatever they
+// cut. The 1,000 bytes under 28,000 leave room for a working copy's path,
+// which a sandbox puts in Next in place of the proposal folder's.
+const changesLimit = 27_000
 
 // Changes is the result of Store.Changes.
 type Changes struct {
@@ -346,24 +350,21 @@ func (s *Store) ChangesOf(sessionID, want string) (*Changes, error) {
 		if err != nil {
 			return err
 		}
-		edits, err := s.unseen(slug, sessionID, cursor, head, false)
+		edits, err := s.unseen(slug, sessionID, cursor, head)
 		if err != nil {
 			return err
 		}
-		res = &Changes{Slug: slug, From: cursor, To: head}
-		if res.Edits, err = s.fitEdits(slug, edits); err != nil {
+		docs, err := s.Docs(slug)
+		if err != nil {
 			return err
 		}
-		var next []string
-		if len(res.Edits) == 1 && res.Edits[0].Truncated {
-			next = append(next, fmt.Sprintf("the patch of edit %s alone passes %d KiB and was cut short: read the files it names for the whole edit", res.Edits[0].Commit, changesLimit>>10))
+		for i := range docs {
+			docs[i] += ".md"
 		}
-		if n := len(res.Edits); n < len(edits) {
-			res.To = res.Edits[n-1].Commit
-			res.Remaining = len(edits) - n
-			next = append(next, fmt.Sprintf("%d more %s did not fit in this output: run af proposal changes again to see %s", res.Remaining, plural(res.Remaining, "edit", "edits"), plural(res.Remaining, "it", "them")))
+		res = &Changes{Slug: slug, From: cursor}
+		if err := s.fitEdits(res, slug, head, edits, docs); err != nil {
+			return err
 		}
-		res.Next = strings.Join(next, "; ")
 		if _, err := s.git(nil, "update-ref", cursorRefPrefix+sessionID, res.To); err != nil {
 			return err
 		}
@@ -428,7 +429,7 @@ func (s *Store) advanceCursor(slug, sessionID, cursor string) (string, int, erro
 	if err != nil {
 		return "", 0, err
 	}
-	edits, err := s.unseen(slug, sessionID, cursor, head, false)
+	edits, err := s.unseen(slug, sessionID, cursor, head)
 	if err != nil || len(edits) > 0 {
 		return cursor, len(edits), err
 	}
@@ -469,9 +470,9 @@ const (
 )
 
 // unseen lists commits in from..to that touch slug, oldest first, without the
-// agent commits of session sessionID. Without withDiff, Files and Patch stay
-// empty and git runs once.
-func (s *Store) unseen(slug, sessionID, from, to string, withDiff bool) ([]Edit, error) {
+// agent commits of session sessionID. Files and Patch stay empty: git runs
+// once, and fitEdits fills them in.
+func (s *Store) unseen(slug, sessionID, from, to string) ([]Edit, error) {
 	format := "--format=%H" + fieldSep + "%ct" + fieldSep +
 		"%(trailers:key=Af-Author,valueonly,separator=)" + fieldSep +
 		"%(trailers:key=Af-Session,valueonly,separator=)" + recordSep
@@ -506,46 +507,94 @@ func (s *Store) unseen(slug, sessionID, from, to string, withDiff bool) ([]Edit,
 		if sec, err := strconv.ParseInt(f[1], 10, 64); err == nil {
 			e.At = time.Unix(sec, 0).UTC().Format(time.RFC3339)
 		}
-		if withDiff {
-			if e.Files, e.Patch, err = s.commitDiff(e.Commit, slug); err != nil {
-				return nil, err
-			}
-		}
 		edits = append(edits, e)
 	}
 	return edits, nil
 }
 
-// fitEdits fills in the diffs of edits, oldest first, and returns the ones
-// that fit under changesLimit, always at least one. A first edit that alone
-// passes the limit has its patch cut short and marked Truncated.
-func (s *Store) fitEdits(slug string, edits []Edit) ([]Edit, error) {
-	size := 0
+// fitEdits fills in the diffs of edits, oldest first, and sets c to show the
+// ones whose whole reply fits under changesLimit, always at least one. A
+// first edit that alone does not fit has its patch cut short and marked
+// Truncated.
+// docs, every doc of the proposal, stands in for the most a working copy's
+// "kept" list can add.
+func (s *Store) fitEdits(c *Changes, slug, head string, edits []Edit, docs []string) error {
+	dir := s.SlugPath(slug)
 	for i := range edits {
 		e := &edits[i]
 		var err error
 		if e.Files, e.Patch, err = s.commitDiff(e.Commit, slug); err != nil {
-			return nil, err
+			return err
 		}
-		b, err := json.Marshal(e)
-		if err != nil {
-			return nil, err
-		}
-		if size+len(b) <= changesLimit {
-			size += len(b)
+		c.show(edits, i+1, head, dir)
+		if printedSize(c, docs) <= changesLimit {
 			continue
 		}
 		if i > 0 {
-			return edits[:i], nil
+			c.show(edits, i, head, dir)
+			return nil
 		}
-		cut := max(changesLimit-(len(b)-len(e.Patch)), 0)
-		if j := strings.LastIndexByte(e.Patch[:cut], '\n'); j >= 0 {
+		// The longest prefix of the patch that fits. JSON escaping can print
+		// a byte as six, so search rather than subtract.
+		patch := e.Patch
+		e.Truncated = true
+		cut := sort.Search(len(patch)+1, func(n int) bool {
+			e.Patch = patch[:n]
+			c.show(edits, 1, head, dir)
+			return printedSize(c, docs) > changesLimit
+		}) - 1
+		cut = max(cut, 0)
+		if j := strings.LastIndexByte(patch[:cut], '\n'); j >= 0 {
 			cut = j + 1
 		}
-		e.Patch, e.Truncated = strings.ToValidUTF8(e.Patch[:cut], ""), true
-		return edits[:1], nil
+		e.Patch = strings.ToValidUTF8(patch[:cut], "")
+		c.show(edits, 1, head, dir)
+		return nil
 	}
-	return edits, nil
+	c.show(edits, len(edits), head, dir)
+	return nil
+}
+
+// show sets c to the first n of edits, with To, Remaining and Next to match;
+// dir is where the docs are.
+func (c *Changes) show(edits []Edit, n int, head, dir string) {
+	c.Edits, c.To, c.Remaining = edits[:n], head, len(edits)-n
+	if n < len(edits) {
+		c.To = edits[n-1].Commit
+	}
+	c.SetNext(dir)
+}
+
+// SetNext sets Next from Edits and Remaining; dir is where the docs are, the
+// proposal folder or a sandbox's working copy.
+func (c *Changes) SetNext(dir string) {
+	var next []string
+	if len(c.Edits) == 1 && c.Edits[0].Truncated {
+		next = append(next, fmt.Sprintf("the patch of edit %s passes the %d-byte output limit and is partial: read the current text of the docs it names in %s", c.Edits[0].Commit, changesLimit, dir))
+	}
+	if c.Remaining > 0 {
+		next = append(next, fmt.Sprintf("%d more %s did not fit in this output: run af proposal changes again to see %s", c.Remaining, plural(c.Remaining, "edit", "edits"), plural(c.Remaining, "it", "them")))
+	}
+	c.Next = strings.Join(next, "; ")
+}
+
+// printedSize bounds what the CLI prints for c: the --json envelope, which
+// indents it one level deeper than plain output and keeps HTML escaping, with
+// docs as the working copy's "kept" list.
+func printedSize(c *Changes, docs []string) int {
+	var out struct {
+		Data struct {
+			*Changes
+			Kept []string `json:"kept"`
+		} `json:"data"`
+		Error any `json:"error"`
+	}
+	out.Data.Changes, out.Data.Kept = c, docs
+	b, err := json.MarshalIndent(out, "", "  ")
+	if err != nil {
+		return math.MaxInt
+	}
+	return len(b)
 }
 
 func plural(n int, one, many string) string {

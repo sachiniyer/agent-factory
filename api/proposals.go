@@ -216,10 +216,10 @@ var proposalChangesCmd = &cobra.Command{
 	Long: "Print every edit to this session's proposal since its cursor that the session did " +
 		"not checkpoint itself — edits by the user, by other editors, and by other sessions — " +
 		"then move the cursor. An empty edits array means nobody else changed the proposal. Output " +
-		"stops at about 30 KiB, oldest edits first: the cursor moves only past the edits printed, " +
-		"\"remaining\" counts the rest, and running changes again prints them. An edit whose patch " +
-		"alone passes the limit is printed cut short with \"truncated\": true; read the files it " +
-		"names for the whole edit. In a " +
+		"stays under about 28,000 bytes, oldest edits first: the cursor moves only past the edits " +
+		"printed, \"remaining\" counts the rest, and running changes again prints them. An edit " +
+		"that alone passes the limit is printed with a partial patch and \"truncated\": true; the " +
+		"docs it names hold their current text. In a " +
 		"sandbox session the edits are also pulled into the working copy, except into a doc with " +
 		"uncheckpointed edits: \"kept\" lists those, and the next checkpoint merges them.",
 	Args: cobra.NoArgs,
