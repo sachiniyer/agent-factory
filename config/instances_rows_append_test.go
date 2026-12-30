@@ -87,3 +87,47 @@ func TestAppendRepoInstanceRow_NilRowWritesNothing(t *testing.T) {
 	require.Equal(t, before, repoFileBytes(t, "same"))
 	require.Equal(t, sig, statRepoFileSignature(mustRepoPath(t, "same")))
 }
+
+// ReplaceCurrentRepoInstanceRows refuses, untouched, every file
+// AppendRepoInstanceRow refuses, so its caller's whole-file writer keeps them;
+// a current file gets the replacement with the whole-file writer's bytes.
+func TestReplaceCurrentRepoInstanceRows_RefusesWhatItCannotProveCurrent(t *testing.T) {
+	t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
+	legacy, err := json.Marshal(rowsFixture(3))
+	require.NoError(t, err)
+	for name, content := range map[string][]byte{"missing": nil, "empty": {}, "legacy": legacy, "torn": []byte(`{"schema_version": 1, "instances": [{"title": `)} {
+		path := mustRepoPath(t, name)
+		require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o755))
+		if content != nil {
+			require.NoError(t, os.WriteFile(path, content, 0o644))
+		}
+		called := false
+		_, err := ReplaceCurrentRepoInstanceRows(name, func([]InstanceRowKey) (map[int]json.RawMessage, error) {
+			called = true
+			return map[int]json.RawMessage{0: json.RawMessage(`{"title":"x"}`)}, nil
+		})
+		require.True(t, errors.Is(err, ErrInstanceRowsNotCurrent), "%s: got %v", name, err)
+		require.False(t, called, "%s: fn must not run", name)
+		after, rerr := os.ReadFile(path)
+		if content == nil {
+			require.True(t, os.IsNotExist(rerr), "%s: nothing may be created", name)
+			continue
+		}
+		require.NoError(t, rerr)
+		require.Equal(t, content, after, "%s: the file must be left as it was", name)
+	}
+
+	rows := rowsFixture(3000)
+	saveRows(t, "current", rows)
+	newRow := map[string]any{"id": "id-7", "title": "renamed <row>", "status": 0, "tabs": []any{}}
+	raw, err := json.Marshal(newRow)
+	require.NoError(t, err)
+	w, err := ReplaceCurrentRepoInstanceRows("current", func([]InstanceRowKey) (map[int]json.RawMessage, error) {
+		return map[int]json.RawMessage{7: raw}, nil
+	})
+	require.NoError(t, err)
+	rows[7] = newRow
+	saveRows(t, "whole", rows)
+	require.Equal(t, string(repoFileBytes(t, "whole")), string(repoFileBytes(t, "current")))
+	require.Equal(t, repoFileBytes(t, "current"), w.Data)
+}

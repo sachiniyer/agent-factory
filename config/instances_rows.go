@@ -77,6 +77,17 @@ func AppendRepoInstanceRow(repoID string, fn func(keys []InstanceRowKey) (json.R
 	})
 }
 
+// ReplaceCurrentRepoInstanceRows is UpdateRepoInstanceRows for a file it can
+// prove current (#8861). Any other file it refuses with
+// ErrInstanceRowsNotCurrent before calling fn, as AppendRepoInstanceRow does,
+// so the caller's whole-file writer keeps deciding and writing those files.
+func ReplaceCurrentRepoInstanceRows(repoID string, fn func(keys []InstanceRowKey) (map[int]json.RawMessage, error)) (InstanceRowsWrite, error) {
+	return rewriteRepoInstanceRows(repoID, true, func(keys []InstanceRowKey, _ []json.RawMessage) (map[int]json.RawMessage, json.RawMessage, error) {
+		replacements, err := fn(keys)
+		return replacements, nil, err
+	})
+}
+
 // updateRepoInstanceRows is UpdateRepoInstanceRows with each stored row's
 // bytes beside its key, for a writer that patches a field the key does not
 // carry.
@@ -89,7 +100,8 @@ func updateRepoInstanceRows(repoID string, fn func(keys []InstanceRowKey, rows [
 
 // rewriteRepoInstanceRows is the body of both row writers: fn returns the
 // replacement rows by index and a row to append. appendOnly refuses a file
-// that is not provably current, before fn runs.
+// that is not provably current, before fn runs; it does not stop fn from
+// replacing rows (ReplaceCurrentRepoInstanceRows).
 func rewriteRepoInstanceRows(repoID string, appendOnly bool, fn func(keys []InstanceRowKey, rows []json.RawMessage) (map[int]json.RawMessage, json.RawMessage, error)) (InstanceRowsWrite, error) {
 	path, err := repoInstancesPath(repoID)
 	if err != nil {
