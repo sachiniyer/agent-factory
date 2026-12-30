@@ -65,6 +65,15 @@ path filled in:
 
 An empty `edits` array means that nobody else changed the proposal.
 
+Output stops at about 30 KiB, because an agent's shell cuts longer output. The
+edits come oldest first, and `changes` prints those that fit, always at least
+one. `to` is then the last edit printed, and the cursor moves only that far.
+`remaining` counts the edits left and `next` says to run `changes` again;
+neither appears when everything fits. An edit whose patch alone passes the
+limit is printed cut short with `"truncated": true`, and `next` says to read
+the files it names for the whole edit. The working copy in a sandbox session
+follows the same rule.
+
 ### Errors
 
 - No session found: "af proposal changes needs a session: run it inside an af

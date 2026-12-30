@@ -1,6 +1,7 @@
 package proposal
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os/exec"
@@ -294,19 +295,33 @@ type Edit struct {
 	At      string   `json:"at"`
 	Files   []string `json:"files"`
 	Patch   string   `json:"patch"`
+	// Truncated means the patch alone passed changesLimit and was cut short;
+	// the files it names hold the whole edit.
+	Truncated bool `json:"truncated,omitempty"`
 }
+
+// changesLimit is about how much one changes call prints (#8965). An agent's
+// shell cuts longer output, and the cursor would already have moved past
+// whatever it cut.
+const changesLimit = 30 << 10
 
 // Changes is the result of Store.Changes.
 type Changes struct {
-	Slug  string `json:"slug"`
-	From  string `json:"from"`
-	To    string `json:"to"`
-	Edits []Edit `json:"edits"`
+	Slug string `json:"slug"`
+	From string `json:"from"`
+	To   string `json:"to"`
+	// Remaining counts the edits past To that did not fit under
+	// changesLimit; Next says to run changes again for them.
+	Remaining int    `json:"remaining,omitempty"`
+	Next      string `json:"next,omitempty"`
+	Edits     []Edit `json:"edits"`
 }
 
-// ChangesOf snapshots external edits, returns every commit since the session's
-// cursor that touches its proposal and is not its own agent commit, and moves
-// the cursor to HEAD. want names the proposal the caller holds (empty is the
+// ChangesOf snapshots external edits, returns the commits since the session's
+// cursor that touch its proposal and are not its own agent commits, and moves
+// the cursor past them. It returns them oldest first and stops at the last
+// that fits under changesLimit, at least one; the cursor then stops there and
+// Remaining counts the rest. want names the proposal the caller holds (empty is the
 // attached one): when the session is attached to another, nothing is
 // snapshotted and the cursor stays.
 func (s *Store) ChangesOf(sessionID, want string) (*Changes, error) {
@@ -331,14 +346,27 @@ func (s *Store) ChangesOf(sessionID, want string) (*Changes, error) {
 		if err != nil {
 			return err
 		}
-		edits, err := s.unseen(slug, sessionID, cursor, head, true)
+		edits, err := s.unseen(slug, sessionID, cursor, head, false)
 		if err != nil {
 			return err
 		}
-		if _, err := s.git(nil, "update-ref", cursorRefPrefix+sessionID, head); err != nil {
+		res = &Changes{Slug: slug, From: cursor, To: head}
+		if res.Edits, err = s.fitEdits(slug, edits); err != nil {
 			return err
 		}
-		res = &Changes{Slug: slug, From: cursor, To: head, Edits: edits}
+		var next []string
+		if len(res.Edits) == 1 && res.Edits[0].Truncated {
+			next = append(next, fmt.Sprintf("the patch of edit %s alone passes %d KiB and was cut short: read the files it names for the whole edit", res.Edits[0].Commit, changesLimit>>10))
+		}
+		if n := len(res.Edits); n < len(edits) {
+			res.To = res.Edits[n-1].Commit
+			res.Remaining = len(edits) - n
+			next = append(next, fmt.Sprintf("%d more %s did not fit in this output: run af proposal changes again to see %s", res.Remaining, plural(res.Remaining, "edit", "edits"), plural(res.Remaining, "it", "them")))
+		}
+		res.Next = strings.Join(next, "; ")
+		if _, err := s.git(nil, "update-ref", cursorRefPrefix+sessionID, res.To); err != nil {
+			return err
+		}
 		return nil
 	})
 	return res, err
@@ -486,6 +514,45 @@ func (s *Store) unseen(slug, sessionID, from, to string, withDiff bool) ([]Edit,
 		edits = append(edits, e)
 	}
 	return edits, nil
+}
+
+// fitEdits fills in the diffs of edits, oldest first, and returns the ones
+// that fit under changesLimit, always at least one. A first edit that alone
+// passes the limit has its patch cut short and marked Truncated.
+func (s *Store) fitEdits(slug string, edits []Edit) ([]Edit, error) {
+	size := 0
+	for i := range edits {
+		e := &edits[i]
+		var err error
+		if e.Files, e.Patch, err = s.commitDiff(e.Commit, slug); err != nil {
+			return nil, err
+		}
+		b, err := json.Marshal(e)
+		if err != nil {
+			return nil, err
+		}
+		if size+len(b) <= changesLimit {
+			size += len(b)
+			continue
+		}
+		if i > 0 {
+			return edits[:i], nil
+		}
+		cut := max(changesLimit-(len(b)-len(e.Patch)), 0)
+		if j := strings.LastIndexByte(e.Patch[:cut], '\n'); j >= 0 {
+			cut = j + 1
+		}
+		e.Patch, e.Truncated = strings.ToValidUTF8(e.Patch[:cut], ""), true
+		return edits[:1], nil
+	}
+	return edits, nil
+}
+
+func plural(n int, one, many string) string {
+	if n == 1 {
+		return one
+	}
+	return many
 }
 
 func (s *Store) commitDiff(commit, slug string) ([]string, string, error) {
