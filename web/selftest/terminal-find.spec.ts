@@ -1,5 +1,5 @@
 import { expect, test, type APIRequestContext, type Browser, type Page, type TestInfo } from "@playwright/test";
-import { decode, Op } from "../src/frame.js";
+import { decode, encode, Op, repaintFrame } from "../src/frame.js";
 import { leavePageAndCleanup } from "./phone-keybar.js";
 
 // #8954: find text in a terminal, end to end against a real daemon. The
@@ -29,7 +29,7 @@ function recordStream(page: Page): () => Sent {
   return () => ({ ...sent });
 }
 
-async function setup(browser: Browser, request: APIRequestContext, viewport: { width: number; height: number }, phone = false, routed = false) {
+async function setup(browser: Browser, request: APIRequestContext, viewport: { width: number; height: number }, phone = false, routed = false, prepare?: (page: Page) => Promise<void>) {
   // routed: the test answers the chunk's request itself, which a service
   // worker would otherwise serve out of page.route's sight (WebKit).
   const ctx = await browser.newContext({ viewport, ...(phone ? { hasTouch: true, isMobile: true } : {}), ...(routed ? { serviceWorkers: "block" as const } : {}) });
@@ -38,6 +38,7 @@ async function setup(browser: Browser, request: APIRequestContext, viewport: { w
   const created = await (await request.post("/v1/CreateSession", { data: { repo_path: process.env.AF_MOCK_REPO, title_base: "probe-echo-find" } })).json();
   expect(created.error).toBeFalsy();
   const id = created.data.instance.id as string;
+  await prepare?.(page);
   await page.goto(`/#/session/${encodeURIComponent(id)}`);
   await expect(page.locator(".af-pane-host .xterm").first()).toBeVisible();
   await expect(page.locator(".af-pane-host").first()).toContainText("AF_SELFTEST_READY");
@@ -233,6 +234,20 @@ test("#8954 while the find chunk loads no key reaches the program; Escape cancel
     await page.waitForTimeout(300);
     expect(sent().input, "no key typed during the load reaches the program").toBe(before.input);
     await box(page).press("Escape");
+
+    // A paste from the context menu while it loads (#8956): the box's too.
+    await reload();
+    before = sent();
+    await page.keyboard.press("Control+Shift+F");
+    await textarea(page).evaluate((el) => {
+      const data = new DataTransfer();
+      data.setData("text/plain", "pasted-kq");
+      el.dispatchEvent(new ClipboardEvent("paste", { clipboardData: data, bubbles: true, cancelable: true }));
+    });
+    await expect(box(page)).toHaveValue("pasted-kq", { timeout: 10_000 });
+    await page.waitForTimeout(300);
+    expect(sent().input, "a paste during the load does not reach the program").toBe(before.input);
+    await box(page).press("Escape");
   } finally {
     await page.unroute(chunk).catch(() => {});
     await done();
@@ -268,6 +283,71 @@ test("#8954 new output never changes a selection the user made while the bar is 
     await page.waitForTimeout(500);
     expect(await selectionBoxes(page), "the user's selection is still theirs").toEqual(chosen);
     await expect(note(page)).toBeHidden();
+  } finally {
+    await done();
+  }
+});
+
+test("#8956 a selection that starts at the current match but ends further on is still the user's", async ({ browser, request }) => {
+  const { page, done, id } = await setup(browser, request, { width: 1280, height: 800 });
+  try {
+    await typeLines(page, [`${WORD} one`, `${WORD} drag across this line`]);
+    await page.keyboard.press("Control+Shift+F");
+    await box(page).fill(WORD);
+    await expect(count(page)).toHaveText("1 of 2");
+    // The user drags from the current match's first cell well past its end.
+    const line = page.locator(".af-pane-host .xterm-rows > div", { hasText: "drag across this line" }).first();
+    const r = (await line.boundingBox())!;
+    await page.mouse.move(r.x + 2, r.y + r.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(r.x + 200, r.y + r.height / 2, { steps: 5 });
+    await page.mouse.up();
+    const chosen = await selectionBoxes(page);
+    expect(chosen.length).toBeGreaterThan(0);
+    const prompt = await (await request.post("/v1/SendPrompt", { data: { id, title: "", repo_id: "", prompt: `${WORD} three` } })).json();
+    expect(prompt.error).toBeFalsy();
+    await expect(count(page)).toHaveText("2 of 3");
+    await page.waitForTimeout(500);
+    expect(await selectionBoxes(page), "not shrunk to the match").toEqual(chosen);
+  } finally {
+    await done();
+  }
+});
+
+test("#8956 the terminal's reply to a status query does not let output move the view the bar holds", async ({ browser, request }) => {
+  // The stream is routed so the test can write output the way the daemon
+  // would: tmux answers a program's ESC[6n itself, so only the browser's own
+  // xterm can be asked. Repaint frames are rendered but not counted.
+  let inject = (_text: string): void => {};
+  let input = "";
+  const { page, done } = await setup(browser, request, { width: 1280, height: 800 }, false, false, (p) =>
+    p.routeWebSocket((url) => url.pathname.endsWith("/stream"), (ws) => {
+      const server = ws.connectToServer();
+      ws.onMessage((m) => {
+        if (typeof m !== "string") {
+          const f = decode(new Uint8Array(m));
+          if (f.op === Op.Input) input += new TextDecoder().decode(f.data);
+        }
+        server.send(m);
+      });
+      server.onMessage((m) => ws.send(m));
+      inject = (text) => ws.send(Buffer.from(encode(repaintFrame(new TextEncoder().encode(text)))));
+    }));
+  try {
+    await typeLines(page, [`${WORD} here`]);
+    await page.keyboard.press("Control+Shift+F");
+    await box(page).fill(WORD);
+    await expect(count(page)).toHaveText("1 of 1");
+    await page.waitForTimeout(300);
+    const top = () => page.locator(".af-pane-host .xterm-viewport").first().evaluate((el) => el.scrollTop);
+    const held = await top();
+    const before = input.length;
+    inject("\x1b[6n");
+    // eslint-disable-next-line no-control-regex
+    await expect.poll(() => input.slice(before), { message: "xterm answers the query" }).toMatch(/\x1b\[\d+;\d+R/);
+    inject(Array.from({ length: 80 }, (_, i) => `\r\nscrolled ${i}`).join(""));
+    await page.waitForTimeout(500);
+    expect(await top(), "the view stays where the bar holds it").toBe(held);
   } finally {
     await done();
   }

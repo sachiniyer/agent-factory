@@ -15,6 +15,7 @@
 import { SearchAddon, type ISearchOptions } from "@xterm/addon-search";
 import type { IDisposable, IMarker, Terminal } from "@xterm/xterm";
 import { TERMINAL_ANSI } from "./terminal_ansi.js";
+import { isUserInput } from "./user-input.js";
 import { atOldest, findCount, findNote, isFindChord, wrapped, type Cell, type FindState } from "./terminal_find_words.js";
 
 export const LIMIT = 1000;
@@ -109,8 +110,9 @@ export function openFindBar(h: FindHost): FindBar {
   // starts from a selection, such as the match an earlier bar left selected.
   let fresh = true;
   // The current match, by a marker on its line so a trim of the oldest lines
-  // moves it rather than leaving it pointing at another line.
-  let current: { marker: IMarker | undefined; y: number; x: number } | null = null;
+  // moves it rather than leaving it pointing at another line; its end as rows
+  // below its start and a column.
+  let current: { marker: IMarker | undefined; y: number; x: number; rows: number; endX: number } | null = null;
   // The top line of the view the bar holds; output must not move it.
   let pin: IMarker | undefined;
   // How far the terminal is lifted on a phone so the current match clears the
@@ -125,14 +127,16 @@ export function openFindBar(h: FindHost): FindBar {
   const remember = (): void => {
     current?.marker?.dispose();
     const sel = term.getSelectionPosition();
-    current = sel ? { marker: lineMarker(sel.start.y), y: sel.start.y, x: sel.start.x } : null;
+    current = sel ? { marker: lineMarker(sel.start.y), y: sel.start.y, x: sel.start.x, rows: sel.end.y - sel.start.y, endX: sel.end.x } : null;
   };
   /** The current match's line now, or -1 once its line has left the buffer. */
   const currentLine = (): number =>
     !current ? -1 : current.marker ? (current.marker.isDisposed ? -1 : current.marker.line) : current.y;
-  /** Whether a selection is the bar's own: the current match, not the user's. */
-  const isCurrent = (sel: { start: Cell } | undefined): boolean =>
-    !!sel && !!current && sel.start.y === currentLine() && sel.start.x === current.x;
+  /** Whether a selection is the bar's own: the current match, not the user's,
+   *  which may start where it does and end further on (#8956). */
+  const isCurrent = (sel: { start: Cell; end: Cell } | undefined): boolean =>
+    !!sel && !!current && sel.start.y === currentLine() && sel.start.x === current.x &&
+    sel.end.y - sel.start.y === current.rows && sel.end.x === current.endX;
   /** Selects the current match again, so the addon steps from it and not from
    *  a selection the user made; with no current match, from the newest. */
   const anchor = (query: string): void => {
@@ -273,8 +277,9 @@ export function openFindBar(h: FindHost): FindBar {
       // recounted until it does.
       scheduleRecount();
     }),
-    // Typing into the terminal follows its output again.
-    term.onData(() => { pin?.dispose(); pin = undefined; }),
+    // Typing into the terminal follows its output again; the terminal's own
+    // replies, such as to a cursor position query, are not typing (#8956).
+    term.onData((data) => { if (isUserInput(data, false)) { pin?.dispose(); pin = undefined; } }),
     term.onResize(() => scheduleRecount()),
     term.buffer.onBufferChange(() => { paint(); scheduleRecount(); }),
   ];
