@@ -53,16 +53,6 @@ func TestWorkspaceIsolation_MirroredWebTabIsSandboxed(t *testing.T) {
 	}
 }
 
-// A web tab's own per-tab preview origin is separate from everything by design and
-// keeps the real origin its app needs.
-func TestWorkspaceIsolation_PreviewOriginWebTabKeepsItsOrigin(t *testing.T) {
-	m, previewAddr, _, sid, tid := startPreviewDaemon(t)
-	resp := previewHostGet(t, previewHTTPClient(), previewAddr, previewHostOf(t, m, previewAddr, sid, tid), "/")
-	defer func() { _ = resp.Body.Close() }()
-	require.Equal(t, http.StatusOK, resp.StatusCode)
-	assert.False(t, hasSandboxCSP(resp.Header), "%v", resp.Header.Values("Content-Security-Policy"))
-}
-
 // vscodeProxyRecorder is getVSCodeProxy returning the whole response.
 func vscodeProxyRecorder(t *testing.T, mux *http.ServeMux, id, tabID, sub string) *httptest.ResponseRecorder {
 	t.Helper()

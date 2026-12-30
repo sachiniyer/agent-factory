@@ -159,7 +159,6 @@ func TestHostGuard_RefusesLocalhostSubdomains(t *testing.T) {
 		"Editor.LOCALHOST",
 		"evil.localhost.",
 		forged + ":" + port,
-		previewTabHostLabel("secret", "sid", "tid") + previewHostSuffix + ":8444",
 		editorOriginLabel("secret", "sid") + previewHostSuffix,
 		previewProbeLabel + previewHostSuffix,
 	} {
@@ -364,8 +363,8 @@ func TestHostGuard_PreviewListenerRefusesForeignHosts(t *testing.T) {
 	m, previewAddr, _, sid, tid := startPreviewDaemon(t)
 	client := previewHTTPClient()
 	minted := previewHostOf(t, m, previewAddr, sid, tid)
-	require.Equal(t, http.StatusOK, previewHostStatus(t, client, previewAddr, minted, "/"),
-		"the minted per-tab *.localhost origin is served")
+	require.True(t, pastPreviewGate(readAllString(t, previewHostGet(t, client, previewAddr, minted, "/"))),
+		"the minted editor *.localhost origin is served")
 	forgedResp := previewHostGet(t, client, previewAddr,
 		"af"+strings.Repeat("a", previewLabelEncoding.EncodedLen(previewLabelBytes))+previewHostSuffix, "/")
 	forgedBody := readAllString(t, forgedResp)
@@ -380,7 +379,7 @@ func TestHostGuard_PreviewListenerRefusesForeignHosts(t *testing.T) {
 	} {
 		status, _, body := hostDo(t, previewAddr, rt.method, foreign, rt.path, rt.body)
 		assert.Equal(t, http.StatusNotFound, status, "%s %s", rt.method, rt.path)
-		assert.Contains(t, body, "web-tab preview origin")
+		assert.Contains(t, body, "af preview origin")
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
