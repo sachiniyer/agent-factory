@@ -277,6 +277,9 @@ type Options struct {
 	// binaryVersion reports the version of the af binary at a path; defaults
 	// to execBinaryVersion.
 	binaryVersion func(path string) (string, error)
+	// tailscaleServeStatus returns `tailscale serve status --json` for the
+	// tab-port row (#8947); defaults to execTailscaleServeStatus.
+	tailscaleServeStatus func() ([]byte, error)
 
 	// Escalation windows for --fix kills; default to 2s/2s.
 	killGrace    time.Duration
@@ -495,6 +498,9 @@ func (o *Options) applyDefaults() error {
 	}
 	if o.binaryVersion == nil {
 		o.binaryVersion = execBinaryVersion
+	}
+	if o.tailscaleServeStatus == nil {
+		o.tailscaleServeStatus = execTailscaleServeStatus
 	}
 	return nil
 }

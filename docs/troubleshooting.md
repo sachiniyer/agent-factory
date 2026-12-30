@@ -35,6 +35,13 @@ that accumulate silently rather than failing loudly:
   a second daemon on this home, an autostart unit launching a different `af`
   binary than yours, several installs at different versions, sockets left behind
   with nobody answering;
+- tab ports behind `tailscale serve`: when it forwards af's web UI but not
+  every port of `network.tab_origin_ports`, or af is on its default pool (which
+  is offered only at a loopback address), doctor names the missing ports and
+  prints the `tailscale serve` line the web UI shows. It only reads
+  `tailscale serve status --json`, never changes it, and says nothing when
+  `tailscale` is absent, errors or times out. A warning, never a failure, and
+  `--fix` leaves it alone;
 - remote-hook setup for the current repo, and pinned host-key directories under
   `hook-hosts/` that no session owns;
 - interrupted kills marked `kill needs operator` — the occupant at the recorded
