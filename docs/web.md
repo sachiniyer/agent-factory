@@ -745,11 +745,15 @@ You stay on the page. The box says what happened:
 - **Delivered to the agent**: the box is cleared.
 - **Sent, but af could not confirm delivery**: the agent may have it. Check the
   Agent tab before sending it again.
-- **Not delivered**: with the reason. Your text stays in the box.
+- **Not delivered**: af refused it before sending anything, with the reason.
+  Your text stays in the box.
 
-While a session's host is not answering, af holds the message and the box says
-"Waiting for the session to answer · nothing has been sent yet". **Esc** or
-**Close** closes the box and keeps what you typed for that tab until you reload
+Any other error, such as a dropped connection or a failure partway through,
+reads as "could not confirm delivery" with the error, because the message may
+have arrived. While a send takes a while the box says "Waiting for the session
+to answer…". Closing the box does not stop a send: open it again to see it
+still sending, and then its result. **Esc** or **Close** closes the box and
+keeps what you typed for that tab until you reload
 the page. The microphone in the box types into it, as it does in a terminal, and
 never sends by itself. Closing the box stops it.
 

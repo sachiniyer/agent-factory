@@ -151,3 +151,35 @@ for (const width of [320, 390]) {
     await page.locator(".af-tell-close").click();
   });
 }
+
+test("#8952 a send in flight survives closing and reopening the box, with Send off, then shows its result", async ({ page, request }) => {
+  await openWebTab(page, request);
+  let release!: () => void;
+  const held = new Promise<void>((r) => { release = r; });
+  let calls = 0;
+  await page.route("**/v1/SendPrompt", async (route) => {
+    calls += 1;
+    await held;
+    await route.fulfill(reply("delivered"));
+  });
+  await page.locator(".af-webpane-tell").click();
+  const text = page.locator(".af-tell textarea");
+  await text.fill("The footer covers the button");
+  await page.keyboard.press("Enter");
+  await expect(page.locator(".af-tell-status")).toHaveText("Sending…");
+  await expect(page.locator(".af-tell-send")).toBeDisabled();
+  await page.keyboard.press("Escape");
+  await expect(page.locator(".af-tell")).toHaveCount(0);
+
+  await page.locator(".af-webpane-tell").click();
+  await expect(page.locator(".af-tell-status")).toHaveText(/Sending…|Waiting for the session to answer…/);
+  await expect(page.locator(".af-tell-send")).toBeDisabled();
+  await expect(text).toHaveValue("The footer covers the button");
+  await page.keyboard.press("Enter");
+  release();
+  await expect(page.locator(".af-tell-status")).toHaveText("Delivered to the agent");
+  await expect(page.locator(".af-tell-send")).toBeEnabled();
+  await expect(text).toHaveValue("");
+  expect(calls, "the reopened box must not send the text a second time").toBe(1);
+  await page.locator(".af-tell-close").click();
+});

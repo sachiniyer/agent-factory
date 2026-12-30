@@ -77,12 +77,21 @@ export function tellPrefix(name: string, address: string): string {
   return tab ? `About the web tab "${tab}" (opened at ${at}):` : `About a web tab (opened at ${at}):`;
 }
 
+/** The phrase the daemon puts in every refusal made before anything was sent. */
+export const NOT_DELIVERED_MARKER = "prompt not delivered";
+const UNCONFIRMED = "Sent, but af could not confirm delivery · check the Agent tab before sending it again";
+
 export type TellOutcome = { status: string } | { error: string };
 
 /** How the box words a send's result, and whether the text goes. */
 export function tellResult(outcome: TellOutcome): { text: string; clear: boolean } {
   if ("error" in outcome) {
-    return { text: `Not delivered · ${outcome.error || "the daemon refused the message"}`, clear: false };
+    // Only the daemon's own pre-flight refusals prove nothing reached the
+    // agent: they carry its "prompt not delivered" marker (daemon/delivery.go
+    // notDeliveredMarker). A failure after the send began, or a lost reply,
+    // may have landed, as the CLI's could-not-confirm says for the same errors.
+    if (outcome.error.includes(NOT_DELIVERED_MARKER)) return { text: `Not delivered · ${outcome.error}`, clear: false };
+    return { text: `${UNCONFIRMED}${outcome.error ? ` · ${outcome.error}` : ""}`, clear: false };
   }
   switch (outcome.status) {
     case "delivered":
@@ -92,14 +101,56 @@ export function tellResult(outcome: TellOutcome): { text: string; clear: boolean
     default:
       // sent-unverified, could-not-confirm, and anything a newer daemon adds:
       // none of them claims delivery.
-      return { text: "Sent, but af could not confirm delivery · check the Agent tab before sending it again", clear: false };
+      return { text: UNCONFIRMED, clear: false };
   }
 }
 
-/** Shown once a send has waited this long: the daemon holds a send to a host
- *  that is not answering, and sends nothing until it does. */
+/** Shown once a send has waited this long. The browser cannot tell a send the
+ *  daemon holds for a host that is not answering from one still being
+ *  delivered and checked, so the words claim neither. */
 export const HELD_MS = 3000;
-export const HELD_TEXT = "Waiting for the session to answer · nothing has been sent yet";
+export const HELD_TEXT = "Waiting for the session to answer…";
+
+/** A tab's send, which outlives the box that started it: a box opened while
+ *  it is in flight shows it sending, with Send off, and then its result. */
+interface SendState {
+  busy: boolean;
+  status: string;
+  /** The text that went, once delivered: an open box clears it if unchanged. */
+  cleared: string | null;
+  listeners: Set<() => void>;
+}
+const sends = new Map<string, SendState>();
+
+export function sendState(key: string): SendState {
+  let state = sends.get(key);
+  if (!state) sends.set(key, (state = { busy: false, status: "", cleared: null, listeners: new Set() }));
+  return state;
+}
+
+function update(state: SendState, change: Partial<SendState>): void {
+  Object.assign(state, change);
+  for (const listener of state.listeners) listener();
+}
+
+/** Sends `message` for the tab `key`, unless one is already in flight there. */
+export async function sendFor(key: string, message: string, d: TellDeps): Promise<void> {
+  const state = sendState(key);
+  if (state.busy) return;
+  update(state, { busy: true, status: "Sending…", cleared: null });
+  const held = setTimeout(() => { if (state.busy) update(state, { status: HELD_TEXT }); }, HELD_MS);
+  let result: { text: string; clear: boolean };
+  try {
+    const reply = await d.send(`${tellPrefix(d.name, d.address)}\n${message}`);
+    result = tellResult({ status: reply.status ?? "" });
+  } catch (e) {
+    result = tellResult({ error: e instanceof Error ? e.message : String(e) });
+  }
+  clearTimeout(held);
+  // Only the text that went: anything typed since stays.
+  if (result.clear && drafts.get(key)?.trim() === message) drafts.delete(key);
+  update(state, { busy: false, status: result.text, cleared: result.clear ? message : null });
+}
 
 export function openTellBox(host: HTMLElement, d: TellDeps): TellHandle {
   const box = document.createElement("div");
@@ -168,30 +219,19 @@ export function openTellBox(host: HTMLElement, d: TellDeps): TellHandle {
   text.addEventListener("input", () => { userInput(); changed(); });
   text.addEventListener("pointerdown", userInput);
 
-  let busy = false;
   let closed = false;
-  const submit = async (): Promise<void> => {
+  const state = sendState(d.key);
+  const paint = (): void => {
+    send.disabled = state.busy;
+    status.textContent = state.status;
+    if (state.cleared !== null && text.value.trim() === state.cleared) text.value = "";
+    state.cleared = null;
+  };
+  state.listeners.add(paint);
+  paint();
+  const submit = (): void => {
     const message = text.value.trim();
-    if (busy || message === "") return;
-    busy = true;
-    send.disabled = true;
-    status.textContent = "Sending…";
-    const held = setTimeout(() => { if (busy) status.textContent = HELD_TEXT; }, HELD_MS);
-    let result: { text: string; clear: boolean };
-    try {
-      const reply = await d.send(`${tellPrefix(d.name, d.address)}\n${message}`);
-      result = tellResult({ status: reply.status ?? "" });
-    } catch (e) {
-      result = tellResult({ error: e instanceof Error ? e.message : String(e) });
-    }
-    clearTimeout(held);
-    busy = false;
-    send.disabled = false;
-    // Only the text that went: anything typed since stays.
-    if (result.clear && drafts.get(d.key)?.trim() === message) drafts.delete(d.key);
-    if (closed) return;
-    status.textContent = result.text;
-    if (result.clear && text.value.trim() === message) text.value = "";
+    if (message !== "") void sendFor(d.key, message, d);
   };
 
   const handle: TellHandle = {
@@ -200,6 +240,7 @@ export function openTellBox(host: HTMLElement, d: TellDeps): TellHandle {
       if (closed) return;
       closed = true;
       changed();
+      state.listeners.delete(paint);
       for (const off of cleanup) off();
       box.remove();
       d.onClose();
@@ -207,9 +248,11 @@ export function openTellBox(host: HTMLElement, d: TellDeps): TellHandle {
   };
   text.addEventListener("keydown", (e) => {
     if (e.key !== "Escape") userInput();
-    if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
+    // Safari fires the Enter that commits an IME conversion after
+    // compositionend, with isComposing false and keyCode 229.
+    if (e.key === "Enter" && !e.shiftKey && !e.isComposing && e.keyCode !== 229) {
       e.preventDefault();
-      void submit();
+      submit();
     } else if (e.key === "Escape") {
       e.preventDefault();
       handle.close();
@@ -217,7 +260,7 @@ export function openTellBox(host: HTMLElement, d: TellDeps): TellHandle {
     // The box's keys are the box's: none reaches the app's own shortcuts.
     e.stopPropagation();
   });
-  send.addEventListener("click", () => void submit());
+  send.addEventListener("click", submit);
   close.addEventListener("click", () => handle.close());
   const voice = d.voiceButton("af-ghost af-term-voice af-tell-voice", () => (closed ? null : target));
   const cleanup = [voice.dispose];

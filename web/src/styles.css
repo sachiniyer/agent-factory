@@ -2360,6 +2360,9 @@ body[data-project-color] [data-af-theme="dark"] {
     position: fixed;
     bottom: var(--af-vv-bottom);
     padding-bottom: max(var(--af-space-2), env(safe-area-inset-bottom));
+    /* A landscape phone's notch and rounded corners, as the other full-width bars. */
+    padding-left: max(var(--af-space-2), env(safe-area-inset-left));
+    padding-right: max(var(--af-space-2), env(safe-area-inset-right));
   }
   .af-webpane-tell-label { display: none; }
 }

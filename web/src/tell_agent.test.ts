@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { ADDRESS_MAX, NAME_MAX, displayAddress, oneLine, tellPrefix, tellResult } from "./tell_agent.js";
+import { ADDRESS_MAX, HELD_TEXT, NAME_MAX, displayAddress, oneLine, sendFor, sendState, tellPrefix, tellResult, type TellDeps } from "./tell_agent.js";
 
 test("the prefix names the tab and the address it opened at", () => {
   assert.equal(tellPrefix("Preview", "http://localhost:3000/a?b=1#c"), 'About the web tab "Preview" (opened at http://localhost:3000/a?b=1#c):');
@@ -60,8 +60,48 @@ test("every send result is worded, and only a delivery clears the text", () => {
   const absent = tellResult({ status: "not-delivered" });
   assert.equal(absent.clear, false);
   assert.match(absent.text, /^Not delivered · /);
+});
+
+test("an error says Not delivered only when the daemon proves nothing was sent", () => {
+  // 1. A pre-flight refusal carries the daemon's marker.
   const refused = tellResult({ error: 'target session "x" is Lost; prompt not delivered' });
-  assert.equal(refused.clear, false);
-  assert.equal(refused.text, 'Not delivered · target session "x" is Lost; prompt not delivered');
-  assert.equal(tellResult({ error: "" }).text, "Not delivered · the daemon refused the message");
+  assert.deepEqual(refused, { text: 'Not delivered · target session "x" is Lost; prompt not delivered', clear: false });
+  // 2. A failure after the send began may have landed.
+  const midway = tellResult({ error: "failed to send prompt: exit status 1" });
+  assert.deepEqual(midway, { text: "Sent, but af could not confirm delivery · check the Agent tab before sending it again · failed to send prompt: exit status 1", clear: false });
+  // 3. A lost reply or a dropped connection may have landed too.
+  const transport = tellResult({ error: "cannot reach the daemon: Failed to fetch" });
+  assert.match(transport.text, /^Sent, but af could not confirm delivery · .* · cannot reach the daemon: Failed to fetch$/);
+  assert.equal(transport.clear, false);
+  assert.equal(tellResult({ error: "" }).text, "Sent, but af could not confirm delivery · check the Agent tab before sending it again");
+  assert.doesNotMatch(HELD_TEXT, /nothing|not sent|sent yet/i);
+});
+
+test("a tab's send outlives its box: one request at a time, and its result stays for the tab", async () => {
+  let release!: (reply: { status?: string }) => void;
+  const calls: string[] = [];
+  const deps = {
+    name: "Preview",
+    address: "http://localhost:5173/",
+    key: "s1/t1",
+    send: (prompt: string) => { calls.push(prompt); return new Promise<{ status?: string }>((r) => { release = r; }); },
+  } as unknown as TellDeps;
+  const state = sendState("s1/t1");
+  const seen: boolean[] = [];
+  state.listeners.add(() => seen.push(state.busy));
+  const first = sendFor("s1/t1", "hello", deps);
+  assert.equal(state.busy, true);
+  assert.equal(state.status, "Sending…");
+  // A box reopened mid-send cannot send it again.
+  await sendFor("s1/t1", "hello", deps);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0], 'About the web tab "Preview" (opened at http://localhost:5173/):\nhello');
+  // Another tab is independent.
+  assert.equal(sendState("s1/t2").busy, false);
+  release({ status: "delivered" });
+  await first;
+  assert.equal(state.busy, false);
+  assert.equal(state.status, "Delivered to the agent");
+  assert.equal(state.cleared, "hello");
+  assert.deepEqual(seen, [true, false]);
 });
