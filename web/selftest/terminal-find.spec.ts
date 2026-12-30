@@ -274,9 +274,13 @@ test("#8954 new output never changes a selection the user made while the bar is 
     await page.mouse.move(r.x + 120, r.y + r.height / 2, { steps: 5 });
     await page.mouse.up();
     // xterm draws the selection on a later frame (later still on WebKit): until it
-    // has, the boxes are the current match's, on another line.
-    await expect.poll(async () => (await selectionBoxes(page))[0]?.[1],
-      { message: "the user's selection is drawn, on the line the user chose" }).toBe(Math.round(r.y));
+    // has, the boxes are the current match's, on another line, or an in-between
+    // step of the drag. Wait for the whole drag (to x + 120, less a cell) on the
+    // line the user chose.
+    await expect.poll(async () => {
+      const first = (await selectionBoxes(page))[0];
+      return first !== undefined && first[1] === Math.round(r.y) && first[2] >= 110;
+    }, { message: "the user's whole drag is drawn, on the line the user chose" }).toBe(true);
     const chosen = await selectionBoxes(page);
     // New output arrives, from the daemon; the bar recounts when it pauses.
     const prompt = await (await request.post("/v1/SendPrompt", { data: { id, title: "", repo_id: "", prompt: `${WORD} three` } })).json();
@@ -307,9 +311,12 @@ test("#8956 a selection that starts at the current match but ends further on is 
     await page.mouse.move(r.x + 200, r.y + r.height / 2, { steps: 5 });
     await page.mouse.up();
     // xterm draws the drag on a later frame (later still on WebKit): until it has,
-    // the first row is still the match. Record the selection once it is wider.
+    // the first row is the match, or an in-between step of the drag that is already
+    // wider than it. Record the selection once the whole drag (to x + 200, less a
+    // cell) is drawn.
     await expect.poll(async () => (await selectionBoxes(page))[0]?.[2] ?? 0,
-      { message: "the dragged selection is drawn, wider than the match" }).toBeGreaterThan(match[2]);
+      { message: "the whole drag is drawn" }).toBeGreaterThanOrEqual(190);
+    expect(match[2], "the drag is wider than the match it starts at").toBeLessThan(190);
     const chosen = await selectionBoxes(page);
     const prompt = await (await request.post("/v1/SendPrompt", { data: { id, title: "", repo_id: "", prompt: `${WORD} three` } })).json();
     expect(prompt.error).toBeFalsy();
