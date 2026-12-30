@@ -907,12 +907,25 @@ export function railTree(state: AppState): TreeRow[] {
 /** Renders the paste-token login view, replacing the root's contents. */
 const loginDrafts = new WeakMap<HTMLElement, string>();
 export function renderLogin(root: HTMLElement, state: AppState, actions: Actions): void {
-  const draft = state.loginError || state.connecting || state.loginCondition
-    ? root.querySelector<HTMLInputElement>("#af-token")?.value ?? loginDrafts.get(root) ?? "" : "";
+  // A redraw while the paste form is on screen keeps what is in it: the text, the
+  // focus and the caret (#8958). Only a form that is not on screen falls back to
+  // the stored draft, and only under the conditions below, so a log out or a
+  // refused token (both arrive from a screen with no paste form) still gets an
+  // empty box.
+  const live = root.querySelector<HTMLInputElement>("#af-token");
+  const draft = live ? live.value
+    : state.loginError || state.connecting || state.loginCondition ? loginDrafts.get(root) ?? "" : "";
+  const focused = live !== null && document.activeElement === live;
+  const caret = focused ? { start: live.selectionStart, end: live.selectionEnd, dir: live.selectionDirection } : null;
   loginDrafts.set(root, draft);
   root.replaceChildren(loginView(state, actions));
   const input = root.querySelector<HTMLInputElement>("#af-token");
-  if (input) input.value = draft;
+  if (!input) return;
+  input.value = draft;
+  if (caret && !input.disabled) {
+    input.focus();
+    if (caret.start !== null && caret.end !== null) input.setSelectionRange(caret.start, caret.end, caret.dir ?? undefined);
+  }
 }
 
 /** Forgets the in-memory login draft for `root` so an auth-driven return to the

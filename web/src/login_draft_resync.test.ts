@@ -23,6 +23,10 @@ class MockEl extends EventTarget {
   children: (MockEl | string)[] = [];
   attrs = new Map<string, string>();
   value = "";
+  disabled = false;
+  selectionStart: number | null = null;
+  selectionEnd: number | null = null;
+  selectionDirection: "forward" | "backward" | "none" | null = null;
   constructor(tag: string) {
     super();
     this.tagName = tag;
@@ -33,6 +37,12 @@ class MockEl extends EventTarget {
   replaceChildren(...kids: (MockEl | string)[]): void {
     this.children = [];
     this.append(...kids);
+  }
+  focus(): void { doc.activeElement = this; }
+  setSelectionRange(start: number, end: number, dir?: "forward" | "backward" | "none"): void {
+    this.selectionStart = start;
+    this.selectionEnd = end;
+    this.selectionDirection = dir ?? "none";
   }
   setAttribute(k: string, v: string): void { this.attrs.set(k, v); }
   getAttribute(k: string): string | null { return this.attrs.get(k) ?? null; }
@@ -72,6 +82,7 @@ function descendants(el: MockEl, out: MockEl[] = []): MockEl[] {
 }
 
 const doc = Object.assign(new EventTarget(), {
+  activeElement: null as MockEl | null,
   documentElement: { getAttribute: () => null },
   createElement: (tag: string) => new MockEl(tag),
   createElementNS: (_ns: string, tag: string) => new MockEl(tag),
@@ -190,4 +201,60 @@ test("disconnect() clears the in-memory draft only on an auth rejection (wiring 
   assert.match(disconnect, /if \(loginError && root\) clearLoginDraft\(root\)/);
   // Sanity: disconnect still flips loginCondition to "expired" only for auth errors.
   assert.match(disconnect, /loginCondition: loginError \? "expired" : undefined/);
+});
+
+// #8958: any state change redraws the login view, and one landing while the paste
+// form is up (a few ms after load, say) used to swap in an empty box and drop the
+// focus, so the Connect that followed sent nothing.
+test("a redraw while the paste form is on screen keeps the typed token, the focus and the caret", () => {
+  const root = new MockEl("div");
+  render(root, baseState());
+  const typed = tokenInput(root)!;
+  typed.value = "pasted-token";
+  typed.focus();
+  typed.setSelectionRange(3, 7, "backward");
+
+  // A state change that leaves the login view as it was (none of loginError,
+  // connecting or loginCondition is set).
+  render(root, baseState({ themeChoice: "dark" } as Partial<AppState>));
+
+  const input = tokenInput(root)!;
+  assert.notEqual(input, typed, "the form was rebuilt");
+  assert.equal(input.value, "pasted-token");
+  assert.equal(doc.activeElement, input, "the new box has the focus");
+  assert.deepEqual([input.selectionStart, input.selectionEnd, input.selectionDirection], [3, 7, "backward"]);
+});
+
+test("a redraw does not take the focus for a box that did not have it", () => {
+  const root = new MockEl("div");
+  render(root, baseState());
+  tokenInput(root)!.value = "pasted-token";
+  doc.activeElement = null;
+
+  render(root, baseState());
+
+  assert.equal(tokenInput(root)!.value, "pasted-token");
+  assert.equal(doc.activeElement, null);
+});
+
+test("log out and a refused token still give an empty box after a token was typed and kept", () => {
+  // Typed, kept across a redraw, submitted, and the app is shown.
+  const signIn = (root: MockEl): void => {
+    render(root, baseState());
+    tokenInput(root)!.value = "kept-token";
+    render(root, baseState());
+    render(root, baseState({ connecting: true }));
+    root.replaceChildren(new MockEl("div"));
+  };
+
+  const loggedOut = new MockEl("div");
+  signIn(loggedOut);
+  render(loggedOut, baseState());
+  assert.equal(tokenInput(loggedOut)!.value, "", "a manual log out shows an empty box");
+
+  const refused = new MockEl("div");
+  signIn(refused);
+  clearDraft(refused);
+  render(refused, baseState({ loginError: "That token was rejected.", loginCondition: "expired" }));
+  assert.equal(tokenInput(refused)!.value, "", "a refused token is not put back");
 });
