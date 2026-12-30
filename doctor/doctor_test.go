@@ -107,6 +107,8 @@ func testOptionsWithHome(t *testing.T, home string, fix bool, pids ...int) Optio
 		// Likewise no in-repo config: the unknown-leaf check (#4599) would
 		// otherwise load the real repo's .agent-factory config.
 		inRepoUnknownLeaves: func() []config.InRepoUnknownLeaf { return nil },
+		// No tailscale (#8947): the tab-port row never runs the real binary.
+		tailscaleServeStatus: func() ([]byte, error) { return nil, exec.ErrNotFound },
 		// The skew checks (#1044) all reach for real machine state, so they
 		// are defaulted here to inert fakes: "nothing answered, no unit
 		// installed, no af binaries to compare". Without this the suite would

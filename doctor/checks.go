@@ -195,6 +195,7 @@ func checkDaemonHealth(ctx *scanContext, report *Report, h daemon.HealthStatus, 
 	// The listener/auth disk-posture row (#5137 refusal, opted-in exposure)
 	// lives in listener_posture.go.
 	checkListenerPosture(report, cfg)
+	checkTailscaleServe(report, cfg, ctx.opts.tailscaleServeStatus)
 	if h.PingErr == nil {
 		checkRefusedHosts(report, h.RefusedHosts, cfg)
 	}
