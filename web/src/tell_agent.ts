@@ -224,12 +224,19 @@ export function openTellBox(host: HTMLElement, d: TellDeps): TellHandle {
   const paint = (): void => {
     send.disabled = state.busy;
     status.textContent = state.status;
-    if (state.cleared !== null && text.value.trim() === state.cleared) text.value = "";
+    if (state.cleared !== null && text.value.trim() === state.cleared) {
+      text.value = "";
+      userInput();
+    }
     state.cleared = null;
   };
   state.listeners.add(paint);
   paint();
+  // Sending is the user's own input, as Enter is in a terminal: voice input
+  // freezes what it typed, so what goes is what was on screen, a late
+  // correction of it is dropped, and listening goes on with the next words.
   const submit = (): void => {
+    userInput();
     const message = text.value.trim();
     if (message !== "") void sendFor(d.key, message, d);
   };

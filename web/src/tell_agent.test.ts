@@ -105,3 +105,75 @@ test("a tab's send outlives its box: one request at a time, and its result stays
   assert.equal(state.cleared, "hello");
   assert.deepEqual(seen, [true, false]);
 });
+
+// The box's dictation against a fake recogniser (voice-input.test.ts's rig,
+// reduced): sending is the user's own input, as Enter is in a terminal.
+test("dictation revised after Send leaves the cleared box alone, and listening goes on", async () => {
+  const { installFakeDom, FakeElement } = await import("./fakedom.js");
+  const { VoiceInput } = await import("./voice-input.js");
+  const { openTellBox } = await import("./tell_agent.js");
+  // The textarea editing a fake element lacks: a caret at the end, and setRangeText.
+  const proto = FakeElement.prototype as unknown as Record<string, unknown>;
+  const added = ["selectionStart", "selectionEnd", "setRangeText", "setSelectionRange"];
+  Object.defineProperty(proto, "selectionStart", { configurable: true, get(this: { value: string }) { return this.value.length; } });
+  Object.defineProperty(proto, "selectionEnd", { configurable: true, get(this: { value: string }) { return this.value.length; } });
+  proto.setRangeText = function (this: { value: string }, words: string, start: number, end: number) { this.value = this.value.slice(0, start) + words + this.value.slice(end); };
+  proto.setSelectionRange = () => {};
+  const dom = installFakeDom();
+  try {
+    type Rec = { onresult: ((e: unknown) => void) | null; onerror: unknown; onend: unknown; results: { transcript: string; isFinal: boolean }[]; emit(): void };
+    let rec!: Rec;
+    const voice = new VoiceInput({
+      create: () => {
+        rec = {
+          lang: "", continuous: false, interimResults: true, onresult: null, onerror: null, onend: null, results: [],
+          start() {}, stop() {}, abort() {},
+          emit() { rec.onresult?.({ resultIndex: 0, results: rec.results.map((r) => Object.assign([{ transcript: r.transcript }], { isFinal: r.isFinal })) }); },
+        } as unknown as Rec;
+        return rec as never;
+      },
+      secure: true, lang: "en-GB", touch: false,
+      confirmPrivacy: async () => true,
+      store: { get: (fact) => fact === "privacy-noted" || fact === "worked", set: () => {} },
+      now: () => 0, setTimer: () => ({}), clearTimer: () => {},
+    });
+    let release!: (reply: { status?: string }) => void;
+    const sent: string[] = [];
+    const host = dom.doc.createElement("div");
+    const box = openTellBox(host as unknown as HTMLElement, {
+      name: "Preview", address: "http://localhost:5173/", key: "voice/t1",
+      send: (prompt) => { sent.push(prompt); return new Promise((r) => { release = r; }); },
+      voiceButton: () => ({ button: dom.doc.createElement("button") as unknown as HTMLButtonElement, dispose() {} }),
+      graphemes: (t) => Array.from(t),
+      onClose() {},
+    });
+    const text = host.querySelector(".af-tell-text")!;
+    await voice.start(box.target);
+    assert.equal(voice.state(box.target), "listening");
+    rec.results = [{ transcript: "fix the button", isFinal: false }];
+    rec.emit();
+    assert.equal(text.value, "fix the button");
+
+    host.querySelector(".af-tell-send")!.click();
+    assert.equal(sent.length, 1);
+    assert.ok(sent[0].endsWith("\nfix the button"), "what went is what was on screen");
+    release({ status: "delivered" });
+    await new Promise((r) => setTimeout(r, 0));
+    assert.equal(text.value, "");
+
+    // The recogniser's late correction of the sent words is dropped…
+    rec.results = [{ transcript: "fix the buttons", isFinal: true }];
+    rec.emit();
+    assert.equal(text.value, "");
+    // …and listening goes on: the next words start the new draft.
+    rec.results.push({ transcript: "and the footer", isFinal: true });
+    rec.emit();
+    assert.equal(text.value, "and the footer");
+    assert.equal(voice.state(box.target), "listening");
+    voice.abort();
+    box.close();
+  } finally {
+    dom.restore();
+    for (const k of added) delete proto[k];
+  }
+});
