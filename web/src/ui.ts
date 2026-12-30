@@ -515,6 +515,8 @@ export interface Actions {
   stepTerminalFontSize(delta: number): void;
   /** The focused pane's terminal, for voice input (#8736). */
   voiceTarget?(): VoiceTarget | null;
+  /** Opens the focused pane's find bar (#8954). */
+  find?(): void;
   /** The focused pane's terminal, for the phone's Add photo button (#8927). */
   photoTarget?(): ((files: File[]) => void) | null;
   /** Switches to a tab AND attaches its terminal (a tab-bar click, mirroring how a
@@ -2813,6 +2815,7 @@ export class AppShell {
       copyLink: () => this.actions.copyLink(),
       handoff: () => this.actions.handoff(),
       proposal: () => this.actions.proposal(),
+      find: () => this.actions.find?.(),
       newTab: (kind) => {
         if (this.appControls.trigger.getAttribute("aria-expanded") === "true") this.appControls.dismiss();
         this.actions.newTab(kind);

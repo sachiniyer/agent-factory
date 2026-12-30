@@ -166,7 +166,7 @@ export function applyTerminalPlacement(el: Pick<HTMLElement, "textContent" | "ti
 }
 
 /** One stable title/tab row; patching it never reparents a terminal. */
-export function terminalChrome(opts: { mailFocus?(): HTMLElement | null; title: string; placement?: { detail: string; remote: boolean }; copyLink(): void; handoff(): void; proposal(): void; retry(): void; markDelivered(): void; clearAttention(): void; newTab(kind: "shell" | "vscode"): void; closePane?(): void; fontSizeStep?(delta: number): void; voiceTarget?(): VoiceTarget | null; photoTarget?(): ((files: File[]) => void) | null }) {
+export function terminalChrome(opts: { mailFocus?(): HTMLElement | null; title: string; placement?: { detail: string; remote: boolean }; copyLink(): void; handoff(): void; proposal(): void; find?(): void; retry(): void; markDelivered(): void; clearAttention(): void; newTab(kind: "shell" | "vscode"): void; closePane?(): void; fontSizeStep?(delta: number): void; voiceTarget?(): VoiceTarget | null; photoTarget?(): ((files: File[]) => void) | null }) {
   const menu = actionsDisclosure("More session actions");
   menu.trigger.replaceChildren(icon("ellipsis"));
   menu.trigger.title = "More session actions";
@@ -219,6 +219,9 @@ export function terminalChrome(opts: { mailFocus?(): HTMLElement | null; title: 
   const proposal = action("Proposal", "", opts.proposal);
   proposal.title = "Start a proposal, attach the session to one, or detach it";
   proposal.hidden = true;
+  // Find in the focused pane's terminal (#8954); the chord does the same.
+  const find = action("Find…", "af-term-find", () => opts.find?.());
+  find.title = "Find text in this terminal (Ctrl+Shift+F or Cmd+F)";
   const copy = action("Copy link", "af-copy-link", opts.copyLink);
   copy.title = "Copy link to this session";
   // The desktop font-size pair (#5500): terminal text only, beside the other
@@ -236,7 +239,7 @@ export function terminalChrome(opts: { mailFocus?(): HTMLElement | null; title: 
   tabUnavailable.hidden = true;
   const closePane = action("Hide pane", "af-phone-pane-close", () => opts.closePane?.());
   closePane.hidden = true;
-  menu.panel.append(placement, tabUnavailable, copy, handoff, proposal, deliver, actions, closePane);
+  menu.panel.append(placement, tabUnavailable, find, copy, handoff, proposal, deliver, actions, closePane);
   const attention = attentionChip(opts.clearAttention);
   // Voice input (#8736) targets the focused pane's terminal. The shell mounts it
   // in the app bar, never this row: the tab strip is the row's only flexible

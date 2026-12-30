@@ -27,6 +27,7 @@
 
 import { paneChrome } from "./components.js";
 import { voiceInput, type VoiceTarget } from "./voice-input.js";
+import { flashNotice } from "./flash_notice.js";
 
 import {
   closeLeaf,
@@ -148,6 +149,8 @@ interface Pane {
   webNotice?: HTMLElement;
   webMirror?: boolean;
 }
+
+export const FIND_NO_TERMINAL = "Find searches a terminal — select a terminal tab first.";
 
 function el(tag: string, cls: string): HTMLElement {
   const node = document.createElement(tag);
@@ -662,7 +665,17 @@ export class SplitView {
   /** The focused pane's terminal as a voice-input target; null for a web or VS
    *  Code pane, which has no terminal to type into. */
   focusedVoiceTarget(): VoiceTarget | null {
-    return (this.focusedId ? this.panes.get(this.focusedId)?.term?.voiceTarget : null) ?? null;
+    const term = this.focusedId ? this.panes.get(this.focusedId)?.term : null;
+    // Dictation never writes into a terminal while its find box has the keyboard (#8954).
+    return term && !term.findHasFocus() ? term.voiceTarget : null;
+  }
+
+  /** Opens the focused pane's find bar (#8954, the ⋯ menu's Find…); a pane
+   *  with no terminal says so. */
+  findInFocused(): void {
+    const term = this.focusedId ? this.panes.get(this.focusedId)?.term : null;
+    if (term?.findable) term.openFind();
+    else flashNotice(FIND_NO_TERMINAL);
   }
 
   /** The focused pane's terminal for the phone's Add photo button (#8927);
@@ -1235,6 +1248,9 @@ export class SplitView {
           {
             onStatus: (s, retryAt) => this.onPaneStatus(leaf.id, s, retryAt),
             onFocusChange: (f) => this.onPaneFocus(leaf.id, f),
+            // Find (#8954): the bar goes in the pane, beside xterm's host.
+            offersFind: true,
+            onFindFocus: () => voiceInput().shown(this.focusedVoiceTarget()),
             // Only the AGENT tab (#3025 review): an automated DeliverPrompt reaches
             // the session through its agent server, so a half-typed command in an
             // auxiliary shell has nothing to collide with — and pausing the
