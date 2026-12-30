@@ -1372,14 +1372,14 @@
       },
       "web": {
         "status": "yes",
-        "pointer": "web/src/terminal.ts:898 onData + :916 attachCustomKeyEventHandler"
+        "pointer": "web/src/terminal.ts:898 onData + :916 attachCustomKeyEventHandler; web/src/split.ts mountWebPane Tell the agent -> web/src/tell_agent.ts openTellBox (SendPrompt)"
       },
       "cli": {
         "status": "yes",
         "pointer": "api/sessions_sendprompt.go:105 sessionsSendPromptCmd"
       },
       "verdict": "parity",
-      "notes": "The TUI and web reach this by typing into the live terminal rather than via the SendPrompt RPC; same user capability, different transport. In the agent tab, the web maps bare Shift+Enter to LF/Ctrl+J for a multiline composer while plain Enter remains the submitting CR; shell/process tabs retain xterm's native Enter handling."
+      "notes": "The TUI and web reach this by typing into the live terminal rather than via the SendPrompt RPC; same user capability, different transport. In the agent tab, the web maps bare Shift+Enter to LF/Ctrl+J for a multiline composer while plain Enter remains the submitting CR; shell/process tabs retain xterm's native Enter handling. A web tab's Tell the agent box (#8952) is the one web caller of the SendPrompt RPC: it sends a note about the page to the session's agent by stable id, with a line naming the tab, while the user stays on the page."
     },
     {
       "id": "session.paste-image",
@@ -2417,6 +2417,7 @@
       "up": "tui.navigation"
     },
     "web_rpcs": {
+      "SendPrompt": "session.send-prompt",
       "ListMail": "mail.mailbox",
       "NotificationsKey": "web.notifications",
       "NotificationsSubscribe": "web.notifications",
@@ -3541,6 +3542,11 @@
       }
     },
     "web_rpcs": {
+      "SendPrompt": {
+        "session_id": {
+          "ok": "The web is the operator, not a session: a send from a web tab's Tell the agent box (#8952) opens no dispatch, the same as the CLI run outside a session."
+        }
+      },
       "ReparentSession": {
         "parent": {
           "ok": "The web names the new parent by its stable id (parent_id), as the contract on #8899 asks: titles can repeat after a kill. parent (a title) is the CLI's selector."

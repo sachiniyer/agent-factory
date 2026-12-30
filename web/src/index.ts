@@ -4548,6 +4548,11 @@ function onKeydown(e: KeyboardEvent): void {
   // native control inside termHost; only the xterm <textarea> must stay on the nav state
   // machine, so the gate keys on the textarea tag rather than on "anything in termHost".
   const target = e.target as HTMLElement | null;
+  // A web tab's "Tell the agent" box (#8952) is a text field over the page, not
+  // the terminal's textarea: every key it gets, Escape included, is its own.
+  if (target?.closest?.(".af-tell")) {
+    return;
+  }
   // The Docs editor is contenteditable inside termHost, but it types text rather
   // than driving a PTY, so it keeps its keys like any other field.
   const inTerminal = target ? termHost.contains(target) && !target.isContentEditable : false;

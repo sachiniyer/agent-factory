@@ -153,7 +153,7 @@ export function questionCard(entry: QuestionEntry, actions: QuestionCardActions)
     field.setAttribute("aria-label", "Other answer");
     field.maxLength = 2000;
     field.addEventListener("keydown", (ev) => {
-      if (ev.key === "Enter" && !ev.isComposing) {
+      if (ev.key === "Enter" && !ev.isComposing && ev.keyCode !== 229) {
         ev.preventDefault();
         send(ticked());
       }

@@ -723,6 +723,43 @@ The bar above the frame has **Reload** and **Open**, which opens the tab in a
 browser tab of its own. If the dev server is not running, the pane says so;
 start it and press **Retry**.
 
+#### Telling the agent about a page
+
+To comment on a page without leaving it, press **Tell the agent** in the bar (on
+a phone, the robot icon). A box opens over the bottom of the page, above the
+on-screen keyboard on a phone. Type or dictate, then press **Enter** or **Send**;
+**Shift+Enter** starts a new line. The message goes to the session's agent with
+one line in front naming the tab:
+
+```
+About the web tab "Preview" (opened at http://localhost:5173/settings?tab=2):
+The save button is under the footer on a narrow window.
+```
+
+The address is the one the tab was created with, without any `user:password@`
+part. The name and address are put on one line, with control characters removed
+and long values cut short, so a tab name cannot add lines to your message.
+
+You stay on the page. The box says what happened:
+
+- **Delivered to the agent**: the box is cleared.
+- **Sent, but af could not confirm delivery**: the agent may have it. Check the
+  Agent tab before sending it again.
+- **Not delivered**: af refused it before sending anything, with the reason.
+  Your text stays in the box.
+
+Any other error, such as a dropped connection or a failure partway through,
+reads as "could not confirm delivery" with the error, because the message may
+have arrived. While a send takes a while the box says "Waiting for the session
+to answer…". Closing the box does not stop a send: open it again to see it
+still sending, and then its result. **Esc** or **Close** closes the box and
+keeps what you typed for that tab until you reload
+the page. The microphone in the box types into it, as it does in a terminal, and
+never sends by itself. Closing the box stops it.
+
+The box is on web tabs only, not on VS Code or Proposal tabs, and not while the
+session is archived. The page in the frame cannot open, fill or send it.
+
 A web tab is only a URL, with no process behind it. It survives a daemon restart
 and an archive and restore. While its session is archived the tab is kept but
 inert: the pane says "This session is archived. Restore it to load this web

@@ -2284,6 +2284,7 @@ body[data-project-color] [data-af-theme="dark"] {
  * .af-pane-host inset gutter blends seamlessly in both themes), with a raised
  * --af-bg-surface control bar over it, like the .af-pane-head strip. */
 .af-webpane {
+  position: relative;
   display: flex;
   flex-direction: column;
   height: 100%;
@@ -2305,6 +2306,7 @@ body[data-project-color] [data-af-theme="dark"] {
  * .af-ghost treatment and only tighten it for the thin bar. The anchor also needs the
  * button resets .af-ghost assumes (no underline, centered content). */
 .af-webpane-reload,
+.af-webpane-tell,
 .af-webpane-open {
   flex: 0 0 auto;
   display: inline-flex;
@@ -2328,8 +2330,43 @@ body[data-project-color] [data-af-theme="dark"] {
  * is otherwise a no-op that sets the attribute and changes no pixel — the same silent
  * failure, one control over. */
 .af-webpane-open[hidden],
+.af-webpane-tell[hidden],
 .af-webpane-reload[hidden] {
   display: none;
+}
+
+/* "Tell the agent" (#8952, tell_agent.ts): a box over the bottom of the page.
+ * On a phone it is fixed to the bottom of the visible area, so it stays above
+ * the on-screen keyboard, and the bar's button is its icon alone. */
+.af-tell {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  z-index: var(--af-z-popover);
+  display: flex;
+  flex-direction: column;
+  gap: var(--af-space-2);
+  padding: var(--af-space-2);
+  background: var(--af-surface-raised);
+  border-top: calc(var(--af-space-1) * 0.25) solid var(--af-border);
+}
+.af-tell-text { resize: none; max-height: 40vh; font: inherit; }
+.af-tell-status { margin: 0; color: var(--af-ink-muted); font-size: var(--af-type-caption); }
+.af-tell-status:empty { display: none; }
+.af-tell-actions { display: flex; align-items: center; justify-content: flex-end; gap: var(--af-space-2); }
+@media (max-width: 768px), (pointer: coarse) and (max-height: 500px) and (max-width: 960px) {
+  .af-tell {
+    position: fixed;
+    bottom: var(--af-vv-bottom);
+    padding-bottom: max(var(--af-space-2), env(safe-area-inset-bottom));
+    /* A landscape phone's notch and rounded corners, as the other full-width bars. */
+    padding-left: max(var(--af-space-2), env(safe-area-inset-left));
+    padding-right: max(var(--af-space-2), env(safe-area-inset-right));
+  }
+  .af-webpane-tell-label { display: none; }
+  /* The microphone alone, as in the phone's app bar; its name stays "Voice input". */
+  .af-tell-voice .af-voice-words { display: none; }
 }
 
 /* The URL is machine text, not prose: mono at the bar's smallest step, and the one
@@ -4660,8 +4697,9 @@ button[class], input[class], select[class], textarea[class] { font-size: var(--a
     max-height: calc(100dvh - var(--af-space-4) * 4);
   }
   /* Outside the session-first composition a phone shows no terminal to type
-   * into (a Docs tab, another view), and its app bar has no room. */
-  .af-app:not(.af-session-first) .af-term-voice, .af-app:not(.af-session-first) .af-term-photo { display: none; }
+   * into (a Docs tab, another view), and its app bar has no room. A web
+   * tab's Tell the agent box keeps its own microphone (#8952). */
+  .af-app:not(.af-session-first) .af-term-voice:not(.af-tell-voice), .af-app:not(.af-session-first) .af-term-photo { display: none; }
   /* The strip of Proposal shortcuts can be as long as the session has Proposal tabs: the group gives way
    * (its shortcuts scroll) so the app menu behind it, which holds the tab bar, never leaves the screen. */
   .af-session-first .af-term-new-group { order: 3; flex-shrink: 1; min-width: 0; }

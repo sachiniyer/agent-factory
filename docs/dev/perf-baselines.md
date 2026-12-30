@@ -256,6 +256,20 @@ paste chunk, three identical samples, margin baseline x 0.05. With the tree
 in, the shell is 292,978 gzip, under its unchanged budget. No other baseline
 moves.
 
+### Tell the agent lazy chunk provenance (#8952)
+
+A web tab's "Tell the agent" box is needed only after a click on its button,
+so the shell carries the button, its CSS and the glue that hands over the
+daemon call and the page's voice input; the box itself is
+`web/dist/lazy/tell-agent.js` (`web/src/tell_agent.ts`), loaded by `split.ts`
+through `chunk_loader.ts` the first time a box opens. The shell goes from
+294,349 to 294,948 gzip (+599), under its unchanged budget. The chunk is
+measured under its own `tellagent_*` keys, like `imagepaste_*`, so `lazy_*`
+is unchanged. Its baseline is **4,342 raw / 2,058 gzip**, the deterministic
+byte sum from `bundleBytes` in `scripts/perf/check.mjs` over the rebuilt
+`web/dist`, three identical samples, margin baseline x 0.05. No other
+baseline moves.
+
 ### Mermaid lazy chunk provenance (#6642)
 
 A ```mermaid fence in a proposal doc renders as a diagram in the Docs view's
