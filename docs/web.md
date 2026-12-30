@@ -941,8 +941,9 @@ redirects to the tab's port at its target's path, through the same single-use bo
 pane, so it works whether or not the pane has loaded yet or could reach the port itself. When
 the pool is set but no port can be given (every port belongs to a live tab), Open shows a short
 page saying so instead of the shared address. With no pool, and for a tab that gets no port
-(an external target, an off-box session), Open goes to the shared `/v1/webtab/` address as
-before, and a same-machine viewer whose pane uses the `*.localhost` preview origin opens that.
+(an external target, an off-box session, or a web UI opened at an IPv6 literal, which the
+loopback-only ports cannot serve), Open goes to the shared `/v1/webtab/` address at the
+target's path and query as before, and a same-machine viewer whose pane uses the `*.localhost` preview origin opens that.
 Like the pane's own request, it needs the operator token where the install requires one, and
 only the web UI can start it: another website's link is refused before any port is given.
 

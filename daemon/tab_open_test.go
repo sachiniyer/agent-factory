@@ -268,3 +268,39 @@ func TestTabOpen_ThroughTheControlListener(t *testing.T) {
 		})
 	}
 }
+
+// The mirror fallback keeps the target's path, query and fragment, as the web
+// UI's Open link did before #8941: a root target's query too, which the mirror
+// root's own redirect skips (Codex review on #8942).
+func TestTabOpen_TheMirrorFallbackKeepsTheTargetsQuery(t *testing.T) {
+	f := newWebTabPortFixture(t, "9100-9103")
+	rootq := f.newTab(t, "rootq", f.upA.srv.URL+"/?doc=123")
+	deep := f.newTab(t, "deepq", f.upA.srv.URL+"/app/view.html?x=1#f")
+	c := *f.m.Config()
+	c.TabOriginPorts = ""
+	f.m.storeLivePosture(&c)
+	prefix := webtabPathPrefix + url.PathEscape(f.sid) + "/"
+	for tab, want := range map[string]string{
+		rootq: prefix + url.PathEscape(rootq) + "/?doc=123",
+		deep:  prefix + url.PathEscape(deep) + "/app/view.html?x=1#f",
+	} {
+		rec := f.open(tab, fromWebUI)
+		require.Equal(t, http.StatusSeeOther, rec.Code, rec.Body.String())
+		assert.Equal(t, want, rec.Header().Get("Location"))
+	}
+}
+
+// A web UI opened at an IPv6 literal stays on the mirror, as its pane does: the
+// pool listens on 127.0.0.1 only, so http://[::1]:<port> would refuse the
+// connection (Codex review on #8942).
+func TestTabOpen_AnIPv6LiteralViewerStaysOnTheMirror(t *testing.T) {
+	f := newWebTabPortFixture(t, "9100-9103")
+	fresh := f.newTab(t, "v6", f.upA.srv.URL+"/?doc=1")
+	req := f.openReq(fresh, "", fromWebUI)
+	req.Host = "[::1]:8443"
+	rec := httptest.NewRecorder()
+	f.cs.tabOpenHandler(rec, req)
+	require.Equal(t, http.StatusSeeOther, rec.Code, rec.Body.String())
+	assert.Equal(t, webtabPathPrefix+url.PathEscape(f.sid)+"/"+url.PathEscape(fresh)+"/?doc=1", rec.Header().Get("Location"))
+	assert.False(t, f.allocated(fresh), "no port is given to a viewer that could not reach it")
+}

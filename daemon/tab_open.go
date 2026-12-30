@@ -22,8 +22,9 @@ import (
 //     bootstrap, which enters at the target's own path;
 //   - the pool is set and the tab qualifies, but no port can be given: a short
 //     page that says why, never the mirror;
-//   - no pool, or a tab that gets no port (off-box, blocked, gone): a redirect to
-//     the mirror, which is what Open did before.
+//   - no pool, a tab that gets no port (off-box, blocked, gone), or a web UI
+//     opened at an IPv6 literal: a redirect to the mirror at the target's path
+//     and query, which is what Open did before.
 //
 // It authenticates like every control route (withAuth: the bearer header or
 // ?access_token=). That query value is the one the mirror's own Open link has
@@ -59,13 +60,20 @@ func (cs *controlServer) tabOpenHandler(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	if m.localWebTabPortRefusal(sid, tabID) != nil {
-		openOnMirror(w, r, sid, tabID)
+		openOnMirror(w, r, m, sid, tabID)
+		return
+	}
+	// A web UI opened at an IPv6 literal stays on the mirror, as its pane does
+	// (tabOriginHandler): the pool listens on 127.0.0.1 only, so the port at
+	// that literal would refuse the connection (#8818).
+	if mintFromIPv6Literal(r) {
+		openOnMirror(w, r, m, sid, tabID)
 		return
 	}
 	resp, _, err := cs.mintWebTabPort(r, sid, tabID)
 	switch {
 	case errors.Is(err, errEditorPortsOff):
-		openOnMirror(w, r, sid, tabID)
+		openOnMirror(w, r, m, sid, tabID)
 		return
 	case errors.Is(err, errTabPortsFull):
 		writeTabOpenNotice(w, http.StatusConflict, "No address for this tab",
@@ -120,14 +128,39 @@ func webTabTargetNext(target string) string {
 	return bootstrapNext(next)
 }
 
-// openOnMirror sends Open to the tab's mirror root, which redirects on to the
-// target's path. A token presented here becomes the mirror's cookie, so it does
-// not travel in a second URL.
-func openOnMirror(w http.ResponseWriter, r *http.Request, sid, tabID string) {
+// openOnMirror sends Open to the tab's mirror address, the one the web UI's Open
+// link named before #8941 (webProxyPath): the target's own path and query under
+// the tab's prefix. Built here rather than left to the mirror root's redirect,
+// which skips a root target and so would drop the query of /?doc=123. A token
+// presented here becomes the mirror's cookie, so it does not travel in a second
+// URL.
+func openOnMirror(w http.ResponseWriter, r *http.Request, m *Manager, sid, tabID string) {
 	if tok := webTabAwareToken(r); tok != "" {
 		setBootstrapTokenCookie(w, r, webtabTokenCookie, tok, webtabPathPrefix)
 	}
-	http.Redirect(w, r, webtabPathPrefix+url.PathEscape(sid)+"/"+url.PathEscape(tabID)+"/", http.StatusSeeOther)
+	http.Redirect(w, r, mirrorOpenURL(m, sid, tabID), http.StatusSeeOther)
+}
+
+// mirrorOpenURL is the tab's mirror address at its target's path, query and
+// fragment, or the tab's mirror root when the target is unknown.
+func mirrorOpenURL(m *Manager, sid, tabID string) string {
+	prefix := webtabPathPrefix + url.PathEscape(sid) + "/" + url.PathEscape(tabID)
+	target := ""
+	if inst := m.trackedStreamSession(sid); inst != nil {
+		_, target, _ = inst.TabTargetByID(tabID)
+	}
+	u, err := url.Parse(target)
+	if target == "" || err != nil {
+		return prefix + "/"
+	}
+	dest := joinURLPath(prefix, u.EscapedPath())
+	if u.RawQuery != "" {
+		dest += "?" + u.RawQuery
+	}
+	if u.Fragment != "" {
+		dest += "#" + u.EscapedFragment()
+	}
+	return dest
 }
 
 // writeTabOpenNotice is a plain page for an Open that cannot reach the tab.
