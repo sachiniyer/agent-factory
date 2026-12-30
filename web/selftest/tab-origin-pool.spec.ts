@@ -1,7 +1,7 @@
 import { execFileSync } from "node:child_process";
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
-import { expect, test, type Frame, type Page, type TestInfo } from "@playwright/test";
+import { expect, test, type Frame, type Page, type Request, type TestInfo } from "@playwright/test";
 
 // #8816: a plain local site works in a web tab, from another device too, without
 // changing its server. Each web tab gets a port of its own from
@@ -186,8 +186,20 @@ test("#8816: a plain static site works on its tab's own port — fetch, localSto
 /** Clicks the pane's Open link and checks the page it opened is the tab on its
  *  own port, at its own path, with working fetch() and localStorage (#8941). */
 async function openLeadsToOwnPort(page: Page): Promise<void> {
+  // What the route receives, so the reason is pinned and not only the result:
+  // WebKit calls a target=_blank link's navigation cross-site, which the guard
+  // refuses, and the web UI's script-opened window same-origin (#8941).
+  const sites: (string | undefined)[] = [];
+  const onRequest = (req: Request): void => {
+    if (new URL(req.url()).pathname === "/v1/tab-open") void req.allHeaders().then((h) => sites.push(h["sec-fetch-site"]));
+  };
+  page.context().on("request", onRequest);
   const [popup] = await Promise.all([page.waitForEvent("popup"), page.locator(".af-webpane-open").click()]);
   try {
+    await expect.poll(() => sites.length).toBeGreaterThan(0);
+    // Chromium may not report fetch metadata here; where it does, it must agree.
+    for (const site of sites) expect([undefined, "same-origin"], `/v1/tab-open saw Sec-Fetch-Site ${site}`).toContain(site);
+    if (test.info().project.name === "webkit") expect(sites[0]).toBe("same-origin");
     await expect.poll(() => popup.url()).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/a\/$/);
     const [lo, hi] = poolRange();
     const port = poolPortOf(popup.url());
@@ -195,7 +207,10 @@ async function openLeadsToOwnPort(page: Page): Promise<void> {
     expect(port).toBeLessThanOrEqual(hi);
     await expect(popup.locator("#fetch")).toHaveText("data:a");
     await expect(popup.locator("#store")).toHaveText(/^visits=\d+$/);
+    // On the tab's own page, after the redirect: no way back into the web UI.
+    expect(await popup.evaluate(() => window.opener === null), "the opened tab has no opener").toBe(true);
   } finally {
+    page.context().off("request", onRequest);
     await popup.close();
   }
 }
@@ -216,7 +231,8 @@ test("#8941: Open leads to the tab's own port even when clicked before the pane 
     await openSession(page);
     await page.locator(".af-tabbar .af-tab", { hasText: a }).click();
     await expect(page.locator(".af-webpane-open")).toBeVisible();
-    await expect.poll(() => held).toBeGreaterThan(0);
+    // WebKit asks only after its *.localhost probe (2.5 s) fails, so allow for it.
+    await expect.poll(() => held, { timeout: 15_000 }).toBeGreaterThan(0);
     await openLeadsToOwnPort(page);
   } finally {
     await page.unrouteAll({ behavior: "ignoreErrors" });

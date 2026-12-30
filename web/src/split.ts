@@ -1579,6 +1579,21 @@ export class SplitView {
     fbLink.rel = "noopener";
     fbLink.referrerPolicy = "same-origin";
     fbLink.append("Open in a new tab", icon("external-link"));
+    // WebKit calls a target=_blank link's navigation cross-site, which the daemon's
+    // guard refuses for /v1/tab-open (#8941); a window this page opens has the page
+    // as its initiator, so it is same-origin. opener is cut at once, before the tab
+    // loads. A modified click, long-press or copy still uses the href.
+    // Only while the link is the route: an editor's or preview's own address is
+    // left to the plain link.
+    const openTab = (e: MouseEvent): void => {
+      const a = e.currentTarget as HTMLAnchorElement;
+      if (e.button || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || !a.getAttribute("href")?.startsWith("/v1/tab-open")) return;
+      e.preventDefault();
+      const w = window.open(a.href, "_blank");
+      if (w) w.opener = null;
+    };
+    open.addEventListener("click", openTab);
+    fbLink.addEventListener("click", openTab);
     // The retry affordance, shown ONLY in the dead-server state (#1813) — the other
     // fallbacks (archived, no-URL, blocked embedding) have nothing to retry: they
     // resolve by restoring a session, fixing a record, or leaving the frame.

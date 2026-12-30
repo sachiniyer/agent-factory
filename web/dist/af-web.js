@@ -16536,6 +16536,15 @@ var SplitView = class {
     fbLink.rel = "noopener";
     fbLink.referrerPolicy = "same-origin";
     fbLink.append("Open in a new tab", icon("external-link"));
+    const openTab2 = (e) => {
+      const a = e.currentTarget;
+      if (e.button || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || !a.getAttribute("href")?.startsWith("/v1/tab-open")) return;
+      e.preventDefault();
+      const w = window.open(a.href, "_blank");
+      if (w) w.opener = null;
+    };
+    open.addEventListener("click", openTab2);
+    fbLink.addEventListener("click", openTab2);
     const fbRetry = document.createElement("button");
     fbRetry.type = "button";
     fbRetry.className = "af-ghost af-webpane-fallback-retry";
