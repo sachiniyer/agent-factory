@@ -197,6 +197,9 @@ func TestConfineOriginHeaders(t *testing.T) {
 	assert.Empty(t, run(mirror, session.TabKindVSCode, wipe).Get("Clear-Site-Data"), "the web UI's origin")
 	assert.Empty(t, run(own, session.TabKindVSCode, wipe).Get("Clear-Site-Data"), "an editor's origin belongs to the editor")
 	assert.NotEmpty(t, run(own, session.TabKindWeb, wipe).Get("Clear-Site-Data"), "a web tab's own preview origin is the app's")
+	port := webTabRoute{previewOrigin: true, poolPort: true}
+	assert.Empty(t, run(port, session.TabKindVSCode, wipe).Values("Clear-Site-Data"), "an editor's port belongs to the editor")
+	assert.Equal(t, `"storage"`, run(port, session.TabKindWeb, wipe).Get("Clear-Site-Data"), "a tab port keeps per-origin types")
 
 	// The scope is set to EXACTLY the tab's prefix, whatever the app asked for — a
 	// computed value cannot be clamped safely (a browser reads "\" as "/" where
@@ -208,6 +211,35 @@ func TestConfineOriginHeaders(t *testing.T) {
 	assert.Empty(t, run(mirror, session.TabKindWeb, nil).Values("Service-Worker-Allowed"), "nothing is added")
 	// A web tab's own preview origin is the app's to scope; it is left alone there.
 	assert.Equal(t, "/", run(own, session.TabKindWeb, map[string]string{"Service-Worker-Allowed": "/"}).Get("Service-Worker-Allowed"))
+}
+
+// #8962: cookies are kept per host, so on a web tab's port Clear-Site-Data keeps
+// only the types a browser keeps per origin.
+func TestConfineClearSiteData(t *testing.T) {
+	for _, c := range []struct {
+		in   []string
+		want []string
+	}{
+		{[]string{`"cookies"`}, nil},
+		{[]string{`"*"`}, []string{`"cache", "storage", "executionContexts"`}},
+		{[]string{`"cache"`, `"cookies"`, ` "storage" `}, []string{`"cache", "storage"`}},
+		{[]string{`"cache","COOKIES" ,	"Storage"`}, []string{`"cache", "Storage"`}},
+		{[]string{`cookies, cache`}, []string{`cache`}},
+		{[]string{`"cookies";a=1, "cook\ies", "*"`}, []string{`"cache", "storage", "executionContexts"`}},
+		{[]string{`"prefetchCache", "cookies", "clientHints"`}, []string{`"prefetchCache", "clientHints"`}},
+		{[]string{` , ,`}, nil},
+		{[]string{`"executionContexts"`}, []string{`"executionContexts"`}},
+	} {
+		h := http.Header{}
+		for _, v := range c.in {
+			h.Add("Clear-Site-Data", v)
+		}
+		confineClearSiteData(h)
+		assert.Equal(t, c.want, h.Values("Clear-Site-Data"), "%q", c.in)
+	}
+	h := http.Header{}
+	confineClearSiteData(h)
+	assert.NotContains(t, h, "Clear-Site-Data", "nothing is added")
 }
 
 func TestEditorPathUnderStaticRoot(t *testing.T) {

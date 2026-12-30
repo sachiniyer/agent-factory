@@ -46,6 +46,9 @@ func newUpstreamRecorder(t *testing.T, body string) *upstreamRecorder {
 		// that would let anyone frame it, and a year of caching.
 		w.Header().Set("Content-Security-Policy", "img-src 'self'; frame-ancestors *")
 		w.Header().Set("Cache-Control", "max-age=31536000, immutable")
+		// A log-out answer: cookies are kept per host, so this would also clear
+		// every other port's key cookie (#8962).
+		w.Header().Set("Clear-Site-Data", `"cookies", "storage"`)
 		w.Header().Add("Set-Cookie", "app=1; Path=/; SameSite=Lax")
 		w.Header().Add("Set-Cookie", editorPortCookiePrefix+"9101=forged; Path=/")
 		w.Header().Add("Set-Cookie", editorPortCookiePrefix+"epoch_9101=forged; Path=/")
@@ -681,6 +684,8 @@ func TestTabPort_AWebTabsPortIsNeverCached(t *testing.T) {
 		assert.Equal(t, "no-store", v)
 	}
 	assert.NotEmpty(t, rec.Result().Header.Values("Cache-Control"))
+	assert.Equal(t, []string{`"storage"`}, rec.Result().Header.Values("Clear-Site-Data"),
+		"a tab port clears only its own origin, never the host's cookies (#8962)")
 	// The daemon's own answers on that port too.
 	assert.Equal(t, "no-store", f.get(f.portA, "/a/").Header().Get("Cache-Control"))
 
