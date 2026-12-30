@@ -141,7 +141,7 @@ export async function portOrigin(o: PortOriginOptions): Promise<PortOriginResult
   const url = o.isEditor ? `/v1/editor-origin?${q}` : `/v1/tab-origin?${q}&tab=${encodeURIComponent(o.tabId)}`;
   const headers: Record<string, string> = { "Content-Type": "application/json" };
   if (o.token !== "") headers.Authorization = `Bearer ${o.token}`;
-  let env: Envelope<{ origin?: string; bootstrap_url?: string; reason?: string }>;
+  let env: Envelope<{ origin?: string; bootstrap_url?: string; reason?: string; default_pool?: boolean }>;
   try {
     const resp = await fetch(url, { method: "POST", headers, body: "{}", cache: "no-store" });
     env = await resp.json();
@@ -152,7 +152,9 @@ export async function portOrigin(o: PortOriginOptions): Promise<PortOriginResult
   const origin = env?.data?.origin;
   const boot = env?.data?.bootstrap_url;
   if (env?.error != null || !origin || !boot) return none;
-  if (!(await (o.reachable ?? editorOriginReachable)(origin, o.fresh))) return { ...none, notice: unreachableNotice(origin, o.isEditor) };
+  // A default pool's port (#8944) was never exposed on purpose: unreachable, the
+  // tab stays on the mirror as it did before that pool, with nothing to fix.
+  if (!(await (o.reachable ?? editorOriginReachable)(origin, o.fresh))) return env.data?.default_pool ? none : { ...none, notice: unreachableNotice(origin, o.isEditor) };
   if (o.isEditor) return { src: boot, open: origin, notice: null };
   return { src: `${boot}&next=${encodeURIComponent(targetPath(o.target))}`, open: "", notice: null };
 }
@@ -405,9 +407,9 @@ export interface OwnOrigin extends PortOriginResult {
 }
 
 /** Which origin of its own a proxied tab gets: the preview listener's *.localhost
- *  one when this browser is on the daemon's machine and can reach it; otherwise,
- *  except for a same-machine editor (which keeps its old behavior), a port of
- *  network.tab_origin_ports. src "" keeps the mirror. */
+ *  one when this browser is on the daemon's machine and can reach it; otherwise a
+ *  port of network.tab_origin_ports, or of the default pool (#8944). src "" keeps
+ *  the mirror. */
 export async function ownOrigin(o: Omit<PortOriginOptions, "reachable"> & { sameMachine: boolean }): Promise<OwnOrigin> {
   if (o.sameMachine) {
     const origin = await fetchPreviewOrigin(o.sessionId, o.tabId, o.token);
@@ -419,7 +421,6 @@ export async function ownOrigin(o: Omit<PortOriginOptions, "reachable"> & { same
       const src = previewOriginSrc(origin, o.target);
       return { src, open: src, notice: null, bootstrap: false };
     }
-    if (o.isEditor) return { src: "", open: "", notice: null, bootstrap: false };
   }
   const r = await portOrigin(o);
   return { ...r, bootstrap: r.src !== "" };

@@ -6,7 +6,13 @@ import { expect, test, type Frame, type Page, type TestInfo } from "@playwright/
 // #8944: a same-machine viewer's web tab lives at its own loopback port, with
 // the web UI at http://127.0.0.1 and at http://localhost, with the token off
 // and on, in Chromium and WebKit (playwright.config.ts). Page fetch, storage
-// and Open all work there.
+// and Open all work there. Proven for an explicit pool (the premise, which ran
+// first on the unchanged base) and for the default pool an unset key gives.
+// Where the default pool's port cannot be reached, or the web UI is not at a
+// loopback address, the tab and Open stay on the mirror.
+//
+// The harness starts with network.tab_origin_ports "off"; each test puts that
+// back when it is done.
 
 const afBin = process.env.AF_BIN;
 const pool = process.env.AF_POOL_PORTS;
@@ -15,8 +21,15 @@ const sessionTitle = process.env.AF_WEB_SESSION_POOL ?? "probe-pool";
 const repo = process.env.AF_MOCK_REPO;
 const afHome = process.env.AGENT_FACTORY_HOME;
 const baseURL = process.env.AF_WEB_BASE_URL;
+const lanHost = process.env.AF_LAN_HOST;
 
 test.skip(!afBin || !pool || !appPort || !repo || !afHome || !baseURL, "set only by web-selftest-entry.sh");
+
+/** Where the default pool can lie (config.DefaultTabOriginPorts). */
+const DEFAULT_LO = 20000;
+const DEFAULT_HI = 24799;
+
+type PoolMode = "explicit" | "default";
 
 function af(...args: string[]): string {
   return execFileSync(afBin as string, args, { stdio: "pipe", encoding: "utf8" });
@@ -32,15 +45,32 @@ function setKey(key: string, value: string | null): void {
   } else af("config", "set", key, value);
 }
 
+function setPool(mode: PoolMode | "off"): void {
+  if (mode === "default") setKey("network.tab_origin_ports", null);
+  else setKey("network.tab_origin_ports", mode === "off" ? "off" : (pool as string));
+}
+
 function uiBase(host: string): string {
   const u = new URL(baseURL as string);
   u.hostname = host;
   return u.origin;
 }
 
-function inPool(port: number): boolean {
-  const [lo, hi] = (pool as string).split("-").map(Number);
+function inPool(port: number, mode: PoolMode): boolean {
+  const [lo, hi] = mode === "explicit" ? (pool as string).split("-").map(Number) : [DEFAULT_LO, DEFAULT_HI];
   return port >= lo && port <= hi;
+}
+
+function createTab(name: string): void {
+  af("sessions", "tab-create", "--repo", repo as string, sessionTitle, "--kind", "web", "--url", `http://127.0.0.1:${appPort}/a/`, "--name", name);
+}
+
+function deleteTab(name: string): void {
+  try {
+    af("sessions", "tab-delete", "--repo", repo as string, sessionTitle, "--name", name);
+  } catch {
+    // already gone
+  }
 }
 
 async function signIn(page: Page, base: string, token: string): Promise<void> {
@@ -52,7 +82,7 @@ async function signIn(page: Page, base: string, token: string): Promise<void> {
   await expect(page.locator(".af-app")).toBeVisible();
 }
 
-async function openSession(page: Page, base: string, token: string): Promise<void> {
+async function openSession(page: Page, base: string, token = ""): Promise<void> {
   const headers: Record<string, string> = token === "" ? {} : { Authorization: `Bearer ${token}` };
   const snap = await (await page.request.post(`${base}/v1/Snapshot`, { data: { repo_id: "" }, headers })).json();
   const selected = snap.data.instances.find((s: { title: string }) => s.title === sessionTitle);
@@ -72,59 +102,113 @@ async function openTab(page: Page, name: string): Promise<Frame> {
   return frame!;
 }
 
-function ownPort(url: string, host: string): number {
-  const u = new URL(url);
-  expect(u.hostname, `the tab's frame is at ${url}`).toBe(host);
-  expect(u.pathname).toBe("/a/");
-  const port = Number(u.port);
-  expect(inPool(port), `port ${port} is in the pool ${pool}`).toBe(true);
-  return port;
+/** Waits until url() is the tab's page on its own port of `host` (a first visit
+ *  passes through the bootstrap's clear page first), then checks the port. */
+async function expectOwnPort(url: () => string, host: string, mode: PoolMode): Promise<void> {
+  await expect.poll(() => {
+    const u = new URL(url());
+    return `${u.hostname} ${u.pathname}`;
+  }).toBe(`${host} /a/`);
+  const port = Number(new URL(url()).port);
+  expect(inPool(port, mode), `port ${port} is in the ${mode} pool`).toBe(true);
 }
 
-for (const host of ["127.0.0.1", "localhost"]) {
-  for (const tokenOn of [false, true]) {
-    test(`#8944: a web tab at its own port works at http://${host}, token ${tokenOn ? "on" : "off"}`, async ({ page }, info: TestInfo) => {
-      const name = `lp-${host === "localhost" ? "l" : "i"}${tokenOn ? "t" : "n"}-${info.project.name}`;
-      af("sessions", "tab-create", "--repo", repo as string, sessionTitle, "--kind", "web", "--url", `http://127.0.0.1:${appPort}/a/`, "--name", name);
-      setKey("network.tab_origin_ports", pool as string);
-      let token = "";
-      if (tokenOn) {
-        token = readFileSync(join(afHome as string, "daemon-token"), "utf8").trim();
-        setKey("network.require_token", "true");
-        setKey("network.require_loopback_token", "true");
-      }
-      const base = uiBase(host);
-      try {
-        await signIn(page, base, token);
-        await openSession(page, base, token);
-        const frame = await openTab(page, name);
-        await expect.poll(() => new URL(frame.url()).hostname).toBe(host);
-        ownPort(frame.url(), host);
-        await expect(frame.locator("#fetch")).toHaveText("data:a");
-        await expect(frame.locator("#store")).toHaveText(/^visits=\d+$/);
-        await expect(page.locator(".af-webpane-notice")).toHaveCount(0);
+async function expectMirror(url: () => string): Promise<void> {
+  await expect.poll(() => new URL(url()).pathname).toMatch(/^\/v1\/webtab\//);
+}
 
-        const [popup] = await Promise.all([page.waitForEvent("popup"), page.locator(".af-webpane-open").click()]);
-        try {
-          await expect.poll(() => popup.url()).toMatch(new RegExp(`^http://${host.replace(/\./g, "\\.")}:\\d+/a/$`));
-          ownPort(popup.url(), host);
-          await expect(popup.locator("#fetch")).toHaveText("data:a");
-          await expect(popup.locator("#store")).toHaveText(/^visits=\d+$/);
-        } finally {
-          await popup.close();
-        }
-      } finally {
+for (const mode of ["explicit", "default"] as const) {
+  for (const host of ["127.0.0.1", "localhost"]) {
+    for (const tokenOn of [false, true]) {
+      test(`#8944: a web tab on its own port of the ${mode} pool works at http://${host}, token ${tokenOn ? "on" : "off"}`, async ({ page }, info: TestInfo) => {
+        const name = `lp-${mode[0]}${host === "localhost" ? "l" : "i"}${tokenOn ? "t" : "n"}-${info.project.name}`;
+        createTab(name);
+        setPool(mode);
+        let token = "";
         if (tokenOn) {
-          setKey("network.require_loopback_token", null);
-          setKey("network.require_token", null);
+          token = readFileSync(join(afHome as string, "daemon-token"), "utf8").trim();
+          setKey("network.require_token", "true");
+          setKey("network.require_loopback_token", "true");
         }
-        setKey("network.tab_origin_ports", null);
+        const base = uiBase(host);
         try {
-          af("sessions", "tab-delete", "--repo", repo as string, sessionTitle, "--name", name);
-        } catch {
-          // already gone
+          await signIn(page, base, token);
+          await openSession(page, base, token);
+          const frame = await openTab(page, name);
+          await expectOwnPort(() => frame.url(), host, mode);
+          await expect(frame.locator("#fetch")).toHaveText("data:a");
+          await expect(frame.locator("#store")).toHaveText(/^visits=\d+$/);
+          await expect(page.locator(".af-webpane-notice")).toHaveCount(0);
+
+          const [popup] = await Promise.all([page.waitForEvent("popup"), page.locator(".af-webpane-open").click()]);
+          try {
+            await expectOwnPort(() => popup.url(), host, mode);
+            await expect(popup.locator("#fetch")).toHaveText("data:a");
+            await expect(popup.locator("#store")).toHaveText(/^visits=\d+$/);
+          } finally {
+            await popup.close();
+          }
+        } finally {
+          if (tokenOn) {
+            setKey("network.require_loopback_token", null);
+            setKey("network.require_token", null);
+          }
+          setPool("off");
+          deleteTab(name);
         }
-      }
-    });
+      });
+    }
   }
 }
+
+test("#8944: a default-pool port this browser cannot reach keeps the tab and Open on the mirror", async ({ page }, info) => {
+  const name = `lp-unreach-${info.project.name}`;
+  createTab(name);
+  setPool("default");
+  // The framed probe never answers, as for a viewer behind an SSH tunnel that
+  // forwards only the web UI's port: same loopback address, unreachable ports.
+  await page.route("**/_af/editor-probe**", (route) => route.abort());
+  try {
+    await openSession(page, uiBase("127.0.0.1"));
+    const frame = await openTab(page, name);
+    await expectMirror(() => frame.url());
+    await expect(frame.locator("#label")).toHaveText("a");
+    // Nobody exposed the default pool, so there is nothing to tell the user.
+    await page.waitForTimeout(3000);
+    await expect(page.locator(".af-webpane-notice")).toHaveCount(0);
+    const [popup] = await Promise.all([page.waitForEvent("popup"), page.locator(".af-webpane-open").click()]);
+    try {
+      await expectMirror(() => popup.url());
+      await expect(popup.locator("#label")).toHaveText("a");
+    } finally {
+      await popup.close();
+    }
+  } finally {
+    await page.unrouteAll({ behavior: "ignoreErrors" });
+    setPool("off");
+    deleteTab(name);
+  }
+});
+
+test("#8944: a web UI at a non-loopback address is not offered the default pool", async ({ page }, info) => {
+  expect(lanHost, "web-selftest-entry.sh exports the container's own address as AF_LAN_HOST").toBeTruthy();
+  const name = `lp-lan-${info.project.name}`;
+  createTab(name);
+  setKey("network.allowed_hosts", lanHost as string);
+  setPool("default");
+  try {
+    await openSession(page, `http://${lanHost}:${new URL(baseURL as string).port}`);
+    const frame = await openTab(page, name);
+    await expectMirror(() => frame.url());
+    const [popup] = await Promise.all([page.waitForEvent("popup"), page.locator(".af-webpane-open").click()]);
+    try {
+      await expectMirror(() => popup.url());
+    } finally {
+      await popup.close();
+    }
+  } finally {
+    setPool("off");
+    setKey("network.allowed_hosts", null);
+    deleteTab(name);
+  }
+});

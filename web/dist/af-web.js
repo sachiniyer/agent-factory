@@ -16665,7 +16665,7 @@ var SplitView = class {
       const base = previewSrc !== "" ? previewSrc : src;
       pane.webMirror = webProxied && previewSrc === "";
       frame.setAttribute("sandbox", webSandbox(isVSCode, previewSrc !== ""));
-      open.href = fbLink.href = openTo || openHref;
+      open.href = fbLink.href = openTo || (portBootstrap && !isVSCode ? `${openHref}&reached=1` : openHref);
       showFrame();
       const next = bust && webProxied ? cacheBustedWebSrc(base, nextReloadNonce()) : base;
       if (frame.getAttribute("src") === next) {

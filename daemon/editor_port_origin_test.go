@@ -229,9 +229,12 @@ func TestEditorPort_AllocationIsPersistedAndBounded(t *testing.T) {
 	assert.Contains(t, err.Error(), "network.tab_origin_ports")
 }
 
-func TestEditorPort_OffByDefaultNamesTheKey(t *testing.T) {
+// Off is now a value, not the default (#8944).
+func TestEditorPort_OffNamesTheKey(t *testing.T) {
 	t.Setenv("AGENT_FACTORY_HOME", testguard.SocketTempDir(t))
-	m, err := NewManager(config.DefaultConfig())
+	cfg := config.DefaultConfig()
+	cfg.TabOriginPorts = config.TabOriginPortsOff
+	m, err := NewManager(cfg)
 	require.NoError(t, err)
 	_, err = m.tabPortFor(&controlServer{manager: m}, "any")
 	require.ErrorIs(t, err, errEditorPortsOff)

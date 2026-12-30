@@ -1259,10 +1259,12 @@ Settable keys:
                              fixed port, a per-session VS Code editor origin), or "" to disable (default "").
                              Kept apart from network.listen_addr on purpose: it serves previews/editors only, never
                              the control API. Same address grammar as network.listen_addr.
-  network.tab_origin_ports   port pool for per-tab origins, e.g. "9100-9119" or "9100,9105-9107", or "" to disable
-                             (default ""). Each session's VS Code editor and each local web tab gets one loopback port,
-                             kept across restarts; expose the same ports behind your front door (tailscale serve
-                             --https=<port>). Formerly network.editor_origin_ports, which still works. Applies
+  network.tab_origin_ports   port pool for per-tab origins, e.g. "9200-9219" or "9200,9205-9207", or "off" (or "")
+                             to disable. Unset (the default): 32 loopback ports in 20000-24799, derived from the AF home
+                             and offered only to a web UI opened at localhost or 127.0.0.1. Each session's VS Code editor
+                             and each local web tab gets one loopback port, bound when the tab first asks and kept across
+                             restarts; for a remote viewer set a pool and expose the same ports behind your front door
+                             (tailscale serve --https=<port>). Formerly network.editor_origin_ports, which still works. Applies
                              live: each tab picks it up at its next load, no daemon restart.
   daemon_poll_interval       Go duration (e.g. 1500ms or 30m), or legacy positive integer (ms)
   watcher_events_per_minute  positive integer (per-task watch delivery cap; default 10; next daemon start)

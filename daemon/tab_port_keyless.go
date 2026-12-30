@@ -203,7 +203,10 @@ func (m *Manager) keepWebTabPortsBound(cs *controlServer, stop <-chan struct{}, 
 // port that cannot be bound is logged and skipped; nothing here fails or delays
 // startup.
 func (m *Manager) bindWebTabPorts(cs *controlServer) {
-	if m == nil || m.editorPorts == nil || m.Config().TabOriginPorts == "" {
+	if m == nil || m.editorPorts == nil {
+		return
+	}
+	if pool, _, err := m.tabOriginPool(); err != nil || len(pool) == 0 {
 		return
 	}
 	if !m.webTabNeedsNoToken() {
@@ -212,7 +215,7 @@ func (m *Manager) bindWebTabPorts(cs *controlServer) {
 		return
 	}
 	inPool := func(port int) bool {
-		pool, err := config.ParseTabOriginPorts(m.Config().TabOriginPorts)
+		pool, _, err := m.tabOriginPool()
 		return err == nil && slices.Contains(pool, port)
 	}
 	e := m.editorPorts
