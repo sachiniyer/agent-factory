@@ -738,8 +738,9 @@ navigation treats it like any other tab.
 A page works best on an origin of its own. Then its own `fetch()` calls,
 `localStorage`, cookies and absolute asset paths (`/assets/app.js`) work as they
 do when you open the dev server directly. So each web tab with a loopback target
-in a local session gets **its own local port**, and the pane shows the tab at
-`http://localhost:<port>/`, at the target's own path. The dev server needs no
+in a local session gets **its own local port**. The pane shows the tab at the
+web UI's own host with the tab's port (`http://127.0.0.1:<port>/` for the
+default web UI), at the target's own path. The dev server needs no
 configuration.
 
 With [`network.tab_origin_ports`](configuration.md#global-config) unset, the
@@ -792,7 +793,8 @@ for p in $(seq 9100 9119); do tailscale serve --bg --https=$p 127.0.0.1:$p; done
   The save names any port that another program already holds. Ports bound for an
   earlier pool stay bound until the daemon restarts.
 - With a declared pool, **Open** leads to the tab's port at once. If the pool has
-  no port to give, Open shows "No address for this tab" instead.
+  no port to give, Open shows "No address for this tab" instead, or returns to
+  the session in the web UI when the web UI needs the token.
 
 #### Turning it off
 
@@ -894,8 +896,8 @@ API, and it is off by default.
   ports already do. An app's cookies are sent to every other tab on that host, and
   pages there can read them unless they are `HttpOnly`. Two apps that use the same
   cookie name overwrite each other's. Each port keeps its own `localStorage`,
-  IndexedDB and other storage. af's own cookies are `HttpOnly`, have the port in
-  their name, and are never passed to a dev server.
+  IndexedDB and other storage. af's own cookies are `HttpOnly` and are never
+  passed to a dev server.
 - A port answers only its own page's requests and a page load into it. Only the
   port itself and the web UI addresses that opened it may frame it. It refuses
   service workers and its answers are not cached. When a port goes to a new tab,
@@ -951,6 +953,11 @@ On a tab's own address, or after **Open**:
   the tab from its session.
 - **A 404 that names an absolute-path asset.** See
   [the shared address](#the-shared-address-and-its-limits).
+
+When the web UI needs the token, the pages that **Open** would show ("Open this
+web tab?", "No address for this tab" and "Open this tab from af") are replaced by
+a return to the session in the web UI, so the token never stays in the address
+bar. If Open seems to do nothing, use a plain click on Open, or widen the pool.
 
 ### VS Code tabs
 
