@@ -150,6 +150,19 @@ func TestTabOriginPortsOffAndExplicitEmpty(t *testing.T) {
 		require.NoError(t, err, body)
 		assert.Equal(t, TabOriginPortsOff, cfg.TabOriginPorts, body)
 	}
+	// A grouped leaf wins over the flat spelling, its "" included (Codex on #8945).
+	for _, body := range []string{
+		"editor_origin_ports = \"9100-9101\"\n[network]\ntab_origin_ports = \"\"",
+		"editor_origin_ports = \"9100-9101\"\n[network]\neditor_origin_ports = \"\"",
+	} {
+		cfg, err := parseConfigTOML([]byte(body+"\n"), "tab-ports.toml")
+		require.NoError(t, err, body)
+		assert.Equal(t, TabOriginPortsOff, cfg.TabOriginPorts, body)
+	}
+	flat, err := parseConfigTOML([]byte("editor_origin_ports = \"\"\n[network]\ntab_origin_ports = \"9100-9101\"\n"), "tab-ports.toml")
+	require.NoError(t, err)
+	assert.Equal(t, "9100-9101", flat.TabOriginPorts, "a grouped pool wins over a flat \"\"")
+
 	cfg, err := parseConfig([]byte(`{"editor_origin_ports":""}`), "config.json")
 	require.NoError(t, err)
 	assert.Equal(t, TabOriginPortsOff, cfg.TabOriginPorts, "json")

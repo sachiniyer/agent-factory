@@ -122,9 +122,11 @@ func normalizeTabOriginPortsPresence(cfg *Config, shape map[string]any) {
 	if !ok {
 		return
 	}
-	value, present := shape[alias.legacy]
+	// The spelling the loader took the value from: a grouped leaf wins over the
+	// flat one (applyGroupedConfigAliases), so it is checked first.
+	_, value, present := aliasGroupedLeaf(shape, alias)
 	if !present {
-		_, value, present = aliasGroupedLeaf(shape, alias)
+		value, present = shape[alias.legacy]
 	}
 	if s, isString := value.(string); present && isString && strings.TrimSpace(s) == "" {
 		cfg.TabOriginPorts = TabOriginPortsOff
