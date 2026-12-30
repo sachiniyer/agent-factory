@@ -90,6 +90,9 @@ func TestRenamedRowIsReadBackWithoutADecode(t *testing.T) {
 	clock := time.Now().Add(time.Second)
 	t.Cleanup(refreshRepoFileCache.SetRacyClockForTest(func() time.Time { return clock }))
 	before := primeRowOutcome(t, repoID)
+	prior, ok := refreshRowOutcomes.get(repoID, before)
+	require.True(t, ok)
+	priorKey := prior.keys[1]
 
 	require.NoError(t, renameInstanceDataTitle(repoID, "archived-1", renamedTestRow(repoPath)))
 
@@ -107,12 +110,15 @@ func TestRenamedRowIsReadBackWithoutADecode(t *testing.T) {
 	var full []session.InstanceData
 	require.NoError(t, json.Unmarshal(load.Instances[repoID], &full))
 	require.Len(t, outcome.rows, len(full))
+	require.Len(t, outcome.keys, len(full))
 	for i := range full {
 		got := outcome.rows[i]
 		if row, ok := outcome.written[i]; ok {
 			got = row
 		}
 		require.Equal(t, full[i], got, "row %d: the carried outcome must equal a full decode", i)
+		require.Equal(t, daemonInstanceKey(repoID, full[i].Title), outcome.keys[i], "row %d: keyed by its title, as a full decode keys it", i)
 	}
 	require.Equal(t, "archived-1 (archived)", full[1].Title)
+	require.Equal(t, priorKey, prior.keys[1], "the earlier outcome's keys, shared with its readers, are not changed in place")
 }
