@@ -36,20 +36,10 @@ func (m *Manager) observeWebNotify(t agentproto.EventType, d *session.InstanceDa
 	}
 }
 
-func (m *Manager) webNotifyInstances() []*session.Instance {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	out := make([]*session.Instance, 0, len(m.instances))
-	for _, inst := range m.instances {
-		out = append(out, inst)
-	}
-	return out
-}
-
 // webNotifyLookup reads one session's title and open request. Instance state
 // is read after the Manager lock is released.
 func (m *Manager) webNotifyLookup(id string) (webNotifyRow, bool) {
-	for _, inst := range m.webNotifyInstances() {
+	for _, inst := range m.trackedInstances() {
 		if inst.ID == id {
 			return webNotifyRow{title: inst.Title, att: inst.Attention()}, true
 		}
@@ -75,7 +65,7 @@ func startWebNotifyLoop(m *Manager, stop <-chan struct{}, wg *sync.WaitGroup) {
 	if devices, err := n.load(); err != nil {
 		log.WarningLog.Printf("%v", err)
 	} else if devices > 0 {
-		n.sweep(m.webNotifyInstances())
+		n.sweep(m.trackedInstances())
 	}
 	wg.Add(1)
 	routineDone := m.lifecycle.routines().begin("the web notification loop")

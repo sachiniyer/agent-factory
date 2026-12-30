@@ -42,21 +42,6 @@ const (
 	refusePushTaintsLoading  = "push credentials are withheld while af records where its restored sessions run; try again in a moment"
 )
 
-// trackedInstances is every row the manager tracks, collected under m.mu and
-// returned for reading outside it, so no caller holds the manager lock across an
-// instance lock.
-func (m *Manager) trackedInstances() []*session.Instance {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	out := make([]*session.Instance, 0, len(m.instances))
-	for _, inst := range m.instances {
-		if inst != nil {
-			out = append(out, inst)
-		}
-	}
-	return out
-}
-
 // pushLicensedMachines is every machine the config opts into push credentials.
 func pushLicensedMachines(cfg *config.Config) []session.RuntimeMachine {
 	if cfg == nil {

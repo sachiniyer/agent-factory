@@ -202,15 +202,7 @@ func (m *Manager) taskMailPumpOwed() bool {
 	}
 	// A request the pump raised clears on a pass once its mail is handled,
 	// so the pass is owed while one is up even with no task mail left.
-	m.mu.Lock()
-	insts := make([]*session.Instance, 0, len(m.instances))
-	for _, inst := range m.instances {
-		if inst != nil {
-			insts = append(insts, inst)
-		}
-	}
-	m.mu.Unlock()
-	for _, inst := range insts {
+	for _, inst := range m.trackedInstances() {
 		if a := inst.Attention(); a != nil && a.Origin == session.AttentionOriginTaskMail {
 			return true
 		}

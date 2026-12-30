@@ -224,7 +224,7 @@ func (m *Manager) runArchiveCleanupPass(ctx context.Context) {
 	m.mu.Lock()
 	complete := len(m.skippedRepos) == 0
 	m.mu.Unlock()
-	instances := m.instanceList()
+	instances := m.trackedInstances()
 	now := time.Now()
 	known := make(map[string]bool, len(instances))
 	var due []session.InstanceData

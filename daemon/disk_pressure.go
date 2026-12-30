@@ -9,7 +9,6 @@ import (
 	"github.com/sachiniyer/agent-factory/config"
 	"github.com/sachiniyer/agent-factory/internal/diskpressure"
 	"github.com/sachiniyer/agent-factory/internal/fsprobe"
-	"github.com/sachiniyer/agent-factory/session"
 )
 
 // The daemon's disk-pressure watch (#6979). The October "no space" episodes —
@@ -157,16 +156,7 @@ func (m *Manager) diskPressureTargets() []string {
 		dirs = append(dirs, home)
 		seen[home] = true
 	}
-	m.mu.Lock()
-	instances := make([]*session.Instance, 0, len(m.instances))
-	for _, inst := range m.instances {
-		instances = append(instances, inst)
-	}
-	m.mu.Unlock()
-	for _, inst := range instances {
-		if inst == nil {
-			continue
-		}
+	for _, inst := range m.trackedInstances() {
 		// The resolved spelling is mandatory here: a restored session can
 		// hold a RELATIVE persisted worktree path, and the daemon chdir'd
 		// onto the AF home after launch — probing the raw spelling would
