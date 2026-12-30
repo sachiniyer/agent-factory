@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, test } from "@playwright/test";
 
@@ -63,6 +63,42 @@ test("docs tab: af proposal start opens a Docs pane whose edits save to disk", a
   await expect(panes, "the Proposal tab brings back Agent and the proposal").toHaveCount(2);
   await expect(panes.nth(0).locator(".xterm")).toBeVisible();
   await expect(panes.nth(1).locator(".af-docs")).toBeVisible();
+});
+
+
+// Opening the tab reads only the doc being shown (#8966): every other doc's open-question
+// count comes with the doc list, so the header still counts the questions of docs never read.
+test("docs tab: opening the tab reads only the doc being shown", async ({ page, request }) => {
+  const afBin = process.env.AF_BIN;
+  const mockRepo = process.env.AF_MOCK_REPO;
+  test.skip(!afBin || !mockRepo, "AF_BIN/AF_MOCK_REPO are set only by web-selftest-entry.sh");
+  const af = (...args: string[]): string =>
+    execFileSync(afBin as string, args, { stdio: ["ignore", "pipe", "pipe"], encoding: "utf8" });
+
+  const title = "docs-reads-probe";
+  const slug = "docs-reads-plan";
+  af("sessions", "create", "--repo", mockRepo as string, "--name", title, "--program", "claude");
+  const started = JSON.parse(af("proposal", "start", slug, "--repo", mockRepo as string, "--session", title,
+    "--docs", "goals,api,ui")) as { path: string; tab_error?: string };
+  expect(started.tab_error ?? "", "start must create the Docs tab").toBe("");
+  appendFileSync(join(started.path, "api.md"), "\n> [!question] Expire tokens?\n\n> [!question] And refresh?\n");
+
+  const envelope = await (await request.post("/v1/Snapshot", { data: { repo_id: "" } })).json();
+  const session = envelope.data.instances.find((s: { title: string }) => s.title === title);
+  expect(session).toBeTruthy();
+
+  const reads: string[] = [];
+  page.on("request", (r) => {
+    if (new URL(r.url()).pathname === "/v1/ReadProposalDoc") reads.push((r.postDataJSON() as { doc?: string }).doc ?? "");
+  });
+  await page.goto(`/#/session/${session.id}`);
+  const pane = page.locator(`.af-docs[data-proposal="${slug}"]`);
+  await expect(pane.locator(".cm-content")).toBeVisible();
+  await expect(pane.locator('.af-docs-tab[aria-selected="true"]')).toHaveText("goals");
+  await expect(pane.locator(".af-docs-questions"), "the unread doc's questions are counted").toHaveText("2");
+  // Long enough for the background reads the pane used to start right after the first doc.
+  await page.waitForTimeout(1_000);
+  expect(reads, "only the doc being shown is read").toEqual(["goals"]);
 });
 
 

@@ -14,6 +14,9 @@ import (
 type DocRef struct {
 	Name string `json:"name"`
 	File string `json:"file"`
+	// OpenQuestions counts the doc's "> [!question]" callouts, so a client can
+	// show per-doc counts without downloading every doc.
+	OpenQuestions int `json:"open_questions"`
 }
 
 // Detail is what the Docs tab needs to draw a proposal.
@@ -63,12 +66,14 @@ func (s *Store) Detail(slug string) (*Detail, error) {
 	for _, f := range files {
 		name := strings.TrimSuffix(f, ".md")
 		used[name] = true
-		d.Docs = append(d.Docs, DocRef{Name: name, File: f})
+		ref := DocRef{Name: name, File: f}
 		// A doc af cannot read still belongs in the list, so the user can
 		// find and repair it.
 		if data, err := s.readDoc(slug, f); err == nil {
-			d.OpenQuestions += CountOpenQuestions(string(data))
+			ref.OpenQuestions = CountOpenQuestions(string(data))
 		}
+		d.OpenQuestions += ref.OpenQuestions
+		d.Docs = append(d.Docs, ref)
 	}
 	names, err := TemplateNames()
 	if err != nil {

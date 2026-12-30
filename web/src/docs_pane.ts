@@ -373,7 +373,7 @@ export class DocsPane {
     for (const sync of this.syncs.values()) sync.reconnect();
     this.scheduleListRefresh();
     for (const doc of this.ordered) {
-      if (!this.syncs.has(doc.name)) void this.refreshText(doc);
+      if (!this.syncs.has(doc.name)) this.refreshCount(doc);
     }
   }
 
@@ -428,7 +428,7 @@ export class DocsPane {
     }
     void this.openDoc(first);
     for (const doc of this.ordered) {
-      if (doc.name !== first.name) void this.refreshText(doc);
+      if (doc.name !== first.name) this.refreshCount(doc);
     }
   }
 
@@ -745,6 +745,13 @@ export class DocsPane {
     if (toQuestion && this.sync === sync) editor.goToFirstQuestion();
   }
 
+  /** Keeps a doc's question count current. The doc list carries every doc's count
+   *  and is refreshed on each change; only a daemon that predates the per-doc count
+   *  has the pane read the whole doc to count them. */
+  private refreshCount(doc: ProposalDocRef): void {
+    if (doc.open_questions === undefined) void this.refreshText(doc);
+  }
+
   private async refreshText(doc: ProposalDocRef): Promise<void> {
     try {
       const d = await getDoc(this.opts.sessionId, this.opts.slug, doc.name, this.opts.token);
@@ -769,7 +776,7 @@ export class DocsPane {
         if (doc) {
           // A doc that is not shown keeps its sync, so it still learns of the change.
           this.syncs.get(doc.name)?.remoteChanged(change.commit);
-          void this.refreshText(doc);
+          this.refreshCount(doc);
         }
         break;
       }
@@ -792,7 +799,7 @@ export class DocsPane {
         const known = new Set(this.ordered.map((d) => d.name));
         this.applyInfo(info);
         for (const doc of this.ordered) {
-          if (!known.has(doc.name)) void this.refreshText(doc);
+          if (!known.has(doc.name)) this.refreshCount(doc);
         }
         const current = this.current;
         for (const name of missingFrom(this.syncs.keys(), this.ordered.map((d) => d.name))) this.docDeletedRemotely(name);
@@ -824,7 +831,10 @@ export class DocsPane {
     const counts = new Map<string, number>();
     for (const doc of this.ordered) {
       const text = this.texts.get(doc.name);
-      if (text !== undefined) counts.set(doc.name, countOpenQuestions(text));
+      // The doc being read counts from the editor; another doc from the daemon's
+      // count when it sent one, which is fresher than text read earlier.
+      if (doc.name !== this.current?.name && doc.open_questions !== undefined) counts.set(doc.name, doc.open_questions);
+      else if (text !== undefined) counts.set(doc.name, countOpenQuestions(text));
     }
     return counts;
   }

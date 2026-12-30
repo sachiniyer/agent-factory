@@ -51,6 +51,9 @@ test("parseProposalInfo reads the GetProposal detail", () => {
     open_questions: 2,
   });
   assert.deepEqual(parseProposalInfo({ slug: "s", docs: ["goals.md"] }).docs, [{ name: "goals", file: "goals.md" }]);
+  // Each doc's own count, when the daemon sends one; an older daemon's docs carry none.
+  assert.deepEqual(parseProposalInfo({ slug: "s", docs: [{ name: "api", file: "api.md", open_questions: 3 }] }).docs,
+    [{ name: "api", file: "api.md", open_questions: 3 }]);
 });
 
 test("parseDocText needs text", () => {

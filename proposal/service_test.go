@@ -284,7 +284,7 @@ func TestServiceGetDetail(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := []DocRef{{"goals", "goals.md"}, {"api", "api.md"}, {"notes", "notes.md"}}
+	want := []DocRef{{"goals", "goals.md", 0}, {"api", "api.md", 2}, {"notes", "notes.md", 0}}
 	if !slices.Equal(d.Docs, want) {
 		t.Fatalf("docs = %v, want %v", d.Docs, want)
 	}
