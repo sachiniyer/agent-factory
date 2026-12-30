@@ -11,11 +11,16 @@ import { seededTabs } from "./seeded-tabs.js";
 // web-selftest-artifacts artifact.
 
 const sessionA = process.env.AF_WEB_SESSION_A ?? "probe-a";
-const NAME = "Login page";
+// As the daemon stores it: a tab name is kept to [A-Za-z0-9_-]
+// (session/tab_names.go sanitizeTabName), and the prefix uses the stored name.
+const NAME = "Login-page";
 // External, so the pane frames nothing and makes no request of its own.
 const URL_ = "https://example.invalid/login?next=%2Fhome#form";
 const PREFIX = `About the web tab "${NAME}" (opened at ${URL_}):`;
 const roster = seededTabs();
+// The app's service worker controls the page, and WebKit does not let
+// page.route see a controlled page's requests, though sw.js passes /v1 on.
+test.use({ serviceWorkers: "block" });
 
 async function openWebTab(page: Page, request: APIRequestContext): Promise<string> {
   const snap = await (await request.post("/v1/Snapshot", { data: { repo_id: "" } })).json();
@@ -99,6 +104,8 @@ test("#8952 a failed send keeps the text, a delivered one clears it, and Esc kee
     await page.unroute("**/v1/SendPrompt");
     await page.route("**/v1/SendPrompt", (route) => route.fulfill(reply(unproven)));
     await box.locator(".af-tell-send").click();
+    // The disabled Send hands focus back to the text, so Enter still sends.
+    await expect(text).toBeFocused();
     await expect(status).toContainText(unproven === "not-delivered" ? "Not delivered · " : "could not confirm delivery");
     await expect(text).toHaveValue("Logo overlaps the menu");
   }
@@ -143,6 +150,9 @@ for (const width of [320, 390]) {
     expect(r.x).toBeGreaterThanOrEqual(0);
     expect(r.x + r.width).toBeLessThanOrEqual(width + 0.5);
     expect(r.y + r.height).toBeLessThanOrEqual(700 + 0.5);
+    // The phone's rule that hides the app bar's microphone off a terminal must
+    // not hide the box's: on a phone it is the only one.
+    await expect(box.locator(".af-tell-voice")).toBeVisible();
     for (const control of [".af-tell-send", ".af-tell-close", ".af-tell-voice"]) {
       const c = (await box.locator(control).boundingBox())!;
       expect(c.x + c.width, control).toBeLessThanOrEqual(width + 0.5);

@@ -1931,6 +1931,9 @@ body[data-project-color] [data-af-theme=dark] {
   .af-webpane-tell-label {
     display: none;
   }
+  .af-tell-voice .af-voice-words {
+    display: none;
+  }
 }
 .af-webpane-url {
   flex: 1 1 auto;
@@ -4026,7 +4029,7 @@ textarea[class] {
     width: auto;
     max-height: calc(100dvh - var(--af-space-4) * 4);
   }
-  .af-app:not(.af-session-first) .af-term-voice,
+  .af-app:not(.af-session-first) .af-term-voice:not(.af-tell-voice),
   .af-app:not(.af-session-first) .af-term-photo {
     display: none;
   }

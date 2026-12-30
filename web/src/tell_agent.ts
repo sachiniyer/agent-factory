@@ -267,7 +267,9 @@ export function openTellBox(host: HTMLElement, d: TellDeps): TellHandle {
     // The box's keys are the box's: none reaches the app's own shortcuts.
     e.stopPropagation();
   });
-  send.addEventListener("click", submit);
+  // Send turns itself off while the message goes, and a disabled button drops
+  // focus to the page, where the next key would reach the app: hand it back.
+  send.addEventListener("click", () => { submit(); text.focus(); });
   close.addEventListener("click", () => handle.close());
   const voice = d.voiceButton("af-ghost af-term-voice af-tell-voice", () => (closed ? null : target));
   const cleanup = [voice.dispose];

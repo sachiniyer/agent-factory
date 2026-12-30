@@ -279,23 +279,23 @@
         "margin": 57.75
     },
     "tellagent_raw_bytes": {
-        "baseline": 4324,
+        "baseline": 4342,
         "samples": [
-            4324,
-            4324,
-            4324
+            4342,
+            4342,
+            4342
         ],
         "stddev": 0,
-        "margin": 216.2
+        "margin": 217.1
     },
     "tellagent_gzip_bytes": {
-        "baseline": 2056,
+        "baseline": 2058,
         "samples": [
-            2056,
-            2056,
-            2056
+            2058,
+            2058,
+            2058
         ],
         "stddev": 0,
-        "margin": 102.8
+        "margin": 102.9
     }
 }
