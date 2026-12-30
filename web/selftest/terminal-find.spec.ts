@@ -273,9 +273,11 @@ test("#8954 new output never changes a selection the user made while the bar is 
     await page.mouse.down();
     await page.mouse.move(r.x + 120, r.y + r.height / 2, { steps: 5 });
     await page.mouse.up();
+    // xterm draws the selection on a later frame (later still on WebKit): until it
+    // has, the boxes are the current match's, on another line.
+    await expect.poll(async () => (await selectionBoxes(page))[0]?.[1],
+      { message: "the user's selection is drawn, on the line the user chose" }).toBe(Math.round(r.y));
     const chosen = await selectionBoxes(page);
-    expect(chosen.length, "the user's selection is drawn").toBeGreaterThan(0);
-    expect(chosen[0][1], "on the line the user chose").toBe(Math.round(r.y));
     // New output arrives, from the daemon; the bar recounts when it pauses.
     const prompt = await (await request.post("/v1/SendPrompt", { data: { id, title: "", repo_id: "", prompt: `${WORD} three` } })).json();
     expect(prompt.error).toBeFalsy();
@@ -295,6 +297,8 @@ test("#8956 a selection that starts at the current match but ends further on is 
     await page.keyboard.press("Control+Shift+F");
     await box(page).fill(WORD);
     await expect(count(page)).toHaveText("1 of 2");
+    await expect.poll(async () => (await selectionBoxes(page)).length, { message: "the current match is drawn" }).toBeGreaterThan(0);
+    const match = (await selectionBoxes(page))[0];
     // The user drags from the current match's first cell well past its end.
     const line = page.locator(".af-pane-host .xterm-rows > div", { hasText: "drag across this line" }).first();
     const r = (await line.boundingBox())!;
@@ -302,8 +306,11 @@ test("#8956 a selection that starts at the current match but ends further on is 
     await page.mouse.down();
     await page.mouse.move(r.x + 200, r.y + r.height / 2, { steps: 5 });
     await page.mouse.up();
+    // xterm draws the drag on a later frame (later still on WebKit): until it has,
+    // the first row is still the match. Record the selection once it is wider.
+    await expect.poll(async () => (await selectionBoxes(page))[0]?.[2] ?? 0,
+      { message: "the dragged selection is drawn, wider than the match" }).toBeGreaterThan(match[2]);
     const chosen = await selectionBoxes(page);
-    expect(chosen.length).toBeGreaterThan(0);
     const prompt = await (await request.post("/v1/SendPrompt", { data: { id, title: "", repo_id: "", prompt: `${WORD} three` } })).json();
     expect(prompt.error).toBeFalsy();
     await expect(count(page)).toHaveText("2 of 3");
