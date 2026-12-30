@@ -1,0 +1,16 @@
+[
+  {"name": "plain", "text": "> [!question] Expire tokens?\n", "questions": 1},
+  {"name": "case and no space", "text": ">[!QUESTION] And refresh?\n> [!todo] x\n", "questions": 1},
+  {"name": "up to three spaces of indent", "text": "   > [!question] a\n", "questions": 1},
+  {"name": "four spaces is indented code", "text": "    > [!question] a\n", "questions": 0},
+  {"name": "a tab is indented code", "text": "\t> [!question] a\n", "questions": 0},
+  {"name": "one tab after the marker", "text": ">\t[!question] a\n", "questions": 1},
+  {"name": "two spaces after the marker", "text": ">  [!question] a\n", "questions": 0},
+  {"name": "backtick fence", "text": "```md\n> [!question] example\n```\n> [!question] real\n", "questions": 1},
+  {"name": "tilde fence closes only on tildes", "text": "~~~\n```\n> [!question] example\n~~~\n", "questions": 0},
+  {"name": "a shorter fence does not close", "text": "````\n```\n> [!question] example\n````\n> [!question] real\n", "questions": 1},
+  {"name": "unclosed fence runs to the end", "text": "```\n> [!question] example\n", "questions": 0},
+  {"name": "a quoted question continuing a callout is a new callout", "text": "> [!question] one\n> [!question] two\n", "questions": 2},
+  {"name": "the review's mixed doc", "text": "> [!question] real one\n\n```md\n> [!question] example in a fence\n```\n\n    > [!question] indented code\n\n>  [!question] two spaces\n", "questions": 1},
+  {"name": "crlf line endings", "text": "> [!question] a\r\n> [!question] b\r\n", "questions": 2}
+]

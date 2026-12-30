@@ -830,10 +830,14 @@ export class DocsPane {
   private questionCounts(): Map<string, number> {
     const counts = new Map<string, number>();
     for (const doc of this.ordered) {
-      const text = this.texts.get(doc.name);
-      // The doc being read counts from the editor; another doc from the daemon's
-      // count when it sent one, which is fresher than text read earlier.
-      if (doc.name !== this.current?.name && doc.open_questions !== undefined) counts.set(doc.name, doc.open_questions);
+      const sync = this.syncs.get(doc.name);
+      // The doc being read counts from the editor, and so does a doc whose tab still
+      // holds work the daemon may not have (a save on its way or failing, a conflict):
+      // what the user typed is the doc to them. Any other doc counts from the daemon
+      // when it sent a count, which is fresher than text read earlier.
+      const local = doc.name === this.current?.name || sync?.hasLocalWork === true;
+      const text = local && sync?.loaded ? sync.text : this.texts.get(doc.name);
+      if (!local && doc.open_questions !== undefined) counts.set(doc.name, doc.open_questions);
       else if (text !== undefined) counts.set(doc.name, countOpenQuestions(text));
     }
     return counts;

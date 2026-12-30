@@ -502,3 +502,30 @@ test("every save names its writer and counts its saves upward", async () => {
   assert.ok(fences[0]!.writer.length >= 8);
 });
 
+
+// The Docs pane counts a doc that is not shown from its own text while this holds,
+// and from the daemon's count otherwise (#8966).
+test("hasLocalWork holds from the first edit until the daemon has the text, and through a conflict or a failed save", async () => {
+  const h = await started();
+  assert.equal(h.sync.hasLocalWork, false, "a loaded doc with no edits");
+  h.type("v1 > [!question] new");
+  assert.equal(h.sync.hasLocalWork, true, "pending autosave");
+  await h.fire();
+  assert.equal(h.sync.hasLocalWork, true, "save in flight");
+  h.saves[0]!.reply.resolve({ kind: "saved", text: "v1 > [!question] new", commit: "c2", merged: false });
+  await tick();
+  assert.equal(h.sync.hasLocalWork, false, "saved");
+
+  h.type("offline");
+  await h.fire();
+  h.saves[1]!.reply.reject(new Error("cannot reach the daemon"));
+  await tick();
+  assert.equal(h.sync.hasLocalWork, true, "a failed save keeps the work local");
+
+  const c = await started();
+  c.type("mine");
+  await c.fire();
+  c.saves[0]!.reply.resolve({ kind: "conflict", ours: "mine", theirs: "theirs", base: "v1", head: "c5" });
+  await tick();
+  assert.equal(c.sync.hasLocalWork, true, "an open conflict");
+});

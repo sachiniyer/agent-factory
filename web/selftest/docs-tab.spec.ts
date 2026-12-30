@@ -99,6 +99,27 @@ test("docs tab: opening the tab reads only the doc being shown", async ({ page, 
   // Long enough for the background reads the pane used to start right after the first doc.
   await page.waitForTimeout(1_000);
   expect(reads, "only the doc being shown is read").toEqual(["goals"]);
+
+  // A doc left with its save still out counts from what was typed, not from the
+  // daemon's count, which does not have the new question yet.
+  let release: () => void = () => {};
+  const held = new Promise<void>((resolve) => (release = resolve));
+  await page.route("**/v1/SaveProposalDoc", async (route) => {
+    await held;
+    await route.continue();
+  });
+  await pane.locator(".cm-content").click();
+  await page.keyboard.press("Control+End");
+  await page.keyboard.type("\n\n> [!question] Typed here\n");
+  await expect(pane.locator(".af-docs-questions")).toHaveText("3");
+  await pane.locator(".af-docs-tab", { hasText: "api" }).click();
+  await expect(pane.locator('.af-docs-tab[aria-selected="true"]')).toHaveText("api");
+  await expect(pane.locator(".cm-content")).toContainText("Expire tokens?");
+  await page.waitForTimeout(1_000);
+  await expect(pane.locator(".af-docs-questions"), "the held save's question still counts").toHaveText("3");
+  release();
+  await expect.poll(() => readFileSync(join(started.path, "goals.md"), "utf8")).toContain("Typed here");
+  await expect(pane.locator(".af-docs-questions"), "and still once the daemon has it").toHaveText("3");
 });
 
 

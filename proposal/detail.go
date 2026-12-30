@@ -31,11 +31,34 @@ type Detail struct {
 	AttachedSessions []string `json:"attached_sessions"`
 }
 
-var questionCallout = regexp.MustCompile(`(?im)^[ \t]*>[ \t]*\[!question\]`)
+// The callout rules of web/src/callouts.ts (findCallouts), which the Docs tab
+// counts with: at most three spaces before ">", at most one space or tab after
+// it, and nothing inside a fenced code block. testdata/question_counts.json pins
+// both counters to the same cases.
+var (
+	questionHead = regexp.MustCompile(`(?i)^ {0,3}>[ \t]?\[!question\]`)
+	calloutFence = regexp.MustCompile("^ {0,3}(`{3,}|~{3,})")
+)
 
-// CountOpenQuestions counts the "> [!question]" callouts in text.
+// CountOpenQuestions counts the "> [!question]" callouts in text, outside
+// fenced code blocks.
 func CountOpenQuestions(text string) int {
-	return len(questionCallout.FindAllStringIndex(text, -1))
+	n := 0
+	fence := ""
+	for _, line := range strings.Split(text, "\n") {
+		m := calloutFence.FindStringSubmatch(line)
+		switch {
+		case fence != "":
+			if m != nil && m[1][0] == fence[0] && len(m[1]) >= len(fence) {
+				fence = ""
+			}
+		case m != nil:
+			fence = m[1]
+		case questionHead.MatchString(line):
+			n++
+		}
+	}
+	return n
 }
 
 // Head returns the store's HEAD commit, or "" when the store has no repository
