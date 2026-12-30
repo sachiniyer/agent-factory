@@ -84,9 +84,11 @@ export default defineConfig({
       // tab's iframe are proven there, not only in Chromium.
       // photo-button rides along (#8927): an iPhone's picker is WebKit's, and
       // some Safari versions drop the change event of a detached input.
+      // tell-agent rides along (#8952): the box must stay usable in Safari's
+      // textarea and at a phone's width there.
       // terminal-find rides along (#8954): the find box on an iPhone is WebKit's,
       // and Cmd+F and the on-screen keyboard are Safari's to get right.
-      testMatch: /(docs-(mermaid|tab-refresh)|tab-origin-(pool|loopback)|photo-button|terminal-find)\.spec\.ts$/,
+      testMatch: /(docs-(mermaid|tab-refresh)|tab-origin-(pool|loopback)|photo-button|tell-agent|terminal-find)\.spec\.ts$/,
     },
   ],
 });

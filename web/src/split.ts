@@ -26,8 +26,7 @@
 // mirroring how the single terminal was disposed+rebuilt on every selection change.
 
 import { paneChrome } from "./components.js";
-import { voiceInput, type VoiceTarget } from "./voice-input.js";
-import { flashNotice } from "./flash_notice.js";
+import { graphemes, voiceButton, voiceInput, type VoiceTarget } from "./voice-input.js";
 
 import {
   closeLeaf,
@@ -63,7 +62,9 @@ import {
   tabsRebound,
   validate,
 } from "./layout.js";
-import { pauseStatusPoll, probeWebTab } from "./api.js";
+import { af, pauseStatusPoll, probeWebTab } from "./api.js";
+import { chunkLoader, importLazyChunk } from "./chunk_loader.js";
+import { flashNotice } from "./flash_notice.js";
 import type { HoldAction } from "./delivery_hold.js";
 import { isProposalView, placeNewDocsTabs, rebindTab, showTab } from "./docs_autosplit.js";
 import { mountDocsTab } from "./docs_tab.js";
@@ -148,6 +149,8 @@ interface Pane {
   // then.
   webNotice?: HTMLElement;
   webMirror?: boolean;
+  /** The open "Tell the agent" box's dictation target (#8952), else null. */
+  tellTarget?: VoiceTarget | null;
 }
 
 export const FIND_NO_TERMINAL = "Find searches a terminal — select a terminal tab first.";
@@ -205,6 +208,10 @@ export function probeFallbackMsg(health: "dead" | "unreachable", host: string): 
     ? `Could not reach the daemon to check ${host}.`
     : `No dev server is answering at ${host} yet.`;
 }
+
+/** The "Tell the agent" box (#8952, tell_agent.ts, dist/lazy/tell-agent.js),
+ *  loaded on the first click of a web tab's button. */
+const loadTell = chunkLoader(() => importLazyChunk<typeof import("./tell_agent.js")>("./lazy/tell-agent.js"));
 
 type TabOriginModule = typeof import("./tab_origin.js");
 let tabOriginChunk: Promise<TabOriginModule> | null = null;
@@ -665,9 +672,10 @@ export class SplitView {
   /** The focused pane's terminal as a voice-input target; null for a web or VS
    *  Code pane, which has no terminal to type into. */
   focusedVoiceTarget(): VoiceTarget | null {
-    const term = this.focusedId ? this.panes.get(this.focusedId)?.term : null;
+    const pane = this.focusedId ? this.panes.get(this.focusedId) : undefined;
     // Dictation never writes into a terminal while its find box has the keyboard (#8954).
-    return term && !term.findHasFocus?.() ? term.voiceTarget : null;
+    if (pane?.term) return pane.term.findHasFocus?.() ? null : pane.term.voiceTarget;
+    return pane?.tellTarget ?? null;
   }
 
   /** A pane's find bar gained or lost the keyboard (#8954). Gaining it makes
@@ -1555,7 +1563,45 @@ export class SplitView {
     open.rel = "noopener";
     open.referrerPolicy = "same-origin";
     open.append("Open", icon("external-link"));
-    bar.append(reload, urlText, open);
+    // "Tell the agent" (#8952): a web tab's only — an editor is not a page to
+    // talk about — and withdrawn below wherever the frame shows nothing.
+    const tell = document.createElement("button");
+    tell.type = "button";
+    tell.className = "af-ghost af-webpane-tell";
+    tell.title = "Tell the agent about this page";
+    tell.setAttribute("aria-label", "Tell the agent");
+    tell.setAttribute("aria-expanded", "false");
+    tell.hidden = isVSCode;
+    const tellLabel = el("span", "af-webpane-tell-label");
+    tellLabel.textContent = "Tell the agent";
+    tell.append(icon("bot"), tellLabel);
+    let tellBox: { close(): void } | null = null;
+    tell.addEventListener("click", () => {
+      if (tellBox) { tellBox.close(); return; }
+      loadTell((m) => {
+        const box = m.openTellBox(wrap, {
+          name: this.tabNames[pane.tab] ?? "",
+          address: target,
+          key: `${sessionId}/${realId}`,
+          send: (prompt) => af<{ status?: string }>("SendPrompt", { id: sessionId, title: "", repo_id: "", prompt }, this.token ?? ""),
+          voiceButton,
+          graphemes,
+          onClose: () => {
+            tellBox = null;
+            voiceInput().release(box.target);
+            pane.tellTarget = null;
+            tell.setAttribute("aria-expanded", "false");
+            voiceInput().shown(this.focusedVoiceTarget());
+            if (!disposed && wrap.isConnected) tell.focus();
+          },
+        });
+        tellBox = box;
+        pane.tellTarget = box.target;
+        tell.setAttribute("aria-expanded", "true");
+        voiceInput().shown(this.focusedVoiceTarget());
+      }, () => !tellBox && wrap.isConnected, () => flashNotice("Could not load the message box · try again"));
+    });
+    bar.append(reload, urlText, tell, open);
 
     const frame = document.createElement("iframe");
     frame.className = "af-webframe";
@@ -1660,6 +1706,7 @@ export class SplitView {
         : "This session is archived. Restore it to load this web tab.";
       fbLink.hidden = true;
       open.hidden = true;
+      tell.hidden = true;
       // ↻ is withdrawn wherever it cannot act, on the same principle as the links
       // above: a control that is present and does nothing teaches the user the app is
       // broken and gives them nothing to act on. Here there is deliberately nothing to
@@ -1687,6 +1734,7 @@ export class SplitView {
         : "This web tab has no URL.";
       fbLink.hidden = true;
       open.hidden = true;
+      tell.hidden = true;
       // Nothing addressable ⇒ nothing to reload, and (as in the archived branch) no
       // listener is attached past this return anyway. Note the VS Code message asks
       // for a reload of the PAGE, not of this pane: ↻ re-runs load() with the same
@@ -1969,6 +2017,7 @@ export class SplitView {
     // the daemon's own 503 notice, are their liveness signals).
     pane.webDispose = (): void => {
       disposed = true;
+      tellBox?.close();
     };
 
     void load();

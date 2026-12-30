@@ -278,24 +278,44 @@
         "stddev": 0,
         "margin": 57.75
     },
-    "terminalfind_raw_bytes": {
-        "baseline": 19214,
+    "tellagent_raw_bytes": {
+        "baseline": 4342,
         "samples": [
-            19214,
-            19214,
-            19214
+            4342,
+            4342,
+            4342
         ],
         "stddev": 0,
-        "margin": 960.7
+        "margin": 217.1
+    },
+    "tellagent_gzip_bytes": {
+        "baseline": 2058,
+        "samples": [
+            2058,
+            2058,
+            2058
+        ],
+        "stddev": 0,
+        "margin": 102.9
+    },
+    "terminalfind_raw_bytes": {
+        "baseline": 19354,
+        "samples": [
+            19354,
+            19354,
+            19354
+        ],
+        "stddev": 0,
+        "margin": 967.7
     },
     "terminalfind_gzip_bytes": {
-        "baseline": 6652,
+        "baseline": 6687,
         "samples": [
-            6652,
-            6652,
-            6652
+            6687,
+            6687,
+            6687
         ],
         "stddev": 0,
-        "margin": 332.6
+        "margin": 334.35
     }
 }

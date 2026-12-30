@@ -29,8 +29,10 @@ function recordStream(page: Page): () => Sent {
   return () => ({ ...sent });
 }
 
-async function setup(browser: Browser, request: APIRequestContext, viewport: { width: number; height: number }, phone = false) {
-  const ctx = await browser.newContext(phone ? { viewport, hasTouch: true, isMobile: true } : { viewport });
+async function setup(browser: Browser, request: APIRequestContext, viewport: { width: number; height: number }, phone = false, routed = false) {
+  // routed: the test answers the chunk's request itself, which a service
+  // worker would otherwise serve out of page.route's sight (WebKit).
+  const ctx = await browser.newContext({ viewport, ...(phone ? { hasTouch: true, isMobile: true } : {}), ...(routed ? { serviceWorkers: "block" as const } : {}) });
   const page = await ctx.newPage();
   const sent = recordStream(page);
   const created = await (await request.post("/v1/CreateSession", { data: { repo_path: process.env.AF_MOCK_REPO, title_base: "probe-echo-find" } })).json();
@@ -188,7 +190,7 @@ test("#8954 find from the ⋯ menu, and a full-screen program says it keeps its 
 });
 
 test("#8954 while the find chunk loads no key reaches the program; Escape cancels; a failed load lets go", async ({ browser, request }) => {
-  const { page, sent, done } = await setup(browser, request, { width: 1280, height: 800 });
+  const { page, sent, done } = await setup(browser, request, { width: 1280, height: 800 }, false, true);
   const chunk = "**/lazy/terminal-find.js";
   const reload = async () => {
     await page.reload();

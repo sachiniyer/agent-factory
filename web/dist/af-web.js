@@ -15665,6 +15665,7 @@ function hostLabel(target) {
 function probeFallbackMsg(health, host) {
   return health === "unreachable" ? `Could not reach the daemon to check ${host}.` : `No dev server is answering at ${host} yet.`;
 }
+var loadTell = chunkLoader(() => importLazyChunk("./lazy/tell-agent.js"));
 var tabOriginChunk = null;
 function loadTabOrigin() {
   return tabOriginChunk ??= import(new URL("./lazy/tab-origin.js", import.meta.url).href).catch((e) => {
@@ -15995,8 +15996,9 @@ var SplitView = class {
   /** The focused pane's terminal as a voice-input target; null for a web or VS
    *  Code pane, which has no terminal to type into. */
   focusedVoiceTarget() {
-    const term = this.focusedId ? this.panes.get(this.focusedId)?.term : null;
-    return term && !term.findHasFocus?.() ? term.voiceTarget : null;
+    const pane = this.focusedId ? this.panes.get(this.focusedId) : void 0;
+    if (pane?.term) return pane.term.findHasFocus?.() ? null : pane.term.voiceTarget;
+    return pane?.tellTarget ?? null;
   }
   /** A pane's find bar gained or lost the keyboard (#8954). Gaining it makes
    *  that pane the focused one, as a click into its terminal would, but leaves
@@ -16626,7 +16628,46 @@ var SplitView = class {
     open.rel = "noopener";
     open.referrerPolicy = "same-origin";
     open.append("Open", icon("external-link"));
-    bar.append(reload, urlText, open);
+    const tell = document.createElement("button");
+    tell.type = "button";
+    tell.className = "af-ghost af-webpane-tell";
+    tell.title = "Tell the agent about this page";
+    tell.setAttribute("aria-label", "Tell the agent");
+    tell.setAttribute("aria-expanded", "false");
+    tell.hidden = isVSCode;
+    const tellLabel = el("span", "af-webpane-tell-label");
+    tellLabel.textContent = "Tell the agent";
+    tell.append(icon("bot"), tellLabel);
+    let tellBox = null;
+    tell.addEventListener("click", () => {
+      if (tellBox) {
+        tellBox.close();
+        return;
+      }
+      loadTell((m) => {
+        const box = m.openTellBox(wrap, {
+          name: this.tabNames[pane.tab] ?? "",
+          address: target,
+          key: `${sessionId}/${realId}`,
+          send: (prompt) => af("SendPrompt", { id: sessionId, title: "", repo_id: "", prompt }, this.token ?? ""),
+          voiceButton,
+          graphemes,
+          onClose: () => {
+            tellBox = null;
+            voiceInput().release(box.target);
+            pane.tellTarget = null;
+            tell.setAttribute("aria-expanded", "false");
+            voiceInput().shown(this.focusedVoiceTarget());
+            if (!disposed && wrap.isConnected) tell.focus();
+          }
+        });
+        tellBox = box;
+        pane.tellTarget = box.target;
+        tell.setAttribute("aria-expanded", "true");
+        voiceInput().shown(this.focusedVoiceTarget());
+      }, () => !tellBox && wrap.isConnected, () => flashNotice("Could not load the message box \xB7 try again"));
+    });
+    bar.append(reload, urlText, tell, open);
     const frame = document.createElement("iframe");
     frame.className = "af-webframe";
     frame.setAttribute("sandbox", webSandbox(isVSCode, false));
@@ -16673,6 +16714,7 @@ var SplitView = class {
       fbMsg.textContent = isVSCode ? "This session is archived. Restore it to open VS Code." : "This session is archived. Restore it to load this web tab.";
       fbLink.hidden = true;
       open.hidden = true;
+      tell.hidden = true;
       reload.hidden = true;
       fallback.hidden = false;
       frame.hidden = true;
@@ -16684,6 +16726,7 @@ var SplitView = class {
       fbMsg.textContent = isVSCode ? "This VS Code tab can't be addressed yet. Reload the page." : "This web tab has no URL.";
       fbLink.hidden = true;
       open.hidden = true;
+      tell.hidden = true;
       reload.hidden = true;
       fallback.hidden = false;
       frame.hidden = true;
@@ -16795,6 +16838,7 @@ var SplitView = class {
     });
     pane.webDispose = () => {
       disposed = true;
+      tellBox?.close();
     };
     void load();
   }
@@ -24862,6 +24906,9 @@ function onKeydown(e) {
     return;
   }
   const target = e.target;
+  if (target?.closest?.(".af-tell")) {
+    return;
+  }
   const inTerminal = target ? termHost.contains(target) && !target.isContentEditable : false;
   const isTerminalTextarea = inTerminal && target?.tagName === "TEXTAREA";
   if (!isTerminalTextarea && e.key !== "Escape" && isNativeControl(target)) {

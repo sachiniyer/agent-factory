@@ -113,8 +113,8 @@ under the `perf-baselines` artifact.
 | configview_gzip_bytes | 11723.000 | 11723.000–11723.000 | 0.000 | 12309.150 |
 | sessiondialogs_raw_bytes | 18496.000 | 18496.000–18496.000 | 0.000 | 19420.800 |
 | sessiondialogs_gzip_bytes | 6979.000 | 6979.000–6979.000 | 0.000 | 7327.950 |
-| terminalfind_raw_bytes | 19214.000 | 19214.000–19214.000 | 0.000 | 20174.700 |
-| terminalfind_gzip_bytes | 6652.000 | 6652.000–6652.000 | 0.000 | 6984.600 |
+| terminalfind_raw_bytes | 19354.000 | 19354.000–19354.000 | 0.000 | 20321.700 |
+| terminalfind_gzip_bytes | 6687.000 | 6687.000–6687.000 | 0.000 | 7021.350 |
 | mermaid_raw_bytes | 3442877.000 | 3442877.000–3442877.000 | 0.000 | 3615020.850 |
 | mermaid_gzip_bytes | 948300.000 | 948300.000–948300.000 | 0.000 | 995715.000 |
 | first_terminal_ms | 2870.417 | 2675.500–3033.000 | 118.562 | 5740.833 |
@@ -258,15 +258,30 @@ paste chunk, three identical samples, margin baseline x 0.05. With the tree
 in, the shell is 292,978 gzip, under its unchanged budget. No other baseline
 moves.
 
+### Tell the agent lazy chunk provenance (#8952)
+
+A web tab's "Tell the agent" box is needed only after a click on its button,
+so the shell carries the button, its CSS and the glue that hands over the
+daemon call and the page's voice input; the box itself is
+`web/dist/lazy/tell-agent.js` (`web/src/tell_agent.ts`), loaded by `split.ts`
+through `chunk_loader.ts` the first time a box opens. The shell goes from
+294,349 to 294,948 gzip (+599), under its unchanged budget. The chunk is
+measured under its own `tellagent_*` keys, like `imagepaste_*`, so `lazy_*`
+is unchanged. Its baseline is **4,342 raw / 2,058 gzip**, the deterministic
+byte sum from `bundleBytes` in `scripts/perf/check.mjs` over the rebuilt
+`web/dist`, three identical samples, margin baseline x 0.05. No other
+baseline moves.
+
 ### Terminal find lazy chunk provenance (#8954)
 
 Find in a terminal ships as `web/dist/lazy/terminal-find.js`
 (`web/src/terminal_find.ts` with `@xterm/addon-search` 0.15.0, MIT), which
 `terminal.ts` loads through `chunk_loader.ts` the first time a find bar opens.
 The shell keeps only the chord check, the ⋯ menu entry and the bar's styles:
-it goes from 294,349 to 295,895 gzip (+1,546), under its unchanged budget.
+after #8952's "Tell the agent" chunk it goes from 294,948 to 296,463 gzip
+(+1,515), under its unchanged budget.
 The chunk is measured under its own `terminalfind_*` keys, like
-`imagepaste_*`. Its baseline is **19,214 raw / 6,652 gzip**, the
+`imagepaste_*`. Its baseline is **19,354 raw / 6,687 gzip**, the
 deterministic byte sum from `bundleBytes` in `scripts/perf/check.mjs` over the
 rebuilt `web/dist`, three identical samples, margin baseline x 0.05. `lazy_*`
 moves by 55 raw / 13 gzip (the new chevron icon), well inside its margin; no

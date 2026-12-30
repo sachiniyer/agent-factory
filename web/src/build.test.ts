@@ -164,6 +164,23 @@ test("the session dialogs are a separate lazy chunk that the shell does not carr
   assert.match(chunk, /export\s*\{[^}]*reparentModal/, "the chunk must export reparentModal");
 });
 
+// The "Tell the agent" box (#8952) is a lazy chunk: needed only after a click
+// on a web tab's button, so the shell names it and carries only the button.
+// The chunk takes the shell's voice input rather than bundling a second one.
+test("the tell-the-agent box is a separate lazy chunk that the shell does not carry", () => {
+  execFileSync("node", ["build.mjs"], { cwd: webRoot, stdio: "pipe" });
+  const shell = readFileSync(join(webRoot, "dist", "af-web.js"), "utf8");
+  const chunk = readFileSync(join(webRoot, "dist", "lazy", "tell-agent.js"), "utf8");
+  assert.ok(shell.includes('"./lazy/tell-agent.js"'), "the shell must load the box by its path");
+  for (const marker of ["About the web tab", "Delivered to the agent"]) {
+    assert.ok(!shell.includes(marker), `${marker} must not be in the shell`);
+    assert.ok(chunk.includes(marker), `${marker} must be in the chunk`);
+  }
+  assert.ok(!chunk.includes("af.voice."), "the chunk must not bundle its own voice input");
+  assert.ok(!chunk.includes("addEventListener(\"message\""), "the framed page must have no way to reach the box");
+  assert.match(chunk, /export\s*\{[^}]*openTellBox/, "the chunk must export openTellBox");
+});
+
 // Find in a terminal (#8954) is a lazy chunk: the search addon and the bar load
 // the first time a find bar opens, so the shell names the chunk and carries
 // only the chord check and the menu entry.
