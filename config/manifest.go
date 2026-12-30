@@ -234,7 +234,7 @@ var configManifest = []ManifestEntry{
 		Key:        "network.preview_listen_addr",
 		Type:       "string",
 		Default:    `""`,
-		Purpose:    "Address for a separate per-tab web-tab preview origin, kept apart from the main interface · off by default; it hosts previews only and never the control API, and it works for same-machine viewing only.",
+		Purpose:    "Address for a separate per-session VS Code editor origin, kept apart from the main interface · off by default; it hosts VS Code tabs only and never the control API, and it works for same-machine viewing only. Web tabs use network.tab_origin_ports.",
 		Tier:       TierAdvanced,
 		Settable:   true,
 		Sources:    sourceGlobalOnly,

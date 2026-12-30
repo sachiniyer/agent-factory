@@ -317,34 +317,12 @@ export function canUsePreviewOrigin(loc: { protocol: string; hostname: string })
   return isLoopbackHost(loc.hostname);
 }
 
-/** The iframe src for a web tab on its OWN preview origin (#1856 step 3b).
- *
- *  `origin` is what GET /v1/preview-auth vended for this tab — `http://af<label>
- *  .localhost:<port>`, where the label is an unguessable per-tab HMAC that IS the
- *  credential the preview listener authenticates. Nothing else is appended to
- *  authenticate: unlike webProxyPath there is no token query param, because the
- *  address itself carries the capability and a cross-site frame cannot be relied on
- *  to send a cookie at all.
- *
- *  The tab owns this origin's ROOT, so the target's path is mirrored directly onto
- *  it: target http://localhost:3000/app/viewer.html?doc=1 becomes
- *  http://af….localhost:8444/app/viewer.html?doc=1. That is the whole point of the
- *  per-tab origin — an ABSOLUTE-path asset the app emits (/assets/app.js) now
- *  resolves to the dev server's own /assets/app.js instead of escaping a mirror
- *  prefix and 404ing (#1811).
- *
- *  The target's own query rides through verbatim, raw, for the same reason
- *  webProxyPath keeps it: for plenty of dev servers the query IS the address.
- *
- *  A VSCODE tab passes target "" (it has none by design — its editor is a
- *  daemon-managed code-server), which yields the bare origin root. That is exactly
- *  right: the editor owns the whole origin, which is what stops one session's
- *  workbench state — terminal history included — from being readable in another
- *  session's editor (#2743). */
-export function previewOriginSrc(origin: string, target: string): string {
-  const base = `${origin.replace(/\/$/, "")}/${targetPathOf(target)}`;
-  const query = targetQueryOf(target);
-  return query ? `${base}?${query}` : base;
+/** The iframe src for a VS Code tab on its OWN preview origin (#2743): the bare
+ *  origin root, which the editor owns. `origin` is what GET /v1/preview-auth vended,
+ *  `http://af<label>.localhost:<port>`; its label is the credential, so nothing is
+ *  appended to authenticate. */
+export function previewOriginSrc(origin: string): string {
+  return `${origin.replace(/\/$/, "")}/`;
 }
 
 /** The `sandbox` attribute an iframe pane must carry, given WHAT it frames.
@@ -356,7 +334,7 @@ export function previewOriginSrc(origin: string, target: string): string {
  *    It frames an arbitrary agent-supplied dev server on the SPA's own origin, so
  *    the opaque origin is the only thing standing between that content and the
  *    parent document. This is the default, and every remote viewer stays on it.
- *  - a WEB tab on its OWN preview origin (#1856) gets allow-same-origin, because
+ *  - a WEB tab on its OWN origin (a pool port, #8816) gets allow-same-origin, because
  *    the frame is CROSS-origin to the SPA: the browser's own origin check already
  *    denies it the parent, so the grant costs nothing and buys the dev server a real
  *    origin — localStorage, its own cookies, service workers, the things a preview

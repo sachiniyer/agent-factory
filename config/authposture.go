@@ -110,7 +110,7 @@ func ListenerExposureNotice(cfg *Config) string {
 }
 
 // PreviewListenerExposureNotice returns the one-line operator notice for the
-// web-tab preview listener (#1856) when network.preview_listen_addr binds a network
+// preview listener (#1856; VS Code tabs only since #8960) when network.preview_listen_addr binds a network
 // interface, or "" when it is unset or loopback-only.
 //
 // This is deliberately NOT ListenerExposureNotice, and the difference is the
@@ -153,9 +153,9 @@ func PreviewListenerExposureNotice(cfg *Config) string {
 	if cfg == nil || cfg.PreviewListenAddr == "" || IsLoopbackListenAddr(cfg.PreviewListenAddr) {
 		return ""
 	}
-	return fmt.Sprintf("network.preview_listen_addr %q is reachable from the network · it is the web-tab preview origin, "+
-		"kept separate from network.listen_addr so it never serves the daemon control API · it serves your previewed dev "+
-		"servers, each on its own hostname · a remote browser gains nothing from the bind: per-tab origins are "+
+	return fmt.Sprintf("network.preview_listen_addr %q is reachable from the network · it is the VS Code preview origin, "+
+		"kept separate from network.listen_addr so it never serves the daemon control API · it serves VS Code tabs, "+
+		"each session's editor on its own hostname · a remote browser gains nothing from the bind: per-tab origins are "+
 		"*.localhost names, which a browser resolves to its own machine, so remote viewers keep the same-origin "+
 		"preview on network.listen_addr · but *.localhost is a browser convention, not a restriction — anything that "+
 		"reaches this address can send Host: <tab>.localhost itself, and a tab's hostname is the only credential "+

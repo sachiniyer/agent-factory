@@ -20,18 +20,18 @@ import (
 //
 //
 // The assertion isolates the preview notice from the control-plane one via the
-// preview-specific phrase "web-tab preview origin" — exclusive to
+// preview-specific phrase "VS Code preview origin" — exclusive to
 // PreviewListenerExposureNotice — never the shared "reachable from the network" the two
 // notices carry in common. A matcher on the shared phrase would be silently satisfied by
 // a control-plane notice, masking the gap (per the report's note on the existing
 // exposureNotice helper that the control-plane tests use).
 
 // previewWarning returns the entry of warnings carrying the preview-listener notice
-// (matched on the preview-specific phrase "web-tab preview origin"), or "" if none. It
+// (matched on the preview-specific phrase "VS Code preview origin"), or "" if none. It
 // cannot be satisfied by a control-plane ListenerExposureNotice, which omits that phrase.
 func previewWarning(warnings []string) string {
 	for _, w := range warnings {
-		if strings.Contains(w, "web-tab preview origin") {
+		if strings.Contains(w, "VS Code preview origin") {
 			return w
 		}
 	}
@@ -72,7 +72,7 @@ func TestExposureWarningPreviewFiresForNetworkPreviewWrite(t *testing.T) {
 				}
 				require.NotEmpty(t, w,
 					"network-bound preview must warn (require_token=%v)", requireToken)
-				require.Containsf(t, w, "web-tab preview origin",
+				require.Containsf(t, w, "VS Code preview origin",
 					"the warning must be the preview notice, not the control-plane one: %s", w)
 				require.NotContains(t, w, "DeliverPrompt",
 					"the preview notice must not borrow the control-plane warning")

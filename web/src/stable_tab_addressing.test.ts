@@ -485,46 +485,17 @@ test("a VSCODE pane's proxy path is the bare tab prefix — there is no target t
   );
 });
 
-// --- per-tab PREVIEW ORIGIN (#1856 step 3b) ---------------------------------
-//
-// The preview origin is what finally makes an ABSOLUTE-path asset work. Under the
-// /v1/webtab/<sid>/<tid>/ mirror, an app that emits /assets/app.js resolves it
-// against the daemon's ROOT, escapes the prefix, and 404s (#1811 made that honest;
-// it could not fix it). On a per-tab origin the tab owns the root, so the browser
-// resolves the very same absolute path onto the dev server's own /assets/app.js.
-// These pin the addressing half of that; the daemon half is pinned in
-// daemon/preview_origin_test.go.
-
-test("previewOriginSrc: a root target frames the origin root, so absolute paths resolve", () => {
-  assert.equal(
-    previewOriginSrc("http://afabc.localhost:8444", "http://localhost:3000/"),
-    "http://afabc.localhost:8444/",
-  );
-  assert.equal(
-    previewOriginSrc("http://afabc.localhost:8444", "http://localhost:3000"),
-    "http://afabc.localhost:8444/",
-  );
-});
-
-test("previewOriginSrc: the target's path and query are mirrored onto the tab's own origin", () => {
-  assert.equal(
-    previewOriginSrc("http://afabc.localhost:8444", "http://localhost:3000/app/viewer.html?doc=123&a=b"),
-    "http://afabc.localhost:8444/app/viewer.html?doc=123&a=b",
-  );
-});
+// --- PREVIEW ORIGIN (#1856 step 3b; VS Code tabs only since #8960) -----------
 
 test("previewOriginSrc: no credential is appended — the origin's hostname IS the credential", () => {
-  const src = previewOriginSrc("http://afabc.localhost:8444", "http://localhost:3000/app");
+  const src = previewOriginSrc("http://afedit.localhost:8444");
   assert.ok(!src.includes("af_webtab_token"), "no daemon bearer may ride a preview-origin URL");
   assert.ok(!src.includes("af_preview_token"), "the retired query transport must not be revived");
   assert.ok(!src.includes("token"), src);
 });
 
 test("previewOriginSrc: a trailing slash on the vended origin does not double up", () => {
-  assert.equal(
-    previewOriginSrc("http://afabc.localhost:8444/", "http://localhost:3000/app"),
-    "http://afabc.localhost:8444/app",
-  );
+  assert.equal(previewOriginSrc("http://afedit.localhost:8444/"), "http://afedit.localhost:8444/");
 });
 
 // canUsePreviewOrigin is THE guard that keeps remote viewing unchanged: a
@@ -585,11 +556,11 @@ test("webSandbox: a vscode frame keeps its own grant regardless of origin", () =
 // the editor must land on that origin's ROOT.
 
 test("previewOriginSrc: a vscode tab (no target) frames the origin root", () => {
-  assert.equal(previewOriginSrc("http://afedit.localhost:8444", ""), "http://afedit.localhost:8444/");
+  assert.equal(previewOriginSrc("http://afedit.localhost:8444"), "http://afedit.localhost:8444/");
 });
 
 test("previewOriginSrc: a vscode tab's src carries no path or query to collide with the editor's own", () => {
-  const src = previewOriginSrc("http://afedit.localhost:8444", "");
+  const src = previewOriginSrc("http://afedit.localhost:8444");
   assert.equal(new URL(src).pathname, "/");
   assert.equal(new URL(src).search, "", "the editor reads its own query string (?folder=…)");
 });

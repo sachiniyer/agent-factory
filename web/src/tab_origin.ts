@@ -25,7 +25,7 @@ export interface PortOriginResult {
    *  to stay on the mirror. */
   src: string;
   /** What "Open" should hand the user instead of its own link, or "": an
-   *  editor's port origin, or a *.localhost preview. A web tab's Open link
+   *  editor's port origin, or its *.localhost origin. A web tab's Open link
    *  already leads to its port (GET /v1/tab-open, #8941). */
   open: string;
   /** A notice for the pane, or null. */
@@ -96,7 +96,7 @@ export function blockedNotice(pool: string): TabNotice {
   if (pool.trim() === "") {
     return {
       kind: "blocked",
-      text: "This page's own requests to its server are being refused: on the shared address it has no origin of its own. Give each tab its own address, then reload.",
+      text: "This page's own requests to its server are being refused: on the shared address it has no origin of its own. Give each tab its own address, then reload. network.preview_listen_addr no longer serves web tabs.",
       commands: [`af config set network.tab_origin_ports ${SUGGESTED_POOL}`, serveCommand(SUGGESTED_POOL)],
     };
   }
@@ -237,31 +237,22 @@ export function showNotice(slot: HTMLElement, notice: TabNotice | null, tabId: s
   slot.hidden = false;
 }
 
-// --- the preview listener's *.localhost origins (#1856), kept out of the shell
-// so the shell bundle stays within its budget (#8816) ---------------------------
+// --- the preview listener's *.localhost origins (#1856), VS Code tabs only since
+// #8960, kept out of the shell so the shell bundle stays within its budget (#8816) --
 
 /**
- * Asks the daemon for a web tab's own PREVIEW ORIGIN (#1856 step 3b), or "" when
- * there is none.
+ * Asks the daemon for a VS Code tab's own PREVIEW ORIGIN (#2743), or "" when there
+ * is none.
  *
- * A per-tab preview origin is `http://af<label>.localhost:<preview_port>`, where the
- * tab's dev server owns the origin ROOT — so the app's ABSOLUTE-path assets resolve
- * (the thing the `/v1/webtab/` mirror structurally cannot do, #1811) and each tab is
- * a genuinely distinct origin, which is what makes a cross-tab read impossible: the
- * preview listener answers no `Access-Control-Allow-Origin`, ever.
- *
- * The origin IS the credential. Its host label is an unguessable per-tab HMAC the
- * preview listener verifies, so this endpoint — behind the daemon bearer on the
- * CONTROL origin — is the only way to obtain one. Nothing is appended to the src to
- * authenticate it, and deliberately so: the per-tab origin is cross-site with the
- * SPA, and a cross-site frame's cookies are exactly what a browser may decline to
- * send.
+ * It is `http://af<label>.localhost:<preview_port>`, where the session's editor owns
+ * the origin ROOT, so its browser state is its own. The origin IS the credential:
+ * its host label is an unguessable per-session HMAC the preview listener verifies,
+ * so this endpoint, behind the daemon bearer on the CONTROL origin, is the only way
+ * to obtain one.
  *
  * "" is the everyday answer, not an error: `preview_listen_addr` is empty by default,
- * so unless an operator opted in there is no preview listener, and the caller keeps
- * the same-origin sandboxed mirror. A transport/auth failure returns "" too — this is
- * an ENHANCEMENT path that degrades to the mirror, so a failure here must never cost
- * the user their preview.
+ * and a web tab never gets one (#8960). A transport/auth failure returns "" too —
+ * this is an ENHANCEMENT path, so a failure here must never cost the user the tab.
  */
 export async function fetchPreviewOrigin(sessionId: string, tabId: string, token: string): Promise<string> {
   const url = `/v1/preview-auth?session=${encodeURIComponent(sessionId)}&tab=${encodeURIComponent(tabId)}`;
@@ -418,19 +409,19 @@ export interface OwnOrigin extends PortOriginResult {
   bootstrap: boolean;
 }
 
-/** Which origin of its own a proxied tab gets: the preview listener's *.localhost
- *  one when this browser is on the daemon's machine and can reach it; otherwise a
- *  port of network.tab_origin_ports, or of the default pool (#8944). src "" keeps
- *  the mirror. */
+/** Which origin of its own a proxied tab gets. An editor: the preview listener's
+ *  *.localhost one when this browser is on the daemon's machine and can reach it.
+ *  Otherwise, and always for a web tab (#8960): a port of network.tab_origin_ports,
+ *  or of the default pool (#8944). src "" keeps the mirror. */
 export async function ownOrigin(o: Omit<PortOriginOptions, "reachable"> & { sameMachine: boolean }): Promise<OwnOrigin> {
-  if (o.sameMachine) {
+  if (o.sameMachine && o.isEditor) {
     const origin = await fetchPreviewOrigin(o.sessionId, o.tabId, o.token);
     // The daemon says a per-tab origin EXISTS; only the browser can say whether it
     // is REACHABLE from here. Under `ssh -L 8443:127.0.0.1:8443 remote` this page's
     // location is loopback while the preview port is on the far end and
     // unforwarded, and Safari does not resolve *.localhost at all.
     if (origin !== "" && (await previewOriginReachable(origin, o.fresh))) {
-      const src = previewOriginSrc(origin, o.target);
+      const src = previewOriginSrc(origin);
       return { src, open: src, notice: null, bootstrap: false };
     }
   }

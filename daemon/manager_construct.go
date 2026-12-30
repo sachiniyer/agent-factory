@@ -83,15 +83,7 @@ func newManagerShellWithOptions(cfg *config.Config, transactionID string, opts m
 	if err != nil {
 		return nil, err
 	}
-	// Mint the ephemeral preview HMAC secret (#1856 step 3). In memory only, so it
-	// never touches disk and rotates on restart; generateToken is the same 256-bit
-	// crypto/rand source the daemon bearer uses. Per-tab tokens are derived from it
-	// (previewTabToken); the secret itself is never vended or logged.
-	previewSecret, err := generateToken()
-	if err != nil {
-		return nil, fmt.Errorf("mint preview secret: %w", err)
-	}
-	// The editor-origin secret is PERSISTED, unlike the one above (#2743): a session's
+	// The editor-origin secret is PERSISTED (#2743): a session's
 	// VS Code origin must survive a daemon restart or the browser hands the editor a
 	// fresh, empty IndexedDB every time. Non-fatal — a daemon that cannot keep this
 	// secret should still start and simply serve editors on the app origin as before,
@@ -121,7 +113,6 @@ func newManagerShellWithOptions(cfg *config.Config, transactionID string, opts m
 		infoLog:                  opts.infoLog,
 		errorLog:                 opts.errorLog,
 		listenTCP:                opts.listenTCP,
-		previewSecret:            previewSecret,
 		previewOrigins:           newPreviewOriginRegistry(),
 		editorOriginSecret:       editorSecret,
 		editorLabels:             newEditorLabelIndex(),

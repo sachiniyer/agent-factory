@@ -28,17 +28,12 @@ import (
 // difference that makes it a separate derivation rather than a flag on the existing
 // one: an editor's origin must be STABLE.
 //
-// WHY A SECOND SECRET. A web tab's origin is HMAC(Manager.previewSecret, sid, tid),
-// and previewSecret is in-memory and rotates on every daemon restart — right for a
-// dev-server preview, which holds nothing worth keeping. An editor holds a great
-// deal: layout, opened editors, and the very terminal history this issue is about,
-// all in origin-scoped IndexedDB. A rotating origin would silently blank all of it on
-// every daemon restart, which is not a fix but a second, quieter data loss. So the
-// editor's origin derives from a secret PERSISTED at 0600 in the af home — the same
-// posture the daemon bearer token already has — and the preview secret keeps its
-// ephemeral lifetime, unchanged. Two secrets because they protect two things with
-// genuinely different lifetimes; collapsing them would mean either weakening the
-// preview posture or destroying editor state.
+// WHY A PERSISTED SECRET. An editor holds a great deal: layout, opened editors, and
+// the very terminal history this issue is about, all in origin-scoped IndexedDB. A
+// rotating origin would silently blank all of it on every daemon restart, which is
+// not a fix but a second, quieter data loss. So the editor's origin derives from a
+// secret PERSISTED at 0600 in the af home — the same posture the daemon bearer token
+// already has.
 //
 // WHY PER SESSION, NOT PER TAB. There is one code-server per session
 // (ensureVSCodeServer keys on daemonInstanceKey(repoID, title)), so a per-TAB origin
@@ -124,14 +119,12 @@ func loadEditorOriginSecret(path string) (string, error) {
 	return secret, nil
 }
 
-// editorOriginLabel derives the DNS label of one SESSION's editor origin. Same shape
-// and alphabet as previewTabHostLabel (so previewHostLabel parses both and one gate
-// covers them), but keyed on the session alone and under the PERSISTED secret — the
-// two properties that make an editor's browser state survive a daemon restart.
-//
-// The "vscode" domain separator keeps this derivation disjoint from the web-tab one
-// even if the two secrets were ever identical, so no session's editor origin can
-// collide with any tab's preview origin.
+// editorOriginLabel derives the DNS label of one SESSION's editor origin
+// (previewLabelPrefix, then previewLabelBytes of HMAC in lowercase base32, the
+// shape previewHostLabel parses), keyed on the session alone and under the
+// PERSISTED secret — the two properties that make an editor's browser state
+// survive a daemon restart. The "vscode" domain separator keeps it disjoint from
+// any other use of the secret.
 func editorOriginLabel(secret, sessionID string) string {
 	mac := hmac.New(sha256.New, []byte(secret))
 	mac.Write([]byte("vscode"))
