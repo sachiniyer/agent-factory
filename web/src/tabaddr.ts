@@ -337,8 +337,8 @@ export function previewOriginSrc(origin: string): string {
  *  - a WEB tab on its OWN origin (a pool port, #8816) gets allow-same-origin, because
  *    the frame is CROSS-origin to the SPA: the browser's own origin check already
  *    denies it the parent, so the grant costs nothing and buys the dev server a real
- *    origin — localStorage, its own cookies, service workers, the things a preview
- *    that "just works" needs. Note the classic sandbox-escape (allow-scripts +
+ *    origin — localStorage, its own cookies, IndexedDB, the things a preview that
+ *    "just works" needs (not service workers: a pool port refuses them). Note the classic sandbox-escape (allow-scripts +
  *    allow-same-origin letting a frame remove its own sandbox attribute) requires
  *    the frame to be SAME-origin with the parent; it does not apply here, and that
  *    is precisely why this grant waited for the origin split.

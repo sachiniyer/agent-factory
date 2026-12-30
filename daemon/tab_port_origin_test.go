@@ -218,6 +218,7 @@ func TestTabPort_ForwardsThePathVerbatimAndRewritesItsOwnOrigin(t *testing.T) {
 	last := f.upA.headers[len(f.upA.headers)-1]
 	assert.Equal(t, "http://"+target.Host, last.Get("Origin"))
 	assert.Equal(t, "http://"+target.Host+"/app/page?doc=1", last.Get("Referer"))
+	assert.Equal(t, target.Host, last.Get("X-Forwarded-Host"))
 }
 
 func TestTabPort_AnotherTabsOrAnEditorsKeyIsRefused(t *testing.T) {
