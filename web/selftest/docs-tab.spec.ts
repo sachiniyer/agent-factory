@@ -117,9 +117,17 @@ test("docs tab: opening the tab reads only the doc being shown", async ({ page, 
   await expect(pane.locator(".cm-content")).toContainText("Expire tokens?");
   await page.waitForTimeout(1_000);
   await expect(pane.locator(".af-docs-questions"), "the held save's question still counts").toHaveText("3");
+
+  // A whole callout pasted in one edit counts at once, though no save can land to
+  // re-render the header.
+  await pane.locator(".cm-content").click();
+  await page.keyboard.press("Control+End");
+  await page.keyboard.insertText("\n\n> [!question] Pasted whole\n");
+  await expect(pane.locator(".af-docs-questions"), "the pasted question counts at once").toHaveText("4", { timeout: 1_000 });
   release();
   await expect.poll(() => readFileSync(join(started.path, "goals.md"), "utf8")).toContain("Typed here");
-  await expect(pane.locator(".af-docs-questions"), "and still once the daemon has it").toHaveText("3");
+  await expect.poll(() => readFileSync(join(started.path, "api.md"), "utf8")).toContain("Pasted whole");
+  await expect(pane.locator(".af-docs-questions"), "and still once the daemon has both").toHaveText("4");
 });
 
 
