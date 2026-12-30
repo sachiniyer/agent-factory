@@ -11394,13 +11394,14 @@ var AttachTerminal = class {
       if (ev.type === "keydown") {
         this.stopCoast();
       }
-      if (this.findTyped !== null && ev.type === "keydown" && !ev.ctrlKey && !ev.metaKey && !ev.altKey && !isFindChord(ev)) {
-        if (ev.key === "Escape") this.findTyped = null;
-        else if (ev.key === "Backspace") this.findTyped = this.findTyped.slice(0, -1);
-        else if (ev.key.length === 1) this.findTyped += ev.key;
-        else return true;
-        ev.preventDefault();
-        this.keybar.markKeydownSuppressed(ev);
+      if (this.findTyped !== null) {
+        if (ev.type === "keydown") {
+          if (ev.key === "Escape") this.findTyped = null;
+          else if (ev.key === "Backspace") this.findTyped = this.findTyped.slice(0, -1);
+          else if (ev.key.length === 1 && !ev.ctrlKey && !ev.metaKey && !ev.altKey) this.findTyped += ev.key;
+          ev.preventDefault();
+          this.keybar.markKeydownSuppressed(ev);
+        }
         return false;
       }
       if (this.findable && isFindChord(ev)) {

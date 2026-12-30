@@ -187,6 +187,56 @@ test("#8954 find from the ⋯ menu, and a full-screen program says it keeps its 
   }
 });
 
+test("#8954 while the find chunk loads no key reaches the program; Escape cancels; a failed load lets go", async ({ browser, request }) => {
+  const { page, sent, done } = await setup(browser, request, { width: 1280, height: 800 });
+  const chunk = "**/lazy/terminal-find.js";
+  const reload = async () => {
+    await page.reload();
+    await expect(page.locator(".af-pane-host").first()).toContainText("AF_SELFTEST_READY");
+    await textarea(page).focus();
+    await page.waitForTimeout(500);
+  };
+  try {
+    // A failed load: the user is told, and typing goes to the terminal again.
+    await page.route(chunk, (route) => route.abort());
+    await textarea(page).focus();
+    await page.waitForTimeout(500);
+    let before = sent();
+    await page.keyboard.press("Control+Shift+F");
+    await expect(page.getByRole("alert").filter({ hasText: "Could not load find · try again" })).toBeVisible();
+    await page.keyboard.type("x");
+    await expect.poll(() => sent().input).toBe(before.input + "x");
+    await page.keyboard.press("Backspace");
+    await page.unroute(chunk);
+
+    // Escape while it loads gives up on the bar, and is not the program's either.
+    await page.route(chunk, async (route) => { await new Promise((r) => setTimeout(r, 1500)); await route.continue(); });
+    await reload();
+    before = sent();
+    await page.keyboard.press("Control+Shift+F");
+    await page.keyboard.press("Escape");
+    await page.waitForTimeout(2500);
+    await expect(bar(page)).toHaveCount(0);
+    expect(sent().input, "Escape during the load is not sent").toBe(before.input);
+
+    // Typing, Enter, Tab and arrows while it loads: the characters land in the
+    // box, nothing reaches the program.
+    await reload();
+    before = sent();
+    await page.keyboard.press("Control+Shift+F");
+    await page.keyboard.type("abc");
+    for (const key of ["Enter", "Tab", "ArrowUp", "Control+c"]) await page.keyboard.press(key);
+    await expect(box(page)).toBeFocused({ timeout: 10_000 });
+    await expect(box(page)).toHaveValue("abc");
+    await page.waitForTimeout(300);
+    expect(sent().input, "no key typed during the load reaches the program").toBe(before.input);
+    await box(page).press("Escape");
+  } finally {
+    await page.unroute(chunk).catch(() => {});
+    await done();
+  }
+});
+
 /** The boxes xterm draws for its selection, rounded. */
 const selectionBoxes = (page: Page) => page.locator(".af-pane-host .xterm-selection").first().evaluate((el) =>
   [...el.querySelectorAll("div")].map((d) => d.getBoundingClientRect()).filter((r) => r.width > 0)
@@ -298,7 +348,17 @@ for (const width of [320, 390]) {
       }, { message: "the current match is above the bar and the keyboard" }).toBe(true);
       await shot(page, info, `phone-${width}-keyboard`);
       expect(sent().resizes, "moved, not resized").toBe(quiet.resizes);
-      await page.getByRole("button", { name: "Close find" }).click();
+      const lift = () => page.locator(".af-pane-host .xterm").first().evaluate((el) => (el as HTMLElement).style.transform);
+      expect(await lift(), "the terminal is lifted while the bar has the keyboard").not.toBe("");
+
+      // Tapping into the terminal to type closes the bar: no lift left, the
+      // keybar in the bar's place, and the keyboard is the terminal's.
+      const host = (await page.locator(".af-pane-host").first().boundingBox())!;
+      await page.touchscreen.tap(host.x + 40, host.y + 60);
+      await expect(bar(page)).toHaveCount(0);
+      expect(await lift()).toBe("");
+      await expect(page.locator(".af-terminal-keybar")).toBeVisible();
+      await expect(textarea(page)).toBeFocused();
     } finally {
       await done();
     }

@@ -234,7 +234,11 @@ export function openFindBar(h: FindHost): FindBar {
     const had = current !== null;
     const at = currentLine();
     anchor(query);
-    // Forget the cached search so the addon highlights and counts again.
+    // Forget the cached search so the addon highlights and counts again, and
+    // its cached line text (refreshed only on a line feed or cursor move, so a
+    // line rewritten in place would be searched as it was): private, like the
+    // override above.
+    (addon as unknown as { _destroyLinesCache(): void })._destroyLinesCache();
     addon.clearDecorations();
     stepping = true;
     try {
@@ -248,7 +252,9 @@ export function openFindBar(h: FindHost): FindBar {
     remember();
     if (!ours) restore(before);
     reveal();
-    pinView();
+    // Keep the hold only if there is one: once the user types into the
+    // terminal it follows output again, and a recount must not stop that.
+    if (pin) pinView();
     paint();
   };
   const scheduleRecount = (): void => {
@@ -281,6 +287,12 @@ export function openFindBar(h: FindHost): FindBar {
     h.host.addEventListener(type, repin, { capture: true, passive: true, signal: listen.signal });
   }
   vv?.addEventListener("resize", onViewport, { signal: listen.signal });
+  // On a phone, going back to the terminal to type closes the bar: it would
+  // sit over the keybar (same place, above it), and the lift would leave the
+  // terminal the user types into moved up. close() drops the lift.
+  term.textarea?.addEventListener("focus", () => {
+    if (getComputedStyle(bar).position === "fixed") api.close(false);
+  }, { signal: listen.signal });
 
   // The pane takes a mousedown outside its xterm host as a click on its chrome
   // and keeps the keyboard where it was; the bar's controls need theirs.

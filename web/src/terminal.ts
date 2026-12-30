@@ -1056,15 +1056,17 @@ export class AttachTerminal {
       }
       // Find (#8954): Ctrl+Shift+F, or Cmd+F, opens the bar; plain Ctrl+F is
       // the program's. Never input, and the browser's own find stays shut.
-      // While find's chunk loads, keys typed after the chord are the box's:
-      // held here (never input), and Escape gives up on the bar.
-      if (this.findTyped !== null && ev.type === "keydown" && !ev.ctrlKey && !ev.metaKey && !ev.altKey && !isFindChord(ev)) {
-        if (ev.key === "Escape") this.findTyped = null;
-        else if (ev.key === "Backspace") this.findTyped = this.findTyped.slice(0, -1);
-        else if (ev.key.length === 1) this.findTyped += ev.key;
-        else return true;
-        ev.preventDefault();
-        this.keybar.markKeydownSuppressed(ev);
+      // While find's chunk loads, no key reaches the program: characters are
+      // held for the box, Escape gives up on the bar, and every other key
+      // (Enter included) is dropped. A failed load releases input at once.
+      if (this.findTyped !== null) {
+        if (ev.type === "keydown") {
+          if (ev.key === "Escape") this.findTyped = null;
+          else if (ev.key === "Backspace") this.findTyped = this.findTyped.slice(0, -1);
+          else if (ev.key.length === 1 && !ev.ctrlKey && !ev.metaKey && !ev.altKey) this.findTyped += ev.key;
+          ev.preventDefault();
+          this.keybar.markKeydownSuppressed(ev);
+        }
         return false;
       }
       if (this.findable && isFindChord(ev)) {
