@@ -935,6 +935,26 @@ expose the main UI, for example:
 for p in $(seq 9100 9119); do tailscale serve --bg --https=$p 127.0.0.1:$p; done
 ```
 
+A web tab's **Open** link leads to its port from the moment the pane appears: it points at
+`GET /v1/tab-open?session=<id>&tab=<tab id>` on the web UI's own address, and the daemon
+redirects to the tab's port at its target's path, through the same single-use bootstrap as the
+pane, so it works whether or not the pane has loaded yet or could reach the port itself. When
+the pool is set but no port can be given (every port belongs to a live tab), Open shows a short
+page saying so instead of the shared address. With no pool, and for a tab that gets no port
+(an external target, an off-box session, or a web UI opened at an IPv6 literal, which the
+loopback-only ports cannot serve), Open goes to the shared `/v1/webtab/` address at the
+target's path and query as before, and a same-machine viewer whose pane uses the `*.localhost` preview origin opens that.
+Like the pane's own request, it needs the operator token where the install requires one, and
+another website's link is refused before any port is given. On a plain-HTTP address the browser
+does not say where a request started, and a previewed page can imitate the web UI's link there,
+so a request that neither carries the operator token nor has the browser's word for it is never
+given a key: on an install that needs no token it goes to the tab's plain address, where the
+keyless entry above asks for one click, and otherwise to the shared address. Safari and every
+iPhone browser call a modified click or "Open in new tab" on the link cross-site; that opens a
+short af page with one link to the tab, and the click there opens it. When the web UI uses a token
+it opens the tab's session in the web UI instead, so the token never stays in the address bar or
+history; no page of this route is ever shown at an address that carries the token.
+
 Setting, changing or widening the pool needs no daemon restart, even the first time on a
 running daemon: reload a tab, or open a new one, and it is given its port. The save names any
 port of the new pool that another process already holds. Ports bound for an earlier pool stay

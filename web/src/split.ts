@@ -1482,13 +1482,15 @@ export class SplitView {
     // request is issued either way — including the spawn a vscode tab's first
     // request would otherwise trigger.
     const src = this.archived ? "" : proxied ? webProxyPath(sessionId, realId, target, this.token) : target;
-    // The "open externally" href: for a proxied local preview or editor, the
-    // same-origin proxy path (works for the remote viewer); for an external tab, the
-    // site URL. Computed from the target rather than reused from `src`, which an
-    // archived session deliberately blanks — the two only coincide while the session
-    // is live. The archived branch below withdraws this link outright, so it is never
-    // the thing that reaches an inert session's target.
-    const openHref = proxied ? webProxyPath(sessionId, realId, target, this.token) : target;
+    // The "open externally" href: for an external tab, the site URL; for an editor,
+    // the same-origin proxy path; for a proxied web tab, GET /v1/tab-open, where the
+    // daemon redirects to the tab's own pool port, or to the mirror when there is
+    // no pool (#8941). Right from the first paint, so a click before the pane has
+    // settled, or after a failed probe, still lands on the tab's own address. The
+    // archived branch below withdraws this link outright, so it is never the thing
+    // that reaches an inert session's target.
+    const openHref = !proxied ? target : isVSCode ? webProxyPath(sessionId, realId, target, this.token)
+      : `/v1/tab-open?session=${encodeURIComponent(sessionId)}&tab=${encodeURIComponent(realId)}${this.token ? "&access_token=" + encodeURIComponent(this.token) : ""}`;
 
     const wrap = el("div", "af-webpane");
     if (iframeRoute(spec) === "blocked") {
@@ -1522,7 +1524,10 @@ export class SplitView {
     open.className = "af-ghost af-webpane-open";
     open.href = openHref;
     open.target = "_blank";
-    open.rel = "noopener noreferrer";
+    // A Referer to af itself only: without fetch metadata it is how the daemon
+    // tells this link from another site's (tab_open.go).
+    open.rel = "noopener";
+    open.referrerPolicy = "same-origin";
     open.append("Open", icon("external-link"));
     bar.append(reload, urlText, open);
 
@@ -1571,8 +1576,28 @@ export class SplitView {
     fbLink.className = "af-webpane-fallback-link";
     fbLink.href = openHref;
     fbLink.target = "_blank";
-    fbLink.rel = "noopener noreferrer";
+    fbLink.rel = "noopener";
+    fbLink.referrerPolicy = "same-origin";
     fbLink.append("Open in a new tab", icon("external-link"));
+    // WebKit calls a target=_blank link's navigation cross-site, which the daemon's
+    // guard refuses for /v1/tab-open (#8941); a window this page opens has the page
+    // as its initiator, so it is same-origin. opener is cut at once, before the tab
+    // loads. A modified click, long-press or copy still uses the href.
+    // Only while the link is the route: an editor's or preview's own address is
+    // left to the plain link.
+    const openTab = (e: MouseEvent): void => {
+      const a = e.currentTarget as HTMLAnchorElement;
+      if (e.button || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || !a.getAttribute("href")?.startsWith("/v1/tab-open")) return;
+      // Only once a window opened: if the open is refused (a popup blocker, an
+      // embedded browser), the link itself still goes.
+      const w = window.open(a.href, "_blank");
+      if (w) {
+        w.opener = null;
+        e.preventDefault();
+      }
+    };
+    open.addEventListener("click", openTab);
+    fbLink.addEventListener("click", openTab);
     // The retry affordance, shown ONLY in the dead-server state (#1813) — the other
     // fallbacks (archived, no-URL, blocked embedding) have nothing to retry: they
     // resolve by restoring a session, fixing a record, or leaving the frame.
@@ -1777,9 +1802,10 @@ export class SplitView {
     // works through a single forwarded port.
     let previewSrcOnce: Promise<string> | null = null;
     // The editor-port origin (W5.2) answers with a SINGLE-USE bootstrap URL, so it is
-    // re-asked on every load; its plain origin is what "Open" should hand the user.
+    // re-asked on every load. openTo is what "Open" should hand the user instead of
+    // openHref, if anything: an editor's plain port origin, or a *.localhost preview.
     let portBootstrap = false;
-    let portOpenHref = "";
+    let openTo = "";
     const resolvePreviewSrc = (fresh: boolean): Promise<string> => {
       if (fresh || portBootstrap) {
         // A user-initiated ↻ / Retry re-asks. An editor-port bootstrap URL is
@@ -1791,7 +1817,7 @@ export class SplitView {
         // buster; the origin is the third thing "give me the current page" covers.
         previewSrcOnce = null;
         portBootstrap = false;
-        portOpenHref = "";
+        openTo = "";
       }
       if (previewSrcOnce === null) {
         // Which origin of its own this tab gets, if any (tab_origin.ts ownOrigin): the
@@ -1807,7 +1833,7 @@ export class SplitView {
             });
             if (!disposed) m.showNotice(notice, r.notice, realId);
             portBootstrap = r.bootstrap;
-            portOpenHref = r.open;
+            openTo = r.open;
             return r.src;
           }, () => "")
           : Promise.resolve("");
@@ -1851,17 +1877,10 @@ export class SplitView {
       // frame keeps its opaque origin, which is what has always kept an agent-supplied
       // dev server away from the SPA's bearer token.
       frame.setAttribute("sandbox", webSandbox(isVSCode, previewSrc !== ""));
-      // Both open affordances follow the frame: a per-tab preview origin is the
-      // address that actually renders the app correctly, so "Open" must hand the user
-      // that one rather than the mirror it was built from.
-      if (previewSrc !== "") {
-        const openTo = portOpenHref !== "" ? portOpenHref : previewSrc;
-        open.href = openTo;
-        fbLink.href = openTo;
-      } else {
-        open.href = openHref;
-        fbLink.href = openHref;
-      }
+      // Both open affordances follow the frame where it found a reusable address of
+      // its own (an editor's port, a *.localhost preview); a web tab's port is
+      // already what openHref leads to.
+      open.href = fbLink.href = openTo || openHref;
       showFrame();
       // A user-initiated reload of a PROXIED target is cache-busted (#1900): without
       // it, re-assigning the same URL may be answered from the browser's HTTP cache

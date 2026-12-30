@@ -270,31 +270,44 @@ func (cs *controlServer) tabOriginHandler(w http.ResponseWriter, r *http.Request
 		writeHTTPError(w, r, http.StatusConflict, errMintFromIPv6)
 		return
 	}
-	owner := webTabPortOwner(sid, tabID)
-	port, err := m.tabPortFor(cs, owner)
+	resp, status, err := cs.mintWebTabPort(r, sid, tabID)
 	if err != nil {
-		status := http.StatusConflict
-		if errors.Is(err, errEditorPortsOff) {
-			status = http.StatusNotFound
-		}
 		writeHTTPError(w, r, status, err)
 		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	// The same shape as /v1/editor-origin's answer, so the web UI follows one
+	// path for both kinds of tab.
+	writeHTTPSuccess(w, r, resp)
+}
+
+// mintWebTabPort gets or reuses the pool port of sessionID's web tab tabID, which
+// the caller has checked qualifies (localWebTabPortRefusal), and mints a
+// single-use bootstrap on it for the web UI r came from. POST /v1/tab-origin and
+// GET /v1/tab-open share it, so a framed pane and Open land on the same port.
+// On failure, status is the one POST /v1/tab-origin answers with: 404 when the
+// pool is off (errEditorPortsOff), 409 when no port can be given.
+func (cs *controlServer) mintWebTabPort(r *http.Request, sessionID, tabID string) (editorOriginResponse, int, error) {
+	m := cs.manager
+	owner := webTabPortOwner(sessionID, tabID)
+	port, err := m.tabPortFor(cs, owner)
+	if err != nil {
+		if errors.Is(err, errEditorPortsOff) {
+			return editorOriginResponse{}, http.StatusNotFound, err
+		}
+		return editorOriginResponse{}, http.StatusConflict, err
 	}
 	m.editorPorts.allowFramer(owner, webUIOrigin(r))
 	tok, err := m.editorPorts.mintBootstrap(owner)
 	if err != nil {
-		writeHTTPError(w, r, http.StatusInternalServerError, err)
-		return
+		return editorOriginResponse{}, http.StatusInternalServerError, err
 	}
 	origin := poolPortOrigin(r, port)
-	w.Header().Set("Cache-Control", "no-store")
-	// The same shape as /v1/editor-origin's answer, so the web UI follows one
-	// path for both kinds of tab.
-	writeHTTPSuccess(w, r, editorOriginResponse{
+	return editorOriginResponse{
 		Origin:       origin,
 		BootstrapURL: origin + editorPortBootstrapPath + "?t=" + url.QueryEscape(tok),
 		Port:         port,
-	})
+	}, 0, nil
 }
 
 // poolPortOrigin is the origin a pool port is reached at from the browser that

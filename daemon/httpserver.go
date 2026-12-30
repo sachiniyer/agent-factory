@@ -303,6 +303,9 @@ func newHTTPMux(cs *controlServer) *http.ServeMux {
 	mux.HandleFunc("POST /v1/editor-origin", cs.editorOriginHandler)
 	// #8816: the same mint for one local web tab's own origin on the shared pool.
 	mux.HandleFunc("POST /v1/tab-origin", cs.tabOriginHandler)
+	// #8941: a web tab's Open link. A GET a plain link can point at, so it
+	// redirects rather than answering JSON; tab_open.go says how it is guarded.
+	mux.HandleFunc("GET "+tabOpenPath, cs.tabOpenHandler)
 
 	// The web-tab reverse proxy: not a JSON-envelope RPC (it relays a dev
 	// server's raw HTTP/asset/WS traffic), so it is registered directly here like

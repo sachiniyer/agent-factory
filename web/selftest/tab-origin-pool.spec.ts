@@ -1,7 +1,7 @@
 import { execFileSync } from "node:child_process";
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
-import { expect, test, type Frame, type Page, type TestInfo } from "@playwright/test";
+import { expect, test, type Frame, type Page, type Request, type TestInfo } from "@playwright/test";
 
 // #8816: a plain local site works in a web tab, from another device too, without
 // changing its server. Each web tab gets a port of its own from
@@ -170,11 +170,167 @@ test("#8816: a plain static site works on its tab's own port — fetch, localSto
     await page.locator(".af-webpane-reload").click();
     await expect(frame.locator("#store")).toHaveText("visits=2");
 
-    // "Open" hands the user the tab's own origin at its own path.
-    await expect(page.locator(".af-webpane-open")).toHaveAttribute("href", `http://127.0.0.1:${port}/a/`);
+    // "Open" is GET /v1/tab-open, which the daemon redirects to the tab's own
+    // origin at its own path (#8941).
+    await expect(page.locator(".af-webpane-open")).toHaveAttribute("href", /^\/v1\/tab-open\?session=/);
+    await openLeadsToOwnPort(page);
     // No notice: nothing is wrong.
     await expect(page.locator(".af-webpane-notice")).toHaveCount(0);
     await shoot(page, info, "after-own-origin");
+  } finally {
+    setPool("");
+    deleteTab(a);
+  }
+});
+
+/** Clicks the pane's Open link and checks the page it opened is the tab on its
+ *  own port, at its own path, with working fetch() and localStorage (#8941). */
+async function openLeadsToOwnPort(page: Page): Promise<void> {
+  // What the route receives, so the reason is pinned and not only the result:
+  // WebKit calls a target=_blank link's navigation cross-site, which the guard
+  // refuses, and the web UI's script-opened window same-origin (#8941).
+  const sites: (string | undefined)[] = [];
+  const onRequest = (req: Request): void => {
+    if (new URL(req.url()).pathname === "/v1/tab-open") void req.allHeaders().then((h) => sites.push(h["sec-fetch-site"]));
+  };
+  page.context().on("request", onRequest);
+  const [popup] = await Promise.all([page.waitForEvent("popup"), page.locator(".af-webpane-open").click()]);
+  try {
+    await expect.poll(() => sites.length).toBeGreaterThan(0);
+    // Chromium may not report fetch metadata here; where it does, it must agree.
+    for (const site of sites) expect([undefined, "same-origin"], `/v1/tab-open saw Sec-Fetch-Site ${site}`).toContain(site);
+    if (test.info().project.name === "webkit") expect(sites[0]).toBe("same-origin");
+    await expect.poll(() => popup.url()).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/a\/$/);
+    const [lo, hi] = poolRange();
+    const port = poolPortOf(popup.url());
+    expect(port).toBeGreaterThanOrEqual(lo);
+    expect(port).toBeLessThanOrEqual(hi);
+    await expect(popup.locator("#fetch")).toHaveText("data:a");
+    await expect(popup.locator("#store")).toHaveText(/^visits=\d+$/);
+    // On the tab's own page, after the redirect: no way back into the web UI.
+    expect(await popup.evaluate(() => window.opener === null), "the opened tab has no opener").toBe(true);
+  } finally {
+    page.context().off("request", onRequest);
+    await popup.close();
+  }
+}
+
+test("#8941: Open leads to the tab's own port even when clicked before the pane has its port", async ({ page }, info) => {
+  const a = tabName(info, "oa");
+  createTab(a, "a");
+  setPool(pool as string);
+  // The pane's own ask for a port answers late, so the click lands first. Held in
+  // the page itself, by wrapping its fetch, rather than with page.route: in WebKit
+  // page.route never saw this POST (Web selftest at 6a0e19c64), while a wrapper
+  // around the call the pane makes holds it in every engine, whatever sits
+  // between the page and the network. Only this page: the opened one is not held.
+  await page.addInitScript(() => {
+    const w = window as unknown as { __afHeldTabOrigin: number };
+    w.__afHeldTabOrigin = 0;
+    const real = window.fetch.bind(window);
+    window.fetch = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url.includes("/v1/tab-origin?")) {
+        w.__afHeldTabOrigin++;
+        await new Promise((r) => setTimeout(r, 4000));
+      }
+      return real(input, init);
+    };
+  });
+  const held = (): Promise<number> => page.evaluate(() => (window as unknown as { __afHeldTabOrigin?: number }).__afHeldTabOrigin ?? 0);
+  try {
+    await openSession(page);
+    await page.locator(".af-tabbar .af-tab", { hasText: a }).click();
+    await expect(page.locator(".af-webpane-open")).toBeVisible();
+    // The pane asks once its liveness probe has answered, which is quick; the
+    // 4 s hold then keeps its port answer back while Open is clicked.
+    await expect.poll(held).toBeGreaterThan(0);
+    await openLeadsToOwnPort(page);
+  } finally {
+    setPool("");
+    deleteTab(a);
+  }
+});
+
+test("#8941: Open leads to the tab's own port when the pane's reachability probe fails", async ({ page }, info) => {
+  const a = tabName(info, "ob");
+  createTab(a, "a");
+  setPool(pool as string);
+  // The framed probe never answers, so the pane stays on the mirror and says
+  // the port is unreachable; Open must still go to the port.
+  await page.route("**/_af/editor-probe**", (route) => route.abort());
+  try {
+    await openSession(page);
+    await page.locator(".af-tabbar .af-tab", { hasText: a }).click();
+    await expect(page.locator(".af-webpane-notice[data-kind='unreachable']")).toBeVisible({ timeout: 10_000 });
+    await expect(page.locator(".af-term-host iframe.af-webframe")).toHaveAttribute("src", /\/v1\/webtab\//);
+    await openLeadsToOwnPort(page);
+  } finally {
+    await page.unrouteAll({ behavior: "ignoreErrors" });
+    setPool("");
+    deleteTab(a);
+  }
+});
+
+/** Follows a page the Open link opened by itself (no script): WebKit labels
+ *  that navigation cross-site, so it must land on af's click-through page and
+ *  reach the tab with one click there; Chromium calls it same-origin and may go
+ *  straight in. Either way it must end on the tab's own port with working
+ *  fetch() and localStorage. */
+async function followLinkNavigation(popup: Page, info: TestInfo): Promise<void> {
+  const through = popup.locator("a", { hasText: "Open the web tab" });
+  if (info.project.name === "webkit") {
+    await expect(through).toBeVisible();
+    await expect.poll(() => new URL(popup.url()).pathname).toBe("/v1/tab-open");
+    await through.click();
+  } else {
+    await popup.waitForLoadState("load");
+    if (new URL(popup.url()).pathname === "/v1/tab-open") await through.click();
+  }
+  await expect.poll(() => popup.url()).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/a\/$/);
+  await expect(popup.locator("#fetch")).toHaveText("data:a");
+  await expect(popup.locator("#store")).toHaveText(/^visits=\d+$/);
+}
+
+test("#8941: a modified click on Open reaches the tab, in WebKit through one click on af's own page", async ({ page, context }, info) => {
+  const a = tabName(info, "oc");
+  createTab(a, "a");
+  setPool(pool as string);
+  try {
+    await openSession(page);
+    await openTab(page, a);
+    // A modified click is left to the link itself (the web UI's script steps
+    // aside), which WebKit labels cross-site: the route answers its static page.
+    const [popup] = await Promise.all([context.waitForEvent("page"), page.locator(".af-webpane-open").click({ modifiers: ["ControlOrMeta"] })]);
+    try {
+      await followLinkNavigation(popup, info);
+    } finally {
+      await popup.close();
+    }
+  } finally {
+    setPool("");
+    deleteTab(a);
+  }
+});
+
+test("#8941: when the web UI cannot open a window, a plain click on Open still follows the link", async ({ page, context }, info) => {
+  const a = tabName(info, "on");
+  createTab(a, "a");
+  setPool(pool as string);
+  try {
+    await openSession(page);
+    await openTab(page, a);
+    // A popup blocker or an embedded browser: window.open gives no window, so
+    // the click must not be swallowed.
+    await page.evaluate(() => {
+      window.open = () => null;
+    });
+    const [popup] = await Promise.all([context.waitForEvent("page"), page.locator(".af-webpane-open").click()]);
+    try {
+      await followLinkNavigation(popup, info);
+    } finally {
+      await popup.close();
+    }
   } finally {
     setPool("");
     deleteTab(a);

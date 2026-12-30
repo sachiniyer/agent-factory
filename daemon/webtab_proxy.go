@@ -435,14 +435,7 @@ func cleanBootstrapToken(w http.ResponseWriter, r *http.Request, queryParam, coo
 		presented = r.URL.Query().Get(queryParam)
 	}
 	if presented != "" {
-		http.SetCookie(w, &http.Cookie{
-			Name:     cookieName,
-			Value:    presented,
-			Path:     cookiePath,
-			HttpOnly: true,
-			Secure:   requestIsHTTPS(r),
-			SameSite: http.SameSiteStrictMode,
-		})
+		setBootstrapTokenCookie(w, r, cookieName, presented, cookiePath)
 	}
 
 	cleanRawQuery := r.URL.RawQuery
@@ -460,6 +453,20 @@ func cleanBootstrapToken(w http.ResponseWriter, r *http.Request, queryParam, coo
 	w.Header().Set("Referrer-Policy", "no-referrer")
 	http.Redirect(w, r, cleanURL.RequestURI(), http.StatusTemporaryRedirect)
 	return true
+}
+
+// setBootstrapTokenCookie stores an already-authenticated credential in the
+// HttpOnly, SameSite=Strict cookie name, scoped to path. GET /v1/tab-open uses it
+// too, to hand the mirror its cookie without putting the token in another URL.
+func setBootstrapTokenCookie(w http.ResponseWriter, r *http.Request, name, value, path string) {
+	http.SetCookie(w, &http.Cookie{
+		Name:     name,
+		Value:    value,
+		Path:     path,
+		HttpOnly: true,
+		Secure:   requestIsHTTPS(r),
+		SameSite: http.SameSiteStrictMode,
+	})
 }
 
 // forwardAppCookies forwards the dev app's cookies upstream while stripping every

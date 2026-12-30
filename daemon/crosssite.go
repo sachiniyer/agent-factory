@@ -47,6 +47,9 @@ import (
 //     the control API at all — they are served by the preview listener and talk only
 //     to their own origin — so whether a browser classifies them as same-site or
 //     cross-site with localhost makes no difference here.
+//     One request shape is let through: a top-level page load of GET
+//     /v1/tab-open, which that route answers with a static click-through page and
+//     nothing else (isTabOpenPageLoad, #8941).
 //  3. ORIGIN, whenever there is no fetch metadata. That is an older browser (Safari
 //     before 16.4, Firefox before 90, Chrome before 76), but also EVERY Chromium
 //     WebSocket handshake (Chromium sends no Sec-Fetch-* on one) and every request
@@ -160,6 +163,13 @@ func crossSiteRefusal(r *http.Request, cors, allowedHosts []string, strictBodies
 		if site := r.Header.Get("Sec-Fetch-Site"); site != "" {
 			switch strings.ToLower(strings.TrimSpace(site)) {
 			case "same-origin", "none":
+			case "cross-site", "same-site":
+				if isTabOpenPageLoad(r) {
+					// Answered by tabOpenHandler with a static click-through and
+					// nothing else (writeTabOpenClickThrough).
+					break
+				}
+				fallthrough
 			default:
 				return &crossSiteDenial{
 					status: http.StatusForbidden,
@@ -181,6 +191,19 @@ func crossSiteRefusal(r *http.Request, cors, allowedHosts []string, strictBodies
 		}
 	}
 	return jsonBodyRefusal(r, strictBodies)
+}
+
+// isTabOpenPageLoad reports whether r is a top-level page load of GET
+// /v1/tab-open: the one cross-site request the guard lets through, because
+// WebKit labels a modified click or a "open in new tab" on the web UI's own Open
+// link cross-site (#8941). The route answers it with a static page whose link is
+// the route again, so the click there is same-origin: it allocates, mints and
+// reveals nothing. A subresource, a frame, any other method or any other path is
+// refused as before. The path is compared as sent, so a spelling the mux would
+// still route (an escaped letter) is refused rather than exempted.
+func isTabOpenPageLoad(r *http.Request) bool {
+	return r.Method == http.MethodGet && r.URL.EscapedPath() == tabOpenPath &&
+		r.Header.Get("Sec-Fetch-Mode") == "navigate" && r.Header.Get("Sec-Fetch-Dest") == "document"
 }
 
 // originNamesRequest reports whether a browser Origin is this daemon's own origin as

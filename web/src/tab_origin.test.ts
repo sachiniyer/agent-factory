@@ -73,7 +73,7 @@ test("a web tab asks for its own port and enters at its target's path", async (t
   assert.equal((cap.init?.headers as Record<string, string>).Authorization, "Bearer tok");
   assert.equal((cap.init?.headers as Record<string, string>)["Content-Type"], "application/json");
   assert.equal(r.src, "https://box.ts.net:9100/_af/editor-bootstrap?t=x&next=%2Fapp%2Fview.html%3Fx%3D1%23f");
-  assert.equal(r.open, "https://box.ts.net:9100/app/view.html?x=1#f");
+  assert.equal(r.open, "", "a web tab's Open link already leads to its port (GET /v1/tab-open, #8941)");
   assert.equal(r.notice, null);
 });
 
