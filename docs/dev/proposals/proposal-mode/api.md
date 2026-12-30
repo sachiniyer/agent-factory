@@ -305,7 +305,7 @@ ignored, and the daemon stamps commits with the credential's session.
 | `AttachProposal` | `working_copy: true` is required. The reply has no `path` and no `rules`, because both name the daemon host's layout. |
 | `DetachProposal` | Detaches the credential's session. |
 | `ReadProposalDoc` | Only the proposal the session is attached to. |
-| `PullProposalChanges` | The session's own cursor. `slug` is required. |
+| `PullProposalChanges` | The session's own cursor. `slug` is required. The reply has no `next`, because it names the daemon host's proposal folder; the in-sandbox af writes its own from `edits` and `remaining`. |
 | `CheckpointProposal` | `working_copy: true` and `slug` are required, with `docs` empty when nothing changed. The store's files on disk are never committed under the session's name. |
 
 A slug in another project, one the session is not attached to, and one that

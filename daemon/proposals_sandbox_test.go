@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"encoding/json"
+	"fmt"
 	"net"
 	"net/http"
 	"net/rpc"
@@ -344,4 +345,35 @@ func TestSandboxProposals_AnotherProposalsCopyChangesNothing(t *testing.T) {
 	text, _, err := store.Read("q", "goals")
 	require.NoError(t, err)
 	assert.Equal(t, seededGoals, text, "q's doc is untouched")
+}
+
+// A cut-off changes reply (#8965) reaches a sandbox without its next hint,
+// which names the daemon's proposal folder: the raw body carries no host path,
+// while remaining and truncated still let the working copy write its own.
+func TestSandboxProposals_ChangesNextNeverReachesSandbox(t *testing.T) {
+	f := newScopeFixture(t)
+	store := seedProposal(t, f.repoA, "p")
+	code, out := f.call(t, f.secret, "/v1/AttachProposal", `{"working_copy":true,"slug":"p"}`)
+	require.Equal(t, http.StatusOK, code, out)
+	var big strings.Builder
+	for i := 0; big.Len() < 100<<10; i++ {
+		fmt.Fprintf(&big, "line %d\n", i)
+	}
+	human := proposal.Committer{Author: proposal.AuthorHuman}
+	_, _, err := store.Write("p", "goals", big.String(), human)
+	require.NoError(t, err)
+	_, _, err = store.Write("p", "goals", "small\n", human)
+	require.NoError(t, err)
+
+	code, out = f.call(t, f.secret, "/v1/PullProposalChanges", `{"slug":"p"}`)
+	require.Equal(t, http.StatusOK, code, out)
+	assert.NotContains(t, out, store.SlugPath("p"), "no daemon-host path reaches a sandbox")
+	assert.NotContains(t, out, `"next"`, "next is daemon text naming the host folder")
+	var env struct {
+		Data PullProposalChangesResponse `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(out), &env), out)
+	require.Len(t, env.Data.Edits, 1)
+	assert.True(t, env.Data.Edits[0].Truncated)
+	assert.Equal(t, 1, env.Data.Remaining)
 }
