@@ -7,6 +7,7 @@ import {
   canCommit,
   controlKind,
   createKeyedQueue,
+  editBaseline,
   explainValueText,
   saveNotice,
   shouldCloseSavedField,
@@ -404,6 +405,14 @@ test("an unchanged value is not worth writing — the gate both Save and Enter u
   // listen_addr = "" to turn the web server off), not a no-op.
   assert.equal(canCommit("", "claude"), true, "clearing a value is an edit, not a no-op");
   assert.equal(canCommit("", ""), false, "but an already-empty field is still untouched");
+});
+
+// #8944: an unset network.tab_origin_ports is the default pool, and a written ""
+// turns it off, so the pane must never write "" for a field nobody touched.
+test("an untouched, unset network.tab_origin_ports is never written", () => {
+  const e = { key: "network.tab_origin_ports", value: "" } as ConfigEntry;
+  assert.equal(canCommit("", editBaseline(e)), false, "saving it untouched would turn the default pool off");
+  assert.equal(canCommit("off", editBaseline(e)), true);
 });
 
 // The write race. Two saves of the same key are ordered by the network, not by

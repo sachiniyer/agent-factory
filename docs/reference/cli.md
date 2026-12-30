@@ -1260,7 +1260,7 @@ Settable keys:
                              Kept apart from network.listen_addr on purpose: it serves previews/editors only, never
                              the control API. Same address grammar as network.listen_addr.
   network.tab_origin_ports   port pool for per-tab origins, e.g. "9200-9219" or "9200,9205-9207", or "off" (or "")
-                             to disable. Unset (the default): 32 loopback ports in 20000-24799, derived from the AF home
+                             to turn the pool off. Unset means the default pool: 32 loopback ports in 20000-24799, derived from the AF home
                              and offered only to a web UI opened at localhost or 127.0.0.1. Each session's VS Code editor
                              and each local web tab gets one loopback port, bound when the tab first asks and kept across
                              restarts; for a remote viewer set a pool and expose the same ports behind your front door

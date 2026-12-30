@@ -141,6 +141,10 @@ PREVIEW_PORT=8893
 # server that sends no CORS headers, with a WebSocket, an absolute-path asset and
 # a request log; SESSION_POOL holds the web tabs that spec creates.
 POOL_PORTS=8900-8909
+# tab-origin-loopback.spec.ts's explicit pool, apart from POOL_PORTS: a port that
+# served a web tab is never given to an editor, so web tabs on the shared pool
+# would starve tab-origin-pool.spec.ts's editor test (#8944).
+LOOPBACK_POOL_PORTS=8910-8917
 POOL_APP_PORT=8894
 SESSION_POOL=probe-pool
 # The web-tab session for the mirror-path / asset tests, kept SEPARATE from
@@ -1177,6 +1181,7 @@ export AF_VITE_ABS_TITLE="$VITE_ABS_TITLE"
 export AF_WEBTAB_NOURL_NAME="$NOURL_TAB"
 export AF_WEB_PREVIEW_PORT="$PREVIEW_PORT"
 export AF_POOL_PORTS="$POOL_PORTS"
+export AF_LOOPBACK_POOL_PORTS="$LOOPBACK_POOL_PORTS"
 export AF_POOL_APP_PORT="$POOL_APP_PORT"
 export AF_WEB_SESSION_POOL="$SESSION_POOL"
 export AF_LAN_HOST="${LAN_HOST:-}"

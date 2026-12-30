@@ -15,7 +15,9 @@ import { expect, test, type Frame, type Page, type TestInfo } from "@playwright/
 // back when it is done.
 
 const afBin = process.env.AF_BIN;
-const pool = process.env.AF_POOL_PORTS;
+// Its own explicit pool, apart from AF_POOL_PORTS, so its web tabs never use up
+// the ports tab-origin-pool.spec.ts gives an editor.
+const pool = process.env.AF_LOOPBACK_POOL_PORTS;
 const appPort = process.env.AF_POOL_APP_PORT;
 const sessionTitle = process.env.AF_WEB_SESSION_POOL ?? "probe-pool";
 const repo = process.env.AF_MOCK_REPO;

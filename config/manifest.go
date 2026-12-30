@@ -246,7 +246,7 @@ var configManifest = []ManifestEntry{
 		Key:        "network.tab_origin_ports",
 		Type:       "string",
 		Default:    `""`,
-		Purpose:    "Pool of loopback ports (for example 9100-9119) the daemon gives each session's VS Code editor and each local web tab its own origin from, so a remote viewer gets separate responses and storage per tab (cookies stay shared by host name, as on localhost) and a previewed site's own requests and storage work · unset, a loopback pool of 32 ports derived from the AF home serves a viewer on this machine; set off to turn it off, or set a pool and expose the same ports behind your front door, for example with tailscale serve. network.editor_origin_ports is its former name and still works.",
+		Purpose:    "Pool of loopback ports (for example 9100-9119) the daemon gives each session's VS Code editor and each local web tab its own origin from, so a remote viewer gets separate responses and storage per tab (cookies stay shared by host name, as on localhost) and a previewed site's own requests and storage work · unset means the default pool (32 loopback ports in 20000-24799, derived from the AF home, for a web UI opened at localhost or 127.0.0.1) and off turns the pool off; for a remote viewer set a pool and expose the same ports behind your front door, for example with tailscale serve. network.editor_origin_ports is its former name and still works.",
 		Tier:       TierAdvanced,
 		Settable:   true,
 		Sources:    sourceGlobalOnly,
