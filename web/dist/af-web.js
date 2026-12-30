@@ -16488,7 +16488,7 @@ var SplitView = class {
     const proxied = realId !== "" && iframeIsProxied(spec);
     pane.iframeProxied = proxied;
     const src = this.archived ? "" : proxied ? webProxyPath(sessionId, realId, target, this.token) : target;
-    const openHref = proxied ? webProxyPath(sessionId, realId, target, this.token) : target;
+    const openHref = !proxied ? target : isVSCode ? webProxyPath(sessionId, realId, target, this.token) : `/v1/tab-open?session=${encodeURIComponent(sessionId)}&tab=${encodeURIComponent(realId)}${this.token ? "&access_token=" + encodeURIComponent(this.token) : ""}`;
     const wrap = el("div", "af-webpane");
     if (iframeRoute(spec) === "blocked") {
       const refusal = el("div", "af-webpane-fallback af-webpane-dead");
@@ -16514,7 +16514,8 @@ var SplitView = class {
     open.className = "af-ghost af-webpane-open";
     open.href = openHref;
     open.target = "_blank";
-    open.rel = "noopener noreferrer";
+    open.rel = "noopener";
+    open.referrerPolicy = "same-origin";
     open.append("Open", icon("external-link"));
     bar.append(reload, urlText, open);
     const frame = document.createElement("iframe");
@@ -16532,7 +16533,8 @@ var SplitView = class {
     fbLink.className = "af-webpane-fallback-link";
     fbLink.href = openHref;
     fbLink.target = "_blank";
-    fbLink.rel = "noopener noreferrer";
+    fbLink.rel = "noopener";
+    fbLink.referrerPolicy = "same-origin";
     fbLink.append("Open in a new tab", icon("external-link"));
     const fbRetry = document.createElement("button");
     fbRetry.type = "button";
@@ -16603,12 +16605,12 @@ var SplitView = class {
     const external = !proxied;
     let previewSrcOnce = null;
     let portBootstrap = false;
-    let portOpenHref = "";
+    let openTo = "";
     const resolvePreviewSrc = (fresh) => {
       if (fresh || portBootstrap) {
         previewSrcOnce = null;
         portBootstrap = false;
-        portOpenHref = "";
+        openTo = "";
       }
       if (previewSrcOnce === null) {
         previewSrcOnce = mayUsePreviewOrigin && !this.archived ? loadTabOrigin().then(async (m) => {
@@ -16623,7 +16625,7 @@ var SplitView = class {
           });
           if (!disposed) m.showNotice(notice, r.notice, realId);
           portBootstrap = r.bootstrap;
-          portOpenHref = r.open;
+          openTo = r.open;
           return r.src;
         }, () => "") : Promise.resolve("");
       }
@@ -16652,14 +16654,7 @@ var SplitView = class {
       const base = previewSrc !== "" ? previewSrc : src;
       pane.webMirror = webProxied && previewSrc === "";
       frame.setAttribute("sandbox", webSandbox(isVSCode, previewSrc !== ""));
-      if (previewSrc !== "") {
-        const openTo = portOpenHref !== "" ? portOpenHref : previewSrc;
-        open.href = openTo;
-        fbLink.href = openTo;
-      } else {
-        open.href = openHref;
-        fbLink.href = openHref;
-      }
+      open.href = fbLink.href = openTo || openHref;
       showFrame();
       const next = bust && webProxied ? cacheBustedWebSrc(base, nextReloadNonce()) : base;
       if (frame.getAttribute("src") === next) {

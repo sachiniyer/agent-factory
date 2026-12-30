@@ -170,12 +170,76 @@ test("#8816: a plain static site works on its tab's own port — fetch, localSto
     await page.locator(".af-webpane-reload").click();
     await expect(frame.locator("#store")).toHaveText("visits=2");
 
-    // "Open" hands the user the tab's own origin at its own path.
-    await expect(page.locator(".af-webpane-open")).toHaveAttribute("href", `http://127.0.0.1:${port}/a/`);
+    // "Open" is GET /v1/tab-open, which the daemon redirects to the tab's own
+    // origin at its own path (#8941).
+    await expect(page.locator(".af-webpane-open")).toHaveAttribute("href", /^\/v1\/tab-open\?session=/);
+    await openLeadsToOwnPort(page);
     // No notice: nothing is wrong.
     await expect(page.locator(".af-webpane-notice")).toHaveCount(0);
     await shoot(page, info, "after-own-origin");
   } finally {
+    setPool("");
+    deleteTab(a);
+  }
+});
+
+/** Clicks the pane's Open link and checks the page it opened is the tab on its
+ *  own port, at its own path, with working fetch() and localStorage (#8941). */
+async function openLeadsToOwnPort(page: Page): Promise<void> {
+  const [popup] = await Promise.all([page.waitForEvent("popup"), page.locator(".af-webpane-open").click()]);
+  try {
+    await expect.poll(() => popup.url()).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/a\/$/);
+    const [lo, hi] = poolRange();
+    const port = poolPortOf(popup.url());
+    expect(port).toBeGreaterThanOrEqual(lo);
+    expect(port).toBeLessThanOrEqual(hi);
+    await expect(popup.locator("#fetch")).toHaveText("data:a");
+    await expect(popup.locator("#store")).toHaveText(/^visits=\d+$/);
+  } finally {
+    await popup.close();
+  }
+}
+
+test("#8941: Open leads to the tab's own port even when clicked before the pane has its port", async ({ page }, info) => {
+  const a = tabName(info, "oa");
+  createTab(a, "a");
+  setPool(pool as string);
+  // The pane's own ask for a port answers late, so the click lands first. Only
+  // this page's requests: the opened page is not held up.
+  let held = 0;
+  await page.route("**/v1/tab-origin?**", async (route) => {
+    held++;
+    await new Promise((r) => setTimeout(r, 4000));
+    await route.continue().catch(() => {});
+  });
+  try {
+    await openSession(page);
+    await page.locator(".af-tabbar .af-tab", { hasText: a }).click();
+    await expect(page.locator(".af-webpane-open")).toBeVisible();
+    await expect.poll(() => held).toBeGreaterThan(0);
+    await openLeadsToOwnPort(page);
+  } finally {
+    await page.unrouteAll({ behavior: "ignoreErrors" });
+    setPool("");
+    deleteTab(a);
+  }
+});
+
+test("#8941: Open leads to the tab's own port when the pane's reachability probe fails", async ({ page }, info) => {
+  const a = tabName(info, "ob");
+  createTab(a, "a");
+  setPool(pool as string);
+  // The framed probe never answers, so the pane stays on the mirror and says
+  // the port is unreachable; Open must still go to the port.
+  await page.route("**/_af/editor-probe**", (route) => route.abort());
+  try {
+    await openSession(page);
+    await page.locator(".af-tabbar .af-tab", { hasText: a }).click();
+    await expect(page.locator(".af-webpane-notice[data-kind='unreachable']")).toBeVisible({ timeout: 10_000 });
+    await expect(page.locator(".af-term-host iframe.af-webframe")).toHaveAttribute("src", /\/v1\/webtab\//);
+    await openLeadsToOwnPort(page);
+  } finally {
+    await page.unrouteAll({ behavior: "ignoreErrors" });
     setPool("");
     deleteTab(a);
   }

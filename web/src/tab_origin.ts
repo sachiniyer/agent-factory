@@ -24,7 +24,9 @@ export interface PortOriginResult {
   /** The frame's src: a single-use bootstrap URL on the tab's own origin, or ""
    *  to stay on the mirror. */
   src: string;
-  /** What "Open" should hand the user: the origin at the tab's own path. */
+  /** What "Open" should hand the user instead of its own link, or "": an
+   *  editor's port origin, or a *.localhost preview. A web tab's Open link
+   *  already leads to its port (GET /v1/tab-open, #8941). */
   open: string;
   /** A notice for the pane, or null. */
   notice: TabNotice | null;
@@ -152,8 +154,7 @@ export async function portOrigin(o: PortOriginOptions): Promise<PortOriginResult
   if (env?.error != null || !origin || !boot) return none;
   if (!(await (o.reachable ?? editorOriginReachable)(origin, o.fresh))) return { ...none, notice: unreachableNotice(origin, o.isEditor) };
   if (o.isEditor) return { src: boot, open: origin, notice: null };
-  const path = targetPath(o.target);
-  return { src: `${boot}&next=${encodeURIComponent(path)}`, open: origin + path, notice: null };
+  return { src: `${boot}&next=${encodeURIComponent(targetPath(o.target))}`, open: "", notice: null };
 }
 
 const DISMISSED_KEY = "af.tabNotices.dismissed";
@@ -415,7 +416,8 @@ export async function ownOrigin(o: Omit<PortOriginOptions, "reachable"> & { same
     // location is loopback while the preview port is on the far end and
     // unforwarded, and Safari does not resolve *.localhost at all.
     if (origin !== "" && (await previewOriginReachable(origin, o.fresh))) {
-      return { src: previewOriginSrc(origin, o.target), open: "", notice: null, bootstrap: false };
+      const src = previewOriginSrc(origin, o.target);
+      return { src, open: src, notice: null, bootstrap: false };
     }
     if (o.isEditor) return { src: "", open: "", notice: null, bootstrap: false };
   }
