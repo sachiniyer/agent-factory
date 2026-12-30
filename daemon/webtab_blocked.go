@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/sachiniyer/agent-factory/agentproto"
+	"github.com/sachiniyer/agent-factory/config"
 	"github.com/sachiniyer/agent-factory/session"
 )
 
@@ -150,7 +151,7 @@ func (m *Manager) noteWebTabBlocked(sessionID, tabID string) {
 		return
 	}
 	pool := ""
-	if cfg := m.Config(); cfg != nil {
+	if cfg := m.Config(); cfg != nil && !strings.EqualFold(strings.TrimSpace(cfg.TabOriginPorts), config.TabOriginPortsOff) {
 		pool = cfg.TabOriginPorts
 	}
 	m.publishEvent(agentproto.EventWebTabBlocked, webTabBlockedEvent{SessionID: sessionID, TabID: tabID, Pool: pool})

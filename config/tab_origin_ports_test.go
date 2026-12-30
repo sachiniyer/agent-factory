@@ -126,3 +126,68 @@ func TestTabOriginPortsUnsetRemovesEverySpelling(t *testing.T) {
 		})
 	}
 }
+
+// #8944: unset is the default pool, "off" turns it off, and a key a file sets to
+// "" keeps meaning off, under every spelling, as it did before the default.
+func TestTabOriginPortsOffAndExplicitEmpty(t *testing.T) {
+	off, err := ParseTabOriginPorts("off")
+	require.NoError(t, err)
+	assert.Empty(t, off)
+	require.NoError(t, validateTabOriginPorts("network.tab_origin_ports", "off"))
+
+	unset, err := parseConfigTOML([]byte("default_program = \"claude\"\n"), "tab-ports.toml")
+	require.NoError(t, err)
+	assert.Equal(t, "", unset.TabOriginPorts, "an absent key is the default pool")
+
+	for _, body := range []string{
+		"[network]\ntab_origin_ports = \"\"",
+		"[network]\neditor_origin_ports = \"\"",
+		"network.tab_origin_ports = \"\"",
+		"editor_origin_ports = \"\"",
+		"[network]\ntab_origin_ports = \"off\"",
+	} {
+		cfg, err := parseConfigTOML([]byte(body+"\n"), "tab-ports.toml")
+		require.NoError(t, err, body)
+		assert.Equal(t, TabOriginPortsOff, cfg.TabOriginPorts, body)
+	}
+	// A grouped leaf wins over the flat spelling, its "" included (Codex on #8945).
+	for _, body := range []string{
+		"editor_origin_ports = \"9100-9101\"\n[network]\ntab_origin_ports = \"\"",
+		"editor_origin_ports = \"9100-9101\"\n[network]\neditor_origin_ports = \"\"",
+	} {
+		cfg, err := parseConfigTOML([]byte(body+"\n"), "tab-ports.toml")
+		require.NoError(t, err, body)
+		assert.Equal(t, TabOriginPortsOff, cfg.TabOriginPorts, body)
+	}
+	flat, err := parseConfigTOML([]byte("editor_origin_ports = \"\"\n[network]\ntab_origin_ports = \"9100-9101\"\n"), "tab-ports.toml")
+	require.NoError(t, err)
+	assert.Equal(t, "9100-9101", flat.TabOriginPorts, "a grouped pool wins over a flat \"\"")
+
+	cfg, err := parseConfig([]byte(`{"editor_origin_ports":""}`), "config.json")
+	require.NoError(t, err)
+	assert.Equal(t, TabOriginPortsOff, cfg.TabOriginPorts, "json")
+	cfg, err = parseConfig([]byte(`{"default_program":"claude"}`), "config.json")
+	require.NoError(t, err)
+	assert.Equal(t, "", cfg.TabOriginPorts, "json, absent")
+}
+
+// #8944: the default pool is 32 ports inside 20000-24799, the same for one AF
+// home every time, and usually different for another home.
+func TestDefaultTabOriginPorts(t *testing.T) {
+	distinct := map[int]bool{}
+	for i := range 400 {
+		home := "/home/u/af-" + string(rune('a'+i%26)) + string(rune('a'+i/26))
+		pool := DefaultTabOriginPorts(home)
+		require.Len(t, pool, DefaultTabOriginPortsSize)
+		assert.GreaterOrEqual(t, pool[0], 20000)
+		assert.LessOrEqual(t, pool[len(pool)-1], 24799)
+		assert.Equal(t, 0, (pool[0]-20000)%DefaultTabOriginPortsSize, "pools never overlap")
+		for j := 1; j < len(pool); j++ {
+			assert.Equal(t, pool[j-1]+1, pool[j])
+		}
+		assert.Equal(t, pool, DefaultTabOriginPorts(home), "stable for one home")
+		distinct[pool[0]] = true
+	}
+	assert.Greater(t, len(distinct), 100, "homes spread over the slots")
+	assert.NotContains(t, DefaultTabOriginPorts("/root/.agent-factory"), 9100)
+}

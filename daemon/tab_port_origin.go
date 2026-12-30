@@ -248,7 +248,8 @@ func isServiceWorkerScript(r *http.Request) bool {
 // port for one local web tab, and a single-use bootstrap URL on it. POST so a
 // cross-origin no-cors GET cannot drive an allocation.
 //
-// 404 when the pool is off (network.tab_origin_ports unset), 409 with the
+// 404 when the pool is off (network.tab_origin_ports "off"), or is the default
+// pool and the web UI is not at a loopback address (#8944), 409 with the
 // port_pool_full code when every port belongs to a live tab, 409 otherwise when the tab
 // does not qualify (archived, off-box, external target).
 func (cs *controlServer) tabOriginHandler(w http.ResponseWriter, r *http.Request) {
@@ -290,6 +291,9 @@ func (cs *controlServer) tabOriginHandler(w http.ResponseWriter, r *http.Request
 func (cs *controlServer) mintWebTabPort(r *http.Request, sessionID, tabID string) (editorOriginResponse, int, error) {
 	m := cs.manager
 	owner := webTabPortOwner(sessionID, tabID)
+	if !m.defaultPoolOffered(r) {
+		return editorOriginResponse{}, http.StatusNotFound, errEditorPortsOff
+	}
 	port, err := m.tabPortFor(cs, owner)
 	if err != nil {
 		if errors.Is(err, errEditorPortsOff) {
@@ -303,10 +307,12 @@ func (cs *controlServer) mintWebTabPort(r *http.Request, sessionID, tabID string
 		return editorOriginResponse{}, http.StatusInternalServerError, err
 	}
 	origin := poolPortOrigin(r, port)
+	_, defaultPool, _ := m.tabOriginPool()
 	return editorOriginResponse{
 		Origin:       origin,
 		BootstrapURL: origin + editorPortBootstrapPath + "?t=" + url.QueryEscape(tok),
 		Port:         port,
+		DefaultPool:  defaultPool,
 	}, 0, nil
 }
 

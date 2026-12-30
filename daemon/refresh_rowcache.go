@@ -121,19 +121,28 @@ func (c *repoRowsOutcomeCache) noteWrite(repoID string, w config.InstanceRowsWri
 	if written == nil {
 		written = make(map[int]session.InstanceData, len(w.Replaced))
 	}
+	rows, keys := ent.rows, ent.keys
+	keysCopied := false
 	for i, raw := range w.Replaced {
 		if i < 0 || i >= len(ent.rows) {
 			return
 		}
 		var row session.InstanceData
-		// A row write matches by title, so its key is unchanged; anything
-		// else is left for a full decode.
-		if err := json.Unmarshal(raw, &row); err != nil || row.Title != ent.rows[i].Title {
+		if err := json.Unmarshal(raw, &row); err != nil {
 			return
 		}
 		written[i] = row
+		// A row write keeps its title, except the archived-name reuse's
+		// rename (#8861). A full decode keys the row by its new title, so
+		// the replay must too; keys is shared with every reader of the old
+		// outcome, so the new key goes on a copy.
+		if key := daemonInstanceKey(repoID, row.Title); key != keys[i] {
+			if !keysCopied {
+				keys, keysCopied = slices.Clone(keys), true
+			}
+			keys[i] = key
+		}
 	}
-	rows, keys := ent.rows, ent.keys
 	if w.Appended != nil {
 		// rows and keys are shared with every reader of the old outcome, so
 		// the appended row goes on copies (#8861).

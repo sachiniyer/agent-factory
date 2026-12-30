@@ -920,11 +920,30 @@ left to separate origins is the **port**. Declare a pool and each session's edit
 tab_origin_ports = "9100-9119"   # formerly editor_origin_ports, still accepted
 ```
 
+**With the key unset**, a viewer on the daemon's own machine needs none of this: the daemon uses
+a default pool of 32 loopback ports inside 20000-24799, at an offset derived from the af home
+(stable across restarts, and rarely shared by a second af home), and a web UI opened at
+`http://localhost` or `http://127.0.0.1` gets each web tab, and each editor the preview listener
+cannot serve, on a port of it. Nothing is bound until a tab asks; a port another program holds is
+skipped. The default pool is never offered to a web UI reached at another address, and a browser
+whose framed probe cannot reach the port (an SSH tunnel that forwards only the web UI's port)
+keeps the shared address without a notice; that page then skips the pool for every later pane until
+it is reloaded. Set `tab_origin_ports = "off"` to turn it off. For a remote viewer, declare a pool
+and expose it as below.
+
+For any pool, default or declared, a port is bound when a tab first asks for it. A port another
+program holds is skipped, and the tab gets the next free one. A tab whose port was taken after it
+got it moves to another port, and its origin and storage move with it. So expose the whole range
+you declare: a tab can land on any of its ports. All tab ports on one host share one cookie jar,
+because browsers scope cookies by host name and not by port, while each port keeps its own
+`localStorage`, IndexedDB and other origin storage.
+
 The tab then lives at `https://<same hostname>:<port>`, a web tab at its target's own path. A
 web tab served this way needs nothing from its dev server: a plain `python3 -m http.server`
 works, WebSockets included. A browser on the daemon's machine still prefers the preview
 listener's `*.localhost` origin when `network.preview_listen_addr` is set, and falls back to the
-pool when it is not. External (non-loopback) web tabs and tabs of off-box sessions are not given
+pool when it is not set or cannot be reached; since #8944 that includes a VS Code tab, which used
+to stay on the shared address. External (non-loopback) web tabs and tabs of off-box sessions are not given
 a port. The daemon persists each tab's port (`editor-origin-ports.json` in the af home), so the origin, and the storage
 under it, survive daemon restarts; the port is taken back once the pool no longer contains it, or —
 when the pool is full — once the session is archived or
@@ -940,7 +959,10 @@ A web tab's **Open** link leads to its port from the moment the pane appears: it
 redirects to the tab's port at its target's path, through the same single-use bootstrap as the
 pane, so it works whether or not the pane has loaded yet or could reach the port itself. When
 the pool is set but no port can be given (every port belongs to a live tab), Open shows a short
-page saying so instead of the shared address. With no pool, and for a tab that gets no port
+page saying so instead of the shared address. On the default pool Open goes to the port only
+once the pane's probe has reached it; a click before then, a failed probe, a web UI at a
+non-loopback address, or a default pool with no port to give all open the shared address. With
+the pool off, and for a tab that gets no port
 (an external target, an off-box session, or a web UI opened at an IPv6 literal, which the
 loopback-only ports cannot serve), Open goes to the shared `/v1/webtab/` address at the
 target's path and query as before, and a same-machine viewer whose pane uses the `*.localhost` preview origin opens that.

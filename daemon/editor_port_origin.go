@@ -247,7 +247,7 @@ func (e *editorPortOrigins) saveLocked() error {
 // owner is reclaimable (portOwnerReclaimable), and otherwise refuses with
 // errTabPortsFull.
 func (m *Manager) tabPortFor(cs *controlServer, owner string) (int, error) {
-	pool, err := config.ParseTabOriginPorts(m.Config().TabOriginPorts)
+	pool, _, err := m.tabOriginPool()
 	if err != nil {
 		return 0, err
 	}
@@ -291,6 +291,19 @@ func (m *Manager) tabPortFor(cs *controlServer, owner string) (int, error) {
 		e.freed[port] = e.now().Unix()
 		e.dropServerLocked(port)
 	}
+	// A port another program holds is skipped (#8944): the owner moves to another
+	// port, and with none left gets the bind error, which keeps the mirror.
+	var bindErr error
+	taken := map[int]bool{}
+	if ok {
+		if bindErr = e.serveLocked(cs, port); bindErr == nil {
+			return port, nil
+		}
+		ok = false
+		taken[port] = true
+		delete(e.alloc, sessionID)
+		e.freed[port] = e.now().Unix()
+	}
 	if !ok {
 		used := map[int]bool{}
 		for _, p := range e.alloc {
@@ -299,7 +312,7 @@ func (m *Manager) tabPortFor(cs *controlServer, owner string) (int, error) {
 		free := func() []int {
 			var out []int
 			for _, p := range pool {
-				if !used[p] {
+				if !used[p] && !taken[p] {
 					out = append(out, p)
 				}
 			}
@@ -369,31 +382,39 @@ func (m *Manager) tabPortFor(cs *controlServer, owner string) (int, error) {
 			}
 			return e.freed[p] < e.freed[q]
 		}
-		port = candidates[0]
-		for _, p := range candidates[1:] {
-			if better(p, port) {
-				port = p
+		slices.SortStableFunc(candidates, func(p, q int) int {
+			switch {
+			case better(p, q):
+				return -1
+			case better(q, p):
+				return 1
 			}
-		}
-		epoch, err := generateToken()
-		if err != nil {
-			return 0, err
-		}
-		e.alloc[sessionID] = port
-		e.epochs[port] = epoch
-		delete(e.freed, port)
-		if isWeb {
-			e.webServed[port] = true
-		}
-		if err := e.saveLocked(); err != nil {
-			delete(e.alloc, sessionID)
-			return 0, fmt.Errorf("persist editor origin port: %w", err)
+			return 0
+		})
+		for _, p := range candidates {
+			if bindErr = e.serveLocked(cs, p); bindErr != nil {
+				continue
+			}
+			epoch, err := generateToken()
+			if err != nil {
+				e.dropServerLocked(p)
+				return 0, err
+			}
+			e.alloc[sessionID] = p
+			e.epochs[p] = epoch
+			delete(e.freed, p)
+			if isWeb {
+				e.webServed[p] = true
+			}
+			if err := e.saveLocked(); err != nil {
+				delete(e.alloc, sessionID)
+				e.dropServerLocked(p)
+				return 0, fmt.Errorf("persist editor origin port: %w", err)
+			}
+			return p, nil
 		}
 	}
-	if err := e.serveLocked(cs, port); err != nil {
-		return 0, err
-	}
-	return port, nil
+	return 0, bindErr
 }
 
 func (e *editorPortOrigins) snapshotAlloc() map[string]int {
@@ -810,6 +831,10 @@ type editorOriginResponse struct {
 	Origin       string `json:"origin"`
 	BootstrapURL string `json:"bootstrap_url"`
 	Port         int    `json:"port"`
+	// DefaultPool says the port is from the default pool (#8944), which nobody
+	// exposed on purpose: a browser that cannot reach it stays on the mirror
+	// without a notice asking to expose it.
+	DefaultPool bool `json:"default_pool,omitempty"`
 }
 
 // editorOriginHandler answers POST /v1/editor-origin?session=<sid> on the control
@@ -838,7 +863,12 @@ func (cs *controlServer) editorOriginHandler(w http.ResponseWriter, r *http.Requ
 		writeHTTPError(w, r, http.StatusConflict, errMintFromIPv6)
 		return
 	}
-	port, err := m.tabPortFor(cs, sid)
+	// The default pool is for a web UI at a loopback address (#8944).
+	var port int
+	err := errEditorPortsOff
+	if m.defaultPoolOffered(r) {
+		port, err = m.tabPortFor(cs, sid)
+	}
 	if err != nil {
 		status := http.StatusConflict
 		if errors.Is(err, errEditorPortsOff) {
@@ -854,11 +884,13 @@ func (cs *controlServer) editorOriginHandler(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	origin := poolPortOrigin(r, port)
+	_, defaultPool, _ := m.tabOriginPool()
 	w.Header().Set("Cache-Control", "no-store")
 	writeHTTPSuccess(w, r, editorOriginResponse{
 		Origin:       origin,
 		BootstrapURL: origin + editorPortBootstrapPath + "?t=" + url.QueryEscape(tok),
 		Port:         port,
+		DefaultPool:  defaultPool,
 	})
 }
 

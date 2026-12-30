@@ -648,7 +648,9 @@ type Config struct {
 	// web tab its own origin from, e.g. "9100-9119" or "9100,9105-9107". A port is
 	// persisted across restarts, and an operator exposes the same ports behind the
 	// front door (`tailscale serve --https=<port> 127.0.0.1:<port>`) so a remote
-	// viewer gets a real origin per tab. Empty ⇒ off. Global-only, like
+	// viewer gets a real origin per tab. Unset ⇒ the default pool, 32 loopback
+	// ports derived from the AF home and offered only to a web UI at a loopback
+	// address (#8944); "off", or a key a file sets to "", ⇒ off. Global-only, like
 	// listen_addr: a cloned repo must never open a port. The JSON and flat TOML
 	// spelling stays editor_origin_ports, and network.editor_origin_ports is its
 	// former grouped name (config_aliases.go), so no existing file changes.

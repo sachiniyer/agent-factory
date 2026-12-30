@@ -12,6 +12,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/sachiniyer/agent-factory/config"
 )
 
 // GET /v1/tab-open (#8941): a web tab's Open link, which the daemon resolves to
@@ -104,7 +106,7 @@ func TestTabOpen_RedirectsToTheTabsOwnPort(t *testing.T) {
 func TestTabOpen_WithNoPoolOpensTheMirror(t *testing.T) {
 	f := newWebTabPortFixture(t, "9100-9103")
 	c := *f.m.Config()
-	c.TabOriginPorts = ""
+	c.TabOriginPorts = config.TabOriginPortsOff
 	f.m.storeLivePosture(&c)
 
 	mirror := webtabPathPrefix + url.PathEscape(f.sid) + "/" + url.PathEscape(f.tabA) + "/"
@@ -298,7 +300,7 @@ func TestTabOpen_TheMirrorFallbackKeepsTheTargetsQuery(t *testing.T) {
 	rootq := f.newTab(t, "rootq", f.upA.srv.URL+"/?doc=123")
 	deep := f.newTab(t, "deepq", f.upA.srv.URL+"/app/view.html?x=1#f")
 	c := *f.m.Config()
-	c.TabOriginPorts = ""
+	c.TabOriginPorts = config.TabOriginPortsOff
 	f.m.storeLivePosture(&c)
 	prefix := webtabPathPrefix + url.PathEscape(f.sid) + "/"
 	for tab, want := range map[string]string{
@@ -396,7 +398,7 @@ func TestTabOpen_TheMirrorLocationIsNotCleaned(t *testing.T) {
 	slashes := f.newTab(t, "slashes", f.upA.srv.URL+"/a//b/")
 	hash := f.newTab(t, "hash", f.upA.srv.URL+"/docs/#/users/../admin")
 	c := *f.m.Config()
-	c.TabOriginPorts = ""
+	c.TabOriginPorts = config.TabOriginPortsOff
 	f.m.storeLivePosture(&c)
 	prefix := webtabPathPrefix + url.PathEscape(f.sid) + "/"
 	for tab, want := range map[string]string{

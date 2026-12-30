@@ -35,9 +35,10 @@ function af(...args: string[]): string {
   return execFileSync(afBin as string, args, { stdio: "pipe", encoding: "utf8" });
 }
 
+/** Sets the pool; "" turns it off, which is what the harness starts with (an
+ *  unset key is the default pool, #8944). */
 function setPool(value: string): void {
-  if (value === "") af("config", "unset", "network.tab_origin_ports");
-  else af("config", "set", "network.tab_origin_ports", value);
+  af("config", "set", "network.tab_origin_ports", value === "" ? "off" : value);
 }
 
 /** A tab name unique to this browser project. */

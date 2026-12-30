@@ -203,8 +203,52 @@ func persistInstancesData(repoID string, rows []session.InstanceData) (errs []er
 // DIFFERENT record, keeping the rename from clobbering an unrelated session. Errors
 // when no record under oldTitle exists (the caller resolved a live archived
 // instance, so a missing disk record means storage drifted out from under us).
+//
+// It runs under m.mu in a create's reservation, so a current file takes the
+// row writer (#8861): only the renamed row is encoded, every other row keeps
+// its bytes, and the poll's caches are told about the write. A file the row
+// writer refuses, or one where a row already holds newData.Title (a Loading
+// ghost to drop, or a conflict to report), takes the whole-file path below,
+// which decides as it always has.
 func renameInstanceDataTitle(repoID, oldTitle string, newData session.InstanceData) error {
 	newData = newData.ForStorage()
+	row, err := json.Marshal(newData)
+	if err != nil {
+		return fmt.Errorf("failed to encode instance %q: %w", newData.Title, err)
+	}
+	newTitleHeld, found := false, false
+	written, err := config.ReplaceCurrentRepoInstanceRows(repoID, func(keys []config.InstanceRowKey) (map[int]json.RawMessage, error) {
+		for _, key := range keys {
+			if key.Title == newData.Title {
+				newTitleHeld = true
+				return nil, nil
+			}
+		}
+		for j, key := range keys {
+			if key.Title == oldTitle && stableIDCompatible(key.ID, newData.ID) {
+				found = true
+				return map[int]json.RawMessage{j: row}, nil
+			}
+		}
+		return nil, nil
+	})
+	switch {
+	case err == nil && !newTitleHeld:
+		if !found {
+			return fmt.Errorf("archived instance %q not found in storage", oldTitle)
+		}
+		refreshRepoFileCache.NoteWrite(repoID, written)
+		refreshRowOutcomes.noteWrite(repoID, written)
+		return nil
+	case err != nil && !errors.Is(err, config.ErrInstanceRowsNotCurrent):
+		return err
+	}
+	return renameInstanceDataTitleWholeFile(repoID, oldTitle, newData)
+}
+
+// renameInstanceDataTitleWholeFile is the rename that decodes and re-encodes
+// every stored row; renameInstanceDataTitle's fallback.
+func renameInstanceDataTitleWholeFile(repoID, oldTitle string, newData session.InstanceData) error {
 	found := false
 	if err := config.UpdateRepoInstances(repoID, func(raw json.RawMessage) (json.RawMessage, error) {
 		var existing []session.InstanceData
