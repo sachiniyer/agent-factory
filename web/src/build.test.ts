@@ -164,6 +164,21 @@ test("the session dialogs are a separate lazy chunk that the shell does not carr
   assert.match(chunk, /export\s*\{[^}]*reparentModal/, "the chunk must export reparentModal");
 });
 
+// Find in a terminal (#8954) is a lazy chunk: the search addon and the bar load
+// the first time a find bar opens, so the shell names the chunk and carries
+// only the chord check and the menu entry.
+test("terminal find is a separate lazy chunk that the shell does not carry", () => {
+  execFileSync("node", ["build.mjs"], { cwd: webRoot, stdio: "pipe" });
+  const shell = readFileSync(join(webRoot, "dist", "af-web.js"), "utf8");
+  const chunk = readFileSync(join(webRoot, "dist", "lazy", "terminal-find.js"), "utf8");
+  assert.ok(shell.includes('"./lazy/terminal-find.js"'), "the shell must load find by its path");
+  for (const marker of ["Find in terminal", "Oldest match in the lines this browser holds", "highlightLimit"]) {
+    assert.ok(!shell.includes(marker), `${marker} must not be in the shell`);
+    assert.ok(chunk.includes(marker), `${marker} must be in the chunk`);
+  }
+  assert.match(chunk, /export\s*\{[^}]*openFindBar/, "the chunk must export openFindBar");
+});
+
 // #6642 + #6669: a ```mermaid fence renders through mermaid 12, which is far
 // too big for either the shell or the Docs bundle — so it ships as its own
 // lazy DOCUMENT, dist/lazy/mermaid-frame.html, the whole library inlined into

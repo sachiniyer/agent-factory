@@ -15975,7 +15975,7 @@ var SplitView = class {
    *  Code pane, which has no terminal to type into. */
   focusedVoiceTarget() {
     const term = this.focusedId ? this.panes.get(this.focusedId)?.term : null;
-    return term && !term.findHasFocus() ? term.voiceTarget : null;
+    return term && !term.findHasFocus?.() ? term.voiceTarget : null;
   }
   /** Opens the focused pane's find bar (#8954, the ⋯ menu's Find…); a pane
    *  with no terminal says so. */

@@ -14,6 +14,7 @@
 
 import { SearchAddon, type ISearchOptions } from "@xterm/addon-search";
 import type { IDisposable, IMarker, Terminal } from "@xterm/xterm";
+import { TERMINAL_ANSI } from "./terminal_ansi.js";
 import { atOldest, findCount, findNote, isFindChord, type FindState } from "./terminal_find_words.js";
 
 export const LIMIT = 1000;
@@ -49,12 +50,17 @@ export function openFindBar(h: FindHost): FindBar {
   const { term } = h;
   const addon = new SearchAddon({ highlightLimit: LIMIT });
   term.loadAddon(addon);
-  const mark = term.options.theme?.yellow ?? "#b58900";
+  // Every match is outlined in the palette's yellow, which reads against the
+  // terminal's background; the current one is filled with the other theme's
+  // yellow, which reads under the terminal's text.
+  const light = term.options.theme?.yellow !== TERMINAL_ANSI.dark.yellow;
+  const mark = (light ? TERMINAL_ANSI.light.yellow : TERMINAL_ANSI.dark.yellow) as string;
+  const fill = (light ? TERMINAL_ANSI.dark.yellow : TERMINAL_ANSI.light.yellow) as string;
   const options: ISearchOptions = {
     caseSensitive: false,
     regex: false,
     wholeWord: false,
-    decorations: { matchBorder: mark, matchOverviewRuler: mark, activeMatchBackground: mark, activeMatchBorder: mark, activeMatchColorOverviewRuler: mark },
+    decorations: { matchBorder: mark, matchOverviewRuler: mark, activeMatchBackground: fill, activeMatchBorder: mark, activeMatchColorOverviewRuler: mark },
   };
 
   const bar = document.createElement("div");

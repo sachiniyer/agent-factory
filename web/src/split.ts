@@ -667,7 +667,7 @@ export class SplitView {
   focusedVoiceTarget(): VoiceTarget | null {
     const term = this.focusedId ? this.panes.get(this.focusedId)?.term : null;
     // Dictation never writes into a terminal while its find box has the keyboard (#8954).
-    return term && !term.findHasFocus() ? term.voiceTarget : null;
+    return term && !term.findHasFocus?.() ? term.voiceTarget : null;
   }
 
   /** Opens the focused pane's find bar (#8954, the ⋯ menu's Find…); a pane
