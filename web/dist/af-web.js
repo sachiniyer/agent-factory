@@ -24795,6 +24795,9 @@ function onKeydown(e) {
     return;
   }
   const target = e.target;
+  if (target?.closest?.(".af-tell")) {
+    return;
+  }
   const inTerminal = target ? termHost.contains(target) && !target.isContentEditable : false;
   const isTerminalTextarea = inTerminal && target?.tagName === "TEXTAREA";
   if (!isTerminalTextarea && e.key !== "Escape" && isNativeControl(target)) {

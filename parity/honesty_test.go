@@ -142,25 +142,25 @@ func TestDerivationSeesWebCreateOptions(t *testing.T) {
 }
 
 // TestWebPromptParityNamesTheLiveTerminalTransport pins the distinction exposed
-// by the #2188 review: the browser CAN send a prompt, but it does so by typing on
-// the attached PTY. A dead af("SendPrompt", ...) wrapper is not a production
-// surface and must not keep that RPC in the web reachability ledger. The daemon
-// route remains public for the CLI, so this asserts both sides instead of
-// deleting the capability itself.
+// by the #2188 review: the browser sends a prompt mainly by typing on the
+// attached PTY, so the capability's web pointer must keep naming that live
+// transport. Since #8952 a web tab's "Tell the agent" box also calls the
+// SendPrompt RPC, and that caller is counted in the ledger and named in the
+// pointer too, so neither path can disappear from the inventory unnoticed.
 func TestWebPromptParityNamesTheLiveTerminalTransport(t *testing.T) {
 	inv := loadInventory(t)
-	if deriveWebRPCs(t)["SendPrompt"] {
-		t.Fatal("web prompt delivery is reaching SendPrompt RPC again; either remove the dead wrapper or deliberately update the terminal-transport parity decision")
+	if !deriveWebRPCs(t)["SendPrompt"] {
+		t.Fatal("the web no longer calls SendPrompt; if the Tell the agent box (#8952) is gone, drop its ledger entry and pointer")
 	}
-	if _, stale := inv.Ledger.WebRPCs["SendPrompt"]; stale {
-		t.Fatal("web_rpcs still counts SendPrompt even though the browser reaches prompt delivery through its live terminal")
+	if got := inv.Ledger.WebRPCs["SendPrompt"]; got != "session.send-prompt" {
+		t.Fatalf("web_rpcs must map SendPrompt to session.send-prompt, got %q", got)
 	}
 	if got := inv.Ledger.Routes["POST /v1/SendPrompt"]; got != "session.send-prompt" {
-		t.Fatalf("the daemon/CLI SendPrompt route disappeared with the dead web wrapper: route maps to %q", got)
+		t.Fatalf("the daemon/CLI SendPrompt route must map to session.send-prompt, got %q", got)
 	}
 	capability, ok := inv.byID()["session.send-prompt"]
-	if !ok || capability.Web.Status != "yes" || !strings.Contains(capability.Web.Pointer, "terminal.ts") {
-		t.Fatalf("session.send-prompt must remain a web capability through terminal input, got %+v", capability.Web)
+	if !ok || capability.Web.Status != "yes" || !strings.Contains(capability.Web.Pointer, "terminal.ts") || !strings.Contains(capability.Web.Pointer, "tell_agent.ts") {
+		t.Fatalf("session.send-prompt must name both web paths, terminal input and the Tell the agent box, got %+v", capability.Web)
 	}
 }
 
