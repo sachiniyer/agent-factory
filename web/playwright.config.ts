@@ -84,7 +84,7 @@ export default defineConfig({
       // tab's iframe are proven there, not only in Chromium.
       // photo-button rides along (#8927): an iPhone's picker is WebKit's, and
       // some Safari versions drop the change event of a detached input.
-      testMatch: /(docs-(mermaid|tab-refresh)|tab-origin-pool|photo-button)\.spec\.ts$/,
+      testMatch: /(docs-(mermaid|tab-refresh)|tab-origin-(pool|loopback)|photo-button)\.spec\.ts$/,
     },
   ],
 });

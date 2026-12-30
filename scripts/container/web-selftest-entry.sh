@@ -133,13 +133,18 @@ VITE_ABS_TITLE=AF_ABS_ASSET_EXECUTED
 # needs per-tab origins turns the key on through `af config set` (which rebinds the
 # listener live, #2480) and turns it back off when it is done.
 PREVIEW_PORT=8893
-# The per-tab port pool (#8816, network.tab_origin_ports). Like PREVIEW_PORT it is
-# NOT written into the config: off by default keeps every other test on the
-# mirror, and tab-origin-pool.spec.ts turns it on through `af config set` for the
-# tests that need it and back off afterwards. POOL_APP_PORT is a plain static dev
+# The per-tab port pool (#8816, network.tab_origin_ports). Unset, a daemon uses a
+# loopback pool of its own (#8944), so the config below sets it "off": that keeps
+# every other test on the mirror, and tab-origin-pool.spec.ts and
+# tab-origin-loopback.spec.ts turn it on (or unset it, for the default pool)
+# through `af config` for the tests that need it, and back to "off" afterwards. POOL_APP_PORT is a plain static dev
 # server that sends no CORS headers, with a WebSocket, an absolute-path asset and
 # a request log; SESSION_POOL holds the web tabs that spec creates.
 POOL_PORTS=8900-8909
+# tab-origin-loopback.spec.ts's explicit pool, apart from POOL_PORTS: a port that
+# served a web tab is never given to an editor, so web tabs on the shared pool
+# would starve tab-origin-pool.spec.ts's editor test (#8944).
+LOOPBACK_POOL_PORTS=8910-8917
 POOL_APP_PORT=8894
 SESSION_POOL=probe-pool
 # The web-tab session for the mirror-path / asset tests, kept SEPARATE from
@@ -259,7 +264,8 @@ cat >"$HOME_DIR/config.json" <<EOF
 {
   "default_program": "claude",
   "program_overrides": { "claude": "$HOME_DIR/fake-agent.sh" },
-  "listen_addr": "$LISTEN"
+  "listen_addr": "$LISTEN",
+  "editor_origin_ports": "off"
 }
 EOF
 
@@ -1175,6 +1181,7 @@ export AF_VITE_ABS_TITLE="$VITE_ABS_TITLE"
 export AF_WEBTAB_NOURL_NAME="$NOURL_TAB"
 export AF_WEB_PREVIEW_PORT="$PREVIEW_PORT"
 export AF_POOL_PORTS="$POOL_PORTS"
+export AF_LOOPBACK_POOL_PORTS="$LOOPBACK_POOL_PORTS"
 export AF_POOL_APP_PORT="$POOL_APP_PORT"
 export AF_WEB_SESSION_POOL="$SESSION_POOL"
 export AF_LAN_HOST="${LAN_HOST:-}"

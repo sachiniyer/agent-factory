@@ -111,6 +111,17 @@ func TestCurrentValueRoundTripsThroughConfigSet(t *testing.T) {
 			}
 			valueAfter := fieldAfter.Interface()
 
+			// network.tab_origin_ports is the one key whose unset value (the default
+			// pool, #8944) and written "" (off, as `af config set ... ""` meant
+			// before the default existed) differ, so the editor's empty field cannot
+			// round-trip. The web pane's Save stays disabled until a field changes
+			// (web-driver.spec.ts); pin what a written "" means instead.
+			if e.Key == "network.tab_origin_ports" {
+				if valueBefore != "" || valueAfter != TabOriginPortsOff {
+					t.Fatalf("unset should be %q and a written \"\" off, got %#v then %#v", "", valueBefore, valueAfter)
+				}
+				return
+			}
 			// Compare the Go values, not their rendering — see the doc comment.
 			equal := reflect.DeepEqual(valueBefore, valueAfter)
 			if !equal {

@@ -129,6 +129,13 @@ export interface PortOriginOptions {
   reachable?: (origin: string, fresh: boolean) => Promise<boolean>;
 }
 
+/** Set once a port of the default pool proved unreachable from this page
+ *  (#8944): nobody exposes the default pool mid-session, so every later pane and
+ *  editor load goes straight to the mirror, with no mint and no probe wait. A
+ *  reload tries again. Never set for an explicit pool, which may be exposed
+ *  later (framedReachable caches only a success for that reason). */
+let defaultPoolUnreachable = false;
+
 /**
  * Asks the daemon for this tab's pool port (POST /v1/editor-origin for an editor,
  * POST /v1/tab-origin for a web tab), behind the operator token. Each call mints
@@ -137,11 +144,12 @@ export interface PortOriginOptions {
  */
 export async function portOrigin(o: PortOriginOptions): Promise<PortOriginResult> {
   const none: PortOriginResult = { src: "", open: "", notice: null };
+  if (defaultPoolUnreachable) return none;
   const q = `session=${encodeURIComponent(o.sessionId)}`;
   const url = o.isEditor ? `/v1/editor-origin?${q}` : `/v1/tab-origin?${q}&tab=${encodeURIComponent(o.tabId)}`;
   const headers: Record<string, string> = { "Content-Type": "application/json" };
   if (o.token !== "") headers.Authorization = `Bearer ${o.token}`;
-  let env: Envelope<{ origin?: string; bootstrap_url?: string; reason?: string }>;
+  let env: Envelope<{ origin?: string; bootstrap_url?: string; reason?: string; default_pool?: boolean }>;
   try {
     const resp = await fetch(url, { method: "POST", headers, body: "{}", cache: "no-store" });
     env = await resp.json();
@@ -152,7 +160,13 @@ export async function portOrigin(o: PortOriginOptions): Promise<PortOriginResult
   const origin = env?.data?.origin;
   const boot = env?.data?.bootstrap_url;
   if (env?.error != null || !origin || !boot) return none;
-  if (!(await (o.reachable ?? editorOriginReachable)(origin, o.fresh))) return { ...none, notice: unreachableNotice(origin, o.isEditor) };
+  // A default pool's port (#8944) was never exposed on purpose: unreachable, the
+  // tab stays on the mirror as it did before that pool, with nothing to fix.
+  if (!(await (o.reachable ?? editorOriginReachable)(origin, o.fresh))) {
+    if (!env.data?.default_pool) return { ...none, notice: unreachableNotice(origin, o.isEditor) };
+    defaultPoolUnreachable = true;
+    return none;
+  }
   if (o.isEditor) return { src: boot, open: origin, notice: null };
   return { src: `${boot}&next=${encodeURIComponent(targetPath(o.target))}`, open: "", notice: null };
 }
@@ -405,9 +419,9 @@ export interface OwnOrigin extends PortOriginResult {
 }
 
 /** Which origin of its own a proxied tab gets: the preview listener's *.localhost
- *  one when this browser is on the daemon's machine and can reach it; otherwise,
- *  except for a same-machine editor (which keeps its old behavior), a port of
- *  network.tab_origin_ports. src "" keeps the mirror. */
+ *  one when this browser is on the daemon's machine and can reach it; otherwise a
+ *  port of network.tab_origin_ports, or of the default pool (#8944). src "" keeps
+ *  the mirror. */
 export async function ownOrigin(o: Omit<PortOriginOptions, "reachable"> & { sameMachine: boolean }): Promise<OwnOrigin> {
   if (o.sameMachine) {
     const origin = await fetchPreviewOrigin(o.sessionId, o.tabId, o.token);
@@ -419,7 +433,6 @@ export async function ownOrigin(o: Omit<PortOriginOptions, "reachable"> & { same
       const src = previewOriginSrc(origin, o.target);
       return { src, open: src, notice: null, bootstrap: false };
     }
-    if (o.isEditor) return { src: "", open: "", notice: null, bootstrap: false };
   }
   const r = await portOrigin(o);
   return { ...r, bootstrap: r.src !== "" };

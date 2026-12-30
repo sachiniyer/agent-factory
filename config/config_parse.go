@@ -58,6 +58,7 @@ func parseConfigJSON(data []byte, prettyConfigPath string, warnRootAgents, warnS
 			warnRemovedRootAgent(metadata.shape, "config file "+prettyConfigPath)
 		}
 		warnLegacyConfigAliases(metadata.shape, prettyConfigPath, FormatJSON)
+		normalizeTabOriginPortsPresence(config, metadata.shape)
 	}
 
 	// Warn about keys the frozen reader ignores so they are not silently lost
@@ -125,6 +126,7 @@ func parseConfigTOML(data []byte, prettyConfigPath string) (*Config, error) {
 			return nil, err
 		}
 		applyGroupedConfigAliases(config, tables, metadata.shape)
+		normalizeTabOriginPortsPresence(config, metadata.shape)
 		config.Appearance = migratedAppearance(metadata.shape)
 		warnRemovedAutoYes(metadata.shape, "config file "+prettyConfigPath)
 		warnRemovedBacklog(metadata.shape, "config file "+prettyConfigPath)

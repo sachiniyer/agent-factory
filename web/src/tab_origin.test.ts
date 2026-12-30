@@ -7,6 +7,7 @@ import { installFakeDom, FakeElement, FakeEvent } from "./fakedom.js";
 import {
   blockedNotice,
   isDismissed,
+  ownOrigin,
   poolFullNotice,
   portOrigin,
   serveCommand,
@@ -120,6 +121,61 @@ test("a port this browser cannot reach keeps the mirror and names the port", asy
   assert.equal(r.src, "");
   assert.equal(r.notice?.kind, "unreachable");
   assert.match(r.notice?.text ?? "", /port 9101/);
+});
+
+test("an explicit pool's unreachable port is asked again on the next load", async (t) => {
+  const cap = fetchStub(t, { data: { origin: "https://box.ts.net:9102", bootstrap_url: "https://box.ts.net:9102/_af/editor-bootstrap?t=x" }, error: null });
+  await portOrigin(opts({ reachable: async () => false }));
+  cap.url = "";
+  const r = await portOrigin(opts({ reachable: async () => true }));
+  assert.equal(cap.url, "/v1/tab-origin?session=s%201&tab=t1", "an explicit pool may be exposed later");
+  assert.notEqual(r.src, "");
+});
+
+test("#8944: a same-machine editor with no preview origin asks for a pool port", async (t) => {
+  const urls: string[] = [];
+  const g = globalThis as { fetch: unknown };
+  const prev = g.fetch;
+  g.fetch = async (url: string): Promise<Response> => {
+    urls.push(url);
+    const body = url.startsWith("/v1/preview-auth")
+      ? { data: null, error: { message: "off" } }
+      : { data: { origin: "http://127.0.0.1:20100", bootstrap_url: "http://127.0.0.1:20100/_af/editor-bootstrap?t=x" }, error: null };
+    return { ok: !url.startsWith("/v1/preview-auth"), status: 200, json: async () => body } as unknown as Response;
+  };
+  t.after(() => {
+    g.fetch = prev;
+  });
+  const { reachable: _r, ...rest } = opts({ isEditor: true });
+  void _r;
+  // The probe needs a DOM; the editor's own port is only asked for here, which is
+  // the change (#8944): before, a same-machine editor never asked.
+  installFakeDom();
+  const w = globalThis as { window?: unknown };
+  const prevWindow = w.window;
+  w.window = { setTimeout: () => 0, clearTimeout: () => {}, addEventListener: () => {}, removeEventListener: () => {} };
+  const body = document.body as unknown as { appendChild?: unknown };
+  body.appendChild ??= () => {};
+  t.after(() => {
+    w.window = prevWindow;
+  });
+  void ownOrigin({ ...rest, sameMachine: true });
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.deepEqual(urls, ["/v1/preview-auth?session=s%201&tab=t1", "/v1/editor-origin?session=s%201"]);
+});
+
+// Last in the file's pool tests: it sets the page-lifetime flag.
+test("#8944: an unreachable port of the default pool keeps the mirror with no notice, and later loads skip the pool", async (t) => {
+  const cap = fetchStub(t, { data: { origin: "http://localhost:20101", bootstrap_url: "http://localhost:20101/_af/editor-bootstrap?t=x", default_pool: true }, error: null });
+  assert.deepEqual(await portOrigin(opts({ reachable: async () => false })), { src: "", open: "", notice: null });
+  cap.url = "";
+  let probed = false;
+  for (const isEditor of [false, true]) {
+    const r = await portOrigin(opts({ isEditor, reachable: async () => (probed = true) }));
+    assert.deepEqual(r, { src: "", open: "", notice: null });
+  }
+  assert.equal(cap.url, "", "no further mint");
+  assert.equal(probed, false, "no further probe wait");
 });
 
 function memoryStorage(t: { after(fn: () => void): void }): void {

@@ -63,10 +63,12 @@ func TestTabOriginPoolAppliesLive(t *testing.T) {
 	}
 
 	m, cs := poolLiveManager(t, nil)
+	result := savePool(t, m, config.TabOriginPortsOff)
+	assert.Contains(t, result.Applied, tabOriginPortsKey, "turning the pool off")
 	_, err := m.tabPortFor(cs, "s1")
 	require.ErrorIs(t, err, errEditorPortsOff, "off until a pool is saved")
 
-	result := savePool(t, m, "9100-9101")
+	result = savePool(t, m, "9100-9101")
 	assert.Contains(t, result.Applied, tabOriginPortsKey, "the first set")
 	assert.NotContains(t, result.Pending, tabOriginPortsKey)
 	assert.Empty(t, result.Warnings)
@@ -89,10 +91,20 @@ func TestTabOriginPoolAppliesLive(t *testing.T) {
 	require.NoError(t, err)
 	assert.Contains(t, []int{9201, 9202, 9203}, added)
 
-	result = savePool(t, m, "")
-	assert.Contains(t, result.Applied, tabOriginPortsKey, "an unset")
+	result = savePool(t, m, config.TabOriginPortsOff)
+	assert.Contains(t, result.Applied, tabOriginPortsKey, "off again")
 	_, err = m.tabPortFor(cs, "s1")
 	require.ErrorIs(t, err, errEditorPortsOff, "off again with no restart")
+
+	// An unset key is the default pool (#8944), with no restart either.
+	result = savePool(t, m, "")
+	assert.Contains(t, result.Applied, tabOriginPortsKey, "an unset")
+	assert.Empty(t, result.Warnings, "the default pool is not probed on save: nothing binds before a tab asks")
+	home, err := config.GetConfigDir()
+	require.NoError(t, err)
+	got, err := m.tabPortFor(cs, "s1")
+	require.NoError(t, err)
+	assert.Contains(t, config.DefaultTabOriginPorts(home), got)
 }
 
 // A pool applies live but binds a port only when a tab asks, so a save must not

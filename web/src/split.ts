@@ -1880,7 +1880,9 @@ export class SplitView {
       // Both open affordances follow the frame where it found a reusable address of
       // its own (an editor's port, a *.localhost preview); a web tab's port is
       // already what openHref leads to.
-      open.href = fbLink.href = openTo || openHref;
+      // A web tab whose probe reached its port says so, so Open on the default
+      // pool goes there and not to the mirror (#8944).
+      open.href = fbLink.href = openTo || (portBootstrap && !isVSCode ? `${openHref}&reached=1` : openHref);
       showFrame();
       // A user-initiated reload of a PROXIED target is cache-busted (#1900): without
       // it, re-assigning the same URL may be answered from the browser's HTTP cache

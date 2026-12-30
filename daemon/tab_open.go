@@ -28,7 +28,9 @@ import (
 //     page that says why, never the mirror;
 //   - no pool, a tab that gets no port (off-box, blocked, gone), or a web UI
 //     opened at an IPv6 literal: a redirect to the mirror at the target's path
-//     and query, which is what Open did before.
+//     and query, which is what Open did before. So too for the default pool
+//     (#8944) unless the web UI is at a loopback address and says its probe
+//     reached the port (tabOpenToMirror), and when that pool has no port to give.
 //
 // It authenticates like every control route (withAuth: the bearer header or
 // ?access_token=). That query value is the one the mirror's own Open link has
@@ -98,7 +100,7 @@ func (cs *controlServer) tabOpenHandler(w http.ResponseWriter, r *http.Request) 
 			toWebUI()
 			return
 		}
-		writeTabOpenClickThrough(w, sid, tabID)
+		writeTabOpenClickThrough(w, sid, tabID, r.URL.Query().Get(tabOpenReachedParam) == "1")
 		return
 	}
 	if !tabOpenFromWebUI(r, editorPortAllowedHosts(cs)) {
@@ -114,6 +116,12 @@ func (cs *controlServer) tabOpenHandler(w http.ResponseWriter, r *http.Request) 
 	// (tabOriginHandler): the pool listens on 127.0.0.1 only, so the port at
 	// that literal would refuse the connection (#8818).
 	if mintFromIPv6Literal(r) {
+		openOnMirror(w, r, m, sid, tabID)
+		return
+	}
+	// The default pool's port only when the web UI is at a loopback address and
+	// its probe reached the port; otherwise the mirror, as before #8941 (#8944).
+	if m.tabOpenToMirror(r) {
 		openOnMirror(w, r, m, sid, tabID)
 		return
 	}
@@ -145,8 +153,10 @@ func (cs *controlServer) tabOpenHandler(w http.ResponseWriter, r *http.Request) 
 		port, err = m.tabPortFor(cs, webTabPortOwner(sid, tabID))
 		loc = poolPortOrigin(r, port) + next
 	}
+	_, defaultPool, _ := m.tabOriginPool()
 	switch {
-	case errors.Is(err, errEditorPortsOff):
+	case errors.Is(err, errEditorPortsOff), err != nil && defaultPool:
+		// A full default pool, or one whose ports are all taken, keeps the mirror.
 		openOnMirror(w, r, m, sid, tabID)
 		return
 	case errors.Is(err, errTabPortsFull):
@@ -273,13 +283,16 @@ func mirrorOpenURL(m *Manager, sid, tabID string) string {
 // A request that carried a token never gets here: the link would have to repeat
 // the token, and the page would sit at the token's URL, so it is redirected to
 // the web UI instead (tabOpenHandler).
-func writeTabOpenClickThrough(w http.ResponseWriter, sid, tabID string) {
+func writeTabOpenClickThrough(w http.ResponseWriter, sid, tabID string, reached bool) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Content-Security-Policy", "default-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
 	w.WriteHeader(http.StatusOK)
 	link := tabOpenPath + "?session=" + url.QueryEscape(sid) + "&tab=" + url.QueryEscape(tabID)
+	if reached {
+		link += "&" + tabOpenReachedParam + "=1"
+	}
 	_, _ = io.WriteString(w, `<!doctype html><meta charset="utf-8"><title>Open this web tab?</title>`+
 		`<p>This address opens an af web tab.</p><p><a href="`+html.EscapeString(link)+`">Open the web tab</a></p>`)
 }
