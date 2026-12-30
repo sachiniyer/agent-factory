@@ -219,23 +219,34 @@ test("#8941: Open leads to the tab's own port even when clicked before the pane 
   const a = tabName(info, "oa");
   createTab(a, "a");
   setPool(pool as string);
-  // The pane's own ask for a port answers late, so the click lands first. Only
-  // this page's requests: the opened page is not held up.
-  let held = 0;
-  await page.route("**/v1/tab-origin?**", async (route) => {
-    held++;
-    await new Promise((r) => setTimeout(r, 4000));
-    await route.continue().catch(() => {});
+  // The pane's own ask for a port answers late, so the click lands first. Held in
+  // the page itself, by wrapping its fetch, rather than with page.route: in WebKit
+  // page.route never saw this POST (Web selftest at 6a0e19c64), while a wrapper
+  // around the call the pane makes holds it in every engine, whatever sits
+  // between the page and the network. Only this page: the opened one is not held.
+  await page.addInitScript(() => {
+    const w = window as unknown as { __afHeldTabOrigin: number };
+    w.__afHeldTabOrigin = 0;
+    const real = window.fetch.bind(window);
+    window.fetch = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url.includes("/v1/tab-origin?")) {
+        w.__afHeldTabOrigin++;
+        await new Promise((r) => setTimeout(r, 4000));
+      }
+      return real(input, init);
+    };
   });
+  const held = (): Promise<number> => page.evaluate(() => (window as unknown as { __afHeldTabOrigin?: number }).__afHeldTabOrigin ?? 0);
   try {
     await openSession(page);
     await page.locator(".af-tabbar .af-tab", { hasText: a }).click();
     await expect(page.locator(".af-webpane-open")).toBeVisible();
-    // WebKit asks only after its *.localhost probe (2.5 s) fails, so allow for it.
-    await expect.poll(() => held, { timeout: 15_000 }).toBeGreaterThan(0);
+    // The pane asks once its liveness probe has answered, which is quick; the
+    // 4 s hold then keeps its port answer back while Open is clicked.
+    await expect.poll(held).toBeGreaterThan(0);
     await openLeadsToOwnPort(page);
   } finally {
-    await page.unrouteAll({ behavior: "ignoreErrors" });
     setPool("");
     deleteTab(a);
   }
