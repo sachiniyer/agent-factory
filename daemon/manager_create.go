@@ -795,6 +795,7 @@ func (m *Manager) reserveCreateWithWorktreeAdmission(req CreateSessionRequest, h
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.mu.noteStep("checking the project-delete fence")
 	// The re-check, against the SAME sample. It catches a delete that began, or
 	// began and finished, during the backend resolution above — the span the
 	// pre-resolver check could not see.
@@ -802,10 +803,12 @@ func (m *Manager) reserveCreateWithWorktreeAdmission(req CreateSessionRequest, h
 	if deleting || m.projectDeleteMovedLocked(repo.ID, deleteSeq) {
 		return nil, "", nil, nil, projectDeleteRefusal(repo.ID, deleting)
 	}
+	m.mu.noteStep("refreshing sessions")
 	if err := m.refreshLocked(); err != nil {
 		return nil, "", nil, nil, err
 	}
 
+	m.mu.noteStep("reading the project's rows")
 	// From the parse refreshLocked just made, not a second decode of the
 	// file under m.mu (#8861).
 	diskData, err := repoRowsViaPoll(repo.ID)
@@ -823,6 +826,7 @@ func (m *Manager) reserveCreateWithWorktreeAdmission(req CreateSessionRequest, h
 	// succeeding; m.mu is held unbroken between the two, so the count cannot move in
 	// the gap. On refusal the watch-task delivery path parks the event on the
 	// durable queue and retries when a slot frees, so nothing is dropped by the cap.
+	m.mu.noteStep("task admission")
 	if err := m.admitTaskRunLocked(repo.ID, req.TaskID, req.MaxConcurrentRuns); err != nil {
 		return nil, "", nil, nil, err
 	}
@@ -864,11 +868,13 @@ func (m *Manager) reserveCreateWithWorktreeAdmission(req CreateSessionRequest, h
 		// A derived title_base keeps auto-suffixing around every existing session,
 		// archived rows included — the archived-name-reuse rename is reserved for an
 		// EXPLICIT title the caller asked for by name (below).
+		m.mu.noteStep("title suffix search")
 		title, err = m.nextAvailableTitleLocked(repo.ID, identityRoot, base, req.Program, nameNamespace, diskData, req.InPlace)
 		if err != nil {
 			return nil, "", nil, nil, err
 		}
 		if req.InPlace {
+			m.mu.noteStep("live branch check")
 			if err := m.refuseLiveHeldBranchLocked(identityRoot, workspace, title, nameNamespace, true, diskData); err != nil {
 				return nil, "", nil, nil, err
 			}
@@ -883,6 +889,7 @@ func (m *Manager) reserveCreateWithWorktreeAdmission(req CreateSessionRequest, h
 		// race is both a title conflict and the live holder of the branch it just
 		// created. The title conflict is the useful, established diagnosis; the
 		// worktree refusal is reserved for a genuinely different live lane.
+		m.mu.noteStep("title conflict check")
 		if err := m.refuseNonReusableTitleConflictLocked(repo.ID, identityRoot, title, nameNamespace, diskData); err != nil {
 			return nil, "", nil, nil, err
 		}
@@ -893,9 +900,11 @@ func (m *Manager) reserveCreateWithWorktreeAdmission(req CreateSessionRequest, h
 		// discovering it at `git worktree add` leaves the archived session renamed
 		// for a create that then did not happen, which is exactly the state the
 		// admission comment above promises this function never produces.
+		m.mu.noteStep("live branch check")
 		if err := m.refuseLiveHeldBranchLocked(identityRoot, workspace, title, nameNamespace, req.InPlace, diskData); err != nil {
 			return nil, "", nil, nil, err
 		}
+		m.mu.noteStep("held branch check")
 		if err := m.refuseHeldBranchReuseLocked(repo.ID, identityRoot, title, nameNamespace, req.InPlace, diskData); err != nil {
 			return nil, "", nil, nil, err
 		}
@@ -907,17 +916,21 @@ func (m *Manager) reserveCreateWithWorktreeAdmission(req CreateSessionRequest, h
 		// record, leaving exactly the state this function promises never to
 		// produce. Asking the record-independent half first turns those into
 		// side-effect-free refusals.
+		m.mu.noteStep("unclaimable title check")
 		if err := m.refuseUnclaimableTitleReuseLocked(repo.ID, identityRoot, title, req.Program, nameNamespace, diskData, req.InPlace, workspace); err != nil {
 			return nil, "", nil, nil, err
 		}
+		m.mu.noteStep("archived rename")
 		renamedArchived, err = m.renameArchivedForReuseLocked(repo.ID, identityRoot, title, req.Program, nameNamespace, &diskData)
 		if err != nil {
 			return nil, "", nil, nil, err
 		}
+		m.mu.noteStep("title availability check")
 		if err := m.validateTitleAvailableLocked(repo.ID, identityRoot, title, req.Program, nameNamespace, diskData, req.InPlace, workspace); err != nil {
 			return nil, "", nil, nil, err
 		}
 	}
+	m.mu.noteStep("reserving")
 
 	key := daemonInstanceKey(repo.ID, title)
 	tmuxReservationKey := ""
@@ -983,16 +996,3 @@ func (m *Manager) reserveCreateWithWorktreeAdmission(req CreateSessionRequest, h
 	}
 	return repo, title, release, renamedArchived, nil
 }
-
-// errTitleCheckFatal marks a title-availability failure that is NOT "this
-// candidate is taken" but "the check itself could not be completed" — today, a
-// per-repo instances.json that is corrupted, or that could not be read at all
-// (#3476), and might be hiding a hook session using the name.
-//
-// The distinction is load-bearing for nextAvailableTitleLocked, which walks
-// candidates (base, base-2, base-3 …) and reads ANY error as "taken, try the
-// next". Without the marker a fatal error makes it burn all 10,000 candidates
-// while holding the manager lock and then report a misleading "could not find an
-// available title", swallowing the actionable corruption message. Callers check
-// errors.Is and surface it instead of suffixing around it.
-var errTitleCheckFatal = errors.New("cannot verify title availability")
