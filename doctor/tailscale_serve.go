@@ -57,14 +57,19 @@ func execTailscaleServeStatus() ([]byte, error) {
 	return execgroup.Output(cmd)
 }
 
-// targetPort is the local port a serve target forwards to, or 0, and whether it
-// forwards to that port's root path.
-func targetPort(target string) (int, bool) {
+// targetPort is the local port a serve target forwards to, and whether it
+// forwards to that port's root path. It is 0 unless the target is on this
+// machine: a loopback host, localhost, listenHost (network.listen_addr's), or
+// none (a bare port, which tailscale expands to 127.0.0.1).
+func targetPort(target, listenHost string) (int, bool) {
 	if _, rest, ok := strings.Cut(target, "://"); ok {
 		target = rest
 	}
 	target, path, _ := strings.Cut(target, "/")
-	if _, p, err := net.SplitHostPort(target); err == nil {
+	if h, p, err := net.SplitHostPort(target); err == nil {
+		if h = strings.ToLower(h); h != "" && h != listenHost && !config.IsLoopbackHostName(h) {
+			return 0, false
+		}
 		target = p
 	}
 	n, _ := strconv.Atoi(target)
@@ -76,11 +81,11 @@ func targetPort(target string) (int, bool) {
 // and bootstrap URL live at the root, daemon/tab_port_origin.go), and the
 // serve ports that speak HTTPS (the daemon gives a pool port the web UI's own
 // scheme, so a port served the other way cannot be used).
-func (s *serveStatus) forwards(pairs map[[2]int]bool, https map[int]bool) {
+func (s *serveStatus) forwards(pairs map[[2]int]bool, https map[int]bool, listenHost string) {
 	for k, h := range s.TCP {
 		port, _ := strconv.Atoi(k)
 		https[port] = https[port] || h.HTTPS || h.TerminateTLS != ""
-		if t, _ := targetPort(h.TCPForward); t != 0 {
+		if t, _ := targetPort(h.TCPForward, listenHost); t != 0 {
 			pairs[[2]int{port, t}] = true // a raw forward carries every path
 		}
 	}
@@ -88,14 +93,14 @@ func (s *serveStatus) forwards(pairs map[[2]int]bool, https map[int]bool) {
 		_, p, _ := net.SplitHostPort(hp)
 		port, _ := strconv.Atoi(p)
 		for mount, h := range w.Handlers {
-			t, root := targetPort(h.Proxy)
+			t, root := targetPort(h.Proxy, listenHost)
 			key := [2]int{port, t}
 			pairs[key] = pairs[key] || (root && mount == "/")
 		}
 	}
 	for _, f := range s.Foreground {
 		if f != nil {
-			f.forwards(pairs, https)
+			f.forwards(pairs, https, listenHost)
 		}
 	}
 }
@@ -122,7 +127,7 @@ func checkTailscaleServe(report *Report, cfg *config.Config, status func() ([]by
 	if cfg == nil || status == nil {
 		return
 	}
-	_, ui, _ := net.SplitHostPort(strings.TrimSpace(cfg.ListenAddr))
+	listenHost, ui, _ := net.SplitHostPort(strings.TrimSpace(cfg.ListenAddr))
 	uiPort, _ := strconv.Atoi(ui)
 	spec := strings.TrimSpace(cfg.TabOriginPorts)
 	pool, err := config.ParseTabOriginPorts(spec)
@@ -135,7 +140,7 @@ func checkTailscaleServe(report *Report, cfg *config.Config, status func() ([]by
 		return
 	}
 	pairs, https := map[[2]int]bool{}, map[int]bool{}
-	st.forwards(pairs, https)
+	st.forwards(pairs, https, strings.ToLower(listenHost))
 	uiServed, uiHTTPS := false, false
 	for pair := range pairs {
 		if pair[1] == uiPort {
@@ -150,7 +155,8 @@ func checkTailscaleServe(report *Report, cfg *config.Config, status func() ([]by
 		suggested, _ := config.ParseTabOriginPorts(suggestedTabPool)
 		report.Warn(sectionDaemon, name,
 			"tailscale serve forwards the web UI, but the default tab-origin pool is offered only at a loopback address, so tabs there use the shared address",
-			fmt.Sprintf("give each tab its own address: af config set network.tab_origin_ports %s, then %s",
+			fmt.Sprintf("give each tab its own address: af config set network.tab_origin_ports %s, then %s; "+
+				"or af config set network.tab_origin_ports off to keep tabs on the shared address",
 				suggestedTabPool, serveCommandFor(suggested, uiHTTPS)), false)
 		return
 	}

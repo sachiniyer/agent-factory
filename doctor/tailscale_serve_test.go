@@ -150,3 +150,31 @@ func TestTabPortsRequireARootProxy(t *testing.T) {
 	require.Contains(t, row.Detail, "not 2 of 3 ports")
 	require.Contains(t, row.Remediation, "for p in $(seq 9100 9101); do")
 }
+
+// Only a target on this machine is af (reviewer P3 on #8949): a serve that
+// proxies to another box on the web UI's port is not af's web UI.
+func TestTabPortsOnlyALocalTargetIsAF(t *testing.T) {
+	for _, target := range []string{"http://192.168.1.5:8443", "box.lan:8443", "https://[2001:db8::1]:8443"} {
+		out := []byte(`{"Web":{"` + tsHost + `:443":{"Handlers":{"/":{"Proxy":"` + target + `"}}}}}`)
+		require.Nil(t, tabPortRow(t, "9100", out, nil), target)
+		require.Nil(t, tabPortRow(t, "", out, nil), target)
+	}
+	for _, target := range []string{"http://127.0.0.1:8443", "http://LOCALHOST:8443", "[::1]:8443", "8443", "https+insecure://127.0.0.2:8443"} {
+		out := []byte(`{"Web":{"` + tsHost + `:443":{"Handlers":{"/":{"Proxy":"` + target + `"}}}}}`)
+		require.NotNil(t, tabPortRow(t, "9100", out, nil), target)
+	}
+	// listen_addr's own host counts as af too.
+	report := &Report{}
+	cfg := &config.Config{ListenAddr: "100.64.0.7:8443", TabOriginPorts: "9100"}
+	out := []byte(`{"Web":{"` + tsHost + `:443":{"Handlers":{"/":{"Proxy":"http://100.64.0.7:8443"}}}}}`)
+	checkTailscaleServe(report, cfg, func() ([]byte, error) { return out, nil })
+	require.Len(t, report.Checks, 1)
+}
+
+// The default-pool row offers the quiet way out (reviewer P3 on #8949), and
+// that command does silence it.
+func TestTabPortsDefaultPoolOffersOff(t *testing.T) {
+	row := tabPortRow(t, "", serveJSON("8443"), nil)
+	require.Contains(t, row.Remediation, "af config set network.tab_origin_ports off to keep tabs on the shared address")
+	require.Nil(t, tabPortRow(t, config.TabOriginPortsOff, serveJSON("8443"), nil))
+}
