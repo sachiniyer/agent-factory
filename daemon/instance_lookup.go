@@ -24,6 +24,21 @@ func (m *Manager) repoIDForInstance(instance *session.Instance) (string, bool) {
 	return "", false
 }
 
+// trackedInstances is every row the manager tracks, collected under m.mu and
+// returned for reading outside it, so no caller holds the manager lock across an
+// instance lock.
+func (m *Manager) trackedInstances() []*session.Instance {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make([]*session.Instance, 0, len(m.instances))
+	for _, inst := range m.instances {
+		if inst != nil {
+			out = append(out, inst)
+		}
+	}
+	return out
+}
+
 // streamShowsAgentPane reports whether a PTY stream request addresses the
 // session's AGENT tab — the pane whose view carries per-session clears like the
 // attention marker.

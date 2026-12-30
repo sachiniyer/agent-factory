@@ -268,16 +268,7 @@ var accountLimitProofWorthScanning = func(m *Manager) bool {
 			return true
 		}
 	}
-	m.mu.Lock()
-	instances := make([]*session.Instance, 0, len(m.instances))
-	for _, inst := range m.instances {
-		instances = append(instances, inst)
-	}
-	m.mu.Unlock()
-	for _, inst := range instances {
-		if inst == nil {
-			continue
-		}
+	for _, inst := range m.trackedInstances() {
 		for _, observation := range inst.AccountLimitObservations() {
 			if stillWalls(observation) {
 				return true
@@ -351,17 +342,9 @@ func (m *Manager) reconcileAccountLimitProofs() {
 		m.warn().Printf("account-limit proof reconcile could not load durable evidence: %v", err)
 		return
 	}
-	m.mu.Lock()
-	instances := make([]*session.Instance, 0, len(m.instances))
-	for _, inst := range m.instances {
-		instances = append(instances, inst)
-	}
-	m.mu.Unlock()
 	observations := append([]session.AccountLimitObservationData(nil), evidence.Observations...)
-	for _, inst := range instances {
-		if inst != nil {
-			observations = append(observations, inst.AccountLimitObservations()...)
-		}
+	for _, inst := range m.trackedInstances() {
+		observations = append(observations, inst.AccountLimitObservations()...)
 	}
 	now := nowFunc()
 	// The only identities a reading could free: those with a stored wall

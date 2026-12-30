@@ -117,7 +117,7 @@ func (m *Manager) reattachRow(key string, inst *session.Instance) error {
 // ended its in-flight run, before observations resumed.
 func (m *Manager) settleInterruptedRun(repoID string, inst *session.Instance) {
 	if inst.ConsumeTaskRunInterrupted() {
-		stampTaskRunInterrupted(inst, m.taskRunPeerSnapshot())
+		stampTaskRunInterrupted(inst, m.trackedInstances())
 		m.persistInstance(repoID, inst)
 	}
 }

@@ -37,16 +37,3 @@ func stampTaskRunInterrupted(instance *session.Instance, peers []*session.Instan
 		log.WarningLog.Printf("could not record task %s's interrupted run (session %q): %v", taskID, instance.Title, err)
 	}
 }
-
-// taskRunPeerSnapshot copies the manager's registered sessions for
-// stampTaskRunInterrupted's newer-run guard — a slice, so the caller can take
-// the lock and the stamp can iterate after releasing it.
-func (m *Manager) taskRunPeerSnapshot() []*session.Instance {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	peers := make([]*session.Instance, 0, len(m.instances))
-	for _, peer := range m.instances {
-		peers = append(peers, peer)
-	}
-	return peers
-}

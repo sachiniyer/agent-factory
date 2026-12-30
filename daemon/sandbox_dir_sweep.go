@@ -32,7 +32,7 @@ func (m *Manager) sweepStartupOrphanSandboxDirs() {
 		return
 	}
 	go func() {
-		findings := sweepSandboxOrphans(session.SweepRowsOf(m.instanceList()), sandboxOrphanMinAge, m.sandboxDirOwned)
+		findings := sweepSandboxOrphans(session.SweepRowsOf(m.trackedInstances()), sandboxOrphanMinAge, m.sandboxDirOwned)
 		for _, f := range findings {
 			switch f.Action {
 			case session.SweepReaped:
@@ -44,21 +44,10 @@ func (m *Manager) sweepStartupOrphanSandboxDirs() {
 	}()
 }
 
-// instanceList snapshots the tracked instances.
-func (m *Manager) instanceList() []*session.Instance {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	out := make([]*session.Instance, 0, len(m.instances))
-	for _, inst := range m.instances {
-		out = append(out, inst)
-	}
-	return out
-}
-
 // sandboxDirOwned re-reads ownership at reap time, so a row that persisted while
 // the sweep was running is honored.
 func (m *Manager) sandboxDirOwned(dir, ref string) bool {
-	for _, row := range session.SweepRowsOf(m.instanceList()) {
+	for _, row := range session.SweepRowsOf(m.trackedInstances()) {
 		d, r := row.Identity()
 		if d == dir || (ref != "" && r == ref) {
 			return true

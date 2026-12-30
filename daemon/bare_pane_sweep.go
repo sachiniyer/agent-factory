@@ -121,7 +121,7 @@ func (m *Manager) sweepOrphanBarePanes() {
 		log.WarningLog.Printf("bare pane sweep: cannot read the pending-create journal: %v", markersErr)
 		markers = nil
 	}
-	instances := m.instanceList()
+	instances := m.trackedInstances()
 	rows := make([]session.InstanceData, 0, len(instances))
 	for _, inst := range instances {
 		rows = append(rows, inst.ToInstanceData())

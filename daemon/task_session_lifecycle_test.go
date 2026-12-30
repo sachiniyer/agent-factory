@@ -324,13 +324,13 @@ func TestStampTaskRunInterrupted_YieldsToANewerRun(t *testing.T) {
 	seedPendingFire(t, taskFireMarker{
 		TaskID: "task-2runs", IntendedAt: time.Now(), InstanceID: newer.ID,
 	})
-	stampTaskRunInterrupted(stale, manager.taskRunPeerSnapshot())
+	stampTaskRunInterrupted(stale, manager.trackedInstances())
 	assert.Equal(t, "", lastRunStatus(t, "task-2runs"),
 		"a marker naming another session means that run — not this interrupt — owns the status")
 
 	// Marker discharged; the registered newer session still owns it.
 	clearTaskFire("task-2runs")
-	stampTaskRunInterrupted(stale, manager.taskRunPeerSnapshot())
+	stampTaskRunInterrupted(stale, manager.trackedInstances())
 	assert.Equal(t, "", lastRunStatus(t, "task-2runs"),
 		"a newer registered session means the task's status already belongs to a later run")
 
@@ -339,7 +339,7 @@ func TestStampTaskRunInterrupted_YieldsToANewerRun(t *testing.T) {
 	manager.mu.Lock()
 	delete(manager.instances, daemonInstanceKey(repoID, "new-run"))
 	manager.mu.Unlock()
-	stampTaskRunInterrupted(stale, manager.taskRunPeerSnapshot())
+	stampTaskRunInterrupted(stale, manager.trackedInstances())
 	assert.Equal(t, taskStatusAbortedRuntimeReplaced, lastRunStatus(t, "task-2runs"))
 }
 

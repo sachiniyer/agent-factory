@@ -84,12 +84,7 @@ func (m *Manager) committedSwapAccountWall(swap *autoAccountSwap, loadEvidence a
 	if namespace == "" || account == "" {
 		return time.Time{}, time.Time{}, "", false, nil
 	}
-	m.mu.Lock()
-	instances := make([]*session.Instance, 0, len(m.instances))
-	for _, other := range m.instances {
-		instances = append(instances, other)
-	}
-	m.mu.Unlock()
+	instances := m.trackedInstances()
 	now := nowFunc()
 	loaded, err := loadEvidence()
 	if err != nil {
@@ -113,9 +108,6 @@ func (m *Manager) committedSwapAccountWall(swap *autoAccountSwap, loadEvidence a
 		}
 	}
 	for _, other := range instances {
-		if other == nil {
-			continue
-		}
 		manual, _ := other.PendingManualAccountSwap()
 		// Same guard as the admission set: a manual handoff may already have
 		// rewritten Program to a different agent, so its live wall still names

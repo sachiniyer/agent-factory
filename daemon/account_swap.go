@@ -918,12 +918,7 @@ func (m *Manager) stopVSCodeForAccountSwap(key string, instance *session.Instanc
 }
 
 func (m *Manager) limitedAccountsForSwap(agent string, loadEvidence accountLimitEvidenceLoader) ([]string, error) {
-	m.mu.Lock()
-	instances := make([]*session.Instance, 0, len(m.instances))
-	for _, other := range m.instances {
-		instances = append(instances, other)
-	}
-	m.mu.Unlock()
+	instances := m.trackedInstances()
 	limitedSet := make(map[string]struct{})
 	now := nowFunc()
 	evidence, err := loadEvidence()
@@ -936,9 +931,6 @@ func (m *Manager) limitedAccountsForSwap(agent string, loadEvidence accountLimit
 		}
 	}
 	for _, other := range instances {
-		if other == nil {
-			continue
-		}
 		manual, _ := other.PendingManualAccountSwap()
 		// A manual handoff may already have rewritten Program to a different
 		// agent. Its retained observations still name the outgoing namespace;
