@@ -460,13 +460,21 @@ var loadAllRepoInstancesForRefresh = func() (config.RepoInstancesPollResult, err
 // are reused by pointer from m.instances (see refreshDaemonInstances) and
 // mutating their already-published field would race the post-publish readers
 // that read it without m.mu.
+//
+// Each part is a sub-step of the main lock's hold (#8861), so a slow hold
+// tells the decode apart from a wait on an instance's own lock and from a
+// write under the row-store flock.
 func (m *Manager) refreshLocked() error {
+	defer m.mu.subStep("reading instance files")()
 	refreshed, ghosts, skipped, reread, unloaded, err := refreshDaemonInstances(m.instances)
 	if err != nil {
 		return err
 	}
+	m.mu.noteStep("load-time runtime writes (row-store flock)")
 	owed := persistLoadRuntimeReplacements(refreshed)
+	m.mu.noteStep("sandbox credentials (instance locks)")
 	m.attachCredentialsToAll(refreshed)
+	m.mu.noteStep("task-target fence")
 	// #7880 rollback fence: re-derive TaskTargetSession from task-side evidence
 	// before the rows are published and before armOwedTaskLifecyclesLocked may
 	// drain anything — the same load-time re-derivation restoreInstances
@@ -495,7 +503,9 @@ func (m *Manager) refreshLocked() error {
 	m.restoreTaskTargetSessionFence(freshlyMaterialized)
 	m.instances = refreshed
 	m.treeUnloaded = unloaded
+	m.mu.noteStep("session tree (instance locks)")
 	m.noteTreeRowsLocked()
+	m.mu.noteStep("missing-record restore (row-store flock)")
 	// A repo whose instances.json vanished was preserved above; write its live
 	// sessions' records back so the preservation ends (#6048).
 	m.restoreMissingRecordsLocked(refreshed)
@@ -503,6 +513,7 @@ func (m *Manager) refreshLocked() error {
 	// disk RIGHT NOW (#1892). A row that starts loading again must stop being a
 	// ghost, or its slot would be held twice — once by the ghost and once by the
 	// instance it became.
+	m.mu.noteStep("skipped repos and settlements")
 	m.ghostTaskRuns = ghosts
 	// Trim repaired repos from the startup skip set without ever adding a
 	// mid-life-corrupted one. A startup-skipped repo drops out only when this
@@ -517,6 +528,7 @@ func (m *Manager) refreshLocked() error {
 	// startup. Guarded by m.mu (refreshLocked's caller holds it).
 	m.skippedRepos = retainStillSkipped(m.skippedRepos, skipped, reread)
 	m.registerLoadRuntimeSettlementsLocked(owed)
+	m.mu.noteStep("task lifecycles (instance locks)")
 	m.armOwedTaskLifecyclesLocked()
 	return nil
 }

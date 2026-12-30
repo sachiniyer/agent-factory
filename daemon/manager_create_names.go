@@ -5,6 +5,7 @@
 package daemon
 
 import (
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
@@ -293,7 +294,9 @@ func (m *Manager) validateTitleNamespacesLocked(repoID, repoPath, title, program
 		// diskData holds only THIS repo's rows, so a settled hook session in
 		// another repo would otherwise slip through — the hole that let two repos
 		// create the same hook name sequentially (they just could not race).
+		resume := m.mu.subStep("other projects' hook names")
 		owner, ownerRepo, err := hookSlugOwnerInOtherRepos(candidate, repoID)
+		resume()
 		if err != nil {
 			return err
 		}
@@ -318,7 +321,10 @@ func (m *Manager) validateTitleNamespacesLocked(repoID, repoPath, title, program
 	// check (now ProbeSession too) surfaces it as "already exists" once the server
 	// answers, or as ErrTmuxTimeout while it stays wedged — either way non-
 	// destructive. Blocking here on a guess is the only unsafe option.
-	if exists, known := tmuxSession.ProbeSession(); known && exists {
+	resume := m.mu.subStep("tmux has-session")
+	exists, known := tmuxSession.ProbeSession()
+	resume()
+	if known && exists {
 		// A tmux session exists with no daemon reservation, in-memory instance,
 		// or disk record — an orphan left by a crash or an external process.
 		// No creator will ever finish it, so this stays a plain error (not
@@ -521,3 +527,16 @@ func titleFoldKey(s string) string {
 	}
 	return b.String()
 }
+
+// errTitleCheckFatal marks a title-availability failure that is NOT "this
+// candidate is taken" but "the check itself could not be completed" — today, a
+// per-repo instances.json that is corrupted, or that could not be read at all
+// (#3476), and might be hiding a hook session using the name.
+//
+// The distinction is load-bearing for nextAvailableTitleLocked, which walks
+// candidates (base, base-2, base-3 …) and reads ANY error as "taken, try the
+// next". Without the marker a fatal error makes it burn all 10,000 candidates
+// while holding the manager lock and then report a misleading "could not find an
+// available title", swallowing the actionable corruption message. Callers check
+// errors.Is and surface it instead of suffixing around it.
+var errTitleCheckFatal = errors.New("cannot verify title availability")

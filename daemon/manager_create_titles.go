@@ -32,7 +32,9 @@ func (m *Manager) worktreeHeldBranchesLocked(repoPath string, remote bool) map[s
 	if remote {
 		return nil
 	}
+	resume := m.mu.subStep("git worktree list")
 	held, err := branchesHeldByWorktrees(repoPath)
+	resume()
 	if err != nil {
 		m.warn().Printf("could not list worktree branch holds for %s; resolving the session title without them (a name an archived worktree holds will fail at worktree add instead of being skipped): %v", repoPath, err)
 		return nil
