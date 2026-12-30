@@ -407,7 +407,8 @@ export class AttachTerminal {
       flashNotice("Could not load find · try again");
     });
   }
-  /** Aborted on dispose: removes the image paste/drop listeners (#8902). */
+  /** Aborted on dispose: removes the image paste/drop listeners (#8902) and the
+   *  paste one held for find (#8956). */
   private readonly imageListeners = new AbortController();
   // Type-ahead: what was typed while the socket was down, replayed on open
   // (#2811). Held here rather than dropped in send().
@@ -969,6 +970,14 @@ export class AttachTerminal {
       const images = this.keybar.images = imagePasteHandler(loadImagePaste, target);
       takeImages(container, this.imageListeners.signal, images);
     }
+    // While find's chunk loads, a paste (the context menu's: keys are held
+    // below) is the box's, not the program's (#8956). Capture, before xterm's.
+    container.addEventListener("paste", (e) => {
+      if (this.findTyped === null) return;
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      this.findTyped += (e as ClipboardEvent).clipboardData?.getData("text/plain") ?? "";
+    }, { capture: true, signal: this.imageListeners.signal });
     // A stepped or re-read font size refits through the same path a breakpoint
     // crossing takes: new metrics → fit → OpResize, so the PTY's grid follows.
     this.unsubscribeFontSizes = subscribeTerminalFontSizes(() => this.applyDeviceFontSize());

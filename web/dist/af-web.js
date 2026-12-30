@@ -11352,6 +11352,12 @@ var AttachTerminal = class {
       const images = this.keybar.images = imagePasteHandler(loadImagePaste, target);
       takeImages(container, this.imageListeners.signal, images);
     }
+    container.addEventListener("paste", (e) => {
+      if (this.findTyped === null) return;
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      this.findTyped += e.clipboardData?.getData("text/plain") ?? "";
+    }, { capture: true, signal: this.imageListeners.signal });
     this.unsubscribeFontSizes = subscribeTerminalFontSizes(() => this.applyDeviceFontSize());
     this.mouseCaptureHint = document.createElement("div");
     this.mouseCaptureHint.className = "af-mouse-capture-hint";
@@ -11555,7 +11561,8 @@ var AttachTerminal = class {
       flashNotice("Could not load find \xB7 try again");
     });
   }
-  /** Aborted on dispose: removes the image paste/drop listeners (#8902). */
+  /** Aborted on dispose: removes the image paste/drop listeners (#8902) and the
+   *  paste one held for find (#8956). */
   imageListeners = new AbortController();
   // Type-ahead: what was typed while the socket was down, replayed on open
   // (#2811). Held here rather than dropped in send().
