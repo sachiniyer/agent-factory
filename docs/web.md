@@ -340,15 +340,16 @@ the newest match and shows where you are, for example "2 of 7":
 - A full-screen program (an editor, a pager, an agent's full-screen view) has
   no history in the terminal. The bar searches only what is on the screen and
   tells you the program keeps its own history.
-- While the bar is open, new output doesn't move the view. If new output
-  removes the match you were on, the bar says so.
+- While the bar is open, new output doesn't move the view, and text you
+  select in the terminal stays selected. The count catches up when the output
+  pauses. If new output removes the match you were on, the bar says so.
 - `Escape` or **×** closes the bar and gives the keyboard back to the
   terminal.
 
 Searching sends nothing to the agent and doesn't resize its terminal. What you
 type in the bar never reaches the program, and voice input doesn't type into
 the terminal while the bar has the keyboard. On a phone the bar sits just
-above the on-screen keyboard. The TUI doesn't offer this. There, use your
+above the on-screen keyboard, and the current match is moved up clear of it. The TUI doesn't offer this. There, use your
 terminal emulator's or tmux's own search.
 
 With navigation focused, `j` and `k` (or the arrow keys) move the rail selection
