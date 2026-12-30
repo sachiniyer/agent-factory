@@ -46,6 +46,9 @@ import { copyText, handleClipboardKeydown, handleTerminalCopy } from "./clipboar
 import { flashNotice } from "./flash_notice.js";
 import { chunkLoader, importLazyChunk } from "./chunk_loader.js";
 import { imagePasteHandler } from "./image_paste_slot.js";
+import { icon } from "./icon.js";
+import { isFindChord } from "./terminal_find_words.js";
+import type { FindBar } from "./terminal_find.js";
 import { decode, encode, inputFrame, Op, resizeFrame } from "./frame.js";
 import { MidLineHold, type HoldAction } from "./delivery_hold.js";
 import { PendingInput } from "./pending_input.js";
@@ -138,6 +141,12 @@ export interface TerminalCallbacks {
    *  Optional: a pane with no session identity (the config assistant) simply omits
    *  it and no lease is taken. */
   onDeliveryHold?(action: HoldAction): void;
+  /** A session tab's terminal offers find (#8954); the bar goes in its pane,
+   *  just before the host. Without it the chord stays the program's. */
+  offersFind?: boolean;
+  /** The find bar gained or lost the keyboard: its pane becomes the focused one
+   *  (without the terminal taking the keyboard), and voice input re-reads its target. */
+  onFindFocus?(focused: boolean): void;
 }
 
 /** Monotonic milliseconds for the delivery-hold deadlines (#3024).
@@ -289,6 +298,9 @@ interface PendingViewportAnchor {
  *  dropped or picked. */
 const loadImagePaste = chunkLoader(() => importLazyChunk<typeof import("./image_paste.js")>("./lazy/image-paste.js"));
 
+/** Find in a terminal (#8954) is a lazy chunk, loaded the first time a find bar opens. */
+const loadFind = chunkLoader(() => importLazyChunk<typeof import("./terminal_find.js")>("./lazy/terminal-find.js"));
+
 /** Takes an image pasted with no text beside it (text wins) or dropped on
  *  `host`, until `signal` aborts (#8902). Only a Files transfer is taken, so a
  *  tab drag (its own MIME type) never collides with the split's drop zones. */
@@ -350,6 +362,51 @@ export class AttachTerminal {
     return images ? (files) => images(files) : null;
   }
   private readonly enc = new TextEncoder();
+  /** The open find bar (#8954), and whether it holds the keyboard. While it
+   *  does, the terminal is not refit: the soft keyboard and the keybar it hides
+   *  must not resize the program's terminal, and dictation has no target. */
+  private findBar: FindBar | null = null;
+  private findFocused = false;
+  /** Set by dispose. Not `stopped`: an exited terminal still holds its lines. */
+  private disposed = false;
+  /** Whether this terminal offers find: a session tab's, not the config assistant's. */
+  get findable(): boolean { return this.cb.offersFind === true; }
+  findHasFocus(): boolean { return this.findFocused; }
+  /** Opens the find bar, or gives an open one the keyboard. Sends nothing to
+   *  the program. */
+  /** Keys typed between the chord and the bar's first appearance, while its
+   *  chunk loads: they belong to the box, never to the program. null when no
+   *  load is pending. */
+  private findTyped: string | null = null;
+  openFind(): void {
+    if (!this.findable || this.disposed) return;
+    if (this.findBar) { this.findBar.focus(); return; }
+    if (this.findTyped === null) this.findTyped = "";
+    loadFind((m) => {
+      this.findBar = m.openFindBar({
+        term: this.term,
+        host: this.container,
+        icon: (name) => icon(name),
+        onFocusChange: (focused) => {
+          this.findFocused = focused;
+          if (focused) voiceInput().release(this.voiceTarget);
+          else this.scheduleVisibleFit();
+          this.cb.onFindFocus?.(focused);
+        },
+        onClose: (refocus) => {
+          this.findBar = null;
+          if (refocus && !this.disposed) this.focus();
+        },
+      });
+      const typed = this.findTyped ?? "";
+      this.findTyped = null;
+      this.findBar.focus();
+      if (typed) this.findBar.type(typed);
+    }, () => !this.disposed && !this.findBar && this.findTyped !== null, () => {
+      this.findTyped = null;
+      flashNotice("Could not load find · try again");
+    });
+  }
   /** Aborted on dispose: removes the image paste/drop listeners (#8902). */
   private readonly imageListeners = new AbortController();
   // Type-ahead: what was typed while the socket was down, replayed on open
@@ -997,6 +1054,29 @@ export class AttachTerminal {
       if (ev.type === "keydown") {
         this.stopCoast();
       }
+      // Find (#8954): Ctrl+Shift+F, or Cmd+F, opens the bar; plain Ctrl+F is
+      // the program's. Never input, and the browser's own find stays shut.
+      // While find's chunk loads, no key reaches the program: characters are
+      // held for the box, Escape gives up on the bar, and every other key
+      // (Enter included) is dropped. A failed load releases input at once.
+      if (this.findTyped !== null) {
+        if (ev.type === "keydown") {
+          if (ev.key === "Escape") this.findTyped = null;
+          else if (ev.key === "Backspace") this.findTyped = this.findTyped.slice(0, -1);
+          else if (ev.key.length === 1 && !ev.ctrlKey && !ev.metaKey && !ev.altKey) this.findTyped += ev.key;
+          ev.preventDefault();
+          this.keybar.markKeydownSuppressed(ev);
+        }
+        return false;
+      }
+      if (this.findable && isFindChord(ev)) {
+        if (ev.type === "keydown") {
+          ev.preventDefault();
+          this.keybar.markKeydownSuppressed(ev);
+          this.openFind();
+        }
+        return false;
+      }
       const overrideKey = this.mouseOverride === "Option" ? "Alt" : "Shift";
       if (ev.key === overrideKey) {
         this.mouseOverrideKeyHeld = ev.type !== "keyup";
@@ -1077,6 +1157,8 @@ export class AttachTerminal {
    *  disconnects the observer, and disposes xterm (freeing its DOM/renderer). */
   dispose(): void {
     this.stopped = true;
+    this.disposed = true;
+    this.findBar?.close(false);
     this.imageListeners.abort();
     voiceInput().release(this.voiceTarget);
     this.keybar.dispose();
@@ -1938,6 +2020,12 @@ export class AttachTerminal {
    *  comes back. */
   private fitVisibleHost(): boolean {
     if (this.stopped) {
+      return true;
+    }
+    // The find bar holds the keyboard (#8954): the box the terminal sits in may
+    // change under a soft keyboard, but searching must not resize the program.
+    // Losing the keyboard schedules the fit owed.
+    if (this.findFocused) {
       return true;
     }
     const host = { width: this.container.clientWidth, height: this.container.clientHeight };

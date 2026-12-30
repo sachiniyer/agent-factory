@@ -7855,6 +7855,9 @@ var Check = [["path", { d: "M20 6 9 17l-5-5" }]];
 // node_modules/lucide/dist/esm/icons/chevron-down.mjs
 var ChevronDown = [["path", { d: "m6 9 6 6 6-6" }]];
 
+// node_modules/lucide/dist/esm/icons/chevron-up.mjs
+var ChevronUp = [["path", { d: "m18 15-6-6-6 6" }]];
+
 // node_modules/lucide/dist/esm/icons/circle-dashed.mjs
 var CircleDashed = [
   ["path", { d: "M10.1 2.182a10 10 0 0 1 3.8 0" }],
@@ -8113,6 +8116,7 @@ var ICONS = {
   bot: Bot,
   check: Check,
   "chevron-down": ChevronDown,
+  "chevron-up": ChevronUp,
   circle: Circle,
   "circle-dashed": CircleDashed,
   "wifi-off": WifiOff,
@@ -9955,6 +9959,8 @@ function terminalChrome(opts) {
   const proposal = action("Proposal", "", opts.proposal);
   proposal.title = "Start a proposal, attach the session to one, or detach it";
   proposal.hidden = true;
+  const find = action("Find\u2026", "af-term-find", () => opts.find?.());
+  find.title = "Find text in this terminal (Ctrl+Shift+F or Cmd+F)";
   const copy = action("Copy link", "af-copy-link", opts.copyLink);
   copy.title = "Copy link to this session";
   const fontDecrease = action("A\u2212", "af-term-zoom", () => opts.fontSizeStep?.(-1));
@@ -9967,7 +9973,7 @@ function terminalChrome(opts) {
   tabUnavailable.hidden = true;
   const closePane = action("Hide pane", "af-phone-pane-close", () => opts.closePane?.());
   closePane.hidden = true;
-  menu.panel.append(placement, tabUnavailable, copy, handoff, proposal, deliver, actions2, closePane);
+  menu.panel.append(placement, tabUnavailable, find, copy, handoff, proposal, deliver, actions2, closePane);
   const attention = attentionChip(opts.clearAttention);
   const voice = voiceButton("af-ghost af-term-action af-term-voice", () => opts.voiceTarget?.() ?? null);
   const photo = photoButton(() => opts.photoTarget?.() ?? null);
@@ -10701,6 +10707,12 @@ function imagePasteHandler(load, target) {
   );
 }
 
+// src/terminal_find_words.ts
+function isFindChord(ev) {
+  if (ev.key.toLowerCase() !== "f" || ev.altKey) return false;
+  return ev.metaKey ? !ev.ctrlKey : ev.ctrlKey && ev.shiftKey;
+}
+
 // src/frame.ts
 var RESIZE_PAYLOAD_LEN = 4;
 var HELLO_PAYLOAD_LEN = 8;
@@ -11268,6 +11280,7 @@ function terminalFontSize(phone) {
   return terminalFontSizeFor(phone);
 }
 var loadImagePaste = chunkLoader(() => importLazyChunk("./lazy/image-paste.js"));
+var loadFind = chunkLoader(() => importLazyChunk("./lazy/terminal-find.js"));
 function takeImages(host, signal, images) {
   const take = (e) => {
     const d = e.clipboardData ?? e.dataTransfer;
@@ -11381,6 +11394,24 @@ var AttachTerminal = class {
       if (ev.type === "keydown") {
         this.stopCoast();
       }
+      if (this.findTyped !== null) {
+        if (ev.type === "keydown") {
+          if (ev.key === "Escape") this.findTyped = null;
+          else if (ev.key === "Backspace") this.findTyped = this.findTyped.slice(0, -1);
+          else if (ev.key.length === 1 && !ev.ctrlKey && !ev.metaKey && !ev.altKey) this.findTyped += ev.key;
+          ev.preventDefault();
+          this.keybar.markKeydownSuppressed(ev);
+        }
+        return false;
+      }
+      if (this.findable && isFindChord(ev)) {
+        if (ev.type === "keydown") {
+          ev.preventDefault();
+          this.keybar.markKeydownSuppressed(ev);
+          this.openFind();
+        }
+        return false;
+      }
       const overrideKey = this.mouseOverride === "Option" ? "Alt" : "Shift";
       if (ev.key === overrideKey) {
         this.mouseOverrideKeyHeld = ev.type !== "keyup";
@@ -11472,6 +11503,58 @@ var AttachTerminal = class {
     return images ? (files) => images(files) : null;
   }
   enc = new TextEncoder();
+  /** The open find bar (#8954), and whether it holds the keyboard. While it
+   *  does, the terminal is not refit: the soft keyboard and the keybar it hides
+   *  must not resize the program's terminal, and dictation has no target. */
+  findBar = null;
+  findFocused = false;
+  /** Set by dispose. Not `stopped`: an exited terminal still holds its lines. */
+  disposed = false;
+  /** Whether this terminal offers find: a session tab's, not the config assistant's. */
+  get findable() {
+    return this.cb.offersFind === true;
+  }
+  findHasFocus() {
+    return this.findFocused;
+  }
+  /** Opens the find bar, or gives an open one the keyboard. Sends nothing to
+   *  the program. */
+  /** Keys typed between the chord and the bar's first appearance, while its
+   *  chunk loads: they belong to the box, never to the program. null when no
+   *  load is pending. */
+  findTyped = null;
+  openFind() {
+    if (!this.findable || this.disposed) return;
+    if (this.findBar) {
+      this.findBar.focus();
+      return;
+    }
+    if (this.findTyped === null) this.findTyped = "";
+    loadFind((m) => {
+      this.findBar = m.openFindBar({
+        term: this.term,
+        host: this.container,
+        icon: (name) => icon(name),
+        onFocusChange: (focused) => {
+          this.findFocused = focused;
+          if (focused) voiceInput().release(this.voiceTarget);
+          else this.scheduleVisibleFit();
+          this.cb.onFindFocus?.(focused);
+        },
+        onClose: (refocus) => {
+          this.findBar = null;
+          if (refocus && !this.disposed) this.focus();
+        }
+      });
+      const typed = this.findTyped ?? "";
+      this.findTyped = null;
+      this.findBar.focus();
+      if (typed) this.findBar.type(typed);
+    }, () => !this.disposed && !this.findBar && this.findTyped !== null, () => {
+      this.findTyped = null;
+      flashNotice("Could not load find \xB7 try again");
+    });
+  }
   /** Aborted on dispose: removes the image paste/drop listeners (#8902). */
   imageListeners = new AbortController();
   // Type-ahead: what was typed while the socket was down, replayed on open
@@ -11881,6 +11964,8 @@ var AttachTerminal = class {
    *  disconnects the observer, and disposes xterm (freeing its DOM/renderer). */
   dispose() {
     this.stopped = true;
+    this.disposed = true;
+    this.findBar?.close(false);
     this.imageListeners.abort();
     voiceInput().release(this.voiceTarget);
     this.keybar.dispose();
@@ -12556,6 +12641,9 @@ var AttachTerminal = class {
    *  comes back. */
   fitVisibleHost() {
     if (this.stopped) {
+      return true;
+    }
+    if (this.findFocused) {
       return true;
     }
     const host = { width: this.container.clientWidth, height: this.container.clientHeight };
@@ -15557,6 +15645,7 @@ function isRenameableTab(kind) {
 
 // src/split.ts
 var EDGE_BAND = 0.3;
+var FIND_NO_TERMINAL = "Find searches a terminal \u2014 select a terminal tab first.";
 function el(tag, cls) {
   const node = document.createElement(tag);
   node.className = cls;
@@ -15908,7 +15997,24 @@ var SplitView = class {
    *  Code pane, which has no terminal to type into. */
   focusedVoiceTarget() {
     const pane = this.focusedId ? this.panes.get(this.focusedId) : void 0;
-    return pane?.term?.voiceTarget ?? pane?.tellTarget ?? null;
+    if (pane?.term) return pane.term.findHasFocus?.() ? null : pane.term.voiceTarget;
+    return pane?.tellTarget ?? null;
+  }
+  /** A pane's find bar gained or lost the keyboard (#8954). Gaining it makes
+   *  that pane the focused one, as a click into its terminal would, but leaves
+   *  the keyboard in the box: the pane-focus mousedown never sees a click on the
+   *  bar. Then voice input re-reads its target, which is none while a find box
+   *  has the keyboard, so dictation never lands in another pane's terminal. */
+  onFindFocus(leafId, focused) {
+    if (focused && this.panes.has(leafId)) this.focusPane(leafId);
+    voiceInput().shown(this.focusedVoiceTarget());
+  }
+  /** Opens the focused pane's find bar (#8954, the ⋯ menu's Find…); a pane
+   *  with no terminal says so. */
+  findInFocused() {
+    const term = this.focusedId ? this.panes.get(this.focusedId)?.term : null;
+    if (term?.findable) term.openFind();
+    else flashNotice(FIND_NO_TERMINAL);
   }
   /** The focused pane's terminal for the phone's Add photo button (#8927);
    *  null for a pane with no terminal that takes images. */
@@ -16292,6 +16398,9 @@ var SplitView = class {
           {
             onStatus: (s, retryAt) => this.onPaneStatus(leaf.id, s, retryAt),
             onFocusChange: (f) => this.onPaneFocus(leaf.id, f),
+            // Find (#8954): the bar goes in the pane, beside xterm's host.
+            offersFind: true,
+            onFindFocus: (f) => this.onFindFocus(leaf.id, f),
             // Only the AGENT tab (#3025 review): an automated DeliverPrompt reaches
             // the session through its agent server, so a half-typed command in an
             // auxiliary shell has nothing to collide with — and pausing the
@@ -20673,6 +20782,7 @@ var AppShell = class {
       copyLink: () => this.actions.copyLink(),
       handoff: () => this.actions.handoff(),
       proposal: () => this.actions.proposal(),
+      find: () => this.actions.find?.(),
       newTab: (kind) => {
         if (this.appControls.trigger.getAttribute("aria-expanded") === "true") this.appControls.dismiss();
         this.actions.newTab(kind);
@@ -24432,6 +24542,7 @@ var actions = {
   stepTerminalFontSize: (delta) => stepTerminalFontSize(delta),
   voiceTarget: () => splitView.focusedVoiceTarget(),
   photoTarget: () => splitView.focusedPhotoTarget(),
+  find: () => splitView.findInFocused(),
   openConfigAssistant: doOpenConfigAssistant,
   openKeys: openKeysOverlay,
   explainConfig: explainConfigValue,
@@ -24909,6 +25020,7 @@ lucide/dist/esm/icons/bell.mjs:
 lucide/dist/esm/icons/bot.mjs:
 lucide/dist/esm/icons/check.mjs:
 lucide/dist/esm/icons/chevron-down.mjs:
+lucide/dist/esm/icons/chevron-up.mjs:
 lucide/dist/esm/icons/circle-dashed.mjs:
 lucide/dist/esm/icons/circle-question-mark.mjs:
 lucide/dist/esm/icons/circle.mjs:

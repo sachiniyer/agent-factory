@@ -1942,6 +1942,24 @@
       "notes": "#5500: web-only chrome over two manifest-admitted global config leaves (config/web.go, config/manifest.go:539). The VALUES are shared daemon-side so every browser that attaches inherits them, and the generic config write path can set them from any surface — but the capability itself (step the rendered pitch) exists only where a renderer honors it. The TUI cannot reach the host emulator's font size and the CLI has nothing to render, so both are n/a rather than gaps. Not derivable by the audit (no dedicated RPC/verb/binding), recorded here so it is never re-reported as a gap."
     },
     {
+      "id": "web.terminal-find",
+      "title": "Find text in a terminal's history",
+      "tui": {
+        "status": "no",
+        "pointer": "not offered: the TUI renders inside the host terminal emulator, whose own find (or tmux copy-mode search) covers it; docs/web.md says so"
+      },
+      "web": {
+        "status": "yes",
+        "pointer": "web/src/components.ts terminalChrome Find… entry and web/src/terminal.ts attachCustomKeyEventHandler (isFindChord, Ctrl+Shift+F / Cmd+F) -> AttachTerminal.openFind -> web/src/terminal_find.ts openFindBar (@xterm/addon-search, a lazy chunk)"
+      },
+      "cli": {
+        "status": "n/a",
+        "pointer": "the CLI has no terminal view to search; af sessions preview prints the pane, which any shell tool can search"
+      },
+      "verdict": "deliberate",
+      "notes": "#8954: web-only chrome over the browser's own copy of the terminal (xterm's scrollback). No RPC, nothing sent to the agent, no resize. Not derivable by the audit (no dedicated RPC/verb/binding), recorded here so it is never re-reported as a gap."
+    },
+    {
       "id": "wire.id-addressing",
       "title": "Address a session by its stable id rather than by title",
       "tui": {

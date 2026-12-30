@@ -3995,6 +3995,7 @@ const actions = {
   stepTerminalFontSize: (delta: number) => stepTerminalFontSize(delta),
   voiceTarget: () => splitView.focusedVoiceTarget(),
   photoTarget: () => splitView.focusedPhotoTarget(),
+  find: () => splitView.findInFocused(),
   openConfigAssistant: doOpenConfigAssistant,
   openKeys: openKeysOverlay,
   explainConfig: explainConfigValue,

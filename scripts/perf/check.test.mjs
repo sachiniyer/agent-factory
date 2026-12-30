@@ -108,3 +108,11 @@ test("the tell-the-agent chunk is measured apart from the Docs lazy bundle and t
   assert.equal(sum.tellagent_raw_bytes, 4);
   assert.ok(sum.tellagent_gzip_bytes > 0);
 });
+
+test("the terminal find chunk is measured apart from the Docs lazy bundle and the shell (#8954)", () => {
+  const sum = bundleBytes([["af-web.js", Buffer.from("a")], ["lazy/docs-editor.js", Buffer.from("aa")], ["lazy/terminal-find.js", Buffer.from("bbbbb")]]);
+  assert.equal(sum.raw_bytes, 1);
+  assert.equal(sum.lazy_raw_bytes, 2);
+  assert.equal(sum.terminalfind_raw_bytes, 5);
+  assert.ok(sum.terminalfind_gzip_bytes > 0);
+});

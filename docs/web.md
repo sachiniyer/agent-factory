@@ -324,6 +324,35 @@ to the agent, including `Escape`; the agent decides what they do. Press `Ctrl+]`
 to return keyboard focus to navigation. Clicking the rail or opening its mobile
 drawer also returns to navigation.
 
+To find text the agent printed earlier, choose **Find…** in the pane header's
+**⋯** menu (the app bar's **⋯** on a phone), or press `Ctrl+Shift+F` (`Cmd+F` on
+a Mac) while the terminal has the keyboard. Plain `Ctrl+F` still goes to the
+program. A bar opens over the pane. Type the text you're looking for. Case is
+ignored and the text is matched as typed, with no patterns. The bar starts at
+the newest match and shows where you are, for example "2 of 7":
+
+- `Enter` or **↑** goes to the next older match. `Shift+Enter` or **↓** goes
+  back to a newer one. The bar doesn't wrap: at the oldest match it says so
+  and stays there.
+- It searches only the lines this browser holds: the last 5,000 lines
+  or so of the terminal's history, and nothing older. With more than 1,000
+  matches it shows the total but not your place.
+- A full-screen program (an editor, a pager, an agent's full-screen view) has
+  no history in the terminal. The bar searches only what is on the screen and
+  tells you the program keeps its own history.
+- While the bar is open, new output doesn't move the view, and text you
+  select in the terminal stays selected. The count catches up when the output
+  pauses. If new output removes the match you were on, the bar says so.
+- `Escape` or **×** closes the bar and gives the keyboard back to the
+  terminal.
+
+Searching sends nothing to the agent and doesn't resize its terminal. What you
+type in the bar never reaches the program, and voice input doesn't type into
+the terminal while the bar has the keyboard. On a phone the bar sits just
+above the on-screen keyboard, and the current match is moved up clear of it.
+Tapping into the terminal to type closes the bar. The TUI doesn't offer this. There, use your
+terminal emulator's or tmux's own search.
+
 With navigation focused, `j` and `k` (or the arrow keys) move the rail selection
 without attaching. `Enter` attaches the selected session. The pane's accent border
 marks the pane you are driving. See the [keyboard reference](#keyboard-reference)
@@ -570,6 +599,7 @@ through to the agent unless a modal or menu handles them.
 | `→` · `←` | Show · fold the sessions under the selected rail row |
 | `Enter` | Attach the selected session in navigation mode |
 | `Ctrl+]` | Detach the terminal and return to navigation |
+| `Ctrl+Shift+F` · `Cmd+F` | Find text in the attached terminal; plain `Ctrl+F` goes to the program. In the find bar: `Enter` older match, `Shift+Enter` newer match, `Escape` close |
 | `Escape` | Close an open modal or menu; otherwise pass through to an attached agent |
 | `1`–`9` | Select a tab in navigation mode |
 | `t` · `T` | Open a terminal tab · a VS Code tab, when the session supports that kind |

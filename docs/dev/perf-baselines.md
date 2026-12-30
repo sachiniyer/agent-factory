@@ -113,6 +113,8 @@ under the `perf-baselines` artifact.
 | configview_gzip_bytes | 11723.000 | 11723.000–11723.000 | 0.000 | 12309.150 |
 | sessiondialogs_raw_bytes | 18496.000 | 18496.000–18496.000 | 0.000 | 19420.800 |
 | sessiondialogs_gzip_bytes | 6979.000 | 6979.000–6979.000 | 0.000 | 7327.950 |
+| terminalfind_raw_bytes | 19354.000 | 19354.000–19354.000 | 0.000 | 20321.700 |
+| terminalfind_gzip_bytes | 6687.000 | 6687.000–6687.000 | 0.000 | 7021.350 |
 | mermaid_raw_bytes | 3442877.000 | 3442877.000–3442877.000 | 0.000 | 3615020.850 |
 | mermaid_gzip_bytes | 948300.000 | 948300.000–948300.000 | 0.000 | 995715.000 |
 | first_terminal_ms | 2870.417 | 2675.500–3033.000 | 118.562 | 5740.833 |
@@ -269,6 +271,21 @@ is unchanged. Its baseline is **4,342 raw / 2,058 gzip**, the deterministic
 byte sum from `bundleBytes` in `scripts/perf/check.mjs` over the rebuilt
 `web/dist`, three identical samples, margin baseline x 0.05. No other
 baseline moves.
+
+### Terminal find lazy chunk provenance (#8954)
+
+Find in a terminal ships as `web/dist/lazy/terminal-find.js`
+(`web/src/terminal_find.ts` with `@xterm/addon-search` 0.15.0, MIT), which
+`terminal.ts` loads through `chunk_loader.ts` the first time a find bar opens.
+The shell keeps only the chord check, the ⋯ menu entry and the bar's styles:
+after #8952's "Tell the agent" chunk it goes from 294,948 to 296,463 gzip
+(+1,515), under its unchanged budget.
+The chunk is measured under its own `terminalfind_*` keys, like
+`imagepaste_*`. Its baseline is **19,354 raw / 6,687 gzip**, the
+deterministic byte sum from `bundleBytes` in `scripts/perf/check.mjs` over the
+rebuilt `web/dist`, three identical samples, margin baseline x 0.05. `lazy_*`
+moves by 55 raw / 13 gzip (the new chevron icon), well inside its margin; no
+other baseline moves.
 
 ### Mermaid lazy chunk provenance (#6642)
 

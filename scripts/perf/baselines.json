@@ -297,5 +297,25 @@
         ],
         "stddev": 0,
         "margin": 102.9
+    },
+    "terminalfind_raw_bytes": {
+        "baseline": 19354,
+        "samples": [
+            19354,
+            19354,
+            19354
+        ],
+        "stddev": 0,
+        "margin": 967.7
+    },
+    "terminalfind_gzip_bytes": {
+        "baseline": 6687,
+        "samples": [
+            6687,
+            6687,
+            6687
+        ],
+        "stddev": 0,
+        "margin": 334.35
     }
 }

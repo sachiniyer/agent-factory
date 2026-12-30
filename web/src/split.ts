@@ -153,6 +153,8 @@ interface Pane {
   tellTarget?: VoiceTarget | null;
 }
 
+export const FIND_NO_TERMINAL = "Find searches a terminal — select a terminal tab first.";
+
 function el(tag: string, cls: string): HTMLElement {
   const node = document.createElement(tag);
   node.className = cls;
@@ -671,7 +673,27 @@ export class SplitView {
    *  Code pane, which has no terminal to type into. */
   focusedVoiceTarget(): VoiceTarget | null {
     const pane = this.focusedId ? this.panes.get(this.focusedId) : undefined;
-    return pane?.term?.voiceTarget ?? pane?.tellTarget ?? null;
+    // Dictation never writes into a terminal while its find box has the keyboard (#8954).
+    if (pane?.term) return pane.term.findHasFocus?.() ? null : pane.term.voiceTarget;
+    return pane?.tellTarget ?? null;
+  }
+
+  /** A pane's find bar gained or lost the keyboard (#8954). Gaining it makes
+   *  that pane the focused one, as a click into its terminal would, but leaves
+   *  the keyboard in the box: the pane-focus mousedown never sees a click on the
+   *  bar. Then voice input re-reads its target, which is none while a find box
+   *  has the keyboard, so dictation never lands in another pane's terminal. */
+  onFindFocus(leafId: string, focused: boolean): void {
+    if (focused && this.panes.has(leafId)) this.focusPane(leafId);
+    voiceInput().shown(this.focusedVoiceTarget());
+  }
+
+  /** Opens the focused pane's find bar (#8954, the ⋯ menu's Find…); a pane
+   *  with no terminal says so. */
+  findInFocused(): void {
+    const term = this.focusedId ? this.panes.get(this.focusedId)?.term : null;
+    if (term?.findable) term.openFind();
+    else flashNotice(FIND_NO_TERMINAL);
   }
 
   /** The focused pane's terminal for the phone's Add photo button (#8927);
@@ -1244,6 +1266,9 @@ export class SplitView {
           {
             onStatus: (s, retryAt) => this.onPaneStatus(leaf.id, s, retryAt),
             onFocusChange: (f) => this.onPaneFocus(leaf.id, f),
+            // Find (#8954): the bar goes in the pane, beside xterm's host.
+            offersFind: true,
+            onFindFocus: (f) => this.onFindFocus(leaf.id, f),
             // Only the AGENT tab (#3025 review): an automated DeliverPrompt reaches
             // the session through its agent server, so a half-typed command in an
             // auxiliary shell has nothing to collide with — and pausing the

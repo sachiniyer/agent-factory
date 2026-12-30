@@ -79,11 +79,13 @@ await build({
 // the session dialogs (session_dialogs.ts: hand-off, proposal and "Move under…",
 // loaded by index.ts the first time one opens, #8899), and the
 // "Tell the agent" box (tell_agent.ts, loaded by split.ts on the first click of
-// a web tab's button, #8952). Separate entries without splitting, not entries of
+// a web tab's button, #8952), and find in a terminal (terminal_find.ts with
+// @xterm/addon-search, loaded by terminal.ts the first time a find bar opens,
+// #8954). Separate entries without splitting, not entries of
 // the Docs build above: they share nothing with CodeMirror, and an entry there
 // would perturb that build's split chunks.
 await build({
-  entryPoints: { "question-card": "src/question_card.ts", "task-form": "src/task_form.ts", "move-modal": "src/move_modal.ts", "tab-origin": "src/tab_origin.ts", "mail-list": "src/mail_list.ts", "config-view": "src/config.ts", "image-paste": "src/image_paste.ts", "session-dialogs": "src/session_dialogs.ts", "tell-agent": "src/tell_agent.ts" },
+  entryPoints: { "question-card": "src/question_card.ts", "task-form": "src/task_form.ts", "move-modal": "src/move_modal.ts", "tab-origin": "src/tab_origin.ts", "mail-list": "src/mail_list.ts", "config-view": "src/config.ts", "image-paste": "src/image_paste.ts", "session-dialogs": "src/session_dialogs.ts", "tell-agent": "src/tell_agent.ts", "terminal-find": "src/terminal_find.ts" },
   bundle: true,
   format: "esm",
   platform: "browser",

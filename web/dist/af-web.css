@@ -4828,6 +4828,73 @@ textarea[class] {
     display: none;
   }
 }
+.af-find {
+  position: absolute;
+  right: var(--af-space-2);
+  z-index: var(--af-z-popover);
+  display: flex;
+  flex-direction: column;
+  gap: var(--af-space-1);
+  max-width: calc(100% - 2 * var(--af-space-2));
+  margin-top: var(--af-space-1);
+  padding: var(--af-space-1);
+  border: calc(var(--af-space-1) / 4) solid var(--af-border);
+  border-radius: var(--af-radius-control);
+  background: var(--af-surface-raised);
+  color: var(--af-ink);
+}
+.af-find-row {
+  display: flex;
+  align-items: center;
+  gap: var(--af-space-1);
+  min-width: 0;
+}
+.af-find-input {
+  flex: 1 1 auto;
+  width: calc(var(--af-space-4) * 8);
+  min-width: 0;
+}
+.af-find-count {
+  flex: 0 0 auto;
+  color: var(--af-ink-muted);
+  font-size: var(--af-type-caption);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.af-find-btn {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: calc(var(--af-space-4) + var(--af-space-3) + var(--af-space-1));
+  padding: var(--af-space-1);
+}
+.af-find-note {
+  color: var(--af-ink-muted);
+  font-size: var(--af-type-caption);
+}
+.af-find-note[hidden] {
+  display: none;
+}
+@media (max-width: 768px), (pointer: coarse) and (max-height: 500px) and (max-width: 960px) {
+  .af-find {
+    position: fixed;
+    left: 0;
+    right: 0;
+    bottom: var(--af-vv-bottom);
+    flex-direction: column-reverse;
+    max-width: none;
+    margin-top: 0;
+    border-width: calc(var(--af-space-1) / 4) 0 0;
+    border-radius: 0;
+    padding-left: max(var(--af-space-1), env(safe-area-inset-left));
+    padding-right: max(var(--af-space-1), env(safe-area-inset-right));
+    padding-bottom: max(var(--af-space-1), calc(env(safe-area-inset-bottom) - var(--af-vv-bottom)));
+  }
+  .af-find-input {
+    width: auto;
+  }
+}
 
 /* src/tokens.css */
 [data-af-theme=light] {
