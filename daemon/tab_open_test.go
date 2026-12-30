@@ -254,15 +254,13 @@ func TestTabOpen_ThroughTheControlListener(t *testing.T) {
 				assert.False(t, f.allocated(fresh), "%s: the guard refuses before any port is given", name)
 			}
 
-			// A page load WebKit labels cross-site (a modified click on Open) gets
-			// the click-through, through the real gate and guard, and allocates
-			// nothing; on a token install it needs the token and shows no link.
+			// A page load WebKit labels cross-site (a modified click on Open) passes
+			// the real gate and guard. Carrying the token in its URL, it is sent to
+			// the web UI rather than answered at that URL, and allocates nothing.
 			resp := f.openOver(t, addr, fresh, withToken, pageLoadFrom("cross-site"))
-			require.Equal(t, http.StatusOK, resp.StatusCode)
-			page, err := io.ReadAll(resp.Body)
-			require.NoError(t, err)
-			assert.NotContains(t, string(page), token)
-			assert.Equal(t, !strings.Contains(withToken, "access_token"), strings.Contains(string(page), "<a "))
+			require.Equal(t, http.StatusSeeOther, resp.StatusCode)
+			assert.Equal(t, "/#/session/"+url.PathEscape(f.sid), resp.Header.Get("Location"))
+			assert.NotContains(t, resp.Header.Get("Location"), token)
 			assert.False(t, f.allocated(fresh), "the click-through allocates nothing")
 			if requireToken {
 				assert.Equal(t, http.StatusUnauthorized, f.openOver(t, addr, fresh, "", pageLoadFrom("cross-site")).StatusCode)
@@ -479,15 +477,58 @@ func TestTabOpen_ACrossSitePageLoadGetsAClickThrough(t *testing.T) {
 	assert.Equal(t, http.StatusOK, bogus.Code)
 	assert.Equal(t, strings.ReplaceAll(first, url.QueryEscape(fresh), "no-such-tab"), bogus.Body.String())
 
-	// A request that carried a token gets no link, and the token is not repeated.
+	// A request that carried a token in its URL is not answered with a page at
+	// that URL: it is sent to the web UI's session route, which holds no token.
 	rec := httptest.NewRecorder()
 	f.cs.tabOpenHandler(rec, f.openReq(fresh, "&access_token=secret-token-value", pageLoadFrom("cross-site")))
-	require.Equal(t, http.StatusOK, rec.Code)
-	assert.NotContains(t, rec.Body.String(), "secret-token-value")
-	assert.NotContains(t, rec.Body.String(), "<a ")
-	assert.Contains(t, rec.Body.String(), "af web UI")
+	require.Equal(t, http.StatusSeeOther, rec.Code)
+	assert.Equal(t, "/#/session/"+url.PathEscape(f.sid), rec.Header().Get("Location"))
+	assert.Empty(t, rec.Body.String())
 	assert.False(t, f.allocated(fresh))
+	assert.Zero(t, f.pendingBoots(fresh))
 
 	// The click on the page is same-origin, and reaches the tab.
 	f.requirePortBootstrap(t, f.open(fresh, fromWebUI), mustPort(t, f, fresh), "/a/")
+}
+
+// No page is ever served at a URL that carries the token: every answer that
+// would be one (the refusal, the full pool, a failure, malformed ids) is a
+// redirect to the web UI instead, so the token is only ever a redirect source
+// and never stays in the address bar or history (independent review of #8942).
+// The same requests without a token still get their pages.
+func TestTabOpen_NoPageIsServedAtATokenURL(t *testing.T) {
+	f := newWebTabPortFixture(t, "9100-9101")
+	third := f.newTab(t, "pc", f.upA.srv.URL) // both ports belong to tabs A and B
+	session := "/#/session/" + url.PathEscape(f.sid)
+	const tok = "&access_token=secret-token-value"
+	run := func(tab, query string, hdr map[string]string) *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		f.cs.tabOpenHandler(rec, f.openReq(tab, query, hdr))
+		return rec
+	}
+	noMeta := map[string]string{"Referer": "https://evil.example/"}
+	for name, tc := range map[string]struct {
+		tab        string
+		hdr        map[string]string
+		pageStatus int
+	}{
+		"not from the web UI": {third, noMeta, http.StatusForbidden},
+		"the pool is full":    {third, fromWebUI, http.StatusConflict},
+	} {
+		withTok := run(tc.tab, tok, tc.hdr)
+		assert.Equal(t, http.StatusSeeOther, withTok.Code, name)
+		assert.Equal(t, session, withTok.Header().Get("Location"), name)
+		assert.NotContains(t, withTok.Body.String(), "secret-token-value", name)
+		assert.Equal(t, tc.pageStatus, run(tc.tab, "", tc.hdr).Code, "%s: without a token the page is served", name)
+	}
+	// Malformed ids have no session to go to: the web UI's root.
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, tabOpenPath+"?session=&tab=x"+tok, nil)
+	f.cs.tabOpenHandler(rec, req)
+	assert.Equal(t, http.StatusSeeOther, rec.Code)
+	assert.Equal(t, "/", rec.Header().Get("Location"))
+	rec = httptest.NewRecorder()
+	f.cs.tabOpenHandler(rec, httptest.NewRequest(http.MethodGet, tabOpenPath+"?session=&tab=x", nil))
+	assert.Equal(t, http.StatusBadRequest, rec.Code)
+	assert.False(t, f.allocated(third))
 }

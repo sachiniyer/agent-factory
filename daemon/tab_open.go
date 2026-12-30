@@ -8,6 +8,8 @@ import (
 	"net/url"
 	"path"
 	"strings"
+
+	"github.com/sachiniyer/agent-factory/agentproto"
 )
 
 // GET /v1/tab-open?session=<sid>&tab=<tab id>: where a web tab's Open link points
@@ -46,26 +48,61 @@ import (
 const tabOpenPath = "/v1/tab-open"
 
 func (cs *controlServer) tabOpenHandler(w http.ResponseWriter, r *http.Request) {
-	m := cs.manager
-	if m == nil {
-		writeHTTPError(w, r, http.StatusServiceUnavailable, errors.New("daemon has no session manager"))
-		return
-	}
-	sid, tabID := r.URL.Query().Get("session"), r.URL.Query().Get("tab")
-	if sid == "" || tabID == "" || strings.Contains(sid, "/") || strings.Contains(tabID, "/") {
-		writeHTTPError(w, r, http.StatusBadRequest, errors.New(tabOpenPath+" requires non-empty session and tab query params"))
-		return
-	}
 	w.Header().Set("Cache-Control", "no-store")
 	// Every answer leaves this URL, which may carry the token, so none of them
 	// may name it to the next hop.
 	w.Header().Set("Referrer-Policy", "no-referrer")
+	// Nor may any answer stay at it. A page served at a URL that carries the
+	// token leaves the token in the address bar and in history (which Safari
+	// syncs), where a redirect source does not. So when the token rode in the
+	// URL, every answer that would be a page is a redirect to the web UI, at the
+	// session's route where there is one: a plain click on Open works there, and
+	// the pane says itself when the pool is full (independent review of #8942).
+	tokenInURL := agentproto.AccessTokenFromQuery(r.URL.Query()) != ""
+	sid, tabID := r.URL.Query().Get("session"), r.URL.Query().Get("tab")
+	badIDs := sid == "" || tabID == "" || strings.Contains(sid, "/") || strings.Contains(tabID, "/")
+	toWebUI := func() {
+		if badIDs {
+			seeOther(w, "/")
+			return
+		}
+		seeOther(w, webUISessionRoute(sid))
+	}
+	page := func(status int, title, body string) {
+		if tokenInURL {
+			toWebUI()
+			return
+		}
+		writeTabOpenNotice(w, status, title, body)
+	}
+	m := cs.manager
+	if m == nil {
+		if tokenInURL {
+			toWebUI()
+			return
+		}
+		writeHTTPError(w, r, http.StatusServiceUnavailable, errors.New("daemon has no session manager"))
+		return
+	}
+	if badIDs {
+		if tokenInURL {
+			toWebUI()
+			return
+		}
+		writeHTTPError(w, r, http.StatusBadRequest, errors.New(tabOpenPath+" requires non-empty session and tab query params"))
+		return
+	}
 	if site := strings.ToLower(r.Header.Get("Sec-Fetch-Site")); (site == "cross-site" || site == "same-site") && isTabOpenPageLoad(r) {
-		writeTabOpenClickThrough(w, sid, tabID, webTabAwareToken(r) != "")
+		if tokenInURL {
+			// The page could not link back without repeating the token.
+			toWebUI()
+			return
+		}
+		writeTabOpenClickThrough(w, sid, tabID)
 		return
 	}
 	if !tabOpenFromWebUI(r, editorPortAllowedHosts(cs)) {
-		writeTabOpenNotice(w, http.StatusForbidden, "Open this tab from af",
+		page(http.StatusForbidden, "Open this tab from af",
 			"This link opens a web tab only when the af web UI starts it. Open the tab from its session in the af web UI.")
 		return
 	}
@@ -113,11 +150,11 @@ func (cs *controlServer) tabOpenHandler(w http.ResponseWriter, r *http.Request) 
 		openOnMirror(w, r, m, sid, tabID)
 		return
 	case errors.Is(err, errTabPortsFull):
-		writeTabOpenNotice(w, http.StatusConflict, "No address for this tab",
+		page(http.StatusConflict, "No address for this tab",
 			"Every port in network.tab_origin_ports belongs to a live tab, so this tab has no address of its own. Widen the pool, or archive sessions you are done with, then open the tab again.")
 		return
 	case err != nil:
-		writeTabOpenNotice(w, http.StatusServiceUnavailable, "No address for this tab",
+		page(http.StatusServiceUnavailable, "No address for this tab",
 			"This tab could not get its own address: "+err.Error())
 		return
 	}
@@ -233,20 +270,23 @@ func mirrorOpenURL(m *Manager, sid, tabID string) string {
 // route again, and a click on af's own page is same-origin, which earns a
 // bootstrap. It is the same page whoever asks and whatever the ids name, so it
 // allocates, mints and reveals nothing, and it cannot be framed under a decoy.
-// A request that carried a token gets no link, because the link would have to
-// repeat the token in the page; it is told to open the tab from the web UI.
-func writeTabOpenClickThrough(w http.ResponseWriter, sid, tabID string, withToken bool) {
+// A request that carried a token never gets here: the link would have to repeat
+// the token, and the page would sit at the token's URL, so it is redirected to
+// the web UI instead (tabOpenHandler).
+func writeTabOpenClickThrough(w http.ResponseWriter, sid, tabID string) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Content-Security-Policy", "default-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
 	w.WriteHeader(http.StatusOK)
-	body := `<p>This web tab opens from the af web UI. Open it from its session there.</p>`
-	if !withToken {
-		link := tabOpenPath + "?session=" + url.QueryEscape(sid) + "&tab=" + url.QueryEscape(tabID)
-		body = `<p>This address opens an af web tab.</p><p><a href="` + html.EscapeString(link) + `">Open the web tab</a></p>`
-	}
-	_, _ = io.WriteString(w, `<!doctype html><meta charset="utf-8"><title>Open this web tab?</title>`+body)
+	link := tabOpenPath + "?session=" + url.QueryEscape(sid) + "&tab=" + url.QueryEscape(tabID)
+	_, _ = io.WriteString(w, `<!doctype html><meta charset="utf-8"><title>Open this web tab?</title>`+
+		`<p>This address opens an af web tab.</p><p><a href="`+html.EscapeString(link)+`">Open the web tab</a></p>`)
+}
+
+// webUISessionRoute is the web UI's own route for session sid (web/src/route.ts).
+func webUISessionRoute(sid string) string {
+	return "/#/session/" + url.PathEscape(sid)
 }
 
 // writeTabOpenNotice is a plain page for an Open that cannot reach the tab.

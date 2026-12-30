@@ -951,8 +951,9 @@ so a request that neither carries the operator token nor has the browser's word 
 given a key: on an install that needs no token it goes to the tab's plain address, where the
 keyless entry above asks for one click, and otherwise to the shared address. Safari and every
 iPhone browser call a modified click or "Open in new tab" on the link cross-site; that opens a
-short af page with one link to the tab (or, when the web UI uses a token, a note to open the tab
-from the web UI), and the click there opens it.
+short af page with one link to the tab, and the click there opens it. When the web UI uses a token
+it opens the tab's session in the web UI instead, so the token never stays in the address bar or
+history; no page of this route is ever shown at an address that carries the token.
 
 Setting, changing or widening the pool needs no daemon restart, even the first time on a
 running daemon: reload a tab, or open a new one, and it is given its port. The save names any

@@ -16539,9 +16539,11 @@ var SplitView = class {
     const openTab2 = (e) => {
       const a = e.currentTarget;
       if (e.button || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || !a.getAttribute("href")?.startsWith("/v1/tab-open")) return;
-      e.preventDefault();
       const w = window.open(a.href, "_blank");
-      if (w) w.opener = null;
+      if (w) {
+        w.opener = null;
+        e.preventDefault();
+      }
     };
     open.addEventListener("click", openTab2);
     fbLink.addEventListener("click", openTab2);

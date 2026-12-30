@@ -261,6 +261,26 @@ test("#8941: Open leads to the tab's own port when the pane's reachability probe
   }
 });
 
+/** Follows a page the Open link opened by itself (no script): WebKit labels
+ *  that navigation cross-site, so it must land on af's click-through page and
+ *  reach the tab with one click there; Chromium calls it same-origin and may go
+ *  straight in. Either way it must end on the tab's own port with working
+ *  fetch() and localStorage. */
+async function followLinkNavigation(popup: Page, info: TestInfo): Promise<void> {
+  const through = popup.locator("a", { hasText: "Open the web tab" });
+  if (info.project.name === "webkit") {
+    await expect(through).toBeVisible();
+    await expect.poll(() => new URL(popup.url()).pathname).toBe("/v1/tab-open");
+    await through.click();
+  } else {
+    await popup.waitForLoadState("load");
+    if (new URL(popup.url()).pathname === "/v1/tab-open") await through.click();
+  }
+  await expect.poll(() => popup.url()).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/a\/$/);
+  await expect(popup.locator("#fetch")).toHaveText("data:a");
+  await expect(popup.locator("#store")).toHaveText(/^visits=\d+$/);
+}
+
 test("#8941: a modified click on Open reaches the tab, in WebKit through one click on af's own page", async ({ page, context }, info) => {
   const a = tabName(info, "oc");
   createTab(a, "a");
@@ -272,20 +292,31 @@ test("#8941: a modified click on Open reaches the tab, in WebKit through one cli
     // aside), which WebKit labels cross-site: the route answers its static page.
     const [popup] = await Promise.all([context.waitForEvent("page"), page.locator(".af-webpane-open").click({ modifiers: ["ControlOrMeta"] })]);
     try {
-      const through = popup.locator("a", { hasText: "Open the web tab" });
-      if (info.project.name === "webkit") {
-        await expect(through).toBeVisible();
-        await expect.poll(() => new URL(popup.url()).pathname).toBe("/v1/tab-open");
-        await through.click();
-      } else {
-        // Chromium calls the same click same-origin and goes straight in; the
-        // page would only be one more click there, so either is accepted.
-        await popup.waitForLoadState("load");
-        if (new URL(popup.url()).pathname === "/v1/tab-open") await through.click();
-      }
-      await expect.poll(() => popup.url()).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/a\/$/);
-      await expect(popup.locator("#fetch")).toHaveText("data:a");
-      await expect(popup.locator("#store")).toHaveText(/^visits=\d+$/);
+      await followLinkNavigation(popup, info);
+    } finally {
+      await popup.close();
+    }
+  } finally {
+    setPool("");
+    deleteTab(a);
+  }
+});
+
+test("#8941: when the web UI cannot open a window, a plain click on Open still follows the link", async ({ page, context }, info) => {
+  const a = tabName(info, "on");
+  createTab(a, "a");
+  setPool(pool as string);
+  try {
+    await openSession(page);
+    await openTab(page, a);
+    // A popup blocker or an embedded browser: window.open gives no window, so
+    // the click must not be swallowed.
+    await page.evaluate(() => {
+      window.open = () => null;
+    });
+    const [popup] = await Promise.all([context.waitForEvent("page"), page.locator(".af-webpane-open").click()]);
+    try {
+      await followLinkNavigation(popup, info);
     } finally {
       await popup.close();
     }

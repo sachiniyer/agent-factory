@@ -1588,9 +1588,13 @@ export class SplitView {
     const openTab = (e: MouseEvent): void => {
       const a = e.currentTarget as HTMLAnchorElement;
       if (e.button || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || !a.getAttribute("href")?.startsWith("/v1/tab-open")) return;
-      e.preventDefault();
+      // Only once a window opened: if the open is refused (a popup blocker, an
+      // embedded browser), the link itself still goes.
       const w = window.open(a.href, "_blank");
-      if (w) w.opener = null;
+      if (w) {
+        w.opener = null;
+        e.preventDefault();
+      }
     };
     open.addEventListener("click", openTab);
     fbLink.addEventListener("click", openTab);
