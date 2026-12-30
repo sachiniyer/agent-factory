@@ -19288,11 +19288,19 @@ function railTree(state) {
 }
 var loginDrafts = /* @__PURE__ */ new WeakMap();
 function renderLogin(root2, state, actions2) {
-  const draft = state.loginError || state.connecting || state.loginCondition ? root2.querySelector("#af-token")?.value ?? loginDrafts.get(root2) ?? "" : "";
+  const live = root2.querySelector("#af-token");
+  const draft = live ? live.value : state.loginError || state.connecting || state.loginCondition ? loginDrafts.get(root2) ?? "" : "";
+  const focused = live !== null && document.activeElement === live;
+  const caret = focused ? { start: live.selectionStart, end: live.selectionEnd, dir: live.selectionDirection } : null;
   loginDrafts.set(root2, draft);
   root2.replaceChildren(loginView(state, actions2));
   const input = root2.querySelector("#af-token");
-  if (input) input.value = draft;
+  if (!input) return;
+  input.value = draft;
+  if (caret && !input.disabled) {
+    input.focus();
+    if (caret.start !== null && caret.end !== null) input.setSelectionRange(caret.start, caret.end, caret.dir ?? void 0);
+  }
 }
 function clearLoginDraft(root2) {
   loginDrafts.set(root2, "");

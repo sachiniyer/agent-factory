@@ -62,9 +62,23 @@ async function answerOne(request: APIRequestContext, id: string): Promise<void> 
 
 interface Box { name: string; left: number; right: number; top: number; bottom: number; width: number; height: number }
 
-/** Every control the phone's top row draws, by name, with its box. */
-async function topRow(page: Page): Promise<{ boxes: Box[]; overflows: boolean; vw: number }> {
-  return page.locator(".af-appbar").evaluate((bar) => {
+interface ConnText { left: number; text: number; overflow: string }
+
+/** Every control the phone's top row draws, by name, with its box. With `conn`,
+ *  the Reconnecting chip is first shown with that text, in the same evaluate:
+ *  the live connection state redraws the chip, and anything that ran between
+ *  setting it and measuring could hide it again. */
+async function topRow(page: Page, conn?: string): Promise<{ boxes: Box[]; overflows: boolean; vw: number; conn?: ConnText }> {
+  return page.locator(".af-appbar").evaluate((bar, connText) => {
+    let conn: ConnText | undefined;
+    if (connText !== undefined) {
+      const chip = bar.querySelector<HTMLElement>(".af-term-conn")!;
+      chip.hidden = false;
+      chip.textContent = connText;
+      const range = document.createRange();
+      range.selectNodeContents(chip);
+      conn = { left: chip.getBoundingClientRect().left, text: range.getBoundingClientRect().left, overflow: getComputedStyle(chip).textOverflow };
+    }
     const named: [string, string][] = [
       ["menu", ".af-nav-toggle"], ["title", ".af-term-title"], ["reconnecting", ".af-term-conn"],
       ["attention", ".af-term-attention"], ["microphone", ".af-term-voice"], ["photo", ".af-term-photo"],
@@ -77,8 +91,8 @@ async function topRow(page: Page): Promise<{ boxes: Box[]; overflows: boolean; v
       if (r.width === 0 && name !== "title") return [];
       return [{ name, left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width, height: r.height }];
     });
-    return { boxes, overflows: bar.scrollWidth > bar.clientWidth + 1, vw: innerWidth };
-  });
+    return { boxes, overflows: bar.scrollWidth > bar.clientWidth + 1, vw: innerWidth, conn };
+  }, conn);
 }
 
 function assertFits(row: { boxes: Box[]; overflows: boolean; vw: number }, expected: string[]): void {
@@ -143,19 +157,12 @@ for (const width of [320, 375, 390]) {
       await page.screenshot({ path: testInfo.outputPath(`photo-button-${width}.png`) });
 
       // The Reconnecting chip in its slot. Shown by hand: the geometry is what
-      // is under test, and #6430's spec drives a real drop.
-      await page.locator(".af-appbar .af-term-conn").evaluate((el) => {
-        el.hidden = false;
-        el.textContent = "Reconnecting… retry in 3s";
-      });
-      const down = await topRow(page);
+      // is under test, and #6430's spec drives a real drop. Set and measured in
+      // one evaluate, so the live state cannot redraw it in between.
+      const down = await topRow(page, "Reconnecting… retry in 3s");
       assertFits(down, ["menu", "reconnecting", "attention", "photo", "answered", "new tab", "app menu"]);
       // Cut only at its end, never at its start ("cting… r", #8930).
-      const conn = await page.locator(".af-appbar .af-term-conn").evaluate((el) => {
-        const range = document.createRange();
-        range.selectNodeContents(el);
-        return { left: el.getBoundingClientRect().left, text: range.getBoundingClientRect().left, overflow: getComputedStyle(el).textOverflow };
-      });
+      const conn = down.conn!;
       if (width < 360) expect(conn.text, "Reconnecting… starts at its first word").toBeGreaterThanOrEqual(conn.left - 0.5);
       expect(conn.overflow).toBe("ellipsis");
       await page.screenshot({ path: testInfo.outputPath(`photo-button-${width}-reconnecting.png`) });
