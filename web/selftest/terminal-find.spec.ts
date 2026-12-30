@@ -44,7 +44,7 @@ async function setup(browser: Browser, request: APIRequestContext, viewport: { w
     expect((await killed.json()).error).toBeFalsy();
     await ctx.close();
   });
-  return { page, sent, done };
+  return { page, sent, done, id };
 }
 
 const textarea = (page: Page) => page.locator(".af-pane-host .xterm-helper-textarea").first();
@@ -79,7 +79,7 @@ async function shot(page: Page, info: TestInfo, name: string): Promise<void> {
 }
 
 test("#8954 find by key: newest first, stepping, the oldest match, no match, Escape, and nothing sent", async ({ browser, request }, info) => {
-  const { page, sent, done } = await setup(browser, request, { width: 1280, height: 800 });
+  const { page, sent, done, id: sessionId } = await setup(browser, request, { width: 1280, height: 800 });
   try {
     await typeLines(page, [`${WORD} one`, "plain line", `${WORD} two`, "another line", `${WORD} three`]);
     await page.waitForTimeout(300);
@@ -109,6 +109,15 @@ test("#8954 find by key: newest first, stepping, the oldest match, no match, Esc
     await expect(count(page)).toHaveText("2 of 3");
     await page.getByRole("button", { name: "Newer match" }).click();
     await expect(count(page)).toHaveText("1 of 3");
+
+    // New output while the bar is open (sent by the daemon, not the page):
+    // the count grows, the bar stays on the match it was on, and says nothing.
+    await box(page).press("Enter");
+    await expect(count(page)).toHaveText("2 of 3");
+    const prompt = await (await request.post("/v1/SendPrompt", { data: { id: sessionId, title: "", repo_id: "", prompt: `${WORD} four` } })).json();
+    expect(prompt.error, "the prompt reaches the agent").toBeFalsy();
+    await expect(count(page)).toHaveText("3 of 4");
+    await expect(note(page)).toBeHidden();
 
     await box(page).fill("nothing-like-this");
     await expect(count(page)).toHaveText("No matches");
