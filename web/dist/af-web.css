@@ -1855,6 +1855,7 @@ body[data-project-color] [data-af-theme=dark] {
   transform: translateY(0);
 }
 .af-webpane {
+  position: relative;
   display: flex;
   flex-direction: column;
   height: 100%;
@@ -1871,6 +1872,7 @@ body[data-project-color] [data-af-theme=dark] {
   font-size: var(--af-type-body);
 }
 .af-webpane-reload,
+.af-webpane-tell,
 .af-webpane-open {
   flex: 0 0 auto;
   display: inline-flex;
@@ -1882,8 +1884,51 @@ body[data-project-color] [data-af-theme=dark] {
   text-decoration: none;
 }
 .af-webpane-open[hidden],
+.af-webpane-tell[hidden],
 .af-webpane-reload[hidden] {
   display: none;
+}
+.af-tell {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  z-index: var(--af-z-popover);
+  display: flex;
+  flex-direction: column;
+  gap: var(--af-space-2);
+  padding: var(--af-space-2);
+  background: var(--af-surface-raised);
+  border-top: calc(var(--af-space-1) * 0.25) solid var(--af-border);
+}
+.af-tell-text {
+  resize: none;
+  max-height: 40vh;
+  font: inherit;
+}
+.af-tell-status {
+  margin: 0;
+  color: var(--af-ink-muted);
+  font-size: var(--af-type-caption);
+}
+.af-tell-status:empty {
+  display: none;
+}
+.af-tell-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--af-space-2);
+}
+@media (max-width: 768px), (pointer: coarse) and (max-height: 500px) and (max-width: 960px) {
+  .af-tell {
+    position: fixed;
+    bottom: var(--af-vv-bottom);
+    padding-bottom: max(var(--af-space-2), env(safe-area-inset-bottom));
+  }
+  .af-webpane-tell-label {
+    display: none;
+  }
 }
 .af-webpane-url {
   flex: 1 1 auto;
