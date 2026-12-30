@@ -441,7 +441,7 @@ consult the relevant notes below when preparing the announcement.
 - Two things to expect: **existing editor state does not migrate** (it is the shared store
   being fixed, so layout and history start empty once), and this is **same-machine only** —
   a remote viewer keeps the shared-origin editor. See
-  [Web UI → per-tab preview origins](../web.md#per-tab-preview-origins).
+  [Web UI → per-tab preview origins](../web.md#the-preview-listener).
 
 ## Breaking: a remote hook's `launch_cmd` owns stdout
 
@@ -504,7 +504,7 @@ consult the relevant notes below when preparing the announcement.
   viewing remotely (Tailscale, SSH), the `ssh -L 8443:…` case where the browser's own
   address looks local but the daemon is not, and Safari, which does not resolve
   `*.localhost` at all. Nothing opens unless you set the key. See
-  [Web UI → per-tab preview origins](../web.md#per-tab-preview-origins).
+  [Web UI → per-tab preview origins](../web.md#the-preview-listener).
 
 ## Copying out of the web terminal
 
