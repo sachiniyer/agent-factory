@@ -47,15 +47,16 @@ const maxMailWaitMs = 30 * 60 * 1000
 // these leads — they are the wire contract, same role as
 // ScopedInstanceMissText. Changing one is a client-visible change.
 const (
-	MailUnknownRecipientLead = "unknown mail recipient"
-	MailEmptyGroupLead       = "mail group expanded to no sessions"
-	MailForeignMailboxLead   = "cannot read mail addressed to another address"
-	MailCrossProjectLead     = "a session cannot send or read mail outside its project"
-	MailBadRequestLead       = "invalid mail request"
-	MailDispatchedLead       = "@dispatched is not wired yet"
-	MailReservedTitleLead    = "session title collides with a reserved mail address"
-	MailUnknownProjectLead   = "unknown mail project"
-	MailNoReportToLead       = "no report_to on a sessionless caller"
+	MailUnknownRecipientLead  = "unknown mail recipient"
+	MailStartingRecipientLead = "mail recipient is still starting"
+	MailEmptyGroupLead        = "mail group expanded to no sessions"
+	MailForeignMailboxLead    = "cannot read mail addressed to another address"
+	MailCrossProjectLead      = "a session cannot send or read mail outside its project"
+	MailBadRequestLead        = "invalid mail request"
+	MailDispatchedLead        = "@dispatched is not wired yet"
+	MailReservedTitleLead     = "session title collides with a reserved mail address"
+	MailUnknownProjectLead    = "unknown mail project"
+	MailNoReportToLead        = "no report_to on a sessionless caller"
 )
 
 // mailError is a refusal that carries its own HTTP status: rpcHandlerCtx
@@ -394,12 +395,14 @@ func mailRepoScope(repoID, repoPath string) (string, error) {
 // a comma: `to` is one address, so a list reads as one title nothing answers to.
 const mailOneRecipientHint = "af mail takes one recipient per send. "
 
-// mailUnknownRecipientError is the unknown-recipient refusal, typed so a
-// sandbox caller can be told the name it sent (sandboxUnknownRecipientMessage)
-// while the roster in the local text stays withheld.
+// mailUnknownRecipientError is a recipient refusal, typed so a sandbox caller
+// can be told the name it sent (sandboxUnknownRecipientMessage) while the
+// roster in the local text stays withheld. starting marks the still-starting
+// refusal (#8976), whose sandbox text is sandboxStartingRecipientMessage.
 type mailUnknownRecipientError struct {
 	*mailError
-	addr string
+	addr     string
+	starting bool
 }
 
 func (e *mailUnknownRecipientError) Unwrap() error { return e.mailError }
@@ -415,7 +418,20 @@ func mailUnknownRecipient(addr string, names []sessionName) error {
 	}
 	return &mailUnknownRecipientError{&mailError{http.StatusNotFound, fmt.Sprintf(
 		"%s %q — no session in this project answers to it. %sSessions in this project: %s. Run `af sessions list` to see the fleet.",
-		MailUnknownRecipientLead, addr, hint, known)}, addr}
+		MailUnknownRecipientLead, addr, hint, known)}, addr, false}
+}
+
+// mailStartingRecipient refuses mail to a title whose create is still running
+// (#8976). It is refused rather than queued: mailboxes are keyed by title, so
+// mail queued for a create that then fails would wait for whichever session
+// next takes the title. The text holds only the name and constant words.
+func mailStartingRecipient(addr string) error {
+	return &mailUnknownRecipientError{&mailError{http.StatusConflict, startingRecipientText(addr)}, addr, true}
+}
+
+func startingRecipientText(addr string) string {
+	return fmt.Sprintf("%s: %q — its create is still running and mail is not queued until the session exists. Send again in a minute.",
+		MailStartingRecipientLead, addr)
 }
 
 // maxEchoedRecipientBytes bounds the name a sandbox refusal echoes back.
@@ -426,6 +442,19 @@ const maxEchoedRecipientBytes = 256
 // bounded) and constant text. Nothing in it depends on the host or on the
 // project's sessions, so it needs no scrub.
 func sandboxUnknownRecipientMessage(addr string) string {
+	return fmt.Sprintf("%s %q — no session in this project answers to it; af mail takes one recipient per send, so check the session title",
+		MailUnknownRecipientLead, boundedRecipientEcho(addr))
+}
+
+// sandboxStartingRecipientMessage is the still-starting refusal a sandbox
+// caller is told: the local text, with the echoed name bounded.
+func sandboxStartingRecipientMessage(addr string) string {
+	return startingRecipientText(boundedRecipientEcho(addr))
+}
+
+// boundedRecipientEcho cuts a caller-sent name to maxEchoedRecipientBytes on a rune
+// boundary.
+func boundedRecipientEcho(addr string) string {
 	if len(addr) > maxEchoedRecipientBytes {
 		cut := maxEchoedRecipientBytes
 		for cut > 0 && !utf8.RuneStart(addr[cut]) {
@@ -433,8 +462,7 @@ func sandboxUnknownRecipientMessage(addr string) string {
 		}
 		addr = addr[:cut] + "…"
 	}
-	return fmt.Sprintf("%s %q — no session in this project answers to it; af mail takes one recipient per send, so check the session title",
-		MailUnknownRecipientLead, addr)
+	return addr
 }
 
 // noteSandboxUnknownRecipient lets the sandbox scrub echo the rejected name
@@ -442,14 +470,19 @@ func sandboxUnknownRecipientMessage(addr string) string {
 func noteSandboxUnknownRecipient(ctx context.Context, err error) {
 	var unknown *mailUnknownRecipientError
 	if errors.As(err, &unknown) {
-		noteSandboxEcho(ctx, err, sandboxUnknownRecipientMessage(unknown.addr))
+		reply := sandboxUnknownRecipientMessage(unknown.addr)
+		if unknown.starting {
+			reply = sandboxStartingRecipientMessage(unknown.addr)
+		}
+		noteSandboxEcho(ctx, err, reply)
 	}
 }
 
 // expandMailAddress resolves the `to` address to concrete recipients. Groups
 // expand over this project's live sessions at send time; a title must name an
 // actual session in the project (archived/lost counts — mail waits for a
-// restore); human is always deliverable.
+// restore), and a title whose create is still running is refused as starting;
+// human is always deliverable.
 func (s *controlServer) expandMailAddress(addr, repoID string) ([]string, error) {
 	if err := mail.ValidateAddress(addr); err != nil {
 		return nil, &mailError{http.StatusBadRequest, fmt.Sprintf("to: %v", err)}
@@ -479,6 +512,14 @@ func (s *controlServer) expandMailAddress(addr, repoID string) ([]string, error)
 		case err == nil:
 			return []string{addr}, nil
 		case errors.Is(err, errSessionNotFound):
+			// A create still provisioning holds the title only in
+			// pendingCreates (#8976): say so instead of "unknown".
+			s.manager.mu.Lock()
+			_, starting := s.manager.pendingCreates[daemonInstanceKey(repoID, addr)]
+			s.manager.mu.Unlock()
+			if starting {
+				return nil, mailStartingRecipient(addr)
+			}
 			return nil, mailUnknownRecipient(addr, s.manager.projectSessionNames(repoID, false))
 		default:
 			return nil, err
