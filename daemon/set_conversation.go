@@ -127,8 +127,8 @@ func (m *Manager) setConversation(req SetConversationRequest, guard func(*sessio
 	if !instance.SetAgentConversation(observed.stamp(instance, conv)) {
 		return nil
 	}
-	data := instance.ToInstanceData()
-	if err := persistInstanceData(repoID, data); err != nil {
+	data, err := m.persistRow(repoID, instance.ToInstanceData)
+	if err != nil {
 		instance.SetAgentConversation(prev)
 		return fmt.Errorf("save conversation for session %q: %w", title, err)
 	}

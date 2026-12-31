@@ -73,6 +73,9 @@ func TestReserveCreate_ReusesArchivedName_DoubleFailureNoSelfDeadlock(t *testing
 		return errForcedPersist
 	}
 	t.Cleanup(func() { reuseArchivedRenamePersist = prev })
+	// The recovery write runs under m.mu and must still take the row-write
+	// lock, the leaf below it, and return (#8914).
+	held := rowLockHeldAtWrite(t, manager, repoID, "foo (archived)")
 
 	type outcome struct {
 		err     error
@@ -105,6 +108,8 @@ func TestReserveCreate_ReusesArchivedName_DoubleFailureNoSelfDeadlock(t *testing
 	require.True(t, seamFired, "the durable-rename seam never fired; the repro did not reach the rename path")
 	require.True(t, blockerPlanted, "could not re-occupy the pre-rename archive path; the rollback would not have failed")
 	require.True(t, exists(newDest), "the archived worktree must still be at the post-rename path — the rollback was forced to fail")
+	require.NotEmpty(t, *held, "the recovery branch must record the archived row's new identity")
+	require.NotContains(t, *held, false, "the recovery write must hold the row-write lock")
 
 	// The create aborts, surfacing BOTH failures so the operator can recover the
 	// archive by hand.

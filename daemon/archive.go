@@ -686,7 +686,7 @@ func (m *Manager) archiveExclusiveTabLock(key string, instance *session.Instance
 //
 // LOCK CONTRACT (#2106): it goes through startLockForRepo, which takes m.mu, so
 // it must NEVER be called with m.mu held — see startLockForRepo. Under m.mu, call
-// persistInstanceData directly instead.
+// persistRow directly instead.
 func (m *Manager) persistInstanceErr(repoID string, instance *session.Instance) error {
 	repoStartLock := m.startLockForRepo(repoID)
 	repoStartLock.Lock()
@@ -697,10 +697,26 @@ func (m *Manager) persistInstanceErr(repoID string, instance *session.Instance) 
 	// inside the row-write lock too, as persistUnderAdmission does (#8911): a
 	// kill re-points children's parent links under it, and a snapshot taken
 	// outside it can land the old link after the re-point.
+	_, err := m.persistRow(repoID, instance.ToInstanceData)
+	return err
+}
+
+// persistRow takes the repository's row-write lock, snapshots the row and
+// writes it, so the snapshot and the write are one step against every other
+// holder of that lock. A kill re-points its children's parent links under it
+// (#8911), so a snapshot taken outside it can land the old link after the
+// re-point (#8914). It returns what it wrote, for the caller's publish.
+//
+// The row-write lock is the innermost leaf of the lock order
+// (rowWriteLockForRepo): the caller may hold its op lock, the start lock,
+// admission or m.mu, but never the row-write lock itself or an Instance's own
+// mutex, which snapshot takes.
+func (m *Manager) persistRow(repoID string, snapshot func() session.InstanceData) (session.InstanceData, error) {
 	rowLock := m.rowWriteLockForRepo(repoID)
 	rowLock.Lock()
 	defer rowLock.Unlock()
-	return persistInstanceData(repoID, instance.ToInstanceData())
+	data := snapshot()
+	return data, persistInstanceData(repoID, data)
 }
 
 // persistUnderAdmission is persistInstanceErr for code that already holds the
@@ -720,10 +736,8 @@ func (m *Manager) persistInstanceErr(repoID string, instance *session.Instance) 
 func (m *Manager) persistUnderAdmission(repoID string, instance *session.Instance) error {
 	// Snapshot and write inside the row-write lock, so a poll that already passed
 	// its fence check cannot land an older snapshot after this one (#6210).
-	rowLock := m.rowWriteLockForRepo(repoID)
-	rowLock.Lock()
-	defer rowLock.Unlock()
-	return persistInstanceData(repoID, instance.ToInstanceData())
+	_, err := m.persistRow(repoID, instance.ToInstanceData)
+	return err
 }
 
 // persistHandoffCheckpointErr is persistInstanceErr for the one writer whose
@@ -743,7 +757,12 @@ func (m *Manager) persistHandoffCheckpointErr(repoID string, instance *session.I
 	repoStartLock := m.startLockForRepo(repoID)
 	repoStartLock.Lock()
 	defer repoStartLock.Unlock()
-	err := persistInstanceData(repoID, checkpoint)
+	// The parent link is read again under the row-write lock: a kill that
+	// re-pointed it after the caller built checkpoint must not be undone (#8914).
+	_, err := m.persistRow(repoID, func() session.InstanceData {
+		checkpoint.ParentID = instance.TreeNode().ParentID
+		return checkpoint
+	})
 	m.publishEvent(agentproto.EventSessionUpdated, instance.ToInstanceData())
 	return err
 }
@@ -806,11 +825,7 @@ func (m *Manager) persistAndPublishInstanceErr(repoID string, instance *session.
 	// events plane can never disagree about which one this was.
 	// The row-write lock spans the snapshot and the write, as in
 	// persistInstanceErr (#8911); the publish stays outside it.
-	rowLock := m.rowWriteLockForRepo(repoID)
-	rowLock.Lock()
-	data := instance.ToInstanceData()
-	err := persistInstanceData(repoID, data)
-	rowLock.Unlock()
+	data, err := m.persistRow(repoID, instance.ToInstanceData)
 	m.publishEvent(agentproto.EventSessionUpdated, data)
 	repoStartLock.Unlock()
 	return err

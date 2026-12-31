@@ -758,8 +758,7 @@ func (m *Manager) persistOwedTaskLifecycleDischarge(repoID string, instance *ses
 	if !registered {
 		return nil
 	}
-	data := instance.ToInstanceData()
-	err := persistInstanceData(repoID, data)
+	data, err := m.persistRow(repoID, instance.ToInstanceData)
 	m.publishEvent(agentproto.EventSessionUpdated, data)
 	if err != nil {
 		return fmt.Errorf("the on_complete discharge for session %q could not be written to disk (the caller's delivery is refused; re-attempt it once the write can land): %w",
@@ -803,8 +802,7 @@ func (m *Manager) persistOwedTaskLifecycleDischargeRetryable(repoID string, inst
 	if !registered {
 		return nil
 	}
-	data := instance.ToInstanceData()
-	err := persistInstanceData(repoID, data)
+	data, err := m.persistRow(repoID, instance.ToInstanceData)
 	m.publishEvent(agentproto.EventSessionUpdated, data)
 	m.recordDischargeRetry(repoID, key, instance, marker, err)
 	if err != nil {
@@ -905,8 +903,7 @@ func (m *Manager) persistOwedTaskLifecycle(repoID string, instance *session.Inst
 	if !registered {
 		return nil
 	}
-	data := instance.ToInstanceData()
-	err := persistInstanceData(repoID, data)
+	data, err := m.persistRow(repoID, instance.ToInstanceData)
 	m.publishEvent(agentproto.EventSessionUpdated, data)
 	m.recordSettlementWrite(repoID, key, instance, err)
 	// A marker filed here supersedes any stand-down's durable-clear obligation for

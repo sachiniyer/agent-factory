@@ -145,12 +145,12 @@ func (m *Manager) renameArchivedForReuseLocked(repoID, repoPath, title, program 
 			// Persist under the UNCHANGED title, which is what the on-disk row still
 			// keys on: the rename did not happen, only the location moved.
 			//
-			// persistInstanceData DIRECTLY, never m.persistInstance (#2106): we are
+			// m.persistRow, never m.persistInstance (#2106): we are
 			// on reserveCreate's stack, which holds m.mu across this whole call, and
 			// the wrapper re-enters m.mu via startLockForRepo. See the longer note
 			// on the same call below for why this is safe and why the repo start
 			// lock must not be taken here either.
-			if perr := persistInstanceData(repoID, archived.ToInstanceData()); perr != nil {
+			if _, perr := m.persistRow(repoID, archived.ToInstanceData); perr != nil {
 				return nil, fmt.Errorf("cannot free the archived name %q for reuse, and its worktree recovery candidates could not be recorded (%v); recovery location: %s — inspect those path(s) before restarting the daemon: %w", oldTitle, perr, worktreeRecoveryLocation(archived), err)
 			}
 			return nil, fmt.Errorf("cannot free the archived name %q for reuse; both possible worktree locations are recorded (%s), and retrying will resolve them: %w", oldTitle, worktreeRecoveryLocation(archived), err)
@@ -177,7 +177,7 @@ func (m *Manager) renameArchivedForReuseLocked(repoID, repoPath, title, program 
 			// (the bytes live at newDest) and surface both failures so the operator can
 			// recover it. The new session create aborts.
 			//
-			// persistInstanceData DIRECTLY, never m.persistInstance (#2106): we are on
+			// m.persistRow, never m.persistInstance (#2106): we are on
 			// reserveCreate's stack, which holds m.mu across this whole call, and
 			// m.persistInstance -> persistInstanceErr -> startLockForRepo takes m.mu
 			// again. sync.Mutex is not reentrant, so that self-deadlocked the goroutine
@@ -191,14 +191,16 @@ func (m *Manager) renameArchivedForReuseLocked(repoID, repoPath, title, program 
 			// Nothing is lost by skipping it: the per-repo start lock serializes
 			// spawn-then-persist sequences, while what actually serializes writers to
 			// instances.json is the file lock inside config.UpdateRepoInstances, which
-			// persistInstanceData takes on its own.
+			// persistInstanceData takes on its own. persistRow adds only the row-write
+			// lock, the leaf below m.mu, so a kill's parent re-point cannot land
+			// between its snapshot and its write (#8914).
 			//
-			// This is the one site that calls persistInstanceData bare while holding
+			// This is the one site that writes a row while holding
 			// m.mu; the other callers reach it with m.mu NOT held (CreateTab under
 			// the repo start lock, CloseTab under only its per-session
 			// op lock), so do not read them as precedent for the call shape here. What
 			// makes it safe is a property of the primitive rather than of any wrapper:
-			// persistInstanceData never re-enters m.mu, which is exactly where the old
+			// persistRow never re-enters m.mu, which is exactly where the old
 			// persistInstance -> persistInstanceErr -> startLockForRepo path went wrong.
 			//
 			// Best-effort by design: this is a recovery breadcrumb on an already-failing
@@ -207,7 +209,7 @@ func (m *Manager) renameArchivedForReuseLocked(repoID, repoPath, title, program 
 			// storage", because the durable rewrite that just failed is what would have
 			// moved the on-disk row to the new title; that is pre-existing behavior this
 			// fix deliberately does not change, and the returned error covers it.
-			if wErr := persistInstanceData(repoID, archived.ToInstanceData()); wErr != nil {
+			if _, wErr := m.persistRow(repoID, archived.ToInstanceData); wErr != nil {
 				m.warn().Printf("archived session %q was renamed to %q but could not be persisted or rolled back; recording its new identity also failed: %v",
 					oldTitle, archived.Title, wErr)
 			}

@@ -88,7 +88,7 @@ func (m *Manager) followAgentConversation(repoID, key string, inst *session.Inst
 		repoStartLock.Unlock()
 		return nil
 	}
-	persistErr := persistInstanceData(repoID, inst.ToInstanceData())
+	_, persistErr := m.persistRow(repoID, inst.ToInstanceData)
 	if persistErr != nil {
 		// Roll the in-memory record back to what disk still holds, mirroring
 		// the operator-repair path in set_conversation.go: the follow move

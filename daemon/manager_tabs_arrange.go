@@ -260,8 +260,8 @@ func (m *Manager) RenameTab(req RenameTabRequest) (string, error) {
 		return "", err
 	}
 
-	data := instance.ToInstanceData()
-	if err := persistInstanceData(repoID, data); err != nil {
+	data, err := m.persistRow(repoID, instance.ToInstanceData)
+	if err != nil {
 		// Put the old name back so memory matches disk (see the rollback note
 		// above). Both
 		// locks are still held, so prevName cannot have been taken in the window
@@ -325,8 +325,8 @@ func (m *Manager) ReorderTab(req ReorderTabRequest) (string, int, error) {
 		return "", 0, err
 	}
 
-	data := instance.ToInstanceData()
-	if err := persistInstanceData(repoID, data); err != nil {
+	data, err := m.persistRow(repoID, instance.ToInstanceData)
+	if err != nil {
 		// Put the original order back (see the rollback note above). Moving the tab from its
 		// new index back to its old one is the exact inverse of the move above.
 		if rerr := instance.ReorderTabByID(targetID, idx); rerr != nil {
