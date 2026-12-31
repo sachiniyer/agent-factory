@@ -513,10 +513,17 @@ func (s *controlServer) expandMailAddress(addr, repoID string) ([]string, error)
 			return []string{addr}, nil
 		case errors.Is(err, errSessionNotFound):
 			// A create still provisioning holds the title only in
-			// pendingCreates (#8976): say so instead of "unknown".
+			// pendingCreates (#8976): say so instead of "unknown". The tracked
+			// map is read again in the same hold, so a create that committed
+			// after the first lookup is delivered, never called unknown.
+			key := daemonInstanceKey(repoID, addr)
 			s.manager.mu.Lock()
-			_, starting := s.manager.pendingCreates[daemonInstanceKey(repoID, addr)]
+			instance := s.manager.instances[key]
+			_, starting := s.manager.pendingCreates[key]
 			s.manager.mu.Unlock()
+			if instance != nil {
+				return []string{instance.Title}, nil
+			}
 			if starting {
 				return nil, mailStartingRecipient(addr)
 			}
