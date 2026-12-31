@@ -80,6 +80,8 @@ type editorPortOrigins struct {
 	alloc  map[string]int // session id -> port; mirrors the store file
 	epochs map[int]string // port -> token minted when it was last assigned
 	freed  map[int]int64  // port -> unix seconds it last lost its session
+	// lastUsed is when each port last answered a request (unix ns, in memory).
+	lastUsed map[int]int64
 	// webServed marks every port that has ever served a web tab (#8816), which an
 	// editor never takes (tabPortFor).
 	webServed map[int]bool
@@ -110,6 +112,7 @@ func newEditorPortOrigins() *editorPortOrigins {
 		alloc:     map[string]int{},
 		epochs:    map[int]string{},
 		freed:     map[int]int64{},
+		lastUsed:  map[int]int64{},
 		webServed: map[int]bool{},
 		framers:   map[string][]string{},
 		servers:   map[int]*http.Server{},
@@ -244,7 +247,7 @@ func (e *editorPortOrigins) saveLocked() error {
 // tabPortFor allocates (or returns the persisted) pool port for owner — a session
 // id for its editor, or webTabPortOwner for a web tab (#8816) — and makes sure its
 // loopback listener is up. When the pool is full it takes back one port whose
-// owner is reclaimable (portOwnerReclaimable), and otherwise refuses with
+// owner is reclaimable (reclaimRank), and otherwise refuses with
 // errTabPortsFull.
 func (m *Manager) tabPortFor(cs *controlServer, owner string) (int, error) {
 	pool, _, err := m.tabOriginPool()
@@ -261,11 +264,10 @@ func (m *Manager) tabPortFor(cs *controlServer, owner string) (int, error) {
 	sessionID := owner
 	// Resolved before taking e.mu: it takes m.mu, and nothing here may hold e.mu
 	// across a manager lock.
-	reclaimable := map[string]bool{}
+	reclaimable := map[string]int{}
+	untracked := m.untrackedRank()
 	for id := range e.snapshotAlloc() {
-		if m.portOwnerReclaimable(id) {
-			reclaimable[id] = true
-		}
+		reclaimable[id] = m.reclaimRank(id, untracked)
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -322,7 +324,7 @@ func (m *Manager) tabPortFor(cs *controlServer, owner string) (int, error) {
 		// page of that former web tab may still be open in another window or a popup
 		// it opened, and once this browser bootstraps the editor its requests would
 		// carry the editor's key: untrusted preview script, same-origin with a shell
-		// in the worktree. A web tab may take any port, and prefers one that has
+		// in the worktree. A web tab may take any port, and reuses one that has
 		// already served a web tab, so previews do not spread over the ports editors
 		// can still use. Web tab to web tab is the case this cannot close; see
 		// docs/web.md.
@@ -335,32 +337,43 @@ func (m *Manager) tabPortFor(cs *controlServer, owner string) (int, error) {
 				tainted = append(tainted, p)
 			}
 		}
+		// A web tab reuses a port that served one, taking it back from a closed tab
+		// if none is free, before it takes a clean port (#8972): otherwise every web
+		// tab ever opened would use up one more port editors can never take.
+		if isWeb && !slices.ContainsFunc(candidates, func(p int) bool { return e.webServed[p] }) {
+			if v := e.webTabVictimLocked(reclaimable, inPool, sessionID, true, rankArchived); v != "" {
+				candidates = append(candidates, e.takeBackLocked(v))
+			}
+		}
 		if len(candidates) == 0 {
 			// Full: take back ONE port whose owner is gone or archived.
 			var victim string
-			for id, p := range e.alloc {
-				// Only a port of the CURRENT pool may be taken back. An owner still
-				// holding a port from an earlier, wider pool is reclaimable too, but
-				// handing out its port would bind one the operator no longer declared
-				// (#8816, found by the web selftest).
-				if !reclaimable[id] || id == sessionID || !inPool[p] {
-					continue
+			if isWeb {
+				// Full: rankUnknown too, a web-served port before a clean one.
+				if victim = e.webTabVictimLocked(reclaimable, inPool, sessionID, true, rankUnknown); victim == "" {
+					victim = e.webTabVictimLocked(reclaimable, inPool, sessionID, false, rankUnknown)
 				}
-				if !usable(p) {
-					// Reclaimable, but it served a web tab: an editor may not take it.
-					tainted = append(tainted, p)
-					continue
-				}
-				if victim == "" || p < e.alloc[victim] {
-					victim = id
+			} else {
+				for id, p := range e.alloc {
+					// Only a port of the CURRENT pool may be taken back. An owner still
+					// holding a port from an earlier, wider pool is reclaimable too, but
+					// handing out its port would bind one the operator no longer declared
+					// (#8816, found by the web selftest).
+					if reclaimable[id] == rankLive || id == sessionID || !inPool[p] {
+						continue
+					}
+					if !usable(p) {
+						// Reclaimable, but it served a web tab: an editor may not take it.
+						tainted = append(tainted, p)
+						continue
+					}
+					if victim == "" || p < e.alloc[victim] {
+						victim = id
+					}
 				}
 			}
 			if victim != "" {
-				p := e.alloc[victim]
-				delete(e.alloc, victim)
-				e.freed[p] = e.now().Unix()
-				e.dropServerLocked(p)
-				candidates = []int{p}
+				candidates = []int{e.takeBackLocked(victim)}
 			}
 		}
 		if len(candidates) == 0 {
@@ -666,6 +679,9 @@ func (cs *controlServer) editorPortHandler(port int, w http.ResponseWriter, r *h
 	// sid is the port's OWNER: a session id for an editor, or webTabPortOwner for
 	// a web tab (#8816). Keys, bootstraps and epochs are all per owner.
 	sid, ok := m.editorPorts.sessionForPort(port)
+	if ok {
+		m.editorPorts.touch(port)
+	}
 	// Every answer of a pool port, the daemon's own pages included, may be framed
 	// only by itself and by the web UI addresses that minted this owner's
 	// bootstrap (#8816): a page on a sibling port is the same SITE, so

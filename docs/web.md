@@ -1011,8 +1011,13 @@ Notices above the frame. Each can be dismissed, and stays dismissed for that tab
   back only the port of an archived or deleted session or tab.
 - **"Every port in network.tab_origin_ports that this editor could use has served
   a web tab…"** An editor never takes a port that a web tab used, because a page
-  of that tab may still be open. Move the pool to a new range, for example
+  of that tab may still be open. A new web tab reuses such a port, taking it back
+  from a closed tab first, before it takes one an editor could use. So this
+  appears only when more web tabs and editors are open at once than the pool
+  holds, or on an install whose ports were used up by v1.0.402 or earlier, which
+  gave every new web tab a fresh port. Move the pool to a new range, for example
   `af config set network.tab_origin_ports 9200-9219`, and expose those ports.
+  Each tab then starts with empty browser storage, once.
 - **"This tab's own address (port …) is not reachable from this browser…"** Only
   for a declared pool. Expose that port with the same scheme as the web UI, as
   the notice's `tailscale serve` line does, then reload.
