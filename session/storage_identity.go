@@ -34,7 +34,7 @@ func (i *Instance) repoIDForStorage() string {
 	} else {
 		// Worktree-less remote rows carry only the requested workspace path,
 		// which retains the historical direct-resolution behavior.
-		derived = RepoIDForStoragePath(i.Path)
+		derived = storagePathRepoID(i.Path)
 	}
 
 	i.mu.Lock()
@@ -58,6 +58,10 @@ func (i *Instance) PinStorageRepoID(repoID string) {
 	}
 	i.mu.Unlock()
 }
+
+// storagePathRepoID is RepoIDForStoragePath, the git probe for an unpinned
+// worktree-less row; a seam so a test can count or fail the probes (#8861).
+var storagePathRepoID = RepoIDForStoragePath
 
 // RepoIDForStoragePath returns Git identity or the historical raw-path hash for
 // an unpinned session, preserving durable keys independently of display aliases.

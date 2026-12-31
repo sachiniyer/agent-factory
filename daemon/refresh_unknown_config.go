@@ -196,7 +196,7 @@ func materializeRefreshRow(tick uint64, repoID, key string, item session.Instanc
 		instance, err = fromInstanceDataForRefresh(item, batch)
 	}
 	noteRefreshRowOutcome(tick, repoID, key, item, err)
-	return instance, err
+	return pinRowToFile(instance, repoID), err
 }
 
 // backOffLocked books the row's next re-read after an unknown answer.

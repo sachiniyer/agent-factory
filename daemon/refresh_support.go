@@ -411,6 +411,23 @@ func loadRestoreContext(repoID string, rc *session.RestoreContext) *session.Rest
 	return rc
 }
 
+// pinRowToFile pins a row just built from instances/<repoID> to that file, and
+// returns it. Every place the daemon builds a row from a known instances file
+// calls it right after construction, so later checkpoints write the row back
+// to the file its daemon map entry and every targeted write already use, and
+// never re-derive the key from the row's path (#8861): that re-derivation ran
+// a git probe per worktree-less row at every stop, and a probe that failed
+// moved the row into another project's file. The file is pinned here, never
+// carried on a RestoreContext, because a primed or batch context is shared by
+// rows of different files and a wrong pin is permanent. A nil row (a failed
+// build) is returned as is.
+func pinRowToFile(inst *session.Instance, repoID string) *session.Instance {
+	if inst != nil {
+		inst.PinStorageRepoID(repoID)
+	}
+	return inst
+}
+
 // persistLegacyInstanceID is the durable half of daemon-load ID backfill. A
 // seam keeps the unknown-outcome branch testable: if this write cannot be
 // confirmed, refresh must not materialize the legacy row under an ephemeral ID.
