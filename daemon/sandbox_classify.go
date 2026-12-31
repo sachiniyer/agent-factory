@@ -273,7 +273,12 @@ var sandboxStringClasses = map[reflect.Type]map[string]fieldSpec{
 	reflect.TypeFor[proposal.ReadResult](): {
 		"slug": callerText, "doc": callerText, "text": callerText, "commit": closedVocab("git sha"),
 	},
-	reflect.TypeFor[proposal.Changes](): {"slug": callerText, "from": closedVocab("git sha"), "to": closedVocab("git sha")},
+	// Next is af-composed text that names the proposal folder on the daemon's
+	// host (#8965). It is withheld; the working copy rebuilds it from edits and
+	// remaining with its own path (Changes.SetNext in wcChanges).
+	reflect.TypeFor[proposal.Changes](): {
+		"slug": callerText, "from": closedVocab("git sha"), "to": closedVocab("git sha"), "next": withheld,
+	},
 	reflect.TypeFor[proposal.Edit](): {
 		"commit": closedVocab("git sha"), "author": closedVocab("proposal author enum"),
 		"session": closedVocab("session id"), "at": closedVocab("RFC 3339 time"),

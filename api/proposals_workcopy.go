@@ -367,6 +367,8 @@ func wcChanges() (any, error) {
 	if resp.Edits == nil {
 		resp.Edits = []proposal.Edit{}
 	}
+	// The docs to read for a partial patch are in the working copy.
+	resp.SetNext(wc.Path())
 	for _, e := range resp.Edits {
 		for _, name := range e.Files {
 			if f, err := docFile(name); err == nil {

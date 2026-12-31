@@ -65,6 +65,17 @@ path filled in:
 
 An empty `edits` array means that nobody else changed the proposal.
 
+Output stays under about 28,000 bytes, counting the `--json` envelope,
+`next` and a sandbox's `kept`, because some agent shells cut output at 30,000
+characters. The edits come oldest first, and `changes` prints those that fit,
+always at least one. `to` is then the last edit printed, and the cursor moves
+only that far. `remaining` counts the edits left and `next` says to run
+`changes` again; neither appears when everything fits. An edit that alone
+passes the limit is printed with a partial patch and `"truncated": true`, and
+`next` says to read the current text of the docs it names, in the proposal
+folder or, in a sandbox, the working copy. The working copy in a sandbox
+session follows the same rule.
+
 ### Errors
 
 - No session found: "af proposal changes needs a session: run it inside an af
@@ -294,7 +305,7 @@ ignored, and the daemon stamps commits with the credential's session.
 | `AttachProposal` | `working_copy: true` is required. The reply has no `path` and no `rules`, because both name the daemon host's layout. |
 | `DetachProposal` | Detaches the credential's session. |
 | `ReadProposalDoc` | Only the proposal the session is attached to. |
-| `PullProposalChanges` | The session's own cursor. `slug` is required. |
+| `PullProposalChanges` | The session's own cursor. `slug` is required. The reply has no `next`, because it names the daemon host's proposal folder; the in-sandbox af writes its own from `edits` and `remaining`. |
 | `CheckpointProposal` | `working_copy: true` and `slug` are required, with `docs` empty when nothing changed. The store's files on disk are never committed under the session's name. |
 
 A slug in another project, one the session is not attached to, and one that
