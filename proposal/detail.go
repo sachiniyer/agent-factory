@@ -14,6 +14,9 @@ import (
 type DocRef struct {
 	Name string `json:"name"`
 	File string `json:"file"`
+	// OpenQuestions counts the doc's "> [!question]" callouts, so a client can
+	// show per-doc counts without downloading every doc.
+	OpenQuestions int `json:"open_questions"`
 }
 
 // Detail is what the Docs tab needs to draw a proposal.
@@ -28,11 +31,34 @@ type Detail struct {
 	AttachedSessions []string `json:"attached_sessions"`
 }
 
-var questionCallout = regexp.MustCompile(`(?im)^[ \t]*>[ \t]*\[!question\]`)
+// The callout rules of web/src/callouts.ts (findCallouts), which the Docs tab
+// counts with: at most three spaces before ">", at most one space or tab after
+// it, and nothing inside a fenced code block. testdata/question_counts.json pins
+// both counters to the same cases.
+var (
+	questionHead = regexp.MustCompile(`(?i)^ {0,3}>[ \t]?\[!question\]`)
+	calloutFence = regexp.MustCompile("^ {0,3}(`{3,}|~{3,})")
+)
 
-// CountOpenQuestions counts the "> [!question]" callouts in text.
+// CountOpenQuestions counts the "> [!question]" callouts in text, outside
+// fenced code blocks.
 func CountOpenQuestions(text string) int {
-	return len(questionCallout.FindAllStringIndex(text, -1))
+	n := 0
+	fence := ""
+	for _, line := range strings.Split(text, "\n") {
+		m := calloutFence.FindStringSubmatch(line)
+		switch {
+		case fence != "":
+			if m != nil && m[1][0] == fence[0] && len(m[1]) >= len(fence) {
+				fence = ""
+			}
+		case m != nil:
+			fence = m[1]
+		case questionHead.MatchString(line):
+			n++
+		}
+	}
+	return n
 }
 
 // Head returns the store's HEAD commit, or "" when the store has no repository
@@ -63,12 +89,14 @@ func (s *Store) Detail(slug string) (*Detail, error) {
 	for _, f := range files {
 		name := strings.TrimSuffix(f, ".md")
 		used[name] = true
-		d.Docs = append(d.Docs, DocRef{Name: name, File: f})
+		ref := DocRef{Name: name, File: f}
 		// A doc af cannot read still belongs in the list, so the user can
 		// find and repair it.
 		if data, err := s.readDoc(slug, f); err == nil {
-			d.OpenQuestions += CountOpenQuestions(string(data))
+			ref.OpenQuestions = CountOpenQuestions(string(data))
 		}
+		d.OpenQuestions += ref.OpenQuestions
+		d.Docs = append(d.Docs, ref)
 	}
 	names, err := TemplateNames()
 	if err != nil {

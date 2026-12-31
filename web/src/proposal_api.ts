@@ -10,6 +10,9 @@ export interface ProposalDocRef {
   name: string;
   /** The file name: "api.md". Replies and events name docs by this. */
   file: string;
+  /** The doc's `> [!question]` callouts, as GetProposal counted them; absent from
+   *  an older daemon, which then has the pane read the doc to count them. */
+  open_questions?: number;
 }
 
 export interface ProposalInfo {
@@ -153,7 +156,9 @@ export function parseProposalInfo(d: unknown): ProposalInfo {
         return [{ name, file: `${name}.md` }];
       }
       if (isRecord(entry) && typeof entry.name === "string") {
-        return [{ name: entry.name, file: str(entry.file) || `${entry.name}.md` }];
+        const ref: ProposalDocRef = { name: entry.name, file: str(entry.file) || `${entry.name}.md` };
+        if (typeof entry.open_questions === "number") ref.open_questions = entry.open_questions;
+        return [ref];
       }
       return [];
     }),

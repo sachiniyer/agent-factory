@@ -225,7 +225,8 @@ Shapes:
 // proposal detail (GetProposal)
 {"slug": "auth-rework", "path": "/abs/path/on/daemon/host",
  "head": "9c1d…",
- "docs": [{"name": "goals", "file": "goals.md"}, {"name": "api", "file": "api.md"}],
+ "docs": [{"name": "goals", "file": "goals.md", "open_questions": 0},
+          {"name": "api", "file": "api.md", "open_questions": 2}],
  "templates": ["technical", "ui", "future"],
  "open_questions": 2,
  "attached_sessions": ["auth-planner"]}
@@ -240,7 +241,9 @@ Shapes:
 - `templates` lists the template names (built-in and user) that the proposal
   does not use yet, in template order. The **+** menu shows them.
 - `open_questions` counts the `> [!question]` callouts in all docs of the
-  proposal.
+  proposal; each doc's own `open_questions` counts its own, so the Docs tab
+  shows the counts without reading every doc. A daemon that predates the
+  per-doc count omits it.
 - `head` is the store commit that the docs are at. Every doc read returns the
   same kind of commit as `commit`.
 - `tab` is the name of the session's Docs tab for this slug. Start and attach

@@ -432,6 +432,12 @@ function adopt(m: Model, fx: Effect[], doc: DocText): void {
   }
 }
 
+/** Whether the tab holds work the daemon may not have: unsaved or unconfirmed edits,
+ *  a save in flight, an open conflict, or a stored draft. */
+export function hasLocalWork(m: Model): boolean {
+  return isDirty(m) || m.phase === "conflict" || m.inDoubt.length > 0 || m.flight !== null || m.stashed !== null;
+}
+
 /** The doc was deleted under this tab. A clean doc simply ends; one with unsaved
  *  work or an open conflict keeps it, in storage, for the user to restore. */
 function goneEvent(m: Model, fx: Effect[]): void {
@@ -440,8 +446,7 @@ function goneEvent(m: Model, fx: Effect[]): void {
     return;
   }
   // A stored draft is itself unsaved work: the doc is gone and it is the only copy.
-  const hasWork = isDirty(m) || m.phase === "conflict" || m.inDoubt.length > 0 || m.flight !== null || m.stashed !== null;
-  if (!hasWork) {
+  if (!hasLocalWork(m)) {
     m.dead = true;
     m.closed = true;
     disarm(m, fx);

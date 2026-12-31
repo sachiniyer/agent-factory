@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { calloutKindOfLine, countOpenQuestions, findCallouts, nextQuestionOffset } from "./callouts.js";
 
@@ -35,4 +36,13 @@ test("nextQuestionOffset moves forward and wraps only when asked", () => {
   assert.equal(nextQuestionOffset(text, two), one);
   assert.equal(nextQuestionOffset(text, two, false), null);
   assert.equal(nextQuestionOffset("no callouts", 0), null);
+});
+
+// The same cases proposal/detail_test.go runs the daemon's CountOpenQuestions on,
+// so a doc's count from GetProposal matches the count of its text here (#8966).
+test("countOpenQuestions agrees with the daemon on the shared cases", () => {
+  const url = new URL("../../proposal/testdata/question_counts.json", import.meta.url);
+  const cases = JSON.parse(readFileSync(url, "utf8")) as { name: string; text: string; questions: number }[];
+  assert.ok(cases.length > 0);
+  for (const c of cases) assert.equal(countOpenQuestions(c.text), c.questions, c.name);
 });

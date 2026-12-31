@@ -16,6 +16,7 @@ import {
   type Model,
   type SyncStatus,
   initialModel,
+  hasLocalWork,
   isDirty,
   statusOf,
   step,
@@ -85,6 +86,11 @@ export class DocSync {
 
   get dirty(): boolean {
     return isDirty(this.model);
+  }
+
+  /** Whether the tab holds work the daemon may not have yet (hasLocalWork). */
+  get hasLocalWork(): boolean {
+    return hasLocalWork(this.model);
   }
 
   get loaded(): boolean {
