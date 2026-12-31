@@ -1,6 +1,10 @@
 package session
 
 import (
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -117,11 +121,12 @@ func TestShutdownCheckpointNotesEachStep(t *testing.T) {
 	var steps []string
 	alive := makeAliveInstance("alive", repoPath)
 	require.NoError(t, storage.SaveInstancesForShutdown([]*Instance{alive}, func(step string) { steps = append(steps, step) }))
-	require.Len(t, steps, 4, "steps: %q", steps)
+	require.Len(t, steps, 5, "steps: %q", steps)
 	require.Equal(t, "sealing 1 session against new archives", steps[0])
-	require.Equal(t, "projecting project "+repoPath+" (1 session)", steps[1])
-	require.Contains(t, steps[2], "taking the instances lock of project "+repoPath)
-	require.Contains(t, steps[3], "writing project "+repoPath)
+	require.Equal(t, "grouping 1 session by project", steps[1])
+	require.Equal(t, "projecting project "+repoPath+" (1 session)", steps[2])
+	require.Contains(t, steps[3], "taking the instances lock of project "+repoPath)
+	require.Contains(t, steps[4], "writing project "+repoPath)
 	require.NotEmpty(t, readDisk(t, state, repoPath), "anti-vacuous: the save wrote")
 }
 
@@ -171,4 +176,99 @@ func TestShutdownCheckpointNotesTheWaitForASessionUnderLock(t *testing.T) {
 	}
 	require.NotEmpty(t, rest)
 	require.Equal(t, "sealing 2 sessions against new archives", rest[0], "the sealing work resumes as its own step once the lock is taken")
+}
+
+// TestShutdownCheckpointProbesEachWorkspacePathOnce (#8861): a stop with 6,173
+// archived rows spent 3.9 s in what was logged as sealing. The seal is a flag
+// per row; the time went to grouping, which ran a git probe for every unpinned
+// worktree-less row. The probe now runs once per distinct workspace path in a
+// save, every row is still sealed and written, and the grouping is its own step.
+func TestShutdownCheckpointProbesEachWorkspacePathOnce(t *testing.T) {
+	t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
+	repoA, repoB := t.TempDir(), t.TempDir()
+	probes := map[string]int{}
+	unwrapped := storagePathRepoID
+	storagePathRepoID = func(path string) string {
+		probes[path]++
+		return unwrapped(path)
+	}
+	t.Cleanup(func() { storagePathRepoID = unwrapped })
+
+	var instances []*Instance
+	for n := 0; n < 60; n++ {
+		path := repoA
+		if n%3 == 0 {
+			path = repoB
+		}
+		inst, err := FromInstanceData(InstanceData{
+			ID: fmt.Sprintf("archived-%d", n), Title: fmt.Sprintf("archived-%d", n), Path: path,
+			Program: "claude", Status: Archived, Liveness: LiveArchived, BackendType: "docker",
+			Branch: fmt.Sprintf("af/archived-%d", n), CreatedAt: time.Now(),
+		})
+		require.NoError(t, err)
+		require.Empty(t, inst.GetRepoPath(), "anti-vacuous: the row has no worktree, so its key needs the probe")
+		instances = append(instances, inst)
+	}
+	alive := makeAliveInstance("alive", repoA)
+	instances = append(instances, alive)
+
+	state := newMockStorage()
+	storage, err := NewStorage(state, "")
+	require.NoError(t, err)
+	var steps []string
+	require.NoError(t, storage.SaveInstancesForShutdown(instances, func(step string) { steps = append(steps, step) }))
+
+	require.Equal(t, map[string]int{repoA: 1, repoB: 1}, probes, "one probe per workspace path, not per row")
+	require.Equal(t, "sealing 61 sessions against new archives", steps[0])
+	require.Equal(t, "grouping 61 sessions by project", steps[1])
+	for _, inst := range instances {
+		inst.mu.RLock()
+		sealed := inst.archiveCheckpointSealed
+		inst.mu.RUnlock()
+		require.True(t, sealed, "%s was not sealed", inst.Title)
+	}
+	require.Len(t, readDisk(t, state, repoA), 41)
+	require.Len(t, readDisk(t, state, repoB), 20)
+}
+
+// TestStorageKeyIsUnchangedByThePerSaveProbeMemo (#8861): reusing one git
+// probe per workspace path must give every row exactly the key the per-row
+// resolution gave it — for rows inside a repository, in its subdirectory,
+// outside any repository, with a recorded worktree root, and already pinned.
+func TestStorageKeyIsUnchangedByThePerSaveProbeMemo(t *testing.T) {
+	t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
+	gitRepo := t.TempDir()
+	require.NoError(t, exec.Command("git", "init", "-q", gitRepo).Run())
+	sub := filepath.Join(gitRepo, "sub")
+	require.NoError(t, os.MkdirAll(sub, 0o755))
+	plain := t.TempDir()
+
+	build := func() []*Instance {
+		var out []*Instance
+		for n, path := range []string{gitRepo, sub, plain, gitRepo, sub, plain, filepath.Join(plain, "gone")} {
+			inst, err := FromInstanceData(InstanceData{
+				ID: fmt.Sprintf("remote-%d", n), Title: fmt.Sprintf("remote-%d", n), Path: path,
+				Program: "claude", Status: Archived, Liveness: LiveArchived, BackendType: "docker",
+				CreatedAt: time.Now(),
+			})
+			require.NoError(t, err)
+			out = append(out, inst)
+		}
+		out = append(out, makeAliveInstance("local-git", gitRepo), makeAliveInstance("local-plain", plain))
+		pinned := makeAliveInstance("pinned", plain)
+		pinned.PinStorageRepoID("pinned-key")
+		return append(out, pinned)
+	}
+
+	want := map[string]string{}
+	for _, inst := range build() {
+		want[inst.Title] = inst.repoIDForStorage()
+	}
+	require.NotEqual(t, want["remote-0"], want["remote-2"], "anti-vacuous: the probe tells a repository from a plain path")
+	require.Equal(t, want["remote-0"], want["remote-1"], "anti-vacuous: a subdirectory resolves to its repository")
+
+	pathIDs := map[string]string{}
+	for _, inst := range build() {
+		require.Equal(t, want[inst.Title], inst.repoIDForStorageResolving(pathIDs), inst.Title)
+	}
 }

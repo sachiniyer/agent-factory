@@ -10,6 +10,16 @@ import (
 // instance keeps the key of its containing file; a fresh instance captures its
 // Git identity or historical raw-path fallback on first save.
 func (i *Instance) repoIDForStorage() string {
+	return i.repoIDForStorageResolving(nil)
+}
+
+// repoIDForStorageResolving is repoIDForStorage for one pass over many rows.
+// pathIDs, when set, holds what RepoIDForStoragePath answered earlier in the
+// pass for each workspace path, so a worktree-less row whose path an earlier
+// row already resolved reuses that answer. Without it, a stop that holds
+// thousands of such rows, none of them pinned, runs one git probe per row
+// (#8861).
+func (i *Instance) repoIDForStorageResolving(pathIDs map[string]string) string {
 	i.mu.RLock()
 	remembered := i.storageRepoID
 	i.mu.RUnlock()
@@ -34,7 +44,14 @@ func (i *Instance) repoIDForStorage() string {
 	} else {
 		// Worktree-less remote rows carry only the requested workspace path,
 		// which retains the historical direct-resolution behavior.
-		derived = RepoIDForStoragePath(i.Path)
+		if id, ok := pathIDs[i.Path]; ok {
+			derived = id
+		} else {
+			derived = storagePathRepoID(i.Path)
+			if pathIDs != nil {
+				pathIDs[i.Path] = derived
+			}
+		}
 	}
 
 	i.mu.Lock()
@@ -58,6 +75,10 @@ func (i *Instance) PinStorageRepoID(repoID string) {
 	}
 	i.mu.Unlock()
 }
+
+// storagePathRepoID is RepoIDForStoragePath, the git probe for an unpinned
+// worktree-less row; a seam so a test can count the probes (#8861).
+var storagePathRepoID = RepoIDForStoragePath
 
 // RepoIDForStoragePath returns Git identity or the historical raw-path hash for
 // an unpinned session, preserving durable keys independently of display aliases.

@@ -119,9 +119,15 @@ func (s *Storage) saveInstances(instances []*Instance, note func(string), withLo
 	// projected once to decide whether it has anything to checkpoint, then again
 	// inside its file lock so an archive that starts after collection cannot be
 	// written back as the stale Running snapshot (#3966405841).
+	//
+	// Grouping is its own step: for an unpinned row it resolves the storage
+	// key, which for a worktree-less row is a git probe. That probe runs once
+	// per distinct workspace path in this pass, not once per row (#8861).
+	note(fmt.Sprintf("grouping %s by project", countSessions(len(instances))))
 	grouped := make(map[string][]*Instance)
+	pathIDs := make(map[string]string)
 	for _, inst := range instances {
-		rid := inst.repoIDForStorage()
+		rid := inst.repoIDForStorageResolving(pathIDs)
 		grouped[rid] = append(grouped[rid], inst)
 	}
 
