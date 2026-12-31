@@ -140,6 +140,7 @@ func (st *hookMoveSteps) becomeDestination() error {
 	if err != nil {
 		return fmt.Errorf("building the hook session's row: %w", err)
 	}
+	pinRowToFile(dest, st.repoID)
 	attachSandboxCredentials(st.m, dest)
 	if err := dest.BindMoveSandbox(st.sandbox); err != nil {
 		return fmt.Errorf("binding the hook sandbox: %w", err)

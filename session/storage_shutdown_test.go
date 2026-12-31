@@ -181,16 +181,16 @@ func TestShutdownCheckpointNotesTheWaitForASessionUnderLock(t *testing.T) {
 	require.Equal(t, "sealing 2 sessions against new archives", rest[0], "the sealing work resumes as its own step once the lock is taken")
 }
 
-// loadFromFile builds rows the way the daemon's loader does: through a
-// RestoreContext that names the instances/<repoID> file they were read from.
+// loadFromFile builds rows the way the daemon's loader does: construct each,
+// then pin it to the instances/<repoID> file it was read from (pinRowToFile).
 func loadFromFile(t *testing.T, fileID string, rows []InstanceData) []*Instance {
 	t.Helper()
 	rc := NewLoadRestoreContext()
-	rc.SetStorageRepoID(fileID)
 	var out []*Instance
 	for _, d := range rows {
 		inst, err := FromInstanceDataWithContext(d, rc)
 		require.NoError(t, err)
+		inst.PinStorageRepoID(fileID)
 		out = append(out, inst)
 	}
 	return out
@@ -259,10 +259,10 @@ func TestShutdownCheckpointKeepsLoadedRowsInTheirFileWhenGitFails(t *testing.T) 
 
 // TestStorageKeyOfALoadedRowIsItsFile (#8861): pinning at load leaves every
 // row's key what it was whenever the row sat in the file its path resolves
-// to — inside a repository, in its subdirectory, outside any repository, with
-// a recorded worktree root — and where the two disagree the row stays in its
-// file, the key every targeted write already uses for it. A row built without
-// a loader context, and a fresh row, still resolve as before.
+// to — inside a repository, in its subdirectory, outside any repository, or
+// at a path that is gone — and where the two disagree the row stays in its
+// file, the key every targeted write already uses for it. A fresh row nobody
+// pinned still resolves as before.
 func TestStorageKeyOfALoadedRowIsItsFile(t *testing.T) {
 	t.Setenv("AGENT_FACTORY_HOME", t.TempDir())
 	gitRepo := t.TempDir()

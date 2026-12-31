@@ -422,6 +422,7 @@ func (m *Manager) resolveSessionDataByStableID(id, repoID string) (*session.Inst
 	if restoreErr != nil {
 		return nil, rid, data.Title, data.ID, data, nil
 	}
+	pinRowToFile(instance, rid)
 	attachSandboxCredentials(m, instance)
 	key := daemonInstanceKey(rid, data.Title)
 	m.mu.Lock()

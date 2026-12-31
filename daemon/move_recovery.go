@@ -361,6 +361,7 @@ func (m *Manager) moveSourceRow(repoID, key string, inst *session.Instance, rec 
 	if err != nil {
 		return nil, fmt.Errorf("the local row could not be rebuilt: %w", err)
 	}
+	pinRowToFile(built, repoID)
 	attachSandboxCredentials(m, built)
 	m.mu.Lock()
 	defer m.mu.Unlock()

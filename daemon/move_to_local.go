@@ -183,6 +183,7 @@ func (st *toLocalSteps) becomeLocal() error {
 	if err != nil {
 		return fmt.Errorf("building the local session's row: %w", err)
 	}
+	pinRowToFile(dest, st.repoID)
 	attachSandboxCredentials(st.m, dest)
 	if err := st.swap(st.source, dest); err != nil {
 		return err

@@ -398,8 +398,7 @@ var fromInstanceDataForRefresh = session.FromInstanceDataWithContext
 // loadRestoreContext is the context a daemon load materializes a row of repoID
 // through: rc when the refresh primed one, else a fresh load context, either
 // way carrying the write that makes a staged conversation replacement durable
-// before its re-spawn (#7209 review R2-1), and naming the file each row it
-// builds is pinned to (#8861). The write is the loader's own,
+// before its re-spawn (#7209 review R2-1). The write is the loader's own,
 // persistInstanceData, which is safe under m.mu and keys the row by title and
 // stable id, so it lands on the record being loaded.
 func loadRestoreContext(repoID string, rc *session.RestoreContext) *session.RestoreContext {
@@ -409,10 +408,24 @@ func loadRestoreContext(repoID string, rc *session.RestoreContext) *session.Rest
 	rc.SetPersistBeforeRespawn(func(i *session.Instance) error {
 		return persistInstanceData(repoID, i.ToInstanceData())
 	})
-	// Every row it builds keeps the key of the file it was read from, the same
-	// key its daemon map entry and targeted writes use (#8861).
-	rc.SetStorageRepoID(repoID)
 	return rc
+}
+
+// pinRowToFile pins a row just built from instances/<repoID> to that file, and
+// returns it. Every place the daemon builds a row from a known instances file
+// calls it right after construction, so later checkpoints write the row back
+// to the file its daemon map entry and every targeted write already use, and
+// never re-derive the key from the row's path (#8861): that re-derivation ran
+// a git probe per worktree-less row at every stop, and a probe that failed
+// moved the row into another project's file. The file is pinned here, never
+// carried on a RestoreContext, because a primed or batch context is shared by
+// rows of different files and a wrong pin is permanent. A nil row (a failed
+// build) is returned as is.
+func pinRowToFile(inst *session.Instance, repoID string) *session.Instance {
+	if inst != nil {
+		inst.PinStorageRepoID(repoID)
+	}
+	return inst
 }
 
 // persistLegacyInstanceID is the durable half of daemon-load ID backfill. A
